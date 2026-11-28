@@ -1,6 +1,6 @@
 ---
 name: yt-browser-stacked-pr-workflow
-description: yt-browser のフェーズ実装でスタックした複数 PR を作り、親の修正を下流へ伝播し、順に main へマージする手順。ベース付け替え、ベースブランチ消失による下流 PR の連鎖クローズと復旧、コンフリクト中に Actions が起動しない罠、fmt 差分の伝播、Devin Review スレッドへの GraphQL 返信と解決を扱う。フェーズ単位の PR 作成・レビュー指摘対応・順次マージを頼まれたときに使用する。指摘のトリアージ方針は共有スキル devin-review-triage に委ねる。
+description: yt-browser のフェーズ実装でスタックした複数 PR を作り、親の修正を下流へ伝播し、順に main へマージする手順。ベース付け替え、ベースブランチ消失による下流 PR の連鎖クローズと復旧、コンフリクト中に Actions が起動しない罠、fmt 差分の伝播、Devin Review スレッドへの GraphQL 返信と解決を扱う。フェーズ単位の PR 作成・レビュー指摘対応・順次マージを頼まれたときに使用する。指摘のトリアージ方針は共有スキル pr-review-triage に委ねる。
 ---
 
 # yt-browser のスタック PR とレビュー対応

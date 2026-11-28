@@ -27,7 +27,7 @@ dev ビルドをそのまま起動すると同一 identifier の single-instance
 
 ## 隔離インスタンスの起動
 
-`scripts/e2e_dev.py` を使うと、上記の分離（`--config` 一時 JSON と `lib.rs` 退避と復元）および `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=<port>"` 付き `pnpm tauri dev` を一括で起動できる。
+`scripts/e2e_dev.py` を使うと、上記の分離（`--config` 一時 JSON での `identifier` 差し替えと `YB_DEV_NO_NM=1` による登録抑止）および `--remote-debugging-port=<port>`（`--config` 一時 JSON 内の `additionalBrowserArgs` と `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` の併用）付き `pnpm tauri dev` を一括で起動できる。
 
 ```bash
 python scripts/e2e_dev.py --dry-run          # 実施内容の確認だけ行う
@@ -106,7 +106,7 @@ dev インスタンスの DB は `%APPDATA%\<identifier>-dev\yt-browser.db`（`l
 - `channels` 側の購読行を UC 形 `channel_id` で先に用意する（JOIN 条件）。
 - `videos` 行では `ingested = 1` を立てる（migration v7 で追加された `NOT NULL DEFAULT 0` のカラムで、既定値のままだと一覧から除外される）。
 - `is_read` を明示する（未読として表示したいなら `0`）。
-- `kind` には CHECK 制約があり、`'video'`、`'short'`、`'live'`、`'upcoming'` のいずれかしか入らない。
+- `kind` には CHECK 制約があり、`'video'`、`'short'`、`'live'`、`'upcoming'`、`'premiere'` の 5 種のいずれかしか入らない。
 
 ```python
 import sqlite3, os
@@ -115,7 +115,8 @@ con = sqlite3.connect(db)
 # channels に購読行を足してから、ingested=1 / is_read / kind（CHECK 制約内）を指定して videos へ feed 行を挿入する
 ```
 
-`list_feed` は `published_at` 降順・NULL 末尾・`video_id` 昇順のカーソルページングなので、シードでは `published_at` をばらつかせるとページ境界の挙動を確認できる。
+Phase 91 以降の `list_feed` は `broadcast_state = 'live'` の行を先頭ページ群で優先取得してから非ライブ行を取得する 2 段階のカーソルページングになっている。
+通常行（`broadcast_state IS NULL`）では `published_at` 降順、NULL 末尾、`video_id` 昇順で並ぶため、シードでは `published_at` をばらつかせるとページ境界の挙動を確認できる。
 検証が終わったら dev identifier 側のアプリデータを削除して戻す。
 
 ## 複数画面に跨る検証での注意
@@ -154,12 +155,12 @@ __TAURI_INTERNALS__.invoke('chat_start', { videoId: '...', instanceId: 1 })
 
 ## 後片付け
 
-- `scripts/e2e_dev.py` を Ctrl+C で止めると dev プロセスツリーを終了し、`src-tauri/src/lib.rs.e2e-backup` から `lib.rs` を自動復元する。
-- スクリプトを強制終了した場合、または手動起動を使った場合は、`lib.rs.e2e-backup` からの書き戻し（または `git checkout -- src-tauri/src/lib.rs`）を行い、残ったプロセスだけを PID 指定で止める（`tasklist //FI "IMAGENAME eq yt-browser.exe" //FO CSV` で確認し、`taskkill //PID <pid> //F` で本番 PID を巻き込まないよう止める）。
+- `scripts/e2e_dev.py` を Ctrl+C で止めると dev プロセスツリーを終了し、一時 `--config` JSON を自動削除する。
+- スクリプトを強制終了した場合、または手動起動を使った場合は、残ったプロセスだけを PID 指定で止める（`tasklist //FI "IMAGENAME eq yt-browser.exe" //FO CSV` で確認し、`taskkill //PID <pid> //F` で本番 PID を巻き込まないよう止める）。
 - dev identifier のアプリデータ `%APPDATA%\io.github.tkg-tamagohan.yt-browser-dev\` を必要に応じて削除する。
 - `reg query "HKCU\Software\Google\Chrome\NativeMessagingHosts\io.github.tkg_tamagohan.yt_browser"` で値が本番 appdata のマニフェストを指しているか確認する。
   dev 側を指してしまった場合は本番アプリを一度起動すれば `native_host::register` が冪等に本番値へ戻す。
-- `git status` と `git diff` を確認し、一時変更や `lib.rs.e2e-backup` が作業ツリーに残っていないことを確かめる。
+- `git status` と `git diff` を確認し、作業ツリーに不要な一時変更や未追跡ファイルが残っていないことを確かめる。
 
 ## 補足: gh CLI がなくても GitHub 操作できる
 

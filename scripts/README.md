@@ -90,10 +90,8 @@ MutationObserver の仕掛けを入れれば、リマウント（DOM 差分）�
 
 ### 暫定解釈と既知の制限
 
-- 実アプリでの CDP 実行は資産化時点では未検証。`cdp_client.py` は
-  モックの CDP サーバで WebSocket ハンドシェイク・フレーム送受・
-  コマンド往復まで検証済み、`e2e_dev.py` / `e2e_smoke.py` は起動・
-  引数・エラーパスのみ検証済み
+- `cdp_client.py` のモック CDP サーバ単体検証および `e2e_dev.py` と `e2e_smoke.py` の引数やエラーパス検証に加え、Phase 87、Phase 89、および Phase 90 で Windows WebView2 dev インスタンスでの起動、`e2e_smoke.py`（9 項目）、および `cdp_client.py` による操作観測を実機確認済み。
+  ただし Linux（WebKitGTK）は対象外であり、CI 環境での実アプリ実行も未組み込み
 - `--emit-open-url` で使う `seq` は `Date.now()` を採用した暫定解釈。
   フロント側は `seq` で配送重複を除くだけなので衝突しない大きな値で足りる
 - イベント注入は `core:event:default`（capabilities の `core:default`
