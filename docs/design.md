@@ -1351,7 +1351,7 @@ DB マイグレーション `v26` で `playlists` テーブルに `source_list_i
   `syncPlaylist` は `syncingId` による二重実行抑止と `listsReq` / `itemsReq` 世代ガードを持ち、`selectedId === plId && res.addedCount > 0 && (!plHasMore || plTailDirty)` のとき `afterPosition: null` から安全に再取得する（`removeItem` は末尾要素削除時に `plTailPos` を繰り下げて `plTailDirty` を立て、100 件ちょうどのリストで末尾削除後に同期して同じ位置番号が再利用されても取りこぼさない）。
   `addedCount > PL_PAGE` または `plTailDirty` 時は `limit` 指定で `plHasMore` を維持し、削除取り消し（`playlist_item_restore`）は `playlist_remove` が付与した `import_epoch` 照合と `syncReloadPromise`・`restoringIds`（ボタン無効化連動）で同期再取得と整合させる。
 
-回帰テストは `DB-LD-44`（`v26` マイグレーションと既存行 `NULL` 維持）、`DB-LD-45`（非破壊追記と既存順および手動追加と `queue_state` 保持と `import_epoch` / `source_list_id` 不一致の `StaleSync` 拒否）、`DB-LD-46`（`ExportPlaylist` の前後互換と `validate_dump` 境界検証）、`DB-LD-47`（`playlist_import` 同期メタ保存、`playlist_sync` の 1 unit 節約と非破壊追記と空 `HTTP 200` と `404` 非フォールバックと手動リスト拒否と `RD` 視聴 URL 同期）、`DB-YA-22` および `DB-YA-23`（同期モード `fetch_title = false` のページネーションと空 200 とエラーおよび部分ページ失敗）、`PS-01` 〜 `PS-05`（フロント状態同期、再取得条件、多重抑止と選択変更、100 件超ページング、100 件末尾削除後の同期表示）、`LN-05`（日英同期キーとプレースホルダー検証）。
+回帰テストは `DB-LD-44`（`v26` マイグレーションと既存行 `NULL` 維持）、`DB-LD-45`（非破壊追記と既存順および手動追加と `queue_state` 保持と `import_epoch` / `source_list_id` 不一致の `StaleSync` 拒否）、`DB-LD-46`（`ExportPlaylist` の前後互換と `validate_dump` 境界検証）、`DB-LD-47`（`playlist_import` 同期メタ保存、`playlist_sync` の 1 unit 節約と非破壊追記と空 `HTTP 200` と `404` 非フォールバックと手動リスト拒否と `RD` 視聴 URL 同期）、`DB-YA-22` および `DB-YA-23`（同期モード `fetch_title = false` のページネーションと空 200 とエラーおよび部分ページ失敗）、`PS-01` 〜 `PS-06`（フロント状態同期、再取得条件、多重抑止と選択変更、100 件超ページング、100 件末尾削除後の同期表示、ページング競合と削除復元完了逆転と再選択後復元と新規作成時の状態初期化）、`LN-05`（日英同期キーとプレースホルダー検証）。
 
 ## 5. yt-dlp の呼び出し（技術方針 P）
 
@@ -1685,7 +1685,7 @@ CREATE INDEX idx_videos_feed_broadcast
 
 ### 9.1 エラー型の棲み分け（技術方針 L）
 
-モジュールごとに thiserror の enum（`MpvError`、`YtError`、`FeedError`、`DbError`、`DiagError`、`InnerTubeError`、`SponsorError`、`IpcError`）を持ち、`commands` 層で `UiError` へ変換して UI には `{ code, message }` に直列化して返す。
+モジュールごとに thiserror の enum（`MpvError`、`YtError`、`FeedError`、`DbError`、`DiagError`、`InnerTubeError`、`SponsorError`、`IpcError`、`YtApiError`）を持ち、`commands` 層で `UiError` へ変換して UI には `{ code, message }` に直列化して返す。
 ポーラー系の長命タスクは連続失敗回数を追跡し、失敗内容を整形したメッセージとして `feed://status` や `chat://status` の劣化通知に変換する。
 
 ### 9.2 YouTube 仕様変更への構造
@@ -1747,7 +1747,7 @@ WebKitGTK 環境で今後同じ症状が観測された場合も、同じ方針�
 
 ## 10. セキュリティと権限
 
-- WebView は `csp` を既定 `default-src 'self'`、サムネイル表示のために `img-src https://i.ytimg.com https://*.ggpht.com` だけを許可する
+- WebView は `csp` を既定 `default-src 'self'`、サムネイル表示のために `img-src 'self' https://i.ytimg.com https://*.ggpht.com` だけを許可する
 - 外部リンクは WebView 内遷移ではなくシステムブラウザに開く
 - アカウント連携を持たないため Google アカウントの認証情報（OAuth トークンやログイン Cookie）の保存は発生しない（仕様決定 H）
 - 一方、利用者自身がローカル環境向けに任意設定する非アカウント保護 5 キー（`ytdlp.po_token`、`ytdlp.path`、`mpv.extra_args`、`setup.deps_shown`、`youtube.api_key`）は秘密保護の対象とする（FR-86、FR-94、FR-97、仕様決定 DK、DX、EC）
@@ -1797,7 +1797,7 @@ yt-browser/
     tests/fixtures/   # golden fixture
   src/                # Svelte 5 + TypeScript（SvelteKit の静的出力）
     routes/           # 各画面（トップ・feed・search・library・settings・chat ポップアップ専用画面）
-    lib/              # 画面部品（PlayerCards・ChatPanel・RelatedPanel・QueuePanel・QueueButtons・VideoActions・VideoActionsMenu・VideoContextMenu・VideoRow・SeekBar・LibraryPlaylists・LibraryStats・SettingsCategoriesSection・SettingsOpsSection・SettingsNoticesSection・SettingsDepsSection・SettingsDiagSection・DepsDiagList・SetupWizard・SettingsUiSection・SettingsShortcutsSection の各 .svelte）・i18n 基盤（i18n.ts・辞書の i18n-ja.ts / i18n-en.ts・現行ロケールの i18n-locale.svelte.ts）・共有状態（players・chat・notices・queue・updater・library-page の各 .svelte.ts、library-page.test.ts）・共有関数（library.ts）・行アクション配線（video-actions.svelte.ts）・deep link の解析と振り分け（deeplink.svelte.ts）・キーボードショートカット配線（shortcuts.svelte.ts）・表示フォーマッタ（format.ts）・PiP の UI 側定数（pip.ts）・画面別の純粋ロジック（chat-logic・chat-popup-logic・queue-logic・feed-page-logic・search-page-logic・deeplink-logic・feed-settings・quality・seek-logic・ab-logic・pip-tile-logic・focus-logic・livewait-logic・bookmark-logic・history-logic・library-search-logic・stats-logic・nguser-logic・remount-logic・settings-filter・settings-diff-logic・settings-save-logic・ui-logic・context-menu-logic・shortcuts-logic・notice-logic・diag-logic・playback-error-logic の各 .ts。対応する *.test.ts と init-retry.test.ts を併置）・表示設定の適用（ui-prefs.ts）
+    lib/              # 画面部品（PlayerCards・ChatPanel・ChatList・DescPanel・RelatedPanel・QueuePanel・QueueButtons・VideoActions・VideoActionsMenu・VideoContextMenu・VideoRow・SeekBar・LiveWaitButton・LibraryFavorites・LibraryHistory・LibraryPlaylists・LibrarySearch・LibraryStats・LibraryWatchLater・SettingsBlockedSection・SettingsCategoriesSection・SettingsChatPopupSection・SettingsDepsSection・SettingsDiagSection・SettingsFeedSection・SettingsFiltersSection・SettingsHdrSection・SettingsLiveWaitSection・SettingsNgUsersSection・SettingsNoticesSection・SettingsOpsSection・SettingsPipSection・SettingsPlayerSection・SettingsQualitySection・SettingsShortcutsSection・SettingsSponsorSection・SettingsUiSection・SettingsUpdateSection・SettingsWheelSection・SettingsWindowSection・DepsDiagList・SetupWizard の各 .svelte）・i18n 基盤（i18n.ts・辞書の i18n-ja.ts / i18n-en.ts・現行ロケールの i18n-locale.svelte.ts）・共有状態（players・chat・notices・queue・updater・ab・bookmark・livewait・library-page の各 .svelte.ts、library-page.test.ts）・共有関数（library.ts）・行アクション配線（video-actions.svelte.ts）・deep link の解析と振り分け（deeplink.svelte.ts）・キーボードショートカット配線（shortcuts.svelte.ts）・表示フォーマッタ（format.ts）・PiP の UI 側定数（pip.ts）・画面別の純粋ロジックと定数（chat-logic・chat-popup-logic・queue-logic・feed-page-logic・search-page-logic・feed-settings・quality・seek-logic・ab-logic・pip-tile-logic・focus-logic・livewait-logic・bookmark-logic・history-logic・library-search-logic・stats-logic・nguser-logic・remount-logic・settings-filter・settings-diff-logic・settings-save-logic・ui-logic・context-menu-logic・shortcuts-logic・notice-logic・diag-logic・playback-error-logic・copy-link-logic・desc-logic・eof-logic・file-drop-logic・subtitle-logic・monitors・settings-consts の各 .ts。対応する *.test.ts と単独テスト init-retry.test.ts / deeplink-logic.test.ts / queue-import-guard.test.ts を併置）・表示設定の適用（ui-prefs.ts）
   extension/          # MV3 拡張（Native Messaging で本体ホストへ URL を渡して yt-browser:// を開く。manifest.json + background.js + popup.html/popup.js + 再生位置取得の content.js + 共有の純粋ロジック shared.js と shared.test.js）
   scripts/            # 開発・CI・リリース補助（docs 整合チェック・変更ファイル判定・バージョン更新・latest.json 生成とリリース成果物検証・単体テスト）と CDP 検証基盤（FR-84。cdp_client/e2e_dev/e2e_smoke と README.md の手順書）
   package.json
