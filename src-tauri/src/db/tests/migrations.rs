@@ -1,5 +1,29 @@
 use crate::db::*;
 
+/// 指定バージョン以下までのマイグレーションを適用したインメモリ DB 接続を開く。
+fn open_migrated_up_to(max_version: u32) -> Connection {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE schema_migrations (
+           version INTEGER PRIMARY KEY,
+           applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+         );",
+    )
+    .unwrap();
+    for m in migrations::MIGRATIONS
+        .iter()
+        .filter(|m| m.version <= max_version)
+    {
+        conn.execute_batch(m.sql).unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations (version) VALUES (?1)",
+            [m.version],
+        )
+        .unwrap();
+    }
+    conn
+}
+
 #[test]
 fn migrate_applies_all_and_is_idempotent() {
     let db = Db::connect_in_memory().unwrap();
@@ -26,22 +50,7 @@ fn reopen_preserves_data() {
 /// v3 スキーマまで適用した DB に UC 無しのデータを埋めてから v4 を適用する。
 #[test]
 fn migrate_v4_normalizes_uc_less_channel_ids() {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "CREATE TABLE schema_migrations (
-           version INTEGER PRIMARY KEY,
-           applied_at TEXT NOT NULL DEFAULT (datetime('now'))
-         );",
-    )
-    .unwrap();
-    for m in migrations::MIGRATIONS.iter().filter(|m| m.version <= 3) {
-        conn.execute_batch(m.sql).unwrap();
-        conn.execute(
-            "INSERT INTO schema_migrations (version) VALUES (?1)",
-            [m.version],
-        )
-        .unwrap();
-    }
+    let conn = open_migrated_up_to(3);
     // UC 無しの購読・ブロック・動画・履歴と、UC 付きの重複チャンネルを仕込む。
     // 旧行はカテゴリ・古い購読日時を持つ（衝突統合で引き継がれるべき値）
     conn.execute("INSERT INTO categories (id, name) VALUES (7, 'tech')", [])
@@ -155,22 +164,7 @@ fn migrate_v4_normalizes_uc_less_channel_ids() {
 /// バックフィル由来の重複を最古行だけ残して掃除する。
 #[test]
 fn migrate_v9_backfills_item_id_and_dedups() {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "CREATE TABLE schema_migrations (
-           version INTEGER PRIMARY KEY,
-           applied_at TEXT NOT NULL DEFAULT (datetime('now'))
-         );",
-    )
-    .unwrap();
-    for m in migrations::MIGRATIONS.iter().filter(|m| m.version < 9) {
-        conn.execute_batch(m.sql).unwrap();
-        conn.execute(
-            "INSERT INTO schema_migrations (version) VALUES (?1)",
-            [m.version],
-        )
-        .unwrap();
-    }
+    let conn = open_migrated_up_to(8);
     // v8 までの DB を模す: 同じイベントが再保存された重複行を含める
     let ins = |raw: &str| {
         conn.execute(
@@ -224,22 +218,7 @@ fn migrate_v9_backfills_item_id_and_dedups() {
 /// 仕込んでから v7 を適用する。
 #[test]
 fn migrate_v7_backfills_ingested_by_provenance() {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "CREATE TABLE schema_migrations (
-           version INTEGER PRIMARY KEY,
-           applied_at TEXT NOT NULL DEFAULT (datetime('now'))
-         );",
-    )
-    .unwrap();
-    for m in migrations::MIGRATIONS.iter().filter(|m| m.version <= 6) {
-        conn.execute_batch(m.sql).unwrap();
-        conn.execute(
-            "INSERT INTO schema_migrations (version) VALUES (?1)",
-            [m.version],
-        )
-        .unwrap();
-    }
+    let conn = open_migrated_up_to(6);
     // 既存行はすべてフィード由来と確定できるため一律 1。
     // フィード由来であり得ない行（お気に入り・プレイリスト参照のある
     // 日付なし行、チャンネルなしの日付なし行＝この PR の開発ビルドで
@@ -299,23 +278,8 @@ fn migrate_v7_backfills_ingested_by_provenance() {
 /// 投入済みに昇格する（リリース済み DB では空操作）。
 #[test]
 fn migrate_v8_promotes_intermediate_state2() {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "CREATE TABLE schema_migrations (
-           version INTEGER PRIMARY KEY,
-           applied_at TEXT NOT NULL DEFAULT (datetime('now'))
-         );",
-    )
-    .unwrap();
     // v7 までを適用した状態（3 状態版 v7 を通った開発 DB を模す）
-    for m in migrations::MIGRATIONS.iter().filter(|m| m.version < 8) {
-        conn.execute_batch(m.sql).unwrap();
-        conn.execute(
-            "INSERT INTO schema_migrations (version) VALUES (?1)",
-            [m.version],
-        )
-        .unwrap();
-    }
+    let conn = open_migrated_up_to(7);
     conn.execute(
         "INSERT INTO channels (channel_id, title) VALUES ('UCfeedchan00000000001', 'CH')",
         [],
@@ -355,22 +319,7 @@ fn migrate_v8_promotes_intermediate_state2() {
 /// 既存の履歴データごと破棄する（仕様決定 AV）。他テーブルには触れない。
 #[test]
 fn migrate_v12_drops_chat_logs() {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "CREATE TABLE schema_migrations (
-           version INTEGER PRIMARY KEY,
-           applied_at TEXT NOT NULL DEFAULT (datetime('now'))
-         );",
-    )
-    .unwrap();
-    for m in migrations::MIGRATIONS.iter().filter(|m| m.version <= 11) {
-        conn.execute_batch(m.sql).unwrap();
-        conn.execute(
-            "INSERT INTO schema_migrations (version) VALUES (?1)",
-            [m.version],
-        )
-        .unwrap();
-    }
+    let conn = open_migrated_up_to(11);
     // v11 状態では chat_logs が存在し、データを書き込める
     conn.execute(
         "INSERT INTO chat_logs
@@ -414,22 +363,7 @@ fn migrate_v12_drops_chat_logs() {
 /// 値域外の kind は従来どおり拒否する（FR-69、仕様決定 CT）。
 #[test]
 fn migrate_v21_extends_filters_kind_check() {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "CREATE TABLE schema_migrations (
-           version INTEGER PRIMARY KEY,
-           applied_at TEXT NOT NULL DEFAULT (datetime('now'))
-         );",
-    )
-    .unwrap();
-    for m in migrations::MIGRATIONS.iter().filter(|m| m.version < 21) {
-        conn.execute_batch(m.sql).unwrap();
-        conn.execute(
-            "INSERT INTO schema_migrations (version) VALUES (?1)",
-            [m.version],
-        )
-        .unwrap();
-    }
+    let conn = open_migrated_up_to(20);
     // v20 時点の値域の行を仕込む
     conn.execute(
         "INSERT INTO filters (target, kind, pattern)
@@ -489,22 +423,7 @@ fn migrate_v23_creates_meta_resolve_index() {
 /// が併せて検証する。
 #[test]
 fn migrate_v24_backfills_watch_history_and_updates_feed_indexes() {
-    let mut conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "CREATE TABLE schema_migrations (
-           version INTEGER PRIMARY KEY,
-           applied_at TEXT NOT NULL DEFAULT (datetime('now'))
-         );",
-    )
-    .unwrap();
-    for m in migrations::MIGRATIONS.iter().filter(|m| m.version <= 23) {
-        conn.execute_batch(m.sql).unwrap();
-        conn.execute(
-            "INSERT INTO schema_migrations (version) VALUES (?1)",
-            [m.version],
-        )
-        .unwrap();
-    }
+    let mut conn = open_migrated_up_to(23);
 
     // v23 時点の videos とチャンネル欠損 watch_history を仕込む
     conn.execute(
@@ -602,22 +521,7 @@ fn migrate_v24_backfills_watch_history_and_updates_feed_indexes() {
 /// kind_state=0 へ戻る（ingested=0・short・古い行・published_at=NULL 境界）を検証する。
 #[test]
 fn migrate_v25_adds_broadcast_columns_and_selective_backfill() {
-    let mut conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "CREATE TABLE schema_migrations (
-           version INTEGER PRIMARY KEY,
-           applied_at TEXT NOT NULL DEFAULT (datetime('now'))
-         );",
-    )
-    .unwrap();
-    for m in migrations::MIGRATIONS.iter().filter(|m| m.version <= 24) {
-        conn.execute_batch(m.sql).unwrap();
-        conn.execute(
-            "INSERT INTO schema_migrations (version) VALUES (?1)",
-            [m.version],
-        )
-        .unwrap();
-    }
+    let mut conn = open_migrated_up_to(24);
 
     conn.execute(
         "INSERT INTO videos (video_id, channel_id, title, published_at, kind, ingested, kind_state, first_seen_at)
@@ -693,22 +597,7 @@ fn migrate_v25_adds_broadcast_columns_and_selective_backfill() {
 /// 新列への読み書きと `fresh.schema_version() == 26` を検証する。
 #[test]
 fn migrate_v26_adds_playlist_sync_columns() {
-    let mut conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "CREATE TABLE schema_migrations (
-           version INTEGER PRIMARY KEY,
-           applied_at TEXT NOT NULL DEFAULT (datetime('now'))
-         );",
-    )
-    .unwrap();
-    for m in migrations::MIGRATIONS.iter().filter(|m| m.version <= 25) {
-        conn.execute_batch(m.sql).unwrap();
-        conn.execute(
-            "INSERT INTO schema_migrations (version) VALUES (?1)",
-            [m.version],
-        )
-        .unwrap();
-    }
+    let mut conn = open_migrated_up_to(25);
 
     conn.execute(
         "INSERT INTO playlists (name, sort_order) VALUES ('既存リスト', 0)",
