@@ -454,11 +454,14 @@ async fn cfg_single_flight_and_poison_recovery() {
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use tokio::sync::{oneshot, watch};
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
     let hits_srv = Arc::clone(&hits);
+    let (arrived_tx, arrived_rx) = oneshot::channel::<()>();
+    let (release_tx, release_rx) = watch::channel(false);
     let srv = tokio::spawn(async move {
         let html = r#"<script>ytcfg.set({"INNERTUBE_API_KEY":"k1","INNERTUBE_CONTEXT_CLIENT_VERSION":"v1","VISITOR_DATA":"vd1"});</script>"#;
         let resp = format!(
@@ -466,12 +469,17 @@ async fn cfg_single_flight_and_poison_recovery() {
             html.len(),
             html
         );
+        let mut arrived_tx = Some(arrived_tx);
         while let Ok((mut stream, _)) = listener.accept().await {
             hits_srv.fetch_add(1, Ordering::SeqCst);
             let mut buf = [0u8; 512];
             let _ = stream.read(&mut buf).await;
-            // 少し遅延させて並行呼び出しが cfg_fetch ロックで合流することを確かめる
-            tokio::time::sleep(Duration::from_millis(40)).await;
+            // 1 本目の到着を通知し、他の呼び出しが cfg_fetch 待機に入った後に応答を解放する
+            if let Some(tx) = arrived_tx.take() {
+                let _ = tx.send(());
+            }
+            let mut rx = release_rx.clone();
+            let _ = rx.wait_for(|&released| released).await;
             let _ = stream.write_all(resp.as_bytes()).await;
         }
     });
@@ -490,7 +498,36 @@ async fn cfg_single_flight_and_poison_recovery() {
     })
     .join();
 
-    let (r1, r2, r3) = tokio::join!(tube.cfg(), tube.cfg(), tube.cfg());
+    let t1 = tokio::spawn({
+        let tube = Arc::clone(&tube);
+        async move { tube.cfg().await }
+    });
+    arrived_rx.await.unwrap();
+
+    let (t2_started_tx, t2_started_rx) = oneshot::channel();
+    let t2 = tokio::spawn({
+        let tube = Arc::clone(&tube);
+        async move {
+            let _ = t2_started_tx.send(());
+            tube.cfg().await
+        }
+    });
+    let (t3_started_tx, t3_started_rx) = oneshot::channel();
+    let t3 = tokio::spawn({
+        let tube = Arc::clone(&tube);
+        async move {
+            let _ = t3_started_tx.send(());
+            tube.cfg().await
+        }
+    });
+    t2_started_rx.await.unwrap();
+    t3_started_rx.await.unwrap();
+    // 2・3 本目が cfg_fetch.lock().await で待機へ入った後に応答を返す
+    tokio::task::yield_now().await;
+    assert!(!t1.is_finished() && !t2.is_finished() && !t3.is_finished());
+
+    let _ = release_tx.send(true);
+    let (r1, r2, r3) = tokio::try_join!(t1, t2, t3).unwrap();
     assert_eq!(r1.unwrap().api_key, "k1");
     assert_eq!(r2.unwrap().api_key, "k1");
     assert_eq!(r3.unwrap().api_key, "k1");
@@ -510,8 +547,8 @@ async fn cfg_request_times_out_when_server_stalls() {
         if let Ok((mut stream, _)) = listener.accept().await {
             let mut buf = [0u8; 512];
             let _ = stream.read(&mut buf).await;
-            // 応答を返さず保持し続ける
-            tokio::time::sleep(Duration::from_secs(10)).await;
+            // 応答を返さず接続を保持し続ける（srv.abort() で回収される）
+            std::future::pending::<()>().await;
         }
     });
 
