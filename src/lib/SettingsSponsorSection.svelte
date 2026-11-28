@@ -24,7 +24,7 @@
          hidden 切替（ヒットずれ対策、FR-80） -->
     <p class="subtle" class:hidden={!loading}>…</p>
     <div class:hidden={loading}>
-      <label class="show-segments">
+      <label class="setting-row show-segments">
         <input type="checkbox" bind:checked={sponsorShowSegments} />
         <span>{t("settings.sponsor.showSegments")}</span>
       </label>
@@ -47,11 +47,8 @@
 
 <style>
   .show-segments {
-    display: flex;
-    align-items: center;
     gap: 8px;
-    margin-top: 12px;
-    font-size: 0.95rem;
+    margin-bottom: 0;
   }
 
   .sponsor-table {

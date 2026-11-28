@@ -33,12 +33,16 @@
 <!-- 初回起動の判定で表示・非表示が切り替わるため、リマウントを避ける
      常時マウント＋hidden 切替とする（webkit2gtk のヒットずれ対策、
      FR-80・仕様決定 DE） -->
-<div class="setup-overlay" class:hidden={!visible}>
-  <div class="setup-dialog" role="dialog" aria-label={t("setup.title")}>
+<div class="modal-overlay setup-overlay" class:hidden={!visible}>
+  <div
+    class="modal-dialog setup-dialog"
+    role="dialog"
+    aria-label={t("setup.title")}
+  >
     <h2>{t("setup.title")}</h2>
     <p>{t("setup.desc")}</p>
     <DepsDiagList />
-    <div class="setup-actions">
+    <div class="modal-actions setup-actions">
       <button class="primary" onclick={() => void dismiss()}>
         {t("setup.ok")}
       </button>
@@ -48,35 +52,15 @@
 
 <style>
   .setup-overlay {
-    position: fixed;
-    inset: 0;
-    background: var(--overlay);
-    display: flex;
-    align-items: center;
-    justify-content: center;
     z-index: 70;
   }
 
   .setup-dialog {
-    background: var(--bg-panel);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 20px;
     max-width: 560px;
     width: calc(100% - 48px);
   }
 
-  .setup-dialog h2 {
-    margin-top: 0;
-  }
-
   .setup-actions {
-    display: flex;
-    justify-content: flex-end;
     margin-top: 16px;
-  }
-
-  .setup-actions .primary {
-    font-weight: 600;
   }
 </style>

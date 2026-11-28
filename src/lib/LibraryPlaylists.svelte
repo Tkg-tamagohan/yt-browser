@@ -72,7 +72,7 @@
           {t("library.playlists.empty")}
         </p>
           <ul
-            class="pl-names"
+            class="rows pl-names"
             class:hidden={lib.va.playlists.length === 0}
           >
             {#each lib.va.playlists as pl, index (pl.id)}
@@ -103,7 +103,7 @@
                   onclick={() => void lib.commitRename(pl)}>OK</button
                 >
                 <button
-                  class="pl-name"
+                  class="pl-name truncate"
                   class:hidden={lib.renamingId === pl.id}
                   onclick={() => void lib.selectPlaylist(pl)}
                 >
@@ -328,12 +328,6 @@
     min-width: 0;
   }
 
-  .pl-names {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-  }
-
   .pl-names li {
     display: flex;
     align-items: center;
@@ -363,9 +357,6 @@
     color: var(--fg);
     text-align: left;
     cursor: pointer;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
 
   .pl-name .subtle {

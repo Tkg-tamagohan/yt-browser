@@ -162,15 +162,19 @@
      リマウントを避けるため常時マウントし hidden で切り替える
      （webkit2gtk のヒットずれ対策、FR-80・仕様決定 DE） -->
 <div
-  class="update-overlay"
+  class="modal-overlay update-overlay"
   class:hidden={!(appUpdate.pending && !appUpdate.dismissed)}
 >
-  <div class="update-dialog" role="dialog" aria-label={t("update.title")}>
+  <div
+    class="modal-dialog update-dialog"
+    role="dialog"
+    aria-label={t("update.title")}
+  >
     <h2>{t("update.title")}</h2>
     <p>
       {t("update.body", { version: appUpdate.pending?.version ?? "" })}
     </p>
-    <div class="update-actions">
+    <div class="modal-actions">
       <p class="subtle" class:hidden={!appUpdate.installing}>
         {t("update.installing")}
       </p>
@@ -251,30 +255,9 @@
     color: var(--fg);
   }
   .update-overlay {
-    position: fixed;
-    inset: 0;
-    background: var(--overlay);
-    display: flex;
-    align-items: center;
-    justify-content: center;
     z-index: 60;
   }
   .update-dialog {
-    background: var(--bg-panel);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 20px;
     max-width: 420px;
-  }
-  .update-dialog h2 {
-    margin-top: 0;
-  }
-  .update-actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 8px;
-  }
-  .update-actions .primary {
-    font-weight: 600;
   }
 </style>

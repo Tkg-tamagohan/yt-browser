@@ -27,7 +27,7 @@
 </script>
 
 <button
-  class="icon"
+  class="icon-btn icon-btn--sm"
   class:active={waiting}
   title={waiting ? t("livewait.remove") : t("livewait.add")}
   aria-label={waiting ? t("livewait.waiting") : t("livewait.add")}
@@ -35,21 +35,3 @@
 >
   {waiting ? t("livewait.waiting") : "待"}
 </button>
-
-<style>
-  .icon {
-    padding: 2px 6px;
-    border: none;
-    background: none;
-    color: var(--fg-muted);
-    font-size: 0.8rem;
-    line-height: 1.6;
-    cursor: pointer;
-    white-space: nowrap;
-  }
-
-  .icon:hover,
-  .icon.active {
-    color: var(--accent);
-  }
-</style>

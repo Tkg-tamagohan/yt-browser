@@ -53,7 +53,7 @@
       {t("settings.window.screen.none")}
     </p>
     <p class="subtle desc">{t("settings.window.screen.desc")}</p>
-    <label class="check-row">
+    <label class="setting-row check-row">
       <input type="checkbox" bind:checked={closeOnEof} />
       {t("settings.window.closeOnEof")}
     </label>
@@ -63,10 +63,7 @@
 
 <style>
   .check-row {
-    display: flex;
-    align-items: center;
     gap: 8px;
-    margin: 12px 0 4px;
-    font-size: 0.95rem;
+    margin-bottom: 4px;
   }
 </style>

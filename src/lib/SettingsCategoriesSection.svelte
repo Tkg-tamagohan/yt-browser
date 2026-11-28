@@ -137,7 +137,7 @@
   <p class="subtle" class:hidden={categories.length > 0}>
     {t("settings.categories.empty")}
   </p>
-    <ul class="cat-list" class:hidden={categories.length === 0}>
+    <ul class="rows cat-list" class:hidden={categories.length === 0}>
       {#each categories as c, index (c.id)}
         <li
           class:drop-target={dragOver === index && dragFrom !== index}
@@ -148,7 +148,7 @@
           ondrop={(e) => drop(index, e)}
           ondragend={() => dragEnd()}
         >
-          <span class="cat-name">{c.name}</span>
+          <span class="truncate cat-name">{c.name}</span>
           <button
             class="link"
             title={t("settings.categories.moveUp")}
@@ -167,12 +167,6 @@
 </section>
 
 <style>
-  .cat-list {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-  }
-
   .cat-list li {
     display: flex;
     align-items: center;
@@ -192,8 +186,5 @@
   .cat-name {
     flex: 1;
     min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
 </style>

@@ -152,7 +152,7 @@
     {t("search.empty")}
   </p>
 
-  <ul class="results">
+  <ul class="rows">
     {#each results as r (r.videoId)}
       <VideoRow
         videoId={r.videoId}
@@ -214,11 +214,5 @@
 
   .search-form input {
     flex: 1;
-  }
-
-  .results {
-    list-style: none;
-    padding: 0;
-    margin: 0;
   }
 </style>
