@@ -249,3 +249,33 @@ export function markFeedItemRead<T extends { videoId: string; isRead: boolean }>
     i.videoId === videoId && !i.isRead ? { ...i, isRead: true } : i,
   );
 }
+
+export type ChannelGroup<T> = {
+  channelId: string;
+  title: string;
+  entries: T[];
+};
+
+/// チャンネル別表示用のグルーピング。初出順を維持し、
+/// 各グループ内は一覧側の並び（新着順）そのままにする。
+/// チャンネル名が欠落しているときは channelId へフォールバックする。
+export function groupFeedItemsByChannel<
+  T extends { channelId: string; channelTitle: string | null },
+>(items: readonly T[]): ChannelGroup<T>[] {
+  const map = new Map<string, { title: string; entries: T[] }>();
+  for (const it of items) {
+    const g = map.get(it.channelId);
+    if (g) {
+      g.entries.push(it);
+    } else {
+      map.set(it.channelId, {
+        title: it.channelTitle ?? it.channelId,
+        entries: [it],
+      });
+    }
+  }
+  return [...map.entries()].map(([channelId, g]) => ({
+    channelId,
+    ...g,
+  }));
+}

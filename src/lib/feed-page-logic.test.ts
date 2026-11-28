@@ -3,6 +3,7 @@ import {
   broadcastDisplayOf,
   feedItemCompare,
   feedItemSortsAfter,
+  groupFeedItemsByChannel,
   markFeedItemRead,
   mergeFeedLoadMore,
   mergeFeedReload,
@@ -14,6 +15,7 @@ import {
 // FP-04: ライブ中優先ソートとカーソル判定
 // FP-05: broadcastDisplayOf のバッジ・時刻・フォールバック判定
 // FP-06: mergeFeedReload / mergeFeedLoadMore の重複排除と再整列
+// FP-07: groupFeedItemsByChannel の初出順維持と channelTitle フォールバック
 const item = (publishedAt: string | null, videoId: string) => ({
   publishedAt,
   videoId,
@@ -305,5 +307,43 @@ describe("FP-06: mergeFeedReload と mergeFeedLoadMore", () => {
       isLive: false,
     });
     expect(filled.feedHasMore).toBe(false);
+  });
+});
+
+describe("FP-07: groupFeedItemsByChannel", () => {
+  it("初出順と各グループ内の元の並びを維持する", () => {
+    const items = [
+      { videoId: "v1", channelId: "UC_B", channelTitle: "Channel B" },
+      { videoId: "v2", channelId: "UC_A", channelTitle: "Channel A" },
+      { videoId: "v3", channelId: "UC_B", channelTitle: "Channel B" },
+      { videoId: "v4", channelId: "UC_C", channelTitle: "Channel C" },
+      { videoId: "v5", channelId: "UC_A", channelTitle: "Channel A" },
+    ];
+    const groups = groupFeedItemsByChannel(items);
+    expect(groups.map((g) => g.channelId)).toEqual(["UC_B", "UC_A", "UC_C"]);
+    expect(groups[0].title).toBe("Channel B");
+    expect(groups[0].entries.map((e) => e.videoId)).toEqual(["v1", "v3"]);
+    expect(groups[1].entries.map((e) => e.videoId)).toEqual(["v2", "v5"]);
+    expect(groups[2].entries.map((e) => e.videoId)).toEqual(["v4"]);
+  });
+
+  it("channelTitle が null のときは channelId へフォールバックし、空配列なら空を返す", () => {
+    expect(groupFeedItemsByChannel([])).toEqual([]);
+    const groups = groupFeedItemsByChannel([
+      { videoId: "v1", channelId: "UC_NULL", channelTitle: null },
+      { videoId: "v2", channelId: "UC_EMPTY", channelTitle: "" },
+    ]);
+    expect(groups).toEqual([
+      {
+        channelId: "UC_NULL",
+        title: "UC_NULL",
+        entries: [{ videoId: "v1", channelId: "UC_NULL", channelTitle: null }],
+      },
+      {
+        channelId: "UC_EMPTY",
+        title: "",
+        entries: [{ videoId: "v2", channelId: "UC_EMPTY", channelTitle: "" }],
+      },
+    ]);
   });
 });
