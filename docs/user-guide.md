@@ -54,7 +54,7 @@ pnpm tauri build      # AppImage / deb / rpm を生成（src-tauri/target/releas
 
 ## 画面と機能
 
-ナビゲーションは左のタブで切り替えます。
+ナビゲーションは画面上部のタブで切り替えます。
 
 ### 再生（トップ）
 
@@ -200,7 +200,7 @@ pnpm tauri build      # AppImage / deb / rpm を生成（src-tauri/target/releas
 - 再生設定の遷移動作: 再生設定で「再生開始時に再生画面へ移動する」（既定オン）をオフにすると、フィード、検索、ライブラリなどから再生を始めたあとも現在のタブに留まります
 - 表示: 配色テーマ（ダーク / ライト / システムに合わせる。既定はダーク。「システムに合わせる」は OS の明色と暗色の設定に従います）、一覧の表示密度（標準 / コンパクト。コンパクトは動画一覧の行の高さとサムネイルを縮めます）、UI 言語（日本語 / English。既定は日本語）、および「未保存の変更があるまま別画面へ移動する前に確認する」（既定オン）を設定できます。
   変更は保存すると直ちに反映されます
-- 設定画面の右パネル: 画面右側には常に「保存」と「変更を戻す」のボタンが表示され、未保存の変更がある間はその下に項目ごとの変更前後が表示されます
+- 設定画面の右パネル: 画面右側には常に「保存」と「変更を元に戻す」のボタンが表示され、未保存の変更がある間はその下に項目ごとの変更前後が表示されます
 - アプリの更新: AppImage / NSIS 版は起動時に新バージョンを自動で確認します
   更新があると確認ダイアログが出て、承認でダウンロード・適用・再起動まで進みます
   「今すぐ確認」ボタンで手動確認もできます（deb / rpm 版は対象外のため、GitHub Releases から手動で更新してください）
@@ -287,8 +287,10 @@ Linux で Edge や Chromium を後から導入した場合は、ブラウザを�
 
 - Linux: `~/.local/share/io.github.tkg-tamagohan.yt-browser/yt-browser.db`
 - Windows: `%APPDATA%\io.github.tkg-tamagohan.yt-browser\yt-browser.db`
-- ログ: 同ディレクトリ配下の `logs/yt-browser.log`
-- スクリーンショット: 同ディレクトリ配下の `screenshots/`（ファイル名は `ytb-<動画ID>-<日時>.png`）
+- スクリーンショット: 上記データベースと同ディレクトリ配下の `screenshots/`（ファイル名は `ytb-<動画ID>-<日時>.png`）
+- ログ（日次ローテーション、ファイル名は `yt-browser.log.YYYY-MM-DD`）
+  - Linux: `~/.local/share/io.github.tkg-tamagohan.yt-browser/logs/`
+  - Windows: `%LOCALAPPDATA%\io.github.tkg-tamagohan.yt-browser\logs/`
 
 ## トラブルシューティング
 
