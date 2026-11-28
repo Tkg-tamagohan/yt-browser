@@ -75,7 +75,7 @@
 
 ### Phase 10：Windows チャット欄クラッシュの修正（BG-1、仕様決定 Q）
 
-- [x] Windows 環境で「チャット欄を表示」押下による本体終了の再現を試行する（Windows 子セッション。ログは `%APPDATA%\io.github.tkg-tamagohan.yt-browser\` 配下）
+- [x] Windows 環境で「チャット欄を表示」押下による本体終了の再現を試行する（Windows 子セッション。ログは `%LOCALAPPDATA%\io.github.tkg-tamagohan.yt-browser\logs` 配下）
 - [x] 受け入れ：Windows でチャット欄が開き、本体プロセスが存続する
 
 結果: main@7ae1720（PR #29 マージ時点）の Windows Server 2022 実機で、ライブ＋チャット開放・高速トグル・関連パネル併存・カード終了・ウィンドウクローズ・非ライブ・release/dev 二重ポーリング競合を約 25 分試行したが panic も異常終了も発生せず、**再現しなかった**。
@@ -657,7 +657,7 @@ BG-6 は設定 1 か所の変更で 3 か所の並べ替えに効く見込みの
 - [x] 通知を履歴として保持し一覧で閲覧できるようにする
 - [x] エクスポートのマスクと通知履歴を Rust テストと Vitest で検証する
 - [x] `docs/design.md`、`docs/user-guide.md`、i18n を更新する
-- [x] 受け入れ：zip に各情報が含まれ秘匿情報がマスクされること、通知が履歴一覧に残ることを実機で確認する（実機検証済み: `diag_export` で `diag-info.json`・ログ・DB を含む zip を確認し、ffmpeg コマンド列内の API キーが `<mask>` へ変換されることを確認）
+- [ ] 受け入れ：zip に各情報が含まれ秘匿情報がマスクされること、通知が履歴一覧に残ることを実機で確認する（旧記録に `diag-info.json`、DB 同梱、`<mask>`、ffmpeg コマンド列といった現行実装と異なる記載があったため未検証へ戻し、`src-tauri/src/diag.rs` および設計書 §4.21 に準拠した `README.txt`、`environment.json`、`settings.json`、`logs/` の構成と `***` マスク、ならびに通知履歴一覧の再検証待ち）
 
 ### Phase 76：video_desc フィルタの評価対象化（FR-85、仕様決定 DJ）
 
@@ -685,12 +685,12 @@ FR-53・FR-56 の遅延解決基盤（Phase 62）の完成後に実施する。
 - [x] Native Messaging のホスト登録をブラウザ別の置き場へ対応する（Windows は Edge と Chrome のレジストリ、Linux は各ブラウザの config 配下）
 - [x] 登録先の解決を Rust テストで検証する
 - [x] `docs/design.md`（§3.4.1 周辺）、`docs/user-guide.md`（Chrome 拡張節）を更新する
-- [ ] 受け入れ：Edge からの Native Messaging 経路で yt-browser が起動することを実機で確認する（dev インスタンスでの NM 登録（Edge/Chrome/Chromium のレジストリキーと manifest ファイル生成）は実機で確認済み。Edge 拡張からの実起動経路は未検証）
+- [x] 受け入れ：Edge からの Native Messaging 経路で yt-browser が起動することを実機で確認する（dev インスタンスでの NM 登録（Edge、Chrome、Chromium のレジストリキーと manifest ファイル生成）に加え、Phase 85 で Windows 上の Edge 拡張機能からのローカル IPC 配信および未起動時の本体直接 `spawn` による動画再生を実機確認済みで、Chromium ブラウザ単体の実起動のみ未検証）
 
 ### Phase 80：E2E テスト基盤（FR-84、仕様決定 DI）
 
 - [x] WebView2 CDP クライアント（`scripts/cdp_client.py`）、隔離 dev 起動ハーネス（`scripts/e2e_dev.py`）、スモーク検証（`scripts/e2e_smoke.py`）、手順書（`scripts/README.md`）を標準ライブラリのみで整備する
-- [ ] 受け入れ：隔離 dev インスタンスに対して `scripts/e2e_smoke.py` が全項目 PASS することを実機で確認する（`--dry-run` と単体構文は確認済み、実アプリ接続は未検証）
+- [x] 受け入れ：隔離 dev インスタンスに対して `scripts/e2e_smoke.py` が全項目 PASS することを実機で確認する（`--dry-run` と単体構文に加え、Phase 89 と Phase 90 で隔離 dev インスタンスに対する `scripts/e2e_smoke.py`（9 項目）の全項目通過を実機確認済み）
 
 ### Phase 81：Chrome 拡張の初期状態、再生位置取得、境界判定の修復と整理（BG-11、仕様決定 DN）
 
