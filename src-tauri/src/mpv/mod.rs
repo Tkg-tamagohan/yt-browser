@@ -8,6 +8,8 @@ mod foreground;
 mod ipc;
 mod manager;
 pub(crate) mod player;
+mod player_args;
+mod player_events;
 mod spawn;
 mod terminal;
 

@@ -1,0 +1,371 @@
+//! mpv の起動引数構築、ログファイル管理、プロパティ値の純粋変換ロジック。
+use crate::model::SubTrack;
+use serde_json::json;
+use std::path::{Path, PathBuf};
+
+/// `PlayerManager::play` に渡す起動条件。再起動で再利用するため Clone 可能にする。
+#[derive(Clone)]
+pub(crate) struct SpawnOptions {
+    pub(crate) video_id: String,
+    /// レジューム開始位置（秒）。0 なら先頭から。
+    pub(crate) start_sec: f64,
+    /// `--ytdl-format` に渡す画質式。
+    pub(crate) ytdl_format: String,
+    /// `ytdl_hook-ytdl_path` に渡す yt-dlp のパス。None なら mpv の既定解決に任せる。
+    pub(crate) ytdlp_path: Option<String>,
+    /// PO Token（設定 `ytdlp.po_token`、FR-86・仕様決定 DK）。mpv が ytdl_hook
+    /// 経由で起動する yt-dlp へ `--ytdl-raw-options` で伝える値。
+    /// 呼び出し側で設定値を解決済み。None なら引数を付けない。
+    pub(crate) po_token: Option<String>,
+    /// `--script` に渡す wheel.lua のパス（app_data/mpv/wheel.lua）。
+    pub(crate) wheel_script: Option<PathBuf>,
+    /// `wheel-volume_delta` に渡す音量変化量。None なら Lua 既定（2）。
+    pub(crate) wheel_volume_delta: Option<String>,
+    /// PiP（最前面・枠なしの小窓）で起動するときの `--geometry` 値。
+    /// None なら通常ウィンドウで起動する（設計書 §4.5）。
+    pub(crate) pip_geometry: Option<String>,
+    /// PiP 小窓を動画のアスペクト比へ追従させるか（`pip.fit_aspect`、
+    /// 仕様決定 AL）。解決済みの値を受け取る。
+    pub(crate) pip_fit_aspect: bool,
+    /// `--tone-mapping` に渡す方式名（設定 `hdr.tone_mapping`、仕様決定 Y）。
+    /// None なら mpv 既定（auto）。
+    pub(crate) tone_mapping: Option<String>,
+    /// `--hdr-compute-peak` に渡す値（設定 `hdr.compute_peak`、仕様決定 Y）。
+    /// None なら mpv 既定（auto）。
+    pub(crate) hdr_compute_peak: Option<String>,
+    /// 空白区切りの追加 mpv 引数（設定 `mpv.extra_args`、仕様決定 Y）。
+    /// spawn 引数の末尾に置いて固定引数を上書きできるようにする。
+    pub(crate) extra_args: Option<String>,
+    /// `--screen` に渡すディスプレイ番号（設定 `window.screen` 由来、
+    /// FR-31・仕様決定 AZ）。呼び出し側でモニター名→列挙順へ解決済み。
+    /// None なら mpv 既定の配置に任せる。
+    pub(crate) screen: Option<u32>,
+    /// ストリーム読み取りタイムアウト（ミリ秒、設定 `mpv.network_timeout_ms`、
+    /// 仕様決定 BE）。0 なら引数を付けない（無効化）。
+    pub(crate) network_timeout_ms: u64,
+    /// `--hwdec` に渡す値（設定 `mpv.hwdec`、仕様決定 BE）。
+    /// 呼び出し側で受理集合へ解決済み。d3d11va 系で応答停止する環境への
+    /// 回避策として `no` を任意適用できるようにする設定。
+    pub(crate) hwdec: String,
+    /// `--log-file` の出力先ディレクトリ（アプリログと同じ場所、仕様決定 BE）。
+    /// None なら引数を付けない。
+    pub(crate) log_dir: Option<PathBuf>,
+    /// `--speed` に渡す初期再生速度（設定 `player.initial_speed`、
+    /// FR-39・仕様決定 BO）。呼び出し側で受理範囲へ解決済み。
+    pub(crate) initial_speed: f64,
+    /// `--volume` に渡す初期音量（設定 `player.initial_volume`、
+    /// FR-39・仕様決定 BO）。呼び出し側で受理範囲へ解決済み。
+    pub(crate) initial_volume: f64,
+}
+
+/// SpawnOptions から mpv の起動引数を組み立てる。初回 spawn と自動再起動
+/// （仕様決定 BE）の両方で同じ手順を使う。
+pub(super) fn mpv_args(
+    opts: &SpawnOptions,
+    socket_path: &Path,
+    log_file: Option<PathBuf>,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "--idle=yes".into(),
+        format!("--input-ipc-server={}", socket_path.display()),
+        "--ytdl=yes".into(),
+        format!("--ytdl-format={}", opts.ytdl_format),
+        "--hr-seek=yes".into(),
+        "--cache=yes".into(),
+        // HW デコード方式は設定 `mpv.hwdec`（仕様決定 BE、既定 auto-safe）。
+        // d3d11va がドライバ内で wedge する環境では `no` で回避できる
+        format!("--hwdec={}", opts.hwdec),
+        "--keep-open=yes".into(),
+        // 初期速度・初期音量（FR-39、仕様決定 BO）。稼働中インスタンスへの
+        // 速度・音量変更は従来どおりセッション限り（DB へ保存しない）
+        format!("--speed={}", opts.initial_speed),
+        format!("--volume={}", opts.initial_volume),
+        // アプリ識別のためタイトルに動画 ID を入れる
+        format!("--title={}-yt-browser", opts.video_id),
+    ];
+    // ネットワーク読み取りタイムアウト（仕様決定 BE）。0 は無効化として省略する。
+    // ffmpeg のプロトコル層オプションはマイクロ秒単位で、HLS デマクサが
+    // 内部で張るセグメント接続にも伝播する
+    if opts.network_timeout_ms > 0 {
+        args.push(format!(
+            "--stream-lavf-o-append=timeout={}",
+            opts.network_timeout_ms.saturating_mul(1000)
+        ));
+    }
+    // mpv 自身のログを常時保存して wedge 事象の直接証拠を残す（仕様決定 BE）
+    if let Some(path) = log_file {
+        args.push(format!("--log-file={}", path.display()));
+    }
+    // --script-opts はリスト型で、同じ指定を重ねると後が前を上書きする。
+    // そのため全エントリを 1 つのカンマ区切り値にまとめて渡す。
+    let mut script_opts = Vec::new();
+    if let Some(path) = &opts.ytdlp_path {
+        // 同梱 / システム混在環境でどちらを使うか確定させる（設計書 §4.1）
+        script_opts.push(format!("ytdl_hook-ytdl_path={path}"));
+    }
+    if let Some(delta) = &opts.wheel_volume_delta {
+        script_opts.push(format!("wheel-volume_delta={delta}"));
+    }
+    if !script_opts.is_empty() {
+        args.push(format!("--script-opts={}", script_opts.join(",")));
+    }
+    // PO Token（FR-86、仕様決定 DK）。ストリーム解決は mpv の ytdl_hook が
+    // 起動する yt-dlp が担うため、`ytdl-raw-options` 経由で yt-dlp 側へ
+    // `--extractor-args "youtube:po_token=<値>"` を伝える
+    // （mpv の key=value 形式で `extractor-args=<値>` とし、ytdl_hook が
+    // `--extractor-args <値>` へ展開する）
+    if let Some(arg) = crate::yt::po_token_extractor_arg(opts.po_token.as_deref()) {
+        args.push(format!("--ytdl-raw-options=extractor-args={arg}"));
+    }
+    if let Some(script) = &opts.wheel_script {
+        args.push(format!("--script={}", script.display()));
+    }
+    // 起動ディスプレイ（FR-31、仕様決定 AZ）。geometry の位置は
+    // 指定ディスプレイ上での相対座標として解釈される
+    if let Some(screen) = opts.screen {
+        args.push(format!("--screen={screen}"));
+    }
+    // PiP は起動時フラグで指定する（設計書 §4.5: ontop・枠なし・小窓配置）
+    if let Some(geo) = &opts.pip_geometry {
+        args.push("--ontop=yes".into());
+        args.push("--border=no".into());
+        args.push(format!("--geometry={geo}"));
+    }
+    // HDR 関連（仕様決定 Y）。値は呼び出し側で受理集合に検証済み
+    if let Some(tm) = &opts.tone_mapping {
+        args.push(format!("--tone-mapping={tm}"));
+    }
+    if let Some(cp) = &opts.hdr_compute_peak {
+        args.push(format!("--hdr-compute-peak={cp}"));
+    }
+    // 汎用追加引数は末尾に置き、必要なら固定引数を上書きできるようにする。
+    // 無効な引数は mpv の起動失敗として MpvError::Spawn の通知経路に乗る（暫定）
+    if let Some(extra) = &opts.extra_args {
+        args.extend(split_extra_args(extra));
+    }
+    args
+}
+
+/// mpv ログの出力パス（`<log_dir>/mpv-<アプリpid>-<instance>-<世代>.log`、
+/// 仕様決定 BE）。世代番号で再起動前の wedge 状態のログを温存する。
+pub(super) fn log_file_path(
+    opts: &SpawnOptions,
+    instance_id: u32,
+    generation: u32,
+) -> Option<PathBuf> {
+    opts.log_dir.as_ref().map(|dir| {
+        dir.join(format!(
+            "mpv-{}-{instance_id}-{generation}.log",
+            std::process::id()
+        ))
+    })
+}
+
+/// mpv ログファイルを事前に所有者限定権限（Unix: `0600`）で用意する（FR-95、仕様決定 EA）。
+/// `--verbose` 付きの yt-dlp 出力には認証付きプロキシ URL や PO Token が含まれ得るため、
+/// mpv が既定 umask で他ユーザーから読めるログファイルを作るのを防ぐ。
+/// 失敗時は mpv 自体の起動を止めず警告ログのみ残す。
+pub(super) fn prepare_mpv_log_file(path: &Path) {
+    if let Some(parent) = path.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            tracing::warn!(
+                path = %parent.display(),
+                error = %e,
+                "mpv ログディレクトリの作成に失敗"
+            );
+            return;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+        {
+            Ok(file) => {
+                if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %e,
+                        "mpv ログファイルの権限設定に失敗"
+                    );
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "mpv ログファイルの事前作成に失敗"
+                );
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+/// アプリ起動時に残しておく mpv ログの世代数（仕様決定 BE）。
+/// 再生・再起動のたびに新ファイルができるため、起動ごとに古い分を掃除して
+/// 無制限の蓄積を防ぐ。稼働中インスタンスのログを誤って消さないよう、
+/// spawn/respawn 時ではなく「まだ自アプリの mpv が存在しない」起動時にのみ
+/// 実行する。
+pub(crate) const MPV_LOG_KEEP: usize = 10;
+
+/// `log_dir` の `mpv-*.log` を更新時刻の新しい順に `keep` 件だけ残して掃除する。
+/// アプリ起動時（PlayerManager::new）からのみ呼ぶこと。稼働中の mpv が
+/// 書き込み中のログは消さないため、再生中・再起動中には呼ばない。
+/// 失敗しても起動は止めない（ベストエフォート）。署名入りストリーム URL
+/// が mpv のデバッグ出力へ残り得るため、保持数で露出範囲も抑える。
+pub(crate) fn prune_mpv_logs(dir: &Path, keep: usize) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut logs: Vec<(PathBuf, std::time::SystemTime)> = rd
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("mpv-") && n.ends_with(".log"))
+        })
+        .filter_map(|p| {
+            std::fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .ok()
+                .map(|t| (p, t))
+        })
+        .collect();
+    if logs.len() <= keep {
+        return;
+    }
+    logs.sort_by_key(|(_, t)| *t);
+    for (p, _) in logs.iter().take(logs.len() - keep) {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+/// `mpv.extra_args`（仕様決定 Y の汎用追加引数）を引数列へ分割する。
+/// 空白区切りに加えて `"..."` と `'...'` による空白保護だけを実装する
+/// （Devin Review BUG: 空白を含む ICC プロファイルパス等を渡せない問題への対応）。
+/// バックスラッシュはエスケープとして解釈しないため、Windows パスがそのまま書ける。
+/// 引用符は引数の先頭または `=` の直後でのみ引用開始とみなし、値の途中の
+/// アポストロフィ等はリテラルとして残す（`O'Brien` のようなパスを壊さないため）。
+/// 未終端の引用符は残り全体を 1 引数として扱う（mpv 側で起動失敗になる入力を
+/// ここで黙って潰さず、そのまま渡す方針）。
+pub(crate) fn split_extra_args(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut has_arg = false;
+    for c in input.chars() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                } else {
+                    cur.push(c);
+                }
+            }
+            None => {
+                // 引用開始は「引数の先頭」か「`=` の直後」のみ。
+                // 値の途中の引用符（O'Brien 等）はリテラルとして残す
+                if (c == '"' || c == '\'') && (cur.is_empty() || cur.ends_with('=')) {
+                    quote = Some(c);
+                    has_arg = true;
+                } else if c.is_whitespace() {
+                    if has_arg {
+                        out.push(std::mem::take(&mut cur));
+                        has_arg = false;
+                    }
+                } else {
+                    cur.push(c);
+                    has_arg = true;
+                }
+            }
+        }
+    }
+    if has_arg {
+        out.push(cur);
+    }
+    out
+}
+
+/// スクリーンショットの保存ファイル名（FR-38、仕様決定 BN）。
+/// `ytb-<videoId>-<yyyymmddHHMMSS>.png`。
+pub(crate) fn screenshot_file_name(video_id: &str, timestamp: &str) -> String {
+    format!("ytb-{video_id}-{timestamp}.png")
+}
+
+/// `video-params` プロパティから表示アスペクト比を取る（FR-19）。
+/// `aspect`（表示比率）を優先し、無効・未取得なら `dw`/`dh`、さらに
+/// `w`/`h` から算出する。各候補は正の有限値だけ受理し、非正値・非有限・
+/// 取得不能は次の候補へフォールバックする。
+pub(crate) fn video_aspect_of(data: &serde_json::Value) -> Option<f64> {
+    let dim_ratio = |w: Option<f64>, h: Option<f64>| match (w, h) {
+        (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some(w / h),
+        _ => None,
+    };
+    let f = |k: &str| data.get(k).and_then(|v| v.as_f64());
+    let valid = |a: Option<f64>| a.filter(|v| v.is_finite() && *v > 0.0);
+    valid(f("aspect"))
+        .or_else(|| dim_ratio(f("dw"), f("dh")))
+        .or_else(|| dim_ratio(f("w"), f("h")))
+}
+
+/// `track-list` プロパティ値から字幕（`type=sub`）トラックを抽出する
+/// （FR-40、仕様決定 BP）。id が整数として取れないエントリは落とす。
+/// mpv のエントリ形にない入力（配列以外・欠損フィールド）は空を返す。
+pub(crate) fn sub_tracks_of(data: &serde_json::Value) -> Vec<SubTrack> {
+    data.as_array()
+        .map(|list| {
+            list.iter()
+                .filter(|t| t.get("type").and_then(|v| v.as_str()) == Some("sub"))
+                .filter_map(|t| {
+                    let id = t.get("id").and_then(|v| v.as_i64())?;
+                    Some(SubTrack {
+                        id,
+                        title: t
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                        lang: t
+                            .get("lang")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `sid` プロパティ値を表示用の文字列へ正規化する（FR-40）。
+/// false（無効）は "no"、文字列（"auto" 等）はそのまま、数値はトラック ID の
+/// 文字列へ。取れない入力は空文字を返す（呼び出し側で無視する）。
+pub(crate) fn sid_of(data: &serde_json::Value) -> String {
+    match data {
+        serde_json::Value::Bool(false) | serde_json::Value::Null => "no".to_string(),
+        serde_json::Value::Bool(true) => "auto".to_string(),
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// `sub_track` アクションの `sid` 文字列を mpv へ渡す値へ変換する（FR-40）。
+/// "no"/"auto" は文字列、数字はトラック ID の数値として送る。
+/// 受理できない文字列は None（呼び出し側で送信を見送る）。
+pub(super) fn parse_sid(sid: &str) -> Option<serde_json::Value> {
+    match sid {
+        "no" | "auto" => Some(json!(sid)),
+        _ => sid.parse::<u64>().ok().map(|n| json!(n)),
+    }
+}
