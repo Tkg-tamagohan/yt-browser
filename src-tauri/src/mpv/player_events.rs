@@ -2,15 +2,24 @@
 use super::error_diag::{self, PlaybackErrorKind, YtdlErrorBuffer, END_MARKER_WAIT};
 use super::player::{EndedSignal, MpvPlayer, RetryAttempt, SponsorState};
 use super::player_args::video_aspect_of;
-use super::terminal::TerminalTracker;
 use super::IpcEvent;
 use crate::model::{PlayStatus, PlayerAction};
 use crate::util::lock;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::Emitter;
 use tokio::sync::{mpsc, watch};
+
+/// player へ注入するためのイベントポンプ起動関数。
+pub(super) fn event_pump_boxed(
+    player: Arc<MpvPlayer>,
+    rx: mpsc::Receiver<IpcEvent>,
+) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+    Box::pin(event_pump(player, rx))
+}
 
 /// IPC イベントを状態スナップショットと終了通知へ変換するループ。
 pub(super) async fn event_pump(player: Arc<MpvPlayer>, mut rx: mpsc::Receiver<IpcEvent>) {
@@ -163,43 +172,13 @@ pub(super) async fn wait_for_load_error_snapshot(
     Some(lock(ytdl_errors).snapshot())
 }
 
-/// 予約済み自動再送を実行してよいかの判定（FR-95、仕様決定 BJ・EA）。
-/// 表示用の `PlayStatus::Ended` は `--keep-open=no` の EOF 後に画質変更した際も残存し得るため、
-/// ロード世代の一致と IPC 未切断のみで判定する。
-pub(super) fn can_execute_load_retry(
-    current_load_gen: u64,
-    expected_load_gen: u64,
-    disconnected: bool,
-) -> bool {
-    current_load_gen == expected_load_gen && !disconnected
-}
-
+/// 予約済み自動再送を実行してよいかの判定は player 側で行う。
 /// `video_unavailable` は再送しても結果が変わらないため自動再送を省く（仕様決定 EA）。
 pub(super) fn should_retry_load_error(kind: PlaybackErrorKind) -> bool {
     kind != PlaybackErrorKind::VideoUnavailable
 }
 
-/// 連続再生の次項目読み込み前に `TerminalTracker` を整える純粋ヘルパ（FR-95）。
-/// `kept_open` が true（`eof-reached=true` 経由で旧ファイルが未アンロード）のときだけ
-/// `begin_replace()` を張ってから `clear_ended_reason()` し、`end-file(eof)`（`--keep-open=no`）や
-/// `end-file(error)` のように旧ファイルが既にアンロード済みの経路では `clear_ended_reason()` のみ行う。
-pub(super) fn prepare_terminal_for_continue(
-    terminal: &TerminalTracker,
-    reason: &str,
-    kept_open: bool,
-) -> bool {
-    if kept_open {
-        terminal.begin_replace();
-        terminal.clear_ended_reason();
-        return true;
-    }
-    if matches!(reason, "eof" | "error") {
-        terminal.clear_ended_reason();
-        terminal.mark_loading_started();
-    }
-    false
-}
-
+/// 連続再生の終端準備は player 側で行う。
 /// `file-loaded` 到達前の `end-file (reason="error")` を非同期で分類し、
 /// 再送予約または原因付き終端通知を実行する（FR-95、仕様決定 BJ・EA）。
 async fn handle_load_error(player: Arc<MpvPlayer>, expected_gen: u64) {
@@ -278,23 +257,7 @@ pub(super) enum SponsorSkipOutcome {
     Failed,
 }
 
-pub(super) fn apply_sponsor_segments_if_current(
-    sponsor: &Mutex<SponsorState>,
-    sponsor_gen: &AtomicU64,
-    current_video_id: &str,
-    expected_gen: u64,
-    expected_video_id: &str,
-    segments: Vec<crate::sponsor::ActiveSegment>,
-) -> bool {
-    let mut sp = lock(sponsor);
-    if sponsor_gen.load(Ordering::Acquire) != expected_gen || current_video_id != expected_video_id
-    {
-        return false;
-    }
-    sp.segments = segments;
-    true
-}
-
+/// SponsorBlock 区間の世代照合による差し込みは player 側で行う。
 /// 動画切替ロック（`video_switch_op`）と世代番号（`sponsor_gen`）を照合したうえで
 /// SponsorBlock のスキップシークを実行し、切替後動画への誤シークと状態汚染を防ぐ。
 pub(super) async fn execute_sponsor_skip<F, Fut, E>(

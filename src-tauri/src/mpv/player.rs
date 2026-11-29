@@ -9,16 +9,13 @@ pub(crate) use super::player_args::{
 };
 #[cfg(test)]
 pub(super) use super::player_args::{split_extra_args, video_aspect_of};
-use super::player_events::{
-    apply_sponsor_segments_if_current, can_execute_load_retry, event_pump,
-    prepare_terminal_for_continue,
-};
 #[cfg(test)]
 use super::player_events::{
     execute_sponsor_skip, should_retry_load_error, wait_for_load_error_snapshot, SponsorSkipOutcome,
 };
 use super::spawn::{ipc_endpoint, launch, loadfile_replace};
 use super::terminal::TerminalTracker;
+use super::IpcEvent;
 use super::{
     fit_pip_geometry, is_valid_pip_geometry, mpv_version_tuple, IpcClient, MpvError,
     DEFAULT_PIP_GEOMETRY, MIN_TILE_MPV_VERSION,
@@ -27,12 +24,14 @@ use crate::model::{PlayStatus, PlayerAction, PlayerState, QueueArmItem};
 use crate::util::lock;
 use serde_json::json;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::AppHandle;
-use tokio::sync::{broadcast, watch, RwLock};
+use tokio::sync::{broadcast, mpsc, watch, RwLock};
 use tokio::task::JoinHandle;
 
 /// quit 送信後、mpv の自発終了を待つ猶予。
@@ -175,6 +174,11 @@ pub(super) enum RetryAttempt {
     Exhausted,
 }
 
+/// IPC イベントポンプの開始関数。player はイベント変換の実装を直接参照せず、
+/// 起動側から注入された関数だけを呼ぶ（mpv 内サブモジュール循環の防止）。
+pub(super) type EventPumpFn =
+    fn(Arc<MpvPlayer>, mpsc::Receiver<IpcEvent>) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+
 /// mpv プロセス 1 台分の制御ハンドル。
 pub(crate) struct MpvPlayer {
     instance_id: u32,
@@ -185,6 +189,8 @@ pub(crate) struct MpvPlayer {
     /// イベントポンプ（IPC イベント→状態変換）。再起動で旧ポンプを abort して
     /// 新しい ev_rx 側へ張り替えるため、player 内部で所有する。
     pump: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+    /// イベントポンプ開始関数。実装は mpv モジュールの上位側から注入する。
+    event_pump_fn: EventPumpFn,
     /// wait/kill のため tokio Mutex で保持（async 文脈で &mut を取る）。
     child: tokio::sync::Mutex<tokio::process::Child>,
     socket_path: PathBuf,
@@ -385,6 +391,51 @@ pub(crate) struct SponsorState {
     pub(super) backoff: HashMap<usize, Instant>,
 }
 
+/// 再送予約が現在のロード世代と切断状態に照らして実行可能かを返す。
+fn can_execute_load_retry(
+    current_load_gen: u64,
+    expected_load_gen: u64,
+    disconnected: bool,
+) -> bool {
+    current_load_gen == expected_load_gen && !disconnected
+}
+
+/// 連続再生の次項目読み込み前に `TerminalTracker` を整える純粋ヘルパ（FR-95）。
+fn prepare_terminal_for_continue(
+    terminal: &TerminalTracker,
+    reason: &str,
+    kept_open: bool,
+) -> bool {
+    if kept_open {
+        terminal.begin_replace();
+        terminal.clear_ended_reason();
+        return true;
+    }
+    if matches!(reason, "eof" | "error") {
+        terminal.clear_ended_reason();
+        terminal.mark_loading_started();
+    }
+    false
+}
+
+/// 取得要求時の世代・動画 ID が現在と一致する場合のみ SponsorBlock 区間を差し込む。
+fn apply_sponsor_segments_if_current(
+    sponsor: &Mutex<SponsorState>,
+    sponsor_gen: &AtomicU64,
+    current_video_id: &str,
+    expected_gen: u64,
+    expected_video_id: &str,
+    segments: Vec<crate::sponsor::ActiveSegment>,
+) -> bool {
+    let mut sp = lock(sponsor);
+    if sponsor_gen.load(Ordering::Acquire) != expected_gen || current_video_id != expected_video_id
+    {
+        return false;
+    }
+    sp.segments = segments;
+    true
+}
+
 /// `load_video_inner` が `video_switch_op` 内で `TerminalTracker` を整える方式。
 enum LoadTerminalPrep<'a> {
     /// `switch_video`: 未アンロード時のみ replace 予約を張る。
@@ -401,6 +452,7 @@ impl MpvPlayer {
         instance_id: u32,
         socket_dir: &Path,
         opts: SpawnOptions,
+        event_pump_fn: EventPumpFn,
         app: AppHandle,
     ) -> Result<Arc<Self>, MpvError> {
         let socket_path = ipc_endpoint(socket_dir, instance_id);
@@ -420,6 +472,7 @@ impl MpvPlayer {
             instance_id,
             ipc: RwLock::new(ipc),
             pump: tokio::sync::Mutex::new(None),
+            event_pump_fn,
             child: tokio::sync::Mutex::new(child),
             socket_path,
             spawn_opts: Mutex::new(opts.clone()),
@@ -471,7 +524,8 @@ impl MpvPlayer {
         });
 
         // IPC イベント → 状態スナップショット/終了通知への変換ポンプ
-        *player.pump.lock().await = Some(tokio::spawn(event_pump(player.clone(), ev_rx)));
+        *player.pump.lock().await =
+            Some(tokio::spawn((player.event_pump_fn)(player.clone(), ev_rx)));
 
         // ファイルロード（レジューム位置つき）。mpv 0.38 で loadfile の引数形式が
         // 変わったため loadfile_replace が新旧両形式に対応する。
@@ -797,7 +851,7 @@ impl MpvPlayer {
         let _switch = self.video_switch_op.lock().await;
         *self.ipc.write().await = ipc;
         *self.child.lock().await = child;
-        *self.pump.lock().await = Some(tokio::spawn(event_pump(self.clone(), ev_rx)));
+        *self.pump.lock().await = Some(tokio::spawn((self.event_pump_fn)(self.clone(), ev_rx)));
 
         // 新プロセス用に終端トラッカーと SponsorBlock 状態を掃除する。
         // last_healthy は旧世代の file-loaded 時刻が残ると、新世代が

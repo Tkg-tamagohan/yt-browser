@@ -3,6 +3,7 @@ use super::player::{
     prune_mpv_logs, screenshot_file_name, EndedSignal, MpvPlayer, SpawnOptions, LOADING_GRACE,
     MAX_RESTARTS, MPV_LOG_KEEP, RECOVERY_WINDOW,
 };
+use super::player_events::event_pump_boxed;
 use super::{
     close_instance_on_end, close_on_eof_enabled, hwdec_mode, initial_speed, initial_volume,
     is_valid_hdr_compute_peak, is_valid_pip_geometry, is_valid_tone_mapping, network_timeout_ms,
@@ -210,7 +211,14 @@ impl PlayerManager {
                     .flatten(),
             ),
         };
-        let player = MpvPlayer::spawn(id, &self.socket_dir, opts, self.app.clone()).await?;
+        let player = MpvPlayer::spawn(
+            id,
+            &self.socket_dir,
+            opts,
+            event_pump_boxed,
+            self.app.clone(),
+        )
+        .await?;
         // 再生開始時点で履歴行を確保（タイトルは media-title 変化で追従）。
         // emitter 起動前に行うことで、`player://state` 受信直後の `playing_channel` や
         // 進捗保存より先に履歴行が存在し、手動削除による保存抑止も解除された状態を保証する。
