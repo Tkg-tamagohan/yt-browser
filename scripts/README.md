@@ -8,6 +8,7 @@
 | スクリプト | 用途 |
 |------------|------|
 | `check_docs_consistency.py` | docs ↔ コードの整合チェック（CI の consistency ジョブと同一） |
+| `rust_cycle_check.py` | Rust モジュールの 3 層逆参照とファイル分割を含む循環依存の静的検査（check 19） |
 | `ci_changes.py` | CI の変更ファイル判定とジョブスキップ用出力生成（`changes` ジョブ） |
 | `bump_version.py` | バージョン 4 箇所の一括更新（リリース準備用・`--expect-tag` でタグ照合） |
 | `make_latest_json.py` | リリースワークフローの `latest.json` 生成 |
