@@ -341,12 +341,14 @@ describe("SV-03: saveOptionalRangeSetting の空欄・範囲外・競合動作",
 describe("SV-04: saveSettingBatch の途中失敗時の部分コミット確定", () => {
   test("後続キーが例外終了しても先行して保存成功したキーのみ onCommitted が呼ばれる", async () => {
     const committed: string[] = [];
+    const writes: string[] = [];
     let theme = "light";
     let lang = "en";
 
     await expect(
       saveSettingBatch(
         async (key) => {
+          writes.push(key);
           if (key === "ui.language") {
             throw new Error("db busy");
           }
@@ -369,6 +371,7 @@ describe("SV-04: saveSettingBatch の途中失敗時の部分コミット確定"
       ),
     ).rejects.toThrow("db busy");
 
+    expect(writes).toEqual(["ui.theme", "ui.language"]);
     expect(committed).toEqual(["ui.theme"]);
   });
 });
