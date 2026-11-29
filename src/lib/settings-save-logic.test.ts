@@ -378,6 +378,7 @@ describe("SV-04: saveSettingBatch の途中失敗時の部分コミット確定"
   test("先行する書き込みが完了するまで次の書き込みを開始しない", async () => {
     const writes: string[] = [];
     let releaseFirst: (() => void) | undefined;
+    let firstCompleted = false;
     const entries = ["ui.theme", "ui.language"].map((key) => ({
       key,
       snapshot: key,
@@ -392,6 +393,10 @@ describe("SV-04: saveSettingBatch の途中失敗時の部分コミット確定"
           await new Promise<void>((resolve) => {
             releaseFirst = resolve;
           });
+          firstCompleted = true;
+        }
+        if (key === "ui.language") {
+          expect(firstCompleted).toBe(true);
         }
       },
       entries,
