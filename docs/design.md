@@ -1252,7 +1252,7 @@ OAuth 認証や Google アカウント連携を持たない方針（仕様決定
 未設定時、キー無効時、タイムアウト時、クォータ上限到達時は既存の `InnerTube` と `yt-dlp` のみにフォールバックする。
 
 `ytapi` は Check 19（§2）に従って `crate::model` と `crate::util` のみに依存する純粋リーフドメインモジュールとし、他ドメインや上位層（`lib`、`commands`、`error`）を参照しない。
-共用する型と判定関数（`BroadcastStatus`、`MetaSnapshot`、`classify_kind`、`classify_broadcast_meta`）は `innertube/mod.rs` から `model/mod.rs` へ移設し、時刻変換（`iso_utc`、`iso8601_ms`）と新規の ISO 8601 継続時間パーサ `parse_iso8601_duration`（`P0D`、`PT0S`、`P#DT#H#M#S` に対応し、外部クレートを使わずオーバーフローを検査）は `util.rs` へ集約する。
+共用する型と判定関数（`BroadcastStatus`、`MetaSnapshot`、`classify_kind`、`classify_broadcast_meta`）は `innertube/mod.rs` から `model/parse.rs` へ移設し、時刻変換（`iso_utc`、`iso8601_ms`）と新規の ISO 8601 継続時間パーサ `parse_iso8601_duration`（`P0D`、`PT0S`、`P#DT#H#M#S` に対応し、外部クレートを使わずオーバーフローを検査）は `util.rs` へ集約する。
 
 本番のベース URL はコード内定数 `https://www.googleapis.com/youtube/v3` に固定し、中継サーバーやベース URL の設定キーは設けない。
 モックサーバー向けのベース URL 差し替えは `#[cfg(test)]` ビルドに限定し、設定ダンプの取り込み経由で第三者 URL へ API キーが送出される経路を塞ぐ。
@@ -1345,8 +1345,8 @@ DB マイグレーション `v26` で `playlists` テーブルに `source_list_i
   `playlist_sync` は画面遷移や再選択を起こさないよう `library://playlists_changed` を送出しない。
 - 非破壊差分追記トランザクション（`db/library.rs`）：`playlist_sync_apply` は単一 SQLite トランザクション内で `import_dump` と同じ排他区間で加算される `import_epoch` および `source_list_id` の一致を照合（不一致時は `DbError::StaleSync` で中止し、通信中のバックアップ復元による別リストへの混入を防ぐ）したうえで、`playlist_add_many_tx`（`playlist_add_many_inner` と共有）を呼び、既存最大の次位置 `COALESCE(MAX(position) + 1, 0)` から未登録の `video_id` のみを `INSERT OR IGNORE` で末尾追記し、`video_upsert_with_published`（`COALESCE` により既存の非 NULL `published_at` を保持）でメタを補強したうえで `playlists.synced_at` を更新する。
   この方式により、ローカルの並べ替え順（FR-11）、手動で追加した動画、既存項目の位置（削除による空き番を含む）、および `queue_state.current_index` は書き換わらない（削除履歴テーブルは保持しないため、YouTube 側に残っている動画をローカル削除済みの場合は未登録扱いとして末尾へ再追加される）。
-- エクスポート互換性と検証（`db/export.rs`）：`ExportPlaylist` へ `#[serde(default, skip_serializing_if = "Option::is_none")]` 付きで `source_list_id` と `synced_at` を追加し、`EXPORT_FORMAT_VERSION = 1` を維持して旧形式 JSON との相互運用を保つ。
-  `validate_dump` では `source_list_id` の `is_playlist_source_id` 判定と `synced_at` の長さ上限（1〜64 バイト）および `util::iso8601_ms` 解析可能性を検査して不正値を拒否する。
+- エクスポート互換性と検証（`db/export.rs`）：`ExportPlaylist` の JSON へ `#[serde(default, skip_serializing_if = "Option::is_none")]` 付きで `sourceListId` と `syncedAt` を追加し、`EXPORT_FORMAT_VERSION = 1` を維持して旧形式 JSON との相互運用を保つ。
+  `validate_dump` では `sourceListId` の `is_playlist_source_id` 判定と `syncedAt` の長さ上限（1〜64 バイト）および `util::iso8601_ms` 解析可能性を検査して不正値を拒否する。
 - フロントエンド UI とページング整合（`src/lib/LibraryPlaylists.svelte`、`src/lib/library-page.svelte.ts`）：右ペインに `class:hidden={selectedPlaylist === null || selectedPlaylist.sourceListId === null}` による常時マウント（FR-80）の詳細ヘッダを配置し、項目をすべてローカル削除した後の空表示状態でも「同期」ボタンと `fmtDateTime(selectedPlaylist?.syncedAt)` による最終同期日時を表示する。
   `syncPlaylist` は `syncingId` による二重実行抑止と `listsReq` / `itemsReq` 世代ガードを持ち、`selectedId === plId && res.addedCount > 0 && (!plHasMore || plTailDirty)` のとき `afterPosition: null` から安全に再取得する（`removeItem` は末尾要素削除時に `plTailPos` を繰り下げて `plTailDirty` を立て、100 件ちょうどのリストで末尾削除後に同期して同じ位置番号が再利用されても取りこぼさない）。
   `addedCount > PL_PAGE` または `plTailDirty` 時は `limit` 指定で `plHasMore` を維持し、削除取り消し（`playlist_item_restore`）は `playlist_remove` が付与した `import_epoch` 照合と `syncReloadPromise`・`restoringIds`（ボタン無効化連動）で同期再取得と整合させる。
@@ -1685,7 +1685,8 @@ CREATE INDEX idx_videos_feed_broadcast
 
 ### 9.1 エラー型の棲み分け（技術方針 L）
 
-モジュールごとに thiserror の enum（`MpvError`、`YtError`、`FeedError`、`DbError`、`DiagError`、`InnerTubeError`、`SponsorError`、`IpcError`、`YtApiError`）を持ち、`commands` 層で `UiError` へ変換して UI には `{ code, message }` に直列化して返す。
+モジュールごとに thiserror の enum（`MpvError`、`YtError`、`FeedError`、`DbError`、`DiagError`、`InnerTubeError`、`SponsorError`、`IpcError`、`YtApiError`）を持ち、通常のコマンド失敗は `commands` 層で `UiError` へ変換して UI には `{ code, message }` に直列化して返す。
+YouTube Data API v3 の失敗は用途に応じて扱いを分け、接続テストは失敗を含めて `YtApiTestOutcome` で返し、プレイリスト取得では対象不在と公式 API 障害またはクォータ超過を区別して後者をフォールバックへ回す。
 ポーラー系の長命タスクは連続失敗回数を追跡し、失敗内容を整形したメッセージとして `feed://status` や `chat://status` の劣化通知に変換する。
 
 ### 9.2 YouTube 仕様変更への構造

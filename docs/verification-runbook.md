@@ -84,10 +84,15 @@ if ($rc -ne 0) { exit $rc }
 cargo test --locked --bin yt-browser; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 cargo test --locked --doc; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Set-Location ..
-& powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File 'scripts\test_windows_signing_ci.ps1'; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 pnpm.cmd check; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 pnpm.cmd test; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-pnpm.cmd build
+pnpm.cmd build; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue | Where-Object { $_.FullName -like '*\x64\signtool.exe' } | Select-Object -First 1
+if ($signtool) {
+  & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File 'scripts\test_windows_signing_ci.ps1'; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+} else {
+  Write-Host 'signtool.exe が見つからないため署名スクリプト検証を省略します'
+}
 ```
 
 Windows 環境で WebView2 CDP スモークを実行する手順は [scripts/README.md](../scripts/README.md) を参照する。
@@ -194,23 +199,26 @@ Windows は `--no-suppress-nm` 付き開発版またはビルド版、Linux は�
 #### `V-13`: チャットポップアップの自動クローズ（仮採番）
 
 対象は `src-tauri/src/chat/popup.rs`、`src-tauri/src/chat/poller.rs`、`src-tauri/src/mpv/manager.rs`、`src/lib/SettingsChatPopupSection.svelte` である（Phase 88、FR-93、仕様決定 DV）。
-まず設定画面の「チャットポップアップ」節で `chat.popup_close_on_end`（既定 `on`）を切り替え、チャットポップアップを開いた状態でライブ配信終了（またはリプレイ遷移）、アーカイブの EOF 終了、手動クローズ、連続再生と `player_switch` による別動画切替を試す。
-さらに同じ動画を複数プレイヤーで再生した状態での片側終了、リプレイ末尾到達、および `off` 設定時の各終了動作も確認する。
-期待結果として、設定変更が再起動なしで即時反映され、`on` のときはライブ終了時と他プレイヤー残存なしのアーカイブ終了時および別動画切替時にポップアップが自動クローズすること。
-一方で複数プレイヤーが同動画を再生している間の片側終了、リプレイ末尾到達、および `off` 設定時はポップアップが開いたまま維持されることも確認する。
+まず設定画面の「チャットポップアップ」節で `chat.popup_close_on_end`（既定 `on`）を切り替え、あわせて `player.close_on_eof`（既定 `off`）を `on` と `off` の両方で試す。
+チャットポップアップを開いた状態でライブ配信終了（またはリプレイ遷移）、アーカイブの EOF 終了、手動クローズ、連続再生と `player_switch` による別動画切替を試し、同じ動画を複数プレイヤーで再生した状態での片側終了とリプレイ末尾到達も確認する。
+期待結果として、設定変更が再起動なしで即時反映され、`chat.popup_close_on_end=on` のときはライブ終了時と別動画切替時にポップアップが自動クローズすること。
+アーカイブ EOF では `player.close_on_eof=on` の場合だけ再生終了としてポップアップが閉じ、`player.close_on_eof=off` の場合は再生窓が残るためポップアップも開いたまま維持されること。
+複数プレイヤーが同動画を再生している間の片側終了、リプレイ末尾到達、および `chat.popup_close_on_end=off` 設定時もポップアップが開いたまま維持されることを確認する。
 
 #### `V-14`: `#ops-import-btn` の OS ダイアログ経由インポートと再同期（仮採番）
 
 対象は `src/lib/SettingsOpsSection.svelte`、`src/lib/library-page.svelte.ts`、`src-tauri/src/commands/system.rs`、`src-tauri/src/db/export.rs` である（Phase 89、FR-94、仕様決定 DX）。
-`data_export` で書き出したダンプ、または検証用の有効な JSON ダンプを用意し、保護 4 キー（`ytdlp.po_token`、`ytdlp.path`、`mpv.extra_args`、`setup.deps_shown`）へテスト用の現在値を保存しておく。
+既存データを消さない隔離環境で検証する。
+`data_export` で書き出したダンプを複製し、チャンネル、カテゴリ、設定、プレイリストの少なくとも 1 件ずつへ現在の DB と異なる差分を入れる。
+さらに保護 4 キー（`ytdlp.po_token`、`ytdlp.path`、`mpv.extra_args`、`setup.deps_shown`）には、隔離環境へ保存した現在値と異なるテスト値をダンプ側へ入れておく。
 そのうえで設定画面の `#ops-import-btn` を押し、OS のファイル選択ダイアログ経由でダンプを取り込んで `handleImported` を発火させる。
 期待結果として、画面リロードを行わずに DB サイズ表示、カテゴリ一覧、プレイリストキュー一覧が取り込み内容へ再同期され、ローカル保護 4 キーの値がダンプ側の内容で上書きされず維持されること。
 
 #### `V-15`: 再生開始失敗の原因別エラー通知とログフォルダ起動（仮採番）
 
 対象は `src-tauri/src/mpv/error_diag.rs`、`src-tauri/src/commands/diag.rs`、`src/lib/playback-error-logic.ts`、`src/lib/PlayerCards.svelte` である（Phase 90、FR-95、仕様決定 EA）。
-`deno` 無効化（JS チャレンジ解決失敗）、配信開始前、オフライン環境など複数の失敗条件を再現して動画を再生し、通知から `/settings?section=deps` への導線とログフォルダを開く導線を試す。
-また設定画面やエラー導線から専用コマンド `diag_open_log_dir` を呼び出す。
+`deno` 無効化（JS チャレンジ解決失敗）、配信開始前、オフライン環境など複数の失敗条件を再現して動画を再生し、通知から `/settings?section=deps` への導線を試す。
+「ログフォルダを開く」は `unknown` 系の失敗通知でだけ表示されるため、原因不明の失敗条件を再現するか、開発者ツールなどから専用コマンド `diag_open_log_dir` を直接呼び出して導線を検証する。
 期待結果として、失敗原因に応じた 7 カテゴリの通知が 12 秒表示および手動閉じるボタン（`×`）付きで現れて通知履歴へ記録され、`diag_open_log_dir` により OS のファイルマネージャでアプリログディレクトリが正しく開くこと。
 
 #### `V-16`: フィード画面のライブ中と配信予定の表示および自動追従（仮採番）
@@ -223,9 +231,10 @@ Windows は `--no-suppress-nm` 付き開発版またはビルド版、Linux は�
 #### `V-17`: YouTube Data API v3 キー設定、1 unit 接続テスト、秘匿保護（仮採番）
 
 対象は `src-tauri/src/ytapi/mod.rs`、`src-tauri/src/db/export.rs`、`src-tauri/src/diag.rs`、`src/lib/SettingsDepsSection.svelte` である（Phase 92、FR-97、仕様決定 EC）。
-設定画面の「依存コマンド」節で有効な実 API キーを入力し、単一 `<input>` の表示切替、保存差分パネルでの `***` マスク表示、状態バッジ確認、および `videos.list` 1 unit 接続テストボタンを実行する。
-続いてデータエクスポート（`data_export`）と診断情報 zip エクスポート（`diag_export`）を実行し、出力ファイルの中身を確認する。
-期待結果として、接続テストが成功し、データエクスポート JSON に `youtube.api_key` が含まれず、診断 zip 内の全ファイルおよびアプリログで API キーが `***` へ伏せ字化されていること。
+設定画面の「依存コマンド」節で有効な実 API キーを入力し、単一 `<input>` の表示切替、保存差分パネルでの `***` マスク表示、状態バッジ確認を行ってからキーを保存する。
+保存後に `videos.list` 1 unit 接続テストボタンを実行し、続いてデータエクスポート（`data_export`）と診断情報 zip エクスポート（`diag_export`）を実行して出力ファイルの中身を確認する。
+期待結果として、接続テストが成功し、データエクスポート JSON に `youtube.api_key` キー自体が含まれないこと。
+診断 zip 内の `settings.json` と残りのファイル、およびアプリログでは、API キーの値が `***` へ伏せ字化されていることを別々に判定する。
 
 #### `V-18`: 公式 API 優先のメタ遅延解決、ライブ待機、単発 4 経路とフォールバック（仮採番）
 
@@ -237,23 +246,28 @@ Windows は `--no-suppress-nm` 付き開発版またはビルド版、Linux は�
 #### `V-19`: 公式 API 優先の `@handle` 購読とプレイリスト取り込み（仮採番）
 
 対象は `src-tauri/src/ytapi/mod.rs`、`src-tauri/src/commands/feed.rs`、`src-tauri/src/commands/library.rs` である（Phase 94、FR-99、仕様決定 EE）。
-有効な API キーを設定し、かつ `yt-dlp` を一時的に利用不可にした状態で実在する `@handle` のチャンネル購読と存在しない `@handle` の購読を試す。
-さらに標準プレイリスト URL の取り込み、`WL` や `RD` などの個人用または自動生成リストの取り込み、およびクォータ上限到達時の取り込みを実行する。
-期待結果として、`yt-dlp` 不在でも実在 `@handle` 購読と標準プレイリスト取り込み（投稿日時補完と非公開項目除外を含む）が成功し、存在しないハンドルは `NotFound` エラーとなり、`WL` や `RD` 系およびクォータ上限時は `yt-dlp` へフォールバックすること。
+有効な API キーを設定し、かつ `yt-dlp` を一時的に利用不可にした状態で実在する `@handle` のチャンネル購読、存在しない `@handle` の購読、および標準プレイリスト URL の取り込みを試す。
+その後 `yt-dlp` を利用可能な状態へ戻してから、`WL` や `RD` などの個人用または自動生成リストの取り込み、およびクォータ上限到達時の取り込みを実行する。
+期待結果として、`yt-dlp` 不在でも実在 `@handle` 購読と標準プレイリスト取り込み（投稿日時補完と非公開項目除外を含む）が成功し、存在しないハンドルは `NotFound` エラーとなること。
+`yt-dlp` を戻した後段では、`WL` や `RD` 系およびクォータ上限時に `yt-dlp` へフォールバックすることを確認する。
 
 #### `V-20`: 公式 API 優先のキーワード検索と `video_desc` フィルタ補完（仮採番）
 
 対象は `src-tauri/src/ytapi/mod.rs`、`src-tauri/src/commands/search.rs`、`src-tauri/src/filter/mod.rs`、`src/routes/search/+page.svelte` である（Phase 95、FR-100、仕様決定 EF）。
 有効な API キーを設定し、`yt-dlp` を利用不可にした状態でキーワード検索と 10 分以内の「さらに読み込む」を実行する。
-あわせて説明文対象（`video_desc`）の NG フィルタを設定して一致動画の除外有無を確かめ、さらに検索枠（`Search`）または共通枠（`Shared`）の上限状態での挙動を確認する。
-期待結果として、`yt-dlp` 不在でも検索とセッション再利用による追加読み込みが動作し、`video_desc` ルールが評価され、検索枠超過時でも共通枠を使う他機能が停止せず `yt-dlp` へ独立フォールバックすること。
+あわせて説明文対象（`video_desc`）の NG フィルタを設定して一致動画の除外有無を確かめる。
+その後 `yt-dlp` を利用可能な状態へ戻してから、検索枠（`Search`）だけが上限へ達した場合と共通枠（`Shared`）も上限へ達した場合を分けて確認する。
+期待結果として、`yt-dlp` 不在でも検索とセッション再利用による追加読み込みが動作し、`video_desc` ルールが評価されること。
+検索枠だけが閉じた場合は共通枠で説明文補強を行いつつ `yt-dlp` へ独立フォールバックし、共通枠も閉じた場合は説明文補強なしで検索を継続すること。
 
 #### `V-21`: 取り込み済みプレイリストの差分追記手動同期（仮採番）
 
 対象は `src-tauri/src/commands/library.rs`、`src-tauri/src/db/library.rs`、`src/lib/LibraryPlaylists.svelte`、`src/lib/library-page.svelte.ts` である（Phase 96、FR-101、仕様決定 EG）。
 標準プレイリストおよび `WL` や `RD` などのフォールバック対象を取り込んだあと、手動で順番を入れ替え、手動で動画を追加し、一部を削除し、連続再生キューも途中位置へ進めた状態を作る。
-その状態でリモート側に新規動画が追加された想定（または別端末での追加後）でライブラリ画面の「同期」ボタンを押し、さらに全件削除して空になった状態でも「同期」を実行する。
-期待結果として、既存のローカル並べ替え順、手動追加項目、連続再生キューの現在位置が壊れずに新規動画のみが末尾へ追記され、全件削除後の空状態からも同期が成功して最終同期日時が更新されること。
+その状態でリモート側へ新規動画を追加し（または別端末で追加し）、ライブラリ画面の「同期」ボタンを押す。
+あわせてローカルで削除したがリモート側には残っている動画がある状態でも同期し、さらに全件削除して空になった状態でも「同期」を実行する。
+期待結果として、既存のローカル並べ替え順、手動追加項目、連続再生キューの現在位置が壊れず、リモートで新たに追加された動画と、ローカル削除後もリモートへ残っている動画の両方が末尾へ追記されること。
+全件削除後の空状態からも同期が成功して最終同期日時が更新されること。
 
 ### 過年度フェーズ再検証（Phase 75: 診断エクスポートと通知履歴）
 
