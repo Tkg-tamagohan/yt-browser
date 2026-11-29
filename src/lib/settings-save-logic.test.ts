@@ -7,7 +7,9 @@
 // SV-06: parseSettingsFormState の 35 キー変換・境界値・既定値フォールバック・秘匿値トリム
 // SV-07: saveToggleSettings / saveStringSettings / saveOptionalRangeSettings のテーブル駆動保存
 // SV-08: saveDirectSetting の DB 成功直後スナップショット確定と保存中競合検出
+// SV-09: 設定画面の保存キー順がリファクタ前の SETTING_KEYS 順から変わらない
 import { describe, expect, test } from "vitest";
+import settingsPageSource from "../routes/settings/+page.svelte?raw";
 import { TONE_MAPPING_MPV } from "./i18n";
 import { PIP_GEOMETRY_DEFAULT } from "./pip";
 import { QUALITY_PRESETS } from "./quality";
@@ -773,5 +775,24 @@ describe("SV-08: 直接保存のスナップショット確定と競合検出", 
     ).rejects.toThrow("db error");
     expect(committed).toBe("0");
     expect(unsaved).toEqual(["feed"]);
+  });
+});
+
+
+describe("SV-09: 設定画面の保存順序", () => {
+  test("save 内のキー出現順は SETTING_KEYS の従来順と一致する", () => {
+    const source = settingsPageSource;
+    const start = source.indexOf("async function save");
+    const end = source.indexOf("async function refreshYtApiStatus", start);
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    const saveBody = source.slice(start, end);
+
+    const positions = SETTING_KEYS.map((key) => {
+      const pos = saveBody.indexOf(`"${key}"`);
+      expect(pos, `${key} が save 内に無い`).toBeGreaterThanOrEqual(0);
+      return pos;
+    });
+    expect(positions).toEqual([...positions].sort((a, b) => a - b));
   });
 });

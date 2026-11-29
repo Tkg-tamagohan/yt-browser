@@ -1501,10 +1501,11 @@ describe("library-page playlist sync", () => {
     it("loadMoreItems は重複 videoId を除いて追記し plHasMore を更新する", async () => {
       const pl = makePlaylist({ id: 62, itemCount: 102 });
       const page1 = makeEntries(100, "dup");
+      const movedExistingEntry = { ...page1[50], position: 100 };
       const page2WithOverlap = [
-        page1[99],
-        makeEntry(100, "dup00000100"),
-        makeEntry(101, "dup00000101"),
+        movedExistingEntry,
+        makeEntry(101, "dup00000100"),
+        makeEntry(102, "dup00000101"),
       ];
       invokeMock.mockImplementation(
         (cmd: string, args?: { afterPosition?: number | null }) => {

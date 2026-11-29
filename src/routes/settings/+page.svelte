@@ -29,11 +29,10 @@
     normalizeOptionalRaw,
     parseSettingsFormState,
     saveDirectSetting,
-    saveOptionalRangeSettings,
+    saveOptionalRangeSetting,
     saveSettingBatch,
     saveStringSetting,
-    saveStringSettings,
-    saveToggleSettings,
+    saveToggleSetting,
     validateAutoReadDays,
     validateWheelDelta,
     type BatchEntry,
@@ -231,7 +230,7 @@
         }
       }
 
-      // 2. sponsor.categories
+      // 2. sponsor.categories / sponsor.show_segments
       const sponsorChanged = SPONSOR_CATEGORIES.some(
         (c) => form.sponsorActions[c] !== savedSnapshot.sponsorActions[c],
       );
@@ -251,6 +250,23 @@
           () => notify(t("settings.failed", { message: "sponsor.categories" })),
         );
         if (!ok) {
+          invalid = true;
+        }
+      }
+      if (form.sponsorShowSegments !== savedSnapshot.sponsorShowSegments) {
+        const snapShow = form.sponsorShowSegments;
+        if (
+          !(await saveToggleSetting(
+            setSetting,
+            "sponsor.show_segments",
+            snapShow,
+            () => form.sponsorShowSegments,
+            () => notify(t("settings.failed", { message: "sponsor.show_segments" })),
+            () => {
+              savedSnapshot.sponsorShowSegments = snapShow;
+            },
+          ))
+        ) {
           invalid = true;
         }
       }
@@ -283,10 +299,45 @@
         }
       }
 
-      // 4. pip.geometry（空欄時は既定値へ戻す）
+      // 4. pip.*（仕様決定 AJ・AL）
+      if (form.pipDefault !== savedSnapshot.pipDefault) {
+        const snap = form.pipDefault;
+        if (
+          !(await saveToggleSetting(
+            setSetting,
+            "pip.default",
+            snap,
+            () => form.pipDefault,
+            () => notify(t("settings.pip.unsaved")),
+            () => {
+              savedSnapshot.pipDefault = snap;
+            },
+          ))
+        ) {
+          invalid = true;
+        }
+      }
+      if (form.pipFitAspect !== savedSnapshot.pipFitAspect) {
+        const snap = form.pipFitAspect;
+        if (
+          !(await saveToggleSetting(
+            setSetting,
+            "pip.fit_aspect",
+            snap,
+            () => form.pipFitAspect,
+            () => notify(t("settings.pip.unsaved")),
+            () => {
+              savedSnapshot.pipFitAspect = snap;
+            },
+          ))
+        ) {
+          invalid = true;
+        }
+      }
       if (form.pipGeometry.trim() !== savedSnapshot.pipGeometry.trim()) {
         const geo = form.pipGeometry.trim();
         if (!geo) {
+          // 空欄は既定値へのリセット。保存成功後に画面値も戻す
           const ok = await saveDirectSetting(
             setSetting,
             "pip.geometry",
@@ -322,9 +373,6 @@
           failKey(`pip.geometry: ${geo}`);
         }
       }
-
-      // PiP 画質式は ui.confirm_unsaved より先に保存する。
-      // リファクタ前の副作用順序を保ち、途中失敗時に残る設定を変えない
       if (form.pipQuality.trim() !== savedSnapshot.pipQuality.trim()) {
         const snap = form.pipQuality.trim();
         if (
@@ -343,7 +391,58 @@
         }
       }
 
-      // 5. feed.auto_read_days（FR-64・仕様決定 CO）
+      // 5. feed.*（仕様決定 AP・FR-58/CI・FR-64/CO）
+      if (form.feedShowShorts !== savedSnapshot.feedShowShorts) {
+        const snap = form.feedShowShorts;
+        if (
+          !(await saveToggleSetting(
+            setSetting,
+            "feed.show_shorts",
+            snap,
+            () => form.feedShowShorts,
+            () => notify(t("settings.feed.unsaved")),
+            () => {
+              savedSnapshot.feedShowShorts = snap;
+            },
+          ))
+        ) {
+          invalid = true;
+        }
+      }
+      if (form.feedNotifyNew !== savedSnapshot.feedNotifyNew) {
+        const snap = form.feedNotifyNew;
+        if (
+          !(await saveToggleSetting(
+            setSetting,
+            "feed.notify_new",
+            snap,
+            () => form.feedNotifyNew,
+            () => notify(t("settings.feed.unsaved")),
+            () => {
+              savedSnapshot.feedNotifyNew = snap;
+            },
+          ))
+        ) {
+          invalid = true;
+        }
+      }
+      if (form.feedAutoReadPlayed !== savedSnapshot.feedAutoReadPlayed) {
+        const snap = form.feedAutoReadPlayed;
+        if (
+          !(await saveToggleSetting(
+            setSetting,
+            "feed.auto_read_played",
+            snap,
+            () => form.feedAutoReadPlayed,
+            () => notify(t("settings.feed.unsaved")),
+            () => {
+              savedSnapshot.feedAutoReadPlayed = snap;
+            },
+          ))
+        ) {
+          invalid = true;
+        }
+      }
       if (form.feedAutoReadDays !== savedSnapshot.feedAutoReadDays) {
         const adSnapshot = form.feedAutoReadDays;
         const adRes = validateAutoReadDays(adSnapshot);
@@ -369,180 +468,225 @@
         }
       }
 
-      // 6. 真偽値（on/off）設定の一括保存（記述子テーブル駆動）
-      if (
-        !(await saveToggleSettings(setSetting, [
-          {
-            key: "sponsor.show_segments",
-            getCurrent: () => form.sponsorShowSegments,
-            getSaved: () => savedSnapshot.sponsorShowSegments,
-            onUnsaved: () =>
-              notify(t("settings.failed", { message: "sponsor.show_segments" })),
-            onCommitted: (v) => {
-              savedSnapshot.sponsorShowSegments = v;
+      // 6. live_wait.action / ui.shortcuts
+      if (form.liveWaitAction !== savedSnapshot.liveWaitAction) {
+        const snap = form.liveWaitAction;
+        if (
+          !(await saveStringSetting(
+            setSetting,
+            "live_wait.action",
+            snap,
+            () => form.liveWaitAction,
+            () => notify(t("settings.livewait.unsaved")),
+            () => {
+              savedSnapshot.liveWaitAction = snap;
             },
-          },
-          {
-            key: "pip.default",
-            getCurrent: () => form.pipDefault,
-            getSaved: () => savedSnapshot.pipDefault,
-            onUnsaved: () => notify(t("settings.pip.unsaved")),
-            onCommitted: (v) => {
-              savedSnapshot.pipDefault = v;
+          ))
+        ) {
+          invalid = true;
+        }
+      }
+      if (form.shortcutsOn !== savedSnapshot.shortcutsOn) {
+        const snap = form.shortcutsOn;
+        if (
+          !(await saveToggleSetting(
+            setSetting,
+            "ui.shortcuts",
+            snap,
+            () => form.shortcutsOn,
+            () => notify(t("settings.shortcuts.unsaved")),
+            () => {
+              savedSnapshot.shortcutsOn = snap;
             },
-          },
-          {
-            key: "pip.fit_aspect",
-            getCurrent: () => form.pipFitAspect,
-            getSaved: () => savedSnapshot.pipFitAspect,
-            onUnsaved: () => notify(t("settings.pip.unsaved")),
-            onCommitted: (v) => {
-              savedSnapshot.pipFitAspect = v;
-            },
-          },
-          {
-            key: "feed.show_shorts",
-            getCurrent: () => form.feedShowShorts,
-            getSaved: () => savedSnapshot.feedShowShorts,
-            onUnsaved: () => notify(t("settings.feed.unsaved")),
-            onCommitted: (v) => {
-              savedSnapshot.feedShowShorts = v;
-            },
-          },
-          {
-            key: "feed.notify_new",
-            getCurrent: () => form.feedNotifyNew,
-            getSaved: () => savedSnapshot.feedNotifyNew,
-            onUnsaved: () => notify(t("settings.feed.unsaved")),
-            onCommitted: (v) => {
-              savedSnapshot.feedNotifyNew = v;
-            },
-          },
-          {
-            key: "feed.auto_read_played",
-            getCurrent: () => form.feedAutoReadPlayed,
-            getSaved: () => savedSnapshot.feedAutoReadPlayed,
-            onUnsaved: () => notify(t("settings.feed.unsaved")),
-            onCommitted: (v) => {
-              savedSnapshot.feedAutoReadPlayed = v;
-            },
-          },
-          {
-            key: "ui.shortcuts",
-            getCurrent: () => form.shortcutsOn,
-            getSaved: () => savedSnapshot.shortcutsOn,
-            onUnsaved: () => notify(t("settings.shortcuts.unsaved")),
-            onCommitted: (v) => {
-              savedSnapshot.shortcutsOn = v;
-            },
-          },
-          {
-            key: "chat.popup_show_author",
-            getCurrent: () => form.chatShowAuthor,
-            getSaved: () => savedSnapshot.chatShowAuthor,
-            onUnsaved: () => notify(t("settings.chatpopup.unsaved")),
-            onCommitted: (v) => {
-              savedSnapshot.chatShowAuthor = v;
-            },
-          },
-          {
-            key: "chat.popup_close_on_end",
-            getCurrent: () => form.chatCloseOnEnd,
-            getSaved: () => savedSnapshot.chatCloseOnEnd,
-            onUnsaved: () => notify(t("settings.chatpopup.unsaved")),
-            onCommitted: (v) => {
-              savedSnapshot.chatCloseOnEnd = v;
-            },
-          },
-          {
-            key: "player.navigate_on_play",
-            getCurrent: () => form.navigateOnPlay,
-            getSaved: () => savedSnapshot.navigateOnPlay,
-            onUnsaved: () => notify(t("settings.player.unsaved")),
-            onCommitted: (v) => {
-              savedSnapshot.navigateOnPlay = v;
-            },
-          },
-          {
-            key: "player.close_on_eof",
-            getCurrent: () => form.closeOnEof,
-            getSaved: () => savedSnapshot.closeOnEof,
-            onUnsaved: () => notify(t("settings.window.unsaved")),
-            onCommitted: (v) => {
-              savedSnapshot.closeOnEof = v;
-            },
-          },
-          {
-            key: "ui.confirm_unsaved",
-            getCurrent: () => form.confirmUnsaved,
-            getSaved: () => savedSnapshot.confirmUnsaved,
-            onUnsaved: () => notify(t("settings.ui.unsaved")),
-            onCommitted: (v) => {
-              savedSnapshot.confirmUnsaved = v;
-            },
-          },
-        ]))
-      ) {
-        invalid = true;
+          ))
+        ) {
+          invalid = true;
+        }
       }
 
-      // 7. 任意入力・範囲付き数値設定の一括保存（記述子テーブル駆動）
-      if (
-        !(await saveOptionalRangeSettings(setSetting, [
-          {
-            key: "chat.popup_font_size",
-            getCurrentRaw: () => form.chatFontSize,
-            getSavedRaw: () => savedSnapshot.chatFontSize,
-            min: 10,
-            max: 32,
-            onFailed: (raw) => failKey(`chat.popup_font_size: ${raw}`),
-            onUnsaved: () => notify(t("settings.chatpopup.unsaved")),
-            onCommitted: (v) => {
-              savedSnapshot.chatFontSize = v;
+      // 7. chat.popup_*（FR-68、仕様決定 CS）
+      if (form.chatShowAuthor !== savedSnapshot.chatShowAuthor) {
+        const snap = form.chatShowAuthor;
+        if (
+          !(await saveToggleSetting(
+            setSetting,
+            "chat.popup_show_author",
+            snap,
+            () => form.chatShowAuthor,
+            () => notify(t("settings.chatpopup.unsaved")),
+            () => {
+              savedSnapshot.chatShowAuthor = snap;
             },
-          },
-          {
-            key: "chat.popup_opacity",
-            getCurrentRaw: () => form.chatOpacity,
-            getSavedRaw: () => savedSnapshot.chatOpacity,
-            min: 0.2,
-            max: 1.0,
-            onFailed: (raw) => failKey(`chat.popup_opacity: ${raw}`),
-            onUnsaved: () => notify(t("settings.chatpopup.unsaved")),
-            onCommitted: (v) => {
-              savedSnapshot.chatOpacity = v;
+          ))
+        ) {
+          invalid = true;
+        }
+      }
+      if (form.chatFontSize.trim() !== savedSnapshot.chatFontSize.trim()) {
+        const snap = form.chatFontSize.trim();
+        if (
+          !(await saveOptionalRangeSetting(
+            setSetting,
+            "chat.popup_font_size",
+            snap,
+            () => form.chatFontSize,
+            10,
+            32,
+            (raw) => failKey(`chat.popup_font_size: ${raw}`),
+            () => notify(t("settings.chatpopup.unsaved")),
+            () => {
+              savedSnapshot.chatFontSize = snap;
             },
-          },
-          {
-            key: "player.initial_speed",
-            getCurrentRaw: () => form.initialSpeed,
-            getSavedRaw: () => savedSnapshot.initialSpeed,
-            min: 0.25,
-            max: 4.0,
-            onFailed: (raw) => failKey(`player.initial_speed: ${raw}`),
-            onUnsaved: () => notify(t("settings.player.unsaved")),
-            onCommitted: (v) => {
-              savedSnapshot.initialSpeed = v === "" ? undefined : Number(v);
+          ))
+        ) {
+          invalid = true;
+        }
+      }
+      if (form.chatOpacity.trim() !== savedSnapshot.chatOpacity.trim()) {
+        const snap = form.chatOpacity.trim();
+        if (
+          !(await saveOptionalRangeSetting(
+            setSetting,
+            "chat.popup_opacity",
+            snap,
+            () => form.chatOpacity,
+            0.2,
+            1.0,
+            (raw) => failKey(`chat.popup_opacity: ${raw}`),
+            () => notify(t("settings.chatpopup.unsaved")),
+            () => {
+              savedSnapshot.chatOpacity = snap;
             },
-          },
-          {
-            key: "player.initial_volume",
-            getCurrentRaw: () => form.initialVolume,
-            getSavedRaw: () => savedSnapshot.initialVolume,
-            min: 0,
-            max: 130,
-            onFailed: (raw) => failKey(`player.initial_volume: ${raw}`),
-            onUnsaved: () => notify(t("settings.player.unsaved")),
-            onCommitted: (v) => {
-              savedSnapshot.initialVolume = v === "" ? undefined : Number(v);
+          ))
+        ) {
+          invalid = true;
+        }
+      }
+      if (form.chatCloseOnEnd !== savedSnapshot.chatCloseOnEnd) {
+        const snap = form.chatCloseOnEnd;
+        if (
+          !(await saveToggleSetting(
+            setSetting,
+            "chat.popup_close_on_end",
+            snap,
+            () => form.chatCloseOnEnd,
+            () => notify(t("settings.chatpopup.unsaved")),
+            () => {
+              savedSnapshot.chatCloseOnEnd = snap;
             },
-          },
-        ]))
-      ) {
-        invalid = true;
+          ))
+        ) {
+          invalid = true;
+        }
       }
 
-      // 8. ui.theme / ui.density / ui.language（FR-76・FR-77・FR-81、DA・DB・DF）
+      // 8. player.*（FR-39/BO、FR-92/DU）
+      if (
+        normalizeOptionalRaw(form.initialSpeed) !==
+        normalizeOptionalRaw(savedSnapshot.initialSpeed)
+      ) {
+        const snap = form.initialSpeed;
+        const committed =
+          snap !== undefined && Number.isFinite(snap) ? snap : undefined;
+        if (
+          !(await saveOptionalRangeSetting(
+            setSetting,
+            "player.initial_speed",
+            snap,
+            () => form.initialSpeed,
+            0.25,
+            4.0,
+            (raw) => failKey(`player.initial_speed: ${raw}`),
+            () => notify(t("settings.player.unsaved")),
+            () => {
+              savedSnapshot.initialSpeed = committed;
+            },
+          ))
+        ) {
+          invalid = true;
+        }
+      }
+      if (
+        normalizeOptionalRaw(form.initialVolume) !==
+        normalizeOptionalRaw(savedSnapshot.initialVolume)
+      ) {
+        const snap = form.initialVolume;
+        const committed =
+          snap !== undefined && Number.isFinite(snap) ? snap : undefined;
+        if (
+          !(await saveOptionalRangeSetting(
+            setSetting,
+            "player.initial_volume",
+            snap,
+            () => form.initialVolume,
+            0,
+            130,
+            (raw) => failKey(`player.initial_volume: ${raw}`),
+            () => notify(t("settings.player.unsaved")),
+            () => {
+              savedSnapshot.initialVolume = committed;
+            },
+          ))
+        ) {
+          invalid = true;
+        }
+      }
+      if (form.navigateOnPlay !== savedSnapshot.navigateOnPlay) {
+        const snap = form.navigateOnPlay;
+        if (
+          !(await saveToggleSetting(
+            setSetting,
+            "player.navigate_on_play",
+            snap,
+            () => form.navigateOnPlay,
+            () => notify(t("settings.player.unsaved")),
+            () => {
+              savedSnapshot.navigateOnPlay = snap;
+            },
+          ))
+        ) {
+          invalid = true;
+        }
+      }
+
+      // 9. window.screen / player.close_on_eof（FR-31/AZ・FR-43/BS）
+      if (form.windowScreen !== savedSnapshot.windowScreen) {
+        const snap = form.windowScreen;
+        if (
+          !(await saveStringSetting(
+            setSetting,
+            "window.screen",
+            snap,
+            () => form.windowScreen,
+            () => notify(t("settings.window.unsaved")),
+            () => {
+              savedSnapshot.windowScreen = snap;
+            },
+          ))
+        ) {
+          invalid = true;
+        }
+      }
+      if (form.closeOnEof !== savedSnapshot.closeOnEof) {
+        const snap = form.closeOnEof;
+        if (
+          !(await saveToggleSetting(
+            setSetting,
+            "player.close_on_eof",
+            snap,
+            () => form.closeOnEof,
+            () => notify(t("settings.window.unsaved")),
+            () => {
+              savedSnapshot.closeOnEof = snap;
+            },
+          ))
+        ) {
+          invalid = true;
+        }
+      }
+
+      // 10. ui.theme / ui.density / ui.language / ui.confirm_unsaved
+      // （FR-76・FR-77・FR-81・FR-91、DA・DB・DF・DT）
       const uiEntries: BatchEntry[] = [];
       const snapTheme = form.uiTheme;
       const snapDensity = form.uiDensity;
@@ -588,8 +732,25 @@
           invalid = true;
         }
       }
+      if (form.confirmUnsaved !== savedSnapshot.confirmUnsaved) {
+        const snap = form.confirmUnsaved;
+        if (
+          !(await saveToggleSetting(
+            setSetting,
+            "ui.confirm_unsaved",
+            snap,
+            () => form.confirmUnsaved,
+            () => notify(t("settings.ui.unsaved")),
+            () => {
+              savedSnapshot.confirmUnsaved = snap;
+            },
+          ))
+        ) {
+          invalid = true;
+        }
+      }
 
-      // 9. hdr.tone_mapping / hdr.compute_peak（選択肢 ID を TONE_MAPPING_MPV で変換）
+      // 11. hdr.tone_mapping / hdr.compute_peak（選択肢 ID を TONE_MAPPING_MPV で変換）
       const hdrEntries: BatchEntry[] = [];
       const snapTone = form.toneMapping;
       const snapPeak = form.computePeak;
@@ -626,7 +787,24 @@
         }
       }
 
-      // 10. mpv.network_timeout_ms（非負整数の独自検証）
+      // 12. mpv.extra_args / mpv.network_timeout_ms / mpv.hwdec（仕様決定 Y・BE）
+      if (form.mpvExtraArgs.trim() !== savedSnapshot.mpvExtraArgs.trim()) {
+        const snap = form.mpvExtraArgs.trim();
+        if (
+          !(await saveStringSetting(
+            setSetting,
+            "mpv.extra_args",
+            snap,
+            () => form.mpvExtraArgs.trim(),
+            () => notify(t("settings.hdr.unsaved")),
+            () => {
+              savedSnapshot.mpvExtraArgs = snap;
+            },
+          ))
+        ) {
+          invalid = true;
+        }
+      }
       if (
         normalizeOptionalRaw(form.mpvNetworkTimeout) !==
         normalizeOptionalRaw(savedSnapshot.mpvNetworkTimeout)
@@ -657,82 +835,77 @@
           }
         }
       }
+      if (form.mpvHwdec !== savedSnapshot.mpvHwdec) {
+        const snap = form.mpvHwdec;
+        if (
+          !(await saveStringSetting(
+            setSetting,
+            "mpv.hwdec",
+            snap,
+            () => form.mpvHwdec,
+            () => notify(t("settings.hdr.unsaved")),
+            () => {
+              savedSnapshot.mpvHwdec = snap;
+            },
+          ))
+        ) {
+          invalid = true;
+        }
+      }
 
-      // 11. 文字列設定の一括保存（記述子テーブル駆動）
+      // 13. ytdlp.path / ytdlp.po_token / youtube.api_key（FR-72/CW・FR-86/DK・FR-97/EC）
+      if (form.ytdlpPath.trim() !== savedSnapshot.ytdlpPath.trim()) {
+        const snap = form.ytdlpPath.trim();
+        if (
+          !(await saveStringSetting(
+            setSetting,
+            "ytdlp.path",
+            snap,
+            () => form.ytdlpPath.trim(),
+            () => notify(t("settings.deps.unsaved")),
+            () => {
+              savedSnapshot.ytdlpPath = snap;
+            },
+          ))
+        ) {
+          invalid = true;
+        }
+      }
+      if (form.poToken.trim() !== savedSnapshot.poToken.trim()) {
+        const snap = form.poToken.trim();
+        if (
+          !(await saveStringSetting(
+            setSetting,
+            "ytdlp.po_token",
+            snap,
+            () => form.poToken.trim(),
+            () => notify(t("settings.deps.unsaved")),
+            () => {
+              savedSnapshot.poToken = snap;
+            },
+          ))
+        ) {
+          invalid = true;
+        }
+      }
       let ytApiKeySaved = false;
-      if (
-        !(await saveStringSettings(setSetting, [
-          {
-            key: "live_wait.action",
-            getCurrent: () => form.liveWaitAction,
-            getSaved: () => savedSnapshot.liveWaitAction,
-            onUnsaved: () => notify(t("settings.livewait.unsaved")),
-            onCommitted: (v) => {
-              savedSnapshot.liveWaitAction = v;
+      if (form.youtubeApiKey.trim() !== savedSnapshot.youtubeApiKey.trim()) {
+        const snap = form.youtubeApiKey.trim();
+        if (
+          !(await saveStringSetting(
+            setSetting,
+            "youtube.api_key",
+            snap,
+            () => form.youtubeApiKey.trim(),
+            () => notify(t("settings.deps.unsaved")),
+            () => {
+              savedSnapshot.youtubeApiKey = snap;
             },
-          },
-          {
-            key: "window.screen",
-            getCurrent: () => form.windowScreen,
-            getSaved: () => savedSnapshot.windowScreen,
-            onUnsaved: () => notify(t("settings.window.unsaved")),
-            onCommitted: (v) => {
-              savedSnapshot.windowScreen = v;
-            },
-          },
-          {
-            key: "mpv.extra_args",
-            trim: true,
-            getCurrent: () => form.mpvExtraArgs,
-            getSaved: () => savedSnapshot.mpvExtraArgs,
-            onUnsaved: () => notify(t("settings.hdr.unsaved")),
-            onCommitted: (v) => {
-              savedSnapshot.mpvExtraArgs = v;
-            },
-          },
-          {
-            key: "mpv.hwdec",
-            getCurrent: () => form.mpvHwdec,
-            getSaved: () => savedSnapshot.mpvHwdec,
-            onUnsaved: () => notify(t("settings.hdr.unsaved")),
-            onCommitted: (v) => {
-              savedSnapshot.mpvHwdec = v;
-            },
-          },
-          {
-            key: "ytdlp.path",
-            trim: true,
-            getCurrent: () => form.ytdlpPath,
-            getSaved: () => savedSnapshot.ytdlpPath,
-            onUnsaved: () => notify(t("settings.deps.unsaved")),
-            onCommitted: (v) => {
-              savedSnapshot.ytdlpPath = v;
-            },
-          },
-          {
-            key: "ytdlp.po_token",
-            trim: true,
-            getCurrent: () => form.poToken,
-            getSaved: () => savedSnapshot.poToken,
-            onUnsaved: () => notify(t("settings.deps.unsaved")),
-            onCommitted: (v) => {
-              savedSnapshot.poToken = v;
-            },
-          },
-          {
-            key: "youtube.api_key",
-            trim: true,
-            getCurrent: () => form.youtubeApiKey,
-            getSaved: () => savedSnapshot.youtubeApiKey,
-            onUnsaved: () => notify(t("settings.deps.unsaved")),
-            onCommitted: (v) => {
-              savedSnapshot.youtubeApiKey = v;
-              ytApiKeySaved = true;
-            },
-          },
-        ]))
-      ) {
-        invalid = true;
+          ))
+        ) {
+          invalid = true;
+        }
+        ytApiKeySaved = true;
       }
       if (ytApiKeySaved) {
         ytApiTestState = null;
