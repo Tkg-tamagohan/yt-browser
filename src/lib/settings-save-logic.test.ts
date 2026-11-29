@@ -797,5 +797,14 @@ describe("SV-09: 設定画面の保存順序", () => {
       return pos;
     });
     expect(positions).toEqual([...positions].sort((a, b) => a - b));
+
+    // 書き込み開始順は save 内の呼び出し順に依存する。呼び出しが await 無しで
+    // 後回しにされると SV-04 のバッチ内順序検証だけでは全体順を保証できない。
+    for (const name of ["saveDirectSetting", "saveSettingBatch"] as const) {
+      for (const m of saveBody.matchAll(new RegExp(`${name}\\(`, "g"))) {
+        const prefix = saveBody.slice(Math.max(0, m.index - 30), m.index);
+        expect(prefix, `${name} は await して呼ぶ`).toMatch(/await\s*$/);
+      }
+    }
   });
 });
