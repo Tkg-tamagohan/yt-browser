@@ -7,6 +7,8 @@ mod bookmark;
 mod channels;
 pub(crate) mod export;
 mod feed;
+mod feed_meta;
+mod feed_sql;
 mod filters;
 mod history;
 mod library;
@@ -29,13 +31,12 @@ use thiserror::Error;
 
 pub use channels::PollTarget;
 pub use library::PlaylistImportItem;
-// IngestOutcome は戻り値型としてのみ使われ外部から名前参照されないが、
-// 公開面（crate::db::IngestOutcome）を維持するため re-export する。
+// IngestOutcome と BroadcastRefreshTarget は戻り値型としてのみ使われ外部から名前参照されないが、
+// 公開面（crate::db::IngestOutcome 等）を維持するため re-export する。
 #[allow(unused_imports)]
-pub use feed::{
-    BroadcastRefreshTarget, IngestOutcome, MetaResolveTarget, NewVideo, ResolveMetaParams,
-    SubscribeArgs, FEED_LIST_LIMIT,
-};
+pub use feed::{IngestOutcome, NewVideo, SubscribeArgs, FEED_LIST_LIMIT};
+#[allow(unused_imports)]
+pub use feed_meta::{BroadcastRefreshTarget, MetaResolveTarget, ResolveMetaParams};
 
 #[derive(Debug, Error)]
 pub enum DbError {
