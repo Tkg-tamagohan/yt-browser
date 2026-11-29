@@ -374,6 +374,37 @@ describe("SV-04: saveSettingBatch の途中失敗時の部分コミット確定"
     expect(writes).toEqual(["ui.theme", "ui.language"]);
     expect(committed).toEqual(["ui.theme"]);
   });
+
+  test("先行する書き込みが完了するまで次の書き込みを開始しない", async () => {
+    const writes: string[] = [];
+    let releaseFirst: (() => void) | undefined;
+    const entries = ["ui.theme", "ui.language"].map((key) => ({
+      key,
+      snapshot: key,
+      getCurrent: () => key,
+      onCommitted: () => {},
+    }));
+
+    const pending = saveSettingBatch(
+      async (key) => {
+        writes.push(key);
+        if (key === "ui.theme") {
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve;
+          });
+        }
+      },
+      entries,
+      () => {},
+    );
+
+    expect(writes).toEqual(["ui.theme"]);
+    await Promise.resolve();
+    expect(writes).toEqual(["ui.theme"]);
+    releaseFirst?.();
+    await expect(pending).resolves.toBe(true);
+    expect(writes).toEqual(["ui.theme", "ui.language"]);
+  });
 });
 
 describe("SV-05: youtube.api_key の onCommitted スナップショット更新", () => {
@@ -801,7 +832,7 @@ describe("SV-09: 設定画面の保存順序", () => {
     // 書き込み開始順は save 内の呼び出し順に依存する。呼び出しが await 無しで
     // 後回しにされると SV-04 のバッチ内順序検証だけでは全体順を保証できない。
     for (const name of ["saveDirectSetting", "saveSettingBatch"] as const) {
-      for (const m of saveBody.matchAll(new RegExp(`${name}\\(`, "g"))) {
+      for (const m of saveBody.matchAll(new RegExp(`${name}\\s*\\(`, "g"))) {
         const prefix = saveBody.slice(Math.max(0, m.index - 30), m.index);
         expect(prefix, `${name} は await して呼ぶ`).toMatch(/await\s*$/);
       }
