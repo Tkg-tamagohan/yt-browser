@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Rust モジュールの循環依存と 3 層一方向依存（check 19）の静的検査。
 
-対象は上位層・ドメイン層・下位共有層の逆参照と、トップレベルのドメイン
-モジュール間に生じる循環依存である。`mpv/player.rs` と `mpv/player_events.rs`
-のような同一ドメイン内部のファイル分割は、この検査で禁止するドメイン間
-循環そのものではない。
+対象は上位層・ドメイン層・下位共有層の逆参照に加え、トップレベルの
+モジュール間および同一ドメイン内部のファイル分割サブモジュール間に生じる
+2 ノード以上の循環依存である。`mpv/player.rs` と `mpv/player_events.rs`
+のような相互参照も、層方向を満たす場合でも禁止する。
 
 scripts/check_docs_consistency.py から切り出した独立モジュールで、
 Python 標準ライブラリのみを使用して循環インポートなしに単体でも動作する。
@@ -2676,6 +2676,71 @@ def _is_rust_test_file(rel: Path) -> bool:
     return rel.stem == "tests" or rel.stem.endswith("_tests")
 
 
+_RUST_CRATE_PATH_RE = re.compile(r"\bcrate::((?:r#)?[^\W\d]\w*(?:::(?:r#)?[^\W\d]\w*)*)")
+_RUST_SUPER_PATH_RE = re.compile(r"\bsuper::((?:r#)?[^\W\d]\w*)")
+
+
+def _rust_file_module_node(rel: Path) -> str:
+    """ファイルが定義する Rust モジュールの論理パスを返す。"""
+    parts = list(rel.parts)
+    if rel.name == "mod.rs":
+        parts = parts[:-1]
+    else:
+        parts[-1] = Path(parts[-1]).stem
+    return "/".join(parts)
+
+
+def _rust_super_parent_node(rel: Path) -> list[str]:
+    """ファイルの直接モジュールから見た super の解決先パーツを返す。"""
+    parts = list(rel.parts)
+    if rel.name == "mod.rs":
+        # <domain>/mod.rs 自身が <domain> モジュールなので super はその親
+        return parts[:-2]
+    return parts[:-1]
+
+
+def _resolve_rust_file_module(
+    candidate_parts: list[str], known_file_mods: set[str]
+) -> str | None:
+    """crate/super 参照パスを、存在する最も深いファイルモジュールノードへ解決する。"""
+    cleaned = [part.removeprefix("r#") for part in candidate_parts if part]
+    for end in range(len(cleaned), 0, -1):
+        candidate = "/".join(cleaned[:end])
+        if candidate in known_file_mods:
+            return candidate
+    return None
+
+
+def _extract_rust_file_module_edges(
+    cleaned: str, rel: Path, known_file_mods: set[str]
+) -> set[str]:
+    """同一ドメイン内のファイル分割を含む、ファイルモジュール間参照先を抽出する簡易走査。"""
+    src_node = _rust_file_module_node(rel)
+    targets: set[str] = set()
+    for m in _RUST_CRATE_PATH_RE.finditer(cleaned):
+        parts = [seg.removeprefix("r#") for seg in m.group(1).split("::")]
+        dst = _resolve_rust_file_module(parts, known_file_mods)
+        if (
+            dst is not None
+            and dst != src_node
+            and not dst.startswith(src_node + "/")
+            and not src_node.startswith(dst + "/")
+        ):
+            targets.add(dst)
+    super_parent = _rust_super_parent_node(rel)
+    for m in _RUST_SUPER_PATH_RE.finditer(cleaned):
+        ident = m.group(1).removeprefix("r#")
+        dst = _resolve_rust_file_module([*super_parent, ident], known_file_mods)
+        if (
+            dst is not None
+            and dst != src_node
+            and not dst.startswith(src_node + "/")
+            and not src_node.startswith(dst + "/")
+        ):
+            targets.add(dst)
+    return targets
+
+
 def _find_rust_cycles(adj: dict[str, set[str]]) -> list[tuple[str, ...]]:
     """有向グラフ内の 2 ノード以上の基本循環を最小ノード先頭で列挙する。"""
     nodes = sorted(adj)
@@ -2751,6 +2816,7 @@ def check_rust_module_cycles(
         }
 
     adj: dict[str, set[str]] = {}
+    file_adj: dict[str, set[str]] = {}
     reported_reverse: set[tuple[str, str]] = set()
     checked_files = 0
 
@@ -2763,6 +2829,9 @@ def check_rust_module_cycles(
             cleaned = _strip_cfg_test_items(
                 _blank_rust_comments_and_strings(raw)
             )
+        known_file_mods = {_rust_file_module_node(r) for _, r, _, _ in prod_files}
+        for dst_file_mod in _extract_rust_file_module_edges(cleaned, rel, known_file_mods):
+            file_adj.setdefault(_rust_file_module_node(rel), set()).add(dst_file_mod)
         root_known = known_modules if top_mod == "lib" else None
         root_types = lib_root_type_items if top_mod == "lib" else None
         for raw_dst, line_no, ref_kind, ref_cfg in _extract_rust_crate_targets_with_cfgs(
@@ -2827,6 +2896,8 @@ def check_rust_module_cycles(
 
     for cycle in _find_rust_cycles(adj):
         f.error(f"Rust モジュール循環依存: {' -> '.join([*cycle, cycle[0]])}")
+    for cycle in _find_rust_cycles(file_adj):
+        f.error(f"Rust サブモジュール循環依存: {' -> '.join([*cycle, cycle[0]])}")
 
     if f.worst() == OK:
         f.ok(

@@ -1491,6 +1491,27 @@ jobs:
         )
         self.assertIn("crate::beta::b();", stripped_fallback)
 
+    def test_sc06_rust_submodule_file_cycles(self) -> None:
+        files = {
+            "lib.rs": "pub mod mpv;\n",
+            "mpv/mod.rs": "pub mod player; pub mod player_events;\n",
+            "mpv/player.rs": "use super::player_events::event_pump;\n",
+            "mpv/player_events.rs": "use super::player::MpvPlayer;\n",
+        }
+        self._assert_rust_cycles_error(
+            files,
+            "Rust サブモジュール循環依存: mpv/player -> mpv/player_events -> mpv/player",
+        )
+
+        acyclic = {
+            "lib.rs": "pub mod mpv;\n",
+            "mpv/mod.rs": "pub mod player; pub mod player_events;\n",
+            "mpv/player.rs": "use super::player_args::SpawnOptions;\n",
+            "mpv/player_args.rs": "pub struct SpawnOptions;\n",
+            "mpv/player_events.rs": "use super::player_args::SpawnOptions;\n",
+        }
+        self._assert_rust_cycles_ok(acyclic)
+
     def test_sc06_rust_inline_mod_super_depth(self) -> None:
         base_files = {
             "chat/mod.rs": "use crate::mpv::ipc;\npub mod popup { pub struct PopupGeometry; pub fn f() {} }\n",
@@ -2228,6 +2249,34 @@ jobs:
                 "saveToggleSetting に空の onCommitted コールバックが渡されている",
             ),
             (
+                "skill_url_then_missing_repo_path",
+                {
+                    ".devin/skills/sample-skill/SKILL.md": (
+                        "---\nname: sample-skill\ndescription: desc\n---\n"
+                        "`https://example.com`、`docs/missing.md` を参照\n"
+                    )
+                },
+                "docs/missing.md",
+            ),
+            (
+                "empty_on_committed_method_syntax",
+                {
+                    "src/routes/settings/+page.svelte": (
+                        "<script>const e = { onCommitted() {} };</script>\n"
+                    )
+                },
+                "空の onCommitted コールバックがある",
+            ),
+            (
+                "empty_on_committed_after_regex",
+                {
+                    "src/routes/settings/+page.svelte": (
+                        "<script>const quote = /['’]/; const e = { onCommitted: () => {} };</script>\n"
+                    )
+                },
+                "空の onCommitted コールバックがある",
+            ),
+            (
                 "empty_on_committed_prop",
                 {
                     "src/routes/settings/+page.svelte": (
@@ -2307,6 +2356,33 @@ jobs:
                     "src/routes/settings/+page.svelte": (
                         "<script>const sample = 'onCommitted: () => {}';"
                         "const e = { onCommitted: () => { snap = true; } };</script>\n"
+                    )
+                },
+            ),
+            (
+                "yaml_comment_then_indented_description",
+                {
+                    ".devin/skills/sample-skill/SKILL.md": (
+                        "---\nname: sample-skill\ndescription: # 注釈\n"
+                        "  開発環境を起動する手順\n---\n"
+                        "参照: docs/spec.md\n"
+                    )
+                },
+            ),
+            (
+                "regex_and_division_before_nonempty_callback",
+                {
+                    "src/routes/settings/+page.svelte": (
+                        "<script>const quote = /['’]/; const div = 10 / 2;"
+                        "const e = { onCommitted: () => { snap = true; } };</script>\n"
+                    )
+                },
+            ),
+            (
+                "nonempty_method_syntax",
+                {
+                    "src/routes/settings/+page.svelte": (
+                        "<script>const e = { onCommitted() { snap = true; } };</script>\n"
                     )
                 },
             ),

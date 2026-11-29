@@ -562,7 +562,10 @@ async fn cfg_request_times_out_when_server_stalls() {
         format!("http://{addr}/api"),
         Duration::from_millis(80),
     );
-    let err = tube.cfg().await.unwrap_err();
+    let err = tokio::time::timeout(Duration::from_secs(2), tube.cfg())
+        .await
+        .expect("cfg の timeout 回帰で試験が停止しました")
+        .unwrap_err();
     match err {
         InnerTubeError::Http(e) => assert!(e.is_timeout()),
         other => panic!("expected Http timeout, got {other:?}"),

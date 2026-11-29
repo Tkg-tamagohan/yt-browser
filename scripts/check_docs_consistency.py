@@ -1785,7 +1785,7 @@ _SAVE_HELPER_ON_COMMITTED_IDX = {
     "saveStringSetting": 5,
     "saveOptionalRangeSetting": 8,
 }
-_EXTERNAL_URL_RE = re.compile(r"https?://[^\s)\]>\"']+")
+_EXTERNAL_URL_RE = re.compile(r"https?://[^\s)\]>\"'`]+")
 
 
 def _strip_yaml_inline_comment(value: str) -> str:
@@ -1835,12 +1835,70 @@ def _mask_ts_strings_preserve_keys(text: str) -> str:
     プロパティキーとして使われる "onCommitted" / 'onCommitted' だけは検出のため残す。
     テンプレートリテラルも式を含めて文字列として扱う簡易実装で、check 20 の
     空コールバック検出における文字列由来の誤検出を防ぐ目的に限定する。
+    正規表現リテラルは文字クラス内の引用符を文字列開始と誤認しないよう、
+    直前の意味のあるトークンから regex 開始と判断できる場合に一つのトークンとして読み飛ばす。
     """
     out = list(text)
     i = 0
     n = len(text)
+
+    def prev_significant(pos: int) -> str:
+        j = pos - 1
+        while j >= 0 and text[j].isspace():
+            j -= 1
+        return text[j] if j >= 0 else ""
+
+    def regex_context(pos: int) -> bool:
+        prev = prev_significant(pos)
+        if prev == "":
+            return True
+        if prev in "=([{,:;!&|?+-*%^~<>":
+            return True
+        if prev.isalnum() or prev in "_$":
+            j = pos - 1
+            while j >= 0 and (text[j].isalnum() or text[j] in "_$"):
+                j -= 1
+            word = text[j + 1 : pos].strip()
+            return word in {
+                "return", "typeof", "case", "delete", "void", "in", "of",
+                "instanceof", "yield", "await",
+            }
+        return False
+
+    def skip_regex(pos: int) -> int | None:
+        if not regex_context(pos):
+            return None
+        j = pos + 1
+        in_class = False
+        escaped = False
+        while j < n:
+            ch = text[j]
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == "[":
+                in_class = True
+            elif ch == "]":
+                in_class = False
+            elif ch == "/" and not in_class:
+                j += 1
+                while j < n and (text[j].isalpha() or text[j] in "_$"):
+                    j += 1
+                return j
+            elif ch == "\n":
+                return None
+            j += 1
+        return None
+
     while i < n:
-        quote = text[i]
+        ch = text[i]
+        if ch == "/" and i + 1 < n and text[i + 1] not in ("/", "*"):
+            end_regex = skip_regex(i)
+            if end_regex is not None:
+                i = end_regex
+                continue
+        quote = ch
         if quote not in ('"', "'", "`"):
             i += 1
             continue
@@ -1908,6 +1966,11 @@ def _is_empty_callback_expr(expr: str) -> bool:
 
 def _empty_oncommitted_property_present(text: str) -> bool:
     """onCommitted プロパティ（引用符付きキーを含む）の値が空関数かを判定する。"""
+    method_re = re.compile(
+        r"(?<![A-Za-z0-9_$])(?:async\s+)?(?:onCommitted|[\"']onCommitted[\"'])\s*\(\s*\)\s*\{\s*\}"
+    )
+    if method_re.search(text):
+        return True
     key_re = re.compile(r"(?:\bonCommitted\b|[\"']onCommitted[\"'])\s*:")
     for m in key_re.finditer(text):
         i = m.end()
@@ -1977,7 +2040,8 @@ def _parse_skill_frontmatter(text: str) -> dict[str, str] | None:
             continue
         key = kv.group(1)
         val = kv.group(2).strip()
-        if val in ("|", "|-", ">", ">-") or val == "":
+        uncommented = _strip_yaml_inline_comment(val).strip()
+        if val in ("|", "|-", ">", ">-") or uncommented == "":
             block: list[str] = []
             j = i + 1
             while j < len(lines) and (lines[j].startswith((" ", "\t")) or lines[j].strip() == ""):
