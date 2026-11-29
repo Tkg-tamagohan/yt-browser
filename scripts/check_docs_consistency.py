@@ -2003,8 +2003,8 @@ def _empty_oncommitted_property_present(text: str) -> bool:
     return False
 
 
-def _script_listing_rows(section_text: str) -> list[list[str]]:
-    """`スクリプト` 列を持つ連続した Markdown 表だけを行配列として返す。"""
+def _script_listing_rows(section_text: str) -> tuple[list[list[str]], list[str]]:
+    """`スクリプト` 列を持つ連続した Markdown 表の行配列と表構造エラーを返す。"""
     lines = section_text.splitlines()
     for i, line in enumerate(lines[:-1]):
         if not line.strip().startswith("|"):
@@ -2015,13 +2015,23 @@ def _script_listing_rows(section_text: str) -> list[list[str]]:
             continue
         if not sep or not all(re.fullmatch(r":?-{2,}:?", c) for c in sep):
             continue
+        shape_errors: list[str] = []
+        if len(sep) != len(header):
+            shape_errors.append(
+                f"scripts/README.md のスクリプト一覧の区切り行の列数が見出しと一致しない（見出し {len(header)} 列・区切り {len(sep)} 列）"
+            )
         rows: list[list[str]] = []
         j = i + 2
         while j < len(lines) and lines[j].strip().startswith("|"):
-            rows.append([c.strip() for c in lines[j].strip().strip("|").split("|")])
+            row = [c.strip() for c in lines[j].strip().strip("|").split("|")]
+            if len(row) != len(header):
+                shape_errors.append(
+                    f"scripts/README.md のスクリプト一覧 {j + 1} 行目の列数が見出しと一致しない（見出し {len(header)} 列・行 {len(row)} 列）"
+                )
+            rows.append(row)
             j += 1
-        return rows
-    return []
+        return rows, shape_errors
+    return [], []
 
 
 def _parse_skill_frontmatter(text: str) -> dict[str, str] | None:
@@ -2142,9 +2152,11 @@ def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
         if not section:
             f.error("scripts/README.md に「スクリプト一覧」節が見つからない")
         else:
-            rows = _script_listing_rows(section)
+            rows, table_shape_errors = _script_listing_rows(section)
             if not rows:
                 f.error("scripts/README.md に `スクリプト` 列を持つ連続した一覧表が見つからない")
+            for shape_error in table_shape_errors:
+                f.error(shape_error)
             for row in rows:
                 if not row:
                     continue

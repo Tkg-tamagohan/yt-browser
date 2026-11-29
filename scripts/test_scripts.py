@@ -1573,6 +1573,23 @@ jobs:
         }
         self._assert_rust_cycles_ok(parent_child)
 
+        root_fn_same_name = {
+            "lib.rs": "pub mod error; pub mod commands; pub fn error() {}\n",
+            "commands.rs": "pub fn cmd() { crate::error(); }\n",
+            "error.rs": "pub fn helper() { crate::commands::cmd(); }\n",
+        }
+        self._assert_rust_cycles_ok(root_fn_same_name)
+
+        root_module_path_cycle = {
+            "lib.rs": "pub mod error; pub mod commands; pub fn error() {}\n",
+            "commands.rs": "pub fn cmd() { crate::error::helper(); }\n",
+            "error.rs": "pub fn helper() { crate::commands::cmd(); }\n",
+        }
+        self._assert_rust_cycles_error(
+            root_module_path_cycle,
+            "commands -> error -> commands",
+        )
+
     def test_sc06_rust_inline_mod_super_depth(self) -> None:
         base_files = {
             "chat/mod.rs": "use crate::mpv::ipc;\npub mod popup { pub struct PopupGeometry; pub fn f() {} }\n",
@@ -2320,6 +2337,18 @@ jobs:
                 "saveToggleSetting に空の onCommitted コールバックが渡されている",
             ),
             (
+                "script_table_separator_column_mismatch",
+                {
+                    "scripts/README.md": (
+                        "# scripts/\n\n## スクリプト一覧\n\n"
+                        "| スクリプト | 用途 |\n"
+                        "|---|\n"
+                        "| `tool.py` | 補助 |\n"
+                    )
+                },
+                "区切り行の列数が見出しと一致しない",
+            ),
+            (
                 "skill_url_then_missing_repo_path",
                 {
                     ".devin/skills/sample-skill/SKILL.md": (
@@ -2929,6 +2958,10 @@ class TestInvariantsAndWorkflowContracts(unittest.TestCase):
                 self.assertGreaterEqual(len(ubuntu_tokens), 1, wf_name)
                 for tok in ubuntu_tokens:
                     self.assertEqual(tok, expected_ubuntu, f"{wf_name}: {tok} != {expected_ubuntu}")
+                if wf_name == "release.yml":
+                    self.assertIn("runs-on: ${{ matrix.os }}", wf_text)
+                    self.assertIn("linux_entry = {", wf_text)
+                    self.assertIn('"os": "ubuntu-24.04"', wf_text)
 
         # 2. scripts/ci_changes.py の NON_CODE_FILES / NON_CODE_PREFIXES / DESIGN_MD_PATH が実在すること
         for rel in ci_changes.NON_CODE_FILES:
