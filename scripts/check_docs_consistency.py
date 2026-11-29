@@ -1785,6 +1785,180 @@ _SAVE_HELPER_ON_COMMITTED_IDX = {
     "saveStringSetting": 5,
     "saveOptionalRangeSetting": 8,
 }
+_EXTERNAL_URL_RE = re.compile(r"https?://[^\s)\]>\"']+")
+
+
+def _strip_yaml_inline_comment(value: str) -> str:
+    """YAML スカラ末尾の引用符外コメントを除去する。"""
+    quote: str | None = None
+    escaped = False
+    for i, ch in enumerate(value):
+        if escaped:
+            escaped = False
+            continue
+        if quote == '"' and ch == "\\":
+            escaped = True
+            continue
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            continue
+        if ch == "#" and (i == 0 or value[i - 1].isspace()):
+            return value[:i].rstrip()
+    return value.rstrip()
+
+
+def _parse_yaml_scalar(value: str) -> str:
+    """check 20 で扱う YAML の単純スカラを文字列へ正規化する。
+
+    未引用の null / ~ は空扱いとし、引用符付きの "null" や '#' は文字列として残す。
+    """
+    raw = _strip_yaml_inline_comment(value.strip())
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ('"', "'"):
+        return raw[1:-1]
+    if raw.lower() in {"null", "~"}:
+        return ""
+    return raw
+
+
+def _mask_external_urls(text: str) -> str:
+    """外部 URL 内の /docs/ 等をリポジトリパス抽出から外すため長さを保って空白化する。"""
+    return _EXTERNAL_URL_RE.sub(lambda m: " " * len(m.group(0)), text)
+
+
+def _mask_ts_strings_preserve_keys(text: str) -> str:
+    """TS/Svelte の文字列内容を長さ維持で空白化する。
+
+    プロパティキーとして使われる "onCommitted" / 'onCommitted' だけは検出のため残す。
+    テンプレートリテラルも式を含めて文字列として扱う簡易実装で、check 20 の
+    空コールバック検出における文字列由来の誤検出を防ぐ目的に限定する。
+    """
+    out = list(text)
+    i = 0
+    n = len(text)
+    while i < n:
+        quote = text[i]
+        if quote not in ('"', "'", "`"):
+            i += 1
+            continue
+        start = i
+        i += 1
+        escaped = False
+        while i < n:
+            ch = text[i]
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                break
+            i += 1
+        end = min(i + 1, n)
+        body = text[start + 1 : max(start + 1, end - 1)]
+        if body != "onCommitted":
+            for j in range(start + 1, max(start + 1, end - 1)):
+                if out[j] != "\n":
+                    out[j] = " "
+        i = end
+    return "".join(out)
+
+
+def _strip_wrapping_parens(expr: str) -> str:
+    """式全体を囲む釣り合った括弧を繰り返し外す。"""
+    s = expr.strip()
+    changed = True
+    while changed and len(s) >= 2 and s[0] == "(":
+        changed = False
+        depth = 0
+        quote: str | None = None
+        escaped = False
+        for i, ch in enumerate(s):
+            if escaped:
+                escaped = False
+                continue
+            if quote is not None:
+                if ch == "\\":
+                    escaped = True
+                elif ch == quote:
+                    quote = None
+                continue
+            if ch in ('"', "'", "`"):
+                quote = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and i != len(s) - 1:
+                    break
+        else:
+            if depth == 0 and s[-1] == ")":
+                s = s[1:-1].strip()
+                changed = True
+    return s
+
+
+def _is_empty_callback_expr(expr: str) -> bool:
+    """括弧で包まれた場合を含め、空本体の関数式またはアロー関数かを判定する。"""
+    s = _strip_wrapping_parens(expr)
+    return _EMPTY_CALLBACK_EXPR_RE.fullmatch(s) is not None
+
+
+def _empty_oncommitted_property_present(text: str) -> bool:
+    """onCommitted プロパティ（引用符付きキーを含む）の値が空関数かを判定する。"""
+    key_re = re.compile(r"(?:\bonCommitted\b|[\"']onCommitted[\"'])\s*:")
+    for m in key_re.finditer(text):
+        i = m.end()
+        start = i
+        depth = 0
+        quote: str | None = None
+        escaped = False
+        while i < len(text):
+            ch = text[i]
+            if escaped:
+                escaped = False
+            elif quote is not None:
+                if ch == "\\":
+                    escaped = True
+                elif ch == quote:
+                    quote = None
+            elif ch in ('"', "'", "`"):
+                quote = ch
+            elif ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif ch == "," and depth == 0:
+                break
+            i += 1
+        if _is_empty_callback_expr(text[start:i]):
+            return True
+    return False
+
+
+def _script_listing_rows(section_text: str) -> list[list[str]]:
+    """`スクリプト` 列を持つ連続した Markdown 表だけを行配列として返す。"""
+    lines = section_text.splitlines()
+    for i, line in enumerate(lines[:-1]):
+        if not line.strip().startswith("|"):
+            continue
+        header = [c.strip() for c in line.strip().strip("|").split("|")]
+        sep = [c.strip() for c in lines[i + 1].strip().strip("|").split("|")]
+        if not header or header[0] != "スクリプト":
+            continue
+        if not sep or not all(re.fullmatch(r":?-{2,}:?", c) for c in sep):
+            continue
+        rows: list[list[str]] = []
+        j = i + 2
+        while j < len(lines) and lines[j].strip().startswith("|"):
+            rows.append([c.strip() for c in lines[j].strip().strip("|").split("|")])
+            j += 1
+        return rows
+    return []
 
 
 def _parse_skill_frontmatter(text: str) -> dict[str, str] | None:
@@ -1818,9 +1992,7 @@ def _parse_skill_frontmatter(text: str) -> dict[str, str] | None:
                 fields[key] = ""
             i = j
             continue
-        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
-            val = val[1:-1]
-        fields[key] = val
+        fields[key] = _parse_yaml_scalar(val)
         i += 1
     return fields
 
@@ -1844,7 +2016,11 @@ def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
     checked_skill_refs = 0
     for skill_path in skill_files:
         rel_skill = skill_path.relative_to(root).as_posix()
-        text = read_text(skill_path)
+        try:
+            text = read_text(skill_path)
+        except UnicodeDecodeError as e:
+            f.error(f"{rel_skill}: UTF-8 デコードに失敗（{e}）")
+            continue
         fm = _parse_skill_frontmatter(text)
         if fm is None:
             f.error(f"{rel_skill}: YAML frontmatter が見つからない")
@@ -1862,7 +2038,8 @@ def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
         if ".e2e-backup" in text:
             f.error(f"{rel_skill}: 廃止済みの .e2e-backup への言及が残存")
 
-        for m in _SKILL_PATH_REF_RE.finditer(text):
+        path_scan_text = _mask_external_urls(text)
+        for m in _SKILL_PATH_REF_RE.finditer(path_scan_text):
             raw_ref = m.group(1).replace("\\", "/").rstrip(".")
             if not raw_ref:
                 continue
@@ -1890,12 +2067,20 @@ def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
             for p in scripts_dir.iterdir()
             if p.is_file() and p.suffix in {".py", ".ps1"}
         }
-        section = extract_section(read_text(scripts_readme), r"スクリプト一覧")
+        try:
+            readme_text = read_text(scripts_readme)
+        except UnicodeDecodeError as e:
+            f.error(f"scripts/README.md: UTF-8 デコードに失敗（{e}）")
+            readme_text = ""
+        section = extract_section(readme_text, r"スクリプト一覧") if readme_text else ""
         if not section:
             f.error("scripts/README.md に「スクリプト一覧」節が見つからない")
         else:
-            for row in table_rows(section):
-                if not row or row[0].strip() == "スクリプト":
+            rows = _script_listing_rows(section)
+            if not rows:
+                f.error("scripts/README.md に `スクリプト` 列を持つ連続した一覧表が見つからない")
+            for row in rows:
+                if not row:
                     continue
                 listed_scripts.extend(names_in_cell(row[0]))
             seen_listed: set[str] = set()
@@ -1919,8 +2104,13 @@ def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
                 continue
             checked_prod_files += 1
             rel_p = p.relative_to(root).as_posix()
-            cleaned = strip_comments(read_text(p), p.suffix)
-            if _EMPTY_ON_COMMITTED_PROP_RE.search(cleaned):
+            try:
+                source_text = read_text(p)
+            except UnicodeDecodeError as e:
+                f.error(f"{rel_p}: UTF-8 デコードに失敗（{e}）")
+                continue
+            cleaned = _mask_ts_strings_preserve_keys(strip_comments(source_text, p.suffix))
+            if _empty_oncommitted_property_present(cleaned):
                 f.error(f"{rel_p}: 非テストコードに空の onCommitted コールバックがある")
             for m in re.finditer(
                 r"\b(saveToggleSetting|saveStringSetting|saveOptionalRangeSetting)\b",
@@ -1933,7 +2123,7 @@ def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
                     continue
                 args = split_call_args(cleaned, open_paren, rust=False)
                 idx = _SAVE_HELPER_ON_COMMITTED_IDX[m.group(1)]
-                if len(args) > idx and _EMPTY_CALLBACK_EXPR_RE.fullmatch(args[idx].strip()):
+                if len(args) > idx and _is_empty_callback_expr(args[idx]):
                     f.error(
                         f"{rel_p}: {m.group(1)} に空の onCommitted コールバックが渡されている"
                     )

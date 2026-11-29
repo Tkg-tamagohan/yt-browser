@@ -460,7 +460,7 @@ async fn cfg_single_flight_and_poison_recovery() {
     let addr = listener.local_addr().unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
     let hits_srv = Arc::clone(&hits);
-    let (arrived_tx, arrived_rx) = oneshot::channel::<()>();
+    let (arrived_tx, mut arrived_rx) = oneshot::channel::<()>();
     let (release_tx, release_rx) = watch::channel(false);
     let srv = tokio::spawn(async move {
         let html = r#"<script>ytcfg.set({"INNERTUBE_API_KEY":"k1","INNERTUBE_CONTEXT_CLIENT_VERSION":"v1","VISITOR_DATA":"vd1"});</script>"#;
@@ -498,11 +498,16 @@ async fn cfg_single_flight_and_poison_recovery() {
     })
     .join();
 
-    let t1 = tokio::spawn({
+    let mut t1 = tokio::spawn({
         let tube = Arc::clone(&tube);
         async move { tube.cfg().await }
     });
-    arrived_rx.await.unwrap();
+    tokio::select! {
+        _ = &mut arrived_rx => {}
+        first_done = &mut t1 => {
+            panic!("初回 cfg 取得がモック到着前に終了しました: {first_done:?}");
+        }
+    }
 
     let (t2_started_tx, t2_started_rx) = oneshot::channel();
     let t2 = tokio::spawn({

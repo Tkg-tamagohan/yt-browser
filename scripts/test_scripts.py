@@ -59,6 +59,28 @@ def _write_text(path: Path, text: str, newline: str = "\n") -> None:
         f.write(text)
 
 
+def _strip_yaml_inline_comment(line: str) -> str:
+    quote = None
+    escaped = False
+    for i, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if quote == '"' and ch == "\\":
+            escaped = True
+            continue
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            continue
+        if ch == "#" and (i == 0 or line[i - 1].isspace()):
+            return line[:i].rstrip()
+    return line.rstrip()
+
+
 def _git_run(repo: Path, *args: str) -> str:
     res = subprocess.run(
         ["git", *args],
@@ -2155,6 +2177,57 @@ jobs:
                 "`ghost.ps1` が scripts/ に存在しない",
             ),
             (
+                "skill_null_description",
+                {
+                    ".devin/skills/sample-skill/SKILL.md": (
+                        "---\nname: sample-skill\ndescription: null\n---\n"
+                    )
+                },
+                "description が空または未定義",
+            ),
+            (
+                "scripts_readme_blank_line_split",
+                {
+                    "scripts/extra.py": "print('extra')\n",
+                    "scripts/README.md": (
+                        "# scripts/\n\n## スクリプト一覧\n\n"
+                        "| スクリプト | 用途 |\n"
+                        "|---|---|\n"
+                        "| `tool.py` | 補助 |\n"
+                        "\n"
+                        "| `extra.py` | 表の外 |\n"
+                    ),
+                },
+                "scripts/extra.py が scripts/README.md のスクリプト一覧表に未掲載",
+            ),
+            (
+                "empty_on_committed_quoted_prop",
+                {
+                    "src/routes/settings/+page.svelte": (
+                        "<script>const e = { 'onCommitted': () => {} };</script>\n"
+                    )
+                },
+                "空の onCommitted コールバックがある",
+            ),
+            (
+                "empty_on_committed_parenthesized_prop",
+                {
+                    "src/routes/settings/+page.svelte": (
+                        "<script>const e = { onCommitted: (() => {}) };</script>\n"
+                    )
+                },
+                "空の onCommitted コールバックがある",
+            ),
+            (
+                "empty_on_committed_parenthesized_helper_arg",
+                {
+                    "src/routes/settings/+page.svelte": (
+                        "<script>saveToggleSetting(set, 'k', true, () => true, () => {}, (() => {}));</script>\n"
+                    )
+                },
+                "saveToggleSetting に空の onCommitted コールバックが渡されている",
+            ),
+            (
                 "empty_on_committed_prop",
                 {
                     "src/routes/settings/+page.svelte": (
@@ -2183,6 +2256,79 @@ jobs:
                     res = cdc.check_dev_assets_and_invariants(root)
                     self.assertEqual(res.worst(), cdc.ERROR, res.items)
                     self.assertIn(expected_msg, "\n".join(msg for _, msg in res.items))
+
+
+    def test_sc06_dev_assets_edge_positive_and_decode_error(self) -> None:
+        def write_valid_fixture(root: Path) -> None:
+            _write_text(
+                root / ".devin/skills/sample-skill/SKILL.md",
+                "---\n"
+                "name: sample-skill\n"
+                "description: サンプル手順\n"
+                "---\n"
+                "参照: scripts/tool.py と docs/spec.md\n",
+            )
+            _write_text(root / "scripts/tool.py", "print('ok')\n")
+            _write_text(
+                root / "scripts/README.md",
+                "# scripts/\n\n## スクリプト一覧\n\n"
+                "| スクリプト | 用途 |\n"
+                "|---|---|\n"
+                "| `tool.py` | 補助 |\n",
+            )
+            _write_text(root / "docs/spec.md", "# spec\n")
+            _write_text(
+                root / "src/routes/settings/+page.svelte",
+                "<script>const e = { onCommitted: () => { snap = true; } };</script>\n",
+            )
+
+        positive_cases = (
+            (
+                "external_url_is_not_repo_path",
+                {
+                    ".devin/skills/sample-skill/SKILL.md": (
+                        "---\nname: sample-skill\ndescription: desc\n---\n"
+                        "[MDN](https://developer.mozilla.org/en-US/docs/Web/JavaScript) と docs/spec.md\n"
+                    )
+                },
+            ),
+            (
+                "yaml_comment_and_quoted_null",
+                {
+                    ".devin/skills/sample-skill/SKILL.md": (
+                        "---\nname: sample-skill # 識別子\ndescription: \"null\"\n---\n"
+                        "参照: docs/spec.md\n"
+                    )
+                },
+            ),
+            (
+                "string_literal_empty_callback_is_ignored",
+                {
+                    "src/routes/settings/+page.svelte": (
+                        "<script>const sample = 'onCommitted: () => {}';"
+                        "const e = { onCommitted: () => { snap = true; } };</script>\n"
+                    )
+                },
+            ),
+        )
+        for case_name, overrides in positive_cases:
+            with self.subTest(check20_positive=case_name):
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    write_valid_fixture(root)
+                    for rel, body in overrides.items():
+                        _write_text(root / rel, body)
+                    res = cdc.check_dev_assets_and_invariants(root)
+                    self.assertEqual(res.worst(), cdc.OK, res.items)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            write_valid_fixture(root)
+            skill = root / ".devin/skills/sample-skill/SKILL.md"
+            skill.write_bytes(b"\xff\xfeinvalid utf8")
+            res = cdc.check_dev_assets_and_invariants(root)
+            self.assertEqual(res.worst(), cdc.ERROR)
+            self.assertIn("UTF-8 デコードに失敗", "\n".join(msg for _, msg in res.items))
 
 
 def _ws_send_frame(conn: socket.socket, opcode: int, payload: bytes) -> None:
@@ -2589,12 +2735,21 @@ class TestInvariantsAndWorkflowContracts(unittest.TestCase):
             "security.yml": "ubuntu-26.04",
             "release.yml": "ubuntu-24.04",
         }
+        self.assertEqual(
+            _strip_yaml_inline_comment("runs-on: ubuntu-24.04 # ubuntu-latest へ戻さない"),
+            "runs-on: ubuntu-24.04",
+        )
+        self.assertEqual(
+            _strip_yaml_inline_comment("runs-on: ['ubuntu-24.04'] # matrix"),
+            "runs-on: ['ubuntu-24.04']",
+        )
         for wf_name, expected_ubuntu in expected_runners.items():
             with self.subTest(workflow=wf_name):
                 wf_path = REPO_ROOT / ".github" / "workflows" / wf_name
                 wf_text = wf_path.read_text(encoding="utf-8")
                 non_comment = "\n".join(
-                    line for line in wf_text.splitlines() if not line.lstrip().startswith("#")
+                    _strip_yaml_inline_comment(line)
+                    for line in wf_text.splitlines() if not line.lstrip().startswith("#")
                 )
                 self.assertNotIn("ubuntu-latest", non_comment)
                 ubuntu_tokens = re.findall(r"\bubuntu-[A-Za-z0-9_.-]+", non_comment)
