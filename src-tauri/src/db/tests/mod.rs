@@ -3,6 +3,7 @@ mod channels;
 mod ddl;
 mod export;
 mod feed;
+mod feed_broadcast;
 mod filters;
 mod history;
 mod library;
@@ -13,6 +14,8 @@ mod migrations;
 mod queue;
 mod settings;
 
+use crate::db::{Connection, Db, IngestOutcome, NewVideo, SubscribeArgs};
+
 fn vref(video_id: &str, title: &str) -> crate::model::VideoRef {
     crate::model::VideoRef {
         video_id: video_id.to_string(),
@@ -21,4 +24,115 @@ fn vref(video_id: &str, title: &str) -> crate::model::VideoRef {
         channel_title: Some("テストCH".to_string()),
         thumbnail_url: Some("https://i.ytimg.com/vi/x.jpg".to_string()),
     }
+}
+
+fn mk_video<'a>(
+    video_id: &'a str,
+    channel_id: &'a str,
+    published_at: Option<&'a str>,
+    kind: &'a str,
+) -> NewVideo<'a> {
+    NewVideo {
+        video_id,
+        channel_id,
+        channel_title: "CH",
+        title: video_id,
+        thumbnail_url: None,
+        published_at,
+        kind,
+    }
+}
+
+fn subscribe_with(
+    db: &Db,
+    channel_id: &str,
+    title: &str,
+    category_id: Option<i64>,
+    entries: &[NewVideo<'_>],
+) -> IngestOutcome {
+    db.feed_subscribe(&SubscribeArgs {
+        channel_id,
+        title,
+        thumbnail_url: None,
+        category_id,
+        entries,
+        etag: None,
+        last_modified: None,
+    })
+    .unwrap()
+}
+
+fn subscribe_ch(db: &Db, channel_id: &str, entries: &[NewVideo<'_>]) -> IngestOutcome {
+    subscribe_with(db, channel_id, "CH", None, entries)
+}
+
+struct PlanProbe<'a> {
+    category_id: Option<i64>,
+    days: Option<i64>,
+    kind: Option<&'a str>,
+    show_shorts: i64,
+    cur_pub: Option<&'a str>,
+    cur_vid: Option<&'a str>,
+}
+
+fn assert_query_plan_uses_index(
+    conn: &Connection,
+    label: &str,
+    inner_sql: &str,
+    ch: Option<&str>,
+    probe: &PlanProbe<'_>,
+    expected_indexes: &[&str],
+) {
+    let sql = format!("EXPLAIN QUERY PLAN {inner_sql}");
+    let mut stmt = conn.prepare(&sql).unwrap();
+    let details: Vec<String> = match ch {
+        Some(cid) => stmt
+            .query_map(
+                rusqlite::params![
+                    probe.category_id,
+                    probe.days,
+                    probe.kind,
+                    probe.show_shorts,
+                    probe.cur_pub,
+                    probe.cur_vid,
+                    cid,
+                ],
+                |r| r.get::<_, String>(3),
+            )
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap(),
+        None => stmt
+            .query_map(
+                rusqlite::params![
+                    probe.category_id,
+                    probe.days,
+                    probe.kind,
+                    probe.show_shorts,
+                    probe.cur_pub,
+                    probe.cur_vid,
+                ],
+                |r| r.get::<_, String>(3),
+            )
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap(),
+    };
+    let joined = details.join(" | ");
+    assert!(
+        !details.iter().any(|d| d.contains("USE TEMP B-TREE")),
+        "{label} で USE TEMP B-TREE が発生: {joined}"
+    );
+    assert!(
+        !details
+            .iter()
+            .any(|d| { d == "SCAN v" || (d.starts_with("SCAN v ") && !d.contains("USING ")) }),
+        "{label} で素の SCAN v が発生: {joined}"
+    );
+    assert!(
+        details
+            .iter()
+            .any(|d| expected_indexes.iter().any(|idx| d.contains(idx))),
+        "{label} で期待索引 {expected_indexes:?} が未使用: {joined}"
+    );
 }
