@@ -35,7 +35,7 @@
     $props();
 </script>
 
-    <div class="library-search">
+    <div class="search-box">
       <input
         type="text"
         value={searchQuery}
@@ -95,15 +95,6 @@
       </ul>
 
 <style>
-  .library-search {
-    margin-bottom: 12px;
-  }
-
-  .library-search input {
-    width: 100%;
-    box-sizing: border-box;
-  }
-
   .src {
     display: inline-block;
     margin-right: 4px;

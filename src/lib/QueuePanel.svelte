@@ -121,7 +121,7 @@
 <aside class="queue-panel" aria-label={t("queue.panel.title")}>
   <div class="qp-tabs">
     <button
-      class="qp-tab"
+      class="qp-tab truncate"
       class:active={queuePanel.sideTab === null && selKey === null}
       onclick={() => selectQueue(null)}
     >
@@ -129,7 +129,7 @@
     </button>
     {#each [...queues.list.entries()].filter(([k]) => k !== null) as [key, q] (key)}
       <button
-        class="qp-tab"
+        class="qp-tab truncate"
         class:active={queuePanel.sideTab === null && selKey === key}
         title={q.playlistName}
         onclick={() => selectQueue(key)}
@@ -139,7 +139,7 @@
     {/each}
     <!-- ライブ待機タブ（FR-44、仕様決定 BT(2)）。キュータブの隣に置く -->
     <button
-      class="qp-tab"
+      class="qp-tab truncate"
       class:active={queuePanel.sideTab === "waits"}
       onclick={() => (queuePanel.sideTab = "waits")}
     >
@@ -147,7 +147,7 @@
     </button>
     <!-- ブックマークタブ（FR-49、仕様決定 BZ） -->
     <button
-      class="qp-tab"
+      class="qp-tab truncate"
       class:active={queuePanel.sideTab === "bookmarks"}
       onclick={() => (queuePanel.sideTab = "bookmarks")}
     >
@@ -173,7 +173,7 @@
     {t("bookmark.empty")}
   </p>
   <ul
-    class="qp-list"
+    class="rows qp-list"
     class:hidden={queuePanel.sideTab !== "bookmarks" ||
       bookmarks.list.length === 0}
   >
@@ -187,7 +187,7 @@
               {fmtBookmarkSec(b.positionSec)}
             </button>
             <span class="qp-text">
-              <span class="qp-title" title={bookmarkTitle(b)}
+              <span class="qp-title truncate" title={bookmarkTitle(b)}
                 >{bookmarkTitle(b)}</span
               >
               <!-- ラベル編集の入力欄⇔表示・保存⇔編集ボタンの切替は
@@ -201,7 +201,7 @@
                   if (e.key === "Escape") editingId = null;
                 }}
               />
-              <span class="qp-ch" class:hidden={editingId === b.id}
+              <span class="qp-ch truncate" class:hidden={editingId === b.id}
                 >{b.label}</span
               >
             </span>
@@ -247,18 +247,18 @@
     {t("livewait.empty")}
   </p>
   <ul
-    class="qp-list"
+    class="rows qp-list"
     class:hidden={queuePanel.sideTab !== "waits" ||
       liveWaits.list.length === 0}
   >
         {#each liveWaits.list as w (w.videoId)}
           <li>
             <span class="qp-text">
-              <span class="qp-title" title={w.title}>{w.title}</span>
-              <span class="qp-ch" class:hidden={!w.channelTitle}
+              <span class="qp-title truncate" title={w.title}>{w.title}</span>
+              <span class="qp-ch truncate" class:hidden={!w.channelTitle}
                 >{w.channelTitle}</span
               >
-              <span class="qp-ch">
+              <span class="qp-ch truncate">
                 {fmtWaitStart(w.scheduledStartMs) || t("livewait.scheduledUnknown")}
               </span>
             </span>
@@ -348,7 +348,7 @@
     {t("queue.empty")}
   </p>
   <ul
-    class="qp-list"
+    class="rows qp-list"
     class:hidden={queuePanel.sideTab !== null ||
       sel === undefined ||
       sel.items.length === 0}
@@ -385,8 +385,8 @@
         >
           <span class="pos">{i + 1}</span>
           <span class="qp-text">
-            <span class="qp-title" title={meta.title}>{meta.title}</span>
-            <span class="qp-ch" class:hidden={!meta.channelTitle}
+            <span class="qp-title truncate" title={meta.title}>{meta.title}</span>
+            <span class="qp-ch truncate" class:hidden={!meta.channelTitle}
               >{meta.channelTitle}</span
             >
           </span>
@@ -447,9 +447,6 @@
     color: var(--fg-muted);
     font-size: 0.8rem;
     cursor: pointer;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
     max-width: 160px;
   }
 
@@ -498,9 +495,7 @@
   }
 
   .qp-list {
-    list-style: none;
-    margin: 8px 0 0;
-    padding: 0;
+    margin-top: 8px;
     overflow-y: auto;
   }
 
@@ -535,18 +530,9 @@
     flex-direction: column;
   }
 
-  .qp-title {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
   .qp-ch {
     color: var(--fg-muted);
     font-size: 0.8rem;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
 
   /* ブックマーク行（FR-49）: 位置はクリックでその位置から再生するボタン */

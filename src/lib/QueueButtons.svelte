@@ -22,32 +22,15 @@
 </script>
 
 <button
-  class="icon"
+  class="icon-btn icon-btn--sm"
   data-act="queue-add"
   title={t("queue.add")}
   aria-label={t("queue.add")}
   onclick={add}>Q＋</button
 >
 <button
-  class="icon"
+  class="icon-btn icon-btn--sm"
   title={t("queue.playNext")}
   aria-label={t("queue.playNext")}
   onclick={next}>Q▶</button
 >
-
-<style>
-  .icon {
-    padding: 2px 6px;
-    border: none;
-    background: none;
-    color: var(--fg-muted);
-    font-size: 0.8rem;
-    line-height: 1.6;
-    cursor: pointer;
-    white-space: nowrap;
-  }
-
-  .icon:hover {
-    color: var(--accent);
-  }
-</style>

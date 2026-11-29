@@ -29,7 +29,7 @@
   <p class="subtle empty" class:hidden={items.length > 0}>
     {t("settings.notices.empty")}
   </p>
-    <ul class="history" class:hidden={items.length === 0}>
+    <ul class="rows history" class:hidden={items.length === 0}>
       {#each items as n (n.id)}
         <li class="row">
           <span class="time">{formatNoticeAt(n.at)}</span>
@@ -55,9 +55,7 @@
   }
 
   .history {
-    list-style: none;
-    margin: 12px 0 0;
-    padding: 0;
+    margin-top: 12px;
     max-height: 320px;
     overflow-y: auto;
     border-top: 1px solid var(--border-row);

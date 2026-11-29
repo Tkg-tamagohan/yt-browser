@@ -110,7 +110,7 @@
 
 <span class="vact">
   <button
-    class="icon"
+    class="icon-btn icon"
     class:active={faved}
     title={faved ? t("library.favorite.remove") : t("library.favorite.add")}
     aria-label={faved ? t("library.favorite.remove") : t("library.favorite.add")}
@@ -119,7 +119,7 @@
     {faved ? "★" : "☆"}
   </button>
   <button
-    class="icon"
+    class="icon-btn icon"
     bind:this={moreBtn}
     title={t("library.playlist.addTo")}
     aria-label={t("library.playlist.addTo")}
@@ -138,7 +138,7 @@
     ＋
   </button>
   <button
-    class="icon"
+    class="icon-btn icon"
     class:active={watchLater}
     title={watchLater
       ? t("library.watchLater.remove")
@@ -164,13 +164,8 @@
   }
 
   .icon {
-    padding: 2px 6px;
-    border: none;
-    background: none;
-    color: var(--fg-muted);
     font-size: 1rem;
     line-height: 1;
-    cursor: pointer;
   }
 
   .icon:hover,

@@ -123,7 +123,7 @@
   <p class="subtle" class:hidden={loading || items.length > 0}>
     {t("related.empty")}
   </p>
-  <ul class="related-list" class:hidden={loading || items.length === 0}>
+  <ul class="rows related-list" class:hidden={loading || items.length === 0}>
       {#each items as r (r.videoId)}
         <VideoRow
           videoId={r.videoId}
@@ -166,9 +166,6 @@
   }
 
   .related-list {
-    list-style: none;
-    padding: 0;
-    margin: 0;
     max-height: 320px;
     overflow-y: auto;
   }

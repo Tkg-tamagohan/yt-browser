@@ -25,7 +25,7 @@
          hidden 切替（ヒットずれ対策、FR-80） -->
     <p class="subtle" class:hidden={!loading}>…</p>
     <div class:hidden={loading}>
-      <label class="row">
+      <label class="setting-row row">
         {t("settings.player.initialSpeed")}
         <input
           type="number"
@@ -38,7 +38,7 @@
         />
       </label>
       <p class="subtle field-desc">{t("settings.player.initialSpeed.desc")}</p>
-      <label class="row">
+      <label class="setting-row row">
         {t("settings.player.initialVolume")}
         <input
           type="number"
@@ -60,11 +60,7 @@
 
 <style>
   .row {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    margin: 12px 0 2px;
-    font-size: 0.95rem;
+    margin-bottom: 2px;
   }
 
   .num-input {

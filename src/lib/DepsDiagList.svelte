@@ -49,8 +49,8 @@
         <span class="dep-status" class:ok={d.detected} class:ng={!d.detected}>
           {d.detected ? t("deps.detected") : t("deps.missing")}
         </span>
-        <span class="dep-version">{d.version ?? "—"}</span>
-        <span class="dep-path">{d.path ?? "—"}</span>
+        <span class="dep-version truncate">{d.version ?? "—"}</span>
+        <span class="dep-path truncate">{d.path ?? "—"}</span>
       </div>
     {/each}
     <p class="subtle ng" class:hidden={!error}>
@@ -91,18 +91,12 @@
 
   .dep-version {
     color: var(--fg-muted);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
 
   .dep-path {
     font-family: monospace;
     font-size: 0.8rem;
     color: var(--fg-muted);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
 
   .ng {

@@ -183,11 +183,6 @@
   .path-input {
     flex: 1;
     font-family: monospace;
-    padding: 8px 12px;
-    border-radius: 8px;
-    border: 1px solid var(--border);
-    background: var(--bg-panel);
-    color: var(--fg);
   }
 
   .ytapi-controls {

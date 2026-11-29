@@ -40,7 +40,7 @@
     <p class="subtle" class:hidden={blocked.length > 0}>
       {t("blocked.empty")}
     </p>
-      <ul class="blocked-list" class:hidden={blocked.length === 0}>
+      <ul class="rows blocked-list" class:hidden={blocked.length === 0}>
         {#each blocked as b (b.channelId)}
           <li>
             <span class="ch-title" title={b.channelId}>{b.title}</span>
@@ -56,12 +56,6 @@
   /* 定義が無かったまま使われていたクラスへ最小定義を補う
      （feed の .channel-list と同じ行構成。ch-title の
      省略表示はグローバル .ch-title が担う） */
-  .blocked-list {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-  }
-
   .blocked-list li {
     display: flex;
     align-items: center;

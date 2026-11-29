@@ -73,10 +73,10 @@
   <div class="stats-grid">
     <section>
       <h2>{t("library.stats.byChannel")}</h2>
-      <ul class="stat-list">
+      <ul class="rows stat-list">
         {#each stats?.byChannel ?? [] as c (c.channelId ?? "")}
           <li>
-            <span class="stat-name" title={c.channelId ?? ""}>
+            <span class="truncate stat-name" title={c.channelId ?? ""}>
               {c.channelTitle || c.channelId || t("library.stats.unknownChannel")}
             </span>
             <span class="stat-value">
@@ -91,10 +91,10 @@
     </section>
     <section>
       <h2>{t("library.stats.byDay")}</h2>
-      <ul class="stat-list">
+      <ul class="rows stat-list">
         {#each stats?.byDay ?? [] as d (d.day)}
           <li>
-            <span class="stat-name">{d.day}</span>
+            <span class="truncate stat-name">{d.day}</span>
             <span class="stat-value">
               {fmtWatchSec(d.totalSec)}
               <span class="subtle">
@@ -137,9 +137,6 @@
   }
 
   .stat-list {
-    list-style: none;
-    margin: 0;
-    padding: 0;
     max-height: 50vh;
     overflow-y: auto;
   }
@@ -155,9 +152,6 @@
 
   .stat-name {
     min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
 
   .stat-value {

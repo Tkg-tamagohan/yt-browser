@@ -59,7 +59,7 @@
   }
 </script>
 
-    <div class="history-search">
+    <div class="search-box">
       <input
         type="text"
         value={searchQuery}
@@ -134,14 +134,3 @@
           ? t("related.loading")
           : t("library.history.loadMore")}
       </button>
-
-<style>
-  .history-search {
-    margin-bottom: 12px;
-  }
-
-  .history-search input {
-    width: 100%;
-    box-sizing: border-box;
-  }
-</style>

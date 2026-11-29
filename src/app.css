@@ -177,6 +177,8 @@ button.link {
 }
 
 input[type="text"],
+input[type="password"],
+input[type="search"],
 select {
   padding: 8px 12px;
   border-radius: 8px;
@@ -207,8 +209,9 @@ select {
 
 /* ---- 行リスト ---- */
 
-/* 一覧系の ul リセット（library の履歴・お気に入り・プレイリスト各タブで共有） */
-.rows {
+/* 一覧系の ul リセット（library・search・settings・queue で共有） */
+.rows,
+.filter-list {
   list-style: none;
   margin: 0;
   padding: 0;
@@ -233,12 +236,76 @@ select {
   margin: 12px auto;
 }
 
-/* チャンネル名・投稿者名の省略表示。feed の scoped 定義だけにあり、
-   settings 側の同名クラスへ届いていなかったものを共有化 */
+/* 1 行省略表示（.ch-title も含む） */
+.truncate,
 .ch-title {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* ---- モーダルダイアログ（+layout.svelte と SetupWizard.svelte で共用） ---- */
+
+.modal-overlay {
+  position: fixed;
+  inset: 0;
+  background: var(--overlay);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.modal-dialog {
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 20px;
+}
+
+.modal-dialog h2 {
+  margin-top: 0;
+}
+
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.modal-actions .primary {
+  font-weight: 600;
+}
+
+/* ---- 行アクションアイコンボタン ---- */
+
+.icon-btn {
+  padding: 2px 6px;
+  border: none;
+  background: none;
+  color: var(--fg-muted);
+  cursor: pointer;
+}
+
+.icon-btn:hover,
+.icon-btn.active {
+  color: var(--accent);
+}
+
+.icon-btn--sm {
+  font-size: 0.8rem;
+  line-height: 1.6;
+  white-space: nowrap;
+}
+
+/* ---- 幅 100% 検索欄（LibraryHistory・LibrarySearch で共有） ---- */
+
+.search-box {
+  margin-bottom: 12px;
+}
+
+.search-box input {
+  width: 100%;
+  box-sizing: border-box;
 }
 
 /* ---- パネル ---- */
@@ -294,9 +361,6 @@ section.panel--filled p.desc {
 .format-input {
   width: 100%;
   margin-top: 4px;
-  /* 共通ヘッダー実測高さ（+layout.svelte が --app-nav-height へ書き戻す） */
-  --app-nav-height: 48px;
-
   font-family: monospace;
 }
 
@@ -318,9 +382,7 @@ section.panel--filled p.desc {
 }
 
 .filter-list {
-  list-style: none;
-  padding: 0;
-  margin: 8px 0 0;
+  margin-top: 8px;
 }
 
 .filter-list li {
