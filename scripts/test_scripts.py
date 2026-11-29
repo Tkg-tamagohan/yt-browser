@@ -1536,6 +1536,15 @@ jobs:
             "Rust サブモジュール循環依存: mpv/player -> mpv/player_events -> mpv/player",
         )
 
+        grouped_prefix_is_not_edge = {
+            "lib.rs": "pub mod mpv;\n",
+            "mpv/mod.rs": "pub mod player; pub mod events;\n",
+            "mpv/player.rs": "mod imp { use super::super::events::{types::Event}; }\n",
+            "mpv/events.rs": "use super::player::MpvPlayer; pub mod types;\n",
+            "mpv/events/types.rs": "pub struct Event;\n",
+        }
+        self._assert_rust_cycles_ok(grouped_prefix_is_not_edge)
+
         inline_super = {
             "lib.rs": "pub mod mpv;\n",
             "mpv/mod.rs": "pub mod player; pub mod events;\n",
@@ -2446,6 +2455,15 @@ jobs:
                     "src/routes/settings/+page.svelte": (
                         "<script>const quote = /['’]/; const div = 10 / 2;"
                         "const e = { onCommitted: () => { snap = true; } };</script>\n"
+                    )
+                },
+            ),
+            (
+                "method_type_decl_followed_by_empty_object",
+                {
+                    "src/routes/settings/+page.svelte": (
+                        "<script>type BatchEntry = { onCommitted(): void; };\n"
+                        "const savedSnapshot = {};</script>\n"
                     )
                 },
             ),

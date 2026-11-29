@@ -2792,13 +2792,18 @@ def _extract_rust_file_module_edges(
             targets.add(dst)
 
     # use ツリーは波括弧を展開して、各枝の完全なパスを解決する。
+    use_spans: list[tuple[int, int]] = []
     for m in _RUST_USE_STMT_RE.finditer(cleaned):
+        use_spans.append((m.start(), m.end()))
         body = m.group(1)
         for segs, _is_mod_self in _expand_use_tree(body):
             add(segs, m.start())
 
-    # use 以外の式中パスも走査する。use 内は重複するが集合なので影響ない。
+    # use 以外の式中パスだけを走査する。use 文を式パスとしても拾うと、
+    # グループインポートの波括弧手前にある親モジュールへ余分な辺ができる。
     for m in _RUST_PATH_REF_RE.finditer(cleaned):
+        if any(start <= m.start() < end for start, end in use_spans):
+            continue
         raw_path = re.sub(r"\s+", "", m.group(1))
         add(raw_path.split("::"), m.start())
     return targets

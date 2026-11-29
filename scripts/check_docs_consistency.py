@@ -1967,7 +1967,7 @@ def _is_empty_callback_expr(expr: str) -> bool:
 def _empty_oncommitted_property_present(text: str) -> bool:
     """onCommitted プロパティ（引用符付きキーを含む）の値が空関数かを判定する。"""
     method_re = re.compile(
-        r"(?<![A-Za-z0-9_$])(?:async\s+)?(?:onCommitted|[\"']onCommitted[\"'])\s*\(\s*\)\s*(?::\s*[^\{]+)?\{\s*\}"
+        r"(?<![A-Za-z0-9_$])(?:async\s+)?(?:onCommitted|[\"']onCommitted[\"'])\s*\(\s*\)\s*(?::\s*[^\{;]+)?\{\s*\}"
     )
     if method_re.search(text):
         return True
