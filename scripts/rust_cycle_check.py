@@ -2773,7 +2773,11 @@ def _rust_file_path_target(
 
 
 def _extract_rust_file_module_edges(
-    cleaned: str, rel: Path, file_depth: int, known_file_mods: set[str]
+    cleaned: str,
+    rel: Path,
+    file_depth: int,
+    known_file_mods: set[str],
+    root_value_items: set[str] | None = None,
 ) -> set[str]:
     """同一ドメイン内のファイル分割を含む、ファイルモジュール間参照先を抽出する。"""
     src_node = _rust_file_module_node(rel)
@@ -2781,7 +2785,15 @@ def _extract_rust_file_module_edges(
     depth_at = _rust_inline_depth_at(cleaned, file_depth)
     targets: set[str] = set()
 
-    def add(segs: list[str], pos: int) -> None:
+    def add(segs: list[str], pos: int, direct_root_call: bool = False) -> None:
+        if (
+            direct_root_call
+            and len(segs) == 2
+            and segs[0] == "crate"
+            and root_value_items is not None
+            and segs[1].removeprefix("r#") in root_value_items
+        ):
+            return
         dst = _rust_file_path_target(segs, depth_at(pos), source_parts, known_file_mods)
         if (
             dst is not None
@@ -2805,7 +2817,9 @@ def _extract_rust_file_module_edges(
         if any(start <= m.start() < end for start, end in use_spans):
             continue
         raw_path = re.sub(r"\s+", "", m.group(1))
-        add(raw_path.split("::"), m.start())
+        segs = raw_path.split("::")
+        direct_root_call = cleaned[m.end() :].lstrip().startswith("(")
+        add(segs, m.start(), direct_root_call=direct_root_call)
     return targets
 
 def _find_rust_cycles(adj: dict[str, set[str]]) -> list[tuple[str, ...]]:
@@ -2897,7 +2911,13 @@ def check_rust_module_cycles(
                 _blank_rust_comments_and_strings(raw)
             )
         known_file_mods = {_rust_file_module_node(r) for _, r, _, _ in prod_files}
-        for dst_file_mod in _extract_rust_file_module_edges(cleaned, rel, file_depth, known_file_mods):
+        for dst_file_mod in _extract_rust_file_module_edges(
+            cleaned,
+            rel,
+            file_depth,
+            known_file_mods,
+            root_value_items=lib_root_items - lib_root_type_items,
+        ):
             file_adj.setdefault(_rust_file_module_node(rel), set()).add(dst_file_mod)
         root_known = known_modules if top_mod == "lib" else None
         root_types = lib_root_type_items if top_mod == "lib" else None
