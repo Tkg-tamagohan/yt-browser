@@ -14,7 +14,7 @@ use tauri::Emitter;
 use tokio::sync::{mpsc, watch};
 
 /// player へ注入するためのイベントポンプ起動関数。
-pub(super) fn event_pump_boxed(
+pub(crate) fn event_pump_boxed(
     player: Arc<MpvPlayer>,
     rx: mpsc::Receiver<IpcEvent>,
 ) -> Pin<Box<dyn Future<Output = ()> + Send>> {

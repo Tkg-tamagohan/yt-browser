@@ -176,7 +176,7 @@ pub(super) enum RetryAttempt {
 
 /// IPC イベントポンプの開始関数。player はイベント変換の実装を直接参照せず、
 /// 起動側から注入された関数だけを呼ぶ（mpv 内サブモジュール循環の防止）。
-pub(super) type EventPumpFn =
+pub(crate) type EventPumpFn =
     fn(Arc<MpvPlayer>, mpsc::Receiver<IpcEvent>) -> Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// mpv プロセス 1 台分の制御ハンドル。

@@ -1,9 +1,8 @@
 //! 全 mpv インスタンスの管理（`PlayerManager`）と履歴の永続化。
 use super::player::{
-    prune_mpv_logs, screenshot_file_name, EndedSignal, MpvPlayer, SpawnOptions, LOADING_GRACE,
-    MAX_RESTARTS, MPV_LOG_KEEP, RECOVERY_WINDOW,
+    prune_mpv_logs, screenshot_file_name, EndedSignal, EventPumpFn, MpvPlayer, SpawnOptions,
+    LOADING_GRACE, MAX_RESTARTS, MPV_LOG_KEEP, RECOVERY_WINDOW,
 };
-use super::player_events::event_pump_boxed;
 use super::{
     close_instance_on_end, close_on_eof_enabled, hwdec_mode, initial_speed, initial_volume,
     is_valid_hdr_compute_peak, is_valid_pip_geometry, is_valid_tone_mapping, network_timeout_ms,
@@ -74,6 +73,7 @@ pub struct PlayerManager {
     on_video_end: VideoEndHook,
     /// 動画開始時の上位通知フック（`mpv` から `innertube` 等への直接依存を避ける、仕様決定 DY）。
     on_video_start: VideoStartHook,
+    event_pump_fn: EventPumpFn,
 }
 
 struct PlayerEntry {
@@ -94,6 +94,7 @@ impl PlayerManager {
         log_dir: Option<PathBuf>,
         on_video_end: VideoEndHook,
         on_video_start: VideoStartHook,
+        event_pump_fn: EventPumpFn,
     ) -> Self {
         // mpv ログの掃除は「自アプリの mpv がまだ存在しない」起動時のみ行う。
         // 稼働中インスタンスが書き込み中のログを消すと wedge 記録が失われる
@@ -112,6 +113,7 @@ impl PlayerManager {
             http: reqwest::Client::new(),
             on_video_end,
             on_video_start,
+            event_pump_fn,
         }
     }
 
@@ -215,7 +217,7 @@ impl PlayerManager {
             id,
             &self.socket_dir,
             opts,
-            event_pump_boxed,
+            self.event_pump_fn,
             self.app.clone(),
         )
         .await?;
