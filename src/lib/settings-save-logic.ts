@@ -340,6 +340,25 @@ export async function saveStringSetting(
   return true;
 }
 
+/// ヘルパー化しにくい直接保存について、DB 書込成功直後のスナップショット確定と
+/// 保存待ち中の画面変更検知だけを共通化する
+export async function saveDirectSetting(
+  setSetting: SetterFn,
+  key: string,
+  writeValue: string,
+  onCommitted: () => void,
+  isUnchanged: () => boolean,
+  onUnsaved: () => void,
+): Promise<boolean> {
+  await setSetting(key, writeValue);
+  onCommitted();
+  if (!isUnchanged()) {
+    onUnsaved();
+    return false;
+  }
+  return true;
+}
+
 /// 任意入力・範囲付き設定を検証して保存し、不正時や待機中の画面変更を通知する
 export async function saveOptionalRangeSetting(
   setSetting: SetterFn,

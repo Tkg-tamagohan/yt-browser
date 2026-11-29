@@ -356,9 +356,12 @@
     fallbackValue: () => string,
     action: PlayerAction,
     onSuccess?: () => void,
+    resetOnBusy = true,
   ): Promise<void> {
     if (getBusy().has(id)) {
-      el.value = fallbackValue();
+      if (resetOnBusy) {
+        el.value = fallbackValue();
+      }
       return;
     }
     setBusy(new Set(getBusy()).add(id));
@@ -442,6 +445,7 @@
         // 適用成功: このインスタンスの個別指定を記録する（設定画面の全体適用から外す）
         formatOverrides.add(id);
       },
+      false,
     );
   }
 

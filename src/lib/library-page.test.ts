@@ -1463,6 +1463,16 @@ describe("library-page playlist sync", () => {
       ]);
       expect(mergeUniquePlaylistItems([], incoming)).toEqual(incoming);
       expect(mergeUniquePlaylistItems(existing, [])).toEqual(existing);
+
+      const duplicatedIncoming = [
+        makeEntry(2, "v2"),
+        makeEntry(3, "v2"),
+        makeEntry(4, "v3"),
+      ];
+      expect(mergeUniquePlaylistItems([], duplicatedIncoming)).toEqual([
+        duplicatedIncoming[0],
+        duplicatedIncoming[2],
+      ]);
     });
 
     it("moveItem と moveList は境界外移動で IPC を呼ばず状態を変えない", async () => {
@@ -1587,6 +1597,16 @@ describe("library-page playlist sync", () => {
       });
 
       invokeMock.mockClear();
+      lib.setHistoryQuery("   ");
+      expect(invokeMock).toHaveBeenCalledTimes(1);
+      expect(invokeMock).toHaveBeenLastCalledWith("history_list", {
+        cursor: null,
+        query: "   ",
+        limit: 500,
+      });
+
+      invokeMock.mockClear();
+      lib.setHistoryQuery("pending-history");
       lib.setSearchQuery("pending");
       lib.dispose();
       await vi.advanceTimersByTimeAsync(180);

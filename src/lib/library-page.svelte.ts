@@ -52,13 +52,19 @@ export function moveArrayItem<T>(
   return next;
 }
 
-/// 既存プレイリスト項目へ `videoId` の重複を除いて末尾追記した新配列を返す
+/// 既存プレイリスト項目へ `videoId` の重複を除いて末尾追記した新配列を返す。
+/// 追記配列内の重複も先勝ちで除く
 export function mergeUniquePlaylistItems(
   existing: readonly PlaylistEntry[],
   incoming: readonly PlaylistEntry[],
 ): PlaylistEntry[] {
   const seen = new Set(existing.map((i) => i.videoId));
-  return [...existing, ...incoming.filter((i) => !seen.has(i.videoId))];
+  const uniqueIncoming = incoming.filter((i) => {
+    if (seen.has(i.videoId)) return false;
+    seen.add(i.videoId);
+    return true;
+  });
+  return [...existing, ...uniqueIncoming];
 }
 
 type Options = {

@@ -28,6 +28,7 @@
     SETTING_KEYS,
     normalizeOptionalRaw,
     parseSettingsFormState,
+    saveDirectSetting,
     saveOptionalRangeSettings,
     saveSettingBatch,
     saveStringSetting,
@@ -212,14 +213,21 @@
       } else if (format && format !== persistedFormat) {
         const snapSelected = form.selected;
         const snapCustom = form.customFormat;
-        await setSetting("quality.format", format);
-        persistedFormat = format;
-        pendingApply = format;
-        savedSnapshot.selected = snapSelected;
-        savedSnapshot.customFormat = snapCustom;
-        if (effectiveQualityFormat(form.selected, form.customFormat) !== format) {
+        const ok = await saveDirectSetting(
+          setSetting,
+          "quality.format",
+          format,
+          () => {
+            persistedFormat = format;
+            pendingApply = format;
+            savedSnapshot.selected = snapSelected;
+            savedSnapshot.customFormat = snapCustom;
+          },
+          () => effectiveQualityFormat(form.selected, form.customFormat) === format,
+          () => notify(t("settings.failed", { message: "quality.format" })),
+        );
+        if (!ok) {
           invalid = true;
-          notify(t("settings.failed", { message: "quality.format" }));
         }
       }
 
@@ -229,14 +237,21 @@
       );
       if (sponsorChanged) {
         const snapSponsor = { ...form.sponsorActions };
-        await setSetting("sponsor.categories", JSON.stringify(snapSponsor));
-        savedSnapshot.sponsorActions = snapSponsor;
-        const stillSame = SPONSOR_CATEGORIES.every(
-          (c) => form.sponsorActions[c] === snapSponsor[c],
+        const ok = await saveDirectSetting(
+          setSetting,
+          "sponsor.categories",
+          JSON.stringify(snapSponsor),
+          () => {
+            savedSnapshot.sponsorActions = snapSponsor;
+          },
+          () =>
+            SPONSOR_CATEGORIES.every(
+              (c) => form.sponsorActions[c] === snapSponsor[c],
+            ),
+          () => notify(t("settings.failed", { message: "sponsor.categories" })),
         );
-        if (!stillSame) {
+        if (!ok) {
           invalid = true;
-          notify(t("settings.failed", { message: "sponsor.categories" }));
         }
       }
 
@@ -250,11 +265,18 @@
             form.wheelDelta = savedSnapshot.wheelDelta;
           }
         } else if (wd.ok) {
-          await setSetting("wheel.volume_delta", wd.value);
-          savedSnapshot.wheelDelta = wdSnapshot;
-          if (form.wheelDelta !== wdSnapshot) {
+          const ok = await saveDirectSetting(
+            setSetting,
+            "wheel.volume_delta",
+            wd.value,
+            () => {
+              savedSnapshot.wheelDelta = wdSnapshot;
+            },
+            () => form.wheelDelta === wdSnapshot,
+            () => notify(t("settings.failed", { message: "wheel.volume_delta" })),
+          );
+          if (!ok) {
             invalid = true;
-            notify(t("settings.failed", { message: "wheel.volume_delta" }));
           }
         } else {
           failKey(`wheel.volume_delta: ${wd.raw}`);
@@ -265,25 +287,59 @@
       if (form.pipGeometry.trim() !== savedSnapshot.pipGeometry.trim()) {
         const geo = form.pipGeometry.trim();
         if (!geo) {
-          await setSetting("pip.geometry", PIP_GEOMETRY_DEFAULT);
-          savedSnapshot.pipGeometry = PIP_GEOMETRY_DEFAULT;
-          if (!form.pipGeometry.trim()) {
+          const ok = await saveDirectSetting(
+            setSetting,
+            "pip.geometry",
+            PIP_GEOMETRY_DEFAULT,
+            () => {
+              savedSnapshot.pipGeometry = PIP_GEOMETRY_DEFAULT;
+            },
+            () => !form.pipGeometry.trim(),
+            () => notify(t("settings.pip.unsaved")),
+          );
+          if (ok) {
             form.pipGeometry = PIP_GEOMETRY_DEFAULT;
           } else {
             invalid = true;
-            notify(t("settings.pip.unsaved"));
           }
         } else if (isValidPipGeometry(geo)) {
-          await setSetting("pip.geometry", geo);
-          savedSnapshot.pipGeometry = geo;
-          if (form.pipGeometry.trim() === geo) {
+          const ok = await saveDirectSetting(
+            setSetting,
+            "pip.geometry",
+            geo,
+            () => {
+              savedSnapshot.pipGeometry = geo;
+            },
+            () => form.pipGeometry.trim() === geo,
+            () => notify(t("settings.pip.unsaved")),
+          );
+          if (ok) {
             form.pipGeometry = geo;
           } else {
             invalid = true;
-            notify(t("settings.pip.unsaved"));
           }
         } else {
           failKey(`pip.geometry: ${geo}`);
+        }
+      }
+
+      // PiP 画質式は ui.confirm_unsaved より先に保存する。
+      // リファクタ前の副作用順序を保ち、途中失敗時に残る設定を変えない
+      if (form.pipQuality.trim() !== savedSnapshot.pipQuality.trim()) {
+        const snap = form.pipQuality.trim();
+        if (
+          !(await saveStringSetting(
+            setSetting,
+            "pip.quality.format",
+            snap,
+            () => form.pipQuality.trim(),
+            () => notify(t("settings.pip.unsaved")),
+            () => {
+              savedSnapshot.pipQuality = snap;
+            },
+          ))
+        ) {
+          invalid = true;
         }
       }
 
@@ -293,13 +349,20 @@
         const adRes = validateAutoReadDays(adSnapshot);
         if (adRes.ok) {
           const normalized = adSnapshot ?? 0;
-          await setSetting("feed.auto_read_days", adRes.value);
-          savedSnapshot.feedAutoReadDays = normalized;
-          if (form.feedAutoReadDays !== adSnapshot) {
-            invalid = true;
-            notify(t("settings.feed.unsaved"));
-          } else {
+          const ok = await saveDirectSetting(
+            setSetting,
+            "feed.auto_read_days",
+            adRes.value,
+            () => {
+              savedSnapshot.feedAutoReadDays = normalized;
+            },
+            () => form.feedAutoReadDays === adSnapshot,
+            () => notify(t("settings.feed.unsaved")),
+          );
+          if (ok) {
             form.feedAutoReadDays = normalized;
+          } else {
+            invalid = true;
           }
         } else {
           failKey(`feed.auto_read_days: ${adRes.raw}`);
@@ -599,16 +662,6 @@
       let ytApiKeySaved = false;
       if (
         !(await saveStringSettings(setSetting, [
-          {
-            key: "pip.quality.format",
-            trim: true,
-            getCurrent: () => form.pipQuality,
-            getSaved: () => savedSnapshot.pipQuality,
-            onUnsaved: () => notify(t("settings.pip.unsaved")),
-            onCommitted: (v) => {
-              savedSnapshot.pipQuality = v;
-            },
-          },
           {
             key: "live_wait.action",
             getCurrent: () => form.liveWaitAction,

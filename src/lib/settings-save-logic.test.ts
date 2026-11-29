@@ -6,6 +6,7 @@
 // SV-05: youtube.api_key の saveStringSetting による onCommitted スナップショット確定
 // SV-06: parseSettingsFormState の 35 キー変換・境界値・既定値フォールバック・秘匿値トリム
 // SV-07: saveToggleSettings / saveStringSettings / saveOptionalRangeSettings のテーブル駆動保存
+// SV-08: saveDirectSetting の DB 成功直後スナップショット確定と保存中競合検出
 import { describe, expect, test } from "vitest";
 import { TONE_MAPPING_MPV } from "./i18n";
 import { PIP_GEOMETRY_DEFAULT } from "./pip";
@@ -18,6 +19,7 @@ import {
   parseSettingsFormState,
   saveOptionalRangeSetting,
   saveOptionalRangeSettings,
+  saveDirectSetting,
   saveSettingBatch,
   saveStringSetting,
   saveStringSettings,
@@ -708,5 +710,68 @@ describe("SV-07: テーブル駆動保存ランナーと onCommitted 即時発�
     expect(unsaved).toEqual(["player.initial_speed"]);
     expect(saved.chatFontSize).toBe("14");
     expect(saved.initialSpeed).toBe(1.25);
+  });
+});
+
+
+describe("SV-08: 直接保存のスナップショット確定と競合検出", () => {
+  test("saveDirectSetting は DB 成功直後に確定し、保存中の再編集を未保存として残す", async () => {
+    const writes: [string, string][] = [];
+    const unsaved: string[] = [];
+    let current = "10";
+    let committed = "0";
+
+    const okConflict = await saveDirectSetting(
+      async (k, v) => {
+        writes.push([k, v]);
+        current = "20";
+      },
+      "feed.auto_read_days",
+      "10",
+      () => {
+        committed = "10";
+      },
+      () => current === "10",
+      () => unsaved.push("feed"),
+    );
+
+    expect(okConflict).toBe(false);
+    expect(writes).toEqual([["feed.auto_read_days", "10"]]);
+    expect(committed).toBe("10");
+    expect(unsaved).toEqual(["feed"]);
+
+    current = "10";
+    const okSame = await saveDirectSetting(
+      async (k, v) => {
+        writes.push([k, v]);
+      },
+      "feed.auto_read_days",
+      "10",
+      () => {
+        committed = "10";
+      },
+      () => current === "10",
+      () => unsaved.push("feed-again"),
+    );
+    expect(okSame).toBe(true);
+    expect(unsaved).toEqual(["feed"]);
+
+    committed = "0";
+    await expect(
+      saveDirectSetting(
+        async () => {
+          throw new Error("db error");
+        },
+        "feed.auto_read_days",
+        "10",
+        () => {
+          committed = "10";
+        },
+        () => true,
+        () => unsaved.push("feed-error"),
+      ),
+    ).rejects.toThrow("db error");
+    expect(committed).toBe("0");
+    expect(unsaved).toEqual(["feed"]);
   });
 });
