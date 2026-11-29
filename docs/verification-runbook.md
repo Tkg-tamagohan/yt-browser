@@ -1,6 +1,6 @@
 # 実機と手動の検証および Devin 引き継ぎ手順書
 
-Phase 82（Step 1）から Phase 85（Step 2c）までの実装に対し、自動テストでは覆えない実機と手動の検証項目および環境別の引き継ぎ条件を定める。
+Phase 82（Step 1）から Phase 85（Step 2c）および Phase 88 から Phase 96 までの実装（ならびに Phase 75 の診断エクスポートと通知履歴の再検証）に対し、自動テストでは覆えない実機と手動の検証項目および環境別の引き継ぎ条件を定める。
 CI と事前検証コマンド（`cargo test` や `pnpm test`、ドキュメント整合性チェック）はコード修正時点で通過している。
 この文書は、WebView2 実画面、ブラウザ拡張機能、ローカル IPC、mpv 実再生など未実施の動作検証を後続作業へ引き継ぐために用いる。
 
@@ -58,24 +58,41 @@ Linux はユーザー構成ディレクトリ配下の `google-chrome`（必須�
 ## 事前確認コマンド
 
 実機検証の前段として、検証対象ブランチ上で以下の基準チェックを通しておく。
-Windows PowerShell で Python スクリプトを実行するときは、cp932 による文字化けとエンコーディングエラーを防ぐため `$env:PYTHONUTF8="1"` を設定する。
+Windows PowerShell 5.1 では文字化けとエンコーディングエラーを防ぐため `$env:PYTHONUTF8="1"` と `$env:PYTHONIOENCODING="utf-8"` を設定し、ワイルドカード展開が効かない `py_compile` には `(Get-ChildItem scripts\*.py).FullName` で展開済みパスを渡す。
+`cargo test --locked --lib` では Common Controls v6 マニフェストを埋め込むため `CARGO_ENCODED_RUSTFLAGS` を付与し、直後に環境変数を解除してから `--bin yt-browser` と `--doc` を個別に実行する（残すと `CVT1100` リソース重複で失敗する）。
+また `pnpm` は実行ポリシー回避のため `pnpm.cmd` で呼び出し、Windows SDK（`signtool.exe`）が入っていない環境では `scripts\test_windows_signing_ci.ps1` を対象外として扱う。
+詳細と最新のコマンド規則は [yt-browser-pre-push-verification](../.devin/skills/yt-browser-pre-push-verification/SKILL.md) に従う。
 
 ```powershell
-$env:PYTHONUTF8="1"
-python -m py_compile scripts/*.py
-python -m unittest discover -s scripts -p "test_*.py" -v
-python scripts/check_docs_consistency.py
-python scripts/bump_version.py --check
+$env:PYTHONUTF8="1"; $env:PYTHONIOENCODING="utf-8"
+python -m py_compile (Get-ChildItem scripts\*.py).FullName; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+python -m unittest discover -s scripts -p "test_*.py" -v; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+python scripts/check_docs_consistency.py; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+python scripts/bump_version.py --check; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 python scripts/e2e_dev.py --dry-run
 ```
 
 ```powershell
-cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
-pnpm test
-pnpm check
-pnpm build
+Set-Location src-tauri
+cargo fmt --check; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+cargo clippy --locked --all-targets -- -D warnings; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$sep = [char]0x1f
+$env:CARGO_ENCODED_RUSTFLAGS = "-Clink-arg=/MANIFEST:EMBED${sep}-Clink-arg=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'"
+cargo test --locked --lib; $rc = $LASTEXITCODE
+Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
+if ($rc -ne 0) { exit $rc }
+cargo test --locked --bin yt-browser; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+cargo test --locked --doc; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+Set-Location ..
+pnpm.cmd check; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+pnpm.cmd test; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+pnpm.cmd build; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue | Where-Object { $_.FullName -like '*\x64\signtool.exe' } | Select-Object -First 1
+if ($signtool) {
+  & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File 'scripts\test_windows_signing_ci.ps1'; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+} else {
+  Write-Host 'signtool.exe が見つからないため署名スクリプト検証を省略します'
+}
 ```
 
 Windows 環境で WebView2 CDP スモークを実行する手順は [scripts/README.md](../scripts/README.md) を参照する。
@@ -177,9 +194,93 @@ Windows は `--no-suppress-nm` 付き開発版またはビルド版、Linux は�
 期待結果として、第 1 段ローカル IPC 不達後に第 2 段 `try_spawn_binary` がアプリを新規起動し、子プロセスへ引き継がれた `Stdio::null()` により Chrome 側の stdout 待機が詰まらず応答が返ること。
 アプリ立ち上がり後に渡された URL の動画が読み込まれることも確認する。
 
+### Phase 88〜96（未検証受け入れ項目）
+
+#### `V-13`: チャットポップアップの自動クローズ（仮採番）
+
+対象は `src-tauri/src/chat/popup.rs`、`src-tauri/src/chat/poller.rs`、`src-tauri/src/mpv/manager.rs`、`src/lib/SettingsChatPopupSection.svelte` である（Phase 88、FR-93、仕様決定 DV）。
+まず設定画面の「チャットポップアップ」節で `chat.popup_close_on_end`（既定 `on`）を切り替え、あわせて `player.close_on_eof`（既定 `off`）を `on` と `off` の両方で試す。
+チャットポップアップを開いた状態でライブ配信終了（またはリプレイ遷移）、アーカイブの EOF 終了、手動クローズ、連続再生と `player_switch` による別動画切替を試し、同じ動画を複数プレイヤーで再生した状態での片側終了とリプレイ末尾到達も確認する。
+期待結果として、設定変更が再起動なしで即時反映され、`chat.popup_close_on_end=on` のときはライブ終了時と、同じ動画を再生する別窓が残っていない別動画切替時にポップアップが自動クローズすること。
+アーカイブ EOF では `player.close_on_eof=on` の場合だけ再生終了としてポップアップが閉じ、`player.close_on_eof=off` の場合は再生窓が残るためポップアップも開いたまま維持されること。
+複数プレイヤーが同動画を再生している間の片側終了、リプレイ末尾到達、別動画切替後も元動画の別窓が残っている場合、および `chat.popup_close_on_end=off` 設定時もポップアップが開いたまま維持されることを確認する。
+
+#### `V-14`: `#ops-import-btn` の OS ダイアログ経由インポートと再同期（仮採番）
+
+対象は `src/lib/SettingsOpsSection.svelte`、`src/lib/library-page.svelte.ts`、`src-tauri/src/commands/system.rs`、`src-tauri/src/db/export.rs` である（Phase 89、FR-94、仕様決定 DX）。
+既存データを消さない隔離環境で検証する。
+`data_export` で書き出したダンプを複製し、チャンネル、カテゴリ、設定、プレイリストの少なくとも 1 件ずつへ現在の DB と異なる差分を入れる。
+さらに保護 4 キー（`ytdlp.po_token`、`ytdlp.path`、`mpv.extra_args`、`setup.deps_shown`）には、隔離環境へ保存した現在値と異なるテスト値をダンプ側へ入れておく。
+そのうえで、プレイリストから「ここから連続再生」を開始してプレイリストキューを作り、さらに別動画を一時キューへ追加して両方のキューが存在する状態にする。設定画面の `#ops-import-btn` を押し、OS のファイル選択ダイアログ経由でダンプを取り込んで `handleImported` を発火させる。
+期待結果として、画面リロードを行わずに DB サイズ表示、カテゴリ一覧、プレイリストキュー一覧が取り込み内容へ再同期され、取り込みで消えたプレイリストに対応する古いプレイリストキューは破棄され、一時キューは残ること。ローカル保護 4 キーの値がダンプ側の内容で上書きされず維持されることも確認する。
+
+#### `V-15`: 再生開始失敗の原因別エラー通知とログフォルダ起動（仮採番）
+
+対象は `src-tauri/src/mpv/error_diag.rs`、`src-tauri/src/commands/diag.rs`、`src/lib/playback-error-logic.ts`、`src/lib/PlayerCards.svelte` である（Phase 90、FR-95、仕様決定 EA）。
+`deno` 無効化（JS チャレンジ解決失敗）、配信開始前、オフライン環境など複数の失敗条件を再現して動画を再生し、通知から `/settings?section=deps` への導線を試す。
+「ログフォルダを開く」は `unknown` 系の失敗通知でだけ表示されるため、原因不明の失敗条件を再現して通知上にボタンが表示されることを確認し、そのボタンをクリックして導線を検証する。開発者ツールなどから専用コマンド `diag_open_log_dir` を直接呼び出す確認はコマンド単体の補助確認として扱い、トーストのボタン表示とクリック経路の代替にはしない。
+期待結果として、失敗原因に応じた 7 カテゴリの通知が 12 秒表示および手動閉じるボタン（`×`）付きで現れて通知履歴へ記録され、`unknown` 系通知の「ログフォルダを開く」クリックで OS のファイルマネージャがアプリログディレクトリを正しく開くこと。
+
+#### `V-16`: フィード画面のライブ中と配信予定の表示および自動追従（仮採番）
+
+対象は `src-tauri/src/innertube/mod.rs`、`src-tauri/src/db/feed.rs`、`src-tauri/src/metaresolve/mod.rs`、`src/routes/feed/+page.svelte`、`src/lib/feed-page-logic.ts` である（Phase 91、FR-96、仕様決定 EB）。
+実際のライブ配信中、配信予定（開始時刻ありと時刻未定）、終了済みアーカイブ、プレミア公開を含むチャンネルを購読し、手動「今すぐ更新」、6 種別フィルタ（`live_now` や `upcoming` を含む）、チャンネル別グループ表示、英語 UI 切替を操作する。
+さらに配信開始時刻の前後や配信終了直後の定期再確認を待機し、一覧上の並びと状態変化を観察する。
+期待結果として、ライブ中項目がフィード上部に固定配置され、バッジと開始時刻（時刻未定時は専用表記）および 6 種別フィルタと英語 UI が正しく機能し、配信開始と終了に合わせて表示状態が自動追従すること。
+
+#### `V-17`: YouTube Data API v3 キー設定、1 unit 接続テスト、秘匿保護（仮採番）
+
+対象は `src-tauri/src/ytapi/mod.rs`、`src-tauri/src/db/export.rs`、`src-tauri/src/diag.rs`、`src/lib/SettingsDepsSection.svelte` である（Phase 92、FR-97、仕様決定 EC）。
+設定画面の「依存コマンド」節で有効な実 API キーを入力し、単一 `<input>` の表示切替、保存差分パネルでの `***` マスク表示、状態バッジ確認を行ってからキーを保存する。
+保存後に `videos.list` 1 unit 接続テストボタンを実行し、続いてデータエクスポート（`data_export`）と診断情報 zip エクスポート（`diag_export`）を実行して出力ファイルの中身を確認する。
+期待結果として、接続テストが成功し、データエクスポート JSON に `youtube.api_key` キー自体が含まれないこと。
+診断 zip 内の `settings.json` と残りのファイル、およびアプリログでは、API キーの値が `***` へ伏せ字化されていることを別々に判定する。
+
+#### `V-18`: 公式 API 優先のメタ遅延解決、ライブ待機、単発 4 経路とフォールバック（仮採番）
+
+対象は `src-tauri/src/metaresolve/mod.rs`、`src-tauri/src/livewait/mod.rs`、`src-tauri/src/commands/{feed,livewait,queue,search}.rs` である（Phase 93、FR-98、仕様決定 ED）。
+有効な API キーを設定した状態で、メタ未解決動画と放送再確認対象、および予約済みライブ待機項目を用意して定期処理や手動操作（概要欄取得、動画メタ解決、チャンネル解決、ライブ待機追加）を実行する。
+次に無効な API キーやクォータ上限状態へ切り替えて同じ操作を試す。
+期待結果として、正常時は最大 50 件バッチの `videos.list` 照会、ライブ待機巡回、単発 4 経路で公式 API が優先使用され、無効キーや上限到達時は `InnerTube` と `yt-dlp` へエラー中断なく透過フォールバックすること。
+
+#### `V-19`: 公式 API 優先の `@handle` 購読とプレイリスト取り込み（仮採番）
+
+対象は `src-tauri/src/ytapi/mod.rs`、`src-tauri/src/commands/feed.rs`、`src-tauri/src/commands/library.rs` である（Phase 94、FR-99、仕様決定 EE）。
+有効な API キーを設定し、かつ `yt-dlp` を一時的に利用不可にした状態で実在する `@handle` のチャンネル購読、存在しない `@handle` の購読、および標準プレイリスト URL の取り込みを試す。
+その後 `yt-dlp` を利用可能な状態へ戻してから、`WL` や `RD` などの個人用または自動生成リストの取り込み、およびクォータ上限到達時の取り込みを実行する。
+期待結果として、`yt-dlp` 不在でも実在 `@handle` 購読と標準プレイリスト取り込み（投稿日時補完と非公開項目除外を含む）が成功し、存在しないハンドルは `NotFound` エラーとなること。
+`yt-dlp` を戻した後段では、`WL` や `RD` 系およびクォータ上限時に `yt-dlp` へフォールバックすることを確認する。
+
+#### `V-20`: 公式 API 優先のキーワード検索と `video_desc` フィルタ補完（仮採番）
+
+対象は `src-tauri/src/ytapi/mod.rs`、`src-tauri/src/commands/search.rs`、`src-tauri/src/filter/mod.rs`、`src/routes/search/+page.svelte` である（Phase 95、FR-100、仕様決定 EF）。
+有効な API キーを設定し、`yt-dlp` を利用不可にした状態でキーワード検索と 10 分以内の「さらに読み込む」を実行する。
+あわせて説明文対象（`video_desc`）の NG フィルタを設定して一致動画の除外有無を確かめる。
+その後 `yt-dlp` を利用可能な状態へ戻してから、検索枠（`Search`）だけが上限へ達した場合と共通枠（`Shared`）も上限へ達した場合を分けて確認する。
+期待結果として、`yt-dlp` 不在でも検索とセッション再利用による追加読み込みが動作し、`video_desc` ルールが評価されること。
+検索枠だけが閉じた場合は共通枠で説明文補強を行いつつ `yt-dlp` へ独立フォールバックし、共通枠も閉じた場合は説明文補強なしで検索を継続すること。
+
+#### `V-21`: 取り込み済みプレイリストの差分追記手動同期（仮採番）
+
+対象は `src-tauri/src/commands/library.rs`、`src-tauri/src/db/library.rs`、`src/lib/LibraryPlaylists.svelte`、`src/lib/library-page.svelte.ts` である（Phase 96、FR-101、仕様決定 EG）。
+標準プレイリストおよび `WL` や `RD` などのフォールバック対象を取り込んだあと、手動で順番を入れ替え、手動で動画を追加し、一部を削除し、連続再生キューも途中位置へ進めた状態を作る。
+その状態でリモート側へ新規動画を追加し（または別端末で追加し）、ライブラリ画面の「同期」ボタンを押す。
+あわせてローカルで削除したがリモート側には残っている動画がある状態でも同期し、さらに全件削除して空になった状態でも「同期」を実行する。
+期待結果として、既存のローカル並べ替え順、手動追加項目、連続再生キューの現在位置が壊れず、リモートで新たに追加された動画と、ローカル削除後もリモートへ残っている動画の両方が末尾へ追記されること。
+全件削除後の空状態からも同期が成功して最終同期日時が更新されること。
+
+### 過年度フェーズ再検証（Phase 75: 診断エクスポートと通知履歴）
+
+対象は `src-tauri/src/diag.rs`、`src/lib/SettingsOpsSection.svelte`、`src/lib/SettingsNoticesSection.svelte`、`docs/design.md` §4.21、`docs/implementation-history.md` Phase 75 である（FR-82、FR-83、仕様決定 DG、DH）。
+[implementation-history.md](implementation-history.md) の Phase 75 受け入れ項目は旧記載（存在しない `diag-info.json`、DB 同梱、`<mask>`、ffmpeg コマンド列）との矛盾に伴い `[ ]` へ差し戻したため、現行実装基準で再検証を行う。
+まず任意設定（`youtube.api_key` や `ytdlp.po_token` 等）を保存し、通知が発生する操作を 1 件以上実行したあと、設定画面から `diag_export` で診断 zip を書き出す。
+書き出した zip を展開して中身を確認し、あわせて設定画面の通知履歴一覧を開く。
+期待結果として、zip の構成が `README.txt`、`environment.json`、`settings.json`、`logs/yt-browser.log*` の 4 系統（SQLite DB と `mpv-*.log` を含まない）であり、既知パスが `<LOG_DIR>` 等のプレースホルダへ、秘匿設定、ヘッダ、URL クエリ、ユーザー名が `***` へマスクされ、さらに発生した通知が履歴一覧で確認できること。
+確認が取れた時点で [implementation-history.md](implementation-history.md) の Phase 75 受け入れ項目を `[x]` へ更新する。
+
 ## 検証後の記録と後片付け
 
-1. 検証結果を各項目（`V-01`〜`V-12`）ごとに `PASS` / `FAIL` / `BLOCKED`（未実施理由）と実行環境（OS やブランチコミット）付きで記録し、必要なフォローは [implementation-plan.md](implementation-plan.md) や対象 PR コメントへ残す。
+1. 検証結果を各項目（`V-01`〜`V-21`（仮採番）および Phase 75 再検証）ごとに `PASS` / `FAIL` / `BLOCKED`（未実施理由）と実行環境（OS やブランチコミット）付きで記録し、必要なフォローは [implementation-plan.md](implementation-plan.md)、[implementation-history.md](implementation-history.md)、または対象 PR コメントへ残す。
 2. Windows 実機で `--no-suppress-nm` や開発用レジストリ登録を行った場合は、検証終了後に必ず本番環境の復旧確認を行う。
    確認対象は `HKCU\Software\Classes\yt-browser\shell\open\command`、`NativeMessagingHosts\io.github.tkg_tamagohan.yt_browser`、別起動した Vite サーバーやテスト用 Chromium プロセス、残存 `mpv` プロセスである。
-3. 4 本の積み上げ PR を順にマージする場合は、`main` に近い下流から順に進め、各マージ後は次段 PR のベースブランチを `main` へ向け直すこと。
+3. PR ベースの運用として、実機検証した環境条件、確認済み範囲、未検証として残した条件を該当 PR コメントと計画書および履歴書の受け入れ欄へ明記する。
