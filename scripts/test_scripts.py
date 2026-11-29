@@ -1491,6 +1491,18 @@ jobs:
         )
         self.assertIn("crate::beta::b();", stripped_fallback)
 
+    def test_sc06_rust_cfg_disjoint_os_cycle_is_conservative_error(self) -> None:
+        # OS ごとの cfg が同時成立しなくても、CI は全対象 OS をまたぐ保守的な
+        # 依存集合で循環を拒否する。プラットフォーム固有実装へ分割するときに
+        # 循環設計を持ち込ませないための intentional な過検出である。
+        self._assert_rust_cycles_error(
+            {
+                "alpha.rs": "#[cfg(windows)]\npub fn f() { crate::beta::b(); }\n",
+                "beta.rs": "#[cfg(unix)]\npub fn b() { crate::alpha::f(); }\n",
+            },
+            "alpha -> beta -> alpha",
+        )
+
     def test_sc06_rust_submodule_file_cycles(self) -> None:
         files = {
             "lib.rs": "pub mod mpv;\n",
@@ -1505,12 +1517,52 @@ jobs:
 
         acyclic = {
             "lib.rs": "pub mod mpv;\n",
-            "mpv/mod.rs": "pub mod player; pub mod player_events;\n",
+            "mpv/mod.rs": "pub mod player; pub mod player_events; pub mod player_args;\n",
             "mpv/player.rs": "use super::player_args::SpawnOptions;\n",
             "mpv/player_args.rs": "pub struct SpawnOptions;\n",
             "mpv/player_events.rs": "use super::player_args::SpawnOptions;\n",
         }
         self._assert_rust_cycles_ok(acyclic)
+
+        grouped = {
+            "lib.rs": "pub mod mpv;\n",
+            "mpv/mod.rs": "pub mod player; pub mod player_events; pub mod player_args;\n",
+            "mpv/player.rs": "use super::{player_args::SpawnOptions, player_events::event_pump};\n",
+            "mpv/player_args.rs": "pub struct SpawnOptions;\n",
+            "mpv/player_events.rs": "use super::player::MpvPlayer;\n",
+        }
+        self._assert_rust_cycles_error(
+            grouped,
+            "Rust サブモジュール循環依存: mpv/player -> mpv/player_events -> mpv/player",
+        )
+
+        inline_super = {
+            "lib.rs": "pub mod mpv;\n",
+            "mpv/mod.rs": "pub mod player; pub mod events;\n",
+            "mpv/player.rs": "mod imp { use super::super::events::Event; }\n",
+            "mpv/events.rs": "use super::player::MpvPlayer; pub struct Event;\n",
+        }
+        self._assert_rust_cycles_error(
+            inline_super,
+            "Rust サブモジュール循環依存: mpv/events -> mpv/player -> mpv/events",
+        )
+
+        inline_child_only = {
+            "lib.rs": "pub mod mpv;\n",
+            "mpv/mod.rs": "pub mod player;\n",
+            "mpv/player.rs": "mod events { pub struct Event; } mod imp { use super::events::Event; }\n",
+        }
+        self._assert_rust_cycles_ok(inline_child_only)
+
+        # 親モジュールの再エクスポートと子から親への型・定数参照は、Rust の
+        # モジュール階層として許容する。禁止対象は兄弟サブモジュール間などの
+        # 横方向の循環であり、親子の名前空間構造そのものではない。
+        parent_child = {
+            "lib.rs": "pub mod mpv;\n",
+            "mpv/mod.rs": "pub mod player;\npub use player::open;\npub fn config() {}\n",
+            "mpv/player.rs": "use super::config;\npub fn open() { config(); }\n",
+        }
+        self._assert_rust_cycles_ok(parent_child)
 
     def test_sc06_rust_inline_mod_super_depth(self) -> None:
         base_files = {
@@ -2207,6 +2259,16 @@ jobs:
                 "description が空または未定義",
             ),
             (
+                "skill_comment_only_continuation_description",
+                {
+                    ".devin/skills/sample-skill/SKILL.md": (
+                        "---\nname: sample-skill\ndescription: # 注釈\n"
+                        "  # 説明は後で追加\n---\n参照: docs/spec.md\n"
+                    )
+                },
+                "description が空または未定義",
+            ),
+            (
                 "scripts_readme_blank_line_split",
                 {
                     "scripts/extra.py": "print('extra')\n",
@@ -2263,6 +2325,15 @@ jobs:
                 {
                     "src/routes/settings/+page.svelte": (
                         "<script>const e = { onCommitted() {} };</script>\n"
+                    )
+                },
+                "空の onCommitted コールバックがある",
+            ),
+            (
+                "empty_on_committed_method_with_return_type",
+                {
+                    "src/routes/settings/+page.svelte": (
+                        "<script>const e = { onCommitted(): void {} };</script>\n"
                     )
                 },
                 "空の onCommitted コールバックがある",
@@ -2383,6 +2454,14 @@ jobs:
                 {
                     "src/routes/settings/+page.svelte": (
                         "<script>const e = { onCommitted() { snap = true; } };</script>\n"
+                    )
+                },
+            ),
+            (
+                "nonempty_method_with_return_type",
+                {
+                    "src/routes/settings/+page.svelte": (
+                        "<script>const e = { onCommitted(): void { snap = true; } };</script>\n"
                     )
                 },
             ),

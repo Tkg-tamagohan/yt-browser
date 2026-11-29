@@ -4,7 +4,11 @@
 対象は上位層・ドメイン層・下位共有層の逆参照に加え、トップレベルの
 モジュール間および同一ドメイン内部のファイル分割サブモジュール間に生じる
 2 ノード以上の循環依存である。`mpv/player.rs` と `mpv/player_events.rs`
-のような相互参照も、層方向を満たす場合でも禁止する。
+のような兄弟サブモジュール間の相互参照も、層方向を満たす場合でも禁止する。
+一方、親 `mod.rs` の再エクスポートと子ファイルから親の型・定数を参照する
+関係は Rust のモジュール階層として許容し、この検査の循環ノードからは除外する。
+cfg 条件が同時成立しない OS 限定参照どうしでも、全対象 OS をまたぐ保守的な
+依存集合で循環を拒否する。
 
 scripts/check_docs_consistency.py から切り出した独立モジュールで、
 Python 標準ライブラリのみを使用して循環インポートなしに単体でも動作する。
@@ -2711,35 +2715,93 @@ def _resolve_rust_file_module(
     return None
 
 
-def _extract_rust_file_module_edges(
-    cleaned: str, rel: Path, known_file_mods: set[str]
-) -> set[str]:
-    """同一ドメイン内のファイル分割を含む、ファイルモジュール間参照先を抽出する簡易走査。"""
-    src_node = _rust_file_module_node(rel)
-    targets: set[str] = set()
-    for m in _RUST_CRATE_PATH_RE.finditer(cleaned):
-        parts = [seg.removeprefix("r#") for seg in m.group(1).split("::")]
-        dst = _resolve_rust_file_module(parts, known_file_mods)
-        if (
-            dst is not None
-            and dst != src_node
-            and not dst.startswith(src_node + "/")
-            and not src_node.startswith(dst + "/")
-        ):
-            targets.add(dst)
-    super_parent = _rust_super_parent_node(rel)
-    for m in _RUST_SUPER_PATH_RE.finditer(cleaned):
-        ident = m.group(1).removeprefix("r#")
-        dst = _resolve_rust_file_module([*super_parent, ident], known_file_mods)
-        if (
-            dst is not None
-            and dst != src_node
-            and not dst.startswith(src_node + "/")
-            and not src_node.startswith(dst + "/")
-        ):
-            targets.add(dst)
-    return targets
+_RUST_USE_STMT_RE = re.compile(r"\buse\s+([^;]+);", re.DOTALL)
+_RUST_PATH_REF_RE = re.compile(
+    r"\b((?:crate|self|super)(?:::\s*(?:super|self|(?:r#)?[^\W\d]\w*))+)"
+)
+_RUST_INLINE_MOD_RE = re.compile(r"\bmod\s+(?:r#)?[^\W\d]\w*\s*\{")
 
+
+def _rust_inline_depth_at(cleaned: str, file_depth: int):
+    """ファイル内位置をインラインモジュール込みの Rust モジュール深さへ変換する。"""
+    intervals: list[tuple[int, int]] = []
+    for m in _RUST_INLINE_MOD_RE.finditer(cleaned):
+        brace = cleaned.find("{", m.start())
+        end = _skip_rust_balanced(cleaned, brace, "{", "}")
+        if end > brace:
+            intervals.append((brace, end))
+
+    def depth_at(pos: int) -> int:
+        return file_depth + sum(1 for start, end in intervals if start < pos < end)
+
+    return depth_at
+
+
+def _rust_file_path_target(
+    segs: list[str],
+    current_depth: int,
+    source_parts: list[str],
+    known_file_mods: set[str],
+) -> str | None:
+    """crate/super/use ツリーのパスをファイルモジュールノードへ解決する。"""
+    segs = [seg.strip().removeprefix("r#") for seg in segs if seg.strip()]
+    if not segs:
+        return None
+    if segs[0] == "crate":
+        candidate = segs[1:]
+    elif segs[0] == "self":
+        if current_depth != len(source_parts):
+            return None
+        candidate = [*source_parts, *segs[1:]]
+    elif segs[0] == "super":
+        super_count = 0
+        while super_count < len(segs) and segs[super_count] == "super":
+            super_count += 1
+        base_depth = current_depth - super_count
+        # inline モジュール内に留まる参照はファイル間依存ではない。
+        # クレート方向へ遡れる場合だけ、ファイルモジュールの接頭辞で解決する。
+        if base_depth < 0 or base_depth > len(source_parts):
+            return None
+        candidate = [*source_parts[:base_depth], *segs[super_count:]]
+    else:
+        # `pub use player::X` のような相対 use は、ファイル直下モジュールからの
+        # 子モジュール参照として扱う。inline モジュール内の相対 use は対象外。
+        if current_depth != len(source_parts):
+            return None
+        candidate = [*source_parts, *segs]
+    return _resolve_rust_file_module(candidate, known_file_mods)
+
+
+def _extract_rust_file_module_edges(
+    cleaned: str, rel: Path, file_depth: int, known_file_mods: set[str]
+) -> set[str]:
+    """同一ドメイン内のファイル分割を含む、ファイルモジュール間参照先を抽出する。"""
+    src_node = _rust_file_module_node(rel)
+    source_parts = src_node.split("/") if src_node else []
+    depth_at = _rust_inline_depth_at(cleaned, file_depth)
+    targets: set[str] = set()
+
+    def add(segs: list[str], pos: int) -> None:
+        dst = _rust_file_path_target(segs, depth_at(pos), source_parts, known_file_mods)
+        if (
+            dst is not None
+            and dst != src_node
+            and not dst.startswith(src_node + "/")
+            and not src_node.startswith(dst + "/")
+        ):
+            targets.add(dst)
+
+    # use ツリーは波括弧を展開して、各枝の完全なパスを解決する。
+    for m in _RUST_USE_STMT_RE.finditer(cleaned):
+        body = m.group(1)
+        for segs, _is_mod_self in _expand_use_tree(body):
+            add(segs, m.start())
+
+    # use 以外の式中パスも走査する。use 内は重複するが集合なので影響ない。
+    for m in _RUST_PATH_REF_RE.finditer(cleaned):
+        raw_path = re.sub(r"\s+", "", m.group(1))
+        add(raw_path.split("::"), m.start())
+    return targets
 
 def _find_rust_cycles(adj: dict[str, set[str]]) -> list[tuple[str, ...]]:
     """有向グラフ内の 2 ノード以上の基本循環を最小ノード先頭で列挙する。"""
@@ -2830,7 +2892,7 @@ def check_rust_module_cycles(
                 _blank_rust_comments_and_strings(raw)
             )
         known_file_mods = {_rust_file_module_node(r) for _, r, _, _ in prod_files}
-        for dst_file_mod in _extract_rust_file_module_edges(cleaned, rel, known_file_mods):
+        for dst_file_mod in _extract_rust_file_module_edges(cleaned, rel, file_depth, known_file_mods):
             file_adj.setdefault(_rust_file_module_node(rel), set()).add(dst_file_mod)
         root_known = known_modules if top_mod == "lib" else None
         root_types = lib_root_type_items if top_mod == "lib" else None

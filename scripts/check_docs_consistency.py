@@ -1967,7 +1967,7 @@ def _is_empty_callback_expr(expr: str) -> bool:
 def _empty_oncommitted_property_present(text: str) -> bool:
     """onCommitted プロパティ（引用符付きキーを含む）の値が空関数かを判定する。"""
     method_re = re.compile(
-        r"(?<![A-Za-z0-9_$])(?:async\s+)?(?:onCommitted|[\"']onCommitted[\"'])\s*\(\s*\)\s*\{\s*\}"
+        r"(?<![A-Za-z0-9_$])(?:async\s+)?(?:onCommitted|[\"']onCommitted[\"'])\s*\(\s*\)\s*(?::\s*[^\{]+)?\{\s*\}"
     )
     if method_re.search(text):
         return True
@@ -2044,9 +2044,11 @@ def _parse_skill_frontmatter(text: str) -> dict[str, str] | None:
         if val in ("|", "|-", ">", ">-") or uncommented == "":
             block: list[str] = []
             j = i + 1
+            is_explicit_block = val in ("|", "|-", ">", ">-")
             while j < len(lines) and (lines[j].startswith((" ", "\t")) or lines[j].strip() == ""):
-                if lines[j].strip():
-                    block.append(lines[j].strip())
+                stripped = lines[j].strip()
+                if stripped and (is_explicit_block or not stripped.startswith("#")):
+                    block.append(stripped)
                 j += 1
             if block:
                 fields[key] = " ".join(block)
