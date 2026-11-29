@@ -1,7 +1,7 @@
 //! 全 mpv インスタンスの管理（`PlayerManager`）と履歴の永続化。
 use super::player::{
-    prune_mpv_logs, screenshot_file_name, EndedSignal, MpvPlayer, SpawnOptions, LOADING_GRACE,
-    MAX_RESTARTS, MPV_LOG_KEEP, RECOVERY_WINDOW,
+    prune_mpv_logs, screenshot_file_name, EndedSignal, EventPumpFn, MpvPlayer, SpawnOptions,
+    LOADING_GRACE, MAX_RESTARTS, MPV_LOG_KEEP, RECOVERY_WINDOW,
 };
 use super::{
     close_instance_on_end, close_on_eof_enabled, hwdec_mode, initial_speed, initial_volume,
@@ -73,6 +73,7 @@ pub struct PlayerManager {
     on_video_end: VideoEndHook,
     /// 動画開始時の上位通知フック（`mpv` から `innertube` 等への直接依存を避ける、仕様決定 DY）。
     on_video_start: VideoStartHook,
+    event_pump_fn: EventPumpFn,
 }
 
 struct PlayerEntry {
@@ -93,6 +94,7 @@ impl PlayerManager {
         log_dir: Option<PathBuf>,
         on_video_end: VideoEndHook,
         on_video_start: VideoStartHook,
+        event_pump_fn: EventPumpFn,
     ) -> Self {
         // mpv ログの掃除は「自アプリの mpv がまだ存在しない」起動時のみ行う。
         // 稼働中インスタンスが書き込み中のログを消すと wedge 記録が失われる
@@ -111,6 +113,7 @@ impl PlayerManager {
             http: reqwest::Client::new(),
             on_video_end,
             on_video_start,
+            event_pump_fn,
         }
     }
 
@@ -210,7 +213,14 @@ impl PlayerManager {
                     .flatten(),
             ),
         };
-        let player = MpvPlayer::spawn(id, &self.socket_dir, opts, self.app.clone()).await?;
+        let player = MpvPlayer::spawn(
+            id,
+            &self.socket_dir,
+            opts,
+            self.event_pump_fn,
+            self.app.clone(),
+        )
+        .await?;
         // 再生開始時点で履歴行を確保（タイトルは media-title 変化で追従）。
         // emitter 起動前に行うことで、`player://state` 受信直後の `playing_channel` や
         // 進捗保存より先に履歴行が存在し、手動削除による保存抑止も解除された状態を保証する。

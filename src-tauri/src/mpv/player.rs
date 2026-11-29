@@ -1,23 +1,36 @@
 //! mpv プロセス 1 台分の制御。起動・プロパティ監視・再生制御・
 //! SponsorBlock 判定を `MpvPlayer` にまとめる。
-use super::error_diag::{
-    self, PlaybackErrorKind, PlaybackErrorSummary, YtdlErrorBuffer, END_MARKER_WAIT,
+use super::error_diag::{PlaybackErrorSummary, YtdlErrorBuffer};
+use super::player_args::{
+    log_file_path, mpv_args, parse_sid, prepare_mpv_log_file, sid_of, sub_tracks_of,
+};
+pub(crate) use super::player_args::{
+    prune_mpv_logs, screenshot_file_name, SpawnOptions, MPV_LOG_KEEP,
+};
+#[cfg(test)]
+pub(super) use super::player_args::{split_extra_args, video_aspect_of};
+#[cfg(test)]
+use super::player_events::{
+    execute_sponsor_skip, should_retry_load_error, wait_for_load_error_snapshot, SponsorSkipOutcome,
 };
 use super::spawn::{ipc_endpoint, launch, loadfile_replace};
 use super::terminal::TerminalTracker;
+use super::IpcEvent;
 use super::{
-    fit_pip_geometry, is_valid_pip_geometry, mpv_version_tuple, IpcClient, IpcEvent, MpvError,
+    fit_pip_geometry, is_valid_pip_geometry, mpv_version_tuple, IpcClient, MpvError,
     DEFAULT_PIP_GEOMETRY, MIN_TILE_MPV_VERSION,
 };
-use crate::model::{PlayStatus, PlayerAction, PlayerState, QueueArmItem, SubTrack};
+use crate::model::{PlayStatus, PlayerAction, PlayerState, QueueArmItem};
 use crate::util::lock;
 use serde_json::json;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 use tokio::sync::{broadcast, mpsc, watch, RwLock};
 use tokio::task::JoinHandle;
 
@@ -131,7 +144,7 @@ impl EndedSignal {
         }
     }
 
-    fn eof_kept_open() -> Self {
+    pub(super) fn eof_kept_open() -> Self {
         Self {
             reason: "eof".to_string(),
             kept_open: true,
@@ -140,7 +153,7 @@ impl EndedSignal {
         }
     }
 
-    fn with_error(summary: PlaybackErrorSummary) -> Self {
+    pub(super) fn with_error(summary: PlaybackErrorSummary) -> Self {
         Self {
             reason: "error".to_string(),
             kept_open: false,
@@ -152,7 +165,7 @@ impl EndedSignal {
 
 /// ロード失敗の自動再送予約の成否（世代照合を含む）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RetryAttempt {
+pub(super) enum RetryAttempt {
     /// 待機中に新規読み込みやポンプ停止が起き、世代が失効した。
     Stale,
     /// 自動再送を 1 回予約した（値は `LoadRetryState` の世代）。
@@ -160,6 +173,11 @@ enum RetryAttempt {
     /// 既に再送済み、または再送対象が未武装。
     Exhausted,
 }
+
+/// IPC イベントポンプの開始関数。player はイベント変換の実装を直接参照せず、
+/// 起動側から注入された関数だけを呼ぶ（mpv 内サブモジュール循環の防止）。
+pub(crate) type EventPumpFn =
+    fn(Arc<MpvPlayer>, mpsc::Receiver<IpcEvent>) -> Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// mpv プロセス 1 台分の制御ハンドル。
 pub(crate) struct MpvPlayer {
@@ -171,6 +189,8 @@ pub(crate) struct MpvPlayer {
     /// イベントポンプ（IPC イベント→状態変換）。再起動で旧ポンプを abort して
     /// 新しい ev_rx 側へ張り替えるため、player 内部で所有する。
     pump: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+    /// イベントポンプ開始関数。実装は mpv モジュールの上位側から注入する。
+    event_pump_fn: EventPumpFn,
     /// wait/kill のため tokio Mutex で保持（async 文脈で &mut を取る）。
     child: tokio::sync::Mutex<tokio::process::Child>,
     socket_path: PathBuf,
@@ -191,24 +211,24 @@ pub(crate) struct MpvPlayer {
     /// （BG-9・仕様決定 BJ）。発行のたびに世代が進む。
     load_retry: Mutex<LoadRetryState>,
     /// `ytdl_hook` のエラー・警告・終端印の保持バッファ（FR-95、仕様決定 EA）。
-    ytdl_errors: Mutex<YtdlErrorBuffer>,
+    pub(super) ytdl_errors: Mutex<YtdlErrorBuffer>,
     /// 終端印到着・新規ロード開始・ポンプ停止・切断を待機中タスクへ知らせる通知口。
-    ytdl_signal_tx: watch::Sender<u64>,
+    pub(super) ytdl_signal_tx: watch::Sender<u64>,
     /// 新規読み込みおよびポンプ停止の世代番号。200ms 終端印待機中や再送待機中に
     /// 別動画へ切り替わった場合の混線・旧終端送出を防ぐ。
-    load_gen: AtomicU64,
+    pub(super) load_gen: AtomicU64,
     /// 自動再起動の直列化。
     respawn_op: tokio::sync::Mutex<()>,
     /// reader タスクが更新し、emitter タスクがサンプリングして UI へ流す。
-    state: Mutex<PlayerState>,
+    pub(super) state: Mutex<PlayerState>,
     /// 終了通知（end-file / ソケット切断）。
-    ended_tx: broadcast::Sender<EndedSignal>,
+    pub(super) ended_tx: broadcast::Sender<EndedSignal>,
     /// 終端判定と意図的リロードの区別。
-    terminal: TerminalTracker,
+    pub(super) terminal: TerminalTracker,
     /// `sponsor://skipped` の送出に使う（設計書 §3.2）。
-    app: AppHandle,
+    pub(super) app: AppHandle,
     /// SponsorBlock の区間と発火済みフラグ（設計書 §4.4）。
-    sponsor: Mutex<SponsorState>,
+    pub(super) sponsor: Mutex<SponsorState>,
     /// PiP 化で解除した最大化状態。PiP 解除時に復元する。
     pip_prev_maximized: Mutex<bool>,
     /// PiP 中の基底 geometry（`pip.geometry` 設定値、`WxH±x±y`）。
@@ -216,9 +236,9 @@ pub(crate) struct MpvPlayer {
     pip_base: Mutex<Option<String>>,
     /// PiP サイズの動画アスペクト比への追従フラグ（`pip.fit_aspect`、
     /// 仕様決定 AL）。spawn 時と set_pip・設定変更で更新する。
-    pip_fit: Mutex<bool>,
+    pub(super) pip_fit: Mutex<bool>,
     /// 直近の `video-params` 由来の表示アスペクト比。未取得は None。
-    video_aspect: Mutex<Option<f64>>,
+    pub(super) video_aspect: Mutex<Option<f64>>,
     /// 最後に mpv へ送った geometry 値。同一値の再送信を抑止する。
     /// PiP 起動時は起動引数の値で初期化する。
     pip_sent: Mutex<Option<String>>,
@@ -227,18 +247,18 @@ pub(crate) struct MpvPlayer {
     /// 将来の項目をまとめて登録する方式で、継続のたびにフロントの
     /// 再武装を待つ設計（再武装が終端に間に合わず途切れる競合があった）を
     /// 置き換えたもの（仕様決定 AD）。
-    armed: Mutex<ArmedQueue>,
+    pub(super) armed: Mutex<ArmedQueue>,
     /// set_pip の遷移を直列化する。並行呼び出しが state.pip のチェックを
     /// 同時に通過して保存値や mpv プロパティを競合させるのを防ぐ
     pip_op: tokio::sync::Mutex<()>,
     /// event_pump から逃がした PiP geometry 再適用の世代番号（連打時は最新だけ適用する）。
-    pip_reapply_seq: AtomicU64,
+    pub(super) pip_reapply_seq: AtomicU64,
     /// SponsorBlock 状態世代。動画切替・再起動でインクリメントし、飛行中の seek が
     /// 切替後の動画へ副作用を及ぼさないようにする。
-    sponsor_gen: AtomicU64,
+    pub(super) sponsor_gen: AtomicU64,
     /// 動画切替（`load_video` / `respawn`）と SponsorBlock 予約シークの境界を
     /// 直列化し、切替後の次動画へ旧動画のスキップシークが送られないようにする。
-    video_switch_op: tokio::sync::Mutex<()>,
+    pub(super) video_switch_op: tokio::sync::Mutex<()>,
     /// wheel.lua（ホイール・コマ送り無音化スクリプト）を mpv に読み込ませたか。
     /// 書き出し失敗で未搭載のとき、UI のコマ送りは無音化なしの
     /// `frame-step` 直送信へ縮退する（無応答にならないためのフォールバック）。
@@ -256,7 +276,7 @@ pub(crate) struct MpvPlayer {
 /// set_queue ではリセットしない（置き換えは意図の更新であり、
 /// 消費済み項目を取り消さない）。
 #[derive(Default)]
-struct ArmedQueue {
+pub(super) struct ArmedQueue {
     items: VecDeque<QueueArmItem>,
     loop_all: bool,
     seq: u64,
@@ -307,7 +327,7 @@ impl ArmedQueue {
     }
 
     /// `file-loaded` 到達時に連続エラー記録をリセットする。
-    fn reset_error_streak(&mut self) {
+    pub(super) fn reset_error_streak(&mut self) {
         self.failed_uids.clear();
     }
 
@@ -366,248 +386,62 @@ impl ArmedQueue {
 pub(crate) struct SponsorState {
     pub(crate) segments: Vec<crate::sponsor::ActiveSegment>,
     /// 各区間につき 1 回だけ発火させるための消化済みインデックス。
-    fired: HashSet<usize>,
+    pub(super) fired: HashSet<usize>,
     /// seek 失敗した区間の再試行までの猶予（区間 index → 次回試行可能時刻）。
-    backoff: HashMap<usize, Instant>,
+    pub(super) backoff: HashMap<usize, Instant>,
 }
 
-/// `PlayerManager::play` に渡す起動条件。再起動で再利用するため Clone 可能にする。
-#[derive(Clone)]
-pub(crate) struct SpawnOptions {
-    pub(crate) video_id: String,
-    /// レジューム開始位置（秒）。0 なら先頭から。
-    pub(crate) start_sec: f64,
-    /// `--ytdl-format` に渡す画質式。
-    pub(crate) ytdl_format: String,
-    /// `ytdl_hook-ytdl_path` に渡す yt-dlp のパス。None なら mpv の既定解決に任せる。
-    pub(crate) ytdlp_path: Option<String>,
-    /// PO Token（設定 `ytdlp.po_token`、FR-86・仕様決定 DK）。mpv が ytdl_hook
-    /// 経由で起動する yt-dlp へ `--ytdl-raw-options` で伝える値。
-    /// 呼び出し側で設定値を解決済み。None なら引数を付けない。
-    pub(crate) po_token: Option<String>,
-    /// `--script` に渡す wheel.lua のパス（app_data/mpv/wheel.lua）。
-    pub(crate) wheel_script: Option<PathBuf>,
-    /// `wheel-volume_delta` に渡す音量変化量。None なら Lua 既定（2）。
-    pub(crate) wheel_volume_delta: Option<String>,
-    /// PiP（最前面・枠なしの小窓）で起動するときの `--geometry` 値。
-    /// None なら通常ウィンドウで起動する（設計書 §4.5）。
-    pub(crate) pip_geometry: Option<String>,
-    /// PiP 小窓を動画のアスペクト比へ追従させるか（`pip.fit_aspect`、
-    /// 仕様決定 AL）。解決済みの値を受け取る。
-    pub(crate) pip_fit_aspect: bool,
-    /// `--tone-mapping` に渡す方式名（設定 `hdr.tone_mapping`、仕様決定 Y）。
-    /// None なら mpv 既定（auto）。
-    pub(crate) tone_mapping: Option<String>,
-    /// `--hdr-compute-peak` に渡す値（設定 `hdr.compute_peak`、仕様決定 Y）。
-    /// None なら mpv 既定（auto）。
-    pub(crate) hdr_compute_peak: Option<String>,
-    /// 空白区切りの追加 mpv 引数（設定 `mpv.extra_args`、仕様決定 Y）。
-    /// spawn 引数の末尾に置いて固定引数を上書きできるようにする。
-    pub(crate) extra_args: Option<String>,
-    /// `--screen` に渡すディスプレイ番号（設定 `window.screen` 由来、
-    /// FR-31・仕様決定 AZ）。呼び出し側でモニター名→列挙順へ解決済み。
-    /// None なら mpv 既定の配置に任せる。
-    pub(crate) screen: Option<u32>,
-    /// ストリーム読み取りタイムアウト（ミリ秒、設定 `mpv.network_timeout_ms`、
-    /// 仕様決定 BE）。0 なら引数を付けない（無効化）。
-    pub(crate) network_timeout_ms: u64,
-    /// `--hwdec` に渡す値（設定 `mpv.hwdec`、仕様決定 BE）。
-    /// 呼び出し側で受理集合へ解決済み。d3d11va 系で応答停止する環境への
-    /// 回避策として `no` を任意適用できるようにする設定。
-    pub(crate) hwdec: String,
-    /// `--log-file` の出力先ディレクトリ（アプリログと同じ場所、仕様決定 BE）。
-    /// None なら引数を付けない。
-    pub(crate) log_dir: Option<PathBuf>,
-    /// `--speed` に渡す初期再生速度（設定 `player.initial_speed`、
-    /// FR-39・仕様決定 BO）。呼び出し側で受理範囲へ解決済み。
-    pub(crate) initial_speed: f64,
-    /// `--volume` に渡す初期音量（設定 `player.initial_volume`、
-    /// FR-39・仕様決定 BO）。呼び出し側で受理範囲へ解決済み。
-    pub(crate) initial_volume: f64,
+/// 再送予約が現在のロード世代と切断状態に照らして実行可能かを返す。
+fn can_execute_load_retry(
+    current_load_gen: u64,
+    expected_load_gen: u64,
+    disconnected: bool,
+) -> bool {
+    current_load_gen == expected_load_gen && !disconnected
 }
 
-/// SpawnOptions から mpv の起動引数を組み立てる。初回 spawn と自動再起動
-/// （仕様決定 BE）の両方で同じ手順を使う。
-fn mpv_args(opts: &SpawnOptions, socket_path: &Path, log_file: Option<PathBuf>) -> Vec<String> {
-    let mut args: Vec<String> = vec![
-        "--idle=yes".into(),
-        format!("--input-ipc-server={}", socket_path.display()),
-        "--ytdl=yes".into(),
-        format!("--ytdl-format={}", opts.ytdl_format),
-        "--hr-seek=yes".into(),
-        "--cache=yes".into(),
-        // HW デコード方式は設定 `mpv.hwdec`（仕様決定 BE、既定 auto-safe）。
-        // d3d11va がドライバ内で wedge する環境では `no` で回避できる
-        format!("--hwdec={}", opts.hwdec),
-        "--keep-open=yes".into(),
-        // 初期速度・初期音量（FR-39、仕様決定 BO）。稼働中インスタンスへの
-        // 速度・音量変更は従来どおりセッション限り（DB へ保存しない）
-        format!("--speed={}", opts.initial_speed),
-        format!("--volume={}", opts.initial_volume),
-        // アプリ識別のためタイトルに動画 ID を入れる
-        format!("--title={}-yt-browser", opts.video_id),
-    ];
-    // ネットワーク読み取りタイムアウト（仕様決定 BE）。0 は無効化として省略する。
-    // ffmpeg のプロトコル層オプションはマイクロ秒単位で、HLS デマクサが
-    // 内部で張るセグメント接続にも伝播する
-    if opts.network_timeout_ms > 0 {
-        args.push(format!(
-            "--stream-lavf-o-append=timeout={}",
-            opts.network_timeout_ms.saturating_mul(1000)
-        ));
+/// 連続再生の次項目読み込み前に `TerminalTracker` を整える純粋ヘルパ（FR-95）。
+fn prepare_terminal_for_continue(
+    terminal: &TerminalTracker,
+    reason: &str,
+    kept_open: bool,
+) -> bool {
+    if kept_open {
+        terminal.begin_replace();
+        terminal.clear_ended_reason();
+        return true;
     }
-    // mpv 自身のログを常時保存して wedge 事象の直接証拠を残す（仕様決定 BE）
-    if let Some(path) = log_file {
-        args.push(format!("--log-file={}", path.display()));
+    if matches!(reason, "eof" | "error") {
+        terminal.clear_ended_reason();
+        terminal.mark_loading_started();
     }
-    // --script-opts はリスト型で、同じ指定を重ねると後が前を上書きする。
-    // そのため全エントリを 1 つのカンマ区切り値にまとめて渡す。
-    let mut script_opts = Vec::new();
-    if let Some(path) = &opts.ytdlp_path {
-        // 同梱 / システム混在環境でどちらを使うか確定させる（設計書 §4.1）
-        script_opts.push(format!("ytdl_hook-ytdl_path={path}"));
-    }
-    if let Some(delta) = &opts.wheel_volume_delta {
-        script_opts.push(format!("wheel-volume_delta={delta}"));
-    }
-    if !script_opts.is_empty() {
-        args.push(format!("--script-opts={}", script_opts.join(",")));
-    }
-    // PO Token（FR-86、仕様決定 DK）。ストリーム解決は mpv の ytdl_hook が
-    // 起動する yt-dlp が担うため、`ytdl-raw-options` 経由で yt-dlp 側へ
-    // `--extractor-args "youtube:po_token=<値>"` を伝える
-    // （mpv の key=value 形式で `extractor-args=<値>` とし、ytdl_hook が
-    // `--extractor-args <値>` へ展開する）
-    if let Some(arg) = crate::yt::po_token_extractor_arg(opts.po_token.as_deref()) {
-        args.push(format!("--ytdl-raw-options=extractor-args={arg}"));
-    }
-    if let Some(script) = &opts.wheel_script {
-        args.push(format!("--script={}", script.display()));
-    }
-    // 起動ディスプレイ（FR-31、仕様決定 AZ）。geometry の位置は
-    // 指定ディスプレイ上での相対座標として解釈される
-    if let Some(screen) = opts.screen {
-        args.push(format!("--screen={screen}"));
-    }
-    // PiP は起動時フラグで指定する（設計書 §4.5: ontop・枠なし・小窓配置）
-    if let Some(geo) = &opts.pip_geometry {
-        args.push("--ontop=yes".into());
-        args.push("--border=no".into());
-        args.push(format!("--geometry={geo}"));
-    }
-    // HDR 関連（仕様決定 Y）。値は呼び出し側で受理集合に検証済み
-    if let Some(tm) = &opts.tone_mapping {
-        args.push(format!("--tone-mapping={tm}"));
-    }
-    if let Some(cp) = &opts.hdr_compute_peak {
-        args.push(format!("--hdr-compute-peak={cp}"));
-    }
-    // 汎用追加引数は末尾に置き、必要なら固定引数を上書きできるようにする。
-    // 無効な引数は mpv の起動失敗として MpvError::Spawn の通知経路に乗る（暫定）
-    if let Some(extra) = &opts.extra_args {
-        args.extend(split_extra_args(extra));
-    }
-    args
+    false
 }
 
-/// mpv ログの出力パス（`<log_dir>/mpv-<アプリpid>-<instance>-<世代>.log`、
-/// 仕様決定 BE）。世代番号で再起動前の wedge 状態のログを温存する。
-fn log_file_path(opts: &SpawnOptions, instance_id: u32, generation: u32) -> Option<PathBuf> {
-    opts.log_dir.as_ref().map(|dir| {
-        dir.join(format!(
-            "mpv-{}-{instance_id}-{generation}.log",
-            std::process::id()
-        ))
-    })
-}
-
-/// mpv ログファイルを事前に所有者限定権限（Unix: `0600`）で用意する（FR-95、仕様決定 EA）。
-/// `--verbose` 付きの yt-dlp 出力には認証付きプロキシ URL や PO Token が含まれ得るため、
-/// mpv が既定 umask で他ユーザーから読めるログファイルを作るのを防ぐ。
-/// 失敗時は mpv 自体の起動を止めず警告ログのみ残す。
-fn prepare_mpv_log_file(path: &Path) {
-    if let Some(parent) = path.parent() {
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            tracing::warn!(
-                path = %parent.display(),
-                error = %e,
-                "mpv ログディレクトリの作成に失敗"
-            );
-            return;
-        }
-    }
-    #[cfg(unix)]
+/// 取得要求時の世代・動画 ID が現在と一致する場合のみ SponsorBlock 区間を差し込む。
+fn apply_sponsor_segments_if_current(
+    sponsor: &Mutex<SponsorState>,
+    sponsor_gen: &AtomicU64,
+    current_video_id: &str,
+    expected_gen: u64,
+    expected_video_id: &str,
+    segments: Vec<crate::sponsor::ActiveSegment>,
+) -> bool {
+    let mut sp = lock(sponsor);
+    if sponsor_gen.load(Ordering::Acquire) != expected_gen || current_video_id != expected_video_id
     {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        match std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-        {
-            Ok(file) => {
-                if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
-                    tracing::warn!(
-                        path = %path.display(),
-                        error = %e,
-                        "mpv ログファイルの権限設定に失敗"
-                    );
-                }
-            }
-            Err(e) => {
-                tracing::warn!(
-                    path = %path.display(),
-                    error = %e,
-                    "mpv ログファイルの事前作成に失敗"
-                );
-            }
-        }
+        return false;
     }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
+    sp.segments = segments;
+    true
 }
 
-/// アプリ起動時に残しておく mpv ログの世代数（仕様決定 BE）。
-/// 再生・再起動のたびに新ファイルができるため、起動ごとに古い分を掃除して
-/// 無制限の蓄積を防ぐ。稼働中インスタンスのログを誤って消さないよう、
-/// spawn/respawn 時ではなく「まだ自アプリの mpv が存在しない」起動時にのみ
-/// 実行する。
-pub(crate) const MPV_LOG_KEEP: usize = 10;
-
-/// `log_dir` の `mpv-*.log` を更新時刻の新しい順に `keep` 件だけ残して掃除する。
-/// アプリ起動時（PlayerManager::new）からのみ呼ぶこと。稼働中の mpv が
-/// 書き込み中のログは消さないため、再生中・再起動中には呼ばない。
-/// 失敗しても起動は止めない（ベストエフォート）。署名入りストリーム URL
-/// が mpv のデバッグ出力へ残り得るため、保持数で露出範囲も抑える。
-pub(crate) fn prune_mpv_logs(dir: &Path, keep: usize) {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut logs: Vec<(PathBuf, std::time::SystemTime)> = rd
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("mpv-") && n.ends_with(".log"))
-        })
-        .filter_map(|p| {
-            std::fs::metadata(&p)
-                .and_then(|m| m.modified())
-                .ok()
-                .map(|t| (p, t))
-        })
-        .collect();
-    if logs.len() <= keep {
-        return;
-    }
-    logs.sort_by_key(|(_, t)| *t);
-    for (p, _) in logs.iter().take(logs.len() - keep) {
-        let _ = std::fs::remove_file(p);
-    }
+/// `load_video_inner` が `video_switch_op` 内で `TerminalTracker` を整える方式。
+enum LoadTerminalPrep<'a> {
+    /// `switch_video`: 未アンロード時のみ replace 予約を張る。
+    Replace,
+    /// `continue_video`: 終端理由と `kept_open` に応じて次項目読み込み向けに整える。
+    Continue { reason: &'a str, kept_open: bool },
 }
 
 impl MpvPlayer {
@@ -618,6 +452,7 @@ impl MpvPlayer {
         instance_id: u32,
         socket_dir: &Path,
         opts: SpawnOptions,
+        event_pump_fn: EventPumpFn,
         app: AppHandle,
     ) -> Result<Arc<Self>, MpvError> {
         let socket_path = ipc_endpoint(socket_dir, instance_id);
@@ -637,6 +472,7 @@ impl MpvPlayer {
             instance_id,
             ipc: RwLock::new(ipc),
             pump: tokio::sync::Mutex::new(None),
+            event_pump_fn,
             child: tokio::sync::Mutex::new(child),
             socket_path,
             spawn_opts: Mutex::new(opts.clone()),
@@ -688,7 +524,8 @@ impl MpvPlayer {
         });
 
         // IPC イベント → 状態スナップショット/終了通知への変換ポンプ
-        *player.pump.lock().await = Some(tokio::spawn(event_pump(player.clone(), ev_rx)));
+        *player.pump.lock().await =
+            Some(tokio::spawn((player.event_pump_fn)(player.clone(), ev_rx)));
 
         // ファイルロード（レジューム位置つき）。mpv 0.38 で loadfile の引数形式が
         // 変わったため loadfile_replace が新旧両形式に対応する。
@@ -852,7 +689,7 @@ impl MpvPlayer {
     }
 
     /// `ytdl_signal_tx` を進めて待機中の分類タスクへ状態変化を知らせる。
-    fn notify_ytdl_signal(&self) {
+    pub(super) fn notify_ytdl_signal(&self) {
         self.ytdl_signal_tx.send_modify(|v| *v = v.wrapping_add(1));
     }
 
@@ -868,7 +705,7 @@ impl MpvPlayer {
         lock(&self.load_retry).arm(url, options);
     }
 
-    fn end_loading(&self) {
+    pub(super) fn end_loading(&self) {
         *lock(&self.loading_since) = None;
     }
 
@@ -876,7 +713,7 @@ impl MpvPlayer {
     /// （BG-9、仕様決定 BJ）。再送対象のパラメータがあって未再送なら、
     /// 記録済みの終端理由を撤回し、初回と再送の診断行を合算できるよう
     /// 保持行を残したまま終端印フラグだけをリセットする（FR-95、仕様決定 EA）。
-    fn try_begin_load_retry(&self, expected_load_gen: u64) -> RetryAttempt {
+    pub(super) fn try_begin_load_retry(&self, expected_load_gen: u64) -> RetryAttempt {
         let mut retry = lock(&self.load_retry);
         if self.load_gen.load(Ordering::SeqCst) != expected_load_gen {
             return RetryAttempt::Stale;
@@ -893,7 +730,11 @@ impl MpvPlayer {
     /// 置き換え・IPC 切断が起きた世代は再送しない（表示用 `PlayStatus::Ended` は
     /// `--keep-open=no` の EOF 後に画質変更した際も残存し得るため使わない）。
     /// 再送コマンド自体の失敗は従来の reason=error 終端経路へ流す。
-    async fn retry_failed_load(self: &Arc<Self>, retry_gen: u64, expected_load_gen: u64) {
+    pub(super) async fn retry_failed_load(
+        self: &Arc<Self>,
+        retry_gen: u64,
+        expected_load_gen: u64,
+    ) {
         tokio::time::sleep(LOAD_RETRY_DELAY).await;
         let _switch = self.video_switch_op.lock().await;
         if !can_execute_load_retry(
@@ -924,7 +765,7 @@ impl MpvPlayer {
     }
 
     /// `file-loaded` 到達の記録（回復判定の基準時刻、仕様決定 BE）。
-    fn mark_healthy(&self) {
+    pub(super) fn mark_healthy(&self) {
         *lock(&self.last_healthy) = Some(Instant::now());
     }
 
@@ -1010,7 +851,7 @@ impl MpvPlayer {
         let _switch = self.video_switch_op.lock().await;
         *self.ipc.write().await = ipc;
         *self.child.lock().await = child;
-        *self.pump.lock().await = Some(tokio::spawn(event_pump(self.clone(), ev_rx)));
+        *self.pump.lock().await = Some(tokio::spawn((self.event_pump_fn)(self.clone(), ev_rx)));
 
         // 新プロセス用に終端トラッカーと SponsorBlock 状態を掃除する。
         // last_healthy は旧世代の file-loaded 時刻が残ると、新世代が
@@ -1373,7 +1214,7 @@ impl MpvPlayer {
     /// video-params の変化と `pip.fit_aspect` の設定変更から呼ぶ。
     /// `pip_op` で set_pip と直列化するため、PiP 解除との競合で
     /// 解除後にサイズ指定が後着することはない。
-    async fn reapply_pip_geometry(&self) -> Result<(), MpvError> {
+    pub(super) async fn reapply_pip_geometry(&self) -> Result<(), MpvError> {
         let _op = self.pip_op.lock().await;
         if !lock(&self.state).pip {
             return Ok(());
@@ -1547,7 +1388,7 @@ impl MpvPlayer {
         let _ = tokio::fs::remove_file(&self.socket_path).await;
     }
 
-    fn apply_property(&self, name: &str, data: serde_json::Value) {
+    pub(super) fn apply_property(&self, name: &str, data: serde_json::Value) {
         let mut st = lock(&self.state);
         match name {
             "time-pos" => st.position = data.as_f64().unwrap_or(0.0),
@@ -1604,509 +1445,6 @@ impl MpvPlayer {
             _ => {}
         }
     }
-}
-
-/// `mpv.extra_args`（仕様決定 Y の汎用追加引数）を引数列へ分割する。
-/// 空白区切りに加えて `"..."` と `'...'` による空白保護だけを実装する
-/// （Devin Review BUG: 空白を含む ICC プロファイルパス等を渡せない問題への対応）。
-/// バックスラッシュはエスケープとして解釈しないため、Windows パスがそのまま書ける。
-/// 引用符は引数の先頭または `=` の直後でのみ引用開始とみなし、値の途中の
-/// アポストロフィ等はリテラルとして残す（`O'Brien` のようなパスを壊さないため）。
-/// 未終端の引用符は残り全体を 1 引数として扱う（mpv 側で起動失敗になる入力を
-/// ここで黙って潰さず、そのまま渡す方針）。
-pub(crate) fn split_extra_args(input: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    let mut has_arg = false;
-    for c in input.chars() {
-        match quote {
-            Some(q) => {
-                if c == q {
-                    quote = None;
-                } else {
-                    cur.push(c);
-                }
-            }
-            None => {
-                // 引用開始は「引数の先頭」か「`=` の直後」のみ。
-                // 値の途中の引用符（O'Brien 等）はリテラルとして残す
-                if (c == '"' || c == '\'') && (cur.is_empty() || cur.ends_with('=')) {
-                    quote = Some(c);
-                    has_arg = true;
-                } else if c.is_whitespace() {
-                    if has_arg {
-                        out.push(std::mem::take(&mut cur));
-                        has_arg = false;
-                    }
-                } else {
-                    cur.push(c);
-                    has_arg = true;
-                }
-            }
-        }
-    }
-    if has_arg {
-        out.push(cur);
-    }
-    out
-}
-
-/// スクリーンショットの保存ファイル名（FR-38、仕様決定 BN）。
-/// `ytb-<videoId>-<yyyymmddHHMMSS>.png`。
-pub(crate) fn screenshot_file_name(video_id: &str, timestamp: &str) -> String {
-    format!("ytb-{video_id}-{timestamp}.png")
-}
-
-/// `video-params` プロパティから表示アスペクト比を取る（FR-19）。
-/// `aspect`（表示比率）を優先し、無効・未取得なら `dw`/`dh`、さらに
-/// `w`/`h` から算出する。各候補は正の有限値だけ受理し、非正値・非有限・
-/// 取得不能は次の候補へフォールバックする。
-pub(crate) fn video_aspect_of(data: &serde_json::Value) -> Option<f64> {
-    let dim_ratio = |w: Option<f64>, h: Option<f64>| match (w, h) {
-        (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some(w / h),
-        _ => None,
-    };
-    let f = |k: &str| data.get(k).and_then(|v| v.as_f64());
-    let valid = |a: Option<f64>| a.filter(|v| v.is_finite() && *v > 0.0);
-    valid(f("aspect"))
-        .or_else(|| dim_ratio(f("dw"), f("dh")))
-        .or_else(|| dim_ratio(f("w"), f("h")))
-}
-
-/// `track-list` プロパティ値から字幕（`type=sub`）トラックを抽出する
-/// （FR-40、仕様決定 BP）。id が整数として取れないエントリは落とす。
-/// mpv のエントリ形にない入力（配列以外・欠損フィールド）は空を返す。
-pub(crate) fn sub_tracks_of(data: &serde_json::Value) -> Vec<SubTrack> {
-    data.as_array()
-        .map(|list| {
-            list.iter()
-                .filter(|t| t.get("type").and_then(|v| v.as_str()) == Some("sub"))
-                .filter_map(|t| {
-                    let id = t.get("id").and_then(|v| v.as_i64())?;
-                    Some(SubTrack {
-                        id,
-                        title: t
-                            .get("title")
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string),
-                        lang: t
-                            .get("lang")
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// `sid` プロパティ値を表示用の文字列へ正規化する（FR-40）。
-/// false（無効）は "no"、文字列（"auto" 等）はそのまま、数値はトラック ID の
-/// 文字列へ。取れない入力は空文字を返す（呼び出し側で無視する）。
-pub(crate) fn sid_of(data: &serde_json::Value) -> String {
-    match data {
-        serde_json::Value::Bool(false) | serde_json::Value::Null => "no".to_string(),
-        serde_json::Value::Bool(true) => "auto".to_string(),
-        serde_json::Value::String(s) => s.clone(),
-        serde_json::Value::Number(n) => n.to_string(),
-        _ => String::new(),
-    }
-}
-
-/// `sub_track` アクションの `sid` 文字列を mpv へ渡す値へ変換する（FR-40）。
-/// "no"/"auto" は文字列、数字はトラック ID の数値として送る。
-/// 受理できない文字列は None（呼び出し側で送信を見送る）。
-fn parse_sid(sid: &str) -> Option<serde_json::Value> {
-    match sid {
-        "no" | "auto" => Some(json!(sid)),
-        _ => sid.parse::<u64>().ok().map(|n| json!(n)),
-    }
-}
-
-/// IPC イベントを状態スナップショットと終了通知へ変換するループ。
-async fn event_pump(player: Arc<MpvPlayer>, mut rx: mpsc::Receiver<IpcEvent>) {
-    while let Some(ev) = rx.recv().await {
-        match ev {
-            IpcEvent::PropertyChange { name, data, .. } => {
-                // --keep-open=yes では EOF で end-file が発生せず mpv が pause で残るため、
-                // observe 済みの eof-reached を終端（reason=eof）として扱う
-                if name == "eof-reached"
-                    && data.as_bool().unwrap_or(false)
-                    && player.terminal.on_eof()
-                {
-                    let _ = player.ended_tx.send(EndedSignal::eof_kept_open());
-                }
-                // PiP のアスペクト追従（FR-19、仕様決定 AL）。
-                // 比率が変わったときだけ窓を再フィットする（同一値の再通知や
-                // アンロード時の null では動かさず、手動リサイズを維持する）
-                if name == "video-params" {
-                    let aspect = video_aspect_of(&data);
-                    let prev = std::mem::replace(&mut *lock(&player.video_aspect), aspect);
-                    if aspect.is_some()
-                        && prev != aspect
-                        && lock(&player.state).pip
-                        && *lock(&player.pip_fit)
-                    {
-                        let seq = player.pip_reapply_seq.fetch_add(1, Ordering::Relaxed) + 1;
-                        let p = Arc::clone(&player);
-                        tokio::spawn(async move {
-                            // 後続の video-params が既に来ていれば最新側のタスクに譲る
-                            if p.pip_reapply_seq.load(Ordering::Relaxed) != seq {
-                                return;
-                            }
-                            if let Err(e) = p.reapply_pip_geometry().await {
-                                tracing::warn!(
-                                    instance_id = p.instance_id(),
-                                    error = %e,
-                                    "PiP 窓のアスペクト追従に失敗"
-                                );
-                            }
-                        });
-                    }
-                }
-                let pos = if name == "time-pos" {
-                    data.as_f64()
-                } else {
-                    None
-                };
-                player.apply_property(&name, data);
-                if let Some(pos) = pos {
-                    sponsor_check(&player, pos);
-                }
-            }
-            IpcEvent::Event { name, data } => match name.as_str() {
-                "log-message" => {
-                    let prefix = data
-                        .get("prefix")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or_default();
-                    let text = data
-                        .get("text")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or_default();
-                    let is_end_marker = lock(&player.ytdl_errors).push_log_message(prefix, text);
-                    if is_end_marker {
-                        player.notify_ytdl_signal();
-                    }
-                }
-                "end-file" => {
-                    let reason = data
-                        .get("reason")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("unknown")
-                        .to_string();
-                    // replace（画質変更）由来の end-file は終了イベントとしない。
-                    // 予約で消化されたものは新ファイルの読み込みが続くため
-                    // loadfile 処理中フラグも維持する
-                    if !player.terminal.on_end_file(&reason) {
-                        continue;
-                    }
-                    // file-loaded 前の読み込み失敗は原因分類と 1 回自動再送（仕様決定 BJ・EA）を
-                    // 別タスクへ逃がし、event_pump 自体は遅れて届く log-message を受け続けられるようにする
-                    if reason == "error" && player.loading_age().is_some() {
-                        let expected_gen = player.load_gen.load(Ordering::SeqCst);
-                        let p = player.clone();
-                        tokio::spawn(async move {
-                            handle_load_error(p, expected_gen).await;
-                        });
-                        continue;
-                    }
-                    player.end_loading();
-                    {
-                        let mut st = lock(&player.state);
-                        st.state = PlayStatus::Ended;
-                    }
-                    let _ = player.ended_tx.send(EndedSignal::plain(reason));
-                }
-                "file-loaded" => {
-                    // 新ファイルのロード完了。replace 予約の取りこぼしを掃除し、
-                    // オープン完了として loadfile 猶予を終わらせる。
-                    // 回復判定の基準時刻とループ連続エラー回数もここで更新する（仕様決定 BE・EA）
-                    player.terminal.on_file_loaded();
-                    lock(&player.armed).reset_error_streak();
-                    player.end_loading();
-                    player.mark_healthy();
-                }
-                _ => {}
-            },
-            IpcEvent::Disconnected => {
-                lock(&player.ytdl_errors).mark_disconnected();
-                player.notify_ytdl_signal();
-                player.end_loading();
-                if !player.terminal.on_disconnect() {
-                    continue;
-                }
-                let mut st = lock(&player.state);
-                st.state = PlayStatus::Ended;
-                let _ = player.ended_tx.send(EndedSignal::plain("process_exit"));
-            }
-        }
-    }
-}
-
-/// 終端印（`youtube-dl failed`）または IPC 切断を最大 `wait_limit` まで待ち、
-/// 世代一致時のみ保持バッファのスナップショットを返す（FR-95、仕様決定 EA）。
-/// 待機中に `load_gen` が進んだ場合（新規読み込み開始やポンプ停止）は `None` を返す。
-async fn wait_for_load_error_snapshot(
-    ytdl_errors: &Mutex<YtdlErrorBuffer>,
-    ytdl_signal_tx: &watch::Sender<u64>,
-    load_gen: &AtomicU64,
-    expected_gen: u64,
-    wait_limit: Duration,
-) -> Option<Vec<String>> {
-    let mut sig_rx = ytdl_signal_tx.subscribe();
-    let deadline = tokio::time::Instant::now() + wait_limit;
-    loop {
-        if load_gen.load(Ordering::SeqCst) != expected_gen {
-            return None;
-        }
-        if lock(ytdl_errors).is_ready_to_classify() {
-            break;
-        }
-        match tokio::time::timeout_at(deadline, sig_rx.changed()).await {
-            Ok(Ok(())) => continue,
-            _ => break,
-        }
-    }
-    if load_gen.load(Ordering::SeqCst) != expected_gen {
-        return None;
-    }
-    Some(lock(ytdl_errors).snapshot())
-}
-
-/// `load_video_inner` が `video_switch_op` 内で `TerminalTracker` を整える方式。
-enum LoadTerminalPrep<'a> {
-    /// `switch_video`: 未アンロード時のみ replace 予約を張る。
-    Replace,
-    /// `continue_video`: 終端理由と `kept_open` に応じて次項目読み込み向けに整える。
-    Continue { reason: &'a str, kept_open: bool },
-}
-
-/// 予約済み自動再送を実行してよいかの判定（FR-95、仕様決定 BJ・EA）。
-/// 表示用の `PlayStatus::Ended` は `--keep-open=no` の EOF 後に画質変更した際も残存し得るため、
-/// ロード世代の一致と IPC 未切断のみで判定する。
-fn can_execute_load_retry(
-    current_load_gen: u64,
-    expected_load_gen: u64,
-    disconnected: bool,
-) -> bool {
-    current_load_gen == expected_load_gen && !disconnected
-}
-
-/// `video_unavailable` は再送しても結果が変わらないため自動再送を省く（仕様決定 EA）。
-fn should_retry_load_error(kind: PlaybackErrorKind) -> bool {
-    kind != PlaybackErrorKind::VideoUnavailable
-}
-
-/// 連続再生の次項目読み込み前に `TerminalTracker` を整える純粋ヘルパ（FR-95）。
-/// `kept_open` が true（`eof-reached=true` 経由で旧ファイルが未アンロード）のときだけ
-/// `begin_replace()` を張ってから `clear_ended_reason()` し、`end-file(eof)`（`--keep-open=no`）や
-/// `end-file(error)` のように旧ファイルが既にアンロード済みの経路では `clear_ended_reason()` のみ行う。
-fn prepare_terminal_for_continue(
-    terminal: &TerminalTracker,
-    reason: &str,
-    kept_open: bool,
-) -> bool {
-    if kept_open {
-        terminal.begin_replace();
-        terminal.clear_ended_reason();
-        return true;
-    }
-    if matches!(reason, "eof" | "error") {
-        terminal.clear_ended_reason();
-        terminal.mark_loading_started();
-    }
-    false
-}
-
-/// `file-loaded` 到達前の `end-file (reason="error")` を非同期で分類し、
-/// 再送予約または原因付き終端通知を実行する（FR-95、仕様決定 BJ・EA）。
-async fn handle_load_error(player: Arc<MpvPlayer>, expected_gen: u64) {
-    let Some(lines) = wait_for_load_error_snapshot(
-        &player.ytdl_errors,
-        &player.ytdl_signal_tx,
-        &player.load_gen,
-        expected_gen,
-        END_MARKER_WAIT,
-    )
-    .await
-    else {
-        return;
-    };
-
-    let summary = error_diag::classify(&lines);
-    let sanitized = error_diag::sanitize_lines(&lines);
-    tracing::warn!(
-        instance_id = player.instance_id(),
-        video_id = %player.video_id(),
-        error_kind = summary.kind.as_str(),
-        error_detail = summary.detail.as_deref().unwrap_or(""),
-        ytdl_lines = ?sanitized,
-        "再生開始に失敗（ytdl_hook 診断結果）"
-    );
-
-    let disconnected = lock(&player.ytdl_errors).is_disconnected();
-    if !disconnected && should_retry_load_error(summary.kind) {
-        match player.try_begin_load_retry(expected_gen) {
-            RetryAttempt::Stale => return,
-            RetryAttempt::Scheduled(retry_gen) => {
-                let p = player.clone();
-                tokio::spawn(async move { p.retry_failed_load(retry_gen, expected_gen).await });
-                return;
-            }
-            RetryAttempt::Exhausted => {}
-        }
-    } else if player.load_gen.load(Ordering::SeqCst) != expected_gen {
-        return;
-    }
-
-    if player.load_gen.load(Ordering::SeqCst) != expected_gen {
-        return;
-    }
-    player.end_loading();
-    {
-        let mut st = lock(&player.state);
-        st.state = PlayStatus::Ended;
-    }
-    let _ = player.ended_tx.send(EndedSignal::with_error(summary));
-}
-
-/// スキップの seek に失敗した区間を再試行するまでの間隔。
-const SPONSOR_RETRY_BACKOFF: Duration = Duration::from_secs(2);
-/// 非同期 seek 実行中に後続の time-pos ティックで同じ区間を多重発火させないための仮バックオフ。
-/// IPC コマンドタイムアウト（10 秒）より長めに取り、完了時に明示的に解除する。
-const SPONSOR_INFLIGHT_GUARD: Duration = Duration::from_secs(12);
-
-fn emit_sponsor_skipped(player: &MpvPlayer, seg: &crate::sponsor::ActiveSegment) {
-    let payload = crate::sponsor::SkippedPayload {
-        instance_id: player.instance_id(),
-        video_id: player.video_id(),
-        category: seg.category.clone(),
-        segment: [seg.start, seg.end],
-        action: crate::sponsor::action_name(seg.action),
-    };
-    if let Err(e) = player.app.emit("sponsor://skipped", payload) {
-        tracing::warn!(error = %e, "sponsor://skipped の送出に失敗");
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SponsorSkipOutcome {
-    Stale,
-    Applied,
-    Failed,
-}
-
-fn apply_sponsor_segments_if_current(
-    sponsor: &Mutex<SponsorState>,
-    sponsor_gen: &AtomicU64,
-    current_video_id: &str,
-    expected_gen: u64,
-    expected_video_id: &str,
-    segments: Vec<crate::sponsor::ActiveSegment>,
-) -> bool {
-    let mut sp = lock(sponsor);
-    if sponsor_gen.load(Ordering::Acquire) != expected_gen || current_video_id != expected_video_id
-    {
-        return false;
-    }
-    sp.segments = segments;
-    true
-}
-
-/// 動画切替ロック（`video_switch_op`）と世代番号（`sponsor_gen`）を照合したうえで
-/// SponsorBlock のスキップシークを実行し、切替後動画への誤シークと状態汚染を防ぐ。
-async fn execute_sponsor_skip<F, Fut, E>(
-    sponsor: &Mutex<SponsorState>,
-    sponsor_gen: &AtomicU64,
-    video_switch_op: &tokio::sync::Mutex<()>,
-    gen: u64,
-    seg_idx: usize,
-    send_seek: F,
-) -> SponsorSkipOutcome
-where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<(), E>>,
-    E: std::fmt::Display,
-{
-    let _switch = video_switch_op.lock().await;
-    if sponsor_gen.load(Ordering::Acquire) != gen {
-        return SponsorSkipOutcome::Stale;
-    }
-    match send_seek().await {
-        Ok(()) => {
-            if sponsor_gen.load(Ordering::Acquire) != gen {
-                return SponsorSkipOutcome::Stale;
-            }
-            {
-                let mut sp = lock(sponsor);
-                sp.backoff.remove(&seg_idx);
-                sp.fired.insert(seg_idx);
-            }
-            SponsorSkipOutcome::Applied
-        }
-        Err(e) => {
-            if sponsor_gen.load(Ordering::Acquire) != gen {
-                return SponsorSkipOutcome::Stale;
-            }
-            // 失敗時は発火済みにせず通知も出さない。短いバックオフ後に再試行する
-            tracing::warn!(error = %e, "SponsorBlock スキップの seek に失敗");
-            lock(sponsor)
-                .backoff
-                .insert(seg_idx, Instant::now() + SPONSOR_RETRY_BACKOFF);
-            SponsorSkipOutcome::Failed
-        }
-    }
-}
-
-/// time-pos が SponsorBlock 区間に入ったときの処理（設計書 §4.4）。
-/// Skip は区間末尾への seek をバックグラウンドで実行して `sponsor://skipped`、
-/// Notify は同イベントを即時に通知だけ送る。
-/// 各区間は再生ごとに 1 回だけ発火する（戻って再侵入しても再発火しない）。
-/// 発火済み区間とバックオフ中の区間は `next_candidate` が除外するので、
-/// 区間が重なっていても未発火の候補に到達できる。
-fn sponsor_check(player: &Arc<MpvPlayer>, pos: f64) {
-    let picked = {
-        let mut sp = lock(&player.sponsor);
-        let gen = player.sponsor_gen.load(Ordering::Acquire);
-        crate::sponsor::next_candidate(&sp.segments, &sp.fired, &sp.backoff, pos).map(|i| {
-            match sp.segments[i].action {
-                crate::sponsor::CategoryAction::Notify => {
-                    sp.fired.insert(i);
-                }
-                crate::sponsor::CategoryAction::Skip => {
-                    // seek IPC 応答を event_pump 上で待たず、並行発火も防ぐ
-                    sp.backoff
-                        .insert(i, Instant::now() + SPONSOR_INFLIGHT_GUARD);
-                }
-                crate::sponsor::CategoryAction::Off => {}
-            }
-            (gen, i, sp.segments[i].clone())
-        })
-    };
-    let Some((gen, i, seg)) = picked else { return };
-    if seg.action == crate::sponsor::CategoryAction::Skip {
-        let p = Arc::clone(player);
-        tokio::spawn(async move {
-            let outcome = execute_sponsor_skip(
-                &p.sponsor,
-                &p.sponsor_gen,
-                &p.video_switch_op,
-                gen,
-                i,
-                || async { p.control(&PlayerAction::Seek { seconds: seg.end }).await },
-            )
-            .await;
-            if outcome == SponsorSkipOutcome::Applied {
-                emit_sponsor_skipped(&p, &seg);
-            }
-        });
-        return;
-    }
-    emit_sponsor_skipped(player, &seg);
 }
 
 #[cfg(test)]

@@ -244,6 +244,7 @@ pub fn run() {
                 log_dir,
                 popup_close_hook,
                 video_start_hook,
+                mpv::event_pump_boxed,
             ));
 
             // NG 評価器の共有所有（chat 表示だけでなくフィード・検索・
