@@ -5,6 +5,7 @@
   import { t } from "$lib/i18n";
   import {
     broadcastDisplayOf,
+    groupFeedItemsByChannel,
     markFeedItemRead,
     mergeFeedLoadMore,
     mergeFeedReload,
@@ -114,24 +115,7 @@
 
   // チャンネル別表示用のグルーピング。初出順を維持し、
   // 各グループ内は一覧側の並び（新着順）そのままにする
-  let groupedItems = $derived.by(() => {
-    const map = new Map<string, { title: string; entries: FeedItem[] }>();
-    for (const it of items) {
-      const g = map.get(it.channelId);
-      if (g) {
-        g.entries.push(it);
-      } else {
-        map.set(it.channelId, {
-          title: it.channelTitle ?? it.channelId,
-          entries: [it],
-        });
-      }
-    }
-    return [...map.entries()].map(([channelId, g]) => ({
-      channelId,
-      ...g,
-    }));
-  });
+  let groupedItems = $derived(groupFeedItemsByChannel(items));
 
   // フィルタ切替を重ねたとき古い応答が後着で上書きしないよう、
   // 最後に開始した呼び出しの結果だけを反映する
@@ -504,7 +488,7 @@
           <p class="subtle" class:hidden={visibleChannels.length > 0}>
             {t("feed.channels.empty")}
           </p>
-          <ul class="channel-list" class:hidden={visibleChannels.length === 0}>
+          <ul class="rows channel-list" class:hidden={visibleChannels.length === 0}>
               {#each visibleChannels as ch (ch.channelId)}
                 <li>
                   <button
@@ -637,6 +621,50 @@
       </span>
     {/snippet}
 
+    {#snippet feedRow(it: FeedItem)}
+      <VideoRow
+        videoId={it.videoId}
+        title={it.title}
+        thumbnailUrl={it.thumbnailUrl}
+        thumbSize="sm"
+        dimmed={it.isRead}
+        actionsPlacement="side"
+        onplay={() => playItem(it)}
+        oncontextmenu={(e) =>
+          openVideoContextMenu(e, videoRefOf(it), va)}
+      >
+        {#snippet sub()}
+          {@render feedMeta(it)}
+        {/snippet}
+        {#snippet actions()}
+          <button
+            class="link"
+            class:hidden={it.isRead}
+            onclick={() => markRead(it.videoId)}
+          >
+            {t("feed.items.markRead")}
+          </button>
+          <button
+            class="link danger"
+            title={t("feed.item.block")}
+            onclick={() => blockItem(it)}
+          >
+            {t("search.block")}
+          </button>
+          <VideoActions
+            video={videoRefOf(it)}
+            faved={va.favIds.has(it.videoId)}
+            playlists={va.playlists}
+            watchLater={va.watchLaterIds.has(it.videoId)}
+            livewait
+            onfavchange={va.onFavChange}
+            onplaylistcreated={va.onPlaylistCreated}
+            onwatchlaterchange={va.onWatchLaterChange}
+          />
+        {/snippet}
+      </VideoRow>
+    {/snippet}
+
     {#if groupByChannel}
       {#each groupedItems as group (group.channelId)}
         <section class="chan-group">
@@ -644,97 +672,17 @@
             {group.title}
             <span class="chan-count">{group.entries.length}</span>
           </h3>
-          <ul class="item-list">
+          <ul class="rows item-list">
             {#each group.entries as it (it.videoId)}
-              <VideoRow
-                videoId={it.videoId}
-                title={it.title}
-                thumbnailUrl={it.thumbnailUrl}
-                thumbSize="sm"
-                dimmed={it.isRead}
-                actionsPlacement="side"
-                onplay={() => playItem(it)}
-                oncontextmenu={(e) =>
-                  openVideoContextMenu(e, videoRefOf(it), va)}
-              >
-                {#snippet sub()}
-                  {@render feedMeta(it)}
-                {/snippet}
-                {#snippet actions()}
-                  <button
-                    class="link"
-                    class:hidden={it.isRead}
-                    onclick={() => markRead(it.videoId)}
-                  >
-                    {t("feed.items.markRead")}
-                  </button>
-                  <button
-                    class="link danger"
-                    title={t("feed.item.block")}
-                    onclick={() => blockItem(it)}
-                  >
-                    {t("search.block")}
-                  </button>
-                  <VideoActions
-                    video={videoRefOf(it)}
-                    faved={va.favIds.has(it.videoId)}
-                    playlists={va.playlists}
-                    watchLater={va.watchLaterIds.has(it.videoId)}
-                    livewait
-                    onfavchange={va.onFavChange}
-                    onplaylistcreated={va.onPlaylistCreated}
-                    onwatchlaterchange={va.onWatchLaterChange}
-                  />
-                {/snippet}
-              </VideoRow>
+              {@render feedRow(it)}
             {/each}
           </ul>
         </section>
       {/each}
     {:else}
-      <ul class="item-list" class:hidden={items.length === 0}>
+      <ul class="rows item-list" class:hidden={items.length === 0}>
         {#each items as it (it.videoId)}
-          <VideoRow
-            videoId={it.videoId}
-            title={it.title}
-            thumbnailUrl={it.thumbnailUrl}
-            thumbSize="sm"
-            dimmed={it.isRead}
-            actionsPlacement="side"
-            onplay={() => playItem(it)}
-            oncontextmenu={(e) =>
-              openVideoContextMenu(e, videoRefOf(it), va)}
-          >
-            {#snippet sub()}
-              {@render feedMeta(it)}
-            {/snippet}
-            {#snippet actions()}
-              <button
-                class="link"
-                class:hidden={it.isRead}
-                onclick={() => markRead(it.videoId)}
-              >
-                {t("feed.items.markRead")}
-              </button>
-              <button
-                class="link danger"
-                title={t("feed.item.block")}
-                onclick={() => blockItem(it)}
-              >
-                {t("search.block")}
-              </button>
-              <VideoActions
-                video={videoRefOf(it)}
-                faved={va.favIds.has(it.videoId)}
-                playlists={va.playlists}
-                watchLater={va.watchLaterIds.has(it.videoId)}
-                livewait
-                onfavchange={va.onFavChange}
-                onplaylistcreated={va.onPlaylistCreated}
-                onwatchlaterchange={va.onWatchLaterChange}
-              />
-            {/snippet}
-          </VideoRow>
+          {@render feedRow(it)}
         {/each}
       </ul>
     {/if}
@@ -790,12 +738,6 @@
     flex: 1;
     min-width: 200px;
   }
-  .channel-list,
-  .item-list {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-  }
   .channel-list li {
     display: flex;
     align-items: center;
@@ -803,11 +745,9 @@
     padding: 6px 0;
     border-top: 1px solid var(--border-row);
   }
+  /* 省略表示は app.css の .ch-title に任せ、flex 伸長と左寄せのみ上書き */
   .ch-title {
     flex: 1;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
     text-align: left;
   }
   .ch-title.active {

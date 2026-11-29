@@ -3,8 +3,9 @@
   // input[type=range] ではドラッグ終点がブラウザの値丸めでずれるため、
   // Pointer Events でピクセル→割合→秒を直接換算する（換算は seek-logic.ts）。
   // SponsorBlock 区間はバー上に色帯で重ね、カテゴリ名をホバーで示す。
-  import { t, type MessageKey } from "$lib/i18n";
+  import { t } from "$lib/i18n";
   import { fmtDuration } from "$lib/format";
+  import { sponsorCategoryLabel } from "$lib/settings-consts";
   import type { SponsorSegment } from "$lib/players.svelte";
   import {
     positionForRatio,
@@ -100,10 +101,7 @@
 
   function segmentTitle(s: SponsorSegment): string {
     // 設定画面と同じ日本語ラベルに揃える。未定義カテゴリは API の値のまま
-    const catKey = `sponsor.cat.${s.category}` as MessageKey;
-    const localized = t(catKey);
-    const label = localized === catKey ? s.category : localized;
-    return `${label} ${fmtDuration(s.start)}–${fmtDuration(s.end)}`;
+    return `${sponsorCategoryLabel(s.category)} ${fmtDuration(s.start)}–${fmtDuration(s.end)}`;
   }
 </script>
 

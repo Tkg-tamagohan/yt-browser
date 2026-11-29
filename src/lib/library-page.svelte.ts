@@ -31,6 +31,42 @@ import {
   startQueue,
 } from "$lib/queue.svelte";
 
+/// 配列要素を `from` から `to` へ非破壊で移動する。範囲外や同位置は複製だけ返す
+export function moveArrayItem<T>(
+  list: readonly T[],
+  from: number,
+  to: number,
+): T[] {
+  if (
+    from === to ||
+    from < 0 ||
+    from >= list.length ||
+    to < 0 ||
+    to >= list.length
+  ) {
+    return [...list];
+  }
+  const next = [...list];
+  const [moved] = next.splice(from, 1);
+  next.splice(to, 0, moved);
+  return next;
+}
+
+/// 既存プレイリスト項目へ `videoId` の重複を除いて末尾追記した新配列を返す。
+/// 追記配列内の重複も先勝ちで除く
+export function mergeUniquePlaylistItems(
+  existing: readonly PlaylistEntry[],
+  incoming: readonly PlaylistEntry[],
+): PlaylistEntry[] {
+  const seen = new Set(existing.map((i) => i.videoId));
+  const uniqueIncoming = incoming.filter((i) => {
+    if (seen.has(i.videoId)) return false;
+    seen.add(i.videoId);
+    return true;
+  });
+  return [...existing, ...uniqueIncoming];
+}
+
 type Options = {
   /// library://playlists_changed 受信時にプレイリストタブへ切り替える。
   /// tab 状態はページ側が持つため、切り替えだけコールバックで戻す
@@ -72,6 +108,19 @@ export function createLibraryPageState(opts: Options) {
   let searchDebounce: ReturnType<typeof setTimeout> | undefined;
   let disposed = false;
   const SEARCH_LIMIT = 200;
+  const SEARCH_DEBOUNCE_MS = 180;
+
+  function scheduleDebouncedQuery(
+    prevTimer: ReturnType<typeof setTimeout> | undefined,
+    isCurrent: () => boolean,
+    run: () => void,
+  ): ReturnType<typeof setTimeout> {
+    clearTimeout(prevTimer);
+    return setTimeout(() => {
+      if (disposed || !isCurrent()) return;
+      run();
+    }, SEARCH_DEBOUNCE_MS);
+  }
 
   // 選択中プレイリストとその中身。reqId は選択ごとに進み、
   // 遅れて返る旧リクエストが表示を上書きしないようにする世代番号
@@ -195,22 +244,22 @@ export function createLibraryPageState(opts: Options) {
     historyHasMore = false;
     clearTimeout(historyDebounce);
     const req = ++historyReq;
-    if (value.trim() === "") {
+    const runLoad = () => {
       void loadHistory(req).catch((e) => {
         if (!disposed && req === historyReq) {
           notify(t("library.failed", { message: asErrorMessage(e) }));
         }
       });
+    };
+    if (value.trim() === "") {
+      runLoad();
       return;
     }
-    historyDebounce = setTimeout(() => {
-      if (disposed || req !== historyReq) return;
-      void loadHistory(req).catch((e) => {
-        if (!disposed && req === historyReq) {
-          notify(t("library.failed", { message: asErrorMessage(e) }));
-        }
-      });
-    }, 180);
+    historyDebounce = scheduleDebouncedQuery(
+      historyDebounce,
+      () => req === historyReq,
+      runLoad,
+    );
   }
 
   /// 履歴一覧の次ページを末尾へ追記する（FR-52、仕様決定 CC）。
@@ -278,22 +327,25 @@ export function createLibraryPageState(opts: Options) {
       searchItems = [];
       return;
     }
-    searchDebounce = setTimeout(() => {
-      if (disposed || req !== searchReq) return;
-      void invoke<LibrarySearchItem[]>("library_search", {
-        query: q,
-        limit: SEARCH_LIMIT,
-      })
-        .then((items) => {
-          if (disposed || req !== searchReq) return;
-          searchItems = items;
+    searchDebounce = scheduleDebouncedQuery(
+      searchDebounce,
+      () => req === searchReq,
+      () => {
+        void invoke<LibrarySearchItem[]>("library_search", {
+          query: q,
+          limit: SEARCH_LIMIT,
         })
-        .catch((e) => {
-          if (disposed || req !== searchReq) return;
-          searchItems = [];
-          notify(t("library.failed", { message: asErrorMessage(e) }));
-        });
-    }, 180);
+          .then((items) => {
+            if (disposed || req !== searchReq) return;
+            searchItems = items;
+          })
+          .catch((e) => {
+            if (disposed || req !== searchReq) return;
+            searchItems = [];
+            notify(t("library.failed", { message: asErrorMessage(e) }));
+          });
+      },
+    );
   }
 
   function dispose(): void {
@@ -384,6 +436,32 @@ export function createLibraryPageState(opts: Options) {
     }
   }
 
+  function clearSelectedPlaylistItems(): void {
+    playlistItems = [];
+    plTailPos = null;
+    plHasMore = false;
+    plTailDirty = false;
+  }
+
+  function applyFullPlaylistItems(items: PlaylistEntry[]): void {
+    playlistItems = items;
+    const last = items[items.length - 1];
+    plTailPos = last ? last.position : null;
+    plHasMore = false;
+    plTailDirty = false;
+  }
+
+  function appendUniquePlaylistItems(
+    items: PlaylistEntry[],
+    hasMore: boolean,
+  ): void {
+    playlistItems = mergeUniquePlaylistItems(playlistItems, items);
+    const last = items[items.length - 1];
+    if (last) plTailPos = last.position;
+    plHasMore = hasMore;
+    plTailDirty = false;
+  }
+
   async function createPlaylist(): Promise<void> {
     const name = newPlaylistName.trim();
     if (!name) return;
@@ -395,10 +473,7 @@ export function createLibraryPageState(opts: Options) {
       newPlaylistName = "";
       ++itemsReq;
       selectedId = pl.id;
-      playlistItems = [];
-      plTailPos = null;
-      plHasMore = false;
-      plTailDirty = false;
+      clearSelectedPlaylistItems();
       notify(t("library.playlist.created", { name: pl.name }));
     } catch (e) {
       notify(t("library.playlist.createFailed", { message: asErrorMessage(e) }));
@@ -441,10 +516,7 @@ export function createLibraryPageState(opts: Options) {
       if (selectedId === pl.id) {
         ++itemsReq;
         selectedId = null;
-        playlistItems = [];
-        plTailPos = null;
-        plHasMore = false;
-        plTailDirty = false;
+        clearSelectedPlaylistItems();
       }
       notify(t("library.playlist.deleted"));
     } catch (e) {
@@ -455,10 +527,7 @@ export function createLibraryPageState(opts: Options) {
   async function selectPlaylist(pl: Playlist): Promise<void> {
     selectedId = pl.id;
     renamingId = null;
-    playlistItems = [];
-    plTailPos = null;
-    plHasMore = false;
-    plTailDirty = false;
+    clearSelectedPlaylistItems();
     const req = ++itemsReq;
     try {
       const items = await invoke<PlaylistEntry[]>("playlist_items", {
@@ -495,15 +564,7 @@ export function createLibraryPageState(opts: Options) {
         limit: PL_PAGE,
       });
       if (req !== itemsReq || selectedId !== plId) return;
-      const seen = new Set(playlistItems.map((i) => i.videoId));
-      playlistItems = [
-        ...playlistItems,
-        ...res.filter((i) => !seen.has(i.videoId)),
-      ];
-      const last = res[res.length - 1];
-      if (last) plTailPos = last.position;
-      plHasMore = res.length >= PL_PAGE;
-      plTailDirty = false;
+      appendUniquePlaylistItems(res, res.length >= PL_PAGE);
     } catch (e) {
       if (req === itemsReq) {
         notify(t("library.failed", { message: asErrorMessage(e) }));
@@ -524,15 +585,7 @@ export function createLibraryPageState(opts: Options) {
       limit: null,
     });
     if (req !== itemsReq || selectedId !== plId) return false;
-    const seen = new Set(playlistItems.map((i) => i.videoId));
-    playlistItems = [
-      ...playlistItems,
-      ...res.filter((i) => !seen.has(i.videoId)),
-    ];
-    const last = res[res.length - 1];
-    if (last) plTailPos = last.position;
-    plHasMore = false;
-    plTailDirty = false;
+    appendUniquePlaylistItems(res, false);
     return true;
   }
 
@@ -605,11 +658,7 @@ export function createLibraryPageState(opts: Options) {
           playlistId,
         });
         if (itemReq === itemsReq && selectedId === playlistId) {
-          playlistItems = items;
-          const last = items[items.length - 1];
-          plTailPos = last ? last.position : null;
-          plHasMore = false;
-          plTailDirty = false;
+          applyFullPlaylistItems(items);
         }
       }
     } catch (e) {
@@ -806,11 +855,7 @@ export function createLibraryPageState(opts: Options) {
                   { playlistId: plId },
                 );
                 if (req === itemsReq && selectedId === plId) {
-                  playlistItems = items;
-                  const last = items[items.length - 1];
-                  plTailPos = last ? last.position : null;
-                  plHasMore = false;
-                  plTailDirty = false;
+                  applyFullPlaylistItems(items);
                 }
               } catch {
                 // 取り直しの失敗は既存表示のまま
@@ -834,10 +879,7 @@ export function createLibraryPageState(opts: Options) {
     if (sortBusy) return;
     const to = index + dir;
     if (to < 0 || to >= playlistItems.length) return;
-    const items = [...playlistItems];
-    const [m] = items.splice(index, 1);
-    items.splice(to, 0, m);
-    playlistItems = items;
+    playlistItems = moveArrayItem(playlistItems, index, to);
     void persistOrder();
   }
 
@@ -863,10 +905,7 @@ export function createLibraryPageState(opts: Options) {
     e.preventDefault();
     if (sortBusy) return;
     if (dragFrom !== null && dragFrom !== index) {
-      const items = [...playlistItems];
-      const [m] = items.splice(dragFrom, 1);
-      items.splice(index, 0, m);
-      playlistItems = items;
+      playlistItems = moveArrayItem(playlistItems, dragFrom, index);
       void persistOrder();
     }
     dragFrom = null;
@@ -929,9 +968,7 @@ export function createLibraryPageState(opts: Options) {
   /// ローカルの一覧順を変えて保存する。飛行中の一覧取得の応答が
   /// 並べ替え前の順で上書きしないよう世代を進める
   function applyListOrder(from: number, to: number): void {
-    const lists = [...va.playlists];
-    const [m] = lists.splice(from, 1);
-    lists.splice(to, 0, m);
+    const lists = moveArrayItem(va.playlists, from, to);
     ++listsReq;
     va.playlists = lists;
     void persistListOrder();
@@ -1002,11 +1039,7 @@ export function createLibraryPageState(opts: Options) {
         playlistId: plId,
       });
       if (req !== itemsReq || selectedId !== plId) return;
-      playlistItems = items;
-      const last = items[items.length - 1];
-      plTailPos = last ? last.position : null;
-      plHasMore = false;
-      plTailDirty = false;
+      applyFullPlaylistItems(items);
       notify(t(doneKey));
     } catch (e) {
       notify(

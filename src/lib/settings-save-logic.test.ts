@@ -1,17 +1,33 @@
-// 設定画面（src/routes/settings/+page.svelte）の保存検証・競合検出テスト。
+// 設定画面（src/routes/settings/+page.svelte）の保存検証・競合検出・読込変換テスト。
 // SV-01: validateOptionalRange / validateAutoReadDays / validateWheelDelta の境界・不正入力
 // SV-02: saveToggleSetting / saveStringSetting / saveSettingBatch のスナップショット競合検出
 // SV-03: saveOptionalRangeSetting の空欄・数値入力・範囲外スキップ・待機中変更検出
 // SV-04: saveSettingBatch の途中失敗時に成功済みキーだけ onCommitted が発火する
 // SV-05: youtube.api_key の saveStringSetting による onCommitted スナップショット確定
+// SV-06: parseSettingsFormState の 35 キー変換・境界値・既定値フォールバック・秘匿値トリム
+// SV-07: saveToggleSettings / saveStringSettings / saveOptionalRangeSettings のテーブル駆動保存
+// SV-08: saveDirectSetting の DB 成功直後スナップショット確定と保存中競合検出
+// SV-09: 設定画面の保存キー順がリファクタ前の SETTING_KEYS 順から変わらない
 import { describe, expect, test } from "vitest";
+import settingsPageSource from "../routes/settings/+page.svelte?raw";
 import { TONE_MAPPING_MPV } from "./i18n";
+import { PIP_GEOMETRY_DEFAULT } from "./pip";
+import { QUALITY_PRESETS } from "./quality";
+import { CUSTOM } from "./settings-consts";
+import { defaultSettingsFormState } from "./settings-diff-logic";
 import {
+  SETTING_KEYS,
   normalizeOptionalRaw,
+  parseSettingsFormState,
   saveOptionalRangeSetting,
+  saveOptionalRangeSettings,
+  saveDirectSetting,
   saveSettingBatch,
   saveStringSetting,
+  saveStringSettings,
   saveToggleSetting,
+  saveToggleSettings,
+  type SettingKey,
   validateAutoReadDays,
   validateOptionalRange,
   validateWheelDelta,
@@ -325,12 +341,14 @@ describe("SV-03: saveOptionalRangeSetting の空欄・範囲外・競合動作",
 describe("SV-04: saveSettingBatch の途中失敗時の部分コミット確定", () => {
   test("後続キーが例外終了しても先行して保存成功したキーのみ onCommitted が呼ばれる", async () => {
     const committed: string[] = [];
+    const writes: string[] = [];
     let theme = "light";
     let lang = "en";
 
     await expect(
       saveSettingBatch(
         async (key) => {
+          writes.push(key);
           if (key === "ui.language") {
             throw new Error("db busy");
           }
@@ -353,7 +371,44 @@ describe("SV-04: saveSettingBatch の途中失敗時の部分コミット確定"
       ),
     ).rejects.toThrow("db busy");
 
+    expect(writes).toEqual(["ui.theme", "ui.language"]);
     expect(committed).toEqual(["ui.theme"]);
+  });
+
+  test("先行する書き込みが完了するまで次の書き込みを開始しない", async () => {
+    const writes: string[] = [];
+    let releaseFirst: (() => void) | undefined;
+    let firstCompleted = false;
+    const entries = ["ui.theme", "ui.language"].map((key) => ({
+      key,
+      snapshot: key,
+      getCurrent: () => key,
+      onCommitted: () => {},
+    }));
+
+    const pending = saveSettingBatch(
+      async (key) => {
+        writes.push(key);
+        if (key === "ui.theme") {
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve;
+          });
+          firstCompleted = true;
+        }
+        if (key === "ui.language") {
+          expect(firstCompleted).toBe(true);
+        }
+      },
+      entries,
+      () => {},
+    );
+
+    expect(writes).toEqual(["ui.theme"]);
+    await Promise.resolve();
+    expect(writes).toEqual(["ui.theme"]);
+    releaseFirst?.();
+    await expect(pending).resolves.toBe(true);
+    expect(writes).toEqual(["ui.theme", "ui.language"]);
   });
 });
 
@@ -401,5 +456,391 @@ describe("SV-05: youtube.api_key の onCommitted スナップショット更新"
       ),
     ).rejects.toThrow("db error");
     expect(savedSnapshot.youtubeApiKey).toBe("AIzaSyTEST_KEY_ABC");
+  });
+});
+
+describe("SV-06: parseSettingsFormState の 35 キー変換・境界値・秘匿値トリム", () => {
+  test("SETTING_KEYS は 35 キーすべて重複なく定義され、空マップでは既定値へフォールバックする", () => {
+    expect(SETTING_KEYS).toHaveLength(35);
+    expect(new Set(SETTING_KEYS).size).toBe(35);
+
+    const parsed = parseSettingsFormState(
+      new Map<SettingKey, string | null>(),
+      QUALITY_PRESETS,
+      TONE_MAPPING_MPV,
+    );
+    expect(parsed).toEqual(defaultSettingsFormState());
+  });
+
+  test("全 35 キーの有効値・秘匿値トリム・mpv トーンマッピング逆引きを正しく変換する", () => {
+    const presetFormat = QUALITY_PRESETS[1].format;
+    const values = new Map<SettingKey, string | null>([
+      ["quality.format", presetFormat],
+      ["sponsor.categories", JSON.stringify({ sponsor: "notify", intro: "skip" })],
+      ["sponsor.show_segments", "off"],
+      ["wheel.volume_delta", "-5"],
+      ["pip.default", "off"],
+      ["pip.fit_aspect", "off"],
+      ["pip.geometry", " 640x360-16-16 "],
+      ["pip.quality.format", " bestvideo[height<=720] "],
+      ["feed.show_shorts", "on"],
+      ["feed.notify_new", "on"],
+      ["feed.auto_read_played", "on"],
+      ["feed.auto_read_days", "14"],
+      ["live_wait.action", " notify "],
+      ["ui.shortcuts", "on"],
+      ["chat.popup_show_author", "on"],
+      ["chat.popup_font_size", " 18 "],
+      ["chat.popup_opacity", " 0.85 "],
+      ["chat.popup_close_on_end", "off"],
+      ["player.initial_speed", " 1.5 "],
+      ["player.initial_volume", " 80 "],
+      ["player.navigate_on_play", "off"],
+      ["window.screen", " DISPLAY2 "],
+      ["player.close_on_eof", "on"],
+      ["ui.theme", "light"],
+      ["ui.density", "compact"],
+      ["ui.language", "en"],
+      ["ui.confirm_unsaved", "off"],
+      ["hdr.tone_mapping", ` ${TONE_MAPPING_MPV.bt2390} `],
+      ["hdr.compute_peak", " yes "],
+      ["mpv.extra_args", "  --demuxer-max-bytes=64M  "],
+      ["mpv.network_timeout_ms", " 15000 "],
+      ["mpv.hwdec", " d3d11va "],
+      ["ytdlp.path", "  C:\\tools\\yt-dlp  "],
+      ["ytdlp.po_token", "  secret-po-token  "],
+      ["youtube.api_key", "  AIzaSySECRET_KEY  "],
+    ]);
+
+    const parsed = parseSettingsFormState(
+      values,
+      QUALITY_PRESETS,
+      TONE_MAPPING_MPV,
+    );
+
+    expect(parsed.selected).toBe(presetFormat);
+    expect(parsed.customFormat).toBe("");
+    expect(parsed.sponsorActions.sponsor).toBe("notify");
+    expect(parsed.sponsorActions.intro).toBe("skip");
+    expect(parsed.sponsorActions.outro).toBe("off");
+    expect(parsed.sponsorShowSegments).toBe(false);
+    expect(parsed.wheelDelta).toBe(-5);
+    expect(parsed.pipDefault).toBe(false);
+    expect(parsed.pipFitAspect).toBe(false);
+    expect(parsed.pipGeometry).toBe("640x360-16-16");
+    expect(parsed.pipQuality).toBe("bestvideo[height<=720]");
+    expect(parsed.feedShowShorts).toBe(true);
+    expect(parsed.feedNotifyNew).toBe(true);
+    expect(parsed.feedAutoReadPlayed).toBe(true);
+    expect(parsed.feedAutoReadDays).toBe(14);
+    expect(parsed.liveWaitAction).toBe("notify");
+    expect(parsed.shortcutsOn).toBe(true);
+    expect(parsed.chatShowAuthor).toBe(true);
+    expect(parsed.chatFontSize).toBe("18");
+    expect(parsed.chatOpacity).toBe("0.85");
+    expect(parsed.chatCloseOnEnd).toBe(false);
+    expect(parsed.initialSpeed).toBe(1.5);
+    expect(parsed.initialVolume).toBe(80);
+    expect(parsed.navigateOnPlay).toBe(false);
+    expect(parsed.windowScreen).toBe("DISPLAY2");
+    expect(parsed.closeOnEof).toBe(true);
+    expect(parsed.uiTheme).toBe("light");
+    expect(parsed.uiDensity).toBe("compact");
+    expect(parsed.uiLanguage).toBe("en");
+    expect(parsed.confirmUnsaved).toBe(false);
+    expect(parsed.toneMapping).toBe("bt2390");
+    expect(parsed.computePeak).toBe("yes");
+    // mpv.extra_args は読込時に前後の空白を維持する
+    expect(parsed.mpvExtraArgs).toBe("  --demuxer-max-bytes=64M  ");
+    expect(parsed.mpvNetworkTimeout).toBe(15000);
+    expect(parsed.mpvHwdec).toBe("d3d11va");
+    expect(parsed.ytdlpPath).toBe("C:\\tools\\yt-dlp");
+    expect(parsed.poToken).toBe("secret-po-token");
+    expect(parsed.youtubeApiKey).toBe("AIzaSySECRET_KEY");
+  });
+
+  test("不正値・カスタム画質式・境界外入力は安全にフォールバックする", () => {
+    const defaults = defaultSettingsFormState();
+    const values = new Map<SettingKey, string | null>([
+      ["quality.format", "bestvideo[fps>=60]+bestaudio"],
+      ["sponsor.categories", "{invalid-json"],
+      ["wheel.volume_delta", "not-a-number"],
+      ["pip.geometry", "invalid-geometry"],
+      ["feed.auto_read_days", "-10"],
+      ["live_wait.action", "unknown"],
+      ["player.initial_speed", ""],
+      ["player.initial_volume", "Infinity"],
+      ["hdr.tone_mapping", "unknown-tone"],
+      ["hdr.compute_peak", "invalid"],
+      ["mpv.network_timeout_ms", "   "],
+      ["mpv.hwdec", "unsupported-hwdec"],
+    ]);
+
+    const parsed = parseSettingsFormState(
+      values,
+      QUALITY_PRESETS,
+      TONE_MAPPING_MPV,
+    );
+
+    expect(parsed.selected).toBe(CUSTOM);
+    expect(parsed.customFormat).toBe("bestvideo[fps>=60]+bestaudio");
+    expect(parsed.sponsorActions).toEqual(defaults.sponsorActions);
+    expect(parsed.wheelDelta).toBe(defaults.wheelDelta);
+    expect(parsed.pipGeometry).toBe(PIP_GEOMETRY_DEFAULT);
+    expect(parsed.feedAutoReadDays).toBe(0);
+    expect(parsed.liveWaitAction).toBe("play");
+    expect(parsed.initialSpeed).toBeUndefined();
+    expect(parsed.initialVolume).toBeUndefined();
+    expect(parsed.toneMapping).toBe(defaults.toneMapping);
+    expect(parsed.computePeak).toBe(defaults.computePeak);
+    expect(parsed.mpvNetworkTimeout).toBeUndefined();
+    expect(parsed.mpvHwdec).toBe(defaults.mpvHwdec);
+  });
+});
+
+describe("SV-07: テーブル駆動保存ランナーと onCommitted 即時発火", () => {
+  test("saveToggleSettings は変更項目のみ書き込み、保存中競合時も DB 成功直後に onCommitted を呼ぶ", async () => {
+    const writes: [string, string][] = [];
+    const unsaved: string[] = [];
+    const form = { pipDefault: false, pipFitAspect: true };
+    const saved = { pipDefault: true, pipFitAspect: true };
+
+    const ok = await saveToggleSettings(
+      async (k, v) => {
+        writes.push([k, v]);
+        // 保存待ち中にユーザーが戻した競合を再現
+        form.pipDefault = true;
+      },
+      [
+        {
+          key: "pip.default",
+          getCurrent: () => form.pipDefault,
+          getSaved: () => saved.pipDefault,
+          onUnsaved: () => unsaved.push("pip.default"),
+          onCommitted: (v) => {
+            saved.pipDefault = v;
+          },
+        },
+        {
+          key: "pip.fit_aspect",
+          getCurrent: () => form.pipFitAspect,
+          getSaved: () => saved.pipFitAspect,
+          onUnsaved: () => unsaved.push("pip.fit_aspect"),
+          onCommitted: (v) => {
+            saved.pipFitAspect = v;
+          },
+        },
+      ],
+    );
+
+    expect(ok).toBe(false);
+    expect(writes).toEqual([["pip.default", "off"]]);
+    expect(unsaved).toEqual(["pip.default"]);
+    expect(saved.pipDefault).toBe(false);
+    expect(saved.pipFitAspect).toBe(true);
+  });
+
+  test("saveStringSettings は trim オプションと onCommitted 即時確定を両立する", async () => {
+    const writes: [string, string][] = [];
+    const unsaved: string[] = [];
+    const form = {
+      ytdlpPath: "  /usr/bin/yt-dlp  ",
+      windowScreen: "DISPLAY1",
+      mpvHwdec: "no",
+    };
+    const saved = {
+      ytdlpPath: "/usr/bin/yt-dlp",
+      windowScreen: "DISPLAY1",
+      mpvHwdec: "auto-safe",
+    };
+
+    const ok = await saveStringSettings(
+      async (k, v) => {
+        writes.push([k, v]);
+        if (k === "mpv.hwdec") {
+          form.mpvHwdec = "vulkan";
+        }
+      },
+      [
+        {
+          key: "ytdlp.path",
+          trim: true,
+          getCurrent: () => form.ytdlpPath,
+          getSaved: () => saved.ytdlpPath,
+          onUnsaved: () => unsaved.push("ytdlp.path"),
+          onCommitted: (v) => {
+            saved.ytdlpPath = v;
+          },
+        },
+        {
+          key: "window.screen",
+          getCurrent: () => form.windowScreen,
+          getSaved: () => saved.windowScreen,
+          onUnsaved: () => unsaved.push("window.screen"),
+          onCommitted: (v) => {
+            saved.windowScreen = v;
+          },
+        },
+        {
+          key: "mpv.hwdec",
+          getCurrent: () => form.mpvHwdec,
+          getSaved: () => saved.mpvHwdec,
+          onUnsaved: () => unsaved.push("mpv.hwdec"),
+          onCommitted: (v) => {
+            saved.mpvHwdec = v;
+          },
+        },
+      ],
+    );
+
+    expect(ok).toBe(false);
+    expect(writes).toEqual([["mpv.hwdec", "no"]]);
+    expect(unsaved).toEqual(["mpv.hwdec"]);
+    expect(saved.mpvHwdec).toBe("no");
+  });
+
+  test("saveOptionalRangeSettings は範囲外を拒否し、有効値では競合時も onCommitted を発火する", async () => {
+    const writes: [string, string][] = [];
+    const failed: string[] = [];
+    const unsaved: string[] = [];
+    const form: { chatFontSize: string; initialSpeed: number | undefined } = {
+      chatFontSize: "99",
+      initialSpeed: 1.25,
+    };
+    const saved: { chatFontSize: string; initialSpeed: number | undefined } = {
+      chatFontSize: "14",
+      initialSpeed: undefined,
+    };
+
+    const ok = await saveOptionalRangeSettings(
+      async (k, v) => {
+        writes.push([k, v]);
+        form.initialSpeed = 2.0;
+      },
+      [
+        {
+          key: "chat.popup_font_size",
+          getCurrentRaw: () => form.chatFontSize,
+          getSavedRaw: () => saved.chatFontSize,
+          min: 10,
+          max: 32,
+          onFailed: (raw) => failed.push(raw),
+          onUnsaved: () => unsaved.push("chat.popup_font_size"),
+          onCommitted: (v) => {
+            saved.chatFontSize = v;
+          },
+        },
+        {
+          key: "player.initial_speed",
+          getCurrentRaw: () => form.initialSpeed,
+          getSavedRaw: () => saved.initialSpeed,
+          min: 0.25,
+          max: 4.0,
+          onFailed: (raw) => failed.push(raw),
+          onUnsaved: () => unsaved.push("player.initial_speed"),
+          onCommitted: (v) => {
+            saved.initialSpeed = v === "" ? undefined : Number(v);
+          },
+        },
+      ],
+    );
+
+    expect(ok).toBe(false);
+    expect(failed).toEqual(["99"]);
+    expect(writes).toEqual([["player.initial_speed", "1.25"]]);
+    expect(unsaved).toEqual(["player.initial_speed"]);
+    expect(saved.chatFontSize).toBe("14");
+    expect(saved.initialSpeed).toBe(1.25);
+  });
+});
+
+
+describe("SV-08: 直接保存のスナップショット確定と競合検出", () => {
+  test("saveDirectSetting は DB 成功直後に確定し、保存中の再編集を未保存として残す", async () => {
+    const writes: [string, string][] = [];
+    const unsaved: string[] = [];
+    let current = "10";
+    let committed = "0";
+
+    const okConflict = await saveDirectSetting(
+      async (k, v) => {
+        writes.push([k, v]);
+        current = "20";
+      },
+      "feed.auto_read_days",
+      "10",
+      () => {
+        committed = "10";
+      },
+      () => current === "10",
+      () => unsaved.push("feed"),
+    );
+
+    expect(okConflict).toBe(false);
+    expect(writes).toEqual([["feed.auto_read_days", "10"]]);
+    expect(committed).toBe("10");
+    expect(unsaved).toEqual(["feed"]);
+
+    current = "10";
+    const okSame = await saveDirectSetting(
+      async (k, v) => {
+        writes.push([k, v]);
+      },
+      "feed.auto_read_days",
+      "10",
+      () => {
+        committed = "10";
+      },
+      () => current === "10",
+      () => unsaved.push("feed-again"),
+    );
+    expect(okSame).toBe(true);
+    expect(unsaved).toEqual(["feed"]);
+
+    committed = "0";
+    await expect(
+      saveDirectSetting(
+        async () => {
+          throw new Error("db error");
+        },
+        "feed.auto_read_days",
+        "10",
+        () => {
+          committed = "10";
+        },
+        () => true,
+        () => unsaved.push("feed-error"),
+      ),
+    ).rejects.toThrow("db error");
+    expect(committed).toBe("0");
+    expect(unsaved).toEqual(["feed"]);
+  });
+});
+
+
+describe("SV-09: 設定画面の保存順序", () => {
+  test("save 内のキー出現順は SETTING_KEYS の従来順と一致する", () => {
+    const source = settingsPageSource;
+    const start = source.indexOf("async function save");
+    const end = source.indexOf("async function refreshYtApiStatus", start);
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    const saveBody = source.slice(start, end);
+
+    const positions = SETTING_KEYS.map((key) => {
+      const pos = saveBody.indexOf(`"${key}"`);
+      expect(pos, `${key} が save 内に無い`).toBeGreaterThanOrEqual(0);
+      return pos;
+    });
+    expect(positions).toEqual([...positions].sort((a, b) => a - b));
+
+    // 書き込み開始順は save 内の呼び出し順に依存する。呼び出しが await 無しで
+    // 後回しにされると SV-04 のバッチ内順序検証だけでは全体順を保証できない。
+    for (const name of ["saveDirectSetting", "saveSettingBatch"] as const) {
+      for (const m of saveBody.matchAll(new RegExp(`${name}\\s*\\(`, "g"))) {
+        const prefix = saveBody.slice(Math.max(0, m.index - 30), m.index);
+        expect(prefix, `${name} は await して呼ぶ`).toMatch(/await\s*$/);
+      }
+    }
   });
 });

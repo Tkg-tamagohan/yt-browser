@@ -21,6 +21,7 @@
   import { resolvePlaybackErrorNotice } from "$lib/playback-error-logic";
   import { subTrackLabel } from "$lib/subtitle-logic";
   import { QUALITY_PRESETS } from "$lib/quality";
+  import { sponsorCategoryLabel } from "$lib/settings-consts";
   import {
     pipTileGeometry,
     pipTileGrid,
@@ -345,28 +346,60 @@
     !showAudioSelect && (audioListFailed || audioDevices !== null),
   );
 
+  // 画質・音声出力先・字幕など、送信中に操作を抑止して失敗時は実態値へ
+  // 戻す選択コントロールの共通処理
+  async function runSelectControl(
+    id: number,
+    el: HTMLSelectElement | HTMLInputElement,
+    getBusy: () => Set<number>,
+    setBusy: (next: Set<number>) => void,
+    fallbackValue: () => string,
+    action: PlayerAction,
+    onSuccess?: () => void,
+    resetOnBusy = true,
+  ): Promise<void> {
+    if (getBusy().has(id)) {
+      if (resetOnBusy) {
+        el.value = fallbackValue();
+      }
+      return;
+    }
+    setBusy(new Set(getBusy()).add(id));
+    try {
+      const ok = await control(id, action);
+      if (ok) {
+        onSuccess?.();
+      } else {
+        // control がエラー通知を出す。欄の表示だけ実態へ戻す
+        el.value = fallbackValue();
+      }
+    } finally {
+      const s = new Set(getBusy());
+      s.delete(id);
+      setBusy(s);
+    }
+  }
+
   async function setAudioDevice(
     id: number,
     device: string,
     el: HTMLSelectElement | HTMLInputElement,
   ): Promise<void> {
     // 空文字（入力欄を空にした場合）は mpv へ送らず現在値へ戻す
-    if (audioBusy.has(id) || device === "") {
+    if (device === "") {
       el.value = playerStates.list.get(id)?.audioDevice ?? "auto";
       return;
     }
-    audioBusy = new Set(audioBusy).add(id);
-    try {
-      const ok = await control(id, { type: "audio_device", device });
-      if (!ok) {
-        // control がエラー通知を出す。欄の表示だけ実態へ戻す
-        el.value = playerStates.list.get(id)?.audioDevice ?? "auto";
-      }
-    } finally {
-      const s = new Set(audioBusy);
-      s.delete(id);
-      audioBusy = s;
-    }
+    await runSelectControl(
+      id,
+      el,
+      () => audioBusy,
+      (next) => {
+        audioBusy = next;
+      },
+      () => playerStates.list.get(id)?.audioDevice ?? "auto",
+      { type: "audio_device", device },
+    );
   }
 
   function audioLabel(d: AudioDevice): string {
@@ -382,41 +415,38 @@
     sid: string,
     el: HTMLSelectElement,
   ): Promise<void> {
-    if (subBusy.has(id)) {
-      el.value = playerStates.list.get(id)?.sid ?? "auto";
-      return;
-    }
-    subBusy = new Set(subBusy).add(id);
-    try {
-      const ok = await control(id, { type: "sub_track", sid });
-      if (!ok) {
-        // control がエラー通知を出す。欄の表示だけ実態へ戻す
-        el.value = playerStates.list.get(id)?.sid ?? "auto";
-      }
-    } finally {
-      const s = new Set(subBusy);
-      s.delete(id);
-      subBusy = s;
-    }
+    await runSelectControl(
+      id,
+      el,
+      () => subBusy,
+      (next) => {
+        subBusy = next;
+      },
+      () => playerStates.list.get(id)?.sid ?? "auto",
+      { type: "sub_track", sid },
+    );
   }
 
-  async function setQuality(id: number, format: string, el: HTMLSelectElement): Promise<void> {
-    if (qualityBusy.has(id)) return;
-    qualityBusy = new Set(qualityBusy).add(id);
-    try {
-      const ok = await control(id, { type: "quality", format });
-      if (ok) {
+  async function setQuality(
+    id: number,
+    format: string,
+    el: HTMLSelectElement,
+  ): Promise<void> {
+    await runSelectControl(
+      id,
+      el,
+      () => qualityBusy,
+      (next) => {
+        qualityBusy = next;
+      },
+      () => playerStates.list.get(id)?.format ?? "",
+      { type: "quality", format },
+      () => {
         // 適用成功: このインスタンスの個別指定を記録する（設定画面の全体適用から外す）
         formatOverrides.add(id);
-      } else {
-        // control がエラー通知を出す。欄の表示だけ実態へ戻す
-        el.value = playerStates.list.get(id)?.format ?? "";
-      }
-    } finally {
-      const s = new Set(qualityBusy);
-      s.delete(id);
-      qualityBusy = s;
-    }
+      },
+      false,
+    );
   }
 
   const pipTimers = new Set<ReturnType<typeof setTimeout>>();
@@ -624,12 +654,7 @@
       await listen<SponsorSkipped>("sponsor://skipped", (ev) => {
         const key =
           ev.payload.action === "skip" ? "sponsor.skipped" : "sponsor.notified";
-        // 設定画面と同じ日本語ラベルに揃える。未定義カテゴリは API の値のまま
-        const catKey = `sponsor.cat.${ev.payload.category}` as MessageKey;
-        const localized = t(catKey);
-        const category =
-          localized === catKey ? ev.payload.category : localized;
-        notify(t(key, { category }));
+        notify(t(key, { category: sponsorCategoryLabel(ev.payload.category) }));
       }),
     );
   });

@@ -81,3 +81,10 @@ export function filterKindLabel(kind: string): string {
   const s = t(key);
   return s === key ? kind : s;
 }
+
+/// SponsorBlock カテゴリの表示ラベル。未定義カテゴリは API の生値をそのまま返す
+export function sponsorCategoryLabel(category: string): string {
+  const key = `sponsor.cat.${category}` as MessageKey;
+  const s = t(key);
+  return s === key ? category : s;
+}

@@ -9,35 +9,11 @@
   import { onDestroy, onMount, tick } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { t, TONE_MAPPING_MPV } from "$lib/i18n";
-  import {
-    PIP_GEOMETRY_DEFAULT,
-    isValidPipGeometry,
-    pipDefaultEnabled,
-    pipFitAspectEnabled,
-  } from "$lib/pip";
+  import { PIP_GEOMETRY_DEFAULT, isValidPipGeometry } from "$lib/pip";
   import { QUALITY_PRESETS } from "$lib/quality";
-  import {
-    feedAutoReadDays as parseFeedAutoReadDays,
-    feedAutoReadPlayedEnabled,
-    feedNotifyNewEnabled,
-    feedShowShortsEnabled,
-  } from "$lib/feed-settings";
-  import {
-    popupCloseOnEndEnabled,
-    popupShowAuthorEnabled,
-  } from "$lib/chat-popup-logic";
-  import { closeOnEofEnabled } from "$lib/eof-logic";
-  import { shortcutsEnabled as parseShortcutsEnabled } from "$lib/shortcuts-logic";
   import { refreshShortcuts } from "$lib/shortcuts.svelte";
   import { refreshQueues } from "$lib/queue.svelte";
-  import {
-    decideUnsavedLeave,
-    playerNavigateOnPlay as parseNavigateOnPlay,
-    uiConfirmUnsaved as parseConfirmUnsaved,
-    uiDensity as parseUiDensity,
-    uiLanguage as parseUiLanguage,
-    uiTheme as parseUiTheme,
-  } from "$lib/ui-logic";
+  import { decideUnsavedLeave } from "$lib/ui-logic";
   import { refreshUiPrefs } from "$lib/ui-prefs";
   import {
     asErrorMessage,
@@ -47,14 +23,12 @@
     playerStates,
   } from "$lib/players.svelte";
   import { notify as pushGlobalToast } from "$lib/notices.svelte";
+  import { CUSTOM, SPONSOR_CATEGORIES } from "$lib/settings-consts";
   import {
-    CUSTOM,
-    HWDEC_MODES,
-    SPONSOR_CATEGORIES,
-    TONE_MAPPINGS,
-  } from "$lib/settings-consts";
-  import {
+    SETTING_KEYS,
     normalizeOptionalRaw,
+    parseSettingsFormState,
+    saveDirectSetting,
     saveOptionalRangeSetting,
     saveSettingBatch,
     saveStringSetting,
@@ -63,6 +37,7 @@
     validateWheelDelta,
     type BatchEntry,
     type SetterFn,
+    type SettingKey,
   } from "$lib/settings-save-logic";
   import {
     cloneSettingsFormState,
@@ -100,9 +75,6 @@
     filterSectionIds,
     resolveSectionDefs,
   } from "$lib/settings-filter";
-
-  // 設計書 §4.3 のプリセット表（プレイヤーカードの画質選択と共有）
-  const PRESETS = QUALITY_PRESETS;
 
   // 編集中のフォーム状態と、DB 保存済みの基準スナップショット（FR-90、仕様決定 DS）。
   // 含まれる設定項目:
@@ -240,15 +212,21 @@
       } else if (format && format !== persistedFormat) {
         const snapSelected = form.selected;
         const snapCustom = form.customFormat;
-        await setSetting("quality.format", format);
-        persistedFormat = format;
-        pendingApply = format;
-        if (effectiveQualityFormat(form.selected, form.customFormat) === format) {
-          savedSnapshot.selected = snapSelected;
-          savedSnapshot.customFormat = snapCustom;
-        } else {
+        const ok = await saveDirectSetting(
+          setSetting,
+          "quality.format",
+          format,
+          () => {
+            persistedFormat = format;
+            pendingApply = format;
+            savedSnapshot.selected = snapSelected;
+            savedSnapshot.customFormat = snapCustom;
+          },
+          () => effectiveQualityFormat(form.selected, form.customFormat) === format,
+          () => notify(t("settings.failed", { message: "quality.format" })),
+        );
+        if (!ok) {
           invalid = true;
-          notify(t("settings.failed", { message: "quality.format" }));
         }
       }
 
@@ -258,15 +236,21 @@
       );
       if (sponsorChanged) {
         const snapSponsor = { ...form.sponsorActions };
-        await setSetting("sponsor.categories", JSON.stringify(snapSponsor));
-        const stillSame = SPONSOR_CATEGORIES.every(
-          (c) => form.sponsorActions[c] === snapSponsor[c],
+        const ok = await saveDirectSetting(
+          setSetting,
+          "sponsor.categories",
+          JSON.stringify(snapSponsor),
+          () => {
+            savedSnapshot.sponsorActions = snapSponsor;
+          },
+          () =>
+            SPONSOR_CATEGORIES.every(
+              (c) => form.sponsorActions[c] === snapSponsor[c],
+            ),
+          () => notify(t("settings.failed", { message: "sponsor.categories" })),
         );
-        if (stillSame) {
-          savedSnapshot.sponsorActions = snapSponsor;
-        } else {
+        if (!ok) {
           invalid = true;
-          notify(t("settings.failed", { message: "sponsor.categories" }));
         }
       }
       if (form.sponsorShowSegments !== savedSnapshot.sponsorShowSegments) {
@@ -297,12 +281,18 @@
             form.wheelDelta = savedSnapshot.wheelDelta;
           }
         } else if (wd.ok) {
-          await setSetting("wheel.volume_delta", wd.value);
-          if (form.wheelDelta === wdSnapshot) {
-            savedSnapshot.wheelDelta = wdSnapshot;
-          } else {
+          const ok = await saveDirectSetting(
+            setSetting,
+            "wheel.volume_delta",
+            wd.value,
+            () => {
+              savedSnapshot.wheelDelta = wdSnapshot;
+            },
+            () => form.wheelDelta === wdSnapshot,
+            () => notify(t("settings.failed", { message: "wheel.volume_delta" })),
+          );
+          if (!ok) {
             invalid = true;
-            notify(t("settings.failed", { message: "wheel.volume_delta" }));
           }
         } else {
           failKey(`wheel.volume_delta: ${wd.raw}`);
@@ -348,22 +338,36 @@
         const geo = form.pipGeometry.trim();
         if (!geo) {
           // 空欄は既定値へのリセット。保存成功後に画面値も戻す
-          await setSetting("pip.geometry", PIP_GEOMETRY_DEFAULT);
-          if (!form.pipGeometry.trim()) {
+          const ok = await saveDirectSetting(
+            setSetting,
+            "pip.geometry",
+            PIP_GEOMETRY_DEFAULT,
+            () => {
+              savedSnapshot.pipGeometry = PIP_GEOMETRY_DEFAULT;
+            },
+            () => !form.pipGeometry.trim(),
+            () => notify(t("settings.pip.unsaved")),
+          );
+          if (ok) {
             form.pipGeometry = PIP_GEOMETRY_DEFAULT;
-            savedSnapshot.pipGeometry = PIP_GEOMETRY_DEFAULT;
           } else {
             invalid = true;
-            notify(t("settings.pip.unsaved"));
           }
         } else if (isValidPipGeometry(geo)) {
-          await setSetting("pip.geometry", geo);
-          if (form.pipGeometry.trim() === geo) {
+          const ok = await saveDirectSetting(
+            setSetting,
+            "pip.geometry",
+            geo,
+            () => {
+              savedSnapshot.pipGeometry = geo;
+            },
+            () => form.pipGeometry.trim() === geo,
+            () => notify(t("settings.pip.unsaved")),
+          );
+          if (ok) {
             form.pipGeometry = geo;
-            savedSnapshot.pipGeometry = geo;
           } else {
             invalid = true;
-            notify(t("settings.pip.unsaved"));
           }
         } else {
           failKey(`pip.geometry: ${geo}`);
@@ -443,14 +447,21 @@
         const adSnapshot = form.feedAutoReadDays;
         const adRes = validateAutoReadDays(adSnapshot);
         if (adRes.ok) {
-          await setSetting("feed.auto_read_days", adRes.value);
-          if (form.feedAutoReadDays !== adSnapshot) {
-            invalid = true;
-            notify(t("settings.feed.unsaved"));
-          } else {
-            const normalized = adSnapshot ?? 0;
+          const normalized = adSnapshot ?? 0;
+          const ok = await saveDirectSetting(
+            setSetting,
+            "feed.auto_read_days",
+            adRes.value,
+            () => {
+              savedSnapshot.feedAutoReadDays = normalized;
+            },
+            () => form.feedAutoReadDays === adSnapshot,
+            () => notify(t("settings.feed.unsaved")),
+          );
+          if (ok) {
             form.feedAutoReadDays = normalized;
-            savedSnapshot.feedAutoReadDays = normalized;
+          } else {
+            invalid = true;
           }
         } else {
           failKey(`feed.auto_read_days: ${adRes.raw}`);
@@ -972,44 +983,6 @@
     }
   }
 
-  const SETTING_KEYS = [
-    "quality.format",
-    "sponsor.categories",
-    "sponsor.show_segments",
-    "wheel.volume_delta",
-    "pip.default",
-    "pip.fit_aspect",
-    "pip.geometry",
-    "pip.quality.format",
-    "feed.show_shorts",
-    "feed.notify_new",
-    "feed.auto_read_played",
-    "feed.auto_read_days",
-    "live_wait.action",
-    "ui.shortcuts",
-    "chat.popup_show_author",
-    "chat.popup_font_size",
-    "chat.popup_opacity",
-    "chat.popup_close_on_end",
-    "player.initial_speed",
-    "player.initial_volume",
-    "player.navigate_on_play",
-    "window.screen",
-    "player.close_on_eof",
-    "ui.theme",
-    "ui.density",
-    "ui.language",
-    "ui.confirm_unsaved",
-    "hdr.tone_mapping",
-    "hdr.compute_peak",
-    "mpv.extra_args",
-    "mpv.network_timeout_ms",
-    "mpv.hwdec",
-    "ytdlp.path",
-    "ytdlp.po_token",
-    "youtube.api_key",
-  ] as const;
-
   async function refreshYtApiStatus(): Promise<void> {
     try {
       const status = await invoke<YtApiStatus>("ytapi_status");
@@ -1052,7 +1025,7 @@
   async function loadSettings(): Promise<void> {
     const seq = ++loadSeq;
     let readFailed = 0;
-    const values = new Map<(typeof SETTING_KEYS)[number], string | null>();
+    const values = new Map<SettingKey, string | null>();
     // モニター列挙と全設定キーの読み取りを並列化し、起動待ちを短縮する
     await Promise.all([
       invoke<MonitorInfo[]>("monitor_list")
@@ -1081,150 +1054,11 @@
     ]);
     if (disposed || seq !== loadSeq) return;
 
-    const raw = (key: (typeof SETTING_KEYS)[number]): string | null =>
-      values.get(key) ?? null;
-
-    const parseOptNum = (s: string | null): number | undefined => {
-      if (s === null) return undefined;
-      const trimmed = s.trim();
-      if (trimmed === "") return undefined;
-      const n = Number(trimmed);
-      return Number.isFinite(n) ? n : undefined;
-    };
-
-    const next = defaultSettingsFormState();
-
-    const stored = raw("quality.format");
-    if (stored) {
-      if (PRESETS.some((p) => p.format === stored)) {
-        next.selected = stored;
-      } else {
-        next.selected = CUSTOM;
-        next.customFormat = stored;
-      }
-    }
-    const sponsorRaw = raw("sponsor.categories");
-    const sponsorShowRaw = raw("sponsor.show_segments");
-    const wheelRaw = raw("wheel.volume_delta");
-    next.pipDefault = pipDefaultEnabled(raw("pip.default"));
-    next.pipFitAspect = pipFitAspectEnabled(raw("pip.fit_aspect"));
-    const pipGeoRaw = raw("pip.geometry");
-    if (pipGeoRaw !== null && isValidPipGeometry(pipGeoRaw.trim())) {
-      next.pipGeometry = pipGeoRaw.trim();
-    }
-    const pipQualityRaw = raw("pip.quality.format");
-    if (pipQualityRaw !== null) {
-      next.pipQuality = pipQualityRaw.trim();
-    }
-    next.feedShowShorts = feedShowShortsEnabled(raw("feed.show_shorts"));
-    // feed.notify_new / feed.auto_read_*（FR-58・FR-64、仕様決定 CI・CO）。
-    // 解釈は Rust 側と同じで、未設定・その他の値は既定（off / 0=無効）
-    next.feedNotifyNew = feedNotifyNewEnabled(raw("feed.notify_new"));
-    next.feedAutoReadPlayed = feedAutoReadPlayedEnabled(
-      raw("feed.auto_read_played"),
+    const next = parseSettingsFormState(
+      values,
+      QUALITY_PRESETS,
+      TONE_MAPPING_MPV,
     );
-    next.feedAutoReadDays = parseFeedAutoReadDays(raw("feed.auto_read_days"));
-    const liveWaitRaw = raw("live_wait.action");
-    // 未設定・その他の値は play（仕様決定 BT(3) の既定）
-    next.liveWaitAction = liveWaitRaw?.trim() === "notify" ? "notify" : "play";
-    // ui.shortcuts（FR-79、仕様決定 DD）。解釈は feed.* 系の on/off と同じ
-    next.shortcutsOn = parseShortcutsEnabled(raw("ui.shortcuts"));
-    // chat.popup_*（FR-68、仕様決定 CS）。投稿者名は on 系のみ表示、
-    // 文字サイズ・不透明度は保存文字列をそのまま欄に戻す
-    next.chatShowAuthor = popupShowAuthorEnabled(raw("chat.popup_show_author"));
-    const chatFontRaw = raw("chat.popup_font_size");
-    if (chatFontRaw !== null) {
-      next.chatFontSize = chatFontRaw.trim();
-    }
-    const chatOpacityRaw = raw("chat.popup_opacity");
-    if (chatOpacityRaw !== null) {
-      next.chatOpacity = chatOpacityRaw.trim();
-    }
-    next.chatCloseOnEnd = popupCloseOnEndEnabled(
-      raw("chat.popup_close_on_end"),
-    );
-    next.initialSpeed = parseOptNum(raw("player.initial_speed"));
-    next.initialVolume = parseOptNum(raw("player.initial_volume"));
-    next.navigateOnPlay = parseNavigateOnPlay(raw("player.navigate_on_play"));
-    const screenRaw = raw("window.screen");
-    if (screenRaw !== null) {
-      next.windowScreen = screenRaw.trim();
-    }
-    // player.close_on_eof（FR-43、仕様決定 BS）。解釈は Rust 側と同じ
-    // 明示的な on 系値のみで、未設定・その他は off（既定）
-    next.closeOnEof = closeOnEofEnabled(raw("player.close_on_eof"));
-    // ui.theme / ui.density / ui.language / ui.confirm_unsaved
-    // （FR-76・FR-77・FR-81・FR-91、仕様決定 DA・DB・DF・DT）
-    next.uiTheme = parseUiTheme(raw("ui.theme"));
-    next.uiDensity = parseUiDensity(raw("ui.density"));
-    next.uiLanguage = parseUiLanguage(raw("ui.language"));
-    next.confirmUnsaved = parseConfirmUnsaved(raw("ui.confirm_unsaved"));
-    const toneRaw = raw("hdr.tone_mapping");
-    if (toneRaw !== null) {
-      const v = toneRaw.trim();
-      // DB には mpv の値（bt.2390 等）が入るので、選択肢 ID へ逆引きする
-      const id = Object.entries(TONE_MAPPING_MPV).find(
-        ([, mpv]) => mpv === v,
-      )?.[0];
-      if (TONE_MAPPINGS.includes(v)) {
-        next.toneMapping = v;
-      } else if (id) {
-        next.toneMapping = id;
-      }
-    }
-    const peakRaw = raw("hdr.compute_peak");
-    if (peakRaw !== null && ["auto", "yes", "no"].includes(peakRaw.trim())) {
-      next.computePeak = peakRaw.trim();
-    }
-    const extraRaw = raw("mpv.extra_args");
-    if (extraRaw !== null) {
-      next.mpvExtraArgs = extraRaw;
-    }
-    next.mpvNetworkTimeout = parseOptNum(raw("mpv.network_timeout_ms"));
-    const hwRaw = raw("mpv.hwdec");
-    if (
-      hwRaw !== null &&
-      (HWDEC_MODES as readonly string[]).includes(hwRaw.trim())
-    ) {
-      next.mpvHwdec = hwRaw.trim();
-    }
-    // ytdlp.path（FR-72、仕様決定 CW）。空・未設定は自動検出
-    const ytdlpPathRaw = raw("ytdlp.path");
-    if (ytdlpPathRaw !== null) {
-      next.ytdlpPath = ytdlpPathRaw.trim();
-    }
-    // ytdlp.po_token（FR-86、仕様決定 DK）。空・未設定は未設定
-    const poTokenRaw = raw("ytdlp.po_token");
-    if (poTokenRaw !== null) {
-      next.poToken = poTokenRaw.trim();
-    }
-    // youtube.api_key（FR-97、仕様決定 EC）。空・未設定は未設定
-    const ytApiKeyRaw = raw("youtube.api_key");
-    if (ytApiKeyRaw !== null) {
-      next.youtubeApiKey = ytApiKeyRaw.trim();
-    }
-    if (wheelRaw !== null) {
-      const n = Number(wheelRaw);
-      if (Number.isFinite(n)) next.wheelDelta = n;
-    }
-    // 未設定・その他の値は on（仕様決定 BI）
-    next.sponsorShowSegments = sponsorShowRaw !== "off";
-    if (sponsorRaw) {
-      try {
-        const parsed = JSON.parse(sponsorRaw) as Record<string, string>;
-        next.sponsorActions = {
-          ...next.sponsorActions,
-          ...Object.fromEntries(
-            SPONSOR_CATEGORIES.filter((c) => c in parsed).map((c) => [
-              c,
-              parsed[c],
-            ]),
-          ),
-        };
-      } catch {
-        // JSON 壊れは既定のままにする
-      }
-    }
     if (readFailed > 0) {
       notify(
         t("settings.failed", {
