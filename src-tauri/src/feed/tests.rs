@@ -1,0 +1,212 @@
+use super::*;
+
+const SAMPLE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015"
+  xmlns:media="http://search.yahoo.com/mrss/"
+  xmlns="http://www.w3.org/2005/Atom">
+  <link rel="self" href="http://www.youtube.com/feeds/videos.xml?channel_id=UCXuqSBlHAE6Xw-yeJA0Tunw"/>
+  <id>yt:channel:UCXuqSBlHAE6Xw-yeJA0Tunw</id>
+  <yt:channelId>UCXuqSBlHAE6Xw-yeJA0Tunw</yt:channelId>
+  <title>Linus Tech Tips</title>
+  <link rel="alternate" href="https://www.youtube.com/channel/UCXuqSBlHAE6Xw-yeJA0Tunw"/>
+  <icon>https://yt3.example/icon.jpg</icon>
+  <author>
+<name>Linus Tech Tips</name>
+<uri>https://www.youtube.com/channel/UCXuqSBlHAE6Xw-yeJA0Tunw</uri>
+  </author>
+  <published>2013-11-25T17:58:16+00:00</published>
+  <entry>
+<id>yt:video:dQw4w9WgXcQ</id>
+<yt:videoId>dQw4w9WgXcQ</yt:videoId>
+<yt:channelId>UCXuqSBlHAE6Xw-yeJA0Tunw</yt:channelId>
+<title>テスト動画1</title>
+<link rel="alternate" href="https://www.youtube.com/watch?v=dQw4w9WgXcQ"/>
+<author><name>Linus Tech Tips</name></author>
+<published>2026-10-06T12:00:00+00:00</published>
+<updated>2026-10-06T13:00:00+00:00</updated>
+<media:group>
+  <media:title>テスト動画1</media:title>
+  <media:thumbnail url="https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg" width="480" height="360"/>
+</media:group>
+  </entry>
+  <entry>
+<id>yt:video:abc123def45</id>
+<yt:videoId>abc123def45</yt:videoId>
+<yt:channelId>UCXuqSBlHAE6Xw-yeJA0Tunw</yt:channelId>
+<title>テスト動画2</title>
+<published>2026-10-05T00:00:00+00:00</published>
+<updated>2026-10-05T00:00:00+00:00</updated>
+  </entry>
+</feed>"#;
+
+#[test]
+fn parse_atom_extracts_entries() {
+    let feed = parse_atom(SAMPLE).unwrap();
+    assert_eq!(feed.channel_id, "UCXuqSBlHAE6Xw-yeJA0Tunw");
+    assert_eq!(feed.channel_title, "Linus Tech Tips");
+    assert_eq!(feed.entries.len(), 2);
+    let e = &feed.entries[0];
+    assert_eq!(e.video_id, "dQw4w9WgXcQ");
+    assert_eq!(e.title, "テスト動画1");
+    assert_eq!(e.published_at.as_deref(), Some("2026-10-06T12:00:00+00:00"));
+    assert_eq!(
+        e.thumbnail_url.as_deref(),
+        Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg")
+    );
+    // media:group が無いエントリはサムネイルなし
+    assert!(feed.entries[1].thumbnail_url.is_none());
+}
+
+#[test]
+fn parse_atom_rejects_non_feed() {
+    assert!(parse_atom("<html></html>").is_err());
+    assert!(parse_atom("not xml").is_err());
+}
+
+/// golden fixture: 実際に取得した YouTube チャンネル RSS（技術方針 O）。
+/// この実応答ではフィード直下の yt:channelId が `UC` プレフィックスなしで
+/// 返っているのに対し、entry 直下は `UC` 付き — その差異の回帰テスト。
+#[test]
+fn parse_atom_golden_fixture() {
+    let xml = include_str!("../../tests/fixtures/youtube_channel_feed.xml");
+    let feed = parse_atom(xml).unwrap();
+    assert_eq!(feed.channel_id, "UCXuqSBlHAE6Xw-yeJA0Tunw");
+    assert_eq!(feed.channel_title, "Linus Tech Tips");
+    assert!(!feed.entries.is_empty());
+    assert!(feed
+        .entries
+        .iter()
+        .all(|e| !e.video_id.is_empty() && !e.title.is_empty()));
+    // サムネイルは許可ホスト（ytimg.com / ggpht.com）のみ採用される
+    assert!(feed
+        .entries
+        .iter()
+        .filter_map(|e| e.thumbnail_url.as_deref())
+        .all(is_allowed_thumbnail));
+}
+
+#[test]
+fn normalize_channel_id_restores_uc_prefix() {
+    assert_eq!(
+        normalize_channel_id("XuqSBlHAE6Xw-yeJA0Tunw"),
+        "UCXuqSBlHAE6Xw-yeJA0Tunw"
+    );
+    assert_eq!(
+        normalize_channel_id("UCXuqSBlHAE6Xw-yeJA0Tunw"),
+        "UCXuqSBlHAE6Xw-yeJA0Tunw"
+    );
+}
+
+#[test]
+fn thumbnail_rejects_foreign_origin() {
+    assert!(is_allowed_thumbnail(
+        "https://i.ytimg.com/vi/abc/hqdefault.jpg"
+    ));
+    assert!(is_allowed_thumbnail("https://yt3.ggpht.com/abc/photo.jpg"));
+    assert!(!is_allowed_thumbnail("https://evil.example/x.png"));
+    assert!(!is_allowed_thumbnail(
+        "http://i.ytimg.com/vi/abc/hqdefault.jpg"
+    ));
+}
+
+#[test]
+fn next_interval_grows_on_idle() {
+    let d = next_interval(BASE_INTERVAL, 0, false);
+    assert_eq!(d, Duration::from_secs(22 * 60 + 30)); // 15 * 1.5
+    let d = next_interval(IDLE_MAX, 0, false);
+    assert_eq!(d, IDLE_MAX);
+}
+
+#[test]
+fn next_interval_resets_on_new() {
+    assert_eq!(next_interval(IDLE_MAX, 0, true), BASE_INTERVAL);
+}
+
+#[test]
+fn feed_show_shorts_enabled_values() {
+    for on in ["on", "true", "1", "yes", "ON", " on "] {
+        assert!(
+            feed_show_shorts_enabled(Some(on.to_string())),
+            "{on} は表示"
+        );
+    }
+    for off in ["off", "false", "0", "no", "", "invalid"] {
+        assert!(
+            !feed_show_shorts_enabled(Some(off.to_string())),
+            "{off} は非表示"
+        );
+    }
+    assert!(!feed_show_shorts_enabled(None));
+}
+
+/// DB-NT-01: `feed.notify_new` の解釈（FR-58、仕様決定 CI）。
+/// on 系の値だけデスクトップ通知を許可し、未設定・その他の値は
+/// 既定の off（通知しない）。通知は新着検出（count > 0）のときだけ
+/// 出すため、off 判定の網羅が通知抑止の条件になる。
+#[test]
+fn feed_notify_new_enabled_values() {
+    for on in ["on", "true", "1", "yes", "ON", " on "] {
+        assert!(
+            feed_notify_new_enabled(Some(on.to_string())),
+            "{on} は通知する"
+        );
+    }
+    for off in ["off", "false", "0", "no", "", "invalid"] {
+        assert!(
+            !feed_notify_new_enabled(Some(off.to_string())),
+            "{off} は通知しない"
+        );
+    }
+    assert!(!feed_notify_new_enabled(None));
+}
+
+/// DB-NT-02: `feed.auto_read_played` の解釈（FR-64、仕様決定 CO）。
+/// 受理集合は `feed.notify_new` と同じ on 系のみで、未設定・
+/// その他の値は既定の off。
+#[test]
+fn feed_auto_read_played_enabled_values() {
+    for on in ["on", "true", "1", "yes", "ON", " on "] {
+        assert!(
+            feed_auto_read_played_enabled(Some(on.to_string())),
+            "{on} は自動既読あり"
+        );
+    }
+    for off in ["off", "false", "0", "no", "", "invalid"] {
+        assert!(
+            !feed_auto_read_played_enabled(Some(off.to_string())),
+            "{off} は自動既読なし"
+        );
+    }
+    assert!(!feed_auto_read_played_enabled(None));
+}
+
+/// DB-NT-03: `feed.auto_read_days` の解釈（FR-64、仕様決定 CO）。
+/// 1 以上の整数だけを経過日数として受理し、未設定・空・非数・
+/// 0 以下・小数は 0（無効）へ正規化する。
+#[test]
+fn feed_auto_read_days_values() {
+    assert_eq!(feed_auto_read_days(None), 0);
+    for invalid in ["", "0", "-3", "abc", "2.5", "1e3"] {
+        assert_eq!(
+            feed_auto_read_days(Some(invalid.to_string())),
+            0,
+            "{invalid} は無効"
+        );
+    }
+    assert_eq!(feed_auto_read_days(Some("7".to_string())), 7);
+    assert_eq!(feed_auto_read_days(Some(" 30 ".to_string())), 30);
+}
+
+#[test]
+fn next_interval_backs_off_on_failures() {
+    assert_eq!(next_interval(BASE_INTERVAL, 1, false), FAIL_BASE);
+    assert_eq!(
+        next_interval(BASE_INTERVAL, 2, false),
+        Duration::from_secs(600)
+    );
+    assert_eq!(
+        next_interval(BASE_INTERVAL, 3, false),
+        Duration::from_secs(1200)
+    );
+    assert_eq!(next_interval(BASE_INTERVAL, 10, false), FAIL_MAX);
+}

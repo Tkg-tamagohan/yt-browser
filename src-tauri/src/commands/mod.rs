@@ -37,3 +37,42 @@ fn parse_video_id(input: &str) -> Result<String, UiError> {
         UiError::invalid_input("YouTube の動画 URL または 11 文字の動画 ID を入力してください")
     })
 }
+
+#[cfg(test)]
+pub(crate) mod test_helpers {
+    use std::path::PathBuf;
+
+    pub(crate) struct TempScript(pub(crate) PathBuf);
+
+    impl Drop for TempScript {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    pub(crate) fn write_fake_ytdlp(tag: &str, windows_body: &str, unix_body: &str) -> TempScript {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let pid = std::process::id();
+        #[cfg(windows)]
+        let path = std::env::temp_dir().join(format!("ytb_fake_ytdlp_{tag}_{pid}_{nonce}.cmd"));
+        #[cfg(not(windows))]
+        let path = std::env::temp_dir().join(format!("ytb_fake_ytdlp_{tag}_{pid}_{nonce}.sh"));
+
+        #[cfg(windows)]
+        {
+            let _ = unix_body;
+            std::fs::write(&path, windows_body).unwrap();
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = windows_body;
+            std::fs::write(&path, unix_body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        TempScript(path)
+    }
+}
