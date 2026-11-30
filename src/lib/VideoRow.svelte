@@ -205,6 +205,7 @@
     display: -webkit-box;
     -webkit-box-orient: vertical;
     -webkit-line-clamp: 3;
+    line-clamp: 3;
     overflow: hidden;
     font-weight: 600;
     overflow-wrap: anywhere;
