@@ -517,7 +517,7 @@ class TestConsistencyChecks(unittest.TestCase):
             self.assertIn("app://orphan", ev_msgs)
 
     def test_sc06_window_min_width_validation(self) -> None:
-        """SC-06: check 21 の minWidth 照合。正常系と 3 種のずれを検証。"""
+        """SC-06: check 21 の minWidth 照合。正常系と 4 種のずれを検証。"""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             decisions = root / "decision-records.md"
@@ -568,6 +568,26 @@ class TestConsistencyChecks(unittest.TestCase):
             _write_text(
                 conf,
                 json.dumps({"app": {"windows": [{"width": 1024, "minWidth": 600}]}}),
+            )
+            r = cdc.check_window_min_width(decisions, conf)
+            self.assertEqual(r.worst(), cdc.ERROR)
+            self.assertIn("0 件", "\n".join(m for _, m in r.items))
+
+            # 仕様決定 EH がなく、節外の補足表だけに同じ minWidth があっても合格しない
+            _write_text(
+                decisions,
+                (
+                    "## 仕様決定\n"
+                    "\n"
+                    "| ID | 項目 | 決定内容 |\n"
+                    "|---|---|---|\n"
+                    "\n"
+                    "## 補足\n"
+                    "\n"
+                    "| 項目 | 値 |\n"
+                    "|---|---|\n"
+                    "| 本体ウィンドウの最小幅 | `minWidth: 600` |\n"
+                ),
             )
             r = cdc.check_window_min_width(decisions, conf)
             self.assertEqual(r.worst(), cdc.ERROR)

@@ -2224,15 +2224,16 @@ def check_window_min_width(
 ) -> Findings:
     f = Findings([])
 
-    # 決定記録側: minWidth への言及を含む仕様決定行から指定値を読む。
+    # 決定記録側: 「仕様決定」節の EH 行だけから指定値を読む。
     # 行内には実測幅（540px 等）も並ぶため、バッククートを外したうえで
     # `minWidth: <数値>` の形に直結する値だけを拾う
-    decisions = read_text(decisions_md).replace("`", "")
+    decisions = read_text(decisions_md)
+    spec_section = extract_section(decisions, r"^仕様決定")
     spec_values: list[int] = []
-    for line in decisions.splitlines():
-        if not line.startswith("| ") or "minWidth" not in line:
+    for row in table_rows(spec_section):
+        if len(row) < 3 or row[0] != "EH":
             continue
-        m = re.search(r"minWidth\s*:\s*(\d+)", line)
+        m = re.search(r"minWidth\s*:\s*(\d+)", row[2].replace("`", ""))
         if m:
             spec_values.append(int(m.group(1)))
     if len(spec_values) != 1:
