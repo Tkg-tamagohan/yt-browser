@@ -1,4 +1,5 @@
 import { defineConfig } from "vite";
+import { configDefaults } from "vitest/config";
 import { sveltekit } from "@sveltejs/kit/vite";
 // @ts-expect-error @types/node 未導入のため process の型が解決しない
 import process from "node:process";
@@ -28,5 +29,10 @@ export default defineConfig(() => ({
       // 3. `src-tauri` 配下の変更ではリロードしない
       ignored: ["**/src-tauri/**"],
     },
+  },
+
+  test: {
+    // リポジトリ内へ置いた git worktree のテストを二重走査しない
+    exclude: [...configDefaults.exclude, "worktrees/**"],
   },
 }));

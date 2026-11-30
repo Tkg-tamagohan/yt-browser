@@ -25,6 +25,7 @@
   --accent-bright: #d5e0ff; /* シークバーのつまみ */
   --warn: #f9ab00; /* 警告・状態表示（バッファ中・配信予定） */
   --warn-soft: #fdd663; /* 強調アイコン（ブックマーク等） */
+  --nav-active-fg: var(--warn-soft); /* ナビ選択中の文字色 */
   --warn-band: rgb(249 171 0 / 45%); /* SponsorBlock の区間帯 */
   --on-warn: #202124; /* warn 色の面の上に置く文字 */
   --danger: #ff7b72; /* 危険操作の文字 */
@@ -89,6 +90,7 @@
   --accent-bright: #185abc;
   --warn: #e37400;
   --warn-soft: #e37400;
+  --nav-active-fg: #b05d00;
   --on-warn: #202124;
   --danger: #d93025;
   --danger-border: #d93025;
@@ -135,17 +137,42 @@ body {
 }
 
 .app-nav a {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   color: var(--fg-muted);
   text-decoration: none;
 }
 
-.app-nav a.active {
+.app-nav a:hover:not(.active) {
   color: var(--fg);
+}
+
+.app-nav a.active,
+.app-nav a.active:hover {
+  color: var(--nav-active-fg);
   font-weight: 600;
 }
 
-.app-nav a:hover {
-  color: var(--fg);
+.nav-icon {
+  display: inline-flex;
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  opacity: 0.88;
+}
+
+.nav-icon svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.app-nav a:hover .nav-icon,
+.app-nav a.active .nav-icon,
+.nav-queue:hover .nav-icon,
+.nav-queue.active .nav-icon {
+  opacity: 1;
 }
 
 button {

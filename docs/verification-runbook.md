@@ -274,7 +274,7 @@ Windows は `--no-suppress-nm` 付き開発版またはビルド版、Linux は�
 
 #### `V-22`: 一覧画面の横幅と動画タイトル表示（仮採番）
 
-対象は `src/routes/library/+page.svelte`、`src/routes/feed/+page.svelte`、`src/lib/VideoRow.svelte` である（Phase 97、FR-102、仕様決定 EH）。
+対象は `src/routes/library/+page.svelte`、`src/routes/feed/+page.svelte`、`src/lib/VideoRow.svelte` である（Phase 97、FR-102、仕様決定 EI）。
 Windows dev インスタンスでライブラリ画面とフィード画面を開き、広いウィンドウと狭いウィンドウ、および表示密度 `comfortable` / `compact` を切り替えて確認する。
 長い日本語タイトルと空白を含まない長い文字列を持つ動画行をフィード、検索、ライブラリ、再生画面の関連動画パネルで表示する。
 期待結果として、ライブラリ画面は最大 1600px までウィンドウ幅へ追従し、フィードの操作ボタンがタイトルとメタ情報の下に並び、購読チャンネル名のホバーテキストがチャンネル名を先頭に表示し、一覧タイトルは関連動画パネル内でも最大 3 行で省略されること。
