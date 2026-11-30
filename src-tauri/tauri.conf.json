@@ -15,6 +15,7 @@
         "title": "yt-browser",
         "width": 1024,
         "height": 700,
+        "minWidth": 600,
         "dragDropEnabled": false
       }
     ],

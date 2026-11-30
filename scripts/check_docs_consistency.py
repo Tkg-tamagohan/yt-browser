@@ -2215,6 +2215,51 @@ def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
     return f
 
 # ---------------------------------------------------------------------------
+# チェック 21: 本体ウィンドウ最小幅（仕様決定 ↔ tauri.conf.json）
+# ---------------------------------------------------------------------------
+
+
+def check_window_min_width(
+    decisions_md: Path = DECISIONS_MD, tauri_conf: Path = TAURI_CONF
+) -> Findings:
+    f = Findings([])
+
+    # 決定記録側: 「仕様決定」節の EH 行だけから指定値を読む。
+    # 行内には実測幅（540px 等）も並ぶため、バッククートを外したうえで
+    # `minWidth: <数値>` の形に直結する値だけを拾う
+    decisions = read_text(decisions_md)
+    spec_section = extract_section(decisions, r"^仕様決定")
+    spec_values: list[int] = []
+    for row in table_rows(spec_section):
+        if len(row) < 3 or row[0] != "EH":
+            continue
+        m = re.search(r"minWidth\s*:\s*(\d+)", row[2].replace("`", ""))
+        if m:
+            spec_values.append(int(m.group(1)))
+    if len(spec_values) != 1:
+        f.error(
+            f"決定記録の minWidth 指定が {len(spec_values)} 件（1 件であること）"
+        )
+        return f
+    spec = spec_values[0]
+
+    # コード側: tauri.conf.json の本体ウィンドウ（windows 先頭）の minWidth
+    conf = json.loads(read_text(tauri_conf))
+    windows = conf.get("app", {}).get("windows", [])
+    if not windows:
+        f.error("tauri.conf.json に windows 定義が無い")
+        return f
+    actual = windows[0].get("minWidth")
+    if actual is None:
+        f.error("tauri.conf.json の本体ウィンドウに minWidth が無い")
+    elif actual != spec:
+        f.error(f"minWidth が不一致（conf: {actual} / 仕様決定: {spec}）")
+
+    if f.worst() == OK:
+        f.ok(f"本体ウィンドウ minWidth {spec} が仕様決定と一致")
+    return f
+
+# ---------------------------------------------------------------------------
 
 
 def main() -> int:
@@ -2241,6 +2286,7 @@ def main() -> int:
     checks.append(("check 18: テキスト健全性と構文", check_text_and_syntax()))
     checks.append(("check 19: Rust モジュール循環依存・層方向", check_rust_module_cycles()))
     checks.append(("check 20: 開発資産・不変条件整合", check_dev_assets_and_invariants()))
+    checks.append(("check 21: 本体ウィンドウ最小幅", check_window_min_width()))
     # チェック 3（§8 DDL ↔ 適用後スキーマ）は src-tauri の
     # ddl_matches_design_section8 テストが担う
 
