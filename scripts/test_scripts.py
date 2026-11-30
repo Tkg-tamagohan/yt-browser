@@ -516,6 +516,63 @@ class TestConsistencyChecks(unittest.TestCase):
             self.assertIn("app://ready", ev_msgs)
             self.assertIn("app://orphan", ev_msgs)
 
+    def test_sc06_window_min_width_validation(self) -> None:
+        """SC-06: check 21 の minWidth 照合。正常系と 3 種のずれを検証。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            decisions = root / "decision-records.md"
+            conf = root / "tauri.conf.json"
+            _write_text(
+                decisions,
+                (
+                    "## 仕様決定\n"
+                    "\n"
+                    "| ID | 項目 | 決定内容 |\n"
+                    "|---|---|---|\n"
+                    "| EH | 本体ウィンドウの最小幅 | `minWidth: 600` を設定する（実測 540px・590px 言及を含む） |\n"
+                ),
+            )
+            _write_text(
+                conf,
+                json.dumps({"app": {"windows": [{"width": 1024, "minWidth": 600}]}}),
+            )
+            self.assertEqual(
+                cdc.check_window_min_width(decisions, conf).worst(), cdc.OK
+            )
+
+            # conf 値ずれ・conf 欠損・決定記録側欠損の 3 種を ERROR 検出
+            _write_text(
+                conf,
+                json.dumps({"app": {"windows": [{"width": 1024, "minWidth": 550}]}}),
+            )
+            r = cdc.check_window_min_width(decisions, conf)
+            self.assertEqual(r.worst(), cdc.ERROR)
+            self.assertIn("不一致", "\n".join(m for _, m in r.items))
+
+            _write_text(
+                conf, json.dumps({"app": {"windows": [{"width": 1024}]}})
+            )
+            r = cdc.check_window_min_width(decisions, conf)
+            self.assertEqual(r.worst(), cdc.ERROR)
+            self.assertIn("minWidth が無い", "\n".join(m for _, m in r.items))
+
+            _write_text(
+                decisions,
+                (
+                    "## 仕様決定\n"
+                    "\n"
+                    "| ID | 項目 | 決定内容 |\n"
+                    "|---|---|---|\n"
+                ),
+            )
+            _write_text(
+                conf,
+                json.dumps({"app": {"windows": [{"width": 1024, "minWidth": 600}]}}),
+            )
+            r = cdc.check_window_min_width(decisions, conf)
+            self.assertEqual(r.worst(), cdc.ERROR)
+            self.assertIn("0 件", "\n".join(m for _, m in r.items))
+
     def test_sc06_ci_gate_validation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             ci = Path(td) / "ci.yml"
