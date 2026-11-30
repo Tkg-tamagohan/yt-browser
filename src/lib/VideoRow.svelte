@@ -126,9 +126,9 @@
   {/if}
   <div class="meta">
     {#if onplay}
-      <button class="title" data-act="play" onclick={onplay}>{title}</button>
+      <button class="title" data-act="play" title={title} onclick={onplay}>{title}</button>
     {:else}
-      <div class="title">{title}</div>
+      <div class="title" title={title}>{title}</div>
     {/if}
     <div class="sub">{@render sub()}</div>
     {#if actionsPlacement === "below"}
@@ -202,12 +202,16 @@
   }
 
   .title {
-    display: block;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
+    overflow: hidden;
     font-weight: 600;
     overflow-wrap: anywhere;
   }
 
   button.title {
+    display: -webkit-box;
     width: 100%;
     padding: 0;
     border: none;

@@ -194,7 +194,7 @@ Windows は `--no-suppress-nm` 付き開発版またはビルド版、Linux は�
 期待結果として、第 1 段ローカル IPC 不達後に第 2 段 `try_spawn_binary` がアプリを新規起動し、子プロセスへ引き継がれた `Stdio::null()` により Chrome 側の stdout 待機が詰まらず応答が返ること。
 アプリ立ち上がり後に渡された URL の動画が読み込まれることも確認する。
 
-### Phase 88〜96（未検証受け入れ項目）
+### Phase 88〜97（未検証受け入れ項目）
 
 #### `V-13`: チャットポップアップの自動クローズ（仮採番）
 
@@ -272,6 +272,14 @@ Windows は `--no-suppress-nm` 付き開発版またはビルド版、Linux は�
 `RD<11文字の動画ID>` または `RDAMVM<11文字の動画ID>` 形式では視聴 URL 形式の同期経路で取得でき、既存項目とローカル手動追加項目が保たれ、リモート取得結果の未登録項目だけが末尾へ追記されること。
 全件削除後の空状態からも同期が成功して最終同期日時が更新されること。
 
+#### `V-22`: 一覧画面の横幅と動画タイトル表示（仮採番）
+
+対象は `src/routes/library/+page.svelte`、`src/routes/feed/+page.svelte`、`src/lib/VideoRow.svelte` である（Phase 97、FR-102、仕様決定 EH）。
+Windows dev インスタンスでライブラリ画面とフィード画面を開き、広いウィンドウと狭いウィンドウ、および表示密度 `comfortable` / `compact` を切り替えて確認する。
+長い日本語タイトルと空白を含まない長い文字列を持つ動画行をフィード、検索、ライブラリ、再生画面の関連動画パネルで表示する。
+期待結果として、ライブラリ画面は最大 1600px までウィンドウ幅へ追従し、フィードの操作ボタンがタイトルとメタ情報の下に並び、購読チャンネル名のホバーテキストがチャンネル名を先頭に表示し、一覧タイトルは関連動画パネル内でも最大 3 行で省略されること。
+再生画面の主タイトルは 3 行制限の対象外であること。
+
 ### 過年度フェーズ再検証（Phase 75: 診断エクスポートと通知履歴）
 
 対象は `src-tauri/src/diag.rs`、`src/lib/SettingsOpsSection.svelte`、`src/lib/SettingsNoticesSection.svelte`、`docs/design.md` §4.21、`docs/implementation-history.md` Phase 75 である（FR-82、FR-83、仕様決定 DG、DH）。
@@ -283,7 +291,7 @@ Windows は `--no-suppress-nm` 付き開発版またはビルド版、Linux は�
 
 ## 検証後の記録と後片付け
 
-1. 検証結果を各項目（`V-01`〜`V-21`（仮採番）および Phase 75 再検証）ごとに `PASS` / `FAIL` / `BLOCKED`（未実施理由）と実行環境（OS やブランチコミット）付きで記録し、必要なフォローは [implementation-plan.md](implementation-plan.md)、[implementation-history.md](implementation-history.md)、または対象 PR コメントへ残す。
+1. 検証結果を各項目（`V-01`〜`V-22`（仮採番）および Phase 75 再検証）ごとに `PASS` / `FAIL` / `BLOCKED`（未実施理由）と実行環境（OS やブランチコミット）付きで記録し、必要なフォローは [implementation-plan.md](implementation-plan.md)、[implementation-history.md](implementation-history.md)、または対象 PR コメントへ残す。
 2. Windows 実機で `--no-suppress-nm` や開発用レジストリ登録を行った場合は、検証終了後に必ず本番環境の復旧確認を行う。
    確認対象は `HKCU\Software\Classes\yt-browser\shell\open\command`、`NativeMessagingHosts\io.github.tkg_tamagohan.yt_browser`、別起動した Vite サーバーやテスト用 Chromium プロセス、残存 `mpv` プロセスである。
 3. PR ベースの運用として、実機検証した環境条件、確認済み範囲、未検証として残した条件を該当 PR コメントと計画書および履歴書の受け入れ欄へ明記する。

@@ -494,7 +494,7 @@
                   <button
                     class="link ch-title"
                     class:active={filterChannel?.channelId === ch.channelId}
-                    title="{ch.channelId} — {t('feed.channels.showFeed')}"
+                    title="{ch.title} — {t('feed.channels.showFeed')}"
                     onclick={() => selectChannelFeed(ch)}
                   >
                     {ch.title}
@@ -628,7 +628,6 @@
         thumbnailUrl={it.thumbnailUrl}
         thumbSize="sm"
         dimmed={it.isRead}
-        actionsPlacement="side"
         onplay={() => playItem(it)}
         oncontextmenu={(e) =>
           openVideoContextMenu(e, videoRefOf(it), va)}
