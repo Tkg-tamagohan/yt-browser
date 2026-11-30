@@ -24,6 +24,18 @@
     dismissUpdate,
   } from "$lib/updater.svelte";
   import { initUiPrefs } from "$lib/ui-prefs";
+  import playerIcon from "$lib/icons/player.svg?raw";
+  import playerFilledIcon from "$lib/icons/player-filled.svg?raw";
+  import feedIcon from "$lib/icons/feed.svg?raw";
+  import feedFilledIcon from "$lib/icons/feed-filled.svg?raw";
+  import searchIcon from "$lib/icons/search.svg?raw";
+  import searchFilledIcon from "$lib/icons/search-filled.svg?raw";
+  import libraryIcon from "$lib/icons/library.svg?raw";
+  import libraryFilledIcon from "$lib/icons/library-filled.svg?raw";
+  import settingsIcon from "$lib/icons/settings.svg?raw";
+  import settingsFilledIcon from "$lib/icons/settings-filled.svg?raw";
+  import queueIcon from "$lib/icons/queue.svg?raw";
+  import queueFilledIcon from "$lib/icons/queue-filled.svg?raw";
 
   let { children } = $props();
 
@@ -97,17 +109,11 @@
   {@render children()}
 {:else}
 <nav class="app-nav" bind:clientHeight={navHeight}>
-  <a href="/" class:active={page.url.pathname === "/"}>{t("nav.player")}</a>
-  <a href="/feed" class:active={page.url.pathname === "/feed"}>{t("nav.feed")}</a>
-  <a href="/search" class:active={page.url.pathname === "/search"}
-    >{t("nav.search")}</a
-  >
-  <a href="/library" class:active={page.url.pathname === "/library"}
-    >{t("nav.library")}</a
-  >
-  <a href="/settings" class:active={page.url.pathname === "/settings"}
-    >{t("nav.settings")}</a
-  >
+  <a href="/" class:active={page.url.pathname === "/"}><span class="nav-icon" aria-hidden="true">{@html page.url.pathname === "/" ? playerFilledIcon : playerIcon}</span>{t("nav.player")}</a>
+  <a href="/feed" class:active={page.url.pathname === "/feed"}><span class="nav-icon" aria-hidden="true">{@html page.url.pathname === "/feed" ? feedFilledIcon : feedIcon}</span>{t("nav.feed")}</a>
+  <a href="/search" class:active={page.url.pathname === "/search"}><span class="nav-icon" aria-hidden="true">{@html page.url.pathname === "/search" ? searchFilledIcon : searchIcon}</span>{t("nav.search")}</a>
+  <a href="/library" class:active={page.url.pathname === "/library"}><span class="nav-icon" aria-hidden="true">{@html page.url.pathname === "/library" ? libraryFilledIcon : libraryIcon}</span>{t("nav.library")}</a>
+  <a href="/settings" class:active={page.url.pathname === "/settings"}><span class="nav-icon" aria-hidden="true">{@html page.url.pathname === "/settings" ? settingsFilledIcon : settingsIcon}</span>{t("nav.settings")}</a>
   <!-- キュー入口（FR-20・FR-26、仕様決定 AM・AS）。
        件数は一時キューのもの。パネル側で全キューを切り替えて見られる -->
   <button
@@ -115,7 +121,7 @@
     class:active={queuePanel.open}
     onclick={() => (queuePanel.open = !queuePanel.open)}
   >
-    {t("nav.queue")}{#if tempQueue().items.length > 0}（{tempQueue().items.length}）{/if}
+    <span class="nav-icon" aria-hidden="true">{@html queuePanel.open ? queueFilledIcon : queueIcon}</span>{t("nav.queue")}{#if tempQueue().items.length > 0}（{tempQueue().items.length}）{/if}
   </button>
 </nav>
 <!-- キューパネルは常時マウントし hidden で切り替える（PlayerCards と同じ方針） -->
@@ -198,6 +204,9 @@
 
 <style>
   .nav-queue {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
     margin-left: auto;
     padding: 0;
     border: none;
@@ -207,9 +216,14 @@
     cursor: pointer;
   }
 
-  .nav-queue:hover,
-  .nav-queue.active {
+  .nav-queue:hover:not(.active) {
     color: var(--fg);
+  }
+
+  .nav-queue.active,
+  .nav-queue.active:hover {
+    color: var(--nav-active-fg);
+    font-weight: 600;
   }
 
   .toasts {
