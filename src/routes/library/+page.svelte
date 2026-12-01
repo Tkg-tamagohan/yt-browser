@@ -150,7 +150,7 @@
 
 <style>
   .library {
-    max-width: 860px;
+    max-width: 1600px;
   }
 
   .tabs {

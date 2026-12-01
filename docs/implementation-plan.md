@@ -138,6 +138,14 @@ Phase 0〜81 の完了済み記録は [implementation-history.md](implementation
 - [x] フロントエンドの `players.svelte.ts`（`Playlist` 拡張と `PlaylistSyncOutcome`）、`library-page.svelte.ts`（`syncingId`、`syncReloadPromise` と `restoringIds` による同期再取得と削除取り消しの整合、`syncPlaylist` の世代ガードと `!plHasMore || plTailDirty` 時の安全再取得）、`LibraryPlaylists.svelte`（`FR-80` 常時マウントの詳細ヘッダと「同期」ボタンおよび最終同期日時）、日英 i18n（`i18n-ja.ts`、`i18n-en.ts`）、単体テスト（`PS-01` 〜 `PS-06`、`LN-05`）、および 7 文書（`requirements-definition.md`、`decision-records.md`、`design.md`、`implementation-plan.md`、`features.md`、`user-guide.md`、`README.md`）を更新する
 - [ ] 受け入れ：取り込み済みプレイリスト（標準プレイリストおよび `WL` や `RD` 等のフォールバック対象）をライブラリ画面から手動同期し、ローカル順序や手動追加項目および連続再生キュー位置を保ったまま新規動画のみ末尾へ追記されること、ならびに全件削除後の空状態でも同期できることを実機 UI で確認する（自動テスト、lint、ビルド、docs 整合チェック、モックサーバー検証は実装 PR で通過確認、実 API キーを用いた GUI 実機確認は未実施）
 
+### Phase 97：一覧画面の横幅と動画タイトル表示の調整
+
+- [x] `src/routes/library/+page.svelte` のライブラリ本文幅を `max-width: 1600px` へ拡張し、それ以下のウィンドウ幅へ追従させる（FR-102、仕様決定 EI）
+- [x] `src/routes/feed/+page.svelte` の動画行アクションを `VideoRow` 既定の下段配置へ統一し、購読チャンネル名ボタンのホバーテキストをチャンネル ID からチャンネル名へ変更する（FR-102、仕様決定 EI）
+- [x] `src/lib/VideoRow.svelte` の一覧タイトルを最大 3 行の line-clamp へ制限し、全文をホバーテキストで確認できるようにする。再生画面内の関連動画一覧にも適用する（FR-102、仕様決定 EI）
+- [x] 受け入れ（Windows）：Windows dev インスタンスで、ライブラリの幅追従、フィードの行アクション下段配置とチャンネル名ホバーテキスト、フィード・検索・ライブラリの長いタイトル 3 行省略、再生画面主タイトルの非適用を実機 UI で確認する
+- [ ] 受け入れ：関連動画パネルで 3 行を超えるタイトルが省略されること、および Linux WebKitGTK 環境でタイトルの 3 行省略と全文ホバーを確認する
+
 ## 残課題（既知の制限と観察メモ）
 
 ここに挙げるのは現在未解消の制限と観察メモであり、いずれも通常利用を妨げない。

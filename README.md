@@ -3,7 +3,7 @@
 mpv による軽量な再生と、ローカル完結の購読、履歴、NG 管理を一体化した YouTube 専用ブラウザ（専ブラ）。
 対応 OS は Linux と Windows で、macOS は対象外。
 
-[実装計画](docs/implementation-plan.md)および[実装履歴](docs/implementation-history.md)の全フェーズ（Phase 0〜96）が実装済み（実機検証系の受け入れは一部未検証として残る）。
+[実装計画](docs/implementation-plan.md)および[実装履歴](docs/implementation-history.md)の全フェーズ（Phase 0〜97）が実装済み（実機検証系の受け入れは一部未検証として残る）。
 残る制限と観察メモは実装計画の「残課題」節にまとめている。
 
 ## 主な機能
@@ -15,7 +15,7 @@ mpv による軽量な再生と、ローカル完結の購読、履歴、NG 管�
 - フィルタ：チャンネルブロックと、対象（`video_desc` 含む）と方式（部分一致、正規表現、ハイライト）を選べる NG フィルタ、NG ユーザーの専用管理
 - ライブチャット：リアルタイム表示、終了済み配信のリプレイ同期、別ウィンドウへのポップアップ（位置とサイズ保存、表示カスタマイズ）
 - ライブラリ：視聴履歴（レジューム、検索とページング）、お気に入り、あとで見る、プレイリスト（取り込みと差分同期と並べ替え、任意 API キー設定時は公式 API 優先）、ライブラリ横断検索、視聴統計
-- 調整：画質、PiP の位置とサイズ、一括整列、起動ディスプレイ、初期速度と音量、HDR と mpv 引数、HW デコード、音声出力先、テーマ、表示密度、日英 UI 切替
+- 調整：画質、PiP の位置とサイズ、一括整列、起動ディスプレイ、初期速度と音量、HDR と mpv 引数、HW デコード、音声出力先、テーマ、表示密度、一覧幅、日英 UI 切替
 - 外部連携：ブラウザ拡張（Chrome や Edge などの Chromium 系）からの起動、再生位置引き継ぎ、キューやプレイリストへの追加、`yt-browser://` スキーム、Native Messaging
 - 更新と保守：AppImage と NSIS 版の GitHub Releases 自動更新、設定や購読のエクスポートとインポート、DB メンテナンス、診断情報 zip エクスポート、通知履歴
 
@@ -67,7 +67,7 @@ pnpm test         # Vitest 単体テスト
 | [docs/design.md](docs/design.md) | 概要設計と詳細設計（アーキテクチャ、IPC、DB、チャット、NG、エラー方針） |
 | [docs/implementation-plan.md](docs/implementation-plan.md) | 現行フェーズ別の実装計画と引き継ぎ手順 |
 | [docs/implementation-history.md](docs/implementation-history.md) | Phase 0〜81 の完了済み実装履歴 |
-| [docs/verification-runbook.md](docs/verification-runbook.md) | Phase 82〜85、Phase 88〜96（`V-01`〜`V-21`）、および Phase 75 再検証の実機と手動の検証手順および Devin 引き継ぎ手順 |
+| [docs/verification-runbook.md](docs/verification-runbook.md) | Phase 82〜85、Phase 88〜97（`V-01`〜`V-22`）、および Phase 75 再検証の実機と手動の検証手順および Devin 引き継ぎ手順 |
 | [docs/updater-runbook.md](docs/updater-runbook.md) | 自動更新の運用手順 |
 
 ## ライセンス
