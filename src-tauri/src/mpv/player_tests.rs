@@ -985,6 +985,7 @@ fn respawn_restore_properties_includes_fullscreen_only_when_active() {
     let mut st = super::FullscreenPipState {
         active: true,
         reapply_pending: true,
+        explicit_exit_gen: 0,
     };
     let was_fs = st.take_for_respawn();
     assert!(was_fs);
@@ -995,4 +996,39 @@ fn respawn_restore_properties_includes_fullscreen_only_when_active() {
 
     let props_normal = super::respawn_restore_properties(&snap, false);
     assert!(props_normal.iter().all(|(name, _)| *name != "fullscreen"));
+}
+
+/// FR-103（仕様決定 EJ）: `load_video_inner` がフルスクリーン状態のスナップショットを取得した後に
+/// `set_pip(true)` による明示的なフルスクリーン解除が割り込んだ場合、明示解除世代の不一致により
+/// `load_video_inner` 側のフルスクリーン再保証を抑止し、PiP 化をフルスクリーンへ引き戻さない。
+/// 一方で、環境差等で mpv 側から `fullscreen=false` 通知だけが来た場合（明示解除なし）は
+/// 再保証を許可する。
+#[test]
+fn fullscreen_reassert_suppressed_when_set_pip_exits_fullscreen() {
+    let mut st = super::FullscreenPipState {
+        active: true,
+        reapply_pending: true,
+        explicit_exit_gen: 0,
+    };
+
+    // 1. 割り込みなし、または mpv 側の自動解除通知だけなら再保証を許可する
+    let (was_fs, exit_gen) = st.snapshot_for_load();
+    assert!(was_fs);
+    assert!(st.should_reassert_fullscreen(was_fs, exit_gen));
+    let _ = st.on_fullscreen_change(false, true, true);
+    assert!(st.should_reassert_fullscreen(was_fs, exit_gen));
+
+    // 2. スナップショット取得後に set_pip(true) の明示解除が割り込んだら再保証を抑止する
+    st.active = true;
+    st.reapply_pending = true;
+    let (was_fs2, exit_gen2) = st.snapshot_for_load();
+    st.mark_explicit_exit();
+    assert!(!st.active);
+    assert!(!st.reapply_pending);
+    assert!(!st.should_reassert_fullscreen(was_fs2, exit_gen2));
+
+    // 3. もともとフルスクリーンでなかった場合は再保証しない
+    let (was_fs3, exit_gen3) = st.snapshot_for_load();
+    assert!(!was_fs3);
+    assert!(!st.should_reassert_fullscreen(was_fs3, exit_gen3));
 }

@@ -37,10 +37,10 @@ use tokio::task::JoinHandle;
 /// quit 送信後、mpv の自発終了を待つ猶予。
 const QUIT_GRACE: Duration = Duration::from_millis(800);
 
-/// 最大化解除→geometry 送信の間に挟む猶予。X の最大化遷移中に届く
+/// 最大化・フルスクリーン解除→geometry 送信の間に挟む猶予。WM の非同期遷移中に届く
 /// リサイズ要求は WM/mpv 側でドロップされるため、遷移完了を待つ
 /// （実機検証で ~600ms が動作確認された値）。
-const PWM_TRANSITION_WAIT: Duration = Duration::from_millis(600);
+pub(super) const PWM_TRANSITION_WAIT: Duration = Duration::from_millis(600);
 
 /// `observe_property` で監視する mpv プロパティ（設計書 §4.1）。
 const OBSERVED_PROPERTIES: &[(u64, &str)] = &[
@@ -276,15 +276,39 @@ pub(crate) struct MpvPlayer {
 /// フルスクリーン状態と PiP アスペクト追従再適用の保留管理（FR-103、仕様決定 EJ）。
 /// `fullscreen == true` の間は `set_property geometry` によるアスペクト再適用を抑止し、
 /// フルスクリーン解除時（`true -> false`）に `pip && pip_fit` なら遅延再適用を発火させる。
+/// また、`set_pip(true)` による明示的なフルスクリーン解除の世代（`explicit_exit_gen`）を
+/// 追跡し、非直列化で並行する `load_video_inner` のフルスクリーン再保証が
+/// PiP 化をフルスクリーンへ引き戻す競合を防ぐ。
 #[derive(Default)]
 pub(super) struct FullscreenPipState {
     /// mpv の `fullscreen` プロパティ現在値（`OBSERVED_PROPERTIES` で追従）。
     pub(super) active: bool,
     /// フルスクリーン中に PiP アスペクト追従の再適用が抑止されたか。
     pub(super) reapply_pending: bool,
+    /// `set_pip(true)` による明示的なフルスクリーン解除の世代番号。
+    pub(super) explicit_exit_gen: u64,
 }
 
 impl FullscreenPipState {
+    /// `load_video_inner` 開始時の `(fullscreen 現在値, 明示解除世代)` を取得する。
+    pub(super) fn snapshot_for_load(&self) -> (bool, u64) {
+        (self.active, self.explicit_exit_gen)
+    }
+
+    /// `set_pip(true)` で `set_property fullscreen false` を送信した直後に呼び、
+    /// `active` を同期的に落としつつ明示解除世代を進める。
+    pub(super) fn mark_explicit_exit(&mut self) {
+        self.active = false;
+        self.reapply_pending = false;
+        self.explicit_exit_gen = self.explicit_exit_gen.wrapping_add(1);
+    }
+
+    /// `load_video_inner` の `loadfile` 後にフルスクリーンを再保証してよいか判定する。
+    /// ロード開始前にフルスクリーンであり、かつその間に `set_pip(true)` の明示解除が
+    /// 割り込んでいない（世代一致）場合のみ `true` を返す。
+    pub(super) fn should_reassert_fullscreen(&self, was_fullscreen: bool, exit_gen: u64) -> bool {
+        was_fullscreen && self.explicit_exit_gen == exit_gen
+    }
     /// `fullscreen` プロパティ変化を反映し、フルスクリーン解除時の遅延再適用が
     /// 必要かどうかを返す。
     pub(super) fn on_fullscreen_change(
@@ -1022,7 +1046,7 @@ impl MpvPlayer {
                 prepare_terminal_for_continue(&self.terminal, reason, kept_open)
             }
         };
-        let was_fullscreen = lock(&self.fs_pip).active;
+        let (was_fullscreen, fs_exit_gen) = lock(&self.fs_pip).snapshot_for_load();
         self.arm_load(&url, options.clone());
         if let Err(e) = loadfile_replace(&*self.ipc.read().await, &url, options).await {
             self.terminal.cancel_prepared_replace(armed_replace);
@@ -1039,8 +1063,9 @@ impl MpvPlayer {
             .await?;
         // 連続再生・動画切替前のフルスクリーン状態を再保証する（FR-103、仕様決定 EJ）。
         // Windows 実機では --auto-window-resize=no + --force-window=yes で維持されるが、
-        // 環境差による解除を防ぐため冪等に再適用する（失敗は連続再生自体を止めない）
-        if was_fullscreen {
+        // 環境差による解除を防ぐため冪等に再適用する（失敗は連続再生自体を止めない）。
+        // 待機中に set_pip(true) が明示的にフルスクリーンを解除していた場合は世代不一致で抑止する
+        if lock(&self.fs_pip).should_reassert_fullscreen(was_fullscreen, fs_exit_gen) {
             if let Err(e) = self
                 .ipc
                 .read()
@@ -1470,6 +1495,9 @@ impl MpvPlayer {
                         json!(false),
                     ])
                     .await?;
+                // 並行する load_video_inner のフルスクリーン再保証が待機中に
+                // フルスクリーンへ引き戻さないよう、同期的に状態と明示解除世代を更新する
+                lock(&self.fs_pip).mark_explicit_exit();
             }
             if maximized || fullscreen {
                 // 最大化・フルスクリーン解除は非同期の WM 遷移で、遷移中に届く
