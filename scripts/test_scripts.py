@@ -7,7 +7,7 @@
   SC-03: bump_version の整合検査・タグ照合・ロールバック
   SC-04: make_latest_json の正常生成と異常系
   SC-05: verify_release の配布成果物・拡張 zip 検証
-  SC-06: check_docs_consistency のパーサ・新規静的検査（1, 2, 7, 13, 17, 18, 19, 20）
+  SC-06: check_consistency のパーサ・新規静的検査（1, 2, 5, 7, 13, 18, 19, 20）
   SC-07: cdp_client のターゲット選択とローカルモック WebSocket 通信
   SC-08: e2e_dev の override 設定生成と --dry-run
   SC-09: e2e_smoke のページ定義整合確認
@@ -40,7 +40,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import bump_version  # noqa: E402
 import cdp_client  # noqa: E402
-import check_docs_consistency as cdc  # noqa: E402
+import check_consistency as cdc  # noqa: E402
 import ci_changes  # noqa: E402
 import e2e_dev  # noqa: E402
 import e2e_smoke  # noqa: E402
@@ -174,7 +174,7 @@ class TestCiChanges(unittest.TestCase):
         self.assertEqual(
             ci_changes.classify_paths(
                 [
-                    "docs/requirements-definition.md",
+                    "docs/user-guide.md",
                     "./README.md",
                     "AGENTS.md",
                     "LICENSE",
@@ -184,11 +184,6 @@ class TestCiChanges(unittest.TestCase):
                 ]
             ),
             {"run_frontend": False, "run_rust": False, "run_windows": False},
-        )
-        # docs/design.md を含む場合は rust のみ True（DDL 照合テスト担保）
-        self.assertEqual(
-            ci_changes.classify_paths(["docs/design.md", "README.md"]),
-            {"run_frontend": False, "run_rust": True, "run_windows": False},
         )
         # コード・ワークフロー・スクリプトの変更はすべて True
         for path in [
@@ -262,23 +257,6 @@ class TestCiChanges(unittest.TestCase):
             self.assertEqual(
                 ci_changes.classify_paths(pr_files),
                 {"run_frontend": False, "run_rust": False, "run_windows": False},
-            )
-
-            # design.md 変更時は rust=True となる
-            _git_run(repo, "checkout", "feat-docs")
-            _write_text(repo / "docs/design.md", "# design\n")
-            _git_run(repo, "add", ".")
-            _git_run(repo, "commit", "-m", "touch design")
-            design_head = _git_run(repo, "rev-parse", "HEAD")
-            design_files = ci_changes.detect_changed_files(
-                event="pull_request",
-                base=main_head,
-                head=design_head,
-                repo_root=repo,
-            )
-            self.assertEqual(
-                ci_changes.classify_paths(design_files),
-                {"run_frontend": False, "run_rust": True, "run_windows": False},
             )
 
             # コードファイルを内容そのまま docs/ へ移動しても、--no-renames により
@@ -438,7 +416,7 @@ class TestBumpAndReleaseScripts(unittest.TestCase):
 
 
 class TestConsistencyChecks(unittest.TestCase):
-    """SC-06: check_docs_consistency のパーサ・新規検査の単体テスト。"""
+    """SC-06: check_consistency のパーサ・新規検査の単体テスト。"""
 
     def test_sc06_find_call_open_paren_generics(self) -> None:
         ts_multiline = (
@@ -481,16 +459,6 @@ class TestConsistencyChecks(unittest.TestCase):
     def test_sc06_commands_and_events_mismatch(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            design = root / "design.md"
-            _write_text(
-                design,
-                (
-                    "## §3.1 コマンド（フロント → Rust）\n"
-                    "| コマンド | 説明 |\n|---|---|\n| `alpha` | a |\n\n"
-                    "## §3.2 イベント（Rust → フロント）\n"
-                    "| イベント名 | 説明 |\n|---|---|\n| `app://ready` | ok |\n"
-                ),
-            )
             lib_rs = root / "lib.rs"
             _write_text(
                 lib_rs,
@@ -504,94 +472,17 @@ class TestConsistencyChecks(unittest.TestCase):
             src_rs = root / "src-tauri"
             _write_text(src_rs / "main.rs", 'app.emit("app://ready", ());\n')
 
-            cmd_res = cdc.check_commands(design_md=design, lib_rs=lib_rs, src_frontend=src_fe)
+            cmd_res = cdc.check_commands(lib_rs=lib_rs, src_frontend=src_fe)
             self.assertEqual(cmd_res.worst(), cdc.ERROR)
             cmd_msgs = "\n".join(msg for _, msg in cmd_res.items)
             self.assertIn("ghost_cmd", cmd_msgs)
             self.assertIn("only_rust", cmd_msgs)
 
-            ev_res = cdc.check_events(design_md=design, src_tauri=src_rs, src_frontend=src_fe)
+            ev_res = cdc.check_events(src_tauri=src_rs, src_frontend=src_fe)
             self.assertEqual(ev_res.worst(), cdc.ERROR)
             ev_msgs = "\n".join(msg for _, msg in ev_res.items)
             self.assertIn("app://ready", ev_msgs)
             self.assertIn("app://orphan", ev_msgs)
-
-    def test_sc06_window_min_width_validation(self) -> None:
-        """SC-06: check 21 の minWidth 照合。正常系と 4 種のずれを検証。"""
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            decisions = root / "decision-records.md"
-            conf = root / "tauri.conf.json"
-            _write_text(
-                decisions,
-                (
-                    "## 仕様決定\n"
-                    "\n"
-                    "| ID | 項目 | 決定内容 |\n"
-                    "|---|---|---|\n"
-                    "| EH | 本体ウィンドウの最小幅 | `minWidth: 600` を設定する（実測 540px・590px 言及を含む） |\n"
-                ),
-            )
-            _write_text(
-                conf,
-                json.dumps({"app": {"windows": [{"width": 1024, "minWidth": 600}]}}),
-            )
-            self.assertEqual(
-                cdc.check_window_min_width(decisions, conf).worst(), cdc.OK
-            )
-
-            # conf 値ずれ・conf 欠損・決定記録側欠損の 3 種を ERROR 検出
-            _write_text(
-                conf,
-                json.dumps({"app": {"windows": [{"width": 1024, "minWidth": 550}]}}),
-            )
-            r = cdc.check_window_min_width(decisions, conf)
-            self.assertEqual(r.worst(), cdc.ERROR)
-            self.assertIn("不一致", "\n".join(m for _, m in r.items))
-
-            _write_text(
-                conf, json.dumps({"app": {"windows": [{"width": 1024}]}})
-            )
-            r = cdc.check_window_min_width(decisions, conf)
-            self.assertEqual(r.worst(), cdc.ERROR)
-            self.assertIn("minWidth が無い", "\n".join(m for _, m in r.items))
-
-            _write_text(
-                decisions,
-                (
-                    "## 仕様決定\n"
-                    "\n"
-                    "| ID | 項目 | 決定内容 |\n"
-                    "|---|---|---|\n"
-                ),
-            )
-            _write_text(
-                conf,
-                json.dumps({"app": {"windows": [{"width": 1024, "minWidth": 600}]}}),
-            )
-            r = cdc.check_window_min_width(decisions, conf)
-            self.assertEqual(r.worst(), cdc.ERROR)
-            self.assertIn("0 件", "\n".join(m for _, m in r.items))
-
-            # 仕様決定 EH がなく、節外の補足表だけに同じ minWidth があっても合格しない
-            _write_text(
-                decisions,
-                (
-                    "## 仕様決定\n"
-                    "\n"
-                    "| ID | 項目 | 決定内容 |\n"
-                    "|---|---|---|\n"
-                    "\n"
-                    "## 補足\n"
-                    "\n"
-                    "| 項目 | 値 |\n"
-                    "|---|---|\n"
-                    "| 本体ウィンドウの最小幅 | `minWidth: 600` |\n"
-                ),
-            )
-            r = cdc.check_window_min_width(decisions, conf)
-            self.assertEqual(r.worst(), cdc.ERROR)
-            self.assertIn("0 件", "\n".join(m for _, m in r.items))
 
     def test_sc06_ci_gate_validation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -684,106 +575,6 @@ jobs:
             self.assertIn("broken.xml", joined)
             self.assertNotIn("tsconfig.json", joined)
 
-    def test_sc06_implementation_phases_and_readme_sync(self) -> None:
-        # 現行リポジトリの実装計画・実装履歴・README が整合すること
-        self.assertEqual(cdc.check_implementation_phases().worst(), cdc.OK)
-
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            hist = root / "implementation-history.md"
-            plan = root / "implementation-plan.md"
-            readme = root / "README.md"
-
-            valid_hist = "### Phase 0：初期\n### Phase 1：基盤\n"
-            valid_plan = (
-                "Phase 0〜1 の完了済み記録は [implementation-history.md](implementation-history.md) に分離した。\n"
-                "### Phase 2：拡張\n"
-            )
-            valid_readme = (
-                "全フェーズ（Phase 0〜2）が実装済み。\n"
-                "| [docs/implementation-history.md](docs/implementation-history.md) | Phase 0〜1 の完了済み実装履歴 |\n"
-            )
-
-            _write_text(hist, valid_hist)
-            _write_text(plan, valid_plan)
-            _write_text(readme, valid_readme)
-            self.assertEqual(
-                cdc.check_implementation_phases(plan, hist, readme).worst(),
-                cdc.OK,
-            )
-
-            # README.md の全フェーズ末尾番号・実装履歴末尾番号、および implementation-plan.md の記録番号ズレ
-            mismatch_cases = [
-                (
-                    "readme_total_mismatch",
-                    valid_hist,
-                    valid_plan,
-                    valid_readme.replace("Phase 0〜2", "Phase 0〜1"),
-                    ["README.md の全フェーズ表記"],
-                ),
-                (
-                    "readme_history_mismatch",
-                    valid_hist,
-                    valid_plan,
-                    valid_readme.replace("Phase 0〜1 の完了済み実装履歴", "Phase 0〜0 の完了済み実装履歴"),
-                    ["README.md の実装履歴表記"],
-                ),
-                (
-                    "plan_history_mismatch",
-                    valid_hist,
-                    valid_plan.replace("Phase 0〜1 の完了済み記録", "Phase 0〜0 の完了済み記録"),
-                    valid_readme,
-                    ["implementation-plan.md の完了済み記録表記"],
-                ),
-                (
-                    "missing_markers",
-                    valid_hist,
-                    "### Phase 2：拡張\n",
-                    "見出し以外の記述のみ\n",
-                    [
-                        "`全フェーズ（Phase 0〜N）` の表記が無い",
-                        "`Phase 0〜N の完了済み実装履歴` の表記が無い",
-                        "`Phase 0〜N の完了済み記録` の表記が無い",
-                    ],
-                ),
-                (
-                    "missing_and_duplicate_headings",
-                    "### Phase 0：初期\n### Phase 0：重複\n",
-                    "Phase 0〜0 の完了済み記録\n### Phase 2：飛び番\n",
-                    "全フェーズ（Phase 0〜2）\nPhase 0〜0 の完了済み実装履歴\n",
-                    ["Phase 0 の見出しが重複している", "Phase 見出しに連番の抜けがある"],
-                ),
-                (
-                    "boundary_inverted_and_unsorted",
-                    "### Phase 2：逆転\n### Phase 0：初期\n",
-                    "Phase 0〜2 の完了済み記録\n### Phase 1：計画\n",
-                    "全フェーズ（Phase 0〜2）\nPhase 0〜2 の完了済み実装履歴\n",
-                    ["昇順になっていない", "境界が逆転している"],
-                ),
-            ]
-            for name, h_txt, p_txt, r_txt, expected_substrs in mismatch_cases:
-                with self.subTest(case=name):
-                    _write_text(hist, h_txt)
-                    _write_text(plan, p_txt)
-                    _write_text(readme, r_txt)
-                    res = cdc.check_implementation_phases(plan, hist, readme)
-                    self.assertEqual(res.worst(), cdc.ERROR)
-                    msgs = "\n".join(msg for _, msg in res.items)
-                    for expected_substr in expected_substrs:
-                        self.assertIn(expected_substr, msgs)
-
-            # ファイル不在・見出し不在でも ERROR で安全に終了すること
-            _write_text(hist, "見出し無し\n")
-            _write_text(plan, valid_plan)
-            _write_text(readme, valid_readme)
-            no_heading_res = cdc.check_implementation_phases(plan, hist, readme)
-            self.assertEqual(no_heading_res.worst(), cdc.ERROR)
-
-            readme.unlink()
-            missing_res = cdc.check_implementation_phases(plan, hist, readme)
-            self.assertEqual(missing_res.worst(), cdc.ERROR)
-            self.assertIn("が見つからない", "\n".join(msg for _, msg in missing_res.items))
-
     def _assert_rust_cycles_ok(self, files: dict[str, str]) -> None:
         with tempfile.TemporaryDirectory() as td:
             src = Path(td)
@@ -812,7 +603,7 @@ jobs:
                 self.assertIn(sub, msgs)
 
     def test_sc06_rust_cycle_check_reexport(self) -> None:
-        # check_docs_consistency が rust_cycle_check の公開/テスト対象シンボルを再公開すること
+        # check_consistency が rust_cycle_check の公開/テスト対象シンボルを再公開すること
         self.assertIs(cdc._eval_cfg_non_test, rust_cycle_check._eval_cfg_non_test)
         self.assertIs(cdc._strip_cfg_test_items, rust_cycle_check._strip_cfg_test_items)
         self.assertIsInstance(cdc.check_rust_module_cycles(), cdc.Findings)
@@ -2159,98 +1950,39 @@ jobs:
                     "commands -> lib -> commands",
                 )
 
-    def test_sc06_test_ids_non_test_prefixes(self) -> None:
-        for prefix in ("ISO", "RFC", "HTTP"):
-            self.assertIn(prefix, cdc.NON_TEST_ID_PREFIXES)
-
+    def test_sc06_test_ids_duplicates_and_placement(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            docs = root / "docs"
             src_rs = root / "src-tauri" / "src"
             src_tests = root / "src-tauri" / "tests"
             _write_text(
                 src_rs / "lib.rs",
-                "/// DB-OK-01\n#[test]\nfn db_ok_01() {}\n",
+                """/// DB-OK-01
+#[test]
+fn db_ok_01() {}
+""",
             )
-            _write_text(
-                docs / "spec.md",
-                "日時形式は ISO-8601 および RFC-3339 とし、HTTP-403 を扱う。\n"
-                "関連テスト: DB-OK-01, LP-01\n",
-            )
-            ok_res = cdc.check_test_ids(
-                {"LP-01"},
-                docs_dir=docs,
-                src_tauri=src_rs,
-                src_tauri_tests=src_tests,
-            )
+            ok_res = cdc.check_test_ids(src_tauri=src_rs, src_tauri_tests=src_tests)
             self.assertEqual(ok_res.worst(), cdc.OK, ok_res.items)
 
             _write_text(
-                docs / "spec.md",
-                "ISO-8601 / RFC-3339 / HTTP-403 / DB-OK-01 / DB-NO-99\n",
+                src_rs / "dup.rs",
+                """/// DB-OK-01
+#[test]
+fn db_ok_01_dup() {}
+""",
             )
-            err_res = cdc.check_test_ids(
-                {"LP-01"},
-                docs_dir=docs,
-                src_tauri=src_rs,
-                src_tauri_tests=src_tests,
+            _write_text(
+                src_tests / "misplaced.rs",
+                """/// DB-BAD-01
+fn db_bad_01_without_attr() {}
+""",
             )
+            err_res = cdc.check_test_ids(src_tauri=src_rs, src_tauri_tests=src_tests)
             self.assertEqual(err_res.worst(), cdc.ERROR)
-            err_msgs = "\n".join(msg for _, msg in err_res.items)
-            self.assertIn("DB-NO-99", err_msgs)
-
-    def test_sc06_decision_tables_escaped_pipe(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            decisions = Path(td) / "decision-records.md"
-            _write_text(
-                decisions,
-                "## 仕様決定\n"
-                "| ID | 決定事項 | 理由 |\n"
-                "| --- | --- | --- |\n"
-                "| 仕様決定 1 | `a \\| b` を許容 | `x \\| y` と `p \\| q` の複数エスケープ |\n\n"
-                "## 技術方針\n"
-                "| ID | 方針 | 備考 |\n"
-                "| --- | --- | --- |\n"
-                "| 技術方針 1 | `cmd \\| arg` | `foo \\| bar \\| baz` |\n",
-            )
-            ok_res = cdc.check_decision_tables(decisions)
-            self.assertEqual(ok_res.worst(), cdc.OK, ok_res.items)
-
-            negative_cases = [
-                (
-                    "four_cols",
-                    "## 仕様決定\n| ID | 決定 | 理由 |\n| --- | --- | --- |\n| A | B | C | D |\n\n"
-                    "## 技術方針\n| ID | 方針 | 備考 |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n",
-                    "表の列数が 3 ではない（4 列）",
-                ),
-                (
-                    "four_cols_with_escaped_pipe",
-                    "## 仕様決定\n| ID | 決定 | 理由 |\n| --- | --- | --- |\n| A | B \\| C | D | E |\n\n"
-                    "## 技術方針\n| ID | 方針 | 備考 |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n",
-                    "表の列数が 3 ではない（4 列）",
-                ),
-                (
-                    "two_cols",
-                    "## 仕様決定\n| ID | 決定 | 理由 |\n| --- | --- | --- |\n| A | B |\n\n"
-                    "## 技術方針\n| ID | 方針 | 備考 |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n",
-                    "表の列数が 3 ではない（2 列）",
-                ),
-                (
-                    "blank_line_split",
-                    "## 仕様決定\n| ID | 決定 | 理由 |\n| --- | --- | --- |\n\n| A | B | C |\n\n"
-                    "## 技術方針\n| ID | 方針 | 備考 |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n",
-                    "表の途中に空行があり表が分断されている",
-                ),
-            ]
-            for name, content, expected_msg in negative_cases:
-                with self.subTest(case=name):
-                    _write_text(decisions, content)
-                    err_res = cdc.check_decision_tables(decisions)
-                    self.assertEqual(err_res.worst(), cdc.ERROR)
-                    self.assertIn(
-                        expected_msg,
-                        "\n".join(msg for _, msg in err_res.items),
-                    )
+            err_msgs = chr(10).join(msg for _, msg in err_res.items)
+            self.assertIn("DB-OK-01` が重複", err_msgs)
+            self.assertIn("DB-BAD-01` の直後", err_msgs)
 
     def test_sc06_dev_assets_and_invariants(self) -> None:
         # 現行リポジトリは check 20 を通過すること
@@ -3040,7 +2772,7 @@ class TestInvariantsAndWorkflowContracts(unittest.TestCase):
                     self.assertIn("linux_entry = {", wf_text)
                     self.assertIn('"os": "ubuntu-24.04"', wf_text)
 
-        # 2. scripts/ci_changes.py の NON_CODE_FILES / NON_CODE_PREFIXES / DESIGN_MD_PATH が実在すること
+        # 2. scripts/ci_changes.py の NON_CODE_FILES / NON_CODE_PREFIXES が実在すること
         for rel in ci_changes.NON_CODE_FILES:
             with self.subTest(non_code_file=rel):
                 self.assertTrue((REPO_ROOT / rel).is_file(), f"NON_CODE_FILES に存在しないパス: {rel}")
@@ -3052,7 +2784,6 @@ class TestInvariantsAndWorkflowContracts(unittest.TestCase):
                     any(p.is_file() for p in d.rglob("*")),
                     f"NON_CODE_PREFIXES 配下にファイルが存在しない: {prefix}",
                 )
-        self.assertTrue((REPO_ROOT / ci_changes.DESIGN_MD_PATH).is_file())
 
         # 3. .agents/invariants.json の各エントリの path_globs が少なくとも 1 件の実ファイルに一致すること
         inv_path = REPO_ROOT / ".agents" / "invariants.json"

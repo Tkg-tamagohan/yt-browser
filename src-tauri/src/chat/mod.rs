@@ -24,7 +24,7 @@ pub(crate) const SETTING_CHAT_POPUP_GEOMETRY: &str = "chat.popup_geometry";
 /// （FR-68、仕様決定 CS）。値は "on" / "off"。
 /// 未設定・その他の値は "off"（非表示）として扱う。
 /// フロントが settings_get で読む表示側だけの設定でバックエンドでは
-/// 参照しないが、設定キー表との両方向照合（check_docs_consistency）の
+/// 参照しないが、i18n のドットキー参照との区別の
 /// ため定数として保持する。
 #[allow(dead_code)]
 pub(crate) const SETTING_CHAT_POPUP_SHOW_AUTHOR: &str = "chat.popup_show_author";

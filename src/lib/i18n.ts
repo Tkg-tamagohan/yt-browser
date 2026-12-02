@@ -62,7 +62,7 @@ export function fallbackKeys(locale: Locale): MessageKey[] {
 
 // トーンマッピング選択肢 ID → mpv の --tone-mapping 値。
 // ドット入り値（bt.2390 / bt.2446a）を持つエントリだけを置く。
-// check_docs_consistency の i18n 参照検査はこのファイルを対象外とするため、
+// check_consistency の i18n 参照検査はこのファイルを対象外とするため、
 // ドット入りリテラルはここに置き、選択肢側はドット無し ID を使う
 // （src/lib/settings-consts.ts の TONE_MAPPINGS を参照）
 export const TONE_MAPPING_MPV: Record<string, string> = {
