@@ -21,6 +21,26 @@ pub(crate) fn event_pump_boxed(
     Box::pin(event_pump(player, rx))
 }
 
+/// PiP 窓のアスペクト追従再適用を非同期タスクへ逃がす。
+/// 連打時は `pip_reapply_seq` で最新世代だけを実行する。
+fn schedule_pip_reapply(player: &Arc<MpvPlayer>) {
+    let seq = player.pip_reapply_seq.fetch_add(1, Ordering::Relaxed) + 1;
+    let p = Arc::clone(player);
+    tokio::spawn(async move {
+        // 後続の video-params やフルスクリーン解除が既に来ていれば最新側のタスクに譲る
+        if p.pip_reapply_seq.load(Ordering::Relaxed) != seq {
+            return;
+        }
+        if let Err(e) = p.reapply_pip_geometry().await {
+            tracing::warn!(
+                instance_id = p.instance_id(),
+                error = %e,
+                "PiP 窓のアスペクト追従に失敗"
+            );
+        }
+    });
+}
+
 /// IPC イベントを状態スナップショットと終了通知へ変換するループ。
 pub(super) async fn event_pump(player: Arc<MpvPlayer>, mut rx: mpsc::Receiver<IpcEvent>) {
     while let Some(ev) = rx.recv().await {
@@ -34,32 +54,30 @@ pub(super) async fn event_pump(player: Arc<MpvPlayer>, mut rx: mpsc::Receiver<Ip
                 {
                     let _ = player.ended_tx.send(EndedSignal::eof_kept_open());
                 }
-                // PiP のアスペクト追従（FR-19、仕様決定 AL）。
+                // フルスクリーン状態の追従（FR-103、仕様決定 EJ）。
+                // フルスクリーン中にアスペクト比変化で抑止された PiP 再適用があれば、
+                // フルスクリーン解除時（true -> false）に遅延再適用する
+                if name == "fullscreen" {
+                    let is_fs = data.as_bool().unwrap_or(false);
+                    let is_pip = lock(&player.state).pip;
+                    let pip_fit = *lock(&player.pip_fit);
+                    if lock(&player.fs_pip).on_fullscreen_change(is_fs, is_pip, pip_fit) {
+                        schedule_pip_reapply(&player);
+                    }
+                }
+                // PiP のアスペクト追従（FR-19、仕様決定 AL・EJ）。
                 // 比率が変わったときだけ窓を再フィットする（同一値の再通知や
-                // アンロード時の null では動かさず、手動リサイズを維持する）
+                // アンロード時の null では動かさず、手動リサイズを維持する）。
+                // フルスクリーン中は送信を抑止して解除時に遅延再適用する
                 if name == "video-params" {
                     let aspect = video_aspect_of(&data);
                     let prev = std::mem::replace(&mut *lock(&player.video_aspect), aspect);
-                    if aspect.is_some()
-                        && prev != aspect
-                        && lock(&player.state).pip
-                        && *lock(&player.pip_fit)
-                    {
-                        let seq = player.pip_reapply_seq.fetch_add(1, Ordering::Relaxed) + 1;
-                        let p = Arc::clone(&player);
-                        tokio::spawn(async move {
-                            // 後続の video-params が既に来ていれば最新側のタスクに譲る
-                            if p.pip_reapply_seq.load(Ordering::Relaxed) != seq {
-                                return;
-                            }
-                            if let Err(e) = p.reapply_pip_geometry().await {
-                                tracing::warn!(
-                                    instance_id = p.instance_id(),
-                                    error = %e,
-                                    "PiP 窓のアスペクト追従に失敗"
-                                );
-                            }
-                        });
+                    if aspect.is_some() && prev != aspect {
+                        let is_pip = lock(&player.state).pip;
+                        let pip_fit = *lock(&player.pip_fit);
+                        if lock(&player.fs_pip).on_aspect_change_needs_reapply(is_pip, pip_fit) {
+                            schedule_pip_reapply(&player);
+                        }
                     }
                 }
                 let pos = if name == "time-pos" {

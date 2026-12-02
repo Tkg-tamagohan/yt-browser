@@ -146,6 +146,14 @@ Phase 0〜81 の完了済み記録は [implementation-history.md](implementation
 - [x] 受け入れ（Windows）：Windows dev インスタンスで、ライブラリの幅追従、フィードの行アクション下段配置とチャンネル名ホバーテキスト、フィード・検索・ライブラリの長いタイトル 3 行省略、再生画面主タイトルの非適用を実機 UI で確認する
 - [ ] 受け入れ：関連動画パネルで 3 行を超えるタイトルが省略されること、および Linux WebKitGTK 環境でタイトルの 3 行省略と全文ホバーを確認する
 
+### Phase 98：連続再生時のウィンドウ位置と大きさおよびフルスクリーンの維持
+
+- [ ] 実機検証（Phase 0 スパイク）：Windows（win32、mpv v0.41.0）の実 mpv で、`--auto-window-resize=no` と `--force-window=yes` 下の実行時 `set_property geometry`（PiP 切替、一括整列 `pip_tile`、座標なし `WxH` 送信時の位置維持）と、フルスクリーン中の `loadfile ... replace` 遷移および解除後の復帰挙動を確認し、`apply_geometry` 前後の一時切替フォールバック不要を確定した（Linux x11 は未検証）（FR-103、仕様決定 EJ）
+- [x] `src-tauri/src/mpv/player_args.rs` の `mpv_args` へ `--auto-window-resize=no`（および Phase 0 で有効確認した `--force-window=yes`）を全インスタンス既定で追加し、`player.rs` の `OBSERVED_PROPERTIES` へ `fullscreen` を追加して `MpvPlayer` 内で現在値を追従する（FR-103、仕様決定 EJ）
+- [x] `src-tauri/src/mpv/mod.rs`、`player.rs`、`player_events.rs` で、`fullscreen == true` 中の `reapply_pip_geometry` 抑止（および解除時の遅延再適用）、`video-params` 契機の座標なしサイズ専用ヘルパーによる手動位置保護、`load_video_inner` での連続再生時フルスクリーン維持（Phase 0 結果に応じて再保証）、`respawn` での `fullscreen` 復元、ならびにフルスクリーン状態からの `set_pip(true)` 遷移整理を実装する
+- [x] `player_args.rs`、`mpv/mod.rs`、`player_tests.rs` に回帰テスト（起動引数、`fullscreen == true` 中の `geometry` 送信抑止、解除時の遅延再適用、座標なしサイズ計算、連続再生および `respawn` 時の `fullscreen` 維持と復元）を追加し、実装完了に合わせて `docs/design.md`（§4.5、§4.6）、`docs/verification-runbook.md`、およびコード側文書（`features.md`、`user-guide.md`）を更新する
+- [ ] 受け入れ：実機環境で、(a) PiP 手動移動とリサイズ後に同じアスペクト比で解像度の異なる動画へ連続再生したとき位置と大きさが維持されること、(b) 異なるアスペクト比の動画へ連続再生したとき `pip.fit_aspect=off` の完全維持と `on` の位置維持が成り立つこと、(c) PiP フルスクリーン化後に解像度やアスペクト比の異なる動画へ連続再生したときフルスクリーンが維持され解除後に元の PiP 位置と大きさへ戻ること、(d) 既存の PiP 切替、一括整列 `pip_tile`、最大化からの PiP 化に退行がないことを確認する
+
 ## 残課題（既知の制限と観察メモ）
 
 ここに挙げるのは現在未解消の制限と観察メモであり、いずれも通常利用を妨げない。

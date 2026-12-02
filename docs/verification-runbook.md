@@ -281,6 +281,17 @@ Linux WebKitGTK 環境でも、タイトルの 3 行省略と全文ホバーを�
 期待結果として、ライブラリ画面は最大 1600px までウィンドウ幅へ追従し、フィードの操作ボタンがタイトルとメタ情報の下に並び、購読チャンネル名のホバーテキストがチャンネル名を先頭に表示し、一覧タイトルは関連動画パネル内でも最大 3 行で省略されること。
 再生画面の主タイトルは 3 行制限の対象外であること。
 
+#### `V-23`: 連続再生時のウィンドウ位置と大きさおよびフルスクリーンの維持（仮採番）
+
+対象は `src-tauri/src/mpv/player_args.rs`、`src-tauri/src/mpv/mod.rs`、`src-tauri/src/mpv/player.rs`、`src-tauri/src/mpv/player_events.rs` である（Phase 98、FR-103、仕様決定 EJ）。
+PiP ウィンドウを手動で別位置へ移動してリサイズした状態から、同じアスペクト比で解像度の異なる動画（例: 1080p から 360p）へ連続再生する。
+次に異なるアスペクト比の動画（例: 16:9 から 9:16 縦動画）へ連続再生する操作を、`pip.fit_aspect=off` と `on` の両方で確認する。
+続けて PiP ウィンドウをフルスクリーン化した状態で解像度とアスペクト比が異なる動画へ連続再生し、その後にフルスクリーンを解除する。
+あわせて、PiP 切替、一括整列（`pip_tile`）、および最大化やフルスクリーン状態からの PiP 化を実行する。
+期待結果として、同比率の解像度変化および `pip.fit_aspect=off` ではウィンドウの位置と大きさが完全維持され、`pip.fit_aspect=on` では手動移動した位置を保ったままサイズのみ比率へ追従すること。
+フルスクリーン中の連続再生ではフルスクリーンが維持され、解除後に元の PiP 位置と大きさ（比率変化かつ `fit_aspect=on` ならサイズのみ遅延追従）へ戻ること。
+既存の PiP 切替、一括整列、最大化およびフルスクリーンからの PiP 化に退行がないこと。
+
 ### 過年度フェーズ再検証（Phase 75: 診断エクスポートと通知履歴）
 
 対象は `src-tauri/src/diag.rs`、`src/lib/SettingsOpsSection.svelte`、`src/lib/SettingsNoticesSection.svelte`、`docs/design.md` §4.21、`docs/implementation-history.md` Phase 75 である（FR-82、FR-83、仕様決定 DG、DH）。
@@ -292,7 +303,7 @@ Linux WebKitGTK 環境でも、タイトルの 3 行省略と全文ホバーを�
 
 ## 検証後の記録と後片付け
 
-1. 検証結果を各項目（`V-01`〜`V-22`（仮採番）および Phase 75 再検証）ごとに `PASS` / `FAIL` / `BLOCKED`（未実施理由）と実行環境（OS やブランチコミット）付きで記録し、必要なフォローは [implementation-plan.md](implementation-plan.md)、[implementation-history.md](implementation-history.md)、または対象 PR コメントへ残す。
+1. 検証結果を各項目（`V-01`〜`V-23`（仮採番）および Phase 75 再検証）ごとに `PASS` / `FAIL` / `BLOCKED`（未実施理由）と実行環境（OS やブランチコミット）付きで記録し、必要なフォローは [implementation-plan.md](implementation-plan.md)、[implementation-history.md](implementation-history.md)、または対象 PR コメントへ残す。
 2. Windows 実機で `--no-suppress-nm` や開発用レジストリ登録を行った場合は、検証終了後に必ず本番環境の復旧確認を行う。
    確認対象は `HKCU\Software\Classes\yt-browser\shell\open\command`、`NativeMessagingHosts\io.github.tkg_tamagohan.yt_browser`、別起動した Vite サーバーやテスト用 Chromium プロセス、残存 `mpv` プロセスである。
 3. PR ベースの運用として、実機検証した環境条件、確認済み範囲、未検証として残した条件を該当 PR コメントと計画書および履歴書の受け入れ欄へ明記する。
