@@ -19,7 +19,7 @@ pub const SETTING_CATEGORIES: &str = "sponsor.categories";
 /// 設定キー: シークバーへの SponsorBlock 区間帯の表示（FR-36、仕様決定 BI）。
 /// `on` / `off`。未設定・その他の値は `on`。
 /// フロントが settings_get で読む表示側だけの設定でバックエンドでは参照しないが、
-/// 設定キー表との両方向照合（check_docs_consistency）のため定数として保持する。
+/// i18n のドットキー参照との区別のため定数として保持する。
 #[allow(dead_code)]
 pub const SETTING_SHOW_SEGMENTS: &str = "sponsor.show_segments";
 

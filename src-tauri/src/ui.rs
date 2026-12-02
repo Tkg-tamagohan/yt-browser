@@ -11,7 +11,7 @@
 /// 設定キー: 配色テーマ（FR-76、仕様決定 DA）。
 /// 値は "dark" / "light" / "system"。未設定・その他の値は "dark" として扱う。
 /// フロントが settings_get で読む表示側だけの設定でバックエンドでは
-/// 参照しないが、設定キー表との両方向照合（check_docs_consistency）の
+/// 参照しないが、i18n のドットキー参照との区別の
 /// ため定数として保持する。
 #[allow(dead_code)]
 pub(crate) const SETTING_UI_THEME: &str = "ui.theme";
@@ -61,7 +61,7 @@ pub(crate) fn ui_density(value: Option<String>) -> &'static str {
 /// 設定キー: UI 言語（FR-81、仕様決定 DF）。
 /// 値は "ja" / "en"。未設定・その他の値は "ja" として扱う。
 /// フロントが settings_get で読む表示側だけの設定でバックエンドでは
-/// 参照しないが、設定キー表との両方向照合（check_docs_consistency）の
+/// 参照しないが、i18n のドットキー参照との区別の
 /// ため定数として保持する。
 #[allow(dead_code)]
 pub(crate) const SETTING_UI_LANGUAGE: &str = "ui.language";
@@ -80,7 +80,7 @@ pub(crate) fn ui_language(value: Option<String>) -> &'static str {
 /// 設定キー: 設定画面の未保存タブ移動時の確認（FR-91、仕様決定 DT）。
 /// 値は "on" / "off"。未設定・その他の値は "on"（確認する）として扱う。
 /// フロントが settings_get で読む表示側だけの設定でバックエンドでは
-/// 参照しないが、設定キー表との両方向照合（check_docs_consistency）の
+/// 参照しないが、i18n のドットキー参照との区別の
 /// ため定数として保持する。
 #[allow(dead_code)]
 pub(crate) const SETTING_UI_CONFIRM_UNSAVED: &str = "ui.confirm_unsaved";
@@ -96,7 +96,7 @@ pub(crate) fn ui_confirm_unsaved_enabled(value: Option<String>) -> bool {
 /// 設定キー: 再生開始時の再生画面への自動遷移（FR-92、仕様決定 DU）。
 /// 値は "on" / "off"。未設定・その他の値は "on"（遷移する）として扱う。
 /// フロントが settings_get で読む表示側だけの設定でバックエンドでは
-/// 参照しないが、設定キー表との両方向照合（check_docs_consistency）の
+/// 参照しないが、i18n のドットキー参照との区別の
 /// ため定数として保持する。
 #[allow(dead_code)]
 pub(crate) const SETTING_PLAYER_NAVIGATE_ON_PLAY: &str = "player.navigate_on_play";

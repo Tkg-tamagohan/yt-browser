@@ -7,7 +7,7 @@
 
 | スクリプト | 用途 |
 |------------|------|
-| `check_docs_consistency.py` | docs ↔ コードの整合チェック（CI の consistency ジョブと同一） |
+| `check_consistency.py` | コードと残存開発資産の静的整合チェック（CI の consistency ジョブと同一） |
 | `rust_cycle_check.py` | Rust モジュールの 3 層逆参照とファイル分割を含む循環依存の静的検査（check 19） |
 | `ci_changes.py` | CI の変更ファイル判定とジョブスキップ用出力生成（`changes` ジョブ） |
 | `bump_version.py` | バージョン 4 箇所の一括更新（リリース準備用・`--expect-tag` でタグ照合） |
@@ -19,11 +19,11 @@
 | `cleanup_windows_signing.ps1` | `release.yml` の保険クリーンアップ（一時領域と証明書ストア掃討、PowerShell 5.1） |
 | `test_windows_signing_ci.ps1` | `ci.yml` の Windows 署名補助スクリプト群テスト（構文・BOM・正常/異常系、PowerShell 5.1） |
 | `test_scripts.py` | 上記スクリプト群の `unittest` 単体テスト（CI の consistency ジョブで実行） |
-| `cdp_client.py` | CDP（Chrome DevTools Protocol）の薄いクライアント（FR-84） |
-| `e2e_dev.py` | CDP 付き隔離 dev インスタンスの起動補助（FR-84） |
-| `e2e_smoke.py` | dev インスタンスへの DOM smoke チェック（FR-84） |
+| `cdp_client.py` | CDP（Chrome DevTools Protocol）の薄いクライアント |
+| `e2e_dev.py` | CDP 付き隔離 dev インスタンスの起動補助 |
+| `e2e_smoke.py` | dev インスタンスへの DOM smoke チェック |
 
-## CDP 検証基盤（FR-84、仕様決定 DI）
+## CDP 検証基盤
 
 WebView2 は `--remote-debugging-port` 付きで起動すると CDP エンドポイントを
 開き、`Runtime.evaluate` による DOM 評価・操作注入・イベント注入が
@@ -41,8 +41,7 @@ WebView2 は `--remote-debugging-port` 付きで起動すると CDP エンドポ
    ディレクトリと single-instance の排他範囲が本番と分かれる
    （dev 専用の空 DB で起動する）
 2. **Native Messaging 登録の抑制**：開発ビルドも既定では起動時にホスト定義を
-   自己登録する（設計書 §3.4.1。最後に起動したバイナリのパスが有効に
-   なる）。抑制しないとホスト定義が dev バイナリを指し、本番側の
+   自己登録する（最後に起動したバイナリのパスが有効になる）。抑制しないとホスト定義が dev バイナリを指し、本番側の
    拡張連携が壊れるため、`e2e_dev.py` はデバッグビルド限定で環境変数
    `YB_DEV_NO_NM=1` を渡して登録処理をスキップする（ソースファイルは
    書き換えない）
@@ -91,7 +90,7 @@ MutationObserver の仕掛けを入れれば、リマウント（DOM 差分）�
 
 ### 暫定解釈と既知の制限
 
-- `cdp_client.py` のモック CDP サーバ単体検証および `e2e_dev.py` と `e2e_smoke.py` の引数やエラーパス検証に加え、Phase 87、Phase 89、および Phase 90 で Windows WebView2 dev インスタンスでの起動、`e2e_smoke.py`（9 項目）、および `cdp_client.py` による操作観測を実機確認済み。
+- `cdp_client.py` のモック CDP サーバ単体検証および `e2e_dev.py` と `e2e_smoke.py` の引数やエラーパス検証に加え、Windows WebView2 dev インスタンスでの起動、`e2e_smoke.py`（9 項目）、および `cdp_client.py` による操作観測を実機確認済み。
   ただし Linux（WebKitGTK）は対象外であり、CI 環境での実アプリ実行も未組み込み
 - `--emit-open-url` で使う `seq` は `Date.now()` を採用した暫定解釈。
   フロント側は `seq` で配送重複を除くだけなので衝突しない大きな値で足りる
@@ -100,7 +99,7 @@ MutationObserver の仕掛けを入れれば、リマウント（DOM 差分）�
 - smoke の DOM セレクタは現行 UI 構造に合わせた暫定解釈。画面構造を
   変えたら `e2e_smoke.py` の `PAGE_CHECKS` を更新する
 - dev identifier のデータディレクトリは初回が空のため、初回起動では
-  セットアップウィザード（FR-75）のオーバーレイが出る想定。smoke は
+  セットアップウィザードのオーバーレイが出る想定。smoke は
   DOM 参照のみなので閉じなくても動くが、画面を目視するときは閉じる
 - Linux の WebKitGTK では CDP ではなく WebKit インスペクタの経路が別に
   要るため本基盤の対象外とする

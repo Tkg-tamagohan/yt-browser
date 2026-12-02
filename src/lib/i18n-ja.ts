@@ -1,5 +1,5 @@
 // UI 文字列の日本語リソース（正・全キー網羅）。
-// scripts/check_docs_consistency.py の check_i18n がここから全キーを抽出する。
+// scripts/check_consistency.py の check_i18n がここから全キーを抽出する。
 export const ja = {
   "home.db.checking": "DB 接続を確認中…",
   "home.db.ok": "DB 接続: OK（スキーマ v{version}）",

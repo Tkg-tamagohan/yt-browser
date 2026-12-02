@@ -17,7 +17,7 @@ use std::sync::Arc;
 /// （shortcuts-logic.ts / shortcuts.svelte.ts）が持ち、バックエンドは
 /// 汎用の settings_get / settings_set で受け渡すだけのため、ここには
 /// キー名の定数だけを置く（設計書の設定キー表との照合対象として
-/// scripts/check_docs_consistency.py が要求するため宣言し、
+/// scripts/check_consistency.py が要求するため宣言し、
 /// Rust 側では参照しないので dead_code を抑止する）
 #[allow(dead_code)]
 pub const SETTING_UI_SHORTCUTS: &str = "ui.shortcuts";
