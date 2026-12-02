@@ -76,6 +76,11 @@ pub(super) fn mpv_args(
         // d3d11va がドライバ内で wedge する環境では `no` で回避できる
         format!("--hwdec={}", opts.hwdec),
         "--keep-open=yes".into(),
+        // 連続再生時のウィンドウ位置・大きさおよびフルスクリーン維持（FR-103、仕様決定 EJ）。
+        // 自動リサイズを全インスタンス既定で抑止し、VO 再生成によるフルスクリーン解除や
+        // 位置リセットを防ぐため --force-window=yes を併用する（Phase 0 実機確認済み）
+        "--auto-window-resize=no".into(),
+        "--force-window=yes".into(),
         // 初期速度・初期音量（FR-39、仕様決定 BO）。稼働中インスタンスへの
         // 速度・音量変更は従来どおりセッション限り（DB へ保存しない）
         format!("--speed={}", opts.initial_speed),

@@ -116,6 +116,20 @@ fn split_pip_geometry(s: &str) -> Option<(u32, u32, &str)> {
     Some((w.parse().ok()?, h.parse().ok()?, pos))
 }
 
+/// 基底枠 `(w, h)` に表示アスペクト比 `aspect` を内接させたサイズ `(nw, nh)` を返す。
+/// `aspect` が未検出・不正（0 以下・非有限）なら元の `(w, h)` を返す。
+fn compute_fit_size(w: u32, h: u32, aspect: Option<f64>) -> (u32, u32) {
+    let Some(ar) = aspect.filter(|a| a.is_finite() && *a > 0.0) else {
+        return (w, h);
+    };
+    let box_ar = f64::from(w) / f64::from(h);
+    if ar >= box_ar {
+        (w, (f64::from(w) / ar).round().max(1.0) as u32)
+    } else {
+        ((f64::from(h) * ar).round().max(1.0) as u32, h)
+    }
+}
+
 /// PiP 小窓のサイズを動画のアスペクト比へ追従させる（仕様決定 AL、FR-19）。
 /// `base`（`pip.geometry` の `WxH±x±y`）の WxH を上限枠として、
 /// 表示アスペクト比を保ったまま内接するサイズに丸める。位置サフィックスは
@@ -125,16 +139,37 @@ pub(crate) fn fit_pip_geometry(base: &str, aspect: Option<f64>) -> String {
     let Some((w, h, pos)) = split_pip_geometry(base) else {
         return base.to_string();
     };
-    let Some(ar) = aspect.filter(|a| a.is_finite() && *a > 0.0) else {
+    let (nw, nh) = compute_fit_size(w, h, aspect);
+    format!("{nw}x{nh}{pos}")
+}
+
+/// PiP 小窓のサイズのみを動画のアスペクト比へ追従させる（FR-103、仕様決定 EJ）。
+/// `video-params` 変化や設定変更の再適用時に位置オフセット（`±x±y`）を送らず
+/// `WxH` だけを返すことで、ユーザーが手動移動した位置を維持する。
+/// `aspect` が未検出・不正なら基底枠の `WxH`（位置なし）を返す。
+pub(crate) fn fit_pip_size(base: &str, aspect: Option<f64>) -> String {
+    let Some((w, h, _pos)) = split_pip_geometry(base) else {
         return base.to_string();
     };
-    let box_ar = f64::from(w) / f64::from(h);
-    let (nw, nh) = if ar >= box_ar {
-        (w, (f64::from(w) / ar).round().max(1.0) as u32)
-    } else {
-        ((f64::from(h) * ar).round().max(1.0) as u32, h)
+    let (nw, nh) = compute_fit_size(w, h, aspect);
+    format!("{nw}x{nh}")
+}
+
+/// 目標の `geometry` が直前の送信値 `sent` と実質同一かを判定する（FR-103、仕様決定 EJ）。
+/// 完全一致に加えて、`target` が位置なし（`WxH` のみ）の場合は `sent` のサイズ部と
+/// 一致していれば再送信を抑止する（例: PiP 起動時の `480x270-40-40` 後に 16:9 動画の
+/// `video-params` で `480x270` が算出されたときに不要な再送信を避ける）。
+pub(crate) fn geometry_already_applied(sent: Option<&str>, target: &str) -> bool {
+    let Some(prev) = sent else {
+        return false;
     };
-    format!("{nw}x{nh}{pos}")
+    if prev == target {
+        return true;
+    }
+    match (split_pip_geometry(prev), split_pip_geometry(target)) {
+        (Some((pw, ph, _)), Some((tw, th, ""))) => pw == tw && ph == th,
+        _ => false,
+    }
 }
 
 /// `hdr.tone_mapping` として受理する値（mpv 0.41 の列挙値のうち、
@@ -330,10 +365,10 @@ pub enum MpvError {
 #[cfg(test)]
 mod tests {
     use super::{
-        close_instance_on_end, close_on_eof_enabled, fit_pip_geometry, hwdec_mode, initial_speed,
-        initial_volume, is_valid_hdr_compute_peak, is_valid_hwdec, is_valid_pip_geometry,
-        is_valid_tone_mapping, mpv_version_tuple, network_timeout_ms, pip_default_enabled,
-        pip_fit_aspect_enabled,
+        close_instance_on_end, close_on_eof_enabled, fit_pip_geometry, fit_pip_size,
+        geometry_already_applied, hwdec_mode, initial_speed, initial_volume,
+        is_valid_hdr_compute_peak, is_valid_hwdec, is_valid_pip_geometry, is_valid_tone_mapping,
+        mpv_version_tuple, network_timeout_ms, pip_default_enabled, pip_fit_aspect_enabled,
         player::{prune_mpv_logs, split_extra_args, video_aspect_of},
         screen_index_of, DEFAULT_HWDEC, DEFAULT_INITIAL_SPEED, DEFAULT_INITIAL_VOLUME,
         DEFAULT_NETWORK_TIMEOUT_MS,
@@ -445,6 +480,52 @@ mod tests {
             fit_pip_geometry("480x270-40-40", Some(100.0)),
             "480x5-40-40"
         );
+    }
+
+    /// FR-103（仕様決定 EJ）: 位置オフセットを含まないサイズ専用ヘルパー `fit_pip_size`。
+    /// 座標 `±x±y` を除去して `WxH` のみを返し、手動移動した位置を保持する。
+    #[test]
+    fn fit_pip_size_drops_offset_and_fits_aspect() {
+        assert_eq!(
+            fit_pip_size("480x270-40-40", Some(854.0 / 358.0)),
+            "480x201"
+        );
+        assert_eq!(fit_pip_size("480x270-40-40", Some(9.0 / 16.0)), "152x270");
+        assert_eq!(fit_pip_size("480x270+100+200", Some(16.0 / 9.0)), "480x270");
+        // aspect 未取得・不正時は基底枠のサイズ部のみを返す
+        for bad in [
+            None,
+            Some(0.0),
+            Some(-1.0),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+        ] {
+            assert_eq!(fit_pip_size("480x270-40-40", bad), "480x270");
+        }
+        assert_eq!(fit_pip_size("garbage", Some(1.0)), "garbage");
+    }
+
+    /// FR-103（仕様決定 EJ）: `geometry_already_applied` の重複送信抑止。
+    /// 位置なし目標 `WxH` は直前送信値のサイズ部一致で再送信を抑止し、
+    /// 位置付き目標は位置変更を反映するため完全一致のみ抑止する。
+    #[test]
+    fn geometry_already_applied_deduplicates_size_only() {
+        assert!(!geometry_already_applied(None, "480x270"));
+        assert!(geometry_already_applied(
+            Some("480x270-40-40"),
+            "480x270-40-40"
+        ));
+        assert!(geometry_already_applied(Some("480x270-40-40"), "480x270"));
+        assert!(!geometry_already_applied(Some("480x270-40-40"), "152x270"));
+        // 位置指定あり（pip_tile や PiP 切替）はサイズ同一でも位置付き送信を通す
+        assert!(!geometry_already_applied(
+            Some("480x270"),
+            "480x270+120+120"
+        ));
+        assert!(!geometry_already_applied(
+            Some("480x270-40-40"),
+            "480x270+120+120"
+        ));
     }
 
     /// DB-PF-05: アスペクト未取得・不正値・不正 geometry はベース値をそのまま返す。

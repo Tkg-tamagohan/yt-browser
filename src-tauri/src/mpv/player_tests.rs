@@ -857,3 +857,178 @@ fn prepare_replace_handles_unloaded_error_and_retry_windows() {
     assert!(t5.on_end_file("error"));
     assert!(retry.begin_retry().is_none());
 }
+
+/// FR-103（仕様決定 EJ）: 全インスタンス既定で `--auto-window-resize=no` と
+/// `--force-window=yes` が mpv 起動引数へ付与される（通常ウィンドウ・PiP 共通）。
+#[test]
+fn mpv_args_includes_auto_window_resize_no_and_force_window_for_all_instances() {
+    let socket = Path::new("sock");
+
+    // 通常ウィンドウ起動
+    let normal_opts = base_spawn_opts();
+    let normal_args = mpv_args(&normal_opts, socket, None);
+    assert!(normal_args.contains(&"--auto-window-resize=no".to_string()));
+    assert!(normal_args.contains(&"--force-window=yes".to_string()));
+
+    // PiP 起動
+    let mut pip_opts = base_spawn_opts();
+    pip_opts.pip_geometry = Some("480x270-40-40".to_string());
+    let pip_args = mpv_args(&pip_opts, socket, None);
+    assert!(pip_args.contains(&"--auto-window-resize=no".to_string()));
+    assert!(pip_args.contains(&"--force-window=yes".to_string()));
+    assert!(pip_args.contains(&"--geometry=480x270-40-40".to_string()));
+
+    // extra_args は末尾に置かれ、必要なら上書きできる
+    let mut override_opts = base_spawn_opts();
+    override_opts.extra_args = Some("--auto-window-resize=yes".to_string());
+    let override_args = mpv_args(&override_opts, socket, None);
+    let pos_default = override_args
+        .iter()
+        .position(|a| a == "--auto-window-resize=no")
+        .unwrap();
+    let pos_override = override_args
+        .iter()
+        .position(|a| a == "--auto-window-resize=yes")
+        .unwrap();
+    assert!(pos_override > pos_default);
+}
+
+/// FR-103（仕様決定 EJ）: `OBSERVED_PROPERTIES` に `fullscreen` が重複なし ID で含まれる。
+#[test]
+fn observed_properties_includes_fullscreen() {
+    let mut ids = std::collections::HashSet::new();
+    let mut has_fullscreen = false;
+    for (id, name) in super::OBSERVED_PROPERTIES {
+        assert!(
+            ids.insert(*id),
+            "OBSERVED_PROPERTIES の ID {id} が重複している"
+        );
+        if *name == "fullscreen" {
+            has_fullscreen = true;
+        }
+    }
+    assert!(has_fullscreen, "OBSERVED_PROPERTIES に fullscreen が必要");
+}
+
+/// FR-103（仕様決定 EJ）: フルスクリーン中は PiP アスペクト追従の geometry 再適用を抑止し、
+/// フルスクリーン解除時（`true -> false`）に `pip && pip_fit` なら遅延再適用を発火させる。
+#[test]
+fn fullscreen_pip_state_defers_reapply_until_fullscreen_exit() {
+    let mut st = super::FullscreenPipState::default();
+
+    // 通常 PiP + fit_aspect=on は即時再適用を許可
+    assert!(st.on_aspect_change_needs_reapply(true, true));
+    assert!(!st.reapply_pending);
+
+    // fit_aspect=off または非 PiP では再適用しない
+    assert!(!st.on_aspect_change_needs_reapply(true, false));
+    assert!(!st.on_aspect_change_needs_reapply(false, true));
+
+    // フルスクリーン突入
+    assert!(!st.on_fullscreen_change(true, true, true));
+    assert!(st.active);
+
+    // フルスクリーン中のアスペクト比変化は即時送信を抑止し、保留フラグを立てる
+    assert!(!st.on_aspect_change_needs_reapply(true, true));
+    assert!(st.reapply_pending);
+
+    // reapply_pip_geometry 側の二重防御もフルスクリーン中は抑止する
+    assert!(!st.check_or_defer_reapply(true));
+    assert!(st.reapply_pending);
+
+    // フルスクリーン解除（true -> false）時に pip && pip_fit なら遅延再適用を発火し保留を消す
+    assert!(st.on_fullscreen_change(false, true, true));
+    assert!(!st.active);
+    assert!(!st.reapply_pending);
+
+    // 再度の false 通知では重複発火しない
+    assert!(!st.on_fullscreen_change(false, true, true));
+
+    // フルスクリーン中に比率変化がなければ解除しても再適用しない
+    assert!(!st.on_fullscreen_change(true, true, true));
+    assert!(!st.on_fullscreen_change(false, true, true));
+
+    // フルスクリーン中に保留が立ったあと fit_aspect=off になった場合は解除時に再適用しない
+    assert!(!st.on_fullscreen_change(true, true, true));
+    assert!(!st.on_aspect_change_needs_reapply(true, true));
+    assert!(!st.on_fullscreen_change(false, true, false));
+    assert!(!st.reapply_pending);
+
+    // 非 PiP 時は check_or_defer_reapply が保留を消して抑止する
+    st.reapply_pending = true;
+    assert!(!st.check_or_defer_reapply(false));
+    assert!(!st.reapply_pending);
+}
+
+/// FR-103（仕様決定 EJ）: 自動再起動（`respawn`）の実行時復元プロパティ一覧に、
+/// 再起動前がフルスクリーンだった場合のみ `fullscreen=true` が含まれる。
+#[test]
+fn respawn_restore_properties_includes_fullscreen_only_when_active() {
+    let snap = crate::model::PlayerState {
+        instance_id: 1,
+        video_id: "vid00000000".to_string(),
+        pause: false,
+        position: 12.0,
+        duration: 120.0,
+        fps: 30.0,
+        state: crate::model::PlayStatus::Playing,
+        volume: 80.0,
+        speed: 1.25,
+        media_title: "title".to_string(),
+        pip: true,
+        format: "best".to_string(),
+        audio_device: "auto".to_string(),
+        sub_tracks: Vec::new(),
+        sid: "auto".to_string(),
+    };
+
+    let mut st = super::FullscreenPipState {
+        active: true,
+        reapply_pending: true,
+        explicit_exit_gen: 0,
+    };
+    let was_fs = st.take_for_respawn();
+    assert!(was_fs);
+    assert!(!st.reapply_pending);
+
+    let props_fs = super::respawn_restore_properties(&snap, was_fs);
+    assert!(props_fs.contains(&("fullscreen", json!(true))));
+
+    let props_normal = super::respawn_restore_properties(&snap, false);
+    assert!(props_normal.iter().all(|(name, _)| *name != "fullscreen"));
+}
+
+/// FR-103（仕様決定 EJ）: `load_video_inner` がフルスクリーン状態のスナップショットを取得した後に
+/// `set_pip(true)` による明示的なフルスクリーン解除が割り込んだ場合、明示解除世代の不一致により
+/// `load_video_inner` 側のフルスクリーン再保証を抑止し、PiP 化をフルスクリーンへ引き戻さない。
+/// 一方で、環境差等で mpv 側から `fullscreen=false` 通知だけが来た場合（明示解除なし）は
+/// 再保証を許可する。
+#[test]
+fn fullscreen_reassert_suppressed_when_set_pip_exits_fullscreen() {
+    let mut st = super::FullscreenPipState {
+        active: true,
+        reapply_pending: true,
+        explicit_exit_gen: 0,
+    };
+
+    // 1. 割り込みなし、または mpv 側の自動解除通知だけなら再保証を許可する
+    let (was_fs, exit_gen) = st.snapshot_for_load();
+    assert!(was_fs);
+    assert!(st.should_reassert_fullscreen(was_fs, exit_gen));
+    let _ = st.on_fullscreen_change(false, true, true);
+    assert!(st.should_reassert_fullscreen(was_fs, exit_gen));
+
+    // 2. スナップショット取得後に set_pip(true) の明示解除が割り込んだら再保証を抑止する
+    st.active = true;
+    st.reapply_pending = true;
+    let (was_fs2, exit_gen2) = st.snapshot_for_load();
+    st.mark_explicit_exit();
+    assert!(!st.active);
+    assert!(!st.reapply_pending);
+    assert!(!st.should_reassert_fullscreen(was_fs2, exit_gen2));
+
+    // 3. もともとフルスクリーンでなかった場合は再保証しない
+    let (was_fs3, exit_gen3) = st.snapshot_for_load();
+    assert!(!was_fs3);
+    assert!(!st.should_reassert_fullscreen(was_fs3, exit_gen3));
+}
