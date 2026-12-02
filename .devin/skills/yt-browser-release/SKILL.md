@@ -1,12 +1,12 @@
 ---
 name: yt-browser-release
-description: yt-browser のリリース作成とバージョン更新の手順。bump_version.py による 4 箇所一括更新（Windows では出力文字化け防止のため PYTHONUTF8=1 を推奨）、バンプ PR、マージコミットへのタグ push、公開後の資産と latest.json の署名確認を扱う。リリースを作成またはバージョンを更新するときに使用する。手順の正本は docs/updater-runbook.md。
+description: yt-browser のリリース作成とバージョン更新の手順。bump_version.py による 4 箇所一括更新（Windows では出力文字化け防止のため PYTHONUTF8=1 を推奨）、バンプ PR、マージコミットへのタグ push、公開後の資産と latest.json の署名確認を扱う。リリースを作成またはバージョンを更新するときに使用する。詳細な運用手順は別管理のプライベートドキュメントリポジトリで管理する。
 ---
 
 # リリースの作成
 
-手順の正本は `docs/updater-runbook.md` で、秘密鍵の登録や updater の動作前提もそちらに書かれている。
-本スキルは流れの概略と、実作業で詰まった点だけを載せる。
+詳細な運用手順、秘密鍵の登録、updater の動作前提は別管理のプライベートドキュメントリポジトリで管理する。
+本スキルは公開リポジトリ内で完結する流れの概略と、実作業で詰まった点だけを載せる。
 
 ## 流れ
 
@@ -29,8 +29,7 @@ git checkout main && git pull
 git tag v0.6.0 && git push origin v0.6.0
 ```
 
-`v*` タグ push で release ワークフローが起動し、両 OS のビルド→`latest.json` 生成→ドラフト作成→アセット添付→公開まで自動で進む。
-タグを打つ位置や打ち直しの注意は runbook の「手動でタグを作成するときの注意点」にある。
+`v*` タグ push で release ワークフローが起動し、両 OS のビルド、`latest.json` 生成、ドラフト作成、アセット添付、公開まで自動で進む。
 
 ## 公開後の確認
 
@@ -38,9 +37,8 @@ git tag v0.6.0 && git push origin v0.6.0
 gh release view v0.6.0 --json assets --jq '.assets[].name'
 ```
 
-期待する資産は NSIS セットアップ exe・AppImage・deb・rpm・拡張 zip・`latest.json`。
-`.sig` の個別アセットと `.msi` は仕様決定 AK で付かないのが正常で、欠落ではない。
-署名は `latest.json` の `platforms` 各エントリの `signature`（440 文字）に埋め込まれる。
+期待する資産は NSIS セットアップ exe、AppImage、deb、rpm、拡張 zip、`latest.json`。
+署名は `latest.json` の `platforms` 各エントリの `signature` に埋め込まれる。
 実物をダウンロードして `version` と両プラットフォームの `signature` があるか確認する。
 
 ```bash

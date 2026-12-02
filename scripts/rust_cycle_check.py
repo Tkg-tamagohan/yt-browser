@@ -10,7 +10,7 @@
 cfg 条件が同時成立しない OS 限定参照どうしでも、全対象 OS をまたぐ保守的な
 依存集合で循環を拒否する。
 
-scripts/check_docs_consistency.py から切り出した独立モジュールで、
+scripts/check_consistency.py から切り出した独立モジュールで、
 Python 標準ライブラリのみを使用して循環インポートなしに単体でも動作する。
 """
 

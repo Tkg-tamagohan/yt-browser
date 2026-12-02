@@ -1,5 +1,5 @@
 // 設定画面（src/routes/settings/+page.svelte）の定数群。
-// check_docs_consistency の DOMAIN_CONSTANTS がこのファイルの
+// check_consistency の DOMAIN_CONSTANTS がこのファイルの
 // SPONSOR_CATEGORIES / FILTER_TARGETS / FILTER_KINDS を参照する。
 import { t, type MessageKey } from "$lib/i18n";
 
@@ -21,7 +21,7 @@ export type SponsorCategory = (typeof SPONSOR_CATEGORIES)[number];
 
 // HDR 関連（仕様決定 Y）。auto は「mpv 既定に任せる」＝未設定。
 // 次回の再生開始から有効（起動時引数なので稼働中インスタンスには即時適用しない）
-// bt.2390 / bt.2446a のようなドット入り mpv 値は check_docs_consistency の
+// bt.2390 / bt.2446a のようなドット入り mpv 値は check_consistency の
 // i18n 参照検査（ドット区切りリテラルを i18n キーとして拾う）に引っかかる
 // ため、選択肢 ID はドット無しにし、mpv 値への対応は i18n.ts 側の
 // TONE_MAPPING_MPV（同検査の対象外ファイル）に置く

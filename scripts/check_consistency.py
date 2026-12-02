@@ -1,43 +1,33 @@
 #!/usr/bin/env python3
-"""docs とコードの整合を機械チェックする。
+"""コードと残存開発資産の静的整合を機械チェックする。
 
-監査項目「docs↔コード整合の機械チェック」の検出器。文書が仕様の正である
-前提で、文書とコードの差分を報告する（ずれを直すかどうかの判定は人が行う）。
+時間軸を持つ要件・設計・計画文書は別管理のプライベートドキュメントリポジトリへ
+移管したため、このスクリプトはリポジトリ内のコード、テスト、CI 定義、
+開発資産だけを対象にする。ずれを直すかどうかの判定は人が行う。
 
 使い方:
-    python3 scripts/check_docs_consistency.py
+    python3 scripts/check_consistency.py
 
 終了コードは ERROR が 1 件でもあれば 1、それ以外は 0。
 依存は Python 標準ライブラリのみで、ローカルと CI（.github/workflows/ci.yml の
 consistency ジョブ）の双方から実行できる。
 
-実装しているチェック（計画書の番号）:
-    1. design.md §3.1 のコマンド表 ↔ lib.rs の generate_handler! ↔ src/ の invoke()
-    2. design.md §3.2 のイベント表 ↔ Rust emit* / フロントエンド listen* の
-       イベント名引数
+実装しているチェック（移行前の番号を維持）:
+    1. Rust generate_handler! ↔ src/ の invoke()
+    2. Rust emit* ↔ フロントエンド listen* のイベント名引数
     4. i18n の ja リソースキー ↔ フロントエンドの t() 参照
-    5. テスト ID（DB-XX-NN）の docs 引用・コード側重複・#[test] 直下
-    6. design.md の設定キー表 ↔ SETTING_* 定数リテラル
+    5. Rust テスト ID（DB-XX-NN）のコード側重複と #[test] 直下配置
     7. ci.yml の集約ジョブ ci-status の needs・if: always()・changes 契約
-    8. 要件 ID（FR-N / BG-N / INV-N）の参照 ↔ requirements-definition.md の見出し
-    9. 決定記録 ID（仕様決定 / 技術方針）の参照 ↔ decision-records.md の表
-    10. 設計書 §N / design.md §N の参照 ↔ design.md の見出し番号
     11. .test.ts のテスト ID（LP-NN 系）の宣言・索引・重複
     12. capabilities の windows glob ↔ コード側の窓ラベル
     13. 拡張・識別子定数（ホスト名・拡張 ID 導出一致・スキーム・バージョン）
-    14. docs 間リンク `[..](path)` の参照先の存在
-    15. design.md §11 リポジトリ構成ツリーの掲載パスの存在（WARN 限定）
-    16. decision-records.md の Markdown 表構文
-    17. 実装計画・実装履歴・README のフェーズ整合
+    14. 残存 Markdown のリンク切れ検証
     18. テキスト健全性（U+FFFD・競合マーカー）と JSON/XML 構文
     19. Rust モジュールの循環依存と下位共有層からの逆参照（rust_cycle_check.py へ分離）
     20. 開発資産および不変条件の整合（.devin/skills・scripts/README.md・onCommitted 空コールバック禁止）
-チェック 3（§8 DDL と適用後スキーマの照合）は実マイグレーション経路を
-通す必要があるため Rust 側テストとして src-tauri/src/db/tests/ddl.rs にある。
 
 見出しへの anchor は節番号ではなく見出し語で行い、節の採番が変わっても
-追従できるようにする。表の第 1 セルからバッククォート内の名前を取る規約は
-§3.1 / §3.2 / 設定キー表で共通とする。
+追従できるようにする。
 """
 
 from __future__ import annotations
@@ -63,9 +53,6 @@ from rust_cycle_check import (  # noqa: E402
 )
 
 ROOT = Path(__file__).resolve().parent.parent
-DESIGN_MD = ROOT / "docs" / "design.md"
-REQUIREMENTS_MD = ROOT / "docs" / "requirements-definition.md"
-DECISIONS_MD = ROOT / "docs" / "decision-records.md"
 USER_GUIDE_MD = ROOT / "docs" / "user-guide.md"
 LIB_RS = ROOT / "src-tauri" / "src" / "lib.rs"
 I18N_TS = ROOT / "src" / "lib" / "i18n.ts"
@@ -143,23 +130,6 @@ def extract_section(text: str, heading_re: str) -> str:
     if start is None:
         return ""
     return "\n".join(lines[start:])
-
-
-def table_rows(section_text: str) -> list[list[str]]:
-    """`| ... |` 形式の行をセル列に分解する（区切り行は除外）。
-
-    セル内に `|` を含める記法はない前提（エスケープの `\\|` も使わない）。
-    """
-    rows = []
-    for line in section_text.splitlines():
-        s = line.strip()
-        if not s.startswith("|"):
-            continue
-        cells = [c.strip() for c in s.strip("|").split("|")]
-        if cells and all(re.fullmatch(r":?-{2,}:?", c) for c in cells):
-            continue
-        rows.append(cells)
-    return rows
 
 
 def names_in_cell(cell: str) -> list[str]:
@@ -258,7 +228,7 @@ def strip_comments(text: str, suffix: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# チェック 1: §3.1 コマンド表 ↔ generate_handler! ↔ src/ の invoke()
+# チェック 1: generate_handler! ↔ src/ の invoke()
 # ---------------------------------------------------------------------------
 
 
@@ -336,22 +306,10 @@ def find_call_open_paren(text: str, ident_end: int, rust: bool = False) -> int |
 
 
 def check_commands(
-    design_md: Path = DESIGN_MD,
     lib_rs: Path = LIB_RS,
     src_frontend: Path = SRC_FRONTEND,
 ) -> Findings:
     f = Findings([])
-    section_text = extract_section(read_text(design_md), r"コマンド（フロント")
-    if not section_text:
-        f.error("design.md に §3.1（コマンド表）の見出しが見つからない")
-        return f
-
-    doc_entries: list[tuple[str, bool]] = []  # (名前, glob か)
-    for row in table_rows(section_text):
-        if not row:
-            continue
-        for name in names_in_cell(row[0]):
-            doc_entries.append((name, "*" in name))
 
     lib = read_text(lib_rs)
     m = re.search(r"generate_handler!\s*\[(.*?)\]", lib, re.S)
@@ -359,20 +317,6 @@ def check_commands(
         f.error("lib.rs に generate_handler! ブロックが見つからない")
         return f
     code_names = set(re.findall(r"commands::(\w+)", m.group(1)))
-
-    doc_exact = {n for n, is_glob in doc_entries if not is_glob}
-    doc_globs = [n for n, is_glob in doc_entries if is_glob]
-    glob_matched: set[str] = set()
-    for g in doc_globs:
-        glob_matched.update(fnmatch.filter(code_names, g))
-
-    for name in sorted(code_names - doc_exact - glob_matched):
-        f.error(f"コマンド `{name}` が generate_handler! にあるが §3.1 に無い")
-    for name in sorted(doc_exact - code_names):
-        f.error(f"コマンド `{name}` が §3.1 にあるが generate_handler! に無い")
-    for g in doc_globs:
-        if not fnmatch.filter(code_names, g):
-            f.error(f"§3.1 の glob `{g}` に一致するコマンドがコードに無い")
 
     # フロントエンド本番コードの invoke(...) 呼び出し ↔ generate_handler!
     invoked: set[str] = set()
@@ -406,12 +350,12 @@ def check_commands(
         f.warn(f"{loc}: invoke のコマンド名が文字列リテラルでなく照合不能")
 
     if f.worst() == OK:
-        f.ok(f"{len(code_names)} 件のコマンド（§3.1 / generate_handler! / src invoke）が一致")
+        f.ok(f"{len(code_names)} 件のコマンド（generate_handler! / src invoke）が整合")
     return f
 
 
 # ---------------------------------------------------------------------------
-# チェック 2: §3.2 イベント表 ↔ emit / emit_to / listen のイベント名引数
+# チェック 2: emit / emit_to / listen のイベント名引数
 # ---------------------------------------------------------------------------
 
 EVENT_NAME_RE = r"[a-z][a-z0-9_]*://[a-z0-9_]+"
@@ -500,21 +444,10 @@ def single_string_literal(arg: str) -> str | None:
 
 
 def check_events(
-    design_md: Path = DESIGN_MD,
     src_tauri: Path = SRC_TAURI,
     src_frontend: Path = SRC_FRONTEND,
 ) -> Findings:
     f = Findings([])
-    section_text = extract_section(read_text(design_md), r"イベント（Rust")
-    if not section_text:
-        f.error("design.md に §3.2（イベント表）の見出しが見つからない")
-        return f
-
-    doc_events: set[str] = set()
-    for row in table_rows(section_text):
-        if not row:
-            continue
-        doc_events.update(re.findall(EVENT_NAME_RE, row[0]))
 
     emitted_events: set[str] = set()
     listened_events: set[str] = set()
@@ -549,14 +482,9 @@ def check_events(
                 else:
                     listened_events.add(inner)
             else:
-                # リテラルなのに `name://` 形式でない = §3.2 に載せられない命名
+                # リテラルなのに `name://` 形式でない = イベント名として静的照合できない命名
                 dynamic_calls.append(loc)
 
-    code_events = emitted_events | listened_events
-    for name in sorted(code_events - doc_events):
-        f.error(f"イベント `{name}` がコードにあるが §3.2 に無い")
-    for name in sorted(doc_events - code_events):
-        f.error(f"イベント `{name}` が §3.2 にあるがコードに無い")
     for name in sorted(emitted_events - listened_events):
         f.error(f"イベント `{name}` が emit されているがフロントエンドで listen されていない")
     for name in sorted(listened_events - emitted_events):
@@ -565,7 +493,8 @@ def check_events(
         f.warn(f"{loc}: イベント名が `name://` 形式のリテラルでなく照合不能（イベント名はリテラルで書く）")
 
     if f.worst() == OK:
-        f.ok(f"{len(code_events)} 件のイベント（§3.2 / emit / listen）が一致")
+        code_events = emitted_events | listened_events
+        f.ok(f"{len(code_events)} 件のイベント（emit / listen）が整合")
     return f
 
 
@@ -678,15 +607,9 @@ def check_i18n(setting_keys: set[str]) -> Findings:
 
 TEST_ID_DOC_COMMENT_RE = re.compile(r"^\s*///.*?\b(DB-[A-Z]+-\d+)\b")
 TEST_ATTR_RE = re.compile(r"^\s*#\[(?:tokio::)?test\]")
-# docs が引用するテスト ID トークン（`DB-LD-05`・`LP-01` 双方の形を拾う）。
-# FR-20 / BG-3 / INV-1 / UTF-8 / ISO-8601 / RFC-3339 / HTTP-403 などの非テスト ID は除外プレフィクスで弾く。
-DOC_TEST_ID_TOKEN_RE = re.compile(r"\b([A-Z]{2,3}-[A-Z]*-?\d+)\b")
-NON_TEST_ID_PREFIXES = {"FR", "BG", "INV", "UTF", "ISO", "RFC", "HTTP"}
 
 
 def check_test_ids(
-    ts_test_ids: set[str],
-    docs_dir: Path = DOCS_DIR,
     src_tauri: Path = SRC_TAURI,
     src_tauri_tests: Path = SRC_TAURI_TESTS,
 ) -> Findings:
@@ -719,18 +642,6 @@ def check_test_ids(
         if len(locs) > 1:
             f.error(f"テスト ID `{test_id}` が重複: {', '.join(locs)}")
 
-    # docs 引用は .rs 側（DB-XX-NN）と .test.ts 側（LP-NN 系）の
-    # 両方の ID 集合と照合する。除外プレフィクスに無い形だけ比較する。
-    for doc in iter_files(docs_dir, (".md",)):
-        for token in sorted(set(DOC_TEST_ID_TOKEN_RE.findall(read_text(doc)))):
-            if token.split("-", 1)[0] in NON_TEST_ID_PREFIXES:
-                continue
-            if token not in code_ids and token not in ts_test_ids:
-                f.error(
-                    f"テスト ID `{token}` が {doc.name} で引用されているが"
-                    "コードに無い"
-                )
-
     # プレフィクスごとの連番の抜けは報告のみ（判定には含めない）
     by_prefix: dict[str, list[int]] = {}
     for test_id in code_ids:
@@ -750,12 +661,6 @@ def check_test_ids(
     if f.worst() == OK:
         f.ok(f"{len(code_ids)} 件のテスト ID が正しく配置されている")
     return f
-
-
-# ---------------------------------------------------------------------------
-# チェック 6: design.md の設定キー表 ↔ SETTING_* 定数リテラル
-# ---------------------------------------------------------------------------
-
 SETTING_CONST_RE = re.compile(r'const\s+(SETTING_\w+)\s*:\s*&str\s*=\s*"([^"]+)"')
 
 
@@ -768,29 +673,6 @@ def extract_setting_keys() -> dict[str, str]:
         ):
             keys[m.group(2)] = f"{path.relative_to(ROOT)} の {m.group(1)}"
     return keys
-
-
-def check_settings(setting_keys: set[str]) -> Findings:
-    f = Findings([])
-    section_text = extract_section(read_text(DESIGN_MD), r"設定キー")
-    if not section_text:
-        f.error("design.md に設定キー表の節（見出しに「設定キー」を含む）が無い")
-        return f
-
-    doc_keys: set[str] = set()
-    for row in table_rows(section_text):
-        if not row:
-            continue
-        doc_keys.update(names_in_cell(row[0]))
-
-    for key in sorted(setting_keys - doc_keys):
-        f.error(f"設定キー `{key}` がコードにあるが設定キー表に無い")
-    for key in sorted(doc_keys - setting_keys):
-        f.error(f"設定キー `{key}` が設定キー表にあるが SETTING_* 定数に無い")
-
-    if f.worst() == OK:
-        f.ok(f"{len(setting_keys)} 件の設定キーが一致")
-    return f
 
 
 # ---------------------------------------------------------------------------
@@ -901,201 +783,6 @@ def check_ci_gate(ci_yml: Path = CI_YML) -> Findings:
             f"{len(job_ids) - 1} 件のジョブが `{GATE_JOB_ID}`（if: always()）の "
             "needs に網羅されている"
         )
-    return f
-
-
-# ---------------------------------------------------------------------------
-# チェック 8〜10 共通: 参照の走査対象
-# ---------------------------------------------------------------------------
-
-# 要件 ID・決定記録 ID・設計書節番号の参照を拾う対象。
-# コードはコメントも本文も走査する（これらの ID はコメントに書く規約）。
-def doc_and_code_files() -> list[Path]:
-    files = iter_files(DOCS_DIR, (".md",))
-    files += [ROOT / "README.md", ROOT / "AGENTS.md"]
-    files += iter_files(SRC_FRONTEND, (".ts", ".svelte"))
-    files += iter_files(SRC_TAURI, (".rs",))
-    files += iter_files(EXTENSION_DIR, (".js",))
-    files += [
-        p for p in iter_files(SCRIPTS_DIR, (".md", ".py"))
-        if p.name != "check_docs_consistency.py"
-    ]
-    if WORKFLOWS_DIR.is_dir():
-        files += iter_files(WORKFLOWS_DIR, (".yml", ".yaml"))
-    files.append(WHEEL_LUA)
-    return [p for p in files if p.is_file()]
-
-
-# ---------------------------------------------------------------------------
-# チェック 8: 要件 ID（FR-N / BG-N / INV-N）の参照 ↔ requirements-definition.md
-# ---------------------------------------------------------------------------
-
-REQ_ID_RE = re.compile(r"\b(FR|BG|INV)-(\d+)\b")
-REQ_HEADING_RE = re.compile(r"^###\s+(FR|BG|INV)-(\d+)\b", re.M)
-
-
-def check_requirement_ids() -> Findings:
-    f = Findings([])
-    req_text = read_text(REQUIREMENTS_MD)
-    defined = {
-        f"{m.group(1)}-{m.group(2)}" for m in REQ_HEADING_RE.finditer(req_text)
-    }
-    if not defined:
-        f.error("requirements-definition.md から要件 ID 見出しを抽出できない")
-        return f
-
-    refs: dict[str, int] = {}
-    for path in doc_and_code_files():
-        for line in read_text(path).splitlines():
-            # 定義見出し行そのものは参照として数えない
-            # （他に参照が無い ID を未参照として検出するため）
-            if path == REQUIREMENTS_MD and REQ_HEADING_RE.match(line):
-                continue
-            for m in REQ_ID_RE.finditer(line):
-                rid = f"{m.group(1)}-{m.group(2)}"
-                refs[rid] = refs.get(rid, 0) + 1
-
-    for rid in sorted(refs, key=lambda r: (r.split("-")[0], int(r.split("-")[1]))):
-        if rid not in defined:
-            f.error(f"要件 ID `{rid}` が参照されているが requirements-definition.md に節が無い")
-    for rid in sorted(
-        defined - set(refs),
-        key=lambda r: (r.split("-")[0], int(r.split("-")[1])),
-    ):
-        f.warn(f"要件 ID `{rid}` は定義済みだがどこからも参照されていない")
-
-    if f.worst() == OK:
-        f.ok(f"{len(refs)} 件の要件 ID 参照が定義と一致")
-    return f
-
-
-# ---------------------------------------------------------------------------
-# チェック 9: 決定記録 ID（仕様決定 / 技術方針）の参照 ↔ decision-records.md
-# ---------------------------------------------------------------------------
-
-# 「仕様決定 A」「仕様決定 AM・AS」「仕様決定 AT と AU」「仕様決定 AC・AH」
-# のような単記・連記を 1 塊で拾い、区切りで分割して各 ID を照合する。
-# トークンは `-\d` 接尾辞（FR-19・INV-1 など決定 ID でない並記 ID）を
-# 許容して後で除外し、後続が英数字の場合はトークンとみなさない
-# （「仕様決定 AH、Phase 23」の Phase の P を ID と誤認しないため）。
-DECISION_ID_TOKEN = r"[A-Z]+(?:-\d+)?(?![a-zA-Z0-9])"
-DECISION_REF_RE = re.compile(
-    rf"(仕様決定|技術方針)\s*({DECISION_ID_TOKEN}"
-    rf"(?:(?:[・,、]|と)\s*{DECISION_ID_TOKEN})*)"
-)
-
-
-def decision_table_ids(heading: str) -> set[str]:
-    """decision-records.md の指定見出しの表から ID 集合を取る。
-
-    行内で `^[A-Z]+$` に一致する最初のセルを ID とする（ヘッダ行の `ID` セルは除く）。
-    """
-    section_text = extract_section(read_text(DECISIONS_MD), heading)
-    ids: set[str] = set()
-    for row in table_rows(section_text):
-        for cell in row:
-            if cell == "ID":
-                continue
-            if re.fullmatch(r"[A-Z]+", cell):
-                ids.add(cell)
-                break
-    return ids
-
-
-def check_decision_ids() -> Findings:
-    f = Findings([])
-    spec_ids = decision_table_ids(r"^仕様決定")
-    tech_ids = decision_table_ids(r"^技術方針")
-    if not spec_ids or not tech_ids:
-        f.error("decision-records.md の「仕様決定」/「技術方針」表を読めない")
-        return f
-
-    refs_spec: set[str] = set()
-    refs_tech: set[str] = set()
-    for path in doc_and_code_files():
-        text = read_text(path)
-        for m in DECISION_REF_RE.finditer(text):
-            ids = re.split(r"[・,、]|と", m.group(2))
-            for rid in (i.strip() for i in ids if i.strip()):
-                if "-" in rid:
-                    # FR-19・INV-1 など、決定 ID ではない並記の要件/テスト ID
-                    continue
-                if m.group(1) == "仕様決定":
-                    refs_spec.add(rid)
-                    if rid in tech_ids:
-                        f.error(
-                            f"「仕様決定 {rid}」と参照されているが {rid} は"
-                            f"技術方針表の ID（技術方針 {rid} の誤記か。{path.relative_to(ROOT)}）"
-                        )
-                    elif rid not in spec_ids:
-                        f.error(
-                            f"「仕様決定 {rid}」が参照されているが仕様決定表に無い"
-                            f"（{path.relative_to(ROOT)}）"
-                        )
-                else:
-                    refs_tech.add(rid)
-                    if rid in spec_ids:
-                        f.error(
-                            f"「技術方針 {rid}」と参照されているが {rid} は"
-                            f"仕様決定表の ID（仕様決定 {rid} の誤記か。{path.relative_to(ROOT)}）"
-                        )
-                    elif rid not in tech_ids:
-                        f.error(
-                            f"「技術方針 {rid}」が参照されているが技術方針表に無い"
-                            f"（{path.relative_to(ROOT)}）"
-                        )
-
-    for rid in sorted(spec_ids - refs_spec):
-        f.warn(f"仕様決定 {rid} は定義済みだがどこからも参照されていない")
-    for rid in sorted(tech_ids - refs_tech):
-        f.warn(f"技術方針 {rid} は定義済みだがどこからも参照されていない")
-
-    if f.worst() == OK:
-        f.ok(f"仕様決定 {len(refs_spec)} 件・技術方針 {len(refs_tech)} 件の参照が定義と一致")
-    return f
-
-
-# ---------------------------------------------------------------------------
-# チェック 10: 設計書 §N / design.md §N の参照 ↔ design.md 見出し番号
-# ---------------------------------------------------------------------------
-
-# コード・docs 中の「設計書 §4.5」「design.md §3.4.1」参照。
-# 範囲参照 `§6.2〜§7` / `§6.2〜6.3` は終端も照合する。
-# 「要件定義 §5」等の非設計書参照は接頭辞必須で拾わない。
-SECTION_REF_RE = re.compile(
-    r"(?:設計書|design\.md)\s*§\s*(\d+(?:\.\d+)*)"
-    r"(?:\s*〜\s*§?\s*(\d+(?:\.\d+)*))?"
-)
-# design.md 自内の裸 `§N` 参照（接頭辞なし）
-DESIGN_SELF_SECTION_RE = re.compile(r"§\s*(\d+(?:\.\d+)*)")
-HEADING_NUM_RE = re.compile(r"^#{2,4}\s+(\d+(?:\.\d+)*)", re.M)
-
-
-def check_design_sections() -> Findings:
-    f = Findings([])
-    design_text = read_text(DESIGN_MD)
-    defined = set(HEADING_NUM_RE.findall(design_text))
-    if not defined:
-        f.error("design.md から見出し番号を抽出できない")
-        return f
-
-    refs: list[tuple[str, str]] = []  # (番号, 出所)
-    for path in doc_and_code_files():
-        for m in SECTION_REF_RE.finditer(read_text(path)):
-            refs.append((m.group(1), f"{path.relative_to(ROOT)}"))
-            if m.group(2):
-                refs.append((m.group(2), f"{path.relative_to(ROOT)}"))
-    # design.md 自内の裸 § 参照（上記で拾った接頭辞付きと重複してもよい）
-    for m in DESIGN_SELF_SECTION_RE.finditer(design_text):
-        refs.append((m.group(1), "docs/design.md（自内参照）"))
-
-    bad = sorted({num for num, _ in refs if num not in defined})
-    for num in bad:
-        locs = sorted({src for n, src in refs if n == num})
-        f.error(f"§{num} への参照があるが design.md に該当見出しが無い（{', '.join(locs)}）")
-
-    if f.worst() == OK:
-        f.ok(f"{len({n for n, _ in refs})} 件の節番号参照が見出しと一致")
     return f
 
 
@@ -1347,19 +1034,12 @@ def check_extension_constants(
             f"background.js の HOST_NAME `{m.group(1)}` が"
             f"`{host_name_expected}` と不一致"
         )
-    section_341 = extract_section(read_text(DESIGN_MD), r"^3\.4\.1\b")
-    if section_341 and host_name_expected not in section_341:
-        f.error(f"design.md §3.4.1 にホスト名 `{host_name_expected}` の記載が無い")
 
     m = re.search(r'EXTENSION_ID\s*:\s*&str\s*=\s*"([^"]+)"', native_host)
     if not m:
         f.error("native_host.rs の EXTENSION_ID を読めない")
     else:
         ext_id = m.group(1)
-        if ext_id not in read_text(DECISIONS_MD):
-            f.error(
-                f"EXTENSION_ID `{ext_id}` が decision-records.md に記載されていない"
-            )
         try:
             manifest = json.loads(read_text(mf_file))
         except Exception as e:
@@ -1436,7 +1116,7 @@ def check_extension_constants(
 
 
 # ---------------------------------------------------------------------------
-# チェック 14: docs 間リンク [..](path) の存在
+# チェック 14: 残存 Markdown リンク [..](path) の存在
 # ---------------------------------------------------------------------------
 
 DOC_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)")
@@ -1467,221 +1147,7 @@ def check_doc_links() -> Findings:
                     "参照先が存在しない"
                 )
     if f.worst() == OK:
-        f.ok(f"{checked} 件の docs 間リンクが全て有効")
-    return f
-
-
-# ---------------------------------------------------------------------------
-# チェック 15: design.md §11 リポジトリ構成ツリーの掲載パス存在（WARN 限定）
-# ---------------------------------------------------------------------------
-
-
-def check_repo_tree() -> Findings:
-    """§11 のツリーは説明図で完全網羅を意図していないため、列挙されたパスの
-    存在だけを WARN で報告し、逆方向（実在するが未掲載）は検出しない。
-    """
-    f = Findings([])
-    section_text = extract_section(read_text(DESIGN_MD), r"リポジトリ構成")
-    if not section_text:
-        f.error("design.md にリポジトリ構成の節が無い")
-        return f
-    m = re.search(r"```(?:text)?\n(.*?)```", section_text, re.S)
-    if not m:
-        f.error("リポジトリ構成のツリー（``` ブロック）が見つからない")
-        return f
-
-    checked = 0
-    stack: list[tuple[int, str]] = []  # (インデント幅, ディレクトリ名)
-    for line in m.group(1).splitlines():
-        # `#` 以降はコメント、空行は飛ばす
-        body = re.sub(r"\s+#.*$", "", line).rstrip()
-        stripped = body.strip()
-        if not stripped:
-            continue
-        indent = len(line) - len(line.lstrip())
-        is_dir = stripped.endswith("/")
-        # `A / B / C` は同階層の並記。パス内の / はスペースを伴わない
-        tokens = [
-            t.strip().rstrip("/") for t in stripped.split(" / ") if t.strip()
-        ]
-        for token in tokens:
-            if token == "yt-browser":  # ルート行はリポジトリ根自体
-                continue
-            while stack and stack[-1][0] >= indent:
-                stack.pop()
-            parts = [name for _, name in stack] + [token]
-            rel = "/".join(parts)
-            checked += 1
-            if not (ROOT / rel).exists():
-                f.warn(f"ツリー掲載パス `{rel}` がリポジトリに存在しない")
-        if is_dir and tokens and tokens[-1] != "yt-browser":
-            stack.append((indent, tokens[-1]))
-    if f.worst() == OK:
-        f.ok(f"§11 ツリーの {checked} 件の掲載パスが全て存在")
-    return f
-
-
-# ---------------------------------------------------------------------------
-# チェック 16: decision-records.md の Markdown 表構文
-# ---------------------------------------------------------------------------
-
-
-def check_decision_tables(decisions_md: Path = DECISIONS_MD) -> Findings:
-    f = Findings([])
-    text = read_text(decisions_md)
-    checked_rows = 0
-    for heading in (r"^仕様決定", r"^技術方針"):
-        section_text = extract_section(text, heading)
-        if not section_text:
-            f.error(f"decision-records.md に見出し `{heading}` が無い")
-            continue
-        in_table = False
-        seen_blank = False
-        for i, line in enumerate(section_text.splitlines(), 1):
-            s = line.strip()
-            if s.startswith("|"):
-                if seen_blank:
-                    f.error(
-                        f"decision-records.md（{heading} 節内 +{i} 行目）: "
-                        "表の途中に空行があり表が分断されている"
-                    )
-                    seen_blank = False
-                in_table = True
-                if s.startswith("||"):
-                    f.error(
-                        f"decision-records.md（{heading} 節内 +{i} 行目）: "
-                        "行頭に余分な `|`（`||`）がある"
-                    )
-                    continue
-                cells = [c.strip() for c in re.split(r"(?<!\\)\|", s.strip("|"))]
-                if len(cells) != 3:
-                    f.error(
-                        f"decision-records.md（{heading} 節内 +{i} 行目）: "
-                        f"表の列数が 3 ではない（{len(cells)} 列）"
-                    )
-                    continue
-                if not all(re.fullmatch(r":?-{2,}:?", c) for c in cells):
-                    checked_rows += 1
-            elif in_table and not s:
-                seen_blank = True
-    if f.worst() == OK:
-        f.ok(f"仕様決定・技術方針表の全 {checked_rows} 行が 3 列・空行分断なし")
-    return f
-
-
-# ---------------------------------------------------------------------------
-# チェック 17: 実装計画・実装履歴・README のフェーズ整合
-# ---------------------------------------------------------------------------
-
-README_MD = ROOT / "README.md"
-IMPL_PLAN_MD = DOCS_DIR / "implementation-plan.md"
-IMPL_HISTORY_MD = DOCS_DIR / "implementation-history.md"
-PHASE_HEADING_RE = re.compile(r"^###\s+Phase\s+(\d+)：", re.M)
-README_TOTAL_PHASE_RE = re.compile(r"全フェーズ（Phase\s+0〜(\d+)）")
-README_HISTORY_PHASE_RE = re.compile(r"Phase\s+0〜(\d+)\s+の完了済み実装履歴")
-PLAN_HISTORY_PHASE_RE = re.compile(r"Phase\s+0〜(\d+)\s+の完了済み記録")
-
-
-def check_implementation_phases(
-    impl_plan_md: Path = IMPL_PLAN_MD,
-    impl_history_md: Path = IMPL_HISTORY_MD,
-    readme_md: Path = README_MD,
-) -> Findings:
-    f = Findings([])
-    missing_files = [
-        p for p in (impl_history_md, impl_plan_md, readme_md) if not p.is_file()
-    ]
-    if missing_files:
-        for p in missing_files:
-            rel = p.relative_to(ROOT) if p.is_relative_to(ROOT) else p
-            f.error(f"{rel} が見つからない")
-        return f
-
-    history_text = read_text(impl_history_md)
-    plan_text = read_text(impl_plan_md)
-    readme_text = read_text(readme_md)
-
-    history_nums = [int(n) for n in PHASE_HEADING_RE.findall(history_text)]
-    plan_nums = [int(n) for n in PHASE_HEADING_RE.findall(plan_text)]
-
-    if not history_nums:
-        f.error("implementation-history.md に `### Phase N：` 見出しが無い")
-    if not plan_nums:
-        f.error("implementation-plan.md に `### Phase N：` 見出しが無い")
-    if not history_nums or not plan_nums:
-        return f
-
-    counts: dict[int, list[str]] = {}
-    for n in history_nums:
-        counts.setdefault(n, []).append("implementation-history.md")
-    for n in plan_nums:
-        counts.setdefault(n, []).append("implementation-plan.md")
-    for n, locs in sorted(counts.items()):
-        if len(locs) > 1:
-            f.error(f"Phase {n} の見出しが重複している（{', '.join(locs)}）")
-
-    if history_nums != sorted(history_nums):
-        f.error("implementation-history.md の Phase 見出し順が昇順になっていない")
-    if plan_nums != sorted(plan_nums):
-        f.error("implementation-plan.md の Phase 見出し順が昇順になっていない")
-
-    all_nums = sorted(counts)
-    expected = list(range(0, all_nums[-1] + 1))
-    missing = sorted(set(expected) - set(all_nums))
-    if missing:
-        f.error(f"Phase 見出しに連番の抜けがある: {missing}")
-
-    last_all = all_nums[-1]
-    last_hist = max(history_nums)
-    first_plan = min(plan_nums)
-    if last_hist >= first_plan:
-        f.error(
-            f"implementation-history.md の末尾 Phase {last_hist} と "
-            f"implementation-plan.md の先頭 Phase {first_plan} の境界が逆転している"
-        )
-
-    range_checks = [
-        (
-            README_TOTAL_PHASE_RE,
-            readme_text,
-            last_all,
-            "README.md に `全フェーズ（Phase 0〜N）` の表記が無い",
-            "README.md の全フェーズ表記",
-            "実見出しの末尾",
-        ),
-        (
-            README_HISTORY_PHASE_RE,
-            readme_text,
-            last_hist,
-            "README.md に `Phase 0〜N の完了済み実装履歴` の表記が無い",
-            "README.md の実装履歴表記",
-            "implementation-history.md の末尾",
-        ),
-        (
-            PLAN_HISTORY_PHASE_RE,
-            plan_text,
-            last_hist,
-            "implementation-plan.md に `Phase 0〜N の完了済み記録` の表記が無い",
-            "implementation-plan.md の完了済み記録表記",
-            "implementation-history.md の末尾",
-        ),
-    ]
-    for pattern, text, expected_num, missing_msg, label, target_label in range_checks:
-        matches = pattern.findall(text)
-        if not matches:
-            f.error(missing_msg)
-            continue
-        for num_str in matches:
-            if int(num_str) != expected_num:
-                f.error(
-                    f"{label} Phase 0〜{num_str} が {target_label} Phase {expected_num} と不一致"
-                )
-
-    if f.worst() == OK:
-        f.ok(
-            f"Phase 0〜{last_all}（履歴 0〜{last_hist} / "
-            f"計画 {first_plan}〜{max(plan_nums)} / README 表記）が重複・欠番なく一致"
-        )
+        f.ok(f"{checked} 件の Markdown リンクが全て有効")
     return f
 
 
@@ -2219,76 +1685,24 @@ def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
 # ---------------------------------------------------------------------------
 
 
-def check_window_min_width(
-    decisions_md: Path = DECISIONS_MD, tauri_conf: Path = TAURI_CONF
-) -> Findings:
-    f = Findings([])
-
-    # 決定記録側: 「仕様決定」節の EH 行だけから指定値を読む。
-    # 行内には実測幅（540px 等）も並ぶため、バッククートを外したうえで
-    # `minWidth: <数値>` の形に直結する値だけを拾う
-    decisions = read_text(decisions_md)
-    spec_section = extract_section(decisions, r"^仕様決定")
-    spec_values: list[int] = []
-    for row in table_rows(spec_section):
-        if len(row) < 3 or row[0] != "EH":
-            continue
-        m = re.search(r"minWidth\s*:\s*(\d+)", row[2].replace("`", ""))
-        if m:
-            spec_values.append(int(m.group(1)))
-    if len(spec_values) != 1:
-        f.error(
-            f"決定記録の minWidth 指定が {len(spec_values)} 件（1 件であること）"
-        )
-        return f
-    spec = spec_values[0]
-
-    # コード側: tauri.conf.json の本体ウィンドウ（windows 先頭）の minWidth
-    conf = json.loads(read_text(tauri_conf))
-    windows = conf.get("app", {}).get("windows", [])
-    if not windows:
-        f.error("tauri.conf.json に windows 定義が無い")
-        return f
-    actual = windows[0].get("minWidth")
-    if actual is None:
-        f.error("tauri.conf.json の本体ウィンドウに minWidth が無い")
-    elif actual != spec:
-        f.error(f"minWidth が不一致（conf: {actual} / 仕様決定: {spec}）")
-
-    if f.worst() == OK:
-        f.ok(f"本体ウィンドウ minWidth {spec} が仕様決定と一致")
-    return f
-
 # ---------------------------------------------------------------------------
 
 
 def main() -> int:
     checks: list[tuple[str, Findings]] = []
     setting_keys = set(extract_setting_keys())
-    ts_decl_ids, _ = scan_ts_test_ids()
-
-    checks.append(("check 1: コマンド表", check_commands()))
-    checks.append(("check 2: イベント表", check_events()))
+    checks.append(("check 1: コマンド登録と invoke", check_commands()))
+    checks.append(("check 2: emit と listen", check_events()))
     checks.append(("check 4: i18n キー", check_i18n(setting_keys)))
-    checks.append(("check 5: テスト ID", check_test_ids(set(ts_decl_ids))))
-    checks.append(("check 6: 設定キー表", check_settings(setting_keys)))
+    checks.append(("check 5: Rust テスト ID", check_test_ids()))
     checks.append(("check 7: CI 集約ジョブ", check_ci_gate()))
-    checks.append(("check 8: 要件 ID", check_requirement_ids()))
-    checks.append(("check 9: 決定記録 ID", check_decision_ids()))
-    checks.append(("check 10: 設計書節参照", check_design_sections()))
     checks.append(("check 11: .test.ts テスト ID", check_ts_test_ids()))
     checks.append(("check 12: 窓ラベルと capability", check_window_labels()))
     checks.append(("check 13: 拡張・識別子定数", check_extension_constants()))
-    checks.append(("check 14: docs 間リンク", check_doc_links()))
-    checks.append(("check 15: リポジトリ構成ツリー", check_repo_tree()))
-    checks.append(("check 16: 決定記録表構文", check_decision_tables()))
-    checks.append(("check 17: 実装計画フェーズ番号", check_implementation_phases()))
+    checks.append(("check 14: 残存 Markdown リンク", check_doc_links()))
     checks.append(("check 18: テキスト健全性と構文", check_text_and_syntax()))
     checks.append(("check 19: Rust モジュール循環依存・層方向", check_rust_module_cycles()))
     checks.append(("check 20: 開発資産・不変条件整合", check_dev_assets_and_invariants()))
-    checks.append(("check 21: 本体ウィンドウ最小幅", check_window_min_width()))
-    # チェック 3（§8 DDL ↔ 適用後スキーマ）は src-tauri の
-    # ddl_matches_design_section8 テストが担う
 
     has_error = False
     for title, findings in checks:

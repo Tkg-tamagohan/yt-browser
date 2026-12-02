@@ -14,7 +14,7 @@ Phase 38（PR #102）で CI が一度赤になり、自己レビューで 5 件�
 
 - consistency: `python3 -m py_compile scripts/*.py`、
   `python3 -m unittest discover -s scripts -p "test_*.py" -v`、
-  `python3 scripts/check_docs_consistency.py`、
+  `python3 scripts/check_consistency.py`、
   `python3 scripts/bump_version.py --check`、
   `python3 scripts/e2e_dev.py --dry-run`
 - frontend: `pnpm check`（`svelte-check` と `check:js`）・`pnpm test`・`pnpm build`
@@ -45,7 +45,7 @@ pnpm.cmd test; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 pnpm.cmd build; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 python -m py_compile (Get-ChildItem scripts\*.py).FullName; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 python -m unittest discover -s scripts -p "test_*.py" -v; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-python scripts/check_docs_consistency.py; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+python scripts/check_consistency.py; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 python scripts/bump_version.py --check; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 python scripts/e2e_dev.py --dry-run
 ```

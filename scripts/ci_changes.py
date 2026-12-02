@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CI の変更ファイル判定を行い、各ジョブの実行可否フラグを出力する（仕様決定 DQ）。
+"""CI の変更ファイル判定を行い、各ジョブの実行可否フラグを出力する。
 
 GitHub Ruleset の必須ステータスチェック（名前 `CI` / ジョブ `ci-status`）は
 ワークフロー自体が起動して `ci-status` が完了しないと永久 Pending になるため、
@@ -7,8 +7,6 @@ GitHub Ruleset の必須ステータスチェック（名前 `CI` / ジョブ `c
 
 判定はフェイルセーフを原則とし、すべての変更ファイルがドキュメントや
 開発メタファイルの範囲に収まる場合のみビルド・テストジョブをスキップする。
-ただし `docs/design.md` の変更時は、§8 の DDL ブロックを照合する
-`ddl_matches_design_section8` テストを担保するため `rust` ジョブを有効にする。
 変更一覧の取得に失敗した場合や空の場合は安全側へ倒して全ジョブを実行する。
 
 使い方:
@@ -40,7 +38,6 @@ NON_CODE_PREFIXES = (
     ".devin/",
     ".vscode/",
 )
-DESIGN_MD_PATH = "docs/design.md"
 
 
 def normalize_path(path: str) -> str:
@@ -83,11 +80,10 @@ def classify_paths(paths: Sequence[str] | None) -> dict[str, bool]:
         }
 
     has_non_doc = any(not is_doc_or_meta_path(p) for p in normalized)
-    has_design_md = any(p == DESIGN_MD_PATH for p in normalized)
 
     return {
         "run_frontend": has_non_doc,
-        "run_rust": has_non_doc or has_design_md,
+        "run_rust": has_non_doc,
         "run_windows": has_non_doc,
     }
 
