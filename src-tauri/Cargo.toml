@@ -9,7 +9,7 @@ edition = "2021"
 # `_lib` サフィックスは冗長に見えるが、lib 名と bin 名の衝突を避けるために必要。
 # 主に Windows 向けの問題。https://github.com/rust-lang/cargo/issues/8519
 name = "yt_browser_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -36,6 +36,8 @@ tokio = { version = "1", features = [
 url = "2"
 percent-encoding = "2"
 reqwest = { version = "0.12", default-features = false, features = [
+  "gzip",
+  "http2",
   "json",
   "rustls-tls",
 ] }
@@ -88,6 +90,6 @@ tempfile = "3"
 [profile.release]
 codegen-units = 1
 lto = true
-opt-level = 3
+opt-level = "z"
 panic = "abort"
 strip = true

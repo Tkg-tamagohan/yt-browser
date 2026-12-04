@@ -1,5 +1,6 @@
 //! モジュール横断で使う同期系の共有ユーティリティ。
 
+pub(crate) mod http;
 pub(crate) mod perf;
 
 use std::sync::{Mutex, MutexGuard};

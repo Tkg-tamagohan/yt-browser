@@ -322,17 +322,12 @@ pub struct FeedPoller {
 const SHORTS_TIMEOUT: Duration = Duration::from_secs(8);
 
 impl FeedPoller {
-    pub fn new(db: Db, app: AppHandle) -> Arc<Self> {
+    pub fn new(db: Db, app: AppHandle, http: crate::util::http::HttpClients) -> Arc<Self> {
         Arc::new(Self {
             db,
             app,
-            client: reqwest::Client::new(),
-            detect_client: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                // 検出は応答の有無だけ見るため接続確立を短く打ち切る
-                .connect_timeout(Duration::from_secs(5))
-                .build()
-                .expect("リダイレクト非追跡クライアントの生成に失敗"),
+            client: http.standard,
+            detect_client: http.no_redirect,
             sched: Mutex::new(HashMap::new()),
             wake: Notify::new(),
         })
