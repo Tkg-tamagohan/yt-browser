@@ -52,21 +52,27 @@ mod imp {
     /// BUSY 解消を待つ期限。wait_for_socket が存在を確認した直後の一時的な
     /// 混雑を越えられれば十分な値。
     const CONNECT_DEADLINE: Duration = Duration::from_secs(2);
-    const RETRY_INTERVAL: Duration = Duration::from_millis(50);
+    const RETRY_INITIAL: Duration = Duration::from_millis(5);
+    const RETRY_MAX: Duration = Duration::from_millis(50);
 
     pub async fn connect(path: &Path) -> io::Result<(ReadHalf, WriteHalf)> {
         // 名前付きパイプの接続自体は同期 API。
         // 直前の待機プローブや別クライアントがインスタンスを占有していると
-        // ERROR_PIPE_BUSY になるため、期限付きで開き直す。BUSY 以外の失敗は即返す。
+        // ERROR_PIPE_BUSY になるため、段階バックオフ（5ms→10ms→20ms→上限 50ms）で
+        // 期限付きで開き直す。BUSY 以外の失敗は即返す。
         let deadline = std::time::Instant::now() + CONNECT_DEADLINE;
+        let mut backoff = RETRY_INITIAL;
         loop {
             match ClientOptions::new().open(path) {
                 Ok(pipe) => return Ok(tokio::io::split(pipe)),
                 Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
-                    if std::time::Instant::now() >= deadline {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
                         return Err(e);
                     }
-                    tokio::time::sleep(RETRY_INTERVAL).await;
+                    let wait = backoff.min(deadline.saturating_duration_since(now));
+                    tokio::time::sleep(wait).await;
+                    backoff = (backoff * 2).min(RETRY_MAX);
                 }
                 Err(e) => return Err(e),
             }
@@ -170,6 +176,95 @@ impl IpcClient {
                 lock(&self.pending).remove(&request_id);
                 Err(IpcError::Timeout)
             }
+        }
+    }
+
+    /// 複数 JSON コマンドを単一の `write_all` + `flush` でパイプライン送信し、
+    /// 入力順に対応する応答列を返す。
+    /// バッチ全体に単一の `COMMAND_TIMEOUT`（10 秒）を適用し、途中エラー・
+    /// タイムアウト・キャンセル時も `Drop` ガードで未完了 `request_id` を
+    /// `pending` から必ず削除する。
+    pub async fn command_batch(
+        &self,
+        commands: Vec<Vec<Value>>,
+    ) -> Result<Vec<Result<Value, IpcError>>, IpcError> {
+        self.command_batch_with_timeout(commands, COMMAND_TIMEOUT)
+            .await
+    }
+
+    async fn command_batch_with_timeout(
+        &self,
+        commands: Vec<Vec<Value>>,
+        timeout: Duration,
+    ) -> Result<Vec<Result<Value, IpcError>>, IpcError> {
+        if commands.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let count = commands.len();
+        let mut ids = Vec::with_capacity(count);
+        let mut receivers = Vec::with_capacity(count);
+        let mut payload = String::new();
+
+        {
+            let mut map = lock(&self.pending);
+            for args in commands {
+                let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
+                let (tx, rx) = oneshot::channel();
+                map.insert(request_id, tx);
+                ids.push(request_id);
+                receivers.push(rx);
+                payload.push_str(&json!({ "command": args, "request_id": request_id }).to_string());
+                payload.push('\n');
+            }
+        }
+
+        // 登録直後に Drop ガードを張り、以降の await でエラー・タイムアウト・
+        // キャンセルが発生しても未完了 request_id が pending に残留しないようにする。
+        let _guard = PendingBatchGuard {
+            pending: self.pending.clone(),
+            ids,
+        };
+
+        {
+            let mut writer = self.writer.lock().await;
+            writer.write_all(payload.as_bytes()).await?;
+            writer.flush().await?;
+        }
+
+        let results = tokio::time::timeout(timeout, async {
+            let mut out = Vec::with_capacity(receivers.len());
+            for rx in receivers {
+                match rx.await {
+                    Ok(res) => out.push(res),
+                    Err(_) => out.push(Err(IpcError::Closed)),
+                }
+            }
+            out
+        })
+        .await
+        .map_err(|_| IpcError::Timeout)?;
+
+        Ok(results)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_len(&self) -> usize {
+        lock(&self.pending).len()
+    }
+}
+
+/// `command_batch` で登録した `request_id` を終了経路を問わず掃除する Drop ガード。
+struct PendingBatchGuard {
+    pending: Arc<Mutex<PendingMap>>,
+    ids: Vec<u64>,
+}
+
+impl Drop for PendingBatchGuard {
+    fn drop(&mut self) {
+        let mut map = lock(&self.pending);
+        for id in &self.ids {
+            map.remove(id);
         }
     }
 }
@@ -355,6 +450,141 @@ mod tests {
         }
         assert!(saw_disconnect);
     }
+
+    /// IPC-BATCH-01: 複数コマンドを単一バッチで送信し、順不同応答や部分エラーを
+    /// 入力順に復元したうえで pending が空になることを確認する。
+    #[tokio::test]
+    async fn command_batch_preserves_order_and_partial_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("batch.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, mut w) = stream.into_split();
+            let mut lines = BufReader::new(r).lines();
+            let mut reqs = Vec::new();
+            for _ in 0..3 {
+                let line = lines.next_line().await.unwrap().unwrap();
+                reqs.push(serde_json::from_str::<Value>(&line).unwrap());
+            }
+            // わざと逆順で応答し、2 件目だけ mpv エラーにする
+            let replies = [
+                json!({"request_id": reqs[2]["request_id"], "error": "success", "data": "c"}),
+                json!({"request_id": reqs[1]["request_id"], "error": "property unavailable"}),
+                json!({"request_id": reqs[0]["request_id"], "error": "success", "data": 1}),
+            ];
+            for r in replies {
+                w.write_all((r.to_string() + "\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            w.flush().await.unwrap();
+        });
+        let (tx, _rx) = mpsc::channel(8);
+        let client = IpcClient::connect(&sock, tx).await.unwrap();
+        let results = client
+            .command_batch(vec![
+                vec![json!("observe_property"), json!(1), json!("pause")],
+                vec![json!("observe_property"), json!(2), json!("bad-prop")],
+                vec![json!("observe_property"), json!(3), json!("volume")],
+            ])
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].as_ref().unwrap(), &json!(1));
+        assert!(matches!(results[1], Err(IpcError::Mpv(ref m)) if m == "property unavailable"));
+        assert_eq!(results[2].as_ref().unwrap(), &json!("c"));
+        assert_eq!(client.pending_len(), 0);
+        server.await.unwrap();
+    }
+
+    /// IPC-BATCH-02: 空バッチは通信せず空 Vec を返す。
+    #[tokio::test]
+    async fn command_batch_empty_returns_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("batch-empty.sock");
+        let _listener = UnixListener::bind(&sock).unwrap();
+        let (tx, _rx) = mpsc::channel(8);
+        let client = IpcClient::connect(&sock, tx).await.unwrap();
+        let res = client.command_batch(Vec::new()).await.unwrap();
+        assert!(res.is_empty());
+        assert_eq!(client.pending_len(), 0);
+    }
+
+    /// IPC-BATCH-03: バッチ全体タイムアウト時に Err(IpcError::Timeout) を返し、
+    /// Drop ガードで未完了 request_id をすべて pending から削除する。
+    #[tokio::test]
+    async fn command_batch_timeout_cleans_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("batch-timeout.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let (got_tx, got_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, _w) = stream.into_split();
+            let mut lines = BufReader::new(r).lines();
+            let _ = lines.next_line().await.unwrap();
+            let _ = lines.next_line().await.unwrap();
+            let _ = got_tx.send(());
+            let _ = release_rx.await;
+        });
+        let (tx, _rx) = mpsc::channel(8);
+        let client = IpcClient::connect(&sock, tx).await.unwrap();
+        let err = client
+            .command_batch_with_timeout(
+                vec![
+                    vec![json!("observe_property"), json!(1), json!("pause")],
+                    vec![json!("observe_property"), json!(2), json!("volume")],
+                ],
+                Duration::from_millis(50),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IpcError::Timeout));
+        assert_eq!(client.pending_len(), 0);
+        let _ = got_rx.await;
+        let _ = release_tx.send(());
+        server.await.unwrap();
+    }
+
+    /// IPC-BATCH-04: in-flight の command_batch future がキャンセル（drop）されたとき、
+    /// Drop ガードで未完了 request_id をすべて pending から削除する。
+    #[tokio::test]
+    async fn command_batch_cancel_drops_pending_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("batch-cancel.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let (got_tx, got_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, _w) = stream.into_split();
+            let mut lines = BufReader::new(r).lines();
+            let _ = lines.next_line().await.unwrap();
+            let _ = lines.next_line().await.unwrap();
+            let _ = got_tx.send(());
+            let _ = release_rx.await;
+        });
+        let (tx, _rx) = mpsc::channel(8);
+        let client = Arc::new(IpcClient::connect(&sock, tx).await.unwrap());
+        let c = client.clone();
+        let handle = tokio::spawn(async move {
+            let _ = c
+                .command_batch(vec![
+                    vec![json!("observe_property"), json!(1), json!("pause")],
+                    vec![json!("observe_property"), json!(2), json!("volume")],
+                ])
+                .await;
+        });
+        got_rx.await.unwrap();
+        assert_eq!(client.pending_len(), 2);
+        handle.abort();
+        let _ = handle.await;
+        assert_eq!(client.pending_len(), 0);
+        let _ = release_tx.send(());
+        server.await.unwrap();
+    }
 }
 
 /// Unix 版 tests と同じ 3 ケースを NamedPipeServer で検証する。
@@ -491,5 +721,133 @@ mod tests {
             }
         }
         assert!(saw_disconnect);
+    }
+
+    /// IPC-BATCH-01: Windows 名前付きパイプ上で複数コマンドを単一バッチ送信し、
+    /// 順不同応答や部分エラーを入力順に復元したうえで pending が空になることを確認する。
+    #[tokio::test]
+    async fn command_batch_preserves_order_and_partial_errors() {
+        let pipe = pipe_path();
+        let server = ServerOptions::new().create(&pipe).unwrap();
+        let server_task = tokio::spawn(async move {
+            server.connect().await.unwrap();
+            let (r, mut w) = tokio::io::split(server);
+            let mut lines = BufReader::new(r).lines();
+            let mut reqs = Vec::new();
+            for _ in 0..3 {
+                let line = lines.next_line().await.unwrap().unwrap();
+                reqs.push(serde_json::from_str::<Value>(&line).unwrap());
+            }
+            let replies = [
+                json!({"request_id": reqs[2]["request_id"], "error": "success", "data": "c"}),
+                json!({"request_id": reqs[1]["request_id"], "error": "property unavailable"}),
+                json!({"request_id": reqs[0]["request_id"], "error": "success", "data": 1}),
+            ];
+            for r in replies {
+                w.write_all((r.to_string() + "\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            w.flush().await.unwrap();
+        });
+        let (tx, _rx) = mpsc::channel(8);
+        let client = IpcClient::connect(&pipe, tx).await.unwrap();
+        let results = client
+            .command_batch(vec![
+                vec![json!("observe_property"), json!(1), json!("pause")],
+                vec![json!("observe_property"), json!(2), json!("bad-prop")],
+                vec![json!("observe_property"), json!(3), json!("volume")],
+            ])
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].as_ref().unwrap(), &json!(1));
+        assert!(matches!(results[1], Err(IpcError::Mpv(ref m)) if m == "property unavailable"));
+        assert_eq!(results[2].as_ref().unwrap(), &json!("c"));
+        assert_eq!(client.pending_len(), 0);
+        server_task.await.unwrap();
+    }
+
+    /// IPC-BATCH-02: 空バッチは通信せず空 Vec を返す。
+    #[tokio::test]
+    async fn command_batch_empty_returns_empty() {
+        let pipe = pipe_path();
+        let _server = ServerOptions::new().create(&pipe).unwrap();
+        let (tx, _rx) = mpsc::channel(8);
+        let client = IpcClient::connect(&pipe, tx).await.unwrap();
+        let res = client.command_batch(Vec::new()).await.unwrap();
+        assert!(res.is_empty());
+        assert_eq!(client.pending_len(), 0);
+    }
+
+    /// IPC-BATCH-03: バッチ全体タイムアウト時に Err(IpcError::Timeout) を返し、
+    /// Drop ガードで未完了 request_id をすべて pending から削除する。
+    #[tokio::test]
+    async fn command_batch_timeout_cleans_pending() {
+        let pipe = pipe_path();
+        let server = ServerOptions::new().create(&pipe).unwrap();
+        let (got_tx, got_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move {
+            server.connect().await.unwrap();
+            let mut lines = BufReader::new(server).lines();
+            let _ = lines.next_line().await.unwrap();
+            let _ = lines.next_line().await.unwrap();
+            let _ = got_tx.send(());
+            let _ = release_rx.await;
+        });
+        let (tx, _rx) = mpsc::channel(8);
+        let client = IpcClient::connect(&pipe, tx).await.unwrap();
+        let err = client
+            .command_batch_with_timeout(
+                vec![
+                    vec![json!("observe_property"), json!(1), json!("pause")],
+                    vec![json!("observe_property"), json!(2), json!("volume")],
+                ],
+                Duration::from_millis(50),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IpcError::Timeout));
+        assert_eq!(client.pending_len(), 0);
+        let _ = got_rx.await;
+        let _ = release_tx.send(());
+        server_task.await.unwrap();
+    }
+
+    /// IPC-BATCH-04: in-flight の command_batch future がキャンセル（drop）されたとき、
+    /// Drop ガードで未完了 request_id をすべて pending から削除する。
+    #[tokio::test]
+    async fn command_batch_cancel_drops_pending_entries() {
+        let pipe = pipe_path();
+        let server = ServerOptions::new().create(&pipe).unwrap();
+        let (got_tx, got_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move {
+            server.connect().await.unwrap();
+            let mut lines = BufReader::new(server).lines();
+            let _ = lines.next_line().await.unwrap();
+            let _ = lines.next_line().await.unwrap();
+            let _ = got_tx.send(());
+            let _ = release_rx.await;
+        });
+        let (tx, _rx) = mpsc::channel(8);
+        let client = Arc::new(IpcClient::connect(&pipe, tx).await.unwrap());
+        let c = client.clone();
+        let handle = tokio::spawn(async move {
+            let _ = c
+                .command_batch(vec![
+                    vec![json!("observe_property"), json!(1), json!("pause")],
+                    vec![json!("observe_property"), json!(2), json!("volume")],
+                ])
+                .await;
+        });
+        got_rx.await.unwrap();
+        assert_eq!(client.pending_len(), 2);
+        handle.abort();
+        let _ = handle.await;
+        assert_eq!(client.pending_len(), 0);
+        let _ = release_tx.send(());
+        server_task.await.unwrap();
     }
 }
