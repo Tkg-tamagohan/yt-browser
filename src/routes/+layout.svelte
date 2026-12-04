@@ -24,6 +24,7 @@
     dismissUpdate,
   } from "$lib/updater.svelte";
   import { initUiPrefs } from "$lib/ui-prefs";
+  import { markDomContentLoaded } from "$lib/perf";
   import playerIcon from "$lib/icons/player.svg?raw";
   import playerFilledIcon from "$lib/icons/player-filled.svg?raw";
   import feedIcon from "$lib/icons/feed.svg?raw";
@@ -52,6 +53,18 @@
   // isChatPopup のガードは掛けない
   $effect(() => initUiPrefs());
 
+  // 起動計測フック（M3、Issue #236）および起動時の自動更新確認（FR-15、仕様決定 AB）。
+  // YB_PERF_LOG=1 計測時は自動更新チェックによる外部通信の混入を抑止し、
+  // 通常起動時は perf_mark 応答直後に checkForUpdateAtStartup() を実行する
+  $effect(() => {
+    if (isChatPopup) return;
+    markDomContentLoaded((perfEnabled) => {
+      if (!perfEnabled) {
+        checkForUpdateAtStartup();
+      }
+    });
+  });
+
   // 追従ヘッダーの実測高さを CSS 変数へ反映し、QueuePanel や設定画面の
   // 追従右ペインがフォント変更時にもヘッダー裏へ潜り込まないようにする（FR-89）
   let navHeight = $state(48);
@@ -71,13 +84,6 @@
   $effect(() => {
     if (isChatPopup) return;
     return initDeepLinks();
-  });
-
-  // 起動時の自動更新確認（FR-15、仕様決定 AB）。更新検出時のみ
-  // 下の確認ダイアログが出る
-  $effect(() => {
-    if (isChatPopup) return;
-    checkForUpdateAtStartup();
   });
 
   // ライブ待機（FR-44、仕様決定 BT）。一覧の初期取得と

@@ -29,6 +29,8 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 pub enum SponsorError {
     #[error("SponsorBlock API への接続に失敗: {0}")]
     Http(#[from] reqwest::Error),
+    #[error("SponsorBlock API の応答解析に失敗: {0}")]
+    Json(#[from] serde_json::Error),
 }
 
 /// カテゴリごとの動作。既定は `Off`（何もしない）。
@@ -144,9 +146,15 @@ pub async fn fetch_segments(
         .send()
         .await?;
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        crate::util::perf::log_http_rx("sponsor", 404, resp.content_length(), 0);
         return Ok(Vec::new());
     }
-    let segs = resp.error_for_status()?.json::<Vec<ApiSegment>>().await?;
+    let resp = resp.error_for_status()?;
+    let status = resp.status().as_u16();
+    let content_len = resp.content_length();
+    let bytes = resp.bytes().await?;
+    crate::util::perf::log_http_rx("sponsor", status, content_len, bytes.len());
+    let segs = serde_json::from_slice::<Vec<ApiSegment>>(&bytes)?;
     let by_cat: HashMap<&str, CategoryAction> = wanted.into_iter().collect();
     Ok(segs
         .into_iter()

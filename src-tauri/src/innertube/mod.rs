@@ -24,6 +24,8 @@ const API_BASE: &str = "https://www.youtube.com/youtubei/v1";
 pub enum InnerTubeError {
     #[error("InnerTube への接続に失敗: {0}")]
     Http(#[from] reqwest::Error),
+    #[error("InnerTube の応答解析に失敗: {0}")]
+    Json(#[from] serde_json::Error),
     #[error("InnerTube がエラー応答を返した: {0}")]
     Status(reqwest::StatusCode),
     #[error("watch ページから {0} を抽出できなかった")]
@@ -144,13 +146,11 @@ impl InnerTube {
         if let Some(c) = lock(&self.cfg).clone() {
             return Ok(c);
         }
-        let html = self
-            .client
-            .get(self.ytcfg_url())
-            .send()
-            .await?
-            .text()
-            .await?;
+        let resp = self.client.get(self.ytcfg_url()).send().await?;
+        let status = resp.status().as_u16();
+        let content_len = resp.content_length();
+        let html = resp.text().await?;
+        crate::util::perf::log_http_rx("innertube_cfg", status, content_len, html.len());
         let cfg = Self::extract_cfg(&html)?;
         *lock(&self.cfg) = Some(cfg.clone());
         Ok(cfg)
@@ -167,7 +167,18 @@ impl InnerTube {
             let url = format!("{}/{endpoint}?key={}", self.api_base(), cfg.api_key);
             let res = self.client.post(&url).json(&body).send().await?;
             if res.status().is_success() {
-                return Ok(res.json::<Value>().await?);
+                let status = res.status().as_u16();
+                let content_len = res.content_length();
+                let bytes = res.bytes().await?;
+                if crate::util::perf::enabled() {
+                    crate::util::perf::log_http_rx(
+                        &format!("innertube_{endpoint}"),
+                        status,
+                        content_len,
+                        bytes.len(),
+                    );
+                }
+                return Ok(serde_json::from_slice::<Value>(&bytes)?);
             }
             let status = res.status();
             // 認証系の失敗はキャッシュが腐った可能性があるので一度だけ再取得
@@ -239,7 +250,12 @@ impl InnerTube {
     /// 指定動画の watch ページ HTML を取得する（チャットの初期継続トークン用）。
     pub async fn watch_html(&self, video_id: &str) -> Result<String, InnerTubeError> {
         let url = format!("https://www.youtube.com/watch?v={video_id}");
-        Ok(self.client.get(&url).send().await?.text().await?)
+        let resp = self.client.get(&url).send().await?;
+        let status = resp.status().as_u16();
+        let content_len = resp.content_length();
+        let html = resp.text().await?;
+        crate::util::perf::log_http_rx("innertube_watch", status, content_len, html.len());
+        Ok(html)
     }
 
     /// `live_chat/get_live_chat`（設計書 §6.2）。continuation で差分アクションと

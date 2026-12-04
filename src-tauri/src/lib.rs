@@ -84,15 +84,30 @@ fn init_tracing(log_dir: Option<PathBuf>) -> Option<WorkerGuard> {
     guard
 }
 
+/// `YB_PERF_LOG=1` かつ `YB_PERF_DATA_DIR` 指定時の隔離ベンチマーク用データディレクトリを返す。
+fn perf_isolated_data_dir() -> Option<PathBuf> {
+    if !util::perf::enabled() {
+        return None;
+    }
+    std::env::var_os("YB_PERF_DATA_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let app = tauri::Builder::default()
+    util::perf::mark_process_start();
+    let isolated_perf = perf_isolated_data_dir().is_some();
+    let mut builder = tauri::Builder::default();
+    if !isolated_perf {
         // single-instance は他プラグインより先に登録する。
         // deep link 経由の 2 つ目の起動はここで抑制し、argv の URL を
         // 既存プロセスへ転送する（FR-17、仕様決定 AC）
-        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             deep_link::handle_argv(app, &argv);
-        }))
+        }));
+    }
+    let app = builder
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -108,18 +123,30 @@ pub fn run() {
         // capabilities では open/save/message（確認ダイアログ）のみ許可する
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let dir = app.path().app_data_dir()?;
+            let setup_start_ms = util::perf::elapsed_ms();
+            let isolated_dir = perf_isolated_data_dir();
+            let isolated_perf = isolated_dir.is_some();
+            let dir = match isolated_dir {
+                Some(p) => p,
+                None => app.path().app_data_dir()?,
+            };
             std::fs::create_dir_all(&dir)?;
-            let log_dir = app.path().app_log_dir().ok();
+            let log_dir = if isolated_perf {
+                Some(dir.join("logs"))
+            } else {
+                app.path().app_log_dir().ok()
+            };
             let log_guard = init_tracing(log_dir.clone());
+            util::perf::log_startup_phase("setup_start", setup_start_ms, None);
             app.manage(log_guard);
             let db = db::Db::connect(&dir.join("yt-browser.db"))
                 .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })?;
+            util::perf::log_startup_phase("db_ready", util::perf::elapsed_ms(), None);
             tracing::info!(path = %dir.display(), "DB 接続を確立");
             app.manage(db.clone());
 
             // Chrome 拡張の Native Messaging ホスト定義を冪等に自己登録する（仕様決定 AH・DM）
-            let suppress_nm = cfg!(debug_assertions)
+            let suppress_nm = (cfg!(debug_assertions) || util::perf::enabled())
                 && std::env::var_os("YB_DEV_NO_NM").is_some_and(|v| v == "1");
             if suppress_nm {
                 tracing::info!("YB_DEV_NO_NM=1 のため Native Messaging 登録を省略する");
@@ -127,8 +154,12 @@ pub fn run() {
                 native_host::register(app.path().config_dir().ok(), &dir);
             }
 
-            // mpv の IPC ソケット置き場。runtime_dir が取れない環境では app_data 配下に退避する
-            let socket_dir = app.path().runtime_dir().unwrap_or_else(|_| dir.join("run"));
+            // mpv の IPC ソケット置き場。隔離ベンチ時は dir/run へ固定し本番 runtime_dir と分離する
+            let socket_dir = if isolated_perf {
+                dir.join("run")
+            } else {
+                app.path().runtime_dir().unwrap_or_else(|_| dir.join("run"))
+            };
             std::fs::create_dir_all(&socket_dir)?;
 
             // ホイール分岐スクリプトを app_data へ書き出す（設計書 §4.2、--script で読ませる）。
@@ -269,7 +300,34 @@ pub fn run() {
             app.manage(poller.clone());
             // 起動時の自動既読（FR-64、仕様決定 CO）。設定が無効なら何もしない
             poller.apply_auto_read();
-            tauri::async_runtime::spawn(poller.run());
+            let perf_m2_refresh = isolated_perf
+                && std::env::var_os("YB_PERF_M2_REFRESH").is_some_and(|v| v == "1");
+            if perf_m2_refresh {
+                let m2_poller = poller.clone();
+                let m2_innertube = innertube.clone();
+                tauri::async_runtime::spawn(async move {
+                    m2_poller.poll_due().await;
+                    match m2_innertube.related("jNQXAC9IVRw").await {
+                        Ok(_) => {
+                            util::perf::log_startup_phase(
+                                "m2_done",
+                                util::perf::elapsed_ms(),
+                                None,
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "M2 ベンチの InnerTube 取得に失敗");
+                            util::perf::log_startup_phase(
+                                "m2_error",
+                                util::perf::elapsed_ms(),
+                                None,
+                            );
+                        }
+                    }
+                });
+            } else {
+                tauri::async_runtime::spawn(poller.run());
+            }
 
             // メタの遅延解決ワーカー（Phase 62、FR-53・FR-56・FR-57・FR-98、
             // 仕様決定 CD・CG・CH・ED）。投稿日時・kind の欠けた videos 行を
@@ -282,7 +340,9 @@ pub fn run() {
                 innertube.clone(),
             );
             app.manage(meta_resolver.clone());
-            tauri::async_runtime::spawn(meta_resolver.run());
+            if !perf_m2_refresh {
+                tauri::async_runtime::spawn(meta_resolver.run());
+            }
 
             // ライブ配信待機のポーラー（FR-44・FR-98、仕様決定 BT・ED）。
             // DB の待機リストを復元し、予定時刻に応じた間隔で YouTube Data API v3
@@ -290,18 +350,40 @@ pub fn run() {
             let live_wait =
                 livewait::LiveWaitPoller::new(db, app.handle().clone(), ytapi, innertube);
             app.manage(live_wait.clone());
-            tauri::async_runtime::spawn(live_wait.run());
+            if !perf_m2_refresh {
+                tauri::async_runtime::spawn(live_wait.run());
+            }
 
             // deep link の保留バッファと cold start 分の取り込み。
             // 起動中への転送は single-instance のコールバック側が担う。
-            // PendingOpenUrls 登録後に Native Messaging 向けローカル IPC を待ち受ける
+            // PendingOpenUrls 登録後に Native Messaging 向けローカル IPC を待ち受ける。
+            // 隔離ベンチマーク時は本番の Named Pipe / Unix ソケットと競合しないよう起動しない。
             app.manage(deep_link::PendingOpenUrls::new());
-            native_host::start_ipc_listener(app.handle().clone(), &dir);
+            if !isolated_perf {
+                native_host::start_ipc_listener(app.handle().clone(), &dir);
+            }
             if let Ok(Some(urls)) = app.deep_link().get_current() {
                 for url in urls {
                     deep_link::handle_open_url(app.handle(), url.as_str());
                 }
             }
+            if isolated_perf {
+                if let Some(vid) = std::env::var("YB_PERF_M4_VIDEO_ID")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    let app_handle = app.handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        let players = app_handle.state::<mpv::PlayerManager>();
+                        if let Err(e) = players.play(&vid, 0.0, None, false).await {
+                            tracing::warn!(video_id = %vid, error = %e, "M4 ベンチ再生開始に失敗");
+                            util::perf::log_startup_phase("m4_error", util::perf::elapsed_ms(), None);
+                        }
+                    });
+                }
+            }
+            util::perf::log_startup_phase("setup_done", util::perf::elapsed_ms(), None);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -399,12 +481,13 @@ pub fn run() {
             commands::db_cleanup_orphans,
             commands::diag_export,
             commands::diag_open_log_dir,
+            commands::perf_mark,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
 
     // アプリ終了時に全 mpv インスタンスを停止する
-    app.run(|handle, event| {
+    app.run(move |handle, event| {
         if matches!(event, tauri::RunEvent::Exit) {
             if let Some(manager) = handle.try_state::<mpv::PlayerManager>() {
                 tauri::async_runtime::block_on(manager.close_all());
@@ -412,9 +495,12 @@ pub fn run() {
             if let Some(poller) = handle.try_state::<std::sync::Arc<chat::ChatPoller>>() {
                 poller.stop_all();
             }
-            // 正常終了ではローカル IPC のソケット残骸を残さない
-            if let Ok(dir) = handle.path().app_data_dir() {
-                native_host::cleanup_ipc_endpoint(&dir);
+            // 正常終了ではローカル IPC のソケット残骸を残さない。
+            // 隔離ベンチマーク時は IPC リスナを起動していないため本番ソケットへ触らない。
+            if !isolated_perf {
+                if let Ok(dir) = handle.path().app_data_dir() {
+                    native_host::cleanup_ipc_endpoint(&dir);
+                }
             }
         }
     });

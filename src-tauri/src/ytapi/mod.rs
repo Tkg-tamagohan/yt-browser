@@ -829,6 +829,7 @@ impl YtApi {
         };
 
         let status = resp.status();
+        let content_len = resp.content_length();
         let bytes = match resp.bytes().await {
             Ok(b) => b,
             Err(e) => {
@@ -844,6 +845,7 @@ impl YtApi {
                 return Err(YtApiError::Http(e));
             }
         };
+        crate::util::perf::log_http_rx("ytapi", status.as_u16(), content_len, bytes.len());
         if status.is_success() {
             let value = serde_json::from_slice::<Value>(&bytes)?;
             if mutate_saved_state {

@@ -305,6 +305,50 @@ pub async fn db_cleanup_orphans(db: State<'_, Db>) -> Result<u64, UiError> {
         .map_err(|e| UiError::internal(format!("ワーカーが中断しました: {e}")))??)
 }
 
+/// `perf_mark` の戻り値（Phase 0 / Issue #236）。
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PerfMarkResponse {
+    pub enabled: bool,
+    pub m6_items: Option<usize>,
+    pub m6_runs: Option<usize>,
+}
+
+/// Phase 0 計測フック（Issue #236 / M3・M6）。
+/// `YB_PERF_LOG=1` 指定時のみ起動・描画の経過ミリ秒を記録し、M6 自動計測設定を返す。
+/// 未指定時は即座に `enabled: false` を返す。
+#[tauri::command]
+pub fn perf_mark(phase: String, client_ms: Option<f64>) -> PerfMarkResponse {
+    if !crate::util::perf::enabled() {
+        return PerfMarkResponse {
+            enabled: false,
+            m6_items: None,
+            m6_runs: None,
+        };
+    }
+    crate::util::perf::log_startup_phase(&phase, crate::util::perf::elapsed_ms(), client_ms);
+    let m6_items = if phase == "dom_content_loaded" {
+        std::env::var("YB_PERF_M6_ITEMS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+    } else {
+        None
+    };
+    let m6_runs = m6_items.map(|_| {
+        std::env::var("YB_PERF_M6_RUNS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(5)
+    });
+    PerfMarkResponse {
+        enabled: true,
+        m6_items,
+        m6_runs,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

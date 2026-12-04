@@ -143,6 +143,11 @@ pub(super) async fn event_pump(player: Arc<MpvPlayer>, mut rx: mpsc::Receiver<Ip
                     // 新ファイルのロード完了。replace 予約の取りこぼしを掃除し、
                     // オープン完了として loadfile 猶予を終わらせる。
                     // 回復判定の基準時刻とループ連続エラー回数もここで更新する（仕様決定 BE・EA）
+                    if crate::util::perf::enabled() {
+                        if let Some(ttff_ms) = player.take_play_requested_elapsed_ms() {
+                            crate::util::perf::log_mpv_file_loaded(player.instance_id(), ttff_ms);
+                        }
+                    }
                     player.terminal.on_file_loaded();
                     lock(&player.armed).reset_error_streak();
                     player.end_loading();

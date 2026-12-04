@@ -239,7 +239,9 @@ pub async fn fetch_feed(
     }
     let resp = req.send().await?;
     let status = resp.status();
+    let content_len = resp.content_length();
     if status == reqwest::StatusCode::NOT_MODIFIED {
+        crate::util::perf::log_http_rx("feed_rss", status.as_u16(), content_len, 0);
         return Ok(FetchOutcome::NotModified);
     }
     if status == reqwest::StatusCode::NOT_FOUND {
@@ -258,6 +260,7 @@ pub async fn fetch_feed(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
     let body = resp.text().await?;
+    crate::util::perf::log_http_rx("feed_rss", status.as_u16(), content_len, body.len());
     Ok(FetchOutcome::Parsed {
         feed: parse_atom(&body)?,
         etag,
@@ -343,6 +346,13 @@ impl FeedPoller {
         if video_ids.is_empty() {
             return;
         }
+        // M2 ベンチマーク実行時は RSS 取得と並列の shorts 判定・メタ解決を抑止し、
+        // Wire バイト数への非決定的混入を防ぐ。
+        if crate::util::perf::enabled()
+            && std::env::var_os("YB_PERF_M2_REFRESH").is_some_and(|v| v == "1")
+        {
+            return;
+        }
         if let Some(r) = self
             .app
             .try_state::<Arc<crate::metaresolve::MetaResolver>>()
@@ -408,12 +418,13 @@ impl FeedPoller {
                 _ = self.wake.notified() => {},
                 _ = tokio::time::sleep(TICK) => {},
             }
+            crate::util::perf::log_wakeup("FeedPoller");
             self.poll_due().await;
         }
     }
 
     /// 期限の来たチャンネルをすべて処理する。戻り値は新着件数の合計。
-    async fn poll_due(&self) {
+    pub(crate) async fn poll_due(&self) {
         let targets = match self.db.channel_poll_targets() {
             Ok(t) => t,
             Err(e) => {

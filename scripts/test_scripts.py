@@ -13,6 +13,7 @@
   SC-09: e2e_smoke のページ定義整合確認
   SC-10: release.yml / ci.yml の Windows コード署名セキュリティ契約
   SC-11: Ubuntu ランナー版固定・ci_changes 実在パス・invariants.json path_globs
+  SC-12: bench_baseline のパーサ・集計・シード DB・ローカルモック M2 計測
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ REPO_ROOT = SCRIPTS_DIR.parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import bench_baseline  # noqa: E402
 import bump_version  # noqa: E402
 import cdp_client  # noqa: E402
 import check_consistency as cdc  # noqa: E402
@@ -2801,6 +2803,231 @@ class TestInvariantsAndWorkflowContracts(unittest.TestCase):
                         1,
                         f"{q_name} の path_globs `{pattern}` に一致する実ファイルが無い",
                     )
+
+
+class TestBenchBaseline(unittest.TestCase):
+    """SC-12: bench_baseline のパーサ・集計・シード DB・ローカルモック M2 計測。"""
+
+    def test_parse_perf_jsonl_and_summarizers(self) -> None:
+        log_text = "\n".join(
+            [
+                "2026-12-04T08:00:00Z INFO yb_perf: YB_PERF "
+                + json.dumps({"event": "startup", "ts_ms": 10.0, "data": {"phase": "setup_start", "elapsed_ms": 10.0}}),
+                json.dumps({"event": "startup", "ts_ms": 42.5, "data": {"phase": "db_ready", "elapsed_ms": 42.5}}),
+                json.dumps({"event": "startup", "ts_ms": 95.0, "data": {"phase": "setup_done", "elapsed_ms": 95.0}}),
+                json.dumps({"event": "startup", "ts_ms": 310.2, "data": {"phase": "dom_content_loaded", "elapsed_ms": 310.2, "client_ms": 150.1}}),
+                json.dumps({"event": "http_rx", "ts_ms": 400.0, "data": {"source": "feed_rss", "status": 200, "content_length": 1200, "body_bytes": 1200}}),
+                json.dumps({"event": "http_rx", "ts_ms": 410.0, "data": {"source": "ytapi", "status": 200, "content_length": None, "body_bytes": 800}}),
+                json.dumps({"event": "mpv_launch", "ts_ms": 500.0, "data": {"socket_ready_ms": 62.5, "observe_done_ms": 112.5}}),
+                json.dumps({"event": "mpv_file_loaded", "ts_ms": 1900.0, "data": {"instance_id": 1, "ttff_ms": 1450.0}}),
+                json.dumps({"event": "wakeup", "ts_ms": 60_000.0, "data": {"worker": "FeedPoller"}}),
+                json.dumps({"event": "wakeup", "ts_ms": 150_000.0, "data": {"worker": "FeedPoller"}}),
+                json.dumps({"event": "wakeup", "ts_ms": 200_000.0, "data": {"worker": "LiveWaitPoller"}}),
+                json.dumps({"event": "wakeup", "ts_ms": 430_000.0, "data": {"worker": "MetaResolver"}}),
+            ]
+        )
+        records = bench_baseline.parse_perf_jsonl(log_text)
+        self.assertEqual(len(records), 12)
+
+        m2 = bench_baseline.summarize_m2_logs(records)
+        self.assertEqual(m2["requests"], 2)
+        self.assertEqual(m2["total_body_bytes"], 2000)
+        self.assertEqual(m2["total_content_length_bytes"], 2000)
+
+        m3 = bench_baseline.summarize_m3_run(records)
+        self.assertEqual(m3["setup_start_ms"], 10.0)
+        self.assertEqual(m3["db_ready_ms"], 42.5)
+        self.assertEqual(m3["setup_done_ms"], 95.0)
+        self.assertEqual(m3["dom_content_loaded_ms"], 310.2)
+        self.assertEqual(m3["dom_content_loaded_client_ms"], 150.1)
+
+        m4 = bench_baseline.summarize_m4_run(records)
+        self.assertEqual(m4["socket_ready_ms"], 62.5)
+        self.assertEqual(m4["observe_done_ms"], 112.5)
+        self.assertEqual(m4["ipc_observe_delta_ms"], 50.0)
+        self.assertEqual(m4["ttff_ms"], 1450.0)
+
+        m5 = bench_baseline.summarize_m5_window(records, warmup_ms=120_000.0, window_ms=300_000.0)
+        self.assertEqual(m5["total_wakeups"], 2)
+        self.assertEqual(m5["by_worker"], {"FeedPoller": 1, "LiveWaitPoller": 1})
+        self.assertEqual(m5["wakeups_per_min"], 0.4)
+
+    def test_memory_parsers_and_metric_selection(self) -> None:
+        smaps = "Rss:              12345 kB\nPss:               8192 kB\nPss_Anon:          4096 kB\n"
+        self.assertEqual(bench_baseline.parse_linux_smaps_rollup_pss_bytes(smaps), 8192 * 1024)
+
+        win_mem = bench_baseline.parse_windows_memory_json(
+            json.dumps({
+                "process_count": 3,
+                "pids": [100, 200, 300],
+                "working_set_bytes": 100 * 1024 * 1024,
+                "private_bytes": 80 * 1024 * 1024,
+            })
+        )
+        self.assertEqual(win_mem["process_count"], 3)
+        self.assertEqual(win_mem["working_set_mib"], 100.0)
+        self.assertEqual(win_mem["private_mib"], 80.0)
+
+        self.assertEqual(bench_baseline.parse_metric_selection("all"), list(bench_baseline.ALL_METRICS))
+        self.assertEqual(bench_baseline.parse_metric_selection("m1, m3, m1"), ["m1", "m3"])
+        with self.assertRaises(ValueError):
+            bench_baseline.parse_metric_selection("m99")
+
+    def test_seed_feed_db_and_mock_m2_proxy(self) -> None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "yt-browser.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.executescript(
+                """
+                CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE channels (
+                    channel_id TEXT PRIMARY KEY, title TEXT NOT NULL, thumbnail_url TEXT,
+                    subscribed_at TEXT NOT NULL, last_polled_at TEXT
+                );
+                CREATE TABLE videos (
+                    video_id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, channel_title TEXT,
+                    title TEXT NOT NULL, thumbnail_url TEXT, published_at TEXT, duration_sec INTEGER,
+                    kind TEXT NOT NULL, is_read INTEGER NOT NULL, first_seen_at TEXT NOT NULL,
+                    ingested INTEGER NOT NULL, kind_state INTEGER NOT NULL, meta_checked INTEGER NOT NULL
+                );
+                """
+            )
+            conn.close()
+            bench_baseline.seed_feed_db(db_path, count=500, channel_count=20)
+            conn = sqlite3.connect(str(db_path))
+            v_count = conn.execute("SELECT COUNT(*) FROM videos WHERE is_read = 0 AND ingested = 1").fetchone()[0]
+            c_count = conn.execute("SELECT COUNT(*) FROM channels").fetchone()[0]
+            conn.close()
+            self.assertEqual(v_count, 500)
+            self.assertEqual(c_count, 20)
+
+        m2_res = bench_baseline.measure_m2(runs=1, mock=True)
+        self.assertEqual(m2_res["status"], "ok")
+        self.assertEqual(m2_res["mode"], "mock")
+        self.assertGreater(m2_res["median_wire_rx_bytes"], 0)
+        self.assertEqual(m2_res["runs"][0]["rss_ok"], 20)
+        self.assertTrue(m2_res["runs"][0]["search_ok"])
+
+    def test_wire_proxy_large_payload_and_fail_closed_helpers(self) -> None:
+        import os
+        import socketserver
+        import urllib.request
+
+        # 1. 大容量（4 MiB）応答が BlockingIOError で途中切断されず完全中継されること
+        payload = b"A" * (4 * 1024 * 1024)
+
+        class _BigHandler(socketserver.BaseRequestHandler):
+            def handle(self) -> None:
+                self.request.recv(4096)
+                header = (
+                    f"HTTP/1.1 200 OK\r\nContent-Length: {len(payload)}\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode("ascii")
+                self.request.sendall(header + payload)
+
+        class _BigServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        srv = _BigServer(("127.0.0.1", 0), _BigHandler)
+        srv_port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with bench_baseline.WireCountingProxy() as proxy:
+                opener = urllib.request.build_opener(
+                    urllib.request.ProxyHandler({"http": proxy.url})
+                )
+                with opener.open(f"http://127.0.0.1:{srv_port}/big", timeout=15) as r:
+                    got = r.read()
+                wire = proxy.stats.reset()
+            self.assertEqual(len(got), len(payload))
+            self.assertGreaterEqual(wire["rx_bytes"], len(payload))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 2. Windows メモリ JSON で pids に null が混入してもクラッシュしないこと
+        empty_mem = bench_baseline.parse_windows_memory_json(
+            json.dumps({
+                "process_count": 0,
+                "pids": [None],
+                "working_set_bytes": 0,
+                "private_bytes": 0,
+            })
+        )
+        self.assertEqual(empty_mem["process_count"], 0)
+        self.assertEqual(empty_mem["pids"], [])
+
+        # 3. M6 レコード抽出と早期終了プロセスの fail-closed 検出
+        m6_recs = [
+            {"event": "startup", "ts_ms": 100.0, "data": {"phase": "m6_feed_render", "client_ms": 120.5}},
+            {"event": "startup", "ts_ms": 200.0, "data": {"phase": "m6_feed_render", "client_ms": 110.0}},
+            {"event": "startup", "ts_ms": 250.0, "data": {"phase": "m6_done", "client_ms": None}},
+        ]
+        self.assertEqual(bench_baseline.summarize_m6_records(m6_recs), [120.5, 110.0])
+
+        with tempfile.TemporaryDirectory() as td:
+            missing_log = Path(td) / "none.jsonl"
+            dead_proc = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(1)"])
+            dead_proc.wait(timeout=5)
+            reached, recs = bench_baseline._wait_for_perf_event(
+                missing_log,
+                lambda r: r.get("event") == "startup",
+                timeout_sec=5.0,
+                proc=dead_proc,
+            )
+            self.assertFalse(reached)
+            self.assertEqual(recs, [])
+
+        # 4. _kill_perf_tree が子プロセスを含めてプロセスツリーを確実に終了すること
+        parent_code = (
+            "import subprocess, sys, time; "
+            "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+            "print(c.pid, flush=True); "
+            "time.sleep(60)"
+        )
+        popen_kwargs: dict[str, object] = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.DEVNULL,
+            "text": True,
+        }
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
+        parent = subprocess.Popen([sys.executable, "-c", parent_code], **popen_kwargs)
+        try:
+            child_pid_line = parent.stdout.readline().strip() if parent.stdout else ""
+            self.assertTrue(child_pid_line.isdigit(), f"child pid 取得失敗: {child_pid_line!r}")
+            child_pid = int(child_pid_line)
+            bench_baseline._kill_perf_tree(parent)
+            self.assertIsNotNone(parent.poll())
+            # 子プロセスも回収されていること（OS ごとの終了反映待ちを短時間許容）
+            dead = False
+            for _ in range(20):
+                if os.name == "nt":
+                    chk = subprocess.run(
+                        ["tasklist", "/FI", f"PID eq {child_pid}", "/NH"],
+                        capture_output=True,
+                        text=True,
+                    )
+                    if str(child_pid) not in chk.stdout:
+                        dead = True
+                        break
+                else:
+                    try:
+                        os.kill(child_pid, 0)
+                    except ProcessLookupError:
+                        dead = True
+                        break
+                import time as _time
+                _time.sleep(0.1)
+            self.assertTrue(dead, f"子プロセス {child_pid} が残留している")
+        finally:
+            if parent.stdout:
+                parent.stdout.close()
+            bench_baseline._kill_perf_tree(parent)
 
 
 if __name__ == "__main__":

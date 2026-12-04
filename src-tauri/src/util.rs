@@ -1,5 +1,7 @@
 //! モジュール横断で使う同期系の共有ユーティリティ。
 
+pub(crate) mod perf;
+
 use std::sync::{Mutex, MutexGuard};
 
 /// Windows でコンソール系の子プロセス（mpv.exe / yt-dlp.exe）を spawn すると
