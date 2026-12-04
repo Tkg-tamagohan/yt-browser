@@ -13,7 +13,6 @@ use thiserror::Error;
 use crate::model::{BroadcastStatus, MetaSnapshot, SearchResult, VideoRef};
 use crate::util::{iso8601_ms, iso_utc, lock};
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// ytcfg の取得元。どの watch ページでも同じ値が入るため固定動画で取得する。
@@ -53,6 +52,7 @@ struct YtCfg {
 /// InnerTube クライアント。`tauri::State` として 1 個を共有する。
 pub struct InnerTube {
     client: Client,
+    timeout: Duration,
     cfg: Mutex<Option<YtCfg>>,
     /// `ytcfg` 取得を直列化し、未キャッシュ時の並列呼び出しでの重複 GET を防ぐ。
     cfg_fetch: tokio::sync::Mutex<()>,
@@ -63,17 +63,12 @@ pub struct InnerTube {
 }
 
 impl InnerTube {
-    pub fn new() -> Self {
-        let client = Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(HTTP_TIMEOUT)
-            .build()
-            .unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "InnerTube HTTP クライアントの生成に失敗");
-                Client::new()
-            });
+    /// 共有 `reqwest::Client` を注入して `InnerTube` を構築する。
+    /// 個別リクエストのタイムアウトは `HTTP_TIMEOUT` を各 `RequestBuilder::timeout` で維持する。
+    pub fn with_client(client: Client) -> Self {
         Self {
             client,
+            timeout: HTTP_TIMEOUT,
             cfg: Mutex::new(None),
             cfg_fetch: tokio::sync::Mutex::new(()),
             #[cfg(test)]
@@ -91,11 +86,11 @@ impl InnerTube {
     ) -> Self {
         let client = Client::builder()
             .connect_timeout(timeout)
-            .timeout(timeout)
             .build()
             .expect("test client");
         Self {
             client,
+            timeout,
             cfg: Mutex::new(None),
             cfg_fetch: tokio::sync::Mutex::new(()),
             ytcfg_url: ytcfg_url.into(),
@@ -146,7 +141,12 @@ impl InnerTube {
         if let Some(c) = lock(&self.cfg).clone() {
             return Ok(c);
         }
-        let resp = self.client.get(self.ytcfg_url()).send().await?;
+        let resp = self
+            .client
+            .get(self.ytcfg_url())
+            .timeout(self.timeout)
+            .send()
+            .await?;
         let status = resp.status().as_u16();
         let content_len = resp.content_length();
         let html = resp.text().await?;
@@ -165,7 +165,13 @@ impl InnerTube {
             body["context"]["client"]["clientVersion"] = json!(cfg.client_version);
             body["context"]["client"]["visitorData"] = json!(cfg.visitor_data);
             let url = format!("{}/{endpoint}?key={}", self.api_base(), cfg.api_key);
-            let res = self.client.post(&url).json(&body).send().await?;
+            let res = self
+                .client
+                .post(&url)
+                .timeout(self.timeout)
+                .json(&body)
+                .send()
+                .await?;
             if res.status().is_success() {
                 let status = res.status().as_u16();
                 let content_len = res.content_length();
@@ -250,7 +256,7 @@ impl InnerTube {
     /// 指定動画の watch ページ HTML を取得する（チャットの初期継続トークン用）。
     pub async fn watch_html(&self, video_id: &str) -> Result<String, InnerTubeError> {
         let url = format!("https://www.youtube.com/watch?v={video_id}");
-        let resp = self.client.get(&url).send().await?;
+        let resp = self.client.get(&url).timeout(self.timeout).send().await?;
         let status = resp.status().as_u16();
         let content_len = resp.content_length();
         let html = resp.text().await?;

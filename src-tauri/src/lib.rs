@@ -176,8 +176,14 @@ pub fn run() {
                 }
             };
 
+            // 共有 HTTP クライアント層（Phase 1A / Issue #237）。
+            // TLS 初期化不能のまま不定動作させないため、失敗時は起動エラーで明示失敗させる。
+            let http_clients = util::http::HttpClients::new()?;
+
             // InnerTube クライアント（設計書 §6.1）。関連動画・チャット・履歴チャンネル補完が共用する。
-            let innertube = std::sync::Arc::new(innertube::InnerTube::new());
+            let innertube = std::sync::Arc::new(innertube::InnerTube::with_client(
+                http_clients.standard.clone(),
+            ));
             app.manage(innertube.clone());
 
             let ytdlp_resolver = yt::YtDlpResolver::new(app.path().resource_dir().ok());
@@ -190,7 +196,10 @@ pub fn run() {
                     None
                 }
             };
-            let ytapi = std::sync::Arc::new(ytapi::YtApi::new(ytapi_initial_key));
+            let ytapi = std::sync::Arc::new(ytapi::YtApi::with_client(
+                ytapi_initial_key,
+                http_clients.standard.clone(),
+            ));
             app.manage(ytapi.clone());
             // mpv から chat への直接依存を避けるため、動画離脱時のポップアップ自動クローズは
             // ここでコールバックとして PlayerManager へ注入する（FR-93、仕様決定 DV）
@@ -273,6 +282,7 @@ pub fn run() {
                 ytdlp_resolver,
                 wheel_script,
                 log_dir,
+                http_clients.standard.clone(),
                 popup_close_hook,
                 video_start_hook,
                 mpv::event_pump_boxed,
@@ -296,7 +306,8 @@ pub fn run() {
 
             // 購読フィードのポーラー（設計書 §1.2）。TICK ごとに期限の来た
             // チャンネルの RSS を条件付き取得する。
-            let poller = feed::FeedPoller::new(db.clone(), app.handle().clone());
+            let poller =
+                feed::FeedPoller::new(db.clone(), app.handle().clone(), http_clients.clone());
             app.manage(poller.clone());
             // 起動時の自動既読（FR-64、仕様決定 CO）。設定が無効なら何もしない
             poller.apply_auto_read();
@@ -338,6 +349,7 @@ pub fn run() {
                 app.handle().clone(),
                 ytapi.clone(),
                 innertube.clone(),
+                http_clients.no_redirect,
             );
             app.manage(meta_resolver.clone());
             if !perf_m2_refresh {
@@ -501,6 +513,9 @@ pub fn run() {
                 if let Ok(dir) = handle.path().app_data_dir() {
                     native_host::cleanup_ipc_endpoint(&dir);
                 }
+            }
+            if let Some(db) = handle.try_state::<db::Db>() {
+                db.try_optimize_on_exit();
             }
         }
     });

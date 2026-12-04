@@ -116,9 +116,15 @@ pub struct MetaResolver {
 }
 
 impl MetaResolver {
-    pub fn new(db: Db, app: AppHandle, ytapi: Arc<YtApi>, innertube: Arc<InnerTube>) -> Arc<Self> {
+    pub fn new(
+        db: Db,
+        app: AppHandle,
+        ytapi: Arc<YtApi>,
+        innertube: Arc<InnerTube>,
+        no_redirect: reqwest::Client,
+    ) -> Arc<Self> {
         Arc::new(Self {
-            core: ResolverCore::new(db, ytapi, innertube),
+            core: ResolverCore::with_client(db, ytapi, innertube, no_redirect),
             app,
         })
     }
@@ -155,17 +161,17 @@ impl MetaResolver {
 }
 
 impl ResolverCore {
-    pub(crate) fn new(db: Db, ytapi: Arc<YtApi>, innertube: Arc<InnerTube>) -> Self {
+    pub(crate) fn with_client(
+        db: Db,
+        ytapi: Arc<YtApi>,
+        innertube: Arc<InnerTube>,
+        detect_client: reqwest::Client,
+    ) -> Self {
         Self {
             db,
             ytapi,
             inner: innertube,
-            detect_client: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                // 検出は応答の有無だけ見るため接続確立を短く打ち切る
-                .connect_timeout(Duration::from_secs(5))
-                .build()
-                .expect("リダイレクト非追跡クライアントの生成に失敗"),
+            detect_client,
             #[cfg(test)]
             shorts_base_url: SHORTS_URL.to_string(),
             wake: Notify::new(),
@@ -176,6 +182,13 @@ impl ResolverCore {
             last_manual_at: Mutex::new(None),
             blocked_live_streaks: Mutex::new(HashMap::new()),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new(db: Db, ytapi: Arc<YtApi>, innertube: Arc<InnerTube>) -> Self {
+        let clients = crate::util::http::HttpClients::new()
+            .expect("テスト用リダイレクト非追跡クライアントの生成に失敗");
+        Self::with_client(db, ytapi, innertube, clients.no_redirect)
     }
 
     #[cfg(test)]

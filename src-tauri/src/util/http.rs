@@ -1,0 +1,116 @@
+//! アプリ全体で共有する HTTP クライアント層（Phase 1A / Issue #237）。
+//!
+//! 3 層一方向依存ルールに従い、下位共有層 `util` に配置して上位層・ドメイン層へ一切依存しない。
+//! 各ドメイン（`innertube`・`ytapi`・`feed`・`metaresolve`・`mpv`）での重複生成と TLS 初期化コストを避け、
+//! コネクションプール・HTTP/2 多重化・gzip 圧縮を単一の共有基盤へ集約する。
+//! 個別リクエストのタイムアウトは各呼び出し元の `RequestBuilder::timeout(...)` で指定する。
+
+use std::time::Duration;
+
+/// 通常通信用の接続確立タイムアウト。
+const STANDARD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Shorts 判定などリダイレクト非追跡用途の接続確立タイムアウト。
+const NO_REDIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// アプリ全体で共有する `reqwest::Client` の組。
+/// `reqwest::Client` は内部で `Arc` 共有されているため `Clone` は軽量。
+#[derive(Clone)]
+pub struct HttpClients {
+    /// 通常通信用（InnerTube / YouTube Data API v3 / RSS / SponsorBlock）。
+    pub standard: reqwest::Client,
+    /// リダイレクト非追跡用（Shorts 判定: `/shorts/<id>` の 200 / 303 を直接判定する）。
+    pub no_redirect: reqwest::Client,
+}
+
+impl HttpClients {
+    /// 共有 HTTP クライアント群を構築する。
+    /// TLS 初期化不能などの異常時は起動を失敗させるため `Result` を返す。
+    pub fn new() -> Result<Self, reqwest::Error> {
+        let standard = reqwest::Client::builder()
+            .connect_timeout(STANDARD_CONNECT_TIMEOUT)
+            .build()?;
+        let no_redirect = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(NO_REDIRECT_CONNECT_TIMEOUT)
+            .build()?;
+        Ok(Self {
+            standard,
+            no_redirect,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    #[test]
+    fn http_clients_new_succeeds_and_is_cloneable() {
+        let clients = HttpClients::new().expect("HttpClients::new should succeed");
+        let _cloned = clients.clone();
+    }
+
+    #[tokio::test]
+    async fn no_redirect_client_does_not_follow_303() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local listener");
+        let addr = listener.local_addr().expect("local addr");
+        let server = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 303 See Other\r\nLocation: /watch?v=abc\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+
+        let clients = HttpClients::new().expect("HttpClients::new");
+        let resp = clients
+            .no_redirect
+            .head(format!("http://{addr}/shorts/abc"))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .expect("head request should succeed");
+        assert_eq!(resp.status(), reqwest::StatusCode::SEE_OTHER);
+        let _ = server.join();
+    }
+
+    #[tokio::test]
+    async fn standard_client_sends_gzip_accept_encoding() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local listener");
+        let addr = listener.local_addr().expect("local addr");
+        let server = thread::spawn(move || {
+            let mut req_text = String::new();
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                if let Ok(n) = stream.read(&mut buf) {
+                    req_text = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
+            req_text
+        });
+
+        let clients = HttpClients::new().expect("HttpClients::new");
+        let resp = clients
+            .standard
+            .get(format!("http://{addr}/ping"))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .expect("get request should succeed");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let req_text = server.join().expect("server thread");
+        assert!(
+            req_text.contains("accept-encoding:") && req_text.contains("gzip"),
+            "expected Accept-Encoding: gzip header, got:\n{req_text}"
+        );
+    }
+}

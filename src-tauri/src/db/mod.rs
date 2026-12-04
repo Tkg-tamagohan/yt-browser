@@ -120,8 +120,30 @@ impl Db {
         // 即座に SQLITE_BUSY で失敗しないよう待機時間を設ける
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        // WAL モード下で同期負荷を低減する（決定 A: アプリクラッシュ時の ACID は維持し、
+        // OS 電源断時の直近数秒コミット巻き戻り可能性を許容する）。
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        // ソートや集計の一時領域をメモリ上に置く。
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        // ページキャッシュ上限を約 8 MiB に固定する（負数は KiB 指定）。
+        conn.pragma_update(None, "cache_size", -8000)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         Ok(())
+    }
+
+    /// アプリ終了時の軽量クエリプランナ最適化（決定 A / Phase 1A）。
+    /// `try_lock()` で即時ロック取得できた場合のみ `PRAGMA analysis_limit = 400; PRAGMA optimize;`
+    /// を実行し、ロック競合時は終了をブロックせずスキップする。
+    pub fn try_optimize_on_exit(&self) -> bool {
+        let Ok(conn) = self.conn.try_lock() else {
+            tracing::debug!("DB ロック競合のため終了時 PRAGMA optimize をスキップ");
+            return false;
+        };
+        if let Err(e) = conn.execute_batch("PRAGMA analysis_limit = 400; PRAGMA optimize;") {
+            tracing::warn!(error = %e, "終了時 PRAGMA optimize の実行に失敗");
+            return false;
+        }
+        true
     }
 
     fn migrate(&self) -> Result<(), DbError> {

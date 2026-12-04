@@ -51,6 +51,7 @@ const SEARCH_SESSION_TTL_SECS: i64 = 600;
 /// 設定キーや環境変数での上書きは行わない（`#[cfg(test)]` のみモック注入可）。
 const API_BASE: &str = "https://www.googleapis.com/youtube/v3";
 
+#[cfg(test)]
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(8);
 const TRANSIENT_COOLDOWN_STEPS_SECS: [i64; 3] = [30, 60, 300];
@@ -201,6 +202,7 @@ struct YtApiState {
 /// YouTube Data API v3 クライアントとサーキットブレーカー状態。
 pub struct YtApi {
     client: Client,
+    timeout: Duration,
     api_base: String,
     state: Mutex<YtApiState>,
 }
@@ -238,6 +240,7 @@ fn now_utc_sec() -> i64 {
         .unwrap_or(0)
 }
 
+#[cfg(test)]
 fn build_client(connect_timeout: Duration, timeout: Duration) -> Client {
     Client::builder()
         .connect_timeout(connect_timeout)
@@ -247,10 +250,12 @@ fn build_client(connect_timeout: Duration, timeout: Duration) -> Client {
 }
 
 impl YtApi {
-    /// 設定済みの初期キーを受け取って `YtApi` を構築する。
-    pub fn new(initial_key: Option<String>) -> Self {
+    /// 設定済みの初期キーと共有 `reqwest::Client` を受け取って `YtApi` を構築する。
+    /// 個別リクエストのタイムアウトは `HTTP_TIMEOUT` を `RequestBuilder::timeout` で維持する。
+    pub fn with_client(initial_key: Option<String>, client: Client) -> Self {
         Self {
-            client: build_client(CONNECT_TIMEOUT, HTTP_TIMEOUT),
+            client,
+            timeout: HTTP_TIMEOUT,
             api_base: API_BASE.to_string(),
             state: Mutex::new(YtApiState {
                 api_key: normalize_key(initial_key.as_deref()),
@@ -263,6 +268,11 @@ impl YtApi {
                 search_session: None,
             }),
         }
+    }
+
+    #[cfg(test)]
+    pub fn new(initial_key: Option<String>) -> Self {
+        Self::with_client(initial_key, build_client(CONNECT_TIMEOUT, HTTP_TIMEOUT))
     }
 
     #[cfg(test)]
@@ -282,6 +292,7 @@ impl YtApi {
         timeout: Duration,
     ) -> Self {
         self.client = build_client(connect_timeout, timeout);
+        self.timeout = timeout;
         self
     }
 
@@ -811,6 +822,7 @@ impl YtApi {
         let resp = self
             .client
             .get(&url)
+            .timeout(self.timeout)
             .query(query)
             .header(HEADER_API_KEY, header_val)
             .send()
