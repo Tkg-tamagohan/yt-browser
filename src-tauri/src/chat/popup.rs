@@ -36,17 +36,14 @@ pub(crate) fn format_popup_geometry(g: &PopupGeometry) -> String {
 /// 受理形式は `WxH+x+y`（W・H は 2〜5 桁、x・y は符号付き 1〜5 桁の
 /// 論理ピクセル）。未設定・空・形式外は None（既定の位置とサイズで開く）。
 pub(crate) fn parse_popup_geometry(value: Option<String>) -> Option<PopupGeometry> {
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = RE.get_or_init(|| {
-        regex::Regex::new(r"^(\d{2,5})x(\d{2,5})([+-]\d{1,5})([+-]\d{1,5})$").unwrap()
-    });
     let value = value?;
-    let caps = re.captures(value.trim())?;
+    let parsed = crate::util::parse_ascii_geometry(value.trim(), true)?;
+    let (x, y) = parsed.offset?;
     Some(PopupGeometry {
-        w: caps[1].parse().ok()?,
-        h: caps[2].parse().ok()?,
-        x: caps[3].parse().ok()?,
-        y: caps[4].parse().ok()?,
+        x,
+        y,
+        w: parsed.w,
+        h: parsed.h,
     })
 }
 

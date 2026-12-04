@@ -1,6 +1,7 @@
 //! 診断情報のエクスポートコマンド（FR-82、仕様決定 DG）。
 
 use tauri::{AppHandle, Manager, State};
+use tauri_plugin_opener::OpenerExt;
 
 use crate::db::Db;
 use crate::diag::{export_bundle, DiagContext};
@@ -45,7 +46,8 @@ pub fn diag_open_log_dir(app: AppHandle) -> Result<(), UiError> {
         .map_err(|e| UiError::internal(format!("ログフォルダの取得に失敗しました: {e}")))?;
     std::fs::create_dir_all(&dir)
         .map_err(|e| UiError::internal(format!("ログフォルダの作成に失敗しました: {e}")))?;
-    open::that_detached(&dir)
+    app.opener()
+        .open_path(dir.to_string_lossy().as_ref(), None::<&str>)
         .map_err(|e| UiError::internal(format!("ログフォルダを開けませんでした: {e}")))?;
     Ok(())
 }

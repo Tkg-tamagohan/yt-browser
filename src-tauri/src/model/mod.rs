@@ -379,6 +379,14 @@ pub struct FeedNewItems {
     pub count: usize,
 }
 
+/// `feed://read_updated` イベントのペイロード（Phase 2A / Issue #239）。
+/// 自動既読で 1 件以上既読化したとき、一覧表示中の既読状態のみ静かに再同期するために送る。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeedReadUpdated {
+    pub count: usize,
+}
+
 /// `playing_channel` コマンドの返却（FR-12、仕様決定 U）。
 /// `input` は `subscribe_channel` にそのまま渡せるチャンネル参照
 /// （UC ID・@handle・channel URL のいずれか）。解決できない場合は None。

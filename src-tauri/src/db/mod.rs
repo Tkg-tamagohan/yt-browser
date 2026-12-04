@@ -90,8 +90,7 @@ impl Db {
         };
         db.init_pragmas()?;
         db.migrate()?;
-        // 起動時の履歴剪定（仕様決定 AV）。稼働中は行わない
-        db.history_prune()?;
+        // 起動時の履歴剪定は setup() 末尾の spawn_blocking へ退避した（Phase 2A / Issue #239）。
         Ok(db)
     }
 
@@ -106,7 +105,6 @@ impl Db {
         };
         db.init_pragmas()?;
         db.migrate()?;
-        db.history_prune()?;
         Ok(db)
     }
 
@@ -144,6 +142,24 @@ impl Db {
             return false;
         }
         true
+    }
+
+    /// プロセス終了前にバックグラウンド SQLite 書き込みの完了を短時間だけ待つ（Phase 2A / Issue #239）。
+    /// `max_wait` 以内に接続ロックが解放されれば `true`、タイムアウト時は終了を阻害せず `false` を返す。
+    pub fn wait_lock_release_briefly(&self, max_wait: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + max_wait;
+        loop {
+            if let Ok(_guard) = self.conn.try_lock() {
+                return true;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                tracing::debug!("終了前の DB ロック解放待機がタイムアウト");
+                return false;
+            }
+            let rem = deadline.saturating_duration_since(now);
+            std::thread::sleep(rem.min(std::time::Duration::from_millis(5)));
+        }
     }
 
     fn migrate(&self) -> Result<(), DbError> {

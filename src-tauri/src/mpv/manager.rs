@@ -19,9 +19,11 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter};
+use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 /// `player://state` の送出間隔（設計書 §3.2 の 200〜500ms の中を取る）。
 const EMIT_INTERVAL: Duration = Duration::from_millis(300);
@@ -141,7 +143,7 @@ impl PlayerManager {
         pip: bool,
         channel_hint: Option<HistoryChannelHint<'_>>,
     ) -> Result<u32, MpvError> {
-        let play_requested_at = crate::util::perf::enabled().then(Instant::now);
+        let play_requested_at = crate::util::perf::enabled().then(std::time::Instant::now);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let ytdlp_path = self.ytdlp_resolver.resolve(&self.db).await;
         // 音量変化量は数値として解釈できる値だけを script-opts に渡す
@@ -539,29 +541,72 @@ impl PlayerManager {
         let on_video_end = Arc::clone(&self.on_video_end);
         let on_video_start = Arc::clone(&self.on_video_start);
         let mut ended_rx = player.subscribe_ended();
+        let state_dirty = player.state_dirty();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(EMIT_INTERVAL);
             let mut watchdog = tokio::time::interval(WATCHDOG_INTERVAL);
             let mut ping_fails: u32 = 0;
-            let mut last_sent: Option<PlayerState> = None;
-            let mut last_persist = Instant::now();
+            let mut emitter_state = EmitterState::new(Instant::now());
+            enum EmitterWake {
+                Tick,
+                Dirty,
+                Watchdog,
+                Ended(Result<EndedSignal, broadcast::error::RecvError>),
+            }
             loop {
-                tokio::select! {
-                    _ = ticker.tick() => {
+                let wake = if emitter_state.paused_mode {
+                    let dirty = state_dirty.notified();
+                    tokio::pin!(dirty);
+                    dirty.as_mut().enable();
+
+                    let snap = player.snapshot();
+                    let (emit, persist, resumed) =
+                        emitter_state.on_paused_check(snap.clone(), Instant::now());
+                    if emit {
+                        if let Err(e) = app.emit("player://state", &snap) {
+                            tracing::warn!(error = %e, "player://state の送出に失敗");
+                        }
+                    }
+                    if persist {
+                        persist_now(&db, &player, false);
+                    }
+                    if resumed {
+                        ticker.reset();
+                        continue;
+                    }
+
+                    tokio::select! {
+                        _ = &mut dirty => EmitterWake::Dirty,
+                        _ = watchdog.tick() => EmitterWake::Watchdog,
+                        signal = ended_rx.recv() => EmitterWake::Ended(signal),
+                    }
+                } else {
+                    tokio::select! {
+                        _ = ticker.tick() => EmitterWake::Tick,
+                        _ = watchdog.tick() => EmitterWake::Watchdog,
+                        signal = ended_rx.recv() => EmitterWake::Ended(signal),
+                    }
+                };
+                match wake {
+                    EmitterWake::Tick => {
                         crate::util::perf::log_wakeup("spawn_emitter");
                         let snap = player.snapshot();
-                        if last_sent.as_ref() != Some(&snap) {
+                        let (emit, persist) =
+                            emitter_state.on_active_tick(snap.clone(), Instant::now());
+                        if emit {
                             if let Err(e) = app.emit("player://state", &snap) {
                                 tracing::warn!(error = %e, "player://state の送出に失敗");
                             }
-                            last_sent = Some(snap);
                         }
-                        if last_persist.elapsed() >= PERSIST_INTERVAL {
+                        if persist {
                             persist_now(&db, &player, false);
-                            last_persist = Instant::now();
                         }
                     }
-                    _ = watchdog.tick() => {
+                    EmitterWake::Dirty => {
+                        crate::util::perf::log_wakeup("spawn_emitter");
+                        // 次周回先頭の on_paused_check で即時 1 回送出・必要時保存して再び待機する
+                    }
+                    EmitterWake::Watchdog => {
                         crate::util::perf::log_wakeup("spawn_emitter_watchdog");
                         // IPC 無応答の検知（仕様決定 BE）。loadfile 処理中は
                         // オープン完了まで猶予し、猶予超過は wedge として扱う。
@@ -642,7 +687,7 @@ impl PlayerManager {
                             player.end_with("error");
                         }
                     }
-                    signal = ended_rx.recv() => {
+                    EmitterWake::Ended(signal) => {
                         let signal = signal.unwrap_or_else(|_| EndedSignal::plain("unknown"));
                         let reason = signal.reason;
                         let kept_open = signal.kept_open;
@@ -745,6 +790,64 @@ impl PlayerManager {
     }
 }
 
+/// `spawn_emitter` の再生中 / 一時停止中モード遷移と送出・保存判定（Phase 2A / Issue #239）。
+struct EmitterState {
+    last_sent: Option<PlayerState>,
+    last_persist: Instant,
+    paused_mode: bool,
+}
+
+impl EmitterState {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_sent: None,
+            last_persist: now,
+            paused_mode: false,
+        }
+    }
+
+    /// 再生中 300ms ティック時の判定。`(emit, persist)` を返す。
+    /// `pause == false` から `pause == true` へ遷移した直後は未保存位置を 1 回フラッシュし、
+    /// 次周回から一時停止モード（300ms タイマー停止）へ入る。
+    fn on_active_tick(&mut self, snap: PlayerState, now: Instant) -> (bool, bool) {
+        let emit = self.last_sent.as_ref() != Some(&snap);
+        let mut persist = false;
+        if snap.pause {
+            persist = true;
+            self.last_persist = now;
+            self.paused_mode = true;
+        } else if now.duration_since(self.last_persist) >= PERSIST_INTERVAL {
+            persist = true;
+            self.last_persist = now;
+        }
+        if emit {
+            self.last_sent = Some(snap);
+        }
+        (emit, persist)
+    }
+
+    /// 一時停止中の `state_dirty` 起床時（または入室直後）の判定。
+    /// `(emit, persist, resumed)` を返す。位置変化があるときのみ永続化する。
+    fn on_paused_check(&mut self, snap: PlayerState, now: Instant) -> (bool, bool, bool) {
+        let position_changed = self.last_sent.as_ref().is_none_or(|prev| {
+            (prev.position - snap.position).abs() > f64::EPSILON || prev.video_id != snap.video_id
+        });
+        let emit = self.last_sent.as_ref() != Some(&snap);
+        let persist = emit && position_changed;
+        if persist {
+            self.last_persist = now;
+        }
+        if emit {
+            self.last_sent = Some(snap.clone());
+        }
+        let resumed = !snap.pause;
+        if resumed {
+            self.paused_mode = false;
+        }
+        (emit, persist, resumed)
+    }
+}
+
 fn persist_now(db: &Db, player: &MpvPlayer, completed: bool) {
     let snap = player.snapshot();
     // mpv はタイトル未取得時に URL 片（`watch?v=...` や `https://...`）を
@@ -818,5 +921,83 @@ mod tests {
         let multi = [(1_u32, "vidA"), (2_u32, "vidA")];
         assert!(has_other_video_id(multi, "vidA", Some(1)));
         assert!(!has_other_video_id(multi, "vidC", None));
+    }
+
+    /// P2A-06: `EmitterState` の一時停止時 1 回フラッシュ＋タイマー停止および `state_dirty` 駆動を検証する。
+    #[tokio::test(start_paused = true)]
+    async fn p2a_06_emitter_state_pause_flush_and_dirty_wake() {
+        use super::{EmitterState, PERSIST_INTERVAL};
+        use crate::model::{PlayStatus, PlayerState};
+        use std::time::Duration;
+        use tokio::time::Instant;
+
+        let make_snap = |pause: bool, pos: f64, vol: f64| PlayerState {
+            instance_id: 1,
+            video_id: "vid00000001".to_string(),
+            pause,
+            position: pos,
+            duration: 300.0,
+            fps: 30.0,
+            state: if pause {
+                PlayStatus::Paused
+            } else {
+                PlayStatus::Playing
+            },
+            volume: vol,
+            speed: 1.0,
+            media_title: "Test".to_string(),
+            pip: false,
+            format: "best".to_string(),
+            audio_device: "auto".to_string(),
+            sub_tracks: Vec::new(),
+            sid: "auto".to_string(),
+        };
+
+        let t0 = Instant::now();
+        let mut st = EmitterState::new(t0);
+
+        // 再生中ティック（PERSIST_INTERVAL 未満）: emit=true, persist=false, paused_mode=false
+        let (emit, persist) = st.on_active_tick(make_snap(false, 10.0, 100.0), t0);
+        assert!(emit);
+        assert!(!persist);
+        assert!(!st.paused_mode);
+
+        // pause == false -> true 遷移直後: PERSIST_INTERVAL 未満でも未保存位置を 1 回フラッシュし一時停止モードへ
+        let t1 = t0 + Duration::from_secs(1);
+        let (emit, persist) = st.on_active_tick(make_snap(true, 11.0, 100.0), t1);
+        assert!(emit);
+        assert!(persist);
+        assert!(st.paused_mode);
+
+        // 一時停止モード入室直後（状態変化なし）: 送出も保存もせず待機継続
+        let (emit, persist, resumed) = st.on_paused_check(make_snap(true, 11.0, 100.0), t1);
+        assert!(!emit);
+        assert!(!persist);
+        assert!(!resumed);
+        assert!(st.paused_mode);
+
+        // 一時停止中の音量変更（位置変化なし）: 1 回だけ送出し、位置保存は行わない
+        let t2 = t1 + PERSIST_INTERVAL + Duration::from_secs(10);
+        let (emit, persist, resumed) = st.on_paused_check(make_snap(true, 11.0, 50.0), t2);
+        assert!(emit);
+        assert!(!persist);
+        assert!(!resumed);
+        assert!(st.paused_mode);
+
+        // 一時停止中のシーク（位置変化あり）: 1 回だけ送出し、位置を保存して待機へ戻る
+        let t3 = t2 + Duration::from_secs(1);
+        let (emit, persist, resumed) = st.on_paused_check(make_snap(true, 42.0, 50.0), t3);
+        assert!(emit);
+        assert!(persist);
+        assert!(!resumed);
+        assert!(st.paused_mode);
+
+        // 再生再開（pause == false）: 1 回送出し、一時停止モードを解除して 300ms タイマーへ戻る
+        let t4 = t3 + Duration::from_secs(1);
+        let (emit, persist, resumed) = st.on_paused_check(make_snap(false, 42.0, 50.0), t4);
+        assert!(emit);
+        assert!(!persist);
+        assert!(resumed);
+        assert!(!st.paused_mode);
     }
 }

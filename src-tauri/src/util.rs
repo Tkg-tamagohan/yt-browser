@@ -194,6 +194,114 @@ pub(crate) fn parse_iso8601_duration(s: &str) -> Option<i64> {
     any.then_some(total)
 }
 
+/// アプリ終了をバックグラウンドポーラーへ伝える軽量キャンセルトークン（Phase 2A / Issue #239）。
+/// `tokio::sync::watch` を利用するため、既にキャンセル済みでも取りこぼさず即時返却する。
+#[derive(Clone)]
+pub(crate) struct ShutdownToken {
+    tx: std::sync::Arc<tokio::sync::watch::Sender<bool>>,
+    rx: tokio::sync::watch::Receiver<bool>,
+}
+
+impl ShutdownToken {
+    pub(crate) fn new() -> Self {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        Self {
+            tx: std::sync::Arc::new(tx),
+            rx,
+        }
+    }
+
+    pub(crate) fn cancel(&self) {
+        let _ = self.tx.send(true);
+    }
+
+    pub(crate) async fn cancelled(&mut self) {
+        if *self.rx.borrow() {
+            return;
+        }
+        let _ = self.rx.wait_for(|&v| v).await;
+    }
+}
+
+/// `parse_ascii_geometry` の解析結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ParsedGeometry {
+    pub w: u32,
+    pub h: u32,
+    pub offset: Option<(i32, i32)>,
+}
+
+/// 標準ライブラリのみの手書き ASCII geometry パーサ（決定 B / Phase 2A / Issue #239）。
+///
+/// BNF: `W "x" H [ ("+"|"-") X ("+"|"-") Y ]`
+/// - 各数値は ASCII 数字のみ（先頭ゼロ許容・空白不可）。
+/// - 幅・高さは 2〜5 桁、座標オフセットは 1〜5 桁。
+/// - `require_offset` が `true` の場合は座標オフセットを必須とする。
+pub(crate) fn parse_ascii_geometry(s: &str, require_offset: bool) -> Option<ParsedGeometry> {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+
+    let read_digits = |i: &mut usize, min_len: usize, max_len: usize| -> Option<&str> {
+        let start = *i;
+        while *i < b.len() && b[*i].is_ascii_digit() {
+            *i += 1;
+        }
+        let len = *i - start;
+        if (min_len..=max_len).contains(&len) {
+            Some(&s[start..*i])
+        } else {
+            None
+        }
+    };
+
+    let w_str = read_digits(&mut i, 2, 5)?;
+    if b.get(i) != Some(&b'x') {
+        return None;
+    }
+    i += 1;
+    let h_str = read_digits(&mut i, 2, 5)?;
+    let w: u32 = w_str.parse().ok()?;
+    let h: u32 = h_str.parse().ok()?;
+
+    if i == b.len() {
+        return if require_offset {
+            None
+        } else {
+            Some(ParsedGeometry { w, h, offset: None })
+        };
+    }
+
+    let read_signed = |i: &mut usize| -> Option<i32> {
+        let sign = match b.get(*i) {
+            Some(&b'+') => 1i32,
+            Some(&b'-') => -1i32,
+            _ => return None,
+        };
+        *i += 1;
+        let start = *i;
+        while *i < b.len() && b[*i].is_ascii_digit() {
+            *i += 1;
+        }
+        let len = *i - start;
+        if !(1..=5).contains(&len) {
+            return None;
+        }
+        let mag: i32 = s[start..*i].parse().ok()?;
+        Some(sign * mag)
+    };
+
+    let x = read_signed(&mut i)?;
+    let y = read_signed(&mut i)?;
+    if i != b.len() {
+        return None;
+    }
+    Some(ParsedGeometry {
+        w,
+        h,
+        offset: Some((x, y)),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,6 +336,80 @@ mod tests {
             assert!(
                 !setting_off_disabled(Some(v.to_string())),
                 "expected false for {v:?}"
+            );
+        }
+    }
+
+    /// P2A-07: 手書き ASCII geometry パーサの境界値テスト（決定 B / Issue #239）。
+    /// 0 桁・1 桁・5 桁・6 桁・先頭ゼロ・空白・非 ASCII・負座標・オフセット必須/任意を検証する。
+    #[test]
+    fn p2a_07_parse_ascii_geometry_boundaries() {
+        assert_eq!(
+            parse_ascii_geometry("10x10", false),
+            Some(ParsedGeometry {
+                w: 10,
+                h: 10,
+                offset: None,
+            })
+        );
+        assert_eq!(
+            parse_ascii_geometry("99999x99999+0-0", false),
+            Some(ParsedGeometry {
+                w: 99999,
+                h: 99999,
+                offset: Some((0, 0)),
+            })
+        );
+        assert_eq!(
+            parse_ascii_geometry("00480x00270+00001-99999", true),
+            Some(ParsedGeometry {
+                w: 480,
+                h: 270,
+                offset: Some((1, -99999)),
+            })
+        );
+        assert_eq!(
+            parse_ascii_geometry("360x560-120+8", true),
+            Some(ParsedGeometry {
+                w: 360,
+                h: 560,
+                offset: Some((-120, 8)),
+            })
+        );
+        assert_eq!(parse_ascii_geometry("360x560", true), None);
+
+        for ng in [
+            "",
+            "x100",
+            "100x",
+            "9x100",
+            "100x9",
+            "100000x100",
+            "100x100000",
+            "100x100+",
+            "100x100+10",
+            "100x100+10+",
+            "100x100+100000+0",
+            "100x100+0-100000",
+            " 100x100",
+            "100x100 ",
+            "100 x100",
+            "100x100 +0+0",
+            "100X100",
+            "４８０x２７０",
+            "480x270+１０+１０",
+            "-480x270+0+0",
+            "480x270+0+0+0",
+        ] {
+            assert_eq!(
+                parse_ascii_geometry(ng, false),
+                None,
+                "require_offset=false で {ng:?} は拒否されるべき"
+            );
+            assert_eq!(
+                parse_ascii_geometry(ng, true),
+                None,
+                "require_offset=true で {ng:?} は拒否されるべき"
             );
         }
     }

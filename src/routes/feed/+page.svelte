@@ -50,6 +50,9 @@
   interface FeedNewItems {
     count: number;
   }
+  interface FeedReadUpdated {
+    count: number;
+  }
   interface FeedStatus {
     channelId: string | null;
     level: string;
@@ -414,6 +417,13 @@
       // shorts の非同期判定で kind が確定した（トーストなしで静かに再取得）
       registerUnlisten(
         await listen<FeedNewItems>("feed://kind_updated", () => {
+          if (disposed) return;
+          void loadItems();
+        }),
+      );
+      // 自動既読の適用で既読状態が変わった（トーストなしで一覧を再同期）
+      registerUnlisten(
+        await listen<FeedReadUpdated>("feed://read_updated", () => {
           if (disposed) return;
           void loadItems();
         }),

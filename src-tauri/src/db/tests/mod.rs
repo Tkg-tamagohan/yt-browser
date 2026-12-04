@@ -136,3 +136,17 @@ fn assert_query_plan_uses_index(
         "{label} で期待索引 {expected_indexes:?} が未使用: {joined}"
     );
 }
+
+/// P2A-02: `Db::wait_lock_release_briefly` がロック未保持時は即時 true、
+/// ロック保持中はタイムアウトで false を返すことを検証する。
+#[test]
+fn p2a_02_wait_lock_release_briefly() {
+    let db = Db::connect_in_memory().unwrap();
+    assert!(db.wait_lock_release_briefly(std::time::Duration::from_millis(50)));
+
+    let guard = db.lock().unwrap();
+    assert!(!db.wait_lock_release_briefly(std::time::Duration::from_millis(15)));
+    drop(guard);
+
+    assert!(db.wait_lock_release_briefly(std::time::Duration::from_millis(50)));
+}

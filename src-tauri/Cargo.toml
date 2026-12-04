@@ -84,6 +84,7 @@ x11rb = { version = "0.14", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
 
 
 # 最適化ガイドライン: https://tauri.app/concept/size/#cargo-configuration

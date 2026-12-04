@@ -8,23 +8,26 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
 use thiserror::Error;
 use tokio::sync::Notify;
+use tokio::time::Instant;
 
 use crate::db::{Db, PollTarget};
-use crate::model::{FeedNewItems, FeedStatus};
-use crate::util::lock;
+use crate::model::{FeedNewItems, FeedReadUpdated, FeedStatus};
+use crate::util::{lock, ShutdownToken};
 
 /// チャンネル RSS のエンドポイント（`?channel_id=` を後置）。
 const FEED_URL: &str = "https://www.youtube.com/feeds/videos.xml";
 /// 1 回の取得の上限時間。
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
-/// スケジューラの巡回間隔。各チャンネルの予定時刻を超えたものだけを取りに行く。
-const TICK: Duration = Duration::from_secs(30);
+/// DB 読み取り一時失敗時の再試行間隔。
+const DB_RETRY_WAIT: Duration = Duration::from_secs(30);
+/// PC サスペンド復帰対策の最大スリープ上限（Phase 2A / Issue #239: 15 分）。
+pub(crate) const MAX_SLEEP: Duration = Duration::from_secs(15 * 60);
 /// 新着が見つかった（または初回取得した）チャンネルの基本間隔。
 const BASE_INTERVAL: Duration = Duration::from_secs(15 * 60);
 /// 新着なしで伸ばしていく間隔の上限。
@@ -307,7 +310,7 @@ impl Default for ChannelSchedule {
 /// 購読フィードのポーラー。`run` を起動時に spawn する。
 pub struct FeedPoller {
     db: Db,
-    app: AppHandle,
+    app: Option<AppHandle>,
     /// 購読コマンドからの初回取得にも使い回す共有クライアント。
     pub client: reqwest::Client,
     /// shorts 判定用クライアント（仕様決定 V）。非 short は /watch へ 303 で
@@ -316,6 +319,12 @@ pub struct FeedPoller {
     sched: Mutex<HashMap<String, ChannelSchedule>>,
     /// subscribe 時に即座に巡回を起こすための通知。
     wake: Notify,
+    #[cfg(test)]
+    test_skip_http: bool,
+    #[cfg(test)]
+    test_wake_count: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    test_poll_count: std::sync::atomic::AtomicUsize,
 }
 
 /// shorts 判定 1 件あたりの上限時間。
@@ -325,11 +334,33 @@ impl FeedPoller {
     pub fn new(db: Db, app: AppHandle, http: crate::util::http::HttpClients) -> Arc<Self> {
         Arc::new(Self {
             db,
-            app,
+            app: Some(app),
             client: http.standard,
             detect_client: http.no_redirect,
             sched: Mutex::new(HashMap::new()),
             wake: Notify::new(),
+            #[cfg(test)]
+            test_skip_http: false,
+            #[cfg(test)]
+            test_wake_count: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            test_poll_count: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_test(db: Db) -> Arc<Self> {
+        let http = crate::util::http::HttpClients::new().expect("test HttpClients");
+        Arc::new(Self {
+            db,
+            app: None,
+            client: http.standard,
+            detect_client: http.no_redirect,
+            sched: Mutex::new(HashMap::new()),
+            wake: Notify::new(),
+            test_skip_http: true,
+            test_wake_count: std::sync::atomic::AtomicUsize::new(0),
+            test_poll_count: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -348,15 +379,15 @@ impl FeedPoller {
         {
             return;
         }
-        if let Some(r) = self
-            .app
-            .try_state::<Arc<crate::metaresolve::MetaResolver>>()
-        {
+        let Some(app) = &self.app else {
+            return;
+        };
+        if let Some(r) = app.try_state::<Arc<crate::metaresolve::MetaResolver>>() {
             r.wake_now();
         }
         let db = self.db.clone();
         let client = self.detect_client.clone();
-        let app = self.app.clone();
+        let app = app.clone();
         tauri::async_runtime::spawn(async move {
             detect_shorts(&client, &db, &app, video_ids).await;
         });
@@ -405,17 +436,67 @@ impl FeedPoller {
         self.wake.notify_one();
     }
 
-    /// メインループ。TICK ごとに期限の来たチャンネルを順次ポーリングする。
-    /// 購読ゼロの間は wake 通知 or TICK の sleep で待つ。
-    pub async fn run(self: Arc<Self>) {
+    /// メインループ。イベント駆動で期限の来たチャンネルを順次ポーリングする（Phase 2A / Issue #239）。
+    /// ループ先頭で `Notified::enable()` を張ってから `poll_due` と次回待機時間を算出することで
+    /// Lost Wakeup を防止する。対象 0 件時のみ無期限待機し、対象あり時は `MAX_SLEEP`（15 分）上限で眠る。
+    pub async fn run(self: Arc<Self>, mut shutdown: ShutdownToken) {
+        let mut first = true;
         loop {
-            tokio::select! {
-                _ = self.wake.notified() => {},
-                _ = tokio::time::sleep(TICK) => {},
+            let notified = self.wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if !first {
+                crate::util::perf::log_wakeup("FeedPoller");
+                #[cfg(test)]
+                self.test_wake_count
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
-            crate::util::perf::log_wakeup("FeedPoller");
+            first = false;
+
             self.poll_due().await;
+            let next_wait = self.next_sleep_duration(Instant::now());
+            match next_wait {
+                Some(wait) => {
+                    let capped = wait.min(MAX_SLEEP);
+                    tokio::select! {
+                        _ = shutdown.cancelled() => break,
+                        _ = &mut notified => {},
+                        _ = tokio::time::sleep(capped) => {},
+                    }
+                }
+                None => {
+                    tokio::select! {
+                        _ = shutdown.cancelled() => break,
+                        _ = &mut notified => {},
+                    }
+                }
+            }
         }
+    }
+
+    /// 次の巡回までの待機時間を算出する。購読 0 件なら `None`（無期限待機）。
+    fn next_sleep_duration(&self, now: Instant) -> Option<Duration> {
+        let targets = match self.db.channel_poll_targets() {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!(error = %e, "次回巡回時刻の算出で購読一覧読み込みに失敗");
+                return Some(DB_RETRY_WAIT);
+            }
+        };
+        if targets.is_empty() {
+            return None;
+        }
+        let sched = lock(&self.sched);
+        let min_wait = targets
+            .iter()
+            .map(|t| match sched.get(&t.channel_id) {
+                Some(s) => s.next_at.saturating_duration_since(now),
+                None => Duration::ZERO,
+            })
+            .min()
+            .unwrap_or(MAX_SLEEP);
+        Some(min_wait.min(MAX_SLEEP))
     }
 
     /// 期限の来たチャンネルをすべて処理する。戻り値は新着件数の合計。
@@ -445,9 +526,11 @@ impl FeedPoller {
             new_total += self.poll_one(&t).await;
         }
         if new_total > 0 {
-            let payload = FeedNewItems { count: new_total };
-            if let Err(e) = self.app.emit("feed://new_items", payload) {
-                tracing::warn!(error = %e, "feed://new_items の送出に失敗");
+            if let Some(app) = &self.app {
+                let payload = FeedNewItems { count: new_total };
+                if let Err(e) = app.emit("feed://new_items", payload) {
+                    tracing::warn!(error = %e, "feed://new_items の送出に失敗");
+                }
             }
             self.notify_new_items(new_total);
         }
@@ -458,6 +541,13 @@ impl FeedPoller {
 
     /// 1 チャンネルのポーリング。戻り値は新規挿入件数。
     async fn poll_one(&self, target: &PollTarget) -> usize {
+        #[cfg(test)]
+        if self.test_skip_http {
+            self.test_poll_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.after_success(&target.channel_id, false);
+            return 0;
+        }
         let outcome = fetch_feed(
             &self.client,
             &target.channel_id,
@@ -576,12 +666,15 @@ impl FeedPoller {
     /// `feed://status` の送出。ポーラー外の取得経路（バックフィル等）も
     /// 同じペイロード契約で状態を通知できるよう公開する（仕様決定 AN）
     pub fn emit_status(&self, channel_id: Option<&str>, level: &str, message: String) {
+        let Some(app) = &self.app else {
+            return;
+        };
         let payload = FeedStatus {
             channel_id: channel_id.map(|s| s.to_string()),
             level: level.to_string(),
             message,
         };
-        if let Err(e) = self.app.emit("feed://status", payload) {
+        if let Err(e) = app.emit("feed://status", payload) {
             tracing::warn!(error = %e, "feed://status の送出に失敗");
         }
     }
@@ -592,6 +685,9 @@ impl FeedPoller {
     /// （暫定解釈。新規購読の初回投入はポーラーの新着検出ではないため対象外）。
     /// 通知の失敗は取得処理を阻害しない（warn ログに留める）。
     fn notify_new_items(&self, count: usize) {
+        let Some(app) = &self.app else {
+            return;
+        };
         let enabled = match self.db.setting_get(SETTING_FEED_NOTIFY_NEW) {
             Ok(v) => feed_notify_new_enabled(v),
             Err(e) => {
@@ -602,8 +698,7 @@ impl FeedPoller {
         if !enabled {
             return;
         }
-        if let Err(e) = self
-            .app
+        if let Err(e) = app
             .notification()
             .builder()
             .title("yt-browser")
@@ -617,7 +712,7 @@ impl FeedPoller {
     /// 自動既読の適用（FR-64、仕様決定 CO）。設定 `feed.auto_read_played` と
     /// `feed.auto_read_days` を読んで `Db::feed_auto_read` へ渡す。
     /// 起動時とフィード更新後（ポーラーの巡回・新規購読の初回投入）に呼ぶ。
-    /// 既読化があれば一覧の再読込を促す `feed://kind_updated` を出す
+    /// 既読化があれば一覧の既読状態再同期を促す専用の `feed://read_updated` を出す
     /// （`feed://new_items` は新着専用のため流用しない）。
     pub fn apply_auto_read(&self) {
         let played = match self.db.setting_get(SETTING_FEED_AUTO_READ_PLAYED) {
@@ -641,9 +736,11 @@ impl FeedPoller {
             Ok(0) => {}
             Ok(n) => {
                 tracing::debug!(count = n, "自動既読を適用");
-                let payload = FeedNewItems { count: n as usize };
-                if let Err(e) = self.app.emit("feed://kind_updated", payload) {
-                    tracing::warn!(error = %e, "feed://kind_updated の送出に失敗");
+                if let Some(app) = &self.app {
+                    let payload = FeedReadUpdated { count: n as usize };
+                    if let Err(e) = app.emit("feed://read_updated", payload) {
+                        tracing::warn!(error = %e, "feed://read_updated の送出に失敗");
+                    }
                 }
             }
             Err(e) => {

@@ -9,10 +9,11 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Notify;
+use tokio::time::Instant;
 
 use crate::db::Db;
 use crate::innertube::{is_transient_or_blocked_playability, InnerTube};
@@ -20,11 +21,13 @@ use crate::model::{
     classify_broadcast_meta, classify_kind, BroadcastStatus, FeedNewItems, LiveWait,
     LiveWaitChanged, LiveWaitStatus, MetaSnapshot,
 };
-use crate::util::lock;
+use crate::util::{lock, ShutdownToken};
 use crate::ytapi::{QuotaBucket, YtApi, VIDEOS_BATCH_MAX};
 
-/// 巡回ティック。直前窓の短間隔（15 秒）を粒度内に収めるため 10 秒とする。
-const TICK: Duration = Duration::from_secs(10);
+/// DB 読み取り一時失敗時の再試行間隔。
+const DB_RETRY_WAIT: Duration = Duration::from_secs(10);
+/// PC サスペンド復帰対策の最大スリープ上限（Phase 2A / Issue #239: 5 分）。
+pub(crate) const MAX_SLEEP: Duration = Duration::from_secs(5 * 60);
 /// 予定時刻の無い項目と直前窓の外にある項目の定間隔（仕様決定 BT「60 秒程度」）。
 pub const POLL_BASE_MS: i64 = 60_000;
 /// 直前窓内の短間隔（暫定 15 秒。仕様決定 BT は「短間隔」のみ指定）。
@@ -192,6 +195,12 @@ pub struct LiveWaitPoller {
     sched: Mutex<HashMap<String, WaitSchedule>>,
     /// 新規登録時に即時巡回を起こすための通知。
     wake: Notify,
+    #[cfg(test)]
+    test_skip_network: bool,
+    #[cfg(test)]
+    test_wake_count: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    test_poll_count: std::sync::atomic::AtomicUsize,
 }
 
 impl LiveWaitPoller {
@@ -203,6 +212,12 @@ impl LiveWaitPoller {
             innertube,
             sched: Mutex::new(HashMap::new()),
             wake: Notify::new(),
+            #[cfg(test)]
+            test_skip_network: false,
+            #[cfg(test)]
+            test_wake_count: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            test_poll_count: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -215,6 +230,28 @@ impl LiveWaitPoller {
             innertube,
             sched: Mutex::new(HashMap::new()),
             wake: Notify::new(),
+            test_skip_network: false,
+            test_wake_count: std::sync::atomic::AtomicUsize::new(0),
+            test_poll_count: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_test_no_net(
+        db: Db,
+        ytapi: Arc<YtApi>,
+        innertube: Arc<InnerTube>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            db,
+            app: None,
+            ytapi,
+            innertube,
+            sched: Mutex::new(HashMap::new()),
+            wake: Notify::new(),
+            test_skip_network: true,
+            test_wake_count: std::sync::atomic::AtomicUsize::new(0),
+            test_poll_count: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -242,17 +279,67 @@ impl LiveWaitPoller {
         self.wake.notify_one();
     }
 
-    /// メインループ。TICK ごとに期限の来た項目を順次ポーリングする。
-    /// 待機ゼロの間は wake 通知 or TICK の sleep で待つ。
-    pub async fn run(self: Arc<Self>) {
+    /// メインループ。イベント駆動で期限の来た項目を順次ポーリングする（Phase 2A / Issue #239）。
+    /// ループ先頭で `Notified::enable()` を張ってから `poll_due` と次回待機時間を算出して
+    /// Lost Wakeup を防止する。待機 0 件時のみ無期限待機し、対象あり時は `MAX_SLEEP`（5 分）上限で眠る。
+    pub async fn run(self: Arc<Self>, mut shutdown: ShutdownToken) {
+        let mut first = true;
         loop {
-            tokio::select! {
-                _ = self.wake.notified() => {},
-                _ = tokio::time::sleep(TICK) => {},
+            let notified = self.wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if !first {
+                crate::util::perf::log_wakeup("LiveWaitPoller");
+                #[cfg(test)]
+                self.test_wake_count
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
-            crate::util::perf::log_wakeup("LiveWaitPoller");
+            first = false;
+
             self.poll_due().await;
+            let next_wait = self.next_sleep_duration(Instant::now());
+            match next_wait {
+                Some(wait) => {
+                    let capped = wait.min(MAX_SLEEP);
+                    tokio::select! {
+                        _ = shutdown.cancelled() => break,
+                        _ = &mut notified => {},
+                        _ = tokio::time::sleep(capped) => {},
+                    }
+                }
+                None => {
+                    tokio::select! {
+                        _ = shutdown.cancelled() => break,
+                        _ = &mut notified => {},
+                    }
+                }
+            }
         }
+    }
+
+    /// 次の巡回までの待機時間を算出する。待機対象 0 件なら `None`（無期限待機）。
+    fn next_sleep_duration(&self, now: Instant) -> Option<Duration> {
+        let waits = match self.db.live_wait_list() {
+            Ok(w) => w,
+            Err(e) => {
+                tracing::warn!(error = %e, "次回巡回時刻の算出で待機一覧読み込みに失敗");
+                return Some(DB_RETRY_WAIT);
+            }
+        };
+        if waits.is_empty() {
+            return None;
+        }
+        let sched = lock(&self.sched);
+        let min_wait = waits
+            .iter()
+            .map(|w| match sched.get(&w.video_id).and_then(|s| s.next_at) {
+                Some(t) => t.saturating_duration_since(now),
+                None => Duration::ZERO,
+            })
+            .min()
+            .unwrap_or(MAX_SLEEP);
+        Some(min_wait.min(MAX_SLEEP))
     }
 
     /// 期限の来た項目をすべて処理する。
@@ -303,6 +390,16 @@ impl LiveWaitPoller {
                 continue;
             }
             active_due.push(wait);
+        }
+
+        #[cfg(test)]
+        if self.test_skip_network {
+            for wait in &active_due {
+                self.test_poll_count
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.reschedule(&wait.video_id, POLL_BASE_MS);
+            }
+            return;
         }
 
         for chunk in active_due.chunks(VIDEOS_BATCH_MAX) {
