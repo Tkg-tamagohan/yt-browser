@@ -63,11 +63,27 @@ async function runM6FeedRenderBenchmark(
     const homeLink = document.querySelector<HTMLAnchorElement>(
       'nav.app-nav a[href="/"]',
     );
-    homeLink?.click();
-    await waitForCondition(
-      () => document.querySelector("main.container .play-form") !== null,
+    if (!homeLink) {
+      await invoke<PerfMarkResponse>("perf_mark", {
+        phase: "m6_error",
+        clientMs: null,
+      }).catch(() => {});
+      return;
+    }
+    homeLink.click();
+    const homeReady = await waitForCondition(
+      () =>
+        document.querySelector("main.container .play-form") !== null &&
+        document.getElementsByClassName("vr").length === 0,
       15_000,
     );
+    if (!homeReady) {
+      await invoke<PerfMarkResponse>("perf_mark", {
+        phase: "m6_error",
+        clientMs: null,
+      }).catch(() => {});
+      return;
+    }
 
     performance.clearMarks("m6-start");
     performance.clearMarks("m6-end");
@@ -117,8 +133,11 @@ async function runM6FeedRenderBenchmark(
 
 /**
  * `DOMContentLoaded` 到達をバックエンドへ記録する（1 プロセスにつき 1 回のみ）。
+ * `onPerfStatus` はバックエンド応答の `enabled` を受け取る（計測時は自動更新抑止に使う）。
  */
-export function markDomContentLoaded(): void {
+export function markDomContentLoaded(
+  onPerfStatus?: (enabled: boolean) => void,
+): void {
   if (domReadySent || typeof document === "undefined") {
     return;
   }
@@ -132,12 +151,15 @@ export function markDomContentLoaded(): void {
       clientMs: clientMs ?? null,
     })
       .then((res) => {
-        if (res?.enabled && res.m6Items && res.m6Items > 0) {
+        const enabled = Boolean(res?.enabled);
+        onPerfStatus?.(enabled);
+        if (enabled && res?.m6Items && res.m6Items > 0) {
           void runM6FeedRenderBenchmark(res.m6Items, res.m6Runs ?? 5);
         }
       })
       .catch(() => {
-        // Tauri ランタイム外（テスト等）では無視する
+        // Tauri ランタイム外（テスト等）では計測無効として扱う
+        onPerfStatus?.(false);
       });
   };
   if (document.readyState === "loading") {

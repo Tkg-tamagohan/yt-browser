@@ -2911,6 +2911,7 @@ class TestBenchBaseline(unittest.TestCase):
         self.assertTrue(m2_res["runs"][0]["search_ok"])
 
     def test_wire_proxy_large_payload_and_fail_closed_helpers(self) -> None:
+        import os
         import socketserver
         import urllib.request
 
@@ -2980,6 +2981,53 @@ class TestBenchBaseline(unittest.TestCase):
             )
             self.assertFalse(reached)
             self.assertEqual(recs, [])
+
+        # 4. _kill_perf_tree が子プロセスを含めてプロセスツリーを確実に終了すること
+        parent_code = (
+            "import subprocess, sys, time; "
+            "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+            "print(c.pid, flush=True); "
+            "time.sleep(60)"
+        )
+        popen_kwargs: dict[str, object] = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.DEVNULL,
+            "text": True,
+        }
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
+        parent = subprocess.Popen([sys.executable, "-c", parent_code], **popen_kwargs)
+        try:
+            child_pid_line = parent.stdout.readline().strip() if parent.stdout else ""
+            self.assertTrue(child_pid_line.isdigit(), f"child pid 取得失敗: {child_pid_line!r}")
+            child_pid = int(child_pid_line)
+            bench_baseline._kill_perf_tree(parent)
+            self.assertIsNotNone(parent.poll())
+            # 子プロセスも回収されていること（OS ごとの終了反映待ちを短時間許容）
+            dead = False
+            for _ in range(20):
+                if os.name == "nt":
+                    chk = subprocess.run(
+                        ["tasklist", "/FI", f"PID eq {child_pid}", "/NH"],
+                        capture_output=True,
+                        text=True,
+                    )
+                    if str(child_pid) not in chk.stdout:
+                        dead = True
+                        break
+                else:
+                    try:
+                        os.kill(child_pid, 0)
+                    except ProcessLookupError:
+                        dead = True
+                        break
+                import time as _time
+                _time.sleep(0.1)
+            self.assertTrue(dead, f"子プロセス {child_pid} が残留している")
+        finally:
+            if parent.stdout:
+                parent.stdout.close()
+            bench_baseline._kill_perf_tree(parent)
 
 
 if __name__ == "__main__":

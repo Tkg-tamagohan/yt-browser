@@ -307,8 +307,23 @@ pub fn run() {
                 let m2_innertube = innertube.clone();
                 tauri::async_runtime::spawn(async move {
                     m2_poller.poll_due().await;
-                    let _ = m2_innertube.related("jNQXAC9IVRw").await;
-                    util::perf::log_startup_phase("m2_done", util::perf::elapsed_ms(), None);
+                    match m2_innertube.related("jNQXAC9IVRw").await {
+                        Ok(_) => {
+                            util::perf::log_startup_phase(
+                                "m2_done",
+                                util::perf::elapsed_ms(),
+                                None,
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "M2 ベンチの InnerTube 取得に失敗");
+                            util::perf::log_startup_phase(
+                                "m2_error",
+                                util::perf::elapsed_ms(),
+                                None,
+                            );
+                        }
+                    }
                 });
             } else {
                 tauri::async_runtime::spawn(poller.run());
@@ -325,7 +340,9 @@ pub fn run() {
                 innertube.clone(),
             );
             app.manage(meta_resolver.clone());
-            tauri::async_runtime::spawn(meta_resolver.run());
+            if !perf_m2_refresh {
+                tauri::async_runtime::spawn(meta_resolver.run());
+            }
 
             // ライブ配信待機のポーラー（FR-44・FR-98、仕様決定 BT・ED）。
             // DB の待機リストを復元し、予定時刻に応じた間隔で YouTube Data API v3
@@ -333,7 +350,9 @@ pub fn run() {
             let live_wait =
                 livewait::LiveWaitPoller::new(db, app.handle().clone(), ytapi, innertube);
             app.manage(live_wait.clone());
-            tauri::async_runtime::spawn(live_wait.run());
+            if !perf_m2_refresh {
+                tauri::async_runtime::spawn(live_wait.run());
+            }
 
             // deep link の保留バッファと cold start 分の取り込み。
             // 起動中への転送は single-instance のコールバック側が担う。

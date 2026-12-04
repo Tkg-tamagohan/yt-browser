@@ -23,6 +23,7 @@ import platform
 import re
 import select
 import shutil
+import signal
 import socket
 import socketserver
 import sqlite3
@@ -41,10 +42,6 @@ from typing import Any
 SCRIPTS_DIR = Path(__file__).resolve().parent
 ROOT = SCRIPTS_DIR.parent
 SRC_TAURI = ROOT / "src-tauri"
-if str(SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS_DIR))
-
-from e2e_dev import kill_tree  # noqa: E402
 
 # 20 件の公開 YouTube チャンネル（M2 実網計測の既定一覧）
 DEFAULT_M2_CHANNELS: list[str] = [
@@ -668,6 +665,46 @@ def sample_tree_memory(root_pid: int) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _kill_perf_tree(proc: subprocess.Popen[Any]) -> None:
+    """起動したベンチマーク対象プロセスと全子プロセス（mpv / WebView 等）を確実に終了する。
+
+    POSIX 環境では `_launch_perf_app` が `start_new_session=True` で起動した
+    プロセスグループ全体へ SIGTERM → SIGKILL を送り、`mpv` 孤児プロセスの残留を防ぐ。
+    """
+    if proc.poll() is not None:
+        if os.name != "nt":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        return
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+            capture_output=True,
+        )
+        try:
+            proc.wait(timeout=5)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait(timeout=10)
+        except (subprocess.TimeoutExpired, ProcessLookupError, PermissionError, OSError):
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=5)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+
+
 def _launch_perf_app(
     binary: Path,
     data_dir: Path,
@@ -685,13 +722,15 @@ def _launch_perf_app(
         env["WEBVIEW2_USER_DATA_FOLDER"] = str(wv2_dir)
     if extra_env:
         env.update(extra_env)
-    return subprocess.Popen(
-        [str(binary)],
-        env=env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        text=True,
-    )
+    kwargs: dict[str, Any] = {
+        "env": env,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "text": True,
+    }
+    if os.name != "nt":
+        kwargs["start_new_session"] = True
+    return subprocess.Popen([str(binary)], **kwargs)
 
 
 def _wait_for_perf_event(
@@ -734,7 +773,7 @@ def _bootstrap_db(binary: Path, data_dir: Path, log_file: Path, timeout_sec: flo
         if not reached:
             return None
     finally:
-        kill_tree(proc)
+        _kill_perf_tree(proc)
         time.sleep(1.0)
     db_path = data_dir / "yt-browser.db"
     return db_path if db_path.exists() else None
@@ -941,20 +980,38 @@ def measure_m2(
                     reached, records = _wait_for_perf_event(
                         perf_log,
                         lambda r: r.get("event") == "startup"
-                        and (r.get("data") or {}).get("phase") == "m2_done",
+                        and (r.get("data") or {}).get("phase") in ("m2_done", "m2_error"),
                         timeout_sec=timeout_sec,
                         proc=proc,
                     )
                 finally:
-                    kill_tree(proc)
+                    _kill_perf_tree(proc)
                     time.sleep(1.0)
 
                 wire = proxy.stats.reset()
                 http_summary = summarize_m2_logs(records)
-                if not reached or http_summary["requests"] == 0:
+                had_error = any(
+                    r.get("event") == "startup"
+                    and (r.get("data") or {}).get("phase") == "m2_error"
+                    for r in records
+                )
+                by_src = http_summary.get("by_source") or {}
+                feed_rss_count = int((by_src.get("feed_rss") or {}).get("count") or 0)
+                innertube_count = sum(
+                    int(v.get("count") or 0)
+                    for k, v in by_src.items()
+                    if k.startswith("innertube_")
+                )
+                if (
+                    not reached
+                    or had_error
+                    or feed_rss_count < len(ch_list)
+                    or innertube_count == 0
+                ):
                     errors.append(
-                        f"run {run_idx + 1}: m2_done 未到達または http_rx 0 件 "
-                        f"(reached={reached}, requests={http_summary['requests']})"
+                        f"run {run_idx + 1}: M2 完了条件未達 "
+                        f"(reached={reached}, had_error={had_error}, "
+                        f"feed_rss={feed_rss_count}/{len(ch_list)}, innertube={innertube_count})"
                     )
                     continue
                 run_results.append(
@@ -1022,7 +1079,7 @@ def measure_m3(binary: Path, runs: int = 5, timeout_sec: float = 30.0) -> dict[s
                         f"run {i + 1}: dom_content_loaded 未到達 (exit_code={exit_code})"
                     )
             finally:
-                kill_tree(proc)
+                _kill_perf_tree(proc)
                 time.sleep(1.0)
 
     dom_vals = [
@@ -1106,7 +1163,7 @@ def measure_m4(
                         f"run {i + 1}: mpv_file_loaded 未到達 (exit_code={exit_code})"
                     )
             finally:
-                kill_tree(proc)
+                _kill_perf_tree(proc)
                 time.sleep(1.5)
 
     ttff_vals = [r["ttff_ms"] for r in per_run if r["ttff_ms"] is not None]
@@ -1184,7 +1241,7 @@ def measure_m5(
             )
             return {"status": "ok", **summary}
         finally:
-            kill_tree(proc)
+            _kill_perf_tree(proc)
 
 
 def measure_m6(
@@ -1231,7 +1288,7 @@ def measure_m6(
             )
             exit_code = proc.poll()
         finally:
-            kill_tree(proc)
+            _kill_perf_tree(proc)
 
         durations = summarize_m6_records(records)
         had_error = any(
@@ -1308,7 +1365,7 @@ def measure_m7(
                     continue
                 per_run.append({"run": i + 1, "minimized": minimized, **mem})
             finally:
-                kill_tree(proc)
+                _kill_perf_tree(proc)
                 time.sleep(1.5)
 
     if len(per_run) < runs:

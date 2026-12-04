@@ -346,6 +346,13 @@ impl FeedPoller {
         if video_ids.is_empty() {
             return;
         }
+        // M2 ベンチマーク実行時は RSS 取得と並列の shorts 判定・メタ解決を抑止し、
+        // Wire バイト数への非決定的混入を防ぐ。
+        if crate::util::perf::enabled()
+            && std::env::var_os("YB_PERF_M2_REFRESH").is_some_and(|v| v == "1")
+        {
+            return;
+        }
         if let Some(r) = self
             .app
             .try_state::<Arc<crate::metaresolve::MetaResolver>>()
