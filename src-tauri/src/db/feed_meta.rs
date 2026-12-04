@@ -350,6 +350,72 @@ impl Db {
         Ok(out)
     }
 
+    /// 次のアクティブ放送再確認（または期限切れ解除）までの待機ミリ秒を返す（Phase 2A / Issue #239）。
+    /// アクティブな `live` / `upcoming` 行が 0 件なら `Ok(None)`（無期限待機可能）。
+    pub fn next_broadcast_refresh_delay_ms(&self, now_ms: i64) -> Result<Option<i64>, DbError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT broadcast_state, broadcast_start_ms, broadcast_checked_at_ms,
+                    CAST(strftime('%s', first_seen_at) AS INTEGER) * 1000 AS first_seen_ms
+               FROM videos
+              WHERE ingested = 1
+                AND broadcast_state IN ('live', 'upcoming')",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut min_delay: Option<i64> = None;
+
+        while let Some(row) = rows.next()? {
+            let broadcast_state: String = row.get(0)?;
+            let raw_start_ms: Option<i64> = row.get(1)?;
+            let broadcast_start_ms = raw_start_ms.filter(|&m| m > 0);
+            let broadcast_checked_at_ms: Option<i64> = row.get(2)?;
+            let first_seen_ms: Option<i64> = row.get(3)?;
+            let checked_ms = broadcast_checked_at_ms.unwrap_or(0);
+            let ref_ms = broadcast_start_ms.or(first_seen_ms).unwrap_or(checked_ms);
+
+            let interval_ms = if broadcast_state == "live" {
+                let long_live = broadcast_start_ms.is_some_and(|s| now_ms - s > MS_12_HOURS);
+                if long_live {
+                    MS_10_MIN
+                } else {
+                    MS_3_MIN
+                }
+            } else if broadcast_start_ms
+                .is_some_and(|s| now_ms >= s - MS_15_MIN && now_ms <= s + MS_2_HOURS)
+            {
+                MS_2_MIN
+            } else {
+                let over_24h = now_ms > ref_ms + MS_24_HOURS;
+                if over_24h {
+                    MS_6_HOURS
+                } else {
+                    MS_15_MIN
+                }
+            };
+
+            let mut due_ms = checked_ms.saturating_add(interval_ms);
+            if broadcast_state == "upcoming" {
+                if let Some(s) = broadcast_start_ms {
+                    let near_enter = s.saturating_sub(MS_15_MIN);
+                    if now_ms < near_enter {
+                        let min_near_due = checked_ms.saturating_add(MS_2_MIN);
+                        due_ms = due_ms.min(near_enter.max(min_near_due));
+                    }
+                }
+                if checked_ms > 0 {
+                    let expire_at = ref_ms.saturating_add(MS_7_DAYS).saturating_add(1);
+                    due_ms = due_ms.min(expire_at);
+                }
+            }
+            let delay = due_ms.saturating_sub(now_ms).max(0);
+            min_delay = Some(match min_delay {
+                Some(prev) => prev.min(delay),
+                None => delay,
+            });
+        }
+        Ok(min_delay)
+    }
+
     /// 定期再確認およびライブ待機相乗りから `videos` の放送状態・開始時刻・`kind` を更新する。
     /// 単調時刻ガード（`COALESCE(broadcast_checked_at_ms, 0) <= now_ms`）と
     /// `ingested_only`（未投入行の抑止）を単一トランザクションで保証する。

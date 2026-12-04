@@ -515,6 +515,7 @@ pub async fn feed_backfill(
     db: State<'_, Db>,
     resolver: State<'_, YtDlpResolver>,
     poller: State<'_, Arc<FeedPoller>>,
+    meta_resolver: State<'_, Arc<crate::metaresolve::MetaResolver>>,
 ) -> Result<BackfillOutcome, UiError> {
     let channel_id = channel_id.trim().to_string();
     let ch = db
@@ -574,6 +575,9 @@ pub async fn feed_backfill(
         }
     }
     db.channel_set_backfill_positions(&channel_id, positions[0], positions[1], positions[2])?;
+    if inserted > 0 {
+        meta_resolver.wake_now();
+    }
     Ok(BackfillOutcome {
         inserted,
         videos_pos: positions[0],

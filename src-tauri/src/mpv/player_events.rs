@@ -137,6 +137,7 @@ pub(super) async fn event_pump(player: Arc<MpvPlayer>, mut rx: mpsc::Receiver<Ip
                         let mut st = lock(&player.state);
                         st.state = PlayStatus::Ended;
                     }
+                    player.notify_state_dirty();
                     let _ = player.ended_tx.send(EndedSignal::plain(reason));
                 }
                 "file-loaded" => {
@@ -162,8 +163,11 @@ pub(super) async fn event_pump(player: Arc<MpvPlayer>, mut rx: mpsc::Receiver<Ip
                 if !player.terminal.on_disconnect() {
                     continue;
                 }
-                let mut st = lock(&player.state);
-                st.state = PlayStatus::Ended;
+                {
+                    let mut st = lock(&player.state);
+                    st.state = PlayStatus::Ended;
+                }
+                player.notify_state_dirty();
                 let _ = player.ended_tx.send(EndedSignal::plain("process_exit"));
             }
         }
@@ -256,6 +260,7 @@ async fn handle_load_error(player: Arc<MpvPlayer>, expected_gen: u64) {
         let mut st = lock(&player.state);
         st.state = PlayStatus::Ended;
     }
+    player.notify_state_dirty();
     let _ = player.ended_tx.send(EndedSignal::with_error(summary));
 }
 

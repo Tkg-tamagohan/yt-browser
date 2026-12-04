@@ -1350,3 +1350,86 @@ async fn ytapi_shorts_probe_repeated_failure_reaches_fail_max() {
     yt_srv.abort();
     bad_sh_srv.abort();
 }
+
+/// P2A-05: `MetaResolver` の 0 件無期限待機、0→1 件追加での即時起床、および上限スリープ（15 分）到達を決定論的に検証する。
+#[tokio::test(start_paused = true)]
+async fn p2a_05_meta_resolver_idle_wake_and_max_sleep_cap() {
+    use std::sync::atomic::Ordering;
+
+    let db = Db::connect_in_memory().unwrap();
+    let ytapi = Arc::new(YtApi::new(None));
+    let tube = Arc::new(InnerTube::with_test_urls(
+        "http://127.0.0.1:9/watch".to_string(),
+        "http://127.0.0.1:9/api".to_string(),
+        Duration::from_millis(100),
+    ));
+    let resolver = MetaResolver::new_test_no_net(db.clone(), ytapi, tube);
+    let shutdown = ShutdownToken::new();
+    let handle = tokio::spawn(resolver.clone().run(shutdown.clone()));
+
+    // 初回周回を完了させ、0 件無期限待機へ入らせる
+    tokio::task::yield_now().await;
+    assert_eq!(resolver.test_wake_count.load(Ordering::SeqCst), 0);
+    assert_eq!(resolver.test_cycle_count.load(Ordering::SeqCst), 1);
+
+    // 0 件時は 2 時間進めても 1 回も起床しない
+    tokio::time::advance(Duration::from_secs(2 * 3600)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(resolver.test_wake_count.load(Ordering::SeqCst), 0);
+
+    // 0 件 -> 1 件追加（24 時間超の upcoming 放送行: 次回再確認 6 時間後 > MAX_SLEEP 15 分）
+    let ch = "UCp2a050000000000000001";
+    let now_ms = epoch_ms();
+    db.feed_subscribe(&crate::db::SubscribeArgs {
+        channel_id: ch,
+        title: "CH",
+        thumbnail_url: None,
+        category_id: None,
+        entries: &[crate::db::NewVideo {
+            video_id: "p2a_mr_0001",
+            channel_id: ch,
+            channel_title: "CH",
+            title: "Far Upcoming",
+            thumbnail_url: None,
+            published_at: Some("2026-11-27T08:00:00+00:00"),
+            kind: "upcoming",
+        }],
+        etag: None,
+        last_modified: None,
+    })
+    .unwrap();
+    // メタ解決済み（kind_state=1, description=""）かつ broadcast_state='upcoming'・checked=now・start=48h後（24h超なので6時間間隔）
+    db.videos_resolve_meta_tx(&ResolveMetaParams {
+        video_id: "p2a_mr_0001",
+        needs_published: false,
+        published_at: None,
+        needs_desc: true,
+        description: "",
+        needs_kind: true,
+        resolved_kind: Some("upcoming"),
+        broadcast_state: Some("upcoming"),
+        broadcast_start_ms: Some(now_ms + 48 * 3_600_000),
+        now_ms,
+    })
+    .unwrap();
+
+    // wake_now() で即時起床する
+    resolver.wake_now();
+    tokio::task::yield_now().await;
+    assert_eq!(resolver.test_wake_count.load(Ordering::SeqCst), 1);
+    assert_eq!(resolver.test_cycle_count.load(Ordering::SeqCst), 2);
+
+    // 次回待機は 6 時間後だが MAX_SLEEP（15 分）で上限キャップされる
+    // 14 分 59 秒時点ではまだ起床しない
+    tokio::time::advance(MAX_SLEEP - Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(resolver.test_wake_count.load(Ordering::SeqCst), 1);
+
+    // 残り 1 秒進めて上限 15 分に到達すると起床する
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(resolver.test_wake_count.load(Ordering::SeqCst), 2);
+
+    shutdown.cancel();
+    handle.await.unwrap();
+}

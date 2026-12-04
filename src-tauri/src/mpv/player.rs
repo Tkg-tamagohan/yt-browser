@@ -226,6 +226,8 @@ pub(crate) struct MpvPlayer {
     respawn_op: tokio::sync::Mutex<()>,
     /// reader タスクが更新し、emitter タスクがサンプリングして UI へ流す。
     pub(super) state: Mutex<PlayerState>,
+    /// プロパティ変化（シーク・音量・一時停止切替等）を emitter タスクへ知らせる通知口（Phase 2A / Issue #239）。
+    state_dirty: Arc<tokio::sync::Notify>,
     /// 終了通知（end-file / ソケット切断）。
     pub(super) ended_tx: broadcast::Sender<EndedSignal>,
     /// 終端判定と意図的リロードの区別。
@@ -632,6 +634,7 @@ impl MpvPlayer {
                 sub_tracks: Vec::new(),
                 sid: "auto".to_string(),
             }),
+            state_dirty: Arc::new(tokio::sync::Notify::new()),
             ended_tx,
             terminal: TerminalTracker::default(),
             app,
@@ -1011,6 +1014,7 @@ impl MpvPlayer {
             st.pause = false;
             // position は保持する（再ロードの開始位置とカード表示の連続性のため）
         }
+        self.notify_state_dirty();
 
         let url = format!("https://www.youtube.com/watch?v={}", self.video_id());
         let options = json!({ "start": format!("{}", snap.position) });
@@ -1120,6 +1124,7 @@ impl MpvPlayer {
             st.sub_tracks.clear();
             st.sid = "auto".to_string();
         }
+        self.notify_state_dirty();
         Ok(())
     }
 
@@ -1189,6 +1194,7 @@ impl MpvPlayer {
                         st.state = PlayStatus::Idle;
                     }
                 }
+                self.notify_state_dirty();
             }
             PlayerAction::FrameStep => {
                 // コマ送りは wheel.lua の無音化ラッパへ委譲する（FR-22、仕様決定 AO）。
@@ -1584,6 +1590,7 @@ impl MpvPlayer {
             }
         }
         lock(&self.state).pip = enabled;
+        self.notify_state_dirty();
         Ok(())
     }
 
@@ -1660,8 +1667,18 @@ impl MpvPlayer {
                     };
                 }
             }
-            _ => {}
+            _ => return,
         }
+        drop(st);
+        self.notify_state_dirty();
+    }
+
+    pub(crate) fn state_dirty(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.state_dirty)
+    }
+
+    pub(crate) fn notify_state_dirty(&self) {
+        self.state_dirty.notify_one();
     }
 }
 

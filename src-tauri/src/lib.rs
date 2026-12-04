@@ -145,14 +145,18 @@ pub fn run() {
             tracing::info!(path = %dir.display(), "DB 接続を確立");
             app.manage(db.clone());
 
-            // Chrome 拡張の Native Messaging ホスト定義を冪等に自己登録する（仕様決定 AH・DM）
+            // Chrome 拡張の Native Messaging ホスト定義を冪等に自己登録する（仕様決定 AH・DM）。
+            // 実処理は setup() 末尾の spawn_blocking へ退避する（Phase 2A / Issue #239）。
             let suppress_nm = (cfg!(debug_assertions) || util::perf::enabled())
                 && std::env::var_os("YB_DEV_NO_NM").is_some_and(|v| v == "1");
             if suppress_nm {
                 tracing::info!("YB_DEV_NO_NM=1 のため Native Messaging 登録を省略する");
-            } else {
-                native_host::register(app.path().config_dir().ok(), &dir);
             }
+            let nm_config_dir = if suppress_nm {
+                None
+            } else {
+                Some(app.path().config_dir().ok())
+            };
 
             // mpv の IPC ソケット置き場。隔離ベンチ時は dir/run へ固定し本番 runtime_dir と分離する
             let socket_dir = if isolated_perf {
@@ -163,18 +167,9 @@ pub fn run() {
             std::fs::create_dir_all(&socket_dir)?;
 
             // ホイール分岐スクリプトを app_data へ書き出す（設計書 §4.2、--script で読ませる）。
-            // 埋め込みソースと実体ファイルを同一バージョンに保つため起動ごとに上書きする。
-            // 書き出しに失敗してもアプリは起動させる（ホイール分岐だけが無効になる）。
-            let script_dir = dir.join("mpv");
-            let wheel_script = match std::fs::create_dir_all(&script_dir)
-                .and_then(|()| std::fs::write(script_dir.join("wheel.lua"), mpv::WHEEL_LUA))
-            {
-                Ok(()) => Some(script_dir.join("wheel.lua")),
-                Err(e) => {
-                    tracing::warn!(error = %e, "wheel.lua の書き出しに失敗");
-                    None
-                }
-            };
+            // 既存ファイル内容が埋め込みソースと完全一致すれば書き込みをスキップし、
+            // 読み取り失敗や差分あり時は上書きする（失敗しても警告ログのみで続行）。
+            let wheel_script = sync_wheel_lua(&dir.join("mpv").join("wheel.lua"));
 
             // 共有 HTTP クライアント層（Phase 1A / Issue #237）。
             // TLS 初期化不能のまま不定動作させないため、失敗時は起動エラーで明示失敗させる。
@@ -304,13 +299,15 @@ pub fn run() {
             ));
             app.manage(chat);
 
-            // 購読フィードのポーラー（設計書 §1.2）。TICK ごとに期限の来た
+            // バックグラウンドポーラーの終了用キャンセルトークン（Phase 2A / Issue #239）
+            let shutdown = util::ShutdownToken::new();
+            app.manage(shutdown.clone());
+
+            // 購読フィードのポーラー（設計書 §1.2）。イベント駆動で期限の来た
             // チャンネルの RSS を条件付き取得する。
             let poller =
                 feed::FeedPoller::new(db.clone(), app.handle().clone(), http_clients.clone());
             app.manage(poller.clone());
-            // 起動時の自動既読（FR-64、仕様決定 CO）。設定が無効なら何もしない
-            poller.apply_auto_read();
             let perf_m2_refresh = isolated_perf
                 && std::env::var_os("YB_PERF_M2_REFRESH").is_some_and(|v| v == "1");
             if perf_m2_refresh {
@@ -337,7 +334,7 @@ pub fn run() {
                     }
                 });
             } else {
-                tauri::async_runtime::spawn(poller.run());
+                tauri::async_runtime::spawn(poller.clone().run(shutdown.clone()));
             }
 
             // メタの遅延解決ワーカー（Phase 62、FR-53・FR-56・FR-57・FR-98、
@@ -353,17 +350,38 @@ pub fn run() {
             );
             app.manage(meta_resolver.clone());
             if !perf_m2_refresh {
-                tauri::async_runtime::spawn(meta_resolver.run());
+                tauri::async_runtime::spawn(meta_resolver.run(shutdown.clone()));
             }
 
             // ライブ配信待機のポーラー（FR-44・FR-98、仕様決定 BT・ED）。
             // DB の待機リストを復元し、予定時刻に応じた間隔で YouTube Data API v3
             // （優先）または InnerTube `player` の放送状態を巡回する。再起動後もそのまま再開される
-            let live_wait =
-                livewait::LiveWaitPoller::new(db, app.handle().clone(), ytapi, innertube);
+            let live_wait = livewait::LiveWaitPoller::new(
+                db.clone(),
+                app.handle().clone(),
+                ytapi,
+                innertube,
+            );
             app.manage(live_wait.clone());
             if !perf_m2_refresh {
-                tauri::async_runtime::spawn(live_wait.run());
+                tauri::async_runtime::spawn(live_wait.run(shutdown));
+            }
+
+            // 起動時の同期 I/O（Native Messaging 登録・履歴剪定・自動既読）を
+            // バックグラウンドへ退避する（Phase 2A / Issue #239）。いずれも失敗は非致命。
+            {
+                let bg_db = db;
+                let bg_poller = poller;
+                let bg_dir = dir.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    if let Some(config_dir) = nm_config_dir {
+                        native_host::register(config_dir, &bg_dir);
+                    }
+                    if let Err(e) = bg_db.history_prune() {
+                        tracing::warn!(error = %e, "起動時の履歴剪定に失敗");
+                    }
+                    bg_poller.apply_auto_read();
+                });
             }
 
             // deep link の保留バッファと cold start 分の取り込み。
@@ -501,6 +519,9 @@ pub fn run() {
     // アプリ終了時に全 mpv インスタンスを停止する
     app.run(move |handle, event| {
         if matches!(event, tauri::RunEvent::Exit) {
+            if let Some(shutdown) = handle.try_state::<util::ShutdownToken>() {
+                shutdown.cancel();
+            }
             if let Some(manager) = handle.try_state::<mpv::PlayerManager>() {
                 tauri::async_runtime::block_on(manager.close_all());
             }
@@ -515,10 +536,35 @@ pub fn run() {
                 }
             }
             if let Some(db) = handle.try_state::<db::Db>() {
+                // 起動退避タスク等が SQLite 書き込み中の場合は短時間だけロック解放を待つ
+                db.wait_lock_release_briefly(std::time::Duration::from_millis(200));
                 db.try_optimize_on_exit();
             }
         }
     });
+}
+
+/// `wheel.lua` を埋め込み内容と同期する（Phase 2A / Issue #239）。
+/// 既存ファイル内容が `mpv::WHEEL_LUA.as_bytes()` と完全一致すれば書き込みをスキップし、
+/// 読み取り失敗や差分あり時のみ上書きを試みる（失敗は警告ログのみで続行）。
+fn sync_wheel_lua(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    if let Ok(existing) = std::fs::read(path) {
+        if existing == mpv::WHEEL_LUA.as_bytes() {
+            return Some(path.to_path_buf());
+        }
+    }
+    let write_res = path
+        .parent()
+        .map(std::fs::create_dir_all)
+        .transpose()
+        .and_then(|_| std::fs::write(path, mpv::WHEEL_LUA));
+    match write_res {
+        Ok(()) => Some(path.to_path_buf()),
+        Err(e) => {
+            tracing::warn!(error = %e, "wheel.lua の書き出しに失敗");
+            None
+        }
+    }
 }
 
 /// 同一 `video_id` の並列重複解決を抑止する RAII ガード付き集合（仕様決定 DY）。
@@ -572,5 +618,34 @@ mod tests {
         drop(g1);
         assert!(set.try_acquire("vid00000001").is_some());
         drop(g2);
+    }
+
+    /// P2A-01: `sync_wheel_lua` は既存ファイル内容が `WHEEL_LUA` と一致すれば書き込みをスキップし、
+    /// 未作成または差分ありのときだけ書き込む。
+    #[test]
+    fn p2a_01_sync_wheel_lua_skips_write_when_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mpv").join("wheel.lua");
+
+        // 初回: 未作成なので書き出される
+        assert_eq!(sync_wheel_lua(&path), Some(path.clone()));
+        assert_eq!(std::fs::read(&path).unwrap(), mpv::WHEEL_LUA.as_bytes());
+
+        // 一致時: 読み取り専用にしても書き込みを試みず成功（スキップ）する
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms).unwrap();
+        assert_eq!(sync_wheel_lua(&path), Some(path.clone()));
+
+        // 差分あり時: 書き込み可能に戻して別内容を書くと上書き同期される
+        #[allow(clippy::permissions_set_readonly_false)]
+        {
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            perms.set_readonly(false);
+            std::fs::set_permissions(&path, perms).unwrap();
+        }
+        std::fs::write(&path, b"-- stale content").unwrap();
+        assert_eq!(sync_wheel_lua(&path), Some(path.clone()));
+        assert_eq!(std::fs::read(&path).unwrap(), mpv::WHEEL_LUA.as_bytes());
     }
 }

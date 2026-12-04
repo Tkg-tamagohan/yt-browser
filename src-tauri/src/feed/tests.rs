@@ -210,3 +210,71 @@ fn next_interval_backs_off_on_failures() {
     );
     assert_eq!(next_interval(BASE_INTERVAL, 10, false), FAIL_MAX);
 }
+
+/// P2A-03: `FeedPoller` の 0 件無期限待機、0→1 件追加での即時起床、および上限スリープ（15 分）到達を決定論的に検証する。
+#[tokio::test(start_paused = true)]
+async fn p2a_03_feed_poller_idle_wake_and_max_sleep_cap() {
+    use std::sync::atomic::Ordering;
+
+    let db = Db::connect_in_memory().unwrap();
+    let poller = FeedPoller::new_test(db.clone());
+    let shutdown = ShutdownToken::new();
+    let handle = tokio::spawn(poller.clone().run(shutdown.clone()));
+
+    // 初回周回を完了させ、0 件無期限待機へ入らせる
+    tokio::task::yield_now().await;
+    assert_eq!(poller.test_wake_count.load(Ordering::SeqCst), 0);
+    assert_eq!(poller.test_poll_count.load(Ordering::SeqCst), 0);
+
+    // 0 件時は 2 時間進めても 1 回も起床しない
+    tokio::time::advance(Duration::from_secs(2 * 3600)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(poller.test_wake_count.load(Ordering::SeqCst), 0);
+
+    // 0 件 -> 1 件追加 + wake_now() で即時起床してポーリングされる
+    db.feed_subscribe(&crate::db::SubscribeArgs {
+        channel_id: "UCp2a030000000000000001",
+        title: "Test Ch",
+        thumbnail_url: None,
+        category_id: None,
+        entries: &[],
+        etag: None,
+        last_modified: None,
+    })
+    .unwrap();
+    poller.wake_now();
+    tokio::task::yield_now().await;
+    assert_eq!(poller.test_wake_count.load(Ordering::SeqCst), 1);
+    assert_eq!(poller.test_poll_count.load(Ordering::SeqCst), 1);
+
+    // 次回予定を 60 分後（> MAX_SLEEP 15 分）に設定し、上限スリープ到達を検証する
+    {
+        let mut sched = lock(&poller.sched);
+        let entry = sched
+            .entry("UCp2a030000000000000001".to_string())
+            .or_default();
+        entry.next_at = Instant::now() + Duration::from_secs(60 * 60);
+    }
+    poller.wake_now();
+    tokio::task::yield_now().await;
+    let wakes_after_rearm = poller.test_wake_count.load(Ordering::SeqCst);
+
+    // 14 分 59 秒時点ではまだ起床しない
+    tokio::time::advance(MAX_SLEEP - Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        poller.test_wake_count.load(Ordering::SeqCst),
+        wakes_after_rearm
+    );
+
+    // 残り 1 秒進めて上限 15 分に到達すると起床する
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        poller.test_wake_count.load(Ordering::SeqCst),
+        wakes_after_rearm + 1
+    );
+
+    shutdown.cancel();
+    handle.await.unwrap();
+}

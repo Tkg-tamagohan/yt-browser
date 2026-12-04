@@ -83,9 +83,7 @@ pub(crate) const SETTING_PLAYER_CLOSE_ON_EOF: &str = "player.close_on_eof";
 /// `pip.geometry` / 既定値として受け付ける mpv geometry 形式
 /// （`WxH` と任意の `+-x+-y` のみ。mpv に渡す値なので曖昧な入力を残さない）。
 pub(crate) fn is_valid_pip_geometry(s: &str) -> bool {
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    RE.get_or_init(|| regex::Regex::new(r"^\d{2,5}x\d{2,5}([+-]\d{1,5}[+-]\d{1,5})?$").unwrap())
-        .is_match(s)
+    crate::util::parse_ascii_geometry(s, false).is_some()
 }
 
 /// `pip.default` の保存値を解釈する（仕様決定 AJ）。

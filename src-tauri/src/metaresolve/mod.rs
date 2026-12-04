@@ -10,21 +10,24 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tauri::{AppHandle, Emitter};
 use thiserror::Error;
 use tokio::sync::Notify;
+use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use crate::db::{Db, DbError, MetaResolveTarget, ResolveMetaParams};
 use crate::innertube::{is_transient_or_blocked_playability, InnerTube, InnerTubeError};
 use crate::model::{classify_broadcast_meta, classify_kind, FeedNewItems};
-use crate::util::lock;
+use crate::util::{lock, ShutdownToken};
 use crate::ytapi::{QuotaBucket, YtApi, VIDEOS_BATCH_MAX};
 
-/// 巡回間隔。フィードの新着投入時には `wake_now` で即時起こされる。
+/// 未解決残余や DB 一時失敗時の再巡回間隔。フィードの新着投入時には `wake_now` で即時起こされる。
 const TICK: Duration = Duration::from_secs(60);
+/// PC サスペンド復帰対策の最大スリープ上限（Phase 2A / Issue #239: 15 分）。
+pub(crate) const MAX_SLEEP: Duration = Duration::from_secs(15 * 60);
 /// 1 サイクルで処理する未解決行数の上限（仕様決定 CD の処理量の上限化）。
 const BATCH_MAX: usize = 20;
 /// 1 サイクルで再確認するアクティブ放送行数の上限（FR-96、仕様決定 EB）。
@@ -112,7 +115,13 @@ pub(crate) struct ResolverCore {
 /// `run` を起動時に spawn する。
 pub struct MetaResolver {
     core: ResolverCore,
-    app: AppHandle,
+    app: Option<AppHandle>,
+    #[cfg(test)]
+    test_skip_resolve: bool,
+    #[cfg(test)]
+    test_wake_count: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    test_cycle_count: std::sync::atomic::AtomicUsize,
 }
 
 impl MetaResolver {
@@ -125,7 +134,28 @@ impl MetaResolver {
     ) -> Arc<Self> {
         Arc::new(Self {
             core: ResolverCore::with_client(db, ytapi, innertube, no_redirect),
-            app,
+            app: Some(app),
+            #[cfg(test)]
+            test_skip_resolve: false,
+            #[cfg(test)]
+            test_wake_count: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            test_cycle_count: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_test_no_net(
+        db: Db,
+        ytapi: Arc<YtApi>,
+        innertube: Arc<InnerTube>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            core: ResolverCore::new(db, ytapi, innertube),
+            app: None,
+            test_skip_resolve: true,
+            test_wake_count: std::sync::atomic::AtomicUsize::new(0),
+            test_cycle_count: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -140,20 +170,61 @@ impl MetaResolver {
         self.core.wake_manual();
     }
 
-    /// メインループ。TICK ごと（または wake で即時）に対象行を処理する。
-    /// 対象ゼロの間は次の契機まで眠る。
-    pub async fn run(self: Arc<Self>) {
+    /// メインループ。イベント駆動で対象行を処理する（Phase 2A / Issue #239）。
+    /// ループ先頭で `Notified::enable()` を張ってから `resolve_once` と次回待機時間を算出し
+    /// Lost Wakeup を防止する。対象 0 件時のみ無期限待機し、対象あり時は `MAX_SLEEP`（15 分）上限で眠る。
+    pub async fn run(self: Arc<Self>, mut shutdown: ShutdownToken) {
+        let mut first = true;
         loop {
-            tokio::select! {
-                _ = self.core.wake.notified() => {},
-                _ = tokio::time::sleep(TICK) => {},
+            let notified = self.core.wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if !first {
+                crate::util::perf::log_wakeup("MetaResolver");
+                #[cfg(test)]
+                self.test_wake_count
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
-            crate::util::perf::log_wakeup("MetaResolver");
-            let changed = self.core.resolve_once(Instant::now(), epoch_ms()).await;
+            first = false;
+
+            #[cfg(test)]
+            let skip_resolve = self.test_skip_resolve;
+            #[cfg(not(test))]
+            let skip_resolve = false;
+
+            let changed = if skip_resolve {
+                #[cfg(test)]
+                self.test_cycle_count
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                0
+            } else {
+                self.core.resolve_once(Instant::now(), epoch_ms()).await
+            };
             if changed > 0 {
-                let payload = FeedNewItems { count: changed };
-                if let Err(e) = self.app.emit("feed://kind_updated", payload) {
-                    warn!(error = %e, "feed://kind_updated の送出に失敗");
+                if let Some(app) = &self.app {
+                    let payload = FeedNewItems { count: changed };
+                    if let Err(e) = app.emit("feed://kind_updated", payload) {
+                        warn!(error = %e, "feed://kind_updated の送出に失敗");
+                    }
+                }
+            }
+
+            let next_wait = self.core.next_sleep_duration(Instant::now(), epoch_ms());
+            match next_wait {
+                Some(wait) => {
+                    let capped = wait.min(MAX_SLEEP);
+                    tokio::select! {
+                        _ = shutdown.cancelled() => break,
+                        _ = &mut notified => {},
+                        _ = tokio::time::sleep(capped) => {},
+                    }
+                }
+                None => {
+                    tokio::select! {
+                        _ = shutdown.cancelled() => break,
+                        _ = &mut notified => {},
+                    }
                 }
             }
         }
@@ -226,6 +297,61 @@ impl ResolverCore {
     fn clear_rate_limit(&self) {
         *lock(&self.rate_limit_streak) = 0;
         *lock(&self.rate_limit_until) = None;
+    }
+
+    /// 次の巡回までの待機時間を算出する（Phase 2A / Issue #239）。
+    /// 未解決行・アクティブ放送行がともに 0 件なら `None`（無期限待機）。
+    pub(crate) fn next_sleep_duration(
+        &self,
+        now_instant: Instant,
+        now_ms: i64,
+    ) -> Option<Duration> {
+        let has_unresolved = match self.db.meta_resolve_targets(CANDIDATES) {
+            Ok(targets) => {
+                let fails = lock(&self.fails);
+                targets
+                    .iter()
+                    .any(|t| fails.get(&t.video_id).copied().unwrap_or(0) < FAIL_MAX)
+            }
+            Err(e) => {
+                warn!(error = %e, "次回巡回時刻の算出で遅延解決対象の選出に失敗");
+                return Some(TICK);
+            }
+        };
+        let broadcast_delay_ms = match self.db.next_broadcast_refresh_delay_ms(now_ms) {
+            Ok(d) => d,
+            Err(e) => {
+                warn!(error = %e, "次回巡回時刻の算出で放送再確認対象の選出に失敗");
+                return Some(TICK);
+            }
+        };
+        if !has_unresolved && broadcast_delay_ms.is_none() {
+            return None;
+        }
+        // InnerTube 429 バックオフ中（かつ Data API 不可）は解除時刻まで眠る
+        if !self.ytapi.can_use(QuotaBucket::Shared) {
+            if let Some(until) = *lock(&self.rate_limit_until) {
+                if now_instant < until {
+                    return Some(until.saturating_duration_since(now_instant).min(MAX_SLEEP));
+                }
+            }
+        }
+        let mut wait: Option<Duration> = None;
+        if has_unresolved {
+            wait = Some(TICK);
+        }
+        if let Some(delay_ms) = broadcast_delay_ms {
+            let b_wait = if delay_ms <= 0 {
+                TICK
+            } else {
+                Duration::from_millis(delay_ms as u64)
+            };
+            wait = Some(match wait {
+                Some(prev) => prev.min(b_wait),
+                None => b_wait,
+            });
+        }
+        wait.map(|w| w.min(MAX_SLEEP))
     }
 
     fn take_manual_force_at(&self, now: Instant) -> bool {
