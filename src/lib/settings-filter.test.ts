@@ -2,14 +2,18 @@
 // SF-01: sectionMatches の一致判定（大小文字無視・空クエリは全一致・ラベル OR）
 // SF-02: filterSectionIds の絞り込み結果と節定義の網羅
 // SF-03: youtube.api_key / api key / YouTube Data API による deps 節の絞り込み
-import { describe, expect, test } from "vitest";
+import { beforeAll, describe, expect, test } from "vitest";
 import {
   filterSectionIds,
   resolveSectionDefs,
   sectionMatches,
   SETTINGS_SECTION_DEFS,
 } from "./settings-filter";
-import { t } from "./i18n";
+import { loadLocale, t } from "./i18n";
+
+beforeAll(async () => {
+  await loadLocale("ja");
+});
 
 describe("SF-01 sectionMatches の一致判定", () => {
   const labels = ["画質（ytdl-format）", "フォーマット式", "カスタム"];
@@ -37,9 +41,8 @@ describe("SF-01 sectionMatches の一致判定", () => {
 });
 
 describe("SF-02 filterSectionIds の絞り込み結果", () => {
-  const defs = resolveSectionDefs(t);
-
   test("空クエリでは全節が返る", () => {
+    const defs = resolveSectionDefs(t);
     const ids = filterSectionIds("", defs);
     expect(ids.size).toBe(SETTINGS_SECTION_DEFS.length);
     for (const d of SETTINGS_SECTION_DEFS) {
@@ -48,6 +51,7 @@ describe("SF-02 filterSectionIds の絞り込み結果", () => {
   });
 
   test("クエリ一致の節だけが残り、不一致は除外される", () => {
+    const defs = resolveSectionDefs(t);
     const ids = filterSectionIds("フィード", defs);
     expect(ids.has("feed")).toBe(true);
     expect(ids.has("quality")).toBe(false);
@@ -75,9 +79,8 @@ describe("SF-02 filterSectionIds の絞り込み結果", () => {
 });
 
 describe("SF-03 YouTube Data API キーによる deps 節の絞り込み", () => {
-  const defs = resolveSectionDefs(t);
-
   test("youtube.api_key・api key・YouTube Data API で deps 節のみ一致する", () => {
+    const defs = resolveSectionDefs(t);
     for (const q of ["youtube.api_key", "api key", "YouTube Data API"]) {
       const ids = filterSectionIds(q, defs);
       expect(ids.has("deps"), q).toBe(true);

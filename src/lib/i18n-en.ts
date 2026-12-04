@@ -754,4 +754,5 @@ export const en = {
   "player.failed.action.openDeps": "Open dependency settings",
   "player.failed.action.openLogs": "Open log folder",
   "notice.close": "Dismiss notification",
+  "i18n.loadFailed": "Failed to load language resources ({locale})",
 } satisfies Record<MessageKey, string>;

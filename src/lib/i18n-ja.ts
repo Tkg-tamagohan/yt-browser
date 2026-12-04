@@ -740,6 +740,7 @@ export const ja = {
   "player.failed.action.openDeps": "依存コマンド設定を開く",
   "player.failed.action.openLogs": "ログフォルダを開く",
   "notice.close": "通知を閉じる",
+  "i18n.loadFailed": "言語リソース（{locale}）の読み込みに失敗しました",
 } as const;
 
 export type MessageKey = keyof typeof ja;

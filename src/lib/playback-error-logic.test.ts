@@ -4,8 +4,13 @@
 // PE-03: errorKind 未指定または null の従来文言後方互換
 // PE-04: 7 値以外の未知の errorKind の unknown フォールバック
 // PE-05: 英語ロケール（en）での全 7 カテゴリの文言とボタンラベル
-import { describe, expect, test } from "vitest";
-import { resolveMessage, type Locale, type MessageKey } from "./i18n";
+import { beforeAll, describe, expect, test } from "vitest";
+import { loadLocale, resolveMessage, type Locale, type MessageKey } from "./i18n";
+
+beforeAll(async () => {
+  await loadLocale("ja");
+  await loadLocale("en");
+});
 import {
   resolvePlaybackErrorNotice,
   type Translator,

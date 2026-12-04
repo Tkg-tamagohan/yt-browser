@@ -5,7 +5,7 @@
 // IR-03: initChatEvents / initPlayerEvents の失敗時に部分購読が解除される
 // IR-04: initQueue / initQueueEvents の失敗時に部分購読が解除され再試行できる
 // IR-05: initDeepLinks / initShortcuts の遅延 resolve が破棄後にリークしない
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 
 const { invokeMock, listenMock, gotoMock } = vi.hoisted(() => ({
   invokeMock: vi.fn(),
@@ -28,6 +28,7 @@ vi.mock("$app/navigation", () => ({
 import { bookmarks, initBookmarks } from "./bookmark.svelte";
 import { initChatEvents } from "./chat.svelte";
 import { initDeepLinks } from "./deeplink.svelte";
+import { loadLocale } from "./i18n";
 import { initLiveWaits, liveWaits } from "./livewait.svelte";
 import { appNotices } from "./notices.svelte";
 import { initPlayerEvents } from "./players.svelte";
@@ -39,6 +40,10 @@ async function flushMicrotasks(turns = 6): Promise<void> {
     await Promise.resolve();
   }
 }
+
+beforeAll(async () => {
+  await loadLocale("ja");
+});
 
 beforeEach(() => {
   invokeMock.mockReset();

@@ -13,6 +13,7 @@
   import ChatList from "$lib/ChatList.svelte";
   import {
     chatPopups,
+    cleanupChatPopupView,
     initChatEvents,
     openChatPopupView,
   } from "$lib/chat.svelte";
@@ -115,6 +116,7 @@
     disposed = true;
     unlistenSettings?.();
     unlistenSettings = undefined;
+    cleanupChatPopupView(videoId);
   });
 
   async function toggleOntop(): Promise<void> {

@@ -1,6 +1,8 @@
 // チャットパネルの共有状態と `chat://` イベント購読（設計書 §6.2 のポーラー連携）。
-// パネルは開閉でアンマウントされるため、閉じている間も受信を蓄積できるよう、
+// パネルは開閉でアンマウントされるため、閉じている間も既表示履歴を保持できるよう、
 // players.svelte.ts と同じくコンポーネント外のストアに状態を置く。
+// 受信イベントはパネル／ポップアップごとに tombstone Set と 100 ms バッチ compaction
+// （ChatBatcher）で集約し、高頻度受信時の配列全コピーと O(N) 削除走査を避ける（Issue #240）。
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -12,7 +14,7 @@ import {
   type ChatEvent,
   type ChatStatus,
 } from "$lib/players.svelte";
-import { mergeChatItems, type ChatItem } from "$lib/chat-logic";
+import { ChatBatcher, type ChatItem } from "$lib/chat-logic";
 
 export type { ChatItem };
 
@@ -27,6 +29,54 @@ export const chatPanels = $state<{
 export const chatPopups = $state<{
   list: Map<string, { items: ChatItem[]; status: string | null }>;
 }>({ list: new Map() });
+
+/// パネルごとの tombstone・100 ms バッチ compaction 管理（インスタンス ID ごと）
+const panelBatchers = new Map<number, ChatBatcher>();
+
+/// ポップアップごとの tombstone・100 ms バッチ compaction 管理（動画 ID ごと）
+const popupBatchers = new Map<string, ChatBatcher>();
+
+function getOrCreatePanelBatcher(
+  instanceId: number,
+  initialItems: ChatItem[],
+): ChatBatcher {
+  let batcher = panelBatchers.get(instanceId);
+  if (!batcher) {
+    batcher = new ChatBatcher(
+      (items) => {
+        const cur = chatPanels.list.get(instanceId);
+        if (!cur || !cur.open) return;
+        const next = new Map(chatPanels.list);
+        next.set(instanceId, { ...cur, items });
+        chatPanels.list = next;
+      },
+      { initialItems },
+    );
+    panelBatchers.set(instanceId, batcher);
+  }
+  return batcher;
+}
+
+function getOrCreatePopupBatcher(
+  videoId: string,
+  initialItems: ChatItem[],
+): ChatBatcher {
+  let batcher = popupBatchers.get(videoId);
+  if (!batcher) {
+    batcher = new ChatBatcher(
+      (items) => {
+        const cur = chatPopups.list.get(videoId);
+        if (!cur) return;
+        const next = new Map(chatPopups.list);
+        next.set(videoId, { ...cur, items });
+        chatPopups.list = next;
+      },
+      { initialItems },
+    );
+    popupBatchers.set(videoId, batcher);
+  }
+  return batcher;
+}
 
 /// 同一動画の chat_start/chat_stop を直列化するキュー。
 /// invoke は到着順を保証しないため、「閉じる→すぐ開く」で
@@ -46,13 +96,17 @@ export async function toggleChat(id: number, videoId: string): Promise<void> {
   const cur = chatPanels.list.get(id);
   const next = new Map(chatPanels.list);
   if (cur?.open) {
+    // パネル閉鎖時は未フラッシュタイマーを確実に clearTimeout して破棄する
+    panelBatchers.get(id)?.discardPending();
     next.set(id, { ...cur, open: false, status: null });
     chatPanels.list = next;
     releaseChatPanel(videoId, id);
     return;
   }
-  next.set(id, { open: true, items: cur?.items ?? [], status: null });
+  const items = cur?.items ?? [];
+  next.set(id, { open: true, items, status: null });
   chatPanels.list = next;
+  getOrCreatePanelBatcher(id, items);
   enqueueChatOp(videoId, async () => {
     try {
       // リプレイの同期先をこのインスタンスに固定するため起票を渡す
@@ -76,6 +130,7 @@ export async function openChatPopup(id: number, videoId: string): Promise<void> 
   }
   const cur = chatPanels.list.get(id);
   if (cur?.open) {
+    panelBatchers.get(id)?.discardPending();
     const next = new Map(chatPanels.list);
     next.set(id, { ...cur, open: false, status: null });
     chatPanels.list = next;
@@ -83,8 +138,8 @@ export async function openChatPopup(id: number, videoId: string): Promise<void> 
   releaseChatPanel(videoId, id);
 }
 
-/// `chat://message` の受信処理。videoId で対応プレイヤーへ振り分け、
-/// 削除イベントは既表示行の打消しに使う。ng / other は表示しない。
+/// `chat://message` の受信処理。videoId で対応パネル／ポップアップへ振り分け、
+/// 各 ChatBatcher に積んで 100 ms ウィンドウで一括 compaction する。
 function onChatMessages(events: ChatEvent[]): void {
   const byVideo = new Map<string, ChatEvent[]>();
   for (const e of events) {
@@ -100,30 +155,16 @@ function onChatMessages(events: ChatEvent[]): void {
     arr.push(p.instanceId);
     vidToInstances.set(p.videoId, arr);
   }
-  const next = new Map(chatPanels.list);
-  let changed = false;
-  // ポップアップ窓側の表示（別 JS コンテキスト）は動画 ID で直接振り分ける
-  // （FR-27。メイン窓では chatPopups が空のため実質 no-op）
-  const nextPopups = new Map(chatPopups.list);
-  let popupChanged = false;
   for (const [vid, evs] of byVideo) {
     for (const inst of vidToInstances.get(vid) ?? []) {
-      const cur = next.get(inst);
-      if (!cur) continue;
-      next.set(inst, { ...cur, items: mergeChatItems(cur.items, evs) });
-      changed = true;
+      const cur = chatPanels.list.get(inst);
+      if (!cur || !cur.open) continue;
+      getOrCreatePanelBatcher(inst, cur.items).push(evs);
     }
-    const popup = nextPopups.get(vid);
+    const popup = chatPopups.list.get(vid);
     if (popup) {
-      nextPopups.set(vid, { ...popup, items: mergeChatItems(popup.items, evs) });
-      popupChanged = true;
+      getOrCreatePopupBatcher(vid, popup.items).push(evs);
     }
-  }
-  if (changed) {
-    chatPanels.list = next;
-  }
-  if (popupChanged) {
-    chatPopups.list = nextPopups;
   }
 }
 
@@ -136,16 +177,28 @@ function releaseChatPanel(videoId: string, instanceId: number): void {
   });
 }
 
-/// インスタンスのチャットパネルを閉じ、最後の利用者なら取得も止める
+/// インスタンスのチャットパネルを閉じ、未フラッシュタイマーとバッファを破棄して
+/// 最後の利用者なら取得も止める（動画切替・プレイヤー終了時）。
 export function cleanupChatPanel(instanceId: number, videoId: string): void {
+  panelBatchers.get(instanceId)?.dispose();
+  panelBatchers.delete(instanceId);
   if (chatPanels.list.delete(instanceId)) {
     chatPanels.list = new Map(chatPanels.list);
   }
   releaseChatPanel(videoId, instanceId);
 }
 
+/// ポップアップ窓終了時に未フラッシュタイマーとバッファを破棄する（FR-27、Issue #240）。
+export function cleanupChatPopupView(videoId: string): void {
+  popupBatchers.get(videoId)?.dispose();
+  popupBatchers.delete(videoId);
+  if (chatPopups.list.delete(videoId)) {
+    chatPopups.list = new Map(chatPopups.list);
+  }
+}
+
 /// `chat://reset` の受信処理（FR-24）。リプレイの後方シーク再アンカー時に
-/// 届き、対象動画を再生中の全パネルの既表示行を消す。
+/// 届き、対象動画を再生中の全パネルの既表示行・保留タイマー・tombstone を消す。
 /// この直後に再送分が届くため、シーク先より未来の発言が残らない。
 /// 閉じたパネルも受信分を保持しているため、開き直しで古い発言が
 /// 出ないよう open に関わらず消す
@@ -154,6 +207,7 @@ function onChatReset(p: { videoId: string }): void {
   let changed = false;
   for (const [inst, cp] of next) {
     if (playerStates.list.get(inst)?.videoId === p.videoId) {
+      panelBatchers.get(inst)?.reset();
       next.set(inst, { ...cp, items: [] });
       changed = true;
     }
@@ -161,6 +215,7 @@ function onChatReset(p: { videoId: string }): void {
   if (changed) chatPanels.list = next;
   const popup = chatPopups.list.get(p.videoId);
   if (popup) {
+    popupBatchers.get(p.videoId)?.reset();
     const nextPopups = new Map(chatPopups.list);
     nextPopups.set(p.videoId, { ...popup, items: [] });
     chatPopups.list = nextPopups;
@@ -202,6 +257,7 @@ export function openChatPopupView(videoId: string): void {
     next.set(videoId, { items: [], status: null });
     chatPopups.list = next;
   }
+  getOrCreatePopupBatcher(videoId, chatPopups.list.get(videoId)?.items ?? []);
 }
 
 let initPromise: Promise<void> | null = null;
@@ -243,13 +299,15 @@ export function initChatEvents(): Promise<void> {
                 return;
               }
               const cur = chatPanels.list.get(instanceId);
+              const items = cur?.items ?? [];
               const next = new Map(chatPanels.list);
               next.set(instanceId, {
                 open: true,
-                items: cur?.items ?? [],
+                items,
                 status: null,
               });
               chatPanels.list = next;
+              getOrCreatePanelBatcher(instanceId, items);
             },
           ),
         );
