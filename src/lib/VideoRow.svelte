@@ -14,6 +14,7 @@
   //   VR-4a: 罫線は border-bottom var(--border-row) に統一。関連パネルは dense variant
   //         （小フォント・狭余白・罫線なし）。
   import type { Snippet } from "svelte";
+  import { videoContextMenu } from "$lib/video-actions.svelte";
 
   type Props = {
     /// 動画 ID。サムネイル欠落時の mqdefault 補完に使う。
@@ -43,6 +44,9 @@
     sub: Snippet;
     /// アクション群。再生・ブロック・VideoActions など各ページの現行ボタンを受ける。
     actions: Snippet;
+    /// 行内またはこの行を対象とするポップアップメニューが開いているか（#238）。
+    /// 省略時は共有の `videoContextMenu` から自動判定する。
+    menuOpen?: boolean;
     /// ドラッグアンドドロップによる並べ替え（仕様決定 T、プレイリスト項目で使用）。
     /// 行自体をドラッグ可能にし、ハンドラは呼び出し側が全て管理する
     draggable?: boolean;
@@ -67,6 +71,7 @@
     leading,
     sub,
     actions,
+    menuOpen = false,
     draggable = false,
     dropTarget = false,
     ondragstart,
@@ -75,6 +80,12 @@
     ondrop,
     ondragend,
   }: Props = $props();
+
+  // この行を対象にポップアップメニュー（＋ボタン・右クリック）が開いている間は
+  // content-visibility / contain を解除してクリッピングや重なり順の崩れを防ぐ（#238）
+  let isMenuOpen = $derived(
+    menuOpen || videoContextMenu.current?.video.videoId === videoId,
+  );
 
   // サムネイル取得に失敗した場合に試すフォールバック URL。
   // RSS が保存する hqdefault.jpg は無い動画があると i.ytimg が 404 を返し
@@ -103,6 +114,7 @@
   class:dense
   class:dimmed
   class:drop-target={dropTarget}
+  class:menu-open={isMenuOpen}
   data-video-id={videoId}
   {draggable}
   {oncontextmenu}
@@ -121,6 +133,7 @@
       src={thumbSrc}
       alt=""
       loading="lazy"
+      decoding="async"
       onerror={onThumbError}
     />
   {/if}
@@ -147,6 +160,16 @@
     align-items: flex-start;
     padding: var(--row-pad-y) 0;
     border-bottom: 1px solid var(--border-row);
+    content-visibility: auto;
+    contain-intrinsic-size: auto 92px;
+    contain: layout style;
+  }
+
+  /* ポップアップメニュー展開中の行は描画スキップ・封じ込めを解除し、
+     行内ポップアップのクリッピングやスタッキングコンテキスト干渉を防ぐ（#238） */
+  .vr.menu-open {
+    content-visibility: visible;
+    contain: none;
   }
 
   .vr.side {
@@ -166,6 +189,7 @@
     gap: 10px;
     padding: 6px 0;
     border-bottom: none;
+    contain-intrinsic-size: auto 64px;
   }
 
   .vr.drop-target {

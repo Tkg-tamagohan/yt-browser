@@ -13,7 +13,7 @@ pub(super) use super::player_args::{split_extra_args, video_aspect_of};
 use super::player_events::{
     execute_sponsor_skip, should_retry_load_error, wait_for_load_error_snapshot, SponsorSkipOutcome,
 };
-use super::spawn::{ipc_endpoint, launch, loadfile_replace};
+use super::spawn::{enable_ytdl_verbose_once, ipc_endpoint, launch, loadfile_replace};
 use super::terminal::TerminalTracker;
 use super::IpcEvent;
 use super::{
@@ -27,7 +27,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::AppHandle;
@@ -273,6 +273,10 @@ pub(crate) struct MpvPlayer {
     /// 書き出し失敗で未搭載のとき、UI のコマ送りは無音化なしの
     /// `frame-step` 直送信へ縮退する（無応答にならないためのフォールバック）。
     has_wheel_script: bool,
+    /// `ytdl-raw-options` へ `verbose=` を追記済みか（#238）。
+    /// 通常起動時は付与せず、`retry_failed_load` の初回実行時のみ 1 回だけ追記する。
+    /// `respawn` で新プロセスへ差し替えたときは `false` に戻す。
+    ytdl_verbose_enabled: AtomicBool,
 }
 
 /// フルスクリーン状態と PiP アスペクト追従再適用の保留管理（FR-103、仕様決定 EJ）。
@@ -605,6 +609,7 @@ impl MpvPlayer {
             load_retry: Mutex::new(LoadRetryState::default()),
             ytdl_errors: Mutex::new(YtdlErrorBuffer::default()),
             ytdl_signal_tx,
+            ytdl_verbose_enabled: AtomicBool::new(false),
             load_gen: AtomicU64::new(0),
             respawn_op: tokio::sync::Mutex::new(()),
             state: Mutex::new(PlayerState {
@@ -883,7 +888,9 @@ impl MpvPlayer {
         );
         self.terminal.mark_loading_started();
         self.begin_loading();
-        if let Err(e) = loadfile_replace(&*self.ipc.read().await, &url, options).await {
+        let ipc = self.ipc.read().await;
+        enable_ytdl_verbose_once(&self.ytdl_verbose_enabled, &ipc).await;
+        if let Err(e) = loadfile_replace(&ipc, &url, options).await {
             self.terminal.cancel_prepared_replace(false);
             self.end_loading();
             tracing::warn!(
@@ -983,6 +990,7 @@ impl MpvPlayer {
         let _switch = self.video_switch_op.lock().await;
         *self.ipc.write().await = ipc;
         *self.child.lock().await = child;
+        self.ytdl_verbose_enabled.store(false, Ordering::Release);
         *self.pump.lock().await = Some(tokio::spawn((self.event_pump_fn)(self.clone(), ev_rx)));
 
         // 新プロセス用に終端トラッカーと SponsorBlock 状態を掃除する。

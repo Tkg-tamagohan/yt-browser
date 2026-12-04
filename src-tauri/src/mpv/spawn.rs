@@ -3,6 +3,7 @@
 use super::{IpcClient, IpcError, IpcEvent, MpvError};
 use serde_json::json;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
@@ -37,14 +38,9 @@ pub(crate) async fn launch(
     };
     let socket_ready_ms = perf_start.map(|t| t.elapsed().as_secs_f64() * 1000.0);
 
-    for (id, name) in observed {
-        if let Err(e) = ipc
-            .command(vec![json!("observe_property"), json!(id), json!(name)])
-            .await
-        {
-            cleanup_failed_spawn(&mut child, socket_path).await;
-            return Err(MpvError::Ipc(e));
-        }
+    if let Err(e) = observe_properties(&ipc, observed).await {
+        cleanup_failed_spawn(&mut child, socket_path).await;
+        return Err(MpvError::Ipc(e));
     }
     configure_ytdl_logging(&ipc).await;
     if let Some(t) = perf_start {
@@ -54,11 +50,28 @@ pub(crate) async fn launch(
     Ok((child, ipc, ev_rx))
 }
 
+/// 必須の `observe_property` 群を 1 バッチで送信し、1 件でも失敗があればエラーを返す。
+pub(crate) async fn observe_properties(
+    ipc: &IpcClient,
+    observed: &[(u64, &str)],
+) -> Result<(), IpcError> {
+    let commands: Vec<Vec<serde_json::Value>> = observed
+        .iter()
+        .map(|(id, name)| vec![json!("observe_property"), json!(id), json!(name)])
+        .collect();
+    let results = ipc.command_batch(commands).await?;
+    for res in results {
+        res?;
+    }
+    Ok(())
+}
+
 /// 再生開始失敗の原因診断（FR-95、仕様決定 EA）向けに、mpv の IPC 接続直後・
-/// `loadfile` 前にログ購読と `ytdl-raw-options` への `verbose=` 追記を送る。
-/// 起動引数を変えずに既存の PO Token 伝達経路を維持しつつ、失敗時の警告行とエラー行を
-/// 受け取れるようにする。いずれかのコマンドが失敗しても警告ログのみ記録して続行する
+/// `loadfile` 前にログ購読（`request_log_messages("error")`）のみを送る。
+/// 非必須コマンドであり、失敗しても警告ログのみ記録して起動を継続する
 /// （古い mpv や非対応環境でも起動自体は止めない退避動作）。
+/// `ytdl-raw-options` への `verbose=` 追加は通常起動のオーバーヘッドを避けるため、
+/// 初回リトライ時に `enable_ytdl_verbose_once` で遅延付与する（#238）。
 pub(crate) async fn configure_ytdl_logging(ipc: &IpcClient) {
     if let Err(e) = ipc
         .command(vec![json!("request_log_messages"), json!("error")])
@@ -68,6 +81,15 @@ pub(crate) async fn configure_ytdl_logging(ipc: &IpcClient) {
             error = %e,
             "mpv request_log_messages の設定に失敗（診断ログなしで続行）"
         );
+    }
+}
+
+/// 初回のロード失敗リトライ時のみ 1 回だけ `ytdl-raw-options` へ `verbose=` を追記する（#238）。
+/// `enabled` が既に `true` なら何も送らず `false` を返す。
+/// 送信自体が失敗しても警告ログのみでリトライを継続する。
+pub(crate) async fn enable_ytdl_verbose_once(enabled: &AtomicBool, ipc: &IpcClient) -> bool {
+    if enabled.swap(true, Ordering::AcqRel) {
+        return false;
     }
     if let Err(e) = ipc
         .command(vec![
@@ -83,12 +105,19 @@ pub(crate) async fn configure_ytdl_logging(ipc: &IpcClient) {
             "mpv ytdl-raw-options への verbose 追加に失敗（詳細警告なしで続行）"
         );
     }
+    true
 }
 
 /// mpv プロセスが IPC ソケットを作るまでの待ち時間。
 const SOCKET_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
-/// ソケット出現のポーリング間隔。
-const SOCKET_POLL: Duration = Duration::from_millis(50);
+/// ソケット出現の初期ポーリング間隔（5ms → 10ms → 20ms → 上限 50ms）。
+const SOCKET_POLL_INITIAL: Duration = Duration::from_millis(5);
+/// ソケット出現ポーリング間隔の上限。
+const SOCKET_POLL_MAX: Duration = Duration::from_millis(50);
+
+fn next_socket_backoff(current: Duration) -> Duration {
+    (current * 2).min(SOCKET_POLL_MAX)
+}
 
 /// mpv に `loadfile <url> replace <options>` を送る。
 /// mpv 0.38 で `index` 引数が options の前に挿入された（`loadfile url flags index
@@ -142,12 +171,14 @@ pub(crate) fn ipc_endpoint(_socket_dir: &Path, instance_id: u32) -> PathBuf {
 
 /// mpv の IPC ソケット出現を待つ。プロセスが早期終了した場合はタイムアウトではなく
 /// 起動失敗として扱えるよう、子プロセスの終了も併せて監視する。
+/// ポーリング間隔は 5ms → 10ms → 20ms → 上限 50ms の段階バックオフとする（全体上限 5 秒）。
 #[cfg(unix)]
 pub(crate) async fn wait_for_socket(
     socket_path: &Path,
     child: &mut tokio::process::Child,
 ) -> Result<(), MpvError> {
     let deadline = Instant::now() + SOCKET_WAIT_TIMEOUT;
+    let mut backoff = SOCKET_POLL_INITIAL;
     loop {
         if socket_path.exists() {
             return Ok(());
@@ -157,41 +188,54 @@ pub(crate) async fn wait_for_socket(
                 "mpv がソケット作成前に終了しました: {status}"
             ))));
         }
-        if Instant::now() > deadline {
+        let now = Instant::now();
+        if now >= deadline {
             return Err(MpvError::SocketTimeout);
         }
-        tokio::time::sleep(SOCKET_POLL).await;
+        let wait = backoff.min(deadline.saturating_duration_since(now));
+        tokio::time::sleep(wait).await;
+        backoff = next_socket_backoff(backoff);
     }
 }
 
 /// Windows 版の待機。名前付きパイプは `Path::exists` で確実に検出できないため、
 /// 実際に接続を試みて成否で判断する（成功分は即 drop。mpv は複数クライアントを
-/// 受け付けるので実接続の妨げにならない）。`ERROR_PIPE_BUSY` (231) は
-/// パイプが存在するが全インスタンス使用中＝待機成功とみなす。
+/// 受け付けるので実接続の妨げにならない）。`ERROR_FILE_NOT_FOUND` (2) および
+/// `ERROR_PIPE_BUSY` (231) を段階バックオフ（5ms → 10ms → 20ms → 上限 50ms）で
+/// リトライし、全体上限 5 秒で打ち切る。
 #[cfg(windows)]
 pub(crate) async fn wait_for_socket(
     socket_path: &Path,
     child: &mut tokio::process::Child,
 ) -> Result<(), MpvError> {
     use tokio::net::windows::named_pipe::ClientOptions;
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
     const ERROR_PIPE_BUSY: i32 = 231;
 
     let deadline = Instant::now() + SOCKET_WAIT_TIMEOUT;
+    let mut backoff = SOCKET_POLL_INITIAL;
     loop {
         match ClientOptions::new().open(socket_path) {
             Ok(_) => return Ok(()),
-            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => return Ok(()),
-            Err(_) => {}
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(ERROR_FILE_NOT_FOUND | ERROR_PIPE_BUSY)
+                ) => {}
+            Err(e) => return Err(MpvError::Ipc(IpcError::Io(e))),
         }
         if let Some(status) = child.try_wait().ok().flatten() {
             return Err(MpvError::Spawn(std::io::Error::other(format!(
                 "mpv がパイプ作成前に終了しました: {status}"
             ))));
         }
-        if Instant::now() > deadline {
+        let now = Instant::now();
+        if now >= deadline {
             return Err(MpvError::SocketTimeout);
         }
-        tokio::time::sleep(SOCKET_POLL).await;
+        let wait = backoff.min(deadline.saturating_duration_since(now));
+        tokio::time::sleep(wait).await;
+        backoff = next_socket_backoff(backoff);
     }
 }
 
@@ -204,14 +248,38 @@ pub(crate) async fn cleanup_failed_spawn(child: &mut tokio::process::Child, sock
 
 #[cfg(test)]
 mod tests {
+    use super::{next_socket_backoff, SOCKET_POLL_INITIAL, SOCKET_POLL_MAX};
+    use std::time::Duration;
+
+    /// SPAWN-01: ソケット待機の段階バックオフが 5ms → 10ms → 20ms → 40ms → 上限 50ms で推移する。
+    #[test]
+    fn socket_backoff_steps_and_caps_at_50ms() {
+        let mut d = SOCKET_POLL_INITIAL;
+        assert_eq!(d, Duration::from_millis(5));
+        d = next_socket_backoff(d);
+        assert_eq!(d, Duration::from_millis(10));
+        d = next_socket_backoff(d);
+        assert_eq!(d, Duration::from_millis(20));
+        d = next_socket_backoff(d);
+        assert_eq!(d, Duration::from_millis(40));
+        d = next_socket_backoff(d);
+        assert_eq!(d, SOCKET_POLL_MAX);
+        d = next_socket_backoff(d);
+        assert_eq!(d, Duration::from_millis(50));
+    }
+
     /// IPC 疑似サーバが UnixListener 前提のため Unix のみ。
     #[cfg(unix)]
     mod ipc_tests {
-        use crate::mpv::spawn::{configure_ytdl_logging, ipc_endpoint, loadfile_replace};
-        use crate::mpv::{IpcClient, IpcEvent};
+        use crate::mpv::spawn::{
+            configure_ytdl_logging, enable_ytdl_verbose_once, ipc_endpoint, loadfile_replace,
+            observe_properties,
+        };
+        use crate::mpv::{IpcClient, IpcError, IpcEvent};
         use crate::util::lock;
         use serde_json::{json, Value};
         use std::path::Path;
+        use std::sync::atomic::AtomicBool;
         use std::sync::Arc;
         use std::sync::Mutex;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -297,25 +365,63 @@ mod tests {
             assert_eq!(retry[3], json!({"start": "1.5"}));
         }
 
-        /// DB-ED-09: `configure_ytdl_logging` が `request_log_messages` と
-        /// `change-list ytdl-raw-options append verbose=` を順に送信し、
-        /// 応答エラー時も後続コマンドと起動処理を止めない（仕様決定 EA）。
+        /// DB-ED-09: `configure_ytdl_logging` が通常起動時は `request_log_messages("error")` のみ送り
+        /// （`verbose=` は送らない）、応答エラー時も起動処理を止めない（仕様決定 EA・#238）。
         #[tokio::test]
-        async fn configure_ytdl_logging_sends_both_commands_and_tolerates_errors() {
+        async fn configure_ytdl_logging_sends_log_messages_only_and_tolerates_errors() {
             let dir = tempfile::tempdir().unwrap();
             let sock = ipc_endpoint(dir.path(), 1);
-            let (server, received) =
-                spawn_fake_mpv(&sock, &["property unavailable", "invalid parameter"]).await;
+            let (server, received) = spawn_fake_mpv(&sock, &["property unavailable"]).await;
             let (client, _rx) = connect(&sock).await;
             configure_ytdl_logging(&client).await;
             server.await.unwrap();
             let received = lock(&received).clone();
+            assert_eq!(received, vec![json!(["request_log_messages", "error"])]);
+        }
+
+        /// SPAWN-02: `observe_properties` が全件一括送信し、1 件でもエラーがあれば Err を返す。
+        #[tokio::test]
+        async fn observe_properties_batches_and_fails_on_partial_error() {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = ipc_endpoint(dir.path(), 2);
+            let (server, received) =
+                spawn_fake_mpv(&sock, &["success", "invalid parameter", "success"]).await;
+            let (client, _rx) = connect(&sock).await;
+            let err = observe_properties(&client, &[(1, "pause"), (2, "bad"), (3, "volume")])
+                .await
+                .unwrap_err();
+            server.await.unwrap();
+            assert!(matches!(err, IpcError::Mpv(ref m) if m == "invalid parameter"));
             assert_eq!(
-                received,
+                *lock(&received),
                 vec![
-                    json!(["request_log_messages", "error"]),
-                    json!(["change-list", "ytdl-raw-options", "append", "verbose="]),
+                    json!(["observe_property", 1, "pause"]),
+                    json!(["observe_property", 2, "bad"]),
+                    json!(["observe_property", 3, "volume"]),
                 ]
+            );
+        }
+
+        /// SPAWN-03: `enable_ytdl_verbose_once` は初回リトライ時のみ 1 回だけ
+        /// `change-list ytdl-raw-options append verbose=` を送信し、2 回目以降は重複送信しない。
+        #[tokio::test]
+        async fn enable_ytdl_verbose_once_sends_only_once() {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = ipc_endpoint(dir.path(), 3);
+            let (server, received) = spawn_fake_mpv(&sock, &["invalid parameter"]).await;
+            let (client, _rx) = connect(&sock).await;
+            let flag = AtomicBool::new(false);
+            assert!(enable_ytdl_verbose_once(&flag, &client).await);
+            assert!(!enable_ytdl_verbose_once(&flag, &client).await);
+            server.await.unwrap();
+            assert_eq!(
+                *lock(&received),
+                vec![json!([
+                    "change-list",
+                    "ytdl-raw-options",
+                    "append",
+                    "verbose="
+                ])]
             );
         }
     }
@@ -323,12 +429,14 @@ mod tests {
     /// Windows 向け IPC 疑似サーバ（NamedPipeServer）での診断コマンド送出・退避確認。
     #[cfg(windows)]
     mod win_ipc_tests {
-        use crate::mpv::spawn::configure_ytdl_logging;
-        use crate::mpv::IpcClient;
+        use crate::mpv::spawn::{
+            configure_ytdl_logging, enable_ytdl_verbose_once, observe_properties,
+        };
+        use crate::mpv::{IpcClient, IpcError};
         use crate::util::lock;
         use serde_json::{json, Value};
         use std::path::PathBuf;
-        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
         use std::sync::{Arc, Mutex};
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tokio::net::windows::named_pipe::ServerOptions;
@@ -343,15 +451,13 @@ mod tests {
             ))
         }
 
-        /// DB-ED-10: Windows 名前付きパイプ上で `configure_ytdl_logging` が 2 コマンドを順に送り、
-        /// 片方または両方がエラー応答でもパニック・中断せず続行する（仕様決定 EA）。
-        #[tokio::test]
-        async fn configure_ytdl_logging_sends_both_commands_and_tolerates_errors() {
-            let pipe = test_pipe_path();
-            let server = ServerOptions::new().create(&pipe).unwrap();
+        async fn spawn_fake_pipe_mpv(
+            pipe: &std::path::Path,
+            replies: &'static [&'static str],
+        ) -> (tokio::task::JoinHandle<()>, Arc<Mutex<Vec<Value>>>) {
+            let server = ServerOptions::new().create(pipe).unwrap();
             let received = Arc::new(Mutex::new(Vec::new()));
             let received_task = received.clone();
-            let replies = ["property unavailable", "invalid parameter"];
             let handle = tokio::spawn(async move {
                 server.connect().await.unwrap();
                 let (r, mut w) = tokio::io::split(server);
@@ -372,17 +478,70 @@ mod tests {
                     }
                 }
             });
+            (handle, received)
+        }
+
+        /// DB-ED-10: Windows 名前付きパイプ上で `configure_ytdl_logging` が通常起動時に
+        /// `request_log_messages("error")` のみを送り（`verbose=` は送らない）、
+        /// エラー応答でもパニック・中断せず続行する（仕様決定 EA・#238）。
+        #[tokio::test]
+        async fn configure_ytdl_logging_sends_log_messages_only_and_tolerates_errors() {
+            let pipe = test_pipe_path();
+            let (handle, received) = spawn_fake_pipe_mpv(&pipe, &["property unavailable"]).await;
             let (tx, _rx) = mpsc::channel(8);
             let client = IpcClient::connect(&pipe, tx).await.unwrap();
             configure_ytdl_logging(&client).await;
             handle.await.unwrap();
-            let received = lock(&received).clone();
             assert_eq!(
-                received,
+                *lock(&received),
+                vec![json!(["request_log_messages", "error"])]
+            );
+        }
+
+        /// SPAWN-02: Windows 名前付きパイプ上で `observe_properties` が全件一括送信し、
+        /// 1 件でもエラーがあれば Err を返す。
+        #[tokio::test]
+        async fn observe_properties_batches_and_fails_on_partial_error() {
+            let pipe = test_pipe_path();
+            let (handle, received) =
+                spawn_fake_pipe_mpv(&pipe, &["success", "invalid parameter", "success"]).await;
+            let (tx, _rx) = mpsc::channel(8);
+            let client = IpcClient::connect(&pipe, tx).await.unwrap();
+            let err = observe_properties(&client, &[(1, "pause"), (2, "bad"), (3, "volume")])
+                .await
+                .unwrap_err();
+            handle.await.unwrap();
+            assert!(matches!(err, IpcError::Mpv(ref m) if m == "invalid parameter"));
+            assert_eq!(
+                *lock(&received),
                 vec![
-                    json!(["request_log_messages", "error"]),
-                    json!(["change-list", "ytdl-raw-options", "append", "verbose="]),
+                    json!(["observe_property", 1, "pause"]),
+                    json!(["observe_property", 2, "bad"]),
+                    json!(["observe_property", 3, "volume"]),
                 ]
+            );
+        }
+
+        /// SPAWN-03: Windows 名前付きパイプ上で `enable_ytdl_verbose_once` が初回リトライ時のみ
+        /// 1 回だけ `verbose=` を送信し、2 回目以降は重複送信しない。
+        #[tokio::test]
+        async fn enable_ytdl_verbose_once_sends_only_once() {
+            let pipe = test_pipe_path();
+            let (handle, received) = spawn_fake_pipe_mpv(&pipe, &["invalid parameter"]).await;
+            let (tx, _rx) = mpsc::channel(8);
+            let client = IpcClient::connect(&pipe, tx).await.unwrap();
+            let flag = AtomicBool::new(false);
+            assert!(enable_ytdl_verbose_once(&flag, &client).await);
+            assert!(!enable_ytdl_verbose_once(&flag, &client).await);
+            handle.await.unwrap();
+            assert_eq!(
+                *lock(&received),
+                vec![json!([
+                    "change-list",
+                    "ytdl-raw-options",
+                    "append",
+                    "verbose="
+                ])]
             );
         }
     }
