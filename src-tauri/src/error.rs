@@ -86,7 +86,8 @@ impl From<crate::diag::DiagError> for UiError {
 impl From<crate::innertube::InnerTubeError> for UiError {
     fn from(e: crate::innertube::InnerTubeError) -> Self {
         let code = match &e {
-            crate::innertube::InnerTubeError::Http(_) => "innertube_http",
+            crate::innertube::InnerTubeError::Http(_)
+            | crate::innertube::InnerTubeError::Json(_) => "innertube_http",
             crate::innertube::InnerTubeError::Status(_) => "innertube_status",
             crate::innertube::InnerTubeError::CfgMissing(_) => "innertube_cfg",
         };

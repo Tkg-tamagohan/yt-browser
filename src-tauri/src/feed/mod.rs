@@ -417,7 +417,7 @@ impl FeedPoller {
     }
 
     /// 期限の来たチャンネルをすべて処理する。戻り値は新着件数の合計。
-    async fn poll_due(&self) {
+    pub(crate) async fn poll_due(&self) {
         let targets = match self.db.channel_poll_targets() {
             Ok(t) => t,
             Err(e) => {

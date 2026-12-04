@@ -2910,6 +2910,77 @@ class TestBenchBaseline(unittest.TestCase):
         self.assertEqual(m2_res["runs"][0]["rss_ok"], 20)
         self.assertTrue(m2_res["runs"][0]["search_ok"])
 
+    def test_wire_proxy_large_payload_and_fail_closed_helpers(self) -> None:
+        import socketserver
+        import urllib.request
+
+        # 1. 大容量（4 MiB）応答が BlockingIOError で途中切断されず完全中継されること
+        payload = b"A" * (4 * 1024 * 1024)
+
+        class _BigHandler(socketserver.BaseRequestHandler):
+            def handle(self) -> None:
+                self.request.recv(4096)
+                header = (
+                    f"HTTP/1.1 200 OK\r\nContent-Length: {len(payload)}\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode("ascii")
+                self.request.sendall(header + payload)
+
+        class _BigServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        srv = _BigServer(("127.0.0.1", 0), _BigHandler)
+        srv_port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with bench_baseline.WireCountingProxy() as proxy:
+                opener = urllib.request.build_opener(
+                    urllib.request.ProxyHandler({"http": proxy.url})
+                )
+                with opener.open(f"http://127.0.0.1:{srv_port}/big", timeout=15) as r:
+                    got = r.read()
+                wire = proxy.stats.reset()
+            self.assertEqual(len(got), len(payload))
+            self.assertGreaterEqual(wire["rx_bytes"], len(payload))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 2. Windows メモリ JSON で pids に null が混入してもクラッシュしないこと
+        empty_mem = bench_baseline.parse_windows_memory_json(
+            json.dumps({
+                "process_count": 0,
+                "pids": [None],
+                "working_set_bytes": 0,
+                "private_bytes": 0,
+            })
+        )
+        self.assertEqual(empty_mem["process_count"], 0)
+        self.assertEqual(empty_mem["pids"], [])
+
+        # 3. M6 レコード抽出と早期終了プロセスの fail-closed 検出
+        m6_recs = [
+            {"event": "startup", "ts_ms": 100.0, "data": {"phase": "m6_feed_render", "client_ms": 120.5}},
+            {"event": "startup", "ts_ms": 200.0, "data": {"phase": "m6_feed_render", "client_ms": 110.0}},
+            {"event": "startup", "ts_ms": 250.0, "data": {"phase": "m6_done", "client_ms": None}},
+        ]
+        self.assertEqual(bench_baseline.summarize_m6_records(m6_recs), [120.5, 110.0])
+
+        with tempfile.TemporaryDirectory() as td:
+            missing_log = Path(td) / "none.jsonl"
+            dead_proc = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(1)"])
+            dead_proc.wait(timeout=5)
+            reached, recs = bench_baseline._wait_for_perf_event(
+                missing_log,
+                lambda r: r.get("event") == "startup",
+                timeout_sec=5.0,
+                proc=dead_proc,
+            )
+            self.assertFalse(reached)
+            self.assertEqual(recs, [])
+
 
 if __name__ == "__main__":
     unittest.main()

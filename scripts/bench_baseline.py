@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
 """yt-browser Phase 0 ベースライン計測ハーネス（Issue #236 / 親 Issue #235）。
 
-M1〜M7 の定量指標を Windows（WebView2）および Linux（WebKitGTK）で
-再現計測し、JSON と Markdown サマリを出力する。
+M1〜M7 の定量指標を Windows（WebView2）および Linux（WebKitGTK）の
+リリースバイナリで再現計測し、JSON と Markdown サマリを出力する。
 
-依存は Python 3.10+ 標準ライブラリと、同梱の `scripts/cdp_client.py` /
-`scripts/e2e_dev.py` のみ。
+依存は Python 3.10+ 標準ライブラリと、同梱の `scripts/e2e_dev.py` のみ。
 
 使い方:
+    python scripts/bench_baseline.py --metrics all --m4-video-id jNQXAC9IVRw --output baseline.json
     python scripts/bench_baseline.py --metrics m1,m3,m5,m7 --output baseline.json
     python scripts/bench_baseline.py --metrics m2 --m2-mock
-    python scripts/bench_baseline.py --metrics m6 --m6-port 9224
-    python scripts/bench_baseline.py --metrics m4 --m4-video-id <11文字ID>
+    python scripts/bench_baseline.py --skip-build --metrics m6
 """
 
 from __future__ import annotations
@@ -45,14 +44,7 @@ SRC_TAURI = ROOT / "src-tauri"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from cdp_client import CdpError, CdpSession, list_targets, pick_page_target  # noqa: E402
-from e2e_dev import (  # noqa: E402
-    DEFAULT_DEV_IDENTIFIER,
-    kill_tree,
-    pnpm_invocation,
-    port_responds,
-    write_override_config,
-)
+from e2e_dev import kill_tree  # noqa: E402
 
 # 20 件の公開 YouTube チャンネル（M2 実網計測の既定一覧）
 DEFAULT_M2_CHANNELS: list[str] = [
@@ -234,6 +226,20 @@ def summarize_m5_window(
     }
 
 
+def summarize_m6_records(records: list[dict[str, Any]]) -> list[float]:
+    """`m6_feed_render` レコード群から各回の描画時間（ms）を抽出する。"""
+    durations: list[float] = []
+    for rec in records:
+        if rec.get("event") != "startup":
+            continue
+        data = rec.get("data") or {}
+        if data.get("phase") == "m6_feed_render":
+            cval = data.get("client_ms")
+            if isinstance(cval, (int, float)):
+                durations.append(round(float(cval), 3))
+    return durations
+
+
 def parse_linux_smaps_rollup_pss_bytes(text: str) -> int:
     """`/proc/<pid>/smaps_rollup` の `Pss:` 行をバイト数へ変換する。"""
     m = re.search(r"^Pss:\s+(\d+)\s+kB\s*$", text, re.MULTILINE)
@@ -247,14 +253,49 @@ def parse_windows_memory_json(text: str) -> dict[str, Any]:
     data = json.loads(text)
     if not isinstance(data, dict):
         raise ValueError("Windows メモリ出力がオブジェクトでない")
+    raw_pids = data.get("pids") or []
+    if isinstance(raw_pids, int):
+        pids = [raw_pids]
+    elif isinstance(raw_pids, list):
+        pids = [int(p) for p in raw_pids if p is not None]
+    else:
+        pids = []
+    ws_bytes = int(data.get("working_set_bytes") or 0)
+    priv_bytes = int(data.get("private_bytes") or 0)
     return {
         "process_count": int(data.get("process_count") or 0),
-        "pids": [int(p) for p in (data.get("pids") or [])],
-        "working_set_bytes": int(data.get("working_set_bytes") or 0),
-        "private_bytes": int(data.get("private_bytes") or 0),
-        "working_set_mib": round(int(data.get("working_set_bytes") or 0) / (1024 * 1024), 2),
-        "private_mib": round(int(data.get("private_bytes") or 0) / (1024 * 1024), 2),
+        "pids": pids,
+        "working_set_bytes": ws_bytes,
+        "private_bytes": priv_bytes,
+        "working_set_mib": round(ws_bytes / (1024 * 1024), 2),
+        "private_mib": round(priv_bytes / (1024 * 1024), 2),
     }
+
+
+def seed_channels_db(db_path: Path, channel_ids: list[str]) -> None:
+    """M2 用に既存の移行済み `yt-browser.db` へ購読チャンネル群を投入する。"""
+    conn = sqlite3.connect(str(db_path))
+    try:
+        cur = conn.cursor()
+        cur.execute("DELETE FROM videos")
+        cur.execute("DELETE FROM channels")
+        cur.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('setup.deps_shown', '1')"
+        )
+        base_time = datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc).isoformat()
+        for idx, ch_id in enumerate(channel_ids):
+            cur.execute(
+                """
+                INSERT INTO channels (
+                    channel_id, title, thumbnail_url, subscribed_at,
+                    last_polled_at, rss_etag, rss_last_modified
+                ) VALUES (?, ?, NULL, ?, NULL, NULL, NULL)
+                """,
+                (ch_id, f"M2 Channel {idx + 1:02d}", base_time),
+            )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def seed_feed_db(db_path: Path, count: int = 500, channel_count: int = 20) -> None:
@@ -362,7 +403,10 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
         client.settimeout(30.0)
         buf = bytearray()
         while b"\r\n\r\n" not in buf:
-            chunk = client.recv(8192)
+            try:
+                chunk = client.recv(8192)
+            except OSError:
+                return
             if not chunk:
                 return
             buf += chunk
@@ -382,7 +426,10 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
             try:
                 upstream = socket.create_connection((host, port), timeout=15.0)
             except OSError:
-                client.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                try:
+                    client.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                except OSError:
+                    pass
                 return
             try:
                 client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -390,10 +437,11 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
                     upstream.sendall(rest)
                     server.stats.add(tx=len(rest))
                 self._relay(client, upstream, server.stats)
+            except OSError:
+                return
             finally:
                 upstream.close()
         else:
-            # 平文 HTTP プロキシ（ローカルモックや HTTP 宛先用）
             parsed = urllib.request.urlparse(target)
             host = parsed.hostname
             port = parsed.port or 80
@@ -408,19 +456,26 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
             try:
                 upstream = socket.create_connection((host, port), timeout=15.0)
             except OSError:
-                client.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                try:
+                    client.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                except OSError:
+                    pass
                 return
             try:
                 upstream.sendall(rebuilt)
                 server.stats.add(tx=len(rebuilt))
                 self._relay(client, upstream, server.stats)
+            except OSError:
+                return
             finally:
                 upstream.close()
 
     @staticmethod
     def _relay(client: socket.socket, upstream: socket.socket, stats: _WireStats) -> None:
-        client.setblocking(False)
-        upstream.setblocking(False)
+        # ブロッキングタイムアウトを維持したまま select で読み取りを多重化し、
+        # 大容量応答時の sendall で BlockingIOError による途中切断を防ぐ。
+        client.settimeout(15.0)
+        upstream.settimeout(15.0)
         sockets = [client, upstream]
         while True:
             try:
@@ -436,12 +491,15 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
                     return
                 if not data:
                     return
-                if s is client:
-                    upstream.sendall(data)
-                    stats.add(tx=len(data))
-                else:
-                    client.sendall(data)
-                    stats.add(rx=len(data))
+                try:
+                    if s is client:
+                        upstream.sendall(data)
+                        stats.add(tx=len(data))
+                    else:
+                        client.sendall(data)
+                        stats.add(rx=len(data))
+                except OSError:
+                    return
 
 
 class WireCountingProxy:
@@ -532,11 +590,11 @@ while ($queue.Count -gt 0) {{
     }}
 }}
 $pids = @($visited)
-$procs = Get-Process -Id $pids -ErrorAction SilentlyContinue
-$ws = ($procs | Measure-Object -Property WorkingSet64 -Sum).Sum
-$priv = ($procs | Measure-Object -Property PrivateMemorySize64 -Sum).Sum
+$procs = @(Get-Process -Id $pids -ErrorAction SilentlyContinue | Where-Object {{ $_ -ne $null }})
+$ws = if ($procs.Count -gt 0) {{ ($procs | Measure-Object -Property WorkingSet64 -Sum).Sum }} else {{ 0 }}
+$priv = if ($procs.Count -gt 0) {{ ($procs | Measure-Object -Property PrivateMemorySize64 -Sum).Sum }} else {{ 0 }}
 [PSCustomObject]@{{
-    process_count = ($procs | Measure-Object).Count
+    process_count = $procs.Count
     pids = @($procs | ForEach-Object {{ $_.Id }})
     working_set_bytes = [int64]($ws)
     private_bytes = [int64]($priv)
@@ -606,6 +664,83 @@ def sample_tree_memory(root_pid: int) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# 隔離リリースアプリ起動・待機ヘルパ
+# ---------------------------------------------------------------------------
+
+
+def _launch_perf_app(
+    binary: Path,
+    data_dir: Path,
+    perf_log_file: Path,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.Popen[str]:
+    env = os.environ.copy()
+    env["YB_PERF_LOG"] = "1"
+    env["YB_PERF_LOG_FILE"] = str(perf_log_file)
+    env["YB_PERF_DATA_DIR"] = str(data_dir)
+    env.setdefault("YB_DEV_NO_NM", "1")
+    if os.name == "nt":
+        wv2_dir = data_dir / "webview2"
+        wv2_dir.mkdir(parents=True, exist_ok=True)
+        env["WEBVIEW2_USER_DATA_FOLDER"] = str(wv2_dir)
+    if extra_env:
+        env.update(extra_env)
+    return subprocess.Popen(
+        [str(binary)],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+
+
+def _wait_for_perf_event(
+    perf_log_file: Path,
+    predicate: Any,
+    timeout_sec: float = 30.0,
+    proc: subprocess.Popen[str] | None = None,
+) -> tuple[bool, list[dict[str, Any]]]:
+    """条件を満たす perf レコードの出現を待つ。`(到達したか, 取得済みレコード)` を返す。"""
+    deadline = time.monotonic() + timeout_sec
+    last_records: list[dict[str, Any]] = []
+    while time.monotonic() < deadline:
+        if perf_log_file.exists():
+            text = perf_log_file.read_text(encoding="utf-8", errors="ignore")
+            last_records = parse_perf_jsonl(text)
+            if any(predicate(r) for r in last_records):
+                return True, last_records
+        if proc is not None and proc.poll() is not None:
+            if perf_log_file.exists():
+                text = perf_log_file.read_text(encoding="utf-8", errors="ignore")
+                last_records = parse_perf_jsonl(text)
+                if any(predicate(r) for r in last_records):
+                    return True, last_records
+            return False, last_records
+        time.sleep(0.1)
+    return False, last_records
+
+
+def _bootstrap_db(binary: Path, data_dir: Path, log_file: Path, timeout_sec: float = 30.0) -> Path | None:
+    """アプリ自身のマイグレーションを実行して空 DB を生成する。"""
+    proc = _launch_perf_app(binary, data_dir, log_file)
+    try:
+        reached, _ = _wait_for_perf_event(
+            log_file,
+            lambda r: r.get("event") == "startup"
+            and (r.get("data") or {}).get("phase") == "db_ready",
+            timeout_sec=timeout_sec,
+            proc=proc,
+        )
+        if not reached:
+            return None
+    finally:
+        kill_tree(proc)
+        time.sleep(1.0)
+    db_path = data_dir / "yt-browser.db"
+    return db_path if db_path.exists() else None
+
+
+# ---------------------------------------------------------------------------
 # 各メトリクス計測実装（M1〜M7）
 # ---------------------------------------------------------------------------
 
@@ -648,64 +783,47 @@ def measure_m1(binary: Path, skip_build: bool = False) -> dict[str, Any]:
     }
 
 
-def measure_m2(
-    runs: int = 3,
-    channels: list[str] | None = None,
-    search_query: str = "rust programming",
-    mock: bool = False,
-) -> dict[str, Any]:
-    """M2: ローカル Wire 計測プロキシ経由で 20ch Atom/RSS 更新＋検索 1 回の Wire バイト数を計測。
+def _measure_m2_mock(runs: int, channels: list[str], search_query: str) -> dict[str, Any]:
+    """オフライン検証用のローカルモック HTTP サーバ＋WireCountingProxy 計測。"""
+    sample_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<feed xmlns="http://www.w3.org/2005/Atom">'
+        + "".join(
+            f"<entry><id>yt:video:VID{i:08d}</id><title>Sample Video Title {i}</title>"
+            f"<published>2026-01-01T00:{i:02d}:00+00:00</published></entry>"
+            for i in range(15)
+        )
+        + "</feed>"
+    ).encode("utf-8")
+    sample_search = json.dumps(
+        {
+            "items": [
+                {"videoId": f"SRC{i:08d}", "title": f"Search Result {i}" * 4}
+                for i in range(20)
+            ]
+        }
+    ).encode("utf-8")
 
-    `--m2-mock` 指定時はローカルモック HTTP サーバに対して 20ch RSS + 1 検索を実行する。
-    通常時は YouTube 公開 Atom RSS（20ch）＋ YouTube 検索ページ（1 回）を
-    `Accept-Encoding: identity`（現行 reqwest の gzip 未有効相当）で取得し、
-    プロキシで実 Wire バイト数を 3 回計測して中央値を返す。
-    """
-    ch_list = channels or DEFAULT_M2_CHANNELS[:20]
+    class _MockHandler(socketserver.BaseRequestHandler):
+        def handle(self) -> None:
+            req = self.request.recv(4096).decode("latin-1", errors="ignore")
+            body = sample_search if "/search" in req else sample_xml
+            ctype = "application/json" if "/search" in req else "application/atom+xml"
+            resp = (
+                f"HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\n"
+                f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+            ).encode("ascii") + body
+            self.request.sendall(resp)
 
-    mock_server: socketserver.TCPServer | None = None
-    mock_thread: threading.Thread | None = None
-    mock_base: str | None = None
-    if mock:
-        sample_xml = (
-            '<?xml version="1.0" encoding="UTF-8"?>\n'
-            '<feed xmlns="http://www.w3.org/2005/Atom">'
-            + "".join(
-                f"<entry><id>yt:video:VID{i:08d}</id><title>Sample Video Title {i}</title>"
-                f"<published>2026-01-01T00:{i:02d}:00+00:00</published></entry>"
-                for i in range(15)
-            )
-            + "</feed>"
-        ).encode("utf-8")
-        sample_search = json.dumps(
-            {
-                "items": [
-                    {"videoId": f"SRC{i:08d}", "title": f"Search Result {i}" * 4}
-                    for i in range(20)
-                ]
-            }
-        ).encode("utf-8")
+    class _MockTcp(socketserver.ThreadingMixIn, socketserver.TCPServer):
+        allow_reuse_address = True
+        daemon_threads = True
 
-        class _MockHandler(socketserver.BaseRequestHandler):
-            def handle(self) -> None:
-                req = self.request.recv(4096).decode("latin-1", errors="ignore")
-                body = sample_search if "/search" in req else sample_xml
-                ctype = "application/json" if "/search" in req else "application/atom+xml"
-                resp = (
-                    f"HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\n"
-                    f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
-                ).encode("ascii") + body
-                self.request.sendall(resp)
-
-        class _MockTcp(socketserver.ThreadingMixIn, socketserver.TCPServer):
-            allow_reuse_address = True
-            daemon_threads = True
-
-        mock_server = _MockTcp(("127.0.0.1", 0), _MockHandler)
-        mock_port = mock_server.server_address[1]
-        mock_base = f"http://127.0.0.1:{mock_port}"
-        mock_thread = threading.Thread(target=mock_server.serve_forever, daemon=True)
-        mock_thread.start()
+    mock_server = _MockTcp(("127.0.0.1", 0), _MockHandler)
+    mock_port = mock_server.server_address[1]
+    mock_base = f"http://127.0.0.1:{mock_port}"
+    mock_thread = threading.Thread(target=mock_server.serve_forever, daemon=True)
+    mock_thread.start()
 
     run_results: list[dict[str, Any]] = []
     try:
@@ -718,18 +836,11 @@ def measure_m2(
                 rss_ok = 0
                 rss_err = 0
                 body_total = 0
-                for ch in ch_list:
-                    url = (
-                        f"{mock_base}/feeds/videos.xml?channel_id={ch}"
-                        if mock_base
-                        else f"https://www.youtube.com/feeds/videos.xml?channel_id={ch}"
-                    )
+                for ch in channels:
+                    url = f"{mock_base}/feeds/videos.xml?channel_id={ch}"
                     req = urllib.request.Request(
                         url,
-                        headers={
-                            "User-Agent": "yt-browser-bench/0.13",
-                            "Accept-Encoding": "identity",
-                        },
+                        headers={"User-Agent": "yt-browser-bench/0.13", "Accept-Encoding": "identity"},
                     )
                     try:
                         with opener.open(req, timeout=15) as r:
@@ -737,19 +848,11 @@ def measure_m2(
                             rss_ok += 1
                     except (urllib.error.URLError, OSError):
                         rss_err += 1
-
-                search_url = (
-                    f"{mock_base}/search?q={urllib.request.quote(search_query)}"
-                    if mock_base
-                    else f"https://www.youtube.com/results?search_query={urllib.request.quote(search_query)}"
-                )
+                search_url = f"{mock_base}/search?q={urllib.request.quote(search_query)}"
                 search_ok = False
                 req = urllib.request.Request(
                     search_url,
-                    headers={
-                        "User-Agent": "yt-browser-bench/0.13",
-                        "Accept-Encoding": "identity",
-                    },
+                    headers={"User-Agent": "yt-browser-bench/0.13", "Accept-Encoding": "identity"},
                 )
                 try:
                     with opener.open(req, timeout=15) as r:
@@ -757,7 +860,6 @@ def measure_m2(
                         search_ok = True
                 except (urllib.error.URLError, OSError):
                     search_ok = False
-
                 wire = proxy.stats.reset()
                 run_results.append(
                     {
@@ -771,16 +873,15 @@ def measure_m2(
                     }
                 )
     finally:
-        if mock_server is not None:
-            mock_server.shutdown()
-            mock_server.server_close()
+        mock_server.shutdown()
+        mock_server.server_close()
 
     wire_rxs = [float(r["wire_rx_bytes"]) for r in run_results]
     body_vals = [float(r["body_bytes"]) for r in run_results]
     return {
         "status": "ok",
-        "mode": "mock" if mock else "live_proxy_identity",
-        "channels": len(ch_list),
+        "mode": "mock",
+        "channels": len(channels),
         "runs": run_results,
         "median_wire_rx_bytes": median_or_none(wire_rxs),
         "median_wire_rx_kib": round((median_or_none(wire_rxs) or 0.0) / 1024.0, 2),
@@ -788,50 +889,107 @@ def measure_m2(
     }
 
 
-def _launch_perf_app(
-    binary: Path,
-    data_dir: Path,
-    perf_log_file: Path,
-    extra_env: dict[str, str] | None = None,
-) -> subprocess.Popen[str]:
-    env = os.environ.copy()
-    env["YB_PERF_LOG"] = "1"
-    env["YB_PERF_LOG_FILE"] = str(perf_log_file)
-    env["YB_PERF_DATA_DIR"] = str(data_dir)
-    env.setdefault("YB_DEV_NO_NM", "1")
-    if os.name == "nt":
-        wv2_dir = data_dir / "webview2"
-        wv2_dir.mkdir(parents=True, exist_ok=True)
-        env["WEBVIEW2_USER_DATA_FOLDER"] = str(wv2_dir)
-    if extra_env:
-        env.update(extra_env)
-    return subprocess.Popen(
-        [str(binary)],
-        env=env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        text=True,
-    )
+def measure_m2(
+    binary: Path | None = None,
+    runs: int = 3,
+    channels: list[str] | None = None,
+    search_query: str = "rust programming",
+    mock: bool = False,
+    timeout_sec: float = 120.0,
+) -> dict[str, Any]:
+    """M2: 隔離アプリ本体（Rust `reqwest`）をローカル Wire 計測プロキシ経由で駆動する。
 
+    20 チャンネル購読済みの `FeedPoller::poll_due` + InnerTube API 呼び出しを 3 回実行し、
+    プロキシの Wire 受信バイト数（圧縮後実転送量）と `YB_PERF_LOG=1` の `http_rx`
+    集計（展開後ボディサイズ）の双方を記録する。
+    """
+    ch_list = channels or DEFAULT_M2_CHANNELS[:20]
+    if mock:
+        return _measure_m2_mock(runs, ch_list, search_query)
 
-def _wait_for_perf_event(
-    perf_log_file: Path,
-    predicate: Any,
-    timeout_sec: float = 30.0,
-    proc: subprocess.Popen[str] | None = None,
-) -> list[dict[str, Any]]:
-    deadline = time.monotonic() + timeout_sec
-    last_records: list[dict[str, Any]] = []
-    while time.monotonic() < deadline:
-        if perf_log_file.exists():
-            text = perf_log_file.read_text(encoding="utf-8", errors="ignore")
-            last_records = parse_perf_jsonl(text)
-            if any(predicate(r) for r in last_records):
-                return last_records
-        if proc is not None and proc.poll() is not None:
-            return last_records
-        time.sleep(0.1)
-    return last_records
+    if binary is None or not binary.exists():
+        return {"status": "error", "error": f"リリースバイナリが見つからない: {binary}"}
+
+    run_results: list[dict[str, Any]] = []
+    errors: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="yb-bench-m2-", ignore_cleanup_errors=True) as tmp:
+        tmp_path = Path(tmp)
+        with WireCountingProxy() as proxy:
+            for run_idx in range(runs):
+                data_dir = tmp_path / f"run-{run_idx + 1}"
+                data_dir.mkdir(parents=True, exist_ok=True)
+                boot_log = tmp_path / f"boot-m2-{run_idx + 1}.jsonl"
+                db_path = _bootstrap_db(binary, data_dir, boot_log)
+                if db_path is None:
+                    errors.append(f"run {run_idx + 1}: 初期 DB 生成失敗")
+                    continue
+                seed_channels_db(db_path, ch_list)
+
+                perf_log = tmp_path / f"perf-m2-{run_idx + 1}.jsonl"
+                proxy.stats.reset()
+                proc = _launch_perf_app(
+                    binary,
+                    data_dir,
+                    perf_log,
+                    extra_env={
+                        "HTTP_PROXY": proxy.url,
+                        "HTTPS_PROXY": proxy.url,
+                        "YB_PERF_M2_REFRESH": "1",
+                    },
+                )
+                try:
+                    reached, records = _wait_for_perf_event(
+                        perf_log,
+                        lambda r: r.get("event") == "startup"
+                        and (r.get("data") or {}).get("phase") == "m2_done",
+                        timeout_sec=timeout_sec,
+                        proc=proc,
+                    )
+                finally:
+                    kill_tree(proc)
+                    time.sleep(1.0)
+
+                wire = proxy.stats.reset()
+                http_summary = summarize_m2_logs(records)
+                if not reached or http_summary["requests"] == 0:
+                    errors.append(
+                        f"run {run_idx + 1}: m2_done 未到達または http_rx 0 件 "
+                        f"(reached={reached}, requests={http_summary['requests']})"
+                    )
+                    continue
+                run_results.append(
+                    {
+                        "run": run_idx + 1,
+                        "wire_rx_bytes": wire["rx_bytes"],
+                        "wire_tx_bytes": wire["tx_bytes"],
+                        "connections": wire["connections"],
+                        "http_rx_requests": http_summary["requests"],
+                        "body_bytes": http_summary["total_body_bytes"],
+                        "content_length_bytes": http_summary["total_content_length_bytes"],
+                        "by_source": http_summary["by_source"],
+                    }
+                )
+
+    if len(run_results) < runs:
+        return {
+            "status": "error",
+            "mode": "app_reqwest_proxy",
+            "error": "; ".join(errors) or f"有効サンプル不足 ({len(run_results)}/{runs})",
+            "runs": run_results,
+        }
+
+    wire_rxs = [float(r["wire_rx_bytes"]) for r in run_results]
+    body_vals = [float(r["body_bytes"]) for r in run_results]
+    return {
+        "status": "ok",
+        "mode": "app_reqwest_proxy",
+        "channels": len(ch_list),
+        "runs": run_results,
+        "median_wire_rx_bytes": median_or_none(wire_rxs),
+        "median_wire_rx_kib": round((median_or_none(wire_rxs) or 0.0) / 1024.0, 2),
+        "median_body_bytes": median_or_none(body_vals),
+        "median_body_kib": round((median_or_none(body_vals) or 0.0) / 1024.0, 2),
+    }
 
 
 def measure_m3(binary: Path, runs: int = 5, timeout_sec: float = 30.0) -> dict[str, Any]:
@@ -840,6 +998,7 @@ def measure_m3(binary: Path, runs: int = 5, timeout_sec: float = 30.0) -> dict[s
         return {"status": "error", "error": f"リリースバイナリが見つからない: {binary}"}
 
     per_run: list[dict[str, Any]] = []
+    errors: list[str] = []
     with tempfile.TemporaryDirectory(prefix="yb-bench-m3-", ignore_cleanup_errors=True) as tmp:
         tmp_path = Path(tmp)
         for i in range(runs):
@@ -848,18 +1007,35 @@ def measure_m3(binary: Path, runs: int = 5, timeout_sec: float = 30.0) -> dict[s
             log_file = tmp_path / f"perf-m3-{i + 1}.jsonl"
             proc = _launch_perf_app(binary, data_dir, log_file)
             try:
-                records = _wait_for_perf_event(
+                reached, records = _wait_for_perf_event(
                     log_file,
                     lambda r: r.get("event") == "startup"
                     and (r.get("data") or {}).get("phase") == "dom_content_loaded",
                     timeout_sec=timeout_sec,
                     proc=proc,
                 )
+                exit_code = proc.poll()
                 summary = summarize_m3_run(records)
-                per_run.append({"run": i + 1, **summary})
+                per_run.append({"run": i + 1, "reached": reached, "exit_code": exit_code, **summary})
+                if not reached or summary["dom_content_loaded_ms"] is None:
+                    errors.append(
+                        f"run {i + 1}: dom_content_loaded 未到達 (exit_code={exit_code})"
+                    )
             finally:
                 kill_tree(proc)
                 time.sleep(1.0)
+
+    dom_vals = [
+        r["dom_content_loaded_ms"]
+        for r in per_run
+        if r["dom_content_loaded_ms"] is not None
+    ]
+    if len(dom_vals) < runs:
+        return {
+            "status": "error",
+            "error": "; ".join(errors) or f"有効サンプル不足 ({len(dom_vals)}/{runs})",
+            "runs": per_run,
+        }
 
     return {
         "status": "ok",
@@ -873,124 +1049,74 @@ def measure_m3(binary: Path, runs: int = 5, timeout_sec: float = 30.0) -> dict[s
         "median_setup_done_ms": median_or_none(
             [r["setup_done_ms"] for r in per_run if r["setup_done_ms"] is not None]
         ),
-        "median_dom_content_loaded_ms": median_or_none(
-            [
-                r["dom_content_loaded_ms"]
-                for r in per_run
-                if r["dom_content_loaded_ms"] is not None
-            ]
-        ),
+        "median_dom_content_loaded_ms": median_or_none(dom_vals),
     }
 
 
-def _launch_cdp_dev(
-    port: int,
-    data_dir: Path,
-    perf_log_file: Path,
-    wait_sec: float = 180.0,
-) -> tuple[subprocess.Popen[Any], Path]:
-    """CDP ポート付き隔離 dev インスタンスを起動して応答を待つ。"""
-    conf_path = write_override_config(DEFAULT_DEV_IDENTIFIER, port)
-    cmd, use_shell = pnpm_invocation(["tauri", "dev", "--config", str(conf_path)])
-    env = os.environ.copy()
-    env["YB_DEV_NO_NM"] = "1"
-    env["YB_PERF_LOG"] = "1"
-    env["YB_PERF_LOG_FILE"] = str(perf_log_file)
-    env["YB_PERF_DATA_DIR"] = str(data_dir)
-    if os.name == "nt":
-        wv2_dir = data_dir / "webview2"
-        wv2_dir.mkdir(parents=True, exist_ok=True)
-        env["WEBVIEW2_USER_DATA_FOLDER"] = str(wv2_dir)
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(ROOT),
-        env=env,
-        shell=use_shell,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    deadline = time.monotonic() + wait_sec
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            raise RuntimeError(f"tauri dev が起動途中で終了した (code={proc.returncode})")
-        if port_responds(port):
-            return proc, conf_path
-        time.sleep(0.5)
-    kill_tree(proc)
-    raise TimeoutError(f"CDP ポート {port} が {wait_sec} 秒以内に応答しなかった")
-
-
 def measure_m4(
+    binary: Path,
     video_id: str | None,
     runs: int = 5,
-    port: int = 9223,
     timeout_sec: float = 45.0,
 ) -> dict[str, Any]:
-    """M4: 再生初動 TTFF・`socket_ready_ms`・`observe_done_ms`（5 回中央値）。
+    """M4: リリースバイナリで再生初動 TTFF・`socket_ready_ms`・`observe_done_ms` を 5 回計測。
 
-    CDP 経由で `play_video` / `player_close` を 5 回繰り返し、`YB_PERF_LOG=1` の
-    `mpv_launch` / `mpv_file_loaded` レコードを収集する。
+    `YB_PERF_M4_VIDEO_ID` 指定により Windows / Linux 双方で CDP に依存せず計測する。
     """
     if not video_id:
         return {
             "status": "skipped",
-            "reason": "--m4-video-id が未指定のためスキップ（例: --m4-video-id dQw4w9WgXcQ）",
+            "reason": "--m4-video-id が未指定のためスキップ（例: --m4-video-id jNQXAC9IVRw）",
         }
+    if not binary.exists():
+        return {"status": "error", "error": f"リリースバイナリが見つからない: {binary}"}
     if shutil.which("mpv") is None:
         return {"status": "skipped", "reason": "mpv が PATH に見つからない"}
 
     per_run: list[dict[str, Any]] = []
+    errors: list[str] = []
     with tempfile.TemporaryDirectory(prefix="yb-bench-m4-", ignore_cleanup_errors=True) as tmp:
         tmp_path = Path(tmp)
-        data_dir = tmp_path / "data"
-        data_dir.mkdir(parents=True, exist_ok=True)
-        log_file = tmp_path / "perf-m4.jsonl"
-        proc: subprocess.Popen[Any] | None = None
-        conf_path: Path | None = None
-        try:
-            proc, conf_path = _launch_cdp_dev(port, data_dir, log_file)
-            targets = list_targets(port)
-            target = pick_page_target(targets, "localhost:1420") or pick_page_target(targets)
-            if target is None:
-                return {"status": "error", "error": "CDP page ターゲットが見つからない"}
-            session = CdpSession(target["webSocketDebuggerUrl"])
+        for i in range(runs):
+            data_dir = tmp_path / f"run-{i + 1}"
+            data_dir.mkdir(parents=True, exist_ok=True)
+            log_file = tmp_path / f"perf-m4-{i + 1}.jsonl"
+            proc = _launch_perf_app(
+                binary,
+                data_dir,
+                log_file,
+                extra_env={"YB_PERF_M4_VIDEO_ID": video_id},
+            )
             try:
-                session.wait_eval(
-                    'document.querySelector("nav.app-nav") !== null', timeout=30.0
+                reached, records = _wait_for_perf_event(
+                    log_file,
+                    lambda r: r.get("event") == "mpv_file_loaded"
+                    or (
+                        r.get("event") == "startup"
+                        and (r.get("data") or {}).get("phase") == "m4_error"
+                    ),
+                    timeout_sec=timeout_sec,
+                    proc=proc,
                 )
-                for i in range(runs):
-                    offset = log_file.stat().st_size if log_file.exists() else 0
-                    js_play = (
-                        f'window.__TAURI_INTERNALS__.invoke("play_video", '
-                        f'{{ videoId: {json.dumps(video_id)}, resume: false, pip: false }})'
+                exit_code = proc.poll()
+                summary = summarize_m4_run(records)
+                per_run.append({"run": i + 1, "reached": reached, "exit_code": exit_code, **summary})
+                if not reached or summary["ttff_ms"] is None:
+                    errors.append(
+                        f"run {i + 1}: mpv_file_loaded 未到達 (exit_code={exit_code})"
                     )
-                    instance_id = session.evaluate(js_play)
-                    deadline = time.monotonic() + timeout_sec
-                    run_records: list[dict[str, Any]] = []
-                    while time.monotonic() < deadline:
-                        if log_file.exists():
-                            with log_file.open("r", encoding="utf-8", errors="ignore") as f:
-                                f.seek(offset)
-                                run_records = parse_perf_jsonl(f.read())
-                            if any(r.get("event") == "mpv_file_loaded" for r in run_records):
-                                break
-                        time.sleep(0.15)
-                    summary = summarize_m4_run(run_records)
-                    per_run.append({"run": i + 1, "instance_id": instance_id, **summary})
-                    if isinstance(instance_id, int):
-                        session.evaluate(
-                            f'window.__TAURI_INTERNALS__.invoke("player_close", {{ instanceId: {instance_id} }})'
-                        )
-                    time.sleep(1.0)
             finally:
-                session.close()
-        except (CdpError, RuntimeError, TimeoutError, OSError) as e:
-            return {"status": "error", "error": str(e), "runs": per_run}
-        finally:
-            if proc is not None:
                 kill_tree(proc)
-            if conf_path is not None:
-                conf_path.unlink(missing_ok=True)
+                time.sleep(1.5)
+
+    ttff_vals = [r["ttff_ms"] for r in per_run if r["ttff_ms"] is not None]
+    if len(ttff_vals) < runs:
+        return {
+            "status": "error",
+            "video_id": video_id,
+            "error": "; ".join(errors) or f"有効サンプル不足 ({len(ttff_vals)}/{runs})",
+            "runs": per_run,
+        }
 
     return {
         "status": "ok",
@@ -1009,9 +1135,7 @@ def measure_m4(
                 if r["ipc_observe_delta_ms"] is not None
             ]
         ),
-        "median_ttff_ms": median_or_none(
-            [r["ttff_ms"] for r in per_run if r["ttff_ms"] is not None]
-        ),
+        "median_ttff_ms": median_or_none(ttff_vals),
     }
 
 
@@ -1031,14 +1155,26 @@ def measure_m5(
         log_file = tmp_path / "perf-m5.jsonl"
         proc = _launch_perf_app(binary, data_dir, log_file)
         try:
-            _wait_for_perf_event(
+            reached, _ = _wait_for_perf_event(
                 log_file,
                 lambda r: r.get("event") == "startup"
                 and (r.get("data") or {}).get("phase") == "setup_done",
                 timeout_sec=30.0,
+                proc=proc,
             )
-            total_wait = warmup_sec + window_sec + 2.0
-            time.sleep(total_wait)
+            if not reached or proc.poll() is not None:
+                return {
+                    "status": "error",
+                    "error": f"setup_done 到達前に終了またはタイムアウト (exit_code={proc.poll()})",
+                }
+            deadline = time.monotonic() + warmup_sec + window_sec + 2.0
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    return {
+                        "status": "error",
+                        "error": f"M5 待機中にプロセスが異常終了した (exit_code={proc.returncode})",
+                    }
+                time.sleep(min(1.0, max(0.05, deadline - time.monotonic())))
             text = log_file.read_text(encoding="utf-8", errors="ignore") if log_file.exists() else ""
             records = parse_perf_jsonl(text)
             summary = summarize_m5_window(
@@ -1054,10 +1190,14 @@ def measure_m5(
 def measure_m6(
     binary: Path,
     runs: int = 5,
-    port: int = 9224,
     item_count: int = 500,
+    timeout_sec: float = 120.0,
 ) -> dict[str, Any]:
-    """M6: 固定 500 件シード DB＋CDP `performance.measure` で一覧初回レンダリングを 5 回計測。"""
+    """M6: 固定 500 件シード DB＋リリースバイナリ内 `performance.measure` で一覧初回描画を計測。
+
+    `YB_PERF_M6_ITEMS` / `YB_PERF_M6_RUNS` 指定により Windows / Linux 双方で
+    CDP や dev サーバに依存せず本番バンドルを計測する。
+    """
     if not binary.exists():
         return {"status": "error", "error": f"リリースバイナリが見つからない: {binary}"}
 
@@ -1066,101 +1206,53 @@ def measure_m6(
         data_dir = tmp_path / "data"
         data_dir.mkdir(parents=True, exist_ok=True)
         bootstrap_log = tmp_path / "bootstrap.jsonl"
-        # まず現行アプリ自身のマイグレーションで DB を初期化する
-        boot_proc = _launch_perf_app(binary, data_dir, bootstrap_log)
-        try:
-            _wait_for_perf_event(
-                bootstrap_log,
-                lambda r: r.get("event") == "startup"
-                and (r.get("data") or {}).get("phase") == "db_ready",
-                timeout_sec=30.0,
-            )
-        finally:
-            kill_tree(boot_proc)
-            time.sleep(1.0)
-
-        db_path = data_dir / "yt-browser.db"
-        if not db_path.exists():
-            return {"status": "error", "error": f"初期 DB が生成されなかった: {db_path}"}
+        db_path = _bootstrap_db(binary, data_dir, bootstrap_log)
+        if db_path is None:
+            return {"status": "error", "error": f"初期 DB が生成されなかった: {data_dir / 'yt-browser.db'}"}
         seed_feed_db(db_path, count=item_count)
 
         perf_log = tmp_path / "perf-m6.jsonl"
-        proc: subprocess.Popen[Any] | None = None
-        conf_path: Path | None = None
-        durations: list[float] = []
-        row_counts: list[int] = []
+        proc = _launch_perf_app(
+            binary,
+            data_dir,
+            perf_log,
+            extra_env={
+                "YB_PERF_M6_ITEMS": str(item_count),
+                "YB_PERF_M6_RUNS": str(runs),
+            },
+        )
         try:
-            proc, conf_path = _launch_cdp_dev(port, data_dir, perf_log)
-            targets = list_targets(port)
-            target = pick_page_target(targets, "localhost:1420") or pick_page_target(targets)
-            if target is None:
-                return {"status": "error", "error": "CDP page ターゲットが見つからない"}
-            session = CdpSession(target["webSocketDebuggerUrl"])
-            try:
-                session.wait_eval(
-                    'document.querySelector("nav.app-nav") !== null', timeout=30.0
-                )
-                for i in range(runs):
-                    # ホームへ戻してから /feed 遷移時の初回レンダリング（DOM 構築 + レイアウト + ペイント）を測る
-                    session.evaluate(
-                        'document.querySelector(\'nav.app-nav a[href="/"]\')?.click()'
-                    )
-                    session.wait_eval(
-                        'document.querySelector("main.container .play-form") !== null',
-                        timeout=15.0,
-                    )
-                    measure_js = f"""
-                    new Promise((resolve, reject) => {{
-                        performance.clearMarks("m6-start");
-                        performance.clearMarks("m6-end");
-                        performance.clearMeasures("m6-render");
-                        performance.mark("m6-start");
-                        const link = document.querySelector('nav.app-nav a[href="/feed"]');
-                        if (!link) {{ reject("feed nav link not found"); return; }}
-                        link.click();
-                        const deadline = performance.now() + 20000;
-                        const poll = () => {{
-                            const rows = document.querySelectorAll("li.vr");
-                            if (rows.length >= {item_count}) {{
-                                // レイアウト確定と次フレームペイント完了を待つ
-                                void document.body.offsetHeight;
-                                requestAnimationFrame(() => {{
-                                    requestAnimationFrame(() => {{
-                                        performance.mark("m6-end");
-                                        const m = performance.measure("m6-render", "m6-start", "m6-end");
-                                        resolve({{ duration_ms: m.duration, rows: rows.length }});
-                                    }});
-                                }});
-                                return;
-                            }}
-                            if (performance.now() > deadline) {{
-                                reject("timeout waiting for rows: got " + rows.length);
-                                return;
-                            }}
-                            requestAnimationFrame(poll);
-                        }};
-                        requestAnimationFrame(poll);
-                    }})
-                    """
-                    res = session.evaluate(measure_js)
-                    if isinstance(res, dict) and isinstance(res.get("duration_ms"), (int, float)):
-                        durations.append(round(float(res["duration_ms"]), 3))
-                        row_counts.append(int(res.get("rows") or 0))
-            finally:
-                session.close()
-        except (CdpError, RuntimeError, TimeoutError, OSError) as e:
-            return {"status": "error", "error": str(e), "durations_ms": durations}
+            reached, records = _wait_for_perf_event(
+                perf_log,
+                lambda r: r.get("event") == "startup"
+                and (r.get("data") or {}).get("phase") in ("m6_done", "m6_error"),
+                timeout_sec=timeout_sec,
+                proc=proc,
+            )
+            exit_code = proc.poll()
         finally:
-            if proc is not None:
-                kill_tree(proc)
-            if conf_path is not None:
-                conf_path.unlink(missing_ok=True)
+            kill_tree(proc)
+
+        durations = summarize_m6_records(records)
+        had_error = any(
+            r.get("event") == "startup" and (r.get("data") or {}).get("phase") == "m6_error"
+            for r in records
+        )
+        if not reached or had_error or len(durations) < runs:
+            return {
+                "status": "error",
+                "item_count": item_count,
+                "runs_ms": durations,
+                "error": (
+                    f"M6 計測失敗 (reached={reached}, had_error={had_error}, "
+                    f"samples={len(durations)}/{runs}, exit_code={exit_code})"
+                ),
+            }
 
     return {
         "status": "ok",
         "item_count": item_count,
         "runs_ms": durations,
-        "row_counts": row_counts,
         "median_render_ms": median_or_none(durations),
     }
 
@@ -1175,6 +1267,7 @@ def measure_m7(
         return {"status": "error", "error": f"リリースバイナリが見つからない: {binary}"}
 
     per_run: list[dict[str, Any]] = []
+    errors: list[str] = []
     with tempfile.TemporaryDirectory(prefix="yb-bench-m7-", ignore_cleanup_errors=True) as tmp:
         tmp_path = Path(tmp)
         for i in range(runs):
@@ -1183,20 +1276,49 @@ def measure_m7(
             log_file = tmp_path / f"perf-m7-{i + 1}.jsonl"
             proc = _launch_perf_app(binary, data_dir, log_file)
             try:
-                _wait_for_perf_event(
+                reached, _ = _wait_for_perf_event(
                     log_file,
                     lambda r: r.get("event") == "startup"
                     and (r.get("data") or {}).get("phase") == "dom_content_loaded",
                     timeout_sec=30.0,
+                    proc=proc,
                 )
+                if not reached or proc.poll() is not None:
+                    errors.append(
+                        f"run {i + 1}: dom_content_loaded 未到達 (exit_code={proc.poll()})"
+                    )
+                    continue
                 time.sleep(2.0)
                 minimized = minimize_process_windows(proc.pid)
-                time.sleep(wait_sec)
+                deadline = time.monotonic() + wait_sec
+                exited_early = False
+                while time.monotonic() < deadline:
+                    if proc.poll() is not None:
+                        exited_early = True
+                        break
+                    time.sleep(min(1.0, max(0.05, deadline - time.monotonic())))
+                if exited_early or proc.poll() is not None:
+                    errors.append(
+                        f"run {i + 1}: 待機中にプロセス終了 (exit_code={proc.poll()})"
+                    )
+                    continue
                 mem = sample_tree_memory(proc.pid)
+                if mem.get("process_count", 0) <= 0:
+                    errors.append(f"run {i + 1}: 計測対象プロセスが 0 件")
+                    continue
                 per_run.append({"run": i + 1, "minimized": minimized, **mem})
             finally:
                 kill_tree(proc)
                 time.sleep(1.5)
+
+    if len(per_run) < runs:
+        return {
+            "status": "error",
+            "os": "windows" if os.name == "nt" else "linux",
+            "wait_sec": wait_sec,
+            "error": "; ".join(errors) or f"有効サンプル不足 ({len(per_run)}/{runs})",
+            "runs": per_run,
+        }
 
     if os.name == "nt":
         ws_vals = [float(r["working_set_bytes"]) for r in per_run]
@@ -1252,12 +1374,13 @@ def format_markdown_summary(report: dict[str, Any]) -> str:
 
     m2 = metrics.get("m2")
     if m2:
-        val = (
-            f"{int(m2['median_wire_rx_bytes']):,} B ({m2.get('median_wire_rx_kib')} KiB)"
-            if m2.get("median_wire_rx_bytes") is not None
-            else "-"
-        )
-        row("M2", m2, val, f"mode={m2.get('mode')}, ch={m2.get('channels')}")
+        if m2.get("median_wire_rx_bytes") is not None:
+            val = f"Wire {int(m2['median_wire_rx_bytes']):,} B ({m2.get('median_wire_rx_kib')} KiB)"
+            if m2.get("median_body_bytes") is not None:
+                val += f" / Body {int(m2['median_body_bytes']):,} B"
+        else:
+            val = "-"
+        row("M2", m2, val, m2.get("error") or f"mode={m2.get('mode')}, ch={m2.get('channels')}")
 
     m3 = metrics.get("m3")
     if m3:
@@ -1267,7 +1390,7 @@ def format_markdown_summary(report: dict[str, Any]) -> str:
             if m3.get("median_dom_content_loaded_ms") is not None
             else "-"
         )
-        row("M3", m3, val, f"runs={len(m3.get('runs') or [])}")
+        row("M3", m3, val, m3.get("error") or f"runs={len(m3.get('runs') or [])}")
 
     m4 = metrics.get("m4")
     if m4:
@@ -1286,7 +1409,7 @@ def format_markdown_summary(report: dict[str, Any]) -> str:
             if m5.get("total_wakeups") is not None
             else "-"
         )
-        row("M5", m5, val, f"by_worker={m5.get('by_worker')}")
+        row("M5", m5, val, m5.get("error") or f"by_worker={m5.get('by_worker')}")
 
     m6 = metrics.get("m6")
     if m6:
@@ -1311,7 +1434,7 @@ def format_markdown_summary(report: dict[str, Any]) -> str:
                 if m7.get("median_pss_mib") is not None
                 else "-"
             )
-        row("M7", m7, val, f"wait={m7.get('wait_sec')}s, runs={len(m7.get('runs') or [])}")
+        row("M7", m7, val, m7.get("error") or f"wait={m7.get('wait_sec')}s, runs={len(m7.get('runs') or [])}")
 
     return "\n".join(lines)
 
@@ -1352,11 +1475,9 @@ def main() -> int:
     parser.add_argument("--m3-runs", type=int, default=5)
     parser.add_argument("--m4-runs", type=int, default=5)
     parser.add_argument("--m4-video-id", default=None, help="M4 計測対象の YouTube 動画 ID または URL")
-    parser.add_argument("--m4-port", type=int, default=9223)
     parser.add_argument("--m5-warmup", type=float, default=120.0)
     parser.add_argument("--m5-window", type=float, default=300.0)
     parser.add_argument("--m6-runs", type=int, default=5)
-    parser.add_argument("--m6-port", type=int, default=9224)
     parser.add_argument("--m7-runs", type=int, default=3)
     parser.add_argument("--m7-wait", type=float, default=60.0)
     args = parser.parse_args()
@@ -1383,21 +1504,21 @@ def main() -> int:
     if "m1" in selected:
         report["metrics"]["m1"] = measure_m1(binary, skip_build=args.skip_build)
     if "m2" in selected:
-        report["metrics"]["m2"] = measure_m2(runs=args.m2_runs, mock=args.m2_mock)
+        report["metrics"]["m2"] = measure_m2(
+            binary=binary, runs=args.m2_runs, mock=args.m2_mock
+        )
     if "m3" in selected:
         report["metrics"]["m3"] = measure_m3(binary, runs=args.m3_runs)
     if "m4" in selected:
         report["metrics"]["m4"] = measure_m4(
-            video_id=args.m4_video_id, runs=args.m4_runs, port=args.m4_port
+            binary=binary, video_id=args.m4_video_id, runs=args.m4_runs
         )
     if "m5" in selected:
         report["metrics"]["m5"] = measure_m5(
             binary, warmup_sec=args.m5_warmup, window_sec=args.m5_window
         )
     if "m6" in selected:
-        report["metrics"]["m6"] = measure_m6(
-            binary, runs=args.m6_runs, port=args.m6_port
-        )
+        report["metrics"]["m6"] = measure_m6(binary, runs=args.m6_runs)
     if "m7" in selected:
         report["metrics"]["m7"] = measure_m7(
             binary, runs=args.m7_runs, wait_sec=args.m7_wait

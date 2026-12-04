@@ -24,6 +24,8 @@ const API_BASE: &str = "https://www.youtube.com/youtubei/v1";
 pub enum InnerTubeError {
     #[error("InnerTube への接続に失敗: {0}")]
     Http(#[from] reqwest::Error),
+    #[error("InnerTube の応答解析に失敗: {0}")]
+    Json(#[from] serde_json::Error),
     #[error("InnerTube がエラー応答を返した: {0}")]
     Status(reqwest::StatusCode),
     #[error("watch ページから {0} を抽出できなかった")]
@@ -165,20 +167,18 @@ impl InnerTube {
             let url = format!("{}/{endpoint}?key={}", self.api_base(), cfg.api_key);
             let res = self.client.post(&url).json(&body).send().await?;
             if res.status().is_success() {
+                let status = res.status().as_u16();
+                let content_len = res.content_length();
+                let bytes = res.bytes().await?;
                 if crate::util::perf::enabled() {
-                    let status = res.status().as_u16();
-                    let content_len = res.content_length();
-                    let bytes = res.bytes().await?;
                     crate::util::perf::log_http_rx(
                         &format!("innertube_{endpoint}"),
                         status,
                         content_len,
                         bytes.len(),
                     );
-                    return serde_json::from_slice::<Value>(&bytes)
-                        .map_err(|_| InnerTubeError::CfgMissing("json"));
                 }
-                return Ok(res.json::<Value>().await?);
+                return Ok(serde_json::from_slice::<Value>(&bytes)?);
             }
             let status = res.status();
             // 認証系の失敗はキャッシュが腐った可能性があるので一度だけ再取得

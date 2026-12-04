@@ -3,7 +3,9 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 
 vi.mock("@tauri-apps/api/core", () => ({
-  invoke: vi.fn(() => Promise.resolve(false)),
+  invoke: vi.fn(() =>
+    Promise.resolve({ enabled: false, m6Items: null, m6Runs: null }),
+  ),
 }));
 
 describe("PF-01 markDomContentLoaded", () => {
