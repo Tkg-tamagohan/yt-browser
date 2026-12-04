@@ -239,7 +239,9 @@ pub async fn fetch_feed(
     }
     let resp = req.send().await?;
     let status = resp.status();
+    let content_len = resp.content_length();
     if status == reqwest::StatusCode::NOT_MODIFIED {
+        crate::util::perf::log_http_rx("feed_rss", status.as_u16(), content_len, 0);
         return Ok(FetchOutcome::NotModified);
     }
     if status == reqwest::StatusCode::NOT_FOUND {
@@ -258,6 +260,7 @@ pub async fn fetch_feed(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
     let body = resp.text().await?;
+    crate::util::perf::log_http_rx("feed_rss", status.as_u16(), content_len, body.len());
     Ok(FetchOutcome::Parsed {
         feed: parse_atom(&body)?,
         etag,
@@ -408,6 +411,7 @@ impl FeedPoller {
                 _ = self.wake.notified() => {},
                 _ = tokio::time::sleep(TICK) => {},
             }
+            crate::util::perf::log_wakeup("FeedPoller");
             self.poll_due().await;
         }
     }

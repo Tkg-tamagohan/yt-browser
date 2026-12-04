@@ -22,6 +22,7 @@
 | `cdp_client.py` | CDP（Chrome DevTools Protocol）の薄いクライアント |
 | `e2e_dev.py` | CDP 付き隔離 dev インスタンスの起動補助 |
 | `e2e_smoke.py` | dev インスタンスへの DOM smoke チェック |
+| `bench_baseline.py` | Phase 0〜3 の定量指標（M1〜M7）ベースライン計測ハーネス（`YB_PERF_LOG=1` 対応） |
 
 ## CDP 検証基盤
 

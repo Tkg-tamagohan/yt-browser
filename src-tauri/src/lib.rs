@@ -86,13 +86,19 @@ fn init_tracing(log_dir: Option<PathBuf>) -> Option<WorkerGuard> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let app = tauri::Builder::default()
+    util::perf::mark_process_start();
+    let isolated_perf = util::perf::enabled()
+        && std::env::var_os("YB_PERF_DATA_DIR").is_some_and(|v| !v.is_empty());
+    let mut builder = tauri::Builder::default();
+    if !isolated_perf {
         // single-instance は他プラグインより先に登録する。
         // deep link 経由の 2 つ目の起動はここで抑制し、argv の URL を
         // 既存プロセスへ転送する（FR-17、仕様決定 AC）
-        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             deep_link::handle_argv(app, &argv);
-        }))
+        }));
+    }
+    let app = builder
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -108,18 +114,28 @@ pub fn run() {
         // capabilities では open/save/message（確認ダイアログ）のみ許可する
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let dir = app.path().app_data_dir()?;
+            let setup_start_ms = util::perf::elapsed_ms();
+            let dir = if util::perf::enabled() {
+                match std::env::var_os("YB_PERF_DATA_DIR").filter(|v| !v.is_empty()) {
+                    Some(p) => PathBuf::from(p),
+                    None => app.path().app_data_dir()?,
+                }
+            } else {
+                app.path().app_data_dir()?
+            };
             std::fs::create_dir_all(&dir)?;
             let log_dir = app.path().app_log_dir().ok();
             let log_guard = init_tracing(log_dir.clone());
+            util::perf::log_startup_phase("setup_start", setup_start_ms, None);
             app.manage(log_guard);
             let db = db::Db::connect(&dir.join("yt-browser.db"))
                 .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })?;
+            util::perf::log_startup_phase("db_ready", util::perf::elapsed_ms(), None);
             tracing::info!(path = %dir.display(), "DB 接続を確立");
             app.manage(db.clone());
 
             // Chrome 拡張の Native Messaging ホスト定義を冪等に自己登録する（仕様決定 AH・DM）
-            let suppress_nm = cfg!(debug_assertions)
+            let suppress_nm = (cfg!(debug_assertions) || util::perf::enabled())
                 && std::env::var_os("YB_DEV_NO_NM").is_some_and(|v| v == "1");
             if suppress_nm {
                 tracing::info!("YB_DEV_NO_NM=1 のため Native Messaging 登録を省略する");
@@ -302,6 +318,7 @@ pub fn run() {
                     deep_link::handle_open_url(app.handle(), url.as_str());
                 }
             }
+            util::perf::log_startup_phase("setup_done", util::perf::elapsed_ms(), None);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -399,6 +416,7 @@ pub fn run() {
             commands::db_cleanup_orphans,
             commands::diag_export,
             commands::diag_open_log_dir,
+            commands::perf_mark,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

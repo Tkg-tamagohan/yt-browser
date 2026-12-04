@@ -24,6 +24,7 @@
     dismissUpdate,
   } from "$lib/updater.svelte";
   import { initUiPrefs } from "$lib/ui-prefs";
+  import { markDomContentLoaded } from "$lib/perf";
   import playerIcon from "$lib/icons/player.svg?raw";
   import playerFilledIcon from "$lib/icons/player-filled.svg?raw";
   import feedIcon from "$lib/icons/feed.svg?raw";
@@ -51,6 +52,12 @@
   // data 属性へ反映する。チャットポップアップ窓でも適用するため
   // isChatPopup のガードは掛けない
   $effect(() => initUiPrefs());
+
+  // 起動計測フック（M3、Issue #236）。YB_PERF_LOG 未指定時はバックエンド側で即 return する
+  $effect(() => {
+    if (isChatPopup) return;
+    markDomContentLoaded();
+  });
 
   // 追従ヘッダーの実測高さを CSS 変数へ反映し、QueuePanel や設定画面の
   // 追従右ペインがフォント変更時にもヘッダー裏へ潜り込まないようにする（FR-89）

@@ -15,6 +15,7 @@ pub(crate) async fn launch(
     args: &[String],
     observed: &[(u64, &str)],
 ) -> Result<(tokio::process::Child, IpcClient, mpsc::Receiver<IpcEvent>), MpvError> {
+    let perf_start = crate::util::perf::enabled().then(Instant::now);
     let mut mpv_cmd = tokio::process::Command::new("mpv");
     mpv_cmd.args(args).kill_on_drop(true);
     #[cfg(windows)]
@@ -34,6 +35,7 @@ pub(crate) async fn launch(
             return Err(e.into());
         }
     };
+    let socket_ready_ms = perf_start.map(|t| t.elapsed().as_secs_f64() * 1000.0);
 
     for (id, name) in observed {
         if let Err(e) = ipc
@@ -45,6 +47,10 @@ pub(crate) async fn launch(
         }
     }
     configure_ytdl_logging(&ipc).await;
+    if let Some(t) = perf_start {
+        let observe_done_ms = t.elapsed().as_secs_f64() * 1000.0;
+        crate::util::perf::log_mpv_launch(socket_ready_ms.unwrap_or(0.0), observe_done_ms);
+    }
     Ok((child, ipc, ev_rx))
 }
 

@@ -250,6 +250,7 @@ impl LiveWaitPoller {
                 _ = self.wake.notified() => {},
                 _ = tokio::time::sleep(TICK) => {},
             }
+            crate::util::perf::log_wakeup("LiveWaitPoller");
             self.poll_due().await;
         }
     }

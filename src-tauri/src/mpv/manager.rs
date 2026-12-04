@@ -140,6 +140,7 @@ impl PlayerManager {
         pip: bool,
         channel_hint: Option<HistoryChannelHint<'_>>,
     ) -> Result<u32, MpvError> {
+        let play_requested_at = crate::util::perf::enabled().then(Instant::now);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let ytdlp_path = self.ytdlp_resolver.resolve(&self.db).await;
         // 音量変化量は数値として解釈できる値だけを script-opts に渡す
@@ -219,6 +220,7 @@ impl PlayerManager {
             opts,
             self.event_pump_fn,
             self.app.clone(),
+            play_requested_at,
         )
         .await?;
         // 再生開始時点で履歴行を確保（タイトルは media-title 変化で追従）。
@@ -545,6 +547,7 @@ impl PlayerManager {
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
+                        crate::util::perf::log_wakeup("spawn_emitter");
                         let snap = player.snapshot();
                         if last_sent.as_ref() != Some(&snap) {
                             if let Err(e) = app.emit("player://state", &snap) {
@@ -558,6 +561,7 @@ impl PlayerManager {
                         }
                     }
                     _ = watchdog.tick() => {
+                        crate::util::perf::log_wakeup("spawn_emitter_watchdog");
                         // IPC 無応答の検知（仕様決定 BE）。loadfile 処理中は
                         // オープン完了まで猶予し、猶予超過は wedge として扱う。
                         // 直近に IPC 受信がある間は ping を省略する

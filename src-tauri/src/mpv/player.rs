@@ -210,6 +210,8 @@ pub(crate) struct MpvPlayer {
     /// `loadfile` 処理中の開始時刻。猶予中はウォッチドッグの無応答判定を
     /// 止める（オープン中はプレイループが正常に詰まるため）。
     loading_since: Mutex<Option<Instant>>,
+    /// 再生要求の開始時刻（M4 計測用、`YB_PERF_LOG=1` 指定時のみ設定）。
+    play_requested_at: Mutex<Option<Instant>>,
     /// `file-loaded` 前の失敗への自動再送の予約状態
     /// （BG-9・仕様決定 BJ）。発行のたびに世代が進む。
     load_retry: Mutex<LoadRetryState>,
@@ -572,6 +574,7 @@ impl MpvPlayer {
         opts: SpawnOptions,
         event_pump_fn: EventPumpFn,
         app: AppHandle,
+        play_requested_at: Option<Instant>,
     ) -> Result<Arc<Self>, MpvError> {
         let socket_path = ipc_endpoint(socket_dir, instance_id);
         // 同名ソケットが残っていれば掃除する（前回プロセスの残骸対策）
@@ -598,6 +601,7 @@ impl MpvPlayer {
             restarts: AtomicU32::new(0),
             last_healthy: Mutex::new(None),
             loading_since: Mutex::new(None),
+            play_requested_at: Mutex::new(play_requested_at),
             load_retry: Mutex::new(LoadRetryState::default()),
             ytdl_errors: Mutex::new(YtdlErrorBuffer::default()),
             ytdl_signal_tx,
@@ -665,6 +669,13 @@ impl MpvPlayer {
 
     pub(crate) fn instance_id(&self) -> u32 {
         self.instance_id
+    }
+
+    /// 再生要求から現在までの経過ミリ秒を 1 回だけ消費して返す（M4 計測用）。
+    pub(super) fn take_play_requested_elapsed_ms(&self) -> Option<f64> {
+        lock(&self.play_requested_at)
+            .take()
+            .map(|t| t.elapsed().as_secs_f64() * 1000.0)
     }
 
     /// `sponsor://segments` など、管理側からのイベント送出に使う（FR-36）。

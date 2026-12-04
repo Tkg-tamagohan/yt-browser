@@ -142,6 +142,7 @@ impl MetaResolver {
                 _ = self.core.wake.notified() => {},
                 _ = tokio::time::sleep(TICK) => {},
             }
+            crate::util::perf::log_wakeup("MetaResolver");
             let changed = self.core.resolve_once(Instant::now(), epoch_ms()).await;
             if changed > 0 {
                 let payload = FeedNewItems { count: changed };

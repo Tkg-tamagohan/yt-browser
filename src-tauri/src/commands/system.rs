@@ -305,6 +305,18 @@ pub async fn db_cleanup_orphans(db: State<'_, Db>) -> Result<u64, UiError> {
         .map_err(|e| UiError::internal(format!("ワーカーが中断しました: {e}")))??)
 }
 
+/// Phase 0 計測フック（Issue #236 / M3）。
+/// `YB_PERF_LOG=1` 指定時のみ起動からの経過ミリ秒を記録する。
+/// 未指定時は即座に `false` を返す。
+#[tauri::command]
+pub fn perf_mark(phase: String, client_ms: Option<f64>) -> bool {
+    if !crate::util::perf::enabled() {
+        return false;
+    }
+    crate::util::perf::log_startup_phase(&phase, crate::util::perf::elapsed_ms(), client_ms);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
