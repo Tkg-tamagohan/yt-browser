@@ -392,6 +392,37 @@
         unlistens.push(u);
       }
     };
+    // 起動直後の非同期 apply_auto_read() やポーラー巡回からの feed://read_updated 等を
+    // 初期 load 完了前に取りこぼさないよう、先にイベント購読を確立する
+    try {
+      const registered = await Promise.all([
+        listen<FeedNewItems>("feed://new_items", (ev) => {
+          if (disposed) return;
+          notify(t("feed.newItems", { count: ev.payload.count }));
+          void loadItems();
+        }),
+        listen<FeedStatus>("feed://status", (ev) => {
+          if (disposed) return;
+          notify(t("feed.statusEvent", { message: ev.payload.message }));
+        }),
+        // shorts の非同期判定で kind が確定した（トーストなしで静かに再取得）
+        listen<FeedNewItems>("feed://kind_updated", () => {
+          if (disposed) return;
+          void loadItems();
+        }),
+        // 自動既読の適用で既読状態が変わった（トーストなしで一覧を再同期）
+        listen<FeedReadUpdated>("feed://read_updated", () => {
+          if (disposed) return;
+          void loadItems();
+        }),
+      ]);
+      for (const u of registered) {
+        registerUnlisten(u);
+      }
+    } catch (e) {
+      if (!disposed) notify(t("feed.failed", { message: asErrorMessage(e) }));
+    }
+    if (disposed) return;
     // 初期ロードとイベント購読を独立して保護し、一方の失敗や破棄後の遅延解決でリークさせない
     try {
       await refreshAll();
@@ -400,37 +431,6 @@
     }
     if (disposed) return;
     void va.refresh();
-    try {
-      registerUnlisten(
-        await listen<FeedNewItems>("feed://new_items", (ev) => {
-          if (disposed) return;
-          notify(t("feed.newItems", { count: ev.payload.count }));
-          void loadItems();
-        }),
-      );
-      registerUnlisten(
-        await listen<FeedStatus>("feed://status", (ev) => {
-          if (disposed) return;
-          notify(t("feed.statusEvent", { message: ev.payload.message }));
-        }),
-      );
-      // shorts の非同期判定で kind が確定した（トーストなしで静かに再取得）
-      registerUnlisten(
-        await listen<FeedNewItems>("feed://kind_updated", () => {
-          if (disposed) return;
-          void loadItems();
-        }),
-      );
-      // 自動既読の適用で既読状態が変わった（トーストなしで一覧を再同期）
-      registerUnlisten(
-        await listen<FeedReadUpdated>("feed://read_updated", () => {
-          if (disposed) return;
-          void loadItems();
-        }),
-      );
-    } catch (e) {
-      if (!disposed) notify(t("feed.failed", { message: asErrorMessage(e) }));
-    }
   });
 
   onDestroy(() => {

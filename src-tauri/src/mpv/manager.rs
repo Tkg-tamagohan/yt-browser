@@ -568,7 +568,7 @@ impl PlayerManager {
                         }
                     }
                     if persist {
-                        persist_now(&db, &player, false);
+                        persist_now(&db, &player, player.terminal_completed());
                     }
                     if resumed {
                         ticker.reset();
@@ -599,7 +599,7 @@ impl PlayerManager {
                             }
                         }
                         if persist {
-                            persist_now(&db, &player, false);
+                            persist_now(&db, &player, player.terminal_completed());
                         }
                     }
                     EmitterWake::Dirty => {
@@ -659,12 +659,7 @@ impl PlayerManager {
                             match player.respawn().await {
                                 Ok(()) => {
                                     ping_fails = 0;
-                                    Self::spawn_sponsor_fetch(
-                                        &db,
-                                        &http,
-                                        player.clone(),
-                                        video_id,
-                                    );
+                                    Self::spawn_sponsor_fetch(&db, &http, player.clone(), video_id);
                                 }
                                 Err(e) => {
                                     tracing::warn!(
@@ -707,7 +702,10 @@ impl PlayerManager {
                         let mut continued_uid: Option<i64> = None;
                         if let Some(next) = player.take_next_for_end(&reason, &ended_video) {
                             let next_id = next.video_id.clone();
-                            match player.continue_video(&next_id, 0.0, &reason, kept_open).await {
+                            match player
+                                .continue_video(&next_id, 0.0, &reason, kept_open)
+                                .await
+                            {
                                 Ok(()) => {
                                     continued = true;
                                     continued_video_id = Some(next_id.clone());
@@ -727,9 +725,7 @@ impl PlayerManager {
                         // 仕様決定 BS）。非継続の eof 終端だけが設定に従い、
                         // off（既定）ではインスタンスとカードを残す
                         let close_on_eof = close_on_eof_enabled(
-                            db.setting_get(SETTING_PLAYER_CLOSE_ON_EOF)
-                                .ok()
-                                .flatten(),
+                            db.setting_get(SETTING_PLAYER_CLOSE_ON_EOF).ok().flatten(),
                         );
                         let close_instance =
                             close_instance_on_end(&reason, continued, close_on_eof);
@@ -850,6 +846,10 @@ impl EmitterState {
 
 fn persist_now(db: &Db, player: &MpvPlayer, completed: bool) {
     let snap = player.snapshot();
+    persist_snapshot(db, &snap, completed);
+}
+
+fn persist_snapshot(db: &Db, snap: &PlayerState, completed: bool) {
     // mpv はタイトル未取得時に URL 片（`watch?v=...` や `https://...`）を
     // media-title に置く。その値を履歴へ書くとライブラリ表示が壊れるため、
     // URL 形式のタイトルは空として保存しない（行は既存タイトルを維持する）。
@@ -999,5 +999,65 @@ mod tests {
         assert!(!persist);
         assert!(resumed);
         assert!(!st.paused_mode);
+    }
+
+    /// P2A-08: `close_on_eof=off` の EOF 保持直後に一時停止フラッシュが走っても、
+    /// `TerminalTracker::is_completed()` を伝播することで `watch_history.completed` と
+    /// `position_sec = 0.0` が上書きされないことを検証する。
+    #[tokio::test(start_paused = true)]
+    async fn p2a_08_eof_kept_pause_flush_preserves_completed_flag() {
+        use super::{persist_snapshot, EmitterState};
+        use crate::db::Db;
+        use crate::model::{PlayStatus, PlayerState};
+        use crate::mpv::terminal::TerminalTracker;
+        use std::time::Duration;
+        use tokio::time::Instant;
+
+        let db = Db::connect_in_memory().unwrap();
+        db.history_upsert("vid_eof_001").unwrap();
+
+        let terminal = TerminalTracker::default();
+        assert!(terminal.on_end_file("eof"));
+        terminal.rearm_after_eof();
+        assert!(terminal.completed());
+
+        let snap_eof = PlayerState {
+            instance_id: 1,
+            video_id: "vid_eof_001".to_string(),
+            pause: true,
+            position: 299.5,
+            duration: 300.0,
+            fps: 30.0,
+            state: PlayStatus::Ended,
+            volume: 100.0,
+            speed: 1.0,
+            media_title: "EOF Video".to_string(),
+            pip: false,
+            format: "best".to_string(),
+            audio_device: "auto".to_string(),
+            sub_tracks: Vec::new(),
+            sid: "auto".to_string(),
+        };
+
+        // 1. Ended 経路での完了保存
+        persist_snapshot(&db, &snap_eof, true);
+        let h1 = db.history_get("vid_eof_001").unwrap().unwrap();
+        assert!(h1.completed);
+        assert_eq!(h1.position_sec, 0);
+
+        // 2. 直後の 300ms ティックで pause=true による一時停止フラッシュが発火
+        let t0 = Instant::now();
+        let mut st = EmitterState::new(t0);
+        let (_emit, persist) = st.on_active_tick(snap_eof.clone(), t0 + Duration::from_millis(300));
+        assert!(persist);
+        assert!(st.paused_mode);
+        persist_snapshot(&db, &snap_eof, terminal.completed());
+
+        let h2 = db.history_get("vid_eof_001").unwrap().unwrap();
+        assert!(
+            h2.completed,
+            "EOF 保持中の一時停止フラッシュで completed が維持されるべき"
+        );
+        assert_eq!(h2.position_sec, 0);
     }
 }

@@ -96,11 +96,17 @@ pub(crate) fn validate_video_ref(v: &VideoRef) -> Result<String, UiError> {
 
 /// `favorite_add`（FR-7）。動画メタは `videos` 台帳へ登録される。
 #[tauri::command]
-pub async fn favorite_add(video: VideoRef, db: State<'_, Db>) -> Result<(), UiError> {
+pub async fn favorite_add(
+    video: VideoRef,
+    db: State<'_, Db>,
+    meta_resolver: State<'_, Arc<crate::metaresolve::MetaResolver>>,
+) -> Result<(), UiError> {
     let id = validate_video_ref(&video)?;
     let mut v = video;
     v.video_id = id;
-    Ok(db.favorite_add(&v)?)
+    db.favorite_add(&v)?;
+    meta_resolver.wake_now();
+    Ok(())
 }
 
 /// `favorite_remove`（FR-7）。
@@ -119,14 +125,20 @@ pub async fn favorite_remove(
 /// `favorite_remove` が返したスナップショットをそのまま受け取り、
 /// 登録日時（`added_at`）も含めて削除前の行を復元する。
 #[tauri::command]
-pub async fn favorite_restore(entry: FavoriteEntry, db: State<'_, Db>) -> Result<(), UiError> {
+pub async fn favorite_restore(
+    entry: FavoriteEntry,
+    db: State<'_, Db>,
+    meta_resolver: State<'_, Arc<crate::metaresolve::MetaResolver>>,
+) -> Result<(), UiError> {
     if entry.title.chars().count() > MAX_VIDEO_FIELD_LEN {
         return Err(UiError::invalid_input("タイトルが長すぎます"));
     }
     let id = parse_video_id(&entry.video_id)?;
     let mut e = entry;
     e.video_id = id;
-    Ok(db.favorite_restore(&e)?)
+    db.favorite_restore(&e)?;
+    meta_resolver.wake_now();
+    Ok(())
 }
 
 /// `favorite_list`（FR-7）。追加が新しい順。
@@ -143,11 +155,17 @@ const LIBRARY_SEARCH_LIMIT: u32 = 200;
 /// 動画メタは `videos` 台帳へ登録され、同一動画の再登録は追加日時を
 /// 変えない（冪等）。
 #[tauri::command]
-pub async fn watch_later_add(video: VideoRef, db: State<'_, Db>) -> Result<(), UiError> {
+pub async fn watch_later_add(
+    video: VideoRef,
+    db: State<'_, Db>,
+    meta_resolver: State<'_, Arc<crate::metaresolve::MetaResolver>>,
+) -> Result<(), UiError> {
     let id = validate_video_ref(&video)?;
     let mut v = video;
     v.video_id = id;
-    Ok(db.watch_later_add(&v)?)
+    db.watch_later_add(&v)?;
+    meta_resolver.wake_now();
+    Ok(())
 }
 
 /// `watch_later_remove`（FR-59）。未登録でも正常終了（冪等）。
@@ -261,6 +279,7 @@ pub async fn playlist_add(
     playlist_id: i64,
     video: VideoRef,
     db: State<'_, Db>,
+    meta_resolver: State<'_, Arc<crate::metaresolve::MetaResolver>>,
 ) -> Result<(), UiError> {
     if playlist_id <= 0 {
         return Err(UiError::invalid_input("playlist_id が不正です"));
@@ -268,7 +287,9 @@ pub async fn playlist_add(
     let id = validate_video_ref(&video)?;
     let mut v = video;
     v.video_id = id;
-    Ok(db.playlist_add(playlist_id, &v)?)
+    db.playlist_add(playlist_id, &v)?;
+    meta_resolver.wake_now();
+    Ok(())
 }
 
 /// `playlist_remove`（FR-7）。
@@ -297,6 +318,7 @@ pub async fn playlist_item_restore(
     playlist_id: i64,
     entry: PlaylistEntry,
     db: State<'_, Db>,
+    meta_resolver: State<'_, Arc<crate::metaresolve::MetaResolver>>,
 ) -> Result<PlaylistEntry, UiError> {
     if playlist_id <= 0 {
         return Err(UiError::invalid_input("playlist_id が不正です"));
@@ -312,7 +334,10 @@ pub async fn playlist_item_restore(
         channel_title: entry.channel_title.clone(),
         thumbnail_url: entry.thumbnail_url.clone(),
     };
-    Ok(db.playlist_item_restore_with_epoch(playlist_id, &v, entry.position, entry.import_epoch)?)
+    let restored =
+        db.playlist_item_restore_with_epoch(playlist_id, &v, entry.position, entry.import_epoch)?;
+    meta_resolver.wake_now();
+    Ok(restored)
 }
 
 /// `playlist_import` で使用するプレイリスト名を決める（FR-10、仕様決定 R・DZ）。
@@ -561,8 +586,14 @@ pub async fn playlist_sync(
     ytapi: State<'_, Arc<YtApi>>,
     resolver: State<'_, YtDlpResolver>,
     db: State<'_, Db>,
+    meta_resolver: State<'_, Arc<crate::metaresolve::MetaResolver>>,
 ) -> Result<PlaylistSyncOutcome, UiError> {
-    sync_playlist_with(playlist_id, ytapi.inner(), resolver.inner(), db.inner()).await
+    let outcome =
+        sync_playlist_with(playlist_id, ytapi.inner(), resolver.inner(), db.inner()).await?;
+    if outcome.added_count > 0 {
+        meta_resolver.wake_now();
+    }
+    Ok(outcome)
 }
 
 /// `playlist_import`（FR-10・FR-99、仕様決定 R・DZ・EE）。
@@ -582,6 +613,7 @@ pub async fn playlist_import(
     ytapi: State<'_, Arc<YtApi>>,
     resolver: State<'_, YtDlpResolver>,
     db: State<'_, Db>,
+    meta_resolver: State<'_, Arc<crate::metaresolve::MetaResolver>>,
     app: AppHandle,
 ) -> Result<Playlist, UiError> {
     let playlist = import_playlist_with(
@@ -592,6 +624,9 @@ pub async fn playlist_import(
         db.inner(),
     )
     .await?;
+    if playlist.item_count > 0 {
+        meta_resolver.wake_now();
+    }
     let _ = app.emit("library://playlists_changed", &playlist);
     Ok(playlist)
 }

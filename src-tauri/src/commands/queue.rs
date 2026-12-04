@@ -67,6 +67,7 @@ pub async fn queue_save_as_playlist(
     name: String,
     items: Vec<VideoRef>,
     db: State<'_, Db>,
+    meta_resolver: State<'_, Arc<crate::metaresolve::MetaResolver>>,
     app: AppHandle,
 ) -> Result<Playlist, UiError> {
     let name = validate_playlist_name(&name)?;
@@ -95,6 +96,9 @@ pub async fn queue_save_as_playlist(
     })
     .await
     .map_err(|e| UiError::internal(format!("ワーカーが中断しました: {e}")))??;
+    if playlist.item_count > 0 {
+        meta_resolver.wake_now();
+    }
     let _ = app.emit("library://playlists_changed", &playlist);
     Ok(playlist)
 }

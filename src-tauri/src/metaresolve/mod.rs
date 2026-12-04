@@ -301,7 +301,11 @@ impl ResolverCore {
 
     /// 次の巡回までの待機時間を算出する（Phase 2A / Issue #239）。
     /// 未解決行・アクティブ放送行がともに 0 件なら `None`（無期限待機）。
-    pub(crate) fn next_sleep_duration(&self, now_instant: Instant, now_ms: i64) -> Option<Duration> {
+    pub(crate) fn next_sleep_duration(
+        &self,
+        now_instant: Instant,
+        now_ms: i64,
+    ) -> Option<Duration> {
         let has_unresolved = match self.db.meta_resolve_targets(CANDIDATES) {
             Ok(targets) => {
                 let fails = lock(&self.fails);

@@ -375,14 +375,22 @@ impl Db {
 
             let interval_ms = if broadcast_state == "live" {
                 let long_live = broadcast_start_ms.is_some_and(|s| now_ms - s > MS_12_HOURS);
-                if long_live { MS_10_MIN } else { MS_3_MIN }
+                if long_live {
+                    MS_10_MIN
+                } else {
+                    MS_3_MIN
+                }
             } else if broadcast_start_ms
                 .is_some_and(|s| now_ms >= s - MS_15_MIN && now_ms <= s + MS_2_HOURS)
             {
                 MS_2_MIN
             } else {
                 let over_24h = now_ms > ref_ms + MS_24_HOURS;
-                if over_24h { MS_6_HOURS } else { MS_15_MIN }
+                if over_24h {
+                    MS_6_HOURS
+                } else {
+                    MS_15_MIN
+                }
             };
 
             let mut due_ms = checked_ms.saturating_add(interval_ms);
