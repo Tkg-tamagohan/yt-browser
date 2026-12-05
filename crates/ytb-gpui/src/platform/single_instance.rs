@@ -1,0 +1,464 @@
+//! Windows 単一インスタンス制御（`CreateMutexW` + Named Pipe + 現ユーザー SID 限定 ACL + 既存窓前面化）。
+
+use std::sync::Arc;
+
+#[cfg(windows)]
+use std::ffi::OsStr;
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
+
+/// 単一インスタンス Mutex 名と Named Pipe 名の既定プレフィックス。
+pub const DEFAULT_MUTEX_NAME: &str =
+    "Local\\io.github.tkg-tamagohan.yt-browser.gpui.single-instance";
+pub const DEFAULT_PIPE_NAME: &str =
+    r"\\.\pipe\io.github.tkg-tamagohan.yt-browser.gpui.single-instance";
+
+/// 単一インスタンス獲得結果。
+pub enum SingleInstanceOutcome {
+    /// 初回起動（Mutex 所有権あり）。ドロップまで所有権を維持する。
+    Primary(SingleInstanceGuard),
+    /// 既存インスタンスへ引数を転送済みのため、このプロセスは終了すべき。
+    SecondaryForwarded,
+}
+
+/// 単一インスタンス Mutex ハンドルを保持する RAII ガード。
+pub struct SingleInstanceGuard {
+    #[cfg(windows)]
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    pipe_name: String,
+}
+
+#[cfg(windows)]
+unsafe impl Send for SingleInstanceGuard {}
+#[cfg(windows)]
+unsafe impl Sync for SingleInstanceGuard {}
+
+impl SingleInstanceGuard {
+    pub fn pipe_name(&self) -> &str {
+        &self.pipe_name
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+/// 送信メッセージ（1 行 JSON）を直列化する。
+pub fn serialize_argv_payload(argv: &[String]) -> Result<String, String> {
+    let mut json = serde_json::to_string(argv).map_err(|e| format!("argv JSON 化に失敗: {e}"))?;
+    json.push('\n');
+    Ok(json)
+}
+
+/// 受信メッセージ（1 行 JSON）を argv 配列へ復元する。
+pub fn deserialize_argv_payload(line: &str) -> Result<Vec<String>, String> {
+    serde_json::from_str(line.trim()).map_err(|e| format!("argv JSON の解釈に失敗: {e}"))
+}
+
+/// 単一インスタンス獲得を試みる。既存インスタンスがいる場合は `argv` を Named Pipe へ転送する。
+#[cfg(windows)]
+pub fn acquire_or_forward(
+    mutex_name: &str,
+    pipe_name: &str,
+    argv: &[String],
+) -> Result<SingleInstanceOutcome, String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+
+    let wide = to_wide_null(mutex_name);
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, wide.as_ptr()) };
+    if handle.is_null() {
+        return Err(format!(
+            "CreateMutexW に失敗: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let already_exists = unsafe { GetLastError() == ERROR_ALREADY_EXISTS };
+    if already_exists {
+        unsafe {
+            CloseHandle(handle);
+            // 既存プロセスが自身のウィンドウを前面化できるようフォアグラウンド権を委譲する
+            windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+                windows_sys::Win32::UI::WindowsAndMessaging::ASFW_ANY,
+            );
+        }
+        if let Err(e) = send_argv_to_pipe(pipe_name, argv) {
+            tracing::warn!(error = %e, pipe = %pipe_name, "既存インスタンスへの引数転送に失敗");
+        }
+        return Ok(SingleInstanceOutcome::SecondaryForwarded);
+    }
+
+    Ok(SingleInstanceOutcome::Primary(SingleInstanceGuard {
+        handle,
+        pipe_name: pipe_name.to_string(),
+    }))
+}
+
+#[cfg(not(windows))]
+pub fn acquire_or_forward(
+    _mutex_name: &str,
+    pipe_name: &str,
+    _argv: &[String],
+) -> Result<SingleInstanceOutcome, String> {
+    Ok(SingleInstanceOutcome::Primary(SingleInstanceGuard {
+        pipe_name: pipe_name.to_string(),
+    }))
+}
+
+#[cfg(windows)]
+fn send_argv_to_pipe(pipe_name: &str, argv: &[String]) -> Result<(), String> {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    use std::time::Duration;
+
+    let payload = serialize_argv_payload(argv)?;
+    let mut last_err = String::new();
+    for attempt in 0..10 {
+        match OpenOptions::new().write(true).open(pipe_name) {
+            Ok(mut pipe) => {
+                pipe.write_all(payload.as_bytes())
+                    .map_err(|e| format!("Named Pipe 書き込みに失敗: {e}"))?;
+                let _ = pipe.flush();
+                return Ok(());
+            }
+            Err(e) => {
+                last_err = e.to_string();
+                if attempt < 9 {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+    }
+    Err(format!("Named Pipe 接続に失敗: {last_err}"))
+}
+
+/// 現ユーザー SID 限定 ACL（`reject_remote_clients(true)` 併用）で Named Pipe リスナを起動する。
+///
+/// 接続を受信するたびに既存窓を前面化し、受信した `argv` を `on_argv` へ渡す。
+#[cfg(windows)]
+pub async fn run_pipe_server(
+    pipe_name: String,
+    mut shutdown: ytb_core::util::ShutdownToken,
+    on_argv: Arc<dyn Fn(Vec<String>) + Send + Sync>,
+) {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let sddl = match current_user_sddl() {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!(error = %e, "現ユーザー SID の取得に失敗したため単一インスタンス Pipe を起動できません");
+            return;
+        }
+    };
+
+    let mut server = match create_restricted_pipe_server(&pipe_name, &sddl, true) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!(error = %e, pipe = %pipe_name, "単一インスタンス Named Pipe の作成に失敗");
+            return;
+        }
+    };
+
+    loop {
+        let accepted = tokio::select! {
+            _ = shutdown.cancelled() => break,
+            res = server.connect() => res,
+        };
+        if let Err(e) = accepted {
+            tracing::warn!(error = %e, "単一インスタンス Named Pipe の接続待機に失敗");
+            break;
+        }
+        let connected = server;
+        let next_server = create_restricted_pipe_server(&pipe_name, &sddl, false);
+        let handler = Arc::clone(&on_argv);
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(connected);
+            let mut line = String::new();
+            match reader.read_line(&mut line).await {
+                Ok(n) if n > 0 => {
+                    bring_current_process_window_to_front();
+                    match deserialize_argv_payload(&line) {
+                        Ok(argv) => handler(argv),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "単一インスタンス転送データの解釈に失敗")
+                        }
+                    }
+                }
+                Ok(_) => {
+                    bring_current_process_window_to_front();
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "単一インスタンス Pipe からの読み取りに失敗");
+                }
+            }
+        });
+        match next_server {
+            Ok(s) => server = s,
+            Err(e) => {
+                tracing::warn!(error = %e, "単一インスタンス次 Pipe インスタンスの作成に失敗");
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub async fn run_pipe_server(
+    _pipe_name: String,
+    shutdown: ytb_core::util::ShutdownToken,
+    _on_argv: Arc<dyn Fn(Vec<String>) + Send + Sync>,
+) {
+    shutdown.cancelled().await;
+}
+
+/// 現プロセストークンのユーザー SID のみにフルアクセスを許可する SDDL 文字列を構築する。
+#[cfg(windows)]
+fn current_user_sddl() -> Result<String, String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token: HANDLE = std::ptr::null_mut();
+    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+    if ok == 0 {
+        return Err(format!(
+            "OpenProcessToken 失敗: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    let mut needed: u32 = 0;
+    unsafe {
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+    }
+    if needed == 0 {
+        unsafe { CloseHandle(token) };
+        return Err("TokenUser バッファサイズ取得失敗".to_string());
+    }
+
+    let mut buf = vec![0u8; needed as usize];
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr() as *mut _,
+            needed,
+            &mut needed,
+        )
+    };
+    unsafe { CloseHandle(token) };
+    if ok == 0 {
+        return Err(format!(
+            "GetTokenInformation 失敗: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    let token_user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+    let mut sid_wstr: *mut u16 = std::ptr::null_mut();
+    let ok = unsafe { ConvertSidToStringSidW(token_user.User.Sid, &mut sid_wstr) };
+    if ok == 0 || sid_wstr.is_null() {
+        return Err(format!(
+            "ConvertSidToStringSidW 失敗: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    let sid = unsafe {
+        let mut len = 0usize;
+        while *sid_wstr.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(sid_wstr, len);
+        let s = String::from_utf16_lossy(slice);
+        LocalFree(sid_wstr as _);
+        s
+    };
+
+    // D:(A;;GA;;;{SID}) : 現ユーザー SID のみに Generic All を許可し他ユーザーを拒否する
+    Ok(format!("D:(A;;GA;;;{sid})"))
+}
+
+#[cfg(windows)]
+fn create_restricted_pipe_server(
+    pipe_name: &str,
+    sddl: &str,
+    first_instance: bool,
+) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    use tokio::net::windows::named_pipe::ServerOptions;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+
+    let wide_sddl = to_wide_null(sddl);
+    let mut sd: *mut std::ffi::c_void = std::ptr::null_mut();
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide_sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || sd.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let mut sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd,
+        bInheritHandle: 0,
+    };
+
+    let mut opts = ServerOptions::new();
+    opts.reject_remote_clients(true);
+    if first_instance {
+        opts.first_pipe_instance(true);
+    }
+
+    let result =
+        unsafe { opts.create_with_security_attributes_raw(pipe_name, &mut sa as *mut _ as *mut _) };
+    unsafe {
+        LocalFree(sd);
+    }
+    result
+}
+
+/// 現プロセスに属する可視トップレベルウィンドウを復元・前面化する。
+#[cfg(windows)]
+pub fn bring_current_process_window_to_front() {
+    use windows_sys::core::BOOL;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow,
+        ShowWindow, SW_RESTORE, SW_SHOW,
+    };
+
+    struct Target {
+        pid: u32,
+        hwnd: HWND,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let target = &mut *(lparam as *mut Target);
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == target.pid && IsWindowVisible(hwnd) != 0 {
+            target.hwnd = hwnd;
+            return 0;
+        }
+        1
+    }
+
+    let mut target = Target {
+        pid: std::process::id(),
+        hwnd: std::ptr::null_mut(),
+    };
+    unsafe {
+        EnumWindows(Some(enum_proc), &mut target as *mut Target as LPARAM);
+        if !target.hwnd.is_null() {
+            if IsIconic(target.hwnd) != 0 {
+                ShowWindow(target.hwnd, SW_RESTORE);
+            } else {
+                ShowWindow(target.hwnd, SW_SHOW);
+            }
+            SetForegroundWindow(target.hwnd);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn bring_current_process_window_to_front() {}
+
+#[cfg(windows)]
+fn to_wide_null(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn argv_payload_round_trip() {
+        let args = vec![
+            "yt-browser-gpui.exe".to_string(),
+            "yt-browser://open?url=https%3A%2F%2Fyoutu.be%2FjNQXAC9IVRw".to_string(),
+        ];
+        let wire = serialize_argv_payload(&args).unwrap();
+        assert!(wire.ends_with('\n'));
+        let decoded = deserialize_argv_payload(&wire).unwrap();
+        assert_eq!(decoded, args);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn current_user_sddl_builds_valid_sid_acl() {
+        let sddl = current_user_sddl().unwrap();
+        assert!(
+            sddl.starts_with("D:(A;;GA;;;S-1-"),
+            "unexpected SDDL: {sddl}"
+        );
+        assert!(sddl.ends_with(')'));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn restricted_pipe_forwards_argv_end_to_end() {
+        let pipe_name = format!(
+            r"\\.\pipe\ytb-gpui-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let shutdown = ytb_core::util::ShutdownToken::new();
+        let (tx, rx) = tokio::sync::oneshot::channel::<Vec<String>>();
+        let tx = Arc::new(std::sync::Mutex::new(Some(tx)));
+
+        let server_pipe = pipe_name.clone();
+        let server_shutdown = shutdown.clone();
+        let server_handle = tokio::spawn(run_pipe_server(
+            server_pipe,
+            server_shutdown,
+            Arc::new(move |argv| {
+                if let Ok(mut guard) = tx.lock() {
+                    if let Some(sender) = guard.take() {
+                        let _ = sender.send(argv);
+                    }
+                }
+            }),
+        ));
+
+        let args = vec![
+            "yt-browser-gpui.exe".to_string(),
+            "yt-browser://open?url=https%3A%2F%2Fyoutu.be%2Ftest1234567".to_string(),
+        ];
+        let client_pipe = pipe_name.clone();
+        let client_args = args.clone();
+        tokio::task::spawn_blocking(move || send_argv_to_pipe(&client_pipe, &client_args))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let received = tokio::time::timeout(std::time::Duration::from_secs(3), rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, args);
+
+        shutdown.cancel();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server_handle).await;
+    }
+}

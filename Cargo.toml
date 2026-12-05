@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/ytb-core", "src-tauri"]
+members = ["crates/ytb-core", "crates/ytb-gpui", "src-tauri"]
 
 # 最適化ガイドライン: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]
