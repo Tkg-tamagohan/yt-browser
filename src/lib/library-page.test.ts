@@ -5,7 +5,7 @@
 // PS-04: syncPlaylist は大量追加（>100 件）でページングを維持し、空一覧からの同期でも全件または先頭ページを反映する
 // PS-05: 100 件ちょうどのプレイリストで末尾削除後に syncPlaylist した場合も既読範囲を再取得して同期行を表示し、再取得中・取得中の Undo も整合する
 // PS-06: loadMoreItems と syncPlaylist の競合抑止、syncPlaylist と Undo の完了順逆転時の件数維持、selectPlaylist 後の Undo 件数維持、createPlaylist 時のページング状態初期化を検証する
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { invokeMock, notifyMock, loadLibraryMock } = vi.hoisted(() => ({
   invokeMock: vi.fn(),
@@ -47,7 +47,7 @@ import type {
   PlaylistEntry,
   PlaylistSyncOutcome,
 } from "./players.svelte";
-import { setLocale, t } from "./i18n";
+import { loadLocale, setLocale, t } from "./i18n";
 
 function makePlaylist(overrides: Partial<Playlist> = {}): Playlist {
   return {
@@ -118,11 +118,15 @@ describe("library-page playlist sync", () => {
     return action!.run!;
   }
 
-  beforeEach(() => {
+  beforeAll(async () => {
+    await loadLocale("ja");
+  });
+
+  beforeEach(async () => {
     invokeMock.mockReset();
     notifyMock.mockReset();
     loadLibraryMock.mockReset();
-    setLocale("ja");
+    await setLocale("ja");
     loadLibraryMock.mockResolvedValue({
       favIds: new Set<string>(),
       playlists: [],

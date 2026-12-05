@@ -11,7 +11,7 @@ import { goto } from "$app/navigation";
 import { page } from "$app/state";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { setLocale } from "./i18n";
+import { currentLocale, setLocale } from "./i18n";
 import {
   playerNavigateOnPlay,
   resolveTheme,
@@ -43,7 +43,7 @@ function applyAttrs(): void {
   const root = document.documentElement;
   root.dataset.theme = resolveTheme(theme, media?.matches ?? false);
   root.dataset.density = density;
-  root.lang = language;
+  root.lang = currentLocale();
 }
 
 async function fetchUiPrefs(): Promise<
@@ -71,7 +71,7 @@ export async function refreshUiPrefs(): Promise<void> {
     theme = uiTheme(themeRaw);
     density = uiDensity(densityRaw);
     language = uiLanguage(languageRaw);
-    setLocale(language);
+    await setLocale(language);
     navigateOnPlayPref = playerNavigateOnPlay(navOnPlayRaw);
     applyAttrs();
   } catch {
@@ -108,8 +108,11 @@ export function initUiPrefs(): () => void {
       } else if (key === "ui.language") {
         seen.add(key);
         language = uiLanguage(value);
-        setLocale(language);
-        applyAttrs();
+        void setLocale(language).then((applied) => {
+          if (applied && !disposed) {
+            applyAttrs();
+          }
+        });
       } else if (key === "player.navigate_on_play") {
         seen.add(key);
         navigateOnPlayPref = playerNavigateOnPlay(value);
@@ -124,14 +127,18 @@ export function initUiPrefs(): () => void {
       // 購読中に届いたイベントの値を正とし、初期読み取りの遅延解決で戻さない
       if (!seen.has("ui.theme")) theme = uiTheme(themeRaw);
       if (!seen.has("ui.density")) density = uiDensity(densityRaw);
-      if (!seen.has("ui.language")) {
-        language = uiLanguage(languageRaw);
-        setLocale(language);
-      }
       if (!seen.has("player.navigate_on_play")) {
         navigateOnPlayPref = playerNavigateOnPlay(navOnPlayRaw);
       }
       applyAttrs();
+      if (!seen.has("ui.language")) {
+        language = uiLanguage(languageRaw);
+        void setLocale(language).then((applied) => {
+          if (applied && !disposed) {
+            applyAttrs();
+          }
+        });
+      }
     } catch {
       // 読み取り失敗は既定（dark / comfortable / ja）のままにする
     }

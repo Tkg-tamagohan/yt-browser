@@ -419,6 +419,34 @@ export const formatOverrides = new Set<number>();
 /// ページのローカル状態を直接参照できず、+page はマウント中だけここに登録する。
 export const playbackHooks = new Set<() => void>();
 
+export type VideoSwitchHook = (
+  instanceId: number,
+  prevVideoId: string,
+  nextVideoId: string,
+) => void;
+
+const videoSwitchHooks = new Set<VideoSwitchHook>();
+
+/// 同一インスタンス上で再生動画が切り替わったときのフックを登録する
+/// （連続再生遷移や player_switch でチャットタイマー・バッファを破棄する用途）。
+export function registerVideoSwitchHook(hook: VideoSwitchHook): () => void {
+  videoSwitchHooks.add(hook);
+  return () => {
+    videoSwitchHooks.delete(hook);
+  };
+}
+
+function notifyVideoSwitch(
+  instanceId: number,
+  prevVideoId: string,
+  nextVideoId: string,
+): void {
+  if (prevVideoId === nextVideoId) return;
+  for (const hook of videoSwitchHooks) {
+    hook(instanceId, prevVideoId, nextVideoId);
+  }
+}
+
 let initPromise: Promise<void> | null = null;
 
 /// `player://state` / `player://ended` を購読して共有マップを更新する。
@@ -436,9 +464,17 @@ export function initPlayerEvents(): Promise<void> {
         unlistens.push(
           await listen<PlayerState>("player://state", (ev) => {
             inFlight.add(ev.payload.instanceId);
+            const prev = playerStates.list.get(ev.payload.instanceId);
             const next = new Map(playerStates.list);
             next.set(ev.payload.instanceId, ev.payload);
             playerStates.list = next;
+            if (prev && prev.videoId !== ev.payload.videoId) {
+              notifyVideoSwitch(
+                ev.payload.instanceId,
+                prev.videoId,
+                ev.payload.videoId,
+              );
+            }
           }),
         );
         // SponsorBlock 区間の表示用データ（FR-36、仕様決定 BI）。
@@ -476,12 +512,19 @@ export function initPlayerEvents(): Promise<void> {
             if (ev.payload.continued) {
               const cur = playerStates.list.get(ev.payload.instanceId);
               if (cur && ev.payload.continuedVideoId) {
+                const prevVideoId = cur.videoId;
+                const nextVideoId = ev.payload.continuedVideoId;
                 const next = new Map(playerStates.list);
                 next.set(ev.payload.instanceId, {
                   ...cur,
-                  videoId: ev.payload.continuedVideoId,
+                  videoId: nextVideoId,
                 });
                 playerStates.list = next;
+                notifyVideoSwitch(
+                  ev.payload.instanceId,
+                  prevVideoId,
+                  nextVideoId,
+                );
               }
               return;
             }

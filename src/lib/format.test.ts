@@ -1,8 +1,13 @@
 // format.ts の表示用フォーマッタテスト（FR-96、仕様決定 EB）。
 // FMT-01: fmtBroadcastDateTime の ja/en・当年/異年・不正値フォールバック
-import { describe, expect, test } from "vitest";
+import { beforeAll, describe, expect, test } from "vitest";
 import { fmtBroadcastDateTime } from "./format";
-import { setLocale } from "./i18n";
+import { loadLocale, setLocale } from "./i18n";
+
+beforeAll(async () => {
+  await loadLocale("ja");
+  await loadLocale("en");
+});
 
 describe("FMT-01: fmtBroadcastDateTime", () => {
   test("null / undefined / 0 以下 / 非有限値は空文字を返す", () => {

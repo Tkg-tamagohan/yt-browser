@@ -5,8 +5,13 @@
 // SD-04: pip.geometry 空欄リセット、wheelDelta undefined、カスタム画質空欄の境界条件
 // SD-05: cloneSettingsFormState による独立複製と部分スナップショット更新による差分解消
 // SD-06: youtube.api_key のマスク表示（変更前後の平文非露出・前後空白トリム正規化）
-import { describe, expect, test } from "vitest";
-import { resolveMessage } from "./i18n";
+import { beforeAll, describe, expect, test } from "vitest";
+import { loadLocale, resolveMessage } from "./i18n";
+
+beforeAll(async () => {
+  await loadLocale("ja");
+  await loadLocale("en");
+});
 import type { MonitorInfo } from "./monitors";
 import { PIP_GEOMETRY_DEFAULT } from "./pip";
 import { CUSTOM } from "./settings-consts";
