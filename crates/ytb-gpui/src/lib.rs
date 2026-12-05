@@ -314,7 +314,7 @@ pub fn run() {
         Arc::clone(&players),
         Arc::clone(&popup_window),
         Arc::clone(&innertube),
-        ng,
+        Arc::clone(&ng),
     ));
 
     let shutdown = util::ShutdownToken::new();
@@ -449,6 +449,7 @@ pub fn run() {
         ytdlp_resolver,
         ytapi,
         innertube,
+        ng,
         feed_poller,
         meta_resolver,
         live_wait,

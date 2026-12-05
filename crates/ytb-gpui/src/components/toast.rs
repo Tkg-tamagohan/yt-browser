@@ -25,6 +25,8 @@ pub enum ToastAction {
     OpenDeps,
     OpenLogs,
     OpenFolder(PathBuf),
+    RestoreFavorite(ytb_core::model::FavoriteEntry),
+    PlayVideo(String),
 }
 
 /// 表示中の 1 件のトースト。

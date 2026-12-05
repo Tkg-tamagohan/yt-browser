@@ -2,11 +2,15 @@
 
 pub mod button;
 pub mod modal;
+pub mod related_panel;
 pub mod seek_bar;
 pub mod select;
 pub mod text_input;
 pub mod toast;
 pub mod toggle;
+pub mod video_actions;
+pub mod video_context_menu;
+pub mod video_row;
 pub mod virtual_list;
 
 use gpui::App;

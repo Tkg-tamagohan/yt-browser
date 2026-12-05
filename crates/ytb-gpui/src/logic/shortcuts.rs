@@ -1,0 +1,268 @@
+//! アプリ側キーボードショートカット（FR-79）の純粋ロジック。
+//!
+//! `src/lib/shortcuts-logic.ts` と同一のキーマップ・設定解釈・ガード判定・選択行遷移を提供する。
+
+/// DB 設定キー（Svelte 版 `shortcuts.svelte.ts` と完全互換）。
+pub const SETTING_UI_SHORTCUTS: &str = "ui.shortcuts";
+
+/// ショートカットが引き起こす操作の識別子。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShortcutAction {
+    ListNext,
+    ListPrev,
+    ListPlay,
+    ListQueueAdd,
+    QueueToggle,
+}
+
+/// ショートカット実行可否を判定する画面状態ガード。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShortcutGuard {
+    /// モーダル（確認・更新等）表示中。
+    pub modal_open: bool,
+    /// `SetupWizard` 表示中。
+    pub setup_open: bool,
+    /// `VideoContextMenu` 表示中。
+    pub context_menu_open: bool,
+    /// テキスト入力要素へフォーカス中。
+    pub text_input_focused: bool,
+    /// ボタン・リンク等の既定起動対象へフォーカス中（`Enter` のみ要素側を優先）。
+    pub activate_target_focused: bool,
+}
+
+/// 有効化設定 `ui.shortcuts` を解釈する（既定 `off`、`"on"` / `"true"` / `"1"` / `"yes"` のみ有効）。
+/// 前後空白と大小文字を許容する。
+pub fn shortcuts_enabled(raw: Option<&str>) -> bool {
+    raw.map(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "on" | "true" | "1" | "yes"
+        )
+    })
+    .unwrap_or(false)
+}
+
+/// キー入力を既定キーマップへ解決する。
+///
+/// - `Ctrl` / `Alt` / `Meta` 付きは OS・ブラウザ側ショートカット優先のため対象外（`None`）。
+/// - 1 文字キー（`j` / `k` / `a` / `q`）は大小文字を区別し、`Shift` 押下や大文字は対象外。
+/// - 方向キー・`Enter` は GPUI 名（`"down"` / `"up"` / `"enter"`）と DOM 名
+///   （`"ArrowDown"` / `"ArrowUp"` / `"Enter"`）の双方を受理する。
+pub fn resolve_shortcut(
+    key: &str,
+    ctrl: bool,
+    alt: bool,
+    meta: bool,
+    shift: bool,
+) -> Option<ShortcutAction> {
+    if ctrl || alt || meta {
+        return None;
+    }
+    match key {
+        "j" if !shift => Some(ShortcutAction::ListNext),
+        "ArrowDown" | "down" => Some(ShortcutAction::ListNext),
+        "k" if !shift => Some(ShortcutAction::ListPrev),
+        "ArrowUp" | "up" => Some(ShortcutAction::ListPrev),
+        "Enter" | "enter" => Some(ShortcutAction::ListPlay),
+        "a" if !shift => Some(ShortcutAction::ListQueueAdd),
+        "q" if !shift => Some(ShortcutAction::QueueToggle),
+        _ => None,
+    }
+}
+
+/// 現在の画面状態ガードと有効化設定のもとで、ショートカットを実行してよいか判定する。
+pub fn can_dispatch_shortcut(enabled: bool, action: ShortcutAction, guard: ShortcutGuard) -> bool {
+    if !enabled
+        || guard.modal_open
+        || guard.setup_open
+        || guard.context_menu_open
+        || guard.text_input_focused
+    {
+        return false;
+    }
+    if action == ShortcutAction::ListPlay && guard.activate_target_focused {
+        return false;
+    }
+    true
+}
+
+/// 一覧選択カーソルの移動先インデックスを返す。
+///
+/// - `len == 0` なら常に `-1`（未選択）。
+/// - 未選択（`cur < 0`）から下移動（`delta >= 0`）は先頭 `0`、上移動（`delta < 0`）は末尾 `len - 1`。
+/// - 選択中は `0..len-1` にクランプし、端で折り返さない。
+pub fn move_index(cur: isize, delta: isize, len: usize) -> isize {
+    if len == 0 {
+        return -1;
+    }
+    let last = (len - 1) as isize;
+    if cur < 0 {
+        return if delta >= 0 { 0 } else { last };
+    }
+    cur.saturating_add(delta).clamp(0, last)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// SC-01: 既定キーマップ（`j`/`ArrowDown`/`down`, `k`/`ArrowUp`/`up`, `Enter`/`enter`, `a`, `q`）。
+    #[test]
+    fn sc_01_default_keymap() {
+        assert_eq!(
+            resolve_shortcut("j", false, false, false, false),
+            Some(ShortcutAction::ListNext)
+        );
+        assert_eq!(
+            resolve_shortcut("ArrowDown", false, false, false, false),
+            Some(ShortcutAction::ListNext)
+        );
+        assert_eq!(
+            resolve_shortcut("down", false, false, false, false),
+            Some(ShortcutAction::ListNext)
+        );
+        assert_eq!(
+            resolve_shortcut("k", false, false, false, false),
+            Some(ShortcutAction::ListPrev)
+        );
+        assert_eq!(
+            resolve_shortcut("ArrowUp", false, false, false, false),
+            Some(ShortcutAction::ListPrev)
+        );
+        assert_eq!(
+            resolve_shortcut("up", false, false, false, false),
+            Some(ShortcutAction::ListPrev)
+        );
+        assert_eq!(
+            resolve_shortcut("Enter", false, false, false, false),
+            Some(ShortcutAction::ListPlay)
+        );
+        assert_eq!(
+            resolve_shortcut("enter", false, false, false, false),
+            Some(ShortcutAction::ListPlay)
+        );
+        assert_eq!(
+            resolve_shortcut("a", false, false, false, false),
+            Some(ShortcutAction::ListQueueAdd)
+        );
+        assert_eq!(
+            resolve_shortcut("q", false, false, false, false),
+            Some(ShortcutAction::QueueToggle)
+        );
+    }
+
+    /// SC-02: `ui.shortcuts` の解釈（`"on"` 系のみ有効、未設定・その他は既定 `off`）。
+    #[test]
+    fn sc_02_shortcuts_enabled_parsing() {
+        for v in ["on", "ON", " on ", "true", "TRUE", "1", "yes", " Yes "] {
+            assert!(shortcuts_enabled(Some(v)), "expected enabled for {v:?}");
+        }
+        assert!(!shortcuts_enabled(None));
+        for v in ["", "off", "0", "no", "false", "enabled"] {
+            assert!(!shortcuts_enabled(Some(v)), "expected disabled for {v:?}");
+        }
+    }
+
+    /// SC-03: 未割当キー・大文字・`Shift` 付き 1 文字キー・`Ctrl`/`Alt`/`Meta` 付きは除外。
+    #[test]
+    fn sc_03_unmapped_and_modifiers_excluded() {
+        assert_eq!(resolve_shortcut("x", false, false, false, false), None);
+        assert_eq!(resolve_shortcut("Escape", false, false, false, false), None);
+        // 1 文字キーは大小区別（大文字および Shift 押下を除外）
+        assert_eq!(resolve_shortcut("J", false, false, false, false), None);
+        assert_eq!(resolve_shortcut("K", false, false, false, false), None);
+        assert_eq!(resolve_shortcut("A", false, false, false, false), None);
+        assert_eq!(resolve_shortcut("Q", false, false, false, false), None);
+        assert_eq!(resolve_shortcut("j", false, false, false, true), None);
+        assert_eq!(resolve_shortcut("k", false, false, false, true), None);
+        assert_eq!(resolve_shortcut("a", false, false, false, true), None);
+        assert_eq!(resolve_shortcut("q", false, false, false, true), None);
+        // Ctrl / Alt / Meta 付きは全キー対象外
+        assert_eq!(resolve_shortcut("j", true, false, false, false), None);
+        assert_eq!(resolve_shortcut("j", false, true, false, false), None);
+        assert_eq!(resolve_shortcut("q", false, false, true, false), None);
+        assert_eq!(resolve_shortcut("Enter", true, false, false, false), None);
+        assert_eq!(resolve_shortcut("down", false, true, false, false), None);
+    }
+
+    /// SC-04: `move_index` の未選択出入り・端クランプ・空一覧。
+    #[test]
+    fn sc_04_move_index_transitions() {
+        // 未選択 (-1) から下は 0、上は len - 1
+        assert_eq!(move_index(-1, 1, 5), 0);
+        assert_eq!(move_index(-1, -1, 5), 4);
+
+        // 選択中は前後移動し、端でクランプ（折り返さない）
+        assert_eq!(move_index(2, 1, 5), 3);
+        assert_eq!(move_index(2, -1, 5), 1);
+        assert_eq!(move_index(4, 1, 5), 4);
+        assert_eq!(move_index(0, -1, 5), 0);
+
+        // 空一覧は常に -1
+        assert_eq!(move_index(-1, 1, 0), -1);
+        assert_eq!(move_index(3, 1, 0), -1);
+        assert_eq!(move_index(0, -1, 0), -1);
+    }
+
+    /// SC-05: モーダル・SetupWizard・コンテキストメニュー・入力フォーカス・Enter 既定起動ガード。
+    #[test]
+    fn sc_05_dispatch_guards() {
+        let clean = ShortcutGuard::default();
+        assert!(!can_dispatch_shortcut(
+            false,
+            ShortcutAction::ListNext,
+            clean
+        ));
+        assert!(can_dispatch_shortcut(true, ShortcutAction::ListNext, clean));
+        assert!(can_dispatch_shortcut(true, ShortcutAction::ListPlay, clean));
+
+        assert!(!can_dispatch_shortcut(
+            true,
+            ShortcutAction::QueueToggle,
+            ShortcutGuard {
+                modal_open: true,
+                ..clean
+            }
+        ));
+        assert!(!can_dispatch_shortcut(
+            true,
+            ShortcutAction::ListNext,
+            ShortcutGuard {
+                setup_open: true,
+                ..clean
+            }
+        ));
+        assert!(!can_dispatch_shortcut(
+            true,
+            ShortcutAction::ListNext,
+            ShortcutGuard {
+                context_menu_open: true,
+                ..clean
+            }
+        ));
+        assert!(!can_dispatch_shortcut(
+            true,
+            ShortcutAction::ListQueueAdd,
+            ShortcutGuard {
+                text_input_focused: true,
+                ..clean
+            }
+        ));
+
+        // ボタン・リンク上の Enter は要素既定起動を優先するが、他の操作は妨げない
+        let on_button = ShortcutGuard {
+            activate_target_focused: true,
+            ..clean
+        };
+        assert!(!can_dispatch_shortcut(
+            true,
+            ShortcutAction::ListPlay,
+            on_button
+        ));
+        assert!(can_dispatch_shortcut(
+            true,
+            ShortcutAction::ListNext,
+            on_button
+        ));
+    }
+}

@@ -4,6 +4,7 @@
 
 pub mod ab;
 pub mod bookmark;
+pub mod context_menu;
 pub mod deeplink;
 pub mod desc;
 pub mod format;
@@ -12,3 +13,5 @@ pub mod pip_tile;
 pub mod playback_error;
 pub mod queue;
 pub mod seek;
+pub mod shortcuts;
+pub mod video_actions;

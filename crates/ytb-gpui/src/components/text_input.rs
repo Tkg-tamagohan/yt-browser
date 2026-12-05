@@ -264,6 +264,7 @@ impl TextInput {
         if self.disabled {
             return;
         }
+        cx.stop_propagation();
         self.is_selecting = true;
         window.focus(&self.focus_handle);
         if event.modifiers.shift {

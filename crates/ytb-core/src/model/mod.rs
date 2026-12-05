@@ -539,7 +539,7 @@ pub const FILTER_KINDS: &[&str] = &["literal", "regex", "highlight"];
 /// `favorite_add` / `playlist_add` の動画参照。
 /// 検索・関連・フィード行のメタ情報をそのまま受け取り、`videos` 台帳へ登録する。
 /// `video_meta_lookup`（FR-29）の戻り値としても使うため直列化も可能にする。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VideoRef {
     pub video_id: String,
@@ -551,7 +551,7 @@ pub struct VideoRef {
 
 /// `favorites` 一覧の 1 行。動画メタは `videos` 台帳から JOIN で取る。
 /// `favorite_restore` の入力にも使うため Deserialize も持つ（FR-54、仕様決定 CE）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FavoriteEntry {
     pub video_id: String,
@@ -604,7 +604,7 @@ pub struct LibrarySearchItem {
 }
 
 /// `playlists` 一覧の 1 行（`item_count` は LEFT JOIN の集計）。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Playlist {
     pub id: i64,
