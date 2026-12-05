@@ -29,7 +29,7 @@ pub struct DbStatus {
 /// `settings://changed` イベントのペイロード（設計書 §3.2）。
 /// `settings_set` がコミットしたキーと保存後の値をそのまま載せるため、
 /// 購読側は再読み取りせずこの値で同期できる。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingChanged {
     pub key: String,
@@ -37,7 +37,7 @@ pub struct SettingChanged {
 }
 
 /// 再生状態の区分。`player://state` の `state` フィールドに載せる。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PlayStatus {
     /// ファイル未ロードまたは開始直後。
@@ -50,7 +50,7 @@ pub enum PlayStatus {
 }
 
 /// mpv インスタンスの現在状態。`player://state` イベントのペイロード（設計書 §3.2）。
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlayerState {
     pub instance_id: u32,
@@ -83,7 +83,7 @@ pub struct PlayerState {
 
 /// 字幕トラック 1 件分（FR-40、仕様決定 BP）。
 /// mpv `track-list` の `type=sub` エントリから id・title・lang を抜き出したもの。
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubTrack {
     /// mpv トラック ID（`sid` へ渡す値）。
@@ -96,7 +96,7 @@ pub struct SubTrack {
 
 /// `player://ended` イベントのペイロード（設計書 §3.2）。
 /// reason は mpv の end-file reason（eof / stop / error）か内部理由（process_exit）。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlayerEnded {
     pub instance_id: u32,

@@ -1,0 +1,66 @@
+//! UI 非依存の共通ワークフロー（`src-tauri` と `ytb-gpui` が共用するオーケストレーション層）。
+//!
+//! 3 層一方向依存（上位層 → ドメイン層 → 下位共有層）に従い、
+//! `workflow` は既存ドメインモジュール（`mpv`・`yt`・`ytapi`・`innertube`・`feed`・`filter`）
+//! と下位共有層（`db`・`model`・`util`・`ports`）を一方向に組み合わせる。
+//! 兄弟サブモジュール間の相互参照は持たない。
+
+pub mod channel;
+pub mod discovery;
+pub mod player;
+pub mod playlist;
+
+use thiserror::Error;
+
+use crate::db::Db;
+use crate::model::normalize_video_id;
+
+/// 共通ワークフローが返す構造化エラー。
+#[derive(Debug, Error)]
+pub enum WorkflowError {
+    #[error("{0}")]
+    InvalidInput(String),
+    #[error(transparent)]
+    Db(#[from] crate::db::DbError),
+    #[error(transparent)]
+    Mpv(#[from] crate::mpv::MpvError),
+    #[error(transparent)]
+    Yt(#[from] crate::yt::YtError),
+    #[error(transparent)]
+    Feed(#[from] crate::feed::FeedError),
+    #[error(transparent)]
+    InnerTube(#[from] crate::innertube::InnerTubeError),
+    #[error("{0}")]
+    Internal(String),
+}
+
+impl WorkflowError {
+    pub fn invalid_input(message: impl Into<String>) -> Self {
+        Self::InvalidInput(message.into())
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::Internal(message.into())
+    }
+}
+
+/// 同期 DB 呼び出しを `tokio::task::spawn_blocking` 上で実行する共通ヘルパ。
+pub(crate) async fn run_db<T, F>(db: &Db, f: F) -> Result<T, WorkflowError>
+where
+    T: Send + 'static,
+    F: FnOnce(&Db) -> Result<T, WorkflowError> + Send + 'static,
+{
+    let db = db.clone();
+    tokio::task::spawn_blocking(move || f(&db))
+        .await
+        .map_err(|e| WorkflowError::internal(format!("ワーカーが中断しました: {e}")))?
+}
+
+/// 入力（URL 各形式または動画 ID）を 11 文字の動画 ID へ正規化する。
+pub fn parse_video_id(input: &str) -> Result<String, WorkflowError> {
+    normalize_video_id(input).ok_or_else(|| {
+        WorkflowError::invalid_input(
+            "YouTube の動画 URL または 11 文字の動画 ID を入力してください",
+        )
+    })
+}

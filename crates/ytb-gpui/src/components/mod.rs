@@ -2,6 +2,7 @@
 
 pub mod button;
 pub mod modal;
+pub mod seek_bar;
 pub mod select;
 pub mod text_input;
 pub mod toast;

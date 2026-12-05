@@ -220,8 +220,8 @@ pub fn run() {
                         // 60 秒タイマーをイベント駆動で再評価する（Phase 3C / Issue #243）
                         if player_closed && !has_other_player {
                             if let Some(ctrl) = app_handle
-                                .try_state::<util::webview_suspend::WebviewSuspendController>()
-                            {
+                                .try_state::<util::webview_suspend::WebviewSuspendController>(
+                            ) {
                                 ctrl.recheck_main_window(&app_handle);
                             }
                         }
@@ -237,7 +237,7 @@ pub fn run() {
                 let hook_ytapi = ytapi.clone();
                 let hook_innertube = innertube.clone();
                 let hook_resolver = ytdlp_resolver.clone();
-                let in_flight = InFlightSet::new();
+                let in_flight = ytb_core::util::InFlightSet::new();
                 std::sync::Arc::new(move |video_id| {
                     let Some(guard) = in_flight.try_acquire(video_id) else {
                         return;
@@ -249,38 +249,10 @@ pub fn run() {
                     let resolver = hook_resolver.clone();
                     tauri::async_runtime::spawn(async move {
                         let _guard = guard;
-                        if db.is_history_suppressed(&vid) {
-                            return;
-                        }
-                        let has_channel = match db.history_get(&vid) {
-                            Ok(Some(h)) => h
-                                .channel_id
-                                .as_deref()
-                                .map(str::trim)
-                                .is_some_and(|s| !s.is_empty()),
-                            Ok(None) => false,
-                            Err(e) => {
-                                tracing::warn!(video_id = %vid, error = %e, "履歴チャンネル確認に失敗");
-                                return;
-                            }
-                        };
-                        if has_channel {
-                            return;
-                        }
-                        let resolved = commands::feed::resolve_video_channel(
+                        ytb_core::workflow::channel::backfill_history_channel_if_missing(
                             &vid, &db, &ytapi, &innertube, &resolver,
                         )
                         .await;
-                        if resolved.channel_id.is_some() || resolved.channel_title.is_some() {
-                            if let Err(e) = db.history_set_channel(
-                                &vid,
-                                resolved.channel_id.as_deref(),
-                                resolved.channel_title.as_deref(),
-                                resolved.title.as_deref(),
-                            ) {
-                                tracing::warn!(video_id = %vid, error = %e, "履歴チャンネルの書き戻しに失敗");
-                            }
-                        }
                     });
                 })
             };
@@ -395,8 +367,8 @@ pub fn run() {
                 http_clients,
             );
             app.manage(poller.clone());
-            let perf_m2_refresh = isolated_perf
-                && std::env::var_os("YB_PERF_M2_REFRESH").is_some_and(|v| v == "1");
+            let perf_m2_refresh =
+                isolated_perf && std::env::var_os("YB_PERF_M2_REFRESH").is_some_and(|v| v == "1");
             if perf_m2_refresh {
                 let m2_poller = poller.clone();
                 let m2_innertube = innertube.clone();
@@ -489,7 +461,11 @@ pub fn run() {
                     tauri::async_runtime::spawn(async move {
                         if let Err(e) = m4_players.play(&vid, 0.0, None, false).await {
                             tracing::warn!(video_id = %vid, error = %e, "M4 ベンチ再生開始に失敗");
-                            util::perf::log_startup_phase("m4_error", util::perf::elapsed_ms(), None);
+                            util::perf::log_startup_phase(
+                                "m4_error",
+                                util::perf::elapsed_ms(),
+                                None,
+                            );
                         }
                     });
                 }
@@ -648,45 +624,10 @@ fn sync_wheel_lua(path: &std::path::Path) -> Option<std::path::PathBuf> {
     }
 }
 
-/// 同一 `video_id` の並列重複解決を抑止する RAII ガード付き集合（仕様決定 DY）。
-#[derive(Clone)]
-struct InFlightSet {
-    inner: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
-}
-
-struct InFlightGuard {
-    inner: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
-    video_id: String,
-}
-
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        util::lock(&self.inner).remove(&self.video_id);
-    }
-}
-
-impl InFlightSet {
-    fn new() -> Self {
-        Self {
-            inner: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
-        }
-    }
-
-    fn try_acquire(&self, video_id: &str) -> Option<InFlightGuard> {
-        let vid = video_id.to_string();
-        if !util::lock(&self.inner).insert(vid.clone()) {
-            return None;
-        }
-        Some(InFlightGuard {
-            inner: std::sync::Arc::clone(&self.inner),
-            video_id: vid,
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ytb_core::util::InFlightSet;
 
     #[test]
     fn in_flight_set_deduplicates_and_releases_on_drop() {

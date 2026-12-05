@@ -308,6 +308,42 @@ pub(crate) fn parse_ascii_geometry(s: &str, require_offset: bool) -> Option<Pars
     })
 }
 
+/// 同一キー（`video_id` 等）の並列重複実行を抑止する RAII ガード付き集合（仕様決定 DY）。
+#[derive(Clone, Default)]
+pub struct InFlightSet {
+    inner: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+}
+
+/// `InFlightSet::try_acquire` が返す RAII ガード。ドロップ時にキーを自動解放する。
+pub struct InFlightGuard {
+    inner: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    key: String,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        lock(&self.inner).remove(&self.key);
+    }
+}
+
+impl InFlightSet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `key` が未登録なら登録して RAII ガードを返す。既に実行中なら `None`。
+    pub fn try_acquire(&self, key: &str) -> Option<InFlightGuard> {
+        let owned = key.to_string();
+        if !lock(&self.inner).insert(owned.clone()) {
+            return None;
+        }
+        Some(InFlightGuard {
+            inner: std::sync::Arc::clone(&self.inner),
+            key: owned,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

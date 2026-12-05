@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use tauri::State;
 
-use super::parse_video_id;
 use crate::error::UiError;
 use ytb_core::db::Db;
 use ytb_core::filter::{Matcher, NgMatcher};
@@ -263,25 +262,9 @@ pub async fn get_related(
     innertube: State<'_, Arc<ytb_core::innertube::InnerTube>>,
     ng: State<'_, Arc<ytb_core::filter::NgMatcher>>,
 ) -> Result<Vec<ytb_core::model::SearchResult>, UiError> {
-    let video_id = parse_video_id(&video_id)?;
-    let mut results = innertube.related(&video_id).await?;
-    let blocked = super::run_db(db.inner(), |db| Ok(db.blocked_ids()?)).await?;
-    let matcher = ng.get();
-    results.retain(|r| {
-        r.channel_id
-            .as_deref()
-            .map(|c| !blocked.contains(c))
-            .unwrap_or(true)
-            // InnerTube next の応答にも説明文フィールドは無いため
-            // video_desc は評価しない（search と同じ暫定解釈）
-            && !matcher.is_video_ng(
-                &r.title,
-                r.channel_title.as_deref(),
-                r.channel_id.as_deref(),
-                None,
-            )
-    });
-    Ok(results)
+    ytb_core::workflow::discovery::get_related(&video_id, db.inner(), innertube.inner(), ng.inner())
+        .await
+        .map_err(UiError::from)
 }
 
 /// `get_description`（設計書 §3.1、FR-33・FR-98、仕様決定 BB・ED）。
@@ -294,28 +277,20 @@ pub async fn get_description(
     ytapi: State<'_, Arc<ytb_core::ytapi::YtApi>>,
     innertube: State<'_, Arc<ytb_core::innertube::InnerTube>>,
 ) -> Result<String, UiError> {
-    let video_id = parse_video_id(&video_id)?;
-    fetch_description(&video_id, &ytapi, &innertube).await
+    ytb_core::workflow::discovery::get_description(&video_id, ytapi.inner(), innertube.inner())
+        .await
+        .map_err(UiError::from)
 }
 
+#[cfg(test)]
 async fn fetch_description(
     video_id: &str,
     ytapi: &ytb_core::ytapi::YtApi,
     innertube: &ytb_core::innertube::InnerTube,
 ) -> Result<String, UiError> {
-    if ytapi.can_use(ytb_core::ytapi::QuotaBucket::Shared) {
-        match ytapi.videos_list(&[video_id]).await {
-            Ok(mut map) => {
-                if let Some(item) = map.remove(video_id) {
-                    return Ok(item.meta.description);
-                }
-            }
-            Err(e) => {
-                let _ = e.should_fallback();
-            }
-        }
-    }
-    Ok(innertube.description(video_id).await?)
+    ytb_core::workflow::discovery::fetch_description(video_id, ytapi, innertube)
+        .await
+        .map_err(UiError::from)
 }
 
 #[cfg(test)]

@@ -4,6 +4,7 @@ mod adapters;
 pub mod components;
 pub mod i18n;
 pub mod image_cache;
+pub mod logic;
 pub mod platform;
 mod shell;
 pub mod theme;
@@ -20,7 +21,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{fmt, EnvFilter};
 use ytb_core::{
     chat, db, deep_link, feed, filter, innertube, livewait, metaresolve, mpv, native_host, ports,
-    util, yt, ytapi,
+    util, workflow, yt, ytapi,
 };
 
 use crate::adapters::{GpuiEventSink, GpuiMonitorProvider, GpuiPopupWindow, WinNotifier};
@@ -233,7 +234,10 @@ pub fn run() {
     let innertube = Arc::new(innertube::InnerTube::with_client(
         http_clients.standard.clone(),
     ));
-    let ytdlp_resolver = yt::YtDlpResolver::new(None);
+    let ytdlp_resource_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let ytdlp_resolver = yt::YtDlpResolver::new(ytdlp_resource_dir);
     let ytapi_initial_key = db
         .setting_get(ytapi::SETTING_YOUTUBE_API_KEY)
         .ok()
@@ -260,14 +264,38 @@ pub fn run() {
             },
         )
     };
-    let video_start_hook: mpv::VideoStartHook = Arc::new(|_video_id| {});
+    let video_start_hook: mpv::VideoStartHook = {
+        let hook_db = db.clone();
+        let hook_ytapi = Arc::clone(&ytapi);
+        let hook_innertube = Arc::clone(&innertube);
+        let hook_resolver = ytdlp_resolver.clone();
+        let hook_rt = rt_handle.clone();
+        let in_flight = util::InFlightSet::new();
+        Arc::new(move |video_id| {
+            let Some(guard) = in_flight.try_acquire(video_id) else {
+                return;
+            };
+            let vid = video_id.to_string();
+            let db = hook_db.clone();
+            let ytapi = Arc::clone(&hook_ytapi);
+            let innertube = Arc::clone(&hook_innertube);
+            let resolver = hook_resolver.clone();
+            hook_rt.spawn(async move {
+                let _guard = guard;
+                workflow::channel::backfill_history_channel_if_missing(
+                    &vid, &db, &ytapi, &innertube, &resolver,
+                )
+                .await;
+            });
+        })
+    };
 
     let players = Arc::new(mpv::PlayerManager::new(
         Arc::clone(&event_sink),
         Arc::clone(&monitor_provider),
         db.clone(),
         paths.socket_dir.clone(),
-        ytdlp_resolver,
+        ytdlp_resolver.clone(),
         wheel_script,
         Some(paths.log_dir.clone()),
         http_clients.standard.clone(),
@@ -313,13 +341,13 @@ pub fn run() {
         db.clone(),
         Arc::clone(&event_sink),
         Arc::clone(&players),
-        ytapi,
-        innertube,
+        Arc::clone(&ytapi),
+        Arc::clone(&innertube),
     );
 
     // バックグラウンドポーラー起動（空 DB / 待機時はアイドル起床 0 回/分）
     rt_handle.spawn(feed_poller.clone().run(shutdown.clone()));
-    rt_handle.spawn(meta_resolver.run(shutdown.clone()));
+    rt_handle.spawn(Arc::clone(&meta_resolver).run(shutdown.clone()));
     rt_handle.spawn(live_wait.run(shutdown.clone()));
 
     let pending_urls = Arc::new(deep_link::PendingOpenUrls::new());
@@ -367,7 +395,7 @@ pub fn run() {
         let nm_config_dir = paths.config_dir.clone();
         let bg_data_dir = paths.data_dir.clone();
         let bg_db = db.clone();
-        let bg_poller = feed_poller;
+        let bg_poller = feed_poller.clone();
         rt_handle.spawn_blocking(move || {
             if host_policy.register_native_host {
                 native_host::register(nm_config_dir, &bg_data_dir);
@@ -393,12 +421,37 @@ pub fn run() {
     // cold start の argv deep link を取り込む
     deep_link::handle_argv(&pending_urls, event_sink.as_ref(), &argv);
 
+    // M4 計測フック: isolated_perf かつ YB_PERF_M4_VIDEO_ID 指定時に自動再生を開始する
+    if paths.isolated_perf {
+        if let Some(vid) = std::env::var("YB_PERF_M4_VIDEO_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            let m4_players = Arc::clone(&players);
+            rt_handle.spawn(async move {
+                if let Err(e) = m4_players.play(&vid, 0.0, None, false).await {
+                    tracing::warn!(video_id = %vid, error = %e, "M4 ベンチ再生開始に失敗");
+                    util::perf::log_startup_phase("m4_error", util::perf::elapsed_ms(), None);
+                }
+            });
+        }
+    }
+
     util::perf::log_startup_phase("setup_done", util::perf::elapsed_ms(), None);
 
     // GPUI メインループ起動
     let shell_init = ShellInit {
         db: db.clone(),
         paths: paths.clone(),
+        rt_handle: rt_handle.clone(),
+        players: Arc::clone(&players),
+        ytdlp_resolver,
+        ytapi,
+        innertube,
+        feed_poller,
+        meta_resolver,
+        event_sink: Arc::clone(&event_sink),
         event_rx: event_sink_concrete.subscribe(),
         pending_urls,
         notifier,

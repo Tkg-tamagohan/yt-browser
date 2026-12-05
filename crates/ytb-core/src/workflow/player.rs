@@ -1,0 +1,106 @@
+//! プレイヤー起動・動画切替・スクリーンショット保存の共通ワークフロー。
+
+use std::path::{Path, PathBuf};
+
+use crate::db::Db;
+use crate::model::parse_start_seconds;
+use crate::mpv::{pip_default_enabled, PlayerManager, SETTING_PIP_DEFAULT};
+use crate::yt;
+
+use super::{parse_video_id, run_db, WorkflowError};
+
+/// `play_video` の共通ワークフロー。
+/// 開始位置の解決順: 明示 `start_sec` > URL の `t=`/`start=` > `resume` 履歴位置 > 0。
+/// `pip` 省略時は設定 `pip.default`（未設定は PiP 既定）で解決する。
+/// 画質式の解決順: インスタンス別指定 > PiP なら `pip.quality.format` > `quality.format`。
+pub async fn play_video(
+    video_id: &str,
+    resume: bool,
+    pip: Option<bool>,
+    format: Option<&str>,
+    start_sec: Option<f64>,
+    players: &PlayerManager,
+    db: &Db,
+) -> Result<u32, WorkflowError> {
+    let id = parse_video_id(video_id)?;
+    let explicit_start = if let Some(sec) = start_sec {
+        Some(sec.max(0.0))
+    } else {
+        parse_start_seconds(video_id)
+    };
+    let id_db = id.clone();
+    let (resolved_start, resolved_pip, global_format, pip_format) = run_db(db, move |db| {
+        let start_sec = match explicit_start {
+            Some(sec) => sec,
+            None if resume => db
+                .history_get(&id_db)?
+                .filter(|h| !h.completed)
+                .map(|h| h.position_sec as f64)
+                .unwrap_or(0.0),
+            None => 0.0,
+        };
+        let pip = match pip {
+            Some(v) => v,
+            None => pip_default_enabled(db.setting_get(SETTING_PIP_DEFAULT)?),
+        };
+        let global = db.setting_get(yt::SETTING_QUALITY_FORMAT)?;
+        let pip_format = if pip {
+            db.setting_get(yt::SETTING_PIP_QUALITY_FORMAT)?
+        } else {
+            None
+        };
+        Ok((start_sec, pip, global, pip_format))
+    })
+    .await?;
+    let ytdl_format = yt::resolve_launch_format(format, resolved_pip, pip_format, global_format);
+    Ok(players
+        .play(&id, resolved_start, ytdl_format, resolved_pip)
+        .await?)
+}
+
+/// `player_switch` の共通ワークフロー。
+/// 開始位置の解決順は `play_video` と同じ。
+pub async fn player_switch(
+    instance_id: u32,
+    video_id: &str,
+    resume: bool,
+    start_sec: Option<f64>,
+    players: &PlayerManager,
+    db: &Db,
+) -> Result<(), WorkflowError> {
+    let id = parse_video_id(video_id)?;
+    let resolved_start = if let Some(sec) = start_sec {
+        sec.max(0.0)
+    } else if let Some(sec) = parse_start_seconds(video_id) {
+        sec
+    } else if resume {
+        let id_db = id.clone();
+        run_db(db, move |db| {
+            Ok(db
+                .history_get(&id_db)?
+                .filter(|h| !h.completed)
+                .map(|h| h.position_sec as f64)
+                .unwrap_or(0.0))
+        })
+        .await?
+    } else {
+        0.0
+    };
+    Ok(players.switch(instance_id, &id, resolved_start).await?)
+}
+
+/// `player_screenshot` の共通ワークフロー。
+pub async fn player_screenshot(
+    instance_id: u32,
+    screenshots_dir: &Path,
+    players: &PlayerManager,
+    db: &Db,
+) -> Result<PathBuf, WorkflowError> {
+    std::fs::create_dir_all(screenshots_dir).map_err(|e| {
+        WorkflowError::internal(format!("スクリーンショット保存先を作成できません: {e}"))
+    })?;
+    let timestamp = run_db(db, |db| Ok(db.local_timestamp()?)).await?;
+    Ok(players
+        .screenshot(instance_id, screenshots_dir, &timestamp)
+        .await?)
+}

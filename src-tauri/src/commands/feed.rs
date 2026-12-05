@@ -1,40 +1,28 @@
 //! チャンネル購読・フィード系コマンド（設計書 §3.1）。
 
 use std::sync::Arc;
+#[cfg(test)]
 use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, State};
 
 use crate::error::UiError;
 use ytb_core::db::Db;
-use ytb_core::feed::{self, FeedError, FeedPoller};
+use ytb_core::feed::FeedPoller;
 use ytb_core::innertube::InnerTube;
 use ytb_core::model::{
-    is_channel_id, parse_channel_ref, BackfillOutcome, Category, Channel, ChannelRef, FeedFilter,
-    FeedItem, FeedNewItems, PlayingChannel,
+    BackfillOutcome, Category, Channel, FeedFilter, FeedItem, FeedNewItems, PlayingChannel,
 };
+use ytb_core::workflow;
 use ytb_core::yt::{self, YtDlpResolver};
-use ytb_core::ytapi::{QuotaBucket, YtApi, YtApiError};
+use ytb_core::ytapi::YtApi;
 
-use super::parse_video_id;
+#[cfg(test)]
+use ytb_core::workflow::channel::ResolvedVideoChannel;
 
-/// `yt::video_channel_ref` フォールバックのタイムアウト上限（仕様決定 DY）。
-const VIDEO_CHANNEL_FALLBACK_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// 外部メタ（InnerTube / yt-dlp）による動画チャンネル解決の結果（仕様決定 DY・U）。
-pub(crate) struct ResolvedVideoChannel {
-    /// `subscribe_channel` へ渡せる入力（`UC...` または `@handle` 等の `parse_channel_ref` 受理形）。
-    pub(crate) input: Option<String>,
-    /// 正規 `UC...` 形式のチャンネル ID（`watch_history.channel_id` 保存用）。
-    pub(crate) channel_id: Option<String>,
-    pub(crate) channel_title: Option<String>,
-    pub(crate) title: Option<String>,
-}
-
-/// 動画のチャンネル情報を `YtApi::videos_list` → `InnerTube::video_meta` →
-/// 失敗時 15 秒タイムアウト付き `yt::video_channel_ref` の順で解決する共通ヘルパ
-/// （仕様決定 DY・U・ED）。
-/// 再生開始時のバックグラウンド履歴補完フックと `playing_channel` 第 3 段の双方が共用する。
+/// 動画のチャンネル情報を `ytb_core::workflow::channel` へ委譲するラッパ。
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) async fn resolve_video_channel(
     video_id: &str,
     db: &Db,
@@ -42,17 +30,10 @@ pub(crate) async fn resolve_video_channel(
     innertube: &InnerTube,
     resolver: &YtDlpResolver,
 ) -> ResolvedVideoChannel {
-    resolve_video_channel_with_timeout(
-        video_id,
-        db,
-        ytapi,
-        innertube,
-        resolver,
-        VIDEO_CHANNEL_FALLBACK_TIMEOUT,
-    )
-    .await
+    workflow::channel::resolve_video_channel(video_id, db, ytapi, innertube, resolver).await
 }
 
+#[cfg(test)]
 async fn resolve_video_channel_with_timeout(
     video_id: &str,
     db: &Db,
@@ -61,171 +42,27 @@ async fn resolve_video_channel_with_timeout(
     resolver: &YtDlpResolver,
     fallback_timeout: Duration,
 ) -> ResolvedVideoChannel {
-    let mut channel_title: Option<String> = None;
-    let mut title: Option<String> = None;
-    if ytapi.can_use(QuotaBucket::Shared) {
-        match ytapi.videos_list(&[video_id]).await {
-            Ok(mut map) => {
-                if let Some(item) = map.remove(video_id) {
-                    channel_title = item
-                        .video_ref
-                        .channel_title
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                    let t = item.video_ref.title.trim();
-                    if !t.is_empty() {
-                        title = Some(t.to_string());
-                    }
-                    if let Some(cid) = item
-                        .video_ref
-                        .channel_id
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| is_channel_id(s))
-                        .map(str::to_string)
-                    {
-                        return ResolvedVideoChannel {
-                            input: Some(cid.clone()),
-                            channel_id: Some(cid),
-                            channel_title,
-                            title,
-                        };
-                    }
-                }
-            }
-            Err(e) => {
-                let _ = e.should_fallback();
-                tracing::debug!(video_id, error = %e, "YtApi videos.list によるチャンネル解決に失敗");
-            }
-        }
-    }
-    match innertube.video_meta(video_id).await {
-        Ok(Some(v)) => {
-            if channel_title.is_none() {
-                channel_title = v
-                    .channel_title
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-            }
-            if title.is_none() {
-                let t = v.title.trim();
-                if !t.is_empty() {
-                    title = Some(t.to_string());
-                }
-            }
-            if let Some(cid) = v
-                .channel_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| is_channel_id(s))
-                .map(str::to_string)
-            {
-                return ResolvedVideoChannel {
-                    input: Some(cid.clone()),
-                    channel_id: Some(cid),
-                    channel_title,
-                    title,
-                };
-            }
-        }
-        Ok(None) => {}
-        Err(e) => {
-            tracing::debug!(video_id, error = %e, "InnerTube video_meta によるチャンネル解決に失敗");
-        }
-    }
-    let mut input: Option<String> = None;
-    let mut channel_id: Option<String> = None;
-    if let Some(path) = resolver.resolve(db).await {
-        let po_token = super::run_db(db, |db| Ok(yt::po_token_setting(db)))
-            .await
-            .ok()
-            .flatten();
-        match tokio::time::timeout(
-            fallback_timeout,
-            yt::video_channel_ref(&path, video_id, po_token.as_deref()),
-        )
-        .await
-        {
-            Ok(Ok(info)) => {
-                // UC ID が取れる候補があれば channel_id / input 双方へ採用し、
-                // 無い場合も @handle 等の受理形を playing_channel の input として拾う。
-                // InnerTube で取れなかった channel_title / title は同一 yt-dlp JSON で補完する。
-                channel_id = info
-                    .candidates
-                    .iter()
-                    .find_map(|c| match parse_channel_ref(c) {
-                        Some(ChannelRef::Id(cid)) => Some(cid),
-                        _ => None,
-                    });
-                input = channel_id.clone().or_else(|| {
-                    info.candidates
-                        .into_iter()
-                        .find(|c| parse_channel_ref(c).is_some())
-                });
-                if channel_title.is_none() {
-                    channel_title = info.channel_title;
-                }
-                if title.is_none() {
-                    title = info.title;
-                }
-            }
-            Ok(Err(e)) => {
-                tracing::debug!(video_id, error = %e, "yt-dlp video_channel_ref によるチャンネル解決に失敗");
-            }
-            Err(_) => {
-                tracing::warn!(
-                    video_id,
-                    timeout_ms = fallback_timeout.as_millis() as u64,
-                    "yt-dlp video_channel_ref がタイムアウトしました"
-                );
-            }
-        }
-    }
-    ResolvedVideoChannel {
-        input,
-        channel_id,
-        channel_title,
-        title,
-    }
+    workflow::channel::resolve_video_channel_with_timeout(
+        video_id,
+        db,
+        ytapi,
+        innertube,
+        resolver,
+        fallback_timeout,
+    )
+    .await
 }
 
+#[cfg(test)]
 async fn resolve_channel_ref(
-    r: ChannelRef,
+    r: ytb_core::model::ChannelRef,
     db: &Db,
     ytapi: &YtApi,
     resolver: &YtDlpResolver,
 ) -> Result<String, UiError> {
-    match r {
-        ChannelRef::Id(id) => Ok(id),
-        ChannelRef::Handle(h) => {
-            match ytapi.resolve_channel_handle(&h).await {
-                Ok(Some(id)) => return Ok(id),
-                Ok(None) | Err(YtApiError::NotFound) => {
-                    return Err(FeedError::NotFound.into());
-                }
-                Err(e) => {
-                    let _ = e.should_fallback();
-                    tracing::debug!(
-                        handle = %h,
-                        error = %e,
-                        "YtApi channels.list によるハンドル解決に失敗したため yt-dlp へフォールバック"
-                    );
-                }
-            }
-            let path = resolver.resolve(db).await.ok_or(yt::YtError::NotFound)?;
-            // 非 ASCII ハンドルは Url::parse 経由でパーセントエンコードしてから渡す
-            let url = url::Url::parse(&format!("https://www.youtube.com/@{h}"))
-                .map_err(|_| UiError::invalid_input("ハンドルの形式が不正です"))?;
-            let po_token = super::run_db(db, |db| Ok(yt::po_token_setting(db))).await?;
-            yt::channel_id(&path, url.as_str(), po_token.as_deref())
-                .await
-                .map_err(UiError::from)
-        }
-    }
+    workflow::channel::resolve_channel_ref(r, db, ytapi, resolver)
+        .await
+        .map_err(UiError::from)
 }
 
 /// `subscribe_channel`（設計書 §3.1）。UC ID・channel URL・@handle を受け取り、
@@ -241,86 +78,32 @@ pub async fn subscribe_channel(
     resolver: State<'_, YtDlpResolver>,
     app: AppHandle,
 ) -> Result<Channel, UiError> {
-    let input = input.trim().to_string();
-    let r = parse_channel_ref(&input).ok_or_else(|| {
-        UiError::invalid_input(
-            "チャンネル ID（UC...）、youtube.com/channel/UC...、または @handle を入力してください",
+    let res = workflow::channel::subscribe_channel(
+        &input,
+        category_id,
+        db.inner(),
+        poller.inner(),
+        ytapi.inner(),
+        resolver.inner(),
+    )
+    .await?;
+    if res.touched_count > 0
+        && !crate::util::webview_suspend::suppress_emit_if_suspended(
+            &app,
+            crate::util::webview_suspend::DirtyDomain::Feed,
         )
-    })?;
-    let channel_id = resolve_channel_ref(r, &db, &ytapi, &resolver).await?;
-    match feed::fetch_feed(&poller.client, &channel_id, None, None).await? {
-        feed::FetchOutcome::Parsed {
-            feed,
-            etag,
-            last_modified,
-        } => {
-            // フィードの channel_id が入力と一致しない場合はフィード側を採る
-            // （UC ID の誤入力より URL 解決のリダイレクトを信用する暫定仕様）。
-            // 購読登録と初回投入は一トランザクション（feed_subscribe）:
-            // 新規購読と判定された場合のみ既存行も未読へ戻す
-            let (out, channel) = super::run_db(db.inner(), move |db| {
-                let items: Vec<ytb_core::db::NewVideo> = feed
-                    .entries
-                    .iter()
-                    .map(|e| ytb_core::db::NewVideo {
-                        video_id: &e.video_id,
-                        channel_id: &feed.channel_id,
-                        channel_title: &feed.channel_title,
-                        title: &e.title,
-                        thumbnail_url: e.thumbnail_url.as_deref(),
-                        published_at: e.published_at.as_deref(),
-                        kind: "video",
-                    })
-                    .collect();
-                let out = db.feed_subscribe(&ytb_core::db::SubscribeArgs {
-                    channel_id: &feed.channel_id,
-                    title: &feed.channel_title,
-                    thumbnail_url: None,
-                    category_id,
-                    entries: &items,
-                    etag: etag.as_deref(),
-                    last_modified: last_modified.as_deref(),
-                })?;
-                let channel = db
-                    .channel_get(&feed.channel_id)?
-                    .ok_or_else(|| UiError::internal("購読登録直後のチャンネル取得に失敗"))?;
-                Ok((out, channel))
-            })
-            .await?;
-            // 新規挿入に加えて既読→未読の戻し（再購読）も画面更新が要る変化
-            if out.touched()
-                && !crate::util::webview_suspend::suppress_emit_if_suspended(
-                    &app,
-                    crate::util::webview_suspend::DirtyDomain::Feed,
-                )
-            {
-                let _ = app.emit(
-                    "feed://new_items",
-                    FeedNewItems {
-                        count: out.inserted + out.unread_changed,
-                    },
-                );
-            }
-            // 初回投入分も shorts 判定の対象（仕様決定 V）
-            poller.spawn_kind_detection(out.new_video_ids);
-            // 初回投入もフィード更新の一形態として自動既読を適用する
-            // （FR-64、仕様決定 CO。暫定解釈: 「フィード更新後」に含める）
-            poller.apply_auto_read();
-            poller.wake_now();
-            Ok(channel)
-        }
-        // 条件付きヘッダを送っていないので 304 は返らないはず
-        feed::FetchOutcome::NotModified => {
-            Err(UiError::internal("初回取得が NotModified を返した"))
-        }
+    {
+        let _ = app.emit(
+            "feed://new_items",
+            FeedNewItems {
+                count: res.touched_count,
+            },
+        );
     }
+    Ok(res.channel)
 }
 
 /// 再生中動画のチャンネル解決（FR-12、仕様決定 U・DY）。
-/// `videos.channel_id` → `watch_history.channel_id` → 外部メタ
-/// （`InnerTube::video_meta` → 失敗時 15 秒タイムアウト付き `yt::video_channel_ref`）
-/// の順に `subscribe_channel` へ渡せる入力を決めて返す。各段の値が空文字・NULL の
-/// 場合は「未知」として次段へ進む。解決不能は `input: null`。
 #[tauri::command]
 pub async fn playing_channel(
     video_id: String,
@@ -329,85 +112,15 @@ pub async fn playing_channel(
     innertube: State<'_, Arc<InnerTube>>,
     resolver: State<'_, YtDlpResolver>,
 ) -> Result<PlayingChannel, UiError> {
-    let id = parse_video_id(&video_id)?;
-    let id_lookup = id.clone();
-    let (mut input, mut title, history_exists) = super::run_db(db.inner(), move |db| {
-        // 1) videos 台帳（フィード・お気に入り・プレイリスト経由で既知情報がある）
-        let (mut input, raw_title) = db.video_channel(&id_lookup)?;
-        let mut title = raw_title
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let mut history_exists = false;
-        // 2) watch_history（台帳に無い動画も履歴の再視聴で拾う）
-        if input.is_none() {
-            if let Some(h) = db.history_get(&id_lookup)? {
-                history_exists = true;
-                input = h
-                    .channel_id
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                if title.is_none() {
-                    title = h
-                        .channel_title
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty());
-                }
-            }
-        }
-        Ok((input, title, history_exists))
-    })
-    .await?;
-    // 3) 外部メタ（YtApi → InnerTube → yt-dlp、DB に知識が無いときだけ。失敗は解決不能扱い）
-    if input.is_none() {
-        let resolved = resolve_video_channel(&id, &db, &ytapi, &innertube, &resolver).await;
-        input = resolved.input;
-        if title.is_none() {
-            title = resolved.channel_title.clone();
-        }
-        // `playing_channel` が `history_upsert` より先に到達した競合でも、
-        // 外部解決完了時点で履歴行が存在すれば書き戻す（未視聴動画への幽霊行作成は防ぐ）
-        if resolved.channel_id.is_some() || resolved.channel_title.is_some() {
-            let id_update = id.clone();
-            let cid = resolved.channel_id;
-            let ctitle = resolved.channel_title;
-            let vtitle = resolved.title;
-            super::run_db(db.inner(), move |db| {
-                if history_exists || db.history_get(&id_update)?.is_some() {
-                    let _ = db.history_set_channel(
-                        &id_update,
-                        cid.as_deref(),
-                        ctitle.as_deref(),
-                        vtitle.as_deref(),
-                    );
-                }
-                Ok(())
-            })
-            .await?;
-        }
-    }
-    // 購読済み判定は UC ID が確定しているときだけ可能
-    // （@handle は subscribe_channel が解決するまで ID が分からない）
-    let cid_opt = input
-        .as_deref()
-        .and_then(parse_channel_ref)
-        .and_then(|r| match r {
-            ChannelRef::Id(cid) => Some(cid),
-            _ => None,
-        });
-    let subscribed = match cid_opt {
-        Some(cid) => {
-            super::run_db(db.inner(), move |db| {
-                Ok(db.channel_get(&cid).map(|c| c.is_some()).unwrap_or(false))
-            })
-            .await?
-        }
-        None => false,
-    };
-    Ok(PlayingChannel {
-        input,
-        title,
-        subscribed,
-    })
+    workflow::channel::playing_channel(
+        &video_id,
+        db.inner(),
+        ytapi.inner(),
+        innertube.inner(),
+        resolver.inner(),
+    )
+    .await
+    .map_err(UiError::from)
 }
 
 /// `unsubscribe_channel`。購読解除し、そのチャンネルの未読を既読化する。

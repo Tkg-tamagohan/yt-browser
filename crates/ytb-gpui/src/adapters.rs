@@ -119,6 +119,10 @@ impl MonitorProvider for GpuiMonitorProvider {
     fn monitor_names(&self) -> Option<Vec<Option<String>>> {
         platform::enumerate_monitor_names()
     }
+
+    fn list_monitors(&self) -> Vec<ytb_core::model::MonitorInfo> {
+        platform::enumerate_monitors()
+    }
 }
 
 /// 既存 `windows-sys` を用いたデスクトップ通知（`NotifierPort` 実装）。

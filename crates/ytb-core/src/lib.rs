@@ -19,5 +19,6 @@ pub mod native_host;
 pub mod ports;
 pub mod sponsor;
 pub mod util;
+pub mod workflow;
 pub mod yt;
 pub mod ytapi;
