@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = ["crates/ytb-core", "src-tauri"]
+
+# 最適化ガイドライン: https://tauri.app/concept/size/#cargo-configuration
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "z"
+panic = "abort"
+strip = true

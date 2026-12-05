@@ -40,5 +40,4 @@ jobs:
       - uses: actions/checkout@v7
       - uses: taiki-e/install-action@cargo-audit
       - name: Audit Rust dependencies
-        working-directory: src-tauri
         run: cargo audit

@@ -61,11 +61,13 @@ I18N_EN_TS = ROOT / "src" / "lib" / "i18n-en.ts"
 I18N_FILES = {I18N_TS, I18N_JA_TS, I18N_EN_TS}
 SRC_TAURI = ROOT / "src-tauri" / "src"
 SRC_TAURI_TESTS = ROOT / "src-tauri" / "tests"
+SRC_YTB_CORE = ROOT / "crates" / "ytb-core" / "src"
+SRC_YTB_CORE_TESTS = ROOT / "crates" / "ytb-core" / "tests"
 SRC_FRONTEND = ROOT / "src"
 EXTENSION_DIR = ROOT / "extension"
 TAURI_CONF = ROOT / "src-tauri" / "tauri.conf.json"
 CAPABILITIES_DIR = ROOT / "src-tauri" / "capabilities"
-WHEEL_LUA = ROOT / "src-tauri" / "mpv" / "wheel.lua"
+WHEEL_LUA = ROOT / "crates" / "ytb-core" / "mpv" / "wheel.lua"
 WORKFLOWS_DIR = ROOT / ".github" / "workflows"
 DOCS_DIR = ROOT / "docs"
 SCRIPTS_DIR = ROOT / "scripts"
@@ -364,7 +366,7 @@ EVENT_NAME_RE = r"[a-z][a-z0-9_]*://[a-z0-9_]+"
 # 送信先ラベル）。trigger は SQL の CREATE TRIGGER と衝突して
 # 誤検出になるため対象外。
 EVENT_FN_RE = re.compile(
-    r"\b(emit|emit_all|emit_filter|listen|listen_any|once|emit_to)\b"
+    r"\b(emit|emit_all|emit_event|emit_filter|listen|listen_any|once|emit_to)\b"
 )
 
 
@@ -443,6 +445,16 @@ def single_string_literal(arg: str) -> str | None:
     return inner
 
 
+def _rust_src_files(src_tauri: Path) -> list[Path]:
+    """Rust ソース一覧を返す。既定ルート時は `crates/ytb-core/src` も含める。"""
+    files: list[Path] = []
+    if src_tauri == SRC_TAURI and SRC_YTB_CORE.is_dir():
+        files += iter_files(SRC_YTB_CORE, (".rs",))
+    if src_tauri.is_dir():
+        files += iter_files(src_tauri, (".rs",))
+    return files
+
+
 def check_events(
     src_tauri: Path = SRC_TAURI,
     src_frontend: Path = SRC_FRONTEND,
@@ -452,11 +464,15 @@ def check_events(
     emitted_events: set[str] = set()
     listened_events: set[str] = set()
     dynamic_calls: list[str] = []
-    targets = iter_files(src_tauri, (".rs",)) + [
+    targets = _rust_src_files(src_tauri) + [
         p for p in iter_files(src_frontend, (".ts", ".svelte"))
         if not p.name.endswith(".test.ts")
     ]
     for path in targets:
+        # EventSink の転送ラッパ（adapters.rs / ports.rs）は動的イベント名を受け取る
+        # 定義・転送箇所であり、実際の送出サイト側（emit_event 呼び出し）で検証する
+        if path.name in ("adapters.rs", "ports.rs"):
+            continue
         text = strip_comments(read_text(path), path.suffix)
         rust = path.suffix == ".rs"
         for m in EVENT_FN_RE.finditer(text):
@@ -464,8 +480,8 @@ def check_events(
             if open_paren is None:
                 continue
             fn = m.group(1)
-            # イベント名の位置は emit_to だけ第 2 引数
-            idx = 1 if fn == "emit_to" else 0
+            # イベント名の位置は emit_to / emit_event だけ第 2 引数
+            idx = 1 if fn in ("emit_to", "emit_event") else 0
             args = split_call_args(text, open_paren, rust)
             if len(args) <= idx:
                 continue
@@ -615,9 +631,11 @@ def check_test_ids(
 ) -> Findings:
     f = Findings([])
 
-    rs_files = iter_files(src_tauri, (".rs",))
+    rs_files = _rust_src_files(src_tauri)
     if src_tauri_tests.is_dir():
         rs_files += iter_files(src_tauri_tests, (".rs",))
+    if src_tauri == SRC_TAURI and SRC_YTB_CORE_TESTS.is_dir():
+        rs_files += iter_files(SRC_YTB_CORE_TESTS, (".rs",))
 
     code_ids: dict[str, list[str]] = {}
     for path in rs_files:
@@ -667,7 +685,7 @@ SETTING_CONST_RE = re.compile(r'const\s+(SETTING_\w+)\s*:\s*&str\s*=\s*"([^"]+)"
 def extract_setting_keys() -> dict[str, str]:
     """SETTING_* 定数のキー名 → 定数名の対応を返す。"""
     keys: dict[str, str] = {}
-    for path in iter_files(SRC_TAURI, (".rs",)):
+    for path in _rust_src_files(SRC_TAURI):
         for m in SETTING_CONST_RE.finditer(
             strip_comments(read_text(path), path.suffix)
         ):
@@ -909,7 +927,7 @@ WINDOW_LABEL_PRODUCERS: dict[str, str] = {
 
 def extract_label_glob(fn_name: str) -> str | None:
     """`fn <name>` 本体内の最初の format!("...") から glob を導出する。"""
-    for path in iter_files(SRC_TAURI, (".rs",)):
+    for path in _rust_src_files(SRC_TAURI):
         text = read_text(path)
         m = re.search(rf"fn\s+{re.escape(fn_name)}\b.*?\{{(.*?)\n\}}", text, re.S)
         if not m:
@@ -933,7 +951,7 @@ def check_window_labels() -> Findings:
         return f
 
     code_literals: set[str] = set()
-    for path in iter_files(SRC_TAURI, (".rs",)):
+    for path in _rust_src_files(SRC_TAURI):
         text = strip_comments(read_text(path), ".rs")
         code_literals.update(
             re.findall(r'get_webview_window\s*\(\s*"([^"]+)"', text)
@@ -1012,11 +1030,11 @@ def check_extension_constants(
         return f
     host_name_expected = identifier.replace("-", "_")
 
-    nh_file = native_host_path or (ROOT / "src-tauri" / "src" / "native_host.rs")
+    nh_file = native_host_path or (SRC_YTB_CORE / "native_host.rs")
     mf_file = manifest_path or (EXTENSION_DIR / "manifest.json")
     native_host = read_text(nh_file)
     background = read_text(EXTENSION_DIR / "background.js")
-    deep_link = read_text(ROOT / "src-tauri" / "src" / "deep_link.rs")
+    deep_link = read_text(SRC_YTB_CORE / "deep_link.rs")
 
     m = re.search(r'HOST_NAME\s*:\s*&str\s*=\s*"([^"]+)"', native_host)
     if not m:
@@ -1235,7 +1253,7 @@ def check_rust_module_cycles(src_tauri: Path = SRC_TAURI) -> Findings:
 # ---------------------------------------------------------------------------
 
 _SKILL_PATH_REF_RE = re.compile(
-    r"(?<![A-Za-z0-9_.-])((?:scripts|docs|src-tauri|extension)[/\\][A-Za-z0-9_.*\\/-]+)"
+    r"(?<![A-Za-z0-9_.-])((?:scripts|docs|src-tauri|crates|extension)[/\\][A-Za-z0-9_.*\\/-]+)"
 )
 _EMPTY_ON_COMMITTED_PROP_RE = re.compile(
     r"\bonCommitted\s*(?::\s*(?:async\s*)?(?:\(\s*\)|[A-Za-z_$][\w$]*)\s*=>\s*\{\s*\}"

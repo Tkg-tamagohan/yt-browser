@@ -5,8 +5,8 @@ use std::sync::Arc;
 use tauri::State;
 
 use super::run_db;
-use crate::db::Db;
 use crate::error::UiError;
+use ytb_core::db::Db;
 
 /// `block_channel`（設計書 §3.1、FR-5）。検索・関連・フィードの全一覧から除外される。
 #[tauri::command]
@@ -42,7 +42,7 @@ pub async fn unblock_channel(channel_id: String, db: State<'_, Db>) -> Result<()
 #[tauri::command]
 pub async fn blocked_channels(
     db: State<'_, Db>,
-) -> Result<Vec<crate::model::BlockedChannel>, UiError> {
+) -> Result<Vec<ytb_core::model::BlockedChannel>, UiError> {
     run_db(db.inner(), |db| Ok(db.blocked_list()?)).await
 }
 
@@ -56,17 +56,17 @@ pub async fn filter_add(
     kind: String,
     pattern: String,
     db: State<'_, Db>,
-    ng: State<'_, Arc<crate::filter::NgMatcher>>,
-) -> Result<crate::model::Filter, UiError> {
+    ng: State<'_, Arc<ytb_core::filter::NgMatcher>>,
+) -> Result<ytb_core::model::Filter, UiError> {
     let target = target.trim().to_string();
     let kind = kind.trim().to_string();
     let pattern = pattern.trim().to_string();
-    if !crate::model::FILTER_TARGETS.contains(&target.as_str()) {
+    if !ytb_core::model::FILTER_TARGETS.contains(&target.as_str()) {
         return Err(UiError::invalid_input(format!(
             "target が不正です: {target}"
         )));
     }
-    if !crate::model::FILTER_KINDS.contains(&kind.as_str()) {
+    if !ytb_core::model::FILTER_KINDS.contains(&kind.as_str()) {
         return Err(UiError::invalid_input(
             "kind は literal / regex / highlight です",
         ));
@@ -87,7 +87,7 @@ pub async fn filter_add(
     let ng = ng.inner().clone();
     // フィルタ登録と Aho-Corasick / RegexSet の再構築（ng.refresh()）を
     // ブロッキング側へ逃がす
-    tokio::task::spawn_blocking(move || -> Result<crate::model::Filter, UiError> {
+    tokio::task::spawn_blocking(move || -> Result<ytb_core::model::Filter, UiError> {
         let f = db.filter_add(&target, &kind, &pattern)?;
         ng.refresh()?;
         Ok(f)
@@ -101,7 +101,7 @@ pub async fn filter_add(
 pub async fn filter_remove(
     id: i64,
     db: State<'_, Db>,
-    ng: State<'_, Arc<crate::filter::NgMatcher>>,
+    ng: State<'_, Arc<ytb_core::filter::NgMatcher>>,
 ) -> Result<(), UiError> {
     let db = db.inner().clone();
     let ng = ng.inner().clone();
@@ -116,6 +116,6 @@ pub async fn filter_remove(
 
 /// `filter_list`。登録済み NG フィルタの一覧。
 #[tauri::command]
-pub async fn filter_list(db: State<'_, Db>) -> Result<Vec<crate::model::Filter>, UiError> {
+pub async fn filter_list(db: State<'_, Db>) -> Result<Vec<ytb_core::model::Filter>, UiError> {
     run_db(db.inner(), |db| Ok(db.filter_list()?)).await
 }

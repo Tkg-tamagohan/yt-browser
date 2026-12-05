@@ -527,7 +527,7 @@ def release_binary_path(override: str | None = None) -> Path:
     if override:
         return Path(override).resolve()
     name = "yt-browser.exe" if os.name == "nt" else "yt-browser"
-    return SRC_TAURI / "target" / "release" / name
+    return ROOT / "target" / "release" / name
 
 
 def minimize_process_windows(pid: int) -> bool:

@@ -5,16 +5,16 @@ use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, State};
 
-use crate::db::Db;
 use crate::error::UiError;
-use crate::feed::{self, FeedError, FeedPoller};
-use crate::innertube::InnerTube;
-use crate::model::{
+use ytb_core::db::Db;
+use ytb_core::feed::{self, FeedError, FeedPoller};
+use ytb_core::innertube::InnerTube;
+use ytb_core::model::{
     is_channel_id, parse_channel_ref, BackfillOutcome, Category, Channel, ChannelRef, FeedFilter,
     FeedItem, FeedNewItems, PlayingChannel,
 };
-use crate::yt::{self, YtDlpResolver};
-use crate::ytapi::{QuotaBucket, YtApi, YtApiError};
+use ytb_core::yt::{self, YtDlpResolver};
+use ytb_core::ytapi::{QuotaBucket, YtApi, YtApiError};
 
 use super::parse_video_id;
 
@@ -259,10 +259,10 @@ pub async fn subscribe_channel(
             // 購読登録と初回投入は一トランザクション（feed_subscribe）:
             // 新規購読と判定された場合のみ既存行も未読へ戻す
             let (out, channel) = super::run_db(db.inner(), move |db| {
-                let items: Vec<crate::db::NewVideo> = feed
+                let items: Vec<ytb_core::db::NewVideo> = feed
                     .entries
                     .iter()
-                    .map(|e| crate::db::NewVideo {
+                    .map(|e| ytb_core::db::NewVideo {
                         video_id: &e.video_id,
                         channel_id: &feed.channel_id,
                         channel_title: &feed.channel_title,
@@ -272,7 +272,7 @@ pub async fn subscribe_channel(
                         kind: "video",
                     })
                     .collect();
-                let out = db.feed_subscribe(&crate::db::SubscribeArgs {
+                let out = db.feed_subscribe(&ytb_core::db::SubscribeArgs {
                     channel_id: &feed.channel_id,
                     title: &feed.channel_title,
                     thumbnail_url: None,
@@ -471,7 +471,7 @@ pub async fn category_reorder(category_ids: Vec<i64>, db: State<'_, Db>) -> Resu
 pub async fn list_feed(
     filter: FeedFilter,
     db: State<'_, Db>,
-    ng: State<'_, Arc<crate::filter::NgMatcher>>,
+    ng: State<'_, Arc<ytb_core::filter::NgMatcher>>,
 ) -> Result<Vec<FeedItem>, UiError> {
     let db = db.inner().clone();
     let matcher = ng.get();
@@ -479,15 +479,15 @@ pub async fn list_feed(
     tokio::task::spawn_blocking(move || -> Result<Vec<FeedItem>, UiError> {
         // feed.show_shorts が off のとき「すべて」「video」選択は short を除く
         // （FR-23、仕様決定 AP）。kind で short を明示した選択は設定に関わらず表示する
-        let show_shorts = crate::feed::feed_show_shorts_enabled(
-            db.setting_get(crate::feed::SETTING_FEED_SHOW_SHORTS)?,
+        let show_shorts = ytb_core::feed::feed_show_shorts_enabled(
+            db.setting_get(ytb_core::feed::SETTING_FEED_SHOW_SHORTS)?,
         ) || filter.kind.as_deref() == Some("short");
         // 述語適合が FEED_LIST_LIMIT 件に達するまで走査するため、
         // 先頭が NG で抜けても後続の適合行を拾える。
         // 説明文は遅延解決済みの行だけが持つ（FR-85、仕様決定 DJ）。
         // 未解決（NULL）の行は video_desc の評価対象にしない暫定解釈。
         Ok(
-            db.feed_list_filtered(&filter, show_shorts, crate::db::FEED_LIST_LIMIT, |i| {
+            db.feed_list_filtered(&filter, show_shorts, ytb_core::db::FEED_LIST_LIMIT, |i| {
                 !matcher.is_video_ng(
                     &i.title,
                     i.channel_title.as_deref(),
@@ -528,7 +528,7 @@ pub async fn mark_read(
 pub fn feed_refresh(
     channel_id: Option<String>,
     poller: State<'_, Arc<FeedPoller>>,
-    meta_resolver: State<'_, Arc<crate::metaresolve::MetaResolver>>,
+    meta_resolver: State<'_, Arc<ytb_core::metaresolve::MetaResolver>>,
 ) -> Result<(), UiError> {
     poller.force_refresh(channel_id.as_deref());
     meta_resolver.wake_manual();
@@ -559,7 +559,7 @@ pub async fn feed_backfill(
     db: State<'_, Db>,
     resolver: State<'_, YtDlpResolver>,
     poller: State<'_, Arc<FeedPoller>>,
-    meta_resolver: State<'_, Arc<crate::metaresolve::MetaResolver>>,
+    meta_resolver: State<'_, Arc<ytb_core::metaresolve::MetaResolver>>,
 ) -> Result<BackfillOutcome, UiError> {
     let channel_id = channel_id.trim().to_string();
     let cid_init = channel_id.clone();
@@ -597,9 +597,9 @@ pub async fn feed_backfill(
                 let ch_title = ch.title.clone();
                 let kind_str = *kind;
                 let ingested = super::run_db(db.inner(), move |db| {
-                    let items: Vec<crate::db::NewVideo> = entries
+                    let items: Vec<ytb_core::db::NewVideo> = entries
                         .iter()
-                        .map(|(id, title, thumb)| crate::db::NewVideo {
+                        .map(|(id, title, thumb)| ytb_core::db::NewVideo {
                             video_id: id,
                             channel_id: &cid_tab,
                             channel_title: &ch_title,

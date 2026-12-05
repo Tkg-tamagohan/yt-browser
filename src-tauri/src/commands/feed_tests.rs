@@ -1,10 +1,10 @@
 use super::{resolve_video_channel_with_timeout, BACKFILL_TABS};
 use crate::commands::test_helpers::write_fake_ytdlp;
-use crate::db::Db;
-use crate::innertube::InnerTube;
-use crate::yt::{YtDlpResolver, SETTING_YTDLP_PATH};
-use crate::ytapi::YtApi;
 use std::time::{Duration, Instant};
+use ytb_core::db::Db;
+use ytb_core::innertube::InnerTube;
+use ytb_core::yt::{YtDlpResolver, SETTING_YTDLP_PATH};
+use ytb_core::ytapi::YtApi;
 
 /// バックフィルの取り込み対象タブ（FR-21・FR-55、仕様決定 AN・CF）。
 /// `/shorts` タブを含み、kind の対応は videos→video・streams→live・
@@ -287,9 +287,9 @@ async fn resolve_video_channel_prefers_ytapi_and_falls_back_to_innertube() {
 #[tokio::test]
 async fn subscribe_channel_handle_prefers_ytapi_and_falls_back() {
     use super::resolve_channel_ref;
-    use crate::model::ChannelRef;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use ytb_core::model::ChannelRef;
 
     let db = Db::connect_in_memory().unwrap();
     let resolver = YtDlpResolver::new(None);

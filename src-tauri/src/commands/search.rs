@@ -6,12 +6,14 @@ use std::sync::Arc;
 use tauri::State;
 
 use super::parse_video_id;
-use crate::db::Db;
 use crate::error::UiError;
-use crate::filter::{Matcher, NgMatcher};
-use crate::model::{is_channel_id, SearchPage, SearchResult};
-use crate::yt::{self, YtDlpResolver};
-use crate::ytapi::{QuotaBucket, YtApi, YtVideoItem, SEARCH_MAX_PAGES_PER_CALL, VIDEOS_BATCH_MAX};
+use ytb_core::db::Db;
+use ytb_core::filter::{Matcher, NgMatcher};
+use ytb_core::model::{is_channel_id, SearchPage, SearchResult};
+use ytb_core::yt::{self, YtDlpResolver};
+use ytb_core::ytapi::{
+    QuotaBucket, YtApi, YtVideoItem, SEARCH_MAX_PAGES_PER_CALL, VIDEOS_BATCH_MAX,
+};
 
 /// `search`（設計書 §3.1、FR-4・FR-100・仕様決定 EF）。
 /// `youtube.api_key` が有効な間は Data API v3 `SearchSession`（`search.list` +
@@ -258,9 +260,9 @@ const SEARCH_FETCH_FACTOR: u32 = 3;
 pub async fn get_related(
     video_id: String,
     db: State<'_, Db>,
-    innertube: State<'_, Arc<crate::innertube::InnerTube>>,
-    ng: State<'_, Arc<crate::filter::NgMatcher>>,
-) -> Result<Vec<crate::model::SearchResult>, UiError> {
+    innertube: State<'_, Arc<ytb_core::innertube::InnerTube>>,
+    ng: State<'_, Arc<ytb_core::filter::NgMatcher>>,
+) -> Result<Vec<ytb_core::model::SearchResult>, UiError> {
     let video_id = parse_video_id(&video_id)?;
     let mut results = innertube.related(&video_id).await?;
     let blocked = super::run_db(db.inner(), |db| Ok(db.blocked_ids()?)).await?;
@@ -289,8 +291,8 @@ pub async fn get_related(
 #[tauri::command]
 pub async fn get_description(
     video_id: String,
-    ytapi: State<'_, Arc<crate::ytapi::YtApi>>,
-    innertube: State<'_, Arc<crate::innertube::InnerTube>>,
+    ytapi: State<'_, Arc<ytb_core::ytapi::YtApi>>,
+    innertube: State<'_, Arc<ytb_core::innertube::InnerTube>>,
 ) -> Result<String, UiError> {
     let video_id = parse_video_id(&video_id)?;
     fetch_description(&video_id, &ytapi, &innertube).await
@@ -298,10 +300,10 @@ pub async fn get_description(
 
 async fn fetch_description(
     video_id: &str,
-    ytapi: &crate::ytapi::YtApi,
-    innertube: &crate::innertube::InnerTube,
+    ytapi: &ytb_core::ytapi::YtApi,
+    innertube: &ytb_core::innertube::InnerTube,
 ) -> Result<String, UiError> {
-    if ytapi.can_use(crate::ytapi::QuotaBucket::Shared) {
+    if ytapi.can_use(ytb_core::ytapi::QuotaBucket::Shared) {
         match ytapi.videos_list(&[video_id]).await {
             Ok(mut map) => {
                 if let Some(item) = map.remove(video_id) {

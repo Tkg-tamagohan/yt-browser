@@ -176,7 +176,7 @@ async fn playlist_import_prefers_ytapi_and_falls_back() {
         "#!/bin/sh\nexit 1\n",
     );
     db.setting_set(
-        crate::yt::SETTING_YTDLP_PATH,
+        ytb_core::yt::SETTING_YTDLP_PATH,
         fail_script.0.to_str().unwrap(),
     )
     .unwrap();
@@ -236,8 +236,11 @@ async fn playlist_import_prefers_ytapi_and_falls_back() {
         "@echo off\r\necho {\"title\":\"Fallback PL\",\"entries\":[{\"id\":\"fbVid000001\",\"title\":\"FB Video\",\"channel_id\":\"UCfb00000000000000000001\",\"channel\":\"FB CH\"}]}\r\n",
         "#!/bin/sh\nprintf '%s\\n' '{\"title\":\"Fallback PL\",\"entries\":[{\"id\":\"fbVid000001\",\"title\":\"FB Video\",\"channel_id\":\"UCfb00000000000000000001\",\"channel\":\"FB CH\"}]}'\n",
     );
-    db.setting_set(crate::yt::SETTING_YTDLP_PATH, ok_script.0.to_str().unwrap())
-        .unwrap();
+    db.setting_set(
+        ytb_core::yt::SETTING_YTDLP_PATH,
+        ok_script.0.to_str().unwrap(),
+    )
+    .unwrap();
 
     // 全件 private / playlists.list 空 / 404 は yt-dlp へフォールバックせず invalid_input
     let e_priv = import_playlist_with(
@@ -424,7 +427,7 @@ async fn playlist_import_persists_sync_meta_and_playlist_sync_appends_diff() {
         "#!/bin/sh\nexit 1\n",
     );
     db.setting_set(
-        crate::yt::SETTING_YTDLP_PATH,
+        ytb_core::yt::SETTING_YTDLP_PATH,
         fail_script.0.to_str().unwrap(),
     )
     .unwrap();
@@ -529,8 +532,11 @@ async fn playlist_import_persists_sync_meta_and_playlist_sync_appends_diff() {
         "@echo off\r\necho {\"title\":\"FB\",\"entries\":[{\"id\":\"fbSync00001\",\"title\":\"FB Sync\",\"channel_id\":\"UCfb00000000000000000001\",\"channel\":\"FB CH\"}]}\r\n",
         "#!/bin/sh\nprintf '%s\\n' '{\"title\":\"FB\",\"entries\":[{\"id\":\"fbSync00001\",\"title\":\"FB Sync\",\"channel_id\":\"UCfb00000000000000000001\",\"channel\":\"FB CH\"}]}'\n",
     );
-    db.setting_set(crate::yt::SETTING_YTDLP_PATH, ok_script.0.to_str().unwrap())
-        .unwrap();
+    db.setting_set(
+        ytb_core::yt::SETTING_YTDLP_PATH,
+        ok_script.0.to_str().unwrap(),
+    )
+    .unwrap();
 
     let err_404 = sync_playlist_with(imported.id, &ytapi, &resolver, &db)
         .await
@@ -595,8 +601,11 @@ async fn playlist_import_persists_sync_meta_and_playlist_sync_appends_diff() {
         "@echo off\r\nif \"%~1\"==\"https://www.youtube.com/watch?v=fbVid000001&list=RDfbVid000001\" (\r\n  echo {\"title\":\"RD\",\"entries\":[{\"id\":\"rdMixVid001\",\"title\":\"RD Mix\",\"channel_id\":\"UCfb00000000000000000001\",\"channel\":\"RD CH\"}]}\r\n  exit /b 0\r\n)\r\nexit /b 1\r\n",
         "#!/bin/sh\nif [ \"$1\" = \"https://www.youtube.com/watch?v=fbVid000001&list=RDfbVid000001\" ]; then\n  printf '%s\\n' '{\"title\":\"RD\",\"entries\":[{\"id\":\"rdMixVid001\",\"title\":\"RD Mix\",\"channel_id\":\"UCfb00000000000000000001\",\"channel\":\"RD CH\"}]}'\n  exit 0\nfi\nexit 1\n",
     );
-    db.setting_set(crate::yt::SETTING_YTDLP_PATH, rd_script.0.to_str().unwrap())
-        .unwrap();
+    db.setting_set(
+        ytb_core::yt::SETTING_YTDLP_PATH,
+        rd_script.0.to_str().unwrap(),
+    )
+    .unwrap();
     let rd_pl = import_playlist_with(
         "https://www.youtube.com/watch?v=fbVid000001&list=RDfbVid000001",
         Some("Radio Mix Sync"),
