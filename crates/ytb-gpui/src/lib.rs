@@ -348,7 +348,7 @@ pub fn run() {
     // バックグラウンドポーラー起動（空 DB / 待機時はアイドル起床 0 回/分）
     rt_handle.spawn(feed_poller.clone().run(shutdown.clone()));
     rt_handle.spawn(Arc::clone(&meta_resolver).run(shutdown.clone()));
-    rt_handle.spawn(live_wait.run(shutdown.clone()));
+    rt_handle.spawn(Arc::clone(&live_wait).run(shutdown.clone()));
 
     let pending_urls = Arc::new(deep_link::PendingOpenUrls::new());
 
@@ -451,6 +451,7 @@ pub fn run() {
         innertube,
         feed_poller,
         meta_resolver,
+        live_wait,
         event_sink: Arc::clone(&event_sink),
         event_rx: event_sink_concrete.subscribe(),
         pending_urls,

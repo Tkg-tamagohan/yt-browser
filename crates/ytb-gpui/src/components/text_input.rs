@@ -28,6 +28,7 @@ actions!(
         Copy,
         Cut,
         Submit,
+        Cancel,
     ]
 );
 
@@ -47,6 +48,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-c", Copy, Some("YtbTextInput")),
         KeyBinding::new("ctrl-x", Cut, Some("YtbTextInput")),
         KeyBinding::new("enter", Submit, Some("YtbTextInput")),
+        KeyBinding::new("escape", Cancel, Some("YtbTextInput")),
     ]);
 }
 
@@ -55,6 +57,7 @@ pub fn bind_keys(cx: &mut App) {
 pub enum TextInputEvent {
     Change(String),
     Submit(String),
+    Cancel,
 }
 
 pub struct TextInput {
@@ -243,6 +246,13 @@ impl TextInput {
             return;
         }
         cx.emit(TextInputEvent::Submit(self.content.to_string()));
+    }
+
+    fn cancel(&mut self, _: &Cancel, _: &mut Window, cx: &mut Context<Self>) {
+        if self.disabled || self.marked_range.is_some() {
+            return;
+        }
+        cx.emit(TextInputEvent::Cancel);
     }
 
     fn on_mouse_down(
@@ -700,6 +710,7 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(Self::cancel))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))

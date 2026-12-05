@@ -315,6 +315,18 @@ impl Db {
         })
     }
 
+    /// UTC からローカル時刻へのオフセット（分）。例: JST は `+540`。
+    pub fn local_tz_offset_minutes(&self) -> Result<i32, DbError> {
+        self.with_read_conn(|conn| {
+            let mins: i64 = conn.query_row(
+                "SELECT CAST((strftime('%s', datetime('now', 'localtime')) - strftime('%s', datetime('now'))) / 60 AS INTEGER)",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(mins as i32)
+        })
+    }
+
     /// 現在のスキーマバージョン（適用済みの最大 version）。
     pub fn schema_version(&self) -> Result<u32, DbError> {
         self.with_read_conn(|conn| {

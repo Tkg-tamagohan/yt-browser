@@ -5,15 +5,21 @@
 //! と下位共有層（`db`・`model`・`util`・`ports`）を一方向に組み合わせる。
 //! 兄弟サブモジュール間の相互参照は持たない。
 
+pub mod bookmark;
 pub mod channel;
 pub mod discovery;
+pub mod livewait;
 pub mod player;
 pub mod playlist;
+pub mod queue;
 
 use thiserror::Error;
 
 use crate::db::Db;
-use crate::model::normalize_video_id;
+use crate::model::{normalize_video_id, VideoRef, MAX_PLAYLIST_NAME_LEN};
+
+/// 動画フィールド文字列（タイトル等）の上限文字数。
+pub const MAX_VIDEO_FIELD_LEN: usize = 1024;
 
 /// 共通ワークフローが返す構造化エラー。
 #[derive(Debug, Error)]
@@ -63,4 +69,27 @@ pub fn parse_video_id(input: &str) -> Result<String, WorkflowError> {
             "YouTube の動画 URL または 11 文字の動画 ID を入力してください",
         )
     })
+}
+
+/// プレイリスト名の検証（トリム・非空・長さ）。
+pub fn validate_playlist_name(name: &str) -> Result<String, WorkflowError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(WorkflowError::invalid_input("プレイリスト名が空です"));
+    }
+    if name.chars().count() > MAX_PLAYLIST_NAME_LEN {
+        return Err(WorkflowError::invalid_input(format!(
+            "プレイリスト名が長すぎます（{MAX_PLAYLIST_NAME_LEN} 文字上限）"
+        )));
+    }
+    Ok(name.to_string())
+}
+
+/// `VideoRef` の入力検証と動画 ID 正規化。
+pub fn validate_video_ref(v: &VideoRef) -> Result<String, WorkflowError> {
+    let id = parse_video_id(&v.video_id)?;
+    if v.title.chars().count() > MAX_VIDEO_FIELD_LEN {
+        return Err(WorkflowError::invalid_input("タイトルが長すぎます"));
+    }
+    Ok(id)
 }

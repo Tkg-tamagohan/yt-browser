@@ -1,6 +1,5 @@
 //! プレイヤー系コマンド（設計書 §3.1）。
 
-use super::parse_video_id;
 use std::sync::Arc;
 
 use crate::error::UiError;
@@ -147,17 +146,7 @@ pub async fn player_set_queue(
     base_seq: Option<u64>,
     players: State<'_, Arc<PlayerManager>>,
 ) -> Result<bool, UiError> {
-    let items = items
-        .into_iter()
-        .map(|i| {
-            parse_video_id(&i.video_id).map(|video_id| QueueArmItem {
-                uid: i.uid,
-                video_id,
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    players
-        .set_queue(instance_id, items, loop_all, base_seq)
+    workflow::player::player_set_queue(instance_id, items, loop_all, base_seq, players.inner())
         .await
         .map_err(UiError::from)
 }
