@@ -4,10 +4,10 @@
 use std::sync::Arc;
 
 use super::{parse_video_id, run_db, validate_playlist_name, validate_video_ref};
-use crate::db::Db;
 use crate::error::UiError;
-use crate::model::{Playlist, PlaylistQueueState, QueueItem, QueueSnapshot, VideoRef};
 use tauri::{AppHandle, Emitter, State};
+use ytb_core::db::Db;
+use ytb_core::model::{Playlist, PlaylistQueueState, QueueItem, QueueSnapshot, VideoRef};
 
 /// `queue_save` に受け付ける項目数の上限。UI 上の積み上げ運用を
 /// 大きく超える入力は誤りとして弾く
@@ -67,7 +67,7 @@ pub async fn queue_save_as_playlist(
     name: String,
     items: Vec<VideoRef>,
     db: State<'_, Db>,
-    meta_resolver: State<'_, Arc<crate::metaresolve::MetaResolver>>,
+    meta_resolver: State<'_, Arc<ytb_core::metaresolve::MetaResolver>>,
     app: AppHandle,
 ) -> Result<Playlist, UiError> {
     let name = validate_playlist_name(&name)?;
@@ -159,8 +159,8 @@ pub async fn video_meta_lookup(
 #[tauri::command]
 pub async fn video_meta_resolve(
     video_id: String,
-    ytapi: State<'_, Arc<crate::ytapi::YtApi>>,
-    innertube: State<'_, Arc<crate::innertube::InnerTube>>,
+    ytapi: State<'_, Arc<ytb_core::ytapi::YtApi>>,
+    innertube: State<'_, Arc<ytb_core::innertube::InnerTube>>,
 ) -> Result<Option<VideoRef>, UiError> {
     let id = parse_video_id(&video_id)?;
     fetch_video_meta(&id, &ytapi, &innertube).await
@@ -168,10 +168,10 @@ pub async fn video_meta_resolve(
 
 async fn fetch_video_meta(
     video_id: &str,
-    ytapi: &crate::ytapi::YtApi,
-    innertube: &crate::innertube::InnerTube,
+    ytapi: &ytb_core::ytapi::YtApi,
+    innertube: &ytb_core::innertube::InnerTube,
 ) -> Result<Option<VideoRef>, UiError> {
-    if ytapi.can_use(crate::ytapi::QuotaBucket::Shared) {
+    if ytapi.can_use(ytb_core::ytapi::QuotaBucket::Shared) {
         match ytapi.videos_list(&[video_id]).await {
             Ok(mut map) => {
                 if let Some(item) = map.remove(video_id) {
@@ -191,11 +191,11 @@ async fn fetch_video_meta(
 #[cfg(test)]
 mod tests {
     use super::fetch_video_meta;
-    use crate::innertube::InnerTube;
-    use crate::ytapi::YtApi;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use ytb_core::innertube::InnerTube;
+    use ytb_core::ytapi::YtApi;
 
     #[tokio::test]
     async fn fetch_video_meta_prefers_ytapi_and_falls_back_to_innertube() {

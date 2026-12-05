@@ -3,9 +3,9 @@
 use tauri::State;
 
 use super::{parse_video_id, run_db};
-use crate::db::{Db, DbError};
 use crate::error::UiError;
-use crate::model::VideoBookmark;
+use ytb_core::db::{Db, DbError};
+use ytb_core::model::VideoBookmark;
 
 /// ラベルの文字数上限（livewait の MAX_WAIT_TEXT_LEN と同じ扱い）。
 const MAX_LABEL_LEN: usize = 1024;

@@ -2,14 +2,14 @@
 
 use tauri::{AppHandle, Emitter, State};
 
-use crate::db::Db;
 use crate::error::UiError;
-use crate::model::{
+use std::sync::Arc;
+use ytb_core::db::Db;
+use ytb_core::model::{
     DbSize, DbStatus, DepStatus, ExportDump, MonitorInfo, SettingChanged, YtDlpStatus,
     MAX_SETTING_KEY_LEN, MAX_SETTING_VALUE_LEN,
 };
-use crate::yt::{self, YtDlpResolver};
-use std::sync::Arc;
+use ytb_core::yt::{self, YtDlpResolver};
 
 /// `ui.shortcuts`（FR-79、仕様決定 DD）。アプリ側キーボード
 /// ショートカットの有効化。on 系のみ有効で、未設定・その他の値は
@@ -51,8 +51,8 @@ pub async fn settings_get(db: State<'_, Db>, key: String) -> Result<Option<Strin
 pub async fn settings_set(
     app: AppHandle,
     db: State<'_, Db>,
-    players: State<'_, crate::mpv::PlayerManager>,
-    ytapi: State<'_, Arc<crate::ytapi::YtApi>>,
+    players: State<'_, Arc<ytb_core::mpv::PlayerManager>>,
+    ytapi: State<'_, Arc<ytb_core::ytapi::YtApi>>,
     key: String,
     value: String,
 ) -> Result<(), UiError> {
@@ -71,24 +71,25 @@ pub async fn settings_set(
     .await?;
     // YouTube Data API キーの変更を即座にホットリロードする（FR-97、仕様決定 EC）。
     // トリム後文字列が変わった場合のみ遮断器・ラッチをリセットする。
-    if key == crate::ytapi::SETTING_YOUTUBE_API_KEY {
+    if key == ytb_core::ytapi::SETTING_YOUTUBE_API_KEY {
         ytapi.on_key_changed(Some(&value));
     }
     // PiP 追従の切替は稼働中のインスタンスへ即時反映する（仕様決定 AL）。
     // emit より先に配っておくと、画面の再読み取り表示と窓の実態が揃う
-    if key == crate::mpv::SETTING_PIP_FIT_ASPECT {
+    if key == ytb_core::mpv::SETTING_PIP_FIT_ASPECT {
         players
-            .set_pip_fit_all(crate::mpv::pip_fit_aspect_enabled(Some(value.clone())))
+            .set_pip_fit_all(ytb_core::mpv::pip_fit_aspect_enabled(Some(value.clone())))
             .await;
     }
     // コミット済みの値を載せて変更を通知する。秘匿設定はイベント経路への露出を
     // 防ぐため空文字へ伏せる（設計書 §3.2、FR-97）。
-    let emit_value =
-        if key == crate::ytapi::SETTING_YOUTUBE_API_KEY || key == crate::yt::SETTING_PO_TOKEN {
-            String::new()
-        } else {
-            value
-        };
+    let emit_value = if key == ytb_core::ytapi::SETTING_YOUTUBE_API_KEY
+        || key == ytb_core::yt::SETTING_PO_TOKEN
+    {
+        String::new()
+    } else {
+        value
+    };
     let _ = app.emit(
         "settings://changed",
         SettingChanged {
@@ -102,17 +103,17 @@ pub async fn settings_set(
 /// YouTube Data API v3 の現在状態（未設定 / 有効 / キー無効 / クォータ上限）を返す（FR-97、仕様決定 EC）。
 #[tauri::command]
 pub async fn ytapi_status(
-    ytapi: State<'_, Arc<crate::ytapi::YtApi>>,
-) -> Result<crate::model::YtApiStatus, UiError> {
+    ytapi: State<'_, Arc<ytb_core::ytapi::YtApi>>,
+) -> Result<ytb_core::model::YtApiStatus, UiError> {
     Ok(ytapi.status())
 }
 
 /// YouTube Data API v3 の接続テスト（`videos.list` 1 unit）を実行する（FR-97、仕様決定 EC）。
 #[tauri::command]
 pub async fn ytapi_test_connection(
-    ytapi: State<'_, Arc<crate::ytapi::YtApi>>,
+    ytapi: State<'_, Arc<ytb_core::ytapi::YtApi>>,
     api_key: Option<String>,
-) -> Result<crate::model::YtApiTestOutcome, UiError> {
+) -> Result<ytb_core::model::YtApiTestOutcome, UiError> {
     Ok(ytapi.test_connection(api_key.as_deref()).await)
 }
 
@@ -150,7 +151,7 @@ pub fn monitor_list(app: AppHandle) -> Vec<MonitorInfo> {
 /// 値は "windows" / "x11" / "wayland" / "other"。Wayland は恒久制限で非対応。
 #[tauri::command]
 pub fn windowing_system() -> &'static str {
-    crate::mpv::windowing_system()
+    ytb_core::mpv::windowing_system()
 }
 
 /// yt-dlp の解決パスとバージョン（設計書 §5 の運用確認用）。
@@ -182,7 +183,7 @@ pub async fn deps_status(
     db: State<'_, Db>,
     resolver: State<'_, YtDlpResolver>,
 ) -> Result<Vec<DepStatus>, UiError> {
-    Ok(crate::deps::collect_deps_status(&db, &resolver).await)
+    Ok(ytb_core::deps::collect_deps_status(&db, &resolver).await)
 }
 
 /// `setup_deps_pending`（FR-75、仕様決定 CZ）。初回起動の依存検出画面を
@@ -190,10 +191,10 @@ pub async fn deps_status(
 #[tauri::command]
 pub async fn setup_deps_pending(db: State<'_, Db>) -> Result<bool, UiError> {
     let raw = super::run_db(db.inner(), |db| {
-        Ok(db.setting_get(crate::deps::SETTING_SETUP_DEPS_SHOWN)?)
+        Ok(db.setting_get(ytb_core::deps::SETTING_SETUP_DEPS_SHOWN)?)
     })
     .await?;
-    Ok(!crate::deps::setup_deps_shown_enabled(raw))
+    Ok(!ytb_core::deps::setup_deps_shown_enabled(raw))
 }
 
 /// `data_export`（FR-62、仕様決定 CM）。`channels`/`categories`/`settings`/
@@ -229,10 +230,10 @@ pub async fn data_import(
     path: String,
     app: AppHandle,
     db: State<'_, Db>,
-    players: State<'_, crate::mpv::PlayerManager>,
-    feed_poller: State<'_, Arc<crate::feed::FeedPoller>>,
-    meta_resolver: State<'_, Arc<crate::metaresolve::MetaResolver>>,
-    ytapi: State<'_, Arc<crate::ytapi::YtApi>>,
+    players: State<'_, Arc<ytb_core::mpv::PlayerManager>>,
+    feed_poller: State<'_, Arc<ytb_core::feed::FeedPoller>>,
+    meta_resolver: State<'_, Arc<ytb_core::metaresolve::MetaResolver>>,
+    ytapi: State<'_, Arc<ytb_core::ytapi::YtApi>>,
 ) -> Result<(), UiError> {
     let path = path.trim().to_string();
     if path.is_empty() {
@@ -250,8 +251,8 @@ pub async fn data_import(
         let dump: ExportDump = serde_json::from_str(&text)
             .map_err(|e| UiError::invalid_input(format!("インポート形式が不正です: {e}")))?;
         let changed = db_owned.import_dump(&dump)?;
-        let pip_fit_raw = db_owned.setting_get(crate::mpv::SETTING_PIP_FIT_ASPECT)?;
-        let ytapi_key = db_owned.setting_get(crate::ytapi::SETTING_YOUTUBE_API_KEY)?;
+        let pip_fit_raw = db_owned.setting_get(ytb_core::mpv::SETTING_PIP_FIT_ASPECT)?;
+        let ytapi_key = db_owned.setting_get(ytb_core::ytapi::SETTING_YOUTUBE_API_KEY)?;
         Ok(ImportOutcome {
             changed,
             pip_fit_raw,
@@ -265,7 +266,7 @@ pub async fn data_import(
     // 稼働中プレイヤーの PiP アスペクト比追従を最新設定（未設定時は既定 true）へ同期する。
     // settings://changed 送出前に配って画面表示と窓の実態を揃える（settings_set と同順）。
     players
-        .set_pip_fit_all(crate::mpv::pip_fit_aspect_enabled(outcome.pip_fit_raw))
+        .set_pip_fit_all(ytb_core::mpv::pip_fit_aspect_enabled(outcome.pip_fit_raw))
         .await;
     for (key, after) in outcome.changed {
         let _ = app.emit(
@@ -362,12 +363,12 @@ mod tests {
     #[test]
     fn local_protected_settings_matches_domain_constants() {
         let expected = [
-            crate::yt::SETTING_PO_TOKEN,
-            crate::yt::SETTING_YTDLP_PATH,
-            crate::mpv::SETTING_MPV_EXTRA_ARGS,
-            crate::deps::SETTING_SETUP_DEPS_SHOWN,
-            crate::ytapi::SETTING_YOUTUBE_API_KEY,
+            ytb_core::yt::SETTING_PO_TOKEN,
+            ytb_core::yt::SETTING_YTDLP_PATH,
+            ytb_core::mpv::SETTING_MPV_EXTRA_ARGS,
+            ytb_core::deps::SETTING_SETUP_DEPS_SHOWN,
+            ytb_core::ytapi::SETTING_YOUTUBE_API_KEY,
         ];
-        assert_eq!(crate::db::export::LOCAL_PROTECTED_SETTINGS, expected);
+        assert_eq!(ytb_core::db::export::LOCAL_PROTECTED_SETTINGS, expected);
     }
 }

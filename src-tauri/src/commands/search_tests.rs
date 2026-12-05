@@ -1,9 +1,9 @@
 use super::fetch_description;
-use crate::innertube::InnerTube;
-use crate::ytapi::YtApi;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use ytb_core::innertube::InnerTube;
+use ytb_core::ytapi::YtApi;
 
 #[tokio::test]
 async fn fetch_description_prefers_ytapi_and_falls_back_to_innertube() {
@@ -201,10 +201,10 @@ async fn spawn_search_mock(
 #[tokio::test]
 async fn search_with_prefers_ytapi_session_and_applies_filters_without_ytdlp() {
     use super::search_with;
-    use crate::db::Db;
-    use crate::filter::Matcher;
-    use crate::model::Filter;
-    use crate::yt::{YtDlpResolver, SETTING_YTDLP_PATH};
+    use ytb_core::db::Db;
+    use ytb_core::filter::Matcher;
+    use ytb_core::model::Filter;
+    use ytb_core::yt::{YtDlpResolver, SETTING_YTDLP_PATH};
 
     let db = Db::connect_in_memory().unwrap();
     // yt-dlp 不在環境でも SearchSession 優先経路が動作することを確認する
@@ -314,10 +314,10 @@ async fn search_with_prefers_ytapi_session_and_applies_filters_without_ytdlp() {
 async fn search_with_keeps_has_more_true_when_2_page_cap_returns_fewer_than_count_with_next_token()
 {
     use super::search_with;
-    use crate::db::Db;
-    use crate::filter::Matcher;
-    use crate::model::Filter;
-    use crate::yt::YtDlpResolver;
+    use ytb_core::db::Db;
+    use ytb_core::filter::Matcher;
+    use ytb_core::model::Filter;
+    use ytb_core::yt::YtDlpResolver;
 
     let db = Db::connect_in_memory().unwrap();
     let matcher = Matcher::rebuild(&[Filter {
@@ -394,11 +394,11 @@ async fn search_with_keeps_has_more_true_when_2_page_cap_returns_fewer_than_coun
 #[tokio::test]
 async fn search_with_falls_back_to_yt_search_and_conditionally_enriches_via_videos_list() {
     use super::search_with;
-    use crate::db::Db;
-    use crate::filter::Matcher;
-    use crate::model::Filter;
-    use crate::yt::{YtDlpResolver, SETTING_YTDLP_PATH};
-    use crate::ytapi::QuotaBucket;
+    use ytb_core::db::Db;
+    use ytb_core::filter::Matcher;
+    use ytb_core::model::Filter;
+    use ytb_core::yt::{YtDlpResolver, SETTING_YTDLP_PATH};
+    use ytb_core::ytapi::QuotaBucket;
 
     let mut jsonl_lines = Vec::with_capacity(60);
     // 0 番目は @handle のみ（channel_id: None）

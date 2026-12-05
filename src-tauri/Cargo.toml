@@ -15,12 +15,11 @@ crate-type = ["rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+ytb-core = { path = "../crates/ytb-core" }
 tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rusqlite = { version = "0.32", features = ["bundled"] }
-thiserror = "2"
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -34,31 +33,11 @@ tokio = { version = "1", features = [
   "time",
 ] }
 url = "2"
-percent-encoding = "2"
-# tauri-plugin-updater と同一の reqwest 0.13 へ揃えて Cargo.lock の重複を解消（Issue #243）。
-# 暗号プロバイダは既存推移依存の rustls + ring を共用し aws-lc-rs を増やさない。
-# 公開 7 日経過ルール確認済み（reqwest 0.13.5: 2026-09-08、rustls 0.23.45: 2026-09-14）。
-# ライセンス: reqwest は MIT OR Apache-2.0、rustls は Apache-2.0 OR ISC OR MIT
-reqwest = { version = "0.13", default-features = false, features = [
-  "gzip",
-  "http2",
-  "json",
-  "query",
-  "rustls-no-provider",
-] }
-rustls = { version = "0.23", default-features = false, features = [
-  "ring",
-  "std",
-  "tls12",
-] }
-roxmltree = "0.20"
-aho-corasick = "1"
 regex = "1"
 tauri-plugin-deep-link = "2.6.1"
 tauri-plugin-single-instance = "2.5.2"
 tauri-plugin-updater = "2.13.2"
 tauri-plugin-process = "2.4.0"
-open = { version = "5", features = ["shellexecute-on-windows"] }
 tauri-plugin-clipboard-manager = "=2.4.1"
 # 新着のデスクトップ通知（FR-58、仕様決定 CI）。公開 7 日経過ルールで
 # 2.8.1（公開 4 日）を避けて 2.8.0 に固定。
@@ -67,23 +46,8 @@ tauri-plugin-notification = "=2.8.0"
 # エクスポート/インポートのファイル選択ダイアログ（FR-62、仕様決定 CM）。
 # ライセンス: Apache-2.0 OR MIT
 tauri-plugin-dialog = "=2.8.4"
-# 診断情報の zip 一括エクスポート（FR-82、仕様決定 DG）。
-# 公開 7 日経過ルールで 4.6.1（2025-09-03 公開）に固定。既定機能は暗号・
-# bzip2・zstd などを連れてくるため無効化し、deflate だけを flate2+zlib-rs
-# （既に lock 済みの依存）で有効にする。ライセンス: MIT
-zip = { version = "=4.6.1", default-features = false, features = [
-  "deflate-flate2-zlib-rs",
-] }
 
 [target."cfg(windows)".dependencies]
-windows-registry = "0.6"
-# mpv 窓の前面化（FR-42、仕様決定 BR）。HWND の特定と前面化 API。
-# ライセンス: MIT OR Apache-2.0
-windows-sys = { version = "0.61", features = [
-  "Win32_Foundation",
-  "Win32_System_Threading",
-  "Win32_UI_WindowsAndMessaging",
-] }
 # 最小化・非表示 60 秒後の WebView2 TrySuspend / Resume（Issue #243・決定 D）。
 # Tauri 2.12.1 / wry 0.57.0 の推移依存とバージョンを完全一致させて型不整合を防ぐ。
 # 公開 7 日経過ルール確認済み（webview2-com 0.39.1: 2026-03-11、windows-core 0.62.2: 2025-10-06）。
@@ -91,22 +55,7 @@ windows-sys = { version = "0.61", features = [
 webview2-com = "=0.39.1"
 windows-core = "=0.62.2"
 
-[target.'cfg(target_os = "linux")'.dependencies]
-# mpv 窓の前面化（FR-42、仕様決定 BR）。X11 で `window-id` の XID へ
-# EWMH `_NET_ACTIVE_WINDOW` を送る。0.14 では純粋 Rust 接続が既定で
-# libxcb 非依存（default-features = false で拡張プロトコルも省く）。
-# ライセンス: MIT OR Apache-2.0
-x11rb = { version = "0.14", default-features = false }
-
 [dev-dependencies]
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
-
-
-# 最適化ガイドライン: https://tauri.app/concept/size/#cargo-configuration
-[profile.release]
-codegen-units = 1
-lto = true
-opt-level = "z"
-panic = "abort"
-strip = true
+ytb-core = { path = "../crates/ytb-core", features = ["test-support"] }

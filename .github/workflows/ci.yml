@@ -87,14 +87,9 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-      - run: cargo fmt --check
-        working-directory: src-tauri
-      - run: cargo clippy --locked --all-targets -- -D warnings
-        working-directory: src-tauri
-      - run: cargo test --locked
-        working-directory: src-tauri
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
 
   # Windows 固有コード（名前付きパイプ IPC 等）の回帰防止。
   # fmt は OS 非依存なので rust ジョブに任せ、clippy と test のみ実行する。
@@ -109,22 +104,16 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-      - run: cargo clippy --locked --all-targets -- -D warnings
-        working-directory: src-tauri
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run Rust lib tests (Common Controls v6 manifest)
         shell: powershell
         run: |
           $sep = [char]0x1f
           $env:CARGO_ENCODED_RUSTFLAGS = "-Clink-arg=/MANIFEST:EMBED${sep}-Clink-arg=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'"
-          cargo test --locked --lib
+          cargo test --workspace --locked --lib
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        working-directory: src-tauri
-      - run: cargo test --locked --bin yt-browser
-        working-directory: src-tauri
-      - run: cargo test --locked --doc
-        working-directory: src-tauri
+      - run: cargo test --locked -p yt-browser --bin yt-browser
+      - run: cargo test --workspace --locked --doc
       - name: PowerShell 5.1 構文と署名スクリプトを検証
         shell: powershell
         run: |

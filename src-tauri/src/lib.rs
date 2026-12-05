@@ -1,26 +1,16 @@
 //! yt-browser アプリケーション本体（設計書 §1.1）。
 //! WebView スレッドは UI 描画と入力だけを持ち、重い処理は Tokio ワーカー側へ置く。
 
-mod chat;
+mod adapters;
 mod commands;
-mod db;
-mod deep_link;
-mod deps;
-mod diag;
 mod error;
-mod feed;
-mod filter;
-mod innertube;
-mod livewait;
-mod metaresolve;
-mod model;
-mod mpv;
-pub mod native_host;
-mod sponsor;
 mod ui;
 mod util;
-mod yt;
-mod ytapi;
+
+pub use ytb_core::native_host;
+use ytb_core::{
+    chat, db, deep_link, feed, filter, innertube, livewait, metaresolve, mpv, ports, yt, ytapi,
+};
 
 use std::path::PathBuf;
 
@@ -104,7 +94,12 @@ pub fn run() {
         // deep link 経由の 2 つ目の起動はここで抑制し、argv の URL を
         // 既存プロセスへ転送する（FR-17、仕様決定 AC）
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
-            deep_link::handle_argv(app, &argv);
+            if let Some(pending) = app.try_state::<std::sync::Arc<deep_link::PendingOpenUrls>>() {
+                let sink = adapters::TauriEventSink::new(app.clone());
+                deep_link::handle_argv(&pending, &sink, &argv);
+            } else {
+                tracing::warn!("PendingOpenUrls 未管理のため single-instance argv を無視");
+            }
         }));
     }
     let app = builder
@@ -196,15 +191,25 @@ pub fn run() {
                 http_clients.standard.clone(),
             ));
             app.manage(ytapi.clone());
+            let event_sink: std::sync::Arc<dyn ports::EventSink> =
+                std::sync::Arc::new(adapters::TauriEventSink::new(app.handle().clone()));
+            let notifier: std::sync::Arc<dyn ports::NotifierPort> =
+                std::sync::Arc::new(adapters::TauriNotifier::new(app.handle().clone()));
+            let popup_window: std::sync::Arc<dyn ports::PopupWindowPort> =
+                std::sync::Arc::new(adapters::TauriPopupWindow::new(app.handle().clone()));
+            let monitor_provider: std::sync::Arc<dyn ports::MonitorProvider> =
+                std::sync::Arc::new(adapters::TauriMonitorProvider::new(app.handle().clone()));
+
             // mpv から chat への直接依存を避けるため、動画離脱時のポップアップ自動クローズは
             // ここでコールバックとして PlayerManager へ注入する（FR-93、仕様決定 DV）
             let popup_close_hook: mpv::VideoEndHook = {
                 let app_handle = app.handle().clone();
+                let hook_popup = std::sync::Arc::clone(&popup_window);
                 let hook_db = db.clone();
                 std::sync::Arc::new(
                     move |video_id, player_closed, video_changed, has_other_player| {
                         chat::popup::handle_player_video_end(
-                            &app_handle,
+                            hook_popup.as_ref(),
                             &hook_db,
                             video_id,
                             player_closed,
@@ -279,8 +284,9 @@ pub fn run() {
                     });
                 })
             };
-            app.manage(mpv::PlayerManager::new(
-                app.handle().clone(),
+            let players = std::sync::Arc::new(mpv::PlayerManager::new(
+                std::sync::Arc::clone(&event_sink),
+                monitor_provider,
                 db.clone(),
                 socket_dir,
                 ytdlp_resolver,
@@ -289,12 +295,15 @@ pub fn run() {
                 http_clients.standard.clone(),
                 popup_close_hook,
                 video_start_hook,
-                mpv::event_pump_boxed,
             ));
+            app.manage(std::sync::Arc::clone(&players));
 
             // NG 評価器の共有所有（chat 表示だけでなくフィード・検索・
             // 関連動画の動画系 NG 判定も通るため chat ではなく filter 配下に置く）。
-            let ng = std::sync::Arc::new(filter::NgMatcher::new(db.clone(), app.handle().clone()));
+            let ng = std::sync::Arc::new(filter::NgMatcher::new(
+                db.clone(),
+                std::sync::Arc::clone(&event_sink),
+            ));
             if let Err(e) = ng.refresh() {
                 tracing::warn!(error = %e, "NG フィルタの初期読み込みに失敗");
             }
@@ -302,7 +311,10 @@ pub fn run() {
 
             // ライブチャットのポーラー（設計書 §6.2）。
             let chat = std::sync::Arc::new(chat::ChatPoller::new(
-                app.handle().clone(),
+                std::sync::Arc::clone(&event_sink),
+                db.clone(),
+                std::sync::Arc::clone(&players),
+                popup_window,
                 innertube.clone(),
                 ng,
             ));
@@ -320,11 +332,9 @@ pub fn run() {
             {
                 let exclude_check: util::webview_suspend::ExcludeCheck = {
                     let app_handle = app.handle().clone();
+                    let players_for_check = std::sync::Arc::clone(&players);
                     std::sync::Arc::new(move || {
-                        let has_player = app_handle
-                            .try_state::<mpv::PlayerManager>()
-                            .is_some_and(|m| m.has_active_players());
-                        if has_player {
+                        if players_for_check.has_active_players() {
                             return true;
                         }
                         app_handle
@@ -358,10 +368,32 @@ pub fn run() {
                 }
             }
 
+            // メタの遅延解決ワーカー（Phase 62、FR-53・FR-56・FR-57・FR-98、
+            // 仕様決定 CD・CG・CH・ED）。投稿日時・kind の欠けた videos 行を
+            // YouTube Data API v3（優先）または InnerTube `player` 応答で後から埋める。
+            // フィードの新規投入時に即時起こされる。
+            let meta_resolver = metaresolve::MetaResolver::new(
+                db.clone(),
+                std::sync::Arc::clone(&event_sink),
+                ytapi.clone(),
+                innertube.clone(),
+                http_clients.no_redirect.clone(),
+            );
+            app.manage(meta_resolver.clone());
+
             // 購読フィードのポーラー（設計書 §1.2）。イベント駆動で期限の来た
             // チャンネルの RSS を条件付き取得する。
-            let poller =
-                feed::FeedPoller::new(db.clone(), app.handle().clone(), http_clients.clone());
+            let meta_wake_hook: feed::MetaWakeHook = {
+                let resolver = std::sync::Arc::clone(&meta_resolver);
+                std::sync::Arc::new(move || resolver.wake_now())
+            };
+            let poller = feed::FeedPoller::new(
+                db.clone(),
+                std::sync::Arc::clone(&event_sink),
+                notifier,
+                meta_wake_hook,
+                http_clients,
+            );
             app.manage(poller.clone());
             let perf_m2_refresh = isolated_perf
                 && std::env::var_os("YB_PERF_M2_REFRESH").is_some_and(|v| v == "1");
@@ -390,21 +422,6 @@ pub fn run() {
                 });
             } else {
                 tauri::async_runtime::spawn(poller.clone().run(shutdown.clone()));
-            }
-
-            // メタの遅延解決ワーカー（Phase 62、FR-53・FR-56・FR-57・FR-98、
-            // 仕様決定 CD・CG・CH・ED）。投稿日時・kind の欠けた videos 行を
-            // YouTube Data API v3（優先）または InnerTube `player` 応答で後から埋める。
-            // フィードの新規投入時に即時起こされる。
-            let meta_resolver = metaresolve::MetaResolver::new(
-                db.clone(),
-                app.handle().clone(),
-                ytapi.clone(),
-                innertube.clone(),
-                http_clients.no_redirect,
-            );
-            app.manage(meta_resolver.clone());
-            if !perf_m2_refresh {
                 tauri::async_runtime::spawn(meta_resolver.run(shutdown.clone()));
             }
 
@@ -413,7 +430,8 @@ pub fn run() {
             // （優先）または InnerTube `player` の放送状態を巡回する。再起動後もそのまま再開される
             let live_wait = livewait::LiveWaitPoller::new(
                 db.clone(),
-                app.handle().clone(),
+                std::sync::Arc::clone(&event_sink),
+                std::sync::Arc::clone(&players),
                 ytapi,
                 innertube,
             );
@@ -443,13 +461,22 @@ pub fn run() {
             // 起動中への転送は single-instance のコールバック側が担う。
             // PendingOpenUrls 登録後に Native Messaging 向けローカル IPC を待ち受ける。
             // 隔離ベンチマーク時は本番の Named Pipe / Unix ソケットと競合しないよう起動しない。
-            app.manage(deep_link::PendingOpenUrls::new());
+            let pending_urls = std::sync::Arc::new(deep_link::PendingOpenUrls::new());
+            app.manage(std::sync::Arc::clone(&pending_urls));
             if !isolated_perf {
-                native_host::start_ipc_listener(app.handle().clone(), &dir);
+                let spawner: native_host::IpcSpawner = std::sync::Arc::new(|fut| {
+                    tauri::async_runtime::spawn(fut);
+                });
+                let ipc_pending = std::sync::Arc::clone(&pending_urls);
+                let ipc_events = std::sync::Arc::clone(&event_sink);
+                let on_url: native_host::IpcUrlHandler = std::sync::Arc::new(move |url| {
+                    deep_link::handle_open_url(&ipc_pending, ipc_events.as_ref(), &url);
+                });
+                native_host::start_ipc_listener(&dir, spawner, on_url);
             }
             if let Ok(Some(urls)) = app.deep_link().get_current() {
                 for url in urls {
-                    deep_link::handle_open_url(app.handle(), url.as_str());
+                    deep_link::handle_open_url(&pending_urls, event_sink.as_ref(), url.as_str());
                 }
             }
             if isolated_perf {
@@ -458,10 +485,9 @@ pub fn run() {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                 {
-                    let app_handle = app.handle().clone();
+                    let m4_players = std::sync::Arc::clone(&players);
                     tauri::async_runtime::spawn(async move {
-                        let players = app_handle.state::<mpv::PlayerManager>();
-                        if let Err(e) = players.play(&vid, 0.0, None, false).await {
+                        if let Err(e) = m4_players.play(&vid, 0.0, None, false).await {
                             tracing::warn!(video_id = %vid, error = %e, "M4 ベンチ再生開始に失敗");
                             util::perf::log_startup_phase("m4_error", util::perf::elapsed_ms(), None);
                         }
@@ -577,7 +603,7 @@ pub fn run() {
             if let Some(shutdown) = handle.try_state::<util::ShutdownToken>() {
                 shutdown.cancel();
             }
-            if let Some(manager) = handle.try_state::<mpv::PlayerManager>() {
+            if let Some(manager) = handle.try_state::<std::sync::Arc<mpv::PlayerManager>>() {
                 tauri::async_runtime::block_on(manager.close_all());
             }
             if let Some(poller) = handle.try_state::<std::sync::Arc<chat::ChatPoller>>() {

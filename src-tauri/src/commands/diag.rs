@@ -3,10 +3,10 @@
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
-use crate::db::Db;
-use crate::diag::{export_bundle, DiagContext};
 use crate::error::UiError;
-use crate::yt::YtDlpResolver;
+use ytb_core::db::Db;
+use ytb_core::diag::{export_bundle, DiagContext};
+use ytb_core::yt::YtDlpResolver;
 
 /// `diag_export`（FR-82、仕様決定 DG）。アプリログ・設定・環境情報を
 /// マスク済みで 1 つの zip にまとめて `path` へ書き出す。
@@ -29,7 +29,8 @@ pub async fn diag_export(
         data_dir: app.path().app_data_dir().ok(),
         config_dir: app.path().config_dir().ok(),
         home_dir: app.path().home_dir().ok(),
-        windowing: crate::mpv::windowing_system(),
+        windowing: ytb_core::mpv::windowing_system(),
+        runtime_version: tauri::VERSION,
     };
     export_bundle(std::path::Path::new(&path), &ctx).await?;
     Ok(())

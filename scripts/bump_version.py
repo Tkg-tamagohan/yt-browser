@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """アプリのバージョンを一括更新する（リリース準備用）。
 
-書き換え対象は 4 箇所:
+書き換え対象は 5 箇所:
   - src-tauri/tauri.conf.json : Tauri が成果物名・updater 判定に使う主バージョン
   - package.json              : フロントエンドのメタデータ
   - src-tauri/Cargo.toml      : Rust パッケージのバージョン（cargo metadata 等が参照）
-  - src-tauri/Cargo.lock      : yt-browser エントリ（cargo で正規に再生成する）
+  - crates/ytb-core/Cargo.toml: コアライブラリのバージョン（diag の CARGO_PKG_VERSION 等）
+  - Cargo.lock                : yt-browser / ytb-core エントリ（cargo で正規に再生成する）
 
 引数は semver。先頭に v が付いていてもよい（保存時は除去する）。
 `latest.json` 側の v 除去は scripts/make_latest_json.py が行うため、
@@ -42,6 +43,7 @@ TARGET_PATTERNS = [
     ("src-tauri/tauri.conf.json", re.compile(r'^(\s*)"version": "[^"]*"')),
     ("package.json", re.compile(r'^(\s*)"version": "[^"]*"')),
     ("src-tauri/Cargo.toml", re.compile(r'^(version = ")[^"]*"')),
+    ("crates/ytb-core/Cargo.toml", re.compile(r'^(version = ")[^"]*"')),
 ]
 
 
@@ -49,62 +51,72 @@ def fail(msg: str) -> NoReturn:
     sys.exit(f"bump_version 失敗: {msg}")
 
 
-CARGO_LOCK_PKG_RE = re.compile(
-    r'(\[\[package\]\]\r?\nname = "yt-browser"\r?\nversion = )"([^"]*)"'
-)
+WORKSPACE_LOCK_PACKAGES = ("yt-browser", "ytb-core")
 
 
-def current_versions_lock(lock_path: Path) -> str | None:
-    """Cargo.lock から yt-browser パッケージの現行バージョンを読む。"""
+def _cargo_lock_pkg_re(pkg: str) -> re.Pattern[str]:
+    return re.compile(
+        rf'(\[\[package\]\]\r?\nname = "{re.escape(pkg)}"\r?\nversion = )"([^"]*)"'
+    )
+
+
+def _read_cargo_toml_version(path: Path) -> str | None:
+    for line in path.read_text(encoding="utf-8").splitlines():
+        m = re.match(r'^version = "([^"]*)"', line)
+        if m:
+            return m.group(1)
+    return None
+
+
+def current_versions_lock(lock_path: Path, pkg: str = "yt-browser") -> str | None:
+    """Cargo.lock から指定パッケージの現行バージョンを読む。"""
     lock_text = lock_path.read_text(encoding="utf-8")
-    m = CARGO_LOCK_PKG_RE.search(lock_text)
+    m = _cargo_lock_pkg_re(pkg).search(lock_text)
     return m.group(2) if m else None
 
 
 def replace_cargo_lock_version(lock_path: Path, version: str) -> None:
-    """cargo update が使えない環境向けに Cargo.lock 内の yt-browser バージョンを書き換える。"""
+    """cargo update が使えない環境向けに Cargo.lock 内のワークスペースパッケージのバージョンを書き換える。"""
     with lock_path.open("r", encoding="utf-8", newline="") as f:
         text = f.read()
-    new_text, count = CARGO_LOCK_PKG_RE.subn(rf'\g<1>"{version}"', text)
-    if count != 1:
-        fail(
-            f"Cargo.lock 内の yt-browser エントリが一意に見つかりません（一致数: {count}）"
-        )
+    new_text = text
+    for pkg in WORKSPACE_LOCK_PACKAGES:
+        new_text, count = _cargo_lock_pkg_re(pkg).subn(rf'\g<1>"{version}"', new_text)
+        if count != 1:
+            fail(
+                f"Cargo.lock 内の {pkg} エントリが一意に見つかりません（一致数: {count}）"
+            )
     with lock_path.open("w", encoding="utf-8", newline="") as f:
         f.write(new_text)
 
 
 def current_versions(root: Path = ROOT) -> dict[str, str | None]:
-    """4 箇所の現行バージョンを読む。"""
+    """ワークスペース内の全バージョン管理箇所の現行バージョンを読む。"""
     conf = json.loads((root / "src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
     pkg = json.loads((root / "package.json").read_text(encoding="utf-8"))
-    cargo = None
-    for line in (root / "src-tauri/Cargo.toml").read_text(encoding="utf-8").splitlines():
-        m = re.match(r'^version = "([^"]*)"', line)
-        if m:
-            cargo = m.group(1)
-            break
-    lock = current_versions_lock(root / "src-tauri/Cargo.lock")
+    cargo = _read_cargo_toml_version(root / "src-tauri/Cargo.toml")
+    core_cargo = _read_cargo_toml_version(root / "crates/ytb-core/Cargo.toml")
+    lock_path = root / "Cargo.lock"
+    lock_app = current_versions_lock(lock_path, "yt-browser")
+    lock_core = current_versions_lock(lock_path, "ytb-core")
     return {
         "tauri.conf.json": conf.get("version"),
         "package.json": pkg.get("version"),
-        "Cargo.toml": cargo,
-        "Cargo.lock": lock,
+        "src-tauri/Cargo.toml": cargo,
+        "crates/ytb-core/Cargo.toml": core_cargo,
+        "Cargo.lock (yt-browser)": lock_app,
+        "Cargo.lock (ytb-core)": lock_core,
     }
 
 
 def update_lock(version: str, root: Path = ROOT) -> None:
-    """Cargo.lock を cargo で再生成する。失敗・cargo 不在時は yt-browser 行だけ直接書き換える。"""
-    # yt-browser はワークスペースのローカルパッケージだが、依存解決には
-    # crates.io の索引・クレートが要るため、キャッシュの無い新規環境では
-    # --offline が失敗する。失敗したらネットワークありで再試行し、
-    # それも通らない環境では yt-browser 自体の version 行だけを直接書き換える
+    """Cargo.lock を cargo で再生成する。失敗・cargo 不在時はワークスペースパッケージ行だけ直接書き換える。"""
     last_err = ""
     for extra in (["--offline"], []):
         try:
             r = subprocess.run(
-                ["cargo", "update", *extra, "-p", "yt-browser"],
-                cwd=root / "src-tauri",
+                ["cargo", "update", *extra, "-p", "yt-browser", "-p", "ytb-core"],
+                cwd=root,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -119,7 +131,7 @@ def update_lock(version: str, root: Path = ROOT) -> None:
         f"警告: cargo update に失敗したため Cargo.lock を直接更新します: {last_err.strip()}",
         file=sys.stderr,
     )
-    replace_cargo_lock_version(root / "src-tauri/Cargo.lock", version)
+    replace_cargo_lock_version(root / "Cargo.lock", version)
 
 
 def bump(version: str, root: Path = ROOT, use_cargo: bool = True) -> None:
@@ -148,7 +160,7 @@ def bump(version: str, root: Path = ROOT, use_cargo: bool = True) -> None:
         if use_cargo:
             update_lock(version, root=root)
         else:
-            replace_cargo_lock_version(root / "src-tauri/Cargo.lock", version)
+            replace_cargo_lock_version(root / "Cargo.lock", version)
     except SystemExit:
         for path, text in originals.items():
             with path.open("w", encoding="utf-8", newline="") as f:
@@ -157,13 +169,13 @@ def bump(version: str, root: Path = ROOT, use_cargo: bool = True) -> None:
 
 
 def check_versions(expect_tag: str | None = None, root: Path = ROOT) -> str:
-    """4 箇所の一致および任意のタグ文字列との一致を確認して現行バージョンを返す。"""
+    """全バージョン管理箇所の一致および任意のタグ文字列との一致を確認して現行バージョンを返す。"""
     versions = current_versions(root=root)
     for name, v in versions.items():
         print(f"  {name}: {v}")
     if not all(versions.values()) or len(set(versions.values())) != 1:
         fail("バージョンが揃っていません")
-    actual = versions["Cargo.lock"]
+    actual = versions["Cargo.lock (yt-browser)"]
     assert actual is not None
     if expect_tag is not None:
         if not expect_tag.startswith("v") or not SEMVER.match(expect_tag):
@@ -173,9 +185,9 @@ def check_versions(expect_tag: str | None = None, root: Path = ROOT) -> str:
             fail(
                 f"タグ {expect_tag}（期待 {expected}）とファイルバージョン {actual} が一致しません"
             )
-        print(f"OK: 4 箇所すべて {actual}（タグ {expect_tag} と一致）")
+        print(f"OK: 全箇所 {actual}（タグ {expect_tag} と一致）")
     else:
-        print(f"OK: 4 箇所すべて {actual}")
+        print(f"OK: 全箇所 {actual}")
     return actual
 
 
