@@ -181,6 +181,7 @@ impl WebviewSuspendState {
 
     /// 指定世代が現在 `Suspending` フェーズのまま維持されているか確認する。
     /// UI スレッド上の `with_webview` 突入直後に世代レースを検出するために使う。
+    #[cfg(any(windows, test))]
     pub(crate) fn is_suspending_generation(&self, generation: u64) -> bool {
         matches!(
             lock(&self.inner).phase,
