@@ -63,6 +63,7 @@ SRC_TAURI = ROOT / "src-tauri" / "src"
 SRC_TAURI_TESTS = ROOT / "src-tauri" / "tests"
 SRC_YTB_CORE = ROOT / "crates" / "ytb-core" / "src"
 SRC_YTB_CORE_TESTS = ROOT / "crates" / "ytb-core" / "tests"
+SRC_YTB_GPUI = ROOT / "crates" / "ytb-gpui" / "src"
 SRC_FRONTEND = ROOT / "src"
 EXTENSION_DIR = ROOT / "extension"
 TAURI_CONF = ROOT / "src-tauri" / "tauri.conf.json"
@@ -446,10 +447,12 @@ def single_string_literal(arg: str) -> str | None:
 
 
 def _rust_src_files(src_tauri: Path) -> list[Path]:
-    """Rust ソース一覧を返す。既定ルート時は `crates/ytb-core/src` も含める。"""
+    """Rust ソース一覧を返す。既定ルート時は `crates/ytb-core/src` と `crates/ytb-gpui/src` も含める。"""
     files: list[Path] = []
     if src_tauri == SRC_TAURI and SRC_YTB_CORE.is_dir():
         files += iter_files(SRC_YTB_CORE, (".rs",))
+    if src_tauri == SRC_TAURI and SRC_YTB_GPUI.is_dir():
+        files += iter_files(SRC_YTB_GPUI, (".rs",))
     if src_tauri.is_dir():
         files += iter_files(src_tauri, (".rs",))
     return files
@@ -470,8 +473,11 @@ def check_events(
     ]
     for path in targets:
         # EventSink の転送ラッパ（adapters.rs / ports.rs）は動的イベント名を受け取る
-        # 定義・転送箇所であり、実際の送出サイト側（emit_event 呼び出し）で検証する
-        if path.name in ("adapters.rs", "ports.rs"):
+        # 定義・転送箇所であり、実際の送出サイト側（emit_event 呼び出し）で検証する。
+        # また crates/ytb-gpui の GPUI EventEmitter::emit は Tauri IPC イベントではないため除外する。
+        if path.name in ("adapters.rs", "ports.rs") or (
+            SRC_YTB_GPUI in path.parents
+        ):
             continue
         text = strip_comments(read_text(path), path.suffix)
         rust = path.suffix == ".rs"

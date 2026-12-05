@@ -88,8 +88,8 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      - run: cargo clippy --workspace --exclude ytb-gpui --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --exclude ytb-gpui --locked
 
   # Windows 固有コード（名前付きパイプ IPC 等）の回帰防止。
   # fmt は OS 非依存なので rust ジョブに任せ、clippy と test のみ実行する。
@@ -105,14 +105,16 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Run Rust lib tests (Common Controls v6 manifest)
+      - name: Run Rust lib tests (Common Controls v6 manifest for Tauri/core)
         shell: powershell
         run: |
           $sep = [char]0x1f
           $env:CARGO_ENCODED_RUSTFLAGS = "-Clink-arg=/MANIFEST:EMBED${sep}-Clink-arg=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'"
-          cargo test --workspace --locked --lib
+          cargo test --workspace --exclude ytb-gpui --locked --lib
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - run: cargo test --locked -p ytb-gpui --lib
       - run: cargo test --locked -p yt-browser --bin yt-browser
+      - run: cargo test --locked -p ytb-gpui --bin yt-browser-gpui
       - run: cargo test --workspace --locked --doc
       - name: PowerShell 5.1 構文と署名スクリプトを検証
         shell: powershell

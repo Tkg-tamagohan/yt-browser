@@ -141,12 +141,14 @@ def summarize_m3_run(records: list[dict[str, Any]]) -> dict[str, float | None]:
         "setup_done_ms": None,
         "dom_content_loaded_ms": None,
         "dom_content_loaded_client_ms": None,
+        "first_frame_ms": None,
     }
     key_map = {
         "setup_start": "setup_start_ms",
         "db_ready": "db_ready_ms",
         "setup_done": "setup_done_ms",
         "dom_content_loaded": "dom_content_loaded_ms",
+        "first_frame": "first_frame_ms",
     }
     for rec in records:
         if rec.get("event") != "startup":
@@ -523,10 +525,11 @@ class WireCountingProxy:
 # ---------------------------------------------------------------------------
 
 
-def release_binary_path(override: str | None = None) -> Path:
+def release_binary_path(override: str | None = None, target: str = "tauri") -> Path:
     if override:
         return Path(override).resolve()
-    name = "yt-browser.exe" if os.name == "nt" else "yt-browser"
+    base = "yt-browser-gpui" if target == "gpui" else "yt-browser"
+    name = f"{base}.exe" if os.name == "nt" else base
     return ROOT / "target" / "release" / name
 
 
@@ -784,14 +787,21 @@ def _bootstrap_db(binary: Path, data_dir: Path, log_file: Path, timeout_sec: flo
 # ---------------------------------------------------------------------------
 
 
-def measure_m1(binary: Path, skip_build: bool = False) -> dict[str, Any]:
+def measure_m1(binary: Path, skip_build: bool = False, target: str = "tauri") -> dict[str, Any]:
     """M1: release ビルド後の strip 済みバイナリ容量と `cargo bloat --release -n 30`。"""
     if not skip_build:
-        subprocess.run(
-            ["cargo", "build", "--release", "--features", "tauri/custom-protocol"],
-            cwd=str(SRC_TAURI),
-            check=True,
-        )
+        if target == "gpui":
+            subprocess.run(
+                ["cargo", "build", "--release", "-p", "ytb-gpui"],
+                cwd=str(ROOT),
+                check=True,
+            )
+        else:
+            subprocess.run(
+                ["cargo", "build", "--release", "--features", "tauri/custom-protocol"],
+                cwd=str(SRC_TAURI),
+                check=True,
+            )
     if not binary.exists():
         return {"status": "error", "error": f"リリースバイナリが見つからない: {binary}"}
 
@@ -799,9 +809,15 @@ def measure_m1(binary: Path, skip_build: bool = False) -> dict[str, Any]:
     bloat_output: str | None = None
     bloat_note: str | None = None
     if shutil.which("cargo-bloat") is not None:
+        bloat_cmd = (
+            ["cargo", "bloat", "--release", "-p", "ytb-gpui", "--bin", "yt-browser-gpui", "-n", "30"]
+            if target == "gpui"
+            else ["cargo", "bloat", "--release", "-n", "30"]
+        )
+        bloat_cwd = str(ROOT) if target == "gpui" else str(SRC_TAURI)
         res = subprocess.run(
-            ["cargo", "bloat", "--release", "-n", "30"],
-            cwd=str(SRC_TAURI),
+            bloat_cmd,
+            cwd=bloat_cwd,
             capture_output=True,
             text=True,
         )
@@ -1049,11 +1065,18 @@ def measure_m2(
     }
 
 
-def measure_m3(binary: Path, runs: int = 5, timeout_sec: float = 30.0) -> dict[str, Any]:
-    """M3: コールド起動〜`setup_start`/`db_ready`/`setup_done`〜`DOMContentLoaded`（5 回中央値）。"""
+def measure_m3(
+    binary: Path,
+    runs: int = 5,
+    timeout_sec: float = 30.0,
+    target: str = "tauri",
+) -> dict[str, Any]:
+    """M3: コールド起動〜`setup_start`/`db_ready`/`setup_done`〜初回描画完了（5 回中央値）。"""
     if not binary.exists():
         return {"status": "error", "error": f"リリースバイナリが見つからない: {binary}"}
 
+    ready_phase = "first_frame" if target == "gpui" else "dom_content_loaded"
+    ready_key = "first_frame_ms" if target == "gpui" else "dom_content_loaded_ms"
     per_run: list[dict[str, Any]] = []
     errors: list[str] = []
     with tempfile.TemporaryDirectory(prefix="yb-bench-m3-", ignore_cleanup_errors=True) as tmp:
@@ -1067,35 +1090,36 @@ def measure_m3(binary: Path, runs: int = 5, timeout_sec: float = 30.0) -> dict[s
                 reached, records = _wait_for_perf_event(
                     log_file,
                     lambda r: r.get("event") == "startup"
-                    and (r.get("data") or {}).get("phase") == "dom_content_loaded",
+                    and (r.get("data") or {}).get("phase") == ready_phase,
                     timeout_sec=timeout_sec,
                     proc=proc,
                 )
                 exit_code = proc.poll()
                 summary = summarize_m3_run(records)
                 per_run.append({"run": i + 1, "reached": reached, "exit_code": exit_code, **summary})
-                if not reached or summary["dom_content_loaded_ms"] is None:
+                if not reached or summary[ready_key] is None:
                     errors.append(
-                        f"run {i + 1}: dom_content_loaded 未到達 (exit_code={exit_code})"
+                        f"run {i + 1}: {ready_phase} 未到達 (exit_code={exit_code})"
                     )
             finally:
                 _kill_perf_tree(proc)
                 time.sleep(1.0)
 
-    dom_vals = [
-        r["dom_content_loaded_ms"]
+    ready_vals = [
+        r[ready_key]
         for r in per_run
-        if r["dom_content_loaded_ms"] is not None
+        if r[ready_key] is not None
     ]
-    if len(dom_vals) < runs:
+    if len(ready_vals) < runs:
         return {
             "status": "error",
-            "error": "; ".join(errors) or f"有効サンプル不足 ({len(dom_vals)}/{runs})",
+            "error": "; ".join(errors) or f"有効サンプル不足 ({len(ready_vals)}/{runs})",
             "runs": per_run,
         }
 
-    return {
+    result: dict[str, Any] = {
         "status": "ok",
+        "ready_phase": ready_phase,
         "runs": per_run,
         "median_setup_start_ms": median_or_none(
             [r["setup_start_ms"] for r in per_run if r["setup_start_ms"] is not None]
@@ -1106,8 +1130,12 @@ def measure_m3(binary: Path, runs: int = 5, timeout_sec: float = 30.0) -> dict[s
         "median_setup_done_ms": median_or_none(
             [r["setup_done_ms"] for r in per_run if r["setup_done_ms"] is not None]
         ),
-        "median_dom_content_loaded_ms": median_or_none(dom_vals),
     }
+    if target == "gpui":
+        result["median_first_frame_ms"] = median_or_none(ready_vals)
+    else:
+        result["median_dom_content_loaded_ms"] = median_or_none(ready_vals)
+    return result
 
 
 def measure_m4(
@@ -1318,11 +1346,13 @@ def measure_m7(
     binary: Path,
     runs: int = 3,
     wait_sec: float = 60.0,
+    target: str = "tauri",
 ) -> dict[str, Any]:
     """M7: 最小化・非表示 `wait_sec` 秒後の待機合計メモリ（3 回中央値）。"""
     if not binary.exists():
         return {"status": "error", "error": f"リリースバイナリが見つからない: {binary}"}
 
+    ready_phase = "first_frame" if target == "gpui" else "dom_content_loaded"
     per_run: list[dict[str, Any]] = []
     errors: list[str] = []
     with tempfile.TemporaryDirectory(prefix="yb-bench-m7-", ignore_cleanup_errors=True) as tmp:
@@ -1336,13 +1366,13 @@ def measure_m7(
                 reached, _ = _wait_for_perf_event(
                     log_file,
                     lambda r: r.get("event") == "startup"
-                    and (r.get("data") or {}).get("phase") == "dom_content_loaded",
+                    and (r.get("data") or {}).get("phase") == ready_phase,
                     timeout_sec=30.0,
                     proc=proc,
                 )
                 if not reached or proc.poll() is not None:
                     errors.append(
-                        f"run {i + 1}: dom_content_loaded 未到達 (exit_code={proc.poll()})"
+                        f"run {i + 1}: {ready_phase} 未到達 (exit_code={proc.poll()})"
                     )
                     continue
                 time.sleep(2.0)
@@ -1441,12 +1471,18 @@ def format_markdown_summary(report: dict[str, Any]) -> str:
 
     m3 = metrics.get("m3")
     if m3:
-        val = (
-            f"DOMContentLoaded {m3.get('median_dom_content_loaded_ms')} ms "
-            f"(db_ready {m3.get('median_db_ready_ms')} ms / setup_done {m3.get('median_setup_done_ms')} ms)"
-            if m3.get("median_dom_content_loaded_ms") is not None
-            else "-"
-        )
+        if m3.get("median_first_frame_ms") is not None:
+            val = (
+                f"first_frame {m3.get('median_first_frame_ms')} ms "
+                f"(db_ready {m3.get('median_db_ready_ms')} ms / setup_done {m3.get('median_setup_done_ms')} ms)"
+            )
+        elif m3.get("median_dom_content_loaded_ms") is not None:
+            val = (
+                f"DOMContentLoaded {m3.get('median_dom_content_loaded_ms')} ms "
+                f"(db_ready {m3.get('median_db_ready_ms')} ms / setup_done {m3.get('median_setup_done_ms')} ms)"
+            )
+        else:
+            val = "-"
         row("M3", m3, val, m3.get("error") or f"runs={len(m3.get('runs') or [])}")
 
     m4 = metrics.get("m4")
@@ -1526,6 +1562,12 @@ def main() -> int:
     parser.add_argument("--output", default=None, help="JSON レポート出力先パス")
     parser.add_argument("--markdown", default=None, help="Markdown サマリ出力先パス")
     parser.add_argument("--skip-build", action="store_true", help="M1 の cargo build --release を省略")
+    parser.add_argument(
+        "--target",
+        choices=("tauri", "gpui"),
+        default="tauri",
+        help="計測対象バイナリ種別（tauri / gpui。既定: tauri）",
+    )
     parser.add_argument("--binary", default=None, help="リリースバイナリの明示パス")
     parser.add_argument("--m2-runs", type=int, default=3)
     parser.add_argument("--m2-mock", action="store_true", help="M2 をローカルモック HTTP サーバで計測")
@@ -1545,7 +1587,7 @@ def main() -> int:
         print(f"引数エラー: {e}", file=sys.stderr)
         return 2
 
-    binary = release_binary_path(args.binary)
+    binary = release_binary_path(args.binary, target=args.target)
     report: dict[str, Any] = {
         "meta": {
             "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -1553,19 +1595,24 @@ def main() -> int:
             "os_release": platform.release(),
             "arch": platform.machine(),
             "python": platform.python_version(),
+            "target": args.target,
             "binary": str(binary),
         },
         "metrics": {},
     }
 
     if "m1" in selected:
-        report["metrics"]["m1"] = measure_m1(binary, skip_build=args.skip_build)
+        report["metrics"]["m1"] = measure_m1(
+            binary, skip_build=args.skip_build, target=args.target
+        )
     if "m2" in selected:
         report["metrics"]["m2"] = measure_m2(
             binary=binary, runs=args.m2_runs, mock=args.m2_mock
         )
     if "m3" in selected:
-        report["metrics"]["m3"] = measure_m3(binary, runs=args.m3_runs)
+        report["metrics"]["m3"] = measure_m3(
+            binary, runs=args.m3_runs, target=args.target
+        )
     if "m4" in selected:
         report["metrics"]["m4"] = measure_m4(
             binary=binary, video_id=args.m4_video_id, runs=args.m4_runs
@@ -1578,7 +1625,7 @@ def main() -> int:
         report["metrics"]["m6"] = measure_m6(binary, runs=args.m6_runs)
     if "m7" in selected:
         report["metrics"]["m7"] = measure_m7(
-            binary, runs=args.m7_runs, wait_sec=args.m7_wait
+            binary, runs=args.m7_runs, wait_sec=args.m7_wait, target=args.target
         )
 
     md = format_markdown_summary(report)

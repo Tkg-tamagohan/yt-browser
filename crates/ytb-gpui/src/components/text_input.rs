@@ -1,18 +1,19 @@
-// gpui 単体構成用の最小テキスト入力コンポーネント。
-// EntityInputHandler を実装し、Windows の MS-IME かな漢字変換（未確定下線・変換候補位置・確定・削除）を検証する。
+//! 最小自社テキスト入力コンポーネント（Windows MS-IME かな漢字変換・選択・コピペ・Enter 確定・無効状態・テーマ対応）。
 
 use std::ops::Range;
 
 use gpui::{
-    actions, div, fill, point, prelude::*, px, relative, rgb, rgba, size, App, Bounds,
-    ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, FocusHandle, Focusable, GlobalElementId, IntoElement, KeyBinding,
-    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
-    ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window,
+    actions, div, fill, point, prelude::*, px, relative, size, App, Bounds, ClipboardItem, Context,
+    CursorStyle, Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter,
+    FocusHandle, Focusable, GlobalElementId, IntoElement, KeyBinding, LayoutId, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine,
+    SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window,
 };
 
+use crate::theme::Theme;
+
 actions!(
-    spike_input,
+    ytb_text_input,
     [
         Backspace,
         Delete,
@@ -26,40 +27,54 @@ actions!(
         Paste,
         Copy,
         Cut,
+        Submit,
     ]
 );
 
+/// `TextInput` 用のキーバインドを GPUI アプリケーションへ登録する。
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("backspace", Backspace, Some("SpikeInput")),
-        KeyBinding::new("delete", Delete, Some("SpikeInput")),
-        KeyBinding::new("left", Left, Some("SpikeInput")),
-        KeyBinding::new("right", Right, Some("SpikeInput")),
-        KeyBinding::new("shift-left", SelectLeft, Some("SpikeInput")),
-        KeyBinding::new("shift-right", SelectRight, Some("SpikeInput")),
-        KeyBinding::new("ctrl-a", SelectAll, Some("SpikeInput")),
-        KeyBinding::new("home", Home, Some("SpikeInput")),
-        KeyBinding::new("end", End, Some("SpikeInput")),
-        KeyBinding::new("ctrl-v", Paste, Some("SpikeInput")),
-        KeyBinding::new("ctrl-c", Copy, Some("SpikeInput")),
-        KeyBinding::new("ctrl-x", Cut, Some("SpikeInput")),
+        KeyBinding::new("backspace", Backspace, Some("YtbTextInput")),
+        KeyBinding::new("delete", Delete, Some("YtbTextInput")),
+        KeyBinding::new("left", Left, Some("YtbTextInput")),
+        KeyBinding::new("right", Right, Some("YtbTextInput")),
+        KeyBinding::new("shift-left", SelectLeft, Some("YtbTextInput")),
+        KeyBinding::new("shift-right", SelectRight, Some("YtbTextInput")),
+        KeyBinding::new("ctrl-a", SelectAll, Some("YtbTextInput")),
+        KeyBinding::new("home", Home, Some("YtbTextInput")),
+        KeyBinding::new("end", End, Some("YtbTextInput")),
+        KeyBinding::new("ctrl-v", Paste, Some("YtbTextInput")),
+        KeyBinding::new("ctrl-c", Copy, Some("YtbTextInput")),
+        KeyBinding::new("ctrl-x", Cut, Some("YtbTextInput")),
+        KeyBinding::new("enter", Submit, Some("YtbTextInput")),
     ]);
+}
+
+/// `TextInput` が発行するイベント。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextInputEvent {
+    Change(String),
+    Submit(String),
 }
 
 pub struct TextInput {
     focus_handle: FocusHandle,
-    pub content: SharedString,
+    content: SharedString,
     placeholder: SharedString,
     selected_range: Range<usize>,
     selection_reversed: bool,
-    pub marked_range: Option<Range<usize>>,
+    marked_range: Option<Range<usize>>,
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
+    disabled: bool,
+    theme: Theme,
 }
 
+impl EventEmitter<TextInputEvent> for TextInput {}
+
 impl TextInput {
-    pub fn new(cx: &mut Context<Self>, placeholder: impl Into<SharedString>) -> Self {
+    pub fn new(cx: &mut Context<Self>, placeholder: impl Into<SharedString>, theme: Theme) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
             content: "".into(),
@@ -70,10 +85,55 @@ impl TextInput {
             last_layout: None,
             last_bounds: None,
             is_selecting: false,
+            disabled: false,
+            theme,
         }
     }
 
+    pub fn text(&self) -> &str {
+        self.content.as_ref()
+    }
+
+    pub fn set_text(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.content = text.into();
+        let len = self.content.len();
+        self.selected_range = len..len;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        cx.notify();
+    }
+
+    pub fn set_placeholder(
+        &mut self,
+        placeholder: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.placeholder = placeholder.into();
+        cx.notify();
+    }
+
+    pub fn set_disabled(&mut self, disabled: bool, cx: &mut Context<Self>) {
+        self.disabled = disabled;
+        if disabled {
+            self.is_selecting = false;
+            self.marked_range = None;
+        }
+        cx.notify();
+    }
+
+    pub fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+
+    pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        self.theme = theme;
+        cx.notify();
+    }
+
     fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
+        if self.disabled {
+            return;
+        }
         if self.selected_range.is_empty() {
             self.move_to(self.previous_boundary(self.cursor_offset()), cx);
         } else {
@@ -82,6 +142,9 @@ impl TextInput {
     }
 
     fn right(&mut self, _: &Right, _: &mut Window, cx: &mut Context<Self>) {
+        if self.disabled {
+            return;
+        }
         if self.selected_range.is_empty() {
             self.move_to(self.next_boundary(self.selected_range.end), cx);
         } else {
@@ -90,27 +153,45 @@ impl TextInput {
     }
 
     fn select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
+        if self.disabled {
+            return;
+        }
         self.select_to(self.previous_boundary(self.cursor_offset()), cx);
     }
 
     fn select_right(&mut self, _: &SelectRight, _: &mut Window, cx: &mut Context<Self>) {
+        if self.disabled {
+            return;
+        }
         self.select_to(self.next_boundary(self.cursor_offset()), cx);
     }
 
     fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        if self.disabled {
+            return;
+        }
         self.move_to(0, cx);
         self.select_to(self.content.len(), cx);
     }
 
     fn home(&mut self, _: &Home, _: &mut Window, cx: &mut Context<Self>) {
+        if self.disabled {
+            return;
+        }
         self.move_to(0, cx);
     }
 
     fn end(&mut self, _: &End, _: &mut Window, cx: &mut Context<Self>) {
+        if self.disabled {
+            return;
+        }
         self.move_to(self.content.len(), cx);
     }
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
+        if self.disabled {
+            return;
+        }
         if self.selected_range.is_empty() {
             self.select_to(self.previous_boundary(self.cursor_offset()), cx);
         }
@@ -118,6 +199,9 @@ impl TextInput {
     }
 
     fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
+        if self.disabled {
+            return;
+        }
         if self.selected_range.is_empty() {
             self.select_to(self.next_boundary(self.cursor_offset()), cx);
         }
@@ -125,8 +209,12 @@ impl TextInput {
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        if self.disabled {
+            return;
+        }
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.replace_text_in_range(None, &text.replace('\n', " "), window, cx);
+            let single_line = text.replace(['\r', '\n'], " ");
+            self.replace_text_in_range(None, &single_line, window, cx);
         }
     }
 
@@ -139,6 +227,9 @@ impl TextInput {
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        if self.disabled {
+            return;
+        }
         if !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
@@ -147,12 +238,22 @@ impl TextInput {
         }
     }
 
+    fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
+        if self.disabled || self.marked_range.is_some() {
+            return;
+        }
+        cx.emit(TextInputEvent::Submit(self.content.to_string()));
+    }
+
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.disabled {
+            return;
+        }
         self.is_selecting = true;
         window.focus(&self.focus_handle);
         if event.modifiers.shift {
@@ -167,13 +268,14 @@ impl TextInput {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.is_selecting {
+        if self.is_selecting && !self.disabled {
             self.select_to(self.index_for_mouse_position(event.position), cx);
         }
     }
 
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
         self.selected_range = offset..offset;
+        self.selection_reversed = false;
         cx.notify();
     }
 
@@ -215,30 +317,8 @@ impl TextInput {
         cx.notify();
     }
 
-    fn offset_from_utf16(&self, offset: usize) -> usize {
-        let mut utf8_offset = 0;
-        let mut utf16_count = 0;
-        for ch in self.content.chars() {
-            if utf16_count >= offset {
-                break;
-            }
-            utf16_count += ch.len_utf16();
-            utf8_offset += ch.len_utf8();
-        }
-        utf8_offset
-    }
-
     fn offset_to_utf16(&self, offset: usize) -> usize {
-        let mut utf16_offset = 0;
-        let mut utf8_count = 0;
-        for ch in self.content.chars() {
-            if utf8_count >= offset {
-                break;
-            }
-            utf8_count += ch.len_utf8();
-            utf16_offset += ch.len_utf16();
-        }
-        utf16_offset
+        offset_to_utf16_in(self.content.as_ref(), offset)
     }
 
     fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
@@ -246,7 +326,7 @@ impl TextInput {
     }
 
     fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
-        self.offset_from_utf16(range_utf16.start)..self.offset_from_utf16(range_utf16.end)
+        range_from_utf16_in(self.content.as_ref(), range_utf16)
     }
 
     fn previous_boundary(&self, offset: usize) -> usize {
@@ -311,6 +391,9 @@ impl EntityInputHandler for TextInput {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.disabled {
+            return;
+        }
         let range = range_utf16
             .as_ref()
             .map(|r| self.range_from_utf16(r))
@@ -322,7 +405,9 @@ impl EntityInputHandler for TextInput {
                 .into();
         let new_cursor = range.start + new_text.len();
         self.selected_range = new_cursor..new_cursor;
+        self.selection_reversed = false;
         self.marked_range.take();
+        cx.emit(TextInputEvent::Change(self.content.to_string()));
         cx.notify();
     }
 
@@ -334,6 +419,9 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.disabled {
+            return;
+        }
         let range = range_utf16
             .as_ref()
             .map(|r| self.range_from_utf16(r))
@@ -348,11 +436,8 @@ impl EntityInputHandler for TextInput {
         } else {
             self.marked_range = None;
         }
-        self.selected_range = new_selected_range_utf16
-            .as_ref()
-            .map(|r| self.range_from_utf16(r))
-            .map(|new_range| new_range.start + range.start..new_range.end + range.start)
-            .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
+        self.selected_range =
+            compute_marked_selection_utf8(range.start, new_text, new_selected_range_utf16.as_ref());
         cx.notify();
     }
 
@@ -388,7 +473,7 @@ impl EntityInputHandler for TextInput {
         if last_layout.text != self.content {
             return None;
         }
-        let utf8_index = last_layout.index_for_x(pt.x - line_point.x)?;
+        let utf8_index = last_layout.index_for_x(line_point.x)?;
         Some(self.offset_to_utf16(utf8_index))
     }
 }
@@ -449,12 +534,16 @@ impl Element for TextElement {
         let content = input.content.clone();
         let selected_range = input.selected_range.clone();
         let cursor = input.cursor_offset();
+        let theme = input.theme;
+        let disabled = input.disabled;
         let style = window.text_style();
 
         let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), rgb(0x64748b).into())
+            (input.placeholder.clone(), theme.fg_muted)
+        } else if disabled {
+            (content, theme.fg_muted)
         } else {
-            (content, style.color)
+            (content, theme.fg_strong)
         };
 
         let run = TextRun {
@@ -474,7 +563,7 @@ impl Element for TextElement {
                 TextRun {
                     len: marked_range.end.saturating_sub(marked_range.start),
                     underline: Some(UnderlineStyle {
-                        color: Some(rgb(0x38bdf8).into()),
+                        color: Some(theme.accent),
                         thickness: px(2.0),
                         wavy: false,
                     }),
@@ -498,7 +587,11 @@ impl Element for TextElement {
             .shape_line(display_text, font_size, &runs, None);
 
         let cursor_pos = line.x_for_index(cursor);
-        let (selection, cursor_quad) = if selected_range.is_empty() {
+        let mut selection_color = theme.accent;
+        selection_color.a = 0.28;
+        let (selection, cursor_quad) = if disabled {
+            (None, None)
+        } else if selected_range.is_empty() {
             (
                 None,
                 Some(fill(
@@ -506,7 +599,7 @@ impl Element for TextElement {
                         point(bounds.left() + cursor_pos, bounds.top()),
                         size(px(2.0), bounds.bottom() - bounds.top()),
                     ),
-                    rgb(0x38bdf8),
+                    theme.accent,
                 )),
             )
         } else {
@@ -522,7 +615,7 @@ impl Element for TextElement {
                             bounds.bottom(),
                         ),
                     ),
-                    rgba(0x38bdf844),
+                    selection_color,
                 )),
                 None,
             )
@@ -544,39 +637,56 @@ impl Element for TextElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let focus_handle = self.input.read(cx).focus_handle.clone();
-        window.handle_input(
-            &focus_handle,
-            ElementInputHandler::new(bounds, self.input.clone()),
-            cx,
-        );
+        let (focus_handle, disabled) = {
+            let input = self.input.read(cx);
+            (input.focus_handle.clone(), input.disabled)
+        };
+        if !disabled {
+            window.handle_input(
+                &focus_handle,
+                ElementInputHandler::new(bounds, self.input.clone()),
+                cx,
+            );
+        }
         if let Some(selection) = prepaint.selection.take() {
             window.paint_quad(selection);
         }
-        let line = prepaint.line.take().unwrap();
-        let _ = line.paint(bounds.origin, window.line_height(), window, cx);
-
-        if focus_handle.is_focused(window) {
-            if let Some(cursor) = prepaint.cursor.take() {
-                window.paint_quad(cursor);
+        if let Some(line) = prepaint.line.take() {
+            let _ = line.paint(bounds.origin, window.line_height(), window, cx);
+            if !disabled && focus_handle.is_focused(window) {
+                if let Some(cursor) = prepaint.cursor.take() {
+                    window.paint_quad(cursor);
+                }
             }
+            self.input.update(cx, |input, _cx| {
+                input.last_layout = Some(line);
+                input.last_bounds = Some(bounds);
+            });
         }
-
-        self.input.update(cx, |input, _cx| {
-            input.last_layout = Some(line);
-            input.last_bounds = Some(bounds);
-        });
     }
 }
 
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let focused = self.focus_handle.is_focused(window);
+        let focused = !self.disabled && self.focus_handle.is_focused(window);
+        let theme = self.theme;
+        let bg = if self.disabled {
+            theme.bg_deep
+        } else {
+            theme.bg_raise
+        };
+        let border = if focused { theme.accent } else { theme.border };
+
         div()
             .flex()
-            .key_context("SpikeInput")
+            .w_full()
+            .key_context("YtbTextInput")
             .track_focus(&self.focus_handle)
-            .cursor(CursorStyle::IBeam)
+            .cursor(if self.disabled {
+                CursorStyle::Arrow
+            } else {
+                CursorStyle::IBeam
+            })
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::left))
@@ -589,18 +699,23 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
+            .on_action(cx.listener(Self::submit))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .px_3()
-            .py_2()
+            .py_1p5()
             .rounded_md()
-            .bg(rgb(0x0f172a))
+            .bg(bg)
             .border_1()
-            .border_color(if focused { rgb(0x38bdf8) } else { rgb(0x334155) })
-            .text_color(rgb(0xf8fafc))
-            .line_height(px(24.0))
+            .border_color(border)
+            .text_color(if self.disabled {
+                theme.fg_muted
+            } else {
+                theme.fg_strong
+            })
+            .line_height(px(22.0))
             .child(TextElement {
                 input: cx.entity().clone(),
             })
@@ -610,5 +725,96 @@ impl Render for TextInput {
 impl Focusable for TextInput {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+/// 任意文字列 `s` における UTF-16 オフセットを UTF-8 バイト境界へ変換する。
+fn offset_from_utf16_in(s: &str, offset: usize) -> usize {
+    let mut utf8_offset = 0;
+    let mut utf16_count = 0;
+    for ch in s.chars() {
+        if utf16_count >= offset {
+            break;
+        }
+        utf16_count += ch.len_utf16();
+        utf8_offset += ch.len_utf8();
+    }
+    utf8_offset
+}
+
+/// 任意文字列 `s` における UTF-8 バイトオフセットを UTF-16 オフセットへ変換する。
+fn offset_to_utf16_in(s: &str, offset: usize) -> usize {
+    let mut utf16_offset = 0;
+    let mut utf8_count = 0;
+    for ch in s.chars() {
+        if utf8_count >= offset {
+            break;
+        }
+        utf8_count += ch.len_utf8();
+        utf16_offset += ch.len_utf16();
+    }
+    utf16_offset
+}
+
+fn range_from_utf16_in(s: &str, range_utf16: &Range<usize>) -> Range<usize> {
+    let start = offset_from_utf16_in(s, range_utf16.start);
+    let end = offset_from_utf16_in(s, range_utf16.end);
+    if start <= end {
+        start..end
+    } else {
+        end..start
+    }
+}
+
+/// IME 未確定文字列 `new_text` 内の相対 UTF-16 選択範囲を、本文全体の UTF-8 範囲へ変換する。
+fn compute_marked_selection_utf8(
+    insert_start_utf8: usize,
+    new_text: &str,
+    new_selected_range_utf16: Option<&Range<usize>>,
+) -> Range<usize> {
+    new_selected_range_utf16
+        .map(|r| range_from_utf16_in(new_text, r))
+        .map(|rel| insert_start_utf8 + rel.start..insert_start_utf8 + rel.end)
+        .unwrap_or_else(|| insert_start_utf8 + new_text.len()..insert_start_utf8 + new_text.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf16_conversion_handles_ascii_multibyte_and_surrogate_pairs() {
+        let s = "aあ😀b";
+        // UTF-16: 'a'=1, 'あ'=1, '😀'=2, 'b'=1 -> total 5
+        // UTF-8:  'a'=1, 'あ'=3, '😀'=4, 'b'=1 -> total 9
+        assert_eq!(offset_from_utf16_in(s, 0), 0);
+        assert_eq!(offset_from_utf16_in(s, 1), 1);
+        assert_eq!(offset_from_utf16_in(s, 2), 4);
+        assert_eq!(offset_from_utf16_in(s, 4), 8);
+        assert_eq!(offset_from_utf16_in(s, 5), 9);
+        assert_eq!(offset_from_utf16_in(s, 99), 9);
+
+        assert_eq!(offset_to_utf16_in(s, 0), 0);
+        assert_eq!(offset_to_utf16_in(s, 1), 1);
+        assert_eq!(offset_to_utf16_in(s, 4), 2);
+        assert_eq!(offset_to_utf16_in(s, 8), 4);
+        assert_eq!(offset_to_utf16_in(s, 9), 5);
+    }
+
+    #[test]
+    fn marked_selection_uses_new_text_relative_utf16_offsets() {
+        // 先頭 ASCII "a" (1B) の後に MS-IME で "あい" (6B) を変換入力（選択 1..1）
+        let content_1 = "aあい";
+        let sel_1 = compute_marked_selection_utf8(1, "あい", Some(&(1..1)));
+        assert_eq!(sel_1, 4..4);
+        assert!(content_1.is_char_boundary(sel_1.start));
+        assert!(content_1.is_char_boundary(sel_1.end));
+
+        // 先頭日本語 "あ" (3B) の後に半角 "a" (1B) を入力（選択 1..1）
+        let content_2 = "あa";
+        let sel_2 = compute_marked_selection_utf8(3, "a", Some(&(1..1)));
+        assert_eq!(sel_2, 4..4);
+        assert!(sel_2.end <= content_2.len());
+        assert!(content_2.is_char_boundary(sel_2.start));
     }
 }

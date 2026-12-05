@@ -44,6 +44,7 @@ TARGET_PATTERNS = [
     ("package.json", re.compile(r'^(\s*)"version": "[^"]*"')),
     ("src-tauri/Cargo.toml", re.compile(r'^(version = ")[^"]*"')),
     ("crates/ytb-core/Cargo.toml", re.compile(r'^(version = ")[^"]*"')),
+    ("crates/ytb-gpui/Cargo.toml", re.compile(r'^(version = ")[^"]*"')),
 ]
 
 
@@ -51,7 +52,7 @@ def fail(msg: str) -> NoReturn:
     sys.exit(f"bump_version 失敗: {msg}")
 
 
-WORKSPACE_LOCK_PACKAGES = ("yt-browser", "ytb-core")
+WORKSPACE_LOCK_PACKAGES = ("yt-browser", "ytb-core", "ytb-gpui")
 
 
 def _cargo_lock_pkg_re(pkg: str) -> re.Pattern[str]:
@@ -96,16 +97,20 @@ def current_versions(root: Path = ROOT) -> dict[str, str | None]:
     pkg = json.loads((root / "package.json").read_text(encoding="utf-8"))
     cargo = _read_cargo_toml_version(root / "src-tauri/Cargo.toml")
     core_cargo = _read_cargo_toml_version(root / "crates/ytb-core/Cargo.toml")
+    gpui_cargo = _read_cargo_toml_version(root / "crates/ytb-gpui/Cargo.toml")
     lock_path = root / "Cargo.lock"
     lock_app = current_versions_lock(lock_path, "yt-browser")
     lock_core = current_versions_lock(lock_path, "ytb-core")
+    lock_gpui = current_versions_lock(lock_path, "ytb-gpui")
     return {
         "tauri.conf.json": conf.get("version"),
         "package.json": pkg.get("version"),
         "src-tauri/Cargo.toml": cargo,
         "crates/ytb-core/Cargo.toml": core_cargo,
+        "crates/ytb-gpui/Cargo.toml": gpui_cargo,
         "Cargo.lock (yt-browser)": lock_app,
         "Cargo.lock (ytb-core)": lock_core,
+        "Cargo.lock (ytb-gpui)": lock_gpui,
     }
 
 
@@ -115,7 +120,17 @@ def update_lock(version: str, root: Path = ROOT) -> None:
     for extra in (["--offline"], []):
         try:
             r = subprocess.run(
-                ["cargo", "update", *extra, "-p", "yt-browser", "-p", "ytb-core"],
+                [
+                    "cargo",
+                    "update",
+                    *extra,
+                    "-p",
+                    "yt-browser",
+                    "-p",
+                    "ytb-core",
+                    "-p",
+                    "ytb-gpui",
+                ],
                 cwd=root,
                 capture_output=True,
                 text=True,

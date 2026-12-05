@@ -25,6 +25,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 SRC_TAURI = ROOT / "src-tauri" / "src"
 SRC_YTB_CORE = ROOT / "crates" / "ytb-core" / "src"
+SRC_YTB_GPUI = ROOT / "crates" / "ytb-gpui" / "src"
 
 OK = "OK"
 WARN = "WARN"
@@ -2845,8 +2846,8 @@ def _find_rust_cycles(adj: dict[str, set[str]]) -> list[tuple[str, ...]]:
     return sorted(cycles)
 
 
-_FORBIDDEN_CORE_DEP_PREFIXES = ("tauri-", "webview2-")
-_FORBIDDEN_CORE_DEP_EXACT = frozenset({"tauri"})
+_FORBIDDEN_CORE_DEP_PREFIXES = ("tauri-", "webview2-", "gpui-", "gpui_")
+_FORBIDDEN_CORE_DEP_EXACT = frozenset({"tauri", "gpui"})
 
 
 def _is_forbidden_core_dep(pkg_name: str) -> bool:
@@ -2909,7 +2910,7 @@ def _check_ytb_core_no_tauri_deps(
     cargo_lock: Path,
     f: Any,
 ) -> None:
-    """`ytb-core` の直接・推移依存に `tauri` / `tauri-*` / `webview2-*` が混入していないことを検査する。"""
+    """`ytb-core` の直接・推移依存に `tauri` / `tauri-*` / `webview2-*` / `gpui` / `gpui-*` が混入していないことを検査する。"""
     if cargo_toml.is_file():
         in_deps = False
         for line_no, raw_line in enumerate(
@@ -3162,6 +3163,13 @@ def check_rust_module_cycles(
             label_prefix="[src-tauri] ",
             external_core_crate="ytb_core",
         )
+        if SRC_YTB_GPUI.exists():
+            checked_files += _check_single_crate_cycles(
+                SRC_YTB_GPUI,
+                f,
+                label_prefix="[ytb-gpui] ",
+                external_core_crate="ytb_core",
+            )
         _check_ytb_core_no_tauri_deps(
             ROOT / "crates" / "ytb-core" / "Cargo.toml",
             ROOT / "Cargo.lock",
