@@ -18,22 +18,231 @@
 //! フロントが seq で重複除去できるようにする（URL ではなく配送単位で
 //! 識別するので、同じリンクを後で再度開く操作は常に処理される）。
 
+use std::collections::HashSet;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Mutex,
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use url::Url;
 
+use crate::model::is_video_id;
 use crate::ports::{emit_event, EventSink};
 use crate::util::lock;
 
 /// フロントへ届ける 1 配送。`seq` はプロセス内で単調増加する配送識別子で、
 /// 初期ドレインとイベントで同じ配送が二度届いたときの重複除去に使う。
-#[derive(Clone, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenUrlItem {
     pub seq: u64,
     pub url: String,
+}
+
+/// `yt-browser:` スキーム URL から解決した実行対象。
+#[derive(Clone, Debug, PartialEq)]
+pub enum OpenTarget {
+    Video {
+        video_id: String,
+        start_sec: Option<f64>,
+    },
+    Playlist {
+        url: String,
+    },
+    Queue {
+        video_id: String,
+    },
+    PlaylistAdd {
+        video_id: String,
+        playlist_id: i64,
+    },
+}
+
+/// `PendingOpenUrls::drain()` と `app://open_url` イベント購読の両経路で同一 `seq` を二重処理しないための集合。
+#[derive(Clone, Debug, Default)]
+pub struct SeqDeduper {
+    seen: HashSet<u64>,
+}
+
+impl SeqDeduper {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 初見の `seq` なら記録して `true`、処理済みなら `false` を返す。
+    pub fn accept(&mut self, seq: u64) -> bool {
+        self.seen.insert(seq)
+    }
+}
+
+/// `yt-browser:` スキーム URL を解析して `OpenTarget` へ変換する。対象外なら `None`。
+pub fn parse_open_url(raw: &str) -> Option<OpenTarget> {
+    let parsed = Url::parse(raw.trim()).ok()?;
+    if parsed.scheme() != "yt-browser" {
+        return None;
+    }
+    let host = parsed.host_str().unwrap_or("");
+    let path_trimmed = parsed.path().trim_start_matches('/');
+    let action = if host.is_empty() {
+        path_trimmed.split('/').next().unwrap_or("")
+    } else {
+        host
+    };
+    if !matches!(action, "open" | "queue" | "playlist_add") {
+        return None;
+    }
+    let target = parsed
+        .query_pairs()
+        .find(|(k, _)| k == "url")
+        .map(|(_, v)| v.into_owned())?;
+    if target.is_empty() {
+        return None;
+    }
+    let classified = classify_target(&target)?;
+    match action {
+        "queue" => match classified {
+            OpenTarget::Video { video_id, .. } => Some(OpenTarget::Queue { video_id }),
+            _ => None,
+        },
+        "playlist_add" => {
+            let pid_str = parsed
+                .query_pairs()
+                .find(|(k, _)| k == "playlist_id")
+                .map(|(_, v)| v.into_owned())?;
+            let playlist_id: i64 = pid_str.parse().ok()?;
+            if playlist_id <= 0 {
+                return None;
+            }
+            match classified {
+                OpenTarget::Video { video_id, .. } => Some(OpenTarget::PlaylistAdd {
+                    video_id,
+                    playlist_id,
+                }),
+                _ => None,
+            }
+        }
+        _ => Some(classified),
+    }
+}
+
+/// YouTube URL を動画またはプレイリストへ分類する。
+/// `watch` + `list` 複合 URL は動画として扱う（仕様決定 AC）。
+pub fn classify_target(raw_url: &str) -> Option<OpenTarget> {
+    let parsed = Url::parse(raw_url.trim()).ok()?;
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return None;
+    }
+    let host = parsed.host_str()?.trim_start_matches("www.");
+    let start_sec = parse_time_param(&parsed);
+
+    if host == "youtu.be" {
+        let id = parsed.path().trim_start_matches('/').split('/').next()?;
+        return is_video_id(id).then(|| OpenTarget::Video {
+            video_id: id.to_string(),
+            start_sec,
+        });
+    }
+
+    let is_youtube = matches!(host, "youtube.com" | "music.youtube.com" | "m.youtube.com");
+    if !is_youtube {
+        return None;
+    }
+
+    let path = parsed.path();
+    let list = parsed
+        .query_pairs()
+        .find(|(k, _)| k == "list")
+        .map(|(_, v)| v.into_owned())
+        .filter(|s| !s.is_empty());
+
+    if path == "/playlist" && list.is_some() {
+        return Some(OpenTarget::Playlist {
+            url: raw_url.trim().to_string(),
+        });
+    }
+
+    if path == "/watch" {
+        let v = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "v")
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_default();
+        return is_video_id(&v).then_some(OpenTarget::Video {
+            video_id: v,
+            start_sec,
+        });
+    }
+
+    let mut segs = path.trim_start_matches('/').split('/');
+    let prefix = segs.next()?;
+    if matches!(prefix, "shorts" | "live") {
+        let id = segs.next()?;
+        if is_video_id(id) {
+            return Some(OpenTarget::Video {
+                video_id: id.to_string(),
+                start_sec,
+            });
+        }
+    }
+
+    None
+}
+
+/// URL の `t=` / `start=` パラメータを秒へ変換する。`t=` が解釈不能でも `start=` を試す。
+pub fn parse_time_param(parsed: &Url) -> Option<f64> {
+    for key in ["t", "start"] {
+        for (k, raw) in parsed.query_pairs() {
+            if k != key {
+                continue;
+            }
+            if let Some(sec) = parse_time_value(&raw) {
+                return Some(sec);
+            }
+        }
+    }
+    None
+}
+
+/// 文字列 URL から `t=` / `start=` 秒数をパースするヘルパ。
+pub fn parse_time_param_from_str(raw_url: &str) -> Option<f64> {
+    let parsed = Url::parse(raw_url.trim()).ok()?;
+    parse_time_param(&parsed)
+}
+
+fn parse_time_value(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(bare) = trimmed.parse::<f64>() {
+        if bare.is_finite() {
+            return Some(bare.max(0.0));
+        }
+        return None;
+    }
+    let mut rest = trimmed;
+    let mut total = 0.0_f64;
+    let mut matched_any = false;
+    for (unit, mult) in [('h', 3600.0_f64), ('m', 60.0_f64), ('s', 1.0_f64)] {
+        if let Some(pos) = rest.find(unit) {
+            let num_str = &rest[..pos];
+            if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+                return None;
+            }
+            let val: f64 = num_str.parse().ok()?;
+            if !val.is_finite() || val < 0.0 {
+                return None;
+            }
+            total += val * mult;
+            matched_any = true;
+            rest = &rest[pos + 1..];
+        }
+    }
+    if matched_any && rest.is_empty() {
+        Some(total)
+    } else {
+        None
+    }
 }
 
 /// 受け取ったがまだフロントへ渡していない open URL。

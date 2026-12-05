@@ -1,14 +1,14 @@
 //! プレイヤー系コマンド（設計書 §3.1）。
 
-use super::{parse_video_id, run_db};
+use super::parse_video_id;
 use std::sync::Arc;
 
 use crate::error::UiError;
 use tauri::{AppHandle, Manager, State};
 use ytb_core::db::Db;
 use ytb_core::model::{AudioDevice, PlayerAction, PlayerState, QueueArmItem};
-use ytb_core::mpv::{list_audio_devices, pip_default_enabled, PlayerManager, SETTING_PIP_DEFAULT};
-use ytb_core::yt;
+use ytb_core::mpv::{list_audio_devices, PlayerManager};
+use ytb_core::workflow;
 
 /// `play_video`（設計書 §3.1）。`video_id` は URL 各形式も受け取り正規化する。
 /// `resume` が true のとき、未完了の履歴位置から再開する。
@@ -28,44 +28,17 @@ pub async fn play_video(
     players: State<'_, Arc<PlayerManager>>,
     db: State<'_, Db>,
 ) -> Result<u32, UiError> {
-    // 開始位置の解決順: 明示指定（deep link 等）> URL の t=/start= > レジューム > 0
-    let id = parse_video_id(&video_id)?;
-    let explicit_start = if let Some(sec) = start_sec {
-        Some(sec.max(0.0))
-    } else {
-        ytb_core::model::parse_start_seconds(&video_id)
-    };
-    let id_db = id.clone();
-    let (start_sec, pip, global, pip_format) = run_db(db.inner(), move |db| {
-        let start_sec = match explicit_start {
-            Some(sec) => sec,
-            None if resume => db
-                .history_get(&id_db)?
-                .filter(|h| !h.completed)
-                .map(|h| h.position_sec as f64)
-                .unwrap_or(0.0),
-            None => 0.0,
-        };
-        // pip 省略時は設定 `pip.default` で解決する（仕様決定 AJ）。
-        // 明示の true / false は強制 PiP / 強制通常窓として既定に優先する
-        let pip = match pip {
-            Some(v) => v,
-            None => pip_default_enabled(db.setting_get(SETTING_PIP_DEFAULT)?),
-        };
-        let global = db.setting_get(yt::SETTING_QUALITY_FORMAT)?;
-        let pip_format = if pip {
-            db.setting_get(yt::SETTING_PIP_QUALITY_FORMAT)?
-        } else {
-            None
-        };
-        Ok((start_sec, pip, global, pip_format))
-    })
-    .await?;
-    let ytdl_format = yt::resolve_launch_format(format.as_deref(), pip, pip_format, global);
-    players
-        .play(&id, start_sec, ytdl_format, pip)
-        .await
-        .map_err(UiError::from)
+    workflow::player::play_video(
+        &video_id,
+        resume,
+        pip,
+        format.as_deref(),
+        start_sec,
+        players.inner(),
+        db.inner(),
+    )
+    .await
+    .map_err(UiError::from)
 }
 
 /// `player_switch`（FR-26）。稼働中インスタンスの再生内容を別動画へ
@@ -83,28 +56,16 @@ pub async fn player_switch(
     players: State<'_, Arc<PlayerManager>>,
     db: State<'_, Db>,
 ) -> Result<(), UiError> {
-    let id = parse_video_id(&video_id)?;
-    let start_sec = if let Some(sec) = start_sec {
-        sec.max(0.0)
-    } else if let Some(sec) = ytb_core::model::parse_start_seconds(&video_id) {
-        sec
-    } else if resume {
-        let id_db = id.clone();
-        run_db(db.inner(), move |db| {
-            Ok(db
-                .history_get(&id_db)?
-                .filter(|h| !h.completed)
-                .map(|h| h.position_sec as f64)
-                .unwrap_or(0.0))
-        })
-        .await?
-    } else {
-        0.0
-    };
-    players
-        .switch(instance_id, &id, start_sec)
-        .await
-        .map_err(UiError::from)
+    workflow::player::player_switch(
+        instance_id,
+        &video_id,
+        resume,
+        start_sec,
+        players.inner(),
+        db.inner(),
+    )
+    .await
+    .map_err(UiError::from)
 }
 
 /// `player_list`。稼働中インスタンスのスナップショット一覧を返す。
@@ -153,10 +114,8 @@ pub async fn player_screenshot(
         .app_data_dir()
         .map_err(|e| UiError::internal(format!("アプリデータディレクトリを取得できません: {e}")))?
         .join("screenshots");
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| UiError::internal(format!("スクリーンショット保存先を作成できません: {e}")))?;
-    let timestamp = run_db(db.inner(), |db| Ok(db.local_timestamp()?)).await?;
-    let path = players.screenshot(instance_id, &dir, &timestamp).await?;
+    let path =
+        workflow::player::player_screenshot(instance_id, &dir, players.inner(), db.inner()).await?;
     Ok(path.to_string_lossy().into_owned())
 }
 

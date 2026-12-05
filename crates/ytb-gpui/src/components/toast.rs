@@ -3,6 +3,8 @@
 //! 常時ポーリングを行わず、トースト投入時のみ単発タイマーをスケジュールするため
 //! 待機時アイドル起床（`M5 == 0.0`）を阻害しない。
 
+use std::path::PathBuf;
+
 use gpui::{div, prelude::*, px, App, ClickEvent, IntoElement, SharedString, Window};
 
 use crate::theme::Theme;
@@ -17,12 +19,22 @@ pub enum ToastKind {
     Danger,
 }
 
+/// トースト内アクションボタンの種別。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToastAction {
+    OpenDeps,
+    OpenLogs,
+    OpenFolder(PathBuf),
+}
+
 /// 表示中の 1 件のトースト。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToastItem {
     pub id: u64,
     pub message: SharedString,
     pub kind: ToastKind,
+    pub action_label: Option<SharedString>,
+    pub action: Option<ToastAction>,
 }
 
 /// 有界件数でトースト一覧を管理する状態コンテナ。
@@ -44,12 +56,25 @@ impl ToastQueue {
 
     /// 新しいトーストを追加し、割り当てた `id` を返す。
     pub fn push(&mut self, message: impl Into<SharedString>, kind: ToastKind) -> u64 {
+        self.push_with_action(message, kind, None, None)
+    }
+
+    /// アクションボタン付きトーストを追加し、割り当てた `id` を返す。
+    pub fn push_with_action(
+        &mut self,
+        message: impl Into<SharedString>,
+        kind: ToastKind,
+        action_label: Option<SharedString>,
+        action: Option<ToastAction>,
+    ) -> u64 {
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
         self.items.push(ToastItem {
             id,
             message: message.into(),
             kind,
+            action_label,
+            action,
         });
         while self.items.len() > self.max_items {
             self.items.remove(0);
@@ -74,12 +99,13 @@ pub fn toast_stack(
     items: &[ToastItem],
     theme: Theme,
     on_dismiss: impl Fn(u64, &ClickEvent, &mut Window, &mut App) + Clone + 'static,
+    on_action: impl Fn(u64, ToastAction, &ClickEvent, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
     let mut stack = div()
         .absolute()
         .bottom(px(16.0))
         .right(px(16.0))
-        .w(px(340.0))
+        .w(px(380.0))
         .flex()
         .flex_col()
         .gap_2();
@@ -93,6 +119,40 @@ pub fn toast_stack(
         };
         let id = item.id;
         let dismiss_cb = on_dismiss.clone();
+        let mut right_controls = div().flex().items_center().gap_1p5().flex_shrink_0();
+        if let (Some(label), Some(act)) = (item.action_label.clone(), item.action.clone()) {
+            let action_cb = on_action.clone();
+            right_controls = right_controls.child(
+                div()
+                    .id(("ytb-toast-action", id as usize))
+                    .px_2()
+                    .py_0p5()
+                    .rounded_sm()
+                    .bg(theme.bg_inset)
+                    .border_1()
+                    .border_color(accent_border)
+                    .text_xs()
+                    .text_color(theme.fg)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(theme.bg_hover))
+                    .on_click(move |ev, win, cx| action_cb(id, act.clone(), ev, win, cx))
+                    .child(label),
+            );
+        }
+        right_controls = right_controls.child(
+            div()
+                .id(("ytb-toast-close", id as usize))
+                .px_1p5()
+                .py_0p5()
+                .rounded_sm()
+                .text_xs()
+                .text_color(theme.fg_muted)
+                .cursor_pointer()
+                .hover(move |s| s.bg(theme.bg_hover).text_color(theme.fg))
+                .on_click(move |ev, win, cx| dismiss_cb(id, ev, win, cx))
+                .child("×"),
+        );
+
         stack = stack.child(
             div()
                 .id(("ytb-toast", id as usize))
@@ -108,23 +168,13 @@ pub fn toast_stack(
                 .gap_2()
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .text_sm()
                         .text_color(theme.fg)
                         .child(item.message.clone()),
                 )
-                .child(
-                    div()
-                        .id(("ytb-toast-close", id as usize))
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded_sm()
-                        .text_xs()
-                        .text_color(theme.fg_muted)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(theme.bg_hover).text_color(theme.fg))
-                        .on_click(move |ev, win, cx| dismiss_cb(id, ev, win, cx))
-                        .child("×"),
-                ),
+                .child(right_controls),
         );
     }
 

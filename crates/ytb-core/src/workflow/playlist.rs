@@ -1,0 +1,179 @@
+//! プレイリスト取り込みの共通ワークフロー（deep link / ライブラリ共用）。
+
+use crate::db::{Db, PlaylistImportItem};
+use crate::model::{is_playlist_source_id, Playlist, MAX_PLAYLIST_NAME_LEN};
+use crate::util;
+use crate::yt::{self, YtDlpResolver};
+use crate::ytapi::{YtApi, YtApiError};
+
+use super::{run_db, WorkflowError};
+
+/// プレイリスト名の検証（トリム・非空・長さ）。
+pub fn validate_playlist_name(name: &str) -> Result<String, WorkflowError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(WorkflowError::invalid_input("プレイリスト名が空です"));
+    }
+    if name.chars().count() > MAX_PLAYLIST_NAME_LEN {
+        return Err(WorkflowError::invalid_input(format!(
+            "プレイリスト名が長すぎます（{MAX_PLAYLIST_NAME_LEN} 文字上限）"
+        )));
+    }
+    Ok(name.to_string())
+}
+
+/// `playlist_import` で使用するプレイリスト名を決める（FR-10、仕様決定 R・DZ）。
+pub fn resolve_imported_playlist_name(
+    name: Option<&str>,
+    fetched_title: Option<&str>,
+) -> Result<String, WorkflowError> {
+    match name {
+        Some(n) => validate_playlist_name(n),
+        None => {
+            let t = fetched_title.unwrap_or_default().trim();
+            if t.is_empty() {
+                Ok("取り込みプレイリスト".to_string())
+            } else {
+                let truncated: String = t.chars().take(MAX_PLAYLIST_NAME_LEN).collect();
+                validate_playlist_name(&truncated)
+            }
+        }
+    }
+}
+
+/// URL のクエリパラメータ `list` からプレイリスト ID を抽出する（FR-99）。
+pub fn extract_list_id(url: &url::Url) -> Option<String> {
+    url.query_pairs()
+        .find(|(k, _)| k == "list")
+        .map(|(_, v)| v.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// YouTube Data API v3 で取得できない個人用・自動生成プレイリスト ID かを判定する（FR-99）。
+pub fn is_api_unsupported_playlist_id(list_id: &str) -> bool {
+    let upper = list_id.trim().to_ascii_uppercase();
+    upper == "WL"
+        || upper == "HL"
+        || upper == "LM"
+        || upper.starts_with("LL")
+        || upper.starts_with("RD")
+}
+
+fn now_utc_iso() -> String {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    util::iso_utc(ms)
+}
+
+/// リモートの YouTube プレイリストを `YtApi` → `yt-dlp` の順で取得する。
+pub async fn fetch_remote_playlist(
+    url: &str,
+    list_id: Option<&str>,
+    fetch_title: bool,
+    ytapi: &YtApi,
+    resolver: &YtDlpResolver,
+    db: &Db,
+) -> Result<(Option<String>, Vec<PlaylistImportItem>), WorkflowError> {
+    if let Some(id) = list_id.filter(|id| !is_api_unsupported_playlist_id(id)) {
+        match ytapi.playlist_items(id, fetch_title).await {
+            Ok(yt_pl) => {
+                let items = yt_pl
+                    .items
+                    .into_iter()
+                    .map(|it| PlaylistImportItem {
+                        video: it.video_ref,
+                        published_at: it.published_at,
+                    })
+                    .collect();
+                return Ok((yt_pl.title, items));
+            }
+            Err(YtApiError::NotFound) => {
+                return Err(WorkflowError::invalid_input(
+                    "プレイリストが見つからないか非公開です",
+                ));
+            }
+            Err(e) => {
+                let _ = e.should_fallback();
+                tracing::debug!(
+                    list_id = %id,
+                    error = %e,
+                    "YtApi プレイリスト取得に失敗したため yt-dlp へフォールバック"
+                );
+            }
+        }
+    }
+
+    let path = resolver.resolve(db).await.ok_or(yt::YtError::NotFound)?;
+    let po_token = run_db(db, |db| Ok(yt::po_token_setting(db))).await?;
+    let (title, refs) = yt::playlist_meta(&path, url, po_token.as_deref()).await?;
+    let items = refs
+        .into_iter()
+        .map(|video| PlaylistImportItem {
+            video,
+            published_at: None,
+        })
+        .collect();
+    Ok((title, items))
+}
+
+/// YouTube プレイリスト URL を検証・取得し、DB へ新規プレイリストとして取り込む。
+pub async fn import_playlist(
+    url: &str,
+    name: Option<&str>,
+    ytapi: &YtApi,
+    resolver: &YtDlpResolver,
+    db: &Db,
+) -> Result<Playlist, WorkflowError> {
+    let parsed = url::Url::parse(url)
+        .map_err(|_| WorkflowError::invalid_input("URL を認識できませんでした"))?;
+    let host_ok = matches!(parsed.scheme(), "https" | "http")
+        && matches!(
+            parsed.host_str(),
+            Some("youtube.com")
+                | Some("youtu.be")
+                | Some("music.youtube.com")
+                | Some("www.youtube.com")
+        );
+    if !host_ok {
+        return Err(WorkflowError::invalid_input(
+            "YouTube のプレイリスト URL を入力してください",
+        ));
+    }
+    if let Some(n) = name {
+        validate_playlist_name(n)?;
+    }
+
+    let list_id = extract_list_id(&parsed).filter(|id| is_playlist_source_id(id));
+    let (fetched_title, items) =
+        fetch_remote_playlist(url, list_id.as_deref(), name.is_none(), ytapi, resolver, db).await?;
+    if items.is_empty() {
+        return Err(WorkflowError::invalid_input(
+            "プレイリストから動画を取得できませんでした",
+        ));
+    }
+
+    let resolved_name = resolve_imported_playlist_name(name, fetched_title.as_deref())?;
+    let synced_at = list_id.as_ref().map(|_| now_utc_iso());
+    run_db(db, move |db| {
+        let mut playlist = db.playlist_create(&resolved_name)?;
+        if let Err(e) = db.playlist_add_many_with_published(playlist.id, &items) {
+            let _ = db.playlist_delete(playlist.id);
+            return Err(e.into());
+        }
+        if let (Some(src_id), Some(ts)) = (list_id.as_deref(), synced_at.as_deref()) {
+            match db.playlist_set_sync_meta(playlist.id, src_id, ts) {
+                Ok(updated) => playlist = updated,
+                Err(e) => {
+                    let _ = db.playlist_delete(playlist.id);
+                    return Err(e.into());
+                }
+            }
+        } else {
+            playlist.item_count = db.playlist_item_count(playlist.id)?;
+        }
+        Ok(playlist)
+    })
+    .await
+}

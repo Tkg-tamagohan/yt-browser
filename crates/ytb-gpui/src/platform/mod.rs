@@ -141,6 +141,72 @@ pub fn enumerate_monitor_names() -> Option<Vec<Option<String>>> {
     None
 }
 
+/// 接続中モニターの詳細一覧（位置・サイズ・プライマリ）を Win32 API で列挙する（PiP 整列用）。
+#[cfg(windows)]
+pub fn enumerate_monitors() -> Vec<ytb_core::model::MonitorInfo> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::core::BOOL;
+    use windows_sys::Win32::Foundation::{LPARAM, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{
+        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+    };
+
+    const MONITORINFOF_PRIMARY: u32 = 1;
+
+    unsafe extern "system" fn enum_proc(
+        hmonitor: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        let list = &mut *(lparam as *mut Vec<ytb_core::model::MonitorInfo>);
+        let index = list.len() as u32;
+        let mut info: MONITORINFOEXW = std::mem::zeroed();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(hmonitor, &mut info.monitorInfo as *mut _) != 0 {
+            let len = info
+                .szDevice
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(info.szDevice.len());
+            let name = OsString::from_wide(&info.szDevice[..len])
+                .to_string_lossy()
+                .trim()
+                .to_string();
+            let r = info.monitorInfo.rcMonitor;
+            let width = (r.right - r.left).max(0) as u32;
+            let height = (r.bottom - r.top).max(0) as u32;
+            list.push(ytb_core::model::MonitorInfo {
+                name: if name.is_empty() { None } else { Some(name) },
+                index,
+                x: r.left,
+                y: r.top,
+                width,
+                height,
+                primary: (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0,
+            });
+        }
+        1
+    }
+
+    let mut list: Vec<ytb_core::model::MonitorInfo> = Vec::new();
+    let _ = unsafe {
+        EnumDisplayMonitors(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            Some(enum_proc),
+            &mut list as *mut Vec<ytb_core::model::MonitorInfo> as LPARAM,
+        )
+    };
+    list
+}
+
+#[cfg(not(windows))]
+pub fn enumerate_monitors() -> Vec<ytb_core::model::MonitorInfo> {
+    Vec::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

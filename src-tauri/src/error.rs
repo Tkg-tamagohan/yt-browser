@@ -94,3 +94,17 @@ impl From<ytb_core::innertube::InnerTubeError> for UiError {
         Self::new(code, e.to_string())
     }
 }
+
+impl From<ytb_core::workflow::WorkflowError> for UiError {
+    fn from(e: ytb_core::workflow::WorkflowError) -> Self {
+        match e {
+            ytb_core::workflow::WorkflowError::InvalidInput(msg) => Self::invalid_input(msg),
+            ytb_core::workflow::WorkflowError::Db(e) => Self::from(e),
+            ytb_core::workflow::WorkflowError::Mpv(e) => Self::from(e),
+            ytb_core::workflow::WorkflowError::Yt(e) => Self::from(e),
+            ytb_core::workflow::WorkflowError::Feed(e) => Self::from(e),
+            ytb_core::workflow::WorkflowError::InnerTube(e) => Self::from(e),
+            ytb_core::workflow::WorkflowError::Internal(msg) => Self::internal(msg),
+        }
+    }
+}
