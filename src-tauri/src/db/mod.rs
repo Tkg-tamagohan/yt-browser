@@ -1,7 +1,10 @@
 //! SQLite 接続とバージョン管理されたマイグレーション（技術方針 K）。
 //!
-//! rusqlite は同期 API のため、接続は `Mutex<Connection>` 1 本に集約する（設計書 §1.2）。
-//! 書き込みは短いトランザクションに収め、接続プールは持たない。
+//! rusqlite は同期 API のため、書き込み接続 `conn: Mutex<Connection>` と
+//! 純粋読み取り用の読み取り専用接続 `read_conn: Mutex<Option<Connection>>` の
+//! 2 本を保持する（Phase 3B / Issue #242）。
+//! 書き込みは短いトランザクションに収め、排他操作（`VACUUM`・`import_dump`）では
+//! `conn` → `read_conn` の固定ロック順序で `read_conn` を一時クローズ・再接続する。
 
 mod bookmark;
 mod channels;
@@ -22,11 +25,11 @@ mod settings;
 mod tests;
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use thiserror::Error;
 
 pub use channels::PollTarget;
@@ -64,11 +67,17 @@ pub enum DbError {
     Io(#[from] std::io::Error),
 }
 
-/// アプリ全体で共有する DB 接続。`Clone` は同一接続を共有する
-/// （`Mutex<Connection>` は設計書 §1.2 の通り 1 本のみ）。
+/// アプリ全体で共有する DB 接続。`Clone` は同一接続を共有する。
+/// 書き込み・Read-Your-Own-Writes 経路は `conn`、純粋読み取り経路は `read_conn` を使う。
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
+    /// 純粋読み取り用の読み取り専用接続（Phase 3B / Issue #242）。
+    /// インメモリ接続（テスト用）および再オープン失敗時は `None` となり `conn` へフォールバックする。
+    /// ロック順序は必ず `conn` → `read_conn` の一方向とし、デッドロックを防止する。
+    read_conn: Arc<Mutex<Option<Connection>>>,
+    /// `read_conn` 再オープン用の DB ファイルパス（インメモリ接続時は `None`）。
+    path: Arc<Option<PathBuf>>,
     /// 履歴を手動削除された動画の保存抑止（セッション内のみ有効）。
     /// `history_remove` で登録し、明示的な再生開始（`history_upsert`）で解除する。
     /// 再生中プレイヤーの定期・終了保存が削除済み履歴を復活させないためのもの。
@@ -85,21 +94,29 @@ impl Db {
         let conn = Connection::open(path)?;
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
+            read_conn: Arc::new(Mutex::new(None)),
+            path: Arc::new(Some(path.to_path_buf())),
             history_suppressed: Arc::new(Mutex::new(HashSet::new())),
             import_epoch: Arc::new(AtomicU64::new(0)),
         };
         db.init_pragmas()?;
         db.migrate()?;
+        // WAL モードとスキーマ初期化の完了後に読み取り専用接続を開く（Phase 3B / Issue #242）。
+        let rconn = open_read_conn(path)?;
+        *db.read_conn.lock().map_err(|_| DbError::Poisoned)? = Some(rconn);
         // 起動時の履歴剪定は setup() 末尾の spawn_blocking へ退避した（Phase 2A / Issue #239）。
         Ok(db)
     }
 
     /// テスト用のインメモリ接続。
+    /// `:memory:` は別接続を開くと空 DB になるため、`read_conn = None` で `conn` へフォールバックする。
     #[cfg(test)]
     pub(crate) fn connect_in_memory() -> Result<Self, DbError> {
         let conn = Connection::open_in_memory()?;
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
+            read_conn: Arc::new(Mutex::new(None)),
+            path: Arc::new(None),
             history_suppressed: Arc::new(Mutex::new(HashSet::new())),
             import_epoch: Arc::new(AtomicU64::new(0)),
         };
@@ -110,6 +127,66 @@ impl Db {
 
     fn lock(&self) -> Result<MutexGuard<'_, Connection>, DbError> {
         self.conn.lock().map_err(|_| DbError::Poisoned)
+    }
+
+    /// 純粋な読み取りクエリを `read_conn` 上で実行する。
+    /// `read_conn` が `None`（インメモリ接続または再オープン失敗時）は `read_conn` のロックを
+    /// 解放してから `conn` を取得し、`conn` → `read_conn` のロック順序不変条件を維持する。
+    pub(crate) fn with_read_conn<T, F>(&self, f: F) -> Result<T, DbError>
+    where
+        F: FnOnce(&Connection) -> Result<T, DbError>,
+    {
+        {
+            let guard = self.read_conn.lock().map_err(|_| DbError::Poisoned)?;
+            if let Some(ref conn) = *guard {
+                return f(conn);
+            }
+        }
+        let conn = self.lock()?;
+        f(&conn)
+    }
+
+    /// `VACUUM` や `import_dump` など、`read_conn` とのロック競合・WAL チェックポイント阻害を
+    /// 避けるべき排他操作を実行する。
+    ///
+    /// 必ず `conn` → `read_conn` の固定順序で両ロックを取得し、`read_conn` を一時クローズしてから
+    /// `f` を実行する。完了後（エラー・パニック巻き戻し時を含む）にファイル接続であれば
+    /// `read_conn` を再オープンする。再オープンに失敗した場合は `None` のまま残し、以降の読み取りは
+    /// `with_read_conn` が `conn` へフォールバックする。
+    pub(crate) fn with_exclusive_conn<T, F>(&self, f: F) -> Result<T, DbError>
+    where
+        F: FnOnce(&mut Connection) -> Result<T, DbError>,
+    {
+        struct ReopenGuard<'a> {
+            read_guard: MutexGuard<'a, Option<Connection>>,
+            path: Option<&'a Path>,
+        }
+
+        impl Drop for ReopenGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(path) = self.path {
+                    match open_read_conn(path) {
+                        Ok(conn) => *self.read_guard = Some(conn),
+                        Err(e) => {
+                            tracing::warn!(
+                                error = %e,
+                                "排他 DB 操作後の read_conn 再オープンに失敗（conn フォールバックへ継続）"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut conn = self.lock()?;
+        let mut read_guard = self.read_conn.lock().map_err(|_| DbError::Poisoned)?;
+        // 既存の読み取り専用接続を明示的に閉じ、WAL スナップショット保持とファイルハンドルを解放する。
+        *read_guard = None;
+        let _reopen = ReopenGuard {
+            read_guard,
+            path: self.path.as_deref(),
+        };
+        f(&mut conn)
     }
 
     fn init_pragmas(&self) -> Result<(), DbError> {
@@ -205,25 +282,41 @@ impl Db {
     /// （`yyyymmddHHMMSS`、FR-38・仕様決定 BN）。ローカル時刻で返す。
     /// 日時整形ライブラリを持たないため SQLite の `localtime` 修飾子で生成する。
     pub fn local_timestamp(&self) -> Result<String, DbError> {
-        let conn = self.lock()?;
-        let ts: String = conn.query_row(
-            "SELECT strftime('%Y%m%d%H%M%S', 'now', 'localtime')",
-            [],
-            |row| row.get(0),
-        )?;
-        Ok(ts)
+        self.with_read_conn(|conn| {
+            let ts: String = conn.query_row(
+                "SELECT strftime('%Y%m%d%H%M%S', 'now', 'localtime')",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(ts)
+        })
     }
 
     /// 現在のスキーマバージョン（適用済みの最大 version）。
     pub fn schema_version(&self) -> Result<u32, DbError> {
-        let conn = self.lock()?;
-        let v = conn.query_row(
-            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
-            [],
-            |row| row.get(0),
-        )?;
-        Ok(v)
+        self.with_read_conn(|conn| {
+            let v = conn.query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(v)
+        })
     }
+}
+
+/// 読み取り専用接続を開き、読み取り向け PRAGMA を適用する（Phase 3B / Issue #242）。
+fn open_read_conn(path: &Path) -> Result<Connection, DbError> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+    conn.pragma_update(None, "query_only", "ON")?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    // 読み取り接続のページキャッシュ上限を約 4 MiB に設定する（負数は KiB 指定）。
+    conn.pragma_update(None, "cache_size", -4000)?;
+    Ok(conn)
 }
 
 /// 検索語を `%...%` の部分一致 LIKE パターンにする（FR-60・FR-61、

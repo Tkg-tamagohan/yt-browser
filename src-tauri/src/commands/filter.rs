@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use tauri::State;
 
+use super::run_db;
 use crate::db::Db;
 use crate::error::UiError;
 
@@ -14,19 +15,27 @@ pub async fn block_channel(
     title: String,
     db: State<'_, Db>,
 ) -> Result<(), UiError> {
-    let channel_id = channel_id.trim();
+    let channel_id = channel_id.trim().to_string();
     if channel_id.is_empty() {
         return Err(UiError::invalid_input("channel_id が空です"));
     }
-    db.blocked_add(channel_id, title.trim())?;
-    Ok(())
+    let title = title.trim().to_string();
+    run_db(db.inner(), move |db| {
+        db.blocked_add(&channel_id, &title)?;
+        Ok(())
+    })
+    .await
 }
 
 /// `unblock_channel`（FR-5）。設定画面のブロック一覧から解除する。
 #[tauri::command]
 pub async fn unblock_channel(channel_id: String, db: State<'_, Db>) -> Result<(), UiError> {
-    db.blocked_remove(channel_id.trim())?;
-    Ok(())
+    let channel_id = channel_id.trim().to_string();
+    run_db(db.inner(), move |db| {
+        db.blocked_remove(&channel_id)?;
+        Ok(())
+    })
+    .await
 }
 
 /// ブロック中チャンネル一覧（設定画面用）。
@@ -34,7 +43,7 @@ pub async fn unblock_channel(channel_id: String, db: State<'_, Db>) -> Result<()
 pub async fn blocked_channels(
     db: State<'_, Db>,
 ) -> Result<Vec<crate::model::BlockedChannel>, UiError> {
-    Ok(db.blocked_list()?)
+    run_db(db.inner(), |db| Ok(db.blocked_list()?)).await
 }
 
 /// `filter_add`（設計書 §3.1、FR-9・FR-69）。target/kind/pattern を
@@ -108,5 +117,5 @@ pub async fn filter_remove(
 /// `filter_list`。登録済み NG フィルタの一覧。
 #[tauri::command]
 pub async fn filter_list(db: State<'_, Db>) -> Result<Vec<crate::model::Filter>, UiError> {
-    Ok(db.filter_list()?)
+    run_db(db.inner(), |db| Ok(db.filter_list()?)).await
 }

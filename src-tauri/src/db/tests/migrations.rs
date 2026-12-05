@@ -99,6 +99,8 @@ fn migrate_v4_normalizes_uc_less_channel_ids() {
     .unwrap();
     let db = Db {
         conn: Arc::new(Mutex::new(conn)),
+        read_conn: Arc::new(Mutex::new(None)),
+        path: Arc::new(None),
         history_suppressed: Arc::new(Mutex::new(HashSet::new())),
         import_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
     };

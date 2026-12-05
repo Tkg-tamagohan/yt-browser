@@ -181,133 +181,138 @@ impl Db {
     ///   AUTOINCREMENT 採番は最大 ID 以降へ進む）。
     pub fn import_dump(&self, dump: &ExportDump) -> Result<Vec<(String, Option<String>)>, DbError> {
         validate_dump(dump)?;
-        let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
-        // `DELETE FROM settings` の直前に既存設定を全件読み取り、
-        // (1) 保護 5 キーの退避・復元 と (2) 非保護キーの前後差分算出 に使う。
-        let before_settings: BTreeMap<String, String> = {
-            let mut stmt = tx.prepare("SELECT key, value FROM settings ORDER BY key")?;
-            let mut rows = stmt.query([])?;
-            let mut map = BTreeMap::new();
-            while let Some(row) = rows.next()? {
-                map.insert(row.get::<_, String>(0)?, row.get::<_, String>(1)?);
+        // `conn` → `read_conn` の固定順序で排他区間を取り、`read_conn` を一時クローズして
+        // WAL チェックポイント阻害と復元中の古いスナップショット参照を防ぐ。
+        self.with_exclusive_conn(|conn| {
+            let tx = conn.transaction()?;
+            // `DELETE FROM settings` の直前に既存設定を全件読み取り、
+            // (1) 保護 5 キーの退避・復元 と (2) 非保護キーの前後差分算出 に使う。
+            let before_settings: BTreeMap<String, String> = {
+                let mut stmt = tx.prepare("SELECT key, value FROM settings ORDER BY key")?;
+                let mut rows = stmt.query([])?;
+                let mut map = BTreeMap::new();
+                while let Some(row) = rows.next()? {
+                    map.insert(row.get::<_, String>(0)?, row.get::<_, String>(1)?);
+                }
+                map
+            };
+            let preserved_protected: Vec<(&String, &String)> = before_settings
+                .iter()
+                .filter(|(k, _)| is_local_protected_setting(k))
+                .collect();
+            // 参照順の都合で項目→本体の順に消し、本体→項目の順に戻す。
+            // channels.category_id は ON DELETE SET NULL のため、先に
+            // channels を消してから categories を消すと NULL 化 UPDATE が
+            // 走る。順序を逆にしても結果は同じだが、無駄な更新を避けて
+            // channels → categories の順にする
+            tx.execute("DELETE FROM playlist_items", [])?;
+            tx.execute("DELETE FROM playlists", [])?;
+            tx.execute("DELETE FROM channels", [])?;
+            tx.execute("DELETE FROM categories", [])?;
+            tx.execute("DELETE FROM settings", [])?;
+            for c in &dump.categories {
+                tx.execute(
+                    "INSERT INTO categories (id, name, sort_order) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![c.id, c.name, c.sort_order],
+                )?;
             }
-            map
-        };
-        let preserved_protected: Vec<(&String, &String)> = before_settings
-            .iter()
-            .filter(|(k, _)| is_local_protected_setting(k))
-            .collect();
-        // 参照順の都合で項目→本体の順に消し、本体→項目の順に戻す。
-        // channels.category_id は ON DELETE SET NULL のため、先に
-        // channels を消してから categories を消すと NULL 化 UPDATE が
-        // 走る。順序を逆にしても結果は同じだが、無駄な更新を避けて
-        // channels → categories の順にする
-        tx.execute("DELETE FROM playlist_items", [])?;
-        tx.execute("DELETE FROM playlists", [])?;
-        tx.execute("DELETE FROM channels", [])?;
-        tx.execute("DELETE FROM categories", [])?;
-        tx.execute("DELETE FROM settings", [])?;
-        for c in &dump.categories {
-            tx.execute(
-                "INSERT INTO categories (id, name, sort_order) VALUES (?1, ?2, ?3)",
-                rusqlite::params![c.id, c.name, c.sort_order],
-            )?;
-        }
-        for ch in &dump.channels {
-            tx.execute(
-                "INSERT INTO channels
+            for ch in &dump.channels {
+                tx.execute(
+                    "INSERT INTO channels
                    (channel_id, title, thumbnail_url, category_id, subscribed_at,
                     last_polled_at, rss_etag, rss_last_modified,
                     backfill_videos_pos, backfill_streams_pos, backfill_shorts_pos)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                rusqlite::params![
-                    ch.channel_id,
-                    ch.title,
-                    ch.thumbnail_url,
-                    ch.category_id,
-                    ch.subscribed_at,
-                    ch.last_polled_at,
-                    ch.rss_etag,
-                    ch.rss_last_modified,
-                    ch.backfill_videos_pos,
-                    ch.backfill_streams_pos,
-                    ch.backfill_shorts_pos,
-                ],
-            )?;
-        }
-        let mut after_settings: BTreeMap<String, String> = BTreeMap::new();
-        for s in &dump.settings {
-            if is_local_protected_setting(&s.key) {
-                continue;
-            }
-            tx.execute(
-                "INSERT INTO settings (key, value) VALUES (?1, ?2)",
-                rusqlite::params![s.key, s.value],
-            )?;
-            after_settings.insert(s.key.clone(), s.value.clone());
-        }
-        for (k, v) in preserved_protected {
-            tx.execute(
-                "INSERT INTO settings (key, value) VALUES (?1, ?2)",
-                rusqlite::params![k, v],
-            )?;
-        }
-        for p in &dump.playlists {
-            tx.execute(
-                "INSERT INTO playlists (id, name, sort_order, source_list_id, synced_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                rusqlite::params![
-                    p.id,
-                    p.name.trim(),
-                    p.sort_order,
-                    p.source_list_id,
-                    p.synced_at
-                ],
-            )?;
-            for it in &p.items {
-                // 表示メタの補完登録（台帳の既存メタは非空の値だけで補強する）。
-                // channel_id の非 UC 値のみ None へ正規化する（FR-94、仕様決定 DX）。
-                Self::video_upsert(
-                    &tx,
-                    &crate::model::VideoRef {
-                        video_id: it.video_id.clone(),
-                        title: it.title.clone().unwrap_or_default(),
-                        channel_id: normalize_playlist_item_channel_id(it.channel_id.as_deref()),
-                        channel_title: it.channel_title.clone(),
-                        thumbnail_url: it.thumbnail_url.clone(),
-                    },
+                    rusqlite::params![
+                        ch.channel_id,
+                        ch.title,
+                        ch.thumbnail_url,
+                        ch.category_id,
+                        ch.subscribed_at,
+                        ch.last_polled_at,
+                        ch.rss_etag,
+                        ch.rss_last_modified,
+                        ch.backfill_videos_pos,
+                        ch.backfill_streams_pos,
+                        ch.backfill_shorts_pos,
+                    ],
                 )?;
+            }
+            let mut after_settings: BTreeMap<String, String> = BTreeMap::new();
+            for s in &dump.settings {
+                if is_local_protected_setting(&s.key) {
+                    continue;
+                }
                 tx.execute(
-                    "INSERT INTO playlist_items (playlist_id, video_id, position)
-                     VALUES (?1, ?2, ?3)",
-                    rusqlite::params![p.id, it.video_id, it.position],
+                    "INSERT INTO settings (key, value) VALUES (?1, ?2)",
+                    rusqlite::params![s.key, s.value],
+                )?;
+                after_settings.insert(s.key.clone(), s.value.clone());
+            }
+            for (k, v) in preserved_protected {
+                tx.execute(
+                    "INSERT INTO settings (key, value) VALUES (?1, ?2)",
+                    rusqlite::params![k, v],
                 )?;
             }
-        }
-        tx.commit()?;
-        // 復元コミットと同じ conn ロック区間内で世代を更新し、進行中の非同期同期を抑止する
-        self.import_epoch.fetch_add(1, Ordering::Release);
-        let mut all_keys = BTreeSet::new();
-        for k in before_settings.keys() {
-            if !is_local_protected_setting(k) {
-                all_keys.insert(k.as_str());
+            for p in &dump.playlists {
+                tx.execute(
+                    "INSERT INTO playlists (id, name, sort_order, source_list_id, synced_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                    rusqlite::params![
+                        p.id,
+                        p.name.trim(),
+                        p.sort_order,
+                        p.source_list_id,
+                        p.synced_at
+                    ],
+                )?;
+                for it in &p.items {
+                    // 表示メタの補完登録（台帳の既存メタは非空の値だけで補強する）。
+                    // channel_id の非 UC 値のみ None へ正規化する（FR-94、仕様決定 DX）。
+                    Self::video_upsert(
+                        &tx,
+                        &crate::model::VideoRef {
+                            video_id: it.video_id.clone(),
+                            title: it.title.clone().unwrap_or_default(),
+                            channel_id: normalize_playlist_item_channel_id(
+                                it.channel_id.as_deref(),
+                            ),
+                            channel_title: it.channel_title.clone(),
+                            thumbnail_url: it.thumbnail_url.clone(),
+                        },
+                    )?;
+                    tx.execute(
+                        "INSERT INTO playlist_items (playlist_id, video_id, position)
+                     VALUES (?1, ?2, ?3)",
+                        rusqlite::params![p.id, it.video_id, it.position],
+                    )?;
+                }
             }
-        }
-        for k in after_settings.keys() {
-            if !is_local_protected_setting(k) {
-                all_keys.insert(k.as_str());
+            tx.commit()?;
+            // 復元コミットと同じ conn ロック区間内で世代を更新し、進行中の非同期同期を抑止する
+            self.import_epoch.fetch_add(1, Ordering::Release);
+            let mut all_keys = BTreeSet::new();
+            for k in before_settings.keys() {
+                if !is_local_protected_setting(k) {
+                    all_keys.insert(k.as_str());
+                }
             }
-        }
-        let mut changed = Vec::new();
-        for k in all_keys {
-            let before = before_settings.get(k);
-            let after = after_settings.get(k);
-            if before != after {
-                changed.push((k.to_string(), after.cloned()));
+            for k in after_settings.keys() {
+                if !is_local_protected_setting(k) {
+                    all_keys.insert(k.as_str());
+                }
             }
-        }
-        Ok(changed)
+            let mut changed = Vec::new();
+            for k in all_keys {
+                let before = before_settings.get(k);
+                let after = after_settings.get(k);
+                if before != after {
+                    changed.push((k.to_string(), after.cloned()));
+                }
+            }
+            Ok(changed)
+        })
     }
 }
 

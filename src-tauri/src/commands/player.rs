@@ -1,6 +1,6 @@
 //! プレイヤー系コマンド（設計書 §3.1）。
 
-use super::parse_video_id;
+use super::{parse_video_id, run_db};
 use crate::db::Db;
 use crate::error::UiError;
 use crate::model::{AudioDevice, PlayerAction, PlayerState, QueueArmItem};
@@ -28,30 +28,37 @@ pub async fn play_video(
 ) -> Result<u32, UiError> {
     // 開始位置の解決順: 明示指定（deep link 等）> URL の t=/start= > レジューム > 0
     let id = parse_video_id(&video_id)?;
-    let start_sec = if let Some(sec) = start_sec {
-        sec.max(0.0)
-    } else if let Some(sec) = crate::model::parse_start_seconds(&video_id) {
-        sec
-    } else if resume {
-        db.history_get(&id)?
-            .filter(|h| !h.completed)
-            .map(|h| h.position_sec as f64)
-            .unwrap_or(0.0)
+    let explicit_start = if let Some(sec) = start_sec {
+        Some(sec.max(0.0))
     } else {
-        0.0
+        crate::model::parse_start_seconds(&video_id)
     };
-    // pip 省略時は設定 `pip.default` で解決する（仕様決定 AJ）。
-    // 明示の true / false は強制 PiP / 強制通常窓として既定に優先する
-    let pip = match pip {
-        Some(v) => v,
-        None => pip_default_enabled(db.setting_get(SETTING_PIP_DEFAULT)?),
-    };
-    let global = db.setting_get(yt::SETTING_QUALITY_FORMAT)?;
-    let pip_format = if pip {
-        db.setting_get(yt::SETTING_PIP_QUALITY_FORMAT)?
-    } else {
-        None
-    };
+    let id_db = id.clone();
+    let (start_sec, pip, global, pip_format) = run_db(db.inner(), move |db| {
+        let start_sec = match explicit_start {
+            Some(sec) => sec,
+            None if resume => db
+                .history_get(&id_db)?
+                .filter(|h| !h.completed)
+                .map(|h| h.position_sec as f64)
+                .unwrap_or(0.0),
+            None => 0.0,
+        };
+        // pip 省略時は設定 `pip.default` で解決する（仕様決定 AJ）。
+        // 明示の true / false は強制 PiP / 強制通常窓として既定に優先する
+        let pip = match pip {
+            Some(v) => v,
+            None => pip_default_enabled(db.setting_get(SETTING_PIP_DEFAULT)?),
+        };
+        let global = db.setting_get(yt::SETTING_QUALITY_FORMAT)?;
+        let pip_format = if pip {
+            db.setting_get(yt::SETTING_PIP_QUALITY_FORMAT)?
+        } else {
+            None
+        };
+        Ok((start_sec, pip, global, pip_format))
+    })
+    .await?;
     let ytdl_format = yt::resolve_launch_format(format.as_deref(), pip, pip_format, global);
     players
         .play(&id, start_sec, ytdl_format, pip)
@@ -80,10 +87,15 @@ pub async fn player_switch(
     } else if let Some(sec) = crate::model::parse_start_seconds(&video_id) {
         sec
     } else if resume {
-        db.history_get(&id)?
-            .filter(|h| !h.completed)
-            .map(|h| h.position_sec as f64)
-            .unwrap_or(0.0)
+        let id_db = id.clone();
+        run_db(db.inner(), move |db| {
+            Ok(db
+                .history_get(&id_db)?
+                .filter(|h| !h.completed)
+                .map(|h| h.position_sec as f64)
+                .unwrap_or(0.0))
+        })
+        .await?
     } else {
         0.0
     };
@@ -141,7 +153,7 @@ pub async fn player_screenshot(
         .join("screenshots");
     std::fs::create_dir_all(&dir)
         .map_err(|e| UiError::internal(format!("スクリーンショット保存先を作成できません: {e}")))?;
-    let timestamp = db.local_timestamp()?;
+    let timestamp = run_db(db.inner(), |db| Ok(db.local_timestamp()?)).await?;
     let path = players.screenshot(instance_id, &dir, &timestamp).await?;
     Ok(path.to_string_lossy().into_owned())
 }

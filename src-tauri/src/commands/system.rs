@@ -37,15 +37,14 @@ fn validate_setting_key(key: &str) -> Result<(), UiError> {
 /// DB の生存確認。起動直後のヘルスチェック用。
 #[tauri::command]
 pub async fn db_status(db: State<'_, Db>) -> Result<DbStatus, UiError> {
-    Ok(DbStatus {
-        schema_version: db.schema_version()?,
-    })
+    let schema_version = super::run_db(db.inner(), |db| Ok(db.schema_version()?)).await?;
+    Ok(DbStatus { schema_version })
 }
 
 #[tauri::command]
 pub async fn settings_get(db: State<'_, Db>, key: String) -> Result<Option<String>, UiError> {
     validate_setting_key(&key)?;
-    Ok(db.setting_get(&key)?)
+    super::run_db(db.inner(), move |db| Ok(db.setting_get(&key)?)).await
 }
 
 #[tauri::command]
@@ -63,7 +62,13 @@ pub async fn settings_set(
             "value が長すぎます（{MAX_SETTING_VALUE_LEN} バイト上限）"
         )));
     }
-    db.setting_set(&key, &value)?;
+    let key_db = key.clone();
+    let value_db = value.clone();
+    super::run_db(db.inner(), move |db| {
+        db.setting_set(&key_db, &value_db)?;
+        Ok(())
+    })
+    .await?;
     // YouTube Data API キーの変更を即座にホットリロードする（FR-97、仕様決定 EC）。
     // トリム後文字列が変わった場合のみ遮断器・ラッチをリセットする。
     if key == crate::ytapi::SETTING_YOUTUBE_API_KEY {
@@ -184,7 +189,10 @@ pub async fn deps_status(
 /// まだ表示していないか（`setup.deps_shown` が on 系でないか）を返す。
 #[tauri::command]
 pub async fn setup_deps_pending(db: State<'_, Db>) -> Result<bool, UiError> {
-    let raw = db.setting_get(crate::deps::SETTING_SETUP_DEPS_SHOWN)?;
+    let raw = super::run_db(db.inner(), |db| {
+        Ok(db.setting_get(crate::deps::SETTING_SETUP_DEPS_SHOWN)?)
+    })
+    .await?;
     Ok(!crate::deps::setup_deps_shown_enabled(raw))
 }
 
@@ -281,7 +289,7 @@ pub async fn data_import(
 /// 合計バイト数を返す（設定画面の運用節の表示用）。
 #[tauri::command]
 pub async fn db_size(db: State<'_, Db>) -> Result<DbSize, UiError> {
-    Ok(db.db_size()?)
+    super::run_db(db.inner(), |db| Ok(db.db_size()?)).await
 }
 
 /// `db_vacuum`（FR-66、仕様決定 CQ）。`VACUUM` で DB ファイルを再構築する。

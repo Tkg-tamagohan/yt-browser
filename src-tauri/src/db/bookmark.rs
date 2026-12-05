@@ -62,16 +62,17 @@ impl Db {
     /// ブックマーク一覧。保存の新しい順（`created_at` 降順、同時刻は
     /// `id` 降順。暫定解釈: 直近に保存した地点を先に見せる並びとした）。
     pub fn bookmark_list(&self) -> Result<Vec<VideoBookmark>, DbError> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(&format!(
-            "{BOOKMARK_SELECT} ORDER BY b.created_at DESC, b.id DESC"
-        ))?;
-        let mut rows = stmt.query([])?;
-        let mut items = Vec::new();
-        while let Some(row) = rows.next()? {
-            items.push(read_bookmark(row)?);
-        }
-        Ok(items)
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "{BOOKMARK_SELECT} ORDER BY b.created_at DESC, b.id DESC"
+            ))?;
+            let mut rows = stmt.query([])?;
+            let mut items = Vec::new();
+            while let Some(row) = rows.next()? {
+                items.push(read_bookmark(row)?);
+            }
+            Ok(items)
+        })
     }
 
     /// 個別削除。戻り値は削除したか（未登録なら false）。

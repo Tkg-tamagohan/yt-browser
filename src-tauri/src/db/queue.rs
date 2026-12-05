@@ -54,40 +54,41 @@ impl Db {
 
     /// 保存済みの一時キュー。未保存（初回起動など）は空のスナップショット。
     pub fn queue_load(&self) -> Result<QueueSnapshot, DbError> {
-        let conn = self.lock()?;
-        // 未保存（行無し）は 0。行以外のエラーは丸めずに返す
-        let current_index: i64 = conn
-            .query_row(
-                "SELECT current_index FROM queue_state WHERE id = 1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?
-            .unwrap_or(0);
-        let mut stmt = conn.prepare(
-            "SELECT uid, video_id, title, channel_title, thumbnail_url
-             FROM queue_items ORDER BY position",
-        )?;
-        let mut rows = stmt.query([])?;
-        let mut items = Vec::new();
-        while let Some(row) = rows.next()? {
-            items.push(QueueItem {
-                uid: row.get(0)?,
-                video_id: row.get(1)?,
-                title: row.get(2)?,
-                channel_title: row.get(3)?,
-                thumbnail_url: row.get(4)?,
-            });
-        }
-        // 保存位置が項目数を超えていてはいけない（手編集等への防御）
-        let current_index = if items.is_empty() {
-            0
-        } else {
-            current_index.clamp(0, items.len() as i64 - 1)
-        };
-        Ok(QueueSnapshot {
-            items,
-            current_index,
+        self.with_read_conn(|conn| {
+            // 未保存（行無し）は 0。行以外のエラーは丸めずに返す
+            let current_index: i64 = conn
+                .query_row(
+                    "SELECT current_index FROM queue_state WHERE id = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            let mut stmt = conn.prepare(
+                "SELECT uid, video_id, title, channel_title, thumbnail_url
+                 FROM queue_items ORDER BY position",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut items = Vec::new();
+            while let Some(row) = rows.next()? {
+                items.push(QueueItem {
+                    uid: row.get(0)?,
+                    video_id: row.get(1)?,
+                    title: row.get(2)?,
+                    channel_title: row.get(3)?,
+                    thumbnail_url: row.get(4)?,
+                });
+            }
+            // 保存位置が項目数を超えていてはいけない（手編集等への防御）
+            let current_index = if items.is_empty() {
+                0
+            } else {
+                current_index.clamp(0, items.len() as i64 - 1)
+            };
+            Ok(QueueSnapshot {
+                items,
+                current_index,
+            })
         })
     }
 
@@ -128,66 +129,68 @@ impl Db {
     /// JOIN して返す。削除済みプレイリストの行は CASCADE で消える前提だが、
     /// 外部キー無効で残った場合も INNER JOIN でこぼさない
     pub fn queue_playlist_load(&self) -> Result<Vec<PlaylistQueueState>, DbError> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            "SELECT s.playlist_id, p.name, s.current_index
-             FROM queue_state s JOIN playlists p ON p.id = s.playlist_id
-             WHERE s.playlist_id IS NOT NULL
-             ORDER BY s.playlist_id",
-        )?;
-        let mut rows = stmt.query([])?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            out.push(PlaylistQueueState {
-                playlist_id: row.get(0)?,
-                playlist_name: row.get(1)?,
-                current_index: row.get(2)?,
-            });
-        }
-        Ok(out)
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT s.playlist_id, p.name, s.current_index
+                 FROM queue_state s JOIN playlists p ON p.id = s.playlist_id
+                 WHERE s.playlist_id IS NOT NULL
+                 ORDER BY s.playlist_id",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(PlaylistQueueState {
+                    playlist_id: row.get(0)?,
+                    playlist_name: row.get(1)?,
+                    current_index: row.get(2)?,
+                });
+            }
+            Ok(out)
+        })
     }
 
     /// `videos` 台帳 → `watch_history` の順で表示メタを補完する
     /// （FR-29、仕様決定 AX）。どちらにも無ければ `None` を返し、
     /// 呼び出し側が動画 ID 表示へ倒す。
     pub fn video_meta_lookup(&self, video_id: &str) -> Result<Option<VideoRef>, DbError> {
-        let conn = self.lock()?;
-        // 行無しは None。行以外のエラーは丸めずに返す
-        let from_videos = conn
-            .query_row(
-                "SELECT title, NULLIF(channel_id, ''), channel_title, thumbnail_url
-                 FROM videos WHERE video_id = ?1",
-                [video_id],
-                |r| {
-                    Ok(VideoRef {
-                        video_id: video_id.to_string(),
-                        title: r.get(0)?,
-                        channel_id: r.get(1)?,
-                        channel_title: r.get(2)?,
-                        thumbnail_url: r.get(3)?,
-                    })
-                },
-            )
-            .optional()?;
-        if let Some(v) = from_videos {
-            return Ok(Some(v));
-        }
-        let from_history = conn
-            .query_row(
-                "SELECT title, NULLIF(channel_id, ''), channel_title
-                 FROM watch_history WHERE video_id = ?1",
-                [video_id],
-                |r| {
-                    Ok(VideoRef {
-                        video_id: video_id.to_string(),
-                        title: r.get(0)?,
-                        channel_id: r.get(1)?,
-                        channel_title: r.get(2)?,
-                        thumbnail_url: None,
-                    })
-                },
-            )
-            .optional()?;
-        Ok(from_history)
+        self.with_read_conn(|conn| {
+            // 行無しは None。行以外のエラーは丸めずに返す
+            let from_videos = conn
+                .query_row(
+                    "SELECT title, NULLIF(channel_id, ''), channel_title, thumbnail_url
+                     FROM videos WHERE video_id = ?1",
+                    [video_id],
+                    |r| {
+                        Ok(VideoRef {
+                            video_id: video_id.to_string(),
+                            title: r.get(0)?,
+                            channel_id: r.get(1)?,
+                            channel_title: r.get(2)?,
+                            thumbnail_url: r.get(3)?,
+                        })
+                    },
+                )
+                .optional()?;
+            if let Some(v) = from_videos {
+                return Ok(Some(v));
+            }
+            let from_history = conn
+                .query_row(
+                    "SELECT title, NULLIF(channel_id, ''), channel_title
+                     FROM watch_history WHERE video_id = ?1",
+                    [video_id],
+                    |r| {
+                        Ok(VideoRef {
+                            video_id: video_id.to_string(),
+                            title: r.get(0)?,
+                            channel_id: r.get(1)?,
+                            channel_title: r.get(2)?,
+                            thumbnail_url: None,
+                        })
+                    },
+                )
+                .optional()?;
+            Ok(from_history)
+        })
     }
 }

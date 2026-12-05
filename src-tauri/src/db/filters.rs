@@ -39,23 +39,24 @@ impl Db {
 
     /// NG フィルタ一覧（設定画面と Matcher の rebuild 用）。
     pub fn filter_list(&self) -> Result<Vec<crate::model::Filter>, DbError> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, target, kind, pattern, enabled, created_at
-             FROM filters ORDER BY id",
-        )?;
-        let mut rows = stmt.query([])?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            out.push(crate::model::Filter {
-                id: row.get(0)?,
-                target: row.get(1)?,
-                kind: row.get(2)?,
-                pattern: row.get(3)?,
-                enabled: row.get::<_, i64>(4)? != 0,
-                created_at: row.get(5)?,
-            });
-        }
-        Ok(out)
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, target, kind, pattern, enabled, created_at
+                 FROM filters ORDER BY id",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(crate::model::Filter {
+                    id: row.get(0)?,
+                    target: row.get(1)?,
+                    kind: row.get(2)?,
+                    pattern: row.get(3)?,
+                    enabled: row.get::<_, i64>(4)? != 0,
+                    created_at: row.get(5)?,
+                });
+            }
+            Ok(out)
+        })
     }
 }

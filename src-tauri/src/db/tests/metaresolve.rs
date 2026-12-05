@@ -577,6 +577,8 @@ fn migrate_v22_adds_description_column() {
     //   needs_published も立つ）
     let db = Db {
         conn: Arc::new(Mutex::new(conn)),
+        read_conn: Arc::new(Mutex::new(None)),
+        path: Arc::new(None),
         history_suppressed: Arc::new(Mutex::new(HashSet::new())),
         import_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
     };

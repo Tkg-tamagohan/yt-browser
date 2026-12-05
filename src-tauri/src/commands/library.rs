@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use super::parse_video_id;
+use super::{parse_video_id, run_db};
 use crate::db::{Db, PlaylistImportItem};
 use crate::error::UiError;
 use crate::model::{
@@ -21,7 +21,7 @@ pub async fn history_get(
     db: State<'_, Db>,
 ) -> Result<Option<WatchHistory>, UiError> {
     let id = parse_video_id(&video_id)?;
-    Ok(db.history_get(&id)?)
+    run_db(db.inner(), move |db| Ok(db.history_get(&id)?)).await
 }
 
 /// 履歴一覧の既定・最大件数。
@@ -59,7 +59,7 @@ pub async fn history_remove(
     db: State<'_, Db>,
 ) -> Result<Option<WatchHistory>, UiError> {
     let id = parse_video_id(&video_id)?;
-    Ok(db.history_remove(&id)?)
+    run_db(db.inner(), move |db| Ok(db.history_remove(&id)?)).await
 }
 
 /// `history_restore`（FR-54、仕様決定 CE）。
@@ -70,7 +70,7 @@ pub async fn history_restore(entry: WatchHistory, db: State<'_, Db>) -> Result<(
     let id = parse_video_id(&entry.video_id)?;
     let mut e = entry;
     e.video_id = id;
-    Ok(db.history_restore(&e)?)
+    run_db(db.inner(), move |db| Ok(db.history_restore(&e)?)).await
 }
 
 /// `history_stats`（FR-65、仕様決定 CP）。`watch_history` を集計した
@@ -104,7 +104,11 @@ pub async fn favorite_add(
     let id = validate_video_ref(&video)?;
     let mut v = video;
     v.video_id = id;
-    db.favorite_add(&v)?;
+    run_db(db.inner(), move |db| {
+        db.favorite_add(&v)?;
+        Ok(())
+    })
+    .await?;
     meta_resolver.wake_now();
     Ok(())
 }
@@ -118,7 +122,7 @@ pub async fn favorite_remove(
     db: State<'_, Db>,
 ) -> Result<Option<FavoriteEntry>, UiError> {
     let id = parse_video_id(&video_id)?;
-    Ok(db.favorite_remove(&id)?)
+    run_db(db.inner(), move |db| Ok(db.favorite_remove(&id)?)).await
 }
 
 /// `favorite_restore`（FR-54、仕様決定 CE）。
@@ -136,7 +140,11 @@ pub async fn favorite_restore(
     let id = parse_video_id(&entry.video_id)?;
     let mut e = entry;
     e.video_id = id;
-    db.favorite_restore(&e)?;
+    run_db(db.inner(), move |db| {
+        db.favorite_restore(&e)?;
+        Ok(())
+    })
+    .await?;
     meta_resolver.wake_now();
     Ok(())
 }
@@ -144,7 +152,7 @@ pub async fn favorite_restore(
 /// `favorite_list`（FR-7）。追加が新しい順。
 #[tauri::command]
 pub async fn favorite_list(db: State<'_, Db>) -> Result<Vec<FavoriteEntry>, UiError> {
-    Ok(db.favorite_list()?)
+    run_db(db.inner(), |db| Ok(db.favorite_list()?)).await
 }
 
 /// 「あとで見る」の登録上限の扱いは置かない（履歴の剪定対象でもない）。
@@ -163,7 +171,11 @@ pub async fn watch_later_add(
     let id = validate_video_ref(&video)?;
     let mut v = video;
     v.video_id = id;
-    db.watch_later_add(&v)?;
+    run_db(db.inner(), move |db| {
+        db.watch_later_add(&v)?;
+        Ok(())
+    })
+    .await?;
     meta_resolver.wake_now();
     Ok(())
 }
@@ -172,13 +184,13 @@ pub async fn watch_later_add(
 #[tauri::command]
 pub async fn watch_later_remove(video_id: String, db: State<'_, Db>) -> Result<(), UiError> {
     let id = parse_video_id(&video_id)?;
-    Ok(db.watch_later_remove(&id)?)
+    run_db(db.inner(), move |db| Ok(db.watch_later_remove(&id)?)).await
 }
 
 /// `watch_later_list`（FR-59）。追加が新しい順。
 #[tauri::command]
 pub async fn watch_later_list(db: State<'_, Db>) -> Result<Vec<WatchLaterEntry>, UiError> {
-    Ok(db.watch_later_list()?)
+    run_db(db.inner(), |db| Ok(db.watch_later_list()?)).await
 }
 
 /// `library_search`（FR-60、仕様決定 CK）。
@@ -203,7 +215,7 @@ pub async fn library_search(
 /// `playlist_list`（FR-7）。件数集計付き。
 #[tauri::command]
 pub async fn playlist_list(db: State<'_, Db>) -> Result<Vec<Playlist>, UiError> {
-    Ok(db.playlist_list()?)
+    run_db(db.inner(), |db| Ok(db.playlist_list()?)).await
 }
 
 /// プレイリスト名の検証（トリム・非空・長さ）。
@@ -225,7 +237,7 @@ pub(crate) fn validate_playlist_name(name: &str) -> Result<String, UiError> {
 #[tauri::command]
 pub async fn playlist_create(name: String, db: State<'_, Db>) -> Result<Playlist, UiError> {
     let name = validate_playlist_name(&name)?;
-    Ok(db.playlist_create(&name)?)
+    run_db(db.inner(), move |db| Ok(db.playlist_create(&name)?)).await
 }
 
 /// `playlist_rename`（FR-7）。
@@ -239,7 +251,10 @@ pub async fn playlist_rename(
         return Err(UiError::invalid_input("playlist_id が不正です"));
     }
     let name = validate_playlist_name(&name)?;
-    Ok(db.playlist_rename(playlist_id, &name)?)
+    run_db(db.inner(), move |db| {
+        Ok(db.playlist_rename(playlist_id, &name)?)
+    })
+    .await
 }
 
 /// `playlist_delete`（FR-7）。中身は CASCADE で消える。
@@ -248,7 +263,7 @@ pub async fn playlist_delete(playlist_id: i64, db: State<'_, Db>) -> Result<(), 
     if playlist_id <= 0 {
         return Err(UiError::invalid_input("playlist_id が不正です"));
     }
-    Ok(db.playlist_delete(playlist_id)?)
+    run_db(db.inner(), move |db| Ok(db.playlist_delete(playlist_id)?)).await
 }
 
 /// `playlist_items`（FR-7）。position 昇順。
@@ -287,7 +302,11 @@ pub async fn playlist_add(
     let id = validate_video_ref(&video)?;
     let mut v = video;
     v.video_id = id;
-    db.playlist_add(playlist_id, &v)?;
+    run_db(db.inner(), move |db| {
+        db.playlist_add(playlist_id, &v)?;
+        Ok(())
+    })
+    .await?;
     meta_resolver.wake_now();
     Ok(())
 }
@@ -306,7 +325,10 @@ pub async fn playlist_remove(
         return Err(UiError::invalid_input("playlist_id が不正です"));
     }
     let id = parse_video_id(&video_id)?;
-    Ok(db.playlist_remove(playlist_id, &id)?)
+    run_db(db.inner(), move |db| {
+        Ok(db.playlist_remove(playlist_id, &id)?)
+    })
+    .await
 }
 
 /// `playlist_item_restore`（FR-54、仕様決定 CE）。
@@ -334,8 +356,12 @@ pub async fn playlist_item_restore(
         channel_title: entry.channel_title.clone(),
         thumbnail_url: entry.thumbnail_url.clone(),
     };
-    let restored =
-        db.playlist_item_restore_with_epoch(playlist_id, &v, entry.position, entry.import_epoch)?;
+    let pos = entry.position;
+    let import_epoch = entry.import_epoch;
+    let restored = run_db(db.inner(), move |db| {
+        Ok(db.playlist_item_restore_with_epoch(playlist_id, &v, pos, import_epoch)?)
+    })
+    .await?;
     meta_resolver.wake_now();
     Ok(restored)
 }
@@ -497,8 +523,8 @@ async fn import_playlist_with(
                 }
             }
         } else {
-            // INSERT OR IGNORE で既存項目は位置維持されるため実件数を取り直す
-            playlist.item_count = db.playlist_items(playlist.id)?.len() as i64;
+            // INSERT OR IGNORE で既存項目は位置維持されるため実件数を取り直す（書き込み接続上で Read-Your-Own-Writes）
+            playlist.item_count = db.playlist_item_count(playlist.id)?;
         }
         Ok(playlist)
     })

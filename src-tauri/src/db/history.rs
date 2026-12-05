@@ -152,8 +152,7 @@ impl Db {
 
     /// 動画 1 件分の履歴。レジューム可否の判定に使う。
     pub fn history_get(&self, video_id: &str) -> Result<Option<WatchHistory>, DbError> {
-        let conn = self.lock()?;
-        Self::history_get_conn(&conn, video_id)
+        self.with_read_conn(|conn| Self::history_get_conn(conn, video_id))
     }
 
     /// `history_get` の接続共有版。`history_remove` の「取得→削除」を
@@ -199,57 +198,58 @@ impl Db {
             .map(str::trim)
             .filter(|q| !q.is_empty())
             .map(like_pattern);
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            "SELECT video_id, title, channel_id, channel_title,
-                    position_sec, duration_sec, last_watched_at, completed, rowid
-             FROM watch_history
-             WHERE (?1 IS NULL
-                    OR last_watched_at < ?1
-                    OR (last_watched_at = ?1 AND rowid < ?2))
-               AND (?3 IS NULL
-                    OR title LIKE ?3 ESCAPE '\\'
-                    OR channel_title LIKE ?3 ESCAPE '\\')
-             ORDER BY last_watched_at DESC, rowid DESC
-             LIMIT ?4",
-        )?;
-        // 続きの有無を確定するため 1 件多めに取り、はみ出た 1 件は捨てる。
-        // next_cursor は返す側の末尾行を指す（フィード一覧の
-        // 「末尾行の次から」の読み替えと同じ構造、FR-25・仕様決定 AR 系）
-        let mut rows = stmt.query(rusqlite::params![
-            cursor.map(|c| c.last_watched_at.as_str()),
-            cursor.map(|c| c.rowid),
-            pattern,
-            limit.saturating_add(1),
-        ])?;
-        let mut items = Vec::new();
-        let mut last_rowid = 0i64;
-        let mut has_more = false;
-        while let Some(row) = rows.next()? {
-            if items.len() as u32 == limit {
-                has_more = true;
-                break;
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT video_id, title, channel_id, channel_title,
+                        position_sec, duration_sec, last_watched_at, completed, rowid
+                 FROM watch_history
+                 WHERE (?1 IS NULL
+                        OR last_watched_at < ?1
+                        OR (last_watched_at = ?1 AND rowid < ?2))
+                   AND (?3 IS NULL
+                        OR title LIKE ?3 ESCAPE '\\'
+                        OR channel_title LIKE ?3 ESCAPE '\\')
+                 ORDER BY last_watched_at DESC, rowid DESC
+                 LIMIT ?4",
+            )?;
+            // 続きの有無を確定するため 1 件多めに取り、はみ出た 1 件は捨てる。
+            // next_cursor は返す側の末尾行を指す（フィード一覧の
+            // 「末尾行の次から」の読み替えと同じ構造、FR-25・仕様決定 AR 系）
+            let mut rows = stmt.query(rusqlite::params![
+                cursor.map(|c| c.last_watched_at.as_str()),
+                cursor.map(|c| c.rowid),
+                pattern,
+                limit.saturating_add(1),
+            ])?;
+            let mut items = Vec::new();
+            let mut last_rowid = 0i64;
+            let mut has_more = false;
+            while let Some(row) = rows.next()? {
+                if items.len() as u32 == limit {
+                    has_more = true;
+                    break;
+                }
+                last_rowid = row.get(8)?;
+                items.push(WatchHistory {
+                    video_id: row.get(0)?,
+                    title: row.get(1)?,
+                    channel_id: row.get(2)?,
+                    channel_title: row.get(3)?,
+                    position_sec: row.get(4)?,
+                    duration_sec: row.get(5)?,
+                    last_watched_at: row.get(6)?,
+                    completed: row.get::<_, i64>(7)? != 0,
+                });
             }
-            last_rowid = row.get(8)?;
-            items.push(WatchHistory {
-                video_id: row.get(0)?,
-                title: row.get(1)?,
-                channel_id: row.get(2)?,
-                channel_title: row.get(3)?,
-                position_sec: row.get(4)?,
-                duration_sec: row.get(5)?,
-                last_watched_at: row.get(6)?,
-                completed: row.get::<_, i64>(7)? != 0,
-            });
-        }
-        let next_cursor = match (has_more, items.last()) {
-            (true, Some(it)) => Some(HistoryCursor {
-                last_watched_at: it.last_watched_at.clone(),
-                rowid: last_rowid,
-            }),
-            _ => None,
-        };
-        Ok(HistoryPage { items, next_cursor })
+            let next_cursor = match (has_more, items.last()) {
+                (true, Some(it)) => Some(HistoryCursor {
+                    last_watched_at: it.last_watched_at.clone(),
+                    rowid: last_rowid,
+                }),
+                _ => None,
+            };
+            Ok(HistoryPage { items, next_cursor })
+        })
     }
 
     /// 視聴統計（FR-65、仕様決定 CP）。`watch_history` を集計して
@@ -268,56 +268,57 @@ impl Db {
         const SEC_EXPR: &str =
             "CASE WHEN completed <> 0 THEN COALESCE(duration_sec, position_sec) \
                   ELSE position_sec END";
-        let conn = self.lock()?;
-        let (total_sec, entry_count) = conn.query_row(
-            &format!("SELECT COALESCE(SUM({SEC_EXPR}), 0), COUNT(*) FROM watch_history"),
-            [],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-        )?;
-        let mut by_channel = Vec::new();
-        {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT NULLIF(channel_id, '') AS cid,
-                        CASE WHEN NULLIF(channel_id, '') IS NULL THEN NULL
-                             ELSE MAX(NULLIF(channel_title, '')) END,
-                        SUM({SEC_EXPR}), COUNT(*)
-                 FROM watch_history
-                 GROUP BY cid
-                 ORDER BY SUM({SEC_EXPR}) DESC, cid
-                 LIMIT ?1"
-            ))?;
-            let mut rows = stmt.query([HISTORY_STATS_MAX_CHANNELS])?;
-            while let Some(row) = rows.next()? {
-                by_channel.push(HistoryChannelStat {
-                    channel_id: row.get(0)?,
-                    channel_title: row.get(1)?,
-                    total_sec: row.get(2)?,
-                    entry_count: row.get(3)?,
-                });
+        self.with_read_conn(|conn| {
+            let (total_sec, entry_count) = conn.query_row(
+                &format!("SELECT COALESCE(SUM({SEC_EXPR}), 0), COUNT(*) FROM watch_history"),
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )?;
+            let mut by_channel = Vec::new();
+            {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT NULLIF(channel_id, '') AS cid,
+                            CASE WHEN NULLIF(channel_id, '') IS NULL THEN NULL
+                                 ELSE MAX(NULLIF(channel_title, '')) END,
+                            SUM({SEC_EXPR}), COUNT(*)
+                     FROM watch_history
+                     GROUP BY cid
+                     ORDER BY SUM({SEC_EXPR}) DESC, cid
+                     LIMIT ?1"
+                ))?;
+                let mut rows = stmt.query([HISTORY_STATS_MAX_CHANNELS])?;
+                while let Some(row) = rows.next()? {
+                    by_channel.push(HistoryChannelStat {
+                        channel_id: row.get(0)?,
+                        channel_title: row.get(1)?,
+                        total_sec: row.get(2)?,
+                        entry_count: row.get(3)?,
+                    });
+                }
             }
-        }
-        let mut by_day = Vec::new();
-        {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT date(last_watched_at), SUM({SEC_EXPR}), COUNT(*)
-                 FROM watch_history
-                 GROUP BY date(last_watched_at)
-                 ORDER BY date(last_watched_at) DESC"
-            ))?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                by_day.push(HistoryDayStat {
-                    day: row.get(0)?,
-                    total_sec: row.get(1)?,
-                    entry_count: row.get(2)?,
-                });
+            let mut by_day = Vec::new();
+            {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT date(last_watched_at), SUM({SEC_EXPR}), COUNT(*)
+                     FROM watch_history
+                     GROUP BY date(last_watched_at)
+                     ORDER BY date(last_watched_at) DESC"
+                ))?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    by_day.push(HistoryDayStat {
+                        day: row.get(0)?,
+                        total_sec: row.get(1)?,
+                        entry_count: row.get(2)?,
+                    });
+                }
             }
-        }
-        Ok(HistoryStats {
-            total_sec,
-            entry_count,
-            by_channel,
-            by_day,
+            Ok(HistoryStats {
+                total_sec,
+                entry_count,
+                by_channel,
+                by_day,
+            })
         })
     }
 

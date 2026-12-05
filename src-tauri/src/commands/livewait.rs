@@ -73,7 +73,12 @@ pub async fn live_wait_add(
         return Err(UiError::invalid_input("待機項目の文字列が長すぎます"));
     }
     // 重複抑止は外部確認より先に判定する（確認不要なので通信を省く）
-    if db.live_wait_get(&video_id)?.is_some() {
+    let vid_check = video_id.clone();
+    if super::run_db(db.inner(), move |db| {
+        Ok(db.live_wait_get(&vid_check)?.is_some())
+    })
+    .await?
+    {
         return Ok(LiveWaitAddOutcome::Duplicate);
     }
     let mut title = video.title.trim().to_string();
@@ -108,7 +113,7 @@ pub async fn live_wait_add(
         registered_ms: epoch_ms(),
     };
     // 確認から挿入までの競合は INSERT OR IGNORE が吸収する
-    if !db.live_wait_insert(&entry)? {
+    if !super::run_db(db.inner(), move |db| Ok(db.live_wait_insert(&entry)?)).await? {
         return Ok(LiveWaitAddOutcome::Duplicate);
     }
     emit_changed(&app, Some(&video_id));
@@ -127,7 +132,12 @@ pub async fn live_wait_remove(
     app: AppHandle,
 ) -> Result<(), UiError> {
     let id = parse_video_id(&video_id)?;
-    db.live_wait_remove(&id)?;
+    let id_db = id.clone();
+    super::run_db(db.inner(), move |db| {
+        db.live_wait_remove(&id_db)?;
+        Ok(())
+    })
+    .await?;
     emit_changed(&app, Some(&id));
     Ok(())
 }
@@ -135,7 +145,7 @@ pub async fn live_wait_remove(
 /// `live_wait_list`（仕様決定 BT(2)(5)）。待機一覧の復元・表示用。
 #[tauri::command]
 pub async fn live_wait_list(db: State<'_, Db>) -> Result<Vec<LiveWait>, UiError> {
-    Ok(db.live_wait_list()?)
+    super::run_db(db.inner(), |db| Ok(db.live_wait_list()?)).await
 }
 
 #[cfg(test)]
