@@ -2845,11 +2845,146 @@ def _find_rust_cycles(adj: dict[str, set[str]]) -> list[tuple[str, ...]]:
     return sorted(cycles)
 
 
+_FORBIDDEN_CORE_DEP_PREFIXES = ("tauri-", "webview2-")
+_FORBIDDEN_CORE_DEP_EXACT = frozenset({"tauri"})
+
+
+def _is_forbidden_core_dep(pkg_name: str) -> bool:
+    name = pkg_name.strip().lower()
+    return name in _FORBIDDEN_CORE_DEP_EXACT or any(
+        name.startswith(p) for p in _FORBIDDEN_CORE_DEP_PREFIXES
+    )
+
+
+def _extract_external_crate_targets(
+    cleaned: str,
+    ext_crate: str,
+) -> list[tuple[str, int]]:
+    """`cleaned`（コメント・文字列・cfg(test) 除去済み）から `ext_crate::<mod>` 参照を抽出する。"""
+    targets: list[tuple[str, int]] = []
+    # 1. `use [::]ext_crate::{a, b::c}` / `use [::]ext_crate::a::b;`
+    use_re = re.compile(
+        rf"\buse\s+(?:::)?{re.escape(ext_crate)}\s*::\s*([^;]+);"
+    )
+    for m in use_re.finditer(cleaned):
+        line_no = cleaned.count("\n", 0, m.start()) + 1
+        body = m.group(1).strip()
+        if body.startswith("{") and body.endswith("}"):
+            inner = body[1:-1]
+            # トップレベルのカンマ区切り（ネスト `{...}` 内のカンマは無視）
+            depth = 0
+            start = 0
+            parts: list[str] = []
+            for idx, ch in enumerate(inner):
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth = max(0, depth - 1)
+                elif ch == "," and depth == 0:
+                    parts.append(inner[start:idx])
+                    start = idx + 1
+            parts.append(inner[start:])
+            for part in parts:
+                seg_m = re.match(r"\s*(?:r#)?([A-Za-z_]\w*)", part)
+                if seg_m:
+                    seg = seg_m.group(1)
+                    if seg != "self":
+                        targets.append((seg, line_no))
+        else:
+            seg_m = re.match(r"(?:r#)?([A-Za-z_]\w*)", body)
+            if seg_m:
+                targets.append((seg_m.group(1), line_no))
+
+    # 2. 式・型中の直接パス `ext_crate::<mod>`
+    path_re = re.compile(rf"\b{re.escape(ext_crate)}\s*::\s*(?:r#)?([A-Za-z_]\w*)")
+    for m in path_re.finditer(cleaned):
+        line_no = cleaned.count("\n", 0, m.start()) + 1
+        targets.append((m.group(1), line_no))
+
+    return targets
+
+
+def _check_ytb_core_no_tauri_deps(
+    cargo_toml: Path,
+    cargo_lock: Path,
+    f: Any,
+) -> None:
+    """`ytb-core` の直接・推移依存に `tauri` / `tauri-*` / `webview2-*` が混入していないことを検査する。"""
+    if cargo_toml.is_file():
+        in_deps = False
+        for line_no, raw_line in enumerate(
+            read_text(cargo_toml).splitlines(), start=1
+        ):
+            line = raw_line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            if line.startswith("["):
+                header = line.strip("[]").strip()
+                in_deps = header.endswith("dependencies")
+                continue
+            if in_deps and "=" in line:
+                dep_key = line.split("=", 1)[0].strip().strip('"').strip("'")
+                if _is_forbidden_core_dep(dep_key):
+                    f.error(
+                        f"[ytb-core] Cargo.toml に禁止依存 `{dep_key}` が含まれている"
+                        f"（{cargo_toml.name}:{line_no}）"
+                    )
+
+    if cargo_lock.is_file():
+        lock_text = read_text(cargo_lock)
+        pkg_deps: dict[str, set[str]] = {}
+        cur_name: str | None = None
+        in_deps_list = False
+        for raw_line in lock_text.splitlines():
+            line = raw_line.strip()
+            if line == "[[package]]":
+                cur_name = None
+                in_deps_list = False
+                continue
+            if cur_name is None:
+                m_name = re.match(r'^name\s*=\s*"([^"]+)"', line)
+                if m_name:
+                    cur_name = m_name.group(1)
+                    pkg_deps.setdefault(cur_name, set())
+                continue
+            if line.startswith("dependencies = ["):
+                in_deps_list = not line.endswith("]")
+                for dep in re.findall(r'"([^"]+)"', line):
+                    pkg_deps[cur_name].add(dep.split()[0])
+                continue
+            if in_deps_list:
+                if line.startswith("]"):
+                    in_deps_list = False
+                    continue
+                for dep in re.findall(r'"([^"]+)"', line):
+                    pkg_deps[cur_name].add(dep.split()[0])
+
+        if "ytb-core" in pkg_deps:
+            visited: set[str] = set()
+            stack = ["ytb-core"]
+            forbidden_found: set[str] = set()
+            while stack:
+                node = stack.pop()
+                if node in visited:
+                    continue
+                visited.add(node)
+                for dep in pkg_deps.get(node, ()):
+                    if _is_forbidden_core_dep(dep):
+                        forbidden_found.add(dep)
+                    if dep not in visited:
+                        stack.append(dep)
+            for dep in sorted(forbidden_found):
+                f.error(
+                    f"[ytb-core] Cargo.lock の推移依存に禁止クレート `{dep}` が含まれている"
+                )
+
+
 def _check_single_crate_cycles(
     crate_src: Path,
     f: Any,
     *,
     label_prefix: str = "",
+    external_core_crate: str | None = None,
 ) -> int:
     """単一 Rust クレートの src ディレクトリに対して循環依存と層逆参照を検査し、検査ファイル数を返す。"""
     if not crate_src.exists():
@@ -2983,6 +3118,22 @@ def _check_single_crate_cycles(
                     continue
                 adj.setdefault(top_mod, set()).add(dst)
 
+        # `src-tauri` 側の下位共有層（例: `util/webview_suspend.rs`）から
+        # `ytb_core::<domain>` へのクレート跨ぎ逆参照を検査する
+        if external_core_crate and top_mod in RUST_SHARED_MODULES:
+            for ext_dst, ext_line in _extract_external_crate_targets(
+                cleaned, external_core_crate
+            ):
+                if ext_dst not in RUST_SHARED_MODULES:
+                    pair = (top_mod, f"{external_core_crate}::{ext_dst}")
+                    if pair not in reported_reverse:
+                        reported_reverse.add(pair)
+                        f.error(
+                            f"{label_prefix}下位共有層 `{top_mod}` が"
+                            f" `{external_core_crate}` ドメイン層 `{ext_dst}` を"
+                            f"逆参照（{rel.as_posix()}:{ext_line}）"
+                        )
+
     for cycle in _find_rust_cycles(adj):
         f.error(
             f"{label_prefix}Rust モジュール循環依存: {' -> '.join([*cycle, cycle[0]])}"
@@ -3006,7 +3157,15 @@ def check_rust_module_cycles(
             SRC_YTB_CORE, f, label_prefix="[ytb-core] "
         )
         checked_files += _check_single_crate_cycles(
-            SRC_TAURI, f, label_prefix="[src-tauri] "
+            SRC_TAURI,
+            f,
+            label_prefix="[src-tauri] ",
+            external_core_crate="ytb_core",
+        )
+        _check_ytb_core_no_tauri_deps(
+            ROOT / "crates" / "ytb-core" / "Cargo.toml",
+            ROOT / "Cargo.lock",
+            f,
         )
     else:
         checked_files += _check_single_crate_cycles(src_tauri, f)

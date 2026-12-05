@@ -621,6 +621,73 @@ jobs:
         self.assertIsInstance(cdc.check_rust_module_cycles(), cdc.Findings)
         self.assertEqual(rust_cycle_check.check_rust_module_cycles().worst(), rust_cycle_check.OK)
 
+    def test_sc06_rust_cross_crate_and_core_no_tauri(self) -> None:
+        # 1. src-tauri の下位共有層 util が ytb_core のドメイン層を逆参照した場合は ERROR、
+        #    下位共有層（util / ports / db / model）への参照は OK
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td)
+            _write_text(src / "lib.rs", "mod util;\n")
+            _write_text(
+                src / "util/webview_suspend.rs",
+                "use ytb_core::util::ShutdownToken;\nuse ytb_core::ports::EventSink;\n",
+            )
+            f_ok = rust_cycle_check.Findings([])
+            rust_cycle_check._check_single_crate_cycles(
+                src, f_ok, label_prefix="[src-tauri] ", external_core_crate="ytb_core"
+            )
+            self.assertEqual(f_ok.worst(), rust_cycle_check.OK, f_ok.items)
+
+            _write_text(
+                src / "util/webview_suspend.rs",
+                "use ytb_core::mpv::PlayerManager;\nfn f() { let _ = ytb_core::chat::POPUP_LABEL_PREFIX; }\n",
+            )
+            f_err = rust_cycle_check.Findings([])
+            rust_cycle_check._check_single_crate_cycles(
+                src, f_err, label_prefix="[src-tauri] ", external_core_crate="ytb_core"
+            )
+            self.assertEqual(f_err.worst(), rust_cycle_check.ERROR, f_err.items)
+            joined = "\n".join(msg for _, msg in f_err.items)
+            self.assertIn("mpv", joined)
+            self.assertIn("chat", joined)
+
+        # 2. ytb-core の Cargo.toml 直接依存および Cargo.lock 推移依存に tauri / webview2 が
+        #    含まれていれば ERROR、非含有なら OK
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            toml_clean = root / "clean.toml"
+            lock_clean = root / "clean.lock"
+            _write_text(
+                toml_clean,
+                '[package]\nname = "ytb-core"\n[dependencies]\nserde = "1"\n',
+            )
+            _write_text(
+                lock_clean,
+                '[[package]]\nname = "ytb-core"\nversion = "0.14.0"\ndependencies = [\n "serde",\n]\n\n'
+                '[[package]]\nname = "serde"\nversion = "1.0.0"\n',
+            )
+            f_clean = rust_cycle_check.Findings([])
+            rust_cycle_check._check_ytb_core_no_tauri_deps(toml_clean, lock_clean, f_clean)
+            self.assertEqual(f_clean.worst(), rust_cycle_check.OK, f_clean.items)
+
+            toml_bad = root / "bad.toml"
+            lock_bad = root / "bad.lock"
+            _write_text(
+                toml_bad,
+                '[package]\nname = "ytb-core"\n[dependencies]\ntauri = "2"\n',
+            )
+            _write_text(
+                lock_bad,
+                '[[package]]\nname = "ytb-core"\nversion = "0.14.0"\ndependencies = [\n "helper",\n]\n\n'
+                '[[package]]\nname = "helper"\nversion = "0.1.0"\ndependencies = [\n "tauri-plugin-notification",\n "webview2-com",\n]\n',
+            )
+            f_bad = rust_cycle_check.Findings([])
+            rust_cycle_check._check_ytb_core_no_tauri_deps(toml_bad, lock_bad, f_bad)
+            self.assertEqual(f_bad.worst(), rust_cycle_check.ERROR, f_bad.items)
+            bad_joined = "\n".join(msg for _, msg in f_bad.items)
+            self.assertIn("tauri", bad_joined)
+            self.assertIn("tauri-plugin-notification", bad_joined)
+            self.assertIn("webview2-com", bad_joined)
+
     def test_sc06_rust_module_cycles(self) -> None:
         # 現行リポジトリの非テスト Rust コードに循環・逆参照が無いこと
         self.assertEqual(cdc.check_rust_module_cycles().worst(), cdc.OK)

@@ -1253,7 +1253,7 @@ def check_rust_module_cycles(src_tauri: Path = SRC_TAURI) -> Findings:
 # ---------------------------------------------------------------------------
 
 _SKILL_PATH_REF_RE = re.compile(
-    r"(?<![A-Za-z0-9_.-])((?:scripts|docs|src-tauri|extension)[/\\][A-Za-z0-9_.*\\/-]+)"
+    r"(?<![A-Za-z0-9_.-])((?:scripts|docs|src-tauri|crates|extension)[/\\][A-Za-z0-9_.*\\/-]+)"
 )
 _EMPTY_ON_COMMITTED_PROP_RE = re.compile(
     r"\bonCommitted\s*(?::\s*(?:async\s*)?(?:\(\s*\)|[A-Za-z_$][\w$]*)\s*=>\s*\{\s*\}"

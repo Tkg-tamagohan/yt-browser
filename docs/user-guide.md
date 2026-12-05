@@ -46,7 +46,7 @@ GitHub Releases から配布物を取得します。
 ```sh
 pnpm install
 pnpm tauri dev        # 開発起動
-pnpm tauri build      # AppImage / deb / rpm を生成（src-tauri/target/release/bundle 以下）
+pnpm tauri build      # AppImage / deb / rpm を生成（target/release/bundle 以下）
 ```
 
 開発者向けの CDP 検証基盤（dev ビルドへの DOM 確認・イベント注入）は
