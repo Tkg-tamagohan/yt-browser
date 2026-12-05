@@ -5,12 +5,14 @@ use std::sync::Arc;
 use tauri::{AppHandle, State};
 
 use super::parse_video_id;
-use crate::db::Db;
 use crate::error::UiError;
-use crate::innertube::InnerTube;
-use crate::livewait::{classify_broadcast, emit_changed, epoch_ms, LiveWaitPoller, WaitBroadcast};
-use crate::model::{BroadcastStatus, LiveWait, LiveWaitAddOutcome, VideoRef};
-use crate::ytapi::{QuotaBucket, YtApi};
+use ytb_core::db::Db;
+use ytb_core::innertube::InnerTube;
+use ytb_core::livewait::{
+    classify_broadcast, emit_changed, epoch_ms, LiveWaitPoller, WaitBroadcast,
+};
+use ytb_core::model::{BroadcastStatus, LiveWait, LiveWaitAddOutcome, VideoRef};
+use ytb_core::ytapi::{QuotaBucket, YtApi};
 
 /// 待機項目の各文字列の上限（queue_save と同じ扱い）。
 const MAX_WAIT_TEXT_LEN: usize = 1024;
@@ -116,7 +118,8 @@ pub async fn live_wait_add(
     if !super::run_db(db.inner(), move |db| Ok(db.live_wait_insert(&entry)?)).await? {
         return Ok(LiveWaitAddOutcome::Duplicate);
     }
-    emit_changed(&app, Some(&video_id));
+    let sink = crate::adapters::TauriEventSink::new(app);
+    emit_changed(&sink, Some(&video_id));
     poller.wake_now();
     Ok(LiveWaitAddOutcome::Added {
         scheduled_start_ms: scheduled_ms,
@@ -138,7 +141,8 @@ pub async fn live_wait_remove(
         Ok(())
     })
     .await?;
-    emit_changed(&app, Some(&id));
+    let sink = crate::adapters::TauriEventSink::new(app);
+    emit_changed(&sink, Some(&id));
     Ok(())
 }
 
@@ -151,12 +155,12 @@ pub async fn live_wait_list(db: State<'_, Db>) -> Result<Vec<LiveWait>, UiError>
 #[cfg(test)]
 mod tests {
     use super::resolve_live_wait_candidate;
-    use crate::innertube::InnerTube;
-    use crate::livewait::{classify_broadcast, WaitBroadcast};
-    use crate::ytapi::YtApi;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use ytb_core::innertube::InnerTube;
+    use ytb_core::livewait::{classify_broadcast, WaitBroadcast};
+    use ytb_core::ytapi::YtApi;
 
     #[tokio::test]
     async fn resolve_live_wait_candidate_prefers_ytapi_and_falls_back() {

@@ -16,7 +16,7 @@
         "true_description": "The diff adds or modifies non-test Rust code under src-tauri/src/ that introduces: a reverse reference from db/model/util to a domain or upper layer module, a reverse reference from a domain module to an upper layer module (lib/main/commands/error), or a direct peer-module reference that forms a circular dependency (such as mpv importing crate::chat::* while chat depends on mpv) instead of using a hook/callback injected from lib.rs or commands.",
         "false_description": "All added or modified non-test Rust imports and calls respect the 3-layer direction (upper lib/main/commands/error -> domain -> shared db/model/util), contain no reverse references to upper layers or from shared to domain, and contain only acyclic one-way domain references or hook/callback wiring from lib.rs/commands; or the diff only touches test code or does not modify src-tauri/src/**/*.rs."
       },
-      "path_globs": ["src-tauri/src/**/*.rs"],
+      "path_globs": ["crates/ytb-core/src/**/*.rs", "src-tauri/src/**/*.rs"],
       "threshold": 0.70,
       "warn_threshold": 0.40
     },
@@ -36,7 +36,7 @@
         "true_description": "At least one added or modified non-test Rust write path under src-tauri/src/db/**/*.rs or src-tauri/src/commands/**/*.rs releases Db::lock() across an .await or a deferred Undo snapshot and then writes to SQLite by integer row ID (e.g. playlist.id) without capturing Db::import_epoch before lock release and re-verifying import_epoch inside the final write transaction (aborting with DbError::StaleSync or equivalent on mismatch).",
         "false_description": "Every added or modified non-test Rust write path that releases Db::lock() across an .await or a deferred Undo snapshot before writing to SQLite by integer row ID captures Db::import_epoch before lock release and re-verifies equality inside the final write transaction (aborting with DbError::StaleSync or equivalent on mismatch); or the diff only modifies single unbroken DB-lock writes, test-only code (#[cfg(test)] / tests/*), or files outside src-tauri/src/db/**/*.rs and src-tauri/src/commands/**/*.rs."
       },
-      "path_globs": ["src-tauri/src/db/**/*.rs", "src-tauri/src/commands/**/*.rs"],
+      "path_globs": ["crates/ytb-core/src/db/**/*.rs", "src-tauri/src/commands/**/*.rs"],
       "threshold": 0.70,
       "warn_threshold": 0.40
     }

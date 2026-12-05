@@ -136,11 +136,11 @@ try {
         throw "pnpm.cmd tauri build が終了コード $LASTEXITCODE で失敗しました。"
     }
 
-    $appExe = Join-Path $repoRoot 'src-tauri\target\release\yt-browser.exe'
+    $appExe = Join-Path $repoRoot 'target\release\yt-browser.exe'
     if (-not (Test-Path -LiteralPath $appExe -PathType Leaf)) {
         throw "ビルド済みバイナリが見つかりません: $appExe"
     }
-    $nsisDir = Join-Path $repoRoot 'src-tauri\target\release\bundle\nsis'
+    $nsisDir = Join-Path $repoRoot 'target\release\bundle\nsis'
     $nsisExes = @(Get-ChildItem -Path $nsisDir -Filter '*-setup.exe' -File -ErrorAction SilentlyContinue)
     if ($nsisExes.Count -eq 0) {
         throw "NSIS インストーラが見つかりません: $nsisDir"

@@ -1,12 +1,14 @@
 //! プレイヤー系コマンド（設計書 §3.1）。
 
 use super::{parse_video_id, run_db};
-use crate::db::Db;
+use std::sync::Arc;
+
 use crate::error::UiError;
-use crate::model::{AudioDevice, PlayerAction, PlayerState, QueueArmItem};
-use crate::mpv::{list_audio_devices, pip_default_enabled, PlayerManager, SETTING_PIP_DEFAULT};
-use crate::yt;
 use tauri::{AppHandle, Manager, State};
+use ytb_core::db::Db;
+use ytb_core::model::{AudioDevice, PlayerAction, PlayerState, QueueArmItem};
+use ytb_core::mpv::{list_audio_devices, pip_default_enabled, PlayerManager, SETTING_PIP_DEFAULT};
+use ytb_core::yt;
 
 /// `play_video`（設計書 §3.1）。`video_id` は URL 各形式も受け取り正規化する。
 /// `resume` が true のとき、未完了の履歴位置から再開する。
@@ -23,7 +25,7 @@ pub async fn play_video(
     pip: Option<bool>,
     format: Option<String>,
     start_sec: Option<f64>,
-    players: State<'_, PlayerManager>,
+    players: State<'_, Arc<PlayerManager>>,
     db: State<'_, Db>,
 ) -> Result<u32, UiError> {
     // 開始位置の解決順: 明示指定（deep link 等）> URL の t=/start= > レジューム > 0
@@ -31,7 +33,7 @@ pub async fn play_video(
     let explicit_start = if let Some(sec) = start_sec {
         Some(sec.max(0.0))
     } else {
-        crate::model::parse_start_seconds(&video_id)
+        ytb_core::model::parse_start_seconds(&video_id)
     };
     let id_db = id.clone();
     let (start_sec, pip, global, pip_format) = run_db(db.inner(), move |db| {
@@ -78,13 +80,13 @@ pub async fn player_switch(
     video_id: String,
     resume: bool,
     start_sec: Option<f64>,
-    players: State<'_, PlayerManager>,
+    players: State<'_, Arc<PlayerManager>>,
     db: State<'_, Db>,
 ) -> Result<(), UiError> {
     let id = parse_video_id(&video_id)?;
     let start_sec = if let Some(sec) = start_sec {
         sec.max(0.0)
-    } else if let Some(sec) = crate::model::parse_start_seconds(&video_id) {
+    } else if let Some(sec) = ytb_core::model::parse_start_seconds(&video_id) {
         sec
     } else if resume {
         let id_db = id.clone();
@@ -109,7 +111,7 @@ pub async fn player_switch(
 /// ページ再読み込み後にカードを復元するため、イベントだけでは
 /// 再通知されない一時停止中インスタンスの状態もここで拾う。
 #[tauri::command]
-pub fn player_list(players: State<'_, PlayerManager>) -> Vec<PlayerState> {
+pub fn player_list(players: State<'_, Arc<PlayerManager>>) -> Vec<PlayerState> {
     players.list()
 }
 
@@ -118,7 +120,7 @@ pub fn player_list(players: State<'_, PlayerManager>) -> Vec<PlayerState> {
 pub async fn player_control(
     instance_id: u32,
     action: PlayerAction,
-    players: State<'_, PlayerManager>,
+    players: State<'_, Arc<PlayerManager>>,
 ) -> Result<(), UiError> {
     players
         .control(instance_id, &action)
@@ -143,7 +145,7 @@ pub async fn audio_device_list() -> Result<Vec<AudioDevice>, UiError> {
 pub async fn player_screenshot(
     instance_id: u32,
     app: AppHandle,
-    players: State<'_, PlayerManager>,
+    players: State<'_, Arc<PlayerManager>>,
     db: State<'_, Db>,
 ) -> Result<String, UiError> {
     let dir = app
@@ -162,7 +164,7 @@ pub async fn player_screenshot(
 #[tauri::command]
 pub async fn player_close(
     instance_id: u32,
-    players: State<'_, PlayerManager>,
+    players: State<'_, Arc<PlayerManager>>,
 ) -> Result<(), UiError> {
     players.close(instance_id).await.map_err(UiError::from)
 }
@@ -184,7 +186,7 @@ pub async fn player_set_queue(
     items: Vec<QueueArmItem>,
     loop_all: bool,
     base_seq: Option<u64>,
-    players: State<'_, PlayerManager>,
+    players: State<'_, Arc<PlayerManager>>,
 ) -> Result<bool, UiError> {
     let items = items
         .into_iter()

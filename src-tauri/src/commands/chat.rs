@@ -5,8 +5,8 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 
 use super::parse_video_id;
-use crate::db::Db;
 use crate::error::UiError;
+use ytb_core::db::Db;
 
 /// `chat_start`（設計書 §3.1、FR-6）。指定動画のライブチャット取得を
 /// バックグラウンドで開始する。見つからない・失敗した場合の通知は
@@ -15,13 +15,17 @@ use crate::error::UiError;
 /// （`panel:<id>`）とリプレイの同期先固定（FR-24）の両方に使う。
 /// 未指定なら同じ動画を再生中のいずれかの位置で同期する
 #[tauri::command]
-pub fn chat_start(
+pub async fn chat_start(
     video_id: String,
     instance_id: Option<u32>,
-    poller: State<'_, Arc<crate::chat::ChatPoller>>,
+    poller: State<'_, Arc<ytb_core::chat::ChatPoller>>,
 ) -> Result<(), UiError> {
     let id = parse_video_id(&video_id)?;
-    poller.acquire(&id, &crate::chat::panel_consumer(instance_id), instance_id);
+    poller.acquire(
+        &id,
+        &ytb_core::chat::panel_consumer(instance_id),
+        instance_id,
+    );
     Ok(())
 }
 
@@ -32,10 +36,10 @@ pub fn chat_start(
 pub fn chat_stop(
     video_id: String,
     instance_id: Option<u32>,
-    poller: State<'_, Arc<crate::chat::ChatPoller>>,
+    poller: State<'_, Arc<ytb_core::chat::ChatPoller>>,
 ) -> Result<(), UiError> {
     let id = parse_video_id(&video_id)?;
-    poller.release(&id, &crate::chat::panel_consumer(instance_id));
+    poller.release(&id, &ytb_core::chat::panel_consumer(instance_id));
     Ok(())
 }
 
@@ -48,7 +52,7 @@ pub fn chat_stop(
 /// 位置とサイズは設定 `chat.popup_geometry`（FR-67、仕様決定 CR）の
 /// 保存値から復元する。位置はモニターと十分に重なるときだけ適用し、
 /// 画面外の保存値は位置だけ既定に戻す（サイズはそのまま復元する）。
-/// 移動・リサイズは窓イベントで [`crate::chat::popup::PopupGeomTracker`]
+/// 移動・リサイズは窓イベントで [`ytb_core::chat::popup::PopupGeomTracker`]
 /// へ記録し、間引きながら同じ設定キーへ保存する。
 /// async コマンドにするのは、WebView2 の webview 初期化がメッセージ
 /// ポンプを必要とするためで、メインスレッドで `build()` を呼ぶと
@@ -57,22 +61,23 @@ pub fn chat_stop(
 pub async fn chat_popup_open(
     app: AppHandle,
     db: State<'_, Db>,
-    poller: State<'_, Arc<crate::chat::ChatPoller>>,
+    poller: State<'_, Arc<ytb_core::chat::ChatPoller>>,
     video_id: String,
     instance_id: Option<u32>,
 ) -> Result<(), UiError> {
     let id = parse_video_id(&video_id)?;
-    let label = crate::chat::popup_label(&id);
+    let label = ytb_core::chat::popup_label(&id);
     if let Some(w) = app.get_webview_window(&label) {
         let _ = w.set_focus();
         return Ok(());
     }
     let (ontop, geom) = super::run_db(db.inner(), |db| {
-        let ontop =
-            crate::mpv::pip_default_enabled(db.setting_get(crate::chat::SETTING_CHAT_POPUP_ONTOP)?);
+        let ontop = ytb_core::mpv::pip_default_enabled(
+            db.setting_get(ytb_core::chat::SETTING_CHAT_POPUP_ONTOP)?,
+        );
         // 復元対象の geometry。保存値が無い・形式外は既定（位置は OS 任せ）
-        let geom = crate::chat::popup::parse_popup_geometry(
-            db.setting_get(crate::chat::SETTING_CHAT_POPUP_GEOMETRY)?,
+        let geom = ytb_core::chat::popup::parse_popup_geometry(
+            db.setting_get(ytb_core::chat::SETTING_CHAT_POPUP_GEOMETRY)?,
         );
         Ok((ontop, geom))
     })
@@ -96,9 +101,9 @@ pub async fn chat_popup_open(
                 )
             })
             .collect();
-        crate::chat::popup::popup_geometry_visible(&g, &monitors)
+        ytb_core::chat::popup::popup_geometry_visible(&g, &monitors)
     });
-    poller.acquire(&id, crate::chat::POPUP_CONSUMER, instance_id);
+    poller.acquire(&id, ytb_core::chat::POPUP_CONSUMER, instance_id);
     let mut url = format!("chat?v={id}");
     if let Some(i) = instance_id {
         url.push_str(&format!("&i={i}"));
@@ -122,7 +127,7 @@ pub async fn chat_popup_open(
             let poller = poller.inner().clone();
             let vid = id.clone();
             let db = db.inner().clone();
-            let tracker = crate::chat::popup::PopupGeomTracker::new();
+            let tracker = ytb_core::chat::popup::PopupGeomTracker::new();
             let w2 = w.clone();
             w.on_window_event(move |ev| {
                 match ev {
@@ -163,7 +168,7 @@ pub async fn chat_popup_open(
                     tauri::WindowEvent::Destroyed => {
                         // 間引きで残った末尾分を含め、最終 geometry を確定保存する
                         save_popup_geometry(&db, &tracker, true);
-                        poller.release(&vid, crate::chat::POPUP_CONSUMER);
+                        poller.release(&vid, ytb_core::chat::POPUP_CONSUMER);
                         // ポップアップ閉鎖で除外条件が解消した可能性があるため
                         // メイン窓のサスペンド待機をイベント駆動で再評価する
                         if let Some(ctrl) = w2
@@ -180,7 +185,7 @@ pub async fn chat_popup_open(
         }
         Err(e) => {
             // 窓が作れなかった場合は登録した利用者を巻き戻す
-            poller.release(&id, crate::chat::POPUP_CONSUMER);
+            poller.release(&id, ytb_core::chat::POPUP_CONSUMER);
             Err(UiError::internal(format!(
                 "ポップアップ窓の作成に失敗: {e}"
             )))
@@ -191,11 +196,11 @@ pub async fn chat_popup_open(
 /// トラッカーが持つ未保存の geometry を `chat.popup_geometry` へ書き出す
 /// （FR-67、仕様決定 CR）。`force` は窓の破棄時の最終確定用。
 /// 保存失敗は窓の操作を妨げないためログに留める。
-fn save_popup_geometry(db: &Db, tracker: &crate::chat::popup::PopupGeomTracker, force: bool) {
+fn save_popup_geometry(db: &Db, tracker: &ytb_core::chat::popup::PopupGeomTracker, force: bool) {
     let Some(value) = tracker.take_pending(force) else {
         return;
     };
-    if let Err(e) = db.setting_set(crate::chat::SETTING_CHAT_POPUP_GEOMETRY, &value) {
+    if let Err(e) = db.setting_set(ytb_core::chat::SETTING_CHAT_POPUP_GEOMETRY, &value) {
         tracing::warn!("chat.popup_geometry の保存に失敗: {e}");
     }
 }
@@ -209,8 +214,8 @@ fn save_popup_geometry(db: &Db, tracker: &crate::chat::popup::PopupGeomTracker, 
 #[tauri::command]
 pub async fn chat_popup_return(
     app: AppHandle,
-    poller: State<'_, Arc<crate::chat::ChatPoller>>,
-    players: State<'_, crate::mpv::PlayerManager>,
+    poller: State<'_, Arc<ytb_core::chat::ChatPoller>>,
+    players: State<'_, Arc<ytb_core::mpv::PlayerManager>>,
     video_id: String,
     instance_id: u32,
 ) -> Result<(), UiError> {
@@ -222,7 +227,7 @@ pub async fn chat_popup_return(
     }
     poller.acquire(
         &id,
-        &crate::chat::panel_consumer(Some(instance_id)),
+        &ytb_core::chat::panel_consumer(Some(instance_id)),
         Some(instance_id),
     );
     // メイン窓のパネル表示は `chat://open_panel` 購読側で開く
@@ -231,7 +236,7 @@ pub async fn chat_popup_return(
         "chat://open_panel",
         serde_json::json!({ "instanceId": instance_id, "videoId": id }),
     );
-    if let Some(w) = app.get_webview_window(&crate::chat::popup_label(&id)) {
+    if let Some(w) = app.get_webview_window(&ytb_core::chat::popup_label(&id)) {
         let _ = w.close();
     }
     if let Some(main) = app.get_webview_window("main") {

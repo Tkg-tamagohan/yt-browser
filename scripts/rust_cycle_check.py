@@ -24,13 +24,14 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC_TAURI = ROOT / "src-tauri" / "src"
+SRC_YTB_CORE = ROOT / "crates" / "ytb-core" / "src"
 
 OK = "OK"
 WARN = "WARN"
 ERROR = "ERROR"
 
-RUST_UPPER_MODULES = frozenset({"lib", "main", "commands", "error"})
-RUST_SHARED_MODULES = frozenset({"db", "model", "util"})
+RUST_UPPER_MODULES = frozenset({"lib", "main", "commands", "error", "adapters"})
+RUST_SHARED_MODULES = frozenset({"db", "model", "util", "ports"})
 
 
 @dataclass
@@ -2844,20 +2845,21 @@ def _find_rust_cycles(adj: dict[str, set[str]]) -> list[tuple[str, ...]]:
     return sorted(cycles)
 
 
-def check_rust_module_cycles(
-    src_tauri: Path = SRC_TAURI,
-    findings: Any | None = None,
-) -> Any:
-    """Rust モジュール間の循環依存と層逆参照（下位共有層→ドメイン層・ドメイン層/下位共有層→上位層）を検出する。"""
-    f = findings if findings is not None else Findings([])
-    if not src_tauri.exists():
-        f.error(f"Rust ソースディレクトリが存在しない: {src_tauri}")
-        return f
+def _check_single_crate_cycles(
+    crate_src: Path,
+    f: Any,
+    *,
+    label_prefix: str = "",
+) -> int:
+    """単一 Rust クレートの src ディレクトリに対して循環依存と層逆参照を検査し、検査ファイル数を返す。"""
+    if not crate_src.exists():
+        f.error(f"Rust ソースディレクトリが存在しない: {crate_src}")
+        return 0
 
     prod_files: list[tuple[Path, Path, str, int]] = []
     all_top_mods: set[str] = set()
-    for path in sorted(src_tauri.rglob("*.rs")):
-        rel = path.relative_to(src_tauri)
+    for path in sorted(crate_src.rglob("*.rs")):
+        rel = path.relative_to(crate_src)
         if _is_rust_test_file(rel):
             continue
         parts = rel.parts
@@ -2877,7 +2879,7 @@ def check_rust_module_cycles(
     lib_root_items: set[str] = set()
     lib_root_type_items: set[str] = set()
     lib_root_item_cfgs: dict[str, tuple] = {}
-    lib_path = src_tauri / "lib.rs"
+    lib_path = crate_src / "lib.rs"
     if lib_path.exists():
         lib_raw = read_text(lib_path)
         lib_cleaned = _strip_cfg_test_items(
@@ -2964,7 +2966,7 @@ def check_rust_module_cycles(
                             "下位共有層" if top_mod in RUST_SHARED_MODULES else "ドメイン層"
                         )
                         f.error(
-                            f"{src_layer} `{top_mod}` が上位層 `{dst}` を"
+                            f"{label_prefix}{src_layer} `{top_mod}` が上位層 `{dst}` を"
                             f"逆参照（{rel.as_posix()}:{line_no}）"
                         )
                     continue
@@ -2975,16 +2977,39 @@ def check_rust_module_cycles(
                     if pair not in reported_reverse:
                         reported_reverse.add(pair)
                         f.error(
-                            f"下位共有層 `{top_mod}` がドメイン層 `{dst}` を"
+                            f"{label_prefix}下位共有層 `{top_mod}` がドメイン層 `{dst}` を"
                             f"逆参照（{rel.as_posix()}:{line_no}）"
                         )
                     continue
                 adj.setdefault(top_mod, set()).add(dst)
 
     for cycle in _find_rust_cycles(adj):
-        f.error(f"Rust モジュール循環依存: {' -> '.join([*cycle, cycle[0]])}")
+        f.error(
+            f"{label_prefix}Rust モジュール循環依存: {' -> '.join([*cycle, cycle[0]])}"
+        )
     for cycle in _find_rust_cycles(file_adj):
-        f.error(f"Rust サブモジュール循環依存: {' -> '.join([*cycle, cycle[0]])}")
+        f.error(
+            f"{label_prefix}Rust サブモジュール循環依存: {' -> '.join([*cycle, cycle[0]])}"
+        )
+    return checked_files
+
+
+def check_rust_module_cycles(
+    src_tauri: Path = SRC_TAURI,
+    findings: Any | None = None,
+) -> Any:
+    """Rust モジュール間の循環依存と層逆参照（下位共有層→ドメイン層・ドメイン層/下位共有層→上位層）を検出する。"""
+    f = findings if findings is not None else Findings([])
+    checked_files = 0
+    if src_tauri == SRC_TAURI and SRC_YTB_CORE.exists():
+        checked_files += _check_single_crate_cycles(
+            SRC_YTB_CORE, f, label_prefix="[ytb-core] "
+        )
+        checked_files += _check_single_crate_cycles(
+            SRC_TAURI, f, label_prefix="[src-tauri] "
+        )
+    else:
+        checked_files += _check_single_crate_cycles(src_tauri, f)
 
     if f.worst() == OK:
         f.ok(

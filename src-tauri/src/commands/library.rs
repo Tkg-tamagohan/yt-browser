@@ -3,16 +3,16 @@
 use std::sync::Arc;
 
 use super::{parse_video_id, run_db};
-use crate::db::{Db, PlaylistImportItem};
 use crate::error::UiError;
-use crate::model::{
+use tauri::{AppHandle, Emitter, State};
+use ytb_core::db::{Db, PlaylistImportItem};
+use ytb_core::model::{
     is_playlist_source_id, FavoriteEntry, HistoryCursor, HistoryPage, HistoryStats,
     LibrarySearchItem, Playlist, PlaylistEntry, PlaylistSyncOutcome, VideoRef, WatchHistory,
     WatchLaterEntry, MAX_PLAYLIST_NAME_LEN,
 };
-use crate::yt::{self, YtDlpResolver};
-use crate::ytapi::{YtApi, YtApiError};
-use tauri::{AppHandle, Emitter, State};
+use ytb_core::yt::{self, YtDlpResolver};
+use ytb_core::ytapi::{YtApi, YtApiError};
 
 /// 動画 1 件分の視聴履歴。`video_id` は `play_video` と同じ正規化を経る。
 #[tauri::command]
@@ -99,7 +99,7 @@ pub(crate) fn validate_video_ref(v: &VideoRef) -> Result<String, UiError> {
 pub async fn favorite_add(
     video: VideoRef,
     db: State<'_, Db>,
-    meta_resolver: State<'_, Arc<crate::metaresolve::MetaResolver>>,
+    meta_resolver: State<'_, Arc<ytb_core::metaresolve::MetaResolver>>,
 ) -> Result<(), UiError> {
     let id = validate_video_ref(&video)?;
     let mut v = video;
@@ -132,7 +132,7 @@ pub async fn favorite_remove(
 pub async fn favorite_restore(
     entry: FavoriteEntry,
     db: State<'_, Db>,
-    meta_resolver: State<'_, Arc<crate::metaresolve::MetaResolver>>,
+    meta_resolver: State<'_, Arc<ytb_core::metaresolve::MetaResolver>>,
 ) -> Result<(), UiError> {
     if entry.title.chars().count() > MAX_VIDEO_FIELD_LEN {
         return Err(UiError::invalid_input("タイトルが長すぎます"));
@@ -166,7 +166,7 @@ const LIBRARY_SEARCH_LIMIT: u32 = 200;
 pub async fn watch_later_add(
     video: VideoRef,
     db: State<'_, Db>,
-    meta_resolver: State<'_, Arc<crate::metaresolve::MetaResolver>>,
+    meta_resolver: State<'_, Arc<ytb_core::metaresolve::MetaResolver>>,
 ) -> Result<(), UiError> {
     let id = validate_video_ref(&video)?;
     let mut v = video;
@@ -294,7 +294,7 @@ pub async fn playlist_add(
     playlist_id: i64,
     video: VideoRef,
     db: State<'_, Db>,
-    meta_resolver: State<'_, Arc<crate::metaresolve::MetaResolver>>,
+    meta_resolver: State<'_, Arc<ytb_core::metaresolve::MetaResolver>>,
 ) -> Result<(), UiError> {
     if playlist_id <= 0 {
         return Err(UiError::invalid_input("playlist_id が不正です"));
@@ -340,7 +340,7 @@ pub async fn playlist_item_restore(
     playlist_id: i64,
     entry: PlaylistEntry,
     db: State<'_, Db>,
-    meta_resolver: State<'_, Arc<crate::metaresolve::MetaResolver>>,
+    meta_resolver: State<'_, Arc<ytb_core::metaresolve::MetaResolver>>,
 ) -> Result<PlaylistEntry, UiError> {
     if playlist_id <= 0 {
         return Err(UiError::invalid_input("playlist_id が不正です"));
@@ -539,11 +539,11 @@ fn build_playlist_sync_url(source_list_id: &str) -> String {
     if upper.starts_with("RD") {
         // 動画 ID 起点のミックス（RD<11文字> / RDAMVM<11文字>）は /playlist?list= だと
         // 再生起点 v= が欠落するため、視聴 URL 形式で同期する
-        let seed = if id.len() == 13 && crate::model::is_video_id(&id[2..]) {
+        let seed = if id.len() == 13 && ytb_core::model::is_video_id(&id[2..]) {
             Some(&id[2..])
         } else if upper.starts_with("RDAMVM")
             && id.len() == 17
-            && crate::model::is_video_id(&id[6..])
+            && ytb_core::model::is_video_id(&id[6..])
         {
             Some(&id[6..])
         } else {
@@ -570,7 +570,7 @@ async fn sync_playlist_with(
         tokio::task::spawn_blocking(move || db_get.playlist_get_with_epoch(playlist_id))
             .await
             .map_err(|e| UiError::internal(format!("ワーカーが中断しました: {e}")))??
-            .ok_or(crate::db::DbError::NotFound)?;
+            .ok_or(ytb_core::db::DbError::NotFound)?;
     let source_list_id = playlist
         .source_list_id
         .as_deref()
@@ -613,7 +613,7 @@ pub async fn playlist_sync(
     ytapi: State<'_, Arc<YtApi>>,
     resolver: State<'_, YtDlpResolver>,
     db: State<'_, Db>,
-    meta_resolver: State<'_, Arc<crate::metaresolve::MetaResolver>>,
+    meta_resolver: State<'_, Arc<ytb_core::metaresolve::MetaResolver>>,
 ) -> Result<PlaylistSyncOutcome, UiError> {
     let outcome =
         sync_playlist_with(playlist_id, ytapi.inner(), resolver.inner(), db.inner()).await?;
@@ -640,7 +640,7 @@ pub async fn playlist_import(
     ytapi: State<'_, Arc<YtApi>>,
     resolver: State<'_, YtDlpResolver>,
     db: State<'_, Db>,
-    meta_resolver: State<'_, Arc<crate::metaresolve::MetaResolver>>,
+    meta_resolver: State<'_, Arc<ytb_core::metaresolve::MetaResolver>>,
     app: AppHandle,
 ) -> Result<Playlist, UiError> {
     let playlist = import_playlist_with(
@@ -680,7 +680,7 @@ pub async fn playlist_reorder(
         .await
         .map_err(|e| UiError::internal(format!("ワーカーが中断しました: {e}")))?
         .map_err(|e| match e {
-            crate::db::DbError::MismatchedItems => {
+            ytb_core::db::DbError::MismatchedItems => {
                 UiError::invalid_input("並べ替え後の項目が現在のプレイリスト内容と一致しません")
             }
             e => e.into(),
@@ -705,7 +705,7 @@ pub async fn playlist_reorder_lists(
         .await
         .map_err(|e| UiError::internal(format!("ワーカーが中断しました: {e}")))?
         .map_err(|e| match e {
-            crate::db::DbError::MismatchedItems => {
+            ytb_core::db::DbError::MismatchedItems => {
                 UiError::invalid_input("並べ替え後のプレイリストが現在の一覧と一致しません")
             }
             e => e.into(),
@@ -732,7 +732,7 @@ pub async fn playlist_sort(playlist_id: i64, db: State<'_, Db>) -> Result<(), Ui
         });
         let ids: Vec<String> = items.into_iter().map(|i| i.video_id).collect();
         db.playlist_reorder(playlist_id, &ids).map_err(|e| match e {
-            crate::db::DbError::MismatchedItems => {
+            ytb_core::db::DbError::MismatchedItems => {
                 UiError::invalid_input("プレイリストが他の操作で変更されました。再度お試しください")
             }
             e => e.into(),

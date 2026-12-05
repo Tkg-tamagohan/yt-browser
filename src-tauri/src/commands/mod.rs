@@ -28,9 +28,9 @@ pub use queue::*;
 pub use search::*;
 pub use system::*;
 
-use crate::db::Db;
 use crate::error::UiError;
-use crate::model::normalize_video_id;
+use ytb_core::db::Db;
+use ytb_core::model::normalize_video_id;
 
 /// 同期 DB 呼び出しを `tokio::task::spawn_blocking` 上で実行し、
 /// `JoinError` を `UiError::internal` へ変換する共通ヘルパ（Phase 3B / Issue #242）。
@@ -55,7 +55,7 @@ fn parse_video_id(input: &str) -> Result<String, UiError> {
 #[cfg(test)]
 mod run_db_tests {
     use super::run_db;
-    use crate::db::Db;
+    use ytb_core::db::Db;
 
     /// RC-07: `run_db` が正常結果を返し、ブロッキングタスクのパニック（`JoinError`）を
     /// `UiError::internal`（`code == "internal"`）へ変換することを検証する（Issue #242）。
