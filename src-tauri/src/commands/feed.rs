@@ -288,7 +288,12 @@ pub async fn subscribe_channel(
             })
             .await?;
             // 新規挿入に加えて既読→未読の戻し（再購読）も画面更新が要る変化
-            if out.touched() {
+            if out.touched()
+                && !crate::util::webview_suspend::suppress_emit_if_suspended(
+                    &app,
+                    crate::util::webview_suspend::DirtyDomain::Feed,
+                )
+            {
                 let _ = app.emit(
                     "feed://new_items",
                     FeedNewItems {

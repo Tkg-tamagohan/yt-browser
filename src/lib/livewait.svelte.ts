@@ -30,6 +30,11 @@ export function isWaiting(videoId: string): boolean {
   return isWaitingInList(liveWaits.list, videoId);
 }
 
+/// 一覧の取り直し。`livewait://changed` および `app://resync`（`live`）を受けて呼ぶ。
+export async function refreshLiveWaits(): Promise<boolean> {
+  return refresh();
+}
+
 /// 一覧の取り直し。`livewait://changed` を受けて呼ぶ。
 async function refresh(): Promise<boolean> {
   try {

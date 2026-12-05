@@ -84,6 +84,7 @@ impl InnerTube {
         api_base: impl Into<String>,
         timeout: Duration,
     ) -> Self {
+        crate::util::http::ensure_rustls_provider();
         let client = Client::builder()
             .connect_timeout(timeout)
             .build()

@@ -16,6 +16,7 @@
   import SetupWizard from "$lib/SetupWizard.svelte";
   import VideoContextMenu from "$lib/VideoContextMenu.svelte";
   import { initShortcuts } from "$lib/shortcuts.svelte";
+  import { initAppResync } from "$lib/resync.svelte";
   import { queuePanel, tempQueue } from "$lib/queue.svelte";
   import {
     appUpdate,
@@ -108,6 +109,13 @@
   $effect(() => {
     if (isChatPopup) return;
     return initShortcuts();
+  });
+
+  // WebView2 サスペンド復帰時の差分再同期（Phase 3C / Issue #243・決定 D）。
+  // Rust 側が dirty flag（feed / live / player）を集約して送る app://resync を受ける
+  $effect(() => {
+    if (isChatPopup) return;
+    return initAppResync();
   });
 </script>
 

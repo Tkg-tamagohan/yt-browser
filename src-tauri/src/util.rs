@@ -2,6 +2,7 @@
 
 pub(crate) mod http;
 pub(crate) mod perf;
+pub(crate) mod webview_suspend;
 
 use std::sync::{Mutex, MutexGuard};
 

@@ -23,10 +23,18 @@ pub struct HttpClients {
     pub no_redirect: reqwest::Client,
 }
 
+/// `reqwest`（`rustls-no-provider`）用の既定暗号プロバイダ（`ring`）をプロセス内で 1 回登録する。
+pub(crate) fn ensure_rustls_provider() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+}
+
 impl HttpClients {
     /// 共有 HTTP クライアント群を構築する。
     /// TLS 初期化不能などの異常時は起動を失敗させるため `Result` を返す。
     pub fn new() -> Result<Self, reqwest::Error> {
+        ensure_rustls_provider();
         let standard = reqwest::Client::builder()
             .connect_timeout(STANDARD_CONNECT_TIMEOUT)
             .build()?;

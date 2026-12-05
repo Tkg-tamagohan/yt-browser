@@ -527,9 +527,14 @@ impl FeedPoller {
         }
         if new_total > 0 {
             if let Some(app) = &self.app {
-                let payload = FeedNewItems { count: new_total };
-                if let Err(e) = app.emit("feed://new_items", payload) {
-                    tracing::warn!(error = %e, "feed://new_items の送出に失敗");
+                if !crate::util::webview_suspend::suppress_emit_if_suspended(
+                    app,
+                    crate::util::webview_suspend::DirtyDomain::Feed,
+                ) {
+                    let payload = FeedNewItems { count: new_total };
+                    if let Err(e) = app.emit("feed://new_items", payload) {
+                        tracing::warn!(error = %e, "feed://new_items の送出に失敗");
+                    }
                 }
             }
             self.notify_new_items(new_total);
@@ -674,8 +679,13 @@ impl FeedPoller {
             level: level.to_string(),
             message,
         };
-        if let Err(e) = app.emit("feed://status", payload) {
-            tracing::warn!(error = %e, "feed://status の送出に失敗");
+        if !crate::util::webview_suspend::suppress_emit_if_suspended(
+            app,
+            crate::util::webview_suspend::DirtyDomain::Feed,
+        ) {
+            if let Err(e) = app.emit("feed://status", payload) {
+                tracing::warn!(error = %e, "feed://status の送出に失敗");
+            }
         }
     }
 
@@ -737,9 +747,14 @@ impl FeedPoller {
             Ok(n) => {
                 tracing::debug!(count = n, "自動既読を適用");
                 if let Some(app) = &self.app {
-                    let payload = FeedReadUpdated { count: n as usize };
-                    if let Err(e) = app.emit("feed://read_updated", payload) {
-                        tracing::warn!(error = %e, "feed://read_updated の送出に失敗");
+                    if !crate::util::webview_suspend::suppress_emit_if_suspended(
+                        app,
+                        crate::util::webview_suspend::DirtyDomain::Feed,
+                    ) {
+                        let payload = FeedReadUpdated { count: n as usize };
+                        if let Err(e) = app.emit("feed://read_updated", payload) {
+                            tracing::warn!(error = %e, "feed://read_updated の送出に失敗");
+                        }
                     }
                 }
             }
@@ -791,8 +806,13 @@ async fn detect_shorts(client: &reqwest::Client, db: &Db, app: &AppHandle, video
                 let payload = FeedNewItems {
                     count: shorts.len(),
                 };
-                if let Err(e) = app.emit("feed://kind_updated", payload) {
-                    tracing::warn!(error = %e, "feed://kind_updated の送出に失敗");
+                if !crate::util::webview_suspend::suppress_emit_if_suspended(
+                    app,
+                    crate::util::webview_suspend::DirtyDomain::Feed,
+                ) {
+                    if let Err(e) = app.emit("feed://kind_updated", payload) {
+                        tracing::warn!(error = %e, "feed://kind_updated の送出に失敗");
+                    }
                 }
             }
             Err(e) => {

@@ -203,9 +203,14 @@ impl MetaResolver {
             };
             if changed > 0 {
                 if let Some(app) = &self.app {
-                    let payload = FeedNewItems { count: changed };
-                    if let Err(e) = app.emit("feed://kind_updated", payload) {
-                        warn!(error = %e, "feed://kind_updated の送出に失敗");
+                    if !crate::util::webview_suspend::suppress_emit_if_suspended(
+                        app,
+                        crate::util::webview_suspend::DirtyDomain::Feed,
+                    ) {
+                        let payload = FeedNewItems { count: changed };
+                        if let Err(e) = app.emit("feed://kind_updated", payload) {
+                            warn!(error = %e, "feed://kind_updated の送出に失敗");
+                        }
                     }
                 }
             }

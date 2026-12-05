@@ -297,8 +297,13 @@ impl PlayerManager {
             }
             let payload =
                 crate::sponsor::segments_payload(player.instance_id(), &video_id, &segments);
-            if let Err(e) = player.app().emit("sponsor://segments", payload) {
-                tracing::warn!(error = %e, "sponsor://segments の送出に失敗");
+            if !crate::util::webview_suspend::suppress_emit_if_suspended(
+                player.app(),
+                crate::util::webview_suspend::DirtyDomain::Player,
+            ) {
+                if let Err(e) = player.app().emit("sponsor://segments", payload) {
+                    tracing::warn!(error = %e, "sponsor://segments の送出に失敗");
+                }
             }
         });
     }
@@ -333,6 +338,11 @@ impl PlayerManager {
             .values()
             .map(|e| e.player.snapshot())
             .collect()
+    }
+
+    /// アクティブな再生プレイヤーが 1 件以上存在するか（WebView2 TrySuspend の除外条件）。
+    pub fn has_active_players(&self) -> bool {
+        !lock(&self.players).is_empty()
     }
 
     /// 指定動画を再生中のインスタンスの再生位置（秒）。
@@ -499,10 +509,15 @@ impl PlayerManager {
         // 手動 close は emitter を先に止めるため player://ended が出ない。
         // 別ウィンドウ（チャットポップアップ等）がインスタンス消滅を検知できる
         // よう、クローズ専用のイベントをここで出す（FR-27、仕様決定 AT）
-        let _ = self.app.emit(
-            "player://closed",
-            serde_json::json!({ "instanceId": instance_id }),
-        );
+        if !crate::util::webview_suspend::suppress_emit_if_suspended(
+            &self.app,
+            crate::util::webview_suspend::DirtyDomain::Player,
+        ) {
+            let _ = self.app.emit(
+                "player://closed",
+                serde_json::json!({ "instanceId": instance_id }),
+            );
+        }
         let has_other = has_other_player_for_video(&lock(&self.players), &video_id, None);
         (self.on_video_end)(&video_id, true, false, has_other);
         Ok(())
@@ -562,7 +577,12 @@ impl PlayerManager {
                     let snap = player.snapshot();
                     let (emit, persist, resumed) =
                         emitter_state.on_paused_check(snap.clone(), Instant::now());
-                    if emit {
+                    if emit
+                        && !crate::util::webview_suspend::suppress_emit_if_suspended(
+                            &app,
+                            crate::util::webview_suspend::DirtyDomain::Player,
+                        )
+                    {
                         if let Err(e) = app.emit("player://state", &snap) {
                             tracing::warn!(error = %e, "player://state の送出に失敗");
                         }
@@ -593,7 +613,12 @@ impl PlayerManager {
                         let snap = player.snapshot();
                         let (emit, persist) =
                             emitter_state.on_active_tick(snap.clone(), Instant::now());
-                        if emit {
+                        if emit
+                            && !crate::util::webview_suspend::suppress_emit_if_suspended(
+                                &app,
+                                crate::util::webview_suspend::DirtyDomain::Player,
+                            )
+                        {
                             if let Err(e) = app.emit("player://state", &snap) {
                                 tracing::warn!(error = %e, "player://state の送出に失敗");
                             }
@@ -648,14 +673,19 @@ impl PlayerManager {
                         let mut give_up = attempt > MAX_RESTARTS;
                         if !give_up {
                             let video_id = player.video_id();
-                            let _ = app.emit(
-                                "player://restarted",
-                                serde_json::json!({
-                                    "instanceId": player.instance_id(),
-                                    "videoId": video_id,
-                                    "attempt": attempt,
-                                }),
-                            );
+                            if !crate::util::webview_suspend::suppress_emit_if_suspended(
+                                &app,
+                                crate::util::webview_suspend::DirtyDomain::Player,
+                            ) {
+                                let _ = app.emit(
+                                    "player://restarted",
+                                    serde_json::json!({
+                                        "instanceId": player.instance_id(),
+                                        "videoId": video_id,
+                                        "attempt": attempt,
+                                    }),
+                                );
+                            }
                             match player.respawn().await {
                                 Ok(()) => {
                                     ping_fails = 0;
@@ -741,8 +771,13 @@ impl PlayerManager {
                             error_kind,
                             error_detail,
                         };
-                        if let Err(e) = app.emit("player://ended", &payload) {
-                            tracing::warn!(error = %e, "player://ended の送出に失敗");
+                        if !crate::util::webview_suspend::suppress_emit_if_suspended(
+                            &app,
+                            crate::util::webview_suspend::DirtyDomain::Player,
+                        ) {
+                            if let Err(e) = app.emit("player://ended", &payload) {
+                                tracing::warn!(error = %e, "player://ended の送出に失敗");
+                            }
                         }
                         if !close_instance {
                             // 継続再生、または close_on_eof=off の eof 終端で

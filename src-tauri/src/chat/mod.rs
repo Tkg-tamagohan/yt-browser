@@ -45,6 +45,9 @@ pub(crate) const SETTING_CHAT_POPUP_CLOSE_ON_END: &str = "chat.popup_close_on_en
 /// ポップアップ窓の利用者キー（動画単位に 1 窓のため固定値）。
 pub(crate) const POPUP_CONSUMER: &str = "popup";
 
+/// チャットポップアップ窓のラベル接頭辞（capability の `chat-popup-*` パターンと対応）。
+pub(crate) const POPUP_LABEL_PREFIX: &str = "chat-popup-";
+
 /// チャットポップアップ窓のラベル。動画単位に 1 窓のため video_id から導く
 /// （capability の `chat-popup-*` パターンと対応）。
 pub fn popup_label(video_id: &str) -> String {

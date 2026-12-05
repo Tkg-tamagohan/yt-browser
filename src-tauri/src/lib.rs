@@ -303,6 +303,48 @@ pub fn run() {
             let shutdown = util::ShutdownToken::new();
             app.manage(shutdown.clone());
 
+            // Windows WebView2 TrySuspend と dirty flag 再同期の配線（Phase 3C / Issue #243・決定 D）。
+            // 3 層一方向依存を維持するため、除外条件（再生中プレイヤーまたはチャットポップアップ窓）の
+            // 判定フックは上位層（lib.rs）から下位共有層（util::webview_suspend）へ注入する。
+            let suspend_state = util::webview_suspend::WebviewSuspendState::new();
+            app.manage(suspend_state.clone());
+            {
+                let exclude_check: util::webview_suspend::ExcludeCheck = {
+                    let app_handle = app.handle().clone();
+                    std::sync::Arc::new(move || {
+                        let has_player = app_handle
+                            .try_state::<mpv::PlayerManager>()
+                            .is_some_and(|m| m.has_active_players());
+                        if has_player {
+                            return true;
+                        }
+                        app_handle
+                            .webview_windows()
+                            .keys()
+                            .any(|label| label.starts_with(chat::POPUP_LABEL_PREFIX))
+                    })
+                };
+                let suspend_controller = util::webview_suspend::WebviewSuspendController::new(
+                    suspend_state,
+                    exclude_check,
+                    shutdown.clone(),
+                );
+                if let Some(main_win) = app.get_webview_window("main") {
+                    let win_for_event = main_win.clone();
+                    main_win.on_window_event(move |event| match event {
+                        tauri::WindowEvent::Resized(_)
+                        | tauri::WindowEvent::Focused(_)
+                        | tauri::WindowEvent::Moved(_) => {
+                            suspend_controller.sync_window_visibility(&win_for_event);
+                        }
+                        tauri::WindowEvent::Destroyed => {
+                            suspend_controller.on_destroyed();
+                        }
+                        _ => {}
+                    });
+                }
+            }
+
             // 購読フィードのポーラー（設計書 §1.2）。イベント駆動で期限の来た
             // チャンネルの RSS を条件付き取得する。
             let poller =

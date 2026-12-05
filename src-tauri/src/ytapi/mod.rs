@@ -242,6 +242,7 @@ fn now_utc_sec() -> i64 {
 
 #[cfg(test)]
 fn build_client(connect_timeout: Duration, timeout: Duration) -> Client {
+    crate::util::http::ensure_rustls_provider();
     Client::builder()
         .connect_timeout(connect_timeout)
         .timeout(timeout)

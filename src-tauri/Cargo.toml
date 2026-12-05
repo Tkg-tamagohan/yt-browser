@@ -35,11 +35,21 @@ tokio = { version = "1", features = [
 ] }
 url = "2"
 percent-encoding = "2"
-reqwest = { version = "0.12", default-features = false, features = [
+# tauri-plugin-updater と同一の reqwest 0.13 へ揃えて Cargo.lock の重複を解消（Issue #243）。
+# 暗号プロバイダは既存推移依存の rustls + ring を共用し aws-lc-rs を増やさない。
+# 公開 7 日経過ルール確認済み（reqwest 0.13.5: 2026-09-08、rustls 0.23.45: 2026-09-14）。
+# ライセンス: reqwest は MIT OR Apache-2.0、rustls は Apache-2.0 OR ISC OR MIT
+reqwest = { version = "0.13", default-features = false, features = [
   "gzip",
   "http2",
   "json",
-  "rustls-tls",
+  "query",
+  "rustls-no-provider",
+] }
+rustls = { version = "0.23", default-features = false, features = [
+  "ring",
+  "std",
+  "tls12",
 ] }
 roxmltree = "0.20"
 aho-corasick = "1"
@@ -74,6 +84,12 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_Threading",
   "Win32_UI_WindowsAndMessaging",
 ] }
+# 最小化・非表示 60 秒後の WebView2 TrySuspend / Resume（Issue #243・決定 D）。
+# Tauri 2.12.1 / wry 0.57.0 の推移依存とバージョンを完全一致させて型不整合を防ぐ。
+# 公開 7 日経過ルール確認済み（webview2-com 0.39.1: 2026-03-11、windows-core 0.62.2: 2025-10-06）。
+# ライセンス: webview2-com は MIT、windows-core は MIT OR Apache-2.0
+webview2-com = "=0.39.1"
+windows-core = "=0.62.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # mpv 窓の前面化（FR-42、仕様決定 BR）。X11 で `window-id` の XID へ

@@ -21,6 +21,7 @@
     videoRefOf,
   } from "$lib/video-actions.svelte";
   import { asErrorMessage } from "$lib/players.svelte";
+  import { registerFeedResyncHandler } from "$lib/resync.svelte";
 
   interface Channel {
     channelId: string;
@@ -392,6 +393,11 @@
         unlistens.push(u);
       }
     };
+    registerUnlisten(
+      registerFeedResyncHandler(() => {
+        if (!disposed) void loadItems();
+      }),
+    );
     // 起動直後の非同期 apply_auto_read() やポーラー巡回からの feed://read_updated 等を
     // 初期 load 完了前に取りこぼさないよう、先にイベント購読を確立する
     try {
