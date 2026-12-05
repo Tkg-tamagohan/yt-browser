@@ -7,7 +7,7 @@
 //! - 再生画面 `/`（URL/ID 入力、150ms デバウンス＋世代管理レジュームヒント、`pip.default` 追従、`db_status`、`ytdlp_status`/`ytdlp_update`）
 //! - プレイヤーカード本体（`player_list` 同期、再生/停止/終了、音量/速度、1 コマ進み/戻り、自前 `SeekBar`＋SponsorBlock、画質/字幕、PiP 切替＋`PiP を整列`＋前面化、スクショ、リンクコピー、チャンネル購読、`DescPanel`）
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -191,8 +191,9 @@ pub struct ShellView {
     ytdlp_checking: bool,
     ytdlp_updating: bool,
 
-    // プレイヤーカード群
+    // プレイヤーカード群・先着 SponsorBlock 区間キャッシュ
     cards: BTreeMap<u32, PlayerCardEntry>,
+    sponsor_segments: BTreeMap<u32, (String, Vec<SponsorSegment>)>,
     pip_tile_busy: bool,
 
     // deep link 重複排除
@@ -215,7 +216,7 @@ impl ShellView {
                     this.schedule_resume_hint(cx);
                 }
                 TextInputEvent::Submit(_) => {
-                    this.trigger_play_from_input(true, None, cx);
+                    this.trigger_play_from_input(false, None, cx);
                 }
             },
         )
@@ -275,6 +276,7 @@ impl ShellView {
             ytdlp_checking: true,
             ytdlp_updating: false,
             cards: BTreeMap::new(),
+            sponsor_segments: BTreeMap::new(),
             pip_tile_busy: false,
             deeplink_dedup: SeqDeduper::new(),
             toasts: ToastQueue::new(5),
@@ -288,9 +290,10 @@ impl ShellView {
             view.handle_open_url_item(item, cx);
         }
 
-        // 起動直後に yt-dlp 状態（および必要なら SetupWizard 用の依存一覧）を非同期取得する
+        // 起動直後に yt-dlp 状態（および必要なら SetupWizard 用の依存一覧と初期フォーカス）を設定する
         view.refresh_ytdlp_status(cx);
         if view.setup_open {
+            window.focus(&view.setup_focus);
             view.refresh_deps_status(cx);
         }
 
@@ -309,9 +312,15 @@ impl ShellView {
                         "UI イベント購読が遅延したため一部イベントをスキップしました"
                     );
                     let _ = this.update(cx, |view, cx| {
-                        for state in view.players.list() {
+                        let live = view.players.list();
+                        let live_ids: HashSet<u32> =
+                            live.iter().map(|state| state.instance_id).collect();
+                        view.cards.retain(|id, _| live_ids.contains(id));
+                        view.sponsor_segments.retain(|id, _| live_ids.contains(id));
+                        for state in live {
                             view.upsert_player_state(state, cx);
                         }
+                        view.refresh_resume_hint_now(cx);
                         cx.notify();
                     });
                 }
@@ -372,6 +381,7 @@ impl ShellView {
                     }
                     if ev.closed {
                         self.cards.remove(&ev.instance_id);
+                        self.sponsor_segments.remove(&ev.instance_id);
                     }
                     self.refresh_resume_hint_now(cx);
                     cx.notify();
@@ -380,6 +390,7 @@ impl ShellView {
             "player://closed" => {
                 if let Ok(ev) = serde_json::from_value::<PlayerIdEvent>(payload) {
                     self.cards.remove(&ev.instance_id);
+                    self.sponsor_segments.remove(&ev.instance_id);
                     self.refresh_resume_hint_now(cx);
                     cx.notify();
                 }
@@ -396,6 +407,9 @@ impl ShellView {
             }
             "sponsor://segments" => {
                 if let Ok(ev) = serde_json::from_value::<SponsorSegmentsEvent>(payload) {
+                    // player://state より先に届いた場合でも欠落させないよう独立マップへ保持する
+                    self.sponsor_segments
+                        .insert(ev.instance_id, (ev.video_id.clone(), ev.segments.clone()));
                     if let Some(entry) = self.cards.get(&ev.instance_id) {
                         if entry.state.video_id == ev.video_id {
                             entry.seek_bar.update(cx, |sb, cx| {
@@ -465,7 +479,7 @@ impl ShellView {
                     let res = rt
                         .spawn(async move {
                             workflow::player::play_video(
-                                &video_id, true, None, None, start_sec, &players, &db,
+                                &video_id, false, None, None, start_sec, &players, &db,
                             )
                             .await
                         })
@@ -788,6 +802,13 @@ impl ShellView {
             cx.notify();
             return;
         }
+        // 入力の動画 ID が既存の resume_hint と一致しなくなったらデバウンス完了を待たず即クリアする
+        if let Some(hint) = &self.resume_hint {
+            if normalize_video_id(&query).as_deref() != Some(hint.video_id.as_str()) {
+                self.resume_hint = None;
+                cx.notify();
+            }
+        }
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(150))
@@ -847,8 +868,12 @@ impl ShellView {
         if query.is_empty() {
             return;
         }
+        let query_video_id = normalize_video_id(&query);
         let resume_pos_if_applied = if resume && parse_time_param_from_str(&query).is_none() {
-            self.resume_hint.as_ref().map(|h| h.position_sec as f64)
+            self.resume_hint
+                .as_ref()
+                .filter(|h| query_video_id.as_deref() == Some(h.video_id.as_str()))
+                .map(|h| h.position_sec as f64)
         } else {
             None
         };
@@ -907,13 +932,19 @@ impl ShellView {
         let mut need_channel_fetch = false;
         let mut need_desc_fetch = false;
 
+        let cached_segments = self
+            .sponsor_segments
+            .get(&instance_id)
+            .filter(|(vid, _)| vid == &video_id)
+            .map(|(_, segs)| segs.clone());
+
         if let Some(entry) = self.cards.get_mut(&instance_id) {
             let video_changed = entry.state.video_id != video_id;
             entry.state = state.clone();
             entry.seek_bar.update(cx, |sb, cx| {
                 sb.update_state(state.position, state.duration, theme, show_segments, cx);
                 if video_changed {
-                    sb.set_segments(Vec::new(), cx);
+                    sb.set_segments(cached_segments.unwrap_or_default(), cx);
                 }
             });
             if entry.channel_video_id != video_id {
@@ -929,6 +960,9 @@ impl ShellView {
             let seek_bar = cx.new(|cx| SeekBar::new(cx, theme, show_segments));
             seek_bar.update(cx, |sb, cx| {
                 sb.update_state(state.position, state.duration, theme, show_segments, cx);
+                if let Some(segs) = cached_segments {
+                    sb.set_segments(segs, cx);
+                }
             });
             cx.subscribe(&seek_bar, move |this, _, event: &SeekBarEvent, cx| {
                 let SeekBarEvent::Seek(seconds) = *event;
@@ -999,6 +1033,7 @@ impl ShellView {
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.cards.remove(&instance_id);
+                view.sponsor_segments.remove(&instance_id);
                 view.refresh_resume_hint_now(cx);
                 cx.notify();
             });
@@ -1218,6 +1253,8 @@ impl ShellView {
         let Some(input) = entry.channel.as_ref().and_then(|c| c.input.clone()) else {
             return;
         };
+        let target_video_id = entry.channel_video_id.clone();
+        let raw_input = input.clone();
         entry.subscribing = true;
         let db = self.db.clone();
         let poller = Arc::clone(&self.feed_poller);
@@ -1245,13 +1282,30 @@ impl ShellView {
                 .await;
             let _ = this.update(cx, |view, cx| {
                 if let Some(entry) = view.cards.get_mut(&instance_id) {
-                    entry.subscribing = false;
-                    if let Ok(Ok(ch)) = &res {
-                        entry.channel = Some(PlayingChannel {
-                            input: Some(ch.channel_id.clone()),
-                            title: Some(ch.title.clone()),
-                            subscribed: true,
-                        });
+                    if entry.channel_video_id == target_video_id {
+                        entry.subscribing = false;
+                        if let Ok(Ok(ch)) = &res {
+                            entry.channel = Some(PlayingChannel {
+                                input: Some(ch.channel_id.clone()),
+                                title: Some(ch.title.clone()),
+                                subscribed: true,
+                            });
+                        }
+                    }
+                }
+                if let Ok(Ok(ch)) = &res {
+                    for card in view.cards.values_mut() {
+                        if let Some(c) = card.channel.as_mut() {
+                            if c.input.as_deref() == Some(ch.channel_id.as_str())
+                                || c.input.as_deref() == Some(raw_input.as_str())
+                            {
+                                c.input = Some(ch.channel_id.clone());
+                                if c.title.is_none() {
+                                    c.title = Some(ch.title.clone());
+                                }
+                                c.subscribed = true;
+                            }
+                        }
                     }
                 }
                 match res {
@@ -1468,7 +1522,7 @@ impl ShellView {
             false,
             theme,
             cx.listener(move |this, _, _, cx| {
-                this.trigger_play_from_input(true, Some(force_pip_value), cx);
+                this.trigger_play_from_input(false, Some(force_pip_value), cx);
             }),
         ));
 
@@ -2153,7 +2207,8 @@ impl ShellView {
             );
         }
 
-        for (line_idx, line) in text.split('\n').enumerate() {
+        for (line_idx, raw_line) in text.split('\n').enumerate() {
+            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
             if line.is_empty() {
                 panel = panel.child(div().h(px(6.0)));
                 continue;

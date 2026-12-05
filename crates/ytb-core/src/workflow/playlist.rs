@@ -118,6 +118,19 @@ pub async fn fetch_remote_playlist(
     Ok((title, items))
 }
 
+/// `import_playlist` が受理する YouTube プレイリスト URL ホストか判定する。
+pub fn is_youtube_playlist_url(parsed: &url::Url) -> bool {
+    matches!(parsed.scheme(), "https" | "http")
+        && matches!(
+            parsed.host_str(),
+            Some("youtube.com")
+                | Some("youtu.be")
+                | Some("music.youtube.com")
+                | Some("m.youtube.com")
+                | Some("www.youtube.com")
+        )
+}
+
 /// YouTube プレイリスト URL を検証・取得し、DB へ新規プレイリストとして取り込む。
 pub async fn import_playlist(
     url: &str,
@@ -128,15 +141,7 @@ pub async fn import_playlist(
 ) -> Result<Playlist, WorkflowError> {
     let parsed = url::Url::parse(url)
         .map_err(|_| WorkflowError::invalid_input("URL を認識できませんでした"))?;
-    let host_ok = matches!(parsed.scheme(), "https" | "http")
-        && matches!(
-            parsed.host_str(),
-            Some("youtube.com")
-                | Some("youtu.be")
-                | Some("music.youtube.com")
-                | Some("www.youtube.com")
-        );
-    if !host_ok {
+    if !is_youtube_playlist_url(&parsed) {
         return Err(WorkflowError::invalid_input(
             "YouTube のプレイリスト URL を入力してください",
         ));
@@ -176,4 +181,35 @@ pub async fn import_playlist(
         Ok(playlist)
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// PL-01: m.youtube.com を含む YouTube プレイリスト URL のホスト受理と非 YouTube 拒否。
+    #[test]
+    fn pl_01_youtube_playlist_url_host_validation() {
+        for ok in [
+            "https://www.youtube.com/playlist?list=PL123",
+            "https://youtube.com/playlist?list=PL123",
+            "https://m.youtube.com/playlist?list=PL123",
+            "https://music.youtube.com/playlist?list=PL123",
+            "https://youtu.be/jNQXAC9IVRw?list=PL123",
+        ] {
+            let parsed = url::Url::parse(ok).unwrap();
+            assert!(is_youtube_playlist_url(&parsed), "expected ok for {ok}");
+        }
+        for bad in [
+            "https://www.www.youtube.com/playlist?list=PL123",
+            "https://example.com/playlist?list=PL123",
+            "javascript:alert(1)",
+        ] {
+            let parsed = url::Url::parse(bad).unwrap();
+            assert!(
+                !is_youtube_playlist_url(&parsed),
+                "expected reject for {bad}"
+            );
+        }
+    }
 }

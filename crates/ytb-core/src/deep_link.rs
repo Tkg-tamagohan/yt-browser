@@ -18,7 +18,7 @@
 //! フロントが seq で重複除去できるようにする（URL ではなく配送単位で
 //! 識別するので、同じリンクを後で再度開く操作は常に処理される）。
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Mutex,
@@ -58,20 +58,50 @@ pub enum OpenTarget {
     },
 }
 
-/// `PendingOpenUrls::drain()` と `app://open_url` イベント購読の両経路で同一 `seq` を二重処理しないための集合。
-#[derive(Clone, Debug, Default)]
+/// `SeqDeduper` が保持する最大 `seq` 件数（Tauri 版 `deeplink.svelte.ts` の 200 件と揃える）。
+const SEQ_DEDUPER_CAPACITY: usize = 200;
+
+/// `PendingOpenUrls::drain()` と `app://open_url` イベント購読の両経路で同一 `seq` を二重処理しないための有界集合。
+#[derive(Clone, Debug)]
 pub struct SeqDeduper {
     seen: HashSet<u64>,
+    order: VecDeque<u64>,
+    capacity: usize,
+}
+
+impl Default for SeqDeduper {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SeqDeduper {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_capacity(SEQ_DEDUPER_CAPACITY)
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            seen: HashSet::with_capacity(cap),
+            order: VecDeque::with_capacity(cap),
+            capacity: cap,
+        }
     }
 
     /// 初見の `seq` なら記録して `true`、処理済みなら `false` を返す。
+    /// 上限を超えた最古の `seq` から順に追い出す。
     pub fn accept(&mut self, seq: u64) -> bool {
-        self.seen.insert(seq)
+        if !self.seen.insert(seq) {
+            return false;
+        }
+        self.order.push_back(seq);
+        while self.order.len() > self.capacity {
+            if let Some(oldest) = self.order.pop_front() {
+                self.seen.remove(&oldest);
+            }
+        }
+        true
     }
 }
 
@@ -132,7 +162,8 @@ pub fn classify_target(raw_url: &str) -> Option<OpenTarget> {
     if !matches!(parsed.scheme(), "https" | "http") {
         return None;
     }
-    let host = parsed.host_str()?.trim_start_matches("www.");
+    let raw_host = parsed.host_str()?;
+    let host = raw_host.strip_prefix("www.").unwrap_or(raw_host);
     let start_sec = parse_time_param(&parsed);
 
     if host == "youtu.be" {

@@ -82,9 +82,32 @@ mod tests {
                 playlist_id: 7,
             })
         );
-        let mut dedup = SeqDeduper::new();
+        let mut dedup = SeqDeduper::with_capacity(2);
         assert!(dedup.accept(1));
         assert!(!dedup.accept(1));
         assert!(dedup.accept(2));
+        // 上限 2 件を超えると最古の 1 が追い出される
+        assert!(dedup.accept(3));
+        assert!(!dedup.accept(2));
+        assert!(dedup.accept(1));
+    }
+
+    /// DL-04: m.youtube.com プレイリスト受理と多重 www. 拒否。
+    #[test]
+    fn dl_04_mobile_playlist_and_double_www_rejection() {
+        assert_eq!(
+            parse_open_url(
+                "yt-browser://open?url=https%3A%2F%2Fm.youtube.com%2Fplaylist%3Flist%3DPLmobile123"
+            ),
+            Some(OpenTarget::Playlist {
+                url: "https://m.youtube.com/playlist?list=PLmobile123".into(),
+            })
+        );
+        assert_eq!(
+            parse_open_url(
+                "yt-browser://open?url=https%3A%2F%2Fwww.www.youtube.com%2Fwatch%3Fv%3DjNQXAC9IVRw"
+            ),
+            None
+        );
     }
 }

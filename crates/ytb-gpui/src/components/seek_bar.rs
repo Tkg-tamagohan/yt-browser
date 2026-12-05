@@ -104,9 +104,15 @@ impl SeekBar {
         }
     }
 
-    fn on_mouse_up(&mut self, _ev: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn finish_drag(&mut self, ev: &MouseUpEvent, clear_hover: bool, cx: &mut Context<Self>) {
         if self.dragging {
             self.dragging = false;
+            if let Some(ratio) = self.pointer_ratio(f32::from(ev.position.x)) {
+                self.drag_ratio = ratio;
+            }
+            if clear_hover {
+                self.hover_ratio = None;
+            }
             if self.duration > 0.0 {
                 let target = position_for_ratio(self.drag_ratio, self.duration);
                 self.position = target;
@@ -114,6 +120,14 @@ impl SeekBar {
             }
             cx.notify();
         }
+    }
+
+    fn on_mouse_up(&mut self, ev: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_drag(ev, false, cx);
+    }
+
+    fn on_mouse_up_out(&mut self, ev: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_drag(ev, true, cx);
     }
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -168,6 +182,8 @@ impl Render for SeekBar {
         };
 
         let bounds_cell = Rc::clone(&self.track_bounds);
+        let is_dragging = self.dragging;
+        let entity_for_drag = cx.entity().clone();
         let bounds_probe = canvas(
             move |bounds, _, _| {
                 bounds_cell.set(Some((
@@ -175,7 +191,23 @@ impl Render for SeekBar {
                     f32::from(bounds.size.width),
                 )));
             },
-            |_, _, _, _| {},
+            move |_, _, window, _cx| {
+                // ドラッグ中は 14px トラック上下外へポインタが出てもプレビュー追従を維持する
+                if is_dragging {
+                    let entity = entity_for_drag.clone();
+                    window.on_mouse_event(move |ev: &MouseMoveEvent, _, _, cx| {
+                        entity.update(cx, |this, cx| {
+                            if this.dragging {
+                                if let Some(ratio) = this.pointer_ratio(f32::from(ev.position.x)) {
+                                    this.drag_ratio = ratio;
+                                    this.hover_ratio = Some(ratio);
+                                    cx.notify();
+                                }
+                            }
+                        });
+                    });
+                }
+            },
         )
         .absolute()
         .inset_0();
@@ -189,10 +221,16 @@ impl Render for SeekBar {
             .items_center()
             .cursor_pointer()
             .track_focus(&self.focus_handle)
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if !*hovered && !this.dragging && this.hover_ratio.is_some() {
+                    this.hover_ratio = None;
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up_out))
             .on_key_down(cx.listener(Self::on_key_down))
             // ベースレール
             .child(
