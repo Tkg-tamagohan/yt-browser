@@ -4,7 +4,7 @@
 // SV-03: saveOptionalRangeSetting の空欄・数値入力・範囲外スキップ・待機中変更検出
 // SV-04: saveSettingBatch の途中失敗時に成功済みキーだけ onCommitted が発火する
 // SV-05: youtube.api_key の saveStringSetting による onCommitted スナップショット確定
-// SV-06: parseSettingsFormState の 35 キー変換・境界値・既定値フォールバック・秘匿値トリム
+// SV-06: parseSettingsFormState の 37 キー変換・境界値・既定値フォールバック・秘匿値トリム
 // SV-07: saveToggleSettings / saveStringSettings / saveOptionalRangeSettings のテーブル駆動保存
 // SV-08: saveDirectSetting の DB 成功直後スナップショット確定と保存中競合検出
 // SV-09: 設定画面の保存キー順がリファクタ前の SETTING_KEYS 順から変わらない
@@ -459,10 +459,10 @@ describe("SV-05: youtube.api_key の onCommitted スナップショット更新"
   });
 });
 
-describe("SV-06: parseSettingsFormState の 35 キー変換・境界値・秘匿値トリム", () => {
-  test("SETTING_KEYS は 35 キーすべて重複なく定義され、空マップでは既定値へフォールバックする", () => {
-    expect(SETTING_KEYS).toHaveLength(35);
-    expect(new Set(SETTING_KEYS).size).toBe(35);
+describe("SV-06: parseSettingsFormState の 37 キー変換・境界値・秘匿値トリム", () => {
+  test("SETTING_KEYS は 37 キーすべて重複なく定義され、空マップでは既定値へフォールバックする", () => {
+    expect(SETTING_KEYS).toHaveLength(37);
+    expect(new Set(SETTING_KEYS).size).toBe(37);
 
     const parsed = parseSettingsFormState(
       new Map<SettingKey, string | null>(),
@@ -472,7 +472,7 @@ describe("SV-06: parseSettingsFormState の 35 キー変換・境界値・秘匿
     expect(parsed).toEqual(defaultSettingsFormState());
   });
 
-  test("全 35 キーの有効値・秘匿値トリム・mpv トーンマッピング逆引きを正しく変換する", () => {
+  test("全 37 キーの有効値・秘匿値トリム・mpv トーンマッピング逆引きを正しく変換する", () => {
     const presetFormat = QUALITY_PRESETS[1].format;
     const values = new Map<SettingKey, string | null>([
       ["quality.format", presetFormat],
@@ -507,6 +507,8 @@ describe("SV-06: parseSettingsFormState の 35 キー変換・境界値・秘匿
       ["mpv.extra_args", "  --demuxer-max-bytes=64M  "],
       ["mpv.network_timeout_ms", " 15000 "],
       ["mpv.hwdec", " d3d11va "],
+      ["mpv.demuxer_max_bytes", " 128MiB "],
+      ["mpv.demuxer_max_back_bytes", " mpv "],
       ["ytdlp.path", "  C:\\tools\\yt-dlp  "],
       ["ytdlp.po_token", "  secret-po-token  "],
       ["youtube.api_key", "  AIzaSySECRET_KEY  "],
@@ -554,6 +556,8 @@ describe("SV-06: parseSettingsFormState の 35 キー変換・境界値・秘匿
     expect(parsed.mpvExtraArgs).toBe("  --demuxer-max-bytes=64M  ");
     expect(parsed.mpvNetworkTimeout).toBe(15000);
     expect(parsed.mpvHwdec).toBe("d3d11va");
+    expect(parsed.mpvDemuxerMaxBytes).toBe("128MiB");
+    expect(parsed.mpvDemuxerMaxBackBytes).toBe("mpv");
     expect(parsed.ytdlpPath).toBe("C:\\tools\\yt-dlp");
     expect(parsed.poToken).toBe("secret-po-token");
     expect(parsed.youtubeApiKey).toBe("AIzaSySECRET_KEY");
@@ -574,6 +578,8 @@ describe("SV-06: parseSettingsFormState の 35 キー変換・境界値・秘匿
       ["hdr.compute_peak", "invalid"],
       ["mpv.network_timeout_ms", "   "],
       ["mpv.hwdec", "unsupported-hwdec"],
+      ["mpv.demuxer_max_bytes", "512MiB"],
+      ["mpv.demuxer_max_back_bytes", "48MiB"],
     ]);
 
     const parsed = parseSettingsFormState(
@@ -595,6 +601,8 @@ describe("SV-06: parseSettingsFormState の 35 キー変換・境界値・秘匿
     expect(parsed.computePeak).toBe(defaults.computePeak);
     expect(parsed.mpvNetworkTimeout).toBeUndefined();
     expect(parsed.mpvHwdec).toBe(defaults.mpvHwdec);
+    expect(parsed.mpvDemuxerMaxBytes).toBe("48MiB");
+    expect(parsed.mpvDemuxerMaxBackBytes).toBe("16MiB");
   });
 });
 
@@ -697,6 +705,59 @@ describe("SV-07: テーブル駆動保存ランナーと onCommitted 即時発�
     expect(writes).toEqual([["mpv.hwdec", "no"]]);
     expect(unsaved).toEqual(["mpv.hwdec"]);
     expect(saved.mpvHwdec).toBe("no");
+  });
+
+  test("mpv.demuxer_max_bytes / mpv.demuxer_max_back_bytes の saveStringSettings は競合時も onCommitted で即時確定する", async () => {
+    const writes: [string, string][] = [];
+    const unsaved: string[] = [];
+    const form = {
+      mpvDemuxerMaxBytes: "128MiB",
+      mpvDemuxerMaxBackBytes: "mpv",
+    };
+    const saved = {
+      mpvDemuxerMaxBytes: "48MiB",
+      mpvDemuxerMaxBackBytes: "16MiB",
+    };
+
+    const ok = await saveStringSettings(
+      async (k, v) => {
+        writes.push([k, v]);
+        if (k === "mpv.demuxer_max_bytes") {
+          // DB 書込完了前にユーザーが画面を変更した競合を再現
+          form.mpvDemuxerMaxBytes = "256MiB";
+        }
+      },
+      [
+        {
+          key: "mpv.demuxer_max_bytes",
+          getCurrent: () => form.mpvDemuxerMaxBytes,
+          getSaved: () => saved.mpvDemuxerMaxBytes,
+          onUnsaved: () => unsaved.push("mpv.demuxer_max_bytes"),
+          onCommitted: (v) => {
+            saved.mpvDemuxerMaxBytes = v;
+          },
+        },
+        {
+          key: "mpv.demuxer_max_back_bytes",
+          getCurrent: () => form.mpvDemuxerMaxBackBytes,
+          getSaved: () => saved.mpvDemuxerMaxBackBytes,
+          onUnsaved: () => unsaved.push("mpv.demuxer_max_back_bytes"),
+          onCommitted: (v) => {
+            saved.mpvDemuxerMaxBackBytes = v;
+          },
+        },
+      ],
+    );
+
+    expect(ok).toBe(false);
+    expect(writes).toEqual([
+      ["mpv.demuxer_max_bytes", "128MiB"],
+      ["mpv.demuxer_max_back_bytes", "mpv"],
+    ]);
+    expect(unsaved).toEqual(["mpv.demuxer_max_bytes"]);
+    // 競合したキーも DB に書かれたスナップショット値で即時確定される
+    expect(saved.mpvDemuxerMaxBytes).toBe("128MiB");
+    expect(saved.mpvDemuxerMaxBackBytes).toBe("mpv");
   });
 
   test("saveOptionalRangeSettings は範囲外を拒否し、有効値では競合時も onCommitted を発火する", async () => {

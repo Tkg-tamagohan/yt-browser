@@ -70,6 +70,8 @@ export const SETTINGS_SECTION_DEFS: readonly SettingsSectionKeyDef[] = [
       "settings.hdr.extraArgs",
       "settings.hdr.networkTimeout",
       "settings.hdr.hwdec",
+      "settings.hdr.demuxerMaxBytes",
+      "settings.hdr.demuxerMaxBackBytes",
     ],
   },
   {

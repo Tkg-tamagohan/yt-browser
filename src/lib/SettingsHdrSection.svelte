@@ -1,6 +1,11 @@
 <script lang="ts">
   import { t, TONE_MAPPING_MPV } from "$lib/i18n";
-  import { HWDEC_MODES, TONE_MAPPINGS } from "$lib/settings-consts";
+  import {
+    DEMUXER_MAX_BACK_BYTES_OPTIONS,
+    DEMUXER_MAX_BYTES_OPTIONS,
+    HWDEC_MODES,
+    TONE_MAPPINGS,
+  } from "$lib/settings-consts";
 
   let {
     loading,
@@ -9,6 +14,8 @@
     mpvExtraArgs = $bindable(),
     networkTimeout = $bindable(),
     hwdec = $bindable(),
+    demuxerMaxBytes = $bindable(),
+    demuxerMaxBackBytes = $bindable(),
   }: {
     loading: boolean;
     toneMapping: string;
@@ -16,6 +23,8 @@
     mpvExtraArgs: string;
     networkTimeout: number | undefined;
     hwdec: string;
+    demuxerMaxBytes: string;
+    demuxerMaxBackBytes: string;
   } = $props();
 </script>
 
@@ -75,6 +84,26 @@
         </select>
       </label>
       <p class="subtle desc">{t("settings.hdr.hwdec.desc")}</p>
+      <label class="setting-row">
+        {t("settings.hdr.demuxerMaxBytes")}
+        <select bind:value={demuxerMaxBytes}>
+          {#each DEMUXER_MAX_BYTES_OPTIONS as v}
+            <option value={v}>
+              {v === "mpv" ? t("settings.hdr.auto") : v}
+            </option>
+          {/each}
+        </select>
+      </label>
+      <label class="setting-row">
+        {t("settings.hdr.demuxerMaxBackBytes")}
+        <select bind:value={demuxerMaxBackBytes}>
+          {#each DEMUXER_MAX_BACK_BYTES_OPTIONS as v}
+            <option value={v}>
+              {v === "mpv" ? t("settings.hdr.auto") : v}
+            </option>
+          {/each}
+        </select>
+      </label>
     </div>
   </section>
 

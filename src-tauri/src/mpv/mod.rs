@@ -55,6 +55,18 @@ pub(crate) const DEFAULT_NETWORK_TIMEOUT_MS: u64 = 30_000;
 pub(crate) const SETTING_MPV_HWDEC: &str = "mpv.hwdec";
 /// `mpv.hwdec` の既定値（仕様決定 BE）。mpv 側既定と同じ `auto-safe`。
 pub(crate) const DEFAULT_HWDEC: &str = "auto-safe";
+/// 設定キー: mpv の先読みキャッシュ上限（`--demuxer-max-bytes`、Issue #241・仕様決定 C）。
+/// `"mpv"` のときは引数を省略し mpv 既定値へ任せる。未設定・空・未知値は `48MiB`。
+pub(crate) const SETTING_MPV_DEMUXER_MAX_BYTES: &str = "mpv.demuxer_max_bytes";
+/// `mpv.demuxer_max_bytes` の既定値（Issue #241・仕様決定 C）。
+pub(crate) const DEFAULT_DEMUXER_MAX_BYTES: &str = "48MiB";
+/// 設定キー: mpv の巻き戻しキャッシュ上限（`--demuxer-max-back-bytes`、Issue #241・仕様決定 C）。
+/// `"mpv"` のときは引数を省略し mpv 既定値へ任せる。未設定・空・未知値は `16MiB`。
+pub(crate) const SETTING_MPV_DEMUXER_MAX_BACK_BYTES: &str = "mpv.demuxer_max_back_bytes";
+/// `mpv.demuxer_max_back_bytes` の既定値（Issue #241・仕様決定 C）。
+pub(crate) const DEFAULT_DEMUXER_MAX_BACK_BYTES: &str = "16MiB";
+/// デマクサキャッシュ上限を mpv 既定へ任せる（引数省略）指定値。
+pub(crate) const DEMUXER_LIMIT_MPV_DEFAULT: &str = "mpv";
 /// 設定キー: 再生窓を開くディスプレイ（仕様決定 AZ、FR-31）。
 /// 値は `monitor_list` が列挙したモニター名。空・未設定は自動（mpv 既定）。
 /// 保存名は mpv へ渡さず、起動時にモニター列のインデックスへ解決してから
@@ -222,6 +234,50 @@ pub(crate) fn hwdec_mode(value: Option<String>) -> String {
         .unwrap_or_else(|| DEFAULT_HWDEC.to_string())
 }
 
+/// `mpv.demuxer_max_bytes` として受理する値（Issue #241・仕様決定 C）。
+pub(crate) fn is_valid_demuxer_max_bytes(s: &str) -> bool {
+    matches!(
+        s,
+        "16MiB" | "32MiB" | "48MiB" | "64MiB" | "128MiB" | "256MiB" | DEMUXER_LIMIT_MPV_DEFAULT
+    )
+}
+
+/// `mpv.demuxer_max_bytes` の保存値を mpv 引数値へ解決する（Issue #241・仕様決定 C）。
+/// `"mpv"` は `None`（引数省略）、未設定・空・未知値は既定値 `"48MiB"` へフォールバックする。
+pub(crate) fn demuxer_max_bytes_arg(value: Option<String>) -> Option<String> {
+    let resolved = value
+        .map(|v| v.trim().to_string())
+        .filter(|v| is_valid_demuxer_max_bytes(v))
+        .unwrap_or_else(|| DEFAULT_DEMUXER_MAX_BYTES.to_string());
+    if resolved == DEMUXER_LIMIT_MPV_DEFAULT {
+        None
+    } else {
+        Some(resolved)
+    }
+}
+
+/// `mpv.demuxer_max_back_bytes` として受理する値（Issue #241・仕様決定 C）。
+pub(crate) fn is_valid_demuxer_max_back_bytes(s: &str) -> bool {
+    matches!(
+        s,
+        "8MiB" | "16MiB" | "32MiB" | "64MiB" | "128MiB" | DEMUXER_LIMIT_MPV_DEFAULT
+    )
+}
+
+/// `mpv.demuxer_max_back_bytes` の保存値を mpv 引数値へ解決する（Issue #241・仕様決定 C）。
+/// `"mpv"` は `None`（引数省略）、未設定・空・未知値は既定値 `"16MiB"` へフォールバックする。
+pub(crate) fn demuxer_max_back_bytes_arg(value: Option<String>) -> Option<String> {
+    let resolved = value
+        .map(|v| v.trim().to_string())
+        .filter(|v| is_valid_demuxer_max_back_bytes(v))
+        .unwrap_or_else(|| DEFAULT_DEMUXER_MAX_BACK_BYTES.to_string());
+    if resolved == DEMUXER_LIMIT_MPV_DEFAULT {
+        None
+    } else {
+        Some(resolved)
+    }
+}
+
 /// `mpv.network_timeout_ms` の保存値を解釈する（仕様決定 BE）。
 /// 非負の整数だけを受理し、未設定・空・非整数（負数・小数・桁溢れを含む）は
 /// 既定値へ戻す。0 は無効化としてそのまま返す。
@@ -363,13 +419,15 @@ pub enum MpvError {
 #[cfg(test)]
 mod tests {
     use super::{
-        close_instance_on_end, close_on_eof_enabled, fit_pip_geometry, fit_pip_size,
-        geometry_already_applied, hwdec_mode, initial_speed, initial_volume,
-        is_valid_hdr_compute_peak, is_valid_hwdec, is_valid_pip_geometry, is_valid_tone_mapping,
-        mpv_version_tuple, network_timeout_ms, pip_default_enabled, pip_fit_aspect_enabled,
+        close_instance_on_end, close_on_eof_enabled, demuxer_max_back_bytes_arg,
+        demuxer_max_bytes_arg, fit_pip_geometry, fit_pip_size, geometry_already_applied,
+        hwdec_mode, initial_speed, initial_volume, is_valid_demuxer_max_back_bytes,
+        is_valid_demuxer_max_bytes, is_valid_hdr_compute_peak, is_valid_hwdec,
+        is_valid_pip_geometry, is_valid_tone_mapping, mpv_version_tuple, network_timeout_ms,
+        pip_default_enabled, pip_fit_aspect_enabled,
         player::{prune_mpv_logs, split_extra_args, video_aspect_of},
-        screen_index_of, DEFAULT_HWDEC, DEFAULT_INITIAL_SPEED, DEFAULT_INITIAL_VOLUME,
-        DEFAULT_NETWORK_TIMEOUT_MS,
+        screen_index_of, DEFAULT_DEMUXER_MAX_BACK_BYTES, DEFAULT_DEMUXER_MAX_BYTES, DEFAULT_HWDEC,
+        DEFAULT_INITIAL_SPEED, DEFAULT_INITIAL_VOLUME, DEFAULT_NETWORK_TIMEOUT_MS,
     };
 
     /// 設計書 §4.5 の `pip.geometry` 受理形式（mpv に渡す値なので
@@ -680,6 +738,72 @@ mod tests {
             assert_eq!(
                 hwdec_mode(Some(bad.to_string())),
                 DEFAULT_HWDEC,
+                "{bad} は既定値へ戻すべき"
+            );
+        }
+    }
+
+    /// DEMUX-01: `mpv.demuxer_max_bytes` の受理集合と解決（Issue #241・仕様決定 C）。
+    /// `"mpv"` は `None`（引数省略）、未設定・空・未知値は `"48MiB"` へフォールバックする。
+    #[test]
+    fn demuxer_max_bytes_values() {
+        for ok in [
+            "16MiB", "32MiB", "48MiB", "64MiB", "128MiB", "256MiB", "mpv",
+        ] {
+            assert!(is_valid_demuxer_max_bytes(ok), "{ok} は受理されるべき");
+        }
+        for ng in ["", "8MiB", "512MiB", "48mib", "48M", "auto", "48MiB --flag"] {
+            assert!(!is_valid_demuxer_max_bytes(ng), "{ng} は拒否されるべき");
+        }
+        assert_eq!(
+            demuxer_max_bytes_arg(None).as_deref(),
+            Some(DEFAULT_DEMUXER_MAX_BYTES)
+        );
+        assert_eq!(demuxer_max_bytes_arg(Some("mpv".to_string())), None);
+        assert_eq!(demuxer_max_bytes_arg(Some("  mpv  ".to_string())), None);
+        assert_eq!(
+            demuxer_max_bytes_arg(Some("  128MiB  ".to_string())).as_deref(),
+            Some("128MiB")
+        );
+        for bad in ["", "  ", "8MiB", "512MiB", "48mib", "bogus"] {
+            assert_eq!(
+                demuxer_max_bytes_arg(Some(bad.to_string())).as_deref(),
+                Some(DEFAULT_DEMUXER_MAX_BYTES),
+                "{bad} は既定値へ戻すべき"
+            );
+        }
+    }
+
+    /// DEMUX-02: `mpv.demuxer_max_back_bytes` の受理集合と解決（Issue #241・仕様決定 C）。
+    /// `"mpv"` は `None`（引数省略）、未設定・空・未知値は `"16MiB"` へフォールバックする。
+    #[test]
+    fn demuxer_max_back_bytes_values() {
+        for ok in ["8MiB", "16MiB", "32MiB", "64MiB", "128MiB", "mpv"] {
+            assert!(is_valid_demuxer_max_back_bytes(ok), "{ok} は受理されるべき");
+        }
+        for ng in ["", "4MiB", "48MiB", "256MiB", "16mib", "auto", "16MiB;x"] {
+            assert!(
+                !is_valid_demuxer_max_back_bytes(ng),
+                "{ng} は拒否されるべき"
+            );
+        }
+        assert_eq!(
+            demuxer_max_back_bytes_arg(None).as_deref(),
+            Some(DEFAULT_DEMUXER_MAX_BACK_BYTES)
+        );
+        assert_eq!(demuxer_max_back_bytes_arg(Some("mpv".to_string())), None);
+        assert_eq!(
+            demuxer_max_back_bytes_arg(Some("  mpv  ".to_string())),
+            None
+        );
+        assert_eq!(
+            demuxer_max_back_bytes_arg(Some("  64MiB  ".to_string())).as_deref(),
+            Some("64MiB")
+        );
+        for bad in ["", "  ", "48MiB", "256MiB", "16mib", "bogus"] {
+            assert_eq!(
+                demuxer_max_back_bytes_arg(Some(bad.to_string())).as_deref(),
+                Some(DEFAULT_DEMUXER_MAX_BACK_BYTES),
                 "{bad} は既定値へ戻すべき"
             );
         }

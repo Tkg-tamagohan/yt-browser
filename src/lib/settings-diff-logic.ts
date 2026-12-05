@@ -47,6 +47,8 @@ export type SettingsFormState = {
   mpvExtraArgs: string;
   mpvNetworkTimeout: number | undefined;
   mpvHwdec: string;
+  mpvDemuxerMaxBytes: string;
+  mpvDemuxerMaxBackBytes: string;
   ytdlpPath: string;
   poToken: string;
   youtubeApiKey: string;
@@ -110,6 +112,8 @@ export function defaultSettingsFormState(): SettingsFormState {
     mpvExtraArgs: "",
     mpvNetworkTimeout: undefined,
     mpvHwdec: "auto-safe",
+    mpvDemuxerMaxBytes: "48MiB",
+    mpvDemuxerMaxBackBytes: "16MiB",
     ytdlpPath: "",
     poToken: "",
     youtubeApiKey: "",
@@ -441,6 +445,22 @@ export function diffSettingsFormState(
     saved.mpvHwdec,
     current.mpvHwdec,
     (v) => v,
+  );
+  pushSelect(
+    "mpv.demuxer_max_bytes",
+    "settings.hdr.title",
+    "settings.hdr.demuxerMaxBytes",
+    saved.mpvDemuxerMaxBytes,
+    current.mpvDemuxerMaxBytes,
+    (v) => (v === "mpv" ? t("settings.hdr.auto") : v),
+  );
+  pushSelect(
+    "mpv.demuxer_max_back_bytes",
+    "settings.hdr.title",
+    "settings.hdr.demuxerMaxBackBytes",
+    saved.mpvDemuxerMaxBackBytes,
+    current.mpvDemuxerMaxBackBytes,
+    (v) => (v === "mpv" ? t("settings.hdr.auto") : v),
   );
 
   // 7. SponsorBlock

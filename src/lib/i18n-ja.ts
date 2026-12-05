@@ -267,6 +267,9 @@ export const ja = {
   "settings.hdr.hwdec": "HW デコード方式",
   "settings.hdr.hwdec.desc":
     "no でハードウェアデコードを無効化（CPU 負荷増）",
+  "settings.hdr.demuxerMaxBytes": "先読みキャッシュ上限 (demuxer-max-bytes)",
+  "settings.hdr.demuxerMaxBackBytes":
+    "巻き戻しキャッシュ上限 (demuxer-max-back-bytes)",
   "settings.hdr.unsaved":
     "保存中に HDR・mpv 引数が変更され、変更前の値が保存されました（要再保存）",
 

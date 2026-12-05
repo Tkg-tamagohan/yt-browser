@@ -22,6 +22,8 @@ fn base_spawn_opts() -> SpawnOptions {
         screen: None,
         network_timeout_ms: 0,
         hwdec: "auto-safe".to_string(),
+        demuxer_max_bytes: Some("48MiB".to_string()),
+        demuxer_max_back_bytes: Some("16MiB".to_string()),
         log_dir: None,
         initial_speed: 1.0,
         initial_volume: 100.0,
@@ -891,6 +893,74 @@ fn mpv_args_includes_auto_window_resize_no_and_force_window_for_all_instances() 
         .position(|a| a == "--auto-window-resize=yes")
         .unwrap();
     assert!(pos_override > pos_default);
+}
+
+/// DEMUX-03（Issue #241・仕様決定 C）: `--demuxer-max-bytes` / `--demuxer-max-back-bytes` と
+/// 常時付与の `--load-stats-overlay=no` が展開され、`None`（`"mpv"` 相当）時は上限引数を省略し、
+/// `mpv.extra_args` が末尾に置かれて後勝ち上書きできる。
+#[test]
+fn mpv_args_demuxer_limits_and_stats_overlay_before_extra_args() {
+    let socket = Path::new("sock");
+
+    // 既定値（48MiB / 16MiB）と常時 --load-stats-overlay=no
+    let default_args = mpv_args(&base_spawn_opts(), socket, None);
+    assert!(default_args.contains(&"--demuxer-max-bytes=48MiB".to_string()));
+    assert!(default_args.contains(&"--demuxer-max-back-bytes=16MiB".to_string()));
+    assert!(default_args.contains(&"--load-stats-overlay=no".to_string()));
+
+    // "mpv" 相当（None）ではデマクサ上限引数を省略しつつ --load-stats-overlay=no は維持
+    let mut mpv_default_opts = base_spawn_opts();
+    mpv_default_opts.demuxer_max_bytes = None;
+    mpv_default_opts.demuxer_max_back_bytes = None;
+    let mpv_default_args = mpv_args(&mpv_default_opts, socket, None);
+    assert!(
+        !mpv_default_args
+            .iter()
+            .any(|a| a.starts_with("--demuxer-max-bytes=")),
+        "None 時は --demuxer-max-bytes を省略すべき"
+    );
+    assert!(
+        !mpv_default_args
+            .iter()
+            .any(|a| a.starts_with("--demuxer-max-back-bytes=")),
+        "None 時は --demuxer-max-back-bytes を省略すべき"
+    );
+    assert!(mpv_default_args.contains(&"--load-stats-overlay=no".to_string()));
+
+    // extra_args はデマクサ上限と --load-stats-overlay=no より後ろに配置される（後勝ち上書き）
+    let mut override_opts = base_spawn_opts();
+    override_opts.extra_args = Some(
+        "--demuxer-max-bytes=512MiB --demuxer-max-back-bytes=256MiB --load-stats-overlay=yes"
+            .to_string(),
+    );
+    let override_args = mpv_args(&override_opts, socket, None);
+    let pos_max = override_args
+        .iter()
+        .position(|a| a == "--demuxer-max-bytes=48MiB")
+        .unwrap();
+    let pos_max_override = override_args
+        .iter()
+        .position(|a| a == "--demuxer-max-bytes=512MiB")
+        .unwrap();
+    let pos_back = override_args
+        .iter()
+        .position(|a| a == "--demuxer-max-back-bytes=16MiB")
+        .unwrap();
+    let pos_back_override = override_args
+        .iter()
+        .position(|a| a == "--demuxer-max-back-bytes=256MiB")
+        .unwrap();
+    let pos_stats = override_args
+        .iter()
+        .position(|a| a == "--load-stats-overlay=no")
+        .unwrap();
+    let pos_stats_override = override_args
+        .iter()
+        .position(|a| a == "--load-stats-overlay=yes")
+        .unwrap();
+    assert!(pos_max_override > pos_max);
+    assert!(pos_back_override > pos_back);
+    assert!(pos_stats_override > pos_stats);
 }
 
 /// FR-103（仕様決定 EJ）: `OBSERVED_PROPERTIES` に `fullscreen` が重複なし ID で含まれる。

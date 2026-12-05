@@ -47,6 +47,12 @@ pub(crate) struct SpawnOptions {
     /// 呼び出し側で受理集合へ解決済み。d3d11va 系で応答停止する環境への
     /// 回避策として `no` を任意適用できるようにする設定。
     pub(crate) hwdec: String,
+    /// `--demuxer-max-bytes` に渡す先読みキャッシュ上限（設定 `mpv.demuxer_max_bytes`、
+    /// Issue #241・仕様決定 C）。`"mpv"` 選択時は `None`（引数省略）。
+    pub(crate) demuxer_max_bytes: Option<String>,
+    /// `--demuxer-max-back-bytes` に渡す巻き戻しキャッシュ上限（設定 `mpv.demuxer_max_back_bytes`、
+    /// Issue #241・仕様決定 C）。`"mpv"` 選択時は `None`（引数省略）。
+    pub(crate) demuxer_max_back_bytes: Option<String>,
     /// `--log-file` の出力先ディレクトリ（アプリログと同じ場所、仕様決定 BE）。
     /// None なら引数を付けない。
     pub(crate) log_dir: Option<PathBuf>,
@@ -143,6 +149,15 @@ pub(super) fn mpv_args(
     if let Some(cp) = &opts.hdr_compute_peak {
         args.push(format!("--hdr-compute-peak={cp}"));
     }
+    // デマクサキャッシュ上限と stats.lua 無効化（Issue #241・仕様決定 C）。
+    // `mpv.extra_args` より前に配置して後勝ち上書きを維持する。
+    if let Some(max_bytes) = &opts.demuxer_max_bytes {
+        args.push(format!("--demuxer-max-bytes={max_bytes}"));
+    }
+    if let Some(max_back_bytes) = &opts.demuxer_max_back_bytes {
+        args.push(format!("--demuxer-max-back-bytes={max_back_bytes}"));
+    }
+    args.push("--load-stats-overlay=no".into());
     // 汎用追加引数は末尾に置き、必要なら固定引数を上書きできるようにする。
     // 無効な引数は mpv の起動失敗として MpvError::Spawn の通知経路に乗る（暫定）
     if let Some(extra) = &opts.extra_args {

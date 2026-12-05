@@ -32,6 +32,7 @@
     saveOptionalRangeSetting,
     saveSettingBatch,
     saveStringSetting,
+    saveStringSettings,
     saveToggleSetting,
     validateAutoReadDays,
     validateWheelDelta,
@@ -852,6 +853,31 @@
           invalid = true;
         }
       }
+      // mpv.demuxer_max_bytes / mpv.demuxer_max_back_bytes（Issue #241・仕様決定 C）
+      if (
+        !(await saveStringSettings(setSetting, [
+          {
+            key: "mpv.demuxer_max_bytes",
+            getCurrent: () => form.mpvDemuxerMaxBytes,
+            getSaved: () => savedSnapshot.mpvDemuxerMaxBytes,
+            onUnsaved: () => notify(t("settings.hdr.unsaved")),
+            onCommitted: (v) => {
+              savedSnapshot.mpvDemuxerMaxBytes = v;
+            },
+          },
+          {
+            key: "mpv.demuxer_max_back_bytes",
+            getCurrent: () => form.mpvDemuxerMaxBackBytes,
+            getSaved: () => savedSnapshot.mpvDemuxerMaxBackBytes,
+            onUnsaved: () => notify(t("settings.hdr.unsaved")),
+            onCommitted: (v) => {
+              savedSnapshot.mpvDemuxerMaxBackBytes = v;
+            },
+          },
+        ]))
+      ) {
+        invalid = true;
+      }
 
       // 13. ytdlp.path / ytdlp.po_token / youtube.api_key（FR-72/CW・FR-86/DK・FR-97/EC）
       if (form.ytdlpPath.trim() !== savedSnapshot.ytdlpPath.trim()) {
@@ -1270,6 +1296,8 @@
           bind:mpvExtraArgs={form.mpvExtraArgs}
           bind:networkTimeout={form.mpvNetworkTimeout}
           bind:hwdec={form.mpvHwdec}
+          bind:demuxerMaxBytes={form.mpvDemuxerMaxBytes}
+          bind:demuxerMaxBackBytes={form.mpvDemuxerMaxBackBytes}
         />
       </div>
 

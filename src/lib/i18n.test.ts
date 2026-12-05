@@ -5,6 +5,7 @@
 // LN-04: Phase 92 の YouTube Data API キー関連メッセージ解決と protectedNote 5 キー記載
 // LN-05: Phase 96 のプレイリスト同期関連メッセージ解決とプレースホルダー整合
 // LN-06: チャンク先読み・localeReqSeq 競合破棄・ロード失敗時辞書維持（Issue #240）
+// LN-07: デマクサキャッシュ上限の i18n 文言解決（Issue #241）
 import { afterEach, beforeAll, describe, expect, test, vi } from "vitest";
 import { en } from "./i18n-en";
 import { ja } from "./i18n-ja";
@@ -398,5 +399,27 @@ describe("LN-06 チャンク先読み・localeReqSeq 競合破棄・ロード失
     expect(await pEn).toBe(false);
     expect(currentLocale()).toBe("ja");
     expect(errors).toHaveLength(0);
+  });
+});
+
+describe("LN-07 デマクサキャッシュ上限の i18n 文言（Issue #241）", () => {
+  test("demuxerMaxBytes / demuxerMaxBackBytes / auto が ja・en で解決される", () => {
+    expect(resolveMessage("ja", "settings.hdr.demuxerMaxBytes")).toBe(
+      "先読みキャッシュ上限 (demuxer-max-bytes)",
+    );
+    expect(resolveMessage("ja", "settings.hdr.demuxerMaxBackBytes")).toBe(
+      "巻き戻しキャッシュ上限 (demuxer-max-back-bytes)",
+    );
+    expect(resolveMessage("ja", "settings.hdr.auto")).toBe("自動（mpv 既定）");
+
+    expect(resolveMessage("en", "settings.hdr.demuxerMaxBytes")).toBe(
+      "Read-ahead cache limit (demuxer-max-bytes)",
+    );
+    expect(resolveMessage("en", "settings.hdr.demuxerMaxBackBytes")).toBe(
+      "Back-buffer cache limit (demuxer-max-back-bytes)",
+    );
+    expect(resolveMessage("en", "settings.hdr.auto")).toBe(
+      "Auto (mpv default)",
+    );
   });
 });
