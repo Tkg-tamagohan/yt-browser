@@ -3,6 +3,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { reconcilePlayerSnapshot } from "$lib/resync-logic";
 import type { AbEntry } from "./ab-logic";
 
 export type PlayStatus = "idle" | "playing" | "paused" | "buffering" | "ended";
@@ -448,6 +449,47 @@ function notifyVideoSwitch(
 }
 
 let initPromise: Promise<void> | null = null;
+const activeResyncTrackers = new Set<Set<number>>();
+
+function markPlayerEventInFlight(instanceId: number): void {
+  for (const tracker of activeResyncTrackers) {
+    tracker.add(instanceId);
+  }
+}
+
+/// WebView2 復帰時（`app://resync` の `player` ドメイン）に `player_list` から
+/// 共有マップを差分再同期する。取得中に届いたリアルタイムイベントは上書きしない。
+export async function resyncPlayers(): Promise<void> {
+  const inFlight = new Set<number>();
+  activeResyncTrackers.add(inFlight);
+  try {
+    const snapshot = await invoke<PlayerState[]>("player_list");
+    const { next, removedIds, switchedVideos } = reconcilePlayerSnapshot(
+      playerStates.list,
+      snapshot,
+      inFlight,
+    );
+    playerStates.list = next;
+    for (const id of removedIds) {
+      formatOverrides.delete(id);
+      dropSponsorSegments(id);
+      dropAbLoop(id);
+    }
+    for (const sw of switchedVideos) {
+      dropSponsorSegments(sw.instanceId);
+      dropAbLoop(sw.instanceId);
+      notifyVideoSwitch(sw.instanceId, sw.prevVideoId, sw.nextVideoId);
+    }
+    // サスペンド中の再生開始・終了で視聴再開ヒント等が更新されているためフックへ通知する
+    for (const f of playbackHooks) {
+      f();
+    }
+  } catch {
+    // 一時失敗時は次回イベントまたは操作で追従する
+  } finally {
+    activeResyncTrackers.delete(inFlight);
+  }
+}
 
 /// `player://state` / `player://ended` を購読して共有マップを更新する。
 /// ページをまたいで利用するため、最初の onMount で一度だけ登録する。
@@ -464,6 +506,7 @@ export function initPlayerEvents(): Promise<void> {
         unlistens.push(
           await listen<PlayerState>("player://state", (ev) => {
             inFlight.add(ev.payload.instanceId);
+            markPlayerEventInFlight(ev.payload.instanceId);
             const prev = playerStates.list.get(ev.payload.instanceId);
             const next = new Map(playerStates.list);
             next.set(ev.payload.instanceId, ev.payload);
@@ -493,6 +536,7 @@ export function initPlayerEvents(): Promise<void> {
         unlistens.push(
           await listen<PlayerEnded>("player://ended", (ev) => {
             inFlight.add(ev.payload.instanceId);
+            markPlayerEventInFlight(ev.payload.instanceId);
             // close_on_eof=off の eof 終端ではインスタンスと動画が残るため
             // カード・区間・AB ループ・画質上書きをいずれも畳まない
             // （FR-43、仕様決定 BS）
@@ -541,6 +585,7 @@ export function initPlayerEvents(): Promise<void> {
         unlistens.push(
           await listen<{ instanceId: number }>("player://closed", (ev) => {
             inFlight.add(ev.payload.instanceId);
+            markPlayerEventInFlight(ev.payload.instanceId);
             const next = new Map(playerStates.list);
             next.delete(ev.payload.instanceId);
             playerStates.list = next;

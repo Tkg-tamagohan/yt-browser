@@ -157,8 +157,13 @@ pub fn emit_changed(app: &AppHandle, video_id: Option<&str>) {
     let payload = LiveWaitChanged {
         video_id: video_id.map(|s| s.to_string()),
     };
-    if let Err(e) = app.emit("livewait://changed", payload) {
-        tracing::warn!(error = %e, "livewait://changed の送出に失敗");
+    if !crate::util::webview_suspend::suppress_emit_if_suspended(
+        app,
+        crate::util::webview_suspend::DirtyDomain::Live,
+    ) {
+        if let Err(e) = app.emit("livewait://changed", payload) {
+            tracing::warn!(error = %e, "livewait://changed の送出に失敗");
+        }
     }
 }
 
@@ -169,8 +174,13 @@ pub fn emit_status(app: &AppHandle, video_id: Option<&str>, level: &str, message
         level: level.to_string(),
         message,
     };
-    if let Err(e) = app.emit("livewait://status", payload) {
-        tracing::warn!(error = %e, "livewait://status の送出に失敗");
+    if !crate::util::webview_suspend::suppress_emit_if_suspended(
+        app,
+        crate::util::webview_suspend::DirtyDomain::Live,
+    ) {
+        if let Err(e) = app.emit("livewait://status", payload) {
+            tracing::warn!(error = %e, "livewait://status の送出に失敗");
+        }
     }
 }
 
@@ -269,7 +279,12 @@ impl LiveWaitPoller {
 
     fn emit_kind_updated_opt(&self, count: usize) {
         if let Some(app) = &self.app {
-            let _ = app.emit("feed://kind_updated", FeedNewItems { count });
+            if !crate::util::webview_suspend::suppress_emit_if_suspended(
+                app,
+                crate::util::webview_suspend::DirtyDomain::Feed,
+            ) {
+                let _ = app.emit("feed://kind_updated", FeedNewItems { count });
+            }
         }
     }
 

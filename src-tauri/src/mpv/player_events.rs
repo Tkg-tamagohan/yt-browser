@@ -278,8 +278,13 @@ fn emit_sponsor_skipped(player: &MpvPlayer, seg: &crate::sponsor::ActiveSegment)
         segment: [seg.start, seg.end],
         action: crate::sponsor::action_name(seg.action),
     };
-    if let Err(e) = player.app.emit("sponsor://skipped", payload) {
-        tracing::warn!(error = %e, "sponsor://skipped の送出に失敗");
+    if !crate::util::webview_suspend::suppress_emit_if_suspended(
+        &player.app,
+        crate::util::webview_suspend::DirtyDomain::Player,
+    ) {
+        if let Err(e) = player.app.emit("sponsor://skipped", payload) {
+            tracing::warn!(error = %e, "sponsor://skipped の送出に失敗");
+        }
     }
 }
 

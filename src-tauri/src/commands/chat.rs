@@ -164,6 +164,14 @@ pub async fn chat_popup_open(
                         // 間引きで残った末尾分を含め、最終 geometry を確定保存する
                         save_popup_geometry(&db, &tracker, true);
                         poller.release(&vid, crate::chat::POPUP_CONSUMER);
+                        // ポップアップ閉鎖で除外条件が解消した可能性があるため
+                        // メイン窓のサスペンド待機をイベント駆動で再評価する
+                        if let Some(ctrl) = w2
+                            .app_handle()
+                            .try_state::<crate::util::webview_suspend::WebviewSuspendController>(
+                        ) {
+                            ctrl.recheck_main_window(w2.app_handle());
+                        }
                     }
                     _ => {}
                 }
