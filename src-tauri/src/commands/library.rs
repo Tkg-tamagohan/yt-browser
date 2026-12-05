@@ -87,13 +87,8 @@ pub async fn history_stats(db: State<'_, Db>) -> Result<HistoryStats, UiError> {
 }
 
 /// `VideoRef` の入力検証と動画 ID 正規化。
-/// キューのプレイリスト保存（commands::queue）からも使う
 pub(crate) fn validate_video_ref(v: &VideoRef) -> Result<String, UiError> {
-    let id = parse_video_id(&v.video_id)?;
-    if v.title.chars().count() > MAX_VIDEO_FIELD_LEN {
-        return Err(UiError::invalid_input("タイトルが長すぎます"));
-    }
-    Ok(id)
+    ytb_core::workflow::validate_video_ref(v).map_err(UiError::from)
 }
 
 /// `favorite_add`（FR-7）。動画メタは `videos` 台帳へ登録される。
@@ -289,19 +284,14 @@ pub async fn playlist_add(
     db: State<'_, Db>,
     meta_resolver: State<'_, Arc<ytb_core::metaresolve::MetaResolver>>,
 ) -> Result<(), UiError> {
-    if playlist_id <= 0 {
-        return Err(UiError::invalid_input("playlist_id が不正です"));
-    }
-    let id = validate_video_ref(&video)?;
-    let mut v = video;
-    v.video_id = id;
-    run_db(db.inner(), move |db| {
-        db.playlist_add(playlist_id, &v)?;
-        Ok(())
-    })
-    .await?;
-    meta_resolver.wake_now();
-    Ok(())
+    ytb_core::workflow::playlist::playlist_add(
+        playlist_id,
+        video,
+        db.inner(),
+        meta_resolver.inner(),
+    )
+    .await
+    .map_err(UiError::from)
 }
 
 /// `playlist_remove`（FR-7）。

@@ -647,7 +647,7 @@ pub struct PlaylistEntry {
 /// 表示メタを項目ごとに持ち、`videos` 台帳には載せない自己完結型。
 /// `uid` はキュー内で一意の連番 ID（BG-10、仕様決定 BK）。v14 未満で
 /// 保存された行は 0 で読み出され、復元側で新規払い出しへ振り替える。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueItem {
     pub uid: i64,
@@ -722,7 +722,7 @@ pub enum LiveWaitAddOutcome {
 
 /// `livewait://changed` イベントのペイロード（設計書 §3.2）。
 /// 待機集合が変わった通知。対象が分かる場合は `video_id` を載せる。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveWaitChanged {
     pub video_id: Option<String>,
@@ -730,7 +730,7 @@ pub struct LiveWaitChanged {
 
 /// `livewait://status` イベントのペイロード（設計書 §3.2）。
 /// 開始検出・終了・自動解除・確認失敗の継続をトーストへ流す。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveWaitStatus {
     pub video_id: Option<String>,

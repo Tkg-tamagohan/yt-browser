@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::db::Db;
-use crate::model::parse_start_seconds;
+use crate::model::{parse_start_seconds, QueueArmItem};
 use crate::mpv::{pip_default_enabled, PlayerManager, SETTING_PIP_DEFAULT};
 use crate::yt;
 
@@ -102,5 +102,28 @@ pub async fn player_screenshot(
     let timestamp = run_db(db, |db| Ok(db.local_timestamp()?)).await?;
     Ok(players
         .screenshot(instance_id, screenshots_dir, &timestamp)
+        .await?)
+}
+
+/// `player_set_queue` の共通ワークフロー。
+/// `items` の `video_id` を正規化してから `PlayerManager::set_queue` へ渡す。
+pub async fn player_set_queue(
+    instance_id: u32,
+    items: Vec<QueueArmItem>,
+    loop_all: bool,
+    base_seq: Option<u64>,
+    players: &PlayerManager,
+) -> Result<bool, WorkflowError> {
+    let items = items
+        .into_iter()
+        .map(|i| {
+            parse_video_id(&i.video_id).map(|video_id| QueueArmItem {
+                uid: i.uid,
+                video_id,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(players
+        .set_queue(instance_id, items, loop_all, base_seq)
         .await?)
 }

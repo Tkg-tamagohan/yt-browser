@@ -1,31 +1,35 @@
-//! Phase 4-3a 共通シェル・`SetupWizard`・再生画面 `/`・プレイヤーカード本体。
+//! Phase 4-3a/4-3b 共通シェル・`SetupWizard`・再生画面 `/`・プレイヤーカード・統合 `QueuePanel`。
 //!
-//! - 最小幅 600px で 1 行に収まるナビ 6 項目（再生・フィード・検索・ライブラリ・設定・キュー）
+//! - 最小幅 600px で 1 行に収まるナビ 6 項目（再生・フィード・検索・ライブラリ・設定・キュー開閉）
 //! - 初回セットアップ `SetupWizard`（`setup.deps_shown` + `deps_status` + 「はじめる」保存）
 //! - 通知トースト（自動消去・手動 `×`・アクションボタン）＋原因別 7 カテゴリ再生エラー通知（12 秒）
-//! - deep link（`PendingOpenUrls::drain()` + `app://open_url`、`seq` 重複排除、動画再生・プレイリスト取込）
+//! - deep link（`PendingOpenUrls::drain()` + `app://open_url`、`seq` 重複排除、動画再生・プレイリスト取込・キュー追加・プレイリスト追加）
 //! - 再生画面 `/`（URL/ID 入力、150ms デバウンス＋世代管理レジュームヒント、`pip.default` 追従、`db_status`、`ytdlp_status`/`ytdlp_update`）
-//! - プレイヤーカード本体（`player_list` 同期、再生/停止/終了、音量/速度、1 コマ進み/戻り、自前 `SeekBar`＋SponsorBlock、画質/字幕、PiP 切替＋`PiP を整列`＋前面化、スクショ、リンクコピー、チャンネル購読、`DescPanel`）
+//! - プレイヤーカード本体（`player_list` 同期、再生/停止/終了、音量/速度、1 コマ進み/戻り、自前 `SeekBar`＋SponsorBlock、画質/字幕、ループ 3 状態、A-B リピート、ブックマーク、キュー開閉、PiP 切替＋`PiP を整列`＋前面化、スクショ、リンクコピー、チャンネル購読、`DescPanel`）
+//! - 統合 `QueuePanel`（一時キュー・プレイリストキュー群・待機タブ・ブックマークタブ）
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    div, prelude::*, px, Context, Entity, FocusHandle, IntoElement, Render, SharedString, Window,
+    div, prelude::*, px, Context, Entity, FocusHandle, Focusable, IntoElement, Render,
+    SharedString, Window,
 };
 use serde::Deserialize;
 use tokio::runtime::Handle as TokioHandle;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot};
 use ytb_core::db::Db;
 use ytb_core::deep_link::{OpenUrlItem, PendingOpenUrls};
 use ytb_core::deps::{collect_deps_status, setup_deps_shown_enabled, SETTING_SETUP_DEPS_SHOWN};
 use ytb_core::feed::FeedPoller;
 use ytb_core::innertube::InnerTube;
+use ytb_core::livewait::LiveWaitPoller;
 use ytb_core::metaresolve::MetaResolver;
 use ytb_core::model::{
-    normalize_video_id, DepStatus, FeedNewItems, PlayStatus, PlayerAction, PlayerEnded,
-    PlayerState, PlayingChannel, SettingChanged, WatchHistory, YtDlpStatus,
+    normalize_video_id, DepStatus, FeedNewItems, LiveWait, LiveWaitStatus, PlayStatus,
+    PlayerAction, PlayerEnded, PlayerState, PlayingChannel, SettingChanged, VideoBookmark,
+    VideoRef, WatchHistory, YtDlpStatus,
 };
 use ytb_core::mpv::{pip_default_enabled, PlayerManager, SETTING_PIP_DEFAULT};
 use ytb_core::ports::{EventSink, MonitorProvider, NotifierPort};
@@ -43,15 +47,25 @@ use crate::components::text_input::{TextInput, TextInputEvent};
 use crate::components::toast::{toast_stack, ToastAction, ToastKind, ToastQueue};
 use crate::i18n::{t, t_fmt, Language, SETTING_UI_LANGUAGE};
 use crate::image_cache::ImageCache;
+use crate::logic::ab::{ab_advance, AbState, AbStore};
+use crate::logic::bookmark::{
+    bookmark_compare, bookmark_title, fmt_bookmark_sec, fmt_bookmark_sec_i64,
+    normalize_bookmark_label,
+};
 use crate::logic::deeplink::{parse_open_url, parse_time_param_from_str, OpenTarget, SeqDeduper};
 use crate::logic::desc::{parse_description, DescSegment};
 use crate::logic::format::{
     fmt_duration, link_copy_text, quality_label, sanitize_media_title, sub_track_label,
     QUALITY_PRESETS, SPEED_PRESETS,
 };
+use crate::logic::livewait::{format_wait_status_toast, live_wait_compare, wait_start_display};
 use crate::logic::pip_tile::{pip_tile_geometry, pip_tile_grid, pip_tile_monitor};
 use crate::logic::playback_error::{
     resolve_playback_error_notice, PlaybackErrorActionKind, PLAYBACK_ERROR_TOAST_DURATION,
+};
+use crate::logic::queue::{
+    next_rand_unit, ArmTarget, LoopMode, PersistJob, PlaylistPersistOp, QueueEffects, QueueKey,
+    QueuePanelSideTab, QueueStore, MAX_QUEUE_ITEMS,
 };
 use crate::logic::seek::SponsorSegment;
 use crate::platform;
@@ -68,17 +82,15 @@ enum NavTab {
     Search,
     Library,
     Settings,
-    Queue,
 }
 
 impl NavTab {
-    const ALL: [NavTab; 6] = [
+    const ALL: [NavTab; 5] = [
         NavTab::Play,
         NavTab::Feed,
         NavTab::Search,
         NavTab::Library,
         NavTab::Settings,
-        NavTab::Queue,
     ];
 
     fn label_key(self) -> &'static str {
@@ -88,7 +100,6 @@ impl NavTab {
             NavTab::Search => "nav.search",
             NavTab::Library => "nav.library",
             NavTab::Settings => "nav.settings",
-            NavTab::Queue => "nav.queue",
         }
     }
 }
@@ -125,6 +136,7 @@ pub struct ShellInit {
     pub innertube: Arc<InnerTube>,
     pub feed_poller: Arc<FeedPoller>,
     pub meta_resolver: Arc<MetaResolver>,
+    pub live_wait: Arc<LiveWaitPoller>,
     pub event_sink: Arc<dyn EventSink>,
     pub event_rx: broadcast::Receiver<(String, serde_json::Value)>,
     pub pending_urls: Arc<PendingOpenUrls>,
@@ -161,6 +173,7 @@ pub struct ShellView {
     innertube: Arc<InnerTube>,
     feed_poller: Arc<FeedPoller>,
     meta_resolver: Arc<MetaResolver>,
+    _live_wait: Arc<LiveWaitPoller>,
     event_sink: Arc<dyn EventSink>,
     _notifier: Arc<dyn NotifierPort>,
     monitor_provider: Arc<dyn MonitorProvider>,
@@ -196,8 +209,39 @@ pub struct ShellView {
     sponsor_segments: BTreeMap<u32, (String, Vec<SponsorSegment>)>,
     pip_tile_busy: bool,
 
-    // deep link 重複排除
+    // deep link 重複排除・初期化待機キュー
     deeplink_dedup: SeqDeduper,
+    queue_init_done: bool,
+    pending_queue_deeplinks: Vec<OpenTarget>,
+
+    // Phase 4-3b キュー・ループ・A-B・ブックマーク・ライブ待機
+    queue_store: QueueStore,
+    queue_add_pending: VecDeque<(String, u64)>,
+    queue_add_in_flight: bool,
+    queue_clear_gen: u64,
+    arm_in_flight: HashSet<u32>,
+    arm_pending: HashMap<u32, VecDeque<ArmTarget>>,
+    persist_queue: VecDeque<PersistJob>,
+    persist_in_flight: bool,
+    persist_drain_waiters: Vec<oneshot::Sender<()>>,
+    queue_starting: HashSet<QueueKey>,
+    save_playlist_open: bool,
+    save_playlist_busy: bool,
+    save_playlist_input: Entity<TextInput>,
+
+    ab_store: AbStore,
+    ab_in_flight: HashSet<u32>,
+
+    bookmarks: Vec<VideoBookmark>,
+    bookmarks_req: u64,
+    bookmark_editing_id: Option<i64>,
+    bookmark_edit_gen: u64,
+    bookmark_label_saving: bool,
+    bookmark_label_input: Entity<TextInput>,
+
+    live_waits: Vec<LiveWait>,
+    live_waits_req: u64,
+    tz_offset_minutes: i32,
 
     // 通知トースト
     toasts: ToastQueue,
@@ -208,6 +252,10 @@ impl ShellView {
         let theme = Theme::from_mode(init.initial_theme);
         let placeholder = t(init.initial_lang, "play.input.placeholder");
         let play_input = cx.new(|cx| TextInput::new(cx, placeholder, theme));
+        let save_pl_placeholder = t(init.initial_lang, "library.playlist.newPlaceholder");
+        let save_playlist_input = cx.new(|cx| TextInput::new(cx, save_pl_placeholder, theme));
+        let bm_placeholder = t(init.initial_lang, "bookmark.labelPlaceholder");
+        let bookmark_label_input = cx.new(|cx| TextInput::new(cx, bm_placeholder, theme));
 
         cx.subscribe(
             &play_input,
@@ -217,6 +265,42 @@ impl ShellView {
                 }
                 TextInputEvent::Submit(_) => {
                     this.trigger_play_from_input(false, None, cx);
+                }
+                TextInputEvent::Cancel => {}
+            },
+        )
+        .detach();
+
+        cx.subscribe(
+            &save_playlist_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Change(_) => {
+                    cx.notify();
+                }
+                TextInputEvent::Submit(_) => {
+                    this.submit_save_queue_as_playlist(cx);
+                }
+                TextInputEvent::Cancel => {
+                    this.save_playlist_open = false;
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+
+        cx.subscribe(
+            &bookmark_label_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Change(_) => {
+                    cx.notify();
+                }
+                TextInputEvent::Submit(_) => {
+                    this.commit_bookmark_label_edit(cx);
+                }
+                TextInputEvent::Cancel => {
+                    this.bookmark_editing_id = None;
+                    this.bookmark_edit_gen = this.bookmark_edit_gen.wrapping_add(1);
+                    cx.notify();
                 }
             },
         )
@@ -235,6 +319,7 @@ impl ShellView {
             Ok(v) => (Some(v), None),
             Err(e) => (None, Some(e.to_string())),
         };
+        let tz_offset_minutes = init.db.local_tz_offset_minutes().unwrap_or(0);
 
         // 起動時に保留されていた deep link をドレインする
         let drained_urls = init.pending_urls.drain();
@@ -251,6 +336,7 @@ impl ShellView {
             innertube: init.innertube,
             feed_poller: init.feed_poller,
             meta_resolver: init.meta_resolver,
+            _live_wait: init.live_wait,
             event_sink: init.event_sink,
             _notifier: init.notifier,
             monitor_provider: init.monitor_provider,
@@ -279,6 +365,32 @@ impl ShellView {
             sponsor_segments: BTreeMap::new(),
             pip_tile_busy: false,
             deeplink_dedup: SeqDeduper::new(),
+            queue_init_done: false,
+            pending_queue_deeplinks: Vec::new(),
+            queue_store: QueueStore::new(),
+            queue_add_pending: VecDeque::new(),
+            queue_add_in_flight: false,
+            queue_clear_gen: 0,
+            arm_in_flight: HashSet::new(),
+            arm_pending: HashMap::new(),
+            persist_queue: VecDeque::new(),
+            persist_in_flight: false,
+            persist_drain_waiters: Vec::new(),
+            queue_starting: HashSet::new(),
+            save_playlist_open: false,
+            save_playlist_busy: false,
+            save_playlist_input,
+            ab_store: AbStore::new(),
+            ab_in_flight: HashSet::new(),
+            bookmarks: Vec::new(),
+            bookmarks_req: 0,
+            bookmark_editing_id: None,
+            bookmark_edit_gen: 0,
+            bookmark_label_saving: false,
+            bookmark_label_input,
+            live_waits: Vec::new(),
+            live_waits_req: 0,
+            tz_offset_minutes,
             toasts: ToastQueue::new(5),
         };
 
@@ -290,7 +402,10 @@ impl ShellView {
             view.handle_open_url_item(item, cx);
         }
 
-        // 起動直後に yt-dlp 状態（および必要なら SetupWizard 用の依存一覧と初期フォーカス）を設定する
+        // 起動直後にキュー・ブックマーク・ライブ待機を復元し、yt-dlp / SetupWizard を初期化する
+        view.init_queue(cx);
+        view.refresh_bookmarks(cx);
+        view.refresh_live_waits(cx);
         view.refresh_ytdlp_status(cx);
         if view.setup_open {
             window.focus(&view.setup_focus);
@@ -317,10 +432,15 @@ impl ShellView {
                             live.iter().map(|state| state.instance_id).collect();
                         view.cards.retain(|id, _| live_ids.contains(id));
                         view.sponsor_segments.retain(|id, _| live_ids.contains(id));
+                        view.ab_store.retain_instances(&live_ids);
+                        let q_fx = view.queue_store.retain_live_instances(&live_ids);
+                        view.apply_queue_effects(q_fx, cx);
                         for state in live {
                             view.upsert_player_state(state, cx);
                         }
                         view.refresh_resume_hint_now(cx);
+                        view.refresh_live_waits(cx);
+                        view.refresh_bookmarks(cx);
                         cx.notify();
                     });
                 }
@@ -379,6 +499,10 @@ impl ShellView {
                             cx,
                         );
                     }
+                    // 動画終了・継続遷移とも mpv 側で A-B は解除される
+                    self.ab_store.drop_instance(ev.instance_id);
+                    let q_fx = self.queue_store.on_player_ended(&ev);
+                    self.apply_queue_effects(q_fx, cx);
                     if ev.closed {
                         self.cards.remove(&ev.instance_id);
                         self.sponsor_segments.remove(&ev.instance_id);
@@ -389,6 +513,9 @@ impl ShellView {
             }
             "player://closed" => {
                 if let Ok(ev) = serde_json::from_value::<PlayerIdEvent>(payload) {
+                    self.ab_store.drop_instance(ev.instance_id);
+                    let q_fx = self.queue_store.on_player_closed(ev.instance_id);
+                    self.apply_queue_effects(q_fx, cx);
                     self.cards.remove(&ev.instance_id);
                     self.sponsor_segments.remove(&ev.instance_id);
                     self.refresh_resume_hint_now(cx);
@@ -397,12 +524,27 @@ impl ShellView {
             }
             "player://restarted" => {
                 if let Ok(ev) = serde_json::from_value::<PlayerIdEvent>(payload) {
+                    self.ab_store.drop_instance(ev.instance_id);
                     let id_str = ev.instance_id.to_string();
                     self.push_toast(
                         t_fmt(self.lang, "player.restarted", &[("id", &id_str)]),
                         ToastKind::Warn,
                         cx,
                     );
+                }
+            }
+            "livewait://changed" => {
+                self.refresh_live_waits(cx);
+            }
+            "livewait://status" => {
+                if let Ok(ev) = serde_json::from_value::<LiveWaitStatus>(payload) {
+                    let kind = match ev.level.as_str() {
+                        "error" => ToastKind::Danger,
+                        "warn" => ToastKind::Warn,
+                        _ => ToastKind::Info,
+                    };
+                    let msg = format_wait_status_toast(self.lang, &ev.message);
+                    self.push_toast(msg, kind, cx);
                 }
             }
             "sponsor://segments" => {
@@ -568,12 +710,12 @@ impl ShellView {
                 })
                 .detach();
             }
-            Some(OpenTarget::Queue { .. }) | Some(OpenTarget::PlaylistAdd { .. }) => {
-                self.push_toast(
-                    t(self.lang, "deeplink.deferred").to_string(),
-                    ToastKind::Info,
-                    cx,
-                );
+            Some(target @ (OpenTarget::Queue { .. } | OpenTarget::PlaylistAdd { .. })) => {
+                if self.queue_init_done {
+                    self.dispatch_queue_or_playlist_add(target, cx);
+                } else {
+                    self.pending_queue_deeplinks.push(target);
+                }
             }
             None => {
                 self.push_toast(
@@ -594,6 +736,12 @@ impl ShellView {
         self.theme = Theme::from_mode(mode);
         let theme = self.theme;
         self.play_input.update(cx, |input, cx| {
+            input.set_theme(theme, cx);
+        });
+        self.save_playlist_input.update(cx, |input, cx| {
+            input.set_theme(theme, cx);
+        });
+        self.bookmark_label_input.update(cx, |input, cx| {
             input.set_theme(theme, cx);
         });
         let show = self.sponsor_show_segments;
@@ -623,6 +771,14 @@ impl ShellView {
         let placeholder = t(lang, "play.input.placeholder");
         self.play_input.update(cx, |input, cx| {
             input.set_placeholder(placeholder, cx);
+        });
+        let save_pl_placeholder = t(lang, "library.playlist.newPlaceholder");
+        self.save_playlist_input.update(cx, |input, cx| {
+            input.set_placeholder(save_pl_placeholder, cx);
+        });
+        let bm_placeholder = t(lang, "bookmark.labelPlaceholder");
+        self.bookmark_label_input.update(cx, |input, cx| {
+            input.set_placeholder(bm_placeholder, cx);
         });
         if let Err(e) = self.db.setting_set(SETTING_UI_LANGUAGE, lang.as_str()) {
             tracing::warn!(error = %e, "ui.language の保存に失敗");
@@ -940,6 +1096,9 @@ impl ShellView {
 
         if let Some(entry) = self.cards.get_mut(&instance_id) {
             let video_changed = entry.state.video_id != video_id;
+            if video_changed {
+                self.ab_store.drop_instance(instance_id);
+            }
             entry.state = state.clone();
             entry.seek_bar.update(cx, |sb, cx| {
                 sb.update_state(state.position, state.duration, theme, show_segments, cx);
@@ -995,6 +1154,14 @@ impl ShellView {
         }
         if need_desc_fetch {
             self.fetch_description_for_card(instance_id, video_id, cx);
+        }
+
+        // フォールバック表示のキュー項目を、再生で届いた実タイトルで補完する（仕様決定 BD）
+        if let Some(entry) = self.cards.get(&instance_id) {
+            let vid = entry.state.video_id.clone();
+            let title = entry.state.media_title.clone();
+            let q_fx = self.queue_store.on_player_media_title(&vid, &title);
+            self.apply_queue_effects(q_fx, cx);
         }
     }
 
@@ -1411,6 +1578,1174 @@ impl ShellView {
     }
 
     // =========================================================================
+    // Phase 4-3b キュー・ループ・A-B・ブックマーク・ライブ待機・deep link
+    // =========================================================================
+
+    /// 起動時の一時キュー＋プレイリストキュー復元（`initQueue` 相当）。
+    /// 完了後に保留していた `queue` / `playlist_add` deep link を順次処理する。
+    fn init_queue(&mut self, cx: &mut Context<Self>) {
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    let temp = workflow::queue::queue_load(&db).await;
+                    let pl_states = workflow::queue::queue_playlist_load(&db).await;
+                    let mut restored_pls = Vec::new();
+                    let pl_err = match pl_states {
+                        Ok(states) => {
+                            for state in states {
+                                if let Ok(entries) =
+                                    workflow::playlist::playlist_items(state.playlist_id, &db).await
+                                {
+                                    restored_pls.push((state, entries));
+                                }
+                            }
+                            None
+                        }
+                        Err(e) => Some(e.to_string()),
+                    };
+                    (temp, restored_pls, pl_err)
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                let mut fallback_ids = Vec::new();
+                match res {
+                    Ok((temp_res, restored_pls, pl_err)) => {
+                        match temp_res {
+                            Ok(snap) => {
+                                fallback_ids = view.queue_store.apply_restored_temp_queue(snap);
+                            }
+                            Err(e) => {
+                                let msg = e.to_string();
+                                view.push_toast(
+                                    t_fmt(view.lang, "queue.restoreFailed", &[("message", &msg)]),
+                                    ToastKind::Danger,
+                                    cx,
+                                );
+                            }
+                        }
+                        if let Some(msg) = pl_err {
+                            view.push_toast(
+                                t_fmt(view.lang, "queue.restoreFailed", &[("message", &msg)]),
+                                ToastKind::Danger,
+                                cx,
+                            );
+                        }
+                        for (state, entries) in restored_pls {
+                            let fx = view
+                                .queue_store
+                                .apply_restored_playlist_queue(&state, &entries);
+                            view.apply_queue_effects(fx, cx);
+                        }
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "queue.restoreFailed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                }
+
+                view.queue_init_done = true;
+                let pending = std::mem::take(&mut view.pending_queue_deeplinks);
+                for target in pending {
+                    view.dispatch_queue_or_playlist_add(target, cx);
+                }
+
+                // フォールバック表示で保存されていた一時キュー項目を台帳・履歴から再補完
+                if !fallback_ids.is_empty() {
+                    let db_lookup = view.db.clone();
+                    let rt_lookup = view.rt_handle.clone();
+                    cx.spawn(async move |this, cx| {
+                        let resolved = rt_lookup
+                            .spawn(async move {
+                                let mut out = Vec::new();
+                                for id in fallback_ids {
+                                    if let Ok(Some(v)) =
+                                        workflow::queue::video_meta_lookup(&id, &db_lookup).await
+                                    {
+                                        if !v.title.is_empty() {
+                                            out.push(v);
+                                        }
+                                    }
+                                }
+                                out
+                            })
+                            .await;
+                        if let Ok(list) = resolved {
+                            if !list.is_empty() {
+                                let _ = this.update(cx, |view, cx| {
+                                    for v in list {
+                                        let fx = view.queue_store.remember_meta_if_present(&v);
+                                        view.apply_queue_effects(fx, cx);
+                                    }
+                                    cx.notify();
+                                });
+                            }
+                        }
+                    })
+                    .detach();
+                }
+
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_queue_effects(&mut self, fx: QueueEffects, cx: &mut Context<Self>) {
+        for job in fx.persist_jobs {
+            self.enqueue_persist(job, cx);
+        }
+        for target in fx.arm_targets {
+            self.enqueue_arm(target, cx);
+        }
+    }
+
+    /// インスタンス別 `player_set_queue` 直列化チェーンへ武装要求を投入する。
+    fn enqueue_arm(&mut self, target: ArmTarget, cx: &mut Context<Self>) {
+        let instance_id = match target {
+            ArmTarget::Latest { instance_id, .. } | ArmTarget::Detached { instance_id } => {
+                instance_id
+            }
+        };
+        self.arm_pending
+            .entry(instance_id)
+            .or_default()
+            .push_back(target);
+        if !self.arm_in_flight.contains(&instance_id) {
+            self.pump_arm_queue(instance_id, cx);
+        }
+    }
+
+    fn pump_arm_queue(&mut self, instance_id: u32, cx: &mut Context<Self>) {
+        if self.arm_in_flight.contains(&instance_id) {
+            return;
+        }
+        let next = self
+            .arm_pending
+            .get_mut(&instance_id)
+            .and_then(VecDeque::pop_front);
+        let Some(target) = next else {
+            self.arm_pending.remove(&instance_id);
+            return;
+        };
+
+        self.arm_in_flight.insert(instance_id);
+        let playing_vid = self
+            .cards
+            .get(&instance_id)
+            .map(|c| c.state.video_id.clone());
+        let (is_cycle_loop, is_detached, override_vid) = match target {
+            ArmTarget::Latest {
+                is_cycle_loop,
+                override_video_id,
+                ..
+            } => (is_cycle_loop, false, override_video_id),
+            ArmTarget::Detached { .. } => (false, true, None),
+        };
+        let effective_vid = override_vid.as_deref().or(playing_vid.as_deref());
+        let plan = self.queue_store.latest_plan(instance_id, effective_vid);
+        let sent_seq = self.queue_store.armed_seq(instance_id);
+        let arm_items = plan.to_arm_items();
+        let loop_all = plan.loop_all;
+
+        let players = Arc::clone(&self.players);
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    workflow::player::player_set_queue(
+                        instance_id,
+                        arm_items,
+                        loop_all,
+                        Some(sent_seq),
+                        &players,
+                    )
+                    .await
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.arm_in_flight.remove(&instance_id);
+                match res {
+                    Ok(Ok(applied)) => {
+                        if view
+                            .queue_store
+                            .on_arm_applied(instance_id, sent_seq, applied)
+                        {
+                            view.arm_pending.entry(instance_id).or_default().push_back(
+                                ArmTarget::Latest {
+                                    instance_id,
+                                    is_cycle_loop: false,
+                                    override_video_id: None,
+                                },
+                            );
+                        }
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        if !is_detached {
+                            let fx = view.queue_store.on_arm_error(instance_id, is_cycle_loop);
+                            view.apply_queue_effects(fx, cx);
+                        }
+                    }
+                }
+                view.pump_arm_queue(instance_id, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 一時キュー・プレイリストキューの write-through 永続化を直列実行する。
+    fn enqueue_persist(&mut self, job: PersistJob, cx: &mut Context<Self>) {
+        self.persist_queue.push_back(job);
+        if !self.persist_in_flight {
+            self.pump_persist_queue(cx);
+        }
+    }
+
+    fn pump_persist_queue(&mut self, cx: &mut Context<Self>) {
+        loop {
+            let Some(job) = self.persist_queue.pop_front() else {
+                for tx in self.persist_drain_waiters.drain(..) {
+                    let _ = tx.send(());
+                }
+                return;
+            };
+            if let PersistJob::Playlist { gen, .. } = &job {
+                if !self.queue_store.should_persist_playlist(*gen) {
+                    continue;
+                }
+            }
+
+            self.persist_in_flight = true;
+            let db = self.db.clone();
+            let rt = self.rt_handle.clone();
+            cx.spawn(async move |this, cx| {
+                let res = rt
+                    .spawn(async move {
+                        match job {
+                            PersistJob::SaveTemp {
+                                items,
+                                current_index,
+                            } => workflow::queue::queue_save(items, current_index, &db).await,
+                            PersistJob::Playlist {
+                                playlist_id,
+                                op: PlaylistPersistOp::Save { current_index },
+                                ..
+                            } => {
+                                workflow::queue::queue_playlist_save(
+                                    playlist_id,
+                                    current_index,
+                                    &db,
+                                )
+                                .await
+                            }
+                            PersistJob::Playlist {
+                                playlist_id,
+                                op: PlaylistPersistOp::Clear,
+                                ..
+                            } => workflow::queue::queue_playlist_clear(playlist_id, &db).await,
+                        }
+                    })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.persist_in_flight = false;
+                    match res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            let msg = e.to_string();
+                            view.push_toast(
+                                t_fmt(view.lang, "queue.persistFailed", &[("message", &msg)]),
+                                ToastKind::Danger,
+                                cx,
+                            );
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            view.push_toast(
+                                t_fmt(view.lang, "queue.persistFailed", &[("message", &msg)]),
+                                ToastKind::Danger,
+                                cx,
+                            );
+                        }
+                    }
+                    view.pump_persist_queue(cx);
+                });
+            })
+            .detach();
+            return;
+        }
+    }
+
+    /// 将来の `data_import` 連携用: 進行中永続化を出し切り、旧プレイリストキュー保存を抑止する。
+    #[allow(dead_code)]
+    fn begin_import_queue_guard(&mut self) -> oneshot::Receiver<()> {
+        self.queue_store.begin_import_queue_guard();
+        let (tx, rx) = oneshot::channel();
+        if !self.persist_in_flight && self.persist_queue.is_empty() {
+            let _ = tx.send(());
+        } else {
+            self.persist_drain_waiters.push(tx);
+        }
+        rx
+    }
+
+    /// 将来の `data_import` 連携用: インポートガード解除（未コミット時は保留操作を再送出）。
+    #[allow(dead_code)]
+    fn end_import_queue_guard(&mut self, committed: bool, cx: &mut Context<Self>) {
+        let fx = self.queue_store.end_import_queue_guard(committed);
+        self.apply_queue_effects(fx, cx);
+        cx.notify();
+    }
+
+    /// 将来の `data_import` 連携用: プレイリストキューを破棄して DB から再復元する（一時キューは保持）。
+    #[allow(dead_code)]
+    fn refresh_queues(&mut self, cx: &mut Context<Self>) {
+        let fx = self.queue_store.prepare_refresh_queues();
+        self.apply_queue_effects(fx, cx);
+        let drain_rx = if !self.persist_in_flight && self.persist_queue.is_empty() {
+            None
+        } else {
+            let (tx, rx) = oneshot::channel();
+            self.persist_drain_waiters.push(tx);
+            Some(rx)
+        };
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            if let Some(rx) = drain_rx {
+                let _ = rx.await;
+            }
+            let res = rt
+                .spawn(async move {
+                    let states = workflow::queue::queue_playlist_load(&db).await?;
+                    let mut restored = Vec::new();
+                    for s in states {
+                        if let Ok(entries) =
+                            workflow::playlist::playlist_items(s.playlist_id, &db).await
+                        {
+                            restored.push((s, entries));
+                        }
+                    }
+                    Ok::<_, workflow::WorkflowError>(restored)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok(Ok(restored)) => {
+                        for (state, entries) in restored {
+                            let fx = view
+                                .queue_store
+                                .apply_restored_playlist_queue(&state, &entries);
+                            view.apply_queue_effects(fx, cx);
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "queue.restoreFailed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "queue.restoreFailed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// deep link `queue` / `playlist_add` を実行する（`init_queue` 完了後に呼ばれる）。
+    fn dispatch_queue_or_playlist_add(&mut self, target: OpenTarget, cx: &mut Context<Self>) {
+        match target {
+            OpenTarget::Queue { video_id } => {
+                self.dispatch_queue_add(video_id, cx);
+            }
+            OpenTarget::PlaylistAdd {
+                video_id,
+                playlist_id,
+            } => {
+                let db = self.db.clone();
+                let meta_resolver = Arc::clone(&self.meta_resolver);
+                let ytapi = Arc::clone(&self.ytapi);
+                let innertube = Arc::clone(&self.innertube);
+                let rt = self.rt_handle.clone();
+                let vid_add = video_id.clone();
+                let db_add = db.clone();
+                let mr_add = Arc::clone(&meta_resolver);
+                cx.spawn(async move |this, cx| {
+                    let res = rt
+                        .spawn(async move {
+                            let meta = workflow::queue::video_meta_lookup(&vid_add, &db_add)
+                                .await
+                                .ok()
+                                .flatten();
+                            let needs_resolve =
+                                meta.as_ref().map(|m| m.title.is_empty()).unwrap_or(true);
+                            let video = VideoRef {
+                                video_id: vid_add.clone(),
+                                title: meta
+                                    .as_ref()
+                                    .filter(|m| !m.title.is_empty())
+                                    .map(|m| m.title.clone())
+                                    .unwrap_or_else(|| vid_add.clone()),
+                                channel_id: meta.as_ref().and_then(|m| m.channel_id.clone()),
+                                channel_title: meta.as_ref().and_then(|m| m.channel_title.clone()),
+                                thumbnail_url: meta.as_ref().and_then(|m| m.thumbnail_url.clone()),
+                            };
+                            workflow::playlist::playlist_add(playlist_id, video, &db_add, &mr_add)
+                                .await?;
+                            let name = workflow::playlist::playlist_list(&db_add)
+                                .await
+                                .ok()
+                                .and_then(|list| {
+                                    list.into_iter()
+                                        .find(|p| p.id == playlist_id)
+                                        .map(|p| p.name)
+                                })
+                                .unwrap_or_else(|| format!("#{playlist_id}"));
+                            Ok::<_, workflow::WorkflowError>((name, needs_resolve))
+                        })
+                        .await;
+                    let mut should_resolve = false;
+                    let _ = this.update(cx, |view, cx| match res {
+                        Ok(Ok((name, needs_resolve))) => {
+                            should_resolve = needs_resolve;
+                            view.push_toast(
+                                t_fmt(view.lang, "library.playlist.added", &[("name", &name)]),
+                                ToastKind::Success,
+                                cx,
+                            );
+                        }
+                        Ok(Err(e)) => {
+                            let msg = e.to_string();
+                            view.push_toast(
+                                t_fmt(
+                                    view.lang,
+                                    "library.playlist.addFailed",
+                                    &[("message", &msg)],
+                                ),
+                                ToastKind::Danger,
+                                cx,
+                            );
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            view.push_toast(
+                                t_fmt(
+                                    view.lang,
+                                    "library.playlist.addFailed",
+                                    &[("message", &msg)],
+                                ),
+                                ToastKind::Danger,
+                                cx,
+                            );
+                        }
+                    });
+                    // 遅延メタ解決は playlist_items へ再挿入せず、文字列主キー video_id の
+                    // 既存 videos 行のみを補完する（import_epoch 越え誤挿入・削除済み復活を防止）。
+                    if should_resolve {
+                        let resolved = rt
+                            .spawn(async move {
+                                let v = workflow::queue::video_meta_resolve(
+                                    &video_id, &ytapi, &innertube,
+                                )
+                                .await
+                                .ok()
+                                .flatten()?;
+                                if v.title.is_empty() {
+                                    return None;
+                                }
+                                let _ = workflow::queue::video_enrich_existing(
+                                    v.clone(),
+                                    &db,
+                                    &meta_resolver,
+                                )
+                                .await;
+                                Some(v)
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                        if let Some(v) = resolved {
+                            let _ = this.update(cx, |view, cx| {
+                                let fx = view.queue_store.remember_meta_if_present(&v);
+                                view.apply_queue_effects(fx, cx);
+                                cx.notify();
+                            });
+                        }
+                    }
+                })
+                .detach();
+            }
+            _ => {}
+        }
+    }
+
+    /// 動画 ID をキュー追加 FIFO キューへ積み、到着順を保って
+    /// `video_meta_lookup` → `queue_add` → 未解決時 `video_meta_resolve` でメタ補完する。
+    fn dispatch_queue_add(&mut self, video_id: String, cx: &mut Context<Self>) {
+        self.queue_add_pending
+            .push_back((video_id, self.queue_clear_gen));
+        if !self.queue_add_in_flight {
+            self.pump_queue_add(cx);
+        }
+    }
+
+    fn pump_queue_add(&mut self, cx: &mut Context<Self>) {
+        if self.queue_add_in_flight {
+            return;
+        }
+        let next = loop {
+            let Some((vid, gen)) = self.queue_add_pending.pop_front() else {
+                return;
+            };
+            if gen == self.queue_clear_gen {
+                break (vid, gen);
+            }
+        };
+        let (video_id, captured_clear_gen) = next;
+        self.queue_add_in_flight = true;
+
+        let db = self.db.clone();
+        let ytapi = Arc::clone(&self.ytapi);
+        let innertube = Arc::clone(&self.innertube);
+        let rt = self.rt_handle.clone();
+        let vid_lookup = video_id.clone();
+        cx.spawn(async move |this, cx| {
+            let meta = rt
+                .spawn(async move {
+                    workflow::queue::video_meta_lookup(&vid_lookup, &db)
+                        .await
+                        .ok()
+                        .flatten()
+                })
+                .await
+                .ok()
+                .flatten();
+
+            let needs_resolve = meta.as_ref().map(|m| m.title.is_empty()).unwrap_or(true);
+            let video_ref = meta.unwrap_or_else(|| VideoRef {
+                video_id: video_id.clone(),
+                title: String::new(),
+                channel_id: None,
+                channel_title: None,
+                thumbnail_url: None,
+            });
+
+            let mut added = false;
+            let _ = this.update(cx, |view, cx| {
+                view.queue_add_in_flight = false;
+                if view.queue_clear_gen == captured_clear_gen {
+                    match view.queue_store.queue_add(&video_ref) {
+                        Ok(fx) => {
+                            added = true;
+                            view.apply_queue_effects(fx, cx);
+                            view.push_toast(
+                                t(view.lang, "queue.added").to_string(),
+                                ToastKind::Info,
+                                cx,
+                            );
+                        }
+                        Err(_) => {
+                            let max_s = MAX_QUEUE_ITEMS.to_string();
+                            let limit_msg =
+                                t_fmt(view.lang, "queue.limitExceeded", &[("max", &max_s)]);
+                            view.push_toast(
+                                t_fmt(
+                                    view.lang,
+                                    "deeplink.queueFailed",
+                                    &[("message", &limit_msg)],
+                                ),
+                                ToastKind::Danger,
+                                cx,
+                            );
+                        }
+                    }
+                }
+                view.pump_queue_add(cx);
+                cx.notify();
+            });
+
+            // 低速な外部メタ解決は FIFO キュー解放後に非同期継続し、
+            // 完了時点でいずれかのキューに現存する動画のみへ反映する。
+            if added && needs_resolve {
+                let resolved = rt
+                    .spawn(async move {
+                        workflow::queue::video_meta_resolve(&video_id, &ytapi, &innertube)
+                            .await
+                            .ok()
+                            .flatten()
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                if let Some(v) = resolved {
+                    let _ = this.update(cx, |view, cx| {
+                        let fx = view.queue_store.remember_meta_if_present(&v);
+                        view.apply_queue_effects(fx, cx);
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn trigger_queue_add_from_input(&mut self, cx: &mut Context<Self>) {
+        let query = self.play_input.read(cx).text().trim().to_string();
+        if query.is_empty() {
+            return;
+        }
+        let Some(video_id) = normalize_video_id(&query) else {
+            self.push_toast(
+                t(self.lang, "deeplink.unsupported").to_string(),
+                ToastKind::Warn,
+                cx,
+            );
+            return;
+        };
+        let target = OpenTarget::Queue { video_id };
+        if self.queue_init_done {
+            self.dispatch_queue_or_playlist_add(target, cx);
+        } else {
+            self.pending_queue_deeplinks.push(target);
+        }
+    }
+
+    fn cycle_player_loop(&mut self, instance_id: u32, cx: &mut Context<Self>) {
+        let fx = self.queue_store.cycle_loop(instance_id);
+        self.apply_queue_effects(fx, cx);
+        cx.notify();
+    }
+
+    fn cycle_player_ab(&mut self, instance_id: u32, video_id: String, cx: &mut Context<Self>) {
+        if self.ab_in_flight.contains(&instance_id) {
+            return;
+        }
+        let cur = self.ab_store.state_for(instance_id, &video_id);
+        let expected_gen = self.ab_store.generation(instance_id);
+        let step = ab_advance(cur);
+        self.ab_in_flight.insert(instance_id);
+
+        let players = Arc::clone(&self.players);
+        let rt = self.rt_handle.clone();
+        let next_state = step.next;
+        let action = step.action;
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { players.control(instance_id, &action).await })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.ab_in_flight.remove(&instance_id);
+                match res {
+                    Ok(Ok(())) => {
+                        // 実行中に動画切替・再起動・ループ解除が起きていない場合のみ更新する
+                        if view
+                            .cards
+                            .get(&instance_id)
+                            .is_some_and(|c| c.state.video_id == video_id)
+                        {
+                            view.ab_store.apply_success_if_gen(
+                                instance_id,
+                                &video_id,
+                                expected_gen,
+                                next_state,
+                            );
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "player.error", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "player.error", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn queue_play_start(&mut self, key: QueueKey, cx: &mut Context<Self>) {
+        if self.queue_starting.contains(&key) {
+            return;
+        }
+        let Some(q) = self.queue_store.queue_at(key) else {
+            return;
+        };
+        if q.instance_id.is_some() {
+            return;
+        }
+        let Some((launched_uid, vid)) = q.items.get(q.index).map(|e| (e.uid, e.video_id.clone()))
+        else {
+            return;
+        };
+        self.queue_starting.insert(key);
+        let players = Arc::clone(&self.players);
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    workflow::player::play_video(&vid, true, None, None, None, &players, &db).await
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.queue_starting.remove(&key);
+                match res {
+                    Ok(Ok(instance_id)) => {
+                        let fx = view.queue_store.start_queue_from_launched(
+                            key,
+                            launched_uid,
+                            instance_id,
+                        );
+                        view.apply_queue_effects(fx, cx);
+                        view.active_tab = NavTab::Play;
+                    }
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "queue.startFailed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "queue.startFailed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn submit_save_queue_as_playlist(&mut self, cx: &mut Context<Self>) {
+        if self.save_playlist_busy {
+            return;
+        }
+        let name = self.save_playlist_input.read(cx).text().trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let sel_key = self.queue_store.selected_queue_key();
+        let Some(items) = self.queue_store.save_items_for(sel_key) else {
+            return;
+        };
+        self.save_playlist_busy = true;
+        let db = self.db.clone();
+        let meta_resolver = Arc::clone(&self.meta_resolver);
+        let event_sink = Arc::clone(&self.event_sink);
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    workflow::queue::queue_save_as_playlist(
+                        &name,
+                        items,
+                        &db,
+                        &meta_resolver,
+                        event_sink.as_ref(),
+                    )
+                    .await
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.save_playlist_busy = false;
+                match res {
+                    Ok(Ok(pl)) => {
+                        view.save_playlist_open = false;
+                        view.save_playlist_input.update(cx, |inp, cx| {
+                            inp.set_text("", cx);
+                        });
+                        view.push_toast(
+                            t_fmt(view.lang, "queue.savedAsPlaylist", &[("name", &pl.name)]),
+                            ToastKind::Success,
+                            cx,
+                        );
+                    }
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(
+                                view.lang,
+                                "queue.saveAsPlaylistFailed",
+                                &[("message", &msg)],
+                            ),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(
+                                view.lang,
+                                "queue.saveAsPlaylistFailed",
+                                &[("message", &msg)],
+                            ),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn refresh_bookmarks(&mut self, cx: &mut Context<Self>) {
+        self.bookmarks_req = self.bookmarks_req.wrapping_add(1);
+        let req = self.bookmarks_req;
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { workflow::bookmark::bookmark_list(&db).await })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.bookmarks_req != req {
+                    return;
+                }
+                match res {
+                    Ok(Ok(mut list)) => {
+                        list.sort_by(bookmark_compare);
+                        view.bookmarks = list;
+                    }
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "bookmark.listFailed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "bookmark.listFailed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn add_bookmark(&mut self, video_id: String, position_sec: f64, cx: &mut Context<Self>) {
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    workflow::bookmark::bookmark_add(&video_id, position_sec, &db).await
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(Ok(Some(saved))) => {
+                    let pos = fmt_bookmark_sec_i64(saved.position_sec);
+                    view.push_toast(
+                        t_fmt(view.lang, "bookmark.saved", &[("position", &pos)]),
+                        ToastKind::Success,
+                        cx,
+                    );
+                    view.refresh_bookmarks(cx);
+                }
+                Ok(Ok(None)) => {
+                    let pos = fmt_bookmark_sec(position_sec);
+                    view.push_toast(
+                        t_fmt(view.lang, "bookmark.duplicate", &[("position", &pos)]),
+                        ToastKind::Info,
+                        cx,
+                    );
+                }
+                Ok(Err(e)) => {
+                    let msg = e.to_string();
+                    view.push_toast(
+                        t_fmt(view.lang, "bookmark.addFailed", &[("message", &msg)]),
+                        ToastKind::Danger,
+                        cx,
+                    );
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    view.push_toast(
+                        t_fmt(view.lang, "bookmark.addFailed", &[("message", &msg)]),
+                        ToastKind::Danger,
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn remove_bookmark(&mut self, id: i64, cx: &mut Context<Self>) {
+        if self.bookmark_editing_id == Some(id) {
+            self.bookmark_editing_id = None;
+            self.bookmark_edit_gen = self.bookmark_edit_gen.wrapping_add(1);
+        }
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { workflow::bookmark::bookmark_remove(id, &db).await })
+                .await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(Ok(())) => {
+                    view.push_toast(
+                        t(view.lang, "bookmark.removed").to_string(),
+                        ToastKind::Info,
+                        cx,
+                    );
+                    view.refresh_bookmarks(cx);
+                }
+                Ok(Err(e)) => {
+                    let msg = e.to_string();
+                    view.push_toast(
+                        t_fmt(view.lang, "bookmark.removeFailed", &[("message", &msg)]),
+                        ToastKind::Danger,
+                        cx,
+                    );
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    view.push_toast(
+                        t_fmt(view.lang, "bookmark.removeFailed", &[("message", &msg)]),
+                        ToastKind::Danger,
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn commit_bookmark_label_edit(&mut self, cx: &mut Context<Self>) {
+        if self.bookmark_label_saving {
+            return;
+        }
+        let Some(id) = self.bookmark_editing_id else {
+            return;
+        };
+        let pos_sec = self
+            .bookmarks
+            .iter()
+            .find(|b| b.id == id)
+            .map(|b| b.position_sec)
+            .unwrap_or(0);
+        let raw = self.bookmark_label_input.read(cx).text().to_string();
+        let label = normalize_bookmark_label(&raw, pos_sec);
+        let edit_gen = self.bookmark_edit_gen;
+        self.bookmark_label_saving = true;
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { workflow::bookmark::bookmark_set_label(id, &label, &db).await })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.bookmark_label_saving = false;
+                match res {
+                    Ok(Ok(_)) => {
+                        if view.bookmark_editing_id == Some(id)
+                            && view.bookmark_edit_gen == edit_gen
+                        {
+                            view.bookmark_editing_id = None;
+                        }
+                        view.push_toast(
+                            t(view.lang, "bookmark.labelSaved").to_string(),
+                            ToastKind::Success,
+                            cx,
+                        );
+                        view.refresh_bookmarks(cx);
+                    }
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "bookmark.labelFailed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "bookmark.labelFailed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn play_bookmark(&mut self, video_id: String, position_sec: i64, cx: &mut Context<Self>) {
+        let players = Arc::clone(&self.players);
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    workflow::player::play_video(
+                        &video_id,
+                        false,
+                        None,
+                        None,
+                        Some(position_sec.max(0) as f64),
+                        &players,
+                        &db,
+                    )
+                    .await
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(Ok(_)) => {
+                    view.active_tab = NavTab::Play;
+                    cx.notify();
+                }
+                Ok(Err(e)) => {
+                    let msg = e.to_string();
+                    view.push_toast(
+                        t_fmt(view.lang, "bookmark.playFailed", &[("message", &msg)]),
+                        ToastKind::Danger,
+                        cx,
+                    );
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    view.push_toast(
+                        t_fmt(view.lang, "bookmark.playFailed", &[("message", &msg)]),
+                        ToastKind::Danger,
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn refresh_live_waits(&mut self, cx: &mut Context<Self>) {
+        self.live_waits_req = self.live_waits_req.wrapping_add(1);
+        let req = self.live_waits_req;
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { workflow::livewait::live_wait_list(&db).await })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.live_waits_req != req {
+                    return;
+                }
+                match res {
+                    Ok(Ok(mut list)) => {
+                        list.sort_by(live_wait_compare);
+                        view.live_waits = list;
+                    }
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "livewait.listFailed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "livewait.listFailed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn remove_live_wait(&mut self, video_id: String, cx: &mut Context<Self>) {
+        let db = self.db.clone();
+        let event_sink = Arc::clone(&self.event_sink);
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    workflow::livewait::live_wait_remove(&video_id, &db, event_sink.as_ref()).await
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(Ok(())) => {
+                    view.push_toast(
+                        t(view.lang, "livewait.removed").to_string(),
+                        ToastKind::Info,
+                        cx,
+                    );
+                }
+                Ok(Err(e)) => {
+                    let msg = e.to_string();
+                    view.push_toast(
+                        t_fmt(view.lang, "livewait.removeFailed", &[("message", &msg)]),
+                        ToastKind::Danger,
+                        cx,
+                    );
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    view.push_toast(
+                        t_fmt(view.lang, "livewait.removeFailed", &[("message", &msg)]),
+                        ToastKind::Danger,
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    // =========================================================================
     // 描画ヘルパ
     // =========================================================================
 
@@ -1450,6 +2785,43 @@ impl ShellView {
                     .child(label),
             );
         }
+
+        // 共通ナビのキュー入口（一時キュー件数バッジ付きトグル）
+        let temp_count = self.queue_store.temp_queue().items.len();
+        let queue_open = self.queue_store.panel_open;
+        let queue_label = if temp_count > 0 {
+            format!("{} ({temp_count})", t(lang, "nav.queue"))
+        } else {
+            t(lang, "nav.queue").to_string()
+        };
+        nav_items = nav_items.child(
+            div()
+                .id("ytb-nav-queue")
+                .px_2p5()
+                .py_1()
+                .rounded_md()
+                .text_xs()
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .bg(if queue_open {
+                    theme.bg_highlight
+                } else {
+                    theme.bg_panel
+                })
+                .border_1()
+                .border_color(if queue_open {
+                    theme.accent
+                } else {
+                    theme.border
+                })
+                .text_color(if queue_open { theme.fg } else { theme.fg_muted })
+                .hover(move |s| s.bg(theme.bg_hover).text_color(theme.fg))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.queue_store.panel_open = !this.queue_store.panel_open;
+                    cx.notify();
+                }))
+                .child(queue_label),
+        );
 
         div()
             .w_full()
@@ -1515,16 +2887,27 @@ impl ShellView {
             ));
         }
 
-        action_row = action_row.child(button(
-            "play-btn-force-mode",
-            force_btn_label,
-            ButtonVariant::Ghost,
-            false,
-            theme,
-            cx.listener(move |this, _, _, cx| {
-                this.trigger_play_from_input(false, Some(force_pip_value), cx);
-            }),
-        ));
+        action_row = action_row
+            .child(button(
+                "play-btn-force-mode",
+                force_btn_label,
+                ButtonVariant::Ghost,
+                false,
+                theme,
+                cx.listener(move |this, _, _, cx| {
+                    this.trigger_play_from_input(false, Some(force_pip_value), cx);
+                }),
+            ))
+            .child(button(
+                "play-btn-queue-add",
+                t(lang, "queue.add"),
+                ButtonVariant::Default,
+                false,
+                theme,
+                cx.listener(|this, _, _, cx| {
+                    this.trigger_queue_add_from_input(cx);
+                }),
+            ));
 
         // ステータス行（DB + yt-dlp + 更新ボタン）
         let db_text = match (self.db_schema_version, &self.db_error) {
@@ -1865,28 +3248,95 @@ impl ShellView {
             ));
         }
 
-        // 後続フェーズ（4-3b / 4-3c / 4-7）の準備中ボタン
-        let coming_soon_row = div().flex().flex_wrap().items_center().gap_1().children(
-            [
-                ("queue", "player.comingSoon.queue"),
-                ("loop", "player.comingSoon.loop"),
-                ("ab", "player.comingSoon.ab"),
-                ("bookmark", "player.comingSoon.bookmark"),
-                ("related", "player.comingSoon.related"),
-                ("chat", "player.comingSoon.chat"),
-            ]
-            .into_iter()
-            .map(|(tag, key)| {
-                button(
-                    SharedString::from(format!("p-{instance_id}-soon-{tag}")),
-                    t(lang, key),
-                    ButtonVariant::Ghost,
-                    true,
-                    theme,
-                    |_, _, _| {},
-                )
-            }),
-        );
+        // Phase 4-3b 本接続ボタン（キュー・ループ・A-B・ブックマーク）＋後続フェーズ（4-3c / 4-7）準備中ボタン
+        let loop_mode = self.queue_store.loop_mode(instance_id);
+        let ab_state = self.ab_store.state_for(instance_id, &st.video_id);
+        let ab_busy = self.ab_in_flight.contains(&instance_id);
+        let carrying_queue = self.queue_store.queue_key_of_instance(instance_id);
+        let vid_for_ab = st.video_id.clone();
+        let vid_for_bm = st.video_id.clone();
+        let pos_for_bm = st.position;
+
+        let coming_soon_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .child(button(
+                SharedString::from(format!("p-{instance_id}-queue")),
+                t(lang, "queue.show"),
+                if carrying_queue.is_some() {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Default
+                },
+                false,
+                theme,
+                cx.listener(move |this, _, _, cx| {
+                    let target_key = this
+                        .queue_store
+                        .queue_key_of_instance(instance_id)
+                        .unwrap_or(None);
+                    this.queue_store.panel_selected = target_key;
+                    this.queue_store.panel_side_tab = None;
+                    this.queue_store.panel_open = true;
+                    cx.notify();
+                }),
+            ))
+            .child(button(
+                SharedString::from(format!("p-{instance_id}-loop")),
+                t(lang, loop_mode.label_key()),
+                if loop_mode != LoopMode::None {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Default
+                },
+                false,
+                theme,
+                cx.listener(move |this, _, _, cx| {
+                    this.cycle_player_loop(instance_id, cx);
+                }),
+            ))
+            .child(button(
+                SharedString::from(format!("p-{instance_id}-ab")),
+                t(lang, ab_state.label_key()),
+                if ab_state != AbState::Off {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Default
+                },
+                ab_busy,
+                theme,
+                cx.listener(move |this, _, _, cx| {
+                    this.cycle_player_ab(instance_id, vid_for_ab.clone(), cx);
+                }),
+            ))
+            .child(button(
+                SharedString::from(format!("p-{instance_id}-bookmark")),
+                t(lang, "bookmark.add"),
+                ButtonVariant::Default,
+                false,
+                theme,
+                cx.listener(move |this, _, _, cx| {
+                    this.add_bookmark(vid_for_bm.clone(), pos_for_bm, cx);
+                }),
+            ))
+            .child(button(
+                SharedString::from(format!("p-{instance_id}-soon-related")),
+                t(lang, "player.comingSoon.related"),
+                ButtonVariant::Ghost,
+                true,
+                theme,
+                |_, _, _| {},
+            ))
+            .child(button(
+                SharedString::from(format!("p-{instance_id}-soon-chat")),
+                t(lang, "player.comingSoon.chat"),
+                ButtonVariant::Ghost,
+                true,
+                theme,
+                |_, _, _| {},
+            ));
 
         let mut card = div()
             .id(("ytb-player-card", instance_id as usize))
@@ -2480,6 +3930,685 @@ impl ShellView {
                     .child(t(lang, "nav.comingSoon.body").to_string()),
             )
     }
+
+    // =========================================================================
+    // 統合 QueuePanel（一時キュー・プレイリストキュー・待機タブ・ブックマークタブ）
+    // =========================================================================
+
+    fn render_queue_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let lang = self.lang;
+        let metrics = self.density.metrics();
+        let sel_key = self.queue_store.selected_queue_key();
+        let side_tab = self.queue_store.panel_side_tab;
+
+        // 上部タブバー（一時キュー・プレイリストキュー群・待機・ブックマーク + 閉じる）
+        let mut tabs = div().flex().flex_wrap().items_center().gap_1();
+
+        let temp_active = side_tab.is_none() && sel_key.is_none();
+        tabs = tabs.child(
+            div()
+                .id("qp-tab-temp")
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .text_xs()
+                .cursor_pointer()
+                .bg(if temp_active {
+                    theme.bg_highlight
+                } else {
+                    theme.bg
+                })
+                .border_1()
+                .border_color(if temp_active {
+                    theme.accent
+                } else {
+                    theme.border
+                })
+                .text_color(if temp_active {
+                    theme.fg
+                } else {
+                    theme.fg_muted
+                })
+                .hover(move |s| s.bg(theme.bg_hover).text_color(theme.fg))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.queue_store.panel_selected = None;
+                    this.queue_store.panel_side_tab = None;
+                    cx.notify();
+                }))
+                .child(t(lang, "queue.tab.temp").to_string()),
+        );
+
+        for (&key, q) in self.queue_store.queues() {
+            let Some(pid) = key else { continue };
+            let active = side_tab.is_none() && sel_key == key;
+            let name = q.playlist_name.clone();
+            tabs = tabs.child(
+                div()
+                    .id(("qp-tab-pl", pid as usize))
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .text_xs()
+                    .cursor_pointer()
+                    .bg(if active { theme.bg_highlight } else { theme.bg })
+                    .border_1()
+                    .border_color(if active { theme.accent } else { theme.border })
+                    .text_color(if active { theme.fg } else { theme.fg_muted })
+                    .hover(move |s| s.bg(theme.bg_hover).text_color(theme.fg))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.queue_store.panel_selected = Some(pid);
+                        this.queue_store.panel_side_tab = None;
+                        cx.notify();
+                    }))
+                    .child(name),
+            );
+        }
+
+        let waits_active = side_tab == Some(QueuePanelSideTab::Waits);
+        let waits_label = if self.live_waits.is_empty() {
+            t(lang, "livewait.tab").to_string()
+        } else {
+            format!("{} ({})", t(lang, "livewait.tab"), self.live_waits.len())
+        };
+        tabs = tabs.child(
+            div()
+                .id("qp-tab-waits")
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .text_xs()
+                .cursor_pointer()
+                .bg(if waits_active {
+                    theme.bg_highlight
+                } else {
+                    theme.bg
+                })
+                .border_1()
+                .border_color(if waits_active {
+                    theme.accent
+                } else {
+                    theme.border
+                })
+                .text_color(if waits_active {
+                    theme.fg
+                } else {
+                    theme.fg_muted
+                })
+                .hover(move |s| s.bg(theme.bg_hover).text_color(theme.fg))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.queue_store.panel_side_tab = Some(QueuePanelSideTab::Waits);
+                    cx.notify();
+                }))
+                .child(waits_label),
+        );
+
+        let bm_active = side_tab == Some(QueuePanelSideTab::Bookmarks);
+        let bm_label = if self.bookmarks.is_empty() {
+            t(lang, "bookmark.tab").to_string()
+        } else {
+            format!("{} ({})", t(lang, "bookmark.tab"), self.bookmarks.len())
+        };
+        tabs = tabs.child(
+            div()
+                .id("qp-tab-bookmarks")
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .text_xs()
+                .cursor_pointer()
+                .bg(if bm_active {
+                    theme.bg_highlight
+                } else {
+                    theme.bg
+                })
+                .border_1()
+                .border_color(if bm_active {
+                    theme.accent
+                } else {
+                    theme.border
+                })
+                .text_color(if bm_active { theme.fg } else { theme.fg_muted })
+                .hover(move |s| s.bg(theme.bg_hover).text_color(theme.fg))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.queue_store.panel_side_tab = Some(QueuePanelSideTab::Bookmarks);
+                    cx.notify();
+                }))
+                .child(bm_label),
+        );
+
+        let top_bar = div()
+            .flex()
+            .items_start()
+            .justify_between()
+            .gap_1()
+            .pb_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(tabs)
+            .child(button(
+                "qp-close",
+                "×",
+                ButtonVariant::Ghost,
+                false,
+                theme,
+                cx.listener(|this, _, _, cx| {
+                    this.queue_store.panel_open = false;
+                    cx.notify();
+                }),
+            ));
+
+        let panel_body = match side_tab {
+            Some(QueuePanelSideTab::Waits) => self.render_queue_waits_body(cx).into_any_element(),
+            Some(QueuePanelSideTab::Bookmarks) => {
+                self.render_queue_bookmarks_body(cx).into_any_element()
+            }
+            None => self.render_queue_items_body(sel_key, cx).into_any_element(),
+        };
+
+        div()
+            .id("ytb-queue-panel")
+            .w(px(340.0))
+            .flex_shrink_0()
+            .h_full()
+            .bg(theme.bg_panel)
+            .border_l_1()
+            .border_color(theme.border)
+            .p(px(metrics.row_pad_y + 2.0))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(top_bar)
+            .child(panel_body)
+    }
+
+    fn render_queue_items_body(
+        &self,
+        sel_key: QueueKey,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let lang = self.lang;
+        let sel = self.queue_store.queue_at(sel_key);
+        let item_count = sel.map_or(0, |q| q.items.len());
+        let is_running = sel.is_some_and(|q| q.instance_id.is_some());
+        let starting = self.queue_starting.contains(&sel_key);
+        let can_shuffle = sel.is_some_and(|q| q.items.len().saturating_sub(q.index + 1) >= 2);
+
+        let mut controls = div().flex().flex_wrap().items_center().gap_1().child(
+            div()
+                .text_xs()
+                .text_color(theme.fg)
+                .child(format!("{} ({item_count})", t(lang, "queue.panel.title"))),
+        );
+
+        if is_running {
+            controls = controls.child(button(
+                "qp-stop",
+                t(lang, "library.playlist.queueStop"),
+                ButtonVariant::Default,
+                false,
+                theme,
+                cx.listener(move |this, _, _, cx| {
+                    let fx = this.queue_store.queue_stop(sel_key);
+                    this.apply_queue_effects(fx, cx);
+                    cx.notify();
+                }),
+            ));
+        } else {
+            controls = controls.child(button(
+                "qp-play",
+                t(lang, "queue.play"),
+                ButtonVariant::Primary,
+                item_count == 0 || starting,
+                theme,
+                cx.listener(move |this, _, _, cx| {
+                    this.queue_play_start(sel_key, cx);
+                }),
+            ));
+        }
+
+        controls = controls
+            .child(button(
+                "qp-shuffle",
+                t(lang, "queue.shuffle"),
+                ButtonVariant::Default,
+                !can_shuffle,
+                theme,
+                cx.listener(move |this, _, _, cx| {
+                    let fx = this.queue_store.queue_shuffle_rest(sel_key, next_rand_unit);
+                    this.apply_queue_effects(fx, cx);
+                    cx.notify();
+                }),
+            ))
+            .child(button(
+                "qp-save-pl-toggle",
+                t(lang, "queue.saveAsPlaylist"),
+                ButtonVariant::Default,
+                item_count == 0,
+                theme,
+                cx.listener(|this, _, window, cx| {
+                    this.save_playlist_open = !this.save_playlist_open;
+                    if this.save_playlist_open {
+                        let fh = this.save_playlist_input.read(cx).focus_handle(cx);
+                        window.focus(&fh);
+                    }
+                    cx.notify();
+                }),
+            ))
+            .child(button(
+                "qp-clear",
+                t(lang, "queue.clear"),
+                ButtonVariant::Danger,
+                item_count == 0,
+                theme,
+                cx.listener(move |this, _, _, cx| {
+                    // 進行中・待機中の video_meta_lookup 完了による全消去後追加を無効化する
+                    this.queue_clear_gen = this.queue_clear_gen.wrapping_add(1);
+                    this.queue_add_pending.clear();
+                    let fx = this.queue_store.discard_queue(sel_key);
+                    this.apply_queue_effects(fx, cx);
+                    cx.notify();
+                }),
+            ));
+
+        let mut container = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(controls);
+
+        if self.save_playlist_open && item_count > 0 {
+            let name_empty = self.save_playlist_input.read(cx).text().trim().is_empty();
+            container = container.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.save_playlist_input.clone()),
+                    )
+                    .child(button(
+                        "qp-save-pl-submit",
+                        t(lang, "library.playlist.create"),
+                        ButtonVariant::Primary,
+                        name_empty || self.save_playlist_busy,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.submit_save_queue_as_playlist(cx);
+                        }),
+                    )),
+            );
+        }
+
+        if let Some(q) = sel.filter(|q| !q.items.is_empty()) {
+            let mut list = div()
+                .id("qp-items-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap_1();
+            let total = q.items.len();
+            for (i, item) in q.items.iter().enumerate() {
+                let meta = self.queue_store.meta_of(&item.video_id);
+                let is_playing = q.instance_id.is_some() && q.playing_current && i == q.index;
+                let row = div()
+                    .id(("qp-item", item.uid as usize))
+                    .p_1p5()
+                    .rounded_sm()
+                    .bg(if is_playing {
+                        theme.bg_highlight
+                    } else {
+                        theme.bg
+                    })
+                    .border_1()
+                    .border_color(if is_playing {
+                        theme.accent
+                    } else {
+                        theme.border
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.fg_muted)
+                                            .child(format!("{}.", i + 1)),
+                                    )
+                                    .when(is_playing, |el| {
+                                        el.child(
+                                            div()
+                                                .px_1()
+                                                .rounded_sm()
+                                                .bg(theme.accent)
+                                                .text_xs()
+                                                .text_color(theme.fg_strong)
+                                                .child(t(lang, "queue.playingBadge").to_string()),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(theme.fg)
+                                            .child(meta.title),
+                                    ),
+                            )
+                            .when_some(meta.channel_title, |el, ch| {
+                                el.child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(theme.fg_muted)
+                                        .child(ch),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_0p5()
+                            .flex_shrink_0()
+                            .child(button(
+                                SharedString::from(format!("qp-up-{}", item.uid)),
+                                "↑",
+                                ButtonVariant::Ghost,
+                                i == 0,
+                                theme,
+                                cx.listener(move |this, _, _, cx| {
+                                    if i > 0 {
+                                        let fx = this.queue_store.queue_move(sel_key, i, i - 1);
+                                        this.apply_queue_effects(fx, cx);
+                                        cx.notify();
+                                    }
+                                }),
+                            ))
+                            .child(button(
+                                SharedString::from(format!("qp-down-{}", item.uid)),
+                                "↓",
+                                ButtonVariant::Ghost,
+                                i + 1 >= total,
+                                theme,
+                                cx.listener(move |this, _, _, cx| {
+                                    let fx = this.queue_store.queue_move(sel_key, i, i + 1);
+                                    this.apply_queue_effects(fx, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(button(
+                                SharedString::from(format!("qp-rm-{}", item.uid)),
+                                "×",
+                                ButtonVariant::Danger,
+                                false,
+                                theme,
+                                cx.listener(move |this, _, _, cx| {
+                                    let fx = this.queue_store.queue_remove_at(sel_key, i);
+                                    this.apply_queue_effects(fx, cx);
+                                    cx.notify();
+                                }),
+                            )),
+                    );
+                list = list.child(row);
+            }
+            container = container.child(list);
+        } else {
+            container = container.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.fg_muted)
+                    .child(t(lang, "queue.empty").to_string()),
+            );
+        }
+
+        container
+    }
+
+    fn render_queue_waits_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let lang = self.lang;
+        let mut container = div().flex_1().min_h_0().flex().flex_col().gap_2().child(
+            div().text_xs().text_color(theme.fg).child(format!(
+                "{} ({})",
+                t(lang, "livewait.tab"),
+                self.live_waits.len()
+            )),
+        );
+
+        if self.live_waits.is_empty() {
+            return container.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.fg_muted)
+                    .child(t(lang, "livewait.empty").to_string()),
+            );
+        }
+
+        let mut list = div()
+            .id("qp-waits-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_1();
+
+        for (idx, w) in self.live_waits.iter().enumerate() {
+            let vid = w.video_id.clone();
+            let start_text = wait_start_display(w.scheduled_start_ms, self.tz_offset_minutes, lang);
+            list = list.child(
+                div()
+                    .id(("qp-wait", idx))
+                    .p_1p5()
+                    .rounded_sm()
+                    .bg(theme.bg)
+                    .border_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(theme.fg)
+                                    .child(w.title.clone()),
+                            )
+                            .when_some(w.channel_title.clone(), |el, ch| {
+                                el.child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(theme.fg_muted)
+                                        .child(ch),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(theme.accent)
+                                    .child(start_text),
+                            ),
+                    )
+                    .child(button(
+                        SharedString::from(format!("qp-wait-rm-{idx}")),
+                        "×",
+                        ButtonVariant::Danger,
+                        false,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.remove_live_wait(vid.clone(), cx);
+                        }),
+                    )),
+            );
+        }
+        container = container.child(list);
+        container
+    }
+
+    fn render_queue_bookmarks_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let lang = self.lang;
+        let mut container = div().flex_1().min_h_0().flex().flex_col().gap_2().child(
+            div().text_xs().text_color(theme.fg).child(format!(
+                "{} ({})",
+                t(lang, "bookmark.tab"),
+                self.bookmarks.len()
+            )),
+        );
+
+        if self.bookmarks.is_empty() {
+            return container.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.fg_muted)
+                    .child(t(lang, "bookmark.empty").to_string()),
+            );
+        }
+
+        let mut list = div()
+            .id("qp-bookmarks-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_1();
+
+        for b in &self.bookmarks {
+            let id = b.id;
+            let vid = b.video_id.clone();
+            let pos_sec = b.position_sec;
+            let pos_label = fmt_bookmark_sec_i64(pos_sec);
+            let title = bookmark_title(b).to_string();
+            let label = b.label.clone();
+            let editing = self.bookmark_editing_id == Some(id);
+
+            let mut text_col = div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(div().truncate().text_xs().text_color(theme.fg).child(title));
+            if editing {
+                text_col = text_col.child(self.bookmark_label_input.clone());
+            } else {
+                text_col = text_col.child(
+                    div()
+                        .truncate()
+                        .text_xs()
+                        .text_color(theme.fg_muted)
+                        .child(label.clone()),
+                );
+            }
+
+            let mut actions = div().flex().items_center().gap_0p5().flex_shrink_0();
+            if editing {
+                actions = actions.child(button(
+                    SharedString::from(format!("qp-bm-save-{id}")),
+                    t(lang, "bookmark.labelSave"),
+                    ButtonVariant::Primary,
+                    self.bookmark_label_saving,
+                    theme,
+                    cx.listener(|this, _, _, cx| {
+                        this.commit_bookmark_label_edit(cx);
+                    }),
+                ));
+            } else {
+                let edit_label = label;
+                actions = actions.child(button(
+                    SharedString::from(format!("qp-bm-edit-{id}")),
+                    t(lang, "bookmark.edit"),
+                    ButtonVariant::Ghost,
+                    false,
+                    theme,
+                    cx.listener(move |this, _, window, cx| {
+                        this.bookmark_editing_id = Some(id);
+                        this.bookmark_edit_gen = this.bookmark_edit_gen.wrapping_add(1);
+                        let initial = edit_label.clone();
+                        this.bookmark_label_input.update(cx, |inp, cx| {
+                            inp.set_text(initial, cx);
+                        });
+                        let fh = this.bookmark_label_input.read(cx).focus_handle(cx);
+                        window.focus(&fh);
+                        cx.notify();
+                    }),
+                ));
+            }
+            actions = actions.child(button(
+                SharedString::from(format!("qp-bm-rm-{id}")),
+                "×",
+                ButtonVariant::Danger,
+                false,
+                theme,
+                cx.listener(move |this, _, _, cx| {
+                    this.remove_bookmark(id, cx);
+                }),
+            ));
+
+            list = list.child(
+                div()
+                    .id(("qp-bm", id as usize))
+                    .p_1p5()
+                    .rounded_sm()
+                    .bg(theme.bg)
+                    .border_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(button(
+                        SharedString::from(format!("qp-bm-play-{id}")),
+                        pos_label,
+                        ButtonVariant::Ghost,
+                        false,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.play_bookmark(vid.clone(), pos_sec, cx);
+                        }),
+                    ))
+                    .child(text_col)
+                    .child(actions),
+            );
+        }
+
+        container = container.child(list);
+        container
+    }
 }
 
 impl Render for ShellView {
@@ -2506,6 +4635,20 @@ impl Render for ShellView {
         let toast_dismiss_entity = cx.entity().clone();
         let toast_action_entity = cx.entity().clone();
 
+        let mut main_area = div().flex_1().min_h_0().flex().flex_row().child(
+            div()
+                .id("ytb-main-scroll")
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p(px(metrics.row_pad_y + 4.0))
+                .child(body),
+        );
+        if self.queue_store.panel_open {
+            main_area = main_area.child(self.render_queue_panel(cx));
+        }
+
         let mut root = div()
             .relative()
             .size_full()
@@ -2514,15 +4657,7 @@ impl Render for ShellView {
             .flex()
             .flex_col()
             .child(self.render_nav_bar(cx))
-            .child(
-                div()
-                    .id("ytb-main-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p(px(metrics.row_pad_y + 4.0))
-                    .child(body),
-            )
+            .child(main_area)
             .child(toast_stack(
                 self.toasts.items(),
                 theme,

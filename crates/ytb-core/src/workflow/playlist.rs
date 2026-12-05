@@ -1,26 +1,16 @@
 //! プレイリスト取り込みの共通ワークフロー（deep link / ライブラリ共用）。
 
 use crate::db::{Db, PlaylistImportItem};
-use crate::model::{is_playlist_source_id, Playlist, MAX_PLAYLIST_NAME_LEN};
+use crate::metaresolve::MetaResolver;
+use crate::model::{
+    is_playlist_source_id, Playlist, PlaylistEntry, VideoRef, MAX_PLAYLIST_NAME_LEN,
+};
 use crate::util;
 use crate::yt::{self, YtDlpResolver};
 use crate::ytapi::{YtApi, YtApiError};
 
-use super::{run_db, WorkflowError};
-
-/// プレイリスト名の検証（トリム・非空・長さ）。
-pub fn validate_playlist_name(name: &str) -> Result<String, WorkflowError> {
-    let name = name.trim();
-    if name.is_empty() {
-        return Err(WorkflowError::invalid_input("プレイリスト名が空です"));
-    }
-    if name.chars().count() > MAX_PLAYLIST_NAME_LEN {
-        return Err(WorkflowError::invalid_input(format!(
-            "プレイリスト名が長すぎます（{MAX_PLAYLIST_NAME_LEN} 文字上限）"
-        )));
-    }
-    Ok(name.to_string())
-}
+pub use super::validate_playlist_name;
+use super::{run_db, validate_video_ref, WorkflowError};
 
 /// `playlist_import` で使用するプレイリスト名を決める（FR-10、仕様決定 R・DZ）。
 pub fn resolve_imported_playlist_name(
@@ -181,6 +171,44 @@ pub async fn import_playlist(
         Ok(playlist)
     })
     .await
+}
+
+/// プレイリスト一覧を取得する。
+pub async fn playlist_list(db: &Db) -> Result<Vec<Playlist>, WorkflowError> {
+    run_db(db, |db| Ok(db.playlist_list()?)).await
+}
+
+/// プレイリストの全項目を取得する（プレイリストキュー復元用）。
+pub async fn playlist_items(
+    playlist_id: i64,
+    db: &Db,
+) -> Result<Vec<PlaylistEntry>, WorkflowError> {
+    if playlist_id <= 0 {
+        return Err(WorkflowError::invalid_input("playlist_id が不正です"));
+    }
+    run_db(db, move |db| Ok(db.playlist_items(playlist_id)?)).await
+}
+
+/// `playlist_add`（FR-7）。末尾への追加、重複は位置を維持して無視。
+/// 成功後に `meta_resolver.wake_now()` で未解決メタの取得を起動する。
+pub async fn playlist_add(
+    playlist_id: i64,
+    mut video: VideoRef,
+    db: &Db,
+    meta_resolver: &MetaResolver,
+) -> Result<(), WorkflowError> {
+    if playlist_id <= 0 {
+        return Err(WorkflowError::invalid_input("playlist_id が不正です"));
+    }
+    let id = validate_video_ref(&video)?;
+    video.video_id = id;
+    run_db(db, move |db| {
+        db.playlist_add(playlist_id, &video)?;
+        Ok(())
+    })
+    .await?;
+    meta_resolver.wake_now();
+    Ok(())
 }
 
 #[cfg(test)]
