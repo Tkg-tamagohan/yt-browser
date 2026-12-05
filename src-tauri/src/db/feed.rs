@@ -195,7 +195,7 @@ impl Db {
         limit: usize,
         keep: impl Fn(&FeedItem) -> bool,
     ) -> Result<Vec<FeedItem>, DbError> {
-        self.with_read_conn(|conn| {
+        self.with_read_tx(|conn| {
             let mut out = Vec::new();
             let kind = filter.kind.as_deref();
             let cursor = filter.cursor.as_ref();

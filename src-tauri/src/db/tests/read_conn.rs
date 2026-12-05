@@ -359,3 +359,115 @@ fn read_conn_none_falls_back_to_write_conn() {
     );
     assert!(db.schema_version().unwrap() > 0);
 }
+
+/// RC-08: `feed_list_filtered` が単一 WAL スナップショット（`with_read_tx`）上でフェーズ 1・2 を
+/// 実行し、フェーズ 1 の最中に別接続（`conn`）で `broadcast_state` が `live` → `ended` へ
+/// 遷移・コミットされても同一 `video_id` が重複返却されないことを検証する（PR #251 レビュー指摘 1）。
+#[test]
+fn feed_list_filtered_snapshot_isolation_prevents_duplicates_on_live_transition() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rc08.db");
+    let db = Db::connect(&path).unwrap();
+
+    subscribe_with(
+        &db,
+        "UCrc080000000000000001",
+        "RC08 CH",
+        None,
+        &[mk_video(
+            "rc08vid0001",
+            "UCrc080000000000000001",
+            Some("2026-10-01 00:00:00"),
+            "live",
+        )],
+    );
+    // 初期状態をライブ中（broadcast_state = 'live'）にする
+    {
+        let conn = db.lock().unwrap();
+        conn.execute(
+            "UPDATE videos SET broadcast_state = 'live' WHERE video_id = 'rc08vid0001'",
+            [],
+        )
+        .unwrap();
+    }
+
+    let transitioned = AtomicBool::new(false);
+    let db_writer = db.clone();
+    let items = db
+        .feed_list_filtered(&FeedFilter::default(), true, 50, |item| {
+            // フェーズ 1（Live）で動画が読まれた直後に、書き込み接続 conn 側で終了（ended）へ遷移コミットする
+            if item.video_id == "rc08vid0001" && !transitioned.swap(true, Ordering::AcqRel) {
+                let conn = db_writer.lock().unwrap();
+                conn.execute(
+                    "UPDATE videos SET broadcast_state = 'ended' WHERE video_id = 'rc08vid0001'",
+                    [],
+                )
+                .unwrap();
+            }
+            true
+        })
+        .unwrap();
+
+    assert!(
+        transitioned.load(Ordering::Acquire),
+        "フェーズ 1 内で broadcast_state 遷移が実行されたこと"
+    );
+    let count = items
+        .iter()
+        .filter(|it| it.video_id == "rc08vid0001")
+        .count();
+    assert_eq!(
+        count, 1,
+        "同一スナップショットのためフェーズ 2 で同一 video_id が重複返却されないこと"
+    );
+}
+
+/// RC-09: `history_stats` が単一 WAL スナップショット（`with_read_tx`）上で 3 クエリを実行し、
+/// 並行書き込み中も `total_sec` / `entry_count` と `by_day` 合計が常に一致することを検証する（PR #251 レビュー指摘 1）。
+#[test]
+fn history_stats_snapshot_consistency_under_concurrent_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rc09.db");
+    let db = Db::connect(&path).unwrap();
+
+    const READERS: usize = 2;
+    let start = Arc::new(Barrier::new(READERS + 1));
+    let done = Arc::new(AtomicBool::new(false));
+
+    let mut readers = Vec::new();
+    for _ in 0..READERS {
+        let db_r = db.clone();
+        let b = Arc::clone(&start);
+        let d = Arc::clone(&done);
+        readers.push(std::thread::spawn(move || {
+            b.wait();
+            let mut reads = 0usize;
+            while !d.load(Ordering::Acquire) || reads < 20 {
+                let stats = db_r.history_stats().unwrap();
+                let day_sec: i64 = stats.by_day.iter().map(|d| d.total_sec).sum();
+                let day_cnt: i64 = stats.by_day.iter().map(|d| d.entry_count).sum();
+                assert_eq!(
+                    stats.total_sec, day_sec,
+                    "total_sec と by_day 合計が一致すること"
+                );
+                assert_eq!(
+                    stats.entry_count, day_cnt,
+                    "entry_count と by_day 件数合計が一致すること"
+                );
+                reads += 1;
+            }
+        }));
+    }
+
+    start.wait();
+    for i in 0..50 {
+        let vid = format!("rc09vid{i:04}");
+        db.history_upsert(&vid).unwrap();
+        db.history_update_progress(&vid, "RC09 Video", (30 + i) as f64, Some(120), false)
+            .unwrap();
+    }
+    done.store(true, Ordering::Release);
+    for h in readers {
+        h.join().unwrap();
+    }
+}

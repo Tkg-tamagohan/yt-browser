@@ -54,7 +54,7 @@ impl Db {
 
     /// 保存済みの一時キュー。未保存（初回起動など）は空のスナップショット。
     pub fn queue_load(&self) -> Result<QueueSnapshot, DbError> {
-        self.with_read_conn(|conn| {
+        self.with_read_tx(|conn| {
             // 未保存（行無し）は 0。行以外のエラーは丸めずに返す
             let current_index: i64 = conn
                 .query_row(
@@ -153,7 +153,7 @@ impl Db {
     /// （FR-29、仕様決定 AX）。どちらにも無ければ `None` を返し、
     /// 呼び出し側が動画 ID 表示へ倒す。
     pub fn video_meta_lookup(&self, video_id: &str) -> Result<Option<VideoRef>, DbError> {
-        self.with_read_conn(|conn| {
+        self.with_read_tx(|conn| {
             // 行無しは None。行以外のエラーは丸めずに返す
             let from_videos = conn
                 .query_row(

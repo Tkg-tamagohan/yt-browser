@@ -785,7 +785,7 @@ impl Db {
             return Ok(Vec::new());
         }
         let pattern = like_pattern(trimmed);
-        self.with_read_conn(|conn| {
+        self.with_read_tx(|conn| {
             let mut items: Vec<LibrarySearchItem> = Vec::new();
             let mut index: std::collections::HashMap<String, usize> =
                 std::collections::HashMap::new();

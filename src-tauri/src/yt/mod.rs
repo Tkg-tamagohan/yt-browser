@@ -122,8 +122,11 @@ impl YtDlpResolver {
     /// 利用する yt-dlp を解決する。見つからなければ None。
     /// 戻り値は実行可能なパスまたは `yt-dlp`（PATH 解決名）。
     pub async fn resolve(&self, db: &Db) -> Option<String> {
-        // 1. 設定による明示パス
-        if let Ok(Some(path)) = db.setting_get(SETTING_YTDLP_PATH) {
+        // 1. 設定による明示パス（Tokio ワーカースレッドの同期 DB ブロックを避ける）
+        let db_owned = db.clone();
+        if let Ok(Ok(Some(path))) =
+            tokio::task::spawn_blocking(move || db_owned.setting_get(SETTING_YTDLP_PATH)).await
+        {
             if !path.is_empty() {
                 return Some(path);
             }

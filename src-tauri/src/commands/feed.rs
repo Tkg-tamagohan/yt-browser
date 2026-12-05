@@ -140,7 +140,10 @@ async fn resolve_video_channel_with_timeout(
     let mut input: Option<String> = None;
     let mut channel_id: Option<String> = None;
     if let Some(path) = resolver.resolve(db).await {
-        let po_token = yt::po_token_setting(db);
+        let po_token = super::run_db(db, |db| Ok(yt::po_token_setting(db)))
+            .await
+            .ok()
+            .flatten();
         match tokio::time::timeout(
             fallback_timeout,
             yt::video_channel_ref(&path, video_id, po_token.as_deref()),
@@ -217,7 +220,8 @@ async fn resolve_channel_ref(
             // 非 ASCII ハンドルは Url::parse 経由でパーセントエンコードしてから渡す
             let url = url::Url::parse(&format!("https://www.youtube.com/@{h}"))
                 .map_err(|_| UiError::invalid_input("ハンドルの形式が不正です"))?;
-            yt::channel_id(&path, url.as_str(), yt::po_token_setting(db).as_deref())
+            let po_token = super::run_db(db, |db| Ok(yt::po_token_setting(db))).await?;
+            yt::channel_id(&path, url.as_str(), po_token.as_deref())
                 .await
                 .map_err(UiError::from)
         }

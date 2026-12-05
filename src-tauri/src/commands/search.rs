@@ -85,13 +85,8 @@ pub(crate) async fn search_with(
     }
 
     let path = resolver.resolve(db).await.ok_or(yt::YtError::NotFound)?;
-    let raw = yt::search(
-        &path,
-        &q,
-        count * SEARCH_FETCH_FACTOR,
-        yt::po_token_setting(db).as_deref(),
-    )
-    .await?;
+    let po_token = super::run_db(db, |db| Ok(yt::po_token_setting(db))).await?;
+    let raw = yt::search(&path, &q, count * SEARCH_FETCH_FACTOR, po_token.as_deref()).await?;
     let raw_len = raw.len();
     let items =
         filter_and_enrich_fallback_results(raw, count as usize, &blocked, matcher, ytapi).await;

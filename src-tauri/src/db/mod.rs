@@ -146,6 +146,29 @@ impl Db {
         f(&conn)
     }
 
+    /// 複数 `SELECT` を単一の WAL 読み取りスナップショット（`BEGIN DEFERRED`）上で実行する。
+    /// `read_conn` が `None`（インメモリ接続または再オープン失敗時）は `read_conn` のロックを
+    /// 解放してから `conn` 上でトランザクションを開始し、`conn` → `read_conn` のロック順序不変条件を維持する。
+    pub(crate) fn with_read_tx<T, F>(&self, f: F) -> Result<T, DbError>
+    where
+        F: FnOnce(&rusqlite::Transaction<'_>) -> Result<T, DbError>,
+    {
+        {
+            let mut guard = self.read_conn.lock().map_err(|_| DbError::Poisoned)?;
+            if let Some(ref mut conn) = *guard {
+                let tx = conn.transaction()?;
+                let res = f(&tx)?;
+                tx.finish()?;
+                return Ok(res);
+            }
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let res = f(&tx)?;
+        tx.finish()?;
+        Ok(res)
+    }
+
     /// `VACUUM` や `import_dump` など、`read_conn` とのロック競合・WAL チェックポイント阻害を
     /// 避けるべき排他操作を実行する。
     ///

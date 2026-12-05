@@ -268,7 +268,7 @@ impl Db {
         const SEC_EXPR: &str =
             "CASE WHEN completed <> 0 THEN COALESCE(duration_sec, position_sec) \
                   ELSE position_sec END";
-        self.with_read_conn(|conn| {
+        self.with_read_tx(|conn| {
             let (total_sec, entry_count) = conn.query_row(
                 &format!("SELECT COALESCE(SUM({SEC_EXPR}), 0), COUNT(*) FROM watch_history"),
                 [],
