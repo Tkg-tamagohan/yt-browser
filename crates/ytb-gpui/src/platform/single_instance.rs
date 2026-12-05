@@ -13,6 +13,13 @@ pub const DEFAULT_MUTEX_NAME: &str =
 pub const DEFAULT_PIPE_NAME: &str =
     r"\\.\pipe\io.github.tkg-tamagohan.yt-browser.gpui.single-instance";
 
+/// 単一インスタンス Named Pipe の 1 接続あたり最大受信サイズ（64 KiB）。
+pub const MAX_ARGV_BYTES: usize = 64 * 1024;
+/// 単一インスタンス Named Pipe の 1 接続あたり読み取りタイムアウト。
+pub const PIPE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// 単一インスタンス Named Pipe の同時接続処理タスク上限。
+pub const MAX_CONCURRENT_PIPE_CLIENTS: usize = 8;
+
 /// 単一インスタンス獲得結果。
 pub enum SingleInstanceOutcome {
     /// 初回起動（Mutex 所有権あり）。ドロップまで所有権を維持する。
@@ -60,6 +67,36 @@ pub fn serialize_argv_payload(argv: &[String]) -> Result<String, String> {
 /// 受信メッセージ（1 行 JSON）を argv 配列へ復元する。
 pub fn deserialize_argv_payload(line: &str) -> Result<Vec<String>, String> {
     serde_json::from_str(line.trim()).map_err(|e| format!("argv JSON の解釈に失敗: {e}"))
+}
+
+/// 長さ上限（`max_bytes`）とタイムアウト付きで 1 行の argv ペイロードを読み取る。
+///
+/// 上限到達時に改行が含まれない場合は不正フレームとしてエラーを返す。
+pub async fn read_bounded_argv_line<R>(
+    reader: R,
+    max_bytes: usize,
+    timeout: std::time::Duration,
+) -> Result<Option<String>, String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+    let mut limited = BufReader::new(reader.take((max_bytes + 1) as u64));
+    let mut line = String::new();
+    let n = tokio::time::timeout(timeout, limited.read_line(&mut line))
+        .await
+        .map_err(|_| "単一インスタンス Pipe 読み取りがタイムアウトしました".to_string())?
+        .map_err(|e| format!("単一インスタンス Pipe からの読み取りに失敗: {e}"))?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if line.len() > max_bytes || (!line.ends_with('\n') && line.len() >= max_bytes) {
+        return Err(format!(
+            "単一インスタンス転送ペイロードが上限（{max_bytes} B）を超過しました"
+        ));
+    }
+    Ok(Some(line))
 }
 
 /// 単一インスタンス獲得を試みる。既存インスタンスがいる場合は `argv` を Named Pipe へ転送する。
@@ -148,8 +185,6 @@ pub async fn run_pipe_server(
     mut shutdown: ytb_core::util::ShutdownToken,
     on_argv: Arc<dyn Fn(Vec<String>) + Send + Sync>,
 ) {
-    use tokio::io::{AsyncBufReadExt, BufReader};
-
     let sddl = match current_user_sddl() {
         Ok(s) => s,
         Err(e) => {
@@ -166,6 +201,8 @@ pub async fn run_pipe_server(
         }
     };
 
+    let conn_limit = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PIPE_CLIENTS));
+
     loop {
         let accepted = tokio::select! {
             _ = shutdown.cancelled() => break,
@@ -177,28 +214,39 @@ pub async fn run_pipe_server(
         }
         let connected = server;
         let next_server = create_restricted_pipe_server(&pipe_name, &sddl, false);
-        let handler = Arc::clone(&on_argv);
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(connected);
-            let mut line = String::new();
-            match reader.read_line(&mut line).await {
-                Ok(n) if n > 0 => {
-                    bring_current_process_window_to_front();
-                    match deserialize_argv_payload(&line) {
-                        Ok(argv) => handler(argv),
+        match conn_limit.clone().try_acquire_owned() {
+            Ok(permit) => {
+                let handler = Arc::clone(&on_argv);
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    match read_bounded_argv_line(connected, MAX_ARGV_BYTES, PIPE_READ_TIMEOUT).await
+                    {
+                        Ok(Some(line)) => {
+                            bring_current_process_window_to_front();
+                            match deserialize_argv_payload(&line) {
+                                Ok(argv) => handler(argv),
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "単一インスタンス転送データの解釈に失敗")
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            bring_current_process_window_to_front();
+                        }
                         Err(e) => {
-                            tracing::warn!(error = %e, "単一インスタンス転送データの解釈に失敗")
+                            tracing::warn!(error = %e, "単一インスタンス Pipe 受信を拒否");
                         }
                     }
-                }
-                Ok(_) => {
-                    bring_current_process_window_to_front();
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "単一インスタンス Pipe からの読み取りに失敗");
-                }
+                });
             }
-        });
+            Err(_) => {
+                tracing::warn!(
+                    limit = MAX_CONCURRENT_PIPE_CLIENTS,
+                    "単一インスタンス Pipe の同時接続上限に達したため接続を破棄"
+                );
+                drop(connected);
+            }
+        }
         match next_server {
             Ok(s) => server = s,
             Err(e) => {
@@ -399,6 +447,27 @@ mod tests {
         assert!(wire.ends_with('\n'));
         let decoded = deserialize_argv_payload(&wire).unwrap();
         assert_eq!(decoded, args);
+    }
+
+    #[tokio::test]
+    async fn read_bounded_argv_line_rejects_oversized_and_stalled_clients() {
+        // 1. 改行なし上限超過フレームを拒否する
+        let oversized = vec![b'a'; 128];
+        let err =
+            read_bounded_argv_line(oversized.as_slice(), 64, std::time::Duration::from_secs(1))
+                .await
+                .unwrap_err();
+        assert!(err.contains("上限"), "unexpected error: {err}");
+
+        // 2. 無送信のまま滞留する接続をタイムアウトで切断する
+        let (client, _server_keepalive) = tokio::io::duplex(64);
+        let timeout_err = read_bounded_argv_line(client, 64, std::time::Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(
+            timeout_err.contains("タイムアウト"),
+            "unexpected error: {timeout_err}"
+        );
     }
 
     #[cfg(windows)]

@@ -317,30 +317,8 @@ impl TextInput {
         cx.notify();
     }
 
-    fn offset_from_utf16(&self, offset: usize) -> usize {
-        let mut utf8_offset = 0;
-        let mut utf16_count = 0;
-        for ch in self.content.chars() {
-            if utf16_count >= offset {
-                break;
-            }
-            utf16_count += ch.len_utf16();
-            utf8_offset += ch.len_utf8();
-        }
-        utf8_offset
-    }
-
     fn offset_to_utf16(&self, offset: usize) -> usize {
-        let mut utf16_offset = 0;
-        let mut utf8_count = 0;
-        for ch in self.content.chars() {
-            if utf8_count >= offset {
-                break;
-            }
-            utf8_count += ch.len_utf8();
-            utf16_offset += ch.len_utf16();
-        }
-        utf16_offset
+        offset_to_utf16_in(self.content.as_ref(), offset)
     }
 
     fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
@@ -348,7 +326,7 @@ impl TextInput {
     }
 
     fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
-        self.offset_from_utf16(range_utf16.start)..self.offset_from_utf16(range_utf16.end)
+        range_from_utf16_in(self.content.as_ref(), range_utf16)
     }
 
     fn previous_boundary(&self, offset: usize) -> usize {
@@ -458,11 +436,8 @@ impl EntityInputHandler for TextInput {
         } else {
             self.marked_range = None;
         }
-        self.selected_range = new_selected_range_utf16
-            .as_ref()
-            .map(|r| self.range_from_utf16(r))
-            .map(|new_range| new_range.start + range.start..new_range.end + range.start)
-            .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
+        self.selected_range =
+            compute_marked_selection_utf8(range.start, new_text, new_selected_range_utf16.as_ref());
         cx.notify();
     }
 
@@ -498,7 +473,7 @@ impl EntityInputHandler for TextInput {
         if last_layout.text != self.content {
             return None;
         }
-        let utf8_index = last_layout.index_for_x(pt.x - line_point.x)?;
+        let utf8_index = last_layout.index_for_x(line_point.x)?;
         Some(self.offset_to_utf16(utf8_index))
     }
 }
@@ -750,5 +725,96 @@ impl Render for TextInput {
 impl Focusable for TextInput {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+/// 任意文字列 `s` における UTF-16 オフセットを UTF-8 バイト境界へ変換する。
+fn offset_from_utf16_in(s: &str, offset: usize) -> usize {
+    let mut utf8_offset = 0;
+    let mut utf16_count = 0;
+    for ch in s.chars() {
+        if utf16_count >= offset {
+            break;
+        }
+        utf16_count += ch.len_utf16();
+        utf8_offset += ch.len_utf8();
+    }
+    utf8_offset
+}
+
+/// 任意文字列 `s` における UTF-8 バイトオフセットを UTF-16 オフセットへ変換する。
+fn offset_to_utf16_in(s: &str, offset: usize) -> usize {
+    let mut utf16_offset = 0;
+    let mut utf8_count = 0;
+    for ch in s.chars() {
+        if utf8_count >= offset {
+            break;
+        }
+        utf8_count += ch.len_utf8();
+        utf16_offset += ch.len_utf16();
+    }
+    utf16_offset
+}
+
+fn range_from_utf16_in(s: &str, range_utf16: &Range<usize>) -> Range<usize> {
+    let start = offset_from_utf16_in(s, range_utf16.start);
+    let end = offset_from_utf16_in(s, range_utf16.end);
+    if start <= end {
+        start..end
+    } else {
+        end..start
+    }
+}
+
+/// IME 未確定文字列 `new_text` 内の相対 UTF-16 選択範囲を、本文全体の UTF-8 範囲へ変換する。
+fn compute_marked_selection_utf8(
+    insert_start_utf8: usize,
+    new_text: &str,
+    new_selected_range_utf16: Option<&Range<usize>>,
+) -> Range<usize> {
+    new_selected_range_utf16
+        .map(|r| range_from_utf16_in(new_text, r))
+        .map(|rel| insert_start_utf8 + rel.start..insert_start_utf8 + rel.end)
+        .unwrap_or_else(|| insert_start_utf8 + new_text.len()..insert_start_utf8 + new_text.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf16_conversion_handles_ascii_multibyte_and_surrogate_pairs() {
+        let s = "aあ😀b";
+        // UTF-16: 'a'=1, 'あ'=1, '😀'=2, 'b'=1 -> total 5
+        // UTF-8:  'a'=1, 'あ'=3, '😀'=4, 'b'=1 -> total 9
+        assert_eq!(offset_from_utf16_in(s, 0), 0);
+        assert_eq!(offset_from_utf16_in(s, 1), 1);
+        assert_eq!(offset_from_utf16_in(s, 2), 4);
+        assert_eq!(offset_from_utf16_in(s, 4), 8);
+        assert_eq!(offset_from_utf16_in(s, 5), 9);
+        assert_eq!(offset_from_utf16_in(s, 99), 9);
+
+        assert_eq!(offset_to_utf16_in(s, 0), 0);
+        assert_eq!(offset_to_utf16_in(s, 1), 1);
+        assert_eq!(offset_to_utf16_in(s, 4), 2);
+        assert_eq!(offset_to_utf16_in(s, 8), 4);
+        assert_eq!(offset_to_utf16_in(s, 9), 5);
+    }
+
+    #[test]
+    fn marked_selection_uses_new_text_relative_utf16_offsets() {
+        // 先頭 ASCII "a" (1B) の後に MS-IME で "あい" (6B) を変換入力（選択 1..1）
+        let content_1 = "aあい";
+        let sel_1 = compute_marked_selection_utf8(1, "あい", Some(&(1..1)));
+        assert_eq!(sel_1, 4..4);
+        assert!(content_1.is_char_boundary(sel_1.start));
+        assert!(content_1.is_char_boundary(sel_1.end));
+
+        // 先頭日本語 "あ" (3B) の後に半角 "a" (1B) を入力（選択 1..1）
+        let content_2 = "あa";
+        let sel_2 = compute_marked_selection_utf8(3, "a", Some(&(1..1)));
+        assert_eq!(sel_2, 4..4);
+        assert!(sel_2.end <= content_2.len());
+        assert!(content_2.is_char_boundary(sel_2.start));
     }
 }

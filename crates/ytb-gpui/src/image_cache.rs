@@ -198,6 +198,21 @@ pub fn detect_image_format(bytes: &[u8]) -> Option<ImageFormat> {
 
 type InFlightMap = HashMap<String, broadcast::Sender<Result<Arc<RenderImage>, String>>>;
 
+/// `Leader` Future が途中キャンセル（drop / abort）されても `in_flight` から
+/// 確実にキーを除去するための RAII ガード。
+struct InFlightGuard {
+    map: Arc<Mutex<InFlightMap>>,
+    key: String,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.map.lock() {
+            map.remove(&self.key);
+        }
+    }
+}
+
 /// GPU テクスチャ解放連動付きの二重有界 LRU 画像キャッシュ。
 #[derive(Clone)]
 pub struct ImageCache {
@@ -274,7 +289,10 @@ impl ImageCache {
         }
 
         enum FlightRole {
-            Leader(broadcast::Sender<Result<Arc<RenderImage>, String>>),
+            Leader {
+                tx: broadcast::Sender<Result<Arc<RenderImage>, String>>,
+                guard: InFlightGuard,
+            },
             Follower(broadcast::Receiver<Result<Arc<RenderImage>, String>>),
         }
 
@@ -288,7 +306,13 @@ impl ImageCache {
             } else {
                 let (tx, _rx) = broadcast::channel(4);
                 map.insert(url.clone(), tx.clone());
-                FlightRole::Leader(tx)
+                FlightRole::Leader {
+                    tx,
+                    guard: InFlightGuard {
+                        map: Arc::clone(&self.in_flight),
+                        key: url.clone(),
+                    },
+                }
             }
         };
 
@@ -297,11 +321,9 @@ impl ImageCache {
                 .recv()
                 .await
                 .map_err(|e| format!("in-flight image receive error: {e}"))?,
-            FlightRole::Leader(tx) => {
+            FlightRole::Leader { tx, guard } => {
                 let result = self.fetch_decode_and_store(&url, decoder).await;
-                if let Ok(mut map) = self.in_flight.lock() {
-                    map.remove(&url);
-                }
+                drop(guard);
                 let _ = tx.send(result.clone());
                 result
             }
@@ -504,5 +526,81 @@ mod tests {
             Some(ImageFormat::Bmp)
         );
         assert_eq!(detect_image_format(b"not an image"), None);
+    }
+
+    #[tokio::test]
+    async fn leader_abort_releases_in_flight_and_unblocks_follower_and_retry() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (first_accepted_tx, first_accepted_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            // 1 回目の接続: ヘッダだけ読んで応答せず Leader キャンセルまで保持する
+            let (mut sock1, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock1.read(&mut buf).await;
+            let _ = first_accepted_tx.send(());
+
+            // 2 回目の接続: 即座に 404 を返して再取得がデッドロックせず完了することを確認
+            let (mut sock2, _) = listener.accept().await.unwrap();
+            let _ = sock2.read(&mut buf).await;
+            let _ = sock2
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                .await;
+            drop(sock1);
+        });
+
+        let http = ytb_core::util::http::HttpClients::new().unwrap().standard;
+        let cache = ImageCache::new(
+            http,
+            ImageCacheConfig {
+                fetch_timeout: Duration::from_secs(5),
+                ..ImageCacheConfig::default()
+            },
+        );
+        let url = format!("http://{addr}/thumb.bmp");
+        let decoder: ImageDecoder = Arc::new(|_| Err("unused".to_string()));
+
+        // Leader 起動
+        let leader_cache = cache.clone();
+        let leader_url = url.clone();
+        let leader_dec = Arc::clone(&decoder);
+        let leader =
+            tokio::spawn(async move { leader_cache.fetch_or_get(leader_url, leader_dec).await });
+
+        // サーバが Leader の接続を受理した時点で Follower を合流させる
+        first_accepted_rx.await.unwrap();
+        let follower_cache = cache.clone();
+        let follower_url = url.clone();
+        let follower_dec = Arc::clone(&decoder);
+        let follower = tokio::spawn(async move {
+            follower_cache
+                .fetch_or_get(follower_url, follower_dec)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Leader を途中キャンセル（abort）
+        leader.abort();
+        let _ = leader.await;
+
+        // Follower が永久待機せず解放されること
+        let follower_res = tokio::time::timeout(Duration::from_secs(2), follower)
+            .await
+            .expect("follower must not deadlock")
+            .unwrap();
+        assert!(follower_res.is_err());
+
+        // 同一 URL の再取得が新しい Leader として実行・完了すること
+        let retry_res =
+            tokio::time::timeout(Duration::from_secs(2), cache.fetch_or_get(url, decoder))
+                .await
+                .expect("retry must not deadlock");
+        assert!(retry_res.unwrap_err().contains("404"));
+
+        let _ = server.await;
     }
 }

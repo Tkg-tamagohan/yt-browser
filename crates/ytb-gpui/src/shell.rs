@@ -96,24 +96,39 @@ impl ShellView {
         let drained = init.pending_urls.drain();
         let last_deep_link = drained.into_iter().last().map(|item| item.url);
 
-        // イベントバス購読（イベント到着時のみ起床するためアイドル起床 M5 == 0.0）
+        // イベントバス購読（イベント到着時のみ起床するためアイドル起床 M5 == 0.0）。
+        // バースト時に `RecvError::Lagged` が発生しても購読ループを停止せず継続する。
         let mut rx = init.event_rx;
-        cx.spawn_in(window, async move |this, cx| {
-            while let Ok((event, payload)) = rx.recv().await {
-                if event == "app://open_url" {
-                    if let Some(url) = payload.get("url").and_then(|v| v.as_str()) {
-                        let url_owned = url.to_string();
-                        let _ = this.update(cx, |view, cx| {
-                            view.last_deep_link = Some(url_owned.clone());
-                            view.push_toast_internal(
-                                t_fmt(view.lang, "shell.status.deep_link", &[("url", &url_owned)]),
-                                ToastKind::Info,
-                                cx,
-                            );
-                            cx.notify();
-                        });
+        cx.spawn_in(window, async move |this, cx| loop {
+            match rx.recv().await {
+                Ok((event, payload)) => {
+                    if event == "app://open_url" {
+                        if let Some(url) = payload.get("url").and_then(|v| v.as_str()) {
+                            let url_owned = url.to_string();
+                            let _ = this.update(cx, |view, cx| {
+                                view.last_deep_link = Some(url_owned.clone());
+                                view.push_toast_internal(
+                                    t_fmt(
+                                        view.lang,
+                                        "shell.status.deep_link",
+                                        &[("url", &url_owned)],
+                                    ),
+                                    ToastKind::Info,
+                                    cx,
+                                );
+                                cx.notify();
+                            });
+                        }
                     }
                 }
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(
+                        skipped,
+                        "UI イベント購読が遅延したため一部イベントをスキップしました"
+                    );
+                    continue;
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
             }
         })
         .detach();

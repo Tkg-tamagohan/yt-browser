@@ -79,6 +79,35 @@ fn init_tracing(log_dir: Option<PathBuf>) -> Option<WorkerGuard> {
     guard
 }
 
+/// ホスト OS 統合機能（Native Messaging 登録・deep-link 登録・Native Messaging IPC）の有効化方針。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HostIntegrationPolicy {
+    register_native_host: bool,
+    register_deep_link: bool,
+    start_native_ipc: bool,
+}
+
+/// `isolated_perf` および `YB_DATA_DIR`（`custom_data_dir`）時は本番レジストリ上書きや
+/// 固定 Named Pipe 競合を防ぐため既定でホスト OS 統合を抑止する。
+fn resolve_host_integration_policy(
+    paths: &platform::paths::AppPaths,
+    no_nm_env: bool,
+    no_dl_env: bool,
+) -> HostIntegrationPolicy {
+    if paths.isolated_perf || paths.custom_data_dir {
+        return HostIntegrationPolicy {
+            register_native_host: false,
+            register_deep_link: false,
+            start_native_ipc: false,
+        };
+    }
+    HostIntegrationPolicy {
+        register_native_host: !no_nm_env,
+        register_deep_link: !no_dl_env,
+        start_native_ipc: true,
+    }
+}
+
 /// `wheel.lua` を埋め込み内容と同期する（既存一致時は書き込みスキップ）。
 fn sync_wheel_lua(path: &Path) -> Option<PathBuf> {
     if let Ok(existing) = std::fs::read(path) {
@@ -295,6 +324,12 @@ pub fn run() {
 
     let pending_urls = Arc::new(deep_link::PendingOpenUrls::new());
 
+    let host_policy = resolve_host_integration_policy(
+        &paths,
+        std::env::var_os("YB_DEV_NO_NM").is_some_and(|v| v == "1"),
+        std::env::var_os("YB_DEV_NO_DEEP_LINK").is_some_and(|v| v == "1"),
+    );
+
     if !paths.isolated_perf {
         // 単一インスタンス Named Pipe サーバ（現ユーザー SID 限定 ACL）
         if let Some(ref guard) = single_instance_guard {
@@ -310,30 +345,34 @@ pub fn run() {
             ));
         }
 
-        // Native Messaging ローカル IPC リスナ
-        let spawner_handle = rt_handle.clone();
-        let spawner: native_host::IpcSpawner = Arc::new(move |fut| {
-            spawner_handle.spawn(fut);
-        });
-        let ipc_pending = Arc::clone(&pending_urls);
-        let ipc_events = Arc::clone(&event_sink);
-        let on_url: native_host::IpcUrlHandler = Arc::new(move |url| {
-            deep_link::handle_open_url(&ipc_pending, ipc_events.as_ref(), &url);
-        });
-        native_host::start_ipc_listener(&paths.data_dir, spawner, on_url);
+        // Native Messaging ローカル IPC リスナ（YB_DATA_DIR 時は本番拡張 IPC と競合しないよう抑止）
+        if host_policy.start_native_ipc {
+            let spawner_handle = rt_handle.clone();
+            let spawner: native_host::IpcSpawner = Arc::new(move |fut| {
+                spawner_handle.spawn(fut);
+            });
+            let ipc_pending = Arc::clone(&pending_urls);
+            let ipc_events = Arc::clone(&event_sink);
+            let on_url: native_host::IpcUrlHandler = Arc::new(move |url| {
+                deep_link::handle_open_url(&ipc_pending, ipc_events.as_ref(), &url);
+            });
+            native_host::start_ipc_listener(&paths.data_dir, spawner, on_url);
+        } else {
+            tracing::info!(
+                "YB_DATA_DIR 分離モードのため Native Messaging IPC・レジストリ登録を抑止"
+            );
+        }
 
         // 起動時同期 I/O（Native Messaging 登録・deep-link 登録・履歴剪定・自動既読）を退避
-        let suppress_nm = std::env::var_os("YB_DEV_NO_NM").is_some_and(|v| v == "1");
-        let suppress_dl = std::env::var_os("YB_DEV_NO_DEEP_LINK").is_some_and(|v| v == "1");
         let nm_config_dir = paths.config_dir.clone();
         let bg_data_dir = paths.data_dir.clone();
         let bg_db = db.clone();
         let bg_poller = feed_poller;
         rt_handle.spawn_blocking(move || {
-            if !suppress_nm {
+            if host_policy.register_native_host {
                 native_host::register(nm_config_dir, &bg_data_dir);
             }
-            if !suppress_dl {
+            if host_policy.register_deep_link {
                 if let Ok(exe) = std::env::current_exe() {
                     if let Err(e) = platform::deep_link::register_url_scheme_idempotent(&exe) {
                         tracing::warn!(error = %e, "yt-browser:// URL スキームの登録に失敗");
@@ -399,11 +438,51 @@ pub fn run() {
     shutdown.cancel();
     rt.block_on(players.close_all());
     chat_poller.stop_all();
-    if !paths.isolated_perf {
+    if host_policy.start_native_ipc {
         native_host::cleanup_ipc_endpoint(&paths.data_dir);
     }
     db.wait_lock_release_briefly(Duration::from_millis(200));
     db.try_optimize_on_exit();
     rt.shutdown_timeout(Duration::from_secs(2));
     drop(single_instance_guard);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_paths(isolated_perf: bool, custom_data_dir: bool) -> platform::paths::AppPaths {
+        platform::paths::AppPaths {
+            data_dir: PathBuf::from(r"C:\tmp\ytb"),
+            log_dir: PathBuf::from(r"C:\tmp\ytb\logs"),
+            config_dir: Some(PathBuf::from(r"C:\Users\dev\AppData\Roaming")),
+            socket_dir: PathBuf::from(r"C:\tmp\ytb\run"),
+            isolated_perf,
+            custom_data_dir,
+        }
+    }
+
+    #[test]
+    fn host_integration_policy_suppresses_on_custom_data_dir_and_isolated_perf() {
+        let normal = resolve_host_integration_policy(&sample_paths(false, false), false, false);
+        assert!(normal.register_native_host);
+        assert!(normal.register_deep_link);
+        assert!(normal.start_native_ipc);
+
+        let env_suppressed =
+            resolve_host_integration_policy(&sample_paths(false, false), true, true);
+        assert!(!env_suppressed.register_native_host);
+        assert!(!env_suppressed.register_deep_link);
+        assert!(env_suppressed.start_native_ipc);
+
+        let custom = resolve_host_integration_policy(&sample_paths(false, true), false, false);
+        assert!(!custom.register_native_host);
+        assert!(!custom.register_deep_link);
+        assert!(!custom.start_native_ipc);
+
+        let perf = resolve_host_integration_policy(&sample_paths(true, false), false, false);
+        assert!(!perf.register_native_host);
+        assert!(!perf.register_deep_link);
+        assert!(!perf.start_native_ipc);
+    }
 }

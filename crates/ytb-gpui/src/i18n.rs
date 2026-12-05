@@ -30,7 +30,7 @@ impl Language {
 }
 
 /// 静的辞書からキーに対応する文言を取得する。未定義キーはキー文字列をそのまま返す。
-pub fn t(lang: Language, key: &str) -> &'static str {
+pub fn t(lang: Language, key: &str) -> &str {
     let table = match lang {
         Language::Ja => JA_MESSAGES,
         Language::En => EN_MESSAGES,
@@ -48,14 +48,13 @@ pub fn t(lang: Language, key: &str) -> &'static str {
             }
         }
     }
-    ""
+    key
 }
 
 /// `{name}` 形式のプレースホルダを置換した文言を返す。
 /// 未定義キーの場合はキー文字列自体をテンプレートとして扱う。
 pub fn t_fmt(lang: Language, key: &str, args: &[(&str, &str)]) -> String {
-    let raw = t(lang, key);
-    let template = if raw.is_empty() { key } else { raw };
+    let template = t(lang, key);
     format_placeholders(template, args)
 }
 
@@ -281,5 +280,11 @@ mod tests {
         assert_eq!(Language::from_setting(Some("ja")), Language::Ja);
         assert_eq!(Language::from_setting(Some("en")), Language::En);
         assert_eq!(Language::from_setting(Some("fr")), Language::Ja);
+    }
+
+    #[test]
+    fn undefined_key_returns_key_verbatim() {
+        assert_eq!(t(Language::Ja, "missing.key"), "missing.key");
+        assert_eq!(t(Language::En, "missing.key"), "missing.key");
     }
 }

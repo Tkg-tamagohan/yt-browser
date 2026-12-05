@@ -11,12 +11,26 @@ use std::path::{Path, PathBuf};
 use gpui::{App, ClipboardItem, PathPromptOptions};
 
 /// 外部 URL を既定ブラウザ等で開く（`tauri-plugin-opener` 代替）。
-pub fn open_url(url: &str) -> Result<(), String> {
+///
+/// 任意のローカルファイル実行・UNC パス・OS プロトコルハンドラ起動を防ぐため、
+/// `http` / `https`（ホスト非空）のみを許可する。
+pub fn validate_open_url(url: &str) -> Result<&str, String> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return Err("URL が空です".to_string());
     }
-    open::that_detached(trimmed).map_err(|e| format!("URL を開けません: {e}"))
+    if !ytb_core::native_host::validate_url(trimmed) {
+        return Err(format!(
+            "許可されていない URL スキームまたは形式です: {trimmed}"
+        ));
+    }
+    Ok(trimmed)
+}
+
+/// 外部 URL を既定ブラウザ等で開く（`tauri-plugin-opener` 代替）。
+pub fn open_url(url: &str) -> Result<(), String> {
+    let validated = validate_open_url(url)?;
+    open::that_detached(validated).map_err(|e| format!("URL を開けません: {e}"))
 }
 
 /// ファイルまたはフォルダをエクスプローラーで開く（`tauri-plugin-opener` 代替）。
@@ -125,4 +139,34 @@ pub fn enumerate_monitor_names() -> Option<Vec<Option<String>>> {
 #[cfg(not(windows))]
 pub fn enumerate_monitor_names() -> Option<Vec<Option<String>>> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_open_url_allows_only_http_and_https() {
+        assert_eq!(
+            validate_open_url(" https://www.youtube.com/watch?v=jNQXAC9IVRw ").unwrap(),
+            "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+        );
+        assert!(validate_open_url("http://example.com").is_ok());
+
+        for rejected in [
+            "",
+            "   ",
+            "file:///C:/Windows/System32/cmd.exe",
+            r"C:\Windows\notepad.exe",
+            r"\\attacker\share\payload.exe",
+            "javascript:alert(1)",
+            "yt-browser://open?url=https://youtu.be/abc",
+            "https://",
+        ] {
+            assert!(
+                validate_open_url(rejected).is_err(),
+                "must reject unsafe URL: {rejected}"
+            );
+        }
+    }
 }
