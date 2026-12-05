@@ -59,6 +59,29 @@ impl Db {
         Ok(())
     }
 
+    /// 既存の `videos` 台帳行のみ非空メタで補完する（新規挿入や `playlist_items` 変更は行わない）。
+    /// ロック外 `.await` を跨いで整数行 ID へ再書き込みせず、文字列主キー `video_id` の
+    /// 既存行だけを更新したい遅延メタ補完経路で使う。更新が行われた場合 `true` を返す。
+    pub fn video_enrich_existing(&self, v: &crate::model::VideoRef) -> Result<bool, DbError> {
+        let conn = self.lock()?;
+        let updated = conn.execute(
+            "UPDATE videos SET
+               channel_id = CASE WHEN ?2 <> '' THEN ?2 ELSE channel_id END,
+               channel_title = COALESCE(?3, channel_title),
+               title = CASE WHEN ?4 <> '' THEN ?4 ELSE title END,
+               thumbnail_url = COALESCE(?5, thumbnail_url)
+             WHERE video_id = ?1",
+            rusqlite::params![
+                v.video_id,
+                v.channel_id.as_deref().unwrap_or(""),
+                v.channel_title,
+                v.title,
+                v.thumbnail_url,
+            ],
+        )?;
+        Ok(updated > 0)
+    }
+
     /// お気に入り追加。`videos` 登録と同じトランザクションで行う。
     pub fn favorite_add(&self, v: &crate::model::VideoRef) -> Result<(), DbError> {
         let mut conn = self.lock()?;

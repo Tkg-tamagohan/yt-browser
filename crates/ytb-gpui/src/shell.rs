@@ -65,7 +65,7 @@ use crate::logic::playback_error::{
 };
 use crate::logic::queue::{
     next_rand_unit, ArmTarget, LoopMode, PersistJob, PlaylistPersistOp, QueueEffects, QueueKey,
-    QueuePanelSideTab, QueueStore,
+    QueuePanelSideTab, QueueStore, MAX_QUEUE_ITEMS,
 };
 use crate::logic::seek::SponsorSegment;
 use crate::platform;
@@ -216,6 +216,9 @@ pub struct ShellView {
 
     // Phase 4-3b キュー・ループ・A-B・ブックマーク・ライブ待機
     queue_store: QueueStore,
+    queue_add_pending: VecDeque<(String, u64)>,
+    queue_add_in_flight: bool,
+    queue_clear_gen: u64,
     arm_in_flight: HashSet<u32>,
     arm_pending: HashMap<u32, VecDeque<ArmTarget>>,
     persist_queue: VecDeque<PersistJob>,
@@ -230,10 +233,14 @@ pub struct ShellView {
     ab_in_flight: HashSet<u32>,
 
     bookmarks: Vec<VideoBookmark>,
+    bookmarks_req: u64,
     bookmark_editing_id: Option<i64>,
+    bookmark_edit_gen: u64,
+    bookmark_label_saving: bool,
     bookmark_label_input: Entity<TextInput>,
 
     live_waits: Vec<LiveWait>,
+    live_waits_req: u64,
     tz_offset_minutes: i32,
 
     // 通知トースト
@@ -292,6 +299,7 @@ impl ShellView {
                 }
                 TextInputEvent::Cancel => {
                     this.bookmark_editing_id = None;
+                    this.bookmark_edit_gen = this.bookmark_edit_gen.wrapping_add(1);
                     cx.notify();
                 }
             },
@@ -360,6 +368,9 @@ impl ShellView {
             queue_init_done: false,
             pending_queue_deeplinks: Vec::new(),
             queue_store: QueueStore::new(),
+            queue_add_pending: VecDeque::new(),
+            queue_add_in_flight: false,
+            queue_clear_gen: 0,
             arm_in_flight: HashSet::new(),
             arm_pending: HashMap::new(),
             persist_queue: VecDeque::new(),
@@ -372,9 +383,13 @@ impl ShellView {
             ab_store: AbStore::new(),
             ab_in_flight: HashSet::new(),
             bookmarks: Vec::new(),
+            bookmarks_req: 0,
             bookmark_editing_id: None,
+            bookmark_edit_gen: 0,
+            bookmark_label_saving: false,
             bookmark_label_input,
             live_waits: Vec::new(),
+            live_waits_req: 0,
             tz_offset_minutes,
             toasts: ToastQueue::new(5),
         };
@@ -1665,7 +1680,7 @@ impl ShellView {
                             if !list.is_empty() {
                                 let _ = this.update(cx, |view, cx| {
                                     for v in list {
-                                        let fx = view.queue_store.remember_meta(&v);
+                                        let fx = view.queue_store.remember_meta_if_present(&v);
                                         view.apply_queue_effects(fx, cx);
                                     }
                                     cx.notify();
@@ -1969,34 +1984,32 @@ impl ShellView {
                 let ytapi = Arc::clone(&self.ytapi);
                 let innertube = Arc::clone(&self.innertube);
                 let rt = self.rt_handle.clone();
+                let vid_add = video_id.clone();
+                let db_add = db.clone();
+                let mr_add = Arc::clone(&meta_resolver);
                 cx.spawn(async move |this, cx| {
                     let res = rt
                         .spawn(async move {
-                            let meta = workflow::queue::video_meta_lookup(&video_id, &db)
+                            let meta = workflow::queue::video_meta_lookup(&vid_add, &db_add)
                                 .await
                                 .ok()
                                 .flatten();
                             let needs_resolve =
                                 meta.as_ref().map(|m| m.title.is_empty()).unwrap_or(true);
                             let video = VideoRef {
-                                video_id: video_id.clone(),
+                                video_id: vid_add.clone(),
                                 title: meta
                                     .as_ref()
                                     .filter(|m| !m.title.is_empty())
                                     .map(|m| m.title.clone())
-                                    .unwrap_or_else(|| video_id.clone()),
+                                    .unwrap_or_else(|| vid_add.clone()),
                                 channel_id: meta.as_ref().and_then(|m| m.channel_id.clone()),
                                 channel_title: meta.as_ref().and_then(|m| m.channel_title.clone()),
                                 thumbnail_url: meta.as_ref().and_then(|m| m.thumbnail_url.clone()),
                             };
-                            workflow::playlist::playlist_add(
-                                playlist_id,
-                                video,
-                                &db,
-                                &meta_resolver,
-                            )
-                            .await?;
-                            let name = workflow::playlist::playlist_list(&db)
+                            workflow::playlist::playlist_add(playlist_id, video, &db_add, &mr_add)
+                                .await?;
+                            let name = workflow::playlist::playlist_list(&db_add)
                                 .await
                                 .ok()
                                 .and_then(|list| {
@@ -2005,34 +2018,13 @@ impl ShellView {
                                         .map(|p| p.name)
                                 })
                                 .unwrap_or_else(|| format!("#{playlist_id}"));
-                            if needs_resolve {
-                                let db_bg = db.clone();
-                                let mr_bg = Arc::clone(&meta_resolver);
-                                let yt_bg = Arc::clone(&ytapi);
-                                let it_bg = Arc::clone(&innertube);
-                                let vid_bg = video_id.clone();
-                                tokio::spawn(async move {
-                                    if let Ok(Some(v)) =
-                                        workflow::queue::video_meta_resolve(&vid_bg, &yt_bg, &it_bg)
-                                            .await
-                                    {
-                                        if !v.title.is_empty() {
-                                            let _ = workflow::playlist::playlist_add(
-                                                playlist_id,
-                                                v,
-                                                &db_bg,
-                                                &mr_bg,
-                                            )
-                                            .await;
-                                        }
-                                    }
-                                });
-                            }
-                            Ok::<_, workflow::WorkflowError>(name)
+                            Ok::<_, workflow::WorkflowError>((name, needs_resolve))
                         })
                         .await;
+                    let mut should_resolve = false;
                     let _ = this.update(cx, |view, cx| match res {
-                        Ok(Ok(name)) => {
+                        Ok(Ok((name, needs_resolve))) => {
+                            should_resolve = needs_resolve;
                             view.push_toast(
                                 t_fmt(view.lang, "library.playlist.added", &[("name", &name)]),
                                 ToastKind::Success,
@@ -2064,6 +2056,39 @@ impl ShellView {
                             );
                         }
                     });
+                    // 遅延メタ解決は playlist_items へ再挿入せず、文字列主キー video_id の
+                    // 既存 videos 行のみを補完する（import_epoch 越え誤挿入・削除済み復活を防止）。
+                    if should_resolve {
+                        let resolved = rt
+                            .spawn(async move {
+                                let v = workflow::queue::video_meta_resolve(
+                                    &video_id, &ytapi, &innertube,
+                                )
+                                .await
+                                .ok()
+                                .flatten()?;
+                                if v.title.is_empty() {
+                                    return None;
+                                }
+                                let _ = workflow::queue::video_enrich_existing(
+                                    v.clone(),
+                                    &db,
+                                    &meta_resolver,
+                                )
+                                .await;
+                                Some(v)
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                        if let Some(v) = resolved {
+                            let _ = this.update(cx, |view, cx| {
+                                let fx = view.queue_store.remember_meta_if_present(&v);
+                                view.apply_queue_effects(fx, cx);
+                                cx.notify();
+                            });
+                        }
+                    }
                 })
                 .detach();
             }
@@ -2071,8 +2096,31 @@ impl ShellView {
         }
     }
 
-    /// 動画 ID をキューへ追加し、`video_meta_lookup` → 未解決時 `video_meta_resolve` でメタ補完する。
+    /// 動画 ID をキュー追加 FIFO キューへ積み、到着順を保って
+    /// `video_meta_lookup` → `queue_add` → 未解決時 `video_meta_resolve` でメタ補完する。
     fn dispatch_queue_add(&mut self, video_id: String, cx: &mut Context<Self>) {
+        self.queue_add_pending
+            .push_back((video_id, self.queue_clear_gen));
+        if !self.queue_add_in_flight {
+            self.pump_queue_add(cx);
+        }
+    }
+
+    fn pump_queue_add(&mut self, cx: &mut Context<Self>) {
+        if self.queue_add_in_flight {
+            return;
+        }
+        let next = loop {
+            let Some((vid, gen)) = self.queue_add_pending.pop_front() else {
+                return;
+            };
+            if gen == self.queue_clear_gen {
+                break (vid, gen);
+            }
+        };
+        let (video_id, captured_clear_gen) = next;
+        self.queue_add_in_flight = true;
+
         let db = self.db.clone();
         let ytapi = Arc::clone(&self.ytapi);
         let innertube = Arc::clone(&self.innertube);
@@ -2099,14 +2147,43 @@ impl ShellView {
                 thumbnail_url: None,
             });
 
+            let mut added = false;
             let _ = this.update(cx, |view, cx| {
-                let fx = view.queue_store.queue_add(&video_ref);
-                view.apply_queue_effects(fx, cx);
-                view.push_toast(t(view.lang, "queue.added").to_string(), ToastKind::Info, cx);
+                view.queue_add_in_flight = false;
+                if view.queue_clear_gen == captured_clear_gen {
+                    match view.queue_store.queue_add(&video_ref) {
+                        Ok(fx) => {
+                            added = true;
+                            view.apply_queue_effects(fx, cx);
+                            view.push_toast(
+                                t(view.lang, "queue.added").to_string(),
+                                ToastKind::Info,
+                                cx,
+                            );
+                        }
+                        Err(_) => {
+                            let max_s = MAX_QUEUE_ITEMS.to_string();
+                            let limit_msg =
+                                t_fmt(view.lang, "queue.limitExceeded", &[("max", &max_s)]);
+                            view.push_toast(
+                                t_fmt(
+                                    view.lang,
+                                    "deeplink.queueFailed",
+                                    &[("message", &limit_msg)],
+                                ),
+                                ToastKind::Danger,
+                                cx,
+                            );
+                        }
+                    }
+                }
+                view.pump_queue_add(cx);
                 cx.notify();
             });
 
-            if needs_resolve {
+            // 低速な外部メタ解決は FIFO キュー解放後に非同期継続し、
+            // 完了時点でいずれかのキューに現存する動画のみへ反映する。
+            if added && needs_resolve {
                 let resolved = rt
                     .spawn(async move {
                         workflow::queue::video_meta_resolve(&video_id, &ytapi, &innertube)
@@ -2119,7 +2196,7 @@ impl ShellView {
                     .flatten();
                 if let Some(v) = resolved {
                     let _ = this.update(cx, |view, cx| {
-                        let fx = view.queue_store.remember_meta(&v);
+                        let fx = view.queue_store.remember_meta_if_present(&v);
                         view.apply_queue_effects(fx, cx);
                         cx.notify();
                     });
@@ -2351,6 +2428,8 @@ impl ShellView {
     }
 
     fn refresh_bookmarks(&mut self, cx: &mut Context<Self>) {
+        self.bookmarks_req = self.bookmarks_req.wrapping_add(1);
+        let req = self.bookmarks_req;
         let db = self.db.clone();
         let rt = self.rt_handle.clone();
         cx.spawn(async move |this, cx| {
@@ -2358,6 +2437,9 @@ impl ShellView {
                 .spawn(async move { workflow::bookmark::bookmark_list(&db).await })
                 .await;
             let _ = this.update(cx, |view, cx| {
+                if view.bookmarks_req != req {
+                    return;
+                }
                 match res {
                     Ok(Ok(mut list)) => {
                         list.sort_by(bookmark_compare);
@@ -2437,6 +2519,7 @@ impl ShellView {
     fn remove_bookmark(&mut self, id: i64, cx: &mut Context<Self>) {
         if self.bookmark_editing_id == Some(id) {
             self.bookmark_editing_id = None;
+            self.bookmark_edit_gen = self.bookmark_edit_gen.wrapping_add(1);
         }
         let db = self.db.clone();
         let rt = self.rt_handle.clone();
@@ -2475,6 +2558,9 @@ impl ShellView {
     }
 
     fn commit_bookmark_label_edit(&mut self, cx: &mut Context<Self>) {
+        if self.bookmark_label_saving {
+            return;
+        }
         let Some(id) = self.bookmark_editing_id else {
             return;
         };
@@ -2486,6 +2572,8 @@ impl ShellView {
             .unwrap_or(0);
         let raw = self.bookmark_label_input.read(cx).text().to_string();
         let label = normalize_bookmark_label(&raw, pos_sec);
+        let edit_gen = self.bookmark_edit_gen;
+        self.bookmark_label_saving = true;
         let db = self.db.clone();
         let rt = self.rt_handle.clone();
         cx.spawn(async move |this, cx| {
@@ -2493,9 +2581,12 @@ impl ShellView {
                 .spawn(async move { workflow::bookmark::bookmark_set_label(id, &label, &db).await })
                 .await;
             let _ = this.update(cx, |view, cx| {
+                view.bookmark_label_saving = false;
                 match res {
                     Ok(Ok(_)) => {
-                        if view.bookmark_editing_id == Some(id) {
+                        if view.bookmark_editing_id == Some(id)
+                            && view.bookmark_edit_gen == edit_gen
+                        {
                             view.bookmark_editing_id = None;
                         }
                         view.push_toast(
@@ -2526,6 +2617,7 @@ impl ShellView {
             });
         })
         .detach();
+        cx.notify();
     }
 
     fn play_bookmark(&mut self, video_id: String, position_sec: i64, cx: &mut Context<Self>) {
@@ -2574,6 +2666,8 @@ impl ShellView {
     }
 
     fn refresh_live_waits(&mut self, cx: &mut Context<Self>) {
+        self.live_waits_req = self.live_waits_req.wrapping_add(1);
+        let req = self.live_waits_req;
         let db = self.db.clone();
         let rt = self.rt_handle.clone();
         cx.spawn(async move |this, cx| {
@@ -2581,6 +2675,9 @@ impl ShellView {
                 .spawn(async move { workflow::livewait::live_wait_list(&db).await })
                 .await;
             let _ = this.update(cx, |view, cx| {
+                if view.live_waits_req != req {
+                    return;
+                }
                 match res {
                     Ok(Ok(mut list)) => {
                         list.sort_by(live_wait_compare);
@@ -4106,6 +4203,9 @@ impl ShellView {
                 item_count == 0,
                 theme,
                 cx.listener(move |this, _, _, cx| {
+                    // 進行中・待機中の video_meta_lookup 完了による全消去後追加を無効化する
+                    this.queue_clear_gen = this.queue_clear_gen.wrapping_add(1);
+                    this.queue_add_pending.clear();
                     let fx = this.queue_store.discard_queue(sel_key);
                     this.apply_queue_effects(fx, cx);
                     cx.notify();
@@ -4441,7 +4541,7 @@ impl ShellView {
                     SharedString::from(format!("qp-bm-save-{id}")),
                     t(lang, "bookmark.labelSave"),
                     ButtonVariant::Primary,
-                    false,
+                    self.bookmark_label_saving,
                     theme,
                     cx.listener(|this, _, _, cx| {
                         this.commit_bookmark_label_edit(cx);
@@ -4457,6 +4557,7 @@ impl ShellView {
                     theme,
                     cx.listener(move |this, _, window, cx| {
                         this.bookmark_editing_id = Some(id);
+                        this.bookmark_edit_gen = this.bookmark_edit_gen.wrapping_add(1);
                         let initial = edit_label.clone();
                         this.bookmark_label_input.update(cx, |inp, cx| {
                             inp.set_text(initial, cx);

@@ -144,6 +144,22 @@ pub async fn video_meta_resolve(
     fetch_video_meta(&id, ytapi, innertube).await
 }
 
+/// 遅延解決したメタを既存の `videos` 台帳行へ反映する（`playlist_items` には触れない）。
+/// ロック外 `.await` 越えの整数行 ID 再書き込みや削除済み項目の復活を防ぐため、
+/// 文字列主キー `video_id` の既存行のみを更新し、更新時だけ `meta_resolver.wake_now()` を呼ぶ。
+pub async fn video_enrich_existing(
+    mut video: VideoRef,
+    db: &Db,
+    meta_resolver: &MetaResolver,
+) -> Result<bool, WorkflowError> {
+    video.video_id = validate_video_ref(&video)?;
+    let updated = run_db(db, move |db| Ok(db.video_enrich_existing(&video)?)).await?;
+    if updated {
+        meta_resolver.wake_now();
+    }
+    Ok(updated)
+}
+
 /// 内部実装: YtApi → InnerTube フォールバックで動画メタを解決する。
 pub async fn fetch_video_meta(
     video_id: &str,
@@ -275,5 +291,48 @@ mod tests {
             queue_playlist_clear(-1, &db).await,
             Err(WorkflowError::InvalidInput(_))
         ));
+    }
+
+    /// WFQ-03: `video_enrich_existing` が削除済みプレイリスト項目を復活させず、
+    /// 未存在動画（インポート置換後等）も新規挿入しないことを検証する。
+    #[tokio::test]
+    async fn wfq_03_video_enrich_existing_updates_only_existing_video_without_resurrecting_playlist_item(
+    ) {
+        let db = Db::connect_in_memory().unwrap();
+        let pl = db.playlist_create("PL").unwrap();
+        let fallback = VideoRef {
+            video_id: "dQw4w9WgXcQ".into(),
+            title: "dQw4w9WgXcQ".into(),
+            channel_id: None,
+            channel_title: None,
+            thumbnail_url: None,
+        };
+        db.playlist_add(pl.id, &fallback).unwrap();
+        // 遅延メタ解決完了前にユーザーがプレイリストから削除した想定
+        db.playlist_remove(pl.id, "dQw4w9WgXcQ").unwrap();
+
+        let resolved = VideoRef {
+            video_id: "dQw4w9WgXcQ".into(),
+            title: "Resolved Title".into(),
+            channel_id: Some("UCtest000000000000000001".into()),
+            channel_title: Some("Resolved CH".into()),
+            thumbnail_url: None,
+        };
+        assert!(db.video_enrich_existing(&resolved).unwrap());
+        // videos 台帳のメタは補完されるが、削除済み playlist_items は復活しない
+        let meta = db.video_meta_lookup("dQw4w9WgXcQ").unwrap().unwrap();
+        assert_eq!(meta.title, "Resolved Title");
+        assert!(db.playlist_items(pl.id).unwrap().is_empty());
+
+        // 存在しない動画（import_dump で別 DB へ置換された後等）は何も挿入しない
+        let missing = VideoRef {
+            video_id: "jNQXAC9IVRw".into(),
+            title: "Should Not Insert".into(),
+            channel_id: None,
+            channel_title: None,
+            thumbnail_url: None,
+        };
+        assert!(!db.video_enrich_existing(&missing).unwrap());
+        assert!(db.video_meta_lookup("jNQXAC9IVRw").unwrap().is_none());
     }
 }

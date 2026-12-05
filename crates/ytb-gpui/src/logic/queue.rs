@@ -13,6 +13,11 @@ use ytb_core::model::{
     PlayerEnded, PlaylistEntry, PlaylistQueueState, QueueArmItem, QueueItem, QueueSnapshot,
     VideoRef,
 };
+pub use ytb_core::workflow::queue::MAX_QUEUE_ITEMS;
+
+/// キュー項目数が上限（`MAX_QUEUE_ITEMS`）に達して追加できないことを表すエラー。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueueLimitError;
 
 /// キューの識別子。`None` は一時キュー、`Some(playlist_id)` はそのプレイリストのキュー。
 pub type QueueKey = Option<i64>;
@@ -657,6 +662,19 @@ impl QueueStore {
         fx
     }
 
+    /// いずれかのキューに当該 `video_id` が現存する場合のみメタを記憶する。
+    /// `video_meta_resolve` 待機中に項目削除・全消去が起きた場合の孤立メタ再挿入を防ぐ。
+    pub fn remember_meta_if_present(&mut self, v: &VideoRef) -> QueueEffects {
+        let present = self
+            .queues
+            .values()
+            .any(|q| q.items.iter().any(|item| item.video_id == v.video_id));
+        if !present {
+            return QueueEffects::default();
+        }
+        self.remember_meta(v)
+    }
+
     /// `player://state` で届いた `media_title` により、フォールバック項目を実タイトルで補完する。
     pub fn on_player_media_title(&mut self, video_id: &str, media_title: &str) -> QueueEffects {
         let title = sanitize_media_title_inner(media_title);
@@ -1071,11 +1089,21 @@ impl QueueStore {
     }
 
     /// 「キューに追加」（FR-20・FR-45）。パネル選択中のキュー（消滅済みなら一時キュー）末尾へ積む。
-    pub fn queue_add(&mut self, v: &VideoRef) -> QueueEffects {
+    /// 対象キューが `MAX_QUEUE_ITEMS` に達している場合はメモリを変更せず `Err(QueueLimitError)` を返す。
+    pub fn queue_add(&mut self, v: &VideoRef) -> Result<QueueEffects, QueueLimitError> {
         let key = resolve_add_target(
             self.panel_selected,
             self.queues.contains_key(&self.panel_selected),
         );
+        let cur_len = self
+            .queues
+            .get(&key)
+            .unwrap_or_else(|| self.temp_queue())
+            .items
+            .len();
+        if cur_len >= MAX_QUEUE_ITEMS {
+            return Err(QueueLimitError);
+        }
         let mut fx = self.remember_meta(v);
         let entry = self.new_entry(&v.video_id);
         let running_instance = if let Some(q) = self.queues.get_mut(&key) {
@@ -1099,11 +1127,15 @@ impl QueueStore {
                 override_video_id: None,
             });
         }
-        fx
+        Ok(fx)
     }
 
     /// 「次に再生」（FR-20）。一時キュー実行中は現在項目の直後、未実行は先頭へ挿入する。
-    pub fn queue_play_next(&mut self, v: &VideoRef) -> QueueEffects {
+    /// 一時キューが `MAX_QUEUE_ITEMS` に達している場合はメモリを変更せず `Err(QueueLimitError)` を返す。
+    pub fn queue_play_next(&mut self, v: &VideoRef) -> Result<QueueEffects, QueueLimitError> {
+        if self.temp_queue().items.len() >= MAX_QUEUE_ITEMS {
+            return Err(QueueLimitError);
+        }
         let mut fx = self.remember_meta(v);
         let entry = self.new_entry(&v.video_id);
         let running_instance = {
@@ -1125,7 +1157,7 @@ impl QueueStore {
                 override_video_id: None,
             });
         }
-        fx
+        Ok(fx)
     }
 
     /// 項目の個別削除（FR-20）。
@@ -1629,7 +1661,7 @@ mod tests {
         assert!(!store.is_rearm_pending(10));
 
         // 実タイトル先勝ち & フォールバック項目のみ player://state で上書き＋永続化
-        store.queue_add(&vref("vidFall0001", ""));
+        store.queue_add(&vref("vidFall0001", "")).unwrap();
         assert_eq!(store.meta_of("vidFall0001").title, "vidFall0001");
         // URL 形式の仮タイトルは弾く
         let fx_url = store.on_player_media_title("vidFall0001", "https://youtube.com/watch?v=x");
@@ -1684,7 +1716,7 @@ mod tests {
         ));
 
         // 成功時の refresh_queues はプレイリストキューを破棄・デタッチし一時キューは保持する
-        store.queue_add(&vref("vidTemp0001", "Temp"));
+        store.queue_add(&vref("vidTemp0001", "Temp")).unwrap();
         store.begin_import_queue_guard();
         let fx_refresh = store.prepare_refresh_queues();
         assert!(store.queue_at(Some(7)).is_none());
@@ -1699,8 +1731,8 @@ mod tests {
     fn ql_07_launch_race_continued_video_id_and_cross_queue_meta_persist() {
         // 1. 起動待機中に先頭項目が削除された場合 playing_current=false で次項目を武装する
         let mut store = QueueStore::new();
-        store.queue_add(&vref("vidA0000001", "A"));
-        store.queue_add(&vref("vidB0000002", "B"));
+        store.queue_add(&vref("vidA0000001", "A")).unwrap();
+        store.queue_add(&vref("vidB0000002", "B")).unwrap();
         let uid_a = store.temp_queue().items[0].uid;
         store.queue_remove_at(None, 0);
         store.start_queue_from_launched(None, uid_a, 77);
@@ -1726,10 +1758,12 @@ mod tests {
         );
 
         // 3. 一時キューにフォールバック項目がある状態でプレイリストキューへ実タイトル付き同動画を追加しても SaveTemp が落ちない
-        store.queue_add(&vref("vidMeta0001", ""));
+        store.queue_add(&vref("vidMeta0001", "")).unwrap();
         store.start_queue(Some(9), "PL9".into(), es(&["vidOther001"]), 0, 99);
         store.panel_selected = Some(9);
-        let fx_pl_add = store.queue_add(&vref("vidMeta0001", "Resolved Title"));
+        let fx_pl_add = store
+            .queue_add(&vref("vidMeta0001", "Resolved Title"))
+            .unwrap();
         assert!(fx_pl_add
             .persist_jobs
             .iter()
@@ -1738,5 +1772,46 @@ mod tests {
             .persist_jobs
             .iter()
             .any(|j| matches!(j, PersistJob::Playlist { playlist_id: 9, .. })));
+    }
+
+    /// QL-08: `MAX_QUEUE_ITEMS`（1,000 件）境界で `queue_add` / `queue_play_next` が拒否されメモリ状態が変化しない。
+    #[test]
+    fn ql_08_max_queue_items_limit_prevents_memory_db_divergence() {
+        let mut store = QueueStore::new();
+        for i in 0..MAX_QUEUE_ITEMS {
+            let vid = format!("vid{i:08}");
+            assert!(store.queue_add(&vref(&vid, "T")).is_ok());
+        }
+        assert_eq!(store.temp_queue().items.len(), MAX_QUEUE_ITEMS);
+        assert_eq!(
+            store.queue_add(&vref("vidOverflow", "Over")),
+            Err(QueueLimitError)
+        );
+        assert_eq!(
+            store.queue_play_next(&vref("vidOverflow", "Over")),
+            Err(QueueLimitError)
+        );
+        assert_eq!(store.temp_queue().items.len(), MAX_QUEUE_ITEMS);
+        // 上限超過で拒否された動画のメタはメモリへ残らない
+        assert_eq!(store.meta_of("vidOverflow").title, "vidOverflow");
+    }
+
+    /// QL-09: `remember_meta_if_present` はキューから削除・全消去済みの動画へ孤立メタを再挿入しない。
+    #[test]
+    fn ql_09_remember_meta_if_present_skips_removed_and_updates_present() {
+        let mut store = QueueStore::new();
+        store.queue_add(&vref("vidKeep0001", "")).unwrap();
+        store.queue_add(&vref("vidDrop0002", "")).unwrap();
+        store.queue_remove_at(None, 1);
+
+        // 削除済み動画への遅延解決は孤立メタを入れず永続化ジョブも出さない
+        let fx_drop = store.remember_meta_if_present(&vref("vidDrop0002", "Late Title"));
+        assert!(fx_drop.persist_jobs.is_empty());
+        assert_eq!(store.meta_of("vidDrop0002").title, "vidDrop0002");
+
+        // 残存フォールバック動画への遅延解決はタイトルを更新し SaveTemp を発行する
+        let fx_keep = store.remember_meta_if_present(&vref("vidKeep0001", "Resolved Keep"));
+        assert_eq!(fx_keep.persist_jobs.len(), 1);
+        assert_eq!(store.meta_of("vidKeep0001").title, "Resolved Keep");
     }
 }
