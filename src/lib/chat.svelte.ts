@@ -1,5 +1,5 @@
 // チャットパネルの共有状態と `chat://` イベント購読（設計書 §6.2 のポーラー連携）。
-// パネルは開閉でアンマウントされるため、閉じている間も既表示履歴を保持できるよう、
+// パネルは開閉でアンマウントされるため、閉じている間も既表示履歴と受信を保持できるよう、
 // players.svelte.ts と同じくコンポーネント外のストアに状態を置く。
 // 受信イベントはパネル／ポップアップごとに tombstone Set と 100 ms バッチ compaction
 // （ChatBatcher）で集約し、高頻度受信時の配列全コピーと O(N) 削除走査を避ける（Issue #240）。
@@ -11,6 +11,7 @@ import { notify } from "$lib/notices.svelte";
 import {
   asErrorMessage,
   playerStates,
+  registerVideoSwitchHook,
   type ChatEvent,
   type ChatStatus,
 } from "$lib/players.svelte";
@@ -30,30 +31,45 @@ export const chatPopups = $state<{
   list: Map<string, { items: ChatItem[]; status: string | null }>;
 }>({ list: new Map() });
 
-/// パネルごとの tombstone・100 ms バッチ compaction 管理（インスタンス ID ごと）
-const panelBatchers = new Map<number, ChatBatcher>();
+interface PanelBatcherEntry {
+  videoId: string;
+  batcher: ChatBatcher;
+}
+
+/// パネルごとの tombstone・100 ms バッチ compaction 管理（インスタンス ID ごと・動画 ID 紐付け）
+const panelBatchers = new Map<number, PanelBatcherEntry>();
 
 /// ポップアップごとの tombstone・100 ms バッチ compaction 管理（動画 ID ごと）
 const popupBatchers = new Map<string, ChatBatcher>();
 
 function getOrCreatePanelBatcher(
   instanceId: number,
+  videoId: string,
   initialItems: ChatItem[],
 ): ChatBatcher {
-  let batcher = panelBatchers.get(instanceId);
-  if (!batcher) {
-    batcher = new ChatBatcher(
-      (items) => {
-        const cur = chatPanels.list.get(instanceId);
-        if (!cur || !cur.open) return;
-        const next = new Map(chatPanels.list);
-        next.set(instanceId, { ...cur, items });
-        chatPanels.list = next;
-      },
-      { initialItems },
-    );
-    panelBatchers.set(instanceId, batcher);
+  const existing = panelBatchers.get(instanceId);
+  if (existing) {
+    if (existing.videoId === videoId) {
+      return existing.batcher;
+    }
+    // 同一インスタンスで別動画へ切り替わっていたら旧動画のタイマーとバッファを破棄する
+    existing.batcher.dispose();
+    panelBatchers.delete(instanceId);
   }
+  const batcher = new ChatBatcher(
+    (items) => {
+      const entry = panelBatchers.get(instanceId);
+      if (!entry || entry.videoId !== videoId) return;
+      if (playerStates.list.get(instanceId)?.videoId !== videoId) return;
+      const cur = chatPanels.list.get(instanceId);
+      if (!cur || !cur.open) return;
+      const next = new Map(chatPanels.list);
+      next.set(instanceId, { ...cur, items });
+      chatPanels.list = next;
+    },
+    { initialItems },
+  );
+  panelBatchers.set(instanceId, { videoId, batcher });
   return batcher;
 }
 
@@ -78,6 +94,15 @@ function getOrCreatePopupBatcher(
   return batcher;
 }
 
+// 連続再生遷移（continuedVideoId）および player_switch による同一インスタンスの動画切替時に、
+// 旧動画の未フラッシュタイマーとバッファを確実に clearTimeout 破棄して旧ポーラーを解放する
+registerVideoSwitchHook((instanceId, prevVideoId, nextVideoId) => {
+  if (prevVideoId === nextVideoId) return;
+  if (panelBatchers.has(instanceId) || chatPanels.list.has(instanceId)) {
+    cleanupChatPanel(instanceId, prevVideoId);
+  }
+});
+
 /// 同一動画の chat_start/chat_stop を直列化するキュー。
 /// invoke は到着順を保証しないため、「閉じる→すぐ開く」で
 /// stop が start の後に処理されてポーラーが死ぬ競合を防ぐ。
@@ -96,17 +121,18 @@ export async function toggleChat(id: number, videoId: string): Promise<void> {
   const cur = chatPanels.list.get(id);
   const next = new Map(chatPanels.list);
   if (cur?.open) {
-    // パネル閉鎖時は未フラッシュタイマーを確実に clearTimeout して破棄する
-    panelBatchers.get(id)?.discardPending();
+    // パネル閉鎖時は未フラッシュタイマーを確実に clearTimeout する。
+    // 保留分はバッファに残し、再開時に一括反映する
+    panelBatchers.get(id)?.batcher.cancelTimer();
     next.set(id, { ...cur, open: false, status: null });
     chatPanels.list = next;
     releaseChatPanel(videoId, id);
     return;
   }
-  const items = cur?.items ?? [];
+  const batcher = getOrCreatePanelBatcher(id, videoId, cur?.items ?? []);
+  const items = batcher.flushNow();
   next.set(id, { open: true, items, status: null });
   chatPanels.list = next;
-  getOrCreatePanelBatcher(id, items);
   enqueueChatOp(videoId, async () => {
     try {
       // リプレイの同期先をこのインスタンスに固定するため起票を渡す
@@ -130,7 +156,7 @@ export async function openChatPopup(id: number, videoId: string): Promise<void> 
   }
   const cur = chatPanels.list.get(id);
   if (cur?.open) {
-    panelBatchers.get(id)?.discardPending();
+    panelBatchers.get(id)?.batcher.cancelTimer();
     const next = new Map(chatPanels.list);
     next.set(id, { ...cur, open: false, status: null });
     chatPanels.list = next;
@@ -139,7 +165,8 @@ export async function openChatPopup(id: number, videoId: string): Promise<void> 
 }
 
 /// `chat://message` の受信処理。videoId で対応パネル／ポップアップへ振り分け、
-/// 各 ChatBatcher に積んで 100 ms ウィンドウで一括 compaction する。
+/// 開いているパネル・ポップアップは 100 ms ウィンドウで一括 compaction し、
+/// 一時閉鎖中（ポップアップ表示中など）のパネルはタイマーを起動せずメモリ内へ蓄積する。
 function onChatMessages(events: ChatEvent[]): void {
   const byVideo = new Map<string, ChatEvent[]>();
   for (const e of events) {
@@ -147,7 +174,7 @@ function onChatMessages(events: ChatEvent[]): void {
     arr.push(e);
     byVideo.set(e.videoId, arr);
   }
-  // 同一動画を複数ウィンドウで再生している場合、開いている全パネルへ配送する
+  // 同一動画を複数ウィンドウで再生している場合、対応する全パネルへ配送する
   // （ポーラーは動画 ID ごとに 1 本。設計書 §6.2）
   const vidToInstances = new Map<string, number[]>();
   for (const p of playerStates.list.values()) {
@@ -158,8 +185,15 @@ function onChatMessages(events: ChatEvent[]): void {
   for (const [vid, evs] of byVideo) {
     for (const inst of vidToInstances.get(vid) ?? []) {
       const cur = chatPanels.list.get(inst);
-      if (!cur || !cur.open) continue;
-      getOrCreatePanelBatcher(inst, cur.items).push(evs);
+      if (!cur) continue;
+      const batcher = getOrCreatePanelBatcher(inst, vid, cur.items);
+      if (cur.open) {
+        batcher.push(evs);
+      } else {
+        // 閉鎖中も共有ポーラーが稼働していれば受信・削除を取りこぼさず蓄積し、
+        // タイマー起動や Svelte 再描画はパネル再開時まで遅延する
+        batcher.pushBuffered(evs);
+      }
     }
     const popup = chatPopups.list.get(vid);
     if (popup) {
@@ -180,7 +214,7 @@ function releaseChatPanel(videoId: string, instanceId: number): void {
 /// インスタンスのチャットパネルを閉じ、未フラッシュタイマーとバッファを破棄して
 /// 最後の利用者なら取得も止める（動画切替・プレイヤー終了時）。
 export function cleanupChatPanel(instanceId: number, videoId: string): void {
-  panelBatchers.get(instanceId)?.dispose();
+  panelBatchers.get(instanceId)?.batcher.dispose();
   panelBatchers.delete(instanceId);
   if (chatPanels.list.delete(instanceId)) {
     chatPanels.list = new Map(chatPanels.list);
@@ -207,7 +241,7 @@ function onChatReset(p: { videoId: string }): void {
   let changed = false;
   for (const [inst, cp] of next) {
     if (playerStates.list.get(inst)?.videoId === p.videoId) {
-      panelBatchers.get(inst)?.reset();
+      panelBatchers.get(inst)?.batcher.reset();
       next.set(inst, { ...cp, items: [] });
       changed = true;
     }
@@ -289,7 +323,7 @@ export function initChatEvents(): Promise<void> {
         );
         // ポップアップ側の「パネルに戻す」でバックエンドが発行する
         // パネル復帰要求。対象インスタンスが同じ動画を再生中のときだけ
-        // 埋め込みパネルを開き直す（FR-27、仕様決定 AT）
+        // 埋め込みパネルを開き直し、閉鎖中に蓄積した発言・削除を即時反映する（FR-27、仕様決定 AT）
         unlistens.push(
           await listen<{ instanceId: number; videoId: string }>(
             "chat://open_panel",
@@ -299,7 +333,12 @@ export function initChatEvents(): Promise<void> {
                 return;
               }
               const cur = chatPanels.list.get(instanceId);
-              const items = cur?.items ?? [];
+              const batcher = getOrCreatePanelBatcher(
+                instanceId,
+                videoId,
+                cur?.items ?? [],
+              );
+              const items = batcher.flushNow();
               const next = new Map(chatPanels.list);
               next.set(instanceId, {
                 open: true,
@@ -307,7 +346,6 @@ export function initChatEvents(): Promise<void> {
                 status: null,
               });
               chatPanels.list = next;
-              getOrCreatePanelBatcher(instanceId, items);
             },
           ),
         );

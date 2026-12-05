@@ -124,12 +124,14 @@ export function compactChatBuffer(
         buf.deletedIds.delete(ev.itemId);
       }
     }
-    // 既表示外の古い ID 宛て削除イベントが蓄積し続けないよう上限を超えたら整理する
-    if (buf.deletedIds.size > cap * 2) {
-      for (const id of buf.deletedIds) {
-        if (!buf.knownIds.has(id)) {
-          buf.deletedIds.delete(id);
-        }
+  }
+
+  // 既表示外の古い ID 宛て削除イベントが 500 件以下の配信や NG 除外下でも
+  // 蓄積し続けないよう、next.length に関わらず上限を超えたら整理する
+  if (buf.deletedIds.size > cap * 2) {
+    for (const id of buf.deletedIds) {
+      if (!buf.knownIds.has(id)) {
+        buf.deletedIds.delete(id);
       }
     }
   }
@@ -193,6 +195,26 @@ export class ChatBatcher {
       const items = compactChatBuffer(this.state, this.cap);
       this.onFlush(items);
     }, this.windowMs);
+  }
+
+  /// タイマーを起動せずに受信イベント・削除をメモリ内へ蓄積する（パネル一時閉鎖・
+  /// ポップアップ切替中の履歴欠落と削除未反映を防ぐ）。
+  /// 保留数が上限を超えた場合のみメモリ上で compaction し、onFlush は呼ばない。
+  pushBuffered(evs: ChatEvent[]): void {
+    const dirty = enqueueChatEvents(this.state, evs);
+    if (!dirty) return;
+    if (
+      this.state.pendingEvents.length >= this.cap ||
+      this.state.deletedIds.size > this.cap * 2
+    ) {
+      compactChatBuffer(this.state, this.cap);
+    }
+  }
+
+  /// 未フラッシュタイマーを停止し、保留分を即時 compaction して返す（パネル再開時用）。
+  flushNow(): ChatItem[] {
+    this.cancelTimer();
+    return compactChatBuffer(this.state, this.cap);
   }
 
   hasPendingTimer(): boolean {
