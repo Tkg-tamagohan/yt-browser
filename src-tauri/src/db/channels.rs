@@ -36,43 +36,45 @@ impl Db {
 
     /// 購読一覧（UI 用）。
     pub fn channel_list(&self) -> Result<Vec<Channel>, DbError> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            "SELECT channel_id, title, thumbnail_url, category_id,
-                    subscribed_at, last_polled_at
-             FROM channels ORDER BY title COLLATE NOCASE",
-        )?;
-        let mut rows = stmt.query([])?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            out.push(Channel {
-                channel_id: row.get(0)?,
-                title: row.get(1)?,
-                thumbnail_url: row.get(2)?,
-                category_id: row.get(3)?,
-                subscribed_at: row.get(4)?,
-                last_polled_at: row.get(5)?,
-            });
-        }
-        Ok(out)
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT channel_id, title, thumbnail_url, category_id,
+                        subscribed_at, last_polled_at
+                 FROM channels ORDER BY title COLLATE NOCASE",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(Channel {
+                    channel_id: row.get(0)?,
+                    title: row.get(1)?,
+                    thumbnail_url: row.get(2)?,
+                    category_id: row.get(3)?,
+                    subscribed_at: row.get(4)?,
+                    last_polled_at: row.get(5)?,
+                });
+            }
+            Ok(out)
+        })
     }
 
     /// ポーラー用: 全購読チャンネルの条件付き取得メタ。
     pub fn channel_poll_targets(&self) -> Result<Vec<PollTarget>, DbError> {
-        let conn = self.lock()?;
-        let mut stmt =
-            conn.prepare("SELECT channel_id, title, rss_etag, rss_last_modified FROM channels")?;
-        let mut rows = stmt.query([])?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            out.push(PollTarget {
-                channel_id: row.get(0)?,
-                title: row.get(1)?,
-                rss_etag: row.get(2)?,
-                rss_last_modified: row.get(3)?,
-            });
-        }
-        Ok(out)
+        self.with_read_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT channel_id, title, rss_etag, rss_last_modified FROM channels")?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(PollTarget {
+                    channel_id: row.get(0)?,
+                    title: row.get(1)?,
+                    rss_etag: row.get(2)?,
+                    rss_last_modified: row.get(3)?,
+                });
+            }
+            Ok(out)
+        })
     }
 
     /// 304 応答時: ポーリング時刻だけを更新する。
@@ -135,33 +137,35 @@ impl Db {
 
     /// ブロック中チャンネルの一覧（設定画面の解除 UI 用）。
     pub fn blocked_list(&self) -> Result<Vec<BlockedChannel>, DbError> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            "SELECT channel_id, title, created_at FROM blocked_channels
-             ORDER BY created_at DESC",
-        )?;
-        let mut rows = stmt.query([])?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            out.push(BlockedChannel {
-                channel_id: row.get(0)?,
-                title: row.get(1)?,
-                created_at: row.get(2)?,
-            });
-        }
-        Ok(out)
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT channel_id, title, created_at FROM blocked_channels
+                 ORDER BY created_at DESC",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(BlockedChannel {
+                    channel_id: row.get(0)?,
+                    title: row.get(1)?,
+                    created_at: row.get(2)?,
+                });
+            }
+            Ok(out)
+        })
     }
 
     /// ブロック中チャンネル ID の集合。検索・関連動画の結果絞り込みに使う。
     pub fn blocked_ids(&self) -> Result<std::collections::HashSet<String>, DbError> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare("SELECT channel_id FROM blocked_channels")?;
-        let mut rows = stmt.query([])?;
-        let mut out = std::collections::HashSet::new();
-        while let Some(row) = rows.next()? {
-            out.insert(row.get::<_, String>(0)?);
-        }
-        Ok(out)
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare("SELECT channel_id FROM blocked_channels")?;
+            let mut rows = stmt.query([])?;
+            let mut out = std::collections::HashSet::new();
+            while let Some(row) = rows.next()? {
+                out.insert(row.get::<_, String>(0)?);
+            }
+            Ok(out)
+        })
     }
 
     /// カテゴリ作成。一覧の末尾に置くため `sort_order` は既存の最大値 + 1
@@ -218,18 +222,19 @@ impl Db {
     }
 
     pub fn category_list(&self) -> Result<Vec<Category>, DbError> {
-        let conn = self.lock()?;
-        let mut stmt =
-            conn.prepare("SELECT id, name, sort_order FROM categories ORDER BY sort_order, id")?;
-        let mut rows = stmt.query([])?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            out.push(Category {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                sort_order: row.get(2)?,
-            });
-        }
-        Ok(out)
+        self.with_read_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT id, name, sort_order FROM categories ORDER BY sort_order, id")?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(Category {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    sort_order: row.get(2)?,
+                });
+            }
+            Ok(out)
+        })
     }
 }

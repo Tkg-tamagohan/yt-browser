@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use super::{parse_video_id, validate_playlist_name, validate_video_ref};
+use super::{parse_video_id, run_db, validate_playlist_name, validate_video_ref};
 use crate::db::Db;
 use crate::error::UiError;
 use crate::model::{Playlist, PlaylistQueueState, QueueItem, QueueSnapshot, VideoRef};
@@ -51,7 +51,7 @@ pub async fn queue_save(
 /// `queue_load`（FR-30、仕様決定 AY）。起動時の一時キュー復元用。
 #[tauri::command]
 pub async fn queue_load(db: State<'_, Db>) -> Result<QueueSnapshot, UiError> {
-    Ok(db.queue_load()?)
+    run_db(db.inner(), |db| Ok(db.queue_load()?)).await
 }
 
 /// `queue_save_as_playlist`（FR-47、仕様決定 BX）。選択中キューの項目を
@@ -90,8 +90,8 @@ pub async fn queue_save_as_playlist(
             let _ = db.playlist_delete(playlist.id);
             return Err(e.into());
         }
-        // INSERT OR IGNORE で重複は位置維持されるため実件数を取り直す
-        playlist.item_count = db.playlist_items(playlist.id)?.len() as i64;
+        // INSERT OR IGNORE で重複は位置維持されるため実件数を取り直す（書き込み接続上で Read-Your-Own-Writes）
+        playlist.item_count = db.playlist_item_count(playlist.id)?;
         Ok(playlist)
     })
     .await
@@ -115,7 +115,10 @@ pub async fn queue_playlist_save(
     if playlist_id <= 0 {
         return Err(UiError::invalid_input("playlist_id が不正です"));
     }
-    Ok(db.queue_playlist_save(playlist_id, current_index)?)
+    run_db(db.inner(), move |db| {
+        Ok(db.queue_playlist_save(playlist_id, current_index)?)
+    })
+    .await
 }
 
 /// `queue_playlist_clear`（FR-48）。保存済みのプレイリストキュー行を消す
@@ -125,14 +128,17 @@ pub async fn queue_playlist_clear(playlist_id: i64, db: State<'_, Db>) -> Result
     if playlist_id <= 0 {
         return Err(UiError::invalid_input("playlist_id が不正です"));
     }
-    Ok(db.queue_playlist_clear(playlist_id)?)
+    run_db(db.inner(), move |db| {
+        Ok(db.queue_playlist_clear(playlist_id)?)
+    })
+    .await
 }
 
 /// `queue_playlist_load`（FR-48）。起動時のプレイリストキュー復元用。
 /// 永続化されたプレイリストキュー（playlist_id・名前・保存位置）の一覧を返す
 #[tauri::command]
 pub async fn queue_playlist_load(db: State<'_, Db>) -> Result<Vec<PlaylistQueueState>, UiError> {
-    Ok(db.queue_playlist_load()?)
+    run_db(db.inner(), |db| Ok(db.queue_playlist_load()?)).await
 }
 
 /// `video_meta_lookup`（FR-29、仕様決定 AX）。拡張からのキュー追加で
@@ -144,7 +150,7 @@ pub async fn video_meta_lookup(
     db: State<'_, Db>,
 ) -> Result<Option<VideoRef>, UiError> {
     let id = parse_video_id(&video_id)?;
-    Ok(db.video_meta_lookup(&id)?)
+    run_db(db.inner(), move |db| Ok(db.video_meta_lookup(&id)?)).await
 }
 
 /// `video_meta_resolve`（FR-29・FR-98、仕様決定 BD・ED）。台帳・履歴の補完が外れた

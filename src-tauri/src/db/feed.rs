@@ -195,63 +195,64 @@ impl Db {
         limit: usize,
         keep: impl Fn(&FeedItem) -> bool,
     ) -> Result<Vec<FeedItem>, DbError> {
-        let conn = self.lock()?;
-        let mut out = Vec::new();
-        let kind = filter.kind.as_deref();
-        let cursor = filter.cursor.as_ref();
+        self.with_read_tx(|conn| {
+            let mut out = Vec::new();
+            let kind = filter.kind.as_deref();
+            let cursor = filter.cursor.as_ref();
 
-        // フェーズ 1（ライブ中走査）：全表示 / ライブ傘 / ライブ中 / Shorts 選択時、
-        // かつ先頭ページまたは前ページ末尾がライブ中だった場合のみ実行する。
-        let run_phase1 = matches!(kind, None | Some("live") | Some("live_now") | Some("short"))
-            && cursor.is_none_or(|c| c.is_live);
-        if run_phase1 {
-            let sql = feed_list_broadcast_sql(
-                BroadcastQueryState::Live,
-                filter.unread_only,
-                filter.channel_id.is_some(),
-            );
-            collect_feed_rows(
-                &conn,
-                &FeedQuery {
-                    sql,
-                    filter,
-                    cursor,
-                    show_shorts,
-                    limit,
-                },
-                &keep,
-                &mut out,
-            )?;
-        }
-
-        // フェーズ 2（非ライブ中走査）：まだ上限に達しておらず、かつ live_now 限定でない場合に実行する。
-        // 前ページ末尾がライブ中（c.is_live == true）だった場合は非ライブ側の先頭から走査する。
-        if out.len() < limit && kind != Some("live_now") {
-            let phase2_cursor = cursor.filter(|c| !c.is_live);
-            let sql = if kind == Some("upcoming") {
-                feed_list_broadcast_sql(
-                    BroadcastQueryState::Upcoming,
+            // フェーズ 1（ライブ中走査）：全表示 / ライブ傘 / ライブ中 / Shorts 選択時、
+            // かつ先頭ページまたは前ページ末尾がライブ中だった場合のみ実行する。
+            let run_phase1 = matches!(kind, None | Some("live") | Some("live_now") | Some("short"))
+                && cursor.is_none_or(|c| c.is_live);
+            if run_phase1 {
+                let sql = feed_list_broadcast_sql(
+                    BroadcastQueryState::Live,
                     filter.unread_only,
                     filter.channel_id.is_some(),
-                )
-            } else {
-                feed_list_filtered_sql(filter.unread_only, filter.channel_id.is_some())
-            };
-            collect_feed_rows(
-                &conn,
-                &FeedQuery {
-                    sql,
-                    filter,
-                    cursor: phase2_cursor,
-                    show_shorts,
-                    limit,
-                },
-                &keep,
-                &mut out,
-            )?;
-        }
+                );
+                collect_feed_rows(
+                    conn,
+                    &FeedQuery {
+                        sql,
+                        filter,
+                        cursor,
+                        show_shorts,
+                        limit,
+                    },
+                    &keep,
+                    &mut out,
+                )?;
+            }
 
-        Ok(out)
+            // フェーズ 2（非ライブ中走査）：まだ上限に達しておらず、かつ live_now 限定でない場合に実行する。
+            // 前ページ末尾がライブ中（c.is_live == true）だった場合は非ライブ側の先頭から走査する。
+            if out.len() < limit && kind != Some("live_now") {
+                let phase2_cursor = cursor.filter(|c| !c.is_live);
+                let sql = if kind == Some("upcoming") {
+                    feed_list_broadcast_sql(
+                        BroadcastQueryState::Upcoming,
+                        filter.unread_only,
+                        filter.channel_id.is_some(),
+                    )
+                } else {
+                    feed_list_filtered_sql(filter.unread_only, filter.channel_id.is_some())
+                };
+                collect_feed_rows(
+                    conn,
+                    &FeedQuery {
+                        sql,
+                        filter,
+                        cursor: phase2_cursor,
+                        show_shorts,
+                        limit,
+                    },
+                    &keep,
+                    &mut out,
+                )?;
+            }
+
+            Ok(out)
+        })
     }
 
     /// バックフィル投入（FR-21、仕様決定 AN）。RSS の `feed_ingest` とは別経路:
@@ -370,15 +371,16 @@ impl Db {
         &self,
         video_id: &str,
     ) -> Result<(Option<String>, Option<String>), DbError> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            "SELECT NULLIF(channel_id, ''), channel_title FROM videos WHERE video_id = ?1",
-        )?;
-        let mut rows = stmt.query([video_id])?;
-        match rows.next()? {
-            Some(row) => Ok((row.get(0)?, row.get(1)?)),
-            None => Ok((None, None)),
-        }
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT NULLIF(channel_id, ''), channel_title FROM videos WHERE video_id = ?1",
+            )?;
+            let mut rows = stmt.query([video_id])?;
+            match rows.next()? {
+                Some(row) => Ok((row.get(0)?, row.get(1)?)),
+                None => Ok((None, None)),
+            }
+        })
     }
 
     /// 個別既読（設計書 §3.1 の `mark_read`）。

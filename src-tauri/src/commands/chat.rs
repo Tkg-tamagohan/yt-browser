@@ -67,12 +67,16 @@ pub async fn chat_popup_open(
         let _ = w.set_focus();
         return Ok(());
     }
-    let ontop =
-        crate::mpv::pip_default_enabled(db.setting_get(crate::chat::SETTING_CHAT_POPUP_ONTOP)?);
-    // 復元対象の geometry。保存値が無い・形式外は既定（位置は OS 任せ）
-    let geom = crate::chat::popup::parse_popup_geometry(
-        db.setting_get(crate::chat::SETTING_CHAT_POPUP_GEOMETRY)?,
-    );
+    let (ontop, geom) = super::run_db(db.inner(), |db| {
+        let ontop =
+            crate::mpv::pip_default_enabled(db.setting_get(crate::chat::SETTING_CHAT_POPUP_ONTOP)?);
+        // 復元対象の geometry。保存値が無い・形式外は既定（位置は OS 任せ）
+        let geom = crate::chat::popup::parse_popup_geometry(
+            db.setting_get(crate::chat::SETTING_CHAT_POPUP_GEOMETRY)?,
+        );
+        Ok((ontop, geom))
+    })
+    .await?;
     // 画面外復元のガード（FR-67）。モニター矩形を論理ピクセルへ揃えて
     // 重なり判定する。列挙に失敗・0 面の場合は判定不能として位置も復元する
     let pos_visible = geom.is_some_and(|g| {

@@ -13,42 +13,46 @@ impl Db {
     /// インメモリ接続などファイルを持たない場合は `PRAGMA page_count ×
     /// page_size` の近似値を返す。
     pub fn db_size(&self) -> Result<DbSize, DbError> {
-        let conn = self.lock()?;
-        let path: Option<String> = conn.query_row(
-            "SELECT file FROM pragma_database_list WHERE name = 'main'",
-            [],
-            |row| row.get(0),
-        )?;
-        let path = path.filter(|p| !p.is_empty());
-        if let Some(path) = path {
-            // 本体 + 存在するサイドファイルを合算する。
-            // 読み取り失敗はサイズ 0 として扱い、全体を失敗にしない
-            // （表示用の目安値のため）
-            let mut total = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            for suffix in ["-wal", "-shm"] {
-                let side = format!("{path}{suffix}");
-                total += std::fs::metadata(&side).map(|m| m.len()).unwrap_or(0);
+        self.with_read_conn(|conn| {
+            let path: Option<String> = conn.query_row(
+                "SELECT file FROM pragma_database_list WHERE name = 'main'",
+                [],
+                |row| row.get(0),
+            )?;
+            let path = path.filter(|p| !p.is_empty());
+            if let Some(path) = path {
+                // 本体 + 存在するサイドファイルを合算する。
+                // 読み取り失敗はサイズ 0 として扱い、全体を失敗にしない
+                // （表示用の目安値のため）
+                let mut total = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                for suffix in ["-wal", "-shm"] {
+                    let side = format!("{path}{suffix}");
+                    total += std::fs::metadata(&side).map(|m| m.len()).unwrap_or(0);
+                }
+                return Ok(DbSize { bytes: total });
             }
-            return Ok(DbSize { bytes: total });
-        }
-        // ファイルを持たない接続（テストのインメモリ DB）の近似値
-        let bytes: i64 = conn.query_row(
-            "SELECT page_count * page_size FROM pragma_page_count, pragma_page_size",
-            [],
-            |row| row.get(0),
-        )?;
-        Ok(DbSize {
-            bytes: bytes.max(0) as u64,
+            // ファイルを持たない接続（テストのインメモリ DB）の近似値
+            let bytes: i64 = conn.query_row(
+                "SELECT page_count * page_size FROM pragma_page_count, pragma_page_size",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(DbSize {
+                bytes: bytes.max(0) as u64,
+            })
         })
     }
 
     /// `VACUUM` で DB ファイルを再構築する（FR-66）。
     /// WAL モードではチェックポイント済みの内容で本体ファイルが再構築され、
-    /// 空きページが実際に縮む。接続は 1 本だけなのでロック内でそのまま実行できる。
+    /// 空きページが実際に縮む。`read_conn` とのロック競合・WAL チェックポイント阻害を
+    /// 防ぐため、`with_exclusive_conn` で `conn` → `read_conn` の順にロックして
+    /// `read_conn` を一時クローズしてから実行し、完了後に再接続する。
     pub fn db_vacuum(&self) -> Result<(), DbError> {
-        let conn = self.lock()?;
-        conn.execute_batch("VACUUM")?;
-        Ok(())
+        self.with_exclusive_conn(|conn| {
+            conn.execute_batch("VACUUM")?;
+            Ok(())
+        })
     }
 
     /// 孤児行の整理（FR-66）。戻り値は削除した行数。

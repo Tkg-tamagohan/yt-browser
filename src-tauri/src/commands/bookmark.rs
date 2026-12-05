@@ -2,7 +2,7 @@
 
 use tauri::State;
 
-use super::parse_video_id;
+use super::{parse_video_id, run_db};
 use crate::db::{Db, DbError};
 use crate::error::UiError;
 use crate::model::VideoBookmark;
@@ -25,21 +25,27 @@ pub async fn bookmark_add(
     // NaN は max(0.0) が 0.0 を返して吸収する。負値も 0 に揃える
     let pos = position_sec.max(0.0).floor() as i64;
     let label = fmt_position_label(pos);
-    Ok(db.bookmark_insert(&id, pos, &label)?)
+    run_db(db.inner(), move |db| {
+        Ok(db.bookmark_insert(&id, pos, &label)?)
+    })
+    .await
 }
 
 /// `bookmark_list`。表示用タイトルは `videos` 台帳 → `watch_history` の順で
 /// 解決する。並びは保存の新しい順（暫定解釈）。
 #[tauri::command]
 pub async fn bookmark_list(db: State<'_, Db>) -> Result<Vec<VideoBookmark>, UiError> {
-    Ok(db.bookmark_list()?)
+    run_db(db.inner(), |db| Ok(db.bookmark_list()?)).await
 }
 
 /// `bookmark_remove`。未登録の行 ID でも正常終了とする（冪等）。
 #[tauri::command]
 pub async fn bookmark_remove(id: i64, db: State<'_, Db>) -> Result<(), UiError> {
-    db.bookmark_remove(id)?;
-    Ok(())
+    run_db(db.inner(), move |db| {
+        db.bookmark_remove(id)?;
+        Ok(())
+    })
+    .await
 }
 
 /// `bookmark_set_label`。空・空白のみのラベルは位置表記へ戻す
@@ -55,14 +61,17 @@ pub async fn bookmark_set_label(
         return Err(UiError::invalid_input("ラベルが長すぎます"));
     }
     let label = label.trim().to_string();
-    let cur = db.bookmark_get(id)?.ok_or(DbError::NotFound)?;
-    let label = if label.is_empty() {
-        fmt_position_label(cur.position_sec)
-    } else {
-        label
-    };
-    db.bookmark_update_label(id, &label)?;
-    db.bookmark_get(id)?.ok_or_else(|| DbError::NotFound.into())
+    run_db(db.inner(), move |db| {
+        let cur = db.bookmark_get(id)?.ok_or(DbError::NotFound)?;
+        let label = if label.is_empty() {
+            fmt_position_label(cur.position_sec)
+        } else {
+            label
+        };
+        db.bookmark_update_label(id, &label)?;
+        db.bookmark_get(id)?.ok_or_else(|| DbError::NotFound.into())
+    })
+    .await
 }
 
 /// 位置表記（"h:mm:ss" / "m:ss"）。既定ラベルと空ラベルの復帰値に使う。

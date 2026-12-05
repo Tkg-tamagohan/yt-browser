@@ -28,14 +28,54 @@ pub use queue::*;
 pub use search::*;
 pub use system::*;
 
+use crate::db::Db;
 use crate::error::UiError;
 use crate::model::normalize_video_id;
+
+/// 同期 DB 呼び出しを `tokio::task::spawn_blocking` 上で実行し、
+/// `JoinError` を `UiError::internal` へ変換する共通ヘルパ（Phase 3B / Issue #242）。
+pub(super) async fn run_db<T, F>(db: &Db, f: F) -> Result<T, UiError>
+where
+    T: Send + 'static,
+    F: FnOnce(&Db) -> Result<T, UiError> + Send + 'static,
+{
+    let db = db.clone();
+    tokio::task::spawn_blocking(move || f(&db))
+        .await
+        .map_err(|e| UiError::internal(format!("ワーカーが中断しました: {e}")))?
+}
 
 /// 入力（URL 各形式または動画 ID）を動画 ID へ正規化する共通処理。
 fn parse_video_id(input: &str) -> Result<String, UiError> {
     normalize_video_id(input).ok_or_else(|| {
         UiError::invalid_input("YouTube の動画 URL または 11 文字の動画 ID を入力してください")
     })
+}
+
+#[cfg(test)]
+mod run_db_tests {
+    use super::run_db;
+    use crate::db::Db;
+
+    /// RC-07: `run_db` が正常結果を返し、ブロッキングタスクのパニック（`JoinError`）を
+    /// `UiError::internal`（`code == "internal"`）へ変換することを検証する（Issue #242）。
+    #[tokio::test]
+    async fn run_db_returns_value_and_maps_join_error_to_internal() {
+        let db = Db::connect_in_memory().unwrap();
+        db.setting_set("run_db.test", "ok").unwrap();
+
+        let val = run_db(&db, |db| Ok(db.setting_get("run_db.test")?))
+            .await
+            .unwrap();
+        assert_eq!(val.as_deref(), Some("ok"));
+
+        let err = run_db(&db, |_db| -> Result<(), crate::error::UiError> {
+            panic!("intentional panic for JoinError mapping test");
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "internal");
+    }
 }
 
 #[cfg(test)]

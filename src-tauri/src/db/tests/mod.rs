@@ -12,6 +12,7 @@ mod maintenance;
 mod metaresolve;
 mod migrations;
 mod queue;
+mod read_conn;
 mod settings;
 
 use crate::db::{Connection, Db, IngestOutcome, NewVideo, SubscribeArgs};

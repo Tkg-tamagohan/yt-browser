@@ -134,51 +134,53 @@ impl Db {
 
     /// お気に入り一覧。追加が新しい順。
     pub fn favorite_list(&self) -> Result<Vec<FavoriteEntry>, DbError> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            "SELECT f.video_id, v.title, NULLIF(v.channel_id, ''), v.channel_title,
-                    v.thumbnail_url, f.added_at
-             FROM favorites f JOIN videos v ON v.video_id = f.video_id
-             ORDER BY f.added_at DESC",
-        )?;
-        let mut rows = stmt.query([])?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            out.push(FavoriteEntry {
-                video_id: row.get(0)?,
-                title: row.get(1)?,
-                channel_id: row.get(2)?,
-                channel_title: row.get(3)?,
-                thumbnail_url: row.get(4)?,
-                added_at: row.get(5)?,
-            });
-        }
-        Ok(out)
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT f.video_id, v.title, NULLIF(v.channel_id, ''), v.channel_title,
+                        v.thumbnail_url, f.added_at
+                 FROM favorites f JOIN videos v ON v.video_id = f.video_id
+                 ORDER BY f.added_at DESC",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(FavoriteEntry {
+                    video_id: row.get(0)?,
+                    title: row.get(1)?,
+                    channel_id: row.get(2)?,
+                    channel_title: row.get(3)?,
+                    thumbnail_url: row.get(4)?,
+                    added_at: row.get(5)?,
+                });
+            }
+            Ok(out)
+        })
     }
 
     /// プレイリスト一覧。`item_count` は LEFT JOIN の件数集計。
     pub fn playlist_list(&self) -> Result<Vec<Playlist>, DbError> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            "SELECT p.id, p.name, p.sort_order, COUNT(i.video_id) AS item_count,
-                    p.source_list_id, p.synced_at
-             FROM playlists p LEFT JOIN playlist_items i ON i.playlist_id = p.id
-             GROUP BY p.id
-             ORDER BY p.sort_order, p.id",
-        )?;
-        let mut rows = stmt.query([])?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            out.push(Playlist {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                sort_order: row.get(2)?,
-                item_count: row.get(3)?,
-                source_list_id: row.get(4)?,
-                synced_at: row.get(5)?,
-            });
-        }
-        Ok(out)
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT p.id, p.name, p.sort_order, COUNT(i.video_id) AS item_count,
+                        p.source_list_id, p.synced_at
+                 FROM playlists p LEFT JOIN playlist_items i ON i.playlist_id = p.id
+                 GROUP BY p.id
+                 ORDER BY p.sort_order, p.id",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(Playlist {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    sort_order: row.get(2)?,
+                    item_count: row.get(3)?,
+                    source_list_id: row.get(4)?,
+                    synced_at: row.get(5)?,
+                });
+            }
+            Ok(out)
+        })
     }
 
     /// プレイリスト 1 件取得（FR-101、テスト検証用）。存在しない場合は `None`。
@@ -322,6 +324,17 @@ impl Db {
     }
 
     /// プレイリストの中身。position 昇順。
+    /// 書き込み直後の Read-Your-Own-Writes 件数確認用（`conn` 上で実行する）。
+    pub fn playlist_item_count(&self, playlist_id: i64) -> Result<i64, DbError> {
+        let conn = self.lock()?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM playlist_items WHERE playlist_id = ?1",
+            [playlist_id],
+            |r| r.get(0),
+        )?;
+        Ok(count)
+    }
+
     pub fn playlist_items(&self, playlist_id: i64) -> Result<Vec<PlaylistEntry>, DbError> {
         self.playlist_items_page(playlist_id, None, None)
     }
@@ -335,35 +348,36 @@ impl Db {
         after_position: Option<i64>,
         limit: Option<u32>,
     ) -> Result<Vec<PlaylistEntry>, DbError> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            "SELECT i.position, i.video_id, v.title, NULLIF(v.channel_id, ''),
-                    v.channel_title, v.thumbnail_url, v.published_at
-             FROM playlist_items i JOIN videos v ON v.video_id = i.video_id
-             WHERE i.playlist_id = ?1 AND (?2 IS NULL OR i.position > ?2)
-             ORDER BY i.position, i.rowid
-             LIMIT ?3",
-        )?;
-        // SQLite は LIMIT -1 で制限なしになる
-        let mut rows = stmt.query(rusqlite::params![
-            playlist_id,
-            after_position,
-            limit.map(|l| l as i64).unwrap_or(-1)
-        ])?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            out.push(PlaylistEntry {
-                position: row.get(0)?,
-                video_id: row.get(1)?,
-                title: row.get(2)?,
-                channel_id: row.get(3)?,
-                channel_title: row.get(4)?,
-                thumbnail_url: row.get(5)?,
-                published_at: row.get(6)?,
-                import_epoch: None,
-            });
-        }
-        Ok(out)
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT i.position, i.video_id, v.title, NULLIF(v.channel_id, ''),
+                        v.channel_title, v.thumbnail_url, v.published_at
+                 FROM playlist_items i JOIN videos v ON v.video_id = i.video_id
+                 WHERE i.playlist_id = ?1 AND (?2 IS NULL OR i.position > ?2)
+                 ORDER BY i.position, i.rowid
+                 LIMIT ?3",
+            )?;
+            // SQLite は LIMIT -1 で制限なしになる
+            let mut rows = stmt.query(rusqlite::params![
+                playlist_id,
+                after_position,
+                limit.map(|l| l as i64).unwrap_or(-1)
+            ])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(PlaylistEntry {
+                    position: row.get(0)?,
+                    video_id: row.get(1)?,
+                    title: row.get(2)?,
+                    channel_id: row.get(3)?,
+                    channel_title: row.get(4)?,
+                    thumbnail_url: row.get(5)?,
+                    published_at: row.get(6)?,
+                    import_epoch: None,
+                });
+            }
+            Ok(out)
+        })
     }
 
     /// プレイリスト末尾への追加。`videos` 登録と同じトランザクションで行い、
@@ -729,26 +743,27 @@ impl Db {
     /// 「あとで見る」一覧（FR-59）。追加が新しい順。
     /// 動画メタは `videos` 台帳から JOIN で取る（favorites と同じ規則）。
     pub fn watch_later_list(&self) -> Result<Vec<WatchLaterEntry>, DbError> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            "SELECT w.video_id, v.title, NULLIF(v.channel_id, ''), v.channel_title,
-                    v.thumbnail_url, w.added_at
-             FROM watch_later w JOIN videos v ON v.video_id = w.video_id
-             ORDER BY w.added_at DESC",
-        )?;
-        let mut rows = stmt.query([])?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            out.push(WatchLaterEntry {
-                video_id: row.get(0)?,
-                title: row.get(1)?,
-                channel_id: row.get(2)?,
-                channel_title: row.get(3)?,
-                thumbnail_url: row.get(4)?,
-                added_at: row.get(5)?,
-            });
-        }
-        Ok(out)
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT w.video_id, v.title, NULLIF(v.channel_id, ''), v.channel_title,
+                        v.thumbnail_url, w.added_at
+                 FROM watch_later w JOIN videos v ON v.video_id = w.video_id
+                 ORDER BY w.added_at DESC",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(WatchLaterEntry {
+                    video_id: row.get(0)?,
+                    title: row.get(1)?,
+                    channel_id: row.get(2)?,
+                    channel_title: row.get(3)?,
+                    thumbnail_url: row.get(4)?,
+                    added_at: row.get(5)?,
+                });
+            }
+            Ok(out)
+        })
     }
 
     /// ライブラリ横断検索（FR-60、仕様決定 CK）。
@@ -770,57 +785,59 @@ impl Db {
             return Ok(Vec::new());
         }
         let pattern = like_pattern(trimmed);
-        let conn = self.lock()?;
-        let mut items: Vec<LibrarySearchItem> = Vec::new();
-        let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-        {
-            // 履歴は自身の列に加えて videos 台帳のメタでも照合する
-            // （履歴行の channel 列が未入力でも台帳にあれば拾う。
-            // 照合は title・channel_title の部分一致で FR-61 と同じ規則）
-            let mut stmt = conn.prepare(
-                "SELECT w.video_id,
-                        COALESCE(NULLIF(w.title, ''), v.title),
-                        COALESCE(NULLIF(w.channel_id, ''), NULLIF(v.channel_id, '')),
-                        COALESCE(w.channel_title, v.channel_title),
-                        v.thumbnail_url
-                 FROM watch_history w
-                 LEFT JOIN videos v ON v.video_id = w.video_id
-                 WHERE w.title LIKE ?1 ESCAPE '\\'
-                    OR w.channel_title LIKE ?1 ESCAPE '\\'
-                    OR v.title LIKE ?1 ESCAPE '\\'
-                    OR v.channel_title LIKE ?1 ESCAPE '\\'
-                 ORDER BY w.last_watched_at DESC, w.rowid DESC",
-            )?;
-            let mut rows = stmt.query([&pattern])?;
-            while let Some(row) = rows.next()? {
-                merge_search_hit(&mut items, &mut index, LibrarySource::History, row)?;
+        self.with_read_tx(|conn| {
+            let mut items: Vec<LibrarySearchItem> = Vec::new();
+            let mut index: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
+            {
+                // 履歴は自身の列に加えて videos 台帳のメタでも照合する
+                // （履歴行の channel 列が未入力でも台帳にあれば拾う。
+                // 照合は title・channel_title の部分一致で FR-61 と同じ規則）
+                let mut stmt = conn.prepare(
+                    "SELECT w.video_id,
+                            COALESCE(NULLIF(w.title, ''), v.title),
+                            COALESCE(NULLIF(w.channel_id, ''), NULLIF(v.channel_id, '')),
+                            COALESCE(w.channel_title, v.channel_title),
+                            v.thumbnail_url
+                     FROM watch_history w
+                     LEFT JOIN videos v ON v.video_id = w.video_id
+                     WHERE w.title LIKE ?1 ESCAPE '\\'
+                        OR w.channel_title LIKE ?1 ESCAPE '\\'
+                        OR v.title LIKE ?1 ESCAPE '\\'
+                        OR v.channel_title LIKE ?1 ESCAPE '\\'
+                     ORDER BY w.last_watched_at DESC, w.rowid DESC",
+                )?;
+                let mut rows = stmt.query([&pattern])?;
+                while let Some(row) = rows.next()? {
+                    merge_search_hit(&mut items, &mut index, LibrarySource::History, row)?;
+                }
             }
-        }
-        for (source, table, order) in [
-            (LibrarySource::Favorites, "favorites", "added_at DESC"),
-            (
-                LibrarySource::Playlists,
-                "playlist_items",
-                "playlist_id, position",
-            ),
-            (LibrarySource::WatchLater, "watch_later", "added_at DESC"),
-        ] {
-            // 動画メタは videos 台帳から JOIN で取る（一覧取得と同じ規則）
-            let mut stmt = conn.prepare(&format!(
-                "SELECT i.video_id, v.title, NULLIF(v.channel_id, ''),
-                        v.channel_title, v.thumbnail_url
-                 FROM {table} i JOIN videos v ON v.video_id = i.video_id
-                 WHERE v.title LIKE ?1 ESCAPE '\\'
-                    OR v.channel_title LIKE ?1 ESCAPE '\\'
-                 ORDER BY i.{order}"
-            ))?;
-            let mut rows = stmt.query([&pattern])?;
-            while let Some(row) = rows.next()? {
-                merge_search_hit(&mut items, &mut index, source, row)?;
+            for (source, table, order) in [
+                (LibrarySource::Favorites, "favorites", "added_at DESC"),
+                (
+                    LibrarySource::Playlists,
+                    "playlist_items",
+                    "playlist_id, position",
+                ),
+                (LibrarySource::WatchLater, "watch_later", "added_at DESC"),
+            ] {
+                // 動画メタは videos 台帳から JOIN で取る（一覧取得と同じ規則）
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT i.video_id, v.title, NULLIF(v.channel_id, ''),
+                            v.channel_title, v.thumbnail_url
+                     FROM {table} i JOIN videos v ON v.video_id = i.video_id
+                     WHERE v.title LIKE ?1 ESCAPE '\\'
+                        OR v.channel_title LIKE ?1 ESCAPE '\\'
+                     ORDER BY i.{order}"
+                ))?;
+                let mut rows = stmt.query([&pattern])?;
+                while let Some(row) = rows.next()? {
+                    merge_search_hit(&mut items, &mut index, source, row)?;
+                }
             }
-        }
-        items.truncate(limit as usize);
-        Ok(items)
+            items.truncate(limit as usize);
+            Ok(items)
+        })
     }
 }
 

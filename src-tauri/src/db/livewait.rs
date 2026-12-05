@@ -33,20 +33,21 @@ impl Db {
 
     /// 登録済みの待機一覧。予定時刻の昇順（未定は末尾）→ 登録順で返す。
     pub fn live_wait_list(&self) -> Result<Vec<LiveWait>, DbError> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            "SELECT video_id, title, channel_id, channel_title, thumbnail_url,
-                    scheduled_start_ms, registered_ms
-             FROM live_waits
-             ORDER BY scheduled_start_ms IS NULL, scheduled_start_ms,
-                      registered_ms, video_id",
-        )?;
-        let mut rows = stmt.query([])?;
-        let mut items = Vec::new();
-        while let Some(row) = rows.next()? {
-            items.push(read_wait(row)?);
-        }
-        Ok(items)
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT video_id, title, channel_id, channel_title, thumbnail_url,
+                        scheduled_start_ms, registered_ms
+                 FROM live_waits
+                 ORDER BY scheduled_start_ms IS NULL, scheduled_start_ms,
+                          registered_ms, video_id",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut items = Vec::new();
+            while let Some(row) = rows.next()? {
+                items.push(read_wait(row)?);
+            }
+            Ok(items)
+        })
     }
 
     /// 1 件の取得。未登録は None。

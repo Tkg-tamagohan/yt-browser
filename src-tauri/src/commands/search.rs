@@ -50,7 +50,7 @@ pub(crate) async fn search_with(
         return Err(UiError::invalid_input("検索語が長すぎます"));
     }
     let count = count.unwrap_or(SEARCH_LIMIT).clamp(1, SEARCH_COUNT_MAX);
-    let blocked = db.blocked_ids()?;
+    let blocked = super::run_db(db, |db| Ok(db.blocked_ids()?)).await?;
 
     match ytapi
         .search_videos(&q, SEARCH_MAX_PAGES_PER_CALL, |items| {
@@ -85,13 +85,8 @@ pub(crate) async fn search_with(
     }
 
     let path = resolver.resolve(db).await.ok_or(yt::YtError::NotFound)?;
-    let raw = yt::search(
-        &path,
-        &q,
-        count * SEARCH_FETCH_FACTOR,
-        yt::po_token_setting(db).as_deref(),
-    )
-    .await?;
+    let po_token = super::run_db(db, |db| Ok(yt::po_token_setting(db))).await?;
+    let raw = yt::search(&path, &q, count * SEARCH_FETCH_FACTOR, po_token.as_deref()).await?;
     let raw_len = raw.len();
     let items =
         filter_and_enrich_fallback_results(raw, count as usize, &blocked, matcher, ytapi).await;
@@ -268,7 +263,7 @@ pub async fn get_related(
 ) -> Result<Vec<crate::model::SearchResult>, UiError> {
     let video_id = parse_video_id(&video_id)?;
     let mut results = innertube.related(&video_id).await?;
-    let blocked = db.blocked_ids()?;
+    let blocked = super::run_db(db.inner(), |db| Ok(db.blocked_ids()?)).await?;
     let matcher = ng.get();
     results.retain(|r| {
         r.channel_id
