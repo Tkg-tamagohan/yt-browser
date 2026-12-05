@@ -99,6 +99,11 @@ pub fn handle_open_url(app: &AppHandle, url: &str) {
             inner.items.push(item.clone());
         }
     }
+    // WebView2 がサスペンド中だと app://open_url の JS ハンドラが実行されないため
+    // 先に Resume と dirty 再同期を行ってからイベントを送出する（Phase 3C / Issue #243）
+    if let Some(ctrl) = app.try_state::<crate::util::webview_suspend::WebviewSuspendController>() {
+        ctrl.wake_for_background_ipc(app);
+    }
     let _ = app.emit("app://open_url", &item);
 }
 

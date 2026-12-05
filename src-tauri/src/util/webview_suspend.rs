@@ -83,8 +83,11 @@ pub(crate) enum SuspendCompleteAction {
     FailedOrUnsupported,
     /// `TrySuspend` 完了前にウィンドウが復帰していたため即 `Resume` が必要。
     StaleNeedResume,
-    /// すでに復帰済みかつ `TrySuspend` 自体も未成立のため何もしない。
+    /// すでに復帰済みかつ `TrySuspend` 自体も未成立のため可視状態復元のみ（必要時）。
     StaleNoop,
+    /// 旧世代の遅延コールバック到着時点で別世代が `Suspending` / `Suspended` に入っているため、
+    /// WebView2 側の `SetIsVisible(true)` や `Resume()` を一切行わずに無視する。
+    StaleSuperseded,
 }
 
 /// ウィンドウ復帰時のアクション。
@@ -176,6 +179,15 @@ impl WebviewSuspendState {
         TimerDecision::ProceedTrySuspend
     }
 
+    /// 指定世代が現在 `Suspending` フェーズのまま維持されているか確認する。
+    /// UI スレッド上の `with_webview` 突入直後に世代レースを検出するために使う。
+    pub(crate) fn is_suspending_generation(&self, generation: u64) -> bool {
+        matches!(
+            lock(&self.inner).phase,
+            SuspendPhase::Suspending { generation: g } if g == generation
+        )
+    }
+
     /// `TrySuspend` の完了（または非対応・失敗）時に呼ぶ。
     pub(crate) fn on_try_suspend_completed(
         &self,
@@ -183,18 +195,27 @@ impl WebviewSuspendState {
         succeeded: bool,
     ) -> SuspendCompleteAction {
         let mut inner = lock(&self.inner);
-        if matches!(inner.phase, SuspendPhase::Suspending { generation: g } if g == generation) {
-            if succeeded {
-                inner.phase = SuspendPhase::Suspended;
-                SuspendCompleteAction::EnteredSuspended
-            } else {
-                inner.phase = SuspendPhase::Active;
-                SuspendCompleteAction::FailedOrUnsupported
+        match inner.phase {
+            SuspendPhase::Suspending { generation: g } if g == generation => {
+                if succeeded {
+                    inner.phase = SuspendPhase::Suspended;
+                    SuspendCompleteAction::EnteredSuspended
+                } else {
+                    inner.phase = SuspendPhase::Active;
+                    SuspendCompleteAction::FailedOrUnsupported
+                }
             }
-        } else if succeeded {
-            SuspendCompleteAction::StaleNeedResume
-        } else {
-            SuspendCompleteAction::StaleNoop
+            // 別世代がすでに Suspending / Suspended に入っているときは WebView2 へ触れない
+            SuspendPhase::Suspending { .. } | SuspendPhase::Suspended => {
+                SuspendCompleteAction::StaleSuperseded
+            }
+            SuspendPhase::Active | SuspendPhase::Pending { .. } => {
+                if succeeded {
+                    SuspendCompleteAction::StaleNeedResume
+                } else {
+                    SuspendCompleteAction::StaleNoop
+                }
+            }
         }
     }
 
@@ -275,6 +296,42 @@ impl WebviewSuspendController {
         self.handle_hidden_state(window, minimized || !visible);
     }
 
+    /// メインウィンドウの現在の最小化・非表示状態を再評価する。
+    /// 除外条件（再生終了・チャットポップアップ閉鎖）の解消時にイベント駆動で呼ぶ。
+    pub(crate) fn recheck_main_window(&self, app: &tauri::AppHandle) {
+        if let Some(main_win) = app.get_webview_window("main") {
+            self.sync_window_visibility(&main_win);
+        }
+    }
+
+    /// バックグラウンド IPC（ブラウザ拡張・Single-Instance の `app://open_url`、または
+    /// ライブ待機の自動再生開始等）が届いた際に、WebView2 がサスペンド中（または試行中）
+    /// であれば即時 `Resume` と dirty 再同期を行い、OS 窓が依然最小化・非表示のままなら
+    /// 60 秒待機タイマーを再設定する。
+    pub(crate) fn wake_for_background_ipc(&self, app: &tauri::AppHandle) {
+        let Some(main_win) = app.get_webview_window("main") else {
+            return;
+        };
+        if let RestoreAction::ResumeAndResync { domains } = self.state.on_restored_or_shown() {
+            invoke_resume(&main_win);
+            if !domains.is_empty() {
+                let payload = AppResyncPayload { domains };
+                tracing::info!(
+                    domains = ?payload.domains,
+                    "バックグラウンド IPC 受信に伴う WebView2 復帰で app://resync を送出"
+                );
+                if let Err(e) = app.emit("app://resync", &payload) {
+                    tracing::warn!(error = %e, "app://resync の送出に失敗");
+                }
+            } else {
+                tracing::info!("バックグラウンド IPC 受信に伴い WebView2 を復帰");
+            }
+            // OS 窓が最小化・非表示のままなら 60 秒タイマーを再設定する
+            // （プレイヤー起動時は 60 秒時点で除外条件により維持される）
+            self.sync_window_visibility(&main_win);
+        }
+    }
+
     /// ウィンドウ破棄時に待機中タイマーを解除する。
     pub(crate) fn on_destroyed(&self) {
         let _ = self.state.on_restored_or_shown();
@@ -321,7 +378,7 @@ impl WebviewSuspendController {
                         );
                     }
                     TimerDecision::ProceedTrySuspend => {
-                        invoke_try_suspend(&window, state, generation);
+                        invoke_try_suspend(&window, state, generation, exclude_check);
                     }
                 }
             });
@@ -353,14 +410,34 @@ impl WebviewSuspendController {
 /// Windows WebView2 の `ICoreWebView2_3::TrySuspend` を実行する。
 /// `TrySuspend` は `IsVisible == FALSE` を要求するため、呼び出し前に `SetIsVisible(false)`
 /// を設定し、失敗・非対応・復帰レース時は `SetIsVisible(true)`（および必要なら `Resume`）へ戻す。
+/// メイン UI スレッドへ入った直後にも世代・可視状態・除外条件を再検証してスレッド間レースを防ぐ。
 #[cfg(windows)]
-fn invoke_try_suspend(window: &tauri::WebviewWindow, state: WebviewSuspendState, generation: u64) {
+fn invoke_try_suspend(
+    window: &tauri::WebviewWindow,
+    state: WebviewSuspendState,
+    generation: u64,
+    exclude_check: ExcludeCheck,
+) {
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
     use webview2_com::TrySuspendCompletedHandler;
     use windows_core::Interface;
 
     let state_for_err = state.clone();
+    let window_for_check = window.clone();
     let res = window.with_webview(move |webview| {
+        // UI スレッド到達前に復帰・世代更新・除外条件成立が起きていれば何もしない
+        let still_hidden = window_for_check.is_minimized().unwrap_or(false)
+            || !window_for_check.is_visible().unwrap_or(true);
+        if !state.is_suspending_generation(generation) || !still_hidden || exclude_check() {
+            tracing::debug!(
+                generation,
+                still_hidden,
+                "UI スレッド到達時の再検証で条件不一致のため TrySuspend を中止"
+            );
+            let _ = state.on_try_suspend_completed(generation, false);
+            return;
+        }
+
         let controller = webview.controller();
         let core_webview = match unsafe { controller.CoreWebView2() } {
             Ok(w) => w,
@@ -417,7 +494,15 @@ fn invoke_try_suspend(window: &tauri::WebviewWindow, state: WebviewSuspendState,
                     let _ = unsafe { webview3_cb.Resume() };
                 }
                 SuspendCompleteAction::StaleNoop => {
-                    let _ = unsafe { controller_cb.SetIsVisible(true) };
+                    if prev_visible {
+                        let _ = unsafe { controller_cb.SetIsVisible(true) };
+                    }
+                }
+                SuspendCompleteAction::StaleSuperseded => {
+                    tracing::debug!(
+                        generation,
+                        "旧世代 TrySuspend コールバック到着時に新世代が稼働中のため無視"
+                    );
                 }
             }
             Ok(())
@@ -440,7 +525,12 @@ fn invoke_try_suspend(window: &tauri::WebviewWindow, state: WebviewSuspendState,
 
 /// 非 Windows 環境（Linux WebKitGTK 等）では強制プロセス停止やワーキングセット縮小を行わずスキップする。
 #[cfg(not(windows))]
-fn invoke_try_suspend(_window: &tauri::WebviewWindow, state: WebviewSuspendState, generation: u64) {
+fn invoke_try_suspend(
+    _window: &tauri::WebviewWindow,
+    state: WebviewSuspendState,
+    generation: u64,
+    _exclude_check: ExcludeCheck,
+) {
     tracing::debug!(generation, "TrySuspend 非対応 OS のためスキップ");
     let _ = state.on_try_suspend_completed(generation, false);
 }
@@ -605,5 +695,58 @@ mod tests {
             SuspendCompleteAction::StaleNeedResume
         );
         assert!(!state.is_suspended());
+    }
+
+    /// P3C-05: 旧世代の `TrySuspend` コールバックが遅れて到着した時点で別世代が `Suspending`
+    /// または `Suspended` に入っている場合は `StaleSuperseded` を返し、新世代の状態を破壊しない。
+    /// また `is_suspending_generation` は現在 `Suspending` 中の世代にのみ真を返す。
+    #[test]
+    fn p3c_05_stale_callback_does_not_clobber_newer_generation() {
+        let state = WebviewSuspendState::new();
+
+        // 世代 1 が Suspending に入り、UI スレッド到達前に復帰
+        let (gen1, _rx1) = state.on_hidden_or_minimized().unwrap();
+        assert_eq!(
+            state.on_timer_fired(gen1, false),
+            TimerDecision::ProceedTrySuspend
+        );
+        assert!(state.is_suspending_generation(gen1));
+        assert_eq!(
+            state.on_restored_or_shown(),
+            RestoreAction::ResumeAndResync { domains: vec![] }
+        );
+        assert!(!state.is_suspending_generation(gen1));
+
+        // 世代 2 が新たに Suspending へ入る
+        let (gen2, _rx2) = state.on_hidden_or_minimized().unwrap();
+        assert_eq!(
+            state.on_timer_fired(gen2, false),
+            TimerDecision::ProceedTrySuspend
+        );
+        assert!(state.is_suspending_generation(gen2));
+        assert!(!state.is_suspending_generation(gen1));
+
+        // 世代 1 の遅延コールバックが到着しても新世代（Suspending）を壊さない
+        assert_eq!(
+            state.on_try_suspend_completed(gen1, true),
+            SuspendCompleteAction::StaleSuperseded
+        );
+        assert_eq!(
+            state.on_try_suspend_completed(gen1, false),
+            SuspendCompleteAction::StaleSuperseded
+        );
+        assert!(state.is_suspending_generation(gen2));
+
+        // 世代 2 が Suspended に移行した後に世代 1 が到着しても StaleSuperseded
+        assert_eq!(
+            state.on_try_suspend_completed(gen2, true),
+            SuspendCompleteAction::EnteredSuspended
+        );
+        assert!(state.is_suspended());
+        assert_eq!(
+            state.on_try_suspend_completed(gen1, true),
+            SuspendCompleteAction::StaleSuperseded
+        );
+        assert!(state.is_suspended());
     }
 }

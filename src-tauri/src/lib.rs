@@ -211,6 +211,15 @@ pub fn run() {
                             video_changed,
                             has_other_player,
                         );
+                        // 最後のアクティブプレイヤー終了時にメイン窓が最小化・非表示のままなら
+                        // 60 秒タイマーをイベント駆動で再評価する（Phase 3C / Issue #243）
+                        if player_closed && !has_other_player {
+                            if let Some(ctrl) = app_handle
+                                .try_state::<util::webview_suspend::WebviewSuspendController>()
+                            {
+                                ctrl.recheck_main_window(&app_handle);
+                            }
+                        }
                     },
                 )
             };
@@ -329,19 +338,23 @@ pub fn run() {
                     exclude_check,
                     shutdown.clone(),
                 );
+                app.manage(suspend_controller.clone());
                 if let Some(main_win) = app.get_webview_window("main") {
                     let win_for_event = main_win.clone();
+                    let ctrl_for_event = suspend_controller.clone();
                     main_win.on_window_event(move |event| match event {
                         tauri::WindowEvent::Resized(_)
                         | tauri::WindowEvent::Focused(_)
                         | tauri::WindowEvent::Moved(_) => {
-                            suspend_controller.sync_window_visibility(&win_for_event);
+                            ctrl_for_event.sync_window_visibility(&win_for_event);
                         }
                         tauri::WindowEvent::Destroyed => {
-                            suspend_controller.on_destroyed();
+                            ctrl_for_event.on_destroyed();
                         }
                         _ => {}
                     });
+                    // 起動時最小化等に備えて初期可視状態も 1 回同期する
+                    suspend_controller.sync_window_visibility(&main_win);
                 }
             }
 

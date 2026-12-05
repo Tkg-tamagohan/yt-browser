@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -241,6 +241,15 @@ impl PlayerManager {
             ) {
                 tracing::warn!(video_id, error = %e, "履歴チャンネルヒントの保存に失敗");
             }
+        }
+        // ライブ待機の自動再生等でサスペンド中にプレイヤーが起動した場合は、
+        // アクティブプレイヤー存在中はサスペンド除外の不変条件と SponsorBlock 区間配信のため
+        // emitter / sponsor 取得開始前に WebView2 を復帰させる（Phase 3C / Issue #243）
+        if let Some(ctrl) = self
+            .app
+            .try_state::<crate::util::webview_suspend::WebviewSuspendController>()
+        {
+            ctrl.wake_for_background_ipc(&self.app);
         }
         let emitter = self.spawn_emitter(player.clone());
 

@@ -3,6 +3,7 @@
 // RS-02: dispatchResyncDomains は dirty ドメインのみ再取得ハンドラを呼び出す
 // RS-03: reconcilePlayerSnapshot は終了インスタンス除去・動画切替検出・inFlight 優先を行う
 // RS-04: initAppResync は app://resync で該当ドメインのみ再同期し破棄後は呼び出さない
+// RS-05: resyncPlayers はスナップショット反映後に playbackHooks を通知する
 import { beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 
 const { invokeMock, listenMock } = vi.hoisted(() => ({
@@ -24,7 +25,7 @@ vi.mock("$app/navigation", () => ({
 
 import { loadLocale } from "./i18n";
 import { liveWaits } from "./livewait.svelte";
-import { playerStates } from "./players.svelte";
+import { playbackHooks, playerStates, resyncPlayers } from "./players.svelte";
 import {
   dispatchResyncDomains,
   normalizeResyncDomains,
@@ -147,5 +148,18 @@ describe("app://resync ロジック (Phase 3C / Issue #243)", () => {
     await flushMicrotasks();
     expect(feedSpy).toHaveBeenCalledTimes(1);
     expect(invokeMock).not.toHaveBeenCalledWith("player_list");
+  });
+
+  test("RS-05: resyncPlayers はスナップショット反映後に playbackHooks を通知する", async () => {
+    invokeMock.mockResolvedValueOnce([]);
+    const hook = vi.fn();
+    playbackHooks.add(hook);
+    try {
+      await resyncPlayers();
+      expect(invokeMock).toHaveBeenCalledWith("player_list");
+      expect(hook).toHaveBeenCalledTimes(1);
+    } finally {
+      playbackHooks.delete(hook);
+    }
   });
 });

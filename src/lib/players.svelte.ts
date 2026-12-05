@@ -480,6 +480,10 @@ export async function resyncPlayers(): Promise<void> {
       dropAbLoop(sw.instanceId);
       notifyVideoSwitch(sw.instanceId, sw.prevVideoId, sw.nextVideoId);
     }
+    // サスペンド中の再生開始・終了で視聴再開ヒント等が更新されているためフックへ通知する
+    for (const f of playbackHooks) {
+      f();
+    }
   } catch {
     // 一時失敗時は次回イベントまたは操作で追従する
   } finally {
