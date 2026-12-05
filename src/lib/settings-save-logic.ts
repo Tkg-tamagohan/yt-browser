@@ -20,6 +20,8 @@ import {
 } from "$lib/pip";
 import {
   CUSTOM,
+  DEMUXER_MAX_BACK_BYTES_OPTIONS,
+  DEMUXER_MAX_BYTES_OPTIONS,
   HWDEC_MODES,
   SPONSOR_CATEGORIES,
   TONE_MAPPINGS,
@@ -70,6 +72,8 @@ export const SETTING_KEYS = [
   "mpv.extra_args",
   "mpv.network_timeout_ms",
   "mpv.hwdec",
+  "mpv.demuxer_max_bytes",
+  "mpv.demuxer_max_back_bytes",
   "ytdlp.path",
   "ytdlp.po_token",
   "youtube.api_key",
@@ -203,6 +207,24 @@ export function parseSettingsFormState(
     (HWDEC_MODES as readonly string[]).includes(hwRaw.trim())
   ) {
     next.mpvHwdec = hwRaw.trim();
+  }
+  const demuxMaxRaw = raw("mpv.demuxer_max_bytes");
+  if (
+    demuxMaxRaw !== null &&
+    (DEMUXER_MAX_BYTES_OPTIONS as readonly string[]).includes(
+      demuxMaxRaw.trim(),
+    )
+  ) {
+    next.mpvDemuxerMaxBytes = demuxMaxRaw.trim();
+  }
+  const demuxBackRaw = raw("mpv.demuxer_max_back_bytes");
+  if (
+    demuxBackRaw !== null &&
+    (DEMUXER_MAX_BACK_BYTES_OPTIONS as readonly string[]).includes(
+      demuxBackRaw.trim(),
+    )
+  ) {
+    next.mpvDemuxerMaxBackBytes = demuxBackRaw.trim();
   }
   // ytdlp.path（FR-72、仕様決定 CW）。空・未設定は自動検出
   const ytdlpPathRaw = raw("ytdlp.path");

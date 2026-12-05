@@ -56,6 +56,29 @@ export const HWDEC_MODES = [
   "no",
 ] as const;
 
+// mpv --demuxer-max-bytes / --demuxer-max-back-bytes の選択肢（Issue #241・仕様決定 C）。
+// "mpv" は引数省略（mpv 既定値へ任せる）。
+// バックエンド側の受理集合は src-tauri/src/mpv/mod.rs の
+// is_valid_demuxer_max_bytes / is_valid_demuxer_max_back_bytes と一致させる。
+export const DEMUXER_MAX_BYTES_OPTIONS = [
+  "16MiB",
+  "32MiB",
+  "48MiB",
+  "64MiB",
+  "128MiB",
+  "256MiB",
+  "mpv",
+] as const;
+
+export const DEMUXER_MAX_BACK_BYTES_OPTIONS = [
+  "8MiB",
+  "16MiB",
+  "32MiB",
+  "64MiB",
+  "128MiB",
+  "mpv",
+] as const;
+
 // NG フィルタ（FR-9・FR-69）。対象・種別は DDL の CHECK と同じ値集合。
 // highlight はチャット発言を除去せず強調表示する種別（仕様決定 CT）
 export const FILTER_TARGETS = [

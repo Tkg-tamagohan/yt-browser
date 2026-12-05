@@ -5,6 +5,7 @@
 // SD-04: pip.geometry 空欄リセット、wheelDelta undefined、カスタム画質空欄の境界条件
 // SD-05: cloneSettingsFormState による独立複製と部分スナップショット更新による差分解消
 // SD-06: youtube.api_key のマスク表示（変更前後の平文非露出・前後空白トリム正規化）
+// SD-07: mpv.demuxer_max_bytes / mpv.demuxer_max_back_bytes の差分抽出と mpv 自動表示
 import { beforeAll, describe, expect, test } from "vitest";
 import { loadLocale, resolveMessage } from "./i18n";
 
@@ -367,6 +368,55 @@ describe("SD-06 秘匿設定（youtube.api_key）のマスク表示", () => {
       id: "youtube.api_key",
       beforeText: "***",
       afterText: "未設定",
+    });
+  });
+});
+
+describe("SD-07 デマクサキャッシュ上限（Issue #241・仕様決定 C）の差分表示", () => {
+  test("mpv.demuxer_max_bytes / mpv.demuxer_max_back_bytes の変更を抽出し mpv を自動表示へ変換する", () => {
+    const saved = defaultSettingsFormState();
+    const curr = cloneSettingsFormState(saved);
+    curr.mpvDemuxerMaxBytes = "mpv";
+    curr.mpvDemuxerMaxBackBytes = "64MiB";
+
+    const itemsJa = diffSettingsFormState(saved, curr, {
+      t: jaT,
+      monitors: [],
+    });
+    expect(itemsJa.map((i) => i.id)).toEqual([
+      "mpv.demuxer_max_bytes",
+      "mpv.demuxer_max_back_bytes",
+    ]);
+    expect(itemsJa[0]).toMatchObject({
+      id: "mpv.demuxer_max_bytes",
+      sectionLabel: "HDR・mpv 引数",
+      fieldLabel: "先読みキャッシュ上限 (demuxer-max-bytes)",
+      beforeText: "48MiB",
+      afterText: "自動（mpv 既定）",
+    });
+    expect(itemsJa[1]).toMatchObject({
+      id: "mpv.demuxer_max_back_bytes",
+      sectionLabel: "HDR・mpv 引数",
+      fieldLabel: "巻き戻しキャッシュ上限 (demuxer-max-back-bytes)",
+      beforeText: "16MiB",
+      afterText: "64MiB",
+    });
+
+    const itemsEn = diffSettingsFormState(saved, curr, {
+      t: enT,
+      monitors: [],
+    });
+    expect(itemsEn[0]).toMatchObject({
+      id: "mpv.demuxer_max_bytes",
+      fieldLabel: "Read-ahead cache limit (demuxer-max-bytes)",
+      beforeText: "48MiB",
+      afterText: "Auto (mpv default)",
+    });
+    expect(itemsEn[1]).toMatchObject({
+      id: "mpv.demuxer_max_back_bytes",
+      fieldLabel: "Back-buffer cache limit (demuxer-max-back-bytes)",
+      beforeText: "16MiB",
+      afterText: "64MiB",
     });
   });
 });

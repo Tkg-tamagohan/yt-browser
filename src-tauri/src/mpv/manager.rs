@@ -4,13 +4,14 @@ use super::player::{
     LOADING_GRACE, MAX_RESTARTS, MPV_LOG_KEEP, RECOVERY_WINDOW,
 };
 use super::{
-    close_instance_on_end, close_on_eof_enabled, hwdec_mode, initial_speed, initial_volume,
-    is_valid_hdr_compute_peak, is_valid_pip_geometry, is_valid_tone_mapping, network_timeout_ms,
-    pip_fit_aspect_enabled, screen_index_of, MpvError, DEFAULT_PIP_GEOMETRY, DEFAULT_YTDL_FORMAT,
-    SETTING_HDR_COMPUTE_PEAK, SETTING_HDR_TONE_MAPPING, SETTING_MPV_EXTRA_ARGS, SETTING_MPV_HWDEC,
-    SETTING_MPV_NETWORK_TIMEOUT_MS, SETTING_PIP_FIT_ASPECT, SETTING_PIP_GEOMETRY,
-    SETTING_PLAYER_CLOSE_ON_EOF, SETTING_PLAYER_INITIAL_SPEED, SETTING_PLAYER_INITIAL_VOLUME,
-    SETTING_WHEEL_VOLUME_DELTA, SETTING_WINDOW_SCREEN,
+    close_instance_on_end, close_on_eof_enabled, demuxer_max_back_bytes_arg, demuxer_max_bytes_arg,
+    hwdec_mode, initial_speed, initial_volume, is_valid_hdr_compute_peak, is_valid_pip_geometry,
+    is_valid_tone_mapping, network_timeout_ms, pip_fit_aspect_enabled, screen_index_of, MpvError,
+    DEFAULT_PIP_GEOMETRY, DEFAULT_YTDL_FORMAT, SETTING_HDR_COMPUTE_PEAK, SETTING_HDR_TONE_MAPPING,
+    SETTING_MPV_DEMUXER_MAX_BACK_BYTES, SETTING_MPV_DEMUXER_MAX_BYTES, SETTING_MPV_EXTRA_ARGS,
+    SETTING_MPV_HWDEC, SETTING_MPV_NETWORK_TIMEOUT_MS, SETTING_PIP_FIT_ASPECT,
+    SETTING_PIP_GEOMETRY, SETTING_PLAYER_CLOSE_ON_EOF, SETTING_PLAYER_INITIAL_SPEED,
+    SETTING_PLAYER_INITIAL_VOLUME, SETTING_WHEEL_VOLUME_DELTA, SETTING_WINDOW_SCREEN,
 };
 use crate::db::Db;
 use crate::model::{PlayerAction, PlayerEnded, PlayerState, QueueArmItem};
@@ -201,6 +202,18 @@ impl PlayerManager {
                     .flatten(),
             ),
             hwdec: hwdec_mode(self.db.setting_get(SETTING_MPV_HWDEC).ok().flatten()),
+            demuxer_max_bytes: demuxer_max_bytes_arg(
+                self.db
+                    .setting_get(SETTING_MPV_DEMUXER_MAX_BYTES)
+                    .ok()
+                    .flatten(),
+            ),
+            demuxer_max_back_bytes: demuxer_max_back_bytes_arg(
+                self.db
+                    .setting_get(SETTING_MPV_DEMUXER_MAX_BACK_BYTES)
+                    .ok()
+                    .flatten(),
+            ),
             log_dir: self.log_dir.clone(),
             // 初期速度・初期音量（FR-39、仕様決定 BO）。起動引数へ渡すため
             // 変更は次回の再生開始から有効で、稼働中インスタンスへは適用しない

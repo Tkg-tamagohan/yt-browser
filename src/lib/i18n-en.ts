@@ -272,6 +272,9 @@ export const en = {
   "settings.hdr.hwdec": "HW decode mode",
   "settings.hdr.hwdec.desc":
     "Set to no to disable hardware decoding (increases CPU load)",
+  "settings.hdr.demuxerMaxBytes": "Read-ahead cache limit (demuxer-max-bytes)",
+  "settings.hdr.demuxerMaxBackBytes":
+    "Back-buffer cache limit (demuxer-max-back-bytes)",
   "settings.hdr.unsaved":
     "HDR & mpv args changed while saving; previous values were saved (save again)",
 
