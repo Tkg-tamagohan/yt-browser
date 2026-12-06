@@ -706,12 +706,17 @@ impl ShellView {
                         view.refresh_shortcuts(cx);
                         view.refresh_navigate_on_play(cx);
                         view.prune_shortcut_selection();
-                        if let Some(target) = &view.context_menu.target {
-                            if let ContextMenuSource::RelatedPanel { instance_id } = target.source {
-                                if !view.cards.contains_key(&instance_id) {
-                                    view.context_menu.close();
-                                }
-                            }
+                        let close_stale_menu = matches!(
+                            view.context_menu.target.as_ref(),
+                            Some(target)
+                                if matches!(
+                                    target.source,
+                                    ContextMenuSource::RelatedPanel { instance_id }
+                                        if !view.cards.contains_key(&instance_id)
+                                )
+                        );
+                        if close_stale_menu {
+                            view.close_video_context_menu(cx);
                         }
                         view.refresh_all_open_related_video_actions(cx);
                         if view.active_tab == NavTab::Feed {
@@ -806,7 +811,7 @@ impl ShellView {
                     if ev.closed {
                         self.cards.remove(&ev.instance_id);
                         self.sponsor_segments.remove(&ev.instance_id);
-                        self.close_context_menu_if_source_card(ev.instance_id);
+                        self.close_context_menu_if_source_card(ev.instance_id, cx);
                         self.prune_shortcut_selection();
                     }
                     self.refresh_resume_hint_now(cx);
@@ -820,7 +825,7 @@ impl ShellView {
                     self.apply_queue_effects(q_fx, cx);
                     self.cards.remove(&ev.instance_id);
                     self.sponsor_segments.remove(&ev.instance_id);
-                    self.close_context_menu_if_source_card(ev.instance_id);
+                    self.close_context_menu_if_source_card(ev.instance_id, cx);
                     self.prune_shortcut_selection();
                     self.refresh_resume_hint_now(cx);
                     cx.notify();
@@ -1585,7 +1590,7 @@ impl ShellView {
             let _ = this.update(cx, |view, cx| {
                 view.cards.remove(&instance_id);
                 view.sponsor_segments.remove(&instance_id);
-                view.close_context_menu_if_source_card(instance_id);
+                view.close_context_menu_if_source_card(instance_id, cx);
                 view.prune_shortcut_selection();
                 view.refresh_resume_hint_now(cx);
                 cx.notify();
@@ -3616,7 +3621,7 @@ impl ShellView {
         };
 
         let Some(gen) = opened_gen else {
-            self.close_context_menu_if_source_card(instance_id);
+            self.close_context_menu_if_source_card(instance_id, cx);
             self.prune_shortcut_selection();
             cx.notify();
             return;
@@ -4364,16 +4369,19 @@ impl ShellView {
         }
     }
 
-    fn close_context_menu_if_source_card(&mut self, instance_id: u32) {
-        if let Some(target) = &self.context_menu.target {
-            if let ContextMenuSource::RelatedPanel {
-                instance_id: src_id,
-            } = target.source
-            {
-                if src_id == instance_id {
-                    self.context_menu.close();
-                }
-            }
+    fn close_context_menu_if_source_card(&mut self, instance_id: u32, cx: &mut Context<Self>) {
+        let should_close = matches!(
+            self.context_menu.target.as_ref(),
+            Some(target)
+                if matches!(
+                    target.source,
+                    ContextMenuSource::RelatedPanel {
+                        instance_id: src_id,
+                    } if src_id == instance_id
+                )
+        );
+        if should_close {
+            self.close_video_context_menu(cx);
         }
     }
 
@@ -4457,16 +4465,18 @@ impl ShellView {
                             cx,
                         );
                         finish_playlist_add_with(
-                            view,
+                            &mut (&mut *view, &mut *cx),
                             playlist_id,
-                            Some(|v: &mut ShellView| {
+                            Some(|(v, cx): &mut (&mut ShellView, &mut Context<ShellView>)| {
                                 if v.context_menu.session_gen == menu_gen {
-                                    v.context_menu.close();
+                                    v.close_video_context_menu(cx);
                                 }
                             }),
-                            Some(|v: &mut ShellView, _pl_id| {
-                                v.on_context_menu_playlist_added(source, cx);
-                            }),
+                            Some(
+                                |(v, cx): &mut (&mut ShellView, &mut Context<ShellView>), _pl_id| {
+                                    v.on_context_menu_playlist_added(source, cx);
+                                },
+                            ),
                         );
                     }
                     Ok(Err(e)) => {
@@ -4536,11 +4546,6 @@ impl ShellView {
                     Ok(Ok(pl)) => {
                         let pl_id = pl.id;
                         let pl_name = pl.name.clone();
-                        if view.context_menu.session_gen == menu_gen {
-                            view.context_menu
-                                .input
-                                .update(cx, |i, cx| i.set_text("", cx));
-                        }
                         for card in view.cards.values_mut() {
                             if card.related.open {
                                 let _ = card.related.video_actions.on_playlist_created(pl.clone());
@@ -4562,16 +4567,18 @@ impl ShellView {
                             cx,
                         );
                         finish_playlist_add_with(
-                            view,
+                            &mut (&mut *view, &mut *cx),
                             pl_id,
-                            Some(|v: &mut ShellView| {
+                            Some(|(v, cx): &mut (&mut ShellView, &mut Context<ShellView>)| {
                                 if v.context_menu.session_gen == menu_gen {
-                                    v.context_menu.close();
+                                    v.close_video_context_menu(cx);
                                 }
                             }),
-                            Some(|v: &mut ShellView, _id| {
-                                v.on_context_menu_playlist_added(source, cx);
-                            }),
+                            Some(
+                                |(v, cx): &mut (&mut ShellView, &mut Context<ShellView>), _id| {
+                                    v.on_context_menu_playlist_added(source, cx);
+                                },
+                            ),
                         );
                     }
                     Ok(Err(e)) => {

@@ -110,6 +110,9 @@ impl VideoContextMenuState {
     }
 
     /// メニューを閉じる。
+    ///
+    /// UI 層では内部 `TextInput` と MS-IME 未確定状態の初期化を漏らさないよう直接呼ばず、
+    /// `ShellView::close_video_context_menu` 等の閉鎖ヘルパ経由で閉じること。
     pub fn close(&mut self) {
         self.session_gen = self.session_gen.wrapping_add(1);
         self.target = None;
