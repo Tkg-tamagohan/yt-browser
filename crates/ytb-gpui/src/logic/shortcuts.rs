@@ -110,6 +110,8 @@ pub enum ShortcutRowKey {
     Related(u32, String),
     /// `/feed` 購読フィード一覧内の動画行 `video_id`。
     Feed(String),
+    /// `/search` 検索結果一覧内の動画行 `video_id`。
+    Search(String),
 }
 
 /// 選択中の行識別子（例: `ShortcutRowKey`）から現在の可視一覧内インデックスを解決する。
@@ -334,5 +336,54 @@ mod tests {
         // 同動画 ID でも Related と Feed は一致しない
         let related_rows = vec![ShortcutRowKey::Related(1, "vid2".into())];
         assert_eq!(resolve_selected_index(sel_feed.as_ref(), &related_rows), -1);
+    }
+
+    /// SC-08: `ShortcutRowKey::Search` が追加読込・ブロック・新規検索による行変化と他タブ識別子分離を保つ。
+    #[test]
+    fn sc_08_shortcut_row_key_search_tracking_and_isolation() {
+        let search_rows = vec![
+            ShortcutRowKey::Search("vid1".into()),
+            ShortcutRowKey::Search("vid2".into()),
+        ];
+        let sel_search = Some(ShortcutRowKey::Search("vid2".into()));
+        assert_eq!(resolve_selected_index(sel_search.as_ref(), &search_rows), 1);
+
+        // さらに読み込む追記後も選択行 vid2 に追従する
+        let after_load_more = vec![
+            ShortcutRowKey::Search("vid1".into()),
+            ShortcutRowKey::Search("vid2".into()),
+            ShortcutRowKey::Search("vid3".into()),
+        ];
+        assert_eq!(
+            resolve_selected_index(sel_search.as_ref(), &after_load_more),
+            1
+        );
+
+        // 先行行がブロック除外されても vid2 に追従し、選択行自身が消滅したら -1 に戻る
+        let after_preceding_blocked = vec![
+            ShortcutRowKey::Search("vid2".into()),
+            ShortcutRowKey::Search("vid3".into()),
+        ];
+        assert_eq!(
+            resolve_selected_index(sel_search.as_ref(), &after_preceding_blocked),
+            0
+        );
+        let after_selected_blocked = vec![ShortcutRowKey::Search("vid3".into())];
+        assert_eq!(
+            resolve_selected_index(sel_search.as_ref(), &after_selected_blocked),
+            -1
+        );
+
+        // 同動画 ID でも Feed / Related とは一致しない
+        assert_eq!(
+            resolve_selected_index(
+                sel_search.as_ref(),
+                &[
+                    ShortcutRowKey::Feed("vid2".into()),
+                    ShortcutRowKey::Related(1, "vid2".into()),
+                ],
+            ),
+            -1
+        );
     }
 }

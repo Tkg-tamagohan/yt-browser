@@ -52,8 +52,9 @@ use crate::components::select::{select_group, SelectOption};
 use crate::components::text_input::{TextInput, TextInputEvent};
 use crate::components::toast::{toast_stack, ToastAction, ToastKind, ToastQueue};
 use crate::components::video_context_menu::{
-    render_video_context_menu, ContextMenuSource, ContextMenuTrigger, VideoContextMenuCallbacks,
-    VideoContextMenuState,
+    render_video_context_menu, should_close_context_menu_on_channel_block,
+    should_close_context_menu_on_search_reset, ContextMenuSource, ContextMenuTrigger,
+    VideoContextMenuCallbacks, VideoContextMenuState,
 };
 use crate::components::video_row::{ThumbResolve, ThumbnailTracker};
 use crate::components::virtual_list::virtual_list;
@@ -86,6 +87,7 @@ use crate::logic::queue::{
     next_rand_unit, ArmTarget, LoopMode, PersistJob, PlaylistPersistOp, QueueEffects, QueueKey,
     QueuePanelSideTab, QueueStore, MAX_QUEUE_ITEMS,
 };
+use crate::logic::search::{next_search_count, should_fetch_more_from_backend};
 use crate::logic::seek::SponsorSegment;
 use crate::logic::shortcuts::{
     can_dispatch_shortcut, move_index, resolve_selected_index, resolve_shortcut, shortcuts_enabled,
@@ -100,6 +102,12 @@ use crate::pages::feed::{
     FeedClickCb, FeedDropdownCallbacks, FeedDropdownKind, FeedPageCallbacks, FeedPageState,
     FeedRowCallbacks, FeedRowRenderCtx, FEED_NARROW_BREAKPOINT_PX, FEED_PREFETCH_BUCKET_SIZE,
     FEED_THUMB_PREFETCH_WINDOW,
+};
+use crate::pages::search::{
+    render_search_load_more_row, render_search_page, render_search_row, search_is_narrow_layout,
+    search_virtual_row_height, SearchClickCb, SearchPageCallbacks, SearchPageState,
+    SearchRowCallbacks, SearchRowRenderCtx, SEARCH_PREFETCH_BUCKET_SIZE,
+    SEARCH_THUMB_PREFETCH_WINDOW,
 };
 use crate::platform;
 use crate::platform::paths::AppPaths;
@@ -202,6 +210,15 @@ struct PlayerCardEntry {
 enum ShortcutScrollTarget {
     Related { instance_id: u32, row_idx: usize },
     Feed { display_idx: usize },
+    Search { row_idx: usize },
+}
+
+/// ショートカット `Enter` 時の再生ターゲット。
+#[derive(Clone)]
+enum ShortcutPlayTarget {
+    Related(String),
+    Feed(Box<FeedItem>),
+    Search(String),
 }
 
 /// ショートカットで走査可能な可視動画行の参照。
@@ -209,7 +226,7 @@ struct VisibleVideoRow {
     key: ShortcutRowKey,
     scroll_target: ShortcutScrollTarget,
     video: VideoRef,
-    feed_item: Option<FeedItem>,
+    play_target: ShortcutPlayTarget,
 }
 
 /// M6（500 件フィード初回描画）ベンチマークの状態機械（`isolated_perf` 専用）。
@@ -343,8 +360,9 @@ pub struct ShellView {
     shortcut_selected: Option<ShortcutRowKey>,
     _keystroke_sub: Subscription,
 
-    // Phase 4-4 購読フィード画面 `/feed`・再生時自動遷移・M6 ベンチマーク
+    // Phase 4-4 購読フィード画面 `/feed`・Phase 4-5 検索画面 `/search`・再生時自動遷移・M6 ベンチマーク
     feed: FeedPageState,
+    search: SearchPageState,
     navigate_on_play: bool,
     navigate_on_play_event_seen: bool,
     navigate_on_play_req: u64,
@@ -352,6 +370,17 @@ pub struct ShellView {
 
     // 通知トースト
     toasts: ToastQueue,
+}
+
+async fn fetch_video_action_snapshot(
+    db: Db,
+) -> Result<(HashSet<String>, Vec<Playlist>, HashSet<String>), workflow::WorkflowError> {
+    let favs = workflow::library::favorite_list(&db).await?;
+    let playlists = workflow::playlist::playlist_list(&db).await?;
+    let watch_later = workflow::library::watch_later_list(&db).await?;
+    let fav_ids: HashSet<String> = favs.into_iter().map(|f| f.video_id).collect();
+    let wl_ids: HashSet<String> = watch_later.into_iter().map(|w| w.video_id).collect();
+    Ok((fav_ids, playlists, wl_ids))
 }
 
 impl ShellView {
@@ -368,6 +397,8 @@ impl ShellView {
         let feed_sub_input = cx.new(|cx| TextInput::new(cx, feed_sub_placeholder, theme));
         let feed_cat_placeholder = t(init.initial_lang, "feed.category.placeholder");
         let feed_new_cat_input = cx.new(|cx| TextInput::new(cx, feed_cat_placeholder, theme));
+        let search_placeholder = t(init.initial_lang, "search.placeholder");
+        let search_query_input = cx.new(|cx| TextInput::new(cx, search_placeholder, theme));
 
         cx.subscribe(
             &play_input,
@@ -462,6 +493,24 @@ impl ShellView {
                 TextInputEvent::Cancel => {
                     this.close_feed_dropdown(cx);
                 }
+                TextInputEvent::Focus => {
+                    this.close_video_context_menu(cx);
+                    this.close_feed_dropdown(cx);
+                }
+            },
+        )
+        .detach();
+
+        cx.subscribe(
+            &search_query_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Change(_) => {
+                    cx.notify();
+                }
+                TextInputEvent::Submit(_) => {
+                    this.search_submit(cx);
+                }
+                TextInputEvent::Cancel => {}
                 TextInputEvent::Focus => {
                     this.close_video_context_menu(cx);
                     this.close_feed_dropdown(cx);
@@ -599,6 +648,7 @@ impl ShellView {
             shortcut_selected: None,
             _keystroke_sub,
             feed: FeedPageState::new(feed_sub_input, feed_new_cat_input),
+            search: SearchPageState::new(search_query_input),
             navigate_on_play: true,
             navigate_on_play_event_seen: false,
             navigate_on_play_req: 0,
@@ -1057,6 +1107,7 @@ impl ShellView {
             input.set_theme(theme, cx);
         });
         self.feed.sync_theme(theme, cx);
+        self.search.sync_theme(theme, cx);
         let show = self.sponsor_show_segments;
         for entry in self.cards.values() {
             let pos = entry.state.position;
@@ -1097,6 +1148,7 @@ impl ShellView {
             input.set_placeholder(bm_placeholder, cx);
         });
         self.feed.sync_theme_and_lang(self.theme, lang, cx);
+        self.search.sync_theme_and_lang(self.theme, lang, cx);
         if let Err(e) = self.db.setting_set(SETTING_UI_LANGUAGE, lang.as_str()) {
             tracing::warn!(error = %e, "ui.language の保存に失敗");
         }
@@ -1787,22 +1839,7 @@ impl ShellView {
                     }
                 }
                 if let Ok(Ok(ch)) = &res {
-                    for card in view.cards.values_mut() {
-                        if let Some(c) = card.channel.as_mut() {
-                            if c.input.as_deref() == Some(ch.channel_id.as_str())
-                                || c.input.as_deref() == Some(raw_input.as_str())
-                            {
-                                c.input = Some(ch.channel_id.clone());
-                                if c.title.is_none() {
-                                    c.title = Some(ch.title.clone());
-                                }
-                                c.subscribed = true;
-                            }
-                        }
-                    }
-                    if view.active_tab == NavTab::Feed {
-                        view.feed_refresh_all(cx);
-                    }
+                    view.sync_subscribed_channel(ch, &raw_input, cx);
                 }
                 match res {
                     Ok(Ok(ch)) => {
@@ -3094,6 +3131,10 @@ impl ShellView {
                 self.feed.initialized = true;
                 self.feed_refresh_all(cx);
                 self.refresh_feed_video_actions(cx);
+            } else if tab == NavTab::Search {
+                self.search.session.initialized = true;
+                self.search.session.last_prefetched_bucket = None;
+                self.refresh_search_video_actions(cx);
             }
         }
     }
@@ -3227,6 +3268,8 @@ impl ShellView {
                     .focus_handle(cx)
                     .is_focused(window))
             || (self.active_tab == NavTab::Feed && self.feed.is_any_text_input_focused(window, cx))
+            || (self.active_tab == NavTab::Search
+                && self.search.is_any_text_input_focused(window, cx))
     }
 
     fn is_activate_target_focused(&self, _window: &Window, _cx: &App) -> bool {
@@ -3250,7 +3293,7 @@ impl ShellView {
                                     row_idx,
                                 },
                                 video: video_ref_from_search(item),
-                                feed_item: None,
+                                play_target: ShortcutPlayTarget::Related(item.video_id.clone()),
                             });
                         }
                     }
@@ -3263,7 +3306,17 @@ impl ShellView {
                         key: ShortcutRowKey::Feed(item.video_id.clone()),
                         scroll_target: ShortcutScrollTarget::Feed { display_idx },
                         video: vref,
-                        feed_item: Some(item),
+                        play_target: ShortcutPlayTarget::Feed(Box::new(item)),
+                    });
+                }
+            }
+            NavTab::Search => {
+                for (row_idx, item) in self.search.session.pagination.results.iter().enumerate() {
+                    out.push(VisibleVideoRow {
+                        key: ShortcutRowKey::Search(item.video_id.clone()),
+                        scroll_target: ShortcutScrollTarget::Search { row_idx },
+                        video: video_ref_from_search(item),
+                        play_target: ShortcutPlayTarget::Search(item.video_id.clone()),
                     });
                 }
             }
@@ -3300,7 +3353,17 @@ impl ShellView {
         }
         match self.shortcut_selected.as_ref()? {
             ShortcutRowKey::Feed(vid) => Some(vid.as_str()),
-            ShortcutRowKey::Related(_, _) => None,
+            ShortcutRowKey::Related(_, _) | ShortcutRowKey::Search(_) => None,
+        }
+    }
+
+    fn selected_search_video_id(&self) -> Option<&str> {
+        if !self.shortcuts_enabled || self.active_tab != NavTab::Search {
+            return None;
+        }
+        match self.shortcut_selected.as_ref()? {
+            ShortcutRowKey::Search(vid) => Some(vid.as_str()),
+            ShortcutRowKey::Related(_, _) | ShortcutRowKey::Feed(_) => None,
         }
     }
 
@@ -3321,6 +3384,16 @@ impl ShellView {
                 self.active_tab == NavTab::Feed
                     && self.feed.items.iter().any(|it| it.video_id == *sel_vid)
             }
+            ShortcutRowKey::Search(sel_vid) => {
+                self.active_tab == NavTab::Search
+                    && self
+                        .search
+                        .session
+                        .pagination
+                        .results
+                        .iter()
+                        .any(|it| it.video_id == *sel_vid)
+            }
         };
         if !still_visible {
             self.shortcut_selected = None;
@@ -3337,6 +3410,7 @@ impl ShellView {
             && !self.setup_open
             && !self.context_menu.input.read(cx).has_marked_text()
             && !self.feed.has_marked_text(cx)
+            && !self.search.has_marked_text(cx)
         {
             if self.context_menu.is_open() {
                 if self
@@ -3409,6 +3483,12 @@ impl ShellView {
                                 .scroll_to_item(display_idx, ScrollStrategy::Center);
                             self.ensure_feed_thumbnails_around(display_idx, cx);
                         }
+                        ShortcutScrollTarget::Search { row_idx } => {
+                            self.search
+                                .list_scroll_handle
+                                .scroll_to_item(row_idx, ScrollStrategy::Center);
+                            self.ensure_search_thumbnails_around(row_idx, cx);
+                        }
                     }
                 }
                 cx.notify();
@@ -3422,10 +3502,16 @@ impl ShellView {
                     return;
                 }
                 if let Some(sel) = rows.get(cur as usize) {
-                    if let Some(feed_item) = sel.feed_item.clone() {
-                        self.feed_play_item(feed_item, cx);
-                    } else {
-                        self.play_related_video(sel.video.video_id.clone(), cx);
+                    match sel.play_target.clone() {
+                        ShortcutPlayTarget::Feed(feed_item) => {
+                            self.feed_play_item(*feed_item, cx);
+                        }
+                        ShortcutPlayTarget::Related(video_id) => {
+                            self.play_related_video(video_id, cx);
+                        }
+                        ShortcutPlayTarget::Search(video_id) => {
+                            self.search_play_item(video_id, cx);
+                        }
                     }
                 }
             }
@@ -3620,6 +3706,9 @@ impl ShellView {
         if self.feed.initialized || self.active_tab == NavTab::Feed {
             self.refresh_feed_video_actions(cx);
         }
+        if self.search.session.initialized || self.active_tab == NavTab::Search {
+            self.refresh_search_video_actions(cx);
+        }
     }
 
     fn refresh_related_video_actions(&mut self, instance_id: u32, cx: &mut Context<Self>) {
@@ -3630,17 +3719,7 @@ impl ShellView {
         let db = self.db.clone();
         let rt = self.rt_handle.clone();
         cx.spawn(async move |this, cx| {
-            let res = rt
-                .spawn(async move {
-                    let favs = workflow::library::favorite_list(&db).await?;
-                    let playlists = workflow::playlist::playlist_list(&db).await?;
-                    let watch_later = workflow::library::watch_later_list(&db).await?;
-                    let fav_ids: HashSet<String> = favs.into_iter().map(|f| f.video_id).collect();
-                    let wl_ids: HashSet<String> =
-                        watch_later.into_iter().map(|w| w.video_id).collect();
-                    Ok::<_, workflow::WorkflowError>((fav_ids, playlists, wl_ids))
-                })
-                .await;
+            let res = rt.spawn(fetch_video_action_snapshot(db)).await;
             if let Ok(Ok((fav_ids, playlists, wl_ids))) = res {
                 let _ = this.update(cx, |view, cx| {
                     if let Some(entry) = view.cards.get_mut(&instance_id) {
@@ -3699,47 +3778,67 @@ impl ShellView {
         title: String,
         cx: &mut Context<Self>,
     ) {
+        if !self
+            .search
+            .session
+            .block_in_flight
+            .insert(channel_id.clone())
+        {
+            return;
+        }
         let db = self.db.clone();
         let rt = self.rt_handle.clone();
         let ch_id_req = channel_id.clone();
         let title_req = title.clone();
+        cx.notify();
+
         cx.spawn(async move |this, cx| {
             let res =
                 rt.spawn(async move {
                     workflow::filter::block_channel(&ch_id_req, &title_req, &db).await
                 })
                 .await;
-            let _ = this.update(cx, |view, cx| match res {
-                Ok(Ok(())) => {
-                    let _ = instance_id;
-                    for entry in view.cards.values_mut() {
-                        entry.related.remove_channel(&channel_id);
+            let _ = this.update(cx, |view, cx| {
+                view.search.session.block_in_flight.remove(&channel_id);
+                match res {
+                    Ok(Ok(())) => {
+                        let _ = instance_id;
+                        for entry in view.cards.values_mut() {
+                            entry.related.remove_channel(&channel_id);
+                        }
+                        view.feed.remove_channel_items(&channel_id);
+                        view.search.session.remove_blocked_channel(&channel_id);
+                        if should_close_context_menu_on_channel_block(
+                            view.context_menu.target.as_ref(),
+                            &channel_id,
+                        ) {
+                            view.close_video_context_menu(cx);
+                        }
+                        view.prune_shortcut_selection();
+                        view.push_toast(
+                            t_fmt(view.lang, "blocked.added", &[("title", &title)]),
+                            ToastKind::Info,
+                            cx,
+                        );
                     }
-                    view.feed.remove_channel_items(&channel_id);
-                    view.prune_shortcut_selection();
-                    view.push_toast(
-                        t_fmt(view.lang, "blocked.added", &[("title", &title)]),
-                        ToastKind::Info,
-                        cx,
-                    );
-                    cx.notify();
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "blocked.addFailed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "blocked.addFailed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
                 }
-                Ok(Err(e)) => {
-                    let msg = e.to_string();
-                    view.push_toast(
-                        t_fmt(view.lang, "blocked.addFailed", &[("message", &msg)]),
-                        ToastKind::Danger,
-                        cx,
-                    );
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    view.push_toast(
-                        t_fmt(view.lang, "blocked.addFailed", &[("message", &msg)]),
-                        ToastKind::Danger,
-                        cx,
-                    );
-                }
+                cx.notify();
             });
         })
         .detach();
@@ -3795,6 +3894,15 @@ impl ShellView {
                             && view.feed.video_actions.on_fav_change(&vid, next_faved)
                         {
                             view.refresh_feed_video_actions(cx);
+                        }
+                        if (view.search.session.initialized || view.active_tab == NavTab::Search)
+                            && view
+                                .search
+                                .session
+                                .video_actions
+                                .on_fav_change(&vid, next_faved)
+                        {
+                            view.refresh_search_video_actions(cx);
                         }
                         if currently_faved {
                             if let Some(snapshot) = removed_snapshot {
@@ -3878,6 +3986,11 @@ impl ShellView {
                         {
                             view.refresh_feed_video_actions(cx);
                         }
+                        if (view.search.session.initialized || view.active_tab == NavTab::Search)
+                            && view.search.session.video_actions.on_fav_change(&vid, true)
+                        {
+                            view.refresh_search_video_actions(cx);
+                        }
                         view.push_toast(
                             t(view.lang, "library.restored").to_string(),
                             ToastKind::Success,
@@ -3956,6 +4069,15 @@ impl ShellView {
                             && view.feed.video_actions.on_watch_later_change(&vid, next_wl)
                         {
                             view.refresh_feed_video_actions(cx);
+                        }
+                        if (view.search.session.initialized || view.active_tab == NavTab::Search)
+                            && view
+                                .search
+                                .session
+                                .video_actions
+                                .on_watch_later_change(&vid, next_wl)
+                        {
+                            view.refresh_search_video_actions(cx);
                         }
                         let msg_key = if currently_watch_later {
                             "library.watchLater.removed"
@@ -4217,20 +4339,21 @@ impl ShellView {
         if self.is_any_text_input_focused(window, cx) {
             window.blur();
         }
-        let opened =
+        let _opened =
             self.context_menu
                 .toggle_from_button(trigger_key, video, anchor.0, anchor.1, source);
-        if opened {
-            self.context_menu
-                .input
-                .update(cx, |i, cx| i.set_text("", cx));
-        }
+        self.context_menu
+            .input
+            .update(cx, |i, cx| i.set_text("", cx));
         cx.notify();
     }
 
     fn close_video_context_menu(&mut self, cx: &mut Context<Self>) {
         if self.context_menu.is_open() {
             self.context_menu.close();
+            self.context_menu
+                .input
+                .update(cx, |i, cx| i.set_text("", cx));
             cx.notify();
         }
     }
@@ -4262,6 +4385,7 @@ impl ShellView {
                 .map(|e| e.related.video_actions.playlists.clone())
                 .unwrap_or_default(),
             ContextMenuSource::Feed => self.feed.video_actions.playlists.clone(),
+            ContextMenuSource::Search => self.search.session.video_actions.playlists.clone(),
         }
     }
 
@@ -4283,6 +4407,11 @@ impl ShellView {
             && self.feed.video_actions.on_playlist_added()
         {
             self.refresh_feed_video_actions(cx);
+        }
+        if (self.search.session.initialized || self.active_tab == NavTab::Search)
+            && self.search.session.video_actions.on_playlist_added()
+        {
+            self.refresh_search_video_actions(cx);
         }
     }
 
@@ -4420,6 +4549,13 @@ impl ShellView {
                         if view.feed.initialized || view.active_tab == NavTab::Feed {
                             let _ = view.feed.video_actions.on_playlist_created(pl.clone());
                         }
+                        if view.search.session.initialized || view.active_tab == NavTab::Search {
+                            let _ = view
+                                .search
+                                .session
+                                .video_actions
+                                .on_playlist_created(pl.clone());
+                        }
                         view.push_toast(
                             t_fmt(view.lang, "library.playlist.added", &[("name", &pl_name)]),
                             ToastKind::Success,
@@ -4507,17 +4643,7 @@ impl ShellView {
         let db = self.db.clone();
         let rt = self.rt_handle.clone();
         cx.spawn(async move |this, cx| {
-            let res = rt
-                .spawn(async move {
-                    let favs = workflow::library::favorite_list(&db).await?;
-                    let playlists = workflow::playlist::playlist_list(&db).await?;
-                    let watch_later = workflow::library::watch_later_list(&db).await?;
-                    let fav_ids: HashSet<String> = favs.into_iter().map(|f| f.video_id).collect();
-                    let wl_ids: HashSet<String> =
-                        watch_later.into_iter().map(|w| w.video_id).collect();
-                    Ok::<_, workflow::WorkflowError>((fav_ids, playlists, wl_ids))
-                })
-                .await;
+            let res = rt.spawn(fetch_video_action_snapshot(db)).await;
             if let Ok(Ok((fav_ids, playlists, wl_ids))) = res {
                 let _ = this.update(cx, |view, cx| {
                     if view
@@ -4730,26 +4856,12 @@ impl ShellView {
                         view.feed
                             .sub_input
                             .update(cx, |inp, cx| inp.set_text("", cx));
-                        // 再生中プレイヤーカード側の購読状態も横断同期する
-                        for card in view.cards.values_mut() {
-                            if let Some(c) = card.channel.as_mut() {
-                                if c.input.as_deref() == Some(ch.channel_id.as_str())
-                                    || c.input.as_deref() == Some(raw_input.as_str())
-                                {
-                                    c.input = Some(ch.channel_id.clone());
-                                    if c.title.is_none() {
-                                        c.title = Some(ch.title.clone());
-                                    }
-                                    c.subscribed = true;
-                                }
-                            }
-                        }
+                        view.sync_subscribed_channel(&ch, &raw_input, cx);
                         view.push_toast(
                             t_fmt(view.lang, "feed.subscribed", &[("title", &ch.title)]),
                             ToastKind::Success,
                             cx,
                         );
-                        view.feed_refresh_all(cx);
                     }
                     Ok(Err(e)) => {
                         let msg = e.to_string();
@@ -5478,6 +5590,499 @@ impl ShellView {
                 }),
                 on_clear_channel_feed: Rc::new(move |_, cx| {
                     e_clr.update(cx, |this, cx| this.feed_clear_channel(cx));
+                }),
+                on_load_more,
+            },
+        )
+    }
+
+    // =========================================================================
+    // Phase 4-5 検索画面 `/search` 配線・横断同期
+    // =========================================================================
+
+    fn sync_subscribed_channel(
+        &mut self,
+        ch: &ytb_core::model::Channel,
+        raw_input: &str,
+        cx: &mut Context<Self>,
+    ) {
+        for card in self.cards.values_mut() {
+            if let Some(c) = card.channel.as_mut() {
+                if c.input.as_deref() == Some(ch.channel_id.as_str())
+                    || c.input.as_deref() == Some(raw_input)
+                {
+                    c.input = Some(ch.channel_id.clone());
+                    if c.title.is_none() {
+                        c.title = Some(ch.title.clone());
+                    }
+                    c.subscribed = true;
+                }
+            }
+        }
+        if self.feed.initialized || self.active_tab == NavTab::Feed {
+            self.feed_refresh_all(cx);
+        }
+    }
+
+    fn ensure_search_thumbnails_around(&mut self, anchor: usize, cx: &mut Context<Self>) {
+        if self.active_tab != NavTab::Search || self.search.session.pagination.results.is_empty() {
+            return;
+        }
+        let range = feed_prefetch_window(
+            self.search.session.pagination.results.len(),
+            anchor,
+            SEARCH_THUMB_PREFETCH_WINDOW,
+        );
+        let pending: Vec<(String, Option<String>)> = self.search.session.pagination.results[range]
+            .iter()
+            .map(|r| (r.video_id.clone(), r.thumbnail_url.clone()))
+            .collect();
+        self.search.session.last_prefetched_bucket = Some(anchor / SEARCH_PREFETCH_BUCKET_SIZE);
+        for (video_id, thumb_url) in pending {
+            self.ensure_thumbnail_fetch(&video_id, thumb_url.as_deref(), cx);
+        }
+    }
+
+    fn refresh_search_video_actions(&mut self, cx: &mut Context<Self>) {
+        let seq = self.search.session.video_actions.begin_load();
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt.spawn(fetch_video_action_snapshot(db)).await;
+            if let Ok(Ok((fav_ids, playlists, wl_ids))) = res {
+                let _ = this.update(cx, |view, cx| {
+                    if view
+                        .search
+                        .session
+                        .video_actions
+                        .apply_load(seq, fav_ids, playlists, wl_ids)
+                    {
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn search_submit(&mut self, cx: &mut Context<Self>) {
+        if self.search.session.searching {
+            return;
+        }
+        let q = self.search.query_input.read(cx).text().trim().to_string();
+        if q.is_empty() {
+            return;
+        }
+        let seq = self.search.session.begin_initial_request();
+        let db = self.db.clone();
+        let ytapi = Arc::clone(&self.ytapi);
+        let resolver = self.ytdlp_resolver.clone();
+        let ng = Arc::clone(&self.ng);
+        let rt = self.rt_handle.clone();
+        let query_req = q.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    workflow::discovery::search(
+                        &query_req,
+                        Some(workflow::discovery::SEARCH_LIMIT),
+                        &db,
+                        &ytapi,
+                        &resolver,
+                        &ng,
+                    )
+                    .await
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok(Ok(page)) => {
+                        if view.search.apply_initial(seq, q, page) {
+                            if should_close_context_menu_on_search_reset(
+                                view.context_menu.target.as_ref(),
+                            ) {
+                                view.close_video_context_menu(cx);
+                            }
+                            if matches!(view.shortcut_selected, Some(ShortcutRowKey::Search(_))) {
+                                view.shortcut_selected = None;
+                            }
+                            view.prune_shortcut_selection();
+                            view.ensure_search_thumbnails_around(0, cx);
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        if view.search.session.finish_err(seq) {
+                            let msg = e.to_string();
+                            view.push_toast(
+                                t_fmt(view.lang, "search.failed", &[("message", &msg)]),
+                                ToastKind::Danger,
+                                cx,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        if view.search.session.finish_err(seq) {
+                            let msg = e.to_string();
+                            view.push_toast(
+                                t_fmt(view.lang, "search.failed", &[("message", &msg)]),
+                                ToastKind::Danger,
+                                cx,
+                            );
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn search_load_more(&mut self, cx: &mut Context<Self>) {
+        if self.search.session.searching
+            || self.search.session.searched_query.is_empty()
+            || !self.search.session.pagination.has_more
+        {
+            return;
+        }
+        if !should_fetch_more_from_backend(&self.search.session.pagination) {
+            let prev_len = self.search.session.pagination.results.len();
+            self.search.session.consume_pending();
+            self.prune_shortcut_selection();
+            self.ensure_search_thumbnails_around(prev_len, cx);
+            cx.notify();
+            return;
+        }
+        let next_limit = next_search_count(&self.search.session.pagination);
+        let query = self.search.session.searched_query.clone();
+        let seq = self.search.session.begin_request();
+        let db = self.db.clone();
+        let ytapi = Arc::clone(&self.ytapi);
+        let resolver = self.ytdlp_resolver.clone();
+        let ng = Arc::clone(&self.ng);
+        let rt = self.rt_handle.clone();
+        let count_req = next_limit.min(u32::MAX as usize) as u32;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    workflow::discovery::search(
+                        &query,
+                        Some(count_req),
+                        &db,
+                        &ytapi,
+                        &resolver,
+                        &ng,
+                    )
+                    .await
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok(Ok(page)) => {
+                        let prev_len = view.search.session.pagination.results.len();
+                        if view.search.session.apply_load_more(seq, page, next_limit) {
+                            view.prune_shortcut_selection();
+                            view.ensure_search_thumbnails_around(prev_len, cx);
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        if view.search.session.finish_err(seq) {
+                            let msg = e.to_string();
+                            view.push_toast(
+                                t_fmt(view.lang, "search.failed", &[("message", &msg)]),
+                                ToastKind::Danger,
+                                cx,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        if view.search.session.finish_err(seq) {
+                            let msg = e.to_string();
+                            view.push_toast(
+                                t_fmt(view.lang, "search.failed", &[("message", &msg)]),
+                                ToastKind::Danger,
+                                cx,
+                            );
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn search_play_item(&mut self, video_id: String, cx: &mut Context<Self>) {
+        let players = Arc::clone(&self.players);
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    workflow::player::play_video(&video_id, true, None, None, None, &players, &db)
+                        .await
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(Ok(_)) => {
+                    if view.navigate_on_play && view.active_tab != NavTab::Play {
+                        view.switch_tab(NavTab::Play, cx);
+                    }
+                    cx.notify();
+                }
+                Ok(Err(e)) => {
+                    let msg = e.to_string();
+                    view.push_toast(
+                        t_fmt(view.lang, "player.error", &[("message", &msg)]),
+                        ToastKind::Danger,
+                        cx,
+                    );
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    view.push_toast(
+                        t_fmt(view.lang, "player.error", &[("message", &msg)]),
+                        ToastKind::Danger,
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn search_subscribe(&mut self, input: String, display_title: String, cx: &mut Context<Self>) {
+        let key = input.trim().to_string();
+        if key.is_empty() || !self.search.session.subscribe_in_flight.insert(key.clone()) {
+            return;
+        }
+        let db = self.db.clone();
+        let poller = Arc::clone(&self.feed_poller);
+        let ytapi = Arc::clone(&self.ytapi);
+        let resolver = self.ytdlp_resolver.clone();
+        let rt = self.rt_handle.clone();
+        let raw_input = key.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    let sub = workflow::channel::subscribe_channel(
+                        &raw_input, None, &db, &poller, &ytapi, &resolver,
+                    )
+                    .await?;
+                    Ok::<_, workflow::WorkflowError>(sub.channel)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.search.session.subscribe_in_flight.remove(&key);
+                match res {
+                    Ok(Ok(ch)) => {
+                        view.sync_subscribed_channel(&ch, &key, cx);
+                        let title = if ch.title.trim().is_empty() {
+                            display_title.as_str()
+                        } else {
+                            ch.title.as_str()
+                        };
+                        view.push_toast(
+                            t_fmt(view.lang, "feed.subscribed", &[("title", title)]),
+                            ToastKind::Success,
+                            cx,
+                        );
+                    }
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "feed.subscribeFailed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "feed.subscribeFailed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn search_row_callbacks(&self, cx: &mut Context<Self>) -> SearchRowCallbacks {
+        let e_play = cx.entity().clone();
+        let e_sub = cx.entity().clone();
+        let e_block = cx.entity().clone();
+        let e_fav = cx.entity().clone();
+        let e_pl = cx.entity().clone();
+        let e_ctx = cx.entity().clone();
+        let e_wl = cx.entity().clone();
+        let e_qadd = cx.entity().clone();
+        let e_qnext = cx.entity().clone();
+        let e_lw = cx.entity().clone();
+
+        SearchRowCallbacks {
+            on_play: Rc::new(move |vid, _, cx| {
+                e_play.update(cx, |this, cx| this.search_play_item(vid, cx));
+            }),
+            on_subscribe: Rc::new(move |input, title, _, cx| {
+                e_sub.update(cx, |this, cx| this.search_subscribe(input, title, cx));
+            }),
+            on_block: Rc::new(move |ch_id, title, _, cx| {
+                e_block.update(cx, |this, cx| {
+                    this.block_related_channel(0, ch_id, title, cx);
+                });
+            }),
+            on_toggle_fav: Rc::new(move |video, faved, _, cx| {
+                e_fav.update(cx, |this, cx| {
+                    this.toggle_favorite_for_source(ContextMenuSource::Search, video, faved, cx);
+                });
+            }),
+            on_toggle_playlist_menu: Rc::new(move |trigger_key, video, x, y, win, cx| {
+                e_pl.update(cx, |this, cx| {
+                    this.toggle_video_context_menu_from_button(
+                        trigger_key,
+                        video,
+                        (x, y),
+                        ContextMenuSource::Search,
+                        win,
+                        cx,
+                    );
+                });
+            }),
+            on_open_context_menu: Rc::new(move |video, x, y, win, cx| {
+                e_ctx.update(cx, |this, cx| {
+                    this.open_video_context_menu(video, x, y, ContextMenuSource::Search, win, cx);
+                });
+            }),
+            on_toggle_watch_later: Rc::new(move |video, wl, _, cx| {
+                e_wl.update(cx, |this, cx| {
+                    this.toggle_watch_later_for_source(ContextMenuSource::Search, video, wl, cx);
+                });
+            }),
+            on_queue_add: Rc::new(move |video, _, cx| {
+                e_qadd.update(cx, |this, cx| this.queue_add_video_ref(video, cx));
+            }),
+            on_queue_play_next: Rc::new(move |video, _, cx| {
+                e_qnext.update(cx, |this, cx| this.queue_play_next_video_ref(video, cx));
+            }),
+            on_toggle_live_wait: Rc::new(move |video, waiting, _, cx| {
+                e_lw.update(cx, |this, cx| this.toggle_live_wait(video, waiting, cx));
+            }),
+        }
+    }
+
+    fn render_search_tab(
+        &mut self,
+        viewport_width: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let query_non_empty = !self.search.query_input.read(cx).text().trim().is_empty();
+        let row_callbacks = self.search_row_callbacks(cx);
+        let narrow = search_is_narrow_layout(viewport_width, self.queue_store.panel_open);
+        let row_height = search_virtual_row_height(self.density, narrow);
+
+        let e_load_more = cx.entity().clone();
+        let on_load_more: SearchClickCb = Rc::new(move |_, cx| {
+            e_load_more.update(cx, |this, cx| this.search_load_more(cx));
+        });
+
+        let item_count = self.search.session.display_row_count();
+        let list_el = if item_count > 0 {
+            let scroll_handle = self.search.list_scroll_handle.clone();
+            let row_cbs_vlist = row_callbacks;
+            let on_more_vlist = Rc::clone(&on_load_more);
+            let vlist = virtual_list(
+                "ytb-search-virtual-list",
+                item_count,
+                &scroll_handle,
+                cx,
+                move |this, range, window, cx| {
+                    let results_len = this.search.session.pagination.results.len();
+                    if results_len > 0 && range.start < results_len {
+                        let bucket = range.start / SEARCH_PREFETCH_BUCKET_SIZE;
+                        if this.search.session.last_prefetched_bucket != Some(bucket) {
+                            this.search.session.last_prefetched_bucket = Some(bucket);
+                            let anchor = range.start;
+                            let entity = cx.entity().clone();
+                            window.defer(cx, move |_, cx| {
+                                entity.update(cx, |view, cx| {
+                                    view.ensure_search_thumbnails_around(anchor, cx);
+                                });
+                            });
+                        }
+                    }
+
+                    let waiting_ids: HashSet<String> =
+                        this.live_waits.iter().map(|w| w.video_id.clone()).collect();
+                    let active_trigger =
+                        this.context_menu
+                            .target
+                            .as_ref()
+                            .and_then(|t| match &t.trigger {
+                                ContextMenuTrigger::ActionButton(k) => Some(k.as_str()),
+                                ContextMenuTrigger::RowRightClick => None,
+                            });
+                    let selected_vid = this.selected_search_video_id().map(str::to_string);
+                    let render_ctx = SearchRowRenderCtx {
+                        state: &this.search,
+                        image_cache: &this.image_cache,
+                        thumbs: &this.thumbs,
+                        waiting_ids: &waiting_ids,
+                        active_menu_trigger_key: active_trigger,
+                        selected_video_id: selected_vid.as_deref(),
+                        metrics: this.density.metrics(),
+                        theme: this.theme,
+                        lang: this.lang,
+                    };
+
+                    let mut out = Vec::with_capacity(range.len());
+                    for idx in range {
+                        if let Some(item) = this.search.session.pagination.results.get(idx) {
+                            out.push(render_search_row(
+                                idx,
+                                item,
+                                &render_ctx,
+                                &row_cbs_vlist,
+                                Some(row_height),
+                                narrow,
+                            ));
+                        } else if this.search.session.pagination.has_more && idx == results_len {
+                            out.push(render_search_load_more_row(
+                                this.search.session.searching,
+                                row_height,
+                                this.theme,
+                                this.lang,
+                                Rc::clone(&on_more_vlist),
+                            ));
+                        }
+                    }
+                    out
+                },
+            )
+            .size_full();
+            Some(vlist.into_any_element())
+        } else {
+            None
+        };
+
+        let e_search = cx.entity().clone();
+        render_search_page(
+            &self.search,
+            query_non_empty,
+            list_el,
+            self.theme,
+            self.lang,
+            SearchPageCallbacks {
+                on_search: Rc::new(move |_, cx| {
+                    e_search.update(cx, |this, cx| this.search_submit(cx));
                 }),
                 on_load_more,
             },
@@ -7556,10 +8161,12 @@ impl Render for ShellView {
         let vp_w = f32::from(viewport.width);
         let vp_h = f32::from(viewport.height);
         let feed_wide = self.active_tab == NavTab::Feed && vp_w >= FEED_NARROW_BREAKPOINT_PX;
+        let fixed_scroll = feed_wide || self.active_tab == NavTab::Search;
 
         let body = match self.active_tab {
             NavTab::Play => self.render_play_tab(cx).into_any_element(),
             NavTab::Feed => self.render_feed_tab(vp_w, vp_h, cx).into_any_element(),
+            NavTab::Search => self.render_search_tab(vp_w, cx).into_any_element(),
             NavTab::Settings => self.render_settings_placeholder(cx).into_any_element(),
             other => self.render_coming_soon(other).into_any_element(),
         };
@@ -7567,7 +8174,7 @@ impl Render for ShellView {
         let toast_dismiss_entity = cx.entity().clone();
         let toast_action_entity = cx.entity().clone();
 
-        let main_scroll = if feed_wide {
+        let main_scroll = if fixed_scroll {
             div()
                 .id("ytb-main-scroll")
                 .flex_1()

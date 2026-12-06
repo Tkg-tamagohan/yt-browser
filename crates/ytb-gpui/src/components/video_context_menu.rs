@@ -23,6 +23,7 @@ pub enum ContextMenuTrigger {
 pub enum ContextMenuSource {
     RelatedPanel { instance_id: u32 },
     Feed,
+    Search,
 }
 
 /// 現在開いているコンテキストメニューの対象情報。
@@ -113,6 +114,19 @@ impl VideoContextMenuState {
         self.session_gen = self.session_gen.wrapping_add(1);
         self.target = None;
     }
+}
+
+/// 検索結果全体が新クエリへ置換された際にコンテキストメニューを閉じるべきかを判定する。
+pub fn should_close_context_menu_on_search_reset(target: Option<&VideoContextMenuTarget>) -> bool {
+    matches!(target.map(|t| t.source), Some(ContextMenuSource::Search))
+}
+
+/// 指定チャンネルのブロック完了時にコンテキストメニューを閉じるべきかを判定する。
+pub fn should_close_context_menu_on_channel_block(
+    target: Option<&VideoContextMenuTarget>,
+    blocked_channel_id: &str,
+) -> bool {
+    target.and_then(|t| t.video.channel_id.as_deref()) == Some(blocked_channel_id)
 }
 
 /// 引数なしコンテキストメニューコールバック型。
@@ -255,4 +269,68 @@ pub fn render_video_context_menu(
                 .child(div().flex_1().min_w_0().child(input))
                 .child(create_btn),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_target(
+        source: ContextMenuSource,
+        channel_id: Option<&str>,
+    ) -> VideoContextMenuTarget {
+        VideoContextMenuTarget {
+            video: VideoRef {
+                video_id: "dQw4w9WgXcQ".to_string(),
+                title: "Sample".to_string(),
+                channel_id: channel_id.map(str::to_string),
+                channel_title: Some("Ch".to_string()),
+                thumbnail_url: None,
+            },
+            anchor_x: 100.0,
+            anchor_y: 200.0,
+            trigger: ContextMenuTrigger::RowRightClick,
+            source,
+        }
+    }
+
+    /// VCM-01: 新規検索の適用時は Search 起点のメニューのみ閉じ、他ソース起点は維持する。
+    #[test]
+    fn vcm_01_search_reset_closes_only_search_source() {
+        let search_t = sample_target(ContextMenuSource::Search, Some("UC1"));
+        let feed_t = sample_target(ContextMenuSource::Feed, Some("UC1"));
+        let related_t = sample_target(
+            ContextMenuSource::RelatedPanel { instance_id: 1 },
+            Some("UC1"),
+        );
+
+        assert!(should_close_context_menu_on_search_reset(Some(&search_t)));
+        assert!(!should_close_context_menu_on_search_reset(Some(&feed_t)));
+        assert!(!should_close_context_menu_on_search_reset(Some(&related_t)));
+        assert!(!should_close_context_menu_on_search_reset(None));
+    }
+
+    /// VCM-02: チャンネルブロック時は一致チャンネルを対象とするメニューのみ閉じる。
+    #[test]
+    fn vcm_02_channel_block_closes_only_matching_channel() {
+        let matched = sample_target(ContextMenuSource::Search, Some("UC_BLOCK"));
+        let other = sample_target(ContextMenuSource::Search, Some("UC_OTHER"));
+        let no_ch = sample_target(ContextMenuSource::Search, None);
+
+        assert!(should_close_context_menu_on_channel_block(
+            Some(&matched),
+            "UC_BLOCK"
+        ));
+        assert!(!should_close_context_menu_on_channel_block(
+            Some(&other),
+            "UC_BLOCK"
+        ));
+        assert!(!should_close_context_menu_on_channel_block(
+            Some(&no_ch),
+            "UC_BLOCK"
+        ));
+        assert!(!should_close_context_menu_on_channel_block(
+            None, "UC_BLOCK"
+        ));
+    }
 }
