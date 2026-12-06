@@ -313,13 +313,21 @@ impl TextInput {
         else {
             return 0;
         };
+        if line.text != self.content {
+            return clamp_to_char_boundary(self.content.as_ref(), self.cursor_offset());
+        }
         if position.y < bounds.top() {
             return 0;
         }
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(position.x - bounds.left())
+        resolve_mouse_offset(
+            self.content.as_ref(),
+            line.text.as_ref(),
+            line.closest_index_for_x(position.x - bounds.left()),
+            self.cursor_offset(),
+        )
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -467,6 +475,9 @@ impl EntityInputHandler for TextInput {
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let last_layout = self.last_layout.as_ref()?;
+        if last_layout.text != self.content {
+            return None;
+        }
         let range = self.range_from_utf16(&range_utf16);
         Some(Bounds::from_corners(
             point(
@@ -800,6 +811,31 @@ fn compute_marked_selection_utf8(
         .unwrap_or_else(|| insert_start_utf8 + new_text.len()..insert_start_utf8 + new_text.len())
 }
 
+/// バイトオフセット `offset` を `s` の末尾以内かつ有効な UTF-8 文字境界へ切り下げる。
+fn clamp_to_char_boundary(s: &str, offset: usize) -> usize {
+    let mut idx = offset.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+/// マウス座標から得たオフセットを現在の本文 `content` に対して安全な UTF-8 境界へ解決する。
+///
+/// `layout_text != content` のときは古いレイアウトからのオフセットを破棄し、
+/// `fallback_cursor` を文字境界へ丸めて返す。
+fn resolve_mouse_offset(
+    content: &str,
+    layout_text: &str,
+    closest_index: usize,
+    fallback_cursor: usize,
+) -> usize {
+    if layout_text != content {
+        return clamp_to_char_boundary(content, fallback_cursor);
+    }
+    clamp_to_char_boundary(content, closest_index)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -838,5 +874,48 @@ mod tests {
         assert_eq!(sel_2, 4..4);
         assert!(sel_2.end <= content_2.len());
         assert!(content_2.is_char_boundary(sel_2.start));
+    }
+
+    // TI-01: マルチバイト・サロゲートペア・範囲外オフセットを常に UTF-8 文字境界へ丸める
+    #[test]
+    fn clamp_to_char_boundary_handles_multibyte_surrogate_and_oob() {
+        assert_eq!(clamp_to_char_boundary("", 0), 0);
+        assert_eq!(clamp_to_char_boundary("", 10), 0);
+
+        let s = "aあ😀b";
+        // 'a': [0..1), 'あ': [1..4), '😀': [4..8), 'b': [8..9)
+        assert_eq!(clamp_to_char_boundary(s, 0), 0);
+        assert_eq!(clamp_to_char_boundary(s, 1), 1);
+        assert_eq!(clamp_to_char_boundary(s, 2), 1);
+        assert_eq!(clamp_to_char_boundary(s, 3), 1);
+        assert_eq!(clamp_to_char_boundary(s, 4), 4);
+        assert_eq!(clamp_to_char_boundary(s, 5), 4);
+        assert_eq!(clamp_to_char_boundary(s, 7), 4);
+        assert_eq!(clamp_to_char_boundary(s, 8), 8);
+        assert_eq!(clamp_to_char_boundary(s, 9), 9);
+        assert_eq!(clamp_to_char_boundary(s, 99), 9);
+
+        for raw in 0..=15 {
+            let clamped = clamp_to_char_boundary(s, raw);
+            assert!(clamped <= s.len());
+            assert!(s.is_char_boundary(clamped));
+        }
+    }
+
+    // TI-02: 古い layout_text 不一致時は fallback_cursor へフォールバックし、一致時も境界丸めする
+    #[test]
+    fn resolve_mouse_offset_guards_stale_layout_and_clamps_boundary() {
+        let content = "あいう"; // 9 bytes: [0, 3, 6, 9]
+        let stale_layout = "あいうえおかきくけこ";
+
+        // 不一致時: 古いレイアウト由来の範囲外インデックス 20 を使わず、fallback_cursor を境界丸め
+        assert_eq!(resolve_mouse_offset(content, stale_layout, 20, 6), 6);
+        assert_eq!(resolve_mouse_offset(content, stale_layout, 20, 5), 3);
+        assert_eq!(resolve_mouse_offset(content, stale_layout, 20, 99), 9);
+
+        // 一致時: closest_index を使用し、非境界や範囲外でも安全な境界へ丸める
+        assert_eq!(resolve_mouse_offset(content, content, 3, 0), 3);
+        assert_eq!(resolve_mouse_offset(content, content, 4, 0), 3);
+        assert_eq!(resolve_mouse_offset(content, content, 20, 0), 9);
     }
 }
