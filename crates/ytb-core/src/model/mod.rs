@@ -371,7 +371,7 @@ pub struct FeedItem {
 }
 
 /// `feed://new_items` イベントのペイロード（設計書 §3.2）。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FeedNewItems {
     pub count: usize,
@@ -379,7 +379,7 @@ pub struct FeedNewItems {
 
 /// `feed://read_updated` イベントのペイロード（Phase 2A / Issue #239）。
 /// 自動既読で 1 件以上既読化したとき、一覧表示中の既読状態のみ静かに再同期するために送る。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FeedReadUpdated {
     pub count: usize,
@@ -436,7 +436,7 @@ pub struct BlockedChannel {
 }
 
 /// `feed://status` イベントのペイロード（設計書 §3.2）。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FeedStatus {
     pub channel_id: Option<String>,

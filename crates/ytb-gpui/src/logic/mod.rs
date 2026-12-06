@@ -7,6 +7,7 @@ pub mod bookmark;
 pub mod context_menu;
 pub mod deeplink;
 pub mod desc;
+pub mod feed;
 pub mod format;
 pub mod livewait;
 pub mod pip_tile;
