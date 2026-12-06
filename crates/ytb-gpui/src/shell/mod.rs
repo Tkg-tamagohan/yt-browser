@@ -10,6 +10,7 @@
 
 mod events;
 mod feed;
+mod library;
 mod overlays;
 mod player;
 mod queue;
@@ -65,10 +66,11 @@ use crate::logic::deeplink::{OpenTarget, SeqDeduper};
 use crate::logic::feed::FeedKindFilter;
 use crate::logic::queue::{ArmTarget, PersistJob, QueueKey, QueueStore};
 use crate::logic::seek::SponsorSegment;
-use crate::logic::shortcuts::ShortcutRowKey;
+use crate::logic::shortcuts::{LibraryShortcutTab, ShortcutRowKey};
 use crate::pages::feed::{
     render_feed_dropdown_overlay, FeedDropdownCallbacks, FeedPageState, FEED_NARROW_BREAKPOINT_PX,
 };
+use crate::pages::library::LibraryPageState;
 use crate::pages::search::SearchPageState;
 use crate::platform;
 use crate::platform::paths::AppPaths;
@@ -169,9 +171,20 @@ struct PlayerCardEntry {
 
 /// ショートカット移動時のスクロール先。
 enum ShortcutScrollTarget {
-    Related { instance_id: u32, row_idx: usize },
-    Feed { display_idx: usize },
-    Search { row_idx: usize },
+    Related {
+        instance_id: u32,
+        row_idx: usize,
+    },
+    Feed {
+        display_idx: usize,
+    },
+    Search {
+        row_idx: usize,
+    },
+    Library {
+        tab: LibraryShortcutTab,
+        row_idx: usize,
+    },
 }
 
 /// ショートカット `Enter` 時の再生ターゲット。
@@ -180,6 +193,7 @@ enum ShortcutPlayTarget {
     Related(String),
     Feed(Box<FeedItem>),
     Search(String),
+    Library(String),
 }
 
 /// ショートカットで走査可能な可視動画行の参照。
@@ -321,9 +335,10 @@ pub struct ShellView {
     shortcut_selected: Option<ShortcutRowKey>,
     _keystroke_sub: Subscription,
 
-    // Phase 4-4 購読フィード画面 `/feed`・Phase 4-5 検索画面 `/search`・再生時自動遷移・M6 ベンチマーク
+    // Phase 4-4 購読フィード画面 `/feed`・Phase 4-5 検索画面 `/search`・Phase 4-6a ライブラリ画面 `/library`・再生時自動遷移・M6 ベンチマーク
     feed: FeedPageState,
     search: SearchPageState,
+    library: LibraryPageState,
     navigate_on_play: bool,
     navigate_on_play_event_seen: bool,
     navigate_on_play_req: u64,
@@ -360,6 +375,12 @@ impl ShellView {
         let feed_new_cat_input = cx.new(|cx| TextInput::new(cx, feed_cat_placeholder, theme));
         let search_placeholder = t(init.initial_lang, "search.placeholder");
         let search_query_input = cx.new(|cx| TextInput::new(cx, search_placeholder, theme));
+        let lib_hist_placeholder = t(init.initial_lang, "library.history.searchPlaceholder");
+        let library_history_search_input =
+            cx.new(|cx| TextInput::new(cx, lib_hist_placeholder, theme));
+        let lib_search_placeholder = t(init.initial_lang, "library.search.placeholder");
+        let library_cross_search_input =
+            cx.new(|cx| TextInput::new(cx, lib_search_placeholder, theme));
 
         cx.subscribe(
             &play_input,
@@ -470,6 +491,42 @@ impl ShellView {
                 }
                 TextInputEvent::Submit(_) => {
                     this.search_submit(cx);
+                }
+                TextInputEvent::Cancel => {}
+                TextInputEvent::Focus => {
+                    this.close_video_context_menu(cx);
+                    this.close_feed_dropdown(cx);
+                }
+            },
+        )
+        .detach();
+
+        cx.subscribe(
+            &library_history_search_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Change(val) => {
+                    this.library_on_history_query_change(val.clone(), cx);
+                }
+                TextInputEvent::Submit(_) => {
+                    this.library_submit_history_search(cx);
+                }
+                TextInputEvent::Cancel => {}
+                TextInputEvent::Focus => {
+                    this.close_video_context_menu(cx);
+                    this.close_feed_dropdown(cx);
+                }
+            },
+        )
+        .detach();
+
+        cx.subscribe(
+            &library_cross_search_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Change(val) => {
+                    this.library_on_search_query_change(val.clone(), cx);
+                }
+                TextInputEvent::Submit(_) => {
+                    this.library_submit_search(cx);
                 }
                 TextInputEvent::Cancel => {}
                 TextInputEvent::Focus => {
@@ -610,6 +667,10 @@ impl ShellView {
             _keystroke_sub,
             feed: FeedPageState::new(feed_sub_input, feed_new_cat_input),
             search: SearchPageState::new(search_query_input),
+            library: LibraryPageState::new(
+                library_history_search_input,
+                library_cross_search_input,
+            ),
             navigate_on_play: true,
             navigate_on_play_event_seen: false,
             navigate_on_play_req: 0,
@@ -683,6 +744,9 @@ impl ShellView {
                         if view.active_tab == NavTab::Feed {
                             view.feed_refresh_all(cx);
                         }
+                        if view.active_tab == NavTab::Library {
+                            view.library_refresh_all(cx);
+                        }
                         cx.notify();
                     });
                 }
@@ -740,6 +804,7 @@ impl ShellView {
         });
         self.feed.sync_theme(theme, cx);
         self.search.sync_theme(theme, cx);
+        self.library.sync_theme(theme, cx);
         let show = self.sponsor_show_segments;
         for entry in self.cards.values() {
             let pos = entry.state.position;
@@ -781,6 +846,7 @@ impl ShellView {
         });
         self.feed.sync_theme_and_lang(self.theme, lang, cx);
         self.search.sync_theme_and_lang(self.theme, lang, cx);
+        self.library.sync_theme_and_lang(self.theme, lang, cx);
         if let Err(e) = self.db.setting_set(SETTING_UI_LANGUAGE, lang.as_str()) {
             tracing::warn!(error = %e, "ui.language の保存に失敗");
         }
@@ -840,6 +906,9 @@ impl ShellView {
             }
             ToastAction::RestoreFavorite(entry) => {
                 self.restore_favorite(entry, cx);
+            }
+            ToastAction::RestoreHistory(entry) => {
+                self.restore_history(entry, cx);
             }
             ToastAction::PlayVideo(video_id) => {
                 self.play_video_from_toast(video_id, cx);
@@ -1238,33 +1307,6 @@ impl ShellView {
                     .child(self.render_deps_list(cx)),
             )
     }
-
-    fn render_coming_soon(&self, tab: NavTab) -> impl IntoElement {
-        let theme = self.theme;
-        let lang = self.lang;
-        let metrics = self.density.metrics();
-        let name = t(lang, tab.label_key());
-        div()
-            .p(px(metrics.row_pad_y + 4.0))
-            .rounded_md()
-            .bg(theme.bg_panel)
-            .border_1()
-            .border_color(theme.border)
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(div().text_sm().text_color(theme.fg).child(t_fmt(
-                lang,
-                "nav.comingSoon.title",
-                &[("name", name)],
-            )))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.fg_muted)
-                    .child(t(lang, "nav.comingSoon.body").to_string()),
-            )
-    }
 }
 
 impl Render for ShellView {
@@ -1293,14 +1335,15 @@ impl Render for ShellView {
         let vp_w = f32::from(viewport.width);
         let vp_h = f32::from(viewport.height);
         let feed_wide = self.active_tab == NavTab::Feed && vp_w >= FEED_NARROW_BREAKPOINT_PX;
-        let fixed_scroll = feed_wide || self.active_tab == NavTab::Search;
+        let fixed_scroll =
+            feed_wide || self.active_tab == NavTab::Search || self.active_tab == NavTab::Library;
 
         let body = match self.active_tab {
             NavTab::Play => self.render_play_tab(cx).into_any_element(),
             NavTab::Feed => self.render_feed_tab(vp_w, vp_h, cx).into_any_element(),
             NavTab::Search => self.render_search_tab(vp_w, cx).into_any_element(),
+            NavTab::Library => self.render_library_tab(vp_w, cx).into_any_element(),
             NavTab::Settings => self.render_settings_placeholder(cx).into_any_element(),
-            other => self.render_coming_soon(other).into_any_element(),
         };
 
         let toast_dismiss_entity = cx.entity().clone();

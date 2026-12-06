@@ -1,0 +1,2087 @@
+//! ライブラリ画面 `/library` の独立ページモジュール（状態機械・描画関数・単体テスト）。
+//!
+//! 3 層一方向依存を維持するため `shell` へ逆参照せず、非同期操作はコールバック経由で注入される。
+//! Phase 4-6a では 6 タブ骨格（履歴・お気に入り・プレイリスト［準備中］・あとで見る・横断検索・視聴統計）と
+//! 5 タブの本実装を提供する。
+
+use std::collections::HashSet;
+use std::rc::Rc;
+
+use gpui::{
+    div, prelude::*, px, AnyElement, App, Entity, Focusable, IntoElement, SharedString,
+    UniformListScrollHandle, Window,
+};
+use ytb_core::model::{
+    FavoriteEntry, HistoryCursor, HistoryPage, HistoryStats, LibrarySearchItem, VideoRef,
+    WatchHistory, WatchLaterEntry,
+};
+
+use crate::components::text_input::TextInput;
+use crate::components::video_actions::{
+    compact_action_chip, video_actions, VideoActionsCallbacks, VideoActionsProps,
+};
+use crate::components::video_row::{
+    video_row, ActionsPlacement, ThumbResolve, ThumbSize, ThumbnailTracker, VideoRowProps,
+    VideoRowSlots,
+};
+use crate::i18n::{t, t_fmt, Language};
+use crate::image_cache::ImageCache;
+use crate::logic::feed::fmt_published_date_time;
+use crate::logic::library::{
+    can_play_from_start, fmt_watch_sec, format_history_progress, library_source_label_key,
+    merge_history_page, normalize_library_search_query, sort_library_sources,
+    stats_channel_display_name, video_ref_from_favorite, video_ref_from_history,
+    video_ref_from_library_search, video_ref_from_watch_later, LibraryTab,
+};
+use crate::logic::video_actions::VideoActionState;
+use crate::theme::{Density, DensityMetrics, Theme};
+
+/// ライブラリ一覧のサムネイル先読みウィンドウ半径（可視先頭前後 24 件ずつ）。
+pub const LIBRARY_THUMB_PREFETCH_WINDOW: usize = 24;
+/// スクロール先読みの再起動単位（8 行ごとにバケット更新）。
+pub const LIBRARY_PREFETCH_BUCKET_SIZE: usize = 8;
+
+/// 右側キューパネル展開時の固定幅（`shell/queue.rs` のパネル幅 340px と一致）。
+pub const LIBRARY_QUEUE_PANEL_WIDTH_PX: f32 = 340.0;
+/// 動画行のアクション群をサムネイル下へ全幅折り返しする実効幅しきい値（px）。
+pub const LIBRARY_NARROW_BREAKPOINT_PX: f32 = 760.0;
+/// 視聴統計の 2 カラム表示を縦積みへ切り替える実効幅しきい値（px、`LibraryStats.svelte` の 700px 準拠）。
+pub const LIBRARY_STATS_NARROW_BREAKPOINT_PX: f32 = 700.0;
+
+/// キューパネル開閉を考慮した `/library` の実効コンテンツ幅を返す。
+pub fn library_effective_width(viewport_width: f32, queue_open: bool) -> f32 {
+    if queue_open {
+        (viewport_width - LIBRARY_QUEUE_PANEL_WIDTH_PX).max(0.0)
+    } else {
+        viewport_width.max(0.0)
+    }
+}
+
+/// 狭い実効幅のため、アクション群をサムネイル下の全幅へ折り返すレイアウトを使うべきか。
+pub fn library_is_narrow_layout(viewport_width: f32, queue_open: bool) -> bool {
+    library_effective_width(viewport_width, queue_open) < LIBRARY_NARROW_BREAKPOINT_PX
+}
+
+/// 視聴統計タブを 1 カラム縦積みにすべきか（実効幅 700px 未満）。
+pub fn library_stats_is_narrow(viewport_width: f32, queue_open: bool) -> bool {
+    library_effective_width(viewport_width, queue_open) < LIBRARY_STATS_NARROW_BREAKPOINT_PX
+}
+
+/// 仮想リスト 1 行の固定高さ（`uniform_list` 用）。
+/// `ThumbSize::Md` 16:9 サムネイル・2 行クランプ済みタイトル・1 行補足行・
+/// 折り返しアクションチップ群（狭幅時はサムネイル下全幅最大 3 段）・下罫線（1px）を
+/// 見切れゼロで収める高さを確保する。
+pub fn library_virtual_row_height(density: Density, narrow: bool) -> f32 {
+    match (density, narrow) {
+        (Density::Comfortable, false) => 140.0,
+        (Density::Compact, false) => 124.0,
+        (Density::Comfortable, true) => 196.0,
+        (Density::Compact, true) => 172.0,
+    }
+}
+
+/// `/library` 画面の純粋状態機械（要求世代・ページング・検索・統計・行アクション状態、単体テスト対象）。
+#[derive(Debug)]
+pub struct LibrarySessionState {
+    pub active_tab: LibraryTab,
+    pub initialized: bool,
+    /// 行アクション（お気に入り・プレイリスト・あとで見る）の状態。
+    pub video_actions: VideoActionState,
+
+    // 視聴履歴タブ
+    pub history: Vec<WatchHistory>,
+    pub history_cursor: Option<HistoryCursor>,
+    pub history_has_more: bool,
+    pub history_loading: bool,
+    pub history_loading_more: bool,
+    pub history_query: String,
+    pub history_req: u64,
+    /// 履歴削除・Undo 復元の同一 `video_id` 相互排他用インフライト集合。
+    pub history_in_flight: HashSet<String>,
+    /// 追加読み込み進行中に削除された `video_id`（遅延到着した次ページ応答への再混入防止）。
+    pub history_removed_during_load: HashSet<String>,
+    pub history_last_prefetched_bucket: Option<usize>,
+
+    // お気に入りタブ
+    pub favorites: Vec<FavoriteEntry>,
+    pub favorites_req: u64,
+    pub favorites_last_prefetched_bucket: Option<usize>,
+
+    // あとで見るタブ
+    pub watch_later: Vec<WatchLaterEntry>,
+    pub watch_later_req: u64,
+    pub watch_later_last_prefetched_bucket: Option<usize>,
+
+    // 横断検索タブ
+    pub search_query: String,
+    pub search_items: Vec<LibrarySearchItem>,
+    pub search_loading: bool,
+    pub search_req: u64,
+    pub search_last_prefetched_bucket: Option<usize>,
+
+    // 視聴統計タブ
+    pub stats: Option<HistoryStats>,
+    pub stats_loading: bool,
+    pub stats_req: u64,
+}
+
+impl Default for LibrarySessionState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LibrarySessionState {
+    pub fn new() -> Self {
+        Self {
+            active_tab: LibraryTab::History,
+            initialized: false,
+            video_actions: VideoActionState::new(true),
+            history: Vec::new(),
+            history_cursor: None,
+            history_has_more: false,
+            history_loading: false,
+            history_loading_more: false,
+            history_query: String::new(),
+            history_req: 0,
+            history_in_flight: HashSet::new(),
+            history_removed_during_load: HashSet::new(),
+            history_last_prefetched_bucket: None,
+            favorites: Vec::new(),
+            favorites_req: 0,
+            favorites_last_prefetched_bucket: None,
+            watch_later: Vec::new(),
+            watch_later_req: 0,
+            watch_later_last_prefetched_bucket: None,
+            search_query: String::new(),
+            search_items: Vec::new(),
+            search_loading: false,
+            search_req: 0,
+            search_last_prefetched_bucket: None,
+            stats: None,
+            stats_loading: false,
+            stats_req: 0,
+        }
+    }
+
+    /// サブタブを切り替える。実際にタブが変化したとき `true`。
+    pub fn switch_tab(&mut self, tab: LibraryTab) -> bool {
+        if self.active_tab == tab {
+            return false;
+        }
+        self.active_tab = tab;
+        true
+    }
+
+    /// 履歴先頭ページの取得を開始し、要求世代を返す。
+    pub fn begin_history_load(&mut self) -> u64 {
+        self.history_req = self.history_req.wrapping_add(1);
+        self.history_loading = true;
+        self.history_loading_more = false;
+        self.history_removed_during_load.clear();
+        self.history_req
+    }
+
+    /// 履歴検索入力の変更を記録し、ページング状態を初期化して新世代を返す。
+    pub fn set_history_query(&mut self, value: String) -> u64 {
+        self.history_query = value;
+        self.history_cursor = None;
+        self.history_has_more = false;
+        self.history_loading_more = false;
+        self.history_removed_during_load.clear();
+        self.history_req = self.history_req.wrapping_add(1);
+        self.history_loading = true;
+        self.history_req
+    }
+
+    /// 履歴先頭ページ応答を適用する。旧世代なら破棄し `false`。
+    pub fn apply_history_initial(&mut self, req: u64, page: HistoryPage) -> bool {
+        if req != self.history_req {
+            return false;
+        }
+        self.history_loading = false;
+        self.history_loading_more = false;
+        self.history = page.items;
+        self.history_has_more = page.next_cursor.is_some();
+        self.history_cursor = page.next_cursor;
+        self.history_last_prefetched_bucket = None;
+        true
+    }
+
+    /// 履歴「さらに読み込む」を開始する。先頭再読込（`history_loading`）や追加読込中は抑止し、
+    /// 世代は進めずに検索語変更・再読込で自動失効させる。
+    pub fn begin_history_load_more(&mut self) -> Option<(u64, HistoryCursor, String)> {
+        if self.history_loading || self.history_loading_more || !self.history_has_more {
+            return None;
+        }
+        let cursor = self.history_cursor.clone()?;
+        self.history_loading_more = true;
+        Some((self.history_req, cursor, self.history_query.clone()))
+    }
+
+    /// 履歴次ページ応答を `merge_history_page` で追記する。旧世代なら破棄し `false`。
+    /// 追加読み込み進行中に削除された `video_id` は再混入させない。
+    pub fn apply_history_load_more(&mut self, req: u64, page: HistoryPage) -> bool {
+        if req != self.history_req {
+            return false;
+        }
+        self.history_loading_more = false;
+        let filtered: Vec<WatchHistory> = if self.history_removed_during_load.is_empty() {
+            page.items
+        } else {
+            page.items
+                .into_iter()
+                .filter(|h| !self.history_removed_during_load.contains(&h.video_id))
+                .collect()
+        };
+        self.history_removed_during_load.clear();
+        self.history = merge_history_page(&self.history, filtered);
+        self.history_has_more = page.next_cursor.is_some();
+        self.history_cursor = page.next_cursor;
+        true
+    }
+
+    /// 履歴初回取得エラー完了。最新世代なら `loading` を解除し `true`。
+    pub fn finish_history_err(&mut self, req: u64) -> bool {
+        if req != self.history_req {
+            return false;
+        }
+        self.history_loading = false;
+        self.history_loading_more = false;
+        true
+    }
+
+    /// 履歴追加読み込みエラー完了。最新世代なら `loading_more` を解除し `true`。
+    pub fn finish_history_load_more_err(&mut self, req: u64) -> bool {
+        if req != self.history_req {
+            return false;
+        }
+        self.history_loading_more = false;
+        true
+    }
+
+    /// ローカル履歴一覧から指定 `video_id` を除去する（`history_cursor`・`history_has_more` は維持）。
+    /// 追加読み込み進行中の場合は遅延応答への再混入防止集合へ記録する。
+    pub fn remove_history_local(&mut self, video_id: &str) -> bool {
+        if self.history_loading_more {
+            self.history_removed_during_load
+                .insert(video_id.to_string());
+        }
+        let before = self.history.len();
+        self.history.retain(|h| h.video_id != video_id);
+        let removed = self.history.len() != before;
+        if removed {
+            self.history_last_prefetched_bucket = None;
+        }
+        removed
+    }
+
+    /// 履歴仮想リストの行数（項目 1 件以上のときのみ末尾「さらに読み込む」行を含む。
+    /// 削除により 0 件かつ `history_has_more == true` の場合は空表示下に独立ボタンを置く）。
+    pub fn history_virtual_row_count(&self) -> usize {
+        if self.history.is_empty() {
+            0
+        } else {
+            self.history.len() + usize::from(self.history_has_more)
+        }
+    }
+
+    /// お気に入り一覧取得開始。
+    pub fn begin_favorites_load(&mut self) -> u64 {
+        self.favorites_req = self.favorites_req.wrapping_add(1);
+        self.favorites_req
+    }
+
+    /// お気に入り一覧応答を適用する。旧世代は破棄。
+    pub fn apply_favorites(&mut self, req: u64, items: Vec<FavoriteEntry>) -> bool {
+        if req != self.favorites_req {
+            return false;
+        }
+        self.favorites = items;
+        self.favorites_last_prefetched_bucket = None;
+        true
+    }
+
+    /// お気に入り一覧から指定 `video_id` を即時除去し、先行取得の世代を失効させて復活を防ぐ。
+    pub fn remove_favorite_local(&mut self, video_id: &str) -> bool {
+        self.favorites_req = self.favorites_req.wrapping_add(1);
+        let before = self.favorites.len();
+        self.favorites.retain(|f| f.video_id != video_id);
+        let removed = self.favorites.len() != before;
+        if removed {
+            self.favorites_last_prefetched_bucket = None;
+        }
+        removed
+    }
+
+    /// あとで見る一覧取得開始。
+    pub fn begin_watch_later_load(&mut self) -> u64 {
+        self.watch_later_req = self.watch_later_req.wrapping_add(1);
+        self.watch_later_req
+    }
+
+    /// あとで見る一覧応答を適用する。旧世代は破棄。
+    pub fn apply_watch_later(&mut self, req: u64, items: Vec<WatchLaterEntry>) -> bool {
+        if req != self.watch_later_req {
+            return false;
+        }
+        self.watch_later = items;
+        self.watch_later_last_prefetched_bucket = None;
+        true
+    }
+
+    /// あとで見る一覧から指定 `video_id` を即時除去し、先行取得の世代を失効させて復活を防ぐ。
+    pub fn remove_watch_later_local(&mut self, video_id: &str) -> bool {
+        self.watch_later_req = self.watch_later_req.wrapping_add(1);
+        let before = self.watch_later.len();
+        self.watch_later.retain(|w| w.video_id != video_id);
+        let removed = self.watch_later.len() != before;
+        if removed {
+            self.watch_later_last_prefetched_bucket = None;
+        }
+        removed
+    }
+
+    /// 横断検索入力の変更を記録し、新世代と送信すべき正規化クエリ（空なら `None`）を返す。
+    pub fn set_search_query(&mut self, value: String) -> (u64, Option<String>) {
+        self.search_query = value;
+        self.search_req = self.search_req.wrapping_add(1);
+        self.search_last_prefetched_bucket = None;
+        let q = normalize_library_search_query(&self.search_query).to_string();
+        if q.is_empty() {
+            self.search_items.clear();
+            self.search_loading = false;
+            (self.search_req, None)
+        } else {
+            self.search_loading = true;
+            (self.search_req, Some(q))
+        }
+    }
+
+    /// 現在の横断検索クエリで即時再検索を開始する（他画面同期用）。空クエリ時は `None`。
+    pub fn begin_search_refresh(&mut self) -> Option<(u64, String)> {
+        let q = normalize_library_search_query(&self.search_query).to_string();
+        if q.is_empty() {
+            return None;
+        }
+        self.search_req = self.search_req.wrapping_add(1);
+        self.search_loading = true;
+        Some((self.search_req, q))
+    }
+
+    /// 横断検索応答を適用する。旧世代は破棄。
+    pub fn apply_search(&mut self, req: u64, items: Vec<LibrarySearchItem>) -> bool {
+        if req != self.search_req {
+            return false;
+        }
+        self.search_loading = false;
+        self.search_items = items;
+        self.search_last_prefetched_bucket = None;
+        true
+    }
+
+    /// 横断検索エラー完了。最新世代なら結果を空へ戻し `true`。
+    pub fn finish_search_err(&mut self, req: u64) -> bool {
+        if req != self.search_req {
+            return false;
+        }
+        self.search_loading = false;
+        self.search_items.clear();
+        self.search_last_prefetched_bucket = None;
+        true
+    }
+
+    /// 視聴統計の取得を開始し、要求世代を返す。
+    pub fn begin_stats_load(&mut self) -> u64 {
+        self.stats_req = self.stats_req.wrapping_add(1);
+        self.stats_loading = true;
+        self.stats_req
+    }
+
+    /// 視聴統計応答を適用する。旧世代は破棄。
+    pub fn apply_stats(&mut self, req: u64, stats: HistoryStats) -> bool {
+        if req != self.stats_req {
+            return false;
+        }
+        self.stats_loading = false;
+        self.stats = Some(stats);
+        true
+    }
+
+    /// 視聴統計エラー完了。最新世代なら `stats_loading` を解除し `true`。
+    pub fn finish_stats_err(&mut self, req: u64) -> bool {
+        if req != self.stats_req {
+            return false;
+        }
+        self.stats_loading = false;
+        true
+    }
+
+    /// 全一覧タブのサムネイル先読みバケットをリセットする（タブ復帰時用）。
+    pub fn reset_prefetch_buckets(&mut self) {
+        self.history_last_prefetched_bucket = None;
+        self.favorites_last_prefetched_bucket = None;
+        self.watch_later_last_prefetched_bucket = None;
+        self.search_last_prefetched_bucket = None;
+    }
+}
+
+/// `/library` 画面全体の状態一式（GPUI 入力エンティティ・各タブのスクロールハンドル含む）。
+pub struct LibraryPageState {
+    pub session: LibrarySessionState,
+    pub history_search_input: Entity<TextInput>,
+    pub cross_search_input: Entity<TextInput>,
+    pub history_scroll_handle: UniformListScrollHandle,
+    pub favorites_scroll_handle: UniformListScrollHandle,
+    pub watch_later_scroll_handle: UniformListScrollHandle,
+    pub search_scroll_handle: UniformListScrollHandle,
+}
+
+impl LibraryPageState {
+    pub fn new(
+        history_search_input: Entity<TextInput>,
+        cross_search_input: Entity<TextInput>,
+    ) -> Self {
+        Self {
+            session: LibrarySessionState::new(),
+            history_search_input,
+            cross_search_input,
+            history_scroll_handle: UniformListScrollHandle::new(),
+            favorites_scroll_handle: UniformListScrollHandle::new(),
+            watch_later_scroll_handle: UniformListScrollHandle::new(),
+            search_scroll_handle: UniformListScrollHandle::new(),
+        }
+    }
+
+    /// 履歴先頭ページ応答を反映し、適用できた場合はスクロール位置を先頭へ戻す。
+    pub fn apply_history_initial(&mut self, req: u64, page: HistoryPage) -> bool {
+        if self.session.apply_history_initial(req, page) {
+            self.history_scroll_handle = UniformListScrollHandle::new();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 横断検索応答を反映し、適用できた場合はスクロール位置を先頭へ戻す。
+    pub fn apply_search(&mut self, req: u64, items: Vec<LibrarySearchItem>) -> bool {
+        if self.session.apply_search(req, items) {
+            self.search_scroll_handle = UniformListScrollHandle::new();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 履歴検索入力欄の `FocusHandle` がフォーカス中か。
+    pub fn is_history_search_focused(&self, window: &Window, cx: &App) -> bool {
+        self.history_search_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+    }
+
+    /// 横断検索入力欄の `FocusHandle` がフォーカス中か。
+    pub fn is_cross_search_focused(&self, window: &Window, cx: &App) -> bool {
+        self.cross_search_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+    }
+
+    /// `/library` 画面内のいずれかの入力欄が IME 未確定文字を保持中か。
+    pub fn has_marked_text(&self, cx: &App) -> bool {
+        self.history_search_input.read(cx).has_marked_text()
+            || self.cross_search_input.read(cx).has_marked_text()
+    }
+
+    /// `/library` 画面内の全 `TextInput` に残る MS-IME 未確定範囲のみを解除する（入力文字列は保持）。
+    pub fn clear_marked_text(&self, cx: &mut App) {
+        if self.history_search_input.read(cx).has_marked_text() {
+            self.history_search_input
+                .update(cx, |i, cx| i.clear_marked_text(cx));
+        }
+        if self.cross_search_input.read(cx).has_marked_text() {
+            self.cross_search_input
+                .update(cx, |i, cx| i.clear_marked_text(cx));
+        }
+    }
+
+    /// テーマ・言語変更を両検索入力欄へ反映する。
+    pub fn sync_theme_and_lang(&self, theme: Theme, lang: Language, cx: &mut App) {
+        let hist_ph = t(lang, "library.history.searchPlaceholder");
+        self.history_search_input.update(cx, |inp, cx| {
+            inp.set_theme(theme, cx);
+            inp.set_placeholder(hist_ph, cx);
+        });
+        let search_ph = t(lang, "library.search.placeholder");
+        self.cross_search_input.update(cx, |inp, cx| {
+            inp.set_theme(theme, cx);
+            inp.set_placeholder(search_ph, cx);
+        });
+    }
+
+    /// テーマ変更のみを両検索入力欄へ反映する。
+    pub fn sync_theme(&self, theme: Theme, cx: &mut App) {
+        self.history_search_input
+            .update(cx, |inp, cx| inp.set_theme(theme, cx));
+        self.cross_search_input
+            .update(cx, |inp, cx| inp.set_theme(theme, cx));
+    }
+}
+
+/// ライブラリ画面のイベントコールバック型エイリアス群。
+pub type LibraryClickCb = Rc<dyn Fn(&mut Window, &mut App)>;
+pub type LibraryTabCb = Rc<dyn Fn(LibraryTab, &mut Window, &mut App)>;
+pub type LibraryPlayCb = Rc<dyn Fn(String, bool, &mut Window, &mut App)>;
+pub type LibraryVideoIdCb = Rc<dyn Fn(String, &mut Window, &mut App)>;
+pub type LibraryVideoActionToggleCb = Rc<dyn Fn(VideoRef, bool, &mut Window, &mut App)>;
+pub type LibraryVideoActionCb = Rc<dyn Fn(VideoRef, &mut Window, &mut App)>;
+pub type LibraryMenuToggleCb = Rc<dyn Fn(String, VideoRef, f32, f32, &mut Window, &mut App)>;
+pub type LibraryContextMenuCb = Rc<dyn Fn(VideoRef, f32, f32, &mut Window, &mut App)>;
+
+/// 動画行ごとのコールバック束（履歴・お気に入り・あとで見る・横断検索で共用）。
+#[derive(Clone)]
+pub struct LibraryRowCallbacks {
+    pub on_play: LibraryPlayCb,
+    pub on_remove_history: LibraryVideoIdCb,
+    pub on_remove_favorite: LibraryVideoIdCb,
+    pub on_remove_watch_later: LibraryVideoIdCb,
+    pub on_toggle_fav: LibraryVideoActionToggleCb,
+    pub on_toggle_playlist_menu: LibraryMenuToggleCb,
+    pub on_open_context_menu: LibraryContextMenuCb,
+    pub on_toggle_watch_later: LibraryVideoActionToggleCb,
+    pub on_queue_add: LibraryVideoActionCb,
+    pub on_queue_play_next: LibraryVideoActionCb,
+}
+
+/// ライブラリページ外枠のコールバック束。
+pub struct LibraryPageCallbacks {
+    pub on_select_tab: LibraryTabCb,
+    pub on_history_load_more: LibraryClickCb,
+    pub on_stats_reload: LibraryClickCb,
+}
+
+/// 動画行描画時に参照する読み取り専用コンテキスト。
+pub struct LibraryRowRenderCtx<'a> {
+    pub state: &'a LibraryPageState,
+    pub image_cache: &'a ImageCache,
+    pub thumbs: &'a ThumbnailTracker,
+    pub fav_in_flight: &'a HashSet<String>,
+    pub watch_later_in_flight: &'a HashSet<String>,
+    pub active_menu_trigger_key: Option<&'a str>,
+    pub selected_video_id: Option<&'a str>,
+    pub tz_offset_minutes: i32,
+    pub metrics: DensityMetrics,
+    pub theme: Theme,
+    pub lang: Language,
+}
+
+fn resolve_thumb_image(
+    ctx: &LibraryRowRenderCtx<'_>,
+    video_id: &str,
+    thumb_url: Option<&str>,
+) -> Option<std::sync::Arc<gpui::RenderImage>> {
+    match ctx.thumbs.resolve(ctx.image_cache, video_id, thumb_url) {
+        ThumbResolve::Ready(img) => Some(img),
+        _ => None,
+    }
+}
+
+fn build_video_actions_element(
+    id_prefix: SharedString,
+    trigger_key: String,
+    vref: VideoRef,
+    faved: bool,
+    watch_later: bool,
+    ctx: &LibraryRowRenderCtx<'_>,
+    callbacks: &LibraryRowCallbacks,
+) -> impl IntoElement {
+    let menu_open_here = ctx.active_menu_trigger_key == Some(trigger_key.as_str());
+    let on_fav = Rc::clone(&callbacks.on_toggle_fav);
+    let vref_fav = vref.clone();
+    let on_pl = Rc::clone(&callbacks.on_toggle_playlist_menu);
+    let vref_pl = vref.clone();
+    let on_wl = Rc::clone(&callbacks.on_toggle_watch_later);
+    let vref_wl = vref.clone();
+    let on_qadd = Rc::clone(&callbacks.on_queue_add);
+    let vref_qadd = vref.clone();
+    let on_qnext = Rc::clone(&callbacks.on_queue_play_next);
+    let vref_qnext = vref;
+
+    video_actions(
+        VideoActionsProps {
+            id_prefix,
+            faved,
+            watch_later,
+            livewait: false,
+            waiting: false,
+            menu_open_here,
+            theme: ctx.theme,
+            lang: ctx.lang,
+        },
+        VideoActionsCallbacks {
+            on_toggle_fav: Box::new(move |_, win, cx| on_fav(vref_fav.clone(), faved, win, cx)),
+            on_toggle_playlist_menu: Box::new(move |x, y, win, cx| {
+                on_pl(trigger_key.clone(), vref_pl.clone(), x, y, win, cx);
+            }),
+            on_toggle_watch_later: Box::new(move |_, win, cx| {
+                on_wl(vref_wl.clone(), watch_later, win, cx);
+            }),
+            on_queue_add: Box::new(move |_, win, cx| on_qadd(vref_qadd.clone(), win, cx)),
+            on_queue_play_next: Box::new(move |_, win, cx| on_qnext(vref_qnext.clone(), win, cx)),
+            on_toggle_live_wait: None,
+        },
+    )
+}
+
+fn wrap_fixed_row(row: AnyElement, fixed_height: Option<f32>, theme: Theme) -> AnyElement {
+    if let Some(h) = fixed_height {
+        div()
+            .h(px(h))
+            .w_full()
+            .overflow_hidden()
+            .border_b_1()
+            .border_color(theme.border_row)
+            .child(row)
+            .into_any_element()
+    } else {
+        row
+    }
+}
+
+/// 視聴履歴タブの 1 行を描画する（`LibraryHistory.svelte` 準拠）。
+pub fn render_library_history_row(
+    idx: usize,
+    item: &WatchHistory,
+    ctx: &LibraryRowRenderCtx<'_>,
+    callbacks: &LibraryRowCallbacks,
+    fixed_height: Option<f32>,
+    narrow: bool,
+) -> AnyElement {
+    let theme = ctx.theme;
+    let lang = ctx.lang;
+    let vid = item.video_id.clone();
+    let vref = video_ref_from_history(item);
+    let faved = ctx.state.session.video_actions.fav_ids.contains(&vid);
+    let watch_later = ctx
+        .state
+        .session
+        .video_actions
+        .watch_later_ids
+        .contains(&vid);
+    // インデックス非依存の trigger_key（削除や追記でずれない）
+    let trigger_key = format!("lib-hist-{vid}");
+    let selected = ctx.selected_video_id == Some(vid.as_str());
+    let thumb = resolve_thumb_image(ctx, &vid, None);
+
+    // 補足行: チャンネル名・進捗表示・最終視聴日時
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(ch) = item
+        .channel_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(ch.to_string());
+    }
+    if let Some(prog) = format_history_progress(lang, item) {
+        parts.push(prog);
+    }
+    if !item.last_watched_at.is_empty() {
+        let formatted = fmt_published_date_time(Some(&item.last_watched_at), ctx.tz_offset_minutes);
+        if !formatted.is_empty() {
+            parts.push(t_fmt(
+                lang,
+                "library.history.lastWatched",
+                &[("at", &formatted)],
+            ));
+        }
+    }
+    let sub_el = div()
+        .w_full()
+        .min_w_0()
+        .truncate()
+        .whitespace_nowrap()
+        .text_xs()
+        .text_color(theme.fg_muted)
+        .child(parts.join("・"));
+
+    let mut actions_row = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap_1();
+
+    let on_play_resume = Rc::clone(&callbacks.on_play);
+    let vid_play = vid.clone();
+    actions_row = actions_row.child(compact_action_chip(
+        SharedString::from(format!("lib-hist-play-{idx}-{vid}")),
+        t(lang, "library.play"),
+        false,
+        false,
+        false,
+        theme,
+        move |_, win, cx| on_play_resume(vid_play.clone(), true, win, cx),
+    ));
+
+    if can_play_from_start(item) {
+        let on_play_start = Rc::clone(&callbacks.on_play);
+        let vid_start = vid.clone();
+        actions_row = actions_row.child(compact_action_chip(
+            SharedString::from(format!("lib-hist-start-{idx}-{vid}")),
+            t(lang, "library.playFromStart"),
+            false,
+            false,
+            false,
+            theme,
+            move |_, win, cx| on_play_start(vid_start.clone(), false, win, cx),
+        ));
+    }
+
+    let remove_disabled = ctx.state.session.history_in_flight.contains(&vid);
+    let on_remove = Rc::clone(&callbacks.on_remove_history);
+    let vid_rm = vid.clone();
+    actions_row = actions_row.child(compact_action_chip(
+        SharedString::from(format!("lib-hist-rm-{idx}-{vid}")),
+        t(lang, "library.remove"),
+        false,
+        true,
+        remove_disabled,
+        theme,
+        move |_, win, cx| on_remove(vid_rm.clone(), win, cx),
+    ));
+
+    actions_row = actions_row.child(build_video_actions_element(
+        SharedString::from(format!("lib-hist-va-{idx}-{vid}")),
+        trigger_key,
+        vref.clone(),
+        faved,
+        watch_later,
+        ctx,
+        callbacks,
+    ));
+
+    let on_play_title = Rc::clone(&callbacks.on_play);
+    let vid_title = vid.clone();
+    let on_ctx = Rc::clone(&callbacks.on_open_context_menu);
+    let title = if item.title.is_empty() {
+        vid.clone()
+    } else {
+        item.title.clone()
+    };
+
+    let row = video_row(
+        VideoRowProps {
+            id: SharedString::from(format!("lib-hist-row-{idx}-{vid}")).into(),
+            title: SharedString::from(title),
+            thumb,
+            thumb_size: ThumbSize::Md,
+            dimmed: false,
+            dense: false,
+            actions_placement: if narrow {
+                ActionsPlacement::FullWidthBelow
+            } else {
+                ActionsPlacement::Below
+            },
+            selected,
+            max_title_lines: Some(2),
+            hide_bottom_border: fixed_height.is_some(),
+            metrics: ctx.metrics,
+            theme,
+        },
+        VideoRowSlots {
+            leading: None,
+            sub: sub_el.into_any_element(),
+            actions: actions_row.into_any_element(),
+            on_play: Some(Box::new(move |_, win, cx| {
+                on_play_title(vid_title.clone(), true, win, cx);
+            })),
+            on_context_menu: Some(Box::new(move |ev, win, cx| {
+                on_ctx(
+                    vref.clone(),
+                    f32::from(ev.position.x),
+                    f32::from(ev.position.y),
+                    win,
+                    cx,
+                );
+            })),
+        },
+    )
+    .into_any_element();
+
+    wrap_fixed_row(row, fixed_height, theme)
+}
+
+/// お気に入りタブの 1 行を描画する（`LibraryFavorites.svelte` 準拠）。
+pub fn render_library_favorite_row(
+    idx: usize,
+    item: &FavoriteEntry,
+    ctx: &LibraryRowRenderCtx<'_>,
+    callbacks: &LibraryRowCallbacks,
+    fixed_height: Option<f32>,
+    narrow: bool,
+) -> AnyElement {
+    let theme = ctx.theme;
+    let lang = ctx.lang;
+    let vid = item.video_id.clone();
+    let vref = video_ref_from_favorite(item);
+    let watch_later = ctx
+        .state
+        .session
+        .video_actions
+        .watch_later_ids
+        .contains(&vid);
+    let trigger_key = format!("lib-fav-{vid}");
+    let selected = ctx.selected_video_id == Some(vid.as_str());
+    let thumb = resolve_thumb_image(ctx, &vid, item.thumbnail_url.as_deref());
+
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(ch) = item
+        .channel_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(ch.to_string());
+    }
+    if !item.added_at.is_empty() {
+        let formatted = fmt_published_date_time(Some(&item.added_at), ctx.tz_offset_minutes);
+        if !formatted.is_empty() {
+            parts.push(formatted);
+        }
+    }
+    let sub_el = div()
+        .w_full()
+        .min_w_0()
+        .truncate()
+        .whitespace_nowrap()
+        .text_xs()
+        .text_color(theme.fg_muted)
+        .child(parts.join("・"));
+
+    let mut actions_row = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap_1();
+
+    let on_play_btn = Rc::clone(&callbacks.on_play);
+    let vid_play = vid.clone();
+    actions_row = actions_row.child(compact_action_chip(
+        SharedString::from(format!("lib-fav-play-{idx}-{vid}")),
+        t(lang, "library.play"),
+        false,
+        false,
+        false,
+        theme,
+        move |_, win, cx| on_play_btn(vid_play.clone(), true, win, cx),
+    ));
+
+    let rm_disabled = ctx.fav_in_flight.contains(&vid);
+    let on_remove = Rc::clone(&callbacks.on_remove_favorite);
+    let vid_rm = vid.clone();
+    actions_row = actions_row.child(compact_action_chip(
+        SharedString::from(format!("lib-fav-rm-{idx}-{vid}")),
+        t(lang, "library.favorite.remove"),
+        false,
+        true,
+        rm_disabled,
+        theme,
+        move |_, win, cx| on_remove(vid_rm.clone(), win, cx),
+    ));
+
+    actions_row = actions_row.child(build_video_actions_element(
+        SharedString::from(format!("lib-fav-va-{idx}-{vid}")),
+        trigger_key,
+        vref.clone(),
+        true,
+        watch_later,
+        ctx,
+        callbacks,
+    ));
+
+    let on_play_title = Rc::clone(&callbacks.on_play);
+    let vid_title = vid.clone();
+    let on_ctx = Rc::clone(&callbacks.on_open_context_menu);
+    let title = if item.title.is_empty() {
+        vid.clone()
+    } else {
+        item.title.clone()
+    };
+
+    let row = video_row(
+        VideoRowProps {
+            id: SharedString::from(format!("lib-fav-row-{idx}-{vid}")).into(),
+            title: SharedString::from(title),
+            thumb,
+            thumb_size: ThumbSize::Md,
+            dimmed: false,
+            dense: false,
+            actions_placement: if narrow {
+                ActionsPlacement::FullWidthBelow
+            } else {
+                ActionsPlacement::Below
+            },
+            selected,
+            max_title_lines: Some(2),
+            hide_bottom_border: fixed_height.is_some(),
+            metrics: ctx.metrics,
+            theme,
+        },
+        VideoRowSlots {
+            leading: None,
+            sub: sub_el.into_any_element(),
+            actions: actions_row.into_any_element(),
+            on_play: Some(Box::new(move |_, win, cx| {
+                on_play_title(vid_title.clone(), true, win, cx);
+            })),
+            on_context_menu: Some(Box::new(move |ev, win, cx| {
+                on_ctx(
+                    vref.clone(),
+                    f32::from(ev.position.x),
+                    f32::from(ev.position.y),
+                    win,
+                    cx,
+                );
+            })),
+        },
+    )
+    .into_any_element();
+
+    wrap_fixed_row(row, fixed_height, theme)
+}
+
+/// あとで見るタブの 1 行を描画する（`LibraryWatchLater.svelte` 準拠）。
+pub fn render_library_watch_later_row(
+    idx: usize,
+    item: &WatchLaterEntry,
+    ctx: &LibraryRowRenderCtx<'_>,
+    callbacks: &LibraryRowCallbacks,
+    fixed_height: Option<f32>,
+    narrow: bool,
+) -> AnyElement {
+    let theme = ctx.theme;
+    let lang = ctx.lang;
+    let vid = item.video_id.clone();
+    let vref = video_ref_from_watch_later(item);
+    let faved = ctx.state.session.video_actions.fav_ids.contains(&vid);
+    let trigger_key = format!("lib-wl-{vid}");
+    let selected = ctx.selected_video_id == Some(vid.as_str());
+    let thumb = resolve_thumb_image(ctx, &vid, item.thumbnail_url.as_deref());
+
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(ch) = item
+        .channel_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(ch.to_string());
+    }
+    if !item.added_at.is_empty() {
+        let formatted = fmt_published_date_time(Some(&item.added_at), ctx.tz_offset_minutes);
+        if !formatted.is_empty() {
+            parts.push(formatted);
+        }
+    }
+    let sub_el = div()
+        .w_full()
+        .min_w_0()
+        .truncate()
+        .whitespace_nowrap()
+        .text_xs()
+        .text_color(theme.fg_muted)
+        .child(parts.join("・"));
+
+    let mut actions_row = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap_1();
+
+    let on_play_btn = Rc::clone(&callbacks.on_play);
+    let vid_play = vid.clone();
+    actions_row = actions_row.child(compact_action_chip(
+        SharedString::from(format!("lib-wl-play-{idx}-{vid}")),
+        t(lang, "library.play"),
+        false,
+        false,
+        false,
+        theme,
+        move |_, win, cx| on_play_btn(vid_play.clone(), true, win, cx),
+    ));
+
+    let rm_disabled = ctx.watch_later_in_flight.contains(&vid);
+    let on_remove = Rc::clone(&callbacks.on_remove_watch_later);
+    let vid_rm = vid.clone();
+    actions_row = actions_row.child(compact_action_chip(
+        SharedString::from(format!("lib-wl-rm-{idx}-{vid}")),
+        t(lang, "library.watchLater.remove"),
+        false,
+        true,
+        rm_disabled,
+        theme,
+        move |_, win, cx| on_remove(vid_rm.clone(), win, cx),
+    ));
+
+    actions_row = actions_row.child(build_video_actions_element(
+        SharedString::from(format!("lib-wl-va-{idx}-{vid}")),
+        trigger_key,
+        vref.clone(),
+        faved,
+        true,
+        ctx,
+        callbacks,
+    ));
+
+    let on_play_title = Rc::clone(&callbacks.on_play);
+    let vid_title = vid.clone();
+    let on_ctx = Rc::clone(&callbacks.on_open_context_menu);
+    let title = if item.title.is_empty() {
+        vid.clone()
+    } else {
+        item.title.clone()
+    };
+
+    let row = video_row(
+        VideoRowProps {
+            id: SharedString::from(format!("lib-wl-row-{idx}-{vid}")).into(),
+            title: SharedString::from(title),
+            thumb,
+            thumb_size: ThumbSize::Md,
+            dimmed: false,
+            dense: false,
+            actions_placement: if narrow {
+                ActionsPlacement::FullWidthBelow
+            } else {
+                ActionsPlacement::Below
+            },
+            selected,
+            max_title_lines: Some(2),
+            hide_bottom_border: fixed_height.is_some(),
+            metrics: ctx.metrics,
+            theme,
+        },
+        VideoRowSlots {
+            leading: None,
+            sub: sub_el.into_any_element(),
+            actions: actions_row.into_any_element(),
+            on_play: Some(Box::new(move |_, win, cx| {
+                on_play_title(vid_title.clone(), true, win, cx);
+            })),
+            on_context_menu: Some(Box::new(move |ev, win, cx| {
+                on_ctx(
+                    vref.clone(),
+                    f32::from(ev.position.x),
+                    f32::from(ev.position.y),
+                    win,
+                    cx,
+                );
+            })),
+        },
+    )
+    .into_any_element();
+
+    wrap_fixed_row(row, fixed_height, theme)
+}
+
+/// 横断検索タブの 1 行を描画する（`LibrarySearch.svelte` 準拠）。
+pub fn render_library_search_row(
+    idx: usize,
+    item: &LibrarySearchItem,
+    ctx: &LibraryRowRenderCtx<'_>,
+    callbacks: &LibraryRowCallbacks,
+    fixed_height: Option<f32>,
+    narrow: bool,
+) -> AnyElement {
+    let theme = ctx.theme;
+    let lang = ctx.lang;
+    let vid = item.video_id.clone();
+    let vref = video_ref_from_library_search(item);
+    let faved = ctx.state.session.video_actions.fav_ids.contains(&vid);
+    let watch_later = ctx
+        .state
+        .session
+        .video_actions
+        .watch_later_ids
+        .contains(&vid);
+    let trigger_key = format!("lib-search-{vid}");
+    let selected = ctx.selected_video_id == Some(vid.as_str());
+    let thumb = resolve_thumb_image(ctx, &vid, item.thumbnail_url.as_deref());
+
+    // 補足行: 正準順の区分バッジ + チャンネル名
+    let mut sub_row = div()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .gap_1();
+    for src in sort_library_sources(&item.sources) {
+        sub_row = sub_row.child(
+            div()
+                .flex_shrink_0()
+                .px_1p5()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .text_xs()
+                .text_color(theme.accent)
+                .whitespace_nowrap()
+                .child(t(lang, library_source_label_key(src)).to_string()),
+        );
+    }
+    if let Some(ch) = item
+        .channel_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        sub_row = sub_row.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .whitespace_nowrap()
+                .text_xs()
+                .text_color(theme.fg_muted)
+                .child(ch.to_string()),
+        );
+    }
+
+    let mut actions_row = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap_1();
+
+    let on_play_btn = Rc::clone(&callbacks.on_play);
+    let vid_play = vid.clone();
+    actions_row = actions_row.child(compact_action_chip(
+        SharedString::from(format!("lib-search-play-{idx}-{vid}")),
+        t(lang, "library.play"),
+        false,
+        false,
+        false,
+        theme,
+        move |_, win, cx| on_play_btn(vid_play.clone(), true, win, cx),
+    ));
+
+    actions_row = actions_row.child(build_video_actions_element(
+        SharedString::from(format!("lib-search-va-{idx}-{vid}")),
+        trigger_key,
+        vref.clone(),
+        faved,
+        watch_later,
+        ctx,
+        callbacks,
+    ));
+
+    let on_play_title = Rc::clone(&callbacks.on_play);
+    let vid_title = vid.clone();
+    let on_ctx = Rc::clone(&callbacks.on_open_context_menu);
+    let title = if item.title.is_empty() {
+        vid.clone()
+    } else {
+        item.title.clone()
+    };
+
+    let row = video_row(
+        VideoRowProps {
+            id: SharedString::from(format!("lib-search-row-{idx}-{vid}")).into(),
+            title: SharedString::from(title),
+            thumb,
+            thumb_size: ThumbSize::Md,
+            dimmed: false,
+            dense: false,
+            actions_placement: if narrow {
+                ActionsPlacement::FullWidthBelow
+            } else {
+                ActionsPlacement::Below
+            },
+            selected,
+            max_title_lines: Some(2),
+            hide_bottom_border: fixed_height.is_some(),
+            metrics: ctx.metrics,
+            theme,
+        },
+        VideoRowSlots {
+            leading: None,
+            sub: sub_row.into_any_element(),
+            actions: actions_row.into_any_element(),
+            on_play: Some(Box::new(move |_, win, cx| {
+                on_play_title(vid_title.clone(), true, win, cx);
+            })),
+            on_context_menu: Some(Box::new(move |ev, win, cx| {
+                on_ctx(
+                    vref.clone(),
+                    f32::from(ev.position.x),
+                    f32::from(ev.position.y),
+                    win,
+                    cx,
+                );
+            })),
+        },
+    )
+    .into_any_element();
+
+    wrap_fixed_row(row, fixed_height, theme)
+}
+
+/// 履歴仮想リスト末尾の「さらに読み込む」行を描画する。
+pub fn render_library_history_load_more_row(
+    loading_more: bool,
+    row_height: f32,
+    theme: Theme,
+    lang: Language,
+    on_load_more: LibraryClickCb,
+) -> AnyElement {
+    let label = if loading_more {
+        t(lang, "related.loading")
+    } else {
+        t(lang, "library.history.loadMore")
+    };
+    div()
+        .h(px(row_height))
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(compact_action_chip(
+            SharedString::from("lib-hist-load-more"),
+            label,
+            false,
+            false,
+            loading_more,
+            theme,
+            move |_, win, cx| on_load_more(win, cx),
+        ))
+        .into_any_element()
+}
+
+/// 視聴統計タブを描画する（`LibraryStats.svelte` 準拠）。
+fn render_library_stats_body(
+    state: &LibrarySessionState,
+    stats_narrow: bool,
+    theme: Theme,
+    lang: Language,
+    on_reload: LibraryClickCb,
+) -> AnyElement {
+    if state.stats_loading && state.stats.is_none() {
+        return div()
+            .p_4()
+            .text_xs()
+            .text_color(theme.fg_muted)
+            .child(t(lang, "related.loading").to_string())
+            .into_any_element();
+    }
+
+    let Some(stats) = state.stats.as_ref().filter(|s| s.entry_count > 0) else {
+        let on_reload_empty = Rc::clone(&on_reload);
+        return div()
+            .p_4()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.fg_muted)
+                    .child(t(lang, "library.stats.empty").to_string()),
+            )
+            .child(compact_action_chip(
+                SharedString::from("lib-stats-reload-empty"),
+                if state.stats_loading {
+                    t(lang, "library.stats.busy")
+                } else {
+                    t(lang, "library.stats.refresh")
+                },
+                false,
+                false,
+                state.stats_loading,
+                theme,
+                move |_, win, cx| on_reload_empty(win, cx),
+            ))
+            .into_any_element();
+    };
+
+    let total_entries = stats.entry_count.to_string();
+    let reload_label = if state.stats_loading {
+        t(lang, "library.stats.busy")
+    } else {
+        t(lang, "library.stats.refresh")
+    };
+    let head = div()
+        .w_full()
+        .pb_3()
+        .border_b_1()
+        .border_color(theme.border_row)
+        .flex()
+        .items_start()
+        .justify_between()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.fg_muted)
+                        .child(t(lang, "library.stats.total").to_string()),
+                )
+                .child(
+                    div()
+                        .text_xl()
+                        .text_color(theme.accent)
+                        .child(fmt_watch_sec(stats.total_sec)),
+                )
+                .child(div().text_xs().text_color(theme.fg_muted).child(t_fmt(
+                    lang,
+                    "library.stats.entries",
+                    &[("count", &total_entries)],
+                ))),
+        )
+        .child(compact_action_chip(
+            SharedString::from("lib-stats-reload"),
+            reload_label,
+            false,
+            false,
+            state.stats_loading,
+            theme,
+            move |_, win, cx| on_reload(win, cx),
+        ));
+
+    let mut ch_list = div().flex().flex_col();
+    for (idx, c) in stats.by_channel.iter().enumerate() {
+        let name =
+            stats_channel_display_name(c.channel_title.as_deref(), c.channel_id.as_deref(), lang);
+        let cnt = c.entry_count.to_string();
+        ch_list = ch_list.child(
+            div()
+                .id(("lib-stat-ch", idx))
+                .py_1()
+                .border_t_1()
+                .border_color(theme.border_row)
+                .flex()
+                .items_baseline()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .text_color(theme.fg)
+                        .child(name),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_baseline()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.fg)
+                                .child(fmt_watch_sec(c.total_sec)),
+                        )
+                        .child(div().text_xs().text_color(theme.fg_muted).child(t_fmt(
+                            lang,
+                            "library.stats.entries",
+                            &[("count", &cnt)],
+                        ))),
+                ),
+        );
+    }
+
+    let mut day_list = div().flex().flex_col();
+    for (idx, d) in stats.by_day.iter().enumerate() {
+        let cnt = d.entry_count.to_string();
+        day_list = day_list.child(
+            div()
+                .id(("lib-stat-day", idx))
+                .py_1()
+                .border_t_1()
+                .border_color(theme.border_row)
+                .flex()
+                .items_baseline()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .text_color(theme.fg)
+                        .child(d.day.clone()),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_baseline()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.fg)
+                                .child(fmt_watch_sec(d.total_sec)),
+                        )
+                        .child(div().text_xs().text_color(theme.fg_muted).child(t_fmt(
+                            lang,
+                            "library.stats.entries",
+                            &[("count", &cnt)],
+                        ))),
+                ),
+        );
+    }
+
+    let ch_section = div()
+        .flex_1()
+        .min_w_0()
+        .p_3()
+        .rounded_md()
+        .bg(theme.bg_panel)
+        .border_1()
+        .border_color(theme.border)
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .text_sm()
+                .text_color(theme.fg)
+                .child(t(lang, "library.stats.byChannel").to_string()),
+        )
+        .child(ch_list);
+
+    let day_section = div()
+        .flex_1()
+        .min_w_0()
+        .p_3()
+        .rounded_md()
+        .bg(theme.bg_panel)
+        .border_1()
+        .border_color(theme.border)
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .text_sm()
+                .text_color(theme.fg)
+                .child(t(lang, "library.stats.byDay").to_string()),
+        )
+        .child(day_list);
+
+    let grid = if stats_narrow {
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(ch_section)
+            .child(day_section)
+    } else {
+        div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap_3()
+            .child(ch_section)
+            .child(day_section)
+    };
+
+    div()
+        .id("ytb-lib-stats-scroll")
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(head)
+        .child(grid)
+        .into_any_element()
+}
+
+/// `/library` 画面全体の骨格（見出し・6 タブ切替バー・各タブ本体）を描画する。
+#[allow(clippy::too_many_arguments)]
+pub fn render_library_page(
+    state: &LibraryPageState,
+    list_element: Option<AnyElement>,
+    stats_narrow: bool,
+    theme: Theme,
+    lang: Language,
+    callbacks: LibraryPageCallbacks,
+) -> AnyElement {
+    // 6 タブバー
+    let mut tab_bar = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap_1()
+        .pb_2()
+        .border_b_1()
+        .border_color(theme.border);
+
+    for tab in LibraryTab::ALL {
+        let active = state.session.active_tab == tab;
+        let on_tab = Rc::clone(&callbacks.on_select_tab);
+        tab_bar = tab_bar.child(
+            div()
+                .id(("ytb-lib-tab", tab as usize))
+                .px_2p5()
+                .py_1()
+                .rounded_md()
+                .text_xs()
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .bg(if active {
+                    theme.bg_highlight
+                } else {
+                    theme.bg_panel
+                })
+                .border_1()
+                .border_color(if active { theme.accent } else { theme.border })
+                .text_color(if active { theme.fg } else { theme.fg_muted })
+                .hover(move |s| s.bg(theme.bg_hover).text_color(theme.fg))
+                .on_click(move |_, win, cx| on_tab(tab, win, cx))
+                .child(t(lang, tab.label_key()).to_string()),
+        );
+    }
+
+    let tab_body: AnyElement = match state.session.active_tab {
+        LibraryTab::History => {
+            let search_bar = div()
+                .w_full()
+                .max_w(px(420.0))
+                .child(state.history_search_input.clone());
+
+            let content: AnyElement = if let Some(list_el) = list_element {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(list_el)
+                    .into_any_element()
+            } else if state.session.history_loading {
+                div()
+                    .p_4()
+                    .text_xs()
+                    .text_color(theme.fg_muted)
+                    .child(t(lang, "related.loading").to_string())
+                    .into_any_element()
+            } else {
+                let empty_key = if state.session.history_query.trim().is_empty() {
+                    "library.history.empty"
+                } else {
+                    "library.history.searchEmpty"
+                };
+                let mut empty_box = div().p_4().flex().flex_col().items_start().gap_2().child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.fg_muted)
+                        .child(t(lang, empty_key).to_string()),
+                );
+                // 既表示行を全件削除して空になっても `has_more` が真なら次ページを読み込める
+                if state.session.history_has_more {
+                    let on_more = Rc::clone(&callbacks.on_history_load_more);
+                    let busy = state.session.history_loading || state.session.history_loading_more;
+                    let label = if busy {
+                        t(lang, "related.loading")
+                    } else {
+                        t(lang, "library.history.loadMore")
+                    };
+                    empty_box = empty_box.child(compact_action_chip(
+                        SharedString::from("lib-hist-load-more-empty"),
+                        label,
+                        false,
+                        false,
+                        busy,
+                        theme,
+                        move |_, win, cx| on_more(win, cx),
+                    ));
+                }
+                empty_box.into_any_element()
+            };
+
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(search_bar)
+                .child(content)
+                .into_any_element()
+        }
+        LibraryTab::Favorites => {
+            if let Some(list_el) = list_element {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(list_el)
+                    .into_any_element()
+            } else {
+                div()
+                    .p_4()
+                    .text_xs()
+                    .text_color(theme.fg_muted)
+                    .child(t(lang, "library.favorite.empty").to_string())
+                    .into_any_element()
+            }
+        }
+        LibraryTab::Playlists => div()
+            .p_4()
+            .rounded_md()
+            .bg(theme.bg_panel)
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.fg)
+                    .child(t(lang, "library.playlists.comingSoon.title").to_string()),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.fg_muted)
+                    .child(t(lang, "library.playlists.comingSoon.body").to_string()),
+            )
+            .into_any_element(),
+        LibraryTab::WatchLater => {
+            if let Some(list_el) = list_element {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(list_el)
+                    .into_any_element()
+            } else {
+                div()
+                    .p_4()
+                    .text_xs()
+                    .text_color(theme.fg_muted)
+                    .child(t(lang, "library.watchLater.empty").to_string())
+                    .into_any_element()
+            }
+        }
+        LibraryTab::Search => {
+            let search_bar = div()
+                .w_full()
+                .max_w(px(420.0))
+                .child(state.cross_search_input.clone());
+
+            let q_trimmed = normalize_library_search_query(&state.session.search_query);
+            let content: AnyElement = if q_trimmed.is_empty() {
+                div()
+                    .p_4()
+                    .text_xs()
+                    .text_color(theme.fg_muted)
+                    .child(t(lang, "library.search.hint").to_string())
+                    .into_any_element()
+            } else if let Some(list_el) = list_element {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(list_el)
+                    .into_any_element()
+            } else if state.session.search_loading {
+                div()
+                    .p_4()
+                    .text_xs()
+                    .text_color(theme.fg_muted)
+                    .child(t(lang, "related.loading").to_string())
+                    .into_any_element()
+            } else {
+                div()
+                    .p_4()
+                    .text_xs()
+                    .text_color(theme.fg_muted)
+                    .child(t(lang, "library.search.empty").to_string())
+                    .into_any_element()
+            };
+
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(search_bar)
+                .child(content)
+                .into_any_element()
+        }
+        LibraryTab::Stats => render_library_stats_body(
+            &state.session,
+            stats_narrow,
+            theme,
+            lang,
+            callbacks.on_stats_reload,
+        ),
+    };
+
+    div()
+        .size_full()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            div()
+                .text_base()
+                .text_color(theme.fg)
+                .child(t(lang, "library.title").to_string()),
+        )
+        .child(tab_bar)
+        .child(tab_body)
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use ytb_core::model::{HistoryChannelStat, HistoryDayStat, LibrarySource};
+
+    use super::*;
+
+    fn sample_history(vid: &str) -> WatchHistory {
+        WatchHistory {
+            video_id: vid.to_string(),
+            title: format!("Title {vid}"),
+            channel_id: Some("UCtest".to_string()),
+            channel_title: Some("Channel".to_string()),
+            position_sec: 10,
+            duration_sec: Some(100),
+            last_watched_at: "2026-04-01T10:00:00Z".to_string(),
+            completed: false,
+        }
+    }
+
+    fn sample_cursor(rowid: i64) -> HistoryCursor {
+        HistoryCursor {
+            last_watched_at: "2026-04-01T10:00:00Z".to_string(),
+            rowid,
+        }
+    }
+
+    /// LP-01: 履歴検索・初回読込の要求世代管理（旧世代応答の破棄）と次ページ追記・重複除去。
+    #[test]
+    fn lp_01_history_generation_and_cursor_pagination() {
+        let mut s = LibrarySessionState::new();
+        let req1 = s.begin_history_load();
+        let req2 = s.set_history_query("rust".to_string());
+        assert_ne!(req1, req2);
+
+        // 旧世代 req1 の応答は破棄される
+        assert!(!s.apply_history_initial(
+            req1,
+            HistoryPage {
+                items: vec![sample_history("stale000001")],
+                next_cursor: Some(sample_cursor(1)),
+            },
+        ));
+        assert!(s.history.is_empty());
+
+        // 最新世代 req2 の応答が適用される
+        assert!(s.apply_history_initial(
+            req2,
+            HistoryPage {
+                items: vec![sample_history("vid00000001"), sample_history("vid00000002")],
+                next_cursor: Some(sample_cursor(2)),
+            },
+        ));
+        assert!(s.history_has_more);
+        assert_eq!(s.history_virtual_row_count(), 3);
+
+        // さらに読み込む（二重開始はガードで抑止）
+        let (more_req, cur, q) = s.begin_history_load_more().expect("load more");
+        assert_eq!(more_req, req2);
+        assert_eq!(cur.rowid, 2);
+        assert_eq!(q, "rust");
+        assert!(s.begin_history_load_more().is_none());
+
+        assert!(s.apply_history_load_more(
+            more_req,
+            HistoryPage {
+                items: vec![sample_history("vid00000002"), sample_history("vid00000003")],
+                next_cursor: None,
+            },
+        ));
+        let ids: Vec<&str> = s.history.iter().map(|h| h.video_id.as_str()).collect();
+        assert_eq!(ids, vec!["vid00000001", "vid00000002", "vid00000003"]);
+        assert!(!s.history_has_more);
+        assert_eq!(s.history_virtual_row_count(), 3);
+    }
+
+    /// LP-02: 全表示行を削除して空になっても `history_has_more` と `history_cursor` を維持し、次ページ継続可能。
+    #[test]
+    fn lp_02_history_empty_after_delete_keeps_cursor_for_load_more() {
+        let mut s = LibrarySessionState::new();
+        let req = s.begin_history_load();
+        assert!(s.apply_history_initial(
+            req,
+            HistoryPage {
+                items: vec![sample_history("vid00000001")],
+                next_cursor: Some(sample_cursor(10)),
+            },
+        ));
+        assert!(s.remove_history_local("vid00000001"));
+        assert!(s.history.is_empty());
+        assert!(s.history_has_more);
+        assert_eq!(s.history_virtual_row_count(), 0);
+
+        // 空状態からでも次ページ取得を開始できる
+        let (more_req, cur, _) = s.begin_history_load_more().expect("can still load more");
+        assert_eq!(cur.rowid, 10);
+        assert!(s.apply_history_load_more(
+            more_req,
+            HistoryPage {
+                items: vec![sample_history("vid00000002")],
+                next_cursor: None,
+            },
+        ));
+        assert_eq!(s.history.len(), 1);
+        assert_eq!(s.history[0].video_id, "vid00000002");
+    }
+
+    /// LP-03: 先頭再読込（`begin_history_load`）進行中は「さらに読み込む」を抑止し、
+    /// 進行中の「さらに読み込む」は検索語変更で世代失効して破棄される。
+    #[test]
+    fn lp_03_history_load_more_invalidated_by_new_query() {
+        let mut s = LibrarySessionState::new();
+        let req1 = s.begin_history_load();
+        assert!(s.apply_history_initial(
+            req1,
+            HistoryPage {
+                items: vec![sample_history("vid00000001")],
+                next_cursor: Some(sample_cursor(1)),
+            },
+        ));
+        // 先頭再読込の進行中は同一世代＋旧カーソルでの追加読込を抑止する
+        let reload_req = s.begin_history_load();
+        assert!(s.begin_history_load_more().is_none());
+        assert!(s.apply_history_initial(
+            reload_req,
+            HistoryPage {
+                items: vec![sample_history("vid00000001")],
+                next_cursor: Some(sample_cursor(1)),
+            },
+        ));
+
+        let (more_req, _, _) = s.begin_history_load_more().unwrap();
+
+        // 検索語変更で世代が進む
+        let _req2 = s.set_history_query("new".to_string());
+        assert!(!s.apply_history_load_more(
+            more_req,
+            HistoryPage {
+                items: vec![sample_history("vid00000002")],
+                next_cursor: None,
+            },
+        ));
+    }
+
+    /// LP-04: 横断検索は空・空白入力で即空にし、旧世代の応答を破棄する。
+    #[test]
+    fn lp_04_cross_search_empty_and_generation_guard() {
+        let mut s = LibrarySessionState::new();
+        let (req1, q1) = s.set_search_query("  music  ".to_string());
+        assert_eq!(q1.as_deref(), Some("music"));
+        assert!(s.search_loading);
+
+        // 空白のみ入力で即座に未検索・空へ戻る
+        let (req2, q2) = s.set_search_query("   ".to_string());
+        assert!(q2.is_none());
+        assert!(!s.search_loading);
+        assert!(s.search_items.is_empty());
+        assert_ne!(req1, req2);
+
+        // 遅れて到着した req1 の応答は破棄される
+        assert!(!s.apply_search(
+            req1,
+            vec![LibrarySearchItem {
+                video_id: "jNQXAC9IVRw".to_string(),
+                title: "Stale".to_string(),
+                channel_id: None,
+                channel_title: None,
+                thumbnail_url: None,
+                sources: vec![LibrarySource::History],
+            }],
+        ));
+        assert!(s.search_items.is_empty());
+    }
+
+    /// LP-05: 視聴統計タブの要求世代管理（旧世代破棄・失敗時 loading 解除）。
+    #[test]
+    fn lp_05_stats_generation_guard_and_error_recovery() {
+        let mut s = LibrarySessionState::new();
+        let req1 = s.begin_stats_load();
+        let req2 = s.begin_stats_load();
+        assert!(s.stats_loading);
+
+        // 旧世代 req1 の応答は破棄
+        assert!(!s.apply_stats(
+            req1,
+            HistoryStats {
+                total_sec: 10,
+                entry_count: 1,
+                by_channel: vec![],
+                by_day: vec![],
+            },
+        ));
+        assert!(s.stats.is_none());
+
+        // 最新世代 req2 の応答を適用
+        assert!(s.apply_stats(
+            req2,
+            HistoryStats {
+                total_sec: 3660,
+                entry_count: 2,
+                by_channel: vec![HistoryChannelStat {
+                    channel_id: Some("UC1".to_string()),
+                    channel_title: Some("Ch1".to_string()),
+                    total_sec: 3660,
+                    entry_count: 2,
+                }],
+                by_day: vec![HistoryDayStat {
+                    day: "2026-04-01".to_string(),
+                    total_sec: 3660,
+                    entry_count: 2,
+                }],
+            },
+        ));
+        assert!(!s.stats_loading);
+        assert_eq!(s.stats.as_ref().unwrap().total_sec, 3660);
+
+        // 再読込失敗時は既存 stats を保持しつつ loading を解除
+        let req3 = s.begin_stats_load();
+        assert!(s.finish_stats_err(req3));
+        assert!(!s.stats_loading);
+        assert_eq!(s.stats.as_ref().unwrap().total_sec, 3660);
+    }
+
+    /// LP-06: 狭幅・キュー展開時（パネル幅 340px）のレイアウトしきい値と仮想リスト行高さが見切れゼロ要件を満たす。
+    #[test]
+    fn lp_06_narrow_breakpoints_and_row_heights() {
+        assert!(!library_is_narrow_layout(1000.0, false));
+        // キュー展開（340px）境界: 1099px -> 実効 759px < 760px (narrow)、1100px -> 実効 760px (wide)
+        assert!(library_is_narrow_layout(1099.0, true));
+        assert!(!library_is_narrow_layout(1100.0, true));
+        // 統計タブは実効幅 700px 未満で縦積み（キュー展開時は 1039px -> 699px で縦積み、1040px -> 700px で 2 カラム）
+        assert!(!library_stats_is_narrow(700.0, false));
+        assert!(library_stats_is_narrow(699.0, false));
+        assert!(library_stats_is_narrow(1039.0, true));
+        assert!(!library_stats_is_narrow(1040.0, true));
+
+        assert!(
+            library_virtual_row_height(Density::Comfortable, true)
+                > library_virtual_row_height(Density::Comfortable, false)
+        );
+        assert!(
+            library_virtual_row_height(Density::Compact, true)
+                > library_virtual_row_height(Density::Compact, false)
+        );
+    }
+
+    /// LP-07: 先行する一覧取得応答が削除・解除の完了後に遅れて到着しても、削除済み項目が一覧へ復活しない。
+    #[test]
+    fn lp_07_stale_list_fetch_does_not_resurrect_removed_items() {
+        let mut s = LibrarySessionState::new();
+
+        // お気に入り: 先行 load 中に remove_favorite_local が走ると旧応答は世代不一致で破棄される
+        let fav_req = s.begin_favorites_load();
+        s.favorites.push(FavoriteEntry {
+            video_id: "fav00000001".to_string(),
+            title: "Fav".to_string(),
+            channel_id: None,
+            channel_title: None,
+            thumbnail_url: None,
+            added_at: "2026-04-01T10:00:00Z".to_string(),
+        });
+        assert!(s.remove_favorite_local("fav00000001"));
+        assert!(!s.apply_favorites(
+            fav_req,
+            vec![FavoriteEntry {
+                video_id: "fav00000001".to_string(),
+                title: "Stale Fav".to_string(),
+                channel_id: None,
+                channel_title: None,
+                thumbnail_url: None,
+                added_at: "2026-04-01T10:00:00Z".to_string(),
+            }],
+        ));
+        assert!(s.favorites.is_empty());
+
+        // あとで見る: 先行 load 中に remove_watch_later_local が走ると旧応答は世代不一致で破棄される
+        let wl_req = s.begin_watch_later_load();
+        s.watch_later.push(WatchLaterEntry {
+            video_id: "wl000000001".to_string(),
+            title: "WL".to_string(),
+            channel_id: None,
+            channel_title: None,
+            thumbnail_url: None,
+            added_at: "2026-04-01T10:00:00Z".to_string(),
+        });
+        assert!(s.remove_watch_later_local("wl000000001"));
+        assert!(!s.apply_watch_later(
+            wl_req,
+            vec![WatchLaterEntry {
+                video_id: "wl000000001".to_string(),
+                title: "Stale WL".to_string(),
+                channel_id: None,
+                channel_title: None,
+                thumbnail_url: None,
+                added_at: "2026-04-01T10:00:00Z".to_string(),
+            }],
+        ));
+        assert!(s.watch_later.is_empty());
+
+        // 履歴: 追加読み込み進行中に削除された動画は次ページ応答から除外され復活しない
+        let h_req = s.begin_history_load();
+        assert!(s.apply_history_initial(
+            h_req,
+            HistoryPage {
+                items: vec![sample_history("vid00000001")],
+                next_cursor: Some(sample_cursor(1)),
+            },
+        ));
+        let (more_req, _, _) = s.begin_history_load_more().expect("load more");
+        assert!(!s.remove_history_local("vid00000002"));
+        assert!(s.apply_history_load_more(
+            more_req,
+            HistoryPage {
+                items: vec![sample_history("vid00000002"), sample_history("vid00000003")],
+                next_cursor: None,
+            },
+        ));
+        let ids: Vec<&str> = s.history.iter().map(|h| h.video_id.as_str()).collect();
+        assert_eq!(ids, vec!["vid00000001", "vid00000003"]);
+    }
+}

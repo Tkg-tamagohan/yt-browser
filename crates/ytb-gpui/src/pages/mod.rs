@@ -5,4 +5,5 @@
 //! `shell` へ逆参照しない（操作はコールバック経由で `shell` から注入する）。
 
 pub mod feed;
+pub mod library;
 pub mod search;

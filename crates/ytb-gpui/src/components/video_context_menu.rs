@@ -24,6 +24,7 @@ pub enum ContextMenuSource {
     RelatedPanel { instance_id: u32 },
     Feed,
     Search,
+    Library,
 }
 
 /// 現在開いているコンテキストメニューの対象情報。
@@ -131,11 +132,18 @@ pub fn should_close_context_menu_on_search_reset(target: Option<&VideoContextMen
 }
 
 /// 指定チャンネルのブロック完了時にコンテキストメニューを閉じるべきかを判定する。
+///
+/// チャンネルブロックは `/`・`/feed`・`/search` の一覧から該当チャンネル動画を除外する一方、
+/// `/library`（ローカル履歴・お気に入り・あとで見る・横断検索）の行は除外しないため、
+/// `ContextMenuSource::Library` 起点のメニューは維持する。
 pub fn should_close_context_menu_on_channel_block(
     target: Option<&VideoContextMenuTarget>,
     blocked_channel_id: &str,
 ) -> bool {
-    target.and_then(|t| t.video.channel_id.as_deref()) == Some(blocked_channel_id)
+    target.is_some_and(|t| {
+        t.source != ContextMenuSource::Library
+            && t.video.channel_id.as_deref() == Some(blocked_channel_id)
+    })
 }
 
 /// `/feed` の先頭ページ再取得（`apply_reload`）完了時にコンテキストメニューを閉じるべきかを判定する。
@@ -194,6 +202,57 @@ pub fn should_close_context_menu_on_feed_read(
             target,
             Some(t) if t.source == ContextMenuSource::Feed && t.video.video_id == video_id
         )
+}
+
+/// `/library` のバックグラウンド再読込（`apply_history_initial`・`apply_favorites`・`apply_watch_later`・
+/// `apply_search`）完了時にコンテキストメニューを閉じるべきかを判定する。
+///
+/// - 対象サブタブが表示中でない（`!active_sub_tab_matches`）、または他画面起点（`!= Library`）なら維持する。
+/// - 検索条件が変化した（`!same_filter`）場合は無条件に閉じる。
+/// - 同一条件の再読込（`same_filter == true`）では更新後一覧に対象 `video_id` が現存すれば維持し、
+///   消滅している場合のみ閉じる。
+pub fn should_close_context_menu_on_library_reload(
+    target: Option<&VideoContextMenuTarget>,
+    active_sub_tab_matches: bool,
+    same_filter: bool,
+    is_video_present: impl FnOnce(&str) -> bool,
+) -> bool {
+    if !active_sub_tab_matches {
+        return false;
+    }
+    let Some(target) = target else {
+        return false;
+    };
+    if target.source != ContextMenuSource::Library {
+        return false;
+    }
+    if !same_filter {
+        return true;
+    }
+    !is_video_present(&target.video.video_id)
+}
+
+/// `/library` でサブタブ切替または表示中タブの全件クリア（横断検索エラー・空クエリ化等）が
+/// 行われた際にコンテキストメニューを閉じるべきかを判定する。
+///
+/// `ContextMenuSource::Library` 起点のメニューのみ閉じ、他画面起点メニューは維持する。
+pub fn should_close_context_menu_on_library_reset(target: Option<&VideoContextMenuTarget>) -> bool {
+    matches!(target.map(|t| t.source), Some(ContextMenuSource::Library))
+}
+
+/// `/library` で個別項目削除（履歴削除・お気に入り解除・あとで見る解除）が行われた際に、
+/// コンテキストメニューを閉じるべきかを判定する。
+///
+/// `ContextMenuSource::Library` 起点かつ削除対象 `video_id` に一致するメニューのみ閉じ、
+/// 他画面起点や別動画のメニューは維持する。
+pub fn should_close_context_menu_on_library_item_removal(
+    target: Option<&VideoContextMenuTarget>,
+    removed_video_id: &str,
+) -> bool {
+    matches!(
+        target,
+        Some(t) if t.source == ContextMenuSource::Library && t.video.video_id == removed_video_id
+    )
 }
 
 /// 引数なしコンテキストメニューコールバック型。
@@ -377,15 +436,21 @@ mod tests {
         assert!(!should_close_context_menu_on_search_reset(None));
     }
 
-    /// VCM-02: チャンネルブロック時は一致チャンネルを対象とするメニューのみ閉じる。
+    /// VCM-02: チャンネルブロック時は影響を受ける画面（`/`・`/feed`・`/search`）の一致チャンネルのみ閉じ、
+    /// ブロック除外対象外の `/library` 起点メニューは維持する。
     #[test]
     fn vcm_02_channel_block_closes_only_matching_channel() {
         let matched = sample_target(ContextMenuSource::Search, Some("UC_BLOCK"));
+        let lib_matched = sample_target(ContextMenuSource::Library, Some("UC_BLOCK"));
         let other = sample_target(ContextMenuSource::Search, Some("UC_OTHER"));
         let no_ch = sample_target(ContextMenuSource::Search, None);
 
         assert!(should_close_context_menu_on_channel_block(
             Some(&matched),
+            "UC_BLOCK"
+        ));
+        assert!(!should_close_context_menu_on_channel_block(
+            Some(&lib_matched),
             "UC_BLOCK"
         ));
         assert!(!should_close_context_menu_on_channel_block(
@@ -557,6 +622,83 @@ mod tests {
             Some(&feed_t),
             "dQw4w9WgXcQ",
             false
+        ));
+    }
+
+    /// VCM-06: `/library` の一覧置換・サブタブ切替・個別削除は `ContextMenuSource::Library` のみ閉じる。
+    #[test]
+    fn vcm_06_library_reset_and_item_removal_close_only_library_target() {
+        let lib_t = sample_target(ContextMenuSource::Library, Some("UC1"));
+        let feed_t = sample_target(ContextMenuSource::Feed, Some("UC1"));
+        let search_t = sample_target(ContextMenuSource::Search, Some("UC1"));
+        let related_t = sample_target(
+            ContextMenuSource::RelatedPanel { instance_id: 5 },
+            Some("UC1"),
+        );
+
+        assert!(should_close_context_menu_on_library_reset(Some(&lib_t)));
+        assert!(!should_close_context_menu_on_library_reset(Some(&feed_t)));
+        assert!(!should_close_context_menu_on_library_reset(Some(&search_t)));
+        assert!(!should_close_context_menu_on_library_reset(Some(
+            &related_t
+        )));
+        assert!(!should_close_context_menu_on_library_reset(None));
+
+        assert!(should_close_context_menu_on_library_item_removal(
+            Some(&lib_t),
+            "dQw4w9WgXcQ"
+        ));
+        assert!(!should_close_context_menu_on_library_item_removal(
+            Some(&lib_t),
+            "otherVideo01"
+        ));
+        assert!(!should_close_context_menu_on_library_item_removal(
+            Some(&feed_t),
+            "dQw4w9WgXcQ"
+        ));
+        assert!(!should_close_context_menu_on_library_item_removal(
+            Some(&search_t),
+            "dQw4w9WgXcQ"
+        ));
+        assert!(!should_close_context_menu_on_library_item_removal(
+            Some(&related_t),
+            "dQw4w9WgXcQ"
+        ));
+        assert!(!should_close_context_menu_on_library_item_removal(
+            None,
+            "dQw4w9WgXcQ"
+        ));
+
+        // バックグラウンド再読込: 非表示サブタブ更新時は維持、表示中サブタブは条件変化または対象消滅時のみ閉じる
+        assert!(!should_close_context_menu_on_library_reload(
+            Some(&lib_t),
+            false,
+            false,
+            |_| false
+        ));
+        assert!(should_close_context_menu_on_library_reload(
+            Some(&lib_t),
+            true,
+            false,
+            |_| true
+        ));
+        assert!(!should_close_context_menu_on_library_reload(
+            Some(&lib_t),
+            true,
+            true,
+            |vid| vid == "dQw4w9WgXcQ"
+        ));
+        assert!(should_close_context_menu_on_library_reload(
+            Some(&lib_t),
+            true,
+            true,
+            |_| false
+        ));
+        assert!(!should_close_context_menu_on_library_reload(
+            Some(&feed_t),
+            true,
+            false,
+            |_| false
         ));
     }
 }

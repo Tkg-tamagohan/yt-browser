@@ -192,7 +192,7 @@ pub struct AudioDevice {
 
 /// `watch_history` テーブルの 1 行（設計書 §8）。
 /// `history_restore` の入力にも使うため Deserialize も持つ（FR-54、仕様決定 CE）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WatchHistory {
     pub video_id: String,
@@ -209,7 +209,7 @@ pub struct WatchHistory {
 /// 前ページの末尾行を指し、この行の次（より古い側）から続きを返す。
 /// 同じ `last_watched_at`（秒精度）の並びは rowid 降順で決定的にするため、
 /// カーソルは一覧の全順序（`last_watched_at` 降順、rowid 降順）と同じ対を持つ。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryCursor {
     /// 末尾行の最終視聴日時。
@@ -219,7 +219,7 @@ pub struct HistoryCursor {
 }
 
 /// `history_list` の 1 ページ分（FR-52、仕様決定 CC）。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryPage {
     pub items: Vec<WatchHistory>,
