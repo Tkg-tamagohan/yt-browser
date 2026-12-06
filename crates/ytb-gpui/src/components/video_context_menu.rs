@@ -67,6 +67,9 @@ impl VideoContextMenuState {
     }
 
     /// 右クリックなどから指定位置へメニューを開く（既に開いていても対象を差し替える）。
+    ///
+    /// UI 層では内部 `TextInput` と MS-IME 未確定状態の初期化を漏らさないよう直接呼ばず、
+    /// `ShellView::open_video_context_menu` 等の開閉ヘルパ経由で開くこと。
     pub fn open_at(
         &mut self,
         video: VideoRef,
@@ -87,6 +90,9 @@ impl VideoContextMenuState {
 
     /// 「＋」ボタンからのトグル開閉。同一トリガー再クリックなら閉じて `false`、
     /// 別トリガーまたは閉鎖中なら開いて `true` を返す。
+    ///
+    /// UI 層では内部 `TextInput` と MS-IME 未確定状態の初期化を漏らさないよう直接呼ばず、
+    /// `ShellView::toggle_video_context_menu_from_button` 等の開閉ヘルパ経由で呼ぶこと。
     pub fn toggle_from_button(
         &mut self,
         trigger_key: String,

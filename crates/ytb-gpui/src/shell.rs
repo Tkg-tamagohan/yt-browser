@@ -4473,7 +4473,8 @@ impl ShellView {
                                 }
                             }),
                             Some(
-                                |(v, cx): &mut (&mut ShellView, &mut Context<ShellView>), _pl_id| {
+                                |(v, cx): &mut (&mut ShellView, &mut Context<ShellView>),
+                                 _pl_id| {
                                     v.on_context_menu_playlist_added(source, cx);
                                 },
                             ),
