@@ -81,16 +81,17 @@ fn init_tracing(log_dir: Option<PathBuf>) -> Option<WorkerGuard> {
     guard
 }
 
-/// ホスト OS 統合機能（Native Messaging 登録・deep-link 登録・Native Messaging IPC）の有効化方針。
+/// ホスト OS 統合機能（単一インスタンス制御・Native Messaging 登録・deep-link 登録・Native Messaging IPC）の有効化方針。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct HostIntegrationPolicy {
+    acquire_single_instance: bool,
     register_native_host: bool,
     register_deep_link: bool,
     start_native_ipc: bool,
 }
 
 /// `isolated_perf` および `YB_DATA_DIR`（`custom_data_dir`）時は本番レジストリ上書きや
-/// 固定 Named Pipe 競合を防ぐため既定でホスト OS 統合を抑止する。
+/// 単一インスタンス Mutex・固定 Named Pipe 競合を防ぐため既定でホスト OS 統合を抑止する。
 fn resolve_host_integration_policy(
     paths: &platform::paths::AppPaths,
     no_nm_env: bool,
@@ -98,12 +99,14 @@ fn resolve_host_integration_policy(
 ) -> HostIntegrationPolicy {
     if paths.isolated_perf || paths.custom_data_dir {
         return HostIntegrationPolicy {
+            acquire_single_instance: false,
             register_native_host: false,
             register_deep_link: false,
             start_native_ipc: false,
         };
     }
     HostIntegrationPolicy {
+        acquire_single_instance: true,
         register_native_host: !no_nm_env,
         register_deep_link: !no_dl_env,
         start_native_ipc: true,
@@ -146,8 +149,14 @@ pub fn run() {
 
     let argv: Vec<String> = std::env::args().collect();
 
-    // `isolated_perf` 時は single-instance・Named Pipe IPC・Native Messaging 登録・deep-link 登録を自動抑止する
-    let single_instance_guard = if paths.isolated_perf {
+    let host_policy = resolve_host_integration_policy(
+        &paths,
+        std::env::var_os("YB_DEV_NO_NM").is_some_and(|v| v == "1"),
+        std::env::var_os("YB_DEV_NO_DEEP_LINK").is_some_and(|v| v == "1"),
+    );
+
+    // `isolated_perf` / `YB_DATA_DIR` 時は本番インスタンスとの競合を防ぐため single-instance を抑止する
+    let single_instance_guard = if !host_policy.acquire_single_instance {
         None
     } else {
         match acquire_or_forward(DEFAULT_MUTEX_NAME, DEFAULT_PIPE_NAME, &argv) {
@@ -227,6 +236,9 @@ pub fn run() {
 
     let event_sink_concrete = Arc::new(GpuiEventSink::new());
     event_sink_concrete.set_wake_handler(Arc::new(bring_current_process_window_to_front));
+    // バックグラウンドタスク・IPC・deep_link::handle_argv・M4 起動前に購読を開始し、
+    // ShellView 初期化前に発火するイベントの取りこぼしを防ぐ
+    let event_rx = event_sink_concrete.subscribe();
     let event_sink: Arc<dyn ports::EventSink> = event_sink_concrete.clone();
     let notifier: Arc<dyn ports::NotifierPort> = Arc::new(WinNotifier::new(paths.isolated_perf));
     let popup_window: Arc<dyn ports::PopupWindowPort> = Arc::new(GpuiPopupWindow::new());
@@ -353,12 +365,6 @@ pub fn run() {
 
     let pending_urls = Arc::new(deep_link::PendingOpenUrls::new());
 
-    let host_policy = resolve_host_integration_policy(
-        &paths,
-        std::env::var_os("YB_DEV_NO_NM").is_some_and(|v| v == "1"),
-        std::env::var_os("YB_DEV_NO_DEEP_LINK").is_some_and(|v| v == "1"),
-    );
-
     if !paths.isolated_perf {
         // 単一インスタンス Named Pipe サーバ（現ユーザー SID 限定 ACL）
         if let Some(ref guard) = single_instance_guard {
@@ -388,7 +394,7 @@ pub fn run() {
             native_host::start_ipc_listener(&paths.data_dir, spawner, on_url);
         } else {
             tracing::info!(
-                "YB_DATA_DIR 分離モードのため Native Messaging IPC・レジストリ登録を抑止"
+                "YB_DATA_DIR 分離モードのため単一インスタンス・Native Messaging IPC・レジストリ登録を抑止"
             );
         }
 
@@ -455,7 +461,7 @@ pub fn run() {
         meta_resolver,
         live_wait,
         event_sink: Arc::clone(&event_sink),
-        event_rx: event_sink_concrete.subscribe(),
+        event_rx,
         pending_urls,
         notifier,
         monitor_provider,
@@ -501,6 +507,10 @@ pub fn run() {
     db.try_optimize_on_exit();
     rt.shutdown_timeout(Duration::from_secs(2));
     drop(single_instance_guard);
+    if let Err(e) = platform::spawn_pending_restart_if_requested() {
+        tracing::error!(error = %e, "再起動プロセスの起動に失敗");
+        eprintln!("再起動プロセスの起動に失敗しました: {e}");
+    }
 }
 
 #[cfg(test)]
@@ -518,25 +528,30 @@ mod tests {
         }
     }
 
+    // LI-01: custom_data_dir / isolated_perf 時は単一インスタンスを含むホスト OS 統合を抑止する
     #[test]
     fn host_integration_policy_suppresses_on_custom_data_dir_and_isolated_perf() {
         let normal = resolve_host_integration_policy(&sample_paths(false, false), false, false);
+        assert!(normal.acquire_single_instance);
         assert!(normal.register_native_host);
         assert!(normal.register_deep_link);
         assert!(normal.start_native_ipc);
 
         let env_suppressed =
             resolve_host_integration_policy(&sample_paths(false, false), true, true);
+        assert!(env_suppressed.acquire_single_instance);
         assert!(!env_suppressed.register_native_host);
         assert!(!env_suppressed.register_deep_link);
         assert!(env_suppressed.start_native_ipc);
 
         let custom = resolve_host_integration_policy(&sample_paths(false, true), false, false);
+        assert!(!custom.acquire_single_instance);
         assert!(!custom.register_native_host);
         assert!(!custom.register_deep_link);
         assert!(!custom.start_native_ipc);
 
         let perf = resolve_host_integration_policy(&sample_paths(true, false), false, false);
+        assert!(!perf.acquire_single_instance);
         assert!(!perf.register_native_host);
         assert!(!perf.register_deep_link);
         assert!(!perf.start_native_ipc);
