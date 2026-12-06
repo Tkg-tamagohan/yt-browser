@@ -216,7 +216,7 @@ pub fn run() {
     };
 
     let image_cache = ImageCache::new(
-        http_clients.standard.clone(),
+        http_clients.no_redirect.clone(),
         ImageCacheConfig {
             max_bytes: 64 * 1024 * 1024,
             max_items: 256,
@@ -314,7 +314,7 @@ pub fn run() {
         Arc::clone(&players),
         Arc::clone(&popup_window),
         Arc::clone(&innertube),
-        ng,
+        Arc::clone(&ng),
     ));
 
     let shutdown = util::ShutdownToken::new();
@@ -449,6 +449,7 @@ pub fn run() {
         ytdlp_resolver,
         ytapi,
         innertube,
+        ng,
         feed_poller,
         meta_resolver,
         live_wait,

@@ -178,6 +178,27 @@ pub async fn playlist_list(db: &Db) -> Result<Vec<Playlist>, WorkflowError> {
     run_db(db, |db| Ok(db.playlist_list()?)).await
 }
 
+/// プレイリストを新規作成する（FR-7）。
+pub async fn playlist_create(name: &str, db: &Db) -> Result<Playlist, WorkflowError> {
+    let name = validate_playlist_name(name)?;
+    run_db(db, move |db| Ok(db.playlist_create(&name)?)).await
+}
+
+/// プレイリスト新規作成と動画追加を単一トランザクションで実行する（FR-7・`[PRG-001]`）。
+pub async fn playlist_create_and_add(
+    name: &str,
+    mut video: VideoRef,
+    db: &Db,
+    meta_resolver: &MetaResolver,
+) -> Result<Playlist, WorkflowError> {
+    let name = validate_playlist_name(name)?;
+    let id = validate_video_ref(&video)?;
+    video.video_id = id;
+    let playlist = run_db(db, move |db| Ok(db.playlist_create_and_add(&name, &video)?)).await?;
+    meta_resolver.wake_now();
+    Ok(playlist)
+}
+
 /// プレイリストの全項目を取得する（プレイリストキュー復元用）。
 pub async fn playlist_items(
     playlist_id: i64,
@@ -239,5 +260,77 @@ mod tests {
                 "expected reject for {bad}"
             );
         }
+    }
+
+    /// PL-02: `playlist_create` の空白トリム・空名拒否・上限長拒否・登録結果。
+    #[tokio::test]
+    async fn pl_02_playlist_create_validates_and_inserts() {
+        let db = Db::connect_in_memory().unwrap();
+
+        let created = playlist_create("  お気に入り曲  ", &db).await.unwrap();
+        assert!(created.id > 0);
+        assert_eq!(created.name, "お気に入り曲");
+        assert_eq!(created.item_count, 0);
+
+        let all = playlist_list(&db).await.unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].id, created.id);
+
+        assert!(matches!(
+            playlist_create("   ", &db).await,
+            Err(WorkflowError::InvalidInput(_))
+        ));
+        let too_long = "あ".repeat(MAX_PLAYLIST_NAME_LEN + 1);
+        assert!(matches!(
+            playlist_create(&too_long, &db).await,
+            Err(WorkflowError::InvalidInput(_))
+        ));
+    }
+
+    /// PL-03: `playlist_create_and_add` が単一トランザクションで作成＋初回項目追加を完結させる。
+    #[tokio::test]
+    async fn pl_03_playlist_create_and_add_is_atomic() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let db = Db::connect_in_memory().unwrap();
+        let ytapi = Arc::new(crate::ytapi::YtApi::new(None));
+        let tube = Arc::new(crate::innertube::InnerTube::with_test_urls(
+            "http://127.0.0.1:9/watch".to_string(),
+            "http://127.0.0.1:9/api".to_string(),
+            Duration::from_millis(100),
+        ));
+        let resolver = MetaResolver::new_test_no_net(db.clone(), ytapi, tube);
+
+        let v = VideoRef {
+            video_id: "https://youtu.be/jNQXAC9IVRw".to_string(),
+            title: "Me at the zoo".to_string(),
+            channel_id: Some("UC1".to_string()),
+            channel_title: Some("jawed".to_string()),
+            thumbnail_url: None,
+        };
+        let pl = playlist_create_and_add("  まとめ  ", v, &db, &resolver)
+            .await
+            .unwrap();
+        assert_eq!(pl.name, "まとめ");
+        assert_eq!(pl.item_count, 1);
+
+        let items = playlist_items(pl.id, &db).await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].video_id, "jNQXAC9IVRw");
+
+        // 不正動画 ID の場合はプレイリスト自体も作成されない
+        let bad_v = VideoRef {
+            video_id: "invalid".to_string(),
+            title: "bad".to_string(),
+            channel_id: None,
+            channel_title: None,
+            thumbnail_url: None,
+        };
+        assert!(matches!(
+            playlist_create_and_add("作成されないリスト", bad_v, &db, &resolver).await,
+            Err(WorkflowError::InvalidInput(_))
+        ));
+        assert_eq!(playlist_list(&db).await.unwrap().len(), 1);
     }
 }

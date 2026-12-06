@@ -86,11 +86,6 @@ pub async fn history_stats(db: State<'_, Db>) -> Result<HistoryStats, UiError> {
         .map_err(|e| UiError::internal(format!("ワーカーが中断しました: {e}")))??)
 }
 
-/// `VideoRef` の入力検証と動画 ID 正規化。
-pub(crate) fn validate_video_ref(v: &VideoRef) -> Result<String, UiError> {
-    ytb_core::workflow::validate_video_ref(v).map_err(UiError::from)
-}
-
 /// `favorite_add`（FR-7）。動画メタは `videos` 台帳へ登録される。
 #[tauri::command]
 pub async fn favorite_add(
@@ -98,16 +93,9 @@ pub async fn favorite_add(
     db: State<'_, Db>,
     meta_resolver: State<'_, Arc<ytb_core::metaresolve::MetaResolver>>,
 ) -> Result<(), UiError> {
-    let id = validate_video_ref(&video)?;
-    let mut v = video;
-    v.video_id = id;
-    run_db(db.inner(), move |db| {
-        db.favorite_add(&v)?;
-        Ok(())
-    })
-    .await?;
-    meta_resolver.wake_now();
-    Ok(())
+    ytb_core::workflow::library::favorite_add(video, db.inner(), meta_resolver.inner())
+        .await
+        .map_err(UiError::from)
 }
 
 /// `favorite_remove`（FR-7）。
@@ -118,8 +106,9 @@ pub async fn favorite_remove(
     video_id: String,
     db: State<'_, Db>,
 ) -> Result<Option<FavoriteEntry>, UiError> {
-    let id = parse_video_id(&video_id)?;
-    run_db(db.inner(), move |db| Ok(db.favorite_remove(&id)?)).await
+    ytb_core::workflow::library::favorite_remove(&video_id, db.inner())
+        .await
+        .map_err(UiError::from)
 }
 
 /// `favorite_restore`（FR-54、仕様決定 CE）。
@@ -131,25 +120,17 @@ pub async fn favorite_restore(
     db: State<'_, Db>,
     meta_resolver: State<'_, Arc<ytb_core::metaresolve::MetaResolver>>,
 ) -> Result<(), UiError> {
-    if entry.title.chars().count() > MAX_VIDEO_FIELD_LEN {
-        return Err(UiError::invalid_input("タイトルが長すぎます"));
-    }
-    let id = parse_video_id(&entry.video_id)?;
-    let mut e = entry;
-    e.video_id = id;
-    run_db(db.inner(), move |db| {
-        db.favorite_restore(&e)?;
-        Ok(())
-    })
-    .await?;
-    meta_resolver.wake_now();
-    Ok(())
+    ytb_core::workflow::library::favorite_restore(entry, db.inner(), meta_resolver.inner())
+        .await
+        .map_err(UiError::from)
 }
 
 /// `favorite_list`（FR-7）。追加が新しい順。
 #[tauri::command]
 pub async fn favorite_list(db: State<'_, Db>) -> Result<Vec<FavoriteEntry>, UiError> {
-    run_db(db.inner(), |db| Ok(db.favorite_list()?)).await
+    ytb_core::workflow::library::favorite_list(db.inner())
+        .await
+        .map_err(UiError::from)
 }
 
 /// 「あとで見る」の登録上限の扱いは置かない（履歴の剪定対象でもない）。
@@ -165,29 +146,25 @@ pub async fn watch_later_add(
     db: State<'_, Db>,
     meta_resolver: State<'_, Arc<ytb_core::metaresolve::MetaResolver>>,
 ) -> Result<(), UiError> {
-    let id = validate_video_ref(&video)?;
-    let mut v = video;
-    v.video_id = id;
-    run_db(db.inner(), move |db| {
-        db.watch_later_add(&v)?;
-        Ok(())
-    })
-    .await?;
-    meta_resolver.wake_now();
-    Ok(())
+    ytb_core::workflow::library::watch_later_add(video, db.inner(), meta_resolver.inner())
+        .await
+        .map_err(UiError::from)
 }
 
 /// `watch_later_remove`（FR-59）。未登録でも正常終了（冪等）。
 #[tauri::command]
 pub async fn watch_later_remove(video_id: String, db: State<'_, Db>) -> Result<(), UiError> {
-    let id = parse_video_id(&video_id)?;
-    run_db(db.inner(), move |db| Ok(db.watch_later_remove(&id)?)).await
+    ytb_core::workflow::library::watch_later_remove(&video_id, db.inner())
+        .await
+        .map_err(UiError::from)
 }
 
 /// `watch_later_list`（FR-59）。追加が新しい順。
 #[tauri::command]
 pub async fn watch_later_list(db: State<'_, Db>) -> Result<Vec<WatchLaterEntry>, UiError> {
-    run_db(db.inner(), |db| Ok(db.watch_later_list()?)).await
+    ytb_core::workflow::library::watch_later_list(db.inner())
+        .await
+        .map_err(UiError::from)
 }
 
 /// `library_search`（FR-60、仕様決定 CK）。
@@ -224,8 +201,9 @@ pub(crate) fn validate_playlist_name(name: &str) -> Result<String, UiError> {
 /// `playlist_create`（FR-7）。
 #[tauri::command]
 pub async fn playlist_create(name: String, db: State<'_, Db>) -> Result<Playlist, UiError> {
-    let name = validate_playlist_name(&name)?;
-    run_db(db.inner(), move |db| Ok(db.playlist_create(&name)?)).await
+    ytb_core::workflow::playlist::playlist_create(&name, db.inner())
+        .await
+        .map_err(UiError::from)
 }
 
 /// `playlist_rename`（FR-7）。

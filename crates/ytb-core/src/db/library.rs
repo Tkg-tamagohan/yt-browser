@@ -268,6 +268,40 @@ impl Db {
         })
     }
 
+    /// プレイリスト作成と初回動画追加を単一トランザクションで原子実行する（FR-7・`[PRG-001]`）。
+    /// DB ロック外（`.await`）をまたいで新規整数行 ID を引き回さないため `import_epoch` 競合を起こさない。
+    pub fn playlist_create_and_add(
+        &self,
+        name: &str,
+        v: &crate::model::VideoRef,
+    ) -> Result<Playlist, DbError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let sort_order: i64 = tx.query_row(
+            "INSERT INTO playlists (name, sort_order)
+             VALUES (?1, (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM playlists))
+             RETURNING sort_order",
+            [name],
+            |r| r.get(0),
+        )?;
+        let playlist_id = tx.last_insert_rowid();
+        Self::video_upsert(&tx, v)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO playlist_items (playlist_id, video_id, position)
+             VALUES (?1, ?2, 0)",
+            rusqlite::params![playlist_id, v.video_id],
+        )?;
+        tx.commit()?;
+        Ok(Playlist {
+            id: playlist_id,
+            name: name.to_string(),
+            sort_order,
+            item_count: 1,
+            source_list_id: None,
+            synced_at: None,
+        })
+    }
+
     /// プレイリストの同期メタ（`source_list_id` と `synced_at`）を設定する（FR-101、仕様決定 EG）。
     /// 対象プレイリストが存在しない場合は `DbError::NotFound`。
     pub fn playlist_set_sync_meta(

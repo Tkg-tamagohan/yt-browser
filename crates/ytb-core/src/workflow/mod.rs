@@ -8,6 +8,8 @@
 pub mod bookmark;
 pub mod channel;
 pub mod discovery;
+pub mod filter;
+pub mod library;
 pub mod livewait;
 pub mod player;
 pub mod playlist;

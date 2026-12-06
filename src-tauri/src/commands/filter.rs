@@ -15,27 +15,17 @@ pub async fn block_channel(
     title: String,
     db: State<'_, Db>,
 ) -> Result<(), UiError> {
-    let channel_id = channel_id.trim().to_string();
-    if channel_id.is_empty() {
-        return Err(UiError::invalid_input("channel_id が空です"));
-    }
-    let title = title.trim().to_string();
-    run_db(db.inner(), move |db| {
-        db.blocked_add(&channel_id, &title)?;
-        Ok(())
-    })
-    .await
+    ytb_core::workflow::filter::block_channel(&channel_id, &title, db.inner())
+        .await
+        .map_err(UiError::from)
 }
 
 /// `unblock_channel`（FR-5）。設定画面のブロック一覧から解除する。
 #[tauri::command]
 pub async fn unblock_channel(channel_id: String, db: State<'_, Db>) -> Result<(), UiError> {
-    let channel_id = channel_id.trim().to_string();
-    run_db(db.inner(), move |db| {
-        db.blocked_remove(&channel_id)?;
-        Ok(())
-    })
-    .await
+    ytb_core::workflow::filter::unblock_channel(&channel_id, db.inner())
+        .await
+        .map_err(UiError::from)
 }
 
 /// ブロック中チャンネル一覧（設定画面用）。
@@ -43,7 +33,9 @@ pub async fn unblock_channel(channel_id: String, db: State<'_, Db>) -> Result<()
 pub async fn blocked_channels(
     db: State<'_, Db>,
 ) -> Result<Vec<ytb_core::model::BlockedChannel>, UiError> {
-    run_db(db.inner(), |db| Ok(db.blocked_list()?)).await
+    ytb_core::workflow::filter::blocked_channels(db.inner())
+        .await
+        .map_err(UiError::from)
 }
 
 /// `filter_add`（設計書 §3.1、FR-9・FR-69）。target/kind/pattern を

@@ -58,6 +58,7 @@ pub enum TextInputEvent {
     Change(String),
     Submit(String),
     Cancel,
+    Focus,
 }
 
 pub struct TextInput {
@@ -126,6 +127,11 @@ impl TextInput {
 
     pub fn is_disabled(&self) -> bool {
         self.disabled
+    }
+
+    /// MS-IME 等による未確定変換テキストが存在するかを返す。
+    pub fn has_marked_text(&self) -> bool {
+        self.marked_range.is_some()
     }
 
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
@@ -264,8 +270,10 @@ impl TextInput {
         if self.disabled {
             return;
         }
+        cx.stop_propagation();
         self.is_selecting = true;
         window.focus(&self.focus_handle);
+        cx.emit(TextInputEvent::Focus);
         if event.modifiers.shift {
             self.select_to(self.index_for_mouse_position(event.position), cx);
         } else {
@@ -712,6 +720,9 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::submit))
             .on_action(cx.listener(Self::cancel))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                cx.stop_propagation();
+            })
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))

@@ -19,6 +19,7 @@ use crate::theme::Theme;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SeekBarEvent {
     Seek(f64),
+    Focus,
 }
 
 /// プレイヤー 1 台分のシークバー Entity。
@@ -82,7 +83,9 @@ impl SeekBar {
     }
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
         window.focus(&self.focus_handle);
+        cx.emit(SeekBarEvent::Focus);
         if self.duration <= 0.0 {
             return;
         }
@@ -228,6 +231,9 @@ impl Render for SeekBar {
                 }
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                cx.stop_propagation();
+            })
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up_out))
