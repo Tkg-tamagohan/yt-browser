@@ -102,6 +102,15 @@ pub fn move_index(cur: isize, delta: isize, len: usize) -> isize {
     cur.saturating_add(delta).clamp(0, last)
 }
 
+/// 選択中の行識別子（例: `(instance_id, video_id)`）から現在の可視一覧内インデックスを解決する。
+/// 一覧更新（先行カード閉鎖・パネル再展開・チャンネルブロック等）で該当行が消滅した場合は `-1` を返す。
+pub fn resolve_selected_index<K: PartialEq>(selected: Option<&K>, visible_keys: &[K]) -> isize {
+    selected
+        .and_then(|sel| visible_keys.iter().position(|k| k == sel))
+        .map(|idx| idx as isize)
+        .unwrap_or(-1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,5 +273,26 @@ mod tests {
             ShortcutAction::ListNext,
             on_button
         ));
+    }
+
+    /// SC-06: 識別子ベースの選択カーソル解決で先行カード閉鎖・行消滅時の誤発火を防ぐ。
+    #[test]
+    fn sc_06_resolve_selected_index_tracks_identity_across_mutations() {
+        let initial = vec![(1u32, "vidA"), (1, "vidB"), (2, "vidC"), (2, "vidD")];
+        let sel = Some((2u32, "vidC"));
+        assert_eq!(resolve_selected_index(sel.as_ref(), &initial), 2);
+
+        // 先行カード 1 が閉じてもカード 2 の vidC に正しく追従する
+        let after_card1_closed = vec![(2u32, "vidC"), (2, "vidD")];
+        assert_eq!(resolve_selected_index(sel.as_ref(), &after_card1_closed), 0);
+
+        // 選択中の行がブロック等で消滅した場合は未選択 (-1) へ戻り、別動画へずれない
+        let after_blocked = vec![(2u32, "vidD")];
+        assert_eq!(resolve_selected_index(sel.as_ref(), &after_blocked), -1);
+        assert_eq!(move_index(-1, 1, after_blocked.len()), 0);
+
+        // パネル再展開で別動画集合になった場合も未選択扱い
+        let reopened = vec![(2u32, "vidX"), (2, "vidY")];
+        assert_eq!(resolve_selected_index(sel.as_ref(), &reopened), -1);
     }
 }

@@ -10,14 +10,42 @@ use ytb_core::model::{
     WatchLaterEntry,
 };
 
+/// 動画サムネイル URL が許可された HTTPS YouTube 画像ホストかを検証する（CWE-918 対策）。
+///
+/// WebView 版の CSP `img-src 'self' https://i.ytimg.com https://*.ggpht.com` および
+/// `feed::is_allowed_thumbnail` と同等の防御境界を GPUI 側にも適用する。
+pub fn is_allowed_thumbnail_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+    {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    host == "ytimg.com"
+        || host.ends_with(".ytimg.com")
+        || host == "ggpht.com"
+        || host.ends_with(".ggpht.com")
+}
+
 /// サムネイル欠落時または取得失敗時に使用するフォールバック URL（`mqdefault.jpg`）を生成する。
 pub fn fallback_thumbnail_url(video_id: &str) -> String {
     format!("https://i.ytimg.com/vi/{video_id}/mqdefault.jpg")
 }
 
-/// 動画行の初回取得 URL を返す（`thumbnail_url` が `None` または空白のみなら `mqdefault.jpg`）。
+/// 動画行の初回取得 URL を返す。
+/// `thumbnail_url` が未指定・空白のみ・非許可スキーム／ホストの場合は `mqdefault.jpg` へフォールバックする。
 pub fn initial_thumbnail_url(video_id: &str, thumbnail_url: Option<&str>) -> String {
-    match thumbnail_url.map(str::trim).filter(|s| !s.is_empty()) {
+    match thumbnail_url
+        .map(str::trim)
+        .filter(|s| is_allowed_thumbnail_url(s))
+    {
         Some(url) => url.to_string(),
         None => fallback_thumbnail_url(video_id),
     }
@@ -323,5 +351,36 @@ mod tests {
             initial_thumbnail_url("jNQXAC9IVRw", Some("   ")),
             "https://i.ytimg.com/vi/jNQXAC9IVRw/mqdefault.jpg"
         );
+    }
+
+    /// VA-06: サムネイル URL 検証で非 HTTPS・非許可ホスト・認証情報・ポート指定を拒否しフォールバックする。
+    #[test]
+    fn va_06_thumbnail_url_allowlist_blocks_ssrf_and_invalid_urls() {
+        for ok in [
+            "https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg",
+            "https://i9.ytimg.com/vi/jNQXAC9IVRw/mqdefault.jpg",
+            "https://ytimg.com/vi/jNQXAC9IVRw/default.jpg",
+            "https://yt3.ggpht.com/ytc/sample=s88-c-k-c0x00ffffff-no-rj",
+            "https://ggpht.com/avatar.jpg",
+        ] {
+            assert!(is_allowed_thumbnail_url(ok), "expected allowed: {ok}");
+            assert_eq!(initial_thumbnail_url("jNQXAC9IVRw", Some(ok)), ok);
+        }
+
+        let fb = "https://i.ytimg.com/vi/jNQXAC9IVRw/mqdefault.jpg";
+        for bad in [
+            "http://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg",
+            "http://127.0.0.1:8080/secret",
+            "https://127.0.0.1/secret",
+            "https://example.com/tracker.png",
+            "https://evil-ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg",
+            "https://user:pass@i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg",
+            "https://i.ytimg.com:8443/vi/jNQXAC9IVRw/hqdefault.jpg",
+            "//i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg",
+            "file:///C:/Windows/win.ini",
+        ] {
+            assert!(!is_allowed_thumbnail_url(bad), "expected rejected: {bad}");
+            assert_eq!(initial_thumbnail_url("jNQXAC9IVRw", Some(bad)), fb);
+        }
     }
 }

@@ -82,10 +82,12 @@ use crate::logic::queue::{
 };
 use crate::logic::seek::SponsorSegment;
 use crate::logic::shortcuts::{
-    can_dispatch_shortcut, move_index, resolve_shortcut, shortcuts_enabled, ShortcutAction,
-    ShortcutGuard, SETTING_UI_SHORTCUTS,
+    can_dispatch_shortcut, move_index, resolve_selected_index, resolve_shortcut, shortcuts_enabled,
+    ShortcutAction, ShortcutGuard, SETTING_UI_SHORTCUTS,
 };
-use crate::logic::video_actions::{fallback_thumbnail_url, video_ref_from_search};
+use crate::logic::video_actions::{
+    fallback_thumbnail_url, is_allowed_thumbnail_url, video_ref_from_search,
+};
 use crate::platform;
 use crate::platform::paths::AppPaths;
 use crate::theme::{Density, Theme, ThemeMode, SETTING_UI_DENSITY, SETTING_UI_THEME};
@@ -280,7 +282,7 @@ pub struct ShellView {
     shortcuts_enabled: bool,
     shortcuts_event_seen: bool,
     shortcuts_req: u64,
-    shortcut_cursor: isize,
+    shortcut_selected: Option<(u32, String)>,
     _keystroke_sub: Subscription,
 
     // 通知トースト
@@ -308,6 +310,9 @@ impl ShellView {
                     this.trigger_play_from_input(false, None, cx);
                 }
                 TextInputEvent::Cancel => {}
+                TextInputEvent::Focus => {
+                    this.close_video_context_menu(cx);
+                }
             },
         )
         .detach();
@@ -324,6 +329,9 @@ impl ShellView {
                 TextInputEvent::Cancel => {
                     this.save_playlist_open = false;
                     cx.notify();
+                }
+                TextInputEvent::Focus => {
+                    this.close_video_context_menu(cx);
                 }
             },
         )
@@ -343,13 +351,17 @@ impl ShellView {
                     this.bookmark_edit_gen = this.bookmark_edit_gen.wrapping_add(1);
                     cx.notify();
                 }
+                TextInputEvent::Focus => {
+                    this.close_video_context_menu(cx);
+                }
             },
         )
         .detach();
 
-        cx.subscribe(
+        cx.subscribe_in(
             &context_menu_input,
-            |this, _, event: &TextInputEvent, cx| match event {
+            window,
+            |this, _, event: &TextInputEvent, window, cx| match event {
                 TextInputEvent::Change(_) => {
                     cx.notify();
                 }
@@ -357,8 +369,18 @@ impl ShellView {
                     this.context_menu_create_and_add(cx);
                 }
                 TextInputEvent::Cancel => {
+                    if this
+                        .context_menu
+                        .input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
+                    {
+                        window.blur();
+                    }
                     this.close_video_context_menu(cx);
                 }
+                TextInputEvent::Focus => {}
             },
         )
         .detach();
@@ -461,7 +483,7 @@ impl ShellView {
             shortcuts_enabled: false,
             shortcuts_event_seen: false,
             shortcuts_req: 0,
-            shortcut_cursor: -1,
+            shortcut_selected: None,
             _keystroke_sub,
             toasts: ToastQueue::new(5),
         };
@@ -514,21 +536,14 @@ impl ShellView {
                         view.refresh_live_waits(cx);
                         view.refresh_bookmarks(cx);
                         view.refresh_shortcuts(cx);
+                        view.prune_shortcut_selection();
                         if let Some(target) = &view.context_menu.target {
                             let ContextMenuSource::RelatedPanel { instance_id } = target.source;
                             if !view.cards.contains_key(&instance_id) {
                                 view.context_menu.close();
                             }
                         }
-                        let open_rel_ids: Vec<u32> = view
-                            .cards
-                            .iter()
-                            .filter(|(_, e)| e.related.open)
-                            .map(|(&id, _)| id)
-                            .collect();
-                        for id in open_rel_ids {
-                            view.refresh_related_video_actions(id, cx);
-                        }
+                        view.refresh_all_open_related_video_actions(cx);
                         cx.notify();
                     });
                 }
@@ -598,6 +613,7 @@ impl ShellView {
                         self.cards.remove(&ev.instance_id);
                         self.sponsor_segments.remove(&ev.instance_id);
                         self.close_context_menu_if_source_card(ev.instance_id);
+                        self.prune_shortcut_selection();
                     }
                     self.refresh_resume_hint_now(cx);
                     cx.notify();
@@ -611,6 +627,7 @@ impl ShellView {
                     self.cards.remove(&ev.instance_id);
                     self.sponsor_segments.remove(&ev.instance_id);
                     self.close_context_menu_if_source_card(ev.instance_id);
+                    self.prune_shortcut_selection();
                     self.refresh_resume_hint_now(cx);
                     cx.notify();
                 }
@@ -628,6 +645,9 @@ impl ShellView {
             }
             "livewait://changed" => {
                 self.refresh_live_waits(cx);
+            }
+            "library://playlists_changed" => {
+                self.refresh_all_open_related_video_actions(cx);
             }
             "livewait://status" => {
                 if let Ok(ev) = serde_json::from_value::<LiveWaitStatus>(payload) {
@@ -690,7 +710,7 @@ impl ShellView {
                         self.shortcuts_req = self.shortcuts_req.wrapping_add(1);
                         self.shortcuts_enabled = shortcuts_enabled(Some(&ev.value));
                         if !self.shortcuts_enabled {
-                            self.shortcut_cursor = -1;
+                            self.shortcut_selected = None;
                         }
                         cx.notify();
                     }
@@ -1237,10 +1257,17 @@ impl ShellView {
                     sb.set_segments(segs, cx);
                 }
             });
-            cx.subscribe(&seek_bar, move |this, _, event: &SeekBarEvent, cx| {
-                let SeekBarEvent::Seek(seconds) = *event;
-                this.send_player_action(instance_id, PlayerAction::Seek { seconds }, cx);
-            })
+            cx.subscribe(
+                &seek_bar,
+                move |this, _, event: &SeekBarEvent, cx| match *event {
+                    SeekBarEvent::Seek(seconds) => {
+                        this.send_player_action(instance_id, PlayerAction::Seek { seconds }, cx);
+                    }
+                    SeekBarEvent::Focus => {
+                        this.close_video_context_menu(cx);
+                    }
+                },
+            )
             .detach();
 
             self.cards.insert(
@@ -1317,6 +1344,7 @@ impl ShellView {
                 view.cards.remove(&instance_id);
                 view.sponsor_segments.remove(&instance_id);
                 view.close_context_menu_if_source_card(instance_id);
+                view.prune_shortcut_selection();
                 view.refresh_resume_hint_now(cx);
                 cx.notify();
             });
@@ -2141,6 +2169,7 @@ impl ShellView {
                     let _ = this.update(cx, |view, cx| match res {
                         Ok(Ok((name, needs_resolve))) => {
                             should_resolve = needs_resolve;
+                            view.refresh_all_open_related_video_actions(cx);
                             view.push_toast(
                                 t_fmt(view.lang, "library.playlist.added", &[("name", &name)]),
                                 ToastKind::Success,
@@ -2870,18 +2899,11 @@ impl ShellView {
         self.active_tab = tab;
         if changed {
             self.close_video_context_menu(cx);
-            self.shortcut_cursor = -1;
+            self.shortcut_selected = None;
             if tab == NavTab::Play {
-                // `/` 復帰時は開いている関連動画パネルの行アクション状態を DB と再同期する
-                let open_ids: Vec<u32> = self
-                    .cards
-                    .iter()
-                    .filter(|(_, e)| e.related.open)
-                    .map(|(&id, _)| id)
-                    .collect();
-                for id in open_ids {
-                    self.refresh_related_video_actions(id, cx);
-                }
+                // `/` 復帰時は開いている関連動画パネルの行アクション状態と未取得サムネイルを同期する
+                self.refresh_all_open_related_video_actions(cx);
+                self.ensure_visible_related_thumbnails(cx);
             }
         }
     }
@@ -2903,7 +2925,7 @@ impl ShellView {
                 if !view.shortcuts_event_seen && view.shortcuts_req == req {
                     view.shortcuts_enabled = shortcuts_enabled(raw.as_deref());
                     if !view.shortcuts_enabled {
-                        view.shortcut_cursor = -1;
+                        view.shortcut_selected = None;
                     }
                     cx.notify();
                 }
@@ -2933,7 +2955,7 @@ impl ShellView {
                 }
                 view.shortcuts_enabled = shortcuts_enabled(val.as_deref());
                 if !view.shortcuts_enabled {
-                    view.shortcut_cursor = -1;
+                    view.shortcut_selected = None;
                 }
                 cx.notify();
             });
@@ -2994,13 +3016,37 @@ impl ShellView {
     }
 
     fn selected_related_row_for_instance(&self, instance_id: u32) -> Option<usize> {
-        if !self.shortcuts_enabled || self.shortcut_cursor < 0 {
+        if !self.shortcuts_enabled {
             return None;
         }
-        let rows = self.visible_video_rows();
-        rows.get(self.shortcut_cursor as usize)
-            .filter(|r| r.instance_id == instance_id)
-            .map(|r| r.row_idx)
+        let (sel_inst, sel_vid) = self.shortcut_selected.as_ref()?;
+        if *sel_inst != instance_id {
+            return None;
+        }
+        let entry = self.cards.get(&instance_id)?;
+        if !entry.related.open || entry.related.loading {
+            return None;
+        }
+        entry
+            .related
+            .items
+            .iter()
+            .position(|item| item.video_id == *sel_vid)
+    }
+
+    fn prune_shortcut_selection(&mut self) {
+        let Some((sel_inst, sel_vid)) = self.shortcut_selected.as_ref() else {
+            return;
+        };
+        let still_visible = self.active_tab == NavTab::Play
+            && self.cards.get(sel_inst).is_some_and(|e| {
+                e.related.open
+                    && !e.related.loading
+                    && e.related.items.iter().any(|it| it.video_id == *sel_vid)
+            });
+        if !still_visible {
+            self.shortcut_selected = None;
+        }
     }
 
     fn on_global_keystroke(
@@ -3009,7 +3055,20 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.context_menu.is_open() && matches!(ev.keystroke.key.as_str(), "escape" | "Escape") {
+        if self.context_menu.is_open()
+            && !self.setup_open
+            && matches!(ev.keystroke.key.as_str(), "escape" | "Escape")
+            && !self.context_menu.input.read(cx).has_marked_text()
+        {
+            if self
+                .context_menu
+                .input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            {
+                window.blur();
+            }
             self.close_video_context_menu(cx);
             return;
         }
@@ -3039,16 +3098,24 @@ impl ShellView {
         match action {
             ShortcutAction::ListNext | ShortcutAction::ListPrev => {
                 let rows = self.visible_video_rows();
+                let keys: Vec<(u32, String)> = rows
+                    .iter()
+                    .map(|r| (r.instance_id, r.video.video_id.clone()))
+                    .collect();
+                let cur = resolve_selected_index(self.shortcut_selected.as_ref(), &keys);
                 let delta = if action == ShortcutAction::ListNext {
                     1
                 } else {
                     -1
                 };
-                self.shortcut_cursor = move_index(self.shortcut_cursor, delta, rows.len());
-                if let Some(sel) = (self.shortcut_cursor >= 0)
-                    .then(|| rows.get(self.shortcut_cursor as usize))
-                    .flatten()
-                {
+                let next = move_index(cur, delta, rows.len());
+                self.shortcut_selected = (next >= 0)
+                    .then(|| {
+                        rows.get(next as usize)
+                            .map(|r| (r.instance_id, r.video.video_id.clone()))
+                    })
+                    .flatten();
+                if let Some(sel) = (next >= 0).then(|| rows.get(next as usize)).flatten() {
                     if let Some(entry) = self.cards.get(&sel.instance_id) {
                         entry.related.scroll_handle.scroll_to_item(sel.row_idx);
                     }
@@ -3056,20 +3123,32 @@ impl ShellView {
                 cx.notify();
             }
             ShortcutAction::ListPlay => {
-                if self.shortcut_cursor < 0 {
+                let rows = self.visible_video_rows();
+                let keys: Vec<(u32, String)> = rows
+                    .iter()
+                    .map(|r| (r.instance_id, r.video.video_id.clone()))
+                    .collect();
+                let cur = resolve_selected_index(self.shortcut_selected.as_ref(), &keys);
+                if cur < 0 {
+                    self.shortcut_selected = None;
                     return;
                 }
-                let rows = self.visible_video_rows();
-                if let Some(sel) = rows.get(self.shortcut_cursor as usize) {
+                if let Some(sel) = rows.get(cur as usize) {
                     self.play_related_video(sel.video.video_id.clone(), cx);
                 }
             }
             ShortcutAction::ListQueueAdd => {
-                if self.shortcut_cursor < 0 {
+                let rows = self.visible_video_rows();
+                let keys: Vec<(u32, String)> = rows
+                    .iter()
+                    .map(|r| (r.instance_id, r.video.video_id.clone()))
+                    .collect();
+                let cur = resolve_selected_index(self.shortcut_selected.as_ref(), &keys);
+                if cur < 0 {
+                    self.shortcut_selected = None;
                     return;
                 }
-                let rows = self.visible_video_rows();
-                if let Some(sel) = rows.get(self.shortcut_cursor as usize) {
+                if let Some(sel) = rows.get(cur as usize) {
                     self.queue_add_video_ref(sel.video.clone(), cx);
                 }
             }
@@ -3128,7 +3207,11 @@ impl ShellView {
         let url_req = url.clone();
         cx.spawn(async move |this, cx| {
             let res = rt
-                .spawn(async move { cache.fetch_or_get(url_req, decoder).await })
+                .spawn(async move {
+                    cache
+                        .fetch_or_get_validated(url_req, decoder, is_allowed_thumbnail_url)
+                        .await
+                })
                 .await;
             let ok = matches!(res, Ok(Ok(_)));
             let _ = this.update(cx, |view, cx| {
@@ -3159,9 +3242,19 @@ impl ShellView {
 
         let Some(gen) = opened_gen else {
             self.close_context_menu_if_source_card(instance_id);
+            self.prune_shortcut_selection();
             cx.notify();
             return;
         };
+
+        // パネル再展開時は該当カードに残っていた旧選択をリセットする
+        if self
+            .shortcut_selected
+            .as_ref()
+            .is_some_and(|(inst, _)| *inst == instance_id)
+        {
+            self.shortcut_selected = None;
+        }
 
         // パネル開時に行アクション状態（お気に入り・プレイリスト・あとで見る）を同期する
         self.refresh_related_video_actions(instance_id, cx);
@@ -3224,6 +3317,18 @@ impl ShellView {
         })
         .detach();
         cx.notify();
+    }
+
+    fn refresh_all_open_related_video_actions(&mut self, cx: &mut Context<Self>) {
+        let open_ids: Vec<u32> = self
+            .cards
+            .iter()
+            .filter(|(_, e)| e.related.open)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in open_ids {
+            self.refresh_related_video_actions(id, cx);
+        }
     }
 
     fn refresh_related_video_actions(&mut self, instance_id: u32, cx: &mut Context<Self>) {
@@ -3315,9 +3420,11 @@ impl ShellView {
                 .await;
             let _ = this.update(cx, |view, cx| match res {
                 Ok(Ok(())) => {
-                    if let Some(entry) = view.cards.get_mut(&instance_id) {
+                    let _ = instance_id;
+                    for entry in view.cards.values_mut() {
                         entry.related.remove_channel(&channel_id);
                     }
+                    view.prune_shortcut_selection();
                     view.push_toast(
                         t_fmt(view.lang, "blocked.added", &[("title", &title)]),
                         ToastKind::Info,
@@ -3380,14 +3487,17 @@ impl ShellView {
                 match res {
                     Ok(Ok(removed_snapshot)) => {
                         let next_faved = !currently_faved;
-                        let ContextMenuSource::RelatedPanel { instance_id } = source;
-                        let needs_resync = view
-                            .cards
-                            .get_mut(&instance_id)
-                            .map(|e| e.related.video_actions.on_fav_change(&vid, next_faved))
-                            .unwrap_or(false);
-                        if needs_resync {
-                            view.refresh_related_video_actions(instance_id, cx);
+                        let _ = source;
+                        let mut resync_ids = Vec::new();
+                        for (&id, card) in &mut view.cards {
+                            if card.related.open
+                                && card.related.video_actions.on_fav_change(&vid, next_faved)
+                            {
+                                resync_ids.push(id);
+                            }
+                        }
+                        for id in resync_ids {
+                            view.refresh_related_video_actions(id, cx);
                         }
                         if currently_faved {
                             if let Some(snapshot) = removed_snapshot {
@@ -3525,14 +3635,20 @@ impl ShellView {
                 match res {
                     Ok(Ok(())) => {
                         let next_wl = !currently_watch_later;
-                        let ContextMenuSource::RelatedPanel { instance_id } = source;
-                        let needs_resync = view
-                            .cards
-                            .get_mut(&instance_id)
-                            .map(|e| e.related.video_actions.on_watch_later_change(&vid, next_wl))
-                            .unwrap_or(false);
-                        if needs_resync {
-                            view.refresh_related_video_actions(instance_id, cx);
+                        let _ = source;
+                        let mut resync_ids = Vec::new();
+                        for (&id, card) in &mut view.cards {
+                            if card.related.open
+                                && card
+                                    .related
+                                    .video_actions
+                                    .on_watch_later_change(&vid, next_wl)
+                            {
+                                resync_ids.push(id);
+                            }
+                        }
+                        for id in resync_ids {
+                            view.refresh_related_video_actions(id, cx);
                         }
                         let msg_key = if currently_watch_later {
                             "library.watchLater.removed"
@@ -3761,8 +3877,18 @@ impl ShellView {
         anchor_x: f32,
         anchor_y: f32,
         source: ContextMenuSource,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .context_menu
+            .input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            window.blur();
+        }
         self.context_menu.open_at(
             video,
             anchor_x,
@@ -3780,14 +3906,23 @@ impl ShellView {
         &mut self,
         trigger_key: String,
         video: VideoRef,
-        anchor_x: f32,
-        anchor_y: f32,
+        anchor: (f32, f32),
         source: ContextMenuSource,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .context_menu
+            .input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            window.blur();
+        }
         let opened =
             self.context_menu
-                .toggle_from_button(trigger_key, video, anchor_x, anchor_y, source);
+                .toggle_from_button(trigger_key, video, anchor.0, anchor.1, source);
         if opened {
             self.context_menu
                 .input
@@ -3824,17 +3959,17 @@ impl ShellView {
 
     fn on_context_menu_playlist_added(
         &mut self,
-        source: ContextMenuSource,
+        _source: ContextMenuSource,
         cx: &mut Context<Self>,
     ) {
-        let ContextMenuSource::RelatedPanel { instance_id } = source;
-        let needs_resync = self
+        let resync_ids: Vec<u32> = self
             .cards
-            .get(&instance_id)
-            .map(|e| e.related.video_actions.on_playlist_added())
-            .unwrap_or(false);
-        if needs_resync {
-            self.refresh_related_video_actions(instance_id, cx);
+            .iter()
+            .filter(|(_, e)| e.related.open && e.related.video_actions.on_playlist_added())
+            .map(|(&id, _)| id)
+            .collect();
+        for id in resync_ids {
+            self.refresh_related_video_actions(id, cx);
         }
     }
 
@@ -3964,9 +4099,10 @@ impl ShellView {
                                 .input
                                 .update(cx, |i, cx| i.set_text("", cx));
                         }
-                        let ContextMenuSource::RelatedPanel { instance_id } = source;
-                        if let Some(card) = view.cards.get_mut(&instance_id) {
-                            let _ = card.related.video_actions.on_playlist_created(pl);
+                        for card in view.cards.values_mut() {
+                            if card.related.open {
+                                let _ = card.related.video_actions.on_playlist_created(pl.clone());
+                            }
                         }
                         view.push_toast(
                             t_fmt(view.lang, "library.playlist.added", &[("name", &pl_name)]),
@@ -4931,21 +5067,21 @@ impl ShellView {
                             this.toggle_favorite_for_source(source, video, faved, cx);
                         });
                     }),
-                    on_toggle_playlist_menu: Rc::new(move |trigger_key, video, x, y, _, cx| {
+                    on_toggle_playlist_menu: Rc::new(move |trigger_key, video, x, y, win, cx| {
                         e_pl_menu.update(cx, |this, cx| {
                             this.toggle_video_context_menu_from_button(
                                 trigger_key,
                                 video,
-                                x,
-                                y,
+                                (x, y),
                                 source,
+                                win,
                                 cx,
                             );
                         });
                     }),
-                    on_open_context_menu: Rc::new(move |video, x, y, _, cx| {
+                    on_open_context_menu: Rc::new(move |video, x, y, win, cx| {
                         e_ctx.update(cx, |this, cx| {
-                            this.open_video_context_menu(video, x, y, source, cx);
+                            this.open_video_context_menu(video, x, y, source, win, cx);
                         });
                     }),
                     on_toggle_watch_later: Rc::new(move |video, wl, _, cx| {
@@ -5992,7 +6128,6 @@ impl Render for ShellView {
 
         // LRU エビクト済みサムネイルの GPU テクスチャを UI スレッド上で解放する（アイドル起床なし）
         self.image_cache.flush_evicted_gpu(window, cx);
-        self.ensure_visible_related_thumbnails(cx);
 
         let theme = self.theme;
         let lang = self.lang;

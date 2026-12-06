@@ -90,6 +90,9 @@ impl ThumbnailTracker {
         video_id: &str,
         thumbnail_url: Option<&str>,
     ) -> ThumbResolve {
+        if !ytb_core::model::is_video_id(video_id) {
+            return ThumbResolve::Failed;
+        }
         let primary = initial_thumbnail_url(video_id, thumbnail_url);
         let fallback = fallback_thumbnail_url(video_id);
 
@@ -398,5 +401,34 @@ mod tests {
             tracker.resolve(&cache, "jNQXAC9IVRw", Some(primary)),
             ThumbResolve::Failed
         ));
+    }
+
+    /// VR-03: 不正な `video_id` は `Failed` とし、非許可ホストの URL は `mqdefault.jpg` へ安全フォールバックする。
+    #[test]
+    fn vr_03_rejects_invalid_video_id_and_disallowed_thumbnail_host() {
+        let http = ytb_core::util::http::HttpClients::new()
+            .unwrap()
+            .no_redirect;
+        let cache = ImageCache::new(http, ImageCacheConfig::default());
+        let tracker = ThumbnailTracker::new();
+
+        assert!(matches!(
+            tracker.resolve(
+                &cache,
+                "../../evil",
+                Some("https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg")
+            ),
+            ThumbResolve::Failed
+        ));
+
+        match tracker.resolve(&cache, "jNQXAC9IVRw", Some("http://127.0.0.1:9999/ssrf")) {
+            ThumbResolve::NeedsFetch {
+                url, is_fallback, ..
+            } => {
+                assert_eq!(url, "https://i.ytimg.com/vi/jNQXAC9IVRw/mqdefault.jpg");
+                assert!(is_fallback);
+            }
+            other => panic!("expected mqdefault fallback, got {other:?}"),
+        }
     }
 }

@@ -284,6 +284,20 @@ impl ImageCache {
         url: String,
         decoder: ImageDecoder,
     ) -> Result<Arc<RenderImage>, String> {
+        self.fetch_or_get_validated(url, decoder, |_| true).await
+    }
+
+    /// URL 検証コールバック付きで画像を取得・デコードしてキャッシュへ格納する。
+    /// 送信前および応答 URL の双方を検証し、非許可ホストへの遷移を拒否する。
+    pub async fn fetch_or_get_validated(
+        &self,
+        url: String,
+        decoder: ImageDecoder,
+        allow_url: fn(&str) -> bool,
+    ) -> Result<Arc<RenderImage>, String> {
+        if !allow_url(&url) {
+            return Err("image URL rejected by allowlist".to_string());
+        }
         if let Some(hit) = self.get(&url) {
             return Ok(hit);
         }
@@ -322,7 +336,7 @@ impl ImageCache {
                 .await
                 .map_err(|e| format!("in-flight image receive error: {e}"))?,
             FlightRole::Leader { tx, guard } => {
-                let result = self.fetch_decode_and_store(&url, decoder).await;
+                let result = self.fetch_decode_and_store(&url, decoder, allow_url).await;
                 drop(guard);
                 let _ = tx.send(result.clone());
                 result
@@ -334,6 +348,7 @@ impl ImageCache {
         &self,
         url: &str,
         decoder: ImageDecoder,
+        allow_url: fn(&str) -> bool,
     ) -> Result<Arc<RenderImage>, String> {
         let _permit = self
             .semaphore
@@ -354,6 +369,9 @@ impl ImageCache {
                 .map_err(|e| format!("image HTTP request failed: {e}"))?;
             if !resp.status().is_success() {
                 return Err(format!("image HTTP status {}", resp.status()));
+            }
+            if !allow_url(resp.url().as_str()) {
+                return Err("image response URL rejected by allowlist".to_string());
             }
             if let Some(cl) = resp.content_length() {
                 if cl as usize > max_bytes {

@@ -59,6 +59,7 @@ impl RelatedPanelState {
         if self.open {
             self.loading = true;
             self.items.clear();
+            self.scroll_handle = ScrollHandle::new();
             Some(self.generation)
         } else {
             self.loading = false;

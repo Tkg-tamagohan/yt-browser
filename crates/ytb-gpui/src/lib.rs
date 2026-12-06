@@ -216,7 +216,7 @@ pub fn run() {
     };
 
     let image_cache = ImageCache::new(
-        http_clients.standard.clone(),
+        http_clients.no_redirect.clone(),
         ImageCacheConfig {
             max_bytes: 64 * 1024 * 1024,
             max_items: 256,
