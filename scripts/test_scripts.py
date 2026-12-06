@@ -446,6 +446,8 @@ class TestCiChanges(unittest.TestCase):
                 {"event": "workflow_dispatch"},
                 {"event": "schedule"},
                 {"event": "pull_request", "base": "", "head": docs_head},
+                {"event": "pull_request", "base": "--fork-point", "head": docs_head},
+                {"event": "pull_request", "base": main_head, "head": "--all"},
             ):
                 with self.subTest(event_kwargs=ev_kwargs):
                     detected = ci_changes.detect_changed_files(repo_root=repo, **ev_kwargs)
@@ -453,7 +455,7 @@ class TestCiChanges(unittest.TestCase):
                     self.assertEqual(ci_changes.classify_paths(detected), ci_changes.all_true_flags())
 
     def test_sc02_local_inner_loop_plan_dirty_and_full(self) -> None:
-        """SC-02: ローカル検証モード（--local-base / --plan / --full / 未追跡・dirty 検出）。"""
+        """SC-02: ローカル検証モード（--local-base / --plan / --full / ステージ済み・未追跡・不正 ref）。"""
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
             _git_run(repo, "init", "-b", "main")
@@ -462,6 +464,7 @@ class TestCiChanges(unittest.TestCase):
 
             _write_text(repo / "README.md", "# title\n")
             _write_text(repo / "scripts/ci_changes.py", "# stub\n")
+            _write_text(repo / "src/staged_only.ts", "export const v = 1;\n")
             _git_run(repo, "add", ".")
             _git_run(repo, "commit", "-m", "initial")
 
@@ -479,6 +482,27 @@ class TestCiChanges(unittest.TestCase):
             self.assertEqual(sha_clean, head_sha)
             self.assertFalse(dirty_clean)
 
+            # 先頭 `-` の ref はオプション解釈せず None（フェイルセーフ）を返すこと
+            bad_ref_changed, _, _ = ci_changes.detect_local_changed_files(
+                "--fork-point", repo_root=repo
+            )
+            self.assertIsNone(bad_ref_changed)
+
+            # ステージ済みだが作業ツリー側だけ merge-base 相当へ戻された変更も取りこぼさないこと
+            _write_text(repo / "src/staged_only.ts", "export const v = 2;\n")
+            _git_run(repo, "add", "src/staged_only.ts")
+            _write_text(repo / "src/staged_only.ts", "export const v = 1;\n")
+            changed_staged, _, dirty_staged = ci_changes.detect_local_changed_files(
+                "main", repo_root=repo
+            )
+            self.assertEqual(
+                changed_staged,
+                ["crates/ytb-gpui/src/main.rs", "src/staged_only.ts"],
+            )
+            self.assertTrue(dirty_staged)
+            self.assertTrue(ci_changes.classify_paths(changed_staged)["run_frontend"])
+            _git_run(repo, "reset", "HEAD", "src/staged_only.ts")
+
             # 未追跡フロントエンドファイルを追加すると dirty=True かつ和集合へ取り込まれる
             _write_text(repo / "src/untracked.ts", "export const x = 1;\n")
             changed_dirty, _, dirty_flag = ci_changes.detect_local_changed_files(
@@ -490,7 +514,7 @@ class TestCiChanges(unittest.TestCase):
             )
             self.assertTrue(dirty_flag)
 
-            # Windows 向け --plan 出力（frontend + rustfmt + ytb-gpui 単独）
+            # Windows 向け --plan 出力（consistency:e2e_dev + frontend + rustfmt + ytb-gpui 単独）
             buf_win = io.StringIO()
             with redirect_stdout(buf_win):
                 rc = ci_changes.run_local_mode(
@@ -508,6 +532,8 @@ class TestCiChanges(unittest.TestCase):
             self.assertIn("`run_frontend=true`", out_win)
             self.assertIn("`run_windows_gpui=true`", out_win)
             self.assertIn("`run_windows_tauri=false`", out_win)
+            self.assertIn("consistency:e2e_dev", out_win)
+            self.assertIn("python scripts/e2e_dev.py --dry-run", out_win)
             self.assertIn("pnpm check", out_win)
             self.assertIn("cargo fmt --all --check", out_win)
             self.assertIn("cargo clippy -p ytb-gpui --all-targets --locked -- -D warnings", out_win)
@@ -542,6 +568,112 @@ class TestCiChanges(unittest.TestCase):
                 )
             self.assertEqual(rc_linux, 0)
             self.assertIn("SKIP (non-Windows)", buf_linux.getvalue())
+
+    def test_sc02_local_run_mode_and_win32_tool_resolution(self) -> None:
+        """SC-02: --run の正常・途中失敗・OSError 捕捉および Windows シム優先解決。"""
+        from contextlib import redirect_stderr
+        from unittest import mock
+
+        # Windows では .ps1 より .exe / .cmd / .bat を優先解決する
+        def fake_which(name: str) -> str | None:
+            mapping = {
+                "pnpm.cmd": r"C:\npm\pnpm.cmd",
+                "pnpm": r"C:\npm\pnpm.ps1",
+            }
+            return mapping.get(name)
+
+        with mock.patch.object(ci_changes.shutil, "which", side_effect=fake_which):
+            self.assertEqual(ci_changes._resolve_tool("pnpm", "win32"), r"C:\npm\pnpm.cmd")
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _git_run(repo, "init", "-b", "main")
+            _git_run(repo, "config", "user.name", "CI Test")
+            _git_run(repo, "config", "user.email", "ci-test@example.invalid")
+            _write_text(repo / "README.md", "# title\n")
+            _git_run(repo, "add", ".")
+            _git_run(repo, "commit", "-m", "initial")
+
+            # 1. 正常通過
+            ok_steps = [
+                ci_changes.VerificationStep(
+                    name="step:ok",
+                    display_command="python -c pass",
+                    argv=(sys.executable, "-c", "pass"),
+                ),
+                ci_changes.VerificationStep(
+                    name="step:skip",
+                    display_command="win only",
+                    skip_reason="non-Windows",
+                ),
+            ]
+            buf_ok = io.StringIO()
+            with (
+                mock.patch.object(ci_changes, "build_local_verification_plan", return_value=ok_steps),
+                redirect_stdout(buf_ok),
+            ):
+                rc_ok = ci_changes.run_local_mode(
+                    base_ref="main", run_steps=True, full=False, repo_root=repo, platform="win32"
+                )
+            self.assertEqual(rc_ok, 0)
+            self.assertIn("| `step:ok` | `python -c pass` | `PASS` |", buf_ok.getvalue())
+            self.assertIn("`SKIP (non-Windows)`", buf_ok.getvalue())
+
+            # 2. 途中失敗時は後続を SKIP (aborted) としサマリを出力して非ゼロ終了
+            fail_steps = [
+                ci_changes.VerificationStep(
+                    name="step:fail",
+                    display_command="python -c sys.exit(3)",
+                    argv=(sys.executable, "-c", "import sys; sys.exit(3)"),
+                ),
+                ci_changes.VerificationStep(
+                    name="step:after",
+                    display_command="python -c pass",
+                    argv=(sys.executable, "-c", "pass"),
+                ),
+            ]
+            buf_fail = io.StringIO()
+            with (
+                mock.patch.object(ci_changes, "build_local_verification_plan", return_value=fail_steps),
+                redirect_stdout(buf_fail),
+            ):
+                rc_fail = ci_changes.run_local_mode(
+                    base_ref="main", run_steps=True, full=False, repo_root=repo, platform="win32"
+                )
+            self.assertEqual(rc_fail, 3)
+            out_fail = buf_fail.getvalue()
+            self.assertIn("### Local Verification Summary", out_fail)
+            self.assertIn("`FAIL (exit 3)`", out_fail)
+            self.assertIn("`SKIP (aborted)`", out_fail)
+
+            # 3. 起動不能コマンド（FileNotFoundError / OSError）でもクラッシュせずサマリ出力・exit 127
+            missing_steps = [
+                ci_changes.VerificationStep(
+                    name="step:missing",
+                    display_command="missing-cmd",
+                    argv=("__definitely_nonexistent_binary_ytb__",),
+                ),
+                ci_changes.VerificationStep(
+                    name="step:after-missing",
+                    display_command="python -c pass",
+                    argv=(sys.executable, "-c", "pass"),
+                ),
+            ]
+            buf_missing = io.StringIO()
+            err_missing = io.StringIO()
+            with (
+                mock.patch.object(ci_changes, "build_local_verification_plan", return_value=missing_steps),
+                redirect_stdout(buf_missing),
+                redirect_stderr(err_missing),
+            ):
+                rc_missing = ci_changes.run_local_mode(
+                    base_ref="main", run_steps=True, full=False, repo_root=repo, platform="win32"
+                )
+            self.assertEqual(rc_missing, 127)
+            out_missing = buf_missing.getvalue()
+            self.assertIn("### Local Verification Summary", out_missing)
+            self.assertIn("`FAIL (FileNotFoundError)`", out_missing)
+            self.assertIn("`SKIP (aborted)`", out_missing)
 
 
 class TestBumpAndReleaseScripts(unittest.TestCase):
@@ -736,8 +868,11 @@ jobs:
   consistency:
     runs-on: ubuntu-26.04
   frontend:
+    needs: changes
     if: needs.changes.outputs.run_frontend == 'true'
   windows:
+    needs:
+      - changes
     if: needs.changes.outputs.run_windows == 'true'
     steps:
       - name: GPUI only
@@ -758,16 +893,17 @@ jobs:
             )
             self.assertEqual(cdc.check_ci_gate(ci).worst(), cdc.OK)
 
-            # 存在しない changes output 参照および needs 漏れを ERROR 検出
+            # 存在しない changes output 参照・needs: changes 欠落・steps.outputs typo・非単一 if を ERROR 検出
             _write_text(
                 ci,
                 """name: CI
 jobs:
   changes:
     outputs:
-      run_frontend: ${{ steps.c.outputs.run_frontend }}
+      run_frontend: ${{ steps.c.outputs.run_typo }}
   consistency:
     runs-on: ubuntu-26.04
+    if: github.event_name == 'push'
   frontend:
     if: needs.changes.outputs.run_missing == 'true'
   ci-status:
@@ -782,6 +918,9 @@ jobs:
             self.assertIn("if: always()", joined)
             self.assertIn("changes", joined)
             self.assertIn("run_missing", joined)
+            self.assertIn("run_typo", joined)
+            self.assertIn("単一フラグ形式", joined)
+            self.assertIn("`needs:` に `changes`", joined)
 
             # conditional 辞書とジョブ直下 if: の不一致（未登録・フラグ不一致・余剰キー）を ERROR 検出
             _write_text(
@@ -795,8 +934,10 @@ jobs:
   consistency:
     runs-on: ubuntu-26.04
   frontend:
+    needs: changes
     if: needs.changes.outputs.run_frontend == 'true'
   rustfmt:
+    needs: changes
     if: needs.changes.outputs.run_rustfmt == 'true'
   ci-status:
     name: CI

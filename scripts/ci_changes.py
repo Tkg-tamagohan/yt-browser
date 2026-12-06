@@ -250,12 +250,32 @@ def _git(repo_root: Path, args: list[str]) -> subprocess.CompletedProcess[bytes]
     )
 
 
+def _resolve_commit_ref(repo_root: Path, ref: str | None) -> str | None:
+    """ref が安全（先頭 `-` 不可）かつ有効なコミットを指す場合のみフル 40 桁 SHA を返す。"""
+    if not ref or ref.startswith("-"):
+        return None
+    res = _git(repo_root, ["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"])
+    if res.returncode != 0:
+        return None
+    sha = res.stdout.decode("utf-8", errors="replace").strip()
+    if len(sha) != 40 or any(c not in "0123456789abcdefABCDEF" for c in sha):
+        return None
+    return sha
+
+
 def _git_diff_names(
-    repo_root: Path, rev_a: str, rev_b: str | None = None
+    repo_root: Path,
+    rev_a: str,
+    rev_b: str | None = None,
+    *,
+    cached: bool = False,
 ) -> list[str] | None:
     # リネーム検出を有効にすると「コードファイル → docs/ への移動」で
     # 削除側が消え、文書専用変更と誤認するため --no-renames を必ず指定する
-    args = ["diff", "--no-renames", "-z", "--name-only", rev_a]
+    args = ["diff", "--no-renames", "-z", "--name-only"]
+    if cached:
+        args.append("--cached")
+    args.append(rev_a)
     if rev_b is not None:
         args.append(rev_b)
     res = _git(repo_root, args)
@@ -284,15 +304,17 @@ def detect_changed_files(
     if event != "pull_request":
         return None
 
-    if not base or not head:
+    base_sha = _resolve_commit_ref(repo_root, base)
+    head_sha = _resolve_commit_ref(repo_root, head)
+    if not base_sha or not head_sha:
         return None
-    mb = _git(repo_root, ["merge-base", base, head])
+    mb = _git(repo_root, ["merge-base", base_sha, head_sha])
     if mb.returncode != 0:
         return None
     merge_base_sha = mb.stdout.decode("utf-8").strip()
     if not merge_base_sha:
         return None
-    return _git_diff_names(repo_root, merge_base_sha, head)
+    return _git_diff_names(repo_root, merge_base_sha, head_sha)
 
 
 def detect_local_changed_files(
@@ -300,22 +322,21 @@ def detect_local_changed_files(
     *,
     repo_root: Path = ROOT,
 ) -> tuple[list[str] | None, str, bool]:
-    """ローカル基準 ref と作業ツリー全体（未ステージ・未追跡含む）の差分を収集する。
+    """ローカル基準 ref と作業ツリー全体（コミット済み・ステージ済み・未ステージ・未追跡）の差分を収集する。
 
     Returns:
         (changed_files_or_none, head_sha_40_or_unknown, is_dirty)
     """
-    head_res = _git(repo_root, ["rev-parse", "--verify", "HEAD"])
-    head_sha = (
-        head_res.stdout.decode("utf-8").strip()
-        if head_res.returncode == 0
-        else "unknown"
-    )
+    head_sha = _resolve_commit_ref(repo_root, "HEAD") or "unknown"
 
     status_res = _git(repo_root, ["status", "--porcelain", "-z"])
     is_dirty = status_res.returncode == 0 and bool(status_res.stdout)
 
-    mb = _git(repo_root, ["merge-base", base_ref, "HEAD"])
+    base_sha = _resolve_commit_ref(repo_root, base_ref)
+    if not base_sha or head_sha == "unknown":
+        return None, head_sha, is_dirty
+
+    mb = _git(repo_root, ["merge-base", base_sha, head_sha])
     if mb.returncode != 0:
         return None, head_sha, is_dirty
     merge_base_sha = mb.stdout.decode("utf-8").strip()
@@ -326,18 +347,35 @@ def detect_local_changed_files(
     if tracked_diff is None:
         return None, head_sha, is_dirty
 
+    staged_diff = _git_diff_names(repo_root, merge_base_sha, cached=True)
+    if staged_diff is None:
+        return None, head_sha, is_dirty
+
     untracked_res = _git(repo_root, ["ls-files", "--others", "--exclude-standard", "-z"])
     if untracked_res.returncode != 0:
         return None, head_sha, is_dirty
     untracked_raw = untracked_res.stdout.decode("utf-8", errors="surrogateescape")
     untracked = [p for p in untracked_raw.split("\0") if p]
 
-    combined = sorted({normalize_path(p) for p in [*tracked_diff, *untracked] if normalize_path(p)})
+    combined = sorted(
+        {
+            normalize_path(p)
+            for p in [*tracked_diff, *staged_diff, *untracked]
+            if normalize_path(p)
+        }
+    )
     return combined, head_sha, is_dirty
 
 
 def _resolve_tool(tool: str, platform: str) -> str:
     if platform == "win32":
+        # PATHEXT に .PS1 が含まれる環境で pnpm.ps1 が解決されると CreateProcessW が
+        # [WinError 193] で失敗するため、実行可能バイナリ / cmd / bat シムを優先解決する
+        if "." not in Path(tool).name:
+            for ext in (".exe", ".cmd", ".bat"):
+                resolved = shutil.which(f"{tool}{ext}")
+                if resolved:
+                    return resolved
         resolved = shutil.which(tool)
         if resolved:
             return resolved
@@ -389,6 +427,12 @@ def build_local_verification_plan(
             name="consistency:bump_version",
             display_command="python scripts/bump_version.py --check",
             argv=(python_exe, "scripts/bump_version.py", "--check"),
+            env_overrides=py_env,
+        ),
+        VerificationStep(
+            name="consistency:e2e_dev",
+            display_command="python scripts/e2e_dev.py --dry-run",
+            argv=(python_exe, "scripts/e2e_dev.py", "--dry-run"),
             env_overrides=py_env,
         ),
     ]
@@ -667,7 +711,14 @@ def run_local_mode(
             print(f"==> [{step.name}] {step.display_command}", flush=True)
             env = os.environ.copy()
             env.update(step.env_overrides)
-            completed = subprocess.run(list(step.argv), cwd=repo_root, env=env)
+            try:
+                completed = subprocess.run(list(step.argv), cwd=repo_root, env=env)
+            except OSError as exc:
+                print(f"ERROR [{step.name}]: {exc}", file=sys.stderr, flush=True)
+                results.append((step, f"FAIL ({exc.__class__.__name__})"))
+                exit_code = 127
+                aborted = True
+                continue
             if completed.returncode == 0:
                 results.append((step, "PASS"))
             else:

@@ -47,6 +47,7 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
+import ci_changes  # noqa: E402
 from rust_cycle_check import (  # noqa: E402
     _blank_rust_comments_and_strings,
     _eval_cfg_non_test,
@@ -1370,10 +1371,12 @@ def check_ci_gate(ci_yml: Path = CI_YML) -> Findings:
     changes_outputs: set[str] = set()
     referenced_change_outputs: list[tuple[str, str]] = []
     job_conditional_flags: dict[str, str] = {}
+    job_needs: dict[str, set[str]] = {}
     in_jobs = False
     current_job: str | None = None
     in_changes_outputs = False
     in_gate_conditional = False
+    in_job_needs = False
 
     for line in read_text(ci_yml).splitlines():
         if re.match(r"^jobs:\s*(?:#.*)?$", line):
@@ -1389,6 +1392,7 @@ def check_ci_gate(ci_yml: Path = CI_YML) -> Findings:
             job_ids.append(current_job)
             in_changes_outputs = False
             in_gate_conditional = False
+            in_job_needs = False
             continue
         if current_job == GATE_JOB_ID:
             m = re.match(r"^    needs:\s*\[([^\]]*)\]\s*(?:#.*)?$", line)
@@ -1434,10 +1438,44 @@ def check_ci_gate(ci_yml: Path = CI_YML) -> Findings:
             if re.match(r"^    [A-Za-z0-9_-]+:", line):
                 in_changes_outputs = False
             elif in_changes_outputs:
-                m = re.match(r"^      ([A-Za-z0-9_-]+):\s*", line)
+                m = re.match(r"^      ([A-Za-z0-9_-]+):\s*(.+?)\s*(?:#.*)?$", line)
                 if m:
-                    changes_outputs.add(m.group(1))
+                    out_key, out_expr = m.group(1), m.group(2)
+                    changes_outputs.add(out_key)
+                    m_step_out = re.search(
+                        r"steps\.[A-Za-z0-9_-]+\.outputs\.([A-Za-z0-9_-]+)",
+                        out_expr,
+                    )
+                    if not m_step_out or m_step_out.group(1) != out_key:
+                        f.error(
+                            f"`changes.outputs.{out_key}` の参照式 `{out_expr}` が "
+                            f"`steps.<id>.outputs.{out_key}` と一致しない"
+                        )
         elif current_job is not None:
+            if in_job_needs:
+                if re.match(r"^    [A-Za-z0-9_-]+:", line):
+                    in_job_needs = False
+                else:
+                    m_need_item = re.match(r"^      -\s*([A-Za-z0-9_-]+)\s*(?:#.*)?$", line)
+                    if m_need_item:
+                        job_needs.setdefault(current_job, set()).add(m_need_item.group(1))
+                        continue
+            m_needs_list = re.match(r"^    needs:\s*\[([^\]]*)\]\s*(?:#.*)?$", line)
+            if m_needs_list:
+                job_needs.setdefault(current_job, set()).update(
+                    s.strip() for s in m_needs_list.group(1).split(",") if s.strip()
+                )
+                in_job_needs = False
+                continue
+            m_needs_single = re.match(r"^    needs:\s*([A-Za-z0-9_-]+)\s*(?:#.*)?$", line)
+            if m_needs_single:
+                job_needs.setdefault(current_job, set()).add(m_needs_single.group(1))
+                in_job_needs = False
+                continue
+            if re.match(r"^    needs:\s*(?:#.*)?$", line):
+                job_needs.setdefault(current_job, set())
+                in_job_needs = True
+                continue
             # ジョブ直下（4 スペース）の if: のみを conditional 照合対象とする。
             # ステップ内（8 スペース以上）の if: は下の referenced_change_outputs で
             # changes.outputs 参照整合のみ検証する。
@@ -1450,7 +1488,7 @@ def check_ci_gate(ci_yml: Path = CI_YML) -> Findings:
                 )
                 if m_flag:
                     job_conditional_flags[current_job] = m_flag.group(1)
-                elif "needs.changes.outputs." in cond_expr:
+                else:
                     f.error(
                         f"ジョブ `{current_job}` の if 条件 `{cond_expr}` は "
                         "`needs.changes.outputs.<flag> == 'true'` の単一フラグ形式にする必要がある"
@@ -1481,6 +1519,26 @@ def check_ci_gate(ci_yml: Path = CI_YML) -> Findings:
             f.error(f"`{GATE_JOB_ID}` の needs の `{j}` は存在しないジョブ")
 
     if "changes" in job_ids:
+        if ci_yml.resolve() == CI_YML.resolve():
+            expected_flags = set(ci_changes.ALL_FLAG_NAMES)
+            for missing_flag in sorted(expected_flags - changes_outputs):
+                f.error(
+                    f"`ci_changes.ALL_FLAG_NAMES` の `{missing_flag}` が "
+                    "`changes.outputs` に定義されていない"
+                )
+            for extra_flag in sorted(changes_outputs - expected_flags):
+                f.error(
+                    f"`changes.outputs.{extra_flag}` が "
+                    "`ci_changes.ALL_FLAG_NAMES` に定義されていない"
+                )
+
+        for job_id in sorted({j for j, _ in referenced_change_outputs}):
+            if "changes" not in job_needs.get(job_id, set()):
+                f.error(
+                    f"ジョブ `{job_id}` が `needs.changes.outputs.*` を参照しているが "
+                    "`needs:` に `changes` が含まれていない"
+                )
+
         for job_id, ref in referenced_change_outputs:
             if ref not in changes_outputs:
                 f.error(

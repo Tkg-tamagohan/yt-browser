@@ -214,11 +214,13 @@ jobs:
       - name: 依存ジョブの結果を集約
         env:
           NEEDS_JSON: ${{ toJson(needs) }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           python3 <<'EOF'
           import json, os, sys
 
           needs = json.loads(os.environ["NEEDS_JSON"])
+          event_name = os.environ.get("EVENT_NAME", "")
           changes_info = needs.get("changes", {})
           outputs = changes_info.get("outputs", {}) or {}
           conditional = {
@@ -232,7 +234,21 @@ jobs:
           for name, info in sorted(needs.items()):
               actual = info.get("result")
               if name in conditional:
-                  flag = outputs.get(conditional[name])
+                  flag_name = conditional[name]
+                  flag = outputs.get(flag_name)
+                  if flag not in ("true", "false"):
+                      print(f"{name}: actual={actual} invalid flag {flag_name}={flag!r}")
+                      bad.append(f"{name} (invalid flag {flag_name}={flag!r})")
+                      continue
+                  if event_name != "pull_request" and flag != "true":
+                      print(
+                          f"{name}: actual={actual} non-PR event={event_name!r} "
+                          f"requires {flag_name}='true' (got {flag!r})"
+                      )
+                      bad.append(
+                          f"{name} (non-PR event={event_name!r} got {flag_name}={flag!r})"
+                      )
+                      continue
                   expected = "success" if flag == "true" else "skipped"
               else:
                   expected = "success"
