@@ -266,6 +266,29 @@ pub async fn run_pipe_server(
     shutdown.cancelled().await;
 }
 
+/// `TokenUser` 受信用 `Vec<usize>` バッファのワード数とバイト長を検証付きで計算する。
+#[cfg(windows)]
+fn token_user_buffer_layout(needed: u32) -> Result<(usize, u32), String> {
+    use windows_sys::Win32::Security::TOKEN_USER;
+
+    const _: () = assert!(std::mem::align_of::<usize>() >= std::mem::align_of::<TOKEN_USER>());
+
+    let min_bytes = std::mem::size_of::<TOKEN_USER>();
+    let needed_usize = needed as usize;
+    if needed_usize < min_bytes {
+        return Err(format!(
+            "TokenUser バッファサイズ不足: needed={needed}, min={min_bytes}"
+        ));
+    }
+    let word_size = std::mem::size_of::<usize>();
+    let word_len = needed_usize.div_ceil(word_size);
+    let buf_byte_len = word_len
+        .checked_mul(word_size)
+        .and_then(|bytes| u32::try_from(bytes).ok())
+        .ok_or_else(|| format!("TokenUser バッファサイズが u32 上限を超過: needed={needed}"))?;
+    Ok((word_len, buf_byte_len))
+}
+
 /// 現プロセストークンのユーザー SID のみにフルアクセスを許可する SDDL 文字列を構築する。
 #[cfg(windows)]
 fn current_user_sddl() -> Result<String, String> {
@@ -287,19 +310,23 @@ fn current_user_sddl() -> Result<String, String> {
     unsafe {
         GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
     }
-    if needed == 0 {
-        unsafe { CloseHandle(token) };
-        return Err("TokenUser バッファサイズ取得失敗".to_string());
-    }
+    let (word_len, buf_byte_len) = match token_user_buffer_layout(needed) {
+        Ok(layout) => layout,
+        Err(err) => {
+            unsafe { CloseHandle(token) };
+            return Err(err);
+        }
+    };
 
-    let mut buf = vec![0u8; needed as usize];
+    let mut buf = vec![0usize; word_len];
+    let mut returned_len: u32 = 0;
     let ok = unsafe {
         GetTokenInformation(
             token,
             TokenUser,
             buf.as_mut_ptr() as *mut _,
-            needed,
-            &mut needed,
+            buf_byte_len,
+            &mut returned_len,
         )
     };
     unsafe { CloseHandle(token) };
@@ -307,6 +334,11 @@ fn current_user_sddl() -> Result<String, String> {
         return Err(format!(
             "GetTokenInformation 失敗: {}",
             std::io::Error::last_os_error()
+        ));
+    }
+    if (returned_len as usize) < std::mem::size_of::<TOKEN_USER>() {
+        return Err(format!(
+            "GetTokenInformation の返却サイズ不足: returned={returned_len}"
         ));
     }
 
@@ -470,6 +502,35 @@ mod tests {
         );
     }
 
+    /// SI-01: `TOKEN_USER` バッファの整列・最小サイズ検証・切り上げ・オーバーフロー拒否を確認する。
+    #[cfg(windows)]
+    #[test]
+    fn token_user_buffer_layout_aligns_and_rejects_short_or_overflow() {
+        use windows_sys::Win32::Security::TOKEN_USER;
+
+        let min_bytes = std::mem::size_of::<TOKEN_USER>() as u32;
+        assert!(token_user_buffer_layout(0).is_err());
+        assert!(token_user_buffer_layout(min_bytes - 1).is_err());
+
+        for needed in [min_bytes, min_bytes + 1, min_bytes + 3, min_bytes + 44] {
+            let (word_len, buf_byte_len) = token_user_buffer_layout(needed).unwrap();
+            assert_eq!(
+                buf_byte_len as usize,
+                word_len * std::mem::size_of::<usize>()
+            );
+            assert!(buf_byte_len >= needed);
+            let buf = vec![0usize; word_len];
+            assert_eq!(
+                (buf.as_ptr() as usize) % std::mem::align_of::<TOKEN_USER>(),
+                0
+            );
+        }
+
+        // u32::MAX は word_size 切り上げで u32 上限を超過するため拒否される
+        assert!(token_user_buffer_layout(u32::MAX).is_err());
+    }
+
+    /// SI-02: 実トークンから現ユーザー SID 限定の SDDL を生成できることを確認する。
     #[cfg(windows)]
     #[test]
     fn current_user_sddl_builds_valid_sid_acl() {

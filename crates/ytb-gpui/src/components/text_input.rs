@@ -324,13 +324,21 @@ impl TextInput {
         else {
             return 0;
         };
+        if line.text != self.content {
+            return clamp_to_char_boundary(self.content.as_ref(), self.cursor_offset());
+        }
         if position.y < bounds.top() {
             return 0;
         }
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(position.x - bounds.left())
+        resolve_mouse_offset(
+            self.content.as_ref(),
+            line.text.as_ref(),
+            line.closest_index_for_x(position.x - bounds.left()),
+            self.cursor_offset(),
+        )
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -477,17 +485,17 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let last_layout = self.last_layout.as_ref()?;
         let range = self.range_from_utf16(&range_utf16);
+        let last_layout = self.last_layout.as_ref();
+        let (start_x, end_x) = resolve_bounds_x_offsets(
+            self.content.as_ref(),
+            range,
+            last_layout.map(|line| line.text.as_ref()),
+            |idx| last_layout.map_or(px(0.0), |line| line.x_for_index(idx)),
+        )?;
         Some(Bounds::from_corners(
-            point(
-                bounds.left() + last_layout.x_for_index(range.start),
-                bounds.top(),
-            ),
-            point(
-                bounds.left() + last_layout.x_for_index(range.end),
-                bounds.bottom(),
-            ),
+            point(bounds.left() + start_x, bounds.top()),
+            point(bounds.left() + end_x, bounds.bottom()),
         ))
     }
 
@@ -816,6 +824,60 @@ fn clear_marked_range(marked_range: &mut Option<Range<usize>>) -> bool {
     marked_range.take().is_some()
 }
 
+/// バイトオフセット `offset` を `s` の末尾以内かつ有効な UTF-8 文字境界へ切り下げる。
+fn clamp_to_char_boundary(s: &str, offset: usize) -> usize {
+    let mut idx = offset.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+/// マウス座標から得たオフセットを現在の本文 `content` に対して安全な UTF-8 境界へ解決する。
+///
+/// `layout_text != content` のときは古いレイアウトからのオフセットを破棄し、
+/// `fallback_cursor` を文字境界へ丸めて返す。
+fn resolve_mouse_offset(
+    content: &str,
+    layout_text: &str,
+    closest_index: usize,
+    fallback_cursor: usize,
+) -> usize {
+    if layout_text != content {
+        return clamp_to_char_boundary(content, fallback_cursor);
+    }
+    clamp_to_char_boundary(content, closest_index)
+}
+
+/// `bounds_for_range` の横方向オフセット `(start_x, end_x)` を解決する。
+///
+/// 空欄時は `TextElement::prepaint` がプレースホルダ文字列をシェイプして
+/// `last_layout` へ保存するため、`last_layout.text != content` となる。
+/// `content` が空または `0..0` 範囲のときは `last_layout` に依存せず左端
+/// `(px(0.0), px(0.0))` を返し、Windows MS-IME の `WM_IME_STARTCOMPOSITION`
+/// における候補窓位置設定と `HIMC` 解放を維持する。非ゼロ範囲のみ
+/// `layout_text == Some(content)` を要求して古いレイアウト参照を防ぐ。
+fn resolve_bounds_x_offsets<F>(
+    content: &str,
+    range: Range<usize>,
+    layout_text: Option<&str>,
+    mut x_for_index: F,
+) -> Option<(Pixels, Pixels)>
+where
+    F: FnMut(usize) -> Pixels,
+{
+    let start = clamp_to_char_boundary(content, range.start);
+    let end = clamp_to_char_boundary(content, range.end);
+    if content.is_empty() || (start == 0 && end == 0) {
+        return Some((px(0.0), px(0.0)));
+    }
+    let text = layout_text?;
+    if text != content {
+        return None;
+    }
+    Some((x_for_index(start), x_for_index(end)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -869,5 +931,104 @@ mod tests {
         // 既に None の状態では再通知不要（false）
         assert!(!clear_marked_range(&mut marked_range));
         assert_eq!(marked_range, None);
+    }
+
+    /// TI-02: マルチバイト・サロゲートペア・範囲外オフセットを常に UTF-8 文字境界へ丸める。
+    #[test]
+    fn ti_02_clamp_to_char_boundary_handles_multibyte_surrogate_and_oob() {
+        assert_eq!(clamp_to_char_boundary("", 0), 0);
+        assert_eq!(clamp_to_char_boundary("", 10), 0);
+
+        let s = "aあ😀b";
+        // 'a': [0..1), 'あ': [1..4), '😀': [4..8), 'b': [8..9)
+        assert_eq!(clamp_to_char_boundary(s, 0), 0);
+        assert_eq!(clamp_to_char_boundary(s, 1), 1);
+        assert_eq!(clamp_to_char_boundary(s, 2), 1);
+        assert_eq!(clamp_to_char_boundary(s, 3), 1);
+        assert_eq!(clamp_to_char_boundary(s, 4), 4);
+        assert_eq!(clamp_to_char_boundary(s, 5), 4);
+        assert_eq!(clamp_to_char_boundary(s, 7), 4);
+        assert_eq!(clamp_to_char_boundary(s, 8), 8);
+        assert_eq!(clamp_to_char_boundary(s, 9), 9);
+        assert_eq!(clamp_to_char_boundary(s, 99), 9);
+
+        for raw in 0..=15 {
+            let clamped = clamp_to_char_boundary(s, raw);
+            assert!(clamped <= s.len());
+            assert!(s.is_char_boundary(clamped));
+        }
+    }
+
+    /// TI-03: 古い `layout_text` 不一致時は `fallback_cursor` へフォールバックし、一致時も境界丸めする。
+    #[test]
+    fn ti_03_resolve_mouse_offset_guards_stale_layout_and_clamps_boundary() {
+        let content = "あいう"; // 9 bytes: [0, 3, 6, 9]
+        let stale_layout = "あいうえおかきくけこ";
+
+        // 不一致時: 古いレイアウト由来の範囲外インデックス 20 を使わず、fallback_cursor を境界丸め
+        assert_eq!(resolve_mouse_offset(content, stale_layout, 20, 6), 6);
+        assert_eq!(resolve_mouse_offset(content, stale_layout, 20, 5), 3);
+        assert_eq!(resolve_mouse_offset(content, stale_layout, 20, 99), 9);
+
+        // 一致時: closest_index を使用し、非境界や範囲外でも安全な境界へ丸める
+        assert_eq!(resolve_mouse_offset(content, content, 3, 0), 3);
+        assert_eq!(resolve_mouse_offset(content, content, 4, 0), 3);
+        assert_eq!(resolve_mouse_offset(content, content, 20, 0), 9);
+    }
+
+    /// TI-04: 空欄プレースホルダ描画時の `0..0` は左端 `px(0.0)` を返し、非ゼロ範囲の古いレイアウト不一致は `None` を返す。
+    #[test]
+    fn ti_04_resolve_bounds_x_offsets_handles_empty_placeholder_and_stale_layout() {
+        // 空欄かつ last_layout にプレースホルダが入っていても 0..0 は左端キャレットを返し、x_for_index を呼ばない
+        let mut called = 0usize;
+        let empty_with_placeholder =
+            resolve_bounds_x_offsets("", 0..0, Some("検索キーワード"), |_| {
+                called += 1;
+                px(99.0)
+            });
+        assert_eq!(empty_with_placeholder, Some((px(0.0), px(0.0))));
+        assert_eq!(called, 0);
+
+        // 空欄かつ last_layout 未構築 (None) でも左端キャレットを返す
+        let empty_no_layout = resolve_bounds_x_offsets("", 0..0, None, |_| {
+            called += 1;
+            px(99.0)
+        });
+        assert_eq!(empty_no_layout, Some((px(0.0), px(0.0))));
+        assert_eq!(called, 0);
+
+        // 非空本文でも先頭 0..0 は last_layout 不一致に依存せず左端を返す
+        let non_empty_zero =
+            resolve_bounds_x_offsets("あいう", 0..0, Some("古い文字列"), |_| {
+                called += 1;
+                px(99.0)
+            });
+        assert_eq!(non_empty_zero, Some((px(0.0), px(0.0))));
+        assert_eq!(called, 0);
+
+        // 非空本文で非ゼロ範囲かつ古いレイアウト不一致（または None）は None を返し、x_for_index を呼ばない
+        assert_eq!(
+            resolve_bounds_x_offsets("あいう", 3..6, Some("あいうえお"), |_| {
+                called += 1;
+                px(99.0)
+            }),
+            None
+        );
+        assert_eq!(
+            resolve_bounds_x_offsets("あいう", 3..6, None, |_| {
+                called += 1;
+                px(99.0)
+            }),
+            None
+        );
+        assert_eq!(called, 0);
+
+        // 非空本文でレイアウト一致時は x_for_index の値を返す（非境界オフセットも丸めて渡される）
+        let matched = resolve_bounds_x_offsets("あいう", 4..9, Some("あいう"), |idx| {
+            called += 1;
+            px((idx as f32) * 4.0)
+        });
+        assert_eq!(matched, Some((px(12.0), px(36.0))));
+        assert_eq!(called, 2);
     }
 }

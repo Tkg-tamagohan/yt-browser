@@ -189,4 +189,46 @@ mod tests {
         // 2 回目は no-op
         popup.close_popup("abc12345678");
     }
+
+    /// AD-01: 先行 `subscribe()` しておけば UI 起動前に発火した複数イベントを欠落なく順序保持して受信できる。
+    #[test]
+    fn early_subscribe_buffers_multiple_startup_events_without_loss() {
+        let sink = GpuiEventSink::new();
+        let mut early_rx = sink.subscribe();
+
+        let emitted = [
+            ("feed://updated", serde_json::json!({"new_count": 3})),
+            (
+                "player://state",
+                serde_json::json!({"instance_id": 1, "playing": true}),
+            ),
+            (
+                "app://open_url",
+                serde_json::json!({"seq": 1, "url": "https://youtu.be/dQw4w9WgXcQ"}),
+            ),
+        ];
+        for (name, payload) in &emitted {
+            sink.emit_json(name, payload.clone());
+        }
+
+        // 発火後に購読開始した受信端は起動前イベントを受け取れない（遅延 subscribe 時の欠落再現）
+        let mut late_rx = sink.subscribe();
+        assert!(matches!(
+            late_rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+
+        // 先行 subscribe 済み受信端は全件を FIFO 順で欠落なく受信できる
+        for (expected_name, expected_payload) in emitted {
+            let (actual_name, actual_payload) = early_rx
+                .try_recv()
+                .expect("early subscriber must receive startup event");
+            assert_eq!(actual_name, expected_name);
+            assert_eq!(actual_payload, expected_payload);
+        }
+        assert!(matches!(
+            early_rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
 }
