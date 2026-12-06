@@ -53,8 +53,9 @@ use crate::components::text_input::{TextInput, TextInputEvent};
 use crate::components::toast::{toast_stack, ToastAction, ToastKind, ToastQueue};
 use crate::components::video_context_menu::{
     render_video_context_menu, should_close_context_menu_on_channel_block,
-    should_close_context_menu_on_search_reset, ContextMenuSource, ContextMenuTrigger,
-    VideoContextMenuCallbacks, VideoContextMenuState,
+    should_close_context_menu_on_feed_channel_removal, should_close_context_menu_on_feed_read,
+    should_close_context_menu_on_feed_reload, should_close_context_menu_on_search_reset,
+    ContextMenuSource, ContextMenuTrigger, VideoContextMenuCallbacks, VideoContextMenuState,
 };
 use crate::components::video_row::{ThumbResolve, ThumbnailTracker};
 use crate::components::virtual_list::virtual_list;
@@ -100,8 +101,8 @@ use crate::pages::feed::{
     feed_virtual_row_height, now_epoch_ms, render_feed_channel_header_row,
     render_feed_dropdown_overlay, render_feed_load_more_row, render_feed_page, render_feed_row,
     FeedClickCb, FeedDropdownCallbacks, FeedDropdownKind, FeedPageCallbacks, FeedPageState,
-    FeedRowCallbacks, FeedRowRenderCtx, FEED_NARROW_BREAKPOINT_PX, FEED_PREFETCH_BUCKET_SIZE,
-    FEED_THUMB_PREFETCH_WINDOW,
+    FeedReloadApplyResult, FeedRowCallbacks, FeedRowRenderCtx, FEED_NARROW_BREAKPOINT_PX,
+    FEED_PREFETCH_BUCKET_SIZE, FEED_THUMB_PREFETCH_WINDOW,
 };
 use crate::pages::search::{
     render_search_load_more_row, render_search_page, render_search_row, search_is_narrow_layout,
@@ -4678,7 +4679,16 @@ impl ShellView {
                 .await;
             let _ = this.update(cx, |view, cx| match res {
                 Ok(Ok(items)) => {
-                    if view.feed.apply_reload(seq, filter_key, items) {
+                    if let FeedReloadApplyResult::Applied { same_filter } =
+                        view.feed.apply_reload(seq, filter_key, items)
+                    {
+                        if should_close_context_menu_on_feed_reload(
+                            view.context_menu.target.as_ref(),
+                            same_filter,
+                            |vid| view.feed.items.iter().any(|it| it.video_id == vid),
+                        ) {
+                            view.close_video_context_menu(cx);
+                        }
                         view.prune_shortcut_selection();
                         view.ensure_feed_thumbnails_around(0, cx);
                         cx.notify();
@@ -4914,6 +4924,12 @@ impl ShellView {
                 match res {
                     Ok(Ok(())) => {
                         view.feed.remove_unsubscribed_channel(&ch_id);
+                        if should_close_context_menu_on_feed_channel_removal(
+                            view.context_menu.target.as_ref(),
+                            &ch_id,
+                        ) {
+                            view.close_video_context_menu(cx);
+                        }
                         view.prune_shortcut_selection();
                         for card in view.cards.values_mut() {
                             if let Some(c) = card.channel.as_mut() {
@@ -4984,6 +5000,12 @@ impl ShellView {
                     if view.feed.filter_cat.is_some() {
                         if !channel_matches_category_filter(category_id, view.feed.filter_cat) {
                             view.feed.remove_channel_items(&channel_id);
+                            if should_close_context_menu_on_feed_channel_removal(
+                                view.context_menu.target.as_ref(),
+                                &channel_id,
+                            ) {
+                                view.close_video_context_menu(cx);
+                            }
                             view.prune_shortcut_selection();
                         }
                         view.feed_load_items(cx);
@@ -5088,6 +5110,13 @@ impl ShellView {
                 match res {
                     Ok(Ok(_)) => {
                         view.feed.mark_item_read_local(&video_id);
+                        if should_close_context_menu_on_feed_read(
+                            view.context_menu.target.as_ref(),
+                            &video_id,
+                            view.feed.unread_only,
+                        ) {
+                            view.close_video_context_menu(cx);
+                        }
                         view.prune_shortcut_selection();
                     }
                     Ok(Err(e)) => {
@@ -5212,6 +5241,13 @@ impl ShellView {
                 match read_res {
                     Ok(Ok(_)) => {
                         view.feed.mark_item_read_local(&vid);
+                        if should_close_context_menu_on_feed_read(
+                            view.context_menu.target.as_ref(),
+                            &vid,
+                            view.feed.unread_only,
+                        ) {
+                            view.close_video_context_menu(cx);
+                        }
                         view.prune_shortcut_selection();
                     }
                     Ok(Err(e)) => {

@@ -74,6 +74,15 @@ pub struct FeedDropdownState {
     pub anchor_y: f32,
 }
 
+/// 先頭ページ再取得（`apply_reload`）の適用結果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeedReloadApplyResult {
+    /// 旧世代のため破棄した。
+    Stale,
+    /// 最新世代として反映した（`same_filter` はフィルタ条件が変化していないか）。
+    Applied { same_filter: bool },
+}
+
 /// `/feed` 画面の状態一式。
 pub struct FeedPageState {
     pub items: Vec<FeedItem>,
@@ -255,10 +264,15 @@ impl FeedPageState {
         true
     }
 
-    /// 先頭ページ再取得の結果を反映する。旧世代なら破棄して `false` を返す。
-    pub fn apply_reload(&mut self, seq: u64, filter_key: String, res: Vec<FeedItem>) -> bool {
+    /// 先頭ページ再取得の結果を反映する。旧世代なら破棄して `FeedReloadApplyResult::Stale` を返す。
+    pub fn apply_reload(
+        &mut self,
+        seq: u64,
+        filter_key: String,
+        res: Vec<FeedItem>,
+    ) -> FeedReloadApplyResult {
         if seq != self.load_seq {
-            return false;
+            return FeedReloadApplyResult::Stale;
         }
         self.reloading = false;
         let same_filter = filter_key == self.items_filter_key;
@@ -285,7 +299,7 @@ impl FeedPageState {
         if !same_filter {
             self.list_scroll_handle = UniformListScrollHandle::new();
         }
-        true
+        FeedReloadApplyResult::Applied { same_filter }
     }
 
     /// 次ページ追記（「さらに読み込む」）の結果を反映する。旧世代なら破棄して `false` を返す。

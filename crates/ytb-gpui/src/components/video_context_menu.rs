@@ -138,6 +138,64 @@ pub fn should_close_context_menu_on_channel_block(
     target.and_then(|t| t.video.channel_id.as_deref()) == Some(blocked_channel_id)
 }
 
+/// `/feed` の先頭ページ再取得（`apply_reload`）完了時にコンテキストメニューを閉じるべきかを判定する。
+///
+/// フィルタ条件が変化した（`!same_filter`）場合は `ContextMenuSource::Feed` 起点のメニューを無条件に閉じる。
+/// 同一フィルタの差分マージ更新（`same_filter == true`）では、対象動画が更新後一覧に現存する場合のみ
+/// 編集継続（MS-IME 入力含む）のため維持し、対象動画が消滅している場合（全件既読化やフィルタ除外など）は閉じる。
+/// `ContextMenuSource::Feed` 以外の他画面起点メニューは維持する。
+pub fn should_close_context_menu_on_feed_reload(
+    target: Option<&VideoContextMenuTarget>,
+    same_filter: bool,
+    is_video_present: impl FnOnce(&str) -> bool,
+) -> bool {
+    let Some(target) = target else {
+        return false;
+    };
+    if target.source != ContextMenuSource::Feed {
+        return false;
+    }
+    if !same_filter {
+        return true;
+    }
+    !is_video_present(&target.video.video_id)
+}
+
+/// `/feed` で購読解除やカテゴリ変更により特定チャンネルの動画が一覧から即時除外された際に、
+/// コンテキストメニューを閉じるべきかを判定する。
+///
+/// `ContextMenuSource::Feed` 起点かつ除外チャンネルに属する動画を対象としている場合のみ閉じる。
+/// 他画面（`Search`・`RelatedPanel`）起点、別チャンネル、またはチャンネル未設定の対象は維持する。
+pub fn should_close_context_menu_on_feed_channel_removal(
+    target: Option<&VideoContextMenuTarget>,
+    removed_channel_id: &str,
+) -> bool {
+    matches!(
+        target,
+        Some(t)
+            if t.source == ContextMenuSource::Feed
+                && t.video.channel_id.as_deref() == Some(removed_channel_id)
+    )
+}
+
+/// `/feed` で個別既読化（`feed_mark_read`・`feed_play_item`）が適用された際に、
+/// コンテキストメニューを閉じるべきかを判定する。
+///
+/// 未読のみ表示（`unread_only == true`）では既読化した動画行が一覧から即時除去されるため、
+/// `ContextMenuSource::Feed` 起点かつ対象 `video_id` が一致するメニューを閉じる。
+/// `unread_only == false` のときは動画行が一覧に残るため維持し、他画面起点や別動画のメニューも維持する。
+pub fn should_close_context_menu_on_feed_read(
+    target: Option<&VideoContextMenuTarget>,
+    video_id: &str,
+    unread_only: bool,
+) -> bool {
+    unread_only
+        && matches!(
+            target,
+            Some(t) if t.source == ContextMenuSource::Feed && t.video.video_id == video_id
+        )
+}
+
 /// 引数なしコンテキストメニューコールバック型。
 pub type MenuActionCallback = Box<dyn Fn(&mut Window, &mut App) + 'static>;
 /// 既存プレイリスト選択コールバック型。
@@ -340,6 +398,165 @@ mod tests {
         ));
         assert!(!should_close_context_menu_on_channel_block(
             None, "UC_BLOCK"
+        ));
+    }
+
+    /// VCM-03: `/feed` の先頭再取得時はフィルタ変更で Feed 起点メニューを無条件に閉じ、
+    /// 同一フィルタ更新時は対象動画が一覧から消滅した場合のみ閉じ、他ソース起点は常に維持する。
+    #[test]
+    fn vcm_03_feed_reload_closes_on_filter_change_or_missing_video() {
+        let feed_t = sample_target(ContextMenuSource::Feed, Some("UC1"));
+        let search_t = sample_target(ContextMenuSource::Search, Some("UC1"));
+        let related_t = sample_target(
+            ContextMenuSource::RelatedPanel { instance_id: 2 },
+            Some("UC1"),
+        );
+
+        // フィルタ切替（same_filter == false）: Feed 起点は動画残存有無を問わず閉じる
+        let mut probed = false;
+        assert!(should_close_context_menu_on_feed_reload(
+            Some(&feed_t),
+            false,
+            |_| {
+                probed = true;
+                true
+            }
+        ));
+        assert!(!probed, "フィルタ切替時は一覧走査を不要に実行しないこと");
+
+        // フィルタ切替でも他画面起点・未開は維持する
+        assert!(!should_close_context_menu_on_feed_reload(
+            Some(&search_t),
+            false,
+            |_| false
+        ));
+        assert!(!should_close_context_menu_on_feed_reload(
+            Some(&related_t),
+            false,
+            |_| false
+        ));
+        assert!(!should_close_context_menu_on_feed_reload(
+            None,
+            false,
+            |_| { false }
+        ));
+
+        // 同一フィルタ更新（same_filter == true）: 対象動画が残存すれば維持、消滅すれば閉じる
+        let present_ids = ["otherVideo01", "dQw4w9WgXcQ", "otherVideo02"];
+        assert!(!should_close_context_menu_on_feed_reload(
+            Some(&feed_t),
+            true,
+            |vid| present_ids.contains(&vid)
+        ));
+        let other_only_ids = ["otherVideo01", "otherVideo02"];
+        assert!(should_close_context_menu_on_feed_reload(
+            Some(&feed_t),
+            true,
+            |vid| other_only_ids.contains(&vid)
+        ));
+        assert!(should_close_context_menu_on_feed_reload(
+            Some(&feed_t),
+            true,
+            |_| false
+        ));
+
+        // 同一フィルタ更新で対象が一覧に無くても他画面起点・未開は維持する
+        assert!(!should_close_context_menu_on_feed_reload(
+            Some(&search_t),
+            true,
+            |_| false
+        ));
+        assert!(!should_close_context_menu_on_feed_reload(
+            Some(&related_t),
+            true,
+            |_| false
+        ));
+        assert!(!should_close_context_menu_on_feed_reload(
+            None,
+            true,
+            |_| { false }
+        ));
+    }
+
+    /// VCM-04: `/feed` でのチャンネル除外時は Feed 起点かつ一致チャンネルのメニューのみ閉じる。
+    #[test]
+    fn vcm_04_feed_channel_removal_closes_only_feed_matching_channel() {
+        let feed_match = sample_target(ContextMenuSource::Feed, Some("UC_RM"));
+        let feed_other = sample_target(ContextMenuSource::Feed, Some("UC_KEEP"));
+        let feed_none = sample_target(ContextMenuSource::Feed, None);
+        let search_match = sample_target(ContextMenuSource::Search, Some("UC_RM"));
+        let related_match = sample_target(
+            ContextMenuSource::RelatedPanel { instance_id: 3 },
+            Some("UC_RM"),
+        );
+
+        assert!(should_close_context_menu_on_feed_channel_removal(
+            Some(&feed_match),
+            "UC_RM"
+        ));
+        assert!(!should_close_context_menu_on_feed_channel_removal(
+            Some(&feed_other),
+            "UC_RM"
+        ));
+        assert!(!should_close_context_menu_on_feed_channel_removal(
+            Some(&feed_none),
+            "UC_RM"
+        ));
+        assert!(!should_close_context_menu_on_feed_channel_removal(
+            Some(&search_match),
+            "UC_RM"
+        ));
+        assert!(!should_close_context_menu_on_feed_channel_removal(
+            Some(&related_match),
+            "UC_RM"
+        ));
+        assert!(!should_close_context_menu_on_feed_channel_removal(
+            None, "UC_RM"
+        ));
+    }
+
+    /// VCM-05: `/feed` の個別既読化は `unread_only == true` かつ Feed 起点かつ一致 video_id のみ閉じる。
+    #[test]
+    fn vcm_05_feed_read_closes_only_feed_matching_video_when_unread_only() {
+        let feed_t = sample_target(ContextMenuSource::Feed, Some("UC1"));
+        let search_t = sample_target(ContextMenuSource::Search, Some("UC1"));
+        let related_t = sample_target(
+            ContextMenuSource::RelatedPanel { instance_id: 4 },
+            Some("UC1"),
+        );
+
+        // unread_only == true: Feed 起点かつ一致 video_id のみ閉じる
+        assert!(should_close_context_menu_on_feed_read(
+            Some(&feed_t),
+            "dQw4w9WgXcQ",
+            true
+        ));
+        assert!(!should_close_context_menu_on_feed_read(
+            Some(&feed_t),
+            "otherVideo01",
+            true
+        ));
+        assert!(!should_close_context_menu_on_feed_read(
+            Some(&search_t),
+            "dQw4w9WgXcQ",
+            true
+        ));
+        assert!(!should_close_context_menu_on_feed_read(
+            Some(&related_t),
+            "dQw4w9WgXcQ",
+            true
+        ));
+        assert!(!should_close_context_menu_on_feed_read(
+            None,
+            "dQw4w9WgXcQ",
+            true
+        ));
+
+        // unread_only == false: 動画行が一覧に残るため維持する
+        assert!(!should_close_context_menu_on_feed_read(
+            Some(&feed_t),
+            "dQw4w9WgXcQ",
+            false
         ));
     }
 }
