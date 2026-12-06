@@ -22,6 +22,7 @@ pub enum ContextMenuTrigger {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContextMenuSource {
     RelatedPanel { instance_id: u32 },
+    Feed,
 }
 
 /// 現在開いているコンテキストメニューの対象情報。

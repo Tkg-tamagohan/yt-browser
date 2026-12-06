@@ -280,6 +280,8 @@ pub fn render_related_panel(
                 dense: true,
                 actions_placement: ActionsPlacement::Below,
                 selected,
+                max_title_lines: None,
+                hide_bottom_border: false,
                 metrics,
                 theme,
             },

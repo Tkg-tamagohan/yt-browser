@@ -8,6 +8,7 @@
 pub mod bookmark;
 pub mod channel;
 pub mod discovery;
+pub mod feed;
 pub mod filter;
 pub mod library;
 pub mod livewait;

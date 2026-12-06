@@ -5,6 +5,7 @@ pub mod components;
 pub mod i18n;
 pub mod image_cache;
 pub mod logic;
+pub mod pages;
 pub mod platform;
 mod shell;
 pub mod theme;

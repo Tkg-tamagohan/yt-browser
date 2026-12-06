@@ -102,7 +102,17 @@ pub fn move_index(cur: isize, delta: isize, len: usize) -> isize {
     cur.saturating_add(delta).clamp(0, last)
 }
 
-/// 選択中の行識別子（例: `(instance_id, video_id)`）から現在の可視一覧内インデックスを解決する。
+/// 一覧キーボードショートカットの選択行識別子。
+/// 生インデックスではなくタブ別の不変識別子で追従し、行消滅時は未選択へ戻す。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShortcutRowKey {
+    /// `/` 再生画面内の展開中関連動画パネル `(instance_id, video_id)`。
+    Related(u32, String),
+    /// `/feed` 購読フィード一覧内の動画行 `video_id`。
+    Feed(String),
+}
+
+/// 選択中の行識別子（例: `ShortcutRowKey`）から現在の可視一覧内インデックスを解決する。
 /// 一覧更新（先行カード閉鎖・パネル再展開・チャンネルブロック等）で該当行が消滅した場合は `-1` を返す。
 pub fn resolve_selected_index<K: PartialEq>(selected: Option<&K>, visible_keys: &[K]) -> isize {
     selected
@@ -294,5 +304,35 @@ mod tests {
         // パネル再展開で別動画集合になった場合も未選択扱い
         let reopened = vec![(2u32, "vidX"), (2, "vidY")];
         assert_eq!(resolve_selected_index(sel.as_ref(), &reopened), -1);
+    }
+
+    /// SC-07: `ShortcutRowKey` で `/` 関連動画と `/feed` フィード行の識別子を分離して追従する。
+    #[test]
+    fn sc_07_shortcut_row_key_tracks_related_and_feed_separately() {
+        let feed_rows = vec![
+            ShortcutRowKey::Feed("vid1".into()),
+            ShortcutRowKey::Feed("vid2".into()),
+            ShortcutRowKey::Feed("vid3".into()),
+        ];
+        let sel_feed = Some(ShortcutRowKey::Feed("vid2".into()));
+        assert_eq!(resolve_selected_index(sel_feed.as_ref(), &feed_rows), 1);
+
+        // 先頭行が既読除去されても vid2 に追従する
+        let after_read = vec![
+            ShortcutRowKey::Feed("vid2".into()),
+            ShortcutRowKey::Feed("vid3".into()),
+        ];
+        assert_eq!(resolve_selected_index(sel_feed.as_ref(), &after_read), 0);
+
+        // 選択中の行がブロック・既読で消滅したら未選択へ戻る
+        let after_removed = vec![ShortcutRowKey::Feed("vid3".into())];
+        assert_eq!(
+            resolve_selected_index(sel_feed.as_ref(), &after_removed),
+            -1
+        );
+
+        // 同動画 ID でも Related と Feed は一致しない
+        let related_rows = vec![ShortcutRowKey::Related(1, "vid2".into())];
+        assert_eq!(resolve_selected_index(sel_feed.as_ref(), &related_rows), -1);
     }
 }
