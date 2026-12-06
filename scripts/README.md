@@ -9,7 +9,7 @@
 |------------|------|
 | `check_consistency.py` | コードと残存開発資産の静的整合チェック（CI の consistency ジョブと同一） |
 | `rust_cycle_check.py` | Rust モジュールの 3 層逆参照とファイル分割を含む循環依存の静的検査（check 19） |
-| `ci_changes.py` | CI の変更ファイル判定とジョブスキップ用出力生成（`changes` ジョブ） |
+| `ci_changes.py` | 二層 CI の領域別判定（`changes` ジョブ）およびローカル差分検証（`--local-base`） |
 | `bump_version.py` | バージョン 4 箇所の一括更新（リリース準備用・`--expect-tag` でタグ照合） |
 | `make_latest_json.py` | リリースワークフローの `latest.json` 生成 |
 | `verify_release.py` | リリース公開直前の `dist/`・`latest.json`・拡張 zip 検証（`release.yml`） |
