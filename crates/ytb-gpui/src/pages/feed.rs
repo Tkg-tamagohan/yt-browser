@@ -26,9 +26,10 @@ use crate::i18n::{t, t_fmt, Language};
 use crate::image_cache::ImageCache;
 use crate::logic::context_menu::{context_menu_max_height, context_menu_pos_with_size};
 use crate::logic::feed::{
-    broadcast_display_of, feed_filter_key, filter_channels_by_category,
-    group_feed_items_by_channel, mark_feed_item_read, merge_feed_load_more, merge_feed_reload,
-    BroadcastBadge, BroadcastTimeKind, FeedKindFilter, FeedLoadMoreParams, FeedReloadParams,
+    broadcast_display_of, build_feed_display_rows, can_load_more_feed, feed_filter_key,
+    filter_channels_by_category, mark_feed_item_read, merge_feed_load_more, merge_feed_reload,
+    BroadcastBadge, BroadcastTimeKind, FeedDisplayRow, FeedKindFilter, FeedLoadMoreParams,
+    FeedReloadParams,
 };
 use crate::logic::video_actions::{video_ref_from_feed, VideoActionState};
 use crate::theme::{Density, DensityMetrics, Theme};
@@ -99,6 +100,8 @@ pub struct FeedPageState {
     pub deep_cursor: Option<FeedCursor>,
     pub deep_has_more: bool,
     pub loading_more: bool,
+    /// 先頭ページの再取得（フィルタ切替・イベント再同期等）が進行中か。
+    pub reloading: bool,
     /// フィルタ切替・再取得の完了順逆転を防ぐ単調増加世代。
     pub load_seq: u64,
     /// チャンネル・カテゴリ一覧の再取得競合を防ぐ単調増加世代。
@@ -108,10 +111,10 @@ pub struct FeedPageState {
     pub initialized: bool,
     /// 行アクション（お気に入り・プレイリスト・あとで見る）の状態。
     pub video_actions: VideoActionState,
-    /// 通常モード仮想リスト用スクロールハンドル。
+    /// 通常・グループ両モード共用の仮想リスト表示行キャッシュ。
+    pub display_rows: Vec<FeedDisplayRow>,
+    /// 仮想リスト用スクロールハンドル（通常・グループ両モード共用）。
     pub list_scroll_handle: UniformListScrollHandle,
-    /// グループモード用スクロールハンドル。
-    pub group_scroll_handle: ScrollHandle,
     /// 購読チャンネル一覧用スクロールハンドル。
     pub channels_scroll_handle: ScrollHandle,
     /// サムネイル先読み済みの直近スクロールバケット（毎フレーム再取得防止）。
@@ -147,13 +150,14 @@ impl FeedPageState {
             deep_cursor: None,
             deep_has_more: false,
             loading_more: false,
+            reloading: false,
             load_seq: 0,
             meta_seq: 0,
             items_filter_key: String::new(),
             initialized: false,
             video_actions: VideoActionState::new(true),
+            display_rows: Vec::new(),
             list_scroll_handle: UniformListScrollHandle::new(),
-            group_scroll_handle: ScrollHandle::new(),
             channels_scroll_handle: ScrollHandle::new(),
             last_prefetched_bucket: None,
             dropdown: None,
@@ -182,15 +186,43 @@ impl FeedPageState {
         )
     }
 
+    /// 仮想リスト用の表示行配列を現在の `items` / `group_by_channel` / `feed_has_more` から再構築する。
+    pub fn rebuild_display_rows(&mut self) {
+        self.display_rows =
+            build_feed_display_rows(&self.items, self.group_by_channel, self.feed_has_more);
+    }
+
     /// 先頭ページ再取得を開始し、新世代 `(seq, filter, filter_key)` を返す。
     pub fn begin_reload(&mut self) -> (u64, FeedFilter, String) {
         self.load_seq = self.load_seq.wrapping_add(1);
+        self.reloading = true;
         self.loading_more = false;
         (
             self.load_seq,
             self.build_filter(None),
             self.current_filter_key(),
         )
+    }
+
+    /// 次ページ追記（「さらに読み込む」）を発火してよい状態か。
+    /// 先頭再取得中やフィルタ条件と表示中一覧の不一致時は誤カーソル送信を防ぐため `false`。
+    pub fn can_load_more(&self) -> bool {
+        can_load_more_feed(
+            self.feed_cursor.is_some(),
+            self.loading_more,
+            self.reloading,
+            &self.current_filter_key(),
+            &self.items_filter_key,
+        )
+    }
+
+    /// 先頭ページ再取得の失敗完了を処理する。最新世代なら `reloading` を解除し `true` を返す。
+    pub fn finish_reload_err(&mut self, seq: u64) -> bool {
+        if seq != self.load_seq {
+            return false;
+        }
+        self.reloading = false;
+        true
     }
 
     /// チャンネル・カテゴリメタの世代を進めて返す。
@@ -226,6 +258,7 @@ impl FeedPageState {
         if seq != self.load_seq {
             return false;
         }
+        self.reloading = false;
         let same_filter = filter_key == self.items_filter_key;
         let merged = merge_feed_reload(FeedReloadParams {
             res,
@@ -246,9 +279,9 @@ impl FeedPageState {
         self.deep_has_more = merged.deep_has_more;
         self.items_filter_key = filter_key;
         self.last_prefetched_bucket = None;
+        self.rebuild_display_rows();
         if !same_filter {
             self.list_scroll_handle = UniformListScrollHandle::new();
-            self.group_scroll_handle = ScrollHandle::new();
         }
         true
     }
@@ -273,17 +306,29 @@ impl FeedPageState {
         self.gap_boundary = merged.gap_boundary;
         self.deep_cursor = merged.deep_cursor;
         self.deep_has_more = merged.deep_has_more;
+        self.rebuild_display_rows();
         true
     }
 
     /// 指定動画を一覧上で既読化する（未読のみ表示中は除去）。
     pub fn mark_item_read_local(&mut self, video_id: &str) {
         self.items = mark_feed_item_read(&self.items, video_id, self.unread_only);
+        self.rebuild_display_rows();
     }
 
     /// チャンネルブロック成功時に該当チャンネルの項目を一覧から即時除外する。
     pub fn remove_channel_items(&mut self, channel_id: &str) {
         self.items.retain(|x| x.channel_id != channel_id);
+        self.rebuild_display_rows();
+    }
+
+    /// チャンネル別グループ表示トグルを切り替える。
+    pub fn toggle_group_by_channel(&mut self) {
+        self.group_by_channel = !self.group_by_channel;
+        self.dropdown = None;
+        self.last_prefetched_bucket = None;
+        self.list_scroll_handle = UniformListScrollHandle::new();
+        self.rebuild_display_rows();
     }
 
     /// チャンネル購読解除後にチャンネル一覧と絞り込み状態を更新する。
@@ -336,26 +381,20 @@ impl FeedPageState {
         self.dropdown.take().is_some()
     }
 
-    /// 現在の表示順（通常モードは `items` 順、グループモードはチャンネル初出グループ順）で
-    /// 可視行の `(flat_or_display_index, FeedItem)` を返す（一覧ショートカット用）。
+    /// 現在の表示順（通常・グループ両モード共通の `display_rows` 順）で
+    /// 動画行の `(display_row_index, FeedItem)` を返す（一覧ショートカット・スクロール追従用）。
     pub fn display_order_items(&self) -> Vec<(usize, FeedItem)> {
-        if !self.group_by_channel {
-            return self
-                .items
-                .iter()
-                .enumerate()
-                .map(|(idx, it)| (idx, it.clone()))
-                .collect();
-        }
-        let mut out = Vec::with_capacity(self.items.len());
-        let mut row_idx = 0usize;
-        for group in group_feed_items_by_channel(&self.items) {
-            for item in group.entries {
-                out.push((row_idx, item));
-                row_idx += 1;
-            }
-        }
-        out
+        self.display_rows
+            .iter()
+            .enumerate()
+            .filter_map(|(display_idx, row)| match row {
+                FeedDisplayRow::Item { item_index } => self
+                    .items
+                    .get(*item_index)
+                    .map(|it| (display_idx, it.clone())),
+                FeedDisplayRow::ChannelHeader { .. } | FeedDisplayRow::LoadMore => None,
+            })
+            .collect()
     }
 
     /// `/feed` 画面内のいずれかの `TextInput` がフォーカス中か。
@@ -398,11 +437,14 @@ impl FeedPageState {
     /// M6 計測用に表示済みフィード一覧をクリアして再読込可能な状態へ戻す。
     pub fn reset_for_m6_run(&mut self) {
         self.items.clear();
+        self.display_rows.clear();
         self.feed_cursor = None;
         self.feed_has_more = false;
         self.gap_boundary = None;
         self.deep_cursor = None;
         self.deep_has_more = false;
+        self.reloading = false;
+        self.loading_more = false;
         self.items_filter_key.clear();
         self.last_prefetched_bucket = None;
         self.list_scroll_handle = UniformListScrollHandle::new();
@@ -450,8 +492,6 @@ pub struct FeedPageCallbacks {
     pub on_mark_all_read: FeedClickCb,
     pub on_backfill: FeedClickCb,
     pub on_clear_channel_feed: FeedClickCb,
-    pub on_load_more: FeedClickCb,
-    pub row: FeedRowCallbacks,
 }
 
 pub type FeedCatSelectCb = Rc<dyn Fn(Option<i64>, &mut Window, &mut App) + 'static>;
@@ -774,9 +814,59 @@ pub fn render_feed_row(
     }
 }
 
+/// 仮想リスト内のチャンネル別見出し行を描画する（グループ表示モード用）。
+pub fn render_feed_channel_header_row(
+    idx: usize,
+    title: &str,
+    count: usize,
+    fixed_height: f32,
+    theme: Theme,
+) -> AnyElement {
+    div()
+        .id(("feed-chan-group-hdr", idx))
+        .h(px(fixed_height))
+        .w_full()
+        .px_2()
+        .pb_2()
+        .flex()
+        .items_end()
+        .child(
+            div()
+                .w_full()
+                .pb_1p5()
+                .border_b_1()
+                .border_color(theme.border)
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.fg_strong)
+                        .truncate()
+                        .child(title.to_string()),
+                )
+                .child(
+                    div()
+                        .px_1p5()
+                        .py(px(1.0))
+                        .rounded(px(999.0))
+                        .bg(theme.bg_inset)
+                        .border_1()
+                        .border_color(theme.border)
+                        .text_xs()
+                        .text_color(theme.fg_muted)
+                        .child(count.to_string()),
+                ),
+        )
+        .into_any_element()
+}
+
 /// 仮想リスト末尾の「さらに読み込む」行を描画する。
 pub fn render_feed_load_more_row(
     loading_more: bool,
+    disabled: bool,
     fixed_height: f32,
     theme: Theme,
     lang: Language,
@@ -797,7 +887,7 @@ pub fn render_feed_load_more_row(
             "feed-load-more-vlist",
             label,
             ButtonVariant::Default,
-            loading_more,
+            loading_more || disabled,
             theme,
             move |_, win, cx| on_load_more(win, cx),
         ))
@@ -1172,7 +1262,7 @@ pub fn render_feed_page(
         );
     }
 
-    // フィード一覧本体
+    // フィード一覧本体（通常・グループ両モードとも仮想リスト経由で定数コスト描画）
     if state.items.is_empty() {
         right_panel = right_panel.child(
             div()
@@ -1181,75 +1271,6 @@ pub fn render_feed_page(
                 .text_color(theme.fg_muted)
                 .child(t(lang, "feed.items.empty").to_string()),
         );
-    } else if state.group_by_channel {
-        let groups = group_feed_items_by_channel(&state.items);
-        let mut group_scroll = div()
-            .id("feed-group-scroll")
-            .flex()
-            .flex_col()
-            .gap_3()
-            .overflow_y_scroll()
-            .track_scroll(&state.group_scroll_handle);
-        if narrow {
-            group_scroll = group_scroll.h(px((viewport_height - 260.0).max(320.0)));
-        } else {
-            group_scroll = group_scroll.flex_1().min_h_0();
-        }
-
-        let mut row_idx = 0usize;
-        for (g_idx, group) in groups.into_iter().enumerate() {
-            let mut section = div()
-                .id(("feed-chan-group", g_idx))
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .pb_1()
-                        .border_b_1()
-                        .border_color(theme.border)
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.fg_strong)
-                                .child(group.title),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.fg_muted)
-                                .child(group.entries.len().to_string()),
-                        ),
-                );
-            for item in &group.entries {
-                section = section.child(render_feed_row(row_idx, item, ctx, &callbacks.row, None));
-                row_idx += 1;
-            }
-            group_scroll = group_scroll.child(section);
-        }
-
-        if state.feed_has_more {
-            let on_more = Rc::clone(&callbacks.on_load_more);
-            let more_label = if state.loading_more {
-                t(lang, "related.loading")
-            } else {
-                t(lang, "feed.items.loadMore")
-            };
-            group_scroll = group_scroll.child(div().pt_2().flex().justify_center().child(button(
-                "feed-load-more-grouped",
-                more_label,
-                ButtonVariant::Default,
-                state.loading_more,
-                theme,
-                move |_, win, cx| on_more(win, cx),
-            )));
-        }
-
-        right_panel = right_panel.child(group_scroll);
     } else if let Some(vlist) = flat_list_el {
         let list_wrap = if narrow {
             div()

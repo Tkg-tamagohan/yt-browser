@@ -68,7 +68,8 @@ use crate::logic::context_menu::finish_playlist_add_with;
 use crate::logic::deeplink::{parse_open_url, parse_time_param_from_str, OpenTarget, SeqDeduper};
 use crate::logic::desc::{parse_description, DescSegment};
 use crate::logic::feed::{
-    feed_prefetch_window, player_navigate_on_play, FeedKindFilter, SETTING_PLAYER_NAVIGATE_ON_PLAY,
+    feed_prefetch_window, player_navigate_on_play, FeedDisplayRow, FeedKindFilter,
+    SETTING_PLAYER_NAVIGATE_ON_PLAY,
 };
 use crate::logic::format::{
     fmt_duration, link_copy_text, quality_label, sanitize_media_title, sub_track_label,
@@ -94,10 +95,11 @@ use crate::logic::video_actions::{
     fallback_thumbnail_url, is_allowed_thumbnail_url, video_ref_from_feed, video_ref_from_search,
 };
 use crate::pages::feed::{
-    feed_virtual_row_height, now_epoch_ms, render_feed_dropdown_overlay, render_feed_load_more_row,
-    render_feed_page, render_feed_row, FeedClickCb, FeedDropdownCallbacks, FeedDropdownKind,
-    FeedPageCallbacks, FeedPageState, FeedRowCallbacks, FeedRowRenderCtx,
-    FEED_NARROW_BREAKPOINT_PX, FEED_PREFETCH_BUCKET_SIZE, FEED_THUMB_PREFETCH_WINDOW,
+    feed_virtual_row_height, now_epoch_ms, render_feed_channel_header_row,
+    render_feed_dropdown_overlay, render_feed_load_more_row, render_feed_page, render_feed_row,
+    FeedClickCb, FeedDropdownCallbacks, FeedDropdownKind, FeedPageCallbacks, FeedPageState,
+    FeedRowCallbacks, FeedRowRenderCtx, FEED_NARROW_BREAKPOINT_PX, FEED_PREFETCH_BUCKET_SIZE,
+    FEED_THUMB_PREFETCH_WINDOW,
 };
 use crate::platform;
 use crate::platform::paths::AppPaths;
@@ -199,7 +201,7 @@ struct PlayerCardEntry {
 /// ショートカット移動時のスクロール先。
 enum ShortcutScrollTarget {
     Related { instance_id: u32, row_idx: usize },
-    Feed { flat_idx: Option<usize> },
+    Feed { display_idx: usize },
 }
 
 /// ショートカットで走査可能な可視動画行の参照。
@@ -3260,14 +3262,11 @@ impl ShellView {
                 }
             }
             NavTab::Feed => {
-                let is_grouped = self.feed.group_by_channel;
                 for (display_idx, item) in self.feed.display_order_items() {
                     let vref = video_ref_from_feed(&item);
                     out.push(VisibleVideoRow {
                         key: ShortcutRowKey::Feed(item.video_id.clone()),
-                        scroll_target: ShortcutScrollTarget::Feed {
-                            flat_idx: (!is_grouped).then_some(display_idx),
-                        },
+                        scroll_target: ShortcutScrollTarget::Feed { display_idx },
                         video: vref,
                         feed_item: Some(item),
                     });
@@ -3409,13 +3408,11 @@ impl ShellView {
                                 entry.related.scroll_handle.scroll_to_item(row_idx);
                             }
                         }
-                        ShortcutScrollTarget::Feed { flat_idx } => {
-                            if let Some(idx) = flat_idx {
-                                self.feed
-                                    .list_scroll_handle
-                                    .scroll_to_item(idx, ScrollStrategy::Center);
-                                self.ensure_feed_thumbnails_around(idx, cx);
-                            }
+                        ShortcutScrollTarget::Feed { display_idx } => {
+                            self.feed
+                                .list_scroll_handle
+                                .scroll_to_item(display_idx, ScrollStrategy::Center);
+                            self.ensure_feed_thumbnails_around(display_idx, cx);
                         }
                     }
                 }
@@ -4493,19 +4490,30 @@ impl ShellView {
     // Phase 4-4 購読フィード画面 `/feed` 配線・M6 ベンチマーク
     // =========================================================================
 
-    fn ensure_feed_thumbnails_around(&mut self, anchor: usize, cx: &mut Context<Self>) {
-        if self.active_tab != NavTab::Feed || self.feed.items.is_empty() {
+    fn ensure_feed_thumbnails_around(&mut self, display_anchor: usize, cx: &mut Context<Self>) {
+        if self.active_tab != NavTab::Feed || self.feed.display_rows.is_empty() {
             return;
         }
         if self.paths.isolated_perf && self.m6_bench.is_some() {
             return;
         }
-        let range = feed_prefetch_window(self.feed.items.len(), anchor, FEED_THUMB_PREFETCH_WINDOW);
-        let pending: Vec<(String, Option<String>)> = self.feed.items[range]
+        let range = feed_prefetch_window(
+            self.feed.display_rows.len(),
+            display_anchor,
+            FEED_THUMB_PREFETCH_WINDOW,
+        );
+        let pending: Vec<(String, Option<String>)> = self.feed.display_rows[range]
             .iter()
-            .map(|it| (it.video_id.clone(), it.thumbnail_url.clone()))
+            .filter_map(|row| match row {
+                FeedDisplayRow::Item { item_index } => self
+                    .feed
+                    .items
+                    .get(*item_index)
+                    .map(|it| (it.video_id.clone(), it.thumbnail_url.clone())),
+                FeedDisplayRow::ChannelHeader { .. } | FeedDisplayRow::LoadMore => None,
+            })
             .collect();
-        self.feed.last_prefetched_bucket = Some(anchor / FEED_PREFETCH_BUCKET_SIZE);
+        self.feed.last_prefetched_bucket = Some(display_anchor / FEED_PREFETCH_BUCKET_SIZE);
         for (video_id, thumb_url) in pending {
             self.ensure_thumbnail_fetch(&video_id, thumb_url.as_deref(), cx);
         }
@@ -4560,6 +4568,9 @@ impl ShellView {
                     }
                 }
                 Ok(Err(e)) => {
+                    if !view.feed.finish_reload_err(seq) {
+                        return;
+                    }
                     let msg = e.to_string();
                     if view.m6_bench.is_some() {
                         view.fail_m6_benchmark(&msg);
@@ -4569,8 +4580,12 @@ impl ShellView {
                         ToastKind::Danger,
                         cx,
                     );
+                    cx.notify();
                 }
                 Err(e) => {
+                    if !view.feed.finish_reload_err(seq) {
+                        return;
+                    }
                     let msg = e.to_string();
                     if view.m6_bench.is_some() {
                         view.fail_m6_benchmark(&msg);
@@ -4580,6 +4595,7 @@ impl ShellView {
                         ToastKind::Danger,
                         cx,
                     );
+                    cx.notify();
                 }
             });
         })
@@ -4587,12 +4603,12 @@ impl ShellView {
     }
 
     fn feed_load_more(&mut self, cx: &mut Context<Self>) {
+        if !self.feed.can_load_more() {
+            return;
+        }
         let Some(cursor) = self.feed.feed_cursor.clone() else {
             return;
         };
-        if self.feed.loading_more {
-            return;
-        }
         self.feed.loading_more = true;
         let seq = self.feed.load_seq;
         let filter = self.feed.build_filter(Some(cursor));
@@ -4606,12 +4622,13 @@ impl ShellView {
                 .spawn(async move { workflow::feed::list_feed(filter, &db, &ng).await })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                if view.feed.load_seq == seq {
-                    view.feed.loading_more = false;
+                if view.feed.load_seq != seq {
+                    return;
                 }
+                view.feed.loading_more = false;
                 match res {
                     Ok(Ok(items)) => {
-                        let prev_len = view.feed.items.len();
+                        let prev_len = view.feed.display_rows.len();
                         if view.feed.apply_load_more(seq, items) {
                             view.ensure_feed_thumbnails_around(prev_len, cx);
                         }
@@ -4639,11 +4656,10 @@ impl ShellView {
         .detach();
     }
 
-    fn feed_refresh_all(&mut self, cx: &mut Context<Self>) {
+    fn feed_refresh_meta(&mut self, cx: &mut Context<Self>) {
         let meta_seq = self.feed.bump_meta_seq();
         let db = self.db.clone();
         let rt = self.rt_handle.clone();
-        self.feed_load_items(cx);
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move {
@@ -4659,6 +4675,9 @@ impl ShellView {
                     }
                 }
                 Ok(Err(e)) => {
+                    if view.feed.meta_seq != meta_seq {
+                        return;
+                    }
                     let msg = e.to_string();
                     view.push_toast(
                         t_fmt(view.lang, "feed.failed", &[("message", &msg)]),
@@ -4667,6 +4686,9 @@ impl ShellView {
                     );
                 }
                 Err(e) => {
+                    if view.feed.meta_seq != meta_seq {
+                        return;
+                    }
                     let msg = e.to_string();
                     view.push_toast(
                         t_fmt(view.lang, "feed.failed", &[("message", &msg)]),
@@ -4677,6 +4699,11 @@ impl ShellView {
             });
         })
         .detach();
+    }
+
+    fn feed_refresh_all(&mut self, cx: &mut Context<Self>) {
+        self.feed_load_items(cx);
+        self.feed_refresh_meta(cx);
     }
 
     fn feed_subscribe(&mut self, cx: &mut Context<Self>) {
@@ -4791,7 +4818,6 @@ impl ShellView {
                 view.feed.unsubscribe_in_flight.remove(&ch_id);
                 match res {
                     Ok(Ok(())) => {
-                        view.feed.bump_meta_seq();
                         view.feed.remove_unsubscribed_channel(&ch_id);
                         for card in view.cards.values_mut() {
                             if let Some(c) = card.channel.as_mut() {
@@ -4805,7 +4831,7 @@ impl ShellView {
                             ToastKind::Info,
                             cx,
                         );
-                        view.feed_load_items(cx);
+                        view.feed_refresh_all(cx);
                     }
                     Ok(Err(e)) => {
                         let msg = e.to_string();
@@ -4850,7 +4876,6 @@ impl ShellView {
                 .await;
             let _ = this.update(cx, |view, cx| match res {
                 Ok(Ok(())) => {
-                    view.feed.bump_meta_seq();
                     if let Some(ch) = view
                         .feed
                         .channels
@@ -4859,6 +4884,7 @@ impl ShellView {
                     {
                         ch.category_id = category_id;
                     }
+                    view.feed_refresh_meta(cx);
                     if view.feed.filter_cat.is_some() {
                         view.feed_load_items(cx);
                     }
@@ -4907,12 +4933,12 @@ impl ShellView {
                 view.feed.create_cat_busy = false;
                 match res {
                     Ok(Ok(cat)) => {
-                        view.feed.bump_meta_seq();
                         let cat_name = cat.name.clone();
                         view.feed.categories.push(cat);
                         view.feed
                             .new_cat_input
                             .update(cx, |inp, cx| inp.set_text("", cx));
+                        view.feed_refresh_meta(cx);
                         view.push_toast(
                             t_fmt(view.lang, "feed.categoryAdded", &[("name", &cat_name)]),
                             ToastKind::Success,
@@ -5284,20 +5310,22 @@ impl ShellView {
             e_load_more.update(cx, |this, cx| this.feed_load_more(cx));
         });
 
-        let flat_list_el = if !self.feed.group_by_channel && !self.feed.items.is_empty() {
-            let item_count = self.feed.items.len() + usize::from(self.feed.feed_has_more);
+        let flat_list_el = if !self.feed.display_rows.is_empty() {
+            let item_count = self.feed.display_rows.len();
             let scroll_handle = self.feed.list_scroll_handle.clone();
-            let row_cbs_vlist = row_callbacks.clone();
-            let on_more_vlist = Rc::clone(&on_load_more);
+            let row_cbs_vlist = row_callbacks;
+            let on_more_vlist = on_load_more;
             let vlist = virtual_list(
                 "ytb-feed-virtual-list",
                 item_count,
                 &scroll_handle,
                 cx,
                 move |this, range, window, cx| {
-                    // 可視範囲バケットが変化したときのみイベント駆動でサムネイル先読みを予約する
-                    // （毎フレーム自動再取得は行わない）
-                    if !this.feed.items.is_empty() && range.start < this.feed.items.len() {
+                    // 可視範囲バケットが変化したときのみイベント駆動で表示順サムネイル先読みを予約する
+                    // （通常・グループ両モード共通、毎フレーム自動再取得は行わない）
+                    if !this.feed.display_rows.is_empty()
+                        && range.start < this.feed.display_rows.len()
+                    {
                         let bucket = range.start / FEED_PREFETCH_BUCKET_SIZE;
                         if this.feed.last_prefetched_bucket != Some(bucket) {
                             this.feed.last_prefetched_bucket = Some(bucket);
@@ -5338,22 +5366,34 @@ impl ShellView {
 
                     let mut out = Vec::with_capacity(range.len());
                     for idx in range {
-                        if let Some(item) = this.feed.items.get(idx) {
-                            out.push(render_feed_row(
-                                idx,
-                                item,
-                                &render_ctx,
-                                &row_cbs_vlist,
-                                Some(row_height),
-                            ));
-                        } else if this.feed.feed_has_more && idx == this.feed.items.len() {
-                            out.push(render_feed_load_more_row(
-                                this.feed.loading_more,
-                                row_height,
-                                this.theme,
-                                this.lang,
-                                Rc::clone(&on_more_vlist),
-                            ));
+                        match this.feed.display_rows.get(idx) {
+                            Some(FeedDisplayRow::ChannelHeader { title, count, .. }) => {
+                                out.push(render_feed_channel_header_row(
+                                    idx, title, *count, row_height, this.theme,
+                                ));
+                            }
+                            Some(FeedDisplayRow::Item { item_index }) => {
+                                if let Some(item) = this.feed.items.get(*item_index) {
+                                    out.push(render_feed_row(
+                                        idx,
+                                        item,
+                                        &render_ctx,
+                                        &row_cbs_vlist,
+                                        Some(row_height),
+                                    ));
+                                }
+                            }
+                            Some(FeedDisplayRow::LoadMore) => {
+                                out.push(render_feed_load_more_row(
+                                    this.feed.loading_more,
+                                    this.feed.reloading,
+                                    row_height,
+                                    this.theme,
+                                    this.lang,
+                                    Rc::clone(&on_more_vlist),
+                                ));
+                            }
+                            None => {}
                         }
                     }
                     out
@@ -5439,8 +5479,7 @@ impl ShellView {
                 }),
                 on_toggle_group_by_channel: Rc::new(move |_, cx| {
                     e_group.update(cx, |this, cx| {
-                        this.feed.group_by_channel = !this.feed.group_by_channel;
-                        this.feed.close_dropdown();
+                        this.feed.toggle_group_by_channel();
                         this.ensure_feed_thumbnails_around(0, cx);
                         cx.notify();
                     });
@@ -5457,8 +5496,6 @@ impl ShellView {
                 on_clear_channel_feed: Rc::new(move |_, cx| {
                     e_clr.update(cx, |this, cx| this.feed_clear_channel(cx));
                 }),
-                on_load_more,
-                row: row_callbacks,
             },
         )
     }

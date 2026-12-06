@@ -539,6 +539,82 @@ pub fn filter_channels_by_category(
     }
 }
 
+/// フィード仮想リストの 1 表示行（通常モード・チャンネル別グループモード共用）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FeedDisplayRow {
+    ChannelHeader {
+        channel_id: String,
+        title: String,
+        count: usize,
+    },
+    Item {
+        item_index: usize,
+    },
+    LoadMore,
+}
+
+/// 現在の表示モード（フラット / チャンネル別グループ）と `has_more` から仮想リスト用の表示行配列を構築する。
+pub fn build_feed_display_rows(
+    items: &[FeedItem],
+    group_by_channel: bool,
+    has_more: bool,
+) -> Vec<FeedDisplayRow> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let mut rows = if !group_by_channel {
+        (0..items.len())
+            .map(|item_index| FeedDisplayRow::Item { item_index })
+            .collect::<Vec<_>>()
+    } else {
+        let mut index_by_channel: HashMap<&str, usize> = HashMap::new();
+        let mut groups: Vec<(String, String, Vec<usize>)> = Vec::new();
+        for (idx, item) in items.iter().enumerate() {
+            if let Some(&g_idx) = index_by_channel.get(item.channel_id.as_str()) {
+                groups[g_idx].2.push(idx);
+            } else {
+                let g_idx = groups.len();
+                index_by_channel.insert(item.channel_id.as_str(), g_idx);
+                groups.push((
+                    item.channel_id.clone(),
+                    item.channel_title
+                        .clone()
+                        .unwrap_or_else(|| item.channel_id.clone()),
+                    vec![idx],
+                ));
+            }
+        }
+        let mut out = Vec::with_capacity(items.len() + groups.len() + usize::from(has_more));
+        for (channel_id, title, indices) in groups {
+            out.push(FeedDisplayRow::ChannelHeader {
+                channel_id,
+                title,
+                count: indices.len(),
+            });
+            for item_index in indices {
+                out.push(FeedDisplayRow::Item { item_index });
+            }
+        }
+        out
+    };
+    if has_more {
+        rows.push(FeedDisplayRow::LoadMore);
+    }
+    rows
+}
+
+/// 次ページ追記（「さらに読み込む」）を発火してよいか判定する。
+/// 再取得進行中や、現在フィルタと表示済み一覧のフィルタキー不一致時は旧カーソル混入を防ぐため `false`。
+pub fn can_load_more_feed(
+    has_cursor: bool,
+    loading_more: bool,
+    reloading: bool,
+    current_filter_key: &str,
+    items_filter_key: &str,
+) -> bool {
+    has_cursor && !loading_more && !reloading && current_filter_key == items_filter_key
+}
+
 /// 大量フィード（500 件以上）で `ImageCache`（LRU 上限 256 件）を溢れさせないための
 /// 可視ウィンドウ周辺のサムネイル先読み範囲（最大 `max_count` 件）を計算する。
 pub fn feed_prefetch_window(
@@ -924,5 +1000,60 @@ mod tests {
         assert_eq!(feed_prefetch_window(500, 495, 40), 460..500);
         assert_eq!(feed_prefetch_window(10, 5, 40), 0..10);
         assert_eq!(feed_prefetch_window(0, 0, 40), 0..0);
+    }
+
+    /// FD-09: `build_feed_display_rows` が通常・グループ両モードで仮想リスト行と末尾 LoadMore を正しく構築する。
+    #[test]
+    fn fd_09_build_feed_display_rows_flat_and_grouped() {
+        let items = vec![
+            item_with_channel("v1", "UC_B", Some("Beta"), false),
+            item_with_channel("v2", "UC_A", None, false),
+            item_with_channel("v3", "UC_B", Some("Beta"), true),
+        ];
+
+        assert!(build_feed_display_rows(&[], false, true).is_empty());
+
+        let flat = build_feed_display_rows(&items, false, true);
+        assert_eq!(
+            flat,
+            vec![
+                FeedDisplayRow::Item { item_index: 0 },
+                FeedDisplayRow::Item { item_index: 1 },
+                FeedDisplayRow::Item { item_index: 2 },
+                FeedDisplayRow::LoadMore,
+            ]
+        );
+
+        let grouped = build_feed_display_rows(&items, true, false);
+        assert_eq!(
+            grouped,
+            vec![
+                FeedDisplayRow::ChannelHeader {
+                    channel_id: "UC_B".into(),
+                    title: "Beta".into(),
+                    count: 2,
+                },
+                FeedDisplayRow::Item { item_index: 0 },
+                FeedDisplayRow::Item { item_index: 2 },
+                FeedDisplayRow::ChannelHeader {
+                    channel_id: "UC_A".into(),
+                    title: "UC_A".into(),
+                    count: 1,
+                },
+                FeedDisplayRow::Item { item_index: 1 },
+            ]
+        );
+    }
+
+    /// FD-10: `can_load_more_feed` は再取得中・追記中・カーソル不在・フィルタ切替直後の不一致時に false を返す。
+    #[test]
+    fn fd_10_can_load_more_feed_guards_reload_and_filter_mismatch() {
+        let key_a = feed_filter_key(true, None, FeedKindFilter::All, None);
+        let key_b = feed_filter_key(false, None, FeedKindFilter::All, None);
+        assert!(can_load_more_feed(true, false, false, &key_a, &key_a));
+        assert!(!can_load_more_feed(false, false, false, &key_a, &key_a));
+        assert!(!can_load_more_feed(true, true, false, &key_a, &key_a));
+        assert!(!can_load_more_feed(true, false, true, &key_a, &key_a));
+        assert!(!can_load_more_feed(true, false, false, &key_b, &key_a));
     }
 }
