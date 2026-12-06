@@ -514,7 +514,10 @@ mod tests {
 
         for needed in [min_bytes, min_bytes + 1, min_bytes + 3, min_bytes + 44] {
             let (word_len, buf_byte_len) = token_user_buffer_layout(needed).unwrap();
-            assert_eq!(buf_byte_len as usize, word_len * std::mem::size_of::<usize>());
+            assert_eq!(
+                buf_byte_len as usize,
+                word_len * std::mem::size_of::<usize>()
+            );
             assert!(buf_byte_len >= needed);
             let buf = vec![0usize; word_len];
             assert_eq!(

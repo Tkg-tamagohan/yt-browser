@@ -93,10 +93,7 @@ fn schedule_pending_restart(slot: &Mutex<Option<PathBuf>>, exe: PathBuf) -> Resu
     Ok(())
 }
 
-fn spawn_pending_restart_with<F>(
-    slot: &Mutex<Option<PathBuf>>,
-    spawner: F,
-) -> Result<bool, String>
+fn spawn_pending_restart_with<F>(slot: &Mutex<Option<PathBuf>>, spawner: F) -> Result<bool, String>
 where
     F: FnOnce(&Path) -> std::io::Result<()>,
 {
