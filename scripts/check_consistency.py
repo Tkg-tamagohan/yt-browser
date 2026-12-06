@@ -237,6 +237,18 @@ def strip_comments(text: str, suffix: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _skip_rust_raw_string(text: str, pos: int) -> int | None:
+    """`pos` が Rust の raw 文字列（`r"..."` / `r#"..."#` / `br#...` / `cr#...`）開始なら終端の次位置を返す。"""
+    if pos > 0 and (text[pos - 1].isalnum() or text[pos - 1] == "_"):
+        return None
+    m = re.match(r'(?:b|c)?r(#*)"', text[pos:])
+    if m is None:
+        return None
+    closer = '"' + m.group(1)
+    end = text.find(closer, pos + m.end())
+    return len(text) if end < 0 else end + len(closer)
+
+
 def find_call_open_paren(text: str, ident_end: int, rust: bool = False) -> int | None:
     """関数名直後（任意の空白とジェネリクス `<...>` または `:: <...>` 後）の `(` 位置を返す。
 
@@ -257,6 +269,11 @@ def find_call_open_paren(text: str, ident_end: int, rust: bool = False) -> int |
         i += 1
         while i < n and depth > 0:
             c = text[i]
+            if rust and c in "rbc":
+                raw_end = _skip_rust_raw_string(text, i)
+                if raw_end is not None:
+                    i = raw_end
+                    continue
             if c == "'" and rust:
                 if i + 2 < n and text[i + 2] == "'" and text[i + 1] != "\\":
                     i += 3
@@ -389,6 +406,11 @@ def split_call_args(text: str, open_paren: int, rust: bool) -> list[str]:
     n = len(text)
     while i < n:
         c = text[i]
+        if rust and c in "rbc":
+            raw_end = _skip_rust_raw_string(text, i)
+            if raw_end is not None:
+                i = raw_end
+                continue
         if c in "\"'`":
             if c == "'" and rust:
                 # char リテラルだけスキップ。'a / 'static はライフタイム
@@ -630,72 +652,58 @@ def check_i18n(setting_keys: set[str]) -> Findings:
 # ---------------------------------------------------------------------------
 
 _GPUI_I18N_CALL_RE = re.compile(r"\b(t|t_fmt)\b")
-_GPUI_PLACEHOLDER_RE = re.compile(r"\{([A-Za-z0-9_]+)\}")
-_GPUI_RUST_STR_LIT_RE = re.compile(r'"(?:[^"\\]|\\.)*"|r(#*)"[\s\S]*?"\1')
-_GPUI_BRANCH_BLOCK_LIT_RE = re.compile(r'\{\s*("(?:[^"\\]|\\.)*")\s*\}')
-_GPUI_MATCH_ARROW_LIT_RE = re.compile(
-    r'=>\s*("(?:[^"\\]|\\.)*")(?=\s*(?:,|\}|$))'
-)
-_GPUI_RETURN_LIT_RE = re.compile(r'\breturn\s+("(?:[^"\\]|\\.)*")\s*;')
-_GPUI_TAIL_LIT_RE = re.compile(r'(?:^|[;\}])\s*("(?:[^"\\]|\\.)*")\s*$')
-_GPUI_LABEL_KEY_FN_RE = re.compile(
-    r"\bfn\s+[A-Za-z0-9_]*label_key\s*\([^)]*\)\s*->\s*&'static\s+str\s*\{"
+_GPUI_PLACEHOLDER_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
+_GPUI_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_GPUI_MASK_STR_RE = re.compile(r'"[^"]*"')
+_GPUI_MASK_BLOCK_TAIL_LIT_RE = re.compile(r'(?:[\{;\}])\s*("[^"]*")\s*(?=\})')
+_GPUI_MASK_MATCH_ARROW_LIT_RE = re.compile(r'=>\s*("[^"]*")(?=\s*(?:,|\}|$))')
+_GPUI_MASK_RETURN_LIT_RE = re.compile(r'\breturn\s+("[^"]*")\s*;')
+_GPUI_KEY_FN_RE = re.compile(
+    r"\bfn\s+(?:label_key|[A-Za-z0-9_]+_key)\s*\([^)]*\)\s*->\s*&'static\s+str\s*\{"
 )
 _GPUI_LABEL_KEY_FIELD_RE = re.compile(
-    r'(?<![A-Za-z0-9_])label_key\s*:\s*("(?:[^"\\]|\\.)*")'
+    r'(?<![A-Za-z0-9_])label_key\s*:\s*("[^"]*")'
 )
 _GPUI_ACTION_LABEL_KEY_RE = re.compile(
-    r'(?<![A-Za-z0-9_])action_label_key\s*:\s*Some\(\s*("(?:[^"\\]|\\.)*")\s*\)'
+    r'(?<![A-Za-z0-9_])action_label_key\s*:\s*Some\(\s*("[^"]*")\s*\)'
 )
+
+
+def _strip_rust_tests_masked(raw: str) -> str:
+    """コメント・文字列中身・`#[cfg(test)]` 等の非本番ノードを行数維持で空白化したマスクを返す。"""
+    return _strip_cfg_test_items(_blank_rust_comments_and_strings(raw))
 
 
 def _strip_rust_tests_keep_strings(raw: str) -> str:
-    """文字列リテラルを保ったまま `#[cfg(test)]` 等の非本番ノードとコメントを除去する。
-
-    `rust_cycle_check._strip_cfg_test_items` は文字列リテラル空白化済みテキストを
-    前提とするため、`_blank_rust_comments_and_strings` の結果に対する差分を使って
-    元ソースの非本番ノード（テスト内文字列・文字リテラル全体を含む）のみを
-    行数維持で空白化し、その後に Rust コメントを除去する。
-    """
-    masked = _blank_rust_comments_and_strings(raw)
-    stripped_mask = _strip_cfg_test_items(masked)
-    if masked == stripped_mask or len(masked) != len(raw) or len(stripped_mask) != len(raw):
+    """文字列・文字リテラルを保ったまま `#[cfg(test)]` 等の非本番ノードとコメントを行数維持で除去する。"""
+    stripped_mask = _strip_rust_tests_masked(raw)
+    if len(stripped_mask) != len(raw):
         return strip_comments(raw, ".rs")
 
     out: list[str] = []
     i = 0
-    n = len(raw)
+    n = len(stripped_mask)
     while i < n:
-        m_ch = masked[i]
-        if m_ch == '"':
-            end = masked.find('"', i + 1)
+        ch = stripped_mask[i]
+        if ch == '"':
+            end = stripped_mask.find('"', i + 1)
             if end < 0:
-                if stripped_mask[i] != '"':
-                    out.extend("\n" if ch == "\n" else " " for ch in raw[i:])
-                else:
-                    out.append(raw[i:])
+                out.append(raw[i:])
                 break
-            if stripped_mask[i] != '"':
-                out.extend("\n" if ch == "\n" else " " for ch in raw[i : end + 1])
-            else:
-                out.append(raw[i : end + 1])
+            out.append(raw[i : end + 1])
             i = end + 1
             continue
-        if m_ch == "'" and stripped_mask[i] != "'":
+        if ch == "'":
             k = i + 1
-            while k < n and masked[k] in (" ", "\n"):
+            while k < n and stripped_mask[k] in (" ", "\n"):
                 k += 1
-            if k > i + 1 and k < n and masked[k] == "'" and stripped_mask[k] != "'":
-                out.extend("\n" if ch == "\n" else " " for ch in raw[i : k + 1])
+            if k > i + 1 and k < n and stripped_mask[k] == "'":
+                out.append(raw[i : k + 1])
                 i = k + 1
                 continue
-        ch = raw[i]
-        if m_ch != stripped_mask[i] and ch != "\n":
-            out.append(" ")
-        else:
-            out.append(ch)
+        out.append(ch)
         i += 1
-    return strip_comments("".join(out), ".rs")
+    return "".join(out)
 
 
 def _decode_rust_string_literal(token: str) -> str | None:
@@ -731,6 +739,21 @@ def _decode_rust_string_literal(token: str) -> str | None:
         if nxt in escapes:
             out.append(escapes[nxt])
             i += 2
+        elif nxt == "x" and i + 3 < n and re.fullmatch(r"[0-9a-fA-F]{2}", inner[i + 2 : i + 4]):
+            out.append(chr(int(inner[i + 2 : i + 4], 16)))
+            i += 4
+        elif nxt == "u" and i + 2 < n and inner[i + 2] == "{":
+            close = inner.find("}", i + 3)
+            if close > i + 3:
+                hex_digits = inner[i + 3 : close].replace("_", "")
+                if 1 <= len(hex_digits) <= 6 and re.fullmatch(r"[0-9a-fA-F]+", hex_digits):
+                    cp = int(hex_digits, 16)
+                    if 0 <= cp <= 0x10FFFF and not (0xD800 <= cp <= 0xDFFF):
+                        out.append(chr(cp))
+                        i = close + 1
+                        continue
+            out.append("\\u")
+            i += 2
         elif nxt == "\n" or (nxt == "\r" and i + 2 < n and inner[i + 2] == "\n"):
             # Rust の行継続エスケープ（`\` 直後の改行と後続空白を無視）
             i += 2 if nxt == "\n" else 3
@@ -742,34 +765,72 @@ def _decode_rust_string_literal(token: str) -> str | None:
     return "".join(out)
 
 
-def _single_rust_string_literal(expr: str) -> str | None:
-    """引数式全体が単一の Rust 文字列リテラルならデコード済み文字列を返す。"""
-    s = expr.strip()
-    if not s:
-        return None
-    m = _GPUI_RUST_STR_LIT_RE.fullmatch(s)
-    if not m:
-        return None
-    return _decode_rust_string_literal(s)
+def _extract_gpui_placeholders(template: str) -> tuple[set[str], list[str]]:
+    """`i18n.rs::format_placeholders` と同じ走査規則で `{...}` を抽出・検証する。
+
+    戻り値は `(有効なプレースホルダ名集合, 不正構文一覧)`。
+    """
+    valid: set[str] = set()
+    invalid: list[str] = []
+    rest = template
+    while True:
+        open_idx = rest.find("{")
+        if open_idx < 0:
+            break
+        after_open = rest[open_idx + 1 :]
+        close_idx = after_open.find("}")
+        if close_idx < 0:
+            invalid.append("未閉鎖の '{'")
+            break
+        name = after_open[:close_idx]
+        if _GPUI_PLACEHOLDER_NAME_RE.fullmatch(name):
+            valid.add(name)
+        else:
+            invalid.append(f"{{{name}}}")
+        rest = after_open[close_idx + 1 :]
+    return valid, invalid
+
+
+def _split_masked_call_arg_spans(code: str, open_paren: int) -> list[tuple[int, int]]:
+    """空白化済み Rust マスク `code` 上で呼び出し引数の `(start, end)` スパン一覧を返す。"""
+    spans: list[tuple[int, int]] = []
+    depth = 1
+    start = open_paren + 1
+    i = start
+    n = len(code)
+    while i < n:
+        c = code[i]
+        if c == '"':
+            q = code.find('"', i + 1)
+            i = n if q < 0 else q + 1
+            continue
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+            if depth == 0:
+                spans.append((start, i))
+                return spans
+        elif c == "," and depth == 1:
+            spans.append((start, i))
+            start = i + 1
+        i += 1
+    return spans
 
 
 def _find_rust_matching_delim(
     text: str, open_idx: int, open_ch: str, close_ch: str
 ) -> int | None:
-    """コメント除去済み Rust コード上で `open_idx` に対応する閉じ括弧位置を返す。"""
+    """Rust コード（生コードまたは空白化マスク）上で `open_idx` に対応する閉じ括弧位置を返す。"""
     depth = 0
     i = open_idx
     n = len(text)
     while i < n:
         c = text[i]
-        if c == "r" and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
-            raw_m = re.match(r'r(#*)"', text[i:])
-            if raw_m is not None:
-                closer = '"' + raw_m.group(1)
-                end = text.find(closer, i + raw_m.end())
-                if end < 0:
-                    return None
-                i = end + len(closer)
+        if c in "rbc":
+            raw_end = _skip_rust_raw_string(text, i)
+            if raw_end is not None:
+                i = raw_end
                 continue
         if c == '"':
             i += 1
@@ -802,33 +863,30 @@ def _find_rust_matching_delim(
 
 
 def _parse_gpui_message_table(
-    text: str, const_name: str
+    code: str, raw: str, const_name: str
 ) -> list[tuple[str, str]] | None:
-    """`i18n.rs` 内の `JA_MESSAGES` / `EN_MESSAGES` から `(key, value)` 一覧を抽出する。"""
-    m = re.search(rf"\bconst\s+{re.escape(const_name)}\b[^=]*=\s*&\s*\[", text)
+    """`i18n.rs` の空白化マスク `code` と原本 `raw` から `(key, value)` 一覧を抽出する。"""
+    m = re.search(rf"\bconst\s+{re.escape(const_name)}\b[^=]*=\s*&\s*\[", code)
     if not m:
         return None
     open_bracket = m.end() - 1
-    close_bracket = _find_rust_matching_delim(text, open_bracket, "[", "]")
+    close_bracket = _find_rust_matching_delim(code, open_bracket, "[", "]")
     if close_bracket is None:
         return None
-    body = text[open_bracket + 1 : close_bracket]
 
     entries: list[tuple[str, str]] = []
-    i = 0
-    n = len(body)
-    while i < n:
-        open_paren = body.find("(", i)
+    i = open_bracket + 1
+    while i < close_bracket:
+        open_paren = code.find("(", i, close_bracket)
         if open_paren < 0:
             break
-        close_paren = _find_rust_matching_delim(body, open_paren, "(", ")")
-        if close_paren is None:
+        close_paren = _find_rust_matching_delim(code, open_paren, "(", ")")
+        if close_paren is None or close_paren >= close_bracket:
             break
-        tuple_body = body[open_paren + 1 : close_paren]
-        lits = list(_GPUI_RUST_STR_LIT_RE.finditer(tuple_body))
+        lits = list(_GPUI_MASK_STR_RE.finditer(code, open_paren + 1, close_paren))
         if len(lits) >= 2:
-            key = _decode_rust_string_literal(lits[0].group(0))
-            val = _decode_rust_string_literal(lits[1].group(0))
+            key = _decode_rust_string_literal(raw[lits[0].start() : lits[0].end()])
+            val = _decode_rust_string_literal(raw[lits[1].start() : lits[1].end()])
             if key is not None and val is not None:
                 entries.append((key, val))
         i = close_paren + 1
@@ -848,7 +906,7 @@ def _is_gpui_i18n_call(text: str, ident_start: int) -> bool:
         prefix = text[: j - 1]
         return bool(
             re.search(
-                r"(?:^|[^A-Za-z0-9_])(?:(?:crate|super|self)\s*::\s*)?i18n\s*$",
+                r"(?:^|[^A-Za-z0-9_:])(?:(?:crate|super|self)\s*::\s*)*i18n\s*$",
                 prefix,
             )
         )
@@ -861,46 +919,147 @@ def _is_gpui_i18n_call(text: str, ident_start: int) -> bool:
     return True
 
 
-def _extract_gpui_branch_keys(expr: str) -> list[str]:
-    """`if` / `match` の単純分岐式から返却候補の文字列リテラルのみ抽出する。"""
-    if not re.match(r"^\s*(?:if|match)\b", expr):
+def _decode_single_masked_literal(
+    code: str, raw: str, start: int, end: int
+) -> str | None:
+    """`code[start:end]` が空白を除いて単一の文字列リテラルなら `raw` からデコードする。"""
+    s, e = start, end
+    while s < e and code[s].isspace():
+        s += 1
+    while e > s and code[e - 1].isspace():
+        e -= 1
+    if s >= e:
+        return None
+    if _GPUI_MASK_STR_RE.fullmatch(code, s, e) is None:
+        return None
+    return _decode_rust_string_literal(raw[s:e])
+
+
+def _extract_gpui_branch_keys_masked(
+    code: str, raw: str, start: int, end: int
+) -> list[str]:
+    """空白化マスク `code[start:end]` が `if` / `match` 分岐式なら返却リテラルを `raw` から抽出する。"""
+    if not re.match(r"^\s*(?:if|match)\b", code[start:end]):
         return []
     found: list[tuple[int, str]] = []
     seen_spans: set[tuple[int, int]] = set()
-    for pattern in (_GPUI_BRANCH_BLOCK_LIT_RE, _GPUI_MATCH_ARROW_LIT_RE):
-        for m in pattern.finditer(expr):
+    for pattern in (_GPUI_MASK_BLOCK_TAIL_LIT_RE, _GPUI_MASK_MATCH_ARROW_LIT_RE):
+        for m in pattern.finditer(code, start, end):
             span = m.span(1)
             if span in seen_spans:
                 continue
             seen_spans.add(span)
-            decoded = _decode_rust_string_literal(m.group(1))
+            decoded = _decode_rust_string_literal(raw[span[0] : span[1]])
             if decoded is not None:
                 found.append((span[0], decoded))
     found.sort(key=lambda item: item[0])
     return [key for _, key in found]
 
 
+def _is_rust_pos_visible_at(code: str, start: int, end: int) -> bool:
+    """空白化マスク `code` 上で `start` の宣言が `end` の位置で字句スコープ上可視か判定する。"""
+    depth = 0
+    i = start
+    while i < end:
+        c = code[i]
+        if c == '"':
+            q = code.find('"', i + 1, end)
+            if q < 0:
+                break
+            i = q + 1
+            continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth < 0:
+                return False
+        i += 1
+    return True
+
+
+def _extract_rust_stmt_rhs_span(
+    code: str, rhs_start: int, limit: int
+) -> tuple[int, int] | None:
+    """空白化マスク `code` 上で `rhs_start` からトップレベル `;` までの右辺スパンを返す。"""
+    depth = 0
+    i = rhs_start
+    while i < limit:
+        c = code[i]
+        if c == '"':
+            q = code.find('"', i + 1, limit)
+            if q < 0:
+                return None
+            i = q + 1
+            continue
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            if depth == 0:
+                return None
+            depth -= 1
+        elif c == ";" and depth == 0:
+            return (rhs_start, i)
+        i += 1
+    return None
+
+
+def _resolve_local_let_key_expr(
+    code: str, raw: str, call_start: int, ident: str
+) -> list[str]:
+    """呼び出し位置より手前で可視な直近 `let <ident> = ...;` 束縛から静的キー候補を解決する。"""
+    pat = re.compile(
+        rf"\blet\s+(?:mut\s+)?{re.escape(ident)}(?:\s*:\s*[^=;]+)?\s*="
+    )
+    matches = list(pat.finditer(code, 0, call_start))
+    for m in reversed(matches):
+        if not _is_rust_pos_visible_at(code, m.start(), call_start):
+            continue
+        rhs_span = _extract_rust_stmt_rhs_span(code, m.end(), call_start)
+        if rhs_span is None:
+            return []
+        single = _decode_single_masked_literal(code, raw, rhs_span[0], rhs_span[1])
+        if single is not None:
+            return [single]
+        return _extract_gpui_branch_keys_masked(code, raw, rhs_span[0], rhs_span[1])
+    return []
+
+
 def _extract_t_fmt_arg_names(arg_expr: str) -> set[str] | None:
     """`t_fmt` の第 3 引数が明示配列リテラル `&[("name", ...)]` なら名集合を返す。"""
-    m = re.match(r"^\s*&\s*\[([\s\S]*)\]\s*$", arg_expr)
+    masked = _blank_rust_comments_and_strings(arg_expr)
+    if len(masked) != len(arg_expr):
+        return None
+    m = re.match(r"^\s*&\s*\[([\s\S]*)\]\s*$", masked)
     if not m:
         return None
-    inner = m.group(1).strip()
-    if not inner:
+    inner_start, inner_end = m.span(1)
+    if not masked[inner_start:inner_end].strip():
         return set()
-    wrapped = f"({inner})"
-    elems = split_call_args(wrapped, 0, rust=True)
+    wrapped_mask = "(" + masked[inner_start:inner_end] + ")"
+    wrapped_raw = "(" + arg_expr[inner_start:inner_end] + ")"
+    elem_spans = _split_masked_call_arg_spans(wrapped_mask, 0)
     names: set[str] = set()
-    for elem in elems:
-        item = elem.strip()
-        if not item:
+    for es, ee in elem_spans:
+        s, e = es, ee
+        while s < e and wrapped_mask[s].isspace():
+            s += 1
+        while e > s and wrapped_mask[e - 1].isspace():
+            e -= 1
+        if s >= e:
             continue
-        if not (item.startswith("(") and item.endswith(")")):
+        if not (wrapped_mask[s] == "(" and wrapped_mask[e - 1] == ")"):
             return None
-        pair = split_call_args(item, 0, rust=True)
-        if len(pair) < 2:
+        pair_spans = _split_masked_call_arg_spans(wrapped_mask, s)
+        if pair_spans and not wrapped_mask[pair_spans[-1][0] : pair_spans[-1][1]].strip():
+            pair_spans = pair_spans[:-1]
+        if len(pair_spans) != 2:
             return None
-        key_name = _single_rust_string_literal(pair[0])
+        if not wrapped_mask[pair_spans[1][0] : pair_spans[1][1]].strip():
+            return None
+        key_name = _decode_single_masked_literal(
+            wrapped_mask, wrapped_raw, pair_spans[0][0], pair_spans[0][1]
+        )
         if key_name is None:
             return None
         names.add(key_name)
@@ -916,9 +1075,10 @@ def check_gpui_i18n(root: Path = ROOT) -> Findings:
         f.error(f"GPUI i18n 定義ファイルが見つからない: {i18n_rs}")
         return f
 
-    i18n_text = _strip_rust_tests_keep_strings(read_text(i18n_rs))
-    ja_entries = _parse_gpui_message_table(i18n_text, "JA_MESSAGES")
-    en_entries = _parse_gpui_message_table(i18n_text, "EN_MESSAGES")
+    i18n_raw = read_text(i18n_rs)
+    i18n_code = _strip_rust_tests_masked(i18n_raw)
+    ja_entries = _parse_gpui_message_table(i18n_code, i18n_raw, "JA_MESSAGES")
+    en_entries = _parse_gpui_message_table(i18n_code, i18n_raw, "EN_MESSAGES")
     if not ja_entries:
         f.error("crates/ytb-gpui/src/i18n.rs の JA_MESSAGES からキーを抽出できない")
         return f
@@ -955,8 +1115,16 @@ def check_gpui_i18n(root: Path = ROOT) -> Findings:
 
     ja_placeholders: dict[str, set[str]] = {}
     for k in sorted(ja_keys & en_keys):
-        ja_ph = set(_GPUI_PLACEHOLDER_RE.findall(ja_map[k]))
-        en_ph = set(_GPUI_PLACEHOLDER_RE.findall(en_map[k]))
+        ja_ph, ja_bad = _extract_gpui_placeholders(ja_map[k])
+        en_ph, en_bad = _extract_gpui_placeholders(en_map[k])
+        if ja_bad:
+            f.error(
+                f"JA_MESSAGES のキー `{k}` に不正なプレースホルダ構文がある: {ja_bad}"
+            )
+        if en_bad:
+            f.error(
+                f"EN_MESSAGES のキー `{k}` に不正なプレースホルダ構文がある: {en_bad}"
+            )
         ja_placeholders[k] = ja_ph
         if ja_ph != en_ph:
             f.error(
@@ -975,78 +1143,116 @@ def check_gpui_i18n(root: Path = ROOT) -> Findings:
             if path.is_relative_to(root)
             else str(path)
         )
-        text = _strip_rust_tests_keep_strings(read_text(path))
+        raw = read_text(path)
+        code = _strip_rust_tests_masked(raw)
+        if len(code) != len(raw):
+            continue
         file_refs: list[tuple[int, str]] = []
         seen_ref_keys: set[tuple[int, str]] = set()
 
         def record_ref(offset: int, key: str) -> None:
-            line_no = text.count("\n", 0, offset) + 1
+            line_no = code.count("\n", 0, offset) + 1
             entry = (line_no, key)
             if entry not in seen_ref_keys:
                 seen_ref_keys.add(entry)
                 file_refs.append(entry)
 
         # 1. 直接呼び出し t(...) / t_fmt(...) とプレースホルダ整合
-        for m in _GPUI_I18N_CALL_RE.finditer(text):
-            if not _is_gpui_i18n_call(text, m.start()):
+        for m in _GPUI_I18N_CALL_RE.finditer(code):
+            if not _is_gpui_i18n_call(code, m.start()):
                 continue
-            open_paren = find_call_open_paren(text, m.end(), rust=True)
+            open_paren = find_call_open_paren(code, m.end(), rust=True)
             if open_paren is None:
                 continue
-            args = split_call_args(text, open_paren, rust=True)
-            if len(args) < 2:
+            arg_spans = _split_masked_call_arg_spans(code, open_paren)
+            if len(arg_spans) < 2:
                 continue
             fn_name = m.group(1)
-            key_expr = args[1]
-            single_key = _single_rust_string_literal(key_expr)
+            a1_s, a1_e = arg_spans[1]
+            single_key = _decode_single_masked_literal(code, raw, a1_s, a1_e)
+            resolved_keys: list[str]
             if single_key is not None:
-                record_ref(m.start(), single_key)
-                if fn_name == "t_fmt" and len(args) >= 3 and single_key in ja_placeholders:
-                    provided = _extract_t_fmt_arg_names(args[2])
-                    if provided is not None:
-                        expected = ja_placeholders[single_key]
-                        missing = sorted(expected - provided)
-                        extra = sorted(provided - expected)
-                        if missing or extra:
-                            line_no = text.count("\n", 0, m.start()) + 1
-                            details: list[str] = []
-                            if missing:
-                                details.append(f"不足={missing}")
-                            if extra:
-                                details.append(f"余剰={extra}")
-                            f.error(
-                                f"{rel}:{line_no}: t_fmt(`{single_key}`) の "
-                                f"プレースホルダが不整合（{', '.join(details)}）"
-                            )
+                resolved_keys = [single_key]
             else:
-                for branch_key in _extract_gpui_branch_keys(key_expr):
-                    record_ref(m.start(), branch_key)
+                branch_keys = _extract_gpui_branch_keys_masked(code, raw, a1_s, a1_e)
+                if branch_keys:
+                    resolved_keys = branch_keys
+                else:
+                    ident_candidate = code[a1_s:a1_e].strip()
+                    if _GPUI_IDENT_RE.fullmatch(ident_candidate):
+                        resolved_keys = _resolve_local_let_key_expr(
+                            code, raw, m.start(), ident_candidate
+                        )
+                    else:
+                        resolved_keys = []
 
-        # 2. 間接参照: fn *label_key(...) -> &'static str { ... }
-        for m in _GPUI_LABEL_KEY_FN_RE.finditer(text):
+            for k in resolved_keys:
+                record_ref(m.start(), k)
+
+            line_no = code.count("\n", 0, m.start()) + 1
+            defined_resolved = [k for k in resolved_keys if k in ja_placeholders]
+            if fn_name == "t":
+                for k in defined_resolved:
+                    expected = ja_placeholders[k]
+                    if expected:
+                        f.error(
+                            f"{rel}:{line_no}: プレースホルダ {sorted(expected)} を持つキー "
+                            f"`{k}` を t_fmt ではなく t で参照している"
+                        )
+            elif (
+                fn_name == "t_fmt"
+                and len(arg_spans) >= 3
+                and resolved_keys
+                and len(defined_resolved) == len(resolved_keys)
+            ):
+                a2_s, a2_e = arg_spans[2]
+                provided = _extract_t_fmt_arg_names(raw[a2_s:a2_e])
+                if provided is not None:
+                    union_expected: set[str] = set()
+                    for k in defined_resolved:
+                        union_expected |= ja_placeholders[k]
+                    missing = sorted(union_expected - provided)
+                    extra = sorted(provided - union_expected)
+                    if missing or extra:
+                        key_label = (
+                            f"`{defined_resolved[0]}`"
+                            if len(defined_resolved) == 1
+                            else "/".join(f"`{k}`" for k in defined_resolved)
+                        )
+                        details: list[str] = []
+                        if missing:
+                            details.append(f"不足={missing}")
+                        if extra:
+                            details.append(f"余剰={extra}")
+                        f.error(
+                            f"{rel}:{line_no}: t_fmt({key_label}) の "
+                            f"プレースホルダが不整合（{', '.join(details)}）"
+                        )
+
+        # 2. 間接参照: fn *_key(...) -> &'static str { ... }（label_key 含む）
+        for m in _GPUI_KEY_FN_RE.finditer(code):
             open_brace = m.end() - 1
-            close_brace = _find_rust_matching_delim(text, open_brace, "{", "}")
+            close_brace = _find_rust_matching_delim(code, open_brace, "{", "}")
             if close_brace is None:
                 continue
-            fn_block = text[open_brace : close_brace + 1]
-            fn_inner = text[open_brace + 1 : close_brace]
-            for pat, base_off, target in (
-                (_GPUI_MATCH_ARROW_LIT_RE, open_brace + 1, fn_inner),
-                (_GPUI_BRANCH_BLOCK_LIT_RE, open_brace, fn_block),
-                (_GPUI_RETURN_LIT_RE, open_brace + 1, fn_inner),
-                (_GPUI_TAIL_LIT_RE, open_brace + 1, fn_inner),
+            for pat, s_pos, e_pos in (
+                (_GPUI_MASK_MATCH_ARROW_LIT_RE, open_brace + 1, close_brace),
+                (_GPUI_MASK_BLOCK_TAIL_LIT_RE, open_brace, close_brace + 1),
+                (_GPUI_MASK_RETURN_LIT_RE, open_brace + 1, close_brace),
             ):
-                for lm in pat.finditer(target):
-                    decoded = _decode_rust_string_literal(lm.group(1))
+                for lm in pat.finditer(code, s_pos, e_pos):
+                    lit_s, lit_e = lm.span(1)
+                    decoded = _decode_rust_string_literal(raw[lit_s:lit_e])
                     if decoded is not None:
-                        record_ref(base_off + lm.start(1), decoded)
+                        record_ref(lit_s, decoded)
 
         # 3. 間接参照: label_key: "..." / action_label_key: Some("...")
         for pat in (_GPUI_LABEL_KEY_FIELD_RE, _GPUI_ACTION_LABEL_KEY_RE):
-            for m in pat.finditer(text):
-                decoded = _decode_rust_string_literal(m.group(1))
+            for m in pat.finditer(code):
+                lit_s, lit_e = m.span(1)
+                decoded = _decode_rust_string_literal(raw[lit_s:lit_e])
                 if decoded is not None:
-                    record_ref(m.start(1), decoded)
+                    record_ref(lit_s, decoded)
 
         checked_refs += len(file_refs)
         for line_no, key in file_refs:

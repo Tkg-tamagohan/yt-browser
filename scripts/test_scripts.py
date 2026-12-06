@@ -2688,6 +2688,205 @@ fn db_bad_01_without_attr() {}
             self.assertEqual(res.worst(), cdc.ERROR)
             self.assertIn("見つからない", "\n".join(msg for _, msg in res.items))
 
+    def test_sc06_gpui_i18n_local_let_and_key_fn_and_stmt_tail(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write_gpui_i18n_fixture(
+                root,
+                extra_files={
+                    "logic/indirect.rs": (
+                        "pub fn wait_add_outcome_key(code: u8) -> &'static str {\n"
+                        "    match code {\n"
+                        '        0 => "a.b",\n'
+                        '        1 => { let _ = 1; "missing.stmt_match" },\n'
+                        '        _ => "missing.outcome",\n'
+                        "    }\n"
+                        "}\n"
+                        "fn render(lang: Language, cond: bool, n: u8) {\n"
+                        '    let k_if = if cond { "missing.let_if" } else { "a.b" };\n'
+                        "    let _ = t(lang, k_if);\n"
+                        '    let k_match = match n { 0 => "a.b", _ => "missing.let_match" };\n'
+                        "    let _ = t(lang, k_match);\n"
+                        '    let k_fmt = if cond { "a.fmt" } else { "a.fmt" };\n'
+                        '    let _ = t_fmt(lang, k_fmt, &[("wrong", "1")]);\n'
+                        '    let _ = t(lang, if cond { let _ = 1; "missing.stmt_if" } else { "a.b" });\n'
+                        "}\n"
+                    ),
+                    "logic/scoping_ok.rs": (
+                        "fn scoped(lang: Language, cond: bool, dyn_k: &str) {\n"
+                        "    {\n"
+                        '        let dyn_k = if cond { "missing.sibling" } else { "a.b" };\n'
+                        "        let _ = dyn_k;\n"
+                        "    }\n"
+                        "    let _ = t(lang, dyn_k);\n"
+                        '    let shadowed = if cond { "missing.outer" } else { "a.b" };\n'
+                        "    let _ = shadowed;\n"
+                        "    {\n"
+                        "        let shadowed = get_dynamic();\n"
+                        "        let _ = t(lang, shadowed);\n"
+                        "    }\n"
+                        "}\n"
+                    ),
+                },
+            )
+            res = cdc.check_gpui_i18n(root)
+            self.assertEqual(res.worst(), cdc.ERROR)
+            error_msgs = [msg for lvl, msg in res.items if lvl == cdc.ERROR]
+            joined = "\n".join(error_msgs)
+            expected_tokens = (
+                "`missing.stmt_match`",
+                "`missing.outcome`",
+                "`missing.let_if`",
+                "`missing.let_match`",
+                "`missing.stmt_if`",
+                "不足=['name'], 余剰=['wrong']",
+            )
+            self.assertEqual(len(error_msgs), len(expected_tokens), error_msgs)
+            for token in expected_tokens:
+                self.assertIn(token, joined)
+            self.assertNotIn("missing.sibling", joined)
+            self.assertNotIn("missing.outer", joined)
+
+    def test_sc06_gpui_i18n_raw_string_args_and_module_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write_gpui_i18n_fixture(
+                root,
+                extra_files={
+                    "pages/raw_args.rs": (
+                        "fn render(lang: Language) {\n"
+                        '    let _ = t_fmt(lang, "a.fmt", &[("wrong_ph", r"C:\\data\\")]);\n'
+                        '    let _ = t(Language::from_setting(Some(r#"foo" ) bar"#)), "missing.after_raw");\n'
+                        '    let _ = t_fmt(lang, "a.fmt", &[("name", r#"foo"] , bar"#), ("extra_ph", "1")]);\n'
+                        '    let _ = other_mod::i18n::t(lang, "ignored.other_mod");\n'
+                        '    let _ = super::super::i18n::t(lang, "missing.super_i18n");\n'
+                        "}\n"
+                        "fn sample_key(flag: bool) -> &'static str {\n"
+                        '    let _b = br#"}"#;\n'
+                        '    let _c = cr#"}"#;\n'
+                        '    if flag { "a.b" } else { "a.c" }\n'
+                        "}\n"
+                    ),
+                },
+            )
+            res = cdc.check_gpui_i18n(root)
+            self.assertEqual(res.worst(), cdc.ERROR)
+            error_msgs = [msg for lvl, msg in res.items if lvl == cdc.ERROR]
+            joined = "\n".join(error_msgs)
+            self.assertEqual(len(error_msgs), 4, error_msgs)
+            self.assertIn("不足=['name'], 余剰=['wrong_ph']", joined)
+            self.assertIn("`missing.after_raw`", joined)
+            self.assertIn("余剰=['extra_ph']", joined)
+            self.assertIn("`missing.super_i18n`", joined)
+            self.assertNotIn("ignored.other_mod", joined)
+
+        # 3 要素タプルを明示配列として誤認せずスキップすること
+        self.assertIsNone(
+            cdc._extract_t_fmt_arg_names('&[("name", "1", "unexpected")]')
+        )
+        self.assertEqual(
+            cdc._extract_t_fmt_arg_names('&[("name", "1",),]'),
+            {"name"},
+        )
+
+    def test_sc06_gpui_i18n_unicode_escapes_invalid_ph_and_t_misuse(self) -> None:
+        # Unicode / 16 進エスケープはデコードされ、{2026} をプレースホルダ誤認しない
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write_gpui_i18n_fixture(
+                root,
+                ja_entries=(
+                    ("a.b", "読み込み中\\u{2026}\\x21"),
+                    ("a.fmt", "値: {name}"),
+                    ("a.multi", "範囲: {min}〜{max}"),
+                ),
+                en_entries=(
+                    ("a.b", "Loading\\u{2026}\\x21"),
+                    ("a.fmt", "Value: {name}"),
+                    ("a.multi", "Range: {min}-{max}"),
+                ),
+                extra_files={
+                    "pages/ok.rs": (
+                        "fn f(lang: Language, cond: bool) {\n"
+                        '    let _ = t(lang, "a.b");\n'
+                        '    let _ = t_fmt(lang, if cond { "a.fmt" } else { "a.multi" }, &[("name", "v"), ("min", "1"), ("max", "9")]);\n'
+                        "}\n"
+                    ),
+                },
+            )
+            res = cdc.check_gpui_i18n(root)
+            self.assertEqual(res.worst(), cdc.OK, res.items)
+
+        # 不正なプレースホルダ構文（ハイフン・空・未閉鎖）を辞書検証で検出
+        for case_name, bad_val in (
+            ("hyphen", "値: {video-id}"),
+            ("empty", "値: {}"),
+            ("unclosed", "値: {name"),
+        ):
+            with self.subTest(invalid_placeholder=case_name):
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    self._write_gpui_i18n_fixture(
+                        root,
+                        ja_entries=(("a.bad", bad_val),),
+                        en_entries=(("a.bad", "Valid"),),
+                    )
+                    res = cdc.check_gpui_i18n(root)
+                    self.assertEqual(res.worst(), cdc.ERROR)
+                    self.assertIn(
+                        "不正なプレースホルダ構文",
+                        "\n".join(msg for lvl, msg in res.items if lvl == cdc.ERROR),
+                    )
+
+        # プレースホルダ必須キーへの t() 誤用と分岐 t_fmt() の不足検出
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write_gpui_i18n_fixture(
+                root,
+                extra_files={
+                    "pages/misuse.rs": (
+                        "fn f(lang: Language, cond: bool) {\n"
+                        '    let _ = t(lang, "a.fmt");\n'
+                        '    let _ = t(lang, if cond { "a.b" } else { "a.fmt" });\n'
+                        '    let _ = t_fmt(lang, if cond { "a.fmt" } else { "a.multi" }, &[("name", "v")]);\n'
+                        "}\n"
+                    ),
+                },
+            )
+            res = cdc.check_gpui_i18n(root)
+            self.assertEqual(res.worst(), cdc.ERROR)
+            error_msgs = [msg for lvl, msg in res.items if lvl == cdc.ERROR]
+            joined = "\n".join(error_msgs)
+            self.assertEqual(len(error_msgs), 3, error_msgs)
+            self.assertIn("t_fmt ではなく t で参照している", joined)
+            self.assertIn("不足=['max', 'min']", joined)
+
+    def test_sc06_gpui_i18n_block_comment_line_numbers_and_nesting(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write_gpui_i18n_fixture(
+                root,
+                extra_files={
+                    "pages/comments.rs": (
+                        "/*\n"
+                        " * 複数行ブロックコメント\n"
+                        " * /* ネスト内側コメント */ t(lang, \"missing.in.nested\")\n"
+                        " */\n"
+                        "fn f(lang: Language) {\n"
+                        '    let _ = t(lang, "a.b");\n'
+                        '    let _ = t(lang, "missing.on.line7");\n'
+                        "}\n"
+                    ),
+                },
+            )
+            res = cdc.check_gpui_i18n(root)
+            self.assertEqual(res.worst(), cdc.ERROR)
+            error_msgs = [msg for lvl, msg in res.items if lvl == cdc.ERROR]
+            self.assertEqual(len(error_msgs), 1, error_msgs)
+            self.assertIn("pages/comments.rs:7:", error_msgs[0])
+            self.assertIn("`missing.on.line7`", error_msgs[0])
+            self.assertNotIn("missing.in.nested", error_msgs[0])
+
 
 def _ws_send_frame(conn: socket.socket, opcode: int, payload: bytes) -> None:
     n = len(payload)
