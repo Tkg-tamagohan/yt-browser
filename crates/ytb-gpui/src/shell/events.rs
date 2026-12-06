@@ -1,0 +1,362 @@
+//! コアイベント処理（`handle_core_event`）および deep link 処理（`handle_open_url_item`）。
+
+use std::sync::Arc;
+
+use gpui::{Context, SharedString};
+use ytb_core::deep_link::OpenUrlItem;
+use ytb_core::model::{
+    FeedNewItems, FeedReadUpdated, FeedStatus, LiveWaitStatus, PlayerEnded, PlayerState,
+    SettingChanged,
+};
+use ytb_core::mpv::{pip_default_enabled, SETTING_PIP_DEFAULT};
+use ytb_core::sponsor::SETTING_SHOW_SEGMENTS;
+use ytb_core::util::setting_off_disabled;
+use ytb_core::workflow;
+
+use crate::components::toast::{ToastAction, ToastKind};
+use crate::i18n::{t, t_fmt};
+use crate::logic::deeplink::{parse_open_url, OpenTarget};
+use crate::logic::feed::{player_navigate_on_play, SETTING_PLAYER_NAVIGATE_ON_PLAY};
+use crate::logic::livewait::format_wait_status_toast;
+use crate::logic::playback_error::{
+    resolve_playback_error_notice, PlaybackErrorActionKind, PLAYBACK_ERROR_TOAST_DURATION,
+};
+use crate::logic::shortcuts::{shortcuts_enabled, SETTING_UI_SHORTCUTS};
+
+use super::{NavTab, PlayerIdEvent, ShellView, SponsorSegmentsEvent, SponsorSkippedEvent};
+
+impl ShellView {
+    // =========================================================================
+    // コアイベント処理
+    // =========================================================================
+
+    pub(super) fn handle_core_event(
+        &mut self,
+        event: &str,
+        payload: serde_json::Value,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            "app://open_url" => {
+                if let Ok(item) = serde_json::from_value::<OpenUrlItem>(payload) {
+                    self.handle_open_url_item(item, cx);
+                }
+            }
+            "player://state" => {
+                if let Ok(state) = serde_json::from_value::<PlayerState>(payload) {
+                    self.upsert_player_state(state, cx);
+                    cx.notify();
+                }
+            }
+            "player://ended" => {
+                if let Ok(ev) = serde_json::from_value::<PlayerEnded>(payload) {
+                    if ev.reason == "error" {
+                        let notice = resolve_playback_error_notice(
+                            self.lang,
+                            &ev.video_id,
+                            ev.error_kind.as_deref(),
+                            ev.error_detail.as_deref(),
+                        );
+                        let action = notice.action_kind.map(|k| match k {
+                            PlaybackErrorActionKind::OpenDeps => ToastAction::OpenDeps,
+                            PlaybackErrorActionKind::OpenLogs => ToastAction::OpenLogs,
+                        });
+                        let action_label = notice
+                            .action_label_key
+                            .map(|k| SharedString::from(t(self.lang, k).to_string()));
+                        self.push_toast_with_action(
+                            notice.msg,
+                            ToastKind::Danger,
+                            action_label,
+                            action,
+                            PLAYBACK_ERROR_TOAST_DURATION,
+                            cx,
+                        );
+                    }
+                    // 動画終了・継続遷移とも mpv 側で A-B は解除される
+                    self.ab_store.drop_instance(ev.instance_id);
+                    let q_fx = self.queue_store.on_player_ended(&ev);
+                    self.apply_queue_effects(q_fx, cx);
+                    if ev.closed {
+                        self.cards.remove(&ev.instance_id);
+                        self.sponsor_segments.remove(&ev.instance_id);
+                        self.close_context_menu_if_source_card(ev.instance_id, cx);
+                        self.prune_shortcut_selection();
+                    }
+                    self.refresh_resume_hint_now(cx);
+                    cx.notify();
+                }
+            }
+            "player://closed" => {
+                if let Ok(ev) = serde_json::from_value::<PlayerIdEvent>(payload) {
+                    self.ab_store.drop_instance(ev.instance_id);
+                    let q_fx = self.queue_store.on_player_closed(ev.instance_id);
+                    self.apply_queue_effects(q_fx, cx);
+                    self.cards.remove(&ev.instance_id);
+                    self.sponsor_segments.remove(&ev.instance_id);
+                    self.close_context_menu_if_source_card(ev.instance_id, cx);
+                    self.prune_shortcut_selection();
+                    self.refresh_resume_hint_now(cx);
+                    cx.notify();
+                }
+            }
+            "player://restarted" => {
+                if let Ok(ev) = serde_json::from_value::<PlayerIdEvent>(payload) {
+                    self.ab_store.drop_instance(ev.instance_id);
+                    let id_str = ev.instance_id.to_string();
+                    self.push_toast(
+                        t_fmt(self.lang, "player.restarted", &[("id", &id_str)]),
+                        ToastKind::Warn,
+                        cx,
+                    );
+                }
+            }
+            "livewait://changed" => {
+                self.refresh_live_waits(cx);
+            }
+            "library://playlists_changed" => {
+                self.refresh_all_open_related_video_actions(cx);
+            }
+            "feed://new_items" => {
+                if self.active_tab == NavTab::Feed {
+                    if let Ok(ev) = serde_json::from_value::<FeedNewItems>(payload) {
+                        let count_str = ev.count.to_string();
+                        self.push_toast(
+                            t_fmt(self.lang, "feed.newItems", &[("count", &count_str)]),
+                            ToastKind::Info,
+                            cx,
+                        );
+                        self.feed_load_items(cx);
+                    }
+                }
+            }
+            "feed://status" => {
+                if self.active_tab == NavTab::Feed {
+                    if let Ok(ev) = serde_json::from_value::<FeedStatus>(payload) {
+                        let kind = match ev.level.as_str() {
+                            "error" => ToastKind::Danger,
+                            "warn" => ToastKind::Warn,
+                            _ => ToastKind::Info,
+                        };
+                        self.push_toast(
+                            t_fmt(self.lang, "feed.statusEvent", &[("message", &ev.message)]),
+                            kind,
+                            cx,
+                        );
+                    }
+                }
+            }
+            "feed://kind_updated" => {
+                if self.active_tab == NavTab::Feed {
+                    self.feed_load_items(cx);
+                }
+            }
+            "feed://read_updated" => {
+                if self.active_tab == NavTab::Feed {
+                    let _ = serde_json::from_value::<FeedReadUpdated>(payload);
+                    self.feed_load_items(cx);
+                }
+            }
+            "livewait://status" => {
+                if let Ok(ev) = serde_json::from_value::<LiveWaitStatus>(payload) {
+                    let kind = match ev.level.as_str() {
+                        "error" => ToastKind::Danger,
+                        "warn" => ToastKind::Warn,
+                        _ => ToastKind::Info,
+                    };
+                    let msg = format_wait_status_toast(self.lang, &ev.message);
+                    self.push_toast(msg, kind, cx);
+                }
+            }
+            "sponsor://segments" => {
+                if let Ok(ev) = serde_json::from_value::<SponsorSegmentsEvent>(payload) {
+                    // player://state より先に届いた場合でも欠落させないよう独立マップへ保持する
+                    self.sponsor_segments
+                        .insert(ev.instance_id, (ev.video_id.clone(), ev.segments.clone()));
+                    if let Some(entry) = self.cards.get(&ev.instance_id) {
+                        if entry.state.video_id == ev.video_id {
+                            entry.seek_bar.update(cx, |sb, cx| {
+                                sb.set_segments(ev.segments, cx);
+                            });
+                        }
+                    }
+                }
+            }
+            "sponsor://skipped" => {
+                if let Ok(ev) = serde_json::from_value::<SponsorSkippedEvent>(payload) {
+                    let key = if ev.action == "notify" {
+                        "player.sponsor.notify"
+                    } else {
+                        "player.sponsor.skipped"
+                    };
+                    self.push_toast(
+                        t_fmt(self.lang, key, &[("category", &ev.category)]),
+                        ToastKind::Info,
+                        cx,
+                    );
+                }
+            }
+            "settings://changed" => {
+                if let Ok(ev) = serde_json::from_value::<SettingChanged>(payload) {
+                    if ev.key == SETTING_PIP_DEFAULT {
+                        self.pip_default = pip_default_enabled(Some(ev.value));
+                        cx.notify();
+                    } else if ev.key == SETTING_SHOW_SEGMENTS {
+                        self.sponsor_show_segments = setting_off_disabled(Some(ev.value));
+                        let theme = self.theme;
+                        let show = self.sponsor_show_segments;
+                        for entry in self.cards.values() {
+                            let pos = entry.state.position;
+                            let dur = entry.state.duration;
+                            entry.seek_bar.update(cx, |sb, cx| {
+                                sb.update_state(pos, dur, theme, show, cx);
+                            });
+                        }
+                        cx.notify();
+                    } else if ev.key == SETTING_UI_SHORTCUTS {
+                        self.shortcuts_event_seen = true;
+                        self.shortcuts_req = self.shortcuts_req.wrapping_add(1);
+                        self.shortcuts_enabled = shortcuts_enabled(Some(&ev.value));
+                        if !self.shortcuts_enabled {
+                            self.shortcut_selected = None;
+                        }
+                        cx.notify();
+                    } else if ev.key == SETTING_PLAYER_NAVIGATE_ON_PLAY {
+                        self.navigate_on_play_event_seen = true;
+                        self.navigate_on_play_req = self.navigate_on_play_req.wrapping_add(1);
+                        self.navigate_on_play = player_navigate_on_play(Some(&ev.value));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // =========================================================================
+    // deep link 処理
+    // =========================================================================
+
+    pub(super) fn handle_open_url_item(&mut self, item: OpenUrlItem, cx: &mut Context<Self>) {
+        if !self.deeplink_dedup.accept(item.seq) {
+            return;
+        }
+        match parse_open_url(&item.url) {
+            Some(OpenTarget::Video {
+                video_id,
+                start_sec,
+            }) => {
+                self.switch_tab(NavTab::Play, cx);
+                let players = Arc::clone(&self.players);
+                let db = self.db.clone();
+                let rt = self.rt_handle.clone();
+                let vid_for_msg = video_id.clone();
+                cx.spawn(async move |this, cx| {
+                    let res = rt
+                        .spawn(async move {
+                            workflow::player::play_video(
+                                &video_id, false, None, None, start_sec, &players, &db,
+                            )
+                            .await
+                        })
+                        .await;
+                    let _ = this.update(cx, |view, cx| match res {
+                        Ok(Ok(_)) => {
+                            view.push_toast(
+                                t_fmt(view.lang, "deeplink.playing", &[("videoId", &vid_for_msg)]),
+                                ToastKind::Info,
+                                cx,
+                            );
+                        }
+                        Ok(Err(e)) => {
+                            let msg = e.to_string();
+                            view.push_toast(
+                                t_fmt(view.lang, "deeplink.failed", &[("message", &msg)]),
+                                ToastKind::Danger,
+                                cx,
+                            );
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            view.push_toast(
+                                t_fmt(view.lang, "deeplink.failed", &[("message", &msg)]),
+                                ToastKind::Danger,
+                                cx,
+                            );
+                        }
+                    });
+                })
+                .detach();
+            }
+            Some(OpenTarget::Playlist { url }) => {
+                let ytapi = Arc::clone(&self.ytapi);
+                let resolver = self.ytdlp_resolver.clone();
+                let db = self.db.clone();
+                let meta_resolver = Arc::clone(&self.meta_resolver);
+                let event_sink = Arc::clone(&self.event_sink);
+                let rt = self.rt_handle.clone();
+                cx.spawn(async move |this, cx| {
+                    let res = rt
+                        .spawn(async move {
+                            let pl = workflow::playlist::import_playlist(
+                                &url, None, &ytapi, &resolver, &db,
+                            )
+                            .await?;
+                            if pl.item_count > 0 {
+                                meta_resolver.wake_now();
+                            }
+                            if let Ok(val) = serde_json::to_value(&pl) {
+                                event_sink.emit_json("library://playlists_changed", val);
+                            }
+                            Ok::<_, workflow::WorkflowError>(pl)
+                        })
+                        .await;
+                    let _ = this.update(cx, |view, cx| match res {
+                        Ok(Ok(pl)) => {
+                            let count_s = pl.item_count.to_string();
+                            view.push_toast(
+                                t_fmt(
+                                    view.lang,
+                                    "deeplink.imported",
+                                    &[("name", &pl.name), ("count", &count_s)],
+                                ),
+                                ToastKind::Success,
+                                cx,
+                            );
+                        }
+                        Ok(Err(e)) => {
+                            let msg = e.to_string();
+                            view.push_toast(
+                                t_fmt(view.lang, "deeplink.failed", &[("message", &msg)]),
+                                ToastKind::Danger,
+                                cx,
+                            );
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            view.push_toast(
+                                t_fmt(view.lang, "deeplink.failed", &[("message", &msg)]),
+                                ToastKind::Danger,
+                                cx,
+                            );
+                        }
+                    });
+                })
+                .detach();
+            }
+            Some(target @ (OpenTarget::Queue { .. } | OpenTarget::PlaylistAdd { .. })) => {
+                if self.queue_init_done {
+                    self.dispatch_queue_or_playlist_add(target, cx);
+                } else {
+                    self.pending_queue_deeplinks.push(target);
+                }
+            }
+            None => {
+                self.push_toast(
+                    t(self.lang, "deeplink.unsupported").to_string(),
+                    ToastKind::Warn,
+                    cx,
+                );
+            }
+        }
+    }
+}
