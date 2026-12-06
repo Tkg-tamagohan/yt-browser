@@ -1,4 +1,4 @@
-//! コアイベント処理（`handle_core_event`・`RecvError::Lagged` 復旧）および deep link 処理。
+//! コアイベント処理（`handle_core_event`）および deep link 処理（`handle_open_url_item`）。
 
 use std::sync::Arc;
 
