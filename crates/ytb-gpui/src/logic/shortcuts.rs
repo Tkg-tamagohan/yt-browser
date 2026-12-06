@@ -59,6 +59,30 @@ pub fn has_any_focused_text_input_handle(states: &[TextInputFocusState]) -> bool
     states.iter().any(|s| s.handle_focused)
 }
 
+/// キューパネルの「プレイリストとして保存」入力欄が現在画面上へマウントされているか判定する。
+///
+/// 実描画条件（パネル表示中・キュー明細タブ表示中・保存入力展開中・選択中キューが非空）と一致させ、
+/// 非 `Window` 経路でキューが空になって非表示化した残存フォーカスでショートカットを恒久抑止しない。
+pub fn is_save_playlist_input_visible(
+    panel_open: bool,
+    on_queue_items_tab: bool,
+    save_playlist_open: bool,
+    selected_queue_non_empty: bool,
+) -> bool {
+    panel_open && on_queue_items_tab && save_playlist_open && selected_queue_non_empty
+}
+
+/// キューパネルのブックマーク編集入力欄が現在画面上へマウントされているか判定する。
+///
+/// 実描画条件（パネル表示中・ブックマークタブ表示中・編集対象 ID が現在の一覧に存在）と一致させる。
+pub fn is_bookmark_label_input_visible(
+    panel_open: bool,
+    on_bookmarks_tab: bool,
+    editing_target_exists: bool,
+) -> bool {
+    panel_open && on_bookmarks_tab && editing_target_exists
+}
+
 /// 有効化設定 `ui.shortcuts` を解釈する（既定 `off`、`"on"` / `"true"` / `"1"` / `"yes"` のみ有効）。
 /// 前後空白と大小文字を許容する。
 pub fn shortcuts_enabled(raw: Option<&str>) -> bool {
@@ -539,5 +563,45 @@ mod tests {
         ];
         assert!(has_visible_focused_text_input(&mixed_with_visible_focus));
         assert!(has_any_focused_text_input_handle(&mixed_with_visible_focus));
+    }
+
+    /// SC-12: キューパネル内入力欄（`save_playlist_input` / `bookmark_label_input`）の可視判定が
+    /// 実マウント条件と一致し、キュー空化やタブ切替・編集対象消滅後の残存フォーカスでショートカットを抑止しない。
+    #[test]
+    fn sc_12_queue_panel_text_input_visibility_matches_mount_conditions() {
+        // 全条件が揃うときのみ可視
+        assert!(is_save_playlist_input_visible(true, true, true, true));
+        assert!(!is_save_playlist_input_visible(false, true, true, true));
+        assert!(!is_save_playlist_input_visible(true, false, true, true));
+        assert!(!is_save_playlist_input_visible(true, true, false, true));
+        assert!(!is_save_playlist_input_visible(true, true, true, false));
+
+        assert!(is_bookmark_label_input_visible(true, true, true));
+        assert!(!is_bookmark_label_input_visible(false, true, true));
+        assert!(!is_bookmark_label_input_visible(true, false, true));
+        assert!(!is_bookmark_label_input_visible(true, true, false));
+
+        // 選択中キューが空化・編集対象ブックマークが消滅した状態で残存フォーカスがあっても
+        // ショートカット抑止判定は false、先行 blur 判定は true となる
+        let stale_queue_panel_inputs = [
+            TextInputFocusState {
+                visible: is_save_playlist_input_visible(true, true, true, false),
+                handle_focused: true,
+            },
+            TextInputFocusState {
+                visible: is_bookmark_label_input_visible(true, true, false),
+                handle_focused: false,
+            },
+        ];
+        assert!(!has_visible_focused_text_input(&stale_queue_panel_inputs));
+        assert!(has_any_focused_text_input_handle(&stale_queue_panel_inputs));
+        assert!(can_dispatch_shortcut(
+            true,
+            ShortcutAction::QueueToggle,
+            ShortcutGuard {
+                text_input_focused: has_visible_focused_text_input(&stale_queue_panel_inputs),
+                ..Default::default()
+            },
+        ));
     }
 }

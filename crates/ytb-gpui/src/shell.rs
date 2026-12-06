@@ -92,8 +92,9 @@ use crate::logic::search::{next_search_count, should_fetch_more_from_backend};
 use crate::logic::seek::SponsorSegment;
 use crate::logic::shortcuts::{
     can_dispatch_shortcut, has_any_focused_text_input_handle, has_visible_focused_text_input,
-    move_index, resolve_selected_index, resolve_shortcut, shortcuts_enabled, ShortcutAction,
-    ShortcutGuard, ShortcutRowKey, TextInputFocusState, SETTING_UI_SHORTCUTS,
+    is_bookmark_label_input_visible, is_save_playlist_input_visible, move_index,
+    resolve_selected_index, resolve_shortcut, shortcuts_enabled, ShortcutAction, ShortcutGuard,
+    ShortcutRowKey, TextInputFocusState, SETTING_UI_SHORTCUTS,
 };
 use crate::logic::video_actions::{
     fallback_thumbnail_url, is_allowed_thumbnail_url, video_ref_from_feed, video_ref_from_search,
@@ -2070,7 +2071,18 @@ impl ShellView {
         .detach();
     }
 
+    fn selected_queue_has_items(&self) -> bool {
+        self.queue_store
+            .queue_at(self.queue_store.selected_queue_key())
+            .is_some_and(|q| !q.items.is_empty())
+    }
+
     fn apply_queue_effects(&mut self, fx: QueueEffects, cx: &mut Context<Self>) {
+        if self.save_playlist_open && !self.selected_queue_has_items() {
+            self.save_playlist_open = false;
+            self.save_playlist_input
+                .update(cx, |i, cx| i.set_text("", cx));
+        }
         for job in fx.persist_jobs {
             self.enqueue_persist(job, cx);
         }
@@ -2817,6 +2829,13 @@ impl ShellView {
                 match res {
                     Ok(Ok(mut list)) => {
                         list.sort_by(bookmark_compare);
+                        if let Some(editing_id) = view.bookmark_editing_id {
+                            if !list.iter().any(|b| b.id == editing_id) {
+                                view.bookmark_editing_id = None;
+                                view.bookmark_label_input
+                                    .update(cx, |i, cx| i.set_text("", cx));
+                            }
+                        }
                         view.bookmarks = list;
                     }
                     Ok(Err(e)) => {
@@ -3258,7 +3277,12 @@ impl ShellView {
                 handle_focused: self.play_input.read(cx).focus_handle(cx).is_focused(window),
             },
             TextInputFocusState {
-                visible: self.queue_store.panel_open && self.save_playlist_open,
+                visible: is_save_playlist_input_visible(
+                    self.queue_store.panel_open,
+                    self.queue_store.panel_side_tab.is_none(),
+                    self.save_playlist_open,
+                    self.selected_queue_has_items(),
+                ),
                 handle_focused: self
                     .save_playlist_input
                     .read(cx)
@@ -3266,7 +3290,12 @@ impl ShellView {
                     .is_focused(window),
             },
             TextInputFocusState {
-                visible: self.queue_store.panel_open && self.bookmark_editing_id.is_some(),
+                visible: is_bookmark_label_input_visible(
+                    self.queue_store.panel_open,
+                    self.queue_store.panel_side_tab == Some(QueuePanelSideTab::Bookmarks),
+                    self.bookmark_editing_id
+                        .is_some_and(|id| self.bookmarks.iter().any(|b| b.id == id)),
+                ),
                 handle_focused: self
                     .bookmark_label_input
                     .read(cx)
@@ -3298,12 +3327,30 @@ impl ShellView {
         has_visible_focused_text_input(&self.text_input_focus_states(window, cx))
     }
 
-    /// 可視・非表示を問わずいずれかの `TextInput` の `FocusHandle` がフォーカス中なら `window.blur()` する
+    /// 全 `TextInput` の孤立し得る MS-IME 未確定変換範囲のみを解除する（入力文字列は保持）。
+    fn clear_all_text_input_marked_text(&self, cx: &mut Context<Self>) {
+        for input in [
+            &self.play_input,
+            &self.save_playlist_input,
+            &self.bookmark_label_input,
+            &self.context_menu.input,
+        ] {
+            if input.read(cx).has_marked_text() {
+                input.update(cx, |i, cx| i.clear_marked_text(cx));
+            }
+        }
+        self.feed.clear_marked_text(cx);
+        self.search.clear_marked_text(cx);
+    }
+
+    /// 可視・非表示を問わずいずれかの `TextInput` の `FocusHandle` がフォーカス中なら `window.blur()` し、
+    /// 孤立した MS-IME 未確定変換範囲も併せて解除する
     /// （共有オーバーレイ開始・トグル前の残存フォーカス掃除用。`SeekBar` 等の非入力フォーカスには触れない）。
-    fn blur_any_focused_text_input(&self, window: &mut Window, cx: &App) {
+    fn blur_any_focused_text_input(&self, window: &mut Window, cx: &mut Context<Self>) {
         if has_any_focused_text_input_handle(&self.text_input_focus_states(window, cx)) {
             window.blur();
         }
+        self.clear_all_text_input_marked_text(cx);
     }
 
     fn is_activate_target_focused(&self, _window: &Window, _cx: &App) -> bool {
@@ -8302,6 +8349,7 @@ impl Render for ShellView {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     window.blur();
+                    this.clear_all_text_input_marked_text(cx);
                     this.close_video_context_menu(cx);
                     this.close_feed_dropdown(cx);
                 }),
@@ -8310,6 +8358,7 @@ impl Render for ShellView {
                 MouseButton::Right,
                 cx.listener(|this, _, window, cx| {
                     window.blur();
+                    this.clear_all_text_input_marked_text(cx);
                     this.close_video_context_menu(cx);
                     this.close_feed_dropdown(cx);
                 }),
@@ -8400,6 +8449,9 @@ impl Render for ShellView {
                                 .is_focused(win)
                             {
                                 win.blur();
+                                this.context_menu
+                                    .input
+                                    .update(cx, |i, cx| i.clear_marked_text(cx));
                             }
                             this.context_menu_select_playlist(pl_id, pl_name, cx);
                         });
