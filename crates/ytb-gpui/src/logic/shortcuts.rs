@@ -30,6 +30,59 @@ pub struct ShortcutGuard {
     pub activate_target_focused: bool,
 }
 
+/// 各 `TextInput`（または画面単位の入力群）の表示状態と `FocusHandle` 状態。
+///
+/// GPUI では `TextInput` が非表示・アンマウントされても `FocusHandle` 側のフォーカスが
+/// 自動解除されないことがあるため、ショートカット抑止判定（現在可視かつフォーカス中）と
+/// 共有オーバーレイ開始前の残存フォーカス掃除判定（非表示の残存ハンドルも含む）を分離して扱う。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TextInputFocusState {
+    /// 現在の画面・パネル・オーバーレイ開閉状態のもとで入力欄が可視か。
+    pub visible: bool,
+    /// 対応する `TextInput` の `FocusHandle` が現在ウィンドウ上でフォーカスされているか。
+    pub handle_focused: bool,
+}
+
+/// 可視状態の `TextInput` のいずれかがフォーカス中か判定する（ショートカット抑止専用）。
+///
+/// 非表示となった入力欄の残存 `FocusHandle` では `false` を返し、ショートカットの恒久抑止を防ぐ。
+pub fn has_visible_focused_text_input(states: &[TextInputFocusState]) -> bool {
+    states.iter().any(|s| s.visible && s.handle_focused)
+}
+
+/// 可視・非表示を問わずいずれかの `TextInput` の `FocusHandle` がフォーカス中か判定する
+/// （共有オーバーレイ開始前の先行 `window.blur()` 用）。
+///
+/// 非 `Window` 経路で閉鎖された `VideoContextMenu` 内部入力等の残存フォーカスを検出し、
+/// 再マウント時のフォーカス自動復帰を防ぐ。
+pub fn has_any_focused_text_input_handle(states: &[TextInputFocusState]) -> bool {
+    states.iter().any(|s| s.handle_focused)
+}
+
+/// キューパネルの「プレイリストとして保存」入力欄が現在画面上へマウントされているか判定する。
+///
+/// 実描画条件（パネル表示中・キュー明細タブ表示中・保存入力展開中・選択中キューが非空）と一致させ、
+/// 非 `Window` 経路でキューが空になって非表示化した残存フォーカスでショートカットを恒久抑止しない。
+pub fn is_save_playlist_input_visible(
+    panel_open: bool,
+    on_queue_items_tab: bool,
+    save_playlist_open: bool,
+    selected_queue_non_empty: bool,
+) -> bool {
+    panel_open && on_queue_items_tab && save_playlist_open && selected_queue_non_empty
+}
+
+/// キューパネルのブックマーク編集入力欄が現在画面上へマウントされているか判定する。
+///
+/// 実描画条件（パネル表示中・ブックマークタブ表示中・編集対象 ID が現在の一覧に存在）と一致させる。
+pub fn is_bookmark_label_input_visible(
+    panel_open: bool,
+    on_bookmarks_tab: bool,
+    editing_target_exists: bool,
+) -> bool {
+    panel_open && on_bookmarks_tab && editing_target_exists
+}
+
 /// 有効化設定 `ui.shortcuts` を解釈する（既定 `off`、`"on"` / `"true"` / `"1"` / `"yes"` のみ有効）。
 /// 前後空白と大小文字を許容する。
 pub fn shortcuts_enabled(raw: Option<&str>) -> bool {
@@ -385,5 +438,170 @@ mod tests {
             ),
             -1
         );
+    }
+
+    /// SC-09: 非表示入力の残存フォーカス（`visible: false, handle_focused: true`）では
+    /// ショートカットを恒久抑止せず、オーバーレイ開始前の先行 blur 対象としてのみ検出する。
+    #[test]
+    fn sc_09_hidden_residual_text_input_focus_triggers_blur_without_blocking_shortcuts() {
+        let states = [
+            TextInputFocusState {
+                visible: true,
+                handle_focused: false,
+            },
+            // 非 Window 経路で閉じた VideoContextMenu の内部入力に残存フォーカスがある状態
+            TextInputFocusState {
+                visible: false,
+                handle_focused: true,
+            },
+        ];
+
+        assert!(!has_visible_focused_text_input(&states));
+        assert!(has_any_focused_text_input_handle(&states));
+
+        // ショートカット抑止判定には残存フォーカスが波及せず、j/k/Enter が実行できる
+        let guard = ShortcutGuard {
+            text_input_focused: has_visible_focused_text_input(&states),
+            ..Default::default()
+        };
+        assert!(can_dispatch_shortcut(true, ShortcutAction::ListNext, guard));
+        assert!(can_dispatch_shortcut(true, ShortcutAction::ListPlay, guard));
+    }
+
+    /// SC-10: 可視フォーカス・非フォーカス・空スライスに対する 2 判定関数の基本境界。
+    #[test]
+    fn sc_10_visible_focused_unfocused_and_empty_text_input_states() {
+        // 空スライスおよび全非フォーカスでは双方 false
+        assert!(!has_visible_focused_text_input(&[]));
+        assert!(!has_any_focused_text_input_handle(&[]));
+
+        let all_unfocused = [
+            TextInputFocusState {
+                visible: true,
+                handle_focused: false,
+            },
+            TextInputFocusState {
+                visible: false,
+                handle_focused: false,
+            },
+        ];
+        assert!(!has_visible_focused_text_input(&all_unfocused));
+        assert!(!has_any_focused_text_input_handle(&all_unfocused));
+
+        // 可視かつフォーカス中が 1 つでもあれば双方 true となりショートカットを抑止する
+        let visible_focused = [
+            TextInputFocusState {
+                visible: false,
+                handle_focused: false,
+            },
+            TextInputFocusState {
+                visible: true,
+                handle_focused: true,
+            },
+        ];
+        assert!(has_visible_focused_text_input(&visible_focused));
+        assert!(has_any_focused_text_input_handle(&visible_focused));
+
+        let guard = ShortcutGuard {
+            text_input_focused: has_visible_focused_text_input(&visible_focused),
+            ..Default::default()
+        };
+        assert!(!can_dispatch_shortcut(
+            true,
+            ShortcutAction::ListNext,
+            guard
+        ));
+    }
+
+    /// SC-11: 他画面タブの残存フォーカスと現在画面の可視非フォーカス入力が混在する境界。
+    #[test]
+    fn sc_11_cross_tab_residual_focus_and_mixed_visible_states() {
+        // Play タブ表示中に非表示の Feed タブ入力へフォーカスが残存しているケース
+        let cross_tab_residual = [
+            TextInputFocusState {
+                visible: true,
+                handle_focused: false,
+            }, // play_input
+            TextInputFocusState {
+                visible: false,
+                handle_focused: false,
+            }, // save_playlist_input
+            TextInputFocusState {
+                visible: false,
+                handle_focused: false,
+            }, // bookmark_label_input
+            TextInputFocusState {
+                visible: false,
+                handle_focused: false,
+            }, // context_menu.input
+            TextInputFocusState {
+                visible: false,
+                handle_focused: true,
+            }, // feed inputs (非表示タブの残存)
+            TextInputFocusState {
+                visible: false,
+                handle_focused: false,
+            }, // search input
+        ];
+        assert!(!has_visible_focused_text_input(&cross_tab_residual));
+        assert!(has_any_focused_text_input_handle(&cross_tab_residual));
+
+        // 非表示残存と別スロットの可視フォーカスが並存する場合は双方 true
+        let mixed_with_visible_focus = [
+            TextInputFocusState {
+                visible: false,
+                handle_focused: true,
+            },
+            TextInputFocusState {
+                visible: true,
+                handle_focused: false,
+            },
+            TextInputFocusState {
+                visible: true,
+                handle_focused: true,
+            },
+        ];
+        assert!(has_visible_focused_text_input(&mixed_with_visible_focus));
+        assert!(has_any_focused_text_input_handle(&mixed_with_visible_focus));
+    }
+
+    /// SC-12: キューパネル内入力欄（`save_playlist_input` / `bookmark_label_input`）の可視判定が
+    /// 実マウント条件と一致し、キュー空化やタブ切替・編集対象消滅後の残存フォーカスでショートカットを抑止しない。
+    #[test]
+    fn sc_12_queue_panel_text_input_visibility_matches_mount_conditions() {
+        // 全条件が揃うときのみ可視
+        assert!(is_save_playlist_input_visible(true, true, true, true));
+        assert!(!is_save_playlist_input_visible(false, true, true, true));
+        assert!(!is_save_playlist_input_visible(true, false, true, true));
+        assert!(!is_save_playlist_input_visible(true, true, false, true));
+        assert!(!is_save_playlist_input_visible(true, true, true, false));
+
+        assert!(is_bookmark_label_input_visible(true, true, true));
+        assert!(!is_bookmark_label_input_visible(false, true, true));
+        assert!(!is_bookmark_label_input_visible(true, false, true));
+        assert!(!is_bookmark_label_input_visible(true, true, false));
+
+        // 選択中キューが空化・編集対象ブックマークが消滅した状態で残存フォーカスがあっても
+        // ショートカット抑止判定は false、先行 blur 判定は true となる
+        let stale_queue_panel_inputs = [
+            TextInputFocusState {
+                visible: is_save_playlist_input_visible(true, true, true, false),
+                handle_focused: true,
+            },
+            TextInputFocusState {
+                visible: is_bookmark_label_input_visible(true, true, false),
+                handle_focused: false,
+            },
+        ];
+        assert!(!has_visible_focused_text_input(&stale_queue_panel_inputs));
+        assert!(has_any_focused_text_input_handle(&stale_queue_panel_inputs));
+        assert!(can_dispatch_shortcut(
+            true,
+            ShortcutAction::QueueToggle,
+            ShortcutGuard {
+                text_input_focused: has_visible_focused_text_input(&stale_queue_panel_inputs),
+                ..Default::default()
+            },
+        ));
     }
 }

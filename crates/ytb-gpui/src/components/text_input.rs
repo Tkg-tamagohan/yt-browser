@@ -134,6 +134,17 @@ impl TextInput {
         self.marked_range.is_some()
     }
 
+    /// MS-IME 等の未確定変換範囲のみを解除する（入力済み文字列は保持）。
+    ///
+    /// `Window::blur()` は `EntityInputHandler::unmark_text` を自動発火しないため、
+    /// フォーカス解除時に孤立した `marked_range` が残って `has_marked_text()` が
+    /// `Escape` オーバーレイ閉鎖を阻害し続けるのを防ぐ。
+    pub fn clear_marked_text(&mut self, cx: &mut Context<Self>) {
+        if clear_marked_range(&mut self.marked_range) {
+            cx.notify();
+        }
+    }
+
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
         self.theme = theme;
         cx.notify();
@@ -811,6 +822,11 @@ fn compute_marked_selection_utf8(
         .unwrap_or_else(|| insert_start_utf8 + new_text.len()..insert_start_utf8 + new_text.len())
 }
 
+/// 未確定変換範囲のみを解除し、状態変化があった場合のみ `true` を返す。
+fn clear_marked_range(marked_range: &mut Option<Range<usize>>) -> bool {
+    marked_range.take().is_some()
+}
+
 /// バイトオフセット `offset` を `s` の末尾以内かつ有効な UTF-8 文字境界へ切り下げる。
 fn clamp_to_char_boundary(s: &str, offset: usize) -> usize {
     let mut idx = offset.min(s.len());
@@ -876,9 +892,24 @@ mod tests {
         assert!(content_2.is_char_boundary(sel_2.start));
     }
 
-    // TI-01: マルチバイト・サロゲートペア・範囲外オフセットを常に UTF-8 文字境界へ丸める
+    /// TI-01: `clear_marked_range` は未確定変換範囲のみを解除し、2 回目以降は変化なしを返す。
     #[test]
-    fn clamp_to_char_boundary_handles_multibyte_surrogate_and_oob() {
+    fn ti_01_clear_marked_range_clears_only_marked_and_is_idempotent() {
+        let content = String::from("プレイリスト候補");
+        let mut marked_range = Some(0..content.len());
+
+        assert!(clear_marked_range(&mut marked_range));
+        assert_eq!(marked_range, None);
+        assert_eq!(content, "プレイリスト候補");
+
+        // 既に None の状態では再通知不要（false）
+        assert!(!clear_marked_range(&mut marked_range));
+        assert_eq!(marked_range, None);
+    }
+
+    /// TI-02: マルチバイト・サロゲートペア・範囲外オフセットを常に UTF-8 文字境界へ丸める。
+    #[test]
+    fn ti_02_clamp_to_char_boundary_handles_multibyte_surrogate_and_oob() {
         assert_eq!(clamp_to_char_boundary("", 0), 0);
         assert_eq!(clamp_to_char_boundary("", 10), 0);
 
@@ -902,9 +933,9 @@ mod tests {
         }
     }
 
-    // TI-02: 古い layout_text 不一致時は fallback_cursor へフォールバックし、一致時も境界丸めする
+    /// TI-03: 古い `layout_text` 不一致時は `fallback_cursor` へフォールバックし、一致時も境界丸めする。
     #[test]
-    fn resolve_mouse_offset_guards_stale_layout_and_clamps_boundary() {
+    fn ti_03_resolve_mouse_offset_guards_stale_layout_and_clamps_boundary() {
         let content = "あいう"; // 9 bytes: [0, 3, 6, 9]
         let stale_layout = "あいうえおかきくけこ";
 
