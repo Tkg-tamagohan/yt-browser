@@ -22,12 +22,11 @@ pub async fn history_get(
     video_id: String,
     db: State<'_, Db>,
 ) -> Result<Option<WatchHistory>, UiError> {
-    let id = parse_video_id(&video_id)?;
-    run_db(db.inner(), move |db| Ok(db.history_get(&id)?)).await
+    ytb_core::workflow::library::history_get(&video_id, db.inner())
+        .await
+        .map_err(UiError::from)
 }
 
-/// 履歴一覧の既定・最大件数。
-const HISTORY_LIST_LIMIT: u32 = 500;
 /// 動画タイトル等の上限（`videos.title` の入力値）。
 const MAX_VIDEO_FIELD_LEN: usize = 1024;
 
@@ -43,13 +42,9 @@ pub async fn history_list(
     limit: Option<u32>,
     db: State<'_, Db>,
 ) -> Result<HistoryPage, UiError> {
-    let limit = limit.unwrap_or(HISTORY_LIST_LIMIT).min(1000);
-    let db = db.inner().clone();
-    Ok(tokio::task::spawn_blocking(move || {
-        db.history_list(cursor.as_ref(), query.as_deref(), limit)
-    })
-    .await
-    .map_err(|e| UiError::internal(format!("ワーカーが中断しました: {e}")))??)
+    ytb_core::workflow::library::history_list(cursor, query, limit, db.inner())
+        .await
+        .map_err(UiError::from)
 }
 
 /// `history_remove`（FR-7、仕様決定 I の手動削除）。
@@ -60,8 +55,9 @@ pub async fn history_remove(
     video_id: String,
     db: State<'_, Db>,
 ) -> Result<Option<WatchHistory>, UiError> {
-    let id = parse_video_id(&video_id)?;
-    run_db(db.inner(), move |db| Ok(db.history_remove(&id)?)).await
+    ytb_core::workflow::library::history_remove(&video_id, db.inner())
+        .await
+        .map_err(UiError::from)
 }
 
 /// `history_restore`（FR-54、仕様決定 CE）。
@@ -69,10 +65,9 @@ pub async fn history_remove(
 /// 削除前の行（最終視聴日時・再生位置・視聴済みを含む全列）を復元する。
 #[tauri::command]
 pub async fn history_restore(entry: WatchHistory, db: State<'_, Db>) -> Result<(), UiError> {
-    let id = parse_video_id(&entry.video_id)?;
-    let mut e = entry;
-    e.video_id = id;
-    run_db(db.inner(), move |db| Ok(db.history_restore(&e)?)).await
+    ytb_core::workflow::library::history_restore(entry, db.inner())
+        .await
+        .map_err(UiError::from)
 }
 
 /// `history_stats`（FR-65、仕様決定 CP）。`watch_history` を集計した
@@ -80,10 +75,9 @@ pub async fn history_restore(entry: WatchHistory, db: State<'_, Db>) -> Result<(
 /// （ライブラリの統計タブが表示用にそのまま使う）。
 #[tauri::command]
 pub async fn history_stats(db: State<'_, Db>) -> Result<HistoryStats, UiError> {
-    let db = db.inner().clone();
-    Ok(tokio::task::spawn_blocking(move || db.history_stats())
+    ytb_core::workflow::library::history_stats(db.inner())
         .await
-        .map_err(|e| UiError::internal(format!("ワーカーが中断しました: {e}")))??)
+        .map_err(UiError::from)
 }
 
 /// `favorite_add`（FR-7）。動画メタは `videos` 台帳へ登録される。
@@ -133,9 +127,7 @@ pub async fn favorite_list(db: State<'_, Db>) -> Result<Vec<FavoriteEntry>, UiEr
         .map_err(UiError::from)
 }
 
-/// 「あとで見る」の登録上限の扱いは置かない（履歴の剪定対象でもない）。
-/// 横断検索の上限（統合後の件数）。
-const LIBRARY_SEARCH_LIMIT: u32 = 200;
+// 「あとで見る」の登録上限の扱いは置かない（履歴の剪定対象でもない）。
 
 /// `watch_later_add`（FR-59、仕様決定 CJ）。
 /// 動画メタは `videos` 台帳へ登録され、同一動画の再登録は追加日時を
@@ -177,13 +169,9 @@ pub async fn library_search(
     limit: Option<u32>,
     db: State<'_, Db>,
 ) -> Result<Vec<LibrarySearchItem>, UiError> {
-    let limit = limit.unwrap_or(LIBRARY_SEARCH_LIMIT).min(1000);
-    let db = db.inner().clone();
-    Ok(
-        tokio::task::spawn_blocking(move || db.library_search(&query, limit))
-            .await
-            .map_err(|e| UiError::internal(format!("ワーカーが中断しました: {e}")))??,
-    )
+    ytb_core::workflow::library::library_search(&query, limit, db.inner())
+        .await
+        .map_err(UiError::from)
 }
 
 /// `playlist_list`（FR-7）。件数集計付き。

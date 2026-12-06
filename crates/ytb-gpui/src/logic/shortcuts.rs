@@ -83,6 +83,14 @@ pub fn is_bookmark_label_input_visible(
     panel_open && on_bookmarks_tab && editing_target_exists
 }
 
+/// `/library` 画面のサブタブ内検索入力欄（履歴検索・横断検索）が現在画面上へマウントされているか判定する。
+///
+/// 実描画条件（`/library` タブ表示中かつ対象サブタブがアクティブ）と一致させ、
+/// 非表示サブタブや他画面へ切り替わった後の残存フォーカスでショートカットを恒久抑止しない。
+pub fn is_library_tab_input_visible(on_library_tab: bool, on_target_sub_tab: bool) -> bool {
+    on_library_tab && on_target_sub_tab
+}
+
 /// 有効化設定 `ui.shortcuts` を解釈する（既定 `off`、`"on"` / `"true"` / `"1"` / `"yes"` のみ有効）。
 /// 前後空白と大小文字を許容する。
 pub fn shortcuts_enabled(raw: Option<&str>) -> bool {
@@ -155,6 +163,15 @@ pub fn move_index(cur: isize, delta: isize, len: usize) -> isize {
     cur.saturating_add(delta).clamp(0, last)
 }
 
+/// `/library` 内のショートカット対象一覧タブ種別。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LibraryShortcutTab {
+    History,
+    Favorites,
+    WatchLater,
+    Search,
+}
+
 /// 一覧キーボードショートカットの選択行識別子。
 /// 生インデックスではなくタブ別の不変識別子で追従し、行消滅時は未選択へ戻す。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,6 +182,8 @@ pub enum ShortcutRowKey {
     Feed(String),
     /// `/search` 検索結果一覧内の動画行 `video_id`。
     Search(String),
+    /// `/library` 各一覧タブ（履歴・お気に入り・あとで見る・横断検索）内の動画行 `(tab, video_id)`。
+    Library(LibraryShortcutTab, String),
 }
 
 /// 選択中の行識別子（例: `ShortcutRowKey`）から現在の可視一覧内インデックスを解決する。
@@ -603,5 +622,75 @@ mod tests {
                 ..Default::default()
             },
         ));
+    }
+
+    /// SC-13: `/library` 各一覧タブの行識別子追従（サブタブ別分離・先頭削除追従・対象削除時は未選択化）。
+    #[test]
+    fn sc_13_library_row_key_tracking_and_pruning() {
+        let sel_hist = Some(ShortcutRowKey::Library(
+            LibraryShortcutTab::History,
+            "vid2".into(),
+        ));
+        let initial_hist = vec![
+            ShortcutRowKey::Library(LibraryShortcutTab::History, "vid1".into()),
+            ShortcutRowKey::Library(LibraryShortcutTab::History, "vid2".into()),
+            ShortcutRowKey::Library(LibraryShortcutTab::History, "vid3".into()),
+        ];
+        assert_eq!(resolve_selected_index(sel_hist.as_ref(), &initial_hist), 1);
+
+        // 先頭行削除でインデックスが詰まっても `vid2` を追従する
+        let after_head_removed = vec![
+            ShortcutRowKey::Library(LibraryShortcutTab::History, "vid2".into()),
+            ShortcutRowKey::Library(LibraryShortcutTab::History, "vid3".into()),
+        ];
+        assert_eq!(
+            resolve_selected_index(sel_hist.as_ref(), &after_head_removed),
+            0
+        );
+
+        // 選択中行が削除された場合は -1（未選択）へ戻る
+        let after_selected_removed = vec![ShortcutRowKey::Library(
+            LibraryShortcutTab::History,
+            "vid3".into(),
+        )];
+        assert_eq!(
+            resolve_selected_index(sel_hist.as_ref(), &after_selected_removed),
+            -1
+        );
+
+        // 別サブタブ（Favorites / WatchLater / Search）や他画面の同一 video_id には一致しない
+        let other_tabs = vec![
+            ShortcutRowKey::Library(LibraryShortcutTab::Favorites, "vid2".into()),
+            ShortcutRowKey::Library(LibraryShortcutTab::WatchLater, "vid2".into()),
+            ShortcutRowKey::Library(LibraryShortcutTab::Search, "vid2".into()),
+            ShortcutRowKey::Feed("vid2".into()),
+            ShortcutRowKey::Search("vid2".into()),
+        ];
+        assert_eq!(resolve_selected_index(sel_hist.as_ref(), &other_tabs), -1);
+    }
+
+    /// SC-14: `/library` 履歴検索・横断検索入力欄の可視判定が実マウント条件と一致し、
+    /// 非表示サブタブの残存フォーカスでショートカットを恒久抑止しない。
+    #[test]
+    fn sc_14_library_search_input_visibility_matches_sub_tab() {
+        assert!(is_library_tab_input_visible(true, true));
+        assert!(!is_library_tab_input_visible(false, true));
+        assert!(!is_library_tab_input_visible(true, false));
+        assert!(!is_library_tab_input_visible(false, false));
+
+        // `/library` のお気に入りタブ表示中に非表示の履歴検索入力へフォーカスが残存しても
+        // ショートカット抑止判定は false、先行 blur 判定は true となる
+        let states = [
+            TextInputFocusState {
+                visible: is_library_tab_input_visible(true, false),
+                handle_focused: true,
+            }, // history_search_input (非表示サブタブ残存)
+            TextInputFocusState {
+                visible: is_library_tab_input_visible(true, false),
+                handle_focused: false,
+            }, // cross_search_input
+        ];
+        assert!(!has_visible_focused_text_input(&states));
+        assert!(has_any_focused_text_input_handle(&states));
     }
 }

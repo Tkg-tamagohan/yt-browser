@@ -1,0 +1,466 @@
+//! ライブラリ画面 `/library` 向けの純粋ロジック（`history-logic.ts`・`stats-logic.ts`・`library-search-logic.ts` 準拠）。
+//!
+//! 兄弟サブモジュールへの依存を持たず、`i18n` と `ytb_core::model` のみへ依存する。
+
+use std::collections::HashSet;
+
+use ytb_core::model::{
+    FavoriteEntry, LibrarySearchItem, LibrarySource, VideoRef, WatchHistory, WatchLaterEntry,
+};
+
+use crate::i18n::{t, t_fmt, Language};
+
+/// 履歴 1 ページの取得件数（Svelte 版 `HISTORY_PAGE` 準拠）。
+pub const LIBRARY_HISTORY_PAGE_LIMIT: u32 = 500;
+/// ライブラリ横断検索の取得上限件数（Svelte 版 `SEARCH_LIMIT` 準拠）。
+pub const LIBRARY_SEARCH_LIMIT: u32 = 200;
+/// 履歴検索・横断検索の入力デバウンス時間（ms、Svelte 版 `SEARCH_DEBOUNCE_MS` 準拠）。
+pub const LIBRARY_SEARCH_DEBOUNCE_MS: u64 = 180;
+
+/// `/library` 画面の 6 タブ種別。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LibraryTab {
+    #[default]
+    History,
+    Favorites,
+    Playlists,
+    WatchLater,
+    Search,
+    Stats,
+}
+
+impl LibraryTab {
+    pub const ALL: [LibraryTab; 6] = [
+        LibraryTab::History,
+        LibraryTab::Favorites,
+        LibraryTab::Playlists,
+        LibraryTab::WatchLater,
+        LibraryTab::Search,
+        LibraryTab::Stats,
+    ];
+
+    pub fn label_key(self) -> &'static str {
+        match self {
+            LibraryTab::History => "library.tab.history",
+            LibraryTab::Favorites => "library.tab.favorites",
+            LibraryTab::Playlists => "library.tab.playlists",
+            LibraryTab::WatchLater => "library.tab.watchLater",
+            LibraryTab::Search => "library.tab.search",
+            LibraryTab::Stats => "library.tab.stats",
+        }
+    }
+}
+
+/// 履歴一覧の次ページを既表示一覧へ追記する（`video_id` 重複除去）。
+/// 既存一覧の並びを維持し、重複する `video_id`（次ページ内重複も含む）は除外する。
+pub fn merge_history_page(current: &[WatchHistory], page: Vec<WatchHistory>) -> Vec<WatchHistory> {
+    let mut seen: HashSet<String> = current.iter().map(|h| h.video_id.clone()).collect();
+    let mut out = current.to_vec();
+    for item in page {
+        if seen.insert(item.video_id.clone()) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// 視聴履歴 1 件の進捗表示種別。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryProgress {
+    /// `completed == true`（視聴済み）。
+    Completed,
+    /// `duration_sec > 0` のときの丸め済み百分率（`0..=100`）。
+    Percent(u8),
+    /// 進捗表示なし（未完了かつ `duration_sec` 未確定または 0 以下）。
+    None,
+}
+
+/// 視聴履歴の進捗状態を計算する（`completed` 優先、`duration_sec > 0` 時は百分率丸め 0..=100）。
+pub fn history_progress(
+    completed: bool,
+    position_sec: i64,
+    duration_sec: Option<i64>,
+) -> HistoryProgress {
+    if completed {
+        return HistoryProgress::Completed;
+    }
+    let Some(dur) = duration_sec.filter(|&d| d > 0) else {
+        return HistoryProgress::None;
+    };
+    let pos = position_sec.max(0) as f64;
+    let pct = ((pos / dur as f64) * 100.0).round().clamp(0.0, 100.0) as u8;
+    HistoryProgress::Percent(pct)
+}
+
+/// 視聴履歴の進捗文字列を生成する（表示不要時は `None`）。
+pub fn format_history_progress(lang: Language, entry: &WatchHistory) -> Option<String> {
+    match history_progress(entry.completed, entry.position_sec, entry.duration_sec) {
+        HistoryProgress::Completed => Some(t(lang, "library.history.completed").to_string()),
+        HistoryProgress::Percent(pct) => {
+            let pct_s = pct.to_string();
+            Some(t_fmt(
+                lang,
+                "library.history.progress",
+                &[("percent", &pct_s)],
+            ))
+        }
+        HistoryProgress::None => None,
+    }
+}
+
+/// 履歴行に「先頭から再生」ボタンを表示すべきか（`!completed && position_sec > 0`）。
+pub fn can_play_from_start(entry: &WatchHistory) -> bool {
+    !entry.completed && entry.position_sec > 0
+}
+
+/// 秒数を視聴時間の和文表記に整形する（`src/lib/stats-logic.ts` 準拠）。
+///
+/// - 1 時間以上: `N時間M分`（秒切り捨て、分 0 なら `N時間`）
+/// - 1 時間未満: `M分S秒`（秒 0 なら `M分`）
+/// - 1 分未満: `S秒`
+/// - 0 以下: `0秒`
+pub fn fmt_watch_sec(sec: i64) -> String {
+    if sec <= 0 {
+        return "0秒".to_string();
+    }
+    let h = sec / 3600;
+    let m = (sec % 3600) / 60;
+    let s = sec % 60;
+    if h > 0 {
+        if m > 0 {
+            format!("{h}時間{m}分")
+        } else {
+            format!("{h}時間")
+        }
+    } else if m > 0 {
+        if s > 0 {
+            format!("{m}分{s}秒")
+        } else {
+            format!("{m}分")
+        }
+    } else {
+        format!("{s}秒")
+    }
+}
+
+/// 横断検索クエリの前後空白を除去する。空文字列は未検索として扱う。
+pub fn normalize_library_search_query(raw: &str) -> &str {
+    raw.trim()
+}
+
+/// 横断検索ヒット区分の正準順（`history` → `favorites` → `playlists` → `watchLater`）。
+pub const LIBRARY_SOURCE_ORDER: [LibrarySource; 4] = [
+    LibrarySource::History,
+    LibrarySource::Favorites,
+    LibrarySource::Playlists,
+    LibrarySource::WatchLater,
+];
+
+fn library_source_order_index(src: LibrarySource) -> usize {
+    match src {
+        LibrarySource::History => 0,
+        LibrarySource::Favorites => 1,
+        LibrarySource::Playlists => 2,
+        LibrarySource::WatchLater => 3,
+    }
+}
+
+/// ヒット区分を正準順（`history` → `favorites` → `playlists` → `watchLater`）へ並べ替える。
+pub fn sort_library_sources(sources: &[LibrarySource]) -> Vec<LibrarySource> {
+    let mut out = sources.to_vec();
+    out.sort_by_key(|&s| library_source_order_index(s));
+    out
+}
+
+/// 区分名文字列を正準順（`history` → `favorites` → `playlists` → `watchLater`）へ並べ替える。
+/// 既知外の値は元の相対順を保って末尾へ寄せる。
+pub fn sort_library_source_names<'a>(sources: &[&'a str]) -> Vec<&'a str> {
+    let mut out = sources.to_vec();
+    out.sort_by_key(|&s| match s {
+        "history" => 0usize,
+        "favorites" => 1,
+        "playlists" => 2,
+        "watchLater" => 3,
+        _ => 4,
+    });
+    out
+}
+
+/// ヒット区分の表示ラベル用 i18n キーを返す。
+pub fn library_source_label_key(src: LibrarySource) -> &'static str {
+    match src {
+        LibrarySource::History => "library.search.source.history",
+        LibrarySource::Favorites => "library.search.source.favorites",
+        LibrarySource::Playlists => "library.search.source.playlists",
+        LibrarySource::WatchLater => "library.search.source.watchLater",
+    }
+}
+
+/// 視聴統計のチャンネル表示名を解決する（`channel_title || channel_id || 不明`）。
+pub fn stats_channel_display_name(
+    channel_title: Option<&str>,
+    channel_id: Option<&str>,
+    lang: Language,
+) -> String {
+    if let Some(title) = channel_title.map(str::trim).filter(|s| !s.is_empty()) {
+        return title.to_string();
+    }
+    if let Some(id) = channel_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return id.to_string();
+    }
+    t(lang, "library.stats.unknownChannel").to_string()
+}
+
+/// `WatchHistory` から共有 `VideoRef` を生成する（タイトル空時は `video_id` フォールバック）。
+pub fn video_ref_from_history(h: &WatchHistory) -> VideoRef {
+    VideoRef {
+        video_id: h.video_id.clone(),
+        title: if h.title.is_empty() {
+            h.video_id.clone()
+        } else {
+            h.title.clone()
+        },
+        channel_id: h.channel_id.clone(),
+        channel_title: h.channel_title.clone(),
+        thumbnail_url: None,
+    }
+}
+
+/// `FavoriteEntry` から共有 `VideoRef` を生成する。
+pub fn video_ref_from_favorite(f: &FavoriteEntry) -> VideoRef {
+    VideoRef {
+        video_id: f.video_id.clone(),
+        title: if f.title.is_empty() {
+            f.video_id.clone()
+        } else {
+            f.title.clone()
+        },
+        channel_id: f.channel_id.clone(),
+        channel_title: f.channel_title.clone(),
+        thumbnail_url: f.thumbnail_url.clone(),
+    }
+}
+
+/// `WatchLaterEntry` から共有 `VideoRef` を生成する。
+pub fn video_ref_from_watch_later(w: &WatchLaterEntry) -> VideoRef {
+    VideoRef {
+        video_id: w.video_id.clone(),
+        title: if w.title.is_empty() {
+            w.video_id.clone()
+        } else {
+            w.title.clone()
+        },
+        channel_id: w.channel_id.clone(),
+        channel_title: w.channel_title.clone(),
+        thumbnail_url: w.thumbnail_url.clone(),
+    }
+}
+
+/// `LibrarySearchItem` から共有 `VideoRef` を生成する（タイトル空時は `video_id` フォールバック）。
+pub fn video_ref_from_library_search(it: &LibrarySearchItem) -> VideoRef {
+    VideoRef {
+        video_id: it.video_id.clone(),
+        title: if it.title.is_empty() {
+            it.video_id.clone()
+        } else {
+            it.title.clone()
+        },
+        channel_id: it.channel_id.clone(),
+        channel_title: it.channel_title.clone(),
+        thumbnail_url: it.thumbnail_url.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_history(
+        video_id: &str,
+        position_sec: i64,
+        duration_sec: Option<i64>,
+        completed: bool,
+    ) -> WatchHistory {
+        WatchHistory {
+            video_id: video_id.to_string(),
+            title: format!("Title {video_id}"),
+            channel_id: Some("UCtest".to_string()),
+            channel_title: Some("Channel".to_string()),
+            position_sec,
+            duration_sec,
+            last_watched_at: "2026-04-01T10:00:00Z".to_string(),
+            completed,
+        }
+    }
+
+    /// LB-01: `merge_history_page` は次ページを末尾追記し、既表示および次ページ内の `video_id` 重複を除去する。
+    #[test]
+    fn lb_01_merge_history_page_appends_and_deduplicates() {
+        let current = vec![
+            sample_history("vidA", 10, Some(100), false),
+            sample_history("vidB", 20, Some(100), false),
+        ];
+        let page = vec![
+            sample_history("vidB", 30, Some(100), false),
+            sample_history("vidC", 40, Some(100), false),
+            sample_history("vidC", 50, Some(100), false),
+            sample_history("vidD", 60, Some(100), false),
+        ];
+        let merged = merge_history_page(&current, page);
+        let ids: Vec<&str> = merged.iter().map(|h| h.video_id.as_str()).collect();
+        assert_eq!(ids, vec!["vidA", "vidB", "vidC", "vidD"]);
+        // 既存行の内容が維持されること
+        assert_eq!(merged[1].position_sec, 20);
+    }
+
+    /// LB-02: 視聴進捗判定は `completed` 優先、`duration_sec > 0` で 0..=100 丸め、それ以外は非表示。
+    #[test]
+    fn lb_02_history_progress_and_play_from_start() {
+        // completed 優先（position/duration に関係なく Completed）
+        assert_eq!(
+            history_progress(true, 10, Some(100)),
+            HistoryProgress::Completed
+        );
+        assert_eq!(history_progress(true, 0, None), HistoryProgress::Completed);
+
+        // 百分率丸めと 0..=100 クランプ
+        assert_eq!(
+            history_progress(false, 50, Some(200)),
+            HistoryProgress::Percent(25)
+        );
+        assert_eq!(
+            history_progress(false, 2, Some(3)),
+            HistoryProgress::Percent(67)
+        );
+        assert_eq!(
+            history_progress(false, 999, Some(100)),
+            HistoryProgress::Percent(100)
+        );
+        assert_eq!(
+            history_progress(false, -10, Some(100)),
+            HistoryProgress::Percent(0)
+        );
+
+        // duration 未確定・0 以下は None
+        assert_eq!(history_progress(false, 30, None), HistoryProgress::None);
+        assert_eq!(history_progress(false, 30, Some(0)), HistoryProgress::None);
+        assert_eq!(history_progress(false, 30, Some(-5)), HistoryProgress::None);
+
+        // i18n 整形と「先頭から再生」表示条件
+        let in_progress = sample_history("v1", 45, Some(90), false);
+        assert_eq!(
+            format_history_progress(Language::Ja, &in_progress).as_deref(),
+            Some("50% 視聴済み")
+        );
+        assert_eq!(
+            format_history_progress(Language::En, &in_progress).as_deref(),
+            Some("50% watched")
+        );
+        assert!(can_play_from_start(&in_progress));
+
+        let done = sample_history("v2", 90, Some(90), true);
+        assert_eq!(
+            format_history_progress(Language::Ja, &done).as_deref(),
+            Some("視聴済み")
+        );
+        assert!(!can_play_from_start(&done));
+
+        let at_zero = sample_history("v3", 0, Some(90), false);
+        assert!(!can_play_from_start(&at_zero));
+    }
+
+    /// LB-03: `fmt_watch_sec` の各境界（0 以下・1 分未満・1 時間未満・1 時間以上）。
+    #[test]
+    fn lb_03_fmt_watch_sec_boundaries() {
+        assert_eq!(fmt_watch_sec(0), "0秒");
+        assert_eq!(fmt_watch_sec(-1), "0秒");
+        assert_eq!(fmt_watch_sec(-3600), "0秒");
+
+        assert_eq!(fmt_watch_sec(1), "1秒");
+        assert_eq!(fmt_watch_sec(59), "59秒");
+
+        assert_eq!(fmt_watch_sec(60), "1分");
+        assert_eq!(fmt_watch_sec(75), "1分15秒");
+        assert_eq!(fmt_watch_sec(3599), "59分59秒");
+
+        assert_eq!(fmt_watch_sec(3600), "1時間");
+        assert_eq!(fmt_watch_sec(3659), "1時間");
+        assert_eq!(fmt_watch_sec(3661), "1時間1分");
+        assert_eq!(fmt_watch_sec(45296), "12時間34分");
+    }
+
+    /// LB-04: 横断検索クエリの正規化（前後空白のみトリム・中間空白保持）。
+    #[test]
+    fn lb_04_normalize_library_search_query() {
+        assert_eq!(normalize_library_search_query("  abc  "), "abc");
+        assert_eq!(normalize_library_search_query(""), "");
+        assert_eq!(normalize_library_search_query("   \t\n  "), "");
+        assert_eq!(normalize_library_search_query("a b"), "a b");
+    }
+
+    /// LB-05: ヒット区分の正準順ソート・既知外末尾寄せ・i18n キー写像。
+    #[test]
+    fn lb_05_sort_library_sources_and_label_keys() {
+        let input = [
+            LibrarySource::WatchLater,
+            LibrarySource::History,
+            LibrarySource::Playlists,
+        ];
+        assert_eq!(
+            sort_library_sources(&input),
+            vec![
+                LibrarySource::History,
+                LibrarySource::Playlists,
+                LibrarySource::WatchLater,
+            ]
+        );
+        assert_eq!(
+            sort_library_sources(&LIBRARY_SOURCE_ORDER),
+            LIBRARY_SOURCE_ORDER.to_vec()
+        );
+
+        // 既知外の文字列は末尾へ寄せつつ既知区分の正準順を維持する
+        assert_eq!(
+            sort_library_source_names(&["futureTab", "favorites", "history", "other"]),
+            vec!["history", "favorites", "futureTab", "other"]
+        );
+
+        assert_eq!(
+            library_source_label_key(LibrarySource::History),
+            "library.search.source.history"
+        );
+        assert_eq!(
+            library_source_label_key(LibrarySource::Favorites),
+            "library.search.source.favorites"
+        );
+        assert_eq!(
+            library_source_label_key(LibrarySource::Playlists),
+            "library.search.source.playlists"
+        );
+        assert_eq!(
+            library_source_label_key(LibrarySource::WatchLater),
+            "library.search.source.watchLater"
+        );
+    }
+
+    /// LB-06: 統計のチャンネル名フォールバック（`channel_title || channel_id || 不明`）。
+    #[test]
+    fn lb_06_stats_channel_display_name_fallback() {
+        assert_eq!(
+            stats_channel_display_name(Some("My Channel"), Some("UC123"), Language::Ja),
+            "My Channel"
+        );
+        assert_eq!(
+            stats_channel_display_name(Some("  "), Some("UC123"), Language::Ja),
+            "UC123"
+        );
+        assert_eq!(
+            stats_channel_display_name(None, None, Language::Ja),
+            "（不明）"
+        );
+        assert_eq!(
+            stats_channel_display_name(None, Some(""), Language::En),
+            "(unknown)"
+        );
+    }
+}

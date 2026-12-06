@@ -26,6 +26,7 @@ pub enum ToastAction {
     OpenLogs,
     OpenFolder(PathBuf),
     RestoreFavorite(ytb_core::model::FavoriteEntry),
+    RestoreHistory(ytb_core::model::WatchHistory),
     PlayVideo(String),
 }
 

@@ -24,6 +24,7 @@ pub enum ContextMenuSource {
     RelatedPanel { instance_id: u32 },
     Feed,
     Search,
+    Library,
 }
 
 /// 現在開いているコンテキストメニューの対象情報。
@@ -194,6 +195,29 @@ pub fn should_close_context_menu_on_feed_read(
             target,
             Some(t) if t.source == ContextMenuSource::Feed && t.video.video_id == video_id
         )
+}
+
+/// `/library` でサブタブ切替または一覧置換（履歴再読込・検索条件変更・横断検索置換）が
+/// 行われた際にコンテキストメニューを閉じるべきかを判定する。
+///
+/// `ContextMenuSource::Library` 起点のメニューのみ閉じ、他画面起点メニューは維持する。
+pub fn should_close_context_menu_on_library_reset(target: Option<&VideoContextMenuTarget>) -> bool {
+    matches!(target.map(|t| t.source), Some(ContextMenuSource::Library))
+}
+
+/// `/library` で個別項目削除（履歴削除・お気に入り解除・あとで見る解除）が行われた際に、
+/// コンテキストメニューを閉じるべきかを判定する。
+///
+/// `ContextMenuSource::Library` 起点かつ削除対象 `video_id` に一致するメニューのみ閉じ、
+/// 他画面起点や別動画のメニューは維持する。
+pub fn should_close_context_menu_on_library_item_removal(
+    target: Option<&VideoContextMenuTarget>,
+    removed_video_id: &str,
+) -> bool {
+    matches!(
+        target,
+        Some(t) if t.source == ContextMenuSource::Library && t.video.video_id == removed_video_id
+    )
 }
 
 /// 引数なしコンテキストメニューコールバック型。
@@ -557,6 +581,51 @@ mod tests {
             Some(&feed_t),
             "dQw4w9WgXcQ",
             false
+        ));
+    }
+
+    /// VCM-06: `/library` の一覧置換・サブタブ切替・個別削除は `ContextMenuSource::Library` のみ閉じる。
+    #[test]
+    fn vcm_06_library_reset_and_item_removal_close_only_library_target() {
+        let lib_t = sample_target(ContextMenuSource::Library, Some("UC1"));
+        let feed_t = sample_target(ContextMenuSource::Feed, Some("UC1"));
+        let search_t = sample_target(ContextMenuSource::Search, Some("UC1"));
+        let related_t = sample_target(
+            ContextMenuSource::RelatedPanel { instance_id: 5 },
+            Some("UC1"),
+        );
+
+        assert!(should_close_context_menu_on_library_reset(Some(&lib_t)));
+        assert!(!should_close_context_menu_on_library_reset(Some(&feed_t)));
+        assert!(!should_close_context_menu_on_library_reset(Some(&search_t)));
+        assert!(!should_close_context_menu_on_library_reset(Some(
+            &related_t
+        )));
+        assert!(!should_close_context_menu_on_library_reset(None));
+
+        assert!(should_close_context_menu_on_library_item_removal(
+            Some(&lib_t),
+            "dQw4w9WgXcQ"
+        ));
+        assert!(!should_close_context_menu_on_library_item_removal(
+            Some(&lib_t),
+            "otherVideo01"
+        ));
+        assert!(!should_close_context_menu_on_library_item_removal(
+            Some(&feed_t),
+            "dQw4w9WgXcQ"
+        ));
+        assert!(!should_close_context_menu_on_library_item_removal(
+            Some(&search_t),
+            "dQw4w9WgXcQ"
+        ));
+        assert!(!should_close_context_menu_on_library_item_removal(
+            Some(&related_t),
+            "dQw4w9WgXcQ"
+        ));
+        assert!(!should_close_context_menu_on_library_item_removal(
+            None,
+            "dQw4w9WgXcQ"
         ));
     }
 }

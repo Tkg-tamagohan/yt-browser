@@ -8,20 +8,25 @@ use ytb_core::workflow;
 
 use crate::components::toast::{ToastAction, ToastKind};
 use crate::components::video_context_menu::{
-    should_close_context_menu_on_channel_block, ContextMenuSource, ContextMenuTrigger,
+    should_close_context_menu_on_channel_block, should_close_context_menu_on_library_item_removal,
+    ContextMenuSource, ContextMenuTrigger,
 };
 use crate::components::video_row::ThumbResolve;
 use crate::i18n::{t, t_fmt};
 use crate::image_cache::make_decoder;
 use crate::logic::context_menu::finish_playlist_add_with;
 use crate::logic::feed::{player_navigate_on_play, SETTING_PLAYER_NAVIGATE_ON_PLAY};
+use crate::logic::library::{
+    normalize_library_search_query, video_ref_from_favorite, video_ref_from_history,
+    video_ref_from_library_search, video_ref_from_watch_later, LibraryTab,
+};
 use crate::logic::livewait::wait_add_outcome_key;
 use crate::logic::queue::{QueuePanelSideTab, MAX_QUEUE_ITEMS};
 use crate::logic::shortcuts::{
     can_dispatch_shortcut, has_any_focused_text_input_handle, has_visible_focused_text_input,
-    is_bookmark_label_input_visible, is_save_playlist_input_visible, move_index,
-    resolve_selected_index, resolve_shortcut, shortcuts_enabled, ShortcutAction, ShortcutGuard,
-    ShortcutRowKey, TextInputFocusState, SETTING_UI_SHORTCUTS,
+    is_bookmark_label_input_visible, is_library_tab_input_visible, is_save_playlist_input_visible,
+    move_index, resolve_selected_index, resolve_shortcut, shortcuts_enabled, LibraryShortcutTab,
+    ShortcutAction, ShortcutGuard, ShortcutRowKey, TextInputFocusState, SETTING_UI_SHORTCUTS,
 };
 use crate::logic::video_actions::{
     fallback_thumbnail_url, is_allowed_thumbnail_url, video_ref_from_feed, video_ref_from_search,
@@ -56,6 +61,8 @@ impl ShellView {
                 self.search.session.initialized = true;
                 self.search.session.last_prefetched_bucket = None;
                 self.refresh_search_video_actions(cx);
+            } else if tab == NavTab::Library {
+                self.library_refresh_all(cx);
             }
         }
     }
@@ -164,8 +171,9 @@ impl ShellView {
         .detach();
     }
 
-    /// 全 7 `TextInput`（`feed` の 2 入力は 1 スロットへ集約）の可視状態と `FocusHandle` 状態を一元収集する。
-    fn text_input_focus_states(&self, window: &Window, cx: &App) -> [TextInputFocusState; 6] {
+    /// 全 9 `TextInput`（`feed` の 2 入力は 1 スロットへ集約、`library` の 2 入力はサブタブ別に分離）の
+    /// 可視状態と `FocusHandle` 状態を一元収集する。
+    fn text_input_focus_states(&self, window: &Window, cx: &App) -> [TextInputFocusState; 8] {
         [
             TextInputFocusState {
                 visible: self.active_tab == NavTab::Play,
@@ -214,6 +222,20 @@ impl ShellView {
                 visible: self.active_tab == NavTab::Search,
                 handle_focused: self.search.is_any_text_input_focused(window, cx),
             },
+            TextInputFocusState {
+                visible: is_library_tab_input_visible(
+                    self.active_tab == NavTab::Library,
+                    self.library.session.active_tab == LibraryTab::History,
+                ),
+                handle_focused: self.library.is_history_search_focused(window, cx),
+            },
+            TextInputFocusState {
+                visible: is_library_tab_input_visible(
+                    self.active_tab == NavTab::Library,
+                    self.library.session.active_tab == LibraryTab::Search,
+                ),
+                handle_focused: self.library.is_cross_search_focused(window, cx),
+            },
         ]
     }
 
@@ -236,6 +258,7 @@ impl ShellView {
         }
         self.feed.clear_marked_text(cx);
         self.search.clear_marked_text(cx);
+        self.library.clear_marked_text(cx);
     }
 
     /// 可視・非表示を問わずいずれかの `TextInput` の `FocusHandle` がフォーカス中なら `window.blur()` し、
@@ -296,7 +319,79 @@ impl ShellView {
                     });
                 }
             }
-            _ => {}
+            NavTab::Library => match self.library.session.active_tab {
+                LibraryTab::History => {
+                    for (row_idx, item) in self.library.session.history.iter().enumerate() {
+                        out.push(VisibleVideoRow {
+                            key: ShortcutRowKey::Library(
+                                LibraryShortcutTab::History,
+                                item.video_id.clone(),
+                            ),
+                            scroll_target: ShortcutScrollTarget::Library {
+                                tab: LibraryShortcutTab::History,
+                                row_idx,
+                            },
+                            video: video_ref_from_history(item),
+                            play_target: ShortcutPlayTarget::Library(item.video_id.clone()),
+                        });
+                    }
+                }
+                LibraryTab::Favorites => {
+                    for (row_idx, item) in self.library.session.favorites.iter().enumerate() {
+                        out.push(VisibleVideoRow {
+                            key: ShortcutRowKey::Library(
+                                LibraryShortcutTab::Favorites,
+                                item.video_id.clone(),
+                            ),
+                            scroll_target: ShortcutScrollTarget::Library {
+                                tab: LibraryShortcutTab::Favorites,
+                                row_idx,
+                            },
+                            video: video_ref_from_favorite(item),
+                            play_target: ShortcutPlayTarget::Library(item.video_id.clone()),
+                        });
+                    }
+                }
+                LibraryTab::WatchLater => {
+                    for (row_idx, item) in self.library.session.watch_later.iter().enumerate() {
+                        out.push(VisibleVideoRow {
+                            key: ShortcutRowKey::Library(
+                                LibraryShortcutTab::WatchLater,
+                                item.video_id.clone(),
+                            ),
+                            scroll_target: ShortcutScrollTarget::Library {
+                                tab: LibraryShortcutTab::WatchLater,
+                                row_idx,
+                            },
+                            video: video_ref_from_watch_later(item),
+                            play_target: ShortcutPlayTarget::Library(item.video_id.clone()),
+                        });
+                    }
+                }
+                LibraryTab::Search => {
+                    if !normalize_library_search_query(&self.library.session.search_query)
+                        .is_empty()
+                    {
+                        for (row_idx, item) in self.library.session.search_items.iter().enumerate()
+                        {
+                            out.push(VisibleVideoRow {
+                                key: ShortcutRowKey::Library(
+                                    LibraryShortcutTab::Search,
+                                    item.video_id.clone(),
+                                ),
+                                scroll_target: ShortcutScrollTarget::Library {
+                                    tab: LibraryShortcutTab::Search,
+                                    row_idx,
+                                },
+                                video: video_ref_from_library_search(item),
+                                play_target: ShortcutPlayTarget::Library(item.video_id.clone()),
+                            });
+                        }
+                    }
+                }
+                LibraryTab::Playlists | LibraryTab::Stats => {}
+            },
+            NavTab::Settings => {}
         }
         out
     }
@@ -329,7 +424,9 @@ impl ShellView {
         }
         match self.shortcut_selected.as_ref()? {
             ShortcutRowKey::Feed(vid) => Some(vid.as_str()),
-            ShortcutRowKey::Related(_, _) | ShortcutRowKey::Search(_) => None,
+            ShortcutRowKey::Related(_, _)
+            | ShortcutRowKey::Search(_)
+            | ShortcutRowKey::Library(_, _) => None,
         }
     }
 
@@ -339,7 +436,19 @@ impl ShellView {
         }
         match self.shortcut_selected.as_ref()? {
             ShortcutRowKey::Search(vid) => Some(vid.as_str()),
-            ShortcutRowKey::Related(_, _) | ShortcutRowKey::Feed(_) => None,
+            ShortcutRowKey::Related(_, _)
+            | ShortcutRowKey::Feed(_)
+            | ShortcutRowKey::Library(_, _) => None,
+        }
+    }
+
+    pub(super) fn selected_library_video_id(&self, tab: LibraryShortcutTab) -> Option<&str> {
+        if !self.shortcuts_enabled || self.active_tab != NavTab::Library {
+            return None;
+        }
+        match self.shortcut_selected.as_ref()? {
+            ShortcutRowKey::Library(sel_tab, vid) if *sel_tab == tab => Some(vid.as_str()),
+            _ => None,
         }
     }
 
@@ -370,6 +479,51 @@ impl ShellView {
                         .iter()
                         .any(|it| it.video_id == *sel_vid)
             }
+            ShortcutRowKey::Library(sel_tab, sel_vid) => {
+                self.active_tab == NavTab::Library
+                    && match sel_tab {
+                        LibraryShortcutTab::History => {
+                            self.library.session.active_tab == LibraryTab::History
+                                && self
+                                    .library
+                                    .session
+                                    .history
+                                    .iter()
+                                    .any(|it| it.video_id == *sel_vid)
+                        }
+                        LibraryShortcutTab::Favorites => {
+                            self.library.session.active_tab == LibraryTab::Favorites
+                                && self
+                                    .library
+                                    .session
+                                    .favorites
+                                    .iter()
+                                    .any(|it| it.video_id == *sel_vid)
+                        }
+                        LibraryShortcutTab::WatchLater => {
+                            self.library.session.active_tab == LibraryTab::WatchLater
+                                && self
+                                    .library
+                                    .session
+                                    .watch_later
+                                    .iter()
+                                    .any(|it| it.video_id == *sel_vid)
+                        }
+                        LibraryShortcutTab::Search => {
+                            self.library.session.active_tab == LibraryTab::Search
+                                && !normalize_library_search_query(
+                                    &self.library.session.search_query,
+                                )
+                                .is_empty()
+                                && self
+                                    .library
+                                    .session
+                                    .search_items
+                                    .iter()
+                                    .any(|it| it.video_id == *sel_vid)
+                        }
+                    }
+            }
         };
         if !still_visible {
             self.shortcut_selected = None;
@@ -387,6 +541,7 @@ impl ShellView {
             && !self.context_menu.input.read(cx).has_marked_text()
             && !self.feed.has_marked_text(cx)
             && !self.search.has_marked_text(cx)
+            && !self.library.has_marked_text(cx)
         {
             if self.context_menu.is_open() {
                 if self
@@ -465,6 +620,35 @@ impl ShellView {
                                 .scroll_to_item(row_idx, ScrollStrategy::Center);
                             self.ensure_search_thumbnails_around(row_idx, cx);
                         }
+                        ShortcutScrollTarget::Library { tab, row_idx } => {
+                            let lib_tab = match tab {
+                                LibraryShortcutTab::History => {
+                                    self.library
+                                        .history_scroll_handle
+                                        .scroll_to_item(row_idx, ScrollStrategy::Center);
+                                    LibraryTab::History
+                                }
+                                LibraryShortcutTab::Favorites => {
+                                    self.library
+                                        .favorites_scroll_handle
+                                        .scroll_to_item(row_idx, ScrollStrategy::Center);
+                                    LibraryTab::Favorites
+                                }
+                                LibraryShortcutTab::WatchLater => {
+                                    self.library
+                                        .watch_later_scroll_handle
+                                        .scroll_to_item(row_idx, ScrollStrategy::Center);
+                                    LibraryTab::WatchLater
+                                }
+                                LibraryShortcutTab::Search => {
+                                    self.library
+                                        .search_scroll_handle
+                                        .scroll_to_item(row_idx, ScrollStrategy::Center);
+                                    LibraryTab::Search
+                                }
+                            };
+                            self.ensure_library_thumbnails_around(lib_tab, row_idx, cx);
+                        }
                     }
                 }
                 cx.notify();
@@ -487,6 +671,9 @@ impl ShellView {
                         }
                         ShortcutPlayTarget::Search(video_id) => {
                             self.search_play_item(video_id, cx);
+                        }
+                        ShortcutPlayTarget::Library(video_id) => {
+                            self.library_play_item(video_id, true, cx);
                         }
                     }
                 }
@@ -685,6 +872,12 @@ impl ShellView {
         if self.search.session.initialized || self.active_tab == NavTab::Search {
             self.refresh_search_video_actions(cx);
         }
+        if self.library.session.initialized || self.active_tab == NavTab::Library {
+            self.refresh_library_video_actions(cx);
+            if !normalize_library_search_query(&self.library.session.search_query).is_empty() {
+                self.library_refresh_search_now(cx);
+            }
+        }
     }
 
     fn refresh_related_video_actions(&mut self, instance_id: u32, cx: &mut Context<Self>) {
@@ -880,6 +1073,35 @@ impl ShellView {
                         {
                             view.refresh_search_video_actions(cx);
                         }
+                        if view.library.session.initialized || view.active_tab == NavTab::Library {
+                            if view
+                                .library
+                                .session
+                                .video_actions
+                                .on_fav_change(&vid, next_faved)
+                            {
+                                view.refresh_library_video_actions(cx);
+                            }
+                            if next_faved {
+                                view.library_load_favorites(cx);
+                            } else {
+                                view.library.session.remove_favorite_local(&vid);
+                                if view.library.session.active_tab == LibraryTab::Favorites
+                                    && should_close_context_menu_on_library_item_removal(
+                                        view.context_menu.target.as_ref(),
+                                        &vid,
+                                    )
+                                {
+                                    view.close_video_context_menu(cx);
+                                }
+                                view.prune_shortcut_selection();
+                            }
+                            if !normalize_library_search_query(&view.library.session.search_query)
+                                .is_empty()
+                            {
+                                view.library_refresh_search_now(cx);
+                            }
+                        }
                         if currently_faved {
                             if let Some(snapshot) = removed_snapshot {
                                 view.push_toast_with_action(
@@ -966,6 +1188,17 @@ impl ShellView {
                             && view.search.session.video_actions.on_fav_change(&vid, true)
                         {
                             view.refresh_search_video_actions(cx);
+                        }
+                        if view.library.session.initialized || view.active_tab == NavTab::Library {
+                            if view.library.session.video_actions.on_fav_change(&vid, true) {
+                                view.refresh_library_video_actions(cx);
+                            }
+                            view.library_load_favorites(cx);
+                            if !normalize_library_search_query(&view.library.session.search_query)
+                                .is_empty()
+                            {
+                                view.library_refresh_search_now(cx);
+                            }
                         }
                         view.push_toast(
                             t(view.lang, "library.restored").to_string(),
@@ -1054,6 +1287,35 @@ impl ShellView {
                                 .on_watch_later_change(&vid, next_wl)
                         {
                             view.refresh_search_video_actions(cx);
+                        }
+                        if view.library.session.initialized || view.active_tab == NavTab::Library {
+                            if view
+                                .library
+                                .session
+                                .video_actions
+                                .on_watch_later_change(&vid, next_wl)
+                            {
+                                view.refresh_library_video_actions(cx);
+                            }
+                            if next_wl {
+                                view.library_load_watch_later(cx);
+                            } else {
+                                view.library.session.remove_watch_later_local(&vid);
+                                if view.library.session.active_tab == LibraryTab::WatchLater
+                                    && should_close_context_menu_on_library_item_removal(
+                                        view.context_menu.target.as_ref(),
+                                        &vid,
+                                    )
+                                {
+                                    view.close_video_context_menu(cx);
+                                }
+                                view.prune_shortcut_selection();
+                            }
+                            if !normalize_library_search_query(&view.library.session.search_query)
+                                .is_empty()
+                            {
+                                view.library_refresh_search_now(cx);
+                            }
                         }
                         let msg_key = if currently_watch_later {
                             "library.watchLater.removed"
@@ -1368,6 +1630,7 @@ impl ShellView {
                 .unwrap_or_default(),
             ContextMenuSource::Feed => self.feed.video_actions.playlists.clone(),
             ContextMenuSource::Search => self.search.session.video_actions.playlists.clone(),
+            ContextMenuSource::Library => self.library.session.video_actions.playlists.clone(),
         }
     }
 
@@ -1394,6 +1657,14 @@ impl ShellView {
             && self.search.session.video_actions.on_playlist_added()
         {
             self.refresh_search_video_actions(cx);
+        }
+        if self.library.session.initialized || self.active_tab == NavTab::Library {
+            if self.library.session.video_actions.on_playlist_added() {
+                self.refresh_library_video_actions(cx);
+            }
+            if !normalize_library_search_query(&self.library.session.search_query).is_empty() {
+                self.library_refresh_search_now(cx);
+            }
         }
     }
 
@@ -1532,6 +1803,13 @@ impl ShellView {
                         if view.search.session.initialized || view.active_tab == NavTab::Search {
                             let _ = view
                                 .search
+                                .session
+                                .video_actions
+                                .on_playlist_created(pl.clone());
+                        }
+                        if view.library.session.initialized || view.active_tab == NavTab::Library {
+                            let _ = view
+                                .library
                                 .session
                                 .video_actions
                                 .on_playlist_created(pl.clone());
