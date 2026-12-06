@@ -26,10 +26,11 @@ use crate::i18n::{t, t_fmt, Language};
 use crate::image_cache::ImageCache;
 use crate::logic::context_menu::{context_menu_max_height, context_menu_pos_with_size};
 use crate::logic::feed::{
-    broadcast_display_of, build_feed_display_rows, can_load_more_feed, feed_filter_key,
-    filter_channels_by_category, mark_feed_item_read, merge_feed_load_more, merge_feed_reload,
-    should_show_empty_load_more, BroadcastBadge, BroadcastTimeKind, FeedDisplayRow, FeedKindFilter,
-    FeedLoadMoreParams, FeedReloadParams,
+    broadcast_display_of, build_feed_display_rows, can_load_more_feed,
+    channel_matches_category_filter, feed_filter_key, filter_channels_by_category,
+    mark_feed_item_read, merge_feed_load_more, merge_feed_reload, should_show_empty_load_more,
+    BroadcastBadge, BroadcastTimeKind, FeedDisplayRow, FeedKindFilter, FeedLoadMoreParams,
+    FeedReloadParams,
 };
 use crate::logic::video_actions::{video_ref_from_feed, VideoActionState};
 use crate::theme::{Density, DensityMetrics, Theme};
@@ -72,6 +73,35 @@ pub struct FeedDropdownState {
     pub kind: FeedDropdownKind,
     pub anchor_x: f32,
     pub anchor_y: f32,
+}
+
+/// 現在の購読チャンネル一覧および左列カテゴリ絞込条件に照らし、
+/// 開いている `/feed` 共有ドロップダウンの表示対象が失われたかを判定する。
+///
+/// - `FeedDropdownKind::ChannelCategory(cid)`: 対象チャンネルが購読解除または
+///   `chan_cat_filter` 条件外となって左列から消滅した場合に `true`。
+/// - `FeedDropdownKind::ChanCatFilter`: 購読チャンネルが 0 件となり、
+///   左列チャンネル一覧パネルごと消滅した場合に `true`。
+/// - それ以外の常設ドロップダウン（`SubCategory`・`FeedFilterCat`・`FeedFilterKind`）は
+///   常にトリガーが存在するため `false`。
+pub fn should_close_feed_dropdown(
+    dropdown: Option<&FeedDropdownState>,
+    channels: &[Channel],
+    chan_cat_filter: Option<i64>,
+) -> bool {
+    let Some(dd) = dropdown else {
+        return false;
+    };
+    match &dd.kind {
+        FeedDropdownKind::ChannelCategory(channel_id) => !channels.iter().any(|c| {
+            c.channel_id == *channel_id
+                && channel_matches_category_filter(c.category_id, chan_cat_filter)
+        }),
+        FeedDropdownKind::ChanCatFilter => channels.is_empty(),
+        FeedDropdownKind::SubCategory
+        | FeedDropdownKind::FeedFilterCat
+        | FeedDropdownKind::FeedFilterKind => false,
+    }
 }
 
 /// 先頭ページ再取得（`apply_reload`）の適用結果。
@@ -1575,4 +1605,109 @@ pub fn render_feed_dropdown_overlay(
         })
         .child(list)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_channel(id: &str, category_id: Option<i64>) -> Channel {
+        Channel {
+            channel_id: id.to_string(),
+            title: id.to_string(),
+            thumbnail_url: None,
+            category_id,
+            subscribed_at: String::new(),
+            last_polled_at: None,
+        }
+    }
+
+    fn dropdown_state(kind: FeedDropdownKind) -> FeedDropdownState {
+        FeedDropdownState {
+            kind,
+            anchor_x: 120.0,
+            anchor_y: 240.0,
+        }
+    }
+
+    /// FP-01: `should_close_feed_dropdown` は購読解除または左列カテゴリ絞込条件外で
+    /// 対象行が消滅した `ChannelCategory` ドロップダウンのみ閉じる。
+    #[test]
+    fn fp_01_should_close_feed_dropdown_on_channel_removal_and_category_filter() {
+        let dd_a = dropdown_state(FeedDropdownKind::ChannelCategory("UC_A".to_string()));
+        let ch_a_cat10 = sample_channel("UC_A", Some(10));
+        let ch_a_cat20 = sample_channel("UC_A", Some(20));
+        let ch_a_none = sample_channel("UC_A", None);
+        let ch_b_cat10 = sample_channel("UC_B", Some(10));
+
+        // すべて表示（None）: 対象チャンネルが残存すれば維持、購読解除で消滅すれば閉じる
+        assert!(!should_close_feed_dropdown(
+            Some(&dd_a),
+            &[ch_a_cat10.clone(), ch_b_cat10.clone()],
+            None
+        ));
+        assert!(should_close_feed_dropdown(
+            Some(&dd_a),
+            std::slice::from_ref(&ch_b_cat10),
+            None
+        ));
+        assert!(should_close_feed_dropdown(Some(&dd_a), &[], None));
+
+        // 指定カテゴリ絞込（Some(10)）: 一致なら維持、別カテゴリ・未分類へ変更されたら閉じる
+        assert!(!should_close_feed_dropdown(
+            Some(&dd_a),
+            &[ch_a_cat10.clone(), ch_b_cat10.clone()],
+            Some(10)
+        ));
+        assert!(should_close_feed_dropdown(
+            Some(&dd_a),
+            &[ch_a_cat20.clone(), ch_b_cat10.clone()],
+            Some(10)
+        ));
+        assert!(should_close_feed_dropdown(
+            Some(&dd_a),
+            &[ch_a_none.clone(), ch_b_cat10.clone()],
+            Some(10)
+        ));
+
+        // 未分類絞込（Some(0)）: 未分類なら維持、カテゴリ付与されたら閉じる
+        assert!(!should_close_feed_dropdown(
+            Some(&dd_a),
+            &[ch_a_none, ch_b_cat10.clone()],
+            Some(0)
+        ));
+        assert!(should_close_feed_dropdown(
+            Some(&dd_a),
+            &[ch_a_cat10, ch_b_cat10],
+            Some(0)
+        ));
+    }
+
+    /// FP-02: `should_close_feed_dropdown` は全チャンネル消滅時のみ `ChanCatFilter` を閉じ、
+    /// 常設ドロップダウンおよび未開状態は常に維持する。
+    #[test]
+    fn fp_02_should_close_feed_dropdown_on_chan_cat_filter_and_persistent_kinds() {
+        let dd_chan_filter = dropdown_state(FeedDropdownKind::ChanCatFilter);
+        let ch_cat20 = sample_channel("UC_B", Some(20));
+
+        // チャンネルが 1 件以上あれば左列パネルとフィルタボタンは存続する（表示一致 0 件でも維持）
+        assert!(!should_close_feed_dropdown(
+            Some(&dd_chan_filter),
+            &[ch_cat20],
+            Some(10)
+        ));
+        // 最後の 1 件が解除されて channels が空になるとパネルごと消滅するため閉じる
+        assert!(should_close_feed_dropdown(Some(&dd_chan_filter), &[], None));
+
+        // 常設ドロップダウンと未開状態は channels が空でも維持
+        for persistent_kind in [
+            FeedDropdownKind::SubCategory,
+            FeedDropdownKind::FeedFilterCat,
+            FeedDropdownKind::FeedFilterKind,
+        ] {
+            let dd = dropdown_state(persistent_kind);
+            assert!(!should_close_feed_dropdown(Some(&dd), &[], None));
+        }
+        assert!(!should_close_feed_dropdown(None, &[], None));
+    }
 }

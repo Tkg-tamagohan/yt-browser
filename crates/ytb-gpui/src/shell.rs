@@ -100,9 +100,9 @@ use crate::logic::video_actions::{
 use crate::pages::feed::{
     feed_virtual_row_height, now_epoch_ms, render_feed_channel_header_row,
     render_feed_dropdown_overlay, render_feed_load_more_row, render_feed_page, render_feed_row,
-    FeedClickCb, FeedDropdownCallbacks, FeedDropdownKind, FeedPageCallbacks, FeedPageState,
-    FeedReloadApplyResult, FeedRowCallbacks, FeedRowRenderCtx, FEED_NARROW_BREAKPOINT_PX,
-    FEED_PREFETCH_BUCKET_SIZE, FEED_THUMB_PREFETCH_WINDOW,
+    should_close_feed_dropdown, FeedClickCb, FeedDropdownCallbacks, FeedDropdownKind,
+    FeedPageCallbacks, FeedPageState, FeedReloadApplyResult, FeedRowCallbacks, FeedRowRenderCtx,
+    FEED_NARROW_BREAKPOINT_PX, FEED_PREFETCH_BUCKET_SIZE, FEED_THUMB_PREFETCH_WINDOW,
 };
 use crate::pages::search::{
     render_search_load_more_row, render_search_page, render_search_row, search_is_narrow_layout,
@@ -4798,6 +4798,13 @@ impl ShellView {
             let _ = this.update(cx, |view, cx| match res {
                 Ok(Ok((chs, cats))) => {
                     if view.feed.apply_meta(meta_seq, chs, cats) {
+                        if should_close_feed_dropdown(
+                            view.feed.dropdown.as_ref(),
+                            &view.feed.channels,
+                            view.feed.chan_cat_filter,
+                        ) {
+                            view.close_feed_dropdown(cx);
+                        }
                         cx.notify();
                     }
                 }
@@ -4930,6 +4937,13 @@ impl ShellView {
                         ) {
                             view.close_video_context_menu(cx);
                         }
+                        if should_close_feed_dropdown(
+                            view.feed.dropdown.as_ref(),
+                            &view.feed.channels,
+                            view.feed.chan_cat_filter,
+                        ) {
+                            view.close_feed_dropdown(cx);
+                        }
                         view.prune_shortcut_selection();
                         for card in view.cards.values_mut() {
                             if let Some(c) = card.channel.as_mut() {
@@ -4995,6 +5009,13 @@ impl ShellView {
                         .find(|c| c.channel_id == channel_id)
                     {
                         ch.category_id = category_id;
+                    }
+                    if should_close_feed_dropdown(
+                        view.feed.dropdown.as_ref(),
+                        &view.feed.channels,
+                        view.feed.chan_cat_filter,
+                    ) {
+                        view.close_feed_dropdown(cx);
                     }
                     view.feed_refresh_meta(cx);
                     if view.feed.filter_cat.is_some() {
