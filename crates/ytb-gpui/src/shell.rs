@@ -52,8 +52,9 @@ use crate::components::select::{select_group, SelectOption};
 use crate::components::text_input::{TextInput, TextInputEvent};
 use crate::components::toast::{toast_stack, ToastAction, ToastKind, ToastQueue};
 use crate::components::video_context_menu::{
-    render_video_context_menu, ContextMenuSource, ContextMenuTrigger, VideoContextMenuCallbacks,
-    VideoContextMenuState,
+    render_video_context_menu, should_close_context_menu_on_channel_block,
+    should_close_context_menu_on_search_reset, ContextMenuSource, ContextMenuTrigger,
+    VideoContextMenuCallbacks, VideoContextMenuState,
 };
 use crate::components::video_row::{ThumbResolve, ThumbnailTracker};
 use crate::components::virtual_list::virtual_list;
@@ -3807,14 +3808,11 @@ impl ShellView {
                         }
                         view.feed.remove_channel_items(&channel_id);
                         view.search.session.remove_blocked_channel(&channel_id);
-                        if view
-                            .context_menu
-                            .target
-                            .as_ref()
-                            .and_then(|t| t.video.channel_id.as_deref())
-                            == Some(channel_id.as_str())
-                        {
-                            view.context_menu.close();
+                        if should_close_context_menu_on_channel_block(
+                            view.context_menu.target.as_ref(),
+                            &channel_id,
+                        ) {
+                            view.close_video_context_menu(cx);
                         }
                         view.prune_shortcut_selection();
                         view.push_toast(
@@ -4341,20 +4339,21 @@ impl ShellView {
         if self.is_any_text_input_focused(window, cx) {
             window.blur();
         }
-        let opened =
+        let _opened =
             self.context_menu
                 .toggle_from_button(trigger_key, video, anchor.0, anchor.1, source);
-        if opened {
-            self.context_menu
-                .input
-                .update(cx, |i, cx| i.set_text("", cx));
-        }
+        self.context_menu
+            .input
+            .update(cx, |i, cx| i.set_text("", cx));
         cx.notify();
     }
 
     fn close_video_context_menu(&mut self, cx: &mut Context<Self>) {
         if self.context_menu.is_open() {
             self.context_menu.close();
+            self.context_menu
+                .input
+                .update(cx, |i, cx| i.set_text("", cx));
             cx.notify();
         }
     }
@@ -5701,6 +5700,11 @@ impl ShellView {
                 match res {
                     Ok(Ok(page)) => {
                         if view.search.apply_initial(seq, q, page) {
+                            if should_close_context_menu_on_search_reset(
+                                view.context_menu.target.as_ref(),
+                            ) {
+                                view.close_video_context_menu(cx);
+                            }
                             if matches!(view.shortcut_selected, Some(ShortcutRowKey::Search(_))) {
                                 view.shortcut_selected = None;
                             }
