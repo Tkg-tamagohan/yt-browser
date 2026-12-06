@@ -10,17 +10,35 @@ Phase 38（PR #102）で CI が一度赤になり、自己レビューで 5 件�
 
 ## CI が実際に走らせるもの（= ローカル検証ゲート）
 
-`.github/workflows/ci.yml` のジョブに対応する。
+`.github/workflows/ci.yml` は二層 CI 構成をとる。`pull_request`（第 1 層）では `changes` ジョブ（`scripts/ci_changes.py`）が変更ファイルとクレート逆依存から 7 フラグ（`run_frontend`・`run_rustfmt`・`run_rust`・`run_windows`・`run_windows_tauri`・`run_windows_gpui`・`run_windows_signing`）を判定して必要なジョブ・スコープのみ実行し、`push`（`main` / `gpui`）・`merge_group`・`workflow_dispatch`・差分取得不能時（第 2 層統合ゲート）では全 7 フラグ `true` のフルスイートを実行する。必須チェック `CI`（`ci-status`）が全ジョブ結果を集約する。
 
-- consistency: `python3 -m py_compile scripts/*.py`、
+- `consistency`（常時実行）: `python3 -m py_compile scripts/*.py`、
   `python3 -m unittest discover -s scripts -p "test_*.py" -v`、
   `python3 scripts/check_consistency.py`、
   `python3 scripts/bump_version.py --check`、
   `python3 scripts/e2e_dev.py --dry-run`
-- frontend: `pnpm check`（`svelte-check` と `check:js`）・`pnpm test`・`pnpm build`
-- rust / windows: `cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked --lib`（Windows は Common Controls v6 マニフェスト付与）、`cargo test --locked --bin yt-browser`、`cargo test --locked --doc`、`scripts\test_windows_signing_ci.ps1`
+- `frontend`（`run_frontend`）: `pnpm check`（`svelte-check` と `check:js`）・`pnpm test`・`pnpm build`
+- `rustfmt`（`run_rustfmt`・apt-get なしの軽量ジョブへ分離）: `cargo fmt --all --check`
+- `rust`（`run_rust`・Ubuntu）: `cargo clippy --workspace --exclude ytb-gpui --all-targets --locked -- -D warnings`、`cargo test --workspace --exclude ytb-gpui --locked`
+- `windows`（`run_windows`・変更スコープに応じてワークスペース全体 / `yt-browser` 単独 / `ytb-gpui` 単独 / 署名検証のみを切替）: `cargo clippy --all-targets --locked -- -D warnings`、`cargo test --locked --lib`（Tauri/core は Common Controls v6 マニフェスト付与、GPUI は `-p ytb-gpui --lib`）、`cargo test --locked -p yt-browser --bin yt-browser`、`cargo test --locked -p ytb-gpui --bin yt-browser-gpui`、`cargo test --locked --doc`、`scripts\test_windows_signing_ci.ps1`（`run_windows_signing`）
 
-push 前（最後の編集のあと）にローカルで回す（PowerShell 5.1 向け、`pnpm.cmd` で実行ポリシーを回避し、`PYTHONUTF8=1` と `PYTHONIOENCODING="utf-8"` で文字化けを防ぐ）:
+### 標準のローカル検証手順（`scripts/ci_changes.py`）
+
+push 前（最後の編集のあと）は `scripts/ci_changes.py` を使う。CI と同じ判定ロジックで作業ツリー・インデックス・未追跡ファイルの 3 系統差分を収集し、対象コマンドの計画・実行と Markdown 証跡サマリ出力まで一括で行う（Windows では `CARGO_ENCODED_RUSTFLAGS` のスコープ付与と `.exe` / `.cmd` / `.bat` の優先解決も自動適用される）。
+
+```powershell
+$env:PYTHONUTF8="1"; $env:PYTHONIOENCODING="utf-8"
+# 実行計画のみ確認する
+python scripts/ci_changes.py --local-base origin/gpui --plan
+# 変更スコープの検証を実行する（通常の push 前ゲート）
+python scripts/ci_changes.py --local-base origin/gpui --run
+# 変更差分にかかわらずフルスイートを実行する（第 2 層統合ゲート相当）
+python scripts/ci_changes.py --local-base origin/gpui --full --run
+```
+
+### 個別切り分け用の手動実行手順（PowerShell 5.1 向け）
+
+特定ステップのみ切り分けて再実行したい場合の手順（`pnpm.cmd` で実行ポリシーを回避し、`PYTHONUTF8=1` と `PYTHONIOENCODING="utf-8"` で文字化けを防ぐ）:
 
 - `tauri-build` は Common Controls v6 マニフェストを `[[bin]]` にのみ埋め込むため、`cargo test --locked --lib` では `[char]0x1f` 区切りの `CARGO_ENCODED_RUSTFLAGS`（`/MANIFEST:EMBED` + `Microsoft.Windows.Common-Controls` 6.0.0.0）を付与する（省略すると `0xc0000139` で失敗）。そのまま残すと `--bin yt-browser` でリソース重複（`CVT1100`）を起こすため、`--lib` 直後に必ず `Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue` で解除してから `--bin yt-browser` と `--doc` を実行する。
 - PowerShell 5.1 は外部コマンド引数中のワイルドカードを展開しないため、`py_compile` は `python -m py_compile (Get-ChildItem scripts\*.py).FullName` として展開済みパスを渡す。
