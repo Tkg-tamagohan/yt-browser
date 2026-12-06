@@ -1328,7 +1328,7 @@ pub fn render_feed_page(
         );
         if should_show_empty_load_more(state.items.len(), state.feed_has_more) {
             let label = if state.loading_more {
-                t(lang, "feed.items.loadingMore")
+                t(lang, "related.loading")
             } else {
                 t(lang, "feed.items.loadMore")
             };

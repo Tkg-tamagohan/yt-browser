@@ -5438,10 +5438,10 @@ impl ShellView {
                 }),
                 on_toggle_dropdown: Rc::new(move |kind: FeedDropdownKind, x, y, win, cx| {
                     e_dd.update(cx, |this, cx| {
-                        this.close_video_context_menu(cx);
                         if this.is_any_text_input_focused(win, cx) {
                             win.blur();
                         }
+                        this.close_video_context_menu(cx);
                         this.feed.toggle_dropdown(kind, x, y);
                         cx.notify();
                     });
