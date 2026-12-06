@@ -1095,6 +1095,8 @@ impl ShellView {
                                     view.close_video_context_menu(cx);
                                 }
                                 view.prune_shortcut_selection();
+                                // 削除前 WAL スナップショット失効後、並走していた別動画追加も反映するため最新一覧を再同期する
+                                view.library_load_favorites(cx);
                             }
                             if !normalize_library_search_query(&view.library.session.search_query)
                                 .is_empty()
@@ -1310,6 +1312,8 @@ impl ShellView {
                                     view.close_video_context_menu(cx);
                                 }
                                 view.prune_shortcut_selection();
+                                // 削除前 WAL スナップショット失効後、並走していた別動画追加も反映するため最新一覧を再同期する
+                                view.library_load_watch_later(cx);
                             }
                             if !normalize_library_search_query(&view.library.session.search_query)
                                 .is_empty()

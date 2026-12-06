@@ -41,8 +41,8 @@ pub const LIBRARY_THUMB_PREFETCH_WINDOW: usize = 24;
 /// スクロール先読みの再起動単位（8 行ごとにバケット更新）。
 pub const LIBRARY_PREFETCH_BUCKET_SIZE: usize = 8;
 
-/// 右側キューパネル展開時の固定幅（`shell/queue.rs` のパネル幅 320px と一致）。
-pub const LIBRARY_QUEUE_PANEL_WIDTH_PX: f32 = 320.0;
+/// 右側キューパネル展開時の固定幅（`shell/queue.rs` のパネル幅 340px と一致）。
+pub const LIBRARY_QUEUE_PANEL_WIDTH_PX: f32 = 340.0;
 /// 動画行のアクション群をサムネイル下へ全幅折り返しする実効幅しきい値（px）。
 pub const LIBRARY_NARROW_BREAKPOINT_PX: f32 = 760.0;
 /// 視聴統計の 2 カラム表示を縦積みへ切り替える実効幅しきい値（px、`LibraryStats.svelte` の 700px 準拠）。
@@ -96,8 +96,10 @@ pub struct LibrarySessionState {
     pub history_loading_more: bool,
     pub history_query: String,
     pub history_req: u64,
-    pub history_removing: HashSet<String>,
-    pub history_restoring: HashSet<String>,
+    /// 履歴削除・Undo 復元の同一 `video_id` 相互排他用インフライト集合。
+    pub history_in_flight: HashSet<String>,
+    /// 追加読み込み進行中に削除された `video_id`（遅延到着した次ページ応答への再混入防止）。
+    pub history_removed_during_load: HashSet<String>,
     pub history_last_prefetched_bucket: Option<usize>,
 
     // お気に入りタブ
@@ -142,8 +144,8 @@ impl LibrarySessionState {
             history_loading_more: false,
             history_query: String::new(),
             history_req: 0,
-            history_removing: HashSet::new(),
-            history_restoring: HashSet::new(),
+            history_in_flight: HashSet::new(),
+            history_removed_during_load: HashSet::new(),
             history_last_prefetched_bucket: None,
             favorites: Vec::new(),
             favorites_req: 0,
@@ -176,6 +178,7 @@ impl LibrarySessionState {
         self.history_req = self.history_req.wrapping_add(1);
         self.history_loading = true;
         self.history_loading_more = false;
+        self.history_removed_during_load.clear();
         self.history_req
     }
 
@@ -185,6 +188,7 @@ impl LibrarySessionState {
         self.history_cursor = None;
         self.history_has_more = false;
         self.history_loading_more = false;
+        self.history_removed_during_load.clear();
         self.history_req = self.history_req.wrapping_add(1);
         self.history_loading = true;
         self.history_req
@@ -216,12 +220,22 @@ impl LibrarySessionState {
     }
 
     /// 履歴次ページ応答を `merge_history_page` で追記する。旧世代なら破棄し `false`。
+    /// 追加読み込み進行中に削除された `video_id` は再混入させない。
     pub fn apply_history_load_more(&mut self, req: u64, page: HistoryPage) -> bool {
         if req != self.history_req {
             return false;
         }
         self.history_loading_more = false;
-        self.history = merge_history_page(&self.history, page.items);
+        let filtered: Vec<WatchHistory> = if self.history_removed_during_load.is_empty() {
+            page.items
+        } else {
+            page.items
+                .into_iter()
+                .filter(|h| !self.history_removed_during_load.contains(&h.video_id))
+                .collect()
+        };
+        self.history_removed_during_load.clear();
+        self.history = merge_history_page(&self.history, filtered);
         self.history_has_more = page.next_cursor.is_some();
         self.history_cursor = page.next_cursor;
         true
@@ -247,7 +261,12 @@ impl LibrarySessionState {
     }
 
     /// ローカル履歴一覧から指定 `video_id` を除去する（`history_cursor`・`history_has_more` は維持）。
+    /// 追加読み込み進行中の場合は遅延応答への再混入防止集合へ記録する。
     pub fn remove_history_local(&mut self, video_id: &str) -> bool {
+        if self.history_loading_more {
+            self.history_removed_during_load
+                .insert(video_id.to_string());
+        }
         let before = self.history.len();
         self.history.retain(|h| h.video_id != video_id);
         let removed = self.history.len() != before;
@@ -283,8 +302,9 @@ impl LibrarySessionState {
         true
     }
 
-    /// お気に入り一覧から指定 `video_id` を即時除去する。
+    /// お気に入り一覧から指定 `video_id` を即時除去し、先行取得の世代を失効させて復活を防ぐ。
     pub fn remove_favorite_local(&mut self, video_id: &str) -> bool {
+        self.favorites_req = self.favorites_req.wrapping_add(1);
         let before = self.favorites.len();
         self.favorites.retain(|f| f.video_id != video_id);
         let removed = self.favorites.len() != before;
@@ -310,8 +330,9 @@ impl LibrarySessionState {
         true
     }
 
-    /// あとで見る一覧から指定 `video_id` を即時除去する。
+    /// あとで見る一覧から指定 `video_id` を即時除去し、先行取得の世代を失効させて復活を防ぐ。
     pub fn remove_watch_later_local(&mut self, video_id: &str) -> bool {
+        self.watch_later_req = self.watch_later_req.wrapping_add(1);
         let before = self.watch_later.len();
         self.watch_later.retain(|w| w.video_id != video_id);
         let removed = self.watch_later.len() != before;
@@ -720,7 +741,7 @@ pub fn render_library_history_row(
         ));
     }
 
-    let remove_disabled = ctx.state.session.history_removing.contains(&vid);
+    let remove_disabled = ctx.state.session.history_in_flight.contains(&vid);
     let on_remove = Rc::clone(&callbacks.on_remove_history);
     let vid_rm = vid.clone();
     actions_row = actions_row.child(compact_action_chip(
@@ -1966,16 +1987,18 @@ mod tests {
         assert_eq!(s.stats.as_ref().unwrap().total_sec, 3660);
     }
 
-    /// LP-06: 狭幅・キュー展開時のレイアウトしきい値と仮想リスト行高さが見切れゼロ要件を満たす。
+    /// LP-06: 狭幅・キュー展開時（パネル幅 340px）のレイアウトしきい値と仮想リスト行高さが見切れゼロ要件を満たす。
     #[test]
     fn lp_06_narrow_breakpoints_and_row_heights() {
         assert!(!library_is_narrow_layout(1000.0, false));
-        // キュー展開で実効幅 680px < 760px -> narrow
-        assert!(library_is_narrow_layout(1000.0, true));
-        // 統計タブは実効幅 700px 未満で縦積み
+        // キュー展開（340px）境界: 1099px -> 実効 759px < 760px (narrow)、1100px -> 実効 760px (wide)
+        assert!(library_is_narrow_layout(1099.0, true));
+        assert!(!library_is_narrow_layout(1100.0, true));
+        // 統計タブは実効幅 700px 未満で縦積み（キュー展開時は 1039px -> 699px で縦積み、1040px -> 700px で 2 カラム）
         assert!(!library_stats_is_narrow(700.0, false));
         assert!(library_stats_is_narrow(699.0, false));
-        assert!(library_stats_is_narrow(1000.0, true));
+        assert!(library_stats_is_narrow(1039.0, true));
+        assert!(!library_stats_is_narrow(1040.0, true));
 
         assert!(
             library_virtual_row_height(Density::Comfortable, true)
@@ -1985,5 +2008,80 @@ mod tests {
             library_virtual_row_height(Density::Compact, true)
                 > library_virtual_row_height(Density::Compact, false)
         );
+    }
+
+    /// LP-07: 先行する一覧取得応答が削除・解除の完了後に遅れて到着しても、削除済み項目が一覧へ復活しない。
+    #[test]
+    fn lp_07_stale_list_fetch_does_not_resurrect_removed_items() {
+        let mut s = LibrarySessionState::new();
+
+        // お気に入り: 先行 load 中に remove_favorite_local が走ると旧応答は世代不一致で破棄される
+        let fav_req = s.begin_favorites_load();
+        s.favorites.push(FavoriteEntry {
+            video_id: "fav00000001".to_string(),
+            title: "Fav".to_string(),
+            channel_id: None,
+            channel_title: None,
+            thumbnail_url: None,
+            added_at: "2026-04-01T10:00:00Z".to_string(),
+        });
+        assert!(s.remove_favorite_local("fav00000001"));
+        assert!(!s.apply_favorites(
+            fav_req,
+            vec![FavoriteEntry {
+                video_id: "fav00000001".to_string(),
+                title: "Stale Fav".to_string(),
+                channel_id: None,
+                channel_title: None,
+                thumbnail_url: None,
+                added_at: "2026-04-01T10:00:00Z".to_string(),
+            }],
+        ));
+        assert!(s.favorites.is_empty());
+
+        // あとで見る: 先行 load 中に remove_watch_later_local が走ると旧応答は世代不一致で破棄される
+        let wl_req = s.begin_watch_later_load();
+        s.watch_later.push(WatchLaterEntry {
+            video_id: "wl000000001".to_string(),
+            title: "WL".to_string(),
+            channel_id: None,
+            channel_title: None,
+            thumbnail_url: None,
+            added_at: "2026-04-01T10:00:00Z".to_string(),
+        });
+        assert!(s.remove_watch_later_local("wl000000001"));
+        assert!(!s.apply_watch_later(
+            wl_req,
+            vec![WatchLaterEntry {
+                video_id: "wl000000001".to_string(),
+                title: "Stale WL".to_string(),
+                channel_id: None,
+                channel_title: None,
+                thumbnail_url: None,
+                added_at: "2026-04-01T10:00:00Z".to_string(),
+            }],
+        ));
+        assert!(s.watch_later.is_empty());
+
+        // 履歴: 追加読み込み進行中に削除された動画は次ページ応答から除外され復活しない
+        let h_req = s.begin_history_load();
+        assert!(s.apply_history_initial(
+            h_req,
+            HistoryPage {
+                items: vec![sample_history("vid00000001")],
+                next_cursor: Some(sample_cursor(1)),
+            },
+        ));
+        let (more_req, _, _) = s.begin_history_load_more().expect("load more");
+        assert!(!s.remove_history_local("vid00000002"));
+        assert!(s.apply_history_load_more(
+            more_req,
+            HistoryPage {
+                items: vec![sample_history("vid00000002"), sample_history("vid00000003")],
+                next_cursor: None,
+            },
+        ));
+        let ids: Vec<&str> = s.history.iter().map(|h| h.video_id.as_str()).collect();
+        assert_eq!(ids, vec!["vid00000001", "vid00000003"]);
     }
 }

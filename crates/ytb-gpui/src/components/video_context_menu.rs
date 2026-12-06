@@ -132,11 +132,18 @@ pub fn should_close_context_menu_on_search_reset(target: Option<&VideoContextMen
 }
 
 /// 指定チャンネルのブロック完了時にコンテキストメニューを閉じるべきかを判定する。
+///
+/// チャンネルブロックは `/`・`/feed`・`/search` の一覧から該当チャンネル動画を除外する一方、
+/// `/library`（ローカル履歴・お気に入り・あとで見る・横断検索）の行は除外しないため、
+/// `ContextMenuSource::Library` 起点のメニューは維持する。
 pub fn should_close_context_menu_on_channel_block(
     target: Option<&VideoContextMenuTarget>,
     blocked_channel_id: &str,
 ) -> bool {
-    target.and_then(|t| t.video.channel_id.as_deref()) == Some(blocked_channel_id)
+    target.is_some_and(|t| {
+        t.source != ContextMenuSource::Library
+            && t.video.channel_id.as_deref() == Some(blocked_channel_id)
+    })
 }
 
 /// `/feed` の先頭ページ再取得（`apply_reload`）完了時にコンテキストメニューを閉じるべきかを判定する。
@@ -429,15 +436,21 @@ mod tests {
         assert!(!should_close_context_menu_on_search_reset(None));
     }
 
-    /// VCM-02: チャンネルブロック時は一致チャンネルを対象とするメニューのみ閉じる。
+    /// VCM-02: チャンネルブロック時は影響を受ける画面（`/`・`/feed`・`/search`）の一致チャンネルのみ閉じ、
+    /// ブロック除外対象外の `/library` 起点メニューは維持する。
     #[test]
     fn vcm_02_channel_block_closes_only_matching_channel() {
         let matched = sample_target(ContextMenuSource::Search, Some("UC_BLOCK"));
+        let lib_matched = sample_target(ContextMenuSource::Library, Some("UC_BLOCK"));
         let other = sample_target(ContextMenuSource::Search, Some("UC_OTHER"));
         let no_ch = sample_target(ContextMenuSource::Search, None);
 
         assert!(should_close_context_menu_on_channel_block(
             Some(&matched),
+            "UC_BLOCK"
+        ));
+        assert!(!should_close_context_menu_on_channel_block(
+            Some(&lib_matched),
             "UC_BLOCK"
         ));
         assert!(!should_close_context_menu_on_channel_block(

@@ -367,7 +367,7 @@ impl ShellView {
         if !self
             .library
             .session
-            .history_removing
+            .history_in_flight
             .insert(video_id.clone())
         {
             return;
@@ -382,10 +382,15 @@ impl ShellView {
                 .spawn(async move { workflow::library::history_remove(&vid_req, &db).await })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.library.session.history_removing.remove(&video_id);
+                view.library.session.history_in_flight.remove(&video_id);
                 match res {
                     Ok(Ok(removed_snapshot)) => {
+                        let was_loading_initial = view.library.session.history_loading;
                         view.library.session.remove_history_local(&video_id);
+                        if was_loading_initial {
+                            // 先行していた削除前 WAL スナップショットの応答による復活を防ぐため再取得する
+                            view.library_load_history_initial(cx);
+                        }
                         if view.library.session.active_tab == LibraryTab::History
                             && should_close_context_menu_on_library_item_removal(
                                 view.context_menu.target.as_ref(),
@@ -396,6 +401,9 @@ impl ShellView {
                         }
                         view.prune_shortcut_selection();
                         view.refresh_resume_hint_now(cx);
+                        if view.library.session.active_tab == LibraryTab::Stats {
+                            view.library_load_stats(cx);
+                        }
                         if !normalize_library_search_query(&view.library.session.search_query)
                             .is_empty()
                         {
@@ -443,19 +451,24 @@ impl ShellView {
 
     pub(super) fn restore_history(&mut self, entry: WatchHistory, cx: &mut Context<Self>) {
         let vid = entry.video_id.clone();
-        if !self.library.session.history_restoring.insert(vid.clone()) {
+        if !self.library.session.history_in_flight.insert(vid.clone()) {
             return;
         }
         let db = self.db.clone();
         let rt = self.rt_handle.clone();
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move { workflow::library::history_restore(entry, &db).await })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.library.session.history_restoring.remove(&vid);
+                view.library.session.history_in_flight.remove(&vid);
                 match res {
                     Ok(Ok(())) => {
+                        view.library
+                            .session
+                            .history_removed_during_load
+                            .remove(&vid);
                         view.refresh_resume_hint_now(cx);
                         if view.library.session.initialized || view.active_tab == NavTab::Library {
                             view.library_load_history_initial(cx);
