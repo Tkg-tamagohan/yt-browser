@@ -2429,6 +2429,265 @@ fn db_bad_01_without_attr() {}
             self.assertEqual(res.worst(), cdc.ERROR)
             self.assertIn("UTF-8 デコードに失敗", "\n".join(msg for _, msg in res.items))
 
+    def _write_gpui_i18n_fixture(
+        self,
+        root: Path,
+        *,
+        ja_entries: tuple[tuple[str, str], ...] = (
+            ("a.b", "項目 B"),
+            ("a.c", "項目 C"),
+            ("a.fmt", "値: {name}"),
+            ("a.multi", "範囲: {min}〜{max}（\\\"引用\\\"）"),
+        ),
+        en_entries: tuple[tuple[str, str], ...] = (
+            ("a.b", "Item B"),
+            ("a.c", "Item C"),
+            ("a.fmt", "Value: {name}"),
+            ("a.multi", "Range: {min}-{max} (\\\"quote\\\")"),
+        ),
+        extra_files: dict[str, str] | None = None,
+    ) -> None:
+        def fmt_table(name: str, entries: tuple[tuple[str, str], ...]) -> str:
+            rows = "\n".join(f'    ("{k}", "{v}"),' for k, v in entries)
+            return f"const {name}: &[(&str, &str)] = &[\n{rows}\n];\n"
+
+        i18n_src = (
+            "pub enum Language { Ja, En }\n"
+            + fmt_table("JA_MESSAGES", ja_entries)
+            + fmt_table("EN_MESSAGES", en_entries)
+            + "#[cfg(test)]\n"
+            + "mod tests {\n"
+            + '    const DUMMY: &str = "missing.in.i18n.test";\n'
+            + "}\n"
+        )
+        _write_text(root / "crates/ytb-gpui/src/i18n.rs", i18n_src)
+        for rel, body in (extra_files or {}).items():
+            _write_text(root / "crates/ytb-gpui/src" / rel, body)
+
+    def test_sc06_gpui_i18n_real_repo_passes(self) -> None:
+        res = cdc.check_gpui_i18n()
+        self.assertEqual(res.worst(), cdc.OK, res.items)
+
+    def test_sc06_gpui_i18n_valid_and_false_positive_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write_gpui_i18n_fixture(
+                root,
+                extra_files={
+                    "pages/sample.rs": (
+                        "use crate::i18n::{t, t_fmt, Language};\n"
+                        "struct Preset { label_key: &'static str, action_label_key: Option<&'static str> }\n"
+                        "const P: Preset = Preset {\n"
+                        '    label_key: "a.b",\n'
+                        '    action_label_key: Some("a.c"),\n'
+                        "};\n"
+                        "fn label_key(x: u8) -> &'static str {\n"
+                        "    match x {\n"
+                        '        0 => "a.b",\n'
+                        '        _ => "a.c",\n'
+                        "    }\n"
+                        "}\n"
+                        "fn sub_label_key(flag: bool) -> &'static str {\n"
+                        '    if flag { return "a.b"; }\n'
+                        '    "a.c"\n'
+                        "}\n"
+                        "fn render(lang: Language, cond: bool, s: &str, dyn_k: &str, dyn_args: &[(&str, &str)], pair: (&str, &str)) {\n"
+                        '    let _ = t(lang, "a.b");\n'
+                        '    let _ = i18n::t(lang, "a.c");\n'
+                        '    let _ = crate::i18n::t_fmt(lang, "a.fmt", &[("name", "v")]);\n'
+                        '    let _ = t_fmt(lang, "a.multi", &[("min", "1"), ("max", "9"),]);\n'
+                        '    let _ = t(lang, if cond { "a.b" } else { "a.c" });\n'
+                        '    let _ = t(lang, if s == "literal" { "a.b" } else { "a.c" });\n'
+                        '    let _ = t(lang, match s { "pat" => "a.b", _ => "a.c" });\n'
+                        '    // t(lang, "comment.line.missing")\n'
+                        '    /* t(lang, "comment.block.missing") */\n'
+                        '    let _ = obj.t("not.a.key");\n'
+                        '    let _ = other_mod::t(lang, "other.mod.key");\n'
+                        "    let _ = t(lang, dyn_k);\n"
+                        '    let _ = t_fmt(lang, "a.fmt", dyn_args);\n'
+                        '    let _ = t_fmt(lang, "a.fmt", &[pair]);\n'
+                        "}\n"
+                        "fn t(_lang: Language, _key: &str) {}\n"
+                        "#[cfg(test)]\n"
+                        "mod tests {\n"
+                        "    fn helper() {\n"
+                        '        let _ = t(Language::Ja, "missing.in.test");\n'
+                        '        let _ = "t(lang, \\"missing.in.test.str\\")";\n'
+                        "    }\n"
+                        "}\n"
+                    ),
+                },
+            )
+            res = cdc.check_gpui_i18n(root)
+            self.assertEqual(res.worst(), cdc.OK, res.items)
+
+    def test_sc06_gpui_i18n_missing_keys_direct_branch_and_indirect(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write_gpui_i18n_fixture(
+                root,
+                extra_files={
+                    "pages/feed.rs": (
+                        "fn render(lang: Language, cond: bool, n: u8) {\n"
+                        '    let _ = t(lang, "feed.items.loadingMore");\n'
+                        '    let _ = t_fmt(lang, "missing.fmt", &[("x", "1")]);\n'
+                        '    let _ = t(lang, if cond { "a.b" } else { "missing.branch" });\n'
+                        '    let _ = t(lang, match n { 0 => "a.b", _ => "missing.match" });\n'
+                        "}\n"
+                        "fn label_key(n: u8) -> &'static str {\n"
+                        "    match n {\n"
+                        '        0 => "a.b",\n'
+                        '        _ => "missing.fn",\n'
+                        "    }\n"
+                        "}\n"
+                        "fn make_preset() {\n"
+                        "    let _ = Preset {\n"
+                        '        label_key: "missing.field",\n'
+                        '        action_label_key: Some("missing.action"),\n'
+                        "    };\n"
+                        "}\n"
+                    ),
+                },
+            )
+            res = cdc.check_gpui_i18n(root)
+            self.assertEqual(res.worst(), cdc.ERROR)
+            error_msgs = [msg for lvl, msg in res.items if lvl == cdc.ERROR]
+            joined = "\n".join(error_msgs)
+            expected_missing = (
+                "feed.items.loadingMore",
+                "missing.fmt",
+                "missing.branch",
+                "missing.match",
+                "missing.fn",
+                "missing.field",
+                "missing.action",
+            )
+            self.assertEqual(len(error_msgs), len(expected_missing), error_msgs)
+            for key in expected_missing:
+                self.assertTrue(
+                    any(f"`{key}`" in msg and "pages/feed.rs:" in msg for msg in error_msgs),
+                    f"missing error for {key}: {error_msgs}",
+                )
+            self.assertNotIn("`a.b`", joined)
+
+    def test_sc06_gpui_i18n_cfg_test_and_brace_string_resilience(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write_gpui_i18n_fixture(
+                root,
+                extra_files={
+                    "pages/resilience.rs": (
+                        "fn prod_before(lang: Language) {\n"
+                        '    let _brace_open = "{";\n'
+                        '    let _brace_close = "}";\n'
+                        '    let _fake_attr = "#[cfg(test)] mod fake { fn f() { t(lang, \\"not.code\\"); } }";\n'
+                        '    let _ = t(lang, "a.b");\n'
+                        "}\n"
+                        "#[cfg(test)]\n"
+                        "mod tests {\n"
+                        "    fn test_with_braces() {\n"
+                        '        let _ = "}";\n'
+                        '        let _raw = r#"}"#;\n'
+                        "        let _ch = '}';\n"
+                        '        let _ = t(Language::Ja, "missing.in.test");\n'
+                        '        let _ = "t(lang, \\"missing.in.test.str\\")";\n'
+                        "    }\n"
+                        "}\n"
+                        "fn prod_after(lang: Language) {\n"
+                        '    let _ = t(lang, "missing.after.test");\n'
+                        "}\n"
+                    ),
+                },
+            )
+            res = cdc.check_gpui_i18n(root)
+            self.assertEqual(res.worst(), cdc.ERROR)
+            error_msgs = [msg for lvl, msg in res.items if lvl == cdc.ERROR]
+            self.assertEqual(len(error_msgs), 1, error_msgs)
+            self.assertIn("`missing.after.test`", error_msgs[0])
+            self.assertNotIn("missing.in.test", error_msgs[0])
+            self.assertNotIn("not.code", error_msgs[0])
+
+    def test_sc06_gpui_i18n_table_integrity_and_placeholders(self) -> None:
+        cases = (
+            (
+                "ja_only_key",
+                dict(
+                    ja_entries=(("a.b", "B"), ("only.ja", "JA")),
+                    en_entries=(("a.b", "B"),),
+                ),
+                "only.ja",
+            ),
+            (
+                "en_only_key",
+                dict(
+                    ja_entries=(("a.b", "B"),),
+                    en_entries=(("a.b", "B"), ("only.en", "EN")),
+                ),
+                "only.en",
+            ),
+            (
+                "duplicate_ja_key",
+                dict(
+                    ja_entries=(("a.b", "B1"), ("a.b", "B2")),
+                    en_entries=(("a.b", "B"),),
+                ),
+                "重複キー `a.b`",
+            ),
+            (
+                "duplicate_en_key",
+                dict(
+                    ja_entries=(("a.b", "B"),),
+                    en_entries=(("a.b", "B1"), ("a.b", "B2")),
+                ),
+                "重複キー `a.b`",
+            ),
+            (
+                "placeholder_mismatch_ja_en",
+                dict(
+                    ja_entries=(("a.fmt", "値: {name}"),),
+                    en_entries=(("a.fmt", "Value: {other}"),),
+                ),
+                "プレースホルダが JA/EN で不一致",
+            ),
+            (
+                "t_fmt_missing_placeholder",
+                dict(
+                    extra_files={
+                        "pages/fmt.rs": 'fn f(lang: Language) { let _ = t_fmt(lang, "a.fmt", &[]); }\n'
+                    }
+                ),
+                "不足=['name']",
+            ),
+            (
+                "t_fmt_extra_placeholder",
+                dict(
+                    extra_files={
+                        "pages/fmt.rs": (
+                            'fn f(lang: Language) {\n'
+                            '    let _ = t_fmt(lang, "a.fmt", &[("name", "1"), ("extra", "2")]);\n'
+                            "}\n"
+                        )
+                    }
+                ),
+                "余剰=['extra']",
+            ),
+        )
+        for case_name, kwargs, expected_substr in cases:
+            with self.subTest(gpui_i18n_error=case_name):
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    self._write_gpui_i18n_fixture(root, **kwargs)
+                    res = cdc.check_gpui_i18n(root)
+                    self.assertEqual(res.worst(), cdc.ERROR, res.items)
+                    joined = "\n".join(msg for lvl, msg in res.items if lvl == cdc.ERROR)
+                    self.assertIn(expected_substr, joined)
+
+        # i18n.rs 不在時は ERROR
+        with tempfile.TemporaryDirectory() as td:
+            res = cdc.check_gpui_i18n(Path(td))
+            self.assertEqual(res.worst(), cdc.ERROR)
+            self.assertIn("見つからない", "\n".join(msg for _, msg in res.items))
+
 
 def _ws_send_frame(conn: socket.socket, opcode: int, payload: bytes) -> None:
     n = len(payload)
