@@ -2,8 +2,10 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, gpui]
   pull_request:
+  merge_group:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -14,16 +16,22 @@ concurrency:
 
 jobs:
   # Ubuntu ランナーは ubuntu-26.04 に明示固定する。
-  # ドキュメント・メタファイルのみの変更時は、必須チェック `CI`（ci-status）を
-  # 永久 Pending にしないためワークフロー自体は起動し、本ジョブの判定結果で
-  # ビルド・テスト系ジョブだけを安全側でスキップする。
+  # pull_request は変更ファイルとクレート逆依存に応じた最小スコープのみ実行し、
+  # push（main / gpui）・merge_group・workflow_dispatch・差分取得不能時は
+  # 全 7 フラグ true のフルスイート統合ゲートへ倒す。
+  # 必須チェック `CI`（ci-status）を永久 Pending にしないためワークフロー自体は
+  # 全変更で起動し、本ジョブの判定結果で各ジョブ・ステップを条件実行する。
   changes:
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     outputs:
       run_frontend: ${{ steps.filter.outputs.run_frontend }}
+      run_rustfmt: ${{ steps.filter.outputs.run_rustfmt }}
       run_rust: ${{ steps.filter.outputs.run_rust }}
       run_windows: ${{ steps.filter.outputs.run_windows }}
+      run_windows_tauri: ${{ steps.filter.outputs.run_windows_tauri }}
+      run_windows_gpui: ${{ steps.filter.outputs.run_windows_gpui }}
+      run_windows_signing: ${{ steps.filter.outputs.run_windows_signing }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -36,6 +44,7 @@ jobs:
           PUSH_AFTER_SHA: ${{ github.sha }}
         run: |
           python3 scripts/ci_changes.py \
+            --event "${{ github.event_name }}" \
             --base "$PR_BASE_SHA" \
             --head "$PR_HEAD_SHA" \
             --before "$PUSH_BEFORE_SHA" \
@@ -72,6 +81,20 @@ jobs:
       - run: pnpm test
       - run: pnpm build
 
+  # Rust 書式検査を apt-get なしの軽量ジョブへ分離し、ytb-gpui 単独変更時でも
+  # WebKit2GTK を導入せずワークスペース全体の rustfmt を高速検証する。
+  rustfmt:
+    needs: changes
+    if: needs.changes.outputs.run_rustfmt == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
   rust:
     needs: changes
     if: needs.changes.outputs.run_rust == 'true'
@@ -85,14 +108,14 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy, rustfmt
+          components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
       - run: cargo clippy --workspace --exclude ytb-gpui --all-targets --locked -- -D warnings
       - run: cargo test --workspace --exclude ytb-gpui --locked
 
-  # Windows 固有コード（名前付きパイプ IPC 等）の回帰防止。
-  # fmt は OS 非依存なので rust ジョブに任せ、clippy と test のみ実行する。
+  # Windows 固有コード（名前付きパイプ IPC、GPUI 描画、署名スクリプト等）の回帰防止。
+  # fmt は OS 非依存なので rustfmt ジョブに任せ、変更スコープに応じて
+  # ワークスペース全体 / yt-browser 単独 / ytb-gpui 単独 / 署名検証のみを切り替える。
   windows:
     needs: changes
     if: needs.changes.outputs.run_windows == 'true'
@@ -101,22 +124,73 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+        if: needs.changes.outputs.run_windows_tauri == 'true' || needs.changes.outputs.run_windows_gpui == 'true'
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        if: needs.changes.outputs.run_windows_tauri == 'true' || needs.changes.outputs.run_windows_gpui == 'true'
+
+      # --- 両対象（ytb-core / ルート Cargo / 統合ゲート / 複合変更） ---
+      - name: Clippy (workspace)
+        if: needs.changes.outputs.run_windows_tauri == 'true' && needs.changes.outputs.run_windows_gpui == 'true'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run Rust lib tests (Common Controls v6 manifest for Tauri/core)
+        if: needs.changes.outputs.run_windows_tauri == 'true' && needs.changes.outputs.run_windows_gpui == 'true'
         shell: powershell
         run: |
           $sep = [char]0x1f
           $env:CARGO_ENCODED_RUSTFLAGS = "-Clink-arg=/MANIFEST:EMBED${sep}-Clink-arg=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'"
           cargo test --workspace --exclude ytb-gpui --locked --lib
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - run: cargo test --locked -p ytb-gpui --lib
-      - run: cargo test --locked -p yt-browser --bin yt-browser
-      - run: cargo test --locked -p ytb-gpui --bin yt-browser-gpui
-      - run: cargo test --workspace --locked --doc
+      - name: Run GPUI lib tests (workspace mode)
+        if: needs.changes.outputs.run_windows_tauri == 'true' && needs.changes.outputs.run_windows_gpui == 'true'
+        run: cargo test --locked -p ytb-gpui --lib
+      - name: Run Tauri bin tests (workspace mode)
+        if: needs.changes.outputs.run_windows_tauri == 'true' && needs.changes.outputs.run_windows_gpui == 'true'
+        run: cargo test --locked -p yt-browser --bin yt-browser
+      - name: Run GPUI bin tests (workspace mode)
+        if: needs.changes.outputs.run_windows_tauri == 'true' && needs.changes.outputs.run_windows_gpui == 'true'
+        run: cargo test --locked -p ytb-gpui --bin yt-browser-gpui
+      - name: Run Rust doc tests (workspace)
+        if: needs.changes.outputs.run_windows_tauri == 'true' && needs.changes.outputs.run_windows_gpui == 'true'
+        run: cargo test --workspace --locked --doc
+
+      # --- src-tauri 単独 ---
+      - name: Clippy (yt-browser only)
+        if: needs.changes.outputs.run_windows_tauri == 'true' && needs.changes.outputs.run_windows_gpui != 'true'
+        run: cargo clippy -p yt-browser --all-targets --locked -- -D warnings
+      - name: Run Tauri lib tests (Common Controls v6 manifest)
+        if: needs.changes.outputs.run_windows_tauri == 'true' && needs.changes.outputs.run_windows_gpui != 'true'
+        shell: powershell
+        run: |
+          $sep = [char]0x1f
+          $env:CARGO_ENCODED_RUSTFLAGS = "-Clink-arg=/MANIFEST:EMBED${sep}-Clink-arg=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'"
+          cargo test --locked -p yt-browser --lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run Tauri bin tests (yt-browser only)
+        if: needs.changes.outputs.run_windows_tauri == 'true' && needs.changes.outputs.run_windows_gpui != 'true'
+        run: cargo test --locked -p yt-browser --bin yt-browser
+      - name: Run Tauri doc tests (yt-browser only)
+        if: needs.changes.outputs.run_windows_tauri == 'true' && needs.changes.outputs.run_windows_gpui != 'true'
+        run: cargo test --locked -p yt-browser --doc
+
+      # --- ytb-gpui 単独 ---
+      - name: Clippy (ytb-gpui only)
+        if: needs.changes.outputs.run_windows_gpui == 'true' && needs.changes.outputs.run_windows_tauri != 'true'
+        run: cargo clippy -p ytb-gpui --all-targets --locked -- -D warnings
+      - name: Run GPUI lib tests (ytb-gpui only)
+        if: needs.changes.outputs.run_windows_gpui == 'true' && needs.changes.outputs.run_windows_tauri != 'true'
+        run: cargo test --locked -p ytb-gpui --lib
+      - name: Run GPUI bin tests (ytb-gpui only)
+        if: needs.changes.outputs.run_windows_gpui == 'true' && needs.changes.outputs.run_windows_tauri != 'true'
+        run: cargo test --locked -p ytb-gpui --bin yt-browser-gpui
+      - name: Run GPUI doc tests (ytb-gpui only)
+        if: needs.changes.outputs.run_windows_gpui == 'true' && needs.changes.outputs.run_windows_tauri != 'true'
+        run: cargo test --locked -p ytb-gpui --doc
+
+      # --- Windows 署名スクリプト検証 ---
       - name: PowerShell 5.1 構文と署名スクリプトを検証
+        if: needs.changes.outputs.run_windows_signing == 'true'
         shell: powershell
         run: |
           & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File 'scripts\test_windows_signing_ci.ps1'
@@ -128,11 +202,11 @@ jobs:
   # changes / consistency は success 必須、スキップ対象ジョブは
   # changes の判定結果（true なら success / false なら skipped）と一致した
   # ときだけ成功とする。
-  # ジョブ追加・改名時は needs も更新すること（インラインの [a, b] 形式で
-  # 書く。網羅は consistency ジョブの check_consistency.py が照合する）。
+  # ジョブ追加・改名時は needs と conditional の双方を更新すること
+  # （網羅は consistency ジョブの check_consistency.py が照合する）。
   ci-status:
     name: CI
-    needs: [changes, consistency, frontend, rust, windows]
+    needs: [changes, consistency, frontend, rustfmt, rust, windows]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     if: always()
@@ -149,6 +223,7 @@ jobs:
           outputs = changes_info.get("outputs", {}) or {}
           conditional = {
               "frontend": "run_frontend",
+              "rustfmt": "run_rustfmt",
               "rust": "run_rust",
               "windows": "run_windows",
           }

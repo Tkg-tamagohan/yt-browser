@@ -183,10 +183,19 @@ def _create_valid_dist(
 
 
 class TestCiChanges(unittest.TestCase):
-    """SC-01: ci_changes のパス分類・正規化・出力形式。"""
+    """SC-01 / SC-02: ci_changes の二層判定・7 フラグ分類・ローカル検証モード。"""
+
+    @staticmethod
+    def _flags(**overrides: bool) -> dict[str, bool]:
+        base = ci_changes.all_false_flags()
+        base.update(overrides)
+        return base
 
     def test_sc01_classification_matrix(self) -> None:
-        # docs / meta のみはすべて False
+        all_false = ci_changes.all_false_flags()
+        all_true = ci_changes.all_true_flags()
+
+        # 1. docs / meta / 補助 Python スクリプト（ci_changes.py 除く）はすべて False
         self.assertEqual(
             ci_changes.classify_paths(
                 [
@@ -197,48 +206,159 @@ class TestCiChanges(unittest.TestCase):
                     "scripts\\README.md",
                     ".devin/skills/sample/SKILL.md",
                     ".vscode/settings.json",
+                    ".agents/invariants.json",
+                    "scripts/check_consistency.py",
+                    "scripts/test_scripts.py",
                 ]
             ),
-            {"run_frontend": False, "run_rust": False, "run_windows": False},
+            all_false,
         )
-        # コード・ワークフロー・スクリプトの変更はすべて True
-        for path in [
-            "src/routes/+page.svelte",
-            "src-tauri/src/lib.rs",
-            "crates/ytb-core/src/lib.rs",
-            "Cargo.toml",
-            "Cargo.lock",
+
+        # 2. Windows 署名 PowerShell スクリプト単独
+        for ps_path in ("scripts/sign_windows.ps1", "scripts/test_windows_signing_ci.ps1"):
+            with self.subTest(path=ps_path):
+                self.assertEqual(
+                    ci_changes.classify_paths([ps_path]),
+                    self._flags(run_windows=True, run_windows_signing=True),
+                )
+
+        # 3. CI 判定本体・ワークフローは全 7 フラグ True
+        for ci_path in (
             "scripts/ci_changes.py",
             ".github/workflows/ci.yml",
-            "extension/popup.js",
-            "package.json",
-        ]:
+            ".github/workflows/release.yml",
+        ):
+            with self.subTest(path=ci_path):
+                self.assertEqual(ci_changes.classify_paths([ci_path]), all_true)
+
+        # 4. Rust 共通基盤・共有コア ytb-core（両上位クレートへ波及）
+        rust_common_expected = self._flags(
+            run_rustfmt=True,
+            run_rust=True,
+            run_windows=True,
+            run_windows_tauri=True,
+            run_windows_gpui=True,
+        )
+        for path in (
+            "Cargo.toml",
+            "Cargo.lock",
+            "rust-toolchain",
+            "rust-toolchain.toml",
+            "crates/ytb-core/src/lib.rs",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(ci_changes.classify_paths([path]), rust_common_expected)
+
+        # 5. GPUI 上位クレート単独
+        self.assertEqual(
+            ci_changes.classify_paths(["crates/ytb-gpui/src/main.rs"]),
+            self._flags(run_rustfmt=True, run_windows=True, run_windows_gpui=True),
+        )
+
+        # 6. Tauri バンドル連携設定（frontend も有効化）
+        self.assertEqual(
+            ci_changes.classify_paths(["src-tauri/tauri.conf.json"]),
+            self._flags(
+                run_frontend=True,
+                run_rustfmt=True,
+                run_rust=True,
+                run_windows=True,
+                run_windows_tauri=True,
+            ),
+        )
+
+        # 7. Tauri 上位クレート単独（tauri.conf.json 除く）
+        for path in ("src-tauri/src/lib.rs", "src-tauri/Cargo.toml"):
             with self.subTest(path=path):
                 self.assertEqual(
                     ci_changes.classify_paths([path]),
-                    {"run_frontend": True, "run_rust": True, "run_windows": True},
+                    self._flags(
+                        run_rustfmt=True,
+                        run_rust=True,
+                        run_windows=True,
+                        run_windows_tauri=True,
+                    ),
                 )
-        # None / 空列はフェイルセーフで全 True
+
+        # 8. フロントエンド・ブラウザ拡張単独
+        for path in (
+            "src/routes/+page.svelte",
+            "static/favicon.png",
+            "extension/popup.js",
+            "package.json",
+            "pnpm-lock.yaml",
+            "svelte.config.js",
+            "vite.config.ts",
+            "tsconfig.json",
+            "tsconfig.node.json",
+            "index.html",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(
+                    ci_changes.classify_paths([path]),
+                    self._flags(run_frontend=True),
+                )
+
+        # 9. 複合変更の論理和（OR）
+        self.assertEqual(
+            ci_changes.classify_paths(["src/routes/+page.svelte", "crates/ytb-gpui/src/app.rs"]),
+            self._flags(
+                run_frontend=True,
+                run_rustfmt=True,
+                run_windows=True,
+                run_windows_gpui=True,
+            ),
+        )
+        self.assertEqual(
+            ci_changes.classify_paths(
+                [
+                    "src-tauri/src/lib.rs",
+                    "crates/ytb-gpui/src/main.rs",
+                    "scripts/sign_windows.ps1",
+                ]
+            ),
+            self._flags(
+                run_rustfmt=True,
+                run_rust=True,
+                run_windows=True,
+                run_windows_tauri=True,
+                run_windows_gpui=True,
+                run_windows_signing=True,
+            ),
+        )
+
+        # 10. 未知パス・None・空列はフェイルセーフで全 7 フラグ True
+        for unknown in (
+            ["unknown-root-file.txt"],
+            ["crates/ytb-future/src/lib.rs"],
+            ["scripts/subdir/tool.py"],
+            ["scripts/helper.sh"],
+        ):
+            with self.subTest(unknown=unknown):
+                self.assertEqual(ci_changes.classify_paths(unknown), all_true)
         for empty in (None, [], [""]):
-            self.assertEqual(
-                ci_changes.classify_paths(empty),
-                {"run_frontend": True, "run_rust": True, "run_windows": True},
-            )
+            self.assertEqual(ci_changes.classify_paths(empty), all_true)
 
     def test_sc01_write_github_outputs(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             out = Path(td) / "github_output.txt"
-            ci_changes.write_github_outputs(
-                {"run_frontend": False, "run_rust": True, "run_windows": False},
-                out,
-            )
+            flags = self._flags(run_rustfmt=True, run_windows=True, run_windows_gpui=True)
+            ci_changes.write_github_outputs(flags, out)
             self.assertEqual(
                 out.read_text(encoding="utf-8"),
-                "run_frontend=false\nrun_rust=true\nrun_windows=false\n",
+                (
+                    "run_frontend=false\n"
+                    "run_rustfmt=true\n"
+                    "run_rust=false\n"
+                    "run_windows=true\n"
+                    "run_windows_tauri=false\n"
+                    "run_windows_gpui=true\n"
+                    "run_windows_signing=false\n"
+                ),
             )
 
     def test_sc02_detect_changed_files_with_real_git(self) -> None:
-        """SC-02: 一時 git リポジトリでの PR/push 差分検出とフェイルセーフ。"""
+        """SC-02: 一時 git リポジトリでの二層イベント判定・リネーム保護・全件フォールバック。"""
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
             _git_run(repo, "init", "-b", "main")
@@ -259,7 +379,14 @@ class TestCiChanges(unittest.TestCase):
             _git_run(repo, "commit", "-m", "docs only")
             docs_head = _git_run(repo, "rev-parse", "HEAD")
 
-            # main 側だけ別コードが進んでも merge-base 比較で docs のみと判定されること
+            # GPUI 単独変更ブランチ
+            _git_run(repo, "checkout", "-b", "feat-gpui", base_first)
+            _write_text(repo / "crates/ytb-gpui/src/main.rs", "fn main() {}\n")
+            _git_run(repo, "add", ".")
+            _git_run(repo, "commit", "-m", "gpui only")
+            gpui_head = _git_run(repo, "rev-parse", "HEAD")
+
+            # main 側だけ別コードが進んでも merge-base 比較でスコープ判定されること
             _git_run(repo, "checkout", "main")
             _write_text(repo / "src/app.ts", "export const v = 2;\n")
             _git_run(repo, "add", ".")
@@ -275,7 +402,19 @@ class TestCiChanges(unittest.TestCase):
             self.assertEqual(pr_files, ["docs/note.md"])
             self.assertEqual(
                 ci_changes.classify_paths(pr_files),
-                {"run_frontend": False, "run_rust": False, "run_windows": False},
+                ci_changes.all_false_flags(),
+            )
+
+            gpui_files = ci_changes.detect_changed_files(
+                event="pull_request",
+                base=main_head,
+                head=gpui_head,
+                repo_root=repo,
+            )
+            self.assertEqual(gpui_files, ["crates/ytb-gpui/src/main.rs"])
+            self.assertEqual(
+                ci_changes.classify_paths(gpui_files),
+                self._flags(run_rustfmt=True, run_windows=True, run_windows_gpui=True),
             )
 
             # コードファイルを内容そのまま docs/ へ移動しても、--no-renames により
@@ -294,36 +433,115 @@ class TestCiChanges(unittest.TestCase):
             self.assertEqual(sorted(rename_files or []), ["docs/moved.md", "src/movable.ts"])
             self.assertEqual(
                 ci_changes.classify_paths(rename_files),
-                {"run_frontend": True, "run_rust": True, "run_windows": True},
+                self._flags(run_frontend=True),
             )
 
-            # push イベント（正常 / ZERO_SHA / 欠落 SHA / 未知イベント）
-            push_files = ci_changes.detect_changed_files(
-                event="push",
-                before=base_first,
-                after=main_head,
-                repo_root=repo,
+            # 第 2 層統合ゲートイベント（push / merge_group / workflow_dispatch / 未知）および
+            # 差分取得不能は常に None を返し、classify_paths で全 7 フラグ True になること
+            for ev_kwargs in (
+                {"event": "push", "before": base_first, "after": main_head},
+                {"event": "push", "before": ci_changes.ZERO_SHA, "after": main_head},
+                {"event": "push", "before": "deadbeef" * 5, "after": main_head},
+                {"event": "merge_group", "base": base_first, "head": main_head},
+                {"event": "workflow_dispatch"},
+                {"event": "schedule"},
+                {"event": "pull_request", "base": "", "head": docs_head},
+            ):
+                with self.subTest(event_kwargs=ev_kwargs):
+                    detected = ci_changes.detect_changed_files(repo_root=repo, **ev_kwargs)
+                    self.assertIsNone(detected)
+                    self.assertEqual(ci_changes.classify_paths(detected), ci_changes.all_true_flags())
+
+    def test_sc02_local_inner_loop_plan_dirty_and_full(self) -> None:
+        """SC-02: ローカル検証モード（--local-base / --plan / --full / 未追跡・dirty 検出）。"""
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _git_run(repo, "init", "-b", "main")
+            _git_run(repo, "config", "user.name", "CI Test")
+            _git_run(repo, "config", "user.email", "ci-test@example.invalid")
+
+            _write_text(repo / "README.md", "# title\n")
+            _write_text(repo / "scripts/ci_changes.py", "# stub\n")
+            _git_run(repo, "add", ".")
+            _git_run(repo, "commit", "-m", "initial")
+
+            _git_run(repo, "checkout", "-b", "feat-local")
+            _write_text(repo / "crates/ytb-gpui/src/main.rs", "fn main() {}\n")
+            _git_run(repo, "add", ".")
+            _git_run(repo, "commit", "-m", "gpui change")
+            head_sha = _git_run(repo, "rev-parse", "HEAD")
+
+            # クリーン状態では dirty=False・GPUI 単独のみ検出
+            changed_clean, sha_clean, dirty_clean = ci_changes.detect_local_changed_files(
+                "main", repo_root=repo
             )
-            self.assertEqual(push_files, ["src/app.ts"])
-            self.assertIsNone(
-                ci_changes.detect_changed_files(
-                    event="push",
-                    before=ci_changes.ZERO_SHA,
-                    after=main_head,
+            self.assertEqual(changed_clean, ["crates/ytb-gpui/src/main.rs"])
+            self.assertEqual(sha_clean, head_sha)
+            self.assertFalse(dirty_clean)
+
+            # 未追跡フロントエンドファイルを追加すると dirty=True かつ和集合へ取り込まれる
+            _write_text(repo / "src/untracked.ts", "export const x = 1;\n")
+            changed_dirty, _, dirty_flag = ci_changes.detect_local_changed_files(
+                "main", repo_root=repo
+            )
+            self.assertEqual(
+                changed_dirty,
+                ["crates/ytb-gpui/src/main.rs", "src/untracked.ts"],
+            )
+            self.assertTrue(dirty_flag)
+
+            # Windows 向け --plan 出力（frontend + rustfmt + ytb-gpui 単独）
+            buf_win = io.StringIO()
+            with redirect_stdout(buf_win):
+                rc = ci_changes.run_local_mode(
+                    base_ref="main",
+                    run_steps=False,
+                    full=False,
                     repo_root=repo,
+                    platform="win32",
                 )
-            )
-            self.assertIsNone(
-                ci_changes.detect_changed_files(
-                    event="push",
-                    before="deadbeef" * 5,
-                    after=main_head,
+            self.assertEqual(rc, 0)
+            out_win = buf_win.getvalue()
+            self.assertIn(head_sha[:7], out_win)
+            self.assertIn(head_sha, out_win)
+            self.assertIn("`dirty`: `true`", out_win)
+            self.assertIn("`run_frontend=true`", out_win)
+            self.assertIn("`run_windows_gpui=true`", out_win)
+            self.assertIn("`run_windows_tauri=false`", out_win)
+            self.assertIn("pnpm check", out_win)
+            self.assertIn("cargo fmt --all --check", out_win)
+            self.assertIn("cargo clippy -p ytb-gpui --all-targets --locked -- -D warnings", out_win)
+            self.assertNotIn("cargo clippy -p yt-browser", out_win)
+
+            # --full 指定時は全 7 フラグ True・ワークスペース + Common Controls v6 + 署名検証を含む
+            buf_full = io.StringIO()
+            with redirect_stdout(buf_full):
+                rc_full = ci_changes.run_local_mode(
+                    base_ref="main",
+                    run_steps=False,
+                    full=True,
                     repo_root=repo,
+                    platform="win32",
                 )
-            )
-            self.assertIsNone(
-                ci_changes.detect_changed_files(event="workflow_dispatch", repo_root=repo)
-            )
+            self.assertEqual(rc_full, 0)
+            out_full = buf_full.getvalue()
+            self.assertIn("`full=true`", out_full)
+            self.assertIn("cargo clippy --workspace --all-targets --locked -- -D warnings", out_full)
+            self.assertIn("(Common Controls v6) cargo test --workspace --exclude ytb-gpui --locked --lib", out_full)
+            self.assertIn("test_windows_signing_ci.ps1", out_full)
+
+            # 非 Windows 環境では Windows 専用項目を SKIP (non-Windows) として明示する
+            buf_linux = io.StringIO()
+            with redirect_stdout(buf_linux):
+                rc_linux = ci_changes.run_local_mode(
+                    base_ref="main",
+                    run_steps=False,
+                    full=False,
+                    repo_root=repo,
+                    platform="linux",
+                )
+            self.assertEqual(rc_linux, 0)
+            self.assertIn("SKIP (non-Windows)", buf_linux.getvalue())
 
 
 class TestBumpAndReleaseScripts(unittest.TestCase):
@@ -513,15 +731,29 @@ jobs:
   changes:
     outputs:
       run_frontend: ${{ steps.c.outputs.run_frontend }}
+      run_windows: ${{ steps.c.outputs.run_windows }}
+      run_windows_gpui: ${{ steps.c.outputs.run_windows_gpui }}
   consistency:
     runs-on: ubuntu-26.04
   frontend:
     if: needs.changes.outputs.run_frontend == 'true'
+  windows:
+    if: needs.changes.outputs.run_windows == 'true'
+    steps:
+      - name: GPUI only
+        if: needs.changes.outputs.run_windows_gpui == 'true'
+        run: echo gpui
   ci-status:
     name: CI
-    needs: [changes, consistency, frontend]
+    needs: [changes, consistency, frontend, windows]
     runs-on: ubuntu-26.04
     if: always()
+    steps:
+      - run: |
+          conditional = {
+              "frontend": "run_frontend",
+              "windows": "run_windows",
+          }
 """,
             )
             self.assertEqual(cdc.check_ci_gate(ci).worst(), cdc.OK)
@@ -550,6 +782,41 @@ jobs:
             self.assertIn("if: always()", joined)
             self.assertIn("changes", joined)
             self.assertIn("run_missing", joined)
+
+            # conditional 辞書とジョブ直下 if: の不一致（未登録・フラグ不一致・余剰キー）を ERROR 検出
+            _write_text(
+                ci,
+                """name: CI
+jobs:
+  changes:
+    outputs:
+      run_frontend: ${{ steps.c.outputs.run_frontend }}
+      run_rustfmt: ${{ steps.c.outputs.run_rustfmt }}
+  consistency:
+    runs-on: ubuntu-26.04
+  frontend:
+    if: needs.changes.outputs.run_frontend == 'true'
+  rustfmt:
+    if: needs.changes.outputs.run_rustfmt == 'true'
+  ci-status:
+    name: CI
+    needs: [changes, consistency, frontend, rustfmt]
+    runs-on: ubuntu-26.04
+    if: always()
+    steps:
+      - run: |
+          conditional = {
+              "frontend": "run_wrong_flag",
+              "consistency": "run_frontend",
+          }
+""",
+            )
+            res_cond = cdc.check_ci_gate(ci)
+            self.assertEqual(res_cond.worst(), cdc.ERROR)
+            joined_cond = "\n".join(msg for _, msg in res_cond.items)
+            self.assertIn("rustfmt", joined_cond)
+            self.assertIn("run_wrong_flag", joined_cond)
+            self.assertIn("consistency", joined_cond)
 
     def test_sc06_extension_constants_and_text_syntax(self) -> None:
         # 現行リポジトリの鍵が native_host.rs の定数と導出一致すること

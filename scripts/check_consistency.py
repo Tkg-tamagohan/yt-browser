@@ -1366,11 +1366,14 @@ def check_ci_gate(ci_yml: Path = CI_YML) -> Findings:
     gate_needs: list[str] | None = None
     gate_name: str | None = None
     gate_if: str | None = None
+    gate_conditional: dict[str, str] | None = None
     changes_outputs: set[str] = set()
     referenced_change_outputs: list[tuple[str, str]] = []
+    job_conditional_flags: dict[str, str] = {}
     in_jobs = False
     current_job: str | None = None
     in_changes_outputs = False
+    in_gate_conditional = False
 
     for line in read_text(ci_yml).splitlines():
         if re.match(r"^jobs:\s*(?:#.*)?$", line):
@@ -1385,6 +1388,7 @@ def check_ci_gate(ci_yml: Path = CI_YML) -> Findings:
             current_job = m.group(1)
             job_ids.append(current_job)
             in_changes_outputs = False
+            in_gate_conditional = False
             continue
         if current_job == GATE_JOB_ID:
             m = re.match(r"^    needs:\s*\[([^\]]*)\]\s*(?:#.*)?$", line)
@@ -1401,6 +1405,28 @@ def check_ci_gate(ci_yml: Path = CI_YML) -> Findings:
             if m:
                 gate_if = m.group(1)
                 continue
+            m_cond_start = re.match(r"^\s*conditional\s*=\s*\{(.*)$", line)
+            if m_cond_start:
+                gate_conditional = {}
+                rest = m_cond_start.group(1)
+                for k, v in re.findall(
+                    r"""['"]([A-Za-z0-9_-]+)['"]\s*:\s*['"]([A-Za-z0-9_-]+)['"]""",
+                    rest,
+                ):
+                    gate_conditional[k] = v
+                if "}" not in rest:
+                    in_gate_conditional = True
+                continue
+            if in_gate_conditional:
+                for k, v in re.findall(
+                    r"""['"]([A-Za-z0-9_-]+)['"]\s*:\s*['"]([A-Za-z0-9_-]+)['"]""",
+                    line,
+                ):
+                    assert gate_conditional is not None
+                    gate_conditional[k] = v
+                if "}" in line:
+                    in_gate_conditional = False
+                continue
         elif current_job == "changes":
             if re.match(r"^    outputs:\s*(?:#.*)?$", line):
                 in_changes_outputs = True
@@ -1411,6 +1437,24 @@ def check_ci_gate(ci_yml: Path = CI_YML) -> Findings:
                 m = re.match(r"^      ([A-Za-z0-9_-]+):\s*", line)
                 if m:
                     changes_outputs.add(m.group(1))
+        elif current_job is not None:
+            # ジョブ直下（4 スペース）の if: のみを conditional 照合対象とする。
+            # ステップ内（8 スペース以上）の if: は下の referenced_change_outputs で
+            # changes.outputs 参照整合のみ検証する。
+            m_job_if = re.match(r"^    if:\s*(.+?)\s*(?:#.*)?$", line)
+            if m_job_if:
+                cond_expr = m_job_if.group(1)
+                m_flag = re.fullmatch(
+                    r"needs\.changes\.outputs\.([A-Za-z0-9_-]+)\s*==\s*['\"]true['\"]",
+                    cond_expr,
+                )
+                if m_flag:
+                    job_conditional_flags[current_job] = m_flag.group(1)
+                elif "needs.changes.outputs." in cond_expr:
+                    f.error(
+                        f"ジョブ `{current_job}` の if 条件 `{cond_expr}` は "
+                        "`needs.changes.outputs.<flag> == 'true'` の単一フラグ形式にする必要がある"
+                    )
         if current_job is not None and current_job != GATE_JOB_ID:
             for ref in re.findall(r"needs\.changes\.outputs\.([A-Za-z0-9_-]+)", line):
                 referenced_change_outputs.append((current_job, ref))
@@ -1447,10 +1491,34 @@ def check_ci_gate(ci_yml: Path = CI_YML) -> Findings:
         for out_key in sorted(changes_outputs - used_refs):
             f.warn(f"`changes.outputs.{out_key}` が他ジョブの if 条件で使われていない")
 
+        if job_conditional_flags or gate_conditional is not None:
+            if gate_conditional is None:
+                f.error(
+                    f"`{GATE_JOB_ID}` に `conditional = {{ ... }}` マッピングが見つからない"
+                )
+            else:
+                for job_id, expected_flag in sorted(job_conditional_flags.items()):
+                    actual_flag = gate_conditional.get(job_id)
+                    if actual_flag is None:
+                        f.error(
+                            f"条件付きジョブ `{job_id}`（`{expected_flag}`）が "
+                            f"`{GATE_JOB_ID}` の `conditional` に登録されていない"
+                        )
+                    elif actual_flag != expected_flag:
+                        f.error(
+                            f"`{GATE_JOB_ID}` の `conditional['{job_id}']` が "
+                            f"`{actual_flag}` だがジョブ if 条件は `{expected_flag}`"
+                        )
+                for job_id in sorted(set(gate_conditional) - set(job_conditional_flags)):
+                    f.error(
+                        f"`{GATE_JOB_ID}` の `conditional` にある `{job_id}` に対応する "
+                        "ジョブ直下 `if: needs.changes.outputs.<flag> == 'true'` が無い"
+                    )
+
     if f.worst() == OK:
         f.ok(
             f"{len(job_ids) - 1} 件のジョブが `{GATE_JOB_ID}`（if: always()）の "
-            "needs に網羅されている"
+            "needs および conditional に網羅されている"
         )
     return f
 
