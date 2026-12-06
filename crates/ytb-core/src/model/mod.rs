@@ -604,7 +604,7 @@ pub struct LibrarySearchItem {
 }
 
 /// `playlists` 一覧の 1 行（`item_count` は LEFT JOIN の集計）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Playlist {
     pub id: i64,
@@ -626,7 +626,7 @@ pub struct PlaylistSyncOutcome {
 /// `playlist_items` 一覧の 1 行（登録順の position 付き）。
 /// `playlist_item_restore` の入力にも使うため Deserialize も持つ
 /// （FR-54、仕様決定 CE）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaylistEntry {
     pub position: i64,

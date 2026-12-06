@@ -381,6 +381,18 @@ impl ShellView {
         let lib_search_placeholder = t(init.initial_lang, "library.search.placeholder");
         let library_cross_search_input =
             cx.new(|cx| TextInput::new(cx, lib_search_placeholder, theme));
+        let lib_pl_new_placeholder = t(init.initial_lang, "library.playlist.newPlaceholder");
+        let library_playlist_new_name_input =
+            cx.new(|cx| TextInput::new(cx, lib_pl_new_placeholder, theme));
+        let lib_pl_import_url_placeholder = t(init.initial_lang, "library.playlist.importUrl");
+        let library_playlist_import_url_input =
+            cx.new(|cx| TextInput::new(cx, lib_pl_import_url_placeholder, theme));
+        let lib_pl_import_name_placeholder = t(init.initial_lang, "library.playlist.importName");
+        let library_playlist_import_name_input =
+            cx.new(|cx| TextInput::new(cx, lib_pl_import_name_placeholder, theme));
+        let lib_pl_rename_placeholder = t(init.initial_lang, "library.playlist.rename");
+        let library_playlist_rename_input =
+            cx.new(|cx| TextInput::new(cx, lib_pl_rename_placeholder, theme));
 
         cx.subscribe(
             &play_input,
@@ -537,6 +549,82 @@ impl ShellView {
         )
         .detach();
 
+        cx.subscribe(
+            &library_playlist_new_name_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Change(_) => {
+                    cx.notify();
+                }
+                TextInputEvent::Submit(_) => {
+                    this.library_playlist_create(cx);
+                }
+                TextInputEvent::Cancel => {}
+                TextInputEvent::Focus => {
+                    this.close_video_context_menu(cx);
+                    this.close_feed_dropdown(cx);
+                }
+            },
+        )
+        .detach();
+
+        cx.subscribe(
+            &library_playlist_import_url_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Change(_) => {
+                    cx.notify();
+                }
+                TextInputEvent::Submit(_) => {
+                    this.library_playlist_import(cx);
+                }
+                TextInputEvent::Cancel => {}
+                TextInputEvent::Focus => {
+                    this.close_video_context_menu(cx);
+                    this.close_feed_dropdown(cx);
+                }
+            },
+        )
+        .detach();
+
+        cx.subscribe(
+            &library_playlist_import_name_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Change(_) => {
+                    cx.notify();
+                }
+                TextInputEvent::Submit(_) => {
+                    this.library_playlist_import(cx);
+                }
+                TextInputEvent::Cancel => {}
+                TextInputEvent::Focus => {
+                    this.close_video_context_menu(cx);
+                    this.close_feed_dropdown(cx);
+                }
+            },
+        )
+        .detach();
+
+        cx.subscribe(
+            &library_playlist_rename_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Change(_) => {
+                    cx.notify();
+                }
+                TextInputEvent::Submit(_) => {
+                    if let Some(pl_id) = this.library.session.playlist.renaming_id {
+                        this.library_playlist_commit_rename(pl_id, cx);
+                    }
+                }
+                TextInputEvent::Cancel => {
+                    this.library_playlist_cancel_rename(cx);
+                }
+                TextInputEvent::Focus => {
+                    this.close_video_context_menu(cx);
+                    this.close_feed_dropdown(cx);
+                }
+            },
+        )
+        .detach();
+
         cx.subscribe_in(
             &context_menu_input,
             window,
@@ -670,6 +758,10 @@ impl ShellView {
             library: LibraryPageState::new(
                 library_history_search_input,
                 library_cross_search_input,
+                library_playlist_new_name_input,
+                library_playlist_import_url_input,
+                library_playlist_import_name_input,
+                library_playlist_rename_input,
             ),
             navigate_on_play: true,
             navigate_on_play_event_seen: false,
@@ -909,6 +1001,13 @@ impl ShellView {
             }
             ToastAction::RestoreHistory(entry) => {
                 self.restore_history(entry, cx);
+            }
+            ToastAction::RestorePlaylistItem {
+                playlist_id,
+                entry,
+                lowered_tail_on_remove,
+            } => {
+                self.library_playlist_restore_item(playlist_id, entry, lowered_tail_on_remove, cx);
             }
             ToastAction::PlayVideo(video_id) => {
                 self.play_video_from_toast(video_id, cx);

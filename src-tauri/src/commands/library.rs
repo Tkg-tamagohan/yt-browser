@@ -2,14 +2,14 @@
 
 use std::sync::Arc;
 
-use super::{parse_video_id, run_db};
 use crate::error::UiError;
 use tauri::{AppHandle, Emitter, State};
-use ytb_core::db::{Db, PlaylistImportItem};
+use ytb_core::db::Db;
+#[cfg(test)]
+use ytb_core::db::PlaylistImportItem;
 use ytb_core::model::{
-    is_playlist_source_id, FavoriteEntry, HistoryCursor, HistoryPage, HistoryStats,
-    LibrarySearchItem, Playlist, PlaylistEntry, PlaylistSyncOutcome, VideoRef, WatchHistory,
-    WatchLaterEntry,
+    FavoriteEntry, HistoryCursor, HistoryPage, HistoryStats, LibrarySearchItem, Playlist,
+    PlaylistEntry, PlaylistSyncOutcome, VideoRef, WatchHistory, WatchLaterEntry,
 };
 #[cfg(test)]
 use ytb_core::workflow::playlist::is_api_unsupported_playlist_id;
@@ -26,9 +26,6 @@ pub async fn history_get(
         .await
         .map_err(UiError::from)
 }
-
-/// 動画タイトル等の上限（`videos.title` の入力値）。
-const MAX_VIDEO_FIELD_LEN: usize = 1024;
 
 /// `history_list`（FR-7）。新しく見た順。`limit` 省略時は 500、上限 1000。
 /// `cursor` は前ページの `next_cursor` をそのまま渡すページングカーソル
@@ -177,11 +174,13 @@ pub async fn library_search(
 /// `playlist_list`（FR-7）。件数集計付き。
 #[tauri::command]
 pub async fn playlist_list(db: State<'_, Db>) -> Result<Vec<Playlist>, UiError> {
-    run_db(db.inner(), |db| Ok(db.playlist_list()?)).await
+    ytb_core::workflow::playlist::playlist_list(db.inner())
+        .await
+        .map_err(UiError::from)
 }
 
 /// プレイリスト名の検証（トリム・非空・長さ）。
-/// キューのプレイリスト保存（commands::queue）からも使う
+#[cfg(test)]
 pub(crate) fn validate_playlist_name(name: &str) -> Result<String, UiError> {
     ytb_core::workflow::playlist::validate_playlist_name(name).map_err(UiError::from)
 }
@@ -201,23 +200,17 @@ pub async fn playlist_rename(
     name: String,
     db: State<'_, Db>,
 ) -> Result<(), UiError> {
-    if playlist_id <= 0 {
-        return Err(UiError::invalid_input("playlist_id が不正です"));
-    }
-    let name = validate_playlist_name(&name)?;
-    run_db(db.inner(), move |db| {
-        Ok(db.playlist_rename(playlist_id, &name)?)
-    })
-    .await
+    ytb_core::workflow::playlist::playlist_rename(playlist_id, &name, db.inner())
+        .await
+        .map_err(UiError::from)
 }
 
 /// `playlist_delete`（FR-7）。中身は CASCADE で消える。
 #[tauri::command]
 pub async fn playlist_delete(playlist_id: i64, db: State<'_, Db>) -> Result<(), UiError> {
-    if playlist_id <= 0 {
-        return Err(UiError::invalid_input("playlist_id が不正です"));
-    }
-    run_db(db.inner(), move |db| Ok(db.playlist_delete(playlist_id)?)).await
+    ytb_core::workflow::playlist::playlist_delete(playlist_id, db.inner())
+        .await
+        .map_err(UiError::from)
 }
 
 /// `playlist_items`（FR-7）。position 昇順。
@@ -231,15 +224,14 @@ pub async fn playlist_items(
     limit: Option<u32>,
     db: State<'_, Db>,
 ) -> Result<Vec<PlaylistEntry>, UiError> {
-    if playlist_id <= 0 {
-        return Err(UiError::invalid_input("playlist_id が不正です"));
-    }
-    let db = db.inner().clone();
-    Ok(tokio::task::spawn_blocking(move || {
-        db.playlist_items_page(playlist_id, after_position, limit)
-    })
+    ytb_core::workflow::playlist::playlist_items_page(
+        playlist_id,
+        after_position,
+        limit,
+        db.inner(),
+    )
     .await
-    .map_err(|e| UiError::internal(format!("ワーカーが中断しました: {e}")))??)
+    .map_err(UiError::from)
 }
 
 /// `playlist_add`（FR-7）。末尾への追加、重複は位置を維持して無視。
@@ -270,14 +262,9 @@ pub async fn playlist_remove(
     video_id: String,
     db: State<'_, Db>,
 ) -> Result<Option<PlaylistEntry>, UiError> {
-    if playlist_id <= 0 {
-        return Err(UiError::invalid_input("playlist_id が不正です"));
-    }
-    let id = parse_video_id(&video_id)?;
-    run_db(db.inner(), move |db| {
-        Ok(db.playlist_remove(playlist_id, &id)?)
-    })
-    .await
+    ytb_core::workflow::playlist::playlist_remove(playlist_id, &video_id, db.inner())
+        .await
+        .map_err(UiError::from)
 }
 
 /// `playlist_item_restore`（FR-54、仕様決定 CE）。
@@ -291,28 +278,14 @@ pub async fn playlist_item_restore(
     db: State<'_, Db>,
     meta_resolver: State<'_, Arc<ytb_core::metaresolve::MetaResolver>>,
 ) -> Result<PlaylistEntry, UiError> {
-    if playlist_id <= 0 {
-        return Err(UiError::invalid_input("playlist_id が不正です"));
-    }
-    if entry.title.chars().count() > MAX_VIDEO_FIELD_LEN {
-        return Err(UiError::invalid_input("タイトルが長すぎます"));
-    }
-    let id = parse_video_id(&entry.video_id)?;
-    let v = VideoRef {
-        video_id: id,
-        title: entry.title.clone(),
-        channel_id: entry.channel_id.clone(),
-        channel_title: entry.channel_title.clone(),
-        thumbnail_url: entry.thumbnail_url.clone(),
-    };
-    let pos = entry.position;
-    let import_epoch = entry.import_epoch;
-    let restored = run_db(db.inner(), move |db| {
-        Ok(db.playlist_item_restore_with_epoch(playlist_id, &v, pos, import_epoch)?)
-    })
-    .await?;
-    meta_resolver.wake_now();
-    Ok(restored)
+    ytb_core::workflow::playlist::playlist_item_restore(
+        playlist_id,
+        entry,
+        db.inner(),
+        meta_resolver.inner(),
+    )
+    .await
+    .map_err(UiError::from)
 }
 
 /// `playlist_import` で使用するプレイリスト名を決める（FR-10、仕様決定 R・DZ）。
@@ -332,34 +305,6 @@ pub(crate) fn extract_list_id(url: &url::Url) -> Option<String> {
     ytb_core::workflow::playlist::extract_list_id(url)
 }
 
-fn now_utc_iso() -> String {
-    let ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    crate::util::iso_utc(ms)
-}
-
-async fn fetch_remote_playlist(
-    url: &str,
-    list_id: Option<&str>,
-    fetch_title: bool,
-    ytapi: &YtApi,
-    resolver: &YtDlpResolver,
-    db: &Db,
-) -> Result<(Option<String>, Vec<PlaylistImportItem>), UiError> {
-    ytb_core::workflow::playlist::fetch_remote_playlist(
-        url,
-        list_id,
-        fetch_title,
-        ytapi,
-        resolver,
-        db,
-    )
-    .await
-    .map_err(UiError::from)
-}
-
 async fn import_playlist_with(
     url: &str,
     name: Option<&str>,
@@ -372,74 +317,21 @@ async fn import_playlist_with(
         .map_err(UiError::from)
 }
 
+#[cfg(test)]
 fn build_playlist_sync_url(source_list_id: &str) -> String {
-    let id = source_list_id.trim();
-    let upper = id.to_ascii_uppercase();
-    if upper.starts_with("RD") {
-        // 動画 ID 起点のミックス（RD<11文字> / RDAMVM<11文字>）は /playlist?list= だと
-        // 再生起点 v= が欠落するため、視聴 URL 形式で同期する
-        let seed = if id.len() == 13 && ytb_core::model::is_video_id(&id[2..]) {
-            Some(&id[2..])
-        } else if upper.starts_with("RDAMVM")
-            && id.len() == 17
-            && ytb_core::model::is_video_id(&id[6..])
-        {
-            Some(&id[6..])
-        } else {
-            None
-        };
-        if let Some(vid) = seed {
-            return format!("https://www.youtube.com/watch?v={vid}&list={id}");
-        }
-    }
-    format!("https://www.youtube.com/playlist?list={id}")
+    ytb_core::workflow::playlist::build_playlist_sync_url(source_list_id)
 }
 
+#[cfg(test)]
 async fn sync_playlist_with(
     playlist_id: i64,
     ytapi: &YtApi,
     resolver: &YtDlpResolver,
     db: &Db,
 ) -> Result<PlaylistSyncOutcome, UiError> {
-    if playlist_id <= 0 {
-        return Err(UiError::invalid_input("playlist_id が不正です"));
-    }
-    let db_get = db.clone();
-    let (playlist, import_epoch) =
-        tokio::task::spawn_blocking(move || db_get.playlist_get_with_epoch(playlist_id))
-            .await
-            .map_err(|e| UiError::internal(format!("ワーカーが中断しました: {e}")))??
-            .ok_or(ytb_core::db::DbError::NotFound)?;
-    let source_list_id = playlist
-        .source_list_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|id| is_playlist_source_id(id))
-        .ok_or_else(|| UiError::invalid_input("このプレイリストには同期元 ID がありません"))?
-        .to_string();
-
-    let url = build_playlist_sync_url(&source_list_id);
-    let (_title, items) =
-        fetch_remote_playlist(&url, Some(&source_list_id), false, ytapi, resolver, db).await?;
-
-    let synced_at = now_utc_iso();
-    let db_apply = db.clone();
-    let (updated_playlist, added_count) = tokio::task::spawn_blocking(move || {
-        db_apply.playlist_sync_apply(
-            playlist_id,
-            &source_list_id,
-            import_epoch,
-            &items,
-            &synced_at,
-        )
-    })
-    .await
-    .map_err(|e| UiError::internal(format!("ワーカーが中断しました: {e}")))??;
-
-    Ok(PlaylistSyncOutcome {
-        playlist: updated_playlist,
-        added_count,
-    })
+    ytb_core::workflow::playlist::sync_playlist_with(playlist_id, ytapi, resolver, db)
+        .await
+        .map_err(UiError::from)
 }
 
 /// `playlist_sync`（FR-101、仕様決定 EG）。
@@ -454,12 +346,15 @@ pub async fn playlist_sync(
     db: State<'_, Db>,
     meta_resolver: State<'_, Arc<ytb_core::metaresolve::MetaResolver>>,
 ) -> Result<PlaylistSyncOutcome, UiError> {
-    let outcome =
-        sync_playlist_with(playlist_id, ytapi.inner(), resolver.inner(), db.inner()).await?;
-    if outcome.added_count > 0 {
-        meta_resolver.wake_now();
-    }
-    Ok(outcome)
+    ytb_core::workflow::playlist::playlist_sync(
+        playlist_id,
+        ytapi.inner(),
+        resolver.inner(),
+        db.inner(),
+        meta_resolver.inner(),
+    )
+    .await
+    .map_err(UiError::from)
 }
 
 /// `playlist_import`（FR-10・FR-99、仕様決定 R・DZ・EE）。
@@ -506,24 +401,9 @@ pub async fn playlist_reorder(
     video_ids: Vec<String>,
     db: State<'_, Db>,
 ) -> Result<(), UiError> {
-    if playlist_id <= 0 {
-        return Err(UiError::invalid_input("playlist_id が不正です"));
-    }
-    let ids: Vec<String> = video_ids
-        .iter()
-        .map(|v| parse_video_id(v))
-        .collect::<Result<_, _>>()?;
-    let db = db.inner().clone();
-    // 同一集合の検証は db.playlist_reorder が書き込みトランザクション内で行う
-    tokio::task::spawn_blocking(move || db.playlist_reorder(playlist_id, &ids))
+    ytb_core::workflow::playlist::playlist_reorder(playlist_id, &video_ids, db.inner())
         .await
-        .map_err(|e| UiError::internal(format!("ワーカーが中断しました: {e}")))?
-        .map_err(|e| match e {
-            ytb_core::db::DbError::MismatchedItems => {
-                UiError::invalid_input("並べ替え後の項目が現在のプレイリスト内容と一致しません")
-            }
-            e => e.into(),
-        })
+        .map_err(UiError::from)
 }
 
 /// `playlist_reorder_lists`（FR-35、仕様決定 BF）。
@@ -535,20 +415,9 @@ pub async fn playlist_reorder_lists(
     playlist_ids: Vec<i64>,
     db: State<'_, Db>,
 ) -> Result<(), UiError> {
-    if playlist_ids.iter().any(|&id| id <= 0) {
-        return Err(UiError::invalid_input("playlist_id が不正です"));
-    }
-    let db = db.inner().clone();
-    // 同一集合の検証は db.playlist_reorder_lists が書き込みトランザクション内で行う
-    tokio::task::spawn_blocking(move || db.playlist_reorder_lists(&playlist_ids))
+    ytb_core::workflow::playlist::playlist_reorder_lists(&playlist_ids, db.inner())
         .await
-        .map_err(|e| UiError::internal(format!("ワーカーが中断しました: {e}")))?
-        .map_err(|e| match e {
-            ytb_core::db::DbError::MismatchedItems => {
-                UiError::invalid_input("並べ替え後のプレイリストが現在の一覧と一致しません")
-            }
-            e => e.into(),
-        })
+        .map_err(UiError::from)
 }
 
 /// `playlist_sort`（FR-11、仕様決定 T）。
@@ -556,29 +425,9 @@ pub async fn playlist_reorder_lists(
 /// 末尾に寄せ、同キー内は現在順を保つ。
 #[tauri::command]
 pub async fn playlist_sort(playlist_id: i64, db: State<'_, Db>) -> Result<(), UiError> {
-    if playlist_id <= 0 {
-        return Err(UiError::invalid_input("playlist_id が不正です"));
-    }
-    let db = db.inner().clone();
-    // 全件読み出し→ソート→一括書き換えのためブロッキング側へ逃がす
-    tokio::task::spawn_blocking(move || -> Result<(), UiError> {
-        let mut items = db.playlist_items(playlist_id)?;
-        items.sort_by(|a, b| match (&a.published_at, &b.published_at) {
-            (Some(x), Some(y)) => x.cmp(y),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => std::cmp::Ordering::Equal,
-        });
-        let ids: Vec<String> = items.into_iter().map(|i| i.video_id).collect();
-        db.playlist_reorder(playlist_id, &ids).map_err(|e| match e {
-            ytb_core::db::DbError::MismatchedItems => {
-                UiError::invalid_input("プレイリストが他の操作で変更されました。再度お試しください")
-            }
-            e => e.into(),
-        })
-    })
-    .await
-    .map_err(|e| UiError::internal(format!("ワーカーが中断しました: {e}")))?
+    ytb_core::workflow::playlist::playlist_sort(playlist_id, db.inner())
+        .await
+        .map_err(UiError::from)
 }
 
 /// `playlist_reverse`（FR-11、仕様決定 Z）。
@@ -586,15 +435,9 @@ pub async fn playlist_sort(playlist_id: i64, db: State<'_, Db>) -> Result<(), Ui
 /// プレイリストを投稿日時の昇順へ変える用途に使う。
 #[tauri::command]
 pub async fn playlist_reverse(playlist_id: i64, db: State<'_, Db>) -> Result<(), UiError> {
-    if playlist_id <= 0 {
-        return Err(UiError::invalid_input("playlist_id が不正です"));
-    }
-    let db = db.inner().clone();
-    Ok(
-        tokio::task::spawn_blocking(move || db.playlist_reverse(playlist_id))
-            .await
-            .map_err(|e| UiError::internal(format!("ワーカーが中断しました: {e}")))??,
-    )
+    ytb_core::workflow::playlist::playlist_reverse(playlist_id, db.inner())
+        .await
+        .map_err(UiError::from)
 }
 
 #[cfg(test)]

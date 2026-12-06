@@ -1,8 +1,7 @@
 //! ライブラリ画面 `/library` の独立ページモジュール（状態機械・描画関数・単体テスト）。
 //!
 //! 3 層一方向依存を維持するため `shell` へ逆参照せず、非同期操作はコールバック経由で注入される。
-//! Phase 4-6a では 6 タブ骨格（履歴・お気に入り・プレイリスト［準備中］・あとで見る・横断検索・視聴統計）と
-//! 5 タブの本実装を提供する。
+//! 6 タブ（履歴・お気に入り・プレイリスト・あとで見る・横断検索・視聴統計）の本実装を提供する。
 
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -12,8 +11,8 @@ use gpui::{
     UniformListScrollHandle, Window,
 };
 use ytb_core::model::{
-    FavoriteEntry, HistoryCursor, HistoryPage, HistoryStats, LibrarySearchItem, VideoRef,
-    WatchHistory, WatchLaterEntry,
+    FavoriteEntry, HistoryCursor, HistoryPage, HistoryStats, LibrarySearchItem, PlaylistEntry,
+    VideoRef, WatchHistory, WatchLaterEntry,
 };
 
 use crate::components::text_input::TextInput;
@@ -33,6 +32,7 @@ use crate::logic::library::{
     stats_channel_display_name, video_ref_from_favorite, video_ref_from_history,
     video_ref_from_library_search, video_ref_from_watch_later, LibraryTab,
 };
+use crate::logic::playlist::{video_ref_from_playlist_entry, PlaylistTabState};
 use crate::logic::video_actions::VideoActionState;
 use crate::theme::{Density, DensityMetrics, Theme};
 
@@ -47,6 +47,12 @@ pub const LIBRARY_QUEUE_PANEL_WIDTH_PX: f32 = 340.0;
 pub const LIBRARY_NARROW_BREAKPOINT_PX: f32 = 760.0;
 /// 視聴統計の 2 カラム表示を縦積みへ切り替える実効幅しきい値（px、`LibraryStats.svelte` の 700px 準拠）。
 pub const LIBRARY_STATS_NARROW_BREAKPOINT_PX: f32 = 700.0;
+/// プレイリストタブの左右 2 ペインを縦積みへ切り替える実効幅しきい値（px、`LibraryPlaylists.svelte` の 700px 準拠）。
+pub const LIBRARY_PLAYLISTS_STACK_BREAKPOINT_PX: f32 = 700.0;
+/// プレイリストタブ左ペインの固定幅（px、`LibraryPlaylists.svelte` の 260px 準拠）。
+pub const LIBRARY_PLAYLISTS_LEFT_PANE_WIDTH_PX: f32 = 260.0;
+/// プレイリストタブ左右ペイン間のギャップ（px）。
+pub const LIBRARY_PLAYLISTS_PANE_GAP_PX: f32 = 16.0;
 
 /// キューパネル開閉を考慮した `/library` の実効コンテンツ幅を返す。
 pub fn library_effective_width(viewport_width: f32, queue_open: bool) -> f32 {
@@ -67,6 +73,27 @@ pub fn library_stats_is_narrow(viewport_width: f32, queue_open: bool) -> bool {
     library_effective_width(viewport_width, queue_open) < LIBRARY_STATS_NARROW_BREAKPOINT_PX
 }
 
+/// プレイリストタブの左右 2 ペインを縦積み（1 カラム）に切り替えるべきか（実効幅 700px 未満）。
+pub fn library_playlists_is_stacked(viewport_width: f32, queue_open: bool) -> bool {
+    library_effective_width(viewport_width, queue_open) < LIBRARY_PLAYLISTS_STACK_BREAKPOINT_PX
+}
+
+/// プレイリストタブ右ペイン（項目一覧）の実効幅を返す。
+pub fn library_playlist_items_effective_width(viewport_width: f32, queue_open: bool) -> f32 {
+    let eff = library_effective_width(viewport_width, queue_open);
+    if eff < LIBRARY_PLAYLISTS_STACK_BREAKPOINT_PX {
+        eff
+    } else {
+        (eff - LIBRARY_PLAYLISTS_LEFT_PANE_WIDTH_PX - LIBRARY_PLAYLISTS_PANE_GAP_PX).max(0.0)
+    }
+}
+
+/// プレイリスト項目行でアクション群をサムネイル下全幅へ折り返すべきか。
+pub fn library_playlist_items_is_narrow(viewport_width: f32, queue_open: bool) -> bool {
+    library_playlist_items_effective_width(viewport_width, queue_open)
+        < LIBRARY_NARROW_BREAKPOINT_PX
+}
+
 /// 仮想リスト 1 行の固定高さ（`uniform_list` 用）。
 /// `ThumbSize::Md` 16:9 サムネイル・2 行クランプ済みタイトル・1 行補足行・
 /// 折り返しアクションチップ群（狭幅時はサムネイル下全幅最大 3 段）・下罫線（1px）を
@@ -77,6 +104,16 @@ pub fn library_virtual_row_height(density: Density, narrow: bool) -> f32 {
         (Density::Compact, false) => 124.0,
         (Density::Comfortable, true) => 196.0,
         (Density::Compact, true) => 172.0,
+    }
+}
+
+/// プレイリスト項目仮想リスト 1 行の固定高さ（`leading` 順位＋最大 7 アクションチップ見切れゼロ）。
+pub fn library_playlist_row_height(density: Density, narrow: bool) -> f32 {
+    match (density, narrow) {
+        (Density::Comfortable, false) => 148.0,
+        (Density::Compact, false) => 132.0,
+        (Density::Comfortable, true) => 204.0,
+        (Density::Compact, true) => 180.0,
     }
 }
 
@@ -119,6 +156,9 @@ pub struct LibrarySessionState {
     pub search_req: u64,
     pub search_last_prefetched_bucket: Option<usize>,
 
+    // プレイリストタブ
+    pub playlist: PlaylistTabState,
+
     // 視聴統計タブ
     pub stats: Option<HistoryStats>,
     pub stats_loading: bool,
@@ -158,6 +198,7 @@ impl LibrarySessionState {
             search_loading: false,
             search_req: 0,
             search_last_prefetched_bucket: None,
+            playlist: PlaylistTabState::default(),
             stats: None,
             stats_loading: false,
             stats_req: 0,
@@ -423,6 +464,19 @@ impl LibrarySessionState {
         self.favorites_last_prefetched_bucket = None;
         self.watch_later_last_prefetched_bucket = None;
         self.search_last_prefetched_bucket = None;
+        self.playlist.last_prefetched_bucket = None;
+    }
+
+    /// プレイリスト項目仮想リストの行数（「さらに読み込む」行を含む）。
+    pub fn playlist_virtual_row_count(&self) -> usize {
+        let n = self.playlist.items.len();
+        if n == 0 {
+            0
+        } else if self.playlist.pl_has_more {
+            n + 1
+        } else {
+            n
+        }
     }
 }
 
@@ -431,26 +485,45 @@ pub struct LibraryPageState {
     pub session: LibrarySessionState,
     pub history_search_input: Entity<TextInput>,
     pub cross_search_input: Entity<TextInput>,
+    pub playlist_new_name_input: Entity<TextInput>,
+    pub playlist_import_url_input: Entity<TextInput>,
+    pub playlist_import_name_input: Entity<TextInput>,
+    pub playlist_rename_input: Entity<TextInput>,
     pub history_scroll_handle: UniformListScrollHandle,
     pub favorites_scroll_handle: UniformListScrollHandle,
     pub watch_later_scroll_handle: UniformListScrollHandle,
     pub search_scroll_handle: UniformListScrollHandle,
+    pub playlist_items_scroll_handle: UniformListScrollHandle,
 }
 
 impl LibraryPageState {
     pub fn new(
         history_search_input: Entity<TextInput>,
         cross_search_input: Entity<TextInput>,
+        playlist_new_name_input: Entity<TextInput>,
+        playlist_import_url_input: Entity<TextInput>,
+        playlist_import_name_input: Entity<TextInput>,
+        playlist_rename_input: Entity<TextInput>,
     ) -> Self {
         Self {
             session: LibrarySessionState::new(),
             history_search_input,
             cross_search_input,
+            playlist_new_name_input,
+            playlist_import_url_input,
+            playlist_import_name_input,
+            playlist_rename_input,
             history_scroll_handle: UniformListScrollHandle::new(),
             favorites_scroll_handle: UniformListScrollHandle::new(),
             watch_later_scroll_handle: UniformListScrollHandle::new(),
             search_scroll_handle: UniformListScrollHandle::new(),
+            playlist_items_scroll_handle: UniformListScrollHandle::new(),
         }
+    }
+
+    /// プレイリスト項目一覧のスクロール位置を先頭へ戻す。
+    pub fn reset_playlist_items_scroll(&mut self) {
+        self.playlist_items_scroll_handle = UniformListScrollHandle::new();
     }
 
     /// 履歴先頭ページ応答を反映し、適用できた場合はスクロール位置を先頭へ戻す。
@@ -489,25 +562,65 @@ impl LibraryPageState {
             .is_focused(window)
     }
 
+    /// プレイリスト新規作成名入力欄の `FocusHandle` がフォーカス中か。
+    pub fn is_playlist_new_name_focused(&self, window: &Window, cx: &App) -> bool {
+        self.playlist_new_name_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+    }
+
+    /// プレイリスト取込 URL 入力欄の `FocusHandle` がフォーカス中か。
+    pub fn is_playlist_import_url_focused(&self, window: &Window, cx: &App) -> bool {
+        self.playlist_import_url_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+    }
+
+    /// プレイリスト取込任意名入力欄の `FocusHandle` がフォーカス中か。
+    pub fn is_playlist_import_name_focused(&self, window: &Window, cx: &App) -> bool {
+        self.playlist_import_name_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+    }
+
+    /// プレイリストインラインリネーム入力欄の `FocusHandle` がフォーカス中か。
+    pub fn is_playlist_rename_focused(&self, window: &Window, cx: &App) -> bool {
+        self.playlist_rename_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+    }
+
     /// `/library` 画面内のいずれかの入力欄が IME 未確定文字を保持中か。
     pub fn has_marked_text(&self, cx: &App) -> bool {
         self.history_search_input.read(cx).has_marked_text()
             || self.cross_search_input.read(cx).has_marked_text()
+            || self.playlist_new_name_input.read(cx).has_marked_text()
+            || self.playlist_import_url_input.read(cx).has_marked_text()
+            || self.playlist_import_name_input.read(cx).has_marked_text()
+            || self.playlist_rename_input.read(cx).has_marked_text()
     }
 
     /// `/library` 画面内の全 `TextInput` に残る MS-IME 未確定範囲のみを解除する（入力文字列は保持）。
     pub fn clear_marked_text(&self, cx: &mut App) {
-        if self.history_search_input.read(cx).has_marked_text() {
-            self.history_search_input
-                .update(cx, |i, cx| i.clear_marked_text(cx));
-        }
-        if self.cross_search_input.read(cx).has_marked_text() {
-            self.cross_search_input
-                .update(cx, |i, cx| i.clear_marked_text(cx));
+        for input in [
+            &self.history_search_input,
+            &self.cross_search_input,
+            &self.playlist_new_name_input,
+            &self.playlist_import_url_input,
+            &self.playlist_import_name_input,
+            &self.playlist_rename_input,
+        ] {
+            if input.read(cx).has_marked_text() {
+                input.update(cx, |i, cx| i.clear_marked_text(cx));
+            }
         }
     }
 
-    /// テーマ・言語変更を両検索入力欄へ反映する。
+    /// テーマ・言語変更を全 6 入力欄へ反映する。
     pub fn sync_theme_and_lang(&self, theme: Theme, lang: Language, cx: &mut App) {
         let hist_ph = t(lang, "library.history.searchPlaceholder");
         self.history_search_input.update(cx, |inp, cx| {
@@ -519,14 +632,40 @@ impl LibraryPageState {
             inp.set_theme(theme, cx);
             inp.set_placeholder(search_ph, cx);
         });
+        let new_pl_ph = t(lang, "library.playlist.newPlaceholder");
+        self.playlist_new_name_input.update(cx, |inp, cx| {
+            inp.set_theme(theme, cx);
+            inp.set_placeholder(new_pl_ph, cx);
+        });
+        let import_url_ph = t(lang, "library.playlist.importUrl");
+        self.playlist_import_url_input.update(cx, |inp, cx| {
+            inp.set_theme(theme, cx);
+            inp.set_placeholder(import_url_ph, cx);
+        });
+        let import_name_ph = t(lang, "library.playlist.importName");
+        self.playlist_import_name_input.update(cx, |inp, cx| {
+            inp.set_theme(theme, cx);
+            inp.set_placeholder(import_name_ph, cx);
+        });
+        let rename_ph = t(lang, "library.playlist.rename");
+        self.playlist_rename_input.update(cx, |inp, cx| {
+            inp.set_theme(theme, cx);
+            inp.set_placeholder(rename_ph, cx);
+        });
     }
 
-    /// テーマ変更のみを両検索入力欄へ反映する。
+    /// テーマ変更のみを全 6 入力欄へ反映する。
     pub fn sync_theme(&self, theme: Theme, cx: &mut App) {
-        self.history_search_input
-            .update(cx, |inp, cx| inp.set_theme(theme, cx));
-        self.cross_search_input
-            .update(cx, |inp, cx| inp.set_theme(theme, cx));
+        for input in [
+            &self.history_search_input,
+            &self.cross_search_input,
+            &self.playlist_new_name_input,
+            &self.playlist_import_url_input,
+            &self.playlist_import_name_input,
+            &self.playlist_rename_input,
+        ] {
+            input.update(cx, |inp, cx| inp.set_theme(theme, cx));
+        }
     }
 }
 
@@ -535,10 +674,51 @@ pub type LibraryClickCb = Rc<dyn Fn(&mut Window, &mut App)>;
 pub type LibraryTabCb = Rc<dyn Fn(LibraryTab, &mut Window, &mut App)>;
 pub type LibraryPlayCb = Rc<dyn Fn(String, bool, &mut Window, &mut App)>;
 pub type LibraryVideoIdCb = Rc<dyn Fn(String, &mut Window, &mut App)>;
+pub type LibraryPlaylistIdCb = Rc<dyn Fn(i64, &mut Window, &mut App)>;
+pub type LibraryIndexCb = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+pub type LibraryMoveCb = Rc<dyn Fn(usize, isize, &mut Window, &mut App)>;
+pub type LibraryPlaylistEntryCb = Rc<dyn Fn(PlaylistEntry, &mut Window, &mut App)>;
 pub type LibraryVideoActionToggleCb = Rc<dyn Fn(VideoRef, bool, &mut Window, &mut App)>;
 pub type LibraryVideoActionCb = Rc<dyn Fn(VideoRef, &mut Window, &mut App)>;
 pub type LibraryMenuToggleCb = Rc<dyn Fn(String, VideoRef, f32, f32, &mut Window, &mut App)>;
 pub type LibraryContextMenuCb = Rc<dyn Fn(VideoRef, f32, f32, &mut Window, &mut App)>;
+
+/// プレイリスト項目行ごとのコールバック束。
+#[derive(Clone)]
+pub struct LibraryPlaylistRowCallbacks {
+    pub on_play: LibraryPlayCb,
+    pub on_play_queue: LibraryIndexCb,
+    pub on_move_item: LibraryMoveCb,
+    pub on_remove_item: LibraryPlaylistEntryCb,
+    pub on_queue_add: LibraryVideoActionCb,
+    pub on_queue_play_next: LibraryVideoActionCb,
+    pub on_open_context_menu: LibraryContextMenuCb,
+}
+
+/// 選択中プレイリストのキュー表示用スナップショット。
+#[derive(Clone, Debug)]
+pub struct PlaylistQueueBadge {
+    pub playlist_name: String,
+    pub index: usize,
+    pub count: usize,
+    pub running: bool,
+}
+
+/// プレイリストタブ外枠のコールバック束。
+pub struct LibraryPlaylistCallbacks {
+    pub on_create_playlist: LibraryClickCb,
+    pub on_import_playlist: LibraryClickCb,
+    pub on_select_playlist: LibraryPlaylistIdCb,
+    pub on_begin_rename: LibraryPlaylistIdCb,
+    pub on_commit_rename: LibraryPlaylistIdCb,
+    pub on_move_list: LibraryMoveCb,
+    pub on_delete_playlist: LibraryPlaylistIdCb,
+    pub on_sync_playlist: LibraryClickCb,
+    pub on_queue_stop: LibraryPlaylistIdCb,
+    pub on_sort_by_published: LibraryClickCb,
+    pub on_reverse_items: LibraryClickCb,
+    pub on_load_more_items: LibraryClickCb,
+}
 
 /// 動画行ごとのコールバック束（履歴・お気に入り・あとで見る・横断検索で共用）。
 #[derive(Clone)]
@@ -560,6 +740,7 @@ pub struct LibraryPageCallbacks {
     pub on_select_tab: LibraryTabCb,
     pub on_history_load_more: LibraryClickCb,
     pub on_stats_reload: LibraryClickCb,
+    pub playlist: LibraryPlaylistCallbacks,
 }
 
 /// 動画行描画時に参照する読み取り専用コンテキスト。
@@ -1522,12 +1703,690 @@ fn render_library_stats_body(
         .into_any_element()
 }
 
+/// プレイリスト項目タブの 1 行を描画する（`LibraryPlaylists.svelte` 準拠）。
+#[allow(clippy::too_many_arguments)]
+pub fn render_library_playlist_item_row(
+    idx: usize,
+    playlist_id: i64,
+    item: &PlaylistEntry,
+    queue_playing_at: bool,
+    ctx: &LibraryRowRenderCtx<'_>,
+    callbacks: &LibraryPlaylistRowCallbacks,
+    fixed_height: Option<f32>,
+    narrow: bool,
+) -> AnyElement {
+    let theme = ctx.theme;
+    let lang = ctx.lang;
+    let vid = item.video_id.clone();
+    let vref = video_ref_from_playlist_entry(item);
+    let selected = ctx.selected_video_id == Some(vid.as_str());
+    let thumb = resolve_thumb_image(ctx, &vid, item.thumbnail_url.as_deref());
+    let pl_state = &ctx.state.session.playlist;
+
+    let leading_el = div()
+        .w(px(24.0))
+        .flex_shrink_0()
+        .text_right()
+        .text_xs()
+        .text_color(theme.fg_muted)
+        .child((idx + 1).to_string());
+
+    let sub_text = item
+        .channel_title
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let sub_el = div()
+        .w_full()
+        .min_w_0()
+        .truncate()
+        .whitespace_nowrap()
+        .text_xs()
+        .text_color(theme.fg_muted)
+        .child(sub_text);
+
+    let mut actions_row = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap_1();
+
+    let on_play_queue = Rc::clone(&callbacks.on_play_queue);
+    actions_row = actions_row.child(compact_action_chip(
+        SharedString::from(format!("lib-pl-qplay-{playlist_id}-{vid}")),
+        t(lang, "library.playlist.queue"),
+        false,
+        false,
+        queue_playing_at || pl_state.play_queue_busy,
+        theme,
+        move |_, win, cx| on_play_queue(idx, win, cx),
+    ));
+
+    let on_play = Rc::clone(&callbacks.on_play);
+    let vid_play = vid.clone();
+    actions_row = actions_row.child(compact_action_chip(
+        SharedString::from(format!("lib-pl-play-{playlist_id}-{vid}")),
+        t(lang, "library.play"),
+        false,
+        false,
+        false,
+        theme,
+        move |_, win, cx| on_play(vid_play.clone(), true, win, cx),
+    ));
+
+    let on_move_up = Rc::clone(&callbacks.on_move_item);
+    actions_row = actions_row.child(compact_action_chip(
+        SharedString::from(format!("lib-pl-up-{playlist_id}-{vid}")),
+        "↑",
+        false,
+        false,
+        !pl_state.can_move_item(idx, -1),
+        theme,
+        move |_, win, cx| on_move_up(idx, -1, win, cx),
+    ));
+
+    let on_move_down = Rc::clone(&callbacks.on_move_item);
+    actions_row = actions_row.child(compact_action_chip(
+        SharedString::from(format!("lib-pl-down-{playlist_id}-{vid}")),
+        "↓",
+        false,
+        false,
+        !pl_state.can_move_item(idx, 1),
+        theme,
+        move |_, win, cx| on_move_down(idx, 1, win, cx),
+    ));
+
+    let on_remove = Rc::clone(&callbacks.on_remove_item);
+    let item_rm = item.clone();
+    actions_row = actions_row.child(compact_action_chip(
+        SharedString::from(format!("lib-pl-rm-{playlist_id}-{vid}")),
+        t(lang, "library.remove"),
+        false,
+        true,
+        !pl_state.can_remove_item(playlist_id, &vid),
+        theme,
+        move |_, win, cx| on_remove(item_rm.clone(), win, cx),
+    ));
+
+    let on_qadd = Rc::clone(&callbacks.on_queue_add);
+    let vref_qadd = vref.clone();
+    actions_row = actions_row.child(compact_action_chip(
+        SharedString::from(format!("lib-pl-qadd-{playlist_id}-{vid}")),
+        "Q＋",
+        false,
+        false,
+        false,
+        theme,
+        move |_, win, cx| on_qadd(vref_qadd.clone(), win, cx),
+    ));
+
+    let on_qnext = Rc::clone(&callbacks.on_queue_play_next);
+    let vref_qnext = vref.clone();
+    actions_row = actions_row.child(compact_action_chip(
+        SharedString::from(format!("lib-pl-qnext-{playlist_id}-{vid}")),
+        "Q▶",
+        false,
+        false,
+        false,
+        theme,
+        move |_, win, cx| on_qnext(vref_qnext.clone(), win, cx),
+    ));
+
+    let on_play_row = Rc::clone(&callbacks.on_play);
+    let vid_row = vid.clone();
+    let on_ctx = Rc::clone(&callbacks.on_open_context_menu);
+    let vref_ctx = vref;
+
+    let row = video_row(
+        VideoRowProps {
+            id: SharedString::from(format!("ytb-lib-pl-row-{playlist_id}-{vid}")).into(),
+            title: SharedString::from(if item.title.is_empty() {
+                vid
+            } else {
+                item.title.clone()
+            }),
+            thumb,
+            thumb_size: ThumbSize::Md,
+            dimmed: false,
+            dense: false,
+            actions_placement: if narrow {
+                ActionsPlacement::FullWidthBelow
+            } else {
+                ActionsPlacement::Below
+            },
+            selected,
+            max_title_lines: Some(2),
+            hide_bottom_border: fixed_height.is_some(),
+            metrics: ctx.metrics,
+            theme,
+        },
+        VideoRowSlots {
+            leading: Some(leading_el.into_any_element()),
+            sub: sub_el.into_any_element(),
+            actions: actions_row.into_any_element(),
+            on_play: Some(Box::new(move |_, win, cx| {
+                on_play_row(vid_row.clone(), true, win, cx);
+            })),
+            on_context_menu: Some(Box::new(move |ev, win, cx| {
+                on_ctx(
+                    vref_ctx.clone(),
+                    f32::from(ev.position.x),
+                    f32::from(ev.position.y),
+                    win,
+                    cx,
+                );
+            })),
+        },
+    )
+    .into_any_element();
+
+    wrap_fixed_row(row, fixed_height, theme)
+}
+
+/// プレイリスト項目一覧の末尾「さらに読み込む」仮想行を描画する。
+pub fn render_library_playlist_load_more_row(
+    disabled: bool,
+    loading: bool,
+    row_height: f32,
+    theme: Theme,
+    lang: Language,
+    on_load_more: LibraryClickCb,
+) -> AnyElement {
+    let label = if loading {
+        t(lang, "related.loading")
+    } else {
+        t(lang, "library.playlist.loadMore")
+    };
+    div()
+        .w_full()
+        .h(px(row_height))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(compact_action_chip(
+            SharedString::from("lib-pl-load-more"),
+            label,
+            false,
+            false,
+            disabled,
+            theme,
+            move |_, win, cx| on_load_more(win, cx),
+        ))
+        .into_any_element()
+}
+
+/// プレイリストタブ本体（左ペイン: 作成・URL取込・一覧管理／右ペイン: 詳細・同期・ツールバー・項目一覧）を描画する。
+#[allow(clippy::too_many_arguments)]
+fn render_library_playlists_body(
+    state: &LibraryPageState,
+    list_element: Option<AnyElement>,
+    new_name_text: &str,
+    import_url_text: &str,
+    selected_queue: Option<PlaylistQueueBadge>,
+    stacked: bool,
+    tz_offset_minutes: i32,
+    theme: Theme,
+    lang: Language,
+    callbacks: LibraryPlaylistCallbacks,
+) -> AnyElement {
+    let pl_state = &state.session.playlist;
+    let playlists = &state.session.video_actions.playlists;
+
+    // ---- 左ペイン: 新規作成・URL 取込・プレイリスト一覧 ----
+    let on_create = Rc::clone(&callbacks.on_create_playlist);
+    let create_disabled = !pl_state.can_create(new_name_text);
+    let create_form = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(state.playlist_new_name_input.clone()),
+        )
+        .child(compact_action_chip(
+            SharedString::from("lib-pl-create-btn"),
+            t(lang, "library.playlist.create"),
+            false,
+            false,
+            create_disabled,
+            theme,
+            move |_, win, cx| on_create(win, cx),
+        ));
+
+    let on_import = Rc::clone(&callbacks.on_import_playlist);
+    let import_disabled = !pl_state.can_import(import_url_text);
+    let import_label = if pl_state.importing {
+        t(lang, "library.playlist.importing")
+    } else {
+        t(lang, "library.playlist.import")
+    };
+    let import_form = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .child(state.playlist_import_url_input.clone()),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(state.playlist_import_name_input.clone()),
+                )
+                .child(compact_action_chip(
+                    SharedString::from("lib-pl-import-btn"),
+                    import_label,
+                    false,
+                    false,
+                    import_disabled,
+                    theme,
+                    move |_, win, cx| on_import(win, cx),
+                )),
+        );
+
+    let list_section: AnyElement = if playlists.is_empty() {
+        div()
+            .p_2()
+            .text_xs()
+            .text_color(theme.fg_muted)
+            .child(t(lang, "library.playlists.empty").to_string())
+            .into_any_element()
+    } else {
+        let mut ul = div()
+            .id("ytb-lib-playlists-list")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_1();
+        let total = playlists.len();
+        for (index, pl) in playlists.iter().enumerate() {
+            let pl_id = pl.id;
+            let active = pl_state.selected_id == Some(pl_id);
+            let renaming = pl_state.renaming_id == Some(pl_id);
+            let mut row = div()
+                .id(("ytb-lib-pl-list-row", pl_id as usize))
+                .w_full()
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .border_1()
+                .border_color(if active { theme.accent } else { theme.border })
+                .bg(if active {
+                    theme.bg_highlight
+                } else {
+                    theme.bg_panel
+                })
+                .flex()
+                .items_center()
+                .gap_1();
+
+            if renaming {
+                let on_commit = Rc::clone(&callbacks.on_commit_rename);
+                row = row
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(state.playlist_rename_input.clone()),
+                    )
+                    .child(compact_action_chip(
+                        SharedString::from(format!("lib-pl-rename-ok-{pl_id}")),
+                        "OK",
+                        true,
+                        false,
+                        pl_state.renaming_submitting,
+                        theme,
+                        move |_, win, cx| on_commit(pl_id, win, cx),
+                    ));
+            } else {
+                let count_s = pl.item_count.to_string();
+                let count_label = t_fmt(lang, "library.playlist.items", &[("count", &count_s)]);
+                let on_select = Rc::clone(&callbacks.on_select_playlist);
+                let on_move_up = Rc::clone(&callbacks.on_move_list);
+                let on_move_down = Rc::clone(&callbacks.on_move_list);
+                let on_begin_rename = Rc::clone(&callbacks.on_begin_rename);
+                let on_delete = Rc::clone(&callbacks.on_delete_playlist);
+                let deleting = pl_state.deleting_playlist_ids.contains(&pl_id);
+
+                row = row
+                    .child(
+                        div()
+                            .id(("ytb-lib-pl-select", pl_id as usize))
+                            .flex_1()
+                            .min_w_0()
+                            .py_0p5()
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .on_click(move |_, win, cx| on_select(pl_id, win, cx))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .whitespace_nowrap()
+                                    .text_xs()
+                                    .text_color(if active { theme.accent } else { theme.fg })
+                                    .child(pl.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(theme.fg_muted)
+                                    .child(count_label),
+                            ),
+                    )
+                    .child(compact_action_chip(
+                        SharedString::from(format!("lib-pl-list-up-{pl_id}")),
+                        "↑",
+                        false,
+                        false,
+                        !pl_state.can_move_list(index, -1, total),
+                        theme,
+                        move |_, win, cx| on_move_up(index, -1, win, cx),
+                    ))
+                    .child(compact_action_chip(
+                        SharedString::from(format!("lib-pl-list-down-{pl_id}")),
+                        "↓",
+                        false,
+                        false,
+                        !pl_state.can_move_list(index, 1, total),
+                        theme,
+                        move |_, win, cx| on_move_down(index, 1, win, cx),
+                    ))
+                    .child(compact_action_chip(
+                        SharedString::from(format!("lib-pl-list-rename-{pl_id}")),
+                        "✎",
+                        false,
+                        false,
+                        deleting,
+                        theme,
+                        move |_, win, cx| on_begin_rename(pl_id, win, cx),
+                    ))
+                    .child(compact_action_chip(
+                        SharedString::from(format!("lib-pl-list-del-{pl_id}")),
+                        "×",
+                        false,
+                        true,
+                        deleting,
+                        theme,
+                        move |_, win, cx| on_delete(pl_id, win, cx),
+                    ));
+            }
+            ul = ul.child(row);
+        }
+        ul.into_any_element()
+    };
+
+    let mut left_pane = div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .min_w_0()
+        .child(create_form)
+        .child(import_form)
+        .child(list_section);
+    if stacked {
+        left_pane = left_pane.w_full().max_h(px(280.0));
+    } else {
+        left_pane = left_pane
+            .w(px(LIBRARY_PLAYLISTS_LEFT_PANE_WIDTH_PX))
+            .flex_shrink_0()
+            .h_full()
+            .min_h_0();
+    }
+
+    // ---- 右ペイン: 選択中プレイリスト詳細・同期・ツールバー・項目一覧 ----
+    let selected_pl = pl_state
+        .selected_id
+        .and_then(|id| playlists.iter().find(|p| p.id == id));
+
+    let mut right_pane = div()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .h_full()
+        .flex()
+        .flex_col()
+        .gap_2();
+
+    let Some(pl) = selected_pl else {
+        right_pane = right_pane.child(
+            div()
+                .p_4()
+                .text_xs()
+                .text_color(theme.fg_muted)
+                .child(t(lang, "library.playlist.selectHint").to_string()),
+        );
+        return if stacked {
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(left_pane)
+                .child(right_pane)
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_row()
+                .gap(px(LIBRARY_PLAYLISTS_PANE_GAP_PX))
+                .child(left_pane)
+                .child(right_pane)
+                .into_any_element()
+        };
+    };
+
+    let pl_id = pl.id;
+
+    // 同期ヘッダ（source_list_id 保有時のみ）
+    if pl.source_list_id.is_some() {
+        let on_sync = Rc::clone(&callbacks.on_sync_playlist);
+        let sync_label = if pl_state.syncing_id == Some(pl_id) {
+            t(lang, "library.playlist.syncing")
+        } else {
+            t(lang, "library.playlist.sync")
+        };
+        let mut header = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap_2()
+            .child(compact_action_chip(
+                SharedString::from(format!("lib-pl-sync-{pl_id}")),
+                sync_label,
+                false,
+                false,
+                !pl_state.can_sync(pl_id),
+                theme,
+                move |_, win, cx| on_sync(win, cx),
+            ));
+        if let Some(synced_at) = pl.synced_at.as_deref() {
+            let formatted = fmt_published_date_time(Some(synced_at), tz_offset_minutes);
+            if !formatted.is_empty() {
+                header = header.child(div().text_xs().text_color(theme.fg_muted).child(t_fmt(
+                    lang,
+                    "library.playlist.lastSynced",
+                    &[("time", &formatted)],
+                )));
+            }
+        }
+        right_pane = right_pane.child(header);
+    }
+
+    if let Some(list_el) = list_element {
+        // ツールバー（キューバッジ＋投稿日時順ソート＋逆順にする）
+        let mut toolbar = div().w_full().flex().items_center().flex_wrap().gap_2();
+
+        if let Some(qbadge) = selected_queue {
+            let idx_s = (qbadge.index + 1).to_string();
+            let count_s = qbadge.count.to_string();
+            if qbadge.running {
+                let on_stop = Rc::clone(&callbacks.on_queue_stop);
+                toolbar = toolbar.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .child(div().text_xs().text_color(theme.accent).child(t_fmt(
+                            lang,
+                            "library.playlist.queueActive",
+                            &[
+                                ("name", &qbadge.playlist_name),
+                                ("index", &idx_s),
+                                ("count", &count_s),
+                            ],
+                        )))
+                        .child(compact_action_chip(
+                            SharedString::from(format!("lib-pl-qstop-{pl_id}")),
+                            t(lang, "library.playlist.queueStop"),
+                            false,
+                            false,
+                            false,
+                            theme,
+                            move |_, win, cx| on_stop(pl_id, win, cx),
+                        )),
+                );
+            } else {
+                toolbar = toolbar.child(div().text_xs().text_color(theme.accent).child(t_fmt(
+                    lang,
+                    "library.playlist.queueSaved",
+                    &[
+                        ("name", &qbadge.playlist_name),
+                        ("index", &idx_s),
+                        ("count", &count_s),
+                    ],
+                )));
+            }
+        }
+
+        let bulk_disabled = !pl_state.can_bulk_op(pl_id);
+        let on_sort = Rc::clone(&callbacks.on_sort_by_published);
+        let on_rev = Rc::clone(&callbacks.on_reverse_items);
+        toolbar = toolbar
+            .child(compact_action_chip(
+                SharedString::from(format!("lib-pl-sort-{pl_id}")),
+                t(lang, "library.playlist.sort"),
+                false,
+                false,
+                bulk_disabled,
+                theme,
+                move |_, win, cx| on_sort(win, cx),
+            ))
+            .child(compact_action_chip(
+                SharedString::from(format!("lib-pl-rev-{pl_id}")),
+                t(lang, "library.playlist.reverse"),
+                false,
+                false,
+                bulk_disabled,
+                theme,
+                move |_, win, cx| on_rev(win, cx),
+            ));
+
+        right_pane = right_pane
+            .child(toolbar)
+            .child(div().flex_1().min_h_0().w_full().child(list_el));
+    } else if pl_state.items_loading {
+        right_pane = right_pane.child(
+            div()
+                .p_4()
+                .text_xs()
+                .text_color(theme.fg_muted)
+                .child(t(lang, "related.loading").to_string()),
+        );
+    } else {
+        let mut empty_box = div().p_4().flex().flex_col().items_start().gap_2().child(
+            div()
+                .text_xs()
+                .text_color(theme.fg_muted)
+                .child(t(lang, "library.playlist.empty").to_string()),
+        );
+        // 既表示行を全件削除して空になっても `pl_has_more` が真なら次ページを読み込める
+        if pl_state.pl_has_more {
+            let on_more = Rc::clone(&callbacks.on_load_more_items);
+            let label = if pl_state.pl_loading_more {
+                t(lang, "related.loading")
+            } else {
+                t(lang, "library.playlist.loadMore")
+            };
+            empty_box = empty_box.child(compact_action_chip(
+                SharedString::from("lib-pl-load-more-empty"),
+                label,
+                false,
+                false,
+                !pl_state.can_load_more(pl_id),
+                theme,
+                move |_, win, cx| on_more(win, cx),
+            ));
+        }
+        right_pane = right_pane.child(empty_box);
+    }
+
+    if stacked {
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(left_pane)
+            .child(right_pane)
+            .into_any_element()
+    } else {
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_row()
+            .gap(px(LIBRARY_PLAYLISTS_PANE_GAP_PX))
+            .child(left_pane)
+            .child(right_pane)
+            .into_any_element()
+    }
+}
+
 /// `/library` 画面全体の骨格（見出し・6 タブ切替バー・各タブ本体）を描画する。
 #[allow(clippy::too_many_arguments)]
 pub fn render_library_page(
     state: &LibraryPageState,
     list_element: Option<AnyElement>,
+    new_playlist_name_text: &str,
+    import_url_text: &str,
+    selected_playlist_queue: Option<PlaylistQueueBadge>,
+    playlists_stacked: bool,
     stats_narrow: bool,
+    tz_offset_minutes: i32,
     theme: Theme,
     lang: Language,
     callbacks: LibraryPageCallbacks,
@@ -1652,28 +2511,18 @@ pub fn render_library_page(
                     .into_any_element()
             }
         }
-        LibraryTab::Playlists => div()
-            .p_4()
-            .rounded_md()
-            .bg(theme.bg_panel)
-            .border_1()
-            .border_color(theme.border)
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(theme.fg)
-                    .child(t(lang, "library.playlists.comingSoon.title").to_string()),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.fg_muted)
-                    .child(t(lang, "library.playlists.comingSoon.body").to_string()),
-            )
-            .into_any_element(),
+        LibraryTab::Playlists => render_library_playlists_body(
+            state,
+            list_element,
+            new_playlist_name_text,
+            import_url_text,
+            selected_playlist_queue,
+            playlists_stacked,
+            tz_offset_minutes,
+            theme,
+            lang,
+            callbacks.playlist,
+        ),
         LibraryTab::WatchLater => {
             if let Some(list_el) = list_element {
                 div()
@@ -2083,5 +2932,54 @@ mod tests {
         ));
         let ids: Vec<&str> = s.history.iter().map(|h| h.video_id.as_str()).collect();
         assert_eq!(ids, vec!["vid00000001", "vid00000003"]);
+    }
+
+    /// LP-08: プレイリストタブの縦積みしきい値・キュー展開時狭幅判定・固定高仮想リスト行高さ。
+    #[test]
+    fn lp_08_playlist_breakpoints_and_row_heights() {
+        assert!(!library_playlists_is_stacked(700.0, false));
+        assert!(library_playlists_is_stacked(699.0, false));
+        assert!(library_playlists_is_stacked(1039.0, true));
+        assert!(!library_playlists_is_stacked(1040.0, true));
+
+        // 2 ペイン表示（左 260 + ギャップ 16 = 276px）＋キュー展開（340px）時は右ペイン幅 1280-340-276=664px < 760px で narrow
+        assert!(library_playlist_items_is_narrow(1280.0, true));
+        assert!(!library_playlist_items_is_narrow(1400.0, true));
+        // キュー閉じ 1036px 以上で右ペイン >= 760px
+        assert!(library_playlist_items_is_narrow(1035.0, false));
+        assert!(!library_playlist_items_is_narrow(1036.0, false));
+
+        assert!(
+            library_playlist_row_height(Density::Comfortable, true)
+                > library_playlist_row_height(Density::Comfortable, false)
+        );
+        assert!(
+            library_playlist_row_height(Density::Compact, true)
+                > library_playlist_row_height(Density::Compact, false)
+        );
+    }
+
+    /// LP-09: `playlist_virtual_row_count` が `pl_has_more` の有無と空状態で正しく算出される。
+    #[test]
+    fn lp_09_playlist_virtual_row_count() {
+        let mut s = LibrarySessionState::new();
+        assert_eq!(s.playlist_virtual_row_count(), 0);
+        s.playlist.pl_has_more = true;
+        // 空状態時は 0（空ボックス側に「さらに読み込む」を出す）
+        assert_eq!(s.playlist_virtual_row_count(), 0);
+
+        s.playlist.items.push(PlaylistEntry {
+            video_id: "vid00000001".to_string(),
+            title: "V1".to_string(),
+            channel_id: None,
+            channel_title: None,
+            thumbnail_url: None,
+            position: 0,
+            published_at: None,
+            import_epoch: Some(1),
+        });
+        assert_eq!(s.playlist_virtual_row_count(), 2);
+        s.playlist.pl_has_more = false;
+        assert_eq!(s.playlist_virtual_row_count(), 1);
     }
 }

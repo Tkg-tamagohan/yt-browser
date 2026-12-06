@@ -27,6 +27,11 @@ pub enum ToastAction {
     OpenFolder(PathBuf),
     RestoreFavorite(ytb_core::model::FavoriteEntry),
     RestoreHistory(ytb_core::model::WatchHistory),
+    RestorePlaylistItem {
+        playlist_id: i64,
+        entry: ytb_core::model::PlaylistEntry,
+        lowered_tail_on_remove: bool,
+    },
     PlayVideo(String),
 }
 

@@ -91,6 +91,18 @@ pub fn is_library_tab_input_visible(on_library_tab: bool, on_target_sub_tab: boo
     on_library_tab && on_target_sub_tab
 }
 
+/// `/library` プレイリストタブのインラインリネーム入力欄が現在画面上へマウントされているか判定する。
+///
+/// 実描画条件（`/library` タブ表示中・プレイリストサブタブ表示中・リネーム対象 ID が
+/// 現在の一覧に存在）と一致させる。
+pub fn is_playlist_rename_input_visible(
+    on_library_tab: bool,
+    on_playlists_sub_tab: bool,
+    renaming_target_exists: bool,
+) -> bool {
+    on_library_tab && on_playlists_sub_tab && renaming_target_exists
+}
+
 /// 有効化設定 `ui.shortcuts` を解釈する（既定 `off`、`"on"` / `"true"` / `"1"` / `"yes"` のみ有効）。
 /// 前後空白と大小文字を許容する。
 pub fn shortcuts_enabled(raw: Option<&str>) -> bool {
@@ -168,6 +180,7 @@ pub fn move_index(cur: isize, delta: isize, len: usize) -> isize {
 pub enum LibraryShortcutTab {
     History,
     Favorites,
+    Playlists,
     WatchLater,
     Search,
 }
@@ -182,7 +195,7 @@ pub enum ShortcutRowKey {
     Feed(String),
     /// `/search` 検索結果一覧内の動画行 `video_id`。
     Search(String),
-    /// `/library` 各一覧タブ（履歴・お気に入り・あとで見る・横断検索）内の動画行 `(tab, video_id)`。
+    /// `/library` 各一覧タブ（履歴・お気に入り・プレイリスト・あとで見る・横断検索）内の動画行 `(tab, video_id)`。
     Library(LibraryShortcutTab, String),
 }
 
@@ -692,5 +705,82 @@ mod tests {
         ];
         assert!(!has_visible_focused_text_input(&states));
         assert!(has_any_focused_text_input_handle(&states));
+    }
+
+    /// SC-15: `LibraryShortcutTab::Playlists` の選択行識別子追従・並べ替え追従・他サブタブ隔離・削除時未選択化。
+    #[test]
+    fn sc_15_library_playlist_row_key_tracking_and_isolation() {
+        let sel_pl = Some(ShortcutRowKey::Library(
+            LibraryShortcutTab::Playlists,
+            "vidB".into(),
+        ));
+        let initial = vec![
+            ShortcutRowKey::Library(LibraryShortcutTab::Playlists, "vidA".into()),
+            ShortcutRowKey::Library(LibraryShortcutTab::Playlists, "vidB".into()),
+            ShortcutRowKey::Library(LibraryShortcutTab::Playlists, "vidC".into()),
+        ];
+        assert_eq!(resolve_selected_index(sel_pl.as_ref(), &initial), 1);
+
+        // 並べ替えで `vidB` が末尾へ移っても識別子で追従する
+        let reordered = vec![
+            ShortcutRowKey::Library(LibraryShortcutTab::Playlists, "vidA".into()),
+            ShortcutRowKey::Library(LibraryShortcutTab::Playlists, "vidC".into()),
+            ShortcutRowKey::Library(LibraryShortcutTab::Playlists, "vidB".into()),
+        ];
+        assert_eq!(resolve_selected_index(sel_pl.as_ref(), &reordered), 2);
+
+        // 削除または別プレイリスト切替で消滅したら -1 へ戻る
+        let after_removed = vec![
+            ShortcutRowKey::Library(LibraryShortcutTab::Playlists, "vidA".into()),
+            ShortcutRowKey::Library(LibraryShortcutTab::Playlists, "vidC".into()),
+        ];
+        assert_eq!(resolve_selected_index(sel_pl.as_ref(), &after_removed), -1);
+
+        // 他サブタブの同一 video_id には一致しない
+        let other = vec![
+            ShortcutRowKey::Library(LibraryShortcutTab::History, "vidB".into()),
+            ShortcutRowKey::Library(LibraryShortcutTab::Favorites, "vidB".into()),
+            ShortcutRowKey::Library(LibraryShortcutTab::WatchLater, "vidB".into()),
+            ShortcutRowKey::Library(LibraryShortcutTab::Search, "vidB".into()),
+        ];
+        assert_eq!(resolve_selected_index(sel_pl.as_ref(), &other), -1);
+    }
+
+    /// SC-16: プレイリストタブ 4 入力欄（新規名・取込 URL・取込名・インラインリネーム）の可視判定と残存フォーカス分離。
+    #[test]
+    fn sc_16_playlist_tab_text_inputs_visibility_and_residual_focus() {
+        assert!(is_playlist_rename_input_visible(true, true, true));
+        assert!(!is_playlist_rename_input_visible(true, true, false));
+        assert!(!is_playlist_rename_input_visible(true, false, true));
+        assert!(!is_playlist_rename_input_visible(false, true, true));
+
+        // プレイリストタブ表示中でもリネーム対象が消滅していればリネーム入力の残存フォーカスはショートカットを抑止しない
+        let states_stale_rename = [
+            TextInputFocusState {
+                visible: is_library_tab_input_visible(true, true),
+                handle_focused: false,
+            }, // new_name
+            TextInputFocusState {
+                visible: is_library_tab_input_visible(true, true),
+                handle_focused: false,
+            }, // import_url
+            TextInputFocusState {
+                visible: is_library_tab_input_visible(true, true),
+                handle_focused: false,
+            }, // import_name
+            TextInputFocusState {
+                visible: is_playlist_rename_input_visible(true, true, false),
+                handle_focused: true,
+            }, // inline rename (対象消滅残存)
+        ];
+        assert!(!has_visible_focused_text_input(&states_stale_rename));
+        assert!(has_any_focused_text_input_handle(&states_stale_rename));
+
+        // リネーム対象が存在かつフォーカス中ならショートカットを抑止する
+        let states_active_rename = [TextInputFocusState {
+            visible: is_playlist_rename_input_visible(true, true, true),
+            handle_focused: true,
+        }];
+        assert!(has_visible_focused_text_input(&states_active_rename));
     }
 }

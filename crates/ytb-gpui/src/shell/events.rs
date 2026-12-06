@@ -115,7 +115,8 @@ impl ShellView {
                 self.refresh_live_waits(cx);
             }
             "library://playlists_changed" => {
-                self.refresh_all_open_related_video_actions(cx);
+                let changed = serde_json::from_value::<ytb_core::model::Playlist>(payload).ok();
+                self.on_library_playlists_changed_event(changed, cx);
             }
             "feed://new_items" => {
                 if self.active_tab == NavTab::Feed {
