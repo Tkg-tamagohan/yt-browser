@@ -459,6 +459,17 @@ impl FeedPageState {
         self.sub_input.read(cx).has_marked_text() || self.new_cat_input.read(cx).has_marked_text()
     }
 
+    /// `/feed` 画面内の `TextInput` に残る MS-IME 未確定範囲のみを解除する（入力文字列は保持）。
+    pub fn clear_marked_text(&self, cx: &mut App) {
+        if self.sub_input.read(cx).has_marked_text() {
+            self.sub_input.update(cx, |i, cx| i.clear_marked_text(cx));
+        }
+        if self.new_cat_input.read(cx).has_marked_text() {
+            self.new_cat_input
+                .update(cx, |i, cx| i.clear_marked_text(cx));
+        }
+    }
+
     /// テーマ・言語変更を `/feed` 内の入力欄へ反映する。
     pub fn sync_theme_and_lang(&self, theme: Theme, lang: Language, cx: &mut App) {
         let sub_ph = t(lang, "feed.subscribe.placeholder");

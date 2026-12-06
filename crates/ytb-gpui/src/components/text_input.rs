@@ -134,6 +134,17 @@ impl TextInput {
         self.marked_range.is_some()
     }
 
+    /// MS-IME 等の未確定変換範囲のみを解除する（入力済み文字列は保持）。
+    ///
+    /// `Window::blur()` は `EntityInputHandler::unmark_text` を自動発火しないため、
+    /// フォーカス解除時に孤立した `marked_range` が残って `has_marked_text()` が
+    /// `Escape` オーバーレイ閉鎖を阻害し続けるのを防ぐ。
+    pub fn clear_marked_text(&mut self, cx: &mut Context<Self>) {
+        if clear_marked_range(&mut self.marked_range) {
+            cx.notify();
+        }
+    }
+
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
         self.theme = theme;
         cx.notify();
@@ -800,6 +811,11 @@ fn compute_marked_selection_utf8(
         .unwrap_or_else(|| insert_start_utf8 + new_text.len()..insert_start_utf8 + new_text.len())
 }
 
+/// 未確定変換範囲のみを解除し、状態変化があった場合のみ `true` を返す。
+fn clear_marked_range(marked_range: &mut Option<Range<usize>>) -> bool {
+    marked_range.take().is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -838,5 +854,20 @@ mod tests {
         assert_eq!(sel_2, 4..4);
         assert!(sel_2.end <= content_2.len());
         assert!(content_2.is_char_boundary(sel_2.start));
+    }
+
+    /// TI-01: `clear_marked_range` は未確定変換範囲のみを解除し、2 回目以降は変化なしを返す。
+    #[test]
+    fn ti_01_clear_marked_range_clears_only_marked_and_is_idempotent() {
+        let content = String::from("プレイリスト候補");
+        let mut marked_range = Some(0..content.len());
+
+        assert!(clear_marked_range(&mut marked_range));
+        assert_eq!(marked_range, None);
+        assert_eq!(content, "プレイリスト候補");
+
+        // 既に None の状態では再通知不要（false）
+        assert!(!clear_marked_range(&mut marked_range));
+        assert_eq!(marked_range, None);
     }
 }

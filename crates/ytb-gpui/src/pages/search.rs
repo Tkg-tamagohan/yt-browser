@@ -236,6 +236,13 @@ impl SearchPageState {
         self.query_input.read(cx).has_marked_text()
     }
 
+    /// `/search` 画面内の検索語入力欄に残る MS-IME 未確定範囲のみを解除する（入力文字列は保持）。
+    pub fn clear_marked_text(&self, cx: &mut App) {
+        if self.query_input.read(cx).has_marked_text() {
+            self.query_input.update(cx, |i, cx| i.clear_marked_text(cx));
+        }
+    }
+
     /// テーマ・言語変更を検索語入力欄へ反映する。
     pub fn sync_theme_and_lang(&self, theme: Theme, lang: Language, cx: &mut App) {
         let ph = t(lang, "search.placeholder");
