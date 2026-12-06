@@ -286,7 +286,7 @@ mod tests {
         }
     }
 
-    // PM-01: 再起動予約後は 1 回だけ起動され、スロットが消費されて 2 回目は no-op になる
+    /// PM-01: 再起動予約後は 1 回だけ起動され、スロットが消費されて 2 回目は no-op になる。
     #[test]
     fn pending_restart_spawns_once_after_schedule_and_clears_slot() {
         let slot = Mutex::new(None);
@@ -322,7 +322,7 @@ mod tests {
         assert_eq!(spawned.len(), 1);
     }
 
-    // PM-02: 存在しない実行ファイルは予約を拒否し、起動失敗時はスロットを消費したうえで Err を返す
+    /// PM-02: 存在しない実行ファイルは予約を拒否し、起動失敗時はスロットを消費したうえで `Err` を返す。
     #[test]
     fn pending_restart_rejects_missing_exe_and_propagates_spawn_error() {
         let slot = Mutex::new(None);

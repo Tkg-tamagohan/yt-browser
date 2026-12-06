@@ -190,7 +190,7 @@ mod tests {
         popup.close_popup("abc12345678");
     }
 
-    // AD-01: 先行 subscribe() しておけば UI 起動前に発火した複数イベントを欠落なく順序保持して受信できる
+    /// AD-01: 先行 `subscribe()` しておけば UI 起動前に発火した複数イベントを欠落なく順序保持して受信できる。
     #[test]
     fn early_subscribe_buffers_multiple_startup_events_without_loss() {
         let sink = GpuiEventSink::new();

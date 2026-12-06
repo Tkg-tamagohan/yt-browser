@@ -502,7 +502,7 @@ mod tests {
         );
     }
 
-    // SI-01: TOKEN_USER バッファの整列・最小サイズ検証・切り上げ・オーバーフロー拒否を確認
+    /// SI-01: `TOKEN_USER` バッファの整列・最小サイズ検証・切り上げ・オーバーフロー拒否を確認する。
     #[cfg(windows)]
     #[test]
     fn token_user_buffer_layout_aligns_and_rejects_short_or_overflow() {
@@ -527,7 +527,7 @@ mod tests {
         assert!(token_user_buffer_layout(u32::MAX).is_err());
     }
 
-    // SI-02: 実トークンから現ユーザー SID 限定の SDDL を生成できる
+    /// SI-02: 実トークンから現ユーザー SID 限定の SDDL を生成できることを確認する。
     #[cfg(windows)]
     #[test]
     fn current_user_sddl_builds_valid_sid_acl() {

@@ -528,7 +528,7 @@ mod tests {
         }
     }
 
-    // LI-01: custom_data_dir / isolated_perf 時は単一インスタンスを含むホスト OS 統合を抑止する
+    /// LI-01: `custom_data_dir` / `isolated_perf` 時は単一インスタンスを含むホスト OS 統合を抑止する。
     #[test]
     fn host_integration_policy_suppresses_on_custom_data_dir_and_isolated_perf() {
         let normal = resolve_host_integration_policy(&sample_paths(false, false), false, false);

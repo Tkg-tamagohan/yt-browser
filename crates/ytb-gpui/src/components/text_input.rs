@@ -485,20 +485,17 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let last_layout = self.last_layout.as_ref()?;
-        if last_layout.text != self.content {
-            return None;
-        }
         let range = self.range_from_utf16(&range_utf16);
+        let last_layout = self.last_layout.as_ref();
+        let (start_x, end_x) = resolve_bounds_x_offsets(
+            self.content.as_ref(),
+            range,
+            last_layout.map(|line| line.text.as_ref()),
+            |idx| last_layout.map_or(px(0.0), |line| line.x_for_index(idx)),
+        )?;
         Some(Bounds::from_corners(
-            point(
-                bounds.left() + last_layout.x_for_index(range.start),
-                bounds.top(),
-            ),
-            point(
-                bounds.left() + last_layout.x_for_index(range.end),
-                bounds.bottom(),
-            ),
+            point(bounds.left() + start_x, bounds.top()),
+            point(bounds.left() + end_x, bounds.bottom()),
         ))
     }
 
@@ -852,6 +849,35 @@ fn resolve_mouse_offset(
     clamp_to_char_boundary(content, closest_index)
 }
 
+/// `bounds_for_range` の横方向オフセット `(start_x, end_x)` を解決する。
+///
+/// 空欄時は `TextElement::prepaint` がプレースホルダ文字列をシェイプして
+/// `last_layout` へ保存するため、`last_layout.text != content` となる。
+/// `content` が空または `0..0` 範囲のときは `last_layout` に依存せず左端
+/// `(px(0.0), px(0.0))` を返し、Windows MS-IME の `WM_IME_STARTCOMPOSITION`
+/// における候補窓位置設定と `HIMC` 解放を維持する。非ゼロ範囲のみ
+/// `layout_text == Some(content)` を要求して古いレイアウト参照を防ぐ。
+fn resolve_bounds_x_offsets<F>(
+    content: &str,
+    range: Range<usize>,
+    layout_text: Option<&str>,
+    mut x_for_index: F,
+) -> Option<(Pixels, Pixels)>
+where
+    F: FnMut(usize) -> Pixels,
+{
+    let start = clamp_to_char_boundary(content, range.start);
+    let end = clamp_to_char_boundary(content, range.end);
+    if content.is_empty() || (start == 0 && end == 0) {
+        return Some((px(0.0), px(0.0)));
+    }
+    let text = layout_text?;
+    if text != content {
+        return None;
+    }
+    Some((x_for_index(start), x_for_index(end)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -948,5 +974,61 @@ mod tests {
         assert_eq!(resolve_mouse_offset(content, content, 3, 0), 3);
         assert_eq!(resolve_mouse_offset(content, content, 4, 0), 3);
         assert_eq!(resolve_mouse_offset(content, content, 20, 0), 9);
+    }
+
+    /// TI-04: 空欄プレースホルダ描画時の `0..0` は左端 `px(0.0)` を返し、非ゼロ範囲の古いレイアウト不一致は `None` を返す。
+    #[test]
+    fn ti_04_resolve_bounds_x_offsets_handles_empty_placeholder_and_stale_layout() {
+        // 空欄かつ last_layout にプレースホルダが入っていても 0..0 は左端キャレットを返し、x_for_index を呼ばない
+        let mut called = 0usize;
+        let empty_with_placeholder =
+            resolve_bounds_x_offsets("", 0..0, Some("検索キーワード"), |_| {
+                called += 1;
+                px(99.0)
+            });
+        assert_eq!(empty_with_placeholder, Some((px(0.0), px(0.0))));
+        assert_eq!(called, 0);
+
+        // 空欄かつ last_layout 未構築 (None) でも左端キャレットを返す
+        let empty_no_layout = resolve_bounds_x_offsets("", 0..0, None, |_| {
+            called += 1;
+            px(99.0)
+        });
+        assert_eq!(empty_no_layout, Some((px(0.0), px(0.0))));
+        assert_eq!(called, 0);
+
+        // 非空本文でも先頭 0..0 は last_layout 不一致に依存せず左端を返す
+        let non_empty_zero =
+            resolve_bounds_x_offsets("あいう", 0..0, Some("古い文字列"), |_| {
+                called += 1;
+                px(99.0)
+            });
+        assert_eq!(non_empty_zero, Some((px(0.0), px(0.0))));
+        assert_eq!(called, 0);
+
+        // 非空本文で非ゼロ範囲かつ古いレイアウト不一致（または None）は None を返し、x_for_index を呼ばない
+        assert_eq!(
+            resolve_bounds_x_offsets("あいう", 3..6, Some("あいうえお"), |_| {
+                called += 1;
+                px(99.0)
+            }),
+            None
+        );
+        assert_eq!(
+            resolve_bounds_x_offsets("あいう", 3..6, None, |_| {
+                called += 1;
+                px(99.0)
+            }),
+            None
+        );
+        assert_eq!(called, 0);
+
+        // 非空本文でレイアウト一致時は x_for_index の値を返す（非境界オフセットも丸めて渡される）
+        let matched = resolve_bounds_x_offsets("あいう", 4..9, Some("あいう"), |idx| {
+            called += 1;
+            px((idx as f32) * 4.0)
+        });
+        assert_eq!(matched, Some((px(12.0), px(36.0))));
+        assert_eq!(called, 2);
     }
 }
