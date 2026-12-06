@@ -2,7 +2,7 @@
 
 use ytb_core::model::SubTrack;
 
-use crate::i18n::{t, Language};
+use crate::i18n::{t, t_fmt, Language};
 
 /// 画質プリセット 1 件。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,6 +101,60 @@ pub fn quality_label(lang: Language, format: &str) -> String {
     }
 }
 
+fn format_thousands_i64(n: i64) -> String {
+    let neg = n < 0;
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + usize::from(neg));
+    if neg {
+        out.push('-');
+    }
+    let len = digits.len();
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// 検索結果の再生数を短縮表示する（`src/lib/format.ts` の `fmtViews` 準拠）。
+/// `ja` は億（`1e8`）・万（`1e4`）、`en` は B（`1e9`）・M（`1e6`）・K（`1e3`）で縮める。
+pub fn fmt_views(lang: Language, views: Option<i64>) -> String {
+    let Some(n) = views else {
+        return String::new();
+    };
+    match lang {
+        Language::En => {
+            if n >= 1_000_000_000 {
+                let s = format!("{:.1}", (n as f64) / 1_000_000_000.0);
+                t_fmt(lang, "search.views.oku", &[("count", &s)])
+            } else if n >= 1_000_000 {
+                let s = format!("{:.1}", (n as f64) / 1_000_000.0);
+                t_fmt(lang, "search.views.man", &[("count", &s)])
+            } else if n >= 1_000 {
+                let s = format!("{:.1}K", (n as f64) / 1_000.0);
+                t_fmt(lang, "search.views.count", &[("count", &s)])
+            } else {
+                let s = format_thousands_i64(n);
+                t_fmt(lang, "search.views.count", &[("count", &s)])
+            }
+        }
+        Language::Ja => {
+            if n >= 100_000_000 {
+                let s = format!("{:.1}", (n as f64) / 100_000_000.0);
+                t_fmt(lang, "search.views.oku", &[("count", &s)])
+            } else if n >= 10_000 {
+                let s = format!("{:.1}", (n as f64) / 10_000.0);
+                t_fmt(lang, "search.views.man", &[("count", &s)])
+            } else {
+                let s = format_thousands_i64(n);
+                t_fmt(lang, "search.views.count", &[("count", &s)])
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,5 +187,27 @@ mod tests {
             lang: None,
         };
         assert_eq!(sub_track_label(&sub_id_only), "#3");
+    }
+
+    /// FM-02: `fmt_views` の日英単位切替と境界値整形（`src/lib/format.ts` 準拠）。
+    #[test]
+    fn fm_02_fmt_views_ja_and_en() {
+        assert_eq!(fmt_views(Language::Ja, None), "");
+        assert_eq!(fmt_views(Language::En, None), "");
+
+        assert_eq!(fmt_views(Language::Ja, Some(0)), "0 回視聴");
+        assert_eq!(fmt_views(Language::Ja, Some(999)), "999 回視聴");
+        assert_eq!(fmt_views(Language::Ja, Some(1_234)), "1,234 回視聴");
+        assert_eq!(fmt_views(Language::Ja, Some(9_999)), "9,999 回視聴");
+        assert_eq!(fmt_views(Language::Ja, Some(10_000)), "1.0万回");
+        assert_eq!(fmt_views(Language::Ja, Some(123_456)), "12.3万回");
+        assert_eq!(fmt_views(Language::Ja, Some(100_000_000)), "1.0億回");
+
+        assert_eq!(fmt_views(Language::En, Some(0)), "0 views");
+        assert_eq!(fmt_views(Language::En, Some(999)), "999 views");
+        assert_eq!(fmt_views(Language::En, Some(1_000)), "1.0K views");
+        assert_eq!(fmt_views(Language::En, Some(12_345)), "12.3K views");
+        assert_eq!(fmt_views(Language::En, Some(1_000_000)), "1.0M views");
+        assert_eq!(fmt_views(Language::En, Some(1_500_000_000)), "1.5B views");
     }
 }

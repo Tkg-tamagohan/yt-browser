@@ -3,7 +3,9 @@
 //! お気に入り（`★`/`☆`）・プレイリスト追加メニュー（`＋`）・あとで見る（`後`）・
 //! キュー追加（`Q＋`）・次に再生（`Q▶`）・配信を待機（`待`/待機中）を提供する。
 
-use gpui::{div, prelude::*, px, App, ClickEvent, IntoElement, MouseButton, SharedString, Window};
+use gpui::{
+    div, prelude::*, px, App, ClickEvent, ElementId, IntoElement, MouseButton, SharedString, Window,
+};
 
 use crate::i18n::{t, Language};
 use crate::theme::Theme;
@@ -35,27 +37,25 @@ pub struct VideoActionsCallbacks {
     pub on_toggle_live_wait: Option<ActionClickCallback>,
 }
 
-/// 小型行アクションボタンの共通スタイルを構築する。
-fn action_chip(
-    id: SharedString,
+/// `video_actions` と同じ高さ（22px）の小型行アクションチップを構築する。
+pub fn compact_action_chip(
+    id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     active: bool,
+    danger: bool,
+    disabled: bool,
     theme: Theme,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let fg = if active { theme.warn_soft } else { theme.fg };
-    let border = if active {
-        theme.warn_soft
+    let (bg, border, fg) = if active {
+        (theme.bg_highlight, theme.warn_soft, theme.warn_soft)
+    } else if danger {
+        (theme.bg_button, theme.danger_border, theme.danger)
     } else {
-        theme.border_row
-    };
-    let bg = if active {
-        theme.bg_highlight
-    } else {
-        theme.bg_button
+        (theme.bg_button, theme.border_row, theme.fg)
     };
 
-    div()
+    let mut chip = div()
         .id(id)
         .px_1p5()
         .py_0p5()
@@ -66,10 +66,34 @@ fn action_chip(
         .text_xs()
         .line_height(px(16.0))
         .text_color(fg)
-        .cursor_pointer()
-        .hover(move |s| s.bg(theme.bg_hover).text_color(theme.warn_soft))
-        .on_click(on_click)
-        .child(label.into())
+        .child(label.into());
+
+    if disabled {
+        chip = chip.opacity(0.45);
+    } else {
+        chip = chip
+            .cursor_pointer()
+            .hover(move |s| {
+                if danger && !active {
+                    s.bg(theme.bg_hover)
+                } else {
+                    s.bg(theme.bg_hover).text_color(theme.warn_soft)
+                }
+            })
+            .on_click(on_click);
+    }
+    chip
+}
+
+/// 小型行アクションボタンの共通スタイルを構築する。
+fn action_chip(
+    id: SharedString,
+    label: impl Into<SharedString>,
+    active: bool,
+    theme: Theme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    compact_action_chip(id, label, active, false, false, theme, on_click)
 }
 
 /// 共有行アクション群を構築する。

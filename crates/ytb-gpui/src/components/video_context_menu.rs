@@ -23,6 +23,7 @@ pub enum ContextMenuTrigger {
 pub enum ContextMenuSource {
     RelatedPanel { instance_id: u32 },
     Feed,
+    Search,
 }
 
 /// 現在開いているコンテキストメニューの対象情報。

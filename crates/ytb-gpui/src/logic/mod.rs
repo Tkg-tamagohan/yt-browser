@@ -13,6 +13,7 @@ pub mod livewait;
 pub mod pip_tile;
 pub mod playback_error;
 pub mod queue;
+pub mod search;
 pub mod seek;
 pub mod shortcuts;
 pub mod video_actions;
