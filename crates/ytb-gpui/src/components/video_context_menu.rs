@@ -197,7 +197,35 @@ pub fn should_close_context_menu_on_feed_read(
         )
 }
 
-/// `/library` でサブタブ切替または一覧置換（履歴再読込・検索条件変更・横断検索置換）が
+/// `/library` のバックグラウンド再読込（`apply_history_initial`・`apply_favorites`・`apply_watch_later`・
+/// `apply_search`）完了時にコンテキストメニューを閉じるべきかを判定する。
+///
+/// - 対象サブタブが表示中でない（`!active_sub_tab_matches`）、または他画面起点（`!= Library`）なら維持する。
+/// - 検索条件が変化した（`!same_filter`）場合は無条件に閉じる。
+/// - 同一条件の再読込（`same_filter == true`）では更新後一覧に対象 `video_id` が現存すれば維持し、
+///   消滅している場合のみ閉じる。
+pub fn should_close_context_menu_on_library_reload(
+    target: Option<&VideoContextMenuTarget>,
+    active_sub_tab_matches: bool,
+    same_filter: bool,
+    is_video_present: impl FnOnce(&str) -> bool,
+) -> bool {
+    if !active_sub_tab_matches {
+        return false;
+    }
+    let Some(target) = target else {
+        return false;
+    };
+    if target.source != ContextMenuSource::Library {
+        return false;
+    }
+    if !same_filter {
+        return true;
+    }
+    !is_video_present(&target.video.video_id)
+}
+
+/// `/library` でサブタブ切替または表示中タブの全件クリア（横断検索エラー・空クエリ化等）が
 /// 行われた際にコンテキストメニューを閉じるべきかを判定する。
 ///
 /// `ContextMenuSource::Library` 起点のメニューのみ閉じ、他画面起点メニューは維持する。
@@ -626,6 +654,38 @@ mod tests {
         assert!(!should_close_context_menu_on_library_item_removal(
             None,
             "dQw4w9WgXcQ"
+        ));
+
+        // バックグラウンド再読込: 非表示サブタブ更新時は維持、表示中サブタブは条件変化または対象消滅時のみ閉じる
+        assert!(!should_close_context_menu_on_library_reload(
+            Some(&lib_t),
+            false,
+            false,
+            |_| false
+        ));
+        assert!(should_close_context_menu_on_library_reload(
+            Some(&lib_t),
+            true,
+            false,
+            |_| true
+        ));
+        assert!(!should_close_context_menu_on_library_reload(
+            Some(&lib_t),
+            true,
+            true,
+            |vid| vid == "dQw4w9WgXcQ"
+        ));
+        assert!(should_close_context_menu_on_library_reload(
+            Some(&lib_t),
+            true,
+            true,
+            |_| false
+        ));
+        assert!(!should_close_context_menu_on_library_reload(
+            Some(&feed_t),
+            true,
+            false,
+            |_| false
         ));
     }
 }

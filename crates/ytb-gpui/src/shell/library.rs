@@ -10,8 +10,8 @@ use ytb_core::workflow;
 
 use crate::components::toast::{ToastAction, ToastKind};
 use crate::components::video_context_menu::{
-    should_close_context_menu_on_library_item_removal, should_close_context_menu_on_library_reset,
-    ContextMenuSource, ContextMenuTrigger,
+    should_close_context_menu_on_library_item_removal, should_close_context_menu_on_library_reload,
+    should_close_context_menu_on_library_reset, ContextMenuSource, ContextMenuTrigger,
 };
 use crate::components::virtual_list::virtual_list;
 use crate::i18n::{t, t_fmt};
@@ -193,7 +193,7 @@ impl ShellView {
     pub(super) fn library_load_history_initial(&mut self, cx: &mut Context<Self>) {
         let req = self.library.session.begin_history_load();
         let query = self.library.session.history_query.clone();
-        self.spawn_library_history_initial(req, query, false, cx);
+        self.spawn_library_history_initial(req, query, false, true, cx);
     }
 
     pub(super) fn library_on_history_query_change(
@@ -204,7 +204,7 @@ impl ShellView {
         let debounce = !value.trim().is_empty();
         let req = self.library.session.set_history_query(value.clone());
         cx.notify();
-        self.spawn_library_history_initial(req, value, debounce, cx);
+        self.spawn_library_history_initial(req, value, debounce, false, cx);
     }
 
     pub(super) fn library_submit_history_search(&mut self, cx: &mut Context<Self>) {
@@ -216,7 +216,7 @@ impl ShellView {
             .to_string();
         let req = self.library.session.set_history_query(value.clone());
         cx.notify();
-        self.spawn_library_history_initial(req, value, false, cx);
+        self.spawn_library_history_initial(req, value, false, false, cx);
     }
 
     fn spawn_library_history_initial(
@@ -224,6 +224,7 @@ impl ShellView {
         req: u64,
         query: String,
         debounce: bool,
+        same_filter: bool,
         cx: &mut Context<Self>,
     ) {
         let db = self.db.clone();
@@ -257,8 +258,17 @@ impl ShellView {
                 match res {
                     Ok(Ok(page)) => {
                         if view.library.apply_history_initial(req, page) {
-                            if should_close_context_menu_on_library_reset(
+                            if should_close_context_menu_on_library_reload(
                                 view.context_menu.target.as_ref(),
+                                view.library.session.active_tab == LibraryTab::History,
+                                same_filter,
+                                |vid| {
+                                    view.library
+                                        .session
+                                        .history
+                                        .iter()
+                                        .any(|h| h.video_id == vid)
+                                },
                             ) {
                                 view.close_video_context_menu(cx);
                             }
@@ -376,10 +386,12 @@ impl ShellView {
                 match res {
                     Ok(Ok(removed_snapshot)) => {
                         view.library.session.remove_history_local(&video_id);
-                        if should_close_context_menu_on_library_item_removal(
-                            view.context_menu.target.as_ref(),
-                            &video_id,
-                        ) {
+                        if view.library.session.active_tab == LibraryTab::History
+                            && should_close_context_menu_on_library_item_removal(
+                                view.context_menu.target.as_ref(),
+                                &video_id,
+                            )
+                        {
                             view.close_video_context_menu(cx);
                         }
                         view.prune_shortcut_selection();
@@ -499,6 +511,20 @@ impl ShellView {
                 match res {
                     Ok(Ok(items)) => {
                         if view.library.session.apply_favorites(req, items) {
+                            if should_close_context_menu_on_library_reload(
+                                view.context_menu.target.as_ref(),
+                                view.library.session.active_tab == LibraryTab::Favorites,
+                                true,
+                                |vid| {
+                                    view.library
+                                        .session
+                                        .favorites
+                                        .iter()
+                                        .any(|f| f.video_id == vid)
+                                },
+                            ) {
+                                view.close_video_context_menu(cx);
+                            }
                             view.prune_shortcut_selection();
                             view.ensure_library_thumbnails_around(LibraryTab::Favorites, 0, cx);
                         }
@@ -562,6 +588,20 @@ impl ShellView {
                 match res {
                     Ok(Ok(items)) => {
                         if view.library.session.apply_watch_later(req, items) {
+                            if should_close_context_menu_on_library_reload(
+                                view.context_menu.target.as_ref(),
+                                view.library.session.active_tab == LibraryTab::WatchLater,
+                                true,
+                                |vid| {
+                                    view.library
+                                        .session
+                                        .watch_later
+                                        .iter()
+                                        .any(|w| w.video_id == vid)
+                                },
+                            ) {
+                                view.close_video_context_menu(cx);
+                            }
                             view.prune_shortcut_selection();
                             view.ensure_library_thumbnails_around(LibraryTab::WatchLater, 0, cx);
                         }
@@ -617,7 +657,9 @@ impl ShellView {
         let (req, maybe_q) = self.library.session.set_search_query(value);
         match maybe_q {
             None => {
-                if should_close_context_menu_on_library_reset(self.context_menu.target.as_ref()) {
+                if self.library.session.active_tab == LibraryTab::Search
+                    && should_close_context_menu_on_library_reset(self.context_menu.target.as_ref())
+                {
                     self.close_video_context_menu(cx);
                 }
                 self.prune_shortcut_selection();
@@ -625,7 +667,7 @@ impl ShellView {
             }
             Some(q) => {
                 cx.notify();
-                self.spawn_library_search(req, q, true, cx);
+                self.spawn_library_search(req, q, true, false, cx);
             }
         }
     }
@@ -635,7 +677,9 @@ impl ShellView {
         let (req, maybe_q) = self.library.session.set_search_query(value);
         match maybe_q {
             None => {
-                if should_close_context_menu_on_library_reset(self.context_menu.target.as_ref()) {
+                if self.library.session.active_tab == LibraryTab::Search
+                    && should_close_context_menu_on_library_reset(self.context_menu.target.as_ref())
+                {
                     self.close_video_context_menu(cx);
                 }
                 self.prune_shortcut_selection();
@@ -643,7 +687,7 @@ impl ShellView {
             }
             Some(q) => {
                 cx.notify();
-                self.spawn_library_search(req, q, false, cx);
+                self.spawn_library_search(req, q, false, false, cx);
             }
         }
     }
@@ -652,7 +696,7 @@ impl ShellView {
         let Some((req, q)) = self.library.session.begin_search_refresh() else {
             return;
         };
-        self.spawn_library_search(req, q, false, cx);
+        self.spawn_library_search(req, q, false, true, cx);
     }
 
     fn spawn_library_search(
@@ -660,6 +704,7 @@ impl ShellView {
         req: u64,
         query: String,
         debounce: bool,
+        same_filter: bool,
         cx: &mut Context<Self>,
     ) {
         let db = self.db.clone();
@@ -687,8 +732,17 @@ impl ShellView {
                 match res {
                     Ok(Ok(items)) => {
                         if view.library.apply_search(req, items) {
-                            if should_close_context_menu_on_library_reset(
+                            if should_close_context_menu_on_library_reload(
                                 view.context_menu.target.as_ref(),
+                                view.library.session.active_tab == LibraryTab::Search,
+                                same_filter,
+                                |vid| {
+                                    view.library
+                                        .session
+                                        .search_items
+                                        .iter()
+                                        .any(|it| it.video_id == vid)
+                                },
                             ) {
                                 view.close_video_context_menu(cx);
                             }
@@ -698,9 +752,11 @@ impl ShellView {
                     }
                     Ok(Err(e)) => {
                         if view.library.session.finish_search_err(req) {
-                            if should_close_context_menu_on_library_reset(
-                                view.context_menu.target.as_ref(),
-                            ) {
+                            if view.library.session.active_tab == LibraryTab::Search
+                                && should_close_context_menu_on_library_reset(
+                                    view.context_menu.target.as_ref(),
+                                )
+                            {
                                 view.close_video_context_menu(cx);
                             }
                             view.prune_shortcut_selection();
@@ -714,9 +770,11 @@ impl ShellView {
                     }
                     Err(e) => {
                         if view.library.session.finish_search_err(req) {
-                            if should_close_context_menu_on_library_reset(
-                                view.context_menu.target.as_ref(),
-                            ) {
+                            if view.library.session.active_tab == LibraryTab::Search
+                                && should_close_context_menu_on_library_reset(
+                                    view.context_menu.target.as_ref(),
+                                )
+                            {
                                 view.close_video_context_menu(cx);
                             }
                             view.prune_shortcut_selection();
@@ -981,7 +1039,8 @@ impl ShellView {
                                         ));
                                     } else if this.library.session.history_has_more && idx == len {
                                         out.push(render_library_history_load_more_row(
-                                            this.library.session.history_loading_more,
+                                            this.library.session.history_loading
+                                                || this.library.session.history_loading_more,
                                             row_height,
                                             this.theme,
                                             this.lang,

@@ -204,9 +204,10 @@ impl LibrarySessionState {
         true
     }
 
-    /// 履歴「さらに読み込む」を開始する。世代は進めず、検索語変更・再読込で自動失効させる。
+    /// 履歴「さらに読み込む」を開始する。先頭再読込（`history_loading`）や追加読込中は抑止し、
+    /// 世代は進めずに検索語変更・再読込で自動失効させる。
     pub fn begin_history_load_more(&mut self) -> Option<(u64, HistoryCursor, String)> {
-        if self.history_loading_more || !self.history_has_more {
+        if self.history_loading || self.history_loading_more || !self.history_has_more {
             return None;
         }
         let cursor = self.history_cursor.clone()?;
@@ -1583,7 +1584,7 @@ pub fn render_library_page(
                 // 既表示行を全件削除して空になっても `has_more` が真なら次ページを読み込める
                 if state.session.history_has_more {
                     let on_more = Rc::clone(&callbacks.on_history_load_more);
-                    let busy = state.session.history_loading_more;
+                    let busy = state.session.history_loading || state.session.history_loading_more;
                     let label = if busy {
                         t(lang, "related.loading")
                     } else {
@@ -1849,7 +1850,8 @@ mod tests {
         assert_eq!(s.history[0].video_id, "vid00000002");
     }
 
-    /// LP-03: 進行中の「さらに読み込む」は検索語変更で世代失効し破棄される。
+    /// LP-03: 先頭再読込（`begin_history_load`）進行中は「さらに読み込む」を抑止し、
+    /// 進行中の「さらに読み込む」は検索語変更で世代失効して破棄される。
     #[test]
     fn lp_03_history_load_more_invalidated_by_new_query() {
         let mut s = LibrarySessionState::new();
@@ -1861,6 +1863,17 @@ mod tests {
                 next_cursor: Some(sample_cursor(1)),
             },
         ));
+        // 先頭再読込の進行中は同一世代＋旧カーソルでの追加読込を抑止する
+        let reload_req = s.begin_history_load();
+        assert!(s.begin_history_load_more().is_none());
+        assert!(s.apply_history_initial(
+            reload_req,
+            HistoryPage {
+                items: vec![sample_history("vid00000001")],
+                next_cursor: Some(sample_cursor(1)),
+            },
+        ));
+
         let (more_req, _, _) = s.begin_history_load_more().unwrap();
 
         // 検索語変更で世代が進む
