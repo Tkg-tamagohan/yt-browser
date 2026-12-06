@@ -68,8 +68,8 @@ use crate::logic::context_menu::finish_playlist_add_with;
 use crate::logic::deeplink::{parse_open_url, parse_time_param_from_str, OpenTarget, SeqDeduper};
 use crate::logic::desc::{parse_description, DescSegment};
 use crate::logic::feed::{
-    feed_prefetch_window, player_navigate_on_play, FeedDisplayRow, FeedKindFilter,
-    SETTING_PLAYER_NAVIGATE_ON_PLAY,
+    channel_matches_category_filter, feed_prefetch_window, player_navigate_on_play, FeedDisplayRow,
+    FeedKindFilter, SETTING_PLAYER_NAVIGATE_ON_PLAY,
 };
 use crate::logic::format::{
     fmt_duration, link_copy_text, quality_label, sanitize_media_title, sub_track_label,
@@ -234,7 +234,8 @@ fn init_m6_bench_state(isolated_perf: bool) -> Option<M6BenchState> {
     let item_count = std::env::var("YB_PERF_M6_ITEMS")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
-        .filter(|&n| n > 0)?;
+        .filter(|&n| n > 0)
+        .map(|n| n.min(ytb_core::db::FEED_LIST_LIMIT))?;
     let total_runs = std::env::var("YB_PERF_M6_RUNS")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
@@ -663,7 +664,7 @@ impl ShellView {
                             }
                         }
                         view.refresh_all_open_related_video_actions(cx);
-                        if view.feed.initialized || view.active_tab == NavTab::Feed {
+                        if view.active_tab == NavTab::Feed {
                             view.feed_refresh_all(cx);
                         }
                         cx.notify();
@@ -793,40 +794,42 @@ impl ShellView {
                 self.refresh_all_open_related_video_actions(cx);
             }
             "feed://new_items" => {
-                if let Ok(ev) = serde_json::from_value::<FeedNewItems>(payload) {
-                    let count_str = ev.count.to_string();
-                    self.push_toast(
-                        t_fmt(self.lang, "feed.newItems", &[("count", &count_str)]),
-                        ToastKind::Info,
-                        cx,
-                    );
-                    if self.feed.initialized || self.active_tab == NavTab::Feed {
+                if self.active_tab == NavTab::Feed {
+                    if let Ok(ev) = serde_json::from_value::<FeedNewItems>(payload) {
+                        let count_str = ev.count.to_string();
+                        self.push_toast(
+                            t_fmt(self.lang, "feed.newItems", &[("count", &count_str)]),
+                            ToastKind::Info,
+                            cx,
+                        );
                         self.feed_load_items(cx);
                     }
                 }
             }
             "feed://status" => {
-                if let Ok(ev) = serde_json::from_value::<FeedStatus>(payload) {
-                    let kind = match ev.level.as_str() {
-                        "error" => ToastKind::Danger,
-                        "warn" => ToastKind::Warn,
-                        _ => ToastKind::Info,
-                    };
-                    self.push_toast(
-                        t_fmt(self.lang, "feed.statusEvent", &[("message", &ev.message)]),
-                        kind,
-                        cx,
-                    );
+                if self.active_tab == NavTab::Feed {
+                    if let Ok(ev) = serde_json::from_value::<FeedStatus>(payload) {
+                        let kind = match ev.level.as_str() {
+                            "error" => ToastKind::Danger,
+                            "warn" => ToastKind::Warn,
+                            _ => ToastKind::Info,
+                        };
+                        self.push_toast(
+                            t_fmt(self.lang, "feed.statusEvent", &[("message", &ev.message)]),
+                            kind,
+                            cx,
+                        );
+                    }
                 }
             }
             "feed://kind_updated" => {
-                if self.feed.initialized || self.active_tab == NavTab::Feed {
+                if self.active_tab == NavTab::Feed {
                     self.feed_load_items(cx);
                 }
             }
             "feed://read_updated" => {
-                let _ = serde_json::from_value::<FeedReadUpdated>(payload);
-                if self.feed.initialized || self.active_tab == NavTab::Feed {
+                if self.active_tab == NavTab::Feed {
+                    let _ = serde_json::from_value::<FeedReadUpdated>(payload);
                     self.feed_load_items(cx);
                 }
             }
@@ -1758,7 +1761,6 @@ impl ShellView {
         let poller = Arc::clone(&self.feed_poller);
         let ytapi = Arc::clone(&self.ytapi);
         let resolver = self.ytdlp_resolver.clone();
-        let event_sink = Arc::clone(&self.event_sink);
         let rt = self.rt_handle.clone();
 
         cx.spawn(async move |this, cx| {
@@ -1768,13 +1770,6 @@ impl ShellView {
                         &input, None, &db, &poller, &ytapi, &resolver,
                     )
                     .await?;
-                    if sub.touched_count > 0 {
-                        if let Ok(val) = serde_json::to_value(FeedNewItems {
-                            count: sub.touched_count,
-                        }) {
-                            event_sink.emit_json("feed://new_items", val);
-                        }
-                    }
                     Ok::<_, workflow::WorkflowError>(sub.channel)
                 })
                 .await;
@@ -1805,7 +1800,7 @@ impl ShellView {
                             }
                         }
                     }
-                    if view.feed.initialized || view.active_tab == NavTab::Feed {
+                    if view.active_tab == NavTab::Feed {
                         view.feed_refresh_all(cx);
                     }
                 }
@@ -4193,13 +4188,7 @@ impl ShellView {
         cx: &mut Context<Self>,
     ) {
         self.feed.close_dropdown();
-        if self
-            .context_menu
-            .input
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window)
-        {
+        if self.is_any_text_input_focused(window, cx) {
             window.blur();
         }
         self.context_menu.open_at(
@@ -4225,13 +4214,7 @@ impl ShellView {
         cx: &mut Context<Self>,
     ) {
         self.feed.close_dropdown();
-        if self
-            .context_menu
-            .input
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window)
-        {
+        if self.is_any_text_input_focused(window, cx) {
             window.blur();
         }
         let opened =
@@ -4722,7 +4705,6 @@ impl ShellView {
         let poller = Arc::clone(&self.feed_poller);
         let ytapi = Arc::clone(&self.ytapi);
         let resolver = self.ytdlp_resolver.clone();
-        let event_sink = Arc::clone(&self.event_sink);
         let rt = self.rt_handle.clone();
         cx.notify();
 
@@ -4738,13 +4720,6 @@ impl ShellView {
                         &resolver,
                     )
                     .await?;
-                    if sub.touched_count > 0 {
-                        if let Ok(val) = serde_json::to_value(FeedNewItems {
-                            count: sub.touched_count,
-                        }) {
-                            event_sink.emit_json("feed://new_items", val);
-                        }
-                    }
                     Ok::<_, workflow::WorkflowError>(sub.channel)
                 })
                 .await;
@@ -4819,6 +4794,7 @@ impl ShellView {
                 match res {
                     Ok(Ok(())) => {
                         view.feed.remove_unsubscribed_channel(&ch_id);
+                        view.prune_shortcut_selection();
                         for card in view.cards.values_mut() {
                             if let Some(c) = card.channel.as_mut() {
                                 if c.input.as_deref() == Some(ch_id.as_str()) {
@@ -4886,6 +4862,10 @@ impl ShellView {
                     }
                     view.feed_refresh_meta(cx);
                     if view.feed.filter_cat.is_some() {
+                        if !channel_matches_category_filter(category_id, view.feed.filter_cat) {
+                            view.feed.remove_channel_items(&channel_id);
+                            view.prune_shortcut_selection();
+                        }
                         view.feed_load_items(cx);
                     }
                     cx.notify();
@@ -5314,7 +5294,7 @@ impl ShellView {
             let item_count = self.feed.display_rows.len();
             let scroll_handle = self.feed.list_scroll_handle.clone();
             let row_cbs_vlist = row_callbacks;
-            let on_more_vlist = on_load_more;
+            let on_more_vlist = Rc::clone(&on_load_more);
             let vlist = virtual_list(
                 "ytb-feed-virtual-list",
                 item_count,
@@ -5456,9 +5436,12 @@ impl ShellView {
                 on_create_category: Rc::new(move |_, cx| {
                     e_cat.update(cx, |this, cx| this.feed_create_category(cx));
                 }),
-                on_toggle_dropdown: Rc::new(move |kind: FeedDropdownKind, x, y, _, cx| {
+                on_toggle_dropdown: Rc::new(move |kind: FeedDropdownKind, x, y, win, cx| {
                     e_dd.update(cx, |this, cx| {
                         this.close_video_context_menu(cx);
+                        if this.is_any_text_input_focused(win, cx) {
+                            win.blur();
+                        }
                         this.feed.toggle_dropdown(kind, x, y);
                         cx.notify();
                     });
@@ -5496,6 +5479,7 @@ impl ShellView {
                 on_clear_channel_feed: Rc::new(move |_, cx| {
                     e_clr.update(cx, |this, cx| this.feed_clear_channel(cx));
                 }),
+                on_load_more,
             },
         )
     }

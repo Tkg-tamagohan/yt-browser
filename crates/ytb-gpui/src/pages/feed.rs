@@ -28,8 +28,8 @@ use crate::logic::context_menu::{context_menu_max_height, context_menu_pos_with_
 use crate::logic::feed::{
     broadcast_display_of, build_feed_display_rows, can_load_more_feed, feed_filter_key,
     filter_channels_by_category, mark_feed_item_read, merge_feed_load_more, merge_feed_reload,
-    BroadcastBadge, BroadcastTimeKind, FeedDisplayRow, FeedKindFilter, FeedLoadMoreParams,
-    FeedReloadParams,
+    should_show_empty_load_more, BroadcastBadge, BroadcastTimeKind, FeedDisplayRow, FeedKindFilter,
+    FeedLoadMoreParams, FeedReloadParams,
 };
 use crate::logic::video_actions::{video_ref_from_feed, VideoActionState};
 use crate::theme::{Density, DensityMetrics, Theme};
@@ -47,10 +47,12 @@ pub const FEED_PREFETCH_BUCKET_SIZE: usize = 8;
 const FEED_DROPDOWN_WIDTH: f32 = 210.0;
 
 /// 仮想リスト 1 行の固定高さ（uniform_list 用）。
+/// 2 行クランプ済みタイトル＋1 行メタ行＋最大 2 段折り返しアクションチップ群＋下罫線（1px）を
+/// クリップせず収める高さを確保する。
 pub fn feed_virtual_row_height(density: Density) -> f32 {
     match density {
-        Density::Comfortable => 98.0,
-        Density::Compact => 84.0,
+        Density::Comfortable => 136.0,
+        Density::Compact => 120.0,
     }
 }
 
@@ -331,7 +333,7 @@ impl FeedPageState {
         self.rebuild_display_rows();
     }
 
-    /// チャンネル購読解除後にチャンネル一覧と絞り込み状態を更新する。
+    /// チャンネル購読解除後にチャンネル一覧・絞り込み状態・一覧内キャッシュ項目を更新する。
     pub fn remove_unsubscribed_channel(&mut self, channel_id: &str) {
         self.channels.retain(|c| c.channel_id != channel_id);
         if self
@@ -341,6 +343,7 @@ impl FeedPageState {
         {
             self.filter_channel = None;
         }
+        self.remove_channel_items(channel_id);
     }
 
     /// チャンネル別フィードへ切り替える（カテゴリ解除＋未読のみ解除）。
@@ -492,6 +495,7 @@ pub struct FeedPageCallbacks {
     pub on_mark_all_read: FeedClickCb,
     pub on_backfill: FeedClickCb,
     pub on_clear_channel_feed: FeedClickCb,
+    pub on_load_more: FeedClickCb,
 }
 
 pub type FeedCatSelectCb = Rc<dyn Fn(Option<i64>, &mut Window, &mut App) + 'static>;
@@ -604,6 +608,49 @@ fn dropdown_trigger_button(
         .child(display)
 }
 
+/// `video_actions` と同じ高さ（22px）に揃えたフィード行専用コンパクトボタン。
+fn feed_action_chip(
+    id: impl Into<gpui::ElementId>,
+    label: &'static str,
+    danger: bool,
+    disabled: bool,
+    theme: Theme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let (bg, border, fg) = if danger {
+        (theme.bg_button, theme.danger_border, theme.danger)
+    } else {
+        (theme.bg_button, theme.border_row, theme.fg)
+    };
+    let mut chip = div()
+        .id(id)
+        .px_1p5()
+        .py_0p5()
+        .rounded_sm()
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .text_xs()
+        .line_height(px(16.0))
+        .text_color(fg)
+        .child(label);
+    if disabled {
+        chip = chip.opacity(0.45);
+    } else {
+        chip = chip
+            .cursor_pointer()
+            .hover(move |s| {
+                if danger {
+                    s.bg(theme.bg_hover)
+                } else {
+                    s.bg(theme.bg_hover).text_color(theme.warn_soft)
+                }
+            })
+            .on_click(on_click);
+    }
+    chip
+}
+
 /// フィード動画行 1 件を描画する（仮想リスト・グループモード共用）。
 pub fn render_feed_row(
     idx: usize,
@@ -619,7 +666,7 @@ pub fn render_feed_row(
     let faved = ctx.state.video_actions.is_faved(&vid);
     let watch_later = ctx.state.video_actions.is_watch_later(&vid);
     let waiting = ctx.waiting_ids.contains(&vid);
-    let trigger_key = format!("feed-{idx}-{vid}");
+    let trigger_key = format!("feed-{vid}");
     let menu_open_here = ctx.active_menu_trigger_key == Some(trigger_key.as_str());
     let selected = ctx.selected_video_id == Some(vid.as_str());
 
@@ -631,14 +678,18 @@ pub fn render_feed_row(
         _ => None,
     };
 
-    // 放送バッジ・チャンネル名・時刻表示（broadcast_display_of 準拠）
+    // 放送バッジ・チャンネル名・時刻表示（broadcast_display_of 準拠、1 行に収めて高さ超過を防ぐ）
     let disp = broadcast_display_of(item, ctx.now_ms, ctx.tz_offset_minutes);
     let mut sub_row = div()
+        .w_full()
+        .min_w_0()
         .flex()
         .items_center()
-        .flex_wrap()
+        .flex_nowrap()
+        .overflow_hidden()
         .gap_1p5()
         .text_xs()
+        .line_height(px(16.0))
         .text_color(theme.fg_muted);
 
     if let Some(badge) = disp.badge {
@@ -652,6 +703,7 @@ pub fn render_feed_row(
         };
         sub_row = sub_row.child(
             div()
+                .flex_shrink_0()
                 .px_1p5()
                 .py(px(1.0))
                 .rounded(px(4.0))
@@ -669,7 +721,7 @@ pub fn render_feed_row(
         .as_deref()
         .unwrap_or(&item.channel_id)
         .to_string();
-    sub_row = sub_row.child(div().truncate().child(ch_name));
+    sub_row = sub_row.child(div().min_w_0().truncate().child(ch_name));
 
     let time_text = match disp.time_kind {
         BroadcastTimeKind::Started => Some(t_fmt(
@@ -689,7 +741,7 @@ pub fn render_feed_row(
         BroadcastTimeKind::None => None,
     };
     if let Some(ts) = time_text {
-        sub_row = sub_row.child(div().child(format!("· {ts}")));
+        sub_row = sub_row.child(div().flex_shrink_0().child(format!("· {ts}")));
     }
 
     // アクション行: 個別既読（未読のみ）＋ブロック＋VideoActions（livewait = true）
@@ -699,10 +751,10 @@ pub fn render_feed_row(
         let read_disabled = ctx.state.mark_read_in_flight.contains(&vid);
         let on_read = Rc::clone(&callbacks.on_mark_read);
         let vid_read = vid.clone();
-        actions_row = actions_row.child(button(
+        actions_row = actions_row.child(feed_action_chip(
             SharedString::from(format!("feed-read-{idx}-{vid}")),
             t(lang, "feed.items.markRead"),
-            ButtonVariant::Ghost,
+            false,
             read_disabled,
             theme,
             move |_, win, cx| on_read(vid_read.clone(), win, cx),
@@ -715,10 +767,10 @@ pub fn render_feed_row(
         .channel_title
         .clone()
         .unwrap_or_else(|| item.channel_id.clone());
-    actions_row = actions_row.child(button(
+    actions_row = actions_row.child(feed_action_chip(
         SharedString::from(format!("feed-block-{idx}-{vid}")),
         t(lang, "search.block"),
-        ButtonVariant::Danger,
+        true,
         false,
         theme,
         move |_, win, cx| on_block(block_ch_id.clone(), block_ch_title.clone(), win, cx),
@@ -780,6 +832,8 @@ pub fn render_feed_row(
             dense: false,
             actions_placement: ActionsPlacement::Below,
             selected,
+            max_title_lines: Some(2),
+            hide_bottom_border: fixed_height.is_some(),
             metrics: ctx.metrics,
             theme,
         },
@@ -807,6 +861,8 @@ pub fn render_feed_row(
             .h(px(h))
             .w_full()
             .overflow_hidden()
+            .border_b_1()
+            .border_color(theme.border_row)
             .child(row)
             .into_any_element()
     } else {
@@ -1264,13 +1320,29 @@ pub fn render_feed_page(
 
     // フィード一覧本体（通常・グループ両モードとも仮想リスト経由で定数コスト描画）
     if state.items.is_empty() {
-        right_panel = right_panel.child(
+        let mut empty_box = div().py_4().flex().flex_col().items_start().gap_3().child(
             div()
-                .py_4()
                 .text_xs()
                 .text_color(theme.fg_muted)
                 .child(t(lang, "feed.items.empty").to_string()),
         );
+        if should_show_empty_load_more(state.items.len(), state.feed_has_more) {
+            let label = if state.loading_more {
+                t(lang, "feed.items.loadingMore")
+            } else {
+                t(lang, "feed.items.loadMore")
+            };
+            let on_more = Rc::clone(&callbacks.on_load_more);
+            empty_box = empty_box.child(button(
+                "feed-empty-load-more-btn",
+                label,
+                ButtonVariant::Ghost,
+                state.loading_more || state.reloading,
+                theme,
+                move |_, win, cx| on_more(win, cx),
+            ));
+        }
+        right_panel = right_panel.child(empty_box);
     } else if let Some(vlist) = flat_list_el {
         let list_wrap = if narrow {
             div()

@@ -155,6 +155,10 @@ pub struct VideoRowProps {
     pub dense: bool,
     pub actions_placement: ActionsPlacement,
     pub selected: bool,
+    /// 仮想リストの固定高行などでタイトルの最大行数をクランプする指定（`None` で無制限）。
+    pub max_title_lines: Option<usize>,
+    /// 外側ラッパで下罫線を描く場合に `video_row` 側の下罫線を抑止する。
+    pub hide_bottom_border: bool,
     pub metrics: DensityMetrics,
     pub theme: Theme,
 }
@@ -211,6 +215,7 @@ pub fn video_row(props: VideoRowProps, slots: VideoRowSlots) -> impl IntoElement
 
     // タイトル（on_play 指定時はクリック再生可能なボタン）
     let title_id = SharedString::from(format!("{}-title", props.id));
+    let title_line_h = if props.dense { 16.0 } else { 19.0 };
     let title_el = if let Some(on_play) = slots.on_play {
         let mut btn = div()
             .id(title_id)
@@ -221,12 +226,18 @@ pub fn video_row(props: VideoRowProps, slots: VideoRowSlots) -> impl IntoElement
             .on_click(move |ev, win, cx| on_play(ev, win, cx))
             .child(props.title);
         if props.dense {
-            btn = btn.text_xs().line_height(px(16.0));
+            btn = btn.text_xs().line_height(px(title_line_h));
         } else {
             btn = btn
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
-                .line_height(px(19.0));
+                .line_height(px(title_line_h));
+        }
+        if let Some(lines) = props.max_title_lines {
+            btn = btn
+                .line_clamp(lines)
+                .text_ellipsis()
+                .max_h(px(title_line_h * lines as f32));
         }
         if props.dimmed {
             btn = btn.opacity(0.55);
@@ -235,12 +246,18 @@ pub fn video_row(props: VideoRowProps, slots: VideoRowSlots) -> impl IntoElement
     } else {
         let mut txt = div().w_full().text_color(theme.fg).child(props.title);
         if props.dense {
-            txt = txt.text_xs().line_height(px(16.0));
+            txt = txt.text_xs().line_height(px(title_line_h));
         } else {
             txt = txt
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
-                .line_height(px(19.0));
+                .line_height(px(title_line_h));
+        }
+        if let Some(lines) = props.max_title_lines {
+            txt = txt
+                .line_clamp(lines)
+                .text_ellipsis()
+                .max_h(px(title_line_h * lines as f32));
         }
         if props.dimmed {
             txt = txt.opacity(0.55);
@@ -303,7 +320,7 @@ pub fn video_row(props: VideoRowProps, slots: VideoRowSlots) -> impl IntoElement
         row = row.items_start();
     }
 
-    if !props.dense {
+    if !props.dense && !props.hide_bottom_border {
         row = row.border_b_1().border_color(theme.border_row);
     }
 

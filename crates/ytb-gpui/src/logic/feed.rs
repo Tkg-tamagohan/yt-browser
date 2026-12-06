@@ -519,6 +519,23 @@ pub fn group_feed_items_by_channel(items: &[FeedItem]) -> Vec<ChannelGroup> {
     groups
 }
 
+/// チャンネルのカテゴリ ID が現在のカテゴリ絞込条件（`None`=すべて / `Some(0)`=未分類 / `Some(id)`）に一致するか。
+pub fn channel_matches_category_filter(
+    channel_category: Option<i64>,
+    filter_cat: Option<i64>,
+) -> bool {
+    match filter_cat {
+        None => true,
+        Some(0) => channel_category.is_none(),
+        Some(id) => channel_category == Some(id),
+    }
+}
+
+/// 表示中項目が 0 件でも `feed_has_more` が真なら空状態下に「さらに読み込む」ボタンを表示するか。
+pub fn should_show_empty_load_more(item_count: usize, feed_has_more: bool) -> bool {
+    item_count == 0 && feed_has_more
+}
+
 /// 登録チャンネル一覧の表示用カテゴリ絞込（`None`=すべて / `Some(0)`=未分類 / `Some(id)`=指定カテゴリ）。
 pub fn filter_channels_by_category(
     channels: &[Channel],
@@ -1055,5 +1072,63 @@ mod tests {
         assert!(!can_load_more_feed(true, true, false, &key_a, &key_a));
         assert!(!can_load_more_feed(true, false, true, &key_a, &key_a));
         assert!(!can_load_more_feed(true, false, false, &key_b, &key_a));
+    }
+
+    /// FD-11: カテゴリ絞込一致判定と、購読解除・カテゴリ変更に伴う対象チャンネル除外後の 500 件超再取得で旧ページ項目が残留しないこと。
+    #[test]
+    fn fd_11_category_match_and_channel_removal_prevents_tail_leak() {
+        assert!(channel_matches_category_filter(None, None));
+        assert!(channel_matches_category_filter(Some(10), None));
+        assert!(channel_matches_category_filter(None, Some(0)));
+        assert!(!channel_matches_category_filter(Some(10), Some(0)));
+        assert!(channel_matches_category_filter(Some(10), Some(10)));
+        assert!(!channel_matches_category_filter(Some(20), Some(10)));
+        assert!(!channel_matches_category_filter(None, Some(10)));
+
+        // 2 ページ目保持中に ch_removed を除外してから page_size 満杯の再取得を行っても残留しない
+        let keep1 = item_with_channel("v01", "UC_KEEP", Some("Keep"), false);
+        let keep2 = item_with_channel("v02", "UC_KEEP", Some("Keep"), false);
+        let mut keep_tail = item_with_channel("v03", "UC_KEEP", Some("Keep"), false);
+        keep_tail.published_at = Some("2026-11-01T00:00:00+00:00".to_string());
+        let mut removed_tail = item_with_channel("v04", "UC_REMOVED", Some("Removed"), false);
+        removed_tail.published_at = Some("2026-10-01T00:00:00+00:00".to_string());
+
+        let mut prev_items = vec![
+            keep1.clone(),
+            keep2.clone(),
+            keep_tail.clone(),
+            removed_tail,
+        ];
+        prev_items.retain(|x| x.channel_id != "UC_REMOVED");
+
+        let merged = merge_feed_reload(FeedReloadParams {
+            res: vec![keep1, keep2],
+            prev_items: &prev_items,
+            same_filter: true,
+            prev_feed_cursor: Some(feed_cursor_of(&keep_tail)),
+            prev_feed_has_more: true,
+            prev_gap_boundary: None,
+            prev_deep_cursor: None,
+            prev_deep_has_more: false,
+            page_size: Some(2),
+        });
+        assert!(merged.items.iter().all(|i| i.channel_id != "UC_REMOVED"));
+        assert_eq!(
+            merged
+                .items
+                .iter()
+                .map(|i| i.video_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["v01", "v02", "v03"]
+        );
+    }
+
+    /// FD-12: 表示項目 0 件かつ `feed_has_more == true` のとき空状態下での「さらに読み込む」表示が有効になる。
+    #[test]
+    fn fd_12_should_show_empty_load_more() {
+        assert!(should_show_empty_load_more(0, true));
+        assert!(!should_show_empty_load_more(0, false));
+        assert!(!should_show_empty_load_more(1, true));
+        assert!(!should_show_empty_load_more(1, false));
     }
 }
