@@ -1002,6 +1002,8 @@ impl ShellView {
         if self.bookmark_editing_id == Some(id) {
             self.bookmark_editing_id = None;
             self.bookmark_edit_gen = self.bookmark_edit_gen.wrapping_add(1);
+            self.bookmark_label_input
+                .update(cx, |i, cx| i.set_text("", cx));
         }
         let db = self.db.clone();
         let rt = self.rt_handle.clone();
