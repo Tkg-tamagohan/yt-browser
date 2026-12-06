@@ -91,8 +91,9 @@ use crate::logic::queue::{
 use crate::logic::search::{next_search_count, should_fetch_more_from_backend};
 use crate::logic::seek::SponsorSegment;
 use crate::logic::shortcuts::{
-    can_dispatch_shortcut, move_index, resolve_selected_index, resolve_shortcut, shortcuts_enabled,
-    ShortcutAction, ShortcutGuard, ShortcutRowKey, SETTING_UI_SHORTCUTS,
+    can_dispatch_shortcut, has_any_focused_text_input_handle, has_visible_focused_text_input,
+    move_index, resolve_selected_index, resolve_shortcut, shortcuts_enabled, ShortcutAction,
+    ShortcutGuard, ShortcutRowKey, TextInputFocusState, SETTING_UI_SHORTCUTS,
 };
 use crate::logic::video_actions::{
     fallback_thumbnail_url, is_allowed_thumbnail_url, video_ref_from_feed, video_ref_from_search,
@@ -3249,33 +3250,60 @@ impl ShellView {
         .detach();
     }
 
-    fn is_any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
-        (self.active_tab == NavTab::Play
-            && self.play_input.read(cx).focus_handle(cx).is_focused(window))
-            || (self.queue_store.panel_open
-                && self.save_playlist_open
-                && self
+    /// 全 7 `TextInput`（`feed` の 2 入力は 1 スロットへ集約）の可視状態と `FocusHandle` 状態を一元収集する。
+    fn text_input_focus_states(&self, window: &Window, cx: &App) -> [TextInputFocusState; 6] {
+        [
+            TextInputFocusState {
+                visible: self.active_tab == NavTab::Play,
+                handle_focused: self.play_input.read(cx).focus_handle(cx).is_focused(window),
+            },
+            TextInputFocusState {
+                visible: self.queue_store.panel_open && self.save_playlist_open,
+                handle_focused: self
                     .save_playlist_input
                     .read(cx)
                     .focus_handle(cx)
-                    .is_focused(window))
-            || (self.queue_store.panel_open
-                && self.bookmark_editing_id.is_some()
-                && self
+                    .is_focused(window),
+            },
+            TextInputFocusState {
+                visible: self.queue_store.panel_open && self.bookmark_editing_id.is_some(),
+                handle_focused: self
                     .bookmark_label_input
                     .read(cx)
                     .focus_handle(cx)
-                    .is_focused(window))
-            || (self.context_menu.is_open()
-                && self
+                    .is_focused(window),
+            },
+            TextInputFocusState {
+                visible: self.context_menu.is_open(),
+                handle_focused: self
                     .context_menu
                     .input
                     .read(cx)
                     .focus_handle(cx)
-                    .is_focused(window))
-            || (self.active_tab == NavTab::Feed && self.feed.is_any_text_input_focused(window, cx))
-            || (self.active_tab == NavTab::Search
-                && self.search.is_any_text_input_focused(window, cx))
+                    .is_focused(window),
+            },
+            TextInputFocusState {
+                visible: self.active_tab == NavTab::Feed,
+                handle_focused: self.feed.is_any_text_input_focused(window, cx),
+            },
+            TextInputFocusState {
+                visible: self.active_tab == NavTab::Search,
+                handle_focused: self.search.is_any_text_input_focused(window, cx),
+            },
+        ]
+    }
+
+    /// 現在可視状態の `TextInput` がフォーカス中か（ショートカット抑止専用）。
+    fn is_any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
+        has_visible_focused_text_input(&self.text_input_focus_states(window, cx))
+    }
+
+    /// 可視・非表示を問わずいずれかの `TextInput` の `FocusHandle` がフォーカス中なら `window.blur()` する
+    /// （共有オーバーレイ開始・トグル前の残存フォーカス掃除用。`SeekBar` 等の非入力フォーカスには触れない）。
+    fn blur_any_focused_text_input(&self, window: &mut Window, cx: &App) {
+        if has_any_focused_text_input_handle(&self.text_input_focus_states(window, cx)) {
+            window.blur();
+        }
     }
 
     fn is_activate_target_focused(&self, _window: &Window, _cx: &App) -> bool {
@@ -4315,10 +4343,8 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.blur_any_focused_text_input(window, cx);
         self.feed.close_dropdown();
-        if self.is_any_text_input_focused(window, cx) {
-            window.blur();
-        }
         self.context_menu.open_at(
             video,
             anchor_x,
@@ -4341,10 +4367,8 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.blur_any_focused_text_input(window, cx);
         self.feed.close_dropdown();
-        if self.is_any_text_input_focused(window, cx) {
-            window.blur();
-        }
         let _opened =
             self.context_menu
                 .toggle_from_button(trigger_key, video, anchor.0, anchor.1, source);
@@ -5615,9 +5639,7 @@ impl ShellView {
                 }),
                 on_toggle_dropdown: Rc::new(move |kind: FeedDropdownKind, x, y, win, cx| {
                     e_dd.update(cx, |this, cx| {
-                        if this.is_any_text_input_focused(win, cx) {
-                            win.blur();
-                        }
+                        this.blur_any_focused_text_input(win, cx);
                         this.close_video_context_menu(cx);
                         this.feed.toggle_dropdown(kind, x, y);
                         cx.notify();
@@ -8368,8 +8390,17 @@ impl Render for ShellView {
                 theme,
                 lang,
                 VideoContextMenuCallbacks {
-                    on_select_playlist: Box::new(move |pl_id, pl_name, _, cx| {
+                    on_select_playlist: Box::new(move |pl_id, pl_name, win, cx| {
                         e_select.update(cx, |this, cx| {
+                            if this
+                                .context_menu
+                                .input
+                                .read(cx)
+                                .focus_handle(cx)
+                                .is_focused(win)
+                            {
+                                win.blur();
+                            }
                             this.context_menu_select_playlist(pl_id, pl_name, cx);
                         });
                     }),
