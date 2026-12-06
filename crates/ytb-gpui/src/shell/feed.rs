@@ -1,0 +1,1162 @@
+//! 購読フィード画面 `/feed` 非同期ハンドラ・コールバック配線・描画・M6 ベンチマーク制御。
+
+use std::collections::HashSet;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Instant;
+
+use gpui::{prelude::*, Context, IntoElement, Window};
+use ytb_core::model::{Channel, FeedItem};
+use ytb_core::workflow;
+
+use crate::components::toast::ToastKind;
+use crate::components::video_context_menu::{
+    should_close_context_menu_on_feed_channel_removal, should_close_context_menu_on_feed_read,
+    should_close_context_menu_on_feed_reload, ContextMenuSource, ContextMenuTrigger,
+};
+use crate::components::virtual_list::virtual_list;
+use crate::i18n::{t, t_fmt};
+use crate::logic::feed::{channel_matches_category_filter, feed_prefetch_window, FeedDisplayRow};
+use crate::pages::feed::{
+    feed_virtual_row_height, now_epoch_ms, render_feed_channel_header_row,
+    render_feed_load_more_row, render_feed_page, render_feed_row, should_close_feed_dropdown,
+    FeedClickCb, FeedDropdownKind, FeedPageCallbacks, FeedReloadApplyResult, FeedRowCallbacks,
+    FeedRowRenderCtx, FEED_PREFETCH_BUCKET_SIZE, FEED_THUMB_PREFETCH_WINDOW,
+};
+
+use super::{fetch_video_action_snapshot, M6BenchPhase, NavTab, ShellView};
+
+impl ShellView {
+    // =========================================================================
+    // Phase 4-4 購読フィード画面 `/feed` 配線・M6 ベンチマーク
+    // =========================================================================
+
+    pub(super) fn ensure_feed_thumbnails_around(
+        &mut self,
+        display_anchor: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_tab != NavTab::Feed || self.feed.display_rows.is_empty() {
+            return;
+        }
+        if self.paths.isolated_perf && self.m6_bench.is_some() {
+            return;
+        }
+        let range = feed_prefetch_window(
+            self.feed.display_rows.len(),
+            display_anchor,
+            FEED_THUMB_PREFETCH_WINDOW,
+        );
+        let pending: Vec<(String, Option<String>)> = self.feed.display_rows[range]
+            .iter()
+            .filter_map(|row| match row {
+                FeedDisplayRow::Item { item_index } => self
+                    .feed
+                    .items
+                    .get(*item_index)
+                    .map(|it| (it.video_id.clone(), it.thumbnail_url.clone())),
+                FeedDisplayRow::ChannelHeader { .. } | FeedDisplayRow::LoadMore => None,
+            })
+            .collect();
+        self.feed.last_prefetched_bucket = Some(display_anchor / FEED_PREFETCH_BUCKET_SIZE);
+        for (video_id, thumb_url) in pending {
+            self.ensure_thumbnail_fetch(&video_id, thumb_url.as_deref(), cx);
+        }
+    }
+
+    pub(super) fn refresh_feed_video_actions(&mut self, cx: &mut Context<Self>) {
+        let seq = self.feed.video_actions.begin_load();
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt.spawn(fetch_video_action_snapshot(db)).await;
+            if let Ok(Ok((fav_ids, playlists, wl_ids))) = res {
+                let _ = this.update(cx, |view, cx| {
+                    if view
+                        .feed
+                        .video_actions
+                        .apply_load(seq, fav_ids, playlists, wl_ids)
+                    {
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn feed_load_items(&mut self, cx: &mut Context<Self>) {
+        let (seq, filter, filter_key) = self.feed.begin_reload();
+        let db = self.db.clone();
+        let ng = Arc::clone(&self.ng);
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { workflow::feed::list_feed(filter, &db, &ng).await })
+                .await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(Ok(items)) => {
+                    if let FeedReloadApplyResult::Applied { same_filter } =
+                        view.feed.apply_reload(seq, filter_key, items)
+                    {
+                        if should_close_context_menu_on_feed_reload(
+                            view.context_menu.target.as_ref(),
+                            same_filter,
+                            |vid| view.feed.items.iter().any(|it| it.video_id == vid),
+                        ) {
+                            view.close_video_context_menu(cx);
+                        }
+                        view.prune_shortcut_selection();
+                        view.ensure_feed_thumbnails_around(0, cx);
+                        cx.notify();
+                    }
+                }
+                Ok(Err(e)) => {
+                    if !view.feed.finish_reload_err(seq) {
+                        return;
+                    }
+                    let msg = e.to_string();
+                    if view.m6_bench.is_some() {
+                        view.fail_m6_benchmark(&msg);
+                    }
+                    view.push_toast(
+                        t_fmt(view.lang, "feed.failed", &[("message", &msg)]),
+                        ToastKind::Danger,
+                        cx,
+                    );
+                    cx.notify();
+                }
+                Err(e) => {
+                    if !view.feed.finish_reload_err(seq) {
+                        return;
+                    }
+                    let msg = e.to_string();
+                    if view.m6_bench.is_some() {
+                        view.fail_m6_benchmark(&msg);
+                    }
+                    view.push_toast(
+                        t_fmt(view.lang, "feed.failed", &[("message", &msg)]),
+                        ToastKind::Danger,
+                        cx,
+                    );
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn feed_load_more(&mut self, cx: &mut Context<Self>) {
+        if !self.feed.can_load_more() {
+            return;
+        }
+        let Some(cursor) = self.feed.feed_cursor.clone() else {
+            return;
+        };
+        self.feed.loading_more = true;
+        let seq = self.feed.load_seq;
+        let filter = self.feed.build_filter(Some(cursor));
+        let db = self.db.clone();
+        let ng = Arc::clone(&self.ng);
+        let rt = self.rt_handle.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { workflow::feed::list_feed(filter, &db, &ng).await })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.feed.load_seq != seq {
+                    return;
+                }
+                view.feed.loading_more = false;
+                match res {
+                    Ok(Ok(items)) => {
+                        let prev_len = view.feed.display_rows.len();
+                        if view.feed.apply_load_more(seq, items) {
+                            view.ensure_feed_thumbnails_around(prev_len, cx);
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "feed.failed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "feed.failed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn feed_refresh_meta(&mut self, cx: &mut Context<Self>) {
+        let meta_seq = self.feed.bump_meta_seq();
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    let chs = workflow::feed::list_channels(&db).await?;
+                    let cats = workflow::feed::list_categories(&db).await?;
+                    Ok::<_, workflow::WorkflowError>((chs, cats))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(Ok((chs, cats))) => {
+                    if view.feed.apply_meta(meta_seq, chs, cats) {
+                        if should_close_feed_dropdown(
+                            view.feed.dropdown.as_ref(),
+                            &view.feed.channels,
+                            view.feed.chan_cat_filter,
+                        ) {
+                            view.close_feed_dropdown(cx);
+                        }
+                        cx.notify();
+                    }
+                }
+                Ok(Err(e)) => {
+                    if view.feed.meta_seq != meta_seq {
+                        return;
+                    }
+                    let msg = e.to_string();
+                    view.push_toast(
+                        t_fmt(view.lang, "feed.failed", &[("message", &msg)]),
+                        ToastKind::Danger,
+                        cx,
+                    );
+                }
+                Err(e) => {
+                    if view.feed.meta_seq != meta_seq {
+                        return;
+                    }
+                    let msg = e.to_string();
+                    view.push_toast(
+                        t_fmt(view.lang, "feed.failed", &[("message", &msg)]),
+                        ToastKind::Danger,
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn feed_refresh_all(&mut self, cx: &mut Context<Self>) {
+        self.feed_load_items(cx);
+        self.feed_refresh_meta(cx);
+    }
+
+    pub(super) fn feed_subscribe(&mut self, cx: &mut Context<Self>) {
+        if self.feed.subscribe_busy {
+            return;
+        }
+        let input = self.feed.sub_input.read(cx).text().trim().to_string();
+        if input.is_empty() {
+            return;
+        }
+        self.feed.subscribe_busy = true;
+        self.feed.close_dropdown();
+        let category_id = self.feed.sub_category;
+        let raw_input = input.clone();
+        let db = self.db.clone();
+        let poller = Arc::clone(&self.feed_poller);
+        let ytapi = Arc::clone(&self.ytapi);
+        let resolver = self.ytdlp_resolver.clone();
+        let rt = self.rt_handle.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    let sub = workflow::channel::subscribe_channel(
+                        &input,
+                        category_id,
+                        &db,
+                        &poller,
+                        &ytapi,
+                        &resolver,
+                    )
+                    .await?;
+                    Ok::<_, workflow::WorkflowError>(sub.channel)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.feed.subscribe_busy = false;
+                match res {
+                    Ok(Ok(ch)) => {
+                        view.feed
+                            .sub_input
+                            .update(cx, |inp, cx| inp.set_text("", cx));
+                        view.sync_subscribed_channel(&ch, &raw_input, cx);
+                        view.push_toast(
+                            t_fmt(view.lang, "feed.subscribed", &[("title", &ch.title)]),
+                            ToastKind::Success,
+                            cx,
+                        );
+                    }
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "feed.subscribeFailed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "feed.subscribeFailed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn feed_unsubscribe(&mut self, ch: Channel, cx: &mut Context<Self>) {
+        let ch_id = ch.channel_id.clone();
+        if !self.feed.unsubscribe_in_flight.insert(ch_id.clone()) {
+            return;
+        }
+        self.feed.close_dropdown();
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        let ch_id_req = ch_id.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { workflow::feed::unsubscribe_channel(&ch_id_req, &db).await })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.feed.unsubscribe_in_flight.remove(&ch_id);
+                match res {
+                    Ok(Ok(())) => {
+                        view.feed.remove_unsubscribed_channel(&ch_id);
+                        if should_close_context_menu_on_feed_channel_removal(
+                            view.context_menu.target.as_ref(),
+                            &ch_id,
+                        ) {
+                            view.close_video_context_menu(cx);
+                        }
+                        if should_close_feed_dropdown(
+                            view.feed.dropdown.as_ref(),
+                            &view.feed.channels,
+                            view.feed.chan_cat_filter,
+                        ) {
+                            view.close_feed_dropdown(cx);
+                        }
+                        view.prune_shortcut_selection();
+                        for card in view.cards.values_mut() {
+                            if let Some(c) = card.channel.as_mut() {
+                                if c.input.as_deref() == Some(ch_id.as_str()) {
+                                    c.subscribed = false;
+                                }
+                            }
+                        }
+                        view.push_toast(
+                            t_fmt(view.lang, "feed.unsubscribed", &[("title", &ch.title)]),
+                            ToastKind::Info,
+                            cx,
+                        );
+                        view.feed_refresh_all(cx);
+                    }
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "feed.failed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "feed.failed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn feed_set_channel_category(
+        &mut self,
+        channel_id: String,
+        category_id: Option<i64>,
+        cx: &mut Context<Self>,
+    ) {
+        self.feed.close_dropdown();
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        let cid_req = channel_id.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    workflow::feed::set_channel_category(&cid_req, category_id, &db).await
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(Ok(())) => {
+                    if let Some(ch) = view
+                        .feed
+                        .channels
+                        .iter_mut()
+                        .find(|c| c.channel_id == channel_id)
+                    {
+                        ch.category_id = category_id;
+                    }
+                    if should_close_feed_dropdown(
+                        view.feed.dropdown.as_ref(),
+                        &view.feed.channels,
+                        view.feed.chan_cat_filter,
+                    ) {
+                        view.close_feed_dropdown(cx);
+                    }
+                    view.feed_refresh_meta(cx);
+                    if view.feed.filter_cat.is_some() {
+                        if !channel_matches_category_filter(category_id, view.feed.filter_cat) {
+                            view.feed.remove_channel_items(&channel_id);
+                            if should_close_context_menu_on_feed_channel_removal(
+                                view.context_menu.target.as_ref(),
+                                &channel_id,
+                            ) {
+                                view.close_video_context_menu(cx);
+                            }
+                            view.prune_shortcut_selection();
+                        }
+                        view.feed_load_items(cx);
+                    }
+                    cx.notify();
+                }
+                Ok(Err(e)) => {
+                    let msg = e.to_string();
+                    view.push_toast(
+                        t_fmt(view.lang, "feed.failed", &[("message", &msg)]),
+                        ToastKind::Danger,
+                        cx,
+                    );
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    view.push_toast(
+                        t_fmt(view.lang, "feed.failed", &[("message", &msg)]),
+                        ToastKind::Danger,
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn feed_create_category(&mut self, cx: &mut Context<Self>) {
+        if self.feed.create_cat_busy {
+            return;
+        }
+        let name = self.feed.new_cat_input.read(cx).text().trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        self.feed.create_cat_busy = true;
+        self.feed.close_dropdown();
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { workflow::feed::create_category(&name, &db).await })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.feed.create_cat_busy = false;
+                match res {
+                    Ok(Ok(cat)) => {
+                        let cat_name = cat.name.clone();
+                        view.feed.categories.push(cat);
+                        view.feed
+                            .new_cat_input
+                            .update(cx, |inp, cx| inp.set_text("", cx));
+                        view.feed_refresh_meta(cx);
+                        view.push_toast(
+                            t_fmt(view.lang, "feed.categoryAdded", &[("name", &cat_name)]),
+                            ToastKind::Success,
+                            cx,
+                        );
+                    }
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "feed.failed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "feed.failed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn feed_mark_read(&mut self, video_id: String, cx: &mut Context<Self>) {
+        if !self.feed.mark_read_in_flight.insert(video_id.clone()) {
+            return;
+        }
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        let vid_req = video_id.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(
+                    async move { workflow::feed::mark_read(Some(vec![vid_req]), None, &db).await },
+                )
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.feed.mark_read_in_flight.remove(&video_id);
+                match res {
+                    Ok(Ok(_)) => {
+                        view.feed.mark_item_read_local(&video_id);
+                        if should_close_context_menu_on_feed_read(
+                            view.context_menu.target.as_ref(),
+                            &video_id,
+                            view.feed.unread_only,
+                        ) {
+                            view.close_video_context_menu(cx);
+                        }
+                        view.prune_shortcut_selection();
+                    }
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "feed.failed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "feed.failed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn feed_mark_all_read(&mut self, cx: &mut Context<Self>) {
+        if self.feed.mark_all_read_busy {
+            return;
+        }
+        self.feed.mark_all_read_busy = true;
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { workflow::feed::mark_read(None, Some(true), &db).await })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.feed.mark_all_read_busy = false;
+                match res {
+                    Ok(Ok(_)) => {
+                        view.feed_load_items(cx);
+                        view.push_toast(
+                            t(view.lang, "feed.markedAllRead").to_string(),
+                            ToastKind::Info,
+                            cx,
+                        );
+                    }
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "feed.failed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "feed.failed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn feed_play_item(&mut self, item: FeedItem, cx: &mut Context<Self>) {
+        let vid = item.video_id.clone();
+        let players = Arc::clone(&self.players);
+        let db = self.db.clone();
+        let db_read = self.db.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            // 再生成功時のみ個別既読化する（失敗したら未読のまま残し遷移もしない）
+            let vid_play = vid.clone();
+            let play_res = rt
+                .spawn(async move {
+                    workflow::player::play_video(&vid_play, false, None, None, None, &players, &db)
+                        .await
+                })
+                .await;
+            match play_res {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    let msg = e.to_string();
+                    let _ = this.update(cx, |view, cx| {
+                        view.push_toast(
+                            t_fmt(view.lang, "feed.failed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    });
+                    return;
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    let _ = this.update(cx, |view, cx| {
+                        view.push_toast(
+                            t_fmt(view.lang, "feed.failed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    });
+                    return;
+                }
+            }
+
+            // 既読化の失敗は通知に留めて遷移を止めない
+            let vid_read = vid.clone();
+            let read_res = rt
+                .spawn(async move {
+                    workflow::feed::mark_read(Some(vec![vid_read]), None, &db_read).await
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match read_res {
+                    Ok(Ok(_)) => {
+                        view.feed.mark_item_read_local(&vid);
+                        if should_close_context_menu_on_feed_read(
+                            view.context_menu.target.as_ref(),
+                            &vid,
+                            view.feed.unread_only,
+                        ) {
+                            view.close_video_context_menu(cx);
+                        }
+                        view.prune_shortcut_selection();
+                    }
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "feed.readMarkFailed", &[("message", &msg)]),
+                            ToastKind::Warn,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "feed.readMarkFailed", &[("message", &msg)]),
+                            ToastKind::Warn,
+                            cx,
+                        );
+                    }
+                }
+                if view.navigate_on_play && view.active_tab != NavTab::Play {
+                    view.switch_tab(NavTab::Play, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn feed_refresh_now(&mut self, cx: &mut Context<Self>) {
+        workflow::feed::feed_refresh(None, &self.feed_poller, &self.meta_resolver);
+        self.push_toast(
+            t(self.lang, "feed.refreshQueued").to_string(),
+            ToastKind::Info,
+            cx,
+        );
+    }
+
+    fn feed_select_channel(&mut self, ch: Channel, cx: &mut Context<Self>) {
+        let ch_id = ch.channel_id.clone();
+        self.feed.select_channel_feed(ch);
+        self.feed_load_items(cx);
+        workflow::feed::feed_refresh(Some(&ch_id), &self.feed_poller, &self.meta_resolver);
+        cx.notify();
+    }
+
+    fn feed_clear_channel(&mut self, cx: &mut Context<Self>) {
+        self.feed.clear_channel_feed();
+        self.feed_load_items(cx);
+        cx.notify();
+    }
+
+    fn feed_backfill(&mut self, cx: &mut Context<Self>) {
+        let Some(ch) = self.feed.filter_channel.clone() else {
+            return;
+        };
+        if self.feed.backfilling {
+            return;
+        }
+        self.feed.backfilling = true;
+        let ch_id = ch.channel_id;
+        let db = self.db.clone();
+        let resolver = self.ytdlp_resolver.clone();
+        let poller = Arc::clone(&self.feed_poller);
+        let meta_resolver = Arc::clone(&self.meta_resolver);
+        let rt = self.rt_handle.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    workflow::feed::feed_backfill(&ch_id, &db, &resolver, &poller, &meta_resolver)
+                        .await
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.feed.backfilling = false;
+                match res {
+                    Ok(Ok(outcome)) => {
+                        if !outcome.errors.is_empty() {
+                            let joined = outcome.errors.join(" / ");
+                            view.push_toast(
+                                t_fmt(view.lang, "feed.backfillPartial", &[("message", &joined)]),
+                                ToastKind::Warn,
+                                cx,
+                            );
+                        } else {
+                            let count_str = outcome.inserted.to_string();
+                            view.push_toast(
+                                t_fmt(view.lang, "feed.backfilled", &[("count", &count_str)]),
+                                ToastKind::Success,
+                                cx,
+                            );
+                        }
+                        view.feed_load_items(cx);
+                    }
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "feed.backfillFailed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "feed.backfillFailed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn feed_row_callbacks(&self, cx: &mut Context<Self>) -> FeedRowCallbacks {
+        let e_play = cx.entity().clone();
+        let e_read = cx.entity().clone();
+        let e_block = cx.entity().clone();
+        let e_fav = cx.entity().clone();
+        let e_pl = cx.entity().clone();
+        let e_ctx = cx.entity().clone();
+        let e_wl = cx.entity().clone();
+        let e_qadd = cx.entity().clone();
+        let e_qnext = cx.entity().clone();
+        let e_lw = cx.entity().clone();
+
+        FeedRowCallbacks {
+            on_play: Rc::new(move |item, _, cx| {
+                e_play.update(cx, |this, cx| this.feed_play_item(item, cx));
+            }),
+            on_mark_read: Rc::new(move |vid, _, cx| {
+                e_read.update(cx, |this, cx| this.feed_mark_read(vid, cx));
+            }),
+            on_block: Rc::new(move |ch_id, title, _, cx| {
+                e_block.update(cx, |this, cx| {
+                    this.block_related_channel(0, ch_id, title, cx);
+                });
+            }),
+            on_toggle_fav: Rc::new(move |video, faved, _, cx| {
+                e_fav.update(cx, |this, cx| {
+                    this.toggle_favorite_for_source(ContextMenuSource::Feed, video, faved, cx);
+                });
+            }),
+            on_toggle_playlist_menu: Rc::new(move |trigger_key, video, x, y, win, cx| {
+                e_pl.update(cx, |this, cx| {
+                    this.toggle_video_context_menu_from_button(
+                        trigger_key,
+                        video,
+                        (x, y),
+                        ContextMenuSource::Feed,
+                        win,
+                        cx,
+                    );
+                });
+            }),
+            on_open_context_menu: Rc::new(move |video, x, y, win, cx| {
+                e_ctx.update(cx, |this, cx| {
+                    this.open_video_context_menu(video, x, y, ContextMenuSource::Feed, win, cx);
+                });
+            }),
+            on_toggle_watch_later: Rc::new(move |video, wl, _, cx| {
+                e_wl.update(cx, |this, cx| {
+                    this.toggle_watch_later_for_source(ContextMenuSource::Feed, video, wl, cx);
+                });
+            }),
+            on_queue_add: Rc::new(move |video, _, cx| {
+                e_qadd.update(cx, |this, cx| this.queue_add_video_ref(video, cx));
+            }),
+            on_queue_play_next: Rc::new(move |video, _, cx| {
+                e_qnext.update(cx, |this, cx| this.queue_play_next_video_ref(video, cx));
+            }),
+            on_toggle_live_wait: Rc::new(move |video, waiting, _, cx| {
+                e_lw.update(cx, |this, cx| this.toggle_live_wait(video, waiting, cx));
+            }),
+        }
+    }
+
+    pub(super) fn render_feed_tab(
+        &mut self,
+        viewport_width: f32,
+        viewport_height: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let sub_non_empty = !self.feed.sub_input.read(cx).text().trim().is_empty();
+        let cat_non_empty = !self.feed.new_cat_input.read(cx).text().trim().is_empty();
+        let now_ms = now_epoch_ms();
+        let row_callbacks = self.feed_row_callbacks(cx);
+        let row_height = feed_virtual_row_height(self.density);
+
+        let e_load_more = cx.entity().clone();
+        let on_load_more: FeedClickCb = Rc::new(move |_, cx| {
+            e_load_more.update(cx, |this, cx| this.feed_load_more(cx));
+        });
+
+        let flat_list_el = if !self.feed.display_rows.is_empty() {
+            let item_count = self.feed.display_rows.len();
+            let scroll_handle = self.feed.list_scroll_handle.clone();
+            let row_cbs_vlist = row_callbacks;
+            let on_more_vlist = Rc::clone(&on_load_more);
+            let vlist = virtual_list(
+                "ytb-feed-virtual-list",
+                item_count,
+                &scroll_handle,
+                cx,
+                move |this, range, window, cx| {
+                    // 可視範囲バケットが変化したときのみイベント駆動で表示順サムネイル先読みを予約する
+                    // （通常・グループ両モード共通、毎フレーム自動再取得は行わない）
+                    if !this.feed.display_rows.is_empty()
+                        && range.start < this.feed.display_rows.len()
+                    {
+                        let bucket = range.start / FEED_PREFETCH_BUCKET_SIZE;
+                        if this.feed.last_prefetched_bucket != Some(bucket) {
+                            this.feed.last_prefetched_bucket = Some(bucket);
+                            let anchor = range.start;
+                            let entity = cx.entity().clone();
+                            window.defer(cx, move |_, cx| {
+                                entity.update(cx, |view, cx| {
+                                    view.ensure_feed_thumbnails_around(anchor, cx);
+                                });
+                            });
+                        }
+                    }
+
+                    let waiting_ids: HashSet<String> =
+                        this.live_waits.iter().map(|w| w.video_id.clone()).collect();
+                    let active_trigger =
+                        this.context_menu
+                            .target
+                            .as_ref()
+                            .and_then(|t| match &t.trigger {
+                                ContextMenuTrigger::ActionButton(k) => Some(k.as_str()),
+                                ContextMenuTrigger::RowRightClick => None,
+                            });
+                    let selected_vid = this.selected_feed_video_id().map(str::to_string);
+                    let render_ctx = FeedRowRenderCtx {
+                        state: &this.feed,
+                        image_cache: &this.image_cache,
+                        thumbs: &this.thumbs,
+                        waiting_ids: &waiting_ids,
+                        active_menu_trigger_key: active_trigger,
+                        selected_video_id: selected_vid.as_deref(),
+                        tz_offset_minutes: this.tz_offset_minutes,
+                        now_ms,
+                        metrics: this.density.metrics(),
+                        theme: this.theme,
+                        lang: this.lang,
+                    };
+
+                    let mut out = Vec::with_capacity(range.len());
+                    for idx in range {
+                        match this.feed.display_rows.get(idx) {
+                            Some(FeedDisplayRow::ChannelHeader { title, count, .. }) => {
+                                out.push(render_feed_channel_header_row(
+                                    idx, title, *count, row_height, this.theme,
+                                ));
+                            }
+                            Some(FeedDisplayRow::Item { item_index }) => {
+                                if let Some(item) = this.feed.items.get(*item_index) {
+                                    out.push(render_feed_row(
+                                        idx,
+                                        item,
+                                        &render_ctx,
+                                        &row_cbs_vlist,
+                                        Some(row_height),
+                                    ));
+                                }
+                            }
+                            Some(FeedDisplayRow::LoadMore) => {
+                                out.push(render_feed_load_more_row(
+                                    this.feed.loading_more,
+                                    this.feed.reloading,
+                                    row_height,
+                                    this.theme,
+                                    this.lang,
+                                    Rc::clone(&on_more_vlist),
+                                ));
+                            }
+                            None => {}
+                        }
+                    }
+                    out
+                },
+            )
+            .size_full();
+            Some(vlist.into_any_element())
+        } else {
+            None
+        };
+
+        let waiting_ids: HashSet<String> =
+            self.live_waits.iter().map(|w| w.video_id.clone()).collect();
+        let active_trigger = self
+            .context_menu
+            .target
+            .as_ref()
+            .and_then(|t| match &t.trigger {
+                ContextMenuTrigger::ActionButton(k) => Some(k.as_str()),
+                ContextMenuTrigger::RowRightClick => None,
+            });
+        let selected_vid = self.selected_feed_video_id().map(str::to_string);
+        let render_ctx = FeedRowRenderCtx {
+            state: &self.feed,
+            image_cache: &self.image_cache,
+            thumbs: &self.thumbs,
+            waiting_ids: &waiting_ids,
+            active_menu_trigger_key: active_trigger,
+            selected_video_id: selected_vid.as_deref(),
+            tz_offset_minutes: self.tz_offset_minutes,
+            now_ms,
+            metrics: self.density.metrics(),
+            theme: self.theme,
+            lang: self.lang,
+        };
+
+        let e_sub = cx.entity().clone();
+        let e_cat = cx.entity().clone();
+        let e_dd = cx.entity().clone();
+        let e_sel_ch = cx.entity().clone();
+        let e_unsub = cx.entity().clone();
+        let e_unread = cx.entity().clone();
+        let e_group = cx.entity().clone();
+        let e_refresh = cx.entity().clone();
+        let e_mark_all = cx.entity().clone();
+        let e_bf = cx.entity().clone();
+        let e_clr = cx.entity().clone();
+
+        render_feed_page(
+            &render_ctx,
+            sub_non_empty,
+            cat_non_empty,
+            viewport_width,
+            viewport_height,
+            flat_list_el,
+            FeedPageCallbacks {
+                on_subscribe: Rc::new(move |_, cx| {
+                    e_sub.update(cx, |this, cx| this.feed_subscribe(cx));
+                }),
+                on_create_category: Rc::new(move |_, cx| {
+                    e_cat.update(cx, |this, cx| this.feed_create_category(cx));
+                }),
+                on_toggle_dropdown: Rc::new(move |kind: FeedDropdownKind, x, y, win, cx| {
+                    e_dd.update(cx, |this, cx| {
+                        this.blur_any_focused_text_input(win, cx);
+                        this.close_video_context_menu(cx);
+                        this.feed.toggle_dropdown(kind, x, y);
+                        cx.notify();
+                    });
+                }),
+                on_select_channel_feed: Rc::new(move |ch, _, cx| {
+                    e_sel_ch.update(cx, |this, cx| this.feed_select_channel(ch, cx));
+                }),
+                on_unsubscribe: Rc::new(move |ch, _, cx| {
+                    e_unsub.update(cx, |this, cx| this.feed_unsubscribe(ch, cx));
+                }),
+                on_toggle_unread_only: Rc::new(move |_, cx| {
+                    e_unread.update(cx, |this, cx| {
+                        this.feed.unread_only = !this.feed.unread_only;
+                        this.feed.close_dropdown();
+                        this.feed_load_items(cx);
+                        cx.notify();
+                    });
+                }),
+                on_toggle_group_by_channel: Rc::new(move |_, cx| {
+                    e_group.update(cx, |this, cx| {
+                        this.feed.toggle_group_by_channel();
+                        this.ensure_feed_thumbnails_around(0, cx);
+                        cx.notify();
+                    });
+                }),
+                on_refresh_now: Rc::new(move |_, cx| {
+                    e_refresh.update(cx, |this, cx| this.feed_refresh_now(cx));
+                }),
+                on_mark_all_read: Rc::new(move |_, cx| {
+                    e_mark_all.update(cx, |this, cx| this.feed_mark_all_read(cx));
+                }),
+                on_backfill: Rc::new(move |_, cx| {
+                    e_bf.update(cx, |this, cx| this.feed_backfill(cx));
+                }),
+                on_clear_channel_feed: Rc::new(move |_, cx| {
+                    e_clr.update(cx, |this, cx| this.feed_clear_channel(cx));
+                }),
+                on_load_more,
+            },
+        )
+    }
+
+    // ---- M6（500 件フィード初回描画）ベンチマーク状態機械 ----
+
+    pub(super) fn fail_m6_benchmark(&mut self, reason: &str) {
+        if self.m6_bench.take().is_some() {
+            tracing::warn!(reason, "M6 フィード描画計測に失敗");
+            ytb_core::util::perf::log_startup_phase(
+                "m6_error",
+                ytb_core::util::perf::elapsed_ms(),
+                None,
+            );
+        }
+    }
+
+    pub(super) fn advance_m6_benchmark(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(m6) = self.m6_bench.as_mut() else {
+            return;
+        };
+        if m6.pending_next_frame {
+            return;
+        }
+        match m6.phase {
+            M6BenchPhase::HomeFrame => {
+                if self.active_tab != NavTab::Play {
+                    self.active_tab = NavTab::Play;
+                    self.feed.reset_for_m6_run();
+                }
+                m6.pending_next_frame = true;
+                let entity = cx.entity().clone();
+                window.refresh();
+                window.on_next_frame(move |_, cx| {
+                    entity.update(cx, |view, cx| {
+                        let Some(m6) = view.m6_bench.as_mut() else {
+                            return;
+                        };
+                        m6.pending_next_frame = false;
+                        m6.phase = M6BenchPhase::FeedData {
+                            started_at: Instant::now(),
+                        };
+                        view.switch_tab(NavTab::Feed, cx);
+                        cx.notify();
+                    });
+                });
+            }
+            M6BenchPhase::FeedData { started_at } => {
+                if self.active_tab == NavTab::Feed && self.feed.items.len() >= m6.item_count {
+                    m6.phase = M6BenchPhase::FeedPainted;
+                    m6.pending_next_frame = true;
+                    let entity = cx.entity().clone();
+                    // 現在の 500 件描画フレーム（レイアウト・ペイント・GPU 提出）完了後の次フレーム先頭で計測終了
+                    window.refresh();
+                    window.on_next_frame(move |_, cx| {
+                        entity.update(cx, |view, cx| {
+                            let Some(m6) = view.m6_bench.as_mut() else {
+                                return;
+                            };
+                            let duration_ms = started_at.elapsed().as_secs_f64() * 1000.0;
+                            ytb_core::util::perf::log_startup_phase(
+                                "m6_feed_render",
+                                ytb_core::util::perf::elapsed_ms(),
+                                Some(duration_ms),
+                            );
+                            m6.completed_runs += 1;
+                            m6.pending_next_frame = false;
+                            if m6.completed_runs >= m6.total_runs {
+                                ytb_core::util::perf::log_startup_phase(
+                                    "m6_done",
+                                    ytb_core::util::perf::elapsed_ms(),
+                                    None,
+                                );
+                                view.m6_bench = None;
+                            } else {
+                                m6.phase = M6BenchPhase::HomeFrame;
+                                view.switch_tab(NavTab::Play, cx);
+                                view.feed.reset_for_m6_run();
+                                cx.notify();
+                            }
+                        });
+                    });
+                }
+            }
+            M6BenchPhase::FeedPainted => {}
+        }
+    }
+}

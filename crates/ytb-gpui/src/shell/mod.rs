@@ -1,0 +1,1521 @@
+//! Phase 4-3a/4-3b 共通シェル・`SetupWizard`・再生画面 `/`・プレイヤーカード・統合 `QueuePanel`。
+//!
+//! - 最小幅 600px で 1 行に収まるナビ 6 項目（再生・フィード・検索・ライブラリ・設定・キュー開閉）
+//! - 初回セットアップ `SetupWizard`（`setup.deps_shown` + `deps_status` + 「はじめる」保存）
+//! - 通知トースト（自動消去・手動 `×`・アクションボタン）＋原因別 7 カテゴリ再生エラー通知（12 秒）
+//! - deep link（`PendingOpenUrls::drain()` + `app://open_url`、`seq` 重複排除、動画再生・プレイリスト取込・キュー追加・プレイリスト追加）
+//! - 再生画面 `/`（URL/ID 入力、150ms デバウンス＋世代管理レジュームヒント、`pip.default` 追従、`db_status`、`ytdlp_status`/`ytdlp_update`）
+//! - プレイヤーカード本体（`player_list` 同期、再生/停止/終了、音量/速度、1 コマ進み/戻り、自前 `SeekBar`＋SponsorBlock、画質/字幕、ループ 3 状態、A-B リピート、ブックマーク、キュー開閉、PiP 切替＋`PiP を整列`＋前面化、スクショ、リンクコピー、チャンネル購読、`DescPanel`）
+//! - 統合 `QueuePanel`（一時キュー・プレイリストキュー群・待機タブ・ブックマークタブ）
+
+mod events;
+mod feed;
+mod overlays;
+mod player;
+mod queue;
+mod search;
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::{
+    div, prelude::*, px, Context, Entity, FocusHandle, Focusable, IntoElement, MouseButton, Render,
+    SharedString, Subscription, Window,
+};
+use serde::Deserialize;
+use tokio::runtime::Handle as TokioHandle;
+use tokio::sync::{broadcast, oneshot};
+use ytb_core::db::Db;
+use ytb_core::deep_link::PendingOpenUrls;
+use ytb_core::deps::{collect_deps_status, setup_deps_shown_enabled, SETTING_SETUP_DEPS_SHOWN};
+use ytb_core::feed::FeedPoller;
+use ytb_core::filter::NgMatcher;
+use ytb_core::innertube::InnerTube;
+use ytb_core::livewait::LiveWaitPoller;
+use ytb_core::metaresolve::MetaResolver;
+use ytb_core::model::{
+    DepStatus, FeedItem, LiveWait, PlayerState, PlayingChannel, Playlist, VideoBookmark, VideoRef,
+    WatchHistory, YtDlpStatus,
+};
+use ytb_core::mpv::{pip_default_enabled, PlayerManager, SETTING_PIP_DEFAULT};
+use ytb_core::ports::{EventSink, MonitorProvider, NotifierPort};
+use ytb_core::sponsor::SETTING_SHOW_SEGMENTS;
+use ytb_core::util::setting_off_disabled;
+use ytb_core::workflow;
+use ytb_core::yt::{self, YtDlpResolver};
+use ytb_core::ytapi::YtApi;
+
+use crate::components::button::{button, ButtonVariant};
+use crate::components::modal::{modal_overlay, DismissModal};
+use crate::components::related_panel::RelatedPanelState;
+use crate::components::seek_bar::SeekBar;
+use crate::components::select::{select_group, SelectOption};
+use crate::components::text_input::{TextInput, TextInputEvent};
+use crate::components::toast::{toast_stack, ToastAction, ToastKind, ToastQueue};
+use crate::components::video_context_menu::{
+    render_video_context_menu, ContextMenuSource, VideoContextMenuCallbacks, VideoContextMenuState,
+};
+use crate::components::video_row::ThumbnailTracker;
+use crate::i18n::{t, t_fmt, Language, SETTING_UI_LANGUAGE};
+use crate::image_cache::ImageCache;
+use crate::logic::ab::AbStore;
+use crate::logic::deeplink::{OpenTarget, SeqDeduper};
+use crate::logic::feed::FeedKindFilter;
+use crate::logic::queue::{ArmTarget, PersistJob, QueueKey, QueueStore};
+use crate::logic::seek::SponsorSegment;
+use crate::logic::shortcuts::ShortcutRowKey;
+use crate::pages::feed::{
+    render_feed_dropdown_overlay, FeedDropdownCallbacks, FeedPageState, FEED_NARROW_BREAKPOINT_PX,
+};
+use crate::pages::search::SearchPageState;
+use crate::platform;
+use crate::platform::paths::AppPaths;
+use crate::theme::{Density, Theme, ThemeMode, SETTING_UI_DENSITY, SETTING_UI_THEME};
+
+const NORMAL_TOAST_DURATION: Duration = Duration::from_secs(6);
+const SETTING_WINDOW_SCREEN: &str = "window.screen";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NavTab {
+    Play,
+    Feed,
+    Search,
+    Library,
+    Settings,
+}
+
+impl NavTab {
+    const ALL: [NavTab; 5] = [
+        NavTab::Play,
+        NavTab::Feed,
+        NavTab::Search,
+        NavTab::Library,
+        NavTab::Settings,
+    ];
+
+    fn label_key(self) -> &'static str {
+        match self {
+            NavTab::Play => "nav.play",
+            NavTab::Feed => "nav.feed",
+            NavTab::Search => "nav.search",
+            NavTab::Library => "nav.library",
+            NavTab::Settings => "nav.settings",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SponsorSegmentsEvent {
+    instance_id: u32,
+    video_id: String,
+    segments: Vec<SponsorSegment>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SponsorSkippedEvent {
+    category: String,
+    action: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlayerIdEvent {
+    instance_id: u32,
+}
+
+/// シェル構築時に渡す依存一式。
+pub struct ShellInit {
+    pub db: Db,
+    pub paths: AppPaths,
+    pub rt_handle: TokioHandle,
+    pub players: Arc<PlayerManager>,
+    pub ytdlp_resolver: YtDlpResolver,
+    pub ytapi: Arc<YtApi>,
+    pub innertube: Arc<InnerTube>,
+    pub ng: Arc<NgMatcher>,
+    pub feed_poller: Arc<FeedPoller>,
+    pub meta_resolver: Arc<MetaResolver>,
+    pub live_wait: Arc<LiveWaitPoller>,
+    pub event_sink: Arc<dyn EventSink>,
+    pub event_rx: broadcast::Receiver<(String, serde_json::Value)>,
+    pub pending_urls: Arc<PendingOpenUrls>,
+    pub notifier: Arc<dyn NotifierPort>,
+    pub monitor_provider: Arc<dyn MonitorProvider>,
+    pub image_cache: ImageCache,
+    pub initial_theme: ThemeMode,
+    pub initial_density: Density,
+    pub initial_lang: Language,
+}
+
+struct PlayerCardEntry {
+    state: PlayerState,
+    seek_bar: Entity<SeekBar>,
+    channel: Option<PlayingChannel>,
+    channel_video_id: String,
+    channel_req: u64,
+    subscribing: bool,
+    desc_open: bool,
+    desc_loading: bool,
+    desc_text: Option<String>,
+    desc_error: Option<String>,
+    desc_req: u64,
+    desc_video_id: String,
+    related: RelatedPanelState,
+}
+
+/// ショートカット移動時のスクロール先。
+enum ShortcutScrollTarget {
+    Related { instance_id: u32, row_idx: usize },
+    Feed { display_idx: usize },
+    Search { row_idx: usize },
+}
+
+/// ショートカット `Enter` 時の再生ターゲット。
+#[derive(Clone)]
+enum ShortcutPlayTarget {
+    Related(String),
+    Feed(Box<FeedItem>),
+    Search(String),
+}
+
+/// ショートカットで走査可能な可視動画行の参照。
+struct VisibleVideoRow {
+    key: ShortcutRowKey,
+    scroll_target: ShortcutScrollTarget,
+    video: VideoRef,
+    play_target: ShortcutPlayTarget,
+}
+
+/// M6（500 件フィード初回描画）ベンチマークの状態機械（`isolated_perf` 専用）。
+struct M6BenchState {
+    item_count: usize,
+    total_runs: usize,
+    completed_runs: usize,
+    pending_next_frame: bool,
+    phase: M6BenchPhase,
+}
+
+enum M6BenchPhase {
+    HomeFrame,
+    FeedData { started_at: Instant },
+    FeedPainted,
+}
+
+fn init_m6_bench_state(isolated_perf: bool) -> Option<M6BenchState> {
+    if !isolated_perf {
+        return None;
+    }
+    let item_count = std::env::var("YB_PERF_M6_ITEMS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .map(|n| n.min(ytb_core::db::FEED_LIST_LIMIT))?;
+    let total_runs = std::env::var("YB_PERF_M6_RUNS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(5);
+    Some(M6BenchState {
+        item_count,
+        total_runs,
+        completed_runs: 0,
+        pending_next_frame: false,
+        phase: M6BenchPhase::HomeFrame,
+    })
+}
+
+pub struct ShellView {
+    db: Db,
+    paths: AppPaths,
+    rt_handle: TokioHandle,
+    players: Arc<PlayerManager>,
+    ytdlp_resolver: YtDlpResolver,
+    ytapi: Arc<YtApi>,
+    innertube: Arc<InnerTube>,
+    ng: Arc<NgMatcher>,
+    feed_poller: Arc<FeedPoller>,
+    meta_resolver: Arc<MetaResolver>,
+    live_wait: Arc<LiveWaitPoller>,
+    event_sink: Arc<dyn EventSink>,
+    _notifier: Arc<dyn NotifierPort>,
+    monitor_provider: Arc<dyn MonitorProvider>,
+    image_cache: ImageCache,
+    thumbs: ThumbnailTracker,
+
+    active_tab: NavTab,
+    theme_mode: ThemeMode,
+    theme: Theme,
+    density: Density,
+    lang: Language,
+    first_frame_logged: bool,
+
+    // SetupWizard & 依存検出
+    setup_open: bool,
+    setup_focus: FocusHandle,
+    deps_list: Vec<DepStatus>,
+    deps_loading: bool,
+
+    // 再生画面 `/`
+    play_input: Entity<TextInput>,
+    resume_hint: Option<WatchHistory>,
+    resume_req: u64,
+    pip_default: bool,
+    sponsor_show_segments: bool,
+    db_schema_version: Option<u32>,
+    db_error: Option<String>,
+    ytdlp_status: Option<YtDlpStatus>,
+    ytdlp_checking: bool,
+    ytdlp_updating: bool,
+
+    // プレイヤーカード群・先着 SponsorBlock 区間キャッシュ
+    cards: BTreeMap<u32, PlayerCardEntry>,
+    sponsor_segments: BTreeMap<u32, (String, Vec<SponsorSegment>)>,
+    pip_tile_busy: bool,
+
+    // deep link 重複排除・初期化待機キュー
+    deeplink_dedup: SeqDeduper,
+    queue_init_done: bool,
+    pending_queue_deeplinks: Vec<OpenTarget>,
+
+    // Phase 4-3b キュー・ループ・A-B・ブックマーク・ライブ待機
+    queue_store: QueueStore,
+    queue_add_pending: VecDeque<(String, u64)>,
+    queue_add_in_flight: bool,
+    queue_clear_gen: u64,
+    arm_in_flight: HashSet<u32>,
+    arm_pending: HashMap<u32, VecDeque<ArmTarget>>,
+    persist_queue: VecDeque<PersistJob>,
+    persist_in_flight: bool,
+    persist_drain_waiters: Vec<oneshot::Sender<()>>,
+    queue_starting: HashSet<QueueKey>,
+    save_playlist_open: bool,
+    save_playlist_busy: bool,
+    save_playlist_input: Entity<TextInput>,
+
+    ab_store: AbStore,
+    ab_in_flight: HashSet<u32>,
+
+    bookmarks: Vec<VideoBookmark>,
+    bookmarks_req: u64,
+    bookmark_editing_id: Option<i64>,
+    bookmark_edit_gen: u64,
+    bookmark_label_saving: bool,
+    bookmark_label_input: Entity<TextInput>,
+
+    live_waits: Vec<LiveWait>,
+    live_waits_req: u64,
+    tz_offset_minutes: i32,
+
+    // Phase 4-3c 共有コンテキストメニュー・行アクション多重送信ガード・一覧ショートカット
+    context_menu: VideoContextMenuState,
+    fav_in_flight: HashSet<String>,
+    watch_later_in_flight: HashSet<String>,
+    live_wait_in_flight: HashSet<String>,
+    shortcuts_enabled: bool,
+    shortcuts_event_seen: bool,
+    shortcuts_req: u64,
+    shortcut_selected: Option<ShortcutRowKey>,
+    _keystroke_sub: Subscription,
+
+    // Phase 4-4 購読フィード画面 `/feed`・Phase 4-5 検索画面 `/search`・再生時自動遷移・M6 ベンチマーク
+    feed: FeedPageState,
+    search: SearchPageState,
+    navigate_on_play: bool,
+    navigate_on_play_event_seen: bool,
+    navigate_on_play_req: u64,
+    m6_bench: Option<M6BenchState>,
+
+    // 通知トースト
+    toasts: ToastQueue,
+}
+
+async fn fetch_video_action_snapshot(
+    db: Db,
+) -> Result<(HashSet<String>, Vec<Playlist>, HashSet<String>), workflow::WorkflowError> {
+    let favs = workflow::library::favorite_list(&db).await?;
+    let playlists = workflow::playlist::playlist_list(&db).await?;
+    let watch_later = workflow::library::watch_later_list(&db).await?;
+    let fav_ids: HashSet<String> = favs.into_iter().map(|f| f.video_id).collect();
+    let wl_ids: HashSet<String> = watch_later.into_iter().map(|w| w.video_id).collect();
+    Ok((fav_ids, playlists, wl_ids))
+}
+
+impl ShellView {
+    pub fn new(init: ShellInit, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let theme = Theme::from_mode(init.initial_theme);
+        let placeholder = t(init.initial_lang, "play.input.placeholder");
+        let play_input = cx.new(|cx| TextInput::new(cx, placeholder, theme));
+        let save_pl_placeholder = t(init.initial_lang, "library.playlist.newPlaceholder");
+        let save_playlist_input = cx.new(|cx| TextInput::new(cx, save_pl_placeholder, theme));
+        let context_menu_input = cx.new(|cx| TextInput::new(cx, save_pl_placeholder, theme));
+        let bm_placeholder = t(init.initial_lang, "bookmark.labelPlaceholder");
+        let bookmark_label_input = cx.new(|cx| TextInput::new(cx, bm_placeholder, theme));
+        let feed_sub_placeholder = t(init.initial_lang, "feed.subscribe.placeholder");
+        let feed_sub_input = cx.new(|cx| TextInput::new(cx, feed_sub_placeholder, theme));
+        let feed_cat_placeholder = t(init.initial_lang, "feed.category.placeholder");
+        let feed_new_cat_input = cx.new(|cx| TextInput::new(cx, feed_cat_placeholder, theme));
+        let search_placeholder = t(init.initial_lang, "search.placeholder");
+        let search_query_input = cx.new(|cx| TextInput::new(cx, search_placeholder, theme));
+
+        cx.subscribe(
+            &play_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Change(_) => {
+                    this.schedule_resume_hint(cx);
+                }
+                TextInputEvent::Submit(_) => {
+                    this.trigger_play_from_input(false, None, cx);
+                }
+                TextInputEvent::Cancel => {}
+                TextInputEvent::Focus => {
+                    this.close_video_context_menu(cx);
+                    this.close_feed_dropdown(cx);
+                }
+            },
+        )
+        .detach();
+
+        cx.subscribe(
+            &save_playlist_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Change(_) => {
+                    cx.notify();
+                }
+                TextInputEvent::Submit(_) => {
+                    this.submit_save_queue_as_playlist(cx);
+                }
+                TextInputEvent::Cancel => {
+                    this.save_playlist_open = false;
+                    cx.notify();
+                }
+                TextInputEvent::Focus => {
+                    this.close_video_context_menu(cx);
+                    this.close_feed_dropdown(cx);
+                }
+            },
+        )
+        .detach();
+
+        cx.subscribe(
+            &bookmark_label_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Change(_) => {
+                    cx.notify();
+                }
+                TextInputEvent::Submit(_) => {
+                    this.commit_bookmark_label_edit(cx);
+                }
+                TextInputEvent::Cancel => {
+                    this.bookmark_editing_id = None;
+                    this.bookmark_edit_gen = this.bookmark_edit_gen.wrapping_add(1);
+                    cx.notify();
+                }
+                TextInputEvent::Focus => {
+                    this.close_video_context_menu(cx);
+                    this.close_feed_dropdown(cx);
+                }
+            },
+        )
+        .detach();
+
+        cx.subscribe(
+            &feed_sub_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Change(_) => {
+                    cx.notify();
+                }
+                TextInputEvent::Submit(_) => {
+                    this.feed_subscribe(cx);
+                }
+                TextInputEvent::Cancel => {
+                    this.close_feed_dropdown(cx);
+                }
+                TextInputEvent::Focus => {
+                    this.close_video_context_menu(cx);
+                    this.close_feed_dropdown(cx);
+                }
+            },
+        )
+        .detach();
+
+        cx.subscribe(
+            &feed_new_cat_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Change(_) => {
+                    cx.notify();
+                }
+                TextInputEvent::Submit(_) => {
+                    this.feed_create_category(cx);
+                }
+                TextInputEvent::Cancel => {
+                    this.close_feed_dropdown(cx);
+                }
+                TextInputEvent::Focus => {
+                    this.close_video_context_menu(cx);
+                    this.close_feed_dropdown(cx);
+                }
+            },
+        )
+        .detach();
+
+        cx.subscribe(
+            &search_query_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Change(_) => {
+                    cx.notify();
+                }
+                TextInputEvent::Submit(_) => {
+                    this.search_submit(cx);
+                }
+                TextInputEvent::Cancel => {}
+                TextInputEvent::Focus => {
+                    this.close_video_context_menu(cx);
+                    this.close_feed_dropdown(cx);
+                }
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &context_menu_input,
+            window,
+            |this, _, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::Change(_) => {
+                    cx.notify();
+                }
+                TextInputEvent::Submit(_) => {
+                    this.context_menu_create_and_add(cx);
+                }
+                TextInputEvent::Cancel => {
+                    if this
+                        .context_menu
+                        .input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
+                    {
+                        window.blur();
+                    }
+                    this.close_video_context_menu(cx);
+                }
+                TextInputEvent::Focus => {}
+            },
+        )
+        .detach();
+
+        let _keystroke_sub = cx.observe_keystrokes(|this, ev, window, cx| {
+            this.on_global_keystroke(ev, window, cx);
+        });
+
+        // 起動時設定の先読み（pip.default / sponsor.show_segments / setup.deps_shown / db_status）
+        let pip_default =
+            pip_default_enabled(init.db.setting_get(SETTING_PIP_DEFAULT).ok().flatten());
+        let sponsor_show_segments =
+            setting_off_disabled(init.db.setting_get(SETTING_SHOW_SEGMENTS).ok().flatten());
+        let setup_open = !init.paths.isolated_perf
+            && !setup_deps_shown_enabled(
+                init.db.setting_get(SETTING_SETUP_DEPS_SHOWN).ok().flatten(),
+            );
+        let (db_schema_version, db_error) = match init.db.schema_version() {
+            Ok(v) => (Some(v), None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        let isolated_perf = init.paths.isolated_perf;
+        let tz_offset_minutes = init.db.local_tz_offset_minutes().unwrap_or(0);
+
+        // 起動時に保留されていた deep link をドレインする
+        let drained_urls = init.pending_urls.drain();
+        // 既存プレイヤー一覧を初期同期する
+        let initial_players = init.players.list();
+
+        let mut view = Self {
+            db: init.db,
+            paths: init.paths,
+            rt_handle: init.rt_handle,
+            players: init.players,
+            ytdlp_resolver: init.ytdlp_resolver,
+            ytapi: init.ytapi,
+            innertube: init.innertube,
+            ng: init.ng,
+            feed_poller: init.feed_poller,
+            meta_resolver: init.meta_resolver,
+            live_wait: init.live_wait,
+            event_sink: init.event_sink,
+            _notifier: init.notifier,
+            monitor_provider: init.monitor_provider,
+            image_cache: init.image_cache,
+            thumbs: ThumbnailTracker::new(),
+            active_tab: NavTab::Play,
+            theme_mode: init.initial_theme,
+            theme,
+            density: init.initial_density,
+            lang: init.initial_lang,
+            first_frame_logged: false,
+            setup_open,
+            setup_focus: cx.focus_handle(),
+            deps_list: Vec::new(),
+            deps_loading: false,
+            play_input,
+            resume_hint: None,
+            resume_req: 0,
+            pip_default,
+            sponsor_show_segments,
+            db_schema_version,
+            db_error,
+            ytdlp_status: None,
+            ytdlp_checking: true,
+            ytdlp_updating: false,
+            cards: BTreeMap::new(),
+            sponsor_segments: BTreeMap::new(),
+            pip_tile_busy: false,
+            deeplink_dedup: SeqDeduper::new(),
+            queue_init_done: false,
+            pending_queue_deeplinks: Vec::new(),
+            queue_store: QueueStore::new(),
+            queue_add_pending: VecDeque::new(),
+            queue_add_in_flight: false,
+            queue_clear_gen: 0,
+            arm_in_flight: HashSet::new(),
+            arm_pending: HashMap::new(),
+            persist_queue: VecDeque::new(),
+            persist_in_flight: false,
+            persist_drain_waiters: Vec::new(),
+            queue_starting: HashSet::new(),
+            save_playlist_open: false,
+            save_playlist_busy: false,
+            save_playlist_input,
+            ab_store: AbStore::new(),
+            ab_in_flight: HashSet::new(),
+            bookmarks: Vec::new(),
+            bookmarks_req: 0,
+            bookmark_editing_id: None,
+            bookmark_edit_gen: 0,
+            bookmark_label_saving: false,
+            bookmark_label_input,
+            live_waits: Vec::new(),
+            live_waits_req: 0,
+            tz_offset_minutes,
+            context_menu: VideoContextMenuState::new(context_menu_input),
+            fav_in_flight: HashSet::new(),
+            watch_later_in_flight: HashSet::new(),
+            live_wait_in_flight: HashSet::new(),
+            shortcuts_enabled: false,
+            shortcuts_event_seen: false,
+            shortcuts_req: 0,
+            shortcut_selected: None,
+            _keystroke_sub,
+            feed: FeedPageState::new(feed_sub_input, feed_new_cat_input),
+            search: SearchPageState::new(search_query_input),
+            navigate_on_play: true,
+            navigate_on_play_event_seen: false,
+            navigate_on_play_req: 0,
+            m6_bench: init_m6_bench_state(isolated_perf),
+            toasts: ToastQueue::new(5),
+        };
+
+        for state in initial_players {
+            view.upsert_player_state(state, cx);
+        }
+
+        for item in drained_urls {
+            view.handle_open_url_item(item, cx);
+        }
+
+        // 起動直後にキュー・ブックマーク・ライブ待機を復元し、yt-dlp / SetupWizard を初期化する
+        view.init_queue(cx);
+        view.refresh_bookmarks(cx);
+        view.refresh_live_waits(cx);
+        view.refresh_ytdlp_status(cx);
+        if view.setup_open {
+            window.focus(&view.setup_focus);
+            view.refresh_deps_status(cx);
+        }
+
+        // イベントバス購読（イベント到着時のみ起床するためアイドル起床 M5 == 0.0）
+        let mut rx = init.event_rx;
+        cx.spawn_in(window, async move |this, cx| loop {
+            match rx.recv().await {
+                Ok((event, payload)) => {
+                    let _ = this.update(cx, |view, cx| {
+                        view.handle_core_event(&event, payload, cx);
+                    });
+                }
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(
+                        skipped,
+                        "UI イベント購読が遅延したため一部イベントをスキップしました"
+                    );
+                    let _ = this.update(cx, |view, cx| {
+                        let live = view.players.list();
+                        let live_ids: HashSet<u32> =
+                            live.iter().map(|state| state.instance_id).collect();
+                        view.cards.retain(|id, _| live_ids.contains(id));
+                        view.sponsor_segments.retain(|id, _| live_ids.contains(id));
+                        view.ab_store.retain_instances(&live_ids);
+                        let q_fx = view.queue_store.retain_live_instances(&live_ids);
+                        view.apply_queue_effects(q_fx, cx);
+                        for state in live {
+                            view.upsert_player_state(state, cx);
+                        }
+                        view.refresh_resume_hint_now(cx);
+                        view.refresh_live_waits(cx);
+                        view.refresh_bookmarks(cx);
+                        view.refresh_shortcuts(cx);
+                        view.refresh_navigate_on_play(cx);
+                        view.prune_shortcut_selection();
+                        let close_stale_menu = matches!(
+                            view.context_menu.target.as_ref(),
+                            Some(target)
+                                if matches!(
+                                    target.source,
+                                    ContextMenuSource::RelatedPanel { instance_id }
+                                        if !view.cards.contains_key(&instance_id)
+                                )
+                        );
+                        if close_stale_menu {
+                            view.close_video_context_menu(cx);
+                        }
+                        view.refresh_all_open_related_video_actions(cx);
+                        if view.active_tab == NavTab::Feed {
+                            view.feed_refresh_all(cx);
+                        }
+                        cx.notify();
+                    });
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        })
+        .detach();
+
+        // イベント購読登録後に ui.shortcuts・player.navigate_on_play を非同期初期読込する
+        // （遅延読込による settings://changed 上書き防止付き）
+        view.init_shortcuts(cx);
+        view.init_navigate_on_play(cx);
+
+        // M6 計測時のタイムアウト安全弁（isolated_perf かつ YB_PERF_M6_ITEMS 指定時のみ）
+        if let Some(m6) = &view.m6_bench {
+            let timeout_secs = ((m6.total_runs as u64) * 20).clamp(30, 110);
+            let rt = view.rt_handle.clone();
+            cx.spawn(async move |this, cx| {
+                let _ = rt
+                    .spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(timeout_secs)).await;
+                    })
+                    .await;
+                let _ = this.update(cx, |view, _| {
+                    if view.m6_bench.is_some() {
+                        view.fail_m6_benchmark("M6 計測がタイムアウトしました");
+                    }
+                });
+            })
+            .detach();
+        }
+
+        view
+    }
+
+    // =========================================================================
+    // テーマ・密度・言語・トースト
+    // =========================================================================
+
+    fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        self.theme_mode = mode;
+        self.theme = Theme::from_mode(mode);
+        let theme = self.theme;
+        self.play_input.update(cx, |input, cx| {
+            input.set_theme(theme, cx);
+        });
+        self.save_playlist_input.update(cx, |input, cx| {
+            input.set_theme(theme, cx);
+        });
+        self.context_menu.input.update(cx, |input, cx| {
+            input.set_theme(theme, cx);
+        });
+        self.bookmark_label_input.update(cx, |input, cx| {
+            input.set_theme(theme, cx);
+        });
+        self.feed.sync_theme(theme, cx);
+        self.search.sync_theme(theme, cx);
+        let show = self.sponsor_show_segments;
+        for entry in self.cards.values() {
+            let pos = entry.state.position;
+            let dur = entry.state.duration;
+            entry.seek_bar.update(cx, |sb, cx| {
+                sb.update_state(pos, dur, theme, show, cx);
+            });
+        }
+        if let Err(e) = self.db.setting_set(SETTING_UI_THEME, mode.as_str()) {
+            tracing::warn!(error = %e, "ui.theme の保存に失敗");
+        }
+        cx.notify();
+    }
+
+    fn set_density(&mut self, density: Density, cx: &mut Context<Self>) {
+        self.density = density;
+        if let Err(e) = self.db.setting_set(SETTING_UI_DENSITY, density.as_str()) {
+            tracing::warn!(error = %e, "ui.density の保存に失敗");
+        }
+        cx.notify();
+    }
+
+    fn set_language(&mut self, lang: Language, cx: &mut Context<Self>) {
+        self.lang = lang;
+        let placeholder = t(lang, "play.input.placeholder");
+        self.play_input.update(cx, |input, cx| {
+            input.set_placeholder(placeholder, cx);
+        });
+        let save_pl_placeholder = t(lang, "library.playlist.newPlaceholder");
+        self.save_playlist_input.update(cx, |input, cx| {
+            input.set_placeholder(save_pl_placeholder, cx);
+        });
+        self.context_menu.input.update(cx, |input, cx| {
+            input.set_placeholder(save_pl_placeholder, cx);
+        });
+        let bm_placeholder = t(lang, "bookmark.labelPlaceholder");
+        self.bookmark_label_input.update(cx, |input, cx| {
+            input.set_placeholder(bm_placeholder, cx);
+        });
+        self.feed.sync_theme_and_lang(self.theme, lang, cx);
+        self.search.sync_theme_and_lang(self.theme, lang, cx);
+        if let Err(e) = self.db.setting_set(SETTING_UI_LANGUAGE, lang.as_str()) {
+            tracing::warn!(error = %e, "ui.language の保存に失敗");
+        }
+        cx.notify();
+    }
+
+    fn push_toast(
+        &mut self,
+        message: impl Into<SharedString>,
+        kind: ToastKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.push_toast_with_action(message, kind, None, None, NORMAL_TOAST_DURATION, cx);
+    }
+
+    fn push_toast_with_action(
+        &mut self,
+        message: impl Into<SharedString>,
+        kind: ToastKind,
+        action_label: Option<SharedString>,
+        action: Option<ToastAction>,
+        duration: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self
+            .toasts
+            .push_with_action(message, kind, action_label, action);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(duration).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.toasts.dismiss(id) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn handle_toast_action(&mut self, id: u64, action: ToastAction, cx: &mut Context<Self>) {
+        self.toasts.dismiss(id);
+        match action {
+            ToastAction::OpenDeps => {
+                self.switch_tab(NavTab::Settings, cx);
+                self.refresh_deps_status(cx);
+            }
+            ToastAction::OpenLogs => {
+                if let Err(e) = platform::reveal_path(&self.paths.log_dir) {
+                    tracing::warn!(error = %e, "ログフォルダを開けませんでした");
+                }
+            }
+            ToastAction::OpenFolder(path) => {
+                let target = path.parent().unwrap_or(&path);
+                if let Err(e) = platform::reveal_path(target) {
+                    tracing::warn!(error = %e, "フォルダを開けませんでした");
+                }
+            }
+            ToastAction::RestoreFavorite(entry) => {
+                self.restore_favorite(entry, cx);
+            }
+            ToastAction::PlayVideo(video_id) => {
+                self.play_video_from_toast(video_id, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    // =========================================================================
+    // SetupWizard & 依存検出 / yt-dlp
+    // =========================================================================
+
+    fn dismiss_setup_wizard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.setup_open = false;
+        window.blur();
+        if let Err(e) = self.db.setting_set(SETTING_SETUP_DEPS_SHOWN, "on") {
+            tracing::warn!(error = %e, "setup.deps_shown の保存に失敗");
+        }
+        cx.notify();
+    }
+
+    fn refresh_deps_status(&mut self, cx: &mut Context<Self>) {
+        self.deps_loading = true;
+        let db = self.db.clone();
+        let resolver = self.ytdlp_resolver.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { collect_deps_status(&db, &resolver).await })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.deps_loading = false;
+                if let Ok(list) = res {
+                    view.deps_list = list;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn refresh_ytdlp_status(&mut self, cx: &mut Context<Self>) {
+        self.ytdlp_checking = true;
+        let db = self.db.clone();
+        let resolver = self.ytdlp_resolver.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    let (path, version) = resolver.status(&db).await;
+                    YtDlpStatus { path, version }
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.ytdlp_checking = false;
+                view.ytdlp_status = res.ok();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn run_ytdlp_update(&mut self, cx: &mut Context<Self>) {
+        if self.ytdlp_updating {
+            return;
+        }
+        self.ytdlp_updating = true;
+        let db = self.db.clone();
+        let resolver = self.ytdlp_resolver.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    let path = resolver.resolve(&db).await.ok_or(yt::YtError::NotFound)?;
+                    yt::update(&path).await
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.ytdlp_updating = false;
+                match res {
+                    Ok(Ok(out)) => {
+                        view.push_toast(
+                            t_fmt(view.lang, "ytdlp.updated", &[("output", &out)]),
+                            ToastKind::Success,
+                            cx,
+                        );
+                        view.refresh_ytdlp_status(cx);
+                    }
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "ytdlp.updateFailed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "ytdlp.updateFailed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    // =========================================================================
+    // 描画ヘルパ
+    // =========================================================================
+
+    fn render_nav_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let lang = self.lang;
+
+        let mut nav_items = div().flex().items_center().gap_1().flex_shrink_0();
+        for tab in NavTab::ALL {
+            let active = self.active_tab == tab;
+            let label = t(lang, tab.label_key()).to_string();
+            nav_items = nav_items.child(
+                div()
+                    .id(("ytb-nav", tab as usize))
+                    .px_2p5()
+                    .py_1()
+                    .rounded_md()
+                    .text_xs()
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .bg(if active {
+                        theme.bg_highlight
+                    } else {
+                        theme.bg_panel
+                    })
+                    .border_1()
+                    .border_color(if active { theme.accent } else { theme.border })
+                    .text_color(if active { theme.fg } else { theme.fg_muted })
+                    .hover(move |s| s.bg(theme.bg_hover).text_color(theme.fg))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.switch_tab(tab, cx);
+                        if tab == NavTab::Settings && this.deps_list.is_empty() {
+                            this.refresh_deps_status(cx);
+                        }
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
+        }
+
+        // 共通ナビのキュー入口（一時キュー件数バッジ付きトグル）
+        let temp_count = self.queue_store.temp_queue().items.len();
+        let queue_open = self.queue_store.panel_open;
+        let queue_label = if temp_count > 0 {
+            format!("{} ({temp_count})", t(lang, "nav.queue"))
+        } else {
+            t(lang, "nav.queue").to_string()
+        };
+        nav_items = nav_items.child(
+            div()
+                .id("ytb-nav-queue")
+                .px_2p5()
+                .py_1()
+                .rounded_md()
+                .text_xs()
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .bg(if queue_open {
+                    theme.bg_highlight
+                } else {
+                    theme.bg_panel
+                })
+                .border_1()
+                .border_color(if queue_open {
+                    theme.accent
+                } else {
+                    theme.border
+                })
+                .text_color(if queue_open { theme.fg } else { theme.fg_muted })
+                .hover(move |s| s.bg(theme.bg_hover).text_color(theme.fg))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.queue_store.panel_open = !this.queue_store.panel_open;
+                    if !this.queue_store.panel_open {
+                        this.save_playlist_open = false;
+                        this.bookmark_editing_id = None;
+                    }
+                    cx.notify();
+                }))
+                .child(queue_label),
+        );
+
+        div()
+            .w_full()
+            .px_3()
+            .py_2()
+            .bg(theme.bg_panel)
+            .border_b_1()
+            .border_color(theme.border)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.fg)
+                    .whitespace_nowrap()
+                    .flex_shrink_0()
+                    .child("yt-browser"),
+            )
+            .child(nav_items)
+    }
+
+    fn render_deps_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let lang = self.lang;
+
+        let mut container = div().flex().flex_col().gap_2();
+        if self.deps_loading {
+            return container.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.fg_muted)
+                    .child(t(lang, "deps.loading").to_string()),
+            );
+        }
+        for dep in &self.deps_list {
+            let badge_text = if dep.detected {
+                t(lang, "deps.ok")
+            } else {
+                t(lang, "deps.missing")
+            };
+            let badge_color = if dep.detected {
+                theme.success
+            } else {
+                theme.danger
+            };
+            let detail = match (&dep.version, &dep.path) {
+                (Some(v), Some(p)) => format!("{v} — {p}"),
+                (Some(v), None) => v.clone(),
+                (None, Some(p)) => p.clone(),
+                (None, None) => "-".to_string(),
+            };
+            container = container.child(
+                div()
+                    .p_2()
+                    .rounded_sm()
+                    .bg(theme.bg_inset)
+                    .border_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .child(div().text_sm().text_color(theme.fg).child(dep.name.clone()))
+                            .child(div().text_xs().text_color(theme.fg_muted).child(detail)),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(badge_color)
+                            .text_xs()
+                            .text_color(badge_color)
+                            .child(badge_text.to_string()),
+                    ),
+            );
+        }
+        container.child(div().flex().justify_end().child(button(
+            "deps-recheck",
+            t(lang, "deps.recheck"),
+            ButtonVariant::Ghost,
+            self.deps_loading,
+            theme,
+            cx.listener(|this, _, _, cx| {
+                this.refresh_deps_status(cx);
+            }),
+        )))
+    }
+
+    fn render_settings_placeholder(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let lang = self.lang;
+        let metrics = self.density.metrics();
+
+        let theme_options = vec![
+            SelectOption::new("dark", t(lang, "settings.ui.theme.dark")),
+            SelectOption::new("light", t(lang, "settings.ui.theme.light")),
+            SelectOption::new("system", t(lang, "settings.ui.theme.system")),
+        ];
+        let density_options = vec![
+            SelectOption::new("comfortable", t(lang, "settings.ui.density.comfortable")),
+            SelectOption::new("compact", t(lang, "settings.ui.density.compact")),
+        ];
+        let lang_options = vec![
+            SelectOption::new("ja", t(lang, "settings.ui.language.ja")),
+            SelectOption::new("en", t(lang, "settings.ui.language.en")),
+        ];
+
+        let entity = cx.entity().clone();
+        let entity_density = entity.clone();
+        let entity_lang = entity.clone();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(metrics.row_gap + 4.0))
+            .child(
+                div()
+                    .p(px(metrics.row_pad_y + 4.0))
+                    .rounded_md()
+                    .bg(theme.bg_panel)
+                    .border_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(div().text_sm().text_color(theme.fg).child(t_fmt(
+                        lang,
+                        "nav.comingSoon.title",
+                        &[("name", t(lang, "nav.settings"))],
+                    )))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.fg_muted)
+                            .child(t(lang, "nav.comingSoon.body").to_string()),
+                    )
+                    .child(select_group(
+                        "set-theme",
+                        t(lang, "settings.ui.theme"),
+                        &theme_options,
+                        self.theme_mode.as_str(),
+                        theme,
+                        move |value, _, _, cx| {
+                            entity.update(cx, |this, cx| {
+                                this.set_theme_mode(
+                                    ThemeMode::from_setting(Some(value.as_ref())),
+                                    cx,
+                                );
+                            });
+                        },
+                    ))
+                    .child(select_group(
+                        "set-density",
+                        t(lang, "settings.ui.density"),
+                        &density_options,
+                        self.density.as_str(),
+                        theme,
+                        move |value, _, _, cx| {
+                            entity_density.update(cx, |this, cx| {
+                                this.set_density(Density::from_setting(Some(value.as_ref())), cx);
+                            });
+                        },
+                    ))
+                    .child(select_group(
+                        "set-lang",
+                        t(lang, "settings.ui.language"),
+                        &lang_options,
+                        self.lang.as_str(),
+                        theme,
+                        move |value, _, _, cx| {
+                            entity_lang.update(cx, |this, cx| {
+                                this.set_language(Language::from_setting(Some(value.as_ref())), cx);
+                            });
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .p(px(metrics.row_pad_y + 4.0))
+                    .rounded_md()
+                    .bg(theme.bg_panel)
+                    .border_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.fg)
+                            .child(t(lang, "setup.title").to_string()),
+                    )
+                    .child(self.render_deps_list(cx)),
+            )
+    }
+
+    fn render_coming_soon(&self, tab: NavTab) -> impl IntoElement {
+        let theme = self.theme;
+        let lang = self.lang;
+        let metrics = self.density.metrics();
+        let name = t(lang, tab.label_key());
+        div()
+            .p(px(metrics.row_pad_y + 4.0))
+            .rounded_md()
+            .bg(theme.bg_panel)
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().text_sm().text_color(theme.fg).child(t_fmt(
+                lang,
+                "nav.comingSoon.title",
+                &[("name", name)],
+            )))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.fg_muted)
+                    .child(t(lang, "nav.comingSoon.body").to_string()),
+            )
+    }
+}
+
+impl Render for ShellView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.first_frame_logged {
+            self.first_frame_logged = true;
+            ytb_core::util::perf::log_startup_phase(
+                "first_frame",
+                ytb_core::util::perf::elapsed_ms(),
+                None,
+            );
+        }
+
+        // M6 フィード初回描画ベンチマーク（isolated_perf + YB_PERF_M6_ITEMS 時のみ稼働）
+        if self.m6_bench.is_some() {
+            self.advance_m6_benchmark(window, cx);
+        }
+
+        // LRU エビクト済みサムネイルの GPU テクスチャを UI スレッド上で解放する（アイドル起床なし）
+        self.image_cache.flush_evicted_gpu(window, cx);
+
+        let theme = self.theme;
+        let lang = self.lang;
+        let metrics = self.density.metrics();
+        let viewport = window.viewport_size();
+        let vp_w = f32::from(viewport.width);
+        let vp_h = f32::from(viewport.height);
+        let feed_wide = self.active_tab == NavTab::Feed && vp_w >= FEED_NARROW_BREAKPOINT_PX;
+        let fixed_scroll = feed_wide || self.active_tab == NavTab::Search;
+
+        let body = match self.active_tab {
+            NavTab::Play => self.render_play_tab(cx).into_any_element(),
+            NavTab::Feed => self.render_feed_tab(vp_w, vp_h, cx).into_any_element(),
+            NavTab::Search => self.render_search_tab(vp_w, cx).into_any_element(),
+            NavTab::Settings => self.render_settings_placeholder(cx).into_any_element(),
+            other => self.render_coming_soon(other).into_any_element(),
+        };
+
+        let toast_dismiss_entity = cx.entity().clone();
+        let toast_action_entity = cx.entity().clone();
+
+        let main_scroll = if fixed_scroll {
+            div()
+                .id("ytb-main-scroll")
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .p(px(metrics.row_pad_y + 4.0))
+                .child(body)
+        } else {
+            div()
+                .id("ytb-main-scroll")
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p(px(metrics.row_pad_y + 4.0))
+                .child(body)
+        };
+
+        let mut main_area = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_row()
+            .child(main_scroll);
+        if self.queue_store.panel_open {
+            main_area = main_area.child(self.render_queue_panel(cx));
+        }
+
+        let mut root = div()
+            .relative()
+            .size_full()
+            .bg(theme.bg)
+            .text_color(theme.fg)
+            .flex()
+            .flex_col()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    window.blur();
+                    this.clear_all_text_input_marked_text(cx);
+                    this.close_video_context_menu(cx);
+                    this.close_feed_dropdown(cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, window, cx| {
+                    window.blur();
+                    this.clear_all_text_input_marked_text(cx);
+                    this.close_video_context_menu(cx);
+                    this.close_feed_dropdown(cx);
+                }),
+            )
+            .child(self.render_nav_bar(cx))
+            .child(main_area);
+
+        // `/feed` ドロップダウンオーバーレイ（スクロールクリップ回避のためルート直下へ配置）
+        if self.active_tab == NavTab::Feed {
+            if let Some(dd) = self.feed.dropdown.clone() {
+                let e_sub_cat = cx.entity().clone();
+                let e_chan_cat = cx.entity().clone();
+                let e_ch_cat = cx.entity().clone();
+                let e_f_cat = cx.entity().clone();
+                let e_f_kind = cx.entity().clone();
+                root = root.child(render_feed_dropdown_overlay(
+                    &dd,
+                    &self.feed,
+                    vp_w,
+                    vp_h,
+                    theme,
+                    lang,
+                    FeedDropdownCallbacks {
+                        on_select_sub_category: Rc::new(move |cat, _, cx| {
+                            e_sub_cat.update(cx, |this, cx| {
+                                this.feed.sub_category = cat;
+                                this.feed.close_dropdown();
+                                cx.notify();
+                            });
+                        }),
+                        on_select_chan_cat_filter: Rc::new(move |cat, _, cx| {
+                            e_chan_cat.update(cx, |this, cx| {
+                                this.feed.chan_cat_filter = cat;
+                                this.feed.close_dropdown();
+                                cx.notify();
+                            });
+                        }),
+                        on_select_channel_category: Rc::new(move |ch_id, cat, _, cx| {
+                            e_ch_cat.update(cx, |this, cx| {
+                                this.feed_set_channel_category(ch_id, cat, cx);
+                            });
+                        }),
+                        on_select_feed_filter_cat: Rc::new(move |cat, _, cx| {
+                            e_f_cat.update(cx, |this, cx| {
+                                this.feed.filter_cat = cat;
+                                this.feed.close_dropdown();
+                                this.feed_load_items(cx);
+                                cx.notify();
+                            });
+                        }),
+                        on_select_feed_filter_kind: Rc::new(move |kind: FeedKindFilter, _, cx| {
+                            e_f_kind.update(cx, |this, cx| {
+                                this.feed.filter_kind = kind;
+                                this.feed.close_dropdown();
+                                this.feed_load_items(cx);
+                                cx.notify();
+                            });
+                        }),
+                    },
+                ));
+            }
+        }
+
+        // 共有コンテキストメニュー（QueuePanel より手前、トーストより奥）
+        if let Some(target) = self.context_menu.target.clone() {
+            let playlists = self.playlists_for_context_menu_source(target.source);
+            let input_non_empty = !self.context_menu.input.read(cx).text().trim().is_empty();
+            let e_select = cx.entity().clone();
+            let e_create = cx.entity().clone();
+            root = root.child(render_video_context_menu(
+                &target,
+                &playlists,
+                self.context_menu.input.clone(),
+                input_non_empty,
+                self.context_menu.submitting,
+                vp_w,
+                vp_h,
+                theme,
+                lang,
+                VideoContextMenuCallbacks {
+                    on_select_playlist: Box::new(move |pl_id, pl_name, win, cx| {
+                        e_select.update(cx, |this, cx| {
+                            if this
+                                .context_menu
+                                .input
+                                .read(cx)
+                                .focus_handle(cx)
+                                .is_focused(win)
+                            {
+                                win.blur();
+                                this.context_menu
+                                    .input
+                                    .update(cx, |i, cx| i.clear_marked_text(cx));
+                            }
+                            this.context_menu_select_playlist(pl_id, pl_name, cx);
+                        });
+                    }),
+                    on_create_and_add: Box::new(move |_, cx| {
+                        e_create.update(cx, |this, cx| this.context_menu_create_and_add(cx));
+                    }),
+                },
+            ));
+        }
+
+        root = root.child(toast_stack(
+            self.toasts.items(),
+            theme,
+            move |id, _, _, cx| {
+                toast_dismiss_entity.update(cx, |this, cx| {
+                    if this.toasts.dismiss(id) {
+                        cx.notify();
+                    }
+                });
+            },
+            move |id, act, _, _, cx| {
+                toast_action_entity.update(cx, |this, cx| {
+                    this.handle_toast_action(id, act, cx);
+                });
+            },
+        ));
+
+        if self.setup_open {
+            let wizard_body = div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.fg_muted)
+                        .child(t(lang, "setup.desc").to_string()),
+                )
+                .child(self.render_deps_list(cx))
+                .child(div().flex().justify_end().pt_2().child(button(
+                    "setup-wizard-ok",
+                    t(lang, "setup.ok"),
+                    ButtonVariant::Primary,
+                    false,
+                    theme,
+                    cx.listener(|this, _, window, cx| {
+                        this.dismiss_setup_wizard(window, cx);
+                    }),
+                )))
+                .into_any_element();
+            root = root.child(modal_overlay(
+                &self.setup_focus,
+                t(lang, "setup.title"),
+                t(lang, "common.close"),
+                wizard_body,
+                theme,
+                cx.listener(|this, _: &DismissModal, window, cx| {
+                    this.dismiss_setup_wizard(window, cx);
+                }),
+                cx.listener(|this, _, window, cx| {
+                    this.dismiss_setup_wizard(window, cx);
+                }),
+            ));
+        }
+
+        root
+    }
+}

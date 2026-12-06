@@ -1,0 +1,1589 @@
+//! タブ切替・フォーカス/ショートカット・サムネイル非同期取得・関連動画パネル・共有 `VideoActions`・共有 `VideoContextMenu`。
+
+use std::sync::Arc;
+
+use gpui::{App, Context, Focusable, KeystrokeEvent, ScrollStrategy, Window};
+use ytb_core::model::{FavoriteEntry, LiveWaitAddOutcome, Playlist, VideoRef};
+use ytb_core::workflow;
+
+use crate::components::toast::{ToastAction, ToastKind};
+use crate::components::video_context_menu::{
+    should_close_context_menu_on_channel_block, ContextMenuSource, ContextMenuTrigger,
+};
+use crate::components::video_row::ThumbResolve;
+use crate::i18n::{t, t_fmt};
+use crate::image_cache::make_decoder;
+use crate::logic::context_menu::finish_playlist_add_with;
+use crate::logic::feed::{player_navigate_on_play, SETTING_PLAYER_NAVIGATE_ON_PLAY};
+use crate::logic::livewait::wait_add_outcome_key;
+use crate::logic::queue::{QueuePanelSideTab, MAX_QUEUE_ITEMS};
+use crate::logic::shortcuts::{
+    can_dispatch_shortcut, has_any_focused_text_input_handle, has_visible_focused_text_input,
+    is_bookmark_label_input_visible, is_save_playlist_input_visible, move_index,
+    resolve_selected_index, resolve_shortcut, shortcuts_enabled, ShortcutAction, ShortcutGuard,
+    ShortcutRowKey, TextInputFocusState, SETTING_UI_SHORTCUTS,
+};
+use crate::logic::video_actions::{
+    fallback_thumbnail_url, is_allowed_thumbnail_url, video_ref_from_feed, video_ref_from_search,
+};
+
+use super::{
+    fetch_video_action_snapshot, NavTab, ShellView, ShortcutPlayTarget, ShortcutScrollTarget,
+    VisibleVideoRow, NORMAL_TOAST_DURATION,
+};
+
+impl ShellView {
+    // =========================================================================
+    // Phase 4-3c 共通動画行・関連動画パネル・コンテキストメニュー・一覧ショートカット
+    // =========================================================================
+
+    pub(super) fn switch_tab(&mut self, tab: NavTab, cx: &mut Context<Self>) {
+        let changed = self.active_tab != tab;
+        self.active_tab = tab;
+        if changed {
+            self.close_video_context_menu(cx);
+            self.close_feed_dropdown(cx);
+            self.shortcut_selected = None;
+            if tab == NavTab::Play {
+                // `/` 復帰時は開いている関連動画パネルの行アクション状態と未取得サムネイルを同期する
+                self.refresh_all_open_related_video_actions(cx);
+                self.ensure_visible_related_thumbnails(cx);
+            } else if tab == NavTab::Feed {
+                self.feed.initialized = true;
+                self.feed_refresh_all(cx);
+                self.refresh_feed_video_actions(cx);
+            } else if tab == NavTab::Search {
+                self.search.session.initialized = true;
+                self.search.session.last_prefetched_bucket = None;
+                self.refresh_search_video_actions(cx);
+            }
+        }
+    }
+
+    /// 起動時に `player.navigate_on_play` を非同期読込する（既定 `true`、イベント上書き防止付き）。
+    pub(super) fn init_navigate_on_play(&mut self, cx: &mut Context<Self>) {
+        self.navigate_on_play_req = self.navigate_on_play_req.wrapping_add(1);
+        let req = self.navigate_on_play_req;
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let raw = rt
+                .spawn_blocking(move || {
+                    db.setting_get(SETTING_PLAYER_NAVIGATE_ON_PLAY)
+                        .ok()
+                        .flatten()
+                })
+                .await
+                .ok()
+                .flatten();
+            let _ = this.update(cx, |view, _| {
+                if !view.navigate_on_play_event_seen && view.navigate_on_play_req == req {
+                    view.navigate_on_play = player_navigate_on_play(raw.as_deref());
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// DB から `player.navigate_on_play` を再読込して反映する（Lagged 再同期用）。
+    pub(super) fn refresh_navigate_on_play(&mut self, cx: &mut Context<Self>) {
+        self.navigate_on_play_req = self.navigate_on_play_req.wrapping_add(1);
+        let req = self.navigate_on_play_req;
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let raw = rt
+                .spawn_blocking(move || db.setting_get(SETTING_PLAYER_NAVIGATE_ON_PLAY))
+                .await
+                .ok()
+                .and_then(|r| r.ok());
+            let Some(val) = raw else {
+                return;
+            };
+            let _ = this.update(cx, |view, _| {
+                if view.navigate_on_play_req == req {
+                    view.navigate_on_play = player_navigate_on_play(val.as_deref());
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 起動時に `ui.shortcuts` を非同期読込する。
+    /// 読込完了前に `settings://changed` または後続の `refresh_shortcuts` が走った場合は上書きしない。
+    pub(super) fn init_shortcuts(&mut self, cx: &mut Context<Self>) {
+        self.shortcuts_req = self.shortcuts_req.wrapping_add(1);
+        let req = self.shortcuts_req;
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let raw = rt
+                .spawn_blocking(move || db.setting_get(SETTING_UI_SHORTCUTS).ok().flatten())
+                .await
+                .ok()
+                .flatten();
+            let _ = this.update(cx, |view, cx| {
+                if !view.shortcuts_event_seen && view.shortcuts_req == req {
+                    view.shortcuts_enabled = shortcuts_enabled(raw.as_deref());
+                    if !view.shortcuts_enabled {
+                        view.shortcut_selected = None;
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// DB から `ui.shortcuts` を再読込して反映する（データインポート後・Lagged 再同期用）。
+    pub fn refresh_shortcuts(&mut self, cx: &mut Context<Self>) {
+        self.shortcuts_req = self.shortcuts_req.wrapping_add(1);
+        let req = self.shortcuts_req;
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let raw = rt
+                .spawn_blocking(move || db.setting_get(SETTING_UI_SHORTCUTS))
+                .await
+                .ok()
+                .and_then(|r| r.ok());
+            let Some(val) = raw else {
+                return;
+            };
+            let _ = this.update(cx, |view, cx| {
+                if view.shortcuts_req != req {
+                    return;
+                }
+                view.shortcuts_enabled = shortcuts_enabled(val.as_deref());
+                if !view.shortcuts_enabled {
+                    view.shortcut_selected = None;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 全 7 `TextInput`（`feed` の 2 入力は 1 スロットへ集約）の可視状態と `FocusHandle` 状態を一元収集する。
+    fn text_input_focus_states(&self, window: &Window, cx: &App) -> [TextInputFocusState; 6] {
+        [
+            TextInputFocusState {
+                visible: self.active_tab == NavTab::Play,
+                handle_focused: self.play_input.read(cx).focus_handle(cx).is_focused(window),
+            },
+            TextInputFocusState {
+                visible: is_save_playlist_input_visible(
+                    self.queue_store.panel_open,
+                    self.queue_store.panel_side_tab.is_none(),
+                    self.save_playlist_open,
+                    self.selected_queue_has_items(),
+                ),
+                handle_focused: self
+                    .save_playlist_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window),
+            },
+            TextInputFocusState {
+                visible: is_bookmark_label_input_visible(
+                    self.queue_store.panel_open,
+                    self.queue_store.panel_side_tab == Some(QueuePanelSideTab::Bookmarks),
+                    self.bookmark_editing_id
+                        .is_some_and(|id| self.bookmarks.iter().any(|b| b.id == id)),
+                ),
+                handle_focused: self
+                    .bookmark_label_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window),
+            },
+            TextInputFocusState {
+                visible: self.context_menu.is_open(),
+                handle_focused: self
+                    .context_menu
+                    .input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window),
+            },
+            TextInputFocusState {
+                visible: self.active_tab == NavTab::Feed,
+                handle_focused: self.feed.is_any_text_input_focused(window, cx),
+            },
+            TextInputFocusState {
+                visible: self.active_tab == NavTab::Search,
+                handle_focused: self.search.is_any_text_input_focused(window, cx),
+            },
+        ]
+    }
+
+    /// 現在可視状態の `TextInput` がフォーカス中か（ショートカット抑止専用）。
+    fn is_any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
+        has_visible_focused_text_input(&self.text_input_focus_states(window, cx))
+    }
+
+    /// 全 `TextInput` の孤立し得る MS-IME 未確定変換範囲のみを解除する（入力文字列は保持）。
+    pub(super) fn clear_all_text_input_marked_text(&self, cx: &mut Context<Self>) {
+        for input in [
+            &self.play_input,
+            &self.save_playlist_input,
+            &self.bookmark_label_input,
+            &self.context_menu.input,
+        ] {
+            if input.read(cx).has_marked_text() {
+                input.update(cx, |i, cx| i.clear_marked_text(cx));
+            }
+        }
+        self.feed.clear_marked_text(cx);
+        self.search.clear_marked_text(cx);
+    }
+
+    /// 可視・非表示を問わずいずれかの `TextInput` の `FocusHandle` がフォーカス中なら `window.blur()` し、
+    /// 孤立した MS-IME 未確定変換範囲も併せて解除する
+    /// （共有オーバーレイ開始・トグル前の残存フォーカス掃除用。`SeekBar` 等の非入力フォーカスには触れない）。
+    pub(super) fn blur_any_focused_text_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if has_any_focused_text_input_handle(&self.text_input_focus_states(window, cx)) {
+            window.blur();
+        }
+        self.clear_all_text_input_marked_text(cx);
+    }
+
+    fn is_activate_target_focused(&self, _window: &Window, _cx: &App) -> bool {
+        // 現行 GPUI のボタン類は FocusHandle を持たず、SeekBar・SetupWizard へ残る
+        // フォーカスで Enter（選択行再生）を恒久抑止しないよう false とする。
+        // 将来フォーカス可能なボタン／リンクを導入した際はここへ判定を追加する。
+        false
+    }
+
+    fn visible_video_rows(&self) -> Vec<VisibleVideoRow> {
+        let mut out = Vec::new();
+        match self.active_tab {
+            NavTab::Play => {
+                for (&instance_id, entry) in &self.cards {
+                    if entry.related.open && !entry.related.loading {
+                        for (row_idx, item) in entry.related.items.iter().enumerate() {
+                            out.push(VisibleVideoRow {
+                                key: ShortcutRowKey::Related(instance_id, item.video_id.clone()),
+                                scroll_target: ShortcutScrollTarget::Related {
+                                    instance_id,
+                                    row_idx,
+                                },
+                                video: video_ref_from_search(item),
+                                play_target: ShortcutPlayTarget::Related(item.video_id.clone()),
+                            });
+                        }
+                    }
+                }
+            }
+            NavTab::Feed => {
+                for (display_idx, item) in self.feed.display_order_items() {
+                    let vref = video_ref_from_feed(&item);
+                    out.push(VisibleVideoRow {
+                        key: ShortcutRowKey::Feed(item.video_id.clone()),
+                        scroll_target: ShortcutScrollTarget::Feed { display_idx },
+                        video: vref,
+                        play_target: ShortcutPlayTarget::Feed(Box::new(item)),
+                    });
+                }
+            }
+            NavTab::Search => {
+                for (row_idx, item) in self.search.session.pagination.results.iter().enumerate() {
+                    out.push(VisibleVideoRow {
+                        key: ShortcutRowKey::Search(item.video_id.clone()),
+                        scroll_target: ShortcutScrollTarget::Search { row_idx },
+                        video: video_ref_from_search(item),
+                        play_target: ShortcutPlayTarget::Search(item.video_id.clone()),
+                    });
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    pub(super) fn selected_related_row_for_instance(&self, instance_id: u32) -> Option<usize> {
+        if !self.shortcuts_enabled {
+            return None;
+        }
+        let Some(ShortcutRowKey::Related(sel_inst, sel_vid)) = self.shortcut_selected.as_ref()
+        else {
+            return None;
+        };
+        if *sel_inst != instance_id {
+            return None;
+        }
+        let entry = self.cards.get(&instance_id)?;
+        if !entry.related.open || entry.related.loading {
+            return None;
+        }
+        entry
+            .related
+            .items
+            .iter()
+            .position(|item| item.video_id == *sel_vid)
+    }
+
+    pub(super) fn selected_feed_video_id(&self) -> Option<&str> {
+        if !self.shortcuts_enabled || self.active_tab != NavTab::Feed {
+            return None;
+        }
+        match self.shortcut_selected.as_ref()? {
+            ShortcutRowKey::Feed(vid) => Some(vid.as_str()),
+            ShortcutRowKey::Related(_, _) | ShortcutRowKey::Search(_) => None,
+        }
+    }
+
+    pub(super) fn selected_search_video_id(&self) -> Option<&str> {
+        if !self.shortcuts_enabled || self.active_tab != NavTab::Search {
+            return None;
+        }
+        match self.shortcut_selected.as_ref()? {
+            ShortcutRowKey::Search(vid) => Some(vid.as_str()),
+            ShortcutRowKey::Related(_, _) | ShortcutRowKey::Feed(_) => None,
+        }
+    }
+
+    pub(super) fn prune_shortcut_selection(&mut self) {
+        let Some(selected) = self.shortcut_selected.as_ref() else {
+            return;
+        };
+        let still_visible = match selected {
+            ShortcutRowKey::Related(sel_inst, sel_vid) => {
+                self.active_tab == NavTab::Play
+                    && self.cards.get(sel_inst).is_some_and(|e| {
+                        e.related.open
+                            && !e.related.loading
+                            && e.related.items.iter().any(|it| it.video_id == *sel_vid)
+                    })
+            }
+            ShortcutRowKey::Feed(sel_vid) => {
+                self.active_tab == NavTab::Feed
+                    && self.feed.items.iter().any(|it| it.video_id == *sel_vid)
+            }
+            ShortcutRowKey::Search(sel_vid) => {
+                self.active_tab == NavTab::Search
+                    && self
+                        .search
+                        .session
+                        .pagination
+                        .results
+                        .iter()
+                        .any(|it| it.video_id == *sel_vid)
+            }
+        };
+        if !still_visible {
+            self.shortcut_selected = None;
+        }
+    }
+
+    pub(super) fn on_global_keystroke(
+        &mut self,
+        ev: &KeystrokeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(ev.keystroke.key.as_str(), "escape" | "Escape")
+            && !self.setup_open
+            && !self.context_menu.input.read(cx).has_marked_text()
+            && !self.feed.has_marked_text(cx)
+            && !self.search.has_marked_text(cx)
+        {
+            if self.context_menu.is_open() {
+                if self
+                    .context_menu
+                    .input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+                {
+                    window.blur();
+                }
+                self.close_video_context_menu(cx);
+                return;
+            }
+            if self.feed.dropdown.is_some() {
+                self.close_feed_dropdown(cx);
+                return;
+            }
+        }
+
+        let mods = &ev.keystroke.modifiers;
+        let Some(action) = resolve_shortcut(
+            &ev.keystroke.key,
+            mods.control,
+            mods.alt,
+            mods.platform,
+            mods.shift,
+        ) else {
+            return;
+        };
+
+        let guard = ShortcutGuard {
+            modal_open: false,
+            setup_open: self.setup_open,
+            context_menu_open: self.context_menu.is_open() || self.feed.dropdown.is_some(),
+            text_input_focused: self.is_any_text_input_focused(window, cx),
+            activate_target_focused: self.is_activate_target_focused(window, cx),
+        };
+        if !can_dispatch_shortcut(self.shortcuts_enabled, action, guard) {
+            return;
+        }
+
+        match action {
+            ShortcutAction::ListNext | ShortcutAction::ListPrev => {
+                let rows = self.visible_video_rows();
+                let keys: Vec<ShortcutRowKey> = rows.iter().map(|r| r.key.clone()).collect();
+                let cur = resolve_selected_index(self.shortcut_selected.as_ref(), &keys);
+                let delta = if action == ShortcutAction::ListNext {
+                    1
+                } else {
+                    -1
+                };
+                let next = move_index(cur, delta, rows.len());
+                self.shortcut_selected = (next >= 0)
+                    .then(|| rows.get(next as usize).map(|r| r.key.clone()))
+                    .flatten();
+                if let Some(sel) = (next >= 0).then(|| rows.get(next as usize)).flatten() {
+                    match sel.scroll_target {
+                        ShortcutScrollTarget::Related {
+                            instance_id,
+                            row_idx,
+                        } => {
+                            if let Some(entry) = self.cards.get(&instance_id) {
+                                entry.related.scroll_handle.scroll_to_item(row_idx);
+                            }
+                        }
+                        ShortcutScrollTarget::Feed { display_idx } => {
+                            self.feed
+                                .list_scroll_handle
+                                .scroll_to_item(display_idx, ScrollStrategy::Center);
+                            self.ensure_feed_thumbnails_around(display_idx, cx);
+                        }
+                        ShortcutScrollTarget::Search { row_idx } => {
+                            self.search
+                                .list_scroll_handle
+                                .scroll_to_item(row_idx, ScrollStrategy::Center);
+                            self.ensure_search_thumbnails_around(row_idx, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            ShortcutAction::ListPlay => {
+                let rows = self.visible_video_rows();
+                let keys: Vec<ShortcutRowKey> = rows.iter().map(|r| r.key.clone()).collect();
+                let cur = resolve_selected_index(self.shortcut_selected.as_ref(), &keys);
+                if cur < 0 {
+                    self.shortcut_selected = None;
+                    return;
+                }
+                if let Some(sel) = rows.get(cur as usize) {
+                    match sel.play_target.clone() {
+                        ShortcutPlayTarget::Feed(feed_item) => {
+                            self.feed_play_item(*feed_item, cx);
+                        }
+                        ShortcutPlayTarget::Related(video_id) => {
+                            self.play_related_video(video_id, cx);
+                        }
+                        ShortcutPlayTarget::Search(video_id) => {
+                            self.search_play_item(video_id, cx);
+                        }
+                    }
+                }
+            }
+            ShortcutAction::ListQueueAdd => {
+                let rows = self.visible_video_rows();
+                let keys: Vec<ShortcutRowKey> = rows.iter().map(|r| r.key.clone()).collect();
+                let cur = resolve_selected_index(self.shortcut_selected.as_ref(), &keys);
+                if cur < 0 {
+                    self.shortcut_selected = None;
+                    return;
+                }
+                if let Some(sel) = rows.get(cur as usize) {
+                    self.queue_add_video_ref(sel.video.clone(), cx);
+                }
+            }
+            ShortcutAction::QueueToggle => {
+                self.queue_store.panel_open = !self.queue_store.panel_open;
+                if !self.queue_store.panel_open {
+                    self.save_playlist_open = false;
+                    self.bookmark_editing_id = None;
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    // ---- サムネイル非同期取得（ImageCache + mqdefault.jpg フォールバック） ----
+
+    fn ensure_visible_related_thumbnails(&mut self, cx: &mut Context<Self>) {
+        if self.active_tab != NavTab::Play {
+            return;
+        }
+        let mut pending: Vec<(String, Option<String>)> = Vec::new();
+        for entry in self.cards.values() {
+            if entry.related.open && !entry.related.loading {
+                for item in &entry.related.items {
+                    pending.push((item.video_id.clone(), item.thumbnail_url.clone()));
+                }
+            }
+        }
+        for (video_id, thumb_url) in pending {
+            self.ensure_thumbnail_fetch(&video_id, thumb_url.as_deref(), cx);
+        }
+    }
+
+    pub(super) fn ensure_thumbnail_fetch(
+        &mut self,
+        video_id: &str,
+        thumbnail_url: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let ThumbResolve::NeedsFetch {
+            video_id,
+            url,
+            is_fallback,
+        } = self
+            .thumbs
+            .resolve(&self.image_cache, video_id, thumbnail_url)
+        else {
+            return;
+        };
+        if !self.thumbs.mark_in_flight(&url) {
+            return;
+        }
+        let cache = self.image_cache.clone();
+        let decoder = make_decoder(cx);
+        let rt = self.rt_handle.clone();
+        let url_req = url.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    cache
+                        .fetch_or_get_validated(url_req, decoder, is_allowed_thumbnail_url)
+                        .await
+                })
+                .await;
+            let ok = matches!(res, Ok(Ok(_)));
+            let _ = this.update(cx, |view, cx| {
+                if ok {
+                    view.thumbs.finish_ok(&url);
+                } else {
+                    view.thumbs.finish_err(&url);
+                    if !is_fallback {
+                        let fb = fallback_thumbnail_url(&video_id);
+                        view.ensure_thumbnail_fetch(&video_id, Some(&fb), cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ---- 関連動画パネル操作 ----
+
+    pub(super) fn toggle_related_panel(&mut self, instance_id: u32, cx: &mut Context<Self>) {
+        let (opened_gen, video_id) = {
+            let Some(entry) = self.cards.get_mut(&instance_id) else {
+                return;
+            };
+            (entry.related.toggle_open(), entry.state.video_id.clone())
+        };
+
+        let Some(gen) = opened_gen else {
+            self.close_context_menu_if_source_card(instance_id, cx);
+            self.prune_shortcut_selection();
+            cx.notify();
+            return;
+        };
+
+        // パネル再展開時は該当カードに残っていた旧選択をリセットする
+        if matches!(
+            self.shortcut_selected.as_ref(),
+            Some(ShortcutRowKey::Related(inst, _)) if *inst == instance_id
+        ) {
+            self.shortcut_selected = None;
+        }
+
+        // パネル開時に行アクション状態（お気に入り・プレイリスト・あとで見る）を同期する
+        self.refresh_related_video_actions(instance_id, cx);
+
+        let db = self.db.clone();
+        let innertube = Arc::clone(&self.innertube);
+        let ng = Arc::clone(&self.ng);
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    workflow::discovery::get_related(&video_id, &db, &innertube, &ng).await
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok(Ok(items)) => {
+                        let applied = view
+                            .cards
+                            .get_mut(&instance_id)
+                            .map(|e| e.related.apply_fetch_ok(gen, items))
+                            .unwrap_or(false);
+                        if applied {
+                            view.ensure_visible_related_thumbnails(cx);
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        let should_notify = view
+                            .cards
+                            .get_mut(&instance_id)
+                            .map(|e| e.related.apply_fetch_err(gen))
+                            .unwrap_or(false);
+                        if should_notify {
+                            let msg = e.to_string();
+                            view.push_toast(
+                                t_fmt(view.lang, "related.failed", &[("message", &msg)]),
+                                ToastKind::Danger,
+                                cx,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        let should_notify = view
+                            .cards
+                            .get_mut(&instance_id)
+                            .map(|e| e.related.apply_fetch_err(gen))
+                            .unwrap_or(false);
+                        if should_notify {
+                            let msg = e.to_string();
+                            view.push_toast(
+                                t_fmt(view.lang, "related.failed", &[("message", &msg)]),
+                                ToastKind::Danger,
+                                cx,
+                            );
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn refresh_all_open_related_video_actions(&mut self, cx: &mut Context<Self>) {
+        let open_ids: Vec<u32> = self
+            .cards
+            .iter()
+            .filter(|(_, e)| e.related.open)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in open_ids {
+            self.refresh_related_video_actions(id, cx);
+        }
+        if self.feed.initialized || self.active_tab == NavTab::Feed {
+            self.refresh_feed_video_actions(cx);
+        }
+        if self.search.session.initialized || self.active_tab == NavTab::Search {
+            self.refresh_search_video_actions(cx);
+        }
+    }
+
+    fn refresh_related_video_actions(&mut self, instance_id: u32, cx: &mut Context<Self>) {
+        let Some(entry) = self.cards.get_mut(&instance_id) else {
+            return;
+        };
+        let seq = entry.related.video_actions.begin_load();
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt.spawn(fetch_video_action_snapshot(db)).await;
+            if let Ok(Ok((fav_ids, playlists, wl_ids))) = res {
+                let _ = this.update(cx, |view, cx| {
+                    if let Some(entry) = view.cards.get_mut(&instance_id) {
+                        if entry
+                            .related
+                            .video_actions
+                            .apply_load(seq, fav_ids, playlists, wl_ids)
+                        {
+                            cx.notify();
+                        }
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn play_related_video(&mut self, video_id: String, cx: &mut Context<Self>) {
+        let players = Arc::clone(&self.players);
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    workflow::player::play_video(&video_id, true, None, None, None, &players, &db)
+                        .await
+                })
+                .await;
+            if let Ok(Err(e)) = res {
+                let msg = e.to_string();
+                let _ = this.update(cx, |view, cx| {
+                    view.push_toast(
+                        t_fmt(view.lang, "player.error", &[("message", &msg)]),
+                        ToastKind::Danger,
+                        cx,
+                    );
+                });
+            } else if let Err(e) = res {
+                let msg = e.to_string();
+                let _ = this.update(cx, |view, cx| {
+                    view.push_toast(
+                        t_fmt(view.lang, "player.error", &[("message", &msg)]),
+                        ToastKind::Danger,
+                        cx,
+                    );
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn block_related_channel(
+        &mut self,
+        instance_id: u32,
+        channel_id: String,
+        title: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .search
+            .session
+            .block_in_flight
+            .insert(channel_id.clone())
+        {
+            return;
+        }
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        let ch_id_req = channel_id.clone();
+        let title_req = title.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res =
+                rt.spawn(async move {
+                    workflow::filter::block_channel(&ch_id_req, &title_req, &db).await
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.search.session.block_in_flight.remove(&channel_id);
+                match res {
+                    Ok(Ok(())) => {
+                        let _ = instance_id;
+                        for entry in view.cards.values_mut() {
+                            entry.related.remove_channel(&channel_id);
+                        }
+                        view.feed.remove_channel_items(&channel_id);
+                        view.search.session.remove_blocked_channel(&channel_id);
+                        if should_close_context_menu_on_channel_block(
+                            view.context_menu.target.as_ref(),
+                            &channel_id,
+                        ) {
+                            view.close_video_context_menu(cx);
+                        }
+                        view.prune_shortcut_selection();
+                        view.push_toast(
+                            t_fmt(view.lang, "blocked.added", &[("title", &title)]),
+                            ToastKind::Info,
+                            cx,
+                        );
+                    }
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "blocked.addFailed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "blocked.addFailed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ---- 共有 VideoActions 操作（お気に入り・あとで見る・キュー・ライブ待機） ----
+
+    pub(super) fn toggle_favorite_for_source(
+        &mut self,
+        source: ContextMenuSource,
+        video: VideoRef,
+        currently_faved: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let vid = video.video_id.clone();
+        if !self.fav_in_flight.insert(vid.clone()) {
+            return;
+        }
+        let db = self.db.clone();
+        let meta_resolver = Arc::clone(&self.meta_resolver);
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = if currently_faved {
+                let vid_req = vid.clone();
+                rt.spawn(async move { workflow::library::favorite_remove(&vid_req, &db).await })
+                    .await
+            } else {
+                rt.spawn(async move {
+                    workflow::library::favorite_add(video, &db, &meta_resolver)
+                        .await
+                        .map(|()| None)
+                })
+                .await
+            };
+            let _ = this.update(cx, |view, cx| {
+                view.fav_in_flight.remove(&vid);
+                match res {
+                    Ok(Ok(removed_snapshot)) => {
+                        let next_faved = !currently_faved;
+                        let _ = source;
+                        let mut resync_ids = Vec::new();
+                        for (&id, card) in &mut view.cards {
+                            if card.related.open
+                                && card.related.video_actions.on_fav_change(&vid, next_faved)
+                            {
+                                resync_ids.push(id);
+                            }
+                        }
+                        for id in resync_ids {
+                            view.refresh_related_video_actions(id, cx);
+                        }
+                        if (view.feed.initialized || view.active_tab == NavTab::Feed)
+                            && view.feed.video_actions.on_fav_change(&vid, next_faved)
+                        {
+                            view.refresh_feed_video_actions(cx);
+                        }
+                        if (view.search.session.initialized || view.active_tab == NavTab::Search)
+                            && view
+                                .search
+                                .session
+                                .video_actions
+                                .on_fav_change(&vid, next_faved)
+                        {
+                            view.refresh_search_video_actions(cx);
+                        }
+                        if currently_faved {
+                            if let Some(snapshot) = removed_snapshot {
+                                view.push_toast_with_action(
+                                    t(view.lang, "library.favorite.removed").to_string(),
+                                    ToastKind::Info,
+                                    Some(t(view.lang, "library.undo").into()),
+                                    Some(ToastAction::RestoreFavorite(snapshot)),
+                                    NORMAL_TOAST_DURATION,
+                                    cx,
+                                );
+                            } else {
+                                view.push_toast(
+                                    t(view.lang, "library.favorite.removed").to_string(),
+                                    ToastKind::Info,
+                                    cx,
+                                );
+                            }
+                        } else {
+                            view.push_toast(
+                                t(view.lang, "library.favorite.added").to_string(),
+                                ToastKind::Info,
+                                cx,
+                            );
+                        }
+                        cx.notify();
+                    }
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "library.favorite.failed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "library.favorite.failed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn restore_favorite(&mut self, entry: FavoriteEntry, cx: &mut Context<Self>) {
+        let vid = entry.video_id.clone();
+        if !self.fav_in_flight.insert(vid.clone()) {
+            return;
+        }
+        let db = self.db.clone();
+        let meta_resolver = Arc::clone(&self.meta_resolver);
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    workflow::library::favorite_restore(entry, &db, &meta_resolver).await
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.fav_in_flight.remove(&vid);
+                match res {
+                    Ok(Ok(())) => {
+                        let mut resync_ids = Vec::new();
+                        for (&id, card) in &mut view.cards {
+                            if card.related.open
+                                && card.related.video_actions.on_fav_change(&vid, true)
+                            {
+                                resync_ids.push(id);
+                            }
+                        }
+                        for id in resync_ids {
+                            view.refresh_related_video_actions(id, cx);
+                        }
+                        if (view.feed.initialized || view.active_tab == NavTab::Feed)
+                            && view.feed.video_actions.on_fav_change(&vid, true)
+                        {
+                            view.refresh_feed_video_actions(cx);
+                        }
+                        if (view.search.session.initialized || view.active_tab == NavTab::Search)
+                            && view.search.session.video_actions.on_fav_change(&vid, true)
+                        {
+                            view.refresh_search_video_actions(cx);
+                        }
+                        view.push_toast(
+                            t(view.lang, "library.restored").to_string(),
+                            ToastKind::Success,
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "library.restoreFailed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "library.restoreFailed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn toggle_watch_later_for_source(
+        &mut self,
+        source: ContextMenuSource,
+        video: VideoRef,
+        currently_watch_later: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let vid = video.video_id.clone();
+        if !self.watch_later_in_flight.insert(vid.clone()) {
+            return;
+        }
+        let db = self.db.clone();
+        let meta_resolver = Arc::clone(&self.meta_resolver);
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = if currently_watch_later {
+                let vid_req = vid.clone();
+                rt.spawn(async move { workflow::library::watch_later_remove(&vid_req, &db).await })
+                    .await
+            } else {
+                rt.spawn(async move {
+                    workflow::library::watch_later_add(video, &db, &meta_resolver).await
+                })
+                .await
+            };
+            let _ = this.update(cx, |view, cx| {
+                view.watch_later_in_flight.remove(&vid);
+                match res {
+                    Ok(Ok(())) => {
+                        let next_wl = !currently_watch_later;
+                        let _ = source;
+                        let mut resync_ids = Vec::new();
+                        for (&id, card) in &mut view.cards {
+                            if card.related.open
+                                && card
+                                    .related
+                                    .video_actions
+                                    .on_watch_later_change(&vid, next_wl)
+                            {
+                                resync_ids.push(id);
+                            }
+                        }
+                        for id in resync_ids {
+                            view.refresh_related_video_actions(id, cx);
+                        }
+                        if (view.feed.initialized || view.active_tab == NavTab::Feed)
+                            && view.feed.video_actions.on_watch_later_change(&vid, next_wl)
+                        {
+                            view.refresh_feed_video_actions(cx);
+                        }
+                        if (view.search.session.initialized || view.active_tab == NavTab::Search)
+                            && view
+                                .search
+                                .session
+                                .video_actions
+                                .on_watch_later_change(&vid, next_wl)
+                        {
+                            view.refresh_search_video_actions(cx);
+                        }
+                        let msg_key = if currently_watch_later {
+                            "library.watchLater.removed"
+                        } else {
+                            "library.watchLater.added"
+                        };
+                        view.push_toast(t(view.lang, msg_key).to_string(), ToastKind::Info, cx);
+                        cx.notify();
+                    }
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "library.watchLater.failed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "library.watchLater.failed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 動画行からのキュー末尾追加（`MAX_QUEUE_ITEMS` 上限ガード `[PRG-002]`＋FIFO 永続化経路）。
+    pub(super) fn queue_add_video_ref(&mut self, video: VideoRef, cx: &mut Context<Self>) {
+        match self.queue_store.queue_add(&video) {
+            Ok(fx) => {
+                self.apply_queue_effects(fx, cx);
+                self.push_toast(t(self.lang, "queue.added").to_string(), ToastKind::Info, cx);
+            }
+            Err(_) => {
+                let max_s = MAX_QUEUE_ITEMS.to_string();
+                self.push_toast(
+                    t_fmt(self.lang, "queue.limitExceeded", &[("max", &max_s)]),
+                    ToastKind::Danger,
+                    cx,
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    /// 動画行からの「次に再生」追加（`MAX_QUEUE_ITEMS` 上限ガード `[PRG-002]`＋FIFO 永続化経路）。
+    pub(super) fn queue_play_next_video_ref(&mut self, video: VideoRef, cx: &mut Context<Self>) {
+        match self.queue_store.queue_play_next(&video) {
+            Ok(fx) => {
+                self.apply_queue_effects(fx, cx);
+                self.push_toast(
+                    t(self.lang, "queue.addedNext").to_string(),
+                    ToastKind::Info,
+                    cx,
+                );
+            }
+            Err(_) => {
+                let max_s = MAX_QUEUE_ITEMS.to_string();
+                self.push_toast(
+                    t_fmt(self.lang, "queue.limitExceeded", &[("max", &max_s)]),
+                    ToastKind::Danger,
+                    cx,
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_live_wait(
+        &mut self,
+        video: VideoRef,
+        currently_waiting: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let vid = video.video_id.clone();
+        if !self.live_wait_in_flight.insert(vid.clone()) {
+            return;
+        }
+        let title = video.title.clone();
+        let db = self.db.clone();
+        let ytapi = Arc::clone(&self.ytapi);
+        let innertube = Arc::clone(&self.innertube);
+        let live_wait = Arc::clone(&self.live_wait);
+        let event_sink = Arc::clone(&self.event_sink);
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            if currently_waiting {
+                let vid_req = vid.clone();
+                let res = rt
+                    .spawn(async move {
+                        workflow::livewait::live_wait_remove(&vid_req, &db, event_sink.as_ref())
+                            .await
+                    })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.live_wait_in_flight.remove(&vid);
+                    match res {
+                        Ok(Ok(())) => {
+                            view.push_toast(
+                                t(view.lang, "livewait.removed").to_string(),
+                                ToastKind::Info,
+                                cx,
+                            );
+                        }
+                        Ok(Err(e)) => {
+                            let msg = e.to_string();
+                            view.push_toast(
+                                t_fmt(view.lang, "livewait.removeFailed", &[("message", &msg)]),
+                                ToastKind::Danger,
+                                cx,
+                            );
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            view.push_toast(
+                                t_fmt(view.lang, "livewait.removeFailed", &[("message", &msg)]),
+                                ToastKind::Danger,
+                                cx,
+                            );
+                        }
+                    }
+                });
+            } else {
+                let res = rt
+                    .spawn(async move {
+                        workflow::livewait::live_wait_add(
+                            video,
+                            &db,
+                            &ytapi,
+                            &innertube,
+                            &live_wait,
+                            event_sink.as_ref(),
+                        )
+                        .await
+                    })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.live_wait_in_flight.remove(&vid);
+                    match res {
+                        Ok(Ok(outcome)) => {
+                            let key = wait_add_outcome_key(&outcome);
+                            let msg = t_fmt(view.lang, key, &[("title", &title)]);
+                            if matches!(outcome, LiveWaitAddOutcome::Live) {
+                                view.push_toast_with_action(
+                                    msg,
+                                    ToastKind::Info,
+                                    Some(t(view.lang, "livewait.playNow").into()),
+                                    Some(ToastAction::PlayVideo(vid.clone())),
+                                    NORMAL_TOAST_DURATION,
+                                    cx,
+                                );
+                            } else {
+                                view.push_toast(msg, ToastKind::Info, cx);
+                            }
+                        }
+                        Ok(Err(e)) => {
+                            let msg = e.to_string();
+                            view.push_toast(
+                                t_fmt(view.lang, "livewait.addFailed", &[("message", &msg)]),
+                                ToastKind::Danger,
+                                cx,
+                            );
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            view.push_toast(
+                                t_fmt(view.lang, "livewait.addFailed", &[("message", &msg)]),
+                                ToastKind::Danger,
+                                cx,
+                            );
+                        }
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn play_video_from_toast(&mut self, video_id: String, cx: &mut Context<Self>) {
+        let players = Arc::clone(&self.players);
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    workflow::player::play_video(&video_id, false, None, None, None, &players, &db)
+                        .await
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(Ok(_)) => {
+                    view.switch_tab(NavTab::Play, cx);
+                    cx.notify();
+                }
+                Ok(Err(e)) => {
+                    let msg = e.to_string();
+                    view.push_toast(
+                        t_fmt(view.lang, "player.error", &[("message", &msg)]),
+                        ToastKind::Danger,
+                        cx,
+                    );
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    view.push_toast(
+                        t_fmt(view.lang, "player.error", &[("message", &msg)]),
+                        ToastKind::Danger,
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    // ---- 共有 VideoContextMenu 操作 ----
+
+    pub(super) fn open_video_context_menu(
+        &mut self,
+        video: VideoRef,
+        anchor_x: f32,
+        anchor_y: f32,
+        source: ContextMenuSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.blur_any_focused_text_input(window, cx);
+        self.feed.close_dropdown();
+        self.context_menu.open_at(
+            video,
+            anchor_x,
+            anchor_y,
+            ContextMenuTrigger::RowRightClick,
+            source,
+        );
+        self.context_menu
+            .input
+            .update(cx, |i, cx| i.set_text("", cx));
+        cx.notify();
+    }
+
+    pub(super) fn toggle_video_context_menu_from_button(
+        &mut self,
+        trigger_key: String,
+        video: VideoRef,
+        anchor: (f32, f32),
+        source: ContextMenuSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.blur_any_focused_text_input(window, cx);
+        self.feed.close_dropdown();
+        let _opened =
+            self.context_menu
+                .toggle_from_button(trigger_key, video, anchor.0, anchor.1, source);
+        self.context_menu
+            .input
+            .update(cx, |i, cx| i.set_text("", cx));
+        cx.notify();
+    }
+
+    pub(super) fn close_video_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.context_menu.is_open() {
+            self.context_menu.close();
+            self.context_menu
+                .input
+                .update(cx, |i, cx| i.set_text("", cx));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn close_feed_dropdown(&mut self, cx: &mut Context<Self>) {
+        if self.feed.close_dropdown() {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn close_context_menu_if_source_card(
+        &mut self,
+        instance_id: u32,
+        cx: &mut Context<Self>,
+    ) {
+        let should_close = matches!(
+            self.context_menu.target.as_ref(),
+            Some(target)
+                if matches!(
+                    target.source,
+                    ContextMenuSource::RelatedPanel {
+                        instance_id: src_id,
+                    } if src_id == instance_id
+                )
+        );
+        if should_close {
+            self.close_video_context_menu(cx);
+        }
+    }
+
+    pub(super) fn playlists_for_context_menu_source(
+        &self,
+        source: ContextMenuSource,
+    ) -> Vec<Playlist> {
+        match source {
+            ContextMenuSource::RelatedPanel { instance_id } => self
+                .cards
+                .get(&instance_id)
+                .map(|e| e.related.video_actions.playlists.clone())
+                .unwrap_or_default(),
+            ContextMenuSource::Feed => self.feed.video_actions.playlists.clone(),
+            ContextMenuSource::Search => self.search.session.video_actions.playlists.clone(),
+        }
+    }
+
+    fn on_context_menu_playlist_added(
+        &mut self,
+        _source: ContextMenuSource,
+        cx: &mut Context<Self>,
+    ) {
+        let resync_ids: Vec<u32> = self
+            .cards
+            .iter()
+            .filter(|(_, e)| e.related.open && e.related.video_actions.on_playlist_added())
+            .map(|(&id, _)| id)
+            .collect();
+        for id in resync_ids {
+            self.refresh_related_video_actions(id, cx);
+        }
+        if (self.feed.initialized || self.active_tab == NavTab::Feed)
+            && self.feed.video_actions.on_playlist_added()
+        {
+            self.refresh_feed_video_actions(cx);
+        }
+        if (self.search.session.initialized || self.active_tab == NavTab::Search)
+            && self.search.session.video_actions.on_playlist_added()
+        {
+            self.refresh_search_video_actions(cx);
+        }
+    }
+
+    pub(super) fn context_menu_select_playlist(
+        &mut self,
+        playlist_id: i64,
+        playlist_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.context_menu.submitting {
+            return;
+        }
+        let Some(target) = self.context_menu.target.clone() else {
+            return;
+        };
+        let menu_gen = self.context_menu.session_gen;
+        self.context_menu.submitting = true;
+        cx.notify();
+
+        let db = self.db.clone();
+        let meta_resolver = Arc::clone(&self.meta_resolver);
+        let rt = self.rt_handle.clone();
+        let video = target.video;
+        let source = target.source;
+
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    workflow::playlist::playlist_add(playlist_id, video, &db, &meta_resolver).await
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.context_menu.submitting = false;
+                match res {
+                    Ok(Ok(())) => {
+                        view.push_toast(
+                            t_fmt(
+                                view.lang,
+                                "library.playlist.added",
+                                &[("name", &playlist_name)],
+                            ),
+                            ToastKind::Success,
+                            cx,
+                        );
+                        finish_playlist_add_with(
+                            &mut (&mut *view, &mut *cx),
+                            playlist_id,
+                            Some(|(v, cx): &mut (&mut ShellView, &mut Context<ShellView>)| {
+                                if v.context_menu.session_gen == menu_gen {
+                                    v.close_video_context_menu(cx);
+                                }
+                            }),
+                            Some(
+                                |(v, cx): &mut (&mut ShellView, &mut Context<ShellView>),
+                                 _pl_id| {
+                                    v.on_context_menu_playlist_added(source, cx);
+                                },
+                            ),
+                        );
+                    }
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(
+                                view.lang,
+                                "library.playlist.addFailed",
+                                &[("message", &msg)],
+                            ),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(
+                                view.lang,
+                                "library.playlist.addFailed",
+                                &[("message", &msg)],
+                            ),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn context_menu_create_and_add(&mut self, cx: &mut Context<Self>) {
+        if self.context_menu.submitting {
+            return;
+        }
+        let name = self.context_menu.input.read(cx).text().trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let Some(target) = self.context_menu.target.clone() else {
+            return;
+        };
+        let menu_gen = self.context_menu.session_gen;
+        self.context_menu.submitting = true;
+        cx.notify();
+
+        let db = self.db.clone();
+        let meta_resolver = Arc::clone(&self.meta_resolver);
+        let rt = self.rt_handle.clone();
+        let video = target.video;
+        let source = target.source;
+
+        cx.spawn(async move |this, cx| {
+            // 作成と初回動画追加を単一トランザクションで原子実行し、`.await` 越えの整数 ID 競合を防ぐ（[PRG-001]）
+            let res = rt
+                .spawn(async move {
+                    workflow::playlist::playlist_create_and_add(&name, video, &db, &meta_resolver)
+                        .await
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.context_menu.submitting = false;
+                match res {
+                    Ok(Ok(pl)) => {
+                        let pl_id = pl.id;
+                        let pl_name = pl.name.clone();
+                        for card in view.cards.values_mut() {
+                            if card.related.open {
+                                let _ = card.related.video_actions.on_playlist_created(pl.clone());
+                            }
+                        }
+                        if view.feed.initialized || view.active_tab == NavTab::Feed {
+                            let _ = view.feed.video_actions.on_playlist_created(pl.clone());
+                        }
+                        if view.search.session.initialized || view.active_tab == NavTab::Search {
+                            let _ = view
+                                .search
+                                .session
+                                .video_actions
+                                .on_playlist_created(pl.clone());
+                        }
+                        view.push_toast(
+                            t_fmt(view.lang, "library.playlist.added", &[("name", &pl_name)]),
+                            ToastKind::Success,
+                            cx,
+                        );
+                        finish_playlist_add_with(
+                            &mut (&mut *view, &mut *cx),
+                            pl_id,
+                            Some(|(v, cx): &mut (&mut ShellView, &mut Context<ShellView>)| {
+                                if v.context_menu.session_gen == menu_gen {
+                                    v.close_video_context_menu(cx);
+                                }
+                            }),
+                            Some(
+                                |(v, cx): &mut (&mut ShellView, &mut Context<ShellView>), _id| {
+                                    v.on_context_menu_playlist_added(source, cx);
+                                },
+                            ),
+                        );
+                    }
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(
+                                view.lang,
+                                "library.playlist.createFailed",
+                                &[("message", &msg)],
+                            ),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(
+                                view.lang,
+                                "library.playlist.createFailed",
+                                &[("message", &msg)],
+                            ),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
