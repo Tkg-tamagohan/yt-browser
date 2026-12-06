@@ -49,6 +49,8 @@ pub enum ActionsPlacement {
     /// メタ情報の下段。
     #[default]
     Below,
+    /// サムネイル＋メタ領域の下段（狭い幅向けに全幅折り返し）。
+    FullWidthBelow,
     /// 行の右端（縦中央揃え）。
     Side,
 }
@@ -307,17 +309,40 @@ pub fn video_row(props: VideoRowProps, slots: VideoRowSlots) -> impl IntoElement
     let mut row = div()
         .id(props.id)
         .w_full()
-        .flex()
-        .flex_row()
-        .gap(px(gap))
         .py(px(pad_y))
         .px(px(6.0))
         .rounded_sm();
 
-    if props.actions_placement == ActionsPlacement::Side {
-        row = row.items_center();
+    if props.actions_placement == ActionsPlacement::FullWidthBelow {
+        let mut top_row = div().w_full().flex().flex_row().items_start().gap(px(gap));
+        if let Some(leading) = slots.leading {
+            top_row = top_row.child(leading);
+        }
+        top_row = top_row.child(thumb_box).child(meta);
+        row = row
+            .flex()
+            .flex_col()
+            .gap(px(if props.dense { 4.0 } else { 6.0 }))
+            .child(top_row);
+        if let Some(actions_el) = actions.take() {
+            row = row.child(div().w_full().min_w_0().child(actions_el));
+        }
     } else {
-        row = row.items_start();
+        row = row.flex().flex_row().gap(px(gap));
+        if props.actions_placement == ActionsPlacement::Side {
+            row = row.items_center();
+        } else {
+            row = row.items_start();
+        }
+        if let Some(leading) = slots.leading {
+            row = row.child(leading);
+        }
+        row = row.child(thumb_box).child(meta);
+        if props.actions_placement == ActionsPlacement::Side {
+            if let Some(actions_el) = actions.take() {
+                row = row.child(div().flex_shrink_0().child(actions_el));
+            }
+        }
     }
 
     if !props.dense && !props.hide_bottom_border {
@@ -329,18 +354,6 @@ pub fn video_row(props: VideoRowProps, slots: VideoRowSlots) -> impl IntoElement
             .bg(theme.bg_highlight)
             .border_l_2()
             .border_color(theme.accent);
-    }
-
-    if let Some(leading) = slots.leading {
-        row = row.child(leading);
-    }
-
-    row = row.child(thumb_box).child(meta);
-
-    if props.actions_placement == ActionsPlacement::Side {
-        if let Some(actions_el) = actions.take() {
-            row = row.child(div().flex_shrink_0().child(actions_el));
-        }
     }
 
     if let Some(on_ctx) = slots.on_context_menu {

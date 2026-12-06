@@ -153,7 +153,10 @@ pub fn video_actions(
         .child("＋");
 
     let mut row = div()
+        .max_w_full()
+        .min_w_0()
         .flex()
+        .flex_wrap()
         .items_center()
         .gap_1()
         .child(action_chip(

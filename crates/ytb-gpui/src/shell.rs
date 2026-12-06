@@ -103,9 +103,10 @@ use crate::pages::feed::{
     FEED_THUMB_PREFETCH_WINDOW,
 };
 use crate::pages::search::{
-    render_search_load_more_row, render_search_page, render_search_row, search_virtual_row_height,
-    SearchClickCb, SearchPageCallbacks, SearchPageState, SearchRowCallbacks, SearchRowRenderCtx,
-    SEARCH_PREFETCH_BUCKET_SIZE, SEARCH_THUMB_PREFETCH_WINDOW,
+    render_search_load_more_row, render_search_page, render_search_row, search_is_narrow_layout,
+    search_virtual_row_height, SearchClickCb, SearchPageCallbacks, SearchPageState,
+    SearchRowCallbacks, SearchRowRenderCtx, SEARCH_PREFETCH_BUCKET_SIZE,
+    SEARCH_THUMB_PREFETCH_WINDOW,
 };
 use crate::platform;
 use crate::platform::paths::AppPaths;
@@ -5974,10 +5975,15 @@ impl ShellView {
         }
     }
 
-    fn render_search_tab(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_search_tab(
+        &mut self,
+        viewport_width: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let query_non_empty = !self.search.query_input.read(cx).text().trim().is_empty();
         let row_callbacks = self.search_row_callbacks(cx);
-        let row_height = search_virtual_row_height(self.density);
+        let narrow = search_is_narrow_layout(viewport_width, self.queue_store.panel_open);
+        let row_height = search_virtual_row_height(self.density, narrow);
 
         let e_load_more = cx.entity().clone();
         let on_load_more: SearchClickCb = Rc::new(move |_, cx| {
@@ -6042,6 +6048,7 @@ impl ShellView {
                                 &render_ctx,
                                 &row_cbs_vlist,
                                 Some(row_height),
+                                narrow,
                             ));
                         } else if this.search.session.pagination.has_more && idx == results_len {
                             out.push(render_search_load_more_row(
@@ -8155,7 +8162,7 @@ impl Render for ShellView {
         let body = match self.active_tab {
             NavTab::Play => self.render_play_tab(cx).into_any_element(),
             NavTab::Feed => self.render_feed_tab(vp_w, vp_h, cx).into_any_element(),
-            NavTab::Search => self.render_search_tab(cx).into_any_element(),
+            NavTab::Search => self.render_search_tab(vp_w, cx).into_any_element(),
             NavTab::Settings => self.render_settings_placeholder(cx).into_any_element(),
             other => self.render_coming_soon(other).into_any_element(),
         };
