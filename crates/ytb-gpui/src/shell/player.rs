@@ -250,9 +250,11 @@ impl ShellView {
             need_channel_fetch = true;
         }
 
-        if let Some(prev_vid) = prev_video_for_chat {
-            self.cleanup_chat_panel(instance_id, Some(&prev_vid));
-        }
+        self.reconcile_chat_panel_on_player_state(
+            instance_id,
+            prev_video_for_chat.as_deref(),
+            &video_id,
+        );
 
         if need_channel_fetch {
             self.fetch_playing_channel(instance_id, video_id.clone(), cx);

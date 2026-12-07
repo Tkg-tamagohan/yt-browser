@@ -29,9 +29,10 @@ use crate::components::chat_list::{render_chat_list, ChatListOptions};
 use crate::components::toast::ToastKind;
 use crate::i18n::{t, t_fmt};
 use crate::logic::chat::{
-    compact_chat_buffer, enqueue_chat_events, plan_chat_panel_cleanup, push_buffered_chat_events,
-    reset_chat_buffer, resolve_popup_window_placement, should_accept_open_panel, ChatBufferState,
-    ChatPanelCleanupPlan, PopupDisplayPrefs, CHAT_BATCH_WINDOW_MS, CHAT_CAP,
+    compact_chat_buffer, enqueue_chat_events, plan_chat_panel_cleanup, plan_chat_panel_reconcile,
+    push_buffered_chat_events, reset_chat_buffer, resolve_popup_window_placement,
+    should_accept_open_panel, ChatBufferState, ChatPanelCleanupPlan, PopupDisplayPrefs,
+    CHAT_BATCH_WINDOW_MS, CHAT_CAP,
 };
 use crate::pages::chat_popup::{ChatPopupInit, ChatPopupView};
 
@@ -65,24 +66,8 @@ impl ShellView {
         _video_id: String,
         cx: &mut Context<Self>,
     ) {
-        if let Some(open_vid) = self
-            .chat_panels
-            .get(&instance_id)
-            .filter(|p| p.open)
-            .map(|p| p.video_id.clone())
-        {
-            if let Some(panel) = self.chat_panels.get_mut(&instance_id) {
-                panel.flush_task = None;
-                panel.open = false;
-                panel.status = None;
-            }
-            let _ = workflow::chat::chat_stop(&open_vid, Some(instance_id), &self.chat_poller);
-            cx.notify();
-            return;
-        }
-
-        // 連続再生遷移（continued_video_id）直後の未更新カードから旧動画 ID で起動しないよう、
-        // PlayerManager 上の現在再生中動画 ID を正として検証・採用する
+        // 連続再生遷移（continued_video_id）直後や switch 後の不整合を避けるため、
+        // 先に PlayerManager 上の現在再生中動画 ID を正として解決する
         let Some(target_vid) = self
             .players
             .list()
@@ -90,10 +75,29 @@ impl ShellView {
             .find(|p| p.instance_id == instance_id)
             .map(|p| p.video_id)
         else {
+            // プレイヤー終了済みなら残存パネルがあれば破棄・解放して終了する
+            self.cleanup_chat_panel(instance_id, None);
+            cx.notify();
             return;
         };
 
-        // 同一インスタンスに別動画のパネルが残っていれば先に破棄・解放する
+        // 現在再生中動画と一致するパネルが開いている場合のみ「閉じる」として扱う
+        if self
+            .chat_panels
+            .get(&instance_id)
+            .is_some_and(|p| p.open && p.video_id == target_vid)
+        {
+            if let Some(panel) = self.chat_panels.get_mut(&instance_id) {
+                panel.flush_task = None;
+                panel.open = false;
+                panel.status = None;
+            }
+            let _ = workflow::chat::chat_stop(&target_vid, Some(instance_id), &self.chat_poller);
+            cx.notify();
+            return;
+        }
+
+        // 同一インスタンスに別動画のパネルが残っていれば先に破棄・解放してから target_vid を開く
         if let Some(prev_vid) = self
             .chat_panels
             .get(&instance_id)
@@ -502,12 +506,9 @@ impl ShellView {
 
     pub(super) fn handle_chat_reset(&mut self, reset: ChatReset, cx: &mut Context<Self>) {
         let mut changed = false;
-        for (&inst, panel) in &mut self.chat_panels {
-            let card_matches = self
-                .cards
-                .get(&inst)
-                .is_some_and(|c| c.state.video_id == reset.video_id);
-            if card_matches || panel.video_id == reset.video_id {
+        for panel in self.chat_panels.values_mut() {
+            // 遷移窓中の旧カード video_id 宛てリセットで新動画パネルを消去しないよう panel.video_id 一致のみ対象にする
+            if panel.video_id == reset.video_id {
                 panel.flush_task = None;
                 reset_chat_buffer(&mut panel.buffer);
                 changed = true;
@@ -565,6 +566,39 @@ impl ShellView {
         panel.status = None;
         panel.scroll_handle.scroll_to_bottom();
         cx.notify();
+    }
+
+    /// `upsert_player_state` 到着時に、遷移窓中の `PlayerManager::switch`（第三動画・元動画復帰）を含む
+    /// 不整合パネルを掃除し、旧動画の利用者を確実に解放する。
+    pub(super) fn reconcile_chat_panel_on_player_state(
+        &mut self,
+        instance_id: u32,
+        prev_card_video_id: Option<&str>,
+        current_state_video_id: &str,
+    ) {
+        let existing_panel_vid = self
+            .chat_panels
+            .get(&instance_id)
+            .map(|p| p.video_id.clone());
+        let player_matches_existing_panel = existing_panel_vid.as_deref().is_some_and(|vid| {
+            self.players
+                .position_of_instance(instance_id, vid)
+                .is_some()
+        });
+        let plan = plan_chat_panel_reconcile(
+            existing_panel_vid.as_deref(),
+            prev_card_video_id,
+            current_state_video_id,
+            player_matches_existing_panel,
+        );
+        if plan.remove_panel {
+            if let Some(mut removed) = self.chat_panels.remove(&instance_id) {
+                removed.flush_task = None;
+            }
+        }
+        for vid in plan.release_video_ids {
+            let _ = workflow::chat::chat_stop(&vid, Some(instance_id), &self.chat_poller);
+        }
     }
 
     /// 動画切替・プレイヤー終了・閉鎖時に旧動画の未フラッシュタイマーとバッファを破棄し、

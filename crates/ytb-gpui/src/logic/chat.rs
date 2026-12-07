@@ -403,6 +403,51 @@ pub fn should_accept_open_panel(
     card_exists && (card_video_id == Some(target_video_id) || player_matches_video)
 }
 
+/// `upsert_player_state` 受信時のチャットパネル整合計画。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatPanelReconcilePlan {
+    /// 既存パネルが現在の再生動画と一致せず、かつ `PlayerManager` 側でも終了・切替済みなら `true`。
+    pub remove_panel: bool,
+    /// `ChatPoller::release`（`chat_stop`）すべき旧動画 ID 群（重複なし）。
+    pub release_video_ids: Vec<String>,
+}
+
+/// `upsert_player_state` 到着時のチャットパネル整合判定（純粋関数）。
+///
+/// - 既存パネルが `current_state_video_id` と異なり、かつ `player_matches_existing_panel == false`
+///   （`PlayerManager::switch` 等で既に別動画へ切り替わっている）ならパネルを削除してその動画 ID を解放する。
+///   これにより `vid_A -> vid_B (遷移窓) -> vid_C` と `vid_A -> vid_B (遷移窓) -> vid_A` の双方で
+///   `vid_B` の `panel:<id>` リークを防ぐ。
+/// - 遅延到着した旧 `player://state(vid_A)` の場合は `player_matches_existing_panel == true` のため
+///   新動画 `vid_B` のパネルを誤破棄しない。
+/// - `prev_card_video_id` が `current_state_video_id` と異なれば旧動画 ID の利用者も漏れなく解放する。
+pub fn plan_chat_panel_reconcile(
+    existing_panel_video_id: Option<&str>,
+    prev_card_video_id: Option<&str>,
+    current_state_video_id: &str,
+    player_matches_existing_panel: bool,
+) -> ChatPanelReconcilePlan {
+    let mut remove_panel = false;
+    let mut release_video_ids: Vec<String> = Vec::new();
+    if let Some(panel_vid) = existing_panel_video_id {
+        if panel_vid != current_state_video_id && !player_matches_existing_panel {
+            remove_panel = true;
+            release_video_ids.push(panel_vid.to_string());
+        }
+    }
+    if let Some(prev_vid) = prev_card_video_id {
+        if prev_vid != current_state_video_id
+            && !release_video_ids.iter().any(|vid| vid == prev_vid)
+        {
+            release_video_ids.push(prev_vid.to_string());
+        }
+    }
+    ChatPanelReconcilePlan {
+        remove_panel,
+        release_video_ids,
+    }
+}
+
 /// `cleanup_chat_panel` の実行計画。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChatPanelCleanupPlan {
@@ -792,6 +837,70 @@ mod tests {
         assert_eq!(
             plan_chat_panel_cleanup(None, None, None),
             ChatPanelCleanupPlan::Noop
+        );
+    }
+
+    /// CH-10: `plan_chat_panel_reconcile` は遷移窓中の `switch`（第三動画・元動画復帰）と遅延旧 state を正しく区別する。
+    #[test]
+    fn ch_10_reconcile_handles_transition_window_switch_and_delayed_state() {
+        // 1. 通常切替 (A -> B, panel=A): A を削除・解放
+        assert_eq!(
+            plan_chat_panel_reconcile(
+                Some("vidA0000001"),
+                Some("vidA0000001"),
+                "vidB0000002",
+                false
+            ),
+            ChatPanelReconcilePlan {
+                remove_panel: true,
+                release_video_ids: vec!["vidA0000001".to_string()],
+            }
+        );
+
+        // 2. 遷移窓で B パネル先行展開後に初回 state(B) 到着: B は維持し旧 A のみ解放
+        assert_eq!(
+            plan_chat_panel_reconcile(
+                Some("vidB0000002"),
+                Some("vidA0000001"),
+                "vidB0000002",
+                true
+            ),
+            ChatPanelReconcilePlan {
+                remove_panel: false,
+                release_video_ids: vec!["vidA0000001".to_string()],
+            }
+        );
+
+        // 3. 遷移窓 (A -> B) で B パネル展開後、初回 state(B) 前に switch(C) 到着: B を削除し B・A 双方を解放
+        assert_eq!(
+            plan_chat_panel_reconcile(
+                Some("vidB0000002"),
+                Some("vidA0000001"),
+                "vidC0000003",
+                false
+            ),
+            ChatPanelReconcilePlan {
+                remove_panel: true,
+                release_video_ids: vec!["vidB0000002".to_string(), "vidA0000001".to_string()],
+            }
+        );
+
+        // 4. 遷移窓 (A -> B) で B パネル展開後、初回 state(B) 前に元動画 switch(A) へ復帰 (prev=None): B を削除・解放
+        assert_eq!(
+            plan_chat_panel_reconcile(Some("vidB0000002"), None, "vidA0000001", false),
+            ChatPanelReconcilePlan {
+                remove_panel: true,
+                release_video_ids: vec!["vidB0000002".to_string()],
+            }
+        );
+
+        // 5. 遷移窓 (A -> B) で B パネル展開中（PlayerManager は B）に遅延した旧 state(A) 到着: B を保護
+        assert_eq!(
+            plan_chat_panel_reconcile(Some("vidB0000002"), None, "vidA0000001", true),
+            ChatPanelReconcilePlan {
+                remove_panel: false,
+                release_video_ids: Vec::new(),
+            }
         );
     }
 }
