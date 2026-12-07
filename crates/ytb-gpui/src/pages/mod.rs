@@ -8,3 +8,4 @@ pub mod chat_popup;
 pub mod feed;
 pub mod library;
 pub mod search;
+pub mod settings;

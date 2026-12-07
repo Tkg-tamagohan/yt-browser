@@ -14,14 +14,16 @@ use ytb_core::util::setting_off_disabled;
 use ytb_core::workflow;
 
 use crate::components::toast::{ToastAction, ToastKind};
-use crate::i18n::{t, t_fmt};
+use crate::i18n::{t, t_fmt, Language, SETTING_UI_LANGUAGE};
 use crate::logic::deeplink::{parse_open_url, OpenTarget};
 use crate::logic::feed::{player_navigate_on_play, SETTING_PLAYER_NAVIGATE_ON_PLAY};
 use crate::logic::livewait::format_wait_status_toast;
 use crate::logic::playback_error::{
     resolve_playback_error_notice, PlaybackErrorActionKind, PLAYBACK_ERROR_TOAST_DURATION,
 };
+use crate::logic::settings::{ui_confirm_unsaved_enabled, SETTING_UI_CONFIRM_UNSAVED};
 use crate::logic::shortcuts::{shortcuts_enabled, SETTING_UI_SHORTCUTS};
+use crate::theme::{Density, ThemeMode, SETTING_UI_DENSITY, SETTING_UI_THEME};
 
 use super::{
     ChatOpenPanelEvent, NavTab, PlayerIdEvent, ShellView, SponsorSegmentsEvent, SponsorSkippedEvent,
@@ -230,20 +232,13 @@ impl ShellView {
             "settings://changed" => {
                 if let Ok(ev) = serde_json::from_value::<SettingChanged>(payload) {
                     if ev.key == SETTING_PIP_DEFAULT {
+                        self.pip_default_req = self.pip_default_req.wrapping_add(1);
                         self.pip_default = pip_default_enabled(Some(ev.value));
                         cx.notify();
                     } else if ev.key == SETTING_SHOW_SEGMENTS {
-                        self.sponsor_show_segments = setting_off_disabled(Some(ev.value));
-                        let theme = self.theme;
-                        let show = self.sponsor_show_segments;
-                        for entry in self.cards.values() {
-                            let pos = entry.state.position;
-                            let dur = entry.state.duration;
-                            entry.seek_bar.update(cx, |sb, cx| {
-                                sb.update_state(pos, dur, theme, show, cx);
-                            });
-                        }
-                        cx.notify();
+                        self.sponsor_show_segments_req =
+                            self.sponsor_show_segments_req.wrapping_add(1);
+                        self.apply_sponsor_show_segments(setting_off_disabled(Some(ev.value)), cx);
                     } else if ev.key == SETTING_UI_SHORTCUTS {
                         self.shortcuts_event_seen = true;
                         self.shortcuts_req = self.shortcuts_req.wrapping_add(1);
@@ -256,6 +251,19 @@ impl ShellView {
                         self.navigate_on_play_event_seen = true;
                         self.navigate_on_play_req = self.navigate_on_play_req.wrapping_add(1);
                         self.navigate_on_play = player_navigate_on_play(Some(&ev.value));
+                    } else if ev.key == SETTING_UI_THEME {
+                        self.ui_theme_req = self.ui_theme_req.wrapping_add(1);
+                        self.apply_theme_mode(ThemeMode::from_setting(Some(&ev.value)), cx);
+                    } else if ev.key == SETTING_UI_DENSITY {
+                        self.ui_density_req = self.ui_density_req.wrapping_add(1);
+                        self.apply_density(Density::from_setting(Some(&ev.value)), cx);
+                    } else if ev.key == SETTING_UI_LANGUAGE {
+                        self.ui_lang_req = self.ui_lang_req.wrapping_add(1);
+                        self.apply_language(Language::from_setting(Some(&ev.value)), cx);
+                    } else if ev.key == SETTING_UI_CONFIRM_UNSAVED {
+                        self.confirm_unsaved_req = self.confirm_unsaved_req.wrapping_add(1);
+                        self.confirm_unsaved = ui_confirm_unsaved_enabled(Some(&ev.value));
+                        cx.notify();
                     }
                 }
             }

@@ -1,0 +1,644 @@
+//! `/settings` 設定画面の非同期読込・保存（`onCommitted` 不変条件）・離脱確認・描画ハンドラ（`ShellView` の実装分割）。
+//!
+//! 兄弟モジュールへの直接参照を避け、`shell/mod.rs` の共通型および `self.*` 経由で連携する。
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use gpui::{Context, IntoElement, Window};
+use ytb_core::model::PlayerAction;
+use ytb_core::mpv::MpvError;
+use ytb_core::workflow;
+
+use crate::components::toast::ToastKind;
+use crate::i18n::{t, t_fmt};
+use crate::logic::settings::{
+    apply_committed_field, build_save_plan, parse_settings_form_state,
+    should_confirm_unsaved_leave, CommittedField, SETTING_KEYS,
+};
+use crate::pages::settings::{render_settings_page, render_unsaved_leave_modal, SettingsCallbacks};
+
+use super::{NavTab, ShellView};
+
+impl ShellView {
+    /// `/settings` タブ表示時に未初期化なら全 37 設定をロードし、モニター一覧・API 状態・依存診断を更新する。
+    pub(super) fn settings_on_enter(&mut self, cx: &mut Context<Self>) {
+        self.settings.monitors = self.monitor_provider.list_monitors();
+        self.settings.ytapi_status = Some(workflow::system::ytapi_status(&self.ytapi));
+        if self.deps_list.is_empty() && !self.deps_loading {
+            self.refresh_deps_status(cx);
+        }
+        if !self.settings.initialized {
+            self.settings_load_all(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// DB から `/settings` 対象の全 37 設定を非同期読込する。
+    pub(super) fn settings_load_all(&mut self, cx: &mut Context<Self>) {
+        self.settings.load_req = self.settings.load_req.wrapping_add(1);
+        let req = self.settings.load_req;
+        self.settings.loading = true;
+        self.settings.set_form_inputs_disabled(true, cx);
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        let monitor_provider = self.monitor_provider.clone();
+        let ytapi = self.ytapi.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = rt
+                .spawn_blocking(move || {
+                    let mut values = HashMap::with_capacity(SETTING_KEYS.len());
+                    for &key in SETTING_KEYS {
+                        let v = db.setting_get(key).ok().flatten();
+                        values.insert(key.to_string(), v);
+                    }
+                    let monitors = monitor_provider.list_monitors();
+                    let ytapi_status = workflow::system::ytapi_status(&ytapi);
+                    (values, monitors, ytapi_status)
+                })
+                .await;
+
+            let Ok((values, monitors, ytapi_status)) = result else {
+                let _ = this.update(cx, |view, cx| {
+                    if view.settings.load_req == req {
+                        view.settings.loading = false;
+                        if !view.settings.saving {
+                            view.settings.set_form_inputs_disabled(false, cx);
+                        }
+                        cx.notify();
+                    }
+                });
+                return;
+            };
+
+            let parsed = parse_settings_form_state(&values);
+            let _ = this.update(cx, |view, cx| {
+                if view.settings.load_req != req {
+                    return;
+                }
+                view.settings.initialized = true;
+                view.settings.loading = false;
+                view.settings.monitors = monitors;
+                view.settings.ytapi_status = Some(ytapi_status);
+                view.settings.form = parsed.clone();
+                view.settings.saved_snapshot = parsed;
+                view.settings.sync_inputs_from_form(cx);
+                if !view.settings.saving {
+                    view.settings.set_form_inputs_disabled(false, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// `/settings` に未保存変更があるか判定する。
+    pub(super) fn settings_has_unsaved_changes(&self) -> bool {
+        !self.settings.changes(self.lang).is_empty()
+    }
+
+    /// ナビゲーションバーからのタブ切替要求（未保存離脱確認モーダル対応）。
+    pub(super) fn request_switch_tab(
+        &mut self,
+        tab: NavTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if should_confirm_unsaved_leave(
+            self.settings.loading,
+            self.confirm_unsaved,
+            self.settings_has_unsaved_changes(),
+            self.active_tab == NavTab::Settings,
+            tab == NavTab::Settings,
+        ) {
+            self.blur_any_focused_text_input(window, cx);
+            self.close_video_context_menu(cx);
+            self.close_feed_dropdown(cx);
+            self.settings_leave_target = Some(tab);
+            window.focus(&self.settings_leave_modal_focus);
+            cx.notify();
+            return;
+        }
+        self.switch_tab(tab, cx);
+        cx.notify();
+    }
+
+    /// 未保存変更を保存済みスナップショットへ戻す。
+    pub(super) fn settings_reset_changes(&mut self, cx: &mut Context<Self>) {
+        if self.settings.loading || self.settings.saving {
+            return;
+        }
+        self.settings.form = self.settings.saved_snapshot.clone();
+        self.settings.ytapi_test_result = None;
+        self.settings.sync_inputs_from_form(cx);
+        cx.notify();
+    }
+
+    /// 未保存離脱確認モーダルをキャンセルして `/settings` に留まる。
+    pub(super) fn settings_cancel_leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.saving {
+            return;
+        }
+        if self.settings_leave_target.is_some() {
+            self.settings_leave_target = None;
+            window.blur();
+            self.clear_all_text_input_marked_text(cx);
+            cx.notify();
+        }
+    }
+
+    /// 未保存変更を破棄して保留先タブへ移動する。
+    pub(super) fn settings_discard_and_leave(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.saving {
+            return;
+        }
+        let Some(target) = self.settings_leave_target.take() else {
+            return;
+        };
+        window.blur();
+        self.clear_all_text_input_marked_text(cx);
+        self.settings.form = self.settings.saved_snapshot.clone();
+        self.settings.ytapi_test_result = None;
+        self.settings.sync_inputs_from_form(cx);
+        self.switch_tab(target, cx);
+        cx.notify();
+    }
+
+    /// 未保存変更をすべて保存し、全件成功時のみ保留先タブへ移動する。
+    pub(super) fn settings_save_and_leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.settings_leave_target else {
+            return;
+        };
+        window.blur();
+        self.clear_all_text_input_marked_text(cx);
+        self.settings_save(Some(target), cx);
+    }
+
+    /// 変更された設定項目を検証し、`workflow::system::settings_set` で逐次保存する。
+    ///
+    /// DB 書込成功直後にのみ `saved_snapshot` の当該項目を更新する（`onCommitted` 不変条件）。
+    /// 途中で失敗した場合は失敗項目を未保存のまま残し、成功済み項目だけスナップショットへ反映する。
+    pub(super) fn settings_save(&mut self, after_leave: Option<NavTab>, cx: &mut Context<Self>) {
+        if self.settings.loading || self.settings.saving {
+            return;
+        }
+
+        let plan = build_save_plan(&self.settings.saved_snapshot, &self.settings.form);
+        let mut had_error = !plan.validation_errors.is_empty();
+
+        // 空のカスタム画質式・空のホイール刻みはスキップ規則に従い表示を直近保存値へ揃える
+        if plan.quality_skipped {
+            self.settings.form.selected = self.settings.saved_snapshot.selected.clone();
+            self.settings.form.custom_format = self.settings.saved_snapshot.custom_format.clone();
+        }
+        if plan.wheel_skipped {
+            self.settings.form.wheel_delta = self.settings.saved_snapshot.wheel_delta.clone();
+        }
+        if plan.quality_skipped || plan.wheel_skipped {
+            self.settings.sync_inputs_from_form(cx);
+        }
+
+        for err_msg in &plan.validation_errors {
+            self.push_toast(
+                t_fmt(self.lang, "settings.failed", &[("message", err_msg)]),
+                ToastKind::Danger,
+                cx,
+            );
+        }
+
+        // 書き込むべき有効キーが無い場合
+        if plan.ops.is_empty() {
+            if !had_error {
+                let msg = if plan.quality_skipped {
+                    t(self.lang, "settings.savedQualitySkipped").to_string()
+                } else {
+                    t(self.lang, "settings.saved").to_string()
+                };
+                self.push_toast(msg, ToastKind::Info, cx);
+                if let Some(target) = after_leave {
+                    self.settings_leave_target = None;
+                    self.switch_tab(target, cx);
+                }
+            } else if after_leave.is_some() {
+                self.settings_leave_target = None;
+            }
+            cx.notify();
+            return;
+        }
+
+        self.settings.saving = true;
+        self.settings.set_form_inputs_disabled(true, cx);
+        cx.notify();
+
+        let db = self.db.clone();
+        let players = self.players.clone();
+        let ytapi = self.ytapi.clone();
+        let sink = self.event_sink.clone();
+        let rt = self.rt_handle.clone();
+        let ops = plan.ops;
+        let quality_skipped = plan.quality_skipped;
+        let quality_to_apply = plan.quality_to_apply;
+
+        cx.spawn(async move |this, cx| {
+            let mut quality_committed = false;
+            let mut ytapi_committed = false;
+
+            for op in ops {
+                let db_c = db.clone();
+                let players_c = players.clone();
+                let ytapi_c = ytapi.clone();
+                let sink_c = sink.clone();
+                let key = op.db_key;
+                let value = op.write_value.clone();
+                let write_res = rt
+                    .spawn(async move {
+                        workflow::system::settings_set(
+                            &db_c,
+                            &players_c,
+                            &ytapi_c,
+                            sink_c.as_ref(),
+                            key,
+                            &value,
+                        )
+                        .await
+                    })
+                    .await;
+
+                match write_res {
+                    Ok(Ok(())) => {
+                        if matches!(op.committed, CommittedField::Quality { .. }) {
+                            quality_committed = true;
+                        }
+                        if matches!(op.committed, CommittedField::YoutubeApiKey(_)) {
+                            ytapi_committed = true;
+                        }
+                        let committed = op.committed;
+                        let _ = this.update(cx, |view, cx| {
+                            // DB 書込成功直後にのみ saved_snapshot の該当項目を確定させる（onCommitted 不変条件）
+                            apply_committed_field(&mut view.settings.saved_snapshot, &committed);
+                            // 正規化が発生し得る項目は表示フォームも保存済み正規化値へ揃える
+                            apply_committed_field(&mut view.settings.form, &committed);
+                            view.settings.sync_inputs_from_form(cx);
+                            cx.notify();
+                        });
+                    }
+                    Ok(Err(e)) => {
+                        had_error = true;
+                        let err_text = format!("{key}: {e}");
+                        let _ = this.update(cx, |view, cx| {
+                            view.push_toast(
+                                t_fmt(view.lang, "settings.failed", &[("message", &err_text)]),
+                                ToastKind::Danger,
+                                cx,
+                            );
+                        });
+                        break;
+                    }
+                    Err(join_err) => {
+                        had_error = true;
+                        let err_text = format!("{key}: {join_err}");
+                        let _ = this.update(cx, |view, cx| {
+                            view.push_toast(
+                                t_fmt(view.lang, "settings.failed", &[("message", &err_text)]),
+                                ToastKind::Danger,
+                                cx,
+                            );
+                        });
+                        break;
+                    }
+                }
+            }
+
+            // 画質式を保存した場合は稼働中インスタンスへ即時適用する
+            let mut applied_count: usize = 0;
+            let mut apply_failed_count: usize = 0;
+            if quality_committed {
+                if let Some(format) = quality_to_apply {
+                    let players_c = players.clone();
+                    let apply_res = rt
+                        .spawn(async move {
+                            let live_ids: Vec<u32> = players_c
+                                .list()
+                                .into_iter()
+                                .map(|s| s.instance_id)
+                                .collect();
+                            let mut ok_cnt = 0usize;
+                            let mut ng_cnt = 0usize;
+                            let action = PlayerAction::Quality { format };
+                            for id in live_ids {
+                                match players_c.control(id, &action).await {
+                                    Ok(()) => ok_cnt += 1,
+                                    Err(MpvError::NoSuchInstance(_)) => {}
+                                    Err(_) => ng_cnt += 1,
+                                }
+                            }
+                            (ok_cnt, ng_cnt)
+                        })
+                        .await;
+                    if let Ok((ok_cnt, ng_cnt)) = apply_res {
+                        applied_count = ok_cnt;
+                        apply_failed_count = ng_cnt;
+                    }
+                }
+            }
+
+            let next_ytapi_status = if ytapi_committed {
+                Some(workflow::system::ytapi_status(&ytapi))
+            } else {
+                None
+            };
+
+            let _ = this.update(cx, |view, cx| {
+                view.settings.saving = false;
+                if !view.settings.loading {
+                    view.settings.set_form_inputs_disabled(false, cx);
+                }
+                if let Some(status) = next_ytapi_status {
+                    view.settings.ytapi_status = Some(status);
+                    view.settings.ytapi_test_result = None;
+                }
+
+                if !had_error {
+                    if apply_failed_count > 0 {
+                        let cnt = apply_failed_count.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "settings.applyPartial", &[("count", &cnt)]),
+                            ToastKind::Warn,
+                            cx,
+                        );
+                    } else if applied_count > 0 {
+                        let cnt = applied_count.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "settings.applied", &[("count", &cnt)]),
+                            ToastKind::Info,
+                            cx,
+                        );
+                    } else {
+                        let msg = if quality_skipped {
+                            t(view.lang, "settings.savedQualitySkipped").to_string()
+                        } else {
+                            t(view.lang, "settings.saved").to_string()
+                        };
+                        view.push_toast(msg, ToastKind::Info, cx);
+                    }
+                }
+
+                if let Some(target) = after_leave {
+                    view.settings_leave_target = None;
+                    if !had_error && !view.settings_has_unsaved_changes() {
+                        view.switch_tab(target, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// YouTube Data API v3 の接続テストを実行する。
+    pub(super) fn settings_test_ytapi(&mut self, cx: &mut Context<Self>) {
+        if self.settings.ytapi_testing {
+            return;
+        }
+        let key_trimmed = self.settings.form.youtube_api_key.trim().to_string();
+        if key_trimmed.is_empty() {
+            return;
+        }
+        self.settings.ytapi_test_req = self.settings.ytapi_test_req.wrapping_add(1);
+        let req = self.settings.ytapi_test_req;
+        self.settings.ytapi_testing = true;
+        self.settings.ytapi_test_result = None;
+        cx.notify();
+
+        let ytapi = self.ytapi.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = rt
+                .spawn(async move {
+                    let res =
+                        workflow::system::ytapi_test_connection(&ytapi, Some(&key_trimmed)).await;
+                    let status = workflow::system::ytapi_status(&ytapi);
+                    (res, status)
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                if view.settings.ytapi_test_req != req {
+                    return;
+                }
+                view.settings.ytapi_testing = false;
+                if let Ok((res, status)) = outcome {
+                    view.settings.ytapi_test_result = Some(res);
+                    view.settings.ytapi_status = Some(status);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// `/settings` タブ本体を描画する。
+    pub(super) fn render_settings_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let e = cx.entity().clone();
+        let mk_unit = |f: fn(&mut ShellView, &mut Window, &mut Context<ShellView>)| {
+            let e = e.clone();
+            Rc::new(move |win: &mut Window, cx: &mut gpui::App| {
+                e.update(cx, |this, cx| f(this, win, cx));
+            })
+        };
+        let mk_str = |f: fn(&mut ShellView, String, &mut Context<ShellView>)| {
+            let e = e.clone();
+            Rc::new(move |val: String, _: &mut Window, cx: &mut gpui::App| {
+                e.update(cx, |this, cx| f(this, val, cx));
+            })
+        };
+        let e_sponsor = e.clone();
+
+        let cb = SettingsCallbacks {
+            on_clear_filter: mk_unit(|this, _, cx| {
+                this.settings.filter_query.clear();
+                this.settings
+                    .filter_input
+                    .update(cx, |i, cx| i.set_text("", cx));
+                cx.notify();
+            }),
+            on_save: mk_unit(|this, _, cx| this.settings_save(None, cx)),
+            on_reset: mk_unit(|this, _, cx| this.settings_reset_changes(cx)),
+            on_select_quality: mk_str(|this, v, cx| {
+                this.settings.form.selected = v;
+                cx.notify();
+            }),
+            on_toggle_navigate_on_play: mk_unit(|this, _, cx| {
+                this.settings.form.navigate_on_play = !this.settings.form.navigate_on_play;
+                cx.notify();
+            }),
+            on_toggle_pip_default: mk_unit(|this, _, cx| {
+                this.settings.form.pip_default = !this.settings.form.pip_default;
+                cx.notify();
+            }),
+            on_toggle_pip_fit_aspect: mk_unit(|this, _, cx| {
+                this.settings.form.pip_fit_aspect = !this.settings.form.pip_fit_aspect;
+                cx.notify();
+            }),
+            on_select_window_screen: mk_str(|this, v, cx| {
+                this.settings.form.window_screen = v;
+                cx.notify();
+            }),
+            on_toggle_close_on_eof: mk_unit(|this, _, cx| {
+                this.settings.form.close_on_eof = !this.settings.form.close_on_eof;
+                cx.notify();
+            }),
+            on_select_tone_mapping: mk_str(|this, v, cx| {
+                this.settings.form.tone_mapping = v;
+                cx.notify();
+            }),
+            on_select_compute_peak: mk_str(|this, v, cx| {
+                this.settings.form.compute_peak = v;
+                cx.notify();
+            }),
+            on_select_hwdec: mk_str(|this, v, cx| {
+                this.settings.form.mpv_hwdec = v;
+                cx.notify();
+            }),
+            on_select_demuxer_max_bytes: mk_str(|this, v, cx| {
+                this.settings.form.mpv_demuxer_max_bytes = v;
+                cx.notify();
+            }),
+            on_select_demuxer_max_back_bytes: mk_str(|this, v, cx| {
+                this.settings.form.mpv_demuxer_max_back_bytes = v;
+                cx.notify();
+            }),
+            on_toggle_sponsor_show_segments: mk_unit(|this, _, cx| {
+                this.settings.form.sponsor_show_segments =
+                    !this.settings.form.sponsor_show_segments;
+                cx.notify();
+            }),
+            on_select_sponsor_action: Rc::new(move |cat, act, _, cx| {
+                e_sponsor.update(cx, |this, cx| {
+                    this.settings.form.sponsor_actions.insert(cat, act);
+                    cx.notify();
+                });
+            }),
+            on_toggle_feed_show_shorts: mk_unit(|this, _, cx| {
+                this.settings.form.feed_show_shorts = !this.settings.form.feed_show_shorts;
+                cx.notify();
+            }),
+            on_toggle_feed_notify_new: mk_unit(|this, _, cx| {
+                this.settings.form.feed_notify_new = !this.settings.form.feed_notify_new;
+                cx.notify();
+            }),
+            on_toggle_feed_auto_read_played: mk_unit(|this, _, cx| {
+                this.settings.form.feed_auto_read_played =
+                    !this.settings.form.feed_auto_read_played;
+                cx.notify();
+            }),
+            on_select_live_wait_action: mk_str(|this, v, cx| {
+                this.settings.form.live_wait_action = v;
+                cx.notify();
+            }),
+            on_toggle_shortcuts: mk_unit(|this, _, cx| {
+                this.settings.form.shortcuts_on = !this.settings.form.shortcuts_on;
+                cx.notify();
+            }),
+            on_toggle_chat_show_author: mk_unit(|this, _, cx| {
+                this.settings.form.chat_show_author = !this.settings.form.chat_show_author;
+                cx.notify();
+            }),
+            on_toggle_chat_close_on_end: mk_unit(|this, _, cx| {
+                this.settings.form.chat_close_on_end = !this.settings.form.chat_close_on_end;
+                cx.notify();
+            }),
+            on_select_ui_theme: mk_str(|this, v, cx| {
+                this.settings.form.ui_theme = v;
+                cx.notify();
+            }),
+            on_select_ui_density: mk_str(|this, v, cx| {
+                this.settings.form.ui_density = v;
+                cx.notify();
+            }),
+            on_select_ui_language: mk_str(|this, v, cx| {
+                this.settings.form.ui_language = v;
+                cx.notify();
+            }),
+            on_toggle_confirm_unsaved: mk_unit(|this, _, cx| {
+                this.settings.form.confirm_unsaved = !this.settings.form.confirm_unsaved;
+                cx.notify();
+            }),
+            on_toggle_show_po_token: mk_unit(|this, _, cx| {
+                this.settings.show_po_token = !this.settings.show_po_token;
+                let masked = !this.settings.show_po_token;
+                this.settings
+                    .po_token_input
+                    .update(cx, |i, cx| i.set_masked(masked, cx));
+                cx.notify();
+            }),
+            on_clear_po_token: mk_unit(|this, _, cx| {
+                this.settings.form.po_token.clear();
+                this.settings
+                    .po_token_input
+                    .update(cx, |i, cx| i.set_text("", cx));
+                cx.notify();
+            }),
+            on_toggle_show_api_key: mk_unit(|this, _, cx| {
+                this.settings.show_api_key = !this.settings.show_api_key;
+                let masked = !this.settings.show_api_key;
+                this.settings
+                    .youtube_api_key_input
+                    .update(cx, |i, cx| i.set_masked(masked, cx));
+                cx.notify();
+            }),
+            on_clear_api_key: mk_unit(|this, _, cx| {
+                this.settings.form.youtube_api_key.clear();
+                this.settings.ytapi_test_result = None;
+                this.settings
+                    .youtube_api_key_input
+                    .update(cx, |i, cx| i.set_text("", cx));
+                cx.notify();
+            }),
+            on_test_ytapi: mk_unit(|this, _, cx| this.settings_test_ytapi(cx)),
+            on_refresh_deps: mk_unit(|this, _, cx| this.refresh_deps_status(cx)),
+        };
+
+        render_settings_page(
+            &self.settings,
+            &self.deps_list,
+            self.deps_loading,
+            self.tz_offset_minutes,
+            self.theme,
+            self.density,
+            self.lang,
+            cb,
+        )
+    }
+
+    /// 未保存離脱確認モーダルを描画する。
+    pub(super) fn render_settings_leave_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let changes = self.settings.changes(self.lang);
+        let e_cancel = cx.entity().clone();
+        let e_discard = cx.entity().clone();
+        let e_save = cx.entity().clone();
+        render_unsaved_leave_modal(
+            &self.settings_leave_modal_focus,
+            &changes,
+            self.settings.saving,
+            self.theme,
+            self.lang,
+            Rc::new(move |win, cx| {
+                e_cancel.update(cx, |this, cx| this.settings_cancel_leave(win, cx));
+            }),
+            Rc::new(move |win, cx| {
+                e_discard.update(cx, |this, cx| this.settings_discard_and_leave(win, cx));
+            }),
+            Rc::new(move |win, cx| {
+                e_save.update(cx, |this, cx| this.settings_save_and_leave(win, cx));
+            }),
+        )
+    }
+}

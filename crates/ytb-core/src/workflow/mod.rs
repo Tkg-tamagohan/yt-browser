@@ -16,6 +16,7 @@ pub mod livewait;
 pub mod player;
 pub mod playlist;
 pub mod queue;
+pub mod system;
 
 use thiserror::Error;
 

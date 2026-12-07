@@ -16,6 +16,7 @@ mod overlays;
 mod player;
 mod queue;
 mod search;
+mod settings;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -39,11 +40,11 @@ use ytb_core::innertube::InnerTube;
 use ytb_core::livewait::LiveWaitPoller;
 use ytb_core::metaresolve::MetaResolver;
 use ytb_core::model::{
-    DepStatus, FeedItem, LiveWait, PlayerState, PlayingChannel, Playlist, SettingChanged,
-    VideoBookmark, VideoRef, WatchHistory, YtDlpStatus,
+    DepStatus, FeedItem, LiveWait, PlayerState, PlayingChannel, Playlist, VideoBookmark, VideoRef,
+    WatchHistory, YtDlpStatus,
 };
 use ytb_core::mpv::{pip_default_enabled, PlayerManager, SETTING_PIP_DEFAULT};
-use ytb_core::ports::{emit_event, EventSink, MonitorProvider, NotifierPort};
+use ytb_core::ports::{EventSink, MonitorProvider, NotifierPort};
 use ytb_core::sponsor::SETTING_SHOW_SEGMENTS;
 use ytb_core::util::setting_off_disabled;
 use ytb_core::workflow;
@@ -54,14 +55,13 @@ use crate::components::button::{button, ButtonVariant};
 use crate::components::modal::{modal_overlay, DismissModal};
 use crate::components::related_panel::RelatedPanelState;
 use crate::components::seek_bar::SeekBar;
-use crate::components::select::{select_group, SelectOption};
 use crate::components::text_input::{TextInput, TextInputEvent};
 use crate::components::toast::{toast_stack, ToastAction, ToastKind, ToastQueue};
 use crate::components::video_context_menu::{
     render_video_context_menu, ContextMenuSource, VideoContextMenuCallbacks, VideoContextMenuState,
 };
 use crate::components::video_row::ThumbnailTracker;
-use crate::i18n::{t, t_fmt, Language, SETTING_UI_LANGUAGE};
+use crate::i18n::{t, t_fmt, Language};
 use crate::image_cache::ImageCache;
 use crate::logic::ab::AbStore;
 use crate::logic::chat::ChatBufferState;
@@ -69,6 +69,7 @@ use crate::logic::deeplink::{OpenTarget, SeqDeduper};
 use crate::logic::feed::FeedKindFilter;
 use crate::logic::queue::{ArmTarget, PersistJob, QueueKey, QueueStore};
 use crate::logic::seek::SponsorSegment;
+use crate::logic::settings::{ui_confirm_unsaved_enabled, SETTING_UI_CONFIRM_UNSAVED};
 use crate::logic::shortcuts::{LibraryShortcutTab, ShortcutRowKey};
 use crate::pages::chat_popup::ChatPopupView;
 use crate::pages::feed::{
@@ -76,9 +77,10 @@ use crate::pages::feed::{
 };
 use crate::pages::library::LibraryPageState;
 use crate::pages::search::SearchPageState;
+use crate::pages::settings::SettingsPageState;
 use crate::platform;
 use crate::platform::paths::AppPaths;
-use crate::theme::{Density, Theme, ThemeMode, SETTING_UI_DENSITY, SETTING_UI_THEME};
+use crate::theme::{Density, Theme, ThemeMode};
 
 const NORMAL_TOAST_DURATION: Duration = Duration::from_secs(6);
 const SETTING_WINDOW_SCREEN: &str = "window.screen";
@@ -375,10 +377,20 @@ pub struct ShellView {
     shortcut_selected: Option<ShortcutRowKey>,
     _keystroke_sub: Subscription,
 
-    // Phase 4-4 購読フィード画面 `/feed`・Phase 4-5 検索画面 `/search`・Phase 4-6a ライブラリ画面 `/library`・再生時自動遷移・M6 ベンチマーク
+    // Phase 4-4 購読フィード画面 `/feed`・Phase 4-5 検索画面 `/search`・Phase 4-6a ライブラリ画面 `/library`・Phase 4-8a 設定画面 `/settings`・再生時自動遷移・M6 ベンチマーク
     feed: FeedPageState,
     search: SearchPageState,
     library: LibraryPageState,
+    settings: SettingsPageState,
+    settings_leave_target: Option<NavTab>,
+    settings_leave_modal_focus: FocusHandle,
+    confirm_unsaved: bool,
+    ui_theme_req: u64,
+    ui_density_req: u64,
+    ui_lang_req: u64,
+    confirm_unsaved_req: u64,
+    pip_default_req: u64,
+    sponsor_show_segments_req: u64,
     navigate_on_play: bool,
     navigate_on_play_event_seen: bool,
     navigate_on_play_req: u64,
@@ -433,6 +445,79 @@ impl ShellView {
         let lib_pl_rename_placeholder = t(init.initial_lang, "library.playlist.rename");
         let library_playlist_rename_input =
             cx.new(|cx| TextInput::new(cx, lib_pl_rename_placeholder, theme));
+        let settings_page = SettingsPageState::new(theme, init.initial_lang, cx);
+
+        macro_rules! sub_settings_input {
+            ($entity:expr, $on_change:expr) => {
+                cx.subscribe(
+                    &$entity,
+                    |this, _, event: &TextInputEvent, cx| match event {
+                        TextInputEvent::Change(val) => {
+                            ($on_change)(this, val.clone());
+                            cx.notify();
+                        }
+                        TextInputEvent::Submit(_) | TextInputEvent::Cancel => {}
+                        TextInputEvent::Focus => {
+                            this.close_video_context_menu(cx);
+                            this.close_feed_dropdown(cx);
+                        }
+                    },
+                )
+                .detach();
+            };
+        }
+        sub_settings_input!(settings_page.filter_input, |this: &mut Self, v| {
+            this.settings.filter_query = v;
+        });
+        sub_settings_input!(settings_page.custom_format_input, |this: &mut Self, v| {
+            this.settings.form.custom_format = v;
+        });
+        sub_settings_input!(settings_page.wheel_delta_input, |this: &mut Self, v| {
+            this.settings.form.wheel_delta = v;
+        });
+        sub_settings_input!(settings_page.initial_speed_input, |this: &mut Self, v| {
+            this.settings.form.initial_speed = v;
+        });
+        sub_settings_input!(settings_page.initial_volume_input, |this: &mut Self, v| {
+            this.settings.form.initial_volume = v;
+        });
+        sub_settings_input!(settings_page.pip_geometry_input, |this: &mut Self, v| {
+            this.settings.form.pip_geometry = v;
+        });
+        sub_settings_input!(settings_page.pip_quality_input, |this: &mut Self, v| {
+            this.settings.form.pip_quality = v;
+        });
+        sub_settings_input!(settings_page.mpv_extra_args_input, |this: &mut Self, v| {
+            this.settings.form.mpv_extra_args = v;
+        });
+        sub_settings_input!(
+            settings_page.mpv_network_timeout_input,
+            |this: &mut Self, v| {
+                this.settings.form.mpv_network_timeout = v;
+            }
+        );
+        sub_settings_input!(
+            settings_page.feed_auto_read_days_input,
+            |this: &mut Self, v| {
+                this.settings.form.feed_auto_read_days = v;
+            }
+        );
+        sub_settings_input!(settings_page.chat_font_size_input, |this: &mut Self, v| {
+            this.settings.form.chat_font_size = v;
+        });
+        sub_settings_input!(settings_page.chat_opacity_input, |this: &mut Self, v| {
+            this.settings.form.chat_opacity = v;
+        });
+        sub_settings_input!(settings_page.ytdlp_path_input, |this: &mut Self, v| {
+            this.settings.form.ytdlp_path = v;
+        });
+        sub_settings_input!(settings_page.po_token_input, |this: &mut Self, v| {
+            this.settings.form.po_token = v;
+        });
+        sub_settings_input!(settings_page.youtube_api_key_input, |this: &mut Self, v| {
+            this.settings.form.youtube_api_key = v;
+            this.settings.ytapi_test_result = None;
+        });
 
         cx.subscribe(
             &play_input,
@@ -696,11 +781,18 @@ impl ShellView {
             this.on_global_keystroke(ev, window, cx);
         });
 
-        // 起動時設定の先読み（pip.default / sponsor.show_segments / setup.deps_shown / db_status）
+        // 起動時設定の先読み（pip.default / sponsor.show_segments / ui.confirm_unsaved / setup.deps_shown / db_status）
         let pip_default =
             pip_default_enabled(init.db.setting_get(SETTING_PIP_DEFAULT).ok().flatten());
         let sponsor_show_segments =
             setting_off_disabled(init.db.setting_get(SETTING_SHOW_SEGMENTS).ok().flatten());
+        let confirm_unsaved = ui_confirm_unsaved_enabled(
+            init.db
+                .setting_get(SETTING_UI_CONFIRM_UNSAVED)
+                .ok()
+                .flatten()
+                .as_deref(),
+        );
         let setup_open = !init.paths.isolated_perf
             && !setup_deps_shown_enabled(
                 init.db.setting_get(SETTING_SETUP_DEPS_SHOWN).ok().flatten(),
@@ -810,6 +902,16 @@ impl ShellView {
                 library_playlist_import_name_input,
                 library_playlist_rename_input,
             ),
+            settings: settings_page,
+            settings_leave_target: None,
+            settings_leave_modal_focus: cx.focus_handle(),
+            confirm_unsaved,
+            ui_theme_req: 0,
+            ui_density_req: 0,
+            ui_lang_req: 0,
+            confirm_unsaved_req: 0,
+            pip_default_req: 0,
+            sponsor_show_segments_req: 0,
             navigate_on_play: true,
             navigate_on_play_event_seen: false,
             navigate_on_play_req: 0,
@@ -867,6 +969,7 @@ impl ShellView {
                         view.refresh_bookmarks(cx);
                         view.refresh_shortcuts(cx);
                         view.refresh_navigate_on_play(cx);
+                        view.refresh_display_settings_after_lag(cx);
                         view.prune_shortcut_selection();
                         let close_stale_menu = matches!(
                             view.context_menu.target.as_ref(),
@@ -923,10 +1026,10 @@ impl ShellView {
     }
 
     // =========================================================================
-    // テーマ・密度・言語・トースト
+    // テーマ・密度・言語・トースト（UI 状態反映専用；DB 書込は workflow::system::settings_set 経由）
     // =========================================================================
 
-    fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+    pub(super) fn apply_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
         self.theme_mode = mode;
         self.theme = Theme::from_mode(mode);
         let theme = self.theme;
@@ -945,6 +1048,7 @@ impl ShellView {
         self.feed.sync_theme(theme, cx);
         self.search.sync_theme(theme, cx);
         self.library.sync_theme(theme, cx);
+        self.settings.sync_theme(theme, cx);
         let show = self.sponsor_show_segments;
         for entry in self.cards.values() {
             let pos = entry.state.position;
@@ -953,30 +1057,15 @@ impl ShellView {
                 sb.update_state(pos, dur, theme, show, cx);
             });
         }
-        if let Err(e) = self.db.setting_set(SETTING_UI_THEME, mode.as_str()) {
-            tracing::warn!(error = %e, "ui.theme の保存に失敗");
-        } else {
-            emit_event(
-                self.event_sink.as_ref(),
-                "settings://changed",
-                &SettingChanged {
-                    key: SETTING_UI_THEME.to_string(),
-                    value: mode.as_str().to_string(),
-                },
-            );
-        }
         cx.notify();
     }
 
-    fn set_density(&mut self, density: Density, cx: &mut Context<Self>) {
+    pub(super) fn apply_density(&mut self, density: Density, cx: &mut Context<Self>) {
         self.density = density;
-        if let Err(e) = self.db.setting_set(SETTING_UI_DENSITY, density.as_str()) {
-            tracing::warn!(error = %e, "ui.density の保存に失敗");
-        }
         cx.notify();
     }
 
-    fn set_language(&mut self, lang: Language, cx: &mut Context<Self>) {
+    pub(super) fn apply_language(&mut self, lang: Language, cx: &mut Context<Self>) {
         self.lang = lang;
         let placeholder = t(lang, "play.input.placeholder");
         self.play_input.update(cx, |input, cx| {
@@ -996,17 +1085,19 @@ impl ShellView {
         self.feed.sync_theme_and_lang(self.theme, lang, cx);
         self.search.sync_theme_and_lang(self.theme, lang, cx);
         self.library.sync_theme_and_lang(self.theme, lang, cx);
-        if let Err(e) = self.db.setting_set(SETTING_UI_LANGUAGE, lang.as_str()) {
-            tracing::warn!(error = %e, "ui.language の保存に失敗");
-        } else {
-            emit_event(
-                self.event_sink.as_ref(),
-                "settings://changed",
-                &SettingChanged {
-                    key: SETTING_UI_LANGUAGE.to_string(),
-                    value: lang.as_str().to_string(),
-                },
-            );
+        self.settings.sync_theme_and_lang(self.theme, lang, cx);
+        cx.notify();
+    }
+
+    pub(super) fn apply_sponsor_show_segments(&mut self, show: bool, cx: &mut Context<Self>) {
+        self.sponsor_show_segments = show;
+        let theme = self.theme;
+        for entry in self.cards.values() {
+            let pos = entry.state.position;
+            let dur = entry.state.duration;
+            entry.seek_bar.update(cx, |sb, cx| {
+                sb.update_state(pos, dur, theme, show, cx);
+            });
         }
         cx.notify();
     }
@@ -1217,12 +1308,8 @@ impl ShellView {
                     .border_color(if active { theme.accent } else { theme.border })
                     .text_color(if active { theme.fg } else { theme.fg_muted })
                     .hover(move |s| s.bg(theme.bg_hover).text_color(theme.fg))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.switch_tab(tab, cx);
-                        if tab == NavTab::Settings && this.deps_list.is_empty() {
-                            this.refresh_deps_status(cx);
-                        }
-                        cx.notify();
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.request_switch_tab(tab, window, cx);
                     }))
                     .child(label),
             );
@@ -1364,114 +1451,6 @@ impl ShellView {
             }),
         )))
     }
-
-    fn render_settings_placeholder(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = self.theme;
-        let lang = self.lang;
-        let metrics = self.density.metrics();
-
-        let theme_options = vec![
-            SelectOption::new("dark", t(lang, "settings.ui.theme.dark")),
-            SelectOption::new("light", t(lang, "settings.ui.theme.light")),
-            SelectOption::new("system", t(lang, "settings.ui.theme.system")),
-        ];
-        let density_options = vec![
-            SelectOption::new("comfortable", t(lang, "settings.ui.density.comfortable")),
-            SelectOption::new("compact", t(lang, "settings.ui.density.compact")),
-        ];
-        let lang_options = vec![
-            SelectOption::new("ja", t(lang, "settings.ui.language.ja")),
-            SelectOption::new("en", t(lang, "settings.ui.language.en")),
-        ];
-
-        let entity = cx.entity().clone();
-        let entity_density = entity.clone();
-        let entity_lang = entity.clone();
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(metrics.row_gap + 4.0))
-            .child(
-                div()
-                    .p(px(metrics.row_pad_y + 4.0))
-                    .rounded_md()
-                    .bg(theme.bg_panel)
-                    .border_1()
-                    .border_color(theme.border)
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(div().text_sm().text_color(theme.fg).child(t_fmt(
-                        lang,
-                        "nav.comingSoon.title",
-                        &[("name", t(lang, "nav.settings"))],
-                    )))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.fg_muted)
-                            .child(t(lang, "nav.comingSoon.body").to_string()),
-                    )
-                    .child(select_group(
-                        "set-theme",
-                        t(lang, "settings.ui.theme"),
-                        &theme_options,
-                        self.theme_mode.as_str(),
-                        theme,
-                        move |value, _, _, cx| {
-                            entity.update(cx, |this, cx| {
-                                this.set_theme_mode(
-                                    ThemeMode::from_setting(Some(value.as_ref())),
-                                    cx,
-                                );
-                            });
-                        },
-                    ))
-                    .child(select_group(
-                        "set-density",
-                        t(lang, "settings.ui.density"),
-                        &density_options,
-                        self.density.as_str(),
-                        theme,
-                        move |value, _, _, cx| {
-                            entity_density.update(cx, |this, cx| {
-                                this.set_density(Density::from_setting(Some(value.as_ref())), cx);
-                            });
-                        },
-                    ))
-                    .child(select_group(
-                        "set-lang",
-                        t(lang, "settings.ui.language"),
-                        &lang_options,
-                        self.lang.as_str(),
-                        theme,
-                        move |value, _, _, cx| {
-                            entity_lang.update(cx, |this, cx| {
-                                this.set_language(Language::from_setting(Some(value.as_ref())), cx);
-                            });
-                        },
-                    )),
-            )
-            .child(
-                div()
-                    .p(px(metrics.row_pad_y + 4.0))
-                    .rounded_md()
-                    .bg(theme.bg_panel)
-                    .border_1()
-                    .border_color(theme.border)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.fg)
-                            .child(t(lang, "setup.title").to_string()),
-                    )
-                    .child(self.render_deps_list(cx)),
-            )
-    }
 }
 
 impl Render for ShellView {
@@ -1508,7 +1487,7 @@ impl Render for ShellView {
             NavTab::Feed => self.render_feed_tab(vp_w, vp_h, cx).into_any_element(),
             NavTab::Search => self.render_search_tab(vp_w, cx).into_any_element(),
             NavTab::Library => self.render_library_tab(vp_w, cx).into_any_element(),
-            NavTab::Settings => self.render_settings_placeholder(cx).into_any_element(),
+            NavTab::Settings => self.render_settings_tab(cx).into_any_element(),
         };
 
         let toast_dismiss_entity = cx.entity().clone();
@@ -1685,6 +1664,10 @@ impl Render for ShellView {
                 });
             },
         ));
+
+        if self.settings_leave_target.is_some() {
+            root = root.child(self.render_settings_leave_modal(cx));
+        }
 
         if self.setup_open {
             let wizard_body = div()

@@ -65,8 +65,107 @@ impl ShellView {
                 self.refresh_search_video_actions(cx);
             } else if tab == NavTab::Library {
                 self.library_refresh_all(cx);
+            } else if tab == NavTab::Settings {
+                self.settings_on_enter(cx);
             }
         }
+    }
+
+    /// `RecvError::Lagged` 復帰時に `ShellView` が購読する全表示設定（`ui.theme`・`ui.density`・
+    /// `ui.language`・`ui.confirm_unsaved`・`pip.default`・`sponsor.show_segments`）を
+    /// 各自の世代ガード付きで DB から非同期再読込する。
+    pub(super) fn refresh_display_settings_after_lag(&mut self, cx: &mut Context<Self>) {
+        self.ui_theme_req = self.ui_theme_req.wrapping_add(1);
+        self.ui_density_req = self.ui_density_req.wrapping_add(1);
+        self.ui_lang_req = self.ui_lang_req.wrapping_add(1);
+        self.confirm_unsaved_req = self.confirm_unsaved_req.wrapping_add(1);
+        self.pip_default_req = self.pip_default_req.wrapping_add(1);
+        self.sponsor_show_segments_req = self.sponsor_show_segments_req.wrapping_add(1);
+        let theme_req = self.ui_theme_req;
+        let density_req = self.ui_density_req;
+        let lang_req = self.ui_lang_req;
+        let confirm_req = self.confirm_unsaved_req;
+        let pip_req = self.pip_default_req;
+        let seg_req = self.sponsor_show_segments_req;
+
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || {
+                    let theme_raw = db
+                        .setting_get(crate::theme::SETTING_UI_THEME)
+                        .ok()
+                        .flatten();
+                    let density_raw = db
+                        .setting_get(crate::theme::SETTING_UI_DENSITY)
+                        .ok()
+                        .flatten();
+                    let lang_raw = db
+                        .setting_get(crate::i18n::SETTING_UI_LANGUAGE)
+                        .ok()
+                        .flatten();
+                    let confirm_raw = db
+                        .setting_get(crate::logic::settings::SETTING_UI_CONFIRM_UNSAVED)
+                        .ok()
+                        .flatten();
+                    let pip_raw = db
+                        .setting_get(ytb_core::mpv::SETTING_PIP_DEFAULT)
+                        .ok()
+                        .flatten();
+                    let seg_raw = db
+                        .setting_get(ytb_core::sponsor::SETTING_SHOW_SEGMENTS)
+                        .ok()
+                        .flatten();
+                    (
+                        theme_raw,
+                        density_raw,
+                        lang_raw,
+                        confirm_raw,
+                        pip_raw,
+                        seg_raw,
+                    )
+                })
+                .await;
+            let Ok((theme_raw, density_raw, lang_raw, confirm_raw, pip_raw, seg_raw)) = res else {
+                return;
+            };
+            let _ = this.update(cx, |view, cx| {
+                if view.ui_theme_req == theme_req {
+                    let mode = crate::theme::ThemeMode::from_setting(theme_raw.as_deref());
+                    if view.theme_mode != mode {
+                        view.apply_theme_mode(mode, cx);
+                    }
+                }
+                if view.ui_density_req == density_req {
+                    let density = crate::theme::Density::from_setting(density_raw.as_deref());
+                    if view.density != density {
+                        view.apply_density(density, cx);
+                    }
+                }
+                if view.ui_lang_req == lang_req {
+                    let lang = crate::i18n::Language::from_setting(lang_raw.as_deref());
+                    if view.lang != lang {
+                        view.apply_language(lang, cx);
+                    }
+                }
+                if view.confirm_unsaved_req == confirm_req {
+                    view.confirm_unsaved =
+                        crate::logic::settings::ui_confirm_unsaved_enabled(confirm_raw.as_deref());
+                }
+                if view.pip_default_req == pip_req {
+                    view.pip_default = ytb_core::mpv::pip_default_enabled(pip_raw);
+                }
+                if view.sponsor_show_segments_req == seg_req {
+                    let show = ytb_core::util::setting_off_disabled(seg_raw);
+                    if view.sponsor_show_segments != show {
+                        view.apply_sponsor_show_segments(show, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// 起動時に `player.navigate_on_play` を非同期読込する（既定 `true`、イベント上書き防止付き）。
@@ -173,10 +272,15 @@ impl ShellView {
         .detach();
     }
 
-    /// 全 13 `TextInput`（`feed` の 2 入力は 1 スロットへ集約、`library` の 6 入力はサブタブ・編集条件別に分離）の
+    /// 現在モーダルダイアログ（未保存離脱確認等）が表示中か返す。
+    pub(super) fn is_modal_open(&self) -> bool {
+        self.settings_leave_target.is_some()
+    }
+
+    /// 全 28 `TextInput`（既存 12 スロット + `/settings` 15 スロット）の
     /// 可視状態と `FocusHandle` 状態を一元収集する。
-    fn text_input_focus_states(&self, window: &Window, cx: &App) -> [TextInputFocusState; 12] {
-        [
+    fn text_input_focus_states(&self, window: &Window, cx: &App) -> Vec<TextInputFocusState> {
+        let mut states = vec![
             TextInputFocusState {
                 visible: self.active_tab == NavTab::Play,
                 handle_focused: self.play_input.read(cx).focus_handle(cx).is_focused(window),
@@ -270,7 +374,14 @@ impl ShellView {
                 ),
                 handle_focused: self.library.is_playlist_rename_focused(window, cx),
             },
-        ]
+        ];
+        states.extend(self.settings.text_input_focus_states(
+            self.active_tab == NavTab::Settings,
+            self.lang,
+            window,
+            cx,
+        ));
+        states
     }
 
     /// 現在可視状態の `TextInput` がフォーカス中か（ショートカット抑止専用）。
@@ -293,6 +404,7 @@ impl ShellView {
         self.feed.clear_marked_text(cx);
         self.search.clear_marked_text(cx);
         self.library.clear_marked_text(cx);
+        self.settings.clear_marked_text(cx);
     }
 
     /// 可視・非表示を問わずいずれかの `TextInput` の `FocusHandle` がフォーカス中なら `window.blur()` し、
@@ -607,7 +719,12 @@ impl ShellView {
             && !self.feed.has_marked_text(cx)
             && !self.search.has_marked_text(cx)
             && !self.library.has_marked_text(cx)
+            && !self.settings.has_marked_text(cx)
         {
+            if self.settings_leave_target.is_some() {
+                self.settings_cancel_leave(window, cx);
+                return;
+            }
             if self.context_menu.is_open() {
                 if self
                     .context_menu
@@ -639,7 +756,7 @@ impl ShellView {
         };
 
         let guard = ShortcutGuard {
-            modal_open: false,
+            modal_open: self.is_modal_open(),
             setup_open: self.setup_open,
             context_menu_open: self.context_menu.is_open() || self.feed.dropdown.is_some(),
             text_input_focused: self.is_any_text_input_focused(window, cx),

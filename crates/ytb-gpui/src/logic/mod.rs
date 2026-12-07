@@ -18,5 +18,6 @@ pub mod playlist;
 pub mod queue;
 pub mod search;
 pub mod seek;
+pub mod settings;
 pub mod shortcuts;
 pub mod video_actions;
