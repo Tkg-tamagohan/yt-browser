@@ -596,6 +596,11 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // サブウィンドウ（/chat ポップアップ窓等）フォーカス中のキー入力では
+        // メイン窓の一覧ショートカットおよびオーバーレイ閉鎖を実行しない
+        if window.window_handle() != self.main_window_handle {
+            return;
+        }
         if matches!(ev.keystroke.key.as_str(), "escape" | "Escape")
             && !self.setup_open
             && !self.context_menu.input.read(cx).has_marked_text()

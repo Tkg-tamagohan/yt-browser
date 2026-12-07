@@ -254,6 +254,130 @@ pub fn enumerate_monitors() -> Vec<ytb_core::model::MonitorInfo> {
     Vec::new()
 }
 
+/// 現プロセスに属するトップレベルウィンドウをタイトル一致で検索し `HWND`（`isize`）を返す。
+#[cfg(windows)]
+pub fn find_current_process_window_by_title(expected_title: &str) -> Option<isize> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::core::BOOL;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    };
+
+    struct Search<'a> {
+        pid: u32,
+        expected: &'a str,
+        found: Option<isize>,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let state = &mut *(lparam as *mut Search<'_>);
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != state.pid {
+            return 1;
+        }
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return 1;
+        }
+        let mut buf = vec![0u16; (len as usize) + 1];
+        let written = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if written > 0 {
+            let title = OsString::from_wide(&buf[..written as usize])
+                .to_string_lossy()
+                .into_owned();
+            if title == state.expected {
+                state.found = Some(hwnd as isize);
+                return 0;
+            }
+        }
+        1
+    }
+
+    if expected_title.is_empty() {
+        return None;
+    }
+    let mut state = Search {
+        pid: std::process::id(),
+        expected: expected_title,
+        found: None,
+    };
+    unsafe {
+        EnumWindows(Some(enum_proc), &mut state as *mut Search<'_> as LPARAM);
+    }
+    state.found
+}
+
+#[cfg(not(windows))]
+pub fn find_current_process_window_by_title(_expected_title: &str) -> Option<isize> {
+    None
+}
+
+/// 指定 `HWND` の最前面（`HWND_TOPMOST` / `HWND_NOTOPMOST`）を切り替える。
+#[cfg(windows)]
+pub fn set_window_always_on_top(hwnd: isize, ontop: bool) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    };
+
+    if hwnd == 0 {
+        return Err("対象ウィンドウハンドルが無効です".to_string());
+    }
+    let insert_after = if ontop { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    let ok = unsafe {
+        SetWindowPos(
+            hwnd as HWND,
+            insert_after,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    };
+    if ok == 0 {
+        Err(format!(
+            "最前面設定に失敗しました: {}",
+            std::io::Error::last_os_error()
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_window_always_on_top(_hwnd: isize, _ontop: bool) -> Result<(), String> {
+    Ok(())
+}
+
+/// 指定 `HWND` を復元・前面化する。
+#[cfg(windows)]
+pub fn bring_hwnd_to_front(hwnd: isize) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    };
+
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let h = hwnd as HWND;
+        if IsIconic(h) != 0 {
+            ShowWindow(h, SW_RESTORE);
+        } else {
+            ShowWindow(h, SW_SHOW);
+        }
+        SetForegroundWindow(h);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn bring_hwnd_to_front(_hwnd: isize) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

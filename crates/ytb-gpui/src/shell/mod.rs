@@ -8,6 +8,7 @@
 //! - プレイヤーカード本体（`player_list` 同期、再生/停止/終了、音量/速度、1 コマ進み/戻り、自前 `SeekBar`＋SponsorBlock、画質/字幕、ループ 3 状態、A-B リピート、ブックマーク、キュー開閉、PiP 切替＋`PiP を整列`＋前面化、スクショ、リンクコピー、チャンネル購読、`DescPanel`）
 //! - 統合 `QueuePanel`（一時キュー・プレイリストキュー群・待機タブ・ブックマークタブ）
 
+mod chat;
 mod events;
 mod feed;
 mod library;
@@ -18,16 +19,17 @@ mod search;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, prelude::*, px, Context, Entity, FocusHandle, Focusable, IntoElement, MouseButton, Render,
-    SharedString, Subscription, Window,
+    div, prelude::*, px, AnyWindowHandle, Context, Entity, FocusHandle, Focusable, IntoElement,
+    MouseButton, Render, ScrollHandle, SharedString, Subscription, Task, Window, WindowHandle,
 };
 use serde::Deserialize;
 use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::{broadcast, oneshot};
+use ytb_core::chat::ChatPoller;
 use ytb_core::db::Db;
 use ytb_core::deep_link::PendingOpenUrls;
 use ytb_core::deps::{collect_deps_status, setup_deps_shown_enabled, SETTING_SETUP_DEPS_SHOWN};
@@ -37,11 +39,11 @@ use ytb_core::innertube::InnerTube;
 use ytb_core::livewait::LiveWaitPoller;
 use ytb_core::metaresolve::MetaResolver;
 use ytb_core::model::{
-    DepStatus, FeedItem, LiveWait, PlayerState, PlayingChannel, Playlist, VideoBookmark, VideoRef,
-    WatchHistory, YtDlpStatus,
+    DepStatus, FeedItem, LiveWait, PlayerState, PlayingChannel, Playlist, SettingChanged,
+    VideoBookmark, VideoRef, WatchHistory, YtDlpStatus,
 };
 use ytb_core::mpv::{pip_default_enabled, PlayerManager, SETTING_PIP_DEFAULT};
-use ytb_core::ports::{EventSink, MonitorProvider, NotifierPort};
+use ytb_core::ports::{emit_event, EventSink, MonitorProvider, NotifierPort};
 use ytb_core::sponsor::SETTING_SHOW_SEGMENTS;
 use ytb_core::util::setting_off_disabled;
 use ytb_core::workflow;
@@ -62,11 +64,13 @@ use crate::components::video_row::ThumbnailTracker;
 use crate::i18n::{t, t_fmt, Language, SETTING_UI_LANGUAGE};
 use crate::image_cache::ImageCache;
 use crate::logic::ab::AbStore;
+use crate::logic::chat::ChatBufferState;
 use crate::logic::deeplink::{OpenTarget, SeqDeduper};
 use crate::logic::feed::FeedKindFilter;
 use crate::logic::queue::{ArmTarget, PersistJob, QueueKey, QueueStore};
 use crate::logic::seek::SponsorSegment;
 use crate::logic::shortcuts::{LibraryShortcutTab, ShortcutRowKey};
+use crate::pages::chat_popup::ChatPopupView;
 use crate::pages::feed::{
     render_feed_dropdown_overlay, FeedDropdownCallbacks, FeedPageState, FEED_NARROW_BREAKPOINT_PX,
 };
@@ -129,12 +133,32 @@ struct PlayerIdEvent {
     instance_id: u32,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatOpenPanelEvent {
+    instance_id: u32,
+    video_id: String,
+}
+
+/// 独立チャットポップアップ窓のクローズハンドラ登録抽象（上位層 `adapters` への逆参照を防ぐ）。
+pub trait PopupWindowRegistry: Send + Sync {
+    fn register_popup(&self, video_id: &str, close_fn: Box<dyn Fn() + Send + Sync>);
+    fn unregister_popup(&self, video_id: &str);
+}
+
+/// 独立サブウィンドウ向けにコアイベントバスを新規購読するためのファクトリ関数。
+pub type EventSubscribeFn =
+    Arc<dyn Fn() -> broadcast::Receiver<(String, serde_json::Value)> + Send + Sync>;
+
 /// シェル構築時に渡す依存一式。
 pub struct ShellInit {
     pub db: Db,
     pub paths: AppPaths,
     pub rt_handle: TokioHandle,
     pub players: Arc<PlayerManager>,
+    pub chat_poller: Arc<ChatPoller>,
+    pub popup_registry: Arc<dyn PopupWindowRegistry>,
+    pub subscribe_events: EventSubscribeFn,
     pub ytdlp_resolver: YtDlpResolver,
     pub ytapi: Arc<YtApi>,
     pub innertube: Arc<InnerTube>,
@@ -151,6 +175,15 @@ pub struct ShellInit {
     pub initial_theme: ThemeMode,
     pub initial_density: Density,
     pub initial_lang: Language,
+}
+
+struct ChatPanelState {
+    video_id: String,
+    open: bool,
+    status: Option<String>,
+    buffer: ChatBufferState,
+    scroll_handle: ScrollHandle,
+    flush_task: Option<Task<()>>,
 }
 
 struct PlayerCardEntry {
@@ -243,10 +276,14 @@ fn init_m6_bench_state(isolated_perf: bool) -> Option<M6BenchState> {
 }
 
 pub struct ShellView {
+    main_window_handle: AnyWindowHandle,
     db: Db,
     paths: AppPaths,
     rt_handle: TokioHandle,
     players: Arc<PlayerManager>,
+    chat_poller: Arc<ChatPoller>,
+    popup_registry: Arc<dyn PopupWindowRegistry>,
+    subscribe_events: EventSubscribeFn,
     ytdlp_resolver: YtDlpResolver,
     ytapi: Arc<YtApi>,
     innertube: Arc<InnerTube>,
@@ -285,9 +322,12 @@ pub struct ShellView {
     ytdlp_checking: bool,
     ytdlp_updating: bool,
 
-    // プレイヤーカード群・先着 SponsorBlock 区間キャッシュ
+    // プレイヤーカード群・先着 SponsorBlock 区間キャッシュ・ライブチャット状態
     cards: BTreeMap<u32, PlayerCardEntry>,
     sponsor_segments: BTreeMap<u32, (String, Vec<SponsorSegment>)>,
+    chat_panels: HashMap<u32, ChatPanelState>,
+    chat_popups: Arc<Mutex<HashMap<String, WindowHandle<ChatPopupView>>>>,
+    chat_popup_opening: HashSet<String>,
     pip_tile_busy: bool,
 
     // deep link 重複排除・初期化待機キュー
@@ -678,10 +718,14 @@ impl ShellView {
         let initial_players = init.players.list();
 
         let mut view = Self {
+            main_window_handle: window.window_handle(),
             db: init.db,
             paths: init.paths,
             rt_handle: init.rt_handle,
             players: init.players,
+            chat_poller: init.chat_poller,
+            popup_registry: init.popup_registry,
+            subscribe_events: init.subscribe_events,
             ytdlp_resolver: init.ytdlp_resolver,
             ytapi: init.ytapi,
             innertube: init.innertube,
@@ -716,6 +760,9 @@ impl ShellView {
             ytdlp_updating: false,
             cards: BTreeMap::new(),
             sponsor_segments: BTreeMap::new(),
+            chat_panels: HashMap::new(),
+            chat_popups: Arc::new(Mutex::new(HashMap::new())),
+            chat_popup_opening: HashSet::new(),
             pip_tile_busy: false,
             deeplink_dedup: SeqDeduper::new(),
             queue_init_done: false,
@@ -808,6 +855,7 @@ impl ShellView {
                             live.iter().map(|state| state.instance_id).collect();
                         view.cards.retain(|id, _| live_ids.contains(id));
                         view.sponsor_segments.retain(|id, _| live_ids.contains(id));
+                        view.prune_chat_panels_for_live_instances(&live);
                         view.ab_store.retain_instances(&live_ids);
                         let q_fx = view.queue_store.retain_live_instances(&live_ids);
                         view.apply_queue_effects(q_fx, cx);
@@ -907,6 +955,15 @@ impl ShellView {
         }
         if let Err(e) = self.db.setting_set(SETTING_UI_THEME, mode.as_str()) {
             tracing::warn!(error = %e, "ui.theme の保存に失敗");
+        } else {
+            emit_event(
+                self.event_sink.as_ref(),
+                "settings://changed",
+                &SettingChanged {
+                    key: SETTING_UI_THEME.to_string(),
+                    value: mode.as_str().to_string(),
+                },
+            );
         }
         cx.notify();
     }
@@ -941,6 +998,15 @@ impl ShellView {
         self.library.sync_theme_and_lang(self.theme, lang, cx);
         if let Err(e) = self.db.setting_set(SETTING_UI_LANGUAGE, lang.as_str()) {
             tracing::warn!(error = %e, "ui.language の保存に失敗");
+        } else {
+            emit_event(
+                self.event_sink.as_ref(),
+                "settings://changed",
+                &SettingChanged {
+                    key: SETTING_UI_LANGUAGE.to_string(),
+                    value: lang.as_str().to_string(),
+                },
+            );
         }
         cx.notify();
     }

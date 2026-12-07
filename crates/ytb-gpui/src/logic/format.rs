@@ -51,6 +51,17 @@ pub fn fmt_duration(sec: f64) -> String {
     }
 }
 
+/// チャット投稿時刻（`posted_at_usec`、1970-01-01 起点マイクロ秒）をローカル時刻
+/// `HH:MM:SS` へ整形する（`src/lib/format.ts` の `fmtChatTime` 準拠）。
+pub fn fmt_chat_time(posted_at_usec: i64, tz_offset_minutes: i32) -> String {
+    let local_sec = posted_at_usec.div_euclid(1_000_000) + i64::from(tz_offset_minutes) * 60;
+    let secs_in_day = local_sec.rem_euclid(86_400);
+    let h = secs_in_day / 3_600;
+    let m = (secs_in_day % 3_600) / 60;
+    let s = secs_in_day % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
 /// URL 形式の仮 `media_title` を空文字へ潰す（FR-34、仕様決定 BC）。
 pub fn sanitize_media_title(title: &str) -> &str {
     let trimmed = title.trim();
@@ -209,5 +220,23 @@ mod tests {
         assert_eq!(fmt_views(Language::En, Some(12_345)), "12.3K views");
         assert_eq!(fmt_views(Language::En, Some(1_000_000)), "1.0M views");
         assert_eq!(fmt_views(Language::En, Some(1_500_000_000)), "1.5B views");
+    }
+
+    /// FM-03: `fmt_chat_time` のマイクロ秒→ローカル `HH:MM:SS` 整形（タイムゾーン加算・日付跨ぎ含む）。
+    #[test]
+    fn fm_03_fmt_chat_time_formats_hh_mm_ss_with_tz_offset() {
+        // 1970-01-01 00:00:00 UTC -> UTC=00:00:00, JST(+540)=09:00:00, UTC-5(-300)=19:00:00
+        assert_eq!(fmt_chat_time(0, 0), "00:00:00");
+        assert_eq!(fmt_chat_time(0, 540), "09:00:00");
+        assert_eq!(fmt_chat_time(0, -300), "19:00:00");
+
+        // 23:59:59.999999 UTC -> UTC=23:59:59, JST(+540)=08:59:59
+        let usec = (23 * 3600 + 59 * 60 + 59) * 1_000_000 + 999_999;
+        assert_eq!(fmt_chat_time(usec, 0), "23:59:59");
+        assert_eq!(fmt_chat_time(usec, 540), "08:59:59");
+
+        // 実タイムスタンプ例: 2023-11-14 22:13:20 UTC (1_700_000_000_000_000) -> JST 07:13:20
+        assert_eq!(fmt_chat_time(1_700_000_000_123_456, 0), "22:13:20");
+        assert_eq!(fmt_chat_time(1_700_000_000_123_456, 540), "07:13:20");
     }
 }

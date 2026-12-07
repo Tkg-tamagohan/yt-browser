@@ -4,6 +4,7 @@
 //! `pages` は `components`・`logic`・`i18n`・`theme`・`image_cache` と `ytb_core` のみを参照し、
 //! `shell` へ逆参照しない（操作はコールバック経由で `shell` から注入する）。
 
+pub mod chat_popup;
 pub mod feed;
 pub mod library;
 pub mod search;

@@ -153,6 +153,18 @@ impl ChatPoller {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_consumer(&self, video_id: &str, consumer: &str) -> bool {
+        lock(&self.consumers)
+            .get(video_id)
+            .is_some_and(|set| set.contains(consumer))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn consumer_count(&self, video_id: &str) -> usize {
+        lock(&self.consumers).get(video_id).map_or(0, HashSet::len)
+    }
+
     /// `chat://status` を発行する。
     fn status(&self, video_id: Option<&str>, level: &str, message: &str) {
         emit_event(
