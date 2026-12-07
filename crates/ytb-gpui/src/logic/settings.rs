@@ -2010,6 +2010,37 @@ pub fn is_unsaved_leave_modal_active(on_settings_tab: bool, has_pending_leave: b
     on_settings_tab && has_pending_leave
 }
 
+/// 非 `Window` 経路からの未保存離脱確認モーダル起動に伴う遅延フォーカス遷移要求の状態。
+///
+/// `switch_tab_respecting_unsaved` 等は `&mut Window` を持たないため、起動時に
+/// `request_deferred_focus` を立て、`ShellView::render(&mut Window)` で `take_deferred_focus`
+/// を 1 回消費して背面 `TextInput` の `blur` とモーダルへの `focus` を実行する。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UnsavedLeaveModalFocusState {
+    pub needs_focus: bool,
+}
+
+impl UnsavedLeaveModalFocusState {
+    /// 非 `Window` 経路からモーダルを開いたときに遅延フォーカス移動を要求する。
+    pub fn request_deferred_focus(&mut self) {
+        self.needs_focus = true;
+    }
+
+    /// 描画時にフォーカス移動要求を 1 回消費する。モーダルが非アクティブなら要求を破棄して `false` を返す。
+    pub fn take_deferred_focus(&mut self, modal_active: bool) -> bool {
+        if !modal_active {
+            self.needs_focus = false;
+            return false;
+        }
+        std::mem::take(&mut self.needs_focus)
+    }
+
+    /// モーダル閉鎖・キャンセル・タブ遷移時に未消費のフォーカス移動要求を解除する。
+    pub fn clear(&mut self) {
+        self.needs_focus = false;
+    }
+}
+
 /// `/settings` から別タブへ切り替える際に未保存離脱確認モーダルを表示すべきか判定する。
 pub fn should_confirm_unsaved_leave(
     loading_or_uninitialized: bool,
@@ -2547,5 +2578,30 @@ mod tests {
         assert!(!can_edit_or_save_settings(false, false, false));
         assert!(!can_edit_or_save_settings(true, true, false));
         assert!(!can_edit_or_save_settings(true, false, true));
+    }
+
+    /// ST-20: 非 `Window` 経路からの離脱モーダル起動時の遅延フォーカス要求・1 回消費・非アクティブ/閉鎖時解除を検証する。
+    #[test]
+    fn st_20_unsaved_leave_modal_deferred_focus_lifecycle() {
+        let mut st = UnsavedLeaveModalFocusState::default();
+        assert!(!st.take_deferred_focus(true));
+
+        // 起動要求 → アクティブ時の初回消費のみ true、2 回目は false
+        st.request_deferred_focus();
+        assert!(st.needs_focus);
+        assert!(st.take_deferred_focus(true));
+        assert!(!st.needs_focus);
+        assert!(!st.take_deferred_focus(true));
+
+        // モーダルが既に非アクティブ（他タブ遷移等）なら要求を破棄して false
+        st.request_deferred_focus();
+        assert!(!st.take_deferred_focus(false));
+        assert!(!st.needs_focus);
+
+        // 明示的な clear でも解除される
+        st.request_deferred_focus();
+        st.clear();
+        assert!(!st.needs_focus);
+        assert!(!st.take_deferred_focus(true));
     }
 }

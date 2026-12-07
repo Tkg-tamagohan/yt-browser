@@ -147,6 +147,7 @@ impl ShellView {
             self.close_video_context_menu(cx);
             self.close_feed_dropdown(cx);
             self.settings_leave_target = Some(tab);
+            self.settings_leave_modal_focus_state.clear();
             window.focus(&self.settings_leave_modal_focus);
             cx.notify();
             return;
@@ -155,7 +156,7 @@ impl ShellView {
         cx.notify();
     }
 
-    /// 非 `Window` 経路（キュー開始・ブックマーク再生・deep link・トースト再生）からの自動タブ遷移。
+    /// 非 `Window` 経路（キュー開始・ブックマーク再生・deep link・トースト再生・各画面の非同期再生完了）からの自動タブ遷移。
     /// `/settings` で保存中または未保存離脱確認対象の場合は強制遷移せずモーダル確認へ委譲する。
     pub(super) fn switch_tab_respecting_unsaved(&mut self, tab: NavTab, cx: &mut Context<Self>) {
         if self.active_tab == NavTab::Settings && tab != NavTab::Settings {
@@ -169,9 +170,13 @@ impl ShellView {
                 true,
                 false,
             ) {
+                // 非 Window 経路のため即時 MS-IME 未確定解除を行い、次フレーム render で背面 blur とモーダル focus を実行する
+                self.clear_all_text_input_marked_text(cx);
                 self.close_video_context_menu(cx);
                 self.close_feed_dropdown(cx);
                 self.settings_leave_target = Some(tab);
+                self.settings_leave_modal_focus_state
+                    .request_deferred_focus();
                 cx.notify();
                 return;
             }
@@ -201,6 +206,7 @@ impl ShellView {
         }
         if self.settings_leave_target.is_some() {
             self.settings_leave_target = None;
+            self.settings_leave_modal_focus_state.clear();
             window.blur();
             self.clear_all_text_input_marked_text(cx);
             cx.notify();
@@ -219,6 +225,7 @@ impl ShellView {
         let Some(target) = self.settings_leave_target.take() else {
             return;
         };
+        self.settings_leave_modal_focus_state.clear();
         window.blur();
         self.clear_all_text_input_marked_text(cx);
         self.settings.form = self.settings.saved_snapshot.clone();
@@ -233,6 +240,7 @@ impl ShellView {
         let Some(target) = self.settings_leave_target else {
             return;
         };
+        self.settings_leave_modal_focus_state.clear();
         window.blur();
         self.clear_all_text_input_marked_text(cx);
         self.settings_save(Some(target), cx);
@@ -295,10 +303,12 @@ impl ShellView {
                 self.push_toast(msg, ToastKind::Info, cx);
                 if let Some(target) = after_leave {
                     self.settings_leave_target = None;
+                    self.settings_leave_modal_focus_state.clear();
                     self.switch_tab(target, cx);
                 }
             } else if after_leave.is_some() {
                 self.settings_leave_target = None;
+                self.settings_leave_modal_focus_state.clear();
             }
             cx.notify();
             return;
@@ -487,6 +497,7 @@ impl ShellView {
 
                 if let Some(target) = after_leave {
                     view.settings_leave_target = None;
+                    view.settings_leave_modal_focus_state.clear();
                     if !had_error && apply_failed_count == 0 && !view.settings_has_unsaved_changes()
                     {
                         view.switch_tab(target, cx);

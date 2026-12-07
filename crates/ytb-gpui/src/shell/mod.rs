@@ -69,7 +69,9 @@ use crate::logic::deeplink::{OpenTarget, SeqDeduper};
 use crate::logic::feed::FeedKindFilter;
 use crate::logic::queue::{ArmTarget, PersistJob, QueueKey, QueueStore};
 use crate::logic::seek::SponsorSegment;
-use crate::logic::settings::{ui_confirm_unsaved_enabled, SETTING_UI_CONFIRM_UNSAVED};
+use crate::logic::settings::{
+    ui_confirm_unsaved_enabled, UnsavedLeaveModalFocusState, SETTING_UI_CONFIRM_UNSAVED,
+};
 use crate::logic::shortcuts::{LibraryShortcutTab, ShortcutRowKey};
 use crate::pages::chat_popup::ChatPopupView;
 use crate::pages::feed::{
@@ -387,6 +389,7 @@ pub struct ShellView {
     settings: SettingsPageState,
     settings_leave_target: Option<NavTab>,
     settings_leave_modal_focus: FocusHandle,
+    settings_leave_modal_focus_state: UnsavedLeaveModalFocusState,
     confirm_unsaved: bool,
     ui_theme_req: u64,
     ui_density_req: u64,
@@ -911,6 +914,7 @@ impl ShellView {
             settings: settings_page,
             settings_leave_target: None,
             settings_leave_modal_focus: cx.focus_handle(),
+            settings_leave_modal_focus_state: UnsavedLeaveModalFocusState::default(),
             confirm_unsaved,
             ui_theme_req: 0,
             ui_density_req: 0,
@@ -1690,6 +1694,21 @@ impl Render for ShellView {
                 });
             },
         ));
+
+        if self
+            .settings_leave_modal_focus_state
+            .take_deferred_focus(self.is_modal_open())
+        {
+            let entity = cx.entity().clone();
+            window.defer(cx, move |window, cx| {
+                entity.update(cx, |this, cx| {
+                    if this.is_modal_open() {
+                        this.blur_any_focused_text_input(window, cx);
+                        window.focus(&this.settings_leave_modal_focus);
+                    }
+                });
+            });
+        }
 
         if self.is_modal_open() {
             root = root.child(self.render_settings_leave_modal(cx));

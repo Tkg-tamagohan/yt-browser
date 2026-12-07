@@ -50,6 +50,7 @@ impl ShellView {
         if tab != NavTab::Settings {
             // 非 /settings タブへ実際に遷移した際は離脱確認モーダルの孤立残留を防ぐ
             self.settings_leave_target = None;
+            self.settings_leave_modal_focus_state.clear();
         }
         if changed {
             self.close_video_context_menu(cx);
