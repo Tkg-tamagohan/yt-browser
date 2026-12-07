@@ -2120,7 +2120,7 @@ fn render_library_playlists_body(
                         "✎",
                         false,
                         false,
-                        deleting,
+                        deleting || pl_state.renaming_submitting,
                         theme,
                         move |_, win, cx| on_begin_rename(pl_id, win, cx),
                     ))

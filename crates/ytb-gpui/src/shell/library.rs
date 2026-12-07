@@ -24,6 +24,7 @@ use crate::logic::playlist::{
     video_ref_from_playlist_entry, BulkPlaylistOp, ListRefreshDecision, ListRefreshStep,
     PLAYLIST_ITEMS_PAGE_LIMIT,
 };
+use crate::logic::queue::{PersistJob, QueueEffects};
 use crate::logic::shortcuts::{LibraryShortcutTab, ShortcutRowKey};
 use crate::pages::library::{
     library_is_narrow_layout, library_playlist_items_is_narrow, library_playlist_row_height,
@@ -80,8 +81,7 @@ impl ShellView {
             return;
         }
         if self.library.session.playlist.renaming_id.is_some() {
-            self.library.session.playlist.renaming_id = None;
-            self.library.session.playlist.renaming_submitting = false;
+            self.library.session.playlist.clear_rename();
             self.library
                 .playlist_rename_input
                 .update(cx, |i, cx| i.set_text("", cx));
@@ -990,7 +990,9 @@ impl ShellView {
         if let Some(sel_id) = self.library.session.playlist.selected_id {
             if !playlists.iter().any(|p| p.id == sel_id) {
                 self.library.session.playlist.on_playlist_deleted(sel_id);
-                if should_close_context_menu_on_library_reset(self.context_menu.target.as_ref()) {
+                if self.library.session.active_tab == LibraryTab::Playlists
+                    && should_close_context_menu_on_library_reset(self.context_menu.target.as_ref())
+                {
                     self.close_video_context_menu(cx);
                 }
                 self.prune_shortcut_selection();
@@ -1257,9 +1259,11 @@ impl ShellView {
                             next.push(pl);
                         }
                         view.apply_authoritative_playlists_snapshot(next, cx);
-                        if should_close_context_menu_on_library_reset(
-                            view.context_menu.target.as_ref(),
-                        ) {
+                        if view.library.session.active_tab == LibraryTab::Playlists
+                            && should_close_context_menu_on_library_reset(
+                                view.context_menu.target.as_ref(),
+                            )
+                        {
                             view.close_video_context_menu(cx);
                         }
                         view.prune_shortcut_selection();
@@ -1415,7 +1419,9 @@ impl ShellView {
     }
 
     pub(super) fn library_select_playlist(&mut self, playlist_id: i64, cx: &mut Context<Self>) {
-        if should_close_context_menu_on_library_reset(self.context_menu.target.as_ref()) {
+        if self.library.session.active_tab == LibraryTab::Playlists
+            && should_close_context_menu_on_library_reset(self.context_menu.target.as_ref())
+        {
             self.close_video_context_menu(cx);
         }
         if self.library.session.playlist.renaming_id.is_some() {
@@ -1515,6 +1521,9 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.library.session.playlist.renaming_submitting {
+            return;
+        }
         let Some(name) = self
             .library
             .session
@@ -1526,8 +1535,7 @@ impl ShellView {
         else {
             return;
         };
-        self.library.session.playlist.renaming_id = Some(playlist_id);
-        self.library.session.playlist.renaming_submitting = false;
+        let _ = self.library.session.playlist.begin_rename(playlist_id);
         self.library
             .playlist_rename_input
             .update(cx, |i, cx| i.set_text(name, cx));
@@ -1545,8 +1553,7 @@ impl ShellView {
         {
             return;
         }
-        self.library.session.playlist.renaming_id = None;
-        self.library.session.playlist.renaming_submitting = false;
+        self.library.session.playlist.clear_rename();
         self.library
             .playlist_rename_input
             .update(cx, |i, cx| i.set_text("", cx));
@@ -1577,13 +1584,14 @@ impl ShellView {
             .trim()
             .to_string();
         if name.is_empty() || current_name.as_deref() == Some(name.as_str()) {
-            self.library.session.playlist.renaming_id = None;
+            self.library.session.playlist.clear_rename();
             self.library
                 .playlist_rename_input
                 .update(cx, |i, cx| i.set_text("", cx));
             cx.notify();
             return;
         }
+        let edit_gen = self.library.session.playlist.renaming_edit_gen;
         self.library.session.playlist.renaming_submitting = true;
         cx.notify();
 
@@ -1597,16 +1605,23 @@ impl ShellView {
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.library.session.playlist.renaming_submitting = false;
+                let same_session = view.library.session.playlist.renaming_id == Some(playlist_id)
+                    && view.library.session.playlist.renaming_edit_gen == edit_gen;
+                if same_session {
+                    view.library.session.playlist.renaming_submitting = false;
+                }
                 match res {
                     Ok(Ok(())) => {
-                        view.library
+                        if view
+                            .library
                             .session
                             .playlist
-                            .on_playlist_renamed(playlist_id);
-                        view.library
-                            .playlist_rename_input
-                            .update(cx, |i, cx| i.set_text("", cx));
+                            .on_playlist_renamed(playlist_id, edit_gen)
+                        {
+                            view.library
+                                .playlist_rename_input
+                                .update(cx, |i, cx| i.set_text("", cx));
+                        }
                         let mut next = view.library.session.video_actions.playlists.clone();
                         for p in &mut next {
                             if p.id == playlist_id {
@@ -1695,9 +1710,11 @@ impl ShellView {
                             .collect();
                         view.apply_authoritative_playlists_snapshot(next, cx);
                         if cleared_sel {
-                            if should_close_context_menu_on_library_reset(
-                                view.context_menu.target.as_ref(),
-                            ) {
+                            if view.library.session.active_tab == LibraryTab::Playlists
+                                && should_close_context_menu_on_library_reset(
+                                    view.context_menu.target.as_ref(),
+                                )
+                            {
                                 view.close_video_context_menu(cx);
                             }
                             view.prune_shortcut_selection();
@@ -2163,7 +2180,14 @@ impl ShellView {
                         {
                             view.spawn_library_persist_item_order_save(pl_id, cx);
                         } else {
-                            view.finish_playlist_item_reorder(cx);
+                            view.library.session.playlist.sort_pending_after_reorder = None;
+                            view.library.session.playlist.reorder_busy = false;
+                            view.library.session.playlist.reorder_again = false;
+                            view.library.session.playlist.sort_busy = false;
+                            if view.library.session.playlist.selected_id == Some(pl_id) {
+                                view.refetch_full_playlist_items(pl_id, cx);
+                            }
+                            cx.notify();
                         }
                     }
                     Ok(Err(e)) => {
@@ -2177,7 +2201,14 @@ impl ShellView {
                             ToastKind::Danger,
                             cx,
                         );
-                        view.finish_playlist_item_reorder(cx);
+                        view.library.session.playlist.sort_pending_after_reorder = None;
+                        view.library.session.playlist.reorder_busy = false;
+                        view.library.session.playlist.reorder_again = false;
+                        view.library.session.playlist.sort_busy = false;
+                        if view.library.session.playlist.selected_id == Some(pl_id) {
+                            view.refetch_full_playlist_items(pl_id, cx);
+                        }
+                        cx.notify();
                     }
                     Err(e) => {
                         let msg = e.to_string();
@@ -2190,7 +2221,14 @@ impl ShellView {
                             ToastKind::Danger,
                             cx,
                         );
-                        view.finish_playlist_item_reorder(cx);
+                        view.library.session.playlist.sort_pending_after_reorder = None;
+                        view.library.session.playlist.reorder_busy = false;
+                        view.library.session.playlist.reorder_again = false;
+                        view.library.session.playlist.sort_busy = false;
+                        if view.library.session.playlist.selected_id == Some(pl_id) {
+                            view.refetch_full_playlist_items(pl_id, cx);
+                        }
+                        cx.notify();
                     }
                 });
             })
@@ -2579,11 +2617,28 @@ impl ShellView {
                             .any(|p| p.id == pl_id)
                         {
                             let mut entries = Vec::with_capacity(items.len());
+                            let mut latest_save_temp: Option<PersistJob> = None;
+                            let mut batched_meta_fx = QueueEffects::default();
                             for it in &items {
                                 let vref = video_ref_from_playlist_entry(it);
                                 let meta_fx = view.queue_store.remember_meta(&vref);
-                                view.apply_queue_effects(meta_fx, cx);
+                                for job in meta_fx.persist_jobs {
+                                    if matches!(job, PersistJob::SaveTemp { .. }) {
+                                        latest_save_temp = Some(job);
+                                    } else {
+                                        batched_meta_fx.persist_jobs.push(job);
+                                    }
+                                }
+                                batched_meta_fx.arm_targets.extend(meta_fx.arm_targets);
                                 entries.push(view.queue_store.new_entry(it.video_id.clone()));
+                            }
+                            if let Some(save_temp) = latest_save_temp {
+                                batched_meta_fx.persist_jobs.push(save_temp);
+                            }
+                            if !batched_meta_fx.persist_jobs.is_empty()
+                                || !batched_meta_fx.arm_targets.is_empty()
+                            {
+                                view.apply_queue_effects(batched_meta_fx, cx);
                             }
                             let fx = view.queue_store.start_queue(
                                 Some(pl_id),
@@ -2686,10 +2741,13 @@ impl ShellView {
                         } else {
                             view.library_refresh_playlists(cx);
                         }
-                        if should_close_context_menu_on_library_item_removal(
-                            view.context_menu.target.as_ref(),
-                            &key.1,
-                        ) {
+                        if view.library.session.active_tab == LibraryTab::Playlists
+                            && view.library.session.playlist.selected_id == Some(pl_id)
+                            && should_close_context_menu_on_library_item_removal(
+                                view.context_menu.target.as_ref(),
+                                &key.1,
+                            )
+                        {
                             view.close_video_context_menu(cx);
                         }
                         view.prune_shortcut_selection();
@@ -2806,7 +2864,9 @@ impl ShellView {
                             view.apply_authoritative_playlists_snapshot(next, cx);
                         }
                         if view.library.session.playlist.selected_id == Some(playlist_id) {
-                            if view.library.session.playlist.sync_reloading {
+                            if outcome.needs_initial_refetch {
+                                view.library_load_playlist_items_initial(playlist_id, false, cx);
+                            } else if view.library.session.playlist.sync_reloading {
                                 if view.library.session.playlist.pl_has_more {
                                     view.library_load_playlist_items_initial(
                                         playlist_id,
@@ -3346,12 +3406,6 @@ impl ShellView {
                                 let selected_vid = this
                                     .selected_library_video_id(LibraryShortcutTab::Playlists)
                                     .map(str::to_string);
-                                let playing_vid = this
-                                    .queue_store
-                                    .queue_at(Some(pl_id))
-                                    .filter(|q| q.instance_id.is_some())
-                                    .and_then(|q| q.items.get(q.index))
-                                    .map(|e| e.video_id.clone());
                                 let rctx = LibraryRowRenderCtx {
                                     state: &this.library,
                                     image_cache: &this.image_cache,
@@ -3369,8 +3423,9 @@ impl ShellView {
                                 for idx in range {
                                     if let Some(item) = this.library.session.playlist.items.get(idx)
                                     {
-                                        let q_playing =
-                                            playing_vid.as_deref() == Some(item.video_id.as_str());
+                                        let q_playing = this
+                                            .queue_store
+                                            .is_playlist_playing_at(pl_id, &item.video_id);
                                         out.push(render_library_playlist_item_row(
                                             idx,
                                             pl_id,

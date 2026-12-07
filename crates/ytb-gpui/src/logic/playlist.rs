@@ -98,6 +98,8 @@ pub struct RemoveItemOutcome {
 pub struct RestoreItemOutcome {
     /// 復元中にプレイリスト一覧スナップショット世代が進んだため `refresh_playlists` が必要か。
     pub needs_refresh_lists: bool,
+    /// 先頭ページ取得進行中（`items_loading`）に復元が完了したため再取得が必要か。
+    pub needs_initial_refetch: bool,
 }
 
 /// `/library` プレイリストタブの純粋状態コンテナ。
@@ -127,6 +129,8 @@ pub struct PlaylistTabState {
     pub importing: bool,
     pub renaming_id: Option<i64>,
     pub renaming_submitting: bool,
+    /// インラインリネームの編集セッション世代（別プレイリストへ切り替えた直後の先行完了保護）。
+    pub renaming_edit_gen: u64,
     pub deleting_playlist_ids: HashSet<i64>,
     pub syncing_id: Option<i64>,
     pub sync_reloading: bool,
@@ -178,21 +182,31 @@ impl PlaylistTabState {
             .any(|(pid, _)| *pid == playlist_id)
     }
 
-    pub fn has_any_item_mut_in_flight(&self) -> bool {
-        !self.item_mut_in_flight.is_empty()
-    }
-
     pub fn is_renaming_target_existing(&self, playlists: &[Playlist]) -> bool {
         self.renaming_id
             .is_some_and(|id| playlists.iter().any(|p| p.id == id))
+    }
+
+    /// インラインリネームを開始し、編集世代を進める。
+    pub fn begin_rename(&mut self, playlist_id: i64) -> u64 {
+        self.renaming_id = Some(playlist_id);
+        self.renaming_submitting = false;
+        self.renaming_edit_gen = self.renaming_edit_gen.wrapping_add(1);
+        self.renaming_edit_gen
+    }
+
+    /// インラインリネームを解除し、編集世代を進める。
+    pub fn clear_rename(&mut self) {
+        self.renaming_id = None;
+        self.renaming_submitting = false;
+        self.renaming_edit_gen = self.renaming_edit_gen.wrapping_add(1);
     }
 
     /// 一覧更新後にリネーム対象プレイリストが消滅していた場合、`renaming_id` をリセットする。
     pub fn clear_stale_renaming_id(&mut self, playlists: &[Playlist]) -> bool {
         if let Some(id) = self.renaming_id {
             if !playlists.iter().any(|p| p.id == id) {
-                self.renaming_id = None;
-                self.renaming_submitting = false;
+                self.clear_rename();
                 return true;
             }
         }
@@ -221,8 +235,10 @@ impl PlaylistTabState {
         self.selected_id == Some(playlist_id)
             && self.syncing_id.is_none()
             && !self.sort_busy
+            && !self.reorder_busy
+            && !self.play_queue_busy
             && !self.pl_loading_more
-            && !self.has_any_item_mut_in_flight()
+            && !self.has_item_mut_in_flight_for(playlist_id)
     }
 
     pub fn can_bulk_op(&self, playlist_id: i64) -> bool {
@@ -234,6 +250,7 @@ impl PlaylistTabState {
     pub fn can_move_item(&self, index: usize, dir: isize) -> bool {
         if self.reorder_busy
             || self.sort_busy
+            || self.play_queue_busy
             || (self.syncing_id.is_some() && self.syncing_id == self.selected_id)
             || index >= self.items.len()
         {
@@ -253,6 +270,8 @@ impl PlaylistTabState {
         self.selected_id == Some(playlist_id)
             && self.pl_has_more
             && !self.pl_loading_more
+            && !self.reorder_busy
+            && !self.play_queue_busy
             && self.syncing_id != Some(playlist_id)
     }
 
@@ -263,16 +282,22 @@ impl PlaylistTabState {
         self.bump_playlist_mut(playlist_id);
         self.items_req = self.items_req.wrapping_add(1);
         self.selected_id = Some(playlist_id);
-        self.renaming_id = None;
+        if self.renaming_id.is_some() {
+            self.clear_rename();
+        }
         self.clear_selected_items();
     }
 
-    pub fn on_playlist_renamed(&mut self, playlist_id: i64) {
+    /// リネーム確定成功を反映する。`captured_gen` が現行編集セッションと一致する場合のみ
+    /// 編集状態を解除し、`true` を返す（別プレイリスト編集へ切り替わっていた場合は入力を保護）。
+    pub fn on_playlist_renamed(&mut self, playlist_id: i64, captured_gen: u64) -> bool {
         self.lists_req = self.lists_req.wrapping_add(1);
         self.bump_playlist_mut(playlist_id);
-        if self.renaming_id == Some(playlist_id) {
-            self.renaming_id = None;
-            self.renaming_submitting = false;
+        if self.renaming_id == Some(playlist_id) && self.renaming_edit_gen == captured_gen {
+            self.clear_rename();
+            true
+        } else {
+            false
         }
     }
 
@@ -280,8 +305,7 @@ impl PlaylistTabState {
         self.lists_req = self.lists_req.wrapping_add(1);
         self.bump_playlist_mut(playlist_id);
         if self.renaming_id == Some(playlist_id) {
-            self.renaming_id = None;
-            self.renaming_submitting = false;
+            self.clear_rename();
         }
         if self.selected_id == Some(playlist_id) {
             self.items_req = self.items_req.wrapping_add(1);
@@ -300,8 +324,9 @@ impl PlaylistTabState {
 
     pub fn select_playlist(&mut self, playlist_id: i64) -> u64 {
         self.selected_id = Some(playlist_id);
-        self.renaming_id = None;
-        self.renaming_submitting = false;
+        if self.renaming_id.is_some() {
+            self.clear_rename();
+        }
         self.clear_selected_items();
         self.items_loading = true;
         self.items_req = self.items_req.wrapping_add(1);
@@ -620,34 +645,44 @@ impl PlaylistTabState {
         self.lists_req = self.lists_req.wrapping_add(1);
         self.bump_playlist_mut(playlist_id);
         self.items_removed_during_load.remove(&restored.video_id);
+        let mut needs_initial_refetch = false;
         if self.selected_id == Some(playlist_id) {
-            let already_present = self.items.iter().any(|i| i.video_id == restored.video_id);
-            // ページング中に pl_tail_pos より大きい位置へ戻った項目を既読末尾へ差し込むと
-            // 未読項目を飛び越えるため、この削除で pl_tail_pos を下げて再取得が起きていない
-            // 直後の復元だけを元の位置以下に限定して反映する
-            let in_visible_range = !self.pl_has_more
-                || self
-                    .pl_tail_pos
-                    .is_some_and(|tail| restored.position <= tail)
-                || (lowered_tail_on_remove
-                    && self.pl_tail_dirty
-                    && restored.position <= removed_pos);
-            if !already_present && in_visible_range {
+            if self.items_loading {
+                // 先頭ページ取得進行中の Undo 復元で空一覧へ 1 件のみ差し込むと
+                // 先行取得が世代失効して 1 件表示へ固着するため、再取得へ切り替える
                 self.items_req = self.items_req.wrapping_add(1);
-                let pos = restored.position;
-                let at = self
-                    .items
-                    .iter()
-                    .position(|i| i.position > pos)
-                    .unwrap_or(self.items.len());
-                self.items.insert(at, restored);
-                if self.pl_tail_pos.is_none_or(|tail| pos > tail) {
-                    self.pl_tail_pos = Some(pos);
+                self.items_loading = false;
+                needs_initial_refetch = true;
+            } else {
+                let already_present = self.items.iter().any(|i| i.video_id == restored.video_id);
+                // ページング中に pl_tail_pos より大きい位置へ戻った項目を既読末尾へ差し込むと
+                // 未読項目を飛び越えるため、この削除で pl_tail_pos を下げて再取得が起きていない
+                // 直後の復元だけを元の位置以下に限定して反映する
+                let in_visible_range = !self.pl_has_more
+                    || self
+                        .pl_tail_pos
+                        .is_some_and(|tail| restored.position <= tail)
+                    || (lowered_tail_on_remove
+                        && self.pl_tail_dirty
+                        && restored.position <= removed_pos);
+                if !already_present && in_visible_range {
+                    self.items_req = self.items_req.wrapping_add(1);
+                    let pos = restored.position;
+                    let at = self
+                        .items
+                        .iter()
+                        .position(|i| i.position > pos)
+                        .unwrap_or(self.items.len());
+                    self.items.insert(at, restored);
+                    if self.pl_tail_pos.is_none_or(|tail| pos > tail) {
+                        self.pl_tail_pos = Some(pos);
+                    }
                 }
             }
         }
         RestoreItemOutcome {
             needs_refresh_lists: refreshed_during_restore,
+            needs_initial_refetch,
         }
     }
 }
@@ -726,12 +761,28 @@ mod tests {
         assert!(!st.should_refresh_lists_after_sync(10, m0, s0));
         st.syncing_id = None;
 
-        // 削除/復元 in-flight 中は同一項目の二重操作と同期を抑止する
+        // 削除/復元 in-flight 中は同一項目の二重操作と当該プレイリストの同期を抑止し、他プレイリストは阻害しない
+        st.item_mut_in_flight.insert((20, "v9".to_string()));
+        assert!(st.can_sync(10));
         st.item_mut_in_flight.insert((10, "v1".to_string()));
         assert!(!st.can_remove_item(10, "v1"));
         assert!(st.can_remove_item(10, "v2"));
         assert!(!st.can_sync(10));
         st.item_mut_in_flight.clear();
+
+        // reorder_busy 中は同期・追加読込・項目移動を抑止する
+        st.reorder_busy = true;
+        assert!(!st.can_sync(10));
+        assert!(!st.can_load_more(10));
+        assert!(!st.can_move_item(0, 1));
+        st.reorder_busy = false;
+
+        // play_queue_busy 中は同期・追加読込・項目移動を抑止する
+        st.play_queue_busy = true;
+        assert!(!st.can_sync(10));
+        assert!(!st.can_load_more(10));
+        assert!(!st.can_move_item(0, 1));
+        st.play_queue_busy = false;
 
         // sort_busy 中は同期・一括操作・項目移動を抑止する
         st.sort_busy = true;
@@ -767,7 +818,8 @@ mod tests {
 
         // 2 周目の実行中に他操作が lists_req を進めたら StaleRepeat になる
         let req2 = st.begin_list_refresh_iteration();
-        st.on_playlist_renamed(5);
+        let gen5 = st.begin_rename(5);
+        assert!(st.on_playlist_renamed(5, gen5));
         assert_eq!(
             st.finish_list_refresh_iteration(req2, true),
             ListRefreshStep::StaleRepeat
@@ -868,6 +920,55 @@ mod tests {
         let shrunk = vec![sample_playlist(1, "A", 0)];
         assert!(!st.is_renaming_target_existing(&shrunk));
         assert!(st.clear_stale_renaming_id(&shrunk));
+        assert_eq!(st.renaming_id, None);
+    }
+
+    /// PLP-06: 先頭ページ取得進行中（`items_loading == true`）の Undo 復元は 1 件固着せず先頭再取得を要求する。
+    #[test]
+    fn plp_06_undo_restore_during_items_loading_requests_initial_refetch() {
+        let mut st = PlaylistTabState::default();
+        let req1 = st.select_playlist(12);
+        assert!(st.items_loading);
+        assert!(st.items.is_empty());
+
+        let snap_before = st.lists_snapshot_seq;
+        let out = st.apply_restored_item_local(12, sample_entry("v001", 0), 0, false, snap_before);
+        assert!(out.needs_initial_refetch);
+        assert!(!st.items_loading);
+        assert!(st.items.is_empty());
+        // 先行取得 req1 は世代失効しているため古い応答は破棄される
+        assert!(!st.apply_initial_items(req1, 12, vec![sample_entry("stale", 0)]));
+
+        // 再発行された先頭ページ取得が全件・次ページフラグを正しく反映する
+        let req2 = st.select_playlist(12);
+        let page: Vec<PlaylistEntry> = (0..PLAYLIST_ITEMS_PAGE_LIMIT as i64)
+            .map(|i| sample_entry(&format!("v{i:03}"), i))
+            .collect();
+        assert!(st.apply_initial_items(req2, 12, page));
+        assert_eq!(st.items.len(), PLAYLIST_ITEMS_PAGE_LIMIT as usize);
+        assert!(st.pl_has_more);
+    }
+
+    /// PLP-07: インラインリネームの編集世代が別プレイリスト編集への切替後に先行完了から新編集状態を保護する。
+    #[test]
+    fn plp_07_rename_edit_gen_protects_switched_rename_session() {
+        let mut st = PlaylistTabState::default();
+        let gen_p1 = st.begin_rename(1);
+        st.renaming_submitting = true;
+
+        // P1 送信中に P2 の編集へ切り替わる
+        let gen_p2 = st.begin_rename(2);
+        assert_ne!(gen_p1, gen_p2);
+        assert_eq!(st.renaming_id, Some(2));
+        assert!(!st.renaming_submitting);
+
+        // P1 の完了が届いても P2 の編集状態は解除されず false を返す
+        assert!(!st.on_playlist_renamed(1, gen_p1));
+        assert_eq!(st.renaming_id, Some(2));
+        assert_eq!(st.renaming_edit_gen, gen_p2);
+
+        // P2 自身の世代で完了すれば解除され true を返す
+        assert!(st.on_playlist_renamed(2, gen_p2));
         assert_eq!(st.renaming_id, None);
     }
 }

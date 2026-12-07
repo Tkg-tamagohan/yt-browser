@@ -1704,9 +1704,9 @@ impl ShellView {
         }
     }
 
-    fn on_context_menu_playlist_added(
+    /// プレイリスト項目追加成功後に展開中の関連パネル・`/feed`・`/search`・`/library` を横断同期する。
+    pub(super) fn on_playlist_item_added_across_views(
         &mut self,
-        _source: ContextMenuSource,
         playlist_id: i64,
         cx: &mut Context<Self>,
     ) {
@@ -1732,6 +1732,15 @@ impl ShellView {
         if self.library.session.initialized || self.active_tab == NavTab::Library {
             self.library_on_playlist_item_added(playlist_id, cx);
         }
+    }
+
+    fn on_context_menu_playlist_added(
+        &mut self,
+        _source: ContextMenuSource,
+        playlist_id: i64,
+        cx: &mut Context<Self>,
+    ) {
+        self.on_playlist_item_added_across_views(playlist_id, cx);
     }
 
     pub(super) fn context_menu_select_playlist(
