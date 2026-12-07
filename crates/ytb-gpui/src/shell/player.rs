@@ -185,9 +185,11 @@ impl ShellView {
             .filter(|(vid, _)| vid == &video_id)
             .map(|(_, segs)| segs.clone());
 
+        let mut prev_video_for_chat: Option<String> = None;
         if let Some(entry) = self.cards.get_mut(&instance_id) {
             let video_changed = entry.state.video_id != video_id;
             if video_changed {
+                prev_video_for_chat = Some(entry.state.video_id.clone());
                 self.ab_store.drop_instance(instance_id);
             }
             entry.state = state.clone();
@@ -246,6 +248,10 @@ impl ShellView {
                 },
             );
             need_channel_fetch = true;
+        }
+
+        if let Some(prev_vid) = prev_video_for_chat {
+            self.cleanup_chat_panel(instance_id, Some(&prev_vid));
         }
 
         if need_channel_fetch {
@@ -1061,16 +1067,18 @@ impl ShellView {
             ));
         }
 
-        // Phase 4-3b 本接続ボタン（キュー・ループ・A-B・ブックマーク）＋後続フェーズ（4-3c / 4-7）準備中ボタン
+        // プレイヤーカード拡張ボタン群（キュー・ループ・A-B・ブックマーク・関連動画・ライブチャット）
         let loop_mode = self.queue_store.loop_mode(instance_id);
         let ab_state = self.ab_store.state_for(instance_id, &st.video_id);
         let ab_busy = self.ab_in_flight.contains(&instance_id);
         let carrying_queue = self.queue_store.queue_key_of_instance(instance_id);
         let vid_for_ab = st.video_id.clone();
         let vid_for_bm = st.video_id.clone();
+        let vid_for_chat = st.video_id.clone();
         let pos_for_bm = st.position;
+        let chat_open = self.is_chat_panel_open(instance_id, &st.video_id);
 
-        let coming_soon_row = div()
+        let extra_actions_row = div()
             .flex()
             .flex_wrap()
             .items_center()
@@ -1153,12 +1161,22 @@ impl ShellView {
                 }),
             ))
             .child(button(
-                SharedString::from(format!("p-{instance_id}-soon-chat")),
-                t(lang, "player.comingSoon.chat"),
-                ButtonVariant::Ghost,
-                true,
+                SharedString::from(format!("p-{instance_id}-chat")),
+                if chat_open {
+                    t(lang, "chat.hide")
+                } else {
+                    t(lang, "chat.show")
+                },
+                if chat_open {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Default
+                },
+                false,
                 theme,
-                |_, _, _| {},
+                cx.listener(move |this, _, _, cx| {
+                    this.toggle_chat_panel(instance_id, vid_for_chat.clone(), cx);
+                }),
             ));
 
         let mut card = div()
@@ -1417,7 +1435,7 @@ impl ShellView {
                         }),
                     )),
             )
-            .child(coming_soon_row);
+            .child(extra_actions_row);
 
         if entry.desc_open {
             card = card.child(self.render_desc_panel(instance_id, entry, cx));
@@ -1501,6 +1519,10 @@ impl ShellView {
                     }),
                 },
             ));
+        }
+
+        if chat_open {
+            card = card.child(self.render_chat_panel(instance_id, &st.video_id, cx));
         }
 
         card

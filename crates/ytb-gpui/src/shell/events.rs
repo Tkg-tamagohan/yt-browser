@@ -5,8 +5,8 @@ use std::sync::Arc;
 use gpui::{Context, SharedString};
 use ytb_core::deep_link::OpenUrlItem;
 use ytb_core::model::{
-    FeedNewItems, FeedReadUpdated, FeedStatus, LiveWaitStatus, PlayerEnded, PlayerState,
-    SettingChanged,
+    ChatEvent, ChatReset, ChatStatus, FeedNewItems, FeedReadUpdated, FeedStatus, LiveWaitStatus,
+    PlayerEnded, PlayerState, SettingChanged,
 };
 use ytb_core::mpv::{pip_default_enabled, SETTING_PIP_DEFAULT};
 use ytb_core::sponsor::SETTING_SHOW_SEGMENTS;
@@ -23,7 +23,9 @@ use crate::logic::playback_error::{
 };
 use crate::logic::shortcuts::{shortcuts_enabled, SETTING_UI_SHORTCUTS};
 
-use super::{NavTab, PlayerIdEvent, ShellView, SponsorSegmentsEvent, SponsorSkippedEvent};
+use super::{
+    ChatOpenPanelEvent, NavTab, PlayerIdEvent, ShellView, SponsorSegmentsEvent, SponsorSkippedEvent,
+};
 
 impl ShellView {
     // =========================================================================
@@ -78,10 +80,17 @@ impl ShellView {
                     let q_fx = self.queue_store.on_player_ended(&ev);
                     self.apply_queue_effects(q_fx, cx);
                     if ev.closed {
+                        self.cleanup_chat_panel(ev.instance_id, Some(&ev.video_id));
                         self.cards.remove(&ev.instance_id);
                         self.sponsor_segments.remove(&ev.instance_id);
                         self.close_context_menu_if_source_card(ev.instance_id, cx);
                         self.prune_shortcut_selection();
+                    } else if ev
+                        .continued_video_id
+                        .as_deref()
+                        .is_some_and(|next| next != ev.video_id)
+                    {
+                        self.cleanup_chat_panel(ev.instance_id, Some(&ev.video_id));
                     }
                     self.refresh_resume_hint_now(cx);
                     cx.notify();
@@ -92,6 +101,7 @@ impl ShellView {
                     self.ab_store.drop_instance(ev.instance_id);
                     let q_fx = self.queue_store.on_player_closed(ev.instance_id);
                     self.apply_queue_effects(q_fx, cx);
+                    self.cleanup_chat_panel(ev.instance_id, None);
                     self.cards.remove(&ev.instance_id);
                     self.sponsor_segments.remove(&ev.instance_id);
                     self.close_context_menu_if_source_card(ev.instance_id, cx);
@@ -195,6 +205,26 @@ impl ShellView {
                         ToastKind::Info,
                         cx,
                     );
+                }
+            }
+            "chat://message" => {
+                if let Ok(evs) = serde_json::from_value::<Vec<ChatEvent>>(payload) {
+                    self.handle_chat_messages(evs, cx);
+                }
+            }
+            "chat://status" => {
+                if let Ok(st) = serde_json::from_value::<ChatStatus>(payload) {
+                    self.handle_chat_status(st, cx);
+                }
+            }
+            "chat://reset" => {
+                if let Ok(rst) = serde_json::from_value::<ChatReset>(payload) {
+                    self.handle_chat_reset(rst, cx);
+                }
+            }
+            "chat://open_panel" => {
+                if let Ok(ev) = serde_json::from_value::<ChatOpenPanelEvent>(payload) {
+                    self.handle_chat_open_panel(ev.instance_id, ev.video_id, cx);
                 }
             }
             "settings://changed" => {

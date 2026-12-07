@@ -1,0 +1,702 @@
+//! 独立 GPUI サブウィンドウ `/chat`（`src/routes/chat/+page.svelte` 準拠）。
+//!
+//! - 動画単位に 1 窓で開き、`chat.popup_ontop`・`chat.popup_geometry` を復元・保存する。
+//! - ヘッダにタイトル・最前面トグル（`chat.pin`）・パネル復帰ボタン（`chat.toPanel`）を配置する。
+//! - `chat.popup_show_author`・`chat.popup_font_size`・`chat.popup_opacity` の初期読込と
+//!   `settings://changed` リアルタイム追従（イベント優先で巻き戻り防止）を行う。
+//! - 100ms 単発バッチタイマーのみを使用し、未着信時はタイマー非稼働で `M5 == 0.0` を維持する。
+//! - 窓破棄時は `PopupGeomTracker` を `force = true` で最終保存し、`ChatPoller::release` と
+//!   `unregister_popup` を対称解放する。
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui::{
+    div, prelude::*, Bounds, Context, FontWeight, IntoElement, Pixels, Render, ScrollHandle,
+    SharedString, Subscription, Task, Window,
+};
+use serde::Deserialize;
+use tokio::runtime::Handle as TokioHandle;
+use tokio::sync::{broadcast, oneshot};
+use ytb_core::chat::popup::PopupGeomTracker;
+use ytb_core::chat::{
+    ChatPoller, POPUP_CONSUMER, SETTING_CHAT_POPUP_FONT_SIZE, SETTING_CHAT_POPUP_GEOMETRY,
+    SETTING_CHAT_POPUP_ONTOP, SETTING_CHAT_POPUP_OPACITY, SETTING_CHAT_POPUP_SHOW_AUTHOR,
+};
+use ytb_core::db::Db;
+use ytb_core::model::{ChatEvent, ChatReset, ChatStatus, PlayerEnded, PlayerState, SettingChanged};
+use ytb_core::mpv::{pip_default_enabled, PlayerManager};
+use ytb_core::ports::{emit_event, EventSink};
+use ytb_core::workflow;
+
+use crate::components::button::{button, ButtonVariant};
+use crate::components::chat_list::{render_chat_list, ChatListOptions};
+use crate::i18n::{t, Language, SETTING_UI_LANGUAGE};
+use crate::logic::chat::{
+    compact_chat_buffer, enqueue_chat_events, reset_chat_buffer, ChatBufferState,
+    PopupDisplayPrefs, CHAT_BATCH_WINDOW_MS, CHAT_CAP,
+};
+use crate::platform;
+use crate::theme::{Theme, ThemeMode, SETTING_UI_THEME};
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PopupPlayerIdEvent {
+    instance_id: u32,
+}
+
+/// ポップアップ窓破棄時に `unregister_popup` 等を行うクリーンアップコールバック。
+pub type PopupCleanupFn = Box<dyn FnOnce(&str) + Send>;
+
+/// 独立チャットポップアップ窓の初期化引数。
+pub struct ChatPopupInit {
+    pub video_id: String,
+    pub instance_id: u32,
+    pub db: Db,
+    pub rt_handle: TokioHandle,
+    pub poller: Arc<ChatPoller>,
+    pub players: Arc<PlayerManager>,
+    pub event_sink: Arc<dyn EventSink>,
+    pub event_rx: broadcast::Receiver<(String, serde_json::Value)>,
+    pub close_rx: oneshot::Receiver<()>,
+    pub initial_ontop: bool,
+    pub initial_prefs: PopupDisplayPrefs,
+    pub initial_theme: Theme,
+    pub initial_lang: Language,
+    pub tz_offset_minutes: i32,
+    pub window_title: String,
+    pub on_cleanup: PopupCleanupFn,
+}
+
+/// 独立 GPUI チャットポップアップ窓（`/chat`）のルートビュー。
+pub struct ChatPopupView {
+    video_id: String,
+    instance_id: u32,
+    db: Db,
+    rt_handle: TokioHandle,
+    poller: Arc<ChatPoller>,
+    players: Arc<PlayerManager>,
+    event_sink: Arc<dyn EventSink>,
+
+    hwnd: Option<isize>,
+    ontop: bool,
+    ontop_event_seen: bool,
+    prefs: PopupDisplayPrefs,
+    prefs_gen: u64,
+    theme: Theme,
+    lang: Language,
+    tz_offset_minutes: i32,
+
+    can_return: bool,
+    status: Option<String>,
+    error: Option<String>,
+
+    buffer: ChatBufferState,
+    scroll_handle: ScrollHandle,
+    flush_task: Option<Task<()>>,
+
+    geom_tracker: Arc<PopupGeomTracker>,
+    last_bounds: Option<Bounds<Pixels>>,
+
+    cleaned_up: bool,
+    on_cleanup: Option<PopupCleanupFn>,
+    _subscriptions: Vec<Subscription>,
+    _event_task: Option<Task<()>>,
+    _close_task: Option<Task<()>>,
+}
+
+impl ChatPopupView {
+    pub fn new(init: ChatPopupInit, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let hwnd = platform::find_current_process_window_by_title(&init.window_title);
+        if let Some(h) = hwnd {
+            if init.initial_ontop {
+                if let Err(e) = platform::set_window_always_on_top(h, true) {
+                    tracing::warn!(error = %e, video_id = %init.video_id, "ポップアップ初期最前面の適用に失敗");
+                }
+            }
+        }
+
+        let geom_tracker = Arc::new(PopupGeomTracker::new());
+        let initial_bounds = window.window_bounds().get_bounds();
+        let init_x = f32::from(initial_bounds.origin.x).round() as i32;
+        let init_y = f32::from(initial_bounds.origin.y).round() as i32;
+        let init_w = f32::from(initial_bounds.size.width).round().max(1.0) as u32;
+        let init_h = f32::from(initial_bounds.size.height).round().max(1.0) as u32;
+        geom_tracker.fill_pos(init_x, init_y);
+        geom_tracker.fill_size(init_w, init_h);
+
+        let can_return = init
+            .players
+            .position_of_instance(init.instance_id, &init.video_id)
+            .is_some();
+
+        let mut subscriptions = Vec::new();
+        subscriptions.push(cx.observe_window_bounds(window, |this, window, _cx| {
+            this.record_window_bounds(window, false);
+        }));
+
+        let weak_for_close = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            let _ = weak_for_close.update(cx, |view, _cx| {
+                view.finalize_cleanup_with_bounds(window);
+            });
+            true
+        });
+
+        let mut rx = init.event_rx;
+        let event_task = cx.spawn_in(window, async move |this, cx| loop {
+            match rx.recv().await {
+                Ok((event, payload)) => {
+                    let res = this.update_in(cx, |view, window, cx| {
+                        view.handle_event(&event, payload, window, cx);
+                    });
+                    if res.is_err() {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(
+                        skipped,
+                        "チャットポップアップのイベント購読が遅延したため再同期します"
+                    );
+                    let res = this.update(cx, |view, cx| {
+                        view.resync_after_lag(cx);
+                    });
+                    if res.is_err() {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        });
+
+        let close_rx = init.close_rx;
+        let close_task = cx.spawn_in(window, async move |this, cx| {
+            if close_rx.await.is_ok() {
+                let _ = this.update_in(cx, |view, window, _cx| {
+                    view.finalize_cleanup_with_bounds(window);
+                    window.remove_window();
+                });
+            }
+        });
+
+        let view = Self {
+            video_id: init.video_id,
+            instance_id: init.instance_id,
+            db: init.db,
+            rt_handle: init.rt_handle,
+            poller: init.poller,
+            players: init.players,
+            event_sink: init.event_sink,
+            hwnd,
+            ontop: init.initial_ontop,
+            ontop_event_seen: false,
+            prefs: init.initial_prefs,
+            prefs_gen: 0,
+            theme: init.initial_theme,
+            lang: init.initial_lang,
+            tz_offset_minutes: init.tz_offset_minutes,
+            can_return,
+            status: None,
+            error: None,
+            buffer: ChatBufferState::new(),
+            scroll_handle: ScrollHandle::new(),
+            flush_task: None,
+            geom_tracker,
+            last_bounds: Some(initial_bounds),
+            cleaned_up: false,
+            on_cleanup: Some(init.on_cleanup),
+            _subscriptions: subscriptions,
+            _event_task: Some(event_task),
+            _close_task: Some(close_task),
+        };
+
+        // イベント購読開始後に DB 設定を再確認（イベント優先フラグで巻き戻り防止）
+        view.load_initial_settings(cx);
+        view
+    }
+
+    pub fn hwnd(&self) -> Option<isize> {
+        self.hwnd
+    }
+
+    pub fn bring_to_front(&self) {
+        if let Some(h) = self.hwnd {
+            platform::bring_hwnd_to_front(h);
+        }
+    }
+
+    fn load_initial_settings(&self, cx: &mut Context<Self>) {
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || {
+                    let ontop_raw = db.setting_get(SETTING_CHAT_POPUP_ONTOP).ok().flatten();
+                    let author_raw = db
+                        .setting_get(SETTING_CHAT_POPUP_SHOW_AUTHOR)
+                        .ok()
+                        .flatten();
+                    let size_raw = db.setting_get(SETTING_CHAT_POPUP_FONT_SIZE).ok().flatten();
+                    let opacity_raw = db.setting_get(SETTING_CHAT_POPUP_OPACITY).ok().flatten();
+                    (ontop_raw, author_raw, size_raw, opacity_raw)
+                })
+                .await;
+            if let Ok((ontop_raw, author_raw, size_raw, opacity_raw)) = res {
+                let _ = this.update(cx, |view, cx| {
+                    if !view.ontop_event_seen {
+                        let next_ontop = pip_default_enabled(ontop_raw);
+                        if view.ontop != next_ontop {
+                            view.ontop = next_ontop;
+                            if let Some(h) = view.hwnd {
+                                let _ = platform::set_window_always_on_top(h, next_ontop);
+                            }
+                        }
+                    }
+                    view.prefs
+                        .apply_initial_load(author_raw, size_raw, opacity_raw);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn resync_after_lag(&mut self, cx: &mut Context<Self>) {
+        self.can_return = self
+            .players
+            .position_of_instance(self.instance_id, &self.video_id)
+            .is_some();
+        let start_gen = self.prefs_gen;
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || {
+                    let ontop_raw = db.setting_get(SETTING_CHAT_POPUP_ONTOP).ok().flatten();
+                    let author_raw = db
+                        .setting_get(SETTING_CHAT_POPUP_SHOW_AUTHOR)
+                        .ok()
+                        .flatten();
+                    let size_raw = db.setting_get(SETTING_CHAT_POPUP_FONT_SIZE).ok().flatten();
+                    let opacity_raw = db.setting_get(SETTING_CHAT_POPUP_OPACITY).ok().flatten();
+                    (ontop_raw, author_raw, size_raw, opacity_raw)
+                })
+                .await;
+            if let Ok((ontop_raw, author_raw, size_raw, opacity_raw)) = res {
+                let _ = this.update(cx, |view, cx| {
+                    if view.prefs_gen != start_gen {
+                        return;
+                    }
+                    let next_ontop = pip_default_enabled(ontop_raw);
+                    if view.ontop != next_ontop {
+                        view.ontop = next_ontop;
+                        if let Some(h) = view.hwnd {
+                            let _ = platform::set_window_always_on_top(h, next_ontop);
+                        }
+                    }
+                    let mut fresh = PopupDisplayPrefs::default();
+                    fresh.apply_initial_load(author_raw, size_raw, opacity_raw);
+                    view.prefs = fresh;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn record_window_bounds(&mut self, window: &Window, force_sync: bool) {
+        let bounds = window.window_bounds().get_bounds();
+        let x = f32::from(bounds.origin.x).round() as i32;
+        let y = f32::from(bounds.origin.y).round() as i32;
+        let w = f32::from(bounds.size.width).round().max(0.0) as u32;
+        let h = f32::from(bounds.size.height).round().max(0.0) as u32;
+        if w < 50 || h < 50 {
+            if force_sync {
+                save_popup_geometry_sync(&self.db, &self.geom_tracker, true);
+            }
+            return;
+        }
+
+        if let Some(prev) = self.last_bounds {
+            let prev_x = f32::from(prev.origin.x).round() as i32;
+            let prev_y = f32::from(prev.origin.y).round() as i32;
+            let prev_w = f32::from(prev.size.width).round().max(1.0) as u32;
+            let prev_h = f32::from(prev.size.height).round().max(1.0) as u32;
+            if x != prev_x || y != prev_y {
+                if self.geom_tracker.needs_size() {
+                    self.geom_tracker.fill_size(w, h);
+                }
+                self.geom_tracker.note_moved(x, y);
+            }
+            if w != prev_w || h != prev_h {
+                if self.geom_tracker.needs_pos() {
+                    self.geom_tracker.fill_pos(x, y);
+                }
+                self.geom_tracker.note_resized(w, h);
+            }
+        }
+        self.last_bounds = Some(bounds);
+
+        if force_sync {
+            save_popup_geometry_sync(&self.db, &self.geom_tracker, true);
+        } else if let Some(value) = self.geom_tracker.take_pending(false) {
+            let db = self.db.clone();
+            self.rt_handle.spawn_blocking(move || {
+                if let Err(e) = db.setting_set(SETTING_CHAT_POPUP_GEOMETRY, &value) {
+                    tracing::warn!(error = %e, "chat.popup_geometry の保存に失敗");
+                }
+            });
+        }
+    }
+
+    /// 窓破棄直前に現在の bounds を反映した上で最終 geometry 保存・利用者解放・登録解除を同期完了させる。
+    pub fn finalize_cleanup_with_bounds(&mut self, window: &Window) {
+        if self.cleaned_up {
+            return;
+        }
+        self.record_window_bounds(window, true);
+        self.finalize_cleanup();
+    }
+
+    /// 冪等クリーンアップ（`force = true` 最終保存・`ChatPoller::release`・`unregister_popup`・タイマー破棄）。
+    pub fn finalize_cleanup(&mut self) {
+        if self.cleaned_up {
+            return;
+        }
+        self.cleaned_up = true;
+        self.flush_task = None;
+        self._event_task = None;
+        self._close_task = None;
+        save_popup_geometry_sync(&self.db, &self.geom_tracker, true);
+        self.poller.release(&self.video_id, POPUP_CONSUMER);
+        if let Some(cb) = self.on_cleanup.take() {
+            cb(&self.video_id);
+        }
+    }
+
+    fn handle_event(
+        &mut self,
+        event: &str,
+        payload: serde_json::Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            "chat://message" => {
+                if let Ok(evs) = serde_json::from_value::<Vec<ChatEvent>>(payload) {
+                    let mine: Vec<ChatEvent> = evs
+                        .into_iter()
+                        .filter(|e| e.video_id == self.video_id)
+                        .collect();
+                    if mine.is_empty() {
+                        return;
+                    }
+                    let dirty = enqueue_chat_events(&mut self.buffer, &mine);
+                    if dirty && self.flush_task.is_none() {
+                        self.flush_task = Some(cx.spawn(async move |this, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(CHAT_BATCH_WINDOW_MS))
+                                .await;
+                            let _ = this.update(cx, |view, cx| {
+                                view.flush_task = None;
+                                compact_chat_buffer(&mut view.buffer, CHAT_CAP);
+                                view.scroll_handle.scroll_to_bottom();
+                                cx.notify();
+                            });
+                        }));
+                    }
+                }
+            }
+            "chat://status" => {
+                if let Ok(st) = serde_json::from_value::<ChatStatus>(payload) {
+                    if st.video_id.as_deref() == Some(self.video_id.as_str()) {
+                        self.status = Some(st.message);
+                        cx.notify();
+                    }
+                }
+            }
+            "chat://reset" => {
+                if let Ok(rst) = serde_json::from_value::<ChatReset>(payload) {
+                    if rst.video_id == self.video_id {
+                        self.flush_task = None;
+                        reset_chat_buffer(&mut self.buffer);
+                        cx.notify();
+                    }
+                }
+            }
+            "player://state" => {
+                if let Ok(st) = serde_json::from_value::<PlayerState>(payload) {
+                    if st.instance_id == self.instance_id {
+                        let next_can_return = st.video_id == self.video_id;
+                        if self.can_return != next_can_return {
+                            self.can_return = next_can_return;
+                            cx.notify();
+                        }
+                    }
+                }
+            }
+            "player://ended" => {
+                if let Ok(ev) = serde_json::from_value::<PlayerEnded>(payload) {
+                    if ev.instance_id == self.instance_id {
+                        let next_can_return = !ev.closed
+                            && ev.continued_video_id.as_deref().unwrap_or(&ev.video_id)
+                                == self.video_id;
+                        if self.can_return != next_can_return {
+                            self.can_return = next_can_return;
+                            cx.notify();
+                        }
+                    }
+                }
+            }
+            "player://closed" => {
+                if let Ok(ev) = serde_json::from_value::<PopupPlayerIdEvent>(payload) {
+                    if ev.instance_id == self.instance_id && self.can_return {
+                        self.can_return = false;
+                        cx.notify();
+                    }
+                }
+            }
+            "settings://changed" => {
+                if let Ok(ev) = serde_json::from_value::<SettingChanged>(payload) {
+                    if self.prefs.apply_setting_changed(&ev.key, &ev.value) {
+                        self.prefs_gen = self.prefs_gen.wrapping_add(1);
+                        cx.notify();
+                    } else if ev.key == SETTING_CHAT_POPUP_ONTOP {
+                        self.prefs_gen = self.prefs_gen.wrapping_add(1);
+                        self.ontop_event_seen = true;
+                        let next = pip_default_enabled(Some(ev.value));
+                        if self.ontop != next {
+                            self.ontop = next;
+                            if let Some(h) = self.hwnd {
+                                let _ = platform::set_window_always_on_top(h, next);
+                            }
+                            cx.notify();
+                        }
+                    } else if ev.key == SETTING_UI_THEME {
+                        let mode = ThemeMode::from_setting(Some(&ev.value));
+                        self.theme = Theme::from_mode(mode);
+                        cx.notify();
+                    } else if ev.key == SETTING_UI_LANGUAGE {
+                        self.lang = Language::from_setting(Some(&ev.value));
+                        let title = format!("{} - {}", t(self.lang, "chat.title"), self.video_id);
+                        window.set_window_title(&title);
+                        cx.notify();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn toggle_ontop(&mut self, cx: &mut Context<Self>) {
+        if self.hwnd.is_none() {
+            let title = format!("{} - {}", t(self.lang, "chat.title"), self.video_id);
+            self.hwnd = platform::find_current_process_window_by_title(&title);
+        }
+        let next = !self.ontop;
+        #[cfg(windows)]
+        {
+            let Some(h) = self.hwnd else {
+                self.error = Some("対象ウィンドウハンドルを取得できません".to_string());
+                cx.notify();
+                return;
+            };
+            if let Err(e) = platform::set_window_always_on_top(h, next) {
+                self.error = Some(e);
+                cx.notify();
+                return;
+            }
+        }
+        self.ontop = next;
+        self.ontop_event_seen = true;
+        self.prefs_gen = self.prefs_gen.wrapping_add(1);
+        self.error = None;
+        cx.notify();
+
+        let val = if next { "on" } else { "off" }.to_string();
+        let db = self.db.clone();
+        let sink = Arc::clone(&self.event_sink);
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let save_val = val.clone();
+            let res = rt
+                .spawn_blocking(move || db.setting_set(SETTING_CHAT_POPUP_ONTOP, &save_val))
+                .await;
+            match res {
+                Ok(Ok(())) => {
+                    emit_event(
+                        sink.as_ref(),
+                        "settings://changed",
+                        &SettingChanged {
+                            key: SETTING_CHAT_POPUP_ONTOP.to_string(),
+                            value: val,
+                        },
+                    );
+                }
+                Ok(Err(e)) => {
+                    let msg = e.to_string();
+                    let _ = this.update(cx, |view, cx| {
+                        view.error = Some(msg);
+                        cx.notify();
+                    });
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    let _ = this.update(cx, |view, cx| {
+                        view.error = Some(msg);
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn return_to_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let res = {
+            let _enter = self.rt_handle.enter();
+            workflow::chat::chat_popup_return_prepare(
+                &self.video_id,
+                self.instance_id,
+                &self.poller,
+                &self.players,
+            )
+        };
+        match res {
+            Ok(id) => {
+                // 先に panel:<id> を acquire 済みなので、この直後にポップアップを閉じても共有ポーラーは止まらない
+                self.event_sink.emit_json(
+                    "chat://open_panel",
+                    serde_json::json!({ "instanceId": self.instance_id, "videoId": id }),
+                );
+                self.event_sink.wake_host();
+                self.finalize_cleanup_with_bounds(window);
+                window.remove_window();
+            }
+            Err(e) => {
+                self.error = Some(e.to_string());
+                cx.notify();
+            }
+        }
+    }
+}
+
+impl Drop for ChatPopupView {
+    fn drop(&mut self) {
+        self.finalize_cleanup();
+    }
+}
+
+impl Render for ChatPopupView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let lang = self.lang;
+
+        let mut root = div()
+            .id(SharedString::from(format!(
+                "chat-popup-root-{}",
+                self.video_id
+            )))
+            .size_full()
+            .bg(theme.bg)
+            .text_color(theme.fg)
+            .flex()
+            .flex_col()
+            .px_3()
+            .py_2()
+            .opacity(self.prefs.opacity)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.fg_strong)
+                            .child(t(lang, "chat.title")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(button(
+                                SharedString::from(format!("chat-popup-pin-{}", self.video_id)),
+                                t(lang, "chat.pin"),
+                                if self.ontop {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Default
+                                },
+                                false,
+                                theme,
+                                cx.listener(|this, _, _, cx| {
+                                    this.toggle_ontop(cx);
+                                }),
+                            ))
+                            .child(button(
+                                SharedString::from(format!("chat-popup-return-{}", self.video_id)),
+                                t(lang, "chat.toPanel"),
+                                ButtonVariant::Default,
+                                !self.can_return,
+                                theme,
+                                cx.listener(|this, _, window, cx| {
+                                    this.return_to_panel(window, cx);
+                                }),
+                            )),
+                    ),
+            );
+
+        if let Some(status) = &self.status {
+            root = root.child(
+                div()
+                    .mt_1()
+                    .text_xs()
+                    .text_color(theme.warn)
+                    .flex_shrink_0()
+                    .child(status.clone()),
+            );
+        }
+
+        if let Some(error) = &self.error {
+            root = root.child(
+                div()
+                    .mt_1()
+                    .text_xs()
+                    .text_color(theme.danger)
+                    .flex_shrink_0()
+                    .child(error.clone()),
+            );
+        }
+
+        root.child(render_chat_list(
+            &self.buffer.items,
+            &self.scroll_handle,
+            ChatListOptions {
+                id: SharedString::from(format!("chat-popup-list-{}", self.video_id)),
+                show_author: self.prefs.show_author,
+                show_badges: false,
+                fill_height: true,
+                font_size_px: self.prefs.font_size,
+                tz_offset_minutes: self.tz_offset_minutes,
+            },
+            theme,
+            lang,
+        ))
+    }
+}
+
+fn save_popup_geometry_sync(db: &Db, tracker: &PopupGeomTracker, force: bool) {
+    let Some(value) = tracker.take_pending(force) else {
+        return;
+    };
+    if let Err(e) = db.setting_set(SETTING_CHAT_POPUP_GEOMETRY, &value) {
+        tracing::warn!(error = %e, "chat.popup_geometry の保存に失敗");
+    }
+}

@@ -4,6 +4,7 @@
 
 pub mod ab;
 pub mod bookmark;
+pub mod chat;
 pub mod context_menu;
 pub mod deeplink;
 pub mod desc;

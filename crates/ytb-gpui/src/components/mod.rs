@@ -1,6 +1,7 @@
 //! 最小自社 UI コンポーネント基盤（`gpui = "=0.2.2"` 単体構成）。
 
 pub mod button;
+pub mod chat_list;
 pub mod modal;
 pub mod related_panel;
 pub mod seek_bar;

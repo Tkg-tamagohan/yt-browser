@@ -10,11 +10,15 @@ pub mod platform;
 mod shell;
 pub mod theme;
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui::{px, size, AppContext, Application, Bounds, WindowBounds, WindowOptions};
+use gpui::{
+    px, size, AnyWindowHandle, AppContext, Application, Bounds, WindowBounds, WindowOptions,
+};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use tracing_subscriber::layer::SubscriberExt;
@@ -241,7 +245,13 @@ pub fn run() {
     let event_rx = event_sink_concrete.subscribe();
     let event_sink: Arc<dyn ports::EventSink> = event_sink_concrete.clone();
     let notifier: Arc<dyn ports::NotifierPort> = Arc::new(WinNotifier::new(paths.isolated_perf));
-    let popup_window: Arc<dyn ports::PopupWindowPort> = Arc::new(GpuiPopupWindow::new());
+    let popup_window_concrete = Arc::new(GpuiPopupWindow::new());
+    let popup_window: Arc<dyn ports::PopupWindowPort> = popup_window_concrete.clone();
+    let popup_registry: Arc<dyn shell::PopupWindowRegistry> = popup_window_concrete.clone();
+    let subscribe_events: shell::EventSubscribeFn = {
+        let sink = Arc::clone(&event_sink_concrete);
+        Arc::new(move || sink.subscribe())
+    };
     let monitor_provider: Arc<dyn ports::MonitorProvider> = Arc::new(GpuiMonitorProvider::new());
 
     let innertube = Arc::new(innertube::InnerTube::with_client(
@@ -453,6 +463,9 @@ pub fn run() {
         paths: paths.clone(),
         rt_handle: rt_handle.clone(),
         players: Arc::clone(&players),
+        chat_poller: Arc::clone(&chat_poller),
+        popup_registry,
+        subscribe_events,
         ytdlp_resolver,
         ytapi,
         innertube,
@@ -474,7 +487,30 @@ pub fn run() {
     let init_slot = std::sync::Mutex::new(Some(shell_init));
     Application::new().run(move |cx| {
         components::bind_keys(cx);
-        cx.on_window_closed(|cx| {
+        let main_window_handle: Rc<Cell<Option<AnyWindowHandle>>> = Rc::new(Cell::new(None));
+        let closing_children: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+        let main_for_close = Rc::clone(&main_window_handle);
+        let closing_for_close = Rc::clone(&closing_children);
+        cx.on_window_closed(move |cx| {
+            // メインウィンドウ閉鎖時は開いている全チャットポップアップを確実に閉鎖し、
+            // 最終 geometry を確定保存してからアプリを終了する
+            if let Some(main_h) = main_for_close.get() {
+                if !cx.windows().contains(&main_h) && !closing_for_close.get() {
+                    closing_for_close.set(true);
+                    for h in cx.windows() {
+                        if let Some(popup_h) = h.downcast::<pages::chat_popup::ChatPopupView>() {
+                            let _ = popup_h.update(cx, |view, window, _cx| {
+                                view.finalize_cleanup_with_bounds(window);
+                                window.remove_window();
+                            });
+                        } else {
+                            let _ = h.update(cx, |_, window, _| {
+                                window.remove_window();
+                            });
+                        }
+                    }
+                }
+            }
             if cx.windows().is_empty() {
                 cx.quit();
             }
@@ -484,20 +520,23 @@ pub fn run() {
         let bounds = Bounds::centered(None, size(px(960.0), px(640.0)), cx);
         let init = init_slot.lock().ok().and_then(|mut s| s.take());
         if let Some(init) = init {
-            let _ = cx.open_window(
+            if let Ok(handle) = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(MIN_WINDOW_WIDTH_PX), px(MIN_WINDOW_HEIGHT_PX))),
                     ..Default::default()
                 },
                 move |window, cx| cx.new(|cx| ShellView::new(init, window, cx)),
-            );
+            ) {
+                main_window_handle.set(Some(handle.into()));
+            }
         }
         cx.activate(true);
     });
 
     // ---- 終了時クリーンアップ ----
     shutdown.cancel();
+    popup_window_concrete.close_all_popups();
     rt.block_on(players.close_all());
     chat_poller.stop_all();
     if host_policy.start_native_ipc {

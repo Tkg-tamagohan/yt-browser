@@ -447,7 +447,7 @@ pub struct FeedStatus {
 
 /// チャットイベントの種別（設計書 §3.1 の ChatEvent）。
 /// 削除アクションは元メッセージを消さず `deleted` イベントとして記録する。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ChatKind {
     Text,
@@ -461,7 +461,7 @@ pub enum ChatKind {
 
 /// ライブチャット 1 イベント（設計書 §3.1 の ChatEvent）。
 /// `chat://message` バッチの要素。DB への保存はしない（仕様決定 AV）。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatEvent {
     /// InnerTube のアイテム ID（削除参照・重複除去用）。
@@ -487,7 +487,7 @@ pub struct ChatEvent {
 }
 
 /// `chat://status` イベントのペイロード（設計書 §3.2）。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatStatus {
     pub video_id: Option<String>,
@@ -499,7 +499,7 @@ pub struct ChatStatus {
 /// `chat://reset` イベントのペイロード（設計書 §3.2）。
 /// リプレイの後方シーク再アンカー時に送り、受け取ったパネルは対象動画の
 /// 既表示行を消してから後続の再送分を表示する（FR-24、仕様決定 AQ）。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatReset {
     pub video_id: String,

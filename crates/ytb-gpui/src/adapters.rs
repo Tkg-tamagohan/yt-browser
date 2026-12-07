@@ -61,7 +61,7 @@ impl EventSink for GpuiEventSink {
     }
 }
 
-/// チャットポップアップ窓の閉鎖ポート（Phase 4-7 で本格窓を接続）。
+/// チャットポップアップ窓の閉鎖ポート。
 #[derive(Clone, Default)]
 pub struct GpuiPopupWindow {
     closers: Arc<Mutex<HashMap<String, PopupCloser>>>,
@@ -72,8 +72,7 @@ impl GpuiPopupWindow {
         Self::default()
     }
 
-    /// 指定 `video_id` のポップアップ窓クローズハンドラを登録する（Phase 4-7 で接続予定）。
-    #[allow(dead_code)]
+    /// 指定 `video_id` のポップアップ窓クローズハンドラを登録する。
     pub fn register_popup<F>(&self, video_id: &str, close_fn: F)
     where
         F: Fn() + Send + Sync + 'static,
@@ -83,12 +82,34 @@ impl GpuiPopupWindow {
         }
     }
 
-    /// 指定 `video_id` のポップアップ窓クローズハンドラを解除する（Phase 4-7 で接続予定）。
-    #[allow(dead_code)]
+    /// 指定 `video_id` のポップアップ窓クローズハンドラを解除する。
     pub fn unregister_popup(&self, video_id: &str) {
         if let Ok(mut map) = self.closers.lock() {
             map.remove(video_id);
         }
+    }
+
+    /// 登録済みの全ポップアップ窓クローズハンドラを実行して取り除く（終了時整合用）。
+    pub fn close_all_popups(&self) {
+        let closers: Vec<PopupCloser> = self
+            .closers
+            .lock()
+            .ok()
+            .map(|mut m| m.drain().map(|(_, cb)| cb).collect())
+            .unwrap_or_default();
+        for close_fn in closers {
+            close_fn();
+        }
+    }
+}
+
+impl crate::shell::PopupWindowRegistry for GpuiPopupWindow {
+    fn register_popup(&self, video_id: &str, close_fn: Box<dyn Fn() + Send + Sync>) {
+        GpuiPopupWindow::register_popup(self, video_id, close_fn);
+    }
+
+    fn unregister_popup(&self, video_id: &str) {
+        GpuiPopupWindow::unregister_popup(self, video_id);
     }
 }
 
@@ -188,6 +209,27 @@ mod tests {
         assert!(closed.load(Ordering::SeqCst));
         // 2 回目は no-op
         popup.close_popup("abc12345678");
+    }
+
+    /// AD-02: `close_all_popups` は登録済みの全ポップアップを 1 回ずつ閉じ、解除済みは呼ばない。
+    #[test]
+    fn popup_window_close_all_invokes_all_registered_and_respects_unregister() {
+        let popup = GpuiPopupWindow::new();
+        let a = Arc::new(AtomicBool::new(false));
+        let b = Arc::new(AtomicBool::new(false));
+        let c = Arc::new(AtomicBool::new(false));
+        let a_c = Arc::clone(&a);
+        let b_c = Arc::clone(&b);
+        let c_c = Arc::clone(&c);
+        popup.register_popup("vidA0000001", move || a_c.store(true, Ordering::SeqCst));
+        popup.register_popup("vidB0000002", move || b_c.store(true, Ordering::SeqCst));
+        popup.register_popup("vidC0000003", move || c_c.store(true, Ordering::SeqCst));
+        popup.unregister_popup("vidB0000002");
+
+        popup.close_all_popups();
+        assert!(a.load(Ordering::SeqCst));
+        assert!(!b.load(Ordering::SeqCst));
+        assert!(c.load(Ordering::SeqCst));
     }
 
     /// AD-01: 先行 `subscribe()` しておけば UI 起動前に発火した複数イベントを欠落なく順序保持して受信できる。

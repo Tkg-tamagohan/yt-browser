@@ -20,12 +20,7 @@ pub async fn chat_start(
     instance_id: Option<u32>,
     poller: State<'_, Arc<ytb_core::chat::ChatPoller>>,
 ) -> Result<(), UiError> {
-    let id = parse_video_id(&video_id)?;
-    poller.acquire(
-        &id,
-        &ytb_core::chat::panel_consumer(instance_id),
-        instance_id,
-    );
+    ytb_core::workflow::chat::chat_start(&video_id, instance_id, poller.inner())?;
     Ok(())
 }
 
@@ -38,8 +33,7 @@ pub fn chat_stop(
     instance_id: Option<u32>,
     poller: State<'_, Arc<ytb_core::chat::ChatPoller>>,
 ) -> Result<(), UiError> {
-    let id = parse_video_id(&video_id)?;
-    poller.release(&id, &ytb_core::chat::panel_consumer(instance_id));
+    ytb_core::workflow::chat::chat_stop(&video_id, instance_id, poller.inner())?;
     Ok(())
 }
 
@@ -219,17 +213,12 @@ pub async fn chat_popup_return(
     video_id: String,
     instance_id: u32,
 ) -> Result<(), UiError> {
-    let id = parse_video_id(&video_id)?;
-    if players.position_of_instance(instance_id, &id).is_none() {
-        return Err(UiError::invalid_input(
-            "戻り先のプレイヤーが見つかりません（終了済みか別の動画を再生中です）",
-        ));
-    }
-    poller.acquire(
-        &id,
-        &ytb_core::chat::panel_consumer(Some(instance_id)),
-        Some(instance_id),
-    );
+    let id = ytb_core::workflow::chat::chat_popup_return_prepare(
+        &video_id,
+        instance_id,
+        poller.inner(),
+        players.inner(),
+    )?;
     // メイン窓のパネル表示は `chat://open_panel` 購読側で開く
     let _ = app.emit_to(
         "main",
