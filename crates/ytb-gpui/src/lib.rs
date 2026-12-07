@@ -17,7 +17,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    px, size, AnyWindowHandle, AppContext, Application, Bounds, WindowBounds, WindowOptions,
+    px, size, AnyWindowHandle, AppContext, Application, Bounds, SharedString, TitlebarOptions,
+    WindowBounds, WindowOptions,
 };
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
@@ -33,7 +34,8 @@ use crate::adapters::{GpuiEventSink, GpuiMonitorProvider, GpuiPopupWindow, WinNo
 use crate::i18n::{Language, SETTING_UI_LANGUAGE};
 use crate::image_cache::{ImageCache, ImageCacheConfig};
 use crate::platform::single_instance::{
-    acquire_or_forward, bring_current_process_window_to_front, run_pipe_server,
+    acquire_or_forward, bring_current_process_window_to_front, clear_main_window_hwnd,
+    find_current_process_first_window, register_main_window_hwnd, run_pipe_server,
     SingleInstanceOutcome, DEFAULT_MUTEX_NAME, DEFAULT_PIPE_NAME,
 };
 use crate::shell::{ShellInit, ShellView};
@@ -520,21 +522,34 @@ pub fn run() {
         let bounds = Bounds::centered(None, size(px(960.0), px(640.0)), cx);
         let init = init_slot.lock().ok().and_then(|mut s| s.take());
         if let Some(init) = init {
+            const MAIN_WINDOW_TITLE: &str = "yt-browser";
             if let Ok(handle) = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some(SharedString::from(MAIN_WINDOW_TITLE)),
+                        appears_transparent: false,
+                        ..Default::default()
+                    }),
                     window_min_size: Some(size(px(MIN_WINDOW_WIDTH_PX), px(MIN_WINDOW_HEIGHT_PX))),
                     ..Default::default()
                 },
                 move |window, cx| cx.new(|cx| ShellView::new(init, window, cx)),
             ) {
                 main_window_handle.set(Some(handle.into()));
+                if let Some(hwnd) =
+                    platform::find_current_process_window_by_title(MAIN_WINDOW_TITLE)
+                        .or_else(find_current_process_first_window)
+                {
+                    register_main_window_hwnd(hwnd);
+                }
             }
         }
         cx.activate(true);
     });
 
     // ---- 終了時クリーンアップ ----
+    clear_main_window_hwnd();
     shutdown.cancel();
     popup_window_concrete.close_all_popups();
     rt.block_on(players.close_all());

@@ -6,7 +6,7 @@
 //!   `ChatPoller::release` を対称実行
 //! - ポップアップ切替時は先に `POPUP_CONSUMER` を登録してからパネルを閉じ `panel:<id>` を解放
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,7 +20,7 @@ use ytb_core::chat::{
     POPUP_CONSUMER, SETTING_CHAT_POPUP_FONT_SIZE, SETTING_CHAT_POPUP_GEOMETRY,
     SETTING_CHAT_POPUP_ONTOP, SETTING_CHAT_POPUP_OPACITY, SETTING_CHAT_POPUP_SHOW_AUTHOR,
 };
-use ytb_core::model::{ChatEvent, ChatReset, ChatStatus};
+use ytb_core::model::{ChatEvent, ChatReset, ChatStatus, PlayerState};
 use ytb_core::mpv::pip_default_enabled;
 use ytb_core::workflow;
 
@@ -29,9 +29,9 @@ use crate::components::chat_list::{render_chat_list, ChatListOptions};
 use crate::components::toast::ToastKind;
 use crate::i18n::{t, t_fmt};
 use crate::logic::chat::{
-    compact_chat_buffer, enqueue_chat_events, push_buffered_chat_events, reset_chat_buffer,
-    resolve_popup_window_placement, ChatBufferState, PopupDisplayPrefs, CHAT_BATCH_WINDOW_MS,
-    CHAT_CAP,
+    compact_chat_buffer, enqueue_chat_events, plan_chat_panel_cleanup, push_buffered_chat_events,
+    reset_chat_buffer, resolve_popup_window_placement, should_accept_open_panel, ChatBufferState,
+    ChatPanelCleanupPlan, PopupDisplayPrefs, CHAT_BATCH_WINDOW_MS, CHAT_CAP,
 };
 use crate::pages::chat_popup::{ChatPopupInit, ChatPopupView};
 
@@ -46,9 +46,14 @@ impl ShellView {
     // =========================================================================
 
     pub(super) fn is_chat_panel_open(&self, instance_id: u32, video_id: &str) -> bool {
-        self.chat_panels
-            .get(&instance_id)
-            .is_some_and(|p| p.open && p.video_id == video_id)
+        self.chat_panels.get(&instance_id).is_some_and(|p| {
+            p.open
+                && (p.video_id == video_id
+                    || self
+                        .players
+                        .position_of_instance(instance_id, &p.video_id)
+                        .is_some())
+        })
     }
 
     /// 埋め込みチャットパネルの開閉をトグルする。
@@ -57,30 +62,42 @@ impl ShellView {
     pub(super) fn toggle_chat_panel(
         &mut self,
         instance_id: u32,
-        video_id: String,
+        _video_id: String,
         cx: &mut Context<Self>,
     ) {
-        let same_open = self
+        if let Some(open_vid) = self
             .chat_panels
             .get(&instance_id)
-            .is_some_and(|p| p.open && p.video_id == video_id);
-
-        if same_open {
+            .filter(|p| p.open)
+            .map(|p| p.video_id.clone())
+        {
             if let Some(panel) = self.chat_panels.get_mut(&instance_id) {
                 panel.flush_task = None;
                 panel.open = false;
                 panel.status = None;
             }
-            let _ = workflow::chat::chat_stop(&video_id, Some(instance_id), &self.chat_poller);
+            let _ = workflow::chat::chat_stop(&open_vid, Some(instance_id), &self.chat_poller);
             cx.notify();
             return;
         }
+
+        // 連続再生遷移（continued_video_id）直後の未更新カードから旧動画 ID で起動しないよう、
+        // PlayerManager 上の現在再生中動画 ID を正として検証・採用する
+        let Some(target_vid) = self
+            .players
+            .list()
+            .into_iter()
+            .find(|p| p.instance_id == instance_id)
+            .map(|p| p.video_id)
+        else {
+            return;
+        };
 
         // 同一インスタンスに別動画のパネルが残っていれば先に破棄・解放する
         if let Some(prev_vid) = self
             .chat_panels
             .get(&instance_id)
-            .filter(|p| p.video_id != video_id)
+            .filter(|p| p.video_id != target_vid)
             .map(|p| p.video_id.clone())
         {
             self.cleanup_chat_panel(instance_id, Some(&prev_vid));
@@ -88,7 +105,7 @@ impl ShellView {
 
         let start_res = {
             let _enter = self.rt_handle.enter();
-            workflow::chat::chat_start(&video_id, Some(instance_id), &self.chat_poller)
+            workflow::chat::chat_start(&target_vid, Some(instance_id), &self.chat_poller)
         };
         if let Err(e) = start_res {
             let msg = e.to_string();
@@ -104,7 +121,7 @@ impl ShellView {
             .chat_panels
             .entry(instance_id)
             .or_insert_with(|| ChatPanelState {
-                video_id: video_id.clone(),
+                video_id: target_vid.clone(),
                 open: false,
                 status: None,
                 buffer: ChatBufferState::new(),
@@ -140,6 +157,16 @@ impl ShellView {
                 return;
             }
         };
+
+        // 起票元インスタンスが実際にこの動画を再生中か PlayerManager で検証する
+        if !self.cards.contains_key(&instance_id)
+            || self
+                .players
+                .position_of_instance(instance_id, &vid)
+                .is_none()
+        {
+            return;
+        }
 
         // 既に同一動画のポップアップ窓が開いていれば前面化のみ行い、埋め込みパネルを閉じて解放する
         if self.focus_existing_chat_popup(&vid, cx) {
@@ -182,10 +209,11 @@ impl ShellView {
                 };
 
                 // DB 読込中に起票元プレイヤーが終了または別動画へ切り替わっていれば起動しない
-                if !view
-                    .cards
-                    .get(&instance_id)
-                    .is_some_and(|c| c.state.video_id == vid_for_task)
+                if !view.cards.contains_key(&instance_id)
+                    || view
+                        .players
+                        .position_of_instance(instance_id, &vid_for_task)
+                        .is_none()
                 {
                     return;
                 }
@@ -381,26 +409,25 @@ impl ShellView {
         }
 
         // 同一動画を複数プレイヤーで再生している場合は該当する全パネルへ配送する
-        let mut vid_to_instances: HashMap<&str, Vec<u32>> = HashMap::new();
-        for (&inst, card) in &self.cards {
-            vid_to_instances
-                .entry(card.state.video_id.as_str())
-                .or_default()
-                .push(inst);
-        }
-
+        // （連続再生遷移窓でカード更新前のパネルにも確実に届けるため PlayerManager 側も照合）
         let mut schedule_instances: Vec<(u32, String)> = Vec::new();
         for (vid, evs) in &by_video {
-            let Some(instances) = vid_to_instances.get(vid.as_str()) else {
-                continue;
-            };
-            for &inst in instances {
+            let matching_instances: Vec<u32> = self
+                .chat_panels
+                .iter()
+                .filter(|(&inst, panel)| {
+                    panel.video_id == *vid
+                        && self.cards.get(&inst).is_some_and(|c| {
+                            c.state.video_id == *vid
+                                || self.players.position_of_instance(inst, vid).is_some()
+                        })
+                })
+                .map(|(&inst, _)| inst)
+                .collect();
+            for inst in matching_instances {
                 let Some(panel) = self.chat_panels.get_mut(&inst) else {
                     continue;
                 };
-                if panel.video_id != *vid {
-                    continue;
-                }
                 if panel.open {
                     let dirty = enqueue_chat_events(&mut panel.buffer, evs);
                     if dirty && panel.flush_task.is_none() {
@@ -420,10 +447,10 @@ impl ShellView {
                     .timer(Duration::from_millis(CHAT_BATCH_WINDOW_MS))
                     .await;
                 let _ = this.update(cx, |view, cx| {
-                    let matches_card = view
-                        .cards
-                        .get(&inst)
-                        .is_some_and(|c| c.state.video_id == vid);
+                    let matches_card = view.cards.get(&inst).is_some_and(|c| {
+                        c.state.video_id == vid
+                            || view.players.position_of_instance(inst, &vid).is_some()
+                    });
                     if let Some(panel) = view.chat_panels.get_mut(&inst) {
                         panel.flush_task = None;
                         if !matches_card || panel.video_id != vid || !panel.open {
@@ -447,10 +474,10 @@ impl ShellView {
             for (&inst, panel) in &mut self.chat_panels {
                 if panel.open
                     && panel.video_id == vid
-                    && self
-                        .cards
-                        .get(&inst)
-                        .is_some_and(|c| c.state.video_id == vid)
+                    && self.cards.get(&inst).is_some_and(|c| {
+                        c.state.video_id == vid
+                            || self.players.position_of_instance(inst, vid).is_some()
+                    })
                 {
                     panel.status = Some(status.message.clone());
                     changed = true;
@@ -497,11 +524,19 @@ impl ShellView {
         video_id: String,
         cx: &mut Context<Self>,
     ) {
-        if !self
-            .cards
-            .get(&instance_id)
-            .is_some_and(|c| c.state.video_id == video_id)
-        {
+        let card = self.cards.get(&instance_id);
+        let player_matches = self
+            .players
+            .position_of_instance(instance_id, &video_id)
+            .is_some();
+        if !should_accept_open_panel(
+            card.is_some(),
+            card.map(|c| c.state.video_id.as_str()),
+            player_matches,
+            &video_id,
+        ) {
+            // `chat_popup_return_prepare` で先行登録された `panel:<id>` のリークを防ぐため必ず解放する
+            let _ = workflow::chat::chat_stop(&video_id, Some(instance_id), &self.chat_poller);
             return;
         }
         if let Some(prev_vid) = self
@@ -534,33 +569,60 @@ impl ShellView {
 
     /// 動画切替・プレイヤー終了・閉鎖時に旧動画の未フラッシュタイマーとバッファを破棄し、
     /// `ChatPoller::release` で利用者解除する。
+    /// `video_id == Some(expected)` の場合、既に別動画のパネルへ切替済みであれば新パネルを保持し
+    /// `expected` 側の利用者解放のみを行う。
     pub(super) fn cleanup_chat_panel(&mut self, instance_id: u32, video_id: Option<&str>) {
-        let removed_vid = self.chat_panels.remove(&instance_id).map(|mut p| {
-            p.flush_task = None;
-            p.video_id
-        });
-        let target_vid = removed_vid
-            .or_else(|| video_id.map(str::to_string))
-            .or_else(|| {
-                self.cards
-                    .get(&instance_id)
-                    .map(|c| c.state.video_id.clone())
-            });
-        if let Some(vid) = target_vid {
-            let _ = workflow::chat::chat_stop(&vid, Some(instance_id), &self.chat_poller);
+        let plan = plan_chat_panel_cleanup(
+            self.chat_panels
+                .get(&instance_id)
+                .map(|p| p.video_id.as_str()),
+            video_id,
+            self.cards
+                .get(&instance_id)
+                .map(|c| c.state.video_id.as_str()),
+        );
+        match plan {
+            ChatPanelCleanupPlan::RemoveAndRelease(vid) => {
+                if let Some(mut removed) = self.chat_panels.remove(&instance_id) {
+                    removed.flush_task = None;
+                }
+                let _ = workflow::chat::chat_stop(&vid, Some(instance_id), &self.chat_poller);
+            }
+            ChatPanelCleanupPlan::KeepPanelAndRelease(vid) => {
+                let _ = workflow::chat::chat_stop(&vid, Some(instance_id), &self.chat_poller);
+            }
+            ChatPanelCleanupPlan::Noop => {}
         }
     }
 
-    /// `RecvError::Lagged` 復帰時に生存していないプレイヤーインスタンスのチャットパネルを掃除する。
-    pub(super) fn prune_chat_panels_for_live_instances(&mut self, live_ids: &HashSet<u32>) {
+    /// `RecvError::Lagged` 復帰時に生存していない・または再生動画が変わったパネルを掃除し、
+    /// `chat://open_panel` 欠落による未展開 `panel:<id>` 利用者リークも冪等に回収する。
+    pub(super) fn prune_chat_panels_for_live_instances(&mut self, live: &[PlayerState]) {
+        let live_map: HashMap<u32, &str> = live
+            .iter()
+            .map(|s| (s.instance_id, s.video_id.as_str()))
+            .collect();
         let stale: Vec<(u32, String)> = self
             .chat_panels
             .iter()
-            .filter(|(inst, _)| !live_ids.contains(inst))
+            .filter(|(&inst, panel)| live_map.get(&inst).copied() != Some(panel.video_id.as_str()))
             .map(|(&inst, panel)| (inst, panel.video_id.clone()))
             .collect();
         for (inst, vid) in stale {
             self.cleanup_chat_panel(inst, Some(&vid));
+        }
+        for state in live {
+            let has_open_panel = self
+                .chat_panels
+                .get(&state.instance_id)
+                .is_some_and(|p| p.open && p.video_id == state.video_id);
+            if !has_open_panel {
+                let _ = workflow::chat::chat_stop(
+                    &state.video_id,
+                    Some(state.instance_id),
+                    &self.chat_poller,
+                );
+            }
         }
     }
 
@@ -576,7 +638,11 @@ impl ShellView {
     ) -> impl IntoElement {
         let theme = self.theme;
         let lang = self.lang;
-        let vid_for_popup = video_id.to_string();
+        let vid_for_popup = self
+            .chat_panels
+            .get(&instance_id)
+            .map(|p| p.video_id.clone())
+            .unwrap_or_else(|| video_id.to_string());
 
         let mut panel_div = div()
             .id(SharedString::from(format!("p-{instance_id}-chat-panel")))

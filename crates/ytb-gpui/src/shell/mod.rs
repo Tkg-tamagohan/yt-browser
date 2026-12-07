@@ -23,8 +23,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, prelude::*, px, Context, Entity, FocusHandle, Focusable, IntoElement, MouseButton, Render,
-    ScrollHandle, SharedString, Subscription, Task, Window, WindowHandle,
+    div, prelude::*, px, AnyWindowHandle, Context, Entity, FocusHandle, Focusable, IntoElement,
+    MouseButton, Render, ScrollHandle, SharedString, Subscription, Task, Window, WindowHandle,
 };
 use serde::Deserialize;
 use tokio::runtime::Handle as TokioHandle;
@@ -276,6 +276,7 @@ fn init_m6_bench_state(isolated_perf: bool) -> Option<M6BenchState> {
 }
 
 pub struct ShellView {
+    main_window_handle: AnyWindowHandle,
     db: Db,
     paths: AppPaths,
     rt_handle: TokioHandle,
@@ -717,6 +718,7 @@ impl ShellView {
         let initial_players = init.players.list();
 
         let mut view = Self {
+            main_window_handle: window.window_handle(),
             db: init.db,
             paths: init.paths,
             rt_handle: init.rt_handle,
@@ -853,7 +855,7 @@ impl ShellView {
                             live.iter().map(|state| state.instance_id).collect();
                         view.cards.retain(|id, _| live_ids.contains(id));
                         view.sponsor_segments.retain(|id, _| live_ids.contains(id));
-                        view.prune_chat_panels_for_live_instances(&live_ids);
+                        view.prune_chat_panels_for_live_instances(&live);
                         view.ab_store.retain_instances(&live_ids);
                         let q_fx = view.queue_store.retain_live_instances(&live_ids);
                         view.apply_queue_effects(q_fx, cx);

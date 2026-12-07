@@ -1,5 +1,6 @@
 //! Windows 単一インスタンス制御（`CreateMutexW` + Named Pipe + 現ユーザー SID 限定 ACL + 既存窓前面化）。
 
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Arc;
 
 #[cfg(windows)]
@@ -414,14 +415,45 @@ fn create_restricted_pipe_server(
     result
 }
 
-/// 現プロセスに属する可視トップレベルウィンドウを復元・前面化する。
+/// メインウィンドウ（`ShellView`）の `HWND`（`0` は未登録）。
+/// サブウィンドウ（`/chat` ポップアップ等、特に `HWND_TOPMOST`）が開いている間も
+/// `wake_host()` / 二重起動通知でメイン窓を確実に前面化するために保持する。
+static MAIN_WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// メインウィンドウ（`ShellView`）の `HWND` を登録する。
+pub fn register_main_window_hwnd(hwnd: isize) {
+    MAIN_WINDOW_HWND.store(hwnd, Ordering::SeqCst);
+}
+
+/// 登録済みメインウィンドウ `HWND` を解除する（終了時クリーンアップ用）。
+pub fn clear_main_window_hwnd() {
+    MAIN_WINDOW_HWND.store(0, Ordering::SeqCst);
+}
+
+/// 前面化対象の `HWND` を決定する純粋ヘルパ。
+/// 登録済みメイン窓が有効なら Z オーダー先頭のサブウィンドウより優先し、
+/// 未登録または無効な場合のみ列挙フォールバックを使用する。
+fn select_front_window_hwnd<FValid, FFallback>(
+    registered_main: isize,
+    is_valid: FValid,
+    fallback: FFallback,
+) -> Option<isize>
+where
+    FValid: FnOnce(isize) -> bool,
+    FFallback: FnOnce() -> Option<isize>,
+{
+    if registered_main != 0 && is_valid(registered_main) {
+        return Some(registered_main);
+    }
+    fallback()
+}
+
 #[cfg(windows)]
-pub fn bring_current_process_window_to_front() {
+fn enumerate_first_visible_process_window() -> Option<isize> {
     use windows_sys::core::BOOL;
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow,
-        ShowWindow, SW_RESTORE, SW_SHOW,
+        EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
     };
 
     struct Target {
@@ -446,13 +478,48 @@ pub fn bring_current_process_window_to_front() {
     };
     unsafe {
         EnumWindows(Some(enum_proc), &mut target as *mut Target as LPARAM);
-        if !target.hwnd.is_null() {
-            if IsIconic(target.hwnd) != 0 {
-                ShowWindow(target.hwnd, SW_RESTORE);
+    }
+    if target.hwnd.is_null() {
+        None
+    } else {
+        Some(target.hwnd as isize)
+    }
+}
+
+/// 現プロセスに属する最初の可視トップレベルウィンドウ `HWND` を返す（メイン窓起動直後の登録用）。
+#[cfg(windows)]
+pub fn find_current_process_first_window() -> Option<isize> {
+    enumerate_first_visible_process_window()
+}
+
+#[cfg(not(windows))]
+pub fn find_current_process_first_window() -> Option<isize> {
+    None
+}
+
+/// 現プロセスに属するメインウィンドウ（未登録時は可視トップレベルウィンドウ）を復元・前面化する。
+#[cfg(windows)]
+pub fn bring_current_process_window_to_front() {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IsIconic, IsWindow, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    };
+
+    let registered = MAIN_WINDOW_HWND.load(Ordering::SeqCst);
+    let target = select_front_window_hwnd(
+        registered,
+        |h| unsafe { IsWindow(h as HWND) != 0 },
+        enumerate_first_visible_process_window,
+    );
+    if let Some(hwnd_val) = target {
+        let hwnd = hwnd_val as HWND;
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
             } else {
-                ShowWindow(target.hwnd, SW_SHOW);
+                ShowWindow(hwnd, SW_SHOW);
             }
-            SetForegroundWindow(target.hwnd);
+            SetForegroundWindow(hwnd);
         }
     }
 }
@@ -590,5 +657,29 @@ mod tests {
 
         shutdown.cancel();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server_handle).await;
+    }
+
+    /// SI-01: 登録済みメイン窓 `HWND` が有効なら最前面サブウィンドウより優先し、無効/未登録時のみフォールバックする。
+    #[test]
+    fn si_01_select_front_window_hwnd_prefers_valid_registered_main() {
+        let mut fallback_called = false;
+        let selected = select_front_window_hwnd(
+            0x1000,
+            |h| h == 0x1000,
+            || {
+                fallback_called = true;
+                Some(0x2000)
+            },
+        );
+        assert_eq!(selected, Some(0x1000));
+        assert!(!fallback_called);
+
+        // 登録済みが無効（閉鎖済み）ならフォールバックを使う
+        let selected_stale = select_front_window_hwnd(0x1000, |_| false, || Some(0x2000));
+        assert_eq!(selected_stale, Some(0x2000));
+
+        // 未登録（0）ならフォールバックを使う
+        let selected_unset = select_front_window_hwnd(0, |_| true, || Some(0x3000));
+        assert_eq!(selected_unset, Some(0x3000));
     }
 }

@@ -34,7 +34,7 @@ use crate::components::chat_list::{render_chat_list, ChatListOptions};
 use crate::i18n::{t, Language, SETTING_UI_LANGUAGE};
 use crate::logic::chat::{
     compact_chat_buffer, enqueue_chat_events, reset_chat_buffer, ChatBufferState,
-    PopupDisplayPrefs, CHAT_BATCH_WINDOW_MS, CHAT_CAP,
+    OrderedSettingWriter, PopupDisplayPrefs, CHAT_BATCH_WINDOW_MS, CHAT_CAP,
 };
 use crate::platform;
 use crate::theme::{Theme, ThemeMode, SETTING_UI_THEME};
@@ -96,6 +96,8 @@ pub struct ChatPopupView {
     flush_task: Option<Task<()>>,
 
     geom_tracker: Arc<PopupGeomTracker>,
+    geom_writer: Arc<OrderedSettingWriter>,
+    ontop_writer: Arc<OrderedSettingWriter>,
     last_bounds: Option<Bounds<Pixels>>,
 
     cleaned_up: bool,
@@ -159,8 +161,8 @@ impl ChatPopupView {
                         skipped,
                         "チャットポップアップのイベント購読が遅延したため再同期します"
                     );
-                    let res = this.update(cx, |view, cx| {
-                        view.resync_after_lag(cx);
+                    let res = this.update_in(cx, |view, window, cx| {
+                        view.resync_after_lag(window, cx);
                     });
                     if res.is_err() {
                         break;
@@ -203,6 +205,8 @@ impl ChatPopupView {
             scroll_handle: ScrollHandle::new(),
             flush_task: None,
             geom_tracker,
+            geom_writer: Arc::new(OrderedSettingWriter::new()),
+            ontop_writer: Arc::new(OrderedSettingWriter::new()),
             last_bounds: Some(initial_bounds),
             cleaned_up: false,
             on_cleanup: Some(init.on_cleanup),
@@ -227,46 +231,6 @@ impl ChatPopupView {
     }
 
     fn load_initial_settings(&self, cx: &mut Context<Self>) {
-        let db = self.db.clone();
-        let rt = self.rt_handle.clone();
-        cx.spawn(async move |this, cx| {
-            let res = rt
-                .spawn_blocking(move || {
-                    let ontop_raw = db.setting_get(SETTING_CHAT_POPUP_ONTOP).ok().flatten();
-                    let author_raw = db
-                        .setting_get(SETTING_CHAT_POPUP_SHOW_AUTHOR)
-                        .ok()
-                        .flatten();
-                    let size_raw = db.setting_get(SETTING_CHAT_POPUP_FONT_SIZE).ok().flatten();
-                    let opacity_raw = db.setting_get(SETTING_CHAT_POPUP_OPACITY).ok().flatten();
-                    (ontop_raw, author_raw, size_raw, opacity_raw)
-                })
-                .await;
-            if let Ok((ontop_raw, author_raw, size_raw, opacity_raw)) = res {
-                let _ = this.update(cx, |view, cx| {
-                    if !view.ontop_event_seen {
-                        let next_ontop = pip_default_enabled(ontop_raw);
-                        if view.ontop != next_ontop {
-                            view.ontop = next_ontop;
-                            if let Some(h) = view.hwnd {
-                                let _ = platform::set_window_always_on_top(h, next_ontop);
-                            }
-                        }
-                    }
-                    view.prefs
-                        .apply_initial_load(author_raw, size_raw, opacity_raw);
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
-    }
-
-    fn resync_after_lag(&mut self, cx: &mut Context<Self>) {
-        self.can_return = self
-            .players
-            .position_of_instance(self.instance_id, &self.video_id)
-            .is_some();
         let start_gen = self.prefs_gen;
         let db = self.db.clone();
         let rt = self.rt_handle.clone();
@@ -288,6 +252,61 @@ impl ChatPopupView {
                     if view.prefs_gen != start_gen {
                         return;
                     }
+                    if !view.ontop_event_seen {
+                        let next_ontop = pip_default_enabled(ontop_raw);
+                        if view.ontop != next_ontop {
+                            view.ontop = next_ontop;
+                            if let Some(h) = view.hwnd {
+                                let _ = platform::set_window_always_on_top(h, next_ontop);
+                            }
+                        }
+                    }
+                    view.prefs
+                        .apply_initial_load(author_raw, size_raw, opacity_raw);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn resync_after_lag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.can_return = self
+            .players
+            .position_of_instance(self.instance_id, &self.video_id)
+            .is_some();
+        // 先行の初期読込を失効させるため世代を進めてから最新設定を一括再読込する
+        self.prefs_gen = self.prefs_gen.wrapping_add(1);
+        let start_gen = self.prefs_gen;
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || {
+                    let ontop_raw = db.setting_get(SETTING_CHAT_POPUP_ONTOP).ok().flatten();
+                    let author_raw = db
+                        .setting_get(SETTING_CHAT_POPUP_SHOW_AUTHOR)
+                        .ok()
+                        .flatten();
+                    let size_raw = db.setting_get(SETTING_CHAT_POPUP_FONT_SIZE).ok().flatten();
+                    let opacity_raw = db.setting_get(SETTING_CHAT_POPUP_OPACITY).ok().flatten();
+                    let theme_raw = db.setting_get(SETTING_UI_THEME).ok().flatten();
+                    let lang_raw = db.setting_get(SETTING_UI_LANGUAGE).ok().flatten();
+                    (
+                        ontop_raw,
+                        author_raw,
+                        size_raw,
+                        opacity_raw,
+                        theme_raw,
+                        lang_raw,
+                    )
+                })
+                .await;
+            if let Ok((ontop_raw, author_raw, size_raw, opacity_raw, theme_raw, lang_raw)) = res {
+                let _ = this.update_in(cx, |view, window, cx| {
+                    if view.prefs_gen != start_gen {
+                        return;
+                    }
                     let next_ontop = pip_default_enabled(ontop_raw);
                     if view.ontop != next_ontop {
                         view.ontop = next_ontop;
@@ -298,6 +317,15 @@ impl ChatPopupView {
                     let mut fresh = PopupDisplayPrefs::default();
                     fresh.apply_initial_load(author_raw, size_raw, opacity_raw);
                     view.prefs = fresh;
+                    let next_theme =
+                        Theme::from_mode(ThemeMode::from_setting(theme_raw.as_deref()));
+                    view.theme = next_theme;
+                    let next_lang = Language::from_setting(lang_raw.as_deref());
+                    if view.lang != next_lang {
+                        view.lang = next_lang;
+                        let title = format!("{} - {}", t(view.lang, "chat.title"), view.video_id);
+                        window.set_window_title(&title);
+                    }
                     cx.notify();
                 });
             }
@@ -314,7 +342,7 @@ impl ChatPopupView {
         let h = f32::from(bounds.size.height).round().max(0.0) as u32;
         if w < 50 || h < 50 {
             if force_sync {
-                save_popup_geometry_sync(&self.db, &self.geom_tracker, true);
+                save_popup_geometry_sync(&self.db, &self.geom_tracker, &self.geom_writer, true);
             }
             return;
         }
@@ -340,11 +368,15 @@ impl ChatPopupView {
         self.last_bounds = Some(bounds);
 
         if force_sync {
-            save_popup_geometry_sync(&self.db, &self.geom_tracker, true);
+            save_popup_geometry_sync(&self.db, &self.geom_tracker, &self.geom_writer, true);
         } else if let Some(value) = self.geom_tracker.take_pending(false) {
             let db = self.db.clone();
+            let writer = Arc::clone(&self.geom_writer);
+            let save_gen = writer.next_gen();
             self.rt_handle.spawn_blocking(move || {
-                if let Err(e) = db.setting_set(SETTING_CHAT_POPUP_GEOMETRY, &value) {
+                if let Err(e) = writer.write_if_latest(save_gen, || {
+                    db.setting_set(SETTING_CHAT_POPUP_GEOMETRY, &value)
+                }) {
                     tracing::warn!(error = %e, "chat.popup_geometry の保存に失敗");
                 }
             });
@@ -369,7 +401,7 @@ impl ChatPopupView {
         self.flush_task = None;
         self._event_task = None;
         self._close_task = None;
-        save_popup_geometry_sync(&self.db, &self.geom_tracker, true);
+        save_popup_geometry_sync(&self.db, &self.geom_tracker, &self.geom_writer, true);
         self.poller.release(&self.video_id, POPUP_CONSUMER);
         if let Some(cb) = self.on_cleanup.take() {
             cb(&self.video_id);
@@ -475,10 +507,12 @@ impl ChatPopupView {
                             cx.notify();
                         }
                     } else if ev.key == SETTING_UI_THEME {
+                        self.prefs_gen = self.prefs_gen.wrapping_add(1);
                         let mode = ThemeMode::from_setting(Some(&ev.value));
                         self.theme = Theme::from_mode(mode);
                         cx.notify();
                     } else if ev.key == SETTING_UI_LANGUAGE {
+                        self.prefs_gen = self.prefs_gen.wrapping_add(1);
                         self.lang = Language::from_setting(Some(&ev.value));
                         let title = format!("{} - {}", t(self.lang, "chat.title"), self.video_id);
                         window.set_window_title(&title);
@@ -512,41 +546,60 @@ impl ChatPopupView {
         self.ontop = next;
         self.ontop_event_seen = true;
         self.prefs_gen = self.prefs_gen.wrapping_add(1);
+        let target_prefs_gen = self.prefs_gen;
         self.error = None;
         cx.notify();
 
         let val = if next { "on" } else { "off" }.to_string();
         let db = self.db.clone();
+        let writer = Arc::clone(&self.ontop_writer);
+        let save_gen = writer.next_gen();
         let sink = Arc::clone(&self.event_sink);
         let rt = self.rt_handle.clone();
         cx.spawn(async move |this, cx| {
             let save_val = val.clone();
             let res = rt
-                .spawn_blocking(move || db.setting_set(SETTING_CHAT_POPUP_ONTOP, &save_val))
+                .spawn_blocking(move || {
+                    writer.write_if_latest(save_gen, || {
+                        db.setting_set(SETTING_CHAT_POPUP_ONTOP, &save_val)
+                    })
+                })
                 .await;
             match res {
-                Ok(Ok(())) => {
-                    emit_event(
-                        sink.as_ref(),
-                        "settings://changed",
-                        &SettingChanged {
-                            key: SETTING_CHAT_POPUP_ONTOP.to_string(),
-                            value: val,
-                        },
-                    );
+                Ok(Ok(true)) => {
+                    let _ = this.update(cx, |view, _cx| {
+                        // 連続トグル中に後続世代へ進んでいれば旧世代イベントを送出しない
+                        if view.prefs_gen == target_prefs_gen {
+                            emit_event(
+                                sink.as_ref(),
+                                "settings://changed",
+                                &SettingChanged {
+                                    key: SETTING_CHAT_POPUP_ONTOP.to_string(),
+                                    value: val,
+                                },
+                            );
+                        }
+                    });
+                }
+                Ok(Ok(false)) => {
+                    // 後続のトグルにより追い越されたためスキップ済み
                 }
                 Ok(Err(e)) => {
                     let msg = e.to_string();
                     let _ = this.update(cx, |view, cx| {
-                        view.error = Some(msg);
-                        cx.notify();
+                        if view.prefs_gen == target_prefs_gen {
+                            view.error = Some(msg);
+                            cx.notify();
+                        }
                     });
                 }
                 Err(e) => {
                     let msg = e.to_string();
                     let _ = this.update(cx, |view, cx| {
-                        view.error = Some(msg);
-                        cx.notify();
+                        if view.prefs_gen == target_prefs_gen {
+                            view.error = Some(msg);
+                            cx.notify();
+                        }
                     });
                 }
             }
@@ -571,8 +624,9 @@ impl ChatPopupView {
                     "chat://open_panel",
                     serde_json::json!({ "instanceId": self.instance_id, "videoId": id }),
                 );
-                self.event_sink.wake_host();
                 self.finalize_cleanup_with_bounds(window);
+                // 登録済みメイン窓 HWND を復元・前面化してから自窓を閉じる
+                self.event_sink.wake_host();
                 window.remove_window();
             }
             Err(e) => {
@@ -692,11 +746,17 @@ impl Render for ChatPopupView {
     }
 }
 
-fn save_popup_geometry_sync(db: &Db, tracker: &PopupGeomTracker, force: bool) {
+fn save_popup_geometry_sync(
+    db: &Db,
+    tracker: &PopupGeomTracker,
+    writer: &OrderedSettingWriter,
+    force: bool,
+) {
     let Some(value) = tracker.take_pending(force) else {
         return;
     };
-    if let Err(e) = db.setting_set(SETTING_CHAT_POPUP_GEOMETRY, &value) {
+    if let Err(e) = writer.write_final_sync(|| db.setting_set(SETTING_CHAT_POPUP_GEOMETRY, &value))
+    {
         tracing::warn!(error = %e, "chat.popup_geometry の保存に失敗");
     }
 }

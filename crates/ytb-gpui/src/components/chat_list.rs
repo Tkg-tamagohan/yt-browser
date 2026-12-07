@@ -158,10 +158,12 @@ pub fn render_chat_list(
             }
         }
 
+        // 1 行目の残余幅が極小のとき 1 文字縦列へ潰さず 2 行目全幅へ折り返すための最小幅
+        let msg_min_w = (base_fs * 6.0).min(140.0);
         row = row.child(
             div()
-                .min_w_0()
                 .flex_1()
+                .min_w(px(msg_min_w))
                 .text_color(theme.fg)
                 .child(item.event.message.clone()),
         );

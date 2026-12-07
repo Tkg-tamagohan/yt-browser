@@ -6,6 +6,8 @@
 //! - ポップアップ窓の位置/サイズ復元判定と表示設定（イベント優先）管理
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use ytb_core::chat::popup::{
     popup_font_size, popup_geometry_visible, popup_opacity, popup_show_author_enabled,
@@ -340,6 +342,103 @@ impl PopupDisplayPrefs {
     }
 }
 
+/// 非同期 `spawn_blocking` 書込と最終同期書込の順序逆転を防ぐ世代付き直列書込ゲート。
+///
+/// - 間引き保存や連続トグル時に古い世代の `spawn_blocking` が後着しても DB を巻き戻さない。
+/// - `write_final_sync` は先に世代を進めてから書込ロックを獲得するため、
+///   進行中の古い非同期書込の完了後に必ず最終値で確定上書きできる。
+#[derive(Default)]
+pub struct OrderedSettingWriter {
+    gen: AtomicU64,
+    write_lock: Mutex<()>,
+}
+
+impl OrderedSettingWriter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 新しい書込世代を発行する（先行世代を即座に失効させる）。
+    pub fn next_gen(&self) -> u64 {
+        self.gen.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
+    }
+
+    /// `target_gen` が最新世代のままのときのみ直列ロック下で `write_fn` を実行する。
+    /// 実行した場合は `Ok(true)`、より新しい世代に追い越されていた場合は `Ok(false)` を返す。
+    pub fn write_if_latest<E, F>(&self, target_gen: u64, write_fn: F) -> Result<bool, E>
+    where
+        F: FnOnce() -> Result<(), E>,
+    {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.gen.load(Ordering::SeqCst) != target_gen {
+            return Ok(false);
+        }
+        write_fn()?;
+        Ok(true)
+    }
+
+    /// 最終確定値を同期書込する。先に世代を進めて待機中の古い非同期書込をすべて無効化してから
+    /// ロックを獲得し、最終値が必ず最後に反映されるようにする。
+    pub fn write_final_sync<E, F>(&self, write_fn: F) -> Result<(), E>
+    where
+        F: FnOnce() -> Result<(), E>,
+    {
+        self.next_gen();
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        write_fn()
+    }
+}
+
+/// `chat://open_panel` を受理して埋め込みパネルを展開すべきかを判定する純粋述語。
+///
+/// 連続再生遷移（`continued_video_id`）から初回 `player://state` 到着までの窓では
+/// `card_video_id` が旧動画 ID のままでも `PlayerManager` 側は既に新動画へ切り替わっているため、
+/// カードが存在し `card_video_id` 一致または `player_matches_video` のいずれかを満たせば受理する。
+pub fn should_accept_open_panel(
+    card_exists: bool,
+    card_video_id: Option<&str>,
+    player_matches_video: bool,
+    target_video_id: &str,
+) -> bool {
+    card_exists && (card_video_id == Some(target_video_id) || player_matches_video)
+}
+
+/// `cleanup_chat_panel` の実行計画。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChatPanelCleanupPlan {
+    /// マップからパネルを削除（未フラッシュタイマー破棄）し、指定動画 ID の利用者を解放する。
+    RemoveAndRelease(String),
+    /// 新動画側のパネルは保持したまま、旧動画 ID の利用者のみを解放する。
+    KeepPanelAndRelease(String),
+    /// 解放対象なし。
+    Noop,
+}
+
+/// `cleanup_chat_panel` で新動画へ切替済みのパネルを誤破棄しないための純粋判定。
+///
+/// - `expected_video_id == Some(expected)`: 既存パネルの `video_id` が `expected` と一致する
+///   ときのみパネルを削除し、既に別動画へ更新済みならパネルを保持して `expected` のみ解放する。
+/// - `expected_video_id == None`（プレイヤー閉鎖）: 既存パネルまたはカードの動画 ID で削除・解放する。
+pub fn plan_chat_panel_cleanup(
+    existing_panel_video_id: Option<&str>,
+    expected_video_id: Option<&str>,
+    card_video_id: Option<&str>,
+) -> ChatPanelCleanupPlan {
+    match expected_video_id {
+        Some(expected) => {
+            if existing_panel_video_id == Some(expected) {
+                ChatPanelCleanupPlan::RemoveAndRelease(expected.to_string())
+            } else {
+                ChatPanelCleanupPlan::KeepPanelAndRelease(expected.to_string())
+            }
+        }
+        None => match existing_panel_video_id.or(card_video_id) {
+            Some(vid) => ChatPanelCleanupPlan::RemoveAndRelease(vid.to_string()),
+            None => ChatPanelCleanupPlan::Noop,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -589,5 +688,110 @@ mod tests {
         assert_eq!(prefs.font_size, 14.0);
         assert!(prefs.apply_setting_changed(SETTING_CHAT_POPUP_OPACITY, "0.05"));
         assert_eq!(prefs.opacity, 1.0);
+    }
+
+    /// CH-08: `OrderedSettingWriter` は遅延した旧世代書込を抑止し、最終同期書込と最新トグル値を保護する。
+    #[test]
+    fn ch_08_ordered_setting_writer_prevents_stale_overwrite_and_reverts() {
+        let writer = OrderedSettingWriter::new();
+        let mut persisted: Vec<&str> = Vec::new();
+
+        // 連続トグル: gen1 ("off") -> gen2 ("on") の順で発行された後、gen1 が遅れて到着
+        let gen1 = writer.next_gen();
+        let gen2 = writer.next_gen();
+
+        let wrote_gen1 = writer
+            .write_if_latest::<(), _>(gen1, || {
+                persisted.push("off");
+                Ok(())
+            })
+            .unwrap();
+        assert!(!wrote_gen1);
+        assert!(persisted.is_empty());
+
+        let wrote_gen2 = writer
+            .write_if_latest::<(), _>(gen2, || {
+                persisted.push("on");
+                Ok(())
+            })
+            .unwrap();
+        assert!(wrote_gen2);
+        assert_eq!(persisted, vec!["on"]);
+
+        // 間引き保存 gen3 発行後に窓閉鎖の write_final_sync が走ると、後着の gen3 は無効化される
+        let gen3 = writer.next_gen();
+        writer
+            .write_final_sync::<(), _>(|| {
+                persisted.push("final-geom");
+                Ok(())
+            })
+            .unwrap();
+        let wrote_gen3 = writer
+            .write_if_latest::<(), _>(gen3, || {
+                persisted.push("stale-geom");
+                Ok(())
+            })
+            .unwrap();
+        assert!(!wrote_gen3);
+        assert_eq!(persisted, vec!["on", "final-geom"]);
+    }
+
+    /// CH-09: 連続再生遷移窓における `should_accept_open_panel` と `plan_chat_panel_cleanup` の境界。
+    #[test]
+    fn ch_09_transition_window_open_panel_and_cleanup_guards() {
+        // 遷移窓: カードは旧動画 ID だが PlayerManager は新動画へ切替済み -> 受理する
+        assert!(should_accept_open_panel(
+            true,
+            Some("vidOld00001"),
+            true,
+            "vidNew00002"
+        ));
+        // 通常時: カードが一致 -> 受理する
+        assert!(should_accept_open_panel(
+            true,
+            Some("vidNew00002"),
+            false,
+            "vidNew00002"
+        ));
+        // カード消滅または双方不一致 -> 拒否する
+        assert!(!should_accept_open_panel(false, None, true, "vidNew00002"));
+        assert!(!should_accept_open_panel(
+            true,
+            Some("vidOld00001"),
+            false,
+            "vidNew00002"
+        ));
+
+        // 既に新動画パネルが開いている状態で旧動画の cleanup が来ても新パネルは削除しない
+        assert_eq!(
+            plan_chat_panel_cleanup(
+                Some("vidNew00002"),
+                Some("vidOld00001"),
+                Some("vidNew00002")
+            ),
+            ChatPanelCleanupPlan::KeepPanelAndRelease("vidOld00001".to_string())
+        );
+        // 対象動画が一致していれば削除＋解放する
+        assert_eq!(
+            plan_chat_panel_cleanup(
+                Some("vidOld00001"),
+                Some("vidOld00001"),
+                Some("vidOld00001")
+            ),
+            ChatPanelCleanupPlan::RemoveAndRelease("vidOld00001".to_string())
+        );
+        // プレイヤー閉鎖（expected == None）は既存パネルまたはカード動画 ID で削除＋解放する
+        assert_eq!(
+            plan_chat_panel_cleanup(Some("vidNew00002"), None, Some("vidOld00001")),
+            ChatPanelCleanupPlan::RemoveAndRelease("vidNew00002".to_string())
+        );
+        assert_eq!(
+            plan_chat_panel_cleanup(None, None, Some("vidOld00001")),
+            ChatPanelCleanupPlan::RemoveAndRelease("vidOld00001".to_string())
+        );
+        assert_eq!(
+            plan_chat_panel_cleanup(None, None, None),
+            ChatPanelCleanupPlan::Noop
+        );
     }
 }
