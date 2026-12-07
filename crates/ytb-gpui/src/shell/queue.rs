@@ -489,7 +489,7 @@ impl ShellView {
                     let _ = this.update(cx, |view, cx| match res {
                         Ok(Ok((name, needs_resolve))) => {
                             should_resolve = needs_resolve;
-                            view.refresh_all_open_related_video_actions(cx);
+                            view.on_playlist_item_added_across_views(playlist_id, cx);
                             view.push_toast(
                                 t_fmt(view.lang, "library.playlist.added", &[("name", &name)]),
                                 ToastKind::Success,
@@ -550,6 +550,13 @@ impl ShellView {
                             let _ = this.update(cx, |view, cx| {
                                 let fx = view.queue_store.remember_meta_if_present(&v);
                                 view.apply_queue_effects(fx, cx);
+                                if (view.library.session.initialized
+                                    || view.active_tab == NavTab::Library)
+                                    && view.library.session.playlist.selected_id
+                                        == Some(playlist_id)
+                                {
+                                    view.library_on_playlist_item_added(playlist_id, cx);
+                                }
                                 cx.notify();
                             });
                         }

@@ -21,11 +21,13 @@ use crate::logic::library::{
     video_ref_from_library_search, video_ref_from_watch_later, LibraryTab,
 };
 use crate::logic::livewait::wait_add_outcome_key;
+use crate::logic::playlist::video_ref_from_playlist_entry;
 use crate::logic::queue::{QueuePanelSideTab, MAX_QUEUE_ITEMS};
 use crate::logic::shortcuts::{
     can_dispatch_shortcut, has_any_focused_text_input_handle, has_visible_focused_text_input,
-    is_bookmark_label_input_visible, is_library_tab_input_visible, is_save_playlist_input_visible,
-    move_index, resolve_selected_index, resolve_shortcut, shortcuts_enabled, LibraryShortcutTab,
+    is_bookmark_label_input_visible, is_library_tab_input_visible,
+    is_playlist_rename_input_visible, is_save_playlist_input_visible, move_index,
+    resolve_selected_index, resolve_shortcut, shortcuts_enabled, LibraryShortcutTab,
     ShortcutAction, ShortcutGuard, ShortcutRowKey, TextInputFocusState, SETTING_UI_SHORTCUTS,
 };
 use crate::logic::video_actions::{
@@ -171,9 +173,9 @@ impl ShellView {
         .detach();
     }
 
-    /// 全 9 `TextInput`（`feed` の 2 入力は 1 スロットへ集約、`library` の 2 入力はサブタブ別に分離）の
+    /// 全 13 `TextInput`（`feed` の 2 入力は 1 スロットへ集約、`library` の 6 入力はサブタブ・編集条件別に分離）の
     /// 可視状態と `FocusHandle` 状態を一元収集する。
-    fn text_input_focus_states(&self, window: &Window, cx: &App) -> [TextInputFocusState; 8] {
+    fn text_input_focus_states(&self, window: &Window, cx: &App) -> [TextInputFocusState; 12] {
         [
             TextInputFocusState {
                 visible: self.active_tab == NavTab::Play,
@@ -235,6 +237,38 @@ impl ShellView {
                     self.library.session.active_tab == LibraryTab::Search,
                 ),
                 handle_focused: self.library.is_cross_search_focused(window, cx),
+            },
+            TextInputFocusState {
+                visible: is_library_tab_input_visible(
+                    self.active_tab == NavTab::Library,
+                    self.library.session.active_tab == LibraryTab::Playlists,
+                ),
+                handle_focused: self.library.is_playlist_new_name_focused(window, cx),
+            },
+            TextInputFocusState {
+                visible: is_library_tab_input_visible(
+                    self.active_tab == NavTab::Library,
+                    self.library.session.active_tab == LibraryTab::Playlists,
+                ),
+                handle_focused: self.library.is_playlist_import_url_focused(window, cx),
+            },
+            TextInputFocusState {
+                visible: is_library_tab_input_visible(
+                    self.active_tab == NavTab::Library,
+                    self.library.session.active_tab == LibraryTab::Playlists,
+                ),
+                handle_focused: self.library.is_playlist_import_name_focused(window, cx),
+            },
+            TextInputFocusState {
+                visible: is_playlist_rename_input_visible(
+                    self.active_tab == NavTab::Library,
+                    self.library.session.active_tab == LibraryTab::Playlists,
+                    self.library
+                        .session
+                        .playlist
+                        .is_renaming_target_existing(&self.library.session.video_actions.playlists),
+                ),
+                handle_focused: self.library.is_playlist_rename_focused(window, cx),
             },
         ]
     }
@@ -389,7 +423,23 @@ impl ShellView {
                         }
                     }
                 }
-                LibraryTab::Playlists | LibraryTab::Stats => {}
+                LibraryTab::Playlists => {
+                    for (row_idx, item) in self.library.session.playlist.items.iter().enumerate() {
+                        out.push(VisibleVideoRow {
+                            key: ShortcutRowKey::Library(
+                                LibraryShortcutTab::Playlists,
+                                item.video_id.clone(),
+                            ),
+                            scroll_target: ShortcutScrollTarget::Library {
+                                tab: LibraryShortcutTab::Playlists,
+                                row_idx,
+                            },
+                            video: video_ref_from_playlist_entry(item),
+                            play_target: ShortcutPlayTarget::Library(item.video_id.clone()),
+                        });
+                    }
+                }
+                LibraryTab::Stats => {}
             },
             NavTab::Settings => {}
         }
@@ -497,6 +547,16 @@ impl ShellView {
                                     .library
                                     .session
                                     .favorites
+                                    .iter()
+                                    .any(|it| it.video_id == *sel_vid)
+                        }
+                        LibraryShortcutTab::Playlists => {
+                            self.library.session.active_tab == LibraryTab::Playlists
+                                && self
+                                    .library
+                                    .session
+                                    .playlist
+                                    .items
                                     .iter()
                                     .any(|it| it.video_id == *sel_vid)
                         }
@@ -633,6 +693,12 @@ impl ShellView {
                                         .favorites_scroll_handle
                                         .scroll_to_item(row_idx, ScrollStrategy::Center);
                                     LibraryTab::Favorites
+                                }
+                                LibraryShortcutTab::Playlists => {
+                                    self.library
+                                        .playlist_items_scroll_handle
+                                        .scroll_to_item(row_idx, ScrollStrategy::Center);
+                                    LibraryTab::Playlists
                                 }
                                 LibraryShortcutTab::WatchLater => {
                                     self.library
@@ -1638,9 +1704,10 @@ impl ShellView {
         }
     }
 
-    fn on_context_menu_playlist_added(
+    /// プレイリスト項目追加成功後に展開中の関連パネル・`/feed`・`/search`・`/library` を横断同期する。
+    pub(super) fn on_playlist_item_added_across_views(
         &mut self,
-        _source: ContextMenuSource,
+        playlist_id: i64,
         cx: &mut Context<Self>,
     ) {
         let resync_ids: Vec<u32> = self
@@ -1663,13 +1730,17 @@ impl ShellView {
             self.refresh_search_video_actions(cx);
         }
         if self.library.session.initialized || self.active_tab == NavTab::Library {
-            if self.library.session.video_actions.on_playlist_added() {
-                self.refresh_library_video_actions(cx);
-            }
-            if !normalize_library_search_query(&self.library.session.search_query).is_empty() {
-                self.library_refresh_search_now(cx);
-            }
+            self.library_on_playlist_item_added(playlist_id, cx);
         }
+    }
+
+    fn on_context_menu_playlist_added(
+        &mut self,
+        _source: ContextMenuSource,
+        playlist_id: i64,
+        cx: &mut Context<Self>,
+    ) {
+        self.on_playlist_item_added_across_views(playlist_id, cx);
     }
 
     pub(super) fn context_menu_select_playlist(
@@ -1722,9 +1793,8 @@ impl ShellView {
                                 }
                             }),
                             Some(
-                                |(v, cx): &mut (&mut ShellView, &mut Context<ShellView>),
-                                 _pl_id| {
-                                    v.on_context_menu_playlist_added(source, cx);
+                                |(v, cx): &mut (&mut ShellView, &mut Context<ShellView>), pl_id| {
+                                    v.on_context_menu_playlist_added(source, pl_id, cx);
                                 },
                             ),
                         );
@@ -1817,6 +1887,7 @@ impl ShellView {
                                 .session
                                 .video_actions
                                 .on_playlist_created(pl.clone());
+                            view.library.session.playlist.on_playlist_imported(pl.id);
                         }
                         view.push_toast(
                             t_fmt(view.lang, "library.playlist.added", &[("name", &pl_name)]),
@@ -1832,8 +1903,8 @@ impl ShellView {
                                 }
                             }),
                             Some(
-                                |(v, cx): &mut (&mut ShellView, &mut Context<ShellView>), _id| {
-                                    v.on_context_menu_playlist_added(source, cx);
+                                |(v, cx): &mut (&mut ShellView, &mut Context<ShellView>), id| {
+                                    v.on_context_menu_playlist_added(source, id, cx);
                                 },
                             ),
                         );

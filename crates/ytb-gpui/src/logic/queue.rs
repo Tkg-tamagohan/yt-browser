@@ -553,6 +553,16 @@ impl QueueStore {
         self.queues.get(&key)
     }
 
+    /// 指定プレイリストのキューが現在再生中で、かつ `video_id` を再生位置として保持中か。
+    /// 先頭再生中項目の削除直後（`playing_current == false`）は次項目を再生中扱いしない。
+    pub fn is_playlist_playing_at(&self, playlist_id: i64, video_id: &str) -> bool {
+        self.queues
+            .get(&Some(playlist_id))
+            .filter(|q| q.instance_id.is_some() && q.playing_current)
+            .and_then(|q| q.items.get(q.index))
+            .is_some_and(|e| e.video_id == video_id)
+    }
+
     pub fn temp_queue(&self) -> &QueueState {
         self.queues
             .get(&None)
@@ -1813,5 +1823,23 @@ mod tests {
         let fx_keep = store.remember_meta_if_present(&vref("vidKeep0001", "Resolved Keep"));
         assert_eq!(fx_keep.persist_jobs.len(), 1);
         assert_eq!(store.meta_of("vidKeep0001").title, "Resolved Keep");
+    }
+
+    /// QL-10: `is_playlist_playing_at` は先頭再生中項目削除後の `playing_current == false` で次項目を再生中と誤判定しない。
+    #[test]
+    fn ql_10_is_playlist_playing_at_respects_playing_current() {
+        let mut store = QueueStore::new();
+        let e1 = store.new_entry("vidPl000001");
+        let e2 = store.new_entry("vidPl000002");
+        store.start_queue(Some(42), "Mix".to_string(), vec![e1, e2], 0, 7);
+
+        assert!(store.is_playlist_playing_at(42, "vidPl000001"));
+        assert!(!store.is_playlist_playing_at(42, "vidPl000002"));
+
+        // 再生中の先頭項目を削除すると `playing_current` が false になり、
+        // 新たに先頭となった次項目（未再生）は再生中扱いにならない
+        store.queue_remove_at(Some(42), 0);
+        assert!(!store.is_playlist_playing_at(42, "vidPl000001"));
+        assert!(!store.is_playlist_playing_at(42, "vidPl000002"));
     }
 }

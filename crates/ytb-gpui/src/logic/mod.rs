@@ -13,6 +13,7 @@ pub mod library;
 pub mod livewait;
 pub mod pip_tile;
 pub mod playback_error;
+pub mod playlist;
 pub mod queue;
 pub mod search;
 pub mod seek;
