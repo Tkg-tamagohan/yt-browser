@@ -72,6 +72,7 @@ pub struct TextInput {
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
     disabled: bool,
+    masked: bool,
     theme: Theme,
 }
 
@@ -90,6 +91,7 @@ impl TextInput {
             last_bounds: None,
             is_selecting: false,
             disabled: false,
+            masked: false,
             theme,
         }
     }
@@ -127,6 +129,18 @@ impl TextInput {
 
     pub fn is_disabled(&self) -> bool {
         self.disabled
+    }
+
+    /// パスワード・トークン等の伏せ表示（`*` マスク）を切り替える。
+    pub fn set_masked(&mut self, masked: bool, cx: &mut Context<Self>) {
+        if self.masked != masked {
+            self.masked = masked;
+            cx.notify();
+        }
+    }
+
+    pub fn is_masked(&self) -> bool {
+        self.masked
     }
 
     /// MS-IME 等による未確定変換テキストが存在するかを返す。
@@ -239,6 +253,9 @@ impl TextInput {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if self.masked {
+            return;
+        }
         if !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
@@ -247,7 +264,7 @@ impl TextInput {
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if self.disabled {
+        if self.disabled || self.masked {
             return;
         }
         if !self.selected_range.is_empty() {
@@ -324,6 +341,20 @@ impl TextInput {
         else {
             return 0;
         };
+        if self.masked {
+            let expected = mask_display_text(self.content.as_ref());
+            if line.text.as_ref() != expected {
+                return clamp_to_char_boundary(self.content.as_ref(), self.cursor_offset());
+            }
+            if position.y < bounds.top() {
+                return 0;
+            }
+            if position.y > bounds.bottom() {
+                return self.content.len();
+            }
+            let masked_idx = line.closest_index_for_x(position.x - bounds.left());
+            return masked_byte_to_content_byte(self.content.as_ref(), masked_idx);
+        }
         if line.text != self.content {
             return clamp_to_char_boundary(self.content.as_ref(), self.cursor_offset());
         }
@@ -487,12 +518,29 @@ impl EntityInputHandler for TextInput {
     ) -> Option<Bounds<Pixels>> {
         let range = self.range_from_utf16(&range_utf16);
         let last_layout = self.last_layout.as_ref();
-        let (start_x, end_x) = resolve_bounds_x_offsets(
-            self.content.as_ref(),
-            range,
-            last_layout.map(|line| line.text.as_ref()),
-            |idx| last_layout.map_or(px(0.0), |line| line.x_for_index(idx)),
-        )?;
+        let (start_x, end_x) = if self.masked {
+            let start = clamp_to_char_boundary(self.content.as_ref(), range.start);
+            let end = clamp_to_char_boundary(self.content.as_ref(), range.end);
+            if self.content.is_empty() || (start == 0 && end == 0) {
+                (px(0.0), px(0.0))
+            } else {
+                let line = last_layout?;
+                let expected = mask_display_text(self.content.as_ref());
+                if line.text.as_ref() != expected {
+                    return None;
+                }
+                let ms = content_byte_to_masked_byte(self.content.as_ref(), start);
+                let me = content_byte_to_masked_byte(self.content.as_ref(), end);
+                (line.x_for_index(ms), line.x_for_index(me))
+            }
+        } else {
+            resolve_bounds_x_offsets(
+                self.content.as_ref(),
+                range,
+                last_layout.map(|line| line.text.as_ref()),
+                |idx| last_layout.map_or(px(0.0), |line| line.x_for_index(idx)),
+            )?
+        };
         Some(Bounds::from_corners(
             point(bounds.left() + start_x, bounds.top()),
             point(bounds.left() + end_x, bounds.bottom()),
@@ -507,6 +555,15 @@ impl EntityInputHandler for TextInput {
     ) -> Option<usize> {
         let line_point = self.last_bounds?.localize(&pt)?;
         let last_layout = self.last_layout.as_ref()?;
+        if self.masked {
+            let expected = mask_display_text(self.content.as_ref());
+            if last_layout.text.as_ref() != expected {
+                return None;
+            }
+            let masked_idx = last_layout.index_for_x(line_point.x)?;
+            let utf8_index = masked_byte_to_content_byte(self.content.as_ref(), masked_idx);
+            return Some(self.offset_to_utf16(utf8_index));
+        }
         if last_layout.text != self.content {
             return None;
         }
@@ -573,14 +630,31 @@ impl Element for TextElement {
         let cursor = input.cursor_offset();
         let theme = input.theme;
         let disabled = input.disabled;
+        let masked = input.masked;
         let style = window.text_style();
 
         let (display_text, text_color) = if content.is_empty() {
             (input.placeholder.clone(), theme.fg_muted)
-        } else if disabled {
-            (content, theme.fg_muted)
         } else {
-            (content, theme.fg_strong)
+            let shown = if masked {
+                SharedString::from(mask_display_text(content.as_ref()))
+            } else {
+                content.clone()
+            };
+            let color = if disabled {
+                theme.fg_muted
+            } else {
+                theme.fg_strong
+            };
+            (shown, color)
+        };
+
+        let map_idx = |byte_idx: usize| -> usize {
+            if masked && !content.is_empty() {
+                content_byte_to_masked_byte(content.as_ref(), byte_idx)
+            } else {
+                byte_idx
+            }
         };
 
         let run = TextRun {
@@ -592,13 +666,15 @@ impl Element for TextElement {
             strikethrough: None,
         };
         let runs = if let Some(marked_range) = input.marked_range.as_ref() {
+            let m_start = map_idx(marked_range.start);
+            let m_end = map_idx(marked_range.end);
             vec![
                 TextRun {
-                    len: marked_range.start,
+                    len: m_start,
                     ..run.clone()
                 },
                 TextRun {
-                    len: marked_range.end.saturating_sub(marked_range.start),
+                    len: m_end.saturating_sub(m_start),
                     underline: Some(UnderlineStyle {
                         color: Some(theme.accent),
                         thickness: px(2.0),
@@ -607,7 +683,7 @@ impl Element for TextElement {
                     ..run.clone()
                 },
                 TextRun {
-                    len: display_text.len().saturating_sub(marked_range.end),
+                    len: display_text.len().saturating_sub(m_end),
                     ..run
                 },
             ]
@@ -623,7 +699,7 @@ impl Element for TextElement {
             .text_system()
             .shape_line(display_text, font_size, &runs, None);
 
-        let cursor_pos = line.x_for_index(cursor);
+        let cursor_pos = line.x_for_index(map_idx(cursor));
         let mut selection_color = theme.accent;
         selection_color.a = 0.28;
         let (selection, cursor_quad) = if disabled {
@@ -644,11 +720,11 @@ impl Element for TextElement {
                 Some(fill(
                     Bounds::from_corners(
                         point(
-                            bounds.left() + line.x_for_index(selected_range.start),
+                            bounds.left() + line.x_for_index(map_idx(selected_range.start)),
                             bounds.top(),
                         ),
                         point(
-                            bounds.left() + line.x_for_index(selected_range.end),
+                            bounds.left() + line.x_for_index(map_idx(selected_range.end)),
                             bounds.bottom(),
                         ),
                     ),
@@ -857,6 +933,23 @@ fn resolve_mouse_offset(
 /// `(px(0.0), px(0.0))` を返し、Windows MS-IME の `WM_IME_STARTCOMPOSITION`
 /// における候補窓位置設定と `HIMC` 解放を維持する。非ゼロ範囲のみ
 /// `layout_text == Some(content)` を要求して古いレイアウト参照を防ぐ。
+fn mask_display_text(content: &str) -> String {
+    "*".repeat(content.chars().count())
+}
+
+fn content_byte_to_masked_byte(content: &str, byte_idx: usize) -> usize {
+    let clamped = clamp_to_char_boundary(content, byte_idx);
+    content[..clamped].chars().count()
+}
+
+fn masked_byte_to_content_byte(content: &str, masked_idx: usize) -> usize {
+    content
+        .char_indices()
+        .nth(masked_idx)
+        .map(|(i, _)| i)
+        .unwrap_or(content.len())
+}
+
 fn resolve_bounds_x_offsets<F>(
     content: &str,
     range: Range<usize>,
@@ -1030,5 +1123,26 @@ mod tests {
         });
         assert_eq!(matched, Some((px(12.0), px(36.0))));
         assert_eq!(called, 2);
+    }
+
+    /// TI-06: 伏せ入力マスク表示とバイト位置⇔マスク文字位置の相互変換を検証する。
+    #[test]
+    fn ti_06_masked_display_and_index_mapping() {
+        let s = "aあ😀b";
+        assert_eq!(mask_display_text(s), "****");
+        // 'a':0, 'あ':1, '😀':4, 'b':8, end:9
+        assert_eq!(content_byte_to_masked_byte(s, 0), 0);
+        assert_eq!(content_byte_to_masked_byte(s, 1), 1);
+        assert_eq!(content_byte_to_masked_byte(s, 2), 1); // 非境界は文字開始へ丸め
+        assert_eq!(content_byte_to_masked_byte(s, 4), 2);
+        assert_eq!(content_byte_to_masked_byte(s, 8), 3);
+        assert_eq!(content_byte_to_masked_byte(s, 9), 4);
+
+        assert_eq!(masked_byte_to_content_byte(s, 0), 0);
+        assert_eq!(masked_byte_to_content_byte(s, 1), 1);
+        assert_eq!(masked_byte_to_content_byte(s, 2), 4);
+        assert_eq!(masked_byte_to_content_byte(s, 3), 8);
+        assert_eq!(masked_byte_to_content_byte(s, 4), 9);
+        assert_eq!(masked_byte_to_content_byte(s, 99), 9);
     }
 }

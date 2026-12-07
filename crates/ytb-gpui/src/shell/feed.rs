@@ -706,7 +706,7 @@ impl ShellView {
                     }
                 }
                 if view.navigate_on_play && view.active_tab != NavTab::Play {
-                    view.switch_tab(NavTab::Play, cx);
+                    view.switch_tab_respecting_unsaved(NavTab::Play, cx);
                 }
                 cx.notify();
             });

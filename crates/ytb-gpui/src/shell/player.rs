@@ -278,21 +278,30 @@ impl ShellView {
         action: PlayerAction,
         cx: &mut Context<Self>,
     ) {
+        let is_quality_override = matches!(action, PlayerAction::Quality { .. });
         let players = Arc::clone(&self.players);
         let rt = self.rt_handle.clone();
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move { players.control(instance_id, &action).await })
                 .await;
-            if let Ok(Err(e)) = res {
-                let msg = e.to_string();
-                let _ = this.update(cx, |view, cx| {
-                    view.push_toast(
-                        t_fmt(view.lang, "player.error", &[("message", &msg)]),
-                        ToastKind::Danger,
-                        cx,
-                    );
-                });
+            match res {
+                Ok(Ok(())) if is_quality_override => {
+                    let _ = this.update(cx, |view, _| {
+                        view.format_overrides.insert(instance_id);
+                    });
+                }
+                Ok(Err(e)) => {
+                    let msg = e.to_string();
+                    let _ = this.update(cx, |view, cx| {
+                        view.push_toast(
+                            t_fmt(view.lang, "player.error", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    });
+                }
+                _ => {}
             }
         })
         .detach();
@@ -307,6 +316,7 @@ impl ShellView {
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.cards.remove(&instance_id);
+                view.format_overrides.remove(&instance_id);
                 view.sponsor_segments.remove(&instance_id);
                 view.close_context_menu_if_source_card(instance_id, cx);
                 view.prune_shortcut_selection();

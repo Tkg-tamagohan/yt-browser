@@ -21,7 +21,7 @@ pub enum ThemeMode {
 
 impl ThemeMode {
     pub fn from_setting(raw: Option<&str>) -> Self {
-        match raw.map(str::trim) {
+        match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
             Some("light") => Self::Light,
             Some("system") => Self::System,
             _ => Self::Dark,
@@ -69,7 +69,7 @@ pub enum Density {
 
 impl Density {
     pub fn from_setting(raw: Option<&str>) -> Self {
-        match raw.map(str::trim) {
+        match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
             Some("compact") => Self::Compact,
             _ => Self::Comfortable,
         }

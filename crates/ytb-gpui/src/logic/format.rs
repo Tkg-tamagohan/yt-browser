@@ -62,6 +62,31 @@ pub fn fmt_chat_time(posted_at_usec: i64, tz_offset_minutes: i32) -> String {
     format!("{h:02}:{m:02}:{s:02}")
 }
 
+/// UNIX エポック（ミリ秒）をローカル日時 `YYYY/MM/DD HH:MM` へ整形する（0 以下は空文字）。
+pub fn fmt_broadcast_datetime(epoch_ms: i64, tz_offset_minutes: i32) -> String {
+    if epoch_ms <= 0 {
+        return String::new();
+    }
+    let local_sec = epoch_ms.div_euclid(1_000) + i64::from(tz_offset_minutes) * 60;
+    let days = local_sec.div_euclid(86_400);
+    let secs_in_day = local_sec.rem_euclid(86_400);
+    let h = secs_in_day / 3_600;
+    let m = (secs_in_day % 3_600) / 60;
+
+    // Howard Hinnant's civil_from_days algorithm（外部クレート非依存）
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = if mo <= 2 { y + 1 } else { y };
+    format!("{yr:04}/{mo:02}/{d:02} {h:02}:{m:02}")
+}
+
 /// URL 形式の仮 `media_title` を空文字へ潰す（FR-34、仕様決定 BC）。
 pub fn sanitize_media_title(title: &str) -> &str {
     let trimmed = title.trim();

@@ -2,13 +2,14 @@
 
 use tauri::{AppHandle, Emitter, State};
 
+use crate::adapters::TauriEventSink;
 use crate::error::UiError;
 use std::sync::Arc;
 use ytb_core::db::Db;
 use ytb_core::model::{
     DbSize, DbStatus, DepStatus, ExportDump, MonitorInfo, SettingChanged, YtDlpStatus,
-    MAX_SETTING_KEY_LEN, MAX_SETTING_VALUE_LEN,
 };
+use ytb_core::workflow;
 use ytb_core::yt::{self, YtDlpResolver};
 
 /// `ui.shortcuts`（FR-79、仕様決定 DD）。アプリ側キーボード
@@ -22,29 +23,19 @@ use ytb_core::yt::{self, YtDlpResolver};
 #[allow(dead_code)]
 pub const SETTING_UI_SHORTCUTS: &str = "ui.shortcuts";
 
-fn validate_setting_key(key: &str) -> Result<(), UiError> {
-    if key.is_empty() {
-        return Err(UiError::invalid_input("key が空です"));
-    }
-    if key.len() > MAX_SETTING_KEY_LEN {
-        return Err(UiError::invalid_input(format!(
-            "key が長すぎます（{MAX_SETTING_KEY_LEN} 文字上限）"
-        )));
-    }
-    Ok(())
-}
-
 /// DB の生存確認。起動直後のヘルスチェック用。
 #[tauri::command]
 pub async fn db_status(db: State<'_, Db>) -> Result<DbStatus, UiError> {
-    let schema_version = super::run_db(db.inner(), |db| Ok(db.schema_version()?)).await?;
-    Ok(DbStatus { schema_version })
+    workflow::system::db_status(db.inner())
+        .await
+        .map_err(UiError::from)
 }
 
 #[tauri::command]
 pub async fn settings_get(db: State<'_, Db>, key: String) -> Result<Option<String>, UiError> {
-    validate_setting_key(&key)?;
-    super::run_db(db.inner(), move |db| Ok(db.setting_get(&key)?)).await
+    workflow::system::settings_get(db.inner(), &key)
+        .await
+        .map_err(UiError::from)
 }
 
 #[tauri::command]
@@ -56,48 +47,17 @@ pub async fn settings_set(
     key: String,
     value: String,
 ) -> Result<(), UiError> {
-    validate_setting_key(&key)?;
-    if value.len() > MAX_SETTING_VALUE_LEN {
-        return Err(UiError::invalid_input(format!(
-            "value が長すぎます（{MAX_SETTING_VALUE_LEN} バイト上限）"
-        )));
-    }
-    let key_db = key.clone();
-    let value_db = value.clone();
-    super::run_db(db.inner(), move |db| {
-        db.setting_set(&key_db, &value_db)?;
-        Ok(())
-    })
-    .await?;
-    // YouTube Data API キーの変更を即座にホットリロードする（FR-97、仕様決定 EC）。
-    // トリム後文字列が変わった場合のみ遮断器・ラッチをリセットする。
-    if key == ytb_core::ytapi::SETTING_YOUTUBE_API_KEY {
-        ytapi.on_key_changed(Some(&value));
-    }
-    // PiP 追従の切替は稼働中のインスタンスへ即時反映する（仕様決定 AL）。
-    // emit より先に配っておくと、画面の再読み取り表示と窓の実態が揃う
-    if key == ytb_core::mpv::SETTING_PIP_FIT_ASPECT {
-        players
-            .set_pip_fit_all(ytb_core::mpv::pip_fit_aspect_enabled(Some(value.clone())))
-            .await;
-    }
-    // コミット済みの値を載せて変更を通知する。秘匿設定はイベント経路への露出を
-    // 防ぐため空文字へ伏せる（設計書 §3.2、FR-97）。
-    let emit_value = if key == ytb_core::ytapi::SETTING_YOUTUBE_API_KEY
-        || key == ytb_core::yt::SETTING_PO_TOKEN
-    {
-        String::new()
-    } else {
-        value
-    };
-    let _ = app.emit(
-        "settings://changed",
-        SettingChanged {
-            key,
-            value: emit_value,
-        },
-    );
-    Ok(())
+    let sink = TauriEventSink::new(app);
+    workflow::system::settings_set(
+        db.inner(),
+        players.inner(),
+        ytapi.inner(),
+        &sink,
+        &key,
+        &value,
+    )
+    .await
+    .map_err(UiError::from)
 }
 
 /// YouTube Data API v3 の現在状態（未設定 / 有効 / キー無効 / クォータ上限）を返す（FR-97、仕様決定 EC）。
@@ -105,7 +65,7 @@ pub async fn settings_set(
 pub async fn ytapi_status(
     ytapi: State<'_, Arc<ytb_core::ytapi::YtApi>>,
 ) -> Result<ytb_core::model::YtApiStatus, UiError> {
-    Ok(ytapi.status())
+    Ok(workflow::system::ytapi_status(ytapi.inner()))
 }
 
 /// YouTube Data API v3 の接続テスト（`videos.list` 1 unit）を実行する（FR-97、仕様決定 EC）。
@@ -114,7 +74,7 @@ pub async fn ytapi_test_connection(
     ytapi: State<'_, Arc<ytb_core::ytapi::YtApi>>,
     api_key: Option<String>,
 ) -> Result<ytb_core::model::YtApiTestOutcome, UiError> {
-    Ok(ytapi.test_connection(api_key.as_deref()).await)
+    Ok(workflow::system::ytapi_test_connection(ytapi.inner(), api_key.as_deref()).await)
 }
 
 /// `monitor_list`（FR-31、仕様決定 AZ）。再生窓の起動ディスプレイ選択肢として
@@ -183,18 +143,16 @@ pub async fn deps_status(
     db: State<'_, Db>,
     resolver: State<'_, YtDlpResolver>,
 ) -> Result<Vec<DepStatus>, UiError> {
-    Ok(ytb_core::deps::collect_deps_status(&db, &resolver).await)
+    Ok(workflow::system::deps_status(db.inner(), resolver.inner()).await)
 }
 
 /// `setup_deps_pending`（FR-75、仕様決定 CZ）。初回起動の依存検出画面を
 /// まだ表示していないか（`setup.deps_shown` が on 系でないか）を返す。
 #[tauri::command]
 pub async fn setup_deps_pending(db: State<'_, Db>) -> Result<bool, UiError> {
-    let raw = super::run_db(db.inner(), |db| {
-        Ok(db.setting_get(ytb_core::deps::SETTING_SETUP_DEPS_SHOWN)?)
-    })
-    .await?;
-    Ok(!ytb_core::deps::setup_deps_shown_enabled(raw))
+    workflow::system::setup_deps_pending(db.inner())
+        .await
+        .map_err(UiError::from)
 }
 
 /// `data_export`（FR-62、仕様決定 CM）。`channels`/`categories`/`settings`/
