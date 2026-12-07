@@ -8,6 +8,7 @@
 pub mod bookmark;
 pub mod channel;
 pub mod chat;
+pub mod diag;
 pub mod discovery;
 pub mod feed;
 pub mod filter;
@@ -41,6 +42,8 @@ pub enum WorkflowError {
     Feed(#[from] crate::feed::FeedError),
     #[error(transparent)]
     InnerTube(#[from] crate::innertube::InnerTubeError),
+    #[error(transparent)]
+    Diag(#[from] crate::diag::DiagError),
     #[error("{0}")]
     Internal(String),
 }

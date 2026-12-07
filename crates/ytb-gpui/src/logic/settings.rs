@@ -224,7 +224,7 @@ pub fn compute_peak_label_key(value: &str) -> &'static str {
     }
 }
 
-/// Phase 4-8a 設定画面の 14 節識別子。
+/// `/settings` 設定画面の 20 節識別子（Phase 4-8a 14 節 + Phase 4-8b 管理・運用 6 節）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SettingsSectionId {
     Quality,
@@ -235,15 +235,21 @@ pub enum SettingsSectionId {
     Hdr,
     Sponsor,
     Feed,
+    Categories,
     LiveWait,
     Shortcuts,
     ChatPopup,
     Ui,
+    Blocked,
+    Filters,
+    NgUsers,
     Deps,
     Diag,
+    Ops,
+    Notices,
 }
 
-/// 節検索定義（`src/lib/settings-filter.ts` の Phase 4-8a 対象 14 節）。
+/// 節検索定義（`src/lib/settings-filter.ts` の 20 節）。
 #[derive(Clone, Copy, Debug)]
 pub struct SettingsSectionDef {
     pub id: SettingsSectionId,
@@ -251,8 +257,8 @@ pub struct SettingsSectionDef {
     pub extra_labels: &'static [&'static str],
 }
 
-/// Phase 4-8a の 14 節定義一覧（画面表示順）。
-pub const SETTINGS_SECTION_DEFS: &[SettingsSectionDef; 14] = &[
+/// `/settings` の 20 節定義一覧（画面表示順）。
+pub const SETTINGS_SECTION_DEFS: &[SettingsSectionDef; 20] = &[
     SettingsSectionDef {
         id: SettingsSectionId::Quality,
         label_keys: &[
@@ -328,6 +334,11 @@ pub const SETTINGS_SECTION_DEFS: &[SettingsSectionDef; 14] = &[
         extra_labels: &["shorts", "feed.show_shorts"],
     },
     SettingsSectionDef {
+        id: SettingsSectionId::Categories,
+        label_keys: &["settings.categories.title"],
+        extra_labels: &["category", "reorder"],
+    },
+    SettingsSectionDef {
         id: SettingsSectionId::LiveWait,
         label_keys: &["settings.livewait.title", "settings.livewait.action"],
         extra_labels: &["live_wait.action"],
@@ -365,6 +376,25 @@ pub const SETTINGS_SECTION_DEFS: &[SettingsSectionDef; 14] = &[
         ],
     },
     SettingsSectionDef {
+        id: SettingsSectionId::Blocked,
+        label_keys: &["blocked.title"],
+        extra_labels: &["block", "channel"],
+    },
+    SettingsSectionDef {
+        id: SettingsSectionId::Filters,
+        label_keys: &[
+            "settings.filters.title",
+            "settings.filters.target",
+            "settings.filters.kind",
+        ],
+        extra_labels: &["ng", "regex", "highlight"],
+    },
+    SettingsSectionDef {
+        id: SettingsSectionId::NgUsers,
+        label_keys: &["settings.ngusers.title"],
+        extra_labels: &["chat_author", "ng"],
+    },
+    SettingsSectionDef {
         id: SettingsSectionId::Deps,
         label_keys: &[
             "settings.deps.title",
@@ -386,6 +416,28 @@ pub const SETTINGS_SECTION_DEFS: &[SettingsSectionDef; 14] = &[
         id: SettingsSectionId::Diag,
         label_keys: &["settings.diag.title"],
         extra_labels: &["mpv", "yt-dlp", "deno"],
+    },
+    SettingsSectionDef {
+        id: SettingsSectionId::Ops,
+        label_keys: &[
+            "settings.ops.title",
+            "settings.ops.export",
+            "settings.ops.export.label",
+            "settings.ops.import",
+            "settings.ops.import.label",
+            "settings.ops.diag",
+            "settings.ops.dbSize",
+            "settings.ops.vacuum",
+            "settings.ops.vacuum.label",
+            "settings.ops.cleanup",
+            "settings.ops.cleanup.label",
+        ],
+        extra_labels: &["backup", "json", "zip", "sqlite"],
+    },
+    SettingsSectionDef {
+        id: SettingsSectionId::Notices,
+        label_keys: &["settings.notices.title"],
+        extra_labels: &["toast", "history"],
     },
 ];
 
@@ -2458,11 +2510,11 @@ mod tests {
         assert_eq!(saved.initial_speed, "");
     }
 
-    /// ST-13: 節検索フィルタが日本語・英語・`extra_labels`・大小無視・0 件を正しく判定する。
+    /// ST-13: 節検索フィルタが日本語・英語・`extra_labels`・大小無視・0 件・管理 6 節を正しく判定する。
     #[test]
     fn st_13_filter_section_ids() {
-        assert_eq!(filter_section_ids("", Language::Ja).len(), 14);
-        assert_eq!(filter_section_ids("   ", Language::En).len(), 14);
+        assert_eq!(filter_section_ids("", Language::Ja).len(), 20);
+        assert_eq!(filter_section_ids("   ", Language::En).len(), 20);
 
         let ja_hits = filter_section_ids("画質", Language::Ja);
         assert!(ja_hits.contains(&SettingsSectionId::Quality));
@@ -2477,6 +2529,20 @@ mod tests {
 
         let diag_hits = filter_section_ids("deno", Language::Ja);
         assert!(diag_hits.contains(&SettingsSectionId::Diag));
+
+        // Phase 4-8b 追加 6 節の検索確認
+        assert!(
+            filter_section_ids("カテゴリ", Language::Ja).contains(&SettingsSectionId::Categories)
+        );
+        assert!(filter_section_ids("ブロック", Language::Ja).contains(&SettingsSectionId::Blocked));
+        assert!(
+            filter_section_ids("NG フィルタ", Language::Ja).contains(&SettingsSectionId::Filters)
+        );
+        assert!(
+            filter_section_ids("NG ユーザー", Language::Ja).contains(&SettingsSectionId::NgUsers)
+        );
+        assert!(filter_section_ids("VACUUM", Language::En).contains(&SettingsSectionId::Ops));
+        assert!(filter_section_ids("通知履歴", Language::Ja).contains(&SettingsSectionId::Notices));
 
         assert!(filter_section_ids("zzz_no_such_setting_xyz", Language::Ja).is_empty());
     }

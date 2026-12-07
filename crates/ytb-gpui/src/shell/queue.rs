@@ -342,9 +342,8 @@ impl ShellView {
         }
     }
 
-    /// 将来の `data_import` 連携用: 進行中永続化を出し切り、旧プレイリストキュー保存を抑止する。
-    #[allow(dead_code)]
-    fn begin_import_queue_guard(&mut self) -> oneshot::Receiver<()> {
+    /// `data_import` 連携用: 進行中永続化を出し切り、旧プレイリストキュー保存を抑止する。
+    pub(super) fn begin_import_queue_guard(&mut self) -> oneshot::Receiver<()> {
         self.queue_store.begin_import_queue_guard();
         let (tx, rx) = oneshot::channel();
         if !self.persist_in_flight && self.persist_queue.is_empty() {
@@ -355,17 +354,15 @@ impl ShellView {
         rx
     }
 
-    /// 将来の `data_import` 連携用: インポートガード解除（未コミット時は保留操作を再送出）。
-    #[allow(dead_code)]
-    fn end_import_queue_guard(&mut self, committed: bool, cx: &mut Context<Self>) {
+    /// `data_import` 連携用: インポートガード解除（未コミット時は保留操作を再送出）。
+    pub(super) fn end_import_queue_guard(&mut self, committed: bool, cx: &mut Context<Self>) {
         let fx = self.queue_store.end_import_queue_guard(committed);
         self.apply_queue_effects(fx, cx);
         cx.notify();
     }
 
-    /// 将来の `data_import` 連携用: プレイリストキューを破棄して DB から再復元する（一時キューは保持）。
-    #[allow(dead_code)]
-    fn refresh_queues(&mut self, cx: &mut Context<Self>) {
+    /// `data_import` 連携用: プレイリストキューを破棄して DB から再復元する（一時キューは保持）。
+    pub(super) fn refresh_queues(&mut self, cx: &mut Context<Self>) {
         let fx = self.queue_store.prepare_refresh_queues();
         self.apply_queue_effects(fx, cx);
         let drain_rx = if !self.persist_in_flight && self.persist_queue.is_empty() {

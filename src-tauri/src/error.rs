@@ -104,6 +104,7 @@ impl From<ytb_core::workflow::WorkflowError> for UiError {
             ytb_core::workflow::WorkflowError::Yt(e) => Self::from(e),
             ytb_core::workflow::WorkflowError::Feed(e) => Self::from(e),
             ytb_core::workflow::WorkflowError::InnerTube(e) => Self::from(e),
+            ytb_core::workflow::WorkflowError::Diag(e) => Self::from(e),
             ytb_core::workflow::WorkflowError::Internal(msg) => Self::internal(msg),
         }
     }

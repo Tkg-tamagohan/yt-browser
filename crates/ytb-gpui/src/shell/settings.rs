@@ -29,6 +29,7 @@ impl ShellView {
         if self.deps_list.is_empty() && !self.deps_loading {
             self.refresh_deps_status(cx);
         }
+        self.settings_mgmt_on_enter(cx);
         if !self.settings.initialized {
             self.settings_load_all(cx);
         } else {
@@ -146,6 +147,7 @@ impl ShellView {
             self.blur_any_focused_text_input(window, cx);
             self.close_video_context_menu(cx);
             self.close_feed_dropdown(cx);
+            self.settings_ops_confirm = None;
             self.settings_leave_target = Some(tab);
             self.settings_leave_modal_focus_state.clear();
             window.focus(&self.settings_leave_modal_focus);
@@ -174,6 +176,7 @@ impl ShellView {
                 self.clear_all_text_input_marked_text(cx);
                 self.close_video_context_menu(cx);
                 self.close_feed_dropdown(cx);
+                self.settings_ops_confirm = None;
                 self.settings_leave_target = Some(tab);
                 self.settings_leave_modal_focus_state
                     .request_deferred_focus();
@@ -720,15 +723,18 @@ impl ShellView {
             on_refresh_deps: mk_unit(|this, _, cx| this.refresh_deps_status(cx)),
         };
 
+        let mgmt_cb = self.build_settings_mgmt_callbacks(cx);
         render_settings_page(
             &self.settings,
             &self.deps_list,
             self.deps_loading,
+            &self.notice_history,
             self.tz_offset_minutes,
             self.theme,
             self.density,
             self.lang,
             cb,
+            mgmt_cb,
         )
     }
 

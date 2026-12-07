@@ -19,5 +19,6 @@ pub mod queue;
 pub mod search;
 pub mod seek;
 pub mod settings;
+pub mod settings_mgmt;
 pub mod shortcuts;
 pub mod video_actions;

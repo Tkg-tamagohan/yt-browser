@@ -6,9 +6,11 @@
 use std::sync::Arc;
 
 use crate::db::Db;
+use crate::feed::FeedPoller;
+use crate::metaresolve::MetaResolver;
 use crate::model::{
-    DbStatus, DepStatus, SettingChanged, YtApiStatus, YtApiTestOutcome, MAX_SETTING_KEY_LEN,
-    MAX_SETTING_VALUE_LEN,
+    DbSize, DbStatus, DepStatus, ExportDump, SettingChanged, YtApiStatus, YtApiTestOutcome,
+    MAX_SETTING_KEY_LEN, MAX_SETTING_VALUE_LEN,
 };
 use crate::mpv::PlayerManager;
 use crate::ports::{emit_event, EventSink};
@@ -16,6 +18,15 @@ use crate::yt::YtDlpResolver;
 use crate::ytapi::YtApi;
 
 use super::{run_db, WorkflowError};
+
+/// `settings://changed` イベント送出時に秘匿キー（`youtube.api_key`・`ytdlp.po_token`）を空文字へ伏せる。
+fn mask_setting_event_value(key: &str, value: String) -> String {
+    if key == crate::ytapi::SETTING_YOUTUBE_API_KEY || key == crate::yt::SETTING_PO_TOKEN {
+        String::new()
+    } else {
+        value
+    }
+}
 
 /// 設定キーの非空・上限長を検証する。
 pub fn validate_setting_key(key: &str) -> Result<(), WorkflowError> {
@@ -90,12 +101,7 @@ pub async fn settings_set(
 
     // コミット済みの値を載せて変更を通知する。秘匿設定はイベント経路への露出を
     // 防ぐため空文字へ伏せる（設計書 §3.2、FR-97）。
-    let emit_value =
-        if key == crate::ytapi::SETTING_YOUTUBE_API_KEY || key == crate::yt::SETTING_PO_TOKEN {
-            String::new()
-        } else {
-            value.to_string()
-        };
+    let emit_value = mask_setting_event_value(key, value.to_string());
     emit_event(
         sink,
         "settings://changed",
@@ -129,6 +135,107 @@ pub async fn setup_deps_pending(db: &Db) -> Result<bool, WorkflowError> {
     })
     .await?;
     Ok(!crate::deps::setup_deps_shown_enabled(raw))
+}
+
+/// `data_export`（FR-62、仕様決定 CM）。`channels`/`categories`/`settings`/
+/// `playlists`（＋項目）を JSON ダンプして `path` へ書き出す。
+pub async fn data_export(path: &str, db: &Db) -> Result<(), WorkflowError> {
+    let path = path.trim().to_string();
+    if path.is_empty() {
+        return Err(WorkflowError::invalid_input("保存先パスが空です"));
+    }
+    let db = db.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), WorkflowError> {
+        let dump = db.export_dump()?;
+        let json = serde_json::to_string_pretty(&dump)
+            .map_err(|e| WorkflowError::internal(format!("ダンプの直列化に失敗: {e}")))?;
+        std::fs::write(&path, json).map_err(|e| {
+            WorkflowError::internal(format!("エクスポートファイルの書き込みに失敗: {e}"))
+        })?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| WorkflowError::internal(format!("ワーカーが中断しました: {e}")))?
+}
+
+/// `data_import`（FR-62・FR-94、仕様決定 CM・DX）。`data_export` が書き出した JSON を
+/// 読み込み、対象テーブルをダンプ内容で置き換える（ローカル保護 5 キーは保持）。
+/// インポート成功後は、`ytapi.on_key_changed`、稼働中プレイヤーの `pip.fit_aspect` 同期、
+/// 変化した非保護設定の `settings://changed` 差分送出（秘匿キーは万一含まれても `""` 伏せ字化）、
+/// `FeedPoller::sync_after_import()`、`MetaResolver::wake_now()` を実行する。
+pub async fn data_import(
+    path: &str,
+    db: &Db,
+    players: &Arc<PlayerManager>,
+    feed_poller: &Arc<FeedPoller>,
+    meta_resolver: &Arc<MetaResolver>,
+    ytapi: &Arc<YtApi>,
+    sink: &dyn EventSink,
+) -> Result<(), WorkflowError> {
+    let path = path.trim().to_string();
+    if path.is_empty() {
+        return Err(WorkflowError::invalid_input("読み込み元パスが空です"));
+    }
+    struct ImportOutcome {
+        changed: Vec<(String, Option<String>)>,
+        pip_fit_raw: Option<String>,
+        ytapi_key: Option<String>,
+    }
+    let db_owned = db.clone();
+    let outcome = tokio::task::spawn_blocking(move || -> Result<ImportOutcome, WorkflowError> {
+        let text = std::fs::read_to_string(&path).map_err(|e| {
+            WorkflowError::invalid_input(format!("インポートファイルを読めません: {e}"))
+        })?;
+        let dump: ExportDump = serde_json::from_str(&text)
+            .map_err(|e| WorkflowError::invalid_input(format!("インポート形式が不正です: {e}")))?;
+        let changed = db_owned.import_dump(&dump)?;
+        let pip_fit_raw = db_owned.setting_get(crate::mpv::SETTING_PIP_FIT_ASPECT)?;
+        let ytapi_key = db_owned.setting_get(crate::ytapi::SETTING_YOUTUBE_API_KEY)?;
+        Ok(ImportOutcome {
+            changed,
+            pip_fit_raw,
+            ytapi_key,
+        })
+    })
+    .await
+    .map_err(|e| WorkflowError::internal(format!("ワーカーが中断しました: {e}")))??;
+
+    ytapi.on_key_changed(outcome.ytapi_key.as_deref());
+    // 稼働中プレイヤーの PiP アスペクト比追従を最新設定（未設定時は既定 true）へ同期する。
+    // settings://changed 送出前に配って画面表示と窓の実態を揃える（settings_set と同順）。
+    players
+        .set_pip_fit_all(crate::mpv::pip_fit_aspect_enabled(outcome.pip_fit_raw))
+        .await;
+    for (key, after) in outcome.changed {
+        let value = mask_setting_event_value(&key, after.unwrap_or_default());
+        emit_event(sink, "settings://changed", &SettingChanged { key, value });
+    }
+    let poller = Arc::clone(feed_poller);
+    let _ = tokio::task::spawn_blocking(move || {
+        poller.sync_after_import();
+    })
+    .await;
+    meta_resolver.wake_now();
+    Ok(())
+}
+
+/// `db_size`（FR-66、仕様決定 CQ）。DB 本体と WAL/SHM サイドファイルの合計バイト数を返す。
+pub async fn db_size(db: &Db) -> Result<DbSize, WorkflowError> {
+    run_db(db, |db| Ok(db.db_size()?)).await
+}
+
+/// `db_vacuum`（FR-66、仕様決定 CQ）。`VACUUM` で DB ファイルを再構築する。
+pub async fn db_vacuum(db: &Db) -> Result<(), WorkflowError> {
+    run_db(db, |db| {
+        db.db_vacuum()?;
+        Ok(())
+    })
+    .await
+}
+
+/// `db_cleanup_orphans`（FR-66、仕様決定 CQ）。孤児行を削除し削除件数を返す。
+pub async fn db_cleanup_orphans(db: &Db) -> Result<u64, WorkflowError> {
+    run_db(db, |db| Ok(db.db_cleanup_orphans()?)).await
 }
 
 #[cfg(test)]
@@ -384,5 +491,148 @@ mod tests {
         let list = deps_status(&db, &resolver).await;
         let names: Vec<&str> = list.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, vec!["mpv", "yt-dlp", "deno"]);
+    }
+
+    /// SYS-09: `data_export` と `data_import` の往復で設定・カテゴリが復元され、`settings://changed` 差分が送出される。
+    #[tokio::test]
+    async fn sys_09_data_export_and_import_roundtrip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let export_path = dir.path().join("backup.json");
+        let path_str = export_path.to_string_lossy().to_string();
+
+        // エクスポート元 DB
+        let src_db = Db::connect_in_memory().expect("src db");
+        src_db.setting_set("ui.theme", "light").unwrap();
+        src_db.setting_set("ui.language", "en").unwrap();
+        src_db.category_create("Music").unwrap();
+        data_export(&path_str, &src_db).await.expect("data_export");
+
+        // インポート先 DB（保護キー youtube.api_key はローカル保持されること）
+        let (dst_db, players, ytapi, sink) = test_fixtures();
+        let local_key = ["local", "Protected", "Key99"].concat();
+        dst_db
+            .setting_set(crate::ytapi::SETTING_YOUTUBE_API_KEY, &local_key)
+            .unwrap();
+        let feed_poller = FeedPoller::new_test(dst_db.clone());
+        let http = crate::util::http::HttpClients::new().unwrap().standard;
+        let tube = Arc::new(crate::innertube::InnerTube::with_client(http));
+        let meta_resolver = MetaResolver::new_test_no_net(dst_db.clone(), Arc::clone(&ytapi), tube);
+
+        data_import(
+            &path_str,
+            &dst_db,
+            &players,
+            &feed_poller,
+            &meta_resolver,
+            &ytapi,
+            sink.as_ref(),
+        )
+        .await
+        .expect("data_import");
+
+        assert_eq!(
+            dst_db.setting_get("ui.theme").unwrap().as_deref(),
+            Some("light")
+        );
+        assert_eq!(
+            dst_db.setting_get("ui.language").unwrap().as_deref(),
+            Some("en")
+        );
+        // ローカル保護キーは保持され、ytapi も有効化される
+        assert_eq!(
+            dst_db
+                .setting_get(crate::ytapi::SETTING_YOUTUBE_API_KEY)
+                .unwrap()
+                .as_deref(),
+            Some(local_key.as_str())
+        );
+        assert_eq!(ytapi_status(&ytapi).state, YtApiAvailability::Active);
+        let cats = dst_db.category_list().unwrap();
+        assert_eq!(cats.len(), 1);
+        assert_eq!(cats[0].name, "Music");
+
+        let events = sink.take();
+        assert!(events.iter().any(|(ev, val)| {
+            ev == "settings://changed"
+                && val.get("key").and_then(|v| v.as_str()) == Some("ui.theme")
+                && val.get("value").and_then(|v| v.as_str()) == Some("light")
+        }));
+    }
+
+    /// SYS-10: `data_export` / `data_import` の空パスおよび不正 JSON は `InvalidInput` を返す。
+    #[tokio::test]
+    async fn sys_10_data_export_import_validation_errors() {
+        let (db, players, ytapi, sink) = test_fixtures();
+        let feed_poller = FeedPoller::new_test(db.clone());
+        let http = crate::util::http::HttpClients::new().unwrap().standard;
+        let tube = Arc::new(crate::innertube::InnerTube::with_client(http));
+        let meta_resolver = MetaResolver::new_test_no_net(db.clone(), Arc::clone(&ytapi), tube);
+
+        assert!(matches!(
+            data_export("   ", &db).await,
+            Err(WorkflowError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            data_import(
+                "   ",
+                &db,
+                &players,
+                &feed_poller,
+                &meta_resolver,
+                &ytapi,
+                sink.as_ref()
+            )
+            .await,
+            Err(WorkflowError::InvalidInput(_))
+        ));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bad_json = dir.path().join("broken.json");
+        std::fs::write(&bad_json, "{ not valid json").unwrap();
+        assert!(matches!(
+            data_import(
+                &bad_json.to_string_lossy(),
+                &db,
+                &players,
+                &feed_poller,
+                &meta_resolver,
+                &ytapi,
+                sink.as_ref()
+            )
+            .await,
+            Err(WorkflowError::InvalidInput(_))
+        ));
+    }
+
+    /// SYS-11: `mask_setting_event_value` フェイルセーフが秘匿キーを必ず空文字へ伏せ字化し、非秘匿キーは通す。
+    #[test]
+    fn sys_11_mask_setting_event_value_redacts_secrets() {
+        assert_eq!(
+            mask_setting_event_value(crate::ytapi::SETTING_YOUTUBE_API_KEY, "secret".to_string()),
+            ""
+        );
+        assert_eq!(
+            mask_setting_event_value(crate::yt::SETTING_PO_TOKEN, "secret-token".to_string()),
+            ""
+        );
+        assert_eq!(
+            mask_setting_event_value("ui.theme", "dark".to_string()),
+            "dark"
+        );
+    }
+
+    /// SYS-12: `db_size`・`db_vacuum`・`db_cleanup_orphans` が正常に動作する。
+    #[tokio::test]
+    async fn sys_12_db_maintenance_workflows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("maint.db");
+        let db = Db::connect(&db_path).expect("file db");
+        db.setting_set("ui.theme", "dark").unwrap();
+
+        let size = db_size(&db).await.expect("db_size");
+        assert!(size.bytes > 0);
+        db_vacuum(&db).await.expect("db_vacuum");
+        let removed = db_cleanup_orphans(&db).await.expect("db_cleanup_orphans");
+        assert_eq!(removed, 0);
     }
 }

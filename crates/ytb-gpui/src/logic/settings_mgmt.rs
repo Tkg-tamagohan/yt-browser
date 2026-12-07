@@ -1,0 +1,463 @@
+//! `/settings` 管理・運用 6 節（カテゴリ・ブロック・NG フィルタ・NG ユーザー・運用・通知履歴）の
+//! 純粋ロジック（Phase 4-8b）。
+//!
+//! 兄弟モジュールへの依存を持たず、`i18n` と `ytb_core::model` のみへ依存する。
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use ytb_core::model::{
+    Category, Filter, FILTER_KINDS as CORE_FILTER_KINDS, FILTER_TARGETS as CORE_FILTER_TARGETS,
+};
+
+use crate::i18n::{t, Language};
+
+/// NG フィルタ対象一覧（`ytb_core::model::FILTER_TARGETS` と同一）。
+pub const FILTER_TARGETS: &[&str] = CORE_FILTER_TARGETS;
+
+/// NG フィルタ種別一覧（`ytb_core::model::FILTER_KINDS` と同一）。
+pub const FILTER_KINDS: &[&str] = CORE_FILTER_KINDS;
+
+/// 通知履歴の最大保持件数（セッション内メモリ保持、超過時は古い方から削除）。
+pub const NOTICE_HISTORY_MAX: usize = 200;
+
+/// 既定のデータバックアップファイル名。
+pub const DEFAULT_BACKUP_FILE_NAME: &str = "yt-browser-backup.json";
+
+/// `chat_author` フィルタのうち NG ユーザー節で扱う行（`literal` / `regex` のみ、`highlight` 除外）を抽出する。
+/// 入力順（`filter_list` の ID 昇順）を維持する。
+pub fn ng_author_rows(filters: &[Filter]) -> Vec<Filter> {
+    filters
+        .iter()
+        .filter(|f| f.target == "chat_author" && (f.kind == "literal" || f.kind == "regex"))
+        .cloned()
+        .collect()
+}
+
+/// フィルタ対象の i18n キーを返す（未定義値は `None`）。
+pub fn filter_target_label_key(target: &str) -> Option<&'static str> {
+    match target {
+        "video_title" => Some("filter.target.video_title"),
+        "video_desc" => Some("filter.target.video_desc"),
+        "channel_title" => Some("filter.target.channel_title"),
+        "channel_id" => Some("filter.target.channel_id"),
+        "chat_text" => Some("filter.target.chat_text"),
+        "chat_author" => Some("filter.target.chat_author"),
+        _ => None,
+    }
+}
+
+/// フィルタ対象の表示ラベルを解決する（未定義値は生値を返す）。
+pub fn filter_target_label(lang: Language, target: &str) -> String {
+    match filter_target_label_key(target) {
+        Some(key) => t(lang, key).to_string(),
+        None => target.to_string(),
+    }
+}
+
+/// フィルタ種別の i18n キーを返す（未定義値は `None`）。
+pub fn filter_kind_label_key(kind: &str) -> Option<&'static str> {
+    match kind {
+        "literal" => Some("filter.kind.literal"),
+        "regex" => Some("filter.kind.regex"),
+        "highlight" => Some("filter.kind.highlight"),
+        _ => None,
+    }
+}
+
+/// フィルタ種別の表示ラベルを解決する（未定義値は生値を返す）。
+pub fn filter_kind_label(lang: Language, kind: &str) -> String {
+    match filter_kind_label_key(kind) {
+        Some(key) => t(lang, key).to_string(),
+        None => kind.to_string(),
+    }
+}
+
+/// 通知履歴の 1 エントリ（アクションはラベル表示のみ保持）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoticeHistoryEntry {
+    pub id: u64,
+    pub msg: String,
+    pub at_epoch_ms: i64,
+    pub action_label: Option<String>,
+}
+
+/// セッション内の通知履歴ストア（上限 `NOTICE_HISTORY_MAX` 件）。
+#[derive(Clone, Debug, Default)]
+pub struct NoticeHistoryStore {
+    entries: VecDeque<NoticeHistoryEntry>,
+}
+
+impl NoticeHistoryStore {
+    /// 履歴へ 1 件追加し、上限を超えた分は古い方から落とす。
+    pub fn push(&mut self, entry: NoticeHistoryEntry) {
+        self.entries.push_back(entry);
+        while self.entries.len() > NOTICE_HISTORY_MAX {
+            self.entries.pop_front();
+        }
+    }
+
+    /// 新しい順（降順）の参照一覧を返す。
+    pub fn items_desc(&self) -> Vec<&NoticeHistoryEntry> {
+        self.entries.iter().rev().collect()
+    }
+
+    /// 保持件数を返す。
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// 履歴が空か返す。
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// 履歴を全消去する。
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+/// 現在の UNIX エポックミリ秒を返す。
+pub fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 通知発行時刻（UNIX エポックミリ秒）をローカル時刻 `HH:MM:SS` へ整形する。
+pub fn format_notice_at(epoch_ms: i64, tz_offset_minutes: i32) -> String {
+    let local_sec = epoch_ms.div_euclid(1_000) + i64::from(tz_offset_minutes) * 60;
+    let secs_in_day = local_sec.rem_euclid(86_400);
+    let h = secs_in_day / 3_600;
+    let m = (secs_in_day % 3_600) / 60;
+    let s = secs_in_day % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+/// 診断 zip 保存ダイアログの既定ファイル名
+/// （`yt-browser-diag-<yyyymmdd>-<hhmmss>.zip`、ローカル時刻）を生成する。
+pub fn diag_file_name(epoch_ms: i64, tz_offset_minutes: i32) -> String {
+    let local_sec = epoch_ms.div_euclid(1_000) + i64::from(tz_offset_minutes) * 60;
+    let days = local_sec.div_euclid(86_400);
+    let secs_in_day = local_sec.rem_euclid(86_400);
+    let h = secs_in_day / 3_600;
+    let m = (secs_in_day % 3_600) / 60;
+    let s = secs_in_day % 60;
+
+    // Howard Hinnant's civil_from_days algorithm（外部クレート非依存）
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = if mo <= 2 { y + 1 } else { y };
+    format!("yt-browser-diag-{yr:04}{mo:02}{d:02}-{h:02}{m:02}{s:02}.zip")
+}
+
+/// DB サイズ表示用のバイト数整形（`B` / `KB` / `MB`、Svelte 版 `fmtBytes` と同一規則）。
+pub fn fmt_bytes(n: u64) -> String {
+    const MIB: u64 = 1 << 20;
+    const KIB: u64 = 1 << 10;
+    if n >= MIB {
+        format!("{:.1} MB", n as f64 / MIB as f64)
+    } else if n >= KIB {
+        format!("{:.1} KB", n as f64 / KIB as f64)
+    } else {
+        format!("{n} B")
+    }
+}
+
+/// カテゴリ一覧で `index` と隣接位置 `index + delta`（`-1` / `1`）を入れ替える。
+/// 範囲外や移動なしの場合は `false` を返す。
+pub fn move_category_adjacent(categories: &mut [Category], index: usize, delta: isize) -> bool {
+    let target = index as isize + delta;
+    if target < 0 || target as usize >= categories.len() {
+        return false;
+    }
+    let to = target as usize;
+    if to == index {
+        return false;
+    }
+    categories.swap(index, to);
+    true
+}
+
+/// カテゴリ並べ替え保存完了後の次アクション。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CategoryReorderNext {
+    /// 完了（待機状態へ戻る）。
+    Idle,
+    /// 飛行中に追加の並べ替えがあったため最新順を追い送りする。
+    ResendLatest,
+    /// 保存失敗のため DB から `list_categories` を再取得してロールバックする。
+    ReloadFromDb,
+}
+
+/// カテゴリ並べ替え保存の直列化・追い送り状態機械。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CategoryReorderState {
+    in_flight: bool,
+    pending_again: bool,
+    run_seq: u64,
+}
+
+impl CategoryReorderState {
+    /// 保存要求を受け付ける。新規に飛行を開始すべきなら `Some(run_seq)` を返し、
+    /// 既に飛行中なら追い送りフラグを立てて `None` を返す。
+    pub fn request_persist(&mut self) -> Option<u64> {
+        if self.in_flight {
+            self.pending_again = true;
+            None
+        } else {
+            self.in_flight = true;
+            self.pending_again = false;
+            self.run_seq = self.run_seq.wrapping_add(1);
+            Some(self.run_seq)
+        }
+    }
+
+    /// 並べ替え保存の成功完了を反映し、追い送りが必要かを返す。
+    /// 古い世代（`seq != self.run_seq`）の応答は無視して `Idle` を返す。
+    pub fn on_persist_ok(&mut self, seq: u64) -> CategoryReorderNext {
+        if !self.in_flight || seq != self.run_seq {
+            return CategoryReorderNext::Idle;
+        }
+        if self.pending_again {
+            self.pending_again = false;
+            CategoryReorderNext::ResendLatest
+        } else {
+            self.in_flight = false;
+            CategoryReorderNext::Idle
+        }
+    }
+
+    /// 並べ替え保存の失敗完了を反映し、DB 再取得によるロールバックを指示する。
+    /// 古い世代（`seq != self.run_seq`）の応答は無視して `Idle` を返す。
+    pub fn on_persist_err(&mut self, seq: u64) -> CategoryReorderNext {
+        if !self.in_flight || seq != self.run_seq {
+            return CategoryReorderNext::Idle;
+        }
+        self.in_flight = false;
+        self.pending_again = false;
+        CategoryReorderNext::ReloadFromDb
+    }
+
+    /// 外部全再同期（`data_import` 等）時に進行中の古い並べ替え世代を無効化する。
+    pub fn invalidate(&mut self) {
+        self.in_flight = false;
+        self.pending_again = false;
+        self.run_seq = self.run_seq.wrapping_add(1);
+    }
+
+    /// 現在保存飛行中か返す。
+    pub fn is_busy(&self) -> bool {
+        self.in_flight
+    }
+}
+
+/// `/settings` 運用節（`ops`）の確認モーダル対象アクション。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpsConfirmAction {
+    /// データインポート（選択済みファイルパスで DB を上書き）。
+    DataImport { path: PathBuf },
+    /// 孤児行削除（`db_cleanup_orphans`）。
+    DbCleanupOrphans,
+}
+
+/// `/settings` 運用確認モーダルが現在アクティブ（`/settings` タブ表示中かつ確認待ちあり）か判定する。
+pub fn is_ops_confirm_modal_active(on_settings_tab: bool, has_ops_confirm: bool) -> bool {
+    on_settings_tab && has_ops_confirm
+}
+
+/// `/settings` の確認モーダル（未保存離脱確認または運用確認）がアクティブか統合判定する。
+pub fn is_settings_modal_active(
+    on_settings_tab: bool,
+    has_pending_leave: bool,
+    has_ops_confirm: bool,
+) -> bool {
+    on_settings_tab && (has_pending_leave || has_ops_confirm)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_filter(id: i64, target: &str, kind: &str, pattern: &str) -> Filter {
+        Filter {
+            id,
+            target: target.to_string(),
+            kind: kind.to_string(),
+            pattern: pattern.to_string(),
+            enabled: true,
+            created_at: String::new(),
+        }
+    }
+
+    fn mk_cat(id: i64, name: &str, sort_order: i64) -> Category {
+        Category {
+            id,
+            name: name.to_string(),
+            sort_order,
+        }
+    }
+
+    /// SM-01: `ng_author_rows` が `chat_author` の `literal` / `regex` のみを ID 昇順で抽出し `highlight` や他対象を除外する。
+    #[test]
+    fn sm_01_ng_author_rows_filters_and_preserves_order() {
+        let filters = vec![
+            mk_filter(1, "chat_text", "literal", "spam"),
+            mk_filter(2, "chat_author", "literal", "bad_user"),
+            mk_filter(3, "chat_author", "highlight", "vip_user"),
+            mk_filter(4, "video_title", "regex", "clickbait"),
+            mk_filter(5, "chat_author", "regex", "^bot_[0-9]+$"),
+            mk_filter(6, "chat_author", "unknown", "other"),
+        ];
+        let rows = ng_author_rows(&filters);
+        let ids: Vec<i64> = rows.iter().map(|f| f.id).collect();
+        assert_eq!(ids, vec![2, 5]);
+        assert_eq!(rows[0].pattern, "bad_user");
+        assert_eq!(rows[1].pattern, "^bot_[0-9]+$");
+    }
+
+    /// SM-02: フィルタ対象・種別の定数と i18n ラベル解決（日英＋未知値フォールバック）を検証する。
+    #[test]
+    fn sm_02_filter_target_and_kind_labels() {
+        assert_eq!(FILTER_TARGETS.len(), 6);
+        assert_eq!(FILTER_KINDS.len(), 3);
+        for &target in FILTER_TARGETS {
+            assert!(filter_target_label_key(target).is_some());
+            assert_ne!(filter_target_label(Language::Ja, target), target);
+            assert_ne!(filter_target_label(Language::En, target), target);
+        }
+        for &kind in FILTER_KINDS {
+            assert!(filter_kind_label_key(kind).is_some());
+            assert_ne!(filter_kind_label(Language::Ja, kind), kind);
+            assert_ne!(filter_kind_label(Language::En, kind), kind);
+        }
+        assert_eq!(
+            filter_target_label(Language::Ja, "custom_target"),
+            "custom_target"
+        );
+        assert_eq!(
+            filter_kind_label(Language::En, "custom_kind"),
+            "custom_kind"
+        );
+    }
+
+    /// SM-03: `NoticeHistoryStore` の上限 200 件・古い順削除・新しい順表示・アクションラベル保持・クリアを検証する。
+    #[test]
+    fn sm_03_notice_history_store_ring_and_order() {
+        let mut store = NoticeHistoryStore::default();
+        assert!(store.is_empty());
+
+        for i in 1..=(NOTICE_HISTORY_MAX as u64 + 5) {
+            store.push(NoticeHistoryEntry {
+                id: i,
+                msg: format!("msg-{i}"),
+                at_epoch_ms: i as i64 * 1_000,
+                action_label: (i % 2 == 0).then(|| format!("act-{i}")),
+            });
+        }
+        assert_eq!(store.len(), NOTICE_HISTORY_MAX);
+        let desc = store.items_desc();
+        assert_eq!(desc.len(), NOTICE_HISTORY_MAX);
+        // 最新が先頭、最古の 1..=5 は押し出されている
+        assert_eq!(desc[0].id, NOTICE_HISTORY_MAX as u64 + 5);
+        assert_eq!(desc.last().unwrap().id, 6);
+        assert_eq!(desc[1].action_label.as_deref(), Some("act-204"));
+        assert_eq!(desc[0].action_label, None);
+
+        store.clear();
+        assert!(store.is_empty());
+        assert!(store.items_desc().is_empty());
+    }
+
+    /// SM-04: `format_notice_at` と `diag_file_name` がローカル時差を反映して整形することを検証する。
+    #[test]
+    fn sm_04_notice_time_and_diag_filename_formatting() {
+        // 2026-01-05 23:30:45 UTC = 1767655845000 ms
+        // JST (+540 分) では 2026-01-06 08:30:45
+        let epoch_ms = 1_767_655_845_000i64;
+        assert_eq!(format_notice_at(epoch_ms, 0), "23:30:45");
+        assert_eq!(format_notice_at(epoch_ms, 540), "08:30:45");
+        assert_eq!(
+            diag_file_name(epoch_ms, 0),
+            "yt-browser-diag-20260105-233045.zip"
+        );
+        assert_eq!(
+            diag_file_name(epoch_ms, 540),
+            "yt-browser-diag-20260106-083045.zip"
+        );
+    }
+
+    /// SM-05: `fmt_bytes` が B / KB / MB の境界を正しく整形する。
+    #[test]
+    fn sm_05_fmt_bytes_units() {
+        assert_eq!(fmt_bytes(0), "0 B");
+        assert_eq!(fmt_bytes(1023), "1023 B");
+        assert_eq!(fmt_bytes(1024), "1.0 KB");
+        assert_eq!(fmt_bytes(1536), "1.5 KB");
+        assert_eq!(fmt_bytes(1024 * 1024), "1.0 MB");
+        assert_eq!(fmt_bytes(3 * 1024 * 1024 + 512 * 1024), "3.5 MB");
+    }
+
+    /// SM-06: カテゴリ隣接移動・直列化・追い送り・失敗時 DB ロールバック契約を検証する。
+    #[test]
+    fn sm_06_category_reorder_serialization_and_rollback() {
+        let mut cats = vec![mk_cat(10, "A", 0), mk_cat(20, "B", 1), mk_cat(30, "C", 2)];
+        assert!(!move_category_adjacent(&mut cats, 0, -1));
+        assert!(!move_category_adjacent(&mut cats, 2, 1));
+        assert!(move_category_adjacent(&mut cats, 0, 1));
+        assert_eq!(
+            cats.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![20, 10, 30]
+        );
+
+        let mut st = CategoryReorderState::default();
+        assert!(!st.is_busy());
+        let seq1 = st.request_persist().expect("first persist starts");
+        assert!(st.is_busy());
+        // 飛行中の追加操作は追い送り予約になり、新規起動しない
+        assert_eq!(st.request_persist(), None);
+        assert_eq!(st.on_persist_ok(seq1), CategoryReorderNext::ResendLatest);
+        assert!(st.is_busy());
+        // 追い送り完了で待機へ戻る
+        assert_eq!(st.on_persist_ok(seq1), CategoryReorderNext::Idle);
+        assert!(!st.is_busy());
+
+        // 失敗時は飛行解除して DB 再取得（ロールバック）を指示する
+        let seq2 = st.request_persist().expect("second persist starts");
+        assert_eq!(st.request_persist(), None);
+        assert_eq!(st.on_persist_err(seq2), CategoryReorderNext::ReloadFromDb);
+        assert!(!st.is_busy());
+
+        // invalidate 後の古い世代応答は無視される
+        let seq3 = st.request_persist().expect("third persist starts");
+        st.invalidate();
+        assert!(!st.is_busy());
+        assert_eq!(st.on_persist_ok(seq3), CategoryReorderNext::Idle);
+        assert_eq!(st.on_persist_err(seq3), CategoryReorderNext::Idle);
+    }
+
+    /// SM-07: `/settings` 統合モーダル有効判定が未保存離脱・`ops` 確認の双方で `on_settings_tab` を必須とすることを検証する。
+    #[test]
+    fn sm_07_settings_modal_active_requires_settings_tab() {
+        assert!(is_ops_confirm_modal_active(true, true));
+        assert!(!is_ops_confirm_modal_active(false, true));
+        assert!(!is_ops_confirm_modal_active(true, false));
+
+        assert!(is_settings_modal_active(true, true, false));
+        assert!(is_settings_modal_active(true, false, true));
+        assert!(is_settings_modal_active(true, true, true));
+        assert!(!is_settings_modal_active(true, false, false));
+        assert!(!is_settings_modal_active(false, true, false));
+        assert!(!is_settings_modal_active(false, false, true));
+    }
+}
