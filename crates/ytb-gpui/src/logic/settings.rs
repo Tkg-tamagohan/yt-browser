@@ -3,7 +3,7 @@
 //! `src/lib/settings-consts.ts`・`settings-diff-logic.ts`・`settings-save-logic.ts`・
 //! `settings-filter.ts` の仕様を GPUI 向けに移植した UI 非依存モジュール。
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ytb_core::model::MonitorInfo;
 
@@ -739,8 +739,8 @@ pub fn parse_settings_form_state(values: &HashMap<String, Option<String>>) -> Se
         }
     }
 
-    // 未設定・その他の値は on（`"off"` のみ false）
-    next.sponsor_show_segments = raw("sponsor.show_segments") != Some("off");
+    // 未設定・その他の値は on（前後空白・大小文字無視で off/false/0/no のみ false、ShellView の setting_off_disabled と同一）
+    next.sponsor_show_segments = parse_off_disabled_enabled(raw("sponsor.show_segments"));
     if let Some(sponsor_raw) = raw("sponsor.categories").filter(|s| !s.is_empty()) {
         if let Ok(parsed) = serde_json::from_str::<HashMap<String, String>>(sponsor_raw) {
             for &cat in SPONSOR_CATEGORIES {
@@ -1965,15 +1965,60 @@ where
 // 離脱確認・TextInput 可視条件ヘルパ
 // =============================================================================
 
+/// `/settings` のフォームが編集・保存・接続テストを実行可能な状態か判定する。
+pub fn can_edit_or_save_settings(initialized: bool, loading: bool, saving: bool) -> bool {
+    initialized && !loading && !saving
+}
+
+/// 全体画質（`quality.format`）保存時の即時適用対象インスタンス ID を抽出する。
+/// セッション内で個別画質指定（`format_overrides`）済みのインスタンスは除外する（仕様決定 X）。
+pub fn select_quality_apply_targets(live_ids: &[u32], format_overrides: &HashSet<u32>) -> Vec<u32> {
+    live_ids
+        .iter()
+        .copied()
+        .filter(|id| !format_overrides.contains(id))
+        .collect()
+}
+
+/// 全体画質の即時適用対象式を解決する（今回新規保存した式、または前回部分失敗して
+/// `pending_quality_apply` に残存し現在実効式と一致する式）。
+pub fn resolve_quality_to_apply(
+    committed_quality: Option<&str>,
+    pending_quality_apply: Option<&str>,
+    current_effective_format: &str,
+) -> Option<String> {
+    if let Some(fmt) = committed_quality.filter(|s| !s.is_empty()) {
+        return Some(fmt.to_string());
+    }
+    if current_effective_format.is_empty() {
+        return None;
+    }
+    pending_quality_apply
+        .filter(|&p| p == current_effective_format)
+        .map(str::to_string)
+}
+
+/// YouTube Data API 接続テスト結果を表示してよいか判定する（テスト実行時のキーと現在入力が一致かつ非空）。
+pub fn should_show_ytapi_test_result(tested_key: &str, current_key: &str) -> bool {
+    let t = tested_key.trim();
+    !t.is_empty() && t == current_key.trim()
+}
+
+/// 未保存離脱確認モーダルが現在アクティブ（描画・ショートカット抑止対象）か判定する。
+/// `/settings` 以外のタブへ遷移した後に孤立残留しないよう `on_settings_tab` を必須条件とする。
+pub fn is_unsaved_leave_modal_active(on_settings_tab: bool, has_pending_leave: bool) -> bool {
+    on_settings_tab && has_pending_leave
+}
+
 /// `/settings` から別タブへ切り替える際に未保存離脱確認モーダルを表示すべきか判定する。
 pub fn should_confirm_unsaved_leave(
-    loading: bool,
+    loading_or_uninitialized: bool,
     confirm_unsaved: bool,
     has_changes: bool,
     from_settings: bool,
     to_settings: bool,
 ) -> bool {
-    from_settings && !to_settings && !loading && confirm_unsaved && has_changes
+    from_settings && !to_settings && !loading_or_uninitialized && confirm_unsaved && has_changes
 }
 
 /// `/settings` の節内 `TextInput` が現在画面へマウントされているか判定する。
@@ -2080,6 +2125,10 @@ mod tests {
             "sponsor.categories".to_string(),
             Some("{broken json".to_string()),
         );
+        vals.insert(
+            "sponsor.show_segments".to_string(),
+            Some(" FALSE ".to_string()),
+        );
         vals.insert("feed.auto_read_days".to_string(), Some("14".to_string()));
         vals.insert("wheel.volume_delta".to_string(), Some("5".to_string()));
 
@@ -2096,12 +2145,22 @@ mod tests {
         assert_eq!(parsed.ui_density, "compact");
         assert_eq!(parsed.ui_language, "en");
         assert!(!parsed.confirm_unsaved);
+        assert!(!parsed.sponsor_show_segments);
         assert_eq!(
             parsed.sponsor_actions.get("sponsor").map(String::as_str),
             Some("skip")
         );
         assert_eq!(parsed.feed_auto_read_days, "14");
         assert_eq!(parsed.wheel_delta, "5");
+
+        // sponsor.show_segments の "0" / "no" も false、未設定は true
+        let mut vals_zero = HashMap::new();
+        vals_zero.insert("sponsor.show_segments".to_string(), Some("0".to_string()));
+        assert!(!parse_settings_form_state(&vals_zero).sponsor_show_segments);
+        let mut vals_no = HashMap::new();
+        vals_no.insert("sponsor.show_segments".to_string(), Some("no".to_string()));
+        assert!(!parse_settings_form_state(&vals_no).sponsor_show_segments);
+        assert!(parse_settings_form_state(&HashMap::new()).sponsor_show_segments);
     }
 
     /// ST-03: `effective_quality_format` がプリセットとカスタム（トリム）を正しく返す。
@@ -2426,5 +2485,67 @@ mod tests {
         assert_eq!(tone_mapping_from_mpv("bt.2446a"), Some("bt2446a"));
         assert_eq!(tone_mapping_from_mpv("bt2390"), Some("bt2390"));
         assert_eq!(tone_mapping_from_mpv("unknown"), None);
+    }
+
+    /// ST-16: 全体画質適用時の個別指定除外（`format_overrides`）と部分失敗後の再適用対象解決を検証する。
+    #[test]
+    fn st_16_quality_apply_targets_and_pending_retry() {
+        let overrides = HashSet::from([2u32, 4u32]);
+        assert_eq!(
+            select_quality_apply_targets(&[1, 2, 3, 4, 5], &overrides),
+            vec![1, 3, 5]
+        );
+        // 新規コミットがある場合はその式を優先
+        assert_eq!(
+            resolve_quality_to_apply(Some("bv*+ba/b"), None, "bv*+ba/b"),
+            Some("bv*+ba/b".to_string())
+        );
+        // 新規コミットなしでも前回部分失敗の pending が現在実効式と一致すれば再適用対象になる
+        assert_eq!(
+            resolve_quality_to_apply(None, Some("bv*+ba/b"), "bv*+ba/b"),
+            Some("bv*+ba/b".to_string())
+        );
+        // 現在実効式と不一致または空なら再適用しない
+        assert_eq!(
+            resolve_quality_to_apply(
+                None,
+                Some("bv*+ba/b"),
+                "bv*[height<=1080]+ba/b[height<=1080]"
+            ),
+            None
+        );
+        assert_eq!(resolve_quality_to_apply(None, Some("bv*+ba/b"), ""), None);
+    }
+
+    /// ST-17: 非 `/settings` タブ遷移時に未保存離脱モーダルが孤立残留しないことを検証する。
+    #[test]
+    fn st_17_unsaved_leave_modal_requires_settings_tab() {
+        assert!(is_unsaved_leave_modal_active(true, true));
+        assert!(!is_unsaved_leave_modal_active(false, true));
+        assert!(!is_unsaved_leave_modal_active(true, false));
+        assert!(!is_unsaved_leave_modal_active(false, false));
+    }
+
+    /// ST-18: YouTube Data API 接続テスト結果がテスト時キーと現在入力一致かつ非空のときのみ表示されることを検証する。
+    #[test]
+    fn st_18_ytapi_test_result_matches_current_key_only() {
+        let key_a = ["Sample", "Key", "Alpha"].concat();
+        let key_b = ["Sample", "Key", "Beta"].concat();
+        assert!(should_show_ytapi_test_result(
+            &key_a,
+            &format!("  {key_a}  ")
+        ));
+        assert!(!should_show_ytapi_test_result(&key_a, &key_b));
+        assert!(!should_show_ytapi_test_result(&key_a, ""));
+        assert!(!should_show_ytapi_test_result("", ""));
+    }
+
+    /// ST-19: 未初期化・読込中・保存中の設定フォームは編集・保存・接続テスト不可であることを検証する。
+    #[test]
+    fn st_19_uninitialized_settings_blocks_edit_and_save() {
+        assert!(can_edit_or_save_settings(true, false, false));
+        assert!(!can_edit_or_save_settings(false, false, false));
+        assert!(!can_edit_or_save_settings(true, true, false));
+        assert!(!can_edit_or_save_settings(true, false, true));
     }
 }

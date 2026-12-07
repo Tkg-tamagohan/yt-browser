@@ -311,6 +311,7 @@ pub struct ShellView {
     setup_focus: FocusHandle,
     deps_list: Vec<DepStatus>,
     deps_loading: bool,
+    deps_req: u64,
 
     // 再生画面 `/`
     play_input: Entity<TextInput>,
@@ -322,10 +323,12 @@ pub struct ShellView {
     db_error: Option<String>,
     ytdlp_status: Option<YtDlpStatus>,
     ytdlp_checking: bool,
+    ytdlp_req: u64,
     ytdlp_updating: bool,
 
-    // プレイヤーカード群・先着 SponsorBlock 区間キャッシュ・ライブチャット状態
+    // プレイヤーカード群・先着 SponsorBlock 区間キャッシュ・ライブチャット状態・個別画質指定集合
     cards: BTreeMap<u32, PlayerCardEntry>,
+    format_overrides: HashSet<u32>,
     sponsor_segments: BTreeMap<u32, (String, Vec<SponsorSegment>)>,
     chat_panels: HashMap<u32, ChatPanelState>,
     chat_popups: Arc<Mutex<HashMap<String, WindowHandle<ChatPopupView>>>>,
@@ -516,7 +519,7 @@ impl ShellView {
         });
         sub_settings_input!(settings_page.youtube_api_key_input, |this: &mut Self, v| {
             this.settings.form.youtube_api_key = v;
-            this.settings.ytapi_test_result = None;
+            this.settings.invalidate_ytapi_test();
         });
 
         cx.subscribe(
@@ -840,6 +843,7 @@ impl ShellView {
             setup_focus: cx.focus_handle(),
             deps_list: Vec::new(),
             deps_loading: false,
+            deps_req: 0,
             play_input,
             resume_hint: None,
             resume_req: 0,
@@ -849,8 +853,10 @@ impl ShellView {
             db_error,
             ytdlp_status: None,
             ytdlp_checking: true,
+            ytdlp_req: 0,
             ytdlp_updating: false,
             cards: BTreeMap::new(),
+            format_overrides: HashSet::new(),
             sponsor_segments: BTreeMap::new(),
             chat_panels: HashMap::new(),
             chat_popups: Arc::new(Mutex::new(HashMap::new())),
@@ -956,6 +962,7 @@ impl ShellView {
                         let live_ids: HashSet<u32> =
                             live.iter().map(|state| state.instance_id).collect();
                         view.cards.retain(|id, _| live_ids.contains(id));
+                        view.format_overrides.retain(|id| live_ids.contains(id));
                         view.sponsor_segments.retain(|id, _| live_ids.contains(id));
                         view.prune_chat_panels_for_live_instances(&live);
                         view.ab_store.retain_instances(&live_ids);
@@ -970,6 +977,10 @@ impl ShellView {
                         view.refresh_shortcuts(cx);
                         view.refresh_navigate_on_play(cx);
                         view.refresh_display_settings_after_lag(cx);
+                        view.refresh_ytdlp_status(cx);
+                        if view.active_tab == NavTab::Settings || !view.deps_list.is_empty() {
+                            view.refresh_deps_status(cx);
+                        }
                         view.prune_shortcut_selection();
                         let close_stale_menu = matches!(
                             view.context_menu.target.as_ref(),
@@ -1139,6 +1150,11 @@ impl ShellView {
         self.toasts.dismiss(id);
         match action {
             ToastAction::OpenDeps => {
+                // 既存の節検索フィルタで依存・診断節が隠れないよう解除してから遷移する（FR-95）
+                self.settings.filter_query.clear();
+                self.settings
+                    .filter_input
+                    .update(cx, |i, cx| i.set_text("", cx));
                 self.switch_tab(NavTab::Settings, cx);
                 self.refresh_deps_status(cx);
             }
@@ -1186,7 +1202,9 @@ impl ShellView {
         cx.notify();
     }
 
-    fn refresh_deps_status(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn refresh_deps_status(&mut self, cx: &mut Context<Self>) {
+        self.deps_req = self.deps_req.wrapping_add(1);
+        let req = self.deps_req;
         self.deps_loading = true;
         let db = self.db.clone();
         let resolver = self.ytdlp_resolver.clone();
@@ -1196,6 +1214,9 @@ impl ShellView {
                 .spawn(async move { collect_deps_status(&db, &resolver).await })
                 .await;
             let _ = this.update(cx, |view, cx| {
+                if view.deps_req != req {
+                    return;
+                }
                 view.deps_loading = false;
                 if let Ok(list) = res {
                     view.deps_list = list;
@@ -1207,7 +1228,9 @@ impl ShellView {
         cx.notify();
     }
 
-    fn refresh_ytdlp_status(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn refresh_ytdlp_status(&mut self, cx: &mut Context<Self>) {
+        self.ytdlp_req = self.ytdlp_req.wrapping_add(1);
+        let req = self.ytdlp_req;
         self.ytdlp_checking = true;
         let db = self.db.clone();
         let resolver = self.ytdlp_resolver.clone();
@@ -1220,6 +1243,9 @@ impl ShellView {
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
+                if view.ytdlp_req != req {
+                    return;
+                }
                 view.ytdlp_checking = false;
                 view.ytdlp_status = res.ok();
                 cx.notify();
@@ -1665,7 +1691,7 @@ impl Render for ShellView {
             },
         ));
 
-        if self.settings_leave_target.is_some() {
+        if self.is_modal_open() {
             root = root.child(self.render_settings_leave_modal(cx));
         }
 

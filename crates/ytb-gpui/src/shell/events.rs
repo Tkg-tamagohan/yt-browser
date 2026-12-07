@@ -84,6 +84,7 @@ impl ShellView {
                     if ev.closed {
                         self.cleanup_chat_panel(ev.instance_id, Some(&ev.video_id));
                         self.cards.remove(&ev.instance_id);
+                        self.format_overrides.remove(&ev.instance_id);
                         self.sponsor_segments.remove(&ev.instance_id);
                         self.close_context_menu_if_source_card(ev.instance_id, cx);
                         self.prune_shortcut_selection();
@@ -105,6 +106,7 @@ impl ShellView {
                     self.apply_queue_effects(q_fx, cx);
                     self.cleanup_chat_panel(ev.instance_id, None);
                     self.cards.remove(&ev.instance_id);
+                    self.format_overrides.remove(&ev.instance_id);
                     self.sponsor_segments.remove(&ev.instance_id);
                     self.close_context_menu_if_source_card(ev.instance_id, cx);
                     self.prune_shortcut_selection();
@@ -264,6 +266,9 @@ impl ShellView {
                         self.confirm_unsaved_req = self.confirm_unsaved_req.wrapping_add(1);
                         self.confirm_unsaved = ui_confirm_unsaved_enabled(Some(&ev.value));
                         cx.notify();
+                    } else if ev.key == ytb_core::yt::SETTING_YTDLP_PATH {
+                        self.refresh_deps_status(cx);
+                        self.refresh_ytdlp_status(cx);
                     }
                 }
             }
@@ -284,7 +289,7 @@ impl ShellView {
                 video_id,
                 start_sec,
             }) => {
-                self.switch_tab(NavTab::Play, cx);
+                self.switch_tab_respecting_unsaved(NavTab::Play, cx);
                 let players = Arc::clone(&self.players);
                 let db = self.db.clone();
                 let rt = self.rt_handle.clone();

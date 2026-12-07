@@ -47,6 +47,10 @@ impl ShellView {
     pub(super) fn switch_tab(&mut self, tab: NavTab, cx: &mut Context<Self>) {
         let changed = self.active_tab != tab;
         self.active_tab = tab;
+        if tab != NavTab::Settings {
+            // 非 /settings タブへ実際に遷移した際は離脱確認モーダルの孤立残留を防ぐ
+            self.settings_leave_target = None;
+        }
         if changed {
             self.close_video_context_menu(cx);
             self.close_feed_dropdown(cx);
@@ -272,7 +276,10 @@ impl ShellView {
 
     /// 現在モーダルダイアログ（未保存離脱確認等）が表示中か返す。
     pub(super) fn is_modal_open(&self) -> bool {
-        self.settings_leave_target.is_some()
+        crate::logic::settings::is_unsaved_leave_modal_active(
+            self.active_tab == NavTab::Settings,
+            self.settings_leave_target.is_some(),
+        )
     }
 
     /// 全 28 `TextInput`（既存 12 スロット + `/settings` 15 スロット）の
@@ -719,7 +726,7 @@ impl ShellView {
             && !self.library.has_marked_text(cx)
             && !self.settings.has_marked_text(cx)
         {
-            if self.settings_leave_target.is_some() {
+            if self.is_modal_open() {
                 self.settings_cancel_leave(window, cx);
                 return;
             }
@@ -1702,7 +1709,7 @@ impl ShellView {
                 .await;
             let _ = this.update(cx, |view, cx| match res {
                 Ok(Ok(_)) => {
-                    view.switch_tab(NavTab::Play, cx);
+                    view.switch_tab_respecting_unsaved(NavTab::Play, cx);
                     cx.notify();
                 }
                 Ok(Err(e)) => {

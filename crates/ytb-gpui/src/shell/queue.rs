@@ -802,7 +802,7 @@ impl ShellView {
                             instance_id,
                         );
                         view.apply_queue_effects(fx, cx);
-                        view.switch_tab(NavTab::Play, cx);
+                        view.switch_tab_respecting_unsaved(NavTab::Play, cx);
                     }
                     Ok(Err(e)) => {
                         let msg = e.to_string();
@@ -1132,7 +1132,7 @@ impl ShellView {
                 .await;
             let _ = this.update(cx, |view, cx| match res {
                 Ok(Ok(_)) => {
-                    view.switch_tab(NavTab::Play, cx);
+                    view.switch_tab_respecting_unsaved(NavTab::Play, cx);
                     cx.notify();
                 }
                 Ok(Err(e)) => {

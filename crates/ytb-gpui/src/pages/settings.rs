@@ -17,12 +17,12 @@ use crate::components::toggle::toggle;
 use crate::i18n::{t, t_fmt, Language};
 use crate::logic::format::fmt_broadcast_datetime;
 use crate::logic::settings::{
-    compute_peak_label_key, default_settings_form_state, density_label_key,
-    diff_settings_form_state, filter_section_ids, format_screen_label,
+    can_edit_or_save_settings, compute_peak_label_key, default_settings_form_state,
+    density_label_key, diff_settings_form_state, filter_section_ids, format_screen_label,
     is_settings_custom_quality_input_visible, is_settings_section_input_visible,
-    language_label_key, live_wait_action_label_key, sponsor_action_label_key,
-    sponsor_category_label_key, theme_label_key, tone_mapping_to_mpv, SettingsChangeItem,
-    SettingsFormState, SettingsSectionId, COMPUTE_PEAK_OPTIONS, CUSTOM_QUALITY,
+    language_label_key, live_wait_action_label_key, should_show_ytapi_test_result,
+    sponsor_action_label_key, sponsor_category_label_key, theme_label_key, tone_mapping_to_mpv,
+    SettingsChangeItem, SettingsFormState, SettingsSectionId, COMPUTE_PEAK_OPTIONS, CUSTOM_QUALITY,
     DEFAULT_PIP_GEOMETRY, DEMUXER_MAX_BACK_BYTES_OPTIONS, DEMUXER_MAX_BYTES_OPTIONS, HWDEC_MODES,
     LIVE_WAIT_ACTIONS, QUALITY_PRESETS, SPONSOR_ACTIONS, SPONSOR_CATEGORIES, TONE_MAPPINGS,
 };
@@ -34,14 +34,16 @@ pub struct SettingsPageState {
     pub initialized: bool,
     pub loading: bool,
     pub load_req: u64,
+    pub load_error: Option<String>,
     pub saving: bool,
+    pub pending_quality_apply: Option<String>,
     pub form: SettingsFormState,
     pub saved_snapshot: SettingsFormState,
     pub monitors: Vec<MonitorInfo>,
     pub ytapi_status: Option<YtApiStatus>,
     pub ytapi_testing: bool,
     pub ytapi_test_req: u64,
-    pub ytapi_test_result: Option<YtApiTestOutcome>,
+    pub ytapi_test_result: Option<(String, YtApiTestOutcome)>,
     pub show_po_token: bool,
     pub show_api_key: bool,
     pub filter_query: String,
@@ -125,11 +127,13 @@ impl SettingsPageState {
             input
         });
 
-        Self {
+        let state = Self {
             initialized: false,
             loading: false,
             load_req: 0,
+            load_error: None,
             saving: false,
+            pending_quality_apply: None,
             form,
             saved_snapshot,
             monitors: Vec::new(),
@@ -155,7 +159,17 @@ impl SettingsPageState {
             ytdlp_path_input,
             po_token_input,
             youtube_api_key_input,
-        }
+        };
+        // 初回 DB 読込が完了するまで既定値フォームからの誤編集・誤保存を防止する
+        state.set_form_inputs_disabled(true, cx);
+        state
+    }
+
+    /// 進行中の YouTube Data API 接続テストを失効させ、旧キーの結果を破棄する。
+    pub fn invalidate_ytapi_test(&mut self) {
+        self.ytapi_test_req = self.ytapi_test_req.wrapping_add(1);
+        self.ytapi_testing = false;
+        self.ytapi_test_result = None;
     }
 
     /// 全 15 個の `TextInput` への参照一覧（購読登録・テーマ同期用）。
@@ -367,6 +381,7 @@ pub type PairStrCb = Rc<dyn Fn(String, String, &mut Window, &mut App)>;
 /// `/settings` 画面のユーザー操作コールバック束。
 pub struct SettingsCallbacks {
     pub on_clear_filter: UnitCb,
+    pub on_reload: UnitCb,
     pub on_save: UnitCb,
     pub on_reset: UnitCb,
     pub on_select_quality: StrCb,
@@ -520,9 +535,14 @@ pub fn render_settings_page(
 ) -> AnyElement {
     let metrics = density.metrics();
     let pad = metrics.row_pad_y + 6.0;
-    let busy = state.loading || state.saving;
-    let changes = state.changes(lang);
+    let busy = !can_edit_or_save_settings(state.initialized, state.loading, state.saving);
+    let changes = if state.initialized {
+        state.changes(lang)
+    } else {
+        Vec::new()
+    };
     let has_changes = !changes.is_empty();
+    let has_pending_apply = state.pending_quality_apply.is_some();
     let visible = filter_section_ids(&state.filter_query, lang);
 
     let mut page = div()
@@ -562,6 +582,36 @@ pub fn render_settings_page(
                     )),
             ),
     );
+
+    // ---- 読込エラーバナー（未初期化時のみ表示・再読込導線付き） ----
+    if let Some(err_msg) = &state.load_error {
+        let on_reload = cb.on_reload.clone();
+        page = page.child(
+            div()
+                .p(px(pad))
+                .rounded_md()
+                .bg(theme.bg_panel)
+                .border_1()
+                .border_color(theme.danger)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(div().text_xs().text_color(theme.danger).child(t_fmt(
+                    lang,
+                    "settings.loadFailed",
+                    &[("message", err_msg)],
+                )))
+                .child(button(
+                    "settings-reload-btn",
+                    t(lang, "settings.reload"),
+                    ButtonVariant::Primary,
+                    state.loading,
+                    theme,
+                    move |_, win, cx| on_reload(win, cx),
+                )),
+        );
+    }
 
     // ---- 未保存変更バー ----
     let count_str = changes.len().to_string();
@@ -630,7 +680,7 @@ pub fn render_settings_page(
                             "settings-save-btn",
                             save_label,
                             ButtonVariant::Primary,
-                            busy || !has_changes,
+                            busy || (!has_changes && !has_pending_apply),
                             theme,
                             move |_, win, cx| on_save(win, cx),
                         )),
@@ -1485,7 +1535,7 @@ pub fn render_settings_page(
             "set-ytapi-test-btn",
             test_label,
             ButtonVariant::Default,
-            state.ytapi_testing || state.form.youtube_api_key.trim().is_empty(),
+            busy || state.ytapi_testing || state.form.youtube_api_key.trim().is_empty(),
             theme,
             move |_, win, cx| on_test_api(win, cx),
         ));
@@ -1576,24 +1626,26 @@ pub fn render_settings_page(
                 theme,
             ));
 
-        if let Some(res) = &state.ytapi_test_result {
-            let (msg, color) = if res.ok {
-                (
-                    t(lang, "settings.deps.youtubeApiKeyTestOk").to_string(),
-                    theme.success,
-                )
-            } else {
-                let reason = res.reason.as_deref().unwrap_or("unknown");
-                (
-                    t_fmt(
-                        lang,
-                        "settings.deps.youtubeApiKeyTestFailed",
-                        &[("reason", reason)],
-                    ),
-                    theme.danger,
-                )
-            };
-            card = card.child(div().text_xs().text_color(color).child(msg));
+        if let Some((tested_key, res)) = &state.ytapi_test_result {
+            if should_show_ytapi_test_result(tested_key, &state.form.youtube_api_key) {
+                let (msg, color) = if res.ok {
+                    (
+                        t(lang, "settings.deps.youtubeApiKeyTestOk").to_string(),
+                        theme.success,
+                    )
+                } else {
+                    let reason = res.reason.as_deref().unwrap_or("unknown");
+                    (
+                        t_fmt(
+                            lang,
+                            "settings.deps.youtubeApiKeyTestFailed",
+                            &[("reason", reason)],
+                        ),
+                        theme.danger,
+                    )
+                };
+                card = card.child(div().text_xs().text_color(color).child(msg));
+            }
         }
 
         page = page.child(card);

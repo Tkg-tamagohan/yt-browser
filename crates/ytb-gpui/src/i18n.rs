@@ -15,7 +15,7 @@ pub enum Language {
 
 impl Language {
     pub fn from_setting(raw: Option<&str>) -> Self {
-        match raw.map(str::trim) {
+        match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
             Some("en") => Self::En,
             _ => Self::Ja,
         }
@@ -574,6 +574,8 @@ const JA_MESSAGES: &[(&str, &str)] = &[
         "保存しましたが、再生中の {count} 台への即時適用に失敗しました（その台は次回再生時から有効）",
     ),
     ("settings.failed", "保存に失敗: {message}"),
+    ("settings.loadFailed", "設定の読み込みに失敗: {message}"),
+    ("settings.reload", "再読み込み"),
     (
         "settings.savedQualitySkipped",
         "保存しました（画質式が空のため、画質は変更していません）",
@@ -1332,6 +1334,8 @@ const EN_MESSAGES: &[(&str, &str)] = &[
         "Saved, but immediate application to {count} playing instance(s) failed (takes effect on their next playback)",
     ),
     ("settings.failed", "Save failed: {message}"),
+    ("settings.loadFailed", "Failed to load settings: {message}"),
+    ("settings.reload", "Reload"),
     (
         "settings.savedQualitySkipped",
         "Saved (quality unchanged because the format expression was empty)",

@@ -13,7 +13,8 @@ use ytb_core::workflow;
 use crate::components::toast::ToastKind;
 use crate::i18n::{t, t_fmt};
 use crate::logic::settings::{
-    apply_committed_field, build_save_plan, parse_settings_form_state,
+    apply_committed_field, build_save_plan, can_edit_or_save_settings, effective_quality_format,
+    parse_settings_form_state, resolve_quality_to_apply, select_quality_apply_targets,
     should_confirm_unsaved_leave, CommittedField, SETTING_KEYS,
 };
 use crate::pages::settings::{render_settings_page, render_unsaved_leave_modal, SettingsCallbacks};
@@ -40,6 +41,8 @@ impl ShellView {
         self.settings.load_req = self.settings.load_req.wrapping_add(1);
         let req = self.settings.load_req;
         self.settings.loading = true;
+        self.settings.load_error = None;
+        self.settings.invalidate_ytapi_test();
         self.settings.set_form_inputs_disabled(true, cx);
         let db = self.db.clone();
         let rt = self.rt_handle.clone();
@@ -70,6 +73,7 @@ impl ShellView {
                         }
                         view.settings.initialized = true;
                         view.settings.loading = false;
+                        view.settings.load_error = None;
                         view.settings.monitors = monitors;
                         view.settings.ytapi_status = Some(ytapi_status);
                         view.settings.form = parsed.clone();
@@ -85,11 +89,13 @@ impl ShellView {
                     let _ = this.update(cx, |view, cx| {
                         if view.settings.load_req == req {
                             view.settings.loading = false;
-                            if !view.settings.saving {
+                            view.settings.load_error = Some(err_msg.clone());
+                            // 未初期化のままなら既定値フォームの誤編集・誤保存を防ぐため無効状態を維持する
+                            if view.settings.initialized && !view.settings.saving {
                                 view.settings.set_form_inputs_disabled(false, cx);
                             }
                             view.push_toast(
-                                t_fmt(view.lang, "settings.failed", &[("message", &err_msg)]),
+                                t_fmt(view.lang, "settings.loadFailed", &[("message", &err_msg)]),
                                 ToastKind::Danger,
                                 cx,
                             );
@@ -97,11 +103,13 @@ impl ShellView {
                         }
                     });
                 }
-                Err(_) => {
+                Err(join_err) => {
+                    let err_msg = join_err.to_string();
                     let _ = this.update(cx, |view, cx| {
                         if view.settings.load_req == req {
                             view.settings.loading = false;
-                            if !view.settings.saving {
+                            view.settings.load_error = Some(err_msg.clone());
+                            if view.settings.initialized && !view.settings.saving {
                                 view.settings.set_form_inputs_disabled(false, cx);
                             }
                             cx.notify();
@@ -113,9 +121,9 @@ impl ShellView {
         .detach();
     }
 
-    /// `/settings` に未保存変更があるか判定する。
+    /// `/settings` に未保存変更があるか判定する（未初期化時は常に false）。
     pub(super) fn settings_has_unsaved_changes(&self) -> bool {
-        !self.settings.changes(self.lang).is_empty()
+        self.settings.initialized && !self.settings.changes(self.lang).is_empty()
     }
 
     /// ナビゲーションバーからのタブ切替要求（未保存離脱確認モーダル対応）。
@@ -129,7 +137,7 @@ impl ShellView {
             return;
         }
         if should_confirm_unsaved_leave(
-            self.settings.loading,
+            !self.settings.initialized || self.settings.loading,
             self.confirm_unsaved,
             self.settings_has_unsaved_changes(),
             self.active_tab == NavTab::Settings,
@@ -147,13 +155,41 @@ impl ShellView {
         cx.notify();
     }
 
+    /// 非 `Window` 経路（キュー開始・ブックマーク再生・deep link・トースト再生）からの自動タブ遷移。
+    /// `/settings` で保存中または未保存離脱確認対象の場合は強制遷移せずモーダル確認へ委譲する。
+    pub(super) fn switch_tab_respecting_unsaved(&mut self, tab: NavTab, cx: &mut Context<Self>) {
+        if self.active_tab == NavTab::Settings && tab != NavTab::Settings {
+            if self.settings.saving {
+                return;
+            }
+            if should_confirm_unsaved_leave(
+                !self.settings.initialized || self.settings.loading,
+                self.confirm_unsaved,
+                self.settings_has_unsaved_changes(),
+                true,
+                false,
+            ) {
+                self.close_video_context_menu(cx);
+                self.close_feed_dropdown(cx);
+                self.settings_leave_target = Some(tab);
+                cx.notify();
+                return;
+            }
+        }
+        self.switch_tab(tab, cx);
+    }
+
     /// 未保存変更を保存済みスナップショットへ戻す。
     pub(super) fn settings_reset_changes(&mut self, cx: &mut Context<Self>) {
-        if self.settings.loading || self.settings.saving {
+        if !can_edit_or_save_settings(
+            self.settings.initialized,
+            self.settings.loading,
+            self.settings.saving,
+        ) {
             return;
         }
         self.settings.form = self.settings.saved_snapshot.clone();
-        self.settings.ytapi_test_result = None;
+        self.settings.invalidate_ytapi_test();
         self.settings.sync_inputs_from_form(cx);
         cx.notify();
     }
@@ -186,7 +222,7 @@ impl ShellView {
         window.blur();
         self.clear_all_text_input_marked_text(cx);
         self.settings.form = self.settings.saved_snapshot.clone();
-        self.settings.ytapi_test_result = None;
+        self.settings.invalidate_ytapi_test();
         self.settings.sync_inputs_from_form(cx);
         self.switch_tab(target, cx);
         cx.notify();
@@ -207,7 +243,11 @@ impl ShellView {
     /// DB 書込成功直後にのみ `saved_snapshot` の当該項目を更新する（`onCommitted` 不変条件）。
     /// 途中で失敗した場合は失敗項目を未保存のまま残し、成功済み項目だけスナップショットへ反映する。
     pub(super) fn settings_save(&mut self, after_leave: Option<NavTab>, cx: &mut Context<Self>) {
-        if self.settings.loading || self.settings.saving {
+        if !can_edit_or_save_settings(
+            self.settings.initialized,
+            self.settings.loading,
+            self.settings.saving,
+        ) {
             return;
         }
 
@@ -234,8 +274,18 @@ impl ShellView {
             );
         }
 
-        // 書き込むべき有効キーが無い場合
-        if plan.ops.is_empty() {
+        let current_effective_q = effective_quality_format(
+            &self.settings.form.selected,
+            &self.settings.form.custom_format,
+        );
+        let pending_retry_q = resolve_quality_to_apply(
+            None,
+            self.settings.pending_quality_apply.as_deref(),
+            &current_effective_q,
+        );
+
+        // 書き込むべき有効キーも未適用画質の再試行も無い場合
+        if plan.ops.is_empty() && pending_retry_q.is_none() {
             if !had_error {
                 let msg = if plan.quality_skipped {
                     t(self.lang, "settings.savedQualitySkipped").to_string()
@@ -255,6 +305,7 @@ impl ShellView {
         }
 
         self.settings.saving = true;
+        self.settings.invalidate_ytapi_test();
         self.settings.set_form_inputs_disabled(true, cx);
         cx.notify();
 
@@ -266,9 +317,11 @@ impl ShellView {
         let ops = plan.ops;
         let quality_skipped = plan.quality_skipped;
         let quality_to_apply = plan.quality_to_apply;
+        let initial_pending_q = self.settings.pending_quality_apply.clone();
+        let overrides_snapshot = self.format_overrides.clone();
 
         cx.spawn(async move |this, cx| {
-            let mut quality_committed = false;
+            let mut committed_quality: Option<String> = None;
             let mut ytapi_committed = false;
 
             for op in ops {
@@ -294,18 +347,24 @@ impl ShellView {
 
                 match write_res {
                     Ok(Ok(())) => {
-                        if matches!(op.committed, CommittedField::Quality { .. }) {
-                            quality_committed = true;
+                        let is_quality = matches!(op.committed, CommittedField::Quality { .. });
+                        if is_quality {
+                            committed_quality = quality_to_apply.clone();
                         }
                         if matches!(op.committed, CommittedField::YoutubeApiKey(_)) {
                             ytapi_committed = true;
                         }
                         let committed = op.committed;
+                        let pending_q_on_commit =
+                            is_quality.then(|| quality_to_apply.clone()).flatten();
                         let _ = this.update(cx, |view, cx| {
                             // DB 書込成功直後にのみ saved_snapshot の該当項目を確定させる（onCommitted 不変条件）
                             apply_committed_field(&mut view.settings.saved_snapshot, &committed);
                             // 正規化が発生し得る項目は表示フォームも保存済み正規化値へ揃える
                             apply_committed_field(&mut view.settings.form, &committed);
+                            if let Some(pq) = pending_q_on_commit {
+                                view.settings.pending_quality_apply = Some(pq);
+                            }
                             view.settings.sync_inputs_from_form(cx);
                             cx.notify();
                         });
@@ -337,36 +396,47 @@ impl ShellView {
                 }
             }
 
-            // 画質式を保存した場合は稼働中インスタンスへ即時適用する
+            // 画質式を保存または前回部分失敗分が残っている場合は、個別画質指定済みを除いた稼働中インスタンスへ即時適用する
+            let target_quality = resolve_quality_to_apply(
+                committed_quality.as_deref(),
+                initial_pending_q.as_deref(),
+                &current_effective_q,
+            );
             let mut applied_count: usize = 0;
             let mut apply_failed_count: usize = 0;
-            if quality_committed {
-                if let Some(format) = quality_to_apply {
-                    let players_c = players.clone();
-                    let apply_res = rt
-                        .spawn(async move {
-                            let live_ids: Vec<u32> = players_c
-                                .list()
-                                .into_iter()
-                                .map(|s| s.instance_id)
-                                .collect();
-                            let mut ok_cnt = 0usize;
-                            let mut ng_cnt = 0usize;
-                            let action = PlayerAction::Quality { format };
-                            for id in live_ids {
-                                match players_c.control(id, &action).await {
-                                    Ok(()) => ok_cnt += 1,
-                                    Err(MpvError::NoSuchInstance(_)) => {}
-                                    Err(_) => ng_cnt += 1,
+            if let Some(format) = target_quality {
+                let players_c = players.clone();
+                let apply_res = rt
+                    .spawn(async move {
+                        let live_ids: Vec<u32> = players_c
+                            .list()
+                            .into_iter()
+                            .map(|s| s.instance_id)
+                            .collect();
+                        let targets = select_quality_apply_targets(&live_ids, &overrides_snapshot);
+                        let mut ok_cnt = 0usize;
+                        let mut ng_cnt = 0usize;
+                        let action = PlayerAction::Quality { format };
+                        for id in targets {
+                            match players_c.control(id, &action).await {
+                                Ok(()) => ok_cnt += 1,
+                                Err(MpvError::NoSuchInstance(_)) => {}
+                                Err(_) => {
+                                    // 適用中に終了済みのインスタンスは失敗に数えない
+                                    let still_live =
+                                        players_c.list().iter().any(|s| s.instance_id == id);
+                                    if still_live {
+                                        ng_cnt += 1;
+                                    }
                                 }
                             }
-                            (ok_cnt, ng_cnt)
-                        })
-                        .await;
-                    if let Ok((ok_cnt, ng_cnt)) = apply_res {
-                        applied_count = ok_cnt;
-                        apply_failed_count = ng_cnt;
-                    }
+                        }
+                        (ok_cnt, ng_cnt)
+                    })
+                    .await;
+                if let Ok((ok_cnt, ng_cnt)) = apply_res {
+                    applied_count = ok_cnt;
+                    apply_failed_count = ng_cnt;
                 }
             }
 
@@ -378,23 +448,27 @@ impl ShellView {
 
             let _ = this.update(cx, |view, cx| {
                 view.settings.saving = false;
-                if !view.settings.loading {
+                if view.settings.initialized && !view.settings.loading {
                     view.settings.set_form_inputs_disabled(false, cx);
+                }
+                if apply_failed_count == 0 {
+                    view.settings.pending_quality_apply = None;
                 }
                 if let Some(status) = next_ytapi_status {
                     view.settings.ytapi_status = Some(status);
-                    view.settings.ytapi_test_result = None;
+                    view.settings.invalidate_ytapi_test();
                 }
 
-                if !had_error {
-                    if apply_failed_count > 0 {
-                        let cnt = apply_failed_count.to_string();
-                        view.push_toast(
-                            t_fmt(view.lang, "settings.applyPartial", &[("count", &cnt)]),
-                            ToastKind::Warn,
-                            cx,
-                        );
-                    } else if applied_count > 0 {
+                // 部分適用失敗の警告は同一バッチ内の別項目エラー（had_error）があっても必ず通知する
+                if apply_failed_count > 0 {
+                    let cnt = apply_failed_count.to_string();
+                    view.push_toast(
+                        t_fmt(view.lang, "settings.applyPartial", &[("count", &cnt)]),
+                        ToastKind::Warn,
+                        cx,
+                    );
+                } else if !had_error {
+                    if applied_count > 0 {
                         let cnt = applied_count.to_string();
                         view.push_toast(
                             t_fmt(view.lang, "settings.applied", &[("count", &cnt)]),
@@ -413,7 +487,8 @@ impl ShellView {
 
                 if let Some(target) = after_leave {
                     view.settings_leave_target = None;
-                    if !had_error && !view.settings_has_unsaved_changes() {
+                    if !had_error && apply_failed_count == 0 && !view.settings_has_unsaved_changes()
+                    {
                         view.switch_tab(target, cx);
                     }
                 }
@@ -425,7 +500,12 @@ impl ShellView {
 
     /// YouTube Data API v3 の接続テストを実行する。
     pub(super) fn settings_test_ytapi(&mut self, cx: &mut Context<Self>) {
-        if self.settings.ytapi_testing {
+        if !can_edit_or_save_settings(
+            self.settings.initialized,
+            self.settings.loading,
+            self.settings.saving,
+        ) || self.settings.ytapi_testing
+        {
             return;
         }
         let key_trimmed = self.settings.form.youtube_api_key.trim().to_string();
@@ -440,6 +520,7 @@ impl ShellView {
 
         let ytapi = self.ytapi.clone();
         let rt = self.rt_handle.clone();
+        let tested_key = key_trimmed.clone();
         cx.spawn(async move |this, cx| {
             let outcome = rt
                 .spawn(async move {
@@ -456,7 +537,7 @@ impl ShellView {
                 }
                 view.settings.ytapi_testing = false;
                 if let Ok((res, status)) = outcome {
-                    view.settings.ytapi_test_result = Some(res);
+                    view.settings.ytapi_test_result = Some((tested_key, res));
                     view.settings.ytapi_status = Some(status);
                 }
                 cx.notify();
@@ -490,6 +571,7 @@ impl ShellView {
                     .update(cx, |i, cx| i.set_text("", cx));
                 cx.notify();
             }),
+            on_reload: mk_unit(|this, _, cx| this.settings_load_all(cx)),
             on_save: mk_unit(|this, _, cx| this.settings_save(None, cx)),
             on_reset: mk_unit(|this, _, cx| this.settings_reset_changes(cx)),
             on_select_quality: mk_str(|this, v, cx| {
@@ -617,7 +699,7 @@ impl ShellView {
             }),
             on_clear_api_key: mk_unit(|this, _, cx| {
                 this.settings.form.youtube_api_key.clear();
-                this.settings.ytapi_test_result = None;
+                this.settings.invalidate_ytapi_test();
                 this.settings
                     .youtube_api_key_input
                     .update(cx, |i, cx| i.set_text("", cx));
