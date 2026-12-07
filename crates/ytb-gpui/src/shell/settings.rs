@@ -49,48 +49,66 @@ impl ShellView {
 
         cx.spawn(async move |this, cx| {
             let result = rt
-                .spawn_blocking(move || {
+                .spawn_blocking(move || -> Result<_, String> {
                     let mut values = HashMap::with_capacity(SETTING_KEYS.len());
                     for &key in SETTING_KEYS {
-                        let v = db.setting_get(key).ok().flatten();
+                        let v = db.setting_get(key).map_err(|e| format!("{key}: {e}"))?;
                         values.insert(key.to_string(), v);
                     }
                     let monitors = monitor_provider.list_monitors();
                     let ytapi_status = workflow::system::ytapi_status(&ytapi);
-                    (values, monitors, ytapi_status)
+                    Ok((values, monitors, ytapi_status))
                 })
                 .await;
 
-            let Ok((values, monitors, ytapi_status)) = result else {
-                let _ = this.update(cx, |view, cx| {
-                    if view.settings.load_req == req {
+            match result {
+                Ok(Ok((values, monitors, ytapi_status))) => {
+                    let parsed = parse_settings_form_state(&values);
+                    let _ = this.update(cx, |view, cx| {
+                        if view.settings.load_req != req {
+                            return;
+                        }
+                        view.settings.initialized = true;
                         view.settings.loading = false;
+                        view.settings.monitors = monitors;
+                        view.settings.ytapi_status = Some(ytapi_status);
+                        view.settings.form = parsed.clone();
+                        view.settings.saved_snapshot = parsed;
+                        view.settings.sync_inputs_from_form(cx);
                         if !view.settings.saving {
                             view.settings.set_form_inputs_disabled(false, cx);
                         }
                         cx.notify();
-                    }
-                });
-                return;
-            };
-
-            let parsed = parse_settings_form_state(&values);
-            let _ = this.update(cx, |view, cx| {
-                if view.settings.load_req != req {
-                    return;
+                    });
                 }
-                view.settings.initialized = true;
-                view.settings.loading = false;
-                view.settings.monitors = monitors;
-                view.settings.ytapi_status = Some(ytapi_status);
-                view.settings.form = parsed.clone();
-                view.settings.saved_snapshot = parsed;
-                view.settings.sync_inputs_from_form(cx);
-                if !view.settings.saving {
-                    view.settings.set_form_inputs_disabled(false, cx);
+                Ok(Err(err_msg)) => {
+                    let _ = this.update(cx, |view, cx| {
+                        if view.settings.load_req == req {
+                            view.settings.loading = false;
+                            if !view.settings.saving {
+                                view.settings.set_form_inputs_disabled(false, cx);
+                            }
+                            view.push_toast(
+                                t_fmt(view.lang, "settings.failed", &[("message", &err_msg)]),
+                                ToastKind::Danger,
+                                cx,
+                            );
+                            cx.notify();
+                        }
+                    });
                 }
-                cx.notify();
-            });
+                Err(_) => {
+                    let _ = this.update(cx, |view, cx| {
+                        if view.settings.load_req == req {
+                            view.settings.loading = false;
+                            if !view.settings.saving {
+                                view.settings.set_form_inputs_disabled(false, cx);
+                            }
+                            cx.notify();
+                        }
+                    });
+                }
+            }
         })
         .detach();
     }
@@ -107,6 +125,9 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.settings.saving {
+            return;
+        }
         if should_confirm_unsaved_leave(
             self.settings.loading,
             self.confirm_unsaved,

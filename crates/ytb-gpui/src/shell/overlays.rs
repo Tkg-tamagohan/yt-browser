@@ -93,30 +93,16 @@ impl ShellView {
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn_blocking(move || {
-                    let theme_raw = db
-                        .setting_get(crate::theme::SETTING_UI_THEME)
-                        .ok()
-                        .flatten();
-                    let density_raw = db
-                        .setting_get(crate::theme::SETTING_UI_DENSITY)
-                        .ok()
-                        .flatten();
-                    let lang_raw = db
-                        .setting_get(crate::i18n::SETTING_UI_LANGUAGE)
-                        .ok()
-                        .flatten();
+                    let theme_raw = db.setting_get(crate::theme::SETTING_UI_THEME).ok();
+                    let density_raw = db.setting_get(crate::theme::SETTING_UI_DENSITY).ok();
+                    let lang_raw = db.setting_get(crate::i18n::SETTING_UI_LANGUAGE).ok();
                     let confirm_raw = db
                         .setting_get(crate::logic::settings::SETTING_UI_CONFIRM_UNSAVED)
-                        .ok()
-                        .flatten();
-                    let pip_raw = db
-                        .setting_get(ytb_core::mpv::SETTING_PIP_DEFAULT)
-                        .ok()
-                        .flatten();
+                        .ok();
+                    let pip_raw = db.setting_get(ytb_core::mpv::SETTING_PIP_DEFAULT).ok();
                     let seg_raw = db
                         .setting_get(ytb_core::sponsor::SETTING_SHOW_SEGMENTS)
-                        .ok()
-                        .flatten();
+                        .ok();
                     (
                         theme_raw,
                         density_raw,
@@ -132,34 +118,46 @@ impl ShellView {
             };
             let _ = this.update(cx, |view, cx| {
                 if view.ui_theme_req == theme_req {
-                    let mode = crate::theme::ThemeMode::from_setting(theme_raw.as_deref());
-                    if view.theme_mode != mode {
-                        view.apply_theme_mode(mode, cx);
+                    if let Some(val) = theme_raw {
+                        let mode = crate::theme::ThemeMode::from_setting(val.as_deref());
+                        if view.theme_mode != mode {
+                            view.apply_theme_mode(mode, cx);
+                        }
                     }
                 }
                 if view.ui_density_req == density_req {
-                    let density = crate::theme::Density::from_setting(density_raw.as_deref());
-                    if view.density != density {
-                        view.apply_density(density, cx);
+                    if let Some(val) = density_raw {
+                        let density = crate::theme::Density::from_setting(val.as_deref());
+                        if view.density != density {
+                            view.apply_density(density, cx);
+                        }
                     }
                 }
                 if view.ui_lang_req == lang_req {
-                    let lang = crate::i18n::Language::from_setting(lang_raw.as_deref());
-                    if view.lang != lang {
-                        view.apply_language(lang, cx);
+                    if let Some(val) = lang_raw {
+                        let lang = crate::i18n::Language::from_setting(val.as_deref());
+                        if view.lang != lang {
+                            view.apply_language(lang, cx);
+                        }
                     }
                 }
                 if view.confirm_unsaved_req == confirm_req {
-                    view.confirm_unsaved =
-                        crate::logic::settings::ui_confirm_unsaved_enabled(confirm_raw.as_deref());
+                    if let Some(val) = confirm_raw {
+                        view.confirm_unsaved =
+                            crate::logic::settings::ui_confirm_unsaved_enabled(val.as_deref());
+                    }
                 }
                 if view.pip_default_req == pip_req {
-                    view.pip_default = ytb_core::mpv::pip_default_enabled(pip_raw);
+                    if let Some(val) = pip_raw {
+                        view.pip_default = ytb_core::mpv::pip_default_enabled(val);
+                    }
                 }
                 if view.sponsor_show_segments_req == seg_req {
-                    let show = ytb_core::util::setting_off_disabled(seg_raw);
-                    if view.sponsor_show_segments != show {
-                        view.apply_sponsor_show_segments(show, cx);
+                    if let Some(val) = seg_raw {
+                        let show = ytb_core::util::setting_off_disabled(val);
+                        if view.sponsor_show_segments != show {
+                            view.apply_sponsor_show_segments(show, cx);
+                        }
                     }
                 }
                 cx.notify();
