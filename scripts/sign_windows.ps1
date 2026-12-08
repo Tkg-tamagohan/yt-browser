@@ -1,7 +1,7 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-Tauri の bundle.windows.signCommand から呼び出される Windows Authenticode 署名スクリプト。
+build_and_sign_windows.ps1 および NSIS !uninstfinalize から呼び出される Windows Authenticode 署名スクリプト。
 
 .DESCRIPTION
 環境変数 CODE_SIGN_CERT_THUMBPRINT に指定された Cert:\CurrentUser\My 上の証明書を使い、
@@ -129,7 +129,7 @@ try {
     $captureKind = ''
     $captureEnabled = (-not [string]::IsNullOrEmpty($captureDir)) -and (Test-Path -LiteralPath $captureDir -PathType Container)
     if ($captureEnabled) {
-        # Tauri v2 の NSIS バンドラはビルド完了後に yt-browser.exe を未署名原本へ復元し、
+        # NSIS パッケージング時のアプリ本体と、
         # !uninstfinalize が渡す一時アンインストーラは直後に削除されるため、
         # アプリ本体および一時アンインストーラの署名済みコピーを検証用に保全する。
         $isAppBinary = ($targetName -ieq 'yt-browser.exe')

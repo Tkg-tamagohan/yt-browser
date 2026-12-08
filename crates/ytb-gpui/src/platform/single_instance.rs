@@ -539,7 +539,7 @@ mod tests {
     #[test]
     fn argv_payload_round_trip() {
         let args = vec![
-            "yt-browser-gpui.exe".to_string(),
+            "yt-browser.exe".to_string(),
             "yt-browser://open?url=https%3A%2F%2Fyoutu.be%2FjNQXAC9IVRw".to_string(),
         ];
         let wire = serialize_argv_payload(&args).unwrap();
@@ -639,7 +639,7 @@ mod tests {
         ));
 
         let args = vec![
-            "yt-browser-gpui.exe".to_string(),
+            "yt-browser.exe".to_string(),
             "yt-browser://open?url=https%3A%2F%2Fyoutu.be%2Ftest1234567".to_string(),
         ];
         let client_pipe = pipe_name.clone();

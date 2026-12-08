@@ -44,7 +44,7 @@ pub const PLATFORM_WINDOWS_X86_64: &str = "windows-x86_64";
 
 /// コンパイル時埋め込み minisign 公開鍵リング（Base64 エンコードされた minisign.pub 文字列）。
 ///
-/// 現行 `src-tauri/tauri.conf.json` の `plugins.updater.pubkey` と完全一致させる。
+/// 配布署名鍵（`TAURI_SIGNING_PRIVATE_KEY` 互換）に対応する公開鍵を保持する。
 /// 将来の 2 段階鍵ローテーション（旧鍵・新鍵の同時 `active` 配布）に備えて複数鍵配列形式とする。
 pub const EMBEDDED_PUBKEYS: &[&str] = &[
     "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDgyRUM4Nzc3RkEzOUY5QTEKUldTaCtUbjZkNGZzZ3RiaUdHaU84OUFWL2NWKzBGWS9jczZxb01YSzh2Rnhpd29oTCtJWktoUlEK",
@@ -1355,5 +1355,49 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
         assert!(decode_base64_standard("dGVzdB==").is_err()); // 余りビット非ゼロ
         assert!(decode_base64_standard("abc").is_err()); // 4 の倍数でない
         assert!(decode_base64_standard("====").is_err()); // 先頭パディング
+    }
+
+    /// UPD-11: `scripts/sign_minisign.ps1`（minisign 0.12）が生成したパスワードあり・なし双方の
+    /// Base64 `.sig` 出力が `download_and_verify_installer_with_config` で検証通過すること。
+    #[tokio::test]
+    async fn upd_11_sign_minisign_ps1_vectors_passworded_and_passwordless_verify() {
+        let http = HttpClients::new().expect("HttpClients::new");
+        let payload = b"hello";
+
+        // 1. パスワード保護付き minisign 鍵ペア（Base64 秘密鍵経由）で生成した .sig
+        const PW_PUB_B64: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXkgOTQ5RjYwOTVBNThFMDYzOQ0KUldRNUJvNmxsV0NmbEFvSHdZbUZObHRnWVNsTE5rTVVLZ2xqQ2YrK1duclBGTHNWeXlJdXdNR1ENCg==";
+        const PW_SIG_B64: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIG1pbmlzaWduIHNlY3JldCBrZXkKUlVRNUJvNmxsV0NmbE01SVlpaU9SeVFCazdXdU4vRHZPa3crQnlzSzNrUTZuTFY1L0VFMmFBWVV4WFYrWTdGak5wMVBWQTJJRXhoUjl3ajhJVW5KeitmNXRGbkE0Qjg4YUFrPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NzQyMjM0CWZpbGU6aGVsbG8uYmluCWhhc2hlZApSS3ZwR0E5dVAxZW82TWRYNHMzTUE3MDNKTGhUeXRvUHB6U1A5bGhTU29EWGMwRlQ1UTRoWWVmekdGQ1ptZUJrdXEyalZCNCtldytVMzR0V3BRU2dCZz09Cg==";
+
+        // 2. パスワードなし minisign 鍵ペア（-W、Base64 秘密鍵経由）で生成した .sig
+        const NOPW_PUB_B64: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXkgNTNBNDYxQjVFNkI5MDNDNA0KUldURUE3bm10V0drVStiSjVqVjAvTjkrV2hhR25zZmJZUGtYa0laZm9mdThmYU1aV1ExUDl5UWENCg==";
+        const NOPW_SIG_B64: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIG1pbmlzaWduIHNlY3JldCBrZXkKUlVURUE3bm10V0drVTlZcnd3SWE1QkZJZGhnWWZlRnY0VHZIYU5SQm9GUG1hOGdJYS9zSG1wQTM2K1p0REhQcGxCNndGWDlZN2RJQ2pUNFZuYThzUVRCdy9weXNPNEVpemdvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NzQyMjM1CWZpbGU6aGVsbG8uYmluCWhhc2hlZAp2UkNkUW9HOW1nWGx3OVNkblRFUENMOEp1dmkrTGlTbVZ1UjFoQTEzT0U1T3NGbTJnZnNSVVFpMFJkUjN1SUNiMVFETGJpcStRODcxWGZaamtGeXJDQT09Cg==";
+
+        for (label, pub_b64, sig_b64) in [
+            ("passworded", PW_PUB_B64, PW_SIG_B64),
+            ("passwordless", NOPW_PUB_B64, NOPW_SIG_B64),
+        ] {
+            let tmp_dir = tempfile::tempdir().expect("tempdir");
+            let (port, srv) = spawn_mock_http_server(vec![http_200(payload)]);
+            let update = AvailableUpdate {
+                version: "0.15.0".to_string(),
+                url: format!("http://127.0.0.1:{port}/yt-browser_0.15.0_x64-setup.exe"),
+                signature: sig_b64.to_string(),
+                notes: String::new(),
+            };
+            let verified_path = download_and_verify_installer_with_config(
+                &http,
+                &update,
+                &[EMBEDDED_PUBKEYS[0], pub_b64],
+                UrlPolicy::LoopbackTestOnly { allowed_port: port },
+                tmp_dir.path(),
+                MAX_REDIRECTS,
+                MAX_INSTALLER_BYTES,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{label} ベクタの署名検証に失敗: {e}"));
+            assert_eq!(std::fs::read(&verified_path).unwrap(), payload);
+            let _ = srv.join();
+        }
     }
 }

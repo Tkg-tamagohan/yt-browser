@@ -3,7 +3,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-/// Tauri 版 `tauri.conf.json` の `identifier` と完全一致させる。
+/// 既存インストールと互換性を保つアプリケーション識別子（データ・ログディレクトリ名に使用）。
 pub const APP_IDENTIFIER: &str = "io.github.tkg-tamagohan.yt-browser";
 
 /// アプリが使用する各ディレクトリ群と隔離モード情報。

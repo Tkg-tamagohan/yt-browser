@@ -1,23 +1,14 @@
 #!/usr/bin/env python3
 """updater の latest.json を生成する（FR-15、仕様決定 AB）。
 
-対象は AppImage（linux-x86_64）と NSIS（windows-x86_64）のみ。
-Tauri CLI 2.x の createUpdaterArtifacts はバンドル本体に直接署名する
-（*.AppImage + *.AppImage.sig / *-setup.exe + *-setup.exe.sig）ため、
-旧来の *.AppImage.tar.gz 形式は存在しない。
+対象は Windows x86_64 の NSIS インストーラ（`*-setup.exe`）のみ。
+Linux 配布はいったん撤去し、将来の Linux GPUI トラックで再追加する。
 
 tag は vX.Y.Z 形式を想定するが、latest.json の version には
 セマンティックバージョンだけを入れるため先頭の v を取り除く。
-deb / rpm 用のプラットフォームキーは書かないので、それらのバンドル
-形態からの check() はマッチする更新を持たず手動更新運用に留まる。
 MSI は配布を廃止したため対象に含めない（仕様決定 AK）。
 なお *.sig はこのスクリプトが署名文字列を読むためにだけ使い、
 リリースアセットには添付しない（検証は manifest 内の signature で行う）。
-
-並列に走った各 OS ビルドの成果物を release ジョブで一括に載せるため、
-両 OS のエントリが必ず揃ったマニフェストになる
-（tauri-action 任せにすると各ジョブが最新の release アセットを読み
-書き換えするため、片方のエントリが失われる競合がある）。
 
 使い方: make_latest_json.py <owner/repo> <tag> <dist_dir> > latest.json
 """
@@ -31,7 +22,6 @@ from typing import Any, NoReturn, Sequence
 
 # updater 対象の成果物パターン → latest.json のプラットフォームキー
 PLATFORMS = {
-    "linux-x86_64": "*.AppImage",
     "windows-x86_64": "*-setup.exe",
 }
 

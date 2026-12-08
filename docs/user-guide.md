@@ -38,18 +38,16 @@ winget install DenoLand.Deno
 
 GitHub Releases から配布物を取得します。
 
-- Linux: `*.AppImage`（実行権限を付けて起動）、`*.deb`、`*.rpm`
-- Windows: `*-setup.exe`（NSIS インストーラ）
+- Windows: `yt-browser_<version>_x64-setup.exe`（NSIS インストーラ、ユーザー領域 `$LOCALAPPDATA\yt-browser` へ導入）
 
 ソースから動かす場合は次のとおりです。
 
-```sh
-pnpm install
-pnpm tauri dev        # 開発起動
-pnpm tauri build      # AppImage / deb / rpm を生成（target/release/bundle 以下）
+```powershell
+cargo run -p ytb-gpui --bin yt-browser                       # 開発起動
+cargo build --release --locked -p ytb-gpui --bin yt-browser  # リリースビルド
 ```
 
-開発者向けの CDP 検証基盤（dev ビルドへの DOM 確認・イベント注入）は
+開発者向けの整合チェック・検証スクリプト一覧は
 [scripts/README.md](../scripts/README.md) を参照してください。
 
 ## 画面と機能
@@ -205,9 +203,9 @@ pnpm tauri build      # AppImage / deb / rpm を生成（target/release/bundle �
 - 表示: 配色テーマ（ダーク / ライト / システムに合わせる。既定はダーク。「システムに合わせる」は OS の明色と暗色の設定に従います）、一覧の表示密度（標準 / コンパクト。コンパクトは動画一覧の行の高さとサムネイルを縮めます）、UI 言語（日本語 / English。既定は日本語）、および「未保存の変更があるまま別画面へ移動する前に確認する」（既定オン）を設定できます。
   変更は保存すると直ちに反映されます
 - 設定画面の右パネル: 画面右側には常に「保存」と「変更を元に戻す」のボタンが表示され、未保存の変更がある間はその下に項目ごとの変更前後が表示されます
-- アプリの更新: AppImage / NSIS 版は起動時に新バージョンを自動で確認します
-  更新があると確認ダイアログが出て、承認でダウンロード・適用・再起動まで進みます
-  「今すぐ確認」ボタンで手動確認もできます（deb / rpm 版は対象外のため、GitHub Releases から手動で更新してください）
+- アプリの更新: Windows NSIS 版は起動時に新バージョンを自動で確認します
+  更新があると確認ダイアログが出て、承認でダウンロード・minisign 署名検証・適用・再起動まで進みます
+  「今すぐ確認」ボタンで手動確認もできます
 - 運用: データのエクスポート/インポートとデータベースのメンテナンスを行います
   - 「データエクスポート」の「エクスポート」は購読チャンネル・カテゴリ・設定・プレイリスト（項目を含む）を 1 つの JSON ファイルに書き出します。保存先はファイルダイアログで選びます
     ローカル環境依存または秘密情報を含む保護 5 キー（`ytdlp.po_token`、`ytdlp.path`、`mpv.extra_args`、`setup.deps_shown`、`youtube.api_key`）は書き出し対象から除外され、インポート時も現在のローカル設定が保たれます

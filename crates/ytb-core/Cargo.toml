@@ -6,7 +6,7 @@ authors = ["Tkg-tamagohan"]
 edition = "2021"
 
 [features]
-# `src-tauri` 側の単体テストからインメモリ DB やテスト用ベース URL 構築ヘルパを利用するための機能フラグ。
+# 上位クレート（`ytb-gpui`）の単体テストからインメモリ DB やテスト用ベース URL 構築ヘルパを利用するための機能フラグ。
 test-support = []
 
 [dependencies]

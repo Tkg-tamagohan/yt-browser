@@ -59,12 +59,7 @@ mod tests {
 
     #[test]
     fn format_open_command_quotes_exe_and_arg() {
-        let cmd = format_open_command(Path::new(
-            r"C:\Program Files\yt-browser\yt-browser-gpui.exe",
-        ));
-        assert_eq!(
-            cmd,
-            r#""C:\Program Files\yt-browser\yt-browser-gpui.exe" "%1""#
-        );
+        let cmd = format_open_command(Path::new(r"C:\Program Files\yt-browser\yt-browser.exe"));
+        assert_eq!(cmd, r#""C:\Program Files\yt-browser\yt-browser.exe" "%1""#);
     }
 }

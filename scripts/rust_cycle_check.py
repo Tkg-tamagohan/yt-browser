@@ -23,7 +23,6 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
-SRC_TAURI = ROOT / "src-tauri" / "src"
 SRC_YTB_CORE = ROOT / "crates" / "ytb-core" / "src"
 SRC_YTB_GPUI = ROOT / "crates" / "ytb-gpui" / "src"
 
@@ -3147,22 +3146,17 @@ def _check_single_crate_cycles(
 
 
 def check_rust_module_cycles(
-    src_tauri: Path = SRC_TAURI,
+    src_dir: Path | None = None,
     findings: Any | None = None,
 ) -> Any:
     """Rust モジュール間の循環依存と層逆参照（下位共有層→ドメイン層・ドメイン層/下位共有層→上位層）を検出する。"""
     f = findings if findings is not None else Findings([])
     checked_files = 0
-    if src_tauri == SRC_TAURI and SRC_YTB_CORE.exists():
-        checked_files += _check_single_crate_cycles(
-            SRC_YTB_CORE, f, label_prefix="[ytb-core] "
-        )
-        checked_files += _check_single_crate_cycles(
-            SRC_TAURI,
-            f,
-            label_prefix="[src-tauri] ",
-            external_core_crate="ytb_core",
-        )
+    if src_dir is None:
+        if SRC_YTB_CORE.exists():
+            checked_files += _check_single_crate_cycles(
+                SRC_YTB_CORE, f, label_prefix="[ytb-core] "
+            )
         if SRC_YTB_GPUI.exists():
             checked_files += _check_single_crate_cycles(
                 SRC_YTB_GPUI,
@@ -3176,7 +3170,7 @@ def check_rust_module_cycles(
             f,
         )
     else:
-        checked_files += _check_single_crate_cycles(src_tauri, f)
+        checked_files += _check_single_crate_cycles(src_dir, f)
 
     if f.worst() == OK:
         f.ok(
