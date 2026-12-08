@@ -11,12 +11,59 @@ local STEP_UNMUTE_DELAY = 0.15
 local saved_mute = nil
 local unmute_timer = nil
 
+-- mpv の frame-step（既定 play モード）は次フレーム表示完了まで一時的に
+-- pause=false へ遷移してから pause=true へ戻る。一時停止中の連続ホイール
+-- 操作で後続ノッチが pause=false と誤認して音量変更へ流れないよう、
+-- ステップ実行中の間だけ stepping を立てて保護する。
+local STEP_STATE_TIMEOUT = 1.0
+local STEP_POLL_INTERVAL = 0.05
+local stepping = false
+local step_deadline = 0
+local step_timer = nil
+
+local function clear_stepping()
+  stepping = false
+  step_deadline = 0
+  if step_timer ~= nil then
+    step_timer:kill()
+    step_timer = nil
+  end
+end
+
+-- ステップ完了で mpv が pause=true へ戻ったら即座に stepping を解除する。
+-- 遅延配送された古い pause=true 通知で進行中の新ステップを誤解除しないよう、
+-- 現在の pause プロパティ値も確認する。
+mp.observe_property("pause", "bool", function(_, paused)
+  if paused and stepping and mp.get_property_bool("pause") then
+    clear_stepping()
+  end
+end)
+
+mp.register_event("seek", clear_stepping)
+mp.register_event("end-file", clear_stepping)
+mp.register_event("file-loaded", clear_stepping)
+
 local function silent_step(cmd)
   if saved_mute == nil then
     saved_mute = mp.get_property_bool("mute") or false
   end
   mp.set_property_bool("mute", true)
-  mp.command(cmd)
+  local ok = mp.command(cmd)
+  if not ok or mp.get_property_bool("pause") or mp.get_property_bool("eof-reached") then
+    clear_stepping()
+  else
+    stepping = true
+    step_deadline = mp.get_time() + STEP_STATE_TIMEOUT
+    -- 1ms 未満で pause: true -> false -> true が完結して observe_property が
+    -- 統合された場合でも取りこぼさないよう、stepping 中だけ軽量に再確認する。
+    if step_timer == nil then
+      step_timer = mp.add_periodic_timer(STEP_POLL_INTERVAL, function()
+        if not stepping or mp.get_property_bool("pause") or mp.get_time() >= step_deadline then
+          clear_stepping()
+        end
+      end)
+    end
+  end
   if unmute_timer ~= nil then
     unmute_timer:kill()
   end
@@ -32,7 +79,7 @@ end
 local function wheel(ev, paused_cmd, playing_delta)
   -- マウスホイールのノッチは複合バインドで press として届く（down が来るバックエンドも一応許容）
   if ev.event ~= "press" and ev.event ~= "down" then return end
-  if mp.get_property_bool("pause") then
+  if mp.get_property_bool("pause") or stepping then
     silent_step(paused_cmd)
   else
     mp.commandv("add", "volume", playing_delta)
