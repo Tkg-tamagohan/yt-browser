@@ -1091,43 +1091,39 @@ pub fn render_feed_page(
         .child(
             div()
                 .flex()
-                .items_center()
-                .flex_wrap()
+                .flex_col()
                 .gap_1p5()
+                .child(div().w_full().min_w_0().child(state.sub_input.clone()))
                 .child(
                     div()
-                        .flex_1()
-                        .min_w(px(150.0))
-                        .child(state.sub_input.clone()),
-                )
-                .child(dropdown_trigger_button(
-                    "feed-sub-cat-btn",
-                    sub_cat_label,
-                    open_dd == Some(&FeedDropdownKind::SubCategory),
-                    theme,
-                    FeedDropdownKind::SubCategory,
-                    Rc::clone(&callbacks.on_toggle_dropdown),
-                ))
-                .child(button(
-                    "feed-subscribe-btn",
-                    t(lang, "feed.subscribe.button"),
-                    ButtonVariant::Primary,
-                    state.subscribe_busy || !sub_input_non_empty,
-                    theme,
-                    move |_, win, cx| sub_cb(win, cx),
-                )),
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1p5()
+                        .child(dropdown_trigger_button(
+                            "feed-sub-cat-btn",
+                            sub_cat_label,
+                            open_dd == Some(&FeedDropdownKind::SubCategory),
+                            theme,
+                            FeedDropdownKind::SubCategory,
+                            Rc::clone(&callbacks.on_toggle_dropdown),
+                        ))
+                        .child(button(
+                            "feed-subscribe-btn",
+                            t(lang, "feed.subscribe.button"),
+                            ButtonVariant::Primary,
+                            state.subscribe_busy || !sub_input_non_empty,
+                            theme,
+                            move |_, win, cx| sub_cb(win, cx),
+                        )),
+                ),
         )
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap_1p5()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(140.0))
-                        .child(state.new_cat_input.clone()),
-                )
+                .child(div().flex_1().min_w_0().child(state.new_cat_input.clone()))
                 .child(button(
                     "feed-cat-add-btn",
                     t(lang, "feed.category.add"),

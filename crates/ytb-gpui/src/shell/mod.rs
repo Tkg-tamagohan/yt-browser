@@ -1415,17 +1415,17 @@ impl ShellView {
         let theme = self.theme;
         let lang = self.lang;
 
-        let mut nav_items = div().flex().items_center().gap_1().flex_shrink_0();
+        let mut nav_items = div().flex().items_center().gap_2().flex_shrink_0();
         for tab in NavTab::ALL {
             let active = self.active_tab == tab;
             let label = t(lang, tab.label_key()).to_string();
             nav_items = nav_items.child(
                 div()
                     .id(("ytb-nav", tab as usize))
-                    .px_2p5()
-                    .py_1()
+                    .px_4()
+                    .py_1p5()
                     .rounded_md()
-                    .text_xs()
+                    .text_sm()
                     .whitespace_nowrap()
                     .cursor_pointer()
                     .bg(if active {
@@ -1435,7 +1435,12 @@ impl ShellView {
                     })
                     .border_1()
                     .border_color(if active { theme.accent } else { theme.border })
-                    .text_color(if active { theme.fg } else { theme.fg_muted })
+                    .text_color(if active {
+                        theme.nav_active_fg
+                    } else {
+                        theme.fg_muted
+                    })
+                    .when(active, |el| el.font_weight(gpui::FontWeight::SEMIBOLD))
                     .hover(move |s| s.bg(theme.bg_hover).text_color(theme.fg))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.request_switch_tab(tab, window, cx);
@@ -1444,7 +1449,7 @@ impl ShellView {
             );
         }
 
-        // 共通ナビのキュー入口（一時キュー件数バッジ付きトグル）
+        // 共通ナビのキュー入口（右端配置・一時キュー件数バッジ付きトグル）
         let temp_count = self.queue_store.temp_queue().items.len();
         let queue_open = self.queue_store.panel_open;
         let queue_label = if temp_count > 0 {
@@ -1452,38 +1457,42 @@ impl ShellView {
         } else {
             t(lang, "nav.queue").to_string()
         };
-        nav_items = nav_items.child(
-            div()
-                .id("ytb-nav-queue")
-                .px_2p5()
-                .py_1()
-                .rounded_md()
-                .text_xs()
-                .whitespace_nowrap()
-                .cursor_pointer()
-                .bg(if queue_open {
-                    theme.bg_highlight
-                } else {
-                    theme.bg_panel
-                })
-                .border_1()
-                .border_color(if queue_open {
-                    theme.accent
-                } else {
-                    theme.border
-                })
-                .text_color(if queue_open { theme.fg } else { theme.fg_muted })
-                .hover(move |s| s.bg(theme.bg_hover).text_color(theme.fg))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.toggle_queue_panel(cx);
-                    cx.notify();
-                }))
-                .child(queue_label),
-        );
+        let queue_btn = div()
+            .id("ytb-nav-queue")
+            .px_3()
+            .py_1p5()
+            .rounded_md()
+            .text_sm()
+            .whitespace_nowrap()
+            .flex_shrink_0()
+            .cursor_pointer()
+            .bg(if queue_open {
+                theme.bg_highlight
+            } else {
+                theme.bg_panel
+            })
+            .border_1()
+            .border_color(if queue_open {
+                theme.accent
+            } else {
+                theme.border
+            })
+            .text_color(if queue_open {
+                theme.nav_active_fg
+            } else {
+                theme.fg_muted
+            })
+            .when(queue_open, |el| el.font_weight(gpui::FontWeight::SEMIBOLD))
+            .hover(move |s| s.bg(theme.bg_hover).text_color(theme.fg))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_queue_panel(cx);
+                cx.notify();
+            }))
+            .child(queue_label);
 
         div()
             .w_full()
-            .px_3()
+            .px_4()
             .py_2()
             .bg(theme.bg_panel)
             .border_b_1()
@@ -1492,15 +1501,8 @@ impl ShellView {
             .items_center()
             .justify_between()
             .gap_2()
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(theme.fg)
-                    .whitespace_nowrap()
-                    .flex_shrink_0()
-                    .child("yt-browser"),
-            )
             .child(nav_items)
+            .child(queue_btn)
     }
 
     fn render_deps_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1604,8 +1606,10 @@ impl Render for ShellView {
         let vp_w = f32::from(viewport.width);
         let vp_h = f32::from(viewport.height);
         let feed_wide = self.active_tab == NavTab::Feed && vp_w >= FEED_NARROW_BREAKPOINT_PX;
-        let fixed_scroll =
-            feed_wide || self.active_tab == NavTab::Search || self.active_tab == NavTab::Library;
+        let fixed_scroll = feed_wide
+            || self.active_tab == NavTab::Search
+            || self.active_tab == NavTab::Library
+            || self.active_tab == NavTab::Settings;
 
         let body = match self.active_tab {
             NavTab::Play => self.render_play_tab(cx).into_any_element(),

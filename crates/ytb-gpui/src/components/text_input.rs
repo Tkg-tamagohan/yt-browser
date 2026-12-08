@@ -793,6 +793,8 @@ impl Render for TextInput {
         div()
             .flex()
             .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .key_context("YtbTextInput")
             .track_focus(&self.focus_handle)
             .cursor(if self.disabled {
@@ -833,9 +835,15 @@ impl Render for TextInput {
                 theme.fg_strong
             })
             .line_height(px(22.0))
-            .child(TextElement {
-                input: cx.entity().clone(),
-            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(TextElement {
+                        input: cx.entity().clone(),
+                    }),
+            )
     }
 }
 

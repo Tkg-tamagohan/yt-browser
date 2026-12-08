@@ -70,6 +70,7 @@ BEGIN
             VALUE "FileDescription", "yt-browser\0"
             VALUE "FileVersion", "{version}\0"
             VALUE "InternalName", "yt-browser-gpui\0"
+            VALUE "LegalCopyright", "Copyright (c) Tkg-tamagohan\0"
             VALUE "OriginalFilename", "yt-browser-gpui.exe\0"
             VALUE "ProductName", "yt-browser\0"
             VALUE "ProductVersion", "{version}\0"
