@@ -21,6 +21,7 @@ use crate::logic::livewait::format_wait_status_toast;
 use crate::logic::playback_error::{
     resolve_playback_error_notice, PlaybackErrorActionKind, PLAYBACK_ERROR_TOAST_DURATION,
 };
+use crate::logic::queue::should_emit_player_ended_toast;
 use crate::logic::settings::{ui_confirm_unsaved_enabled, SETTING_UI_CONFIRM_UNSAVED};
 use crate::logic::shortcuts::{shortcuts_enabled, SETTING_UI_SHORTCUTS};
 use crate::theme::{Density, ThemeMode, SETTING_UI_DENSITY, SETTING_UI_THEME};
@@ -55,6 +56,7 @@ impl ShellView {
             }
             "player://ended" => {
                 if let Ok(ev) = serde_json::from_value::<PlayerEnded>(payload) {
+                    let end_loop_mode = self.queue_store.loop_mode(ev.instance_id);
                     if ev.reason == "error" {
                         let notice = resolve_playback_error_notice(
                             self.lang,
@@ -77,7 +79,7 @@ impl ShellView {
                             PLAYBACK_ERROR_TOAST_DURATION,
                             cx,
                         );
-                    } else if ev.continued_video_id.is_none() && !ev.reason.is_empty() {
+                    } else if should_emit_player_ended_toast(&ev, end_loop_mode) {
                         self.push_toast(
                             t_fmt(self.lang, "player.ended", &[("reason", &ev.reason)]),
                             ToastKind::Info,

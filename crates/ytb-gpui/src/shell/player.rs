@@ -1193,6 +1193,27 @@ impl ShellView {
                 }),
             ));
         }
+        let current_in_list =
+            current_audio == "auto" || self.audio_devices.iter().any(|d| d.name == current_audio);
+        if !current_in_list {
+            let current_name = current_audio.to_string();
+            audio_row = audio_row.child(button(
+                SharedString::from(format!("p-{instance_id}-adev-current")),
+                current_name.clone(),
+                ButtonVariant::Primary,
+                false,
+                theme,
+                cx.listener(move |this, _, _, cx| {
+                    this.send_player_action(
+                        instance_id,
+                        PlayerAction::AudioDevice {
+                            device: current_name.clone(),
+                        },
+                        cx,
+                    );
+                }),
+            ));
+        }
         audio_row = audio_row.child(button(
             SharedString::from(format!("p-{instance_id}-adev-refresh")),
             if self.audio_devices_loading {
@@ -1239,9 +1260,7 @@ impl ShellView {
                         .queue_store
                         .queue_key_of_instance(instance_id)
                         .unwrap_or(None);
-                    this.queue_store.panel_selected = target_key;
-                    this.queue_store.panel_side_tab = None;
-                    this.queue_store.panel_open = true;
+                    this.open_queue_panel_for_key(target_key, cx);
                     cx.notify();
                 }),
             ))

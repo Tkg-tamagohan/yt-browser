@@ -174,6 +174,86 @@ pub enum ArmTarget {
 pub struct QueueEffects {
     pub persist_jobs: Vec<PersistJob>,
     pub arm_targets: Vec<ArmTarget>,
+    /// 現在 `QueuePanel` で選択中だったキューが破棄・空化・別キューへフォールバックされたとき `true`。
+    pub selected_queue_invalidated: bool,
+}
+
+/// 共有「プレイリストとして保存」入力欄（`save_playlist_input`）の開閉・送信中・世代管理。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SavePlaylistInputState {
+    pub open: bool,
+    pub busy: bool,
+    pub session_gen: u64,
+    pub target_key: Option<QueueKey>,
+}
+
+impl SavePlaylistInputState {
+    /// 指定キュー向けに入力欄を開く。保存進行中（`busy == true`）は抑止して `false` を返す。
+    pub fn open(&mut self, target_key: QueueKey) -> bool {
+        if self.busy {
+            return false;
+        }
+        self.open = true;
+        self.target_key = Some(target_key);
+        self.session_gen = self.session_gen.wrapping_add(1);
+        true
+    }
+
+    /// 入力欄を閉鎖・リセットする（トグル閉鎖・Cancel・対象消滅・パネル閉鎖・タブ切替共通）。
+    ///
+    /// 世代カウンタを必ず加算し、進行中保存の遅延完了による新セッション破壊を防ぐ。
+    pub fn close(&mut self) {
+        self.open = false;
+        self.busy = false;
+        self.target_key = None;
+        self.session_gen = self.session_gen.wrapping_add(1);
+    }
+
+    /// 非同期保存開始時に `(対象キュー, 捕捉世代)` を返し `busy = true` にする。
+    pub fn begin_save(&mut self, target_key: QueueKey) -> Option<(QueueKey, u64)> {
+        if !self.open || self.busy {
+            return None;
+        }
+        self.busy = true;
+        self.target_key = Some(target_key);
+        Some((target_key, self.session_gen))
+    }
+
+    /// 非同期保存完了を反映する。
+    ///
+    /// 対象キューとセッション世代の双方一致時のみ `busy` を解除し、成功時は入力欄閉鎖と世代加算を行って
+    /// `true`（共有 `TextInput` クリア要）を返す。不一致時は状態を変更せず `false` を返す。
+    pub fn finish_save(
+        &mut self,
+        target_key: QueueKey,
+        captured_gen: u64,
+        succeeded: bool,
+    ) -> bool {
+        if self.target_key != Some(target_key) || self.session_gen != captured_gen {
+            return false;
+        }
+        self.busy = false;
+        if succeeded {
+            self.open = false;
+            self.target_key = None;
+            self.session_gen = self.session_gen.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// 非エラーの `player://ended` で通常終了トーストを送出すべきか判定する（仕様決定 AA）。
+///
+/// ループ中（`loop_mode != LoopMode::None`）かつ継続遷移（`ev.continued == true`）の
+/// ときのみ抑止し、ループなしのキュー進行および末端終了では通知する。
+pub fn should_emit_player_ended_toast(ev: &PlayerEnded, loop_mode: LoopMode) -> bool {
+    if ev.reason == "error" || ev.reason.is_empty() {
+        return false;
+    }
+    let looping = ev.continued && loop_mode != LoopMode::None;
+    !looping
 }
 
 impl QueueEffects {
@@ -1061,10 +1141,14 @@ impl QueueStore {
                 q.index = 0;
                 q.playing_current = true;
             }
+            if self.panel_selected.is_none() {
+                fx.selected_queue_invalidated = true;
+            }
         } else {
             self.queues.remove(&key);
             if self.panel_selected == key {
                 self.panel_selected = None;
+                fx.selected_queue_invalidated = true;
             }
         }
         if let Some(id) = detached_id {
@@ -1419,6 +1503,7 @@ impl QueueStore {
         }
         if self.panel_selected.is_some() && !self.queues.contains_key(&self.panel_selected) {
             self.panel_selected = None;
+            fx.selected_queue_invalidated = true;
         }
         self.prune_meta();
         self.playlist_import_suspended = false;
@@ -1841,5 +1926,101 @@ mod tests {
         store.queue_remove_at(Some(42), 0);
         assert!(!store.is_playlist_playing_at(42, "vidPl000001"));
         assert!(!store.is_playlist_playing_at(42, "vidPl000002"));
+    }
+
+    /// QL-11: 一時キュー非空の状態で選択中プレイリストキューが消滅しても `selected_queue_invalidated` が立つ。
+    #[test]
+    fn ql_11_discard_and_refresh_mark_selected_queue_invalidated_even_when_temp_non_empty() {
+        let mut store = QueueStore::new();
+        store.queue_add(&vref("vidTemp0001", "Temp")).unwrap();
+
+        // プレイリストキュー 10 と 20 を登録し、10 を選択中とする
+        let e10 = store.new_entry("vidPl100001");
+        store.start_queue(Some(10), "PL10".to_string(), vec![e10], 0, 1);
+        let e20 = store.new_entry("vidPl200001");
+        store.start_queue(Some(20), "PL20".to_string(), vec![e20], 0, 2);
+        store.panel_selected = Some(10);
+
+        // 別キュー 20 の破棄では選択中 10 は影響しない
+        let fx_other = store.discard_queue(Some(20));
+        assert!(!fx_other.selected_queue_invalidated);
+        assert_eq!(store.panel_selected, Some(10));
+
+        // 選択中 10 の破棄では一時キュー非空のまま None へフォールバックし、invalidated=true となる
+        let fx_sel = store.discard_queue(Some(10));
+        assert!(fx_sel.selected_queue_invalidated);
+        assert_eq!(store.panel_selected, None);
+        assert!(!store.temp_queue().items.is_empty());
+
+        // prepare_refresh_queues でも選択中プレイリストキュー消滅時に invalidated=true となる
+        let e30 = store.new_entry("vidPl300001");
+        store.start_queue(Some(30), "PL30".to_string(), vec![e30], 0, 3);
+        store.panel_selected = Some(30);
+        let fx_refresh = store.prepare_refresh_queues();
+        assert!(fx_refresh.selected_queue_invalidated);
+        assert_eq!(store.panel_selected, None);
+    }
+
+    /// QL-12: `SavePlaylistInputState` は旧保存完了が後続セッションの open/busy/入力を破壊しない。
+    #[test]
+    fn ql_12_save_playlist_input_state_guards_stale_completion() {
+        let mut st = SavePlaylistInputState::default();
+        assert!(st.open(Some(10)));
+        let (k1, g1) = st.begin_save(Some(10)).unwrap();
+        assert!(st.busy);
+        // 保存中は二重保存および再オープンを抑止
+        assert_eq!(st.begin_save(Some(10)), None);
+        assert!(!st.open(None));
+
+        // パネル閉鎖・対象消滅等でリセットすると世代が進み busy も解除される
+        st.close();
+        assert!(!st.open);
+        assert!(!st.busy);
+        assert_ne!(st.session_gen, g1);
+
+        // 別キュー（None）で再オープンし新規保存を開始
+        assert!(st.open(None));
+        let (k2, g2) = st.begin_save(None).unwrap();
+        assert_ne!(g2, g1);
+
+        // 旧セッション（k1, g1）の完了が遅れて届いても新セッションを壊さない
+        assert!(!st.finish_save(k1, g1, true));
+        assert!(st.open);
+        assert!(st.busy);
+        assert_eq!(st.target_key, Some(k2));
+
+        // 現行セッションの失敗完了では busy のみ解除し入力欄は維持（false）
+        assert!(!st.finish_save(k2, g2, false));
+        assert!(st.open);
+        assert!(!st.busy);
+
+        // 再送信後の成功完了で open=false・busy=false・世代加算・クリア要（true）
+        let (k3, g3) = st.begin_save(None).unwrap();
+        assert!(st.finish_save(k3, g3, true));
+        assert!(!st.open);
+        assert!(!st.busy);
+        assert_ne!(st.session_gen, g3);
+    }
+
+    /// QL-13: `should_emit_player_ended_toast` は仕様決定 AA（ループ継続時のみ抑止）と一致する。
+    #[test]
+    fn ql_13_should_emit_player_ended_toast_matches_spec_aa() {
+        let mut cont_ev = ended_ev(1, "vidA0000001", "eof", true, Some(2), 1, false);
+        cont_ev.continued_video_id = Some("vidB0000002".into());
+        let term_ev = ended_ev(1, "vidA0000001", "eof", false, None, 1, true);
+        let err_ev = ended_ev(1, "vidA0000001", "error", false, None, 1, true);
+        let empty_ev = ended_ev(1, "vidA0000001", "", false, None, 1, true);
+
+        // ループなし連続再生の次動画進行では通知する
+        assert!(should_emit_player_ended_toast(&cont_ev, LoopMode::None));
+        // ループあり（全体 / 1 項目）の継続遷移のみ抑止する
+        assert!(!should_emit_player_ended_toast(&cont_ev, LoopMode::All));
+        assert!(!should_emit_player_ended_toast(&cont_ev, LoopMode::One));
+        // 末端終了（continued=false）はループ設定にかかわらず通知する
+        assert!(should_emit_player_ended_toast(&term_ev, LoopMode::None));
+        assert!(should_emit_player_ended_toast(&term_ev, LoopMode::All));
+        // error および空理由は通常終了トーストの対象外
+        assert!(!should_emit_player_ended_toast(&err_ev, LoopMode::None));
+        assert!(!should_emit_player_ended_toast(&empty_ev, LoopMode::None));
     }
 }

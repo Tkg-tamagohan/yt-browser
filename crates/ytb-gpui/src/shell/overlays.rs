@@ -314,7 +314,7 @@ impl ShellView {
                 visible: is_save_playlist_input_visible(
                     self.queue_store.panel_open,
                     self.queue_store.panel_side_tab.is_none(),
-                    self.save_playlist_open,
+                    self.save_playlist.open,
                     self.selected_queue_has_items(),
                 ),
                 handle_focused: self

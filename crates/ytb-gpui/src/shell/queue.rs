@@ -153,13 +153,16 @@ impl ShellView {
     }
 
     pub(super) fn close_save_playlist_input(&mut self, cx: &mut Context<Self>) {
-        self.save_playlist_open = false;
+        self.save_playlist.close();
         self.save_playlist_input
             .update(cx, |inp, cx| inp.set_text("", cx));
     }
 
     pub(super) fn open_save_playlist_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.save_playlist_open = true;
+        let sel_key = self.queue_store.selected_queue_key();
+        if !self.save_playlist.open(sel_key) {
+            return;
+        }
         self.save_playlist_input
             .update(cx, |inp, cx| inp.set_text("", cx));
         let fh = self.save_playlist_input.read(cx).focus_handle(cx);
@@ -171,7 +174,7 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.save_playlist_open {
+        if self.save_playlist.open {
             self.close_save_playlist_input(cx);
         } else {
             self.open_save_playlist_input(window, cx);
@@ -215,8 +218,26 @@ impl ShellView {
         }
     }
 
+    pub(super) fn select_queue_panel_tab(&mut self, target_key: QueueKey, cx: &mut Context<Self>) {
+        self.queue_store.panel_selected = target_key;
+        self.queue_store.panel_side_tab = None;
+        self.close_save_playlist_input(cx);
+        self.cancel_bookmark_label_edit(cx);
+    }
+
+    pub(super) fn open_queue_panel_for_key(
+        &mut self,
+        target_key: QueueKey,
+        cx: &mut Context<Self>,
+    ) {
+        self.queue_store.panel_open = true;
+        self.select_queue_panel_tab(target_key, cx);
+    }
+
     pub(super) fn apply_queue_effects(&mut self, fx: QueueEffects, cx: &mut Context<Self>) {
-        if self.save_playlist_open && !self.selected_queue_has_items() {
+        if self.save_playlist.open
+            && (fx.selected_queue_invalidated || !self.selected_queue_has_items())
+        {
             self.close_save_playlist_input(cx);
         }
         for job in fx.persist_jobs {
@@ -889,9 +910,6 @@ impl ShellView {
     }
 
     pub(super) fn submit_save_queue_as_playlist(&mut self, cx: &mut Context<Self>) {
-        if self.save_playlist_busy {
-            return;
-        }
         let name = self.save_playlist_input.read(cx).text().trim().to_string();
         if name.is_empty() {
             return;
@@ -900,7 +918,9 @@ impl ShellView {
         let Some(items) = self.queue_store.save_items_for(sel_key) else {
             return;
         };
-        self.save_playlist_busy = true;
+        let Some((captured_key, save_gen)) = self.save_playlist.begin_save(sel_key) else {
+            return;
+        };
         cx.notify();
         let db = self.db.clone();
         let meta_resolver = Arc::clone(&self.meta_resolver);
@@ -920,10 +940,17 @@ impl ShellView {
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.save_playlist_busy = false;
+                let succeeded = matches!(res, Ok(Ok(_)));
+                // 対象キューとセッション世代の双方一致時のみ busy 解除・閉鎖・入力クリアを行う
+                if view
+                    .save_playlist
+                    .finish_save(captured_key, save_gen, succeeded)
+                {
+                    view.save_playlist_input
+                        .update(cx, |inp, cx| inp.set_text("", cx));
+                }
                 match res {
                     Ok(Ok(pl)) => {
-                        view.close_save_playlist_input(cx);
                         view.push_toast(
                             t_fmt(view.lang, "queue.savedAsPlaylist", &[("name", &pl.name)]),
                             ToastKind::Success,
@@ -1328,10 +1355,7 @@ impl ShellView {
                 })
                 .hover(move |s| s.bg(theme.bg_hover).text_color(theme.fg))
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.queue_store.panel_selected = None;
-                    this.queue_store.panel_side_tab = None;
-                    this.close_save_playlist_input(cx);
-                    this.cancel_bookmark_label_edit(cx);
+                    this.select_queue_panel_tab(None, cx);
                     cx.notify();
                 }))
                 .child(t(lang, "queue.tab.temp").to_string()),
@@ -1355,10 +1379,7 @@ impl ShellView {
                     .text_color(if active { theme.fg } else { theme.fg_muted })
                     .hover(move |s| s.bg(theme.bg_hover).text_color(theme.fg))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.queue_store.panel_selected = Some(pid);
-                        this.queue_store.panel_side_tab = None;
-                        this.close_save_playlist_input(cx);
-                        this.cancel_bookmark_label_edit(cx);
+                        this.select_queue_panel_tab(Some(pid), cx);
                         cx.notify();
                     }))
                     .child(name),
@@ -1548,7 +1569,7 @@ impl ShellView {
                 "qp-save-pl-toggle",
                 t(lang, "queue.saveAsPlaylist"),
                 ButtonVariant::Default,
-                item_count == 0,
+                item_count == 0 || self.save_playlist.busy,
                 theme,
                 cx.listener(|this, _, window, cx| {
                     this.toggle_save_playlist_input(window, cx);
@@ -1579,7 +1600,7 @@ impl ShellView {
             .gap_2()
             .child(controls);
 
-        if self.save_playlist_open && item_count > 0 {
+        if self.save_playlist.open && item_count > 0 {
             let name_empty = self.save_playlist_input.read(cx).text().trim().is_empty();
             container = container.child(
                 div()
@@ -1596,7 +1617,7 @@ impl ShellView {
                         "qp-save-pl-submit",
                         t(lang, "library.playlist.create"),
                         ButtonVariant::Primary,
-                        name_empty || self.save_playlist_busy,
+                        name_empty || self.save_playlist.busy,
                         theme,
                         cx.listener(|this, _, _, cx| {
                             this.submit_save_queue_as_playlist(cx);

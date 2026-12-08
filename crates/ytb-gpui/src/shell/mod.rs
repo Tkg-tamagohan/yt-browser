@@ -71,7 +71,7 @@ use crate::logic::bookmark::BookmarkEditState;
 use crate::logic::chat::ChatBufferState;
 use crate::logic::deeplink::{OpenTarget, SeqDeduper};
 use crate::logic::feed::FeedKindFilter;
-use crate::logic::queue::{ArmTarget, PersistJob, QueueKey, QueueStore};
+use crate::logic::queue::{ArmTarget, PersistJob, QueueKey, QueueStore, SavePlaylistInputState};
 use crate::logic::seek::SponsorSegment;
 use crate::logic::settings::{
     ui_confirm_unsaved_enabled, UnsavedLeaveModalFocusState, SETTING_UI_CONFIRM_UNSAVED,
@@ -375,8 +375,7 @@ pub struct ShellView {
     persist_in_flight: bool,
     persist_drain_waiters: Vec<oneshot::Sender<()>>,
     queue_starting: HashSet<QueueKey>,
-    save_playlist_open: bool,
-    save_playlist_busy: bool,
+    save_playlist: SavePlaylistInputState,
     save_playlist_input: Entity<TextInput>,
 
     ab_store: AbStore,
@@ -944,8 +943,7 @@ impl ShellView {
             persist_in_flight: false,
             persist_drain_waiters: Vec::new(),
             queue_starting: HashSet::new(),
-            save_playlist_open: false,
-            save_playlist_busy: false,
+            save_playlist: SavePlaylistInputState::default(),
             save_playlist_input,
             ab_store: AbStore::new(),
             ab_in_flight: HashSet::new(),
