@@ -149,7 +149,11 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.settings.saving || self.settings.mgmt.ops_busy {
+        if self.settings.saving
+            || self.settings.mgmt.ops_busy
+            || self.app_update.installing
+            || self.is_update_modal_open()
+        {
             return;
         }
         if should_confirm_unsaved_leave(
@@ -176,6 +180,9 @@ impl ShellView {
     /// 非 `Window` 経路（キュー開始・ブックマーク再生・deep link・トースト再生・各画面の非同期再生完了）からの自動タブ遷移。
     /// `/settings` で保存中または未保存離脱確認対象の場合は強制遷移せずモーダル確認へ委譲する。
     pub(super) fn switch_tab_respecting_unsaved(&mut self, tab: NavTab, cx: &mut Context<Self>) {
+        if self.app_update.installing || self.is_update_modal_open() {
+            return;
+        }
         if self.active_tab == NavTab::Settings && tab != NavTab::Settings {
             if self.settings.saving || self.settings.mgmt.ops_busy {
                 return;
@@ -784,6 +791,7 @@ impl ShellView {
             }),
             on_test_ytapi: mk_unit(|this, _, cx| this.settings_test_ytapi(cx)),
             on_refresh_deps: mk_unit(|this, _, cx| this.refresh_deps_status(cx)),
+            on_check_update: mk_unit(|this, _, cx| this.updater_check_manual(cx)),
         };
 
         let mgmt_cb = self.build_settings_mgmt_callbacks(cx);
@@ -793,6 +801,8 @@ impl ShellView {
             self.deps_loading,
             &self.notice_history,
             self.tz_offset_minutes,
+            self.app_update.checking,
+            self.app_update.installing,
             self.theme,
             self.density,
             self.lang,

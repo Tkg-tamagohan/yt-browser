@@ -224,7 +224,7 @@ pub fn compute_peak_label_key(value: &str) -> &'static str {
     }
 }
 
-/// `/settings` 設定画面の 20 節識別子（Phase 4-8a 14 節 + Phase 4-8b 管理・運用 6 節）。
+/// `/settings` 設定画面の 21 節識別子（Phase 4-8a 14 節 + Phase 4-8b 管理・運用 6 節 + Phase 4-8c 更新 1 節）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SettingsSectionId {
     Quality,
@@ -247,9 +247,10 @@ pub enum SettingsSectionId {
     Diag,
     Ops,
     Notices,
+    Update,
 }
 
-/// 節検索定義（`src/lib/settings-filter.ts` の 20 節）。
+/// 節検索定義（`src/lib/settings-filter.ts` の全 21 節）。
 #[derive(Clone, Copy, Debug)]
 pub struct SettingsSectionDef {
     pub id: SettingsSectionId,
@@ -257,8 +258,8 @@ pub struct SettingsSectionDef {
     pub extra_labels: &'static [&'static str],
 }
 
-/// `/settings` の 20 節定義一覧（画面表示順）。
-pub const SETTINGS_SECTION_DEFS: &[SettingsSectionDef; 20] = &[
+/// `/settings` の全 21 節定義一覧（画面表示順）。
+pub const SETTINGS_SECTION_DEFS: &[SettingsSectionDef; 21] = &[
     SettingsSectionDef {
         id: SettingsSectionId::Quality,
         label_keys: &[
@@ -438,6 +439,11 @@ pub const SETTINGS_SECTION_DEFS: &[SettingsSectionDef; 20] = &[
         id: SettingsSectionId::Notices,
         label_keys: &["settings.notices.title"],
         extra_labels: &["toast", "history"],
+    },
+    SettingsSectionDef {
+        id: SettingsSectionId::Update,
+        label_keys: &["settings.update.title", "settings.update.check"],
+        extra_labels: &["update", "version"],
     },
 ];
 
@@ -2510,11 +2516,11 @@ mod tests {
         assert_eq!(saved.initial_speed, "");
     }
 
-    /// ST-13: 節検索フィルタが日本語・英語・`extra_labels`・大小無視・0 件・管理 6 節を正しく判定する。
+    /// ST-13: 節検索フィルタが日本語・英語・`extra_labels`・大小無視・0 件・全 21 節を正しく判定する。
     #[test]
     fn st_13_filter_section_ids() {
-        assert_eq!(filter_section_ids("", Language::Ja).len(), 20);
-        assert_eq!(filter_section_ids("   ", Language::En).len(), 20);
+        assert_eq!(filter_section_ids("", Language::Ja).len(), 21);
+        assert_eq!(filter_section_ids("   ", Language::En).len(), 21);
 
         let ja_hits = filter_section_ids("画質", Language::Ja);
         assert!(ja_hits.contains(&SettingsSectionId::Quality));
@@ -2543,6 +2549,13 @@ mod tests {
         );
         assert!(filter_section_ids("VACUUM", Language::En).contains(&SettingsSectionId::Ops));
         assert!(filter_section_ids("通知履歴", Language::Ja).contains(&SettingsSectionId::Notices));
+
+        // Phase 4-8c 追加 update 節の検索確認
+        assert!(
+            filter_section_ids("アプリの更新", Language::Ja).contains(&SettingsSectionId::Update)
+        );
+        assert!(filter_section_ids("今すぐ確認", Language::Ja).contains(&SettingsSectionId::Update));
+        assert!(filter_section_ids("App update", Language::En).contains(&SettingsSectionId::Update));
 
         assert!(filter_section_ids("zzz_no_such_setting_xyz", Language::Ja).is_empty());
     }

@@ -276,8 +276,9 @@ impl ShellView {
         .detach();
     }
 
-    /// 現在モーダルダイアログ（未保存離脱確認・運用確認）が表示中か返す。
-    pub(super) fn is_modal_open(&self) -> bool {
+    /// `/settings` 固有モーダル（未保存離脱確認・運用確認）が表示中か返す。
+    /// `/settings` 以外のタブへ遷移した後に孤立残留しないよう `active_tab == NavTab::Settings` を必須条件とする。
+    pub(super) fn is_settings_modal_open(&self) -> bool {
         let on_settings = self.active_tab == NavTab::Settings;
         crate::logic::settings::is_unsaved_leave_modal_active(
             on_settings,
@@ -286,6 +287,19 @@ impl ShellView {
             on_settings,
             self.settings_ops_confirm.is_some(),
         )
+    }
+
+    /// 全タブ共通のアプリ更新確認モーダルが表示中か返す（`setup_open` 中は抑止）。
+    pub(super) fn is_update_modal_open(&self) -> bool {
+        crate::logic::updater::is_update_modal_active(
+            self.setup_open,
+            self.app_update.is_modal_visible(),
+        )
+    }
+
+    /// 現在いずれかのモーダルダイアログ（`/settings` 固有または全タブ共通アプリ更新）が表示中か返す。
+    pub(super) fn is_modal_open(&self) -> bool {
+        self.is_settings_modal_open() || self.is_update_modal_open()
     }
 
     /// 全 29 `TextInput`（既存 12 スロット + `/settings` 17 スロット）の
@@ -724,7 +738,14 @@ impl ShellView {
         if window.window_handle() != self.main_window_handle {
             return;
         }
+        // モーダル自身の `DismissModal` アクションで消費済みの `Escape` キー押下では
+        // グローバル `Escape` フォールバックを実行しない（重なった背面モーダルの連鎖閉鎖を防ぐ）。
+        let consumed_by_dismiss_modal = ev
+            .action
+            .as_ref()
+            .is_some_and(|a| a.as_any().is::<crate::components::modal::DismissModal>());
         if matches!(ev.keystroke.key.as_str(), "escape" | "Escape")
+            && !consumed_by_dismiss_modal
             && !self.setup_open
             && !self.context_menu.input.read(cx).has_marked_text()
             && !self.feed.has_marked_text(cx)
@@ -733,7 +754,9 @@ impl ShellView {
             && !self.settings.has_marked_text(cx)
         {
             if self.is_modal_open() {
-                if self.settings_ops_confirm.is_some() {
+                if self.is_update_modal_open() {
+                    self.updater_dismiss(window, cx);
+                } else if self.settings_ops_confirm.is_some() {
                     self.settings_cancel_ops_confirm(window, cx);
                 } else {
                     self.settings_cancel_leave(window, cx);

@@ -18,6 +18,7 @@ mod queue;
 mod search;
 mod settings;
 mod settings_mgmt;
+mod updater;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -47,6 +48,7 @@ use ytb_core::model::{
 use ytb_core::mpv::{pip_default_enabled, PlayerManager, SETTING_PIP_DEFAULT};
 use ytb_core::ports::{EventSink, MonitorProvider, NotifierPort};
 use ytb_core::sponsor::SETTING_SHOW_SEGMENTS;
+use ytb_core::util::http::HttpClients;
 use ytb_core::util::setting_off_disabled;
 use ytb_core::workflow;
 use ytb_core::yt::{self, YtDlpResolver};
@@ -77,6 +79,7 @@ use crate::logic::settings_mgmt::{
     now_epoch_ms, NoticeHistoryEntry, NoticeHistoryStore, OpsConfirmAction,
 };
 use crate::logic::shortcuts::{LibraryShortcutTab, ShortcutRowKey};
+use crate::logic::updater::{UpdateModalFocusState, UpdateState};
 use crate::pages::chat_popup::ChatPopupView;
 use crate::pages::feed::{
     render_feed_dropdown_overlay, FeedDropdownCallbacks, FeedPageState, FEED_NARROW_BREAKPOINT_PX,
@@ -163,6 +166,7 @@ pub struct ShellInit {
     pub db: Db,
     pub paths: AppPaths,
     pub rt_handle: TokioHandle,
+    pub http_clients: HttpClients,
     pub players: Arc<PlayerManager>,
     pub chat_poller: Arc<ChatPoller>,
     pub popup_registry: Arc<dyn PopupWindowRegistry>,
@@ -288,6 +292,7 @@ pub struct ShellView {
     db: Db,
     paths: AppPaths,
     rt_handle: TokioHandle,
+    http_clients: HttpClients,
     players: Arc<PlayerManager>,
     chat_poller: Arc<ChatPoller>,
     popup_registry: Arc<dyn PopupWindowRegistry>,
@@ -395,6 +400,10 @@ pub struct ShellView {
     settings_ops_confirm: Option<OpsConfirmAction>,
     settings_leave_modal_focus: FocusHandle,
     settings_leave_modal_focus_state: UnsavedLeaveModalFocusState,
+    // Phase 4-8c ネイティブ自動更新状態・更新モーダル遅延フォーカス
+    app_update: UpdateState,
+    update_modal_focus: FocusHandle,
+    update_modal_focus_state: UpdateModalFocusState,
     confirm_unsaved: bool,
     ui_theme_req: u64,
     ui_density_req: u64,
@@ -862,6 +871,7 @@ impl ShellView {
             db: init.db,
             paths: init.paths,
             rt_handle: init.rt_handle,
+            http_clients: init.http_clients,
             players: init.players,
             chat_poller: init.chat_poller,
             popup_registry: init.popup_registry,
@@ -958,6 +968,9 @@ impl ShellView {
             settings_ops_confirm: None,
             settings_leave_modal_focus: cx.focus_handle(),
             settings_leave_modal_focus_state: UnsavedLeaveModalFocusState::default(),
+            app_update: UpdateState::default(),
+            update_modal_focus: cx.focus_handle(),
+            update_modal_focus_state: UpdateModalFocusState::default(),
             confirm_unsaved,
             ui_theme_req: 0,
             ui_density_req: 0,
@@ -986,6 +999,7 @@ impl ShellView {
         view.refresh_bookmarks(cx);
         view.refresh_live_waits(cx);
         view.refresh_ytdlp_status(cx);
+        view.updater_check_at_startup(cx);
         if view.setup_open {
             window.focus(&view.setup_focus);
             view.refresh_deps_status(cx);
@@ -1253,7 +1267,12 @@ impl ShellView {
 
     fn dismiss_setup_wizard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.setup_open = false;
-        window.blur();
+        if self.is_update_modal_open() {
+            self.update_modal_focus_state.clear();
+            window.focus(&self.update_modal_focus);
+        } else {
+            window.blur();
+        }
         if let Err(e) = self.db.setting_set(SETTING_SETUP_DEPS_SHOWN, "on") {
             tracing::warn!(error = %e, "setup.deps_shown の保存に失敗");
         }
@@ -1749,14 +1768,19 @@ impl Render for ShellView {
             },
         ));
 
-        if self
-            .settings_leave_modal_focus_state
-            .take_deferred_focus(self.is_modal_open())
+        if !self.is_update_modal_open()
+            && !self.setup_open
+            && self
+                .settings_leave_modal_focus_state
+                .take_deferred_focus(self.is_settings_modal_open())
         {
             let entity = cx.entity().clone();
             window.defer(cx, move |window, cx| {
                 entity.update(cx, |this, cx| {
-                    if this.is_modal_open() {
+                    if this.is_settings_modal_open()
+                        && !this.is_update_modal_open()
+                        && !this.setup_open
+                    {
                         this.blur_any_focused_text_input(window, cx);
                         window.focus(&this.settings_leave_modal_focus);
                     }
@@ -1764,11 +1788,31 @@ impl Render for ShellView {
             });
         }
 
-        if self.is_modal_open() {
-            if self.settings_ops_confirm.is_some() {
-                root = root.child(self.render_settings_ops_confirm_modal(cx));
-            } else {
-                root = root.child(self.render_settings_leave_modal(cx));
+        if !self.setup_open
+            && self
+                .update_modal_focus_state
+                .take_deferred_focus(self.is_update_modal_open())
+        {
+            let entity = cx.entity().clone();
+            window.defer(cx, move |window, cx| {
+                entity.update(cx, |this, cx| {
+                    if this.is_update_modal_open() {
+                        this.blur_any_focused_text_input(window, cx);
+                        window.focus(&this.update_modal_focus);
+                    }
+                });
+            });
+        }
+
+        if !self.setup_open {
+            if self.is_update_modal_open() {
+                root = root.child(self.render_update_modal(cx));
+            } else if self.is_settings_modal_open() {
+                if self.settings_ops_confirm.is_some() {
+                    root = root.child(self.render_settings_ops_confirm_modal(cx));
+                } else {
+                    root = root.child(self.render_settings_leave_modal(cx));
+                }
             }
         }
 

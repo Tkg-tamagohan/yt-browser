@@ -10,3 +10,4 @@ pub mod library;
 pub mod search;
 pub mod settings;
 pub mod settings_mgmt;
+pub mod updater;
