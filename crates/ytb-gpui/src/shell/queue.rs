@@ -236,7 +236,9 @@ impl ShellView {
 
     pub(super) fn apply_queue_effects(&mut self, fx: QueueEffects, cx: &mut Context<Self>) {
         if self.save_playlist.open
-            && (fx.selected_queue_invalidated || !self.selected_queue_has_items())
+            && (fx.selected_queue_invalidated
+                || self.save_playlist.target_key != Some(self.queue_store.selected_queue_key())
+                || !self.selected_queue_has_items())
         {
             self.close_save_playlist_input(cx);
         }

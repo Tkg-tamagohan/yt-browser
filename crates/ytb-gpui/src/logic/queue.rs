@@ -210,12 +210,12 @@ impl SavePlaylistInputState {
     }
 
     /// 非同期保存開始時に `(対象キュー, 捕捉世代)` を返し `busy = true` にする。
+    /// 未展開・保存中・対象キュー不一致の場合は `None` を返す。
     pub fn begin_save(&mut self, target_key: QueueKey) -> Option<(QueueKey, u64)> {
-        if !self.open || self.busy {
+        if !self.open || self.busy || self.target_key != Some(target_key) {
             return None;
         }
         self.busy = true;
-        self.target_key = Some(target_key);
         Some((target_key, self.session_gen))
     }
 
@@ -263,6 +263,14 @@ impl QueueEffects {
 
     fn push_arm(&mut self, target: ArmTarget) {
         self.arm_targets.push(target);
+    }
+
+    fn merge_discard(&mut self, other: QueueEffects, include_arms: bool) {
+        self.persist_jobs.extend(other.persist_jobs);
+        if include_arms {
+            self.arm_targets.extend(other.arm_targets);
+        }
+        self.selected_queue_invalidated |= other.selected_queue_invalidated;
     }
 }
 
@@ -922,8 +930,8 @@ impl QueueStore {
                 .is_some_and(|q| q.instance_id == Some(instance_id))
             {
                 let discard_fx = self.discard_queue(key);
-                fx.persist_jobs.extend(discard_fx.persist_jobs);
                 // 既に存在しないインスタンスへの detach 武装は不要
+                fx.merge_discard(discard_fx, false);
             }
         }
         if is_cycle_loop {
@@ -1365,11 +1373,8 @@ impl QueueStore {
                     self.persist_for_key(k, &mut fx);
                 } else {
                     let discard_fx = self.discard_queue(k);
-                    fx.persist_jobs.extend(discard_fx.persist_jobs);
                     // インスタンスがすでに閉じている場合は detach 武装をスキップ
-                    if !ev.closed {
-                        fx.arm_targets.extend(discard_fx.arm_targets);
-                    }
+                    fx.merge_discard(discard_fx, !ev.closed);
                 }
             }
             if ev.closed {
@@ -1420,7 +1425,7 @@ impl QueueStore {
         let mut fx = QueueEffects::default();
         if let Some(key) = self.queue_key_of_instance(instance_id) {
             let discard_fx = self.discard_queue(key);
-            fx.persist_jobs.extend(discard_fx.persist_jobs);
+            fx.merge_discard(discard_fx, false);
         }
         self.clear_loop(instance_id);
         self.armed_seqs.remove(&instance_id);
@@ -1438,7 +1443,7 @@ impl QueueStore {
             .collect();
         for key in dead_keys {
             let discard_fx = self.discard_queue(key);
-            fx.persist_jobs.extend(discard_fx.persist_jobs);
+            fx.merge_discard(discard_fx, false);
         }
         self.loop_modes.retain(|id, _| live_ids.contains(id));
         self.standalone_loop_entries
@@ -1959,6 +1964,39 @@ mod tests {
         let fx_refresh = store.prepare_refresh_queues();
         assert!(fx_refresh.selected_queue_invalidated);
         assert_eq!(store.panel_selected, None);
+
+        // on_player_ended（Destroy 分岐: error/途中終了）でも一時キュー非空のまま選択中プレイリスト消滅時に伝播する
+        let e40 = store.new_entry("vidPl400001");
+        store.start_queue(Some(40), "PL40".to_string(), vec![e40], 0, 40);
+        store.panel_selected = Some(40);
+        let fx_ended =
+            store.on_player_ended(&ended_ev(40, "vidPl400001", "error", false, None, 0, true));
+        assert!(fx_ended.selected_queue_invalidated);
+        assert_eq!(store.panel_selected, None);
+
+        // on_player_closed でも選択中プレイリスト消滅時に伝播する
+        let e50 = store.new_entry("vidPl500001");
+        store.start_queue(Some(50), "PL50".to_string(), vec![e50], 0, 50);
+        store.panel_selected = Some(50);
+        let fx_closed = store.on_player_closed(50);
+        assert!(fx_closed.selected_queue_invalidated);
+        assert_eq!(store.panel_selected, None);
+
+        // on_arm_error（プレイヤー喪失）でも選択中プレイリスト消滅時に伝播する
+        let e60 = store.new_entry("vidPl600001");
+        store.start_queue(Some(60), "PL60".to_string(), vec![e60], 0, 60);
+        store.panel_selected = Some(60);
+        let fx_arm_err = store.on_arm_error(60, false);
+        assert!(fx_arm_err.selected_queue_invalidated);
+        assert_eq!(store.panel_selected, None);
+
+        // retain_live_instances でも選択中プレイリスト消滅時に伝播する
+        let e70 = store.new_entry("vidPl700001");
+        store.start_queue(Some(70), "PL70".to_string(), vec![e70], 0, 70);
+        store.panel_selected = Some(70);
+        let fx_retain = store.retain_live_instances(&std::collections::HashSet::new());
+        assert!(fx_retain.selected_queue_invalidated);
+        assert_eq!(store.panel_selected, None);
     }
 
     /// QL-12: `SavePlaylistInputState` は旧保存完了が後続セッションの open/busy/入力を破壊しない。
@@ -1966,6 +2004,9 @@ mod tests {
     fn ql_12_save_playlist_input_state_guards_stale_completion() {
         let mut st = SavePlaylistInputState::default();
         assert!(st.open(Some(10)));
+        // 開いた対象キューと異なるキーでの保存開始は拒否される
+        assert_eq!(st.begin_save(None), None);
+        assert!(!st.busy);
         let (k1, g1) = st.begin_save(Some(10)).unwrap();
         assert!(st.busy);
         // 保存中は二重保存および再オープンを抑止
