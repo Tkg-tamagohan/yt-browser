@@ -289,9 +289,12 @@ impl ShellView {
         )
     }
 
-    /// 全タブ共通のアプリ更新確認モーダルが表示中か返す。
+    /// 全タブ共通のアプリ更新確認モーダルが表示中か返す（`setup_open` 中は抑止）。
     pub(super) fn is_update_modal_open(&self) -> bool {
-        self.app_update.is_modal_visible()
+        crate::logic::updater::is_update_modal_active(
+            self.setup_open,
+            self.app_update.is_modal_visible(),
+        )
     }
 
     /// 現在いずれかのモーダルダイアログ（`/settings` 固有または全タブ共通アプリ更新）が表示中か返す。
@@ -735,7 +738,14 @@ impl ShellView {
         if window.window_handle() != self.main_window_handle {
             return;
         }
+        // モーダル自身の `DismissModal` アクションで消費済みの `Escape` キー押下では
+        // グローバル `Escape` フォールバックを実行しない（重なった背面モーダルの連鎖閉鎖を防ぐ）。
+        let consumed_by_dismiss_modal = ev
+            .action
+            .as_ref()
+            .is_some_and(|a| a.as_any().is::<crate::components::modal::DismissModal>());
         if matches!(ev.keystroke.key.as_str(), "escape" | "Escape")
+            && !consumed_by_dismiss_modal
             && !self.setup_open
             && !self.context_menu.input.read(cx).has_marked_text()
             && !self.feed.has_marked_text(cx)

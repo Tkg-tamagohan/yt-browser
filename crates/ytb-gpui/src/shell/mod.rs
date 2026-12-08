@@ -1267,7 +1267,12 @@ impl ShellView {
 
     fn dismiss_setup_wizard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.setup_open = false;
-        window.blur();
+        if self.is_update_modal_open() {
+            self.update_modal_focus_state.clear();
+            window.focus(&self.update_modal_focus);
+        } else {
+            window.blur();
+        }
         if let Err(e) = self.db.setting_set(SETTING_SETUP_DEPS_SHOWN, "on") {
             tracing::warn!(error = %e, "setup.deps_shown の保存に失敗");
         }
@@ -1763,14 +1768,19 @@ impl Render for ShellView {
             },
         ));
 
-        if self
-            .settings_leave_modal_focus_state
-            .take_deferred_focus(self.is_modal_open())
+        if !self.is_update_modal_open()
+            && !self.setup_open
+            && self
+                .settings_leave_modal_focus_state
+                .take_deferred_focus(self.is_settings_modal_open())
         {
             let entity = cx.entity().clone();
             window.defer(cx, move |window, cx| {
                 entity.update(cx, |this, cx| {
-                    if this.is_modal_open() {
+                    if this.is_settings_modal_open()
+                        && !this.is_update_modal_open()
+                        && !this.setup_open
+                    {
                         this.blur_any_focused_text_input(window, cx);
                         window.focus(&this.settings_leave_modal_focus);
                     }
@@ -1778,9 +1788,10 @@ impl Render for ShellView {
             });
         }
 
-        if self
-            .update_modal_focus_state
-            .take_deferred_focus(self.is_update_modal_open())
+        if !self.setup_open
+            && self
+                .update_modal_focus_state
+                .take_deferred_focus(self.is_update_modal_open())
         {
             let entity = cx.entity().clone();
             window.defer(cx, move |window, cx| {
@@ -1793,13 +1804,15 @@ impl Render for ShellView {
             });
         }
 
-        if self.is_update_modal_open() {
-            root = root.child(self.render_update_modal(cx));
-        } else if self.is_settings_modal_open() {
-            if self.settings_ops_confirm.is_some() {
-                root = root.child(self.render_settings_ops_confirm_modal(cx));
-            } else {
-                root = root.child(self.render_settings_leave_modal(cx));
+        if !self.setup_open {
+            if self.is_update_modal_open() {
+                root = root.child(self.render_update_modal(cx));
+            } else if self.is_settings_modal_open() {
+                if self.settings_ops_confirm.is_some() {
+                    root = root.child(self.render_settings_ops_confirm_modal(cx));
+                } else {
+                    root = root.child(self.render_settings_leave_modal(cx));
+                }
             }
         }
 

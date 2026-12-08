@@ -676,6 +676,7 @@ impl ShellView {
                     )
                     || view.settings_leave_target.is_some()
                     || view.settings_ops_confirm.is_some()
+                    || view.is_update_modal_open()
                 {
                     cx.notify();
                     return;

@@ -24,6 +24,13 @@ pub enum UpdateNotification {
     InstallFailed { message: String },
 }
 
+/// 更新モーダルが現在アクティブ（描画・操作・フォーカス対象）か判定する。
+///
+/// 初回起動ウィザード（`setup_open`）表示中は二重モーダル描画と背面フォーカス奪取を防ぐため非アクティブとする。
+pub fn is_update_modal_active(setup_open: bool, modal_visible: bool) -> bool {
+    !setup_open && modal_visible
+}
+
 /// 起動時自動更新確認を実行すべきか判定する。
 ///
 /// 1 セッション 1 回のみとし、開発ビルド（`debug_assertions`）、
@@ -145,12 +152,13 @@ impl UpdateState {
         true
     }
 
-    /// 更新適用を開始できるか判定する（`/settings` 保存・運用操作との相互排他を含む）。
+    /// 更新適用を開始できるか判定する（`/settings` 保存・運用操作・設定モーダルとの相互排他を含む）。
     pub fn can_apply_update(
         &self,
         settings_saving: bool,
         ops_busy: bool,
         ops_dialog_open: bool,
+        settings_modal_open: bool,
     ) -> bool {
         self.is_modal_visible()
             && !self.installing
@@ -158,6 +166,7 @@ impl UpdateState {
             && !settings_saving
             && !ops_busy
             && !ops_dialog_open
+            && !settings_modal_open
     }
 
     /// 更新適用を開始する。許可されない状態なら `None` を返す。
@@ -166,8 +175,14 @@ impl UpdateState {
         settings_saving: bool,
         ops_busy: bool,
         ops_dialog_open: bool,
+        settings_modal_open: bool,
     ) -> Option<AvailableUpdate> {
-        if !self.can_apply_update(settings_saving, ops_busy, ops_dialog_open) {
+        if !self.can_apply_update(
+            settings_saving,
+            ops_busy,
+            ops_dialog_open,
+            settings_modal_open,
+        ) {
             return None;
         }
         self.installing = true;
@@ -310,22 +325,26 @@ mod tests {
         assert!(st.begin_check());
         let _ = st.finish_check_ok(UpdateCheckOrigin::Manual, Some(sample_update("0.15.0")));
 
-        // /settings 保存・運用操作進行中は適用不可
-        assert!(!st.can_apply_update(true, false, false));
-        assert!(!st.can_apply_update(false, true, false));
-        assert!(!st.can_apply_update(false, false, true));
-        assert!(st.begin_apply(true, false, false).is_none());
+        // /settings 保存・運用操作・設定モーダル進行中は適用不可
+        assert!(!st.can_apply_update(true, false, false, false));
+        assert!(!st.can_apply_update(false, true, false, false));
+        assert!(!st.can_apply_update(false, false, true, false));
+        assert!(!st.can_apply_update(false, false, false, true));
+        assert!(st.begin_apply(true, false, false, false).is_none());
+        assert!(st.begin_apply(false, false, false, true).is_none());
         assert!(!st.installing);
 
         // 競合なしなら適用開始し、適用中は閉鎖・多重適用・手動確認をすべて抑止
-        let target = st.begin_apply(false, false, false).expect("begin apply");
+        let target = st
+            .begin_apply(false, false, false, false)
+            .expect("begin apply");
         assert_eq!(target.version, "0.15.0");
         assert!(st.installing);
         assert!(!st.can_dismiss_modal());
         assert!(!st.dismiss());
         assert!(!st.can_trigger_manual_check());
         assert!(!st.begin_check());
-        assert!(st.begin_apply(false, false, false).is_none());
+        assert!(st.begin_apply(false, false, false, false).is_none());
 
         // 適用失敗時は installing = false へ復帰し、モーダルを閉じられるようになる
         let err_notice = st.fail_apply("verify failed".to_string());
@@ -358,5 +377,31 @@ mod tests {
         focus.request_deferred_focus();
         focus.clear();
         assert!(!focus.take_deferred_focus(true));
+    }
+
+    /// UPL-05: `setup_open` 表示中の更新検出では更新モーダルを非アクティブに保ち、
+    /// ウィザード閉鎖後にアクティブ化および保留フォーカス要求の消費が可能になること。
+    #[test]
+    fn upl_05_setup_open_defers_update_modal_activation_and_preserves_focus_request() {
+        let mut st = UpdateState::default();
+        let mut focus = UpdateModalFocusState::default();
+
+        assert!(st.begin_check());
+        let (_, opened) =
+            st.finish_check_ok(UpdateCheckOrigin::Startup, Some(sample_update("0.15.0")));
+        assert!(opened);
+        focus.request_deferred_focus();
+
+        // SetupWizard 表示中は非アクティブであり、描画ガードにより needs_focus を破棄しない
+        let setup_open = true;
+        assert!(!is_update_modal_active(setup_open, st.is_modal_visible()));
+        assert!(focus.needs_focus);
+
+        // SetupWizard 閉鎖後に更新モーダルがアクティブになり、保留フォーカス要求を 1 回だけ消費できる
+        let setup_open = false;
+        let active = is_update_modal_active(setup_open, st.is_modal_visible());
+        assert!(active);
+        assert!(focus.take_deferred_focus(active));
+        assert!(!focus.take_deferred_focus(active));
     }
 }

@@ -83,7 +83,12 @@ impl ShellView {
             return;
         }
         self.update_modal_focus_state.clear();
-        window.blur();
+        if self.is_settings_modal_open() {
+            self.settings_leave_modal_focus_state.clear();
+            window.focus(&self.settings_leave_modal_focus);
+        } else {
+            window.blur();
+        }
         self.clear_all_text_input_marked_text(cx);
         cx.notify();
     }
@@ -94,6 +99,7 @@ impl ShellView {
             self.settings.saving,
             self.settings.mgmt.ops_busy,
             self.settings.mgmt.ops_dialog_open,
+            self.is_settings_modal_open(),
         ) else {
             return;
         };
@@ -173,6 +179,7 @@ impl ShellView {
             self.settings.saving,
             self.settings.mgmt.ops_busy,
             self.settings.mgmt.ops_dialog_open,
+            self.is_settings_modal_open(),
         );
         let e_dismiss = cx.entity().clone();
         let e_apply = cx.entity().clone();
