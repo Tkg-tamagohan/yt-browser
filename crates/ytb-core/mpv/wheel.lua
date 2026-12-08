@@ -18,11 +18,15 @@ local unmute_timer = nil
 local STEP_STATE_TIMEOUT = 1.0
 local STEP_POLL_INTERVAL = 0.05
 local stepping = false
+local step_from_paused = false
+local step_seq = 0
+local fenced_seq = 0
 local step_deadline = 0
 local step_timer = nil
 
 local function clear_stepping()
   stepping = false
+  step_from_paused = false
   step_deadline = 0
   if step_timer ~= nil then
     step_timer:kill()
@@ -39,20 +43,62 @@ mp.observe_property("pause", "bool", function(_, paused)
   end
 end)
 
-mp.register_event("seek", clear_stepping)
+-- FIFO 同一イベントキュー上の自己宛フェンスで、直前の frame-back-step 等に
+-- 由来する古い seek 通知と、ステップ開始後に割り込んだ後発 seek を区別する。
+mp.register_script_message("_yb_step_fence", function(seq_str)
+  local seq = tonumber(seq_str)
+  if seq ~= nil and seq > fenced_seq then
+    fenced_seq = seq
+  end
+end)
+
+mp.register_event("seek", function()
+  if not stepping or fenced_seq < step_seq then
+    return
+  end
+  -- 一時停止起点のステップ中に後発シークが割り込むと mpv は pause=false のまま
+  -- step_frames を 0 にリセットするため、一時停止状態を復元してから解除する。
+  if step_from_paused and not mp.get_property_bool("pause") then
+    mp.set_property_bool("pause", true)
+  end
+  clear_stepping()
+end)
+
 mp.register_event("end-file", clear_stepping)
 mp.register_event("file-loaded", clear_stepping)
 
 local function silent_step(cmd)
+  -- アイドル状態や映像出力チェーン不在（--vid=no / 音声のみ再生等）では
+  -- frame-step / frame-back-step が無作用で pause=false のまま返るため早期終了する。
+  if mp.get_property_number("frame-drop-count") == nil then
+    clear_stepping()
+    return
+  end
+  -- EOF 終端待機中（--keep-open=yes）の順送りは進めるフレームがなく、
+  -- pause=false への一瞬の遷移で連続ノッチが音量変更へ漏れるため早期終了する。
+  if cmd == "frame-step" and mp.get_property_bool("eof-reached") then
+    if mp.get_property_bool("pause") then
+      clear_stepping()
+    end
+    return
+  end
+
+  local was_paused = mp.get_property_bool("pause")
+  local can_enter_stepping = (cmd == "frame-step") or stepping
+  local next_from_paused = step_from_paused or was_paused
+
   if saved_mute == nil then
     saved_mute = mp.get_property_bool("mute") or false
   end
   mp.set_property_bool("mute", true)
   local ok = mp.command(cmd)
-  if not ok or mp.get_property_bool("pause") or mp.get_property_bool("eof-reached") then
+  if not ok or not can_enter_stepping or mp.get_property_bool("pause") or mp.get_property_bool("eof-reached") then
     clear_stepping()
   else
     stepping = true
+    step_from_paused = next_from_paused
+    step_seq = step_seq + 1
+    mp.commandv("script-message-to", mp.get_script_name(), "_yb_step_fence", tostring(step_seq))
     step_deadline = mp.get_time() + STEP_STATE_TIMEOUT
     -- 1ms 未満で pause: true -> false -> true が完結して observe_property が
     -- 統合された場合でも取りこぼさないよう、stepping 中だけ軽量に再確認する。
