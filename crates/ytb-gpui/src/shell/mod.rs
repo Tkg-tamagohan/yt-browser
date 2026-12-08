@@ -26,8 +26,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, prelude::*, px, AnyWindowHandle, Context, Entity, FocusHandle, Focusable, IntoElement,
-    MouseButton, Render, ScrollHandle, SharedString, Subscription, Task, Window, WindowHandle,
+    div, img, prelude::*, px, AnyWindowHandle, Context, Entity, FocusHandle, Focusable,
+    IntoElement, MouseButton, Render, ScrollHandle, SharedString, Subscription, Task, Window,
+    WindowHandle,
 };
 use serde::Deserialize;
 use tokio::runtime::Handle as TokioHandle;
@@ -81,6 +82,7 @@ use crate::logic::settings_mgmt::{
 };
 use crate::logic::shortcuts::{LibraryShortcutTab, ShortcutRowKey};
 use crate::logic::updater::{UpdateModalFocusState, UpdateState};
+use crate::nav_icons::{self, nav_icon_source};
 use crate::pages::chat_popup::ChatPopupView;
 use crate::pages::feed::{
     render_feed_dropdown_overlay, FeedDropdownCallbacks, FeedPageState, FEED_NARROW_BREAKPOINT_PX,
@@ -120,6 +122,21 @@ impl NavTab {
             NavTab::Search => "nav.search",
             NavTab::Library => "nav.library",
             NavTab::Settings => "nav.settings",
+        }
+    }
+
+    fn icon_path(self, active: bool) -> &'static str {
+        match (self, active) {
+            (NavTab::Play, false) => nav_icons::PLAYER,
+            (NavTab::Play, true) => nav_icons::PLAYER_FILLED,
+            (NavTab::Feed, false) => nav_icons::FEED,
+            (NavTab::Feed, true) => nav_icons::FEED_FILLED,
+            (NavTab::Search, false) => nav_icons::SEARCH,
+            (NavTab::Search, true) => nav_icons::SEARCH_FILLED,
+            (NavTab::Library, false) => nav_icons::LIBRARY,
+            (NavTab::Library, true) => nav_icons::LIBRARY_FILLED,
+            (NavTab::Settings, false) => nav_icons::SETTINGS,
+            (NavTab::Settings, true) => nav_icons::SETTINGS_FILLED,
         }
     }
 }
@@ -1415,36 +1432,44 @@ impl ShellView {
         let theme = self.theme;
         let lang = self.lang;
 
-        let mut nav_items = div().flex().items_center().gap_2().flex_shrink_0();
+        let mut nav_items = div().flex().items_center().gap_4().flex_shrink_0();
         for tab in NavTab::ALL {
             let active = self.active_tab == tab;
             let label = t(lang, tab.label_key()).to_string();
+            let group_name = match tab {
+                NavTab::Play => "nav-tab-play",
+                NavTab::Feed => "nav-tab-feed",
+                NavTab::Search => "nav-tab-search",
+                NavTab::Library => "nav-tab-library",
+                NavTab::Settings => "nav-tab-settings",
+            };
+            let icon = img(nav_icon_source(tab.icon_path(active)))
+                .w(px(16.0))
+                .h(px(16.0))
+                .flex_shrink_0()
+                .opacity(if active { 1.0 } else { 0.88 })
+                .group_hover(group_name, |s| s.opacity(1.0));
             nav_items = nav_items.child(
                 div()
                     .id(("ytb-nav", tab as usize))
-                    .px_4()
-                    .py_1p5()
-                    .rounded_md()
+                    .group(group_name)
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
                     .text_sm()
                     .whitespace_nowrap()
                     .cursor_pointer()
-                    .bg(if active {
-                        theme.bg_highlight
-                    } else {
-                        theme.bg_panel
-                    })
-                    .border_1()
-                    .border_color(if active { theme.accent } else { theme.border })
                     .text_color(if active {
                         theme.nav_active_fg
                     } else {
                         theme.fg_muted
                     })
                     .when(active, |el| el.font_weight(gpui::FontWeight::SEMIBOLD))
-                    .hover(move |s| s.bg(theme.bg_hover).text_color(theme.fg))
+                    .when(!active, |el| el.hover(move |s| s.text_color(theme.fg)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.request_switch_tab(tab, window, cx);
                     }))
+                    .child(icon)
                     .child(label),
             );
         }
@@ -1457,50 +1482,52 @@ impl ShellView {
         } else {
             t(lang, "nav.queue").to_string()
         };
+        let queue_icon_path = if queue_open {
+            nav_icons::QUEUE_FILLED
+        } else {
+            nav_icons::QUEUE
+        };
+        let queue_icon = img(nav_icon_source(queue_icon_path))
+            .w(px(16.0))
+            .h(px(16.0))
+            .flex_shrink_0()
+            .opacity(if queue_open { 1.0 } else { 0.88 })
+            .group_hover("nav-tab-queue", |s| s.opacity(1.0));
         let queue_btn = div()
             .id("ytb-nav-queue")
-            .px_3()
-            .py_1p5()
-            .rounded_md()
+            .group("nav-tab-queue")
+            .flex()
+            .items_center()
+            .gap(px(6.0))
             .text_sm()
             .whitespace_nowrap()
             .flex_shrink_0()
             .cursor_pointer()
-            .bg(if queue_open {
-                theme.bg_highlight
-            } else {
-                theme.bg_panel
-            })
-            .border_1()
-            .border_color(if queue_open {
-                theme.accent
-            } else {
-                theme.border
-            })
             .text_color(if queue_open {
                 theme.nav_active_fg
             } else {
                 theme.fg_muted
             })
             .when(queue_open, |el| el.font_weight(gpui::FontWeight::SEMIBOLD))
-            .hover(move |s| s.bg(theme.bg_hover).text_color(theme.fg))
+            .when(!queue_open, |el| el.hover(move |s| s.text_color(theme.fg)))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.toggle_queue_panel(cx);
                 cx.notify();
             }))
+            .child(queue_icon)
             .child(queue_label);
 
         div()
             .w_full()
-            .px_4()
-            .py_2()
+            .px_6()
+            .py_3()
             .bg(theme.bg_panel)
             .border_b_1()
             .border_color(theme.border)
             .flex()
             .items_center()
             .justify_between()
-            .gap_2()
+            .gap_4()
             .child(nav_items)
             .child(queue_btn)
     }
