@@ -43,6 +43,7 @@ RequestExecutionLevel user
 !endif
 !ifndef START_MENU_SHORTCUT
   !define START_MENU_SHORTCUT "$SMPROGRAMS\${APP_NAME}.lnk"
+  !define CLEANUP_LEGACY_START_MENU_SUBDIR
 !endif
 
 Name "${APP_NAME}"
@@ -52,7 +53,7 @@ InstallDirRegKey HKCU "${UNINSTALL_REG_KEY}" "InstallLocation"
 BrandingText "${APP_NAME} ${APP_VERSION}"
 
 !ifdef SIGN_UNINST_SCRIPT
-  !uninstfinalize 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${SIGN_UNINST_SCRIPT}" "%1"'
+  !uninstfinalize 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${SIGN_UNINST_SCRIPT}" "%1"' = 0
 !endif
 
 !include "MUI2.nsh"
@@ -108,7 +109,7 @@ FunctionEnd
 Section "Install"
   SetOutPath "$INSTDIR"
 
-  ; 既存バイナリのロック解放待機（/UPDATE 時は最大 15 秒 = 30 回 x 500ms）
+  ; 既存バイナリのロック確認（/UPDATE 時は最大 15 秒 = 30 回 x 500ms 待機、非 /UPDATE 時は即中断）
   ${If} ${FileExists} "$INSTDIR\${APP_EXE_NAME}"
     ${If} $IsUpdate == "1"
       StrCpy $R2 0
@@ -126,35 +127,60 @@ Section "Install"
         ${EndIf}
         Sleep 500
       ${Loop}
+    ${Else}
+      ClearErrors
+      FileOpen $R1 "$INSTDIR\${APP_EXE_NAME}" a
+      ${If} ${Errors}
+        DetailPrint "Existing ${APP_EXE_NAME} is still running."
+        Abort "Existing ${APP_EXE_NAME} is still running. Please close it and try again."
+      ${EndIf}
+      FileClose $R1
     ${EndIf}
 
     ; 上書き失敗時のロールバック用に既存バイナリを退避する
     Delete "$INSTDIR\${APP_EXE_NAME}.bak"
+    ${If} ${FileExists} "$INSTDIR\${APP_EXE_NAME}.bak"
+      Abort "Existing ${APP_EXE_NAME}.bak is locked. Please close ${APP_EXE_NAME} and try again."
+    ${EndIf}
     ClearErrors
     Rename "$INSTDIR\${APP_EXE_NAME}" "$INSTDIR\${APP_EXE_NAME}.bak"
-    ${IfNot} ${Errors}
-      StrCpy $HadBackup "1"
+    ${If} ${Errors}
+      Abort "Failed to back up existing ${APP_EXE_NAME}."
     ${EndIf}
+    StrCpy $HadBackup "1"
   ${EndIf}
 
-  SetOverwrite on
+  ; SetOverwrite try を指定し、/S サイレント実行時の書込失敗でも即 Abort せず
+  ; ${If} ${Errors} のロールバック分岐へ確実に到達させる（異常中断時は .onInstFailed でも復元）
+  SetOverwrite try
   ClearErrors
   File "/oname=${APP_EXE_NAME}" "${APP_EXE}"
   ${If} ${Errors}
     ${If} $HadBackup == "1"
       Delete "$INSTDIR\${APP_EXE_NAME}"
+      ClearErrors
       Rename "$INSTDIR\${APP_EXE_NAME}.bak" "$INSTDIR\${APP_EXE_NAME}"
+      ${IfNot} ${Errors}
+        StrCpy $HadBackup "0"
+      ${EndIf}
     ${EndIf}
     Abort "Failed to write ${APP_EXE_NAME} to $INSTDIR."
   ${EndIf}
+  SetOverwrite on
 
   ${If} $HadBackup == "1"
     Delete "$INSTDIR\${APP_EXE_NAME}.bak"
+    StrCpy $HadBackup "0"
   ${EndIf}
 
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
   CreateShortcut "${START_MENU_SHORTCUT}" "$INSTDIR\${APP_EXE_NAME}" "" "$INSTDIR\${APP_EXE_NAME}" 0
+!ifdef CLEANUP_LEGACY_START_MENU_SUBDIR
+  ; 旧版がサブフォルダにショートカットを作成していた場合の残骸のみ空フォルダ条件で整理する
+  Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"
+  RMDir "$SMPROGRAMS\${APP_NAME}"
+!endif
 
   ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
   IntFmt $0 "0x%08X" $0
@@ -177,13 +203,47 @@ Function .onInstSuccess
   ${EndIf}
 FunctionEnd
 
+Function .onInstFailed
+  ${If} $HadBackup == "1"
+    ${If} ${FileExists} "$INSTDIR\${APP_EXE_NAME}.bak"
+      Delete "$INSTDIR\${APP_EXE_NAME}"
+      Rename "$INSTDIR\${APP_EXE_NAME}.bak" "$INSTDIR\${APP_EXE_NAME}"
+    ${EndIf}
+    StrCpy $HadBackup "0"
+  ${EndIf}
+FunctionEnd
+
 Section "Uninstall"
   ; ユーザーデータ（%APPDATA%\io.github.tkg-tamagohan.yt-browser）および
   ; ログ（%LOCALAPPDATA%\io.github.tkg-tamagohan.yt-browser\logs）は既定で一切削除しない。
+  ; 実行中バイナリが残ったままアンインストーラやレジストリだけ消える状態を防ぐため、
+  ; 本体削除の成功を確認してからアンインストーラ・ショートカット・登録を削除する。
+  ${If} ${FileExists} "$INSTDIR\${APP_EXE_NAME}"
+    ClearErrors
+    FileOpen $R1 "$INSTDIR\${APP_EXE_NAME}" a
+    ${If} ${Errors}
+      DetailPrint "Existing ${APP_EXE_NAME} is still running."
+      Abort "Existing ${APP_EXE_NAME} is still running. Please close it and try again."
+    ${EndIf}
+    FileClose $R1
+  ${EndIf}
+
   Delete "$INSTDIR\${APP_EXE_NAME}"
+  ${If} ${FileExists} "$INSTDIR\${APP_EXE_NAME}"
+    Abort "Failed to delete ${APP_EXE_NAME}. Please close it and try again."
+  ${EndIf}
+
   Delete "$INSTDIR\${APP_EXE_NAME}.bak"
+  ${If} ${FileExists} "$INSTDIR\${APP_EXE_NAME}.bak"
+    Abort "Failed to delete ${APP_EXE_NAME}.bak. Please close ${APP_EXE_NAME} and try again."
+  ${EndIf}
+
   Delete "$INSTDIR\uninstall.exe"
   Delete "${START_MENU_SHORTCUT}"
+!ifdef CLEANUP_LEGACY_START_MENU_SUBDIR
+  Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"
+  RMDir "$SMPROGRAMS\${APP_NAME}"
+!endif
   RMDir "$INSTDIR"
 
   DeleteRegKey HKCU "${UNINSTALL_REG_KEY}"

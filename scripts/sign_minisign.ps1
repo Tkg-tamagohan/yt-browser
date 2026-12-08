@@ -25,6 +25,7 @@ $ErrorActionPreference = 'Stop'
 $MINISIGN_VERSION = '0.12'
 $MINISIGN_URL = "https://github.com/jedisct1/minisign/releases/download/$MINISIGN_VERSION/minisign-$MINISIGN_VERSION-win64.zip"
 $MINISIGN_ZIP_SHA256 = '37B600344E20C19314B2E82813DB2BFDCC408B77B876F7727889DBD46D539479'
+$MINISIGN_EXE_SHA256 = '5535BE9E4E123831EBE6EF324AAFE9DDE507015C176191F9E20C3AD60567F9E1'
 
 $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 $workDir = ''
@@ -94,10 +95,16 @@ try {
         }
         $minisignExe = (Resolve-Path -LiteralPath $MinisignPath).ProviderPath
     } else {
-        $cmd = Get-Command 'minisign.exe' -ErrorAction SilentlyContinue
-        if ($null -ne $cmd -and -not [string]::IsNullOrWhiteSpace($cmd.Source)) {
-            $minisignExe = $cmd.Source
-        } else {
+        $cmd = Get-Command 'minisign.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -ne $cmd -and -not [string]::IsNullOrWhiteSpace($cmd.Source) -and (Test-Path -LiteralPath $cmd.Source -PathType Leaf)) {
+            $pathHash = (Get-FileHash -LiteralPath $cmd.Source -Algorithm SHA256).Hash.ToUpperInvariant()
+            if ($pathHash -eq $MINISIGN_EXE_SHA256) {
+                $minisignExe = $cmd.Source
+            } else {
+                Write-Warning "PATH 上の minisign.exe ($($cmd.Source)) は期待 SHA-256 と一致しないため使用せず、ピン留め済み公式バイナリを取得します。"
+            }
+        }
+        if ([string]::IsNullOrWhiteSpace($minisignExe)) {
             $zipPath = Join-Path $workDir "minisign-$MINISIGN_VERSION-win64.zip"
             $extractDir = Join-Path $workDir 'minisign-bin'
             Write-Host "公式 minisign $MINISIGN_VERSION (win64) を取得・SHA-256 検証します..."
@@ -111,6 +118,10 @@ try {
             $candidate = Join-Path $extractDir 'minisign-win64\x86_64\minisign.exe'
             if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
                 throw "展開した minisign アーカイブ内に x86_64\minisign.exe が見つかりません。"
+            }
+            $exeHash = (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash.ToUpperInvariant()
+            if ($exeHash -ne $MINISIGN_EXE_SHA256) {
+                throw "展開した minisign.exe の SHA-256 が一致しません (actual=$exeHash, expected=$MINISIGN_EXE_SHA256)。"
             }
             $minisignExe = $candidate
         }

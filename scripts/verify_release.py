@@ -41,10 +41,10 @@ def verify_dist(repo: str, tag: str, dist: Path) -> None:
     if not version:
         fail(f"タグが不正です: {tag!r}")
 
-    # 1. 禁止ファイルの残存チェック（仕様決定 AK）
+    # 1. 禁止ファイルの残存チェック（仕様決定 AK + 廃止済み Linux 配布形式）
     forbidden = sorted(
         p.name for p in dist.iterdir()
-        if p.is_file() and p.suffix in {".msi", ".sig"}
+        if p.is_file() and p.suffix.lower() in {".msi", ".sig", ".appimage", ".deb", ".rpm"}
     )
     if forbidden:
         fail(f"配布除外ファイルが dist に残っています: {', '.join(forbidden)}")

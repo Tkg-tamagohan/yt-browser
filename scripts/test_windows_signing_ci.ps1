@@ -579,7 +579,7 @@ function global:Import-PfxCertificate {
         }
         Write-Host "[WIN-SIGN-11] OK (非管理者ローカル): -TrustCertPath の管理者権限必須チェックを確認 (実ストア登録・削除は管理者 CI ランナーで実行)"
     }
-    # WIN-SIGN-12: sign_minisign.ps1 の未設定・不正形式拒否（および minisign.exe 利用可能時の実署名検証）
+    # WIN-SIGN-12: sign_minisign.ps1 の未設定・不正形式拒否・BOM なし入力・Base64 .sig 生成・異常終了時 cleanup 検証
     $msPayload = Join-Path $sandbox 'minisign_payload.bin'
     [System.IO.File]::WriteAllText($msPayload, 'yt-browser-minisign-test', $utf8NoBom)
     $msSigOut = Join-Path $sandbox 'minisign_payload.bin.sig'
@@ -605,11 +605,114 @@ function global:Import-PfxCertificate {
     if ($res12b.ExitCode -eq 0) {
         throw "[WIN-SIGN-12] sign_minisign.ps1 が不正形式の鍵で成功しました。"
     }
-    $leftoverMs = @(Get-ChildItem -LiteralPath $isolatedRunnerTemp -Filter 'minisign-*' -Directory -ErrorAction SilentlyContinue)
-    if ($leftoverMs.Count -gt 0) {
-        throw "[WIN-SIGN-12] sign_minisign.ps1 異常終了後に一時ディレクトリ minisign-* が残存しています。"
+
+    # 実署名パス（$workDir / signing.key / stdin.in / Base64 .sig / finally 削除）をオフライン決定論的に検証するモック CLI
+    $mockMinisignExe = Join-Path $sandbox 'mock_minisign.exe'
+    $mockMinisignSrc = @'
+using System;
+using System.IO;
+using System.Text;
+
+public class YtBrowserMockMinisign {
+    public static int Main(string[] args) {
+        bool hasS = false;
+        bool hasH = false;
+        string keyPath = null;
+        string msgPath = null;
+        string sigPath = null;
+        for (int i = 0; i < args.Length; i++) {
+            string a = args[i];
+            if (a == "-S") { hasS = true; }
+            else if (a == "-H") { hasH = true; }
+            else if (a == "-s") { if (i + 1 < args.Length) { keyPath = args[++i]; } }
+            else if (a == "-m") { if (i + 1 < args.Length) { msgPath = args[++i]; } }
+            else if (a == "-x") { if (i + 1 < args.Length) { sigPath = args[++i]; } }
+        }
+        if (!hasS || !hasH || string.IsNullOrEmpty(keyPath) || string.IsNullOrEmpty(msgPath) || string.IsNullOrEmpty(sigPath)) {
+            Console.Error.WriteLine("missing required minisign arguments");
+            return 2;
+        }
+        if (!File.Exists(keyPath) || !File.Exists(msgPath)) {
+            Console.Error.WriteLine("missing key or target file");
+            return 3;
+        }
+        byte[] stdinBytes;
+        using (var ms = new MemoryStream()) {
+            using (var s = Console.OpenStandardInput()) {
+                s.CopyTo(ms);
+            }
+            stdinBytes = ms.ToArray();
+        }
+        if (stdinBytes.Length >= 3) {
+            if (stdinBytes[0] == 0xEF) {
+                if (stdinBytes[1] == 0xBB) {
+                    if (stdinBytes[2] == 0xBF) {
+                        Console.Error.WriteLine("UTF-8 BOM detected on stdin");
+                        return 4;
+                    }
+                }
+            }
+        }
+        string expectedPw = Environment.GetEnvironmentVariable("MOCK_MINISIGN_EXPECT_PW") ?? "";
+        string actualStdin = Encoding.UTF8.GetString(stdinBytes);
+        if (actualStdin != expectedPw + "\n") {
+            Console.Error.WriteLine("unexpected stdin password payload");
+            return 5;
+        }
+        string mode = Environment.GetEnvironmentVariable("MOCK_MINISIGN_MODE") ?? "ok";
+        if (mode == "fail") {
+            Console.Error.WriteLine("simulated minisign failure after key material write");
+            return 1;
+        }
+        string fakeSig = "untrusted comment: signature from mock minisign\nRWMockSignatureLine2==\ntrusted comment: timestamp:1\nMockGlobalSignatureLine4==\n";
+        File.WriteAllText(sigPath, fakeSig, new UTF8Encoding(false));
+        return 0;
     }
-    Write-Host "[WIN-SIGN-12] OK: sign_minisign.ps1 の未設定・不正形式拒否と一時領域残存ゼロを確認"
+}
+'@
+    Add-Type -TypeDefinition $mockMinisignSrc -OutputAssembly $mockMinisignExe -OutputType ConsoleApplication
+    $validMockKey = "untrusted comment: minisign encrypted secret key`nRWRMockKeyBodyLine2==`n"
+    $validMockKeyB64 = [Convert]::ToBase64String($utf8NoBom.GetBytes($validMockKey))
+
+    $res12c = Invoke-PsScript -ScriptPath $minisignScript -ScriptArgs @('-TargetFile', $msPayload, '-OutputSigFile', $msSigOut, '-MinisignPath', $mockMinisignExe) -EnvOverrides @{
+        TAURI_SIGNING_PRIVATE_KEY          = $validMockKeyB64
+        TAURI_SIGNING_PRIVATE_KEY_PASSWORD = 'mock-pass-123'
+        MOCK_MINISIGN_EXPECT_PW            = 'mock-pass-123'
+        MOCK_MINISIGN_MODE                 = 'ok'
+        RUNNER_TEMP                        = $isolatedRunnerTemp
+    }
+    if ($res12c.ExitCode -ne 0) {
+        throw "[WIN-SIGN-12] モック minisign 正常署名に失敗しました: $($res12c.Output)"
+    }
+    if (-not (Test-Path -LiteralPath $msSigOut -PathType Leaf)) {
+        throw "[WIN-SIGN-12] 署名ファイル $msSigOut が生成されていません。"
+    }
+    $decodedSigText = $utf8NoBom.GetString([Convert]::FromBase64String(([System.IO.File]::ReadAllText($msSigOut, $utf8NoBom)).Trim()))
+    if ($decodedSigText -notmatch '^untrusted comment: signature from mock minisign\nRWMockSignatureLine2==\ntrusted comment: timestamp:1\nMockGlobalSignatureLine4==\n$') {
+        throw "[WIN-SIGN-12] Base64 デコードした .sig 内容が期待と一致しません: $decodedSigText"
+    }
+    $leftoverMsOk = @(Get-ChildItem -LiteralPath $isolatedRunnerTemp -Filter 'minisign-*' -Directory -ErrorAction SilentlyContinue)
+    if ($leftoverMsOk.Count -gt 0) {
+        throw "[WIN-SIGN-12] sign_minisign.ps1 正常終了後に一時ディレクトリ minisign-* が残存しています。"
+    }
+
+    # 秘密鍵・パスワード一時ファイル作成後に minisign が失敗した場合でも finally が minisign-* を完全掃除すること
+    $msSigFail = Join-Path $sandbox 'minisign_payload_fail.sig'
+    $res12d = Invoke-PsScript -ScriptPath $minisignScript -ScriptArgs @('-TargetFile', $msPayload, '-OutputSigFile', $msSigFail, '-MinisignPath', $mockMinisignExe) -EnvOverrides @{
+        TAURI_SIGNING_PRIVATE_KEY          = $validMockKeyB64
+        TAURI_SIGNING_PRIVATE_KEY_PASSWORD = 'mock-pass-123'
+        MOCK_MINISIGN_EXPECT_PW            = 'mock-pass-123'
+        MOCK_MINISIGN_MODE                 = 'fail'
+        RUNNER_TEMP                        = $isolatedRunnerTemp
+    }
+    if ($res12d.ExitCode -eq 0) {
+        throw "[WIN-SIGN-12] モック minisign の異常終了時に sign_minisign.ps1 が成功しました。"
+    }
+    $leftoverMsFail = @(Get-ChildItem -LiteralPath $isolatedRunnerTemp -Filter 'minisign-*' -Directory -ErrorAction SilentlyContinue)
+    if ($leftoverMsFail.Count -gt 0) {
+        throw "[WIN-SIGN-12] sign_minisign.ps1 の秘密鍵書込後エラーで一時ディレクトリ minisign-* が残存しています。"
+    }
+    Write-Host "[WIN-SIGN-12] OK: sign_minisign.ps1 の拒否・BOM なし入力・Base64 .sig 生成・秘密一時領域掃除を確認"
 } finally {
     if (Test-Path -LiteralPath $sandbox) {
         Remove-Item -LiteralPath $sandbox -Recurse -Force -ErrorAction SilentlyContinue

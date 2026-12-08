@@ -1497,7 +1497,7 @@ def check_rust_module_cycles(src_dir: Path | None = None) -> Findings:
 # ---------------------------------------------------------------------------
 
 _SKILL_PATH_REF_RE = re.compile(
-    r"(?<![A-Za-z0-9_.-])((?:scripts|docs|crates|extension|installer)[/\\][A-Za-z0-9_.*\\/-]+)"
+    r"(?<![A-Za-z0-9_.-])((?:scripts|docs|src-tauri|crates|extension|installer)[/\\][A-Za-z0-9_.*\\/-]+)"
 )
 _EXTERNAL_URL_RE = re.compile(r"https?://[^\s)\]>\"'`]+")
 

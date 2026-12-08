@@ -674,18 +674,13 @@ class TestBumpAndReleaseScripts(unittest.TestCase):
             _create_valid_dist(dist)
             verify_release.verify_dist("owner/yt-browser", "v1.2.3", dist)
 
-            # .sig や .msi の残存で失敗
-            leftover = dist / "foo.sig"
-            leftover.write_bytes(b"secret?")
-            with self.assertRaises(SystemExit):
-                verify_release.verify_dist("owner/yt-browser", "v1.2.3", dist)
-            leftover.unlink()
-
-            msi = dist / "app.msi"
-            msi.write_bytes(b"msi")
-            with self.assertRaises(SystemExit):
-                verify_release.verify_dist("owner/yt-browser", "v1.2.3", dist)
-            msi.unlink()
+            # .sig / .msi / 廃止済み Linux 形式 (.AppImage/.deb/.rpm) の残存で失敗
+            for bad_name in ("foo.sig", "app.msi", "yt-browser.AppImage", "yt-browser.deb", "yt-browser.rpm"):
+                bad_file = dist / bad_name
+                bad_file.write_bytes(b"forbidden")
+                with self.assertRaises(SystemExit, msg=f"{bad_name} が拒否されなかった"):
+                    verify_release.verify_dist("owner/yt-browser", "v1.2.3", dist)
+                bad_file.unlink()
 
             # 拡張 zip へのテスト混入で失敗
             _create_valid_dist(
@@ -3243,6 +3238,8 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
         minisign_ps1 = ps_texts["sign_minisign.ps1"]
         for token in (
             "MINISIGN_ZIP_SHA256",
+            "MINISIGN_EXE_SHA256",
+            "-CommandType Application",
             "-RedirectStandardInput",
             "Remove-SecretFile",
             "} finally {",
@@ -3257,6 +3254,9 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
             "RequestExecutionLevel user",
             "$LOCALAPPDATA\\${APP_NAME}",
             "!uninstfinalize",
+            "' = 0",
+            "SetOverwrite try",
+            "Function .onInstFailed",
             '"/UPDATE"',
             '"/R"',
             "QuietUninstallString",
@@ -3266,6 +3266,16 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
         uninstall_sec = nsi_text.split('Section "Uninstall"', 1)[1]
         self.assertNotIn("RMDir /r", uninstall_sec)
         self.assertNotIn("$APPDATA", uninstall_sec)
+        self.assertIn("FileOpen", uninstall_sec)
+        self.assertIn('Abort "Failed to delete ${APP_EXE_NAME}', uninstall_sec)
+
+        for token in (
+            "node --test extension/shared.test.js",
+            'endswith(".AppImage")',
+            'endswith(".deb")',
+            'endswith(".rpm")',
+        ):
+            self.assertIn(token, release_yml, f"release.yml に {token} がありません")
 
         verify_ps1 = ps_texts["verify_windows_signature.ps1"]
         self.assertIn("Hash of file \\(sha256\\)", verify_ps1)
