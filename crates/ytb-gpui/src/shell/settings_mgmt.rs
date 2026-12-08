@@ -211,6 +211,7 @@ impl ShellView {
                             .mgmt
                             .blocked
                             .retain(|b| b.channel_id != channel_id);
+                        view.search.session.blocked_channels.remove(&channel_id);
                         // 世代更新＋最新一覧を再取得し、先行 WAL 読取失効による新規ブロック行欠落を防ぐ
                         view.settings_load_blocked(cx);
                         let display_title = if title.trim().is_empty() {
@@ -811,6 +812,12 @@ impl ShellView {
             self.library_refresh_all(cx);
         } else {
             self.library_refresh_playlists(cx);
+        }
+
+        // 常駐 `/search` が初期化済みなら playlists 等置換後の行アクション状態を再同期する
+        // （`data_import` は `blocked_channels` テーブルを変更しないためセッション内ブロック集合は維持する）
+        if self.search.session.initialized {
+            self.refresh_search_video_actions(cx);
         }
 
         // `/` 稼働中プレイヤーカードのチャンネル購読状態と関連動画行アクションを再同期する

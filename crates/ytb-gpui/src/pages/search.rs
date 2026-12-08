@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use gpui::{
-    div, prelude::*, px, AnyElement, App, Entity, Focusable, FontWeight, IntoElement, SharedString,
+    div, prelude::*, px, AnyElement, App, Entity, Focusable, IntoElement, SharedString,
     UniformListScrollHandle, Window,
 };
 use ytb_core::model::{SearchPage, SearchResult, VideoRef};
@@ -628,14 +628,6 @@ pub fn render_search_page(
         .flex()
         .flex_col()
         .gap_3()
-        .child(
-            div()
-                .text_lg()
-                .font_weight(FontWeight::BOLD)
-                .text_color(theme.fg_strong)
-                .flex_shrink_0()
-                .child(t(lang, "search.title").to_string()),
-        )
         .child(search_form);
 
     if !session.pagination.results.is_empty() {

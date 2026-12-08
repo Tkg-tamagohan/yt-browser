@@ -8,6 +8,7 @@ use gpui::{
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, Window,
 };
 
+use crate::i18n::{sponsor_action_label, sponsor_category_label, t, Language};
 use crate::logic::format::fmt_duration;
 use crate::logic::seek::{
     position_for_ratio, ratio_for_position, ratio_from_pointer_x, seek_target_for_key,
@@ -26,6 +27,7 @@ pub enum SeekBarEvent {
 pub struct SeekBar {
     focus_handle: FocusHandle,
     theme: Theme,
+    lang: Language,
     position: f64,
     duration: f64,
     segments: Vec<SponsorSegment>,
@@ -39,10 +41,11 @@ pub struct SeekBar {
 impl EventEmitter<SeekBarEvent> for SeekBar {}
 
 impl SeekBar {
-    pub fn new(cx: &mut Context<Self>, theme: Theme, show_segments: bool) -> Self {
+    pub fn new(cx: &mut Context<Self>, theme: Theme, lang: Language, show_segments: bool) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
             theme,
+            lang,
             position: 0.0,
             duration: 0.0,
             segments: Vec::new(),
@@ -66,6 +69,11 @@ impl SeekBar {
         self.duration = duration;
         self.theme = theme;
         self.show_segments = show_segments;
+        cx.notify();
+    }
+
+    pub fn set_lang(&mut self, lang: Language, cx: &mut Context<Self>) {
+        self.lang = lang;
         cx.notify();
     }
 
@@ -171,10 +179,10 @@ impl Render for SeekBar {
                         return format!(
                             "{} · SponsorBlock: {} ({}–{}, {})",
                             fmt_duration(sec),
-                            seg.category,
+                            sponsor_category_label(self.lang, &seg.category),
                             fmt_duration(seg.start),
                             fmt_duration(seg.end),
-                            seg.action
+                            sponsor_action_label(self.lang, &seg.action)
                         );
                     }
                 }
@@ -321,7 +329,11 @@ impl Render for SeekBar {
                     .child(format!(
                         "{} / {}",
                         fmt_duration(shown_pos),
-                        fmt_duration(self.duration)
+                        if self.duration > 0.0 {
+                            fmt_duration(self.duration)
+                        } else {
+                            t(self.lang, "player.noDuration").to_string()
+                        }
                     ))
                     .when_some(tooltip_text, |el, tip| {
                         el.child(div().text_xs().text_color(theme.accent).child(tip))

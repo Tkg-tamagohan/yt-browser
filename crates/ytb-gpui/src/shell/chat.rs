@@ -346,7 +346,9 @@ impl ShellView {
                         // 窓作成に失敗した場合は登録済みリソースを対称ロールバックする
                         view.popup_registry.unregister_popup(&vid_for_task);
                         view.chat_poller.release(&vid_for_task, POPUP_CONSUMER);
-                        let msg = format!("ポップアップ窓の作成に失敗: {e}");
+                        let err_str = e.to_string();
+                        let msg =
+                            t_fmt(view.lang, "chat.popup.openFailed", &[("message", &err_str)]);
                         view.push_toast(
                             t_fmt(view.lang, "player.error", &[("message", &msg)]),
                             ToastKind::Danger,

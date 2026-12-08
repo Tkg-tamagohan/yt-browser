@@ -18,7 +18,7 @@ pub fn toggle(
     } else {
         theme.bg_subtle
     };
-    let thumb_bg = if checked { theme.on_warn } else { theme.fg };
+    let thumb_bg = if checked { theme.on_accent } else { theme.fg };
 
     let track = div()
         .w(px(36.0))

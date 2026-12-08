@@ -9266,6 +9266,7 @@ dependencies = [
 name = "ytb-gpui"
 version = "0.14.0"
 dependencies = [
+ "embed-resource",
  "gpui",
  "open",
  "reqwest",

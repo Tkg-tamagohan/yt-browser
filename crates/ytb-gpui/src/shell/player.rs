@@ -209,7 +209,7 @@ impl ShellView {
                 need_desc_fetch = true;
             }
         } else {
-            let seek_bar = cx.new(|cx| SeekBar::new(cx, theme, show_segments));
+            let seek_bar = cx.new(|cx| SeekBar::new(cx, theme, self.lang, show_segments));
             seek_bar.update(cx, |sb, cx| {
                 sb.update_state(state.position, state.duration, theme, show_segments, cx);
                 if let Some(segs) = cached_segments {
@@ -248,6 +248,9 @@ impl ShellView {
                 },
             );
             need_channel_fetch = true;
+            if !self.audio_devices_loaded && !self.audio_devices_loading {
+                self.refresh_audio_devices(cx);
+            }
         }
 
         self.reconcile_chat_panel_on_player_state(
@@ -270,6 +273,51 @@ impl ShellView {
             let q_fx = self.queue_store.on_player_media_title(&vid, &title);
             self.apply_queue_effects(q_fx, cx);
         }
+    }
+
+    pub(super) fn refresh_audio_devices(&mut self, cx: &mut Context<Self>) {
+        self.audio_devices_req = self.audio_devices_req.wrapping_add(1);
+        let req = self.audio_devices_req;
+        self.audio_devices_loading = true;
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { ytb_core::mpv::list_audio_devices().await })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.audio_devices_req != req {
+                    return;
+                }
+                view.audio_devices_loading = false;
+                match res {
+                    Ok(Ok(devs)) => {
+                        view.audio_devices = devs;
+                        view.audio_devices_loaded = true;
+                    }
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        tracing::warn!(error = %msg, "mpv 音声出力デバイス一覧の取得に失敗");
+                        view.push_toast(
+                            t_fmt(view.lang, "player.audioDevice.failed", &[("message", &msg)]),
+                            ToastKind::Warn,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        tracing::warn!(error = %msg, "mpv 音声出力デバイス取得タスクに失敗");
+                        view.push_toast(
+                            t_fmt(view.lang, "player.audioDevice.failed", &[("message", &msg)]),
+                            ToastKind::Warn,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn send_player_action(
@@ -1079,6 +1127,108 @@ impl ShellView {
             ));
         }
 
+        // 音声出力先選択群（FR-32）
+        let current_audio = if st.audio_device.is_empty() {
+            "auto"
+        } else {
+            st.audio_device.as_str()
+        };
+        let mut audio_row = div().flex().flex_wrap().items_center().gap_1().child(
+            div()
+                .text_xs()
+                .text_color(theme.fg_muted)
+                .child(format!("{}:", t(lang, "player.audioDevice"))),
+        );
+        let has_auto = self.audio_devices.iter().any(|d| d.name == "auto");
+        if !has_auto {
+            audio_row = audio_row.child(button(
+                SharedString::from(format!("p-{instance_id}-adev-auto")),
+                t(lang, "player.audioDevice.auto"),
+                if current_audio == "auto" {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Ghost
+                },
+                false,
+                theme,
+                cx.listener(move |this, _, _, cx| {
+                    this.send_player_action(
+                        instance_id,
+                        PlayerAction::AudioDevice {
+                            device: "auto".to_string(),
+                        },
+                        cx,
+                    );
+                }),
+            ));
+        }
+        for (idx, dev) in self.audio_devices.iter().enumerate() {
+            let active = current_audio == dev.name;
+            let dev_name = dev.name.clone();
+            let label = if dev.name == "auto" {
+                t(lang, "player.audioDevice.auto").to_string()
+            } else if !dev.description.trim().is_empty() {
+                dev.description.clone()
+            } else {
+                dev.name.clone()
+            };
+            audio_row = audio_row.child(button(
+                SharedString::from(format!("p-{instance_id}-adev-{idx}")),
+                label,
+                if active {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Ghost
+                },
+                false,
+                theme,
+                cx.listener(move |this, _, _, cx| {
+                    this.send_player_action(
+                        instance_id,
+                        PlayerAction::AudioDevice {
+                            device: dev_name.clone(),
+                        },
+                        cx,
+                    );
+                }),
+            ));
+        }
+        let current_in_list =
+            current_audio == "auto" || self.audio_devices.iter().any(|d| d.name == current_audio);
+        if !current_in_list {
+            let current_name = current_audio.to_string();
+            audio_row = audio_row.child(button(
+                SharedString::from(format!("p-{instance_id}-adev-current")),
+                current_name.clone(),
+                ButtonVariant::Primary,
+                false,
+                theme,
+                cx.listener(move |this, _, _, cx| {
+                    this.send_player_action(
+                        instance_id,
+                        PlayerAction::AudioDevice {
+                            device: current_name.clone(),
+                        },
+                        cx,
+                    );
+                }),
+            ));
+        }
+        audio_row = audio_row.child(button(
+            SharedString::from(format!("p-{instance_id}-adev-refresh")),
+            if self.audio_devices_loading {
+                t(lang, "player.audioDevice.loading")
+            } else {
+                t(lang, "player.audioDevice.refresh")
+            },
+            ButtonVariant::Ghost,
+            self.audio_devices_loading,
+            theme,
+            cx.listener(|this, _, _, cx| {
+                this.refresh_audio_devices(cx);
+            }),
+        ));
+
         // プレイヤーカード拡張ボタン群（キュー・ループ・A-B・ブックマーク・関連動画・ライブチャット）
         let loop_mode = self.queue_store.loop_mode(instance_id);
         let ab_state = self.ab_store.state_for(instance_id, &st.video_id);
@@ -1110,9 +1260,7 @@ impl ShellView {
                         .queue_store
                         .queue_key_of_instance(instance_id)
                         .unwrap_or(None);
-                    this.queue_store.panel_selected = target_key;
-                    this.queue_store.panel_side_tab = None;
-                    this.queue_store.panel_open = true;
+                    this.open_queue_panel_for_key(target_key, cx);
                     cx.notify();
                 }),
             ))
@@ -1228,6 +1376,9 @@ impl ShellView {
                                     .text_xs()
                                     .text_color(theme.fg_muted)
                                     .child(status_label)
+                                    .when(st.fps.is_finite() && st.fps > 0.0, |el| {
+                                        el.child(format!("{:.0} fps", st.fps))
+                                    })
                                     .when(st.pip, |el| {
                                         el.child(
                                             div()
@@ -1367,6 +1518,7 @@ impl ShellView {
             .child(speed_row)
             .child(quality_row)
             .child(sub_row)
+            .child(audio_row)
             // PiP・前面化・スクショ・リンクコピー・概要欄
             .child(
                 div()

@@ -26,8 +26,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, prelude::*, px, AnyWindowHandle, Context, Entity, FocusHandle, Focusable, IntoElement,
-    MouseButton, Render, ScrollHandle, SharedString, Subscription, Task, Window, WindowHandle,
+    div, img, prelude::*, px, AnyWindowHandle, Context, Entity, FocusHandle, Focusable,
+    IntoElement, MouseButton, Render, ScrollHandle, SharedString, Subscription, Task, Window,
+    WindowHandle,
 };
 use serde::Deserialize;
 use tokio::runtime::Handle as TokioHandle;
@@ -42,8 +43,8 @@ use ytb_core::innertube::InnerTube;
 use ytb_core::livewait::LiveWaitPoller;
 use ytb_core::metaresolve::MetaResolver;
 use ytb_core::model::{
-    DepStatus, FeedItem, LiveWait, PlayerState, PlayingChannel, Playlist, VideoBookmark, VideoRef,
-    WatchHistory, YtDlpStatus,
+    AudioDevice, DepStatus, FeedItem, LiveWait, PlayerState, PlayingChannel, Playlist,
+    VideoBookmark, VideoRef, WatchHistory, YtDlpStatus,
 };
 use ytb_core::mpv::{pip_default_enabled, PlayerManager, SETTING_PIP_DEFAULT};
 use ytb_core::ports::{EventSink, MonitorProvider, NotifierPort};
@@ -67,10 +68,11 @@ use crate::components::video_row::ThumbnailTracker;
 use crate::i18n::{t, t_fmt, Language};
 use crate::image_cache::ImageCache;
 use crate::logic::ab::AbStore;
+use crate::logic::bookmark::BookmarkEditState;
 use crate::logic::chat::ChatBufferState;
 use crate::logic::deeplink::{OpenTarget, SeqDeduper};
 use crate::logic::feed::FeedKindFilter;
-use crate::logic::queue::{ArmTarget, PersistJob, QueueKey, QueueStore};
+use crate::logic::queue::{ArmTarget, PersistJob, QueueKey, QueueStore, SavePlaylistInputState};
 use crate::logic::seek::SponsorSegment;
 use crate::logic::settings::{
     ui_confirm_unsaved_enabled, UnsavedLeaveModalFocusState, SETTING_UI_CONFIRM_UNSAVED,
@@ -80,6 +82,7 @@ use crate::logic::settings_mgmt::{
 };
 use crate::logic::shortcuts::{LibraryShortcutTab, ShortcutRowKey};
 use crate::logic::updater::{UpdateModalFocusState, UpdateState};
+use crate::nav_icons::{self, nav_icon_source};
 use crate::pages::chat_popup::ChatPopupView;
 use crate::pages::feed::{
     render_feed_dropdown_overlay, FeedDropdownCallbacks, FeedPageState, FEED_NARROW_BREAKPOINT_PX,
@@ -121,6 +124,21 @@ impl NavTab {
             NavTab::Settings => "nav.settings",
         }
     }
+
+    fn icon_path(self, active: bool) -> &'static str {
+        match (self, active) {
+            (NavTab::Play, false) => nav_icons::PLAYER,
+            (NavTab::Play, true) => nav_icons::PLAYER_FILLED,
+            (NavTab::Feed, false) => nav_icons::FEED,
+            (NavTab::Feed, true) => nav_icons::FEED_FILLED,
+            (NavTab::Search, false) => nav_icons::SEARCH,
+            (NavTab::Search, true) => nav_icons::SEARCH_FILLED,
+            (NavTab::Library, false) => nav_icons::LIBRARY,
+            (NavTab::Library, true) => nav_icons::LIBRARY_FILLED,
+            (NavTab::Settings, false) => nav_icons::SETTINGS,
+            (NavTab::Settings, true) => nav_icons::SETTINGS_FILLED,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -142,6 +160,14 @@ struct SponsorSkippedEvent {
 #[serde(rename_all = "camelCase")]
 struct PlayerIdEvent {
     instance_id: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlayerRestartedEvent {
+    instance_id: u32,
+    #[serde(default)]
+    attempt: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -345,6 +371,10 @@ pub struct ShellView {
     chat_popups: Arc<Mutex<HashMap<String, WindowHandle<ChatPopupView>>>>,
     chat_popup_opening: HashSet<String>,
     pip_tile_busy: bool,
+    audio_devices: Vec<AudioDevice>,
+    audio_devices_loaded: bool,
+    audio_devices_loading: bool,
+    audio_devices_req: u64,
 
     // deep link 重複排除・初期化待機キュー
     deeplink_dedup: SeqDeduper,
@@ -362,8 +392,7 @@ pub struct ShellView {
     persist_in_flight: bool,
     persist_drain_waiters: Vec<oneshot::Sender<()>>,
     queue_starting: HashSet<QueueKey>,
-    save_playlist_open: bool,
-    save_playlist_busy: bool,
+    save_playlist: SavePlaylistInputState,
     save_playlist_input: Entity<TextInput>,
 
     ab_store: AbStore,
@@ -371,9 +400,7 @@ pub struct ShellView {
 
     bookmarks: Vec<VideoBookmark>,
     bookmarks_req: u64,
-    bookmark_editing_id: Option<i64>,
-    bookmark_edit_gen: u64,
-    bookmark_label_saving: bool,
+    bookmark_edit: BookmarkEditState,
     bookmark_label_input: Entity<TextInput>,
 
     live_waits: Vec<LiveWait>,
@@ -604,7 +631,7 @@ impl ShellView {
                     this.submit_save_queue_as_playlist(cx);
                 }
                 TextInputEvent::Cancel => {
-                    this.save_playlist_open = false;
+                    this.close_save_playlist_input(cx);
                     cx.notify();
                 }
                 TextInputEvent::Focus => {
@@ -625,8 +652,7 @@ impl ShellView {
                     this.commit_bookmark_label_edit(cx);
                 }
                 TextInputEvent::Cancel => {
-                    this.bookmark_editing_id = None;
-                    this.bookmark_edit_gen = this.bookmark_edit_gen.wrapping_add(1);
+                    this.cancel_bookmark_label_edit(cx);
                     cx.notify();
                 }
                 TextInputEvent::Focus => {
@@ -917,6 +943,10 @@ impl ShellView {
             chat_popups: Arc::new(Mutex::new(HashMap::new())),
             chat_popup_opening: HashSet::new(),
             pip_tile_busy: false,
+            audio_devices: Vec::new(),
+            audio_devices_loaded: false,
+            audio_devices_loading: false,
+            audio_devices_req: 0,
             deeplink_dedup: SeqDeduper::new(),
             queue_init_done: false,
             pending_queue_deeplinks: Vec::new(),
@@ -930,16 +960,13 @@ impl ShellView {
             persist_in_flight: false,
             persist_drain_waiters: Vec::new(),
             queue_starting: HashSet::new(),
-            save_playlist_open: false,
-            save_playlist_busy: false,
+            save_playlist: SavePlaylistInputState::default(),
             save_playlist_input,
             ab_store: AbStore::new(),
             ab_in_flight: HashSet::new(),
             bookmarks: Vec::new(),
             bookmarks_req: 0,
-            bookmark_editing_id: None,
-            bookmark_edit_gen: 0,
-            bookmark_label_saving: false,
+            bookmark_edit: BookmarkEditState::default(),
             bookmark_label_input,
             live_waits: Vec::new(),
             live_waits_req: 0,
@@ -1159,6 +1186,11 @@ impl ShellView {
         self.search.sync_theme_and_lang(self.theme, lang, cx);
         self.library.sync_theme_and_lang(self.theme, lang, cx);
         self.settings.sync_theme_and_lang(self.theme, lang, cx);
+        for entry in self.cards.values() {
+            entry.seek_bar.update(cx, |sb, cx| {
+                sb.set_lang(lang, cx);
+            });
+        }
         cx.notify();
     }
 
@@ -1295,8 +1327,19 @@ impl ShellView {
                     return;
                 }
                 view.deps_loading = false;
-                if let Ok(list) = res {
-                    view.deps_list = list;
+                match res {
+                    Ok(list) => {
+                        view.deps_list = list;
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        tracing::warn!(error = %msg, "依存ツールの確認タスクに失敗");
+                        view.push_toast(
+                            t_fmt(view.lang, "deps.loadFailed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
                 }
                 cx.notify();
             });
@@ -1389,36 +1432,49 @@ impl ShellView {
         let theme = self.theme;
         let lang = self.lang;
 
-        let mut nav_items = div().flex().items_center().gap_1().flex_shrink_0();
+        let mut nav_items = div().flex().items_center().gap_4().flex_shrink_0();
         for tab in NavTab::ALL {
             let active = self.active_tab == tab;
             let label = t(lang, tab.label_key()).to_string();
+            let group_name = match tab {
+                NavTab::Play => "nav-tab-play",
+                NavTab::Feed => "nav-tab-feed",
+                NavTab::Search => "nav-tab-search",
+                NavTab::Library => "nav-tab-library",
+                NavTab::Settings => "nav-tab-settings",
+            };
+            let icon = img(nav_icon_source(tab.icon_path(active)))
+                .w(px(16.0))
+                .h(px(16.0))
+                .flex_shrink_0()
+                .opacity(if active { 1.0 } else { 0.88 })
+                .group_hover(group_name, |s| s.opacity(1.0));
             nav_items = nav_items.child(
                 div()
                     .id(("ytb-nav", tab as usize))
-                    .px_2p5()
-                    .py_1()
-                    .rounded_md()
-                    .text_xs()
+                    .group(group_name)
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_sm()
                     .whitespace_nowrap()
                     .cursor_pointer()
-                    .bg(if active {
-                        theme.bg_highlight
+                    .text_color(if active {
+                        theme.nav_active_fg
                     } else {
-                        theme.bg_panel
+                        theme.fg_muted
                     })
-                    .border_1()
-                    .border_color(if active { theme.accent } else { theme.border })
-                    .text_color(if active { theme.fg } else { theme.fg_muted })
-                    .hover(move |s| s.bg(theme.bg_hover).text_color(theme.fg))
+                    .when(active, |el| el.font_weight(gpui::FontWeight::SEMIBOLD))
+                    .when(!active, |el| el.hover(move |s| s.text_color(theme.fg)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.request_switch_tab(tab, window, cx);
                     }))
+                    .child(icon)
                     .child(label),
             );
         }
 
-        // 共通ナビのキュー入口（一時キュー件数バッジ付きトグル）
+        // 共通ナビのキュー入口（右端配置・一時キュー件数バッジ付きトグル）
         let temp_count = self.queue_store.temp_queue().items.len();
         let queue_open = self.queue_store.panel_open;
         let queue_label = if temp_count > 0 {
@@ -1426,59 +1482,54 @@ impl ShellView {
         } else {
             t(lang, "nav.queue").to_string()
         };
-        nav_items = nav_items.child(
-            div()
-                .id("ytb-nav-queue")
-                .px_2p5()
-                .py_1()
-                .rounded_md()
-                .text_xs()
-                .whitespace_nowrap()
-                .cursor_pointer()
-                .bg(if queue_open {
-                    theme.bg_highlight
-                } else {
-                    theme.bg_panel
-                })
-                .border_1()
-                .border_color(if queue_open {
-                    theme.accent
-                } else {
-                    theme.border
-                })
-                .text_color(if queue_open { theme.fg } else { theme.fg_muted })
-                .hover(move |s| s.bg(theme.bg_hover).text_color(theme.fg))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.queue_store.panel_open = !this.queue_store.panel_open;
-                    if !this.queue_store.panel_open {
-                        this.save_playlist_open = false;
-                        this.bookmark_editing_id = None;
-                    }
-                    cx.notify();
-                }))
-                .child(queue_label),
-        );
+        let queue_icon_path = if queue_open {
+            nav_icons::QUEUE_FILLED
+        } else {
+            nav_icons::QUEUE
+        };
+        let queue_icon = img(nav_icon_source(queue_icon_path))
+            .w(px(16.0))
+            .h(px(16.0))
+            .flex_shrink_0()
+            .opacity(if queue_open { 1.0 } else { 0.88 })
+            .group_hover("nav-tab-queue", |s| s.opacity(1.0));
+        let queue_btn = div()
+            .id("ytb-nav-queue")
+            .group("nav-tab-queue")
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .text_sm()
+            .whitespace_nowrap()
+            .flex_shrink_0()
+            .cursor_pointer()
+            .text_color(if queue_open {
+                theme.nav_active_fg
+            } else {
+                theme.fg_muted
+            })
+            .when(queue_open, |el| el.font_weight(gpui::FontWeight::SEMIBOLD))
+            .when(!queue_open, |el| el.hover(move |s| s.text_color(theme.fg)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_queue_panel(cx);
+                cx.notify();
+            }))
+            .child(queue_icon)
+            .child(queue_label);
 
         div()
             .w_full()
-            .px_3()
-            .py_2()
+            .px_6()
+            .py_3()
             .bg(theme.bg_panel)
             .border_b_1()
             .border_color(theme.border)
             .flex()
             .items_center()
             .justify_between()
-            .gap_2()
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(theme.fg)
-                    .whitespace_nowrap()
-                    .flex_shrink_0()
-                    .child("yt-browser"),
-            )
+            .gap_4()
             .child(nav_items)
+            .child(queue_btn)
     }
 
     fn render_deps_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1582,8 +1633,10 @@ impl Render for ShellView {
         let vp_w = f32::from(viewport.width);
         let vp_h = f32::from(viewport.height);
         let feed_wide = self.active_tab == NavTab::Feed && vp_w >= FEED_NARROW_BREAKPOINT_PX;
-        let fixed_scroll =
-            feed_wide || self.active_tab == NavTab::Search || self.active_tab == NavTab::Library;
+        let fixed_scroll = feed_wide
+            || self.active_tab == NavTab::Search
+            || self.active_tab == NavTab::Library
+            || self.active_tab == NavTab::Settings;
 
         let body = match self.active_tab {
             NavTab::Play => self.render_play_tab(cx).into_any_element(),

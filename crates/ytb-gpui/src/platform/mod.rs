@@ -481,6 +481,47 @@ pub fn bring_hwnd_to_front(hwnd: isize) {
 #[cfg(not(windows))]
 pub fn bring_hwnd_to_front(_hwnd: isize) {}
 
+/// 実行ファイル埋め込みアイコン（`IDI_ICON = 1`）を指定ウィンドウの `ICON_BIG` / `ICON_SMALL` へ適用する。
+///
+/// `gpui 0.2.2` は `WNDCLASSW.hIcon` へ ID 1 を自動ロードするが、16x16 タイトルバー用
+/// `ICON_SMALL` を明示適用することでタスクバー・タイトルバー双方を最適解像度で表示する。
+#[cfg(windows)]
+pub fn apply_app_icon_to_hwnd(hwnd: isize) {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, LoadImageW, SendMessageW, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_SHARED,
+        SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_SETICON,
+    };
+
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let hinst = GetModuleHandleW(std::ptr::null());
+        if hinst.is_null() {
+            return;
+        }
+        let h = hwnd as HWND;
+        let icon_res_id = std::ptr::without_provenance::<u16>(1);
+        let big_w = GetSystemMetrics(SM_CXICON);
+        let big_h = GetSystemMetrics(SM_CYICON);
+        let big_icon = LoadImageW(hinst, icon_res_id, IMAGE_ICON, big_w, big_h, LR_SHARED);
+        if !big_icon.is_null() {
+            SendMessageW(h, WM_SETICON, ICON_BIG as WPARAM, big_icon as LPARAM);
+        }
+        let sm_w = GetSystemMetrics(SM_CXSMICON);
+        let sm_h = GetSystemMetrics(SM_CYSMICON);
+        let sm_icon = LoadImageW(hinst, icon_res_id, IMAGE_ICON, sm_w, sm_h, LR_SHARED);
+        if !sm_icon.is_null() {
+            SendMessageW(h, WM_SETICON, ICON_SMALL as WPARAM, sm_icon as LPARAM);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn apply_app_icon_to_hwnd(_hwnd: isize) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

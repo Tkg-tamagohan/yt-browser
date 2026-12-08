@@ -573,48 +573,35 @@ pub fn render_settings_page(
     let has_pending_apply = state.pending_quality_apply.is_some();
     let visible = filter_section_ids(&state.filter_query, lang);
 
-    let mut page = div()
+    let mut header = div()
+        .flex_shrink_0()
         .flex()
         .flex_col()
-        .gap(px(metrics.row_gap + 6.0))
-        .pb_6();
+        .gap(px(metrics.row_gap));
 
-    // ---- 画面見出し＋節検索バー ----
+    // ---- 節検索バー ----
     let filter_clear_disabled = state.filter_query.is_empty();
     let on_clear_filter = cb.on_clear_filter.clone();
-    page = page.child(
+    header = header.child(
         div()
             .flex()
-            .flex_col()
+            .items_center()
             .gap_2()
-            .child(
-                div()
-                    .text_base()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(theme.fg_strong)
-                    .child(t(lang, "settings.title").to_string()),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().flex_1().min_w_0().child(state.filter_input.clone()))
-                    .child(button(
-                        "settings-filter-clear",
-                        t(lang, "settings.filter.clear"),
-                        ButtonVariant::Default,
-                        filter_clear_disabled,
-                        theme,
-                        move |_, win, cx| on_clear_filter(win, cx),
-                    )),
-            ),
+            .child(div().flex_1().min_w_0().child(state.filter_input.clone()))
+            .child(button(
+                "settings-filter-clear",
+                t(lang, "settings.filter.clear"),
+                ButtonVariant::Default,
+                filter_clear_disabled,
+                theme,
+                move |_, win, cx| on_clear_filter(win, cx),
+            )),
     );
 
     // ---- 読込エラーバナー（未初期化時のみ表示・再読込導線付き） ----
     if let Some(err_msg) = &state.load_error {
         let on_reload = cb.on_reload.clone();
-        page = page.child(
+        header = header.child(
             div()
                 .p(px(pad))
                 .rounded_md()
@@ -719,7 +706,13 @@ pub fn render_settings_page(
         );
 
     if has_changes {
-        let mut diff_list = div().flex().flex_col().gap_1();
+        let mut diff_list = div()
+            .id("settings-changes-diff")
+            .max_h(px(140.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_1();
         for item in &changes {
             let mut line = div()
                 .text_xs()
@@ -750,7 +743,18 @@ pub fn render_settings_page(
         }
         unsaved_bar = unsaved_bar.child(diff_list);
     }
-    page = page.child(unsaved_bar);
+    header = header.child(unsaved_bar);
+
+    let mut page = div()
+        .id("settings-sections-scroll")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .pr_1()
+        .flex()
+        .flex_col()
+        .gap(px(metrics.row_gap + 6.0))
+        .pb_6();
 
     // ---- 検索 0 件時 ----
     if visible.is_empty() {
@@ -765,7 +769,15 @@ pub fn render_settings_page(
                 .text_color(theme.fg_muted)
                 .child(t(lang, "settings.filter.noMatch").to_string()),
         );
-        return page.into_any_element();
+        return div()
+            .size_full()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(metrics.row_gap))
+            .child(header)
+            .child(page)
+            .into_any_element();
     }
 
     // ---- 1. quality（画質） ----
@@ -1861,7 +1873,15 @@ pub fn render_settings_page(
         page = page.child(card);
     }
 
-    page.into_any_element()
+    div()
+        .size_full()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .gap(px(metrics.row_gap))
+        .child(header)
+        .child(page)
+        .into_any_element()
 }
 
 /// 未保存離脱確認モーダルを描画する。
@@ -1884,7 +1904,7 @@ pub fn render_unsaved_leave_modal(
         .gap_1()
         .max_h(px(180.0))
         .overflow_y_scroll();
-    for item in changes.iter().take(12) {
+    for item in changes {
         summary = summary.child(div().text_xs().text_color(theme.fg).child(format!(
             "[{}] {}: {} → {}",
             item.section_label, item.field_label, item.before_text, item.after_text

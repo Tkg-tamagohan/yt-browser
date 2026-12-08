@@ -70,6 +70,7 @@ pub struct TextInput {
     marked_range: Option<Range<usize>>,
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
+    scroll_x: Pixels,
     is_selecting: bool,
     disabled: bool,
     masked: bool,
@@ -89,6 +90,7 @@ impl TextInput {
             marked_range: None,
             last_layout: None,
             last_bounds: None,
+            scroll_x: px(0.0),
             is_selecting: false,
             disabled: false,
             masked: false,
@@ -106,6 +108,7 @@ impl TextInput {
         self.selected_range = len..len;
         self.selection_reversed = false;
         self.marked_range = None;
+        self.scroll_x = px(0.0);
         cx.notify();
     }
 
@@ -352,7 +355,7 @@ impl TextInput {
             if position.y > bounds.bottom() {
                 return self.content.len();
             }
-            let masked_idx = line.closest_index_for_x(position.x - bounds.left());
+            let masked_idx = line.closest_index_for_x(position.x - bounds.left() + self.scroll_x);
             return masked_byte_to_content_byte(self.content.as_ref(), masked_idx);
         }
         if line.text != self.content {
@@ -367,7 +370,7 @@ impl TextInput {
         resolve_mouse_offset(
             self.content.as_ref(),
             line.text.as_ref(),
-            line.closest_index_for_x(position.x - bounds.left()),
+            line.closest_index_for_x(position.x - bounds.left() + self.scroll_x),
             self.cursor_offset(),
         )
     }
@@ -517,11 +520,12 @@ impl EntityInputHandler for TextInput {
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let range = self.range_from_utf16(&range_utf16);
+        let clamped_start = clamp_to_char_boundary(self.content.as_ref(), range.start);
+        let clamped_end = clamp_to_char_boundary(self.content.as_ref(), range.end);
+        let is_zero_origin = self.content.is_empty() || (clamped_start == 0 && clamped_end == 0);
         let last_layout = self.last_layout.as_ref();
         let (start_x, end_x) = if self.masked {
-            let start = clamp_to_char_boundary(self.content.as_ref(), range.start);
-            let end = clamp_to_char_boundary(self.content.as_ref(), range.end);
-            if self.content.is_empty() || (start == 0 && end == 0) {
+            if is_zero_origin {
                 (px(0.0), px(0.0))
             } else {
                 let line = last_layout?;
@@ -529,8 +533,8 @@ impl EntityInputHandler for TextInput {
                 if line.text.as_ref() != expected {
                     return None;
                 }
-                let ms = content_byte_to_masked_byte(self.content.as_ref(), start);
-                let me = content_byte_to_masked_byte(self.content.as_ref(), end);
+                let ms = content_byte_to_masked_byte(self.content.as_ref(), clamped_start);
+                let me = content_byte_to_masked_byte(self.content.as_ref(), clamped_end);
                 (line.x_for_index(ms), line.x_for_index(me))
             }
         } else {
@@ -541,9 +545,16 @@ impl EntityInputHandler for TextInput {
                 |idx| last_layout.map_or(px(0.0), |line| line.x_for_index(idx)),
             )?
         };
+        let (vis_start_x, vis_end_x) = apply_scroll_to_ime_bounds_x(
+            start_x,
+            end_x,
+            self.scroll_x,
+            bounds.size.width,
+            is_zero_origin,
+        );
         Some(Bounds::from_corners(
-            point(bounds.left() + start_x, bounds.top()),
-            point(bounds.left() + end_x, bounds.bottom()),
+            point(bounds.left() + vis_start_x, bounds.top()),
+            point(bounds.left() + vis_end_x, bounds.bottom()),
         ))
     }
 
@@ -560,14 +571,14 @@ impl EntityInputHandler for TextInput {
             if last_layout.text.as_ref() != expected {
                 return None;
             }
-            let masked_idx = last_layout.index_for_x(line_point.x)?;
+            let masked_idx = last_layout.index_for_x(line_point.x + self.scroll_x)?;
             let utf8_index = masked_byte_to_content_byte(self.content.as_ref(), masked_idx);
             return Some(self.offset_to_utf16(utf8_index));
         }
         if last_layout.text != self.content {
             return None;
         }
-        let utf8_index = last_layout.index_for_x(line_point.x)?;
+        let utf8_index = last_layout.index_for_x(line_point.x + self.scroll_x)?;
         Some(self.offset_to_utf16(utf8_index))
     }
 }
@@ -580,6 +591,7 @@ struct PrepaintState {
     line: Option<ShapedLine>,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
+    scroll_x: Pixels,
 }
 
 impl IntoElement for TextElement {
@@ -631,6 +643,7 @@ impl Element for TextElement {
         let theme = input.theme;
         let disabled = input.disabled;
         let masked = input.masked;
+        let prev_scroll_x = input.scroll_x;
         let style = window.text_style();
 
         let (display_text, text_color) = if content.is_empty() {
@@ -700,6 +713,17 @@ impl Element for TextElement {
             .shape_line(display_text, font_size, &runs, None);
 
         let cursor_pos = line.x_for_index(map_idx(cursor));
+        let scroll_x = if content.is_empty() {
+            px(0.0)
+        } else {
+            compute_horizontal_scroll_offset(
+                prev_scroll_x,
+                cursor_pos,
+                line.width,
+                bounds.size.width,
+            )
+        };
+        let visible_w = bounds.size.width.max(px(0.0));
         let mut selection_color = theme.accent;
         selection_color.a = 0.28;
         let (selection, cursor_quad) = if disabled {
@@ -709,24 +733,22 @@ impl Element for TextElement {
                 None,
                 Some(fill(
                     Bounds::new(
-                        point(bounds.left() + cursor_pos, bounds.top()),
+                        point(bounds.left() + cursor_pos - scroll_x, bounds.top()),
                         size(px(2.0), bounds.bottom() - bounds.top()),
                     ),
                     theme.accent,
                 )),
             )
         } else {
+            let sel_start = (line.x_for_index(map_idx(selected_range.start)) - scroll_x)
+                .clamp(px(0.0), visible_w);
+            let sel_end = (line.x_for_index(map_idx(selected_range.end)) - scroll_x)
+                .clamp(px(0.0), visible_w);
             (
                 Some(fill(
                     Bounds::from_corners(
-                        point(
-                            bounds.left() + line.x_for_index(map_idx(selected_range.start)),
-                            bounds.top(),
-                        ),
-                        point(
-                            bounds.left() + line.x_for_index(map_idx(selected_range.end)),
-                            bounds.bottom(),
-                        ),
+                        point(bounds.left() + sel_start, bounds.top()),
+                        point(bounds.left() + sel_end, bounds.bottom()),
                     ),
                     selection_color,
                 )),
@@ -737,6 +759,7 @@ impl Element for TextElement {
             line: Some(line),
             cursor: cursor_quad,
             selection,
+            scroll_x,
         }
     }
 
@@ -765,15 +788,22 @@ impl Element for TextElement {
             window.paint_quad(selection);
         }
         if let Some(line) = prepaint.line.take() {
-            let _ = line.paint(bounds.origin, window.line_height(), window, cx);
+            let _ = line.paint(
+                point(bounds.origin.x - prepaint.scroll_x, bounds.origin.y),
+                window.line_height(),
+                window,
+                cx,
+            );
             if !disabled && focus_handle.is_focused(window) {
                 if let Some(cursor) = prepaint.cursor.take() {
                     window.paint_quad(cursor);
                 }
             }
+            let scroll_x = prepaint.scroll_x;
             self.input.update(cx, |input, _cx| {
                 input.last_layout = Some(line);
                 input.last_bounds = Some(bounds);
+                input.scroll_x = scroll_x;
             });
         }
     }
@@ -793,6 +823,8 @@ impl Render for TextInput {
         div()
             .flex()
             .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .key_context("YtbTextInput")
             .track_focus(&self.focus_handle)
             .cursor(if self.disabled {
@@ -833,9 +865,15 @@ impl Render for TextInput {
                 theme.fg_strong
             })
             .line_height(px(22.0))
-            .child(TextElement {
-                input: cx.entity().clone(),
-            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(TextElement {
+                        input: cx.entity().clone(),
+                    }),
+            )
     }
 }
 
@@ -843,6 +881,49 @@ impl Focusable for TextInput {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
     }
+}
+
+const CARET_WIDTH_PX: f32 = 2.0;
+
+/// キャレットが可視幅 `[scroll_x, scroll_x + visible_width]` 内に収まるよう
+/// 水平スクロールオフセットを計算する。
+fn compute_horizontal_scroll_offset(
+    current_scroll_x: Pixels,
+    cursor_x: Pixels,
+    text_width: Pixels,
+    visible_width: Pixels,
+) -> Pixels {
+    let caret_w = px(CARET_WIDTH_PX);
+    if visible_width <= px(0.0) || text_width + caret_w <= visible_width {
+        return px(0.0);
+    }
+    let max_scroll = (text_width + caret_w - visible_width).max(px(0.0));
+    let mut scroll = current_scroll_x.clamp(px(0.0), max_scroll);
+    if cursor_x < scroll {
+        scroll = cursor_x;
+    } else if cursor_x + caret_w > scroll + visible_width {
+        scroll = (cursor_x + caret_w - visible_width).max(px(0.0));
+    }
+    scroll.clamp(px(0.0), max_scroll)
+}
+
+/// `bounds_for_range` の X オフセットへ水平スクロールを適用し、可視枠内へクランプする。
+/// 空欄または `0..0`（`is_zero_origin == true`）時は左端 `(px(0.0), px(0.0))` を維持する。
+fn apply_scroll_to_ime_bounds_x(
+    start_x: Pixels,
+    end_x: Pixels,
+    scroll_x: Pixels,
+    visible_width: Pixels,
+    is_zero_origin: bool,
+) -> (Pixels, Pixels) {
+    if is_zero_origin {
+        return (px(0.0), px(0.0));
+    }
+    let max_x = visible_width.max(px(0.0));
+    (
+        (start_x - scroll_x).clamp(px(0.0), max_x),
+        (end_x - scroll_x).clamp(px(0.0), max_x),
+    )
 }
 
 /// 任意文字列 `s` における UTF-16 オフセットを UTF-8 バイト境界へ変換する。
@@ -1144,5 +1225,50 @@ mod tests {
         assert_eq!(masked_byte_to_content_byte(s, 3), 8);
         assert_eq!(masked_byte_to_content_byte(s, 4), 9);
         assert_eq!(masked_byte_to_content_byte(s, 99), 9);
+    }
+
+    /// TI-07: 長文入力時の水平スクロール追従クランプと IME 候補窓 X 座標クランプを検証する。
+    #[test]
+    fn ti_07_horizontal_scroll_tracks_caret_and_clamps_ime_bounds() {
+        // 枠内に収まる場合は常に 0 へ戻る
+        assert_eq!(
+            compute_horizontal_scroll_offset(px(40.0), px(80.0), px(100.0), px(200.0)),
+            px(0.0)
+        );
+        // 枠幅 200px に対しテキスト 320px、キャレット末尾 320px で右端へ追従（キャレット幅 2px 込み）
+        assert_eq!(
+            compute_horizontal_scroll_offset(px(0.0), px(320.0), px(320.0), px(200.0)),
+            px(122.0)
+        );
+        // 既存のスクロール範囲内のキャレット移動ではスクロールを維持
+        assert_eq!(
+            compute_horizontal_scroll_offset(px(122.0), px(200.0), px(320.0), px(200.0)),
+            px(122.0)
+        );
+        // 左端を超えてキャレットが戻った場合は左へ追従
+        assert_eq!(
+            compute_horizontal_scroll_offset(px(122.0), px(60.0), px(320.0), px(200.0)),
+            px(60.0)
+        );
+        // 削除でテキストが短くなった場合は max_scroll へ巻き戻る
+        assert_eq!(
+            compute_horizontal_scroll_offset(px(122.0), px(220.0), px(240.0), px(200.0)),
+            px(42.0)
+        );
+
+        // 0..0 または空欄時は scroll_x に依存せず左端 (0, 0) を維持
+        assert_eq!(
+            apply_scroll_to_ime_bounds_x(px(0.0), px(0.0), px(122.0), px(200.0), true),
+            (px(0.0), px(0.0))
+        );
+        // 非ゼロ範囲は scroll_x を減算して [0, visible_width] にクランプ
+        assert_eq!(
+            apply_scroll_to_ime_bounds_x(px(280.0), px(320.0), px(122.0), px(200.0), false),
+            (px(158.0), px(198.0))
+        );
+        assert_eq!(
+            apply_scroll_to_ime_bounds_x(px(50.0), px(400.0), px(122.0), px(200.0), false),
+            (px(0.0), px(200.0))
+        );
     }
 }

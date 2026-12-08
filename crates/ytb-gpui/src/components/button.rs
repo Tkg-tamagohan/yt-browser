@@ -28,7 +28,7 @@ pub fn button(
         ButtonVariant::Primary => (
             theme.accent_strong,
             theme.accent,
-            theme.on_warn,
+            theme.on_accent,
             theme.accent_strong,
         ),
         ButtonVariant::Danger => (
@@ -62,7 +62,7 @@ pub fn button(
         .child(label.into());
 
     if disabled {
-        base.opacity(0.45)
+        base.opacity(0.55)
     } else {
         base.cursor_pointer()
             .hover(move |s| s.bg(hover_bg))

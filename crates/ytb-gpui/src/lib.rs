@@ -5,6 +5,7 @@ pub mod components;
 pub mod i18n;
 pub mod image_cache;
 pub mod logic;
+pub mod nav_icons;
 pub mod pages;
 pub mod platform;
 mod shell;
@@ -488,70 +489,78 @@ pub fn run() {
     };
 
     let init_slot = std::sync::Mutex::new(Some(shell_init));
-    Application::new().run(move |cx| {
-        components::bind_keys(cx);
-        let main_window_handle: Rc<Cell<Option<AnyWindowHandle>>> = Rc::new(Cell::new(None));
-        let closing_children: Rc<Cell<bool>> = Rc::new(Cell::new(false));
-        let main_for_close = Rc::clone(&main_window_handle);
-        let closing_for_close = Rc::clone(&closing_children);
-        cx.on_window_closed(move |cx| {
-            // メインウィンドウ閉鎖時は開いている全チャットポップアップを確実に閉鎖し、
-            // 最終 geometry を確定保存してからアプリを終了する
-            if let Some(main_h) = main_for_close.get() {
-                if !cx.windows().contains(&main_h) && !closing_for_close.get() {
-                    closing_for_close.set(true);
-                    for h in cx.windows() {
-                        if let Some(popup_h) = h.downcast::<pages::chat_popup::ChatPopupView>() {
-                            let _ = popup_h.update(cx, |view, window, _cx| {
-                                view.finalize_cleanup_with_bounds(window);
-                                window.remove_window();
-                            });
-                        } else {
-                            let _ = h.update(cx, |_, window, _| {
-                                window.remove_window();
-                            });
+    Application::new()
+        .with_assets(nav_icons::NavIconAssets)
+        .run(move |cx| {
+            components::bind_keys(cx);
+            let main_window_handle: Rc<Cell<Option<AnyWindowHandle>>> = Rc::new(Cell::new(None));
+            let closing_children: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+            let main_for_close = Rc::clone(&main_window_handle);
+            let closing_for_close = Rc::clone(&closing_children);
+            cx.on_window_closed(move |cx| {
+                // メインウィンドウ閉鎖時は開いている全チャットポップアップを確実に閉鎖し、
+                // 最終 geometry を確定保存してからアプリを終了する
+                if let Some(main_h) = main_for_close.get() {
+                    if !cx.windows().contains(&main_h) && !closing_for_close.get() {
+                        closing_for_close.set(true);
+                        for h in cx.windows() {
+                            if let Some(popup_h) = h.downcast::<pages::chat_popup::ChatPopupView>()
+                            {
+                                let _ = popup_h.update(cx, |view, window, _cx| {
+                                    view.finalize_cleanup_with_bounds(window);
+                                    window.remove_window();
+                                });
+                            } else {
+                                let _ = h.update(cx, |_, window, _| {
+                                    window.remove_window();
+                                });
+                            }
                         }
                     }
                 }
-            }
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
 
-        let bounds = Bounds::centered(None, size(px(960.0), px(640.0)), cx);
-        let init = init_slot.lock().ok().and_then(|mut s| s.take());
-        if let Some(init) = init {
-            const MAIN_WINDOW_TITLE: &str = "yt-browser";
-            if let Ok(handle) = cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some(SharedString::from(MAIN_WINDOW_TITLE)),
-                        appears_transparent: false,
+            let bounds = Bounds::centered(None, size(px(960.0), px(640.0)), cx);
+            let init = init_slot.lock().ok().and_then(|mut s| s.take());
+            if let Some(init) = init {
+                const MAIN_WINDOW_TITLE: &str = "yt-browser";
+                if let Ok(handle) = cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        titlebar: Some(TitlebarOptions {
+                            title: Some(SharedString::from(MAIN_WINDOW_TITLE)),
+                            appears_transparent: false,
+                            ..Default::default()
+                        }),
+                        window_min_size: Some(size(
+                            px(MIN_WINDOW_WIDTH_PX),
+                            px(MIN_WINDOW_HEIGHT_PX),
+                        )),
                         ..Default::default()
-                    }),
-                    window_min_size: Some(size(px(MIN_WINDOW_WIDTH_PX), px(MIN_WINDOW_HEIGHT_PX))),
-                    ..Default::default()
-                },
-                move |window, cx| cx.new(|cx| ShellView::new(init, window, cx)),
-            ) {
-                main_window_handle.set(Some(handle.into()));
-                if let Some(hwnd) =
-                    platform::find_current_process_window_by_title(MAIN_WINDOW_TITLE)
-                        .or_else(find_current_process_first_window)
-                {
-                    register_main_window_hwnd(hwnd);
+                    },
+                    move |window, cx| cx.new(|cx| ShellView::new(init, window, cx)),
+                ) {
+                    main_window_handle.set(Some(handle.into()));
+                    if let Some(hwnd) =
+                        platform::find_current_process_window_by_title(MAIN_WINDOW_TITLE)
+                            .or_else(find_current_process_first_window)
+                    {
+                        register_main_window_hwnd(hwnd);
+                        platform::apply_app_icon_to_hwnd(hwnd);
+                    }
                 }
             }
-        }
-        cx.activate(true);
-    });
+            cx.activate(true);
+        });
 
     // ---- 終了時クリーンアップ ----
     clear_main_window_hwnd();
     shutdown.cancel();
+    platform::notification::shutdown_notification_worker(Duration::from_secs(2));
     popup_window_concrete.close_all_popups();
     rt.block_on(players.close_all());
     chat_poller.stop_all();
