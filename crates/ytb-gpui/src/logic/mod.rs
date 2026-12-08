@@ -21,4 +21,5 @@ pub mod seek;
 pub mod settings;
 pub mod settings_mgmt;
 pub mod shortcuts;
+pub mod updater;
 pub mod video_actions;

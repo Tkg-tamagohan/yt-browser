@@ -623,7 +623,25 @@ const JA_MESSAGES: &[(&str, &str)] = &[
         "settings.hdr.unsaved",
         "保存中に HDR・mpv 引数が変更され、変更前の値が保存されました（要再保存）",
     ),
+    ("update.title", "アプリの更新"),
+    (
+        "update.body",
+        "バージョン {version} をダウンロード・適用して再起動します。",
+    ),
+    ("update.apply", "更新する"),
+    ("update.later", "後で"),
+    ("update.installing", "更新を適用しています…"),
+    ("update.found", "バージョン {version} の更新があります"),
+    ("update.upToDate", "最新のバージョンです"),
+    ("update.failed", "更新の確認に失敗: {message}"),
+    ("update.installFailed", "更新の適用に失敗: {message}"),
     ("settings.update.title", "アプリの更新"),
+    (
+        "settings.update.desc",
+        "起動時に自動確認（自動更新は Windows NSIS 版のみ対応）",
+    ),
+    ("settings.update.check", "今すぐ確認"),
+    ("settings.update.checking", "確認中…"),
     ("settings.sponsor.title", "SponsorBlock"),
     ("settings.sponsor.desc", "変更は次回再生から反映"),
     ("settings.sponsor.action.skip", "スキップ"),
@@ -922,14 +940,6 @@ const JA_MESSAGES: &[(&str, &str)] = &[
     ("settings.notices.empty", "通知はありません"),
     ("settings.notices.action", "アクション: {label}"),
     ("settings.notices.clear", "履歴を消去"),
-    (
-        "settings.futureSections.title",
-        "更新セクション（Phase 4-8c で追加予定）",
-    ),
-    (
-        "settings.futureSections.body",
-        "ネイティブ自動更新エンジンおよび更新セクション（Phase 4-8c）は次フェーズで追加予定です。",
-    ),
 ];
 
 const EN_MESSAGES: &[(&str, &str)] = &[
@@ -1510,7 +1520,25 @@ const EN_MESSAGES: &[(&str, &str)] = &[
         "settings.hdr.unsaved",
         "HDR & mpv args changed while saving; previous values were saved (save again)",
     ),
+    ("update.title", "App update"),
+    (
+        "update.body",
+        "Download and apply version {version}, then restart.",
+    ),
+    ("update.apply", "Update"),
+    ("update.later", "Later"),
+    ("update.installing", "Applying the update…"),
+    ("update.found", "An update to version {version} is available"),
+    ("update.upToDate", "Up to date"),
+    ("update.failed", "Failed to check for updates: {message}"),
+    ("update.installFailed", "Failed to apply the update: {message}"),
     ("settings.update.title", "App update"),
+    (
+        "settings.update.desc",
+        "Checks automatically at startup (auto-update supported on Windows NSIS only)",
+    ),
+    ("settings.update.check", "Check now"),
+    ("settings.update.checking", "Checking…"),
     ("settings.sponsor.title", "SponsorBlock"),
     ("settings.sponsor.desc", "Takes effect from the next playback"),
     ("settings.sponsor.action.skip", "Skip"),
@@ -1875,14 +1903,6 @@ const EN_MESSAGES: &[(&str, &str)] = &[
     ("settings.notices.empty", "No notifications"),
     ("settings.notices.action", "Action: {label}"),
     ("settings.notices.clear", "Clear history"),
-    (
-        "settings.futureSections.title",
-        "Updates (Coming in Phase 4-8c)",
-    ),
-    (
-        "settings.futureSections.body",
-        "Native auto-update engine and the Updates section (Phase 4-8c) will be added in the next phase.",
-    ),
 ];
 
 #[cfg(test)]

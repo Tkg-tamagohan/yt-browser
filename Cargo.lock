@@ -9240,6 +9240,7 @@ name = "ytb-core"
 version = "0.14.0"
 dependencies = [
  "aho-corasick",
+ "minisign-verify",
  "open",
  "percent-encoding",
  "regex",
@@ -9247,6 +9248,7 @@ dependencies = [
  "roxmltree",
  "rusqlite",
  "rustls",
+ "semver",
  "serde",
  "serde_json",
  "tempfile",

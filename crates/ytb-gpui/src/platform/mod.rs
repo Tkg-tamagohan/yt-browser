@@ -11,8 +11,18 @@ use std::sync::Mutex;
 
 use gpui::{App, ClipboardItem, PathPromptOptions};
 
-/// 単一インスタンス Mutex 解放後に起動する再起動対象実行ファイルパスの予約スロット。
-static PENDING_RESTART_EXE: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// NSIS インストーラ起動引数（サイレント `/S` + Tauri NSIS 互換 `/UPDATE` + 自動再起動 `/R`）。
+pub const NSIS_UPDATE_ARGS: &[&str] = &["/S", "/UPDATE", "/R"];
+
+/// 終了クリーンアップ（単一インスタンス Mutex 解放後）に起動する予約種別（再起動と更新の相互排他）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PendingExitLaunch {
+    Restart(PathBuf),
+    Installer(PathBuf),
+}
+
+/// 単一インスタンス Mutex 解放後に起動する終了後プロセス予約スロット。
+static PENDING_EXIT_LAUNCH: Mutex<Option<PendingExitLaunch>> = Mutex::new(None);
 
 /// 外部 URL を既定ブラウザ等で開く（`tauri-plugin-opener` 代替）。
 ///
@@ -86,25 +96,95 @@ fn validate_restart_exe(exe: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn schedule_pending_restart(slot: &Mutex<Option<PathBuf>>, exe: PathBuf) -> Result<(), String> {
-    validate_restart_exe(&exe)?;
-    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = Some(exe);
+fn validate_installer_exe(exe: &Path) -> Result<(), String> {
+    validate_restart_exe(exe)?;
+    let is_exe = exe
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+    if !is_exe {
+        return Err(format!(
+            "更新インストーラの拡張子が .exe ではありません: {}",
+            exe.display()
+        ));
+    }
     Ok(())
 }
 
-fn spawn_pending_restart_with<F>(slot: &Mutex<Option<PathBuf>>, spawner: F) -> Result<bool, String>
+fn schedule_pending_restart(
+    slot: &Mutex<Option<PendingExitLaunch>>,
+    exe: PathBuf,
+) -> Result<(), String> {
+    validate_restart_exe(&exe)?;
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(guard.as_ref(), Some(PendingExitLaunch::Installer(_))) {
+        return Err("更新インストーラの起動が予約されているため再起動を予約できません".to_string());
+    }
+    *guard = Some(PendingExitLaunch::Restart(exe));
+    Ok(())
+}
+
+fn schedule_pending_installer(
+    slot: &Mutex<Option<PendingExitLaunch>>,
+    installer: PathBuf,
+) -> Result<(), String> {
+    validate_installer_exe(&installer)?;
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(guard.as_ref(), Some(PendingExitLaunch::Restart(_))) {
+        return Err("アプリ再起動が予約されているため更新インストーラを予約できません".to_string());
+    }
+    *guard = Some(PendingExitLaunch::Installer(installer));
+    Ok(())
+}
+
+fn spawn_pending_restart_with<F>(
+    slot: &Mutex<Option<PendingExitLaunch>>,
+    spawner: F,
+) -> Result<bool, String>
 where
     F: FnOnce(&Path) -> std::io::Result<()>,
 {
     let pending = {
         let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-        guard.take()
+        if matches!(guard.as_ref(), Some(PendingExitLaunch::Restart(_))) {
+            match guard.take() {
+                Some(PendingExitLaunch::Restart(exe)) => Some(exe),
+                _ => None,
+            }
+        } else {
+            None
+        }
     };
     let Some(exe) = pending else {
         return Ok(false);
     };
     spawner(&exe).map_err(|e| format!("再起動プロセスの起動に失敗しました: {e}"))?;
+    Ok(true)
+}
+
+fn spawn_pending_installer_with<F>(
+    slot: &Mutex<Option<PendingExitLaunch>>,
+    spawner: F,
+) -> Result<bool, String>
+where
+    F: FnOnce(&Path, &[&str]) -> std::io::Result<()>,
+{
+    let pending = {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(guard.as_ref(), Some(PendingExitLaunch::Installer(_))) {
+            match guard.take() {
+                Some(PendingExitLaunch::Installer(exe)) => Some(exe),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    };
+    let Some(exe) = pending else {
+        return Ok(false);
+    };
+    spawner(&exe, NSIS_UPDATE_ARGS)
+        .map_err(|e| format!("更新インストーラの起動に失敗しました: {e}"))?;
     Ok(true)
 }
 
@@ -116,7 +196,7 @@ where
 pub fn restart_self(cx: &mut App) -> Result<(), String> {
     let exe =
         std::env::current_exe().map_err(|e| format!("実行ファイルパスを取得できません: {e}"))?;
-    schedule_pending_restart(&PENDING_RESTART_EXE, exe)?;
+    schedule_pending_restart(&PENDING_EXIT_LAUNCH, exe)?;
     cx.quit();
     Ok(())
 }
@@ -125,8 +205,31 @@ pub fn restart_self(cx: &mut App) -> Result<(), String> {
 ///
 /// 未予約なら `Ok(false)`、起動に成功した場合は `Ok(true)` を返す。
 pub fn spawn_pending_restart_if_requested() -> Result<bool, String> {
-    spawn_pending_restart_with(&PENDING_RESTART_EXE, |exe| {
+    spawn_pending_restart_with(&PENDING_EXIT_LAUNCH, |exe| {
         std::process::Command::new(exe).spawn().map(|_| ())
+    })
+}
+
+/// 署名検証済み NSIS インストーラの終了後起動を予約し、アプリを終了する。
+///
+/// 単一インスタンス Mutex と自身の実行ファイルロックを確実に解放してから
+/// インストーラを起動するため、ここではパス検証・予約と `cx.quit()` のみを行い、
+/// 終了クリーンアップで [`spawn_pending_installer_if_requested`] が `/S /UPDATE /R` 付きで起動する。
+pub fn schedule_pending_installer_and_quit(installer: PathBuf, cx: &mut App) -> Result<(), String> {
+    schedule_pending_installer(&PENDING_EXIT_LAUNCH, installer)?;
+    cx.quit();
+    Ok(())
+}
+
+/// 予約された署名検証済み NSIS インストーラを単一インスタンス解放後に `/S /UPDATE /R` 付きで起動する。
+///
+/// 未予約なら `Ok(false)`、起動に成功した場合は `Ok(true)` を返す。
+pub fn spawn_pending_installer_if_requested() -> Result<bool, String> {
+    spawn_pending_installer_with(&PENDING_EXIT_LAUNCH, |exe, args| {
+        std::process::Command::new(exe)
+            .args(args)
+            .spawn()
+            .map(|_| ())
     })
 }
 
@@ -469,5 +572,90 @@ mod tests {
 
         let ran_after_err = spawn_pending_restart_with(&slot, |_| Ok(())).unwrap();
         assert!(!ran_after_err);
+    }
+
+    /// PM-03: インストーラ予約後は `/S /UPDATE /R` 付きで 1 回だけ起動され、消費後は no-op になる。
+    #[test]
+    fn pending_installer_spawns_once_with_nsis_args_and_clears_slot() {
+        let slot = Mutex::new(None);
+        let mut launched: Vec<(PathBuf, Vec<String>)> = Vec::new();
+
+        // 未予約時は起動しない
+        assert!(!spawn_pending_installer_with(&slot, |_, _| Ok(())).unwrap());
+
+        let current = std::env::current_exe().unwrap();
+        schedule_pending_installer(&slot, current.clone()).unwrap();
+        let ran = spawn_pending_installer_with(&slot, |exe, args| {
+            launched.push((
+                exe.to_path_buf(),
+                args.iter().map(|s| (*s).to_string()).collect(),
+            ));
+            Ok(())
+        })
+        .unwrap();
+        assert!(ran);
+        assert_eq!(
+            launched,
+            vec![(
+                current,
+                vec!["/S".to_string(), "/UPDATE".to_string(), "/R".to_string()]
+            )]
+        );
+
+        // 2 回目はスロット消費済み
+        assert!(!spawn_pending_installer_with(&slot, |_, _| Ok(())).unwrap());
+    }
+
+    /// PM-04: 存在しないパス・空パス・非 `.exe` 拡張子の予約を拒否し、起動失敗時はスロット消費して Err を返す。
+    #[test]
+    fn pending_installer_validates_path_and_propagates_spawn_error() {
+        let slot = Mutex::new(None);
+        assert!(schedule_pending_installer(
+            &slot,
+            PathBuf::from(r"C:\nonexistent-ytb-gpui-test\missing-setup.exe")
+        )
+        .is_err());
+        assert!(schedule_pending_installer(&slot, PathBuf::new()).is_err());
+
+        // 存在するが .exe ではないファイルは拒否
+        let non_exe =
+            std::env::temp_dir().join(format!("ytb-gpui-non-exe-test-{}.txt", std::process::id()));
+        std::fs::write(&non_exe, b"not an exe").unwrap();
+        let non_exe_res = schedule_pending_installer(&slot, non_exe.clone());
+        let _ = std::fs::remove_file(&non_exe);
+        assert!(non_exe_res.is_err());
+        assert!(!spawn_pending_installer_with(&slot, |_, _| Ok(())).unwrap());
+
+        // spawner 失敗時は Err を返し、スロット消費済みになる
+        let current = std::env::current_exe().unwrap();
+        schedule_pending_installer(&slot, current).unwrap();
+        let err = spawn_pending_installer_with(&slot, |_, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "injected installer spawn error",
+            ))
+        })
+        .unwrap_err();
+        assert!(err.contains("更新インストーラの起動に失敗しました"));
+        assert!(!spawn_pending_installer_with(&slot, |_, _| Ok(())).unwrap());
+    }
+
+    /// PM-05: インストーラ予約と再起動予約は相互排他で、相手の予約を上書き・消費しない。
+    #[test]
+    fn pending_installer_and_restart_are_mutually_exclusive() {
+        let slot = Mutex::new(None);
+        let current = std::env::current_exe().unwrap();
+
+        // インストーラ予約中に再起動予約を拒否し、restart 側 spawner は予約を消費しない
+        schedule_pending_installer(&slot, current.clone()).unwrap();
+        assert!(schedule_pending_restart(&slot, current.clone()).is_err());
+        assert!(!spawn_pending_restart_with(&slot, |_| Ok(())).unwrap());
+        assert!(spawn_pending_installer_with(&slot, |_, _| Ok(())).unwrap());
+
+        // 再起動予約中にインストーラ予約を拒否し、installer 側 spawner は予約を消費しない
+        schedule_pending_restart(&slot, current.clone()).unwrap();
+        assert!(schedule_pending_installer(&slot, current).is_err());
+        assert!(!spawn_pending_installer_with(&slot, |_, _| Ok(())).unwrap());
+        assert!(spawn_pending_restart_with(&slot, |_| Ok(())).unwrap());
     }
 }

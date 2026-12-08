@@ -435,6 +435,7 @@ pub struct SettingsCallbacks {
     pub on_clear_api_key: UnitCb,
     pub on_test_ytapi: UnitCb,
     pub on_refresh_deps: UnitCb,
+    pub on_check_update: UnitCb,
 }
 
 /// 折返し可能なチップ型選択肢グループ。
@@ -550,6 +551,8 @@ pub fn render_settings_page(
     deps_loading: bool,
     notice_history: &NoticeHistoryStore,
     tz_offset_minutes: i32,
+    update_checking: bool,
+    update_installing: bool,
     theme: Theme,
     density: Density,
     lang: Language,
@@ -1833,14 +1836,29 @@ pub fn render_settings_page(
         ));
     }
 
-    // ---- 後続フェーズ（Phase 4-8c）切り離し注記 ----
-    if state.filter_query.trim().is_empty() {
-        page = page.child(section_card(
-            t(lang, "settings.futureSections.title"),
-            Some(t(lang, "settings.futureSections.body").to_string().into()),
+    // ---- 21. update（アプリの更新） ----
+    if visible.contains(&SettingsSectionId::Update) {
+        let on_check_update = cb.on_check_update.clone();
+        let update_label = if update_checking {
+            t(lang, "settings.update.checking")
+        } else {
+            t(lang, "settings.update.check")
+        };
+        let card = section_card(
+            t(lang, "settings.update.title"),
+            Some(t(lang, "settings.update.desc").to_string().into()),
             theme,
             pad,
-        ));
+        )
+        .child(div().pt_1().child(button(
+            "set-update-check",
+            update_label,
+            ButtonVariant::Default,
+            update_checking || update_installing,
+            theme,
+            move |_, win, cx| on_check_update(win, cx),
+        )));
+        page = page.child(card);
     }
 
     page.into_any_element()

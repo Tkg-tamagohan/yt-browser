@@ -360,7 +360,7 @@ pub fn run() {
         Arc::clone(&event_sink),
         Arc::clone(&notifier),
         meta_wake_hook,
-        http_clients,
+        http_clients.clone(),
     );
     let live_wait = livewait::LiveWaitPoller::new(
         db.clone(),
@@ -464,6 +464,7 @@ pub fn run() {
         db: db.clone(),
         paths: paths.clone(),
         rt_handle: rt_handle.clone(),
+        http_clients: http_clients.clone(),
         players: Arc::clone(&players),
         chat_poller: Arc::clone(&chat_poller),
         popup_registry,
@@ -561,9 +562,18 @@ pub fn run() {
     db.try_optimize_on_exit();
     rt.shutdown_timeout(Duration::from_secs(2));
     drop(single_instance_guard);
-    if let Err(e) = platform::spawn_pending_restart_if_requested() {
-        tracing::error!(error = %e, "再起動プロセスの起動に失敗");
-        eprintln!("再起動プロセスの起動に失敗しました: {e}");
+    match platform::spawn_pending_installer_if_requested() {
+        Ok(true) => {}
+        Ok(false) => {
+            if let Err(e) = platform::spawn_pending_restart_if_requested() {
+                tracing::error!(error = %e, "再起動プロセスの起動に失敗");
+                eprintln!("再起動プロセスの起動に失敗しました: {e}");
+            }
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "更新インストーラの起動に失敗");
+            eprintln!("更新インストーラの起動に失敗しました: {e}");
+        }
     }
 }
 
