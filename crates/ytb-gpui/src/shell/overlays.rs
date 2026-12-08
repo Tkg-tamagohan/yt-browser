@@ -327,7 +327,8 @@ impl ShellView {
                 visible: is_bookmark_label_input_visible(
                     self.queue_store.panel_open,
                     self.queue_store.panel_side_tab == Some(QueuePanelSideTab::Bookmarks),
-                    self.bookmark_editing_id
+                    self.bookmark_edit
+                        .editing_id
                         .is_some_and(|id| self.bookmarks.iter().any(|b| b.id == id)),
                 ),
                 handle_focused: self
@@ -917,11 +918,7 @@ impl ShellView {
                 }
             }
             ShortcutAction::QueueToggle => {
-                self.queue_store.panel_open = !self.queue_store.panel_open;
-                if !self.queue_store.panel_open {
-                    self.save_playlist_open = false;
-                    self.bookmark_editing_id = None;
-                }
+                self.toggle_queue_panel(cx);
                 cx.notify();
             }
         }
@@ -1252,6 +1249,7 @@ impl ShellView {
         if !self.fav_in_flight.insert(vid.clone()) {
             return;
         }
+        cx.notify();
         let db = self.db.clone();
         let meta_resolver = Arc::clone(&self.meta_resolver);
         let rt = self.rt_handle.clone();
@@ -1383,6 +1381,7 @@ impl ShellView {
         if !self.fav_in_flight.insert(vid.clone()) {
             return;
         }
+        cx.notify();
         let db = self.db.clone();
         let meta_resolver = Arc::clone(&self.meta_resolver);
         let rt = self.rt_handle.clone();
@@ -1468,6 +1467,7 @@ impl ShellView {
         if !self.watch_later_in_flight.insert(vid.clone()) {
             return;
         }
+        cx.notify();
         let db = self.db.clone();
         let meta_resolver = Arc::clone(&self.meta_resolver);
         let rt = self.rt_handle.clone();
@@ -1742,7 +1742,9 @@ impl ShellView {
                 .await;
             let _ = this.update(cx, |view, cx| match res {
                 Ok(Ok(_)) => {
-                    view.switch_tab_respecting_unsaved(NavTab::Play, cx);
+                    if view.navigate_on_play {
+                        view.switch_tab_respecting_unsaved(NavTab::Play, cx);
+                    }
                     cx.notify();
                 }
                 Ok(Err(e)) => {

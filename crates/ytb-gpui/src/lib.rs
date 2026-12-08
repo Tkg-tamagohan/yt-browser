@@ -543,6 +543,7 @@ pub fn run() {
                         .or_else(find_current_process_first_window)
                 {
                     register_main_window_hwnd(hwnd);
+                    platform::apply_app_icon_to_hwnd(hwnd);
                 }
             }
         }
@@ -552,6 +553,7 @@ pub fn run() {
     // ---- 終了時クリーンアップ ----
     clear_main_window_hwnd();
     shutdown.cancel();
+    platform::notification::shutdown_notification_worker(Duration::from_secs(2));
     popup_window_concrete.close_all_popups();
     rt.block_on(players.close_all());
     chat_poller.stop_all();

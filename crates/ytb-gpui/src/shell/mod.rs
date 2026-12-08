@@ -42,8 +42,8 @@ use ytb_core::innertube::InnerTube;
 use ytb_core::livewait::LiveWaitPoller;
 use ytb_core::metaresolve::MetaResolver;
 use ytb_core::model::{
-    DepStatus, FeedItem, LiveWait, PlayerState, PlayingChannel, Playlist, VideoBookmark, VideoRef,
-    WatchHistory, YtDlpStatus,
+    AudioDevice, DepStatus, FeedItem, LiveWait, PlayerState, PlayingChannel, Playlist,
+    VideoBookmark, VideoRef, WatchHistory, YtDlpStatus,
 };
 use ytb_core::mpv::{pip_default_enabled, PlayerManager, SETTING_PIP_DEFAULT};
 use ytb_core::ports::{EventSink, MonitorProvider, NotifierPort};
@@ -67,6 +67,7 @@ use crate::components::video_row::ThumbnailTracker;
 use crate::i18n::{t, t_fmt, Language};
 use crate::image_cache::ImageCache;
 use crate::logic::ab::AbStore;
+use crate::logic::bookmark::BookmarkEditState;
 use crate::logic::chat::ChatBufferState;
 use crate::logic::deeplink::{OpenTarget, SeqDeduper};
 use crate::logic::feed::FeedKindFilter;
@@ -142,6 +143,14 @@ struct SponsorSkippedEvent {
 #[serde(rename_all = "camelCase")]
 struct PlayerIdEvent {
     instance_id: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlayerRestartedEvent {
+    instance_id: u32,
+    #[serde(default)]
+    attempt: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -345,6 +354,10 @@ pub struct ShellView {
     chat_popups: Arc<Mutex<HashMap<String, WindowHandle<ChatPopupView>>>>,
     chat_popup_opening: HashSet<String>,
     pip_tile_busy: bool,
+    audio_devices: Vec<AudioDevice>,
+    audio_devices_loaded: bool,
+    audio_devices_loading: bool,
+    audio_devices_req: u64,
 
     // deep link 重複排除・初期化待機キュー
     deeplink_dedup: SeqDeduper,
@@ -371,9 +384,7 @@ pub struct ShellView {
 
     bookmarks: Vec<VideoBookmark>,
     bookmarks_req: u64,
-    bookmark_editing_id: Option<i64>,
-    bookmark_edit_gen: u64,
-    bookmark_label_saving: bool,
+    bookmark_edit: BookmarkEditState,
     bookmark_label_input: Entity<TextInput>,
 
     live_waits: Vec<LiveWait>,
@@ -604,7 +615,7 @@ impl ShellView {
                     this.submit_save_queue_as_playlist(cx);
                 }
                 TextInputEvent::Cancel => {
-                    this.save_playlist_open = false;
+                    this.close_save_playlist_input(cx);
                     cx.notify();
                 }
                 TextInputEvent::Focus => {
@@ -625,8 +636,7 @@ impl ShellView {
                     this.commit_bookmark_label_edit(cx);
                 }
                 TextInputEvent::Cancel => {
-                    this.bookmark_editing_id = None;
-                    this.bookmark_edit_gen = this.bookmark_edit_gen.wrapping_add(1);
+                    this.cancel_bookmark_label_edit(cx);
                     cx.notify();
                 }
                 TextInputEvent::Focus => {
@@ -917,6 +927,10 @@ impl ShellView {
             chat_popups: Arc::new(Mutex::new(HashMap::new())),
             chat_popup_opening: HashSet::new(),
             pip_tile_busy: false,
+            audio_devices: Vec::new(),
+            audio_devices_loaded: false,
+            audio_devices_loading: false,
+            audio_devices_req: 0,
             deeplink_dedup: SeqDeduper::new(),
             queue_init_done: false,
             pending_queue_deeplinks: Vec::new(),
@@ -937,9 +951,7 @@ impl ShellView {
             ab_in_flight: HashSet::new(),
             bookmarks: Vec::new(),
             bookmarks_req: 0,
-            bookmark_editing_id: None,
-            bookmark_edit_gen: 0,
-            bookmark_label_saving: false,
+            bookmark_edit: BookmarkEditState::default(),
             bookmark_label_input,
             live_waits: Vec::new(),
             live_waits_req: 0,
@@ -1159,6 +1171,11 @@ impl ShellView {
         self.search.sync_theme_and_lang(self.theme, lang, cx);
         self.library.sync_theme_and_lang(self.theme, lang, cx);
         self.settings.sync_theme_and_lang(self.theme, lang, cx);
+        for entry in self.cards.values() {
+            entry.seek_bar.update(cx, |sb, cx| {
+                sb.set_lang(lang, cx);
+            });
+        }
         cx.notify();
     }
 
@@ -1295,8 +1312,19 @@ impl ShellView {
                     return;
                 }
                 view.deps_loading = false;
-                if let Ok(list) = res {
-                    view.deps_list = list;
+                match res {
+                    Ok(list) => {
+                        view.deps_list = list;
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        tracing::warn!(error = %msg, "依存ツールの確認タスクに失敗");
+                        view.push_toast(
+                            t_fmt(view.lang, "deps.loadFailed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
                 }
                 cx.notify();
             });
@@ -1449,11 +1477,7 @@ impl ShellView {
                 .text_color(if queue_open { theme.fg } else { theme.fg_muted })
                 .hover(move |s| s.bg(theme.bg_hover).text_color(theme.fg))
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.queue_store.panel_open = !this.queue_store.panel_open;
-                    if !this.queue_store.panel_open {
-                        this.save_playlist_open = false;
-                        this.bookmark_editing_id = None;
-                    }
+                    this.toggle_queue_panel(cx);
                     cx.notify();
                 }))
                 .child(queue_label),

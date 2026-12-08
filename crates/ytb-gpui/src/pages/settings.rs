@@ -1884,7 +1884,7 @@ pub fn render_unsaved_leave_modal(
         .gap_1()
         .max_h(px(180.0))
         .overflow_y_scroll();
-    for item in changes.iter().take(12) {
+    for item in changes {
         summary = summary.child(div().text_xs().text_color(theme.fg).child(format!(
             "[{}] {}: {} → {}",
             item.section_label, item.field_label, item.before_text, item.after_text

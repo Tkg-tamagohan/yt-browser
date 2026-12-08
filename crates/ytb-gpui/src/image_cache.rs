@@ -1,6 +1,6 @@
 //! 二重有界（バイト上限＋枚数上限）LRU 画像キャッシュとバックグラウンド取得・デコード。
 //!
-//! - `HttpClients::standard` の `reqwest::Client` を共用する
+//! - `HttpClients::no_redirect` の `reqwest::Client` を共用する
 //! - 同時フェッチ上限（`Semaphore`）・in-flight 重複排除・1 枚サイズ上限・タイムアウトを強制する
 //! - LRU エビクションまたはクリア時に追い出された `Arc<RenderImage>` を保持し、
 //!   UI スレッドの `flush_evicted_gpu()` で `cx.drop_image()` により GPU テクスチャを解放する

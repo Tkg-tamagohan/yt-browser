@@ -14,7 +14,7 @@ use ytb_core::util::setting_off_disabled;
 use ytb_core::workflow;
 
 use crate::components::toast::{ToastAction, ToastKind};
-use crate::i18n::{t, t_fmt, Language, SETTING_UI_LANGUAGE};
+use crate::i18n::{sponsor_category_label, t, t_fmt, Language, SETTING_UI_LANGUAGE};
 use crate::logic::deeplink::{parse_open_url, OpenTarget};
 use crate::logic::feed::{player_navigate_on_play, SETTING_PLAYER_NAVIGATE_ON_PLAY};
 use crate::logic::livewait::format_wait_status_toast;
@@ -26,7 +26,8 @@ use crate::logic::shortcuts::{shortcuts_enabled, SETTING_UI_SHORTCUTS};
 use crate::theme::{Density, ThemeMode, SETTING_UI_DENSITY, SETTING_UI_THEME};
 
 use super::{
-    ChatOpenPanelEvent, NavTab, PlayerIdEvent, ShellView, SponsorSegmentsEvent, SponsorSkippedEvent,
+    ChatOpenPanelEvent, NavTab, PlayerIdEvent, PlayerRestartedEvent, ShellView,
+    SponsorSegmentsEvent, SponsorSkippedEvent,
 };
 
 impl ShellView {
@@ -76,6 +77,12 @@ impl ShellView {
                             PLAYBACK_ERROR_TOAST_DURATION,
                             cx,
                         );
+                    } else if ev.continued_video_id.is_none() && !ev.reason.is_empty() {
+                        self.push_toast(
+                            t_fmt(self.lang, "player.ended", &[("reason", &ev.reason)]),
+                            ToastKind::Info,
+                            cx,
+                        );
                     }
                     // 動画終了・継続遷移とも mpv 側で A-B は解除される
                     self.ab_store.drop_instance(ev.instance_id);
@@ -115,14 +122,20 @@ impl ShellView {
                 }
             }
             "player://restarted" => {
-                if let Ok(ev) = serde_json::from_value::<PlayerIdEvent>(payload) {
+                if let Ok(ev) = serde_json::from_value::<PlayerRestartedEvent>(payload) {
                     self.ab_store.drop_instance(ev.instance_id);
                     let id_str = ev.instance_id.to_string();
-                    self.push_toast(
-                        t_fmt(self.lang, "player.restarted", &[("id", &id_str)]),
-                        ToastKind::Warn,
-                        cx,
-                    );
+                    let msg = if let Some(attempt) = ev.attempt {
+                        let attempt_str = attempt.to_string();
+                        t_fmt(
+                            self.lang,
+                            "player.restarted.attempt",
+                            &[("id", &id_str), ("attempt", &attempt_str)],
+                        )
+                    } else {
+                        t_fmt(self.lang, "player.restarted", &[("id", &id_str)])
+                    };
+                    self.push_toast(msg, ToastKind::Warn, cx);
                 }
             }
             "livewait://changed" => {
@@ -204,8 +217,9 @@ impl ShellView {
                     } else {
                         "player.sponsor.skipped"
                     };
+                    let cat_label = sponsor_category_label(self.lang, &ev.category);
                     self.push_toast(
-                        t_fmt(self.lang, key, &[("category", &ev.category)]),
+                        t_fmt(self.lang, key, &[("category", cat_label)]),
                         ToastKind::Info,
                         cx,
                     );
@@ -289,7 +303,6 @@ impl ShellView {
                 video_id,
                 start_sec,
             }) => {
-                self.switch_tab_respecting_unsaved(NavTab::Play, cx);
                 let players = Arc::clone(&self.players);
                 let db = self.db.clone();
                 let rt = self.rt_handle.clone();
@@ -305,6 +318,9 @@ impl ShellView {
                         .await;
                     let _ = this.update(cx, |view, cx| match res {
                         Ok(Ok(_)) => {
+                            if view.navigate_on_play {
+                                view.switch_tab_respecting_unsaved(NavTab::Play, cx);
+                            }
                             view.push_toast(
                                 t_fmt(view.lang, "deeplink.playing", &[("videoId", &vid_for_msg)]),
                                 ToastKind::Info,
@@ -366,6 +382,7 @@ impl ShellView {
                                 ToastKind::Success,
                                 cx,
                             );
+                            view.switch_tab_respecting_unsaved(NavTab::Library, cx);
                         }
                         Ok(Err(e)) => {
                             let msg = e.to_string();

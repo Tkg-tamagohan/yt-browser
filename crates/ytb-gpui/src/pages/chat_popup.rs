@@ -111,6 +111,7 @@ impl ChatPopupView {
     pub fn new(init: ChatPopupInit, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let hwnd = platform::find_current_process_window_by_title(&init.window_title);
         if let Some(h) = hwnd {
+            platform::apply_app_icon_to_hwnd(h);
             if init.initial_ontop {
                 if let Err(e) = platform::set_window_always_on_top(h, true) {
                     tracing::warn!(error = %e, video_id = %init.video_id, "ポップアップ初期最前面の適用に失敗");
@@ -533,7 +534,7 @@ impl ChatPopupView {
         #[cfg(windows)]
         {
             let Some(h) = self.hwnd else {
-                self.error = Some("対象ウィンドウハンドルを取得できません".to_string());
+                self.error = Some(t(self.lang, "chat.popup.noHwnd").to_string());
                 cx.notify();
                 return;
             };

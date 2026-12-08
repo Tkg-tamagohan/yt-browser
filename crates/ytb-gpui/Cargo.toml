@@ -51,11 +51,16 @@ windows-sys = { version = "0.61", features = [
   "Win32_Graphics_Gdi",
   "Win32_Security",
   "Win32_Security_Authorization",
+  "Win32_System_LibraryLoader",
   "Win32_System_Memory",
   "Win32_System_Threading",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target."cfg(windows)".build-dependencies]
+# gpui 0.2.2 が既に依存している embed-resource 3 系を共用し、Cargo.lock 推移依存増 0 を維持する。
+embed-resource = "3"
 
 [dev-dependencies]
 tempfile = "3"

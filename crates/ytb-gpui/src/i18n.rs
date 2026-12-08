@@ -225,7 +225,21 @@ const JA_MESSAGES: &[(&str, &str)] = &[
     ("player.empty", "現在再生中のプレイヤーはありません。URL または動画 ID から再生を開始してください。"),
     ("player.resumeApplied", "前回の位置（{position}）から再開しました"),
     ("player.error", "再生エラー: {message}"),
+    ("player.ended", "再生が終了しました（{reason}）"),
     ("player.restarted", "プレイヤー #{id} が異常終了したため再起動しました"),
+    (
+        "player.restarted.attempt",
+        "プレイヤー #{id} が異常終了したため再起動しました（{attempt} 回目）",
+    ),
+    ("player.noDuration", "--:--"),
+    ("player.audioDevice", "音声出力"),
+    ("player.audioDevice.auto", "既定 (auto)"),
+    ("player.audioDevice.refresh", "再読込"),
+    ("player.audioDevice.loading", "取得中..."),
+    ("player.audioDevice.failed", "音声出力先の取得に失敗: {message}"),
+    ("deps.loadFailed", "依存ツールの確認に失敗: {message}"),
+    ("chat.popup.noHwnd", "対象ウィンドウハンドルを取得できません"),
+    ("chat.popup.openFailed", "ポップアップ窓の作成に失敗: {message}"),
     ("player.pause", "一時停止"),
     ("player.resume", "再開"),
     ("player.close", "終了"),
@@ -1110,7 +1124,21 @@ const EN_MESSAGES: &[(&str, &str)] = &[
     ("player.empty", "No active players. Start playback from a YouTube URL or video ID above."),
     ("player.resumeApplied", "Resumed from {position}"),
     ("player.error", "Playback error: {message}"),
+    ("player.ended", "Playback ended ({reason})"),
     ("player.restarted", "Player #{id} crashed and was restarted"),
+    (
+        "player.restarted.attempt",
+        "Player #{id} crashed and was restarted (attempt {attempt})",
+    ),
+    ("player.noDuration", "--:--"),
+    ("player.audioDevice", "Audio output"),
+    ("player.audioDevice.auto", "Default (auto)"),
+    ("player.audioDevice.refresh", "Reload"),
+    ("player.audioDevice.loading", "Loading..."),
+    ("player.audioDevice.failed", "Failed to load audio devices: {message}"),
+    ("deps.loadFailed", "Failed to check dependencies: {message}"),
+    ("chat.popup.noHwnd", "Could not locate popup window handle"),
+    ("chat.popup.openFailed", "Failed to open popup window: {message}"),
     ("player.pause", "Pause"),
     ("player.resume", "Resume"),
     ("player.close", "Close"),
@@ -1905,6 +1933,34 @@ const EN_MESSAGES: &[(&str, &str)] = &[
     ("settings.notices.clear", "Clear history"),
 ];
 
+/// SponsorBlock カテゴリ内部識別子を表示用ラベルへ変換する（未知カテゴリはそのまま返す）。
+pub fn sponsor_category_label(lang: Language, category: &str) -> &str {
+    let key = match category {
+        "sponsor" => "sponsor.cat.sponsor",
+        "selfpromo" => "sponsor.cat.selfpromo",
+        "interaction" => "sponsor.cat.interaction",
+        "intro" => "sponsor.cat.intro",
+        "outro" => "sponsor.cat.outro",
+        "preview" => "sponsor.cat.preview",
+        "poi_highlight" => "sponsor.cat.poi_highlight",
+        "music_offtopic" => "sponsor.cat.music_offtopic",
+        "filler" => "sponsor.cat.filler",
+        _ => return category,
+    };
+    t(lang, key)
+}
+
+/// SponsorBlock アクション種別（`skip` / `notify` / `off`）を表示用ラベルへ変換する。
+pub fn sponsor_action_label(lang: Language, action: &str) -> &str {
+    let key = match action {
+        "skip" => "settings.sponsor.action.skip",
+        "notify" => "settings.sponsor.action.notify",
+        "off" => "settings.sponsor.action.off",
+        _ => return action,
+    };
+    t(lang, key)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -1964,5 +2020,21 @@ mod tests {
     fn undefined_key_returns_key_verbatim() {
         assert_eq!(t(Language::Ja, "missing.key"), "missing.key");
         assert_eq!(t(Language::En, "missing.key"), "missing.key");
+    }
+
+    #[test]
+    fn sponsor_category_and_action_labels_localize_known_and_fallback_unknown() {
+        assert_eq!(
+            sponsor_category_label(Language::Ja, "sponsor"),
+            "広告・提供読み"
+        );
+        assert_eq!(sponsor_category_label(Language::En, "intro"), "Intro");
+        assert_eq!(
+            sponsor_category_label(Language::Ja, "custom_unknown"),
+            "custom_unknown"
+        );
+        assert_eq!(sponsor_action_label(Language::Ja, "skip"), "スキップ");
+        assert_eq!(sponsor_action_label(Language::En, "notify"), "Notify only");
+        assert_eq!(sponsor_action_label(Language::En, "other"), "other");
     }
 }

@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use gpui::{div, prelude::*, px, Context, Focusable, IntoElement, SharedString};
+use gpui::{div, prelude::*, px, Context, Focusable, IntoElement, SharedString, Window};
 use tokio::sync::oneshot;
 use ytb_core::model::{normalize_video_id, VideoRef};
 use ytb_core::workflow;
@@ -152,11 +152,72 @@ impl ShellView {
             .is_some_and(|q| !q.items.is_empty())
     }
 
+    pub(super) fn close_save_playlist_input(&mut self, cx: &mut Context<Self>) {
+        self.save_playlist_open = false;
+        self.save_playlist_input
+            .update(cx, |inp, cx| inp.set_text("", cx));
+    }
+
+    pub(super) fn open_save_playlist_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_playlist_open = true;
+        self.save_playlist_input
+            .update(cx, |inp, cx| inp.set_text("", cx));
+        let fh = self.save_playlist_input.read(cx).focus_handle(cx);
+        window.focus(&fh);
+    }
+
+    pub(super) fn toggle_save_playlist_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.save_playlist_open {
+            self.close_save_playlist_input(cx);
+        } else {
+            self.open_save_playlist_input(window, cx);
+        }
+    }
+
+    pub(super) fn begin_bookmark_label_edit(
+        &mut self,
+        id: i64,
+        initial_label: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.bookmark_edit.begin_edit(id) {
+            return;
+        }
+        self.bookmark_label_input.update(cx, |inp, cx| {
+            inp.set_text(initial_label, cx);
+        });
+        let fh = self.bookmark_label_input.read(cx).focus_handle(cx);
+        window.focus(&fh);
+    }
+
+    pub(super) fn cancel_bookmark_label_edit(&mut self, cx: &mut Context<Self>) {
+        self.bookmark_edit.cancel_edit();
+        self.bookmark_label_input
+            .update(cx, |inp, cx| inp.set_text("", cx));
+    }
+
+    pub(super) fn close_queue_panel(&mut self, cx: &mut Context<Self>) {
+        self.queue_store.panel_open = false;
+        self.close_save_playlist_input(cx);
+        self.cancel_bookmark_label_edit(cx);
+    }
+
+    pub(super) fn toggle_queue_panel(&mut self, cx: &mut Context<Self>) {
+        if self.queue_store.panel_open {
+            self.close_queue_panel(cx);
+        } else {
+            self.queue_store.panel_open = true;
+        }
+    }
+
     pub(super) fn apply_queue_effects(&mut self, fx: QueueEffects, cx: &mut Context<Self>) {
         if self.save_playlist_open && !self.selected_queue_has_items() {
-            self.save_playlist_open = false;
-            self.save_playlist_input
-                .update(cx, |i, cx| i.set_text("", cx));
+            self.close_save_playlist_input(cx);
         }
         for job in fx.persist_jobs {
             self.enqueue_persist(job, cx);
@@ -799,7 +860,9 @@ impl ShellView {
                             instance_id,
                         );
                         view.apply_queue_effects(fx, cx);
-                        view.switch_tab_respecting_unsaved(NavTab::Play, cx);
+                        if view.navigate_on_play {
+                            view.switch_tab_respecting_unsaved(NavTab::Play, cx);
+                        }
                     }
                     Ok(Err(e)) => {
                         let msg = e.to_string();
@@ -838,6 +901,7 @@ impl ShellView {
             return;
         };
         self.save_playlist_busy = true;
+        cx.notify();
         let db = self.db.clone();
         let meta_resolver = Arc::clone(&self.meta_resolver);
         let event_sink = Arc::clone(&self.event_sink);
@@ -859,10 +923,7 @@ impl ShellView {
                 view.save_playlist_busy = false;
                 match res {
                     Ok(Ok(pl)) => {
-                        view.save_playlist_open = false;
-                        view.save_playlist_input.update(cx, |inp, cx| {
-                            inp.set_text("", cx);
-                        });
+                        view.close_save_playlist_input(cx);
                         view.push_toast(
                             t_fmt(view.lang, "queue.savedAsPlaylist", &[("name", &pl.name)]),
                             ToastKind::Success,
@@ -917,11 +978,9 @@ impl ShellView {
                 match res {
                     Ok(Ok(mut list)) => {
                         list.sort_by(bookmark_compare);
-                        if let Some(editing_id) = view.bookmark_editing_id {
+                        if let Some(editing_id) = view.bookmark_edit.editing_id {
                             if !list.iter().any(|b| b.id == editing_id) {
-                                view.bookmark_editing_id = None;
-                                view.bookmark_label_input
-                                    .update(cx, |i, cx| i.set_text("", cx));
+                                view.cancel_bookmark_label_edit(cx);
                             }
                         }
                         view.bookmarks = list;
@@ -1003,11 +1062,8 @@ impl ShellView {
     }
 
     fn remove_bookmark(&mut self, id: i64, cx: &mut Context<Self>) {
-        if self.bookmark_editing_id == Some(id) {
-            self.bookmark_editing_id = None;
-            self.bookmark_edit_gen = self.bookmark_edit_gen.wrapping_add(1);
-            self.bookmark_label_input
-                .update(cx, |i, cx| i.set_text("", cx));
+        if self.bookmark_edit.editing_id == Some(id) {
+            self.cancel_bookmark_label_edit(cx);
         }
         let db = self.db.clone();
         let rt = self.rt_handle.clone();
@@ -1046,10 +1102,7 @@ impl ShellView {
     }
 
     pub(super) fn commit_bookmark_label_edit(&mut self, cx: &mut Context<Self>) {
-        if self.bookmark_label_saving {
-            return;
-        }
-        let Some(id) = self.bookmark_editing_id else {
+        let Some((id, edit_gen)) = self.bookmark_edit.begin_save() else {
             return;
         };
         let pos_sec = self
@@ -1060,8 +1113,7 @@ impl ShellView {
             .unwrap_or(0);
         let raw = self.bookmark_label_input.read(cx).text().to_string();
         let label = normalize_bookmark_label(&raw, pos_sec);
-        let edit_gen = self.bookmark_edit_gen;
-        self.bookmark_label_saving = true;
+        cx.notify();
         let db = self.db.clone();
         let rt = self.rt_handle.clone();
         cx.spawn(async move |this, cx| {
@@ -1069,14 +1121,14 @@ impl ShellView {
                 .spawn(async move { workflow::bookmark::bookmark_set_label(id, &label, &db).await })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.bookmark_label_saving = false;
+                let succeeded = matches!(res, Ok(Ok(_)));
+                // 対象 ID・編集世代の双方一致時のみ saving 解除・編集終了・入力クリアを行う
+                if view.bookmark_edit.finish_save(id, edit_gen, succeeded) {
+                    view.bookmark_label_input
+                        .update(cx, |inp, cx| inp.set_text("", cx));
+                }
                 match res {
                     Ok(Ok(_)) => {
-                        if view.bookmark_editing_id == Some(id)
-                            && view.bookmark_edit_gen == edit_gen
-                        {
-                            view.bookmark_editing_id = None;
-                        }
                         view.push_toast(
                             t(view.lang, "bookmark.labelSaved").to_string(),
                             ToastKind::Success,
@@ -1129,7 +1181,9 @@ impl ShellView {
                 .await;
             let _ = this.update(cx, |view, cx| match res {
                 Ok(Ok(_)) => {
-                    view.switch_tab_respecting_unsaved(NavTab::Play, cx);
+                    if view.navigate_on_play {
+                        view.switch_tab_respecting_unsaved(NavTab::Play, cx);
+                    }
                     cx.notify();
                 }
                 Ok(Err(e)) => {
@@ -1276,6 +1330,8 @@ impl ShellView {
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.queue_store.panel_selected = None;
                     this.queue_store.panel_side_tab = None;
+                    this.close_save_playlist_input(cx);
+                    this.cancel_bookmark_label_edit(cx);
                     cx.notify();
                 }))
                 .child(t(lang, "queue.tab.temp").to_string()),
@@ -1301,6 +1357,8 @@ impl ShellView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.queue_store.panel_selected = Some(pid);
                         this.queue_store.panel_side_tab = None;
+                        this.close_save_playlist_input(cx);
+                        this.cancel_bookmark_label_edit(cx);
                         cx.notify();
                     }))
                     .child(name),
@@ -1340,6 +1398,8 @@ impl ShellView {
                 .hover(move |s| s.bg(theme.bg_hover).text_color(theme.fg))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.queue_store.panel_side_tab = Some(QueuePanelSideTab::Waits);
+                    this.close_save_playlist_input(cx);
+                    this.cancel_bookmark_label_edit(cx);
                     cx.notify();
                 }))
                 .child(waits_label),
@@ -1374,6 +1434,7 @@ impl ShellView {
                 .hover(move |s| s.bg(theme.bg_hover).text_color(theme.fg))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.queue_store.panel_side_tab = Some(QueuePanelSideTab::Bookmarks);
+                    this.close_save_playlist_input(cx);
                     cx.notify();
                 }))
                 .child(bm_label),
@@ -1395,9 +1456,7 @@ impl ShellView {
                 false,
                 theme,
                 cx.listener(|this, _, _, cx| {
-                    this.queue_store.panel_open = false;
-                    this.save_playlist_open = false;
-                    this.bookmark_editing_id = None;
+                    this.close_queue_panel(cx);
                     cx.notify();
                 }),
             ));
@@ -1492,11 +1551,7 @@ impl ShellView {
                 item_count == 0,
                 theme,
                 cx.listener(|this, _, window, cx| {
-                    this.save_playlist_open = !this.save_playlist_open;
-                    if this.save_playlist_open {
-                        let fh = this.save_playlist_input.read(cx).focus_handle(cx);
-                        window.focus(&fh);
-                    }
+                    this.toggle_save_playlist_input(window, cx);
                     cx.notify();
                 }),
             ))
@@ -1818,7 +1873,7 @@ impl ShellView {
             let pos_label = fmt_bookmark_sec_i64(pos_sec);
             let title = bookmark_title(b).to_string();
             let label = b.label.clone();
-            let editing = self.bookmark_editing_id == Some(id);
+            let editing = self.bookmark_edit.editing_id == Some(id);
 
             let mut text_col = div()
                 .flex_1()
@@ -1845,7 +1900,7 @@ impl ShellView {
                     SharedString::from(format!("qp-bm-save-{id}")),
                     t(lang, "bookmark.labelSave"),
                     ButtonVariant::Primary,
-                    self.bookmark_label_saving,
+                    self.bookmark_edit.saving,
                     theme,
                     cx.listener(|this, _, _, cx| {
                         this.commit_bookmark_label_edit(cx);
@@ -1857,17 +1912,10 @@ impl ShellView {
                     SharedString::from(format!("qp-bm-edit-{id}")),
                     t(lang, "bookmark.edit"),
                     ButtonVariant::Ghost,
-                    false,
+                    self.bookmark_edit.saving,
                     theme,
                     cx.listener(move |this, _, window, cx| {
-                        this.bookmark_editing_id = Some(id);
-                        this.bookmark_edit_gen = this.bookmark_edit_gen.wrapping_add(1);
-                        let initial = edit_label.clone();
-                        this.bookmark_label_input.update(cx, |inp, cx| {
-                            inp.set_text(initial, cx);
-                        });
-                        let fh = this.bookmark_label_input.read(cx).focus_handle(cx);
-                        window.focus(&fh);
+                        this.begin_bookmark_label_edit(id, edit_label.clone(), window, cx);
                         cx.notify();
                     }),
                 ));
