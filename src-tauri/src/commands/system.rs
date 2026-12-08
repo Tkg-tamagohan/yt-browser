@@ -1,14 +1,12 @@
 //! DB・設定・yt-dlp のシステム系コマンド。
 
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, State};
 
 use crate::adapters::TauriEventSink;
 use crate::error::UiError;
 use std::sync::Arc;
 use ytb_core::db::Db;
-use ytb_core::model::{
-    DbSize, DbStatus, DepStatus, ExportDump, MonitorInfo, SettingChanged, YtDlpStatus,
-};
+use ytb_core::model::{DbSize, DbStatus, DepStatus, MonitorInfo, YtDlpStatus};
 use ytb_core::workflow;
 use ytb_core::yt::{self, YtDlpResolver};
 
@@ -160,21 +158,9 @@ pub async fn setup_deps_pending(db: State<'_, Db>) -> Result<bool, UiError> {
 /// `path` はフロント側の保存ダイアログで選ばせた値をそのまま受け取る。
 #[tauri::command]
 pub async fn data_export(path: String, db: State<'_, Db>) -> Result<(), UiError> {
-    let path = path.trim().to_string();
-    if path.is_empty() {
-        return Err(UiError::invalid_input("保存先パスが空です"));
-    }
-    let db = db.inner().clone();
-    tokio::task::spawn_blocking(move || -> Result<(), UiError> {
-        let dump = db.export_dump()?;
-        let json = serde_json::to_string_pretty(&dump)
-            .map_err(|e| UiError::internal(format!("ダンプの直列化に失敗: {e}")))?;
-        std::fs::write(&path, json)
-            .map_err(|e| UiError::internal(format!("エクスポートファイルの書き込みに失敗: {e}")))?;
-        Ok(())
-    })
-    .await
-    .map_err(|e| UiError::internal(format!("ワーカーが中断しました: {e}")))?
+    workflow::system::data_export(&path, db.inner())
+        .await
+        .map_err(UiError::from)
 }
 
 /// `data_import`（FR-62・FR-94、仕様決定 CM・DX）。`data_export` が書き出した JSON を
@@ -193,72 +179,35 @@ pub async fn data_import(
     meta_resolver: State<'_, Arc<ytb_core::metaresolve::MetaResolver>>,
     ytapi: State<'_, Arc<ytb_core::ytapi::YtApi>>,
 ) -> Result<(), UiError> {
-    let path = path.trim().to_string();
-    if path.is_empty() {
-        return Err(UiError::invalid_input("読み込み元パスが空です"));
-    }
-    struct ImportOutcome {
-        changed: Vec<(String, Option<String>)>,
-        pip_fit_raw: Option<String>,
-        ytapi_key: Option<String>,
-    }
-    let db_owned = db.inner().clone();
-    let outcome = tokio::task::spawn_blocking(move || -> Result<ImportOutcome, UiError> {
-        let text = std::fs::read_to_string(&path)
-            .map_err(|e| UiError::invalid_input(format!("インポートファイルを読めません: {e}")))?;
-        let dump: ExportDump = serde_json::from_str(&text)
-            .map_err(|e| UiError::invalid_input(format!("インポート形式が不正です: {e}")))?;
-        let changed = db_owned.import_dump(&dump)?;
-        let pip_fit_raw = db_owned.setting_get(ytb_core::mpv::SETTING_PIP_FIT_ASPECT)?;
-        let ytapi_key = db_owned.setting_get(ytb_core::ytapi::SETTING_YOUTUBE_API_KEY)?;
-        Ok(ImportOutcome {
-            changed,
-            pip_fit_raw,
-            ytapi_key,
-        })
-    })
+    let sink = TauriEventSink::new(app);
+    workflow::system::data_import(
+        &path,
+        db.inner(),
+        players.inner(),
+        feed_poller.inner(),
+        meta_resolver.inner(),
+        ytapi.inner(),
+        &sink,
+    )
     .await
-    .map_err(|e| UiError::internal(format!("ワーカーが中断しました: {e}")))??;
-
-    ytapi.on_key_changed(outcome.ytapi_key.as_deref());
-    // 稼働中プレイヤーの PiP アスペクト比追従を最新設定（未設定時は既定 true）へ同期する。
-    // settings://changed 送出前に配って画面表示と窓の実態を揃える（settings_set と同順）。
-    players
-        .set_pip_fit_all(ytb_core::mpv::pip_fit_aspect_enabled(outcome.pip_fit_raw))
-        .await;
-    for (key, after) in outcome.changed {
-        let _ = app.emit(
-            "settings://changed",
-            SettingChanged {
-                key,
-                value: after.unwrap_or_default(),
-            },
-        );
-    }
-    let poller = Arc::clone(feed_poller.inner());
-    let _ = tokio::task::spawn_blocking(move || {
-        poller.sync_after_import();
-    })
-    .await;
-    meta_resolver.wake_now();
-    Ok(())
+    .map_err(UiError::from)
 }
 
 /// `db_size`（FR-66、仕様決定 CQ）。DB 本体と WAL/SHM サイドファイルの
 /// 合計バイト数を返す（設定画面の運用節の表示用）。
 #[tauri::command]
 pub async fn db_size(db: State<'_, Db>) -> Result<DbSize, UiError> {
-    super::run_db(db.inner(), |db| Ok(db.db_size()?)).await
+    workflow::system::db_size(db.inner())
+        .await
+        .map_err(UiError::from)
 }
 
 /// `db_vacuum`（FR-66、仕様決定 CQ）。`VACUUM` で DB ファイルを再構築する。
 #[tauri::command]
 pub async fn db_vacuum(db: State<'_, Db>) -> Result<(), UiError> {
-    let db = db.inner().clone();
-    tokio::task::spawn_blocking(move || db.db_vacuum())
+    workflow::system::db_vacuum(db.inner())
         .await
-        .map_err(|e| UiError::internal(format!("ワーカーが中断しました: {e}")))??;
-    Ok(())
+        .map_err(UiError::from)
 }
 
 /// `db_cleanup_orphans`（FR-66、仕様決定 CQ）。孤児行（参照切れの
@@ -266,10 +215,9 @@ pub async fn db_vacuum(db: State<'_, Db>) -> Result<(), UiError> {
 /// 戻り値は削除した行数。
 #[tauri::command]
 pub async fn db_cleanup_orphans(db: State<'_, Db>) -> Result<u64, UiError> {
-    let db = db.inner().clone();
-    Ok(tokio::task::spawn_blocking(move || db.db_cleanup_orphans())
+    workflow::system::db_cleanup_orphans(db.inner())
         .await
-        .map_err(|e| UiError::internal(format!("ワーカーが中断しました: {e}")))??)
+        .map_err(UiError::from)
 }
 
 /// `perf_mark` の戻り値（Phase 0 / Issue #236）。

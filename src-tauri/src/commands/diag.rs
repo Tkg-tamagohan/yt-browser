@@ -5,7 +5,8 @@ use tauri_plugin_opener::OpenerExt;
 
 use crate::error::UiError;
 use ytb_core::db::Db;
-use ytb_core::diag::{export_bundle, DiagContext};
+use ytb_core::diag::DiagContext;
+use ytb_core::workflow;
 use ytb_core::yt::YtDlpResolver;
 
 /// `diag_export`（FR-82、仕様決定 DG）。アプリログ・設定・環境情報を
@@ -18,10 +19,6 @@ pub async fn diag_export(
     db: State<'_, Db>,
     resolver: State<'_, YtDlpResolver>,
 ) -> Result<(), UiError> {
-    let path = path.trim().to_string();
-    if path.is_empty() {
-        return Err(UiError::invalid_input("保存先パスが空です"));
-    }
     let ctx = DiagContext {
         db: &db,
         ytdlp: &resolver,
@@ -32,8 +29,9 @@ pub async fn diag_export(
         windowing: ytb_core::mpv::windowing_system(),
         runtime_version: tauri::VERSION,
     };
-    export_bundle(std::path::Path::new(&path), &ctx).await?;
-    Ok(())
+    workflow::diag::diag_export(&path, &ctx)
+        .await
+        .map_err(UiError::from)
 }
 
 /// `diag_open_log_dir`（FR-95、仕様決定 EA）。アプリログを置くディレクトリを

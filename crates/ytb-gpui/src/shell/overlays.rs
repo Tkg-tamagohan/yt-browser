@@ -48,8 +48,9 @@ impl ShellView {
         let changed = self.active_tab != tab;
         self.active_tab = tab;
         if tab != NavTab::Settings {
-            // 非 /settings タブへ実際に遷移した際は離脱確認モーダルの孤立残留を防ぐ
+            // 非 /settings タブへ実際に遷移した際は離脱確認・運用確認モーダルの孤立残留を防ぐ
             self.settings_leave_target = None;
+            self.settings_ops_confirm = None;
             self.settings_leave_modal_focus_state.clear();
         }
         if changed {
@@ -275,15 +276,19 @@ impl ShellView {
         .detach();
     }
 
-    /// 現在モーダルダイアログ（未保存離脱確認等）が表示中か返す。
+    /// 現在モーダルダイアログ（未保存離脱確認・運用確認）が表示中か返す。
     pub(super) fn is_modal_open(&self) -> bool {
+        let on_settings = self.active_tab == NavTab::Settings;
         crate::logic::settings::is_unsaved_leave_modal_active(
-            self.active_tab == NavTab::Settings,
+            on_settings,
             self.settings_leave_target.is_some(),
+        ) || crate::logic::settings_mgmt::is_ops_confirm_modal_active(
+            on_settings,
+            self.settings_ops_confirm.is_some(),
         )
     }
 
-    /// 全 28 `TextInput`（既存 12 スロット + `/settings` 15 スロット）の
+    /// 全 29 `TextInput`（既存 12 スロット + `/settings` 17 スロット）の
     /// 可視状態と `FocusHandle` 状態を一元収集する。
     fn text_input_focus_states(&self, window: &Window, cx: &App) -> Vec<TextInputFocusState> {
         let mut states = vec![
@@ -728,7 +733,11 @@ impl ShellView {
             && !self.settings.has_marked_text(cx)
         {
             if self.is_modal_open() {
-                self.settings_cancel_leave(window, cx);
+                if self.settings_ops_confirm.is_some() {
+                    self.settings_cancel_ops_confirm(window, cx);
+                } else {
+                    self.settings_cancel_leave(window, cx);
+                }
                 return;
             }
             if self.context_menu.is_open() {

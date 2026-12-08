@@ -202,6 +202,14 @@ impl PlaylistTabState {
         self.renaming_edit_gen = self.renaming_edit_gen.wrapping_add(1);
     }
 
+    /// `data_import` 後の全再同期向けにリネーム状態・選択中プレイリスト・項目キャッシュと世代を初期化する。
+    pub fn reset_for_import(&mut self) {
+        self.clear_rename();
+        self.selected_id = None;
+        self.items_req = self.items_req.wrapping_add(1);
+        self.clear_selected_items();
+    }
+
     /// 一覧更新後にリネーム対象プレイリストが消滅していた場合、`renaming_id` をリセットする。
     pub fn clear_stale_renaming_id(&mut self, playlists: &[Playlist]) -> bool {
         if let Some(id) = self.renaming_id {
@@ -970,5 +978,26 @@ mod tests {
         // P2 自身の世代で完了すれば解除され true を返す
         assert!(st.on_playlist_renamed(2, gen_p2));
         assert_eq!(st.renaming_id, None);
+    }
+
+    /// PLP-08: `reset_for_import` がリネーム編集世代・項目取得世代を進め、選択中プレイリストと項目をクリアする。
+    #[test]
+    fn plp_08_reset_for_import_clears_selection_items_and_bumps_generations() {
+        let mut st = PlaylistTabState::default();
+        let req = st.select_playlist(1);
+        assert!(st.apply_initial_items(req, 1, vec![sample_entry("old1", 0)]));
+        let gen_before = st.begin_rename(1);
+        st.renaming_submitting = true;
+
+        st.reset_for_import();
+
+        assert_eq!(st.selected_id, None);
+        assert_eq!(st.renaming_id, None);
+        assert!(!st.renaming_submitting);
+        assert_ne!(st.renaming_edit_gen, gen_before);
+        assert!(st.items.is_empty());
+        // インポート前の進行中リネーム完了や項目取得応答は世代不一致で拒否される
+        assert!(!st.on_playlist_renamed(1, gen_before));
+        assert!(!st.apply_initial_items(req, 1, vec![sample_entry("stale", 0)]));
     }
 }

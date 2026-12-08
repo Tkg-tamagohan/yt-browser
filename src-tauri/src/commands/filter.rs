@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use tauri::State;
 
-use super::run_db;
 use crate::error::UiError;
 use ytb_core::db::Db;
 
@@ -50,42 +49,9 @@ pub async fn filter_add(
     db: State<'_, Db>,
     ng: State<'_, Arc<ytb_core::filter::NgMatcher>>,
 ) -> Result<ytb_core::model::Filter, UiError> {
-    let target = target.trim().to_string();
-    let kind = kind.trim().to_string();
-    let pattern = pattern.trim().to_string();
-    if !ytb_core::model::FILTER_TARGETS.contains(&target.as_str()) {
-        return Err(UiError::invalid_input(format!(
-            "target が不正です: {target}"
-        )));
-    }
-    if !ytb_core::model::FILTER_KINDS.contains(&kind.as_str()) {
-        return Err(UiError::invalid_input(
-            "kind は literal / regex / highlight です",
-        ));
-    }
-    if pattern.is_empty() {
-        return Err(UiError::invalid_input("pattern が空です"));
-    }
-    if pattern.len() > 512 {
-        return Err(UiError::invalid_input(
-            "pattern が長すぎます（512 文字上限）",
-        ));
-    }
-    if kind == "regex" {
-        regex::Regex::new(&pattern)
-            .map_err(|e| UiError::invalid_input(format!("正規表現が不正です: {e}")))?;
-    }
-    let db = db.inner().clone();
-    let ng = ng.inner().clone();
-    // フィルタ登録と Aho-Corasick / RegexSet の再構築（ng.refresh()）を
-    // ブロッキング側へ逃がす
-    tokio::task::spawn_blocking(move || -> Result<ytb_core::model::Filter, UiError> {
-        let f = db.filter_add(&target, &kind, &pattern)?;
-        ng.refresh()?;
-        Ok(f)
-    })
-    .await
-    .map_err(|e| UiError::internal(format!("ワーカーが中断しました: {e}")))?
+    ytb_core::workflow::filter::filter_add(&target, &kind, &pattern, db.inner(), ng.inner())
+        .await
+        .map_err(UiError::from)
 }
 
 /// `filter_remove`。削除して NG 評価器を作り直す。
@@ -95,19 +61,15 @@ pub async fn filter_remove(
     db: State<'_, Db>,
     ng: State<'_, Arc<ytb_core::filter::NgMatcher>>,
 ) -> Result<(), UiError> {
-    let db = db.inner().clone();
-    let ng = ng.inner().clone();
-    tokio::task::spawn_blocking(move || -> Result<(), UiError> {
-        db.filter_remove(id)?;
-        ng.refresh()?;
-        Ok(())
-    })
-    .await
-    .map_err(|e| UiError::internal(format!("ワーカーが中断しました: {e}")))?
+    ytb_core::workflow::filter::filter_remove(id, db.inner(), ng.inner())
+        .await
+        .map_err(UiError::from)
 }
 
 /// `filter_list`。登録済み NG フィルタの一覧。
 #[tauri::command]
 pub async fn filter_list(db: State<'_, Db>) -> Result<Vec<ytb_core::model::Filter>, UiError> {
-    run_db(db.inner(), |db| Ok(db.filter_list()?)).await
+    ytb_core::workflow::filter::filter_list(db.inner())
+        .await
+        .map_err(UiError::from)
 }

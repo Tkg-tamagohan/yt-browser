@@ -17,6 +17,7 @@ use crate::logic::settings::{
     parse_settings_form_state, resolve_quality_to_apply, select_quality_apply_targets,
     should_confirm_unsaved_leave, CommittedField, SETTING_KEYS,
 };
+use crate::logic::settings_mgmt::should_continue_settings_save;
 use crate::pages::settings::{render_settings_page, render_unsaved_leave_modal, SettingsCallbacks};
 
 use super::{NavTab, ShellView};
@@ -29,6 +30,7 @@ impl ShellView {
         if self.deps_list.is_empty() && !self.deps_loading {
             self.refresh_deps_status(cx);
         }
+        self.settings_mgmt_on_enter(cx);
         if !self.settings.initialized {
             self.settings_load_all(cx);
         } else {
@@ -38,6 +40,9 @@ impl ShellView {
 
     /// DB から `/settings` 対象の全 37 設定を非同期読込する。
     pub(super) fn settings_load_all(&mut self, cx: &mut Context<Self>) {
+        if self.settings.mgmt.ops_busy || self.settings.mgmt.ops_dialog_open {
+            return;
+        }
         self.settings.load_req = self.settings.load_req.wrapping_add(1);
         let req = self.settings.load_req;
         self.settings.loading = true;
@@ -79,7 +84,10 @@ impl ShellView {
                         view.settings.form = parsed.clone();
                         view.settings.saved_snapshot = parsed;
                         view.settings.sync_inputs_from_form(cx);
-                        if !view.settings.saving {
+                        if !view.settings.saving
+                            && !view.settings.mgmt.ops_busy
+                            && !view.settings.mgmt.ops_dialog_open
+                        {
                             view.settings.set_form_inputs_disabled(false, cx);
                         }
                         cx.notify();
@@ -91,7 +99,11 @@ impl ShellView {
                             view.settings.loading = false;
                             view.settings.load_error = Some(err_msg.clone());
                             // 未初期化のままなら既定値フォームの誤編集・誤保存を防ぐため無効状態を維持する
-                            if view.settings.initialized && !view.settings.saving {
+                            if view.settings.initialized
+                                && !view.settings.saving
+                                && !view.settings.mgmt.ops_busy
+                                && !view.settings.mgmt.ops_dialog_open
+                            {
                                 view.settings.set_form_inputs_disabled(false, cx);
                             }
                             view.push_toast(
@@ -109,7 +121,11 @@ impl ShellView {
                         if view.settings.load_req == req {
                             view.settings.loading = false;
                             view.settings.load_error = Some(err_msg.clone());
-                            if view.settings.initialized && !view.settings.saving {
+                            if view.settings.initialized
+                                && !view.settings.saving
+                                && !view.settings.mgmt.ops_busy
+                                && !view.settings.mgmt.ops_dialog_open
+                            {
                                 view.settings.set_form_inputs_disabled(false, cx);
                             }
                             cx.notify();
@@ -133,7 +149,7 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.settings.saving {
+        if self.settings.saving || self.settings.mgmt.ops_busy {
             return;
         }
         if should_confirm_unsaved_leave(
@@ -146,6 +162,7 @@ impl ShellView {
             self.blur_any_focused_text_input(window, cx);
             self.close_video_context_menu(cx);
             self.close_feed_dropdown(cx);
+            self.settings_ops_confirm = None;
             self.settings_leave_target = Some(tab);
             self.settings_leave_modal_focus_state.clear();
             window.focus(&self.settings_leave_modal_focus);
@@ -160,7 +177,7 @@ impl ShellView {
     /// `/settings` で保存中または未保存離脱確認対象の場合は強制遷移せずモーダル確認へ委譲する。
     pub(super) fn switch_tab_respecting_unsaved(&mut self, tab: NavTab, cx: &mut Context<Self>) {
         if self.active_tab == NavTab::Settings && tab != NavTab::Settings {
-            if self.settings.saving {
+            if self.settings.saving || self.settings.mgmt.ops_busy {
                 return;
             }
             if should_confirm_unsaved_leave(
@@ -174,6 +191,7 @@ impl ShellView {
                 self.clear_all_text_input_marked_text(cx);
                 self.close_video_context_menu(cx);
                 self.close_feed_dropdown(cx);
+                self.settings_ops_confirm = None;
                 self.settings_leave_target = Some(tab);
                 self.settings_leave_modal_focus_state
                     .request_deferred_focus();
@@ -190,7 +208,9 @@ impl ShellView {
             self.settings.initialized,
             self.settings.loading,
             self.settings.saving,
-        ) {
+        ) || self.settings.mgmt.ops_busy
+            || self.settings.mgmt.ops_dialog_open
+        {
             return;
         }
         self.settings.form = self.settings.saved_snapshot.clone();
@@ -255,7 +275,9 @@ impl ShellView {
             self.settings.initialized,
             self.settings.loading,
             self.settings.saving,
-        ) {
+        ) || self.settings.mgmt.ops_busy
+            || self.settings.mgmt.ops_dialog_open
+        {
             return;
         }
 
@@ -329,12 +351,25 @@ impl ShellView {
         let quality_to_apply = plan.quality_to_apply;
         let initial_pending_q = self.settings.pending_quality_apply.clone();
         let overrides_snapshot = self.format_overrides.clone();
+        let save_import_gen = self.settings.mgmt.import_gen;
 
         cx.spawn(async move |this, cx| {
             let mut committed_quality: Option<String> = None;
             let mut ytapi_committed = false;
+            let mut aborted_by_import = false;
 
             for op in ops {
+                let mut still_valid = false;
+                let _ = this.update(cx, |view, _| {
+                    still_valid = should_continue_settings_save(
+                        save_import_gen,
+                        view.settings.mgmt.import_gen,
+                    );
+                });
+                if !still_valid {
+                    aborted_by_import = true;
+                    break;
+                }
                 let db_c = db.clone();
                 let players_c = players.clone();
                 let ytapi_c = ytapi.clone();
@@ -368,6 +403,13 @@ impl ShellView {
                         let pending_q_on_commit =
                             is_quality.then(|| quality_to_apply.clone()).flatten();
                         let _ = this.update(cx, |view, cx| {
+                            if !should_continue_settings_save(
+                                save_import_gen,
+                                view.settings.mgmt.import_gen,
+                            ) {
+                                aborted_by_import = true;
+                                return;
+                            }
                             // DB 書込成功直後にのみ saved_snapshot の該当項目を確定させる（onCommitted 不変条件）
                             apply_committed_field(&mut view.settings.saved_snapshot, &committed);
                             // 正規化が発生し得る項目は表示フォームも保存済み正規化値へ揃える
@@ -378,6 +420,9 @@ impl ShellView {
                             view.settings.sync_inputs_from_form(cx);
                             cx.notify();
                         });
+                        if aborted_by_import {
+                            break;
+                        }
                     }
                     Ok(Err(e)) => {
                         had_error = true;
@@ -407,11 +452,15 @@ impl ShellView {
             }
 
             // 画質式を保存または前回部分失敗分が残っている場合は、個別画質指定済みを除いた稼働中インスタンスへ即時適用する
-            let target_quality = resolve_quality_to_apply(
-                committed_quality.as_deref(),
-                initial_pending_q.as_deref(),
-                &current_effective_q,
-            );
+            let target_quality = if aborted_by_import {
+                None
+            } else {
+                resolve_quality_to_apply(
+                    committed_quality.as_deref(),
+                    initial_pending_q.as_deref(),
+                    &current_effective_q,
+                )
+            };
             let mut applied_count: usize = 0;
             let mut apply_failed_count: usize = 0;
             if let Some(format) = target_quality {
@@ -458,8 +507,23 @@ impl ShellView {
 
             let _ = this.update(cx, |view, cx| {
                 view.settings.saving = false;
-                if view.settings.initialized && !view.settings.loading {
+                if view.settings.initialized
+                    && !view.settings.loading
+                    && !view.settings.mgmt.ops_busy
+                    && !view.settings.mgmt.ops_dialog_open
+                {
                     view.settings.set_form_inputs_disabled(false, cx);
+                }
+                if aborted_by_import
+                    || !should_continue_settings_save(
+                        save_import_gen,
+                        view.settings.mgmt.import_gen,
+                    )
+                {
+                    view.settings_leave_target = None;
+                    view.settings_leave_modal_focus_state.clear();
+                    cx.notify();
+                    return;
                 }
                 if apply_failed_count == 0 {
                     view.settings.pending_quality_apply = None;
@@ -515,7 +579,9 @@ impl ShellView {
             self.settings.initialized,
             self.settings.loading,
             self.settings.saving,
-        ) || self.settings.ytapi_testing
+        ) || self.settings.mgmt.ops_busy
+            || self.settings.mgmt.ops_dialog_open
+            || self.settings.ytapi_testing
         {
             return;
         }
@@ -720,15 +786,18 @@ impl ShellView {
             on_refresh_deps: mk_unit(|this, _, cx| this.refresh_deps_status(cx)),
         };
 
+        let mgmt_cb = self.build_settings_mgmt_callbacks(cx);
         render_settings_page(
             &self.settings,
             &self.deps_list,
             self.deps_loading,
+            &self.notice_history,
             self.tz_offset_minutes,
             self.theme,
             self.density,
             self.lang,
             cb,
+            mgmt_cb,
         )
     }
 

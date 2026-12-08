@@ -1,4 +1,4 @@
-//! `/settings` 設定画面（Phase 4-8a: 骨格・節検索・未保存変更バー・離脱確認モーダル・設定フォーム 14 節）。
+//! `/settings` 設定画面（骨格・節検索・未保存変更バー・離脱確認モーダル・設定フォーム 14 節＋管理・運用 6 節）。
 //!
 //! 3 層一方向依存を維持するため、`shell` へ逆参照せず全操作をコールバック経由で受け取る。
 
@@ -26,10 +26,16 @@ use crate::logic::settings::{
     DEFAULT_PIP_GEOMETRY, DEMUXER_MAX_BACK_BYTES_OPTIONS, DEMUXER_MAX_BYTES_OPTIONS, HWDEC_MODES,
     LIVE_WAIT_ACTIONS, QUALITY_PRESETS, SPONSOR_ACTIONS, SPONSOR_CATEGORIES, TONE_MAPPINGS,
 };
+use crate::logic::settings_mgmt::NoticeHistoryStore;
 use crate::logic::shortcuts::TextInputFocusState;
+use crate::pages::settings_mgmt::{
+    render_blocked_section, render_categories_section, render_filters_section,
+    render_ngusers_section, render_notices_section, render_ops_section, SettingsMgmtCallbacks,
+    SettingsMgmtState,
+};
 use crate::theme::{Density, Theme};
 
-/// `/settings` ページが所有するフォーム状態と 15 個の `TextInput` エンティティ。
+/// `/settings` ページが所有するフォーム状態・管理状態と 17 個の `TextInput` エンティティ。
 pub struct SettingsPageState {
     pub initialized: bool,
     pub loading: bool,
@@ -47,6 +53,7 @@ pub struct SettingsPageState {
     pub show_po_token: bool,
     pub show_api_key: bool,
     pub filter_query: String,
+    pub mgmt: SettingsMgmtState,
 
     // 全 15 入力欄
     pub filter_input: Entity<TextInput>,
@@ -127,6 +134,8 @@ impl SettingsPageState {
             input
         });
 
+        let mgmt = SettingsMgmtState::new(theme, lang, cx);
+
         let state = Self {
             initialized: false,
             loading: false,
@@ -144,6 +153,7 @@ impl SettingsPageState {
             show_po_token: false,
             show_api_key: false,
             filter_query: String::new(),
+            mgmt,
             filter_input,
             custom_format_input,
             wheel_delta_input,
@@ -172,8 +182,8 @@ impl SettingsPageState {
         self.ytapi_test_result = None;
     }
 
-    /// 全 15 個の `TextInput` への参照一覧（購読登録・テーマ同期用）。
-    pub fn all_inputs(&self) -> [&Entity<TextInput>; 15] {
+    /// 全 17 個の `TextInput` への参照一覧（購読登録・テーマ同期・IME 解除用）。
+    pub fn all_inputs(&self) -> [&Entity<TextInput>; 17] {
         [
             &self.filter_input,
             &self.custom_format_input,
@@ -190,6 +200,8 @@ impl SettingsPageState {
             &self.ytdlp_path_input,
             &self.po_token_input,
             &self.youtube_api_key_input,
+            &self.mgmt.filter_pattern_input,
+            &self.mgmt.nguser_pattern_input,
         ]
     }
 
@@ -215,14 +227,14 @@ impl SettingsPageState {
         }
     }
 
-    /// 全 15 個の `TextInput` の可視条件（実マウント条件と完全一致）とフォーカス状態を返す。
+    /// 全 17 個の `TextInput` の可視条件（実マウント条件と完全一致）とフォーカス状態を返す。
     pub fn text_input_focus_states(
         &self,
         on_settings_tab: bool,
         lang: Language,
         window: &Window,
         cx: &App,
-    ) -> [TextInputFocusState; 15] {
+    ) -> [TextInputFocusState; 17] {
         let visible_sections = filter_section_ids(&self.filter_query, lang);
         let vis = |sec: SettingsSectionId| {
             is_settings_section_input_visible(on_settings_tab, visible_sections.contains(&sec))
@@ -293,6 +305,14 @@ impl SettingsPageState {
                 visible: vis(SettingsSectionId::Deps),
                 handle_focused: focused(&self.youtube_api_key_input),
             },
+            TextInputFocusState {
+                visible: vis(SettingsSectionId::Filters),
+                handle_focused: focused(&self.mgmt.filter_pattern_input),
+            },
+            TextInputFocusState {
+                visible: vis(SettingsSectionId::NgUsers),
+                handle_focused: focused(&self.mgmt.nguser_pattern_input),
+            },
         ]
     }
 
@@ -334,6 +354,7 @@ impl SettingsPageState {
         let api_ph = t(lang, "settings.deps.youtubeApiKeyPlaceholder").to_string();
         self.youtube_api_key_input
             .update(cx, |i, cx| i.set_placeholder(api_ph, cx));
+        self.mgmt.sync_placeholders(lang, cx);
     }
 
     /// `self.form` の各フィールド値を 14 フォーム `TextInput` へ反映する。
@@ -527,15 +548,19 @@ pub fn render_settings_page(
     state: &SettingsPageState,
     deps_list: &[DepStatus],
     deps_loading: bool,
+    notice_history: &NoticeHistoryStore,
     tz_offset_minutes: i32,
     theme: Theme,
     density: Density,
     lang: Language,
     cb: SettingsCallbacks,
+    mgmt_cb: SettingsMgmtCallbacks,
 ) -> AnyElement {
     let metrics = density.metrics();
     let pad = metrics.row_pad_y + 6.0;
-    let busy = !can_edit_or_save_settings(state.initialized, state.loading, state.saving);
+    let busy = !can_edit_or_save_settings(state.initialized, state.loading, state.saving)
+        || state.mgmt.ops_busy
+        || state.mgmt.ops_dialog_open;
     let changes = if state.initialized {
         state.changes(lang)
     } else {
@@ -606,7 +631,10 @@ pub fn render_settings_page(
                     "settings-reload-btn",
                     t(lang, "settings.reload"),
                     ButtonVariant::Primary,
-                    state.loading,
+                    state.loading
+                        || state.saving
+                        || state.mgmt.ops_busy
+                        || state.mgmt.ops_dialog_open,
                     theme,
                     move |_, win, cx| on_reload(win, cx),
                 )),
@@ -1276,7 +1304,18 @@ pub fn render_settings_page(
         page = page.child(card);
     }
 
-    // ---- 9. livewait（ライブ待機） ----
+    // ---- 9. categories（カテゴリ並べ替え: 即時保存） ----
+    if visible.contains(&SettingsSectionId::Categories) {
+        page = page.child(render_categories_section(
+            &state.mgmt,
+            theme,
+            pad,
+            lang,
+            mgmt_cb.on_move_category,
+        ));
+    }
+
+    // ---- 10. livewait（ライブ待機） ----
     if visible.contains(&SettingsSectionId::LiveWait) {
         let lw_opts: Vec<(String, String)> = LIVE_WAIT_ACTIONS
             .iter()
@@ -1482,7 +1521,44 @@ pub fn render_settings_page(
         page = page.child(card);
     }
 
-    // ---- 13. deps（依存コマンド・PO Token・YouTube Data API キー） ----
+    // ---- 14. blocked（ブロック中チャンネル） ----
+    if visible.contains(&SettingsSectionId::Blocked) {
+        page = page.child(render_blocked_section(
+            &state.mgmt,
+            theme,
+            pad,
+            lang,
+            mgmt_cb.on_unblock_channel,
+        ));
+    }
+
+    // ---- 15. filters（NG フィルタ） ----
+    if visible.contains(&SettingsSectionId::Filters) {
+        page = page.child(render_filters_section(
+            &state.mgmt,
+            theme,
+            pad,
+            lang,
+            mgmt_cb.on_select_filter_target,
+            mgmt_cb.on_select_filter_kind,
+            mgmt_cb.on_add_filter,
+            mgmt_cb.on_remove_filter.clone(),
+        ));
+    }
+
+    // ---- 16. ngusers（NG ユーザー） ----
+    if visible.contains(&SettingsSectionId::NgUsers) {
+        page = page.child(render_ngusers_section(
+            &state.mgmt,
+            theme,
+            pad,
+            lang,
+            mgmt_cb.on_add_nguser,
+            mgmt_cb.on_remove_filter,
+        ));
+    }
+
+    // ---- 17. deps（依存コマンド・PO Token・YouTube Data API キー） ----
     if visible.contains(&SettingsSectionId::Deps) {
         let on_toggle_po = cb.on_toggle_show_po_token.clone();
         let on_clear_po = cb.on_clear_po_token.clone();
@@ -1729,7 +1805,35 @@ pub fn render_settings_page(
         page = page.child(card);
     }
 
-    // ---- 後続フェーズ（Phase 4-8b / 4-8c）切り離し注記 ----
+    // ---- 19. ops（データ入出力・診断 zip・DB 保守） ----
+    if visible.contains(&SettingsSectionId::Ops) {
+        page = page.child(render_ops_section(
+            &state.mgmt,
+            state.saving,
+            theme,
+            pad,
+            lang,
+            mgmt_cb.on_ops_export,
+            mgmt_cb.on_ops_import,
+            mgmt_cb.on_ops_diag,
+            mgmt_cb.on_ops_vacuum,
+            mgmt_cb.on_ops_cleanup,
+        ));
+    }
+
+    // ---- 20. notices（通知履歴） ----
+    if visible.contains(&SettingsSectionId::Notices) {
+        page = page.child(render_notices_section(
+            notice_history,
+            tz_offset_minutes,
+            theme,
+            pad,
+            lang,
+            mgmt_cb.on_clear_notices,
+        ));
+    }
+
+    // ---- 後続フェーズ（Phase 4-8c）切り離し注記 ----
     if state.filter_query.trim().is_empty() {
         page = page.child(section_card(
             t(lang, "settings.futureSections.title"),

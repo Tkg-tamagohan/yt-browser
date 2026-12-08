@@ -488,7 +488,7 @@ impl ShellView {
         cx.notify();
     }
 
-    fn fetch_playing_channel(
+    pub(super) fn fetch_playing_channel(
         &mut self,
         instance_id: u32,
         video_id: String,

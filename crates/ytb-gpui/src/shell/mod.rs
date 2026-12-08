@@ -17,6 +17,7 @@ mod player;
 mod queue;
 mod search;
 mod settings;
+mod settings_mgmt;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -71,6 +72,9 @@ use crate::logic::queue::{ArmTarget, PersistJob, QueueKey, QueueStore};
 use crate::logic::seek::SponsorSegment;
 use crate::logic::settings::{
     ui_confirm_unsaved_enabled, UnsavedLeaveModalFocusState, SETTING_UI_CONFIRM_UNSAVED,
+};
+use crate::logic::settings_mgmt::{
+    now_epoch_ms, NoticeHistoryEntry, NoticeHistoryStore, OpsConfirmAction,
 };
 use crate::logic::shortcuts::{LibraryShortcutTab, ShortcutRowKey};
 use crate::pages::chat_popup::ChatPopupView;
@@ -388,6 +392,7 @@ pub struct ShellView {
     library: LibraryPageState,
     settings: SettingsPageState,
     settings_leave_target: Option<NavTab>,
+    settings_ops_confirm: Option<OpsConfirmAction>,
     settings_leave_modal_focus: FocusHandle,
     settings_leave_modal_focus_state: UnsavedLeaveModalFocusState,
     confirm_unsaved: bool,
@@ -402,8 +407,9 @@ pub struct ShellView {
     navigate_on_play_req: u64,
     m6_bench: Option<M6BenchState>,
 
-    // 通知トースト
+    // 通知トースト・セッション内通知履歴（上限 200 件）
     toasts: ToastQueue,
+    notice_history: NoticeHistoryStore,
 }
 
 async fn fetch_video_action_snapshot(
@@ -524,6 +530,42 @@ impl ShellView {
             this.settings.form.youtube_api_key = v;
             this.settings.invalidate_ytapi_test();
         });
+        cx.subscribe(
+            &settings_page.mgmt.filter_pattern_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Change(val) => {
+                    this.settings.mgmt.filter_pattern = val.clone();
+                    cx.notify();
+                }
+                TextInputEvent::Submit(_) => {
+                    this.settings_add_filter(cx);
+                }
+                TextInputEvent::Cancel => {}
+                TextInputEvent::Focus => {
+                    this.close_video_context_menu(cx);
+                    this.close_feed_dropdown(cx);
+                }
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &settings_page.mgmt.nguser_pattern_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Change(val) => {
+                    this.settings.mgmt.nguser_pattern = val.clone();
+                    cx.notify();
+                }
+                TextInputEvent::Submit(_) => {
+                    this.settings_add_nguser(cx);
+                }
+                TextInputEvent::Cancel => {}
+                TextInputEvent::Focus => {
+                    this.close_video_context_menu(cx);
+                    this.close_feed_dropdown(cx);
+                }
+            },
+        )
+        .detach();
 
         cx.subscribe(
             &play_input,
@@ -913,6 +955,7 @@ impl ShellView {
             ),
             settings: settings_page,
             settings_leave_target: None,
+            settings_ops_confirm: None,
             settings_leave_modal_focus: cx.focus_handle(),
             settings_leave_modal_focus_state: UnsavedLeaveModalFocusState::default(),
             confirm_unsaved,
@@ -927,6 +970,7 @@ impl ShellView {
             navigate_on_play_req: 0,
             m6_bench: init_m6_bench_state(isolated_perf),
             toasts: ToastQueue::new(5),
+            notice_history: NoticeHistoryStore::default(),
         };
 
         for state in initial_players {
@@ -1135,9 +1179,17 @@ impl ShellView {
         duration: Duration,
         cx: &mut Context<Self>,
     ) {
+        let msg_shared: SharedString = message.into();
+        let action_label_for_history = action_label.as_ref().map(|s| s.to_string());
         let id = self
             .toasts
-            .push_with_action(message, kind, action_label, action);
+            .push_with_action(msg_shared.clone(), kind, action_label, action);
+        self.notice_history.push(NoticeHistoryEntry {
+            id,
+            msg: msg_shared.to_string(),
+            at_epoch_ms: now_epoch_ms(),
+            action_label: action_label_for_history,
+        });
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(duration).await;
             let _ = this.update(cx, |view, cx| {
@@ -1163,7 +1215,9 @@ impl ShellView {
                 self.refresh_deps_status(cx);
             }
             ToastAction::OpenLogs => {
-                if let Err(e) = platform::reveal_path(&self.paths.log_dir) {
+                if let Err(e) = std::fs::create_dir_all(&self.paths.log_dir) {
+                    tracing::warn!(error = %e, "ログフォルダの作成に失敗しました");
+                } else if let Err(e) = platform::reveal_path(&self.paths.log_dir) {
                     tracing::warn!(error = %e, "ログフォルダを開けませんでした");
                 }
             }
@@ -1711,7 +1765,11 @@ impl Render for ShellView {
         }
 
         if self.is_modal_open() {
-            root = root.child(self.render_settings_leave_modal(cx));
+            if self.settings_ops_confirm.is_some() {
+                root = root.child(self.render_settings_ops_confirm_modal(cx));
+            } else {
+                root = root.child(self.render_settings_leave_modal(cx));
+            }
         }
 
         if self.setup_open {
