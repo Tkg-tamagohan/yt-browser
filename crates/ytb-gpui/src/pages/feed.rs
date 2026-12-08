@@ -113,6 +113,31 @@ pub enum FeedReloadApplyResult {
     Applied { same_filter: bool },
 }
 
+/// メタ再取得後に存在しなくなったカテゴリ ID の選択フィルタを `None` へ正規化する。
+/// `filter_cat`・`chan_cat_filter` の `Some(0)`（未分類）は保持し、正の ID のみ `categories` と照合する。
+pub fn normalize_feed_category_filters(
+    filter_cat: &mut Option<i64>,
+    chan_cat_filter: &mut Option<i64>,
+    sub_category: &mut Option<i64>,
+    categories: &[Category],
+) {
+    if let Some(id) = *filter_cat {
+        if id > 0 && !categories.iter().any(|c| c.id == id) {
+            *filter_cat = None;
+        }
+    }
+    if let Some(id) = *chan_cat_filter {
+        if id > 0 && !categories.iter().any(|c| c.id == id) {
+            *chan_cat_filter = None;
+        }
+    }
+    if let Some(id) = *sub_category {
+        if !categories.iter().any(|c| c.id == id) {
+            *sub_category = None;
+        }
+    }
+}
+
 /// `/feed` 画面の状態一式。
 pub struct FeedPageState {
     pub items: Vec<FeedItem>,
@@ -289,6 +314,12 @@ impl FeedPageState {
                 self.filter_channel = None;
             }
         }
+        normalize_feed_category_filters(
+            &mut self.filter_cat,
+            &mut self.chan_cat_filter,
+            &mut self.sub_category,
+            &categories,
+        );
         self.channels = channels;
         self.categories = categories;
         true
@@ -506,6 +537,16 @@ impl FeedPageState {
         self.items_filter_key.clear();
         self.last_prefetched_bucket = None;
         self.list_scroll_handle = UniformListScrollHandle::new();
+    }
+
+    /// `data_import` 後の全再同期向けに選択フィルタ・一覧・カーソルを初期化する。
+    pub fn reset_for_import(&mut self) {
+        self.filter_cat = None;
+        self.chan_cat_filter = None;
+        self.sub_category = None;
+        self.filter_channel = None;
+        self.dropdown = None;
+        self.reset_for_m6_run();
     }
 }
 
@@ -1720,5 +1761,40 @@ mod tests {
             assert!(!should_close_feed_dropdown(Some(&dd), &[], None));
         }
         assert!(!should_close_feed_dropdown(None, &[], None));
+    }
+
+    /// FP-03: `normalize_feed_category_filters` が消滅したカテゴリ ID を `None` へ戻し、`Some(0)`（未分類）と現存 ID は維持する。
+    #[test]
+    fn fp_03_normalize_feed_category_filters_clears_stale_ids() {
+        let cats = vec![Category {
+            id: 10,
+            name: "Music".to_string(),
+            sort_order: 0,
+        }];
+        let mut filter_cat = Some(99);
+        let mut chan_cat_filter = Some(0);
+        let mut sub_category = Some(99);
+        normalize_feed_category_filters(
+            &mut filter_cat,
+            &mut chan_cat_filter,
+            &mut sub_category,
+            &cats,
+        );
+        assert_eq!(filter_cat, None);
+        assert_eq!(chan_cat_filter, Some(0));
+        assert_eq!(sub_category, None);
+
+        let mut filter_cat2 = Some(10);
+        let mut chan_cat_filter2 = Some(10);
+        let mut sub_category2 = Some(10);
+        normalize_feed_category_filters(
+            &mut filter_cat2,
+            &mut chan_cat_filter2,
+            &mut sub_category2,
+            &cats,
+        );
+        assert_eq!(filter_cat2, Some(10));
+        assert_eq!(chan_cat_filter2, Some(10));
+        assert_eq!(sub_category2, Some(10));
     }
 }

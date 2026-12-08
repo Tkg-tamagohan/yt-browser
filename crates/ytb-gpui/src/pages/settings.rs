@@ -558,7 +558,9 @@ pub fn render_settings_page(
 ) -> AnyElement {
     let metrics = density.metrics();
     let pad = metrics.row_pad_y + 6.0;
-    let busy = !can_edit_or_save_settings(state.initialized, state.loading, state.saving);
+    let busy = !can_edit_or_save_settings(state.initialized, state.loading, state.saving)
+        || state.mgmt.ops_busy
+        || state.mgmt.ops_dialog_open;
     let changes = if state.initialized {
         state.changes(lang)
     } else {
@@ -629,7 +631,10 @@ pub fn render_settings_page(
                     "settings-reload-btn",
                     t(lang, "settings.reload"),
                     ButtonVariant::Primary,
-                    state.loading,
+                    state.loading
+                        || state.saving
+                        || state.mgmt.ops_busy
+                        || state.mgmt.ops_dialog_open,
                     theme,
                     move |_, win, cx| on_reload(win, cx),
                 )),
@@ -1804,6 +1809,7 @@ pub fn render_settings_page(
     if visible.contains(&SettingsSectionId::Ops) {
         page = page.child(render_ops_section(
             &state.mgmt,
+            state.saving,
             theme,
             pad,
             lang,

@@ -16,9 +16,9 @@ use crate::components::modal::{modal_overlay, DismissModal};
 use crate::components::text_input::TextInput;
 use crate::i18n::{t, t_fmt, Language};
 use crate::logic::settings_mgmt::{
-    filter_kind_label, filter_target_label, fmt_bytes, format_notice_at, ng_author_rows,
-    CategoryReorderState, NoticeHistoryStore, OpsConfirmAction, FILTER_KINDS, FILTER_TARGETS,
-    NOTICE_HISTORY_MAX,
+    can_start_settings_ops, filter_kind_label, filter_target_label, fmt_bytes, format_notice_at,
+    ng_author_rows, CategoryReorderState, NoticeHistoryStore, OpsConfirmAction, FILTER_KINDS,
+    FILTER_TARGETS, NOTICE_HISTORY_MAX,
 };
 use crate::theme::Theme;
 
@@ -58,6 +58,7 @@ pub struct SettingsMgmtState {
     pub db_size_req: u64,
     pub ops_dialog_open: bool,
     pub ops_busy: bool,
+    pub import_gen: u64,
 }
 
 impl SettingsMgmtState {
@@ -98,6 +99,7 @@ impl SettingsMgmtState {
             db_size_req: 0,
             ops_dialog_open: false,
             ops_busy: false,
+            import_gen: 0,
         }
     }
 
@@ -642,6 +644,7 @@ fn ops_row(
 #[allow(clippy::too_many_arguments)]
 pub fn render_ops_section(
     state: &SettingsMgmtState,
+    settings_saving: bool,
     theme: Theme,
     pad: f32,
     lang: Language,
@@ -651,7 +654,7 @@ pub fn render_ops_section(
     on_vacuum: MgmtUnitCb,
     on_cleanup: MgmtUnitCb,
 ) -> AnyElement {
-    let busy = state.ops_busy || state.ops_dialog_open;
+    let busy = !can_start_settings_ops(state.ops_busy, state.ops_dialog_open, settings_saving);
     let size_text = state
         .db_bytes
         .map(fmt_bytes)

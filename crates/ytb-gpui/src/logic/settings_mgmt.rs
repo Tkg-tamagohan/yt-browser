@@ -3,12 +3,13 @@
 //!
 //! 兄弟モジュールへの依存を持たず、`i18n` と `ytb_core::model` のみへ依存する。
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ytb_core::model::{
-    Category, Filter, FILTER_KINDS as CORE_FILTER_KINDS, FILTER_TARGETS as CORE_FILTER_TARGETS,
+    BlockedChannel, Category, Filter, FILTER_KINDS as CORE_FILTER_KINDS,
+    FILTER_TARGETS as CORE_FILTER_TARGETS,
 };
 
 use crate::i18n::{t, Language};
@@ -285,6 +286,51 @@ pub fn is_settings_modal_active(
     on_settings_tab && (has_pending_leave || has_ops_confirm)
 }
 
+/// `/settings` の運用操作（`ops`）を開始できるか判定する（一括保存中・別運用操作中・ファイルダイアログ表示中は抑止）。
+pub fn can_start_settings_ops(
+    ops_busy: bool,
+    ops_dialog_open: bool,
+    settings_saving: bool,
+) -> bool {
+    !ops_busy && !ops_dialog_open && !settings_saving
+}
+
+/// `settings_save` の逐次書込ループや完了反映を継続してよいか、インポート世代の一致で判定する。
+pub fn should_continue_settings_save(captured_import_gen: u64, current_import_gen: u64) -> bool {
+    captured_import_gen == current_import_gen
+}
+
+/// `filter_add` 成功時に新規行を `id` 昇順で即時反映する（削除飛行中の ID は挿入しない）。
+pub fn upsert_filter_sorted(filters: &mut Vec<Filter>, added: Filter, removing_ids: &HashSet<i64>) {
+    if removing_ids.contains(&added.id) {
+        return;
+    }
+    if let Some(existing) = filters.iter_mut().find(|f| f.id == added.id) {
+        *existing = added;
+    } else {
+        filters.push(added);
+        filters.sort_by_key(|f| f.id);
+    }
+}
+
+/// `filter_list` 取得結果から現在削除飛行中の ID を除外して返す（連続削除中の一時復活を防止）。
+pub fn apply_filter_list_excluding_removing(
+    mut fetched: Vec<Filter>,
+    removing_ids: &HashSet<i64>,
+) -> Vec<Filter> {
+    fetched.retain(|f| !removing_ids.contains(&f.id));
+    fetched
+}
+
+/// `blocked_channels` 取得結果から現在解除飛行中のチャンネル ID を除外して返す。
+pub fn apply_blocked_list_excluding_unblocking(
+    mut fetched: Vec<BlockedChannel>,
+    unblocking_ids: &HashSet<String>,
+) -> Vec<BlockedChannel> {
+    fetched.retain(|b| !unblocking_ids.contains(&b.channel_id));
+    fetched
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -459,5 +505,80 @@ mod tests {
         assert!(!is_settings_modal_active(true, false, false));
         assert!(!is_settings_modal_active(false, true, false));
         assert!(!is_settings_modal_active(false, false, true));
+    }
+
+    /// SM-08: `/settings` 一括保存と運用操作の相互排他およびインポート世代照合による保存中断判定を検証する。
+    #[test]
+    fn sm_08_ops_and_settings_save_mutual_exclusion_and_import_gen() {
+        assert!(can_start_settings_ops(false, false, false));
+        assert!(!can_start_settings_ops(true, false, false));
+        assert!(!can_start_settings_ops(false, true, false));
+        assert!(!can_start_settings_ops(false, false, true));
+
+        assert!(should_continue_settings_save(0, 0));
+        assert!(should_continue_settings_save(5, 5));
+        assert!(!should_continue_settings_save(5, 6));
+    }
+
+    /// SM-09: `filters` / `blocked` の追加・削除・再取得並走時の昇順即時挿入と削除飛行中除外を検証する。
+    #[test]
+    fn sm_09_filter_and_blocked_concurrent_reconciliation() {
+        let mut filters = vec![
+            mk_filter(1, "chat_text", "literal", "a"),
+            mk_filter(5, "chat_author", "literal", "u5"),
+        ];
+        let mut removing = HashSet::from([3i64]);
+
+        // 削除飛行中の ID=3 は挿入されず、ID=2 は昇順位置へ即時挿入される
+        upsert_filter_sorted(
+            &mut filters,
+            mk_filter(3, "chat_text", "literal", "rm"),
+            &removing,
+        );
+        upsert_filter_sorted(
+            &mut filters,
+            mk_filter(2, "chat_author", "literal", "u2"),
+            &removing,
+        );
+        assert_eq!(
+            filters.iter().map(|f| f.id).collect::<Vec<_>>(),
+            vec![1, 2, 5]
+        );
+
+        // 先行読取結果に削除飛行中 ID=3 や ID=5 が含まれていても除外される
+        removing.insert(5);
+        let reconciled = apply_filter_list_excluding_removing(
+            vec![
+                mk_filter(1, "chat_text", "literal", "a"),
+                mk_filter(2, "chat_author", "literal", "u2"),
+                mk_filter(3, "chat_text", "literal", "rm"),
+                mk_filter(5, "chat_author", "literal", "u5"),
+            ],
+            &removing,
+        );
+        assert_eq!(
+            reconciled.iter().map(|f| f.id).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+
+        // ブロック解除飛行中のチャンネルも再取得結果から除外される
+        let unblocking = HashSet::from(["UC_RM".to_string()]);
+        let blocked = apply_blocked_list_excluding_unblocking(
+            vec![
+                BlockedChannel {
+                    channel_id: "UC_KEEP".to_string(),
+                    title: "Keep".to_string(),
+                    created_at: String::new(),
+                },
+                BlockedChannel {
+                    channel_id: "UC_RM".to_string(),
+                    title: "Remove".to_string(),
+                    created_at: String::new(),
+                },
+            ],
+            &unblocking,
+        );
+        assert_eq!(blocked.len(), 1);
+        assert_eq!(blocked[0].channel_id, "UC_KEEP");
     }
 }
