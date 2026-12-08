@@ -1283,67 +1283,105 @@ pub fn render_feed_page(
     let on_refresh = Rc::clone(&callbacks.on_refresh_now);
     let on_mark_all = Rc::clone(&callbacks.on_mark_all_read);
 
-    let filter_bar = div()
+    let filter_row_top = div()
+        .w_full()
         .flex()
         .items_center()
+        .justify_between()
         .flex_wrap()
-        .gap_2()
+        .gap_3()
         .child(
             div()
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.fg_strong)
-                .mr_auto()
                 .child(t(lang, "feed.items.title").to_string()),
         )
-        .child(toggle(
-            "feed-filter-unread",
-            t(lang, "feed.filters.unreadOnly"),
-            state.unread_only,
-            false,
-            theme,
-            move |_, win, cx| on_unread(win, cx),
-        ))
-        .child(dropdown_trigger_button(
-            "feed-filter-cat-btn",
-            format!("{}: {}", t(lang, "feed.filters.category"), filter_cat_label),
-            open_dd == Some(&FeedDropdownKind::FeedFilterCat),
-            theme,
-            FeedDropdownKind::FeedFilterCat,
-            Rc::clone(&callbacks.on_toggle_dropdown),
-        ))
-        .child(dropdown_trigger_button(
-            "feed-filter-kind-btn",
-            filter_kind_label,
-            open_dd == Some(&FeedDropdownKind::FeedFilterKind),
-            theme,
-            FeedDropdownKind::FeedFilterKind,
-            Rc::clone(&callbacks.on_toggle_dropdown),
-        ))
-        .child(toggle(
-            "feed-filter-group",
-            t(lang, "feed.filters.groupByChannel"),
-            state.group_by_channel,
-            false,
-            theme,
-            move |_, win, cx| on_group(win, cx),
-        ))
-        .child(button(
-            "feed-refresh-btn",
-            t(lang, "feed.refresh"),
-            ButtonVariant::Ghost,
-            false,
-            theme,
-            move |_, win, cx| on_refresh(win, cx),
-        ))
-        .child(button(
-            "feed-mark-all-read-btn",
-            t(lang, "feed.items.markAllRead"),
-            ButtonVariant::Ghost,
-            state.mark_all_read_busy,
-            theme,
-            move |_, win, cx| on_mark_all(win, cx),
-        ));
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap_2()
+                .child(button(
+                    "feed-refresh-btn",
+                    t(lang, "feed.refresh"),
+                    ButtonVariant::Ghost,
+                    false,
+                    theme,
+                    move |_, win, cx| on_refresh(win, cx),
+                ))
+                .child(button(
+                    "feed-mark-all-read-btn",
+                    t(lang, "feed.items.markAllRead"),
+                    ButtonVariant::Ghost,
+                    state.mark_all_read_busy,
+                    theme,
+                    move |_, win, cx| on_mark_all(win, cx),
+                )),
+        );
+
+    let filter_row_bottom = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .flex_wrap()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap_4()
+                .child(toggle(
+                    "feed-filter-unread",
+                    t(lang, "feed.filters.unreadOnly"),
+                    state.unread_only,
+                    false,
+                    theme,
+                    move |_, win, cx| on_unread(win, cx),
+                ))
+                .child(toggle(
+                    "feed-filter-group",
+                    t(lang, "feed.filters.groupByChannel"),
+                    state.group_by_channel,
+                    false,
+                    theme,
+                    move |_, win, cx| on_group(win, cx),
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap_2()
+                .child(dropdown_trigger_button(
+                    "feed-filter-cat-btn",
+                    format!("{}: {}", t(lang, "feed.filters.category"), filter_cat_label),
+                    open_dd == Some(&FeedDropdownKind::FeedFilterCat),
+                    theme,
+                    FeedDropdownKind::FeedFilterCat,
+                    Rc::clone(&callbacks.on_toggle_dropdown),
+                ))
+                .child(dropdown_trigger_button(
+                    "feed-filter-kind-btn",
+                    filter_kind_label,
+                    open_dd == Some(&FeedDropdownKind::FeedFilterKind),
+                    theme,
+                    FeedDropdownKind::FeedFilterKind,
+                    Rc::clone(&callbacks.on_toggle_dropdown),
+                )),
+        );
+
+    let filter_bar = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap_2p5()
+        .child(filter_row_top)
+        .child(filter_row_bottom);
 
     let mut right_panel = div()
         .p_3()
@@ -1462,13 +1500,6 @@ pub fn render_feed_page(
         .flex()
         .flex_col()
         .gap_2()
-        .child(
-            div()
-                .text_lg()
-                .font_weight(FontWeight::BOLD)
-                .text_color(theme.fg_strong)
-                .child(t(lang, "feed.title").to_string()),
-        )
         .child(grid);
     if !narrow {
         page = page.h_full().min_h_0();

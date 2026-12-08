@@ -579,36 +579,23 @@ pub fn render_settings_page(
         .flex_col()
         .gap(px(metrics.row_gap));
 
-    // ---- 画面見出し＋節検索バー ----
+    // ---- 節検索バー ----
     let filter_clear_disabled = state.filter_query.is_empty();
     let on_clear_filter = cb.on_clear_filter.clone();
     header = header.child(
         div()
             .flex()
-            .flex_col()
+            .items_center()
             .gap_2()
-            .child(
-                div()
-                    .text_base()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(theme.fg_strong)
-                    .child(t(lang, "settings.title").to_string()),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().flex_1().min_w_0().child(state.filter_input.clone()))
-                    .child(button(
-                        "settings-filter-clear",
-                        t(lang, "settings.filter.clear"),
-                        ButtonVariant::Default,
-                        filter_clear_disabled,
-                        theme,
-                        move |_, win, cx| on_clear_filter(win, cx),
-                    )),
-            ),
+            .child(div().flex_1().min_w_0().child(state.filter_input.clone()))
+            .child(button(
+                "settings-filter-clear",
+                t(lang, "settings.filter.clear"),
+                ButtonVariant::Default,
+                filter_clear_disabled,
+                theme,
+                move |_, win, cx| on_clear_filter(win, cx),
+            )),
     );
 
     // ---- 読込エラーバナー（未初期化時のみ表示・再読込導線付き） ----

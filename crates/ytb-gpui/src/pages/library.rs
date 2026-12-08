@@ -2391,14 +2391,13 @@ pub fn render_library_page(
     lang: Language,
     callbacks: LibraryPageCallbacks,
 ) -> AnyElement {
-    // 6 タブバー
+    // 6 タブバー（旧仕様準拠: 下線区切り・枠なし・アクティブ時は上角丸背景＋直線アンダーライン）
     let mut tab_bar = div()
         .w_full()
         .flex()
         .items_center()
         .flex_wrap()
         .gap_1()
-        .pb_2()
         .border_b_1()
         .border_color(theme.border);
 
@@ -2408,23 +2407,35 @@ pub fn render_library_page(
         tab_bar = tab_bar.child(
             div()
                 .id(("ytb-lib-tab", tab as usize))
-                .px_2p5()
-                .py_1()
-                .rounded_md()
-                .text_xs()
+                .relative()
+                .px_4()
+                .py_2()
+                .text_sm()
                 .whitespace_nowrap()
                 .cursor_pointer()
-                .bg(if active {
-                    theme.bg_highlight
-                } else {
-                    theme.bg_panel
+                .when(active, |el| {
+                    el.rounded_t_md()
+                        .bg(theme.bg_hover)
+                        .text_color(theme.fg)
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
                 })
-                .border_1()
-                .border_color(if active { theme.accent } else { theme.border })
-                .text_color(if active { theme.fg } else { theme.fg_muted })
-                .hover(move |s| s.bg(theme.bg_hover).text_color(theme.fg))
+                .when(!active, |el| {
+                    el.text_color(theme.fg_muted)
+                        .hover(move |s| s.text_color(theme.fg))
+                })
                 .on_click(move |_, win, cx| on_tab(tab, win, cx))
-                .child(t(lang, tab.label_key()).to_string()),
+                .child(t(lang, tab.label_key()).to_string())
+                .when(active, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .h(px(2.0))
+                            .bg(theme.accent),
+                    )
+                }),
         );
     }
 
@@ -2603,12 +2614,6 @@ pub fn render_library_page(
         .flex()
         .flex_col()
         .gap_3()
-        .child(
-            div()
-                .text_base()
-                .text_color(theme.fg)
-                .child(t(lang, "library.title").to_string()),
-        )
         .child(tab_bar)
         .child(tab_body)
         .into_any_element()
