@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
-"""yt-browser Phase 0 ベースライン計測ハーネス（Issue #236 / 親 Issue #235）。
+"""yt-browser GPUI ベースライン計測ハーネス（M1〜M7）。
 
-M1〜M7 の定量指標を Windows（WebView2）および Linux（WebKitGTK）の
-リリースバイナリで再現計測し、JSON と Markdown サマリを出力する。
+M1〜M7 の定量指標を GPUI リリースバイナリ（`target/release/yt-browser.exe`）で
+再現計測し、JSON と Markdown サマリを出力する。
 
-依存は Python 3.10+ 標準ライブラリと、同梱の `scripts/e2e_dev.py` のみ。
+依存は Python 3.10+ 標準ライブラリのみ。
 
 使い方:
     python scripts/bench_baseline.py --metrics all --m4-video-id jNQXAC9IVRw --output baseline.json
-    python scripts/bench_baseline.py --metrics m1,m3,m5,m7 --output baseline.json
+    python scripts/bench_baseline.py --target gpui --skip-build --metrics m1,m3,m5,m6,m7
     python scripts/bench_baseline.py --metrics m2 --m2-mock
-    python scripts/bench_baseline.py --skip-build --metrics m6
 """
 
 from __future__ import annotations
@@ -41,7 +40,6 @@ from typing import Any
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 ROOT = SCRIPTS_DIR.parent
-SRC_TAURI = ROOT / "src-tauri"
 
 # 20 件の公開 YouTube チャンネル（M2 実網計測の既定一覧）
 DEFAULT_M2_CHANNELS: list[str] = [
@@ -525,11 +523,11 @@ class WireCountingProxy:
 # ---------------------------------------------------------------------------
 
 
-def release_binary_path(override: str | None = None, target: str = "tauri") -> Path:
+def release_binary_path(override: str | None = None, target: str = "gpui") -> Path:
+    del target
     if override:
         return Path(override).resolve()
-    base = "yt-browser-gpui" if target == "gpui" else "yt-browser"
-    name = f"{base}.exe" if os.name == "nt" else base
+    name = "yt-browser.exe" if os.name == "nt" else "yt-browser"
     return ROOT / "target" / "release" / name
 
 
@@ -787,21 +785,15 @@ def _bootstrap_db(binary: Path, data_dir: Path, log_file: Path, timeout_sec: flo
 # ---------------------------------------------------------------------------
 
 
-def measure_m1(binary: Path, skip_build: bool = False, target: str = "tauri") -> dict[str, Any]:
+def measure_m1(binary: Path, skip_build: bool = False, target: str = "gpui") -> dict[str, Any]:
     """M1: release ビルド後の strip 済みバイナリ容量と `cargo bloat --release -n 30`。"""
+    del target
     if not skip_build:
-        if target == "gpui":
-            subprocess.run(
-                ["cargo", "build", "--release", "-p", "ytb-gpui"],
-                cwd=str(ROOT),
-                check=True,
-            )
-        else:
-            subprocess.run(
-                ["cargo", "build", "--release", "--features", "tauri/custom-protocol"],
-                cwd=str(SRC_TAURI),
-                check=True,
-            )
+        subprocess.run(
+            ["cargo", "build", "--release", "--locked", "-p", "ytb-gpui", "--bin", "yt-browser"],
+            cwd=str(ROOT),
+            check=True,
+        )
     if not binary.exists():
         return {"status": "error", "error": f"リリースバイナリが見つからない: {binary}"}
 
@@ -809,15 +801,10 @@ def measure_m1(binary: Path, skip_build: bool = False, target: str = "tauri") ->
     bloat_output: str | None = None
     bloat_note: str | None = None
     if shutil.which("cargo-bloat") is not None:
-        bloat_cmd = (
-            ["cargo", "bloat", "--release", "-p", "ytb-gpui", "--bin", "yt-browser-gpui", "-n", "30"]
-            if target == "gpui"
-            else ["cargo", "bloat", "--release", "-n", "30"]
-        )
-        bloat_cwd = str(ROOT) if target == "gpui" else str(SRC_TAURI)
+        bloat_cmd = ["cargo", "bloat", "--release", "-p", "ytb-gpui", "--bin", "yt-browser", "-n", "30"]
         res = subprocess.run(
             bloat_cmd,
-            cwd=bloat_cwd,
+            cwd=str(ROOT),
             capture_output=True,
             text=True,
         )
@@ -1069,14 +1056,15 @@ def measure_m3(
     binary: Path,
     runs: int = 5,
     timeout_sec: float = 30.0,
-    target: str = "tauri",
+    target: str = "gpui",
 ) -> dict[str, Any]:
     """M3: コールド起動〜`setup_start`/`db_ready`/`setup_done`〜初回描画完了（5 回中央値）。"""
+    del target
     if not binary.exists():
         return {"status": "error", "error": f"リリースバイナリが見つからない: {binary}"}
 
-    ready_phase = "first_frame" if target == "gpui" else "dom_content_loaded"
-    ready_key = "first_frame_ms" if target == "gpui" else "dom_content_loaded_ms"
+    ready_phase = "first_frame"
+    ready_key = "first_frame_ms"
     per_run: list[dict[str, Any]] = []
     errors: list[str] = []
     with tempfile.TemporaryDirectory(prefix="yb-bench-m3-", ignore_cleanup_errors=True) as tmp:
@@ -1131,10 +1119,7 @@ def measure_m3(
             [r["setup_done_ms"] for r in per_run if r["setup_done_ms"] is not None]
         ),
     }
-    if target == "gpui":
-        result["median_first_frame_ms"] = median_or_none(ready_vals)
-    else:
-        result["median_dom_content_loaded_ms"] = median_or_none(ready_vals)
+    result["median_first_frame_ms"] = median_or_none(ready_vals)
     return result
 
 
@@ -1346,13 +1331,14 @@ def measure_m7(
     binary: Path,
     runs: int = 3,
     wait_sec: float = 60.0,
-    target: str = "tauri",
+    target: str = "gpui",
 ) -> dict[str, Any]:
     """M7: 最小化・非表示 `wait_sec` 秒後の待機合計メモリ（3 回中央値）。"""
+    del target
     if not binary.exists():
         return {"status": "error", "error": f"リリースバイナリが見つからない: {binary}"}
 
-    ready_phase = "first_frame" if target == "gpui" else "dom_content_loaded"
+    ready_phase = "first_frame"
     per_run: list[dict[str, Any]] = []
     errors: list[str] = []
     with tempfile.TemporaryDirectory(prefix="yb-bench-m7-", ignore_cleanup_errors=True) as tmp:
@@ -1564,9 +1550,9 @@ def main() -> int:
     parser.add_argument("--skip-build", action="store_true", help="M1 の cargo build --release を省略")
     parser.add_argument(
         "--target",
-        choices=("tauri", "gpui"),
-        default="tauri",
-        help="計測対象バイナリ種別（tauri / gpui。既定: tauri）",
+        choices=("gpui",),
+        default="gpui",
+        help="計測対象バイナリ種別（既定: gpui）",
     )
     parser.add_argument("--binary", default=None, help="リリースバイナリの明示パス")
     parser.add_argument("--m2-runs", type=int, default=3)

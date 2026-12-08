@@ -18,18 +18,16 @@ jobs:
   # Ubuntu ランナーは ubuntu-26.04 に明示固定する。
   # pull_request は変更ファイルとクレート逆依存に応じた最小スコープのみ実行し、
   # push（main / gpui）・merge_group・workflow_dispatch・差分取得不能時は
-  # 全 7 フラグ true のフルスイート統合ゲートへ倒す。
+  # 全 5 フラグ true のフルスイート統合ゲートへ倒す。
   # 必須チェック `CI`（ci-status）を永久 Pending にしないためワークフロー自体は
   # 全変更で起動し、本ジョブの判定結果で各ジョブ・ステップを条件実行する。
   changes:
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     outputs:
-      run_frontend: ${{ steps.filter.outputs.run_frontend }}
       run_rustfmt: ${{ steps.filter.outputs.run_rustfmt }}
       run_rust: ${{ steps.filter.outputs.run_rust }}
       run_windows: ${{ steps.filter.outputs.run_windows }}
-      run_windows_tauri: ${{ steps.filter.outputs.run_windows_tauri }}
       run_windows_gpui: ${{ steps.filter.outputs.run_windows_gpui }}
       run_windows_signing: ${{ steps.filter.outputs.run_windows_signing }}
     steps:
@@ -50,39 +48,30 @@ jobs:
             --before "$PUSH_BEFORE_SHA" \
             --after "$PUSH_AFTER_SHA"
 
-  # コード・開発資産整合・バージョン・開発スクリプトの機械チェック（常時実行）。
-  # Python 標準ライブラリのみで動く軽量ジョブとして独立させ、
+  # コード・開発資産整合・バージョン・拡張 JS・開発スクリプトの機械チェック（常時実行）。
   # ドキュメントのみの変更時でも開発資産の検証を省略しない。
   consistency:
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - run: python3 -m py_compile scripts/*.py
-      - run: python3 -m unittest discover -s scripts -p "test_*.py" -v
-      - run: python3 scripts/check_consistency.py
-      - run: python3 scripts/bump_version.py --check
-      - run: python3 scripts/e2e_dev.py --dry-run
-
-  frontend:
-    needs: changes
-    if: needs.changes.outputs.run_frontend == 'true'
-    runs-on: ubuntu-26.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v7
         with:
           node-version: "24"
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm check
-      - run: pnpm test
-      - run: pnpm build
+      - run: python3 -W error -m py_compile scripts/*.py
+      - run: python3 -W error -m unittest discover -s scripts -p "test_*.py" -v
+      - run: python3 scripts/check_consistency.py
+      - run: python3 scripts/bump_version.py --check
+      - name: Check Chrome extension JS syntax and unit tests
+        run: |
+          node --check extension/background.js
+          node --check extension/content.js
+          node --check extension/popup.js
+          node --check extension/shared.js
+          node --check extension/shared.test.js
+          node --test extension/shared.test.js
 
-  # Rust 書式検査を apt-get なしの軽量ジョブへ分離し、ytb-gpui 単独変更時でも
-  # WebKit2GTK を導入せずワークスペース全体の rustfmt を高速検証する。
+  # Rust 書式検査を独立した軽量ジョブとして実行し、ワークスペース全体の rustfmt を高速検証する。
   rustfmt:
     needs: changes
     if: needs.changes.outputs.run_rustfmt == 'true'
@@ -95,6 +84,7 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all --check
 
+  # Linux 上でのコアライブラリ ytb-core の clippy と単体テスト。
   rust:
     needs: changes
     if: needs.changes.outputs.run_rust == 'true'
@@ -102,20 +92,14 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      - name: Install Tauri system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --workspace --exclude ytb-gpui --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --exclude ytb-gpui --locked
+      - run: cargo clippy -p ytb-core --all-targets --locked -- -D warnings
+      - run: cargo test -p ytb-core --locked
 
-  # Windows 固有コード（名前付きパイプ IPC、GPUI 描画、署名スクリプト等）の回帰防止。
-  # fmt は OS 非依存なので rustfmt ジョブに任せ、変更スコープに応じて
-  # ワークスペース全体 / yt-browser 単独 / ytb-gpui 単独 / 署名検証のみを切り替える。
+  # Windows 固有コード（名前付きパイプ IPC、GPUI シェル、NSIS/署名スクリプト等）の回帰防止。
   windows:
     needs: changes
     if: needs.changes.outputs.run_windows == 'true'
@@ -124,76 +108,33 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-        if: needs.changes.outputs.run_windows_tauri == 'true' || needs.changes.outputs.run_windows_gpui == 'true'
+        if: needs.changes.outputs.run_windows_gpui == 'true'
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-        if: needs.changes.outputs.run_windows_tauri == 'true' || needs.changes.outputs.run_windows_gpui == 'true'
+        if: needs.changes.outputs.run_windows_gpui == 'true'
 
-      # --- 両対象（ytb-core / ルート Cargo / 統合ゲート / 複合変更） ---
       - name: Clippy (workspace)
-        if: needs.changes.outputs.run_windows_tauri == 'true' && needs.changes.outputs.run_windows_gpui == 'true'
+        if: needs.changes.outputs.run_windows_gpui == 'true'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Run Rust lib tests (Common Controls v6 manifest for Tauri/core)
-        if: needs.changes.outputs.run_windows_tauri == 'true' && needs.changes.outputs.run_windows_gpui == 'true'
-        shell: powershell
-        run: |
-          $sep = [char]0x1f
-          $env:CARGO_ENCODED_RUSTFLAGS = "-Clink-arg=/MANIFEST:EMBED${sep}-Clink-arg=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'"
-          cargo test --workspace --exclude ytb-gpui --locked --lib
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Run GPUI lib tests (workspace mode)
-        if: needs.changes.outputs.run_windows_tauri == 'true' && needs.changes.outputs.run_windows_gpui == 'true'
-        run: cargo test --locked -p ytb-gpui --lib
-      - name: Run Tauri bin tests (workspace mode)
-        if: needs.changes.outputs.run_windows_tauri == 'true' && needs.changes.outputs.run_windows_gpui == 'true'
-        run: cargo test --locked -p yt-browser --bin yt-browser
-      - name: Run GPUI bin tests (workspace mode)
-        if: needs.changes.outputs.run_windows_tauri == 'true' && needs.changes.outputs.run_windows_gpui == 'true'
-        run: cargo test --locked -p ytb-gpui --bin yt-browser-gpui
-      - name: Run Rust doc tests (workspace)
-        if: needs.changes.outputs.run_windows_tauri == 'true' && needs.changes.outputs.run_windows_gpui == 'true'
-        run: cargo test --workspace --locked --doc
+      - name: Run Rust workspace tests
+        if: needs.changes.outputs.run_windows_gpui == 'true'
+        run: cargo test --workspace --locked
 
-      # --- src-tauri 単独 ---
-      - name: Clippy (yt-browser only)
-        if: needs.changes.outputs.run_windows_tauri == 'true' && needs.changes.outputs.run_windows_gpui != 'true'
-        run: cargo clippy -p yt-browser --all-targets --locked -- -D warnings
-      - name: Run Tauri lib tests (Common Controls v6 manifest)
-        if: needs.changes.outputs.run_windows_tauri == 'true' && needs.changes.outputs.run_windows_gpui != 'true'
-        shell: powershell
-        run: |
-          $sep = [char]0x1f
-          $env:CARGO_ENCODED_RUSTFLAGS = "-Clink-arg=/MANIFEST:EMBED${sep}-Clink-arg=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'"
-          cargo test --locked -p yt-browser --lib
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Run Tauri bin tests (yt-browser only)
-        if: needs.changes.outputs.run_windows_tauri == 'true' && needs.changes.outputs.run_windows_gpui != 'true'
-        run: cargo test --locked -p yt-browser --bin yt-browser
-      - name: Run Tauri doc tests (yt-browser only)
-        if: needs.changes.outputs.run_windows_tauri == 'true' && needs.changes.outputs.run_windows_gpui != 'true'
-        run: cargo test --locked -p yt-browser --doc
-
-      # --- ytb-gpui 単独 ---
-      - name: Clippy (ytb-gpui only)
-        if: needs.changes.outputs.run_windows_gpui == 'true' && needs.changes.outputs.run_windows_tauri != 'true'
-        run: cargo clippy -p ytb-gpui --all-targets --locked -- -D warnings
-      - name: Run GPUI lib tests (ytb-gpui only)
-        if: needs.changes.outputs.run_windows_gpui == 'true' && needs.changes.outputs.run_windows_tauri != 'true'
-        run: cargo test --locked -p ytb-gpui --lib
-      - name: Run GPUI bin tests (ytb-gpui only)
-        if: needs.changes.outputs.run_windows_gpui == 'true' && needs.changes.outputs.run_windows_tauri != 'true'
-        run: cargo test --locked -p ytb-gpui --bin yt-browser-gpui
-      - name: Run GPUI doc tests (ytb-gpui only)
-        if: needs.changes.outputs.run_windows_gpui == 'true' && needs.changes.outputs.run_windows_tauri != 'true'
-        run: cargo test --locked -p ytb-gpui --doc
-
-      # --- Windows 署名スクリプト検証 ---
       - name: PowerShell 5.1 構文と署名スクリプトを検証
         if: needs.changes.outputs.run_windows_signing == 'true'
         shell: powershell
         run: |
           & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File 'scripts\test_windows_signing_ci.ps1'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Python スクリプト単体テスト (Windows 厳格警告モード)
+        if: needs.changes.outputs.run_windows_signing == 'true'
+        shell: powershell
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+        run: |
+          python -W error -m unittest discover -s scripts -p "test_*.py" -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   # ルールセットの必須チェックをこのジョブ 1 本に集約する。
@@ -206,7 +147,7 @@ jobs:
   # （網羅は consistency ジョブの check_consistency.py が照合する）。
   ci-status:
     name: CI
-    needs: [changes, consistency, frontend, rustfmt, rust, windows]
+    needs: [changes, consistency, rustfmt, rust, windows]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     if: always()
@@ -224,7 +165,6 @@ jobs:
           changes_info = needs.get("changes", {})
           outputs = changes_info.get("outputs", {}) or {}
           conditional = {
-              "frontend": "run_frontend",
               "rustfmt": "run_rustfmt",
               "rust": "run_rust",
               "windows": "run_windows",

@@ -11,7 +11,7 @@ name = "ytb_gpui"
 path = "src/lib.rs"
 
 [[bin]]
-name = "yt-browser-gpui"
+name = "yt-browser"
 path = "src/main.rs"
 
 [dependencies]

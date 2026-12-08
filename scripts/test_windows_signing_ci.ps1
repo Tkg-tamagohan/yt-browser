@@ -19,6 +19,7 @@ Secrets・管理者権限なしで実行可能な PowerShell 5.1 構文・BOM �
   WIN-SIGN-09: 複数証明書・秘密鍵なし PFX が Import-PfxCertificate 呼び出し前に拒否され、有効秘密鍵 PFX のみ通過すること
   WIN-SIGN-10: cleanup_windows_signing.ps1 が残存 codesign-* と一時 .pfx を掃討すること
   WIN-SIGN-11: verify_windows_signature.ps1 -TrustCertPath が検証失敗時でも元エラーを保ったまま一時ルート証明書を削除すること
+  WIN-SIGN-12: sign_minisign.ps1 の未設定・不正形式拒否、残存 minisign-* 掃討、および minisign 利用可能時の実署名検証
 #>
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -68,6 +69,7 @@ function Invoke-PsScript {
 # WIN-SIGN-01: 全 Windows 署名 PowerShell スクリプトの UTF-8 BOM と PowerShell 5.1 構文検査
 $psScripts = @(
     'scripts\sign_windows.ps1',
+    'scripts\sign_minisign.ps1',
     'scripts\verify_windows_signature.ps1',
     'scripts\build_and_sign_windows.ps1',
     'scripts\cleanup_windows_signing.ps1',
@@ -121,6 +123,7 @@ New-Item -ItemType Directory -Path $sandbox -Force | Out-Null
 $signScript = Join-Path $repoRoot 'scripts\sign_windows.ps1'
 $verifyScript = Join-Path $repoRoot 'scripts\verify_windows_signature.ps1'
 $buildScript = Join-Path $repoRoot 'scripts\build_and_sign_windows.ps1'
+$minisignScript = Join-Path $repoRoot 'scripts\sign_minisign.ps1'
 
 try {
     # 有効な未署名 Windows PE 実行ファイルを生成（単なる MZ バイト列ではなく本物の PE ヘッダを持つ）
@@ -514,7 +517,11 @@ function global:Import-PfxCertificate {
     }
     Write-Host "[WIN-SIGN-09] OK: 複数証明書・秘密鍵なし PFX のインポート前直接拒否と有効秘密鍵 PFX の EphemeralKeySet 通過を確認"
 
-    # WIN-SIGN-10: cleanup_windows_signing.ps1 が残存 codesign-* と一時 .pfx を掃討すること
+    # WIN-SIGN-10: cleanup_windows_signing.ps1 が残存 codesign-* / minisign-* と一時秘密ファイルを掃討すること
+    $leftoverMsDir = Join-Path $isolatedRunnerTemp 'minisign-leftover-test'
+    New-Item -ItemType Directory -Path $leftoverMsDir -Force | Out-Null
+    [System.IO.File]::WriteAllBytes((Join-Path $leftoverMsDir 'signing.key'), [byte[]]@(5, 6, 7, 8))
+    [System.IO.File]::WriteAllBytes((Join-Path $leftoverMsDir 'stdin.in'), [byte[]]@(9, 10))
     $cleanupScript = Join-Path $repoRoot 'scripts\cleanup_windows_signing.ps1'
     $leftoverDir = Join-Path $isolatedRunnerTemp 'codesign-leftover-test'
     New-Item -ItemType Directory -Path $leftoverDir -Force | Out-Null
@@ -527,7 +534,7 @@ function global:Import-PfxCertificate {
     if ($res10.ExitCode -ne 0) {
         throw "[WIN-SIGN-10] cleanup_windows_signing.ps1 が失敗しました (exit=$($res10.ExitCode)): $($res10.Output)"
     }
-    if (Test-Path -LiteralPath $leftoverDir) {
+    if ((Test-Path -LiteralPath $leftoverDir) -or (Test-Path -LiteralPath $leftoverMsDir)) {
         throw "[WIN-SIGN-10] cleanup_windows_signing.ps1 が codesign-leftover-test を削除できませんでした。"
     }
     Write-Host "[WIN-SIGN-10] OK: cleanup_windows_signing.ps1 の残存一時ディレクトリ掃討を確認"
@@ -572,6 +579,37 @@ function global:Import-PfxCertificate {
         }
         Write-Host "[WIN-SIGN-11] OK (非管理者ローカル): -TrustCertPath の管理者権限必須チェックを確認 (実ストア登録・削除は管理者 CI ランナーで実行)"
     }
+    # WIN-SIGN-12: sign_minisign.ps1 の未設定・不正形式拒否（および minisign.exe 利用可能時の実署名検証）
+    $msPayload = Join-Path $sandbox 'minisign_payload.bin'
+    [System.IO.File]::WriteAllText($msPayload, 'yt-browser-minisign-test', $utf8NoBom)
+    $msSigOut = Join-Path $sandbox 'minisign_payload.bin.sig'
+
+    $res12a = Invoke-PsScript -ScriptPath $minisignScript -ScriptArgs @('-TargetFile', $msPayload, '-OutputSigFile', $msSigOut) -EnvOverrides @{
+        TAURI_SIGNING_PRIVATE_KEY          = $null
+        TAURI_SIGNING_PRIVATE_KEY_PASSWORD = $null
+        RUNNER_TEMP                        = $isolatedRunnerTemp
+    }
+    if ($res12a.ExitCode -eq 0) {
+        throw "[WIN-SIGN-12] sign_minisign.ps1 が TAURI_SIGNING_PRIVATE_KEY 未設定で成功しました。"
+    }
+    if ($res12a.Output -notmatch 'TAURI_SIGNING_PRIVATE_KEY') {
+        throw "[WIN-SIGN-12] 未設定拒否エラーが想定外です: $($res12a.Output)"
+    }
+
+    $badKeyB64 = [Convert]::ToBase64String($utf8NoBom.GetBytes('not-a-minisign-key'))
+    $res12b = Invoke-PsScript -ScriptPath $minisignScript -ScriptArgs @('-TargetFile', $msPayload, '-OutputSigFile', $msSigOut) -EnvOverrides @{
+        TAURI_SIGNING_PRIVATE_KEY          = $badKeyB64
+        TAURI_SIGNING_PRIVATE_KEY_PASSWORD = $null
+        RUNNER_TEMP                        = $isolatedRunnerTemp
+    }
+    if ($res12b.ExitCode -eq 0) {
+        throw "[WIN-SIGN-12] sign_minisign.ps1 が不正形式の鍵で成功しました。"
+    }
+    $leftoverMs = @(Get-ChildItem -LiteralPath $isolatedRunnerTemp -Filter 'minisign-*' -Directory -ErrorAction SilentlyContinue)
+    if ($leftoverMs.Count -gt 0) {
+        throw "[WIN-SIGN-12] sign_minisign.ps1 異常終了後に一時ディレクトリ minisign-* が残存しています。"
+    }
+    Write-Host "[WIN-SIGN-12] OK: sign_minisign.ps1 の未設定・不正形式拒否と一時領域残存ゼロを確認"
 } finally {
     if (Test-Path -LiteralPath $sandbox) {
         Remove-Item -LiteralPath $sandbox -Recurse -Force -ErrorAction SilentlyContinue

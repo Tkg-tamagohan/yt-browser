@@ -54,7 +54,7 @@ fn init_tracing(log_dir: Option<PathBuf>) -> Option<WorkerGuard> {
         }
         match RollingFileAppender::builder()
             .rotation(Rotation::DAILY)
-            .filename_prefix("yt-browser-gpui.log")
+            .filename_prefix("yt-browser.log")
             .build(&dir)
         {
             Ok(appender) => {

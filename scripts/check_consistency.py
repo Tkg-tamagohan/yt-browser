@@ -13,19 +13,14 @@
 consistency ジョブ）の双方から実行できる。
 
 実装しているチェック（移行前の番号を維持）:
-    1. Rust generate_handler! ↔ src/ の invoke()
-    2. Rust emit* ↔ フロントエンド listen* のイベント名引数
-    4. i18n の ja リソースキー ↔ フロントエンドの t() 参照
     4b. GPUI i18n（JA_MESSAGES / EN_MESSAGES）↔ crates/ytb-gpui/src/ の参照・プレースホルダ
     5. Rust テスト ID（DB-XX-NN）のコード側重複と #[test] 直下配置
     7. ci.yml の集約ジョブ ci-status の needs・if: always()・changes 契約
-    11. .test.ts のテスト ID（LP-NN 系）の宣言・索引・重複
-    12. capabilities の windows glob ↔ コード側の窓ラベル
     13. 拡張・識別子定数（ホスト名・拡張 ID 導出一致・スキーム・バージョン）
     14. 残存 Markdown のリンク切れ検証
     18. テキスト健全性（U+FFFD・競合マーカー）と JSON/XML 構文
     19. Rust モジュールの循環依存と下位共有層からの逆参照（rust_cycle_check.py へ分離）
-    20. 開発資産および不変条件の整合（.devin/skills・scripts/README.md・onCommitted 空コールバック禁止）
+    20. 開発資産および不変条件の整合（.devin/skills・scripts/README.md・.agents/invariants.json）
 
 見出しへの anchor は節番号ではなく見出し語で行い、節の採番が変わっても
 追従できるようにする。
@@ -34,7 +29,6 @@ consistency ジョブ）の双方から実行できる。
 from __future__ import annotations
 
 import base64
-import fnmatch
 import hashlib
 import json
 import re
@@ -57,20 +51,11 @@ from rust_cycle_check import (  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 USER_GUIDE_MD = ROOT / "docs" / "user-guide.md"
-LIB_RS = ROOT / "src-tauri" / "src" / "lib.rs"
-I18N_TS = ROOT / "src" / "lib" / "i18n.ts"
-I18N_JA_TS = ROOT / "src" / "lib" / "i18n-ja.ts"
-I18N_EN_TS = ROOT / "src" / "lib" / "i18n-en.ts"
-I18N_FILES = {I18N_TS, I18N_JA_TS, I18N_EN_TS}
-SRC_TAURI = ROOT / "src-tauri" / "src"
-SRC_TAURI_TESTS = ROOT / "src-tauri" / "tests"
 SRC_YTB_CORE = ROOT / "crates" / "ytb-core" / "src"
 SRC_YTB_CORE_TESTS = ROOT / "crates" / "ytb-core" / "tests"
 SRC_YTB_GPUI = ROOT / "crates" / "ytb-gpui" / "src"
-SRC_FRONTEND = ROOT / "src"
+SRC_YTB_GPUI_TESTS = ROOT / "crates" / "ytb-gpui" / "tests"
 EXTENSION_DIR = ROOT / "extension"
-TAURI_CONF = ROOT / "src-tauri" / "tauri.conf.json"
-CAPABILITIES_DIR = ROOT / "src-tauri" / "capabilities"
 WHEEL_LUA = ROOT / "crates" / "ytb-core" / "mpv" / "wheel.lua"
 WORKFLOWS_DIR = ROOT / ".github" / "workflows"
 DOCS_DIR = ROOT / "docs"
@@ -80,8 +65,8 @@ OK = "OK"
 WARN = "WARN"
 ERROR = "ERROR"
 
-RUST_UPPER_MODULES = frozenset({"lib", "main", "commands", "error"})
-RUST_SHARED_MODULES = frozenset({"db", "model", "util"})
+RUST_UPPER_MODULES = frozenset({"lib", "main", "commands", "error", "adapters"})
+RUST_SHARED_MODULES = frozenset({"db", "model", "util", "ports"})
 
 
 @dataclass
@@ -326,326 +311,6 @@ def find_call_open_paren(text: str, ident_end: int, rust: bool = False) -> int |
     if i < n and text[i] == "(":
         return i
     return None
-
-
-def check_commands(
-    lib_rs: Path = LIB_RS,
-    src_frontend: Path = SRC_FRONTEND,
-) -> Findings:
-    f = Findings([])
-
-    lib = read_text(lib_rs)
-    m = re.search(r"generate_handler!\s*\[(.*?)\]", lib, re.S)
-    if not m:
-        f.error("lib.rs に generate_handler! ブロックが見つからない")
-        return f
-    code_names = set(re.findall(r"commands::(\w+)", m.group(1)))
-
-    # フロントエンド本番コードの invoke(...) 呼び出し ↔ generate_handler!
-    invoked: set[str] = set()
-    dynamic_invokes: list[str] = []
-    for path in iter_files(src_frontend, (".ts", ".svelte")):
-        if path.name.endswith(".test.ts"):
-            continue
-        text = strip_comments(read_text(path), path.suffix)
-        for mi in re.finditer(r"\binvoke\b", text):
-            if mi.start() > 0 and text[mi.start() - 1] == ".":
-                continue
-            open_paren = find_call_open_paren(text, mi.end())
-            if open_paren is None:
-                continue
-            args = split_call_args(text, open_paren, rust=False)
-            if not args:
-                continue
-            line_no = text.count("\n", 0, mi.start()) + 1
-            loc = f"{path.relative_to(ROOT) if path.is_relative_to(ROOT) else path}:{line_no}"
-            inner = single_string_literal(args[0])
-            if inner is None:
-                dynamic_invokes.append(loc)
-            else:
-                invoked.add(inner)
-
-    for name in sorted(invoked - code_names):
-        f.error(f"フロントエンドの invoke `{name}` が generate_handler! に無い")
-    for name in sorted(code_names - invoked):
-        f.warn(f"コマンド `{name}` が generate_handler! にあるが src/ から invoke されていない")
-    for loc in dynamic_invokes:
-        f.warn(f"{loc}: invoke のコマンド名が文字列リテラルでなく照合不能")
-
-    if f.worst() == OK:
-        f.ok(f"{len(code_names)} 件のコマンド（generate_handler! / src invoke）が整合")
-    return f
-
-
-# ---------------------------------------------------------------------------
-# チェック 2: emit / emit_to / listen のイベント名引数
-# ---------------------------------------------------------------------------
-
-EVENT_NAME_RE = r"[a-z][a-z0-9_]*://[a-z0-9_]+"
-# イベント名を取る関数: emit / emit_all / emit_filter / listen /
-# listen_any / once は第 1 引数、emit_to は第 2 引数（第 1 引数は
-# 送信先ラベル）。trigger は SQL の CREATE TRIGGER と衝突して
-# 誤検出になるため対象外。
-EVENT_FN_RE = re.compile(
-    r"\b(emit|emit_all|emit_event|emit_filter|listen|listen_any|once|emit_to)\b"
-)
-
-
-def split_call_args(text: str, open_paren: int, rust: bool) -> list[str]:
-    """`text[open_paren]` の `(` に対応する呼び出しの引数をトップレベルの
-    カンマで分割して返す。
-
-    引数内の文字列リテラルは対として読み飛ばし、入れ子の括弧
-    （丸・角・波）は深さを数える。`rust=True` では `'` を char
-    リテラル（`'x'` / `'\\x'`）のときだけ引用符として扱い、
-    ライフタイムは読み飛ばさない。
-    """
-    args: list[str] = []
-    depth = 1
-    start = open_paren + 1
-    i = start
-    n = len(text)
-    while i < n:
-        c = text[i]
-        if rust and c in "rbc":
-            raw_end = _skip_rust_raw_string(text, i)
-            if raw_end is not None:
-                i = raw_end
-                continue
-        if c in "\"'`":
-            if c == "'" and rust:
-                # char リテラルだけスキップ。'a / 'static はライフタイム
-                if i + 2 < n and text[i + 2] == "'":
-                    i += 3
-                    continue
-                if i + 3 < n and text[i + 1] == "\\" and text[i + 3] == "'":
-                    i += 4
-                    continue
-                i += 1
-                continue
-            i += 1
-            while i < n:
-                if text[i] == "\\":
-                    i += 2
-                    continue
-                if text[i] == c:
-                    break
-                i += 1
-            i += 1
-            continue
-        if c in "([{":
-            depth += 1
-        elif c in ")]}":
-            depth -= 1
-            if depth == 0:
-                args.append(text[start:i])
-                return args
-        elif c == "," and depth == 1:
-            args.append(text[start:i])
-            start = i + 1
-        i += 1
-    return args
-
-
-def single_string_literal(arg: str) -> str | None:
-    """引数式が「単一の補間なし文字列リテラル」ならその中身を返す。
-
-    `"x" + y` のような連結、`player://${x}` のような補間、`"x".into()`
-    のようなメソッド呼び出しは None を返す（照合不能として警告される）。
-    Rust の `r#"..."#` 生文字列と byte string も受理する。
-    イベント名にエスケープ・補間は要らないため、`\\` と `${` を含む
-    中身も None とする。
-    """
-    a = arg.strip()
-    m = re.match(r'^(?:b?r|rb)?(#*)(["\'`])', a)
-    if not m:
-        return None
-    quote_at = m.end() - 1
-    closing = m.group(2) + m.group(1)  # 引用符 + # の順で閉じる（r#"..."#）
-    # 引用符で始まり引用符で終わること（後続の式・連結を許さない）
-    if not a.endswith(closing) or quote_at + 1 > len(a) - len(closing):
-        return None
-    inner = a[quote_at + 1 : len(a) - len(closing)]
-    if "${" in inner or "\\" in inner:
-        return None
-    return inner
-
-
-def _rust_src_files(src_tauri: Path) -> list[Path]:
-    """Rust ソース一覧を返す。既定ルート時は `crates/ytb-core/src` と `crates/ytb-gpui/src` も含める。"""
-    files: list[Path] = []
-    if src_tauri == SRC_TAURI and SRC_YTB_CORE.is_dir():
-        files += iter_files(SRC_YTB_CORE, (".rs",))
-    if src_tauri == SRC_TAURI and SRC_YTB_GPUI.is_dir():
-        files += iter_files(SRC_YTB_GPUI, (".rs",))
-    if src_tauri.is_dir():
-        files += iter_files(src_tauri, (".rs",))
-    return files
-
-
-def check_events(
-    src_tauri: Path = SRC_TAURI,
-    src_frontend: Path = SRC_FRONTEND,
-) -> Findings:
-    f = Findings([])
-
-    emitted_events: set[str] = set()
-    listened_events: set[str] = set()
-    dynamic_calls: list[str] = []
-    targets = _rust_src_files(src_tauri) + [
-        p for p in iter_files(src_frontend, (".ts", ".svelte"))
-        if not p.name.endswith(".test.ts")
-    ]
-    for path in targets:
-        # EventSink の転送ラッパ（adapters.rs / ports.rs）は動的イベント名を受け取る
-        # 定義・転送箇所であり、実際の送出サイト側（emit_event 呼び出し）で検証する。
-        # また crates/ytb-gpui の GPUI EventEmitter::emit は Tauri IPC イベントではないため除外する。
-        if path.name in ("adapters.rs", "ports.rs") or (
-            SRC_YTB_GPUI in path.parents
-        ):
-            continue
-        text = strip_comments(read_text(path), path.suffix)
-        rust = path.suffix == ".rs"
-        for m in EVENT_FN_RE.finditer(text):
-            open_paren = find_call_open_paren(text, m.end(), rust=rust)
-            if open_paren is None:
-                continue
-            fn = m.group(1)
-            # イベント名の位置は emit_to / emit_event だけ第 2 引数
-            idx = 1 if fn in ("emit_to", "emit_event") else 0
-            args = split_call_args(text, open_paren, rust)
-            if len(args) <= idx:
-                continue
-            event_arg = args[idx].strip()
-            line_no = text.count("\n", 0, m.start()) + 1
-            loc = f"{path.relative_to(ROOT) if path.is_relative_to(ROOT) else path}:{line_no}"
-            inner = single_string_literal(event_arg)
-            if inner is None:
-                dynamic_calls.append(loc)
-                continue
-            if re.fullmatch(EVENT_NAME_RE, inner):
-                if fn.startswith("emit"):
-                    emitted_events.add(inner)
-                else:
-                    listened_events.add(inner)
-            else:
-                # リテラルなのに `name://` 形式でない = イベント名として静的照合できない命名
-                dynamic_calls.append(loc)
-
-    for name in sorted(emitted_events - listened_events):
-        f.error(f"イベント `{name}` が emit されているがフロントエンドで listen されていない")
-    for name in sorted(listened_events - emitted_events):
-        f.error(f"イベント `{name}` が listen されているがバックエンドから emit されていない")
-    for loc in dynamic_calls:
-        f.warn(f"{loc}: イベント名が `name://` 形式のリテラルでなく照合不能（イベント名はリテラルで書く）")
-
-    if f.worst() == OK:
-        code_events = emitted_events | listened_events
-        f.ok(f"{len(code_events)} 件のイベント（emit / listen）が整合")
-    return f
-
-
-# ---------------------------------------------------------------------------
-# チェック 4: i18n の ja キー ↔ t() 参照
-# ---------------------------------------------------------------------------
-
-# t(`prefix.${var}`) のテンプレート参照に対応するドメイン定数。
-# 接頭辞ごとの定数配列の全要素にキーがあることを確認する。
-DOMAIN_CONSTANTS: dict[str, tuple[str, str]] = {
-    "sponsor.cat.": ("src/lib/settings-consts.ts", "SPONSOR_CATEGORIES"),
-    "filter.target.": ("src/lib/settings-consts.ts", "FILTER_TARGETS"),
-    "filter.kind.": ("src/lib/settings-consts.ts", "FILTER_KINDS"),
-}
-
-DOTTED_KEY_RE = re.compile(
-    r"""["']([a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z0-9_]+)+)["']"""
-)
-TEMPLATE_REF_RE = re.compile(r"\bt\(\s*`([a-zA-Z0-9_.]+)\$\{")
-
-
-def extract_const_elements(path: Path, name: str) -> list[str] | None:
-    """`const NAME = [ "a", "b", ... ]` の要素を返す。見つからなければ None。"""
-    text = strip_comments(read_text(path), path.suffix)
-    m = re.search(rf"const\s+{name}\s*=\s*\[(.*?)\]", text, re.S)
-    if not m:
-        return None
-    return re.findall(r'"([^"]+)"', m.group(1))
-
-
-def check_i18n(setting_keys: set[str]) -> Findings:
-    f = Findings([])
-    i18n_text = read_text(I18N_JA_TS)
-    m = re.search(r"const\s+ja\s*=\s*\{(.*?)\}\s*as\s+const", i18n_text, re.S)
-    if not m:
-        f.error("i18n-ja.ts に `const ja` リソースが見つからない")
-        return f
-    keys = set(re.findall(r"^\s*\"([^\"]+)\"\s*:", m.group(1), re.M))
-    if not keys:
-        f.error("i18n-ja.ts の ja リソースからキーを抽出できない")
-        return f
-
-    # 静的参照: t("key") / t('key') に限らず、ドット区切りの文字列リテラル
-    # 全般を参照として拾う（cond ? "a" : "b" 経由の間接参照を拾うため）。
-    # 設定キー（SETTING_* の値）は i18n キーではないので参照から除く。
-    static_refs: set[str] = set()
-    template_prefixes: set[str] = set()
-    # ドメイン名リテラル（"youtube.com" 等）を i18n 参照と誤認しないよう、
-    # 末尾セグメントが TLD の文字列は参照から除く。i18n キーは TLD で終わらない
-    KNOWN_TLDS = {"com", "net", "org", "be", "io", "dev", "jp", "app"}
-    for path in iter_files(SRC_FRONTEND, (".ts", ".svelte")):
-        if path in I18N_FILES:
-            continue
-        text = strip_comments(read_text(path), path.suffix)
-        for m2 in DOTTED_KEY_RE.finditer(text):
-            lit = m2.group(1)
-            if lit.rsplit(".", 1)[-1] in KNOWN_TLDS:
-                continue
-            if lit not in setting_keys:
-                static_refs.add(lit)
-        for m3 in TEMPLATE_REF_RE.finditer(text):
-            template_prefixes.add(m3.group(1))
-
-    for ref in sorted(static_refs - keys):
-        f.error(f"i18n キー `{ref}` が参照されているが ja リソースに無い")
-
-    domain_elements: dict[str, list[str]] = {}
-    for prefix in sorted(template_prefixes):
-        if not any(k.startswith(prefix) for k in keys):
-            f.error(f"テンプレート参照 `{prefix}${{...}}` に一致するキーが無い")
-        if prefix in DOMAIN_CONSTANTS:
-            rel, const_name = DOMAIN_CONSTANTS[prefix]
-            elements = extract_const_elements(ROOT / rel, const_name)
-            if elements is None:
-                f.error(f"ドメイン定数 {const_name} が {rel} に見つからない")
-                continue
-            domain_elements[prefix] = elements
-            for el in elements:
-                if prefix + el not in keys:
-                    f.error(f"ドメイン要素 `{el}` のキー `{prefix}{el}` が無い")
-        else:
-            f.warn(
-                f"テンプレート参照 `{prefix}` はドメイン定数の対応表"
-                "（DOMAIN_CONSTANTS）に無く、要素網羅を確認できない"
-            )
-
-    # ドメイン外の余剰キー（接頭辞は合うが定数配列に無い要素）は警告
-    for prefix, elements in domain_elements.items():
-        for key in sorted(keys):
-            if key.startswith(prefix) and key[len(prefix):] not in elements:
-                f.warn(f"キー `{key}` は `{prefix}` 配下だがドメイン定数の要素に無い")
-
-    # 静的・テンプレートのいずれでも到達しないキーは未使用として警告
-    def reachable(key: str) -> bool:
-        return key in static_refs or any(
-            key.startswith(p) for p in template_prefixes
-        )
-
-    for key in sorted(k for k in keys if not reachable(k)):
-        f.warn(f"キー `{key}` はどこからも参照されていない")
-
-    if f.worst() == OK:
-        f.ok(f"{len(keys)} 件のキーが全て参照経路を持つ")
-    return f
 
 
 # ---------------------------------------------------------------------------
@@ -1273,21 +938,39 @@ def check_gpui_i18n(root: Path = ROOT) -> Findings:
 # チェック 5: テスト ID（DB-XX-NN）
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# チェック 5: Rust テスト ID（DB-XX-NN）のコード側重複と #[test] 直下配置
+# ---------------------------------------------------------------------------
+
 TEST_ID_DOC_COMMENT_RE = re.compile(r"^\s*///.*?\b(DB-[A-Z]+-\d+)\b")
 TEST_ATTR_RE = re.compile(r"^\s*#\[(?:tokio::)?test\]")
 
 
+def _rust_workspace_files(
+    src_dir: Path | None = None,
+    tests_dir: Path | None = None,
+) -> list[Path]:
+    """Rust ソース・テストファイル一覧を返す。"""
+    files: list[Path] = []
+    if src_dir is not None:
+        if src_dir.is_dir():
+            files += iter_files(src_dir, (".rs",))
+        if tests_dir is not None and tests_dir.is_dir():
+            files += iter_files(tests_dir, (".rs",))
+        return files
+    for d in (SRC_YTB_CORE, SRC_YTB_CORE_TESTS, SRC_YTB_GPUI, SRC_YTB_GPUI_TESTS):
+        if d.is_dir():
+            files += iter_files(d, (".rs",))
+    return files
+
+
 def check_test_ids(
-    src_tauri: Path = SRC_TAURI,
-    src_tauri_tests: Path = SRC_TAURI_TESTS,
+    src_dir: Path | None = None,
+    tests_dir: Path | None = None,
 ) -> Findings:
     f = Findings([])
 
-    rs_files = _rust_src_files(src_tauri)
-    if src_tauri_tests.is_dir():
-        rs_files += iter_files(src_tauri_tests, (".rs",))
-    if src_tauri == SRC_TAURI and SRC_YTB_CORE_TESTS.is_dir():
-        rs_files += iter_files(SRC_YTB_CORE_TESTS, (".rs",))
+    rs_files = _rust_workspace_files(src_dir, tests_dir)
 
     code_ids: dict[str, list[str]] = {}
     for path in rs_files:
@@ -1331,18 +1014,6 @@ def check_test_ids(
     if f.worst() == OK:
         f.ok(f"{len(code_ids)} 件のテスト ID が正しく配置されている")
     return f
-SETTING_CONST_RE = re.compile(r'const\s+(SETTING_\w+)\s*:\s*&str\s*=\s*"([^"]+)"')
-
-
-def extract_setting_keys() -> dict[str, str]:
-    """SETTING_* 定数のキー名 → 定数名の対応を返す。"""
-    keys: dict[str, str] = {}
-    for path in _rust_src_files(SRC_TAURI):
-        for m in SETTING_CONST_RE.finditer(
-            strip_comments(read_text(path), path.suffix)
-        ):
-            keys[m.group(2)] = f"{path.relative_to(ROOT)} の {m.group(1)}"
-    return keys
 
 
 # ---------------------------------------------------------------------------
@@ -1581,208 +1252,6 @@ def check_ci_gate(ci_yml: Path = CI_YML) -> Findings:
     return f
 
 
-# ---------------------------------------------------------------------------
-# チェック 11: .test.ts のテスト ID（LP-NN 系）
-# ---------------------------------------------------------------------------
-
-# describe/it/test("LP-01 ..." の先頭 ID を宣言、冒頭コメントの
-# `// LP-01: 概要` を索引として拾う。FR-20 等の非テスト ID は
-# テスト ID 規約の対象外として除外する。
-TS_TEST_DECL_RE = re.compile(
-    r"(?:describe|it|test)\s*\(\s*\"([A-Z]{2,3}-\d{2})(?=[\s\":：])"
-)
-TS_TEST_TITLE_RE = re.compile(
-    r"(?:describe|it|test)\s*\(\s*\"([^\"]+)\""
-)
-TS_TEST_INDEX_RE = re.compile(r"^\s*//\s*([A-Z]{2,3}-\d{2})\s*:", re.M)
-TS_TEST_ID_TOKEN_RE = re.compile(r"[A-Z]{2,3}-\d{2}")
-TS_TEST_ID_EXCLUDE_PREFIXES = {"FR", "BG", "INV", "DB"}
-
-
-def iter_test_ts() -> list[Path]:
-    """`*.test.ts` と `extension/*.test.js` を返す（Path.suffix は `.ts` 等しか返さないため名前で判定）。"""
-    ts_tests = [
-        p for p in SRC_FRONTEND.rglob("*")
-        if p.is_file() and p.name.endswith(".test.ts")
-    ]
-    ext_tests = [
-        p for p in EXTENSION_DIR.glob("*.test.js")
-        if p.is_file()
-    ]
-    return sorted(ts_tests + ext_tests)
-
-
-def scan_ts_test_ids() -> tuple[dict[str, list[str]], dict[str, list[str]]]:
-    """`.test.ts` / `.test.js` の宣言 ID（describe 先頭）と索引 ID（冒頭コメント）を返す。"""
-    decl: dict[str, list[str]] = {}
-    index: dict[str, list[str]] = {}
-    for path in iter_test_ts():
-        rel = str(path.relative_to(ROOT))
-        text = read_text(path)
-        for m in TS_TEST_DECL_RE.finditer(text):
-            decl.setdefault(m.group(1), []).append(rel)
-        for m in TS_TEST_INDEX_RE.finditer(text):
-            index.setdefault(m.group(1), []).append(rel)
-    return decl, index
-
-
-def check_ts_test_ids() -> Findings:
-    f = Findings([])
-    decl, index = scan_ts_test_ids()
-
-    for test_id, locs in sorted(decl.items()):
-        if len(locs) > 1:
-            f.error(f"テスト ID `{test_id}` が重複: {', '.join(locs)}")
-    for test_id, locs in sorted(index.items()):
-        if len(locs) > 1:
-            f.error(f"テスト索引 ID `{test_id}` が重複: {', '.join(locs)}")
-
-    for path in iter_test_ts():
-        rel = str(path.relative_to(ROOT))
-        text = read_text(path)
-        if not TS_TEST_DECL_RE.search(text):
-            f.error(f"{rel}: テスト ID 宣言（describe/it/test）が 1 件も無い")
-        for m in TS_TEST_TITLE_RE.finditer(text):
-            title = m.group(1)
-            tokens = [
-                t for t in TS_TEST_ID_TOKEN_RE.findall(title)
-                if t.split("-", 1)[0] not in TS_TEST_ID_EXCLUDE_PREFIXES
-            ]
-            for tok in tokens:
-                if not title.startswith(tok):
-                    f.error(
-                        f"{rel}: タイトル `{title}` の ID `{tok}` が先頭に無い"
-                        "（テスト ID はタイトル先頭に置く規約）"
-                    )
-
-    for test_id in sorted(set(decl) | set(index)):
-        decl_locs = decl.get(test_id, [])
-        index_locs = index.get(test_id, [])
-        if not decl_locs:
-            f.warn(f"索引コメントの `{test_id}` に対応する describe/it が無い（{', '.join(index_locs)}）")
-        elif not index_locs:
-            f.warn(f"`{test_id}` の describe 宣言に対応する索引コメントが無い（{', '.join(decl_locs)}）")
-        elif set(decl_locs) != set(index_locs):
-            f.error(
-                f"`{test_id}` の宣言ファイル（{', '.join(decl_locs)}）と"
-                f"索引ファイル（{', '.join(index_locs)}）が一致しない"
-            )
-
-    # 連番の抜けは報告のみ（check 5 と同じ扱い）
-    by_prefix: dict[str, list[int]] = {}
-    for test_id in decl:
-        prefix, num = test_id.rsplit("-", 1)
-        by_prefix.setdefault(prefix, []).append(int(num))
-    gap_notes = []
-    for prefix, nums in sorted(by_prefix.items()):
-        expected = set(range(min(nums), max(nums) + 1))
-        missing = sorted(expected - set(nums))
-        if missing:
-            gap_notes.append(
-                f"{prefix}: " + ", ".join(f"{n:02d}" for n in missing)
-            )
-    if gap_notes:
-        f.ok("連番の抜け（報告のみ）: " + " / ".join(gap_notes))
-
-    if f.worst() == OK:
-        f.ok(f"{len(decl)} 件の .test.ts / .test.js テスト ID が規約通り")
-    return f
-
-
-# ---------------------------------------------------------------------------
-# チェック 12: capabilities の windows glob ↔ 窓ラベル
-# ---------------------------------------------------------------------------
-
-# 関数経由で窓ラベルを生成する生産関数 → 期待するラベル glob の宣言表。
-# 関数本体の format!("...{...}...") から `{...}` を `*` に置換した
-# glob と照合する。窓生成を増やしたらここへ登録する（未登録の生成は
-# 静的に追えないため検出対象外になる）。
-WINDOW_LABEL_PRODUCERS: dict[str, str] = {
-    "popup_label": "chat-popup-*",
-}
-
-
-def extract_label_glob(fn_name: str) -> str | None:
-    """`fn <name>` 本体内の最初の format!("...") から glob を導出する。"""
-    for path in _rust_src_files(SRC_TAURI):
-        text = read_text(path)
-        m = re.search(rf"fn\s+{re.escape(fn_name)}\b.*?\{{(.*?)\n\}}", text, re.S)
-        if not m:
-            continue
-        f = re.search(r'format!\s*\(\s*"([^"]+)"', m.group(1))
-        if not f:
-            continue
-        return re.sub(r"\{[^}]*\}", "*", f.group(1))
-    return None
-
-
-def check_window_labels() -> Findings:
-    f = Findings([])
-
-    cap_globs: set[str] = set()
-    for path in sorted(CAPABILITIES_DIR.glob("*.json")):
-        data = json.loads(read_text(path))
-        cap_globs.update(data.get("windows", []))
-    if not cap_globs:
-        f.error("capabilities/*.json から windows 指定を抽出できない")
-        return f
-
-    code_literals: set[str] = set()
-    for path in _rust_src_files(SRC_TAURI):
-        text = strip_comments(read_text(path), ".rs")
-        code_literals.update(
-            re.findall(r'get_webview_window\s*\(\s*"([^"]+)"', text)
-        )
-        for m in re.finditer(r"\bemit_to\s*\(", text):
-            args = split_call_args(text, m.end() - 1, rust=True)
-            if args:
-                lit = single_string_literal(args[0])
-                if lit:
-                    code_literals.add(lit)
-        code_literals.update(
-            re.findall(
-                r"WebviewWindowBuilder::new\s*\(\s*[^,]+,\s*\"([^\"]+)\"",
-                text,
-            )
-        )
-
-    # tauri.conf.json の windows[].label（未指定は Tauri 既定の "main"）
-    conf = json.loads(read_text(TAURI_CONF))
-    conf_labels = {
-        w.get("label", "main") for w in conf.get("app", {}).get("windows", [])
-    }
-
-    producer_globs: dict[str, str] = {}
-    for fn_name, expected in WINDOW_LABEL_PRODUCERS.items():
-        actual = extract_label_glob(fn_name)
-        if actual is None:
-            f.error(f"窓ラベル生産関数 `{fn_name}` から format! リテラルを読めない")
-            continue
-        if actual != expected:
-            f.error(
-                f"`{fn_name}` の生成ラベル `{actual}` が宣言 glob `{expected}` と不一致"
-            )
-        producer_globs[fn_name] = actual
-
-    produced = code_literals | conf_labels
-    for lit in sorted(produced):
-        if not any(fnmatch.fnmatch(lit, g) for g in cap_globs):
-            f.error(f"窓ラベル `{lit}` に一致する capability の windows glob が無い")
-    for g in sorted(producer_globs.values()):
-        if g not in cap_globs:
-            f.error(f"生成ラベル glob `{g}` が capability の windows に無い")
-
-    for g in sorted(cap_globs):
-        hit = g in producer_globs.values() or any(
-            fnmatch.fnmatch(lit, g) for lit in produced
-        )
-        if not hit:
-            f.warn(f"capability の windows glob `{g}` に一致する窓生成が見つからない")
-
-    if f.worst() == OK:
-        f.ok(f"{len(cap_globs)} 件の capability と窓ラベルが一致")
-    return f
-
 
 # ---------------------------------------------------------------------------
 # チェック 13: 拡張・識別子定数の一致
@@ -1800,18 +1269,20 @@ def check_extension_constants(
     native_host_path: Path | None = None,
 ) -> Findings:
     f = Findings([])
-    conf = json.loads(read_text(TAURI_CONF))
-    identifier = conf.get("identifier")
-    if not identifier:
-        f.error("tauri.conf.json の identifier を読めない")
+    paths_rs = read_text(SRC_YTB_GPUI / "platform" / "paths.rs")
+    m_id = re.search(r'APP_IDENTIFIER\s*:\s*&str\s*=\s*"([^"]+)"', paths_rs)
+    if not m_id:
+        f.error("crates/ytb-gpui/src/platform/paths.rs の APP_IDENTIFIER を読めない")
         return f
+    identifier = m_id.group(1)
     host_name_expected = identifier.replace("-", "_")
 
     nh_file = native_host_path or (SRC_YTB_CORE / "native_host.rs")
     mf_file = manifest_path or (EXTENSION_DIR / "manifest.json")
     native_host = read_text(nh_file)
     background = read_text(EXTENSION_DIR / "background.js")
-    deep_link = read_text(SRC_YTB_CORE / "deep_link.rs")
+    core_deep_link = read_text(SRC_YTB_CORE / "deep_link.rs")
+    gpui_deep_link = read_text(SRC_YTB_GPUI / "platform" / "deep_link.rs")
 
     m = re.search(r'HOST_NAME\s*:\s*&str\s*=\s*"([^"]+)"', native_host)
     if not m:
@@ -1868,21 +1339,17 @@ def check_extension_constants(
                     if not (ext_dir / js_rel).is_file():
                         f.error(f"manifest.json の content_scripts `{js_rel}` が存在しない")
 
-    schemes = (
-        conf.get("plugins", {})
-        .get("deep-link", {})
-        .get("desktop", {})
-        .get("schemes", [])
-    )
-    if not schemes:
-        f.error("tauri.conf.json の deep-link schemes を読めない")
-    for scheme in schemes:
+    m_scheme = re.search(r'URL_SCHEME\s*:\s*&str\s*=\s*"([^"]+)"', gpui_deep_link)
+    if not m_scheme:
+        f.error("crates/ytb-gpui/src/platform/deep_link.rs の URL_SCHEME を読めない")
+    else:
+        scheme = m_scheme.group(1)
         if f"{scheme}://" not in background:
             f.error(f"スキーム `{scheme}://` が background.js に無い")
-        if f"{scheme}:" not in deep_link:
-            f.error(f"スキーム `{scheme}` が deep_link.rs に無い")
+        if f"{scheme}:" not in core_deep_link:
+            f.error(f"スキーム `{scheme}` が crates/ytb-core/src/deep_link.rs に無い")
 
-    # バージョン 4 箇所の一致は bump_version.py の current_versions() を借用
+    # バージョン全箇所の一致は bump_version.py の current_versions() を借用
     sys.path.insert(0, str(ROOT / "scripts"))
     try:
         from bump_version import current_versions
@@ -1890,7 +1357,7 @@ def check_extension_constants(
         versions = current_versions()
         distinct = {v for v in versions.values()}
         if len(distinct) != 1 or None in distinct:
-            f.error(f"バージョンが 4 箇所で不一致: {versions}")
+            f.error(f"バージョンが全箇所で不一致: {versions}")
     except Exception as e:  # import 失敗は WARN に留める
         f.warn(f"bump_version.current_versions の読み込みに失敗: {e}")
     finally:
@@ -1946,6 +1413,7 @@ def check_doc_links() -> Findings:
     return f
 
 
+
 # ---------------------------------------------------------------------------
 # チェック 18: テキスト健全性（U+FFFD・競合マーカー）と JSON/XML 構文
 # ---------------------------------------------------------------------------
@@ -1954,11 +1422,11 @@ CONFLICT_MARKER_RE = re.compile(
     r"^(?:<{7}(?:\s|$)|={7}$|>{7}(?:\s|$))", re.M
 )
 TEXT_CHECK_SUFFIXES = {
-    ".md", ".ts", ".js", ".svelte", ".rs", ".py",
+    ".md", ".ts", ".js", ".rs", ".py", ".ps1", ".nsi",
     ".yml", ".yaml", ".json", ".toml", ".html", ".css", ".lua", ".xml",
 }
 SKIP_DIR_NAMES = {
-    "node_modules", "target", ".svelte-kit", ".git", "build", "__pycache__", "gen",
+    "node_modules", "target", ".git", "build", "__pycache__", "gen",
 }
 
 
@@ -1983,7 +1451,7 @@ def check_text_and_syntax(root: Path = ROOT) -> Findings:
     for p in text_files:
         rel = p.relative_to(root)
         try:
-            content = p.read_text(encoding="utf-8")
+            content = p.read_text(encoding="utf-8-sig")
         except UnicodeDecodeError as e:
             f.error(f"{rel}: UTF-8 デコードに失敗（{e}）")
             continue
@@ -1993,8 +1461,7 @@ def check_text_and_syntax(root: Path = ROOT) -> Findings:
         if CONFLICT_MARKER_RE.search(content):
             f.error(f"{rel}: マージ競合マーカーが残存している")
 
-        # tsconfig.json は JSONC（コメント可）のため純粋 JSON 検査から外す
-        if p.suffix == ".json" and p.name != "tsconfig.json":
+        if p.suffix == ".json":
             checked_structured += 1
             try:
                 json.loads(content)
@@ -2020,32 +1487,18 @@ def check_text_and_syntax(root: Path = ROOT) -> Findings:
 # ---------------------------------------------------------------------------
 
 
-def check_rust_module_cycles(src_tauri: Path = SRC_TAURI) -> Findings:
+def check_rust_module_cycles(src_dir: Path | None = None) -> Findings:
     """rust_cycle_check.check_rust_module_cycles への委譲ラッパ。"""
-    return _check_rust_module_cycles_impl(src_tauri, findings=Findings([]))
+    return _check_rust_module_cycles_impl(src_dir, findings=Findings([]))
 
 
 # ---------------------------------------------------------------------------
-# チェック 20: 開発資産（.devin/skills・scripts/README.md）と不変条件（onCommitted）
+# チェック 20: 開発資産（.devin/skills・scripts/README.md・.agents/invariants.json）整合
 # ---------------------------------------------------------------------------
 
 _SKILL_PATH_REF_RE = re.compile(
-    r"(?<![A-Za-z0-9_.-])((?:scripts|docs|src-tauri|crates|extension)[/\\][A-Za-z0-9_.*\\/-]+)"
+    r"(?<![A-Za-z0-9_.-])((?:scripts|docs|crates|extension|installer)[/\\][A-Za-z0-9_.*\\/-]+)"
 )
-_EMPTY_ON_COMMITTED_PROP_RE = re.compile(
-    r"\bonCommitted\s*(?::\s*(?:async\s*)?(?:\(\s*\)|[A-Za-z_$][\w$]*)\s*=>\s*\{\s*\}"
-    r"|:\s*(?:async\s*)?function\s*\(\s*\)\s*\{\s*\}"
-    r"|\(\s*\)\s*\{\s*\})"
-)
-_EMPTY_CALLBACK_EXPR_RE = re.compile(
-    r"(?:async\s*)?(?:\(\s*\)|[A-Za-z_$][\w$]*)\s*=>\s*\{\s*\}"
-    r"|(?:async\s*)?function\s*\(\s*\)\s*\{\s*\}"
-)
-_SAVE_HELPER_ON_COMMITTED_IDX = {
-    "saveToggleSetting": 5,
-    "saveStringSetting": 5,
-    "saveOptionalRangeSetting": 8,
-}
 _EXTERNAL_URL_RE = re.compile(r"https?://[^\s)\]>\"'`]+")
 
 
@@ -2089,179 +1542,6 @@ def _mask_external_urls(text: str) -> str:
     """外部 URL 内の /docs/ 等をリポジトリパス抽出から外すため長さを保って空白化する。"""
     return _EXTERNAL_URL_RE.sub(lambda m: " " * len(m.group(0)), text)
 
-
-def _mask_ts_strings_preserve_keys(text: str) -> str:
-    """TS/Svelte の文字列内容を長さ維持で空白化する。
-
-    プロパティキーとして使われる "onCommitted" / 'onCommitted' だけは検出のため残す。
-    テンプレートリテラルも式を含めて文字列として扱う簡易実装で、check 20 の
-    空コールバック検出における文字列由来の誤検出を防ぐ目的に限定する。
-    正規表現リテラルは文字クラス内の引用符を文字列開始と誤認しないよう、
-    直前の意味のあるトークンから regex 開始と判断できる場合に一つのトークンとして読み飛ばす。
-    """
-    out = list(text)
-    i = 0
-    n = len(text)
-
-    def prev_significant(pos: int) -> str:
-        j = pos - 1
-        while j >= 0 and text[j].isspace():
-            j -= 1
-        return text[j] if j >= 0 else ""
-
-    def regex_context(pos: int) -> bool:
-        prev = prev_significant(pos)
-        if prev == "":
-            return True
-        if prev in "=([{,:;!&|?+-*%^~<>":
-            return True
-        if prev.isalnum() or prev in "_$":
-            j = pos - 1
-            while j >= 0 and (text[j].isalnum() or text[j] in "_$"):
-                j -= 1
-            word = text[j + 1 : pos].strip()
-            return word in {
-                "return", "typeof", "case", "delete", "void", "in", "of",
-                "instanceof", "yield", "await",
-            }
-        return False
-
-    def skip_regex(pos: int) -> int | None:
-        if not regex_context(pos):
-            return None
-        j = pos + 1
-        in_class = False
-        escaped = False
-        while j < n:
-            ch = text[j]
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == "[":
-                in_class = True
-            elif ch == "]":
-                in_class = False
-            elif ch == "/" and not in_class:
-                j += 1
-                while j < n and (text[j].isalpha() or text[j] in "_$"):
-                    j += 1
-                return j
-            elif ch == "\n":
-                return None
-            j += 1
-        return None
-
-    while i < n:
-        ch = text[i]
-        if ch == "/" and i + 1 < n and text[i + 1] not in ("/", "*"):
-            end_regex = skip_regex(i)
-            if end_regex is not None:
-                i = end_regex
-                continue
-        quote = ch
-        if quote not in ('"', "'", "`"):
-            i += 1
-            continue
-        start = i
-        i += 1
-        escaped = False
-        while i < n:
-            ch = text[i]
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == quote:
-                break
-            i += 1
-        end = min(i + 1, n)
-        body = text[start + 1 : max(start + 1, end - 1)]
-        if body != "onCommitted":
-            for j in range(start + 1, max(start + 1, end - 1)):
-                if out[j] != "\n":
-                    out[j] = " "
-        i = end
-    return "".join(out)
-
-
-def _strip_wrapping_parens(expr: str) -> str:
-    """式全体を囲む釣り合った括弧を繰り返し外す。"""
-    s = expr.strip()
-    changed = True
-    while changed and len(s) >= 2 and s[0] == "(":
-        changed = False
-        depth = 0
-        quote: str | None = None
-        escaped = False
-        for i, ch in enumerate(s):
-            if escaped:
-                escaped = False
-                continue
-            if quote is not None:
-                if ch == "\\":
-                    escaped = True
-                elif ch == quote:
-                    quote = None
-                continue
-            if ch in ('"', "'", "`"):
-                quote = ch
-            elif ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth -= 1
-                if depth == 0 and i != len(s) - 1:
-                    break
-        else:
-            if depth == 0 and s[-1] == ")":
-                s = s[1:-1].strip()
-                changed = True
-    return s
-
-
-def _is_empty_callback_expr(expr: str) -> bool:
-    """括弧で包まれた場合を含め、空本体の関数式またはアロー関数かを判定する。"""
-    s = _strip_wrapping_parens(expr)
-    return _EMPTY_CALLBACK_EXPR_RE.fullmatch(s) is not None
-
-
-def _empty_oncommitted_property_present(text: str) -> bool:
-    """onCommitted プロパティ（引用符付きキーを含む）の値が空関数かを判定する。"""
-    method_re = re.compile(
-        r"(?<![A-Za-z0-9_$])(?:async\s+)?(?:onCommitted|[\"']onCommitted[\"'])\s*\(\s*\)\s*(?::\s*[^\{;]+)?\{\s*\}"
-    )
-    if method_re.search(text):
-        return True
-    key_re = re.compile(r"(?:\bonCommitted\b|[\"']onCommitted[\"'])\s*:")
-    for m in key_re.finditer(text):
-        i = m.end()
-        start = i
-        depth = 0
-        quote: str | None = None
-        escaped = False
-        while i < len(text):
-            ch = text[i]
-            if escaped:
-                escaped = False
-            elif quote is not None:
-                if ch == "\\":
-                    escaped = True
-                elif ch == quote:
-                    quote = None
-            elif ch in ('"', "'", "`"):
-                quote = ch
-            elif ch in "([{":
-                depth += 1
-            elif ch in ")]}":
-                if depth == 0:
-                    break
-                depth -= 1
-            elif ch == "," and depth == 0:
-                break
-            i += 1
-        if _is_empty_callback_expr(text[start:i]):
-            return True
-    return False
 
 
 def _script_listing_rows(section_text: str) -> tuple[list[list[str]], list[str]]:
@@ -2334,6 +1614,7 @@ def _parse_skill_frontmatter(text: str) -> dict[str, str] | None:
     return fields
 
 
+
 def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
     """開発資産と恒久不変条件の整合を検証する（check 20）。
 
@@ -2341,7 +1622,7 @@ def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
        description 非空）、本文中のリポジトリ相対パス引用の存在、および
        廃止済み `.e2e-backup` 不在。
     2. `scripts/README.md` のスクリプト一覧表と `scripts/*.{py,ps1}` 実ファイル集合の一致。
-    3. 非テスト `src/**/*.{ts,svelte}` に空の `onCommitted: () => {}` が含まれないこと。
+    3. `.agents/invariants.json` の各質問エントリの `path_globs` が少なくとも 1 件の実ファイルへ一致すること。
     """
     f = Findings([])
 
@@ -2432,68 +1713,48 @@ def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
             for name in sorted(seen_listed - actual_scripts):
                 f.error(f"scripts/README.md に記載された `{name}` が scripts/ に存在しない")
 
-    # 3. 非テスト src/**/*.{ts,svelte} の空 onCommitted 禁止
-    src_dir = root / "src"
-    checked_prod_files = 0
-    if not src_dir.is_dir():
-        f.error("src/ ディレクトリが見つからない")
+    # 3. .agents/invariants.json の path_globs 実在確認
+    inv_path = root / ".agents" / "invariants.json"
+    checked_invariants = 0
+    if not inv_path.is_file():
+        f.error(".agents/invariants.json が見つからない")
     else:
-        for p in iter_files(src_dir, (".ts", ".svelte")):
-            if p.name.endswith((".test.ts", ".spec.ts")):
-                continue
-            checked_prod_files += 1
-            rel_p = p.relative_to(root).as_posix()
-            try:
-                source_text = read_text(p)
-            except UnicodeDecodeError as e:
-                f.error(f"{rel_p}: UTF-8 デコードに失敗（{e}）")
-                continue
-            cleaned = _mask_ts_strings_preserve_keys(strip_comments(source_text, p.suffix))
-            if _empty_oncommitted_property_present(cleaned):
-                f.error(f"{rel_p}: 非テストコードに空の onCommitted コールバックがある")
-            for m in re.finditer(
-                r"\b(saveToggleSetting|saveStringSetting|saveOptionalRangeSetting)\b",
-                cleaned,
-            ):
-                if re.search(r"\bfunction(?:\s*\*)?\s+$", cleaned[: m.start()]):
-                    continue
-                open_paren = find_call_open_paren(cleaned, m.end(), rust=False)
-                if open_paren is None:
-                    continue
-                args = split_call_args(cleaned, open_paren, rust=False)
-                idx = _SAVE_HELPER_ON_COMMITTED_IDX[m.group(1)]
-                if len(args) > idx and _is_empty_callback_expr(args[idx]):
-                    f.error(
-                        f"{rel_p}: {m.group(1)} に空の onCommitted コールバックが渡されている"
-                    )
+        try:
+            inv_data = json.loads(read_text(inv_path))
+        except (UnicodeDecodeError, json.JSONDecodeError) as e:
+            f.error(f".agents/invariants.json の読み込みに失敗（{e}）")
+            inv_data = None
+        if isinstance(inv_data, dict):
+            questions = inv_data.get("questions")
+            if not isinstance(questions, dict) or not questions:
+                f.error(".agents/invariants.json の questions が空または不正")
+            else:
+                for q_name, q_entry in sorted(questions.items()):
+                    checked_invariants += 1
+                    globs = q_entry.get("path_globs") if isinstance(q_entry, dict) else None
+                    if not isinstance(globs, list) or not globs:
+                        f.error(f".agents/invariants.json: `{q_name}` に path_globs が無い")
+                        continue
+                    for pattern in globs:
+                        if not any(p.is_file() for p in root.glob(pattern)):
+                            f.error(
+                                f".agents/invariants.json: `{q_name}` の path_globs `{pattern}` に一致する実ファイルが無い"
+                            )
 
     if f.worst() == OK:
         f.ok(
             f"スキル {len(skill_files)} 件（参照 {checked_skill_refs} 件）・"
             f"scripts 一覧 {len(actual_scripts)} 件・"
-            f"非テスト TS/Svelte {checked_prod_files} 件が整合"
+            f"invariants {checked_invariants} 件が整合"
         )
     return f
-
-# ---------------------------------------------------------------------------
-# チェック 21: 本体ウィンドウ最小幅（仕様決定 ↔ tauri.conf.json）
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
 
 
 def main() -> int:
     checks: list[tuple[str, Findings]] = []
-    setting_keys = set(extract_setting_keys())
-    checks.append(("check 1: コマンド登録と invoke", check_commands()))
-    checks.append(("check 2: emit と listen", check_events()))
-    checks.append(("check 4: i18n キー", check_i18n(setting_keys)))
     checks.append(("check 4b: GPUI i18n キー", check_gpui_i18n()))
     checks.append(("check 5: Rust テスト ID", check_test_ids()))
     checks.append(("check 7: CI 集約ジョブ", check_ci_gate()))
-    checks.append(("check 11: .test.ts テスト ID", check_ts_test_ids()))
-    checks.append(("check 12: 窓ラベルと capability", check_window_labels()))
     checks.append(("check 13: 拡張・識別子定数", check_extension_constants()))
     checks.append(("check 14: 残存 Markdown リンク", check_doc_links()))
     checks.append(("check 18: テキスト健全性と構文", check_text_and_syntax()))

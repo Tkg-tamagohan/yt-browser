@@ -7,11 +7,8 @@
   SC-03: bump_version の整合検査・タグ照合・ロールバック
   SC-04: make_latest_json の正常生成と異常系
   SC-05: verify_release の配布成果物・拡張 zip 検証
-  SC-06: check_consistency のパーサ・新規静的検査（1, 2, 5, 7, 13, 18, 19, 20）
-  SC-07: cdp_client のターゲット選択とローカルモック WebSocket 通信
-  SC-08: e2e_dev の override 設定生成と --dry-run
-  SC-09: e2e_smoke のページ定義整合確認
-  SC-10: release.yml / ci.yml の Windows コード署名セキュリティ契約
+  SC-06: check_consistency のパーサ・新規静的検査（4b, 5, 7, 13, 18, 19, 20）
+  SC-10: release.yml / ci.yml と Windows 署名・NSIS・minisign 契約
   SC-11: Ubuntu ランナー版固定・ci_changes 実在パス・invariants.json path_globs
   SC-12: bench_baseline のパーサ・集計・シード DB・ローカルモック M2 計測
 """
@@ -19,12 +16,9 @@
 from __future__ import annotations
 
 import base64
-import hashlib
 import io
 import json
 import re
-import socket
-import struct
 import subprocess
 import sys
 import tempfile
@@ -41,11 +35,8 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import bench_baseline  # noqa: E402
 import bump_version  # noqa: E402
-import cdp_client  # noqa: E402
 import check_consistency as cdc  # noqa: E402
 import ci_changes  # noqa: E402
-import e2e_dev  # noqa: E402
-import e2e_smoke  # noqa: E402
 import make_latest_json  # noqa: E402
 import rust_cycle_check  # noqa: E402
 import verify_release  # noqa: E402
@@ -97,40 +88,24 @@ def _git_run(repo: Path, *args: str) -> str:
 
 def _create_temp_version_repo(root: Path, versions: dict[str, str]) -> None:
     _write_text(
-        root / "src-tauri/tauri.conf.json",
-        json.dumps(
-            {
-                "productName": "yt-browser",
-                "version": versions["tauri"],
-                "identifier": "jp.tamagohan.ytbrowser",
-            },
-            indent=2,
-        )
-        + "\n",
-    )
-    _write_text(
-        root / "package.json",
-        json.dumps(
-            {
-                "name": "yt-browser",
-                "version": versions["pkg"],
-                "private": True,
-            },
-            indent=2,
-        )
-        + "\n",
-    )
-    _write_text(
-        root / "src-tauri/Cargo.toml",
-        f'[package]\nname = "yt-browser"\nversion = "{versions["toml"]}"\nedition = "2021"\n',
-    )
-    _write_text(
         root / "crates/ytb-core/Cargo.toml",
-        f'[package]\nname = "ytb-core"\nversion = "{versions.get("core_toml", versions["toml"])}"\nedition = "2021"\n',
+        f'[package]\nname = "ytb-core"\nversion = "{versions["core_toml"]}"\nedition = "2021"\n',
     )
     _write_text(
         root / "crates/ytb-gpui/Cargo.toml",
-        f'[package]\nname = "ytb-gpui"\nversion = "{versions.get("gpui_toml", versions["toml"])}"\nedition = "2021"\n',
+        f'[package]\nname = "ytb-gpui"\nversion = "{versions["gpui_toml"]}"\nedition = "2021"\n',
+    )
+    _write_text(
+        root / "extension/manifest.json",
+        json.dumps(
+            {
+                "manifest_version": 3,
+                "name": "yt-browser opener",
+                "version": versions["ext"],
+            },
+            indent=2,
+        )
+        + "\n",
     )
     _write_text(
         root / "Cargo.lock",
@@ -140,14 +115,11 @@ def _create_temp_version_repo(root: Path, versions: dict[str, str]) -> None:
             'name = "serde"\n'
             'version = "1.0.0"\n\n'
             "[[package]]\n"
-            'name = "yt-browser"\n'
-            f'version = "{versions["lock"]}"\n\n'
-            "[[package]]\n"
             'name = "ytb-core"\n'
-            f'version = "{versions.get("core_lock", versions["lock"])}"\n\n'
+            f'version = "{versions["core_lock"]}"\n\n'
             "[[package]]\n"
             'name = "ytb-gpui"\n'
-            f'version = "{versions.get("gpui_lock", versions["lock"])}"\n'
+            f'version = "{versions["gpui_lock"]}"\n'
         ),
     )
 
@@ -156,22 +128,16 @@ def _create_valid_dist(
     dist: Path,
     repo: str = "owner/yt-browser",
     tag: str = "v1.2.3",
-    appimage_name: str = "yt-browser_1.2.3_amd64.AppImage",
     exe_name: str = "yt-browser_1.2.3_x64-setup.exe",
     extra_ext_files: dict[str, str] | None = None,
 ) -> None:
     dist.mkdir(parents=True, exist_ok=True)
-    (dist / appimage_name).write_bytes(b"appimage")
-    _write_text(dist / f"{appimage_name}.sig", "sig-linux\n")
     (dist / exe_name).write_bytes(b"exe")
     _write_text(dist / f"{exe_name}.sig", "sig-win\n")
-    (dist / f"yt-browser_1.2.3_amd64.deb").write_bytes(b"deb")
-    (dist / f"yt-browser-1.2.3-1.x86_64.rpm").write_bytes(b"rpm")
     manifest = make_latest_json.build_manifest(
         repo, tag, dist, pub_date="2026-01-01T00:00:00Z"
     )
     _write_text(dist / "latest.json", json.dumps(manifest, indent=2) + "\n")
-    (dist / f"{appimage_name}.sig").unlink()
     (dist / f"{exe_name}.sig").unlink()
 
     ext_zip = dist / f"yt-browser-extension-{tag}.zip"
@@ -183,7 +149,7 @@ def _create_valid_dist(
 
 
 class TestCiChanges(unittest.TestCase):
-    """SC-01 / SC-02: ci_changes の二層判定・7 フラグ分類・ローカル検証モード。"""
+    """SC-01 / SC-02: ci_changes の二層判定・5 フラグ分類・ローカル検証モード。"""
 
     @staticmethod
     def _flags(**overrides: bool) -> dict[str, bool]:
@@ -195,7 +161,7 @@ class TestCiChanges(unittest.TestCase):
         all_false = ci_changes.all_false_flags()
         all_true = ci_changes.all_true_flags()
 
-        # 1. docs / meta / 補助 Python スクリプト（ci_changes.py 除く）はすべて False
+        # 1. docs / meta / 補助 Python スクリプト（ci_changes.py 除く）/ 拡張はすべて False（consistency 常時実行）
         self.assertEqual(
             ci_changes.classify_paths(
                 [
@@ -209,20 +175,27 @@ class TestCiChanges(unittest.TestCase):
                     ".agents/invariants.json",
                     "scripts/check_consistency.py",
                     "scripts/test_scripts.py",
+                    "extension/popup.js",
+                    "extension/manifest.json",
                 ]
             ),
             all_false,
         )
 
-        # 2. Windows 署名 PowerShell スクリプト単独
-        for ps_path in ("scripts/sign_windows.ps1", "scripts/test_windows_signing_ci.ps1"):
+        # 2. Windows 署名 PowerShell スクリプト・NSIS インストーラ定義単独
+        for ps_path in (
+            "scripts/sign_windows.ps1",
+            "scripts/sign_minisign.ps1",
+            "scripts/test_windows_signing_ci.ps1",
+            "installer/yt-browser.nsi",
+        ):
             with self.subTest(path=ps_path):
                 self.assertEqual(
                     ci_changes.classify_paths([ps_path]),
                     self._flags(run_windows=True, run_windows_signing=True),
                 )
 
-        # 3. CI 判定本体・ワークフローは全 7 フラグ True
+        # 3. CI 判定本体・ワークフローは全 5 フラグ True
         for ci_path in (
             "scripts/ci_changes.py",
             ".github/workflows/ci.yml",
@@ -231,17 +204,17 @@ class TestCiChanges(unittest.TestCase):
             with self.subTest(path=ci_path):
                 self.assertEqual(ci_changes.classify_paths([ci_path]), all_true)
 
-        # 4. Rust 共通基盤・共有コア ytb-core（両上位クレートへ波及）
+        # 4. Rust 共通基盤・共有コア ytb-core（ytb-gpui へ波及）
         rust_common_expected = self._flags(
             run_rustfmt=True,
             run_rust=True,
             run_windows=True,
-            run_windows_tauri=True,
             run_windows_gpui=True,
         )
         for path in (
             "Cargo.toml",
             "Cargo.lock",
+            ".cargo/config.toml",
             "rust-toolchain",
             "rust-toolchain.toml",
             "crates/ytb-core/src/lib.rs",
@@ -255,79 +228,23 @@ class TestCiChanges(unittest.TestCase):
             self._flags(run_rustfmt=True, run_windows=True, run_windows_gpui=True),
         )
 
-        # 6. Tauri バンドル連携設定（frontend も有効化）
-        self.assertEqual(
-            ci_changes.classify_paths(["src-tauri/tauri.conf.json"]),
-            self._flags(
-                run_frontend=True,
-                run_rustfmt=True,
-                run_rust=True,
-                run_windows=True,
-                run_windows_tauri=True,
-            ),
-        )
-
-        # 7. Tauri 上位クレート単独（tauri.conf.json 除く）
-        for path in ("src-tauri/src/lib.rs", "src-tauri/Cargo.toml"):
-            with self.subTest(path=path):
-                self.assertEqual(
-                    ci_changes.classify_paths([path]),
-                    self._flags(
-                        run_rustfmt=True,
-                        run_rust=True,
-                        run_windows=True,
-                        run_windows_tauri=True,
-                    ),
-                )
-
-        # 8. フロントエンド・ブラウザ拡張単独
-        for path in (
-            "src/routes/+page.svelte",
-            "static/favicon.png",
-            "extension/popup.js",
-            "package.json",
-            "pnpm-lock.yaml",
-            "svelte.config.js",
-            "vite.config.ts",
-            "tsconfig.json",
-            "tsconfig.node.json",
-            "index.html",
-        ):
-            with self.subTest(path=path):
-                self.assertEqual(
-                    ci_changes.classify_paths([path]),
-                    self._flags(run_frontend=True),
-                )
-
-        # 9. 複合変更の論理和（OR）
-        self.assertEqual(
-            ci_changes.classify_paths(["src/routes/+page.svelte", "crates/ytb-gpui/src/app.rs"]),
-            self._flags(
-                run_frontend=True,
-                run_rustfmt=True,
-                run_windows=True,
-                run_windows_gpui=True,
-            ),
-        )
+        # 6. 複合変更の論理和（OR）
         self.assertEqual(
             ci_changes.classify_paths(
                 [
-                    "src-tauri/src/lib.rs",
                     "crates/ytb-gpui/src/main.rs",
                     "scripts/sign_windows.ps1",
                 ]
             ),
             self._flags(
                 run_rustfmt=True,
-                run_rust=True,
                 run_windows=True,
-                run_windows_tauri=True,
                 run_windows_gpui=True,
                 run_windows_signing=True,
             ),
         )
 
-        # 10. 未知パス・None・空列はフェイルセーフで全 7 フラグ True
+        # 7. 未知パス・None・空列はフェイルセーフで全 5 フラグ True
         for unknown in (
             ["unknown-root-file.txt"],
             ["crates/ytb-future/src/lib.rs"],
@@ -347,11 +264,9 @@ class TestCiChanges(unittest.TestCase):
             self.assertEqual(
                 out.read_text(encoding="utf-8"),
                 (
-                    "run_frontend=false\n"
                     "run_rustfmt=true\n"
                     "run_rust=false\n"
                     "run_windows=true\n"
-                    "run_windows_tauri=false\n"
                     "run_windows_gpui=true\n"
                     "run_windows_signing=false\n"
                 ),
@@ -366,8 +281,8 @@ class TestCiChanges(unittest.TestCase):
             _git_run(repo, "config", "user.email", "ci-test@example.invalid")
 
             _write_text(repo / "README.md", "# title\n")
-            _write_text(repo / "src/app.ts", "export const v = 1;\n")
-            _write_text(repo / "src/movable.ts", "# identical text for rename test\nline2\nline3\n")
+            _write_text(repo / "crates/ytb-core/src/lib.rs", "pub const V: u32 = 1;\n")
+            _write_text(repo / "crates/ytb-gpui/src/movable.rs", "// identical text for rename test\n// line2\n// line3\n")
             _git_run(repo, "add", ".")
             _git_run(repo, "commit", "-m", "initial")
             base_first = _git_run(repo, "rev-parse", "HEAD")
@@ -388,7 +303,7 @@ class TestCiChanges(unittest.TestCase):
 
             # main 側だけ別コードが進んでも merge-base 比較でスコープ判定されること
             _git_run(repo, "checkout", "main")
-            _write_text(repo / "src/app.ts", "export const v = 2;\n")
+            _write_text(repo / "crates/ytb-core/src/lib.rs", "pub const V: u32 = 2;\n")
             _git_run(repo, "add", ".")
             _git_run(repo, "commit", "-m", "main advance")
             main_head = _git_run(repo, "rev-parse", "HEAD")
@@ -421,7 +336,7 @@ class TestCiChanges(unittest.TestCase):
             # 削除された元パスが返り、docs 専用として誤スキップしないこと
             _git_run(repo, "checkout", "-b", "feat-rename", base_first)
             (repo / "docs").mkdir(parents=True, exist_ok=True)
-            _git_run(repo, "mv", "src/movable.ts", "docs/moved.md")
+            _git_run(repo, "mv", "crates/ytb-gpui/src/movable.rs", "docs/moved.md")
             _git_run(repo, "commit", "-m", "move code to docs without content edit")
             rename_head = _git_run(repo, "rev-parse", "HEAD")
             rename_files = ci_changes.detect_changed_files(
@@ -430,14 +345,17 @@ class TestCiChanges(unittest.TestCase):
                 head=rename_head,
                 repo_root=repo,
             )
-            self.assertEqual(sorted(rename_files or []), ["docs/moved.md", "src/movable.ts"])
+            self.assertEqual(
+                sorted(rename_files or []),
+                ["crates/ytb-gpui/src/movable.rs", "docs/moved.md"],
+            )
             self.assertEqual(
                 ci_changes.classify_paths(rename_files),
-                self._flags(run_frontend=True),
+                self._flags(run_rustfmt=True, run_windows=True, run_windows_gpui=True),
             )
 
             # 第 2 層統合ゲートイベント（push / merge_group / workflow_dispatch / 未知）および
-            # 差分取得不能は常に None を返し、classify_paths で全 7 フラグ True になること
+            # 差分取得不能は常に None を返し、classify_paths で全 5 フラグ True になること
             for ev_kwargs in (
                 {"event": "push", "before": base_first, "after": main_head},
                 {"event": "push", "before": ci_changes.ZERO_SHA, "after": main_head},
@@ -464,7 +382,7 @@ class TestCiChanges(unittest.TestCase):
 
             _write_text(repo / "README.md", "# title\n")
             _write_text(repo / "scripts/ci_changes.py", "# stub\n")
-            _write_text(repo / "src/staged_only.ts", "export const v = 1;\n")
+            _write_text(repo / "scripts/sign_windows.ps1", "# stub\n")
             _git_run(repo, "add", ".")
             _git_run(repo, "commit", "-m", "initial")
 
@@ -489,32 +407,32 @@ class TestCiChanges(unittest.TestCase):
             self.assertIsNone(bad_ref_changed)
 
             # ステージ済みだが作業ツリー側だけ merge-base 相当へ戻された変更も取りこぼさないこと
-            _write_text(repo / "src/staged_only.ts", "export const v = 2;\n")
-            _git_run(repo, "add", "src/staged_only.ts")
-            _write_text(repo / "src/staged_only.ts", "export const v = 1;\n")
+            _write_text(repo / "scripts/sign_windows.ps1", "# changed\n")
+            _git_run(repo, "add", "scripts/sign_windows.ps1")
+            _write_text(repo / "scripts/sign_windows.ps1", "# stub\n")
             changed_staged, _, dirty_staged = ci_changes.detect_local_changed_files(
                 "main", repo_root=repo
             )
             self.assertEqual(
                 changed_staged,
-                ["crates/ytb-gpui/src/main.rs", "src/staged_only.ts"],
+                ["crates/ytb-gpui/src/main.rs", "scripts/sign_windows.ps1"],
             )
             self.assertTrue(dirty_staged)
-            self.assertTrue(ci_changes.classify_paths(changed_staged)["run_frontend"])
-            _git_run(repo, "reset", "HEAD", "src/staged_only.ts")
+            self.assertTrue(ci_changes.classify_paths(changed_staged)["run_windows_signing"])
+            _git_run(repo, "reset", "HEAD", "scripts/sign_windows.ps1")
 
-            # 未追跡フロントエンドファイルを追加すると dirty=True かつ和集合へ取り込まれる
-            _write_text(repo / "src/untracked.ts", "export const x = 1;\n")
+            # 未追跡 NSIS ファイルを追加すると dirty=True かつ和集合へ取り込まれる
+            _write_text(repo / "installer/extra.nsi", "; test\n")
             changed_dirty, _, dirty_flag = ci_changes.detect_local_changed_files(
                 "main", repo_root=repo
             )
             self.assertEqual(
                 changed_dirty,
-                ["crates/ytb-gpui/src/main.rs", "src/untracked.ts"],
+                ["crates/ytb-gpui/src/main.rs", "installer/extra.nsi"],
             )
             self.assertTrue(dirty_flag)
 
-            # Windows 向け --plan 出力（consistency:e2e_dev + frontend + rustfmt + ytb-gpui 単独）
+            # Windows 向け --plan 出力（rustfmt + workspace clippy/test + 署名スクリプト検証）
             buf_win = io.StringIO()
             with redirect_stdout(buf_win):
                 rc = ci_changes.run_local_mode(
@@ -529,17 +447,14 @@ class TestCiChanges(unittest.TestCase):
             self.assertIn(head_sha[:7], out_win)
             self.assertIn(head_sha, out_win)
             self.assertIn("`dirty`: `true`", out_win)
-            self.assertIn("`run_frontend=true`", out_win)
             self.assertIn("`run_windows_gpui=true`", out_win)
-            self.assertIn("`run_windows_tauri=false`", out_win)
-            self.assertIn("consistency:e2e_dev", out_win)
-            self.assertIn("python scripts/e2e_dev.py --dry-run", out_win)
-            self.assertIn("pnpm check", out_win)
+            self.assertIn("`run_windows_signing=true`", out_win)
             self.assertIn("cargo fmt --all --check", out_win)
-            self.assertIn("cargo clippy -p ytb-gpui --all-targets --locked -- -D warnings", out_win)
-            self.assertNotIn("cargo clippy -p yt-browser", out_win)
+            self.assertIn("cargo clippy --workspace --all-targets --locked -- -D warnings", out_win)
+            self.assertIn("cargo test --workspace --locked", out_win)
+            self.assertIn("test_windows_signing_ci.ps1", out_win)
 
-            # --full 指定時は全 7 フラグ True・ワークスペース + Common Controls v6 + 署名検証を含む
+            # --full 指定時は全 5 フラグ True
             buf_full = io.StringIO()
             with redirect_stdout(buf_full):
                 rc_full = ci_changes.run_local_mode(
@@ -553,7 +468,6 @@ class TestCiChanges(unittest.TestCase):
             out_full = buf_full.getvalue()
             self.assertIn("`full=true`", out_full)
             self.assertIn("cargo clippy --workspace --all-targets --locked -- -D warnings", out_full)
-            self.assertIn("(Common Controls v6) cargo test --workspace --exclude ytb-gpui --locked --lib", out_full)
             self.assertIn("test_windows_signing_ci.ps1", out_full)
 
             # 非 Windows 環境では Windows 専用項目を SKIP (non-Windows) として明示する
@@ -684,70 +598,72 @@ class TestBumpAndReleaseScripts(unittest.TestCase):
             root = Path(td)
             _create_temp_version_repo(
                 root,
-                {"tauri": "0.11.9", "pkg": "0.11.9", "toml": "0.11.9", "lock": "0.11.9"},
+                {
+                    "core_toml": "0.14.0",
+                    "gpui_toml": "0.14.0",
+                    "core_lock": "0.14.0",
+                    "gpui_lock": "0.14.0",
+                    "ext": "0.14.0",
+                },
             )
             with redirect_stdout(io.StringIO()):
-                actual = bump_version.check_versions(expect_tag="v0.11.9", root=root)
-            self.assertEqual(actual, "0.11.9")
+                actual = bump_version.check_versions(expect_tag="v0.14.0", root=root)
+            self.assertEqual(actual, "0.14.0")
 
             # タグ不一致および不正形式は SystemExit
             with redirect_stdout(io.StringIO()):
                 with self.assertRaises(SystemExit):
-                    bump_version.check_versions(expect_tag="v0.12.0", root=root)
+                    bump_version.check_versions(expect_tag="v0.15.0", root=root)
                 with self.assertRaises(SystemExit):
-                    bump_version.check_versions(expect_tag="0.11.9", root=root)
+                    bump_version.check_versions(expect_tag="0.14.0", root=root)
 
-            # 4 箇所の改行コード（Cargo.toml を CRLF に設定）を壊さず更新できること
-            toml_path = root / "src-tauri/Cargo.toml"
+            # 改行コード（Cargo.toml を CRLF に設定）を壊さず全箇所更新できること
+            toml_path = root / "crates/ytb-gpui/Cargo.toml"
             _write_text(toml_path, toml_path.read_text(encoding="utf-8"), newline="\r\n")
             with redirect_stdout(io.StringIO()):
-                bump_version.bump("0.12.0", root=root, use_cargo=False)
+                bump_version.bump("0.15.0", root=root, use_cargo=False)
                 self.assertEqual(
-                    bump_version.check_versions(expect_tag="v0.12.0", root=root),
-                    "0.12.0",
+                    bump_version.check_versions(expect_tag="v0.15.0", root=root),
+                    "0.15.0",
                 )
             self.assertIn(b"\r\n", toml_path.read_bytes())
 
             # 途中ファイルに version 行が無い場合はロールバックされること
-            _write_text(root / "package.json", '{"name": "yt-browser"}\n')
+            _write_text(root / "extension/manifest.json", '{"manifest_version": 3}\n')
             with self.assertRaises(SystemExit):
-                bump_version.bump("0.13.0", root=root, use_cargo=False)
-            self.assertIn('version = "0.12.0"', toml_path.read_text(encoding="utf-8"))
+                bump_version.bump("0.16.0", root=root, use_cargo=False)
+            self.assertIn('version = "0.15.0"', toml_path.read_text(encoding="utf-8"))
 
     def test_sc04_make_latest_json(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             dist = Path(td)
-            (dist / "yt-browser 1.2.3.AppImage").write_bytes(b"app")
-            _write_text(dist / "yt-browser 1.2.3.AppImage.sig", " sig-linux \n")
-            (dist / "yt-browser_1.2.3-setup.exe").write_bytes(b"exe")
-            _write_text(dist / "yt-browser_1.2.3-setup.exe.sig", "sig-win\n")
+            (dist / "yt-browser 1.2.3_x64-setup.exe").write_bytes(b"exe")
+            _write_text(dist / "yt-browser 1.2.3_x64-setup.exe.sig", " sig-win \n")
 
             manifest = make_latest_json.build_manifest(
                 "org/repo", "v1.2.3", dist, pub_date="2026-05-01T12:00:00Z"
             )
             self.assertEqual(manifest["version"], "1.2.3")
             self.assertEqual(manifest["pub_date"], "2026-05-01T12:00:00Z")
+            self.assertEqual(list(manifest["platforms"].keys()), ["windows-x86_64"])
             self.assertEqual(
-                manifest["platforms"]["linux-x86_64"],
+                manifest["platforms"]["windows-x86_64"],
                 {
-                    "signature": "sig-linux",
-                    "url": "https://github.com/org/repo/releases/download/v1.2.3/yt-browser%201.2.3.AppImage",
+                    "signature": "sig-win",
+                    "url": "https://github.com/org/repo/releases/download/v1.2.3/yt-browser%201.2.3_x64-setup.exe",
                 },
-            )
-            self.assertEqual(
-                manifest["platforms"]["windows-x86_64"]["signature"], "sig-win"
             )
 
             # 署名欠落・空署名・複数バンドルは失敗する
-            (dist / "yt-browser_1.2.3-setup.exe.sig").unlink()
+            (dist / "yt-browser 1.2.3_x64-setup.exe.sig").unlink()
             with self.assertRaises(SystemExit):
                 make_latest_json.build_manifest("org/repo", "v1.2.3", dist)
 
-            _write_text(dist / "yt-browser_1.2.3-setup.exe.sig", "   \n")
+            _write_text(dist / "yt-browser 1.2.3_x64-setup.exe.sig", "   \n")
             with self.assertRaises(SystemExit):
                 make_latest_json.build_manifest("org/repo", "v1.2.3", dist)
 
-            _write_text(dist / "yt-browser_1.2.3-setup.exe.sig", "ok\n")
+            _write_text(dist / "yt-browser 1.2.3_x64-setup.exe.sig", "ok\n")
             (dist / "extra-setup.exe").write_bytes(b"dup")
             with self.assertRaises(SystemExit):
                 make_latest_json.build_manifest("org/repo", "v1.2.3", dist)
@@ -788,70 +704,16 @@ class TestConsistencyChecks(unittest.TestCase):
     """SC-06: check_consistency のパーサ・新規検査の単体テスト。"""
 
     def test_sc06_find_call_open_paren_generics(self) -> None:
-        ts_multiline = (
-            'const x = await invoke<{\n'
-            '  items: string[];\n'
-            '  count: number;\n'
-            '}>("queue_load");'
-        )
-        idx = ts_multiline.index("invoke") + len("invoke")
-        open_p = cdc.find_call_open_paren(ts_multiline, idx)
-        self.assertIsNotNone(open_p)
-        assert open_p is not None
-        self.assertEqual(
-            cdc.single_string_literal(
-                cdc.split_call_args(ts_multiline, open_p, rust=False)[0]
-            ),
-            "queue_load",
-        )
-
-        arrow_ts = 'listen<() => void>("settings://changed", cb);'
-        open_arrow = cdc.find_call_open_paren(arrow_ts, len("listen"))
-        self.assertIsNotNone(open_arrow)
-        assert open_arrow is not None
-        self.assertEqual(
-            cdc.single_string_literal(
-                cdc.split_call_args(arrow_ts, open_arrow, rust=False)[0]
-            ),
-            "settings://changed",
-        )
-
         rust_lt = "app.emit_to::<'a, Payload>(\"chat\", \"chat://reset\");"
         open_rs = cdc.find_call_open_paren(
             rust_lt, rust_lt.index("emit_to") + len("emit_to"), rust=True
         )
         self.assertIsNotNone(open_rs)
+        assert open_rs is not None
+        self.assertEqual(rust_lt[open_rs], "(")
 
         not_call = "if (invoke < other) { let z = invoke < a; invoke_later(); }"
         self.assertIsNone(cdc.find_call_open_paren(not_call, len("if (invoke")))
-
-    def test_sc06_commands_and_events_mismatch(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            lib_rs = root / "lib.rs"
-            _write_text(
-                lib_rs,
-                'fn run() { let _ = generate_handler![commands::alpha, commands::only_rust]; }\n',
-            )
-            src_fe = root / "src"
-            _write_text(
-                src_fe / "a.ts",
-                'invoke("alpha");\ninvoke("ghost_cmd");\nlisten("app://orphan", () => {});\n',
-            )
-            src_rs = root / "src-tauri"
-            _write_text(src_rs / "main.rs", 'app.emit("app://ready", ());\n')
-
-            cmd_res = cdc.check_commands(lib_rs=lib_rs, src_frontend=src_fe)
-            self.assertEqual(cmd_res.worst(), cdc.ERROR)
-            cmd_msgs = "\n".join(msg for _, msg in cmd_res.items)
-            self.assertIn("ghost_cmd", cmd_msgs)
-            self.assertIn("only_rust", cmd_msgs)
-
-            ev_res = cdc.check_events(src_tauri=src_rs, src_frontend=src_fe)
-            self.assertEqual(ev_res.worst(), cdc.ERROR)
-            ev_msgs = "\n".join(msg for _, msg in ev_res.items)
-            self.assertIn("app://ready", ev_msgs)
-            self.assertIn("app://orphan", ev_msgs)
 
     def test_sc06_ci_gate_validation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -980,10 +842,9 @@ jobs:
             self.assertIn("不一致", msgs)
             self.assertIn("missing_bg.js", msgs)
 
-        # check_text_and_syntax の不正ファイル検出と tsconfig.json (JSONC) 許容
+        # check_text_and_syntax の不正ファイル検出
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            _write_text(root / "tsconfig.json", "{\n  // jsonc comment\n  \"compilerOptions\": {}\n}\n")
             _write_text(root / "ok.json", '{"ok": true}\n')
             _write_text(root / "bad_utf8.md", f"mojibake: {chr(0xFFFD)}\n")
             _write_text(
@@ -1000,7 +861,6 @@ jobs:
             self.assertIn("conflict.md", joined)
             self.assertIn("broken.json", joined)
             self.assertIn("broken.xml", joined)
-            self.assertNotIn("tsconfig.json", joined)
 
     def _assert_rust_cycles_ok(self, files: dict[str, str]) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -2449,8 +2309,8 @@ jobs:
     def test_sc06_test_ids_duplicates_and_placement(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            src_rs = root / "src-tauri" / "src"
-            src_tests = root / "src-tauri" / "tests"
+            src_rs = root / "crates" / "ytb-core" / "src"
+            src_tests = root / "crates" / "ytb-core" / "tests"
             _write_text(
                 src_rs / "lib.rs",
                 """/// DB-OK-01
@@ -2458,7 +2318,7 @@ jobs:
 fn db_ok_01() {}
 """,
             )
-            ok_res = cdc.check_test_ids(src_tauri=src_rs, src_tauri_tests=src_tests)
+            ok_res = cdc.check_test_ids(src_dir=src_rs, tests_dir=src_tests)
             self.assertEqual(ok_res.worst(), cdc.OK, ok_res.items)
 
             _write_text(
@@ -2474,7 +2334,7 @@ fn db_ok_01_dup() {}
 fn db_bad_01_without_attr() {}
 """,
             )
-            err_res = cdc.check_test_ids(src_tauri=src_rs, src_tauri_tests=src_tests)
+            err_res = cdc.check_test_ids(src_dir=src_rs, tests_dir=src_tests)
             self.assertEqual(err_res.worst(), cdc.ERROR)
             err_msgs = chr(10).join(msg for _, msg in err_res.items)
             self.assertIn("DB-OK-01` が重複", err_msgs)
@@ -2503,17 +2363,17 @@ fn db_bad_01_without_attr() {}
             )
             _write_text(root / "docs/spec.md", "# spec\n")
             _write_text(
-                root / "src/routes/settings/+page.svelte",
-                "<script>\n"
-                "  saveToggleSetting(set, 'k', true, () => true, () => {}, () => { snap = true; });\n"
-                "  const entries = [{ key: 'a', snapshot: '1', getCurrent: () => '1', onCommitted: () => { snap = '1'; } }];\n"
-                "</script>\n",
-            )
-            _write_text(
-                root / "src/lib/settings-save-logic.test.ts",
-                "// テストファイル内の空 onCommitted は許容される\n"
-                "saveToggleSetting(set, 'k', true, () => true, () => {}, () => {});\n"
-                "const e = { onCommitted: () => {} };\n",
+                root / ".agents/invariants.json",
+                json.dumps(
+                    {
+                        "questions": {
+                            "sample_q": {
+                                "path_globs": ["scripts/*.py"],
+                            }
+                        }
+                    }
+                )
+                + "\n",
             )
 
         with tempfile.TemporaryDirectory() as td:
@@ -2615,33 +2475,6 @@ fn db_bad_01_without_attr() {}
                 "scripts/extra.py が scripts/README.md のスクリプト一覧表に未掲載",
             ),
             (
-                "empty_on_committed_quoted_prop",
-                {
-                    "src/routes/settings/+page.svelte": (
-                        "<script>const e = { 'onCommitted': () => {} };</script>\n"
-                    )
-                },
-                "空の onCommitted コールバックがある",
-            ),
-            (
-                "empty_on_committed_parenthesized_prop",
-                {
-                    "src/routes/settings/+page.svelte": (
-                        "<script>const e = { onCommitted: (() => {}) };</script>\n"
-                    )
-                },
-                "空の onCommitted コールバックがある",
-            ),
-            (
-                "empty_on_committed_parenthesized_helper_arg",
-                {
-                    "src/routes/settings/+page.svelte": (
-                        "<script>saveToggleSetting(set, 'k', true, () => true, () => {}, (() => {}));</script>\n"
-                    )
-                },
-                "saveToggleSetting に空の onCommitted コールバックが渡されている",
-            ),
-            (
                 "script_table_separator_column_mismatch",
                 {
                     "scripts/README.md": (
@@ -2664,49 +2497,20 @@ fn db_bad_01_without_attr() {}
                 "docs/missing.md",
             ),
             (
-                "empty_on_committed_method_syntax",
+                "invariants_broken_path_glob",
                 {
-                    "src/routes/settings/+page.svelte": (
-                        "<script>const e = { onCommitted() {} };</script>\n"
+                    ".agents/invariants.json": json.dumps(
+                        {
+                            "questions": {
+                                "stale_rule": {
+                                    "path_globs": ["src-tauri/src/**/*.rs"],
+                                }
+                            }
+                        }
                     )
+                    + "\n"
                 },
-                "空の onCommitted コールバックがある",
-            ),
-            (
-                "empty_on_committed_method_with_return_type",
-                {
-                    "src/routes/settings/+page.svelte": (
-                        "<script>const e = { onCommitted(): void {} };</script>\n"
-                    )
-                },
-                "空の onCommitted コールバックがある",
-            ),
-            (
-                "empty_on_committed_after_regex",
-                {
-                    "src/routes/settings/+page.svelte": (
-                        "<script>const quote = /['’]/; const e = { onCommitted: () => {} };</script>\n"
-                    )
-                },
-                "空の onCommitted コールバックがある",
-            ),
-            (
-                "empty_on_committed_prop",
-                {
-                    "src/routes/settings/+page.svelte": (
-                        "<script>const e = { onCommitted: () => {} };</script>\n"
-                    )
-                },
-                "空の onCommitted コールバックがある",
-            ),
-            (
-                "empty_on_committed_helper_arg",
-                {
-                    "src/routes/settings/+page.svelte": (
-                        "<script>saveToggleSetting(set, 'k', true, () => true, () => {}, () => {});</script>\n"
-                    )
-                },
-                "saveToggleSetting に空の onCommitted コールバックが渡されている",
+                "一致する実ファイルが無い",
             ),
         )
         for case_name, overrides, expected_msg in negative_mutations:
@@ -2719,7 +2523,6 @@ fn db_bad_01_without_attr() {}
                     res = cdc.check_dev_assets_and_invariants(root)
                     self.assertEqual(res.worst(), cdc.ERROR, res.items)
                     self.assertIn(expected_msg, "\n".join(msg for _, msg in res.items))
-
 
     def test_sc06_dev_assets_edge_positive_and_decode_error(self) -> None:
         def write_valid_fixture(root: Path) -> None:
@@ -2741,8 +2544,17 @@ fn db_bad_01_without_attr() {}
             )
             _write_text(root / "docs/spec.md", "# spec\n")
             _write_text(
-                root / "src/routes/settings/+page.svelte",
-                "<script>const e = { onCommitted: () => { snap = true; } };</script>\n",
+                root / ".agents/invariants.json",
+                json.dumps(
+                    {
+                        "questions": {
+                            "sample_q": {
+                                "path_globs": ["scripts/*.py"],
+                            }
+                        }
+                    }
+                )
+                + "\n",
             )
 
         positive_cases = (
@@ -2765,55 +2577,12 @@ fn db_bad_01_without_attr() {}
                 },
             ),
             (
-                "string_literal_empty_callback_is_ignored",
-                {
-                    "src/routes/settings/+page.svelte": (
-                        "<script>const sample = 'onCommitted: () => {}';"
-                        "const e = { onCommitted: () => { snap = true; } };</script>\n"
-                    )
-                },
-            ),
-            (
                 "yaml_comment_then_indented_description",
                 {
                     ".devin/skills/sample-skill/SKILL.md": (
                         "---\nname: sample-skill\ndescription: # 注釈\n"
                         "  開発環境を起動する手順\n---\n"
                         "参照: docs/spec.md\n"
-                    )
-                },
-            ),
-            (
-                "regex_and_division_before_nonempty_callback",
-                {
-                    "src/routes/settings/+page.svelte": (
-                        "<script>const quote = /['’]/; const div = 10 / 2;"
-                        "const e = { onCommitted: () => { snap = true; } };</script>\n"
-                    )
-                },
-            ),
-            (
-                "method_type_decl_followed_by_empty_object",
-                {
-                    "src/routes/settings/+page.svelte": (
-                        "<script>type BatchEntry = { onCommitted(): void; };\n"
-                        "const savedSnapshot = {};</script>\n"
-                    )
-                },
-            ),
-            (
-                "nonempty_method_syntax",
-                {
-                    "src/routes/settings/+page.svelte": (
-                        "<script>const e = { onCommitted() { snap = true; } };</script>\n"
-                    )
-                },
-            ),
-            (
-                "nonempty_method_with_return_type",
-                {
-                    "src/routes/settings/+page.svelte": (
-                        "<script>const e = { onCommitted(): void { snap = true; } };</script>\n"
                     )
                 },
             ),
@@ -3296,200 +3065,6 @@ fn db_bad_01_without_attr() {}
             self.assertNotIn("missing.in.nested", error_msgs[0])
 
 
-def _ws_send_frame(conn: socket.socket, opcode: int, payload: bytes) -> None:
-    n = len(payload)
-    header = bytearray([0x80 | opcode])
-    if n < 126:
-        header.append(n)
-    elif n < 65536:
-        header.append(126)
-        header.extend(struct.pack("!H", n))
-    else:
-        header.append(127)
-        header.extend(struct.pack("!Q", n))
-    conn.sendall(bytes(header) + payload)
-
-
-def _ws_recv_frame(conn: socket.socket) -> tuple[int, bytes] | None:
-    def exact(k: int) -> bytes | None:
-        buf = bytearray()
-        while len(buf) < k:
-            chunk = conn.recv(k - len(buf))
-            if not chunk:
-                return None
-            buf.extend(chunk)
-        return bytes(buf)
-
-    head = exact(2)
-    if head is None:
-        return None
-    opcode = head[0] & 0x0F
-    masked = (head[1] & 0x80) != 0
-    length = head[1] & 0x7F
-    if length == 126:
-        ext = exact(2)
-        if ext is None:
-            return None
-        length = struct.unpack("!H", ext)[0]
-    elif length == 127:
-        ext = exact(8)
-        if ext is None:
-            return None
-        length = struct.unpack("!Q", ext)[0]
-    mask = exact(4) if masked else b"\x00\x00\x00\x00"
-    if mask is None:
-        return None
-    raw = exact(length)
-    if raw is None:
-        return None
-    if masked:
-        raw = bytes(b ^ mask[i % 4] for i, b in enumerate(raw))
-    return opcode, raw
-
-
-class TestCdpAndE2eHelpers(unittest.TestCase):
-    """SC-07〜SC-09: cdp_client / e2e_dev / e2e_smoke の動作確認。"""
-
-    def test_sc07_pick_page_target_and_mock_websocket_session(self) -> None:
-        targets = [
-            {"type": "background_page", "url": "http://localhost:1420/bg"},
-            {"type": "page", "url": "http://localhost:1420/"},
-            {"type": "page", "url": "http://localhost:1420/settings"},
-        ]
-        self.assertEqual(
-            cdp_client.pick_page_target(targets)["url"],
-            "http://localhost:1420/",
-        )
-        self.assertEqual(
-            cdp_client.pick_page_target(targets, url_contains="/settings")["url"],
-            "http://localhost:1420/settings",
-        )
-        self.assertIsNone(cdp_client.pick_page_target([]))
-        # url_contains が一致しない場合は先頭の page ターゲットにフォールバックする
-        self.assertEqual(
-            cdp_client.pick_page_target(targets, url_contains="/not-found")["url"],
-            "http://localhost:1420/",
-        )
-
-        # RFC 6455 ローカルモックサーバーを起動して CdpSession を通信検証する
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.bind(("127.0.0.1", 0))
-        srv.listen(1)
-        port = srv.getsockname()[1]
-
-        def serve() -> None:
-            conn, _ = srv.accept()
-            with conn:
-                req = b""
-                while b"\r\n\r\n" not in req:
-                    chunk = conn.recv(4096)
-                    if not chunk:
-                        return
-                    req += chunk
-                key = ""
-                for line in req.decode("latin1").split("\r\n"):
-                    if line.lower().startswith("sec-websocket-key:"):
-                        key = line.split(":", 1)[1].strip()
-                accept = base64.b64encode(
-                    hashlib.sha1(
-                        (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")
-                    ).digest()
-                ).decode("ascii")
-                conn.sendall(
-                    (
-                        "HTTP/1.1 101 Switching Protocols\r\n"
-                        "Upgrade: websocket\r\n"
-                        "Connection: Upgrade\r\n"
-                        f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
-                    ).encode("ascii")
-                )
-
-                # 先行イベントを 1 件プッシュしたあとコマンド応答を返す
-                _ws_send_frame(
-                    conn,
-                    0x1,
-                    json.dumps({"method": "Runtime.consoleAPICalled", "params": {"type": "log"}}).encode("utf-8"),
-                )
-                while True:
-                    frame = _ws_recv_frame(conn)
-                    if frame is None or frame[0] == 0x8:
-                        break
-                    if frame[0] != 0x1:
-                        continue
-                    msg = json.loads(frame[1].decode("utf-8"))
-                    cid = msg["id"]
-                    method = msg["method"]
-                    if method == "Runtime.evaluate":
-                        expr = msg["params"]["expression"]
-                        val = "fail" if expr == "fail_cmd" else f"eval:{expr}"
-                        if expr == "throw_cmd":
-                            reply = {
-                                "id": cid,
-                                "result": {
-                                    "result": {"type": "undefined"},
-                                    "exceptionDetails": {"text": "boom"},
-                                },
-                            }
-                        else:
-                            reply = {
-                                "id": cid,
-                                "result": {"result": {"type": "string", "value": val}},
-                            }
-                    elif method == "Error.cmd":
-                        reply = {"id": cid, "error": {"code": -32000, "message": "mock error"}}
-                    else:
-                        reply = {"id": cid, "result": {"ok": True}}
-                    _ws_send_frame(conn, 0x1, json.dumps(reply).encode("utf-8"))
-
-        t = threading.Thread(target=serve, daemon=True)
-        t.start()
-        try:
-            sess = cdp_client.CdpSession(f"ws://127.0.0.1:{port}/devtools/page/1", timeout=5.0)
-            try:
-                self.assertEqual(sess.command("Page.enable"), {"ok": True})
-                self.assertEqual(sess.evaluate("1+1"), "eval:1+1")
-                events = sess.drain_events()
-                self.assertTrue(any(ev.get("method") == "Runtime.consoleAPICalled" for ev in events))
-                with self.assertRaises(cdp_client.CdpError):
-                    sess.command("Error.cmd")
-                with self.assertRaises(cdp_client.CdpError):
-                    sess.evaluate("throw_cmd")
-            finally:
-                sess.close()
-        finally:
-            srv.close()
-            t.join(timeout=2.0)
-
-    def test_sc08_e2e_dev_override_and_dry_run(self) -> None:
-        cfg_path = e2e_dev.write_override_config("jp.tamagohan.ytbrowser.e2e_test", 19222)
-        try:
-            data = json.loads(cfg_path.read_text(encoding="utf-8"))
-            self.assertEqual(data["identifier"], "jp.tamagohan.ytbrowser.e2e_test")
-        finally:
-            cfg_path.unlink(missing_ok=True)
-
-        proc = subprocess.run(
-            [sys.executable, str(SCRIPTS_DIR / "e2e_dev.py"), "--dry-run"],
-            cwd=REPO_ROOT,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", proc.stdout)
-
-    def test_sc09_e2e_smoke_page_checks_shape(self) -> None:
-        self.assertGreaterEqual(len(e2e_smoke.PAGE_CHECKS), 3)
-        routes = [route for _, _, route, _ in e2e_smoke.PAGE_CHECKS]
-        self.assertIn("/", routes)
-        for test_id, label, route, expr in e2e_smoke.PAGE_CHECKS:
-            self.assertRegex(test_id, r"^SMK-\d+$")
-            self.assertTrue(label.strip())
-            self.assertTrue(route.startswith("/"))
-            self.assertIsInstance(expr, str)
-            self.assertTrue(expr.strip())
-
-
 class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
     """SC-10: release.yml / ci.yml と Windows 署名 PowerShell スクリプト群の契約を検証する。"""
 
@@ -3580,6 +3155,7 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
             name: (SCRIPTS_DIR / name).read_bytes()
             for name in (
                 "sign_windows.ps1",
+                "sign_minisign.ps1",
                 "verify_windows_signature.ps1",
                 "build_and_sign_windows.ps1",
                 "cleanup_windows_signing.ps1",
@@ -3656,10 +3232,40 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
             "CODE_SIGN_AUDIT_DIR",
             "CODE_SIGN_CAPTURE_DIR",
             "scripts\\sign_windows.ps1",
+            "scripts\\sign_minisign.ps1",
             "scripts\\verify_windows_signature.ps1",
+            "installer\\yt-browser.nsi",
             "-AuditDir",
+            "cargo build --release --locked -p ytb-gpui --bin yt-browser",
         ):
             self.assertIn(token, build_ps1, f"build_and_sign_windows.ps1 に {token} がありません")
+
+        minisign_ps1 = ps_texts["sign_minisign.ps1"]
+        for token in (
+            "MINISIGN_ZIP_SHA256",
+            "-RedirectStandardInput",
+            "Remove-SecretFile",
+            "} finally {",
+            "TAURI_SIGNING_PRIVATE_KEY",
+        ):
+            self.assertIn(token, minisign_ps1, f"sign_minisign.ps1 に {token} がありません")
+
+        nsi_raw = (REPO_ROOT / "installer" / "yt-browser.nsi").read_bytes()
+        self.assertTrue(nsi_raw.startswith(b"\xef\xbb\xbf"), "installer/yt-browser.nsi に UTF-8 BOM がありません")
+        nsi_text = nsi_raw.decode("utf-8-sig")
+        for token in (
+            "RequestExecutionLevel user",
+            "$LOCALAPPDATA\\${APP_NAME}",
+            "!uninstfinalize",
+            '"/UPDATE"',
+            '"/R"',
+            "QuietUninstallString",
+            'Section "Uninstall"',
+        ):
+            self.assertIn(token, nsi_text, f"installer/yt-browser.nsi に {token} がありません")
+        uninstall_sec = nsi_text.split('Section "Uninstall"', 1)[1]
+        self.assertNotIn("RMDir /r", uninstall_sec)
+        self.assertNotIn("$APPDATA", uninstall_sec)
 
         verify_ps1 = ps_texts["verify_windows_signature.ps1"]
         self.assertIn("Hash of file \\(sha256\\)", verify_ps1)
@@ -3722,9 +3328,9 @@ class TestInvariantsAndWorkflowContracts(unittest.TestCase):
                 for tok in ubuntu_tokens:
                     self.assertEqual(tok, expected_ubuntu, f"{wf_name}: {tok} != {expected_ubuntu}")
                 if wf_name == "release.yml":
-                    self.assertIn("runs-on: ${{ matrix.os }}", wf_text)
-                    self.assertIn("linux_entry = {", wf_text)
-                    self.assertIn('"os": "ubuntu-24.04"', wf_text)
+                    self.assertIn("runs-on: windows-latest", wf_text)
+                    self.assertNotIn("libwebkit2gtk", wf_text)
+                    self.assertNotIn("pnpm", wf_text)
 
         # 2. scripts/ci_changes.py の NON_CODE_FILES / NON_CODE_PREFIXES が実在すること
         for rel in ci_changes.NON_CODE_FILES:

@@ -12,7 +12,7 @@ description: yt-browser の scripts/check_consistency.py を拡張・修正す�
 
 - 各 check 関数は `Findings` を返し、`f.ok` / `f.warn` / `f.error` で結果を積む。
 - チェックごとの最悪レベルが `[OK]` / `[WARN]` / `[ERROR]` として表示され、ERROR が 1 件でもあれば終了コード 1 になる。
-- `[WARN]` は意図済みのベースライン（静的には追えない動的呼び出しなど、現状を把握したいが違反ではないもの）に使い、CI を止めない。
+- `[WARN]` は意図済みのベースライン（現状を把握したいが違反ではないもの）に使い、CI を止めない。
 - 「ズレを直すかどうか」の判定は人が行う前提で、検出器は差分の報告に留める。
 
 ## チェックの追加手順
@@ -38,5 +38,5 @@ description: yt-browser の scripts/check_consistency.py を拡張・修正す�
 
 ## CI との関係
 
-`consistency` ジョブは `py_compile`・`scripts/test_scripts.py`・`check_consistency.py`・`bump_version.py --check`・`e2e_dev.py --dry-run` を実行する。
+`consistency` ジョブは `py_compile`・`scripts/test_scripts.py`・`check_consistency.py`・`bump_version.py --check`・Chrome 拡張の `node --check` / `node --test` を実行する。
 チェックを追加して CI を常時赤くしないよう、意図的な現状のずれは `[WARN]` に落とす設計にする。

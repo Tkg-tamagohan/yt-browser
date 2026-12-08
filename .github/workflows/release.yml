@@ -1,41 +1,31 @@
 name: release
 
-# タグ push (v*) でリリースを作る。workflow_dispatch は署名ビルドの事前検証用で、
-# release ジョブは走らせず Artifact のみ生成する。Tauri バンドル（Windows は NSIS、
-# Linux は AppImage/deb/rpm）と updater 用の署名付き成果物をビルドし、
-# GitHub Releases に置く。latest.json は両 OS の署名成果物が揃った
-# 状態で release ジョブが生成する（AppImage と NSIS のみ。仕様決定 AB）
-# MSI はビルドも配布もしない（仕様決定 AK）。署名の *.sig は latest.json
-# 生成時に読むため dist には集めるが、アセット添付の直前に除く
-# Linux 側のランナーは配布物の動作下限を上げないよう ubuntu-24.04 に
-# 固定する（仕様決定 AI）。新しいイメージでビルドすると AppImage の
-# 要求 glibc と deb/rpm の依存版指定が新しいディストロ基準へ上がるため。
+# タグ push (v*) で Windows 向け GPUI リリースを作る。workflow_dispatch は署名ビルドの
+# 事前検証用で、release ジョブは走らせず Artifact のみ生成する。
+# Windows NSIS セットアップ exe（Authenticode 署名 + minisign 署名）と Chrome 拡張 zip を
+# ビルドし、latest.json を生成して GitHub Releases にドラフト作成→アセット添付→公開の順で出す。
+# Linux 配布はいったん撤去し、将来の Linux GPUI トラックで再追加する。
+# MSI はビルドも配布もしない（仕様決定 AK）。署名の *.sig は latest.json 生成時に読むため
+# dist には集めるが、アセット添付の直前に除く。
 # PR からの秘密鍵漏洩を防ぐため pull_request トリガーは置かない（仕様決定 DW）。
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
-    inputs:
-      windows_only:
-        description: "Windows 署名ビルドのみ実行する（テスト検証用）"
-        type: boolean
-        default: true
 
 permissions:
   contents: read
 
 jobs:
-  # リリースビルド開始前にドキュメント整合・タグと各ファイルのバージョン一致・
+  # リリースビルド開始前に整合性・タグと各ファイルのバージョン一致・
   # 署名秘密鍵の設定有無を数秒で確認し、不整合のまま長時間ビルドへ進むのを防ぐ（仕様決定 DQ・DW）。
   preflight:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    outputs:
-      matrix_json: ${{ steps.plan.outputs.matrix_json }}
     steps:
       - uses: actions/checkout@v7
-      - run: python3 -m py_compile scripts/*.py
-      - run: python3 -m unittest discover -s scripts -p "test_*.py" -v
+      - run: python3 -W error -m py_compile scripts/*.py
+      - run: python3 -W error -m unittest discover -s scripts -p "test_*.py" -v
       - run: python3 scripts/check_consistency.py
       - name: タグとバージョンおよび署名鍵を検証
         env:
@@ -58,62 +48,15 @@ jobs:
             echo "::error::CODE_SIGN_PFX_BASE64 または CODE_SIGN_PFX_PASSWORD が未設定のため Windows Authenticode 署名を実行できません"
             exit 1
           fi
-      - name: ビルドマトリクスを決定
-        id: plan
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          WINDOWS_ONLY: ${{ inputs.windows_only }}
-        run: |
-          python3 <<'EOF'
-          import json, os
-
-          linux_entry = {
-              "os": "ubuntu-24.04",
-              "bundle_glob": "target/release/bundle/appimage/*.AppImage target/release/bundle/appimage/*.sig target/release/bundle/deb/*.deb target/release/bundle/rpm/*.rpm",
-              "artifact_name": "linux",
-              "bundles": "appimage,deb,rpm",
-          }
-          windows_entry = {
-              "os": "windows-latest",
-              "bundle_glob": "target/release/bundle/nsis/*.exe target/release/bundle/nsis/*.sig",
-              "artifact_name": "windows",
-              "bundles": "nsis",
-          }
-
-          if os.environ.get("EVENT_NAME") == "workflow_dispatch" and os.environ.get("WINDOWS_ONLY") == "true":
-              matrix = [windows_entry]
-          else:
-              matrix = [linux_entry, windows_entry]
-
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
-              f.write("matrix_json=" + json.dumps(matrix, separators=(",", ":")) + "\n")
-          EOF
 
   build:
     needs: preflight
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJson(needs.preflight.outputs.matrix_json) }}
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "24"
-          cache: pnpm
-      - name: Install Tauri system dependencies (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: pnpm install --frozen-lockfile
-      # updater 用の署名成果物（*.sig）は署名秘密鍵があるときだけ生成される
-      # （createUpdaterArtifacts: true）。鍵は GitHub Secrets から供給する
       - name: Verify signing key
         shell: bash
         env:
@@ -123,13 +66,7 @@ jobs:
             echo "::error::TAURI_SIGNING_PRIVATE_KEY が未設定です"
             exit 1
           fi
-      - name: Build bundles and updater artifacts (Linux)
-        if: runner.os == 'Linux'
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: pnpm tauri build --ci --bundles ${{ matrix.bundles }} -- --locked
-      - name: Build, Authenticode-sign and verify Windows bundles
+      - name: Build, Authenticode-sign, minisign-sign and verify Windows NSIS bundle
         if: runner.os == 'Windows' && github.event_name != 'pull_request'
         shell: powershell
         env:
@@ -152,18 +89,18 @@ jobs:
         run: |
           mkdir -p dist
           shopt -s nullglob
-          for f in ${{ matrix.bundle_glob }}; do cp "$f" dist/; done
+          for f in target/release/bundle/nsis/*.exe target/release/bundle/nsis/*.sig; do cp "$f" dist/; done
           ls -la dist
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v7
         with:
-          name: bundles-${{ matrix.artifact_name }}
+          name: bundles-windows
           path: dist/
           retention-days: ${{ github.event_name == 'workflow_dispatch' && 7 || 90 }}
           if-no-files-found: error
 
   release:
-    # タグ push 時かつ両プラットフォームのビルドが成功してからだけ公開する
+    # タグ push 時かつ Windows ビルドが成功してからだけ公開する
     if: github.event_name == 'push'
     needs: build
     permissions:
@@ -189,7 +126,6 @@ jobs:
           (cd extension && zip -r ../dist/yt-browser-extension-${TAG_NAME}.zip . -x "*.test.js")
       - name: Generate updater manifest (latest.json)
         env:
-          # release ジョブでも配布先リポジトリを明示して渡す
           GH_REPO: ${{ github.repository }}
           # タグ名は run へ直接展開せず env 経由で受け取る
           # （$(...) 等を含むタグ名がコマンドとして実行されるのを防ぐ）
@@ -213,15 +149,11 @@ jobs:
             # 既存リリースへの再実行（タグ張り替え）では --clobber が同名
             # アセットしか差し替えない。配布廃止した形式と添付対象外の
             # 残存アセットを先に落として新規作成と同じ配布内容に揃える
-            # （仕様決定 AK、Devin Review #61 指摘）
-            # grep で絞ると対象なし時に終了コード 1 で pipefail 落ちするため、
-            # マッチは jq 側で行い空ならループを回さない
             gh release view "$TAG_NAME" --json assets \
               --jq '.assets[].name | select(endswith(".msi") or endswith(".sig"))' | \
             while IFS= read -r name; do
               [ -n "$name" ] && gh release delete-asset "$TAG_NAME" "$name" --yes
             done
-            # 前回実行が途中で失敗した場合など、既存リリースには差し替え添付する
             gh release upload "$TAG_NAME" --clobber -- dist/*
           else
             # ドラフトで作り、アセット添付が揃ってから公開する

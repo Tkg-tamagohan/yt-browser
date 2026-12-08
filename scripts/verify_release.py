@@ -6,12 +6,12 @@ release.yml の release ジョブで `rm -f dist/*.sig` を終えた後、
 
 検証内容:
   1. `latest.json` が有効な JSON で、`version` が `<tag>`（先頭 v 除去）と一致する
-  2. `latest.json` の `platforms` に `linux-x86_64` と `windows-x86_64` があり、
+  2. `latest.json` の `platforms` に `windows-x86_64` があり、
      非空の `signature` と `https://github.com/<repo>/releases/download/<tag>/...`
      形式の `url` を持ち、URL のファイル名に対応する成果物が `dist/` に実在する
   3. `dist/` に配布廃止・添付除外の `.msi` や `.sig` が残っていない
-  4. Linux パッケージ（`.deb` と `.rpm`）および拡張 zip（`yt-browser-extension-<tag>.zip`）
-     が存在し、拡張 zip 内に `manifest.json`（有効 JSON）があり、`*.test.js` を含まない
+  4. Chrome 拡張 zip（`yt-browser-extension-<tag>.zip`）が存在し、
+     `manifest.json`（有効 JSON）を含み、`*.test.js` を含まない
 
 使い方: verify_release.py <owner/repo> <tag> <dist_dir>
 """
@@ -24,6 +24,8 @@ import urllib.parse
 import zipfile
 from pathlib import Path
 from typing import NoReturn, Sequence
+
+REQUIRED_PLATFORMS = ("windows-x86_64",)
 
 
 def fail(msg: str) -> NoReturn:
@@ -66,7 +68,7 @@ def verify_dist(repo: str, tag: str, dist: Path) -> None:
         fail("latest.json の platforms がオブジェクトではありません")
 
     expected_prefix = f"https://github.com/{repo}/releases/download/{tag}/"
-    for key in ("linux-x86_64", "windows-x86_64"):
+    for key in REQUIRED_PLATFORMS:
         entry = platforms.get(key)
         if not isinstance(entry, dict):
             fail(f"latest.json の platforms.{key} がありません")
@@ -82,12 +84,7 @@ def verify_dist(repo: str, tag: str, dist: Path) -> None:
         if not filename or "/" in filename or not (dist / filename).is_file():
             fail(f"latest.json が参照する成果物が dist にありません: {filename!r}")
 
-    # 3. deb / rpm の存在確認（仕様決定 AB）
-    for ext in ("*.deb", "*.rpm"):
-        if not list(dist.glob(ext)):
-            fail(f"配布パッケージが見つかりません: {ext}")
-
-    # 4. Chrome 拡張 zip の内容確認（仕様決定 DN）
+    # 3. Chrome 拡張 zip の内容確認（仕様決定 DN）
     ext_zip = dist / f"yt-browser-extension-{tag}.zip"
     if not ext_zip.is_file():
         fail(f"拡張 zip が見つかりません: {ext_zip.name}")

@@ -7,9 +7,9 @@ GitHub Ruleset の必須ステータスチェック（名前 `CI` / ジョブ `c
 
 二層制御の原則:
 - 第 1 層（`pull_request` イベント）: 変更ファイル群とクレート逆依存関係に基づき、
-  必要なジョブおよび Windows 内クレートスコープのみを有効化する。
+  必要なジョブおよび Windows 内検証スコープのみを有効化する。
 - 第 2 層（`push` / `merge_group` / `workflow_dispatch` / 未知イベント / 差分取得不能 / 空リスト）:
-  フェイルセーフおよび統合ゲートとして全 7 フラグを `true`（フルスイート）へ強制フォールバックする。
+  フェイルセーフおよび統合ゲートとして全 5 フラグを `true`（フルスイート）へ強制フォールバックする。
 
 ローカル Inner-loop 検証モード:
   python3 scripts/ci_changes.py --local-base origin/gpui --plan
@@ -36,11 +36,9 @@ ROOT = Path(__file__).resolve().parent.parent
 ZERO_SHA = "0" * 40
 
 ALL_FLAG_NAMES = (
-    "run_frontend",
     "run_rustfmt",
     "run_rust",
     "run_windows",
-    "run_windows_tauri",
     "run_windows_gpui",
     "run_windows_signing",
 )
@@ -67,26 +65,6 @@ RUST_COMMON_FILES = {
     "rust-toolchain.toml",
 }
 
-FRONTEND_FILES = {
-    "package.json",
-    "pnpm-lock.yaml",
-    "index.html",
-}
-
-FRONTEND_PREFIXES = (
-    "src/",
-    "static/",
-    "extension/",
-)
-
-COMMON_CONTROLS_ENCODED_RUSTFLAGS = (
-    "-Clink-arg=/MANIFEST:EMBED"
-    "\x1f"
-    "-Clink-arg=/MANIFESTDEPENDENCY:type='win32' "
-    "name='Microsoft.Windows.Common-Controls' version='6.0.0.0' "
-    "processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'"
-)
-
 
 @dataclass(frozen=True)
 class VerificationStep:
@@ -100,12 +78,12 @@ class VerificationStep:
 
 
 def all_true_flags() -> dict[str, bool]:
-    """全 7 フラグ True（フルスイート / フェイルセーフ）を返す。"""
+    """全 5 フラグ True（フルスイート / フェイルセーフ）を返す。"""
     return {name: True for name in ALL_FLAG_NAMES}
 
 
 def all_false_flags() -> dict[str, bool]:
-    """全 7 フラグ False（consistency 常時実行のみ）を返す。"""
+    """全 5 フラグ False（consistency 常時実行のみ）を返す。"""
     return {name: False for name in ALL_FLAG_NAMES}
 
 
@@ -134,26 +112,13 @@ def _is_root_script_file(p: str, suffix: str) -> bool:
     return bool(rest) and "/" not in rest
 
 
-def _is_frontend_path(p: str) -> bool:
-    if p in FRONTEND_FILES:
-        return True
-    if any(p.startswith(prefix) for prefix in FRONTEND_PREFIXES):
-        return True
-    if "/" not in p:
-        if p.startswith("svelte.config.") or p.startswith("vite.config."):
-            return True
-        if p.startswith("tsconfig") and p.endswith(".json"):
-            return True
-    return False
-
-
 def _classify_single_path(p: str) -> dict[str, bool]:
-    """正規化済み単一パスに対応する 7 フラグを返す（未知パスは全 True）。"""
+    """正規化済み単一パスに対応する 5 フラグを返す（未知パスは全 True）。"""
     # 1. 非コード文書・開発メタ
     if is_doc_or_meta_path(p):
         return all_false_flags()
 
-    # 2. CI 判定本体・ワークフロー（全 7 フラグ True）
+    # 2. CI 判定本体・ワークフロー（全 5 フラグ True）
     if p == "scripts/ci_changes.py" or p.startswith(".github/"):
         return all_true_flags()
 
@@ -161,24 +126,27 @@ def _classify_single_path(p: str) -> dict[str, bool]:
     if _is_root_script_file(p, ".py"):
         return all_false_flags()
 
-    # 4. Windows 署名 PowerShell スクリプト
-    if _is_root_script_file(p, ".ps1"):
+    # 4. Chrome 拡張（consistency 常時実行の node --check / node --test / check_consistency で検証）
+    if p.startswith("extension/"):
+        return all_false_flags()
+
+    # 5. Windows 署名 PowerShell スクリプト・NSIS インストーラ定義
+    if _is_root_script_file(p, ".ps1") or p.startswith("installer/"):
         flags = all_false_flags()
         flags["run_windows"] = True
         flags["run_windows_signing"] = True
         return flags
 
-    # 5. Rust ワークスペース共通基盤・共有コア ytb-core（両上位クレートへ波及）
-    if p in RUST_COMMON_FILES or p.startswith("crates/ytb-core/"):
+    # 6. Rust ワークスペース共通基盤・共有コア ytb-core（ytb-gpui へ波及）
+    if p in RUST_COMMON_FILES or p.startswith(".cargo/") or p.startswith("crates/ytb-core/"):
         flags = all_false_flags()
         flags["run_rustfmt"] = True
         flags["run_rust"] = True
         flags["run_windows"] = True
-        flags["run_windows_tauri"] = True
         flags["run_windows_gpui"] = True
         return flags
 
-    # 6. GPUI 上位クレート単独
+    # 7. GPUI 上位クレート単独
     if p.startswith("crates/ytb-gpui/"):
         flags = all_false_flags()
         flags["run_rustfmt"] = True
@@ -186,40 +154,15 @@ def _classify_single_path(p: str) -> dict[str, bool]:
         flags["run_windows_gpui"] = True
         return flags
 
-    # 7. Tauri バンドル連携設定（frontendDist 連携のため frontend も有効化）
-    if p == "src-tauri/tauri.conf.json":
-        flags = all_false_flags()
-        flags["run_frontend"] = True
-        flags["run_rustfmt"] = True
-        flags["run_rust"] = True
-        flags["run_windows"] = True
-        flags["run_windows_tauri"] = True
-        return flags
-
-    # 8. Tauri 上位クレート単独
-    if p.startswith("src-tauri/"):
-        flags = all_false_flags()
-        flags["run_rustfmt"] = True
-        flags["run_rust"] = True
-        flags["run_windows"] = True
-        flags["run_windows_tauri"] = True
-        return flags
-
-    # 9. フロントエンド・ブラウザ拡張
-    if _is_frontend_path(p):
-        flags = all_false_flags()
-        flags["run_frontend"] = True
-        return flags
-
-    # 10. 未知パスは安全側へ倒して全 7 フラグ True
+    # 8. 未知パスは安全側へ倒して全 5 フラグ True
     return all_true_flags()
 
 
 def classify_paths(paths: Sequence[str] | None) -> dict[str, bool]:
-    """変更ファイル一覧から各ジョブ・スコープの実行フラグ（7 種）を返す。
+    """変更ファイル一覧から各ジョブ・スコープの実行フラグ（5 種）を返す。
 
     `paths` が None（差分取得不能または統合ゲートイベント）または空列の場合は
-    フェイルセーフとして全 7 フラグを True にする。
+    フェイルセーフとして全 5 フラグを True にする。
     """
     if not paths:
         return all_true_flags()
@@ -234,11 +177,7 @@ def classify_paths(paths: Sequence[str] | None) -> dict[str, bool]:
         for key in ALL_FLAG_NAMES:
             merged[key] = merged[key] or single[key]
 
-    merged["run_windows"] = (
-        merged["run_windows_tauri"]
-        or merged["run_windows_gpui"]
-        or merged["run_windows_signing"]
-    )
+    merged["run_windows"] = merged["run_windows_gpui"] or merged["run_windows_signing"]
     return merged
 
 
@@ -369,7 +308,7 @@ def detect_local_changed_files(
 
 def _resolve_tool(tool: str, platform: str) -> str:
     if platform == "win32":
-        # PATHEXT に .PS1 が含まれる環境で pnpm.ps1 が解決されると CreateProcessW が
+        # PATHEXT に .PS1 が含まれる環境で .ps1 が解決されると CreateProcessW が
         # [WinError 193] で失敗するため、実行可能バイナリ / cmd / bat シムを優先解決する
         if "." not in Path(tool).name:
             for ext in (".exe", ".cmd", ".bat"):
@@ -397,24 +336,35 @@ def build_local_verification_plan(
         if scripts_dir.is_dir()
         else []
     )
-    py_compile_argv = (python_exe, "-m", "py_compile", *py_scripts) if py_scripts else (
-        python_exe,
-        "-m",
-        "py_compile",
-        "scripts/ci_changes.py",
+    py_compile_argv = (
+        (python_exe, "-W", "error", "-m", "py_compile", *py_scripts)
+        if py_scripts
+        else (python_exe, "-W", "error", "-m", "py_compile", "scripts/ci_changes.py")
     )
 
     steps: list[VerificationStep] = [
         VerificationStep(
             name="consistency:py_compile",
-            display_command="python -m py_compile scripts/*.py",
+            display_command="python -W error -m py_compile scripts/*.py",
             argv=py_compile_argv,
             env_overrides=py_env,
         ),
         VerificationStep(
             name="consistency:unittest",
-            display_command='python -m unittest discover -s scripts -p "test_*.py" -v',
-            argv=(python_exe, "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py", "-v"),
+            display_command='python -W error -m unittest discover -s scripts -p "test_*.py" -v',
+            argv=(
+                python_exe,
+                "-W",
+                "error",
+                "-m",
+                "unittest",
+                "discover",
+                "-s",
+                "scripts",
+                "-p",
+                "test_*.py",
+                "-v",
+            ),
             env_overrides=py_env,
         ),
         VerificationStep(
@@ -429,34 +379,17 @@ def build_local_verification_plan(
             argv=(python_exe, "scripts/bump_version.py", "--check"),
             env_overrides=py_env,
         ),
-        VerificationStep(
-            name="consistency:e2e_dev",
-            display_command="python scripts/e2e_dev.py --dry-run",
-            argv=(python_exe, "scripts/e2e_dev.py", "--dry-run"),
-            env_overrides=py_env,
-        ),
     ]
 
-    if flags["run_frontend"]:
-        pnpm = _resolve_tool("pnpm", platform)
-        steps.extend(
-            [
-                VerificationStep(
-                    name="frontend:check",
-                    display_command="pnpm check",
-                    argv=(pnpm, "check"),
-                ),
-                VerificationStep(
-                    name="frontend:test",
-                    display_command="pnpm test",
-                    argv=(pnpm, "test"),
-                ),
-                VerificationStep(
-                    name="frontend:build",
-                    display_command="pnpm build",
-                    argv=(pnpm, "build"),
-                ),
-            ]
+    ext_test = repo_root / "extension" / "shared.test.js"
+    if ext_test.is_file():
+        node = _resolve_tool("node", platform)
+        steps.append(
+            VerificationStep(
+                name="consistency:extension-test",
+                display_command="node --test extension/shared.test.js",
+                argv=(node, "--test", "extension/shared.test.js"),
+            )
         )
 
     cargo = _resolve_tool("cargo", platform)
@@ -470,94 +403,27 @@ def build_local_verification_plan(
         )
 
     if platform == "win32":
-        cc_env = {"CARGO_ENCODED_RUSTFLAGS": COMMON_CONTROLS_ENCODED_RUSTFLAGS}
-        win_tauri = flags["run_windows_tauri"]
-        win_gpui = flags["run_windows_gpui"]
-
-        if win_tauri and win_gpui:
+        if flags["run_windows_gpui"]:
             steps.extend(
                 [
                     VerificationStep(
                         name="windows:clippy-workspace",
                         display_command="cargo clippy --workspace --all-targets --locked -- -D warnings",
-                        argv=(cargo, "clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"),
+                        argv=(
+                            cargo,
+                            "clippy",
+                            "--workspace",
+                            "--all-targets",
+                            "--locked",
+                            "--",
+                            "-D",
+                            "warnings",
+                        ),
                     ),
                     VerificationStep(
-                        name="windows:test-tauri-core-lib",
-                        display_command="(Common Controls v6) cargo test --workspace --exclude ytb-gpui --locked --lib",
-                        argv=(cargo, "test", "--workspace", "--exclude", "ytb-gpui", "--locked", "--lib"),
-                        env_overrides=cc_env,
-                    ),
-                    VerificationStep(
-                        name="windows:test-gpui-lib",
-                        display_command="cargo test --locked -p ytb-gpui --lib",
-                        argv=(cargo, "test", "--locked", "-p", "ytb-gpui", "--lib"),
-                    ),
-                    VerificationStep(
-                        name="windows:test-tauri-bin",
-                        display_command="cargo test --locked -p yt-browser --bin yt-browser",
-                        argv=(cargo, "test", "--locked", "-p", "yt-browser", "--bin", "yt-browser"),
-                    ),
-                    VerificationStep(
-                        name="windows:test-gpui-bin",
-                        display_command="cargo test --locked -p ytb-gpui --bin yt-browser-gpui",
-                        argv=(cargo, "test", "--locked", "-p", "ytb-gpui", "--bin", "yt-browser-gpui"),
-                    ),
-                    VerificationStep(
-                        name="windows:test-workspace-doc",
-                        display_command="cargo test --workspace --locked --doc",
-                        argv=(cargo, "test", "--workspace", "--locked", "--doc"),
-                    ),
-                ]
-            )
-        elif win_tauri:
-            steps.extend(
-                [
-                    VerificationStep(
-                        name="windows:clippy-tauri",
-                        display_command="cargo clippy -p yt-browser --all-targets --locked -- -D warnings",
-                        argv=(cargo, "clippy", "-p", "yt-browser", "--all-targets", "--locked", "--", "-D", "warnings"),
-                    ),
-                    VerificationStep(
-                        name="windows:test-tauri-lib",
-                        display_command="(Common Controls v6) cargo test --locked -p yt-browser --lib",
-                        argv=(cargo, "test", "--locked", "-p", "yt-browser", "--lib"),
-                        env_overrides=cc_env,
-                    ),
-                    VerificationStep(
-                        name="windows:test-tauri-bin",
-                        display_command="cargo test --locked -p yt-browser --bin yt-browser",
-                        argv=(cargo, "test", "--locked", "-p", "yt-browser", "--bin", "yt-browser"),
-                    ),
-                    VerificationStep(
-                        name="windows:test-tauri-doc",
-                        display_command="cargo test --locked -p yt-browser --doc",
-                        argv=(cargo, "test", "--locked", "-p", "yt-browser", "--doc"),
-                    ),
-                ]
-            )
-        elif win_gpui:
-            steps.extend(
-                [
-                    VerificationStep(
-                        name="windows:clippy-gpui",
-                        display_command="cargo clippy -p ytb-gpui --all-targets --locked -- -D warnings",
-                        argv=(cargo, "clippy", "-p", "ytb-gpui", "--all-targets", "--locked", "--", "-D", "warnings"),
-                    ),
-                    VerificationStep(
-                        name="windows:test-gpui-lib",
-                        display_command="cargo test --locked -p ytb-gpui --lib",
-                        argv=(cargo, "test", "--locked", "-p", "ytb-gpui", "--lib"),
-                    ),
-                    VerificationStep(
-                        name="windows:test-gpui-bin",
-                        display_command="cargo test --locked -p ytb-gpui --bin yt-browser-gpui",
-                        argv=(cargo, "test", "--locked", "-p", "ytb-gpui", "--bin", "yt-browser-gpui"),
-                    ),
-                    VerificationStep(
-                        name="windows:test-gpui-doc",
-                        display_command="cargo test --locked -p ytb-gpui --doc",
-                        argv=(cargo, "test", "--locked", "-p", "ytb-gpui", "--doc"),
+                        name="windows:test-workspace",
+                        display_command="cargo test --workspace --locked",
+                        argv=(cargo, "test", "--workspace", "--locked"),
                     ),
                 ]
             )
@@ -585,13 +451,12 @@ def build_local_verification_plan(
                 [
                     VerificationStep(
                         name="rust:clippy",
-                        display_command="cargo clippy --workspace --exclude ytb-gpui --all-targets --locked -- -D warnings",
+                        display_command="cargo clippy -p ytb-core --all-targets --locked -- -D warnings",
                         argv=(
                             cargo,
                             "clippy",
-                            "--workspace",
-                            "--exclude",
-                            "ytb-gpui",
+                            "-p",
+                            "ytb-core",
                             "--all-targets",
                             "--locked",
                             "--",
@@ -601,8 +466,8 @@ def build_local_verification_plan(
                     ),
                     VerificationStep(
                         name="rust:test",
-                        display_command="cargo test --workspace --exclude ytb-gpui --locked",
-                        argv=(cargo, "test", "--workspace", "--exclude", "ytb-gpui", "--locked"),
+                        display_command="cargo test -p ytb-core --locked",
+                        argv=(cargo, "test", "-p", "ytb-core", "--locked"),
                     ),
                 ]
             )
@@ -610,7 +475,7 @@ def build_local_verification_plan(
             steps.append(
                 VerificationStep(
                     name="windows:gpui",
-                    display_command="cargo clippy/test -p ytb-gpui (Windows only)",
+                    display_command="cargo clippy/test --workspace (Windows only)",
                     skip_reason="non-Windows",
                 )
             )

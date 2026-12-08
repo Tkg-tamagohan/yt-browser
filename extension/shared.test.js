@@ -3,10 +3,12 @@
 // CB-02: hasUsablePosition — t= を付ける意味がある再生位置の判定
 // CB-03: classifyKind / classify / schemePrefix — URL 種別判定と末尾境界
 // CB-04: manifest.json・popup.html/js・shared.js 間の構文・DOM ID・export 整合
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, test, vi } from "vitest";
 import * as sharedExports from "./shared.js";
 import {
   classify,
@@ -21,20 +23,24 @@ const WATCH = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
 
 describe("CB-01 withTimeParam", () => {
   test("watch URL に t=<秒> を付ける", () => {
-    expect(withTimeParam(WATCH, 2630)).toBe(`${WATCH}&t=2630`);
+    assert.equal(withTimeParam(WATCH, 2630), `${WATCH}&t=2630`);
   });
 
   test("小数秒は整数へ切り捨てる", () => {
-    expect(withTimeParam(WATCH, 12.9)).toBe(`${WATCH}&t=12`);
+    assert.equal(withTimeParam(WATCH, 12.9), `${WATCH}&t=12`);
   });
 
   test("既存の t= は上書きし、list= など他のクエリは温存する", () => {
     const withList = `${WATCH}&list=PLtest12345&t=10`;
-    expect(withTimeParam(withList, 42)).toBe(`${WATCH}&list=PLtest12345&t=42`);
+    assert.equal(
+      withTimeParam(withList, 42),
+      `${WATCH}&list=PLtest12345&t=42`,
+    );
   });
 
   test("youtu.be の t= も書き換える", () => {
-    expect(withTimeParam("https://youtu.be/dQw4w9WgXcQ?t=1h2m3s", 90)).toBe(
+    assert.equal(
+      withTimeParam("https://youtu.be/dQw4w9WgXcQ?t=1h2m3s", 90),
       "https://youtu.be/dQw4w9WgXcQ?t=90",
     );
   });
@@ -42,19 +48,19 @@ describe("CB-01 withTimeParam", () => {
 
 describe("CB-02 hasUsablePosition", () => {
   test("1 秒以上の有限数だけを受理する", () => {
-    expect(hasUsablePosition(90)).toBe(true);
-    expect(hasUsablePosition(1)).toBe(true);
-    expect(hasUsablePosition(0.5)).toBe(false);
-    expect(hasUsablePosition(0)).toBe(false);
-    expect(hasUsablePosition(-3)).toBe(false);
+    assert.equal(hasUsablePosition(90), true);
+    assert.equal(hasUsablePosition(1), true);
+    assert.equal(hasUsablePosition(0.5), false);
+    assert.equal(hasUsablePosition(0), false);
+    assert.equal(hasUsablePosition(-3), false);
   });
 
   test("非数・非数値は受理しない", () => {
-    expect(hasUsablePosition(Number.NaN)).toBe(false);
-    expect(hasUsablePosition(Number.POSITIVE_INFINITY)).toBe(false);
-    expect(hasUsablePosition(null)).toBe(false);
-    expect(hasUsablePosition(undefined)).toBe(false);
-    expect(hasUsablePosition("90")).toBe(false);
+    assert.equal(hasUsablePosition(Number.NaN), false);
+    assert.equal(hasUsablePosition(Number.POSITIVE_INFINITY), false);
+    assert.equal(hasUsablePosition(null), false);
+    assert.equal(hasUsablePosition(undefined), false);
+    assert.equal(hasUsablePosition("90"), false);
   });
 });
 
@@ -71,8 +77,8 @@ describe("CB-03 classifyKind / classify / schemePrefix", () => {
       "https://music.youtube.com/watch?v=dQw4w9WgXcQ",
       "https://m.youtube.com/watch?v=dQw4w9WgXcQ",
     ]) {
-      expect(classifyKind(url), url).toBe("video");
-      expect(classify(url), url).toBe(true);
+      assert.equal(classifyKind(url), "video", url);
+      assert.equal(classify(url), true, url);
     }
   });
 
@@ -81,8 +87,8 @@ describe("CB-03 classifyKind / classify / schemePrefix", () => {
       "https://www.youtube.com/playlist?list=PLtest12345",
       "https://music.youtube.com/playlist?list=PLtest12345",
     ]) {
-      expect(classifyKind(url), url).toBe("playlist");
-      expect(classify(url), url).toBe(true);
+      assert.equal(classifyKind(url), "playlist", url);
+      assert.equal(classify(url), true, url);
     }
   });
 
@@ -98,25 +104,24 @@ describe("CB-03 classifyKind / classify / schemePrefix", () => {
       "ftp://www.youtube.com/watch?v=dQw4w9WgXcQ",
       "not a url",
     ]) {
-      expect(classifyKind(url), url).toBeNull();
-      expect(classify(url), url).toBe(false);
+      assert.equal(classifyKind(url), null, url);
+      assert.equal(classify(url), false, url);
     }
   });
 
   test("schemePrefix が action ごとのスキームプレフィックスを返す", () => {
-    expect(schemePrefix("open")).toBe("yt-browser://open?url=");
-    expect(schemePrefix("queue")).toBe("yt-browser://queue?url=");
-    expect(schemePrefix("playlist_add")).toBe("yt-browser://playlist_add?url=");
+    assert.equal(schemePrefix("open"), "yt-browser://open?url=");
+    assert.equal(schemePrefix("queue"), "yt-browser://queue?url=");
+    assert.equal(
+      schemePrefix("playlist_add"),
+      "yt-browser://playlist_add?url=",
+    );
   });
 });
 
 describe("runWithTimeout", () => {
-  afterEach(() => {
-    vi.useRealTimers();
-  });
-
-  test("期限前に完了した場合は応答を 1 回返し、その後のタイムアウトを発火させない", () => {
-    vi.useFakeTimers();
+  test("期限前に完了した場合は応答を 1 回返し、その後のタイムアウトを発火させない", (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const calls = [];
     runWithTimeout(
       (done) => {
@@ -125,14 +130,14 @@ describe("runWithTimeout", () => {
       5000,
       (err, res) => calls.push({ err, res }),
     );
-    vi.advanceTimersByTime(100);
-    expect(calls).toEqual([{ err: null, res: { ok: true } }]);
-    vi.advanceTimersByTime(5000);
-    expect(calls).toHaveLength(1);
+    t.mock.timers.tick(100);
+    assert.deepEqual(calls, [{ err: null, res: { ok: true } }]);
+    t.mock.timers.tick(5000);
+    assert.equal(calls.length, 1);
   });
 
-  test("期限内に応答しない場合はタイムアウトで確定し、遅延到着した応答を無視する", () => {
-    vi.useFakeTimers();
+  test("期限内に応答しない場合はタイムアウトで確定し、遅延到着した応答を無視する", (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const calls = [];
     let lateDone = null;
     runWithTimeout(
@@ -142,13 +147,13 @@ describe("runWithTimeout", () => {
       5000,
       (err, res) => calls.push({ err, res }),
     );
-    vi.advanceTimersByTime(5000);
-    expect(calls).toHaveLength(1);
-    expect(calls[0].err).toBeInstanceOf(Error);
-    expect(calls[0].res).toBeNull();
+    t.mock.timers.tick(5000);
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0].err instanceof Error);
+    assert.equal(calls[0].res, null);
 
     lateDone?.({ ok: true }, null);
-    expect(calls).toHaveLength(1);
+    assert.equal(calls.length, 1);
   });
 });
 
@@ -159,7 +164,7 @@ describe("CB-04 拡張マニフェスト・DOM ID・共有モジュールの整�
     const manifest = JSON.parse(
       readFileSync(join(extDir, "manifest.json"), "utf-8"),
     );
-    expect(manifest.manifest_version).toBe(3);
+    assert.equal(manifest.manifest_version, 3);
 
     const refs = [];
     if (manifest.background?.service_worker) {
@@ -176,9 +181,9 @@ describe("CB-04 拡張マニフェスト・DOM ID・共有モジュールの整�
         refs.push(cssFile);
       }
     }
-    expect(refs.length).toBeGreaterThan(0);
+    assert.ok(refs.length > 0);
     for (const rel of refs) {
-      expect(existsSync(join(extDir, rel)), `${rel} が存在しない`).toBe(true);
+      assert.equal(existsSync(join(extDir, rel)), true, `${rel} が存在しない`);
     }
   });
 
@@ -192,19 +197,20 @@ describe("CB-04 拡張マニフェスト・DOM ID・共有モジュールの整�
     const jsIds = [
       ...popupJs.matchAll(/document\.getElementById\(\s*["']([^"']+)["']\s*\)/g),
     ].map((m) => m[1]);
-    expect(jsIds.length).toBeGreaterThan(0);
+    assert.ok(jsIds.length > 0);
     for (const id of jsIds) {
-      expect(htmlIds.has(id), `popup.html に #${id} が無い`).toBe(true);
+      assert.equal(htmlIds.has(id), true, `popup.html に #${id} が無い`);
     }
 
     const scripts = [
       ...popupHtml.matchAll(/<script[^>]*\bsrc\s*=\s*["']([^"']+)["']/gi),
     ].map((m) => m[1]);
     for (const src of scripts) {
-      expect(
+      assert.equal(
         existsSync(join(extDir, src.replace(/^\.\//, ""))),
+        true,
         `popup.html が参照する ${src} が存在しない`,
-      ).toBe(true);
+      );
     }
   });
 
@@ -220,45 +226,29 @@ describe("CB-04 拡張マニフェスト・DOM ID・共有モジュールの整�
           .filter(Boolean);
         for (const spec of specs) {
           const exportedName = spec.split(/\s+as\s+/)[0].trim();
-          expect(
+          assert.equal(
             Object.hasOwn(sharedExports, exportedName),
+            true,
             `${file} が import する shared.js の ${exportedName} が存在しない`,
-          ).toBe(true);
+          );
           totalChecked += 1;
         }
       }
     }
-    expect(totalChecked).toBeGreaterThan(0);
+    assert.ok(totalChecked > 0);
   });
 
-  test("package.json の check:js が全 JS を個別の node --check で検査する", () => {
-    const pkg = JSON.parse(
-      readFileSync(join(extDir, "..", "package.json"), "utf-8"),
-    );
-    const cmd = pkg.scripts?.["check:js"] ?? "";
-    const parts = cmd
-      .split("&&")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const checkedFiles = new Set();
-    for (const part of parts) {
-      const m = part.match(/^node\s+--check\s+(\S+)$/);
-      expect(m, `単一ファイル指定でない check:js サブコマンド: ${part}`).not.toBeNull();
-      checkedFiles.add(m[1]);
-    }
-    for (const expected of [
-      "extension/background.js",
-      "extension/content.js",
-      "extension/popup.js",
-      "extension/shared.js",
-      "extension/shared.test.js",
-      "svelte.config.js",
-      "vite.config.js",
+  test("全 extension JS が個別の node --check 構文検査を通過する", () => {
+    for (const file of [
+      "background.js",
+      "content.js",
+      "popup.js",
+      "shared.js",
+      "shared.test.js",
     ]) {
-      expect(
-        checkedFiles.has(expected),
-        `check:js に ${expected} が含まれていない`,
-      ).toBe(true);
+      execFileSync(process.execPath, ["--check", join(extDir, file)], {
+        stdio: "pipe",
+      });
     }
   });
 });
