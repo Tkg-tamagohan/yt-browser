@@ -1,6 +1,6 @@
 [package]
 name = "ytb-gpui"
-version = "0.14.0"
+version = "0.15.0"
 description = "yt-browser の GPUI ネイティブシェル（Windows 向け）"
 authors = ["Tkg-tamagohan"]
 edition = "2021"

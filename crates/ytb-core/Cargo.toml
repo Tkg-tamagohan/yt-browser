@@ -1,6 +1,6 @@
 [package]
 name = "ytb-core"
-version = "0.14.0"
+version = "0.15.0"
 description = "yt-browser の UI 非依存コアロジック（DB・モデル・ドメイン層）"
 authors = ["Tkg-tamagohan"]
 edition = "2021"
