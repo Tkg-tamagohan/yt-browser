@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["crates/ytb-core", "crates/ytb-gpui"]
+members = ["crates/ytb-core", "crates/ytb-gpui", "crates/ytb-player"]
+default-members = ["crates/ytb-core", "crates/ytb-gpui"]
 
 # リリースビルドのサイズ・速度バランス最適化設定（M1 ≤ 20 MiB 制約下で M3/M6 最速の "s" + "thin" を選定）
 [profile.release]
@@ -9,3 +10,7 @@ lto = "thin"
 opt-level = "s"
 panic = "abort"
 strip = true
+
+# メディアワーカー ytb-player はソフトウェアデコード・色変換性能を優先して opt-level = 3 を維持する
+[profile.release.package.ytb-player]
+opt-level = 3

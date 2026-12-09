@@ -1,0 +1,61 @@
+[package]
+name = "ytb-player"
+version = "0.15.0"
+description = "mpv 置き換えを検証する Rust メディアワーカー"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+cpal = "0.18.2"
+ffmpeg-next = { version = "9.1.0", default-features = false, features = [
+  "format",
+  "software-resampling",
+  "software-scaling",
+] }
+png = "0.18"
+pollster = "1"
+raw-window-handle = "0.6.2"
+fontdue = "0.9.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = [
+  "io-util",
+  "macros",
+  "net",
+  "rt",
+  "sync",
+  "time",
+] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+winit = "0.30.12"
+
+[target.'cfg(windows)'.dependencies]
+wgpu = { version = "30.0.2", default-features = false, features = [
+  "std",
+  "parking_lot",
+  "dx12",
+  "vulkan",
+  "wgsl",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wgpu = { version = "30.0.2", default-features = false, features = [
+  "std",
+  "parking_lot",
+  "vulkan",
+  "gles",
+  "wgsl",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "30.0.2", default-features = false, features = [
+  "std",
+  "parking_lot",
+  "metal",
+  "wgsl",
+] }
+
+[dev-dependencies]
+tempfile = "3"
