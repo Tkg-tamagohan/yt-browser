@@ -497,18 +497,45 @@ pub fn find_current_process_first_window() -> Option<isize> {
     None
 }
 
+/// 登録済みメイン窓 `HWND` が生存しており、かつ自プロセス所有であることを検証する。
+fn is_window_owned_by_pid<FIsWindow, FGetPid>(
+    hwnd: isize,
+    current_pid: u32,
+    is_window: FIsWindow,
+    get_window_pid: FGetPid,
+) -> bool
+where
+    FIsWindow: FnOnce(isize) -> bool,
+    FGetPid: FnOnce(isize) -> u32,
+{
+    is_window(hwnd) && get_window_pid(hwnd) == current_pid
+}
+
 /// 現プロセスに属するメインウィンドウ（未登録時は可視トップレベルウィンドウ）を復元・前面化する。
 #[cfg(windows)]
 pub fn bring_current_process_window_to_front() {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        IsIconic, IsWindow, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+        GetWindowThreadProcessId, IsIconic, IsWindow, SetForegroundWindow, ShowWindow, SW_RESTORE,
+        SW_SHOW,
     };
 
     let registered = MAIN_WINDOW_HWND.load(Ordering::SeqCst);
+    let current_pid = std::process::id();
     let target = select_front_window_hwnd(
         registered,
-        |h| unsafe { IsWindow(h as HWND) != 0 },
+        |h| {
+            is_window_owned_by_pid(
+                h,
+                current_pid,
+                |hw| unsafe { IsWindow(hw as HWND) != 0 },
+                |hw| unsafe {
+                    let mut pid: u32 = 0;
+                    GetWindowThreadProcessId(hw as HWND, &mut pid);
+                    pid
+                },
+            )
+        },
         enumerate_first_visible_process_window,
     );
     if let Some(hwnd_val) = target {
@@ -681,5 +708,41 @@ mod tests {
         // 未登録（0）ならフォールバックを使う
         let selected_unset = select_front_window_hwnd(0, |_| true, || Some(0x3000));
         assert_eq!(selected_unset, Some(0x3000));
+    }
+
+    /// SI-03: 登録済み `HWND` が生存していても他プロセス PID に再利用されていれば拒否し、自プロセス列挙へフォールバックする。
+    #[test]
+    fn si_03_is_window_owned_by_pid_rejects_reused_foreign_hwnd() {
+        let current_pid = 4242;
+        assert!(is_window_owned_by_pid(
+            0x1000,
+            current_pid,
+            |_| true,
+            |_| current_pid
+        ));
+        assert!(!is_window_owned_by_pid(
+            0x1000,
+            current_pid,
+            |_| true,
+            |_| 9999
+        ));
+        let mut pid_checked = false;
+        assert!(!is_window_owned_by_pid(
+            0x1000,
+            current_pid,
+            |_| false,
+            |_| {
+                pid_checked = true;
+                current_pid
+            }
+        ));
+        assert!(!pid_checked);
+
+        let selected = select_front_window_hwnd(
+            0x1000,
+            |h| is_window_owned_by_pid(h, current_pid, |_| true, |_| 9999),
+            || Some(0x2000),
+        );
+        assert_eq!(selected, Some(0x2000));
     }
 }

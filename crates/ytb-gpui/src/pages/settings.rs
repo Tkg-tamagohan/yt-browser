@@ -11,7 +11,7 @@ use gpui::{
 use ytb_core::model::{DepStatus, MonitorInfo, YtApiAvailability, YtApiStatus, YtApiTestOutcome};
 
 use crate::components::button::{button, ButtonVariant};
-use crate::components::modal::{modal_overlay, DismissModal};
+use crate::components::modal::{modal_overlay_closable, DismissModal};
 use crate::components::text_input::TextInput;
 use crate::components::toggle::toggle;
 use crate::i18n::{t, t_fmt, Language};
@@ -1975,10 +1975,11 @@ pub fn render_unsaved_leave_modal(
         )
         .into_any_element();
 
-    modal_overlay(
+    modal_overlay_closable(
         focus_handle,
         t(lang, "settings.unsavedDialog.title"),
         t(lang, "common.close"),
+        !saving,
         body,
         theme,
         move |_: &DismissModal, win, cx| on_cancel_dismiss(win, cx),

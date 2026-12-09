@@ -56,12 +56,13 @@ pub fn position_for_ratio(ratio: f64, duration: f64) -> f64 {
 
 /// キー操作に対応するシーク先（秒）を返す。非対応キーや duration 不明時は `None`。
 pub fn seek_target_for_key(key: &str, position: f64, duration: f64) -> Option<f64> {
-    if duration <= 0.0 || !duration.is_finite() {
+    if duration <= 0.0 || !duration.is_finite() || !position.is_finite() {
         return None;
     }
+    let pos = position.clamp(0.0, duration);
     match key {
-        "left" | "ArrowLeft" => Some((position - ARROW_STEP_SEC).max(0.0)),
-        "right" | "ArrowRight" => Some((position + ARROW_STEP_SEC).min(duration)),
+        "left" | "ArrowLeft" => Some((pos - ARROW_STEP_SEC).max(0.0)),
+        "right" | "ArrowRight" => Some((pos + ARROW_STEP_SEC).min(duration)),
         "home" | "Home" => Some(0.0),
         "end" | "End" => Some(duration),
         _ => None,
@@ -70,7 +71,12 @@ pub fn seek_target_for_key(key: &str, position: f64, duration: f64) -> Option<f6
 
 /// 区間のバー上の帯（左端 % と幅 %）を返す。
 pub fn segment_band(start: f64, end: f64, duration: f64) -> Option<SegmentBand> {
-    if duration <= 0.0 || !duration.is_finite() || end <= start {
+    if duration <= 0.0
+        || !duration.is_finite()
+        || !start.is_finite()
+        || !end.is_finite()
+        || end <= start
+    {
         return None;
     }
     let s = start.clamp(0.0, duration);
@@ -138,6 +144,12 @@ mod tests {
         assert_eq!(seek_target_for_key("End", 50.0, 100.0), Some(100.0));
         assert_eq!(seek_target_for_key("a", 50.0, 100.0), None);
         assert_eq!(seek_target_for_key("right", 10.0, 0.0), None);
+        // 非有限 position は拒否し、範囲外 position は [0.0, duration] へクランプしてから加算減算する
+        assert_eq!(seek_target_for_key("left", f64::NAN, 100.0), None);
+        assert_eq!(seek_target_for_key("right", f64::INFINITY, 100.0), None);
+        assert_eq!(seek_target_for_key("home", f64::NEG_INFINITY, 100.0), None);
+        assert_eq!(seek_target_for_key("right", -50.0, 100.0), Some(5.0));
+        assert_eq!(seek_target_for_key("left", 150.0, 100.0), Some(95.0));
     }
 
     /// SB-03: SponsorBlock 区間帯クランプと off 除外・ホバー判定。
@@ -147,6 +159,9 @@ mod tests {
         assert_eq!(band.left_pct, 0.0);
         assert_eq!(band.width_pct, 25.0);
         assert!(segment_band(20.0, 10.0, 100.0).is_none());
+        assert!(segment_band(f64::NAN, 20.0, 100.0).is_none());
+        assert!(segment_band(10.0, f64::NAN, 100.0).is_none());
+        assert!(segment_band(10.0, f64::INFINITY, 100.0).is_none());
 
         let segs = vec![
             SponsorSegment {

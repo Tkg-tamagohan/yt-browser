@@ -12,7 +12,7 @@ use gpui::{
 use ytb_core::model::{BlockedChannel, Category, Filter};
 
 use crate::components::button::{button, ButtonVariant};
-use crate::components::modal::{modal_overlay, DismissModal};
+use crate::components::modal::{modal_overlay_closable, DismissModal};
 use crate::components::text_input::TextInput;
 use crate::i18n::{t, t_fmt, Language};
 use crate::logic::settings_mgmt::{
@@ -915,10 +915,11 @@ pub fn render_ops_confirm_modal(
             )),
     );
 
-    modal_overlay(
+    modal_overlay_closable(
         focus_handle,
         title,
         t(lang, "common.close"),
+        !busy,
         body.into_any_element(),
         theme,
         move |_: &DismissModal, win, cx| on_cancel_dismiss(win, cx),

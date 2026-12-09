@@ -499,16 +499,19 @@ impl EntityInputHandler for TextInput {
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
 
-        self.content =
-            (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
-                .into();
-        if !new_text.is_empty() {
-            self.marked_range = Some(range.start..range.start + new_text.len());
-        } else {
-            self.marked_range = None;
+        let outcome = apply_replace_and_mark(
+            self.content.as_ref(),
+            range,
+            new_text,
+            new_selected_range_utf16.as_ref(),
+        );
+        self.content = outcome.content.into();
+        self.marked_range = outcome.marked_range;
+        self.selected_range = outcome.selected_range;
+        self.selection_reversed = outcome.selection_reversed;
+        if outcome.emit_change {
+            cx.emit(TextInputEvent::Change(self.content.to_string()));
         }
-        self.selected_range =
-            compute_marked_selection_utf8(range.start, new_text, new_selected_range_utf16.as_ref());
         cx.notify();
     }
 
@@ -976,6 +979,44 @@ fn compute_marked_selection_utf8(
         .unwrap_or_else(|| insert_start_utf8 + new_text.len()..insert_start_utf8 + new_text.len())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct MarkedReplaceOutcome {
+    content: String,
+    marked_range: Option<Range<usize>>,
+    selected_range: Range<usize>,
+    selection_reversed: bool,
+    emit_change: bool,
+}
+
+/// `replace_and_mark_text_in_range` の状態遷移を純粋関数として適用する。
+///
+/// 未確定途中入力での過剰な `Change` 発火を避けつつ `selection_reversed` を明示解除し、
+/// `new_text.is_empty()` かつ本文が変化した場合（IME 変換キャンセルで未確定語が消えた場合等）のみ
+/// `emit_change = true` を返す。
+fn apply_replace_and_mark(
+    prev_content: &str,
+    range: Range<usize>,
+    new_text: &str,
+    new_selected_range_utf16: Option<&Range<usize>>,
+) -> MarkedReplaceOutcome {
+    let content = prev_content[0..range.start].to_owned() + new_text + &prev_content[range.end..];
+    let marked_range = if new_text.is_empty() {
+        None
+    } else {
+        Some(range.start..range.start + new_text.len())
+    };
+    let selected_range =
+        compute_marked_selection_utf8(range.start, new_text, new_selected_range_utf16);
+    let emit_change = new_text.is_empty() && content != prev_content;
+    MarkedReplaceOutcome {
+        content,
+        marked_range,
+        selected_range,
+        selection_reversed: false,
+        emit_change,
+    }
+}
+
 /// 未確定変換範囲のみを解除し、状態変化があった場合のみ `true` を返す。
 fn clear_marked_range(marked_range: &mut Option<Range<usize>>) -> bool {
     marked_range.take().is_some()
@@ -1270,5 +1311,32 @@ mod tests {
             apply_scroll_to_ime_bounds_x(px(50.0), px(400.0), px(122.0), px(200.0), false),
             (px(0.0), px(200.0))
         );
+    }
+
+    /// TI-08: `replace_and_mark_text_in_range` が `selection_reversed` を解除し、IME キャンセルで内容が変化した場合のみ `Change` を送出する。
+    #[test]
+    fn ti_08_replace_and_mark_resets_reversed_and_emits_change_only_on_cancel_diff() {
+        // 1. 未確定途中入力（!new_text.is_empty()）では selection_reversed=false だが Change は発火しない
+        let comp = apply_replace_and_mark("a", 1..1, "か", Some(&(1..1)));
+        assert_eq!(comp.content, "aか");
+        assert_eq!(comp.marked_range, Some(1..4));
+        assert_eq!(comp.selected_range, 4..4);
+        assert!(!comp.selection_reversed);
+        assert!(!comp.emit_change);
+
+        // 2. IME キャンセルで未確定語が消去され内容が変化した場合のみ Change を送出する
+        let canceled = apply_replace_and_mark("aか", 1..4, "", None);
+        assert_eq!(canceled.content, "a");
+        assert_eq!(canceled.marked_range, None);
+        assert_eq!(canceled.selected_range, 1..1);
+        assert!(!canceled.selection_reversed);
+        assert!(canceled.emit_change);
+
+        // 3. new_text が空でも本文が同一（選択範囲のみ置換で変化なし）なら Change を送出しない
+        let no_diff = apply_replace_and_mark("abc", 1..1, "", None);
+        assert_eq!(no_diff.content, "abc");
+        assert_eq!(no_diff.marked_range, None);
+        assert!(!no_diff.selection_reversed);
+        assert!(!no_diff.emit_change);
     }
 }

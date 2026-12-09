@@ -72,7 +72,9 @@ use crate::logic::bookmark::BookmarkEditState;
 use crate::logic::chat::ChatBufferState;
 use crate::logic::deeplink::{OpenTarget, SeqDeduper};
 use crate::logic::feed::FeedKindFilter;
-use crate::logic::queue::{ArmTarget, PersistJob, QueueKey, QueueStore, SavePlaylistInputState};
+use crate::logic::queue::{
+    ArmTarget, PendingQueueAdd, PersistJob, QueueKey, QueueStore, SavePlaylistInputState,
+};
 use crate::logic::seek::SponsorSegment;
 use crate::logic::settings::{
     ui_confirm_unsaved_enabled, UnsavedLeaveModalFocusState, SETTING_UI_CONFIRM_UNSAVED,
@@ -383,9 +385,9 @@ pub struct ShellView {
 
     // Phase 4-3b キュー・ループ・A-B・ブックマーク・ライブ待機
     queue_store: QueueStore,
-    queue_add_pending: VecDeque<(String, u64)>,
+    queue_add_pending: VecDeque<PendingQueueAdd>,
     queue_add_in_flight: bool,
-    queue_clear_gen: u64,
+    queue_clear_gens: HashMap<QueueKey, u64>,
     arm_in_flight: HashSet<u32>,
     arm_pending: HashMap<u32, VecDeque<ArmTarget>>,
     persist_queue: VecDeque<PersistJob>,
@@ -953,7 +955,7 @@ impl ShellView {
             queue_store: QueueStore::new(),
             queue_add_pending: VecDeque::new(),
             queue_add_in_flight: false,
-            queue_clear_gen: 0,
+            queue_clear_gens: HashMap::new(),
             arm_in_flight: HashSet::new(),
             arm_pending: HashMap::new(),
             persist_queue: VecDeque::new(),

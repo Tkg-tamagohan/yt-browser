@@ -24,7 +24,13 @@ pub fn visible_range_with_overscan(
     viewport_height: f32,
     overscan: usize,
 ) -> Range<usize> {
-    if total_items == 0 || row_height <= 0.0 || viewport_height <= 0.0 {
+    if total_items == 0
+        || !row_height.is_finite()
+        || !viewport_height.is_finite()
+        || !scroll_offset_y.is_finite()
+        || row_height <= 0.0
+        || viewport_height <= 0.0
+    {
         return 0..0;
     }
     let y = scroll_offset_y.max(0.0);
@@ -85,6 +91,27 @@ mod tests {
         assert_eq!(
             visible_range_with_overscan(30, 40.0, 1000.0, 200.0, 4),
             21..30
+        );
+        // 非有限値（NaN / Infinity）は安全に空範囲へフォールバック
+        assert_eq!(
+            visible_range_with_overscan(30, f32::NAN, 0.0, 200.0, 4),
+            0..0
+        );
+        assert_eq!(
+            visible_range_with_overscan(30, 40.0, f32::NAN, 200.0, 4),
+            0..0
+        );
+        assert_eq!(
+            visible_range_with_overscan(30, 40.0, f32::INFINITY, 200.0, 4),
+            0..0
+        );
+        assert_eq!(
+            visible_range_with_overscan(30, 40.0, 0.0, f32::INFINITY, 4),
+            0..0
+        );
+        assert_eq!(
+            visible_range_with_overscan(30, f32::INFINITY, 0.0, 200.0, 4),
+            0..0
         );
     }
 }

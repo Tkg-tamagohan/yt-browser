@@ -82,19 +82,19 @@ impl SeekBar {
         cx.notify();
     }
 
+    fn has_valid_duration(&self) -> bool {
+        is_valid_duration(self.duration)
+    }
+
     fn pointer_ratio(&self, x: f32) -> Option<f64> {
-        let (left, width) = self.track_bounds.get()?;
-        if width <= 0.0 {
-            return None;
-        }
-        Some(ratio_from_pointer_x(x as f64, left as f64, width as f64))
+        pointer_ratio_from_bounds(x, self.track_bounds.get())
     }
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
         window.focus(&self.focus_handle);
         cx.emit(SeekBarEvent::Focus);
-        if self.duration <= 0.0 {
+        if !self.has_valid_duration() {
             return;
         }
         if let Some(ratio) = self.pointer_ratio(f32::from(ev.position.x)) {
@@ -124,7 +124,7 @@ impl SeekBar {
             if clear_hover {
                 self.hover_ratio = None;
             }
-            if self.duration > 0.0 {
+            if self.has_valid_duration() {
                 let target = position_for_ratio(self.drag_ratio, self.duration);
                 self.position = target;
                 cx.emit(SeekBarEvent::Seek(target));
@@ -166,7 +166,7 @@ impl Render for SeekBar {
         };
 
         // ホバー中またはドラッグ中のツールチップ（時刻 + SponsorBlock 区間情報）
-        let tooltip_text: Option<String> = if self.duration > 0.0 {
+        let tooltip_text: Option<String> = if self.has_valid_duration() {
             let inspect_ratio = if self.dragging {
                 Some(self.drag_ratio)
             } else {
@@ -274,7 +274,7 @@ impl Render for SeekBar {
             );
 
         // SponsorBlock 区間帯
-        if self.show_segments && self.duration > 0.0 {
+        if self.show_segments && self.has_valid_duration() {
             let mut band_layer = div()
                 .absolute()
                 .left_0()
@@ -329,7 +329,7 @@ impl Render for SeekBar {
                     .child(format!(
                         "{} / {}",
                         fmt_duration(shown_pos),
-                        if self.duration > 0.0 {
+                        if self.has_valid_duration() {
                             fmt_duration(self.duration)
                         } else {
                             t(self.lang, "player.noDuration").to_string()
@@ -340,5 +340,57 @@ impl Render for SeekBar {
                     }),
             )
             .child(track)
+    }
+}
+
+fn is_valid_duration(duration: f64) -> bool {
+    duration.is_finite() && duration > 0.0
+}
+
+fn pointer_ratio_from_bounds(x: f32, bounds: Option<(f32, f32)>) -> Option<f64> {
+    let (left, width) = bounds?;
+    if !x.is_finite() || !left.is_finite() || !width.is_finite() || width <= 0.0 {
+        return None;
+    }
+    Some(ratio_from_pointer_x(x as f64, left as f64, width as f64))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// SB-04: `SeekBar` の非有限 `duration` および非有限・ゼロ幅 `track_bounds` 防御を検証する。
+    #[test]
+    fn sb_04_seek_bar_non_finite_duration_and_bounds_guards() {
+        assert!(!is_valid_duration(0.0));
+        assert!(!is_valid_duration(-10.0));
+        assert!(!is_valid_duration(f64::NAN));
+        assert!(!is_valid_duration(f64::INFINITY));
+        assert!(!is_valid_duration(f64::NEG_INFINITY));
+        assert!(is_valid_duration(120.0));
+
+        assert_eq!(pointer_ratio_from_bounds(50.0, None), None);
+        assert_eq!(pointer_ratio_from_bounds(50.0, Some((10.0, 0.0))), None);
+        assert_eq!(pointer_ratio_from_bounds(50.0, Some((10.0, -5.0))), None);
+        assert_eq!(
+            pointer_ratio_from_bounds(50.0, Some((10.0, f32::NAN))),
+            None
+        );
+        assert_eq!(
+            pointer_ratio_from_bounds(50.0, Some((10.0, f32::INFINITY))),
+            None
+        );
+        assert_eq!(
+            pointer_ratio_from_bounds(f32::NAN, Some((10.0, 100.0))),
+            None
+        );
+        assert_eq!(
+            pointer_ratio_from_bounds(50.0, Some((f32::NEG_INFINITY, 100.0))),
+            None
+        );
+        assert_eq!(
+            pointer_ratio_from_bounds(60.0, Some((10.0, 100.0))),
+            Some(0.5)
+        );
     }
 }

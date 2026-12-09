@@ -404,10 +404,10 @@ impl PlaylistTabState {
         playlist_id: i64,
         incoming: Vec<PlaylistEntry>,
     ) -> bool {
-        self.pl_loading_more = false;
         if req != self.items_req || self.selected_id != Some(playlist_id) {
             return false;
         }
+        self.pl_loading_more = false;
         let has_more = incoming.len() >= PLAYLIST_ITEMS_PAGE_LIMIT as usize;
         let last_pos = incoming.last().map(|i| i.position);
         let filtered: Vec<PlaylistEntry> = incoming
@@ -425,8 +425,11 @@ impl PlaylistTabState {
     }
 
     pub fn finish_load_more_err(&mut self, req: u64) -> bool {
+        if req != self.items_req {
+            return false;
+        }
         self.pl_loading_more = false;
-        req == self.items_req
+        true
     }
 
     /// `ensure_all_items_loaded` 用の未取得末尾読み込みを予約する。
@@ -999,5 +1002,39 @@ mod tests {
         // インポート前の進行中リネーム完了や項目取得応答は世代不一致で拒否される
         assert!(!st.on_playlist_renamed(1, gen_before));
         assert!(!st.apply_initial_items(req, 1, vec![sample_entry("stale", 0)]));
+    }
+
+    /// PLP-09: 旧世代または別プレイリストの `apply_load_more` / `finish_load_more_err` が進行中の `pl_loading_more` を誤解除しない。
+    #[test]
+    fn plp_09_stale_load_more_completion_preserves_pl_loading_more() {
+        let mut st = PlaylistTabState::default();
+        let req1 = st.select_playlist(1);
+        let page1: Vec<PlaylistEntry> = (0..PLAYLIST_ITEMS_PAGE_LIMIT as i64)
+            .map(|i| sample_entry(&format!("a{i:03}"), i))
+            .collect();
+        assert!(st.apply_initial_items(req1, 1, page1));
+        let (stale_req, _) = st.begin_load_more(1).unwrap();
+        assert!(st.pl_loading_more);
+
+        // プレイリスト 2 へ切り替えて先頭取得後に次ページ読込を開始
+        let req2 = st.select_playlist(2);
+        let page2: Vec<PlaylistEntry> = (0..PLAYLIST_ITEMS_PAGE_LIMIT as i64)
+            .map(|i| sample_entry(&format!("b{i:03}"), i))
+            .collect();
+        assert!(st.apply_initial_items(req2, 2, page2));
+        let (active_req, _) = st.begin_load_more(2).unwrap();
+        assert!(st.pl_loading_more);
+
+        // 旧プレイリスト 1 の遅延応答・エラー応答・別プレイリスト ID 指定はいずれも拒否され pl_loading_more を維持する
+        assert!(!st.apply_load_more(stale_req, 1, vec![sample_entry("old", 99)]));
+        assert!(st.pl_loading_more);
+        assert!(!st.apply_load_more(active_req, 1, vec![sample_entry("wrong_pl", 99)]));
+        assert!(st.pl_loading_more);
+        assert!(!st.finish_load_more_err(stale_req));
+        assert!(st.pl_loading_more);
+
+        // 最新世代かつ選択中プレイリストの完了時のみ pl_loading_more が解除される
+        assert!(st.finish_load_more_err(active_req));
+        assert!(!st.pl_loading_more);
     }
 }

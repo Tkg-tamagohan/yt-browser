@@ -5,7 +5,7 @@
 //! （`QueueMutationEffects` 等）として分離し、すべての競合防御・寿命ルール・ガード遷移を
 //! 単体テストで決定論的に検証できるようにする。
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -18,6 +18,52 @@ pub use ytb_core::workflow::queue::MAX_QUEUE_ITEMS;
 /// キュー項目数が上限（`MAX_QUEUE_ITEMS`）に達して追加できないことを表すエラー。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueueLimitError;
+
+/// `dispatch_queue_add` で待機・飛行中のキュー追加要求（対象キュー単位の世代管理用）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingQueueAdd {
+    pub video_id: String,
+    pub target_key: QueueKey,
+    pub clear_gen: u64,
+}
+
+/// 対象キューの現在のクリア世代を返す。
+pub fn queue_clear_gen_for(clear_gens: &HashMap<QueueKey, u64>, key: QueueKey) -> u64 {
+    clear_gens.get(&key).copied().unwrap_or(0)
+}
+
+/// 指定された `target_key` と `clear_gen` が現在も有効（未クリア）か判定する。
+pub fn is_pending_queue_add_current(
+    clear_gens: &HashMap<QueueKey, u64>,
+    target_key: QueueKey,
+    clear_gen: u64,
+) -> bool {
+    queue_clear_gen_for(clear_gens, target_key) == clear_gen
+}
+
+/// 指定された `key` のクリア世代を進め、その対象キュー向けの保留項目のみを失効除去する。
+pub fn invalidate_pending_queue_adds(
+    pending: &mut VecDeque<PendingQueueAdd>,
+    clear_gens: &mut HashMap<QueueKey, u64>,
+    key: QueueKey,
+) {
+    let entry = clear_gens.entry(key).or_insert(0);
+    *entry = entry.wrapping_add(1);
+    pending.retain(|item| item.target_key != key);
+}
+
+/// 保留キュー先頭から、対象キューの最新クリア世代と一致する次の有効項目を取り出す。
+pub fn pop_valid_pending_queue_add(
+    pending: &mut VecDeque<PendingQueueAdd>,
+    clear_gens: &HashMap<QueueKey, u64>,
+) -> Option<PendingQueueAdd> {
+    while let Some(item) = pending.pop_front() {
+        if is_pending_queue_add_current(clear_gens, item.target_key, item.clear_gen) {
+            return Some(item);
+        }
+    }
+    None
+}
 
 /// キューの識別子。`None` は一時キュー、`Some(playlist_id)` はそのプレイリストのキュー。
 pub type QueueKey = Option<i64>;
@@ -1197,6 +1243,27 @@ impl QueueStore {
             self.panel_selected,
             self.queues.contains_key(&self.panel_selected),
         );
+        self.queue_add_for_key(key, v)
+    }
+
+    /// 解決済みの対象キュー `target_key` へ追加する。
+    /// プレイリストキュー `Some(pid)` がすでに消滅している場合は一時キューへ逆流させず `Ok(None)` を返す。
+    pub fn queue_add_to_target(
+        &mut self,
+        target_key: QueueKey,
+        v: &VideoRef,
+    ) -> Result<Option<QueueEffects>, QueueLimitError> {
+        if target_key.is_some() && !self.queues.contains_key(&target_key) {
+            return Ok(None);
+        }
+        self.queue_add_for_key(target_key, v).map(Some)
+    }
+
+    fn queue_add_for_key(
+        &mut self,
+        key: QueueKey,
+        v: &VideoRef,
+    ) -> Result<QueueEffects, QueueLimitError> {
         let cur_len = self
             .queues
             .get(&key)
@@ -2063,5 +2130,63 @@ mod tests {
         // error および空理由は通常終了トーストの対象外
         assert!(!should_emit_player_ended_toast(&err_ev, LoopMode::None));
         assert!(!should_emit_player_ended_toast(&empty_ev, LoopMode::None));
+    }
+
+    /// QL-14: キュー単位のクリア世代管理により無関係キューの保留を維持し、プレイリストクリア後の逆流を防ぐ。
+    #[test]
+    fn ql_14_per_queue_clear_gen_prevents_cross_invalidation_and_backflow() {
+        let mut store = QueueStore::new();
+        let e10 = store.new_entry("vidPl100001");
+        store.start_queue(Some(10), "PL10".to_string(), vec![e10], 0, 1);
+        store.panel_selected = Some(10);
+
+        let mut pending: VecDeque<PendingQueueAdd> = VecDeque::new();
+        let mut clear_gens: HashMap<QueueKey, u64> = HashMap::new();
+
+        // 一時キューとプレイリスト 10 向け追加がそれぞれ積まれた状態
+        pending.push_back(PendingQueueAdd {
+            video_id: "vidTemp0001".into(),
+            target_key: None,
+            clear_gen: queue_clear_gen_for(&clear_gens, None),
+        });
+        pending.push_back(PendingQueueAdd {
+            video_id: "vidPl100002".into(),
+            target_key: Some(10),
+            clear_gen: queue_clear_gen_for(&clear_gens, Some(10)),
+        });
+
+        // プレイリスト 10 のクリアで Some(10) のみ失効し、一時キュー (None) 向け保留は残る
+        invalidate_pending_queue_adds(&mut pending, &mut clear_gens, Some(10));
+        assert_eq!(pending.len(), 1);
+        let popped = pop_valid_pending_queue_add(&mut pending, &clear_gens).unwrap();
+        assert_eq!(popped.video_id, "vidTemp0001");
+        assert_eq!(popped.target_key, None);
+        assert!(is_pending_queue_add_current(
+            &clear_gens,
+            popped.target_key,
+            popped.clear_gen
+        ));
+
+        // 飛行中だった Some(10) 向け項目は旧世代のままなので失効判定される
+        assert!(!is_pending_queue_add_current(&clear_gens, Some(10), 0));
+
+        // プレイリスト 10 を閉じて一時キューへフォールバックした後でも、
+        // 消滅済み Some(10) 宛の queue_add_to_target は一時キューへ逆流しない
+        let fx = store.discard_queue(Some(10));
+        assert!(fx.selected_queue_invalidated);
+        assert_eq!(store.selected_queue_key(), None);
+        let res = store
+            .queue_add_to_target(Some(10), &vref("vidStalePl1", "Stale"))
+            .unwrap();
+        assert!(res.is_none());
+        assert!(store.temp_queue().items.is_empty());
+
+        // 一方、一時キュー宛 (None) の遅延完了は、現在選択タブにかかわらず一時キューへ追加される
+        let fx_temp = store
+            .queue_add_to_target(None, &vref("vidTemp0001", "Temp"))
+            .unwrap();
+        assert!(fx_temp.is_some());
+        assert_eq!(store.temp_queue().items.len(), 1);
+        assert_eq!(store.temp_queue().items[0].video_id, "vidTemp0001");
     }
 }
