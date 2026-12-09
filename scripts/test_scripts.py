@@ -3694,6 +3694,59 @@ class TestInvariantsAndWorkflowContracts(unittest.TestCase):
                         f"{q_name} の path_globs `{pattern}` に一致する実ファイルが無い",
                     )
 
+    def test_sc11_ci_player_cargo_steps_do_not_use_bash_on_windows_msvc(self) -> None:
+        """SC-11: ilammy/msvc-dev-cmd を使う player ジョブの cargo 実行ステップは shell: bash を禁止する。
+
+        Windows の Git Bash は /usr/bin/link.exe（GNU coreutils）を PATH 先頭へ挿入するため、
+        MSVC link.exe を使う cargo clippy / cargo test ステップに shell: bash を付けると
+        exit code 101 でリンク失敗する回帰を機械検証で防止する。
+        """
+        ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        lines = ci_text.splitlines()
+        # player ジョブ範囲を抽出
+        start = next(i for i, line in enumerate(lines) if line.startswith("  player:"))
+        end = next(
+            (i for i in range(start + 1, len(lines)) if re.match(r"^  [A-Za-z0-9_-]+:", lines[i])),
+            len(lines),
+        )
+        player_lines = lines[start:end]
+        player_block = "\n".join(player_lines)
+        self.assertIn("ilammy/msvc-dev-cmd@v1", player_block)
+        self.assertIn("steps.player-args.outputs.args", player_block)
+
+        # ステップ単位へ分割（`      - ` が各ステップの開始）
+        steps: list[list[str]] = []
+        current: list[str] = []
+        for line in player_lines:
+            if line.startswith("      - "):
+                if current:
+                    steps.append(current)
+                current = [line]
+            elif current:
+                current.append(line)
+        if current:
+            steps.append(current)
+
+        cargo_steps = 0
+        for step in steps:
+            step_text = "\n".join(step)
+            has_bash = any(
+                _strip_yaml_inline_comment(l).strip() == "shell: bash"
+                for l in step
+            )
+            # 実行コマンド行として cargo clippy / cargo test を呼ぶステップを判定（echo のみの行は除外）
+            runs_cargo = any(
+                re.match(r"^(?:run:\s*)?cargo\s+(?:clippy|test|check|build)\b", l.strip())
+                for l in step
+            )
+            if runs_cargo:
+                cargo_steps += 1
+                self.assertFalse(
+                    has_bash,
+                    f"player ジョブの cargo 実行ステップに shell: bash が指定されている:\n{step_text}",
+                )
+        self.assertGreaterEqual(cargo_steps, 2, "player ジョブに clippy / test の cargo ステップが必要")
+
 
 class TestBenchBaseline(unittest.TestCase):
     """SC-12: bench_baseline のパーサ・集計・シード DB・ローカルモック M2 計測。"""

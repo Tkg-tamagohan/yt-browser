@@ -208,7 +208,8 @@ jobs:
           echo "$(cygpath -w "$PWD/.ffmpeg-cache/windows/ffmpeg/bin")" >> "$GITHUB_PATH"
       - name: Clippy (ytb-player all targets)
         run: cargo clippy -p ytb-player --locked --all-targets -- -D warnings
-      - name: Run ytb-player tests (PR subset / full gate)
+      - name: Compute ytb-player test args
+        id: player-args
         shell: bash
         env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -217,9 +218,23 @@ jobs:
           PUSH_AFTER_SHA: ${{ github.sha }}
         run: |
           if [ "${RUNNER_OS:-}" = "Windows" ]; then py=python; else py=python3; fi
-          mapfile -t test_args < <("$py" scripts/ci_changes.py --player-test-args --event "${{ github.event_name }}" --base "$PR_BASE_SHA" --head "$PR_HEAD_SHA" --before "$PUSH_BEFORE_SHA" --after "$PUSH_AFTER_SHA" | tr -d '\r')
-          echo "cargo test -p ytb-player --locked ${test_args[*]}"
-          cargo test -p ytb-player --locked "${test_args[@]}"
+          raw_args="$("$py" scripts/ci_changes.py --player-test-args --event "${{ github.event_name }}" --base "$PR_BASE_SHA" --head "$PR_HEAD_SHA" --before "$PUSH_BEFORE_SHA" --after "$PUSH_AFTER_SHA" | tr -d '\r')"
+          if [ -z "$raw_args" ]; then
+            echo "ERROR: ci_changes.py --player-test-args returned empty output" >&2
+            exit 1
+          fi
+          mapfile -t test_args <<< "$raw_args"
+          for tok in "${test_args[@]}"; do
+            if [[ ! "$tok" =~ ^(--[a-z0-9-]+|[A-Za-z0-9_-]+)$ ]]; then
+              echo "ERROR: unexpected token in player test args: $tok" >&2
+              exit 1
+            fi
+          done
+          args="$(IFS=' '; printf '%s' "${test_args[*]}")"
+          echo "cargo test -p ytb-player --locked $args"
+          echo "args=$args" >> "$GITHUB_OUTPUT"
+      - name: Run ytb-player tests (PR subset / full gate)
+        run: cargo test -p ytb-player --locked ${{ steps.player-args.outputs.args }}
 
   # ルールセットの必須チェックをこのジョブ 1 本に集約する。
   # 必須チェックとして報告される名前はジョブの name（CI）になる。
