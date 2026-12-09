@@ -80,7 +80,7 @@ mod tests {
         let file = std::fs::File::open(&zip_path).expect("open zip");
         let mut archive = zip::ZipArchive::new(file).expect("read zip");
         let mut names: Vec<String> = (0..archive.len())
-            .map(|i| archive.by_index(i).unwrap().name().to_string())
+            .map(|i| archive.by_index(i).unwrap().name().unwrap().into_owned())
             .collect();
         names.sort();
         assert!(names.contains(&"README.txt".to_string()));
