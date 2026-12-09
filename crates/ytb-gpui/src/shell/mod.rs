@@ -87,7 +87,7 @@ use crate::logic::updater::{UpdateModalFocusState, UpdateState};
 use crate::nav_icons::{self, nav_icon_source};
 use crate::pages::chat_popup::ChatPopupView;
 use crate::pages::feed::{
-    render_feed_dropdown_overlay, FeedDropdownCallbacks, FeedPageState, FEED_NARROW_BREAKPOINT_PX,
+    feed_is_narrow_layout, render_feed_dropdown_overlay, FeedDropdownCallbacks, FeedPageState,
 };
 use crate::pages::library::LibraryPageState;
 use crate::pages::search::SearchPageState;
@@ -1664,7 +1664,8 @@ impl Render for ShellView {
         let viewport = window.viewport_size();
         let vp_w = f32::from(viewport.width);
         let vp_h = f32::from(viewport.height);
-        let feed_wide = self.active_tab == NavTab::Feed && vp_w >= FEED_NARROW_BREAKPOINT_PX;
+        let feed_wide = self.active_tab == NavTab::Feed
+            && !feed_is_narrow_layout(vp_w, self.queue_store.panel_open);
         let fixed_scroll = feed_wide
             || self.active_tab == NavTab::Search
             || self.active_tab == NavTab::Library

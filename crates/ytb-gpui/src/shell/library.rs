@@ -27,10 +27,11 @@ use crate::logic::playlist::{
 use crate::logic::queue::{PersistJob, QueueEffects};
 use crate::logic::shortcuts::{LibraryShortcutTab, ShortcutRowKey};
 use crate::pages::library::{
-    library_is_narrow_layout, library_playlist_items_is_narrow, library_playlist_row_height,
-    library_playlists_is_stacked, library_stats_is_narrow, library_virtual_row_height,
-    render_library_favorite_row, render_library_history_load_more_row, render_library_history_row,
-    render_library_page, render_library_playlist_item_row, render_library_playlist_load_more_row,
+    library_effective_width, library_playlist_items_effective_width, library_playlist_row_height,
+    library_playlist_row_width_band, library_playlists_is_stacked, library_row_width_band,
+    library_stats_is_narrow, library_virtual_row_height, render_library_favorite_row,
+    render_library_history_load_more_row, render_library_history_row, render_library_page,
+    render_library_playlist_item_row, render_library_playlist_load_more_row,
     render_library_search_row, render_library_watch_later_row, LibraryClickCb,
     LibraryPageCallbacks, LibraryPlaylistCallbacks, LibraryPlaylistRowCallbacks,
     LibraryRowCallbacks, LibraryRowRenderCtx, PlaylistQueueBadge, LIBRARY_PREFETCH_BUCKET_SIZE,
@@ -3010,14 +3011,17 @@ impl ShellView {
         viewport_width: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let narrow = library_is_narrow_layout(viewport_width, self.queue_store.panel_open);
+        let eff_width = library_effective_width(viewport_width, self.queue_store.panel_open);
+        let row_actions_placement = library_row_width_band(eff_width).actions_placement();
+        let row_height = library_virtual_row_height(eff_width, self.density);
         let stats_narrow = library_stats_is_narrow(viewport_width, self.queue_store.panel_open);
         let playlists_stacked =
             library_playlists_is_stacked(viewport_width, self.queue_store.panel_open);
-        let playlist_items_narrow =
-            library_playlist_items_is_narrow(viewport_width, self.queue_store.panel_open);
-        let row_height = library_virtual_row_height(self.density, narrow);
-        let playlist_row_height = library_playlist_row_height(self.density, playlist_items_narrow);
+        let playlist_pane_width =
+            library_playlist_items_effective_width(viewport_width, self.queue_store.panel_open);
+        let playlist_actions_placement =
+            library_playlist_row_width_band(playlist_pane_width).actions_placement();
+        let playlist_row_height = library_playlist_row_height(playlist_pane_width, self.density);
         let row_callbacks = self.library_row_callbacks(cx);
         let playlist_row_callbacks = self.library_playlist_row_callbacks(cx);
 
@@ -3097,7 +3101,7 @@ impl ShellView {
                                         &rctx,
                                         &row_cbs,
                                         Some(row_height),
-                                        narrow,
+                                        row_actions_placement,
                                     ));
                                 } else if this.library.session.history_has_more && idx == len {
                                     out.push(render_library_history_load_more_row(
@@ -3184,7 +3188,7 @@ impl ShellView {
                                         &rctx,
                                         &row_cbs,
                                         Some(row_height),
-                                        narrow,
+                                        row_actions_placement,
                                     ));
                                 }
                             }
@@ -3262,7 +3266,7 @@ impl ShellView {
                                         &rctx,
                                         &row_cbs,
                                         Some(row_height),
-                                        narrow,
+                                        row_actions_placement,
                                     ));
                                 }
                             }
@@ -3342,7 +3346,7 @@ impl ShellView {
                                         &rctx,
                                         &row_cbs,
                                         Some(row_height),
-                                        narrow,
+                                        row_actions_placement,
                                     ));
                                 }
                             }
@@ -3427,7 +3431,7 @@ impl ShellView {
                                             &rctx,
                                             &row_cbs,
                                             Some(playlist_row_height),
-                                            playlist_items_narrow,
+                                            playlist_actions_placement,
                                         ));
                                     } else if this.library.session.playlist.pl_has_more
                                         && idx == len

@@ -44,7 +44,13 @@ pub const LIBRARY_PREFETCH_BUCKET_SIZE: usize = 8;
 /// 右側キューパネル展開時の固定幅（`shell/queue.rs` のパネル幅 340px と一致）。
 pub const LIBRARY_QUEUE_PANEL_WIDTH_PX: f32 = 340.0;
 /// 動画行のアクション群をサムネイル下へ全幅折り返しする実効幅しきい値（px）。
-pub const LIBRARY_NARROW_BREAKPOINT_PX: f32 = 760.0;
+pub const LIBRARY_NARROW_BREAKPOINT_PX: f32 = 520.0;
+/// `/library` 通常一覧でアクション群が 1 段に収まる実効幅しきい値（px）。
+pub const LIBRARY_WIDE_BREAKPOINT_PX: f32 = 600.0;
+/// `/library` プレイリスト項目ペインでアクション群が 1 段に収まる実効幅しきい値（px）。
+pub const LIBRARY_PLAYLIST_WIDE_BREAKPOINT_PX: f32 = 640.0;
+/// 動画行のアクション群がサムネイル下全幅で 3 段折り返しとなる実効幅しきい値（px）。
+pub const LIBRARY_ULTRA_NARROW_BREAKPOINT_PX: f32 = 360.0;
 /// 視聴統計の 2 カラム表示を縦積みへ切り替える実効幅しきい値（px、`LibraryStats.svelte` の 700px 準拠）。
 pub const LIBRARY_STATS_NARROW_BREAKPOINT_PX: f32 = 700.0;
 /// プレイリストタブの左右 2 ペインを縦積みへ切り替える実効幅しきい値（px、`LibraryPlaylists.svelte` の 700px 準拠）。
@@ -53,6 +59,29 @@ pub const LIBRARY_PLAYLISTS_STACK_BREAKPOINT_PX: f32 = 700.0;
 pub const LIBRARY_PLAYLISTS_LEFT_PANE_WIDTH_PX: f32 = 260.0;
 /// プレイリストタブ左右ペイン間のギャップ（px）。
 pub const LIBRARY_PLAYLISTS_PANE_GAP_PX: f32 = 16.0;
+
+/// `/library` 動画行の幅帯（仮想リスト固定行高と `ActionsPlacement` の唯一の決定元）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LibraryRowWidthBand {
+    /// 広幅: アクション群が右ペイン内で 1 段に収まる（`ActionsPlacement::Below`）。
+    Wide,
+    /// 中幅: アクション群が右ペイン内で最大 2 段に折り返す（`ActionsPlacement::Below`）。
+    Medium,
+    /// 狭幅: アクション群をサムネイル下全幅へ逃がし最大 2 段に収める（`ActionsPlacement::FullWidthBelow`）。
+    Narrow,
+    /// 極狭幅: サムネイル下全幅でアクション群が最大 3 段に折り返す（`ActionsPlacement::FullWidthBelow`）。
+    UltraNarrow,
+}
+
+impl LibraryRowWidthBand {
+    /// この幅帯に対応する `video_row` のアクション配置を返す。
+    pub const fn actions_placement(self) -> ActionsPlacement {
+        match self {
+            Self::Wide | Self::Medium => ActionsPlacement::Below,
+            Self::Narrow | Self::UltraNarrow => ActionsPlacement::FullWidthBelow,
+        }
+    }
+}
 
 /// キューパネル開閉を考慮した `/library` の実効コンテンツ幅を返す。
 pub fn library_effective_width(viewport_width: f32, queue_open: bool) -> f32 {
@@ -94,26 +123,60 @@ pub fn library_playlist_items_is_narrow(viewport_width: f32, queue_open: bool) -
         < LIBRARY_NARROW_BREAKPOINT_PX
 }
 
-/// 仮想リスト 1 行の固定高さ（`uniform_list` 用）。
-/// `ThumbSize::Md` 16:9 サムネイル・2 行クランプ済みタイトル・1 行補足行・
-/// 折り返しアクションチップ群（狭幅時はサムネイル下全幅最大 3 段）・下罫線（1px）を
+/// `/library` 通常一覧（履歴・お気に入り・あとで見る・横断検索）の実効幅から 4 帯域を判定する。
+pub fn library_row_width_band(eff_width: f32) -> LibraryRowWidthBand {
+    if eff_width >= LIBRARY_WIDE_BREAKPOINT_PX {
+        LibraryRowWidthBand::Wide
+    } else if eff_width >= LIBRARY_NARROW_BREAKPOINT_PX {
+        LibraryRowWidthBand::Medium
+    } else if eff_width >= LIBRARY_ULTRA_NARROW_BREAKPOINT_PX {
+        LibraryRowWidthBand::Narrow
+    } else {
+        LibraryRowWidthBand::UltraNarrow
+    }
+}
+
+/// `/library` プレイリスト項目ペインの実効幅から 4 帯域を判定する。
+pub fn library_playlist_row_width_band(pane_width: f32) -> LibraryRowWidthBand {
+    if pane_width >= LIBRARY_PLAYLIST_WIDE_BREAKPOINT_PX {
+        LibraryRowWidthBand::Wide
+    } else if pane_width >= LIBRARY_NARROW_BREAKPOINT_PX {
+        LibraryRowWidthBand::Medium
+    } else if pane_width >= LIBRARY_ULTRA_NARROW_BREAKPOINT_PX {
+        LibraryRowWidthBand::Narrow
+    } else {
+        LibraryRowWidthBand::UltraNarrow
+    }
+}
+
+/// 仮想リスト 1 行の固定高さ（`uniform_list` 用、`/library` 通常一覧）。
+/// `ThumbSize::Md` 16:9 サムネイル・2 行クランプ済みタイトル・1 行補足行（`line_height = 16px`、
+/// 横断検索バッジは枠線込み 18px）・幅帯に応じた折り返しアクションチップ群・下罫線（1px）を
 /// 見切れゼロで収める高さを確保する。
-pub fn library_virtual_row_height(density: Density, narrow: bool) -> f32 {
-    match (density, narrow) {
-        (Density::Comfortable, false) => 140.0,
-        (Density::Compact, false) => 124.0,
-        (Density::Comfortable, true) => 196.0,
-        (Density::Compact, true) => 172.0,
+pub fn library_virtual_row_height(eff_width: f32, density: Density) -> f32 {
+    match (density, library_row_width_band(eff_width)) {
+        (Density::Comfortable, LibraryRowWidthBand::Wide) => 114.0,
+        (Density::Compact, LibraryRowWidthBand::Wide) => 98.0,
+        (Density::Comfortable, LibraryRowWidthBand::Medium) => 140.0,
+        (Density::Compact, LibraryRowWidthBand::Medium) => 124.0,
+        (Density::Comfortable, LibraryRowWidthBand::Narrow) => 146.0,
+        (Density::Compact, LibraryRowWidthBand::Narrow) => 130.0,
+        (Density::Comfortable, LibraryRowWidthBand::UltraNarrow) => 172.0,
+        (Density::Compact, LibraryRowWidthBand::UltraNarrow) => 156.0,
     }
 }
 
 /// プレイリスト項目仮想リスト 1 行の固定高さ（`leading` 順位＋最大 7 アクションチップ見切れゼロ）。
-pub fn library_playlist_row_height(density: Density, narrow: bool) -> f32 {
-    match (density, narrow) {
-        (Density::Comfortable, false) => 148.0,
-        (Density::Compact, false) => 132.0,
-        (Density::Comfortable, true) => 204.0,
-        (Density::Compact, true) => 180.0,
+pub fn library_playlist_row_height(pane_width: f32, density: Density) -> f32 {
+    match (density, library_playlist_row_width_band(pane_width)) {
+        (Density::Comfortable, LibraryRowWidthBand::Wide) => 112.0,
+        (Density::Compact, LibraryRowWidthBand::Wide) => 96.0,
+        (Density::Comfortable, LibraryRowWidthBand::Medium) => 138.0,
+        (Density::Compact, LibraryRowWidthBand::Medium) => 122.0,
+        (Density::Comfortable, LibraryRowWidthBand::Narrow) => 146.0,
+        (Density::Compact, LibraryRowWidthBand::Narrow) => 128.0,
+        (Density::Comfortable, LibraryRowWidthBand::UltraNarrow) => 172.0,
+        (Density::Compact, LibraryRowWidthBand::UltraNarrow) => 154.0,
     }
 }
 
@@ -840,7 +903,7 @@ pub fn render_library_history_row(
     ctx: &LibraryRowRenderCtx<'_>,
     callbacks: &LibraryRowCallbacks,
     fixed_height: Option<f32>,
-    narrow: bool,
+    actions_placement: ActionsPlacement,
 ) -> AnyElement {
     let theme = ctx.theme;
     let lang = ctx.lang;
@@ -887,6 +950,7 @@ pub fn render_library_history_row(
         .truncate()
         .whitespace_nowrap()
         .text_xs()
+        .line_height(px(16.0))
         .text_color(theme.fg_muted)
         .child(parts.join("・"));
 
@@ -964,11 +1028,7 @@ pub fn render_library_history_row(
             thumb_size: ThumbSize::Md,
             dimmed: false,
             dense: false,
-            actions_placement: if narrow {
-                ActionsPlacement::FullWidthBelow
-            } else {
-                ActionsPlacement::Below
-            },
+            actions_placement,
             selected,
             max_title_lines: Some(2),
             hide_bottom_border: fixed_height.is_some(),
@@ -1005,7 +1065,7 @@ pub fn render_library_favorite_row(
     ctx: &LibraryRowRenderCtx<'_>,
     callbacks: &LibraryRowCallbacks,
     fixed_height: Option<f32>,
-    narrow: bool,
+    actions_placement: ActionsPlacement,
 ) -> AnyElement {
     let theme = ctx.theme;
     let lang = ctx.lang;
@@ -1042,6 +1102,7 @@ pub fn render_library_favorite_row(
         .truncate()
         .whitespace_nowrap()
         .text_xs()
+        .line_height(px(16.0))
         .text_color(theme.fg_muted)
         .child(parts.join("・"));
 
@@ -1105,11 +1166,7 @@ pub fn render_library_favorite_row(
             thumb_size: ThumbSize::Md,
             dimmed: false,
             dense: false,
-            actions_placement: if narrow {
-                ActionsPlacement::FullWidthBelow
-            } else {
-                ActionsPlacement::Below
-            },
+            actions_placement,
             selected,
             max_title_lines: Some(2),
             hide_bottom_border: fixed_height.is_some(),
@@ -1146,7 +1203,7 @@ pub fn render_library_watch_later_row(
     ctx: &LibraryRowRenderCtx<'_>,
     callbacks: &LibraryRowCallbacks,
     fixed_height: Option<f32>,
-    narrow: bool,
+    actions_placement: ActionsPlacement,
 ) -> AnyElement {
     let theme = ctx.theme;
     let lang = ctx.lang;
@@ -1178,6 +1235,7 @@ pub fn render_library_watch_later_row(
         .truncate()
         .whitespace_nowrap()
         .text_xs()
+        .line_height(px(16.0))
         .text_color(theme.fg_muted)
         .child(parts.join("・"));
 
@@ -1241,11 +1299,7 @@ pub fn render_library_watch_later_row(
             thumb_size: ThumbSize::Md,
             dimmed: false,
             dense: false,
-            actions_placement: if narrow {
-                ActionsPlacement::FullWidthBelow
-            } else {
-                ActionsPlacement::Below
-            },
+            actions_placement,
             selected,
             max_title_lines: Some(2),
             hide_bottom_border: fixed_height.is_some(),
@@ -1282,7 +1336,7 @@ pub fn render_library_search_row(
     ctx: &LibraryRowRenderCtx<'_>,
     callbacks: &LibraryRowCallbacks,
     fixed_height: Option<f32>,
-    narrow: bool,
+    actions_placement: ActionsPlacement,
 ) -> AnyElement {
     let theme = ctx.theme;
     let lang = ctx.lang;
@@ -1316,6 +1370,7 @@ pub fn render_library_search_row(
                 .border_1()
                 .border_color(theme.border)
                 .text_xs()
+                .line_height(px(16.0))
                 .text_color(theme.accent)
                 .whitespace_nowrap()
                 .child(t(lang, library_source_label_key(src)).to_string()),
@@ -1334,6 +1389,7 @@ pub fn render_library_search_row(
                 .truncate()
                 .whitespace_nowrap()
                 .text_xs()
+                .line_height(px(16.0))
                 .text_color(theme.fg_muted)
                 .child(ch.to_string()),
         );
@@ -1386,11 +1442,7 @@ pub fn render_library_search_row(
             thumb_size: ThumbSize::Md,
             dimmed: false,
             dense: false,
-            actions_placement: if narrow {
-                ActionsPlacement::FullWidthBelow
-            } else {
-                ActionsPlacement::Below
-            },
+            actions_placement,
             selected,
             max_title_lines: Some(2),
             hide_bottom_border: fixed_height.is_some(),
@@ -1715,7 +1767,7 @@ pub fn render_library_playlist_item_row(
     ctx: &LibraryRowRenderCtx<'_>,
     callbacks: &LibraryPlaylistRowCallbacks,
     fixed_height: Option<f32>,
-    narrow: bool,
+    actions_placement: ActionsPlacement,
 ) -> AnyElement {
     let theme = ctx.theme;
     let lang = ctx.lang;
@@ -1745,6 +1797,7 @@ pub fn render_library_playlist_item_row(
         .truncate()
         .whitespace_nowrap()
         .text_xs()
+        .line_height(px(16.0))
         .text_color(theme.fg_muted)
         .child(sub_text);
 
@@ -1854,11 +1907,7 @@ pub fn render_library_playlist_item_row(
             thumb_size: ThumbSize::Md,
             dimmed: false,
             dense: false,
-            actions_placement: if narrow {
-                ActionsPlacement::FullWidthBelow
-            } else {
-                ActionsPlacement::Below
-            },
+            actions_placement,
             selected,
             max_title_lines: Some(2),
             hide_bottom_border: fixed_height.is_some(),
@@ -2843,27 +2892,98 @@ mod tests {
         assert_eq!(s.stats.as_ref().unwrap().total_sec, 3660);
     }
 
-    /// LP-06: 狭幅・キュー展開時（パネル幅 340px）のレイアウトしきい値と仮想リスト行高さが見切れゼロ要件を満たす。
+    /// LP-06: 4 帯域幅判定・キュー展開時（パネル幅 340px）しきい値・固定高仮想リスト行高が見切れゼロ要件を満たす。
     #[test]
     fn lp_06_narrow_breakpoints_and_row_heights() {
+        assert_eq!(LIBRARY_NARROW_BREAKPOINT_PX, 520.0);
         assert!(!library_is_narrow_layout(1000.0, false));
-        // キュー展開（340px）境界: 1099px -> 実効 759px < 760px (narrow)、1100px -> 実効 760px (wide)
-        assert!(library_is_narrow_layout(1099.0, true));
-        assert!(!library_is_narrow_layout(1100.0, true));
+        assert!(!library_is_narrow_layout(520.0, false));
+        assert!(library_is_narrow_layout(519.0, false));
+        // キュー展開（340px）境界: 859px -> 実効 519px < 520px (narrow)、860px -> 実効 520px (medium)
+        assert!(library_is_narrow_layout(859.0, true));
+        assert!(!library_is_narrow_layout(860.0, true));
         // 統計タブは実効幅 700px 未満で縦積み（キュー展開時は 1039px -> 699px で縦積み、1040px -> 700px で 2 カラム）
         assert!(!library_stats_is_narrow(700.0, false));
         assert!(library_stats_is_narrow(699.0, false));
         assert!(library_stats_is_narrow(1039.0, true));
         assert!(!library_stats_is_narrow(1040.0, true));
 
-        assert!(
-            library_virtual_row_height(Density::Comfortable, true)
-                > library_virtual_row_height(Density::Comfortable, false)
+        // 4 帯域の境界値と ActionsPlacement 対応
+        assert_eq!(library_row_width_band(600.0), LibraryRowWidthBand::Wide);
+        assert_eq!(library_row_width_band(599.9), LibraryRowWidthBand::Medium);
+        assert_eq!(library_row_width_band(520.0), LibraryRowWidthBand::Medium);
+        assert_eq!(library_row_width_band(519.9), LibraryRowWidthBand::Narrow);
+        assert_eq!(library_row_width_band(360.0), LibraryRowWidthBand::Narrow);
+        assert_eq!(
+            library_row_width_band(359.9),
+            LibraryRowWidthBand::UltraNarrow
         );
-        assert!(
-            library_virtual_row_height(Density::Compact, true)
-                > library_virtual_row_height(Density::Compact, false)
+        assert_eq!(
+            LibraryRowWidthBand::Wide.actions_placement(),
+            ActionsPlacement::Below
         );
+        assert_eq!(
+            LibraryRowWidthBand::Medium.actions_placement(),
+            ActionsPlacement::Below
+        );
+        assert_eq!(
+            LibraryRowWidthBand::Narrow.actions_placement(),
+            ActionsPlacement::FullWidthBelow
+        );
+        assert_eq!(
+            LibraryRowWidthBand::UltraNarrow.actions_placement(),
+            ActionsPlacement::FullWidthBelow
+        );
+
+        // 4 帯域 × 両密度の固定行高
+        let cases = [
+            (600.0_f32, 114.0_f32, 98.0_f32, ActionsPlacement::Below, 1),
+            (520.0, 140.0, 124.0, ActionsPlacement::Below, 2),
+            (360.0, 146.0, 130.0, ActionsPlacement::FullWidthBelow, 2),
+            (359.0, 172.0, 156.0, ActionsPlacement::FullWidthBelow, 3),
+        ];
+        // `.line_height(px(16.0))` 統一時の最悪補足行高（横断検索バッジ枠線 2px 込み = 18px）
+        const TITLE_2LINES_PX: f32 = 38.0;
+        const SUB_MAX_PX: f32 = 18.0;
+        const ACTION_CHIP_PX: f32 = 22.0;
+        const ACTION_GAP_PX: f32 = 4.0;
+        const FULL_WIDTH_GAP_PX: f32 = 6.0;
+        const BORDER_B_PX: f32 = 1.0;
+
+        for (eff, comf_h, comp_h, placement, action_rows) in cases {
+            assert_eq!(library_row_width_band(eff).actions_placement(), placement);
+            assert_eq!(
+                library_virtual_row_height(eff, Density::Comfortable),
+                comf_h
+            );
+            assert_eq!(library_virtual_row_height(eff, Density::Compact), comp_h);
+
+            let actions_h =
+                ACTION_CHIP_PX * action_rows as f32 + ACTION_GAP_PX * (action_rows - 1) as f32;
+            for (density, row_h) in [(Density::Comfortable, comf_h), (Density::Compact, comp_h)] {
+                let m = density.metrics();
+                let thumb_h = m.thumb_md * 9.0 / 16.0;
+                let meta_top_h =
+                    TITLE_2LINES_PX + m.row_sub_margin_top + SUB_MAX_PX + m.row_sub_margin_bottom;
+                let required = match placement {
+                    ActionsPlacement::Below => {
+                        2.0 * m.row_pad_y + thumb_h.max(meta_top_h + actions_h) + BORDER_B_PX
+                    }
+                    ActionsPlacement::FullWidthBelow => {
+                        2.0 * m.row_pad_y
+                            + thumb_h.max(meta_top_h)
+                            + FULL_WIDTH_GAP_PX
+                            + actions_h
+                            + BORDER_B_PX
+                    }
+                    ActionsPlacement::Side => unreachable!(),
+                };
+                assert!(
+                    row_h >= required,
+                    "eff={eff}, density={density:?}: row_h={row_h} < required={required}"
+                );
+            }
+        }
     }
 
     /// LP-07: 先行する一覧取得応答が削除・解除の完了後に遅れて到着しても、削除済み項目が一覧へ復活しない。
@@ -2941,7 +3061,7 @@ mod tests {
         assert_eq!(ids, vec!["vid00000001", "vid00000003"]);
     }
 
-    /// LP-08: プレイリストタブの縦積みしきい値・キュー展開時狭幅判定・固定高仮想リスト行高さ。
+    /// LP-08: プレイリストタブの縦積みしきい値・キュー展開時 4 帯域判定・固定高仮想リスト行高が見切れゼロ要件を満たす。
     #[test]
     fn lp_08_playlist_breakpoints_and_row_heights() {
         assert!(!library_playlists_is_stacked(700.0, false));
@@ -2949,21 +3069,111 @@ mod tests {
         assert!(library_playlists_is_stacked(1039.0, true));
         assert!(!library_playlists_is_stacked(1040.0, true));
 
-        // 2 ペイン表示（左 260 + ギャップ 16 = 276px）＋キュー展開（340px）時は右ペイン幅 1280-340-276=664px < 760px で narrow
-        assert!(library_playlist_items_is_narrow(1280.0, true));
-        assert!(!library_playlist_items_is_narrow(1400.0, true));
-        // キュー閉じ 1036px 以上で右ペイン >= 760px
-        assert!(library_playlist_items_is_narrow(1035.0, false));
-        assert!(!library_playlist_items_is_narrow(1036.0, false));
+        // 2 ペイン表示（左 260 + ギャップ 16 = 276px）＋キュー展開（340px）:
+        // 1135px -> 右ペイン幅 519px < 520px (narrow)、1136px -> 520px (medium)、1256px -> 640px (wide)
+        assert!(library_playlist_items_is_narrow(1135.0, true));
+        assert!(!library_playlist_items_is_narrow(1136.0, true));
+        assert!(!library_playlist_items_is_narrow(1280.0, true));
+        assert_eq!(
+            library_playlist_row_width_band(library_playlist_items_effective_width(1255.0, true)),
+            LibraryRowWidthBand::Medium
+        );
+        assert_eq!(
+            library_playlist_row_width_band(library_playlist_items_effective_width(1256.0, true)),
+            LibraryRowWidthBand::Wide
+        );
+        // キュー閉じ: 795px -> 右ペイン幅 519px (narrow)、796px -> 520px (medium)、916px -> 640px (wide)
+        assert!(library_playlist_items_is_narrow(795.0, false));
+        assert!(!library_playlist_items_is_narrow(796.0, false));
+        assert_eq!(
+            library_playlist_row_width_band(library_playlist_items_effective_width(915.0, false)),
+            LibraryRowWidthBand::Medium
+        );
+        assert_eq!(
+            library_playlist_row_width_band(library_playlist_items_effective_width(916.0, false)),
+            LibraryRowWidthBand::Wide
+        );
 
-        assert!(
-            library_playlist_row_height(Density::Comfortable, true)
-                > library_playlist_row_height(Density::Comfortable, false)
+        // 4 帯域の境界値
+        assert_eq!(
+            library_playlist_row_width_band(640.0),
+            LibraryRowWidthBand::Wide
         );
-        assert!(
-            library_playlist_row_height(Density::Compact, true)
-                > library_playlist_row_height(Density::Compact, false)
+        assert_eq!(
+            library_playlist_row_width_band(639.9),
+            LibraryRowWidthBand::Medium
         );
+        assert_eq!(
+            library_playlist_row_width_band(520.0),
+            LibraryRowWidthBand::Medium
+        );
+        assert_eq!(
+            library_playlist_row_width_band(519.9),
+            LibraryRowWidthBand::Narrow
+        );
+        assert_eq!(
+            library_playlist_row_width_band(360.0),
+            LibraryRowWidthBand::Narrow
+        );
+        assert_eq!(
+            library_playlist_row_width_band(359.9),
+            LibraryRowWidthBand::UltraNarrow
+        );
+
+        // 4 帯域 × 両密度の固定行高と見切れゼロ検証（補足行 `.line_height(px(16.0))` 前提）
+        let cases = [
+            (640.0_f32, 112.0_f32, 96.0_f32, ActionsPlacement::Below, 1),
+            (520.0, 138.0, 122.0, ActionsPlacement::Below, 2),
+            (360.0, 146.0, 128.0, ActionsPlacement::FullWidthBelow, 2),
+            (359.0, 172.0, 154.0, ActionsPlacement::FullWidthBelow, 3),
+        ];
+        const TITLE_2LINES_PX: f32 = 38.0;
+        const SUB_LINE_PX: f32 = 16.0;
+        const ACTION_CHIP_PX: f32 = 22.0;
+        const ACTION_GAP_PX: f32 = 4.0;
+        const FULL_WIDTH_GAP_PX: f32 = 6.0;
+        const BORDER_B_PX: f32 = 1.0;
+
+        for (pane_w, comf_h, comp_h, placement, action_rows) in cases {
+            assert_eq!(
+                library_playlist_row_width_band(pane_w).actions_placement(),
+                placement
+            );
+            assert_eq!(
+                library_playlist_row_height(pane_w, Density::Comfortable),
+                comf_h
+            );
+            assert_eq!(
+                library_playlist_row_height(pane_w, Density::Compact),
+                comp_h
+            );
+
+            let actions_h =
+                ACTION_CHIP_PX * action_rows as f32 + ACTION_GAP_PX * (action_rows - 1) as f32;
+            for (density, row_h) in [(Density::Comfortable, comf_h), (Density::Compact, comp_h)] {
+                let m = density.metrics();
+                let thumb_h = m.thumb_md * 9.0 / 16.0;
+                let meta_top_h =
+                    TITLE_2LINES_PX + m.row_sub_margin_top + SUB_LINE_PX + m.row_sub_margin_bottom;
+                let required = match placement {
+                    ActionsPlacement::Below => {
+                        2.0 * m.row_pad_y + thumb_h.max(meta_top_h + actions_h) + BORDER_B_PX
+                    }
+                    ActionsPlacement::FullWidthBelow => {
+                        2.0 * m.row_pad_y
+                            + thumb_h.max(meta_top_h)
+                            + FULL_WIDTH_GAP_PX
+                            + actions_h
+                            + BORDER_B_PX
+                    }
+                    ActionsPlacement::Side => unreachable!(),
+                };
+                assert!(
+                    row_h >= required,
+                    "pane_w={pane_w}, density={density:?}: row_h={row_h} < required={required}"
+                );
+            }
+        }
     }
 
     /// LP-09: `playlist_virtual_row_count` が `pl_has_more` の有無と空状態で正しく算出される。

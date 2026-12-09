@@ -17,10 +17,11 @@ use crate::components::virtual_list::virtual_list;
 use crate::i18n::{t, t_fmt};
 use crate::logic::feed::{channel_matches_category_filter, feed_prefetch_window, FeedDisplayRow};
 use crate::pages::feed::{
-    feed_virtual_row_height, now_epoch_ms, render_feed_channel_header_row,
-    render_feed_load_more_row, render_feed_page, render_feed_row, should_close_feed_dropdown,
-    FeedClickCb, FeedDropdownKind, FeedPageCallbacks, FeedReloadApplyResult, FeedRowCallbacks,
-    FeedRowRenderCtx, FEED_PREFETCH_BUCKET_SIZE, FEED_THUMB_PREFETCH_WINDOW,
+    feed_list_effective_width, feed_row_width_band, feed_virtual_row_height, now_epoch_ms,
+    render_feed_channel_header_row, render_feed_load_more_row, render_feed_page, render_feed_row,
+    should_close_feed_dropdown, FeedClickCb, FeedDropdownKind, FeedPageCallbacks,
+    FeedReloadApplyResult, FeedRowCallbacks, FeedRowRenderCtx, FEED_PREFETCH_BUCKET_SIZE,
+    FEED_THUMB_PREFETCH_WINDOW,
 };
 
 use super::{fetch_video_action_snapshot, M6BenchPhase, NavTab, ShellView};
@@ -876,7 +877,10 @@ impl ShellView {
         let cat_non_empty = !self.feed.new_cat_input.read(cx).text().trim().is_empty();
         let now_ms = now_epoch_ms();
         let row_callbacks = self.feed_row_callbacks(cx);
-        let row_height = feed_virtual_row_height(self.density);
+        let queue_open = self.queue_store.panel_open;
+        let pane_w = feed_list_effective_width(viewport_width, queue_open);
+        let actions_placement = feed_row_width_band(pane_w).actions_placement();
+        let row_height = feed_virtual_row_height(pane_w, self.density);
 
         let e_load_more = cx.entity().clone();
         let on_load_more: FeedClickCb = Rc::new(move |_, cx| {
@@ -950,6 +954,7 @@ impl ShellView {
                                         item,
                                         &render_ctx,
                                         &row_cbs_vlist,
+                                        actions_placement,
                                         Some(row_height),
                                     ));
                                 }
@@ -1017,6 +1022,7 @@ impl ShellView {
             cat_non_empty,
             viewport_width,
             viewport_height,
+            queue_open,
             flat_list_el,
             FeedPageCallbacks {
                 on_subscribe: Rc::new(move |_, cx| {

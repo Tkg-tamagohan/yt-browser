@@ -38,11 +38,56 @@ pub const SEARCH_THUMB_PREFETCH_WINDOW: usize = 32;
 /// 可視範囲変化でサムネイル先読みを再評価するスクロールバケット幅（行数）。
 pub const SEARCH_PREFETCH_BUCKET_SIZE: usize = 8;
 
+/// 検索行を広幅（1 段アクション、`ActionsPlacement::Below`）で描画する実効幅の閾値（px）。
+pub const SEARCH_WIDE_BREAKPOINT_PX: f32 = 640.0;
+
 /// 検索行を全幅折り返し（`ActionsPlacement::FullWidthBelow`）へ切り替える実効幅の閾値（px）。
 pub const SEARCH_NARROW_BREAKPOINT_PX: f32 = 520.0;
 
-/// キューパネル表示時の確保幅（`shell.rs` の `render_queue_panel` 幅と一致）。
+/// 検索行を極狭幅（全幅 3 段アクション）へ切り替える実効幅の閾値（px）。
+pub const SEARCH_ULTRA_NARROW_BREAKPOINT_PX: f32 = 340.0;
+
+/// キューパネル表示時の確保幅（`shell/queue.rs` の `render_queue_panel` 幅と一致）。
 pub const SEARCH_QUEUE_PANEL_WIDTH_PX: f32 = 340.0;
+
+/// `/search` 動画行の実効幅帯（4 帯域）。
+///
+/// 仮想リスト 1 行の固定高さと `ActionsPlacement` を単一基準で決定する。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchRowWidthBand {
+    /// `eff >= 640.0`: メタ下段 1 段チップ収容（`ActionsPlacement::Below`）。
+    Wide,
+    /// `520.0 <= eff < 640.0`: メタ下段 2 段チップ折り返し（`ActionsPlacement::Below`）。
+    Medium,
+    /// `340.0 <= eff < 520.0`: サムネイル下全幅 2 段チップ（`ActionsPlacement::FullWidthBelow`）。
+    Narrow,
+    /// `eff < 340.0`: サムネイル下全幅 3 段チップ（`ActionsPlacement::FullWidthBelow`）。
+    UltraNarrow,
+}
+
+impl SearchRowWidthBand {
+    /// この幅帯に対応するアクション配置を返す。
+    pub const fn actions_placement(self) -> ActionsPlacement {
+        match self {
+            Self::Wide | Self::Medium => ActionsPlacement::Below,
+            Self::Narrow | Self::UltraNarrow => ActionsPlacement::FullWidthBelow,
+        }
+    }
+
+    /// この幅帯と表示密度に対応する仮想リスト 1 行の固定高さ（px）を返す。
+    pub const fn row_height(self, density: Density) -> f32 {
+        match (self, density) {
+            (Self::Wide, Density::Comfortable) => 112.0,
+            (Self::Wide, Density::Compact) => 94.0,
+            (Self::Medium, Density::Comfortable) => 136.0,
+            (Self::Medium, Density::Compact) => 120.0,
+            (Self::Narrow, Density::Comfortable) => 166.0,
+            (Self::Narrow, Density::Compact) => 134.0,
+            (Self::UltraNarrow, Density::Comfortable) => 192.0,
+            (Self::UltraNarrow, Density::Compact) => 160.0,
+        }
+    }
+}
 
 /// キューパネルを除いた `/search` の実効表示幅（px）を返す。
 pub fn search_effective_width(viewport_width: f32, queue_open: bool) -> f32 {
@@ -53,22 +98,38 @@ pub fn search_effective_width(viewport_width: f32, queue_open: bool) -> f32 {
     }
 }
 
+/// 実効幅 `effective_width`（px）から `/search` 動画行の幅帯を返す。
+pub fn search_row_width_band(effective_width: f32) -> SearchRowWidthBand {
+    if effective_width >= SEARCH_WIDE_BREAKPOINT_PX {
+        SearchRowWidthBand::Wide
+    } else if effective_width >= SEARCH_NARROW_BREAKPOINT_PX {
+        SearchRowWidthBand::Medium
+    } else if effective_width >= SEARCH_ULTRA_NARROW_BREAKPOINT_PX {
+        SearchRowWidthBand::Narrow
+    } else {
+        SearchRowWidthBand::UltraNarrow
+    }
+}
+
+/// 実効幅 `effective_width`（px）から `/search` 動画行のアクション配置を返す。
+pub fn search_actions_placement(effective_width: f32) -> ActionsPlacement {
+    search_row_width_band(effective_width).actions_placement()
+}
+
 /// 狭い実効幅のため、アクション群をサムネイル下の全幅へ折り返すレイアウトを使うべきか。
 pub fn search_is_narrow_layout(viewport_width: f32, queue_open: bool) -> bool {
-    search_effective_width(viewport_width, queue_open) < SEARCH_NARROW_BREAKPOINT_PX
+    matches!(
+        search_actions_placement(search_effective_width(viewport_width, queue_open)),
+        ActionsPlacement::FullWidthBelow
+    )
 }
 
 /// 仮想リスト 1 行の固定高さ（`uniform_list` 用）。
 /// `ThumbSize::Lg` 16:9 サムネイル高さ・2 行クランプ済みタイトル・1 行非折り返し補足行・
-/// 折り返しアクションチップ群（狭い幅時はサムネイル下全幅最大 4 段）・下罫線（1px）を
+/// 幅帯別の折り返しアクションチップ群（1〜3 段）・下罫線（1px）を
 /// クリップせず収める高さを確保する。
-pub fn search_virtual_row_height(density: Density, narrow: bool) -> f32 {
-    match (density, narrow) {
-        (Density::Comfortable, false) => 140.0,
-        (Density::Compact, false) => 124.0,
-        (Density::Comfortable, true) => 220.0,
-        (Density::Compact, true) => 188.0,
-    }
+pub fn search_virtual_row_height(effective_width: f32, density: Density) -> f32 {
+    search_row_width_band(effective_width).row_height(density)
 }
 
 /// `/search` 画面のページング・実行中状態・要求世代・行アクション状態（単体テスト対象）。
@@ -357,7 +418,7 @@ pub fn render_search_row(
     ctx: &SearchRowRenderCtx<'_>,
     callbacks: &SearchRowCallbacks,
     fixed_height: Option<f32>,
-    narrow: bool,
+    actions_placement: ActionsPlacement,
 ) -> AnyElement {
     let theme = ctx.theme;
     let lang = ctx.lang;
@@ -513,11 +574,7 @@ pub fn render_search_row(
             thumb_size: ThumbSize::Lg,
             dimmed: false,
             dense: false,
-            actions_placement: if narrow {
-                ActionsPlacement::FullWidthBelow
-            } else {
-                ActionsPlacement::Below
-            },
+            actions_placement,
             selected,
             max_title_lines: Some(2),
             hide_bottom_border: fixed_height.is_some(),
@@ -788,33 +845,137 @@ mod tests {
         assert_eq!(st.last_prefetched_bucket, None);
     }
 
-    /// SP-03: 固定高仮想リスト行高は通常幅・狭幅双方で `ThumbSize::Lg`・2 行タイトル・1 行メタ・折り返しチップ・境界線を上回る。
+    /// SP-03: 4 帯域の仮想リスト固定行高・境界値・`ActionsPlacement`・両密度での見切れゼロを検証する。
     #[test]
     fn sp_03_virtual_row_height_fits_lg_thumb_and_wrapped_chips() {
+        // キューパネル幅減算と狭幅判定の整合
+        assert_eq!(search_effective_width(980.0, false), 980.0);
+        assert_eq!(search_effective_width(980.0, true), 640.0);
+        assert_eq!(search_effective_width(860.0, true), 520.0);
+        assert_eq!(search_effective_width(680.0, true), 340.0);
+        assert_eq!(search_effective_width(600.0, true), 260.0);
+        assert_eq!(search_effective_width(200.0, true), 0.0);
+
         assert!(!search_is_narrow_layout(600.0, false));
         assert!(search_is_narrow_layout(600.0, true));
-        assert_eq!(search_effective_width(600.0, true), 260.0);
+        assert!(!search_is_narrow_layout(860.0, true));
+        assert!(search_is_narrow_layout(859.9, true));
+        assert!(!search_is_narrow_layout(520.0, false));
+        assert!(search_is_narrow_layout(519.9, false));
 
-        for density in [Density::Comfortable, Density::Compact] {
-            let m = density.metrics();
-            let thumb_total = ThumbSize::Lg.height_px(m) + m.row_pad_y * 2.0;
-            let sub_h = m.row_sub_margin_top + 16.0 + m.row_sub_margin_bottom;
-            // 通常幅: タイトル 2 行(38) + メタ 1 行 + 2 段チップ(22 + 4 + 22) + パディング + 罫線(1)
-            let max_meta_total = m.row_pad_y * 2.0 + 38.0 + sub_h + 48.0 + 1.0;
-            let row_h = search_virtual_row_height(density, false);
-            assert!(
-                row_h >= thumb_total && row_h >= max_meta_total,
-                "normal density {density:?}: row_h={row_h}, thumb_total={thumb_total}, max_meta_total={max_meta_total}"
+        // 4 帯域の境界値・配置・両密度の固定行高
+        let cases = [
+            (
+                1280.0,
+                SearchRowWidthBand::Wide,
+                ActionsPlacement::Below,
+                112.0,
+                94.0,
+                1usize,
+            ),
+            (
+                640.0,
+                SearchRowWidthBand::Wide,
+                ActionsPlacement::Below,
+                112.0,
+                94.0,
+                1,
+            ),
+            (
+                639.9,
+                SearchRowWidthBand::Medium,
+                ActionsPlacement::Below,
+                136.0,
+                120.0,
+                2,
+            ),
+            (
+                520.0,
+                SearchRowWidthBand::Medium,
+                ActionsPlacement::Below,
+                136.0,
+                120.0,
+                2,
+            ),
+            (
+                519.9,
+                SearchRowWidthBand::Narrow,
+                ActionsPlacement::FullWidthBelow,
+                166.0,
+                134.0,
+                2,
+            ),
+            (
+                340.0,
+                SearchRowWidthBand::Narrow,
+                ActionsPlacement::FullWidthBelow,
+                166.0,
+                134.0,
+                2,
+            ),
+            (
+                339.9,
+                SearchRowWidthBand::UltraNarrow,
+                ActionsPlacement::FullWidthBelow,
+                192.0,
+                160.0,
+                3,
+            ),
+            (
+                0.0,
+                SearchRowWidthBand::UltraNarrow,
+                ActionsPlacement::FullWidthBelow,
+                192.0,
+                160.0,
+                3,
+            ),
+        ];
+
+        for (eff, expected_band, expected_placement, expected_comf, expected_comp, chip_rows) in
+            cases
+        {
+            let band = search_row_width_band(eff);
+            assert_eq!(band, expected_band, "eff={eff}");
+            assert_eq!(band.actions_placement(), expected_placement, "eff={eff}");
+            assert_eq!(
+                search_actions_placement(eff),
+                expected_placement,
+                "eff={eff}"
+            );
+            assert_eq!(
+                search_virtual_row_height(eff, Density::Comfortable),
+                expected_comf,
+                "eff={eff} comfortable"
+            );
+            assert_eq!(
+                search_virtual_row_height(eff, Density::Compact),
+                expected_comp,
+                "eff={eff} compact"
             );
 
-            // 狭幅（600px + キュー開）: サムネイル上段(max(thumb_h, 38+sub_h)) + 隙間(6) + 最大 4 段折り返しチップ(100) + パディング + 罫線(1)
-            let top_h = ThumbSize::Lg.height_px(m).max(38.0 + sub_h);
-            let narrow_total = m.row_pad_y * 2.0 + top_h + 6.0 + 100.0 + 1.0;
-            let narrow_h = search_virtual_row_height(density, true);
-            assert!(
-                narrow_h >= narrow_total,
-                "narrow density {density:?}: narrow_h={narrow_h}, narrow_total={narrow_total}"
-            );
+            // 見切れゼロ検証: パディング + コンテンツ高さ + 境界線(1px) を下回らないこと
+            let chips_h = chip_rows as f32 * 22.0 + (chip_rows.saturating_sub(1)) as f32 * 4.0;
+            for density in [Density::Comfortable, Density::Compact] {
+                let m = density.metrics();
+                let thumb_h = ThumbSize::Lg.height_px(m);
+                let sub_h = m.row_sub_margin_top + 16.0 + m.row_sub_margin_bottom;
+                let required_h = match expected_placement {
+                    ActionsPlacement::Below => {
+                        let meta_h = 38.0 + sub_h + chips_h;
+                        m.row_pad_y * 2.0 + thumb_h.max(meta_h) + 1.0
+                    }
+                    ActionsPlacement::FullWidthBelow => {
+                        let top_h = thumb_h.max(38.0 + sub_h);
+                        m.row_pad_y * 2.0 + top_h + 6.0 + chips_h + 1.0
+                    }
+                    ActionsPlacement::Side => unreachable!(),
+                };
+                let row_h = search_virtual_row_height(eff, density);
+                assert!(
+                    row_h >= required_h,
+                    "eff={eff} band={band:?} density={density:?}: row_h={row_h}, required_h={required_h}"
+                );
+            }
         }
     }
 
