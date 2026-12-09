@@ -106,12 +106,15 @@ impl SeekBar {
     }
 
     fn on_mouse_move(&mut self, ev: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        // ドラッグ中は window.on_mouse_event 側で一括追従するため二重通知を抑止する
+        if self.dragging {
+            return;
+        }
         if let Some(ratio) = self.pointer_ratio(f32::from(ev.position.x)) {
-            if self.dragging {
-                self.drag_ratio = ratio;
+            if self.hover_ratio != Some(ratio) {
+                self.hover_ratio = Some(ratio);
+                cx.notify();
             }
-            self.hover_ratio = Some(ratio);
-            cx.notify();
         }
     }
 
@@ -210,9 +213,13 @@ impl Render for SeekBar {
                         entity.update(cx, |this, cx| {
                             if this.dragging {
                                 if let Some(ratio) = this.pointer_ratio(f32::from(ev.position.x)) {
-                                    this.drag_ratio = ratio;
-                                    this.hover_ratio = Some(ratio);
-                                    cx.notify();
+                                    if (this.drag_ratio - ratio).abs() > f64::EPSILON
+                                        || this.hover_ratio != Some(ratio)
+                                    {
+                                        this.drag_ratio = ratio;
+                                        this.hover_ratio = Some(ratio);
+                                        cx.notify();
+                                    }
                                 }
                             }
                         });

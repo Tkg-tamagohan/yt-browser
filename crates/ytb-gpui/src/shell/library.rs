@@ -976,7 +976,11 @@ impl ShellView {
     }
 
     /// プレイリスト一覧更新時に消滅したリネーム対象・選択中 ID を整合させ、他画面へ横断同期する。
-    fn reconcile_playlists_snapshot(&mut self, playlists: &[Playlist], cx: &mut Context<Self>) {
+    pub(super) fn reconcile_playlists_snapshot(
+        &mut self,
+        playlists: &[Playlist],
+        cx: &mut Context<Self>,
+    ) {
         if self
             .library
             .session
@@ -1136,18 +1140,7 @@ impl ShellView {
         cx: &mut Context<Self>,
     ) {
         self.refresh_all_open_related_video_actions(cx);
-        if self.feed.initialized || self.active_tab == NavTab::Feed {
-            self.refresh_feed_video_actions(cx);
-        }
-        if self.search.session.initialized || self.active_tab == NavTab::Search {
-            self.refresh_search_video_actions(cx);
-        }
         self.library_refresh_playlists(cx);
-        if (self.library.session.initialized || self.active_tab == NavTab::Library)
-            && !normalize_library_search_query(&self.library.session.search_query).is_empty()
-        {
-            self.library_refresh_search_now(cx);
-        }
         if let Some(pl) = changed {
             if self.active_tab == NavTab::Library {
                 if self.library.session.switch_tab(LibraryTab::Playlists) {

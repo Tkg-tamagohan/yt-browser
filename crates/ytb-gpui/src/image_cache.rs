@@ -5,7 +5,7 @@
 //! - LRU エビクションまたはクリア時に追い出された `Arc<RenderImage>` を保持し、
 //!   UI スレッドの `flush_evicted_gpu()` で `cx.drop_image()` により GPU テクスチャを解放する
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -61,21 +61,25 @@ pub struct ImageCacheStats {
     pub evictions: u64,
 }
 
-struct CacheEntry<V> {
+struct LruSlot<V> {
+    key: String,
     value: V,
     bytes: usize,
-    touch_seq: u64,
+    prev: Option<usize>,
+    next: Option<usize>,
 }
 
-/// バイト上限と枚数上限の双方で有界な汎用 LRU ストア。
+/// バイト上限と枚数上限の双方で有界な汎用イントルーシブ双方向リスト LRU ストア。
 pub struct LruStore<V> {
     max_bytes: usize,
     max_items: usize,
-    next_seq: u64,
     total_bytes: usize,
     evictions: u64,
-    entries: HashMap<String, CacheEntry<V>>,
-    order: VecDeque<(String, u64)>,
+    index: HashMap<String, usize>,
+    slots: Vec<Option<LruSlot<V>>>,
+    free_list: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
 }
 
 impl<V: Clone> LruStore<V> {
@@ -83,81 +87,93 @@ impl<V: Clone> LruStore<V> {
         Self {
             max_bytes: max_bytes.max(1),
             max_items: max_items.max(1),
-            next_seq: 1,
             total_bytes: 0,
             evictions: 0,
-            entries: HashMap::new(),
-            order: VecDeque::new(),
+            index: HashMap::new(),
+            slots: Vec::new(),
+            free_list: Vec::new(),
+            head: None,
+            tail: None,
         }
     }
 
     pub fn get(&mut self, key: &str) -> Option<V> {
-        let value = {
-            let entry = self.entries.get_mut(key)?;
-            let seq = self.next_seq;
-            self.next_seq = self.next_seq.saturating_add(1);
-            entry.touch_seq = seq;
-            self.order.push_back((key.to_string(), seq));
-            entry.value.clone()
-        };
-        self.compact_order_if_needed();
-        Some(value)
+        let idx = *self.index.get(key)?;
+        self.move_to_front(idx);
+        self.slots[idx].as_ref().map(|slot| slot.value.clone())
     }
 
     /// 項目を挿入し、上限超過で追い出された値の一覧を返す。
     pub fn insert(&mut self, key: String, value: V, bytes: usize) -> Vec<V> {
         let mut evicted = Vec::new();
-        if let Some(prev) = self.entries.remove(&key) {
-            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
-            evicted.push(prev.value);
-        }
-
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.saturating_add(1);
-        self.total_bytes = self.total_bytes.saturating_add(bytes);
-        self.entries.insert(
-            key.clone(),
-            CacheEntry {
+        if let Some(&idx) = self.index.get(&key) {
+            let old_bytes;
+            let prev_val;
+            {
+                let slot = self.slots[idx].as_mut().expect("indexed LRU slot exists");
+                old_bytes = slot.bytes;
+                slot.bytes = bytes;
+                prev_val = std::mem::replace(&mut slot.value, value);
+            }
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(bytes);
+            evicted.push(prev_val);
+            self.move_to_front(idx);
+        } else {
+            let slot = LruSlot {
+                key: key.clone(),
                 value,
                 bytes,
-                touch_seq: seq,
-            },
-        );
-        self.order.push_back((key, seq));
+                prev: None,
+                next: None,
+            };
+            let idx = if let Some(free_idx) = self.free_list.pop() {
+                self.slots[free_idx] = Some(slot);
+                free_idx
+            } else {
+                let next_idx = self.slots.len();
+                self.slots.push(Some(slot));
+                next_idx
+            };
+            self.index.insert(key, idx);
+            self.total_bytes = self.total_bytes.saturating_add(bytes);
+            self.push_front(idx);
+        }
 
-        while self.entries.len() > self.max_items
-            || (self.total_bytes > self.max_bytes && self.entries.len() > 1)
+        while self.index.len() > self.max_items
+            || (self.total_bytes > self.max_bytes && self.index.len() > 1)
         {
-            let Some((oldest_key, oldest_seq)) = self.order.pop_front() else {
+            let Some(lru_idx) = self.tail else {
                 break;
             };
-            let is_current = self
-                .entries
-                .get(&oldest_key)
-                .is_some_and(|e| e.touch_seq == oldest_seq);
-            if !is_current {
-                continue;
-            }
-            if let Some(removed) = self.entries.remove(&oldest_key) {
-                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
-                self.evictions = self.evictions.saturating_add(1);
-                evicted.push(removed.value);
-            }
+            let removed = self.remove_slot(lru_idx);
+            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            self.evictions = self.evictions.saturating_add(1);
+            evicted.push(removed.value);
         }
-        self.compact_order_if_needed();
         evicted
     }
 
     pub fn clear(&mut self) -> Vec<V> {
-        let evicted: Vec<V> = self.entries.drain().map(|(_, e)| e.value).collect();
-        self.order.clear();
+        let evicted: Vec<V> = self
+            .slots
+            .drain(..)
+            .flatten()
+            .map(|slot| slot.value)
+            .collect();
+        self.index.clear();
+        self.free_list.clear();
+        self.head = None;
+        self.tail = None;
         self.total_bytes = 0;
         evicted
     }
 
     pub fn stats(&self) -> ImageCacheStats {
         ImageCacheStats {
-            items: self.entries.len(),
+            items: self.index.len(),
             max_items: self.max_items,
             bytes: self.total_bytes,
             max_bytes: self.max_bytes,
@@ -165,14 +181,61 @@ impl<V: Clone> LruStore<V> {
         }
     }
 
-    fn compact_order_if_needed(&mut self) {
-        if self.order.len() > self.entries.len().saturating_mul(4).max(64) {
-            self.order.retain(|(k, seq)| {
-                self.entries
-                    .get(k)
-                    .is_some_and(|entry| entry.touch_seq == *seq)
-            });
+    fn unlink(&mut self, idx: usize) {
+        let (prev, next) = {
+            let slot = self.slots[idx].as_mut().expect("live LRU slot");
+            (slot.prev.take(), slot.next.take())
+        };
+        match prev {
+            Some(p) => {
+                if let Some(ps) = self.slots[p].as_mut() {
+                    ps.next = next;
+                }
+            }
+            None => self.head = next,
         }
+        match next {
+            Some(n) => {
+                if let Some(ns) = self.slots[n].as_mut() {
+                    ns.prev = prev;
+                }
+            }
+            None => self.tail = prev,
+        }
+    }
+
+    fn push_front(&mut self, idx: usize) {
+        let old_head = self.head;
+        {
+            let slot = self.slots[idx].as_mut().expect("live LRU slot");
+            slot.prev = None;
+            slot.next = old_head;
+        }
+        match old_head {
+            Some(h) => {
+                if let Some(hs) = self.slots[h].as_mut() {
+                    hs.prev = Some(idx);
+                }
+            }
+            None => self.tail = Some(idx),
+        }
+        self.head = Some(idx);
+    }
+
+    fn move_to_front(&mut self, idx: usize) {
+        if self.head == Some(idx) {
+            return;
+        }
+        self.unlink(idx);
+        self.push_front(idx);
+    }
+
+    fn remove_slot(&mut self, idx: usize) -> LruSlot<V> {
+        self.unlink(idx);
+        let slot = self.slots[idx].take().expect("live LRU slot");
+        self.index.remove(&slot.key);
+        self.free_list.push(idx);
+        slot
     }
 }
 
@@ -523,6 +586,32 @@ mod tests {
         assert_eq!(evicted2, vec![1]);
         assert_eq!(store.stats().items, 3);
         assert!(store.stats().bytes <= 100);
+    }
+
+    #[test]
+    fn lru_overwrite_reuses_slots_and_preserves_order_after_clear() {
+        let mut store: LruStore<u32> = LruStore::new(100, 2);
+        assert!(store.insert("a".into(), 10, 30).is_empty());
+        assert!(store.insert("b".into(), 20, 30).is_empty());
+        // 既存キー上書きは旧値を返し、evictions を増やさず MRU へ昇格する
+        let prev = store.insert("a".into(), 11, 40);
+        assert_eq!(prev, vec![10]);
+        assert_eq!(store.stats().items, 2);
+        assert_eq!(store.stats().bytes, 70);
+        assert_eq!(store.stats().evictions, 0);
+
+        // "c" 挿入で最古の "b" が追い出され、スロットが再利用される
+        let evicted = store.insert("c".into(), 30, 40);
+        assert_eq!(evicted, vec![20]);
+        assert_eq!(store.get("b"), None);
+        assert_eq!(store.get("a"), Some(11));
+
+        let cleared = store.clear();
+        assert_eq!(cleared.len(), 2);
+        assert_eq!(store.stats().items, 0);
+        assert_eq!(store.stats().bytes, 0);
+        assert!(store.insert("d".into(), 40, 25).is_empty());
+        assert_eq!(store.get("d"), Some(40));
     }
 
     #[test]

@@ -226,6 +226,23 @@ struct ChatPanelState {
     flush_task: Option<Task<()>>,
 }
 
+enum CachedDescSegment {
+    Text(SharedString),
+    Url {
+        text: SharedString,
+        url: SharedString,
+    },
+    Seek {
+        text: SharedString,
+        seconds: f64,
+    },
+}
+
+enum CachedDescLine {
+    Blank,
+    Segments(Vec<CachedDescSegment>),
+}
+
 struct PlayerCardEntry {
     state: PlayerState,
     seek_bar: Entity<SeekBar>,
@@ -236,6 +253,7 @@ struct PlayerCardEntry {
     desc_open: bool,
     desc_loading: bool,
     desc_text: Option<String>,
+    desc_parsed: Option<Vec<CachedDescLine>>,
     desc_error: Option<String>,
     desc_req: u64,
     desc_video_id: String,
@@ -406,6 +424,7 @@ pub struct ShellView {
     bookmark_label_input: Entity<TextInput>,
 
     live_waits: Vec<LiveWait>,
+    live_wait_ids: HashSet<String>,
     live_waits_req: u64,
     tz_offset_minutes: i32,
 
@@ -971,6 +990,7 @@ impl ShellView {
             bookmark_edit: BookmarkEditState::default(),
             bookmark_label_input,
             live_waits: Vec::new(),
+            live_wait_ids: HashSet::new(),
             live_waits_req: 0,
             tz_offset_minutes,
             context_menu: VideoContextMenuState::new(context_menu_input),

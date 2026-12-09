@@ -1,6 +1,5 @@
 //! 再生画面 `/`・プレイヤーカード管理・操作・PiP 整列・購読・概要欄・描画。
 
-use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,7 +27,10 @@ use crate::logic::pip_tile::{pip_tile_geometry, pip_tile_grid, pip_tile_monitor}
 use crate::logic::queue::LoopMode;
 use crate::platform;
 
-use super::{PlayerCardEntry, ShellView, NORMAL_TOAST_DURATION, SETTING_WINDOW_SCREEN};
+use super::{
+    CachedDescLine, CachedDescSegment, PlayerCardEntry, ShellView, NORMAL_TOAST_DURATION,
+    SETTING_WINDOW_SCREEN,
+};
 
 impl ShellView {
     // =========================================================================
@@ -241,6 +243,7 @@ impl ShellView {
                     desc_open: false,
                     desc_loading: false,
                     desc_text: None,
+                    desc_parsed: None,
                     desc_error: None,
                     desc_req: 0,
                     desc_video_id: String::new(),
@@ -671,6 +674,7 @@ impl ShellView {
             entry.desc_req = entry.desc_req.saturating_add(1);
             entry.desc_loading = false;
             entry.desc_text = None;
+            entry.desc_parsed = None;
             entry.desc_error = None;
             entry.desc_video_id.clear();
             cx.notify();
@@ -690,6 +694,7 @@ impl ShellView {
         let req = entry.desc_req;
         entry.desc_loading = true;
         entry.desc_text = None;
+        entry.desc_parsed = None;
         entry.desc_error = None;
         entry.desc_video_id = video_id.clone();
 
@@ -712,7 +717,10 @@ impl ShellView {
                     }
                     entry.desc_loading = false;
                     match res {
-                        Ok(Ok(text)) => entry.desc_text = Some(text),
+                        Ok(Ok(text)) => {
+                            entry.desc_parsed = Some(parse_description_lines(&text));
+                            entry.desc_text = Some(text);
+                        }
                         Ok(Err(e)) => entry.desc_error = Some(e.to_string()),
                         Err(e) => entry.desc_error = Some(e.to_string()),
                     }
@@ -1606,8 +1614,6 @@ impl ShellView {
         }
 
         if entry.related.open {
-            let waiting_ids: HashSet<String> =
-                self.live_waits.iter().map(|w| w.video_id.clone()).collect();
             let active_trigger = match self.context_menu.target.as_ref().map(|t| &t.trigger) {
                 Some(ContextMenuTrigger::ActionButton(k)) => Some(k.as_str()),
                 _ => None,
@@ -1630,7 +1636,7 @@ impl ShellView {
                 &entry.related,
                 &self.image_cache,
                 &self.thumbs,
-                &waiting_ids,
+                &self.live_wait_ids,
                 active_trigger,
                 selected_row,
                 metrics,
@@ -1746,20 +1752,23 @@ impl ShellView {
             );
         }
 
-        for (line_idx, raw_line) in text.split('\n').enumerate() {
-            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-            if line.is_empty() {
-                panel = panel.child(div().h(px(6.0)));
-                continue;
-            }
-            let segs = parse_description(line);
+        let lines = entry.desc_parsed.as_deref().unwrap_or(&[]);
+        for (line_idx, cached_line) in lines.iter().enumerate() {
+            let segs = match cached_line {
+                CachedDescLine::Blank => {
+                    panel = panel.child(div().h(px(6.0)));
+                    continue;
+                }
+                CachedDescLine::Segments(segs) => segs,
+            };
             let mut row = div().flex().flex_wrap().items_center().gap_1().text_xs();
-            for (seg_idx, seg) in segs.into_iter().enumerate() {
+            for (seg_idx, seg) in segs.iter().enumerate() {
                 match seg {
-                    DescSegment::Text(s) => {
-                        row = row.child(div().text_color(theme.fg).child(s));
+                    CachedDescSegment::Text(s) => {
+                        row = row.child(div().text_color(theme.fg).child(s.clone()));
                     }
-                    DescSegment::Url { text: label, url } => {
+                    CachedDescSegment::Url { text: label, url } => {
+                        let url = url.clone();
                         row = row.child(
                             div()
                                 .id((
@@ -1774,13 +1783,14 @@ impl ShellView {
                                         this.push_toast(e, ToastKind::Danger, cx);
                                     }
                                 }))
-                                .child(label),
+                                .child(label.clone()),
                         );
                     }
-                    DescSegment::Seek {
+                    CachedDescSegment::Seek {
                         text: label,
                         seconds,
                     } => {
+                        let seconds = *seconds;
                         row = row.child(
                             div()
                                 .id((
@@ -1800,7 +1810,7 @@ impl ShellView {
                                         cx,
                                     );
                                 }))
-                                .child(label),
+                                .child(label.clone()),
                         );
                     }
                 }
@@ -1810,4 +1820,31 @@ impl ShellView {
 
         panel
     }
+}
+
+fn parse_description_lines(text: &str) -> Vec<CachedDescLine> {
+    text.split('\n')
+        .map(|raw_line| {
+            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            if line.is_empty() {
+                CachedDescLine::Blank
+            } else {
+                let segs = parse_description(line)
+                    .into_iter()
+                    .map(|seg| match seg {
+                        DescSegment::Text(s) => CachedDescSegment::Text(SharedString::from(s)),
+                        DescSegment::Url { text, url } => CachedDescSegment::Url {
+                            text: SharedString::from(text),
+                            url: SharedString::from(url),
+                        },
+                        DescSegment::Seek { text, seconds } => CachedDescSegment::Seek {
+                            text: SharedString::from(text),
+                            seconds,
+                        },
+                    })
+                    .collect();
+                CachedDescLine::Segments(segs)
+            }
+        })
+        .collect()
 }

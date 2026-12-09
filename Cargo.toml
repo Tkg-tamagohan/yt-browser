@@ -2,10 +2,10 @@
 resolver = "2"
 members = ["crates/ytb-core", "crates/ytb-gpui"]
 
-# リリースビルドのサイズ最適化設定
+# リリースビルドのサイズ・速度バランス最適化設定（M1 ≤ 20 MiB 制約下で M3/M6 最速の "s" + "thin" を選定）
 [profile.release]
 codegen-units = 1
-lto = true
-opt-level = "z"
+lto = "thin"
+opt-level = "s"
 panic = "abort"
 strip = true
