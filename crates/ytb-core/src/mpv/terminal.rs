@@ -30,9 +30,16 @@ impl TerminalTracker {
         self.pending_replaces.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// `pending_replaces` を 0 で飽和させて 1 減らし、実際に消費できたら `true` を返す。
+    fn try_consume_replace(&self) -> bool {
+        self.pending_replaces
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+            .is_ok()
+    }
+
     /// replace コマンド自体が失敗したときに予約を取り消す。
     pub(crate) fn cancel_replace(&self) {
-        self.pending_replaces.fetch_sub(1, Ordering::SeqCst);
+        let _ = self.try_consume_replace();
     }
 
     /// `switch` や画質変更で `loadfile ... replace` を発行する直前に呼ぶ（FR-95）。
@@ -85,8 +92,7 @@ impl TerminalTracker {
     /// replace 由来の end-file は消化して false を返す。二重記録はしない。
     pub(crate) fn on_end_file(&self, reason: &str) -> bool {
         let mut ended = lock(&self.ended_reason);
-        if self.pending_replaces.load(Ordering::SeqCst) > 0 {
-            self.pending_replaces.fetch_sub(1, Ordering::SeqCst);
+        if self.try_consume_replace() {
             return false;
         }
         if ended.is_some() {
@@ -314,5 +320,24 @@ mod tests {
         // 新ファイルが同じ末尾位置から再度 EOF になれば終端として受理される
         assert!(t.on_eof());
         assert!(t.completed());
+    }
+
+    /// B-1 回帰テスト: `pending_replaces == 0` の状態から `cancel_replace()` を呼んでも
+    /// `u32::MAX` へアンダーフローせず、後続の終端検出が正常に機能することを検証する。
+    #[test]
+    fn cancel_replace_from_zero_does_not_underflow() {
+        let t = TerminalTracker::default();
+        t.cancel_replace();
+        t.cancel_replace();
+        assert!(t.on_end_file("eof"));
+        assert!(t.completed());
+
+        // prepare_replace 後の cancel_replace 重複でもアンダーフローしない
+        let t = TerminalTracker::default();
+        assert!(t.prepare_replace());
+        t.cancel_replace();
+        t.cancel_replace();
+        assert!(t.on_end_file("error"));
+        assert!(!t.completed());
     }
 }

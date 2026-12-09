@@ -78,6 +78,36 @@ enum ResolveError {
     Db(#[from] DbError),
     #[error("shorts 判定リクエストに失敗: {0}")]
     Shorts(reqwest::Error),
+    #[error("shorts 判定が一時失敗応答を返した: HTTP {0}")]
+    ShortsStatus(reqwest::StatusCode),
+}
+
+impl ResolveError {
+    fn is_rate_limited(&self) -> bool {
+        matches!(self, ResolveError::Tube(te) if te.is_rate_limited())
+            || matches!(
+                self,
+                ResolveError::ShortsStatus(s) if *s == reqwest::StatusCode::TOO_MANY_REQUESTS
+            )
+    }
+}
+
+enum ShortsStatusKind {
+    Short,
+    NotShort,
+    Transient { rate_limited: bool },
+}
+
+fn classify_shorts_status(status: reqwest::StatusCode) -> ShortsStatusKind {
+    if status == reqwest::StatusCode::OK {
+        ShortsStatusKind::Short
+    } else if status.is_redirection() || status == reqwest::StatusCode::NOT_FOUND {
+        ShortsStatusKind::NotShort
+    } else {
+        ShortsStatusKind::Transient {
+            rate_limited: status == reqwest::StatusCode::TOO_MANY_REQUESTS,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -531,7 +561,9 @@ impl ResolverCore {
                     }
                 }
 
-                changed += self.probe_shorts_parallel(shorts_candidates).await;
+                changed += self
+                    .probe_shorts_parallel(shorts_candidates, now_instant, cycle_started)
+                    .await;
 
                 for t in &refresh_targets {
                     match map.get(&t.video_id) {
@@ -604,7 +636,12 @@ impl ResolverCore {
         }
     }
 
-    async fn probe_shorts_parallel(&self, shorts_candidates: Vec<String>) -> usize {
+    async fn probe_shorts_parallel(
+        &self,
+        shorts_candidates: Vec<String>,
+        now_instant: Instant,
+        cycle_started: Instant,
+    ) -> usize {
         if shorts_candidates.is_empty() {
             return 0;
         }
@@ -623,31 +660,46 @@ impl ResolverCore {
             });
         }
         let mut changed = 0usize;
+        let mut saw_rate_limited = false;
         while let Some(joined) = set.join_next().await {
             match joined {
                 Ok((id, Ok(resp))) => {
-                    if resp.status() == reqwest::StatusCode::OK {
-                        match self.db.videos_resolve_kind(&id, "short") {
-                            Ok(did_change) => {
-                                if did_change {
-                                    changed += 1;
+                    let status = resp.status();
+                    match classify_shorts_status(status) {
+                        ShortsStatusKind::Short => {
+                            match self.db.videos_resolve_kind(&id, "short") {
+                                Ok(did_change) => {
+                                    if did_change {
+                                        changed += 1;
+                                    }
+                                    lock(&self.fails).remove(&id);
                                 }
-                                lock(&self.fails).remove(&id);
-                            }
-                            Err(e) => {
-                                *lock(&self.fails).entry(id.clone()).or_insert(0) += 1;
-                                warn!(video_id = %id, error = %e, "short 確定の保存に失敗");
+                                Err(e) => {
+                                    *lock(&self.fails).entry(id.clone()).or_insert(0) += 1;
+                                    warn!(video_id = %id, error = %e, "short 確定の保存に失敗");
+                                }
                             }
                         }
-                    } else {
-                        match self.db.videos_set_kind_state(&id, KIND_RESOLVED) {
-                            Ok(_) => {
-                                lock(&self.fails).remove(&id);
+                        ShortsStatusKind::NotShort => {
+                            match self.db.videos_set_kind_state(&id, KIND_RESOLVED) {
+                                Ok(_) => {
+                                    lock(&self.fails).remove(&id);
+                                }
+                                Err(e) => {
+                                    *lock(&self.fails).entry(id.clone()).or_insert(0) += 1;
+                                    warn!(video_id = %id, error = %e, "非 short 確定の保存に失敗");
+                                }
                             }
-                            Err(e) => {
-                                *lock(&self.fails).entry(id.clone()).or_insert(0) += 1;
-                                warn!(video_id = %id, error = %e, "非 short 確定の保存に失敗");
+                        }
+                        ShortsStatusKind::Transient { rate_limited } => {
+                            if rate_limited {
+                                saw_rate_limited = true;
                             }
+                            *lock(&self.fails).entry(id.clone()).or_insert(0) += 1;
+                            if let Err(e2) = self.db.videos_set_kind_state(&id, KIND_FAILED) {
+                                warn!(error = %e2, "kind 失敗状態の記録に失敗");
+                            }
+                            debug!(video_id = %id, status = %status, "shorts 判定が一時失敗応答を返した");
                         }
                     }
                 }
@@ -662,6 +714,9 @@ impl ResolverCore {
                     warn!(error = %e, "shorts 判定タスクの join に失敗");
                 }
             }
+        }
+        if saw_rate_limited {
+            self.record_rate_limit_at(now_instant + cycle_started.elapsed());
         }
         changed
     }
@@ -695,22 +750,22 @@ impl ResolverCore {
                             self.clear_rate_limit();
                         }
                         Err(e) => {
-                            let is_429 = matches!(
-                                &e,
-                                ResolveError::Tube(te) if te.is_rate_limited()
-                            );
+                            let is_429 = e.is_rate_limited();
+                            let is_shorts_err = matches!(&e, ResolveError::ShortsStatus(_));
+                            if !is_429 || is_shorts_err {
+                                *lock(&self.fails).entry(t.video_id.clone()).or_insert(0) += 1;
+                                if t.needs_kind {
+                                    if let Err(e2) =
+                                        self.db.videos_set_kind_state(&t.video_id, KIND_FAILED)
+                                    {
+                                        warn!(error = %e2, "kind 失敗状態の記録に失敗");
+                                    }
+                                }
+                            }
                             if is_429 {
                                 self.record_rate_limit_at(now_instant + cycle_started.elapsed());
                                 rate_limited = true;
                                 break;
-                            }
-                            *lock(&self.fails).entry(t.video_id.clone()).or_insert(0) += 1;
-                            if t.needs_kind {
-                                if let Err(e2) =
-                                    self.db.videos_set_kind_state(&t.video_id, KIND_FAILED)
-                                {
-                                    warn!(error = %e2, "kind 失敗状態の記録に失敗");
-                                }
                             }
                             debug!(video_id = %t.video_id, error = %e, "遅延解決の試行に失敗");
                         }
@@ -890,9 +945,9 @@ impl ResolverCore {
         changed
     }
 
-    /// shorts 判定の再試行版（仕様決定 V・CH）。先頭応答が 200 なら short。
-    /// それ以外の応答は非 short、通信失敗・タイムアウトは Err（呼び出し側が
-    /// 失敗状態として記録し、次回巡回で再試行する）。
+    /// shorts 判定の再試行版（仕様決定 V・CH）。
+    /// `200` は short、`3xx` / `404` のみ非 short 確定、`429` / `5xx` その他と通信失敗は
+    /// Err（一時失敗として記録し、次回巡回で再試行する）。
     async fn shorts_probe(&self, video_id: &str) -> Result<bool, ResolveError> {
         #[cfg(test)]
         let url = format!("{}{video_id}", self.shorts_base_url);
@@ -905,7 +960,12 @@ impl ResolverCore {
             .send()
             .await
             .map_err(ResolveError::Shorts)?;
-        Ok(resp.status() == reqwest::StatusCode::OK)
+        let status = resp.status();
+        match classify_shorts_status(status) {
+            ShortsStatusKind::Short => Ok(true),
+            ShortsStatusKind::NotShort => Ok(false),
+            ShortsStatusKind::Transient { .. } => Err(ResolveError::ShortsStatus(status)),
+        }
     }
 }
 

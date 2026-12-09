@@ -278,3 +278,79 @@ async fn p2a_03_feed_poller_idle_wake_and_max_sleep_cap() {
     shutdown.cancel();
     handle.await.unwrap();
 }
+
+/// B-3 回帰テスト: RSS 応答が 4 MiB 上限を超える場合は `FeedError::ResponseTooLarge` を返す。
+#[tokio::test]
+async fn fetch_feed_rejects_oversized_response() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 4194305\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+        }
+    });
+
+    let clients = crate::util::http::HttpClients::new().unwrap();
+    let err = match fetch_feed_from_url(
+        &clients.standard,
+        &format!("http://{addr}/feeds/videos.xml"),
+        "UCtest000000000000000001",
+        None,
+        None,
+    )
+    .await
+    {
+        Ok(_) => panic!("expected ResponseTooLarge error"),
+        Err(e) => e,
+    };
+    assert!(matches!(
+        err,
+        FeedError::ResponseTooLarge {
+            limit: MAX_FEED_BODY_BYTES
+        }
+    ));
+}
+
+/// B-10 回帰テスト: `channel_get` の一時 DB `Err` 時に `sched` を削除せず `next_at` を
+/// `DB_RETRY_WAIT` 先送りし、`next_sleep_duration` が 0 ビジーループにならないことを検証する。
+#[tokio::test(start_paused = true)]
+async fn b10_feed_db_err_defers_next_at_and_avoids_busy_loop() {
+    use std::sync::atomic::Ordering;
+
+    let db = Db::connect_in_memory().unwrap();
+    let ch = "UCb10feed000000000000001";
+    db.feed_subscribe(&crate::db::SubscribeArgs {
+        channel_id: ch,
+        title: "Test Ch",
+        thumbnail_url: None,
+        category_id: None,
+        entries: &[],
+        etag: None,
+        last_modified: None,
+    })
+    .unwrap();
+
+    let poller = FeedPoller::new_test(db);
+    poller.test_fail_channel_get.store(true, Ordering::SeqCst);
+
+    // 失敗時は sched へエントリを保持したまま next_at を DB_RETRY_WAIT へ先送りする
+    poller.poll_due().await;
+    assert_eq!(poller.test_poll_count.load(Ordering::SeqCst), 0);
+    assert!(lock(&poller.sched).contains_key(ch));
+    let wait = poller
+        .next_sleep_duration(Instant::now())
+        .expect("target should still be scheduled");
+    assert!(
+        wait > Duration::from_secs(20) && wait <= DB_RETRY_WAIT,
+        "expected deferred wait around DB_RETRY_WAIT, got {wait:?}"
+    );
+}

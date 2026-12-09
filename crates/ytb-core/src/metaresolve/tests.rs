@@ -470,10 +470,15 @@ async fn spawn_ytapi_and_shorts_mocks(
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
                 }
-                let resp = if status == 200 {
-                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                } else {
-                    "HTTP/1.1 303 See Other\r\nLocation: /watch\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                let resp = match status {
+                    200 => "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    303 => "HTTP/1.1 303 See Other\r\nLocation: /watch\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    404 => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    429 => "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    500 => "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    other => format!(
+                        "HTTP/1.1 {other} Status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    ),
                 };
                 let _ = stream.write_all(resp.as_bytes()).await;
                 let _ = stream.shutdown().await;
@@ -1432,4 +1437,206 @@ async fn p2a_05_meta_resolver_idle_wake_and_max_sleep_cap() {
 
     shutdown.cancel();
     handle.await.unwrap();
+}
+
+/// B-6 回帰テスト: Shorts 判定で `200` は short、`3xx`/`404` のみ非 short 確定 (`KIND_RESOLVED`)、
+/// `429`/`5xx` は一時失敗 (`KIND_FAILED`, `fails` 加算) とし、429 受信時は `record_rate_limit_at` クールダウンへ
+/// 連動することを `probe_shorts_parallel`（ytapi 経路）および `shorts_probe`（InnerTube 経路）双方で検証する。
+#[tokio::test]
+async fn shorts_probe_429_and_5xx_are_transient_not_resolved_and_429_triggers_cooldown() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let db = Db::connect_in_memory().unwrap();
+    let ch = "UCb6test000000000000001";
+    let now_ms = 1_795_767_000_000i64;
+    let videos = [
+        ("sh_200_001", "Short 200"),
+        ("sh_303_001", "NotShort 303"),
+        ("sh_404_001", "NotShort 404"),
+        ("sh_500_001", "Err 500"),
+        ("sh_429_001", "Err 429"),
+    ];
+    let entries: Vec<crate::db::NewVideo<'_>> = videos
+        .iter()
+        .map(|(id, title)| crate::db::NewVideo {
+            video_id: id,
+            channel_id: ch,
+            channel_title: "CH",
+            title,
+            thumbnail_url: None,
+            published_at: None,
+            kind: "video",
+        })
+        .collect();
+    db.feed_subscribe(&crate::db::SubscribeArgs {
+        channel_id: ch,
+        title: "CH",
+        thumbnail_url: None,
+        category_id: None,
+        entries: &entries,
+        etag: None,
+        last_modified: None,
+    })
+    .unwrap();
+
+    // 1) probe_shorts_parallel 経路 (ytapi)
+    let (yt_base, sh_base, _, yt_srv, sh_srv) = spawn_ytapi_and_shorts_mocks(
+        |_| {
+            (
+                200,
+                r#"{"items":[
+                    {"id":"sh_200_001","snippet":{"title":"Short 200","publishedAt":"2026-11-27T10:00:00Z","description":"ok","liveBroadcastContent":"none"},"contentDetails":{"duration":"PT45S"}},
+                    {"id":"sh_303_001","snippet":{"title":"NotShort 303","publishedAt":"2026-11-27T10:00:00Z","description":"ok","liveBroadcastContent":"none"},"contentDetails":{"duration":"PT45S"}},
+                    {"id":"sh_404_001","snippet":{"title":"NotShort 404","publishedAt":"2026-11-27T10:00:00Z","description":"ok","liveBroadcastContent":"none"},"contentDetails":{"duration":"PT45S"}},
+                    {"id":"sh_500_001","snippet":{"title":"Err 500","publishedAt":"2026-11-27T10:00:00Z","description":"ok","liveBroadcastContent":"none"},"contentDetails":{"duration":"PT45S"}},
+                    {"id":"sh_429_001","snippet":{"title":"Err 429","publishedAt":"2026-11-27T10:00:00Z","description":"ok","liveBroadcastContent":"none"},"contentDetails":{"duration":"PT45S"}}
+                ]}"#.to_string(),
+            )
+        },
+        |line| {
+            let status = if line.contains("sh_200_001") {
+                200
+            } else if line.contains("sh_303_001") {
+                303
+            } else if line.contains("sh_404_001") {
+                404
+            } else if line.contains("sh_500_001") {
+                500
+            } else if line.contains("sh_429_001") {
+                429
+            } else {
+                404
+            };
+            (status, Duration::ZERO)
+        },
+    )
+    .await;
+
+    let ytapi = Arc::new(YtApi::with_test_base_url(
+        Some("AIzaSyB6_TEST".to_string()),
+        yt_base,
+    ));
+    let tube = Arc::new(InnerTube::with_test_urls(
+        "http://127.0.0.1:9/watch".to_string(),
+        "http://127.0.0.1:9/api".to_string(),
+        Duration::from_millis(100),
+    ));
+    let core = ResolverCore::new(db.clone(), ytapi, tube).with_test_shorts_base_url(sh_base);
+    let t0 = Instant::now();
+    let changed = core.resolve_once(t0, now_ms).await;
+    assert!(changed >= 1);
+    assert!(core.is_rate_limited_at(t0 + Duration::from_secs(299)));
+
+    let feed_items = db
+        .feed_list_filtered(&crate::model::FeedFilter::default(), true, 20, |_| true)
+        .unwrap();
+    let kind_state_of = |vid: &str| -> (String, i64) {
+        let kind = feed_items
+            .iter()
+            .find(|i| i.video_id == vid)
+            .unwrap()
+            .kind
+            .clone();
+        let (_, _, kind_state) = db.videos_test_meta_state(vid).unwrap();
+        (kind, kind_state)
+    };
+    assert_eq!(
+        kind_state_of("sh_200_001"),
+        ("short".to_string(), KIND_RESOLVED)
+    );
+    assert_eq!(
+        kind_state_of("sh_303_001"),
+        ("video".to_string(), KIND_RESOLVED)
+    );
+    assert_eq!(
+        kind_state_of("sh_404_001"),
+        ("video".to_string(), KIND_RESOLVED)
+    );
+    assert_eq!(
+        kind_state_of("sh_500_001"),
+        ("video".to_string(), KIND_FAILED)
+    );
+    assert_eq!(
+        kind_state_of("sh_429_001"),
+        ("video".to_string(), KIND_FAILED)
+    );
+    assert_eq!(lock(&core.fails).get("sh_500_001").copied(), Some(1));
+    assert_eq!(lock(&core.fails).get("sh_429_001").copied(), Some(1));
+    assert!(!lock(&core.fails).contains_key("sh_303_001"));
+    assert!(!lock(&core.fails).contains_key("sh_404_001"));
+
+    yt_srv.abort();
+    sh_srv.abort();
+
+    // 2) InnerTube 経路 (shorts_probe -> 429 で rate_limit 連動 + KIND_FAILED + fails 加算)
+    let db2 = Db::connect_in_memory().unwrap();
+    db2.feed_subscribe(&crate::db::SubscribeArgs {
+        channel_id: ch,
+        title: "CH",
+        thumbnail_url: None,
+        category_id: None,
+        entries: &[crate::db::NewVideo {
+            video_id: "sh_it_429",
+            channel_id: ch,
+            channel_title: "CH",
+            title: "IT Shorts 429",
+            thumbnail_url: None,
+            published_at: None,
+            kind: "video",
+        }],
+        etag: None,
+        last_modified: None,
+    })
+    .unwrap();
+
+    let it_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let it_addr = it_listener.local_addr().unwrap();
+    let it_srv = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = it_listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let body = if req.starts_with("GET /watch") {
+                r#"<html>"INNERTUBE_API_KEY":"k1","INNERTUBE_CONTEXT_CLIENT_VERSION":"1.0","VISITOR_DATA":"v1"</html>"#
+            } else {
+                r#"{"videoDetails":{"shortDescription":"ok"},"microformat":{"playerMicroformatRenderer":{"publishDate":"2026-11-27T10:00:00Z"}}}"#
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let sh429_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sh429_addr = sh429_listener.local_addr().unwrap();
+    let sh429_srv = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = sh429_listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+        }
+    });
+
+    let tube2 = Arc::new(InnerTube::with_test_urls(
+        format!("http://{it_addr}/watch"),
+        format!("http://{it_addr}/api"),
+        Duration::from_secs(2),
+    ));
+    let core2 = ResolverCore::new(db2.clone(), Arc::new(YtApi::new(None)), tube2)
+        .with_test_shorts_base_url(format!("http://{sh429_addr}/shorts/"));
+    let t1 = Instant::now();
+    let _ = core2.resolve_once(t1, now_ms).await;
+    assert!(core2.is_rate_limited_at(t1 + Duration::from_secs(299)));
+    assert_eq!(lock(&core2.fails).get("sh_it_429").copied(), Some(1));
+    let (_, _, ks) = db2.videos_test_meta_state("sh_it_429").unwrap();
+    assert_eq!(ks, KIND_FAILED);
+
+    it_srv.abort();
+    sh429_srv.abort();
 }

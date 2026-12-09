@@ -11,9 +11,14 @@ use serde_json::{json, Value};
 use thiserror::Error;
 
 use crate::model::{BroadcastStatus, MetaSnapshot, SearchResult, VideoRef};
+use crate::util::http::{read_bounded_bytes, read_bounded_text, BoundedReadError};
 use crate::util::{iso8601_ms, iso_utc, lock};
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+/// watch ページ HTML / `ytcfg` 応答の上限（16 MiB、CWE-400 対策）。
+const MAX_HTML_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// InnerTube JSON 応答の上限（8 MiB、CWE-400 対策）。
+const MAX_JSON_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 /// ytcfg の取得元。どの watch ページでも同じ値が入るため固定動画で取得する。
 const YTCFG_URL: &str = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
@@ -23,12 +28,23 @@ const API_BASE: &str = "https://www.youtube.com/youtubei/v1";
 pub enum InnerTubeError {
     #[error("InnerTube への接続に失敗: {0}")]
     Http(#[from] reqwest::Error),
+    #[error("InnerTube の応答サイズが上限 ({limit} バイト) を超えました")]
+    ResponseTooLarge { limit: usize },
     #[error("InnerTube の応答解析に失敗: {0}")]
     Json(#[from] serde_json::Error),
     #[error("InnerTube がエラー応答を返した: {0}")]
     Status(reqwest::StatusCode),
     #[error("watch ページから {0} を抽出できなかった")]
     CfgMissing(&'static str),
+}
+
+impl From<BoundedReadError> for InnerTubeError {
+    fn from(err: BoundedReadError) -> Self {
+        match err {
+            BoundedReadError::Http(e) => InnerTubeError::Http(e),
+            BoundedReadError::TooLarge { limit, .. } => InnerTubeError::ResponseTooLarge { limit },
+        }
+    }
 }
 
 impl InnerTubeError {
@@ -148,10 +164,13 @@ impl InnerTube {
             .timeout(self.timeout)
             .send()
             .await?;
-        let status = resp.status().as_u16();
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(InnerTubeError::Status(status));
+        }
         let content_len = resp.content_length();
-        let html = resp.text().await?;
-        crate::util::perf::log_http_rx("innertube_cfg", status, content_len, html.len());
+        let html = read_bounded_text(resp, MAX_HTML_BODY_BYTES).await?;
+        crate::util::perf::log_http_rx("innertube_cfg", status.as_u16(), content_len, html.len());
         let cfg = Self::extract_cfg(&html)?;
         *lock(&self.cfg) = Some(cfg.clone());
         Ok(cfg)
@@ -176,7 +195,7 @@ impl InnerTube {
             if res.status().is_success() {
                 let status = res.status().as_u16();
                 let content_len = res.content_length();
-                let bytes = res.bytes().await?;
+                let bytes = read_bounded_bytes(res, MAX_JSON_BODY_BYTES).await?;
                 if crate::util::perf::enabled() {
                     crate::util::perf::log_http_rx(
                         &format!("innertube_{endpoint}"),
@@ -257,11 +276,18 @@ impl InnerTube {
     /// 指定動画の watch ページ HTML を取得する（チャットの初期継続トークン用）。
     pub async fn watch_html(&self, video_id: &str) -> Result<String, InnerTubeError> {
         let url = format!("https://www.youtube.com/watch?v={video_id}");
-        let resp = self.client.get(&url).timeout(self.timeout).send().await?;
-        let status = resp.status().as_u16();
+        self.fetch_watch_html_url(&url).await
+    }
+
+    async fn fetch_watch_html_url(&self, url: &str) -> Result<String, InnerTubeError> {
+        let resp = self.client.get(url).timeout(self.timeout).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(InnerTubeError::Status(status));
+        }
         let content_len = resp.content_length();
-        let html = resp.text().await?;
-        crate::util::perf::log_http_rx("innertube_watch", status, content_len, html.len());
+        let html = read_bounded_text(resp, MAX_HTML_BODY_BYTES).await?;
+        crate::util::perf::log_http_rx("innertube_watch", status.as_u16(), content_len, html.len());
         Ok(html)
     }
 
@@ -814,7 +840,10 @@ fn parse_length_text(s: &str) -> Option<i64> {
     let mut any = false;
     for part in s.split(':') {
         let n: i64 = part.trim().parse().ok()?;
-        total = total * 60 + n;
+        if n < 0 {
+            return None;
+        }
+        total = total.checked_mul(60)?.checked_add(n)?;
         any = true;
     }
     any.then_some(total)

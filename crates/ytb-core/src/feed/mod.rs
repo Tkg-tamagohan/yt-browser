@@ -17,6 +17,7 @@ use tokio::time::Instant;
 use crate::db::{Db, PollTarget};
 use crate::model::{FeedNewItems, FeedReadUpdated, FeedStatus};
 use crate::ports::{emit_event, EventSink, NotifierPort};
+use crate::util::http::{read_bounded_text, BoundedReadError};
 use crate::util::{lock, ShutdownToken};
 
 /// 新規動画投入時にメタ遅延解決ワーカーを起こすためのコールバック型。
@@ -25,6 +26,8 @@ pub type MetaWakeHook = Arc<dyn Fn() + Send + Sync>;
 
 /// チャンネル RSS のエンドポイント（`?channel_id=` を後置）。
 const FEED_URL: &str = "https://www.youtube.com/feeds/videos.xml";
+/// チャンネル RSS 応答の上限（4 MiB、CWE-400 対策）。
+const MAX_FEED_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// 1 回の取得の上限時間。
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 /// DB 読み取り一時失敗時の再試行間隔。
@@ -96,6 +99,8 @@ fn on_off_enabled(value: Option<String>) -> bool {
 pub enum FeedError {
     #[error("フィード取得で HTTP エラー: {0}")]
     Http(#[from] reqwest::Error),
+    #[error("フィード応答サイズが上限 ({limit} バイト) を超えました")]
+    ResponseTooLarge { limit: usize },
     #[error("フィード応答が異常: status {0}")]
     Status(u16),
     #[error("チャンネルが見つからないか RSS を提供していない")]
@@ -104,6 +109,15 @@ pub enum FeedError {
     Parse(String),
     #[error("db: {0}")]
     Db(#[from] crate::db::DbError),
+}
+
+impl From<BoundedReadError> for FeedError {
+    fn from(err: BoundedReadError) -> Self {
+        match err {
+            BoundedReadError::Http(e) => FeedError::Http(e),
+            BoundedReadError::TooLarge { limit, .. } => FeedError::ResponseTooLarge { limit },
+        }
+    }
 }
 
 /// RSS の `<entry>` 1 件分。
@@ -233,8 +247,18 @@ pub async fn fetch_feed(
     etag: Option<&str>,
     last_modified: Option<&str>,
 ) -> Result<FetchOutcome, FeedError> {
+    fetch_feed_from_url(client, FEED_URL, channel_id, etag, last_modified).await
+}
+
+async fn fetch_feed_from_url(
+    client: &reqwest::Client,
+    base_url: &str,
+    channel_id: &str,
+    etag: Option<&str>,
+    last_modified: Option<&str>,
+) -> Result<FetchOutcome, FeedError> {
     let mut req = client
-        .get(FEED_URL)
+        .get(base_url)
         .query(&[("channel_id", channel_id)])
         .timeout(HTTP_TIMEOUT);
     if let Some(v) = etag {
@@ -265,7 +289,7 @@ pub async fn fetch_feed(
         .get(reqwest::header::LAST_MODIFIED)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
-    let body = resp.text().await?;
+    let body = read_bounded_text(resp, MAX_FEED_BODY_BYTES).await?;
     crate::util::perf::log_http_rx("feed_rss", status.as_u16(), content_len, body.len());
     Ok(FetchOutcome::Parsed {
         feed: parse_atom(&body)?,
@@ -327,6 +351,8 @@ pub struct FeedPoller {
     #[cfg(test)]
     test_skip_http: bool,
     #[cfg(test)]
+    test_fail_channel_get: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
     test_wake_count: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     test_poll_count: std::sync::atomic::AtomicUsize,
@@ -355,6 +381,8 @@ impl FeedPoller {
             #[cfg(test)]
             test_skip_http: false,
             #[cfg(test)]
+            test_fail_channel_get: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
             test_wake_count: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             test_poll_count: std::sync::atomic::AtomicUsize::new(0),
@@ -374,6 +402,7 @@ impl FeedPoller {
             sched: Mutex::new(HashMap::new()),
             wake: Notify::new(),
             test_skip_http: true,
+            test_fail_channel_get: std::sync::atomic::AtomicBool::new(false),
             test_wake_count: std::sync::atomic::AtomicUsize::new(0),
             test_poll_count: std::sync::atomic::AtomicUsize::new(0),
         })
@@ -514,6 +543,20 @@ impl FeedPoller {
         Some(min_wait.min(MAX_SLEEP))
     }
 
+    fn get_channel_for_poll(
+        &self,
+        channel_id: &str,
+    ) -> Result<Option<crate::model::Channel>, crate::db::DbError> {
+        #[cfg(test)]
+        if self
+            .test_fail_channel_get
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(crate::db::DbError::Poisoned);
+        }
+        self.db.channel_get(channel_id)
+    }
+
     /// 期限の来たチャンネルをすべて処理する。戻り値は新着件数の合計。
     pub async fn poll_due(&self) {
         let targets = match self.db.channel_poll_targets() {
@@ -534,9 +577,24 @@ impl FeedPoller {
         let mut new_total = 0usize;
         for t in due {
             // ポーリング中に購読解除される場合に備えて、処理直前に存在を確認する
-            if self.db.channel_get(&t.channel_id).ok().flatten().is_none() {
-                lock(&self.sched).remove(&t.channel_id);
-                continue;
+            match self.get_channel_for_poll(&t.channel_id) {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    lock(&self.sched).remove(&t.channel_id);
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        channel_id = %t.channel_id,
+                        error = %e,
+                        "購読チャンネルの存在確認に失敗したため再試行へ先送りします"
+                    );
+                    lock(&self.sched)
+                        .entry(t.channel_id.clone())
+                        .or_default()
+                        .next_at = Instant::now() + DB_RETRY_WAIT;
+                    continue;
+                }
             }
             new_total += self.poll_one(&t).await;
         }
