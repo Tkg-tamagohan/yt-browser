@@ -24,6 +24,98 @@ pub fn make_decoder(cx: &App) -> ImageDecoder {
     })
 }
 
+/// サムネイル縮小デコード後の目標幅（16:9・高 DPI の 2x 描画を想定した 320x180）。
+pub const THUMB_TARGET_WIDTH: u32 = 320;
+/// サムネイル縮小デコード後の目標高さ（16:9・高 DPI の 2x 描画を想定した 320x180）。
+pub const THUMB_TARGET_HEIGHT: u32 = 180;
+/// サムネイル元画像の許容最大幅・高さ（ピクセル爆弾対策）。
+pub const MAX_THUMB_SOURCE_DIM: u32 = 4096;
+/// サムネイルデコード時の最大メモリ割当上限（64 MiB、ピクセル爆弾対策）。
+pub const MAX_THUMB_DECODE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
+
+/// 任意アスペクト比の画像寸法から中央 16:9 クロップ矩形 `(x, y, width, height)` を計算する。
+///
+/// 4:3 レターボックス画像の上下黒帯や超横長画像の左右余白を整数演算のみで除去する。
+pub fn compute_16_9_center_crop(src_w: u32, src_h: u32) -> Result<(u32, u32, u32, u32), String> {
+    if src_w == 0 || src_h == 0 {
+        return Err(format!("invalid image dimensions: {src_w}x{src_h}"));
+    }
+    let lhs = src_w as u64 * 9;
+    let rhs = src_h as u64 * 16;
+    if lhs == rhs {
+        Ok((0, 0, src_w, src_h))
+    } else if lhs < rhs {
+        let crop_w = src_w;
+        let crop_h = ((src_w as u64 * 9 + 8) / 16).clamp(1, src_h as u64) as u32;
+        let x = 0;
+        let y = (src_h - crop_h) / 2;
+        Ok((x, y, crop_w, crop_h))
+    } else {
+        let crop_h = src_h;
+        let crop_w = ((src_h as u64 * 16 + 4) / 9).clamp(1, src_w as u64) as u32;
+        let x = (src_w - crop_w) / 2;
+        let y = 0;
+        Ok((x, y, crop_w, crop_h))
+    }
+}
+
+/// ラスタ形式のサムネイル画像をデコードし、中央 16:9 クロップ・必要時縮小・BGRA 変換を行う。
+pub fn decode_thumbnail_image(img: &Image) -> Result<Arc<RenderImage>, String> {
+    let fmt = match img.format() {
+        ImageFormat::Png => image::ImageFormat::Png,
+        ImageFormat::Jpeg => image::ImageFormat::Jpeg,
+        ImageFormat::Webp => image::ImageFormat::WebP,
+        ImageFormat::Gif => image::ImageFormat::Gif,
+        ImageFormat::Bmp => image::ImageFormat::Bmp,
+        other => return Err(format!("unsupported thumbnail image format: {other:?}")),
+    };
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_THUMB_SOURCE_DIM);
+    limits.max_image_height = Some(MAX_THUMB_SOURCE_DIM);
+    limits.max_alloc = Some(MAX_THUMB_DECODE_ALLOC_BYTES);
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(img.bytes()), fmt);
+    reader.limits(limits);
+    let decoded = reader
+        .decode()
+        .map_err(|e| format!("thumbnail decode failed: {e}"))?;
+    let (src_w, src_h) = (decoded.width(), decoded.height());
+    let (x, y, cw, ch) = compute_16_9_center_crop(src_w, src_h)?;
+    let mut rgba = if cw > THUMB_TARGET_WIDTH || ch > THUMB_TARGET_HEIGHT {
+        let view = image::imageops::crop_imm(&decoded, x, y, cw, ch);
+        image::imageops::resize(
+            &*view,
+            THUMB_TARGET_WIDTH,
+            THUMB_TARGET_HEIGHT,
+            image::imageops::FilterType::CatmullRom,
+        )
+    } else if x == 0 && y == 0 && cw == src_w && ch == src_h {
+        decoded.into_rgba8()
+    } else {
+        image::imageops::crop_imm(&decoded, x, y, cw, ch).to_image()
+    };
+    // GPUI の RenderImage は BGRA8 前提のため R と B を入れ替える
+    for px in rgba.pixels_mut() {
+        px.0.swap(0, 2);
+    }
+    Ok(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
+}
+
+/// サムネイル用のスレッド安全な画像デコーダを生成する。
+///
+/// ラスタ形式（PNG/JPEG/WebP/GIF/BMP）は 16:9 中央クロップ付きでデコードし、
+/// SVG 等の非ラスタ形式は汎用デコーダ（`make_decoder`）へフォールバックする。
+pub fn make_thumbnail_decoder(cx: &App) -> ImageDecoder {
+    let fallback = make_decoder(cx);
+    Arc::new(move |img: &Image| match img.format() {
+        ImageFormat::Png
+        | ImageFormat::Jpeg
+        | ImageFormat::Webp
+        | ImageFormat::Gif
+        | ImageFormat::Bmp => decode_thumbnail_image(img),
+        _ => fallback(img),
+    })
+}
+
 /// 画像キャッシュの既定制限値。
 #[derive(Clone, Copy, Debug)]
 pub struct ImageCacheConfig {
@@ -709,5 +801,150 @@ mod tests {
         assert!(retry_res.unwrap_err().contains("404"));
 
         let _ = server.await;
+    }
+
+    /// 上下黒帯（レターボックス）付きの 24bit BMP をテスト用に生成する。
+    fn generate_letterboxed_bmp(
+        width: u32,
+        height: u32,
+        bar_height: u32,
+        r: u8,
+        g: u8,
+        b: u8,
+    ) -> Vec<u8> {
+        let row_stride = (width as usize * 3).div_ceil(4) * 4;
+        let pixel_data_size = row_stride * height as usize;
+        let file_size = 54 + pixel_data_size;
+        let mut out = Vec::with_capacity(file_size);
+        out.extend_from_slice(b"BM");
+        out.extend_from_slice(&(file_size as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&54u32.to_le_bytes());
+        out.extend_from_slice(&40u32.to_le_bytes());
+        out.extend_from_slice(&(width as i32).to_le_bytes());
+        out.extend_from_slice(&(height as i32).to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&24u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(pixel_data_size as u32).to_le_bytes());
+        out.extend_from_slice(&2835u32.to_le_bytes());
+        out.extend_from_slice(&2835u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let pad = row_stride - (width as usize * 3);
+        // BMP は下から上へ格納される（row 0 が最下行）
+        for row in 0..height {
+            let is_bar = row < bar_height || row >= height.saturating_sub(bar_height);
+            let (pr, pg, pb) = if is_bar { (0, 0, 0) } else { (r, g, b) };
+            for _ in 0..width {
+                out.push(pb);
+                out.push(pg);
+                out.push(pr);
+            }
+            out.resize(out.len() + pad, 0);
+        }
+        out
+    }
+
+    #[test]
+    fn crop_16_9_handles_standard_extreme_and_invalid_sizes() {
+        assert_eq!(compute_16_9_center_crop(1280, 720), Ok((0, 0, 1280, 720)));
+        assert_eq!(compute_16_9_center_crop(480, 360), Ok((0, 45, 480, 270)));
+        assert_eq!(compute_16_9_center_crop(640, 480), Ok((0, 60, 640, 360)));
+        assert_eq!(compute_16_9_center_crop(120, 90), Ok((0, 11, 120, 68)));
+        assert_eq!(compute_16_9_center_crop(1, 1), Ok((0, 0, 1, 1)));
+        assert_eq!(compute_16_9_center_crop(10, 1000), Ok((0, 497, 10, 6)));
+        assert_eq!(
+            compute_16_9_center_crop(2560, 1080),
+            Ok((320, 0, 1920, 1080))
+        );
+        assert_eq!(compute_16_9_center_crop(1000, 10), Ok((491, 0, 18, 10)));
+        assert!(compute_16_9_center_crop(0, 10).is_err());
+        assert!(compute_16_9_center_crop(10, 0).is_err());
+    }
+
+    #[test]
+    fn thumbnail_decoder_strips_4_3_bars_swaps_bgra_and_avoids_upscale() {
+        // 1. 480x360 BMP（上下 45px 黒帯・中央 RGB=(220, 110, 40)）→ 黒帯除去＋320x180 縮小＋BGRA 変換
+        let bmp_4_3 = generate_letterboxed_bmp(480, 360, 45, 220, 110, 40);
+        let img_4_3 = Image::from_bytes(ImageFormat::Bmp, bmp_4_3);
+        let render_4_3 = decode_thumbnail_image(&img_4_3).expect("480x360 decode");
+        let size_4_3 = render_4_3.size(0);
+        assert_eq!(size_4_3.width.0, THUMB_TARGET_WIDTH as i32);
+        assert_eq!(size_4_3.height.0, THUMB_TARGET_HEIGHT as i32);
+        let bytes_4_3 = render_4_3.as_bytes(0).expect("480x360 bytes");
+        // 先頭行・中央・末尾行のいずれも黒帯ではなく BGRA=(40, 110, 220, 255) であること
+        let expected_bgra = [40u8, 110, 220, 255];
+        assert_eq!(&bytes_4_3[0..4], &expected_bgra);
+        let center_offset = ((90 * THUMB_TARGET_WIDTH + 160) * 4) as usize;
+        assert_eq!(&bytes_4_3[center_offset..center_offset + 4], &expected_bgra);
+        let last_offset = bytes_4_3.len() - 4;
+        assert_eq!(&bytes_4_3[last_offset..last_offset + 4], &expected_bgra);
+
+        // 2. 1280x720 → 320x180 縮小
+        let bmp_hd = generate_solid_bmp(1280, 720, 10, 20, 30);
+        let render_hd =
+            decode_thumbnail_image(&Image::from_bytes(ImageFormat::Bmp, bmp_hd)).expect("hd");
+        assert_eq!(render_hd.size(0).width.0, THUMB_TARGET_WIDTH as i32);
+        assert_eq!(render_hd.size(0).height.0, THUMB_TARGET_HEIGHT as i32);
+
+        // 3. 160x120 → 160x90（拡大抑止）
+        let bmp_small = generate_solid_bmp(160, 120, 200, 100, 50);
+        let render_small =
+            decode_thumbnail_image(&Image::from_bytes(ImageFormat::Bmp, bmp_small)).expect("small");
+        assert_eq!(render_small.size(0).width.0, 160);
+        assert_eq!(render_small.size(0).height.0, 90);
+        let bytes_small = render_small.as_bytes(0).expect("small bytes");
+        assert_eq!(&bytes_small[0..4], &[50, 100, 200, 255]);
+
+        // 4. 1x1 → 1x1 維持
+        let bmp_1x1 = generate_solid_bmp(1, 1, 15, 25, 35);
+        let render_1x1 =
+            decode_thumbnail_image(&Image::from_bytes(ImageFormat::Bmp, bmp_1x1)).expect("1x1");
+        assert_eq!(render_1x1.size(0).width.0, 1);
+        assert_eq!(render_1x1.size(0).height.0, 1);
+        let bytes_1x1 = render_1x1.as_bytes(0).expect("1x1 bytes");
+        assert_eq!(bytes_1x1, &[35, 25, 15, 255]);
+    }
+
+    #[test]
+    fn thumbnail_decoder_enforces_dimension_limits_and_preserves_exact_16_9_small() {
+        // THUMB-01: 縮小不要かつ 16:9 完全一致（320x180）はクロップ複製なしでそのまま BGRA 変換される
+        let bmp_exact = generate_solid_bmp(THUMB_TARGET_WIDTH, THUMB_TARGET_HEIGHT, 180, 90, 45);
+        let render_exact = decode_thumbnail_image(&Image::from_bytes(ImageFormat::Bmp, bmp_exact))
+            .expect("320x180 exact decode");
+        assert_eq!(render_exact.size(0).width.0, THUMB_TARGET_WIDTH as i32);
+        assert_eq!(render_exact.size(0).height.0, THUMB_TARGET_HEIGHT as i32);
+        let bytes_exact = render_exact.as_bytes(0).expect("320x180 bytes");
+        assert_eq!(&bytes_exact[0..4], &[45, 90, 180, 255]);
+        let last_offset = bytes_exact.len() - 4;
+        assert_eq!(
+            &bytes_exact[last_offset..last_offset + 4],
+            &[45, 90, 180, 255]
+        );
+
+        // THUMB-02: MAX_THUMB_SOURCE_DIM 境界内（4096x1）は許容される
+        let bmp_max_w = generate_solid_bmp(MAX_THUMB_SOURCE_DIM, 1, 12, 34, 56);
+        let render_max_w = decode_thumbnail_image(&Image::from_bytes(ImageFormat::Bmp, bmp_max_w))
+            .expect("4096x1 within limit");
+        assert_eq!(render_max_w.size(0).height.0, 1);
+
+        // THUMB-03: 幅超過（4097x1）はデコード制限で Err 拒否される
+        let bmp_over_w = generate_solid_bmp(MAX_THUMB_SOURCE_DIM + 1, 1, 1, 2, 3);
+        let err_over_w = decode_thumbnail_image(&Image::from_bytes(ImageFormat::Bmp, bmp_over_w))
+            .expect_err("4097x1 must be rejected");
+        assert!(
+            err_over_w.contains("thumbnail decode failed"),
+            "unexpected error: {err_over_w}"
+        );
+
+        // THUMB-04: 高さ超過（1x4097）はデコード制限で Err 拒否される
+        let bmp_over_h = generate_solid_bmp(1, MAX_THUMB_SOURCE_DIM + 1, 1, 2, 3);
+        let err_over_h = decode_thumbnail_image(&Image::from_bytes(ImageFormat::Bmp, bmp_over_h))
+            .expect_err("1x4097 must be rejected");
+        assert!(
+            err_over_h.contains("thumbnail decode failed"),
+            "unexpected error: {err_over_h}"
+        );
     }
 }

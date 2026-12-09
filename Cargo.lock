@@ -6310,6 +6310,7 @@ version = "0.15.0"
 dependencies = [
  "embed-resource",
  "gpui",
+ "image",
  "open",
  "reqwest",
  "serde",

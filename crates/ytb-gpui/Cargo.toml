@@ -22,6 +22,14 @@ gpui = { version = "=0.2.2", default-features = false, features = [
   "font-kit",
   "windows-manifest",
 ] }
+# gpui 0.2.2 が既に依存している image 0.25.10（MIT OR Apache-2.0）を共用し、Cargo.lock 推移依存増 0 を維持する。
+image = { version = "0.25", default-features = false, features = [
+  "bmp",
+  "gif",
+  "jpeg",
+  "png",
+  "webp",
+] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tracing = "0.1"
