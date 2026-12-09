@@ -568,7 +568,11 @@ struct Request {
 /// `url` が http(s) の URL として解析できるかだけを確かめる。
 /// 動画とプレイリストの振り分けは本体の `deeplink.svelte.ts` が行う。
 pub fn validate_url(raw: &str) -> bool {
-    match url::Url::parse(raw) {
+    let trimmed = raw.trim();
+    if trimmed.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    match url::Url::parse(trimmed) {
         Ok(u) => matches!(u.scheme(), "http" | "https") && u.host_str().is_some(),
         Err(_) => false,
     }
@@ -615,7 +619,7 @@ where
         };
     }
     let url = match req.url {
-        Some(u) => u,
+        Some(u) => u.trim().to_string(),
         // open / queue / playlist_add では url が必須。欠落は
         // 「url が文字列でない」と同じ invalid_message に揃える
         None => return Response::Error(ErrorCode::InvalidMessage),

@@ -58,6 +58,19 @@ fn validate_url_accepts_only_http_urls() {
     assert!(!validate_url("file:///etc/passwd"));
     assert!(!validate_url("not a url"));
     assert!(!validate_url(""));
+    assert!(!validate_url(
+        "https://www.youtube.com/watch?\tv=dQw4w9WgXcQ"
+    ));
+    assert!(!validate_url(
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ\r\n&x=1"
+    ));
+    assert!(!validate_url(
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ\0"
+    ));
+    // 前後空白・末尾改行のみはトリムされて受理される
+    assert!(validate_url(
+        "  https://www.youtube.com/watch?v=dQw4w9WgXcQ\n"
+    ));
 }
 
 /// DB-NM-04: 要求の処理。正常系ではスキーム URL を 1 回だけ開き、`ok: true` を返す。
@@ -81,6 +94,25 @@ fn handle_request_opens_scheme_url() {
     assert_eq!(scheme.scheme(), "yt-browser");
     let decoded: Vec<(String, String)> = scheme.query_pairs().into_owned().collect();
     assert_eq!(decoded, vec![("url".to_string(), target.to_string())]);
+
+    // 前後空白付き URL はトリム後の値がスキーム URL へ渡される
+    let padded_body = serde_json::to_vec(&json!({ "url": format!("  {target}\n") })).unwrap();
+    let mut opened_padded = Vec::new();
+    let res_padded = handle_request(
+        &padded_body,
+        |u| {
+            opened_padded.push(u.to_string());
+            Ok(())
+        },
+        empty_playlists,
+    );
+    assert_eq!(res_padded, Response::Ok);
+    let scheme_padded = url::Url::parse(&opened_padded[0]).unwrap();
+    let decoded_padded: Vec<(String, String)> = scheme_padded.query_pairs().into_owned().collect();
+    assert_eq!(
+        decoded_padded,
+        vec![("url".to_string(), target.to_string())]
+    );
 }
 
 /// DB-NM-05: 要求の異常系。壊れた JSON や `url` 欠落は `invalid_message`、
@@ -103,6 +135,22 @@ fn handle_request_error_codes() {
     );
     assert_eq!(
         handle_request(br#"{"url":"ftp://example.com/"}"#, never, empty_playlists),
+        Response::Error(ErrorCode::InvalidUrl)
+    );
+    assert_eq!(
+        handle_request(
+            br#"{"url":"https://www.youtube.com/watch?\tv=dQw4w9WgXcQ"}"#,
+            never,
+            empty_playlists
+        ),
+        Response::Error(ErrorCode::InvalidUrl)
+    );
+    assert_eq!(
+        handle_request(
+            br#"{"url":"https://www.youtube.com/watch?v=dQw4w9WgXcQ\r\n&t=1"}"#,
+            never,
+            empty_playlists
+        ),
         Response::Error(ErrorCode::InvalidUrl)
     );
     let fail = |_: &str| -> io::Result<()> { Err(io::Error::other("no handler")) };

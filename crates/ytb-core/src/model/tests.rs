@@ -103,9 +103,17 @@ fn start_seconds_rejects_other_input() {
         "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=-10",
         "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=inf",
         "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=NaN",
+        // 内部制御文字を含む URL は deep_link 側と同様に拒否する
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ&\tt=30",
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=30\r\n&x=1",
     ] {
         assert_eq!(parse_start_seconds(bad), None, "{bad}");
     }
+    // 前後空白・末尾改行のみはトリムされて受理される
+    assert_eq!(
+        parse_start_seconds("  https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=30\n"),
+        Some(30.0)
+    );
     // t= が負数・非有限値でも start= が有効ならフォールバックする
     assert_eq!(
         parse_start_seconds("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=-10&start=45"),
@@ -130,7 +138,15 @@ fn normalize_rejects_invalid() {
         "https://example.com/watch?v=dQw4w9WgXcQ",
         "https://www.youtube.com/watch?v=short",
         "not a url",
+        // 内部制御文字を含む URL は拒否する
+        "https://www.youtube.com/watch?\tv=dQw4w9WgXcQ",
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ\r\n&x=1",
     ] {
         assert_eq!(normalize_video_id(bad), None, "{bad}");
     }
+    // 前後空白・末尾改行のみはトリムされて受理される
+    assert_eq!(
+        normalize_video_id("  https://www.youtube.com/watch?v=dQw4w9WgXcQ\n"),
+        Some("dQw4w9WgXcQ".into())
+    );
 }

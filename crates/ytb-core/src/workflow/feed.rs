@@ -149,7 +149,12 @@ pub async fn feed_backfill(
     .await?;
 
     let path = resolver.resolve(db).await.ok_or(yt::YtError::NotFound)?;
-    let mut positions = [videos_pos.max(0), streams_pos.max(0), shorts_pos.max(0)];
+    let max_pos = i64::from(u32::MAX);
+    let mut positions = [
+        videos_pos.clamp(0, max_pos),
+        streams_pos.clamp(0, max_pos),
+        shorts_pos.clamp(0, max_pos),
+    ];
     poller.emit_status(
         Some(&channel_id),
         "info",
@@ -160,9 +165,12 @@ pub async fn feed_backfill(
     let mut errors = Vec::new();
     let mut unsubscribed = false;
     for (i, (tab, kind)) in BACKFILL_TABS.iter().enumerate() {
-        let pos = positions[i].max(0);
-        let start = (pos + 1).min(u32::MAX as i64) as u32;
-        let end = (pos + BACKFILL_BATCH as i64).min(u32::MAX as i64) as u32;
+        let pos = positions[i];
+        if pos >= max_pos {
+            continue;
+        }
+        let start = pos.saturating_add(1).min(max_pos) as u32;
+        let end = pos.saturating_add(i64::from(BACKFILL_BATCH)).min(max_pos) as u32;
         let po_token = run_db(db, |db| Ok(yt::po_token_setting(db))).await?;
         match yt::channel_tab_entries(&path, &channel_id, tab, start, end, po_token.as_deref())
             .await
@@ -191,7 +199,7 @@ pub async fn feed_backfill(
                 match ingested {
                     Some(n) => {
                         inserted += n;
-                        positions[i] = pos + fetched;
+                        positions[i] = pos.saturating_add(fetched).min(max_pos);
                     }
                     None => {
                         unsubscribed = true;
@@ -768,5 +776,82 @@ mod tests {
         let passed_range = std::fs::read_to_string(&range_log).unwrap();
         assert_eq!(passed_range.trim(), "1:100");
         assert!(db.channel_get(ch_id).unwrap().is_none());
+    }
+
+    /// A-7: `u32::MAX` 付近での飽和加算および `i64::MAX` / `u32::MAX` 時のスキップでオーバーフロー・負値折り返ししないことを検証する。
+    #[tokio::test]
+    async fn wfd_06_feed_backfill_saturates_and_skips_at_u32_max() {
+        let db = Db::connect_in_memory().unwrap();
+        let events = Arc::new(CapturingEvents::new());
+        let poller = test_poller_with_events(&db, events);
+        let meta = test_meta_resolver(&db);
+        let resolver = YtDlpResolver::new(None);
+
+        let ch_id = "UCbackfillMax00000000001";
+        seed_channel_with_videos(&db, ch_id, "上限テストCH", &[]);
+        let max_pos = i64::from(u32::MAX);
+        // videos は u32::MAX - 1（1:4294967295 のみ実行）、streams は i64::MAX（スキップ）、shorts は u32::MAX（スキップ）
+        db.channel_set_backfill_positions(ch_id, max_pos - 1, i64::MAX, max_pos)
+            .unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let log_path = tmp.path().join("calls.txt");
+        let script_path = if cfg!(windows) {
+            let p = tmp.path().join("fake-ytdlp-max.cmd");
+            let body = format!(
+                "@echo off\r\n\
+                echo %~1 %~4:%~6 >> \"{}\"\r\n\
+                echo {{\"entries\":[{{\"id\":\"bfMaxVid001\",\"title\":\"Max1\"}},{{\"id\":\"bfMaxVid002\",\"title\":\"Max2\"}}]}}\r\n",
+                log_path.display()
+            );
+            std::fs::write(&p, body).unwrap();
+            p
+        } else {
+            let p = tmp.path().join("fake-ytdlp-max.sh");
+            let body = format!(
+                "#!/bin/sh\n\
+                printf '%s %s:%s\\n' \"$1\" \"$4\" \"$6\" >> '{}'\n\
+                printf '%s\\n' '{{\"entries\":[{{\"id\":\"bfMaxVid001\",\"title\":\"Max1\"}},{{\"id\":\"bfMaxVid002\",\"title\":\"Max2\"}}]}}'\n",
+                log_path.display()
+            );
+            std::fs::write(&p, body).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = std::fs::metadata(&p).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&p, perms).unwrap();
+            }
+            p
+        };
+        db.setting_set(SETTING_YTDLP_PATH, script_path.to_str().unwrap())
+            .unwrap();
+
+        let outcome = feed_backfill(ch_id, &db, &resolver, &poller, &meta)
+            .await
+            .unwrap();
+        assert_eq!(outcome.inserted, 2);
+        assert_eq!(outcome.videos_pos, max_pos);
+        assert_eq!(outcome.streams_pos, max_pos);
+        assert_eq!(outcome.shorts_pos, max_pos);
+        assert!(outcome.errors.is_empty());
+        assert_eq!(
+            db.channel_backfill_positions(ch_id).unwrap(),
+            (max_pos, max_pos, max_pos)
+        );
+
+        let calls = std::fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<_> = calls.lines().collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "u32::MAX 到達タブはスキップすべき: {lines:?}"
+        );
+        assert!(
+            lines[0].contains("/videos")
+                && lines[0].trim().ends_with(&format!("{max_pos}:{max_pos}")),
+            "unexpected call line: {}",
+            lines[0]
+        );
     }
 }

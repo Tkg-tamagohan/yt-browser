@@ -67,6 +67,9 @@ fn is_handle(s: &str) -> bool {
 /// 戻り値は 11 文字の動画 ID。解釈できない入力は None。
 pub fn normalize_video_id(input: &str) -> Option<String> {
     let input = input.trim();
+    if input.chars().any(|c| c.is_control()) {
+        return None;
+    }
     if is_video_id(input) {
         return Some(input.to_string());
     }
@@ -100,7 +103,11 @@ pub fn normalize_video_id(input: &str) -> Option<String> {
 /// 受理する形式: `2630`、`2630s`、`1h2m3s`、`2m5s`、`90m` のような h/m/s 接尾辞付き
 /// または素の秒数。非 YouTube URL やパラメータ無しの入力は None。
 pub fn parse_start_seconds(input: &str) -> Option<f64> {
-    let url = url::Url::parse(input.trim()).ok()?;
+    let input = input.trim();
+    if input.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let url = url::Url::parse(input).ok()?;
     let host = url.host_str()?.to_ascii_lowercase();
     if host != "youtu.be" && host != "youtube.com" && !host.ends_with(".youtube.com") {
         return None;
