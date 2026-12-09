@@ -565,7 +565,7 @@ def minimize_process_windows(pid: int) -> bool:
 
 
 def sample_tree_memory_windows(root_pid: int) -> dict[str, Any]:
-    """Windows で親 PID と全子孫（WebView2 含む）の WorkingSet64 / PrivateMemorySize64 を合算する。"""
+    """Windows で親 PID と全子孫（mpv 等含む）の WorkingSet64 / PrivateMemorySize64 を合算する。"""
     ps_script = f"""
 $rootPid = {root_pid}
 $all = Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId
@@ -608,7 +608,7 @@ $priv = if ($procs.Count -gt 0) {{ ($procs | Measure-Object -Property PrivateMem
 
 
 def sample_tree_memory_linux(root_pid: int) -> dict[str, Any]:
-    """Linux で親 PID と全子孫（WebKitGTK 含む）の `/proc/<pid>/smaps_rollup` PSS を合算する。"""
+    """Linux で親 PID と全子孫（mpv 等含む）の `/proc/<pid>/smaps_rollup` PSS を合算する。"""
     children_map: dict[int, list[int]] = {}
     for entry in Path("/proc").iterdir():
         if not entry.name.isdigit():
@@ -704,6 +704,11 @@ def _kill_perf_tree(proc: subprocess.Popen[Any]) -> None:
                 proc.wait(timeout=5)
             except (subprocess.TimeoutExpired, OSError):
                 pass
+        # 親が SIGTERM で即死した後にプロセスグループへ残った子プロセス（SIGTERM 遅延・無視）も確実に回収する
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
 
 
 def _launch_perf_app(
@@ -717,10 +722,6 @@ def _launch_perf_app(
     env["YB_PERF_LOG_FILE"] = str(perf_log_file)
     env["YB_PERF_DATA_DIR"] = str(data_dir)
     env.setdefault("YB_DEV_NO_NM", "1")
-    if os.name == "nt":
-        wv2_dir = data_dir / "webview2"
-        wv2_dir.mkdir(parents=True, exist_ok=True)
-        env["WEBVIEW2_USER_DATA_FOLDER"] = str(wv2_dir)
     if extra_env:
         env.update(extra_env)
     kwargs: dict[str, Any] = {

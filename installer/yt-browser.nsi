@@ -168,12 +168,11 @@ Section "Install"
   ${EndIf}
   SetOverwrite on
 
-  ${If} $HadBackup == "1"
-    Delete "$INSTDIR\${APP_EXE_NAME}.bak"
-    StrCpy $HadBackup "0"
-  ${EndIf}
-
+  ClearErrors
   WriteUninstaller "$INSTDIR\uninstall.exe"
+  ${If} ${Errors}
+    Abort "Failed to write uninstall.exe to $INSTDIR."
+  ${EndIf}
 
   CreateShortcut "${START_MENU_SHORTCUT}" "$INSTDIR\${APP_EXE_NAME}" "" "$INSTDIR\${APP_EXE_NAME}" 0
 !ifdef CLEANUP_LEGACY_START_MENU_SUBDIR
@@ -195,6 +194,12 @@ Section "Install"
   WriteRegDWORD HKCU "${UNINSTALL_REG_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINSTALL_REG_KEY}" "NoRepair" 1
   WriteRegDWORD HKCU "${UNINSTALL_REG_KEY}" "EstimatedSize" "$0"
+
+  ; WriteUninstaller 等の全書込完了後にのみバックアップを破棄し、失敗時は .onInstFailed へ復元を委ねる
+  ${If} $HadBackup == "1"
+    Delete "$INSTDIR\${APP_EXE_NAME}.bak"
+    StrCpy $HadBackup "0"
+  ${EndIf}
 SectionEnd
 
 Function .onInstSuccess

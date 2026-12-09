@@ -589,6 +589,88 @@ class TestCiChanges(unittest.TestCase):
             self.assertIn("`FAIL (FileNotFoundError)`", out_missing)
             self.assertIn("`SKIP (aborted)`", out_missing)
 
+        # 4. Node.js 24+ メジャーバージョン案内（不足・未起動時は案内を返し、24+ では None）
+        with mock.patch.object(
+            ci_changes.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(["node", "--version"], 0, stdout="v24.1.0\n", stderr=""),
+        ):
+            self.assertIsNone(ci_changes.check_node_major_version("node"))
+
+        with mock.patch.object(
+            ci_changes.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(["node", "--version"], 0, stdout="v22.18.0\n", stderr=""),
+        ):
+            notice_old = ci_changes.check_node_major_version("node")
+            self.assertIsNotNone(notice_old)
+            assert notice_old is not None
+            self.assertIn("24+", notice_old)
+
+        with mock.patch.object(ci_changes.subprocess, "run", side_effect=FileNotFoundError("no node")):
+            notice_missing = ci_changes.check_node_major_version("node")
+            self.assertIsNotNone(notice_missing)
+            assert notice_missing is not None
+            self.assertIn("24+", notice_missing)
+
+        with mock.patch.object(
+            ci_changes.subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired(["node", "--version"], 10),
+        ):
+            notice_timeout = ci_changes.check_node_major_version("node")
+            self.assertIsNotNone(notice_timeout)
+            assert notice_timeout is not None
+            self.assertIn("NOTE:", notice_timeout)
+            self.assertIn("24+", notice_timeout)
+
+        # 4b. run_local_mode で node --version が TimeoutExpired でも異常終了せず本処理へ進むこと
+        with tempfile.TemporaryDirectory() as td_timeout:
+            repo_timeout = Path(td_timeout)
+            _git_run(repo_timeout, "init", "-b", "main")
+            _git_run(repo_timeout, "config", "user.name", "CI Test")
+            _git_run(repo_timeout, "config", "user.email", "ci-test@example.invalid")
+            _write_text(repo_timeout / "README.md", "# title\n")
+            _git_run(repo_timeout, "add", ".")
+            _git_run(repo_timeout, "commit", "-m", "initial")
+
+            ext_steps = [
+                ci_changes.VerificationStep(
+                    name="consistency:extension-test",
+                    display_command="node --test extension/shared.test.js",
+                    argv=("node", "--test", "extension/shared.test.js"),
+                ),
+            ]
+            real_subprocess_run = ci_changes.subprocess.run
+
+            def _fake_run_with_node_timeout(
+                argv: list[str], **kwargs: object
+            ) -> subprocess.CompletedProcess[str]:
+                if argv and argv[0] == "node":
+                    if len(argv) >= 2 and argv[1] == "--version":
+                        raise subprocess.TimeoutExpired(argv, 10)
+                    return subprocess.CompletedProcess(argv, 0)
+                return real_subprocess_run(argv, **kwargs)  # type: ignore[arg-type]
+
+            buf_timeout = io.StringIO()
+            err_timeout = io.StringIO()
+            with (
+                mock.patch.object(ci_changes, "build_local_verification_plan", return_value=ext_steps),
+                mock.patch.object(ci_changes.subprocess, "run", side_effect=_fake_run_with_node_timeout),
+                redirect_stdout(buf_timeout),
+                redirect_stderr(err_timeout),
+            ):
+                rc_timeout = ci_changes.run_local_mode(
+                    base_ref="main", run_steps=True, full=False, repo_root=repo_timeout, platform="win32"
+                )
+            self.assertEqual(rc_timeout, 0)
+            self.assertIn("NOTE:", err_timeout.getvalue())
+            self.assertIn("24+", err_timeout.getvalue())
+            self.assertIn(
+                "| `consistency:extension-test` | `node --test extension/shared.test.js` | `PASS` |",
+                buf_timeout.getvalue(),
+            )
+
 
 class TestBumpAndReleaseScripts(unittest.TestCase):
     """SC-03〜SC-05: bump_version / make_latest_json / verify_release の単体テスト。"""
@@ -3171,7 +3253,7 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
         self.assertNotIn("CODE_SIGN_PFX_PASSWORD", ci_yml)
         self.assertIn("scripts\\test_windows_signing_ci.ps1", ci_yml)
 
-        # 3. release.yml の必須セキュリティ要件（Secrets 検査・PR ガード・always 掃除・release 制限・外部 .ps1 呼び出し）
+        # 3. release.yml の必須セキュリティ要件（SHA 固定・dry_run 鍵分離・原子的アップロード・Secrets 検査・PR ガード・always 掃除・release 制限・外部 .ps1 呼び出し）
         for token in (
             "CODE_SIGN_PFX_BASE64",
             "CODE_SIGN_PFX_PASSWORD",
@@ -3180,8 +3262,18 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
             "if: github.event_name == 'push'",
             "scripts\\build_and_sign_windows.ps1",
             "scripts\\cleanup_windows_signing.ps1",
+            "ref: ${{ github.sha }}",
+            "git rev-parse --verify HEAD",
+            "ref: ${{ needs.preflight.outputs.source_sha }}",
+            "needs: [preflight, build]",
+            "dry_run:",
+            "type: boolean",
+            "default: true",
+            "-DryRun",
+            'gh release upload "$TAG_NAME" --clobber -- dist/latest.json',
         ):
             self.assertIn(token, release_yml)
+        self.assertNotIn('gh release upload "$TAG_NAME" --clobber -- dist/*', release_yml)
 
         # 4. 全 workflow の shell: powershell run: ブロックが ASCII のみであること
         # （GitHub Actions は BOM なしで一時 .ps1 を生成し PowerShell 5.1 が CP1252 誤読するため）
@@ -3231,6 +3323,8 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
             "scripts\\verify_windows_signature.ps1",
             "installer\\yt-browser.nsi",
             "-AuditDir",
+            "[switch]$DryRun",
+            "New-DryRunSigningMaterial",
             "cargo build --release --locked -p ytb-gpui --bin yt-browser",
         ):
             self.assertIn(token, build_ps1, f"build_and_sign_windows.ps1 に {token} がありません")
@@ -3260,6 +3354,8 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
             '"/UPDATE"',
             '"/R"',
             "QuietUninstallString",
+            'WriteUninstaller "$INSTDIR\\uninstall.exe"',
+            'Abort "Failed to write uninstall.exe to $INSTDIR."',
             'Section "Uninstall"',
         ):
             self.assertIn(token, nsi_text, f"installer/yt-browser.nsi に {token} がありません")
@@ -3268,6 +3364,26 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
         self.assertNotIn("$APPDATA", uninstall_sec)
         self.assertIn("FileOpen", uninstall_sec)
         self.assertIn('Abort "Failed to delete ${APP_EXE_NAME}', uninstall_sec)
+
+        # WriteUninstaller エラー判定およびレジストリ書込より後で .bak 削除と $HadBackup リセットを行う順序契約
+        install_sec = nsi_text.split('Section "Install"', 1)[1].split("SectionEnd", 1)[0]
+        uninst_abort_marker = 'Abort "Failed to write uninstall.exe to $INSTDIR."'
+        reg_marker = 'WriteRegDWORD HKCU "${UNINSTALL_REG_KEY}" "EstimatedSize"'
+        self.assertIn(uninst_abort_marker, install_sec)
+        self.assertIn(reg_marker, install_sec)
+        uninst_abort_idx = install_sec.index(uninst_abort_marker)
+        reg_idx = install_sec.index(reg_marker)
+        self.assertLess(uninst_abort_idx, reg_idx)
+        between_overwrite_and_uninst = install_sec.split("SetOverwrite on", 1)[1].split(
+            'WriteUninstaller "$INSTDIR\\uninstall.exe"', 1
+        )[0]
+        self.assertNotIn('Delete "$INSTDIR\\${APP_EXE_NAME}.bak"', between_overwrite_and_uninst)
+        self.assertNotIn('StrCpy $HadBackup "0"', between_overwrite_and_uninst)
+        after_reg = install_sec[reg_idx:]
+        self.assertRegex(
+            after_reg,
+            r'\$\{If\}\s+\$HadBackup\s+==\s+"1"\s+Delete\s+"\$INSTDIR\\\$\{APP_EXE_NAME\}\.bak"\s+StrCpy\s+\$HadBackup\s+"0"\s+\$\{EndIf\}',
+        )
 
         for token in (
             "node --test extension/shared.test.js",
@@ -3288,7 +3404,7 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
         for token in ("captureKind", "'app'", "'uninstaller'"):
             self.assertIn(token, sign_ps1, f"sign_windows.ps1 に {token} がありません")
 
-        # Tauri v2 により原本復元される $appExe を $verifyTargets へ直接含めないこと
+        # sign_windows.ps1 の監査キャプチャ経由で検証される $appExe を $verifyTargets へ直接含めないこと
         verify_targets_matches = re.findall(
             r"^\s*\$verifyTargets\s*=\s*(.+)$",
             build_ps1,
@@ -3304,6 +3420,7 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
         test_ps1 = ps_texts["test_windows_signing_ci.ps1"]
         self.assertIn("$global:LASTEXITCODE = 0", test_ps1)
         self.assertIn("function global:Import-PfxCertificate", test_ps1)
+        self.assertIn("WIN-SIGN-13", test_ps1)
 
 
 class TestInvariantsAndWorkflowContracts(unittest.TestCase):
@@ -3314,7 +3431,7 @@ class TestInvariantsAndWorkflowContracts(unittest.TestCase):
         expected_runners = {
             "ci.yml": "ubuntu-26.04",
             "security.yml": "ubuntu-26.04",
-            "release.yml": "ubuntu-24.04",
+            "release.yml": "ubuntu-26.04",
         }
         self.assertEqual(
             _strip_yaml_inline_comment("runs-on: ubuntu-24.04 # ubuntu-latest へ戻さない"),
@@ -3589,6 +3706,21 @@ class TestBenchBaseline(unittest.TestCase):
                     except ProcessLookupError:
                         dead = True
                         break
+                    else:
+                        # POSIX コンテナ環境で PID 1 が wait() せずゾンビ（Z / X）として残る場合も終了済み扱い
+                        status_path = Path(f"/proc/{child_pid}/status")
+                        try:
+                            status_text = status_path.read_text(encoding="utf-8", errors="ignore")
+                        except OSError:
+                            status_text = ""
+                        for line in status_text.splitlines():
+                            if line.startswith("State:"):
+                                state_val = line.split(":", 1)[1].strip()
+                                if state_val.startswith(("Z", "X")):
+                                    dead = True
+                                    break
+                        if dead:
+                            break
                 import time as _time
                 _time.sleep(0.1)
             self.assertTrue(dead, f"子プロセス {child_pid} が残留している")

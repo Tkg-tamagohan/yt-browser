@@ -21,7 +21,13 @@
 //   同じ action のスキーム方式でタブをアクティブで開き、バッジ「!」と
 //   ツールチップで理由を示す
 
-import { classify, classifyKind, runWithTimeout, schemePrefix } from "./shared.js";
+import {
+  classify,
+  classifyKind,
+  isTrustedExtensionSender,
+  runWithTimeout,
+  schemePrefix,
+} from "./shared.js";
 
 const HOST_NAME = "io.github.tkg_tamagohan.yt_browser";
 const NATIVE_TIMEOUT_MS = 5000;
@@ -190,7 +196,10 @@ chrome.tabs.onActivated.addListener(async ({ tabId }) => {
 });
 
 // --- ポップアップからの要求。プレイリスト一覧の中継・直近状態・起動委譲を返す ---
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (!isTrustedExtensionSender(sender, chrome.runtime.id)) {
+    return;
+  }
   if (msg?.type === "classify" && typeof msg.url === "string") {
     sendResponse({ kind: classifyKind(msg.url) });
     return;

@@ -5,7 +5,7 @@ mpv による軽量な再生と、ローカル完結の購読と履歴と NG 管
 
 ## 動作要件
 
-- OS: Linux（WebKitGTK 4.1 環境、配布物は Ubuntu 24.04 相当以降を対象）または Windows 10 以降
+- OS: Windows 10 以降
 - 必須の外部コマンド（いずれも PATH から解決される必要がある）
   - `mpv`: 再生エンジン
   - `yt-dlp`: ストリーム解決と検索
@@ -16,18 +16,10 @@ mpv による軽量な再生と、ローカル完結の購読と履歴と NG 管
 
 ### 依存コマンドの導入例
 
-Ubuntu / Debian の場合。
-
-```sh
-sudo apt install mpv yt-dlp
-# もしくは新しい yt-dlp が必要なら
-# sudo curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp && sudo chmod +x /usr/local/bin/yt-dlp
-```
-
 Windows の場合は winget を使えます。
 
 ```powershell
-winget install mpv mpv
+winget install mpv
 winget install yt-dlp.yt-dlp
 winget install DenoLand.Deno
 ```
@@ -64,8 +56,8 @@ cargo build --release --locked -p ytb-gpui --bin yt-browser  # リリースビ�
 - 「スクリーンショット」ボタンで、再生中のフレームを字幕込みの PNG で保存します。保存時のトーストに出る「フォルダを開く」から保存先フォルダを開けます
 - プレイヤーカードの「概要欄を表示」で再生中動画の概要欄を開閉できます。本文中の URL はクリックで既定ブラウザ、`mm:ss` 形式の時刻表記はクリックでその位置へシークします。連続再生やループで再生中の動画が切り替わると内容を取り直します
 - プレイヤーカードの「リンクをコピー」で、再生中の動画タイトルと YouTube の視聴ページ URL をクリップボードへコピーできます（タイトルが未取得の動画は URL のみになります）
-- プレイヤーカード一覧の上部にある「PiP を整列」で、すべての PiP 窓を対象モニター上に格子状に並べ直します。対象は設定の「起動ディスプレイ」で、自動ならプライマリモニターです。PiP 窓の無いときと Wayland 環境では無効表示になります。mpv 0.38 未満の環境では動作せずエラーになります
-- プレイヤーカードの「前面に出す」で、そのインスタンスの mpv 再生窓を最前面に出します。Windows と Linux の X11 環境で使えます。Wayland 環境ではボタンが無効表示になります（プロトコルの制約）。起動直後など mpv 窓がまだ作られていないときはエラーになります
+- プレイヤーカード一覧の上部にある「PiP を整列」で、すべての PiP 窓を対象モニター上に格子状に並べ直します。対象は設定の「起動ディスプレイ」で、自動ならプライマリモニターです。PiP 窓の無いときは無効表示になります。mpv 0.38 未満の環境では動作せずエラーになります
+- プレイヤーカードの「前面に出す」で、そのインスタンスの mpv 再生窓を最前面に出します。起動直後など mpv 窓がまだ作られていないときはエラーになります
 - 視聴履歴に途中再生の位置が残り、「続きから再生」で再開できます
 
 ### キュー
@@ -280,19 +272,15 @@ yt-browser が起動していなければ起動し、起動中ならそのイン
 拡張ボタンには赤い「!」が付き、ボタンにマウスを重ねると理由が表示されます。
 「!」は次に登録経由で開けたときに消えます。
 対象外のブラウザでは常に従来の方式になります。
-Linux で Edge や Chromium を後から導入した場合は、ブラウザを一度起動してから yt-browser を起動してください（ホスト定義はブラウザの設定ディレクトリが既にあるときだけ書き込むため）。
 
 ## データの保存場所
 
 設定、履歴、購読はすべてローカルの SQLite に保存されます（アカウント連携はありません）。
 視聴履歴は直近 10000 件まで保持し、古いものは起動時に削除されます。
 
-- Linux: `~/.local/share/io.github.tkg-tamagohan.yt-browser/yt-browser.db`
-- Windows: `%APPDATA%\io.github.tkg-tamagohan.yt-browser\yt-browser.db`
+- データベース（Windows）: `%APPDATA%\io.github.tkg-tamagohan.yt-browser\yt-browser.db`
 - スクリーンショット: 上記データベースと同ディレクトリ配下の `screenshots/`（ファイル名は `ytb-<動画ID>-<日時>.png`）
-- ログ（日次ローテーション、ファイル名は `yt-browser.log.YYYY-MM-DD`）
-  - Linux: `~/.local/share/io.github.tkg-tamagohan.yt-browser/logs/`
-  - Windows: `%LOCALAPPDATA%\io.github.tkg-tamagohan.yt-browser\logs/`
+- ログ（日次ローテーション、ファイル名は `yt-browser.log.YYYY-MM-DD`）: `%LOCALAPPDATA%\io.github.tkg-tamagohan.yt-browser\logs/`
 
 ## トラブルシューティング
 
@@ -306,11 +294,8 @@ Linux で Edge や Chromium を後から導入した場合は、ブラウザを�
 - mpv や yt-dlp を直接実行すると再生できるのにアプリ経由だと再生窓がすぐ閉じる場合、cookies.txt が読み取り専用になっている可能性があります
   yt-dlp は終了時にセッション Cookie を同じファイルへ書き戻すため、書き込めないファイルではプロセス自体が異常終了します
   ファイルの読み取り専用属性を外してください
-- トップ画面下部の yt-dlp 更新ボタンが失敗する場合、システム管理のパス（/usr/bin 等）では権限不足で `yt-dlp -U` が失敗します
-  手動で更新してください
-- 描画位置とクリック位置がずれる場合（まれに GPU なし環境で発生）、ウィンドウの再読み込みで回復します
-  一時停止中のカードも復元されます
-  発生しやすかったパネルの開閉や一覧の再描画では画面要素を作り直さない構造にしてありますが、それでも残った場合は同じ手順で回復してください
+- トップ画面下部の yt-dlp 更新ボタンが失敗する場合、書き込み権限のないパスに置かれた `yt-dlp` では `yt-dlp -U` が失敗します
+  手動または winget 等で更新してください
 
 ## bot 判定の回避（cookies.txt）
 
@@ -328,7 +313,7 @@ YouTube がお使いの IP からの匿名アクセスを bot と判定すると
    読み取り専用にすると yt-dlp が終了時の書き戻しに失敗して異常終了します
    内容はログイン状態そのものなので、共有ディレクトリや同期フォルダには置かないでください
 5. yt-dlp の設定ファイルに以下を記述してください
-   Windows は `%APPDATA%\yt-dlp\config`、Linux は `~/.config/yt-dlp/config` です（無ければフォルダごと作成）
+   Windows は `%APPDATA%\yt-dlp\config` です（無ければフォルダごと作成）
 
    ```
    --cookies "<cookies.txt のフルパス>"
