@@ -613,6 +613,64 @@ class TestCiChanges(unittest.TestCase):
             assert notice_missing is not None
             self.assertIn("24+", notice_missing)
 
+        with mock.patch.object(
+            ci_changes.subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired(["node", "--version"], 10),
+        ):
+            notice_timeout = ci_changes.check_node_major_version("node")
+            self.assertIsNotNone(notice_timeout)
+            assert notice_timeout is not None
+            self.assertIn("NOTE:", notice_timeout)
+            self.assertIn("24+", notice_timeout)
+
+        # 4b. run_local_mode で node --version が TimeoutExpired でも異常終了せず本処理へ進むこと
+        with tempfile.TemporaryDirectory() as td_timeout:
+            repo_timeout = Path(td_timeout)
+            _git_run(repo_timeout, "init", "-b", "main")
+            _git_run(repo_timeout, "config", "user.name", "CI Test")
+            _git_run(repo_timeout, "config", "user.email", "ci-test@example.invalid")
+            _write_text(repo_timeout / "README.md", "# title\n")
+            _git_run(repo_timeout, "add", ".")
+            _git_run(repo_timeout, "commit", "-m", "initial")
+
+            ext_steps = [
+                ci_changes.VerificationStep(
+                    name="consistency:extension-test",
+                    display_command="node --test extension/shared.test.js",
+                    argv=("node", "--test", "extension/shared.test.js"),
+                ),
+            ]
+            real_subprocess_run = ci_changes.subprocess.run
+
+            def _fake_run_with_node_timeout(
+                argv: list[str], **kwargs: object
+            ) -> subprocess.CompletedProcess[str]:
+                if argv and argv[0] == "node":
+                    if len(argv) >= 2 and argv[1] == "--version":
+                        raise subprocess.TimeoutExpired(argv, 10)
+                    return subprocess.CompletedProcess(argv, 0)
+                return real_subprocess_run(argv, **kwargs)  # type: ignore[arg-type]
+
+            buf_timeout = io.StringIO()
+            err_timeout = io.StringIO()
+            with (
+                mock.patch.object(ci_changes, "build_local_verification_plan", return_value=ext_steps),
+                mock.patch.object(ci_changes.subprocess, "run", side_effect=_fake_run_with_node_timeout),
+                redirect_stdout(buf_timeout),
+                redirect_stderr(err_timeout),
+            ):
+                rc_timeout = ci_changes.run_local_mode(
+                    base_ref="main", run_steps=True, full=False, repo_root=repo_timeout, platform="win32"
+                )
+            self.assertEqual(rc_timeout, 0)
+            self.assertIn("NOTE:", err_timeout.getvalue())
+            self.assertIn("24+", err_timeout.getvalue())
+            self.assertIn(
+                "| `consistency:extension-test` | `node --test extension/shared.test.js` | `PASS` |",
+                buf_timeout.getvalue(),
+            )
+
 
 class TestBumpAndReleaseScripts(unittest.TestCase):
     """SC-03〜SC-05: bump_version / make_latest_json / verify_release の単体テスト。"""
@@ -3306,6 +3364,26 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
         self.assertNotIn("$APPDATA", uninstall_sec)
         self.assertIn("FileOpen", uninstall_sec)
         self.assertIn('Abort "Failed to delete ${APP_EXE_NAME}', uninstall_sec)
+
+        # WriteUninstaller エラー判定およびレジストリ書込より後で .bak 削除と $HadBackup リセットを行う順序契約
+        install_sec = nsi_text.split('Section "Install"', 1)[1].split("SectionEnd", 1)[0]
+        uninst_abort_marker = 'Abort "Failed to write uninstall.exe to $INSTDIR."'
+        reg_marker = 'WriteRegDWORD HKCU "${UNINSTALL_REG_KEY}" "EstimatedSize"'
+        self.assertIn(uninst_abort_marker, install_sec)
+        self.assertIn(reg_marker, install_sec)
+        uninst_abort_idx = install_sec.index(uninst_abort_marker)
+        reg_idx = install_sec.index(reg_marker)
+        self.assertLess(uninst_abort_idx, reg_idx)
+        between_overwrite_and_uninst = install_sec.split("SetOverwrite on", 1)[1].split(
+            'WriteUninstaller "$INSTDIR\\uninstall.exe"', 1
+        )[0]
+        self.assertNotIn('Delete "$INSTDIR\\${APP_EXE_NAME}.bak"', between_overwrite_and_uninst)
+        self.assertNotIn('StrCpy $HadBackup "0"', between_overwrite_and_uninst)
+        after_reg = install_sec[reg_idx:]
+        self.assertRegex(
+            after_reg,
+            r'\$\{If\}\s+\$HadBackup\s+==\s+"1"\s+Delete\s+"\$INSTDIR\\\$\{APP_EXE_NAME\}\.bak"\s+StrCpy\s+\$HadBackup\s+"0"\s+\$\{EndIf\}',
+        )
 
         for token in (
             "node --test extension/shared.test.js",

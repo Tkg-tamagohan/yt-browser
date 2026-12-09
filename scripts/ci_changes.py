@@ -335,9 +335,9 @@ def check_node_major_version(
             text=True,
             timeout=10,
         )
-    except OSError as exc:
+    except (OSError, subprocess.TimeoutExpired) as exc:
         return (
-            f"NOTE: `{node_exe}` を起動できませんでした ({exc})。"
+            f"NOTE: `{node_exe}` を確認できませんでした ({exc})。"
             f"CI（node-version: \"{min_major}\"）に合わせて Node.js {min_major}+ の導入を確認してください。"
         )
     raw_ver = (res.stdout or "").strip()
