@@ -208,6 +208,7 @@ pub fn video_row(props: VideoRowProps, slots: VideoRowSlots) -> impl IntoElement
             img(render_img)
                 .w(px(thumb_w))
                 .h(px(thumb_h))
+                .rounded(px(6.0))
                 .object_fit(ObjectFit::Cover),
         );
     }

@@ -13,7 +13,7 @@ use crate::components::video_context_menu::{
 };
 use crate::components::video_row::ThumbResolve;
 use crate::i18n::{t, t_fmt};
-use crate::image_cache::make_decoder;
+use crate::image_cache::make_thumbnail_decoder;
 use crate::logic::context_menu::finish_playlist_add_with;
 use crate::logic::feed::{player_navigate_on_play, SETTING_PLAYER_NAVIGATE_ON_PLAY};
 use crate::logic::library::{
@@ -963,7 +963,7 @@ impl ShellView {
             return;
         }
         let cache = self.image_cache.clone();
-        let decoder = make_decoder(cx);
+        let decoder = make_thumbnail_decoder(cx);
         let rt = self.rt_handle.clone();
         let url_req = url.clone();
         cx.spawn(async move |this, cx| {
