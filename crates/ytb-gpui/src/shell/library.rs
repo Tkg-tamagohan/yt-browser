@@ -15,7 +15,9 @@ use crate::components::video_context_menu::{
 };
 use crate::components::virtual_list::virtual_list;
 use crate::i18n::{t, t_fmt};
-use crate::logic::feed::feed_prefetch_window;
+use crate::logic::feed::{
+    ordered_prefetch_indices, prefetch_window_for_visible, DEFAULT_PREFETCH_VISIBLE_COUNT,
+};
 use crate::logic::library::{
     normalize_library_search_query, LibraryTab, LIBRARY_HISTORY_PAGE_LIMIT,
     LIBRARY_SEARCH_DEBOUNCE_MS, LIBRARY_SEARCH_LIMIT,
@@ -38,7 +40,10 @@ use crate::pages::library::{
     LIBRARY_THUMB_PREFETCH_WINDOW,
 };
 
-use super::{fetch_video_action_snapshot, NavTab, ShellView, NORMAL_TOAST_DURATION};
+use super::{
+    fetch_video_action_snapshot, push_protected_thumb_urls, NavTab, ProtectedThumbScope, ShellView,
+    NORMAL_TOAST_DURATION,
+};
 
 impl ShellView {
     // =========================================================================
@@ -81,6 +86,7 @@ impl ShellView {
         if !self.library.session.switch_tab(tab) {
             return;
         }
+        self.clear_protected_thumbnail_keys();
         if self.library.session.playlist.renaming_id.is_some() {
             self.library.session.playlist.clear_rename();
             self.library
@@ -92,28 +98,53 @@ impl ShellView {
         }
         match tab {
             LibraryTab::History => {
-                self.library.session.history_last_prefetched_bucket = None;
-                self.ensure_library_thumbnails_around(LibraryTab::History, 0, cx);
+                self.library.session.history_prefetch_guard.clear();
+                self.ensure_library_thumbnails_around(
+                    LibraryTab::History,
+                    0,
+                    DEFAULT_PREFETCH_VISIBLE_COUNT,
+                    cx,
+                );
             }
             LibraryTab::Favorites => {
-                self.library.session.favorites_last_prefetched_bucket = None;
-                self.ensure_library_thumbnails_around(LibraryTab::Favorites, 0, cx);
+                self.library.session.favorites_prefetch_guard.clear();
+                self.ensure_library_thumbnails_around(
+                    LibraryTab::Favorites,
+                    0,
+                    DEFAULT_PREFETCH_VISIBLE_COUNT,
+                    cx,
+                );
             }
             LibraryTab::WatchLater => {
-                self.library.session.watch_later_last_prefetched_bucket = None;
-                self.ensure_library_thumbnails_around(LibraryTab::WatchLater, 0, cx);
+                self.library.session.watch_later_prefetch_guard.clear();
+                self.ensure_library_thumbnails_around(
+                    LibraryTab::WatchLater,
+                    0,
+                    DEFAULT_PREFETCH_VISIBLE_COUNT,
+                    cx,
+                );
             }
             LibraryTab::Search => {
-                self.library.session.search_last_prefetched_bucket = None;
-                self.ensure_library_thumbnails_around(LibraryTab::Search, 0, cx);
+                self.library.session.search_prefetch_guard.clear();
+                self.ensure_library_thumbnails_around(
+                    LibraryTab::Search,
+                    0,
+                    DEFAULT_PREFETCH_VISIBLE_COUNT,
+                    cx,
+                );
             }
             LibraryTab::Stats => {
                 // 統計タブは開かれるたびに最新の履歴集計を取得する（LibraryStats.svelte 準拠）
                 self.library_load_stats(cx);
             }
             LibraryTab::Playlists => {
-                self.library.session.playlist.last_prefetched_bucket = None;
-                self.ensure_library_thumbnails_around(LibraryTab::Playlists, 0, cx);
+                self.library.session.playlist.prefetch_guard.clear();
+                self.ensure_library_thumbnails_around(
+                    LibraryTab::Playlists,
+                    0,
+                    DEFAULT_PREFETCH_VISIBLE_COUNT,
+                    cx,
+                );
             }
         }
         cx.notify();
@@ -124,23 +155,43 @@ impl ShellView {
         &mut self,
         tab: LibraryTab,
         anchor: usize,
+        visible_count: usize,
         cx: &mut Context<Self>,
     ) {
         if self.active_tab != NavTab::Library || self.library.session.active_tab != tab {
             return;
         }
+        let vis_count = visible_count.max(1);
         let pending: Vec<(String, Option<String>)> = match tab {
             LibraryTab::History => {
                 let len = self.library.session.history.len();
                 if len == 0 {
                     return;
                 }
-                let range = feed_prefetch_window(len, anchor, LIBRARY_THUMB_PREFETCH_WINDOW);
-                self.library.session.history_last_prefetched_bucket =
-                    Some(anchor / LIBRARY_PREFETCH_BUCKET_SIZE);
-                self.library.session.history[range]
-                    .iter()
-                    .map(|h| (h.video_id.clone(), None))
+                let anchor = anchor.min(len - 1);
+                let visible_range = anchor..anchor.saturating_add(vis_count).min(len);
+                let covered = prefetch_window_for_visible(
+                    len,
+                    anchor,
+                    vis_count,
+                    LIBRARY_THUMB_PREFETCH_WINDOW,
+                );
+                let indices =
+                    ordered_prefetch_indices(len, anchor, vis_count, LIBRARY_THUMB_PREFETCH_WINDOW);
+                self.library.session.history_prefetch_guard.record(
+                    visible_range,
+                    LIBRARY_PREFETCH_BUCKET_SIZE,
+                    covered,
+                );
+                indices
+                    .into_iter()
+                    .filter_map(|idx| {
+                        self.library
+                            .session
+                            .history
+                            .get(idx)
+                            .map(|h| (h.video_id.clone(), None))
+                    })
                     .collect()
             }
             LibraryTab::Favorites => {
@@ -148,12 +199,30 @@ impl ShellView {
                 if len == 0 {
                     return;
                 }
-                let range = feed_prefetch_window(len, anchor, LIBRARY_THUMB_PREFETCH_WINDOW);
-                self.library.session.favorites_last_prefetched_bucket =
-                    Some(anchor / LIBRARY_PREFETCH_BUCKET_SIZE);
-                self.library.session.favorites[range]
-                    .iter()
-                    .map(|f| (f.video_id.clone(), f.thumbnail_url.clone()))
+                let anchor = anchor.min(len - 1);
+                let visible_range = anchor..anchor.saturating_add(vis_count).min(len);
+                let covered = prefetch_window_for_visible(
+                    len,
+                    anchor,
+                    vis_count,
+                    LIBRARY_THUMB_PREFETCH_WINDOW,
+                );
+                let indices =
+                    ordered_prefetch_indices(len, anchor, vis_count, LIBRARY_THUMB_PREFETCH_WINDOW);
+                self.library.session.favorites_prefetch_guard.record(
+                    visible_range,
+                    LIBRARY_PREFETCH_BUCKET_SIZE,
+                    covered,
+                );
+                indices
+                    .into_iter()
+                    .filter_map(|idx| {
+                        self.library
+                            .session
+                            .favorites
+                            .get(idx)
+                            .map(|f| (f.video_id.clone(), f.thumbnail_url.clone()))
+                    })
                     .collect()
             }
             LibraryTab::WatchLater => {
@@ -161,12 +230,30 @@ impl ShellView {
                 if len == 0 {
                     return;
                 }
-                let range = feed_prefetch_window(len, anchor, LIBRARY_THUMB_PREFETCH_WINDOW);
-                self.library.session.watch_later_last_prefetched_bucket =
-                    Some(anchor / LIBRARY_PREFETCH_BUCKET_SIZE);
-                self.library.session.watch_later[range]
-                    .iter()
-                    .map(|w| (w.video_id.clone(), w.thumbnail_url.clone()))
+                let anchor = anchor.min(len - 1);
+                let visible_range = anchor..anchor.saturating_add(vis_count).min(len);
+                let covered = prefetch_window_for_visible(
+                    len,
+                    anchor,
+                    vis_count,
+                    LIBRARY_THUMB_PREFETCH_WINDOW,
+                );
+                let indices =
+                    ordered_prefetch_indices(len, anchor, vis_count, LIBRARY_THUMB_PREFETCH_WINDOW);
+                self.library.session.watch_later_prefetch_guard.record(
+                    visible_range,
+                    LIBRARY_PREFETCH_BUCKET_SIZE,
+                    covered,
+                );
+                indices
+                    .into_iter()
+                    .filter_map(|idx| {
+                        self.library
+                            .session
+                            .watch_later
+                            .get(idx)
+                            .map(|w| (w.video_id.clone(), w.thumbnail_url.clone()))
+                    })
                     .collect()
             }
             LibraryTab::Search => {
@@ -174,12 +261,30 @@ impl ShellView {
                 if len == 0 {
                     return;
                 }
-                let range = feed_prefetch_window(len, anchor, LIBRARY_THUMB_PREFETCH_WINDOW);
-                self.library.session.search_last_prefetched_bucket =
-                    Some(anchor / LIBRARY_PREFETCH_BUCKET_SIZE);
-                self.library.session.search_items[range]
-                    .iter()
-                    .map(|it| (it.video_id.clone(), it.thumbnail_url.clone()))
+                let anchor = anchor.min(len - 1);
+                let visible_range = anchor..anchor.saturating_add(vis_count).min(len);
+                let covered = prefetch_window_for_visible(
+                    len,
+                    anchor,
+                    vis_count,
+                    LIBRARY_THUMB_PREFETCH_WINDOW,
+                );
+                let indices =
+                    ordered_prefetch_indices(len, anchor, vis_count, LIBRARY_THUMB_PREFETCH_WINDOW);
+                self.library.session.search_prefetch_guard.record(
+                    visible_range,
+                    LIBRARY_PREFETCH_BUCKET_SIZE,
+                    covered,
+                );
+                indices
+                    .into_iter()
+                    .filter_map(|idx| {
+                        self.library
+                            .session
+                            .search_items
+                            .get(idx)
+                            .map(|it| (it.video_id.clone(), it.thumbnail_url.clone()))
+                    })
                     .collect()
             }
             LibraryTab::Playlists => {
@@ -187,12 +292,31 @@ impl ShellView {
                 if len == 0 {
                     return;
                 }
-                let range = feed_prefetch_window(len, anchor, LIBRARY_THUMB_PREFETCH_WINDOW);
-                self.library.session.playlist.last_prefetched_bucket =
-                    Some(anchor / LIBRARY_PREFETCH_BUCKET_SIZE);
-                self.library.session.playlist.items[range]
-                    .iter()
-                    .map(|it| (it.video_id.clone(), it.thumbnail_url.clone()))
+                let anchor = anchor.min(len - 1);
+                let visible_range = anchor..anchor.saturating_add(vis_count).min(len);
+                let covered = prefetch_window_for_visible(
+                    len,
+                    anchor,
+                    vis_count,
+                    LIBRARY_THUMB_PREFETCH_WINDOW,
+                );
+                let indices =
+                    ordered_prefetch_indices(len, anchor, vis_count, LIBRARY_THUMB_PREFETCH_WINDOW);
+                self.library.session.playlist.prefetch_guard.record(
+                    visible_range,
+                    LIBRARY_PREFETCH_BUCKET_SIZE,
+                    covered,
+                );
+                indices
+                    .into_iter()
+                    .filter_map(|idx| {
+                        self.library
+                            .session
+                            .playlist
+                            .items
+                            .get(idx)
+                            .map(|it| (it.video_id.clone(), it.thumbnail_url.clone()))
+                    })
                     .collect()
             }
             LibraryTab::Stats => return,
@@ -329,7 +453,12 @@ impl ShellView {
                                 view.close_video_context_menu(cx);
                             }
                             view.prune_shortcut_selection();
-                            view.ensure_library_thumbnails_around(LibraryTab::History, 0, cx);
+                            view.ensure_library_thumbnails_around(
+                                LibraryTab::History,
+                                0,
+                                DEFAULT_PREFETCH_VISIBLE_COUNT,
+                                cx,
+                            );
                         }
                     }
                     Ok(Err(e)) => {
@@ -388,6 +517,7 @@ impl ShellView {
                             view.ensure_library_thumbnails_around(
                                 LibraryTab::History,
                                 prev_len,
+                                DEFAULT_PREFETCH_VISIBLE_COUNT,
                                 cx,
                             );
                         }
@@ -595,7 +725,12 @@ impl ShellView {
                                 view.close_video_context_menu(cx);
                             }
                             view.prune_shortcut_selection();
-                            view.ensure_library_thumbnails_around(LibraryTab::Favorites, 0, cx);
+                            view.ensure_library_thumbnails_around(
+                                LibraryTab::Favorites,
+                                0,
+                                DEFAULT_PREFETCH_VISIBLE_COUNT,
+                                cx,
+                            );
                         }
                     }
                     Ok(Err(e)) => {
@@ -672,7 +807,12 @@ impl ShellView {
                                 view.close_video_context_menu(cx);
                             }
                             view.prune_shortcut_selection();
-                            view.ensure_library_thumbnails_around(LibraryTab::WatchLater, 0, cx);
+                            view.ensure_library_thumbnails_around(
+                                LibraryTab::WatchLater,
+                                0,
+                                DEFAULT_PREFETCH_VISIBLE_COUNT,
+                                cx,
+                            );
                         }
                     }
                     Ok(Err(e)) => {
@@ -816,7 +956,12 @@ impl ShellView {
                                 view.close_video_context_menu(cx);
                             }
                             view.prune_shortcut_selection();
-                            view.ensure_library_thumbnails_around(LibraryTab::Search, 0, cx);
+                            view.ensure_library_thumbnails_around(
+                                LibraryTab::Search,
+                                0,
+                                DEFAULT_PREFETCH_VISIBLE_COUNT,
+                                cx,
+                            );
                         }
                     }
                     Ok(Err(e)) => {
@@ -1145,6 +1290,7 @@ impl ShellView {
         if let Some(pl) = changed {
             if self.active_tab == NavTab::Library {
                 if self.library.session.switch_tab(LibraryTab::Playlists) {
+                    self.clear_protected_thumbnail_keys();
                     if should_close_context_menu_on_library_reset(self.context_menu.target.as_ref())
                     {
                         self.close_video_context_menu(cx);
@@ -1206,7 +1352,12 @@ impl ShellView {
                                 view.close_video_context_menu(cx);
                             }
                             view.prune_shortcut_selection();
-                            view.ensure_library_thumbnails_around(LibraryTab::Playlists, 0, cx);
+                            view.ensure_library_thumbnails_around(
+                                LibraryTab::Playlists,
+                                0,
+                                DEFAULT_PREFETCH_VISIBLE_COUNT,
+                                cx,
+                            );
                             cx.notify();
                         }
                     }
@@ -1413,10 +1564,11 @@ impl ShellView {
     }
 
     pub(super) fn library_select_playlist(&mut self, playlist_id: i64, cx: &mut Context<Self>) {
-        if self.library.session.active_tab == LibraryTab::Playlists
-            && should_close_context_menu_on_library_reset(self.context_menu.target.as_ref())
-        {
-            self.close_video_context_menu(cx);
+        if self.library.session.active_tab == LibraryTab::Playlists {
+            self.clear_protected_thumbnail_keys();
+            if should_close_context_menu_on_library_reset(self.context_menu.target.as_ref()) {
+                self.close_video_context_menu(cx);
+            }
         }
         if self.library.session.playlist.renaming_id.is_some() {
             self.library
@@ -1478,7 +1630,12 @@ impl ShellView {
                             view.close_video_context_menu(cx);
                         }
                         view.prune_shortcut_selection();
-                        view.ensure_library_thumbnails_around(LibraryTab::Playlists, 0, cx);
+                        view.ensure_library_thumbnails_around(
+                            LibraryTab::Playlists,
+                            0,
+                            DEFAULT_PREFETCH_VISIBLE_COUNT,
+                            cx,
+                        );
                         cx.notify();
                     }
                 }
@@ -1994,6 +2151,7 @@ impl ShellView {
                                         v.ensure_library_thumbnails_around(
                                             LibraryTab::Playlists,
                                             0,
+                                            DEFAULT_PREFETCH_VISIBLE_COUNT,
                                             cx,
                                         );
                                     }
@@ -2076,6 +2234,7 @@ impl ShellView {
                             view.ensure_library_thumbnails_around(
                                 LibraryTab::Playlists,
                                 prev_len,
+                                DEFAULT_PREFETCH_VISIBLE_COUNT,
                                 cx,
                             );
                         }
@@ -2353,7 +2512,12 @@ impl ShellView {
                             view.close_video_context_menu(cx);
                         }
                         view.prune_shortcut_selection();
-                        view.ensure_library_thumbnails_around(LibraryTab::Playlists, 0, cx);
+                        view.ensure_library_thumbnails_around(
+                            LibraryTab::Playlists,
+                            0,
+                            DEFAULT_PREFETCH_VISIBLE_COUNT,
+                            cx,
+                        );
                         cx.notify();
                     }
                 }
@@ -2436,7 +2600,12 @@ impl ShellView {
                                 view.close_video_context_menu(cx);
                             }
                             view.prune_shortcut_selection();
-                            view.ensure_library_thumbnails_around(LibraryTab::Playlists, 0, cx);
+                            view.ensure_library_thumbnails_around(
+                                LibraryTab::Playlists,
+                                0,
+                                DEFAULT_PREFETCH_VISIBLE_COUNT,
+                                cx,
+                            );
                             view.push_toast(t(view.lang, done_key), ToastKind::Success, cx);
                         }
                     }
@@ -2871,7 +3040,12 @@ impl ShellView {
                                     view.refetch_full_playlist_items(playlist_id, cx);
                                 }
                             } else {
-                                view.ensure_library_thumbnails_around(LibraryTab::Playlists, 0, cx);
+                                view.ensure_library_thumbnails_around(
+                                    LibraryTab::Playlists,
+                                    0,
+                                    DEFAULT_PREFETCH_VISIBLE_COUNT,
+                                    cx,
+                                );
                             }
                         }
                         if !normalize_library_search_query(&view.library.session.search_query)
@@ -3044,30 +3218,61 @@ impl ShellView {
                     let vlist = virtual_list(
                         "ytb-lib-history-vlist",
                         count,
+                        row_height,
                         &scroll_handle,
                         cx,
                         move |this, range, window, cx| {
                             let len = this.library.session.history.len();
-                            if len > 0 && range.start < len {
-                                let bucket = range.start / LIBRARY_PREFETCH_BUCKET_SIZE;
-                                if this.library.session.history_last_prefetched_bucket
-                                    != Some(bucket)
-                                {
-                                    this.library.session.history_last_prefetched_bucket =
-                                        Some(bucket);
-                                    let anchor = range.start;
+                            let visible_end = range.end.min(len);
+                            if range.start < visible_end {
+                                let visible_range = range.start..visible_end;
+                                if this.library.session.history_prefetch_guard.should_prefetch(
+                                    visible_range.clone(),
+                                    LIBRARY_PREFETCH_BUCKET_SIZE,
+                                ) {
+                                    let covered = prefetch_window_for_visible(
+                                        len,
+                                        visible_range.start,
+                                        visible_range.len(),
+                                        LIBRARY_THUMB_PREFETCH_WINDOW,
+                                    );
+                                    this.library.session.history_prefetch_guard.record(
+                                        visible_range.clone(),
+                                        LIBRARY_PREFETCH_BUCKET_SIZE,
+                                        covered,
+                                    );
+                                    let anchor = visible_range.start;
+                                    let visible_count = visible_range.len();
                                     let entity = cx.entity().clone();
                                     window.defer(cx, move |_, cx| {
                                         entity.update(cx, |view, cx| {
                                             view.ensure_library_thumbnails_around(
                                                 LibraryTab::History,
                                                 anchor,
+                                                visible_count,
                                                 cx,
                                             );
                                         });
                                     });
                                 }
                             }
+                            let mut protected_urls = Vec::with_capacity(range.len());
+                            for idx in range.clone() {
+                                if let Some(item) = this.library.session.history.get(idx) {
+                                    push_protected_thumb_urls(
+                                        &mut protected_urls,
+                                        &item.video_id,
+                                        None,
+                                    );
+                                }
+                            }
+                            this.sync_protected_thumbnail_keys(ProtectedThumbScope {
+                                tab: NavTab::Library,
+                                library_tab: Some(LibraryTab::History),
+                                playlist_id: None,
+                                range: range.clone(),
+                                urls: protected_urls,
+                            });
                             let active_trigger =
                                 this.context_menu
                                     .target
@@ -3120,6 +3325,7 @@ impl ShellView {
                     .size_full();
                     Some(vlist.into_any_element())
                 } else {
+                    self.clear_protected_thumbnail_keys();
                     None
                 }
             }
@@ -3131,30 +3337,67 @@ impl ShellView {
                     let vlist = virtual_list(
                         "ytb-lib-favorites-vlist",
                         count,
+                        row_height,
                         &scroll_handle,
                         cx,
                         move |this, range, window, cx| {
                             let len = this.library.session.favorites.len();
-                            if len > 0 && range.start < len {
-                                let bucket = range.start / LIBRARY_PREFETCH_BUCKET_SIZE;
-                                if this.library.session.favorites_last_prefetched_bucket
-                                    != Some(bucket)
+                            let visible_end = range.end.min(len);
+                            if range.start < visible_end {
+                                let visible_range = range.start..visible_end;
+                                if this
+                                    .library
+                                    .session
+                                    .favorites_prefetch_guard
+                                    .should_prefetch(
+                                        visible_range.clone(),
+                                        LIBRARY_PREFETCH_BUCKET_SIZE,
+                                    )
                                 {
-                                    this.library.session.favorites_last_prefetched_bucket =
-                                        Some(bucket);
-                                    let anchor = range.start;
+                                    let covered = prefetch_window_for_visible(
+                                        len,
+                                        visible_range.start,
+                                        visible_range.len(),
+                                        LIBRARY_THUMB_PREFETCH_WINDOW,
+                                    );
+                                    this.library.session.favorites_prefetch_guard.record(
+                                        visible_range.clone(),
+                                        LIBRARY_PREFETCH_BUCKET_SIZE,
+                                        covered,
+                                    );
+                                    let anchor = visible_range.start;
+                                    let visible_count = visible_range.len();
                                     let entity = cx.entity().clone();
                                     window.defer(cx, move |_, cx| {
                                         entity.update(cx, |view, cx| {
                                             view.ensure_library_thumbnails_around(
                                                 LibraryTab::Favorites,
                                                 anchor,
+                                                visible_count,
                                                 cx,
                                             );
                                         });
                                     });
                                 }
                             }
+                            let mut protected_urls =
+                                Vec::with_capacity(range.len().saturating_mul(2));
+                            for idx in range.clone() {
+                                if let Some(item) = this.library.session.favorites.get(idx) {
+                                    push_protected_thumb_urls(
+                                        &mut protected_urls,
+                                        &item.video_id,
+                                        item.thumbnail_url.as_deref(),
+                                    );
+                                }
+                            }
+                            this.sync_protected_thumbnail_keys(ProtectedThumbScope {
+                                tab: NavTab::Library,
+                                library_tab: Some(LibraryTab::Favorites),
+                                playlist_id: None,
+                                range: range.clone(),
+                                urls: protected_urls,
+                            });
                             let active_trigger =
                                 this.context_menu
                                     .target
@@ -3198,6 +3441,7 @@ impl ShellView {
                     .size_full();
                     Some(vlist.into_any_element())
                 } else {
+                    self.clear_protected_thumbnail_keys();
                     None
                 }
             }
@@ -3209,30 +3453,67 @@ impl ShellView {
                     let vlist = virtual_list(
                         "ytb-lib-watch-later-vlist",
                         count,
+                        row_height,
                         &scroll_handle,
                         cx,
                         move |this, range, window, cx| {
                             let len = this.library.session.watch_later.len();
-                            if len > 0 && range.start < len {
-                                let bucket = range.start / LIBRARY_PREFETCH_BUCKET_SIZE;
-                                if this.library.session.watch_later_last_prefetched_bucket
-                                    != Some(bucket)
+                            let visible_end = range.end.min(len);
+                            if range.start < visible_end {
+                                let visible_range = range.start..visible_end;
+                                if this
+                                    .library
+                                    .session
+                                    .watch_later_prefetch_guard
+                                    .should_prefetch(
+                                        visible_range.clone(),
+                                        LIBRARY_PREFETCH_BUCKET_SIZE,
+                                    )
                                 {
-                                    this.library.session.watch_later_last_prefetched_bucket =
-                                        Some(bucket);
-                                    let anchor = range.start;
+                                    let covered = prefetch_window_for_visible(
+                                        len,
+                                        visible_range.start,
+                                        visible_range.len(),
+                                        LIBRARY_THUMB_PREFETCH_WINDOW,
+                                    );
+                                    this.library.session.watch_later_prefetch_guard.record(
+                                        visible_range.clone(),
+                                        LIBRARY_PREFETCH_BUCKET_SIZE,
+                                        covered,
+                                    );
+                                    let anchor = visible_range.start;
+                                    let visible_count = visible_range.len();
                                     let entity = cx.entity().clone();
                                     window.defer(cx, move |_, cx| {
                                         entity.update(cx, |view, cx| {
                                             view.ensure_library_thumbnails_around(
                                                 LibraryTab::WatchLater,
                                                 anchor,
+                                                visible_count,
                                                 cx,
                                             );
                                         });
                                     });
                                 }
                             }
+                            let mut protected_urls =
+                                Vec::with_capacity(range.len().saturating_mul(2));
+                            for idx in range.clone() {
+                                if let Some(item) = this.library.session.watch_later.get(idx) {
+                                    push_protected_thumb_urls(
+                                        &mut protected_urls,
+                                        &item.video_id,
+                                        item.thumbnail_url.as_deref(),
+                                    );
+                                }
+                            }
+                            this.sync_protected_thumbnail_keys(ProtectedThumbScope {
+                                tab: NavTab::Library,
+                                library_tab: Some(LibraryTab::WatchLater),
+                                playlist_id: None,
+                                range: range.clone(),
+                                urls: protected_urls,
+                            });
                             let active_trigger =
                                 this.context_menu
                                     .target
@@ -3276,6 +3557,7 @@ impl ShellView {
                     .size_full();
                     Some(vlist.into_any_element())
                 } else {
+                    self.clear_protected_thumbnail_keys();
                     None
                 }
             }
@@ -3289,30 +3571,62 @@ impl ShellView {
                     let vlist = virtual_list(
                         "ytb-lib-search-vlist",
                         count,
+                        row_height,
                         &scroll_handle,
                         cx,
                         move |this, range, window, cx| {
                             let len = this.library.session.search_items.len();
-                            if len > 0 && range.start < len {
-                                let bucket = range.start / LIBRARY_PREFETCH_BUCKET_SIZE;
-                                if this.library.session.search_last_prefetched_bucket
-                                    != Some(bucket)
-                                {
-                                    this.library.session.search_last_prefetched_bucket =
-                                        Some(bucket);
-                                    let anchor = range.start;
+                            let visible_end = range.end.min(len);
+                            if range.start < visible_end {
+                                let visible_range = range.start..visible_end;
+                                if this.library.session.search_prefetch_guard.should_prefetch(
+                                    visible_range.clone(),
+                                    LIBRARY_PREFETCH_BUCKET_SIZE,
+                                ) {
+                                    let covered = prefetch_window_for_visible(
+                                        len,
+                                        visible_range.start,
+                                        visible_range.len(),
+                                        LIBRARY_THUMB_PREFETCH_WINDOW,
+                                    );
+                                    this.library.session.search_prefetch_guard.record(
+                                        visible_range.clone(),
+                                        LIBRARY_PREFETCH_BUCKET_SIZE,
+                                        covered,
+                                    );
+                                    let anchor = visible_range.start;
+                                    let visible_count = visible_range.len();
                                     let entity = cx.entity().clone();
                                     window.defer(cx, move |_, cx| {
                                         entity.update(cx, |view, cx| {
                                             view.ensure_library_thumbnails_around(
                                                 LibraryTab::Search,
                                                 anchor,
+                                                visible_count,
                                                 cx,
                                             );
                                         });
                                     });
                                 }
                             }
+                            let mut protected_urls =
+                                Vec::with_capacity(range.len().saturating_mul(2));
+                            for idx in range.clone() {
+                                if let Some(item) = this.library.session.search_items.get(idx) {
+                                    push_protected_thumb_urls(
+                                        &mut protected_urls,
+                                        &item.video_id,
+                                        item.thumbnail_url.as_deref(),
+                                    );
+                                }
+                            }
+                            this.sync_protected_thumbnail_keys(ProtectedThumbScope {
+                                tab: NavTab::Library,
+                                library_tab: Some(LibraryTab::Search),
+                                playlist_id: None,
+                                range: range.clone(),
+                                urls: protected_urls,
+                            });
                             let active_trigger =
                                 this.context_menu
                                     .target
@@ -3356,6 +3670,7 @@ impl ShellView {
                     .size_full();
                     Some(vlist.into_any_element())
                 } else {
+                    self.clear_protected_thumbnail_keys();
                     None
                 }
             }
@@ -3369,30 +3684,69 @@ impl ShellView {
                         let vlist = virtual_list(
                             "ytb-lib-playlist-items-vlist",
                             count,
+                            playlist_row_height,
                             &scroll_handle,
                             cx,
                             move |this, range, window, cx| {
                                 let len = this.library.session.playlist.items.len();
-                                if len > 0 && range.start < len {
-                                    let bucket = range.start / LIBRARY_PREFETCH_BUCKET_SIZE;
-                                    if this.library.session.playlist.last_prefetched_bucket
-                                        != Some(bucket)
+                                let visible_end = range.end.min(len);
+                                if range.start < visible_end {
+                                    let visible_range = range.start..visible_end;
+                                    if this
+                                        .library
+                                        .session
+                                        .playlist
+                                        .prefetch_guard
+                                        .should_prefetch(
+                                            visible_range.clone(),
+                                            LIBRARY_PREFETCH_BUCKET_SIZE,
+                                        )
                                     {
-                                        this.library.session.playlist.last_prefetched_bucket =
-                                            Some(bucket);
-                                        let anchor = range.start;
+                                        let covered = prefetch_window_for_visible(
+                                            len,
+                                            visible_range.start,
+                                            visible_range.len(),
+                                            LIBRARY_THUMB_PREFETCH_WINDOW,
+                                        );
+                                        this.library.session.playlist.prefetch_guard.record(
+                                            visible_range.clone(),
+                                            LIBRARY_PREFETCH_BUCKET_SIZE,
+                                            covered,
+                                        );
+                                        let anchor = visible_range.start;
+                                        let visible_count = visible_range.len();
                                         let entity = cx.entity().clone();
                                         window.defer(cx, move |_, cx| {
                                             entity.update(cx, |view, cx| {
                                                 view.ensure_library_thumbnails_around(
                                                     LibraryTab::Playlists,
                                                     anchor,
+                                                    visible_count,
                                                     cx,
                                                 );
                                             });
                                         });
                                     }
                                 }
+                                let mut protected_urls =
+                                    Vec::with_capacity(range.len().saturating_mul(2));
+                                for idx in range.clone() {
+                                    if let Some(item) = this.library.session.playlist.items.get(idx)
+                                    {
+                                        push_protected_thumb_urls(
+                                            &mut protected_urls,
+                                            &item.video_id,
+                                            item.thumbnail_url.as_deref(),
+                                        );
+                                    }
+                                }
+                                this.sync_protected_thumbnail_keys(ProtectedThumbScope {
+                                    tab: NavTab::Library,
+                                    library_tab: Some(LibraryTab::Playlists),
+                                    playlist_id: Some(pl_id),
+                                    range: range.clone(),
+                                    urls: protected_urls,
+                                });
                                 let active_trigger =
                                     this.context_menu.target.as_ref().and_then(|t| {
                                         match &t.trigger {
@@ -3452,13 +3806,18 @@ impl ShellView {
                         .size_full();
                         Some(vlist.into_any_element())
                     } else {
+                        self.clear_protected_thumbnail_keys();
                         None
                     }
                 } else {
+                    self.clear_protected_thumbnail_keys();
                     None
                 }
             }
-            LibraryTab::Stats => None,
+            LibraryTab::Stats => {
+                self.clear_protected_thumbnail_keys();
+                None
+            }
         };
 
         let new_pl_name_text = self

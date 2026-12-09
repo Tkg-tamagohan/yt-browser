@@ -24,6 +24,7 @@ use crate::components::video_row::{
 };
 use crate::i18n::{t, Language};
 use crate::image_cache::ImageCache;
+use crate::logic::feed::PrefetchGuard;
 use crate::logic::format::{fmt_duration, fmt_views};
 use crate::logic::search::{
     apply_initial_search, apply_load_more_search, consume_pending_only, empty_search_pagination,
@@ -149,8 +150,8 @@ pub struct SearchSessionState {
     pub initialized: bool,
     /// 行アクション（お気に入り・プレイリスト・あとで見る）の状態。
     pub video_actions: VideoActionState,
-    /// サムネイル先読み済みの直近スクロールバケット（毎フレーム再取得防止）。
-    pub last_prefetched_bucket: Option<usize>,
+    /// サムネイル先読み済みの直近スクロールバケットおよび被覆範囲ガード（毎フレーム再取得防止）。
+    pub prefetch_guard: PrefetchGuard,
 }
 
 impl Default for SearchSessionState {
@@ -172,7 +173,7 @@ impl SearchSessionState {
             blocked_channels: HashSet::new(),
             initialized: false,
             video_actions: VideoActionState::new(true),
-            last_prefetched_bucket: None,
+            prefetch_guard: PrefetchGuard::default(),
         }
     }
 
@@ -211,7 +212,7 @@ impl SearchSessionState {
         self.pagination = apply_initial_search(filtered);
         self.searched_query = query;
         self.searched_once = true;
-        self.last_prefetched_bucket = None;
+        self.prefetch_guard.clear();
         true
     }
 
@@ -245,7 +246,7 @@ impl SearchSessionState {
     pub fn remove_blocked_channel(&mut self, channel_id: &str) {
         self.blocked_channels.insert(channel_id.to_string());
         self.pagination = remove_blocked_channel_from_search(&self.pagination, channel_id);
-        self.last_prefetched_bucket = None;
+        self.prefetch_guard.clear();
     }
 
     /// 仮想リストの表示行数（表示中結果が 1 件以上ある場合のみ末尾「さらに読み込む」行を含む）。
@@ -836,13 +837,14 @@ mod tests {
                 has_more: true,
             },
         ));
-        st.last_prefetched_bucket = Some(0);
+        st.prefetch_guard
+            .record(0..2, SEARCH_PREFETCH_BUCKET_SIZE, 0..2);
         st.remove_blocked_channel("UCbad");
 
         assert!(st.pagination.results.is_empty());
         assert!(st.pagination.has_more);
         assert_eq!(st.display_row_count(), 0);
-        assert_eq!(st.last_prefetched_bucket, None);
+        assert_eq!(st.prefetch_guard, PrefetchGuard::default());
     }
 
     /// SP-03: 4 帯域の仮想リスト固定行高・境界値・`ActionsPlacement`・両密度での見切れゼロを検証する。

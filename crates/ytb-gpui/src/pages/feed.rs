@@ -30,7 +30,7 @@ use crate::logic::feed::{
     channel_matches_category_filter, feed_filter_key, filter_channels_by_category,
     mark_feed_item_read, merge_feed_load_more, merge_feed_reload, should_show_empty_load_more,
     BroadcastBadge, BroadcastTimeKind, FeedDisplayRow, FeedKindFilter, FeedLoadMoreParams,
-    FeedReloadParams,
+    FeedReloadParams, PrefetchGuard,
 };
 use crate::logic::video_actions::{video_ref_from_feed, VideoActionState};
 use crate::theme::{Density, DensityMetrics, Theme};
@@ -259,8 +259,8 @@ pub struct FeedPageState {
     pub list_scroll_handle: UniformListScrollHandle,
     /// 購読チャンネル一覧用スクロールハンドル。
     pub channels_scroll_handle: ScrollHandle,
-    /// サムネイル先読み済みの直近スクロールバケット（毎フレーム再取得防止）。
-    pub last_prefetched_bucket: Option<usize>,
+    /// サムネイル先読み済みの直近スクロールバケットおよび被覆範囲ガード（毎フレーム再取得防止）。
+    pub prefetch_guard: PrefetchGuard,
     /// 開いているドロップダウン状態。
     pub dropdown: Option<FeedDropdownState>,
 }
@@ -301,7 +301,7 @@ impl FeedPageState {
             display_rows: Vec::new(),
             list_scroll_handle: UniformListScrollHandle::new(),
             channels_scroll_handle: ScrollHandle::new(),
-            last_prefetched_bucket: None,
+            prefetch_guard: PrefetchGuard::default(),
             dropdown: None,
         }
     }
@@ -431,7 +431,7 @@ impl FeedPageState {
         self.deep_cursor = merged.deep_cursor;
         self.deep_has_more = merged.deep_has_more;
         self.items_filter_key = filter_key;
-        self.last_prefetched_bucket = None;
+        self.prefetch_guard.clear();
         self.rebuild_display_rows();
         if !same_filter {
             self.list_scroll_handle = UniformListScrollHandle::new();
@@ -479,7 +479,7 @@ impl FeedPageState {
     pub fn toggle_group_by_channel(&mut self) {
         self.group_by_channel = !self.group_by_channel;
         self.dropdown = None;
-        self.last_prefetched_bucket = None;
+        self.prefetch_guard.clear();
         self.list_scroll_handle = UniformListScrollHandle::new();
         self.rebuild_display_rows();
     }
@@ -611,7 +611,7 @@ impl FeedPageState {
         self.reloading = false;
         self.loading_more = false;
         self.items_filter_key.clear();
-        self.last_prefetched_bucket = None;
+        self.prefetch_guard.clear();
         self.list_scroll_handle = UniformListScrollHandle::new();
     }
 

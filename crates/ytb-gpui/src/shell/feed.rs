@@ -15,7 +15,10 @@ use crate::components::video_context_menu::{
 };
 use crate::components::virtual_list::virtual_list;
 use crate::i18n::{t, t_fmt};
-use crate::logic::feed::{channel_matches_category_filter, feed_prefetch_window, FeedDisplayRow};
+use crate::logic::feed::{
+    channel_matches_category_filter, ordered_prefetch_indices, prefetch_window_for_visible,
+    FeedDisplayRow, DEFAULT_PREFETCH_VISIBLE_COUNT,
+};
 use crate::pages::feed::{
     feed_list_effective_width, feed_row_width_band, feed_virtual_row_height, now_epoch_ms,
     render_feed_channel_header_row, render_feed_load_more_row, render_feed_page, render_feed_row,
@@ -24,7 +27,10 @@ use crate::pages::feed::{
     FEED_THUMB_PREFETCH_WINDOW,
 };
 
-use super::{fetch_video_action_snapshot, M6BenchPhase, NavTab, ShellView};
+use super::{
+    fetch_video_action_snapshot, push_protected_thumb_urls, M6BenchPhase, NavTab,
+    ProtectedThumbScope, ShellView,
+};
 
 impl ShellView {
     // =========================================================================
@@ -34,6 +40,7 @@ impl ShellView {
     pub(super) fn ensure_feed_thumbnails_around(
         &mut self,
         display_anchor: usize,
+        visible_count: usize,
         cx: &mut Context<Self>,
     ) {
         if self.active_tab != NavTab::Feed || self.feed.display_rows.is_empty() {
@@ -42,23 +49,30 @@ impl ShellView {
         if self.paths.isolated_perf && self.m6_bench.is_some() {
             return;
         }
-        let range = feed_prefetch_window(
-            self.feed.display_rows.len(),
-            display_anchor,
-            FEED_THUMB_PREFETCH_WINDOW,
-        );
-        let pending: Vec<(String, Option<String>)> = self.feed.display_rows[range]
-            .iter()
-            .filter_map(|row| match row {
-                FeedDisplayRow::Item { item_index } => self
+        let total = self.feed.display_rows.len();
+        let vis_count = visible_count.max(1);
+        let anchor = display_anchor.min(total - 1);
+        let visible_range = anchor..anchor.saturating_add(vis_count).min(total);
+        let covered =
+            prefetch_window_for_visible(total, anchor, vis_count, FEED_THUMB_PREFETCH_WINDOW);
+        let indices =
+            ordered_prefetch_indices(total, anchor, vis_count, FEED_THUMB_PREFETCH_WINDOW);
+        let pending: Vec<(String, Option<String>)> = indices
+            .into_iter()
+            .filter_map(|idx| match self.feed.display_rows.get(idx) {
+                Some(FeedDisplayRow::Item { item_index }) => self
                     .feed
                     .items
                     .get(*item_index)
                     .map(|it| (it.video_id.clone(), it.thumbnail_url.clone())),
-                FeedDisplayRow::ChannelHeader { .. } | FeedDisplayRow::LoadMore => None,
+                Some(FeedDisplayRow::ChannelHeader { .. } | FeedDisplayRow::LoadMore) | None => {
+                    None
+                }
             })
             .collect();
-        self.feed.last_prefetched_bucket = Some(display_anchor / FEED_PREFETCH_BUCKET_SIZE);
+        self.feed
+            .prefetch_guard
+            .record(visible_range, FEED_PREFETCH_BUCKET_SIZE, covered);
         for (video_id, thumb_url) in pending {
             self.ensure_thumbnail_fetch(&video_id, thumb_url.as_deref(), cx);
         }
@@ -107,7 +121,7 @@ impl ShellView {
                             view.close_video_context_menu(cx);
                         }
                         view.prune_shortcut_selection();
-                        view.ensure_feed_thumbnails_around(0, cx);
+                        view.ensure_feed_thumbnails_around(0, DEFAULT_PREFETCH_VISIBLE_COUNT, cx);
                         cx.notify();
                     }
                 }
@@ -174,7 +188,11 @@ impl ShellView {
                     Ok(Ok(items)) => {
                         let prev_len = view.feed.display_rows.len();
                         if view.feed.apply_load_more(seq, items) {
-                            view.ensure_feed_thumbnails_around(prev_len, cx);
+                            view.ensure_feed_thumbnails_around(
+                                prev_len,
+                                DEFAULT_PREFETCH_VISIBLE_COUNT,
+                                cx,
+                            );
                         }
                     }
                     Ok(Err(e)) => {
@@ -895,26 +913,64 @@ impl ShellView {
             let vlist = virtual_list(
                 "ytb-feed-virtual-list",
                 item_count,
+                row_height,
                 &scroll_handle,
                 cx,
                 move |this, range, window, cx| {
-                    // 可視範囲バケットが変化したときのみイベント駆動で表示順サムネイル先読みを予約する
+                    // 可視範囲バケット変化または前回先読み窓の非包含時のみイベント駆動で表示順先読みを予約する
                     // （通常・グループ両モード共通、毎フレーム自動再取得は行わない）
-                    if !this.feed.display_rows.is_empty()
-                        && range.start < this.feed.display_rows.len()
-                    {
-                        let bucket = range.start / FEED_PREFETCH_BUCKET_SIZE;
-                        if this.feed.last_prefetched_bucket != Some(bucket) {
-                            this.feed.last_prefetched_bucket = Some(bucket);
-                            let anchor = range.start;
+                    let total = this.feed.display_rows.len();
+                    let visible_end = range.end.min(total);
+                    if range.start < visible_end {
+                        let visible_range = range.start..visible_end;
+                        if this
+                            .feed
+                            .prefetch_guard
+                            .should_prefetch(visible_range.clone(), FEED_PREFETCH_BUCKET_SIZE)
+                        {
+                            let covered = prefetch_window_for_visible(
+                                total,
+                                visible_range.start,
+                                visible_range.len(),
+                                FEED_THUMB_PREFETCH_WINDOW,
+                            );
+                            this.feed.prefetch_guard.record(
+                                visible_range.clone(),
+                                FEED_PREFETCH_BUCKET_SIZE,
+                                covered,
+                            );
+                            let anchor = visible_range.start;
+                            let visible_count = visible_range.len();
                             let entity = cx.entity().clone();
                             window.defer(cx, move |_, cx| {
                                 entity.update(cx, |view, cx| {
-                                    view.ensure_feed_thumbnails_around(anchor, cx);
+                                    view.ensure_feed_thumbnails_around(anchor, visible_count, cx);
                                 });
                             });
                         }
                     }
+
+                    let mut protected_urls = Vec::with_capacity(range.len().saturating_mul(2));
+                    for idx in range.clone() {
+                        if let Some(FeedDisplayRow::Item { item_index }) =
+                            this.feed.display_rows.get(idx)
+                        {
+                            if let Some(item) = this.feed.items.get(*item_index) {
+                                push_protected_thumb_urls(
+                                    &mut protected_urls,
+                                    &item.video_id,
+                                    item.thumbnail_url.as_deref(),
+                                );
+                            }
+                        }
+                    }
+                    this.sync_protected_thumbnail_keys(ProtectedThumbScope {
+                        tab: NavTab::Feed,
+                        library_tab: None,
+                        playlist_id: None,
+                        range: range.clone(),
+                        urls: protected_urls,
+                    });
 
                     let active_trigger =
                         this.context_menu
@@ -978,6 +1034,7 @@ impl ShellView {
             .size_full();
             Some(vlist.into_any_element())
         } else {
+            self.clear_protected_thumbnail_keys();
             None
         };
 
@@ -1056,7 +1113,7 @@ impl ShellView {
                 on_toggle_group_by_channel: Rc::new(move |_, cx| {
                     e_group.update(cx, |this, cx| {
                         this.feed.toggle_group_by_channel();
-                        this.ensure_feed_thumbnails_around(0, cx);
+                        this.ensure_feed_thumbnails_around(0, DEFAULT_PREFETCH_VISIBLE_COUNT, cx);
                         cx.notify();
                     });
                 }),
@@ -1099,11 +1156,12 @@ impl ShellView {
         }
         match m6.phase {
             M6BenchPhase::HomeFrame => {
+                m6.pending_next_frame = true;
                 if self.active_tab != NavTab::Play {
                     self.active_tab = NavTab::Play;
+                    self.clear_protected_thumbnail_keys();
                     self.feed.reset_for_m6_run();
                 }
-                m6.pending_next_frame = true;
                 let entity = cx.entity().clone();
                 window.refresh();
                 window.on_next_frame(move |_, cx| {

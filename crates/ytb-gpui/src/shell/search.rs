@@ -12,7 +12,9 @@ use crate::components::video_context_menu::{
 };
 use crate::components::virtual_list::virtual_list;
 use crate::i18n::t_fmt;
-use crate::logic::feed::feed_prefetch_window;
+use crate::logic::feed::{
+    ordered_prefetch_indices, prefetch_window_for_visible, DEFAULT_PREFETCH_VISIBLE_COUNT,
+};
 use crate::logic::search::{next_search_count, should_fetch_more_from_backend};
 use crate::logic::shortcuts::ShortcutRowKey;
 use crate::pages::search::{
@@ -22,7 +24,9 @@ use crate::pages::search::{
     SEARCH_THUMB_PREFETCH_WINDOW,
 };
 
-use super::{fetch_video_action_snapshot, NavTab, ShellView};
+use super::{
+    fetch_video_action_snapshot, push_protected_thumb_urls, NavTab, ProtectedThumbScope, ShellView,
+};
 
 impl ShellView {
     // =========================================================================
@@ -56,21 +60,36 @@ impl ShellView {
     pub(super) fn ensure_search_thumbnails_around(
         &mut self,
         anchor: usize,
+        visible_count: usize,
         cx: &mut Context<Self>,
     ) {
         if self.active_tab != NavTab::Search || self.search.session.pagination.results.is_empty() {
             return;
         }
-        let range = feed_prefetch_window(
-            self.search.session.pagination.results.len(),
-            anchor,
-            SEARCH_THUMB_PREFETCH_WINDOW,
-        );
-        let pending: Vec<(String, Option<String>)> = self.search.session.pagination.results[range]
-            .iter()
-            .map(|r| (r.video_id.clone(), r.thumbnail_url.clone()))
+        let total = self.search.session.pagination.results.len();
+        let vis_count = visible_count.max(1);
+        let anchor = anchor.min(total - 1);
+        let visible_range = anchor..anchor.saturating_add(vis_count).min(total);
+        let covered =
+            prefetch_window_for_visible(total, anchor, vis_count, SEARCH_THUMB_PREFETCH_WINDOW);
+        let indices =
+            ordered_prefetch_indices(total, anchor, vis_count, SEARCH_THUMB_PREFETCH_WINDOW);
+        let pending: Vec<(String, Option<String>)> = indices
+            .into_iter()
+            .filter_map(|idx| {
+                self.search
+                    .session
+                    .pagination
+                    .results
+                    .get(idx)
+                    .map(|r| (r.video_id.clone(), r.thumbnail_url.clone()))
+            })
             .collect();
-        self.search.session.last_prefetched_bucket = Some(anchor / SEARCH_PREFETCH_BUCKET_SIZE);
+        self.search.session.prefetch_guard.record(
+            visible_range,
+            SEARCH_PREFETCH_BUCKET_SIZE,
+            covered,
+        );
         for (video_id, thumb_url) in pending {
             self.ensure_thumbnail_fetch(&video_id, thumb_url.as_deref(), cx);
         }
@@ -142,7 +161,11 @@ impl ShellView {
                                 view.shortcut_selected = None;
                             }
                             view.prune_shortcut_selection();
-                            view.ensure_search_thumbnails_around(0, cx);
+                            view.ensure_search_thumbnails_around(
+                                0,
+                                DEFAULT_PREFETCH_VISIBLE_COUNT,
+                                cx,
+                            );
                         }
                     }
                     Ok(Err(e)) => {
@@ -183,7 +206,7 @@ impl ShellView {
             let prev_len = self.search.session.pagination.results.len();
             self.search.session.consume_pending();
             self.prune_shortcut_selection();
-            self.ensure_search_thumbnails_around(prev_len, cx);
+            self.ensure_search_thumbnails_around(prev_len, DEFAULT_PREFETCH_VISIBLE_COUNT, cx);
             cx.notify();
             return;
         }
@@ -218,7 +241,11 @@ impl ShellView {
                         let prev_len = view.search.session.pagination.results.len();
                         if view.search.session.apply_load_more(seq, page, next_limit) {
                             view.prune_shortcut_selection();
-                            view.ensure_search_thumbnails_around(prev_len, cx);
+                            view.ensure_search_thumbnails_around(
+                                prev_len,
+                                DEFAULT_PREFETCH_VISIBLE_COUNT,
+                                cx,
+                            );
                         }
                     }
                     Ok(Err(e)) => {
@@ -436,23 +463,59 @@ impl ShellView {
             let vlist = virtual_list(
                 "ytb-search-virtual-list",
                 item_count,
+                row_height,
                 &scroll_handle,
                 cx,
                 move |this, range, window, cx| {
                     let results_len = this.search.session.pagination.results.len();
-                    if results_len > 0 && range.start < results_len {
-                        let bucket = range.start / SEARCH_PREFETCH_BUCKET_SIZE;
-                        if this.search.session.last_prefetched_bucket != Some(bucket) {
-                            this.search.session.last_prefetched_bucket = Some(bucket);
-                            let anchor = range.start;
+                    let visible_end = range.end.min(results_len);
+                    if range.start < visible_end {
+                        let visible_range = range.start..visible_end;
+                        if this
+                            .search
+                            .session
+                            .prefetch_guard
+                            .should_prefetch(visible_range.clone(), SEARCH_PREFETCH_BUCKET_SIZE)
+                        {
+                            let covered = prefetch_window_for_visible(
+                                results_len,
+                                visible_range.start,
+                                visible_range.len(),
+                                SEARCH_THUMB_PREFETCH_WINDOW,
+                            );
+                            this.search.session.prefetch_guard.record(
+                                visible_range.clone(),
+                                SEARCH_PREFETCH_BUCKET_SIZE,
+                                covered,
+                            );
+                            let anchor = visible_range.start;
+                            let visible_count = visible_range.len();
                             let entity = cx.entity().clone();
                             window.defer(cx, move |_, cx| {
                                 entity.update(cx, |view, cx| {
-                                    view.ensure_search_thumbnails_around(anchor, cx);
+                                    view.ensure_search_thumbnails_around(anchor, visible_count, cx);
                                 });
                             });
                         }
                     }
+
+                    let mut protected_urls = Vec::with_capacity(range.len().saturating_mul(2));
+                    for idx in range.clone() {
+                        if let Some(item) = this.search.session.pagination.results.get(idx) {
+                            push_protected_thumb_urls(
+                                &mut protected_urls,
+                                &item.video_id,
+                                item.thumbnail_url.as_deref(),
+                            );
+                        }
+                    }
+                    this.sync_protected_thumbnail_keys(ProtectedThumbScope {
+                        tab: NavTab::Search,
+                        library_tab: None,
+                        playlist_id: None,
+                        range: range.clone(),
+                        urls: protected_urls,
+                    });
 
                     let active_trigger =
                         this.context_menu
@@ -502,6 +565,7 @@ impl ShellView {
             .size_full();
             Some(vlist.into_any_element())
         } else {
+            self.clear_protected_thumbnail_keys();
             None
         };
 

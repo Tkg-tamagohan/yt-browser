@@ -15,7 +15,9 @@ use crate::components::video_row::ThumbResolve;
 use crate::i18n::{t, t_fmt};
 use crate::image_cache::make_thumbnail_decoder;
 use crate::logic::context_menu::finish_playlist_add_with;
-use crate::logic::feed::{player_navigate_on_play, SETTING_PLAYER_NAVIGATE_ON_PLAY};
+use crate::logic::feed::{
+    player_navigate_on_play, DEFAULT_PREFETCH_VISIBLE_COUNT, SETTING_PLAYER_NAVIGATE_ON_PLAY,
+};
 use crate::logic::library::{
     normalize_library_search_query, video_ref_from_favorite, video_ref_from_history,
     video_ref_from_library_search, video_ref_from_watch_later, LibraryTab,
@@ -54,6 +56,7 @@ impl ShellView {
             self.settings_leave_modal_focus_state.clear();
         }
         if changed {
+            self.clear_protected_thumbnail_keys();
             self.close_video_context_menu(cx);
             self.close_feed_dropdown(cx);
             self.shortcut_selected = None;
@@ -67,7 +70,7 @@ impl ShellView {
                 self.refresh_feed_video_actions(cx);
             } else if tab == NavTab::Search {
                 self.search.session.initialized = true;
-                self.search.session.last_prefetched_bucket = None;
+                self.search.session.prefetch_guard.clear();
                 self.refresh_search_video_actions(cx);
             } else if tab == NavTab::Library {
                 self.library_refresh_all(cx);
@@ -847,13 +850,21 @@ impl ShellView {
                             self.feed
                                 .list_scroll_handle
                                 .scroll_to_item(display_idx, ScrollStrategy::Center);
-                            self.ensure_feed_thumbnails_around(display_idx, cx);
+                            self.ensure_feed_thumbnails_around(
+                                display_idx,
+                                DEFAULT_PREFETCH_VISIBLE_COUNT,
+                                cx,
+                            );
                         }
                         ShortcutScrollTarget::Search { row_idx } => {
                             self.search
                                 .list_scroll_handle
                                 .scroll_to_item(row_idx, ScrollStrategy::Center);
-                            self.ensure_search_thumbnails_around(row_idx, cx);
+                            self.ensure_search_thumbnails_around(
+                                row_idx,
+                                DEFAULT_PREFETCH_VISIBLE_COUNT,
+                                cx,
+                            );
                         }
                         ShortcutScrollTarget::Library { tab, row_idx } => {
                             let lib_tab = match tab {
@@ -888,7 +899,12 @@ impl ShellView {
                                     LibraryTab::Search
                                 }
                             };
-                            self.ensure_library_thumbnails_around(lib_tab, row_idx, cx);
+                            self.ensure_library_thumbnails_around(
+                                lib_tab,
+                                row_idx,
+                                DEFAULT_PREFETCH_VISIBLE_COUNT,
+                                cx,
+                            );
                         }
                     }
                 }

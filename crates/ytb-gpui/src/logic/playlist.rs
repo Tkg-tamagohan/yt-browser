@@ -1,11 +1,13 @@
 //! `/library` プレイリストタブ向けの純粋ロジック・状態遷移・不変条件
 //! （`src/lib/library-page.svelte.ts` および `AGENTS.md` 恒久ルール準拠）。
 //!
-//! 兄弟サブモジュールへの依存を持たず、`ytb_core::model` のみへ依存する。
+//! 兄弟サブモジュールへの循環依存を持たず、`ytb_core::model` と `logic::feed::PrefetchGuard` のみへ依存する。
 
 use std::collections::{HashMap, HashSet};
 
 use ytb_core::model::{Playlist, PlaylistEntry, VideoRef};
+
+use crate::logic::feed::PrefetchGuard;
 
 /// プレイリスト項目 1 ページの取得件数（Svelte 版 `PL_PAGE` 準拠）。
 pub const PLAYLIST_ITEMS_PAGE_LIMIT: u32 = 100;
@@ -145,7 +147,7 @@ pub struct PlaylistTabState {
     /// 同一項目 `(playlist_id, video_id)` の非同期削除・Undo 復元を単一集合で相互排他する。
     pub item_mut_in_flight: HashSet<(i64, String)>,
     pub play_queue_busy: bool,
-    pub last_prefetched_bucket: Option<usize>,
+    pub prefetch_guard: PrefetchGuard,
 }
 
 impl PlaylistTabState {
@@ -170,7 +172,7 @@ impl PlaylistTabState {
         self.pl_tail_dirty = false;
         self.items_loading = false;
         self.items_removed_during_load.clear();
-        self.last_prefetched_bucket = None;
+        self.prefetch_guard.clear();
     }
 
     pub fn is_item_mut_in_flight(&self, playlist_id: i64, video_id: &str) -> bool {
@@ -361,7 +363,7 @@ impl PlaylistTabState {
         self.pl_tail_dirty = false;
         self.items_removed_during_load.clear();
         self.items = items;
-        self.last_prefetched_bucket = None;
+        self.prefetch_guard.clear();
         true
     }
 
@@ -392,7 +394,7 @@ impl PlaylistTabState {
         self.pl_tail_dirty = false;
         self.items_removed_during_load.clear();
         self.items = items;
-        self.last_prefetched_bucket = None;
+        self.prefetch_guard.clear();
         true
     }
 
@@ -624,7 +626,7 @@ impl PlaylistTabState {
         self.pl_tail_dirty = false;
         self.items_removed_during_load.clear();
         self.items = items;
-        self.last_prefetched_bucket = None;
+        self.prefetch_guard.clear();
         true
     }
 
