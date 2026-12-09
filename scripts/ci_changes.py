@@ -508,6 +508,32 @@ def check_node_major_version(
     return None
 
 
+def _build_player_ffmpeg_env(
+    repo_root: Path,
+    platform: str,
+    base_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """ytb-player のビルド・テスト向け FFmpeg 環境変数（FFMPEG_DIR / PATH / LD_LIBRARY_PATH）を組み立てる。"""
+    is_win = platform == "win32"
+    host = "windows" if is_win else "linux"
+    sep = ";" if is_win else ":"
+    ffmpeg_root = (repo_root / ".ffmpeg-cache" / host / "ffmpeg").resolve()
+    ffmpeg_bin = ffmpeg_root / "bin"
+    current = os.environ if base_env is None else base_env
+    existing_path = current.get("PATH", "")
+    overrides: dict[str, str] = {
+        "FFMPEG_DIR": str(ffmpeg_root),
+        "PATH": f"{ffmpeg_bin}{sep}{existing_path}" if existing_path else str(ffmpeg_bin),
+    }
+    if not is_win:
+        ffmpeg_lib = ffmpeg_root / "lib"
+        existing_ld = current.get("LD_LIBRARY_PATH", "")
+        overrides["LD_LIBRARY_PATH"] = (
+            f"{ffmpeg_lib}{sep}{existing_ld}" if existing_ld else str(ffmpeg_lib)
+        )
+    return overrides
+
+
 def build_local_verification_plan(
     flags: dict[str, bool],
     *,
@@ -682,6 +708,7 @@ def build_local_verification_plan(
     if flags.get("run_player"):
         player_args = build_player_test_args(player_targets)
         player_args_str = " ".join(player_args)
+        player_env = _build_player_ffmpeg_env(repo_root, platform)
         steps.extend(
             [
                 VerificationStep(
@@ -704,11 +731,13 @@ def build_local_verification_plan(
                         "-D",
                         "warnings",
                     ),
+                    env_overrides=player_env,
                 ),
                 VerificationStep(
                     name="player:test",
                     display_command=f"cargo test -p ytb-player --locked {player_args_str}",
                     argv=(cargo, "test", "-p", "ytb-player", "--locked", *player_args),
+                    env_overrides=player_env,
                 ),
             ]
         )

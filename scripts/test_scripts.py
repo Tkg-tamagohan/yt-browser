@@ -582,6 +582,33 @@ class TestCiChanges(unittest.TestCase):
             )
             self.assertIn("cargo test -p ytb-player --locked --all-targets", out_full)
 
+            # player:clippy / player:test の env_overrides へ FFMPEG_DIR / PATH / LD_LIBRARY_PATH が注入されること
+            win_plan = ci_changes.build_local_verification_plan(
+                ci_changes.all_true_flags(), platform="win32", repo_root=repo
+            )
+            win_by_name = {s.name: s for s in win_plan}
+            expected_win_root = str((repo / ".ffmpeg-cache" / "windows" / "ffmpeg").resolve())
+            expected_win_bin = str((repo / ".ffmpeg-cache" / "windows" / "ffmpeg" / "bin").resolve())
+            for step_name in ("player:clippy", "player:test"):
+                env_map = win_by_name[step_name].env_overrides
+                self.assertEqual(env_map.get("FFMPEG_DIR"), expected_win_root)
+                self.assertTrue(env_map.get("PATH", "").startswith(expected_win_bin))
+                self.assertNotIn("LD_LIBRARY_PATH", env_map)
+
+            lin_env = ci_changes._build_player_ffmpeg_env(
+                repo, "linux", base_env={"PATH": "/usr/bin", "LD_LIBRARY_PATH": "/usr/lib"}
+            )
+            expected_lin_root = str((repo / ".ffmpeg-cache" / "linux" / "ffmpeg").resolve())
+            self.assertEqual(lin_env["FFMPEG_DIR"], expected_lin_root)
+            self.assertEqual(
+                lin_env["PATH"],
+                f"{(repo / '.ffmpeg-cache' / 'linux' / 'ffmpeg' / 'bin').resolve()}:/usr/bin",
+            )
+            self.assertEqual(
+                lin_env["LD_LIBRARY_PATH"],
+                f"{(repo / '.ffmpeg-cache' / 'linux' / 'ffmpeg' / 'lib').resolve()}:/usr/lib",
+            )
+
             # 非 Windows 環境では Windows 専用項目を SKIP (non-Windows) として明示する
             buf_linux = io.StringIO()
             with redirect_stdout(buf_linux):
@@ -1044,6 +1071,15 @@ jobs:
             )
             _write_text(root / "broken.json", "{invalid json}\n")
             _write_text(root / "broken.xml", "<root><unclosed></root>\n")
+            # .ffmpeg-cache 配下の外部 HTML/JSON は check 18 の走査対象から除外されること
+            _write_text(
+                root / ".ffmpeg-cache/windows/ffmpeg/doc/ffmpeg.html",
+                f"external {chr(0xFFFD)}\n{CONFLICT_MID}",
+            )
+            _write_text(
+                root / ".ffmpeg-cache/windows/ffmpeg/ytb-ffmpeg-manifest.json",
+                "{invalid external cache}\n",
+            )
 
             syn = cdc.check_text_and_syntax(root=root)
             self.assertEqual(syn.worst(), cdc.ERROR)
@@ -1052,6 +1088,7 @@ jobs:
             self.assertIn("conflict.md", joined)
             self.assertIn("broken.json", joined)
             self.assertIn("broken.xml", joined)
+            self.assertNotIn(".ffmpeg-cache", joined)
 
     def _assert_rust_cycles_ok(self, files: dict[str, str]) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -1437,7 +1437,7 @@ TEXT_CHECK_SUFFIXES = {
     ".yml", ".yaml", ".json", ".toml", ".html", ".css", ".lua", ".xml",
 }
 SKIP_DIR_NAMES = {
-    "node_modules", "target", ".git", "build", "__pycache__", "gen",
+    "node_modules", "target", ".git", "build", "__pycache__", "gen", ".ffmpeg-cache",
 }
 
 
