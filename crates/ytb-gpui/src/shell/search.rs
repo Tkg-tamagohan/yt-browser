@@ -16,9 +16,10 @@ use crate::logic::feed::feed_prefetch_window;
 use crate::logic::search::{next_search_count, should_fetch_more_from_backend};
 use crate::logic::shortcuts::ShortcutRowKey;
 use crate::pages::search::{
-    render_search_load_more_row, render_search_page, render_search_row, search_is_narrow_layout,
-    search_virtual_row_height, SearchClickCb, SearchPageCallbacks, SearchRowCallbacks,
-    SearchRowRenderCtx, SEARCH_PREFETCH_BUCKET_SIZE, SEARCH_THUMB_PREFETCH_WINDOW,
+    render_search_load_more_row, render_search_page, render_search_row, search_effective_width,
+    search_row_width_band, search_virtual_row_height, SearchClickCb, SearchPageCallbacks,
+    SearchRowCallbacks, SearchRowRenderCtx, SEARCH_PREFETCH_BUCKET_SIZE,
+    SEARCH_THUMB_PREFETCH_WINDOW,
 };
 
 use super::{fetch_video_action_snapshot, NavTab, ShellView};
@@ -418,8 +419,9 @@ impl ShellView {
     ) -> impl IntoElement {
         let query_non_empty = !self.search.query_input.read(cx).text().trim().is_empty();
         let row_callbacks = self.search_row_callbacks(cx);
-        let narrow = search_is_narrow_layout(viewport_width, self.queue_store.panel_open);
-        let row_height = search_virtual_row_height(self.density, narrow);
+        let effective_width = search_effective_width(viewport_width, self.queue_store.panel_open);
+        let actions_placement = search_row_width_band(effective_width).actions_placement();
+        let row_height = search_virtual_row_height(effective_width, self.density);
 
         let e_load_more = cx.entity().clone();
         let on_load_more: SearchClickCb = Rc::new(move |_, cx| {
@@ -482,7 +484,7 @@ impl ShellView {
                                 &render_ctx,
                                 &row_cbs_vlist,
                                 Some(row_height),
-                                narrow,
+                                actions_placement,
                             ));
                         } else if this.search.session.pagination.has_more && idx == results_len {
                             out.push(render_search_load_more_row(

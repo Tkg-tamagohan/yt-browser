@@ -38,6 +38,15 @@ use crate::theme::{Density, DensityMetrics, Theme};
 /// 左列＋右列の 2 カラムから縦積み 1 カラムへ切り替える幅閾値（`+page.svelte` と同一 760px）。
 pub const FEED_NARROW_BREAKPOINT_PX: f32 = 760.0;
 
+/// 右側キューパネル展開時の固定幅（`shell/queue.rs` のパネル幅 340px と一致）。
+pub const FEED_QUEUE_PANEL_WIDTH_PX: f32 = 340.0;
+
+/// 2 カラム時の左列（購読管理パネル）の固定幅（px）。
+pub const FEED_LEFT_COL_WIDTH_PX: f32 = 340.0;
+
+/// 2 カラム時の左右カラム間ギャップ（`gap_3` = 12px）。
+pub const FEED_GRID_GAP_PX: f32 = 12.0;
+
 /// 仮想リストでサムネイル先読みする 1 ウィンドウあたりの上限件数（LRU 上限 256 件より十分小さく保つ）。
 pub const FEED_THUMB_PREFETCH_WINDOW: usize = 32;
 
@@ -47,13 +56,80 @@ pub const FEED_PREFETCH_BUCKET_SIZE: usize = 8;
 /// ドロップダウン幅（px）。
 const FEED_DROPDOWN_WIDTH: f32 = 210.0;
 
-/// 仮想リスト 1 行の固定高さ（uniform_list 用）。
-/// 2 行クランプ済みタイトル＋1 行メタ行＋最大 2 段折り返しアクションチップ群＋下罫線（1px）を
-/// クリップせず収める高さを確保する。
-pub fn feed_virtual_row_height(density: Density) -> f32 {
-    match density {
-        Density::Comfortable => 136.0,
-        Density::Compact => 120.0,
+/// キューパネル開閉を考慮した `/feed` の実効コンテンツ幅（px）を返す。
+pub fn feed_effective_width(viewport_width: f32, queue_open: bool) -> f32 {
+    if queue_open {
+        (viewport_width - FEED_QUEUE_PANEL_WIDTH_PX).max(0.0)
+    } else {
+        viewport_width.max(0.0)
+    }
+}
+
+/// 実効幅が `FEED_NARROW_BREAKPOINT_PX`（760px）未満のため縦積み 1 カラムへ切り替えるべきか。
+pub fn feed_is_narrow_layout(viewport_width: f32, queue_open: bool) -> bool {
+    feed_effective_width(viewport_width, queue_open) < FEED_NARROW_BREAKPOINT_PX
+}
+
+/// `/feed` 動画リスト領域（2 カラム時は右リストペイン、狭幅 1 カラム時は全幅）の実効幅（px）を返す。
+pub fn feed_list_effective_width(viewport_width: f32, queue_open: bool) -> f32 {
+    let eff = feed_effective_width(viewport_width, queue_open);
+    if eff < FEED_NARROW_BREAKPOINT_PX {
+        eff
+    } else {
+        (eff - FEED_LEFT_COL_WIDTH_PX - FEED_GRID_GAP_PX).max(0.0)
+    }
+}
+
+/// `/feed` 動画リスト領域の幅帯（4 帯域）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeedRowWidthBand {
+    /// `pane_w >= 540.0`: `ActionsPlacement::Below`（アクション 1 段想定）。
+    Wide,
+    /// `440.0 <= pane_w < 540.0`: `ActionsPlacement::Below`（アクション最大 2 段想定）。
+    Medium,
+    /// `340.0 <= pane_w < 440.0`: `ActionsPlacement::FullWidthBelow`（全幅アクション最大 2 段想定）。
+    Narrow,
+    /// `pane_w < 340.0`: `ActionsPlacement::FullWidthBelow`（全幅アクション最大 3 段想定）。
+    UltraNarrow,
+}
+
+impl FeedRowWidthBand {
+    /// 幅帯に対応する `VideoRow` のアクション配置を返す。
+    pub fn actions_placement(self) -> ActionsPlacement {
+        match self {
+            Self::Wide | Self::Medium => ActionsPlacement::Below,
+            Self::Narrow | Self::UltraNarrow => ActionsPlacement::FullWidthBelow,
+        }
+    }
+}
+
+/// リストペイン実効幅 `pane_w` から `/feed` 動画行の幅帯を決定する。
+pub fn feed_row_width_band(pane_w: f32) -> FeedRowWidthBand {
+    if pane_w >= 540.0 {
+        FeedRowWidthBand::Wide
+    } else if pane_w >= 440.0 {
+        FeedRowWidthBand::Medium
+    } else if pane_w >= 340.0 {
+        FeedRowWidthBand::Narrow
+    } else {
+        FeedRowWidthBand::UltraNarrow
+    }
+}
+
+/// 仮想リスト 1 行の固定高さ（`uniform_list` 用）。
+/// リストペイン実効幅 `pane_w` の 4 帯域と密度に応じて、
+/// `ThumbSize::Sm` サムネイル・2 行クランプ済みタイトル・1 行補足行・折り返しアクションチップ群・
+/// 下罫線（1px）をクリップせず収める高さを確保する。
+pub fn feed_virtual_row_height(pane_w: f32, density: Density) -> f32 {
+    match (feed_row_width_band(pane_w), density) {
+        (FeedRowWidthBand::Wide, Density::Comfortable) => 110.0,
+        (FeedRowWidthBand::Wide, Density::Compact) => 94.0,
+        (FeedRowWidthBand::Medium, Density::Comfortable) => 136.0,
+        (FeedRowWidthBand::Medium, Density::Compact) => 120.0,
+        (FeedRowWidthBand::Narrow, Density::Comfortable) => 142.0,
+        (FeedRowWidthBand::Narrow, Density::Compact) => 126.0,
+        (FeedRowWidthBand::UltraNarrow, Density::Comfortable) => 168.0,
+        (FeedRowWidthBand::UltraNarrow, Density::Compact) => 152.0,
     }
 }
 
@@ -756,6 +832,7 @@ pub fn render_feed_row(
     item: &FeedItem,
     ctx: &FeedRowRenderCtx<'_>,
     callbacks: &FeedRowCallbacks,
+    actions_placement: ActionsPlacement,
     fixed_height: Option<f32>,
 ) -> AnyElement {
     let theme = ctx.theme;
@@ -844,7 +921,13 @@ pub fn render_feed_row(
     }
 
     // アクション行: 個別既読（未読のみ）＋ブロック＋VideoActions（livewait = true）
-    let mut actions_row = div().flex().items_center().flex_wrap().gap_1();
+    let mut actions_row = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap_1();
 
     if !item.is_read {
         let read_disabled = ctx.state.mark_read_in_flight.contains(&vid);
@@ -931,7 +1014,7 @@ pub fn render_feed_row(
             thumb_size: ThumbSize::Sm,
             dimmed: item.is_read,
             dense: false,
-            actions_placement: ActionsPlacement::Below,
+            actions_placement,
             selected,
             max_title_lines: Some(2),
             hide_bottom_border: fixed_height.is_some(),
@@ -1062,13 +1145,14 @@ pub fn render_feed_page(
     new_cat_non_empty: bool,
     viewport_width: f32,
     viewport_height: f32,
+    queue_open: bool,
     flat_list_el: Option<AnyElement>,
     callbacks: FeedPageCallbacks,
 ) -> impl IntoElement {
     let state = ctx.state;
     let theme = ctx.theme;
     let lang = ctx.lang;
-    let narrow = viewport_width < FEED_NARROW_BREAKPOINT_PX;
+    let narrow = feed_is_narrow_layout(viewport_width, queue_open);
 
     let open_dd = state.dropdown.as_ref().map(|d| &d.kind);
 
@@ -1144,7 +1228,11 @@ pub fn render_feed_page(
     if narrow {
         left_col = left_col.w_full();
     } else {
-        left_col = left_col.w(px(340.0)).flex_shrink_0().h_full().min_h_0();
+        left_col = left_col
+            .w(px(FEED_LEFT_COL_WIDTH_PX))
+            .flex_shrink_0()
+            .h_full()
+            .min_h_0();
     }
 
     if !state.channels.is_empty() {
@@ -1826,5 +1914,148 @@ mod tests {
         assert_eq!(filter_cat2, Some(10));
         assert_eq!(chan_cat_filter2, Some(10));
         assert_eq!(sub_category2, Some(10));
+    }
+
+    /// FP-04: キュー幅減算・2 カラム／狭幅判定・右ペイン実効幅・4 幅帯境界値・
+    /// `ActionsPlacement`・両密度行高・見切れゼロ（高さバジェット余裕）を検証する。
+    #[test]
+    fn fp_04_width_bands_and_virtual_row_heights() {
+        // キュー開閉による実効幅減算と下限クランプ
+        assert_eq!(feed_effective_width(1280.0, false), 1280.0);
+        assert_eq!(feed_effective_width(1280.0, true), 940.0);
+        assert_eq!(feed_effective_width(600.0, true), 260.0);
+        assert_eq!(feed_effective_width(300.0, true), 0.0);
+        assert_eq!(feed_effective_width(-10.0, false), 0.0);
+
+        // 狭幅 1 カラム境界（キュー閉: 760px、キュー開: 760 + 340 = 1100px）
+        assert!(feed_is_narrow_layout(759.0, false));
+        assert!(!feed_is_narrow_layout(760.0, false));
+        assert!(feed_is_narrow_layout(1099.0, true));
+        assert!(!feed_is_narrow_layout(1100.0, true));
+
+        // リスト領域実効幅（狭幅 1 カラム時は全幅、2 カラム時は左列 340 + ギャップ 12 = 352px 減算）
+        assert_eq!(feed_list_effective_width(759.0, false), 759.0);
+        assert_eq!(feed_list_effective_width(600.0, true), 260.0);
+        assert_eq!(feed_list_effective_width(1099.0, true), 759.0);
+        assert_eq!(feed_list_effective_width(760.0, false), 408.0);
+        assert_eq!(feed_list_effective_width(1100.0, true), 408.0);
+        assert_eq!(feed_list_effective_width(1280.0, false), 928.0);
+        assert_eq!(feed_list_effective_width(1280.0, true), 588.0);
+
+        // 4 幅帯の境界値と ActionsPlacement・Comfortable / Compact 行高
+        let cases = [
+            (
+                0.0_f32,
+                FeedRowWidthBand::UltraNarrow,
+                ActionsPlacement::FullWidthBelow,
+                168.0_f32,
+                152.0_f32,
+            ),
+            (
+                339.9,
+                FeedRowWidthBand::UltraNarrow,
+                ActionsPlacement::FullWidthBelow,
+                168.0,
+                152.0,
+            ),
+            (
+                340.0,
+                FeedRowWidthBand::Narrow,
+                ActionsPlacement::FullWidthBelow,
+                142.0,
+                126.0,
+            ),
+            (
+                439.9,
+                FeedRowWidthBand::Narrow,
+                ActionsPlacement::FullWidthBelow,
+                142.0,
+                126.0,
+            ),
+            (
+                440.0,
+                FeedRowWidthBand::Medium,
+                ActionsPlacement::Below,
+                136.0,
+                120.0,
+            ),
+            (
+                539.9,
+                FeedRowWidthBand::Medium,
+                ActionsPlacement::Below,
+                136.0,
+                120.0,
+            ),
+            (
+                540.0,
+                FeedRowWidthBand::Wide,
+                ActionsPlacement::Below,
+                110.0,
+                94.0,
+            ),
+            (
+                928.0,
+                FeedRowWidthBand::Wide,
+                ActionsPlacement::Below,
+                110.0,
+                94.0,
+            ),
+        ];
+
+        for (pane_w, expected_band, expected_placement, expected_comf, expected_comp) in cases {
+            let band = feed_row_width_band(pane_w);
+            assert_eq!(band, expected_band, "pane_w={pane_w}");
+            assert_eq!(
+                band.actions_placement(),
+                expected_placement,
+                "pane_w={pane_w}"
+            );
+            assert_eq!(
+                feed_virtual_row_height(pane_w, Density::Comfortable),
+                expected_comf,
+                "pane_w={pane_w} comfortable"
+            );
+            assert_eq!(
+                feed_virtual_row_height(pane_w, Density::Compact),
+                expected_comp,
+                "pane_w={pane_w} compact"
+            );
+        }
+
+        // 見切れゼロ検証: 4 帯域 × 両密度で実描画バジェット（パディング・サムネ・2 行タイトル・
+        // 1 行メタ・折り返しアクションチップ群・下罫線 1px）以上の固定行高が確保されること
+        let band_specs = [
+            (540.0_f32, FeedRowWidthBand::Wide, 1_usize),
+            (440.0, FeedRowWidthBand::Medium, 2),
+            (340.0, FeedRowWidthBand::Narrow, 2),
+            (260.0, FeedRowWidthBand::UltraNarrow, 3),
+        ];
+        for density in [Density::Comfortable, Density::Compact] {
+            let m = density.metrics();
+            let thumb_h = ThumbSize::Sm.height_px(m);
+            let title_h = 19.0 * 2.0;
+            let sub_h = m.row_sub_margin_top + 16.0 + m.row_sub_margin_bottom;
+            let pad_y = m.row_pad_y * 2.0;
+            let border_h = 1.0;
+
+            for (pane_w, band, action_rows) in band_specs {
+                let actions_h = 22.0 * action_rows as f32 + 4.0 * (action_rows - 1) as f32;
+                let required_h = match band.actions_placement() {
+                    ActionsPlacement::Below => {
+                        pad_y + thumb_h.max(title_h + sub_h + actions_h) + border_h
+                    }
+                    ActionsPlacement::FullWidthBelow => {
+                        let top_h = thumb_h.max(title_h + sub_h);
+                        pad_y + top_h + 6.0 + actions_h + border_h
+                    }
+                    ActionsPlacement::Side => unreachable!(),
+                };
+                let actual_h = feed_virtual_row_height(pane_w, density);
+                assert!(
+                    actual_h >= required_h,
+                    "density={density:?} band={band:?}: actual_h={actual_h} < required_h={required_h}"
+                );
+            }
+        }
     }
 }
