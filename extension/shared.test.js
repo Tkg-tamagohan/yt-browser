@@ -14,6 +14,7 @@ import {
   classify,
   classifyKind,
   hasUsablePosition,
+  isTrustedExtensionSender,
   runWithTimeout,
   schemePrefix,
   withTimeParam,
@@ -154,6 +155,30 @@ describe("runWithTimeout", () => {
 
     lateDone?.({ ok: true }, null);
     assert.equal(calls.length, 1);
+  });
+});
+
+describe("isTrustedExtensionSender", () => {
+  const SELF_ID = "abcdefghijklmnopabcdefghijklmnop";
+
+  test("同一拡張 ID かつタブ非経由の送信元のみ受理する", () => {
+    assert.equal(isTrustedExtensionSender({ id: SELF_ID }, SELF_ID), true);
+    assert.equal(
+      isTrustedExtensionSender({ id: SELF_ID, url: "chrome-extension://x/popup.html" }, SELF_ID),
+      true,
+    );
+  });
+
+  test("他拡張・タブ経由（content script）・不正送信元を拒否する", () => {
+    assert.equal(isTrustedExtensionSender({ id: "other-ext-id" }, SELF_ID), false);
+    assert.equal(
+      isTrustedExtensionSender({ id: SELF_ID, tab: { id: 1 } }, SELF_ID),
+      false,
+    );
+    assert.equal(isTrustedExtensionSender(null, SELF_ID), false);
+    assert.equal(isTrustedExtensionSender(undefined, SELF_ID), false);
+    assert.equal(isTrustedExtensionSender({ id: SELF_ID }, ""), false);
+    assert.equal(isTrustedExtensionSender({ id: SELF_ID }, undefined), false);
   });
 });
 

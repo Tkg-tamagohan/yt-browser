@@ -1,6 +1,6 @@
 // FR-17・FR-29・FR-50・FR-51（仕様決定 AC・AX・CA・CB・DN）の拡張側ロジック。
 // background.js（type="module"）・popup.js（type="module"）・
-// Vitest（extension/shared.test.js）のすべてから import できるよう、
+// Node テスト（extension/shared.test.js）のすべてから import できるよう、
 // DOM・chrome API に触れない純粋関数だけを置く
 
 const VIDEO_ID = /^[A-Za-z0-9_-]{11}$/;
@@ -63,8 +63,8 @@ export function hasUsablePosition(pos) {
 
 /**
  * URL の `t=` を秒へ付け替える。既存の `t=` は上書きし、
- * 他のクエリは温存する（アプリ側の t= 解釈は deeplink.svelte.ts の
- * parseTimeParam が担うので、ここでは整数秒を書くだけにする）
+ * 他のクエリは温存する（アプリ側の t= 解釈は ytb-core の
+ * parse_start_seconds が担うので、ここでは整数秒を書くだけにする）
  */
 export function withTimeParam(url, seconds) {
   const u = new URL(url);
@@ -94,4 +94,18 @@ export function runWithTimeout(invokeFn, timeoutMs, onDone) {
   invokeFn((response, err) => {
     finish(err ?? null, response);
   });
+}
+
+/**
+ * 拡張内（ポップアップ等）からのメッセージ送信元かを検証する。
+ * 同一拡張 ID かつタブ経由（content script 等）でないことを要求する
+ */
+export function isTrustedExtensionSender(sender, runtimeId) {
+  return (
+    Boolean(sender) &&
+    typeof runtimeId === "string" &&
+    runtimeId.length > 0 &&
+    sender.id === runtimeId &&
+    !sender.tab
+  );
 }

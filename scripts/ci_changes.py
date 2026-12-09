@@ -321,6 +321,46 @@ def _resolve_tool(tool: str, platform: str) -> str:
     return tool
 
 
+MIN_NODE_MAJOR = 24
+
+
+def check_node_major_version(
+    node_exe: str, min_major: int = MIN_NODE_MAJOR
+) -> str | None:
+    """Node.js のメジャーバージョンを確認し、不足・未検出時は案内文を返す。"""
+    try:
+        res = subprocess.run(
+            [node_exe, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except OSError as exc:
+        return (
+            f"NOTE: `{node_exe}` を起動できませんでした ({exc})。"
+            f"CI（node-version: \"{min_major}\"）に合わせて Node.js {min_major}+ の導入を確認してください。"
+        )
+    raw_ver = (res.stdout or "").strip()
+    if res.returncode != 0 or not raw_ver:
+        return (
+            f"NOTE: `{node_exe} --version` から版数を取得できませんでした。"
+            f"CI に合わせて Node.js {min_major}+ の導入を確認してください。"
+        )
+    major_str = raw_ver.lstrip("vV").split(".", 1)[0]
+    if not major_str.isdigit():
+        return (
+            f"NOTE: Node.js バージョン `{raw_ver}` を解釈できませんでした。"
+            f"CI に合わせて Node.js {min_major}+ を推奨します。"
+        )
+    major = int(major_str)
+    if major < min_major:
+        return (
+            f"NOTE: 検出された Node.js は {raw_ver} です。"
+            f"CI は node-version: \"{min_major}\" を使用しているため、Node.js {min_major}+ への更新を推奨します。"
+        )
+    return None
+
+
 def build_local_verification_plan(
     flags: dict[str, bool],
     *,
@@ -564,6 +604,14 @@ def run_local_mode(
             status = f"SKIP ({step.skip_reason})" if step.skip_reason else "PLAN"
             results.append((step, status))
     else:
+        ext_step = next(
+            (s for s in plan if s.name == "consistency:extension-test" and not s.skip_reason and s.argv),
+            None,
+        )
+        if ext_step is not None and ext_step.argv:
+            node_notice = check_node_major_version(ext_step.argv[0])
+            if node_notice:
+                print(node_notice, file=sys.stderr, flush=True)
         aborted = False
         for step in plan:
             if step.skip_reason:

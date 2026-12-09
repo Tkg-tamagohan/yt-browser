@@ -173,7 +173,11 @@ Section "Install"
     StrCpy $HadBackup "0"
   ${EndIf}
 
+  ClearErrors
   WriteUninstaller "$INSTDIR\uninstall.exe"
+  ${If} ${Errors}
+    Abort "Failed to write uninstall.exe to $INSTDIR."
+  ${EndIf}
 
   CreateShortcut "${START_MENU_SHORTCUT}" "$INSTDIR\${APP_EXE_NAME}" "" "$INSTDIR\${APP_EXE_NAME}" 0
 !ifdef CLEANUP_LEGACY_START_MENU_SUBDIR

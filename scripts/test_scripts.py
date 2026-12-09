@@ -589,6 +589,30 @@ class TestCiChanges(unittest.TestCase):
             self.assertIn("`FAIL (FileNotFoundError)`", out_missing)
             self.assertIn("`SKIP (aborted)`", out_missing)
 
+        # 4. Node.js 24+ メジャーバージョン案内（不足・未起動時は案内を返し、24+ では None）
+        with mock.patch.object(
+            ci_changes.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(["node", "--version"], 0, stdout="v24.1.0\n", stderr=""),
+        ):
+            self.assertIsNone(ci_changes.check_node_major_version("node"))
+
+        with mock.patch.object(
+            ci_changes.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(["node", "--version"], 0, stdout="v22.18.0\n", stderr=""),
+        ):
+            notice_old = ci_changes.check_node_major_version("node")
+            self.assertIsNotNone(notice_old)
+            assert notice_old is not None
+            self.assertIn("24+", notice_old)
+
+        with mock.patch.object(ci_changes.subprocess, "run", side_effect=FileNotFoundError("no node")):
+            notice_missing = ci_changes.check_node_major_version("node")
+            self.assertIsNotNone(notice_missing)
+            assert notice_missing is not None
+            self.assertIn("24+", notice_missing)
+
 
 class TestBumpAndReleaseScripts(unittest.TestCase):
     """SC-03〜SC-05: bump_version / make_latest_json / verify_release の単体テスト。"""
@@ -3171,7 +3195,7 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
         self.assertNotIn("CODE_SIGN_PFX_PASSWORD", ci_yml)
         self.assertIn("scripts\\test_windows_signing_ci.ps1", ci_yml)
 
-        # 3. release.yml の必須セキュリティ要件（Secrets 検査・PR ガード・always 掃除・release 制限・外部 .ps1 呼び出し）
+        # 3. release.yml の必須セキュリティ要件（SHA 固定・dry_run 鍵分離・原子的アップロード・Secrets 検査・PR ガード・always 掃除・release 制限・外部 .ps1 呼び出し）
         for token in (
             "CODE_SIGN_PFX_BASE64",
             "CODE_SIGN_PFX_PASSWORD",
@@ -3180,8 +3204,18 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
             "if: github.event_name == 'push'",
             "scripts\\build_and_sign_windows.ps1",
             "scripts\\cleanup_windows_signing.ps1",
+            "ref: ${{ github.sha }}",
+            "git rev-parse --verify HEAD",
+            "ref: ${{ needs.preflight.outputs.source_sha }}",
+            "needs: [preflight, build]",
+            "dry_run:",
+            "type: boolean",
+            "default: true",
+            "-DryRun",
+            'gh release upload "$TAG_NAME" --clobber -- dist/latest.json',
         ):
             self.assertIn(token, release_yml)
+        self.assertNotIn('gh release upload "$TAG_NAME" --clobber -- dist/*', release_yml)
 
         # 4. 全 workflow の shell: powershell run: ブロックが ASCII のみであること
         # （GitHub Actions は BOM なしで一時 .ps1 を生成し PowerShell 5.1 が CP1252 誤読するため）
@@ -3231,6 +3265,8 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
             "scripts\\verify_windows_signature.ps1",
             "installer\\yt-browser.nsi",
             "-AuditDir",
+            "[switch]$DryRun",
+            "New-DryRunSigningMaterial",
             "cargo build --release --locked -p ytb-gpui --bin yt-browser",
         ):
             self.assertIn(token, build_ps1, f"build_and_sign_windows.ps1 に {token} がありません")
@@ -3260,6 +3296,8 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
             '"/UPDATE"',
             '"/R"',
             "QuietUninstallString",
+            'WriteUninstaller "$INSTDIR\\uninstall.exe"',
+            'Abort "Failed to write uninstall.exe to $INSTDIR."',
             'Section "Uninstall"',
         ):
             self.assertIn(token, nsi_text, f"installer/yt-browser.nsi に {token} がありません")
@@ -3288,7 +3326,7 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
         for token in ("captureKind", "'app'", "'uninstaller'"):
             self.assertIn(token, sign_ps1, f"sign_windows.ps1 に {token} がありません")
 
-        # Tauri v2 により原本復元される $appExe を $verifyTargets へ直接含めないこと
+        # sign_windows.ps1 の監査キャプチャ経由で検証される $appExe を $verifyTargets へ直接含めないこと
         verify_targets_matches = re.findall(
             r"^\s*\$verifyTargets\s*=\s*(.+)$",
             build_ps1,
@@ -3304,6 +3342,7 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
         test_ps1 = ps_texts["test_windows_signing_ci.ps1"]
         self.assertIn("$global:LASTEXITCODE = 0", test_ps1)
         self.assertIn("function global:Import-PfxCertificate", test_ps1)
+        self.assertIn("WIN-SIGN-13", test_ps1)
 
 
 class TestInvariantsAndWorkflowContracts(unittest.TestCase):
@@ -3314,7 +3353,7 @@ class TestInvariantsAndWorkflowContracts(unittest.TestCase):
         expected_runners = {
             "ci.yml": "ubuntu-26.04",
             "security.yml": "ubuntu-26.04",
-            "release.yml": "ubuntu-24.04",
+            "release.yml": "ubuntu-26.04",
         }
         self.assertEqual(
             _strip_yaml_inline_comment("runs-on: ubuntu-24.04 # ubuntu-latest へ戻さない"),
@@ -3589,6 +3628,21 @@ class TestBenchBaseline(unittest.TestCase):
                     except ProcessLookupError:
                         dead = True
                         break
+                    else:
+                        # POSIX コンテナ環境で PID 1 が wait() せずゾンビ（Z / X）として残る場合も終了済み扱い
+                        status_path = Path(f"/proc/{child_pid}/status")
+                        try:
+                            status_text = status_path.read_text(encoding="utf-8", errors="ignore")
+                        except OSError:
+                            status_text = ""
+                        for line in status_text.splitlines():
+                            if line.startswith("State:"):
+                                state_val = line.split(":", 1)[1].strip()
+                                if state_val.startswith(("Z", "X")):
+                                    dead = True
+                                    break
+                        if dead:
+                            break
                 import time as _time
                 _time.sleep(0.1)
             self.assertTrue(dead, f"子プロセス {child_pid} が残留している")
