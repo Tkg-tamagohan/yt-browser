@@ -130,7 +130,13 @@ pub async fn import_playlist(
     resolver: &YtDlpResolver,
     db: &Db,
 ) -> Result<Playlist, WorkflowError> {
-    let parsed = url::Url::parse(url)
+    let trimmed_url = url.trim();
+    if trimmed_url.chars().any(|c| c.is_control()) {
+        return Err(WorkflowError::invalid_input(
+            "URL に制御文字を含めることはできません",
+        ));
+    }
+    let parsed = url::Url::parse(trimmed_url)
         .map_err(|_| WorkflowError::invalid_input("URL を認識できませんでした"))?;
     if !is_youtube_playlist_url(&parsed) {
         return Err(WorkflowError::invalid_input(
@@ -142,8 +148,15 @@ pub async fn import_playlist(
     }
 
     let list_id = extract_list_id(&parsed).filter(|id| is_playlist_source_id(id));
-    let (fetched_title, items) =
-        fetch_remote_playlist(url, list_id.as_deref(), name.is_none(), ytapi, resolver, db).await?;
+    let (fetched_title, items) = fetch_remote_playlist(
+        parsed.as_str(),
+        list_id.as_deref(),
+        name.is_none(),
+        ytapi,
+        resolver,
+        db,
+    )
+    .await?;
     if items.is_empty() {
         return Err(WorkflowError::invalid_input(
             "プレイリストから動画を取得できませんでした",
@@ -153,23 +166,14 @@ pub async fn import_playlist(
     let resolved_name = resolve_imported_playlist_name(name, fetched_title.as_deref())?;
     let synced_at = list_id.as_ref().map(|_| now_utc_iso());
     run_db(db, move |db| {
-        let mut playlist = db.playlist_create(&resolved_name)?;
-        if let Err(e) = db.playlist_add_many_with_published(playlist.id, &items) {
-            let _ = db.playlist_delete(playlist.id);
-            return Err(e.into());
-        }
-        if let (Some(src_id), Some(ts)) = (list_id.as_deref(), synced_at.as_deref()) {
-            match db.playlist_set_sync_meta(playlist.id, src_id, ts) {
-                Ok(updated) => playlist = updated,
-                Err(e) => {
-                    let _ = db.playlist_delete(playlist.id);
-                    return Err(e.into());
-                }
-            }
-        } else {
-            playlist.item_count = db.playlist_item_count(playlist.id)?;
-        }
-        Ok(playlist)
+        let sync_meta = list_id.as_deref().zip(synced_at.as_deref());
+        Ok(db.playlist_create_with_items(
+            &resolved_name,
+            items
+                .iter()
+                .map(|it| (&it.video, it.published_at.as_deref())),
+            sync_meta,
+        )?)
     })
     .await
 }
@@ -872,5 +876,74 @@ mod tests {
             playlist_sync(99999, &ytapi, &yt_resolver, &db, &resolver).await,
             Err(WorkflowError::Db(DbError::NotFound))
         ));
+    }
+
+    /// A-4 / A-2: `import_playlist` が制御文字入り URL を拒否し、
+    /// 正規化済み URL を下流へ渡して単一トランザクションで取り込むことを検証する。
+    #[tokio::test]
+    async fn pl_09_import_playlist_rejects_control_chars_and_passes_normalized_url() {
+        let db = Db::connect_in_memory().unwrap();
+        let ytapi = crate::ytapi::YtApi::new(None);
+        let yt_resolver = YtDlpResolver::new(None);
+
+        for bad in [
+            "https://www.youtube.com/playlist?\nlist=PL1234567890",
+            "https://www.youtube.com/playlist?list=PL1234567890\r&x=1",
+            "https://www.youtube.com/playlist?list=PL1234567890\t&x=1",
+        ] {
+            assert!(
+                matches!(
+                    import_playlist(bad, Some("NG"), &ytapi, &yt_resolver, &db).await,
+                    Err(WorkflowError::InvalidInput(_))
+                ),
+                "expected control-char reject for {bad:?}"
+            );
+        }
+
+        // 偽 yt-dlp で下流に渡る正規化 URL（小文字スキーム/ホスト）と原子取り込みを検証
+        let tmp = tempfile::tempdir().unwrap();
+        let captured_url_path = tmp.path().join("captured_url.txt");
+        let script_path = if cfg!(windows) {
+            let p = tmp.path().join("fake-ytdlp.cmd");
+            let body = format!(
+                "@echo off\r\n\
+                echo %~1 > \"{}\"\r\n\
+                echo {{\"title\":\"Remote PL\",\"entries\":[{{\"id\":\"dQw4w9WgXcQ\",\"title\":\"V1\"}}]}}\r\n",
+                captured_url_path.display()
+            );
+            std::fs::write(&p, body).unwrap();
+            p
+        } else {
+            let p = tmp.path().join("fake-ytdlp.sh");
+            let body = format!(
+                "#!/bin/sh\nprintf '%s' \"$1\" > '{}'\nprintf '%s\\n' '{{\"title\":\"Remote PL\",\"entries\":[{{\"id\":\"dQw4w9WgXcQ\",\"title\":\"V1\"}}]}}'\n",
+                captured_url_path.display()
+            );
+            std::fs::write(&p, body).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = std::fs::metadata(&p).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&p, perms).unwrap();
+            }
+            p
+        };
+        db.setting_set(crate::yt::SETTING_YTDLP_PATH, script_path.to_str().unwrap())
+            .unwrap();
+
+        let pl = import_playlist(
+            "  HTTPS://WWW.YOUTUBE.COM/playlist?list=WL  ",
+            None,
+            &ytapi,
+            &yt_resolver,
+            &db,
+        )
+        .await
+        .unwrap();
+        assert_eq!(pl.name, "Remote PL");
+        assert_eq!(pl.item_count, 1);
+        let passed = std::fs::read_to_string(&captured_url_path).unwrap();
+        assert_eq!(passed.trim(), "https://www.youtube.com/playlist?list=WL");
     }
 }

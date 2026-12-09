@@ -1,7 +1,7 @@
 use super::vref;
 use crate::db::*;
 use crate::model::{
-    Category, ExportDump, ExportPlaylistItem, ExportSetting, EXPORT_FORMAT_VERSION,
+    Category, ExportChannel, ExportDump, ExportPlaylistItem, ExportSetting, EXPORT_FORMAT_VERSION,
 };
 
 /// 購読・カテゴリ・設定・プレイリストを一式入れた DB を作る共通準備。
@@ -436,6 +436,23 @@ fn validate_dump_enforces_boundaries_and_normalizes_playlist_channel_id() {
     let mut bad = base.clone();
     bad.channels[0].channel_id = "XXchan000000000000000001".to_string();
     assert!(matches!(db.import_dump(&bad), Err(DbError::Import(_))));
+
+    // A-7: 負の backfill_*_pos は拒否
+    for (set_neg, label) in [
+        (
+            (|c: &mut ExportChannel| c.backfill_videos_pos = -1) as fn(&mut ExportChannel),
+            "videos",
+        ),
+        (|c| c.backfill_streams_pos = -1, "streams"),
+        (|c| c.backfill_shorts_pos = -1, "shorts"),
+    ] {
+        let mut bad = base.clone();
+        set_neg(&mut bad.channels[0]);
+        assert!(
+            matches!(db.import_dump(&bad), Err(DbError::Import(_))),
+            "expected negative backfill_{label}_pos to be rejected"
+        );
+    }
 
     // 不正な ExportPlaylistItem.video_id（10 文字・記号不正）は拒否
     let mut bad = base.clone();

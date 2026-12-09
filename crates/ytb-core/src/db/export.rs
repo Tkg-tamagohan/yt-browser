@@ -364,6 +364,12 @@ fn validate_dump(dump: &ExportDump) -> Result<(), DbError> {
                 )));
             }
         }
+        if ch.backfill_videos_pos < 0 || ch.backfill_streams_pos < 0 || ch.backfill_shorts_pos < 0 {
+            return Err(import_error(format!(
+                "チャンネル {} のバックフィル位置に負の値があります",
+                ch.channel_id
+            )));
+        }
     }
     let mut setting_keys = std::collections::HashSet::new();
     for s in &dump.settings {

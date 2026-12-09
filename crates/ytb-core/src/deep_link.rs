@@ -27,7 +27,7 @@ use std::sync::{
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::model::is_video_id;
+use crate::model::{is_video_id, parse_time_value};
 use crate::ports::{emit_event, EventSink};
 use crate::util::lock;
 
@@ -107,7 +107,11 @@ impl SeqDeduper {
 
 /// `yt-browser:` スキーム URL を解析して `OpenTarget` へ変換する。対象外なら `None`。
 pub fn parse_open_url(raw: &str) -> Option<OpenTarget> {
-    let parsed = Url::parse(raw.trim()).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
     if parsed.scheme() != "yt-browser" {
         return None;
     }
@@ -158,7 +162,11 @@ pub fn parse_open_url(raw: &str) -> Option<OpenTarget> {
 /// YouTube URL を動画またはプレイリストへ分類する。
 /// `watch` + `list` 複合 URL は動画として扱う（仕様決定 AC）。
 pub fn classify_target(raw_url: &str) -> Option<OpenTarget> {
-    let parsed = Url::parse(raw_url.trim()).ok()?;
+    let trimmed = raw_url.trim();
+    if trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
     if !matches!(parsed.scheme(), "https" | "http") {
         return None;
     }
@@ -188,7 +196,7 @@ pub fn classify_target(raw_url: &str) -> Option<OpenTarget> {
 
     if path == "/playlist" && list.is_some() {
         return Some(OpenTarget::Playlist {
-            url: raw_url.trim().to_string(),
+            url: parsed.to_string(),
         });
     }
 
@@ -236,44 +244,12 @@ pub fn parse_time_param(parsed: &Url) -> Option<f64> {
 
 /// 文字列 URL から `t=` / `start=` 秒数をパースするヘルパ。
 pub fn parse_time_param_from_str(raw_url: &str) -> Option<f64> {
-    let parsed = Url::parse(raw_url.trim()).ok()?;
+    let trimmed = raw_url.trim();
+    if trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
     parse_time_param(&parsed)
-}
-
-fn parse_time_value(raw: &str) -> Option<f64> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Ok(bare) = trimmed.parse::<f64>() {
-        if bare.is_finite() {
-            return Some(bare.max(0.0));
-        }
-        return None;
-    }
-    let mut rest = trimmed;
-    let mut total = 0.0_f64;
-    let mut matched_any = false;
-    for (unit, mult) in [('h', 3600.0_f64), ('m', 60.0_f64), ('s', 1.0_f64)] {
-        if let Some(pos) = rest.find(unit) {
-            let num_str = &rest[..pos];
-            if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-                return None;
-            }
-            let val: f64 = num_str.parse().ok()?;
-            if !val.is_finite() || val < 0.0 {
-                return None;
-            }
-            total += val * mult;
-            matched_any = true;
-            rest = &rest[pos + 1..];
-        }
-    }
-    if matched_any && rest.is_empty() {
-        Some(total)
-    } else {
-        None
-    }
 }
 
 /// 受け取ったがまだフロントへ渡していない open URL。
@@ -395,5 +371,52 @@ mod tests {
         let items = pending.drain();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].seq, 7);
+    }
+
+    /// A-4: 制御文字を含む URL を拒否し、プレイリスト URL は正規化済み文字列を返す。
+    #[test]
+    fn reject_control_chars_and_return_normalized_playlist_url() {
+        for bad in [
+            "https://www.youtube.com/playlist?\nlist=PL1234567890",
+            "https://www.youtube.com/watch?\rv=dQw4w9WgXcQ",
+            "https://www.youtube.com/playlist?list=PL1234567890\t&x=1",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ\0",
+        ] {
+            assert_eq!(classify_target(bad), None, "{bad:?}");
+        }
+        for bad_scheme in [
+            "yt-browser://open?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3DdQw4w9WgXcQ\n&x=1",
+            "yt-browser://open\r?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3DdQw4w9WgXcQ",
+        ] {
+            assert_eq!(parse_open_url(bad_scheme), None, "{bad_scheme:?}");
+        }
+
+        assert_eq!(
+            classify_target("  HTTPS://WWW.YOUTUBE.COM/playlist?list=PL1234567890  "),
+            Some(OpenTarget::Playlist {
+                url: "https://www.youtube.com/playlist?list=PL1234567890".to_string(),
+            })
+        );
+    }
+
+    /// A-6: `parse_time_param` が負数で `start=` へフォールバックし、非有限値や重複 `s` を拒否する。
+    #[test]
+    fn parse_time_param_rejects_negative_non_finite_and_duplicate_seconds() {
+        assert_eq!(
+            parse_time_param_from_str("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=-10&start=25"),
+            Some(25.0)
+        );
+        assert_eq!(
+            parse_time_param_from_str("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=-10"),
+            None
+        );
+        assert_eq!(
+            parse_time_param_from_str("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=inf"),
+            None
+        );
+        assert_eq!(
+            parse_time_param_from_str("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=10s20s"),
+            None
+        );
     }
 }

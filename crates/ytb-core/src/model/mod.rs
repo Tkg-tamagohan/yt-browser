@@ -13,8 +13,8 @@ pub use export::{
 };
 pub use parse::{
     classify_broadcast_meta, classify_kind, is_channel_id, is_playlist_source_id,
-    normalize_video_id, parse_channel_ref, parse_start_seconds, BroadcastStatus, ChannelRef,
-    MetaSnapshot,
+    normalize_video_id, parse_channel_ref, parse_start_seconds, parse_time_value, BroadcastStatus,
+    ChannelRef, MetaSnapshot,
 };
 pub use parse::{is_video_id, MAX_PLAYLIST_NAME_LEN, MAX_SETTING_KEY_LEN, MAX_SETTING_VALUE_LEN};
 

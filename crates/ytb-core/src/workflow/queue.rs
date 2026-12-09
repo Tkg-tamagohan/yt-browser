@@ -74,15 +74,7 @@ pub async fn queue_save_as_playlist(
         v.video_id = validate_video_ref(v)?;
     }
     let playlist = run_db(db, move |db| {
-        let mut playlist = db.playlist_create(&name)?;
-        if let Err(e) = db.playlist_add_many(playlist.id, &items) {
-            // 項目登録の失敗で空の一覧を残さない
-            let _ = db.playlist_delete(playlist.id);
-            return Err(e.into());
-        }
-        // INSERT OR IGNORE で重複は位置維持されるため実件数を取り直す
-        playlist.item_count = db.playlist_item_count(playlist.id)?;
-        Ok(playlist)
+        Ok(db.playlist_create_with_items(&name, items.iter().map(|v| (v, None)), None)?)
     })
     .await?;
     if playlist.item_count > 0 {
@@ -186,6 +178,7 @@ pub async fn fetch_video_meta(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -334,5 +327,54 @@ mod tests {
         };
         assert!(!db.video_enrich_existing(&missing).unwrap());
         assert!(db.video_meta_lookup("jNQXAC9IVRw").unwrap().is_none());
+    }
+
+    /// A-2: `queue_save_as_playlist` が単一トランザクションで作成し、
+    /// 重複項目を除いた実件数を返却することを検証する。
+    #[tokio::test]
+    async fn wfq_04_queue_save_as_playlist_is_atomic_and_dedupes() {
+        let db = Db::connect_in_memory().unwrap();
+        let meta = MetaResolver::new_test_no_net(
+            db.clone(),
+            Arc::new(YtApi::new(None)),
+            Arc::new(InnerTube::with_test_urls(
+                "http://127.0.0.1:9/watch".to_string(),
+                "http://127.0.0.1:9/api".to_string(),
+                std::time::Duration::from_millis(100),
+            )),
+        );
+        let events = crate::ports::NoopEventSink;
+        let items = vec![
+            VideoRef {
+                video_id: "dQw4w9WgXcQ".into(),
+                title: "First".into(),
+                channel_id: None,
+                channel_title: None,
+                thumbnail_url: None,
+            },
+            VideoRef {
+                video_id: "https://youtu.be/dQw4w9WgXcQ".into(),
+                title: "Dup".into(),
+                channel_id: None,
+                channel_title: None,
+                thumbnail_url: None,
+            },
+            VideoRef {
+                video_id: "jNQXAC9IVRw".into(),
+                title: "Second".into(),
+                channel_id: None,
+                channel_title: None,
+                thumbnail_url: None,
+            },
+        ];
+        let pl = queue_save_as_playlist("  キュー保存  ", items, &db, &meta, &events)
+            .await
+            .unwrap();
+        assert_eq!(pl.name, "キュー保存");
+        assert_eq!(pl.item_count, 2);
+        let stored = db.playlist_items(pl.id).unwrap();
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[0].video_id, "dQw4w9WgXcQ");
+        assert_eq!(stored[1].video_id, "jNQXAC9IVRw");
     }
 }

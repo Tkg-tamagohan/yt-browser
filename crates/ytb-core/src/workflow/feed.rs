@@ -149,7 +149,7 @@ pub async fn feed_backfill(
     .await?;
 
     let path = resolver.resolve(db).await.ok_or(yt::YtError::NotFound)?;
-    let mut positions = [videos_pos, streams_pos, shorts_pos];
+    let mut positions = [videos_pos.max(0), streams_pos.max(0), shorts_pos.max(0)];
     poller.emit_status(
         Some(&channel_id),
         "info",
@@ -158,8 +158,9 @@ pub async fn feed_backfill(
 
     let mut inserted = 0usize;
     let mut errors = Vec::new();
+    let mut unsubscribed = false;
     for (i, (tab, kind)) in BACKFILL_TABS.iter().enumerate() {
-        let pos = positions[i];
+        let pos = positions[i].max(0);
         let start = (pos + 1).min(u32::MAX as i64) as u32;
         let end = (pos + BACKFILL_BATCH as i64).min(u32::MAX as i64) as u32;
         let po_token = run_db(db, |db| Ok(yt::po_token_setting(db))).await?;
@@ -187,10 +188,16 @@ pub async fn feed_backfill(
                     Ok(db.feed_backfill_ingest(&cid_tab, &items)?)
                 })
                 .await?;
-                if let Some(n) = ingested {
-                    inserted += n;
+                match ingested {
+                    Some(n) => {
+                        inserted += n;
+                        positions[i] = pos + fetched;
+                    }
+                    None => {
+                        unsubscribed = true;
+                        break;
+                    }
                 }
-                positions[i] = pos + fetched;
             }
             Err(e) => {
                 let msg = format!("{tab} タブ: {e}");
@@ -200,12 +207,14 @@ pub async fn feed_backfill(
         }
     }
 
-    let cid_pos = channel_id.clone();
-    run_db(db, move |db| {
-        db.channel_set_backfill_positions(&cid_pos, positions[0], positions[1], positions[2])?;
-        Ok(())
-    })
-    .await?;
+    if !unsubscribed {
+        let cid_pos = channel_id.clone();
+        run_db(db, move |db| {
+            db.channel_set_backfill_positions(&cid_pos, positions[0], positions[1], positions[2])?;
+            Ok(())
+        })
+        .await?;
+    }
 
     if inserted > 0 {
         meta_resolver.wake_now();
@@ -637,5 +646,127 @@ mod tests {
         assert!(statuses
             .iter()
             .any(|s| s.level == "warn" && s.message.contains("streams")));
+    }
+
+    /// A-7: 負のバックフィル位置は 0 に丸めて実行し、取得途中の購読解除（`ingested.is_none()`）時は
+    /// 即座に `break` して残タブと `channel_set_backfill_positions` をスキップすることを検証する。
+    #[tokio::test]
+    async fn wfd_05_feed_backfill_clamps_negative_pos_and_breaks_on_unsubscribe() {
+        let db = Db::connect_in_memory().unwrap();
+        let events = Arc::new(CapturingEvents::new());
+        let poller = test_poller_with_events(&db, events);
+        let meta = test_meta_resolver(&db);
+        let resolver = YtDlpResolver::new(None);
+
+        let ch_id = "UCbackfillUn000000000001";
+        seed_channel_with_videos(&db, ch_id, "解除テストCH", &[]);
+        // 不正な負値が残っていたケースを模擬
+        db.channel_set_backfill_positions(ch_id, -5, 0, 0).unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let streams_started_flag = tmp.path().join("streams_started.flag");
+        let unsub_flag = tmp.path().join("unsub.flag");
+        let shorts_ran_flag = tmp.path().join("shorts_ran.flag");
+        let range_log = tmp.path().join("range.txt");
+
+        let script_path = if cfg!(windows) {
+            let p = tmp.path().join("fake-ytdlp-unsub.cmd");
+            let body = format!(
+                "@echo off\r\n\
+                set \"URL=%~1\"\r\n\
+                set \"START=%~4\"\r\n\
+                set \"END=%~6\"\r\n\
+                echo %URL% | findstr /C:\"/shorts\" >nul\r\n\
+                if %ERRORLEVEL%==0 (\r\n\
+                  echo ran > \"{}\"\r\n\
+                  echo {{\"entries\":[]}}\r\n\
+                  exit /b 0\r\n\
+                )\r\n\
+                echo %URL% | findstr /C:\"/streams\" >nul\r\n\
+                if %ERRORLEVEL%==0 (\r\n\
+                  echo started > \"{}\"\r\n\
+                  for /L %%i in (1,1,100) do (\r\n\
+                    if exist \"{}\" goto unsub_ready\r\n\
+                    ping -n 1 -w 20 127.0.0.1 >nul\r\n\
+                  )\r\n\
+                  :unsub_ready\r\n\
+                  echo {{\"entries\":[{{\"id\":\"bfStrm00001\",\"title\":\"Stream1\"}}]}}\r\n\
+                  exit /b 0\r\n\
+                )\r\n\
+                echo %START%:%END% > \"{}\"\r\n\
+                echo {{\"entries\":[{{\"id\":\"bfVid000001\",\"title\":\"V1\"}},{{\"id\":\"bfVid000002\",\"title\":\"V2\"}}]}}\r\n\
+                exit /b 0\r\n",
+                shorts_ran_flag.display(),
+                streams_started_flag.display(),
+                unsub_flag.display(),
+                range_log.display(),
+            );
+            std::fs::write(&p, body).unwrap();
+            p
+        } else {
+            let p = tmp.path().join("fake-ytdlp-unsub.sh");
+            let body = format!(
+                "#!/bin/sh\n\
+                case \"$1\" in\n\
+                  */shorts) echo ran > '{}'; printf '%s\\n' '{{\"entries\":[]}}'; exit 0 ;;\n\
+                  */streams)\n\
+                    echo started > '{}'\n\
+                    i=0\n\
+                    while [ ! -f '{}' ] && [ $i -lt 100 ]; do sleep 0.02; i=$((i+1)); done\n\
+                    printf '%s\\n' '{{\"entries\":[{{\"id\":\"bfStrm00001\",\"title\":\"Stream1\"}}]}}'\n\
+                    exit 0 ;;\n\
+                esac\n\
+                printf '%s:%s' \"$4\" \"$6\" > '{}'\n\
+                printf '%s\\n' '{{\"entries\":[{{\"id\":\"bfVid000001\",\"title\":\"V1\"}},{{\"id\":\"bfVid000002\",\"title\":\"V2\"}}]}}'\n",
+                shorts_ran_flag.display(),
+                streams_started_flag.display(),
+                unsub_flag.display(),
+                range_log.display(),
+            );
+            std::fs::write(&p, body).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = std::fs::metadata(&p).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&p, perms).unwrap();
+            }
+            p
+        };
+        db.setting_set(SETTING_YTDLP_PATH, script_path.to_str().unwrap())
+            .unwrap();
+
+        let db_unsub = db.clone();
+        let streams_started_bg = streams_started_flag.clone();
+        let unsub_bg = unsub_flag.clone();
+        let unsub_task = tokio::spawn(async move {
+            for _ in 0..200 {
+                if streams_started_bg.exists() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let _ = db_unsub.channel_delete(ch_id);
+            let _ = std::fs::write(&unsub_bg, b"1");
+        });
+
+        let outcome = feed_backfill(ch_id, &db, &resolver, &poller, &meta)
+            .await
+            .unwrap();
+        unsub_task.await.unwrap();
+
+        assert_eq!(outcome.inserted, 2);
+        assert_eq!(outcome.videos_pos, 2);
+        assert_eq!(outcome.streams_pos, 0);
+        assert_eq!(outcome.shorts_pos, 0);
+        assert!(outcome.errors.is_empty());
+        assert!(
+            !shorts_ran_flag.exists(),
+            "購読解除後は /shorts タブへ進まず打ち切るべき"
+        );
+        // 負の位置 -5 が 0 にクランプされて 1:100 で呼ばれたこと
+        let passed_range = std::fs::read_to_string(&range_log).unwrap();
+        assert_eq!(passed_range.trim(), "1:100");
+        assert!(db.channel_get(ch_id).unwrap().is_none());
     }
 }

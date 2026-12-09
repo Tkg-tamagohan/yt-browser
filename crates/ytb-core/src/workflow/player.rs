@@ -9,6 +9,16 @@ use crate::yt;
 
 use super::{parse_video_id, run_db, WorkflowError};
 
+fn validate_explicit_start(start_sec: Option<f64>) -> Result<Option<f64>, WorkflowError> {
+    match start_sec {
+        Some(sec) if !sec.is_finite() => Err(WorkflowError::invalid_input(
+            "開始位置が有限の数値ではありません",
+        )),
+        Some(sec) => Ok(Some(sec.max(0.0))),
+        None => Ok(None),
+    }
+}
+
 /// `play_video` の共通ワークフロー。
 /// 開始位置の解決順: 明示 `start_sec` > URL の `t=`/`start=` > `resume` 履歴位置 > 0。
 /// `pip` 省略時は設定 `pip.default`（未設定は PiP 既定）で解決する。
@@ -23,11 +33,8 @@ pub async fn play_video(
     db: &Db,
 ) -> Result<u32, WorkflowError> {
     let id = parse_video_id(video_id)?;
-    let explicit_start = if let Some(sec) = start_sec {
-        Some(sec.max(0.0))
-    } else {
-        parse_start_seconds(video_id)
-    };
+    let explicit_start =
+        validate_explicit_start(start_sec)?.or_else(|| parse_start_seconds(video_id));
     let id_db = id.clone();
     let (resolved_start, resolved_pip, global_format, pip_format) = run_db(db, move |db| {
         let start_sec = match explicit_start {
@@ -69,8 +76,8 @@ pub async fn player_switch(
     db: &Db,
 ) -> Result<(), WorkflowError> {
     let id = parse_video_id(video_id)?;
-    let resolved_start = if let Some(sec) = start_sec {
-        sec.max(0.0)
+    let resolved_start = if let Some(sec) = validate_explicit_start(start_sec)? {
+        sec
     } else if let Some(sec) = parse_start_seconds(video_id) {
         sec
     } else if resume {
@@ -126,4 +133,46 @@ pub async fn player_set_queue(
     Ok(players
         .set_queue(instance_id, items, loop_all, base_seq)
         .await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn test_player_manager(db: &Db) -> PlayerManager {
+        let http = crate::util::http::HttpClients::new()
+            .expect("http clients")
+            .standard;
+        PlayerManager::new(
+            Arc::new(crate::ports::NoopEventSink),
+            Arc::new(crate::ports::NoopMonitorProvider),
+            db.clone(),
+            PathBuf::from("."),
+            crate::yt::YtDlpResolver::new(None),
+            None,
+            None,
+            http,
+            Arc::new(|_, _, _, _| {}),
+            Arc::new(|_| {}),
+        )
+    }
+
+    /// A-6: `play_video` / `player_switch` が `NaN` / `INFINITY` の `start_sec` を拒否する。
+    #[tokio::test]
+    async fn reject_non_finite_start_sec() {
+        let db = Db::connect_in_memory().unwrap();
+        let players = test_player_manager(&db);
+
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(matches!(
+                play_video("dQw4w9WgXcQ", false, None, None, Some(bad), &players, &db).await,
+                Err(WorkflowError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                player_switch(1, "dQw4w9WgXcQ", false, Some(bad), &players, &db).await,
+                Err(WorkflowError::InvalidInput(_))
+            ));
+        }
+    }
 }
