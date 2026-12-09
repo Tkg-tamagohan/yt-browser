@@ -3387,6 +3387,7 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
 
         for token in (
             "node --test extension/shared.test.js",
+            "choco install nsis",
             'endswith(".AppImage")',
             'endswith(".deb")',
             'endswith(".rpm")',

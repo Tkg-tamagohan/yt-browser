@@ -97,6 +97,34 @@ jobs:
           ref: ${{ needs.preflight.outputs.source_sha }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Install NSIS (makensis)
+        shell: powershell
+        run: |
+          $makensis = $null
+          $cmd = Get-Command 'makensis.exe' -ErrorAction SilentlyContinue
+          if ($null -ne $cmd -and -not [string]::IsNullOrWhiteSpace($cmd.Source)) {
+            $makensis = $cmd.Source
+          } elseif (Test-Path -LiteralPath 'C:\Program Files (x86)\NSIS\makensis.exe' -PathType Leaf) {
+            $makensis = 'C:\Program Files (x86)\NSIS\makensis.exe'
+          } elseif (Test-Path -LiteralPath 'C:\Program Files\NSIS\makensis.exe' -PathType Leaf) {
+            $makensis = 'C:\Program Files\NSIS\makensis.exe'
+          }
+          if ([string]::IsNullOrWhiteSpace($makensis)) {
+            choco install nsis --no-progress -y
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            foreach ($candidate in @('C:\Program Files (x86)\NSIS\makensis.exe', 'C:\Program Files\NSIS\makensis.exe')) {
+              if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                $makensis = $candidate
+                break
+              }
+            }
+          }
+          if ([string]::IsNullOrWhiteSpace($makensis)) {
+            Write-Error 'makensis.exe was not found after installing NSIS.'
+            exit 1
+          }
+          & $makensis /VERSION
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify signing key
         if: github.event_name == 'push' && needs.preflight.outputs.dry_run == 'false'
         shell: bash
