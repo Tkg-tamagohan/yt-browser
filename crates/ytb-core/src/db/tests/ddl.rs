@@ -46,6 +46,8 @@ fn migrated_schema_contains_core_objects() {
         "idx_videos_broadcast_active",
         "idx_videos_feed_broadcast",
         "idx_queue_state_playlist",
+        "idx_playlist_items_pos",
+        "idx_queue_items_video_pos",
     ];
 
     let missing_tables: Vec<_> = tables

@@ -551,4 +551,13 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: "ALTER TABLE playlists ADD COLUMN source_list_id TEXT;
               ALTER TABLE playlists ADD COLUMN synced_at TEXT;",
     },
+    // Track E (E-1 + E-7): playlist_items(playlist_id, position) と
+    // queue_items(video_id, position) の複合インデックスを追加し、
+    // プレイリスト項目走査・並び替えと履歴更新時のチャンネル名補完での全表走査を解消する。
+    Migration {
+        version: 27,
+        name: "playlist_and_queue_item_indexes",
+        sql: "CREATE INDEX idx_playlist_items_pos ON playlist_items(playlist_id, position);
+              CREATE INDEX idx_queue_items_video_pos ON queue_items(video_id, position);",
+    },
 ];

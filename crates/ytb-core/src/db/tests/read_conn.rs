@@ -471,3 +471,129 @@ fn history_stats_snapshot_consistency_under_concurrent_writes() {
         h.join().unwrap();
     }
 }
+
+/// RC-10 (Track E / E-5): `export_dump` が `with_read_tx` により書き込みロック保持中もブロックせず、
+/// 単一 WAL スナップショット上でテーブル間の一貫した状態を並行読み取りできることを検証する。
+#[test]
+fn export_dump_reads_consistent_snapshot_concurrently_without_blocking_on_write_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rc10.db");
+    let db = Db::connect(&path).unwrap();
+
+    db.setting_set("rc10.phase", "0").unwrap();
+    let pl = db.playlist_create("RC10 List").unwrap();
+    db.playlist_add(
+        pl.id,
+        &crate::model::VideoRef {
+            video_id: "rc10vid0000".to_string(),
+            title: "Init Video".to_string(),
+            channel_id: Some("UCrc100000000000000001".to_string()),
+            channel_title: Some("RC10 CH".to_string()),
+            thumbnail_url: None,
+        },
+    )
+    .unwrap();
+
+    // 1. 書き込み側が conn ロックと未コミットトランザクションを保持している間でも、
+    //    export_dump は read_conn 経由でブロックせずに直前コミット済みスナップショットを読める
+    {
+        let mut wconn = db.lock().unwrap();
+        let tx = wconn.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES ('rc10.phase', 'uncommitted')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO playlists (name, sort_order) VALUES ('Uncommitted', 99)",
+            [],
+        )
+        .unwrap();
+
+        let db_r = db.clone();
+        let dump = std::thread::spawn(move || db_r.export_dump().unwrap())
+            .join()
+            .unwrap();
+        assert_eq!(
+            dump.settings
+                .iter()
+                .find(|s| s.key == "rc10.phase")
+                .map(|s| s.value.as_str()),
+            Some("0"),
+            "未コミットの書き込みが export_dump に漏れないこと"
+        );
+        assert_eq!(dump.playlists.len(), 1);
+        assert_eq!(dump.playlists[0].items.len(), 1);
+        tx.rollback().unwrap();
+    }
+
+    // 2. 並行書き込みと並行 export_dump の実行中も常にスナップショット整合性を保つ
+    const READERS: usize = 2;
+    let start = Arc::new(Barrier::new(READERS + 1));
+    let done = Arc::new(AtomicBool::new(false));
+    let mut readers = Vec::new();
+    for _ in 0..READERS {
+        let db_r = db.clone();
+        let b = Arc::clone(&start);
+        let d = Arc::clone(&done);
+        readers.push(std::thread::spawn(move || {
+            b.wait();
+            let mut reads = 0usize;
+            while !d.load(Ordering::Acquire) || reads < 10 {
+                let dump = db_r.export_dump().unwrap();
+                let phase: usize = dump
+                    .settings
+                    .iter()
+                    .find(|s| s.key == "rc10.phase")
+                    .unwrap()
+                    .value
+                    .parse()
+                    .unwrap();
+                // 同一トランザクションで settings(rc10.phase=step) と playlist_items(+1件) を書くため、
+                // playlist_items 件数は常に初期 1 件 + phase に一致する
+                assert_eq!(dump.playlists.len(), 1);
+                assert_eq!(
+                    dump.playlists[0].items.len(),
+                    1 + phase,
+                    "settings の phase={phase} と playlist_items 件数が単一スナップショットで一致すること"
+                );
+                reads += 1;
+            }
+        }));
+    }
+
+    start.wait();
+    for step in 1..=20 {
+        let mut wconn = db.lock().unwrap();
+        let tx = wconn.transaction().unwrap();
+        let vid = format!("rc10vid{step:04}");
+        Db::video_upsert(
+            &tx,
+            &crate::model::VideoRef {
+                video_id: vid.clone(),
+                title: format!("Video {step}"),
+                channel_id: Some("UCrc100000000000000001".to_string()),
+                channel_title: Some("RC10 CH".to_string()),
+                thumbnail_url: None,
+            },
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO playlist_items (playlist_id, video_id, position) VALUES (?1, ?2, ?3)",
+            rusqlite::params![pl.id, vid, step as i64],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES ('rc10.phase', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [step.to_string()],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    done.store(true, Ordering::Release);
+    for h in readers {
+        h.join().unwrap();
+    }
+}

@@ -52,16 +52,17 @@ impl Db {
 
     /// 1 件の取得。未登録は None。
     pub fn live_wait_get(&self, video_id: &str) -> Result<Option<LiveWait>, DbError> {
-        let conn = self.lock()?;
-        conn.query_row(
-            "SELECT video_id, title, channel_id, channel_title, thumbnail_url,
-                    scheduled_start_ms, registered_ms
-             FROM live_waits WHERE video_id = ?1",
-            [video_id],
-            read_wait,
-        )
-        .optional()
-        .map_err(DbError::from)
+        self.with_read_conn(|conn| {
+            conn.query_row(
+                "SELECT video_id, title, channel_id, channel_title, thumbnail_url,
+                        scheduled_start_ms, registered_ms
+                 FROM live_waits WHERE video_id = ?1",
+                [video_id],
+                read_wait,
+            )
+            .optional()
+            .map_err(DbError::from)
+        })
     }
 
     /// 個別解除。戻り値は削除したか（未登録なら false）。

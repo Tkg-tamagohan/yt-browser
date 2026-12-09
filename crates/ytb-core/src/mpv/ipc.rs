@@ -456,30 +456,32 @@ fn dispatch_line(line: &str, events: &mpsc::Sender<IpcEvent>, pending: &Arc<Mute
         tracing::debug!(line, "mpv IPC: 解釈不能な行をスキップ");
         return;
     };
+    let Value::Object(mut map) = v else {
+        return;
+    };
     // コマンド応答は request_id を持つ
-    if let Some(req_id) = v.get("request_id").and_then(Value::as_u64) {
+    if let Some(req_id) = map.get("request_id").and_then(Value::as_u64) {
         if let Some(tx) = lock(pending).remove(&req_id) {
-            let result = match v.get("error").and_then(Value::as_str) {
-                Some("success") | None => Ok(v.get("data").cloned().unwrap_or(Value::Null)),
+            let result = match map.get("error").and_then(Value::as_str) {
+                Some("success") | None => Ok(map.remove("data").unwrap_or(Value::Null)),
                 Some(err) => Err(IpcError::Mpv(err.to_string())),
             };
             let _ = tx.send(result);
         }
         return;
     }
-    let ev = match v.get("event").and_then(Value::as_str) {
+    let ev = match map.get("event").and_then(Value::as_str) {
         Some("property-change") => IpcEvent::PropertyChange {
-            id: v.get("id").and_then(Value::as_u64).unwrap_or(0),
-            name: v
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            data: v.get("data").cloned().unwrap_or(Value::Null),
+            id: map.get("id").and_then(Value::as_u64).unwrap_or(0),
+            name: match map.remove("name") {
+                Some(Value::String(s)) => s,
+                _ => String::new(),
+            },
+            data: map.remove("data").unwrap_or(Value::Null),
         },
         Some(name) => IpcEvent::Event {
             name: name.to_string(),
-            data: v.clone(),
+            data: Value::Object(map),
         },
         None => return,
     };
@@ -1274,6 +1276,47 @@ mod bounded_read_tests {
         match read_bounded_line(&mut reader, 5).await.unwrap() {
             BoundedLine::Eof => {}
             _ => panic!("expected Eof"),
+        }
+    }
+
+    #[test]
+    fn dispatch_line_moves_data_for_replies_and_events() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(HashMap::new()));
+
+        let (resp_tx, mut resp_rx) = tokio::sync::oneshot::channel();
+        lock(&pending).insert(7, resp_tx);
+        dispatch_line(
+            r#"{"request_id":7,"error":"success","data":{"nested":[1,2]}}"#,
+            &tx,
+            &pending,
+        );
+        assert_eq!(
+            resp_rx.try_recv().unwrap().unwrap(),
+            json!({"nested": [1, 2]})
+        );
+
+        dispatch_line(
+            r#"{"event":"property-change","id":3,"name":"time-pos","data":42.5}"#,
+            &tx,
+            &pending,
+        );
+        match rx.try_recv().unwrap() {
+            IpcEvent::PropertyChange { id, name, data } => {
+                assert_eq!(id, 3);
+                assert_eq!(name, "time-pos");
+                assert_eq!(data, json!(42.5));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        dispatch_line(r#"{"event":"end-file","reason":"eof"}"#, &tx, &pending);
+        match rx.try_recv().unwrap() {
+            IpcEvent::Event { name, data } => {
+                assert_eq!(name, "end-file");
+                assert_eq!(data["reason"], json!("eof"));
+            }
+            other => panic!("unexpected event: {other:?}"),
         }
     }
 }

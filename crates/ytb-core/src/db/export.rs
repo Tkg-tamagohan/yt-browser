@@ -42,121 +42,125 @@ fn import_error(message: impl Into<String>) -> DbError {
 }
 
 impl Db {
-    /// `ExportDump` 全体を組み立てる（FR-62）。取得は 1 回のロック内で行い、
-    /// テーブル間の時点ずれ（片方だけ新しい状態）を避ける。
+    /// `ExportDump` 全体を組み立てる（FR-62）。取得は 1 つの WAL 読み取りトランザクション
+    /// （`with_read_tx`）内で行い、テーブル間の時点ずれ（片方だけ新しい状態）と
+    /// 書き込みロック競合を避ける。
     pub fn export_dump(&self) -> Result<ExportDump, DbError> {
-        let conn = self.lock()?;
-        let channels = {
-            let mut stmt = conn.prepare(
-                "SELECT channel_id, title, thumbnail_url, category_id,
-                        subscribed_at, last_polled_at, rss_etag, rss_last_modified,
-                        backfill_videos_pos, backfill_streams_pos, backfill_shorts_pos
-                 FROM channels ORDER BY channel_id",
-            )?;
-            let mut rows = stmt.query([])?;
-            let mut out = Vec::new();
-            while let Some(row) = rows.next()? {
-                out.push(ExportChannel {
-                    channel_id: row.get(0)?,
-                    title: row.get(1)?,
-                    thumbnail_url: row.get(2)?,
-                    category_id: row.get(3)?,
-                    subscribed_at: row.get(4)?,
-                    last_polled_at: row.get(5)?,
-                    rss_etag: row.get(6)?,
-                    rss_last_modified: row.get(7)?,
-                    backfill_videos_pos: row.get(8)?,
-                    backfill_streams_pos: row.get(9)?,
-                    backfill_shorts_pos: row.get(10)?,
-                });
-            }
-            out
-        };
-        let categories = {
-            let mut stmt = conn
-                .prepare("SELECT id, name, sort_order FROM categories ORDER BY sort_order, id")?;
-            let mut rows = stmt.query([])?;
-            let mut out = Vec::new();
-            while let Some(row) = rows.next()? {
-                out.push(Category {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    sort_order: row.get(2)?,
-                });
-            }
-            out
-        };
-        let settings = {
-            let mut stmt = conn.prepare("SELECT key, value FROM settings ORDER BY key")?;
-            let mut rows = stmt.query([])?;
-            let mut out = Vec::new();
-            while let Some(row) = rows.next()? {
-                let key: String = row.get(0)?;
-                if is_local_protected_setting(&key) {
-                    continue;
-                }
-                out.push(ExportSetting {
-                    key,
-                    value: row.get(1)?,
-                });
-            }
-            out
-        };
-        let playlists = {
-            let mut stmt = conn.prepare(
-                "SELECT id, name, sort_order, source_list_id, synced_at
-                 FROM playlists ORDER BY sort_order, id",
-            )?;
-            let mut rows = stmt.query([])?;
-            let mut out = Vec::new();
-            while let Some(row) = rows.next()? {
-                out.push((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                ));
-            }
-            let mut item_stmt = conn.prepare(
-                "SELECT i.video_id, i.position, v.title,
-                        NULLIF(v.channel_id, ''), v.channel_title, v.thumbnail_url
-                 FROM playlist_items i LEFT JOIN videos v ON v.video_id = i.video_id
-                 WHERE i.playlist_id = ?1 ORDER BY i.position",
-            )?;
-            let mut playlists = Vec::with_capacity(out.len());
-            for (id, name, sort_order, source_list_id, synced_at) in out {
-                let mut items = Vec::new();
-                let mut item_rows = item_stmt.query([id])?;
-                while let Some(row) = item_rows.next()? {
-                    items.push(ExportPlaylistItem {
-                        video_id: row.get(0)?,
-                        position: row.get(1)?,
-                        title: row.get(2)?,
-                        channel_id: row.get(3)?,
-                        channel_title: row.get(4)?,
-                        thumbnail_url: row.get(5)?,
+        self.with_read_tx(|conn| {
+            let channels = {
+                let mut stmt = conn.prepare(
+                    "SELECT channel_id, title, thumbnail_url, category_id,
+                            subscribed_at, last_polled_at, rss_etag, rss_last_modified,
+                            backfill_videos_pos, backfill_streams_pos, backfill_shorts_pos
+                     FROM channels ORDER BY channel_id",
+                )?;
+                let mut rows = stmt.query([])?;
+                let mut out = Vec::new();
+                while let Some(row) = rows.next()? {
+                    out.push(ExportChannel {
+                        channel_id: row.get(0)?,
+                        title: row.get(1)?,
+                        thumbnail_url: row.get(2)?,
+                        category_id: row.get(3)?,
+                        subscribed_at: row.get(4)?,
+                        last_polled_at: row.get(5)?,
+                        rss_etag: row.get(6)?,
+                        rss_last_modified: row.get(7)?,
+                        backfill_videos_pos: row.get(8)?,
+                        backfill_streams_pos: row.get(9)?,
+                        backfill_shorts_pos: row.get(10)?,
                     });
                 }
-                playlists.push(ExportPlaylist {
-                    id,
-                    name,
-                    sort_order,
-                    items,
-                    source_list_id,
-                    synced_at,
-                });
-            }
-            playlists
-        };
-        let exported_at: String = conn.query_row("SELECT datetime('now')", [], |row| row.get(0))?;
-        Ok(ExportDump {
-            version: EXPORT_FORMAT_VERSION,
-            exported_at,
-            channels,
-            categories,
-            settings,
-            playlists,
+                out
+            };
+            let categories = {
+                let mut stmt = conn.prepare(
+                    "SELECT id, name, sort_order FROM categories ORDER BY sort_order, id",
+                )?;
+                let mut rows = stmt.query([])?;
+                let mut out = Vec::new();
+                while let Some(row) = rows.next()? {
+                    out.push(Category {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        sort_order: row.get(2)?,
+                    });
+                }
+                out
+            };
+            let settings = {
+                let mut stmt = conn.prepare("SELECT key, value FROM settings ORDER BY key")?;
+                let mut rows = stmt.query([])?;
+                let mut out = Vec::new();
+                while let Some(row) = rows.next()? {
+                    let key: String = row.get(0)?;
+                    if is_local_protected_setting(&key) {
+                        continue;
+                    }
+                    out.push(ExportSetting {
+                        key,
+                        value: row.get(1)?,
+                    });
+                }
+                out
+            };
+            let playlists = {
+                let mut stmt = conn.prepare(
+                    "SELECT id, name, sort_order, source_list_id, synced_at
+                     FROM playlists ORDER BY sort_order, id",
+                )?;
+                let mut rows = stmt.query([])?;
+                let mut out = Vec::new();
+                while let Some(row) = rows.next()? {
+                    out.push((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                    ));
+                }
+                let mut item_stmt = conn.prepare(
+                    "SELECT i.video_id, i.position, v.title,
+                            NULLIF(v.channel_id, ''), v.channel_title, v.thumbnail_url
+                     FROM playlist_items i LEFT JOIN videos v ON v.video_id = i.video_id
+                     WHERE i.playlist_id = ?1 ORDER BY i.position",
+                )?;
+                let mut playlists = Vec::with_capacity(out.len());
+                for (id, name, sort_order, source_list_id, synced_at) in out {
+                    let mut items = Vec::new();
+                    let mut item_rows = item_stmt.query([id])?;
+                    while let Some(row) = item_rows.next()? {
+                        items.push(ExportPlaylistItem {
+                            video_id: row.get(0)?,
+                            position: row.get(1)?,
+                            title: row.get(2)?,
+                            channel_id: row.get(3)?,
+                            channel_title: row.get(4)?,
+                            thumbnail_url: row.get(5)?,
+                        });
+                    }
+                    playlists.push(ExportPlaylist {
+                        id,
+                        name,
+                        sort_order,
+                        items,
+                        source_list_id,
+                        synced_at,
+                    });
+                }
+                playlists
+            };
+            let exported_at: String =
+                conn.query_row("SELECT datetime('now')", [], |row| row.get(0))?;
+            Ok(ExportDump {
+                version: EXPORT_FORMAT_VERSION,
+                exported_at,
+                channels,
+                categories,
+                settings,
+                playlists,
+            })
         })
     }
 
@@ -210,20 +214,24 @@ impl Db {
             tx.execute("DELETE FROM channels", [])?;
             tx.execute("DELETE FROM categories", [])?;
             tx.execute("DELETE FROM settings", [])?;
-            for c in &dump.categories {
-                tx.execute(
+            {
+                let mut cat_stmt = tx.prepare_cached(
                     "INSERT INTO categories (id, name, sort_order) VALUES (?1, ?2, ?3)",
-                    rusqlite::params![c.id, c.name, c.sort_order],
                 )?;
+                for c in &dump.categories {
+                    cat_stmt.execute(rusqlite::params![c.id, c.name, c.sort_order])?;
+                }
             }
-            for ch in &dump.channels {
-                tx.execute(
+            {
+                let mut ch_stmt = tx.prepare_cached(
                     "INSERT INTO channels
                    (channel_id, title, thumbnail_url, category_id, subscribed_at,
                     last_polled_at, rss_etag, rss_last_modified,
                     backfill_videos_pos, backfill_streams_pos, backfill_shorts_pos)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                    rusqlite::params![
+                )?;
+                for ch in &dump.channels {
+                    ch_stmt.execute(rusqlite::params![
                         ch.channel_id,
                         ch.title,
                         ch.thumbnail_url,
@@ -235,58 +243,58 @@ impl Db {
                         ch.backfill_videos_pos,
                         ch.backfill_streams_pos,
                         ch.backfill_shorts_pos,
-                    ],
-                )?;
+                    ])?;
+                }
             }
             let mut after_settings: BTreeMap<String, String> = BTreeMap::new();
-            for s in &dump.settings {
-                if is_local_protected_setting(&s.key) {
-                    continue;
+            {
+                let mut set_stmt =
+                    tx.prepare_cached("INSERT INTO settings (key, value) VALUES (?1, ?2)")?;
+                for s in &dump.settings {
+                    if is_local_protected_setting(&s.key) {
+                        continue;
+                    }
+                    set_stmt.execute(rusqlite::params![s.key, s.value])?;
+                    after_settings.insert(s.key.clone(), s.value.clone());
                 }
-                tx.execute(
-                    "INSERT INTO settings (key, value) VALUES (?1, ?2)",
-                    rusqlite::params![s.key, s.value],
-                )?;
-                after_settings.insert(s.key.clone(), s.value.clone());
+                for (k, v) in preserved_protected {
+                    set_stmt.execute(rusqlite::params![k, v])?;
+                }
             }
-            for (k, v) in preserved_protected {
-                tx.execute(
-                    "INSERT INTO settings (key, value) VALUES (?1, ?2)",
-                    rusqlite::params![k, v],
-                )?;
-            }
-            for p in &dump.playlists {
-                tx.execute(
+            {
+                let mut pl_stmt = tx.prepare_cached(
                     "INSERT INTO playlists (id, name, sort_order, source_list_id, synced_at)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
-                    rusqlite::params![
+                )?;
+                let mut item_stmt = tx.prepare_cached(
+                    "INSERT INTO playlist_items (playlist_id, video_id, position)
+                 VALUES (?1, ?2, ?3)",
+                )?;
+                for p in &dump.playlists {
+                    pl_stmt.execute(rusqlite::params![
                         p.id,
                         p.name.trim(),
                         p.sort_order,
                         p.source_list_id,
                         p.synced_at
-                    ],
-                )?;
-                for it in &p.items {
-                    // 表示メタの補完登録（台帳の既存メタは非空の値だけで補強する）。
-                    // channel_id の非 UC 値のみ None へ正規化する（FR-94、仕様決定 DX）。
-                    Self::video_upsert(
-                        &tx,
-                        &crate::model::VideoRef {
-                            video_id: it.video_id.clone(),
-                            title: it.title.clone().unwrap_or_default(),
-                            channel_id: normalize_playlist_item_channel_id(
-                                it.channel_id.as_deref(),
-                            ),
-                            channel_title: it.channel_title.clone(),
-                            thumbnail_url: it.thumbnail_url.clone(),
-                        },
-                    )?;
-                    tx.execute(
-                        "INSERT INTO playlist_items (playlist_id, video_id, position)
-                     VALUES (?1, ?2, ?3)",
-                        rusqlite::params![p.id, it.video_id, it.position],
-                    )?;
+                    ])?;
+                    for it in &p.items {
+                        // 表示メタの補完登録（台帳の既存メタは非空の値だけで補強する）。
+                        // channel_id の非 UC 値のみ None へ正規化する（FR-94、仕様決定 DX）。
+                        Self::video_upsert(
+                            &tx,
+                            &crate::model::VideoRef {
+                                video_id: it.video_id.clone(),
+                                title: it.title.clone().unwrap_or_default(),
+                                channel_id: normalize_playlist_item_channel_id(
+                                    it.channel_id.as_deref(),
+                                ),
+                                channel_title: it.channel_title.clone(),
+                                thumbnail_url: it.thumbnail_url.clone(),
+                            },
+                        )?;
+                        item_stmt.execute(rusqlite::params![p.id, it.video_id, it.position])?;
+                    }
                 }
             }
             tx.commit()?;
