@@ -25,7 +25,7 @@ use crate::components::video_row::{
 };
 use crate::i18n::{t, t_fmt, Language};
 use crate::image_cache::ImageCache;
-use crate::logic::feed::fmt_published_date_time;
+use crate::logic::feed::{fmt_published_date_time, PrefetchGuard};
 use crate::logic::library::{
     can_play_from_start, fmt_watch_sec, format_history_progress, library_source_label_key,
     merge_history_page, normalize_library_search_query, sort_library_sources,
@@ -200,24 +200,24 @@ pub struct LibrarySessionState {
     pub history_in_flight: HashSet<String>,
     /// 追加読み込み進行中に削除された `video_id`（遅延到着した次ページ応答への再混入防止）。
     pub history_removed_during_load: HashSet<String>,
-    pub history_last_prefetched_bucket: Option<usize>,
+    pub history_prefetch_guard: PrefetchGuard,
 
     // お気に入りタブ
     pub favorites: Vec<FavoriteEntry>,
     pub favorites_req: u64,
-    pub favorites_last_prefetched_bucket: Option<usize>,
+    pub favorites_prefetch_guard: PrefetchGuard,
 
     // あとで見るタブ
     pub watch_later: Vec<WatchLaterEntry>,
     pub watch_later_req: u64,
-    pub watch_later_last_prefetched_bucket: Option<usize>,
+    pub watch_later_prefetch_guard: PrefetchGuard,
 
     // 横断検索タブ
     pub search_query: String,
     pub search_items: Vec<LibrarySearchItem>,
     pub search_loading: bool,
     pub search_req: u64,
-    pub search_last_prefetched_bucket: Option<usize>,
+    pub search_prefetch_guard: PrefetchGuard,
 
     // プレイリストタブ
     pub playlist: PlaylistTabState,
@@ -249,18 +249,18 @@ impl LibrarySessionState {
             history_req: 0,
             history_in_flight: HashSet::new(),
             history_removed_during_load: HashSet::new(),
-            history_last_prefetched_bucket: None,
+            history_prefetch_guard: PrefetchGuard::default(),
             favorites: Vec::new(),
             favorites_req: 0,
-            favorites_last_prefetched_bucket: None,
+            favorites_prefetch_guard: PrefetchGuard::default(),
             watch_later: Vec::new(),
             watch_later_req: 0,
-            watch_later_last_prefetched_bucket: None,
+            watch_later_prefetch_guard: PrefetchGuard::default(),
             search_query: String::new(),
             search_items: Vec::new(),
             search_loading: false,
             search_req: 0,
-            search_last_prefetched_bucket: None,
+            search_prefetch_guard: PrefetchGuard::default(),
             playlist: PlaylistTabState::default(),
             stats: None,
             stats_loading: false,
@@ -308,7 +308,7 @@ impl LibrarySessionState {
         self.history = page.items;
         self.history_has_more = page.next_cursor.is_some();
         self.history_cursor = page.next_cursor;
-        self.history_last_prefetched_bucket = None;
+        self.history_prefetch_guard.clear();
         true
     }
 
@@ -375,7 +375,7 @@ impl LibrarySessionState {
         self.history.retain(|h| h.video_id != video_id);
         let removed = self.history.len() != before;
         if removed {
-            self.history_last_prefetched_bucket = None;
+            self.history_prefetch_guard.clear();
         }
         removed
     }
@@ -402,7 +402,7 @@ impl LibrarySessionState {
             return false;
         }
         self.favorites = items;
-        self.favorites_last_prefetched_bucket = None;
+        self.favorites_prefetch_guard.clear();
         true
     }
 
@@ -413,7 +413,7 @@ impl LibrarySessionState {
         self.favorites.retain(|f| f.video_id != video_id);
         let removed = self.favorites.len() != before;
         if removed {
-            self.favorites_last_prefetched_bucket = None;
+            self.favorites_prefetch_guard.clear();
         }
         removed
     }
@@ -430,7 +430,7 @@ impl LibrarySessionState {
             return false;
         }
         self.watch_later = items;
-        self.watch_later_last_prefetched_bucket = None;
+        self.watch_later_prefetch_guard.clear();
         true
     }
 
@@ -441,7 +441,7 @@ impl LibrarySessionState {
         self.watch_later.retain(|w| w.video_id != video_id);
         let removed = self.watch_later.len() != before;
         if removed {
-            self.watch_later_last_prefetched_bucket = None;
+            self.watch_later_prefetch_guard.clear();
         }
         removed
     }
@@ -450,7 +450,7 @@ impl LibrarySessionState {
     pub fn set_search_query(&mut self, value: String) -> (u64, Option<String>) {
         self.search_query = value;
         self.search_req = self.search_req.wrapping_add(1);
-        self.search_last_prefetched_bucket = None;
+        self.search_prefetch_guard.clear();
         let q = normalize_library_search_query(&self.search_query).to_string();
         if q.is_empty() {
             self.search_items.clear();
@@ -480,7 +480,7 @@ impl LibrarySessionState {
         }
         self.search_loading = false;
         self.search_items = items;
-        self.search_last_prefetched_bucket = None;
+        self.search_prefetch_guard.clear();
         true
     }
 
@@ -491,7 +491,7 @@ impl LibrarySessionState {
         }
         self.search_loading = false;
         self.search_items.clear();
-        self.search_last_prefetched_bucket = None;
+        self.search_prefetch_guard.clear();
         true
     }
 
@@ -521,13 +521,13 @@ impl LibrarySessionState {
         true
     }
 
-    /// 全一覧タブのサムネイル先読みバケットをリセットする（タブ復帰時用）。
+    /// 全一覧タブのサムネイル先読みガードをリセットする（タブ復帰時用）。
     pub fn reset_prefetch_buckets(&mut self) {
-        self.history_last_prefetched_bucket = None;
-        self.favorites_last_prefetched_bucket = None;
-        self.watch_later_last_prefetched_bucket = None;
-        self.search_last_prefetched_bucket = None;
-        self.playlist.last_prefetched_bucket = None;
+        self.history_prefetch_guard.clear();
+        self.favorites_prefetch_guard.clear();
+        self.watch_later_prefetch_guard.clear();
+        self.search_prefetch_guard.clear();
+        self.playlist.prefetch_guard.clear();
     }
 
     /// プレイリスト項目仮想リストの行数（「さらに読み込む」行を含む）。

@@ -648,19 +648,53 @@ pub fn feed_prefetch_window(
     start..end
 }
 
-/// 可視帯を最優先し、残りを前方・後方へ交互に広げる先読み順序を返す。
+/// 可視行数が未計測の初期先読み・タブ復帰時に用いる既定の可視行数。
+pub const DEFAULT_PREFETCH_VISIBLE_COUNT: usize = 8;
+
+/// 実可視行数 `visible_count` を考慮したサムネイル先読みウィンドウ `[start, end)` を計算する。
 ///
-/// 対象ウィンドウ `[start, end)` は [`feed_prefetch_window`] と完全一致させ、
-/// 先頭に可視帯 `anchor .. (anchor + 8).min(end)`（`anchor = anchor_index.min(total - 1)`）、
-/// 続いて `anchor + 8`, `anchor - 1`, `anchor + 9`, `anchor - 2`, ... の交互順で
-/// `[start, end)` の全インデックスを重複なく列挙する。
-pub fn ordered_prefetch_indices(total: usize, anchor_index: usize, max_count: usize) -> Vec<usize> {
-    let window = feed_prefetch_window(total, anchor_index, max_count);
+/// `total > 0 && max_count > 0` のとき、`start <= anchor < vis_end <= end` を必ず満たし、
+/// 実可視範囲 `[anchor, (anchor + visible_count.max(1)).min(total))` の全行が
+/// ウィンドウから脱落しないことを保証する。
+pub fn prefetch_window_for_visible(
+    total: usize,
+    anchor_index: usize,
+    visible_count: usize,
+    max_count: usize,
+) -> std::ops::Range<usize> {
+    if total == 0 || max_count == 0 {
+        return 0..0;
+    }
+    let anchor = anchor_index.min(total - 1);
+    let vis_end = anchor.saturating_add(visible_count.max(1)).min(total);
+    let vis_len = vis_end - anchor;
+    let effective_max = max_count.max(vis_len).min(total);
+    let spare = effective_max - vis_len;
+    let back = (effective_max / 4).min(spare).min(anchor);
+    let start = anchor - back;
+    let end = start.saturating_add(effective_max).min(total);
+    let start = end.saturating_sub(effective_max);
+    start..end
+}
+
+/// 実可視帯を最優先し、残りを前方・後方へ交互に広げる先読み順序を返す。
+///
+/// 対象ウィンドウ `[start, end)` は [`prefetch_window_for_visible`] と完全一致させ、
+/// 先頭に実可視帯 `anchor .. (anchor.saturating_add(visible_count.max(1))).min(end)`
+/// （`anchor = anchor_index.min(total - 1)`）、続いて `vis_end, anchor - 1, vis_end + 1, anchor - 2, ...`
+/// の交互順で `[start, end)` の全インデックスを重複なく列挙する。
+pub fn ordered_prefetch_indices(
+    total: usize,
+    anchor_index: usize,
+    visible_count: usize,
+    max_count: usize,
+) -> Vec<usize> {
+    let window = prefetch_window_for_visible(total, anchor_index, visible_count, max_count);
     if window.is_empty() {
         return Vec::new();
     }
     let anchor = anchor_index.min(total - 1);
-    let visible_end = anchor.saturating_add(8).min(window.end);
+    let visible_end = anchor.saturating_add(visible_count.max(1)).min(window.end);
     let mut out = Vec::with_capacity(window.len());
     out.extend(anchor..visible_end);
     let mut fwd = visible_end;
@@ -676,6 +710,61 @@ pub fn ordered_prefetch_indices(total: usize, anchor_index: usize, max_count: us
         }
     }
     out
+}
+
+/// 仮想リスト先読みの発火判定・記録を担う純粋ガード。
+///
+/// 先頭バケットの変化、または前回先読みウィンドウが現在の実可視範囲を包含しなくなったときに
+/// 再発火を許可する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PrefetchGuard {
+    last_bucket: Option<usize>,
+    covered_start: usize,
+    covered_end: usize,
+}
+
+impl PrefetchGuard {
+    /// 現在の可視範囲に対して先読みを発火すべきか判定する。
+    pub fn should_prefetch(
+        &self,
+        visible_range: std::ops::Range<usize>,
+        bucket_size: usize,
+    ) -> bool {
+        if visible_range.is_empty() {
+            return false;
+        }
+        let bucket = visible_range.start / bucket_size.max(1);
+        self.last_bucket != Some(bucket)
+            || visible_range.start < self.covered_start
+            || visible_range.end > self.covered_end
+    }
+
+    /// 予約した先読みの可視範囲とカバー済みウィンドウを記録する。
+    pub fn record(
+        &mut self,
+        visible_range: std::ops::Range<usize>,
+        bucket_size: usize,
+        covered: std::ops::Range<usize>,
+    ) {
+        self.last_bucket = Some(visible_range.start / bucket_size.max(1));
+        self.covered_start = covered.start;
+        self.covered_end = covered.end;
+    }
+
+    /// ガード状態を初期化する。
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// 最後に記録した先頭バケット番号を返す。
+    pub fn last_bucket(&self) -> Option<usize> {
+        self.last_bucket
+    }
+
+    /// 最後に記録した先読みカバー範囲を返す。
+    pub fn covered_range(&self) -> std::ops::Range<usize> {
+        self.covered_start..self.covered_end
+    }
 }
 
 #[cfg(test)]
@@ -1160,23 +1249,31 @@ mod tests {
         assert!(!should_show_empty_load_more(1, false));
     }
 
-    /// FD-13: `ordered_prefetch_indices` は可視帯を先頭にし、残りを前方・後方交互順で
-    /// `feed_prefetch_window` と完全一致する集合を重複なく返す。
+    /// FD-13: `ordered_prefetch_indices` と `prefetch_window_for_visible` は実可視帯全行を
+    /// ウィンドウ内先頭へ漏れなく包含し、残りを前方・後方交互順で重複なく列挙する。
     #[test]
     fn fd_13_ordered_prefetch_indices_visible_first_and_alternating() {
         use std::collections::HashSet;
 
         // 空・max_count == 0
-        assert!(ordered_prefetch_indices(0, 0, 40).is_empty());
-        assert!(ordered_prefetch_indices(500, 100, 0).is_empty());
-        assert!(ordered_prefetch_indices(0, 10, 0).is_empty());
+        assert!(ordered_prefetch_indices(0, 0, DEFAULT_PREFETCH_VISIBLE_COUNT, 40).is_empty());
+        assert!(ordered_prefetch_indices(500, 100, DEFAULT_PREFETCH_VISIBLE_COUNT, 0).is_empty());
+        assert!(ordered_prefetch_indices(0, 10, DEFAULT_PREFETCH_VISIBLE_COUNT, 0).is_empty());
+        assert_eq!(
+            prefetch_window_for_visible(0, 0, DEFAULT_PREFETCH_VISIBLE_COUNT, 40),
+            0..0
+        );
+        assert_eq!(
+            prefetch_window_for_visible(500, 100, DEFAULT_PREFETCH_VISIBLE_COUNT, 0),
+            0..0
+        );
 
-        // 先頭（anchor = 0）: 可視帯 0..8 に続いて 8..40
-        let head = ordered_prefetch_indices(500, 0, 40);
+        // 先頭（anchor = 0, visible = 8）: 可視帯 0..8 に続いて 8..40
+        let head = ordered_prefetch_indices(500, 0, DEFAULT_PREFETCH_VISIBLE_COUNT, 40);
         assert_eq!(head, (0..40).collect::<Vec<_>>());
 
-        // 中央（anchor = 100, window = 90..130）: 可視帯 100..108 → 108, 99, 109, 98, ...
-        let mid = ordered_prefetch_indices(500, 100, 40);
+        // 中央（anchor = 100, visible = 8, window = 90..130）: 可視帯 100..108 → 108, 99, 109, 98, ...
+        let mid = ordered_prefetch_indices(500, 100, DEFAULT_PREFETCH_VISIBLE_COUNT, 40);
         assert_eq!(&mid[0..8], &[100, 101, 102, 103, 104, 105, 106, 107]);
         assert_eq!(
             &mid[8..28],
@@ -1187,29 +1284,100 @@ mod tests {
         );
         assert_eq!(&mid[28..40], &(118..130).collect::<Vec<_>>()[..]);
 
-        // 末尾付近（anchor = 495, window = 460..500）: 可視帯 495..500 → 494..=460
-        let tail = ordered_prefetch_indices(500, 495, 40);
+        // 末尾付近（anchor = 495, visible = 8, window = 460..500）: 可視帯 495..500 → 494..=460
+        let tail = ordered_prefetch_indices(500, 495, DEFAULT_PREFETCH_VISIBLE_COUNT, 40);
         assert_eq!(&tail[0..5], &[495, 496, 497, 498, 499]);
         assert_eq!(&tail[5..], &(460..495).rev().collect::<Vec<_>>()[..]);
 
-        // 複数パターンで feed_prefetch_window との集合一致・重複なしを検証
-        for &(total, anchor, max_count) in &[
-            (500, 0, 40),
-            (500, 100, 40),
-            (500, 495, 40),
-            (500, 999, 40),
-            (10, 5, 40),
-            (10, 5, 3),
-            (1, 0, 1),
-            (8, 2, 8),
+        // 大画面回帰: total=100, anchor=20, visible=22, max_count=24 で可視 22 行 20..42 が
+        // 先頭へ漏れなく入り、後方余剰 19, 18 のみが後に続く（38..42 が脱落しない）
+        let large_window = prefetch_window_for_visible(100, 20, 22, 24);
+        assert_eq!(large_window, 18..42);
+        let large_ordered = ordered_prefetch_indices(100, 20, 22, 24);
+        assert_eq!(&large_ordered[0..22], &(20..42).collect::<Vec<_>>()[..]);
+        assert_eq!(&large_ordered[22..], &[19, 18]);
+
+        // visible_count > max_count でも可視範囲全行が包含される
+        let oversized_window = prefetch_window_for_visible(100, 20, 30, 24);
+        assert_eq!(oversized_window, 20..50);
+        assert_eq!(
+            ordered_prefetch_indices(100, 20, 30, 24),
+            (20..50).collect::<Vec<_>>()
+        );
+
+        // 複数パターンで prefetch_window_for_visible との集合一致・可視包含・重複なしを検証
+        for &(total, anchor, visible, max_count) in &[
+            (500, 0, 8, 40),
+            (500, 100, 8, 40),
+            (500, 495, 8, 40),
+            (500, 999, 8, 40),
+            (100, 20, 22, 24),
+            (100, 20, 0, 24),
+            (10, 5, 8, 40),
+            (10, 5, 3, 3),
+            (1, 0, 1, 1),
+            (8, 2, 8, 8),
         ] {
-            let window = feed_prefetch_window(total, anchor, max_count);
-            let ordered = ordered_prefetch_indices(total, anchor, max_count);
+            let window = prefetch_window_for_visible(total, anchor, visible, max_count);
+            let ordered = ordered_prefetch_indices(total, anchor, visible, max_count);
+            let clamped_anchor = anchor.min(total - 1);
+            let vis_end = clamped_anchor.saturating_add(visible.max(1)).min(total);
+            assert!(window.start <= clamped_anchor);
+            assert!(vis_end <= window.end);
+            assert_eq!(
+                &ordered[0..(vis_end - clamped_anchor)],
+                &(clamped_anchor..vis_end).collect::<Vec<_>>()[..]
+            );
             let unique: HashSet<usize> = ordered.iter().copied().collect();
             let expected: HashSet<usize> = window.clone().collect();
             assert_eq!(ordered.len(), window.len());
             assert_eq!(unique.len(), ordered.len());
             assert_eq!(unique, expected);
         }
+    }
+
+    /// FD-14: `PrefetchGuard` が同一バケット内でも未カバー可視末尾で再発火し、
+    /// カバー済み記録後は抑止・`clear()` 後に再発火する。
+    #[test]
+    fn fd_14_prefetch_guard_retriggers_on_uncovered_visible_tail_and_clear() {
+        let mut guard = PrefetchGuard::default();
+        assert!(!guard.should_prefetch(0..0, 8));
+
+        // (a) total=29, visible=14, max_count=24, bucket_size=8:
+        // 8..22 記録後に同一バケット内の 15..29 へ進んでも再発火し、22..29 を包含する
+        assert!(guard.should_prefetch(8..22, 8));
+        let cov_a1 = prefetch_window_for_visible(29, 8, 14, 24);
+        assert_eq!(cov_a1, 2..26);
+        guard.record(8..22, 8, cov_a1);
+        assert!(!guard.should_prefetch(8..22, 8));
+        assert!(guard.should_prefetch(15..29, 8));
+        let cov_a2 = prefetch_window_for_visible(29, 15, 14, 24);
+        assert_eq!(cov_a2, 5..29);
+        assert!(cov_a2.start <= 22 && 29 <= cov_a2.end);
+        guard.record(15..29, 8, cov_a2);
+        assert!(!guard.should_prefetch(15..29, 8));
+
+        // (b) total=32, visible=16, max_count=24, bucket_size=8:
+        // 9..25（covered 3..27）後に同一バケットの 15..31 が 31 > 27 で再発火し、
+        // 8..32 記録後は再発火しない
+        guard.clear();
+        assert!(guard.should_prefetch(9..25, 8));
+        let cov_b1 = prefetch_window_for_visible(32, 9, 16, 24);
+        assert_eq!(cov_b1, 3..27);
+        guard.record(9..25, 8, cov_b1);
+        assert!(!guard.should_prefetch(9..25, 8));
+        assert!(guard.should_prefetch(15..31, 8));
+        let cov_b2 = prefetch_window_for_visible(32, 15, 16, 24);
+        assert_eq!(cov_b2, 8..32);
+        guard.record(15..31, 8, cov_b2);
+        assert!(!guard.should_prefetch(15..31, 8));
+        assert_eq!(guard.last_bucket(), Some(1));
+        assert_eq!(guard.covered_range(), 8..32);
+
+        // (c) clear() 後は同一範囲でも再発火する
+        guard.clear();
+        assert_eq!(guard.last_bucket(), None);
+        assert_eq!(guard.covered_range(), 0..0);
+        assert!(guard.should_prefetch(15..31, 8));
     }
 }
