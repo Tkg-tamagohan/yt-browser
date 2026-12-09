@@ -180,7 +180,7 @@ function New-DryRunSigningMaterial {
     $dryPubPath = Join-Path $WorkDir 'dryrun_minisign.pub'
     $minisignKeyText = ''
     try {
-        & $resolvedMinisign -G -W -f -s $drySecPath -p $dryPubPath
+        & $resolvedMinisign -G -W -f -s $drySecPath -p $dryPubPath | Out-Null
         if ($LASTEXITCODE -ne 0) {
             throw "dry-run 用 minisign 鍵生成が終了コード $LASTEXITCODE で失敗しました。"
         }

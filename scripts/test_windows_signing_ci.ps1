@@ -654,6 +654,10 @@ public class YtBrowserMockMinisign {
             string mockPub = "untrusted comment: minisign public key\nRWMockDryRunPublicKeyLine2==\n";
             File.WriteAllText(keyPath, mockSec, new UTF8Encoding(false));
             File.WriteAllText(pubPath, mockPub, new UTF8Encoding(false));
+            // 実 minisign -G -W と同様に標準出力へメッセージを出すことで、
+            // New-DryRunSigningMaterial が stdout を戻り値配列へ混入させないことを回帰検証する
+            Console.WriteLine("The secret key was saved as " + keyPath + " - Keep it secret!");
+            Console.WriteLine("The public key was saved as " + pubPath + " - That one can be public.");
             return 0;
         }
         if (!hasS || !hasH || string.IsNullOrEmpty(keyPath) || string.IsNullOrEmpty(msgPath) || string.IsNullOrEmpty(sigPath)) {
