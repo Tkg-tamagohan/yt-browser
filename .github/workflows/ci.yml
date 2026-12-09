@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, ytb-player]
   pull_request:
   merge_group:
   workflow_dispatch:
@@ -17,8 +17,8 @@ concurrency:
 jobs:
   # Ubuntu ランナーは ubuntu-26.04 に明示固定する。
   # pull_request は変更ファイルとクレート逆依存に応じた最小スコープのみ実行し、
-  # push（main）・merge_group・workflow_dispatch・差分取得不能時は
-  # 全 5 フラグ true のフルスイート統合ゲートへ倒す。
+  # push（main・ytb-player）・merge_group・workflow_dispatch・差分取得不能時は
+  # 全 6 フラグ true のフルスイート統合ゲートへ倒す。
   # 必須チェック `CI`（ci-status）を永久 Pending にしないためワークフロー自体は
   # 全変更で起動し、本ジョブの判定結果で各ジョブ・ステップを条件実行する。
   changes:
@@ -30,6 +30,7 @@ jobs:
       run_windows: ${{ steps.filter.outputs.run_windows }}
       run_windows_gpui: ${{ steps.filter.outputs.run_windows_gpui }}
       run_windows_signing: ${{ steps.filter.outputs.run_windows_signing }}
+      run_player: ${{ steps.filter.outputs.run_player }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -114,12 +115,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         if: needs.changes.outputs.run_windows_gpui == 'true'
 
-      - name: Clippy (workspace)
+      - name: Clippy (ytb-core / ytb-gpui)
         if: needs.changes.outputs.run_windows_gpui == 'true'
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Run Rust workspace tests
+        run: cargo clippy -p ytb-core -p ytb-gpui --all-targets --locked -- -D warnings
+      - name: Run Rust default-members tests
         if: needs.changes.outputs.run_windows_gpui == 'true'
-        run: cargo test --workspace --locked
+        run: cargo test -p ytb-core -p ytb-gpui --locked
 
       - name: PowerShell 5.1 構文と署名スクリプトを検証
         if: needs.changes.outputs.run_windows_signing == 'true'
@@ -137,6 +138,89 @@ jobs:
           python -W error -m unittest discover -s scripts -p "test_*.py" -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+  # メディアワーカー ytb-player の FFmpeg LGPL キャッシュ付き二層検証（Ubuntu 26.04 / Windows）。
+  # キャッシュヒット時も download_ffmpeg.py の inspect_ffmpeg() を必ず実行し、
+  # --enable-gpl / --enable-nonfree 不在と --enable-shared 実在を両 OS で毎回検証する。
+  player:
+    needs: changes
+    if: needs.changes.outputs.run_player == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: player-${{ matrix.os }}
+      - name: Compute FFmpeg cache key
+        id: ffmpeg-key
+        shell: bash
+        run: |
+          if [ "${RUNNER_OS:-}" = "Windows" ]; then py=python; else py=python3; fi
+          key="$("$py" scripts/download_ffmpeg.py --print-cache-key | tr -d '\r')"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - name: Restore FFmpeg cache
+        uses: actions/cache@v6
+        with:
+          path: .ffmpeg-cache
+          key: ${{ steps.ffmpeg-key.outputs.key }}
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libclang-dev libvulkan1 mesa-vulkan-drivers libasound2-dev pkg-config fonts-dejavu-core
+      - name: Install LLVM on Windows when missing
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (!(Test-Path 'C:\Program Files\LLVM\bin\libclang.dll')) {
+            choco install llvm --yes --no-progress
+          }
+          echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+      - name: Download and inspect pinned FFmpeg
+        shell: bash
+        run: |
+          if [ "${RUNNER_OS:-}" = "Windows" ]; then py=python; else py=python3; fi
+          "$py" scripts/download_ffmpeg.py
+      - name: Configure Linux FFmpeg environment
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          echo "FFMPEG_DIR=$PWD/.ffmpeg-cache/linux/ffmpeg" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$PWD/.ffmpeg-cache/linux/ffmpeg/lib" >> "$GITHUB_ENV"
+          echo "$PWD/.ffmpeg-cache/linux/ffmpeg/bin" >> "$GITHUB_PATH"
+      - name: Configure Windows FFmpeg environment
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          win_root="$(cygpath -w "$PWD/.ffmpeg-cache/windows/ffmpeg")"
+          echo "FFMPEG_DIR=$win_root" >> "$GITHUB_ENV"
+          echo "$(cygpath -w "$PWD/.ffmpeg-cache/windows/ffmpeg/bin")" >> "$GITHUB_PATH"
+      - name: Clippy (ytb-player all targets)
+        run: cargo clippy -p ytb-player --locked --all-targets -- -D warnings
+      - name: Run ytb-player tests (PR subset / full gate)
+        shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          PUSH_AFTER_SHA: ${{ github.sha }}
+        run: |
+          if [ "${RUNNER_OS:-}" = "Windows" ]; then py=python; else py=python3; fi
+          mapfile -t test_args < <("$py" scripts/ci_changes.py --player-test-args --event "${{ github.event_name }}" --base "$PR_BASE_SHA" --head "$PR_HEAD_SHA" --before "$PUSH_BEFORE_SHA" --after "$PUSH_AFTER_SHA" | tr -d '\r')
+          echo "cargo test -p ytb-player --locked ${test_args[*]}"
+          cargo test -p ytb-player --locked "${test_args[@]}"
+
   # ルールセットの必須チェックをこのジョブ 1 本に集約する。
   # 必須チェックとして報告される名前はジョブの name（CI）になる。
   # 依存ジョブ失敗・スキップ時も if: always() で必ず起動し、
@@ -147,7 +231,7 @@ jobs:
   # （網羅は consistency ジョブの check_consistency.py が照合する）。
   ci-status:
     name: CI
-    needs: [changes, consistency, rustfmt, rust, windows]
+    needs: [changes, consistency, rustfmt, rust, windows, player]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     if: always()
@@ -168,6 +252,7 @@ jobs:
               "rustfmt": "run_rustfmt",
               "rust": "run_rust",
               "windows": "run_windows",
+              "player": "run_player",
           }
 
           bad = []

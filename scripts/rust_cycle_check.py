@@ -25,6 +25,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 SRC_YTB_CORE = ROOT / "crates" / "ytb-core" / "src"
 SRC_YTB_GPUI = ROOT / "crates" / "ytb-gpui" / "src"
+SRC_YTB_PLAYER = ROOT / "crates" / "ytb-player" / "src"
 
 OK = "OK"
 WARN = "WARN"
@@ -32,6 +33,8 @@ ERROR = "ERROR"
 
 RUST_UPPER_MODULES = frozenset({"lib", "main", "commands", "error", "adapters"})
 RUST_SHARED_MODULES = frozenset({"db", "model", "util", "ports"})
+PLAYER_UPPER_MODULES = frozenset({"main", "lib", "cli", "ipc", "session"})
+PLAYER_SHARED_MODULES = frozenset({"model", "protocol", "ringbuf", "error"})
 
 
 @dataclass
@@ -2846,13 +2849,24 @@ def _find_rust_cycles(adj: dict[str, set[str]]) -> list[tuple[str, ...]]:
 
 
 _FORBIDDEN_CORE_DEP_PREFIXES = ("tauri-", "webview2-", "gpui-", "gpui_")
-_FORBIDDEN_CORE_DEP_EXACT = frozenset({"tauri", "gpui"})
+_FORBIDDEN_CORE_DEP_EXACT = frozenset({"tauri", "gpui", "ytb-player"})
+_FORBIDDEN_GPUI_DEP_EXACT = frozenset({"ytb-player"})
+_FORBIDDEN_PLAYER_DEP_PREFIXES = ("tauri-", "webview2-", "gpui-", "gpui_")
+_FORBIDDEN_PLAYER_DEP_EXACT = frozenset({"tauri", "gpui", "ytb-core", "ytb-gpui"})
+
+
+def _is_forbidden_dep(
+    pkg_name: str,
+    forbidden_exact: frozenset[str],
+    forbidden_prefixes: tuple[str, ...],
+) -> bool:
+    name = pkg_name.strip().lower()
+    return name in forbidden_exact or any(name.startswith(p) for p in forbidden_prefixes)
 
 
 def _is_forbidden_core_dep(pkg_name: str) -> bool:
-    name = pkg_name.strip().lower()
-    return name in _FORBIDDEN_CORE_DEP_EXACT or any(
-        name.startswith(p) for p in _FORBIDDEN_CORE_DEP_PREFIXES
+    return _is_forbidden_dep(
+        pkg_name, _FORBIDDEN_CORE_DEP_EXACT, _FORBIDDEN_CORE_DEP_PREFIXES
     )
 
 
@@ -2904,12 +2918,15 @@ def _extract_external_crate_targets(
     return targets
 
 
-def _check_ytb_core_no_tauri_deps(
+def _check_crate_no_forbidden_deps(
+    crate_name: str,
     cargo_toml: Path,
     cargo_lock: Path,
+    forbidden_exact: frozenset[str],
+    forbidden_prefixes: tuple[str, ...],
     f: Any,
 ) -> None:
-    """`ytb-core` の直接・推移依存に `tauri` / `tauri-*` / `webview2-*` / `gpui` / `gpui-*` が混入していないことを検査する。"""
+    """指定クレートの直接・推移依存に禁止クレートが混入していないことを検査する。"""
     if cargo_toml.is_file():
         in_deps = False
         for line_no, raw_line in enumerate(
@@ -2924,9 +2941,9 @@ def _check_ytb_core_no_tauri_deps(
                 continue
             if in_deps and "=" in line:
                 dep_key = line.split("=", 1)[0].strip().strip('"').strip("'")
-                if _is_forbidden_core_dep(dep_key):
+                if _is_forbidden_dep(dep_key, forbidden_exact, forbidden_prefixes):
                     f.error(
-                        f"[ytb-core] Cargo.toml に禁止依存 `{dep_key}` が含まれている"
+                        f"[{crate_name}] Cargo.toml に禁止依存 `{dep_key}` が含まれている"
                         f"（{cargo_toml.name}:{line_no}）"
                     )
 
@@ -2959,9 +2976,9 @@ def _check_ytb_core_no_tauri_deps(
                 for dep in re.findall(r'"([^"]+)"', line):
                     pkg_deps[cur_name].add(dep.split()[0])
 
-        if "ytb-core" in pkg_deps:
+        if crate_name in pkg_deps:
             visited: set[str] = set()
-            stack = ["ytb-core"]
+            stack = [crate_name]
             forbidden_found: set[str] = set()
             while stack:
                 node = stack.pop()
@@ -2969,14 +2986,30 @@ def _check_ytb_core_no_tauri_deps(
                     continue
                 visited.add(node)
                 for dep in pkg_deps.get(node, ()):
-                    if _is_forbidden_core_dep(dep):
+                    if _is_forbidden_dep(dep, forbidden_exact, forbidden_prefixes):
                         forbidden_found.add(dep)
                     if dep not in visited:
                         stack.append(dep)
             for dep in sorted(forbidden_found):
                 f.error(
-                    f"[ytb-core] Cargo.lock の推移依存に禁止クレート `{dep}` が含まれている"
+                    f"[{crate_name}] Cargo.lock の推移依存に禁止クレート `{dep}` が含まれている"
                 )
+
+
+def _check_ytb_core_no_tauri_deps(
+    cargo_toml: Path,
+    cargo_lock: Path,
+    f: Any,
+) -> None:
+    """`ytb-core` の直接・推移依存に `tauri` / `webview2-*` / `gpui` / `ytb-player` が混入していないことを検査する。"""
+    _check_crate_no_forbidden_deps(
+        "ytb-core",
+        cargo_toml,
+        cargo_lock,
+        _FORBIDDEN_CORE_DEP_EXACT,
+        _FORBIDDEN_CORE_DEP_PREFIXES,
+        f,
+    )
 
 
 def _check_single_crate_cycles(
@@ -2985,6 +3018,8 @@ def _check_single_crate_cycles(
     *,
     label_prefix: str = "",
     external_core_crate: str | None = None,
+    upper_modules: frozenset[str] = RUST_UPPER_MODULES,
+    shared_modules: frozenset[str] = RUST_SHARED_MODULES,
 ) -> int:
     """単一 Rust クレートの src ディレクトリに対して循環依存と層逆参照を検査し、検査ファイル数を返す。"""
     if not crate_src.exists():
@@ -3065,7 +3100,7 @@ def _check_single_crate_cycles(
             lib_root_type_items=root_types,
             raw_source=raw,
         ):
-            is_known_mod = raw_dst in known_modules or raw_dst in RUST_UPPER_MODULES
+            is_known_mod = raw_dst in known_modules or raw_dst in upper_modules
             item_cfg = lib_root_item_cfgs.get(raw_dst)
             is_root_item = (
                 top_mod != "main"
@@ -3089,16 +3124,16 @@ def _check_single_crate_cycles(
             for dst in resolved_dsts:
                 if dst == top_mod:
                     continue
-                if top_mod in RUST_UPPER_MODULES:
+                if top_mod in upper_modules:
                     if dst in all_top_mods:
                         adj.setdefault(top_mod, set()).add(dst)
                     continue
-                if dst in RUST_UPPER_MODULES:
+                if dst in upper_modules:
                     pair = (top_mod, dst)
                     if pair not in reported_reverse:
                         reported_reverse.add(pair)
                         src_layer = (
-                            "下位共有層" if top_mod in RUST_SHARED_MODULES else "ドメイン層"
+                            "下位共有層" if top_mod in shared_modules else "ドメイン層"
                         )
                         f.error(
                             f"{label_prefix}{src_layer} `{top_mod}` が上位層 `{dst}` を"
@@ -3107,7 +3142,7 @@ def _check_single_crate_cycles(
                     continue
                 if dst not in known_modules:
                     continue
-                if top_mod in RUST_SHARED_MODULES and dst not in RUST_SHARED_MODULES:
+                if top_mod in shared_modules and dst not in shared_modules:
                     pair = (top_mod, dst)
                     if pair not in reported_reverse:
                         reported_reverse.add(pair)
@@ -3120,7 +3155,7 @@ def _check_single_crate_cycles(
 
         # `src-tauri` 側の下位共有層（例: `util/webview_suspend.rs`）から
         # `ytb_core::<domain>` へのクレート跨ぎ逆参照を検査する
-        if external_core_crate and top_mod in RUST_SHARED_MODULES:
+        if external_core_crate and top_mod in shared_modules:
             for ext_dst, ext_line in _extract_external_crate_targets(
                 cleaned, external_core_crate
             ):
@@ -3148,6 +3183,9 @@ def _check_single_crate_cycles(
 def check_rust_module_cycles(
     src_dir: Path | None = None,
     findings: Any | None = None,
+    *,
+    upper_modules: frozenset[str] | None = None,
+    shared_modules: frozenset[str] | None = None,
 ) -> Any:
     """Rust モジュール間の循環依存と層逆参照（下位共有層→ドメイン層・ドメイン層/下位共有層→上位層）を検出する。"""
     f = findings if findings is not None else Findings([])
@@ -3164,13 +3202,42 @@ def check_rust_module_cycles(
                 label_prefix="[ytb-gpui] ",
                 external_core_crate="ytb_core",
             )
+        if SRC_YTB_PLAYER.exists():
+            checked_files += _check_single_crate_cycles(
+                SRC_YTB_PLAYER,
+                f,
+                label_prefix="[ytb-player] ",
+                upper_modules=PLAYER_UPPER_MODULES,
+                shared_modules=PLAYER_SHARED_MODULES,
+            )
         _check_ytb_core_no_tauri_deps(
             ROOT / "crates" / "ytb-core" / "Cargo.toml",
             ROOT / "Cargo.lock",
             f,
         )
+        _check_crate_no_forbidden_deps(
+            "ytb-gpui",
+            ROOT / "crates" / "ytb-gpui" / "Cargo.toml",
+            ROOT / "Cargo.lock",
+            _FORBIDDEN_GPUI_DEP_EXACT,
+            (),
+            f,
+        )
+        _check_crate_no_forbidden_deps(
+            "ytb-player",
+            ROOT / "crates" / "ytb-player" / "Cargo.toml",
+            ROOT / "Cargo.lock",
+            _FORBIDDEN_PLAYER_DEP_EXACT,
+            _FORBIDDEN_PLAYER_DEP_PREFIXES,
+            f,
+        )
     else:
-        checked_files += _check_single_crate_cycles(src_dir, f)
+        checked_files += _check_single_crate_cycles(
+            src_dir,
+            f,
+            upper_modules=upper_modules if upper_modules is not None else RUST_UPPER_MODULES,
+            shared_modules=shared_modules if shared_modules is not None else RUST_SHARED_MODULES,
+        )
 
     if f.worst() == OK:
         f.ok(

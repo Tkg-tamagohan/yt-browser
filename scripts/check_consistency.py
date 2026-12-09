@@ -43,6 +43,8 @@ if str(_SCRIPTS_DIR) not in sys.path:
 
 import ci_changes  # noqa: E402
 from rust_cycle_check import (  # noqa: E402
+    PLAYER_SHARED_MODULES,
+    PLAYER_UPPER_MODULES,
     _blank_rust_comments_and_strings,
     _eval_cfg_non_test,
     _strip_cfg_test_items,
@@ -55,6 +57,8 @@ SRC_YTB_CORE = ROOT / "crates" / "ytb-core" / "src"
 SRC_YTB_CORE_TESTS = ROOT / "crates" / "ytb-core" / "tests"
 SRC_YTB_GPUI = ROOT / "crates" / "ytb-gpui" / "src"
 SRC_YTB_GPUI_TESTS = ROOT / "crates" / "ytb-gpui" / "tests"
+SRC_YTB_PLAYER = ROOT / "crates" / "ytb-player" / "src"
+SRC_YTB_PLAYER_TESTS = ROOT / "crates" / "ytb-player" / "tests"
 EXTENSION_DIR = ROOT / "extension"
 WHEEL_LUA = ROOT / "crates" / "ytb-core" / "mpv" / "wheel.lua"
 WORKFLOWS_DIR = ROOT / ".github" / "workflows"
@@ -958,7 +962,14 @@ def _rust_workspace_files(
         if tests_dir is not None and tests_dir.is_dir():
             files += iter_files(tests_dir, (".rs",))
         return files
-    for d in (SRC_YTB_CORE, SRC_YTB_CORE_TESTS, SRC_YTB_GPUI, SRC_YTB_GPUI_TESTS):
+    for d in (
+        SRC_YTB_CORE,
+        SRC_YTB_CORE_TESTS,
+        SRC_YTB_GPUI,
+        SRC_YTB_GPUI_TESTS,
+        SRC_YTB_PLAYER,
+        SRC_YTB_PLAYER_TESTS,
+    ):
         if d.is_dir():
             files += iter_files(d, (".rs",))
     return files
@@ -1487,9 +1498,19 @@ def check_text_and_syntax(root: Path = ROOT) -> Findings:
 # ---------------------------------------------------------------------------
 
 
-def check_rust_module_cycles(src_dir: Path | None = None) -> Findings:
+def check_rust_module_cycles(
+    src_dir: Path | None = None,
+    *,
+    upper_modules: frozenset[str] | None = None,
+    shared_modules: frozenset[str] | None = None,
+) -> Findings:
     """rust_cycle_check.check_rust_module_cycles への委譲ラッパ。"""
-    return _check_rust_module_cycles_impl(src_dir, findings=Findings([]))
+    return _check_rust_module_cycles_impl(
+        src_dir,
+        findings=Findings([]),
+        upper_modules=upper_modules,
+        shared_modules=shared_modules,
+    )
 
 
 # ---------------------------------------------------------------------------

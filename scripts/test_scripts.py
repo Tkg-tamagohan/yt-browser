@@ -11,6 +11,7 @@
   SC-10: release.yml / ci.yml と Windows 署名・NSIS・minisign 契約
   SC-11: Ubuntu ランナー版固定・ci_changes 実在パス・invariants.json path_globs
   SC-12: bench_baseline のパーサ・集計・シード DB・ローカルモック M2 計測
+  SC-13: download_ffmpeg のキャッシュキー生成・LGPL 構成検査
 """
 
 from __future__ import annotations
@@ -37,6 +38,7 @@ import bench_baseline  # noqa: E402
 import bump_version  # noqa: E402
 import check_consistency as cdc  # noqa: E402
 import ci_changes  # noqa: E402
+import download_ffmpeg  # noqa: E402
 import make_latest_json  # noqa: E402
 import rust_cycle_check  # noqa: E402
 import verify_release  # noqa: E402
@@ -87,6 +89,8 @@ def _git_run(repo: Path, *args: str) -> str:
 
 
 def _create_temp_version_repo(root: Path, versions: dict[str, str]) -> None:
+    player_toml_ver = versions.get("player_toml", versions["core_toml"])
+    player_lock_ver = versions.get("player_lock", versions["core_lock"])
     _write_text(
         root / "crates/ytb-core/Cargo.toml",
         f'[package]\nname = "ytb-core"\nversion = "{versions["core_toml"]}"\nedition = "2021"\n',
@@ -94,6 +98,10 @@ def _create_temp_version_repo(root: Path, versions: dict[str, str]) -> None:
     _write_text(
         root / "crates/ytb-gpui/Cargo.toml",
         f'[package]\nname = "ytb-gpui"\nversion = "{versions["gpui_toml"]}"\nedition = "2021"\n',
+    )
+    _write_text(
+        root / "crates/ytb-player/Cargo.toml",
+        f'[package]\nname = "ytb-player"\nversion = "{player_toml_ver}"\nedition = "2021"\n',
     )
     _write_text(
         root / "extension/manifest.json",
@@ -119,7 +127,10 @@ def _create_temp_version_repo(root: Path, versions: dict[str, str]) -> None:
             f'version = "{versions["core_lock"]}"\n\n'
             "[[package]]\n"
             'name = "ytb-gpui"\n'
-            f'version = "{versions["gpui_lock"]}"\n'
+            f'version = "{versions["gpui_lock"]}"\n\n'
+            "[[package]]\n"
+            'name = "ytb-player"\n'
+            f'version = "{player_lock_ver}"\n'
         ),
     )
 
@@ -204,12 +215,13 @@ class TestCiChanges(unittest.TestCase):
             with self.subTest(path=ci_path):
                 self.assertEqual(ci_changes.classify_paths([ci_path]), all_true)
 
-        # 4. Rust 共通基盤・共有コア ytb-core（ytb-gpui へ波及）
+        # 4. Rust ワークスペース共通基盤（ytb-core / ytb-gpui / ytb-player 全クレートへ波及）
         rust_common_expected = self._flags(
             run_rustfmt=True,
             run_rust=True,
             run_windows=True,
             run_windows_gpui=True,
+            run_player=True,
         )
         for path in (
             "Cargo.toml",
@@ -217,15 +229,35 @@ class TestCiChanges(unittest.TestCase):
             ".cargo/config.toml",
             "rust-toolchain",
             "rust-toolchain.toml",
-            "crates/ytb-core/src/lib.rs",
         ):
             with self.subTest(path=path):
                 self.assertEqual(ci_changes.classify_paths([path]), rust_common_expected)
 
-        # 5. GPUI 上位クレート単独
+        # 4b. 共有コア ytb-core 単独（ytb-gpui へ波及、独立ワーカー ytb-player には波及しない）
+        self.assertEqual(
+            ci_changes.classify_paths(["crates/ytb-core/src/lib.rs"]),
+            self._flags(
+                run_rustfmt=True,
+                run_rust=True,
+                run_windows=True,
+                run_windows_gpui=True,
+            ),
+        )
+
+        # 5. GPUI 上位クレート単独（run_player=False）
         self.assertEqual(
             ci_changes.classify_paths(["crates/ytb-gpui/src/main.rs"]),
             self._flags(run_rustfmt=True, run_windows=True, run_windows_gpui=True),
+        )
+
+        # 5b. ytb-player 単独および scripts/download_ffmpeg.py
+        self.assertEqual(
+            ci_changes.classify_paths(["crates/ytb-player/src/hdr.rs"]),
+            self._flags(run_rustfmt=True, run_player=True),
+        )
+        self.assertEqual(
+            ci_changes.classify_paths(["scripts/download_ffmpeg.py"]),
+            self._flags(run_player=True),
         )
 
         # 6. 複合変更の論理和（OR）
@@ -269,8 +301,71 @@ class TestCiChanges(unittest.TestCase):
                     "run_windows=true\n"
                     "run_windows_gpui=true\n"
                     "run_windows_signing=false\n"
+                    "run_player=false\n"
                 ),
             )
+
+    def test_sc01_player_test_subset_mapping_and_coverage(self) -> None:
+        """SC-01: ytb-player のモジュール→結合テスト決定論的写像と実ファイル網羅。"""
+        # 実リポジトリの全 19 src モジュールと全 11 tests ファイルが写像表で網羅されていること
+        src_mods = {
+            p.stem for p in (REPO_ROOT / "crates/ytb-player/src").glob("*.rs")
+        }
+        mapped_mods = set(ci_changes.PLAYER_FULL_MODULES) | set(
+            ci_changes.PLAYER_DOMAIN_TESTS
+        )
+        self.assertEqual(src_mods, mapped_mods)
+        test_stems = {
+            p.stem for p in (REPO_ROOT / "crates/ytb-player/tests").glob("*.rs")
+        }
+        self.assertEqual(test_stems, set(ci_changes.PLAYER_INTEGRATION_TESTS))
+
+        # 個別ドメイン変更はサブセット、共有層・統合層・共通基盤・None はフル（None）
+        self.assertEqual(
+            ci_changes.select_player_integration_tests(["crates/ytb-player/src/hdr.rs"]),
+            ("phase7_hdr",),
+        )
+        self.assertEqual(
+            ci_changes.build_player_test_args(("phase7_hdr",)),
+            ["--lib", "--test", "phase7_hdr"],
+        )
+        self.assertEqual(
+            ci_changes.select_player_integration_tests(
+                ["crates/ytb-player/src/subtitle.rs", "docs/ffmpeg-lgpl.md"]
+            ),
+            ("phase5_subtitles",),
+        )
+        self.assertEqual(
+            ci_changes.select_player_integration_tests(
+                ["crates/ytb-player/src/cli.rs", "crates/ytb-core/src/lib.rs"]
+            ),
+            ("phase1_audio_ipc", "phase9_cli_ipc"),
+        )
+        self.assertEqual(
+            ci_changes.select_player_integration_tests(
+                ["crates/ytb-player/tests/phase8_hwdecode.rs"]
+            ),
+            ("phase8_hwdecode",),
+        )
+        self.assertEqual(
+            ci_changes.select_player_integration_tests(["crates/ytb-core/src/lib.rs"]),
+            (),
+        )
+        for full_paths in (
+            None,
+            [],
+            ["crates/ytb-player/src/model.rs"],
+            ["crates/ytb-player/src/error.rs"],
+            ["crates/ytb-player/src/session.rs"],
+            ["crates/ytb-player/Cargo.toml"],
+            ["Cargo.toml"],
+            ["scripts/download_ffmpeg.py"],
+            ["crates/ytb-player/src/new_unmapped.rs"],
+            ["crates/ytb-player/tests/new_test.rs"],
+        ):
+            with self.subTest(full_paths=full_paths):
+                self.assertIsNone(ci_changes.select_player_integration_tests(full_paths))
+                self.assertEqual(ci_changes.build_player_test_args(None), ["--all-targets"])
 
     def test_sc02_detect_changed_files_with_real_git(self) -> None:
         """SC-02: 一時 git リポジトリでの二層イベント判定・リネーム保護・全件フォールバック。"""
@@ -449,12 +544,20 @@ class TestCiChanges(unittest.TestCase):
             self.assertIn("`dirty`: `true`", out_win)
             self.assertIn("`run_windows_gpui=true`", out_win)
             self.assertIn("`run_windows_signing=true`", out_win)
+            self.assertIn("`run_player=false`", out_win)
             self.assertIn("cargo fmt --all --check", out_win)
-            self.assertIn("cargo clippy --workspace --all-targets --locked -- -D warnings", out_win)
-            self.assertIn("cargo test --workspace --locked", out_win)
+            self.assertIn(
+                "cargo clippy -p ytb-core -p ytb-gpui --all-targets --locked -- -D warnings",
+                out_win,
+            )
+            self.assertIn("cargo test -p ytb-core -p ytb-gpui --locked", out_win)
             self.assertIn("test_windows_signing_ci.ps1", out_win)
+            self.assertNotIn("player:clippy", out_win)
 
-            # --full 指定時は全 5 フラグ True
+            # 既定 --local-base の動的解決（特定開発ブランチ名ハードコードなし）
+            self.assertEqual(ci_changes.resolve_default_local_base(repo_root=repo), "main")
+
+            # --full 指定時は全 6 フラグ True（ytb-player 含む）
             buf_full = io.StringIO()
             with redirect_stdout(buf_full):
                 rc_full = ci_changes.run_local_mode(
@@ -467,8 +570,17 @@ class TestCiChanges(unittest.TestCase):
             self.assertEqual(rc_full, 0)
             out_full = buf_full.getvalue()
             self.assertIn("`full=true`", out_full)
-            self.assertIn("cargo clippy --workspace --all-targets --locked -- -D warnings", out_full)
+            self.assertIn(
+                "cargo clippy -p ytb-core -p ytb-gpui --all-targets --locked -- -D warnings",
+                out_full,
+            )
             self.assertIn("test_windows_signing_ci.ps1", out_full)
+            self.assertIn("player:download-ffmpeg", out_full)
+            self.assertIn(
+                "cargo clippy -p ytb-player --locked --all-targets -- -D warnings",
+                out_full,
+            )
+            self.assertIn("cargo test -p ytb-player --locked --all-targets", out_full)
 
             # 非 Windows 環境では Windows 専用項目を SKIP (non-Windows) として明示する
             buf_linux = io.StringIO()
@@ -683,8 +795,10 @@ class TestBumpAndReleaseScripts(unittest.TestCase):
                 {
                     "core_toml": "0.14.0",
                     "gpui_toml": "0.14.0",
+                    "player_toml": "0.14.0",
                     "core_lock": "0.14.0",
                     "gpui_lock": "0.14.0",
+                    "player_lock": "0.14.0",
                     "ext": "0.14.0",
                 },
             )
@@ -1043,8 +1157,57 @@ jobs:
             self.assertIn("gpui-macros", bad_joined)
 
     def test_sc06_rust_module_cycles(self) -> None:
-        # 現行リポジトリの非テスト Rust コードに循環・逆参照が無いこと
+        # 現行リポジトリの非テスト Rust コード（ytb-core / ytb-gpui / ytb-player）に循環・逆参照が無いこと
         self.assertEqual(cdc.check_rust_module_cycles().worst(), cdc.OK)
+
+        # ytb-player 固有層（error が下位共有層、session が上位層）の許可・逆参照検出
+        with tempfile.TemporaryDirectory() as td:
+            p_src = Path(td)
+            _write_text(p_src / "error.rs", "pub struct Err;\n")
+            _write_text(p_src / "hdr.rs", "use crate::error::Err;\npub fn tone() -> Err { Err }\n")
+            _write_text(p_src / "session.rs", "use crate::hdr::tone;\npub fn run() { let _ = tone(); }\n")
+            ok_player = cdc.check_rust_module_cycles(
+                p_src,
+                upper_modules=cdc.PLAYER_UPPER_MODULES,
+                shared_modules=cdc.PLAYER_SHARED_MODULES,
+            )
+            self.assertEqual(ok_player.worst(), cdc.OK, ok_player.items)
+
+            # ytb-player で下位共有層 error がドメイン層 hdr を参照すると ERROR
+            _write_text(p_src / "error.rs", "use crate::hdr::tone;\npub fn bad() { let _ = tone(); }\n")
+            bad_shared = cdc.check_rust_module_cycles(
+                p_src,
+                upper_modules=cdc.PLAYER_UPPER_MODULES,
+                shared_modules=cdc.PLAYER_SHARED_MODULES,
+            )
+            self.assertEqual(bad_shared.worst(), cdc.ERROR)
+            self.assertIn("下位共有層 `error` がドメイン層 `hdr`", "\n".join(m for _, m in bad_shared.items))
+
+            # ytb-player でドメイン層 hdr が上位層 session を参照すると ERROR
+            _write_text(p_src / "error.rs", "pub struct Err;\n")
+            _write_text(p_src / "hdr.rs", "use crate::session::run;\npub fn tone() { run(); }\n")
+            bad_upper = cdc.check_rust_module_cycles(
+                p_src,
+                upper_modules=cdc.PLAYER_UPPER_MODULES,
+                shared_modules=cdc.PLAYER_SHARED_MODULES,
+            )
+            self.assertEqual(bad_upper.worst(), cdc.ERROR)
+            self.assertIn("ドメイン層 `hdr` が上位層 `session`", "\n".join(m for _, m in bad_upper.items))
+
+            # クレート間非依存境界: ytb-gpui -> ytb-player / ytb-player -> ytb-core を検出
+            f_iso = rust_cycle_check.Findings([])
+            bad_gpui_toml = p_src / "gpui_Cargo.toml"
+            _write_text(bad_gpui_toml, '[dependencies]\nytb-player = { path = "../ytb-player" }\n')
+            rust_cycle_check._check_crate_no_forbidden_deps(
+                "ytb-gpui",
+                bad_gpui_toml,
+                p_src / "none.lock",
+                rust_cycle_check._FORBIDDEN_GPUI_DEP_EXACT,
+                (),
+                f_iso,
+            )
+            self.assertEqual(f_iso.worst(), rust_cycle_check.ERROR)
+            self.assertIn("ytb-player", "\n".join(m for _, m in f_iso.items))
 
         ok_cases: tuple[tuple[str, dict[str, str]], ...] = (
             (
@@ -3734,6 +3897,71 @@ class TestBenchBaseline(unittest.TestCase):
             if parent.stdout:
                 parent.stdout.close()
             bench_baseline._kill_perf_tree(parent)
+
+
+class TestDownloadFfmpeg(unittest.TestCase):
+    """SC-13: download_ffmpeg のキャッシュキー生成・LGPL 構成検査。"""
+
+    def test_sc13_cache_key_and_inspect_ffmpeg(self) -> None:
+        from unittest import mock
+
+        win_key = download_ffmpeg.cache_key("windows")
+        lin_key = download_ffmpeg.cache_key("linux")
+        self.assertIn("windows", win_key)
+        self.assertIn(download_ffmpeg.TAG, win_key)
+        self.assertIn(download_ffmpeg.ASSETS["windows"]["sha256"][:16], win_key)
+        self.assertIn("linux", lin_key)
+        self.assertNotEqual(win_key, lin_key)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "bin").mkdir()
+            (root / "lib").mkdir()
+            if download_ffmpeg.host_key() == "windows":
+                (root / "bin" / "avcodec-63.dll").write_bytes(b"dll")
+            else:
+                (root / "lib" / "libavcodec.so.63").write_bytes(b"so")
+
+            def _mock_version(cfg: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.CompletedProcess(
+                    ["ffmpeg"],
+                    0,
+                    stdout=f"ffmpeg version n9.1\nconfiguration: {cfg}\n",
+                    stderr="",
+                )
+
+            # LGPLv3 (--enable-version3 + --enable-shared) は受理し lgpl_version=LGPLv3 を記録
+            with mock.patch.object(
+                download_ffmpeg.subprocess,
+                "run",
+                return_value=_mock_version("--enable-version3 --enable-shared"),
+            ):
+                info_v3 = download_ffmpeg.inspect_ffmpeg(root)
+            self.assertEqual(info_v3["lgpl_version"], "LGPLv3")
+
+            # LGPLv2.1+ (--enable-shared のみ) は lgpl_version=LGPLv2.1+ を記録
+            with mock.patch.object(
+                download_ffmpeg.subprocess,
+                "run",
+                return_value=_mock_version("--enable-shared"),
+            ):
+                info_v2 = download_ffmpeg.inspect_ffmpeg(root)
+            self.assertEqual(info_v2["lgpl_version"], "LGPLv2.1+")
+
+            # --enable-gpl / --enable-nonfree / --enable-shared 欠落は拒否
+            for bad_cfg in (
+                "--enable-gpl --enable-shared",
+                "--enable-nonfree --enable-shared",
+                "--enable-version3 --disable-shared",
+            ):
+                with self.subTest(bad_cfg=bad_cfg):
+                    with mock.patch.object(
+                        download_ffmpeg.subprocess,
+                        "run",
+                        return_value=_mock_version(bad_cfg),
+                    ):
+                        with self.assertRaises(RuntimeError):
+                            download_ffmpeg.inspect_ffmpeg(root)
 
 
 if __name__ == "__main__":
