@@ -52,6 +52,18 @@ pub fn invalidate_pending_queue_adds(
     pending.retain(|item| item.target_key != key);
 }
 
+/// `QueueEffects::invalidated_add_targets` に記録された各キューのクリア世代を進め、
+/// 該当キュー向けの保留中 `PendingQueueAdd` を失効除去する。
+pub fn apply_invalidated_add_targets(
+    fx: &QueueEffects,
+    pending: &mut VecDeque<PendingQueueAdd>,
+    clear_gens: &mut HashMap<QueueKey, u64>,
+) {
+    for &key in &fx.invalidated_add_targets {
+        invalidate_pending_queue_adds(pending, clear_gens, key);
+    }
+}
+
 /// 保留キュー先頭から、対象キューの最新クリア世代と一致する次の有効項目を取り出す。
 pub fn pop_valid_pending_queue_add(
     pending: &mut VecDeque<PendingQueueAdd>,
@@ -222,6 +234,8 @@ pub struct QueueEffects {
     pub arm_targets: Vec<ArmTarget>,
     /// 現在 `QueuePanel` で選択中だったキューが破棄・空化・別キューへフォールバックされたとき `true`。
     pub selected_queue_invalidated: bool,
+    /// キュー破棄・再初期化により保留中の `PendingQueueAdd` を失効させる対象キュー一覧。
+    pub invalidated_add_targets: Vec<QueueKey>,
 }
 
 /// 共有「プレイリストとして保存」入力欄（`save_playlist_input`）の開閉・送信中・世代管理。
@@ -311,12 +325,21 @@ impl QueueEffects {
         self.arm_targets.push(target);
     }
 
+    fn push_invalidated_add_target(&mut self, key: QueueKey) {
+        if !self.invalidated_add_targets.contains(&key) {
+            self.invalidated_add_targets.push(key);
+        }
+    }
+
     fn merge_discard(&mut self, other: QueueEffects, include_arms: bool) {
         self.persist_jobs.extend(other.persist_jobs);
         if include_arms {
             self.arm_targets.extend(other.arm_targets);
         }
         self.selected_queue_invalidated |= other.selected_queue_invalidated;
+        for key in other.invalidated_add_targets {
+            self.push_invalidated_add_target(key);
+        }
     }
 }
 
@@ -1102,7 +1125,18 @@ impl QueueStore {
         index: usize,
         instance_id: u32,
     ) -> QueueEffects {
-        self.start_queue_with_playing(playlist_id, playlist_name, items, index, instance_id, true)
+        let mut fx = self.start_queue_with_playing(
+            playlist_id,
+            playlist_name,
+            items,
+            index,
+            instance_id,
+            true,
+        );
+        if playlist_id.is_some() {
+            fx.push_invalidated_add_target(playlist_id);
+        }
+        fx
     }
 
     /// 起動対象 `uid` と現在キューの整合を取ってキューを開始する。
@@ -1188,6 +1222,7 @@ impl QueueStore {
             Some(q) => q.instance_id,
             None => return fx,
         };
+        fx.push_invalidated_add_target(key);
         if key.is_none() {
             if let Some(q) = self.queues.get_mut(&None) {
                 q.instance_id = None;
@@ -1568,6 +1603,7 @@ impl QueueStore {
             .collect();
         for key in playlist_keys {
             if let Some(q) = self.queues.remove(&key) {
+                fx.push_invalidated_add_target(key);
                 if let Some(id) = q.instance_id {
                     fx.push_arm(ArmTarget::Detached { instance_id: id });
                 }
@@ -2188,5 +2224,72 @@ mod tests {
         assert!(fx_temp.is_some());
         assert_eq!(store.temp_queue().items.len(), 1);
         assert_eq!(store.temp_queue().items[0].video_id, "vidTemp0001");
+    }
+
+    /// QL-15: `qp-clear` 以外の破棄・プレイリスト再開始・インポート再構築でも対象キューのクリア世代が進み旧保留追加が混入しない。
+    #[test]
+    fn ql_15_discard_restart_and_refresh_invalidate_pending_adds() {
+        let mut store = QueueStore::new();
+        let mut pending: VecDeque<PendingQueueAdd> = VecDeque::new();
+        let mut clear_gens: HashMap<QueueKey, u64> = HashMap::new();
+
+        // 1. 一時キュー (None) が on_player_closed で畳まれた場合、進行中保留追加は失効する
+        let _ = store.queue_add(&vref("vidTempOld0", "Temp0")).unwrap();
+        let _ = store.start_queue_from_launched(None, store.temp_queue().items[0].uid, 1);
+        let gen_temp_before = queue_clear_gen_for(&clear_gens, None);
+        pending.push_back(PendingQueueAdd {
+            video_id: "vidStaleTemp".into(),
+            target_key: None,
+            clear_gen: gen_temp_before,
+        });
+        let fx_closed = store.on_player_closed(1);
+        assert_eq!(fx_closed.invalidated_add_targets, vec![None]);
+        apply_invalidated_add_targets(&fx_closed, &mut pending, &mut clear_gens);
+        assert!(pending.is_empty());
+        assert!(!is_pending_queue_add_current(
+            &clear_gens,
+            None,
+            gen_temp_before
+        ));
+
+        // 2. プレイリストキュー Some(10) を閉じ、同一 Some(10) を再開しても旧保留追加は通過しない
+        let e10 = store.new_entry("vidPl100001");
+        let _ = store.start_queue(Some(10), "PL10".into(), vec![e10], 0, 2);
+        let gen_pl_before = queue_clear_gen_for(&clear_gens, Some(10));
+        let fx_disc_pl = store.discard_queue(Some(10));
+        assert_eq!(fx_disc_pl.invalidated_add_targets, vec![Some(10)]);
+        apply_invalidated_add_targets(&fx_disc_pl, &mut pending, &mut clear_gens);
+        let e10_new = store.new_entry("vidPl100002");
+        let fx_restart = store.start_queue(Some(10), "PL10".into(), vec![e10_new], 0, 3);
+        assert_eq!(fx_restart.invalidated_add_targets, vec![Some(10)]);
+        apply_invalidated_add_targets(&fx_restart, &mut pending, &mut clear_gens);
+        assert!(!is_pending_queue_add_current(
+            &clear_gens,
+            Some(10),
+            gen_pl_before
+        ));
+
+        // 3. start_queue_from_launched は既存キュー維持のため保留追加を失効させない
+        let _ = store.queue_stop(Some(10));
+        let uid10 = store.queues.get(&Some(10)).unwrap().items[0].uid;
+        let gen_launched = queue_clear_gen_for(&clear_gens, Some(10));
+        let fx_launched = store.start_queue_from_launched(Some(10), uid10, 4);
+        assert!(fx_launched.invalidated_add_targets.is_empty());
+        apply_invalidated_add_targets(&fx_launched, &mut pending, &mut clear_gens);
+        assert!(is_pending_queue_add_current(
+            &clear_gens,
+            Some(10),
+            gen_launched
+        ));
+
+        // 4. data_import 後の prepare_refresh_queues でも全プレイリストキューのクリア世代が進む
+        let fx_refresh = store.prepare_refresh_queues();
+        assert_eq!(fx_refresh.invalidated_add_targets, vec![Some(10)]);
+        apply_invalidated_add_targets(&fx_refresh, &mut pending, &mut clear_gens);
+        assert!(!is_pending_queue_add_current(
+            &clear_gens,
+            Some(10),
+            gen_launched
+        ));
     }
 }

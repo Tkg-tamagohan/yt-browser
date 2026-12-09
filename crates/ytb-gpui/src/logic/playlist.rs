@@ -123,6 +123,8 @@ pub struct PlaylistTabState {
     pub pl_tail_pos: Option<i64>,
     pub pl_has_more: bool,
     pub pl_loading_more: bool,
+    /// 現在進行中の `load_more` 要求 `(items_req, playlist_id)`。失効時に `pl_loading_more` を確実に解除する。
+    pub pl_loading_more_target: Option<(u64, i64)>,
     pub pl_tail_dirty: bool,
     pub items_removed_during_load: HashSet<String>,
     pub creating: bool,
@@ -164,6 +166,7 @@ impl PlaylistTabState {
         self.pl_tail_pos = None;
         self.pl_has_more = false;
         self.pl_loading_more = false;
+        self.pl_loading_more_target = None;
         self.pl_tail_dirty = false;
         self.items_loading = false;
         self.items_removed_during_load.clear();
@@ -351,6 +354,8 @@ impl PlaylistTabState {
             return false;
         }
         self.items_loading = false;
+        self.pl_loading_more = false;
+        self.pl_loading_more_target = None;
         self.pl_tail_pos = items.last().map(|i| i.position);
         self.pl_has_more = items.len() >= PLAYLIST_ITEMS_PAGE_LIMIT as usize;
         self.pl_tail_dirty = false;
@@ -365,6 +370,8 @@ impl PlaylistTabState {
             return false;
         }
         self.items_loading = false;
+        self.pl_loading_more = false;
+        self.pl_loading_more_target = None;
         true
     }
 
@@ -378,6 +385,8 @@ impl PlaylistTabState {
             return false;
         }
         self.items_loading = false;
+        self.pl_loading_more = false;
+        self.pl_loading_more_target = None;
         self.pl_tail_pos = items.last().map(|i| i.position);
         self.pl_has_more = false;
         self.pl_tail_dirty = false;
@@ -395,6 +404,7 @@ impl PlaylistTabState {
             return None;
         }
         self.pl_loading_more = true;
+        self.pl_loading_more_target = Some((self.items_req, playlist_id));
         Some((self.items_req, self.pl_tail_pos))
     }
 
@@ -404,10 +414,13 @@ impl PlaylistTabState {
         playlist_id: i64,
         incoming: Vec<PlaylistEntry>,
     ) -> bool {
+        if self.pl_loading_more_target == Some((req, playlist_id)) {
+            self.pl_loading_more = false;
+            self.pl_loading_more_target = None;
+        }
         if req != self.items_req || self.selected_id != Some(playlist_id) {
             return false;
         }
-        self.pl_loading_more = false;
         let has_more = incoming.len() >= PLAYLIST_ITEMS_PAGE_LIMIT as usize;
         let last_pos = incoming.last().map(|i| i.position);
         let filtered: Vec<PlaylistEntry> = incoming
@@ -425,11 +438,14 @@ impl PlaylistTabState {
     }
 
     pub fn finish_load_more_err(&mut self, req: u64) -> bool {
-        if req != self.items_req {
-            return false;
+        if self
+            .pl_loading_more_target
+            .is_some_and(|(active_req, _)| active_req == req)
+        {
+            self.pl_loading_more = false;
+            self.pl_loading_more_target = None;
         }
-        self.pl_loading_more = false;
-        true
+        req == self.items_req
     }
 
     /// `ensure_all_items_loaded` 用の未取得末尾読み込みを予約する。
@@ -451,6 +467,8 @@ impl PlaylistTabState {
         if req != self.items_req || self.selected_id != Some(playlist_id) {
             return false;
         }
+        self.pl_loading_more = false;
+        self.pl_loading_more_target = None;
         let last_pos = incoming.last().map(|i| i.position);
         let filtered: Vec<PlaylistEntry> = incoming
             .into_iter()
@@ -599,6 +617,8 @@ impl PlaylistTabState {
             return false;
         }
         self.items_loading = false;
+        self.pl_loading_more = false;
+        self.pl_loading_more_target = None;
         self.pl_tail_pos = items.last().map(|i| i.position);
         self.pl_has_more = page_limit.is_some_and(|lim| items.len() >= lim as usize);
         self.pl_tail_dirty = false;
@@ -1035,6 +1055,47 @@ mod tests {
 
         // 最新世代かつ選択中プレイリストの完了時のみ pl_loading_more が解除される
         assert!(st.finish_load_more_err(active_req));
+        assert!(!st.pl_loading_more);
+    }
+
+    /// PLP-10: 同一プレイリスト選択中の `items_req` 加算操作で進行中 `load_more` が失効しても `pl_loading_more` が固着しない。
+    #[test]
+    fn plp_10_same_playlist_stale_load_more_releases_loading_flag() {
+        let mut st = PlaylistTabState::default();
+        let req1 = st.select_playlist(1);
+        let page1: Vec<PlaylistEntry> = (0..PLAYLIST_ITEMS_PAGE_LIMIT as i64)
+            .map(|i| sample_entry(&format!("v{i:03}"), i))
+            .collect();
+        assert!(st.apply_initial_items(req1, 1, page1.clone()));
+
+        // 1. 項目削除で items_req が進んだ後に旧 load_more が完了すると、false を返しつつ pl_loading_more を解除する
+        let (lm_req1, _) = st.begin_load_more(1).unwrap();
+        assert!(st.pl_loading_more);
+        let _ = st.apply_remove_item_local(1, "v000", 0);
+        assert!(!st.apply_load_more(lm_req1, 1, vec![sample_entry("p2", 100)]));
+        assert!(!st.pl_loading_more);
+        assert!(st.can_load_more(1));
+
+        // 2. begin_ensure_all_items で items_req が進んだ後に旧 load_more がエラー終了しても pl_loading_more を解除する
+        let (lm_req2, _) = st.begin_load_more(1).unwrap();
+        assert!(st.pl_loading_more);
+        let _ = st.begin_ensure_all_items(1).unwrap();
+        assert!(!st.finish_load_more_err(lm_req2));
+        assert!(!st.pl_loading_more);
+        assert!(st.can_load_more(1));
+
+        // 3. 外部の直接 items_req 加算（一括ソート・同期リロード等）で失効し、再同期後に新 load_more が始まった場合は
+        //    旧応答が新しい pl_loading_more を誤解除しない
+        let (lm_req3, _) = st.begin_load_more(1).unwrap();
+        st.items_req = st.items_req.wrapping_add(1);
+        let sync_req = st.items_req;
+        assert!(st.apply_sync_reloaded_items(sync_req, 1, Some(100), page1));
+        assert!(!st.pl_loading_more);
+        let (lm_req4, _) = st.begin_load_more(1).unwrap();
+        assert!(st.pl_loading_more);
+        assert!(!st.apply_load_more(lm_req3, 1, vec![sample_entry("stale", 100)]));
+        assert!(st.pl_loading_more);
+        assert!(st.apply_load_more(lm_req4, 1, vec![sample_entry("fresh", 100)]));
         assert!(!st.pl_loading_more);
     }
 }

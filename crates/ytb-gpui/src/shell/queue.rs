@@ -19,7 +19,7 @@ use crate::logic::bookmark::{
 use crate::logic::deeplink::OpenTarget;
 use crate::logic::livewait::{live_wait_compare, wait_start_display};
 use crate::logic::queue::{
-    invalidate_pending_queue_adds, is_pending_queue_add_current, next_rand_unit,
+    apply_invalidated_add_targets, is_pending_queue_add_current, next_rand_unit,
     pop_valid_pending_queue_add, queue_clear_gen_for, ArmTarget, PendingQueueAdd, PersistJob,
     PlaylistPersistOp, QueueEffects, QueueKey, QueuePanelSideTab, MAX_QUEUE_ITEMS,
 };
@@ -236,6 +236,7 @@ impl ShellView {
     }
 
     pub(super) fn apply_queue_effects(&mut self, fx: QueueEffects, cx: &mut Context<Self>) {
+        apply_invalidated_add_targets(&fx, &mut self.queue_add_pending, &mut self.queue_clear_gens);
         if self.save_playlist.open
             && (fx.selected_queue_invalidated
                 || self.save_playlist.target_key != Some(self.queue_store.selected_queue_key())
@@ -1595,12 +1596,6 @@ impl ShellView {
                 item_count == 0,
                 theme,
                 cx.listener(move |this, _, _, cx| {
-                    // 対象キューに紐づく進行中・待機中の video_meta_lookup 完了のみを無効化する
-                    invalidate_pending_queue_adds(
-                        &mut this.queue_add_pending,
-                        &mut this.queue_clear_gens,
-                        sel_key,
-                    );
                     let fx = this.queue_store.discard_queue(sel_key);
                     this.apply_queue_effects(fx, cx);
                     cx.notify();

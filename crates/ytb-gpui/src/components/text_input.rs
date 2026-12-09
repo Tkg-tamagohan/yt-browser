@@ -64,6 +64,8 @@ pub enum TextInputEvent {
 pub struct TextInput {
     focus_handle: FocusHandle,
     content: SharedString,
+    /// IME 未確定変換突入前の確定済み文字列（変換キャンセル時の誤 `Change` 送出防止用）。
+    committed_content: SharedString,
     placeholder: SharedString,
     selected_range: Range<usize>,
     selection_reversed: bool,
@@ -84,6 +86,7 @@ impl TextInput {
         Self {
             focus_handle: cx.focus_handle(),
             content: "".into(),
+            committed_content: "".into(),
             placeholder: placeholder.into(),
             selected_range: 0..0,
             selection_reversed: false,
@@ -104,6 +107,7 @@ impl TextInput {
 
     pub fn set_text(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.content = text.into();
+        self.committed_content = self.content.clone();
         let len = self.content.len();
         self.selected_range = len..len;
         self.selection_reversed = false;
@@ -126,6 +130,7 @@ impl TextInput {
         if disabled {
             self.is_selecting = false;
             self.marked_range = None;
+            self.committed_content = self.content.clone();
         }
         cx.notify();
     }
@@ -158,6 +163,7 @@ impl TextInput {
     /// `Escape` オーバーレイ閉鎖を阻害し続けるのを防ぐ。
     pub fn clear_marked_text(&mut self, cx: &mut Context<Self>) {
         if clear_marked_range(&mut self.marked_range) {
+            self.committed_content = self.content.clone();
             cx.notify();
         }
     }
@@ -453,6 +459,7 @@ impl EntityInputHandler for TextInput {
 
     fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
         self.marked_range = None;
+        self.committed_content = self.content.clone();
     }
 
     fn replace_text_in_range(
@@ -478,6 +485,7 @@ impl EntityInputHandler for TextInput {
         self.selected_range = new_cursor..new_cursor;
         self.selection_reversed = false;
         self.marked_range.take();
+        self.committed_content = self.content.clone();
         cx.emit(TextInputEvent::Change(self.content.to_string()));
         cx.notify();
     }
@@ -501,6 +509,7 @@ impl EntityInputHandler for TextInput {
 
         let outcome = apply_replace_and_mark(
             self.content.as_ref(),
+            self.committed_content.as_ref(),
             range,
             new_text,
             new_selected_range_utf16.as_ref(),
@@ -509,6 +518,9 @@ impl EntityInputHandler for TextInput {
         self.marked_range = outcome.marked_range;
         self.selected_range = outcome.selected_range;
         self.selection_reversed = outcome.selection_reversed;
+        if self.marked_range.is_none() {
+            self.committed_content = self.content.clone();
+        }
         if outcome.emit_change {
             cx.emit(TextInputEvent::Change(self.content.to_string()));
         }
@@ -991,10 +1003,11 @@ struct MarkedReplaceOutcome {
 /// `replace_and_mark_text_in_range` の状態遷移を純粋関数として適用する。
 ///
 /// 未確定途中入力での過剰な `Change` 発火を避けつつ `selection_reversed` を明示解除し、
-/// `new_text.is_empty()` かつ本文が変化した場合（IME 変換キャンセルで未確定語が消えた場合等）のみ
+/// `new_text.is_empty()` かつ未確定変換前の確定値（`committed_content`）と異なる場合のみ
 /// `emit_change = true` を返す。
 fn apply_replace_and_mark(
     prev_content: &str,
+    committed_content: &str,
     range: Range<usize>,
     new_text: &str,
     new_selected_range_utf16: Option<&Range<usize>>,
@@ -1007,7 +1020,7 @@ fn apply_replace_and_mark(
     };
     let selected_range =
         compute_marked_selection_utf8(range.start, new_text, new_selected_range_utf16);
-    let emit_change = new_text.is_empty() && content != prev_content;
+    let emit_change = new_text.is_empty() && content != committed_content;
     MarkedReplaceOutcome {
         content,
         marked_range,
@@ -1313,27 +1326,38 @@ mod tests {
         );
     }
 
-    /// TI-08: `replace_and_mark_text_in_range` が `selection_reversed` を解除し、IME キャンセルで内容が変化した場合のみ `Change` を送出する。
+    /// TI-08: `replace_and_mark_text_in_range` が `selection_reversed` を解除し、IME キャンセルで確定値が変化した場合のみ `Change` を送出する。
     #[test]
     fn ti_08_replace_and_mark_resets_reversed_and_emits_change_only_on_cancel_diff() {
-        // 1. 未確定途中入力（!new_text.is_empty()）では selection_reversed=false だが Change は発火しない
-        let comp = apply_replace_and_mark("a", 1..1, "か", Some(&(1..1)));
+        // 1. 既存確定値 "a" 末尾への未確定入力では Change を発火しない
+        let comp = apply_replace_and_mark("a", "a", 1..1, "か", Some(&(1..1)));
         assert_eq!(comp.content, "aか");
         assert_eq!(comp.marked_range, Some(1..4));
         assert_eq!(comp.selected_range, 4..4);
         assert!(!comp.selection_reversed);
         assert!(!comp.emit_change);
 
-        // 2. IME キャンセルで未確定語が消去され内容が変化した場合のみ Change を送出する
-        let canceled = apply_replace_and_mark("aか", 1..4, "", None);
-        assert_eq!(canceled.content, "a");
-        assert_eq!(canceled.marked_range, None);
-        assert_eq!(canceled.selected_range, 1..1);
-        assert!(!canceled.selection_reversed);
-        assert!(canceled.emit_change);
+        // 2. 末尾への未確定入力を IME キャンセルして確定値 "a" へ戻った場合は Change を誤送出しない
+        let canceled_no_diff = apply_replace_and_mark("aか", "a", 1..4, "", None);
+        assert_eq!(canceled_no_diff.content, "a");
+        assert_eq!(canceled_no_diff.marked_range, None);
+        assert_eq!(canceled_no_diff.selected_range, 1..1);
+        assert!(!canceled_no_diff.selection_reversed);
+        assert!(!canceled_no_diff.emit_change);
 
-        // 3. new_text が空でも本文が同一（選択範囲のみ置換で変化なし）なら Change を送出しない
-        let no_diff = apply_replace_and_mark("abc", 1..1, "", None);
+        // 3. 選択範囲 "bc" (1..3) を IME 未確定文字で上書き後にキャンセルした場合は確定値 "abc" -> "a" へ変化したため Change を送出する
+        let overwrite_comp = apply_replace_and_mark("abc", "abc", 1..3, "あ", None);
+        assert_eq!(overwrite_comp.content, "aあ");
+        assert!(!overwrite_comp.emit_change);
+        let overwrite_canceled =
+            apply_replace_and_mark(&overwrite_comp.content, "abc", 1..4, "", None);
+        assert_eq!(overwrite_canceled.content, "a");
+        assert_eq!(overwrite_canceled.marked_range, None);
+        assert!(!overwrite_canceled.selection_reversed);
+        assert!(overwrite_canceled.emit_change);
+
+        // 4. new_text が空でも確定値と同一なら Change を送出しない
+        let no_diff = apply_replace_and_mark("abc", "abc", 1..1, "", None);
         assert_eq!(no_diff.content, "abc");
         assert_eq!(no_diff.marked_range, None);
         assert!(!no_diff.selection_reversed);
