@@ -196,6 +196,8 @@ pub struct LiveWaitPoller {
     #[cfg(test)]
     test_skip_network: bool,
     #[cfg(test)]
+    test_fail_wait_get: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
     test_wake_count: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     test_poll_count: std::sync::atomic::AtomicUsize,
@@ -220,6 +222,8 @@ impl LiveWaitPoller {
             #[cfg(test)]
             test_skip_network: false,
             #[cfg(test)]
+            test_fail_wait_get: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
             test_wake_count: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             test_poll_count: std::sync::atomic::AtomicUsize::new(0),
@@ -237,6 +241,7 @@ impl LiveWaitPoller {
             sched: Mutex::new(HashMap::new()),
             wake: Notify::new(),
             test_skip_network: false,
+            test_fail_wait_get: std::sync::atomic::AtomicBool::new(false),
             test_wake_count: std::sync::atomic::AtomicUsize::new(0),
             test_poll_count: std::sync::atomic::AtomicUsize::new(0),
         })
@@ -257,6 +262,7 @@ impl LiveWaitPoller {
             sched: Mutex::new(HashMap::new()),
             wake: Notify::new(),
             test_skip_network: true,
+            test_fail_wait_get: std::sync::atomic::AtomicBool::new(false),
             test_wake_count: std::sync::atomic::AtomicUsize::new(0),
             test_poll_count: std::sync::atomic::AtomicUsize::new(0),
         })
@@ -353,6 +359,44 @@ impl LiveWaitPoller {
         Some(min_wait.min(MAX_SLEEP))
     }
 
+    /// DB に待機項目が残っているか確認する。
+    /// `Ok(None)` のみ `sched` から除去し、一時 `Err` 時は `next_at` を `DB_RETRY_WAIT` へ
+    /// 先送りしてビジーループを防止する。
+    fn ensure_wait_exists(&self, video_id: &str) -> bool {
+        let res = {
+            #[cfg(test)]
+            if self
+                .test_fail_wait_get
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                Err(crate::db::DbError::Poisoned)
+            } else {
+                self.db.live_wait_get(video_id)
+            }
+            #[cfg(not(test))]
+            self.db.live_wait_get(video_id)
+        };
+        match res {
+            Ok(Some(_)) => true,
+            Ok(None) => {
+                lock(&self.sched).remove(video_id);
+                false
+            }
+            Err(e) => {
+                tracing::warn!(
+                    video_id = %video_id,
+                    error = %e,
+                    "待機項目の存在確認に失敗したため再試行へ先送りします"
+                );
+                lock(&self.sched)
+                    .entry(video_id.to_string())
+                    .or_default()
+                    .next_at = Some(Instant::now() + DB_RETRY_WAIT);
+                false
+            }
+        }
+    }
+
     /// 期限の来た項目をすべて処理する。
     async fn poll_due(&self) {
         let waits = match self.db.live_wait_list() {
@@ -379,14 +423,7 @@ impl LiveWaitPoller {
         let now_ms = epoch_ms();
         for wait in due {
             // ポーリング中に解除される場合に備えて、処理直前に存在と期限を確認する
-            if self
-                .db
-                .live_wait_get(&wait.video_id)
-                .ok()
-                .flatten()
-                .is_none()
-            {
-                lock(&self.sched).remove(&wait.video_id);
+            if !self.ensure_wait_exists(&wait.video_id) {
                 continue;
             }
             if is_expired(now_ms, wait.scheduled_start_ms, wait.registered_ms) {
@@ -419,14 +456,7 @@ impl LiveWaitPoller {
                 match self.ytapi.videos_list(&ids).await {
                     Ok(map) => {
                         for wait in chunk {
-                            if self
-                                .db
-                                .live_wait_get(&wait.video_id)
-                                .ok()
-                                .flatten()
-                                .is_none()
-                            {
-                                lock(&self.sched).remove(&wait.video_id);
+                            if !self.ensure_wait_exists(&wait.video_id) {
                                 continue;
                             }
                             let item_now_ms = epoch_ms();
@@ -465,14 +495,7 @@ impl LiveWaitPoller {
 
     async fn poll_chunk_innertube(&self, chunk: &[LiveWait]) {
         for wait in chunk {
-            if self
-                .db
-                .live_wait_get(&wait.video_id)
-                .ok()
-                .flatten()
-                .is_none()
-            {
-                lock(&self.sched).remove(&wait.video_id);
+            if !self.ensure_wait_exists(&wait.video_id) {
                 continue;
             }
             self.poll_one_innertube(wait).await;

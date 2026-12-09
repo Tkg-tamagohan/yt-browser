@@ -7,6 +7,8 @@
 
 use std::time::Duration;
 
+use thiserror::Error;
+
 /// 通常通信用の接続確立タイムアウト。
 const STANDARD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -47,6 +49,64 @@ impl HttpClients {
             no_redirect,
         })
     }
+}
+
+/// 共有 HTTP クライアントによる有界ボディ読取の失敗理由（CWE-400 対策）。
+#[derive(Debug, Error)]
+pub enum BoundedReadError {
+    #[error("HTTP 応答の読み取りに失敗: {0}")]
+    Http(reqwest::Error),
+    #[error("HTTP 応答サイズが上限 ({limit} バイト) を超過: actual={actual:?}")]
+    TooLarge { limit: usize, actual: Option<u64> },
+}
+
+/// `reqwest::Response` のボディを `max_bytes` 上限付きで読み取る（CWE-400 対策）。
+///
+/// 1. `Content-Length` ヘッダが存在し `max_bytes` を超過していれば即座に `TooLarge` を返す。
+/// 2. チャンク単位で積算し、`max_bytes` を超えた時点で即座に打ち切る。
+/// 3. `reqwest::Error` は `without_url()` で URL（API キー等）を除去して返す。
+pub async fn read_bounded_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedReadError> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(BoundedReadError::TooLarge {
+                limit: max_bytes,
+                actual: Some(len),
+            });
+        }
+    }
+    let initial_cap = resp
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .map_or(0, |n| n.min(max_bytes).min(64 * 1024));
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| BoundedReadError::Http(e.without_url()))?
+    {
+        let next_len = buf.len().saturating_add(chunk.len());
+        if next_len > max_bytes {
+            return Err(BoundedReadError::TooLarge {
+                limit: max_bytes,
+                actual: Some(next_len as u64),
+            });
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+/// `reqwest::Response` のボディを `max_bytes` 上限付きでテキストとして読み取る（CWE-400 対策）。
+pub async fn read_bounded_text(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, BoundedReadError> {
+    let bytes = read_bounded_bytes(resp, max_bytes).await?;
+    Ok(String::from_utf8(bytes)
+        .unwrap_or_else(|e| String::from_utf8_lossy(&e.into_bytes()).into_owned()))
 }
 
 #[cfg(test)]
@@ -120,5 +180,122 @@ mod tests {
             req_text.contains("accept-encoding:") && req_text.contains("gzip"),
             "expected Accept-Encoding: gzip header, got:\n{req_text}"
         );
+    }
+
+    #[tokio::test]
+    async fn read_bounded_bytes_enforces_content_length_and_chunk_limit() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local listener");
+        let addr = listener.local_addr().expect("local addr");
+        let server = thread::spawn(move || {
+            for idx in 0..3 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    match idx {
+                        // 1) Content-Length が上限超過
+                        0 => {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                        // 2) Content-Length なし（chunked）で上限超過
+                        1 => {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n6\r\nabcdef\r\n6\r\nghijkl\r\n0\r\n\r\n",
+                            );
+                        }
+                        // 3) 上限ちょうどは成功
+                        _ => {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789",
+                            );
+                        }
+                    }
+                }
+            }
+        });
+
+        let clients = HttpClients::new().expect("HttpClients::new");
+        let r0 = clients
+            .standard
+            .get(format!("http://{addr}/cl"))
+            .send()
+            .await
+            .unwrap();
+        assert!(matches!(
+            read_bounded_bytes(r0, 10).await,
+            Err(BoundedReadError::TooLarge {
+                limit: 10,
+                actual: Some(100)
+            })
+        ));
+
+        let r1 = clients
+            .standard
+            .get(format!("http://{addr}/chunk"))
+            .send()
+            .await
+            .unwrap();
+        assert!(matches!(
+            read_bounded_bytes(r1, 10).await,
+            Err(BoundedReadError::TooLarge {
+                limit: 10,
+                actual: Some(12)
+            })
+        ));
+
+        let r2 = clients
+            .standard
+            .get(format!("http://{addr}/ok"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(read_bounded_bytes(r2, 10).await.unwrap(), b"0123456789");
+
+        let _ = server.join();
+    }
+
+    #[tokio::test]
+    async fn read_bounded_text_preserves_valid_utf8_and_replaces_invalid_utf8() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local listener");
+        let addr = listener.local_addr().expect("local addr");
+        let server = thread::spawn(move || {
+            for idx in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    let body: &[u8] = if idx == 0 {
+                        "正常UTF8".as_bytes()
+                    } else {
+                        b"ab\xffcd"
+                    };
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(body);
+                }
+            }
+        });
+
+        let clients = HttpClients::new().expect("HttpClients::new");
+        let r0 = clients
+            .standard
+            .get(format!("http://{addr}/valid"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(read_bounded_text(r0, 64).await.unwrap(), "正常UTF8");
+
+        let r1 = clients
+            .standard
+            .get(format!("http://{addr}/invalid"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(read_bounded_text(r1, 64).await.unwrap(), "ab\u{FFFD}cd");
+
+        let _ = server.join();
     }
 }
