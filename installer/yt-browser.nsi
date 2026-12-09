@@ -10,8 +10,9 @@
 ;   /DAPP_VI_VERSION=<a.b.c.d>  VIProductVersion 用 4 節バージョン（既定: ${APP_VERSION}.0）
 ;   /DSIGN_UNINST_SCRIPT=<path> !uninstfinalize で呼び出す sign_windows.ps1 のパス（省略時は署名なし）
 ;
-; 対応実行時オプション（Phase 4-8c 互換）:
+; 対応実行時オプション（Phase 4-8c / 旧 Tauri 版 v0.14.0 互換）:
 ;   /S        サイレント導入・アンインストール（UI ダイアログ非表示）
+;   /P        パッシブ導入（インストール先選択をスキップし進捗表示後に自動終了）
 ;   /UPDATE   更新モード（既存 yt-browser.exe の終了・ロック解放を最大 15 秒待機してから上書き）
 ;   /R        インストール成功後に新 $INSTDIR\yt-browser.exe を自動起動
 
@@ -64,6 +65,7 @@ BrandingText "${APP_NAME} ${APP_VERSION}"
 !define MUI_UNICON "${ICON_PATH}"
 !define MUI_ABORTWARNING
 
+!define MUI_PAGE_CUSTOMFUNCTION_PRE DirectoryPagePre
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 
@@ -82,12 +84,14 @@ VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductVersion" "${APP_VERSION}"
 VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "Copyright (c) ${APP_PUBLISHER}"
 
 Var IsUpdate
+Var IsPassive
 Var RelaunchAfterInstall
 Var HadBackup
 Var CmdParams
 
 Function .onInit
   StrCpy $IsUpdate "0"
+  StrCpy $IsPassive "0"
   StrCpy $RelaunchAfterInstall "0"
   StrCpy $HadBackup "0"
 
@@ -100,9 +104,22 @@ Function .onInit
   ${EndIf}
 
   ClearErrors
+  ${GetOptions} $CmdParams "/P" $R0
+  ${IfNot} ${Errors}
+    StrCpy $IsPassive "1"
+    SetAutoClose true
+  ${EndIf}
+
+  ClearErrors
   ${GetOptions} $CmdParams "/R" $R0
   ${IfNot} ${Errors}
     StrCpy $RelaunchAfterInstall "1"
+  ${EndIf}
+FunctionEnd
+
+Function DirectoryPagePre
+  ${If} $IsPassive == "1"
+    Abort
   ${EndIf}
 FunctionEnd
 
