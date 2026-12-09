@@ -431,8 +431,8 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
             try:
                 client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 if rest:
-                    upstream.sendall(rest)
                     server.stats.add(tx=len(rest))
+                    upstream.sendall(rest)
                 self._relay(client, upstream, server.stats)
             except OSError:
                 return
@@ -459,8 +459,8 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
                     pass
                 return
             try:
-                upstream.sendall(rebuilt)
                 server.stats.add(tx=len(rebuilt))
+                upstream.sendall(rebuilt)
                 self._relay(client, upstream, server.stats)
             except OSError:
                 return
@@ -490,11 +490,13 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
                     return
                 try:
                     if s is client:
-                        upstream.sendall(data)
                         stats.add(tx=len(data))
+                        upstream.sendall(data)
                     else:
-                        client.sendall(data)
+                        # upstream から受信完了したバイト数をクライアント送出前に加算し、
+                        # クライアントの read 完了を happens-before 境界として rx_bytes 欠落を防ぐ。
                         stats.add(rx=len(data))
+                        client.sendall(data)
                 except OSError:
                     return
 

@@ -3630,6 +3630,7 @@ class TestBenchBaseline(unittest.TestCase):
                 wire = proxy.stats.reset()
             self.assertEqual(len(got), len(payload))
             self.assertGreaterEqual(wire["rx_bytes"], len(payload))
+            self.assertGreater(wire["tx_bytes"], 0)
         finally:
             srv.shutdown()
             srv.server_close()
