@@ -305,7 +305,7 @@ fn history_list_search_filters() {
                 "INSERT INTO watch_history
                    (video_id, title, channel_title, last_watched_at)
                  VALUES (?1, ?2, ?3, datetime('2024-01-01', '+' || ?4 || ' seconds'))",
-                rusqlite::params![id, title, ch, i],
+                rusqlite::params![id, title, ch, i as i64],
             )
             .unwrap();
         }

@@ -12,7 +12,7 @@ test-support = []
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 thiserror = "2"
 tracing = "0.1"
 tokio = { version = "1", features = [
@@ -29,7 +29,7 @@ url = "2"
 percent-encoding = "2"
 # tauri-plugin-updater と同一の reqwest 0.13 へ揃えて Cargo.lock の重複を解消（Issue #243）。
 # 暗号プロバイダは既存推移依存の rustls + ring を共用し aws-lc-rs を増やさない。
-# 公開 7 日経過ルール確認済み（reqwest 0.13.5: 2026-09-08、rustls 0.23.45: 2026-09-14）。
+# 公開 7 日経過ルール確認済み（reqwest 0.13.5: 2026-09-08、rustls 0.23.46: 2026-10-14）。
 # ライセンス: reqwest は MIT OR Apache-2.0、rustls は Apache-2.0 OR ISC OR MIT
 reqwest = { version = "0.13", default-features = false, features = [
   "gzip",
@@ -48,10 +48,10 @@ aho-corasick = "1"
 regex = "1"
 open = { version = "5", features = ["shellexecute-on-windows"] }
 # 診断情報の zip 一括エクスポート（FR-82、仕様決定 DG）。
-# 公開 7 日経過ルールで 4.6.1（2025-09-03 公開）に固定。既定機能は暗号・
-# bzip2・zstd などを連れてくるため無効化し、deflate だけを flate2+zlib-rs
+# 公開 7 日経過ルールで 9.9.0（2026-11-28 公開、RUSTSEC-2026-0367/0368/0369/0429/0545/0548 修正済み）に固定。
+# 既定機能は暗号・bzip2・zstd などを連れてくるため無効化し、deflate だけを flate2+zlib-rs
 # （既に lock 済みの依存）で有効にする。ライセンス: MIT
-zip = { version = "=4.6.1", default-features = false, features = [
+zip = { version = "=9.9.0", default-features = false, features = [
   "deflate-flate2-zlib-rs",
 ] }
 # ネイティブ自動更新（Issue #318 / Phase 4-8c）。既存 Cargo.lock と同一バージョンを直接依存へ昇格（推移依存増 0）。
