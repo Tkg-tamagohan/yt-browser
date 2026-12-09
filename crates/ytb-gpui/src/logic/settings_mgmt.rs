@@ -178,12 +178,13 @@ pub fn fmt_bytes(n: u64) -> String {
 /// カテゴリ一覧で `index` と隣接位置 `index + delta`（`-1` / `1`）を入れ替える。
 /// 範囲外や移動なしの場合は `false` を返す。
 pub fn move_category_adjacent(categories: &mut [Category], index: usize, delta: isize) -> bool {
-    let target = index as isize + delta;
-    if target < 0 || target as usize >= categories.len() {
+    if index >= categories.len() {
         return false;
     }
-    let to = target as usize;
-    if to == index {
+    let Some(to) = index.checked_add_signed(delta) else {
+        return false;
+    };
+    if to >= categories.len() || to == index {
         return false;
     }
     categories.swap(index, to);
@@ -293,6 +294,11 @@ pub fn can_start_settings_ops(
     settings_saving: bool,
 ) -> bool {
     !ops_busy && !ops_dialog_open && !settings_saving
+}
+
+/// `/settings` の運用確認モーダルをキャンセル閉鎖できるか判定する（運用操作実行中および一括保存中は抑止）。
+pub fn can_cancel_settings_ops_confirm(ops_busy: bool, settings_saving: bool) -> bool {
+    !ops_busy && !settings_saving
 }
 
 /// `settings_save` の逐次書込ループや完了反映を継続してよいか、インポート世代の一致で判定する。
@@ -460,6 +466,11 @@ mod tests {
         let mut cats = vec![mk_cat(10, "A", 0), mk_cat(20, "B", 1), mk_cat(30, "C", 2)];
         assert!(!move_category_adjacent(&mut cats, 0, -1));
         assert!(!move_category_adjacent(&mut cats, 2, 1));
+        // 範囲外 index と負の delta / isize::MIN の組み合わせでもパニックしない
+        assert!(!move_category_adjacent(&mut cats, 3, -1));
+        assert!(!move_category_adjacent(&mut cats, 5, -4));
+        assert!(!move_category_adjacent(&mut cats, 1, isize::MIN));
+        assert!(!move_category_adjacent(&mut cats, 1, 0));
         assert!(move_category_adjacent(&mut cats, 0, 1));
         assert_eq!(
             cats.iter().map(|c| c.id).collect::<Vec<_>>(),
@@ -580,5 +591,14 @@ mod tests {
         );
         assert_eq!(blocked.len(), 1);
         assert_eq!(blocked[0].channel_id, "UC_KEEP");
+    }
+
+    /// SM-10: 運用確認モーダルは `ops_busy` および `saving` の双方でキャンセル抑止される。
+    #[test]
+    fn sm_10_ops_confirm_cancel_guards_both_ops_busy_and_saving() {
+        assert!(can_cancel_settings_ops_confirm(false, false));
+        assert!(!can_cancel_settings_ops_confirm(true, false));
+        assert!(!can_cancel_settings_ops_confirm(false, true));
+        assert!(!can_cancel_settings_ops_confirm(true, true));
     }
 }

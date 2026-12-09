@@ -14,8 +14,9 @@ use crate::components::toast::ToastKind;
 use crate::i18n::{t, t_fmt};
 use crate::logic::settings_mgmt::{
     apply_blocked_list_excluding_unblocking, apply_filter_list_excluding_removing,
-    can_start_settings_ops, diag_file_name, fmt_bytes, move_category_adjacent, now_epoch_ms,
-    upsert_filter_sorted, CategoryReorderNext, OpsConfirmAction, DEFAULT_BACKUP_FILE_NAME,
+    can_cancel_settings_ops_confirm, can_start_settings_ops, diag_file_name, fmt_bytes,
+    move_category_adjacent, now_epoch_ms, upsert_filter_sorted, CategoryReorderNext,
+    OpsConfirmAction, DEFAULT_BACKUP_FILE_NAME,
 };
 use crate::pages::settings_mgmt::{render_ops_confirm_modal, SettingsMgmtCallbacks};
 use crate::platform;
@@ -1095,7 +1096,7 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.settings.mgmt.ops_busy {
+        if !can_cancel_settings_ops_confirm(self.settings.mgmt.ops_busy, self.settings.saving) {
             return;
         }
         if self.settings_ops_confirm.is_some() {

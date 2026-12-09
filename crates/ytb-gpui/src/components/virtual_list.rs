@@ -24,12 +24,18 @@ pub fn visible_range_with_overscan(
     viewport_height: f32,
     overscan: usize,
 ) -> Range<usize> {
-    if total_items == 0 || row_height <= 0.0 || viewport_height <= 0.0 {
+    if total_items == 0
+        || !row_height.is_finite()
+        || !viewport_height.is_finite()
+        || !scroll_offset_y.is_finite()
+        || row_height <= 0.0
+        || viewport_height <= 0.0
+    {
         return 0..0;
     }
     let y = scroll_offset_y.max(0.0);
     let first_visible = (y / row_height).floor() as usize;
-    let visible_count = (viewport_height / row_height).ceil() as usize + 1;
+    let visible_count = ((viewport_height / row_height).ceil() as usize).saturating_add(1);
     let start = first_visible.saturating_sub(overscan).min(total_items);
     let end = first_visible
         .saturating_add(visible_count)
@@ -85,6 +91,36 @@ mod tests {
         assert_eq!(
             visible_range_with_overscan(30, 40.0, 1000.0, 200.0, 4),
             21..30
+        );
+        // 非有限値（NaN / Infinity）は安全に空範囲へフォールバック
+        assert_eq!(
+            visible_range_with_overscan(30, f32::NAN, 0.0, 200.0, 4),
+            0..0
+        );
+        assert_eq!(
+            visible_range_with_overscan(30, 40.0, f32::NAN, 200.0, 4),
+            0..0
+        );
+        assert_eq!(
+            visible_range_with_overscan(30, 40.0, f32::INFINITY, 200.0, 4),
+            0..0
+        );
+        assert_eq!(
+            visible_range_with_overscan(30, 40.0, 0.0, f32::INFINITY, 4),
+            0..0
+        );
+        assert_eq!(
+            visible_range_with_overscan(30, f32::INFINITY, 0.0, 200.0, 4),
+            0..0
+        );
+        // 有限正数の極小 row_height や大 viewport_height でも +1 がオーバーフローしない
+        assert_eq!(
+            visible_range_with_overscan(30, f32::MIN_POSITIVE, 0.0, 200.0, 0),
+            0..30
+        );
+        assert_eq!(
+            visible_range_with_overscan(30, 1.0, 0.0, f32::MAX, 0),
+            0..30
         );
     }
 }

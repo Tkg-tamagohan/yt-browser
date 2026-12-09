@@ -19,8 +19,9 @@ use crate::logic::bookmark::{
 use crate::logic::deeplink::OpenTarget;
 use crate::logic::livewait::{live_wait_compare, wait_start_display};
 use crate::logic::queue::{
-    next_rand_unit, ArmTarget, PersistJob, PlaylistPersistOp, QueueEffects, QueueKey,
-    QueuePanelSideTab, MAX_QUEUE_ITEMS,
+    apply_invalidated_add_targets, is_pending_queue_add_current, next_rand_unit,
+    pop_valid_pending_queue_add, queue_clear_gen_for, ArmTarget, PendingQueueAdd, PersistJob,
+    PlaylistPersistOp, QueueEffects, QueueKey, QueuePanelSideTab, MAX_QUEUE_ITEMS,
 };
 
 use super::{NavTab, ShellView};
@@ -235,6 +236,7 @@ impl ShellView {
     }
 
     pub(super) fn apply_queue_effects(&mut self, fx: QueueEffects, cx: &mut Context<Self>) {
+        apply_invalidated_add_targets(&fx, &mut self.queue_add_pending, &mut self.queue_clear_gens);
         if self.save_playlist.open
             && (fx.selected_queue_invalidated
                 || self.save_playlist.target_key != Some(self.queue_store.selected_queue_key())
@@ -652,8 +654,13 @@ impl ShellView {
     /// 動画 ID をキュー追加 FIFO キューへ積み、到着順を保って
     /// `video_meta_lookup` → `queue_add` → 未解決時 `video_meta_resolve` でメタ補完する。
     fn dispatch_queue_add(&mut self, video_id: String, cx: &mut Context<Self>) {
-        self.queue_add_pending
-            .push_back((video_id, self.queue_clear_gen));
+        let target_key = self.queue_store.selected_queue_key();
+        let clear_gen = queue_clear_gen_for(&self.queue_clear_gens, target_key);
+        self.queue_add_pending.push_back(PendingQueueAdd {
+            video_id,
+            target_key,
+            clear_gen,
+        });
         if !self.queue_add_in_flight {
             self.pump_queue_add(cx);
         }
@@ -663,15 +670,14 @@ impl ShellView {
         if self.queue_add_in_flight {
             return;
         }
-        let next = loop {
-            let Some((vid, gen)) = self.queue_add_pending.pop_front() else {
-                return;
-            };
-            if gen == self.queue_clear_gen {
-                break (vid, gen);
-            }
+        let Some(PendingQueueAdd {
+            video_id,
+            target_key,
+            clear_gen: captured_clear_gen,
+        }) = pop_valid_pending_queue_add(&mut self.queue_add_pending, &self.queue_clear_gens)
+        else {
+            return;
         };
-        let (video_id, captured_clear_gen) = next;
         self.queue_add_in_flight = true;
 
         let db = self.db.clone();
@@ -703,9 +709,13 @@ impl ShellView {
             let mut added = false;
             let _ = this.update(cx, |view, cx| {
                 view.queue_add_in_flight = false;
-                if view.queue_clear_gen == captured_clear_gen {
-                    match view.queue_store.queue_add(&video_ref) {
-                        Ok(fx) => {
+                if is_pending_queue_add_current(
+                    &view.queue_clear_gens,
+                    target_key,
+                    captured_clear_gen,
+                ) {
+                    match view.queue_store.queue_add_to_target(target_key, &video_ref) {
+                        Ok(Some(fx)) => {
                             added = true;
                             view.apply_queue_effects(fx, cx);
                             view.push_toast(
@@ -714,6 +724,7 @@ impl ShellView {
                                 cx,
                             );
                         }
+                        Ok(None) => {}
                         Err(_) => {
                             let max_s = MAX_QUEUE_ITEMS.to_string();
                             let limit_msg =
@@ -1585,9 +1596,6 @@ impl ShellView {
                 item_count == 0,
                 theme,
                 cx.listener(move |this, _, _, cx| {
-                    // 進行中・待機中の video_meta_lookup 完了による全消去後追加を無効化する
-                    this.queue_clear_gen = this.queue_clear_gen.wrapping_add(1);
-                    this.queue_add_pending.clear();
                     let fx = this.queue_store.discard_queue(sel_key);
                     this.apply_queue_effects(fx, cx);
                     cx.notify();
