@@ -80,8 +80,8 @@ pub fn decode_thumbnail_image(img: &Image) -> Result<Arc<RenderImage>, String> {
     };
     let mut rgba = processed.into_rgba8();
     // GPUI の RenderImage は BGRA8 前提のため R と B を入れ替える
-    for px in rgba.chunks_exact_mut(4) {
-        px.swap(0, 2);
+    for px in rgba.pixels_mut() {
+        px.0.swap(0, 2);
     }
     Ok(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
 }
