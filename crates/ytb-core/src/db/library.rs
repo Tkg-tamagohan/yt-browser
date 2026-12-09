@@ -36,7 +36,7 @@ impl Db {
         published_at: Option<&str>,
     ) -> Result<(), DbError> {
         let published_at = published_at.map(str::trim).filter(|s| !s.is_empty());
-        conn.execute(
+        let mut stmt = conn.prepare_cached(
             "INSERT INTO videos (video_id, channel_id, channel_title, title, thumbnail_url, published_at, kind)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'video')
              ON CONFLICT (video_id) DO UPDATE SET
@@ -47,15 +47,15 @@ impl Db {
                             THEN excluded.title ELSE videos.title END,
                thumbnail_url = COALESCE(excluded.thumbnail_url, videos.thumbnail_url),
                published_at = COALESCE(videos.published_at, excluded.published_at)",
-            rusqlite::params![
-                v.video_id,
-                v.channel_id.as_deref().unwrap_or(""),
-                v.channel_title,
-                v.title,
-                v.thumbnail_url,
-                published_at,
-            ],
         )?;
+        stmt.execute(rusqlite::params![
+            v.video_id,
+            v.channel_id.as_deref().unwrap_or(""),
+            v.channel_title,
+            v.title,
+            v.thumbnail_url,
+            published_at,
+        ])?;
         Ok(())
     }
 
@@ -357,11 +357,12 @@ impl Db {
         if !same {
             return Err(DbError::MismatchedItems);
         }
-        for (pos, id) in playlist_ids.iter().enumerate() {
-            tx.execute(
-                "UPDATE playlists SET sort_order = ?2 WHERE id = ?1",
-                rusqlite::params![id, pos as i64],
-            )?;
+        {
+            let mut stmt =
+                tx.prepare_cached("UPDATE playlists SET sort_order = ?2 WHERE id = ?1")?;
+            for (pos, id) in playlist_ids.iter().enumerate() {
+                stmt.execute(rusqlite::params![id, pos as i64])?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -573,16 +574,19 @@ impl Db {
             |r| r.get(0),
         )?;
         let mut added_count = 0usize;
-        for (v, published_at) in items {
-            Self::video_upsert_with_published(tx, v, published_at)?;
-            let inserted = tx.execute(
+        {
+            let mut stmt = tx.prepare_cached(
                 "INSERT OR IGNORE INTO playlist_items (playlist_id, video_id, position)
                  VALUES (?1, ?2, ?3)",
-                rusqlite::params![playlist_id, v.video_id, next_pos],
             )?;
-            if inserted > 0 {
-                next_pos += 1;
-                added_count += 1;
+            for (v, published_at) in items {
+                Self::video_upsert_with_published(tx, v, published_at)?;
+                let inserted =
+                    stmt.execute(rusqlite::params![playlist_id, v.video_id, next_pos])?;
+                if inserted > 0 {
+                    next_pos += 1;
+                    added_count += 1;
+                }
             }
         }
         Ok(added_count)
@@ -622,12 +626,14 @@ impl Db {
         if !same {
             return Err(DbError::MismatchedItems);
         }
-        for (pos, vid) in video_ids.iter().enumerate() {
-            tx.execute(
+        {
+            let mut stmt = tx.prepare_cached(
                 "UPDATE playlist_items SET position = ?3
                  WHERE playlist_id = ?1 AND video_id = ?2",
-                rusqlite::params![playlist_id, vid, pos as i64],
             )?;
+            for (pos, vid) in video_ids.iter().enumerate() {
+                stmt.execute(rusqlite::params![playlist_id, vid, pos as i64])?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -657,12 +663,14 @@ impl Db {
                 current.push(row.get(0)?);
             }
         }
-        for (pos, vid) in current.iter().rev().enumerate() {
-            tx.execute(
+        {
+            let mut stmt = tx.prepare_cached(
                 "UPDATE playlist_items SET position = ?3
                  WHERE playlist_id = ?1 AND video_id = ?2",
-                rusqlite::params![playlist_id, vid, pos as i64],
             )?;
+            for (pos, vid) in current.iter().rev().enumerate() {
+                stmt.execute(rusqlite::params![playlist_id, vid, pos as i64])?;
+            }
         }
         tx.commit()?;
         Ok(())

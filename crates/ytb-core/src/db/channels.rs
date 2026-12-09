@@ -14,24 +14,25 @@ pub struct PollTarget {
 
 impl Db {
     pub fn channel_get(&self, channel_id: &str) -> Result<Option<Channel>, DbError> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            "SELECT channel_id, title, thumbnail_url, category_id,
-                    subscribed_at, last_polled_at
-             FROM channels WHERE channel_id = ?1",
-        )?;
-        let mut rows = stmt.query([channel_id])?;
-        match rows.next()? {
-            Some(row) => Ok(Some(Channel {
-                channel_id: row.get(0)?,
-                title: row.get(1)?,
-                thumbnail_url: row.get(2)?,
-                category_id: row.get(3)?,
-                subscribed_at: row.get(4)?,
-                last_polled_at: row.get(5)?,
-            })),
-            None => Ok(None),
-        }
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT channel_id, title, thumbnail_url, category_id,
+                        subscribed_at, last_polled_at
+                 FROM channels WHERE channel_id = ?1",
+            )?;
+            let mut rows = stmt.query([channel_id])?;
+            match rows.next()? {
+                Some(row) => Ok(Some(Channel {
+                    channel_id: row.get(0)?,
+                    title: row.get(1)?,
+                    thumbnail_url: row.get(2)?,
+                    category_id: row.get(3)?,
+                    subscribed_at: row.get(4)?,
+                    last_polled_at: row.get(5)?,
+                })),
+                None => Ok(None),
+            }
+        })
     }
 
     /// 購読一覧（UI 用）。

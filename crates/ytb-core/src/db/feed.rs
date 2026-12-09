@@ -73,7 +73,7 @@ fn collect_feed_rows(
     if out.len() >= q.limit {
         return Ok(());
     }
-    let mut stmt = conn.prepare(q.sql)?;
+    let mut stmt = conn.prepare_cached(q.sql)?;
     let mut rows = match q.filter.channel_id.as_deref() {
         Some(channel_id) => stmt.query(rusqlite::params![
             q.filter.category_id,
@@ -276,8 +276,8 @@ impl Db {
             return Ok(None);
         }
         let mut inserted = 0usize;
-        for v in entries {
-            inserted += tx.execute(
+        {
+            let mut stmt = tx.prepare_cached(
                 "INSERT INTO videos
                    (video_id, channel_id, channel_title, title, thumbnail_url,
                     published_at, kind, is_read, ingested)
@@ -293,7 +293,9 @@ impl Db {
                                ELSE excluded.kind END,
                    ingested = 1
                  WHERE videos.ingested = 0",
-                rusqlite::params![
+            )?;
+            for v in entries {
+                inserted += stmt.execute(rusqlite::params![
                     v.video_id,
                     v.channel_id,
                     v.channel_title,
@@ -301,8 +303,8 @@ impl Db {
                     v.thumbnail_url,
                     v.published_at,
                     v.kind
-                ],
-            )?;
+                ])?;
+            }
         }
         tx.commit()?;
         Ok(Some(inserted))
@@ -311,16 +313,17 @@ impl Db {
     /// バックフィルのタブ別取得済み位置 `(videos, streams, shorts)`
     /// （`/shorts` は FR-55・仕様決定 CF で追加）。チャンネル行が無ければ `(0, 0, 0)`。
     pub fn channel_backfill_positions(&self, channel_id: &str) -> Result<(i64, i64, i64), DbError> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            "SELECT backfill_videos_pos, backfill_streams_pos, backfill_shorts_pos
-               FROM channels WHERE channel_id = ?1",
-        )?;
-        let mut rows = stmt.query([channel_id])?;
-        match rows.next()? {
-            Some(row) => Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            None => Ok((0, 0, 0)),
-        }
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT backfill_videos_pos, backfill_streams_pos, backfill_shorts_pos
+                   FROM channels WHERE channel_id = ?1",
+            )?;
+            let mut rows = stmt.query([channel_id])?;
+            match rows.next()? {
+                Some(row) => Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                None => Ok((0, 0, 0)),
+            }
+        })
     }
 
     /// バックフィルのタブ別取得済み位置の保存。
@@ -458,13 +461,8 @@ fn ingest_rows(
     last_modified: Option<&str>,
 ) -> Result<IngestOutcome, DbError> {
     let mut out = IngestOutcome::default();
-    for v in entries {
-        // 新規行は is_read=0・ingested=1 で未読投入。既存行は通常はそのままだが、
-        // フィード未確定の行（ingested=0 のプレースホルダ）には RSS 到達の
-        // 時点で投稿日・種別を埋めて未読へ戻し ingested=1 に確定する。
-        // ingested=1 の行は WHERE で除外して既読状態を保つ（既読→未読への
-        // 戻しは初回購読時の reset_unread 経路だけが担う）。
-        let n = tx.execute(
+    {
+        let mut insert_stmt = tx.prepare_cached(
             "INSERT INTO videos
                (video_id, channel_id, channel_title, title, thumbnail_url,
                 published_at, kind, is_read, ingested)
@@ -481,7 +479,14 @@ fn ingest_rows(
                is_read = 0,
                ingested = 1
              WHERE videos.ingested = 0",
-            rusqlite::params![
+        )?;
+        for v in entries {
+            // 新規行は is_read=0・ingested=1 で未読投入。既存行は通常はそのままだが、
+            // フィード未確定の行（ingested=0 のプレースホルダ）には RSS 到達の
+            // 時点で投稿日・種別を埋めて未読へ戻し ingested=1 に確定する。
+            // ingested=1 の行は WHERE で除外して既読状態を保つ（既読→未読への
+            // 戻しは初回購読時の reset_unread 経路だけが担う）。
+            let n = insert_stmt.execute(rusqlite::params![
                 v.video_id,
                 v.channel_id,
                 v.channel_title,
@@ -489,19 +494,18 @@ fn ingest_rows(
                 v.thumbnail_url,
                 v.published_at,
                 v.kind
-            ],
-        )?;
-        out.inserted += n;
-        if n > 0 {
-            out.new_video_ids.push(v.video_id.to_string());
+            ])?;
+            out.inserted += n;
+            if n > 0 {
+                out.new_video_ids.push(v.video_id.to_string());
+            }
         }
     }
     if reset_unread {
+        let mut unread_stmt = tx
+            .prepare_cached("UPDATE videos SET is_read = 0 WHERE video_id = ?1 AND is_read != 0")?;
         for v in entries {
-            out.unread_changed += tx.execute(
-                "UPDATE videos SET is_read = 0 WHERE video_id = ?1 AND is_read != 0",
-                [v.video_id],
-            )?;
+            out.unread_changed += unread_stmt.execute([v.video_id])?;
         }
     }
     tx.execute(

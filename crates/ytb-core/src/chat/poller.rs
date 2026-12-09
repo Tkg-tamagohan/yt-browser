@@ -382,7 +382,7 @@ impl ChatPoller {
                 .or(last_pos)
                 .unwrap_or(0);
             // 位置 + LOOKAHEAD までバッファが無ければ継続を先読みする
-            while let Some(c) = cont.clone() {
+            while cont.is_some() {
                 // 未送出の先読みが上限なら、送出が進むまで追加取得を休む。
                 // 高頻度チャットの LOOKAHEAD 窓でも items が肥大しないようにする
                 if items.len() - emit_idx >= REPLAY_BUF_MAX {
@@ -392,6 +392,9 @@ impl ChatPoller {
                 if tail >= pos + REPLAY_LOOKAHEAD_MS {
                     break;
                 }
+                let Some(c) = cont.take() else {
+                    break;
+                };
                 match self.innertube.get_live_chat_replay(&c).await {
                     Ok(v) => {
                         if failures >= WARN_AFTER_FAILURES {
@@ -452,16 +455,7 @@ impl ChatPoller {
                                 PremiereCorrection::None => 0,
                             };
                         }
-                        let mut appended = false;
-                        for e in events {
-                            // 補正後の動画内時刻。オフセットを持たない項目は 0 扱い
-                            let off = e.video_offset_ms.unwrap_or(0) - correction_ms;
-                            items.push((off, e));
-                            appended = true;
-                        }
-                        if appended && items.len() > 1 {
-                            items.sort_unstable_by_key(|(o, _)| *o);
-                        }
+                        append_replay_events(&mut items, events, correction_ms);
                         // リプレイ経路では `liveChatReplayContinuationData` のみを
                         // 辿る。併存する `playerSeekContinuationData`（シーク用）は
                         // バッファ方式では使わない（仕様決定 AQ）
@@ -474,6 +468,7 @@ impl ChatPoller {
                         }
                     }
                     Err(e) => {
+                        cont = Some(c);
                         failures += 1;
                         if failures == WARN_AFTER_FAILURES {
                             self.status(
@@ -656,6 +651,28 @@ pub(crate) fn premiere_correction_decide(
     }
 }
 
+/// リプレイバッファへイベント列を追記し、既存末尾より前または到着順が逆転した場合のみソートする。
+fn append_replay_events(
+    items: &mut Vec<(i64, ChatEvent)>,
+    events: Vec<ChatEvent>,
+    correction_ms: i64,
+) {
+    let mut prev_off = items.last().map(|(o, _)| *o).unwrap_or(i64::MIN);
+    let mut needs_sort = false;
+    for e in events {
+        // 補正後の動画内時刻。オフセットを持たない項目は 0 扱い
+        let off = e.video_offset_ms.unwrap_or(0) - correction_ms;
+        if off < prev_off {
+            needs_sort = true;
+        }
+        prev_off = off;
+        items.push((off, e));
+    }
+    if needs_sort {
+        items.sort_unstable_by_key(|(o, _)| *o);
+    }
+}
+
 /// リプレイ先頭メッセージの投稿時刻（ms）。前置きの実測推定に使う
 /// （FR-71、仕様決定 CV）。削除イベントは実投稿時刻を持たない
 /// （正規化時に現在時刻を入れる）ため先頭メッセージから除外する。
@@ -767,5 +784,43 @@ mod tests {
         });
         assert!(!super::lock(&poller.state).sessions.contains_key("vid_b4"));
         h1.abort();
+    }
+
+    #[test]
+    fn append_replay_events_sorts_only_when_out_of_order() {
+        use crate::model::{ChatEvent, ChatKind};
+        let mk = |id: &str, offset_ms: i64| ChatEvent {
+            video_id: "v".to_string(),
+            item_id: id.to_string(),
+            kind: ChatKind::Text,
+            author_name: None,
+            author_channel_id: None,
+            message: id.to_string(),
+            amount_display: None,
+            posted_at_usec: 0,
+            video_offset_ms: Some(offset_ms),
+            ng: false,
+            hl: false,
+        };
+
+        let mut items = Vec::new();
+        super::append_replay_events(&mut items, vec![mk("a", 1000), mk("b", 2000)], 500);
+        assert_eq!(
+            items
+                .iter()
+                .map(|(o, e)| (*o, e.item_id.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(500, "a"), (1500, "b")]
+        );
+
+        // 順序逆転あり（既存末尾 1500 より前の 1000 を含む）
+        super::append_replay_events(&mut items, vec![mk("d", 3000), mk("c", 1500)], 500);
+        assert_eq!(
+            items
+                .iter()
+                .map(|(o, e)| (*o, e.item_id.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(500, "a"), (1000, "c"), (1500, "b"), (2500, "d")]
+        );
     }
 }

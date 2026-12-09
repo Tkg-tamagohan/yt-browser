@@ -150,7 +150,7 @@ fn replay_offset_propagates_to_items() {
         ActionItem::Deleted {
             target, offset_ms, ..
         } => {
-            assert_eq!(target, "T1");
+            assert_eq!(*target, "T1");
             assert_eq!(*offset_ms, Some(2_500));
         }
         _ => panic!(),
