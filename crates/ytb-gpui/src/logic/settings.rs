@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use ytb_core::model::MonitorInfo;
 
 use crate::i18n::{t, t_fmt, Language};
+use crate::theme::UiFontFamily;
 
 /// カスタム画質式の選択肢値。
 pub const CUSTOM_QUALITY: &str = "custom";
@@ -97,8 +98,8 @@ pub const DEMUXER_MAX_BACK_BYTES_OPTIONS: &[&str; 6] =
 /// ライブ待機開始時アクションの選択肢。
 pub const LIVE_WAIT_ACTIONS: &[&str; 2] = &["play", "notify"];
 
-/// `/settings` で読み書きする全 37 設定キー（`src/lib/settings-save-logic.ts` 準拠）。
-pub const SETTING_KEYS: &[&str; 37] = &[
+/// `/settings` で読み書きする全 38 設定キー（`src/lib/settings-save-logic.ts` 準拠 + GPUI 独自 `ui.font_family`）。
+pub const SETTING_KEYS: &[&str; 38] = &[
     "quality.format",
     "sponsor.categories",
     "sponsor.show_segments",
@@ -124,6 +125,7 @@ pub const SETTING_KEYS: &[&str; 37] = &[
     "player.close_on_eof",
     "ui.theme",
     "ui.density",
+    "ui.font_family",
     "ui.language",
     "ui.confirm_unsaved",
     "hdr.tone_mapping",
@@ -196,6 +198,15 @@ pub fn density_label_key(value: &str) -> &'static str {
     match value {
         "compact" => "settings.ui.density.compact",
         _ => "settings.ui.density.comfortable",
+    }
+}
+
+/// UI フォント設定値の i18n キーを返す。
+pub fn font_family_label_key(value: &str) -> &'static str {
+    match value {
+        "biz_udp_gothic" => "settings.ui.fontFamily.bizUdpGothic",
+        "system" => "settings.ui.fontFamily.system",
+        _ => "settings.ui.fontFamily.meiryoUi",
     }
 }
 
@@ -366,6 +377,7 @@ pub const SETTINGS_SECTION_DEFS: &[SettingsSectionDef; 21] = &[
             "settings.ui.title",
             "settings.ui.theme",
             "settings.ui.density",
+            "settings.ui.fontFamily",
             "settings.ui.language",
             "settings.ui.confirmUnsaved",
         ],
@@ -373,6 +385,7 @@ pub const SETTINGS_SECTION_DEFS: &[SettingsSectionDef; 21] = &[
             "ui.confirm_unsaved",
             "ui.theme",
             "ui.density",
+            "ui.font_family",
             "ui.language",
         ],
     },
@@ -480,7 +493,7 @@ pub fn filter_section_ids(query: &str, lang: Language) -> BTreeSet<SettingsSecti
     visible
 }
 
-/// `/settings` 画面で編集・保存する全設定フォーム状態（37 設定対応）。
+/// `/settings` 画面で編集・保存する全設定フォーム状態（38 設定対応）。
 ///
 /// 数値入力欄は不正文字列入力中も差分検出・保存時検証ができるようテキストのまま保持する。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -510,6 +523,7 @@ pub struct SettingsFormState {
     pub close_on_eof: bool,
     pub ui_theme: String,
     pub ui_density: String,
+    pub ui_font_family: String,
     pub ui_language: String,
     pub confirm_unsaved: bool,
     pub navigate_on_play: bool,
@@ -558,6 +572,7 @@ pub fn default_settings_form_state() -> SettingsFormState {
         close_on_eof: false,
         ui_theme: "dark".to_string(),
         ui_density: "comfortable".to_string(),
+        ui_font_family: UiFontFamily::default().as_str().to_string(),
         ui_language: "ja".to_string(),
         confirm_unsaved: true,
         navigate_on_play: true,
@@ -749,6 +764,9 @@ pub fn parse_settings_form_state(values: &HashMap<String, Option<String>>) -> Se
         Some("compact") => "compact".to_string(),
         _ => "comfortable".to_string(),
     };
+    next.ui_font_family = UiFontFamily::from_setting(raw("ui.font_family"))
+        .as_str()
+        .to_string();
     next.ui_language = match raw("ui.language")
         .map(|v| v.trim().to_ascii_lowercase())
         .as_deref()
@@ -1320,6 +1338,15 @@ pub fn diff_settings_form_state(
     );
     push_select(
         &mut items,
+        "ui.font_family",
+        "settings.ui.title",
+        "settings.ui.fontFamily",
+        &saved.ui_font_family,
+        &current.ui_font_family,
+        &|v| t(lang, font_family_label_key(v)).to_string(),
+    );
+    push_select(
+        &mut items,
         "ui.language",
         "settings.ui.title",
         "settings.ui.language",
@@ -1509,6 +1536,7 @@ pub enum CommittedField {
     CloseOnEof(bool),
     UiTheme(String),
     UiDensity(String),
+    UiFontFamily(String),
     UiLanguage(String),
     ConfirmUnsaved(bool),
     ToneMapping(String),
@@ -1815,6 +1843,13 @@ pub fn build_save_plan(saved: &SettingsFormState, form: &SettingsFormState) -> S
             committed: CommittedField::UiDensity(form.ui_density.clone()),
         });
     }
+    if form.ui_font_family != saved.ui_font_family {
+        plan.ops.push(SettingsWriteOp {
+            db_key: "ui.font_family",
+            write_value: form.ui_font_family.clone(),
+            committed: CommittedField::UiFontFamily(form.ui_font_family.clone()),
+        });
+    }
     if form.ui_language != saved.ui_language {
         plan.ops.push(SettingsWriteOp {
             db_key: "ui.language",
@@ -1968,6 +2003,7 @@ pub fn apply_committed_field(saved: &mut SettingsFormState, field: &CommittedFie
         CommittedField::CloseOnEof(v) => saved.close_on_eof = *v,
         CommittedField::UiTheme(v) => saved.ui_theme = v.clone(),
         CommittedField::UiDensity(v) => saved.ui_density = v.clone(),
+        CommittedField::UiFontFamily(v) => saved.ui_font_family = v.clone(),
         CommittedField::UiLanguage(v) => saved.ui_language = v.clone(),
         CommittedField::ConfirmUnsaved(v) => saved.confirm_unsaved = *v,
         CommittedField::ToneMapping(v) => saved.tone_mapping = v.clone(),
@@ -2166,7 +2202,7 @@ mod tests {
         assert_eq!(HWDEC_MODES.len(), 11);
         assert_eq!(DEMUXER_MAX_BYTES_OPTIONS.len(), 7);
         assert_eq!(DEMUXER_MAX_BACK_BYTES_OPTIONS.len(), 6);
-        assert_eq!(SETTING_KEYS.len(), 37);
+        assert_eq!(SETTING_KEYS.len(), 38);
 
         let def = default_settings_form_state();
         assert_eq!(def.selected, QUALITY_PRESETS[0].format);
@@ -2194,6 +2230,7 @@ mod tests {
         assert!(def.navigate_on_play);
         assert_eq!(def.ui_theme, "dark");
         assert_eq!(def.ui_density, "comfortable");
+        assert_eq!(def.ui_font_family, "meiryo_ui");
         assert_eq!(def.ui_language, "ja");
         assert_eq!(def.mpv_hwdec, "auto-safe");
         assert_eq!(def.mpv_demuxer_max_bytes, "48MiB");
@@ -2215,6 +2252,10 @@ mod tests {
         vals.insert("mpv.hwdec".to_string(), Some("unknown-mode".to_string()));
         vals.insert("ui.theme".to_string(), Some("LIGHT".to_string()));
         vals.insert("ui.density".to_string(), Some("compact".to_string()));
+        vals.insert(
+            "ui.font_family".to_string(),
+            Some(" BIZ_UDP_GOTHIC ".to_string()),
+        );
         vals.insert("ui.language".to_string(), Some("EN".to_string()));
         vals.insert("ui.confirm_unsaved".to_string(), Some("false".to_string()));
         vals.insert(
@@ -2239,6 +2280,7 @@ mod tests {
         assert_eq!(parsed.mpv_hwdec, "auto-safe");
         assert_eq!(parsed.ui_theme, "light");
         assert_eq!(parsed.ui_density, "compact");
+        assert_eq!(parsed.ui_font_family, "biz_udp_gothic");
         assert_eq!(parsed.ui_language, "en");
         assert!(!parsed.confirm_unsaved);
         assert!(!parsed.sponsor_show_segments);
@@ -2689,5 +2731,65 @@ mod tests {
         st.clear();
         assert!(!st.needs_focus);
         assert!(!st.take_deferred_focus(true));
+    }
+
+    /// ST-21: `ui.font_family` の既定値・正規化・差分検出・保存計画・`apply_committed_field`・節検索を検証する。
+    #[test]
+    fn st_21_ui_font_family_parse_diff_save_and_commit() {
+        let def = default_settings_form_state();
+        assert_eq!(def.ui_font_family, "meiryo_ui");
+
+        // 正規化（未設定・未知値→meiryo_ui、前後空白・大文字許容）
+        for (raw_val, expected) in [
+            (None, "meiryo_ui"),
+            (Some("meiryo_ui"), "meiryo_ui"),
+            (Some("biz_udp_gothic"), "biz_udp_gothic"),
+            (Some("  BIZ_UDP_GOTHIC  "), "biz_udp_gothic"),
+            (Some("system"), "system"),
+            (Some(" SYSTEM "), "system"),
+            (Some("unknown_font"), "meiryo_ui"),
+            (Some(""), "meiryo_ui"),
+        ] {
+            let mut vals = HashMap::new();
+            vals.insert("ui.font_family".to_string(), raw_val.map(str::to_string));
+            assert_eq!(parse_settings_form_state(&vals).ui_font_family, expected);
+        }
+
+        // 差分検出（日本語・英語）
+        let mut saved = default_settings_form_state();
+        let mut form = saved.clone();
+        form.ui_font_family = "system".to_string();
+
+        let diffs_ja = diff_settings_form_state(&saved, &form, Language::Ja, &[]);
+        assert_eq!(diffs_ja.len(), 1);
+        assert_eq!(diffs_ja[0].id, "ui.font_family");
+        assert_eq!(diffs_ja[0].field_label, "UI フォント");
+        assert_eq!(diffs_ja[0].before_text, "Meiryo UI");
+        assert_eq!(diffs_ja[0].after_text, "システム既定");
+
+        let diffs_en = diff_settings_form_state(&saved, &form, Language::En, &[]);
+        assert_eq!(diffs_en.len(), 1);
+        assert_eq!(diffs_en[0].field_label, "UI font");
+        assert_eq!(diffs_en[0].before_text, "Meiryo UI");
+        assert_eq!(diffs_en[0].after_text, "System default");
+
+        // 保存計画と apply_committed_field
+        let plan = build_save_plan(&saved, &form);
+        assert!(plan.validation_errors.is_empty());
+        assert_eq!(plan.ops.len(), 1);
+        assert_eq!(plan.ops[0].db_key, "ui.font_family");
+        assert_eq!(plan.ops[0].write_value, "system");
+        assert_eq!(
+            plan.ops[0].committed,
+            CommittedField::UiFontFamily("system".to_string())
+        );
+
+        apply_committed_field(&mut saved, &plan.ops[0].committed);
+        assert_eq!(saved.ui_font_family, "system");
+        assert!(diff_settings_form_state(&saved, &form, Language::Ja, &[]).is_empty());
+
+        // 節検索で UI 節がヒットする
+        assert!(filter_section_ids("UI フォント", Language::Ja).contains(&SettingsSectionId::Ui));
+        assert!(filter_section_ids("ui.font_family", Language::En).contains(&SettingsSectionId::Ui));
     }
 }

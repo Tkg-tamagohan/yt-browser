@@ -78,17 +78,19 @@ impl ShellView {
     }
 
     /// `RecvError::Lagged` 復帰時に `ShellView` が購読する全表示設定（`ui.theme`・`ui.density`・
-    /// `ui.language`・`ui.confirm_unsaved`・`pip.default`・`sponsor.show_segments`）を
-    /// 各自の世代ガード付きで DB から非同期再読込する。
+    /// `ui.font_family`・`ui.language`・`ui.confirm_unsaved`・`pip.default`・
+    /// `sponsor.show_segments`）を各自の世代ガード付きで DB から非同期再読込する。
     pub(super) fn refresh_display_settings_after_lag(&mut self, cx: &mut Context<Self>) {
         self.ui_theme_req = self.ui_theme_req.wrapping_add(1);
         self.ui_density_req = self.ui_density_req.wrapping_add(1);
+        self.ui_font_req = self.ui_font_req.wrapping_add(1);
         self.ui_lang_req = self.ui_lang_req.wrapping_add(1);
         self.confirm_unsaved_req = self.confirm_unsaved_req.wrapping_add(1);
         self.pip_default_req = self.pip_default_req.wrapping_add(1);
         self.sponsor_show_segments_req = self.sponsor_show_segments_req.wrapping_add(1);
         let theme_req = self.ui_theme_req;
         let density_req = self.ui_density_req;
+        let font_req = self.ui_font_req;
         let lang_req = self.ui_lang_req;
         let confirm_req = self.confirm_unsaved_req;
         let pip_req = self.pip_default_req;
@@ -101,6 +103,7 @@ impl ShellView {
                 .spawn_blocking(move || {
                     let theme_raw = db.setting_get(crate::theme::SETTING_UI_THEME).ok();
                     let density_raw = db.setting_get(crate::theme::SETTING_UI_DENSITY).ok();
+                    let font_raw = db.setting_get(crate::theme::SETTING_UI_FONT_FAMILY).ok();
                     let lang_raw = db.setting_get(crate::i18n::SETTING_UI_LANGUAGE).ok();
                     let confirm_raw = db
                         .setting_get(crate::logic::settings::SETTING_UI_CONFIRM_UNSAVED)
@@ -112,6 +115,7 @@ impl ShellView {
                     (
                         theme_raw,
                         density_raw,
+                        font_raw,
                         lang_raw,
                         confirm_raw,
                         pip_raw,
@@ -119,7 +123,9 @@ impl ShellView {
                     )
                 })
                 .await;
-            let Ok((theme_raw, density_raw, lang_raw, confirm_raw, pip_raw, seg_raw)) = res else {
+            let Ok((theme_raw, density_raw, font_raw, lang_raw, confirm_raw, pip_raw, seg_raw)) =
+                res
+            else {
                 return;
             };
             let _ = this.update(cx, |view, cx| {
@@ -136,6 +142,14 @@ impl ShellView {
                         let density = crate::theme::Density::from_setting(val.as_deref());
                         if view.density != density {
                             view.apply_density(density, cx);
+                        }
+                    }
+                }
+                if view.ui_font_req == font_req {
+                    if let Some(val) = font_raw {
+                        let font = crate::theme::UiFontFamily::from_setting(val.as_deref());
+                        if view.ui_font != font {
+                            view.apply_ui_font(font, cx);
                         }
                     }
                 }

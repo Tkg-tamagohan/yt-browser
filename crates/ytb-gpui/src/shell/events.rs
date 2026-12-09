@@ -24,7 +24,9 @@ use crate::logic::playback_error::{
 use crate::logic::queue::should_emit_player_ended_toast;
 use crate::logic::settings::{ui_confirm_unsaved_enabled, SETTING_UI_CONFIRM_UNSAVED};
 use crate::logic::shortcuts::{shortcuts_enabled, SETTING_UI_SHORTCUTS};
-use crate::theme::{Density, ThemeMode, SETTING_UI_DENSITY, SETTING_UI_THEME};
+use crate::theme::{
+    Density, ThemeMode, UiFontFamily, SETTING_UI_DENSITY, SETTING_UI_FONT_FAMILY, SETTING_UI_THEME,
+};
 
 use super::{
     ChatOpenPanelEvent, NavTab, PlayerIdEvent, PlayerRestartedEvent, ShellView,
@@ -275,6 +277,9 @@ impl ShellView {
                     } else if ev.key == SETTING_UI_DENSITY {
                         self.ui_density_req = self.ui_density_req.wrapping_add(1);
                         self.apply_density(Density::from_setting(Some(&ev.value)), cx);
+                    } else if ev.key == SETTING_UI_FONT_FAMILY {
+                        self.ui_font_req = self.ui_font_req.wrapping_add(1);
+                        self.apply_ui_font(UiFontFamily::from_setting(Some(&ev.value)), cx);
                     } else if ev.key == SETTING_UI_LANGUAGE {
                         self.ui_lang_req = self.ui_lang_req.wrapping_add(1);
                         self.apply_language(Language::from_setting(Some(&ev.value)), cx);
