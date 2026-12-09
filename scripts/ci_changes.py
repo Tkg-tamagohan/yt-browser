@@ -12,9 +12,9 @@ GitHub Ruleset の必須ステータスチェック（名前 `CI` / ジョブ `c
   フェイルセーフおよび統合ゲートとして全 5 フラグを `true`（フルスイート）へ強制フォールバックする。
 
 ローカル Inner-loop 検証モード:
-  python3 scripts/ci_changes.py --local-base origin/gpui --plan
-  python3 scripts/ci_changes.py --local-base origin/gpui --run
-  python3 scripts/ci_changes.py --local-base origin/gpui --full --plan
+  python3 scripts/ci_changes.py --local-base origin/main --plan
+  python3 scripts/ci_changes.py --local-base origin/main --run
+  python3 scripts/ci_changes.py --local-base origin/main --full --plan
 
 CI モード:
   python3 scripts/ci_changes.py --event pull_request --base <sha> --head <sha>
@@ -678,7 +678,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--local-base",
         default=None,
-        help="ローカル差分検証の基準 ref（例: origin/gpui）",
+        help="ローカル差分検証の基準 ref（例: origin/main）",
     )
     parser.add_argument(
         "--plan",

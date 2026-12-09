@@ -30,7 +30,7 @@ mpv による軽量な再生と、ローカル完結の購読、履歴、NG 管�
 cargo run -p ytb-gpui --bin yt-browser                       # 開発起動
 cargo test --workspace --locked                              # ワークスペース単体テスト
 cargo clippy --workspace --all-targets --locked -- -D warnings
-python scripts/ci_changes.py --local-base origin/gpui --run  # 差分連動ローカル検証
+python scripts/ci_changes.py --local-base origin/main --run  # 差分連動ローカル検証
 ```
 
 ## 技術スタック

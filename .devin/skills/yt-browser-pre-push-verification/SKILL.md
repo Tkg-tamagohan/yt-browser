@@ -7,7 +7,7 @@ description: yt-browser で push・PR 作成・CI 赤対応・自己レビュー
 
 ## CI が実際に走らせるもの（= ローカル検証ゲート）
 
-`.github/workflows/ci.yml` は二層 CI 構成をとる。`pull_request`（第 1 層）では `changes` ジョブ（`scripts/ci_changes.py`）が変更ファイルとクレート逆依存から 5 フラグ（`run_rustfmt`・`run_rust`・`run_windows`・`run_windows_gpui`・`run_windows_signing`）を判定して必要なジョブ・スコープのみ実行し、`push`（`main` / `gpui`）・`merge_group`・`workflow_dispatch`・差分取得不能時（第 2 層統合ゲート）では全 5 フラグ `true` のフルスイートを実行する。必須チェック `CI`（`ci-status`）が全ジョブ結果を集約する。
+`.github/workflows/ci.yml` は二層 CI 構成をとる。`pull_request`（第 1 層）では `changes` ジョブ（`scripts/ci_changes.py`）が変更ファイルとクレート逆依存から 5 フラグ（`run_rustfmt`・`run_rust`・`run_windows`・`run_windows_gpui`・`run_windows_signing`）を判定して必要なジョブ・スコープのみ実行し、`push`（`main`）・`merge_group`・`workflow_dispatch`・差分取得不能時（第 2 層統合ゲート）では全 5 フラグ `true` のフルスイートを実行する。必須チェック `CI`（`ci-status`）が全ジョブ結果を集約する。
 
 - `consistency`（常時実行）: `python3 -W error -m py_compile scripts/*.py`、
   `python3 -W error -m unittest discover -s scripts -p "test_*.py" -v`、
@@ -25,11 +25,11 @@ push 前（最後の編集のあと）は `scripts/ci_changes.py` を使う。CI
 ```powershell
 $env:PYTHONUTF8="1"; $env:PYTHONIOENCODING="utf-8"
 # 実行計画のみ確認する
-python scripts/ci_changes.py --local-base origin/gpui --plan
+python scripts/ci_changes.py --local-base origin/main --plan
 # 変更スコープの検証を実行する（通常の push 前ゲート）
-python scripts/ci_changes.py --local-base origin/gpui --run
+python scripts/ci_changes.py --local-base origin/main --run
 # 変更差分にかかわらずフルスイートを実行する（第 2 層統合ゲート相当）
-python scripts/ci_changes.py --local-base origin/gpui --full --run
+python scripts/ci_changes.py --local-base origin/main --full --run
 ```
 
 ### 個別切り分け用の手動実行手順（PowerShell 5.1 向け）

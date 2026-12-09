@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, gpui]
+    branches: [main]
   pull_request:
   merge_group:
   workflow_dispatch:
@@ -17,7 +17,7 @@ concurrency:
 jobs:
   # Ubuntu ランナーは ubuntu-26.04 に明示固定する。
   # pull_request は変更ファイルとクレート逆依存に応じた最小スコープのみ実行し、
-  # push（main / gpui）・merge_group・workflow_dispatch・差分取得不能時は
+  # push（main）・merge_group・workflow_dispatch・差分取得不能時は
   # 全 5 フラグ true のフルスイート統合ゲートへ倒す。
   # 必須チェック `CI`（ci-status）を永久 Pending にしないためワークフロー自体は
   # 全変更で起動し、本ジョブの判定結果で各ジョブ・ステップを条件実行する。

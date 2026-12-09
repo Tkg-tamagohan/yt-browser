@@ -25,6 +25,6 @@
 
 ```powershell
 $env:PYTHONUTF8="1"; $env:PYTHONIOENCODING="utf-8"
-python scripts/ci_changes.py --local-base origin/gpui --plan
-python scripts/ci_changes.py --local-base origin/gpui --run
+python scripts/ci_changes.py --local-base origin/main --plan
+python scripts/ci_changes.py --local-base origin/main --run
 ```
