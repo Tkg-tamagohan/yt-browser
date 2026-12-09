@@ -3062,7 +3062,8 @@ mod tests {
         let root = std::env::var("FFMPEG_DIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|_| {
-                std::path::PathBuf::from(".ffmpeg-cache")
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../.ffmpeg-cache")
                     .join(if cfg!(windows) { "windows" } else { "linux" })
                     .join("ffmpeg")
             });
