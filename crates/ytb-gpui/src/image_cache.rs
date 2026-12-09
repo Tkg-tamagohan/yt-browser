@@ -28,6 +28,10 @@ pub fn make_decoder(cx: &App) -> ImageDecoder {
 pub const THUMB_TARGET_WIDTH: u32 = 320;
 /// サムネイル縮小デコード後の目標高さ（16:9・高 DPI の 2x 描画を想定した 320x180）。
 pub const THUMB_TARGET_HEIGHT: u32 = 180;
+/// サムネイル元画像の許容最大幅・高さ（ピクセル爆弾対策）。
+pub const MAX_THUMB_SOURCE_DIM: u32 = 4096;
+/// サムネイルデコード時の最大メモリ割当上限（64 MiB、ピクセル爆弾対策）。
+pub const MAX_THUMB_DECODE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
 
 /// 任意アスペクト比の画像寸法から中央 16:9 クロップ矩形 `(x, y, width, height)` を計算する。
 ///
@@ -65,20 +69,30 @@ pub fn decode_thumbnail_image(img: &Image) -> Result<Arc<RenderImage>, String> {
         ImageFormat::Bmp => image::ImageFormat::Bmp,
         other => return Err(format!("unsupported thumbnail image format: {other:?}")),
     };
-    let decoded = image::load_from_memory_with_format(img.bytes(), fmt)
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_THUMB_SOURCE_DIM);
+    limits.max_image_height = Some(MAX_THUMB_SOURCE_DIM);
+    limits.max_alloc = Some(MAX_THUMB_DECODE_ALLOC_BYTES);
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(img.bytes()), fmt);
+    reader.limits(limits);
+    let decoded = reader
+        .decode()
         .map_err(|e| format!("thumbnail decode failed: {e}"))?;
-    let (x, y, cw, ch) = compute_16_9_center_crop(decoded.width(), decoded.height())?;
-    let cropped = decoded.crop_imm(x, y, cw, ch);
-    let processed = if cw > THUMB_TARGET_WIDTH || ch > THUMB_TARGET_HEIGHT {
-        cropped.resize_exact(
+    let (src_w, src_h) = (decoded.width(), decoded.height());
+    let (x, y, cw, ch) = compute_16_9_center_crop(src_w, src_h)?;
+    let mut rgba = if cw > THUMB_TARGET_WIDTH || ch > THUMB_TARGET_HEIGHT {
+        let view = image::imageops::crop_imm(&decoded, x, y, cw, ch);
+        image::imageops::resize(
+            &*view,
             THUMB_TARGET_WIDTH,
             THUMB_TARGET_HEIGHT,
             image::imageops::FilterType::CatmullRom,
         )
+    } else if x == 0 && y == 0 && cw == src_w && ch == src_h {
+        decoded.into_rgba8()
     } else {
-        cropped
+        image::imageops::crop_imm(&decoded, x, y, cw, ch).to_image()
     };
-    let mut rgba = processed.into_rgba8();
     // GPUI の RenderImage は BGRA8 前提のため R と B を入れ替える
     for px in rgba.pixels_mut() {
         px.0.swap(0, 2);
@@ -891,5 +905,46 @@ mod tests {
         assert_eq!(render_1x1.size(0).height.0, 1);
         let bytes_1x1 = render_1x1.as_bytes(0).expect("1x1 bytes");
         assert_eq!(bytes_1x1, &[35, 25, 15, 255]);
+    }
+
+    #[test]
+    fn thumbnail_decoder_enforces_dimension_limits_and_preserves_exact_16_9_small() {
+        // THUMB-01: 縮小不要かつ 16:9 完全一致（320x180）はクロップ複製なしでそのまま BGRA 変換される
+        let bmp_exact = generate_solid_bmp(THUMB_TARGET_WIDTH, THUMB_TARGET_HEIGHT, 180, 90, 45);
+        let render_exact = decode_thumbnail_image(&Image::from_bytes(ImageFormat::Bmp, bmp_exact))
+            .expect("320x180 exact decode");
+        assert_eq!(render_exact.size(0).width.0, THUMB_TARGET_WIDTH as i32);
+        assert_eq!(render_exact.size(0).height.0, THUMB_TARGET_HEIGHT as i32);
+        let bytes_exact = render_exact.as_bytes(0).expect("320x180 bytes");
+        assert_eq!(&bytes_exact[0..4], &[45, 90, 180, 255]);
+        let last_offset = bytes_exact.len() - 4;
+        assert_eq!(
+            &bytes_exact[last_offset..last_offset + 4],
+            &[45, 90, 180, 255]
+        );
+
+        // THUMB-02: MAX_THUMB_SOURCE_DIM 境界内（4096x1）は許容される
+        let bmp_max_w = generate_solid_bmp(MAX_THUMB_SOURCE_DIM, 1, 12, 34, 56);
+        let render_max_w = decode_thumbnail_image(&Image::from_bytes(ImageFormat::Bmp, bmp_max_w))
+            .expect("4096x1 within limit");
+        assert_eq!(render_max_w.size(0).height.0, 1);
+
+        // THUMB-03: 幅超過（4097x1）はデコード制限で Err 拒否される
+        let bmp_over_w = generate_solid_bmp(MAX_THUMB_SOURCE_DIM + 1, 1, 1, 2, 3);
+        let err_over_w = decode_thumbnail_image(&Image::from_bytes(ImageFormat::Bmp, bmp_over_w))
+            .expect_err("4097x1 must be rejected");
+        assert!(
+            err_over_w.contains("thumbnail decode failed"),
+            "unexpected error: {err_over_w}"
+        );
+
+        // THUMB-04: 高さ超過（1x4097）はデコード制限で Err 拒否される
+        let bmp_over_h = generate_solid_bmp(1, MAX_THUMB_SOURCE_DIM + 1, 1, 2, 3);
+        let err_over_h = decode_thumbnail_image(&Image::from_bytes(ImageFormat::Bmp, bmp_over_h))
+            .expect_err("1x4097 must be rejected");
+        assert!(
+            err_over_h.contains("thumbnail decode failed"),
+            "unexpected error: {err_over_h}"
+        );
     }
 }
