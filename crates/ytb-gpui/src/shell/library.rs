@@ -15,7 +15,7 @@ use crate::components::video_context_menu::{
 };
 use crate::components::virtual_list::virtual_list;
 use crate::i18n::{t, t_fmt};
-use crate::logic::feed::feed_prefetch_window;
+use crate::logic::feed::ordered_prefetch_indices;
 use crate::logic::library::{
     normalize_library_search_query, LibraryTab, LIBRARY_HISTORY_PAGE_LIMIT,
     LIBRARY_SEARCH_DEBOUNCE_MS, LIBRARY_SEARCH_LIMIT,
@@ -38,7 +38,10 @@ use crate::pages::library::{
     LIBRARY_THUMB_PREFETCH_WINDOW,
 };
 
-use super::{fetch_video_action_snapshot, NavTab, ShellView, NORMAL_TOAST_DURATION};
+use super::{
+    fetch_video_action_snapshot, push_protected_thumb_urls, NavTab, ProtectedThumbScope, ShellView,
+    NORMAL_TOAST_DURATION,
+};
 
 impl ShellView {
     // =========================================================================
@@ -81,6 +84,7 @@ impl ShellView {
         if !self.library.session.switch_tab(tab) {
             return;
         }
+        self.clear_protected_thumbnail_keys();
         if self.library.session.playlist.renaming_id.is_some() {
             self.library.session.playlist.clear_rename();
             self.library
@@ -135,12 +139,18 @@ impl ShellView {
                 if len == 0 {
                     return;
                 }
-                let range = feed_prefetch_window(len, anchor, LIBRARY_THUMB_PREFETCH_WINDOW);
+                let indices = ordered_prefetch_indices(len, anchor, LIBRARY_THUMB_PREFETCH_WINDOW);
                 self.library.session.history_last_prefetched_bucket =
                     Some(anchor / LIBRARY_PREFETCH_BUCKET_SIZE);
-                self.library.session.history[range]
-                    .iter()
-                    .map(|h| (h.video_id.clone(), None))
+                indices
+                    .into_iter()
+                    .filter_map(|idx| {
+                        self.library
+                            .session
+                            .history
+                            .get(idx)
+                            .map(|h| (h.video_id.clone(), None))
+                    })
                     .collect()
             }
             LibraryTab::Favorites => {
@@ -148,12 +158,18 @@ impl ShellView {
                 if len == 0 {
                     return;
                 }
-                let range = feed_prefetch_window(len, anchor, LIBRARY_THUMB_PREFETCH_WINDOW);
+                let indices = ordered_prefetch_indices(len, anchor, LIBRARY_THUMB_PREFETCH_WINDOW);
                 self.library.session.favorites_last_prefetched_bucket =
                     Some(anchor / LIBRARY_PREFETCH_BUCKET_SIZE);
-                self.library.session.favorites[range]
-                    .iter()
-                    .map(|f| (f.video_id.clone(), f.thumbnail_url.clone()))
+                indices
+                    .into_iter()
+                    .filter_map(|idx| {
+                        self.library
+                            .session
+                            .favorites
+                            .get(idx)
+                            .map(|f| (f.video_id.clone(), f.thumbnail_url.clone()))
+                    })
                     .collect()
             }
             LibraryTab::WatchLater => {
@@ -161,12 +177,18 @@ impl ShellView {
                 if len == 0 {
                     return;
                 }
-                let range = feed_prefetch_window(len, anchor, LIBRARY_THUMB_PREFETCH_WINDOW);
+                let indices = ordered_prefetch_indices(len, anchor, LIBRARY_THUMB_PREFETCH_WINDOW);
                 self.library.session.watch_later_last_prefetched_bucket =
                     Some(anchor / LIBRARY_PREFETCH_BUCKET_SIZE);
-                self.library.session.watch_later[range]
-                    .iter()
-                    .map(|w| (w.video_id.clone(), w.thumbnail_url.clone()))
+                indices
+                    .into_iter()
+                    .filter_map(|idx| {
+                        self.library
+                            .session
+                            .watch_later
+                            .get(idx)
+                            .map(|w| (w.video_id.clone(), w.thumbnail_url.clone()))
+                    })
                     .collect()
             }
             LibraryTab::Search => {
@@ -174,12 +196,18 @@ impl ShellView {
                 if len == 0 {
                     return;
                 }
-                let range = feed_prefetch_window(len, anchor, LIBRARY_THUMB_PREFETCH_WINDOW);
+                let indices = ordered_prefetch_indices(len, anchor, LIBRARY_THUMB_PREFETCH_WINDOW);
                 self.library.session.search_last_prefetched_bucket =
                     Some(anchor / LIBRARY_PREFETCH_BUCKET_SIZE);
-                self.library.session.search_items[range]
-                    .iter()
-                    .map(|it| (it.video_id.clone(), it.thumbnail_url.clone()))
+                indices
+                    .into_iter()
+                    .filter_map(|idx| {
+                        self.library
+                            .session
+                            .search_items
+                            .get(idx)
+                            .map(|it| (it.video_id.clone(), it.thumbnail_url.clone()))
+                    })
                     .collect()
             }
             LibraryTab::Playlists => {
@@ -187,12 +215,19 @@ impl ShellView {
                 if len == 0 {
                     return;
                 }
-                let range = feed_prefetch_window(len, anchor, LIBRARY_THUMB_PREFETCH_WINDOW);
+                let indices = ordered_prefetch_indices(len, anchor, LIBRARY_THUMB_PREFETCH_WINDOW);
                 self.library.session.playlist.last_prefetched_bucket =
                     Some(anchor / LIBRARY_PREFETCH_BUCKET_SIZE);
-                self.library.session.playlist.items[range]
-                    .iter()
-                    .map(|it| (it.video_id.clone(), it.thumbnail_url.clone()))
+                indices
+                    .into_iter()
+                    .filter_map(|idx| {
+                        self.library
+                            .session
+                            .playlist
+                            .items
+                            .get(idx)
+                            .map(|it| (it.video_id.clone(), it.thumbnail_url.clone()))
+                    })
                     .collect()
             }
             LibraryTab::Stats => return,
@@ -1145,6 +1180,7 @@ impl ShellView {
         if let Some(pl) = changed {
             if self.active_tab == NavTab::Library {
                 if self.library.session.switch_tab(LibraryTab::Playlists) {
+                    self.clear_protected_thumbnail_keys();
                     if should_close_context_menu_on_library_reset(self.context_menu.target.as_ref())
                     {
                         self.close_video_context_menu(cx);
@@ -1413,10 +1449,11 @@ impl ShellView {
     }
 
     pub(super) fn library_select_playlist(&mut self, playlist_id: i64, cx: &mut Context<Self>) {
-        if self.library.session.active_tab == LibraryTab::Playlists
-            && should_close_context_menu_on_library_reset(self.context_menu.target.as_ref())
-        {
-            self.close_video_context_menu(cx);
+        if self.library.session.active_tab == LibraryTab::Playlists {
+            self.clear_protected_thumbnail_keys();
+            if should_close_context_menu_on_library_reset(self.context_menu.target.as_ref()) {
+                self.close_video_context_menu(cx);
+            }
         }
         if self.library.session.playlist.renaming_id.is_some() {
             self.library
@@ -3068,6 +3105,23 @@ impl ShellView {
                                     });
                                 }
                             }
+                            let mut protected_urls = Vec::with_capacity(range.len());
+                            for idx in range.clone() {
+                                if let Some(item) = this.library.session.history.get(idx) {
+                                    push_protected_thumb_urls(
+                                        &mut protected_urls,
+                                        &item.video_id,
+                                        None,
+                                    );
+                                }
+                            }
+                            this.sync_protected_thumbnail_keys(ProtectedThumbScope {
+                                tab: NavTab::Library,
+                                library_tab: Some(LibraryTab::History),
+                                playlist_id: None,
+                                range: range.clone(),
+                                urls: protected_urls,
+                            });
                             let active_trigger =
                                 this.context_menu
                                     .target
@@ -3120,6 +3174,7 @@ impl ShellView {
                     .size_full();
                     Some(vlist.into_any_element())
                 } else {
+                    self.clear_protected_thumbnail_keys();
                     None
                 }
             }
@@ -3155,6 +3210,24 @@ impl ShellView {
                                     });
                                 }
                             }
+                            let mut protected_urls =
+                                Vec::with_capacity(range.len().saturating_mul(2));
+                            for idx in range.clone() {
+                                if let Some(item) = this.library.session.favorites.get(idx) {
+                                    push_protected_thumb_urls(
+                                        &mut protected_urls,
+                                        &item.video_id,
+                                        item.thumbnail_url.as_deref(),
+                                    );
+                                }
+                            }
+                            this.sync_protected_thumbnail_keys(ProtectedThumbScope {
+                                tab: NavTab::Library,
+                                library_tab: Some(LibraryTab::Favorites),
+                                playlist_id: None,
+                                range: range.clone(),
+                                urls: protected_urls,
+                            });
                             let active_trigger =
                                 this.context_menu
                                     .target
@@ -3198,6 +3271,7 @@ impl ShellView {
                     .size_full();
                     Some(vlist.into_any_element())
                 } else {
+                    self.clear_protected_thumbnail_keys();
                     None
                 }
             }
@@ -3233,6 +3307,24 @@ impl ShellView {
                                     });
                                 }
                             }
+                            let mut protected_urls =
+                                Vec::with_capacity(range.len().saturating_mul(2));
+                            for idx in range.clone() {
+                                if let Some(item) = this.library.session.watch_later.get(idx) {
+                                    push_protected_thumb_urls(
+                                        &mut protected_urls,
+                                        &item.video_id,
+                                        item.thumbnail_url.as_deref(),
+                                    );
+                                }
+                            }
+                            this.sync_protected_thumbnail_keys(ProtectedThumbScope {
+                                tab: NavTab::Library,
+                                library_tab: Some(LibraryTab::WatchLater),
+                                playlist_id: None,
+                                range: range.clone(),
+                                urls: protected_urls,
+                            });
                             let active_trigger =
                                 this.context_menu
                                     .target
@@ -3276,6 +3368,7 @@ impl ShellView {
                     .size_full();
                     Some(vlist.into_any_element())
                 } else {
+                    self.clear_protected_thumbnail_keys();
                     None
                 }
             }
@@ -3313,6 +3406,24 @@ impl ShellView {
                                     });
                                 }
                             }
+                            let mut protected_urls =
+                                Vec::with_capacity(range.len().saturating_mul(2));
+                            for idx in range.clone() {
+                                if let Some(item) = this.library.session.search_items.get(idx) {
+                                    push_protected_thumb_urls(
+                                        &mut protected_urls,
+                                        &item.video_id,
+                                        item.thumbnail_url.as_deref(),
+                                    );
+                                }
+                            }
+                            this.sync_protected_thumbnail_keys(ProtectedThumbScope {
+                                tab: NavTab::Library,
+                                library_tab: Some(LibraryTab::Search),
+                                playlist_id: None,
+                                range: range.clone(),
+                                urls: protected_urls,
+                            });
                             let active_trigger =
                                 this.context_menu
                                     .target
@@ -3356,6 +3467,7 @@ impl ShellView {
                     .size_full();
                     Some(vlist.into_any_element())
                 } else {
+                    self.clear_protected_thumbnail_keys();
                     None
                 }
             }
@@ -3393,6 +3505,25 @@ impl ShellView {
                                         });
                                     }
                                 }
+                                let mut protected_urls =
+                                    Vec::with_capacity(range.len().saturating_mul(2));
+                                for idx in range.clone() {
+                                    if let Some(item) = this.library.session.playlist.items.get(idx)
+                                    {
+                                        push_protected_thumb_urls(
+                                            &mut protected_urls,
+                                            &item.video_id,
+                                            item.thumbnail_url.as_deref(),
+                                        );
+                                    }
+                                }
+                                this.sync_protected_thumbnail_keys(ProtectedThumbScope {
+                                    tab: NavTab::Library,
+                                    library_tab: Some(LibraryTab::Playlists),
+                                    playlist_id: Some(pl_id),
+                                    range: range.clone(),
+                                    urls: protected_urls,
+                                });
                                 let active_trigger =
                                     this.context_menu.target.as_ref().and_then(|t| {
                                         match &t.trigger {
@@ -3452,13 +3583,18 @@ impl ShellView {
                         .size_full();
                         Some(vlist.into_any_element())
                     } else {
+                        self.clear_protected_thumbnail_keys();
                         None
                     }
                 } else {
+                    self.clear_protected_thumbnail_keys();
                     None
                 }
             }
-            LibraryTab::Stats => None,
+            LibraryTab::Stats => {
+                self.clear_protected_thumbnail_keys();
+                None
+            }
         };
 
         let new_pl_name_text = self

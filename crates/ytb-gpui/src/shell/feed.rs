@@ -15,7 +15,9 @@ use crate::components::video_context_menu::{
 };
 use crate::components::virtual_list::virtual_list;
 use crate::i18n::{t, t_fmt};
-use crate::logic::feed::{channel_matches_category_filter, feed_prefetch_window, FeedDisplayRow};
+use crate::logic::feed::{
+    channel_matches_category_filter, ordered_prefetch_indices, FeedDisplayRow,
+};
 use crate::pages::feed::{
     feed_list_effective_width, feed_row_width_band, feed_virtual_row_height, now_epoch_ms,
     render_feed_channel_header_row, render_feed_load_more_row, render_feed_page, render_feed_row,
@@ -24,7 +26,10 @@ use crate::pages::feed::{
     FEED_THUMB_PREFETCH_WINDOW,
 };
 
-use super::{fetch_video_action_snapshot, M6BenchPhase, NavTab, ShellView};
+use super::{
+    fetch_video_action_snapshot, push_protected_thumb_urls, M6BenchPhase, NavTab,
+    ProtectedThumbScope, ShellView,
+};
 
 impl ShellView {
     // =========================================================================
@@ -42,20 +47,22 @@ impl ShellView {
         if self.paths.isolated_perf && self.m6_bench.is_some() {
             return;
         }
-        let range = feed_prefetch_window(
+        let indices = ordered_prefetch_indices(
             self.feed.display_rows.len(),
             display_anchor,
             FEED_THUMB_PREFETCH_WINDOW,
         );
-        let pending: Vec<(String, Option<String>)> = self.feed.display_rows[range]
-            .iter()
-            .filter_map(|row| match row {
-                FeedDisplayRow::Item { item_index } => self
+        let pending: Vec<(String, Option<String>)> = indices
+            .into_iter()
+            .filter_map(|idx| match self.feed.display_rows.get(idx) {
+                Some(FeedDisplayRow::Item { item_index }) => self
                     .feed
                     .items
                     .get(*item_index)
                     .map(|it| (it.video_id.clone(), it.thumbnail_url.clone())),
-                FeedDisplayRow::ChannelHeader { .. } | FeedDisplayRow::LoadMore => None,
+                Some(FeedDisplayRow::ChannelHeader { .. } | FeedDisplayRow::LoadMore) | None => {
+                    None
+                }
             })
             .collect();
         self.feed.last_prefetched_bucket = Some(display_anchor / FEED_PREFETCH_BUCKET_SIZE);
@@ -916,6 +923,28 @@ impl ShellView {
                         }
                     }
 
+                    let mut protected_urls = Vec::with_capacity(range.len().saturating_mul(2));
+                    for idx in range.clone() {
+                        if let Some(FeedDisplayRow::Item { item_index }) =
+                            this.feed.display_rows.get(idx)
+                        {
+                            if let Some(item) = this.feed.items.get(*item_index) {
+                                push_protected_thumb_urls(
+                                    &mut protected_urls,
+                                    &item.video_id,
+                                    item.thumbnail_url.as_deref(),
+                                );
+                            }
+                        }
+                    }
+                    this.sync_protected_thumbnail_keys(ProtectedThumbScope {
+                        tab: NavTab::Feed,
+                        library_tab: None,
+                        playlist_id: None,
+                        range: range.clone(),
+                        urls: protected_urls,
+                    });
+
                     let active_trigger =
                         this.context_menu
                             .target
@@ -978,6 +1007,7 @@ impl ShellView {
             .size_full();
             Some(vlist.into_any_element())
         } else {
+            self.clear_protected_thumbnail_keys();
             None
         };
 
@@ -1099,11 +1129,12 @@ impl ShellView {
         }
         match m6.phase {
             M6BenchPhase::HomeFrame => {
+                m6.pending_next_frame = true;
                 if self.active_tab != NavTab::Play {
                     self.active_tab = NavTab::Play;
+                    self.clear_protected_thumbnail_keys();
                     self.feed.reset_for_m6_run();
                 }
-                m6.pending_next_frame = true;
                 let entity = cx.entity().clone();
                 window.refresh();
                 window.on_next_frame(move |_, cx| {

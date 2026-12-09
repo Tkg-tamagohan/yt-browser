@@ -5,7 +5,7 @@
 //! - LRU エビクションまたはクリア時に追い出された `Arc<RenderImage>` を保持し、
 //!   UI スレッドの `flush_evicted_gpu()` で `cx.drop_image()` により GPU テクスチャを解放する
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -168,6 +168,7 @@ pub struct LruStore<V> {
     total_bytes: usize,
     evictions: u64,
     index: HashMap<String, usize>,
+    protected: HashSet<String>,
     slots: Vec<Option<LruSlot<V>>>,
     free_list: Vec<usize>,
     head: Option<usize>,
@@ -182,11 +183,17 @@ impl<V: Clone> LruStore<V> {
             total_bytes: 0,
             evictions: 0,
             index: HashMap::new(),
+            protected: HashSet::new(),
             slots: Vec::new(),
             free_list: Vec::new(),
             head: None,
             tail: None,
         }
+    }
+
+    /// 保護対象キー集合を更新する（追い出し時に非保護キーを優先させる）。
+    pub fn set_protected_keys(&mut self, keys: HashSet<String>) {
+        self.protected = keys;
     }
 
     pub fn get(&mut self, key: &str) -> Option<V> {
@@ -237,15 +244,32 @@ impl<V: Clone> LruStore<V> {
         while self.index.len() > self.max_items
             || (self.total_bytes > self.max_bytes && self.index.len() > 1)
         {
-            let Some(lru_idx) = self.tail else {
+            let Some(victim_idx) = self.select_eviction_victim() else {
                 break;
             };
-            let removed = self.remove_slot(lru_idx);
+            let removed = self.remove_slot(victim_idx);
             self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
             self.evictions = self.evictions.saturating_add(1);
             evicted.push(removed.value);
         }
         evicted
+    }
+
+    /// `tail`（最古側）から順に辿り非保護キーを優先して追い出し対象を選ぶ。
+    /// 全在籍キーが保護中（異常系）の場合に限り `tail` へフォールバックし、容量上限不変条件を維持する。
+    fn select_eviction_victim(&self) -> Option<usize> {
+        if self.protected.is_empty() {
+            return self.tail;
+        }
+        let mut cur = self.tail;
+        while let Some(idx) = cur {
+            let slot = self.slots[idx].as_ref().expect("live LRU slot");
+            if !self.protected.contains(&slot.key) {
+                return Some(idx);
+            }
+            cur = slot.prev;
+        }
+        self.tail
     }
 
     pub fn clear(&mut self) -> Vec<V> {
@@ -402,6 +426,13 @@ impl ImageCache {
     /// キャッシュ済みの画像を取得する（ヒット時は LRU 順序を更新）。
     pub fn get(&self, key: &str) -> Option<Arc<RenderImage>> {
         self.store.lock().ok()?.get(key)
+    }
+
+    /// 可視帯などの保護対象キー集合を更新する（追い出し時に非保護キーを優先させる）。
+    pub fn set_protected_keys(&self, keys: HashSet<String>) {
+        if let Ok(mut store) = self.store.lock() {
+            store.set_protected_keys(keys);
+        }
     }
 
     /// キャッシュ統計を返す。
@@ -946,5 +977,157 @@ mod tests {
             err_over_h.contains("thumbnail decode failed"),
             "unexpected error: {err_over_h}"
         );
+    }
+
+    #[test]
+    fn lru_protected_keys_evict_unprotected_before_older_protected() {
+        let mut store: LruStore<u32> = LruStore::new(100, 3);
+        assert!(store.insert("p1".into(), 1, 40).is_empty());
+        assert!(store.insert("u1".into(), 2, 40).is_empty());
+        // "p1" は "u1" より古い（tail）が保護中
+        store.set_protected_keys(HashSet::from(["p1".to_string()]));
+        // "u2" (40B) 挿入で 120B > 100B となるが、非保護の "u1" が先に追い出され "p1" が残留する
+        let evicted = store.insert("u2".into(), 3, 40);
+        assert_eq!(evicted, vec![2]);
+        assert_eq!(store.get("u1"), None);
+        assert_eq!(store.get("p1"), Some(1));
+        assert_eq!(store.get("u2"), Some(3));
+        assert_eq!(store.stats().items, 2);
+        assert_eq!(store.stats().bytes, 80);
+        assert_eq!(store.stats().evictions, 1);
+
+        // 枚数上限超過でも同様に古い保護キーを温存し非保護キーを優先追い出しする
+        let mut item_store: LruStore<u32> = LruStore::new(1000, 2);
+        assert!(item_store.insert("p1".into(), 10, 10).is_empty());
+        assert!(item_store.insert("u1".into(), 20, 10).is_empty());
+        item_store.set_protected_keys(HashSet::from(["p1".to_string()]));
+        let evicted_item = item_store.insert("p2".into(), 30, 10);
+        assert_eq!(evicted_item, vec![20]);
+        assert_eq!(item_store.get("p1"), Some(10));
+        assert_eq!(item_store.get("u1"), None);
+        assert_eq!(item_store.get("p2"), Some(30));
+        assert_eq!(item_store.stats().evictions, 1);
+    }
+
+    #[test]
+    fn lru_clearing_protected_keys_restores_normal_eviction() {
+        let http = ytb_core::util::http::HttpClients::new()
+            .unwrap()
+            .no_redirect;
+        let cache = ImageCache::new(
+            http,
+            ImageCacheConfig {
+                max_items: 2,
+                max_bytes: 1024 * 1024,
+                ..ImageCacheConfig::default()
+            },
+        );
+        let decoder: ImageDecoder = Arc::new(decode_thumbnail_image);
+        let bmp = generate_solid_bmp(16, 9, 10, 20, 30);
+
+        cache
+            .insert_encoded_bytes("k1", bmp.clone(), &decoder)
+            .unwrap();
+        cache
+            .insert_encoded_bytes("k2", bmp.clone(), &decoder)
+            .unwrap();
+        cache.set_protected_keys(HashSet::from(["k1".to_string()]));
+
+        // 保護中は古い "k1" が温存され "k2" が追い出される
+        cache
+            .insert_encoded_bytes("k3", bmp.clone(), &decoder)
+            .unwrap();
+        assert!(cache.get("k2").is_none());
+        assert!(cache.get("k3").is_some());
+        // 注意: k1 を get すると MRU に昇格するため、k1 が tail のまま保護解除する
+        // 先に k3 を get して MRU 側へ置き、k1 が tail である状態を明示する
+        assert!(cache.get("k3").is_some());
+        assert_eq!(cache.stats().evictions, 1);
+
+        // 保護解除後は通常の LRU に戻り、最古の "k1" が追い出される
+        cache.set_protected_keys(HashSet::new());
+        cache.insert_encoded_bytes("k4", bmp, &decoder).unwrap();
+        assert!(cache.get("k1").is_none());
+        assert!(cache.get("k3").is_some());
+        assert!(cache.get("k4").is_some());
+        assert_eq!(cache.stats().items, 2);
+        assert_eq!(cache.stats().evictions, 2);
+        assert_eq!(cache.evicted_gpu.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn lru_all_protected_falls_back_to_tail_and_collects_evicted_gpu() {
+        let http = ytb_core::util::http::HttpClients::new()
+            .unwrap()
+            .no_redirect;
+        let decoder: ImageDecoder = Arc::new(decode_thumbnail_image);
+        let bmp = generate_solid_bmp(16, 9, 40, 80, 120);
+
+        // 1. 枚数上限超過: 全件保護状態でも tail フォールバックで max_items を厳守し evicted_gpu へ回収される
+        let item_cache = ImageCache::new(
+            http.clone(),
+            ImageCacheConfig {
+                max_items: 2,
+                max_bytes: 1024 * 1024,
+                ..ImageCacheConfig::default()
+            },
+        );
+        item_cache.set_protected_keys(HashSet::from([
+            "k1".to_string(),
+            "k2".to_string(),
+            "k3".to_string(),
+        ]));
+        item_cache
+            .insert_encoded_bytes("k1", bmp.clone(), &decoder)
+            .unwrap();
+        item_cache
+            .insert_encoded_bytes("k2", bmp.clone(), &decoder)
+            .unwrap();
+        item_cache
+            .insert_encoded_bytes("k3", bmp.clone(), &decoder)
+            .unwrap();
+
+        let item_stats = item_cache.stats();
+        assert_eq!(item_stats.items, 2);
+        assert!(item_stats.items <= item_stats.max_items);
+        assert!(item_stats.bytes <= item_stats.max_bytes);
+        assert_eq!(item_stats.evictions, 1);
+        assert!(item_cache.get("k1").is_none());
+        assert!(item_cache.get("k2").is_some());
+        assert!(item_cache.get("k3").is_some());
+        assert_eq!(item_cache.evicted_gpu.lock().unwrap().len(), 1);
+
+        // 2. バイト上限超過: 16x9 BGRA = 576B/枚、max_bytes = 1200B（2 枚=1152B まで）で全件保護時も上限厳守
+        let byte_cache = ImageCache::new(
+            http,
+            ImageCacheConfig {
+                max_items: 10,
+                max_bytes: 1200,
+                ..ImageCacheConfig::default()
+            },
+        );
+        byte_cache.set_protected_keys(HashSet::from([
+            "b1".to_string(),
+            "b2".to_string(),
+            "b3".to_string(),
+        ]));
+        byte_cache
+            .insert_encoded_bytes("b1", bmp.clone(), &decoder)
+            .unwrap();
+        byte_cache
+            .insert_encoded_bytes("b2", bmp.clone(), &decoder)
+            .unwrap();
+        byte_cache
+            .insert_encoded_bytes("b3", bmp, &decoder)
+            .unwrap();
+
+        let byte_stats = byte_cache.stats();
+        assert_eq!(byte_stats.items, 2);
+        assert!(byte_stats.bytes <= byte_stats.max_bytes);
+        assert_eq!(byte_stats.evictions, 1);
+        assert!(byte_cache.get("b1").is_none());
+        assert!(byte_cache.get("b2").is_some());
+        assert!(byte_cache.get("b3").is_some());
+        assert_eq!(byte_cache.evicted_gpu.lock().unwrap().len(), 1);
     }
 }

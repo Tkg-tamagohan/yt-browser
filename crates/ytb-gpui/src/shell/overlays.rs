@@ -54,6 +54,7 @@ impl ShellView {
             self.settings_leave_modal_focus_state.clear();
         }
         if changed {
+            self.clear_protected_thumbnail_keys();
             self.close_video_context_menu(cx);
             self.close_feed_dropdown(cx);
             self.shortcut_selected = None;

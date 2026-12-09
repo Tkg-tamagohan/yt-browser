@@ -12,7 +12,7 @@ use crate::components::video_context_menu::{
 };
 use crate::components::virtual_list::virtual_list;
 use crate::i18n::t_fmt;
-use crate::logic::feed::feed_prefetch_window;
+use crate::logic::feed::ordered_prefetch_indices;
 use crate::logic::search::{next_search_count, should_fetch_more_from_backend};
 use crate::logic::shortcuts::ShortcutRowKey;
 use crate::pages::search::{
@@ -22,7 +22,9 @@ use crate::pages::search::{
     SEARCH_THUMB_PREFETCH_WINDOW,
 };
 
-use super::{fetch_video_action_snapshot, NavTab, ShellView};
+use super::{
+    fetch_video_action_snapshot, push_protected_thumb_urls, NavTab, ProtectedThumbScope, ShellView,
+};
 
 impl ShellView {
     // =========================================================================
@@ -61,14 +63,21 @@ impl ShellView {
         if self.active_tab != NavTab::Search || self.search.session.pagination.results.is_empty() {
             return;
         }
-        let range = feed_prefetch_window(
+        let indices = ordered_prefetch_indices(
             self.search.session.pagination.results.len(),
             anchor,
             SEARCH_THUMB_PREFETCH_WINDOW,
         );
-        let pending: Vec<(String, Option<String>)> = self.search.session.pagination.results[range]
-            .iter()
-            .map(|r| (r.video_id.clone(), r.thumbnail_url.clone()))
+        let pending: Vec<(String, Option<String>)> = indices
+            .into_iter()
+            .filter_map(|idx| {
+                self.search
+                    .session
+                    .pagination
+                    .results
+                    .get(idx)
+                    .map(|r| (r.video_id.clone(), r.thumbnail_url.clone()))
+            })
             .collect();
         self.search.session.last_prefetched_bucket = Some(anchor / SEARCH_PREFETCH_BUCKET_SIZE);
         for (video_id, thumb_url) in pending {
@@ -454,6 +463,24 @@ impl ShellView {
                         }
                     }
 
+                    let mut protected_urls = Vec::with_capacity(range.len().saturating_mul(2));
+                    for idx in range.clone() {
+                        if let Some(item) = this.search.session.pagination.results.get(idx) {
+                            push_protected_thumb_urls(
+                                &mut protected_urls,
+                                &item.video_id,
+                                item.thumbnail_url.as_deref(),
+                            );
+                        }
+                    }
+                    this.sync_protected_thumbnail_keys(ProtectedThumbScope {
+                        tab: NavTab::Search,
+                        library_tab: None,
+                        playlist_id: None,
+                        range: range.clone(),
+                        urls: protected_urls,
+                    });
+
                     let active_trigger =
                         this.context_menu
                             .target
@@ -502,6 +529,7 @@ impl ShellView {
             .size_full();
             Some(vlist.into_any_element())
         } else {
+            self.clear_protected_thumbnail_keys();
             None
         };
 

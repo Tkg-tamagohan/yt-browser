@@ -648,6 +648,36 @@ pub fn feed_prefetch_window(
     start..end
 }
 
+/// 可視帯を最優先し、残りを前方・後方へ交互に広げる先読み順序を返す。
+///
+/// 対象ウィンドウ `[start, end)` は [`feed_prefetch_window`] と完全一致させ、
+/// 先頭に可視帯 `anchor .. (anchor + 8).min(end)`（`anchor = anchor_index.min(total - 1)`）、
+/// 続いて `anchor + 8`, `anchor - 1`, `anchor + 9`, `anchor - 2`, ... の交互順で
+/// `[start, end)` の全インデックスを重複なく列挙する。
+pub fn ordered_prefetch_indices(total: usize, anchor_index: usize, max_count: usize) -> Vec<usize> {
+    let window = feed_prefetch_window(total, anchor_index, max_count);
+    if window.is_empty() {
+        return Vec::new();
+    }
+    let anchor = anchor_index.min(total - 1);
+    let visible_end = anchor.saturating_add(8).min(window.end);
+    let mut out = Vec::with_capacity(window.len());
+    out.extend(anchor..visible_end);
+    let mut fwd = visible_end;
+    let mut bwd = anchor;
+    while fwd < window.end || bwd > window.start {
+        if fwd < window.end {
+            out.push(fwd);
+            fwd += 1;
+        }
+        if bwd > window.start {
+            bwd -= 1;
+            out.push(bwd);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1128,5 +1158,58 @@ mod tests {
         assert!(!should_show_empty_load_more(0, false));
         assert!(!should_show_empty_load_more(1, true));
         assert!(!should_show_empty_load_more(1, false));
+    }
+
+    /// FD-13: `ordered_prefetch_indices` は可視帯を先頭にし、残りを前方・後方交互順で
+    /// `feed_prefetch_window` と完全一致する集合を重複なく返す。
+    #[test]
+    fn fd_13_ordered_prefetch_indices_visible_first_and_alternating() {
+        use std::collections::HashSet;
+
+        // 空・max_count == 0
+        assert!(ordered_prefetch_indices(0, 0, 40).is_empty());
+        assert!(ordered_prefetch_indices(500, 100, 0).is_empty());
+        assert!(ordered_prefetch_indices(0, 10, 0).is_empty());
+
+        // 先頭（anchor = 0）: 可視帯 0..8 に続いて 8..40
+        let head = ordered_prefetch_indices(500, 0, 40);
+        assert_eq!(head, (0..40).collect::<Vec<_>>());
+
+        // 中央（anchor = 100, window = 90..130）: 可視帯 100..108 → 108, 99, 109, 98, ...
+        let mid = ordered_prefetch_indices(500, 100, 40);
+        assert_eq!(&mid[0..8], &[100, 101, 102, 103, 104, 105, 106, 107]);
+        assert_eq!(
+            &mid[8..28],
+            &[
+                108, 99, 109, 98, 110, 97, 111, 96, 112, 95, 113, 94, 114, 93, 115, 92, 116, 91,
+                117, 90,
+            ]
+        );
+        assert_eq!(&mid[28..40], &(118..130).collect::<Vec<_>>()[..]);
+
+        // 末尾付近（anchor = 495, window = 460..500）: 可視帯 495..500 → 494..=460
+        let tail = ordered_prefetch_indices(500, 495, 40);
+        assert_eq!(&tail[0..5], &[495, 496, 497, 498, 499]);
+        assert_eq!(&tail[5..], &(460..495).rev().collect::<Vec<_>>()[..]);
+
+        // 複数パターンで feed_prefetch_window との集合一致・重複なしを検証
+        for &(total, anchor, max_count) in &[
+            (500, 0, 40),
+            (500, 100, 40),
+            (500, 495, 40),
+            (500, 999, 40),
+            (10, 5, 40),
+            (10, 5, 3),
+            (1, 0, 1),
+            (8, 2, 8),
+        ] {
+            let window = feed_prefetch_window(total, anchor, max_count);
+            let ordered = ordered_prefetch_indices(total, anchor, max_count);
+            let unique: HashSet<usize> = ordered.iter().copied().collect();
+            let expected: HashSet<usize> = window.clone().collect();
+            assert_eq!(ordered.len(), window.len());
+            assert_eq!(unique.len(), ordered.len());
+            assert_eq!(unique, expected);
+        }
     }
 }

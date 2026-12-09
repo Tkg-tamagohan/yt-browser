@@ -72,6 +72,7 @@ use crate::logic::bookmark::BookmarkEditState;
 use crate::logic::chat::ChatBufferState;
 use crate::logic::deeplink::{OpenTarget, SeqDeduper};
 use crate::logic::feed::FeedKindFilter;
+use crate::logic::library::LibraryTab;
 use crate::logic::queue::{
     ArmTarget, PendingQueueAdd, PersistJob, QueueKey, QueueStore, SavePlaylistInputState,
 };
@@ -84,6 +85,7 @@ use crate::logic::settings_mgmt::{
 };
 use crate::logic::shortcuts::{LibraryShortcutTab, ShortcutRowKey};
 use crate::logic::updater::{UpdateModalFocusState, UpdateState};
+use crate::logic::video_actions::{fallback_thumbnail_url, initial_thumbnail_url};
 use crate::nav_icons::{self, nav_icon_source};
 use crate::pages::chat_popup::ChatPopupView;
 use crate::pages::feed::{
@@ -334,6 +336,36 @@ fn init_m6_bench_state(isolated_perf: bool) -> Option<M6BenchState> {
     })
 }
 
+/// 仮想リストの可視サムネイル保護範囲スナップショット。
+///
+/// 毎フレーム描画時の `ImageCache` 内部 `Mutex` ロックを回避するため、
+/// 画面・`/library` サブタブ・選択プレイリスト・可視範囲・可視行サムネイル URL 列を
+/// 軽量比較し、変化時のみ `ImageCache::set_protected_keys` を呼ぶ。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProtectedThumbScope {
+    tab: NavTab,
+    library_tab: Option<LibraryTab>,
+    playlist_id: Option<i64>,
+    range: std::ops::Range<usize>,
+    urls: Vec<String>,
+}
+
+/// 動画行の描画と同一の解決規則（`is_video_id` + `initial_thumbnail_url` + `fallback_thumbnail_url`）で
+/// 保護対象サムネイル URL を `out` へ追加する（`ImageCache` ロックなし・非同期取得なし）。
+fn push_protected_thumb_urls(out: &mut Vec<String>, video_id: &str, thumbnail_url: Option<&str>) {
+    if !ytb_core::model::is_video_id(video_id) {
+        return;
+    }
+    let primary = initial_thumbnail_url(video_id, thumbnail_url);
+    let fallback = fallback_thumbnail_url(video_id);
+    if !primary.is_empty() {
+        out.push(primary.clone());
+    }
+    if fallback != primary && !fallback.is_empty() {
+        out.push(fallback);
+    }
+}
+
 pub struct ShellView {
     main_window_handle: AnyWindowHandle,
     db: Db,
@@ -356,6 +388,7 @@ pub struct ShellView {
     monitor_provider: Arc<dyn MonitorProvider>,
     image_cache: ImageCache,
     thumbs: ThumbnailTracker,
+    protected_thumb_scope: Option<ProtectedThumbScope>,
 
     active_tab: NavTab,
     theme_mode: ThemeMode,
@@ -938,6 +971,7 @@ impl ShellView {
             monitor_provider: init.monitor_provider,
             image_cache: init.image_cache,
             thumbs: ThumbnailTracker::new(),
+            protected_thumb_scope: None,
             active_tab: NavTab::Play,
             theme_mode: init.initial_theme,
             theme,
@@ -1150,6 +1184,31 @@ impl ShellView {
         }
 
         view
+    }
+
+    /// 仮想リスト可視範囲のサムネイル URL 群を `ImageCache` の保護集合へ同期する。
+    ///
+    /// 前フレームと同一スコープであれば `ImageCache` 内部 `Mutex` を一切取得せず即座に戻る。
+    /// 読み取り済み URL の保護集合同期のみを行い、非同期画像取得は起動しない。
+    fn sync_protected_thumbnail_keys(&mut self, scope: ProtectedThumbScope) {
+        if self.protected_thumb_scope.as_ref() == Some(&scope) {
+            return;
+        }
+        let keys: HashSet<String> = scope
+            .urls
+            .iter()
+            .filter(|url| !url.is_empty())
+            .cloned()
+            .collect();
+        self.image_cache.set_protected_keys(keys);
+        self.protected_thumb_scope = Some(scope);
+    }
+
+    /// サムネイル保護集合を解除する（既に未保護であれば `ImageCache` ロックを行わない）。
+    fn clear_protected_thumbnail_keys(&mut self) {
+        if self.protected_thumb_scope.take().is_some() {
+            self.image_cache.set_protected_keys(HashSet::new());
+        }
     }
 
     // =========================================================================
@@ -1942,5 +2001,118 @@ impl Render for ShellView {
         }
 
         root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::image_cache::{ImageCacheConfig, THUMB_TARGET_HEIGHT, THUMB_TARGET_WIDTH};
+    use crate::pages::feed::FEED_THUMB_PREFETCH_WINDOW;
+    use crate::pages::library::LIBRARY_THUMB_PREFETCH_WINDOW;
+    use crate::pages::search::SEARCH_THUMB_PREFETCH_WINDOW;
+
+    #[test]
+    fn image_cache_default_capacity_and_prefetch_window_invariants() {
+        let cfg = ImageCacheConfig::default();
+        let per_thumb_bytes = (THUMB_TARGET_WIDTH as usize) * (THUMB_TARGET_HEIGHT as usize) * 4;
+        assert!(
+            cfg.max_bytes >= cfg.max_items * per_thumb_bytes,
+            "ImageCacheConfig::default().max_bytes ({}) must hold max_items ({}) * 320x180 RGBA ({})",
+            cfg.max_bytes,
+            cfg.max_items,
+            cfg.max_items * per_thumb_bytes
+        );
+        assert!(
+            cfg.max_items >= 2 * FEED_THUMB_PREFETCH_WINDOW,
+            "max_items ({}) must be >= 2 * FEED_THUMB_PREFETCH_WINDOW ({})",
+            cfg.max_items,
+            2 * FEED_THUMB_PREFETCH_WINDOW
+        );
+        assert!(
+            cfg.max_items >= 2 * SEARCH_THUMB_PREFETCH_WINDOW,
+            "max_items ({}) must be >= 2 * SEARCH_THUMB_PREFETCH_WINDOW ({})",
+            cfg.max_items,
+            2 * SEARCH_THUMB_PREFETCH_WINDOW
+        );
+        assert!(
+            cfg.max_items >= 2 * LIBRARY_THUMB_PREFETCH_WINDOW,
+            "max_items ({}) must be >= 2 * LIBRARY_THUMB_PREFETCH_WINDOW ({})",
+            cfg.max_items,
+            2 * LIBRARY_THUMB_PREFETCH_WINDOW
+        );
+    }
+
+    #[test]
+    fn push_protected_thumb_urls_matches_video_row_resolution() {
+        let vid = "jNQXAC9IVRw";
+        let fb = fallback_thumbnail_url(vid);
+
+        // 許可されたプライマリ URL が別値の場合はプライマリ・フォールバック双方を保護対象へ含める
+        let hq = format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg");
+        let mut out = Vec::new();
+        push_protected_thumb_urls(&mut out, vid, Some(&hq));
+        assert_eq!(out, vec![hq.clone(), fb.clone()]);
+
+        // thumbnail_url 未指定または非許可 URL はフォールバック URL のみを重複なく登録する
+        let mut out_none = Vec::new();
+        push_protected_thumb_urls(&mut out_none, vid, None);
+        assert_eq!(out_none, vec![fb.clone()]);
+
+        let mut out_bad = Vec::new();
+        push_protected_thumb_urls(&mut out_bad, vid, Some("http://evil.example/a.jpg"));
+        assert_eq!(out_bad, vec![fb.clone()]);
+
+        // プライマリ URL がフォールバック URL と同一なら重複させない
+        let mut out_same = Vec::new();
+        push_protected_thumb_urls(&mut out_same, vid, Some(&fb));
+        assert_eq!(out_same, vec![fb]);
+
+        // 不正動画 ID は何も登録しない（ThumbnailTracker::resolve の Failed 契約と一致）
+        let mut out_invalid = Vec::new();
+        push_protected_thumb_urls(&mut out_invalid, "not-valid!", Some(&hq));
+        assert!(out_invalid.is_empty());
+    }
+
+    #[test]
+    fn protected_thumb_scope_equality_guards_same_frame_updates() {
+        let base = ProtectedThumbScope {
+            tab: NavTab::Library,
+            library_tab: Some(LibraryTab::Playlists),
+            playlist_id: Some(7),
+            range: 0..8,
+            urls: vec!["https://i.ytimg.com/vi/jNQXAC9IVRw/mqdefault.jpg".to_string()],
+        };
+        assert_eq!(base, base.clone());
+
+        let diff_tab = ProtectedThumbScope {
+            tab: NavTab::Feed,
+            ..base.clone()
+        };
+        assert_ne!(base, diff_tab);
+
+        let diff_lib_tab = ProtectedThumbScope {
+            library_tab: Some(LibraryTab::History),
+            ..base.clone()
+        };
+        assert_ne!(base, diff_lib_tab);
+
+        let diff_pl = ProtectedThumbScope {
+            playlist_id: Some(8),
+            ..base.clone()
+        };
+        assert_ne!(base, diff_pl);
+
+        let diff_range = ProtectedThumbScope {
+            range: 1..9,
+            ..base.clone()
+        };
+        assert_ne!(base, diff_range);
+
+        let diff_urls = ProtectedThumbScope {
+            urls: vec!["https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg".to_string()],
+            ..base.clone()
+        };
+        assert_ne!(base, diff_urls);
     }
 }
