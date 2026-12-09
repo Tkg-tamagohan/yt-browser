@@ -37,7 +37,7 @@ use crate::logic::chat::{
     OrderedSettingWriter, PopupDisplayPrefs, CHAT_BATCH_WINDOW_MS, CHAT_CAP,
 };
 use crate::platform;
-use crate::theme::{Theme, ThemeMode, SETTING_UI_THEME};
+use crate::theme::{Theme, ThemeMode, UiFontFamily, SETTING_UI_FONT_FAMILY, SETTING_UI_THEME};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -63,6 +63,7 @@ pub struct ChatPopupInit {
     pub initial_prefs: PopupDisplayPrefs,
     pub initial_theme: Theme,
     pub initial_lang: Language,
+    pub initial_ui_font: UiFontFamily,
     pub tz_offset_minutes: i32,
     pub window_title: String,
     pub on_cleanup: PopupCleanupFn,
@@ -85,6 +86,7 @@ pub struct ChatPopupView {
     prefs_gen: u64,
     theme: Theme,
     lang: Language,
+    ui_font: UiFontFamily,
     tz_offset_minutes: i32,
 
     can_return: bool,
@@ -198,6 +200,7 @@ impl ChatPopupView {
             prefs_gen: 0,
             theme: init.initial_theme,
             lang: init.initial_lang,
+            ui_font: init.initial_ui_font,
             tz_offset_minutes: init.tz_offset_minutes,
             can_return,
             status: None,
@@ -293,6 +296,7 @@ impl ChatPopupView {
                     let opacity_raw = db.setting_get(SETTING_CHAT_POPUP_OPACITY).ok().flatten();
                     let theme_raw = db.setting_get(SETTING_UI_THEME).ok().flatten();
                     let lang_raw = db.setting_get(SETTING_UI_LANGUAGE).ok().flatten();
+                    let ui_font_raw = db.setting_get(SETTING_UI_FONT_FAMILY).ok().flatten();
                     (
                         ontop_raw,
                         author_raw,
@@ -300,10 +304,20 @@ impl ChatPopupView {
                         opacity_raw,
                         theme_raw,
                         lang_raw,
+                        ui_font_raw,
                     )
                 })
                 .await;
-            if let Ok((ontop_raw, author_raw, size_raw, opacity_raw, theme_raw, lang_raw)) = res {
+            if let Ok((
+                ontop_raw,
+                author_raw,
+                size_raw,
+                opacity_raw,
+                theme_raw,
+                lang_raw,
+                ui_font_raw,
+            )) = res
+            {
                 let _ = this.update_in(cx, |view, window, cx| {
                     if view.prefs_gen != start_gen {
                         return;
@@ -327,6 +341,7 @@ impl ChatPopupView {
                         let title = format!("{} - {}", t(view.lang, "chat.title"), view.video_id);
                         window.set_window_title(&title);
                     }
+                    view.ui_font = UiFontFamily::from_setting(ui_font_raw.as_deref());
                     cx.notify();
                 });
             }
@@ -518,6 +533,10 @@ impl ChatPopupView {
                         let title = format!("{} - {}", t(self.lang, "chat.title"), self.video_id);
                         window.set_window_title(&title);
                         cx.notify();
+                    } else if ev.key == SETTING_UI_FONT_FAMILY {
+                        self.prefs_gen = self.prefs_gen.wrapping_add(1);
+                        self.ui_font = UiFontFamily::from_setting(Some(&ev.value));
+                        cx.notify();
                     }
                 }
             }
@@ -657,6 +676,7 @@ impl Render for ChatPopupView {
             .size_full()
             .bg(theme.bg)
             .text_color(theme.fg)
+            .when_some(self.ui_font.gpui_font_family(), |el, f| el.font_family(f))
             .flex()
             .flex_col()
             .px_3()

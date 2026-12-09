@@ -5,6 +5,8 @@ use gpui::{rgb, rgba, Hsla};
 /// DB 設定キー（Svelte 版 `ui-prefs.ts` と完全互換）。
 pub const SETTING_UI_THEME: &str = "ui.theme";
 pub const SETTING_UI_DENSITY: &str = "ui.density";
+/// GPUI 版の UI フォント設定キー。
+pub const SETTING_UI_FONT_FAMILY: &str = "ui.font_family";
 
 /// ウィンドウ最小幅（px）。要件: 最小幅 600px を維持する。
 pub const MIN_WINDOW_WIDTH_PX: f32 = 600.0;
@@ -122,6 +124,42 @@ pub struct DensityMetrics {
     pub thumb_lg: f32,
     pub nav_height: f32,
     pub list_row_height: f32,
+}
+
+/// `ui.font_family` が取り得る UI フォント設定。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UiFontFamily {
+    #[default]
+    MeiryoUi,
+    BizUdpGothic,
+    System,
+}
+
+impl UiFontFamily {
+    pub fn from_setting(raw: Option<&str>) -> Self {
+        match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("biz_udp_gothic") => Self::BizUdpGothic,
+            Some("system") => Self::System,
+            _ => Self::MeiryoUi,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MeiryoUi => "meiryo_ui",
+            Self::BizUdpGothic => "biz_udp_gothic",
+            Self::System => "system",
+        }
+    }
+
+    /// GPUI の `.font_family(...)` へ渡すフォントファミリ名（`System` は OS 既定のまま `None`）。
+    pub const fn gpui_font_family(self) -> Option<&'static str> {
+        match self {
+            Self::MeiryoUi => Some("Meiryo UI"),
+            Self::BizUdpGothic => Some("BIZ UDPGothic"),
+            Self::System => None,
+        }
+    }
 }
 
 /// `src/app.css` の色トークン一式。
@@ -304,5 +342,47 @@ mod tests {
         assert_eq!(comfy.thumb_md, 120.0);
         assert_eq!(compact.thumb_md, 90.0);
         assert!(compact.row_pad_y < comfy.row_pad_y);
+    }
+
+    #[test]
+    fn parse_ui_font_family() {
+        assert_eq!(UiFontFamily::default(), UiFontFamily::MeiryoUi);
+        assert_eq!(UiFontFamily::from_setting(None), UiFontFamily::MeiryoUi);
+        assert_eq!(
+            UiFontFamily::from_setting(Some("meiryo_ui")),
+            UiFontFamily::MeiryoUi
+        );
+        assert_eq!(
+            UiFontFamily::from_setting(Some("biz_udp_gothic")),
+            UiFontFamily::BizUdpGothic
+        );
+        assert_eq!(
+            UiFontFamily::from_setting(Some(" BIZ_UDP_GOTHIC ")),
+            UiFontFamily::BizUdpGothic
+        );
+        assert_eq!(
+            UiFontFamily::from_setting(Some("system")),
+            UiFontFamily::System
+        );
+        assert_eq!(
+            UiFontFamily::from_setting(Some(" SYSTEM ")),
+            UiFontFamily::System
+        );
+        assert_eq!(
+            UiFontFamily::from_setting(Some("unknown")),
+            UiFontFamily::MeiryoUi
+        );
+        assert_eq!(UiFontFamily::from_setting(Some("")), UiFontFamily::MeiryoUi);
+
+        assert_eq!(UiFontFamily::MeiryoUi.as_str(), "meiryo_ui");
+        assert_eq!(UiFontFamily::BizUdpGothic.as_str(), "biz_udp_gothic");
+        assert_eq!(UiFontFamily::System.as_str(), "system");
+
+        assert_eq!(UiFontFamily::MeiryoUi.gpui_font_family(), Some("Meiryo UI"));
+        assert_eq!(
+            UiFontFamily::BizUdpGothic.gpui_font_family(),
+            Some("BIZ UDPGothic")
+        );
+        assert_eq!(UiFontFamily::System.gpui_font_family(), None);
     }
 }

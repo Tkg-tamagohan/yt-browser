@@ -94,7 +94,7 @@ use crate::pages::search::SearchPageState;
 use crate::pages::settings::SettingsPageState;
 use crate::platform;
 use crate::platform::paths::AppPaths;
-use crate::theme::{Density, Theme, ThemeMode};
+use crate::theme::{Density, Theme, ThemeMode, UiFontFamily};
 
 const NORMAL_TOAST_DURATION: Duration = Duration::from_secs(6);
 const SETTING_WINDOW_SCREEN: &str = "window.screen";
@@ -214,6 +214,7 @@ pub struct ShellInit {
     pub image_cache: ImageCache,
     pub initial_theme: ThemeMode,
     pub initial_density: Density,
+    pub initial_ui_font: UiFontFamily,
     pub initial_lang: Language,
 }
 
@@ -360,6 +361,7 @@ pub struct ShellView {
     theme_mode: ThemeMode,
     theme: Theme,
     density: Density,
+    pub(crate) ui_font: UiFontFamily,
     lang: Language,
     first_frame_logged: bool,
 
@@ -455,6 +457,7 @@ pub struct ShellView {
     confirm_unsaved: bool,
     ui_theme_req: u64,
     ui_density_req: u64,
+    pub(crate) ui_font_req: u64,
     ui_lang_req: u64,
     confirm_unsaved_req: u64,
     pip_default_req: u64,
@@ -939,6 +942,7 @@ impl ShellView {
             theme_mode: init.initial_theme,
             theme,
             density: init.initial_density,
+            ui_font: init.initial_ui_font,
             lang: init.initial_lang,
             first_frame_logged: false,
             setup_open,
@@ -1023,6 +1027,7 @@ impl ShellView {
             confirm_unsaved,
             ui_theme_req: 0,
             ui_density_req: 0,
+            ui_font_req: 0,
             ui_lang_req: 0,
             confirm_unsaved_req: 0,
             pip_default_req: 0,
@@ -1148,7 +1153,7 @@ impl ShellView {
     }
 
     // =========================================================================
-    // テーマ・密度・言語・トースト（UI 状態反映専用；DB 書込は workflow::system::settings_set 経由）
+    // テーマ・密度・フォント・言語・トースト（UI 状態反映専用；DB 書込は workflow::system::settings_set 経由）
     // =========================================================================
 
     pub(super) fn apply_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
@@ -1184,6 +1189,11 @@ impl ShellView {
 
     pub(super) fn apply_density(&mut self, density: Density, cx: &mut Context<Self>) {
         self.density = density;
+        cx.notify();
+    }
+
+    pub(crate) fn apply_ui_font(&mut self, font: UiFontFamily, cx: &mut Context<Self>) {
+        self.ui_font = font;
         cx.notify();
     }
 
@@ -1706,6 +1716,7 @@ impl Render for ShellView {
             .size_full()
             .bg(theme.bg)
             .text_color(theme.fg)
+            .when_some(self.ui_font.gpui_font_family(), |el, f| el.font_family(f))
             .flex()
             .flex_col()
             .on_mouse_down(

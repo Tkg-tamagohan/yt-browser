@@ -302,6 +302,7 @@ impl ShellView {
                     initial_prefs: prefs,
                     initial_theme: view.theme,
                     initial_lang: view.lang,
+                    initial_ui_font: view.ui_font,
                     tz_offset_minutes: view.tz_offset_minutes,
                     window_title: title.clone(),
                     on_cleanup: Box::new(move |vid| {

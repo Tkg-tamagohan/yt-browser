@@ -41,8 +41,8 @@ use crate::platform::single_instance::{
 };
 use crate::shell::{ShellInit, ShellView};
 use crate::theme::{
-    Density, ThemeMode, MIN_WINDOW_HEIGHT_PX, MIN_WINDOW_WIDTH_PX, SETTING_UI_DENSITY,
-    SETTING_UI_THEME,
+    Density, ThemeMode, UiFontFamily, MIN_WINDOW_HEIGHT_PX, MIN_WINDOW_WIDTH_PX,
+    SETTING_UI_DENSITY, SETTING_UI_FONT_FAMILY, SETTING_UI_THEME,
 };
 
 /// stderr と日次ローリングファイルへ tracing を初期化する。
@@ -198,11 +198,17 @@ pub fn run() {
     util::perf::log_startup_phase("db_ready", util::perf::elapsed_ms(), None);
     tracing::info!(path = %paths.data_dir.display(), "DB 接続を確立");
 
-    // 起動時 UI 設定の先読み（ui.theme / ui.density / ui.language）
+    // 起動時 UI 設定の先読み（ui.theme / ui.density / ui.font_family / ui.language）
     let initial_theme =
         ThemeMode::from_setting(db.setting_get(SETTING_UI_THEME).ok().flatten().as_deref());
     let initial_density =
         Density::from_setting(db.setting_get(SETTING_UI_DENSITY).ok().flatten().as_deref());
+    let initial_ui_font = UiFontFamily::from_setting(
+        db.setting_get(SETTING_UI_FONT_FAMILY)
+            .ok()
+            .flatten()
+            .as_deref(),
+    );
     let initial_lang = Language::from_setting(
         db.setting_get(SETTING_UI_LANGUAGE)
             .ok()
@@ -485,6 +491,7 @@ pub fn run() {
         image_cache,
         initial_theme,
         initial_density,
+        initial_ui_font,
         initial_lang,
     };
 

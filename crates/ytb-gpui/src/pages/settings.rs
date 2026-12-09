@@ -18,13 +18,14 @@ use crate::i18n::{t, t_fmt, Language};
 use crate::logic::format::fmt_broadcast_datetime;
 use crate::logic::settings::{
     can_edit_or_save_settings, compute_peak_label_key, default_settings_form_state,
-    density_label_key, diff_settings_form_state, filter_section_ids, format_screen_label,
-    is_settings_custom_quality_input_visible, is_settings_section_input_visible,
-    language_label_key, live_wait_action_label_key, should_show_ytapi_test_result,
-    sponsor_action_label_key, sponsor_category_label_key, theme_label_key, tone_mapping_to_mpv,
-    SettingsChangeItem, SettingsFormState, SettingsSectionId, COMPUTE_PEAK_OPTIONS, CUSTOM_QUALITY,
-    DEFAULT_PIP_GEOMETRY, DEMUXER_MAX_BACK_BYTES_OPTIONS, DEMUXER_MAX_BYTES_OPTIONS, HWDEC_MODES,
-    LIVE_WAIT_ACTIONS, QUALITY_PRESETS, SPONSOR_ACTIONS, SPONSOR_CATEGORIES, TONE_MAPPINGS,
+    density_label_key, diff_settings_form_state, filter_section_ids, font_family_label_key,
+    format_screen_label, is_settings_custom_quality_input_visible,
+    is_settings_section_input_visible, language_label_key, live_wait_action_label_key,
+    should_show_ytapi_test_result, sponsor_action_label_key, sponsor_category_label_key,
+    theme_label_key, tone_mapping_to_mpv, SettingsChangeItem, SettingsFormState, SettingsSectionId,
+    COMPUTE_PEAK_OPTIONS, CUSTOM_QUALITY, DEFAULT_PIP_GEOMETRY, DEMUXER_MAX_BACK_BYTES_OPTIONS,
+    DEMUXER_MAX_BYTES_OPTIONS, HWDEC_MODES, LIVE_WAIT_ACTIONS, QUALITY_PRESETS, SPONSOR_ACTIONS,
+    SPONSOR_CATEGORIES, TONE_MAPPINGS,
 };
 use crate::logic::settings_mgmt::NoticeHistoryStore;
 use crate::logic::shortcuts::TextInputFocusState;
@@ -436,6 +437,7 @@ pub struct SettingsCallbacks {
     pub on_toggle_chat_close_on_end: UnitCb,
     pub on_select_ui_theme: StrCb,
     pub on_select_ui_density: StrCb,
+    pub on_select_ui_font_family: StrCb,
     pub on_select_ui_language: StrCb,
     pub on_toggle_confirm_unsaved: UnitCb,
     pub on_toggle_show_po_token: UnitCb,
@@ -1488,6 +1490,10 @@ pub fn render_settings_page(
             .iter()
             .map(|&v| (v.to_string(), t(lang, density_label_key(v)).to_string()))
             .collect::<Vec<_>>();
+        let font_opts = ["meiryo_ui", "biz_udp_gothic", "system"]
+            .iter()
+            .map(|&v| (v.to_string(), t(lang, font_family_label_key(v)).to_string()))
+            .collect::<Vec<_>>();
         let lang_opts = ["ja", "en"]
             .iter()
             .map(|&v| (v.to_string(), t(lang, language_label_key(v)).to_string()))
@@ -1518,6 +1524,19 @@ pub fn render_settings_page(
                     busy,
                     theme,
                     cb.on_select_ui_density.clone(),
+                ),
+                theme,
+            ))
+            .child(field_block(
+                t(lang, "settings.ui.fontFamily"),
+                None,
+                chip_select(
+                    "set-ui-font-family",
+                    &font_opts,
+                    &state.form.ui_font_family,
+                    busy,
+                    theme,
+                    cb.on_select_ui_font_family.clone(),
                 ),
                 theme,
             ))

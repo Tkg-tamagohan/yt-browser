@@ -764,6 +764,10 @@ impl ShellView {
                 this.settings.form.ui_density = v;
                 cx.notify();
             }),
+            on_select_ui_font_family: mk_str(|this, v, cx| {
+                this.settings.form.ui_font_family = v;
+                cx.notify();
+            }),
             on_select_ui_language: mk_str(|this, v, cx| {
                 this.settings.form.ui_language = v;
                 cx.notify();
