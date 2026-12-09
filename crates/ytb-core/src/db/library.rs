@@ -268,6 +268,40 @@ impl Db {
         })
     }
 
+    /// プレイリスト作成・一括動画追加・任意同期メタ設定を単一トランザクションで原子実行する（FR-7・FR-99・FR-101）。
+    /// 重複動画は位置維持で無視されるため、戻り値の `item_count` は実登録件数となる。
+    pub fn playlist_create_with_items<'a>(
+        &self,
+        name: &str,
+        items: impl IntoIterator<Item = (&'a crate::model::VideoRef, Option<&'a str>)>,
+        sync_meta: Option<(&str, &str)>,
+    ) -> Result<Playlist, DbError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let (source_list_id, synced_at) = match sync_meta {
+            Some((src_id, ts)) => (Some(src_id), Some(ts)),
+            None => (None, None),
+        };
+        let sort_order: i64 = tx.query_row(
+            "INSERT INTO playlists (name, sort_order, source_list_id, synced_at)
+             VALUES (?1, (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM playlists), ?2, ?3)
+             RETURNING sort_order",
+            rusqlite::params![name, source_list_id, synced_at],
+            |r| r.get(0),
+        )?;
+        let playlist_id = tx.last_insert_rowid();
+        let added_count = Self::playlist_add_many_tx(&tx, playlist_id, items)?;
+        tx.commit()?;
+        Ok(Playlist {
+            id: playlist_id,
+            name: name.to_string(),
+            sort_order,
+            item_count: added_count as i64,
+            source_list_id: source_list_id.map(str::to_string),
+            synced_at: synced_at.map(str::to_string),
+        })
+    }
+
     /// プレイリスト作成と初回動画追加を単一トランザクションで原子実行する（FR-7・`[PRG-001]`）。
     /// DB ロック外（`.await`）をまたいで新規整数行 ID を引き回さないため `import_epoch` 競合を起こさない。
     pub fn playlist_create_and_add(
@@ -275,31 +309,7 @@ impl Db {
         name: &str,
         v: &crate::model::VideoRef,
     ) -> Result<Playlist, DbError> {
-        let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
-        let sort_order: i64 = tx.query_row(
-            "INSERT INTO playlists (name, sort_order)
-             VALUES (?1, (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM playlists))
-             RETURNING sort_order",
-            [name],
-            |r| r.get(0),
-        )?;
-        let playlist_id = tx.last_insert_rowid();
-        Self::video_upsert(&tx, v)?;
-        tx.execute(
-            "INSERT OR IGNORE INTO playlist_items (playlist_id, video_id, position)
-             VALUES (?1, ?2, 0)",
-            rusqlite::params![playlist_id, v.video_id],
-        )?;
-        tx.commit()?;
-        Ok(Playlist {
-            id: playlist_id,
-            name: name.to_string(),
-            sort_order,
-            item_count: 1,
-            source_list_id: None,
-            synced_at: None,
-        })
+        self.playlist_create_with_items(name, std::iter::once((v, None)), None)
     }
 
     /// プレイリストの同期メタ（`source_list_id` と `synced_at`）を設定する（FR-101、仕様決定 EG）。
@@ -852,7 +862,7 @@ impl Db {
                 // 照合は title・channel_title の部分一致で FR-61 と同じ規則）
                 let mut stmt = conn.prepare(
                     "SELECT w.video_id,
-                            COALESCE(NULLIF(w.title, ''), v.title),
+                            COALESCE(NULLIF(w.title, ''), v.title, ''),
                             COALESCE(NULLIF(w.channel_id, ''), NULLIF(v.channel_id, '')),
                             COALESCE(w.channel_title, v.channel_title),
                             v.thumbnail_url
@@ -910,7 +920,7 @@ fn merge_search_hit(
     if let Some(&i) = index.get(&video_id) {
         let it = &mut items[i];
         if it.title.is_empty() {
-            it.title = row.get(1)?;
+            it.title = row.get::<_, Option<String>>(1)?.unwrap_or_default();
         }
         if it.channel_id.is_none() {
             it.channel_id = row.get(2)?;
@@ -928,7 +938,7 @@ fn merge_search_hit(
         index.insert(video_id.clone(), items.len());
         items.push(LibrarySearchItem {
             video_id,
-            title: row.get(1)?,
+            title: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
             channel_id: row.get(2)?,
             channel_title: row.get(3)?,
             thumbnail_url: row.get(4)?,

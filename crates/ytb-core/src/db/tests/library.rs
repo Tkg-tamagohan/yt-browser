@@ -913,3 +913,65 @@ fn playlist_sync_apply_appends_non_destructively_and_preserves_order_and_queue()
         Err(DbError::NotFound)
     ));
 }
+
+/// A-1: `watch_history.title = ''` かつ `videos` 未登録の行が `channel_title` で
+/// ヒットしても `library_search` が `NULL` 読み出しで失敗しないことを検証する。
+#[test]
+fn library_search_handles_empty_history_title_without_video_row() {
+    let db = Db::connect_in_memory().unwrap();
+    {
+        let conn = db.lock().unwrap();
+        conn.execute(
+            "INSERT INTO watch_history (video_id, title, channel_title, last_watched_at)
+             VALUES ('histnull001', '', '未購読の検索対象CH', '2026-01-01 00:00:00')",
+            [],
+        )
+        .unwrap();
+    }
+    let hits = db.library_search("未購読の検索対象CH", 20).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].video_id, "histnull001");
+    assert_eq!(hits[0].title, "");
+    assert_eq!(hits[0].channel_title.as_deref(), Some("未購読の検索対象CH"));
+    assert_eq!(hits[0].sources, vec![LibrarySource::History]);
+}
+
+/// A-2: `playlist_create_with_items` が単一トランザクションで作成・重複除外・
+/// 同期メタ設定・実件数返却まで完結させることを検証する。
+#[test]
+fn playlist_create_with_items_sets_sync_meta_and_dedupes() {
+    let db = Db::connect_in_memory().unwrap();
+    let v1 = vref("vid00000001", "動画1");
+    let v2 = vref("vid00000002", "動画2");
+    let items = [
+        PlaylistImportItem {
+            video: v1.clone(),
+            published_at: Some("2026-01-01T00:00:00+00:00".to_string()),
+        },
+        PlaylistImportItem {
+            video: v1,
+            published_at: None,
+        },
+        PlaylistImportItem {
+            video: v2,
+            published_at: None,
+        },
+    ];
+    let pl = db
+        .playlist_create_with_items(
+            "一括作成PL",
+            items
+                .iter()
+                .map(|it| (&it.video, it.published_at.as_deref())),
+            Some(("PLsrc00001", "2026-05-01T00:00:00+00:00")),
+        )
+        .unwrap();
+    assert_eq!(pl.name, "一括作成PL");
+    assert_eq!(pl.item_count, 2);
+    assert_eq!(pl.source_list_id.as_deref(), Some("PLsrc00001"));
+    assert_eq!(pl.synced_at.as_deref(), Some("2026-05-01T00:00:00+00:00"));
+    let stored = db.playlist_items(pl.id).unwrap();
+    assert_eq!(stored.len(), 2);
+    assert_eq!(stored[0].video_id, "vid00000001");
+    assert_eq!(stored[1].video_id, "vid00000002");
+}

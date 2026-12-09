@@ -364,6 +364,16 @@ fn validate_dump(dump: &ExportDump) -> Result<(), DbError> {
                 )));
             }
         }
+        let max_pos = i64::from(u32::MAX);
+        if !(0..=max_pos).contains(&ch.backfill_videos_pos)
+            || !(0..=max_pos).contains(&ch.backfill_streams_pos)
+            || !(0..=max_pos).contains(&ch.backfill_shorts_pos)
+        {
+            return Err(import_error(format!(
+                "チャンネル {} のバックフィル位置が許容範囲外です（0..={max_pos}）",
+                ch.channel_id
+            )));
+        }
     }
     let mut setting_keys = std::collections::HashSet::new();
     for s in &dump.settings {

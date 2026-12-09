@@ -67,6 +67,9 @@ fn is_handle(s: &str) -> bool {
 /// 戻り値は 11 文字の動画 ID。解釈できない入力は None。
 pub fn normalize_video_id(input: &str) -> Option<String> {
     let input = input.trim();
+    if input.chars().any(|c| c.is_control()) {
+        return None;
+    }
     if is_video_id(input) {
         return Some(input.to_string());
     }
@@ -100,7 +103,11 @@ pub fn normalize_video_id(input: &str) -> Option<String> {
 /// 受理する形式: `2630`、`2630s`、`1h2m3s`、`2m5s`、`90m` のような h/m/s 接尾辞付き
 /// または素の秒数。非 YouTube URL やパラメータ無しの入力は None。
 pub fn parse_start_seconds(input: &str) -> Option<f64> {
-    let url = url::Url::parse(input.trim()).ok()?;
+    let input = input.trim();
+    if input.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let url = url::Url::parse(input).ok()?;
     let host = url.host_str()?.to_ascii_lowercase();
     if host != "youtu.be" && host != "youtube.com" && !host.ends_with(".youtube.com") {
         return None;
@@ -120,20 +127,20 @@ pub fn parse_start_seconds(input: &str) -> Option<f64> {
 }
 
 /// `1h2m3s` 形式または素の秒数を秒へ変換する。単位は h→m→s の順だけを受理する
-/// （フロント側の同一形式 parser と揃える）。
-fn parse_time_value(v: &str) -> Option<f64> {
+/// （フロント側の同一形式 parser と揃える）。負数・非有限値は `None`。
+pub fn parse_time_value(v: &str) -> Option<f64> {
     let v = v.trim();
     if v.is_empty() {
         return None;
     }
-    // 素の秒数（小数可）
+    // 素の秒数（小数可、負数・非有限値は拒否）
     if let Ok(secs) = v.parse::<f64>() {
-        return (secs >= 0.0).then_some(secs);
+        return (secs.is_finite() && secs >= 0.0).then_some(secs);
     }
     // h/m/s 接尾辞形式（YouTube の表記どおり h→m→s の順だけを受理）
-    let mut total = 0.0;
+    let mut total = 0.0_f64;
     let mut digits = String::new();
-    // 次に現れてよい単位を追跡する（0=h可, 1=m可, 2=sのみ）
+    // 次に現れてよい単位を追跡する（0=h可, 1=m可, 2=s可, 3=終了）
     let mut next_unit = 0;
     let mut saw_unit = false;
     for ch in v.chars() {
@@ -141,6 +148,9 @@ fn parse_time_value(v: &str) -> Option<f64> {
             digits.push(ch);
         } else {
             let n: f64 = digits.parse().ok()?;
+            if !n.is_finite() || n < 0.0 {
+                return None;
+            }
             digits.clear();
             match ch {
                 'h' if next_unit == 0 => {
@@ -151,7 +161,10 @@ fn parse_time_value(v: &str) -> Option<f64> {
                     total += n * 60.0;
                     next_unit = 2;
                 }
-                's' if next_unit <= 2 => total += n,
+                's' if next_unit <= 2 => {
+                    total += n;
+                    next_unit = 3;
+                }
                 _ => return None,
             }
             saw_unit = true;
@@ -160,7 +173,7 @@ fn parse_time_value(v: &str) -> Option<f64> {
     if !saw_unit || !digits.is_empty() {
         return None;
     }
-    (total >= 0.0).then_some(total)
+    (total.is_finite() && total >= 0.0).then_some(total)
 }
 
 /// 設定キーの最大長（バイト）。`settings_set` と `validate_dump` で共有する。

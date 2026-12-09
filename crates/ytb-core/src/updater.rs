@@ -616,8 +616,11 @@ async fn check_update_with_config(
         ));
     }
 
+    let remote_version = remote_ver.to_string();
+    verify_installer_filename_and_comment(&validated_url, &signature, &remote_version)?;
+
     Ok(Some(AvailableUpdate {
-        version: remote_ver.to_string(),
+        version: remote_version,
         url: validated_url.to_string(),
         signature: asset.signature.trim().to_string(),
         notes: manifest.notes,
@@ -672,6 +675,7 @@ async fn download_and_verify_installer_with_config(
     }
 
     let validated_url = validate_installer_url(&update.url, policy)?;
+    verify_installer_filename_and_comment(&validated_url, &signature, &update.version)?;
 
     let mut resp = fetch_with_manual_redirects(
         http,
@@ -749,8 +753,62 @@ async fn download_and_verify_installer_with_config(
         ));
     }
 
+    verify_installer_filename_and_comment(&validated_url, &signature, &update.version)?;
+
     guard.disarm();
     Ok(temp_path)
+}
+
+/// インストーラ URL 末尾のファイル名と `trusted_comment` の `file:<name>` が
+/// 期待するインストーラ名（`yt-browser_<version>_x64-setup.exe`）に一致することを検証する。
+fn verify_installer_filename_and_comment(
+    validated_url: &Url,
+    signature: &Signature,
+    version: &str,
+) -> Result<(), UpdaterError> {
+    let expected_filename = expected_installer_filename(version)?;
+    let url_filename = validated_url
+        .path_segments()
+        .and_then(|mut s| s.next_back())
+        .unwrap_or("");
+    if url_filename != expected_filename {
+        return Err(UpdaterError::DisallowedUrl(format!(
+            "インストーラ URL のファイル名（{url_filename}）が期待値（{expected_filename}）と一致しません"
+        )));
+    }
+    let signed_filename = extract_trusted_comment_filename(signature.trusted_comment())?;
+    if signed_filename != expected_filename || signed_filename != url_filename {
+        return Err(UpdaterError::SignatureVerificationFailed(format!(
+            "署名の trusted comment のファイル名（{signed_filename}）が期待値（{expected_filename}）と一致しません"
+        )));
+    }
+    Ok(())
+}
+
+/// 期待するインストーラのファイル名（`yt-browser_<version>_x64-setup.exe`）を組み立てる。
+fn expected_installer_filename(version: &str) -> Result<String, UpdaterError> {
+    let ver = parse_semver(version)?;
+    Ok(format!("yt-browser_{ver}_x64-setup.exe"))
+}
+
+/// minisign 既定 `trusted comment` から単一の `file:<name>` トークンを抽出する。
+fn extract_trusted_comment_filename(trusted_comment: &str) -> Result<&str, UpdaterError> {
+    let mut matched: Option<&str> = None;
+    for token in trusted_comment.split('\t') {
+        if let Some(name) = token.strip_prefix("file:") {
+            if name.is_empty() || matched.is_some() {
+                return Err(UpdaterError::SignatureVerificationFailed(
+                    "署名の trusted comment の file トークンが不正です".to_string(),
+                ));
+            }
+            matched = Some(name);
+        }
+    }
+    matched.ok_or_else(|| {
+        UpdaterError::SignatureVerificationFailed(
+            "署名の trusted comment に file トークンがありません".to_string(),
+        )
+    })
 }
 
 #[cfg(test)]
@@ -803,6 +861,12 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
     fn test_sig_b64() -> String {
         encode_base64_standard(TEST_SIG_TEXT.as_bytes())
     }
+
+    /// A-8 検証用 minisign 公開鍵および署名ベクタ（対象バイト列 `b"test"`）。
+    const A8_TEST_PUB_B64: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEE4MDAwMDAwMDAwMDAwMTUKUlVTb0FBQUFBQUFBRmIxLzhnZzdCdG1KK0lqSC9XQWI4aER4RnM1b01JeFB6S2daODhwZEdCM20K";
+    const A8_SIG_015_B64: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIG1pbmlzaWduIHNlY3JldCBrZXkKUlVTb0FBQUFBQUFBRldTQjM5bGJ4ejdDNEViV0puUFp3bm5JdTVvZWpkZDlleFJSQk5Mc2l6OEJQTHFORm1UTEduNnpYcWk5K3dnWGJDUEtTL0huYmdZSG9la0tRZDhKRmdZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NzQyMzAwCWZpbGU6eXQtYnJvd3Nlcl8wLjE1LjBfeDY0LXNldHVwLmV4ZQloYXNoZWQKZkJhMXdFMHNCeGxwSlBWUlVSN3pWb0svSU9rMlJjdlgrWXhPRnoxV2FRU3ZZZVE5WTlEVlV4RnBnZ3hmUWEyWjF6NUtiTWU3d1JUeUxCbzUxQmJRQ3c9PQo=";
+    const A8_SIG_014_B64: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIG1pbmlzaWduIHNlY3JldCBrZXkKUlVTb0FBQUFBQUFBRldTQjM5bGJ4ejdDNEViV0puUFp3bm5JdTVvZWpkZDlleFJSQk5Mc2l6OEJQTHFORm1UTEduNnpYcWk5K3dnWGJDUEtTL0huYmdZSG9la0tRZDhKRmdZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NzQyMzAxCWZpbGU6eXQtYnJvd3Nlcl8wLjE0LjBfeDY0LXNldHVwLmV4ZQloYXNoZWQKeGdUU2svSXJvY1plVmZrSU1yZnoxY1Uzdkp4c29SSVVGZWFINlJHWjF2RUkvYmVuWDFmNXFIRGlzZTVEZk1GQ0lFVlU5NXlnaTRsdDBSSDQ0SkZDRGc9PQo=";
+    const A8_SIG_NO_FILE_B64: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIG1pbmlzaWduIHNlY3JldCBrZXkKUlVTb0FBQUFBQUFBRldTQjM5bGJ4ejdDNEViV0puUFp3bm5JdTVvZWpkZDlleFJSQk5Mc2l6OEJQTHFORm1UTEduNnpYcWk5K3dnWGJDUEtTL0huYmdZSG9la0tRZDhKRmdZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NzQyMzAyCWhhc2hlZApTRFVNcE9QMnVOVFZJQktnOVdxdjV1YnAyZWZ5NjJaQm9PSGs3ZFo3dXZnN0VHaGw5VGhqajgxanI2b0luVU9MR1A3TklUSkxya2ZkQmNWbnpxWE1CQT09Cg==";
 
     /// 順番に指定レスポンスを返す簡易ローカル HTTP テストサーバーを起動する。
     fn spawn_mock_http_server(responses: Vec<Vec<u8>>) -> (u16, thread::JoinHandle<()>) {
@@ -1057,14 +1121,13 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
     #[tokio::test]
     async fn upd_06_check_update_versions_and_manifest_validation() {
         let http = HttpClients::new().expect("HttpClients::new");
-        let pubkey_b64 = test_pubkey_b64();
-        let sig_b64 = test_sig_b64();
+        let pubkey_b64 = A8_TEST_PUB_B64;
+        let sig_b64 = A8_SIG_015_B64;
 
         // 昇順（v0.15.0 > 0.14.0）→ 更新あり
         let (port, srv) = {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
             let port = listener.local_addr().unwrap().port();
-            let sig_clone = sig_b64.clone();
             let handle = thread::spawn(move || {
                 let manifest = serde_json::json!({
                     "version": "v0.15.0",
@@ -1072,7 +1135,7 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
                     "platforms": {
                         "windows-x86_64": {
                             "url": format!("http://127.0.0.1:{port}/yt-browser_0.15.0_x64-setup.exe"),
-                            "signature": sig_clone
+                            "signature": sig_b64
                         }
                     }
                 })
@@ -1096,7 +1159,7 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
             &http,
             &ep,
             "0.14.0",
-            &[&pubkey_b64],
+            &[pubkey_b64],
             policy,
             MAX_REDIRECTS,
             MAX_MANIFEST_BYTES,
@@ -1113,7 +1176,7 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
             &http,
             &ep,
             "0.15.0",
-            &[&pubkey_b64],
+            &[pubkey_b64],
             policy,
             MAX_REDIRECTS,
             MAX_MANIFEST_BYTES,
@@ -1128,7 +1191,7 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
             &http,
             &ep,
             "0.16.0",
-            &[&pubkey_b64],
+            &[pubkey_b64],
             policy,
             MAX_REDIRECTS,
             MAX_MANIFEST_BYTES,
@@ -1155,7 +1218,7 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
             &http,
             &format!("http://127.0.0.1:{port}/latest.json"),
             "0.14.0",
-            &[&pubkey_b64],
+            &[pubkey_b64],
             UrlPolicy::LoopbackTestOnly { allowed_port: port },
             MAX_REDIRECTS,
             MAX_MANIFEST_BYTES,
@@ -1170,12 +1233,10 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
         let _ = srv.join();
     }
 
-    /// UPD-07: 実 minisign テスト鍵ペアと署名ベクタを用いた正常検証通過（リダイレクト経由＋2 鍵リング）。
+    /// UPD-07: 実 minisign テスト鍵ペアと署名ベクタを用いた正常検証通過（リダイレクト経由＋2 鍵リング＋`trusted_comment` 照合）。
     #[tokio::test]
     async fn upd_07_download_and_verify_installer_succeeds_with_real_minisign_vector() {
         let http = HttpClients::new().expect("HttpClients::new");
-        let pubkey_b64 = test_pubkey_b64();
-        let sig_b64 = test_sig_b64();
         let tmp_dir = tempfile::tempdir().expect("tempdir");
 
         // リダイレクト先（末尾が .exe でない CDN 形式パス）を経てインストーラ本体を返す
@@ -1186,7 +1247,7 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
         let update = AvailableUpdate {
             version: "0.15.0".to_string(),
             url: format!("http://127.0.0.1:{port}/yt-browser_0.15.0_x64-setup.exe"),
-            signature: sig_b64,
+            signature: A8_SIG_015_B64.to_string(),
             notes: String::new(),
         };
 
@@ -1194,7 +1255,7 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
         let path = download_and_verify_installer_with_config(
             &http,
             &update,
-            &[EMBEDDED_PUBKEYS[0], &pubkey_b64],
+            &[EMBEDDED_PUBKEYS[0], A8_TEST_PUB_B64],
             UrlPolicy::LoopbackTestOnly { allowed_port: port },
             tmp_dir.path(),
             MAX_REDIRECTS,
@@ -1216,8 +1277,6 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
     #[tokio::test]
     async fn upd_08_tampered_payload_fails_and_deletes_temp_file() {
         let http = HttpClients::new().expect("HttpClients::new");
-        let pubkey_b64 = test_pubkey_b64();
-        let sig_b64 = test_sig_b64();
         let tmp_dir = tempfile::tempdir().expect("tempdir");
 
         let mut tampered = TEST_PAYLOAD.to_vec();
@@ -1227,14 +1286,14 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
         let update = AvailableUpdate {
             version: "0.15.0".to_string(),
             url: format!("http://127.0.0.1:{port}/yt-browser_0.15.0_x64-setup.exe"),
-            signature: sig_b64,
+            signature: A8_SIG_015_B64.to_string(),
             notes: String::new(),
         };
 
         let err = download_and_verify_installer_with_config(
             &http,
             &update,
-            &[&pubkey_b64],
+            &[A8_TEST_PUB_B64],
             UrlPolicy::LoopbackTestOnly { allowed_port: port },
             tmp_dir.path(),
             MAX_REDIRECTS,
@@ -1258,8 +1317,6 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
     #[tokio::test]
     async fn upd_09_oversized_installer_fails_and_deletes_temp_file() {
         let http = HttpClients::new().expect("HttpClients::new");
-        let pubkey_b64 = test_pubkey_b64();
-        let sig_b64 = test_sig_b64();
         let tmp_dir = tempfile::tempdir().expect("tempdir");
 
         // Content-Length なしの chunked で上限 3 バイトを超える 4 バイトを送出
@@ -1268,14 +1325,14 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
         let update = AvailableUpdate {
             version: "0.15.0".to_string(),
             url: format!("http://127.0.0.1:{port}/yt-browser_0.15.0_x64-setup.exe"),
-            signature: sig_b64,
+            signature: A8_SIG_015_B64.to_string(),
             notes: String::new(),
         };
 
         let err = download_and_verify_installer_with_config(
             &http,
             &update,
-            &[&pubkey_b64],
+            &[A8_TEST_PUB_B64],
             UrlPolicy::LoopbackTestOnly { allowed_port: port },
             tmp_dir.path(),
             MAX_REDIRECTS,
@@ -1324,20 +1381,19 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
         assert!(std::fs::read_dir(tmp_dir.path()).unwrap().next().is_none());
 
         // HTTP 404 → HttpStatus(404) かつ一時ファイル未作成
-        let pubkey_b64 = test_pubkey_b64();
         let (port, srv) = spawn_mock_http_server(vec![
             b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
         ]);
         let update_404 = AvailableUpdate {
             version: "0.15.0".to_string(),
             url: format!("http://127.0.0.1:{port}/yt-browser_0.15.0_x64-setup.exe"),
-            signature: sig_b64,
+            signature: A8_SIG_015_B64.to_string(),
             notes: String::new(),
         };
         let err = download_and_verify_installer_with_config(
             &http,
             &update_404,
-            &[&pubkey_b64],
+            &[A8_TEST_PUB_B64],
             UrlPolicy::LoopbackTestOnly { allowed_port: port },
             tmp_dir.path(),
             MAX_REDIRECTS,
@@ -1358,17 +1414,17 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
     }
 
     /// UPD-11: `scripts/sign_minisign.ps1`（minisign 0.12）が生成したパスワードあり・なし双方の
-    /// Base64 `.sig` 出力が `download_and_verify_installer_with_config` で検証通過すること。
+    /// Base64 `.sig` 出力の暗号検証互換性と、`trusted_comment` ファイル名一致時の通過・不一致時の拒否を検証する。
     #[tokio::test]
     async fn upd_11_sign_minisign_ps1_vectors_passworded_and_passwordless_verify() {
         let http = HttpClients::new().expect("HttpClients::new");
         let payload = b"hello";
 
-        // 1. パスワード保護付き minisign 鍵ペア（Base64 秘密鍵経由）で生成した .sig
+        // 1. パスワード保護付き minisign 鍵ペア（Base64 秘密鍵経由、file:hello.bin）で生成した .sig
         const PW_PUB_B64: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXkgOTQ5RjYwOTVBNThFMDYzOQ0KUldRNUJvNmxsV0NmbEFvSHdZbUZObHRnWVNsTE5rTVVLZ2xqQ2YrK1duclBGTHNWeXlJdXdNR1ENCg==";
         const PW_SIG_B64: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIG1pbmlzaWduIHNlY3JldCBrZXkKUlVRNUJvNmxsV0NmbE01SVlpaU9SeVFCazdXdU4vRHZPa3crQnlzSzNrUTZuTFY1L0VFMmFBWVV4WFYrWTdGak5wMVBWQTJJRXhoUjl3ajhJVW5KeitmNXRGbkE0Qjg4YUFrPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NzQyMjM0CWZpbGU6aGVsbG8uYmluCWhhc2hlZApSS3ZwR0E5dVAxZW82TWRYNHMzTUE3MDNKTGhUeXRvUHB6U1A5bGhTU29EWGMwRlQ1UTRoWWVmekdGQ1ptZUJrdXEyalZCNCtldytVMzR0V3BRU2dCZz09Cg==";
 
-        // 2. パスワードなし minisign 鍵ペア（-W、Base64 秘密鍵経由）で生成した .sig
+        // 2. パスワードなし minisign 鍵ペア（-W、Base64 秘密鍵経由、file:hello.bin）で生成した .sig
         const NOPW_PUB_B64: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXkgNTNBNDYxQjVFNkI5MDNDNA0KUldURUE3bm10V0drVStiSjVqVjAvTjkrV2hhR25zZmJZUGtYa0laZm9mdThmYU1aV1ExUDl5UWENCg==";
         const NOPW_SIG_B64: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIG1pbmlzaWduIHNlY3JldCBrZXkKUlVURUE3bm10V0drVTlZcnd3SWE1QkZJZGhnWWZlRnY0VHZIYU5SQm9GUG1hOGdJYS9zSG1wQTM2K1p0REhQcGxCNndGWDlZN2RJQ2pUNFZuYThzUVRCdy9weXNPNEVpemdvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NzQyMjM1CWZpbGU6aGVsbG8uYmluCWhhc2hlZAp2UkNkUW9HOW1nWGx3OVNkblRFUENMOEp1dmkrTGlTbVZ1UjFoQTEzT0U1T3NGbTJnZnNSVVFpMFJkUjN1SUNiMVFETGJpcStRODcxWGZaamtGeXJDQT09Cg==";
 
@@ -1376,28 +1432,218 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
             ("passworded", PW_PUB_B64, PW_SIG_B64),
             ("passwordless", NOPW_PUB_B64, NOPW_SIG_B64),
         ] {
+            // minisign 0.12（-H）の暗号署名・file:<name> 抽出自体は通ることを確認
+            let pks = decode_pubkey_ring(&[pub_b64]).unwrap();
+            let sig = decode_signature(sig_b64).unwrap();
+            let mut verifier = pks[0].verify_stream(&sig).unwrap();
+            verifier.update(payload);
+            verifier
+                .finalize()
+                .unwrap_or_else(|e| panic!("{label} ベクタの署名検証に失敗: {e}"));
+            assert_eq!(
+                extract_trusted_comment_filename(sig.trusted_comment()).unwrap(),
+                "hello.bin"
+            );
+
+            // ただしインストーラ名が yt-browser_0.15.0_x64-setup.exe と不一致のためダウンロード通信前に A-8 で拒否される
             let tmp_dir = tempfile::tempdir().expect("tempdir");
-            let (port, srv) = spawn_mock_http_server(vec![http_200(payload)]);
             let update = AvailableUpdate {
                 version: "0.15.0".to_string(),
-                url: format!("http://127.0.0.1:{port}/yt-browser_0.15.0_x64-setup.exe"),
+                url: "http://127.0.0.1:9/yt-browser_0.15.0_x64-setup.exe".to_string(),
                 signature: sig_b64.to_string(),
                 notes: String::new(),
             };
-            let verified_path = download_and_verify_installer_with_config(
+            let err = download_and_verify_installer_with_config(
                 &http,
                 &update,
                 &[EMBEDDED_PUBKEYS[0], pub_b64],
-                UrlPolicy::LoopbackTestOnly { allowed_port: port },
+                UrlPolicy::LoopbackTestOnly { allowed_port: 9 },
                 tmp_dir.path(),
                 MAX_REDIRECTS,
                 MAX_INSTALLER_BYTES,
                 Duration::from_secs(5),
             )
             .await
-            .unwrap_or_else(|e| panic!("{label} ベクタの署名検証に失敗: {e}"));
-            assert_eq!(std::fs::read(&verified_path).unwrap(), payload);
+            .unwrap_err();
+            assert!(
+                matches!(err, UpdaterError::SignatureVerificationFailed(_)),
+                "{label} 不一致拒否エラーが想定外: {err}"
+            );
+            assert!(std::fs::read_dir(tmp_dir.path()).unwrap().next().is_none());
+        }
+
+        // `sign_minisign.ps1` 同一形式（\thashed）かつ期待ファイル名一致のベクタは通過する
+        let tmp_dir = tempfile::tempdir().expect("tempdir");
+        let (port, srv) = spawn_mock_http_server(vec![http_200(TEST_PAYLOAD)]);
+        let update = AvailableUpdate {
+            version: "0.15.0".to_string(),
+            url: format!("http://127.0.0.1:{port}/yt-browser_0.15.0_x64-setup.exe"),
+            signature: A8_SIG_015_B64.to_string(),
+            notes: String::new(),
+        };
+        let verified_path = download_and_verify_installer_with_config(
+            &http,
+            &update,
+            &[EMBEDDED_PUBKEYS[0], A8_TEST_PUB_B64],
+            UrlPolicy::LoopbackTestOnly { allowed_port: port },
+            tmp_dir.path(),
+            MAX_REDIRECTS,
+            MAX_INSTALLER_BYTES,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("aligned minisign vector must succeed");
+        assert_eq!(std::fs::read(&verified_path).unwrap(), TEST_PAYLOAD);
+        let _ = srv.join();
+    }
+
+    /// UPD-12 (A-8): `trusted_comment` の `file:<name>` 不一致（旧版ロールバック・任意ファイル名・欠如）
+    /// および `update.url` 末尾ファイル名不一致を `check_update_with_config` と
+    /// `download_and_verify_installer_with_config` 双方で通信前にフェイルクローズ拒否することを検証する。
+    #[tokio::test]
+    async fn upd_12_rejects_trusted_comment_and_url_filename_mismatch() {
+        let http = HttpClients::new().expect("HttpClients::new");
+        let pubkey_b64 = test_pubkey_b64();
+        let sig_b64 = test_sig_b64();
+
+        // 1. 署名内の file: が 0.14.0 なのに version=0.15.0（旧署名済みバイナリへのロールバック攻撃）
+        // 2. 署名内の file: が "test"（別ファイル名）
+        // 3. trusted_comment に file: トークン自体がない
+        for (label, pk, sig) in [
+            ("rollback-0.14.0", A8_TEST_PUB_B64, A8_SIG_014_B64),
+            ("arbitrary-file-test", pubkey_b64.as_str(), sig_b64.as_str()),
+            ("missing-file-token", A8_TEST_PUB_B64, A8_SIG_NO_FILE_B64),
+        ] {
+            // 1a. download_and_verify_installer_with_config: 接続先 127.0.0.1:9 へ通信する前に拒否
+            let tmp_dir = tempfile::tempdir().expect("tempdir");
+            let update = AvailableUpdate {
+                version: "0.15.0".to_string(),
+                url: "http://127.0.0.1:9/yt-browser_0.15.0_x64-setup.exe".to_string(),
+                signature: sig.to_string(),
+                notes: String::new(),
+            };
+            let err = download_and_verify_installer_with_config(
+                &http,
+                &update,
+                &[pk],
+                UrlPolicy::LoopbackTestOnly { allowed_port: 9 },
+                tmp_dir.path(),
+                MAX_REDIRECTS,
+                MAX_INSTALLER_BYTES,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, UpdaterError::SignatureVerificationFailed(_)),
+                "{label} (download): expected SignatureVerificationFailed, got {err}"
+            );
+            assert!(
+                std::fs::read_dir(tmp_dir.path()).unwrap().next().is_none(),
+                "{label}: 一時ファイルが削除されるべき"
+            );
+
+            // 1b. check_update_with_config: 不正・ロールバック候補の時点で更新通知を出さず拒否
+            let (port, srv) = {
+                let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+                let port = listener.local_addr().unwrap().port();
+                let sig_owned = sig.to_string();
+                let handle = thread::spawn(move || {
+                    let manifest = serde_json::json!({
+                        "version": "0.15.0",
+                        "platforms": {
+                            "windows-x86_64": {
+                                "url": format!("http://127.0.0.1:{port}/yt-browser_0.15.0_x64-setup.exe"),
+                                "signature": sig_owned
+                            }
+                        }
+                    })
+                    .to_string();
+                    if let Ok((mut s, _)) = listener.accept() {
+                        let mut b = [0u8; 2048];
+                        let _ = s.read(&mut b);
+                        let _ = s.write_all(&http_200(manifest.as_bytes()));
+                    }
+                });
+                (port, handle)
+            };
+            let err = check_update_with_config(
+                &http,
+                &format!("http://127.0.0.1:{port}/latest.json"),
+                "0.14.0",
+                &[pk],
+                UrlPolicy::LoopbackTestOnly { allowed_port: port },
+                MAX_REDIRECTS,
+                MAX_MANIFEST_BYTES,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, UpdaterError::SignatureVerificationFailed(_)),
+                "{label} (check_update): expected SignatureVerificationFailed, got {err}"
+            );
             let _ = srv.join();
         }
+
+        // 4. update.url 末尾ファイル名が version と不一致ならダウンロード前・check_update 双方で拒否
+        let tmp_dir = tempfile::tempdir().expect("tempdir");
+        let update_bad_url = AvailableUpdate {
+            version: "0.15.0".to_string(),
+            url: "http://127.0.0.1:9/yt-browser_0.14.0_x64-setup.exe".to_string(),
+            signature: A8_SIG_014_B64.to_string(),
+            notes: String::new(),
+        };
+        let err = download_and_verify_installer_with_config(
+            &http,
+            &update_bad_url,
+            &[A8_TEST_PUB_B64],
+            UrlPolicy::LoopbackTestOnly { allowed_port: 9 },
+            tmp_dir.path(),
+            MAX_REDIRECTS,
+            MAX_INSTALLER_BYTES,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, UpdaterError::DisallowedUrl(_)));
+        assert!(std::fs::read_dir(tmp_dir.path()).unwrap().next().is_none());
+
+        let (port, srv) = {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let port = listener.local_addr().unwrap().port();
+            let handle = thread::spawn(move || {
+                let manifest = serde_json::json!({
+                    "version": "0.15.0",
+                    "platforms": {
+                        "windows-x86_64": {
+                            "url": format!("http://127.0.0.1:{port}/yt-browser_0.14.0_x64-setup.exe"),
+                            "signature": A8_SIG_014_B64
+                        }
+                    }
+                })
+                .to_string();
+                if let Ok((mut s, _)) = listener.accept() {
+                    let mut b = [0u8; 2048];
+                    let _ = s.read(&mut b);
+                    let _ = s.write_all(&http_200(manifest.as_bytes()));
+                }
+            });
+            (port, handle)
+        };
+        let err = check_update_with_config(
+            &http,
+            &format!("http://127.0.0.1:{port}/latest.json"),
+            "0.14.0",
+            &[A8_TEST_PUB_B64],
+            UrlPolicy::LoopbackTestOnly { allowed_port: port },
+            MAX_REDIRECTS,
+            MAX_MANIFEST_BYTES,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, UpdaterError::DisallowedUrl(_)));
+        let _ = srv.join();
     }
 }
