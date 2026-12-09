@@ -235,9 +235,16 @@ impl SettingsPageState {
         window: &Window,
         cx: &App,
     ) -> [TextInputFocusState; 17] {
-        let visible_sections = filter_section_ids(&self.filter_query, lang);
+        let visible_sections = if on_settings_tab {
+            Some(filter_section_ids(&self.filter_query, lang))
+        } else {
+            None
+        };
         let vis = |sec: SettingsSectionId| {
-            is_settings_section_input_visible(on_settings_tab, visible_sections.contains(&sec))
+            is_settings_section_input_visible(
+                on_settings_tab,
+                visible_sections.as_ref().is_some_and(|s| s.contains(&sec)),
+            )
         };
         let focused = |e: &Entity<TextInput>| e.read(cx).focus_handle(cx).is_focused(window);
         [
@@ -248,7 +255,9 @@ impl SettingsPageState {
             TextInputFocusState {
                 visible: is_settings_custom_quality_input_visible(
                     on_settings_tab,
-                    visible_sections.contains(&SettingsSectionId::Quality),
+                    visible_sections
+                        .as_ref()
+                        .is_some_and(|s| s.contains(&SettingsSectionId::Quality)),
                     self.form.selected == CUSTOM_QUALITY,
                 ),
                 handle_focused: focused(&self.custom_format_input),

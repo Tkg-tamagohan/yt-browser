@@ -772,7 +772,7 @@ fn resolve_thumb_image(
 fn build_video_actions_element(
     id_prefix: SharedString,
     trigger_key: String,
-    vref: VideoRef,
+    vref: Rc<VideoRef>,
     faved: bool,
     watch_later: bool,
     ctx: &LibraryRowRenderCtx<'_>,
@@ -780,13 +780,13 @@ fn build_video_actions_element(
 ) -> impl IntoElement {
     let menu_open_here = ctx.active_menu_trigger_key == Some(trigger_key.as_str());
     let on_fav = Rc::clone(&callbacks.on_toggle_fav);
-    let vref_fav = vref.clone();
+    let vref_fav = Rc::clone(&vref);
     let on_pl = Rc::clone(&callbacks.on_toggle_playlist_menu);
-    let vref_pl = vref.clone();
+    let vref_pl = Rc::clone(&vref);
     let on_wl = Rc::clone(&callbacks.on_toggle_watch_later);
-    let vref_wl = vref.clone();
+    let vref_wl = Rc::clone(&vref);
     let on_qadd = Rc::clone(&callbacks.on_queue_add);
-    let vref_qadd = vref.clone();
+    let vref_qadd = Rc::clone(&vref);
     let on_qnext = Rc::clone(&callbacks.on_queue_play_next);
     let vref_qnext = vref;
 
@@ -802,15 +802,17 @@ fn build_video_actions_element(
             lang: ctx.lang,
         },
         VideoActionsCallbacks {
-            on_toggle_fav: Box::new(move |_, win, cx| on_fav(vref_fav.clone(), faved, win, cx)),
+            on_toggle_fav: Box::new(move |_, win, cx| on_fav((*vref_fav).clone(), faved, win, cx)),
             on_toggle_playlist_menu: Box::new(move |x, y, win, cx| {
-                on_pl(trigger_key.clone(), vref_pl.clone(), x, y, win, cx);
+                on_pl(trigger_key.clone(), (*vref_pl).clone(), x, y, win, cx);
             }),
             on_toggle_watch_later: Box::new(move |_, win, cx| {
-                on_wl(vref_wl.clone(), watch_later, win, cx);
+                on_wl((*vref_wl).clone(), watch_later, win, cx);
             }),
-            on_queue_add: Box::new(move |_, win, cx| on_qadd(vref_qadd.clone(), win, cx)),
-            on_queue_play_next: Box::new(move |_, win, cx| on_qnext(vref_qnext.clone(), win, cx)),
+            on_queue_add: Box::new(move |_, win, cx| on_qadd((*vref_qadd).clone(), win, cx)),
+            on_queue_play_next: Box::new(move |_, win, cx| {
+                on_qnext((*vref_qnext).clone(), win, cx)
+            }),
             on_toggle_live_wait: None,
         },
     )
@@ -843,7 +845,7 @@ pub fn render_library_history_row(
     let theme = ctx.theme;
     let lang = ctx.lang;
     let vid = item.video_id.clone();
-    let vref = video_ref_from_history(item);
+    let vref = Rc::new(video_ref_from_history(item));
     let faved = ctx.state.session.video_actions.fav_ids.contains(&vid);
     let watch_later = ctx
         .state
@@ -938,7 +940,7 @@ pub fn render_library_history_row(
     actions_row = actions_row.child(build_video_actions_element(
         SharedString::from(format!("lib-hist-va-{idx}-{vid}")),
         trigger_key,
-        vref.clone(),
+        Rc::clone(&vref),
         faved,
         watch_later,
         ctx,
@@ -982,7 +984,7 @@ pub fn render_library_history_row(
             })),
             on_context_menu: Some(Box::new(move |ev, win, cx| {
                 on_ctx(
-                    vref.clone(),
+                    (*vref).clone(),
                     f32::from(ev.position.x),
                     f32::from(ev.position.y),
                     win,
@@ -1008,7 +1010,7 @@ pub fn render_library_favorite_row(
     let theme = ctx.theme;
     let lang = ctx.lang;
     let vid = item.video_id.clone();
-    let vref = video_ref_from_favorite(item);
+    let vref = Rc::new(video_ref_from_favorite(item));
     let watch_later = ctx
         .state
         .session
@@ -1079,7 +1081,7 @@ pub fn render_library_favorite_row(
     actions_row = actions_row.child(build_video_actions_element(
         SharedString::from(format!("lib-fav-va-{idx}-{vid}")),
         trigger_key,
-        vref.clone(),
+        Rc::clone(&vref),
         true,
         watch_later,
         ctx,
@@ -1123,7 +1125,7 @@ pub fn render_library_favorite_row(
             })),
             on_context_menu: Some(Box::new(move |ev, win, cx| {
                 on_ctx(
-                    vref.clone(),
+                    (*vref).clone(),
                     f32::from(ev.position.x),
                     f32::from(ev.position.y),
                     win,
@@ -1149,7 +1151,7 @@ pub fn render_library_watch_later_row(
     let theme = ctx.theme;
     let lang = ctx.lang;
     let vid = item.video_id.clone();
-    let vref = video_ref_from_watch_later(item);
+    let vref = Rc::new(video_ref_from_watch_later(item));
     let faved = ctx.state.session.video_actions.fav_ids.contains(&vid);
     let trigger_key = format!("lib-wl-{vid}");
     let selected = ctx.selected_video_id == Some(vid.as_str());
@@ -1215,7 +1217,7 @@ pub fn render_library_watch_later_row(
     actions_row = actions_row.child(build_video_actions_element(
         SharedString::from(format!("lib-wl-va-{idx}-{vid}")),
         trigger_key,
-        vref.clone(),
+        Rc::clone(&vref),
         faved,
         true,
         ctx,
@@ -1259,7 +1261,7 @@ pub fn render_library_watch_later_row(
             })),
             on_context_menu: Some(Box::new(move |ev, win, cx| {
                 on_ctx(
-                    vref.clone(),
+                    (*vref).clone(),
                     f32::from(ev.position.x),
                     f32::from(ev.position.y),
                     win,
@@ -1285,7 +1287,7 @@ pub fn render_library_search_row(
     let theme = ctx.theme;
     let lang = ctx.lang;
     let vid = item.video_id.clone();
-    let vref = video_ref_from_library_search(item);
+    let vref = Rc::new(video_ref_from_library_search(item));
     let faved = ctx.state.session.video_actions.fav_ids.contains(&vid);
     let watch_later = ctx
         .state
@@ -1360,7 +1362,7 @@ pub fn render_library_search_row(
     actions_row = actions_row.child(build_video_actions_element(
         SharedString::from(format!("lib-search-va-{idx}-{vid}")),
         trigger_key,
-        vref.clone(),
+        Rc::clone(&vref),
         faved,
         watch_later,
         ctx,
@@ -1404,7 +1406,7 @@ pub fn render_library_search_row(
             })),
             on_context_menu: Some(Box::new(move |ev, win, cx| {
                 on_ctx(
-                    vref.clone(),
+                    (*vref).clone(),
                     f32::from(ev.position.x),
                     f32::from(ev.position.y),
                     win,
@@ -1718,7 +1720,7 @@ pub fn render_library_playlist_item_row(
     let theme = ctx.theme;
     let lang = ctx.lang;
     let vid = item.video_id.clone();
-    let vref = video_ref_from_playlist_entry(item);
+    let vref = Rc::new(video_ref_from_playlist_entry(item));
     let selected = ctx.selected_video_id == Some(vid.as_str());
     let thumb = resolve_thumb_image(ctx, &vid, item.thumbnail_url.as_deref());
     let pl_state = &ctx.state.session.playlist;
@@ -1812,7 +1814,7 @@ pub fn render_library_playlist_item_row(
     ));
 
     let on_qadd = Rc::clone(&callbacks.on_queue_add);
-    let vref_qadd = vref.clone();
+    let vref_qadd = Rc::clone(&vref);
     actions_row = actions_row.child(compact_action_chip(
         SharedString::from(format!("lib-pl-qadd-{playlist_id}-{vid}")),
         "Q＋",
@@ -1820,11 +1822,11 @@ pub fn render_library_playlist_item_row(
         false,
         false,
         theme,
-        move |_, win, cx| on_qadd(vref_qadd.clone(), win, cx),
+        move |_, win, cx| on_qadd((*vref_qadd).clone(), win, cx),
     ));
 
     let on_qnext = Rc::clone(&callbacks.on_queue_play_next);
-    let vref_qnext = vref.clone();
+    let vref_qnext = Rc::clone(&vref);
     actions_row = actions_row.child(compact_action_chip(
         SharedString::from(format!("lib-pl-qnext-{playlist_id}-{vid}")),
         "Q▶",
@@ -1832,7 +1834,7 @@ pub fn render_library_playlist_item_row(
         false,
         false,
         theme,
-        move |_, win, cx| on_qnext(vref_qnext.clone(), win, cx),
+        move |_, win, cx| on_qnext((*vref_qnext).clone(), win, cx),
     ));
 
     let on_play_row = Rc::clone(&callbacks.on_play);
@@ -1872,7 +1874,7 @@ pub fn render_library_playlist_item_row(
             })),
             on_context_menu: Some(Box::new(move |ev, win, cx| {
                 on_ctx(
-                    vref_ctx.clone(),
+                    (*vref_ctx).clone(),
                     f32::from(ev.position.x),
                     f32::from(ev.position.y),
                     win,

@@ -5,9 +5,12 @@
 //! - `deleted_ids.len() > cap * 2` の不要 tombstone 掃除
 //! - ポップアップ窓の位置/サイズ復元判定と表示設定（イベント優先）管理
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+
+use gpui::SharedString;
 
 use ytb_core::chat::popup::{
     popup_font_size, popup_geometry_visible, popup_opacity, popup_show_author_enabled,
@@ -17,6 +20,8 @@ use ytb_core::chat::{
     SETTING_CHAT_POPUP_FONT_SIZE, SETTING_CHAT_POPUP_OPACITY, SETTING_CHAT_POPUP_SHOW_AUTHOR,
 };
 use ytb_core::model::{ChatEvent, ChatKind};
+
+use crate::logic::format::fmt_chat_time;
 
 /// 表示件数の上限（直近 500 件）。
 pub const CHAT_CAP: usize = 500;
@@ -28,16 +33,59 @@ pub const CHAT_BATCH_WINDOW_MS: u64 = 100;
 pub const CHAT_POPUP_DEFAULT_WIDTH: f32 = 360.0;
 pub const CHAT_POPUP_DEFAULT_HEIGHT: f32 = 560.0;
 
-/// 表示済みチャットメッセージの 1 行。
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// 表示済みチャットメッセージの 1 行（毎フレーム描画時の再確保を防ぐため `SharedString` と時刻キャッシュを保持）。
+#[derive(Clone, Debug)]
 pub struct ChatItem {
     pub event: ChatEvent,
     pub deleted: bool,
+    pub author: Option<SharedString>,
+    pub amount: Option<SharedString>,
+    pub message: SharedString,
+    time_cache: RefCell<Option<(i32, SharedString)>>,
 }
+
+impl PartialEq for ChatItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.event == other.event && self.deleted == other.deleted
+    }
+}
+
+impl Eq for ChatItem {}
 
 impl ChatItem {
     pub fn from_event(event: ChatEvent, deleted: bool) -> Self {
-        Self { event, deleted }
+        let author = event
+            .author_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| SharedString::from(s.to_owned()));
+        let amount = event
+            .amount_display
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| SharedString::from(s.to_owned()));
+        let message = SharedString::from(event.message.clone());
+        Self {
+            event,
+            deleted,
+            author,
+            amount,
+            message,
+            time_cache: RefCell::new(None),
+        }
+    }
+
+    /// 指定タイムゾーンオフセットに対応する整形済み時刻（`HH:MM:SS`）をキャッシュ付きで返す。
+    pub fn formatted_time(&self, tz_offset_minutes: i32) -> SharedString {
+        if let Some((cached_tz, ref cached)) = *self.time_cache.borrow() {
+            if cached_tz == tz_offset_minutes {
+                return cached.clone();
+            }
+        }
+        let formatted =
+            SharedString::from(fmt_chat_time(self.event.posted_at_usec, tz_offset_minutes));
+        *self.time_cache.borrow_mut() = Some((tz_offset_minutes, formatted.clone()));
+        formatted
     }
 }
 
@@ -136,7 +184,7 @@ pub fn compact_chat_buffer(buf: &mut ChatBufferState, cap: usize) -> &[ChatItem]
 
     for e in buf.pending_events.drain(..) {
         let deleted = !e.item_id.is_empty() && buf.deleted_ids.contains(&e.item_id);
-        buf.items.push(ChatItem { event: e, deleted });
+        buf.items.push(ChatItem::from_event(e, deleted));
     }
     buf.has_pending_deletes = false;
 
@@ -902,5 +950,26 @@ mod tests {
                 release_video_ids: Vec::new(),
             }
         );
+    }
+
+    /// CH-11: `ChatItem` の `SharedString` キャッシュと `tz_offset_minutes` 別時刻整形キャッシュ。
+    #[test]
+    fn ch_11_chat_item_caches_shared_strings_and_formatted_time() {
+        let mut ev = text_ev("id1", "Hello");
+        ev.kind = ChatKind::Superchat;
+        ev.amount_display = Some("¥500".to_string());
+        ev.posted_at_usec = 0;
+        let item_a = ChatItem::from_event(ev.clone(), false);
+        let item_b = ChatItem::from_event(ev, false);
+        assert_eq!(item_a.author.as_ref().map(|s| s.as_ref()), Some("Alice"));
+        assert_eq!(item_a.amount.as_ref().map(|s| s.as_ref()), Some("¥500"));
+        assert_eq!(item_a.message.as_ref(), "Hello");
+
+        assert_eq!(item_a.formatted_time(0).as_ref(), "00:00:00");
+        assert_eq!(item_a.formatted_time(0).as_ref(), "00:00:00");
+        // キャッシュ状態が異なっても論理等価性を保つ
+        assert_eq!(item_a, item_b);
+        // オフセット変更時は再整形してキャッシュ更新する
+        assert_eq!(item_a.formatted_time(540).as_ref(), "09:00:00");
     }
 }

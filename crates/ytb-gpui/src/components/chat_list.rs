@@ -8,7 +8,6 @@ use ytb_core::model::ChatKind;
 
 use crate::i18n::{t, Language};
 use crate::logic::chat::ChatItem;
-use crate::logic::format::fmt_chat_time;
 use crate::theme::Theme;
 
 /// `render_chat_list` の表示オプション。
@@ -97,7 +96,7 @@ pub fn render_chat_list(
             row = row.bg(theme.bg_superchat).rounded(px(6.0)).px(px(8.0));
         }
 
-        let time_str = fmt_chat_time(item.event.posted_at_usec, opts.tz_offset_minutes);
+        let time_str = item.formatted_time(opts.tz_offset_minutes);
         row = row.child(
             div()
                 .text_size(px(time_fs))
@@ -107,30 +106,21 @@ pub fn render_chat_list(
         );
 
         if opts.show_author {
-            let author = item
-                .event
-                .author_name
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| t(lang, "chat.anonymous"));
-            row = row.child(
-                div()
-                    .text_size(px(author_fs))
-                    .text_color(theme.accent)
-                    .max_w(px(base_fs * 14.0))
-                    .truncate()
-                    .flex_shrink_0()
-                    .child(author.to_string()),
-            );
+            let author_el = div()
+                .text_size(px(author_fs))
+                .text_color(theme.accent)
+                .max_w(px(base_fs * 14.0))
+                .truncate()
+                .flex_shrink_0();
+            let author_el = match item.author.clone() {
+                Some(author) => author_el.child(author),
+                None => author_el.child(t(lang, "chat.anonymous")),
+            };
+            row = row.child(author_el);
 
             if opts.show_badges {
                 if is_superchat {
-                    if let Some(amount) = item
-                        .event
-                        .amount_display
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                    {
+                    if let Some(amount) = item.amount.clone() {
                         row = row.child(
                             div()
                                 .bg(theme.warn)
@@ -140,7 +130,7 @@ pub fn render_chat_list(
                                 .text_size(px(badge_fs))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .flex_shrink_0()
-                                .child(amount.to_string()),
+                                .child(amount),
                         );
                     }
                 } else if is_membership {
@@ -165,7 +155,7 @@ pub fn render_chat_list(
                 .flex_1()
                 .min_w(px(msg_min_w))
                 .text_color(theme.fg)
-                .child(item.event.message.clone()),
+                .child(item.message.clone()),
         );
 
         list = list.child(row);

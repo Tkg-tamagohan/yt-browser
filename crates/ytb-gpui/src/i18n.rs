@@ -2,8 +2,38 @@
 //!
 //! Phase 4-2 ではシェルと共通 UI 用のキーのみを定義し、画面固有キーは Phase 4-3〜4-8 で段階移植する。
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
 /// DB 設定キー（Svelte 版 `ui-prefs.ts` と完全互換）。
 pub const SETTING_UI_LANGUAGE: &str = "ui.language";
+
+static JA_MAP: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+static EN_MAP: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+
+fn ja_map() -> &'static HashMap<&'static str, &'static str> {
+    JA_MAP.get_or_init(|| JA_MESSAGES.iter().copied().collect())
+}
+
+fn en_map() -> &'static HashMap<&'static str, &'static str> {
+    EN_MAP.get_or_init(|| EN_MESSAGES.iter().copied().collect())
+}
+
+fn t_lookup(lang: Language, key: &str) -> Option<&'static str> {
+    let map = match lang {
+        Language::Ja => ja_map(),
+        Language::En => en_map(),
+    };
+    if let Some(&v) = map.get(key) {
+        return Some(v);
+    }
+    if lang != Language::Ja {
+        if let Some(&v) = ja_map().get(key) {
+            return Some(v);
+        }
+    }
+    None
+}
 
 /// サポートする UI 言語。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -30,31 +60,14 @@ impl Language {
 }
 
 /// 静的辞書からキーに対応する文言を取得する。未定義キーはキー文字列をそのまま返す。
-pub fn t(lang: Language, key: &str) -> &str {
-    let table = match lang {
-        Language::Ja => JA_MESSAGES,
-        Language::En => EN_MESSAGES,
-    };
-    for &(k, v) in table {
-        if k == key {
-            return v;
-        }
-    }
-    // 未定義時は ja フォールバックを試す
-    if lang != Language::Ja {
-        for &(k, v) in JA_MESSAGES {
-            if k == key {
-                return v;
-            }
-        }
-    }
-    key
+pub fn t(lang: Language, key: &'static str) -> &'static str {
+    t_lookup(lang, key).unwrap_or(key)
 }
 
 /// `{name}` 形式のプレースホルダを置換した文言を返す。
 /// 未定義キーの場合はキー文字列自体をテンプレートとして扱う。
 pub fn t_fmt(lang: Language, key: &str, args: &[(&str, &str)]) -> String {
-    let template = t(lang, key);
+    let template = t_lookup(lang, key).unwrap_or(key);
     format_placeholders(template, args)
 }
 

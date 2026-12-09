@@ -1,6 +1,5 @@
 //! 購読フィード画面 `/feed` 非同期ハンドラ・コールバック配線・描画・M6 ベンチマーク制御。
 
-use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -913,8 +912,6 @@ impl ShellView {
                         }
                     }
 
-                    let waiting_ids: HashSet<String> =
-                        this.live_waits.iter().map(|w| w.video_id.clone()).collect();
                     let active_trigger =
                         this.context_menu
                             .target
@@ -928,7 +925,7 @@ impl ShellView {
                         state: &this.feed,
                         image_cache: &this.image_cache,
                         thumbs: &this.thumbs,
-                        waiting_ids: &waiting_ids,
+                        waiting_ids: &this.live_wait_ids,
                         active_menu_trigger_key: active_trigger,
                         selected_video_id: selected_vid.as_deref(),
                         tz_offset_minutes: this.tz_offset_minutes,
@@ -979,8 +976,6 @@ impl ShellView {
             None
         };
 
-        let waiting_ids: HashSet<String> =
-            self.live_waits.iter().map(|w| w.video_id.clone()).collect();
         let active_trigger = self
             .context_menu
             .target
@@ -994,7 +989,7 @@ impl ShellView {
             state: &self.feed,
             image_cache: &self.image_cache,
             thumbs: &self.thumbs,
-            waiting_ids: &waiting_ids,
+            waiting_ids: &self.live_wait_ids,
             active_menu_trigger_key: active_trigger,
             selected_video_id: selected_vid.as_deref(),
             tz_offset_minutes: self.tz_offset_minutes,

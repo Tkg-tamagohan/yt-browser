@@ -1263,6 +1263,7 @@ impl ShellView {
                 match res {
                     Ok(Ok(mut list)) => {
                         list.sort_by(live_wait_compare);
+                        view.live_wait_ids = list.iter().map(|w| w.video_id.clone()).collect();
                         view.live_waits = list;
                     }
                     Ok(Err(e)) => {

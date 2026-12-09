@@ -1017,7 +1017,7 @@ impl ShellView {
         }
 
         // パネル開時に行アクション状態（お気に入り・プレイリスト・あとで見る）を同期する
-        self.refresh_related_video_actions(instance_id, cx);
+        self.refresh_video_action_snapshots(vec![instance_id], false, false, false, cx);
 
         let db = self.db.clone();
         let innertube = Arc::clone(&self.innertube);
@@ -1086,42 +1086,116 @@ impl ShellView {
             .filter(|(_, e)| e.related.open)
             .map(|(&id, _)| id)
             .collect();
-        for id in open_ids {
-            self.refresh_related_video_actions(id, cx);
-        }
-        if self.feed.initialized || self.active_tab == NavTab::Feed {
-            self.refresh_feed_video_actions(cx);
-        }
-        if self.search.session.initialized || self.active_tab == NavTab::Search {
-            self.refresh_search_video_actions(cx);
-        }
-        if self.library.session.initialized || self.active_tab == NavTab::Library {
-            self.refresh_library_video_actions(cx);
-            if !normalize_library_search_query(&self.library.session.search_query).is_empty() {
-                self.library_refresh_search_now(cx);
-            }
+        let need_feed = self.feed.initialized || self.active_tab == NavTab::Feed;
+        let need_search = self.search.session.initialized || self.active_tab == NavTab::Search;
+        let need_library = self.library.session.initialized || self.active_tab == NavTab::Library;
+        self.refresh_video_action_snapshots(open_ids, need_feed, need_search, need_library, cx);
+        if need_library
+            && !normalize_library_search_query(&self.library.session.search_query).is_empty()
+        {
+            self.library_refresh_search_now(cx);
         }
     }
 
-    fn refresh_related_video_actions(&mut self, instance_id: u32, cx: &mut Context<Self>) {
-        let Some(entry) = self.cards.get_mut(&instance_id) else {
+    fn refresh_video_action_snapshots(
+        &mut self,
+        related_ids: Vec<u32>,
+        need_feed: bool,
+        need_search: bool,
+        need_library: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let related_seqs: Vec<(u32, u64)> = related_ids
+            .into_iter()
+            .filter_map(|id| {
+                self.cards
+                    .get_mut(&id)
+                    .map(|entry| (id, entry.related.video_actions.begin_load()))
+            })
+            .collect();
+        let feed_seq = need_feed.then(|| self.feed.video_actions.begin_load());
+        let search_seq = need_search.then(|| self.search.session.video_actions.begin_load());
+        let library_seq = need_library.then(|| {
+            (
+                self.library.session.video_actions.begin_load(),
+                self.library.session.playlist.lists_req,
+            )
+        });
+        if related_seqs.is_empty()
+            && feed_seq.is_none()
+            && search_seq.is_none()
+            && library_seq.is_none()
+        {
             return;
-        };
-        let seq = entry.related.video_actions.begin_load();
+        }
         let db = self.db.clone();
         let rt = self.rt_handle.clone();
         cx.spawn(async move |this, cx| {
             let res = rt.spawn(fetch_video_action_snapshot(db)).await;
             if let Ok(Ok((fav_ids, playlists, wl_ids))) = res {
                 let _ = this.update(cx, |view, cx| {
-                    if let Some(entry) = view.cards.get_mut(&instance_id) {
-                        if entry
-                            .related
-                            .video_actions
-                            .apply_load(seq, fav_ids, playlists, wl_ids)
-                        {
-                            cx.notify();
+                    let mut changed = false;
+                    for (id, seq) in related_seqs {
+                        if let Some(entry) = view.cards.get_mut(&id) {
+                            if entry.related.video_actions.apply_load(
+                                seq,
+                                fav_ids.clone(),
+                                playlists.clone(),
+                                wl_ids.clone(),
+                            ) {
+                                changed = true;
+                            }
                         }
+                    }
+                    if let Some(seq) = feed_seq {
+                        if view.feed.video_actions.apply_load(
+                            seq,
+                            fav_ids.clone(),
+                            playlists.clone(),
+                            wl_ids.clone(),
+                        ) {
+                            changed = true;
+                        }
+                    }
+                    if let Some(seq) = search_seq {
+                        if view.search.session.video_actions.apply_load(
+                            seq,
+                            fav_ids.clone(),
+                            playlists.clone(),
+                            wl_ids.clone(),
+                        ) {
+                            changed = true;
+                        }
+                    }
+                    if let Some((seq, lists_req_before)) = library_seq {
+                        let can_replace_playlists = view.library.session.playlist.lists_req
+                            == lists_req_before
+                            && !view.library.session.playlist.list_reorder_busy;
+                        let playlists_to_apply = if can_replace_playlists {
+                            playlists.clone()
+                        } else {
+                            view.library.session.video_actions.playlists.clone()
+                        };
+                        if view.library.session.video_actions.apply_load(
+                            seq,
+                            fav_ids,
+                            playlists_to_apply,
+                            wl_ids,
+                        ) {
+                            if can_replace_playlists {
+                                view.library.session.playlist.lists_snapshot_seq = view
+                                    .library
+                                    .session
+                                    .playlist
+                                    .lists_snapshot_seq
+                                    .wrapping_add(1);
+                                view.reconcile_playlists_snapshot(&playlists, cx);
+                            }
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        cx.notify();
                     }
                 });
             }
@@ -1272,40 +1346,40 @@ impl ShellView {
                     Ok(Ok(removed_snapshot)) => {
                         let next_faved = !currently_faved;
                         let _ = source;
-                        let mut resync_ids = Vec::new();
-                        for (&id, card) in &mut view.cards {
-                            if card.related.open
-                                && card.related.video_actions.on_fav_change(&vid, next_faved)
-                            {
-                                resync_ids.push(id);
-                            }
-                        }
-                        for id in resync_ids {
-                            view.refresh_related_video_actions(id, cx);
-                        }
-                        if (view.feed.initialized || view.active_tab == NavTab::Feed)
-                            && view.feed.video_actions.on_fav_change(&vid, next_faved)
-                        {
-                            view.refresh_feed_video_actions(cx);
-                        }
-                        if (view.search.session.initialized || view.active_tab == NavTab::Search)
+                        let resync_ids: Vec<u32> = view
+                            .cards
+                            .iter_mut()
+                            .filter_map(|(&id, card)| {
+                                (card.related.open
+                                    && card.related.video_actions.on_fav_change(&vid, next_faved))
+                                .then_some(id)
+                            })
+                            .collect();
+                        let need_feed = (view.feed.initialized || view.active_tab == NavTab::Feed)
+                            && view.feed.video_actions.on_fav_change(&vid, next_faved);
+                        let need_search = (view.search.session.initialized
+                            || view.active_tab == NavTab::Search)
                             && view
                                 .search
                                 .session
                                 .video_actions
-                                .on_fav_change(&vid, next_faved)
-                        {
-                            view.refresh_search_video_actions(cx);
-                        }
-                        if view.library.session.initialized || view.active_tab == NavTab::Library {
-                            if view
+                                .on_fav_change(&vid, next_faved);
+                        let lib_active =
+                            view.library.session.initialized || view.active_tab == NavTab::Library;
+                        let need_lib = lib_active
+                            && view
                                 .library
                                 .session
                                 .video_actions
-                                .on_fav_change(&vid, next_faved)
-                            {
-                                view.refresh_library_video_actions(cx);
-                            }
+                                .on_fav_change(&vid, next_faved);
+                        view.refresh_video_action_snapshots(
+                            resync_ids,
+                            need_feed,
+                            need_search,
+                            need_lib,
+                            cx,
+                        );
+                        if lib_active {
                             if next_faved {
                                 view.library_load_favorites(cx);
                             } else {
@@ -1395,31 +1469,32 @@ impl ShellView {
                 view.fav_in_flight.remove(&vid);
                 match res {
                     Ok(Ok(())) => {
-                        let mut resync_ids = Vec::new();
-                        for (&id, card) in &mut view.cards {
-                            if card.related.open
-                                && card.related.video_actions.on_fav_change(&vid, true)
-                            {
-                                resync_ids.push(id);
-                            }
-                        }
-                        for id in resync_ids {
-                            view.refresh_related_video_actions(id, cx);
-                        }
-                        if (view.feed.initialized || view.active_tab == NavTab::Feed)
-                            && view.feed.video_actions.on_fav_change(&vid, true)
-                        {
-                            view.refresh_feed_video_actions(cx);
-                        }
-                        if (view.search.session.initialized || view.active_tab == NavTab::Search)
-                            && view.search.session.video_actions.on_fav_change(&vid, true)
-                        {
-                            view.refresh_search_video_actions(cx);
-                        }
-                        if view.library.session.initialized || view.active_tab == NavTab::Library {
-                            if view.library.session.video_actions.on_fav_change(&vid, true) {
-                                view.refresh_library_video_actions(cx);
-                            }
+                        let resync_ids: Vec<u32> = view
+                            .cards
+                            .iter_mut()
+                            .filter_map(|(&id, card)| {
+                                (card.related.open
+                                    && card.related.video_actions.on_fav_change(&vid, true))
+                                .then_some(id)
+                            })
+                            .collect();
+                        let need_feed = (view.feed.initialized || view.active_tab == NavTab::Feed)
+                            && view.feed.video_actions.on_fav_change(&vid, true);
+                        let need_search = (view.search.session.initialized
+                            || view.active_tab == NavTab::Search)
+                            && view.search.session.video_actions.on_fav_change(&vid, true);
+                        let lib_active =
+                            view.library.session.initialized || view.active_tab == NavTab::Library;
+                        let need_lib = lib_active
+                            && view.library.session.video_actions.on_fav_change(&vid, true);
+                        view.refresh_video_action_snapshots(
+                            resync_ids,
+                            need_feed,
+                            need_search,
+                            need_lib,
+                            cx,
+                        );
+                        if lib_active {
                             view.library_load_favorites(cx);
                             if !normalize_library_search_query(&view.library.session.search_query)
                                 .is_empty()
@@ -1488,43 +1563,43 @@ impl ShellView {
                     Ok(Ok(())) => {
                         let next_wl = !currently_watch_later;
                         let _ = source;
-                        let mut resync_ids = Vec::new();
-                        for (&id, card) in &mut view.cards {
-                            if card.related.open
-                                && card
-                                    .related
-                                    .video_actions
-                                    .on_watch_later_change(&vid, next_wl)
-                            {
-                                resync_ids.push(id);
-                            }
-                        }
-                        for id in resync_ids {
-                            view.refresh_related_video_actions(id, cx);
-                        }
-                        if (view.feed.initialized || view.active_tab == NavTab::Feed)
-                            && view.feed.video_actions.on_watch_later_change(&vid, next_wl)
-                        {
-                            view.refresh_feed_video_actions(cx);
-                        }
-                        if (view.search.session.initialized || view.active_tab == NavTab::Search)
+                        let resync_ids: Vec<u32> = view
+                            .cards
+                            .iter_mut()
+                            .filter_map(|(&id, card)| {
+                                (card.related.open
+                                    && card
+                                        .related
+                                        .video_actions
+                                        .on_watch_later_change(&vid, next_wl))
+                                .then_some(id)
+                            })
+                            .collect();
+                        let need_feed = (view.feed.initialized || view.active_tab == NavTab::Feed)
+                            && view.feed.video_actions.on_watch_later_change(&vid, next_wl);
+                        let need_search = (view.search.session.initialized
+                            || view.active_tab == NavTab::Search)
                             && view
                                 .search
                                 .session
                                 .video_actions
-                                .on_watch_later_change(&vid, next_wl)
-                        {
-                            view.refresh_search_video_actions(cx);
-                        }
-                        if view.library.session.initialized || view.active_tab == NavTab::Library {
-                            if view
+                                .on_watch_later_change(&vid, next_wl);
+                        let lib_active =
+                            view.library.session.initialized || view.active_tab == NavTab::Library;
+                        let need_lib = lib_active
+                            && view
                                 .library
                                 .session
                                 .video_actions
-                                .on_watch_later_change(&vid, next_wl)
-                            {
-                                view.refresh_library_video_actions(cx);
-                            }
+                                .on_watch_later_change(&vid, next_wl);
+                        view.refresh_video_action_snapshots(
+                            resync_ids,
+                            need_feed,
+                            need_search,
+                            need_lib,
+                            cx,
+                        );
+                        if lib_active {
                             if next_wl {
                                 view.library_load_watch_later(cx);
                             } else {
@@ -1878,19 +1953,11 @@ impl ShellView {
             .filter(|(_, e)| e.related.open && e.related.video_actions.on_playlist_added())
             .map(|(&id, _)| id)
             .collect();
-        for id in resync_ids {
-            self.refresh_related_video_actions(id, cx);
-        }
-        if (self.feed.initialized || self.active_tab == NavTab::Feed)
-            && self.feed.video_actions.on_playlist_added()
-        {
-            self.refresh_feed_video_actions(cx);
-        }
-        if (self.search.session.initialized || self.active_tab == NavTab::Search)
-            && self.search.session.video_actions.on_playlist_added()
-        {
-            self.refresh_search_video_actions(cx);
-        }
+        let need_feed = (self.feed.initialized || self.active_tab == NavTab::Feed)
+            && self.feed.video_actions.on_playlist_added();
+        let need_search = (self.search.session.initialized || self.active_tab == NavTab::Search)
+            && self.search.session.video_actions.on_playlist_added();
+        self.refresh_video_action_snapshots(resync_ids, need_feed, need_search, false, cx);
         if self.library.session.initialized || self.active_tab == NavTab::Library {
             self.library_on_playlist_item_added(playlist_id, cx);
         }

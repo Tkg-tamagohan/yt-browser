@@ -1,6 +1,5 @@
 //! 検索画面 `/search` 非同期ハンドラ・横断同期・コールバック配線・描画。
 
-use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -453,8 +452,6 @@ impl ShellView {
                         }
                     }
 
-                    let waiting_ids: HashSet<String> =
-                        this.live_waits.iter().map(|w| w.video_id.clone()).collect();
                     let active_trigger =
                         this.context_menu
                             .target
@@ -468,7 +465,7 @@ impl ShellView {
                         state: &this.search,
                         image_cache: &this.image_cache,
                         thumbs: &this.thumbs,
-                        waiting_ids: &waiting_ids,
+                        waiting_ids: &this.live_wait_ids,
                         active_menu_trigger_key: active_trigger,
                         selected_video_id: selected_vid.as_deref(),
                         metrics: this.density.metrics(),

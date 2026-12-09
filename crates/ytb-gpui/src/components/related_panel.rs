@@ -177,7 +177,7 @@ pub fn render_related_panel(
         .gap_0p5();
 
     for (idx, item) in state.items.iter().enumerate() {
-        let vref = video_ref_from_search(item);
+        let vref = Rc::new(video_ref_from_search(item));
         let vid = item.video_id.clone();
         let faved = state.video_actions.is_faved(&vid);
         let watch_later = state.video_actions.is_watch_later(&vid);
@@ -197,21 +197,21 @@ pub fn render_related_panel(
         let vid_btn = vid.clone();
 
         let on_ctx = Rc::clone(&callbacks.on_open_context_menu);
-        let vref_ctx = vref.clone();
+        let vref_ctx = Rc::clone(&vref);
 
         let on_fav = Rc::clone(&callbacks.on_toggle_fav);
-        let vref_fav = vref.clone();
+        let vref_fav = Rc::clone(&vref);
         let on_pl_menu = Rc::clone(&callbacks.on_toggle_playlist_menu);
-        let vref_pl = vref.clone();
+        let vref_pl = Rc::clone(&vref);
         let trigger_for_menu = trigger_key.clone();
         let on_wl = Rc::clone(&callbacks.on_toggle_watch_later);
-        let vref_wl = vref.clone();
+        let vref_wl = Rc::clone(&vref);
         let on_qadd = Rc::clone(&callbacks.on_queue_add);
-        let vref_qadd = vref.clone();
+        let vref_qadd = Rc::clone(&vref);
         let on_qnext = Rc::clone(&callbacks.on_queue_play_next);
-        let vref_qnext = vref.clone();
+        let vref_qnext = Rc::clone(&vref);
         let on_lw = Rc::clone(&callbacks.on_toggle_live_wait);
-        let vref_lw = vref.clone();
+        let vref_lw = vref;
 
         let mut actions_el = div()
             .flex()
@@ -252,19 +252,21 @@ pub fn render_related_panel(
                 lang,
             },
             VideoActionsCallbacks {
-                on_toggle_fav: Box::new(move |_, win, cx| on_fav(vref_fav.clone(), faved, win, cx)),
+                on_toggle_fav: Box::new(move |_, win, cx| {
+                    on_fav((*vref_fav).clone(), faved, win, cx)
+                }),
                 on_toggle_playlist_menu: Box::new(move |x, y, win, cx| {
-                    on_pl_menu(trigger_for_menu.clone(), vref_pl.clone(), x, y, win, cx);
+                    on_pl_menu(trigger_for_menu.clone(), (*vref_pl).clone(), x, y, win, cx);
                 }),
                 on_toggle_watch_later: Box::new(move |_, win, cx| {
-                    on_wl(vref_wl.clone(), watch_later, win, cx);
+                    on_wl((*vref_wl).clone(), watch_later, win, cx);
                 }),
-                on_queue_add: Box::new(move |_, win, cx| on_qadd(vref_qadd.clone(), win, cx)),
+                on_queue_add: Box::new(move |_, win, cx| on_qadd((*vref_qadd).clone(), win, cx)),
                 on_queue_play_next: Box::new(move |_, win, cx| {
-                    on_qnext(vref_qnext.clone(), win, cx);
+                    on_qnext((*vref_qnext).clone(), win, cx);
                 }),
                 on_toggle_live_wait: Some(Box::new(move |_, win, cx| {
-                    on_lw(vref_lw.clone(), waiting, win, cx);
+                    on_lw((*vref_lw).clone(), waiting, win, cx);
                 })),
             },
         ));
@@ -294,7 +296,7 @@ pub fn render_related_panel(
                 })),
                 on_context_menu: Some(Box::new(move |ev, win, cx| {
                     on_ctx(
-                        vref_ctx.clone(),
+                        (*vref_ctx).clone(),
                         f32::from(ev.position.x),
                         f32::from(ev.position.y),
                         win,

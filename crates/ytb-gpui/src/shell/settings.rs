@@ -364,6 +364,7 @@ impl ShellView {
             let mut committed_quality: Option<String> = None;
             let mut ytapi_committed = false;
             let mut aborted_by_import = false;
+            let mut any_committed = false;
 
             for op in ops {
                 let mut still_valid = false;
@@ -409,7 +410,7 @@ impl ShellView {
                         let committed = op.committed;
                         let pending_q_on_commit =
                             is_quality.then(|| quality_to_apply.clone()).flatten();
-                        let _ = this.update(cx, |view, cx| {
+                        let _ = this.update(cx, |view, _cx| {
                             if !should_continue_settings_save(
                                 save_import_gen,
                                 view.settings.mgmt.import_gen,
@@ -424,8 +425,7 @@ impl ShellView {
                             if let Some(pq) = pending_q_on_commit {
                                 view.settings.pending_quality_apply = Some(pq);
                             }
-                            view.settings.sync_inputs_from_form(cx);
-                            cx.notify();
+                            any_committed = true;
                         });
                         if aborted_by_import {
                             break;
@@ -456,6 +456,20 @@ impl ShellView {
                         break;
                     }
                 }
+            }
+
+            if any_committed && !aborted_by_import {
+                let _ = this.update(cx, |view, cx| {
+                    if !should_continue_settings_save(
+                        save_import_gen,
+                        view.settings.mgmt.import_gen,
+                    ) {
+                        aborted_by_import = true;
+                        return;
+                    }
+                    view.settings.sync_inputs_from_form(cx);
+                    cx.notify();
+                });
             }
 
             // 画質式を保存または前回部分失敗分が残っている場合は、個別画質指定済みを除いた稼働中インスタンスへ即時適用する

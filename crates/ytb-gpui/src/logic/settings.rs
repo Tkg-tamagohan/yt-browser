@@ -456,17 +456,24 @@ pub fn section_matches(query: &str, labels: &[String]) -> bool {
     labels.iter().any(|label| label.to_lowercase().contains(&q))
 }
 
-/// 絞り込みクエリに一致する節 ID 集合を返す（空・空白のみなら全 14 節）。
+/// 絞り込みクエリに一致する節 ID 集合を返す（空・空白のみなら全 21 節）。
 pub fn filter_section_ids(query: &str, lang: Language) -> BTreeSet<SettingsSectionId> {
+    let q = query.trim();
+    if q.is_empty() {
+        return SETTINGS_SECTION_DEFS.iter().map(|def| def.id).collect();
+    }
+    let q_lower = q.to_lowercase();
     let mut visible = BTreeSet::new();
     for def in SETTINGS_SECTION_DEFS {
-        let mut labels: Vec<String> = def
+        let hit = def
             .label_keys
             .iter()
-            .map(|k| t(lang, k).to_string())
-            .collect();
-        labels.extend(def.extra_labels.iter().map(|s| (*s).to_string()));
-        if section_matches(query, &labels) {
+            .any(|k| t(lang, k).to_lowercase().contains(&q_lower))
+            || def
+                .extra_labels
+                .iter()
+                .any(|s| s.to_lowercase().contains(&q_lower));
+        if hit {
             visible.insert(def.id);
         }
     }
@@ -908,8 +915,8 @@ pub fn diff_settings_form_state(
 
     let push_toggle = |items: &mut Vec<SettingsChangeItem>,
                        id: &str,
-                       section: &str,
-                       field: &str,
+                       section: &'static str,
+                       field: &'static str,
                        prev: bool,
                        curr: bool| {
         if prev != curr {
@@ -926,8 +933,8 @@ pub fn diff_settings_form_state(
 
     let push_select = |items: &mut Vec<SettingsChangeItem>,
                        id: &str,
-                       section: &str,
-                       field: &str,
+                       section: &'static str,
+                       field: &'static str,
                        prev: &str,
                        curr: &str,
                        fmt: &dyn Fn(&str) -> String| {
@@ -945,8 +952,8 @@ pub fn diff_settings_form_state(
 
     let push_trimmed = |items: &mut Vec<SettingsChangeItem>,
                         id: &str,
-                        section: &str,
-                        field: &str,
+                        section: &'static str,
+                        field: &'static str,
                         prev: &str,
                         curr: &str,
                         fmt: &dyn Fn(&str, bool) -> String| {
@@ -1363,7 +1370,7 @@ pub fn diff_settings_form_state(
 fn push_masked_secret(
     items: &mut Vec<SettingsChangeItem>,
     id: &str,
-    field: &str,
+    field: &'static str,
     saved: &str,
     current: &str,
     lang: Language,

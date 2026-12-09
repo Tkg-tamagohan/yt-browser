@@ -540,18 +540,16 @@ pub fn should_show_empty_load_more(item_count: usize, feed_has_more: bool) -> bo
 pub fn filter_channels_by_category(
     channels: &[Channel],
     chan_cat_filter: Option<i64>,
-) -> Vec<Channel> {
+) -> Vec<&Channel> {
     match chan_cat_filter {
-        None => channels.to_vec(),
+        None => channels.iter().collect(),
         Some(0) => channels
             .iter()
             .filter(|c| c.category_id.is_none())
-            .cloned()
             .collect(),
         Some(id) => channels
             .iter()
             .filter(|c| c.category_id == Some(id))
-            .cloned()
             .collect(),
     }
 }
