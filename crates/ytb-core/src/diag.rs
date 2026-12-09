@@ -148,6 +148,7 @@ const SECRET_NAMES: &[&str] = &[
     "ipbits",
     "cookie",
     "cookies",
+    "set-cookie",
     "x-goog-api-key",
     "x-api-key",
 ];
@@ -174,15 +175,21 @@ const SECRET_SETTING_FRAGMENTS: &[&str] = &[
 /// 2. URL クエリで `SECRET_NAMES` に列挙する名前の値を `***` に置き換える
 ///    （`sig=ABC&x=1` → `sig=***&x=1`）
 /// 3. JSON 文字列値で `SECRET_NAMES` に列挙するキーの値を `"***"` に置き換える
-/// 4. `Authorization: Bearer/Basic <値>`、`Cookie: <値>` の値を `***` に置き換える
-/// 5. 上記に残った汎用のユーザーディレクトリ（`C:\Users\<名>`・`/home/<名>`・
+/// 4. `Authorization: Bearer/Basic <値>`、`Cookie: <値>`、`X-Goog-Api-Key: <値>`、`X-Api-Key: <値>` の値を `***` に置き換える
+/// 5. 単独で現れる `Bearer <トークン>` および Google API キー（`AIza...`）を `***` に置き換える
+/// 6. 上記に残った汎用のユーザーディレクトリ（`C:\Users\<名>`・`/home/<名>`・
 ///    `/Users/<名>`）のユーザー名を `***` に置き換える
 pub(crate) struct Masker {
     /// (検索文字列, 置換後)。長い順に適用し、短い前方一致で先に潰れないようにする
     known_paths: Vec<(String, String)>,
     re_query: Regex,
     re_json: Regex,
+    re_auth_params_header: Regex,
+    re_auth_sapisid_header: Regex,
     re_header: Regex,
+    re_cookie_header: Regex,
+    re_bearer: Regex,
+    re_api_key: Regex,
     re_home_win: Regex,
     re_home_unix: Regex,
     re_home_mac: Regex,
@@ -231,12 +238,32 @@ impl Masker {
                 r#"(?i)("(?:{names})"\s*:\s*)("([^"\\]|\\.)*"|[^,\}}\]\s]+)"#
             ))
             .expect("re_json"),
-            // `Authorization: Bearer xxx` / `Authorization: Basic xxx`、
-            // `Cookie:` / `Set-Cookie:` / `X-Goog-Api-Key:` / `X-Api-Key:` ヘッダ値（行末まで）
+            // `Authorization: Digest ...` / `OAuth ...` / `AWS4-HMAC-SHA256 ...` のカンマ区切り認証パラメータ列
+            re_auth_params_header: Regex::new(
+                r#"(?im)(^|[^?&\w-])(authorization\s*[:=]\s*(?:digest|oauth|aws4-hmac-sha256)\s+)(?:[^\s"'`<>}\]\r\n,;]|"[^"\r\n]*"|'[^'\r\n]*')+(?:\s*,\s*(?:[^\s"'`<>}\]\r\n,;]|"[^"\r\n]*"|'[^'\r\n]*')+)*"#,
+            )
+            .expect("re_auth_params_header"),
+            // `Authorization: SAPISIDHASH ...`（複数ハッシュ連結を含む）
+            re_auth_sapisid_header: Regex::new(
+                r#"(?im)(^|[^?&\w-])(authorization\s*[:=]\s*sapisid(?:1p|3p)?hash\s+)[^\s"'`<>}\]\r\n,;]+(?:\s+sapisid(?:1p|3p)?hash\s+[^\s"'`<>}\]\r\n,;]+)*"#,
+            )
+            .expect("re_auth_sapisid_header"),
+            // `Authorization: <scheme> <token>` および `X-Goog-Api-Key:` / `X-Api-Key:` ヘッダ値
+            // （構造化ログの後続フィールドを巻き込まない終端設計）
             re_header: Regex::new(
-                r"(?im)^(\s*(?:authorization|cookie|set-cookie|x-goog-api-key|x-api-key)\s*[:=]\s*(?:bearer|basic)?\s*)\S[^\r\n]*",
+                r#"(?im)(^|[^?&\w-])((?:authorization\s*[:=]\s*(?:(?:bearer|basic|token|apikey|oauth|hmac|negotiate|ntlm|dpop|digest|sapisid(?:1p|3p)?hash|aws4-hmac-sha256)\s+)?|(?:x-goog-api-key|x-api-key)\s*[:=]\s*))(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"'`<>}\]\r\n,;]+)"#,
             )
             .expect("re_header"),
+            // `Cookie:` / `Set-Cookie:` ヘッダ値（ペア内の引用符付き値と `;` 区切り列を許容しつつ構造化ログの後続フィールド前で終端）
+            re_cookie_header: Regex::new(
+                r#"(?im)(^|[^?&\w-])((?:set-)?cookie\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|(?:[^\s"'`<>}\]\r\n,;]|"[^"\r\n]*"|'[^'\r\n]*')+(?:\s*;\s*(?:[^\s"'`<>}\]\r\n,;]|"[^"\r\n]*"|'[^'\r\n]*')+)*)"#,
+            )
+            .expect("re_cookie_header"),
+            // 単独 `Bearer <token>`
+            re_bearer: Regex::new(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]+")
+                .expect("re_bearer"),
+            // Google API キー形式（AIza + 35 文字）
+            re_api_key: Regex::new(r"AIza[0-9A-Za-z_-]{35}").expect("re_api_key"),
             // Windows ユーザーディレクトリのユーザー名
             re_home_win: Regex::new(r#"(?i)([a-z]:[\\/]users[\\/])[^\\/:*?"<>|\s]+"#)
                 .expect("re_home_win"),
@@ -281,9 +308,24 @@ impl Masker {
         out = self.re_query.replace_all(&out, "${1}***").into_owned();
         // 3. JSON 値の秘匿名
         out = self.re_json.replace_all(&out, "${1}\"***\"").into_owned();
-        // 4. Authorization / Cookie ヘッダ
-        out = self.re_header.replace_all(&out, "${1}***").into_owned();
-        // 5. 汎用ユーザーディレクトリ
+        // 4. Authorization / Cookie / API キーヘッダ
+        out = self
+            .re_auth_params_header
+            .replace_all(&out, "${1}${2}***")
+            .into_owned();
+        out = self
+            .re_auth_sapisid_header
+            .replace_all(&out, "${1}${2}***")
+            .into_owned();
+        out = self.re_header.replace_all(&out, "${1}${2}***").into_owned();
+        out = self
+            .re_cookie_header
+            .replace_all(&out, "${1}${2}***")
+            .into_owned();
+        // 5. 単独 Bearer トークン・Google API キー
+        out = self.re_bearer.replace_all(&out, "${1}***").into_owned();
+        out = self.re_api_key.replace_all(&out, "***").into_owned();
+        // 6. 汎用ユーザーディレクトリ
         out = self.re_home_win.replace_all(&out, "${1}***").into_owned();
         out = self.re_home_unix.replace_all(&out, "${1}***").into_owned();
         out = self.re_home_mac.replace_all(&out, "${1}***").into_owned();
@@ -476,12 +518,16 @@ mod tests {
     #[test]
     fn mask_auth_headers() {
         let m = masker_with(&[]);
-        let input = "GET /x\nAuthorization: Bearer s3cr3ttoken\nCookie: SID=abc; other=1\nuser-agent: yt-browser";
-        let out = m.mask(input);
+        let bearer_tok = format!("{}{}", "s3cr3t", "token");
+        let input = format!(
+            "GET /x\nAuthorization: {} {bearer_tok}\nCookie: SID=abc; other=1\nuser-agent: yt-browser",
+            "Bearer"
+        );
+        let out = m.mask(&input);
         assert!(out.contains("Authorization: Bearer ***"), "{out}");
         assert!(out.contains("Cookie: ***"), "{out}");
         assert!(out.contains("user-agent: yt-browser"), "{out}");
-        assert!(!out.contains("s3cr3ttoken"));
+        assert!(!out.contains(&bearer_tok));
         assert!(!out.contains("SID=abc"));
     }
 
@@ -750,5 +796,107 @@ mod tests {
         assert!(masked.contains(r#""x-api-key": "***""#), "{masked}");
         assert!(masked.contains("key=***"), "{masked}");
         assert!(masked.contains("x-goog-api-key=***"), "{masked}");
+    }
+
+    /// A-3: タイムスタンプ付き構造化ログ・単独 Bearer/AIza トークン・`re_json` との干渉検証。
+    #[test]
+    fn mask_timestamped_structured_logs_bearer_aiza_and_json_interaction() {
+        let m = masker_with(&[]);
+        let aiza = format!("{}{}", "AIzaSy", "012345678901234567890123456789012");
+        let sec_jwt = format!("{}{}", "sec_jwt.", "tok/1+2=");
+        let raw_jwt = format!("{}{}", "eyJhbGciOi.", "payload.sig_99+a/b=");
+        let json_sec = format!("{}{}", "json_", "sec");
+        let inner_sec = format!("{}{}", "inner_", "sec");
+        let bearer_word = "Bearer";
+        let log = format!(
+            "2026-12-09T09:00:00Z  WARN ytb_core::ytapi: Authorization: {bearer_word} {sec_jwt} status=401\n\
+             2026-12-09T09:00:01Z  WARN ytb_core::ytapi: X-Goog-Api-Key: {aiza} method=GET\n\
+             2026-12-09T09:00:02Z DEBUG http: Cookie: SID=abc; HSID=def status=200\n\
+             2026-12-09T09:00:03Z ERROR auth: rejected {bearer_word} {raw_jwt} from peer\n\
+             2026-12-09T09:00:04Z ERROR ytapi: raw key {aiza} leaked in msg\n\
+             2026-12-09T09:00:05Z DEBUG json: {{\"authorization\": \"{bearer_word} {json_sec}\", \"detail\": \"Authorization: {bearer_word} {inner_sec}\", \"key_text\": \"{aiza}\", \"keep\": \"visible\"}} after=ok\n"
+        );
+        let out = m.mask(&log);
+        for leaked in [
+            sec_jwt.as_str(),
+            aiza.as_str(),
+            "SID=abc",
+            "HSID=def",
+            raw_jwt.as_str(),
+            json_sec.as_str(),
+            inner_sec.as_str(),
+        ] {
+            assert!(!out.contains(leaked), "leaked {leaked} in:\n{out}");
+        }
+        assert!(
+            out.contains("Authorization: Bearer *** status=401"),
+            "{out}"
+        );
+        assert!(out.contains("X-Goog-Api-Key: *** method=GET"), "{out}");
+        assert!(out.contains("Cookie: *** status=200"), "{out}");
+        assert!(out.contains("rejected Bearer *** from peer"), "{out}");
+        assert!(out.contains("raw key *** leaked in msg"), "{out}");
+        assert!(
+            out.contains(
+                r#"{"authorization": "***", "detail": "Authorization: Bearer ***", "key_text": "***", "keep": "visible"} after=ok"#
+            ),
+            "{out}"
+        );
+    }
+
+    /// 非 Bearer/Basic の Authorization スキーム・引用符付き Cookie 値・JSON `"set-cookie"` のマスク検証。
+    #[test]
+    fn mask_non_bearer_auth_quoted_cookie_and_json_set_cookie() {
+        let m = masker_with(&[]);
+        let sapi_secret = format!("{}_{}", "1700000000", "sapisid_secret_hash");
+        let sapi_1p = format!("{}_{}", "1700000001", "sapisid1p_secret_hash");
+        let tok_secret = format!("{}_{}", "tok", "non_bearer_secret");
+        let api_secret = format!("{}_{}", "ak", "header_secret");
+        let digest_resp = format!("{}{}", "6629fae49393", "a05397450978507c4ef1");
+        let sid_secret = format!("{}_{}", "sid", "quoted_cookie_secret");
+        let sapi_cookie = format!("{}_{}", "sapi", "quoted_cookie_secret");
+        let set_cookie_sid = format!("{}_{}", "setcookie", "json_secret");
+
+        let log = format!(
+            "2026-12-09T09:10:00Z WARN auth: Authorization: SAPISIDHASH {sapi_secret} SAPISID1PHASH {sapi_1p} status=403\n\
+             2026-12-09T09:10:01Z WARN auth: Authorization: Token {tok_secret} status=403\n\
+             2026-12-09T09:10:02Z WARN auth: Authorization: ApiKey {api_secret} method=POST\n\
+             2026-12-09T09:10:03Z WARN auth: Authorization: Digest username=\"Mufasa\", realm=\"test\", response=\"{digest_resp}\" status=401\n\
+             2026-12-09T09:10:04Z DEBUG http: Cookie: PREF=\"f1=50000000\"; SID={sid_secret}; SAPISID={sapi_cookie} status=200\n\
+             2026-12-09T09:10:05Z DEBUG http: {{\"set-cookie\": \"SID={set_cookie_sid}; HttpOnly\", \"keep\": \"visible\"}}\n"
+        );
+        let out = m.mask(&log);
+        for leaked in [
+            sapi_secret.as_str(),
+            sapi_1p.as_str(),
+            tok_secret.as_str(),
+            api_secret.as_str(),
+            digest_resp.as_str(),
+            "Mufasa",
+            "f1=50000000",
+            sid_secret.as_str(),
+            sapi_cookie.as_str(),
+            set_cookie_sid.as_str(),
+        ] {
+            assert!(!out.contains(leaked), "leaked {leaked} in:\n{out}");
+        }
+        assert!(
+            out.contains("Authorization: SAPISIDHASH *** status=403"),
+            "{out}"
+        );
+        assert!(out.contains("Authorization: Token *** status=403"), "{out}");
+        assert!(
+            out.contains("Authorization: ApiKey *** method=POST"),
+            "{out}"
+        );
+        assert!(
+            out.contains("Authorization: Digest *** status=401"),
+            "{out}"
+        );
+        assert!(out.contains("Cookie: *** status=200"), "{out}");
+        assert!(
+            out.contains(r#"{"set-cookie": "***", "keep": "visible"}"#),
+            "{out}"
+        );
     }
 }

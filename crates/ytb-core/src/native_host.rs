@@ -42,6 +42,9 @@ pub const EXTENSION_ID: &str = "hmfhiknpeefgjdmkjoofahdpkflfnkdl";
 /// 受け取るメッセージの上限。要求は URL 1 本なので小さく抑える。
 const MAX_MESSAGE_LEN: u32 = 64 * 1024;
 
+/// ローカル IPC リスナーの最大同時クライアント処理数（CWE-400 対策）。
+const MAX_IPC_CONCURRENT_CLIENTS: usize = 16;
+
 /// 本体プロセスとのローカル IPC に使うエンドポイント名（Windows 名前付きパイプ）。
 #[cfg(windows)]
 pub const LOCAL_IPC_PIPE: &str = r"\\.\pipe\io.github.tkg-tamagohan.yt-browser-nm-ipc";
@@ -287,7 +290,7 @@ where
 {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
-    let mut limited = BufReader::new(reader.take(u64::from(MAX_MESSAGE_LEN)));
+    let mut limited = BufReader::new(reader.take(u64::from(MAX_MESSAGE_LEN) + 1));
     let mut line = String::new();
     let res = tokio::time::timeout(
         std::time::Duration::from_secs(2),
@@ -295,11 +298,20 @@ where
     )
     .await;
     if let Ok(Ok(n)) = res {
-        if n > 0 {
-            let trimmed = line.trim();
-            if crate::deep_link::is_app_url(trimmed) {
-                on_url(trimmed.to_owned());
-            }
+        if n == 0 {
+            return;
+        }
+        if n > MAX_MESSAGE_LEN as usize || !line.ends_with('\n') {
+            tracing::warn!(
+                bytes = n,
+                has_newline = line.ends_with('\n'),
+                "ローカル IPC メッセージが上限超過または改行欠如のため破棄"
+            );
+            return;
+        }
+        let trimmed = line.trim();
+        if crate::deep_link::is_app_url(trimmed) {
+            on_url(trimmed.to_owned());
         }
     }
 }
@@ -310,6 +322,7 @@ async fn run_ipc_listener(
     on_url: IpcUrlHandler,
     ready: Option<tokio::sync::oneshot::Sender<io::Result<()>>>,
 ) {
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_IPC_CONCURRENT_CLIENTS));
     match endpoint {
         #[cfg(windows)]
         IpcEndpoint::WindowsPipe(pipe_name) => {
@@ -349,12 +362,23 @@ async fn run_ipc_listener(
                 {
                     Ok(s) => s,
                     Err(e) => {
-                        spawn(Box::pin(handle_ipc_client(connected, client_url)));
+                        if let Ok(permit) = sem.clone().acquire_owned().await {
+                            spawn(Box::pin(async move {
+                                let _permit = permit;
+                                handle_ipc_client(connected, client_url).await;
+                            }));
+                        }
                         tracing::warn!(error = %e, "ローカル IPC 次インスタンスを作成できない");
                         break;
                     }
                 };
-                spawn(Box::pin(handle_ipc_client(connected, client_url)));
+                let Ok(permit) = sem.clone().acquire_owned().await else {
+                    break;
+                };
+                spawn(Box::pin(async move {
+                    let _permit = permit;
+                    handle_ipc_client(connected, client_url).await;
+                }));
             }
         }
         #[cfg(unix)]
@@ -389,10 +413,16 @@ async fn run_ipc_listener(
                 }
             };
             loop {
+                let Ok(permit) = sem.clone().acquire_owned().await else {
+                    break;
+                };
                 match listener.accept().await {
                     Ok((stream, _addr)) => {
                         let client_url = on_url.clone();
-                        spawn(Box::pin(handle_ipc_client(stream, client_url)));
+                        spawn(Box::pin(async move {
+                            let _permit = permit;
+                            handle_ipc_client(stream, client_url).await;
+                        }));
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, "ローカル IPC ソケットの接続待機に失敗");
@@ -403,7 +433,7 @@ async fn run_ipc_listener(
         }
         #[cfg(not(any(windows, unix)))]
         IpcEndpoint::Unsupported => {
-            let _ = (spawn, on_url);
+            let _ = (spawn, on_url, sem);
             if let Some(tx) = ready {
                 let _ = tx.send(Ok(()));
             }
@@ -538,7 +568,11 @@ struct Request {
 /// `url` が http(s) の URL として解析できるかだけを確かめる。
 /// 動画とプレイリストの振り分けは本体の `deeplink.svelte.ts` が行う。
 pub fn validate_url(raw: &str) -> bool {
-    match url::Url::parse(raw) {
+    let trimmed = raw.trim();
+    if trimmed.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    match url::Url::parse(trimmed) {
         Ok(u) => matches!(u.scheme(), "http" | "https") && u.host_str().is_some(),
         Err(_) => false,
     }
@@ -585,7 +619,7 @@ where
         };
     }
     let url = match req.url {
-        Some(u) => u,
+        Some(u) => u.trim().to_string(),
         // open / queue / playlist_add では url が必須。欠落は
         // 「url が文字列でない」と同じ invalid_message に揃える
         None => return Response::Error(ErrorCode::InvalidMessage),

@@ -1,0 +1,308 @@
+//! `src/app.css` の配色テーマ変数（`ui.theme`）と表示密度変数（`ui.density`）の Rust 実装。
+
+use gpui::{rgb, rgba, Hsla};
+
+/// DB 設定キー（Svelte 版 `ui-prefs.ts` と完全互換）。
+pub const SETTING_UI_THEME: &str = "ui.theme";
+pub const SETTING_UI_DENSITY: &str = "ui.density";
+
+/// ウィンドウ最小幅（px）。要件: 最小幅 600px を維持する。
+pub const MIN_WINDOW_WIDTH_PX: f32 = 600.0;
+pub const MIN_WINDOW_HEIGHT_PX: f32 = 420.0;
+
+/// `ui.theme` が取り得るテーマ指定。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+    System,
+}
+
+impl ThemeMode {
+    pub fn from_setting(raw: Option<&str>) -> Self {
+        match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("light") => Self::Light,
+            Some("system") => Self::System,
+            _ => Self::Dark,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+            Self::System => "system",
+        }
+    }
+
+    /// `System` を OS の明暗設定へ解決した実効テーマ種別を返す。
+    pub fn resolve(self, os_is_light: bool) -> ResolvedTheme {
+        match self {
+            Self::Dark => ResolvedTheme::Dark,
+            Self::Light => ResolvedTheme::Light,
+            Self::System => {
+                if os_is_light {
+                    ResolvedTheme::Light
+                } else {
+                    ResolvedTheme::Dark
+                }
+            }
+        }
+    }
+}
+
+/// 解決済みの配色種別。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResolvedTheme {
+    Dark,
+    Light,
+}
+
+/// `ui.density` が取り得る表示密度。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Density {
+    #[default]
+    Comfortable,
+    Compact,
+}
+
+impl Density {
+    pub fn from_setting(raw: Option<&str>) -> Self {
+        match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("compact") => Self::Compact,
+            _ => Self::Comfortable,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Comfortable => "comfortable",
+            Self::Compact => "compact",
+        }
+    }
+
+    pub fn metrics(self) -> DensityMetrics {
+        match self {
+            Self::Comfortable => DensityMetrics {
+                row_gap: 12.0,
+                row_pad_y: 10.0,
+                row_sub_margin_top: 4.0,
+                row_sub_margin_bottom: 8.0,
+                thumb_sm: 96.0,
+                thumb_md: 120.0,
+                thumb_lg: 160.0,
+                nav_height: 48.0,
+                list_row_height: 52.0,
+            },
+            Self::Compact => DensityMetrics {
+                row_gap: 8.0,
+                row_pad_y: 5.0,
+                row_sub_margin_top: 2.0,
+                row_sub_margin_bottom: 4.0,
+                thumb_sm: 72.0,
+                thumb_md: 90.0,
+                thumb_lg: 120.0,
+                nav_height: 44.0,
+                list_row_height: 36.0,
+            },
+        }
+    }
+}
+
+/// 表示密度に応じたレイアウト寸法（`src/app.css` の `--row-*` / `--thumb-*` に対応）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DensityMetrics {
+    pub row_gap: f32,
+    pub row_pad_y: f32,
+    pub row_sub_margin_top: f32,
+    pub row_sub_margin_bottom: f32,
+    pub thumb_sm: f32,
+    pub thumb_md: f32,
+    pub thumb_lg: f32,
+    pub nav_height: f32,
+    pub list_row_height: f32,
+}
+
+/// `src/app.css` の色トークン一式。
+#[derive(Clone, Copy, Debug)]
+pub struct Theme {
+    pub kind: ResolvedTheme,
+    pub bg: Hsla,
+    pub bg_panel: Hsla,
+    pub bg_deep: Hsla,
+    pub bg_inset: Hsla,
+    pub bg_raise: Hsla,
+    pub bg_button: Hsla,
+    pub bg_hover: Hsla,
+    pub bg_subtle: Hsla,
+    pub bg_notice: Hsla,
+    pub bg_superchat: Hsla,
+    pub bg_highlight: Hsla,
+    pub fg: Hsla,
+    pub fg_strong: Hsla,
+    pub fg_dim: Hsla,
+    pub fg_muted: Hsla,
+    pub border: Hsla,
+    pub border_row: Hsla,
+    pub accent: Hsla,
+    pub accent_strong: Hsla,
+    pub accent_bright: Hsla,
+    pub on_accent: Hsla,
+    pub warn: Hsla,
+    pub warn_soft: Hsla,
+    pub nav_active_fg: Hsla,
+    pub warn_band: Hsla,
+    pub on_warn: Hsla,
+    pub danger: Hsla,
+    pub danger_border: Hsla,
+    pub danger_soft: Hsla,
+    pub danger_soft_border: Hsla,
+    pub success: Hsla,
+    pub overlay: Hsla,
+    pub shadow: Hsla,
+}
+
+impl Theme {
+    pub fn from_mode(mode: ThemeMode) -> Self {
+        Self::from_resolved(mode.resolve(detect_os_light_theme()))
+    }
+
+    pub fn from_resolved(kind: ResolvedTheme) -> Self {
+        match kind {
+            ResolvedTheme::Dark => Self::dark(),
+            ResolvedTheme::Light => Self::light(),
+        }
+    }
+
+    pub fn dark() -> Self {
+        Self {
+            kind: ResolvedTheme::Dark,
+            bg: rgb(0x1a1b1e).into(),
+            bg_panel: rgb(0x202124).into(),
+            bg_deep: rgb(0x161719).into(),
+            bg_inset: rgb(0x26282c).into(),
+            bg_raise: rgb(0x303134).into(),
+            bg_button: rgb(0x2d2f33).into(),
+            bg_hover: rgb(0x3a3d42).into(),
+            bg_subtle: rgb(0x3c4043).into(),
+            bg_notice: rgb(0x263040).into(),
+            bg_superchat: rgb(0x3d2b1f).into(),
+            bg_highlight: rgb(0x4d4419).into(),
+            fg: rgb(0xe8e8e8).into(),
+            fg_strong: rgb(0xe8eaed).into(),
+            fg_dim: rgb(0xc8c9cc).into(),
+            fg_muted: rgb(0x9aa0a6).into(),
+            border: rgb(0x3c4043).into(),
+            border_row: rgb(0x2d2f33).into(),
+            accent: rgb(0x8ab4f8).into(),
+            accent_strong: rgb(0x7aa2f7).into(),
+            accent_bright: rgb(0xd5e0ff).into(),
+            on_accent: rgb(0x202124).into(),
+            warn: rgb(0xf9ab00).into(),
+            warn_soft: rgb(0xfdd663).into(),
+            nav_active_fg: rgb(0xfdd663).into(),
+            warn_band: rgba(0xf9ab0073).into(),
+            on_warn: rgb(0x202124).into(),
+            danger: rgb(0xff7b72).into(),
+            danger_border: rgb(0x7c3a3a).into(),
+            danger_soft: rgb(0xe0a0a0).into(),
+            danger_soft_border: rgb(0xb06060).into(),
+            success: rgb(0x7ee787).into(),
+            overlay: rgba(0x00000080).into(),
+            shadow: rgba(0x00000080).into(),
+        }
+    }
+
+    pub fn light() -> Self {
+        Self {
+            kind: ResolvedTheme::Light,
+            bg: rgb(0xffffff).into(),
+            bg_panel: rgb(0xf8f9fa).into(),
+            bg_deep: rgb(0xe8eaed).into(),
+            bg_inset: rgb(0xe8eaed).into(),
+            bg_raise: rgb(0xffffff).into(),
+            bg_button: rgb(0xf1f3f4).into(),
+            bg_hover: rgb(0xe8eaed).into(),
+            bg_subtle: rgb(0xe8eaed).into(),
+            bg_notice: rgb(0xe8f0fe).into(),
+            bg_superchat: rgb(0xfce8e6).into(),
+            bg_highlight: rgb(0xfef7e0).into(),
+            fg: rgb(0x202124).into(),
+            fg_strong: rgb(0x202124).into(),
+            fg_dim: rgb(0x3c4043).into(),
+            fg_muted: rgb(0x5f6368).into(),
+            border: rgb(0xdadce0).into(),
+            border_row: rgb(0xe8eaed).into(),
+            accent: rgb(0x1a73e8).into(),
+            accent_strong: rgb(0x1a73e8).into(),
+            accent_bright: rgb(0x185abc).into(),
+            on_accent: rgb(0xffffff).into(),
+            warn: rgb(0xe37400).into(),
+            warn_soft: rgb(0xe37400).into(),
+            nav_active_fg: rgb(0xb05d00).into(),
+            warn_band: rgba(0xf9ab0073).into(),
+            on_warn: rgb(0x202124).into(),
+            danger: rgb(0xd93025).into(),
+            danger_border: rgb(0xd93025).into(),
+            danger_soft: rgb(0xd93025).into(),
+            danger_soft_border: rgb(0xd93025).into(),
+            success: rgb(0x188038).into(),
+            overlay: rgba(0x00000080).into(),
+            shadow: rgba(0x0000004d).into(),
+        }
+    }
+}
+
+/// Windows のアプリ向け明色テーマ設定（`AppsUseLightTheme`）を読み取る。
+/// 取得できない場合はダーク（`false`）へフォールバックする。
+#[cfg(windows)]
+pub fn detect_os_light_theme() -> bool {
+    let key = windows_registry::CURRENT_USER
+        .open(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    match key {
+        Ok(k) => k
+            .get_u32("AppsUseLightTheme")
+            .map(|v| v != 0)
+            .unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+#[cfg(not(windows))]
+pub fn detect_os_light_theme() -> bool {
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_theme_mode_and_resolve() {
+        assert_eq!(ThemeMode::from_setting(None), ThemeMode::Dark);
+        assert_eq!(ThemeMode::from_setting(Some("dark")), ThemeMode::Dark);
+        assert_eq!(ThemeMode::from_setting(Some("light")), ThemeMode::Light);
+        assert_eq!(ThemeMode::from_setting(Some("system")), ThemeMode::System);
+        assert_eq!(ThemeMode::from_setting(Some("unknown")), ThemeMode::Dark);
+
+        assert_eq!(ThemeMode::System.resolve(true), ResolvedTheme::Light);
+        assert_eq!(ThemeMode::System.resolve(false), ResolvedTheme::Dark);
+    }
+
+    #[test]
+    fn parse_density_and_metrics() {
+        assert_eq!(Density::from_setting(None), Density::Comfortable);
+        assert_eq!(Density::from_setting(Some("compact")), Density::Compact);
+        assert_eq!(
+            Density::from_setting(Some("comfortable")),
+            Density::Comfortable
+        );
+
+        let comfy = Density::Comfortable.metrics();
+        let compact = Density::Compact.metrics();
+        assert_eq!(comfy.thumb_md, 120.0);
+        assert_eq!(compact.thumb_md, 90.0);
+        assert!(compact.row_pad_y < comfy.row_pad_y);
+    }
+}

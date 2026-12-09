@@ -1,7 +1,7 @@
 # yt-browser
 
 mpv による軽量な再生と、ローカル完結の購読、履歴、NG 管理を一体化した YouTube 専用ブラウザ（専ブラ）。
-対応 OS は Linux と Windows で、macOS は対象外。
+現在の配布対象 OS は Windows 10 / 11（GPUI ネイティブ版）で、macOS は対象外。Linux 配布は将来の Linux GPUI トラックで再追加予定。
 
 ## 主な機能
 
@@ -14,34 +14,36 @@ mpv による軽量な再生と、ローカル完結の購読、履歴、NG 管�
 - ライブラリ：視聴履歴（レジューム、検索とページング）、お気に入り、あとで見る、プレイリスト（取り込みと差分同期と並べ替え、任意 API キー設定時は公式 API 優先）、ライブラリ横断検索、視聴統計
 - 調整：画質、PiP の位置とサイズ、一括整列、起動ディスプレイ、初期速度と音量、HDR と mpv 引数、HW デコード、音声出力先、テーマ、表示密度、一覧幅、日英 UI 切替
 - 外部連携：ブラウザ拡張（Chrome や Edge などの Chromium 系）からの起動、再生位置引き継ぎ、キューやプレイリストへの追加、`yt-browser://` スキーム、Native Messaging
-- 更新と保守：AppImage と NSIS 版の GitHub Releases 自動更新、設定や購読のエクスポートとインポート、DB メンテナンス、診断情報 zip エクスポート、通知履歴
+- 更新と保守：Windows NSIS 版の GitHub Releases 自動更新（minisign 署名検証）、設定や購読のエクスポートとインポート、DB メンテナンス、診断情報 zip エクスポート、通知履歴
 
 機能ごとの詳細は [docs/features.md](docs/features.md) を参照。
 
 ## 開発環境
 
-- Rust（stable、1.100 以降。`src-tauri/.cargo/config.toml` の `global-min-publish-age` 適用に必要）、Node.js 24、pnpm
-- Tauri の Linux 依存：`libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev`
+- Rust（stable、1.100 以降。`.cargo/config.toml` の `global-min-publish-age` 適用に必要）
+- Python 3.10+（整合チェック・ビルド補助スクリプト用、標準ライブラリのみ）
+- Node.js 24+（Chrome 拡張 `extension/shared.test.js` の `node --test`・`node --check` 実行用、npm 依存なし）
 - 実行依存：mpv、yt-dlp（いずれも PATH から解決。配布物はアプリ本体のみで同梱しない）
+- インストーラ生成（任意）：NSIS（`makensis`）
 
-```sh
-pnpm install
-pnpm tauri dev    # 開発起動
-pnpm check        # svelte-check
-pnpm test         # Vitest 単体テスト
-(cd src-tauri && cargo test && cargo clippy --all-targets -- -D warnings)
+```powershell
+cargo run -p ytb-gpui --bin yt-browser                       # 開発起動
+cargo test --workspace --locked                              # ワークスペース単体テスト
+cargo clippy --workspace --all-targets --locked -- -D warnings
+python scripts/ci_changes.py --local-base origin/main --run  # 差分連動ローカル検証
 ```
 
 ## 技術スタック
 
 | 層 | 採用 |
 |---|---|
-| コア | Rust + Tokio |
-| シェル / UI | Tauri v2 + Svelte 5 + TypeScript |
+| コア | Rust + Tokio（`crates/ytb-core`） |
+| シェル / UI | GPUI（`crates/ytb-gpui`、Windows ネイティブ） |
 | 再生 | mpv プロセス（JSON IPC 制御） |
 | ストリーム解決と検索フォールバック | yt-dlp 子プロセス |
 | チャット、関連動画、概要欄、メタ補完 | InnerTube クライアント（自前、安定層のみとし、キーワード検索、概要欄やメタ補完、ハンドル解決、プレイリスト取り込みは任意 API キー設定時に YouTube Data API v3 を優先） |
 | DB | SQLite（rusqlite、WAL） |
+| 配布・自動更新 | 自前 Windows NSIS インストーラ（`installer/yt-browser.nsi`）+ Authenticode 署名 + minisign 署名検証 |
 
 ## yt-dlp まわりの運用メモ
 

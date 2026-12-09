@@ -1,0 +1,71 @@
+//! 最小自社ボタンコンポーネント（`Default` / `Primary` / `Danger` / `Ghost`、disabled 対応）。
+
+use gpui::{div, prelude::*, px, App, ClickEvent, ElementId, IntoElement, SharedString, Window};
+
+use crate::theme::Theme;
+
+/// ボタンの視覚バリアント。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ButtonVariant {
+    #[default]
+    Default,
+    Primary,
+    Danger,
+    Ghost,
+}
+
+/// テーマ連動ボタン要素を生成する。
+pub fn button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    variant: ButtonVariant,
+    disabled: bool,
+    theme: Theme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let (bg, hover_bg, fg, border) = match variant {
+        ButtonVariant::Default => (theme.bg_button, theme.bg_hover, theme.fg, theme.border),
+        ButtonVariant::Primary => (
+            theme.accent_strong,
+            theme.accent,
+            theme.on_accent,
+            theme.accent_strong,
+        ),
+        ButtonVariant::Danger => (
+            theme.bg_button,
+            theme.bg_hover,
+            theme.danger,
+            theme.danger_border,
+        ),
+        ButtonVariant::Ghost => (
+            theme.bg_panel,
+            theme.bg_hover,
+            theme.fg_dim,
+            theme.border_row,
+        ),
+    };
+
+    let base = div()
+        .id(id)
+        .px_3()
+        .py_1p5()
+        .rounded_md()
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .text_color(fg)
+        .text_sm()
+        .line_height(px(18.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(label.into());
+
+    if disabled {
+        base.opacity(0.55)
+    } else {
+        base.cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(on_click)
+    }
+}

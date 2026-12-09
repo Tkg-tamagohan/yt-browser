@@ -180,27 +180,20 @@ impl PopupGeomTracker {
 /// 投稿者名を表示し、未設定・その他の値は従来どおり非表示。
 /// 受理集合は `player.close_on_eof`・`feed.show_shorts` と同一
 /// （明示的な on 系値のみ真）。
-/// 表示側だけの設定でバックエンドでは参照しないが、解釈の正をここに置き
-/// フロント側の `chat-popup-logic.ts` が同一解釈を持つ（テストで検証）。
-#[allow(dead_code)]
-pub(crate) fn popup_show_author_enabled(value: Option<String>) -> bool {
+pub fn popup_show_author_enabled(value: Option<String>) -> bool {
     crate::util::setting_on_enabled(value)
 }
 
 /// `chat.popup_font_size` の既定値（px、暫定）。既存の行高
 /// （`.chat-item` の 0.88rem ≒ 14px）に合わせる。
-#[allow(dead_code)]
-pub(crate) const DEFAULT_POPUP_FONT_SIZE: f64 = 14.0;
+pub const DEFAULT_POPUP_FONT_SIZE: f64 = 14.0;
 /// `chat.popup_font_size` の受理範囲（px、暫定）。
-#[allow(dead_code)]
-pub(crate) const POPUP_FONT_SIZE_RANGE: std::ops::RangeInclusive<f64> = 10.0..=32.0;
+pub const POPUP_FONT_SIZE_RANGE: std::ops::RangeInclusive<f64> = 10.0..=32.0;
 
 /// `chat.popup_font_size` の保存値を解釈する（FR-68、仕様決定 CS）。
 /// 受理範囲内の数値だけを採用し、未設定・空・非数・範囲外・非有限は
 /// 既定値へ戻す。解釈は `player.initial_speed` と同じ形式。
-/// バックエンドでは参照しない（解釈の正のみ置く。理由は上と同じ）。
-#[allow(dead_code)]
-pub(crate) fn popup_font_size(value: Option<String>) -> f64 {
+pub fn popup_font_size(value: Option<String>) -> f64 {
     value
         .and_then(|v| v.trim().parse::<f64>().ok())
         .filter(|v| v.is_finite() && POPUP_FONT_SIZE_RANGE.contains(v))
@@ -208,20 +201,15 @@ pub(crate) fn popup_font_size(value: Option<String>) -> f64 {
 }
 
 /// `chat.popup_opacity` の既定値（暫定）。既存は完全不透明なので 1.0。
-#[allow(dead_code)]
-pub(crate) const DEFAULT_POPUP_OPACITY: f64 = 1.0;
+pub const DEFAULT_POPUP_OPACITY: f64 = 1.0;
 /// `chat.popup_opacity` の受理範囲（暫定）。下限は窓を見失わない程度の
 /// 0.2 とする（0 に近い値で画面から消える事故を防ぐ）。
-#[allow(dead_code)]
-pub(crate) const POPUP_OPACITY_RANGE: std::ops::RangeInclusive<f64> = 0.2..=1.0;
+pub const POPUP_OPACITY_RANGE: std::ops::RangeInclusive<f64> = 0.2..=1.0;
 
 /// `chat.popup_opacity` の保存値を解釈する（FR-68、仕様決定 CS）。
 /// 範囲内の数値だけを採用し、未設定・空・非数・範囲外・非有限は既定値へ
-/// 戻す。不透明度は窓枠ではなくポップアップ内容の CSS opacity に
-/// 適用する（暫定解釈。OS の窓レベル半透明化は対象外）。
-/// バックエンドでは参照しない（解釈の正のみ置く。理由は上と同じ）。
-#[allow(dead_code)]
-pub(crate) fn popup_opacity(value: Option<String>) -> f64 {
+/// 戻す。不透明度は窓枠ではなくポップアップ内容の opacity に適用する。
+pub fn popup_opacity(value: Option<String>) -> f64 {
     value
         .and_then(|v| v.trim().parse::<f64>().ok())
         .filter(|v| v.is_finite() && POPUP_OPACITY_RANGE.contains(v))
@@ -231,7 +219,7 @@ pub(crate) fn popup_opacity(value: Option<String>) -> f64 {
 /// `chat.popup_close_on_end` の保存値を解釈する（FR-93、仕様決定 DV）。
 /// 明示的な off 系値（`off` / `false` / `0` / `no`、前後空白・大文字小文字を許容）
 /// のみ無効とし、未設定・その他の値は true（自動で閉じる）として扱う。
-pub(crate) fn popup_close_on_end_enabled(value: Option<String>) -> bool {
+pub fn popup_close_on_end_enabled(value: Option<String>) -> bool {
     crate::util::setting_off_disabled(value)
 }
 

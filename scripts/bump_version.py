@@ -1,21 +1,20 @@
 #!/usr/bin/env python3
 """アプリのバージョンを一括更新する（リリース準備用）。
 
-書き換え対象は 5 箇所:
-  - src-tauri/tauri.conf.json : Tauri が成果物名・updater 判定に使う主バージョン
-  - package.json              : フロントエンドのメタデータ
-  - src-tauri/Cargo.toml      : Rust パッケージのバージョン（cargo metadata 等が参照）
-  - crates/ytb-core/Cargo.toml: コアライブラリのバージョン（diag の CARGO_PKG_VERSION 等）
-  - Cargo.lock                : yt-browser / ytb-core エントリ（cargo で正規に再生成する）
+書き換え対象は 4 ファイル（5 箇所）:
+  - crates/ytb-core/Cargo.toml : コアライブラリのバージョン（diag / updater の CARGO_PKG_VERSION 等）
+  - crates/ytb-gpui/Cargo.toml : GPUI 本体パッケージのバージョン（Windows リソース・NSIS 成果物名）
+  - Cargo.lock                 : ytb-core / ytb-gpui エントリ（cargo update で正規に再生成）
+  - extension/manifest.json    : Chrome 拡張のバージョン
 
 引数は semver。先頭に v が付いていてもよい（保存時は除去する）。
 `latest.json` 側の v 除去は scripts/make_latest_json.py が行うため、
 このスクリプトで更新するのは素の semver だけ。
 
 使い方:
-  scripts/bump_version.py 0.3.2                          # v0.3.2 でも可
-  scripts/bump_version.py --check                        # 4 箇所が揃っているか確認するだけ
-  scripts/bump_version.py --check --expect-tag v0.3.2    # 4 箇所とタグの一致も確認
+  scripts/bump_version.py 0.14.1                          # v0.14.1 でも可
+  scripts/bump_version.py --check                         # 全箇所が揃っているか確認するだけ
+  scripts/bump_version.py --check --expect-tag v0.14.1    # 全箇所とタグの一致も確認
 """
 
 import argparse
@@ -38,12 +37,11 @@ SEMVER = re.compile(
     r"(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$"
 )
 
-# (file テンプレートパス, 書き換えパターン)。各ファイル先頭の 1 箇所だけを更新する
+# (ファイル相対パス, 書き換えパターン)。各ファイル先頭の 1 箇所だけを更新する
 TARGET_PATTERNS = [
-    ("src-tauri/tauri.conf.json", re.compile(r'^(\s*)"version": "[^"]*"')),
-    ("package.json", re.compile(r'^(\s*)"version": "[^"]*"')),
-    ("src-tauri/Cargo.toml", re.compile(r'^(version = ")[^"]*"')),
     ("crates/ytb-core/Cargo.toml", re.compile(r'^(version = ")[^"]*"')),
+    ("crates/ytb-gpui/Cargo.toml", re.compile(r'^(version = ")[^"]*"')),
+    ("extension/manifest.json", re.compile(r'^(\s*)"version": "[^"]*"')),
 ]
 
 
@@ -51,7 +49,7 @@ def fail(msg: str) -> NoReturn:
     sys.exit(f"bump_version 失敗: {msg}")
 
 
-WORKSPACE_LOCK_PACKAGES = ("yt-browser", "ytb-core")
+WORKSPACE_LOCK_PACKAGES = ("ytb-core", "ytb-gpui")
 
 
 def _cargo_lock_pkg_re(pkg: str) -> re.Pattern[str]:
@@ -68,7 +66,7 @@ def _read_cargo_toml_version(path: Path) -> str | None:
     return None
 
 
-def current_versions_lock(lock_path: Path, pkg: str = "yt-browser") -> str | None:
+def current_versions_lock(lock_path: Path, pkg: str = "ytb-gpui") -> str | None:
     """Cargo.lock から指定パッケージの現行バージョンを読む。"""
     lock_text = lock_path.read_text(encoding="utf-8")
     m = _cargo_lock_pkg_re(pkg).search(lock_text)
@@ -92,20 +90,20 @@ def replace_cargo_lock_version(lock_path: Path, version: str) -> None:
 
 def current_versions(root: Path = ROOT) -> dict[str, str | None]:
     """ワークスペース内の全バージョン管理箇所の現行バージョンを読む。"""
-    conf = json.loads((root / "src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
-    pkg = json.loads((root / "package.json").read_text(encoding="utf-8"))
-    cargo = _read_cargo_toml_version(root / "src-tauri/Cargo.toml")
     core_cargo = _read_cargo_toml_version(root / "crates/ytb-core/Cargo.toml")
+    gpui_cargo = _read_cargo_toml_version(root / "crates/ytb-gpui/Cargo.toml")
+    ext_manifest = json.loads(
+        (root / "extension/manifest.json").read_text(encoding="utf-8")
+    )
     lock_path = root / "Cargo.lock"
-    lock_app = current_versions_lock(lock_path, "yt-browser")
     lock_core = current_versions_lock(lock_path, "ytb-core")
+    lock_gpui = current_versions_lock(lock_path, "ytb-gpui")
     return {
-        "tauri.conf.json": conf.get("version"),
-        "package.json": pkg.get("version"),
-        "src-tauri/Cargo.toml": cargo,
         "crates/ytb-core/Cargo.toml": core_cargo,
-        "Cargo.lock (yt-browser)": lock_app,
+        "crates/ytb-gpui/Cargo.toml": gpui_cargo,
         "Cargo.lock (ytb-core)": lock_core,
+        "Cargo.lock (ytb-gpui)": lock_gpui,
+        "extension/manifest.json": ext_manifest.get("version"),
     }
 
 
@@ -115,7 +113,15 @@ def update_lock(version: str, root: Path = ROOT) -> None:
     for extra in (["--offline"], []):
         try:
             r = subprocess.run(
-                ["cargo", "update", *extra, "-p", "yt-browser", "-p", "ytb-core"],
+                [
+                    "cargo",
+                    "update",
+                    *extra,
+                    "-p",
+                    "ytb-core",
+                    "-p",
+                    "ytb-gpui",
+                ],
                 cwd=root,
                 capture_output=True,
                 text=True,
@@ -151,7 +157,8 @@ def bump(version: str, root: Path = ROOT, use_cargo: bool = True) -> None:
                     if path.name == "Cargo.toml":
                         lines[i] = f'{m.group(1)}{version}"{eol}'
                     else:
-                        lines[i] = f'{m.group(1)}"version": "{version}",{eol}'
+                        comma = "," if line.rstrip().endswith(",") else ""
+                        lines[i] = f'{m.group(1)}"version": "{version}"{comma}{eol}'
                     break
             else:
                 fail(f"version 行が見つかりません: {path.relative_to(root)}")
@@ -175,7 +182,7 @@ def check_versions(expect_tag: str | None = None, root: Path = ROOT) -> str:
         print(f"  {name}: {v}")
     if not all(versions.values()) or len(set(versions.values())) != 1:
         fail("バージョンが揃っていません")
-    actual = versions["Cargo.lock (yt-browser)"]
+    actual = versions["Cargo.lock (ytb-gpui)"]
     assert actual is not None
     if expect_tag is not None:
         if not expect_tag.startswith("v") or not SEMVER.match(expect_tag):
@@ -197,12 +204,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     )
     parser.add_argument("version", nargs="?", help="設定する semver（v 接頭辞可）")
     parser.add_argument(
-        "--check", action="store_true", help="4 箇所が揃っているか確認するだけ"
+        "--check", action="store_true", help="全箇所が揃っているか確認するだけ"
     )
     parser.add_argument(
         "--expect-tag",
         default=None,
-        help="--check と併用し、タグ名（例: v0.11.9）と一致するかも確認する",
+        help="--check と併用し、タグ名（例: v0.14.0）と一致するかも確認する",
     )
     args = parser.parse_args(list(argv) if argv is not None else None)
 

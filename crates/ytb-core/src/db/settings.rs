@@ -5,7 +5,7 @@ use super::*;
 impl Db {
     pub fn setting_get(&self, key: &str) -> Result<Option<String>, DbError> {
         self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare("SELECT value FROM settings WHERE key = ?1")?;
+            let mut stmt = conn.prepare_cached("SELECT value FROM settings WHERE key = ?1")?;
             let mut rows = stmt.query([key])?;
             match rows.next()? {
                 Some(row) => Ok(Some(row.get(0)?)),

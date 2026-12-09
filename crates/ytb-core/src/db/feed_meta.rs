@@ -66,31 +66,32 @@ impl Db {
     /// 'short' は shorts 判定で確定済み（kind_state=1）なので kind では
     /// ここに出ないが、投稿日時・説明文が欠けていればその旗だけで選ばれる。
     pub fn meta_resolve_targets(&self, limit: usize) -> Result<Vec<MetaResolveTarget>, DbError> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            "SELECT video_id, kind,
-                    (published_at IS NULL) AS needs_published,
-                    (kind_state <> 1)      AS needs_kind,
-                    (description IS NULL)  AS needs_desc
-               FROM videos
-              WHERE kind_state <> 1
-                 OR (published_at IS NULL AND meta_checked = 0)
-                 OR description IS NULL
-              ORDER BY first_seen_at DESC, video_id
-              LIMIT ?1",
-        )?;
-        let mut rows = stmt.query([limit as i64])?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            out.push(MetaResolveTarget {
-                video_id: row.get(0)?,
-                kind: row.get(1)?,
-                needs_published: row.get::<_, i64>(2)? != 0,
-                needs_kind: row.get::<_, i64>(3)? != 0,
-                needs_desc: row.get::<_, i64>(4)? != 0,
-            });
-        }
-        Ok(out)
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT video_id, kind,
+                        (published_at IS NULL) AS needs_published,
+                        (kind_state <> 1)      AS needs_kind,
+                        (description IS NULL)  AS needs_desc
+                   FROM videos
+                  WHERE kind_state <> 1
+                     OR (published_at IS NULL AND meta_checked = 0)
+                     OR description IS NULL
+                  ORDER BY first_seen_at DESC, video_id
+                  LIMIT ?1",
+            )?;
+            let mut rows = stmt.query([limit as i64])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(MetaResolveTarget {
+                    video_id: row.get(0)?,
+                    kind: row.get(1)?,
+                    needs_published: row.get::<_, i64>(2)? != 0,
+                    needs_kind: row.get::<_, i64>(3)? != 0,
+                    needs_desc: row.get::<_, i64>(4)? != 0,
+                });
+            }
+            Ok(out)
+        })
     }
 
     /// 投稿日時の遅延書き戻し（FR-53、仕様決定 CD）。published_at が NULL の
@@ -283,137 +284,139 @@ impl Db {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            "SELECT video_id, broadcast_state, broadcast_start_ms, broadcast_checked_at_ms,
-                    CAST(strftime('%s', first_seen_at) AS INTEGER) * 1000 AS first_seen_ms
-               FROM videos
-              WHERE ingested = 1
-                AND broadcast_state IN ('live', 'upcoming')",
-        )?;
-        let mut rows = stmt.query([])?;
-        let mut tier1: Vec<BroadcastRefreshTarget> = Vec::new();
-        let mut tier2: Vec<BroadcastRefreshTarget> = Vec::new();
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT video_id, broadcast_state, broadcast_start_ms, broadcast_checked_at_ms,
+                        CAST(strftime('%s', first_seen_at) AS INTEGER) * 1000 AS first_seen_ms
+                   FROM videos
+                  WHERE ingested = 1
+                    AND broadcast_state IN ('live', 'upcoming')",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut tier1: Vec<BroadcastRefreshTarget> = Vec::new();
+            let mut tier2: Vec<BroadcastRefreshTarget> = Vec::new();
 
-        while let Some(row) = rows.next()? {
-            let video_id: String = row.get(0)?;
-            let broadcast_state: String = row.get(1)?;
-            let raw_start_ms: Option<i64> = row.get(2)?;
-            let broadcast_start_ms = raw_start_ms.filter(|&m| m > 0);
-            let broadcast_checked_at_ms: Option<i64> = row.get(3)?;
-            let first_seen_ms: Option<i64> = row.get(4)?;
-            let checked_ms = broadcast_checked_at_ms.unwrap_or(0);
-            let ref_ms = broadcast_start_ms.or(first_seen_ms).unwrap_or(checked_ms);
+            while let Some(row) = rows.next()? {
+                let video_id: String = row.get(0)?;
+                let broadcast_state: String = row.get(1)?;
+                let raw_start_ms: Option<i64> = row.get(2)?;
+                let broadcast_start_ms = raw_start_ms.filter(|&m| m > 0);
+                let broadcast_checked_at_ms: Option<i64> = row.get(3)?;
+                let first_seen_ms: Option<i64> = row.get(4)?;
+                let checked_ms = broadcast_checked_at_ms.unwrap_or(0);
+                let ref_ms = broadcast_start_ms.or(first_seen_ms).unwrap_or(checked_ms);
 
-            let (is_tier1, interval_ms) = if broadcast_state == "live" {
-                let long_live = broadcast_start_ms.is_some_and(|s| now_ms - s > MS_12_HOURS);
-                (true, if long_live { MS_10_MIN } else { MS_3_MIN })
-            } else if broadcast_start_ms
-                .is_some_and(|s| now_ms >= s - MS_15_MIN && now_ms <= s + MS_2_HOURS)
-            {
-                (true, MS_2_MIN)
-            } else {
-                let over_24h = now_ms > ref_ms + MS_24_HOURS;
-                (false, if over_24h { MS_6_HOURS } else { MS_15_MIN })
-            };
+                let (is_tier1, interval_ms) = if broadcast_state == "live" {
+                    let long_live = broadcast_start_ms.is_some_and(|s| now_ms - s > MS_12_HOURS);
+                    (true, if long_live { MS_10_MIN } else { MS_3_MIN })
+                } else if broadcast_start_ms
+                    .is_some_and(|s| now_ms >= s - MS_15_MIN && now_ms <= s + MS_2_HOURS)
+                {
+                    (true, MS_2_MIN)
+                } else {
+                    let over_24h = now_ms > ref_ms + MS_24_HOURS;
+                    (false, if over_24h { MS_6_HOURS } else { MS_15_MIN })
+                };
 
-            if !force_manual && checked_ms > now_ms - interval_ms {
-                continue;
+                if !force_manual && checked_ms > now_ms - interval_ms {
+                    continue;
+                }
+                let item = BroadcastRefreshTarget {
+                    video_id,
+                    broadcast_state,
+                    broadcast_start_ms,
+                    broadcast_checked_at_ms,
+                };
+                if is_tier1 {
+                    tier1.push(item);
+                } else {
+                    tier2.push(item);
+                }
             }
-            let item = BroadcastRefreshTarget {
-                video_id,
-                broadcast_state,
-                broadcast_start_ms,
-                broadcast_checked_at_ms,
+
+            let sort_key = |a: &BroadcastRefreshTarget, b: &BroadcastRefreshTarget| {
+                a.broadcast_checked_at_ms
+                    .unwrap_or(0)
+                    .cmp(&b.broadcast_checked_at_ms.unwrap_or(0))
+                    .then_with(|| a.video_id.cmp(&b.video_id))
             };
-            if is_tier1 {
-                tier1.push(item);
-            } else {
-                tier2.push(item);
-            }
-        }
+            tier1.sort_by(sort_key);
+            tier2.sort_by(sort_key);
 
-        let sort_key = |a: &BroadcastRefreshTarget, b: &BroadcastRefreshTarget| {
-            a.broadcast_checked_at_ms
-                .unwrap_or(0)
-                .cmp(&b.broadcast_checked_at_ms.unwrap_or(0))
-                .then_with(|| a.video_id.cmp(&b.video_id))
-        };
-        tier1.sort_by(sort_key);
-        tier2.sort_by(sort_key);
-
-        let tier2_min = if limit >= 2 { (limit / 5).max(2) } else { 0 };
-        let tier1_cap = limit.saturating_sub(tier2.len().min(tier2_min));
-        let mut out: Vec<BroadcastRefreshTarget> = tier1.into_iter().take(tier1_cap).collect();
-        let rem = limit.saturating_sub(out.len());
-        out.extend(tier2.into_iter().take(rem));
-        Ok(out)
+            let tier2_min = if limit >= 2 { (limit / 5).max(2) } else { 0 };
+            let tier1_cap = limit.saturating_sub(tier2.len().min(tier2_min));
+            let mut out: Vec<BroadcastRefreshTarget> = tier1.into_iter().take(tier1_cap).collect();
+            let rem = limit.saturating_sub(out.len());
+            out.extend(tier2.into_iter().take(rem));
+            Ok(out)
+        })
     }
 
     /// 次のアクティブ放送再確認（または期限切れ解除）までの待機ミリ秒を返す（Phase 2A / Issue #239）。
     /// アクティブな `live` / `upcoming` 行が 0 件なら `Ok(None)`（無期限待機可能）。
     pub fn next_broadcast_refresh_delay_ms(&self, now_ms: i64) -> Result<Option<i64>, DbError> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            "SELECT broadcast_state, broadcast_start_ms, broadcast_checked_at_ms,
-                    CAST(strftime('%s', first_seen_at) AS INTEGER) * 1000 AS first_seen_ms
-               FROM videos
-              WHERE ingested = 1
-                AND broadcast_state IN ('live', 'upcoming')",
-        )?;
-        let mut rows = stmt.query([])?;
-        let mut min_delay: Option<i64> = None;
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT broadcast_state, broadcast_start_ms, broadcast_checked_at_ms,
+                        CAST(strftime('%s', first_seen_at) AS INTEGER) * 1000 AS first_seen_ms
+                   FROM videos
+                  WHERE ingested = 1
+                    AND broadcast_state IN ('live', 'upcoming')",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut min_delay: Option<i64> = None;
 
-        while let Some(row) = rows.next()? {
-            let broadcast_state: String = row.get(0)?;
-            let raw_start_ms: Option<i64> = row.get(1)?;
-            let broadcast_start_ms = raw_start_ms.filter(|&m| m > 0);
-            let broadcast_checked_at_ms: Option<i64> = row.get(2)?;
-            let first_seen_ms: Option<i64> = row.get(3)?;
-            let checked_ms = broadcast_checked_at_ms.unwrap_or(0);
-            let ref_ms = broadcast_start_ms.or(first_seen_ms).unwrap_or(checked_ms);
+            while let Some(row) = rows.next()? {
+                let broadcast_state: String = row.get(0)?;
+                let raw_start_ms: Option<i64> = row.get(1)?;
+                let broadcast_start_ms = raw_start_ms.filter(|&m| m > 0);
+                let broadcast_checked_at_ms: Option<i64> = row.get(2)?;
+                let first_seen_ms: Option<i64> = row.get(3)?;
+                let checked_ms = broadcast_checked_at_ms.unwrap_or(0);
+                let ref_ms = broadcast_start_ms.or(first_seen_ms).unwrap_or(checked_ms);
 
-            let interval_ms = if broadcast_state == "live" {
-                let long_live = broadcast_start_ms.is_some_and(|s| now_ms - s > MS_12_HOURS);
-                if long_live {
-                    MS_10_MIN
+                let interval_ms = if broadcast_state == "live" {
+                    let long_live = broadcast_start_ms.is_some_and(|s| now_ms - s > MS_12_HOURS);
+                    if long_live {
+                        MS_10_MIN
+                    } else {
+                        MS_3_MIN
+                    }
+                } else if broadcast_start_ms
+                    .is_some_and(|s| now_ms >= s - MS_15_MIN && now_ms <= s + MS_2_HOURS)
+                {
+                    MS_2_MIN
                 } else {
-                    MS_3_MIN
-                }
-            } else if broadcast_start_ms
-                .is_some_and(|s| now_ms >= s - MS_15_MIN && now_ms <= s + MS_2_HOURS)
-            {
-                MS_2_MIN
-            } else {
-                let over_24h = now_ms > ref_ms + MS_24_HOURS;
-                if over_24h {
-                    MS_6_HOURS
-                } else {
-                    MS_15_MIN
-                }
-            };
+                    let over_24h = now_ms > ref_ms + MS_24_HOURS;
+                    if over_24h {
+                        MS_6_HOURS
+                    } else {
+                        MS_15_MIN
+                    }
+                };
 
-            let mut due_ms = checked_ms.saturating_add(interval_ms);
-            if broadcast_state == "upcoming" {
-                if let Some(s) = broadcast_start_ms {
-                    let near_enter = s.saturating_sub(MS_15_MIN);
-                    if now_ms < near_enter {
-                        let min_near_due = checked_ms.saturating_add(MS_2_MIN);
-                        due_ms = due_ms.min(near_enter.max(min_near_due));
+                let mut due_ms = checked_ms.saturating_add(interval_ms);
+                if broadcast_state == "upcoming" {
+                    if let Some(s) = broadcast_start_ms {
+                        let near_enter = s.saturating_sub(MS_15_MIN);
+                        if now_ms < near_enter {
+                            let min_near_due = checked_ms.saturating_add(MS_2_MIN);
+                            due_ms = due_ms.min(near_enter.max(min_near_due));
+                        }
+                    }
+                    if checked_ms > 0 {
+                        let expire_at = ref_ms.saturating_add(MS_7_DAYS).saturating_add(1);
+                        due_ms = due_ms.min(expire_at);
                     }
                 }
-                if checked_ms > 0 {
-                    let expire_at = ref_ms.saturating_add(MS_7_DAYS).saturating_add(1);
-                    due_ms = due_ms.min(expire_at);
-                }
+                let delay = due_ms.saturating_sub(now_ms).max(0);
+                min_delay = Some(match min_delay {
+                    Some(prev) => prev.min(delay),
+                    None => delay,
+                });
             }
-            let delay = due_ms.saturating_sub(now_ms).max(0);
-            min_delay = Some(match min_delay {
-                Some(prev) => prev.min(delay),
-                None => delay,
-            });
-        }
-        Ok(min_delay)
+            Ok(min_delay)
+        })
     }
 
     /// 定期再確認およびライブ待機相乗りから `videos` の放送状態・開始時刻・`kind` を更新する。

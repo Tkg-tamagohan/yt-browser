@@ -10,6 +10,8 @@ use std::time::Duration;
 use serde::Deserialize;
 use thiserror::Error;
 
+use crate::util::http::{read_bounded_bytes, BoundedReadError};
+
 /// SponsorBlock API のエンドポイント（公式公開インスタンス）。
 pub const API_BASE: &str = "https://sponsor.ajay.app";
 
@@ -24,13 +26,26 @@ pub const SETTING_CATEGORIES: &str = "sponsor.categories";
 pub const SETTING_SHOW_SEGMENTS: &str = "sponsor.show_segments";
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+/// SponsorBlock API 応答の上限（2 MiB、CWE-400 対策）。
+const MAX_SPONSOR_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum SponsorError {
     #[error("SponsorBlock API への接続に失敗: {0}")]
     Http(#[from] reqwest::Error),
+    #[error("SponsorBlock API の応答サイズが上限 ({limit} バイト) を超えました")]
+    ResponseTooLarge { limit: usize },
     #[error("SponsorBlock API の応答解析に失敗: {0}")]
     Json(#[from] serde_json::Error),
+}
+
+impl From<BoundedReadError> for SponsorError {
+    fn from(err: BoundedReadError) -> Self {
+        match err {
+            BoundedReadError::Http(e) => SponsorError::Http(e),
+            BoundedReadError::TooLarge { limit, .. } => SponsorError::ResponseTooLarge { limit },
+        }
+    }
 }
 
 /// カテゴリごとの動作。既定は `Off`（何もしない）。
@@ -123,6 +138,15 @@ pub async fn fetch_segments(
     video_id: &str,
     categories: &HashMap<String, CategoryAction>,
 ) -> Result<Vec<ActiveSegment>, SponsorError> {
+    fetch_segments_from_base(client, API_BASE, video_id, categories).await
+}
+
+async fn fetch_segments_from_base(
+    client: &reqwest::Client,
+    api_base: &str,
+    video_id: &str,
+    categories: &HashMap<String, CategoryAction>,
+) -> Result<Vec<ActiveSegment>, SponsorError> {
     let wanted: Vec<(&str, CategoryAction)> = categories
         .iter()
         .filter(|(_, a)| **a != CategoryAction::Off)
@@ -132,7 +156,7 @@ pub async fn fetch_segments(
         return Ok(Vec::new());
     }
     let cats: Vec<&str> = wanted.iter().map(|(c, _)| *c).collect();
-    let url = format!("{API_BASE}/api/skipSegments");
+    let url = format!("{api_base}/api/skipSegments");
     let resp = client
         .get(url)
         .query(&[
@@ -152,7 +176,7 @@ pub async fn fetch_segments(
     let resp = resp.error_for_status()?;
     let status = resp.status().as_u16();
     let content_len = resp.content_length();
-    let bytes = resp.bytes().await?;
+    let bytes = read_bounded_bytes(resp, MAX_SPONSOR_BODY_BYTES).await?;
     crate::util::perf::log_http_rx("sponsor", status, content_len, bytes.len());
     let segs = serde_json::from_slice::<Vec<ApiSegment>>(&bytes)?;
     let by_cat: HashMap<&str, CategoryAction> = wanted.into_iter().collect();
@@ -326,5 +350,42 @@ mod tests {
     fn parse_categories_falls_back_on_bad_json() {
         let m = parse_categories(Some("not json"));
         assert_eq!(m.get("sponsor"), Some(&CategoryAction::Skip));
+    }
+
+    /// B-3 回帰テスト: SponsorBlock 応答が 2 MiB 上限を超える場合は `SponsorError::ResponseTooLarge` を返す。
+    #[tokio::test]
+    async fn fetch_segments_rejects_oversized_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2097153\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+
+        let clients = crate::util::http::HttpClients::new().unwrap();
+        let err = fetch_segments_from_base(
+            &clients.standard,
+            &format!("http://{addr}"),
+            "dQw4w9WgXcQ",
+            &default_categories(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            SponsorError::ResponseTooLarge {
+                limit: MAX_SPONSOR_BODY_BYTES
+            }
+        ));
     }
 }

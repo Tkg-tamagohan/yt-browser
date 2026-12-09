@@ -2092,3 +2092,72 @@ async fn playlist_items_sync_mode_errors_and_partial_page_failure() {
         assert!(!api_mid.can_use(QuotaBucket::Shared));
     }
 }
+
+/// B-5 / B-3 回帰テスト:
+/// 1) 空ボディおよび非 JSON HTML の HTTP 403 では 24 時間日次クォータ遮断を開かず `Status(403)` を返す。
+/// 2) `Content-Length` が 8 MiB を超える応答は `ResponseTooLarge` として拒否し一過性失敗扱いとする。
+#[tokio::test]
+async fn empty_or_non_json_403_does_not_trip_quota_and_oversized_body_is_rejected() {
+    let (base, _) = spawn_mock_server(vec![
+        MockReply {
+            status: 403,
+            body: String::new(),
+            delay: Duration::ZERO,
+        },
+        MockReply {
+            status: 403,
+            body: "<html><body>403 Forbidden by proxy</body></html>".to_string(),
+            delay: Duration::ZERO,
+        },
+    ])
+    .await;
+
+    let api = YtApi::with_test_base_url(Some("AIzaSyB5_TEST".to_string()), base);
+    let err_empty = api
+        .get_json(QuotaBucket::Shared, "/videos", &[("part", "id")])
+        .await
+        .unwrap_err();
+    assert!(matches!(err_empty, YtApiError::Status(403)));
+    assert!(api.can_use(QuotaBucket::Shared));
+    assert_eq!(api.status().state, YtApiAvailability::Active);
+
+    let err_html = api
+        .get_json(QuotaBucket::Search, "/search", &[("part", "snippet")])
+        .await
+        .unwrap_err();
+    assert!(matches!(err_html, YtApiError::Status(403)));
+    assert!(api.can_use(QuotaBucket::Search));
+    assert_eq!(api.status().state, YtApiAvailability::Active);
+
+    // 8 MiB 超の応答ボディは ResponseTooLarge で打ち切る
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 8388609\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+        }
+    });
+    let api_big =
+        YtApi::with_test_base_url(Some("AIzaSyB3_TEST".to_string()), format!("http://{addr}"));
+    let err_big = api_big
+        .get_json(QuotaBucket::Shared, "/videos", &[("part", "id")])
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_big,
+        YtApiError::ResponseTooLarge {
+            limit: super::MAX_JSON_BODY_BYTES
+        }
+    ));
+    let msg = super::describe_test_error(&err_big);
+    assert!(
+        msg.contains("上限"),
+        "unexpected describe_test_error: {msg}"
+    );
+}

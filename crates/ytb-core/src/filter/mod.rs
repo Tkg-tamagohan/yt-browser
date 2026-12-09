@@ -14,6 +14,76 @@ use crate::model::{ChatStatus, Filter};
 use crate::ports::{emit_event, EventSink};
 use crate::util::lock;
 
+/// コンパイル済み正規表現群。通常は `RegexSet` へ束ねるが、合算サイズ上限等で
+/// `RegexSet::new` が失敗した場合も個別 `Regex` 評価へフォールバックして無警告無効化を防ぐ。
+#[derive(Debug)]
+enum CompiledRegex {
+    Set(RegexSet),
+    Individual(Vec<regex::Regex>),
+}
+
+impl CompiledRegex {
+    fn is_match(&self, text: &str) -> bool {
+        match self {
+            Self::Set(set) => set.is_match(text),
+            Self::Individual(regexes) => regexes.iter().any(|re| re.is_match(text)),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Set(set) => set.is_empty(),
+            Self::Individual(regexes) => regexes.is_empty(),
+        }
+    }
+}
+
+fn compile_regex_target(
+    target: &str,
+    pats: &[&str],
+    set_size_limit: Option<usize>,
+    invalid: &mut Vec<String>,
+) -> Option<CompiledRegex> {
+    let build_set = |patterns: &[&str]| -> Result<RegexSet, regex::Error> {
+        match set_size_limit {
+            Some(limit) => regex::RegexSetBuilder::new(patterns)
+                .size_limit(limit)
+                .build(),
+            None => RegexSet::new(patterns),
+        }
+    };
+    if let Ok(set) = build_set(pats) {
+        return (!set.is_empty()).then_some(CompiledRegex::Set(set));
+    }
+    let mut good_pats: Vec<&str> = Vec::with_capacity(pats.len());
+    let mut good_regexes: Vec<regex::Regex> = Vec::with_capacity(pats.len());
+    for &p in pats {
+        match regex::Regex::new(p) {
+            Ok(re) => {
+                good_pats.push(p);
+                good_regexes.push(re);
+            }
+            Err(_) => invalid.push(p.to_string()),
+        }
+    }
+    if good_regexes.is_empty() {
+        return None;
+    }
+    match build_set(&good_pats) {
+        Ok(set) if !set.is_empty() => Some(CompiledRegex::Set(set)),
+        Ok(_) => None,
+        Err(e) => {
+            tracing::warn!(
+                target,
+                error = %e,
+                count = good_regexes.len(),
+                "RegexSet 構築に失敗したため個別正規表現評価へフォールバックします"
+            );
+            Some(CompiledRegex::Individual(good_regexes))
+        }
+    }
+}
+
 /// target 単位の NG 判定器。`NgMatcher` が Arc で共有し、
 /// フィルタ登録・削除のたびに丸ごと差し替える。
 #[derive(Debug, Default)]
@@ -21,7 +91,7 @@ pub struct Matcher {
     /// target -> literal パターン集合（部分一致・大小文字区別あり）。
     literal: HashMap<String, AhoCorasick>,
     /// target -> regex パターン集合。
-    regex: HashMap<String, RegexSet>,
+    regex: HashMap<String, CompiledRegex>,
     /// target -> highlight パターン集合（FR-69、仕様決定 CT）。
     /// `highlight` 種別は NG と別の目的（除去ではなく強調表示）で使うため、
     /// 専用の照合集合を持つ。照合方式は literal（部分一致）と同じ。
@@ -39,37 +109,37 @@ impl Matcher {
 
     /// `filters` 全行から評価器を作り直す。`enabled` の行だけが対象。
     pub fn rebuild(filters: &[Filter]) -> Self {
-        let mut literal_pats: HashMap<String, Vec<String>> = HashMap::new();
-        let mut regex_pats: HashMap<String, Vec<String>> = HashMap::new();
-        let mut highlight_pats: HashMap<String, Vec<String>> = HashMap::new();
+        let mut literal_pats: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut regex_pats: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut highlight_pats: HashMap<&str, Vec<&str>> = HashMap::new();
         for f in filters.iter().filter(|f| f.enabled) {
             match f.kind.as_str() {
                 "literal" => literal_pats
-                    .entry(f.target.clone())
+                    .entry(f.target.as_str())
                     .or_default()
-                    .push(f.pattern.clone()),
+                    .push(f.pattern.as_str()),
                 "regex" => regex_pats
-                    .entry(f.target.clone())
+                    .entry(f.target.as_str())
                     .or_default()
-                    .push(f.pattern.clone()),
+                    .push(f.pattern.as_str()),
                 "highlight" => highlight_pats
-                    .entry(f.target.clone())
+                    .entry(f.target.as_str())
                     .or_default()
-                    .push(f.pattern.clone()),
+                    .push(f.pattern.as_str()),
                 _ => {}
             }
         }
         let mut invalid = Vec::new();
         // literal と highlight は同じ照合方式（Aho-Corasick の部分一致）
         // を使うため、コンパイル手順を共有する
-        let build_ac = |pats: HashMap<String, Vec<String>>,
+        let build_ac = |pats: HashMap<&str, Vec<&str>>,
                         invalid: &mut Vec<String>|
          -> HashMap<String, AhoCorasick> {
             pats.into_iter()
                 .filter_map(|(target, p)| match AhoCorasick::new(&p) {
-                    Ok(ac) => Some((target, ac)),
+                    Ok(ac) => Some((target.to_string(), ac)),
                     Err(_) => {
-                        invalid.extend(p);
+                        invalid.extend(p.into_iter().map(str::to_string));
                         None
                     }
                 })
@@ -77,24 +147,14 @@ impl Matcher {
         };
         let literal = build_ac(literal_pats, &mut invalid);
         let highlight = build_ac(highlight_pats, &mut invalid);
-        // RegexSet は集合全体で一括コンパイルするため、1 件の不正パターンで
-        // target 内の全パターンが落ちてしまう。先に個別コンパイルで検証し、
-        // 良いものだけを束ねる。
+        // 通常は RegexSet::new を 1 回だけ試行して二重コンパイルを省き、
+        // 失敗時のみ個別 Regex::new で不正行を切り分ける。合算 RegexSet が
+        // サイズ上限等で失敗した場合も個別 Regex 評価へフォールバックする。
         let regex = regex_pats
             .into_iter()
             .filter_map(|(target, pats)| {
-                let good: Vec<String> = pats
-                    .into_iter()
-                    .filter(|p| {
-                        if regex::Regex::new(p).is_ok() {
-                            true
-                        } else {
-                            invalid.push(p.clone());
-                            false
-                        }
-                    })
-                    .collect();
-                RegexSet::new(&good).ok().map(|set| (target, set))
+                compile_regex_target(target, &pats, None, &mut invalid)
+                    .map(|compiled| (target.to_string(), compiled))
             })
             .collect();
         Self {
@@ -425,5 +485,22 @@ mod tests {
         assert!(reg.has_video_desc_rules());
         assert!(reg.has_channel_id_rules());
         assert!(reg.has_channel_title_rules());
+    }
+
+    /// B-8 / E-10 回帰テスト: 合算 `RegexSet` 構築がサイズ上限超過等で失敗しても、
+    /// 有効な正規表現を全無効化せず個別 `Regex` 評価へフォールバックして正しく判定することを検証する。
+    #[test]
+    fn regex_set_fallback_preserves_valid_patterns_on_size_limit_error() {
+        let mut invalid = Vec::new();
+        let pats = ["(unclosed", r"alpha\d+", r"beta\d+"];
+        // 小さな size_limit で RegexSet 構築を失敗させ、個別 Regex フォールバックを発火させる
+        let compiled = compile_regex_target("chat_text", &pats, Some(64), &mut invalid)
+            .expect("valid patterns must fall back instead of being dropped");
+        assert!(matches!(compiled, CompiledRegex::Individual(_)));
+        assert!(!compiled.is_empty());
+        assert!(compiled.is_match("alpha42"));
+        assert!(compiled.is_match("beta99"));
+        assert!(!compiled.is_match("gamma1"));
+        assert_eq!(invalid, vec!["(unclosed".to_string()]);
     }
 }

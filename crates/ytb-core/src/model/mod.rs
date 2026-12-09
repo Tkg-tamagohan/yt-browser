@@ -13,8 +13,8 @@ pub use export::{
 };
 pub use parse::{
     classify_broadcast_meta, classify_kind, is_channel_id, is_playlist_source_id,
-    normalize_video_id, parse_channel_ref, parse_start_seconds, BroadcastStatus, ChannelRef,
-    MetaSnapshot,
+    normalize_video_id, parse_channel_ref, parse_start_seconds, parse_time_value, BroadcastStatus,
+    ChannelRef, MetaSnapshot,
 };
 pub use parse::{is_video_id, MAX_PLAYLIST_NAME_LEN, MAX_SETTING_KEY_LEN, MAX_SETTING_VALUE_LEN};
 
@@ -29,7 +29,7 @@ pub struct DbStatus {
 /// `settings://changed` イベントのペイロード（設計書 §3.2）。
 /// `settings_set` がコミットしたキーと保存後の値をそのまま載せるため、
 /// 購読側は再読み取りせずこの値で同期できる。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingChanged {
     pub key: String,
@@ -37,7 +37,7 @@ pub struct SettingChanged {
 }
 
 /// 再生状態の区分。`player://state` の `state` フィールドに載せる。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PlayStatus {
     /// ファイル未ロードまたは開始直後。
@@ -50,7 +50,7 @@ pub enum PlayStatus {
 }
 
 /// mpv インスタンスの現在状態。`player://state` イベントのペイロード（設計書 §3.2）。
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlayerState {
     pub instance_id: u32,
@@ -83,7 +83,7 @@ pub struct PlayerState {
 
 /// 字幕トラック 1 件分（FR-40、仕様決定 BP）。
 /// mpv `track-list` の `type=sub` エントリから id・title・lang を抜き出したもの。
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubTrack {
     /// mpv トラック ID（`sid` へ渡す値）。
@@ -96,7 +96,7 @@ pub struct SubTrack {
 
 /// `player://ended` イベントのペイロード（設計書 §3.2）。
 /// reason は mpv の end-file reason（eof / stop / error）か内部理由（process_exit）。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlayerEnded {
     pub instance_id: u32,
@@ -192,7 +192,7 @@ pub struct AudioDevice {
 
 /// `watch_history` テーブルの 1 行（設計書 §8）。
 /// `history_restore` の入力にも使うため Deserialize も持つ（FR-54、仕様決定 CE）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WatchHistory {
     pub video_id: String,
@@ -209,7 +209,7 @@ pub struct WatchHistory {
 /// 前ページの末尾行を指し、この行の次（より古い側）から続きを返す。
 /// 同じ `last_watched_at`（秒精度）の並びは rowid 降順で決定的にするため、
 /// カーソルは一覧の全順序（`last_watched_at` 降順、rowid 降順）と同じ対を持つ。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryCursor {
     /// 末尾行の最終視聴日時。
@@ -219,7 +219,7 @@ pub struct HistoryCursor {
 }
 
 /// `history_list` の 1 ページ分（FR-52、仕様決定 CC）。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryPage {
     pub items: Vec<WatchHistory>,
@@ -371,7 +371,7 @@ pub struct FeedItem {
 }
 
 /// `feed://new_items` イベントのペイロード（設計書 §3.2）。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FeedNewItems {
     pub count: usize,
@@ -379,7 +379,7 @@ pub struct FeedNewItems {
 
 /// `feed://read_updated` イベントのペイロード（Phase 2A / Issue #239）。
 /// 自動既読で 1 件以上既読化したとき、一覧表示中の既読状態のみ静かに再同期するために送る。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FeedReadUpdated {
     pub count: usize,
@@ -436,7 +436,7 @@ pub struct BlockedChannel {
 }
 
 /// `feed://status` イベントのペイロード（設計書 §3.2）。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FeedStatus {
     pub channel_id: Option<String>,
@@ -447,7 +447,7 @@ pub struct FeedStatus {
 
 /// チャットイベントの種別（設計書 §3.1 の ChatEvent）。
 /// 削除アクションは元メッセージを消さず `deleted` イベントとして記録する。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ChatKind {
     Text,
@@ -461,7 +461,7 @@ pub enum ChatKind {
 
 /// ライブチャット 1 イベント（設計書 §3.1 の ChatEvent）。
 /// `chat://message` バッチの要素。DB への保存はしない（仕様決定 AV）。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatEvent {
     /// InnerTube のアイテム ID（削除参照・重複除去用）。
@@ -487,7 +487,7 @@ pub struct ChatEvent {
 }
 
 /// `chat://status` イベントのペイロード（設計書 §3.2）。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatStatus {
     pub video_id: Option<String>,
@@ -499,7 +499,7 @@ pub struct ChatStatus {
 /// `chat://reset` イベントのペイロード（設計書 §3.2）。
 /// リプレイの後方シーク再アンカー時に送り、受け取ったパネルは対象動画の
 /// 既表示行を消してから後続の再送分を表示する（FR-24、仕様決定 AQ）。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatReset {
     pub video_id: String,
@@ -539,7 +539,7 @@ pub const FILTER_KINDS: &[&str] = &["literal", "regex", "highlight"];
 /// `favorite_add` / `playlist_add` の動画参照。
 /// 検索・関連・フィード行のメタ情報をそのまま受け取り、`videos` 台帳へ登録する。
 /// `video_meta_lookup`（FR-29）の戻り値としても使うため直列化も可能にする。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VideoRef {
     pub video_id: String,
@@ -551,7 +551,7 @@ pub struct VideoRef {
 
 /// `favorites` 一覧の 1 行。動画メタは `videos` 台帳から JOIN で取る。
 /// `favorite_restore` の入力にも使うため Deserialize も持つ（FR-54、仕様決定 CE）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FavoriteEntry {
     pub video_id: String,
@@ -604,7 +604,7 @@ pub struct LibrarySearchItem {
 }
 
 /// `playlists` 一覧の 1 行（`item_count` は LEFT JOIN の集計）。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Playlist {
     pub id: i64,
@@ -626,7 +626,7 @@ pub struct PlaylistSyncOutcome {
 /// `playlist_items` 一覧の 1 行（登録順の position 付き）。
 /// `playlist_item_restore` の入力にも使うため Deserialize も持つ
 /// （FR-54、仕様決定 CE）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaylistEntry {
     pub position: i64,
@@ -647,7 +647,7 @@ pub struct PlaylistEntry {
 /// 表示メタを項目ごとに持ち、`videos` 台帳には載せない自己完結型。
 /// `uid` はキュー内で一意の連番 ID（BG-10、仕様決定 BK）。v14 未満で
 /// 保存された行は 0 で読み出され、復元側で新規払い出しへ振り替える。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueItem {
     pub uid: i64,
@@ -722,7 +722,7 @@ pub enum LiveWaitAddOutcome {
 
 /// `livewait://changed` イベントのペイロード（設計書 §3.2）。
 /// 待機集合が変わった通知。対象が分かる場合は `video_id` を載せる。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveWaitChanged {
     pub video_id: Option<String>,
@@ -730,7 +730,7 @@ pub struct LiveWaitChanged {
 
 /// `livewait://status` イベントのペイロード（設計書 §3.2）。
 /// 開始検出・終了・自動解除・確認失敗の継続をトーストへ流す。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveWaitStatus {
     pub video_id: Option<String>,

@@ -363,9 +363,7 @@ impl PlayerManager {
     pub fn position_of(&self, video_id: &str) -> Option<f64> {
         lock(&self.players)
             .values()
-            .map(|e| e.player.snapshot())
-            .find(|s| s.video_id == video_id)
-            .map(|s| s.position)
+            .find_map(|e| e.player.position_if_video(video_id))
     }
 
     /// 指定インスタンスが指定動画を再生中ならその位置（秒）。
@@ -375,9 +373,7 @@ impl PlayerManager {
     pub fn position_of_instance(&self, instance_id: u32, video_id: &str) -> Option<f64> {
         lock(&self.players)
             .get(&instance_id)
-            .map(|e| e.player.snapshot())
-            .filter(|s| s.video_id == video_id)
-            .map(|s| s.position)
+            .and_then(|e| e.player.position_if_video(video_id))
     }
 
     /// `player_switch` の実体。稼働中インスタンスの再生内容を別動画へ
@@ -578,7 +574,7 @@ impl PlayerManager {
 
                     let snap = player.snapshot();
                     let (emit, persist, resumed) =
-                        emitter_state.on_paused_check(snap.clone(), Instant::now());
+                        emitter_state.on_paused_check(&snap, Instant::now());
                     if emit {
                         emit_event(events.as_ref(), "player://state", &snap);
                     }
@@ -606,8 +602,7 @@ impl PlayerManager {
                     EmitterWake::Tick => {
                         crate::util::perf::log_wakeup("spawn_emitter");
                         let snap = player.snapshot();
-                        let (emit, persist) =
-                            emitter_state.on_active_tick(snap.clone(), Instant::now());
+                        let (emit, persist) = emitter_state.on_active_tick(&snap, Instant::now());
                         if emit {
                             emit_event(events.as_ref(), "player://state", &snap);
                         }
@@ -817,8 +812,8 @@ impl EmitterState {
     /// 再生中 300ms ティック時の判定。`(emit, persist)` を返す。
     /// `pause == false` から `pause == true` へ遷移した直後は未保存位置を 1 回フラッシュし、
     /// 次周回から一時停止モード（300ms タイマー停止）へ入る。
-    fn on_active_tick(&mut self, snap: PlayerState, now: Instant) -> (bool, bool) {
-        let emit = self.last_sent.as_ref() != Some(&snap);
+    fn on_active_tick(&mut self, snap: &PlayerState, now: Instant) -> (bool, bool) {
+        let emit = self.last_sent.as_ref() != Some(snap);
         let mut persist = false;
         if snap.pause {
             persist = true;
@@ -829,18 +824,18 @@ impl EmitterState {
             self.last_persist = now;
         }
         if emit {
-            self.last_sent = Some(snap);
+            self.last_sent = Some(snap.clone());
         }
         (emit, persist)
     }
 
     /// 一時停止中の `state_dirty` 起床時（または入室直後）の判定。
     /// `(emit, persist, resumed)` を返す。位置変化があるときのみ永続化する。
-    fn on_paused_check(&mut self, snap: PlayerState, now: Instant) -> (bool, bool, bool) {
+    fn on_paused_check(&mut self, snap: &PlayerState, now: Instant) -> (bool, bool, bool) {
         let position_changed = self.last_sent.as_ref().is_none_or(|prev| {
             (prev.position - snap.position).abs() > f64::EPSILON || prev.video_id != snap.video_id
         });
-        let emit = self.last_sent.as_ref() != Some(&snap);
+        let emit = self.last_sent.as_ref() != Some(snap);
         let persist = emit && position_changed;
         if persist {
             self.last_persist = now;
@@ -888,16 +883,16 @@ fn sanitize_media_title(title: &str) -> &str {
     }
 }
 
-/// 稼働中のエントリ列に同一 `video_id` を再生中の別インスタンスが残っているか判定する。
+/// 稼働中のエントリ列に条件を満たす別インスタンスが残っているか判定する。
 /// `exclude_instance` を指定すると、遷移直前や切替元の自インスタンスを除外できる。
-fn has_other_video_id<'a>(
-    entries: impl IntoIterator<Item = (u32, &'a str)>,
-    video_id: &str,
+fn has_other_video_by<T>(
+    entries: impl IntoIterator<Item = (u32, T)>,
     exclude_instance: Option<u32>,
+    mut matches: impl FnMut(T) -> bool,
 ) -> bool {
     entries
         .into_iter()
-        .any(|(id, vid)| exclude_instance != Some(id) && vid == video_id)
+        .any(|(id, item)| exclude_instance != Some(id) && matches(item))
 }
 
 /// 稼働中のプレイヤー群に同一動画を再生中の別インスタンスが残っているか判定する。
@@ -907,20 +902,24 @@ fn has_other_player_for_video(
     video_id: &str,
     exclude_instance: Option<u32>,
 ) -> bool {
-    let entries: Vec<(u32, String)> = players
-        .iter()
-        .map(|(&id, entry)| (id, entry.player.video_id()))
-        .collect();
-    has_other_video_id(
-        entries.iter().map(|(id, vid)| (*id, vid.as_str())),
-        video_id,
+    has_other_video_by(
+        players.iter().map(|(&id, entry)| (id, &entry.player)),
         exclude_instance,
+        |player| player.is_playing_video(video_id),
     )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::has_other_video_id;
+    use super::has_other_video_by;
+
+    fn has_other_video_id<'a>(
+        entries: impl IntoIterator<Item = (u32, &'a str)>,
+        video_id: &str,
+        exclude_instance: Option<u32>,
+    ) -> bool {
+        has_other_video_by(entries, exclude_instance, |vid| vid == video_id)
+    }
 
     /// DB-CP-11: 同動画残存プレイヤー判定の自己インスタンス除外（FR-93、仕様決定 DV）。
     /// 遷移元自身を除外したうえで他インスタンスの有無を正しく判定する。
@@ -969,20 +968,20 @@ mod tests {
         let mut st = EmitterState::new(t0);
 
         // 再生中ティック（PERSIST_INTERVAL 未満）: emit=true, persist=false, paused_mode=false
-        let (emit, persist) = st.on_active_tick(make_snap(false, 10.0, 100.0), t0);
+        let (emit, persist) = st.on_active_tick(&make_snap(false, 10.0, 100.0), t0);
         assert!(emit);
         assert!(!persist);
         assert!(!st.paused_mode);
 
         // pause == false -> true 遷移直後: PERSIST_INTERVAL 未満でも未保存位置を 1 回フラッシュし一時停止モードへ
         let t1 = t0 + Duration::from_secs(1);
-        let (emit, persist) = st.on_active_tick(make_snap(true, 11.0, 100.0), t1);
+        let (emit, persist) = st.on_active_tick(&make_snap(true, 11.0, 100.0), t1);
         assert!(emit);
         assert!(persist);
         assert!(st.paused_mode);
 
         // 一時停止モード入室直後（状態変化なし）: 送出も保存もせず待機継続
-        let (emit, persist, resumed) = st.on_paused_check(make_snap(true, 11.0, 100.0), t1);
+        let (emit, persist, resumed) = st.on_paused_check(&make_snap(true, 11.0, 100.0), t1);
         assert!(!emit);
         assert!(!persist);
         assert!(!resumed);
@@ -990,7 +989,7 @@ mod tests {
 
         // 一時停止中の音量変更（位置変化なし）: 1 回だけ送出し、位置保存は行わない
         let t2 = t1 + PERSIST_INTERVAL + Duration::from_secs(10);
-        let (emit, persist, resumed) = st.on_paused_check(make_snap(true, 11.0, 50.0), t2);
+        let (emit, persist, resumed) = st.on_paused_check(&make_snap(true, 11.0, 50.0), t2);
         assert!(emit);
         assert!(!persist);
         assert!(!resumed);
@@ -998,7 +997,7 @@ mod tests {
 
         // 一時停止中のシーク（位置変化あり）: 1 回だけ送出し、位置を保存して待機へ戻る
         let t3 = t2 + Duration::from_secs(1);
-        let (emit, persist, resumed) = st.on_paused_check(make_snap(true, 42.0, 50.0), t3);
+        let (emit, persist, resumed) = st.on_paused_check(&make_snap(true, 42.0, 50.0), t3);
         assert!(emit);
         assert!(persist);
         assert!(!resumed);
@@ -1006,7 +1005,7 @@ mod tests {
 
         // 再生再開（pause == false）: 1 回送出し、一時停止モードを解除して 300ms タイマーへ戻る
         let t4 = t3 + Duration::from_secs(1);
-        let (emit, persist, resumed) = st.on_paused_check(make_snap(false, 42.0, 50.0), t4);
+        let (emit, persist, resumed) = st.on_paused_check(&make_snap(false, 42.0, 50.0), t4);
         assert!(emit);
         assert!(!persist);
         assert!(resumed);
@@ -1060,7 +1059,7 @@ mod tests {
         // 2. 直後の 300ms ティックで pause=true による一時停止フラッシュが発火
         let t0 = Instant::now();
         let mut st = EmitterState::new(t0);
-        let (_emit, persist) = st.on_active_tick(snap_eof.clone(), t0 + Duration::from_millis(300));
+        let (_emit, persist) = st.on_active_tick(&snap_eof, t0 + Duration::from_millis(300));
         assert!(persist);
         assert!(st.paused_mode);
         persist_snapshot(&db, &snap_eof, terminal.completed());

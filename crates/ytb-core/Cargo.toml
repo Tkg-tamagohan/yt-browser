@@ -6,7 +6,7 @@ authors = ["Tkg-tamagohan"]
 edition = "2021"
 
 [features]
-# `src-tauri` 側の単体テストからインメモリ DB やテスト用ベース URL 構築ヘルパを利用するための機能フラグ。
+# 上位クレート（`ytb-gpui`）の単体テストからインメモリ DB やテスト用ベース URL 構築ヘルパを利用するための機能フラグ。
 test-support = []
 
 [dependencies]
@@ -54,6 +54,10 @@ open = { version = "5", features = ["shellexecute-on-windows"] }
 zip = { version = "=4.6.1", default-features = false, features = [
   "deflate-flate2-zlib-rs",
 ] }
+# ネイティブ自動更新（Issue #318 / Phase 4-8c）。既存 Cargo.lock と同一バージョンを直接依存へ昇格（推移依存増 0）。
+# ライセンス: semver は MIT OR Apache-2.0、minisign-verify は MIT。
+semver = "1.0.28"
+minisign-verify = "0.2.5"
 
 [target."cfg(windows)".dependencies]
 windows-registry = "0.6"

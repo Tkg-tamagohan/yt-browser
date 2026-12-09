@@ -1,0 +1,25 @@
+//! GPUI フロントエンド向けの純粋ロジック群（単体テスト対象）。
+//!
+//! 兄弟サブモジュール間の相互参照を持たず、`i18n` と `ytb_core` の型のみに依存する。
+
+pub mod ab;
+pub mod bookmark;
+pub mod chat;
+pub mod context_menu;
+pub mod deeplink;
+pub mod desc;
+pub mod feed;
+pub mod format;
+pub mod library;
+pub mod livewait;
+pub mod pip_tile;
+pub mod playback_error;
+pub mod playlist;
+pub mod queue;
+pub mod search;
+pub mod seek;
+pub mod settings;
+pub mod settings_mgmt;
+pub mod shortcuts;
+pub mod updater;
+pub mod video_actions;

@@ -23,8 +23,8 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
-SRC_TAURI = ROOT / "src-tauri" / "src"
 SRC_YTB_CORE = ROOT / "crates" / "ytb-core" / "src"
+SRC_YTB_GPUI = ROOT / "crates" / "ytb-gpui" / "src"
 
 OK = "OK"
 WARN = "WARN"
@@ -2845,8 +2845,8 @@ def _find_rust_cycles(adj: dict[str, set[str]]) -> list[tuple[str, ...]]:
     return sorted(cycles)
 
 
-_FORBIDDEN_CORE_DEP_PREFIXES = ("tauri-", "webview2-")
-_FORBIDDEN_CORE_DEP_EXACT = frozenset({"tauri"})
+_FORBIDDEN_CORE_DEP_PREFIXES = ("tauri-", "webview2-", "gpui-", "gpui_")
+_FORBIDDEN_CORE_DEP_EXACT = frozenset({"tauri", "gpui"})
 
 
 def _is_forbidden_core_dep(pkg_name: str) -> bool:
@@ -2909,7 +2909,7 @@ def _check_ytb_core_no_tauri_deps(
     cargo_lock: Path,
     f: Any,
 ) -> None:
-    """`ytb-core` の直接・推移依存に `tauri` / `tauri-*` / `webview2-*` が混入していないことを検査する。"""
+    """`ytb-core` の直接・推移依存に `tauri` / `tauri-*` / `webview2-*` / `gpui` / `gpui-*` が混入していないことを検査する。"""
     if cargo_toml.is_file():
         in_deps = False
         for line_no, raw_line in enumerate(
@@ -3146,29 +3146,31 @@ def _check_single_crate_cycles(
 
 
 def check_rust_module_cycles(
-    src_tauri: Path = SRC_TAURI,
+    src_dir: Path | None = None,
     findings: Any | None = None,
 ) -> Any:
     """Rust モジュール間の循環依存と層逆参照（下位共有層→ドメイン層・ドメイン層/下位共有層→上位層）を検出する。"""
     f = findings if findings is not None else Findings([])
     checked_files = 0
-    if src_tauri == SRC_TAURI and SRC_YTB_CORE.exists():
-        checked_files += _check_single_crate_cycles(
-            SRC_YTB_CORE, f, label_prefix="[ytb-core] "
-        )
-        checked_files += _check_single_crate_cycles(
-            SRC_TAURI,
-            f,
-            label_prefix="[src-tauri] ",
-            external_core_crate="ytb_core",
-        )
+    if src_dir is None:
+        if SRC_YTB_CORE.exists():
+            checked_files += _check_single_crate_cycles(
+                SRC_YTB_CORE, f, label_prefix="[ytb-core] "
+            )
+        if SRC_YTB_GPUI.exists():
+            checked_files += _check_single_crate_cycles(
+                SRC_YTB_GPUI,
+                f,
+                label_prefix="[ytb-gpui] ",
+                external_core_crate="ytb_core",
+            )
         _check_ytb_core_no_tauri_deps(
             ROOT / "crates" / "ytb-core" / "Cargo.toml",
             ROOT / "Cargo.lock",
             f,
         )
     else:
-        checked_files += _check_single_crate_cycles(src_tauri, f)
+        checked_files += _check_single_crate_cycles(src_dir, f)
 
     if f.worst() == OK:
         f.ok(

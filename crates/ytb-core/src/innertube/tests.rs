@@ -749,3 +749,104 @@ fn transient_blocked_and_rate_limit_helpers() {
     assert!(InnerTubeError::Status(reqwest::StatusCode::TOO_MANY_REQUESTS).is_rate_limited());
     assert!(!InnerTubeError::Status(reqwest::StatusCode::FORBIDDEN).is_rate_limited());
 }
+
+/// B-7 / B-3 回帰テスト: `cfg()` / `watch_html` が非 2xx 応答で `InnerTubeError::Status` を返し、
+/// ボディ読取上限（HTML 16 MiB / JSON 8 MiB）超過時に `ResponseTooLarge` を返すことを検証する。
+#[tokio::test]
+async fn cfg_and_watch_html_check_status_and_size_limit() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        for idx in 0..4 {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let resp = match idx {
+                    // 0) cfg() へ 429 を返す（16 MiB 超のヘッダ偽装があっても先に Status(429) になる）
+                    0 => "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 99999999\r\nConnection: close\r\n\r\n",
+                    // 1) fetch_watch_html_url() へ 503 を返す
+                    1 => "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 5\r\nConnection: close\r\n\r\nretry",
+                    // 2) cfg() へ 200 かつ Content-Length > 16 MiB を返す
+                    2 => "HTTP/1.1 200 OK\r\nContent-Length: 16777217\r\nConnection: close\r\n\r\n",
+                    // 3) post_json() 用の正常 cfg
+                    _ => {
+                        let html = r#"<html>"INNERTUBE_API_KEY":"k1","INNERTUBE_CONTEXT_CLIENT_VERSION":"1.0","VISITOR_DATA":"v1"</html>"#;
+                        let body = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            html.len(),
+                            html
+                        );
+                        let _ = stream.write_all(body.as_bytes()).await;
+                        continue;
+                    }
+                };
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        }
+        // 4) post_json() へ 200 かつ Content-Length > 8 MiB を返す
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 8388609\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+        }
+    });
+
+    let tube = InnerTube::with_test_urls(
+        format!("http://{addr}/watch"),
+        format!("http://{addr}/api"),
+        Duration::from_secs(5),
+    );
+
+    let err_429 = tube.cfg().await.unwrap_err();
+    assert!(matches!(
+        err_429,
+        InnerTubeError::Status(reqwest::StatusCode::TOO_MANY_REQUESTS)
+    ));
+    assert!(err_429.is_rate_limited());
+
+    let err_503 = tube
+        .fetch_watch_html_url(&format!("http://{addr}/watch?v=abc"))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_503,
+        InnerTubeError::Status(reqwest::StatusCode::SERVICE_UNAVAILABLE)
+    ));
+
+    let err_html_big = tube.cfg().await.unwrap_err();
+    assert!(matches!(
+        err_html_big,
+        InnerTubeError::ResponseTooLarge {
+            limit: super::MAX_HTML_BODY_BYTES
+        }
+    ));
+
+    // cfg を正常取得させた後、post_json の 8 MiB 上限超過を検証
+    let err_json_big = tube.description("vid1").await.unwrap_err();
+    assert!(matches!(
+        err_json_big,
+        InnerTubeError::ResponseTooLarge {
+            limit: super::MAX_JSON_BODY_BYTES
+        }
+    ));
+
+    srv.abort();
+}
+
+/// B-9 回帰テスト: `parse_length_text` が負数および `i64` オーバーフローを拒否することを検証する。
+#[test]
+fn parse_length_text_rejects_negative_and_overflow() {
+    assert_eq!(super::parse_length_text("12:34"), Some(754));
+    assert_eq!(super::parse_length_text("1:02:03"), Some(3723));
+    assert_eq!(super::parse_length_text("-1:00"), None);
+    assert_eq!(super::parse_length_text("1:-30"), None);
+    assert_eq!(super::parse_length_text("9223372036854775807:00"), None);
+    assert_eq!(super::parse_length_text("153722867280912930:10"), None);
+}

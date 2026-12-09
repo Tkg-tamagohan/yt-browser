@@ -1,0 +1,68 @@
+[package]
+name = "ytb-gpui"
+version = "0.14.0"
+description = "yt-browser の GPUI ネイティブシェル（Windows 向け）"
+authors = ["Tkg-tamagohan"]
+edition = "2021"
+publish = false
+
+[lib]
+name = "ytb_gpui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "yt-browser"
+path = "src/main.rs"
+
+[dependencies]
+ytb-core = { path = "../ytb-core" }
+# Zed 公式 crates.io 公開版（公開 7 日ルール適合、ライセンス: Apache-2.0）。
+# Windows では不要な wayland / x11 feature を除外する。
+gpui = { version = "=0.2.2", default-features = false, features = [
+  "font-kit",
+  "windows-manifest",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tokio = { version = "1", features = [
+  "io-util",
+  "macros",
+  "net",
+  "rt",
+  "rt-multi-thread",
+  "sync",
+  "time",
+] }
+reqwest = { version = "0.13", default-features = false, features = [
+  "gzip",
+  "http2",
+  "rustls-no-provider",
+] }
+open = { version = "5", features = ["shellexecute-on-windows"] }
+
+[target."cfg(windows)".dependencies]
+windows-registry = "0.6"
+# 既存 ytb-core と同一バージョンの windows-sys を共用し、新規外部クレートを増やさない。
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Memory",
+  "Win32_System_Threading",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[target."cfg(windows)".build-dependencies]
+# gpui 0.2.2 が既に依存している embed-resource 3 系を共用し、Cargo.lock 推移依存増 0 を維持する。
+embed-resource = "3"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }
+ytb-core = { path = "../ytb-core", features = ["test-support"] }

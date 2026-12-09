@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -83,6 +83,9 @@ mod imp {
 /// mpv コマンド応答の待ち時間。loadfile 等は即時返るため十分な値。
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// mpv IPC 受信 1 行の最大バイト数（4 MiB、CWE-400 対策）。
+const MAX_IPC_LINE_BYTES: usize = 4 * 1024 * 1024;
+
 /// request_id → 応答待ち送信箱の対応表。
 type PendingMap = HashMap<u64, oneshot::Sender<Result<Value, IpcError>>>;
 
@@ -123,6 +126,12 @@ pub struct IpcClient {
     /// IPC 無応答ウォッチドッグ（仕様決定 BE）が「受信が止まった」かを
     /// 判定するための入力で、std Mutex で保持する（reader が同期文脈で更新）。
     last_rx: Arc<Mutex<Instant>>,
+    /// 書込途中のタイムアウトやキャンセル・I/O 失敗によりフレーム境界が破損したフラグ。
+    /// true の間は後続コマンドを即 `IpcError::Closed` として弾き、reader タスクは維持して
+    /// ウォッチドッグ `ping()` 失敗から `respawn()` 自動復旧へ乗せる。
+    broken: AtomicBool,
+    #[cfg(test)]
+    test_stall_write: AtomicBool,
     reader: tokio::task::JoinHandle<()>,
 }
 
@@ -145,37 +154,54 @@ impl IpcClient {
             pending,
             next_request_id: AtomicU64::new(1),
             last_rx,
+            broken: AtomicBool::new(false),
+            #[cfg(test)]
+            test_stall_write: AtomicBool::new(false),
             reader,
         })
     }
 
     /// 直近の受信からの経過時間（ウォッチドッグの判定入力）。
+    /// `broken` 点灯中はイベント受信が続いていても操作不能であるため `Duration::MAX` を返し、
+    /// ウォッチドッグ `ping()` 失敗から `respawn()` 自動復旧へ確実に接続する。
     pub fn idle_for(&self) -> Duration {
+        if self.broken.load(Ordering::Acquire) {
+            return Duration::MAX;
+        }
         lock(&self.last_rx).elapsed()
     }
 
     /// JSON コマンドを送り、`request_id` に対応する応答を待つ。
     /// 応答の `data` フィールドを返す（無い場合は Null）。
     pub async fn command(&self, args: Vec<Value>) -> Result<Value, IpcError> {
+        self.command_with_timeout(args, COMMAND_TIMEOUT).await
+    }
+
+    async fn command_with_timeout(
+        &self,
+        args: Vec<Value>,
+        timeout: Duration,
+    ) -> Result<Value, IpcError> {
+        if self.broken.load(Ordering::Acquire) {
+            return Err(IpcError::Closed);
+        }
+
+        let deadline = tokio::time::Instant::now() + timeout;
         let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         lock(&self.pending).insert(request_id, tx);
+        let _guard = PendingGuard {
+            pending: self.pending.clone(),
+            id: request_id,
+        };
 
         let line = json!({ "command": args, "request_id": request_id }).to_string() + "\n";
-        {
-            let mut writer = self.writer.lock().await;
-            if let Err(e) = writer.write_all(line.as_bytes()).await {
-                lock(&self.pending).remove(&request_id);
-                return Err(e.into());
-            }
-        }
-        match tokio::time::timeout(COMMAND_TIMEOUT, rx).await {
+        self.write_payload_at(line.as_bytes(), deadline).await?;
+
+        match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(IpcError::Closed),
-            Err(_) => {
-                lock(&self.pending).remove(&request_id);
-                Err(IpcError::Timeout)
-            }
+            Err(_) => Err(IpcError::Timeout),
         }
     }
 
@@ -200,7 +226,11 @@ impl IpcClient {
         if commands.is_empty() {
             return Ok(Vec::new());
         }
+        if self.broken.load(Ordering::Acquire) {
+            return Err(IpcError::Closed);
+        }
 
+        let deadline = tokio::time::Instant::now() + timeout;
         let count = commands.len();
         let mut ids = Vec::with_capacity(count);
         let mut receivers = Vec::with_capacity(count);
@@ -226,13 +256,9 @@ impl IpcClient {
             ids,
         };
 
-        {
-            let mut writer = self.writer.lock().await;
-            writer.write_all(payload.as_bytes()).await?;
-            writer.flush().await?;
-        }
+        self.write_payload_at(payload.as_bytes(), deadline).await?;
 
-        let results = tokio::time::timeout(timeout, async {
+        let results = tokio::time::timeout_at(deadline, async {
             let mut out = Vec::with_capacity(receivers.len());
             for rx in receivers {
                 match rx.await {
@@ -248,9 +274,67 @@ impl IpcClient {
         Ok(results)
     }
 
+    /// ロック待機・書込・flush を単一 `deadline` で囲み、書込途中でタイムアウト・
+    /// キャンセル・I/O エラーが起きた場合は `broken` を立てて後続フレーム破損を防ぐ。
+    async fn write_payload_at(
+        &self,
+        payload: &[u8],
+        deadline: tokio::time::Instant,
+    ) -> Result<(), IpcError> {
+        let mut writer = tokio::time::timeout_at(deadline, self.writer.lock())
+            .await
+            .map_err(|_| IpcError::Timeout)?;
+        if self.broken.load(Ordering::Acquire) {
+            return Err(IpcError::Closed);
+        }
+        let mut write_guard = WriteGuard {
+            broken: &self.broken,
+            armed: true,
+        };
+        tokio::time::timeout_at(deadline, async {
+            #[cfg(test)]
+            if self.test_stall_write.load(Ordering::Acquire) {
+                std::future::pending::<()>().await;
+            }
+            writer.write_all(payload).await?;
+            writer.flush().await?;
+            Ok::<(), std::io::Error>(())
+        })
+        .await
+        .map_err(|_| IpcError::Timeout)??;
+        write_guard.armed = false;
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn pending_len(&self) -> usize {
         lock(&self.pending).len()
+    }
+}
+
+/// 単発 `command` で登録した `request_id` を終了・タイムアウト・キャンセル時に掃除する Drop ガード。
+struct PendingGuard {
+    pending: Arc<Mutex<PendingMap>>,
+    id: u64,
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        lock(&self.pending).remove(&self.id);
+    }
+}
+
+/// 書込途中でタイムアウト・キャンセル・I/O 失敗した際に `broken` を立てる Drop ガード。
+struct WriteGuard<'a> {
+    broken: &'a AtomicBool,
+    armed: bool,
+}
+
+impl Drop for WriteGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.broken.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -269,6 +353,70 @@ impl Drop for PendingBatchGuard {
     }
 }
 
+enum BoundedLine {
+    Line(String),
+    TooLong,
+    InvalidUtf8,
+    Eof,
+}
+
+/// 1 行上限 `max_bytes` 付きで改行区切り行を読み取る（CWE-400 対策）。
+/// 上限を超過した行はメモリを解放しつつ次の `\n` まで読み捨て、後続行と結合させない。
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let mut too_long = false;
+    let mut saw_any = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if !saw_any {
+                return Ok(BoundedLine::Eof);
+            }
+            if too_long {
+                return Ok(BoundedLine::TooLong);
+            }
+            break;
+        }
+        saw_any = true;
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if !too_long {
+                if buf.len().saturating_add(pos) > max_bytes {
+                    too_long = true;
+                } else {
+                    buf.extend_from_slice(&available[..pos]);
+                }
+            }
+            reader.consume(pos + 1);
+            if too_long {
+                return Ok(BoundedLine::TooLong);
+            }
+            break;
+        } else {
+            let len = available.len();
+            if !too_long {
+                if buf.len().saturating_add(len) > max_bytes {
+                    too_long = true;
+                    buf.clear();
+                    buf.shrink_to_fit();
+                } else {
+                    buf.extend_from_slice(available);
+                }
+            }
+            reader.consume(len);
+        }
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    match String::from_utf8(buf) {
+        Ok(s) => Ok(BoundedLine::Line(s)),
+        Err(_) => Ok(BoundedLine::InvalidUtf8),
+    }
+}
+
 fn spawn_reader(
     read: imp::ReadHalf,
     events: mpsc::Sender<IpcEvent>,
@@ -276,10 +424,24 @@ fn spawn_reader(
     last_rx: Arc<Mutex<Instant>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut lines = BufReader::new(read).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            *lock(&last_rx) = Instant::now();
-            dispatch_line(&line, &events, &pending);
+        let mut reader = BufReader::new(read);
+        loop {
+            match read_bounded_line(&mut reader, MAX_IPC_LINE_BYTES).await {
+                Ok(BoundedLine::Line(line)) => {
+                    *lock(&last_rx) = Instant::now();
+                    dispatch_line(&line, &events, &pending);
+                }
+                Ok(BoundedLine::TooLong) => {
+                    tracing::warn!(
+                        limit_bytes = MAX_IPC_LINE_BYTES,
+                        "mpv IPC: 受信行がサイズ上限を超過したため破棄して継続します"
+                    );
+                }
+                Ok(BoundedLine::InvalidUtf8) => {
+                    tracing::debug!("mpv IPC: UTF-8 として不正な行をスキップ");
+                }
+                Ok(BoundedLine::Eof) | Err(_) => break,
+            }
         }
         // 応答待ちのコマンドをすべて失敗させてから切断を通知する
         for (_, tx) in lock(&pending).drain() {
@@ -294,30 +456,32 @@ fn dispatch_line(line: &str, events: &mpsc::Sender<IpcEvent>, pending: &Arc<Mute
         tracing::debug!(line, "mpv IPC: 解釈不能な行をスキップ");
         return;
     };
+    let Value::Object(mut map) = v else {
+        return;
+    };
     // コマンド応答は request_id を持つ
-    if let Some(req_id) = v.get("request_id").and_then(Value::as_u64) {
+    if let Some(req_id) = map.get("request_id").and_then(Value::as_u64) {
         if let Some(tx) = lock(pending).remove(&req_id) {
-            let result = match v.get("error").and_then(Value::as_str) {
-                Some("success") | None => Ok(v.get("data").cloned().unwrap_or(Value::Null)),
+            let result = match map.get("error").and_then(Value::as_str) {
+                Some("success") | None => Ok(map.remove("data").unwrap_or(Value::Null)),
                 Some(err) => Err(IpcError::Mpv(err.to_string())),
             };
             let _ = tx.send(result);
         }
         return;
     }
-    let ev = match v.get("event").and_then(Value::as_str) {
+    let ev = match map.get("event").and_then(Value::as_str) {
         Some("property-change") => IpcEvent::PropertyChange {
-            id: v.get("id").and_then(Value::as_u64).unwrap_or(0),
-            name: v
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            data: v.get("data").cloned().unwrap_or(Value::Null),
+            id: map.get("id").and_then(Value::as_u64).unwrap_or(0),
+            name: match map.remove("name") {
+                Some(Value::String(s)) => s,
+                _ => String::new(),
+            },
+            data: map.remove("data").unwrap_or(Value::Null),
         },
         Some(name) => IpcEvent::Event {
             name: name.to_string(),
-            data: v.clone(),
+            data: Value::Object(map),
         },
         None => return,
     };
@@ -585,6 +749,123 @@ mod tests {
         let _ = release_tx.send(());
         server.await.unwrap();
     }
+
+    /// B-2 回帰テスト: 単発 `command` キャンセル時も `PendingGuard` で `pending` が掃除される。
+    #[tokio::test]
+    async fn command_cancel_drops_pending_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("single-cancel.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let (got_tx, got_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, _w) = stream.into_split();
+            let mut lines = BufReader::new(r).lines();
+            let _ = lines.next_line().await.unwrap();
+            let _ = got_tx.send(());
+            let _ = release_rx.await;
+        });
+        let (tx, _rx) = mpsc::channel(8);
+        let client = Arc::new(IpcClient::connect(&sock, tx).await.unwrap());
+        let c = client.clone();
+        let handle = tokio::spawn(async move {
+            let _ = c.command(vec![json!("get_property"), json!("pause")]).await;
+        });
+        got_rx.await.unwrap();
+        assert_eq!(client.pending_len(), 1);
+        handle.abort();
+        let _ = handle.await;
+        assert_eq!(client.pending_len(), 0);
+        let _ = release_tx.send(());
+        server.await.unwrap();
+    }
+
+    /// B-2 案 A 回帰テスト: 書込途中タイムアウト時に `broken` を立てて後続コマンドを即 `Closed` にしつつ
+    /// `reader` タスクは維持してイベント受信できることを検証する。
+    #[tokio::test]
+    async fn write_timeout_sets_broken_and_keeps_reader_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("write-timeout.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let (allow_event_tx, allow_event_rx) = oneshot::channel::<()>();
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (_r, mut w) = stream.into_split();
+            // 受信側を読まずに保持して送信バッファを詰まらせる
+            let _ = allow_event_rx.await;
+            w.write_all(br#"{"event":"property-change","id":1,"name":"pause","data":true}"#)
+                .await
+                .unwrap();
+            w.write_all(b"\n").await.unwrap();
+            w.flush().await.unwrap();
+            let _ = done_rx.await;
+        });
+        let (tx, mut rx) = mpsc::channel(8);
+        let client = IpcClient::connect(&sock, tx).await.unwrap();
+        client.test_stall_write.store(true, Ordering::Release);
+        let err = client
+            .command_with_timeout(
+                vec![json!("get_property"), json!("pause")],
+                Duration::from_millis(30),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IpcError::Timeout));
+        assert_eq!(client.pending_len(), 0);
+
+        // 後続コマンドは即 Closed
+        let err2 = client
+            .command(vec![json!("get_property"), json!("pause")])
+            .await
+            .unwrap_err();
+        assert!(matches!(err2, IpcError::Closed));
+
+        // reader タスクは維持されているためサーバからのイベントを受信できる
+        let _ = allow_event_tx.send(());
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(ev, IpcEvent::PropertyChange { name, .. } if name == "pause"));
+        assert_eq!(client.idle_for(), Duration::MAX);
+        let _ = done_tx.send(());
+        server.await.unwrap();
+    }
+
+    /// B-3 回帰テスト: 4 MiB 超過行を受信しても残余を読み捨てて次行の正常応答を処理できる。
+    #[tokio::test]
+    async fn oversized_ipc_line_is_discarded_and_next_reply_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("oversize.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, mut w) = stream.into_split();
+            let mut lines = BufReader::new(r).lines();
+            let req_line = lines.next_line().await.unwrap().unwrap();
+            let v: Value = serde_json::from_str(&req_line).unwrap();
+            let req_id = v["request_id"].as_u64().unwrap();
+            // 4 MiB + 128 バイトの超過行を先に流し、その直後に正常応答を送る
+            let mut huge = vec![b'a'; MAX_IPC_LINE_BYTES + 128];
+            huge.push(b'\n');
+            w.write_all(&huge).await.unwrap();
+            let reply = json!({"request_id": req_id, "error": "success", "data": 99});
+            w.write_all((reply.to_string() + "\n").as_bytes())
+                .await
+                .unwrap();
+            w.flush().await.unwrap();
+        });
+        let (tx, _rx) = mpsc::channel(8);
+        let client = IpcClient::connect(&sock, tx).await.unwrap();
+        let res = client
+            .command(vec![json!("get_property"), json!("volume")])
+            .await
+            .unwrap();
+        assert_eq!(res, json!(99));
+        server.await.unwrap();
+    }
 }
 
 /// Unix 版 tests と同じ 3 ケースを NamedPipeServer で検証する。
@@ -849,5 +1130,193 @@ mod tests {
         assert_eq!(client.pending_len(), 0);
         let _ = release_tx.send(());
         server_task.await.unwrap();
+    }
+
+    /// B-2 回帰テスト: 単発 `command` キャンセル時も `PendingGuard` で `pending` が掃除される。
+    #[tokio::test]
+    async fn command_cancel_drops_pending_entry() {
+        let pipe = pipe_path();
+        let server = ServerOptions::new().create(&pipe).unwrap();
+        let (got_tx, got_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move {
+            server.connect().await.unwrap();
+            let mut lines = BufReader::new(server).lines();
+            let _ = lines.next_line().await.unwrap();
+            let _ = got_tx.send(());
+            let _ = release_rx.await;
+        });
+        let (tx, _rx) = mpsc::channel(8);
+        let client = Arc::new(IpcClient::connect(&pipe, tx).await.unwrap());
+        let c = client.clone();
+        let handle = tokio::spawn(async move {
+            let _ = c.command(vec![json!("get_property"), json!("pause")]).await;
+        });
+        got_rx.await.unwrap();
+        assert_eq!(client.pending_len(), 1);
+        handle.abort();
+        let _ = handle.await;
+        assert_eq!(client.pending_len(), 0);
+        let _ = release_tx.send(());
+        server_task.await.unwrap();
+    }
+
+    /// B-2 案 A 回帰テスト: 書込途中タイムアウト時に `broken` を立てて後続コマンドを即 `Closed` にしつつ
+    /// `reader` タスクは維持してイベント受信できることを検証する。
+    #[tokio::test]
+    async fn write_timeout_sets_broken_and_keeps_reader_alive() {
+        let pipe = pipe_path();
+        let server = ServerOptions::new()
+            .in_buffer_size(1024)
+            .out_buffer_size(1024)
+            .create(&pipe)
+            .unwrap();
+        let (allow_event_tx, allow_event_rx) = oneshot::channel::<()>();
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move {
+            server.connect().await.unwrap();
+            let (_r, mut w) = tokio::io::split(server);
+            // 受信側を読まずに保持して送信パイプを詰まらせる
+            let _ = allow_event_rx.await;
+            w.write_all(br#"{"event":"property-change","id":1,"name":"pause","data":true}"#)
+                .await
+                .unwrap();
+            w.write_all(b"\n").await.unwrap();
+            w.flush().await.unwrap();
+            let _ = done_rx.await;
+        });
+        let (tx, mut rx) = mpsc::channel(8);
+        let client = IpcClient::connect(&pipe, tx).await.unwrap();
+        client.test_stall_write.store(true, Ordering::Release);
+        let err = client
+            .command_with_timeout(
+                vec![json!("get_property"), json!("pause")],
+                Duration::from_millis(30),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IpcError::Timeout));
+        assert_eq!(client.pending_len(), 0);
+
+        let err2 = client
+            .command(vec![json!("get_property"), json!("pause")])
+            .await
+            .unwrap_err();
+        assert!(matches!(err2, IpcError::Closed));
+
+        let _ = allow_event_tx.send(());
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(ev, IpcEvent::PropertyChange { name, .. } if name == "pause"));
+        assert_eq!(client.idle_for(), Duration::MAX);
+        let _ = done_tx.send(());
+        server_task.await.unwrap();
+    }
+
+    /// B-3 回帰テスト: 4 MiB 超過行を受信しても残余を読み捨てて次行の正常応答を処理できる。
+    #[tokio::test]
+    async fn oversized_ipc_line_is_discarded_and_next_reply_succeeds() {
+        let pipe = pipe_path();
+        let server = ServerOptions::new().create(&pipe).unwrap();
+        let server_task = tokio::spawn(async move {
+            server.connect().await.unwrap();
+            let (r, mut w) = tokio::io::split(server);
+            let mut lines = BufReader::new(r).lines();
+            let req_line = lines.next_line().await.unwrap().unwrap();
+            let v: Value = serde_json::from_str(&req_line).unwrap();
+            let req_id = v["request_id"].as_u64().unwrap();
+            let mut huge = vec![b'a'; MAX_IPC_LINE_BYTES + 128];
+            huge.push(b'\n');
+            w.write_all(&huge).await.unwrap();
+            let reply = json!({"request_id": req_id, "error": "success", "data": 99});
+            w.write_all((reply.to_string() + "\n").as_bytes())
+                .await
+                .unwrap();
+            w.flush().await.unwrap();
+        });
+        let (tx, _rx) = mpsc::channel(8);
+        let client = IpcClient::connect(&pipe, tx).await.unwrap();
+        let res = client
+            .command(vec![json!("get_property"), json!("volume")])
+            .await
+            .unwrap();
+        assert_eq!(res, json!(99));
+        server_task.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod bounded_read_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[tokio::test]
+    async fn read_bounded_line_enforces_limit_and_preserves_next_line() {
+        // ちょうど上限長 + 超過行 + 次行の混在入力
+        let mut data = Vec::new();
+        data.extend_from_slice(b"exact\n");
+        data.extend_from_slice(b"too_long_line\n");
+        data.extend_from_slice(b"ok\r\n");
+        let mut reader = BufReader::with_capacity(4, Cursor::new(data));
+
+        match read_bounded_line(&mut reader, 5).await.unwrap() {
+            BoundedLine::Line(s) => assert_eq!(s, "exact"),
+            _ => panic!("expected exact line"),
+        }
+        match read_bounded_line(&mut reader, 5).await.unwrap() {
+            BoundedLine::TooLong => {}
+            _ => panic!("expected TooLong"),
+        }
+        match read_bounded_line(&mut reader, 5).await.unwrap() {
+            BoundedLine::Line(s) => assert_eq!(s, "ok"),
+            _ => panic!("expected ok line"),
+        }
+        match read_bounded_line(&mut reader, 5).await.unwrap() {
+            BoundedLine::Eof => {}
+            _ => panic!("expected Eof"),
+        }
+    }
+
+    #[test]
+    fn dispatch_line_moves_data_for_replies_and_events() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(HashMap::new()));
+
+        let (resp_tx, mut resp_rx) = tokio::sync::oneshot::channel();
+        lock(&pending).insert(7, resp_tx);
+        dispatch_line(
+            r#"{"request_id":7,"error":"success","data":{"nested":[1,2]}}"#,
+            &tx,
+            &pending,
+        );
+        assert_eq!(
+            resp_rx.try_recv().unwrap().unwrap(),
+            json!({"nested": [1, 2]})
+        );
+
+        dispatch_line(
+            r#"{"event":"property-change","id":3,"name":"time-pos","data":42.5}"#,
+            &tx,
+            &pending,
+        );
+        match rx.try_recv().unwrap() {
+            IpcEvent::PropertyChange { id, name, data } => {
+                assert_eq!(id, 3);
+                assert_eq!(name, "time-pos");
+                assert_eq!(data, json!(42.5));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        dispatch_line(r#"{"event":"end-file","reason":"eof"}"#, &tx, &pending);
+        match rx.try_recv().unwrap() {
+            IpcEvent::Event { name, data } => {
+                assert_eq!(name, "end-file");
+                assert_eq!(data["reason"], json!("eof"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

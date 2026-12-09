@@ -48,6 +48,43 @@ pub(crate) fn is_live_continuation_ended(next: Option<crate::innertube::Continua
     !matches!(next, Some(crate::innertube::ContinuationKind::Live))
 }
 
+struct SessionEntry {
+    gen: u64,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct PollerState {
+    next_gen: u64,
+    /// video_id -> 実行中タスクの世代・JoinHandle（停止は `abort()`）。
+    sessions: HashMap<String, SessionEntry>,
+    /// video_id -> チャット表示の利用者キー集合。埋め込みパネルと
+    /// ポップアップ窓を同一動画の利用者として数え、空になった時点で
+    /// ポーラーを止める（FR-27、仕様決定 AT。別ウィンドウの利用者は
+    /// メイン窓のフロントが数えられないためバックエンドで参照保持する）。
+    consumers: HashMap<String, HashSet<String>>,
+}
+
+/// `run` の終了・エラー・abort を問わず、自世代と一致する場合のみ `sessions` から外す Drop ガード。
+struct SessionDropGuard {
+    poller: Arc<ChatPoller>,
+    video_id: String,
+    gen: u64,
+}
+
+impl Drop for SessionDropGuard {
+    fn drop(&mut self) {
+        let mut st = lock(&self.poller.state);
+        if st
+            .sessions
+            .get(&self.video_id)
+            .is_some_and(|entry| entry.gen == self.gen)
+        {
+            st.sessions.remove(&self.video_id);
+        }
+    }
+}
+
 /// 動画ごとのチャットポーリングを管理する。ホスト側で `Arc` 共有する。
 pub struct ChatPoller {
     events: Arc<dyn EventSink>,
@@ -58,13 +95,9 @@ pub struct ChatPoller {
     /// 共有の NG 評価器。所有者は `filter::NgMatcher`（chat 以外の
     /// コマンドも使うためここでは参照だけ持つ）。
     ng: Arc<NgMatcher>,
-    /// video_id -> 実行中タスクの JoinHandle（停止は `abort()`）。
-    sessions: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
-    /// video_id -> チャット表示の利用者キー集合。埋め込みパネルと
-    /// ポップアップ窓を同一動画の利用者として数え、空になった時点で
-    /// ポーラーを止める（FR-27、仕様決定 AT。別ウィンドウの利用者は
-    /// メイン窓のフロントが数えられないためバックエンドで参照保持する）。
-    consumers: Mutex<HashMap<String, HashSet<String>>>,
+    /// `consumers`・`sessions`・世代番号を単一 Mutex で管理し、
+    /// `acquire`/`release`/`run` 終了の TOCTOU を解消する。
+    state: Mutex<PollerState>,
 }
 
 impl ChatPoller {
@@ -83,8 +116,7 @@ impl ChatPoller {
             popup_window,
             innertube,
             ng,
-            sessions: Mutex::new(HashMap::new()),
-            consumers: Mutex::new(HashMap::new()),
+            state: Mutex::new(PollerState::default()),
         }
     }
 
@@ -93,64 +125,75 @@ impl ChatPoller {
     /// 既に同じ動画のセッションがある場合はそちらの同期先が維持される
     /// （セッションは動画 ID ごとに 1 本。仕様決定 AQ の制約として明記）
     pub fn acquire(self: &Arc<Self>, video_id: &str, consumer: &str, instance_id: Option<u32>) {
-        lock(&self.consumers)
+        let mut st = lock(&self.state);
+        st.consumers
             .entry(video_id.to_string())
             .or_default()
             .insert(consumer.to_string());
-        self.start(video_id, instance_id);
+        if st.sessions.contains_key(video_id) {
+            return;
+        }
+        st.next_gen = st.next_gen.wrapping_add(1);
+        let gen = st.next_gen;
+        let poller = Arc::clone(self);
+        let vid = video_id.to_string();
+        let handle = tokio::spawn(async move { poller.run(&vid, instance_id, gen).await });
+        st.sessions
+            .insert(video_id.to_string(), SessionEntry { gen, handle });
     }
 
     /// 利用者を 1 件解除し、最後の利用者なら取得を止める。
     pub fn release(&self, video_id: &str, consumer: &str) {
-        // consumers ロックを保持したまま止める。こうすると、解除と並行した
-        // acquire が consumers ロック待ちになり、新しい利用者を登録した直後に
-        // その新セッションがここの abort に巻き込まれる競合を避けられる
-        let mut consumers = lock(&self.consumers);
-        let empty = if let Some(set) = consumers.get_mut(video_id) {
-            set.remove(consumer);
-            if set.is_empty() {
-                consumers.remove(video_id);
-                true
+        let handle = {
+            let mut st = lock(&self.state);
+            let empty = if let Some(set) = st.consumers.get_mut(video_id) {
+                set.remove(consumer);
+                if set.is_empty() {
+                    st.consumers.remove(video_id);
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
+            };
+            if empty {
+                st.sessions.remove(video_id).map(|entry| entry.handle)
+            } else {
+                None
             }
-        } else {
-            false
         };
-        if empty {
-            if let Some(h) = lock(&self.sessions).remove(video_id) {
-                h.abort();
-            }
+        if let Some(h) = handle {
+            h.abort();
         }
-    }
-
-    /// 指定動画のチャット取得を開始する。既に動いていれば何もしない。
-    /// `instance_id` はリプレイの同期先を固定するためのパネル起票インスタンス。
-    /// 既に同じ動画のセッションがある場合はそちらの同期先が維持される
-    /// （セッションは動画 ID ごとに 1 本。仕様決定 AQ の制約として明記）
-    fn start(self: &Arc<Self>, video_id: &str, instance_id: Option<u32>) {
-        // 利用者登録なしでは動かさない。acquire と stop の競合で
-        // 利用者なしのセッションが残らないようにするためのガード
-        if !lock(&self.consumers).contains_key(video_id) {
-            return;
-        }
-        let mut sessions = lock(&self.sessions);
-        if sessions.contains_key(video_id) {
-            return;
-        }
-        let poller = Arc::clone(self);
-        let vid = video_id.to_string();
-        let handle = tokio::spawn(async move { poller.run(&vid, instance_id).await });
-        sessions.insert(video_id.to_string(), handle);
     }
 
     /// 全セッションを止めて利用者登録も消す（アプリ終了時）。
     pub fn stop_all(&self) {
-        let handles: Vec<_> = lock(&self.sessions).drain().map(|(_, h)| h).collect();
-        lock(&self.consumers).clear();
+        let handles: Vec<_> = {
+            let mut st = lock(&self.state);
+            st.consumers.clear();
+            st.sessions.drain().map(|(_, entry)| entry.handle).collect()
+        };
         for h in handles {
             h.abort();
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_consumer(&self, video_id: &str, consumer: &str) -> bool {
+        lock(&self.state)
+            .consumers
+            .get(video_id)
+            .is_some_and(|set| set.contains(consumer))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn consumer_count(&self, video_id: &str) -> usize {
+        lock(&self.state)
+            .consumers
+            .get(video_id)
+            .map_or(0, HashSet::len)
     }
 
     /// `chat://status` を発行する。
@@ -174,9 +217,14 @@ impl ChatPoller {
     }
 
     /// 1 動画のポーリングループ。終了・エラー・中断のいずれでも
-    /// `sessions` から自分を外して終わる。
+    /// `SessionDropGuard` により自世代一致時のみ `sessions` から自分を外して終わる。
     /// 初期継続トークンの種別でライブ/リプレイを自動判定する（仕様決定 AQ）。
-    async fn run(self: &Arc<Self>, video_id: &str, instance_id: Option<u32>) {
+    async fn run(self: &Arc<Self>, video_id: &str, instance_id: Option<u32>, gen: u64) {
+        let _session_guard = SessionDropGuard {
+            poller: Arc::clone(self),
+            video_id: video_id.to_string(),
+            gen,
+        };
         let html = match self.innertube.watch_html(video_id).await {
             Ok(html) => html,
             Err(e) => {
@@ -185,7 +233,6 @@ impl ChatPoller {
                     "error",
                     &format!("watch ページの取得に失敗: {e}"),
                 );
-                lock(&self.sessions).remove(video_id);
                 return;
             }
         };
@@ -212,7 +259,6 @@ impl ChatPoller {
                 );
             }
         }
-        lock(&self.sessions).remove(video_id);
     }
 
     /// リプレイ同期用の再生位置（ms）。パネル起票のインスタンスが指定
@@ -336,7 +382,7 @@ impl ChatPoller {
                 .or(last_pos)
                 .unwrap_or(0);
             // 位置 + LOOKAHEAD までバッファが無ければ継続を先読みする
-            while let Some(c) = cont.clone() {
+            while cont.is_some() {
                 // 未送出の先読みが上限なら、送出が進むまで追加取得を休む。
                 // 高頻度チャットの LOOKAHEAD 窓でも items が肥大しないようにする
                 if items.len() - emit_idx >= REPLAY_BUF_MAX {
@@ -346,6 +392,9 @@ impl ChatPoller {
                 if tail >= pos + REPLAY_LOOKAHEAD_MS {
                     break;
                 }
+                let Some(c) = cont.take() else {
+                    break;
+                };
                 match self.innertube.get_live_chat_replay(&c).await {
                     Ok(v) => {
                         if failures >= WARN_AFTER_FAILURES {
@@ -406,16 +455,7 @@ impl ChatPoller {
                                 PremiereCorrection::None => 0,
                             };
                         }
-                        let mut appended = false;
-                        for e in events {
-                            // 補正後の動画内時刻。オフセットを持たない項目は 0 扱い
-                            let off = e.video_offset_ms.unwrap_or(0) - correction_ms;
-                            items.push((off, e));
-                            appended = true;
-                        }
-                        if appended && items.len() > 1 {
-                            items.sort_unstable_by_key(|(o, _)| *o);
-                        }
+                        append_replay_events(&mut items, events, correction_ms);
                         // リプレイ経路では `liveChatReplayContinuationData` のみを
                         // 辿る。併存する `playerSeekContinuationData`（シーク用）は
                         // バッファ方式では使わない（仕様決定 AQ）
@@ -428,6 +468,7 @@ impl ChatPoller {
                         }
                     }
                     Err(e) => {
+                        cont = Some(c);
                         failures += 1;
                         if failures == WARN_AFTER_FAILURES {
                             self.status(
@@ -610,6 +651,28 @@ pub(crate) fn premiere_correction_decide(
     }
 }
 
+/// リプレイバッファへイベント列を追記し、既存末尾より前または到着順が逆転した場合のみソートする。
+fn append_replay_events(
+    items: &mut Vec<(i64, ChatEvent)>,
+    events: Vec<ChatEvent>,
+    correction_ms: i64,
+) {
+    let mut prev_off = items.last().map(|(o, _)| *o).unwrap_or(i64::MIN);
+    let mut needs_sort = false;
+    for e in events {
+        // 補正後の動画内時刻。オフセットを持たない項目は 0 扱い
+        let off = e.video_offset_ms.unwrap_or(0) - correction_ms;
+        if off < prev_off {
+            needs_sort = true;
+        }
+        prev_off = off;
+        items.push((off, e));
+    }
+    if needs_sort {
+        items.sort_unstable_by_key(|(o, _)| *o);
+    }
+}
+
 /// リプレイ先頭メッセージの投稿時刻（ms）。前置きの実測推定に使う
 /// （FR-71、仕様決定 CV）。削除イベントは実投稿時刻を持たない
 /// （正規化時に現在時刻を入れる）ため先頭メッセージから除外する。
@@ -657,5 +720,107 @@ mod tests {
         });
         let replay_next = next_continuation(&replay_json).map(|(_, _, k)| k);
         assert!(is_live_continuation_ended(replay_next));
+    }
+
+    /// B-4 回帰テスト: 旧セッションの `SessionDropGuard` が後から Drop されても、
+    /// 既に新世代で張り直された `sessions` エントリを誤って削除しないことを検証する。
+    #[tokio::test]
+    async fn session_drop_guard_only_removes_matching_generation() {
+        use crate::db::Db;
+        use crate::ports::{EventSink, NoopEventSink, NoopMonitorProvider, NoopPopupWindow};
+
+        let db = Db::connect_in_memory().unwrap();
+        let clients = crate::util::http::HttpClients::new().unwrap();
+        let tube = std::sync::Arc::new(crate::innertube::InnerTube::with_client(
+            clients.standard.clone(),
+        ));
+        let events: std::sync::Arc<dyn EventSink> = std::sync::Arc::new(NoopEventSink);
+        let players = std::sync::Arc::new(crate::mpv::PlayerManager::new(
+            events.clone(),
+            std::sync::Arc::new(NoopMonitorProvider),
+            db.clone(),
+            std::path::PathBuf::from("."),
+            crate::yt::YtDlpResolver::new(None),
+            None,
+            None,
+            clients.standard,
+            std::sync::Arc::new(|_, _, _, _| {}),
+            std::sync::Arc::new(|_| {}),
+        ));
+        let ng = std::sync::Arc::new(crate::filter::NgMatcher::new(db.clone(), events.clone()));
+        let poller = std::sync::Arc::new(super::ChatPoller::new(
+            events,
+            db,
+            players,
+            std::sync::Arc::new(NoopPopupWindow),
+            tube,
+            ng,
+        ));
+
+        // 世代 1 と世代 2 を模したダミータスクを登録
+        let h1 = tokio::spawn(std::future::pending::<()>());
+        let h2 = tokio::spawn(std::future::pending::<()>());
+        {
+            let mut st = super::lock(&poller.state);
+            st.sessions.insert(
+                "vid_b4".to_string(),
+                super::SessionEntry { gen: 2, handle: h2 },
+            );
+        }
+
+        // 世代 1 の Drop ガードが落ちても世代 2 は残る
+        drop(super::SessionDropGuard {
+            poller: std::sync::Arc::clone(&poller),
+            video_id: "vid_b4".to_string(),
+            gen: 1,
+        });
+        assert!(super::lock(&poller.state).sessions.contains_key("vid_b4"));
+
+        // 世代 2 の Drop ガードが落ちると削除される
+        drop(super::SessionDropGuard {
+            poller: std::sync::Arc::clone(&poller),
+            video_id: "vid_b4".to_string(),
+            gen: 2,
+        });
+        assert!(!super::lock(&poller.state).sessions.contains_key("vid_b4"));
+        h1.abort();
+    }
+
+    #[test]
+    fn append_replay_events_sorts_only_when_out_of_order() {
+        use crate::model::{ChatEvent, ChatKind};
+        let mk = |id: &str, offset_ms: i64| ChatEvent {
+            video_id: "v".to_string(),
+            item_id: id.to_string(),
+            kind: ChatKind::Text,
+            author_name: None,
+            author_channel_id: None,
+            message: id.to_string(),
+            amount_display: None,
+            posted_at_usec: 0,
+            video_offset_ms: Some(offset_ms),
+            ng: false,
+            hl: false,
+        };
+
+        let mut items = Vec::new();
+        super::append_replay_events(&mut items, vec![mk("a", 1000), mk("b", 2000)], 500);
+        assert_eq!(
+            items
+                .iter()
+                .map(|(o, e)| (*o, e.item_id.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(500, "a"), (1500, "b")]
+        );
+
+        // 順序逆転あり（既存末尾 1500 より前の 1000 を含む）
+        super::append_replay_events(&mut items, vec![mk("d", 3000), mk("c", 1500)], 500);
+        assert_eq!(
+            items
+                .iter()
+                .map(|(o, e)| (*o, e.item_id.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(500, "a"), (1000, "c"), (1500, "b"), (2500, "d")]
+        );
     }
 }

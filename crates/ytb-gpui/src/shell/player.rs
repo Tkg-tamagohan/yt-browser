@@ -1,0 +1,1850 @@
+//! 再生画面 `/`・プレイヤーカード管理・操作・PiP 整列・購読・概要欄・描画。
+
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui::{div, prelude::*, px, Context, IntoElement, SharedString};
+use ytb_core::model::{normalize_video_id, PlayStatus, PlayerAction, PlayerState, PlayingChannel};
+use ytb_core::workflow;
+
+use crate::components::button::{button, ButtonVariant};
+use crate::components::related_panel::{
+    render_related_panel, RelatedPanelCallbacks, RelatedPanelState,
+};
+use crate::components::seek_bar::{SeekBar, SeekBarEvent};
+use crate::components::toast::{ToastAction, ToastKind};
+use crate::components::video_context_menu::{ContextMenuSource, ContextMenuTrigger};
+use crate::i18n::{t, t_fmt};
+use crate::logic::ab::AbState;
+use crate::logic::deeplink::parse_time_param_from_str;
+use crate::logic::desc::{parse_description, DescSegment};
+use crate::logic::format::{
+    fmt_duration, link_copy_text, quality_label, sanitize_media_title, sub_track_label,
+    QUALITY_PRESETS, SPEED_PRESETS,
+};
+use crate::logic::pip_tile::{pip_tile_geometry, pip_tile_grid, pip_tile_monitor};
+use crate::logic::queue::LoopMode;
+use crate::platform;
+
+use super::{
+    CachedDescLine, CachedDescSegment, PlayerCardEntry, ShellView, NORMAL_TOAST_DURATION,
+    SETTING_WINDOW_SCREEN,
+};
+
+impl ShellView {
+    // =========================================================================
+    // 再生画面 `/`（150ms デバウンス＋世代管理レジュームヒント・再生開始）
+    // =========================================================================
+
+    pub(super) fn schedule_resume_hint(&mut self, cx: &mut Context<Self>) {
+        let query = self.play_input.read(cx).text().trim().to_string();
+        self.resume_req = self.resume_req.saturating_add(1);
+        let req = self.resume_req;
+        if query.is_empty() {
+            self.resume_hint = None;
+            cx.notify();
+            return;
+        }
+        // 入力の動画 ID が既存の resume_hint と一致しなくなったらデバウンス完了を待たず即クリアする
+        if let Some(hint) = &self.resume_hint {
+            if normalize_video_id(&query).as_deref() != Some(hint.video_id.as_str()) {
+                self.resume_hint = None;
+                cx.notify();
+            }
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(150))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.resume_req == req {
+                    view.fetch_resume_hint(req, query, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn refresh_resume_hint_now(&mut self, cx: &mut Context<Self>) {
+        let query = self.play_input.read(cx).text().trim().to_string();
+        self.resume_req = self.resume_req.saturating_add(1);
+        let req = self.resume_req;
+        if query.is_empty() {
+            self.resume_hint = None;
+            return;
+        }
+        self.fetch_resume_hint(req, query, cx);
+    }
+
+    fn fetch_resume_hint(&mut self, req: u64, query: String, cx: &mut Context<Self>) {
+        let Some(video_id) = normalize_video_id(&query) else {
+            self.resume_hint = None;
+            cx.notify();
+            return;
+        };
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || db.history_get(&video_id))
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .flatten();
+            let _ = this.update(cx, |view, cx| {
+                if view.resume_req != req {
+                    return;
+                }
+                let current_query = view.play_input.read(cx).text().trim().to_string();
+                if current_query != query {
+                    return;
+                }
+                view.resume_hint = res.filter(|h| !h.completed && h.position_sec > 0);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn trigger_play_from_input(
+        &mut self,
+        resume: bool,
+        pip: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        let query = self.play_input.read(cx).text().trim().to_string();
+        if query.is_empty() {
+            return;
+        }
+        let query_video_id = normalize_video_id(&query);
+        let resume_pos_if_applied = if resume && parse_time_param_from_str(&query).is_none() {
+            self.resume_hint
+                .as_ref()
+                .filter(|h| query_video_id.as_deref() == Some(h.video_id.as_str()))
+                .map(|h| h.position_sec as f64)
+        } else {
+            None
+        };
+        let players = Arc::clone(&self.players);
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    workflow::player::play_video(&query, resume, pip, None, None, &players, &db)
+                        .await
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(Ok(_)) => {
+                    if let Some(pos) = resume_pos_if_applied {
+                        let pos_str = fmt_duration(pos);
+                        view.push_toast(
+                            t_fmt(view.lang, "player.resumeApplied", &[("position", &pos_str)]),
+                            ToastKind::Info,
+                            cx,
+                        );
+                    }
+                }
+                Ok(Err(e)) => {
+                    let msg = e.to_string();
+                    view.push_toast(
+                        t_fmt(view.lang, "player.error", &[("message", &msg)]),
+                        ToastKind::Danger,
+                        cx,
+                    );
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    view.push_toast(
+                        t_fmt(view.lang, "player.error", &[("message", &msg)]),
+                        ToastKind::Danger,
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    // =========================================================================
+    // プレイヤーカード管理・操作・PiP 整列・購読・概要欄
+    // =========================================================================
+
+    pub(super) fn upsert_player_state(&mut self, state: PlayerState, cx: &mut Context<Self>) {
+        let instance_id = state.instance_id;
+        let video_id = state.video_id.clone();
+        let theme = self.theme;
+        let show_segments = self.sponsor_show_segments;
+
+        let mut need_channel_fetch = false;
+        let mut need_desc_fetch = false;
+
+        let cached_segments = self
+            .sponsor_segments
+            .get(&instance_id)
+            .filter(|(vid, _)| vid == &video_id)
+            .map(|(_, segs)| segs.clone());
+
+        let mut prev_video_for_chat: Option<String> = None;
+        if let Some(entry) = self.cards.get_mut(&instance_id) {
+            let video_changed = entry.state.video_id != video_id;
+            if video_changed {
+                prev_video_for_chat = Some(entry.state.video_id.clone());
+                self.ab_store.drop_instance(instance_id);
+            }
+            entry.state = state.clone();
+            entry.seek_bar.update(cx, |sb, cx| {
+                sb.update_state(state.position, state.duration, theme, show_segments, cx);
+                if video_changed {
+                    sb.set_segments(cached_segments.unwrap_or_default(), cx);
+                }
+            });
+            if entry.channel_video_id != video_id {
+                entry.channel_video_id = video_id.clone();
+                entry.channel = None;
+                entry.subscribing = false;
+                need_channel_fetch = true;
+            }
+            if entry.desc_open && entry.desc_video_id != video_id {
+                need_desc_fetch = true;
+            }
+        } else {
+            let seek_bar = cx.new(|cx| SeekBar::new(cx, theme, self.lang, show_segments));
+            seek_bar.update(cx, |sb, cx| {
+                sb.update_state(state.position, state.duration, theme, show_segments, cx);
+                if let Some(segs) = cached_segments {
+                    sb.set_segments(segs, cx);
+                }
+            });
+            cx.subscribe(
+                &seek_bar,
+                move |this, _, event: &SeekBarEvent, cx| match *event {
+                    SeekBarEvent::Seek(seconds) => {
+                        this.send_player_action(instance_id, PlayerAction::Seek { seconds }, cx);
+                    }
+                    SeekBarEvent::Focus => {
+                        this.close_video_context_menu(cx);
+                    }
+                },
+            )
+            .detach();
+
+            self.cards.insert(
+                instance_id,
+                PlayerCardEntry {
+                    state,
+                    seek_bar,
+                    channel: None,
+                    channel_video_id: video_id.clone(),
+                    channel_req: 0,
+                    subscribing: false,
+                    desc_open: false,
+                    desc_loading: false,
+                    desc_text: None,
+                    desc_parsed: None,
+                    desc_error: None,
+                    desc_req: 0,
+                    desc_video_id: String::new(),
+                    related: RelatedPanelState::new(),
+                },
+            );
+            need_channel_fetch = true;
+            if !self.audio_devices_loaded && !self.audio_devices_loading {
+                self.refresh_audio_devices(cx);
+            }
+        }
+
+        self.reconcile_chat_panel_on_player_state(
+            instance_id,
+            prev_video_for_chat.as_deref(),
+            &video_id,
+        );
+
+        if need_channel_fetch {
+            self.fetch_playing_channel(instance_id, video_id.clone(), cx);
+        }
+        if need_desc_fetch {
+            self.fetch_description_for_card(instance_id, video_id, cx);
+        }
+
+        // フォールバック表示のキュー項目を、再生で届いた実タイトルで補完する（仕様決定 BD）
+        if let Some(entry) = self.cards.get(&instance_id) {
+            let vid = entry.state.video_id.clone();
+            let title = entry.state.media_title.clone();
+            let q_fx = self.queue_store.on_player_media_title(&vid, &title);
+            self.apply_queue_effects(q_fx, cx);
+        }
+    }
+
+    pub(super) fn refresh_audio_devices(&mut self, cx: &mut Context<Self>) {
+        self.audio_devices_req = self.audio_devices_req.wrapping_add(1);
+        let req = self.audio_devices_req;
+        self.audio_devices_loading = true;
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { ytb_core::mpv::list_audio_devices().await })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.audio_devices_req != req {
+                    return;
+                }
+                view.audio_devices_loading = false;
+                match res {
+                    Ok(Ok(devs)) => {
+                        view.audio_devices = devs;
+                        view.audio_devices_loaded = true;
+                    }
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        tracing::warn!(error = %msg, "mpv 音声出力デバイス一覧の取得に失敗");
+                        view.push_toast(
+                            t_fmt(view.lang, "player.audioDevice.failed", &[("message", &msg)]),
+                            ToastKind::Warn,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        tracing::warn!(error = %msg, "mpv 音声出力デバイス取得タスクに失敗");
+                        view.push_toast(
+                            t_fmt(view.lang, "player.audioDevice.failed", &[("message", &msg)]),
+                            ToastKind::Warn,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn send_player_action(
+        &mut self,
+        instance_id: u32,
+        action: PlayerAction,
+        cx: &mut Context<Self>,
+    ) {
+        let is_quality_override = matches!(action, PlayerAction::Quality { .. });
+        let players = Arc::clone(&self.players);
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { players.control(instance_id, &action).await })
+                .await;
+            match res {
+                Ok(Ok(())) if is_quality_override => {
+                    let _ = this.update(cx, |view, _| {
+                        view.format_overrides.insert(instance_id);
+                    });
+                }
+                Ok(Err(e)) => {
+                    let msg = e.to_string();
+                    let _ = this.update(cx, |view, cx| {
+                        view.push_toast(
+                            t_fmt(view.lang, "player.error", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    });
+                }
+                _ => {}
+            }
+        })
+        .detach();
+    }
+
+    fn close_player(&mut self, instance_id: u32, cx: &mut Context<Self>) {
+        let players = Arc::clone(&self.players);
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let _ = rt
+                .spawn(async move { players.close(instance_id).await })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.cards.remove(&instance_id);
+                view.format_overrides.remove(&instance_id);
+                view.sponsor_segments.remove(&instance_id);
+                view.close_context_menu_if_source_card(instance_id, cx);
+                view.prune_shortcut_selection();
+                view.refresh_resume_hint_now(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn take_screenshot(&mut self, instance_id: u32, cx: &mut Context<Self>) {
+        let players = Arc::clone(&self.players);
+        let db = self.db.clone();
+        let dir = self.paths.data_dir.join("screenshots");
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    workflow::player::player_screenshot(instance_id, &dir, &players, &db).await
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(Ok(path)) => {
+                    let name = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("screenshot.png")
+                        .to_string();
+                    let label = SharedString::from(
+                        t(view.lang, "player.screenshot.openFolder").to_string(),
+                    );
+                    view.push_toast_with_action(
+                        t_fmt(view.lang, "player.screenshot.saved", &[("name", &name)]),
+                        ToastKind::Success,
+                        Some(label),
+                        Some(ToastAction::OpenFolder(path)),
+                        NORMAL_TOAST_DURATION,
+                        cx,
+                    );
+                }
+                Ok(Err(e)) => {
+                    let msg = e.to_string();
+                    view.push_toast(
+                        t_fmt(view.lang, "player.error", &[("message", &msg)]),
+                        ToastKind::Danger,
+                        cx,
+                    );
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    view.push_toast(
+                        t_fmt(view.lang, "player.error", &[("message", &msg)]),
+                        ToastKind::Danger,
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn tile_pip_windows(&mut self, cx: &mut Context<Self>) {
+        if self.pip_tile_busy {
+            return;
+        }
+        let pip_ids: Vec<u32> = self
+            .cards
+            .values()
+            .filter(|c| c.state.pip)
+            .map(|c| c.state.instance_id)
+            .collect();
+        if pip_ids.is_empty() {
+            return;
+        }
+        self.pip_tile_busy = true;
+        let monitor_provider = Arc::clone(&self.monitor_provider);
+        let db = self.db.clone();
+        let players = Arc::clone(&self.players);
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let total = pip_ids.len();
+            let outcome = rt
+                .spawn(async move {
+                    let monitors = monitor_provider.list_monitors();
+                    let saved = db.setting_get(SETTING_WINDOW_SCREEN).ok().flatten();
+                    let Some(target) = pip_tile_monitor(&monitors, saved.as_deref()) else {
+                        return Err::<(usize, Option<String>), &'static str>("no_monitor");
+                    };
+                    let (cols, rows) = pip_tile_grid(pip_ids.len());
+                    let mut ok_count = 0usize;
+                    let mut first_err: Option<String> = None;
+                    for (idx, id) in pip_ids.into_iter().enumerate() {
+                        let geometry =
+                            pip_tile_geometry(idx, cols, rows, target.width, target.height);
+                        match players
+                            .control(id, &PlayerAction::PipTile { geometry })
+                            .await
+                        {
+                            Ok(()) => ok_count += 1,
+                            Err(e) => {
+                                if first_err.is_none() {
+                                    first_err = Some(e.to_string());
+                                }
+                            }
+                        }
+                    }
+                    Ok((ok_count, first_err))
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.pip_tile_busy = false;
+                match outcome {
+                    Ok(Err("no_monitor")) => {
+                        view.push_toast(
+                            t(view.lang, "player.pipTile.noMonitor").to_string(),
+                            ToastKind::Warn,
+                            cx,
+                        );
+                    }
+                    Ok(Ok((ok, None))) => {
+                        let count_s = ok.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "player.pipTile.done", &[("count", &count_s)]),
+                            ToastKind::Success,
+                            cx,
+                        );
+                    }
+                    Ok(Ok((ok, Some(err)))) if ok > 0 => {
+                        let ok_s = ok.to_string();
+                        let total_s = total.to_string();
+                        view.push_toast(
+                            t_fmt(
+                                view.lang,
+                                "player.pipTile.partial",
+                                &[("ok", &ok_s), ("total", &total_s), ("message", &err)],
+                            ),
+                            ToastKind::Warn,
+                            cx,
+                        );
+                    }
+                    Ok(Ok((_, Some(err)))) => {
+                        view.push_toast(
+                            t_fmt(view.lang, "player.pipTile.failed", &[("message", &err)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                    Ok(Err(other)) => {
+                        view.push_toast(
+                            t_fmt(view.lang, "player.pipTile.failed", &[("message", other)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "player.pipTile.failed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn fetch_playing_channel(
+        &mut self,
+        instance_id: u32,
+        video_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.cards.get_mut(&instance_id) else {
+            return;
+        };
+        entry.channel_req = entry.channel_req.saturating_add(1);
+        let req = entry.channel_req;
+        let db = self.db.clone();
+        let ytapi = Arc::clone(&self.ytapi);
+        let innertube = Arc::clone(&self.innertube);
+        let resolver = self.ytdlp_resolver.clone();
+        let rt = self.rt_handle.clone();
+        let vid_clone = video_id.clone();
+
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    workflow::channel::playing_channel(
+                        &vid_clone, &db, &ytapi, &innertube, &resolver,
+                    )
+                    .await
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if let Some(entry) = view.cards.get_mut(&instance_id) {
+                    if entry.channel_req == req && entry.state.video_id == video_id {
+                        if let Ok(Ok(ch)) = res {
+                            entry.channel = Some(ch);
+                            cx.notify();
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn subscribe_card_channel(&mut self, instance_id: u32, cx: &mut Context<Self>) {
+        let Some(entry) = self.cards.get_mut(&instance_id) else {
+            return;
+        };
+        if entry.subscribing {
+            return;
+        }
+        let Some(input) = entry.channel.as_ref().and_then(|c| c.input.clone()) else {
+            return;
+        };
+        let target_video_id = entry.channel_video_id.clone();
+        let raw_input = input.clone();
+        entry.subscribing = true;
+        let db = self.db.clone();
+        let poller = Arc::clone(&self.feed_poller);
+        let ytapi = Arc::clone(&self.ytapi);
+        let resolver = self.ytdlp_resolver.clone();
+        let rt = self.rt_handle.clone();
+
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    let sub = workflow::channel::subscribe_channel(
+                        &input, None, &db, &poller, &ytapi, &resolver,
+                    )
+                    .await?;
+                    Ok::<_, workflow::WorkflowError>(sub.channel)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if let Some(entry) = view.cards.get_mut(&instance_id) {
+                    if entry.channel_video_id == target_video_id {
+                        entry.subscribing = false;
+                        if let Ok(Ok(ch)) = &res {
+                            entry.channel = Some(PlayingChannel {
+                                input: Some(ch.channel_id.clone()),
+                                title: Some(ch.title.clone()),
+                                subscribed: true,
+                            });
+                        }
+                    }
+                }
+                if let Ok(Ok(ch)) = &res {
+                    view.sync_subscribed_channel(ch, &raw_input, cx);
+                }
+                match res {
+                    Ok(Ok(ch)) => {
+                        view.push_toast(
+                            t_fmt(
+                                view.lang,
+                                "player.channel.subscribeDone",
+                                &[("title", &ch.title)],
+                            ),
+                            ToastKind::Success,
+                            cx,
+                        );
+                    }
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "player.error", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "player.error", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn toggle_description(&mut self, instance_id: u32, cx: &mut Context<Self>) {
+        let Some(entry) = self.cards.get_mut(&instance_id) else {
+            return;
+        };
+        entry.desc_open = !entry.desc_open;
+        if entry.desc_open {
+            let video_id = entry.state.video_id.clone();
+            self.fetch_description_for_card(instance_id, video_id, cx);
+        } else {
+            // キャッシュしない（FR-33: 開くたびに再取得）
+            entry.desc_req = entry.desc_req.saturating_add(1);
+            entry.desc_loading = false;
+            entry.desc_text = None;
+            entry.desc_parsed = None;
+            entry.desc_error = None;
+            entry.desc_video_id.clear();
+            cx.notify();
+        }
+    }
+
+    fn fetch_description_for_card(
+        &mut self,
+        instance_id: u32,
+        video_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.cards.get_mut(&instance_id) else {
+            return;
+        };
+        entry.desc_req = entry.desc_req.saturating_add(1);
+        let req = entry.desc_req;
+        entry.desc_loading = true;
+        entry.desc_text = None;
+        entry.desc_parsed = None;
+        entry.desc_error = None;
+        entry.desc_video_id = video_id.clone();
+
+        let ytapi = Arc::clone(&self.ytapi);
+        let innertube = Arc::clone(&self.innertube);
+        let rt = self.rt_handle.clone();
+        let vid_clone = video_id.clone();
+
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    workflow::discovery::get_description(&vid_clone, &ytapi, &innertube).await
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if let Some(entry) = view.cards.get_mut(&instance_id) {
+                    if !entry.desc_open || entry.desc_req != req || entry.state.video_id != video_id
+                    {
+                        return;
+                    }
+                    entry.desc_loading = false;
+                    match res {
+                        Ok(Ok(text)) => {
+                            entry.desc_parsed = Some(parse_description_lines(&text));
+                            entry.desc_text = Some(text);
+                        }
+                        Ok(Err(e)) => entry.desc_error = Some(e.to_string()),
+                        Err(e) => entry.desc_error = Some(e.to_string()),
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn render_play_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let lang = self.lang;
+        let metrics = self.density.metrics();
+
+        let force_btn_label = if self.pip_default {
+            t(lang, "play.btn.forceNormal")
+        } else {
+            t(lang, "play.btn.forcePip")
+        };
+        let force_pip_value = !self.pip_default;
+
+        let mut action_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(button(
+                "play-btn-start",
+                t(lang, "play.btn.play"),
+                ButtonVariant::Primary,
+                false,
+                theme,
+                cx.listener(|this, _, _, cx| {
+                    this.trigger_play_from_input(false, None, cx);
+                }),
+            ));
+
+        if let Some(hint) = &self.resume_hint {
+            let pos = fmt_duration(hint.position_sec as f64);
+            action_row = action_row.child(button(
+                "play-btn-resume",
+                t_fmt(lang, "play.btn.resume", &[("position", &pos)]),
+                ButtonVariant::Default,
+                false,
+                theme,
+                cx.listener(|this, _, _, cx| {
+                    this.trigger_play_from_input(true, None, cx);
+                }),
+            ));
+        }
+
+        action_row = action_row
+            .child(button(
+                "play-btn-force-mode",
+                force_btn_label,
+                ButtonVariant::Ghost,
+                false,
+                theme,
+                cx.listener(move |this, _, _, cx| {
+                    this.trigger_play_from_input(false, Some(force_pip_value), cx);
+                }),
+            ))
+            .child(button(
+                "play-btn-queue-add",
+                t(lang, "queue.add"),
+                ButtonVariant::Default,
+                false,
+                theme,
+                cx.listener(|this, _, _, cx| {
+                    this.trigger_queue_add_from_input(cx);
+                }),
+            ));
+
+        // ステータス行（DB + yt-dlp + 更新ボタン）
+        let db_text = match (self.db_schema_version, &self.db_error) {
+            (Some(v), _) => {
+                let vs = v.to_string();
+                t_fmt(lang, "play.dbStatus", &[("version", &vs)])
+            }
+            (None, Some(err)) => t_fmt(lang, "play.dbError", &[("message", err)]),
+            (None, None) => "...".to_string(),
+        };
+
+        let ytdlp_text = if self.ytdlp_checking {
+            t(lang, "play.ytdlp.checking").to_string()
+        } else if let Some(st) = &self.ytdlp_status {
+            match (&st.path, &st.version) {
+                (Some(p), Some(v)) => {
+                    t_fmt(lang, "play.ytdlp.found", &[("version", v), ("path", p)])
+                }
+                (Some(p), None) => {
+                    t_fmt(lang, "play.ytdlp.found", &[("version", "?"), ("path", p)])
+                }
+                (None, _) => t(lang, "play.ytdlp.missing").to_string(),
+            }
+        } else {
+            t(lang, "play.ytdlp.missing").to_string()
+        };
+
+        let play_form = div()
+            .p(px(metrics.row_pad_y + 4.0))
+            .rounded_md()
+            .bg(theme.bg_panel)
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.fg)
+                    .child(t(lang, "play.title").to_string()),
+            )
+            .child(self.play_input.clone())
+            .when_some(self.resume_hint.as_ref(), |el, hint| {
+                let pos = fmt_duration(hint.position_sec as f64);
+                let title = if hint.title.trim().is_empty() {
+                    hint.video_id.as_str()
+                } else {
+                    hint.title.as_str()
+                };
+                el.child(div().text_xs().text_color(theme.accent).child(t_fmt(
+                    lang,
+                    "play.resumeHint",
+                    &[("position", &pos), ("title", title)],
+                )))
+            })
+            .child(action_row)
+            .child(
+                div()
+                    .pt_1()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_3()
+                            .text_xs()
+                            .text_color(theme.fg_muted)
+                            .child(db_text)
+                            .child(ytdlp_text),
+                    )
+                    .child(button(
+                        "play-ytdlp-update",
+                        if self.ytdlp_updating {
+                            t(lang, "play.ytdlp.updating")
+                        } else {
+                            t(lang, "play.ytdlp.update")
+                        },
+                        ButtonVariant::Ghost,
+                        self.ytdlp_updating,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.run_ytdlp_update(cx);
+                        }),
+                    )),
+            );
+
+        // プレイヤーカードセクション
+        let pip_count = self.cards.values().filter(|c| c.state.pip).count();
+        let pip_count_s = pip_count.to_string();
+
+        let mut cards_section = div().flex().flex_col().gap_3().child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.fg)
+                        .child(t(lang, "player.section.title").to_string()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().text_xs().text_color(theme.fg_muted).child(t_fmt(
+                            lang,
+                            "player.pipTile.count",
+                            &[("count", &pip_count_s)],
+                        )))
+                        .child(button(
+                            "player-pip-tile",
+                            t(lang, "player.pipTile"),
+                            ButtonVariant::Default,
+                            self.pip_tile_busy || pip_count == 0,
+                            theme,
+                            cx.listener(|this, _, _, cx| {
+                                this.tile_pip_windows(cx);
+                            }),
+                        )),
+                ),
+        );
+
+        if self.cards.is_empty() {
+            cards_section = cards_section.child(
+                div()
+                    .p(px(metrics.row_pad_y + 4.0))
+                    .rounded_md()
+                    .bg(theme.bg_panel)
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_sm()
+                    .text_color(theme.fg_muted)
+                    .child(t(lang, "player.empty").to_string()),
+            );
+        } else {
+            for (&instance_id, entry) in &self.cards {
+                cards_section =
+                    cards_section.child(self.render_player_card(instance_id, entry, cx));
+            }
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(metrics.row_gap + 4.0))
+            .child(play_form)
+            .child(cards_section)
+    }
+
+    fn render_player_card(
+        &self,
+        instance_id: u32,
+        entry: &PlayerCardEntry,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let lang = self.lang;
+        let metrics = self.density.metrics();
+        let st = &entry.state;
+
+        let display_title = {
+            let clean = sanitize_media_title(&st.media_title);
+            if clean.is_empty() {
+                st.video_id.clone()
+            } else {
+                clean.to_string()
+            }
+        };
+        let status_label = match st.state {
+            PlayStatus::Idle => "IDLE",
+            PlayStatus::Playing => "PLAYING",
+            PlayStatus::Paused => "PAUSED",
+            PlayStatus::Buffering => "BUFFERING",
+            PlayStatus::Ended => "ENDED",
+        };
+
+        // チャンネル名＋購読ボタン
+        let channel_title = entry
+            .channel
+            .as_ref()
+            .and_then(|c| c.title.clone())
+            .unwrap_or_default();
+        let can_subscribe = entry
+            .channel
+            .as_ref()
+            .is_some_and(|c| c.input.is_some() && !c.subscribed);
+        let is_subscribed = entry.channel.as_ref().is_some_and(|c| c.subscribed);
+
+        let pause_next = !st.pause;
+        let vol_down = (st.volume - 10.0).clamp(0.0, 130.0);
+        let vol_up = (st.volume + 10.0).clamp(0.0, 130.0);
+        let vol_pct = st.volume.round() as i64;
+        let pip_next = !st.pip;
+        let video_id_copy = st.video_id.clone();
+        let media_title_copy = st.media_title.clone();
+
+        // 速度切替ボタン群
+        let mut speed_row = div().flex().flex_wrap().items_center().gap_1().child(
+            div()
+                .text_xs()
+                .text_color(theme.fg_muted)
+                .child(format!("{}:", t(lang, "player.speed"))),
+        );
+        for (idx, &spd) in SPEED_PRESETS.iter().enumerate() {
+            let active = (st.speed - spd).abs() < 0.01;
+            speed_row = speed_row.child(button(
+                SharedString::from(format!("p-{instance_id}-spd-{idx}")),
+                format!("{spd}x"),
+                if active {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Ghost
+                },
+                false,
+                theme,
+                cx.listener(move |this, _, _, cx| {
+                    this.send_player_action(instance_id, PlayerAction::Speed { value: spd }, cx);
+                }),
+            ));
+        }
+
+        // 画質プリセット群
+        let mut quality_row = div().flex().flex_wrap().items_center().gap_1().child(
+            div().text_xs().text_color(theme.fg_muted).child(format!(
+                "{}: {}",
+                t(lang, "player.quality"),
+                quality_label(lang, &st.format)
+            )),
+        );
+        for (idx, preset) in QUALITY_PRESETS.iter().enumerate() {
+            let active = st.format == preset.format;
+            let fmt_str = preset.format.to_string();
+            quality_row = quality_row.child(button(
+                SharedString::from(format!("p-{instance_id}-q-{idx}")),
+                t(lang, preset.label_key),
+                if active {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Ghost
+                },
+                false,
+                theme,
+                cx.listener(move |this, _, _, cx| {
+                    this.send_player_action(
+                        instance_id,
+                        PlayerAction::Quality {
+                            format: fmt_str.clone(),
+                        },
+                        cx,
+                    );
+                }),
+            ));
+        }
+
+        // 字幕トラック切替群
+        let mut sub_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.fg_muted)
+                    .child(format!("{}:", t(lang, "player.subtitle"))),
+            )
+            .child(button(
+                SharedString::from(format!("p-{instance_id}-sub-no")),
+                t(lang, "player.subtitle.off"),
+                if st.sid == "no" {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Ghost
+                },
+                false,
+                theme,
+                cx.listener(move |this, _, _, cx| {
+                    this.send_player_action(
+                        instance_id,
+                        PlayerAction::SubTrack { sid: "no".into() },
+                        cx,
+                    );
+                }),
+            ))
+            .child(button(
+                SharedString::from(format!("p-{instance_id}-sub-auto")),
+                t(lang, "player.subtitle.auto"),
+                if st.sid == "auto" {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Ghost
+                },
+                false,
+                theme,
+                cx.listener(move |this, _, _, cx| {
+                    this.send_player_action(
+                        instance_id,
+                        PlayerAction::SubTrack { sid: "auto".into() },
+                        cx,
+                    );
+                }),
+            ));
+        for track in &st.sub_tracks {
+            let sid_str = track.id.to_string();
+            let active = st.sid == sid_str;
+            let label = sub_track_label(track);
+            sub_row = sub_row.child(button(
+                SharedString::from(format!("p-{instance_id}-sub-{}", track.id)),
+                label,
+                if active {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Ghost
+                },
+                false,
+                theme,
+                cx.listener(move |this, _, _, cx| {
+                    this.send_player_action(
+                        instance_id,
+                        PlayerAction::SubTrack {
+                            sid: sid_str.clone(),
+                        },
+                        cx,
+                    );
+                }),
+            ));
+        }
+
+        // 音声出力先選択群（FR-32）
+        let current_audio = if st.audio_device.is_empty() {
+            "auto"
+        } else {
+            st.audio_device.as_str()
+        };
+        let mut audio_row = div().flex().flex_wrap().items_center().gap_1().child(
+            div()
+                .text_xs()
+                .text_color(theme.fg_muted)
+                .child(format!("{}:", t(lang, "player.audioDevice"))),
+        );
+        let has_auto = self.audio_devices.iter().any(|d| d.name == "auto");
+        if !has_auto {
+            audio_row = audio_row.child(button(
+                SharedString::from(format!("p-{instance_id}-adev-auto")),
+                t(lang, "player.audioDevice.auto"),
+                if current_audio == "auto" {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Ghost
+                },
+                false,
+                theme,
+                cx.listener(move |this, _, _, cx| {
+                    this.send_player_action(
+                        instance_id,
+                        PlayerAction::AudioDevice {
+                            device: "auto".to_string(),
+                        },
+                        cx,
+                    );
+                }),
+            ));
+        }
+        for (idx, dev) in self.audio_devices.iter().enumerate() {
+            let active = current_audio == dev.name;
+            let dev_name = dev.name.clone();
+            let label = if dev.name == "auto" {
+                t(lang, "player.audioDevice.auto").to_string()
+            } else if !dev.description.trim().is_empty() {
+                dev.description.clone()
+            } else {
+                dev.name.clone()
+            };
+            audio_row = audio_row.child(button(
+                SharedString::from(format!("p-{instance_id}-adev-{idx}")),
+                label,
+                if active {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Ghost
+                },
+                false,
+                theme,
+                cx.listener(move |this, _, _, cx| {
+                    this.send_player_action(
+                        instance_id,
+                        PlayerAction::AudioDevice {
+                            device: dev_name.clone(),
+                        },
+                        cx,
+                    );
+                }),
+            ));
+        }
+        let current_in_list =
+            current_audio == "auto" || self.audio_devices.iter().any(|d| d.name == current_audio);
+        if !current_in_list {
+            let current_name = current_audio.to_string();
+            audio_row = audio_row.child(button(
+                SharedString::from(format!("p-{instance_id}-adev-current")),
+                current_name.clone(),
+                ButtonVariant::Primary,
+                false,
+                theme,
+                cx.listener(move |this, _, _, cx| {
+                    this.send_player_action(
+                        instance_id,
+                        PlayerAction::AudioDevice {
+                            device: current_name.clone(),
+                        },
+                        cx,
+                    );
+                }),
+            ));
+        }
+        audio_row = audio_row.child(button(
+            SharedString::from(format!("p-{instance_id}-adev-refresh")),
+            if self.audio_devices_loading {
+                t(lang, "player.audioDevice.loading")
+            } else {
+                t(lang, "player.audioDevice.refresh")
+            },
+            ButtonVariant::Ghost,
+            self.audio_devices_loading,
+            theme,
+            cx.listener(|this, _, _, cx| {
+                this.refresh_audio_devices(cx);
+            }),
+        ));
+
+        // プレイヤーカード拡張ボタン群（キュー・ループ・A-B・ブックマーク・関連動画・ライブチャット）
+        let loop_mode = self.queue_store.loop_mode(instance_id);
+        let ab_state = self.ab_store.state_for(instance_id, &st.video_id);
+        let ab_busy = self.ab_in_flight.contains(&instance_id);
+        let carrying_queue = self.queue_store.queue_key_of_instance(instance_id);
+        let vid_for_ab = st.video_id.clone();
+        let vid_for_bm = st.video_id.clone();
+        let vid_for_chat = st.video_id.clone();
+        let pos_for_bm = st.position;
+        let chat_open = self.is_chat_panel_open(instance_id, &st.video_id);
+
+        let extra_actions_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .child(button(
+                SharedString::from(format!("p-{instance_id}-queue")),
+                t(lang, "queue.show"),
+                if carrying_queue.is_some() {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Default
+                },
+                false,
+                theme,
+                cx.listener(move |this, _, _, cx| {
+                    let target_key = this
+                        .queue_store
+                        .queue_key_of_instance(instance_id)
+                        .unwrap_or(None);
+                    this.open_queue_panel_for_key(target_key, cx);
+                    cx.notify();
+                }),
+            ))
+            .child(button(
+                SharedString::from(format!("p-{instance_id}-loop")),
+                t(lang, loop_mode.label_key()),
+                if loop_mode != LoopMode::None {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Default
+                },
+                false,
+                theme,
+                cx.listener(move |this, _, _, cx| {
+                    this.cycle_player_loop(instance_id, cx);
+                }),
+            ))
+            .child(button(
+                SharedString::from(format!("p-{instance_id}-ab")),
+                t(lang, ab_state.label_key()),
+                if ab_state != AbState::Off {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Default
+                },
+                ab_busy,
+                theme,
+                cx.listener(move |this, _, _, cx| {
+                    this.cycle_player_ab(instance_id, vid_for_ab.clone(), cx);
+                }),
+            ))
+            .child(button(
+                SharedString::from(format!("p-{instance_id}-bookmark")),
+                t(lang, "bookmark.add"),
+                ButtonVariant::Default,
+                false,
+                theme,
+                cx.listener(move |this, _, _, cx| {
+                    this.add_bookmark(vid_for_bm.clone(), pos_for_bm, cx);
+                }),
+            ))
+            .child(button(
+                SharedString::from(format!("p-{instance_id}-related")),
+                if entry.related.open {
+                    t(lang, "related.hide")
+                } else {
+                    t(lang, "related.show")
+                },
+                if entry.related.open {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Default
+                },
+                false,
+                theme,
+                cx.listener(move |this, _, _, cx| {
+                    this.toggle_related_panel(instance_id, cx);
+                }),
+            ))
+            .child(button(
+                SharedString::from(format!("p-{instance_id}-chat")),
+                if chat_open {
+                    t(lang, "chat.hide")
+                } else {
+                    t(lang, "chat.show")
+                },
+                if chat_open {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Default
+                },
+                false,
+                theme,
+                cx.listener(move |this, _, _, cx| {
+                    this.toggle_chat_panel(instance_id, vid_for_chat.clone(), cx);
+                }),
+            ));
+
+        let mut card = div()
+            .id(("ytb-player-card", instance_id as usize))
+            .p(px(metrics.row_pad_y + 4.0))
+            .rounded_md()
+            .bg(theme.bg_panel)
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .flex_col()
+            .gap_2()
+            // タイトル + 状態バッジ + チャンネル購読
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme.fg)
+                                    .child(format!("#{instance_id} {display_title}")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_xs()
+                                    .text_color(theme.fg_muted)
+                                    .child(status_label)
+                                    .when(st.fps.is_finite() && st.fps > 0.0, |el| {
+                                        el.child(format!("{:.0} fps", st.fps))
+                                    })
+                                    .when(st.pip, |el| {
+                                        el.child(
+                                            div()
+                                                .px_1()
+                                                .rounded_sm()
+                                                .bg(theme.bg_highlight)
+                                                .text_color(theme.fg)
+                                                .child("PiP"),
+                                        )
+                                    })
+                                    .when(!channel_title.is_empty(), |el| el.child(channel_title)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .when(can_subscribe || is_subscribed || entry.subscribing, |el| {
+                                let label = if entry.subscribing {
+                                    t(lang, "player.channel.subscribing")
+                                } else if is_subscribed {
+                                    t(lang, "player.channel.subscribed")
+                                } else {
+                                    t(lang, "player.channel.subscribe")
+                                };
+                                el.child(button(
+                                    SharedString::from(format!("p-{instance_id}-subch")),
+                                    label,
+                                    if is_subscribed {
+                                        ButtonVariant::Default
+                                    } else {
+                                        ButtonVariant::Primary
+                                    },
+                                    is_subscribed || entry.subscribing,
+                                    theme,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.subscribe_card_channel(instance_id, cx);
+                                    }),
+                                ))
+                            })
+                            .child(button(
+                                SharedString::from(format!("p-{instance_id}-close")),
+                                t(lang, "player.close"),
+                                ButtonVariant::Danger,
+                                false,
+                                theme,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.close_player(instance_id, cx);
+                                }),
+                            )),
+                    ),
+            )
+            // 自前シークバー
+            .child(entry.seek_bar.clone())
+            // トランスポート・音量・コマ送り
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1p5()
+                    .child(button(
+                        SharedString::from(format!("p-{instance_id}-pause")),
+                        if st.pause {
+                            t(lang, "player.resume")
+                        } else {
+                            t(lang, "player.pause")
+                        },
+                        ButtonVariant::Primary,
+                        false,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.send_player_action(
+                                instance_id,
+                                PlayerAction::Pause { value: pause_next },
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(button(
+                        SharedString::from(format!("p-{instance_id}-fb")),
+                        t(lang, "player.frameBack"),
+                        ButtonVariant::Default,
+                        false,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.send_player_action(instance_id, PlayerAction::FrameBackStep, cx);
+                        }),
+                    ))
+                    .child(button(
+                        SharedString::from(format!("p-{instance_id}-ff")),
+                        t(lang, "player.frameForward"),
+                        ButtonVariant::Default,
+                        false,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.send_player_action(instance_id, PlayerAction::FrameStep, cx);
+                        }),
+                    ))
+                    .child(button(
+                        SharedString::from(format!("p-{instance_id}-vdown")),
+                        format!("{} -10", t(lang, "player.volume")),
+                        ButtonVariant::Ghost,
+                        false,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.send_player_action(
+                                instance_id,
+                                PlayerAction::Volume { value: vol_down },
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .px_1p5()
+                            .text_xs()
+                            .text_color(theme.fg)
+                            .child(format!("{vol_pct}%")),
+                    )
+                    .child(button(
+                        SharedString::from(format!("p-{instance_id}-vup")),
+                        "+10",
+                        ButtonVariant::Ghost,
+                        false,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.send_player_action(
+                                instance_id,
+                                PlayerAction::Volume { value: vol_up },
+                                cx,
+                            );
+                        }),
+                    )),
+            )
+            .child(speed_row)
+            .child(quality_row)
+            .child(sub_row)
+            .child(audio_row)
+            // PiP・前面化・スクショ・リンクコピー・概要欄
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1p5()
+                    .child(button(
+                        SharedString::from(format!("p-{instance_id}-pip")),
+                        if st.pip {
+                            t(lang, "player.pip.on")
+                        } else {
+                            t(lang, "player.pip.off")
+                        },
+                        ButtonVariant::Default,
+                        false,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.send_player_action(
+                                instance_id,
+                                PlayerAction::Pip { enabled: pip_next },
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(button(
+                        SharedString::from(format!("p-{instance_id}-focus")),
+                        t(lang, "player.focus"),
+                        ButtonVariant::Default,
+                        false,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.send_player_action(instance_id, PlayerAction::FocusWindow, cx);
+                        }),
+                    ))
+                    .child(button(
+                        SharedString::from(format!("p-{instance_id}-shot")),
+                        t(lang, "player.screenshot"),
+                        ButtonVariant::Default,
+                        false,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.take_screenshot(instance_id, cx);
+                        }),
+                    ))
+                    .child(button(
+                        SharedString::from(format!("p-{instance_id}-copy")),
+                        t(lang, "player.copyLink"),
+                        ButtonVariant::Default,
+                        false,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            let text = link_copy_text(&video_id_copy, &media_title_copy);
+                            platform::write_clipboard_text(cx, text);
+                            this.push_toast(
+                                t(this.lang, "player.copyLink.done").to_string(),
+                                ToastKind::Success,
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(button(
+                        SharedString::from(format!("p-{instance_id}-desc")),
+                        if entry.desc_open {
+                            t(lang, "player.desc.close")
+                        } else {
+                            t(lang, "player.desc.open")
+                        },
+                        if entry.desc_open {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Default
+                        },
+                        false,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.toggle_description(instance_id, cx);
+                        }),
+                    )),
+            )
+            .child(extra_actions_row);
+
+        if entry.desc_open {
+            card = card.child(self.render_desc_panel(instance_id, entry, cx));
+        }
+
+        if entry.related.open {
+            let active_trigger = match self.context_menu.target.as_ref().map(|t| &t.trigger) {
+                Some(ContextMenuTrigger::ActionButton(k)) => Some(k.as_str()),
+                _ => None,
+            };
+            let selected_row = self.selected_related_row_for_instance(instance_id);
+            let source = ContextMenuSource::RelatedPanel { instance_id };
+
+            let e_play = cx.entity().clone();
+            let e_block = cx.entity().clone();
+            let e_fav = cx.entity().clone();
+            let e_pl_menu = cx.entity().clone();
+            let e_ctx = cx.entity().clone();
+            let e_wl = cx.entity().clone();
+            let e_qadd = cx.entity().clone();
+            let e_qnext = cx.entity().clone();
+            let e_lw = cx.entity().clone();
+
+            card = card.child(render_related_panel(
+                instance_id,
+                &entry.related,
+                &self.image_cache,
+                &self.thumbs,
+                &self.live_wait_ids,
+                active_trigger,
+                selected_row,
+                metrics,
+                theme,
+                lang,
+                RelatedPanelCallbacks {
+                    on_play: Rc::new(move |vid, _, cx| {
+                        e_play.update(cx, |this, cx| this.play_related_video(vid, cx));
+                    }),
+                    on_block: Rc::new(move |ch_id, ch_title, _, cx| {
+                        e_block.update(cx, |this, cx| {
+                            this.block_related_channel(instance_id, ch_id, ch_title, cx);
+                        });
+                    }),
+                    on_toggle_fav: Rc::new(move |video, faved, _, cx| {
+                        e_fav.update(cx, |this, cx| {
+                            this.toggle_favorite_for_source(source, video, faved, cx);
+                        });
+                    }),
+                    on_toggle_playlist_menu: Rc::new(move |trigger_key, video, x, y, win, cx| {
+                        e_pl_menu.update(cx, |this, cx| {
+                            this.toggle_video_context_menu_from_button(
+                                trigger_key,
+                                video,
+                                (x, y),
+                                source,
+                                win,
+                                cx,
+                            );
+                        });
+                    }),
+                    on_open_context_menu: Rc::new(move |video, x, y, win, cx| {
+                        e_ctx.update(cx, |this, cx| {
+                            this.open_video_context_menu(video, x, y, source, win, cx);
+                        });
+                    }),
+                    on_toggle_watch_later: Rc::new(move |video, wl, _, cx| {
+                        e_wl.update(cx, |this, cx| {
+                            this.toggle_watch_later_for_source(source, video, wl, cx);
+                        });
+                    }),
+                    on_queue_add: Rc::new(move |video, _, cx| {
+                        e_qadd.update(cx, |this, cx| this.queue_add_video_ref(video, cx));
+                    }),
+                    on_queue_play_next: Rc::new(move |video, _, cx| {
+                        e_qnext.update(cx, |this, cx| this.queue_play_next_video_ref(video, cx));
+                    }),
+                    on_toggle_live_wait: Rc::new(move |video, waiting, _, cx| {
+                        e_lw.update(cx, |this, cx| this.toggle_live_wait(video, waiting, cx));
+                    }),
+                },
+            ));
+        }
+
+        if chat_open {
+            card = card.child(self.render_chat_panel(instance_id, &st.video_id, cx));
+        }
+
+        card
+    }
+
+    fn render_desc_panel(
+        &self,
+        instance_id: u32,
+        entry: &PlayerCardEntry,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let lang = self.lang;
+
+        let mut panel = div()
+            .p_3()
+            .rounded_md()
+            .bg(theme.bg_inset)
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .flex_col()
+            .gap_1();
+
+        if entry.desc_loading {
+            return panel.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.fg_muted)
+                    .child(t(lang, "player.desc.loading").to_string()),
+            );
+        }
+
+        if let Some(err) = &entry.desc_error {
+            return panel.child(div().text_xs().text_color(theme.danger).child(t_fmt(
+                lang,
+                "player.desc.failed",
+                &[("message", err)],
+            )));
+        }
+
+        let Some(text) = &entry.desc_text else {
+            return panel.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.fg_muted)
+                    .child(t(lang, "player.desc.empty").to_string()),
+            );
+        };
+
+        if text.trim().is_empty() {
+            return panel.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.fg_muted)
+                    .child(t(lang, "player.desc.empty").to_string()),
+            );
+        }
+
+        let lines = entry.desc_parsed.as_deref().unwrap_or(&[]);
+        for (line_idx, cached_line) in lines.iter().enumerate() {
+            let segs = match cached_line {
+                CachedDescLine::Blank => {
+                    panel = panel.child(div().h(px(6.0)));
+                    continue;
+                }
+                CachedDescLine::Segments(segs) => segs,
+            };
+            let mut row = div().flex().flex_wrap().items_center().gap_1().text_xs();
+            for (seg_idx, seg) in segs.iter().enumerate() {
+                match seg {
+                    CachedDescSegment::Text(s) => {
+                        row = row.child(div().text_color(theme.fg).child(s.clone()));
+                    }
+                    CachedDescSegment::Url { text: label, url } => {
+                        let url = url.clone();
+                        row = row.child(
+                            div()
+                                .id((
+                                    "ytb-desc-url",
+                                    (instance_id as usize) * 10000 + line_idx * 100 + seg_idx,
+                                ))
+                                .text_color(theme.accent)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(theme.bg_hover))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Err(e) = platform::open_url(&url) {
+                                        this.push_toast(e, ToastKind::Danger, cx);
+                                    }
+                                }))
+                                .child(label.clone()),
+                        );
+                    }
+                    CachedDescSegment::Seek {
+                        text: label,
+                        seconds,
+                    } => {
+                        let seconds = *seconds;
+                        row = row.child(
+                            div()
+                                .id((
+                                    "ytb-desc-seek",
+                                    (instance_id as usize) * 10000 + line_idx * 100 + seg_idx,
+                                ))
+                                .px_1()
+                                .rounded_sm()
+                                .bg(theme.bg_highlight)
+                                .text_color(theme.fg)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(theme.accent))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.send_player_action(
+                                        instance_id,
+                                        PlayerAction::Seek { seconds },
+                                        cx,
+                                    );
+                                }))
+                                .child(label.clone()),
+                        );
+                    }
+                }
+            }
+            panel = panel.child(row);
+        }
+
+        panel
+    }
+}
+
+fn parse_description_lines(text: &str) -> Vec<CachedDescLine> {
+    text.split('\n')
+        .map(|raw_line| {
+            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            if line.is_empty() {
+                CachedDescLine::Blank
+            } else {
+                let segs = parse_description(line)
+                    .into_iter()
+                    .map(|seg| match seg {
+                        DescSegment::Text(s) => CachedDescSegment::Text(SharedString::from(s)),
+                        DescSegment::Url { text, url } => CachedDescSegment::Url {
+                            text: SharedString::from(text),
+                            url: SharedString::from(url),
+                        },
+                        DescSegment::Seek { text, seconds } => CachedDescSegment::Seek {
+                            text: SharedString::from(text),
+                            seconds,
+                        },
+                    })
+                    .collect();
+                CachedDescLine::Segments(segs)
+            }
+        })
+        .collect()
+}

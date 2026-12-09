@@ -49,14 +49,15 @@ impl Db {
 
     /// 1 件の取得。未登録は None。
     pub fn bookmark_get(&self, id: i64) -> Result<Option<VideoBookmark>, DbError> {
-        let conn = self.lock()?;
-        conn.query_row(
-            &format!("{BOOKMARK_SELECT} WHERE b.id = ?1"),
-            [id],
-            read_bookmark,
-        )
-        .optional()
-        .map_err(DbError::from)
+        self.with_read_conn(|conn| {
+            conn.query_row(
+                &format!("{BOOKMARK_SELECT} WHERE b.id = ?1"),
+                [id],
+                read_bookmark,
+            )
+            .optional()
+            .map_err(DbError::from)
+        })
     }
 
     /// ブックマーク一覧。保存の新しい順（`created_at` 降順、同時刻は

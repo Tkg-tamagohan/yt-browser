@@ -30,9 +30,9 @@ pub(crate) fn normalize_all(
     let mut out = Vec::new();
     for item in items {
         let Some(mut e) = (match item {
-            ActionItem::Item { v, offset_ms } => renderer_to_event(video_id, &v, offset_ms),
+            ActionItem::Item { v, offset_ms } => renderer_to_event(video_id, v, offset_ms),
             ActionItem::Deleted { target, offset_ms } => {
-                Some(deleted_to_event(video_id, &target, offset_ms))
+                Some(deleted_to_event(video_id, target, offset_ms))
             }
         }) else {
             continue;
@@ -70,13 +70,13 @@ pub(crate) fn commit_pending(
 /// アクションから取り出した処理対象。`Item` は renderer を含む
 /// `{<name>Renderer: {...}}` 形の値オブジェクト、`Deleted` は削除対象 ID。
 /// `offset_ms` はリプレイの動画内時刻（`videoOffsetTimeMsec`）、ライブでは None。
-enum ActionItem {
+enum ActionItem<'a> {
     Item {
-        v: Value,
+        v: &'a Value,
         offset_ms: Option<i64>,
     },
     Deleted {
-        target: String,
+        target: &'a str,
         offset_ms: Option<i64>,
     },
 }
@@ -85,7 +85,7 @@ enum ActionItem {
 /// `replayChatItemAction`（リプレイ由来）は内側の actions を再帰的に展開し、
 /// アクションレベルの `videoOffsetTimeMsec` を内側アイテムへ伝播する。
 /// 未知のアクションキーは `other` イベントにするため Item に流す。
-fn iter_action_items(action: &Value, offset_ms: Option<i64>, out: &mut Vec<ActionItem>) {
+fn iter_action_items<'a>(action: &'a Value, offset_ms: Option<i64>, out: &mut Vec<ActionItem<'a>>) {
     let Some(m) = action.as_object() else {
         return;
     };
@@ -93,10 +93,7 @@ fn iter_action_items(action: &Value, offset_ms: Option<i64>, out: &mut Vec<Actio
         match k.as_str() {
             "addChatItemAction" => {
                 if let Some(item) = v.get("item") {
-                    out.push(ActionItem::Item {
-                        v: item.clone(),
-                        offset_ms,
-                    });
+                    out.push(ActionItem::Item { v: item, offset_ms });
                 }
             }
             "replayChatItemAction" => {
@@ -116,16 +113,13 @@ fn iter_action_items(action: &Value, offset_ms: Option<i64>, out: &mut Vec<Actio
             "removeChatItemAction" | "markChatItemAsDeletedAction" => {
                 if let Some(id) = v.get("targetItemId").and_then(|t| t.as_str()) {
                     out.push(ActionItem::Deleted {
-                        target: id.to_string(),
+                        target: id,
                         offset_ms,
                     });
                 }
             }
             "clickTrackingParams" => {}
-            _ => out.push(ActionItem::Item {
-                v: v.clone(),
-                offset_ms,
-            }),
+            _ => out.push(ActionItem::Item { v, offset_ms }),
         }
     }
 }

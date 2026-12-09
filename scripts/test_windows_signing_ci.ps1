@@ -19,6 +19,8 @@ Secrets・管理者権限なしで実行可能な PowerShell 5.1 構文・BOM �
   WIN-SIGN-09: 複数証明書・秘密鍵なし PFX が Import-PfxCertificate 呼び出し前に拒否され、有効秘密鍵 PFX のみ通過すること
   WIN-SIGN-10: cleanup_windows_signing.ps1 が残存 codesign-* と一時 .pfx を掃討すること
   WIN-SIGN-11: verify_windows_signature.ps1 -TrustCertPath が検証失敗時でも元エラーを保ったまま一時ルート証明書を削除すること
+  WIN-SIGN-12: sign_minisign.ps1 の未設定・不正形式拒否、残存 minisign-* 掃討、および minisign 利用可能時の実署名検証
+  WIN-SIGN-13: build_and_sign_windows.ps1 -DryRun の本番環境変数混入拒否と使い捨て鍵生成・EphemeralKeySet 通過検証
 #>
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -68,6 +70,7 @@ function Invoke-PsScript {
 # WIN-SIGN-01: 全 Windows 署名 PowerShell スクリプトの UTF-8 BOM と PowerShell 5.1 構文検査
 $psScripts = @(
     'scripts\sign_windows.ps1',
+    'scripts\sign_minisign.ps1',
     'scripts\verify_windows_signature.ps1',
     'scripts\build_and_sign_windows.ps1',
     'scripts\cleanup_windows_signing.ps1',
@@ -121,6 +124,7 @@ New-Item -ItemType Directory -Path $sandbox -Force | Out-Null
 $signScript = Join-Path $repoRoot 'scripts\sign_windows.ps1'
 $verifyScript = Join-Path $repoRoot 'scripts\verify_windows_signature.ps1'
 $buildScript = Join-Path $repoRoot 'scripts\build_and_sign_windows.ps1'
+$minisignScript = Join-Path $repoRoot 'scripts\sign_minisign.ps1'
 
 try {
     # 有効な未署名 Windows PE 実行ファイルを生成（単なる MZ バイト列ではなく本物の PE ヘッダを持つ）
@@ -422,13 +426,23 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$TargetScript,
     [Parameter(Mandatory = $true)]
-    [string]$MarkerPath
+    [string]$MarkerPath,
+    [switch]$DryRun,
+    [string]$MinisignPath = ''
 )
 function global:Import-PfxCertificate {
     [System.IO.File]::WriteAllText($MarkerPath, 'CALLED', [System.Text.UTF8Encoding]::new($false))
     throw 'UNEXPECTED_IMPORT_PFX_CERTIFICATE_CALLED'
 }
-& $TargetScript
+if ($DryRun) {
+    $callArgs = @{ DryRun = $true }
+    if (-not [string]::IsNullOrWhiteSpace($MinisignPath)) {
+        $callArgs['MinisignPath'] = $MinisignPath
+    }
+    & $TargetScript @callArgs
+} else {
+    & $TargetScript
+}
 '@
     [System.IO.File]::WriteAllText($spyWrapper, $spyCode, [System.Text.UTF8Encoding]::new($true))
 
@@ -514,7 +528,11 @@ function global:Import-PfxCertificate {
     }
     Write-Host "[WIN-SIGN-09] OK: 複数証明書・秘密鍵なし PFX のインポート前直接拒否と有効秘密鍵 PFX の EphemeralKeySet 通過を確認"
 
-    # WIN-SIGN-10: cleanup_windows_signing.ps1 が残存 codesign-* と一時 .pfx を掃討すること
+    # WIN-SIGN-10: cleanup_windows_signing.ps1 が残存 codesign-* / minisign-* と一時秘密ファイルを掃討すること
+    $leftoverMsDir = Join-Path $isolatedRunnerTemp 'minisign-leftover-test'
+    New-Item -ItemType Directory -Path $leftoverMsDir -Force | Out-Null
+    [System.IO.File]::WriteAllBytes((Join-Path $leftoverMsDir 'signing.key'), [byte[]]@(5, 6, 7, 8))
+    [System.IO.File]::WriteAllBytes((Join-Path $leftoverMsDir 'stdin.in'), [byte[]]@(9, 10))
     $cleanupScript = Join-Path $repoRoot 'scripts\cleanup_windows_signing.ps1'
     $leftoverDir = Join-Path $isolatedRunnerTemp 'codesign-leftover-test'
     New-Item -ItemType Directory -Path $leftoverDir -Force | Out-Null
@@ -527,7 +545,7 @@ function global:Import-PfxCertificate {
     if ($res10.ExitCode -ne 0) {
         throw "[WIN-SIGN-10] cleanup_windows_signing.ps1 が失敗しました (exit=$($res10.ExitCode)): $($res10.Output)"
     }
-    if (Test-Path -LiteralPath $leftoverDir) {
+    if ((Test-Path -LiteralPath $leftoverDir) -or (Test-Path -LiteralPath $leftoverMsDir)) {
         throw "[WIN-SIGN-10] cleanup_windows_signing.ps1 が codesign-leftover-test を削除できませんでした。"
     }
     Write-Host "[WIN-SIGN-10] OK: cleanup_windows_signing.ps1 の残存一時ディレクトリ掃討を確認"
@@ -572,6 +590,194 @@ function global:Import-PfxCertificate {
         }
         Write-Host "[WIN-SIGN-11] OK (非管理者ローカル): -TrustCertPath の管理者権限必須チェックを確認 (実ストア登録・削除は管理者 CI ランナーで実行)"
     }
+    # WIN-SIGN-12: sign_minisign.ps1 の未設定・不正形式拒否・BOM なし入力・Base64 .sig 生成・異常終了時 cleanup 検証
+    $msPayload = Join-Path $sandbox 'minisign_payload.bin'
+    [System.IO.File]::WriteAllText($msPayload, 'yt-browser-minisign-test', $utf8NoBom)
+    $msSigOut = Join-Path $sandbox 'minisign_payload.bin.sig'
+
+    $res12a = Invoke-PsScript -ScriptPath $minisignScript -ScriptArgs @('-TargetFile', $msPayload, '-OutputSigFile', $msSigOut) -EnvOverrides @{
+        TAURI_SIGNING_PRIVATE_KEY          = $null
+        TAURI_SIGNING_PRIVATE_KEY_PASSWORD = $null
+        RUNNER_TEMP                        = $isolatedRunnerTemp
+    }
+    if ($res12a.ExitCode -eq 0) {
+        throw "[WIN-SIGN-12] sign_minisign.ps1 が TAURI_SIGNING_PRIVATE_KEY 未設定で成功しました。"
+    }
+    if ($res12a.Output -notmatch 'TAURI_SIGNING_PRIVATE_KEY') {
+        throw "[WIN-SIGN-12] 未設定拒否エラーが想定外です: $($res12a.Output)"
+    }
+
+    $badKeyB64 = [Convert]::ToBase64String($utf8NoBom.GetBytes('not-a-minisign-key'))
+    $res12b = Invoke-PsScript -ScriptPath $minisignScript -ScriptArgs @('-TargetFile', $msPayload, '-OutputSigFile', $msSigOut) -EnvOverrides @{
+        TAURI_SIGNING_PRIVATE_KEY          = $badKeyB64
+        TAURI_SIGNING_PRIVATE_KEY_PASSWORD = $null
+        RUNNER_TEMP                        = $isolatedRunnerTemp
+    }
+    if ($res12b.ExitCode -eq 0) {
+        throw "[WIN-SIGN-12] sign_minisign.ps1 が不正形式の鍵で成功しました。"
+    }
+
+    # 実署名パス（$workDir / signing.key / stdin.in / Base64 .sig / finally 削除）をオフライン決定論的に検証するモック CLI
+    $mockMinisignExe = Join-Path $sandbox 'mock_minisign.exe'
+    $mockMinisignSrc = @'
+using System;
+using System.IO;
+using System.Text;
+
+public class YtBrowserMockMinisign {
+    public static int Main(string[] args) {
+        bool hasS = false;
+        bool hasG = false;
+        bool hasH = false;
+        bool hasW = false;
+        string keyPath = null;
+        string pubPath = null;
+        string msgPath = null;
+        string sigPath = null;
+        for (int i = 0; i < args.Length; i++) {
+            string a = args[i];
+            if (a == "-S") { hasS = true; }
+            else if (a == "-G") { hasG = true; }
+            else if (a == "-H") { hasH = true; }
+            else if (a == "-W") { hasW = true; }
+            else if (a == "-s") { if (i + 1 < args.Length) { keyPath = args[++i]; } }
+            else if (a == "-p") { if (i + 1 < args.Length) { pubPath = args[++i]; } }
+            else if (a == "-m") { if (i + 1 < args.Length) { msgPath = args[++i]; } }
+            else if (a == "-x") { if (i + 1 < args.Length) { sigPath = args[++i]; } }
+        }
+        if (hasG) {
+            if (!hasW || string.IsNullOrEmpty(keyPath) || string.IsNullOrEmpty(pubPath)) {
+                Console.Error.WriteLine("missing required minisign -G arguments");
+                return 2;
+            }
+            string mockSec = "untrusted comment: minisign secret key\nRWRMockDryRunSecretKeyLine2==\n";
+            string mockPub = "untrusted comment: minisign public key\nRWMockDryRunPublicKeyLine2==\n";
+            File.WriteAllText(keyPath, mockSec, new UTF8Encoding(false));
+            File.WriteAllText(pubPath, mockPub, new UTF8Encoding(false));
+            return 0;
+        }
+        if (!hasS || !hasH || string.IsNullOrEmpty(keyPath) || string.IsNullOrEmpty(msgPath) || string.IsNullOrEmpty(sigPath)) {
+            Console.Error.WriteLine("missing required minisign arguments");
+            return 2;
+        }
+        if (!File.Exists(keyPath) || !File.Exists(msgPath)) {
+            Console.Error.WriteLine("missing key or target file");
+            return 3;
+        }
+        byte[] stdinBytes;
+        using (var ms = new MemoryStream()) {
+            using (var s = Console.OpenStandardInput()) {
+                s.CopyTo(ms);
+            }
+            stdinBytes = ms.ToArray();
+        }
+        if (stdinBytes.Length >= 3) {
+            if (stdinBytes[0] == 0xEF) {
+                if (stdinBytes[1] == 0xBB) {
+                    if (stdinBytes[2] == 0xBF) {
+                        Console.Error.WriteLine("UTF-8 BOM detected on stdin");
+                        return 4;
+                    }
+                }
+            }
+        }
+        string expectedPw = Environment.GetEnvironmentVariable("MOCK_MINISIGN_EXPECT_PW") ?? "";
+        string actualStdin = Encoding.UTF8.GetString(stdinBytes);
+        if (actualStdin != expectedPw + "\n") {
+            Console.Error.WriteLine("unexpected stdin password payload");
+            return 5;
+        }
+        string mode = Environment.GetEnvironmentVariable("MOCK_MINISIGN_MODE") ?? "ok";
+        if (mode == "fail") {
+            Console.Error.WriteLine("simulated minisign failure after key material write");
+            return 1;
+        }
+        string fakeSig = "untrusted comment: signature from mock minisign\nRWMockSignatureLine2==\ntrusted comment: timestamp:1\nMockGlobalSignatureLine4==\n";
+        File.WriteAllText(sigPath, fakeSig, new UTF8Encoding(false));
+        return 0;
+    }
+}
+'@
+    Add-Type -TypeDefinition $mockMinisignSrc -OutputAssembly $mockMinisignExe -OutputType ConsoleApplication
+    $validMockKey = "untrusted comment: minisign encrypted secret key`nRWRMockKeyBodyLine2==`n"
+    $validMockKeyB64 = [Convert]::ToBase64String($utf8NoBom.GetBytes($validMockKey))
+
+    $res12c = Invoke-PsScript -ScriptPath $minisignScript -ScriptArgs @('-TargetFile', $msPayload, '-OutputSigFile', $msSigOut, '-MinisignPath', $mockMinisignExe) -EnvOverrides @{
+        TAURI_SIGNING_PRIVATE_KEY          = $validMockKeyB64
+        TAURI_SIGNING_PRIVATE_KEY_PASSWORD = 'mock-pass-123'
+        MOCK_MINISIGN_EXPECT_PW            = 'mock-pass-123'
+        MOCK_MINISIGN_MODE                 = 'ok'
+        RUNNER_TEMP                        = $isolatedRunnerTemp
+    }
+    if ($res12c.ExitCode -ne 0) {
+        throw "[WIN-SIGN-12] モック minisign 正常署名に失敗しました: $($res12c.Output)"
+    }
+    if (-not (Test-Path -LiteralPath $msSigOut -PathType Leaf)) {
+        throw "[WIN-SIGN-12] 署名ファイル $msSigOut が生成されていません。"
+    }
+    $decodedSigText = $utf8NoBom.GetString([Convert]::FromBase64String(([System.IO.File]::ReadAllText($msSigOut, $utf8NoBom)).Trim()))
+    if ($decodedSigText -notmatch '^untrusted comment: signature from mock minisign\nRWMockSignatureLine2==\ntrusted comment: timestamp:1\nMockGlobalSignatureLine4==\n$') {
+        throw "[WIN-SIGN-12] Base64 デコードした .sig 内容が期待と一致しません: $decodedSigText"
+    }
+    $leftoverMsOk = @(Get-ChildItem -LiteralPath $isolatedRunnerTemp -Filter 'minisign-*' -Directory -ErrorAction SilentlyContinue)
+    if ($leftoverMsOk.Count -gt 0) {
+        throw "[WIN-SIGN-12] sign_minisign.ps1 正常終了後に一時ディレクトリ minisign-* が残存しています。"
+    }
+
+    # 秘密鍵・パスワード一時ファイル作成後に minisign が失敗した場合でも finally が minisign-* を完全掃除すること
+    $msSigFail = Join-Path $sandbox 'minisign_payload_fail.sig'
+    $res12d = Invoke-PsScript -ScriptPath $minisignScript -ScriptArgs @('-TargetFile', $msPayload, '-OutputSigFile', $msSigFail, '-MinisignPath', $mockMinisignExe) -EnvOverrides @{
+        TAURI_SIGNING_PRIVATE_KEY          = $validMockKeyB64
+        TAURI_SIGNING_PRIVATE_KEY_PASSWORD = 'mock-pass-123'
+        MOCK_MINISIGN_EXPECT_PW            = 'mock-pass-123'
+        MOCK_MINISIGN_MODE                 = 'fail'
+        RUNNER_TEMP                        = $isolatedRunnerTemp
+    }
+    if ($res12d.ExitCode -eq 0) {
+        throw "[WIN-SIGN-12] モック minisign の異常終了時に sign_minisign.ps1 が成功しました。"
+    }
+    $leftoverMsFail = @(Get-ChildItem -LiteralPath $isolatedRunnerTemp -Filter 'minisign-*' -Directory -ErrorAction SilentlyContinue)
+    if ($leftoverMsFail.Count -gt 0) {
+        throw "[WIN-SIGN-12] sign_minisign.ps1 の秘密鍵書込後エラーで一時ディレクトリ minisign-* が残存しています。"
+    }
+    Write-Host "[WIN-SIGN-12] OK: sign_minisign.ps1 の拒否・BOM なし入力・Base64 .sig 生成・秘密一時領域掃除を確認"
+
+    # WIN-SIGN-13: build_and_sign_windows.ps1 -DryRun の本番環境変数拒否と使い捨て鍵生成・EphemeralKeySet 通過検証
+    $res13a = Invoke-PsScript -ScriptPath $buildScript -ScriptArgs @('-DryRun', '-MinisignPath', $mockMinisignExe) -EnvOverrides @{
+        CODE_SIGN_PFX_BASE64               = $validKeyPfxB64
+        CODE_SIGN_PFX_PASSWORD             = 'ci-valid-key-test'
+        TAURI_SIGNING_PRIVATE_KEY          = $null
+        TAURI_SIGNING_PRIVATE_KEY_PASSWORD = $null
+        RUNNER_TEMP                        = $isolatedRunnerTemp
+    }
+    if ($res13a.ExitCode -eq 0) {
+        throw "[WIN-SIGN-13] -DryRun に本番署名環境変数がある状態で成功しました。"
+    }
+    if ($res13a.Output -notmatch 'DryRun') {
+        throw "[WIN-SIGN-13] -DryRun の本番環境変数拒否メッセージが想定外です: $($res13a.Output)"
+    }
+
+    $marker13b = Join-Path $sandbox 'import-called-13b.txt'
+    $ghEnv13b = Join-Path $sandbox 'github-env-13b.txt'
+    $res13b = Invoke-PsScript -ScriptPath $spyWrapper -ScriptArgs @('-TargetScript', $buildScript, '-MarkerPath', $marker13b, '-DryRun', '-MinisignPath', $mockMinisignExe) -EnvOverrides @{
+        CODE_SIGN_PFX_BASE64               = $null
+        CODE_SIGN_PFX_PASSWORD             = $null
+        TAURI_SIGNING_PRIVATE_KEY          = $null
+        TAURI_SIGNING_PRIVATE_KEY_PASSWORD = $null
+        RUNNER_TEMP                        = $isolatedRunnerTemp
+        GITHUB_ENV                         = $ghEnv13b
+    }
+    if ($res13b.ExitCode -eq 0) {
+        throw "[WIN-SIGN-13] スパイ制御下の -DryRun テストが想定外に成功しました。"
+    }
+    if (-not (Test-Path -LiteralPath $marker13b) -or ($res13b.Output -notmatch 'UNEXPECTED_IMPORT_PFX_CERTIFICATE_CALLED')) {
+        throw "[WIN-SIGN-13] -DryRun の使い捨て自己署名証明書が EphemeralKeySet 事前検証を通過してスパイへ到達しませんでした: $($res13b.Output)"
+    }
+    $leftoverDirs13 = @(Get-ChildItem -LiteralPath $isolatedRunnerTemp -Filter 'codesign-*' -Directory -ErrorAction SilentlyContinue)
+    if ($leftoverDirs13.Count -gt 0) {
+        throw "[WIN-SIGN-13] -DryRun 異常終了後に一時ディレクトリ codesign-* が残存しています。"
+    }
+    Write-Host "[WIN-SIGN-13] OK: -DryRun の本番環境変数拒否・使い捨て証明書/minisign鍵生成・EphemeralKeySet 通過・掃除を確認"
 } finally {
     if (Test-Path -LiteralPath $sandbox) {
         Remove-Item -LiteralPath $sandbox -Recurse -Force -ErrorAction SilentlyContinue

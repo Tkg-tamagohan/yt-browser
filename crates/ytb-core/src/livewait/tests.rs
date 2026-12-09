@@ -623,3 +623,44 @@ async fn p2a_04_livewait_poller_idle_wake_and_max_sleep_cap() {
     shutdown.cancel();
     handle.await.unwrap();
 }
+
+/// B-10 回帰テスト: `live_wait_get` の一時 DB `Err` 時に `sched` を削除せず `next_at` を
+/// `DB_RETRY_WAIT` へ先送りし、`next_sleep_duration` が 0 ビジーループにならないことを検証する。
+#[tokio::test(start_paused = true)]
+async fn b10_livewait_db_err_defers_next_at_and_avoids_busy_loop() {
+    use std::sync::atomic::Ordering;
+
+    let db = Db::connect_in_memory().unwrap();
+    let now_ms = epoch_ms();
+    let vid = "b10_lw_0001";
+    db.live_wait_insert(&LiveWait {
+        video_id: vid.to_string(),
+        title: "Wait Item".to_string(),
+        channel_id: None,
+        channel_title: None,
+        thumbnail_url: None,
+        scheduled_start_ms: Some(now_ms + 3_600_000),
+        registered_ms: now_ms,
+    })
+    .unwrap();
+
+    let ytapi = Arc::new(YtApi::new(None));
+    let tube = Arc::new(InnerTube::with_test_urls(
+        "http://127.0.0.1:9/watch".to_string(),
+        "http://127.0.0.1:9/api".to_string(),
+        Duration::from_millis(100),
+    ));
+    let poller = LiveWaitPoller::new_test_no_net(db, ytapi, tube);
+    poller.test_fail_wait_get.store(true, Ordering::SeqCst);
+
+    poller.poll_due().await;
+    assert_eq!(poller.test_poll_count.load(Ordering::SeqCst), 0);
+    assert!(lock(&poller.sched).contains_key(vid));
+    let wait = poller
+        .next_sleep_duration(Instant::now())
+        .expect("wait item should still be scheduled");
+    assert!(
+        wait > Duration::from_secs(5) && wait <= DB_RETRY_WAIT,
+        "expected deferred wait around DB_RETRY_WAIT, got {wait:?}"
+    );
+}

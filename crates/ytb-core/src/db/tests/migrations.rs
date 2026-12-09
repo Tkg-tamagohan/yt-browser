@@ -649,5 +649,110 @@ fn migrate_v26_adds_playlist_sync_columns() {
     assert_eq!(synced.as_deref(), Some("2026-05-01T00:00:00+00:00"));
 
     let fresh = Db::connect_in_memory().unwrap();
-    assert_eq!(fresh.schema_version().unwrap(), 26);
+    assert!(fresh.schema_version().unwrap() >= 26);
+}
+
+/// Track E (E-1 + E-7): v26 からの v27 マイグレーション。
+/// `idx_playlist_items_pos` と `idx_queue_items_video_pos` が作成され、
+/// `EXPLAIN QUERY PLAN` で両インデックスが利用されることを検証する。
+#[test]
+fn migrate_v27_adds_playlist_and_queue_indexes_and_uses_them_in_query_plans() {
+    let mut conn = open_migrated_up_to(26);
+
+    let v27 = migrations::MIGRATIONS
+        .iter()
+        .find(|m| m.version == 27)
+        .expect("v27 マイグレーションが存在すること");
+    {
+        let tx = conn.transaction().unwrap();
+        tx.execute_batch(v27.sql).unwrap();
+        tx.execute(
+            "INSERT INTO schema_migrations (version) VALUES (?1)",
+            [v27.version],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
+    for idx in ["idx_playlist_items_pos", "idx_queue_items_video_pos"] {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                [idx],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "{idx} が存在すること");
+    }
+
+    let explain_details = |c: &Connection, sql: &str| -> Vec<String> {
+        let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().unwrap() {
+            out.push(row.get::<_, String>(3).unwrap());
+        }
+        out
+    };
+
+    // E-1: playlist_items_page と playlist_reorder の両クエリで idx_playlist_items_pos が使われ、
+    // TEMP B-TREE ソートが発生しないこと
+    let page_plan = explain_details(
+        &conn,
+        "SELECT i.position, i.video_id, v.title, NULLIF(v.channel_id, ''),
+                v.channel_title, v.thumbnail_url, v.published_at
+         FROM playlist_items i JOIN videos v ON v.video_id = i.video_id
+         WHERE i.playlist_id = 1 AND (NULL IS NULL OR i.position > NULL)
+         ORDER BY i.position, i.rowid
+         LIMIT 50",
+    );
+    assert!(
+        page_plan
+            .iter()
+            .any(|d| d.contains("idx_playlist_items_pos")),
+        "playlist_items_page の計画に idx_playlist_items_pos が含まれること: {page_plan:?}"
+    );
+    assert!(
+        !page_plan.iter().any(|d| d.contains("TEMP B-TREE")),
+        "playlist_items_page で TEMP B-TREE が発生しないこと: {page_plan:?}"
+    );
+
+    let reorder_plan = explain_details(
+        &conn,
+        "SELECT video_id FROM playlist_items WHERE playlist_id = 1 ORDER BY position",
+    );
+    assert!(
+        reorder_plan
+            .iter()
+            .any(|d| d.contains("idx_playlist_items_pos")),
+        "playlist_reorder の計画に idx_playlist_items_pos が含まれること: {reorder_plan:?}"
+    );
+    assert!(
+        !reorder_plan.iter().any(|d| d.contains("TEMP B-TREE")),
+        "playlist_reorder で TEMP B-TREE が発生しないこと: {reorder_plan:?}"
+    );
+
+    // E-7: history_upsert / history_update_progress の queue_items 補完サブクエリで
+    // idx_queue_items_video_pos が使われ、全表走査・TEMP B-TREE が発生しないこと
+    let queue_plan = explain_details(
+        &conn,
+        "SELECT NULLIF(channel_title, '') FROM queue_items
+         WHERE video_id = 'vid00000001' AND channel_title IS NOT NULL AND channel_title <> ''
+         ORDER BY position LIMIT 1",
+    );
+    assert!(
+        queue_plan
+            .iter()
+            .any(|d| d.contains("idx_queue_items_video_pos")),
+        "queue_items 補完クエリの計画に idx_queue_items_video_pos が含まれること: {queue_plan:?}"
+    );
+    assert!(
+        !queue_plan
+            .iter()
+            .any(|d| d.contains("SCAN queue_items") || d.contains("TEMP B-TREE")),
+        "queue_items 補完クエリで全表走査や TEMP B-TREE が発生しないこと: {queue_plan:?}"
+    );
+
+    let fresh = Db::connect_in_memory().unwrap();
+    assert!(fresh.schema_version().unwrap() >= 27);
 }

@@ -58,6 +58,19 @@ fn validate_url_accepts_only_http_urls() {
     assert!(!validate_url("file:///etc/passwd"));
     assert!(!validate_url("not a url"));
     assert!(!validate_url(""));
+    assert!(!validate_url(
+        "https://www.youtube.com/watch?\tv=dQw4w9WgXcQ"
+    ));
+    assert!(!validate_url(
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ\r\n&x=1"
+    ));
+    assert!(!validate_url(
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ\0"
+    ));
+    // 前後空白・末尾改行のみはトリムされて受理される
+    assert!(validate_url(
+        "  https://www.youtube.com/watch?v=dQw4w9WgXcQ\n"
+    ));
 }
 
 /// DB-NM-04: 要求の処理。正常系ではスキーム URL を 1 回だけ開き、`ok: true` を返す。
@@ -81,6 +94,25 @@ fn handle_request_opens_scheme_url() {
     assert_eq!(scheme.scheme(), "yt-browser");
     let decoded: Vec<(String, String)> = scheme.query_pairs().into_owned().collect();
     assert_eq!(decoded, vec![("url".to_string(), target.to_string())]);
+
+    // 前後空白付き URL はトリム後の値がスキーム URL へ渡される
+    let padded_body = serde_json::to_vec(&json!({ "url": format!("  {target}\n") })).unwrap();
+    let mut opened_padded = Vec::new();
+    let res_padded = handle_request(
+        &padded_body,
+        |u| {
+            opened_padded.push(u.to_string());
+            Ok(())
+        },
+        empty_playlists,
+    );
+    assert_eq!(res_padded, Response::Ok);
+    let scheme_padded = url::Url::parse(&opened_padded[0]).unwrap();
+    let decoded_padded: Vec<(String, String)> = scheme_padded.query_pairs().into_owned().collect();
+    assert_eq!(
+        decoded_padded,
+        vec![("url".to_string(), target.to_string())]
+    );
 }
 
 /// DB-NM-05: 要求の異常系。壊れた JSON や `url` 欠落は `invalid_message`、
@@ -103,6 +135,22 @@ fn handle_request_error_codes() {
     );
     assert_eq!(
         handle_request(br#"{"url":"ftp://example.com/"}"#, never, empty_playlists),
+        Response::Error(ErrorCode::InvalidUrl)
+    );
+    assert_eq!(
+        handle_request(
+            br#"{"url":"https://www.youtube.com/watch?\tv=dQw4w9WgXcQ"}"#,
+            never,
+            empty_playlists
+        ),
+        Response::Error(ErrorCode::InvalidUrl)
+    );
+    assert_eq!(
+        handle_request(
+            br#"{"url":"https://www.youtube.com/watch?v=dQw4w9WgXcQ\r\n&t=1"}"#,
+            never,
+            empty_playlists
+        ),
         Response::Error(ErrorCode::InvalidUrl)
     );
     let fail = |_: &str| -> io::Result<()> { Err(io::Error::other("no handler")) };
@@ -621,4 +669,131 @@ fn cleanup_ipc_endpoint_removes_socket() {
     std::fs::write(&sock, "x").unwrap();
     cleanup_ipc_endpoint(dir.path());
     assert!(!sock.exists());
+}
+
+/// A-5: `handle_ipc_client` が 64 KiB 以下の改行終端メッセージを受理し、
+/// 64 KiB 超過または改行欠如を破棄することを検証する。
+#[tokio::test]
+async fn ipc_client_rejects_oversized_and_missing_newline() {
+    use std::sync::{Arc, Mutex};
+
+    let received = Arc::new(Mutex::new(Vec::<String>::new()));
+    let make_handler = || -> IpcUrlHandler {
+        let r = Arc::clone(&received);
+        Arc::new(move |url| {
+            r.lock().unwrap().push(url);
+        })
+    };
+
+    // 1. 境界ちょうど 64 KiB（末尾 \n 含む）は受理
+    let prefix = "yt-browser://open?url=";
+    let pad = "a".repeat((MAX_MESSAGE_LEN as usize) - prefix.len() - 1);
+    let exact_ok = format!("{prefix}{pad}\n");
+    assert_eq!(exact_ok.len(), MAX_MESSAGE_LEN as usize);
+    handle_ipc_client(exact_ok.as_bytes(), make_handler()).await;
+    assert_eq!(received.lock().unwrap().len(), 1);
+
+    // 2. 64 KiB + 1 バイト（末尾 \n あり）は破棄
+    let over = format!(
+        "{prefix}{}\n",
+        "b".repeat((MAX_MESSAGE_LEN as usize) - prefix.len())
+    );
+    assert_eq!(over.len(), (MAX_MESSAGE_LEN as usize) + 1);
+    handle_ipc_client(over.as_bytes(), make_handler()).await;
+    assert_eq!(received.lock().unwrap().len(), 1);
+
+    // 3. 改行欠如（短くても 64 KiB でも）は破棄
+    let no_nl = "yt-browser://open?url=https%3A%2F%2Fyoutu.be%2FdQw4w9WgXcQ";
+    handle_ipc_client(no_nl.as_bytes(), make_handler()).await;
+    let exact_no_nl = format!(
+        "{prefix}{}",
+        "c".repeat((MAX_MESSAGE_LEN as usize) - prefix.len())
+    );
+    assert_eq!(exact_no_nl.len(), MAX_MESSAGE_LEN as usize);
+    handle_ipc_client(exact_no_nl.as_bytes(), make_handler()).await;
+    assert_eq!(received.lock().unwrap().len(), 1);
+}
+
+/// A-5: `run_ipc_listener` の同時接続数上限（`MAX_IPC_CONCURRENT_CLIENTS`）が機能し、
+/// 占有中は後続接続が待機して解放後に処理されることを検証する。
+#[cfg(any(windows, unix))]
+#[tokio::test]
+async fn ipc_listener_enforces_concurrency_limit() {
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (got_tx, mut got_rx) = tokio::sync::mpsc::unbounded_channel();
+    let handle = tokio::runtime::Handle::current();
+    let spawner: IpcSpawner = std::sync::Arc::new(move |fut| {
+        handle.spawn(fut);
+    });
+    let on_url: IpcUrlHandler = std::sync::Arc::new(move |url| {
+        let _ = got_tx.send(url);
+    });
+
+    #[cfg(windows)]
+    let (endpoint, target_pipe, _dir) = {
+        let pipe = format!(r"\\.\pipe\yt-browser-test-nm-sem-{}", std::process::id());
+        (IpcEndpoint::WindowsPipe(pipe.clone()), pipe, ())
+    };
+    #[cfg(unix)]
+    let (endpoint, target_sock, _dir) = {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = local_ipc_socket_path(dir.path());
+        (IpcEndpoint::UnixSocket(sock.clone()), sock, dir)
+    };
+
+    start_ipc_listener_with(endpoint, spawner, on_url, Some(ready_tx));
+    ready_rx.await.unwrap().unwrap();
+
+    // 上限数分のアイドル接続を開いたまま保持する
+    #[cfg(windows)]
+    let mut stalled = {
+        use tokio::net::windows::named_pipe::ClientOptions;
+        let mut conns = Vec::with_capacity(MAX_IPC_CONCURRENT_CLIENTS);
+        for _ in 0..MAX_IPC_CONCURRENT_CLIENTS {
+            loop {
+                match ClientOptions::new().open(&target_pipe) {
+                    Ok(c) => {
+                        conns.push(c);
+                        break;
+                    }
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(5)).await,
+                }
+            }
+        }
+        conns
+    };
+    #[cfg(unix)]
+    let mut stalled = {
+        let mut conns = Vec::with_capacity(MAX_IPC_CONCURRENT_CLIENTS);
+        for _ in 0..MAX_IPC_CONCURRENT_CLIENTS {
+            conns.push(tokio::net::UnixStream::connect(&target_sock).await.unwrap());
+        }
+        conns
+    };
+
+    // リスナが全スロットを捕捉して次インスタンス待受へ移るまで 1 回譲る
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    // 全スロット占有のため後続送信が即座に処理されないことを確認
+    let target = "yt-browser://open?url=https%3A%2F%2Fyoutu.be%2FdQw4w9WgXcQ";
+    #[cfg(windows)]
+    let sender = tokio::task::spawn_blocking(move || send_local_ipc_windows(&target_pipe, target));
+    #[cfg(unix)]
+    let sender = tokio::task::spawn_blocking(move || send_local_ipc_unix(&target_sock, target));
+
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert!(
+        got_rx.try_recv().is_err(),
+        "同時接続上限中は後続リクエストが処理されてはならない"
+    );
+
+    // 1 接続を解放すると後続リクエストが処理される
+    drop(stalled.pop());
+    sender.await.unwrap().unwrap();
+    let received = tokio::time::timeout(std::time::Duration::from_secs(2), got_rx.recv())
+        .await
+        .expect("スロット解放後に後続リクエストが受信できる")
+        .expect("チャネルが閉じてはならない");
+    assert_eq!(received, target);
+    drop(stalled);
 }

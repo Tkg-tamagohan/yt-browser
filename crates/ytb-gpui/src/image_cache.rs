@@ -1,0 +1,713 @@
+//! 二重有界（バイト上限＋枚数上限）LRU 画像キャッシュとバックグラウンド取得・デコード。
+//!
+//! - `HttpClients::no_redirect` の `reqwest::Client` を共用する
+//! - 同時フェッチ上限（`Semaphore`）・in-flight 重複排除・1 枚サイズ上限・タイムアウトを強制する
+//! - LRU エビクションまたはクリア時に追い出された `Arc<RenderImage>` を保持し、
+//!   UI スレッドの `flush_evicted_gpu()` で `cx.drop_image()` により GPU テクスチャを解放する
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use gpui::{App, Image, ImageFormat, RenderImage, Window};
+use tokio::sync::{broadcast, Semaphore};
+
+/// `SvgRenderer` を型名露出させずにバックグラウンドデコードを行うためのクロージャ型。
+pub type ImageDecoder = Arc<dyn Fn(&Image) -> Result<Arc<RenderImage>, String> + Send + Sync>;
+
+/// GPUI の `App` からスレッド安全な画像デコーダを生成する。
+pub fn make_decoder(cx: &App) -> ImageDecoder {
+    let svg = cx.svg_renderer();
+    Arc::new(move |img: &Image| {
+        img.to_image_data(svg.clone())
+            .map_err(|e| format!("image decode failed: {e}"))
+    })
+}
+
+/// 画像キャッシュの既定制限値。
+#[derive(Clone, Copy, Debug)]
+pub struct ImageCacheConfig {
+    /// キャッシュ全体の最大バイト数（デコード済み推定サイズ基準）。
+    pub max_bytes: usize,
+    /// キャッシュ全体の最大枚数。
+    pub max_items: usize,
+    /// バックグラウンド HTTP 取得の最大同時並列数。
+    pub max_concurrent_fetches: usize,
+    /// 1 枚の画像ダウンロードの最大バイト数。
+    pub max_single_image_bytes: usize,
+    /// 1 枚の画像取得タイムアウト。
+    pub fetch_timeout: Duration,
+}
+
+impl Default for ImageCacheConfig {
+    fn default() -> Self {
+        Self {
+            max_bytes: 64 * 1024 * 1024,
+            max_items: 256,
+            max_concurrent_fetches: 6,
+            max_single_image_bytes: 8 * 1024 * 1024,
+            fetch_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+/// キャッシュ統計のスナップショット。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImageCacheStats {
+    pub items: usize,
+    pub max_items: usize,
+    pub bytes: usize,
+    pub max_bytes: usize,
+    pub evictions: u64,
+}
+
+struct LruSlot<V> {
+    key: String,
+    value: V,
+    bytes: usize,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// バイト上限と枚数上限の双方で有界な汎用イントルーシブ双方向リスト LRU ストア。
+pub struct LruStore<V> {
+    max_bytes: usize,
+    max_items: usize,
+    total_bytes: usize,
+    evictions: u64,
+    index: HashMap<String, usize>,
+    slots: Vec<Option<LruSlot<V>>>,
+    free_list: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+impl<V: Clone> LruStore<V> {
+    pub fn new(max_bytes: usize, max_items: usize) -> Self {
+        Self {
+            max_bytes: max_bytes.max(1),
+            max_items: max_items.max(1),
+            total_bytes: 0,
+            evictions: 0,
+            index: HashMap::new(),
+            slots: Vec::new(),
+            free_list: Vec::new(),
+            head: None,
+            tail: None,
+        }
+    }
+
+    pub fn get(&mut self, key: &str) -> Option<V> {
+        let idx = *self.index.get(key)?;
+        self.move_to_front(idx);
+        self.slots[idx].as_ref().map(|slot| slot.value.clone())
+    }
+
+    /// 項目を挿入し、上限超過で追い出された値の一覧を返す。
+    pub fn insert(&mut self, key: String, value: V, bytes: usize) -> Vec<V> {
+        let mut evicted = Vec::new();
+        if let Some(&idx) = self.index.get(&key) {
+            let old_bytes;
+            let prev_val;
+            {
+                let slot = self.slots[idx].as_mut().expect("indexed LRU slot exists");
+                old_bytes = slot.bytes;
+                slot.bytes = bytes;
+                prev_val = std::mem::replace(&mut slot.value, value);
+            }
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(bytes);
+            evicted.push(prev_val);
+            self.move_to_front(idx);
+        } else {
+            let slot = LruSlot {
+                key: key.clone(),
+                value,
+                bytes,
+                prev: None,
+                next: None,
+            };
+            let idx = if let Some(free_idx) = self.free_list.pop() {
+                self.slots[free_idx] = Some(slot);
+                free_idx
+            } else {
+                let next_idx = self.slots.len();
+                self.slots.push(Some(slot));
+                next_idx
+            };
+            self.index.insert(key, idx);
+            self.total_bytes = self.total_bytes.saturating_add(bytes);
+            self.push_front(idx);
+        }
+
+        while self.index.len() > self.max_items
+            || (self.total_bytes > self.max_bytes && self.index.len() > 1)
+        {
+            let Some(lru_idx) = self.tail else {
+                break;
+            };
+            let removed = self.remove_slot(lru_idx);
+            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            self.evictions = self.evictions.saturating_add(1);
+            evicted.push(removed.value);
+        }
+        evicted
+    }
+
+    pub fn clear(&mut self) -> Vec<V> {
+        let evicted: Vec<V> = self
+            .slots
+            .drain(..)
+            .flatten()
+            .map(|slot| slot.value)
+            .collect();
+        self.index.clear();
+        self.free_list.clear();
+        self.head = None;
+        self.tail = None;
+        self.total_bytes = 0;
+        evicted
+    }
+
+    pub fn stats(&self) -> ImageCacheStats {
+        ImageCacheStats {
+            items: self.index.len(),
+            max_items: self.max_items,
+            bytes: self.total_bytes,
+            max_bytes: self.max_bytes,
+            evictions: self.evictions,
+        }
+    }
+
+    fn unlink(&mut self, idx: usize) {
+        let (prev, next) = {
+            let slot = self.slots[idx].as_mut().expect("live LRU slot");
+            (slot.prev.take(), slot.next.take())
+        };
+        match prev {
+            Some(p) => {
+                if let Some(ps) = self.slots[p].as_mut() {
+                    ps.next = next;
+                }
+            }
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => {
+                if let Some(ns) = self.slots[n].as_mut() {
+                    ns.prev = prev;
+                }
+            }
+            None => self.tail = prev,
+        }
+    }
+
+    fn push_front(&mut self, idx: usize) {
+        let old_head = self.head;
+        {
+            let slot = self.slots[idx].as_mut().expect("live LRU slot");
+            slot.prev = None;
+            slot.next = old_head;
+        }
+        match old_head {
+            Some(h) => {
+                if let Some(hs) = self.slots[h].as_mut() {
+                    hs.prev = Some(idx);
+                }
+            }
+            None => self.tail = Some(idx),
+        }
+        self.head = Some(idx);
+    }
+
+    fn move_to_front(&mut self, idx: usize) {
+        if self.head == Some(idx) {
+            return;
+        }
+        self.unlink(idx);
+        self.push_front(idx);
+    }
+
+    fn remove_slot(&mut self, idx: usize) -> LruSlot<V> {
+        self.unlink(idx);
+        let slot = self.slots[idx].take().expect("live LRU slot");
+        self.index.remove(&slot.key);
+        self.free_list.push(idx);
+        slot
+    }
+}
+
+/// 先頭マジックバイトから画像フォーマットを判定する。
+pub fn detect_image_format(bytes: &[u8]) -> Option<ImageFormat> {
+    if bytes.len() >= 8 && bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some(ImageFormat::Png);
+    }
+    if bytes.len() >= 3 && bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some(ImageFormat::Jpeg);
+    }
+    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        return Some(ImageFormat::Webp);
+    }
+    if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        return Some(ImageFormat::Gif);
+    }
+    if bytes.len() >= 2 && bytes.starts_with(b"BM") {
+        return Some(ImageFormat::Bmp);
+    }
+    None
+}
+
+type InFlightMap = HashMap<String, broadcast::Sender<Result<Arc<RenderImage>, String>>>;
+
+/// `Leader` Future が途中キャンセル（drop / abort）されても `in_flight` から
+/// 確実にキーを除去するための RAII ガード。
+struct InFlightGuard {
+    map: Arc<Mutex<InFlightMap>>,
+    key: String,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.map.lock() {
+            map.remove(&self.key);
+        }
+    }
+}
+
+/// GPU テクスチャ解放連動付きの二重有界 LRU 画像キャッシュ。
+#[derive(Clone)]
+pub struct ImageCache {
+    config: ImageCacheConfig,
+    http: reqwest::Client,
+    store: Arc<Mutex<LruStore<Arc<RenderImage>>>>,
+    evicted_gpu: Arc<Mutex<Vec<Arc<RenderImage>>>>,
+    in_flight: Arc<Mutex<InFlightMap>>,
+    semaphore: Arc<Semaphore>,
+}
+
+impl ImageCache {
+    pub fn new(http: reqwest::Client, config: ImageCacheConfig) -> Self {
+        Self {
+            store: Arc::new(Mutex::new(LruStore::new(
+                config.max_bytes,
+                config.max_items,
+            ))),
+            evicted_gpu: Arc::new(Mutex::new(Vec::new())),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
+            semaphore: Arc::new(Semaphore::new(config.max_concurrent_fetches.max(1))),
+            config,
+            http,
+        }
+    }
+
+    /// 共有 HTTP クライアントの複製を返す（検証用の小容量キャッシュ生成等に利用）。
+    pub fn http_client(&self) -> reqwest::Client {
+        self.http.clone()
+    }
+
+    /// キャッシュ済みの画像を取得する（ヒット時は LRU 順序を更新）。
+    pub fn get(&self, key: &str) -> Option<Arc<RenderImage>> {
+        self.store.lock().ok()?.get(key)
+    }
+
+    /// キャッシュ統計を返す。
+    pub fn stats(&self) -> ImageCacheStats {
+        self.store
+            .lock()
+            .map(|s| s.stats())
+            .unwrap_or(ImageCacheStats {
+                max_items: self.config.max_items,
+                max_bytes: self.config.max_bytes,
+                ..Default::default()
+            })
+    }
+
+    /// バイト列をデコードしてキャッシュへ登録する（テスト・埋め込み画像・ローカル検証用）。
+    pub fn insert_encoded_bytes(
+        &self,
+        key: impl Into<String>,
+        bytes: Vec<u8>,
+        decoder: &ImageDecoder,
+    ) -> Result<Arc<RenderImage>, String> {
+        let key = key.into();
+        let (render_img, decoded_bytes) = decode_to_render_image(bytes, decoder)?;
+        self.store_decoded(key, render_img.clone(), decoded_bytes);
+        Ok(render_img)
+    }
+
+    /// URL からバックグラウンドで画像を取得・デコードし、キャッシュへ格納して返す。
+    ///
+    /// - 既にキャッシュ済みなら即座に返す
+    /// - 同一 URL が取得中なら in-flight へ合流して重複 HTTP 取得を抑止する
+    /// - `Semaphore` で同時取得数を制限し、1 枚サイズ上限とタイムアウトを強制する
+    pub async fn fetch_or_get(
+        &self,
+        url: String,
+        decoder: ImageDecoder,
+    ) -> Result<Arc<RenderImage>, String> {
+        self.fetch_or_get_validated(url, decoder, |_| true).await
+    }
+
+    /// URL 検証コールバック付きで画像を取得・デコードしてキャッシュへ格納する。
+    /// 送信前および応答 URL の双方を検証し、非許可ホストへの遷移を拒否する。
+    pub async fn fetch_or_get_validated(
+        &self,
+        url: String,
+        decoder: ImageDecoder,
+        allow_url: fn(&str) -> bool,
+    ) -> Result<Arc<RenderImage>, String> {
+        if !allow_url(&url) {
+            return Err("image URL rejected by allowlist".to_string());
+        }
+        if let Some(hit) = self.get(&url) {
+            return Ok(hit);
+        }
+
+        enum FlightRole {
+            Leader {
+                tx: broadcast::Sender<Result<Arc<RenderImage>, String>>,
+                guard: InFlightGuard,
+            },
+            Follower(broadcast::Receiver<Result<Arc<RenderImage>, String>>),
+        }
+
+        let role = {
+            let mut map = self
+                .in_flight
+                .lock()
+                .map_err(|_| "in_flight lock poisoned".to_string())?;
+            if let Some(tx) = map.get(&url) {
+                FlightRole::Follower(tx.subscribe())
+            } else {
+                let (tx, _rx) = broadcast::channel(4);
+                map.insert(url.clone(), tx.clone());
+                FlightRole::Leader {
+                    tx,
+                    guard: InFlightGuard {
+                        map: Arc::clone(&self.in_flight),
+                        key: url.clone(),
+                    },
+                }
+            }
+        };
+
+        match role {
+            FlightRole::Follower(mut rx) => rx
+                .recv()
+                .await
+                .map_err(|e| format!("in-flight image receive error: {e}"))?,
+            FlightRole::Leader { tx, guard } => {
+                let result = self.fetch_decode_and_store(&url, decoder, allow_url).await;
+                drop(guard);
+                let _ = tx.send(result.clone());
+                result
+            }
+        }
+    }
+
+    async fn fetch_decode_and_store(
+        &self,
+        url: &str,
+        decoder: ImageDecoder,
+        allow_url: fn(&str) -> bool,
+    ) -> Result<Arc<RenderImage>, String> {
+        let _permit = self
+            .semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| "image fetch semaphore closed".to_string())?;
+
+        let max_bytes = self.config.max_single_image_bytes;
+        let http = self.http.clone();
+        let req_url = url.to_string();
+
+        let bytes = tokio::time::timeout(self.config.fetch_timeout, async move {
+            let mut resp = http
+                .get(&req_url)
+                .send()
+                .await
+                .map_err(|e| format!("image HTTP request failed: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("image HTTP status {}", resp.status()));
+            }
+            if !allow_url(resp.url().as_str()) {
+                return Err("image response URL rejected by allowlist".to_string());
+            }
+            if let Some(cl) = resp.content_length() {
+                if cl as usize > max_bytes {
+                    return Err(format!(
+                        "image content-length {cl} exceeds limit {max_bytes}"
+                    ));
+                }
+            }
+            let mut buf = Vec::new();
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|e| format!("image chunk read failed: {e}"))?
+            {
+                if buf.len().saturating_add(chunk.len()) > max_bytes {
+                    return Err(format!("image body exceeds limit {max_bytes}"));
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok::<Vec<u8>, String>(buf)
+        })
+        .await
+        .map_err(|_| "image fetch timed out".to_string())??;
+
+        let (render_img, decoded_bytes) =
+            tokio::task::spawn_blocking(move || decode_to_render_image(bytes, &decoder))
+                .await
+                .map_err(|e| format!("image decode task join error: {e}"))??;
+
+        self.store_decoded(url.to_string(), render_img.clone(), decoded_bytes);
+        Ok(render_img)
+    }
+
+    fn store_decoded(&self, key: String, render_img: Arc<RenderImage>, decoded_bytes: usize) {
+        let evicted = match self.store.lock() {
+            Ok(mut store) => store.insert(key, render_img, decoded_bytes),
+            Err(_) => Vec::new(),
+        };
+        if !evicted.is_empty() {
+            if let Ok(mut queue) = self.evicted_gpu.lock() {
+                queue.extend(evicted);
+            }
+        }
+    }
+
+    /// キャッシュを全消去し、保持していた画像を GPU 解放キューへ移す。
+    pub fn clear(&self) {
+        let evicted = match self.store.lock() {
+            Ok(mut store) => store.clear(),
+            Err(_) => Vec::new(),
+        };
+        if !evicted.is_empty() {
+            if let Ok(mut queue) = self.evicted_gpu.lock() {
+                queue.extend(evicted);
+            }
+        }
+    }
+
+    /// エビクトまたはクリアされた画像の GPU テクスチャを UI スレッド上で解放する。
+    pub fn flush_evicted_gpu(&self, window: &mut Window, cx: &mut App) -> usize {
+        let drained = match self.evicted_gpu.lock() {
+            Ok(mut queue) => std::mem::take(&mut *queue),
+            Err(_) => Vec::new(),
+        };
+        let count = drained.len();
+        for img in drained {
+            cx.drop_image(img, Some(window));
+        }
+        count
+    }
+}
+
+fn decode_to_render_image(
+    bytes: Vec<u8>,
+    decoder: &ImageDecoder,
+) -> Result<(Arc<RenderImage>, usize), String> {
+    let format = detect_image_format(&bytes)
+        .ok_or_else(|| "unsupported or unrecognized image format".to_string())?;
+    let encoded_len = bytes.len();
+    let img = Image::from_bytes(format, bytes);
+    let render_img = decoder(&img)?;
+    // RenderImage の先頭フレーム実寸法からデコード済みバイト数（BGRA8 = 4B/px）を見積もる
+    let size = render_img.size(0);
+    let pixel_bytes = (size.width.0.max(0) as usize)
+        .saturating_mul(size.height.0.max(0) as usize)
+        .saturating_mul(4)
+        .saturating_mul(render_img.frame_count().max(1));
+    let estimated_bytes = pixel_bytes.max(encoded_len).max(1);
+    Ok((render_img, estimated_bytes))
+}
+
+/// 動作確認・テスト用に単色 BMP（24bit）バイト列を外部依存なしで生成する。
+pub fn generate_solid_bmp(width: u32, height: u32, r: u8, g: u8, b: u8) -> Vec<u8> {
+    let row_stride = (width as usize * 3).div_ceil(4) * 4;
+    let pixel_data_size = row_stride * height as usize;
+    let file_size = 54 + pixel_data_size;
+    let mut out = Vec::with_capacity(file_size);
+    // BITMAPFILEHEADER (14 bytes)
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&(file_size as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&54u32.to_le_bytes());
+    // BITMAPINFOHEADER (40 bytes)
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(width as i32).to_le_bytes());
+    out.extend_from_slice(&(height as i32).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // planes
+    out.extend_from_slice(&24u16.to_le_bytes()); // bpp
+    out.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    out.extend_from_slice(&(pixel_data_size as u32).to_le_bytes());
+    out.extend_from_slice(&2835u32.to_le_bytes());
+    out.extend_from_slice(&2835u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    // Pixel rows (BGR + padding)
+    let pad = row_stride - (width as usize * 3);
+    for _ in 0..height {
+        for _ in 0..width {
+            out.push(b);
+            out.push(g);
+            out.push(r);
+        }
+        out.resize(out.len() + pad, 0);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lru_enforces_both_item_and_byte_limits() {
+        let mut store: LruStore<u32> = LruStore::new(100, 3);
+        assert!(store.insert("a".into(), 1, 40).is_empty());
+        assert!(store.insert("b".into(), 2, 40).is_empty());
+        // "a" を参照して LRU 末尾へ昇格
+        assert_eq!(store.get("a"), Some(1));
+        // "c" (40B) を入れると 120B > 100B となり、最も古い "b" が追い出される
+        let evicted = store.insert("c".into(), 3, 40);
+        assert_eq!(evicted, vec![2]);
+        assert_eq!(store.stats().items, 2);
+        assert_eq!(store.stats().bytes, 80);
+        assert_eq!(store.stats().evictions, 1);
+
+        // 枚数上限 3 を超える挿入（10B x 2）で最古の "a" が追い出される
+        assert!(store.insert("d".into(), 4, 10).is_empty());
+        let evicted2 = store.insert("e".into(), 5, 10);
+        assert_eq!(evicted2, vec![1]);
+        assert_eq!(store.stats().items, 3);
+        assert!(store.stats().bytes <= 100);
+    }
+
+    #[test]
+    fn lru_overwrite_reuses_slots_and_preserves_order_after_clear() {
+        let mut store: LruStore<u32> = LruStore::new(100, 2);
+        assert!(store.insert("a".into(), 10, 30).is_empty());
+        assert!(store.insert("b".into(), 20, 30).is_empty());
+        // 既存キー上書きは旧値を返し、evictions を増やさず MRU へ昇格する
+        let prev = store.insert("a".into(), 11, 40);
+        assert_eq!(prev, vec![10]);
+        assert_eq!(store.stats().items, 2);
+        assert_eq!(store.stats().bytes, 70);
+        assert_eq!(store.stats().evictions, 0);
+
+        // "c" 挿入で最古の "b" が追い出され、スロットが再利用される
+        let evicted = store.insert("c".into(), 30, 40);
+        assert_eq!(evicted, vec![20]);
+        assert_eq!(store.get("b"), None);
+        assert_eq!(store.get("a"), Some(11));
+
+        let cleared = store.clear();
+        assert_eq!(cleared.len(), 2);
+        assert_eq!(store.stats().items, 0);
+        assert_eq!(store.stats().bytes, 0);
+        assert!(store.insert("d".into(), 40, 25).is_empty());
+        assert_eq!(store.get("d"), Some(40));
+    }
+
+    #[test]
+    fn detect_image_format_recognizes_magic_headers() {
+        assert_eq!(
+            detect_image_format(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+            Some(ImageFormat::Png)
+        );
+        assert_eq!(
+            detect_image_format(&[0xFF, 0xD8, 0xFF, 0xE0]),
+            Some(ImageFormat::Jpeg)
+        );
+        assert_eq!(
+            detect_image_format(b"RIFF\x00\x00\x00\x00WEBP"),
+            Some(ImageFormat::Webp)
+        );
+        assert_eq!(
+            detect_image_format(&generate_solid_bmp(4, 4, 255, 0, 0)),
+            Some(ImageFormat::Bmp)
+        );
+        assert_eq!(detect_image_format(b"not an image"), None);
+    }
+
+    #[tokio::test]
+    async fn leader_abort_releases_in_flight_and_unblocks_follower_and_retry() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (first_accepted_tx, first_accepted_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            // 1 回目の接続: ヘッダだけ読んで応答せず Leader キャンセルまで保持する
+            let (mut sock1, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock1.read(&mut buf).await;
+            let _ = first_accepted_tx.send(());
+
+            // 2 回目の接続: 即座に 404 を返して再取得がデッドロックせず完了することを確認
+            let (mut sock2, _) = listener.accept().await.unwrap();
+            let _ = sock2.read(&mut buf).await;
+            let _ = sock2
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                .await;
+            drop(sock1);
+        });
+
+        let http = ytb_core::util::http::HttpClients::new().unwrap().standard;
+        let cache = ImageCache::new(
+            http,
+            ImageCacheConfig {
+                fetch_timeout: Duration::from_secs(5),
+                ..ImageCacheConfig::default()
+            },
+        );
+        let url = format!("http://{addr}/thumb.bmp");
+        let decoder: ImageDecoder = Arc::new(|_| Err("unused".to_string()));
+
+        // Leader 起動
+        let leader_cache = cache.clone();
+        let leader_url = url.clone();
+        let leader_dec = Arc::clone(&decoder);
+        let leader =
+            tokio::spawn(async move { leader_cache.fetch_or_get(leader_url, leader_dec).await });
+
+        // サーバが Leader の接続を受理した時点で Follower を合流させる
+        first_accepted_rx.await.unwrap();
+        let follower_cache = cache.clone();
+        let follower_url = url.clone();
+        let follower_dec = Arc::clone(&decoder);
+        let follower = tokio::spawn(async move {
+            follower_cache
+                .fetch_or_get(follower_url, follower_dec)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Leader を途中キャンセル（abort）
+        leader.abort();
+        let _ = leader.await;
+
+        // Follower が永久待機せず解放されること
+        let follower_res = tokio::time::timeout(Duration::from_secs(2), follower)
+            .await
+            .expect("follower must not deadlock")
+            .unwrap();
+        assert!(follower_res.is_err());
+
+        // 同一 URL の再取得が新しい Leader として実行・完了すること
+        let retry_res =
+            tokio::time::timeout(Duration::from_secs(2), cache.fetch_or_get(url, decoder))
+                .await
+                .expect("retry must not deadlock");
+        assert!(retry_res.unwrap_err().contains("404"));
+
+        let _ = server.await;
+    }
+}

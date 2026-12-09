@@ -228,6 +228,9 @@ pub(super) fn describe_test_error(err: &YtApiError) -> String {
                 "YouTube Data API への接続に失敗しました".to_string()
             }
         }
+        YtApiError::ResponseTooLarge { .. } => {
+            "YouTube Data API の応答サイズが上限を超えました".to_string()
+        }
         YtApiError::Json(_) => "YouTube Data API の応答を解析できませんでした".to_string(),
         YtApiError::Cooldown => "一時的なエラー後にクールダウン中です".to_string(),
     }

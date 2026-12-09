@@ -1,7 +1,7 @@
 use super::vref;
 use crate::db::*;
 use crate::model::{
-    Category, ExportDump, ExportPlaylistItem, ExportSetting, EXPORT_FORMAT_VERSION,
+    Category, ExportChannel, ExportDump, ExportPlaylistItem, ExportSetting, EXPORT_FORMAT_VERSION,
 };
 
 /// 購読・カテゴリ・設定・プレイリストを一式入れた DB を作る共通準備。
@@ -436,6 +436,35 @@ fn validate_dump_enforces_boundaries_and_normalizes_playlist_channel_id() {
     let mut bad = base.clone();
     bad.channels[0].channel_id = "XXchan000000000000000001".to_string();
     assert!(matches!(db.import_dump(&bad), Err(DbError::Import(_))));
+
+    // A-7: 負または u32::MAX 超過の backfill_*_pos は拒否し、u32::MAX 上限値は受理する
+    const OVER_MAX: i64 = (u32::MAX as i64) + 1;
+    for (set_bad, label) in [
+        (
+            (|c: &mut ExportChannel| c.backfill_videos_pos = -1) as fn(&mut ExportChannel),
+            "videos=-1",
+        ),
+        (|c| c.backfill_streams_pos = -1, "streams=-1"),
+        (|c| c.backfill_shorts_pos = -1, "shorts=-1"),
+        (|c| c.backfill_videos_pos = OVER_MAX, "videos=u32::MAX+1"),
+        (|c| c.backfill_streams_pos = i64::MAX, "streams=i64::MAX"),
+        (|c| c.backfill_shorts_pos = i64::MAX, "shorts=i64::MAX"),
+    ] {
+        let mut bad = base.clone();
+        set_bad(&mut bad.channels[0]);
+        assert!(
+            matches!(db.import_dump(&bad), Err(DbError::Import(_))),
+            "expected out-of-range backfill_{label} to be rejected"
+        );
+    }
+    let mut at_max = base.clone();
+    at_max.channels[0].backfill_videos_pos = i64::from(u32::MAX);
+    at_max.channels[0].backfill_streams_pos = i64::from(u32::MAX);
+    at_max.channels[0].backfill_shorts_pos = i64::from(u32::MAX);
+    Db::connect_in_memory()
+        .unwrap()
+        .import_dump(&at_max)
+        .expect("u32::MAX backfill position should be accepted");
 
     // 不正な ExportPlaylistItem.video_id（10 文字・記号不正）は拒否
     let mut bad = base.clone();

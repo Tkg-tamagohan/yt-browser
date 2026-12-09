@@ -20,7 +20,11 @@ use crate::model::{
     classify_kind, is_channel_id, is_video_id, MetaSnapshot, SearchResult, VideoRef,
     YtApiAvailability, YtApiStatus, YtApiTestOutcome,
 };
+use crate::util::http::{read_bounded_bytes, BoundedReadError};
 use crate::util::lock;
+
+/// YouTube Data API v3 応答 JSON の最大バイト数（8 MiB、CWE-400 対策）。
+const MAX_JSON_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 mod parse;
 pub(crate) use parse::next_la_midnight_plus_60s;
@@ -84,6 +88,8 @@ pub enum YtApiError {
     Status(u16),
     #[error("YouTube Data API への通信に失敗しました: {0}")]
     Http(reqwest::Error),
+    #[error("YouTube Data API の応答サイズが上限 ({limit} バイト) を超えました")]
+    ResponseTooLarge { limit: usize },
     #[error("YouTube Data API の JSON 応答の解析に失敗しました: {0}")]
     Json(#[from] serde_json::Error),
 }
@@ -840,9 +846,9 @@ impl YtApi {
 
         let status = resp.status();
         let content_len = resp.content_length();
-        let bytes = match resp.bytes().await {
+        let bytes = match read_bounded_bytes(resp, MAX_JSON_BODY_BYTES).await {
             Ok(b) => b,
-            Err(e) => {
+            Err(BoundedReadError::Http(e)) => {
                 let e = e.without_url();
                 if mutate_saved_state {
                     self.record_transient_failure(api_key, now_utc_sec());
@@ -853,6 +859,18 @@ impl YtApi {
                     "YouTube Data API 応答本文の受信に失敗"
                 );
                 return Err(YtApiError::Http(e));
+            }
+            Err(BoundedReadError::TooLarge { limit, actual }) => {
+                if mutate_saved_state {
+                    self.record_transient_failure(api_key, now_utc_sec());
+                }
+                warn!(
+                    limit,
+                    ?actual,
+                    status = status.as_u16(),
+                    "YouTube Data API 応答本文がサイズ上限を超過"
+                );
+                return Err(YtApiError::ResponseTooLarge { limit });
             }
         };
         crate::util::perf::log_http_rx("ytapi", status.as_u16(), content_len, bytes.len());
@@ -934,17 +952,16 @@ impl YtApi {
         }
 
         let is_quota = status == StatusCode::FORBIDDEN
-            && (reasons.is_empty()
-                || reasons.iter().any(|r| {
-                    matches!(
-                        r.as_str(),
-                        "quotaExceeded"
-                            | "dailyLimitExceeded"
-                            | "rateLimitExceeded"
-                            | "userRateLimitExceeded"
-                            | "dailyLimitExceededUnreg"
-                    )
-                }));
+            && reasons.iter().any(|r| {
+                matches!(
+                    r.as_str(),
+                    "quotaExceeded"
+                        | "dailyLimitExceeded"
+                        | "rateLimitExceeded"
+                        | "userRateLimitExceeded"
+                        | "dailyLimitExceededUnreg"
+                )
+            });
         if is_quota {
             if mutate_saved_state {
                 let reset_sec = next_la_midnight_plus_60s(now_sec);

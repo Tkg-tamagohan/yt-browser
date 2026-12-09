@@ -695,6 +695,18 @@ impl MpvPlayer {
         lock(&self.state).video_id.clone()
     }
 
+    /// 指定動画を再生中であれば現在の再生位置（秒）を返す。
+    /// スナップショット全体の複製を避けるための軽量参照用（FR-24）。
+    pub(crate) fn position_if_video(&self, video_id: &str) -> Option<f64> {
+        let st = lock(&self.state);
+        (st.video_id == video_id).then_some(st.position)
+    }
+
+    /// 指定動画を再生中かどうかを返す（`String` 複製なしの判定用）。
+    pub(crate) fn is_playing_video(&self, video_id: &str) -> bool {
+        lock(&self.state).video_id == video_id
+    }
+
     /// 現在状態のスナップショット。
     pub(crate) fn snapshot(&self) -> PlayerState {
         lock(&self.state).clone()

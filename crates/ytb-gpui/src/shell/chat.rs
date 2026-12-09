@@ -1,0 +1,741 @@
+//! ライブチャット埋め込みパネル・イベント配送・独立ポップアップ窓 `/chat` 起動制御。
+//!
+//! - 100ms 単発タイマーによるバッチフラッシュのみを使用（常時ポーリング禁止、`M5 == 0.0` 維持）
+//! - 一時閉鎖中も共有ポーラー稼働中はメモリ内へ蓄積し、再開時に一括反映
+//! - 動画切替・プレイヤー終了・閉鎖・`Lagged` 時に未フラッシュタイマーとバッファを破棄し
+//!   `ChatPoller::release` を対称実行
+//! - ポップアップ切替時は先に `POPUP_CONSUMER` を登録してからパネルを閉じ `panel:<id>` を解放
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use gpui::{
+    div, point, prelude::*, px, size, Bounds, Context, FontWeight, IntoElement, ScrollHandle,
+    SharedString, TitlebarOptions, WindowBounds, WindowOptions,
+};
+use tokio::sync::oneshot;
+use ytb_core::chat::popup::parse_popup_geometry;
+use ytb_core::chat::{
+    POPUP_CONSUMER, SETTING_CHAT_POPUP_FONT_SIZE, SETTING_CHAT_POPUP_GEOMETRY,
+    SETTING_CHAT_POPUP_ONTOP, SETTING_CHAT_POPUP_OPACITY, SETTING_CHAT_POPUP_SHOW_AUTHOR,
+};
+use ytb_core::model::{ChatEvent, ChatReset, ChatStatus, PlayerState};
+use ytb_core::mpv::pip_default_enabled;
+use ytb_core::workflow;
+
+use crate::components::button::{button, ButtonVariant};
+use crate::components::chat_list::{render_chat_list, ChatListOptions};
+use crate::components::toast::ToastKind;
+use crate::i18n::{t, t_fmt};
+use crate::logic::chat::{
+    compact_chat_buffer, enqueue_chat_events, plan_chat_panel_cleanup, plan_chat_panel_reconcile,
+    push_buffered_chat_events, reset_chat_buffer, resolve_popup_window_placement,
+    should_accept_open_panel, ChatBufferState, ChatPanelCleanupPlan, PopupDisplayPrefs,
+    CHAT_BATCH_WINDOW_MS, CHAT_CAP,
+};
+use crate::pages::chat_popup::{ChatPopupInit, ChatPopupView};
+
+use super::{ChatPanelState, ShellView};
+
+const POPUP_MIN_WIDTH_PX: f32 = 260.0;
+const POPUP_MIN_HEIGHT_PX: f32 = 240.0;
+
+impl ShellView {
+    // =========================================================================
+    // 埋め込み ChatPanel 操作
+    // =========================================================================
+
+    pub(super) fn is_chat_panel_open(&self, instance_id: u32, video_id: &str) -> bool {
+        self.chat_panels.get(&instance_id).is_some_and(|p| {
+            p.open
+                && (p.video_id == video_id
+                    || self
+                        .players
+                        .position_of_instance(instance_id, &p.video_id)
+                        .is_some())
+        })
+    }
+
+    /// 埋め込みチャットパネルの開閉をトグルする。
+    /// `ChatPoller::acquire` / `release` は Tokio ランタイムへ同期的に入って即実行するため、
+    /// 同一動画に対する連続開閉でも `start` / `stop` の順序逆転が起きない。
+    pub(super) fn toggle_chat_panel(
+        &mut self,
+        instance_id: u32,
+        _video_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        // 連続再生遷移（continued_video_id）直後や switch 後の不整合を避けるため、
+        // 先に PlayerManager 上の現在再生中動画 ID を正として解決する
+        let Some(target_vid) = self
+            .players
+            .list()
+            .into_iter()
+            .find(|p| p.instance_id == instance_id)
+            .map(|p| p.video_id)
+        else {
+            // プレイヤー終了済みなら残存パネルがあれば破棄・解放して終了する
+            self.cleanup_chat_panel(instance_id, None);
+            cx.notify();
+            return;
+        };
+
+        // 現在再生中動画と一致するパネルが開いている場合のみ「閉じる」として扱う
+        if self
+            .chat_panels
+            .get(&instance_id)
+            .is_some_and(|p| p.open && p.video_id == target_vid)
+        {
+            if let Some(panel) = self.chat_panels.get_mut(&instance_id) {
+                panel.flush_task = None;
+                panel.open = false;
+                panel.status = None;
+            }
+            let _ = workflow::chat::chat_stop(&target_vid, Some(instance_id), &self.chat_poller);
+            cx.notify();
+            return;
+        }
+
+        // 同一インスタンスに別動画のパネルが残っていれば先に破棄・解放してから target_vid を開く
+        if let Some(prev_vid) = self
+            .chat_panels
+            .get(&instance_id)
+            .filter(|p| p.video_id != target_vid)
+            .map(|p| p.video_id.clone())
+        {
+            self.cleanup_chat_panel(instance_id, Some(&prev_vid));
+        }
+
+        let start_res = {
+            let _enter = self.rt_handle.enter();
+            workflow::chat::chat_start(&target_vid, Some(instance_id), &self.chat_poller)
+        };
+        if let Err(e) = start_res {
+            let msg = e.to_string();
+            self.push_toast(
+                t_fmt(self.lang, "player.error", &[("message", &msg)]),
+                ToastKind::Danger,
+                cx,
+            );
+            return;
+        }
+
+        let panel = self
+            .chat_panels
+            .entry(instance_id)
+            .or_insert_with(|| ChatPanelState {
+                video_id: target_vid.clone(),
+                open: false,
+                status: None,
+                buffer: ChatBufferState::new(),
+                scroll_handle: ScrollHandle::new(),
+                flush_task: None,
+            });
+        panel.flush_task = None;
+        compact_chat_buffer(&mut panel.buffer, CHAT_CAP);
+        panel.open = true;
+        panel.status = None;
+        panel.scroll_handle.scroll_to_bottom();
+        cx.notify();
+    }
+
+    /// 埋め込みパネルから独立ポップアップ窓 `/chat` へ切り替える。
+    /// 既存窓があれば前面化のみ行い、新規作成時は先に `POPUP_CONSUMER` を登録してから
+    /// パネルを閉じて `panel:<id>` を解放する（共有ポーラーを途切れさせない）。
+    pub(super) fn open_chat_popup(
+        &mut self,
+        instance_id: u32,
+        video_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let vid = match workflow::parse_video_id(&video_id) {
+            Ok(id) => id,
+            Err(e) => {
+                let msg = e.to_string();
+                self.push_toast(
+                    t_fmt(self.lang, "player.error", &[("message", &msg)]),
+                    ToastKind::Danger,
+                    cx,
+                );
+                return;
+            }
+        };
+
+        // 起票元インスタンスが実際にこの動画を再生中か PlayerManager で検証する
+        if !self.cards.contains_key(&instance_id)
+            || self
+                .players
+                .position_of_instance(instance_id, &vid)
+                .is_none()
+        {
+            return;
+        }
+
+        // 既に同一動画のポップアップ窓が開いていれば前面化のみ行い、埋め込みパネルを閉じて解放する
+        if self.focus_existing_chat_popup(&vid, cx) {
+            self.close_embedded_panel_after_popup(instance_id, &vid, cx);
+            return;
+        }
+
+        if !self.chat_popup_opening.insert(vid.clone()) {
+            return;
+        }
+
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        let vid_for_task = vid.clone();
+        cx.spawn(async move |this, cx| {
+            let db_res = rt
+                .spawn_blocking(move || {
+                    let ontop = pip_default_enabled(
+                        db.setting_get(SETTING_CHAT_POPUP_ONTOP).ok().flatten(),
+                    );
+                    let geom = parse_popup_geometry(
+                        db.setting_get(SETTING_CHAT_POPUP_GEOMETRY).ok().flatten(),
+                    );
+                    let author_raw = db
+                        .setting_get(SETTING_CHAT_POPUP_SHOW_AUTHOR)
+                        .ok()
+                        .flatten();
+                    let size_raw = db.setting_get(SETTING_CHAT_POPUP_FONT_SIZE).ok().flatten();
+                    let opacity_raw = db.setting_get(SETTING_CHAT_POPUP_OPACITY).ok().flatten();
+                    let mut prefs = PopupDisplayPrefs::default();
+                    prefs.apply_initial_load(author_raw, size_raw, opacity_raw);
+                    (ontop, geom, prefs)
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.chat_popup_opening.remove(&vid_for_task);
+                let Ok((ontop, geom, prefs)) = db_res else {
+                    return;
+                };
+
+                // DB 読込中に起票元プレイヤーが終了または別動画へ切り替わっていれば起動しない
+                if !view.cards.contains_key(&instance_id)
+                    || view
+                        .players
+                        .position_of_instance(instance_id, &vid_for_task)
+                        .is_none()
+                {
+                    return;
+                }
+
+                // 待機中に同動画のポップアップが開かれていたら前面化のみ
+                if view.focus_existing_chat_popup(&vid_for_task, cx) {
+                    view.close_embedded_panel_after_popup(instance_id, &vid_for_task, cx);
+                    return;
+                }
+
+                // 論理モニター矩形を収集し、画面外保存座標をガードする
+                let displays = cx.displays();
+                let logical_monitors: Vec<(i32, i32, u32, u32)> = if !displays.is_empty() {
+                    displays
+                        .iter()
+                        .map(|d| {
+                            let b = d.bounds();
+                            (
+                                f32::from(b.origin.x).round() as i32,
+                                f32::from(b.origin.y).round() as i32,
+                                f32::from(b.size.width).round().max(0.0) as u32,
+                                f32::from(b.size.height).round().max(0.0) as u32,
+                            )
+                        })
+                        .collect()
+                } else {
+                    view.monitor_provider
+                        .list_monitors()
+                        .into_iter()
+                        .map(|m| (m.x, m.y, m.width, m.height))
+                        .collect()
+                };
+
+                let placement = resolve_popup_window_placement(geom, &logical_monitors);
+                let window_size = size(px(placement.width), px(placement.height));
+                let window_bounds = match (placement.x, placement.y) {
+                    (Some(x), Some(y)) => WindowBounds::Windowed(Bounds::new(
+                        point(px(x as f32), px(y as f32)),
+                        window_size,
+                    )),
+                    _ => WindowBounds::Windowed(Bounds::centered(None, window_size, cx)),
+                };
+                let display_id = placement
+                    .display_index
+                    .and_then(|idx| displays.get(idx))
+                    .map(|d| d.id());
+                let title = format!("{} - {}", t(view.lang, "chat.title"), vid_for_task);
+
+                // 先にイベント購読・利用者登録・クローズポート登録を行う（作成失敗時は全ロールバック）
+                let event_rx = (view.subscribe_events)();
+                let (close_tx, close_rx) = oneshot::channel::<()>();
+                let close_tx_slot = Arc::new(Mutex::new(Some(close_tx)));
+                {
+                    let _enter = view.rt_handle.enter();
+                    view.chat_poller
+                        .acquire(&vid_for_task, POPUP_CONSUMER, Some(instance_id));
+                }
+                view.popup_registry.register_popup(
+                    &vid_for_task,
+                    Box::new(move || {
+                        if let Ok(mut guard) = close_tx_slot.lock() {
+                            if let Some(tx) = guard.take() {
+                                let _ = tx.send(());
+                            }
+                        }
+                    }),
+                );
+
+                let registry_for_cleanup = Arc::clone(&view.popup_registry);
+                let popups_for_cleanup = Arc::clone(&view.chat_popups);
+                let init = ChatPopupInit {
+                    video_id: vid_for_task.clone(),
+                    instance_id,
+                    db: view.db.clone(),
+                    rt_handle: view.rt_handle.clone(),
+                    poller: Arc::clone(&view.chat_poller),
+                    players: Arc::clone(&view.players),
+                    event_sink: Arc::clone(&view.event_sink),
+                    event_rx,
+                    close_rx,
+                    initial_ontop: ontop,
+                    initial_prefs: prefs,
+                    initial_theme: view.theme,
+                    initial_lang: view.lang,
+                    tz_offset_minutes: view.tz_offset_minutes,
+                    window_title: title.clone(),
+                    on_cleanup: Box::new(move |vid| {
+                        registry_for_cleanup.unregister_popup(vid);
+                        if let Ok(mut map) = popups_for_cleanup.lock() {
+                            map.remove(vid);
+                        }
+                    }),
+                };
+
+                let open_res = cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(window_bounds),
+                        titlebar: Some(TitlebarOptions {
+                            title: Some(SharedString::from(title)),
+                            appears_transparent: false,
+                            ..Default::default()
+                        }),
+                        display_id,
+                        window_min_size: Some(size(
+                            px(POPUP_MIN_WIDTH_PX),
+                            px(POPUP_MIN_HEIGHT_PX),
+                        )),
+                        is_resizable: true,
+                        is_movable: true,
+                        focus: true,
+                        show: true,
+                        ..Default::default()
+                    },
+                    move |window, cx| cx.new(|cx| ChatPopupView::new(init, window, cx)),
+                );
+
+                match open_res {
+                    Ok(win_handle) => {
+                        if let Ok(mut map) = view.chat_popups.lock() {
+                            map.insert(vid_for_task.clone(), win_handle);
+                        }
+                        // POPUP_CONSUMER 登録後にパネルを閉じ panel:<id> を解放する
+                        view.close_embedded_panel_after_popup(instance_id, &vid_for_task, cx);
+                    }
+                    Err(e) => {
+                        // 窓作成に失敗した場合は登録済みリソースを対称ロールバックする
+                        view.popup_registry.unregister_popup(&vid_for_task);
+                        view.chat_poller.release(&vid_for_task, POPUP_CONSUMER);
+                        let err_str = e.to_string();
+                        let msg =
+                            t_fmt(view.lang, "chat.popup.openFailed", &[("message", &err_str)]);
+                        view.push_toast(
+                            t_fmt(view.lang, "player.error", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn focus_existing_chat_popup(&self, video_id: &str, cx: &mut Context<Self>) -> bool {
+        let existing = self
+            .chat_popups
+            .lock()
+            .ok()
+            .and_then(|map| map.get(video_id).copied());
+        let Some(handle) = existing else {
+            return false;
+        };
+        let focused = handle
+            .update(cx, |view, window, _cx| {
+                window.activate_window();
+                view.bring_to_front();
+            })
+            .is_ok();
+        if !focused {
+            if let Ok(mut map) = self.chat_popups.lock() {
+                map.remove(video_id);
+            }
+        }
+        focused
+    }
+
+    fn close_embedded_panel_after_popup(
+        &mut self,
+        instance_id: u32,
+        video_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(panel) = self.chat_panels.get_mut(&instance_id) {
+            if panel.video_id == video_id && panel.open {
+                panel.flush_task = None;
+                panel.open = false;
+                panel.status = None;
+            }
+        }
+        let _ = workflow::chat::chat_stop(video_id, Some(instance_id), &self.chat_poller);
+        cx.notify();
+    }
+
+    // =========================================================================
+    // `chat://` イベント処理・ライフサイクルクリーンアップ
+    // =========================================================================
+
+    pub(super) fn handle_chat_messages(&mut self, events: Vec<ChatEvent>, cx: &mut Context<Self>) {
+        if events.is_empty() {
+            return;
+        }
+        let mut by_video: HashMap<String, Vec<ChatEvent>> = HashMap::new();
+        for ev in events {
+            by_video.entry(ev.video_id.clone()).or_default().push(ev);
+        }
+
+        // 同一動画を複数プレイヤーで再生している場合は該当する全パネルへ配送する
+        // （連続再生遷移窓でカード更新前のパネルにも確実に届けるため PlayerManager 側も照合）
+        let mut schedule_instances: Vec<(u32, String)> = Vec::new();
+        for (vid, evs) in &by_video {
+            let matching_instances: Vec<u32> = self
+                .chat_panels
+                .iter()
+                .filter(|(&inst, panel)| {
+                    panel.video_id == *vid
+                        && self.cards.get(&inst).is_some_and(|c| {
+                            c.state.video_id == *vid
+                                || self.players.position_of_instance(inst, vid).is_some()
+                        })
+                })
+                .map(|(&inst, _)| inst)
+                .collect();
+            for inst in matching_instances {
+                let Some(panel) = self.chat_panels.get_mut(&inst) else {
+                    continue;
+                };
+                if panel.open {
+                    let dirty = enqueue_chat_events(&mut panel.buffer, evs);
+                    if dirty && panel.flush_task.is_none() {
+                        schedule_instances.push((inst, vid.clone()));
+                    }
+                } else {
+                    // 一時閉鎖中（ポップアップ表示中等）も共有ポーラー稼働中は
+                    // タイマーを起動せずメモリ内へ蓄積し、再開時に一括反映する
+                    push_buffered_chat_events(&mut panel.buffer, evs, CHAT_CAP);
+                }
+            }
+        }
+
+        for (inst, vid) in schedule_instances {
+            let task = cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(CHAT_BATCH_WINDOW_MS))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    let matches_card = view.cards.get(&inst).is_some_and(|c| {
+                        c.state.video_id == vid
+                            || view.players.position_of_instance(inst, &vid).is_some()
+                    });
+                    if let Some(panel) = view.chat_panels.get_mut(&inst) {
+                        panel.flush_task = None;
+                        if !matches_card || panel.video_id != vid || !panel.open {
+                            return;
+                        }
+                        compact_chat_buffer(&mut panel.buffer, CHAT_CAP);
+                        panel.scroll_handle.scroll_to_bottom();
+                        cx.notify();
+                    }
+                });
+            });
+            if let Some(panel) = self.chat_panels.get_mut(&inst) {
+                panel.flush_task = Some(task);
+            }
+        }
+    }
+
+    pub(super) fn handle_chat_status(&mut self, status: ChatStatus, cx: &mut Context<Self>) {
+        if let Some(vid) = status.video_id.as_deref() {
+            let mut changed = false;
+            for (&inst, panel) in &mut self.chat_panels {
+                if panel.open
+                    && panel.video_id == vid
+                    && self.cards.get(&inst).is_some_and(|c| {
+                        c.state.video_id == vid
+                            || self.players.position_of_instance(inst, vid).is_some()
+                    })
+                {
+                    panel.status = Some(status.message.clone());
+                    changed = true;
+                }
+            }
+            if changed {
+                cx.notify();
+            }
+        }
+        if status.level != "info" {
+            let kind = match status.level.as_str() {
+                "error" => ToastKind::Danger,
+                _ => ToastKind::Warn,
+            };
+            self.push_toast(
+                t_fmt(self.lang, "chat.status", &[("message", &status.message)]),
+                kind,
+                cx,
+            );
+        }
+    }
+
+    pub(super) fn handle_chat_reset(&mut self, reset: ChatReset, cx: &mut Context<Self>) {
+        let mut changed = false;
+        for panel in self.chat_panels.values_mut() {
+            // 遷移窓中の旧カード video_id 宛てリセットで新動画パネルを消去しないよう panel.video_id 一致のみ対象にする
+            if panel.video_id == reset.video_id {
+                panel.flush_task = None;
+                reset_chat_buffer(&mut panel.buffer);
+                changed = true;
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn handle_chat_open_panel(
+        &mut self,
+        instance_id: u32,
+        video_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let card = self.cards.get(&instance_id);
+        let player_matches = self
+            .players
+            .position_of_instance(instance_id, &video_id)
+            .is_some();
+        if !should_accept_open_panel(
+            card.is_some(),
+            card.map(|c| c.state.video_id.as_str()),
+            player_matches,
+            &video_id,
+        ) {
+            // `chat_popup_return_prepare` で先行登録された `panel:<id>` のリークを防ぐため必ず解放する
+            let _ = workflow::chat::chat_stop(&video_id, Some(instance_id), &self.chat_poller);
+            return;
+        }
+        if let Some(prev_vid) = self
+            .chat_panels
+            .get(&instance_id)
+            .filter(|p| p.video_id != video_id)
+            .map(|p| p.video_id.clone())
+        {
+            self.cleanup_chat_panel(instance_id, Some(&prev_vid));
+        }
+
+        let panel = self
+            .chat_panels
+            .entry(instance_id)
+            .or_insert_with(|| ChatPanelState {
+                video_id: video_id.clone(),
+                open: false,
+                status: None,
+                buffer: ChatBufferState::new(),
+                scroll_handle: ScrollHandle::new(),
+                flush_task: None,
+            });
+        panel.flush_task = None;
+        compact_chat_buffer(&mut panel.buffer, CHAT_CAP);
+        panel.open = true;
+        panel.status = None;
+        panel.scroll_handle.scroll_to_bottom();
+        cx.notify();
+    }
+
+    /// `upsert_player_state` 到着時に、遷移窓中の `PlayerManager::switch`（第三動画・元動画復帰）を含む
+    /// 不整合パネルを掃除し、旧動画の利用者を確実に解放する。
+    pub(super) fn reconcile_chat_panel_on_player_state(
+        &mut self,
+        instance_id: u32,
+        prev_card_video_id: Option<&str>,
+        current_state_video_id: &str,
+    ) {
+        let existing_panel_vid = self
+            .chat_panels
+            .get(&instance_id)
+            .map(|p| p.video_id.clone());
+        let player_matches_existing_panel = existing_panel_vid.as_deref().is_some_and(|vid| {
+            self.players
+                .position_of_instance(instance_id, vid)
+                .is_some()
+        });
+        let plan = plan_chat_panel_reconcile(
+            existing_panel_vid.as_deref(),
+            prev_card_video_id,
+            current_state_video_id,
+            player_matches_existing_panel,
+        );
+        if plan.remove_panel {
+            if let Some(mut removed) = self.chat_panels.remove(&instance_id) {
+                removed.flush_task = None;
+            }
+        }
+        for vid in plan.release_video_ids {
+            let _ = workflow::chat::chat_stop(&vid, Some(instance_id), &self.chat_poller);
+        }
+    }
+
+    /// 動画切替・プレイヤー終了・閉鎖時に旧動画の未フラッシュタイマーとバッファを破棄し、
+    /// `ChatPoller::release` で利用者解除する。
+    /// `video_id == Some(expected)` の場合、既に別動画のパネルへ切替済みであれば新パネルを保持し
+    /// `expected` 側の利用者解放のみを行う。
+    pub(super) fn cleanup_chat_panel(&mut self, instance_id: u32, video_id: Option<&str>) {
+        let plan = plan_chat_panel_cleanup(
+            self.chat_panels
+                .get(&instance_id)
+                .map(|p| p.video_id.as_str()),
+            video_id,
+            self.cards
+                .get(&instance_id)
+                .map(|c| c.state.video_id.as_str()),
+        );
+        match plan {
+            ChatPanelCleanupPlan::RemoveAndRelease(vid) => {
+                if let Some(mut removed) = self.chat_panels.remove(&instance_id) {
+                    removed.flush_task = None;
+                }
+                let _ = workflow::chat::chat_stop(&vid, Some(instance_id), &self.chat_poller);
+            }
+            ChatPanelCleanupPlan::KeepPanelAndRelease(vid) => {
+                let _ = workflow::chat::chat_stop(&vid, Some(instance_id), &self.chat_poller);
+            }
+            ChatPanelCleanupPlan::Noop => {}
+        }
+    }
+
+    /// `RecvError::Lagged` 復帰時に生存していない・または再生動画が変わったパネルを掃除し、
+    /// `chat://open_panel` 欠落による未展開 `panel:<id>` 利用者リークも冪等に回収する。
+    pub(super) fn prune_chat_panels_for_live_instances(&mut self, live: &[PlayerState]) {
+        let live_map: HashMap<u32, &str> = live
+            .iter()
+            .map(|s| (s.instance_id, s.video_id.as_str()))
+            .collect();
+        let stale: Vec<(u32, String)> = self
+            .chat_panels
+            .iter()
+            .filter(|(&inst, panel)| live_map.get(&inst).copied() != Some(panel.video_id.as_str()))
+            .map(|(&inst, panel)| (inst, panel.video_id.clone()))
+            .collect();
+        for (inst, vid) in stale {
+            self.cleanup_chat_panel(inst, Some(&vid));
+        }
+        for state in live {
+            let has_open_panel = self
+                .chat_panels
+                .get(&state.instance_id)
+                .is_some_and(|p| p.open && p.video_id == state.video_id);
+            if !has_open_panel {
+                let _ = workflow::chat::chat_stop(
+                    &state.video_id,
+                    Some(state.instance_id),
+                    &self.chat_poller,
+                );
+            }
+        }
+    }
+
+    // =========================================================================
+    // 埋め込み ChatPanel 描画
+    // =========================================================================
+
+    pub(super) fn render_chat_panel(
+        &self,
+        instance_id: u32,
+        video_id: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let lang = self.lang;
+        let vid_for_popup = self
+            .chat_panels
+            .get(&instance_id)
+            .map(|p| p.video_id.clone())
+            .unwrap_or_else(|| video_id.to_string());
+
+        let mut panel_div = div()
+            .id(SharedString::from(format!("p-{instance_id}-chat-panel")))
+            .p_3()
+            .rounded_md()
+            .bg(theme.bg_inset)
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.fg_strong)
+                            .child(t(lang, "chat.title")),
+                    )
+                    .child(button(
+                        SharedString::from(format!("p-{instance_id}-chat-popup")),
+                        t(lang, "chat.popup"),
+                        ButtonVariant::Ghost,
+                        false,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.open_chat_popup(instance_id, vid_for_popup.clone(), cx);
+                        }),
+                    )),
+            );
+
+        if let Some(panel) = self.chat_panels.get(&instance_id) {
+            if let Some(status) = &panel.status {
+                panel_div =
+                    panel_div.child(div().text_xs().text_color(theme.warn).child(status.clone()));
+            }
+            panel_div = panel_div.child(render_chat_list(
+                &panel.buffer.items,
+                &panel.scroll_handle,
+                ChatListOptions {
+                    id: SharedString::from(format!("p-{instance_id}-chat-list")),
+                    show_author: true,
+                    show_badges: true,
+                    fill_height: false,
+                    font_size_px: 14.0,
+                    tz_offset_minutes: self.tz_offset_minutes,
+                },
+                theme,
+                lang,
+            ));
+        }
+
+        panel_div
+    }
+}
