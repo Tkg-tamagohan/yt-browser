@@ -105,7 +105,8 @@ pub async fn read_bounded_text(
     max_bytes: usize,
 ) -> Result<String, BoundedReadError> {
     let bytes = read_bounded_bytes(resp, max_bytes).await?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(String::from_utf8(bytes)
+        .unwrap_or_else(|e| String::from_utf8_lossy(&e.into_bytes()).into_owned()))
 }
 
 #[cfg(test)]
@@ -250,6 +251,50 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(read_bounded_bytes(r2, 10).await.unwrap(), b"0123456789");
+
+        let _ = server.join();
+    }
+
+    #[tokio::test]
+    async fn read_bounded_text_preserves_valid_utf8_and_replaces_invalid_utf8() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local listener");
+        let addr = listener.local_addr().expect("local addr");
+        let server = thread::spawn(move || {
+            for idx in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    let body: &[u8] = if idx == 0 {
+                        "正常UTF8".as_bytes()
+                    } else {
+                        b"ab\xffcd"
+                    };
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(body);
+                }
+            }
+        });
+
+        let clients = HttpClients::new().expect("HttpClients::new");
+        let r0 = clients
+            .standard
+            .get(format!("http://{addr}/valid"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(read_bounded_text(r0, 64).await.unwrap(), "正常UTF8");
+
+        let r1 = clients
+            .standard
+            .get(format!("http://{addr}/invalid"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(read_bounded_text(r1, 64).await.unwrap(), "ab\u{FFFD}cd");
 
         let _ = server.join();
     }

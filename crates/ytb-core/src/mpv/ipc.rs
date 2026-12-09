@@ -162,7 +162,12 @@ impl IpcClient {
     }
 
     /// 直近の受信からの経過時間（ウォッチドッグの判定入力）。
+    /// `broken` 点灯中はイベント受信が続いていても操作不能であるため `Duration::MAX` を返し、
+    /// ウォッチドッグ `ping()` 失敗から `respawn()` 自動復旧へ確実に接続する。
     pub fn idle_for(&self) -> Duration {
+        if self.broken.load(Ordering::Acquire) {
+            return Duration::MAX;
+        }
         lock(&self.last_rx).elapsed()
     }
 
@@ -427,14 +432,12 @@ fn spawn_reader(
                     dispatch_line(&line, &events, &pending);
                 }
                 Ok(BoundedLine::TooLong) => {
-                    *lock(&last_rx) = Instant::now();
                     tracing::warn!(
                         limit_bytes = MAX_IPC_LINE_BYTES,
                         "mpv IPC: 受信行がサイズ上限を超過したため破棄して継続します"
                     );
                 }
                 Ok(BoundedLine::InvalidUtf8) => {
-                    *lock(&last_rx) = Instant::now();
                     tracing::debug!("mpv IPC: UTF-8 として不正な行をスキップ");
                 }
                 Ok(BoundedLine::Eof) | Err(_) => break,
@@ -824,6 +827,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(matches!(ev, IpcEvent::PropertyChange { name, .. } if name == "pause"));
+        assert_eq!(client.idle_for(), Duration::MAX);
         let _ = done_tx.send(());
         server.await.unwrap();
     }
@@ -1204,6 +1208,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(matches!(ev, IpcEvent::PropertyChange { name, .. } if name == "pause"));
+        assert_eq!(client.idle_for(), Duration::MAX);
         let _ = done_tx.send(());
         server_task.await.unwrap();
     }
