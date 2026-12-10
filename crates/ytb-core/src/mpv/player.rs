@@ -5,7 +5,7 @@ use super::player_args::{
     log_file_path, mpv_args, parse_sid, prepare_mpv_log_file, sid_of, sub_tracks_of,
 };
 pub(crate) use super::player_args::{
-    prune_mpv_logs, screenshot_file_name, SpawnOptions, MPV_LOG_KEEP,
+    prune_mpv_logs, screenshot_file_name, sync_wheel_lua, SpawnOptions, MPV_LOG_KEEP,
 };
 #[cfg(test)]
 pub(super) use super::player_args::{split_extra_args, video_aspect_of};
@@ -591,7 +591,14 @@ impl MpvPlayer {
             prepare_mpv_log_file(path);
         }
         let args = mpv_args(&opts, &socket_path, log_file);
-        let (child, ipc, ev_rx) = launch(&socket_path, &args, OBSERVED_PROPERTIES).await?;
+        let (child, ipc, ev_rx) = launch(
+            &opts.worker_program,
+            opts.backend,
+            &socket_path,
+            &args,
+            OBSERVED_PROPERTIES,
+        )
+        .await?;
 
         let (ended_tx, _) = broadcast::channel(8);
         let (ytdl_signal_tx, _) = watch::channel(0u64);
@@ -1001,7 +1008,14 @@ impl MpvPlayer {
         }
         let args = mpv_args(&opts, &self.socket_path, log_file);
 
-        let (child, ipc, ev_rx) = launch(&self.socket_path, &args, OBSERVED_PROPERTIES).await?;
+        let (child, ipc, ev_rx) = launch(
+            &opts.worker_program,
+            opts.backend,
+            &self.socket_path,
+            &args,
+            OBSERVED_PROPERTIES,
+        )
+        .await?;
         let _switch = self.video_switch_op.lock().await;
         *self.ipc.write().await = ipc;
         *self.child.lock().await = child;

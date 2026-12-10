@@ -294,12 +294,7 @@ impl ShellView {
                     cx.notify();
                 }
                 Ok(Err(e)) => {
-                    let msg = e.to_string();
-                    view.push_toast(
-                        t_fmt(view.lang, "player.error", &[("message", &msg)]),
-                        ToastKind::Danger,
-                        cx,
-                    );
+                    view.push_play_error_toast(&e, "player.error", cx);
                 }
                 Err(e) => {
                     let msg = e.to_string();

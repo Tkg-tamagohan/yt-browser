@@ -120,27 +120,6 @@ fn resolve_host_integration_policy(
     }
 }
 
-/// `wheel.lua` を埋め込み内容と同期する（既存一致時は書き込みスキップ）。
-fn sync_wheel_lua(path: &Path) -> Option<PathBuf> {
-    if let Ok(existing) = std::fs::read(path) {
-        if existing == mpv::WHEEL_LUA.as_bytes() {
-            return Some(path.to_path_buf());
-        }
-    }
-    let write_res = path
-        .parent()
-        .map(std::fs::create_dir_all)
-        .transpose()
-        .and_then(|_| std::fs::write(path, mpv::WHEEL_LUA));
-    match write_res {
-        Ok(()) => Some(path.to_path_buf()),
-        Err(e) => {
-            tracing::warn!(error = %e, "wheel.lua の書き出しに失敗");
-            None
-        }
-    }
-}
-
 /// GPUI ネイティブアプリケーションのエントリポイント。
 pub fn run() {
     util::perf::mark_process_start();
@@ -278,7 +257,7 @@ pub fn run() {
         ytapi_initial_key,
         http_clients.standard.clone(),
     ));
-    let wheel_script = sync_wheel_lua(&paths.data_dir.join("mpv").join("wheel.lua"));
+    let wheel_lua_path = Some(paths.data_dir.join("mpv").join("wheel.lua"));
 
     let popup_close_hook: mpv::VideoEndHook = {
         let hook_popup = Arc::clone(&popup_window);
@@ -328,7 +307,7 @@ pub fn run() {
         db.clone(),
         paths.socket_dir.clone(),
         ytdlp_resolver.clone(),
-        wheel_script,
+        wheel_lua_path,
         Some(paths.log_dir.clone()),
         http_clients.standard.clone(),
         popup_close_hook,

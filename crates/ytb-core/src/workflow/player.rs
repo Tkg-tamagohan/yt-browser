@@ -175,4 +175,36 @@ mod tests {
             ));
         }
     }
+
+    #[tokio::test]
+    async fn play_video_ytb_player_missing_fails_closed_without_mpv_fallback() {
+        let db = Db::connect_in_memory().unwrap();
+        db.setting_set(crate::mpv::SETTING_PLAYER_BACKEND, "ytb-player")
+            .unwrap();
+        let players = test_player_manager(&db).with_worker_resolver(|backend| {
+            assert_eq!(backend, crate::mpv::PlayerBackend::YtbPlayer);
+            Err(crate::mpv::MpvError::BackendNotFound {
+                backend,
+                detail: "stub missing".to_string(),
+            })
+        });
+
+        let err = play_video("dQw4w9WgXcQ", false, None, None, None, &players, &db)
+            .await
+            .unwrap_err();
+        match err {
+            WorkflowError::Mpv(ref mpv_err) => {
+                assert!(matches!(
+                    mpv_err,
+                    crate::mpv::MpvError::BackendNotFound {
+                        backend: crate::mpv::PlayerBackend::YtbPlayer,
+                        ..
+                    }
+                ));
+                assert!(mpv_err.is_backend_startup_error());
+            }
+            other => panic!("BackendNotFound を期待したが {other:?} を受け取った"),
+        }
+        assert!(players.list().is_empty());
+    }
 }

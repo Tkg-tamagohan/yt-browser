@@ -3,12 +3,15 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::Semaphore;
 
 use crate::error::YtbError;
 use crate::protocol::CommandRequest;
 use crate::session::{PlayerSession, SessionEvent};
 
 pub const MAX_IPC_LINE_BYTES: usize = 256 * 1024;
+/// IPC サーバーの同時接続クライアント上限（CWE-400 対策）。
+pub const MAX_IPC_CONCURRENT_CLIENTS: usize = 16;
 
 /// OS ごとの mpv 互換 IPC エンドポイントを返す。
 /// Unix はソケットファイル、Windows は名前付きパイプ名を使う。
@@ -46,14 +49,27 @@ async fn run_unix_server(endpoint: &Path, session: Arc<PlayerSession>) -> Result
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(endpoint, std::fs::Permissions::from_mode(0o600))?;
     }
+    let permits = Arc::new(Semaphore::new(MAX_IPC_CONCURRENT_CLIENTS));
     let mut shutdown = session.shutdown_receiver();
     loop {
         tokio::select! {
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _)) => {
+                        let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+                            tracing::warn!(
+                                limit = MAX_IPC_CONCURRENT_CLIENTS,
+                                "IPC 同時接続上限に達したため接続を拒否しました"
+                            );
+                            drop(stream);
+                            continue;
+                        };
                         let client_id = session.register_client();
-                        tokio::spawn(handle_client(stream, Arc::clone(&session), client_id));
+                        let session_clone = Arc::clone(&session);
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            handle_client(stream, session_clone, client_id).await;
+                        });
                     }
                     Err(error) => return Err(error.into()),
                 }
@@ -73,25 +89,199 @@ async fn run_unix_server(endpoint: &Path, session: Arc<PlayerSession>) -> Result
 }
 
 #[cfg(windows)]
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// `TokenUser` 受信用 `Vec<usize>` バッファのワード数とバイト長を検証付きで計算する。
+#[cfg(windows)]
+fn token_user_buffer_layout(needed: u32) -> Result<(usize, u32), std::io::Error> {
+    use windows_sys::Win32::Security::TOKEN_USER;
+
+    const _: () = assert!(std::mem::align_of::<usize>() >= std::mem::align_of::<TOKEN_USER>());
+
+    let min_bytes = std::mem::size_of::<TOKEN_USER>();
+    let needed_usize = needed as usize;
+    if needed_usize < min_bytes {
+        return Err(std::io::Error::other(format!(
+            "TokenUser バッファサイズ不足: needed={needed}, min={min_bytes}"
+        )));
+    }
+    let word_size = std::mem::size_of::<usize>();
+    let word_len = needed_usize.div_ceil(word_size);
+    let buf_byte_len = word_len
+        .checked_mul(word_size)
+        .and_then(|bytes| u32::try_from(bytes).ok())
+        .ok_or_else(|| {
+            std::io::Error::other(format!(
+                "TokenUser バッファサイズが u32 上限を超過: needed={needed}"
+            ))
+        })?;
+    Ok((word_len, buf_byte_len))
+}
+
+/// 現プロセストークンのユーザー SID のみにフルアクセスを許可する SDDL 文字列を構築する（CWE-276 対策）。
+#[cfg(windows)]
+fn current_user_sddl() -> Result<String, std::io::Error> {
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token: HANDLE = std::ptr::null_mut();
+    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let mut needed: u32 = 0;
+    unsafe {
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+    }
+    let (word_len, buf_byte_len) = match token_user_buffer_layout(needed) {
+        Ok(layout) => layout,
+        Err(err) => {
+            unsafe { CloseHandle(token) };
+            return Err(err);
+        }
+    };
+
+    let mut buf = vec![0usize; word_len];
+    let mut returned_len: u32 = 0;
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr() as *mut _,
+            buf_byte_len,
+            &mut returned_len,
+        )
+    };
+    unsafe { CloseHandle(token) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if (returned_len as usize) < std::mem::size_of::<TOKEN_USER>() {
+        return Err(std::io::Error::other(format!(
+            "GetTokenInformation の返却サイズ不足: returned={returned_len}"
+        )));
+    }
+
+    let token_user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+    let mut sid_wstr: *mut u16 = std::ptr::null_mut();
+    let ok = unsafe { ConvertSidToStringSidW(token_user.User.Sid, &mut sid_wstr) };
+    if ok == 0 || sid_wstr.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let sid = unsafe {
+        let mut len = 0usize;
+        while *sid_wstr.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(sid_wstr, len);
+        let s = String::from_utf16_lossy(slice);
+        LocalFree(sid_wstr as _);
+        s
+    };
+
+    // D:(A;;GA;;;{SID}) : 現ユーザー SID のみに Generic All を許可し他ユーザーを拒否する
+    Ok(format!("D:(A;;GA;;;{sid})"))
+}
+
+/// 現ユーザー SID 限定 DACL とリモートクライアント拒否を適用した名前付きパイプを作成する。
+#[cfg(windows)]
+fn create_restricted_pipe_server(
+    pipe_name: &str,
+    sddl: &str,
+    first_instance: bool,
+) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    use tokio::net::windows::named_pipe::ServerOptions;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+
+    let wide_sddl = to_wide_null(sddl);
+    let mut sd: *mut std::ffi::c_void = std::ptr::null_mut();
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide_sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || sd.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let mut sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd,
+        bInheritHandle: 0,
+    };
+
+    let mut opts = ServerOptions::new();
+    opts.reject_remote_clients(true);
+    if first_instance {
+        opts.first_pipe_instance(true);
+    }
+
+    let result =
+        unsafe { opts.create_with_security_attributes_raw(pipe_name, &mut sa as *mut _ as *mut _) };
+    unsafe {
+        LocalFree(sd);
+    }
+    result
+}
+
+#[cfg(windows)]
 async fn run_windows_pipe_server(
     endpoint: &Path,
     session: Arc<PlayerSession>,
 ) -> Result<(), YtbError> {
-    use tokio::net::windows::named_pipe::ServerOptions;
+    const ERROR_NO_DATA: i32 = 232;
 
     let pipe_name = endpoint.to_string_lossy().to_string();
-    let mut server = ServerOptions::new()
-        .first_pipe_instance(true)
-        .create(&pipe_name)?;
+    let sddl = current_user_sddl()?;
+    let mut server = create_restricted_pipe_server(&pipe_name, &sddl, true)?;
+    let permits = Arc::new(Semaphore::new(MAX_IPC_CONCURRENT_CLIENTS));
     let mut shutdown = session.shutdown_receiver();
     loop {
         tokio::select! {
             connected = server.connect() => {
-                connected?;
-                let connected_server = server;
-                server = ServerOptions::new().create(&pipe_name)?;
-                let client_id = session.register_client();
-                tokio::spawn(handle_client(connected_server, Arc::clone(&session), client_id));
+                match connected {
+                    Ok(()) => {
+                        let connected_server = server;
+                        server = create_restricted_pipe_server(&pipe_name, &sddl, false)?;
+                        let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+                            tracing::warn!(
+                                limit = MAX_IPC_CONCURRENT_CLIENTS,
+                                "IPC 同時接続上限に達したため接続を拒否しました"
+                            );
+                            drop(connected_server);
+                            continue;
+                        };
+                        let client_id = session.register_client();
+                        let session_clone = Arc::clone(&session);
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            handle_client(connected_server, session_clone, client_id).await;
+                        });
+                    }
+                    // wait_for_socket のプローブが CreateFileW -> 即 CloseHandle を ConnectNamedPipe より先に
+                    // 完了すると Win32 は ERROR_NO_DATA (232) を返す。パイプ名が瞬間的に消えないよう
+                    // 次インスタンスを先に作って旧ハンドルを破棄し、待機を継続する。
+                    Err(err) if err.raw_os_error() == Some(ERROR_NO_DATA) => {
+                        let stale_server = server;
+                        server = create_restricted_pipe_server(&pipe_name, &sddl, false)?;
+                        drop(stale_server);
+                        continue;
+                    }
+                    Err(err) => return Err(err.into()),
+                }
             }
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
@@ -431,5 +621,183 @@ mod tests {
             .unwrap();
         let response = client_task.await.unwrap();
         assert!(response.contains(r#""error":"success""#));
+    }
+
+    #[tokio::test]
+    async fn restricted_pipe_server_allows_current_user_and_enforces_first_instance() {
+        let sddl = super::current_user_sddl().expect("現ユーザー SDDL 取得に成功すること");
+        assert!(
+            sddl.starts_with("D:(A;;GA;;;S-1-"),
+            "現ユーザー SID 限定 DACL 形式であること: {sddl}"
+        );
+
+        let pipe_name = format!(
+            r"\\.\pipe\ytb-player-acl-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let server = super::create_restricted_pipe_server(&pipe_name, &sddl, true)
+            .expect("初回制限付きパイプ作成に成功すること");
+
+        // 同名パイプで first_instance=true の重複作成は拒否される
+        assert!(
+            super::create_restricted_pipe_server(&pipe_name, &sddl, true).is_err(),
+            "同名パイプの重複 first_pipe_instance 作成は失敗すること"
+        );
+
+        let client = tokio::spawn({
+            let pipe_name = pipe_name.clone();
+            async move { ClientOptions::new().open(pipe_name) }
+        });
+        server
+            .connect()
+            .await
+            .expect("同一ユーザー接続を受理すること");
+        client
+            .await
+            .unwrap()
+            .expect("同一ユーザークライアントが開けること");
+    }
+
+    #[test]
+    fn token_user_buffer_layout_rejects_too_small_and_aligns_valid() {
+        assert!(super::token_user_buffer_layout(0).is_err());
+        assert!(super::token_user_buffer_layout(1).is_err());
+        let (words, bytes) = super::token_user_buffer_layout(64).unwrap();
+        assert!(words >= 1);
+        assert!(bytes >= 64);
+        assert_eq!(bytes as usize, words * std::mem::size_of::<usize>());
+    }
+
+    #[test]
+    fn ipc_concurrency_semaphore_caps_and_releases() {
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(
+            super::MAX_IPC_CONCURRENT_CLIENTS,
+        ));
+        let mut held = Vec::new();
+        for _ in 0..super::MAX_IPC_CONCURRENT_CLIENTS {
+            held.push(std::sync::Arc::clone(&sem).try_acquire_owned().unwrap());
+        }
+        assert!(
+            std::sync::Arc::clone(&sem).try_acquire_owned().is_err(),
+            "上限超過の接続許可は拒否されること"
+        );
+        held.pop();
+        assert!(
+            std::sync::Arc::clone(&sem).try_acquire_owned().is_ok(),
+            "切断で許可が解放されること"
+        );
+    }
+
+    #[tokio::test]
+    async fn windows_pipe_server_survives_immediate_probe_disconnect_before_real_client() {
+        let pipe_name = format!(
+            r"\\.\pipe\ytb-player-probe-race-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let endpoint = std::path::PathBuf::from(&pipe_name);
+        let session = crate::session::PlayerSession::new(
+            std::sync::Arc::new(crate::audio::NullAudioSink::new()),
+            true,
+            100.0,
+            1.0,
+            "auto".to_string(),
+        );
+        let server_task = tokio::spawn({
+            let endpoint = endpoint.clone();
+            let session = std::sync::Arc::clone(&session);
+            async move { super::run_windows_pipe_server(&endpoint, session).await }
+        });
+
+        // 複数回の即時 open -> drop プローブを連続送信して ERROR_NO_DATA (232) 競合を起こしても
+        // サーバーが終了せず後続の本クライアントへ正常応答することを確認する
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut probed = 0usize;
+        while probed < 5 && std::time::Instant::now() < deadline {
+            match ClientOptions::new().open(&pipe_name) {
+                Ok(client) => {
+                    drop(client);
+                    probed += 1;
+                }
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(5)).await,
+            }
+        }
+        assert_eq!(probed, 5, "プローブ接続が 5 回成立すること");
+
+        let mut client = loop {
+            match ClientOptions::new().open(&pipe_name) {
+                Ok(c) => break BufReader::new(c),
+                Err(_) if std::time::Instant::now() < deadline => {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                Err(e) => panic!("本クライアント接続に失敗: {e}"),
+            }
+        };
+        client
+            .write_all(br#"{"command":["get_property","mpv-version"],"request_id":1}"#)
+            .await
+            .unwrap();
+        client.write_all(b"\n").await.unwrap();
+        client.flush().await.unwrap();
+        let mut response = String::new();
+        client.read_line(&mut response).await.unwrap();
+        assert!(
+            response.contains(r#""error":"success""#),
+            "プローブ連続切断後も本クライアントが応答を得られること: {response}"
+        );
+
+        session.request_shutdown();
+        let server_res = tokio::time::timeout(std::time::Duration::from_secs(3), server_task)
+            .await
+            .expect("サーバーが停止すること")
+            .unwrap();
+        assert!(
+            server_res.is_ok(),
+            "サーバーが正常終了すること: {server_res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn restricted_pipe_connect_returns_error_no_data_on_pre_connect_probe_drop_and_recovers()
+    {
+        const ERROR_NO_DATA: i32 = 232;
+        let sddl = super::current_user_sddl().expect("現ユーザー SDDL 取得に成功すること");
+        let pipe_name = format!(
+            r"\\.\pipe\ytb-player-232-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let first = super::create_restricted_pipe_server(&pipe_name, &sddl, true).unwrap();
+
+        // ConnectNamedPipe (connect().await) の前に同期で open -> 即 drop する。
+        // 環境・Tokio バージョンにより Ok(()) または ERROR_NO_DATA (232) が返り得るが、
+        // いずれの場合も次インスタンス生成＋旧ハンドル破棄で本クライアントを受理できること。
+        drop(ClientOptions::new().open(&pipe_name).unwrap());
+        if let Err(err) = first.connect().await {
+            assert_eq!(err.raw_os_error(), Some(ERROR_NO_DATA));
+        }
+
+        // 復帰手順: 旧ハンドル保持中に次インスタンスを先に生成してから旧ハンドルを破棄する
+        let next = super::create_restricted_pipe_server(&pipe_name, &sddl, false).unwrap();
+        drop(first);
+
+        let client = tokio::spawn({
+            let pipe_name = pipe_name.clone();
+            async move { ClientOptions::new().open(pipe_name) }
+        });
+        next.connect()
+            .await
+            .expect("復帰後の次パイプインスタンスで本クライアントを受理すること");
+        client.await.unwrap().expect("本クライアントが開けること");
     }
 }

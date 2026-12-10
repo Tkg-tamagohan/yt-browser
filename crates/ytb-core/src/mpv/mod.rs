@@ -2,6 +2,7 @@
 //! 1 再生 = 1 mpv プロセス + 1 IPC ソケット。マルチビューはインスタンスを増やすだけで済む
 //! （仕様決定 B / FR-1）。再生制御はすべてこのモジュールを経由する。
 
+mod backend;
 mod devices;
 mod error_diag;
 mod foreground;
@@ -13,7 +14,12 @@ mod player_events;
 mod spawn;
 mod terminal;
 
-pub use devices::list_audio_devices;
+pub use backend::{
+    is_valid_player_backend, player_backend, resolve_worker_program, resolve_ytb_player_path,
+    PlayerBackend, ENV_YTB_PLAYER_PATH, SETTING_PLAYER_BACKEND,
+};
+pub(crate) use backend::{socket_timeout_error_for, spawn_error_for};
+pub use devices::{list_audio_devices, list_audio_devices_for};
 pub(crate) use ipc::IpcClient;
 use ipc::{IpcError, IpcEvent};
 pub use manager::{HistoryChannelHint, PlayerManager, VideoEndHook, VideoStartHook};
@@ -414,6 +420,31 @@ pub enum MpvError {
     UnsupportedWindowing(String),
     #[error("mpv 窓の前面化に失敗しました: {0}")]
     ForegroundFailed(String),
+    #[error("{backend} が見つかりません: {detail}")]
+    BackendNotFound {
+        backend: PlayerBackend,
+        detail: String,
+    },
+    #[error("{backend} の起動に失敗: {source}")]
+    BackendSpawn {
+        backend: PlayerBackend,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("{backend} の IPC ソケットが時間内に作成されなかった（{backend} 起動失敗の可能性）")]
+    BackendSocketTimeout { backend: PlayerBackend },
+}
+
+impl MpvError {
+    /// 再生バックエンドの未検出・起動失敗・IPC タイムアウトか（FR-95 診断トースト判定用）。
+    pub fn is_backend_startup_error(&self) -> bool {
+        matches!(
+            self,
+            Self::BackendNotFound { .. }
+                | Self::BackendSpawn { .. }
+                | Self::BackendSocketTimeout { .. }
+        )
+    }
 }
 
 #[cfg(test)]

@@ -7,6 +7,8 @@ use std::path::Path;
 /// 上書きして使う。
 fn base_spawn_opts() -> SpawnOptions {
     SpawnOptions {
+        backend: crate::mpv::PlayerBackend::Mpv,
+        worker_program: std::path::PathBuf::from("mpv"),
         video_id: "vid00000000".to_string(),
         start_sec: 0.0,
         ytdl_format: "best".to_string(),

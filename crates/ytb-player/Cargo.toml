@@ -39,6 +39,12 @@ wgpu = { version = "30.0.2", default-features = false, features = [
   "vulkan",
   "wgsl",
 ] }
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_System_Threading",
+] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 wgpu = { version = "30.0.2", default-features = false, features = [

@@ -363,6 +363,7 @@ impl ShellView {
         cx.spawn(async move |this, cx| {
             let mut committed_quality: Option<String> = None;
             let mut ytapi_committed = false;
+            let mut backend_committed = false;
             let mut aborted_by_import = false;
             let mut any_committed = false;
 
@@ -406,6 +407,9 @@ impl ShellView {
                         }
                         if matches!(op.committed, CommittedField::YoutubeApiKey(_)) {
                             ytapi_committed = true;
+                        }
+                        if matches!(op.committed, CommittedField::PlayerBackend(_)) {
+                            backend_committed = true;
                         }
                         let committed = op.committed;
                         let pending_q_on_commit =
@@ -553,6 +557,12 @@ impl ShellView {
                     view.settings.ytapi_status = Some(status);
                     view.settings.invalidate_ytapi_test();
                 }
+                if backend_committed {
+                    view.refresh_deps_status(cx);
+                    view.audio_devices.clear();
+                    view.audio_devices_loaded = false;
+                    view.refresh_audio_devices(cx);
+                }
 
                 // 部分適用失敗の警告は同一バッチ内の別項目エラー（had_error）があっても必ず通知する
                 if apply_failed_count > 0 {
@@ -674,6 +684,10 @@ impl ShellView {
             on_reset: mk_unit(|this, _, cx| this.settings_reset_changes(cx)),
             on_select_quality: mk_str(|this, v, cx| {
                 this.settings.form.selected = v;
+                cx.notify();
+            }),
+            on_select_player_backend: mk_str(|this, v, cx| {
+                this.settings.form.player_backend = v;
                 cx.notify();
             }),
             on_toggle_navigate_on_play: mk_unit(|this, _, cx| {

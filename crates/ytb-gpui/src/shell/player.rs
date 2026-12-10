@@ -24,6 +24,7 @@ use crate::logic::format::{
     QUALITY_PRESETS, SPEED_PRESETS,
 };
 use crate::logic::pip_tile::{pip_tile_geometry, pip_tile_grid, pip_tile_monitor};
+use crate::logic::playback_error::PLAYBACK_ERROR_TOAST_DURATION;
 use crate::logic::queue::LoopMode;
 use crate::platform;
 
@@ -148,12 +149,7 @@ impl ShellView {
                     }
                 }
                 Ok(Err(e)) => {
-                    let msg = e.to_string();
-                    view.push_toast(
-                        t_fmt(view.lang, "player.error", &[("message", &msg)]),
-                        ToastKind::Danger,
-                        cx,
-                    );
+                    view.push_play_error_toast(&e, "player.error", cx);
                 }
                 Err(e) => {
                     let msg = e.to_string();
@@ -278,14 +274,51 @@ impl ShellView {
         }
     }
 
+    /// 再生開始エラー（`WorkflowError`）をトースト通知する。
+    /// バックエンド未検出・起動失敗・IPC タイムアウト時は FR-95 診断トースト（12 秒・設定誘導）を出す。
+    pub(super) fn push_play_error_toast(
+        &mut self,
+        err: &workflow::WorkflowError,
+        fallback_key: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let msg = err.to_string();
+        if let workflow::WorkflowError::Mpv(mpv_err) = err {
+            if mpv_err.is_backend_startup_error() {
+                self.push_toast_with_action(
+                    t_fmt(self.lang, "player.backendFailed", &[("message", &msg)]),
+                    ToastKind::Danger,
+                    Some(SharedString::from(
+                        t(self.lang, "player.failed.action.openDeps").to_string(),
+                    )),
+                    Some(ToastAction::OpenDeps),
+                    PLAYBACK_ERROR_TOAST_DURATION,
+                    cx,
+                );
+                return;
+            }
+        }
+        self.push_toast(
+            t_fmt(self.lang, fallback_key, &[("message", &msg)]),
+            ToastKind::Danger,
+            cx,
+        );
+    }
+
     pub(super) fn refresh_audio_devices(&mut self, cx: &mut Context<Self>) {
         self.audio_devices_req = self.audio_devices_req.wrapping_add(1);
         let req = self.audio_devices_req;
         self.audio_devices_loading = true;
+        let backend = ytb_core::mpv::player_backend(
+            self.db
+                .setting_get(ytb_core::mpv::SETTING_PLAYER_BACKEND)
+                .ok()
+                .flatten(),
+        );
         let rt = self.rt_handle.clone();
         cx.spawn(async move |this, cx| {
             let res = rt
-                .spawn(async move { ytb_core::mpv::list_audio_devices().await })
+                .spawn(async move { ytb_core::mpv::list_audio_devices_for(backend).await })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 if view.audio_devices_req != req {
@@ -299,12 +332,25 @@ impl ShellView {
                     }
                     Ok(Err(e)) => {
                         let msg = e.to_string();
-                        tracing::warn!(error = %msg, "mpv 音声出力デバイス一覧の取得に失敗");
-                        view.push_toast(
-                            t_fmt(view.lang, "player.audioDevice.failed", &[("message", &msg)]),
-                            ToastKind::Warn,
-                            cx,
-                        );
+                        tracing::warn!(%backend, error = %msg, "音声出力デバイス一覧の取得に失敗");
+                        if e.is_backend_startup_error() {
+                            view.push_toast_with_action(
+                                t_fmt(view.lang, "player.audioDevice.failed", &[("message", &msg)]),
+                                ToastKind::Warn,
+                                Some(SharedString::from(
+                                    t(view.lang, "player.failed.action.openDeps").to_string(),
+                                )),
+                                Some(ToastAction::OpenDeps),
+                                PLAYBACK_ERROR_TOAST_DURATION,
+                                cx,
+                            );
+                        } else {
+                            view.push_toast(
+                                t_fmt(view.lang, "player.audioDevice.failed", &[("message", &msg)]),
+                                ToastKind::Warn,
+                                cx,
+                            );
+                        }
                     }
                     Err(e) => {
                         let msg = e.to_string();
