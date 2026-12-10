@@ -1414,11 +1414,26 @@ impl PlayerWindowApp {
         let metadata = video.color_metadata();
         let surface_output = self.configure_color_output(metadata);
         let (tone_mapping, hdr_compute_peak) = self.link.hdr_options();
+        let measured_peak_nits = {
+            #[cfg(windows)]
+            if hdr_compute_peak && frame.frame.is_gpu_zero_copy() {
+                let renderer = self.renderer.as_ref();
+                frame.measured_peak_nits_or_compute(|| {
+                    renderer.and_then(|r| r.measure_gpu_peak_nits(&frame.frame, &metadata))
+                })
+            } else {
+                video.ensure_measured_peak_nits(&frame)
+            }
+            #[cfg(not(windows))]
+            {
+                video.ensure_measured_peak_nits(&frame)
+            }
+        };
         let options = RenderColorOptions {
             metadata,
             tone_mapping,
             hdr_compute_peak,
-            measured_peak_nits: video.ensure_measured_peak_nits(&frame),
+            measured_peak_nits,
             surface_output,
             sdr_output_is_srgb: self.is_sdr_surface_srgb(),
         };

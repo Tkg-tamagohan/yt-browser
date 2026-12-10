@@ -381,7 +381,7 @@ mod tests {
                 {
                     break;
                 }
-                if gen_value % 17 == 0 {
+                if gen_value.is_multiple_of(17) {
                     producer_ring.clear();
                 }
                 gen_value = gen_value.wrapping_add(1).max(1);
@@ -394,7 +394,7 @@ mod tests {
             let mut frame_buf = Vec::with_capacity(16);
             let frames = ring.pop_frames(8, |_, sample| frame_buf.push(sample));
             assert_eq!(frame_buf.len(), frames * 2);
-            for pair in frame_buf.chunks_exact(2) {
+            for pair in frame_buf.as_chunks::<2>().0 {
                 assert_eq!(
                     pair[0].to_bits(),
                     pair[1].to_bits(),

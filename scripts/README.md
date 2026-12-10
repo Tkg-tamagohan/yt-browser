@@ -16,6 +16,7 @@
 | `sign_minisign.ps1` | 既存 `TAURI_SIGNING_PRIVATE_KEY` 互換の minisign 署名（Base64 `.sig`）生成（PowerShell 5.1） |
 | `verify_windows_signature.ps1` | Windows 実行ファイル・捕捉済み本体／アンインストーラの Authenticode 署名とタイムスタンプ検証（PowerShell 5.1） |
 | `build_and_sign_windows.ps1` | `release.yml` の Windows GPUI ビルド・NSIS 梱包・Authenticode 署名・検証・minisign 署名（PowerShell 5.1） |
+| `build_local_native.ps1` | ローカル端末特化（`-C target-cpu=native`・`release-local`・任意 PGO）で `ytb-gpui` / `ytb-player` をビルドする補助スクリプト（PowerShell 5.1） |
 | `cleanup_windows_signing.ps1` | `release.yml` の保険クリーンアップ（一時領域と証明書ストア掃討、PowerShell 5.1） |
 | `test_windows_signing_ci.ps1` | `ci.yml` の Windows 署名補助スクリプト群テスト（構文・BOM・正常/異常系、PowerShell 5.1） |
 | `test_scripts.py` | 上記スクリプト群の `unittest` 単体テスト（CI の consistency / windows ジョブで実行） |

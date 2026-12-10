@@ -7,7 +7,10 @@ use crate::model::{RgbaFrame, Yuv420Frame, Yuv420PlaneLayout};
 #[cfg(windows)]
 mod d3d11;
 #[cfg(windows)]
-pub use d3d11::{D3d11WindowSurface, GpuYuvRenderer};
+pub use d3d11::{
+    D3d11SharedDeviceContext, D3d11WindowSurface, D3d11ZeroCopyFrame, D3d11ZeroCopyRing,
+    GpuYuvRenderer, ReentrantDeviceLock,
+};
 
 #[cfg(not(windows))]
 mod wgpu_backend;

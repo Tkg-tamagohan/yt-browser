@@ -23,11 +23,14 @@ use crate::model::{
     HwDecodeMode, MediaInput, PlaneBuffer, PlaneBufferPool, TimedYuv420Frame, VideoParams,
     Yuv420Frame, Yuv420PlaneLayout,
 };
+#[cfg(windows)]
+use crate::render::{
+    D3d11SharedDeviceContext, D3d11ZeroCopyFrame, D3d11ZeroCopyRing, ReentrantDeviceLock,
+};
 
 pub(crate) const VIDEO_QUEUE_CAPACITY_CPU: usize = 3;
 const VIDEO_QUEUE_CAPACITY_TINY_CPU: usize = 8;
 const TINY_VIDEO_PIXEL_THRESHOLD: u64 = 640 * 360;
-#[allow(dead_code)]
 pub(crate) const VIDEO_QUEUE_CAPACITY_ZERO_COPY: usize = 2;
 
 fn cpu_video_queue_capacity(params: VideoParams) -> usize {
@@ -509,7 +512,7 @@ fn hardware_candidates(mode: HwDecodeMode) -> Vec<HardwareCopyBackend> {
                 ]
             }
         }
-        HwDecodeMode::D3d11vaCopy => vec![HardwareCopyBackend::D3d11va],
+        HwDecodeMode::D3d11va | HwDecodeMode::D3d11vaCopy => vec![HardwareCopyBackend::D3d11va],
         HwDecodeMode::NvdecCopy => vec![HardwareCopyBackend::Nvdec],
         HwDecodeMode::VulkanCopy => vec![HardwareCopyBackend::Vulkan],
         HwDecodeMode::VaapiCopy => vec![HardwareCopyBackend::Vaapi],
@@ -684,6 +687,230 @@ impl Yuv420OutputFormat {
     fn pixel_format_name(self) -> &'static str {
         yuv420_pixel_format_name(self.plane_layout, self.bit_depth)
     }
+}
+
+#[cfg(windows)]
+unsafe extern "C" fn d3d11_ffmpeg_lock(lock_ctx: *mut std::ffi::c_void) {
+    if !lock_ctx.is_null() {
+        let lock = &*(lock_ctx as *const ReentrantDeviceLock);
+        lock.lock_raw();
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "C" fn d3d11_ffmpeg_unlock(lock_ctx: *mut std::ffi::c_void) {
+    if !lock_ctx.is_null() {
+        let lock = &*(lock_ctx as *const ReentrantDeviceLock);
+        lock.unlock_raw();
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "C" fn d3d11_ffmpeg_free_lock(ctx: *mut ffmpeg::ffi::AVHWDeviceContext) {
+    if !ctx.is_null() && !(*ctx).user_opaque.is_null() {
+        let _ = Arc::from_raw((*ctx).user_opaque as *const ReentrantDeviceLock);
+        (*ctx).user_opaque = std::ptr::null_mut();
+    }
+}
+
+/// B-2 直接 SRV 経路で FFmpeg `AVFrame` の参照カウントを保持するスレッド安全ラッパ。
+#[cfg(windows)]
+struct OwnedVideoFrame(#[allow(dead_code)] Video);
+
+// SAFETY: `AVFrame` の内部 `AVBufferRef` は原子参照カウントでスレッド安全に解放できる。
+// 所有後は一切書き換えず `Drop` 時の `av_frame_free` のみを行う。
+#[cfg(windows)]
+unsafe impl Send for OwnedVideoFrame {}
+#[cfg(windows)]
+unsafe impl Sync for OwnedVideoFrame {}
+
+#[cfg(windows)]
+struct D3d11ZeroCopyState {
+    shared: D3d11SharedDeviceContext,
+    ring: D3d11ZeroCopyRing,
+    use_ring_fallback: bool,
+    verified_direct_tex: Option<usize>,
+}
+
+#[cfg(windows)]
+impl D3d11ZeroCopyState {
+    fn new(shared: D3d11SharedDeviceContext) -> Self {
+        let ring = D3d11ZeroCopyRing::new(shared.clone());
+        Self {
+            shared,
+            ring,
+            use_ring_fallback: false,
+            verified_direct_tex: None,
+        }
+    }
+
+    fn build_gpu_frame(
+        &mut self,
+        decoded: Video,
+        fallback_sar: (u32, u32),
+        cancel: &AtomicBool,
+    ) -> Result<Option<Yuv420Frame>, YtbError> {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+
+        let width = decoded.width();
+        let height = decoded.height();
+        let (sar_num, sar_den) = effective_frame_sample_aspect_ratio(&decoded, fallback_sar);
+        let (raw_tex, array_slice, is_10bit) = unsafe {
+            let ptr = decoded.as_ptr();
+            let raw_tex = (*ptr).data[0] as *mut std::ffi::c_void;
+            let array_slice = (*ptr).data[1] as usize as u32;
+            let is_10bit = if !(*ptr).hw_frames_ctx.is_null() {
+                let frames_ctx = (*(*ptr).hw_frames_ctx).data as *const ffmpeg::ffi::AVHWFramesContext;
+                !frames_ctx.is_null()
+                    && matches!(
+                        (*frames_ctx).sw_format,
+                        ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_P010LE
+                            | ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_P010BE
+                    )
+            } else {
+                false
+            };
+            (raw_tex, array_slice, is_10bit)
+        };
+        if raw_tex.is_null() {
+            return Err(YtbError::Ffmpeg(
+                "D3D11VA フレームの ID3D11Texture2D ポインタが null です".into(),
+            ));
+        }
+        let texture = unsafe {
+            ID3D11Texture2D::from_raw_borrowed(&raw_tex)
+                .ok_or_else(|| {
+                    YtbError::Ffmpeg("ID3D11Texture2D の借用に失敗しました".into())
+                })?
+                .clone()
+        };
+        let bit_depth = if is_10bit { 10 } else { 8 };
+        let high_bit_upper_aligned = is_10bit;
+
+        // 一次経路 (B-2): デコーダ Texture2DArray スライスを GPU コピー 0 回で直接 SRV サンプル。
+        if !self.use_ring_fallback {
+            let tex_key = raw_tex as usize;
+            if self.verified_direct_tex != Some(tex_key) {
+                if self.shared.can_sample_array_directly(&texture, is_10bit) {
+                    self.verified_direct_tex = Some(tex_key);
+                } else {
+                    tracing::warn!(
+                        "D3D11VA 直接 SRV 作成不可のため同一デバイス内 K=4 リング経路 (B-1) へ自動退避します"
+                    );
+                    self.use_ring_fallback = true;
+                }
+            }
+            if !self.use_ring_fallback {
+                let owner: Arc<dyn std::any::Any + Send + Sync> =
+                    Arc::new(OwnedVideoFrame(decoded));
+                let gpu_frame = Arc::new(D3d11ZeroCopyFrame::from_direct_array_slice(
+                    texture,
+                    array_slice,
+                    is_10bit,
+                    owner,
+                ));
+                let frame = Yuv420Frame::new_gpu(
+                    width,
+                    height,
+                    bit_depth,
+                    sar_num,
+                    sar_den,
+                    high_bit_upper_aligned,
+                    gpu_frame,
+                );
+                frame.validate()?;
+                return Ok(Some(frame));
+            }
+        }
+
+        // 自動退避経路 (B-1): 同一 ID3D11Device 上の独立 K=4 リングへ可視 D3D11_BOX のみ GPU コピー。
+        let Some(gpu_frame) = self.ring.copy_from_array_slice(
+            &texture,
+            array_slice,
+            width,
+            height,
+            is_10bit,
+            cancel,
+        )?
+        else {
+            return Ok(None);
+        };
+        drop(decoded);
+        let frame = Yuv420Frame::new_gpu(
+            width,
+            height,
+            bit_depth,
+            sar_num,
+            sar_den,
+            high_bit_upper_aligned,
+            gpu_frame,
+        );
+        frame.validate()?;
+        Ok(Some(frame))
+    }
+}
+
+/// 描画器と同一の `ID3D11Device` / `ID3D11DeviceContext` / 再入可能ロックを注入して
+/// FFmpeg D3D11VA ゼロコピーデコーダを開く。
+#[cfg(windows)]
+fn open_d3d11_zero_copy_decoder(
+    parameters: ffmpeg::codec::Parameters,
+    shared: &D3d11SharedDeviceContext,
+) -> Result<ffmpeg::decoder::Video, YtbError> {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_DECODER, D3D11_BIND_SHADER_RESOURCE};
+
+    if !shared.supports_zero_copy() {
+        return Err(YtbError::Ffmpeg(
+            "WARP デバイスのため D3D11VA ゼロコピーを無効化します".into(),
+        ));
+    }
+    let mut context = ffmpeg::codec::context::Context::from_parameters(parameters)?;
+    let Some((codec, pixel_format)) = find_hardware_decoder(
+        context.id(),
+        ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA,
+    ) else {
+        return Err(YtbError::Ffmpeg(
+            "d3d11va ゼロコピーに対応する decoder hwaccel が見つかりません".into(),
+        ));
+    };
+    unsafe {
+        let mut device_ctx_buf =
+            ffmpeg::ffi::av_hwdevice_ctx_alloc(ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA);
+        if device_ctx_buf.is_null() {
+            return Err(YtbError::Ffmpeg(
+                "av_hwdevice_ctx_alloc(D3D11VA) に失敗しました".into(),
+            ));
+        }
+        let hwdev_ctx = (*device_ctx_buf).data as *mut ffmpeg::ffi::AVHWDeviceContext;
+        let d3d11_ctx = (*hwdev_ctx).hwctx as *mut ffmpeg::ffi::AVD3D11VADeviceContext;
+        let lock_ptr = Arc::into_raw(Arc::clone(shared.device_lock())) as *mut std::ffi::c_void;
+        (*hwdev_ctx).user_opaque = lock_ptr;
+        (*hwdev_ctx).free = Some(d3d11_ffmpeg_free_lock);
+        (*d3d11_ctx).device = shared.device().clone().into_raw().cast();
+        (*d3d11_ctx).device_context = shared.context().clone().into_raw().cast();
+        (*d3d11_ctx).lock = Some(d3d11_ffmpeg_lock);
+        (*d3d11_ctx).unlock = Some(d3d11_ffmpeg_unlock);
+        (*d3d11_ctx).lock_ctx = lock_ptr;
+        (*d3d11_ctx).BindFlags = (D3D11_BIND_DECODER | D3D11_BIND_SHADER_RESOURCE).0 as u32;
+
+        let init_res = ffmpeg::ffi::av_hwdevice_ctx_init(device_ctx_buf);
+        if init_res < 0 {
+            ffmpeg::ffi::av_buffer_unref(&mut device_ctx_buf);
+            return Err(ffmpeg::Error::from(init_res).into());
+        }
+        let context_ptr = context.as_mut_ptr();
+        (*context_ptr).hw_device_ctx = device_ctx_buf;
+        (*context_ptr).extra_hw_frames = 3;
+        (*context_ptr).opaque = (pixel_format as i32 as usize + 1) as *mut std::ffi::c_void;
+        (*context_ptr).get_format = Some(hardware_get_format);
+    }
+    context
+        .decoder()
+        .open_as(codec)?
+        .video()
+        .map_err(Into::into)
 }
 
 fn open_video_decoder(
@@ -1318,6 +1545,9 @@ impl Drop for FinishNotifier {
 struct PreparedVideoDecoder {
     decoder: ffmpeg::decoder::Video,
     hardware_copy: bool,
+    hwdec_mode: HwDecodeMode,
+    #[cfg(windows)]
+    zero_copy: Option<D3d11ZeroCopyState>,
     parameters: ffmpeg::codec::Parameters,
     time_base: ffmpeg::Rational,
     pts_origin_seconds: f64,
@@ -1424,6 +1654,130 @@ impl VideoPlaybackHandle {
         forward_capacity_bytes: usize,
         pts_origin_seconds: Option<f64>,
     ) -> Result<Self, YtbError> {
+        #[cfg(windows)]
+        {
+            Self::start_shared_with_d3d11(
+                demuxer,
+                stream,
+                start_seconds,
+                hwdec,
+                cache_capacity_bytes,
+                forward_capacity_bytes,
+                pts_origin_seconds,
+                None,
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            Self::start_shared_inner(
+                demuxer,
+                stream,
+                start_seconds,
+                hwdec,
+                cache_capacity_bytes,
+                forward_capacity_bytes,
+                pts_origin_seconds,
+            )
+        }
+    }
+
+    #[cfg(windows)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_shared_with_d3d11(
+        demuxer: Arc<SharedPacketDemuxer>,
+        stream: DemuxStreamInfo,
+        start_seconds: f64,
+        hwdec: HwDecodeMode,
+        cache_capacity_bytes: usize,
+        forward_capacity_bytes: usize,
+        pts_origin_seconds: Option<f64>,
+        shared_d3d11: Option<D3d11SharedDeviceContext>,
+    ) -> Result<Self, YtbError> {
+        let packet_stream = demuxer
+            .video_stream()
+            .ok_or(ffmpeg::Error::StreamNotFound)?;
+        let mut zero_copy_state = None;
+        let (decoder, hardware_copy) = if hwdec.prefers_d3d11_zero_copy() {
+            if let Some(d3d11) = shared_d3d11.filter(|ctx| ctx.supports_zero_copy()) {
+                match open_d3d11_zero_copy_decoder(stream.parameters.clone(), &d3d11) {
+                    Ok(decoder) => {
+                        tracing::info!("d3d11va single-device zero-copy backend enabled");
+                        zero_copy_state = Some(D3d11ZeroCopyState::new(d3d11));
+                        (decoder, true)
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %error,
+                            "d3d11va zero-copy init failed; falling back to hwdec-copy/software"
+                        );
+                        open_video_decoder(stream.parameters.clone(), hwdec)?
+                    }
+                }
+            } else {
+                open_video_decoder(stream.parameters.clone(), hwdec)?
+            }
+        } else {
+            open_video_decoder(stream.parameters.clone(), hwdec)?
+        };
+        let fps = rational_seconds_per_frame(stream.avg_frame_rate)
+            .or_else(|| rational_seconds_per_frame(stream.frame_rate))
+            .unwrap_or(30.0);
+        let (sar_num, sar_den) = stream.sample_aspect_ratio;
+        let params = VideoParams {
+            width: decoder.width(),
+            height: decoder.height(),
+            fps,
+            sar_num,
+            sar_den,
+        };
+        let color_metadata = color_metadata_from_decoder(&decoder);
+        let initial_pixel_format = yuv420_output_format(decoder.format()).pixel_format_name();
+        let queue_capacity = if zero_copy_state.is_some() {
+            VIDEO_QUEUE_CAPACITY_ZERO_COPY
+        } else {
+            cpu_video_queue_capacity(params)
+        };
+        let prepared = PreparedVideoDecoder {
+            decoder,
+            hardware_copy,
+            hwdec_mode: hwdec,
+            zero_copy: zero_copy_state,
+            parameters: stream.parameters.clone(),
+            time_base: stream.time_base,
+            pts_origin_seconds: pts_origin_seconds.unwrap_or_else(|| demuxer.origin_seconds()),
+        };
+        let _ = forward_capacity_bytes;
+        let shared = Arc::new(VideoPlaybackShared::with_frame_capacities(
+            params,
+            color_metadata,
+            cache_capacity_bytes,
+            queue_capacity,
+        ));
+        shared.set_pixel_format(initial_pixel_format);
+        let handle = Self {
+            demuxer,
+            packet_stream,
+            shared,
+            task: Mutex::new(None),
+            operation: Mutex::new(()),
+            stopped: AtomicBool::new(false),
+            hardware_copy,
+        };
+        handle.spawn_decoder(prepared, start_seconds);
+        Ok(handle)
+    }
+
+    #[cfg(not(windows))]
+    #[allow(clippy::too_many_arguments)]
+    fn start_shared_inner(
+        demuxer: Arc<SharedPacketDemuxer>,
+        stream: DemuxStreamInfo,
+        start_seconds: f64,
+        hwdec: HwDecodeMode,
+        cache_capacity_bytes: usize,
+        forward_capacity_bytes: usize,
+        pts_origin_seconds: Option<f64>,
+    ) -> Result<Self, YtbError> {
         let packet_stream = demuxer
             .video_stream()
             .ok_or(ffmpeg::Error::StreamNotFound)?;
@@ -1444,6 +1798,7 @@ impl VideoPlaybackHandle {
         let prepared = PreparedVideoDecoder {
             decoder,
             hardware_copy,
+            hwdec_mode: hwdec,
             parameters: stream.parameters.clone(),
             time_base: stream.time_base,
             pts_origin_seconds: pts_origin_seconds.unwrap_or_else(|| demuxer.origin_seconds()),
@@ -1643,6 +1998,8 @@ fn run_video_decoder(
                             &mut scaler_state,
                             &plane_pool,
                             &mut hw_transfer_frame,
+                            #[cfg(windows)]
+                            &mut prepared.zero_copy,
                             &mut seek_edge,
                             cache_leading_frames,
                             generation,
@@ -1709,6 +2066,8 @@ fn run_video_decoder(
                                 &mut scaler_state,
                                 &plane_pool,
                                 &mut hw_transfer_frame,
+                                #[cfg(windows)]
+                                &mut prepared.zero_copy,
                                 &mut seek_edge,
                                 cache_leading_frames,
                                 generation,
@@ -1739,15 +2098,32 @@ fn run_video_decoder(
         if let Err(error) = result {
             if !cancel.load(Ordering::Acquire) {
                 if prepared.hardware_copy && !hardware_output_started {
-                    tracing::warn!(
-                        error = %error,
-                        "hwdec-copy decode failed before first output; retrying with software decoder"
-                    );
-                    eprintln!(
-                        "hwdec-copy decode failed before first output; retrying with software decoder: {}",
-                        error
-                    );
-                    match open_video_decoder(prepared.parameters.clone(), HwDecodeMode::No) {
+                    #[cfg(windows)]
+                    let was_zero_copy = prepared.zero_copy.take().is_some();
+                    #[cfg(not(windows))]
+                    let was_zero_copy = false;
+                    let next_mode = if was_zero_copy {
+                        shared
+                            .queue_capacity_frames
+                            .store(cpu_video_queue_capacity(shared.params()), Ordering::Release);
+                        shared.wake_queue_waiters();
+                        tracing::warn!(
+                            error = %error,
+                            "d3d11va zero-copy failed before first output; retrying with hwdec-copy/software"
+                        );
+                        prepared.hwdec_mode
+                    } else {
+                        tracing::warn!(
+                            error = %error,
+                            "hwdec-copy decode failed before first output; retrying with software decoder"
+                        );
+                        eprintln!(
+                            "hwdec-copy decode failed before first output; retrying with software decoder: {}",
+                            error
+                        );
+                        HwDecodeMode::No
+                    };
+                    match open_video_decoder(prepared.parameters.clone(), next_mode) {
                         Ok((decoder, hardware_copy)) => {
                             prepared.decoder = decoder;
                             prepared.hardware_copy = hardware_copy;
@@ -1772,6 +2148,8 @@ fn run_video_decoder(
                                             &mut scaler_state,
                                             &plane_pool,
                                             &mut hw_transfer_frame,
+                                            #[cfg(windows)]
+                                            &mut prepared.zero_copy,
                                             &mut seek_edge,
                                             cache_leading_frames,
                                             generation,
@@ -1801,6 +2179,8 @@ fn run_video_decoder(
                                             &mut scaler_state,
                                             &plane_pool,
                                             &mut hw_transfer_frame,
+                                            #[cfg(windows)]
+                                            &mut prepared.zero_copy,
                                             &mut seek_edge,
                                             cache_leading_frames,
                                             generation,
@@ -1884,6 +2264,7 @@ fn drain_video_frames(
     scaler_state: &mut Option<(Pixel, u32, u32, ffmpeg::software::scaling::Context)>,
     plane_pool: &Arc<PlaneBufferPool>,
     hw_transfer_frame: &mut Video,
+    #[cfg(windows)] zero_copy: &mut Option<D3d11ZeroCopyState>,
     seek_edge: &mut SeekEdgeFrame,
     cache_leading_frames: bool,
     generation: u64,
@@ -1897,16 +2278,7 @@ fn drain_video_frames(
         let mut decoded = Video::empty();
         match decoder.receive_frame(&mut decoded) {
             Ok(()) => {
-                let decoded_ref: &Video = if is_hardware_frame_format(decoded.format()) {
-                    transfer_hardware_frame_reused(&decoded, hw_transfer_frame)?;
-                    hw_transfer_frame
-                } else {
-                    &decoded
-                };
-                if cancel.load(Ordering::Acquire) {
-                    return Ok(());
-                }
-                let pts_seconds = decoded_ref.timestamp().or_else(|| decoded_ref.pts()).map(|pts| {
+                let pts_seconds = decoded.timestamp().or_else(|| decoded.pts()).map(|pts| {
                     normalized_pts_seconds(pts, timeline.time_base, timeline.pts_origin_seconds)
                 });
                 let Some(pts_seconds) = pts_seconds else {
@@ -1918,21 +2290,65 @@ fn drain_video_frames(
                     continue;
                 }
                 let prior_metadata = shared.color_metadata();
-                let mut frame_metadata = color_metadata_from_frame(decoded_ref, prior_metadata);
-                let (mastering, max_cll, max_fall) = frame_hdr_side_data(decoded_ref);
+                let mut frame_metadata = color_metadata_from_frame(&decoded, prior_metadata);
+                let (mastering, max_cll, max_fall) = frame_hdr_side_data(&decoded);
                 frame_metadata.merge_side_data(mastering, max_cll, max_fall);
-                let frame_duration = if decoded_ref.duration() > 0 {
-                    decoded_ref.duration() as f64 * f64::from(timeline.time_base)
+                let frame_duration = if decoded.duration() > 0 {
+                    decoded.duration() as f64 * f64::from(timeline.time_base)
                 } else {
                     shared.params().frame_interval()
                 };
                 let decoder_sar = (shared.params().sar_num, shared.params().sar_den);
-                let yuv = convert_frame_to_yuv420(
-                    decoded_ref,
-                    scaler_state,
-                    decoder_sar,
-                    Some(plane_pool),
-                )?;
+
+                let will_skip_before_start = pts_seconds + frame_duration < timeline.start_seconds;
+                let use_zero_copy_for_frame = {
+                    #[cfg(windows)]
+                    {
+                        zero_copy.is_some()
+                            && decoded.format() == Pixel::D3D11
+                            && !(will_skip_before_start && cache_leading_frames)
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        false
+                    }
+                };
+
+                let yuv = if use_zero_copy_for_frame {
+                    #[cfg(windows)]
+                    {
+                        if !will_skip_before_start && !wait_for_queue_space(shared, cancel) {
+                            return Ok(());
+                        }
+                        let zc = zero_copy
+                            .as_mut()
+                            .expect("zero_copy checked above");
+                        match zc.build_gpu_frame(decoded, decoder_sar, cancel)? {
+                            Some(frame) => frame,
+                            None => return Ok(()),
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        unreachable!()
+                    }
+                } else {
+                    let decoded_ref: &Video = if is_hardware_frame_format(decoded.format()) {
+                        transfer_hardware_frame_reused(&decoded, hw_transfer_frame)?;
+                        hw_transfer_frame
+                    } else {
+                        &decoded
+                    };
+                    if cancel.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    convert_frame_to_yuv420(
+                        decoded_ref,
+                        scaler_state,
+                        decoder_sar,
+                        Some(plane_pool),
+                    )?
+                };
                 *hardware_output_started = true;
                 if cancel.load(Ordering::Acquire) {
                     return Ok(());
@@ -1944,12 +2360,7 @@ fn drain_video_frames(
                     return Ok(());
                 }
                 let timed_frame = TimedYuv420Frame::new(pts_seconds, yuv);
-                if pts_seconds + frame_duration < timeline.start_seconds {
-                    // コマ送りの再整列では、シーク目標より前の GOP 先行フレームを
-                    // 逆コマ送り用にキャッシュへ積む。ただし容量で保持できる枚数分の
-                    // 直近区間だけに限定する。GOP 先頭から無制限に積むと FIFO eviction
-                    // で目標直前のキャッシュが追い出され、逆コマ送りが数秒前へ
-                    // ワープする原因になる。通常シークでは積まない。
+                if will_skip_before_start {
                     if cache_leading_frames {
                         let params = shared.params();
                         let frame_bytes =
@@ -1975,7 +2386,7 @@ fn drain_video_frames(
                     seek_edge.latest_skipped = Some(timed_frame);
                     continue;
                 }
-                if !wait_for_queue_space(shared, cancel) {
+                if !use_zero_copy_for_frame && !wait_for_queue_space(shared, cancel) {
                     return Ok(());
                 }
                 if cancel.load(Ordering::Acquire) {

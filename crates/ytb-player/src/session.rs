@@ -813,6 +813,7 @@ impl PlayerSession {
             core.active_load_cancel = Some(Arc::clone(&cancel));
         }
         tokio::task::spawn_blocking(move || {
+            let shared_device = wait_shared_zero_copy_device(&session.window_link, &cancel);
             let (result, diagnostics) = load_media_target_with_diagnostics(
                 &url,
                 spec,
@@ -823,6 +824,7 @@ impl PlayerSession {
                 hwdec,
                 cache_capacity_bytes,
                 forward_capacity_bytes,
+                shared_device,
             );
             match result {
                 Ok(media) => {
@@ -868,6 +870,7 @@ impl PlayerSession {
             core.active_load_cancel = Some(Arc::clone(&cancel));
         }
         tokio::task::spawn_blocking(move || {
+            let shared_device = wait_shared_zero_copy_device(&session.window_link, &cancel);
             let result = load_stream_manifest(
                 &manifest,
                 spec,
@@ -877,6 +880,7 @@ impl PlayerSession {
                 hwdec,
                 cache_capacity_bytes,
                 forward_capacity_bytes,
+                shared_device,
             );
             match result {
                 Ok(media) => {
@@ -2587,10 +2591,80 @@ fn clamp_media_position(position: f64, duration: Option<f64>) -> f64 {
     }
 }
 
+#[cfg(windows)]
+type SharedZeroCopyDevice = Option<crate::render::D3d11SharedDeviceContext>;
+#[cfg(not(windows))]
+type SharedZeroCopyDevice = ();
+
+#[cfg(test)]
+fn default_shared_zero_copy_device() -> SharedZeroCopyDevice {
+    #[cfg(windows)]
+    {
+        None
+    }
+}
+
+fn wait_shared_zero_copy_device(
+    window_link: &WindowPlaybackLink,
+    cancel: &AtomicBool,
+) -> SharedZeroCopyDevice {
+    #[cfg(windows)]
+    {
+        window_link
+            .wait_for_renderer(Duration::from_secs(2), Some(cancel))
+            .map(|renderer| renderer.shared_device_context())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window_link, cancel);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_video_handle_shared(
+    demuxer: Arc<SharedPacketDemuxer>,
+    stream: DemuxStreamInfo,
+    start: f64,
+    hwdec: HwDecodeMode,
+    cache_capacity_bytes: usize,
+    forward_capacity_bytes: usize,
+    pts_origin_seconds: Option<f64>,
+    shared_device: SharedZeroCopyDevice,
+) -> Result<VideoPlaybackHandle, crate::error::YtbError> {
+    #[cfg(windows)]
+    {
+        VideoPlaybackHandle::start_shared_with_d3d11(
+            demuxer,
+            stream,
+            start,
+            hwdec,
+            cache_capacity_bytes,
+            forward_capacity_bytes,
+            pts_origin_seconds,
+            shared_device,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = shared_device;
+        VideoPlaybackHandle::start_shared(
+            demuxer,
+            stream,
+            start,
+            hwdec,
+            cache_capacity_bytes,
+            forward_capacity_bytes,
+            pts_origin_seconds,
+        )
+    }
+}
+
 fn fallback_position(core: &SessionCore) -> f64 {
     clamp_media_position(fallback_position_unclamped(core), core.duration)
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn load_media_file(
     path: &Path,
     output_spec: crate::model::AudioSpec,
@@ -2599,6 +2673,29 @@ fn load_media_file(
     hwdec: HwDecodeMode,
     cache_capacity_bytes: usize,
     forward_capacity_bytes: usize,
+) -> Result<LoadedMedia, crate::error::YtbError> {
+    load_media_file_with_device(
+        path,
+        output_spec,
+        start,
+        cancel,
+        hwdec,
+        cache_capacity_bytes,
+        forward_capacity_bytes,
+        default_shared_zero_copy_device(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_media_file_with_device(
+    path: &Path,
+    output_spec: crate::model::AudioSpec,
+    start: f64,
+    cancel: Option<Arc<AtomicBool>>,
+    hwdec: HwDecodeMode,
+    cache_capacity_bytes: usize,
+    forward_capacity_bytes: usize,
+    shared_device: SharedZeroCopyDevice,
 ) -> Result<LoadedMedia, crate::error::YtbError> {
     let input = crate::model::MediaInput::local(path);
     let opened = SharedPacketDemuxer::open(input, cancel, forward_capacity_bytes)?;
@@ -2632,7 +2729,7 @@ fn load_media_file(
     let video = opened
         .video
         .map(|stream| {
-            VideoPlaybackHandle::start_shared(
+            start_video_handle_shared(
                 demuxer,
                 stream,
                 start,
@@ -2640,6 +2737,7 @@ fn load_media_file(
                 cache_capacity_bytes,
                 forward_capacity_bytes,
                 None,
+                shared_device,
             )
             .map(Arc::new)
         })
@@ -2681,13 +2779,14 @@ fn load_media_target_with_diagnostics(
     hwdec: HwDecodeMode,
     cache_capacity_bytes: usize,
     forward_capacity_bytes: usize,
+    shared_device: SharedZeroCopyDevice,
 ) -> (
     Result<LoadedMedia, crate::error::YtbError>,
     Vec<YtdlDiagnostic>,
 ) {
     if !should_resolve_with_ytdl(url, ytdl_options.enabled) {
         return (
-            load_media_file(
+            load_media_file_with_device(
                 Path::new(url),
                 output_spec,
                 start,
@@ -2695,6 +2794,7 @@ fn load_media_target_with_diagnostics(
                 hwdec,
                 cache_capacity_bytes,
                 forward_capacity_bytes,
+                shared_device,
             ),
             Vec::new(),
         );
@@ -2703,7 +2803,7 @@ fn load_media_target_with_diagnostics(
         Some(cancel) => YtdlResolver::with_cancel(ytdl_options.clone(), cancel),
         None => YtdlResolver::new(ytdl_options.clone()),
     };
-    let result = load_media_target_with_resolver(
+    let result = load_media_target_with_resolver_and_device(
         url,
         output_spec,
         start,
@@ -2714,10 +2814,12 @@ fn load_media_target_with_diagnostics(
         hwdec,
         cache_capacity_bytes,
         forward_capacity_bytes,
+        shared_device,
     );
     (result, resolver.take_diagnostics())
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn load_media_target_with_resolver(
     url: &str,
@@ -2731,6 +2833,35 @@ fn load_media_target_with_resolver(
     cache_capacity_bytes: usize,
     forward_capacity_bytes: usize,
 ) -> Result<LoadedMedia, crate::error::YtbError> {
+    load_media_target_with_resolver_and_device(
+        url,
+        output_spec,
+        start,
+        ytdl_options,
+        format_expression,
+        resolver,
+        cancel,
+        hwdec,
+        cache_capacity_bytes,
+        forward_capacity_bytes,
+        default_shared_zero_copy_device(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_media_target_with_resolver_and_device(
+    url: &str,
+    output_spec: crate::model::AudioSpec,
+    start: f64,
+    ytdl_options: &YtdlOptions,
+    format_expression: &str,
+    resolver: &dyn StreamResolver,
+    cancel: Option<&Arc<AtomicBool>>,
+    hwdec: HwDecodeMode,
+    cache_capacity_bytes: usize,
+    forward_capacity_bytes: usize,
+    shared_device: SharedZeroCopyDevice,
+) -> Result<LoadedMedia, crate::error::YtbError> {
     let first = load_resolved_media_once(
         url,
         output_spec,
@@ -2742,6 +2873,7 @@ fn load_media_target_with_resolver(
         hwdec,
         cache_capacity_bytes,
         forward_capacity_bytes,
+        shared_device.clone(),
     );
     match first {
         Err(error) if error.is_http_forbidden() => {
@@ -2757,6 +2889,7 @@ fn load_media_target_with_resolver(
                 hwdec,
                 cache_capacity_bytes,
                 forward_capacity_bytes,
+                shared_device,
             )
         }
         result => result,
@@ -2775,6 +2908,7 @@ fn load_resolved_media_once(
     hwdec: HwDecodeMode,
     cache_capacity_bytes: usize,
     forward_capacity_bytes: usize,
+    shared_device: SharedZeroCopyDevice,
 ) -> Result<LoadedMedia, crate::error::YtbError> {
     let manifest = resolver.resolve(url, format_expression)?;
     if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
@@ -2791,6 +2925,7 @@ fn load_resolved_media_once(
         hwdec,
         cache_capacity_bytes,
         forward_capacity_bytes,
+        shared_device,
     )
 }
 
@@ -2846,6 +2981,7 @@ fn load_stream_manifest(
     hwdec: HwDecodeMode,
     cache_capacity_bytes: usize,
     forward_capacity_bytes: usize,
+    shared_device: SharedZeroCopyDevice,
 ) -> Result<LoadedMedia, crate::error::YtbError> {
     if !manifest.has_media() {
         return Err(crate::error::YtbError::InvalidInput(
@@ -2989,7 +3125,7 @@ fn load_stream_manifest(
     let video = demux_video
         .and_then(|(demuxer, stream)| {
             stream.map(|stream| {
-                VideoPlaybackHandle::start_shared(
+                start_video_handle_shared(
                     demuxer,
                     stream,
                     start,
@@ -2997,6 +3133,7 @@ fn load_stream_manifest(
                     cache_capacity_bytes,
                     forward_capacity_bytes,
                     live_pts_origin,
+                    shared_device,
                 )
                 .map(Arc::new)
             })

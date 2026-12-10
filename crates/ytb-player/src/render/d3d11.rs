@@ -2,35 +2,43 @@
 //! `wgpu` / D3D12 / Vulkan を一切ロードせず、単一の `ID3D11Device` とビルド時コンパイル済み
 //! DXBC シェーダで YUV420→RGB 色変換・HDR トーンマッピング 9 方式・DXGI Flip-Model 提示を行う。
 
+use std::any::Any;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, ThreadId};
+use std::time::{Duration, Instant};
 
 use windows::core::Interface;
 use windows::Win32::Foundation::{CloseHandle, DXGI_STATUS_OCCLUDED, HANDLE, HWND, LUID, S_OK};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL,
     D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-    D3D_SRV_DIMENSION_TEXTURE2D,
+    D3D_SRV_DIMENSION_TEXTURE2D, D3D_SRV_DIMENSION_TEXTURE2DARRAY,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Buffer, ID3D11ComputeShader, ID3D11Device, ID3D11DeviceContext,
     ID3D11Multithread, ID3D11PixelShader, ID3D11RenderTargetView, ID3D11SamplerState,
-    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER,
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC,
-    D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
-    D3D11_MAP_WRITE_DISCARD, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
-    D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_SRV,
-    D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
-    D3D11_USAGE_STAGING, D3D11_VIEWPORT,
+    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11UnorderedAccessView, ID3D11VertexShader,
+    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+    D3D11_BIND_UNORDERED_ACCESS, D3D11_BOX, D3D11_BUFFER_DESC, D3D11_BUFFER_UAV,
+    D3D11_BUFFER_UAV_FLAG_RAW, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_READ,
+    D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_MAP_READ, D3D11_MAP_WRITE_DISCARD, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS,
+    D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC,
+    D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_ARRAY_SRV, D3D11_TEX2D_SRV,
+    D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_UAV_DIMENSION_BUFFER,
+    D3D11_UNORDERED_ACCESS_VIEW_DESC, D3D11_UNORDERED_ACCESS_VIEW_DESC_0, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_DYNAMIC, D3D11_USAGE_STAGING, D3D11_VIEWPORT,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
     DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
     DXGI_COLOR_SPACE_TYPE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
-    DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
-    DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
+    DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_NV12, DXGI_FORMAT_P010,
+    DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16_UNORM,
+    DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM,
     DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM,
     DXGI_SAMPLE_DESC,
 };
@@ -48,9 +56,323 @@ use windows::Win32::System::Threading::WaitForSingleObjectEx;
 use super::{aspect_viewport, RenderColorOptions, SurfaceDrawResult};
 use crate::error::YtbError;
 use crate::hdr::{
-    RenderTargetFormat, SurfaceCapabilitiesInfo, SurfaceColorSpaceKind, SurfaceFormatCapability,
+    hlg_inverse_oetf, normalized_luma, pq_eotf_nits, HdrTransfer, RenderTargetFormat,
+    SurfaceCapabilitiesInfo, SurfaceColorSpaceKind, SurfaceFormatCapability, VideoColorMetadata,
 };
-use crate::model::{RgbaFrame, Yuv420Frame, Yuv420PlaneLayout};
+use crate::model::{GpuVideoFrameHandle, RgbaFrame, Yuv420Frame, Yuv420PlaneLayout};
+
+const MAX_DIRECT_ARRAY_SRV_CACHE: usize = 32;
+pub(crate) const ZERO_COPY_RING_SLOTS: usize = 4;
+
+/// FFmpeg `AVD3D11VADeviceContext.lock` / `unlock` が要求する再入可能排他ロック。
+/// 描画スレッド（RAII ガード）と FFmpeg デコードスレッド（C コールバック）の双方が
+/// 単一 `ID3D11DeviceContext` の操作区間だけを直列化し、DXGI 待機や `Present` 前に必ず解放する。
+#[derive(Default)]
+pub struct ReentrantDeviceLock {
+    state: Mutex<(Option<ThreadId>, usize)>,
+    released: Condvar,
+}
+
+pub struct ReentrantLockGuard<'a> {
+    lock: &'a ReentrantDeviceLock,
+}
+
+impl Drop for ReentrantLockGuard<'_> {
+    fn drop(&mut self) {
+        self.lock.unlock_raw();
+    }
+}
+
+impl ReentrantDeviceLock {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn lock(&self) -> ReentrantLockGuard<'_> {
+        self.lock_raw();
+        ReentrantLockGuard { lock: self }
+    }
+
+    pub fn lock_raw(&self) {
+        let current = thread::current().id();
+        let mut state = self.state.lock().expect("d3d11 device lock poisoned");
+        loop {
+            match state.0 {
+                None => {
+                    state.0 = Some(current);
+                    state.1 = 1;
+                    return;
+                }
+                Some(owner) if owner == current => {
+                    state.1 += 1;
+                    return;
+                }
+                Some(_) => {
+                    state = self
+                        .released
+                        .wait(state)
+                        .expect("d3d11 device lock poisoned");
+                }
+            }
+        }
+    }
+
+    pub fn unlock_raw(&self) {
+        let current = thread::current().id();
+        let mut state = self.state.lock().expect("d3d11 device lock poisoned");
+        if state.0 == Some(current) && state.1 > 0 {
+            state.1 -= 1;
+            if state.1 == 0 {
+                state.0 = None;
+                self.released.notify_one();
+            }
+        }
+    }
+}
+
+/// FFmpeg D3D11VA と描画器の間で共有する単一 `ID3D11Device` コンテキスト。
+#[derive(Clone)]
+pub struct D3d11SharedDeviceContext {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    device_lock: Arc<ReentrantDeviceLock>,
+    adapter_luid: LUID,
+    is_warp: bool,
+}
+
+// SAFETY: `ID3D11Device` は `ID3D11Multithread::SetMultithreadProtected(TRUE)` 下でスレッド安全、
+// `ID3D11DeviceContext` は `device_lock` で直列化される。
+unsafe impl Send for D3d11SharedDeviceContext {}
+unsafe impl Sync for D3d11SharedDeviceContext {}
+
+impl D3d11SharedDeviceContext {
+    pub fn device(&self) -> &ID3D11Device {
+        &self.device
+    }
+
+    pub fn context(&self) -> &ID3D11DeviceContext {
+        &self.context
+    }
+
+    pub fn device_lock(&self) -> &Arc<ReentrantDeviceLock> {
+        &self.device_lock
+    }
+
+    pub fn adapter_luid(&self) -> LUID {
+        self.adapter_luid
+    }
+
+    pub fn is_warp(&self) -> bool {
+        self.is_warp
+    }
+
+    /// ゼロコピー対象（非 WARP かつ D3D11 ビデオ対応デバイス）か。
+    pub fn supports_zero_copy(&self) -> bool {
+        !self.is_warp
+    }
+
+    /// 与えられた `Texture2DArray` に対して `D3D11_SRV_DIMENSION_TEXTURE2DARRAY` で
+    /// NV12/P010 の Y/UV SRV を直接生成できるか事前検証する（B-2 直接 SRV 判定）。
+    pub fn can_sample_array_directly(
+        &self,
+        texture: &ID3D11Texture2D,
+        is_10bit: bool,
+    ) -> bool {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut desc) };
+        if (desc.BindFlags & (D3D11_BIND_SHADER_RESOURCE.0 as u32)) == 0 {
+            return false;
+        }
+        create_array_nv12_p010_srvs(&self.device, texture, desc.ArraySize, is_10bit).is_ok()
+    }
+}
+
+struct RingSlotEntry {
+    texture: ID3D11Texture2D,
+    y_srv: ID3D11ShaderResourceView,
+    uv_srv: ID3D11ShaderResourceView,
+}
+
+struct RingPoolInner {
+    width: u32,
+    height: u32,
+    is_10bit: bool,
+    slots: Vec<RingSlotEntry>,
+    free_indices: Mutex<Vec<usize>>,
+    slot_available: Condvar,
+}
+
+// SAFETY: `ID3D11Texture2D` / `ID3D11ShaderResourceView` は不変生成後の共有参照のみで扱う。
+unsafe impl Send for RingPoolInner {}
+unsafe impl Sync for RingPoolInner {}
+
+/// B-1 自動退避用: 同一 `ID3D11Device` 上の独立 `NV12` / `P010` テクスチャリング（`K = 4`）。
+/// 共有ハンドルやクロス API フェンスを使わず、同一デバイス内の `CopySubresourceRegion` で完結する。
+pub struct D3d11ZeroCopyRing {
+    shared: D3d11SharedDeviceContext,
+    pool: Option<Arc<RingPoolInner>>,
+}
+
+impl D3d11ZeroCopyRing {
+    pub fn new(shared: D3d11SharedDeviceContext) -> Self {
+        Self { shared, pool: None }
+    }
+
+    /// デコーダ `Texture2DArray` スライスの可視領域（`D3D11_BOX`）を独立リングスロットへ GPU コピーする。
+    /// 全スロット使用中は `Condvar` で待機し、`cancel` 時は即座に `Ok(None)` で解除する。
+    pub fn copy_from_array_slice(
+        &mut self,
+        src_texture: &ID3D11Texture2D,
+        array_slice: u32,
+        visible_width: u32,
+        visible_height: u32,
+        is_10bit: bool,
+        cancel: &AtomicBool,
+    ) -> Result<Option<Arc<D3d11ZeroCopyFrame>>, YtbError> {
+        let aligned_w = visible_width.next_multiple_of(2).max(2);
+        let aligned_h = visible_height.next_multiple_of(2).max(2);
+        let needs_rebuild = self.pool.as_ref().is_none_or(|p| {
+            p.width != aligned_w || p.height != aligned_h || p.is_10bit != is_10bit
+        });
+        if needs_rebuild {
+            self.pool = Some(Arc::new(create_ring_pool(
+                self.shared.device(),
+                aligned_w,
+                aligned_h,
+                is_10bit,
+            )?));
+        }
+        let pool = Arc::clone(self.pool.as_ref().expect("ring pool initialized"));
+        let Some(slot_index) = acquire_ring_slot(&pool, cancel) else {
+            return Ok(None);
+        };
+        let slot = &pool.slots[slot_index];
+        let src_box = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: aligned_w,
+            bottom: aligned_h,
+            back: 1,
+        };
+        {
+            let _guard = self.shared.device_lock().lock();
+            unsafe {
+                self.shared.context().CopySubresourceRegion(
+                    &slot.texture,
+                    0,
+                    0,
+                    0,
+                    0,
+                    src_texture,
+                    array_slice,
+                    Some(&src_box),
+                );
+            }
+        }
+        let lease = Arc::new(D3d11RingSlotLease {
+            pool: Arc::clone(&pool),
+            slot_index,
+        });
+        Ok(Some(Arc::new(D3d11ZeroCopyFrame {
+            inner: D3d11ZeroCopyInner::RingSlot { lease },
+            tex_width: aligned_w,
+            tex_height: aligned_h,
+            is_10bit,
+        })))
+    }
+
+    pub fn wake_waiters(&self) {
+        if let Some(pool) = &self.pool {
+            pool.slot_available.notify_all();
+        }
+    }
+}
+
+struct D3d11RingSlotLease {
+    pool: Arc<RingPoolInner>,
+    slot_index: usize,
+}
+
+impl Drop for D3d11RingSlotLease {
+    fn drop(&mut self) {
+        let mut free = self
+            .pool
+            .free_indices
+            .lock()
+            .expect("d3d11 ring free list poisoned");
+        free.push(self.slot_index);
+        self.pool.slot_available.notify_one();
+    }
+}
+
+enum D3d11ZeroCopyInner {
+    /// B-2 一次経路: デコーダ `Texture2DArray` スライスを GPU コピー 0 回で直接 SRV サンプルする。
+    DirectArraySlice {
+        texture: ID3D11Texture2D,
+        array_slice: u32,
+        array_size: u32,
+        _owner: Arc<dyn Any + Send + Sync>,
+    },
+    /// B-1 自動退避経路: 同一デバイス内 `K = 4` 独立リングスロットをサンプルする。
+    RingSlot { lease: Arc<D3d11RingSlotLease> },
+}
+
+/// D3D11VA ゼロコピーフレーム（`model::GpuVideoFrameHandle` の Windows 具象実装）。
+pub struct D3d11ZeroCopyFrame {
+    inner: D3d11ZeroCopyInner,
+    tex_width: u32,
+    tex_height: u32,
+    is_10bit: bool,
+}
+
+// SAFETY: 内部の `ID3D11Texture2D` と `Arc` はスレッド安全に共有・解放できる。
+unsafe impl Send for D3d11ZeroCopyFrame {}
+unsafe impl Sync for D3d11ZeroCopyFrame {}
+
+impl std::fmt::Debug for D3d11ZeroCopyFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("D3d11ZeroCopyFrame")
+            .field("tex_width", &self.tex_width)
+            .field("tex_height", &self.tex_height)
+            .field("is_10bit", &self.is_10bit)
+            .finish()
+    }
+}
+
+impl D3d11ZeroCopyFrame {
+    /// B-2 一次経路: FFmpeg `AVFrame` の所有権 (`owner`) を保持したまま `Texture2DArray` スライスを包む。
+    pub fn from_direct_array_slice(
+        texture: ID3D11Texture2D,
+        array_slice: u32,
+        is_10bit: bool,
+        owner: Arc<dyn Any + Send + Sync>,
+    ) -> Self {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut desc) };
+        Self {
+            inner: D3d11ZeroCopyInner::DirectArraySlice {
+                texture,
+                array_slice,
+                array_size: desc.ArraySize.max(1),
+                _owner: owner,
+            },
+            tex_width: desc.Width.max(1),
+            tex_height: desc.Height.max(1),
+            is_10bit,
+        }
+    }
+}
+
+impl GpuVideoFrameHandle for D3d11ZeroCopyFrame {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn is_10bit(&self) -> bool {
+        self.is_10bit
+    }
+}
 
 const YUV_VS_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/yuv_vs.cso"));
 const YUV_PS_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/yuv_ps.cso"));
@@ -84,23 +406,23 @@ struct PlaneResources {
 pub struct GpuYuvRenderer {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    device_lock: Arc<Mutex<()>>,
+    device_lock: Arc<ReentrantDeviceLock>,
     adapter_luid: LUID,
     is_warp: bool,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
-    #[allow(dead_code)]
     ps_array: ID3D11PixelShader,
-    #[allow(dead_code)]
     cs_peak: ID3D11ComputeShader,
-    #[allow(dead_code)]
     cs_peak_array: ID3D11ComputeShader,
     sampler: ID3D11SamplerState,
     color_cb: ID3D11Buffer,
-    #[allow(dead_code)]
     array_cb: ID3D11Buffer,
+    peak_uav_buf: ID3D11Buffer,
+    peak_uav: ID3D11UnorderedAccessView,
+    peak_staging_buf: ID3D11Buffer,
     last_uniform_bytes: Mutex<Option<[u8; 48]>>,
     plane_resources: Mutex<HashMap<PlaneResourceKey, PlaneResources>>,
+    direct_array_srvs: Mutex<HashMap<(usize, bool), (ID3D11ShaderResourceView, ID3D11ShaderResourceView)>>,
 }
 
 // SAFETY: D3D11 は `ID3D10Multithread::SetMultithreadProtected(TRUE)` を有効化したうえで、
@@ -180,10 +502,7 @@ impl D3d11WindowSurface {
     ) -> Result<(), YtbError> {
         let width = width.max(1);
         let height = height.max(1);
-        let _guard = renderer
-            .device_lock
-            .lock()
-            .expect("d3d11 device lock poisoned");
+        let _guard = renderer.device_lock.lock();
         self.rtv = None;
         unsafe {
             renderer.context.OMSetRenderTargets(None, None);
@@ -339,11 +658,12 @@ impl GpuYuvRenderer {
 
         let color_cb = create_dynamic_cbuffer(&device, 48)?;
         let array_cb = create_dynamic_cbuffer(&device, 16)?;
+        let (peak_uav_buf, peak_uav, peak_staging_buf) = create_peak_compute_buffers(&device)?;
 
         Ok(Self {
             device,
             context,
-            device_lock: Arc::new(Mutex::new(())),
+            device_lock: Arc::new(ReentrantDeviceLock::new()),
             adapter_luid,
             is_warp,
             vs,
@@ -354,34 +674,109 @@ impl GpuYuvRenderer {
             sampler,
             color_cb,
             array_cb,
+            peak_uav_buf,
+            peak_uav,
+            peak_staging_buf,
             last_uniform_bytes: Mutex::new(None),
             plane_resources: Mutex::new(HashMap::new()),
+            direct_array_srvs: Mutex::new(HashMap::new()),
         })
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn d3d11_device(&self) -> &ID3D11Device {
-        &self.device
+    /// FFmpeg D3D11VA デコーダと単一 `ID3D11Device` および再入可能排他ロックを共有するためのコンテキストを返す。
+    pub fn shared_device_context(&self) -> D3d11SharedDeviceContext {
+        D3d11SharedDeviceContext {
+            device: self.device.clone(),
+            context: self.context.clone(),
+            device_lock: Arc::clone(&self.device_lock),
+            adapter_luid: self.adapter_luid,
+            is_warp: self.is_warp,
+        }
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn d3d11_context(&self) -> &ID3D11DeviceContext {
-        &self.context
-    }
+    /// `hdr-compute-peak=yes` 時、GPU ゼロコピーフレームの可視 Y 平面最大輝度を
+    /// `cs_5_0`（4×4 ストライド `InterlockedMax`）で計測して cd/m^2 で返す。
+    pub fn measure_gpu_peak_nits(
+        &self,
+        frame: &Yuv420Frame,
+        metadata: &VideoColorMetadata,
+    ) -> Option<f64> {
+        if !metadata.is_hdr() {
+            return None;
+        }
+        let gpu = frame
+            .gpu_frame
+            .as_ref()
+            .and_then(|handle| handle.as_any().downcast_ref::<D3d11ZeroCopyFrame>())?;
+        let _guard = self.device_lock.lock();
+        let (y_srv, is_array, array_slice) = match &gpu.inner {
+            D3d11ZeroCopyInner::DirectArraySlice {
+                texture,
+                array_slice,
+                array_size,
+                ..
+            } => {
+                let (y_srv, _) = self
+                    .get_or_create_direct_array_srvs(texture, *array_size, gpu.is_10bit)
+                    .ok()?;
+                (y_srv, true, *array_slice)
+            }
+            D3d11ZeroCopyInner::RingSlot { lease } => {
+                let slot = &lease.pool.slots[lease.slot_index];
+                (slot.y_srv.clone(), false, 0)
+            }
+        };
+        let uniform = RenderColorOptions::default().uniform_bytes(
+            frame.bit_depth,
+            frame.sample_scale(),
+            frame.plane_layout,
+        );
+        self.update_color_cb_if_changed_locked(uniform).ok()?;
+        self.update_array_cb_locked(array_slice, frame.width, frame.height)
+            .ok()?;
 
-    #[allow(dead_code)]
-    pub(crate) fn device_lock(&self) -> Arc<Mutex<()>> {
-        Arc::clone(&self.device_lock)
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn adapter_luid(&self) -> LUID {
-        self.adapter_luid
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn is_warp(&self) -> bool {
-        self.is_warp
+        let groups_x = frame.width.div_ceil(4).div_ceil(16).max(1);
+        let groups_y = frame.height.div_ceil(4).div_ceil(16).max(1);
+        let max_quantized = unsafe {
+            self.context
+                .ClearUnorderedAccessViewUint(&self.peak_uav, &[0, 0, 0, 0]);
+            self.context.CSSetShader(
+                if is_array {
+                    &self.cs_peak_array
+                } else {
+                    &self.cs_peak
+                },
+                None,
+            );
+            self.context.CSSetConstantBuffers(
+                0,
+                Some(&[Some(self.color_cb.clone()), Some(self.array_cb.clone())]),
+            );
+            self.context
+                .CSSetShaderResources(0, Some(&[Some(y_srv)]));
+            self.context
+                .CSSetUnorderedAccessViews(0, 1, Some(&Some(self.peak_uav.clone())), None);
+            self.context.Dispatch(groups_x, groups_y, 1);
+            self.context.CSSetShaderResources(0, Some(&[None]));
+            self.context
+                .CSSetUnorderedAccessViews(0, 1, Some(&None), None);
+            self.context
+                .CopyResource(&self.peak_staging_buf, &self.peak_uav_buf);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context
+                .Map(&self.peak_staging_buf, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .ok()?;
+            let value = *(mapped.pData as *const u32);
+            self.context.Unmap(&self.peak_staging_buf, 0);
+            value
+        };
+        let normalized_max = (f64::from(max_quantized) / 65535.0).clamp(0.0, 1.0);
+        let encoded = normalized_luma(normalized_max, metadata.range, frame.bit_depth);
+        match metadata.transfer {
+            HdrTransfer::Sdr => None,
+            HdrTransfer::Pq => Some(pq_eotf_nits(encoded)),
+            HdrTransfer::Hlg => Some(hlg_inverse_oetf(encoded) * 1000.0),
+        }
     }
 
     #[cfg(test)]
@@ -489,7 +884,7 @@ impl GpuYuvRenderer {
         let staging_tex =
             staging_tex.ok_or_else(|| YtbError::Render("staging テクスチャが null です".into()))?;
 
-        let _guard = self.device_lock.lock().expect("d3d11 device lock poisoned");
+        let _guard = self.device_lock.lock();
         self.draw_frame_locked(frame, options, &rtv, output_width, output_height, viewport)?;
         unsafe {
             self.context.CopyResource(&staging_tex, &rt_tex);
@@ -521,7 +916,7 @@ impl GpuYuvRenderer {
             return SurfaceDrawResult::Outdated;
         };
         {
-            let _guard = self.device_lock.lock().expect("d3d11 device lock poisoned");
+            let _guard = self.device_lock.lock();
             unsafe {
                 self.context.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);
             }
@@ -554,7 +949,7 @@ impl GpuYuvRenderer {
             frame.display_aspect_ratio(),
         );
         let draw_result = {
-            let _guard = self.device_lock.lock().expect("d3d11 device lock poisoned");
+            let _guard = self.device_lock.lock();
             self.draw_frame_locked(
                 frame,
                 options,
@@ -579,6 +974,21 @@ impl GpuYuvRenderer {
         target_height: u32,
         viewport: Option<(f32, f32, f32, f32)>,
     ) -> Result<(), YtbError> {
+        if let Some(gpu_handle) = frame.gpu_frame.as_ref() {
+            let gpu = gpu_handle
+                .as_any()
+                .downcast_ref::<D3d11ZeroCopyFrame>()
+                .ok_or_else(|| YtbError::Render("未知の GPU フレームハンドルです".into()))?;
+            return self.draw_gpu_frame_locked(
+                frame,
+                gpu,
+                options,
+                rtv,
+                target_width,
+                target_height,
+                viewport,
+            );
+        }
         let uniform = options.uniform_bytes(
             frame.bit_depth,
             frame.sample_scale(),
@@ -587,24 +997,7 @@ impl GpuYuvRenderer {
         self.update_color_cb_if_changed_locked(uniform)?;
 
         let (y_srv, u_srv, v_srv) = self.upload_cpu_planes_locked(frame)?;
-        let vp = match viewport {
-            Some((x, y, w, h)) => D3D11_VIEWPORT {
-                TopLeftX: x,
-                TopLeftY: y,
-                Width: w,
-                Height: h,
-                MinDepth: 0.0,
-                MaxDepth: 1.0,
-            },
-            None => D3D11_VIEWPORT {
-                TopLeftX: 0.0,
-                TopLeftY: 0.0,
-                Width: target_width as f32,
-                Height: target_height as f32,
-                MinDepth: 0.0,
-                MaxDepth: 1.0,
-            },
-        };
+        let vp = make_viewport(target_width, target_height, viewport);
         unsafe {
             self.context.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);
             self.context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
@@ -624,6 +1017,134 @@ impl GpuYuvRenderer {
             self.context
                 .PSSetShaderResources(0, Some(&[None, None, None]));
             self.context.OMSetRenderTargets(None, None);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_gpu_frame_locked(
+        &self,
+        frame: &Yuv420Frame,
+        gpu: &D3d11ZeroCopyFrame,
+        options: &RenderColorOptions,
+        rtv: &ID3D11RenderTargetView,
+        target_width: u32,
+        target_height: u32,
+        viewport: Option<(f32, f32, f32, f32)>,
+    ) -> Result<(), YtbError> {
+        let uv_max_x = (frame.width as f32 / gpu.tex_width.max(1) as f32).clamp(0.0, 1.0);
+        let uv_max_y = (frame.height as f32 / gpu.tex_height.max(1) as f32).clamp(0.0, 1.0);
+        let uniform = options.uniform_bytes_with_uv_max(
+            frame.bit_depth,
+            frame.sample_scale(),
+            Yuv420PlaneLayout::SemiPlanar2,
+            uv_max_x,
+            uv_max_y,
+        );
+        self.update_color_cb_if_changed_locked(uniform)?;
+        let vp = make_viewport(target_width, target_height, viewport);
+
+        match &gpu.inner {
+            D3d11ZeroCopyInner::DirectArraySlice {
+                texture,
+                array_slice,
+                array_size,
+                ..
+            } => {
+                let (y_srv, uv_srv) =
+                    self.get_or_create_direct_array_srvs(texture, *array_size, gpu.is_10bit)?;
+                self.update_array_cb_locked(*array_slice, frame.width, frame.height)?;
+                unsafe {
+                    self.context
+                        .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);
+                    self.context
+                        .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+                    self.context.RSSetViewports(Some(&[vp]));
+                    self.context
+                        .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    self.context.IASetInputLayout(None);
+                    self.context.VSSetShader(&self.vs, None);
+                    self.context.PSSetShader(&self.ps_array, None);
+                    self.context.PSSetConstantBuffers(
+                        0,
+                        Some(&[Some(self.color_cb.clone()), Some(self.array_cb.clone())]),
+                    );
+                    self.context
+                        .PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+                    self.context
+                        .PSSetShaderResources(0, Some(&[Some(y_srv), Some(uv_srv)]));
+                    self.context.Draw(3, 0);
+                    self.context.PSSetShaderResources(0, Some(&[None, None]));
+                    self.context.OMSetRenderTargets(None, None);
+                }
+            }
+            D3d11ZeroCopyInner::RingSlot { lease } => {
+                let slot = &lease.pool.slots[lease.slot_index];
+                unsafe {
+                    self.context
+                        .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);
+                    self.context
+                        .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+                    self.context.RSSetViewports(Some(&[vp]));
+                    self.context
+                        .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    self.context.IASetInputLayout(None);
+                    self.context.VSSetShader(&self.vs, None);
+                    self.context.PSSetShader(&self.ps, None);
+                    self.context
+                        .PSSetConstantBuffers(0, Some(&[Some(self.color_cb.clone())]));
+                    self.context
+                        .PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+                    self.context.PSSetShaderResources(
+                        0,
+                        Some(&[Some(slot.y_srv.clone()), Some(slot.uv_srv.clone()), None]),
+                    );
+                    self.context.Draw(3, 0);
+                    self.context
+                        .PSSetShaderResources(0, Some(&[None, None, None]));
+                    self.context.OMSetRenderTargets(None, None);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn get_or_create_direct_array_srvs(
+        &self,
+        texture: &ID3D11Texture2D,
+        array_size: u32,
+        is_10bit: bool,
+    ) -> Result<(ID3D11ShaderResourceView, ID3D11ShaderResourceView), YtbError> {
+        let key = (texture.as_raw() as usize, is_10bit);
+        let mut cache = self
+            .direct_array_srvs
+            .lock()
+            .expect("direct array SRV cache poisoned");
+        if let Some(srvs) = cache.get(&key) {
+            return Ok(srvs.clone());
+        }
+        if cache.len() >= MAX_DIRECT_ARRAY_SRV_CACHE {
+            cache.clear();
+        }
+        let srvs = create_array_nv12_p010_srvs(&self.device, texture, array_size, is_10bit)?;
+        cache.insert(key, srvs.clone());
+        Ok(srvs)
+    }
+
+    fn update_array_cb_locked(
+        &self,
+        array_slice: u32,
+        src_width: u32,
+        src_height: u32,
+    ) -> Result<(), YtbError> {
+        let data = [array_slice, src_width, src_height, 0_u32];
+        unsafe {
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context
+                .Map(&self.array_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                .map_err(|e| YtbError::Render(format!("ArraySliceParams Map 失敗: {e}")))?;
+            std::ptr::copy_nonoverlapping(data.as_ptr() as *const u8, mapped.pData as *mut u8, 16);
+            self.context.Unmap(&self.array_cb, 0);
         }
         Ok(())
     }
@@ -1050,5 +1571,221 @@ fn surface_color_space_to_dxgi(color_space: SurfaceColorSpaceKind) -> DXGI_COLOR
         SurfaceColorSpaceKind::Bt2100Pq => DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
         SurfaceColorSpaceKind::Bt2100Hlg => DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
         SurfaceColorSpaceKind::ExtendedSrgbLinear => DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+    }
+}
+
+fn make_viewport(
+    target_width: u32,
+    target_height: u32,
+    viewport: Option<(f32, f32, f32, f32)>,
+) -> D3D11_VIEWPORT {
+    match viewport {
+        Some((x, y, w, h)) => D3D11_VIEWPORT {
+            TopLeftX: x,
+            TopLeftY: y,
+            Width: w,
+            Height: h,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        },
+        None => D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: target_width as f32,
+            Height: target_height as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        },
+    }
+}
+
+fn create_peak_compute_buffers(
+    device: &ID3D11Device,
+) -> Result<(ID3D11Buffer, ID3D11UnorderedAccessView, ID3D11Buffer), YtbError> {
+    let uav_desc = D3D11_BUFFER_DESC {
+        ByteWidth: 4,
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS.0 as u32,
+        StructureByteStride: 0,
+    };
+    let mut uav_buf = None;
+    unsafe { device.CreateBuffer(&uav_desc, None, Some(&mut uav_buf)) }
+        .map_err(|e| YtbError::Render(format!("HDR peak UAV buffer 作成失敗: {e}")))?;
+    let uav_buf = uav_buf.ok_or_else(|| YtbError::Render("HDR peak UAV buffer が null".into()))?;
+
+    let view_desc = D3D11_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D11_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D11_BUFFER_UAV {
+                FirstElement: 0,
+                NumElements: 1,
+                Flags: D3D11_BUFFER_UAV_FLAG_RAW.0 as u32,
+            },
+        },
+    };
+    let mut uav = None;
+    unsafe { device.CreateUnorderedAccessView(&uav_buf, Some(&view_desc), Some(&mut uav)) }
+        .map_err(|e| YtbError::Render(format!("HDR peak UAV 作成失敗: {e}")))?;
+    let uav = uav.ok_or_else(|| YtbError::Render("HDR peak UAV が null".into()))?;
+
+    let staging_desc = D3D11_BUFFER_DESC {
+        ByteWidth: 4,
+        Usage: D3D11_USAGE_STAGING,
+        BindFlags: 0,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        MiscFlags: 0,
+        StructureByteStride: 0,
+    };
+    let mut staging_buf = None;
+    unsafe { device.CreateBuffer(&staging_desc, None, Some(&mut staging_buf)) }
+        .map_err(|e| YtbError::Render(format!("HDR peak staging buffer 作成失敗: {e}")))?;
+    let staging_buf =
+        staging_buf.ok_or_else(|| YtbError::Render("HDR peak staging buffer が null".into()))?;
+
+    Ok((uav_buf, uav, staging_buf))
+}
+
+fn create_array_nv12_p010_srvs(
+    device: &ID3D11Device,
+    texture: &ID3D11Texture2D,
+    array_size: u32,
+    is_10bit: bool,
+) -> Result<(ID3D11ShaderResourceView, ID3D11ShaderResourceView), YtbError> {
+    let (y_fmt, uv_fmt) = if is_10bit {
+        (DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM)
+    } else {
+        (DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM)
+    };
+    let y_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+        Format: y_fmt,
+        ViewDimension: D3D_SRV_DIMENSION_TEXTURE2DARRAY,
+        Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2DArray: D3D11_TEX2D_ARRAY_SRV {
+                MostDetailedMip: 0,
+                MipLevels: 1,
+                FirstArraySlice: 0,
+                ArraySize: array_size.max(1),
+            },
+        },
+    };
+    let uv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+        Format: uv_fmt,
+        ..y_desc
+    };
+    let mut y_srv = None;
+    unsafe { device.CreateShaderResourceView(texture, Some(&y_desc), Some(&mut y_srv)) }
+        .map_err(|e| YtbError::Render(format!("DirectArray Y SRV 作成失敗: {e}")))?;
+    let mut uv_srv = None;
+    unsafe { device.CreateShaderResourceView(texture, Some(&uv_desc), Some(&mut uv_srv)) }
+        .map_err(|e| YtbError::Render(format!("DirectArray UV SRV 作成失敗: {e}")))?;
+    Ok((
+        y_srv.ok_or_else(|| YtbError::Render("DirectArray Y SRV が null".into()))?,
+        uv_srv.ok_or_else(|| YtbError::Render("DirectArray UV SRV が null".into()))?,
+    ))
+}
+
+fn create_ring_pool(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+    is_10bit: bool,
+) -> Result<RingPoolInner, YtbError> {
+    let (tex_fmt, y_fmt, uv_fmt) = if is_10bit {
+        (
+            DXGI_FORMAT_P010,
+            DXGI_FORMAT_R16_UNORM,
+            DXGI_FORMAT_R16G16_UNORM,
+        )
+    } else {
+        (
+            DXGI_FORMAT_NV12,
+            DXGI_FORMAT_R8_UNORM,
+            DXGI_FORMAT_R8G8_UNORM,
+        )
+    };
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: tex_fmt,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let y_srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+        Format: y_fmt,
+        ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D11_TEX2D_SRV {
+                MostDetailedMip: 0,
+                MipLevels: 1,
+            },
+        },
+    };
+    let uv_srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+        Format: uv_fmt,
+        ..y_srv_desc
+    };
+    let mut slots = Vec::with_capacity(ZERO_COPY_RING_SLOTS);
+    for _ in 0..ZERO_COPY_RING_SLOTS {
+        let mut texture = None;
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }
+            .map_err(|e| YtbError::Render(format!("ZeroCopy Ring Texture2D 作成失敗: {e}")))?;
+        let texture =
+            texture.ok_or_else(|| YtbError::Render("ZeroCopy Ring Texture2D が null".into()))?;
+        let mut y_srv = None;
+        unsafe { device.CreateShaderResourceView(&texture, Some(&y_srv_desc), Some(&mut y_srv)) }
+            .map_err(|e| YtbError::Render(format!("ZeroCopy Ring Y SRV 作成失敗: {e}")))?;
+        let mut uv_srv = None;
+        unsafe { device.CreateShaderResourceView(&texture, Some(&uv_srv_desc), Some(&mut uv_srv)) }
+            .map_err(|e| YtbError::Render(format!("ZeroCopy Ring UV SRV 作成失敗: {e}")))?;
+        slots.push(RingSlotEntry {
+            texture,
+            y_srv: y_srv.ok_or_else(|| YtbError::Render("ZeroCopy Ring Y SRV が null".into()))?,
+            uv_srv: uv_srv
+                .ok_or_else(|| YtbError::Render("ZeroCopy Ring UV SRV が null".into()))?,
+        });
+    }
+    let free_indices = (0..ZERO_COPY_RING_SLOTS).rev().collect();
+    Ok(RingPoolInner {
+        width,
+        height,
+        is_10bit,
+        slots,
+        free_indices: Mutex::new(free_indices),
+        slot_available: Condvar::new(),
+    })
+}
+
+fn acquire_ring_slot(pool: &RingPoolInner, cancel: &AtomicBool) -> Option<usize> {
+    let mut free = pool
+        .free_indices
+        .lock()
+        .expect("d3d11 ring free list poisoned");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        if let Some(index) = free.pop() {
+            return Some(index);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let (next, _) = pool
+            .slot_available
+            .wait_timeout(free, Duration::from_millis(5))
+            .expect("d3d11 ring free list poisoned");
+        free = next;
     }
 }

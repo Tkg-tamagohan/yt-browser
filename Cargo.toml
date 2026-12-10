@@ -14,3 +14,12 @@ strip = true
 # メディアワーカー ytb-player はソフトウェアデコード・色変換性能を優先して opt-level = 3 を維持する
 [profile.release.package.ytb-player]
 opt-level = 3
+
+# ローカル端末特化ビルド用プロファイル（公開リリース・CI の [profile.release] は維持）
+[profile.release-local]
+inherits = "release"
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

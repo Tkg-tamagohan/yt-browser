@@ -126,6 +126,7 @@ pub enum HwDecodeMode {
     Auto,
     AutoCopy,
     AutoSafe,
+    D3d11va,
     D3d11vaCopy,
     NvdecCopy,
     VulkanCopy,
@@ -140,12 +141,13 @@ impl HwDecodeMode {
             "auto" => Some(Self::Auto),
             "auto-copy" | "auto-copy-safe" => Some(Self::AutoCopy),
             "auto-safe" => Some(Self::AutoSafe),
+            "d3d11va" => Some(Self::D3d11va),
             "d3d11va-copy" | "dxva2-copy" => Some(Self::D3d11vaCopy),
             "nvdec-copy" | "cuda-copy" => Some(Self::NvdecCopy),
             "vulkan-copy" => Some(Self::VulkanCopy),
             "vaapi-copy" => Some(Self::VaapiCopy),
             "vaapi" => Some(Self::VaapiCopy),
-            "d3d11va" | "dxva2" | "nvdec" | "cuda" | "vulkan" | "zero-copy-experimental" => {
+            "dxva2" | "nvdec" | "cuda" | "vulkan" | "zero-copy-experimental" => {
                 Some(Self::ZeroCopyExperimental)
             }
             _ => None,
@@ -158,12 +160,18 @@ impl HwDecodeMode {
             Self::Auto => "auto",
             Self::AutoCopy => "auto-copy",
             Self::AutoSafe => "auto-safe",
+            Self::D3d11va => "d3d11va",
             Self::D3d11vaCopy => "d3d11va-copy",
             Self::NvdecCopy => "nvdec-copy",
             Self::VulkanCopy => "vulkan-copy",
             Self::VaapiCopy => "vaapi-copy",
             Self::ZeroCopyExperimental => "zero-copy-experimental",
         }
+    }
+
+    /// Windows 窓モードで単一 `ID3D11Device` ゼロコピー経路を優先試行するモードか。
+    pub fn prefers_d3d11_zero_copy(self) -> bool {
+        matches!(self, Self::Auto | Self::AutoSafe | Self::D3d11va)
     }
 }
 
@@ -440,10 +448,18 @@ impl PartialEq for PlaneBuffer {
 
 impl Eq for PlaneBuffer {}
 
+/// ゼロコピー GPU フレームのバックエンド非依存ハンドル。
+/// 下位共有層 (`model.rs`) からドメイン層 (`render` / `ffmpeg`) への逆依存を避けるため
+/// 純粋トレイトとして定義し、具象型は `render/d3d11.rs` で実装して `Any` 経由で取り出す。
+pub trait GpuVideoFrameHandle: Send + Sync + std::fmt::Debug {
+    fn as_any(&self) -> &dyn std::any::Any;
+    fn is_10bit(&self) -> bool;
+}
+
 /// YUV420 の映像フレーム。
 /// 8bit では 1 画素 1 バイト、9bit 超では little-endian の 1 画素 2 バイトで保持する。
-/// 平面本体は `PlaneBuffer` で共有し、clone は参照カウント操作だけで完了する。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 平面本体は `PlaneBuffer` で共有し、ゼロコピー時は `gpu_frame` のみ保持してシステム RAM 消費を 0 B にする。
+#[derive(Debug, Clone)]
 pub struct Yuv420Frame {
     pub width: u32,
     pub height: u32,
@@ -458,7 +474,33 @@ pub struct Yuv420Frame {
     pub u: PlaneBuffer,
     pub v: PlaneBuffer,
     pub uv: PlaneBuffer,
+    pub gpu_frame: Option<Arc<dyn GpuVideoFrameHandle>>,
 }
+
+impl PartialEq for Yuv420Frame {
+    fn eq(&self, other: &Self) -> bool {
+        let gpu_eq = match (&self.gpu_frame, &other.gpu_frame) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        self.width == other.width
+            && self.height == other.height
+            && self.bit_depth == other.bit_depth
+            && self.sar_num == other.sar_num
+            && self.sar_den == other.sar_den
+            && self.frame_id == other.frame_id
+            && self.plane_layout == other.plane_layout
+            && self.high_bit_upper_aligned == other.high_bit_upper_aligned
+            && self.y == other.y
+            && self.u == other.u
+            && self.v == other.v
+            && self.uv == other.uv
+            && gpu_eq
+    }
+}
+
+impl Eq for Yuv420Frame {}
 
 /// YUV420 の平面配置とビット深度から mpv の `video-params.pixelformat` 相当名を返す。
 pub(crate) fn yuv420_pixel_format_name(
@@ -536,6 +578,7 @@ impl Yuv420Frame {
             u,
             v,
             uv: PlaneBuffer::empty(),
+            gpu_frame: None,
         }
     }
 
@@ -586,7 +629,40 @@ impl Yuv420Frame {
             u: PlaneBuffer::empty(),
             v: PlaneBuffer::empty(),
             uv,
+            gpu_frame: None,
         }
+    }
+
+    /// GPU ゼロコピーテクスチャ（NV12 / P010）を直接保持するフレームを構築する。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_gpu(
+        width: u32,
+        height: u32,
+        bit_depth: u8,
+        sar_num: u32,
+        sar_den: u32,
+        high_bit_upper_aligned: bool,
+        gpu_frame: Arc<dyn GpuVideoFrameHandle>,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            bit_depth,
+            sar_num,
+            sar_den,
+            frame_id: Self::next_frame_id(),
+            plane_layout: Yuv420PlaneLayout::SemiPlanar2,
+            high_bit_upper_aligned,
+            y: PlaneBuffer::empty(),
+            u: PlaneBuffer::empty(),
+            v: PlaneBuffer::empty(),
+            uv: PlaneBuffer::empty(),
+            gpu_frame: Some(gpu_frame),
+        }
+    }
+
+    pub fn is_gpu_zero_copy(&self) -> bool {
+        self.gpu_frame.is_some()
     }
 
     pub fn display_aspect_ratio(&self) -> f64 {
@@ -637,6 +713,9 @@ impl Yuv420Frame {
             .ok_or_else(|| {
                 crate::error::YtbError::InvalidInput("YUV420  chroma 寸法が大きすぎます".into())
             })?;
+        if self.gpu_frame.is_some() {
+            return Ok(());
+        }
         let valid = match self.plane_layout {
             Yuv420PlaneLayout::Planar3 => {
                 self.y.len() == y_len && self.u.len() == c_len && self.v.len() == c_len
@@ -716,6 +795,9 @@ impl Yuv420Frame {
     }
 
     pub fn plane_bytes(&self) -> usize {
+        if self.gpu_frame.is_some() {
+            return 0;
+        }
         match self.plane_layout {
             Yuv420PlaneLayout::Planar3 => self.y.len() + self.u.len() + self.v.len(),
             Yuv420PlaneLayout::SemiPlanar2 => self.y.len() + self.uv.len(),
