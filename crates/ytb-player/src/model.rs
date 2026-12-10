@@ -795,6 +795,13 @@ pub struct DueFrameSelection {
     pub dropped_before_present: usize,
 }
 
+/// フレーム表示期限判定の許容幅（フレーム間隔の半分、下限 1ms）。
+/// `select_due_frame` と `window_wake_schedule` で同一式を共有し、
+/// 60fps 再生時に起床境界と消費境界がずれてフレームが落ちるのを防ぐ。
+pub fn due_frame_tolerance(frame_interval: f64) -> f64 {
+    (frame_interval * 0.5).max(0.001)
+}
+
 /// 表示期限を過ぎたフレームだけを取り出し、表示しない古いフレームを落とす。
 /// まだ表示時刻に達していないフレームはキューへ残す。
 pub fn select_due_frame(
@@ -802,7 +809,7 @@ pub fn select_due_frame(
     master_seconds: f64,
     frame_interval: f64,
 ) -> Option<DueFrameSelection> {
-    let tolerance = (frame_interval * 0.5).max(0.001);
+    let tolerance = due_frame_tolerance(frame_interval);
     if queue
         .front()
         .is_none_or(|frame| frame.pts_seconds > master_seconds + tolerance)
