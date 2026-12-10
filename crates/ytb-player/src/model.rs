@@ -309,9 +309,30 @@ pub struct Yuv420Frame {
     pub uv: Arc<[u8]>,
 }
 
+/// YUV420 の平面配置とビット深度から mpv の `video-params.pixelformat` 相当名を返す。
+pub(crate) fn yuv420_pixel_format_name(
+    plane_layout: Yuv420PlaneLayout,
+    bit_depth: u8,
+) -> &'static str {
+    match (plane_layout, bit_depth) {
+        (Yuv420PlaneLayout::SemiPlanar2, 8) => "nv12",
+        (Yuv420PlaneLayout::SemiPlanar2, 10) => "p010le",
+        (Yuv420PlaneLayout::Planar3, 9) => "yuv420p9le",
+        (Yuv420PlaneLayout::Planar3, 10) => "yuv420p10le",
+        (Yuv420PlaneLayout::Planar3, 12) => "yuv420p12le",
+        (Yuv420PlaneLayout::Planar3, 14) => "yuv420p14le",
+        (Yuv420PlaneLayout::Planar3, 16) => "yuv420p16le",
+        _ => "yuv420p",
+    }
+}
+
 impl Yuv420Frame {
     pub fn next_frame_id() -> u64 {
         NEXT_FRAME_ID.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn pixel_format_name(&self) -> &'static str {
+        yuv420_pixel_format_name(self.plane_layout, self.bit_depth)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -774,6 +795,13 @@ pub struct DueFrameSelection {
     pub dropped_before_present: usize,
 }
 
+/// フレーム表示期限判定の許容幅（フレーム間隔の半分、下限 1ms）。
+/// `select_due_frame` と `window_wake_schedule` で同一式を共有し、
+/// 60fps 再生時に起床境界と消費境界がずれてフレームが落ちるのを防ぐ。
+pub fn due_frame_tolerance(frame_interval: f64) -> f64 {
+    (frame_interval * 0.5).max(0.001)
+}
+
 /// 表示期限を過ぎたフレームだけを取り出し、表示しない古いフレームを落とす。
 /// まだ表示時刻に達していないフレームはキューへ残す。
 pub fn select_due_frame(
@@ -781,7 +809,7 @@ pub fn select_due_frame(
     master_seconds: f64,
     frame_interval: f64,
 ) -> Option<DueFrameSelection> {
-    let tolerance = (frame_interval * 0.5).max(0.001);
+    let tolerance = due_frame_tolerance(frame_interval);
     if queue
         .front()
         .is_none_or(|frame| frame.pts_seconds > master_seconds + tolerance)

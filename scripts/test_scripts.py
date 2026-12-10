@@ -3988,6 +3988,279 @@ class TestBenchBaseline(unittest.TestCase):
                 parent.stdout.close()
             bench_baseline._kill_perf_tree(parent)
 
+    def test_sc12_phase4b_metrics_seeding_and_env_resolution(self) -> None:
+        import os
+        import sqlite3
+
+        # 既存 all の後方互換と phase4b エイリアス
+        self.assertEqual(
+            bench_baseline.parse_metric_selection("all"),
+            ["m1", "m2", "m3", "m4", "m5", "m6", "m7"],
+        )
+        self.assertEqual(
+            bench_baseline.parse_metric_selection("phase4b"),
+            ["m4", "m5", "m5_paused", "queue_switch", "play_1w", "play_4w"],
+        )
+        self.assertEqual(
+            bench_baseline.parse_metric_selection("m5_paused, queue_switch, play_1w, play_4w"),
+            ["m5_paused", "queue_switch", "play_1w", "play_4w"],
+        )
+
+        # 分離 DB への player.backend / mpv.hwdec / quality.preset シード
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            db_path = td_path / "yt-browser.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            conn.close()
+
+            bench_baseline.seed_player_settings_db(
+                db_path, backend="ytb-player", hwdec="d3d11va-copy", quality_preset="2160p"
+            )
+            conn = sqlite3.connect(str(db_path))
+            rows = dict(conn.execute("SELECT key, value FROM settings").fetchall())
+            conn.close()
+            self.assertEqual(rows["setup.deps_shown"], "1")
+            self.assertEqual(rows["player.backend"], "ytb-player")
+            self.assertEqual(rows["mpv.hwdec"], "d3d11va-copy")
+            self.assertEqual(rows["quality.preset"], "2160p")
+            self.assertEqual(rows["quality.format"], "bv*[height<=2160]+ba/b[height<=2160]")
+
+            # アプリ本体プリセット識別子（1080 / 1080p60 / av1）も有効な yt-dlp 式へ写像されること
+            for preset_id, expected_substr in (
+                ("1080", "height<=1080"),
+                ("1080p60", "fps>30"),
+                ("av1", "vcodec^=av01"),
+            ):
+                bench_baseline.seed_player_settings_db(
+                    db_path, backend="mpv", quality_preset=preset_id
+                )
+                conn = sqlite3.connect(str(db_path))
+                qfmt = conn.execute(
+                    "SELECT value FROM settings WHERE key = 'quality.format'"
+                ).fetchone()[0]
+                conn.close()
+                self.assertIn(expected_substr, qfmt)
+
+            with self.assertRaises(ValueError):
+                bench_baseline.seed_player_settings_db(db_path, backend="invalid")
+
+            # ytb-player バイナリと FFmpeg bin 解決 + 環境変数生成
+            exe_name = "ytb-player.exe" if os.name == "nt" else "ytb-player"
+            fake_worker = td_path / "target" / "release" / exe_name
+            fake_worker.parent.mkdir(parents=True, exist_ok=True)
+            fake_worker.write_bytes(b"fake")
+            host = "windows" if os.name == "nt" else "linux"
+            fake_ff_bin = td_path / ".ffmpeg-cache" / host / "ffmpeg" / "bin"
+            fake_ff_bin.mkdir(parents=True, exist_ok=True)
+
+            resolved = bench_baseline.resolve_ytb_player_binary(repo_root=td_path, env={})
+            self.assertEqual(resolved, fake_worker)
+            self.assertEqual(
+                bench_baseline.resolve_ffmpeg_bin_dir(repo_root=td_path),
+                fake_ff_bin,
+            )
+            ok, reason = bench_baseline.check_backend_available("ytb-player", fake_worker)
+            self.assertTrue(ok)
+            self.assertIsNone(reason)
+            ok_missing, reason_missing = bench_baseline.check_backend_available("ytb-player", None)
+            self.assertFalse(ok_missing)
+            self.assertIsNotNone(reason_missing)
+
+            extra_env = bench_baseline.build_backend_extra_env(
+                "ytb-player", fake_worker, fake_ff_bin, base_env={"PATH": "orig"}
+            )
+            self.assertEqual(extra_env["YTB_PLAYER_PATH"], str(fake_worker))
+            self.assertTrue(extra_env["PATH"].startswith(str(fake_ff_bin)))
+            self.assertEqual(bench_baseline.build_backend_extra_env("mpv", fake_worker, fake_ff_bin), {})
+
+    def test_sc12_phase4b_summarizers_tree_sampler_and_criteria(self) -> None:
+        import os
+
+        # 1. queue_switch / frame_drop_snapshot 集計
+        qs_records = [
+            {"event": "queue_switch_loaded", "ts_ms": 5000.0, "data": {"instance_id": 1, "ttff_ms": 620.5, "mode": "loadfile"}},
+        ]
+        qs = bench_baseline.summarize_queue_switch_run(qs_records)
+        self.assertEqual(qs["ttff_ms"], 620.5)
+        self.assertEqual(qs["mode"], "loadfile")
+        self.assertFalse(qs["had_error"])
+
+        fd_records = [
+            {"event": "frame_drop_snapshot", "ts_ms": 1000.0, "data": {"instance_id": 1, "phase": "start", "frame_drop_count": 2, "fps": 60.0, "time_pos": 5.0}},
+            {"event": "frame_drop_snapshot", "ts_ms": 1001.0, "data": {"instance_id": 2, "phase": "start", "frame_drop_count": 0, "fps": 60.0, "time_pos": 4.0}},
+            {"event": "frame_drop_snapshot", "ts_ms": 31000.0, "data": {"instance_id": 1, "phase": "end", "frame_drop_count": 8, "fps": 60.0, "time_pos": 35.0}},
+            {"event": "frame_drop_snapshot", "ts_ms": 31001.0, "data": {"instance_id": 2, "phase": "end", "frame_drop_count": 3, "fps": 60.0, "time_pos": 34.0}},
+        ]
+        fd = bench_baseline.summarize_frame_drop_snapshots(fd_records)
+        self.assertEqual(fd["valid_window_count"], 2)
+        self.assertEqual(fd["total_delta_drops"], 9)
+        # 9 / (60 * 30 * 2) * 100 = 0.25%
+        self.assertAlmostEqual(fd["overall_drop_rate_pct"], 0.25, places=3)
+        self.assertIsNone(bench_baseline.compute_frame_drop_rate_pct(0, 5, 60.0, 10.0, 10.0))
+
+        # 2. プロセスツリー時系列集計（負差分 PID の除外・親子内訳）
+        mib = 1024 * 1024
+        samples = [
+            {
+                "monotonic": 10.0,
+                "root_pid": 100,
+                "processes": {
+                    100: {"name": "yt-browser.exe", "is_root": True, "cpu_sec": 1.0, "working_set_bytes": 100 * mib, "private_bytes": 80 * mib},
+                    200: {"name": "ytb-player.exe", "is_root": False, "cpu_sec": 2.0, "working_set_bytes": 200 * mib, "private_bytes": 160 * mib},
+                    300: {"name": "reused.exe", "is_root": False, "cpu_sec": 5.0, "working_set_bytes": 10 * mib, "private_bytes": 10 * mib},
+                },
+            },
+            {
+                "monotonic": 11.0,
+                "root_pid": 100,
+                "processes": {
+                    100: {"name": "yt-browser.exe", "is_root": True, "cpu_sec": 1.1, "working_set_bytes": 100 * mib, "private_bytes": 80 * mib},
+                    200: {"name": "ytb-player.exe", "is_root": False, "cpu_sec": 2.3, "working_set_bytes": 220 * mib, "private_bytes": 180 * mib},
+                    300: {"name": "reused.exe", "is_root": False, "cpu_sec": 1.0, "working_set_bytes": 10 * mib, "private_bytes": 10 * mib},
+                },
+            },
+        ]
+        tree = bench_baseline.summarize_process_tree_samples(samples, logical_cpus=4)
+        # delta_cpu = 0.1 + 0.3 = 0.4s over 1.0s => core 40%, system 10%（PID 300 は負差分で除外）
+        self.assertAlmostEqual(tree["median_core_cpu_pct"], 40.0, places=2)
+        self.assertAlmostEqual(tree["median_system_cpu_pct"], 10.0, places=2)
+        self.assertAlmostEqual(tree["median_root_working_set_mib"], 100.0, places=2)
+        self.assertAlmostEqual(tree["median_child_working_set_mib"], 220.0, places=2)
+
+        # 自プロセスの実機スナップショット取得スモーク
+        live = bench_baseline.sample_process_tree_snapshot(os.getpid())
+        self.assertIn(os.getpid(), live["processes"])
+        self.assertGreater(live["processes"][os.getpid()]["working_set_bytes"], 0)
+
+        # 3. 昇格判断基準の PASS / FAIL / TRIGGER 判定と Markdown 比較表出力
+        mpv_m = {
+            "m4": {"status": "ok", "median_ttff_ms": 1000.0},
+            "m5": {"status": "ok", "wakeups_per_min": 0.0},
+            "m5_paused": {"status": "ok", "window_sec": 180.0, "wakeups_per_min": 4.0, "by_worker": {"spawn_emitter_watchdog": 12}},
+            "queue_switch": {"status": "ok", "median_ttff_ms": 700.0},
+            "play_1w": {"status": "ok", "median_system_cpu_pct": 10.0, "median_working_set_mib": 300.0, "median_private_mib": 250.0},
+            "play_4w": {"status": "ok", "median_system_cpu_pct": 30.0, "median_working_set_mib": 900.0, "median_private_mib": 750.0, "overall_drop_rate_pct": 0.2},
+        }
+        ytb_pass = {
+            "m4": {"status": "ok", "median_ttff_ms": 1090.0},
+            "m5": {"status": "ok", "wakeups_per_min": 0.0},
+            "m5_paused": {"status": "ok", "window_sec": 180.0, "wakeups_per_min": 4.0, "by_worker": {"spawn_emitter_watchdog": 12}},
+            "queue_switch": {"status": "ok", "median_ttff_ms": 740.0},
+            "play_1w": {"status": "ok", "median_system_cpu_pct": 11.0, "median_working_set_mib": 330.0, "median_private_mib": 270.0},
+            "play_4w": {"status": "ok", "median_system_cpu_pct": 34.0, "median_working_set_mib": 1000.0, "median_private_mib": 820.0, "overall_drop_rate_pct": 0.5},
+        }
+        ev_pass = bench_baseline.evaluate_phase4b_criteria(mpv_m, ytb_pass)
+        self.assertTrue(ev_pass["overall_passed"])
+        self.assertEqual(ev_pass["failed_count"], 0)
+        self.assertEqual(ev_pass["triggers"], [])
+
+        ytb_trigger = {
+            **ytb_pass,
+            "m5_paused": {"status": "ok", "window_sec": 180.0, "wakeups_per_min": 4.5, "by_worker": {"spawn_emitter_watchdog": 12, "spawn_emitter": 2}},
+            "play_4w": {**ytb_pass["play_4w"], "overall_drop_rate_pct": 1.8},
+        }
+        ev_fail = bench_baseline.evaluate_phase4b_criteria(mpv_m, ytb_trigger)
+        self.assertFalse(ev_fail["overall_passed"])
+        self.assertEqual(ev_fail["failed_count"], 1)
+        self.assertEqual(ev_fail["triggers"], ["zero_copy_d3d11_frame_drop"])
+
+        md = bench_baseline.format_markdown_summary(
+            {
+                "meta": {"os": "Windows", "arch": "AMD64", "timestamp": "2026-12-10T00:00:00Z"},
+                "metrics": {},
+                "backends": {"mpv": mpv_m, "ytb-player": ytb_trigger},
+                "comparison": ev_fail,
+            }
+        )
+        self.assertIn("Phase 4B-3 昇格判断基準 比較表", md)
+        self.assertIn("zero_copy_d3d11_frame_drop", md)
+        self.assertIn("TRIGGER", md)
+
+        # エラー指標や 4 窓ドロップ率欠損が混在したときは黙って PASS にせずフェイルクローズする
+        ytb_err = {
+            "m5": {"status": "ok", "wakeups_per_min": 0.0},
+            "m4": {"status": "error", "error": "timeout"},
+            "play_4w": {"status": "ok", "median_system_cpu_pct": 10.0, "median_working_set_mib": 100.0, "median_private_mib": 100.0, "overall_drop_rate_pct": None},
+        }
+        ev_err = bench_baseline.evaluate_phase4b_criteria(mpv_m, ytb_err)
+        self.assertFalse(ev_err["overall_passed"])
+        self.assertGreaterEqual(ev_err["failed_count"], 2)
+        err_ids = {c["id"] for c in ev_err["checks"] if c["status"] == "FAIL"}
+        self.assertIn("m4_error", err_ids)
+        self.assertIn("play_4w_drop_rate", err_ids)
+
+        # 昇格必須指標が skipped のとき m5 のみ ok でも偽 PASS にしない
+        mpv_skip = {
+            "m5": {"status": "ok", "wakeups_per_min": 0.0},
+            "m4": {"status": "skipped", "reason": "no video"},
+            "play_1w": {"status": "skipped", "reason": "no video"},
+            "play_4w": {"status": "skipped", "reason": "no video"},
+        }
+        ytb_skip = {
+            "m5": {"status": "ok", "wakeups_per_min": 0.0},
+            "m4": {"status": "skipped", "reason": "no worker"},
+            "play_1w": {"status": "skipped", "reason": "no worker"},
+            "play_4w": {"status": "skipped", "reason": "no worker"},
+        }
+        ev_skip = bench_baseline.evaluate_phase4b_criteria(mpv_skip, ytb_skip)
+        self.assertFalse(ev_skip["overall_passed"])
+        skip_fail_ids = {c["id"] for c in ev_skip["checks"] if c["status"] == "FAIL"}
+        self.assertIn("m4_error", skip_fail_ids)
+        self.assertIn("play_1w_error", skip_fail_ids)
+        self.assertIn("play_4w_error", skip_fail_ids)
+
+        # status == ok でも CPU / TTFF が None なら欠損 FAIL となること
+        ev_none_cpu = bench_baseline.evaluate_phase4b_criteria(
+            {
+                "m4": {"status": "ok", "median_ttff_ms": 1000.0},
+                "play_1w": {"status": "ok", "median_system_cpu_pct": 10.0, "median_working_set_mib": 200.0, "median_private_mib": 150.0},
+            },
+            {
+                "m4": {"status": "ok", "median_ttff_ms": None},
+                "play_1w": {"status": "ok", "median_system_cpu_pct": None, "median_working_set_mib": 200.0, "median_private_mib": 150.0},
+            },
+        )
+        self.assertFalse(ev_none_cpu["overall_passed"])
+        none_fail_ids = {c["id"] for c in ev_none_cpu["checks"] if c["status"] == "FAIL"}
+        self.assertIn("m4_ttff", none_fail_ids)
+        self.assertIn("play_1w_median_system_cpu_pct", none_fail_ids)
+
+        # _aggregate_multi_play_runs: 4 窓中 1 窓のみ有効、または CPU 区間 0 は status == "error"
+        agg_partial_win = bench_baseline._aggregate_multi_play_runs(
+            ["v1", "v2", "v3", "v4"],
+            30.0,
+            "ytb-player",
+            1,
+            [
+                {
+                    "run": 1,
+                    "reached": True,
+                    "tree": {"interval_count": 29, "median_system_cpu_pct": 5.0},
+                    "drops": {"valid_window_count": 1, "overall_drop_rate_pct": 0.0},
+                }
+            ],
+        )
+        self.assertEqual(agg_partial_win["status"], "error")
+        self.assertIn("有効窓数不足", agg_partial_win["error"])
+
+        agg_zero_cpu = bench_baseline._aggregate_multi_play_runs(
+            ["v1"],
+            1.0,
+            "ytb-player",
+            1,
+            [
+                {
+                    "run": 1,
+                    "reached": True,
+                    "tree": {"interval_count": 0, "median_system_cpu_pct": None},
+                    "drops": {"valid_window_count": 1, "overall_drop_rate_pct": 0.0},
+                }
+            ],
+        )
+        self.assertEqual(agg_zero_cpu["status"], "error")
+        self.assertIn("CPU サンプリング区間不足", agg_zero_cpu["error"])
+
 
 class TestDownloadFfmpeg(unittest.TestCase):
     """SC-13: download_ffmpeg のキャッシュキー生成・LGPL 構成検査。"""

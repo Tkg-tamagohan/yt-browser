@@ -182,6 +182,57 @@ pub(super) enum RetryAttempt {
 pub(crate) type EventPumpFn =
     fn(Arc<MpvPlayer>, mpsc::Receiver<IpcEvent>) -> Pin<Box<dyn Future<Output = ()> + Send>>;
 
+/// `file-loaded` 到達時の TTFF 計測種別（`YB_PERF_LOG=1` 時のみ使用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LoadMeasureKind {
+    /// 初回 `play()` 起動からの TTFF（M4）。
+    Initial,
+    /// 連続再生キュー次項目切替（`loadfile` 経路）からの TTFF（Phase 4B-3/4B-4）。
+    QueueSwitch,
+}
+
+/// 単窓・4 窓再生のフレームドロップ率算出用スナップショット（Phase 4B-3）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameDropSnapshot {
+    pub frame_drop_count: Option<u64>,
+    pub fps: f64,
+    pub time_pos: f64,
+}
+
+pub(crate) fn parse_frame_drop_count(value: &serde_json::Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_i64().and_then(|v| u64::try_from(v).ok()))
+        .or_else(|| {
+            value
+                .as_f64()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| v.round() as u64)
+        })
+}
+
+/// `MpvPlayer::spawn` 途中でフューチャがキャンセルされた場合に `event_pump` を即座に中断し、
+/// `Arc<MpvPlayer>` の強参照サイクルとワーカープロセス残留を防ぐ RAII ガード。
+struct SpawnPumpGuard(Option<tokio::task::AbortHandle>);
+
+impl SpawnPumpGuard {
+    fn new(handle: tokio::task::AbortHandle) -> Self {
+        Self(Some(handle))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for SpawnPumpGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 /// mpv プロセス 1 台分の制御ハンドル。
 pub(crate) struct MpvPlayer {
     instance_id: u32,
@@ -210,8 +261,10 @@ pub(crate) struct MpvPlayer {
     /// `loadfile` 処理中の開始時刻。猶予中はウォッチドッグの無応答判定を
     /// 止める（オープン中はプレイループが正常に詰まるため）。
     loading_since: Mutex<Option<Instant>>,
-    /// 再生要求の開始時刻（M4 計測用、`YB_PERF_LOG=1` 指定時のみ設定）。
-    play_requested_at: Mutex<Option<Instant>>,
+    /// 再生要求・切替要求の開始時刻（M4 / Phase 4B-3 計測用、`YB_PERF_LOG=1` 指定時のみ設定）。
+    play_requested_at: Mutex<Option<(LoadMeasureKind, Instant)>>,
+    /// `file-loaded` 到達回数（`isolated_perf` シナリオの同期待機用）。
+    file_loaded_tx: watch::Sender<u64>,
     /// `file-loaded` 前の失敗への自動再送の予約状態
     /// （BG-9・仕様決定 BJ）。発行のたびに世代が進む。
     load_retry: Mutex<LoadRetryState>,
@@ -602,6 +655,7 @@ impl MpvPlayer {
 
         let (ended_tx, _) = broadcast::channel(8);
         let (ytdl_signal_tx, _) = watch::channel(0u64);
+        let (file_loaded_tx, _) = watch::channel(0u64);
         let player = Arc::new(Self {
             instance_id,
             ipc: RwLock::new(ipc),
@@ -614,7 +668,8 @@ impl MpvPlayer {
             restarts: AtomicU32::new(0),
             last_healthy: Mutex::new(None),
             loading_since: Mutex::new(None),
-            play_requested_at: Mutex::new(play_requested_at),
+            play_requested_at: Mutex::new(play_requested_at.map(|t| (LoadMeasureKind::Initial, t))),
+            file_loaded_tx,
             load_retry: Mutex::new(LoadRetryState::default()),
             ytdl_errors: Mutex::new(YtdlErrorBuffer::default()),
             ytdl_signal_tx,
@@ -662,9 +717,13 @@ impl MpvPlayer {
             has_wheel_script: opts.wheel_script.is_some(),
         });
 
-        // IPC イベント → 状態スナップショット/終了通知への変換ポンプ
-        *player.pump.lock().await =
-            Some(tokio::spawn((player.event_pump_fn)(player.clone(), ev_rx)));
+        // IPC イベント → 状態スナップショット/終了通知への変換ポンプ。
+        // `loadfile_replace` 待機中に `spawn` フューチャが `abort()` されると、
+        // `event_pump` が保持する `Arc<MpvPlayer>` 強参照サイクルにより `MpvPlayer` が Drop されず
+        // 子プロセスが孤立残留するため、成功返却まで `AbortHandle` を RAII ガードで保護する。
+        let pump_handle = tokio::spawn((player.event_pump_fn)(player.clone(), ev_rx));
+        let mut pump_guard = SpawnPumpGuard::new(pump_handle.abort_handle());
+        *player.pump.lock().await = Some(pump_handle);
 
         // ファイルロード（レジューム位置つき）。mpv 0.38 で loadfile の引数形式が
         // 変わったため loadfile_replace が新旧両形式に対応する。
@@ -675,10 +734,12 @@ impl MpvPlayer {
         if let Err(e) = loadfile_replace(&*player.ipc.read().await, &url, options).await {
             player.end_loading();
             // この時点ではまだマネージャ未登録なので、ここで mpv を確実に止める。
+            pump_guard.disarm();
             player.abort_pump().await;
             player.shutdown().await;
             return Err(MpvError::Ipc(e));
         }
+        pump_guard.disarm();
         Ok(player)
     }
 
@@ -686,11 +747,21 @@ impl MpvPlayer {
         self.instance_id
     }
 
-    /// 再生要求から現在までの経過ミリ秒を 1 回だけ消費して返す（M4 計測用）。
-    pub(super) fn take_play_requested_elapsed_ms(&self) -> Option<f64> {
+    /// 再生要求・切替要求から現在までの経過ミリ秒と種別を 1 回だけ消費して返す（M4 / Phase 4B-3 計測用）。
+    pub(super) fn take_load_requested_elapsed_ms(&self) -> Option<(LoadMeasureKind, f64)> {
         lock(&self.play_requested_at)
             .take()
-            .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+            .map(|(kind, t)| (kind, t.elapsed().as_secs_f64() * 1000.0))
+    }
+
+    /// 計測待ちの再生・切替タイムスタンプを破棄する（失敗・切断時の誤計測防止）。
+    pub(super) fn clear_load_requested_at(&self) {
+        *lock(&self.play_requested_at) = None;
+    }
+
+    /// `file-loaded` 到達回数の監視チャネルを購読する（`isolated_perf` 同期待機用）。
+    pub(crate) fn subscribe_file_loaded(&self) -> watch::Receiver<u64> {
+        self.file_loaded_tx.subscribe()
     }
 
     /// `sponsor://segments` など、管理側からのイベント送出に使う（FR-36）。
@@ -927,6 +998,8 @@ impl MpvPlayer {
     /// `file-loaded` 到達の記録（回復判定の基準時刻、仕様決定 BE）。
     pub(super) fn mark_healthy(&self) {
         *lock(&self.last_healthy) = Some(Instant::now());
+        self.file_loaded_tx
+            .send_modify(|n| *n = n.saturating_add(1));
     }
 
     /// 直近の `file-loaded` から `window` 以上稼働していれば回復済みとみなす。
@@ -967,6 +1040,7 @@ impl MpvPlayer {
     /// 打ち切りが、通常の終端処理（履歴保存・ended 送出・掃除）を
     /// 再利用するための口。
     pub(crate) fn end_with(&self, reason: &str) {
+        self.clear_load_requested_at();
         let _ = self.ended_tx.send(EndedSignal::plain(reason));
     }
 
@@ -983,6 +1057,7 @@ impl MpvPlayer {
         // 先に旧ポンプを止める: kill で上がる Disconnected を本物の終端に
         // しないため。ended_tx は保持するので emitter の購読は維持される
         self.abort_pump().await;
+        self.clear_load_requested_at();
         {
             let mut child = self.child.lock().await;
             let _ = child.kill().await;
@@ -1097,7 +1172,11 @@ impl MpvPlayer {
         };
         let (was_fullscreen, fs_exit_gen) = lock(&self.fs_pip).snapshot_for_load();
         self.arm_load(&url, options.clone());
+        if crate::util::perf::enabled() {
+            *lock(&self.play_requested_at) = Some((LoadMeasureKind::QueueSwitch, Instant::now()));
+        }
         if let Err(e) = loadfile_replace(&*self.ipc.read().await, &url, options).await {
+            self.clear_load_requested_at();
             self.terminal.cancel_prepared_replace(armed_replace);
             self.end_loading();
             return Err(MpvError::Ipc(e));
@@ -1205,6 +1284,7 @@ impl MpvPlayer {
                 // ended_reason のみ解除して新ロードの失敗が飲み込まれるのを防ぐ（FR-95）
                 let armed_replace = self.terminal.prepare_replace();
                 let options = json!({ "start": format!("{}", pos) });
+                self.clear_load_requested_at();
                 self.arm_load(&url, options.clone());
                 if let Err(e) = loadfile_replace(&*self.ipc.read().await, &url, options).await {
                     self.terminal.cancel_prepared_replace(armed_replace);
@@ -1338,6 +1418,62 @@ impl MpvPlayer {
             ])
             .await?;
         Ok(())
+    }
+
+    /// `get_property` を短い読取ロックで発行する。mpv/ワーカー側のプロパティ未提供（`IpcError::Mpv`）
+    /// のみ `Ok(None)` へフォールバックし、切断・タイムアウト・I/O エラーはそのまま伝播する。
+    async fn get_optional_property(
+        &self,
+        property: &'static str,
+    ) -> Result<Option<serde_json::Value>, MpvError> {
+        let res = {
+            let ipc = self.ipc.read().await;
+            ipc.command(vec![json!("get_property"), json!(property)])
+                .await
+        };
+        match res {
+            Ok(v) => Ok(Some(v)),
+            Err(super::IpcError::Mpv(_)) => Ok(None),
+            Err(e) => Err(MpvError::Ipc(e)),
+        }
+    }
+
+    /// `isolated_perf` 用に `frame-drop-count`・`fps`・`time-pos` を IPC から取得する。
+    pub(crate) async fn query_frame_drop_snapshot(&self) -> Result<FrameDropSnapshot, MpvError> {
+        let frame_drop_count = self
+            .get_optional_property("frame-drop-count")
+            .await?
+            .as_ref()
+            .and_then(parse_frame_drop_count);
+        let snap = self.snapshot();
+        let time_pos = self
+            .get_optional_property("time-pos")
+            .await?
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(snap.position);
+        let mut fps = snap.fps;
+        if !(fps.is_finite() && fps > 0.0) {
+            fps = self
+                .get_optional_property("video-params")
+                .await?
+                .and_then(|v| v.get("fps").and_then(|f| f.as_f64()))
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(0.0);
+        }
+        if !(fps.is_finite() && fps > 0.0) {
+            fps = self
+                .get_optional_property("container-fps")
+                .await?
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(0.0);
+        }
+        Ok(FrameDropSnapshot {
+            frame_drop_count,
+            fps,
+            time_pos,
+        })
     }
 
     /// mpv 窓の前面化（FR-42、仕様決定 BR）。

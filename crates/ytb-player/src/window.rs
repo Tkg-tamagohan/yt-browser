@@ -16,7 +16,7 @@ use crate::audio::PlaybackShared;
 use crate::error::YtbError;
 use crate::ffmpeg::VideoPlaybackShared;
 use crate::hdr::{select_hdr_surface, HdrSurfaceOutput, ToneMapping};
-use crate::model::TimedYuv420Frame;
+use crate::model::{due_frame_tolerance, TimedYuv420Frame};
 use crate::render::{GpuYuvRenderer, RenderColorOptions, SurfaceDrawResult};
 
 struct WindowPlaybackState {
@@ -730,6 +730,51 @@ struct PlayerWindowApp {
     /// 実際に適用済みの geometry だけを独立して記録する。
     applied_geometry: Option<Option<String>>,
     modifiers: ModifiersState,
+    timer_resolution: PlaybackTimerResolution,
+}
+
+#[cfg(windows)]
+#[link(name = "winmm")]
+extern "system" {
+    fn timeBeginPeriod(uperiod: u32) -> u32;
+    fn timeEndPeriod(uperiod: u32) -> u32;
+}
+
+/// 再生中のみ Windows のタイマー分解能を 1ms へ引き上げ、
+/// 一時停止・待機・終了時に即時解除してアイドル電力を損なわない RAII ガード。
+#[derive(Default)]
+struct PlaybackTimerResolution {
+    active: bool,
+}
+
+impl PlaybackTimerResolution {
+    fn set_playing(&mut self, playing: bool) {
+        if self.active == playing {
+            return;
+        }
+        #[cfg(windows)]
+        // SAFETY: winmm の timeBeginPeriod / timeEndPeriod は対で呼ぶだけでメモリ安全性へ影響しない。
+        unsafe {
+            if playing {
+                if timeBeginPeriod(1) == 0 {
+                    self.active = true;
+                }
+            } else {
+                timeEndPeriod(1);
+                self.active = false;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            self.active = playing;
+        }
+    }
+}
+
+impl Drop for PlaybackTimerResolution {
+    fn drop(&mut self) {
+        self.set_playing(false);
+    }
 }
 
 impl PlayerWindowApp {
@@ -753,6 +798,7 @@ impl PlayerWindowApp {
             pending_mode_change: None,
             applied_geometry: None,
             modifiers: ModifiersState::empty(),
+            timer_resolution: PlaybackTimerResolution::default(),
         }
     }
 
@@ -1136,6 +1182,7 @@ fn window_wake_schedule(
     next_pts_seconds: Option<f64>,
     master_seconds: f64,
     speed: f64,
+    frame_interval: f64,
 ) -> WindowWakeSchedule {
     if !playing {
         return WindowWakeSchedule::Wait;
@@ -1146,7 +1193,11 @@ fn window_wake_schedule(
     let Some(pts_seconds) = next_pts_seconds else {
         return WindowWakeSchedule::Wait;
     };
-    let delay = ((pts_seconds - master_seconds) / speed.max(0.01)).max(0.0);
+    let tolerance = due_frame_tolerance(frame_interval);
+    if pts_seconds <= master_seconds + tolerance {
+        return WindowWakeSchedule::WakeAt(now);
+    }
+    let delay = ((pts_seconds - tolerance - master_seconds) / speed.max(0.01)).max(0.001);
     WindowWakeSchedule::WakeAt(now + Duration::from_secs_f64(delay))
 }
 
@@ -1227,6 +1278,7 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.link.is_shutdown() {
+            self.timer_resolution.set_playing(false);
             event_loop.exit();
             return;
         }
@@ -1255,15 +1307,25 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
             }
         }
         let step_pending = video.as_ref().is_some_and(|video| video.has_step_frame());
+        let frame_interval = video
+            .as_ref()
+            .map(|video| video.params().frame_interval())
+            .unwrap_or(1.0 / 30.0);
         let next_pts = video.and_then(|video| video.front_pts_seconds());
-        match window_wake_schedule(
+        let schedule = window_wake_schedule(
             Instant::now(),
             playing,
             step_pending,
             next_pts,
             master_seconds,
             speed,
-        ) {
+            frame_interval,
+        );
+        // 実際に次フレーム起床が必要な間だけ 1ms タイマーを有効化し、
+        // 一時停止・空キュー・--keep-open=no の EOF 待機では即時解除する。
+        self.timer_resolution
+            .set_playing(matches!(schedule, WindowWakeSchedule::WakeAt(_)));
+        match schedule {
             WindowWakeSchedule::Wait => event_loop.set_control_flow(ControlFlow::Wait),
             WindowWakeSchedule::WakeAt(deadline) => {
                 if deadline <= Instant::now() {
@@ -1429,12 +1491,13 @@ mod tests {
     #[test]
     fn p9d_window_001_paused_or_empty_queue_waits_without_timer_wakeup() {
         let now = Instant::now();
+        let interval = 1.0 / 60.0;
         assert_eq!(
-            window_wake_schedule(now, false, false, Some(1.0), 0.0, 1.0),
+            window_wake_schedule(now, false, false, Some(1.0), 0.0, 1.0, interval),
             WindowWakeSchedule::Wait
         );
         assert_eq!(
-            window_wake_schedule(now, true, false, None, 0.0, 1.0),
+            window_wake_schedule(now, true, false, None, 0.0, 1.0, interval),
             WindowWakeSchedule::Wait
         );
     }
@@ -1442,14 +1505,53 @@ mod tests {
     #[test]
     fn p9d_window_002_playing_frame_deadline_and_step_frame_are_scheduled() {
         let now = Instant::now();
+        let interval = 0.02;
         assert_eq!(
-            window_wake_schedule(now, true, true, None, 0.0, 1.0),
+            window_wake_schedule(now, true, true, None, 0.0, 1.0, interval),
             WindowWakeSchedule::WakeAt(now)
         );
+        // tolerance = 0.01s なので (0.21 - 0.01 - 0.0) / 2.0 = 0.10s
         assert_eq!(
-            window_wake_schedule(now, true, false, Some(0.2), 0.0, 2.0),
+            window_wake_schedule(now, true, false, Some(0.21), 0.0, 2.0, interval),
             WindowWakeSchedule::WakeAt(now + Duration::from_millis(100))
         );
+    }
+
+    #[test]
+    fn v41_pace_001_wake_schedule_matches_due_frame_tolerance_and_avoids_busy_spin() {
+        let now = Instant::now();
+        let interval = 1.0 / 60.0;
+        let tol = due_frame_tolerance(interval);
+        // select_due_frame が受理する境界内は即時再描画（0ms）になること
+        assert_eq!(
+            window_wake_schedule(now, true, false, Some(1.0), 1.0 - tol, 1.0, interval),
+            WindowWakeSchedule::WakeAt(now)
+        );
+        // 境界より 0.1ms 手前は 0ms スピンせず最低 1ms 待機すること
+        assert_eq!(
+            window_wake_schedule(
+                now,
+                true,
+                false,
+                Some(1.0),
+                1.0 - tol - 0.0001,
+                1.0,
+                interval
+            ),
+            WindowWakeSchedule::WakeAt(now + Duration::from_millis(1))
+        );
+        // 60fps で現在フレーム表示直後（next_pts = master + interval）は interval/2（約 8.33ms）で起床し、
+        // WASAPI 10ms 刻みや OS 揺らぎがあっても次々フレームと同時消費しない余白を確保すること
+        match window_wake_schedule(now, true, false, Some(interval), 0.0, 1.0, interval) {
+            WindowWakeSchedule::WakeAt(deadline) => {
+                let wait = deadline.duration_since(now);
+                assert!(
+                    wait >= Duration::from_millis(8) && wait <= Duration::from_millis(9),
+                    "60fps の次フレーム起床間隔は 約 8.33ms のはず: {wait:?}"
+                );
+            }
+            WindowWakeSchedule::Wait => panic!("再生中は WaitAt が返ること"),
+        }
     }
 
     #[test]

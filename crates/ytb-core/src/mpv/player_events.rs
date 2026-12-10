@@ -1,6 +1,8 @@
 //! mpv の IPC イベントポンプ、ロード失敗診断と自動再送、SponsorBlock スキップ処理。
 use super::error_diag::{self, PlaybackErrorKind, YtdlErrorBuffer, END_MARKER_WAIT};
-use super::player::{EndedSignal, MpvPlayer, RetryAttempt, SponsorState, PWM_TRANSITION_WAIT};
+use super::player::{
+    EndedSignal, LoadMeasureKind, MpvPlayer, RetryAttempt, SponsorState, PWM_TRANSITION_WAIT,
+};
 use super::player_args::video_aspect_of;
 use super::IpcEvent;
 use crate::model::{PlayStatus, PlayerAction};
@@ -132,6 +134,7 @@ pub(super) async fn event_pump(player: Arc<MpvPlayer>, mut rx: mpsc::Receiver<Ip
                         });
                         continue;
                     }
+                    player.clear_load_requested_at();
                     player.end_loading();
                     {
                         let mut st = lock(&player.state);
@@ -145,8 +148,22 @@ pub(super) async fn event_pump(player: Arc<MpvPlayer>, mut rx: mpsc::Receiver<Ip
                     // オープン完了として loadfile 猶予を終わらせる。
                     // 回復判定の基準時刻とループ連続エラー回数もここで更新する（仕様決定 BE・EA）
                     if crate::util::perf::enabled() {
-                        if let Some(ttff_ms) = player.take_play_requested_elapsed_ms() {
-                            crate::util::perf::log_mpv_file_loaded(player.instance_id(), ttff_ms);
+                        if let Some((kind, ttff_ms)) = player.take_load_requested_elapsed_ms() {
+                            match kind {
+                                LoadMeasureKind::Initial => {
+                                    crate::util::perf::log_mpv_file_loaded(
+                                        player.instance_id(),
+                                        ttff_ms,
+                                    );
+                                }
+                                LoadMeasureKind::QueueSwitch => {
+                                    crate::util::perf::log_queue_switch_loaded(
+                                        player.instance_id(),
+                                        ttff_ms,
+                                        "loadfile",
+                                    );
+                                }
+                            }
                         }
                     }
                     player.terminal.on_file_loaded();
@@ -159,6 +176,7 @@ pub(super) async fn event_pump(player: Arc<MpvPlayer>, mut rx: mpsc::Receiver<Ip
             IpcEvent::Disconnected => {
                 lock(&player.ytdl_errors).mark_disconnected();
                 player.notify_ytdl_signal();
+                player.clear_load_requested_at();
                 player.end_loading();
                 if !player.terminal.on_disconnect() {
                     continue;
@@ -242,6 +260,8 @@ async fn handle_load_error(player: Arc<MpvPlayer>, expected_gen: u64) {
         match player.try_begin_load_retry(expected_gen) {
             RetryAttempt::Stale => return,
             RetryAttempt::Scheduled(retry_gen) => {
+                // 自動再送は LOAD_RETRY_DELAY を含むため初回/切替 TTFF 計測対象から外す
+                player.clear_load_requested_at();
                 let p = player.clone();
                 tokio::spawn(async move { p.retry_failed_load(retry_gen, expected_gen).await });
                 return;
@@ -255,6 +275,7 @@ async fn handle_load_error(player: Arc<MpvPlayer>, expected_gen: u64) {
     if player.load_gen.load(Ordering::SeqCst) != expected_gen {
         return;
     }
+    player.clear_load_requested_at();
     player.end_loading();
     {
         let mut st = lock(&player.state);

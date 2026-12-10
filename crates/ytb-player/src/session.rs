@@ -55,6 +55,7 @@ const OBSERVABLE_PROPERTIES: &[&str] = &[
     "tone-mapping",
     "hdr-compute-peak",
     "hwdec",
+    "frame-drop-count",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,6 +196,8 @@ struct SessionCore {
     paused_for_cache: bool,
     generation: u64,
     last_time_pos: Option<f64>,
+    last_frame_drop_count: Option<u64>,
+    last_pixel_format: Option<&'static str>,
     fallback_base: f64,
     fallback_started: Instant,
     seek_seq: u64,
@@ -306,6 +309,8 @@ impl PlayerSession {
                 paused_for_cache: false,
                 generation: 0,
                 last_time_pos: None,
+                last_frame_drop_count: None,
+                last_pixel_format: None,
                 fallback_base: 0.0,
                 fallback_started: Instant::now(),
                 seek_seq: 0,
@@ -1003,6 +1008,14 @@ impl PlayerSession {
                 _ => SidSelection::Auto,
             };
             core.last_time_pos = None;
+            core.last_frame_drop_count = core
+                .video
+                .as_ref()
+                .map(|video| video.shared().dropped_frames());
+            core.last_pixel_format = core
+                .video
+                .as_ref()
+                .map(|video| video.shared().pixel_format());
             core.fallback_base = start;
             core.fallback_started = Instant::now();
         }
@@ -1032,6 +1045,7 @@ impl PlayerSession {
             "media-title",
             "video-params",
             "video-out-params",
+            "frame-drop-count",
             "track-list",
             "sid",
             "ab-loop-a",
@@ -1388,6 +1402,8 @@ impl PlayerSession {
             let cache_was_paused = core.paused_for_cache;
             core.paused_for_cache = false;
             core.last_time_pos = None;
+            core.last_frame_drop_count = None;
+            core.last_pixel_format = None;
             core.seek_in_progress = false;
             (
                 playback,
@@ -1474,6 +1490,10 @@ impl PlayerSession {
             "tone-mapping" => Some(Value::String(core.tone_mapping.as_mpv_name().to_string())),
             "hdr-compute-peak" => Some(Value::Bool(core.hdr_compute_peak)),
             "hwdec" => Some(Value::String(core.hwdec.as_mpv_name().to_string())),
+            "frame-drop-count" => core
+                .video
+                .as_ref()
+                .map(|video| serde_json::json!(video.shared().dropped_frames())),
             "video-params" | "video-out-params" => core.video.as_ref().map(|video| {
                 let params = video.shared().params();
                 let metadata = video.shared().color_metadata();
@@ -1484,7 +1504,7 @@ impl PlayerSession {
                     "dh": params.display_height().round() as u32,
                     "aspect": params.display_aspect_ratio(),
                     "fps": params.fps,
-                    "pixelformat": "yuv420p",
+                    "pixelformat": video.shared().pixel_format(),
                     "colormatrix": color_matrix_name(metadata.color_space),
                     "colorprimaries": if metadata.bt2020_primaries { "bt2020" } else { "unknown" },
                     "colortrc": transfer_name(metadata.transfer),
@@ -2290,7 +2310,9 @@ impl PlayerSession {
         let mut video_eof_generation = None;
         let mut retry_source = None;
         let mut cache_event = None;
-        let position = {
+        let mut frame_drop_event = None;
+        let mut pixel_format_changed = false;
+        let (position, time_pos_changed) = {
             let mut core = self.core.lock().expect("session core poisoned");
             if core.seek_in_progress {
                 return;
@@ -2367,23 +2389,55 @@ impl PlayerSession {
                 core.paused_for_cache = cache_paused;
                 cache_event = Some(Value::Bool(cache_paused));
             }
-            if core
+            if let Some(video) = core.video.as_ref() {
+                let shared = video.shared();
+                let drops = shared.dropped_frames();
+                if core.last_frame_drop_count != Some(drops) {
+                    core.last_frame_drop_count = Some(drops);
+                    frame_drop_event = Some(serde_json::json!(drops));
+                }
+                let pix = shared.pixel_format();
+                if core.last_pixel_format != Some(pix) {
+                    core.last_pixel_format = Some(pix);
+                    pixel_format_changed = true;
+                }
+            }
+            let time_pos_changed = !core
                 .last_time_pos
-                .is_some_and(|last| (last - position).abs() < 0.01)
+                .is_some_and(|last| (last - position).abs() < 0.01);
+            if !time_pos_changed
                 && video_eof_generation.is_none()
                 && cache_event.is_none()
+                && frame_drop_event.is_none()
+                && !pixel_format_changed
             {
                 return;
             }
-            core.last_time_pos = Some(position);
-            position
+            if time_pos_changed {
+                core.last_time_pos = Some(position);
+            }
+            (position, time_pos_changed)
         };
         let mut events = Vec::new();
         if let Some(value) = cache_event {
             events.extend(self.observer_events("paused-for-cache", value));
         }
-        events.extend(self.observer_events("time-pos", serde_json::json!(position)));
-        self.emit_events(events);
+        if let Some(value) = frame_drop_event {
+            events.extend(self.observer_events("frame-drop-count", value));
+        }
+        if pixel_format_changed {
+            for property in ["video-params", "video-out-params"] {
+                if let Some(value) = self.property_value(property) {
+                    events.extend(self.observer_events(property, value));
+                }
+            }
+        }
+        if time_pos_changed {
+            events.extend(self.observer_events("time-pos", serde_json::json!(position)));
+        }
+        if !events.is_empty() {
+            self.emit_events(events);
+        }
         if let Some(generation) = video_eof_generation {
             self.on_eof(generation, None);
         }
@@ -4275,5 +4329,191 @@ mod tests {
         );
         drop(core);
         session.stop_current_playback(false);
+    }
+
+    #[test]
+    fn v41_tel_001_frame_drop_count_none_when_idle_and_reports_dropped_frames_when_playing() {
+        let _decode_lock = FFMPEG_DECODE_TEST_LOCK.lock().unwrap();
+        let idle = session();
+        assert_eq!(idle.property_value("frame-drop-count"), None);
+        let idle_resp = idle.handle_command(
+            1,
+            CommandRequest {
+                command: vec![Value::from("get_property"), Value::from("frame-drop-count")],
+                request_id: Some(11),
+            },
+        );
+        assert_eq!(idle_resp.response.error, "property unavailable");
+
+        let (_temp, playing) = session_with_sar_video();
+        let video = {
+            let core = playing.core.lock().expect("session core poisoned");
+            core.video.clone().expect("video")
+        };
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while !video.shared().is_eof() {
+            assert!(
+                Instant::now() < deadline,
+                "video decoder が EOF へ達すること"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            playing.property_value("frame-drop-count"),
+            Some(Value::from(0))
+        );
+        // 末尾時刻へ進めて先行フレームをドロップさせる。
+        let _ = video.shared().take_due_frame(1.0);
+        let dropped = video.shared().dropped_frames();
+        assert!(dropped > 0, "先行フレームがドロップ加算されること");
+        let resp = playing.handle_command(
+            1,
+            CommandRequest {
+                command: vec![Value::from("get_property"), Value::from("frame-drop-count")],
+                request_id: Some(12),
+            },
+        );
+        assert_eq!(resp.response.error, "success");
+        assert_eq!(resp.response.data, Some(serde_json::json!(dropped)));
+
+        // observe_property 購読者にも frame-drop-count の変化通知が届くこと
+        let mut rx = playing.subscribe();
+        let obs = playing.handle_command(
+            1,
+            CommandRequest {
+                command: vec![
+                    Value::from("observe_property"),
+                    Value::from(91),
+                    Value::from("frame-drop-count"),
+                ],
+                request_id: Some(13),
+            },
+        );
+        assert_eq!(obs.response.error, "success");
+        assert!(obs.events.iter().any(|ev| match ev {
+            SessionEvent::Targeted { value, .. } => {
+                value["event"] == "property-change"
+                    && value["name"] == "frame-drop-count"
+                    && value["data"] == serde_json::json!(dropped)
+            }
+            _ => false,
+        }));
+        playing.emit_time_position_if_changed();
+        let mut observed_drop = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let SessionEvent::Targeted { value, .. } = ev {
+                if value["event"] == "property-change"
+                    && value["name"] == "frame-drop-count"
+                    && value["data"] == serde_json::json!(dropped)
+                {
+                    observed_drop = true;
+                }
+            }
+        }
+        assert!(
+            observed_drop,
+            "emit_time_position_if_changed が frame-drop-count の変化を observer へ通知すること"
+        );
+        playing.stop_current_playback(false);
+    }
+
+    #[test]
+    fn v41_tel_002_video_params_pixelformat_reflects_actual_frame_format() {
+        let _decode_lock = FFMPEG_DECODE_TEST_LOCK.lock().unwrap();
+        let (_temp, playing) = session_with_sar_video();
+        let video = {
+            let core = playing.core.lock().expect("session core poisoned");
+            core.video.clone().expect("video")
+        };
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while !video.shared().is_eof() {
+            assert!(
+                Instant::now() < deadline,
+                "video decoder が EOF へ達すること"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            playing.property_value("video-params").unwrap()["pixelformat"],
+            "yuv420p"
+        );
+        let mut rx = playing.subscribe();
+        for (id, prop) in [(92, "video-params"), (93, "video-out-params")] {
+            let obs = playing.handle_command(
+                1,
+                CommandRequest {
+                    command: vec![
+                        Value::from("observe_property"),
+                        Value::from(id),
+                        Value::from(prop),
+                    ],
+                    request_id: Some(id),
+                },
+            );
+            assert_eq!(obs.response.error, "success");
+        }
+        playing.emit_time_position_if_changed();
+        while rx.try_recv().is_ok() {}
+
+        let p010_frame = crate::model::TimedYuv420Frame::new(
+            0.5,
+            crate::model::Yuv420Frame::new_semi_planar(
+                4,
+                4,
+                10,
+                1,
+                1,
+                true,
+                vec![0u8; 4 * 4 * 2],
+                vec![0u8; 4 * 2 * 2],
+            ),
+        );
+        video.shared().present_step_frame(p010_frame);
+        for property in ["video-params", "video-out-params"] {
+            let value = playing.property_value(property).expect(property);
+            assert_eq!(value["pixelformat"], "p010le", "{property}: {value}");
+        }
+        playing.emit_time_position_if_changed();
+        let mut notified_props = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let SessionEvent::Targeted { value, .. } = ev {
+                if value["event"] == "property-change" && value["data"]["pixelformat"] == "p010le" {
+                    if let Some(name) = value["name"].as_str() {
+                        notified_props.push(name.to_string());
+                    }
+                }
+            }
+        }
+        assert!(
+            notified_props.contains(&"video-params".to_string())
+                && notified_props.contains(&"video-out-params".to_string()),
+            "pixelformat 更新時に video-params / video-out-params が再通知されること: {notified_props:?}"
+        );
+
+        let nv12_frame = crate::model::Yuv420Frame::new_semi_planar(
+            4,
+            4,
+            8,
+            1,
+            1,
+            false,
+            vec![0u8; 16],
+            vec![0u8; 8],
+        );
+        assert_eq!(nv12_frame.pixel_format_name(), "nv12");
+        let yuv10_frame = crate::model::Yuv420Frame::new_planar(
+            4,
+            4,
+            10,
+            1,
+            1,
+            false,
+            vec![0u8; 32],
+            vec![0u8; 8],
+            vec![0u8; 8],
+        );
+        assert_eq!(yuv10_frame.pixel_format_name(), "yuv420p10le");
+
+        playing.stop_current_playback(false);
     }
 }

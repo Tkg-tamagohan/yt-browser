@@ -19,8 +19,8 @@ use crate::hdr::{
     measure_peak_nits, HdrTransfer, VideoColorMetadata, VideoColorRange, YuvColorSpace,
 };
 use crate::model::{
-    normalized_sample_aspect_ratio, select_due_frame, FrameCache, HwDecodeMode, MediaInput,
-    TimedYuv420Frame, VideoParams, Yuv420Frame, Yuv420PlaneLayout,
+    normalized_sample_aspect_ratio, select_due_frame, yuv420_pixel_format_name, FrameCache,
+    HwDecodeMode, MediaInput, TimedYuv420Frame, VideoParams, Yuv420Frame, Yuv420PlaneLayout,
 };
 
 const VIDEO_QUEUE_CAPACITY: usize = 8;
@@ -636,6 +636,12 @@ fn open_hardware_decoder(
         .map_err(Into::into)
 }
 
+impl Yuv420OutputFormat {
+    fn pixel_format_name(self) -> &'static str {
+        yuv420_pixel_format_name(self.plane_layout, self.bit_depth)
+    }
+}
+
 fn open_video_decoder(
     parameters: ffmpeg::codec::Parameters,
     mode: HwDecodeMode,
@@ -643,10 +649,16 @@ fn open_video_decoder(
     for backend in hardware_candidates(mode) {
         match open_hardware_decoder(parameters.clone(), backend) {
             Ok(decoder) => {
+                tracing::info!(backend = backend.name(), "hwdec-copy backend enabled");
                 eprintln!("hwdec-copy backend enabled: {}", backend.name());
                 return Ok((decoder, true));
             }
             Err(error) => {
+                tracing::warn!(
+                    backend = backend.name(),
+                    error = %error,
+                    "hwdec-copy backend disabled after initialization failure; falling back"
+                );
                 eprintln!(
                     "hwdec-copy backend disabled after initialization failure: {}: {}",
                     backend.name(),
@@ -656,7 +668,15 @@ fn open_video_decoder(
         }
     }
     if mode == HwDecodeMode::ZeroCopyExperimental {
+        tracing::warn!("zero-copy hwdec is a separate experiment; using software decode");
         eprintln!("zero-copy hwdec is a separate experiment; using software decode");
+    } else if mode == HwDecodeMode::No {
+        tracing::info!("hwdec disabled by configuration; using software decode");
+    } else {
+        tracing::warn!(
+            mode = mode.as_mpv_name(),
+            "all hwdec candidates failed; falling back to software decode"
+        );
     }
     let mut context = ffmpeg::codec::context::Context::from_parameters(parameters)?;
     configure_software_decoder_threading(&mut context);
@@ -679,6 +699,7 @@ pub struct VideoPlaybackShared {
     step_frame: Mutex<Option<TimedYuv420Frame>>,
     last_presented: Mutex<Option<TimedYuv420Frame>>,
     color_metadata: Mutex<VideoColorMetadata>,
+    pixel_format: Mutex<&'static str>,
     decode_write: Mutex<u64>,
     hdr_compute_peak: AtomicBool,
     frame_arrival_notify: Mutex<Option<FrameArrivalNotify>>,
@@ -722,6 +743,7 @@ impl VideoPlaybackShared {
             step_frame: Mutex::new(None),
             last_presented: Mutex::new(None),
             color_metadata: Mutex::new(color_metadata),
+            pixel_format: Mutex::new("yuv420p"),
             decode_write: Mutex::new(0),
             hdr_compute_peak: AtomicBool::new(false),
             frame_arrival_notify: Mutex::new(None),
@@ -969,6 +991,7 @@ impl VideoPlaybackShared {
 
     /// コマ送りで提示するフレームを差し込む。次の take_due_frame で最優先される。
     pub fn present_step_frame(&self, frame: TimedYuv420Frame) {
+        *self.pixel_format.lock().expect("pixel format poisoned") = frame.frame.pixel_format_name();
         *self.step_frame.lock().expect("step frame poisoned") = Some(frame);
         self.notify_frame_arrival();
     }
@@ -1014,6 +1037,14 @@ impl VideoPlaybackShared {
 
     pub fn dropped_frames(&self) -> u64 {
         self.dropped_frames.load(Ordering::Acquire)
+    }
+
+    pub fn pixel_format(&self) -> &'static str {
+        *self.pixel_format.lock().expect("pixel format poisoned")
+    }
+
+    fn set_pixel_format(&self, pixel_format: &'static str) {
+        *self.pixel_format.lock().expect("pixel format poisoned") = pixel_format;
     }
 
     pub fn error(&self) -> Option<String> {
@@ -1091,6 +1122,7 @@ impl VideoPlaybackShared {
     }
 
     fn push_frame(&self, frame: TimedYuv420Frame) {
+        self.set_pixel_format(frame.frame.pixel_format_name());
         self.queue_bytes
             .fetch_add(frame.frame.plane_bytes() as u64, Ordering::AcqRel);
         self.frame_cache
@@ -1270,6 +1302,7 @@ impl VideoPlaybackHandle {
             sar_den,
         };
         let color_metadata = color_metadata_from_decoder(&decoder);
+        let initial_pixel_format = yuv420_output_format(decoder.format()).pixel_format_name();
         let prepared = PreparedVideoDecoder {
             decoder,
             hardware_copy,
@@ -1277,15 +1310,17 @@ impl VideoPlaybackHandle {
             time_base: stream.time_base,
             pts_origin_seconds: pts_origin_seconds.unwrap_or_else(|| demuxer.origin_seconds()),
         };
+        let shared = Arc::new(VideoPlaybackShared::with_frame_capacities(
+            params,
+            color_metadata,
+            cache_capacity_bytes,
+            forward_capacity_bytes,
+        ));
+        shared.set_pixel_format(initial_pixel_format);
         let handle = Self {
             demuxer,
             packet_stream,
-            shared: Arc::new(VideoPlaybackShared::with_frame_capacities(
-                params,
-                color_metadata,
-                cache_capacity_bytes,
-                forward_capacity_bytes,
-            )),
+            shared,
             task: Mutex::new(None),
             operation: Mutex::new(()),
             stopped: AtomicBool::new(false),
@@ -1566,6 +1601,10 @@ fn run_video_decoder(
         if let Err(error) = result {
             if !cancel.load(Ordering::Acquire) {
                 if prepared.hardware_copy && !hardware_output_started {
+                    tracing::warn!(
+                        error = %error,
+                        "hwdec-copy decode failed before first output; retrying with software decoder"
+                    );
                     eprintln!(
                         "hwdec-copy decode failed before first output; retrying with software decoder: {}",
                         error

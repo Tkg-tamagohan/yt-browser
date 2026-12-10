@@ -23,6 +23,7 @@ pub use devices::{list_audio_devices, list_audio_devices_for};
 pub(crate) use ipc::IpcClient;
 use ipc::{IpcError, IpcEvent};
 pub use manager::{HistoryChannelHint, PlayerManager, VideoEndHook, VideoStartHook};
+pub use player::FrameDropSnapshot;
 pub(crate) use player_events::event_pump_boxed;
 use thiserror::Error;
 
