@@ -793,6 +793,9 @@ impl ShellView {
         self.audio_devices_loaded = false;
         if should_refresh_audio {
             self.refresh_audio_devices(cx);
+        } else {
+            self.audio_devices_req = self.audio_devices_req.wrapping_add(1);
+            self.audio_devices_loading = false;
         }
         self.refresh_display_settings_after_lag(cx);
         self.refresh_shortcuts(cx);

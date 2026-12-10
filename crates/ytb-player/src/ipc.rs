@@ -763,4 +763,41 @@ mod tests {
             "サーバーが正常終了すること: {server_res:?}"
         );
     }
+
+    #[tokio::test]
+    async fn restricted_pipe_connect_returns_error_no_data_on_pre_connect_probe_drop_and_recovers()
+    {
+        const ERROR_NO_DATA: i32 = 232;
+        let sddl = super::current_user_sddl().expect("現ユーザー SDDL 取得に成功すること");
+        let pipe_name = format!(
+            r"\\.\pipe\ytb-player-232-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let first = super::create_restricted_pipe_server(&pipe_name, &sddl, true).unwrap();
+
+        // ConnectNamedPipe (connect().await) の前に同期で open -> 即 drop する。
+        // 環境・Tokio バージョンにより Ok(()) または ERROR_NO_DATA (232) が返り得るが、
+        // いずれの場合も次インスタンス生成＋旧ハンドル破棄で本クライアントを受理できること。
+        drop(ClientOptions::new().open(&pipe_name).unwrap());
+        if let Err(err) = first.connect().await {
+            assert_eq!(err.raw_os_error(), Some(ERROR_NO_DATA));
+        }
+
+        // 復帰手順: 旧ハンドル保持中に次インスタンスを先に生成してから旧ハンドルを破棄する
+        let next = super::create_restricted_pipe_server(&pipe_name, &sddl, false).unwrap();
+        drop(first);
+
+        let client = tokio::spawn({
+            let pipe_name = pipe_name.clone();
+            async move { ClientOptions::new().open(pipe_name) }
+        });
+        next.connect()
+            .await
+            .expect("復帰後の次パイプインスタンスで本クライアントを受理すること");
+        client.await.unwrap().expect("本クライアントが開けること");
+    }
 }
