@@ -45,7 +45,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory2, IDXGIOutput6, IDXGISwapChain3,
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory2, IDXGIOutput6, IDXGISwapChain3,
     DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
     DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_SCALING_STRETCH,
     DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT, DXGI_SWAP_CHAIN_DESC1,
@@ -421,10 +421,30 @@ struct PlaneResources {
     texture_uploads: u64,
 }
 
+/// 非ブロッキング GPU ピーク輝度計測の返却値。
+/// - `exact_for_frame`: 呼び出し対象フレーム（`frame_id` と `timeline_generation` 一致）の計測結果。
+///   フレームキャッシュ（`TimedYuv420Frame::set_measured_peak_nits`）にはこの値のみを書き込む。
+/// - `display_peak_nits`: 今回描画に使う表示用ピーク値。対象フレーム自身が完了していれば `exact_for_frame`、
+///   未完了なら同一世代内の直近完了値（連続再生時の 1 フレーム遅延近似）を返す。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AsyncPeakMeasurement {
+    pub exact_for_frame: Option<f64>,
+    pub display_peak_nits: Option<f64>,
+}
+
+#[derive(Clone, Copy)]
+struct PendingPeakReadback {
+    metadata: VideoColorMetadata,
+    bit_depth: u8,
+    frame_id: u64,
+    timeline_generation: (u64, u64),
+}
+
 struct PeakAsyncReadbackState {
     write_slot: usize,
-    pending: [Option<(VideoColorMetadata, u8)>; 2],
+    pending: [Option<PendingPeakReadback>; 2],
     last_peak_nits: Option<f64>,
+    last_generation: Option<(u64, u64)>,
 }
 
 /// D3D11 単一デバイス上でオフスクリーン描画と DXGI Flip-Model 窓描画を担う描画器。
@@ -777,6 +797,7 @@ impl GpuYuvRenderer {
                 write_slot: 0,
                 pending: [None, None],
                 last_peak_nits: None,
+                last_generation: None,
             }),
             last_uniform_bytes: Mutex::new(None),
             last_array_cb: Mutex::new(None),
@@ -838,31 +859,44 @@ impl GpuYuvRenderer {
 
     /// 連続再生の描画ループ向け: 2 スロットのピンポンステージングバッファと
     /// `D3D11_MAP_FLAG_DO_NOT_WAIT` で 1 フレーム遅延の非ブロッキングピーク輝度計測を行う。
-    /// `device_lock` 保持中の GPU 完了待ちストールを回避する。
+    /// `device_lock` 保持中の GPU 完了待ちストールを回避しつつ、
+    /// `frame_id` と `timeline_generation`（再生世代・シーク世代）で完了結果を紐付けることで
+    /// シーク直後や一時停止中に別シーンのピーク値がフレームキャッシュへ固定されるのを防ぐ。
     pub fn measure_gpu_peak_nits_async(
         &self,
         frame: &Yuv420Frame,
         metadata: &VideoColorMetadata,
-    ) -> Option<f64> {
+        frame_id: u64,
+        timeline_generation: (u64, u64),
+    ) -> AsyncPeakMeasurement {
         if !metadata.is_hdr() {
-            return None;
+            return AsyncPeakMeasurement::default();
         }
-        let gpu = frame
+        let Some(gpu) = frame
             .gpu_frame
             .as_ref()
-            .and_then(|handle| handle.as_any().downcast_ref::<D3d11ZeroCopyFrame>())?;
+            .and_then(|handle| handle.as_any().downcast_ref::<D3d11ZeroCopyFrame>())
+        else {
+            return AsyncPeakMeasurement::default();
+        };
         let _guard = self.device_lock.lock();
         let mut state = self
             .peak_async_state
             .lock()
             .expect("d3d11 peak async state poisoned");
+        if state.last_generation != Some(timeline_generation) {
+            // シークまたはファイル切替で世代が変わったら旧世代の近似ピーク値を破棄する。
+            state.last_peak_nits = None;
+            state.last_generation = Some(timeline_generation);
+        }
         let write_idx = state.write_slot;
         let read_idx = 1 - write_idx;
         let mut still_drawing = false;
+        let mut exact_for_frame = None;
         // 古いスロット（write_idx = 2 フレーム前）→ 新しいスロット（read_idx = 1 フレーム前）の順で
         // 非ブロッキング回収し、両方完了していても常に最新フレームのピーク値が last_peak_nits に残るようにする。
         for idx in [write_idx, read_idx] {
-            if let Some((prev_meta, prev_bit_depth)) = state.pending[idx] {
+            if let Some(pending) = state.pending[idx] {
                 unsafe {
                     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                     if self
@@ -879,10 +913,15 @@ impl GpuYuvRenderer {
                         let value = *(mapped.pData as *const u32);
                         self.context.Unmap(&self.peak_async_staging_bufs[idx], 0);
                         state.pending[idx] = None;
-                        if let Some(nits) =
-                            quantized_peak_to_nits(value, &prev_meta, prev_bit_depth)
-                        {
-                            state.last_peak_nits = Some(nits);
+                        if pending.timeline_generation == timeline_generation {
+                            if let Some(nits) =
+                                quantized_peak_to_nits(value, &pending.metadata, pending.bit_depth)
+                            {
+                                state.last_peak_nits = Some(nits);
+                                if pending.frame_id == frame_id {
+                                    exact_for_frame = Some(nits);
+                                }
+                            }
                         }
                     } else {
                         still_drawing = true;
@@ -894,15 +933,30 @@ impl GpuYuvRenderer {
             // Present を伴わないヘッドレス呼び出しでもコマンドが GPU へ確実に送信されるよう非同期 Flush する。
             unsafe { self.context.Flush() };
         }
-        if state.pending[write_idx].is_none()
+        let already_in_flight = state.pending.iter().any(|slot| {
+            slot.is_some_and(|pending| {
+                pending.frame_id == frame_id && pending.timeline_generation == timeline_generation
+            })
+        });
+        if exact_for_frame.is_none()
+            && !already_in_flight
+            && state.pending[write_idx].is_none()
             && self
                 .dispatch_peak_compute_locked(frame, gpu, &self.peak_async_staging_bufs[write_idx])
                 .is_some()
         {
-            state.pending[write_idx] = Some((*metadata, frame.bit_depth));
+            state.pending[write_idx] = Some(PendingPeakReadback {
+                metadata: *metadata,
+                bit_depth: frame.bit_depth,
+                frame_id,
+                timeline_generation,
+            });
             state.write_slot = read_idx;
         }
-        state.last_peak_nits
+        AsyncPeakMeasurement {
+            exact_for_frame,
+            display_peak_nits: exact_for_frame.or(state.last_peak_nits),
+        }
     }
 
     fn dispatch_peak_compute_locked(
@@ -1553,7 +1607,7 @@ fn create_d3d11_device(
     }
 
     // 既定ハードウェア → WARP ヘッドレスフォールバック（Windows CI 対応）
-    for (driver_type, is_warp, flags, has_video) in [
+    for (driver_type, fallback_is_warp, flags, has_video) in [
         (D3D_DRIVER_TYPE_HARDWARE, false, flags_with_video, true),
         (
             D3D_DRIVER_TYPE_HARDWARE,
@@ -1569,13 +1623,27 @@ fn create_d3d11_device(
         ),
     ] {
         if let Ok((dev, ctx)) = try_create_device(None, driver_type, flags, &feature_levels) {
+            // Microsoft Basic Render Driver 上で D3D_DRIVER_TYPE_HARDWARE が成功した場合も
+            // DXGI アダプタ属性から実際の LUID とソフトウェアフラグを検査して is_warp を確定する。
+            let (luid, is_software) =
+                inspect_device_adapter(&dev).unwrap_or((LUID::default(), fallback_is_warp));
+            let is_warp = fallback_is_warp || is_software;
             let zc = device_supports_zero_copy(&dev, is_warp, has_video);
-            return Ok((dev, ctx, LUID::default(), is_warp, zc));
+            return Ok((dev, ctx, luid, is_warp, zc));
         }
     }
     Err(YtbError::Render(
         "D3D11 デバイス（Hardware / WARP とも）を作成できません".into(),
     ))
+}
+
+fn inspect_device_adapter(device: &ID3D11Device) -> Option<(LUID, bool)> {
+    let dxgi_device: IDXGIDevice = device.cast().ok()?;
+    let adapter = unsafe { dxgi_device.GetAdapter() }.ok()?;
+    let adapter1: IDXGIAdapter1 = adapter.cast().ok()?;
+    let desc = unsafe { adapter1.GetDesc1() }.ok()?;
+    let is_software = (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0;
+    Some((desc.AdapterLuid, is_software))
 }
 
 fn try_create_device(

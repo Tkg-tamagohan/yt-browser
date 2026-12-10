@@ -1001,6 +1001,7 @@ impl PlayerSession {
             core.streaming_audio = streaming_audio;
             if let Some(video) = &video {
                 video.shared().set_frame_cache_enabled(false);
+                video.shared().clear_frame_cache();
             }
             core.video = video;
             core.paused_for_cache = paused_for_cache(&core);

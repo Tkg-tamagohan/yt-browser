@@ -85,7 +85,7 @@ PLAYER_DOMAIN_TESTS: dict[str, tuple[str, ...]] = {
     "render": ("phase0_pipeline", "phase2_video", "phase7_hdr", "phase10_zero_copy"),
     "hdr": ("phase7_hdr",),
     "subtitle": ("phase5_subtitles",),
-    "window": ("phase2_video", "phase4_playback", "phase9_cli_ipc"),
+    "window": ("phase2_video", "phase4_playback", "phase9_cli_ipc", "phase10_zero_copy"),
     "ytdl": ("phase3_streams", "phase3_real_youtube", "phase9_cli_ipc"),
 }
 

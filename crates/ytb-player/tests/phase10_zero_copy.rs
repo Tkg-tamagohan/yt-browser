@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -112,6 +113,13 @@ fn v42_zc_001_single_device_zero_copy_or_multistage_fallback_decodes_first_keyfr
         std::thread::sleep(Duration::from_millis(5));
     }
     let frame = first_frame.expect("ゼロコピーまたは多段退避で先頭キーフレームが復号されること");
+    #[cfg(windows)]
+    if renderer.shared_device_context().supports_zero_copy() {
+        assert!(
+            frame.frame.is_gpu_zero_copy(),
+            "ゼロコピー対応デバイスでは起動先頭フレームが GPU ゼロコピー経路で復号されること"
+        );
+    }
     let rgba = renderer.render_offscreen(&frame.frame).unwrap();
     assert_eq!(rgba.width, 320);
     assert_eq!(rgba.height, 180);
@@ -126,6 +134,20 @@ fn v42_zc_001_single_device_zero_copy_or_multistage_fallback_decodes_first_keyfr
 }
 
 #[cfg(windows)]
+fn supports_planar_format(
+    device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+) -> bool {
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_FORMAT_SUPPORT_SHADER_SAMPLE, D3D11_FORMAT_SUPPORT_TEXTURE2D,
+    };
+    let required = (D3D11_FORMAT_SUPPORT_TEXTURE2D.0 | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE.0) as u32;
+    unsafe { device.CheckFormatSupport(format) }
+        .map(|flags| (flags & required) == required)
+        .unwrap_or(false)
+}
+
+#[cfg(windows)]
 #[test]
 fn v42_zc_002_ring_slot_never_overwrites_in_use_slot_and_unblocks_within_100ms_on_cancel() {
     use windows::Win32::Graphics::Direct3D11::{
@@ -136,6 +158,9 @@ fn v42_zc_002_ring_slot_never_overwrites_in_use_slot_and_unblocks_within_100ms_o
 
     let renderer = GpuYuvRenderer::new_headless().unwrap();
     let shared_ctx = renderer.shared_device_context();
+    if !supports_planar_format(shared_ctx.device(), DXGI_FORMAT_NV12) {
+        return;
+    }
 
     let desc = D3D11_TEXTURE2D_DESC {
         Width: 64,
@@ -372,6 +397,9 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
     // 併せて検証する。CI のヘッドレス WARP では planar NV12 Texture2DArray の非 0 スライス UV SRV が
     // 0 返却となるため slice=0 で uv_max クランプと cs_5_0 ピーク計測を検証する。
     let test_slice = if renderer.is_warp() { 0_u32 } else { 1_u32 };
+    if !supports_planar_format(shared_ctx.device(), DXGI_FORMAT_NV12) {
+        return;
+    }
     // 1. Padded NV12 Texture2DArray (64x64 allocated, 64x60 visible; rows 60..64 are bright magenta).
     let tex_w = 64_u32;
     let tex_h = 64_u32;
@@ -478,6 +506,9 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
     }
 
     // 2. 10-bit P010 Texture2DArray: test cs_5_0 measure_gpu_peak_nits on DirectArraySlice and RingSlot.
+    if !supports_planar_format(shared_ctx.device(), DXGI_FORMAT_P010) {
+        return;
+    }
     let visible_peak_code = 700_u16 << 6;
     let padding_bright_code = 940_u16 << 6;
     let base_code = 64_u16 << 6;
@@ -535,9 +566,16 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
             row.fill(512_u16 << 6);
         }
         shared_ctx.context().Unmap(&staging_p010, 0);
-        shared_ctx
-            .context()
-            .CopySubresourceRegion(&p010_tex, 1, 0, 0, 0, &staging_p010, 0, None);
+        shared_ctx.context().CopySubresourceRegion(
+            &p010_tex,
+            test_slice,
+            0,
+            0,
+            0,
+            &staging_p010,
+            0,
+            None,
+        );
     }
 
     let hdr_meta = VideoColorMetadata {
@@ -555,7 +593,7 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
 
     // DirectArraySlice (cs_peak_array_main)
     let p010_srvs = shared_ctx
-        .create_direct_array_srvs(&p010_tex, 1, true)
+        .create_direct_array_srvs(&p010_tex, test_slice, true)
         .unwrap();
     let direct_p010 = Arc::new(D3d11ZeroCopyFrame::from_direct_array_slice(
         &p010_tex,
@@ -576,7 +614,7 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
     let mut ring = D3d11ZeroCopyRing::new(shared_ctx);
     let cancel = AtomicBool::new(false);
     let ring_p010 = ring
-        .copy_from_array_slice(&p010_tex, 1, tex_w, vis_h, true, &cancel)
+        .copy_from_array_slice(&p010_tex, test_slice, tex_w, vis_h, true, &cancel)
         .unwrap()
         .expect("P010 RingSlot を取得できること");
     let gpu_p010_ring = Yuv420Frame::new_gpu(tex_w, vis_h, 10, 1, 1, true, ring_p010);
@@ -589,50 +627,136 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
     );
 
     // 2 スロットピンポン非ブロッキング計測（measure_gpu_peak_nits_async）が
-    // 数フレーム以内に完了済みスロットを回収して同一ピーク輝度を返すこと。
-    let mut async_peak = None;
+    // 同一 frame_id・世代の完了済みスロットを exact_for_frame として回収すること。
+    let gen0 = (1_u64, 1_u64);
+    let bright_frame_id = 101_u64;
+    let mut async_exact = None;
     for _ in 0..20 {
-        async_peak = renderer.measure_gpu_peak_nits_async(&gpu_p010_ring, &hdr_meta);
-        if async_peak.is_some() {
+        let m =
+            renderer.measure_gpu_peak_nits_async(&gpu_p010_ring, &hdr_meta, bright_frame_id, gen0);
+        if m.exact_for_frame.is_some() {
+            async_exact = m.exact_for_frame;
             break;
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-    let async_peak =
-        async_peak.expect("measure_gpu_peak_nits_async が非ブロッキングでピーク輝度を回収すること");
+    let async_peak = async_exact
+        .expect("measure_gpu_peak_nits_async が非ブロッキングで対象フレームの exact ピーク輝度を回収すること");
     assert!(
         (async_peak - expected_nits).abs() / expected_nits < 0.01,
         "非ブロッキング計測ピーク輝度が期待値と一致すること: got={async_peak}, expected={expected_nits}"
     );
 
-    // 2 スロット双方が同時完了した際、古いスロット（bright）より新しいスロット（dim = slice 0）が
-    // 優先されて last_peak_nits に反映されること。
+    // 暗色（base_code のみ）の別テクスチャを test_slice へ用意し、WARP でも非 0 スライスを参照しないようにする。
+    let mut p010_dim_tex = None;
+    unsafe {
+        let shared_for_dim = renderer.shared_device_context();
+        shared_for_dim
+            .device()
+            .CreateTexture2D(&p010_desc, None, Some(&mut p010_dim_tex))
+            .unwrap();
+        let p010_dim_tex = p010_dim_tex.as_ref().unwrap();
+        let _lock = shared_for_dim.device_lock().lock();
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        shared_for_dim
+            .context()
+            .Map(&staging_p010, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))
+            .unwrap();
+        let pitch = mapped.RowPitch as usize;
+        let base = mapped.pData as *mut u8;
+        for y in 0..tex_h as usize {
+            let row =
+                std::slice::from_raw_parts_mut(base.add(y * pitch) as *mut u16, tex_w as usize);
+            row.fill(base_code);
+        }
+        shared_for_dim.context().Unmap(&staging_p010, 0);
+        shared_for_dim.context().CopySubresourceRegion(
+            p010_dim_tex,
+            test_slice,
+            0,
+            0,
+            0,
+            &staging_p010,
+            0,
+            None,
+        );
+    }
+    let p010_dim_tex = p010_dim_tex.unwrap();
     let ring_p010_dim = ring
-        .copy_from_array_slice(&p010_tex, 0, tex_w, vis_h, true, &cancel)
+        .copy_from_array_slice(&p010_dim_tex, test_slice, tex_w, vis_h, true, &cancel)
         .unwrap()
         .expect("P010 dim RingSlot を取得できること");
     let gpu_p010_dim = Yuv420Frame::new_gpu(tex_w, vis_h, 10, 1, 1, true, ring_p010_dim);
-    // 先行ループで投入済みのスロットを完了させてから、新しい 2 スロット（bright → dim）を連続投入する。
-    let shared_for_flush = renderer.shared_device_context();
-    unsafe {
-        let _lock = shared_for_flush.device_lock().lock();
-        shared_for_flush.context().Flush();
-    }
-    std::thread::sleep(Duration::from_millis(20));
-    let _ = renderer.measure_gpu_peak_nits_async(&gpu_p010_ring, &hdr_meta);
-    let _ = renderer.measure_gpu_peak_nits_async(&gpu_p010_dim, &hdr_meta);
-    // Present 相当の Flush で両スロットを GPU へ送信し、同時完了させる。
-    unsafe {
-        let _lock = shared_for_flush.device_lock().lock();
-        shared_for_flush.context().Flush();
-    }
-    std::thread::sleep(Duration::from_millis(20));
-    let latest_peak = renderer
-        .measure_gpu_peak_nits_async(&gpu_p010_dim, &hdr_meta)
-        .expect("同時完了時に最新スロットのピーク輝度が返ること");
+
+    // (A) 同一世代で別フレーム（dim_frame_id）を描画した初回は、前の bright 値が
+    // display_peak_nits（連続再生用 1 フレーム遅延近似）に返っても exact_for_frame には入らないこと。
+    let dim_frame_id = 102_u64;
+    let first_dim =
+        renderer.measure_gpu_peak_nits_async(&gpu_p010_dim, &hdr_meta, dim_frame_id, gen0);
+    assert_eq!(
+        first_dim.exact_for_frame, None,
+        "別フレームの完了済みピーク値が新フレームの exact_for_frame に混入しないこと"
+    );
     assert!(
-        latest_peak < 1.0,
-        "新しいスロット（dim）のピーク輝度が古いスロット（bright）で上書きされないこと: got={latest_peak}"
+        first_dim
+            .display_peak_nits
+            .is_some_and(|n| (n - expected_nits).abs() / expected_nits < 0.01),
+        "同一世代の連続再生近似値 display_peak_nits は直近完了値を維持すること: {first_dim:?}"
+    );
+    // 同じ dim フレームを再描画し続けると、自身の計測完了時に exact_for_frame が dim (< 1.0 nits) で確定すること。
+    let mut dim_exact = None;
+    for _ in 0..20 {
+        let m = renderer.measure_gpu_peak_nits_async(&gpu_p010_dim, &hdr_meta, dim_frame_id, gen0);
+        if m.exact_for_frame.is_some() {
+            dim_exact = m.exact_for_frame;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let dim_exact = dim_exact.expect("dim フレーム自身の exact_for_frame が回収されること");
+    assert!(
+        dim_exact < 1.0,
+        "dim フレーム自身のピーク輝度が 1.0 nits 未満であること: got={dim_exact}"
+    );
+
+    // (B) シーク世代変更時（一時停止中の高輝度→暗部シーク想定）:
+    // 旧世代の bright 完了値が残っていても、新世代の初回呼び出しでは display_peak_nits / exact_for_frame
+    // の双方に旧世代値が持ち越されず、後続再描画で新世代の dim 値が exact_for_frame として回収されること。
+    let mut bright_again = None;
+    for _ in 0..20 {
+        let m = renderer.measure_gpu_peak_nits_async(&gpu_p010_ring, &hdr_meta, 103, gen0);
+        if m.exact_for_frame.is_some() {
+            bright_again = m.exact_for_frame;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(bright_again.is_some_and(|n| n > 100.0));
+
+    let gen1 = (1_u64, 2_u64);
+    let after_seek = renderer.measure_gpu_peak_nits_async(&gpu_p010_dim, &hdr_meta, 201, gen1);
+    assert_eq!(
+        after_seek.exact_for_frame, None,
+        "シーク直後の初回描画で旧世代値が exact_for_frame に入らないこと"
+    );
+    assert_eq!(
+        after_seek.display_peak_nits, None,
+        "シーク世代変更時は旧世代の display_peak_nits も持ち越さないこと"
+    );
+    let mut after_seek_exact = None;
+    for _ in 0..20 {
+        let m = renderer.measure_gpu_peak_nits_async(&gpu_p010_dim, &hdr_meta, 201, gen1);
+        if m.exact_for_frame.is_some() {
+            after_seek_exact = m.exact_for_frame;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let after_seek_exact = after_seek_exact
+        .expect("シーク後の再描画で移動先フレームの exact_for_frame が回収されること");
+    assert!(
+        after_seek_exact < 1.0,
+        "シーク先 dim フレームのピーク輝度が 1.0 nits 未満であること: got={after_seek_exact}"
     );
 }
 

@@ -32,6 +32,7 @@ use crate::render::{
 pub(crate) const VIDEO_QUEUE_CAPACITY_CPU: usize = 3;
 const VIDEO_QUEUE_CAPACITY_TINY_CPU: usize = 8;
 const TINY_VIDEO_PIXEL_THRESHOLD: u64 = 640 * 360;
+#[cfg(windows)]
 pub(crate) const VIDEO_QUEUE_CAPACITY_ZERO_COPY: usize = 2;
 
 fn cpu_video_queue_capacity(params: VideoParams) -> usize {
@@ -1177,7 +1178,7 @@ impl VideoPlaybackShared {
             .expect("video color metadata poisoned") = metadata;
     }
 
-    fn decode_generation(&self) -> u64 {
+    pub(crate) fn decode_generation(&self) -> u64 {
         *self
             .decode_write
             .lock()
@@ -1803,6 +1804,11 @@ impl VideoPlaybackHandle {
             queue_capacity,
         ));
         shared.set_pixel_format(initial_pixel_format);
+        // ゼロコピー有効時はデコーダ起動前から逆コマ送りキャッシュを無効化し、
+        // 起動直後の先頭フレーム群が CPU 転記経路へ迂回する競合窓を防ぐ。
+        if prepared.zero_copy.is_some() {
+            shared.set_frame_cache_enabled(false);
+        }
         let handle = Self {
             demuxer,
             packet_stream,
@@ -1860,6 +1866,11 @@ impl VideoPlaybackHandle {
             cpu_video_queue_capacity(params),
         ));
         shared.set_pixel_format(initial_pixel_format);
+        // ゼロコピー有効時はデコーダ起動前から逆コマ送りキャッシュを無効化し、
+        // 起動直後の先頭フレーム群が CPU 転記経路へ迂回する競合窓を防ぐ。
+        if prepared.zero_copy.is_some() {
+            shared.set_frame_cache_enabled(false);
+        }
         let handle = Self {
             demuxer,
             packet_stream,
@@ -2341,7 +2352,7 @@ fn convert_decoded_video_frame(
         }
         #[cfg(not(windows))]
         {
-            let _ = force_cpu;
+            let _ = (shared, force_cpu);
             false
         }
     };
@@ -2430,6 +2441,26 @@ unsafe fn copy_reused_transfer_scalar_props(
     (*dst_ptr).chroma_location = (*src_ptr).chroma_location;
 }
 
+fn record_skipped_seek_frame(
+    shared: &VideoPlaybackShared,
+    seek_edge: &mut SeekEdgeFrame,
+    prior_metadata: VideoColorMetadata,
+    frame_metadata: VideoColorMetadata,
+    pts_seconds: f64,
+    decoded: Video,
+    generation: u64,
+) {
+    if frame_metadata != prior_metadata {
+        shared.update_color_metadata_for_generation(frame_metadata, generation);
+    }
+    seek_edge.latest_skipped = None;
+    seek_edge.latest_skipped_raw = Some(SkippedRawFrame {
+        pts_seconds,
+        metadata: frame_metadata,
+        decoded,
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn drain_video_frames(
     decoder: &mut ffmpeg::decoder::Video,
@@ -2478,13 +2509,20 @@ fn drain_video_frames(
                 let will_skip_before_start = pts_seconds + frame_duration < timeline.start_seconds;
                 // 通常シークのスキップ対象 GOP フレームでは GPU コピー・CPU 読み戻し・色変換を行わず、
                 // EOF フォールバック用の未変換フレーム 1 枚だけを保持してシーク遅延とロック競合を防ぐ。
+                // ただし先行フレームにのみ付随する HDR 輝度情報（MaxCLL 等）が後続表示フレームへ
+                // 引き継がれるよう、色メタデータの更新だけは現行世代の共有状態へ反映する。
                 if will_skip_before_start && !cache_leading_frames {
-                    seek_edge.latest_skipped = None;
-                    seek_edge.latest_skipped_raw = Some(SkippedRawFrame {
-                        pts_seconds,
-                        metadata: frame_metadata,
-                        decoded,
-                    });
+                    if !cancel.load(Ordering::Acquire) {
+                        record_skipped_seek_frame(
+                            shared,
+                            seek_edge,
+                            prior_metadata,
+                            frame_metadata,
+                            pts_seconds,
+                            decoded,
+                            generation,
+                        );
+                    }
                     continue;
                 }
                 let use_zero_copy_for_frame = {
@@ -3084,5 +3122,83 @@ mod tests {
         }
         assert!(cache.is_empty());
         assert_eq!(Arc::strong_count(&handle), 1);
+    }
+
+    #[test]
+    fn v42_zc_010_skipped_seek_frame_propagates_hdr_metadata_to_shared() {
+        ffmpeg::init().expect("ffmpeg init");
+        let initial_meta = VideoColorMetadata {
+            color_space: YuvColorSpace::Bt2020,
+            transfer: HdrTransfer::Pq,
+            bt2020_primaries: true,
+            ..VideoColorMetadata::default()
+        };
+        let shared = VideoPlaybackShared::new(
+            VideoParams {
+                width: 64,
+                height: 64,
+                fps: 30.0,
+                sar_num: 1,
+                sar_den: 1,
+            },
+            initial_meta,
+        );
+        let current_gen = shared.decode_generation();
+
+        // シーク先行フレーム（表示時刻より前）のみに MaxCLL=4000 / MaxFALL=1000 が付いている場合
+        let mut leading = Video::new(Pixel::YUV420P, 64, 64);
+        unsafe {
+            let sd = ffmpeg::ffi::av_frame_new_side_data(
+                leading.as_mut_ptr(),
+                ffmpeg::ffi::AVFrameSideDataType::AV_FRAME_DATA_CONTENT_LIGHT_LEVEL,
+                8,
+            );
+            assert!(!sd.is_null());
+            let bytes = std::slice::from_raw_parts_mut((*sd).data, 8);
+            bytes[0..4].copy_from_slice(&4000_u32.to_ne_bytes());
+            bytes[4..8].copy_from_slice(&1000_u32.to_ne_bytes());
+        }
+        let prior_meta = shared.color_metadata();
+        let mut leading_meta = color_metadata_from_frame(&leading, prior_meta);
+        let (mastering, max_cll, max_fall) = frame_hdr_side_data(&leading);
+        leading_meta.merge_side_data(mastering, max_cll, max_fall);
+        assert_eq!(leading_meta.max_cll, Some(4000));
+        assert_eq!(leading_meta.max_fall, Some(1000));
+
+        // 旧世代からのスキップフレームは共有状態を上書きしないこと
+        let mut stale_edge = SeekEdgeFrame::default();
+        let stale_frame = Video::new(Pixel::YUV420P, 64, 64);
+        record_skipped_seek_frame(
+            &shared,
+            &mut stale_edge,
+            prior_meta,
+            leading_meta,
+            0.1,
+            stale_frame,
+            current_gen.wrapping_add(1),
+        );
+        assert_eq!(shared.color_metadata().max_cll, None);
+
+        // 現行世代のスキップフレームは共有状態へ HDR メタデータを反映すること
+        let mut seek_edge = SeekEdgeFrame::default();
+        record_skipped_seek_frame(
+            &shared,
+            &mut seek_edge,
+            prior_meta,
+            leading_meta,
+            0.2,
+            leading,
+            current_gen,
+        );
+        assert_eq!(shared.color_metadata().max_cll, Some(4000));
+        assert_eq!(shared.color_metadata().max_fall, Some(1000));
+
+        // 後続の表示フレームに MaxCLL が無くても先行フレームの 4000 nit を引き継ぐこと
+        let display_frame = Video::new(Pixel::YUV420P, 64, 64);
+        let mut display_meta = color_metadata_from_frame(&display_frame, shared.color_metadata());
+        let (m2, cll2, fall2) = frame_hdr_side_data(&display_frame);
+        display_meta.merge_side_data(m2, cll2, fall2);
+        assert_eq!(display_meta.max_cll, Some(4000));
+        assert_eq!(display_meta.max_fall, Some(1000));
     }
 }

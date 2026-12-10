@@ -961,10 +961,13 @@ impl FrameCache {
     }
 }
 
+static NEXT_TIMED_FRAME_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// PTS を付けた YUV420 映像フレーム。
 /// HDR ピーク実測値だけは clone 間で共有し、表示対象になった最初の 1 回だけ計算する。
 #[derive(Debug, Clone)]
 pub struct TimedYuv420Frame {
+    frame_id: u64,
     pub pts_seconds: f64,
     pub frame: Yuv420Frame,
     measured_peak_nits: Arc<Mutex<Option<Option<f64>>>>,
@@ -972,11 +975,18 @@ pub struct TimedYuv420Frame {
 
 impl TimedYuv420Frame {
     pub fn new(pts_seconds: f64, frame: Yuv420Frame) -> Self {
+        let frame_id = NEXT_TIMED_FRAME_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self {
+            frame_id,
             pts_seconds,
             frame,
             measured_peak_nits: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// 非同期ピーク計測のフレーム識別子（clone 間で同一 ID を維持する）。
+    pub fn frame_id(&self) -> u64 {
+        self.frame_id
     }
 
     pub fn with_measured_peak(pts_seconds: f64, frame: Yuv420Frame, peak_nits: f64) -> Self {

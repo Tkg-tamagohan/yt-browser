@@ -1433,15 +1433,22 @@ impl PlayerWindowApp {
                 if let Some(cached) = frame.measured_peak_nits() {
                     Some(cached)
                 } else {
-                    let measured = self
-                        .renderer
-                        .as_ref()
-                        .and_then(|r| r.measure_gpu_peak_nits_async(&frame.frame, &metadata));
-                    // 初回フレーム等の未完了 None で frame の共有キャッシュを Some(None) 固定しない。
-                    if let Some(nits) = measured {
-                        frame.set_measured_peak_nits(Some(nits));
+                    let timeline_generation = (generation, video.decode_generation());
+                    let measured = self.renderer.as_ref().map(|r| {
+                        r.measure_gpu_peak_nits_async(
+                            &frame.frame,
+                            &metadata,
+                            frame.frame_id(),
+                            timeline_generation,
+                        )
+                    });
+                    // 対象フレーム自身の計測結果だけが確定したときにフレームキャッシュへ保存する。
+                    // 連続再生時の 1 フレーム遅延近似値（display_peak_nits）は今回描画のみに使い、
+                    // 一時停止中やシーク直後に別シーンのピーク値がキャッシュ固定されるのを防ぐ。
+                    if let Some(exact) = measured.and_then(|m| m.exact_for_frame) {
+                        frame.set_measured_peak_nits(Some(exact));
                     }
-                    measured
+                    measured.and_then(|m| m.display_peak_nits)
                 }
             } else {
                 video.ensure_measured_peak_nits(&frame)
