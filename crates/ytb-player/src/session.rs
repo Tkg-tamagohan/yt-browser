@@ -2680,13 +2680,18 @@ fn clamp_media_position(position: f64, duration: Option<f64>) -> f64 {
 #[cfg(windows)]
 type SharedZeroCopyDevice = Option<crate::render::D3d11SharedDeviceContext>;
 #[cfg(not(windows))]
-type SharedZeroCopyDevice = ();
+#[derive(Clone, Default)]
+struct SharedZeroCopyDevice;
 
 #[cfg(test)]
 fn default_shared_zero_copy_device() -> SharedZeroCopyDevice {
     #[cfg(windows)]
     {
         None
+    }
+    #[cfg(not(windows))]
+    {
+        SharedZeroCopyDevice
     }
 }
 
@@ -2703,6 +2708,7 @@ fn wait_shared_zero_copy_device(
     #[cfg(not(windows))]
     {
         let _ = (window_link, cancel);
+        SharedZeroCopyDevice
     }
 }
 
