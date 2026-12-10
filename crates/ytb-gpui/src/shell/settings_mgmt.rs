@@ -787,6 +787,10 @@ impl ShellView {
 
         self.settings_load_db_size(cx);
         self.settings_load_all(cx);
+        self.refresh_deps_status(cx);
+        self.audio_devices.clear();
+        self.audio_devices_loaded = false;
+        self.refresh_audio_devices(cx);
         self.refresh_display_settings_after_lag(cx);
         self.refresh_shortcuts(cx);
         self.refresh_navigate_on_play(cx);

@@ -416,6 +416,7 @@ pub struct SettingsCallbacks {
     pub on_save: UnitCb,
     pub on_reset: UnitCb,
     pub on_select_quality: StrCb,
+    pub on_select_player_backend: StrCb,
     pub on_toggle_navigate_on_play: UnitCb,
     pub on_toggle_pip_default: UnitCb,
     pub on_toggle_pip_fit_aspect: UnitCb,
@@ -854,12 +855,35 @@ pub fn render_settings_page(
     // ---- 3. player（再生） ----
     if visible.contains(&SettingsSectionId::Player) {
         let on_nav = cb.on_toggle_navigate_on_play.clone();
+        let backend_opts = vec![
+            (
+                "mpv".to_string(),
+                t(lang, "settings.player.backend.mpv").to_string(),
+            ),
+            (
+                "ytb-player".to_string(),
+                t(lang, "settings.player.backend.ytbPlayer").to_string(),
+            ),
+        ];
         let card = section_card(
             t(lang, "settings.player.title"),
             Some(t(lang, "settings.player.desc").to_string().into()),
             theme,
             pad,
         )
+        .child(field_block(
+            t(lang, "settings.player.backend"),
+            Some(t(lang, "settings.player.backend.desc").to_string().into()),
+            chip_select(
+                "set-player-backend",
+                &backend_opts,
+                &state.form.player_backend,
+                busy,
+                theme,
+                cb.on_select_player_backend.clone(),
+            ),
+            theme,
+        ))
         .child(
             div()
                 .flex()

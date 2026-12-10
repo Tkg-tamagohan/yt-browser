@@ -1,4 +1,5 @@
-//! mpv の起動引数構築、ログファイル管理、プロパティ値の純粋変換ロジック。
+//! mpv 互換ワーカー（mpv / ytb-player）の起動引数構築、ログファイル管理、プロパティ値の純粋変換ロジック。
+use super::{PlayerBackend, WHEEL_LUA};
 use crate::model::SubTrack;
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -6,6 +7,10 @@ use std::path::{Path, PathBuf};
 /// `PlayerManager::play` に渡す起動条件。再起動で再利用するため Clone 可能にする。
 #[derive(Clone)]
 pub(crate) struct SpawnOptions {
+    /// 起動する再生バックエンド（`mpv` / `ytb-player`）。
+    pub(crate) backend: PlayerBackend,
+    /// 実際に起動する実行ファイルのパス（`mpv` または解決済み `ytb-player`）。
+    pub(crate) worker_program: PathBuf,
     pub(crate) video_id: String,
     /// レジューム開始位置（秒）。0 なら先頭から。
     pub(crate) start_sec: f64,
@@ -166,7 +171,29 @@ pub(super) fn mpv_args(
     args
 }
 
-/// mpv ログの出力パス（`<log_dir>/mpv-<アプリpid>-<instance>-<世代>.log`、
+/// `wheel.lua` を埋め込み内容と同期する（既存一致時は書き込みスキップ）。
+/// `player.backend = "mpv"` の再生開始時にのみ呼び出し、`ytb-player` 時は実行しない。
+pub(crate) fn sync_wheel_lua(path: &Path) -> Option<PathBuf> {
+    if let Ok(existing) = std::fs::read(path) {
+        if existing == WHEEL_LUA.as_bytes() {
+            return Some(path.to_path_buf());
+        }
+    }
+    let write_res = path
+        .parent()
+        .map(std::fs::create_dir_all)
+        .transpose()
+        .and_then(|_| std::fs::write(path, WHEEL_LUA));
+    match write_res {
+        Ok(()) => Some(path.to_path_buf()),
+        Err(e) => {
+            tracing::warn!(error = %e, "wheel.lua の書き出しに失敗");
+            None
+        }
+    }
+}
+
+/// ワーカーログの出力パス（`<log_dir>/<mpv|ytb-player>-<アプリpid>-<instance>-<世代>.log`、
 /// 仕様決定 BE）。世代番号で再起動前の wedge 状態のログを温存する。
 pub(super) fn log_file_path(
     opts: &SpawnOptions,
@@ -175,7 +202,8 @@ pub(super) fn log_file_path(
 ) -> Option<PathBuf> {
     opts.log_dir.as_ref().map(|dir| {
         dir.join(format!(
-            "mpv-{}-{instance_id}-{generation}.log",
+            "{}{}-{instance_id}-{generation}.log",
+            opts.backend.log_prefix(),
             std::process::id()
         ))
     })
@@ -237,11 +265,11 @@ pub(super) fn prepare_mpv_log_file(path: &Path) {
 /// 実行する。
 pub(crate) const MPV_LOG_KEEP: usize = 10;
 
-/// `log_dir` の `mpv-*.log` を更新時刻の新しい順に `keep` 件だけ残して掃除する。
-/// アプリ起動時（PlayerManager::new）からのみ呼ぶこと。稼働中の mpv が
+/// `log_dir` の `mpv-*.log` および `ytb-player-*.log` を更新時刻の新しい順に `keep` 件だけ残して掃除する。
+/// アプリ起動時（PlayerManager::new）からのみ呼ぶこと。稼働中のワーカーが
 /// 書き込み中のログは消さないため、再生中・再起動中には呼ばない。
 /// 失敗しても起動は止めない（ベストエフォート）。署名入りストリーム URL
-/// が mpv のデバッグ出力へ残り得るため、保持数で露出範囲も抑える。
+/// がデバッグ出力へ残り得るため、保持数で露出範囲も抑える。
 pub(crate) fn prune_mpv_logs(dir: &Path, keep: usize) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
@@ -250,9 +278,9 @@ pub(crate) fn prune_mpv_logs(dir: &Path, keep: usize) {
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("mpv-") && n.ends_with(".log"))
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                (n.starts_with("mpv-") || n.starts_with("ytb-player-")) && n.ends_with(".log")
+            })
         })
         .filter_map(|p| {
             std::fs::metadata(&p)
@@ -387,5 +415,86 @@ pub(super) fn parse_sid(sid: &str) -> Option<serde_json::Value> {
     match sid {
         "no" | "auto" => Some(json!(sid)),
         _ => sid.parse::<u64>().ok().map(|n| json!(n)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_file_path_uses_backend_prefix() {
+        let dir = PathBuf::from("/tmp/logs");
+        let mut opts = SpawnOptions {
+            backend: PlayerBackend::Mpv,
+            worker_program: PathBuf::from("mpv"),
+            video_id: "vid".into(),
+            start_sec: 0.0,
+            ytdl_format: "best".into(),
+            ytdlp_path: None,
+            po_token: None,
+            wheel_script: None,
+            wheel_volume_delta: None,
+            pip_geometry: None,
+            pip_fit_aspect: true,
+            tone_mapping: None,
+            hdr_compute_peak: None,
+            extra_args: None,
+            screen: None,
+            network_timeout_ms: 0,
+            hwdec: "auto-safe".into(),
+            demuxer_max_bytes: None,
+            demuxer_max_back_bytes: None,
+            log_dir: Some(dir.clone()),
+            initial_speed: 1.0,
+            initial_volume: 100.0,
+        };
+        let mpv_log = log_file_path(&opts, 1, 1).unwrap();
+        assert!(mpv_log
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("mpv-"));
+
+        opts.backend = PlayerBackend::YtbPlayer;
+        let ytb_log = log_file_path(&opts, 1, 1).unwrap();
+        assert!(ytb_log
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("ytb-player-"));
+    }
+
+    #[test]
+    fn prune_mpv_logs_prunes_both_mpv_and_ytb_player_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("mpv-1-1-1.log"), b"a").unwrap();
+        std::fs::write(dir.path().join("ytb-player-1-1-1.log"), b"b").unwrap();
+        std::fs::write(dir.path().join("ytb-player-1-2-1.log"), b"c").unwrap();
+        std::fs::write(dir.path().join("yt-browser.log"), b"app").unwrap();
+
+        prune_mpv_logs(dir.path(), 1);
+
+        let worker_logs: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.starts_with("mpv-") || n.starts_with("ytb-player-"))
+            .collect();
+        assert_eq!(worker_logs.len(), 1);
+        assert!(dir.path().join("yt-browser.log").exists());
+    }
+
+    #[test]
+    fn sync_wheel_lua_writes_and_skips_when_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("mpv").join("wheel.lua");
+        let first = sync_wheel_lua(&target).unwrap();
+        assert_eq!(first, target);
+        assert_eq!(std::fs::read(&target).unwrap(), WHEEL_LUA.as_bytes());
+        let second = sync_wheel_lua(&target).unwrap();
+        assert_eq!(second, target);
     }
 }

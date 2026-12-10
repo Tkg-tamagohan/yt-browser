@@ -1,17 +1,19 @@
 //! 全 mpv インスタンスの管理（`PlayerManager`）と履歴の永続化。
 use super::player::{
-    prune_mpv_logs, screenshot_file_name, EndedSignal, EventPumpFn, MpvPlayer, SpawnOptions,
-    LOADING_GRACE, MAX_RESTARTS, MPV_LOG_KEEP, RECOVERY_WINDOW,
+    prune_mpv_logs, screenshot_file_name, sync_wheel_lua, EndedSignal, EventPumpFn, MpvPlayer,
+    SpawnOptions, LOADING_GRACE, MAX_RESTARTS, MPV_LOG_KEEP, RECOVERY_WINDOW,
 };
 use super::{
     close_instance_on_end, close_on_eof_enabled, demuxer_max_back_bytes_arg, demuxer_max_bytes_arg,
     hwdec_mode, initial_speed, initial_volume, is_valid_hdr_compute_peak, is_valid_pip_geometry,
-    is_valid_tone_mapping, network_timeout_ms, pip_fit_aspect_enabled, screen_index_of, MpvError,
-    DEFAULT_PIP_GEOMETRY, DEFAULT_YTDL_FORMAT, SETTING_HDR_COMPUTE_PEAK, SETTING_HDR_TONE_MAPPING,
+    is_valid_tone_mapping, network_timeout_ms, pip_fit_aspect_enabled, player_backend,
+    resolve_worker_program, screen_index_of, MpvError, PlayerBackend, DEFAULT_PIP_GEOMETRY,
+    DEFAULT_YTDL_FORMAT, SETTING_HDR_COMPUTE_PEAK, SETTING_HDR_TONE_MAPPING,
     SETTING_MPV_DEMUXER_MAX_BACK_BYTES, SETTING_MPV_DEMUXER_MAX_BYTES, SETTING_MPV_EXTRA_ARGS,
     SETTING_MPV_HWDEC, SETTING_MPV_NETWORK_TIMEOUT_MS, SETTING_PIP_FIT_ASPECT,
-    SETTING_PIP_GEOMETRY, SETTING_PLAYER_CLOSE_ON_EOF, SETTING_PLAYER_INITIAL_SPEED,
-    SETTING_PLAYER_INITIAL_VOLUME, SETTING_WHEEL_VOLUME_DELTA, SETTING_WINDOW_SCREEN,
+    SETTING_PIP_GEOMETRY, SETTING_PLAYER_BACKEND, SETTING_PLAYER_CLOSE_ON_EOF,
+    SETTING_PLAYER_INITIAL_SPEED, SETTING_PLAYER_INITIAL_VOLUME, SETTING_WHEEL_VOLUME_DELTA,
+    SETTING_WINDOW_SCREEN,
 };
 use crate::db::Db;
 use crate::model::{PlayerAction, PlayerEnded, PlayerState, QueueArmItem};
@@ -66,8 +68,9 @@ pub struct PlayerManager {
     socket_dir: PathBuf,
     /// yt-dlp パスの解決器（settings `ytdlp.path` → 同梱リソース → PATH）。
     ytdlp_resolver: crate::yt::YtDlpResolver,
-    /// `--script` で読ませる wheel.lua のパス。書き出しに失敗した環境では None。
-    wheel_script: Option<PathBuf>,
+    /// `player.backend = "mpv"` 再生時に書き出して `--script` へ渡す wheel.lua の保存先パス。
+    /// `ytb-player` 時は書き出しと `--script` 付与を省略する。
+    wheel_lua_path: Option<PathBuf>,
     /// mpv の `--log-file` 出力先（アプリのログディレクトリ、仕様決定 BE）。
     /// 取得不能な環境では mpv ログを付けない。
     log_dir: Option<PathBuf>,
@@ -95,7 +98,7 @@ impl PlayerManager {
         db: Db,
         socket_dir: PathBuf,
         ytdlp_resolver: crate::yt::YtDlpResolver,
-        wheel_script: Option<PathBuf>,
+        wheel_lua_path: Option<PathBuf>,
         log_dir: Option<PathBuf>,
         http: reqwest::Client,
         on_video_end: VideoEndHook,
@@ -114,7 +117,7 @@ impl PlayerManager {
             db,
             socket_dir,
             ytdlp_resolver,
-            wheel_script,
+            wheel_lua_path,
             log_dir,
             http,
             on_video_end,
@@ -147,15 +150,26 @@ impl PlayerManager {
         channel_hint: Option<HistoryChannelHint<'_>>,
     ) -> Result<u32, MpvError> {
         let play_requested_at = crate::util::perf::enabled().then(std::time::Instant::now);
+        // バックエンド解決を先に行い、ytb-player 未検出時は mpv へフォールバックせず即座にエラー停止する
+        let backend = player_backend(self.db.setting_get(SETTING_PLAYER_BACKEND).ok().flatten());
+        let worker_program = resolve_worker_program(backend)?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let ytdlp_path = self.ytdlp_resolver.resolve(&self.db).await;
-        // 音量変化量は数値として解釈できる値だけを script-opts に渡す
-        let wheel_volume_delta = self
-            .db
-            .setting_get(SETTING_WHEEL_VOLUME_DELTA)
-            .ok()
-            .flatten()
-            .filter(|v| v.trim().parse::<f64>().is_ok());
+        // wheel.lua の書き出しと --script 付与は mpv 時のみ行い、ytb-player 時は省略する
+        let wheel_script = match backend {
+            PlayerBackend::Mpv => self.wheel_lua_path.as_deref().and_then(sync_wheel_lua),
+            PlayerBackend::YtbPlayer => None,
+        };
+        // 音量変化量は数値として解釈できる値だけを script-opts に渡す（mpv 時のみ）
+        let wheel_volume_delta = if backend == PlayerBackend::Mpv {
+            self.db
+                .setting_get(SETTING_WHEEL_VOLUME_DELTA)
+                .ok()
+                .flatten()
+                .filter(|v| v.trim().parse::<f64>().is_ok())
+        } else {
+            None
+        };
         // HDR 設定（仕様決定 Y）。値は受理集合に検証してから渡し、
         // `auto` や空欄・不正値は未指定として mpv 既定に任せる
         let tone_mapping = self
@@ -180,6 +194,8 @@ impl PlayerManager {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let opts = SpawnOptions {
+            backend,
+            worker_program,
             video_id: video_id.to_string(),
             start_sec,
             ytdl_format: ytdl_format.unwrap_or_else(|| DEFAULT_YTDL_FORMAT.to_string()),
@@ -187,7 +203,7 @@ impl PlayerManager {
             // PO Token（FR-86、仕様決定 DK）。起動引数へ載せるため
             // 変更は次回の再生開始から有効（ytdlp.path と同じ有効化経路）
             po_token: crate::yt::po_token_setting(&self.db),
-            wheel_script: self.wheel_script.clone(),
+            wheel_script,
             wheel_volume_delta,
             pip_geometry: pip.then(|| self.pip_geometry()),
             // 追従フラグは PiP 起動かどうかに関わらず解決して持たせる

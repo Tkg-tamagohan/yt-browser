@@ -4,12 +4,14 @@
 //! コマンドが一覧で返し、設定画面の診断節と初回起動の依存検出画面が
 //! 同じ一覧を表示する。
 
+use std::path::Path;
 use std::time::Duration;
 
 use tokio::process::Command;
 
 use crate::db::Db;
 use crate::model::DepStatus;
+use crate::mpv::{player_backend, resolve_ytb_player_path, PlayerBackend, SETTING_PLAYER_BACKEND};
 use crate::yt::YtDlpResolver;
 
 /// 設定キー: 初回起動の依存検出画面を表示済みにするフラグ（FR-75、仕様決定 CZ）。
@@ -67,7 +69,11 @@ pub fn version_first_line(stdout: &[u8]) -> Option<String> {
 /// spawn 失敗・タイムアウトは None（`kill_on_drop(true)` で
 /// タイムアウト時に子プロセスも確実に終了する）。
 async fn run_version(name: &str) -> Option<std::process::Output> {
-    let mut cmd = Command::new(name);
+    run_version_path(Path::new(name)).await
+}
+
+async fn run_version_path(program: &Path) -> Option<std::process::Output> {
+    let mut cmd = Command::new(program);
     cmd.arg("--version")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -80,18 +86,53 @@ async fn run_version(name: &str) -> Option<std::process::Output> {
     }
 }
 
-/// mpv・yt-dlp・deno の検出状況をこの順で返す（FR-74、仕様決定 CY）。
-/// mpv・deno は PATH 上の `<cmd> --version` で検出し、yt-dlp は
-/// `YtDlpResolver` の解決順（設定 → 同梱 → PATH）の結果を使う。
+/// `ytb-player` を規定の解決順で探索し、`--version` で検出状態を返す。
+pub async fn probe_ytb_player() -> DepStatus {
+    probe_ytb_player_with_path(resolve_ytb_player_path().ok().as_deref()).await
+}
+
+async fn probe_ytb_player_with_path(resolved: Option<&Path>) -> DepStatus {
+    let Some(path) = resolved else {
+        return DepStatus {
+            name: "ytb-player".to_string(),
+            detected: false,
+            path: None,
+            version: None,
+        };
+    };
+    match run_version_path(path).await {
+        Some(out) if out.status.success() => DepStatus {
+            name: "ytb-player".to_string(),
+            detected: true,
+            path: Some(path.display().to_string()),
+            version: version_first_line(&out.stdout),
+        },
+        _ => DepStatus {
+            name: "ytb-player".to_string(),
+            detected: false,
+            path: None,
+            version: None,
+        },
+    }
+}
+
+/// 選択中の再生バックエンド（`mpv` または `ytb-player`）・yt-dlp・deno の検出状況をこの順で返す
+/// （FR-74、仕様決定 CY）。`mpv`・`deno` は PATH 上の `<cmd> --version` で検出し、
+/// `ytb-player` は `resolve_ytb_player_path()` の解決結果で検出する。
+/// `yt-dlp` は `YtDlpResolver` の解決順（設定 → 同梱 → PATH）の結果を使う。
 /// 起動直後の一覧表示を速くするため 3 件の検出は並行して行う。
 pub async fn collect_deps_status(db: &Db, resolver: &YtDlpResolver) -> Vec<DepStatus> {
-    let (mpv, (ypath, yversion), deno) = tokio::join!(
-        probe_command("mpv"),
-        resolver.status(db),
-        probe_command("deno")
-    );
+    let backend = player_backend(db.setting_get(SETTING_PLAYER_BACKEND).ok().flatten());
+    let player_fut = async {
+        match backend {
+            PlayerBackend::Mpv => probe_command("mpv").await,
+            PlayerBackend::YtbPlayer => probe_ytb_player().await,
+        }
+    };
+    let (player_dep, (ypath, yversion), deno) =
+        tokio::join!(player_fut, resolver.status(db), probe_command("deno"));
     vec![
-        mpv,
+        player_dep,
         DepStatus {
             name: "yt-dlp".to_string(),
             detected: ypath.is_some(),
@@ -161,5 +202,21 @@ mod tests {
         assert_eq!(st.path, None);
         assert_eq!(st.version, None);
         assert_eq!(st.name, "yt-browser-nonexistent-cmd-9f3b2c");
+    }
+
+    #[tokio::test]
+    async fn probe_ytb_player_missing_returns_not_detected() {
+        let st = probe_ytb_player_with_path(None).await;
+        assert_eq!(st.name, "ytb-player");
+        assert!(!st.detected);
+        assert_eq!(st.path, None);
+        assert_eq!(st.version, None);
+
+        let missing = Path::new("ytb-player-nonexistent-for-test-9f3b2c");
+        let st2 = probe_ytb_player_with_path(Some(missing)).await;
+        assert_eq!(st2.name, "ytb-player");
+        assert!(!st2.detected);
+        assert_eq!(st2.path, None);
+        assert_eq!(st2.version, None);
     }
 }

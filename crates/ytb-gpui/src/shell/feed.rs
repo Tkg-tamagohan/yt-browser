@@ -663,13 +663,8 @@ impl ShellView {
             match play_res {
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => {
-                    let msg = e.to_string();
                     let _ = this.update(cx, |view, cx| {
-                        view.push_toast(
-                            t_fmt(view.lang, "feed.failed", &[("message", &msg)]),
-                            ToastKind::Danger,
-                            cx,
-                        );
+                        view.push_play_error_toast(&e, "feed.failed", cx);
                     });
                     return;
                 }

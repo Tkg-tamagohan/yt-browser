@@ -1,8 +1,11 @@
 //! mpv のオーディオ出力デバイス列挙（FR-32、仕様決定 BA）。
 //! `mpv --audio-device=help` の出力行を `{name, description}` へパースする。
 
-use super::MpvError;
+use super::{
+    resolve_worker_program, socket_timeout_error_for, spawn_error_for, MpvError, PlayerBackend,
+};
 use crate::model::AudioDevice;
+use std::path::Path;
 use std::time::Duration;
 
 const AUDIO_DEVICE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -49,32 +52,47 @@ pub(crate) fn parse_audio_device_list(output: &str) -> Vec<AudioDevice> {
 async fn collect_command_stdout(
     mut cmd: tokio::process::Command,
     limit: Duration,
+    backend: PlayerBackend,
 ) -> Result<Option<Vec<u8>>, MpvError> {
     cmd.kill_on_drop(true);
     match tokio::time::timeout(limit, cmd.output()).await {
         Ok(res) => {
-            let output = res.map_err(MpvError::Spawn)?;
+            let output = res.map_err(|e| spawn_error_for(backend, e))?;
             if !output.status.success() {
                 return Ok(None);
             }
             Ok(Some(output.stdout))
         }
         Err(_) => {
-            tracing::warn!("mpv オーディオデバイス列挙がタイムアウト");
-            Err(MpvError::SocketTimeout)
+            tracing::warn!(%backend, "オーディオデバイス列挙がタイムアウト");
+            Err(socket_timeout_error_for(backend))
         }
     }
 }
 
 pub async fn list_audio_devices() -> Result<Vec<AudioDevice>, MpvError> {
-    let mut cmd = tokio::process::Command::new("mpv");
+    list_audio_devices_for(PlayerBackend::Mpv).await
+}
+
+/// 指定バックエンドの `--audio-device=help` を実行して出力デバイス列を返す。
+/// `YtbPlayer` 未検出・起動失敗・タイムアウト時は `mpv` へフォールバックしない。
+pub async fn list_audio_devices_for(backend: PlayerBackend) -> Result<Vec<AudioDevice>, MpvError> {
+    let program = resolve_worker_program(backend)?;
+    list_audio_devices_with_program(&program, backend).await
+}
+
+pub(crate) async fn list_audio_devices_with_program(
+    program: &Path,
+    backend: PlayerBackend,
+) -> Result<Vec<AudioDevice>, MpvError> {
+    let mut cmd = tokio::process::Command::new(program);
     cmd.arg("--audio-device=help");
     #[cfg(windows)]
     cmd.creation_flags(crate::util::CREATE_NO_WINDOW);
-    let Some(stdout) = collect_command_stdout(cmd, AUDIO_DEVICE_TIMEOUT).await? else {
+    let Some(stdout) = collect_command_stdout(cmd, AUDIO_DEVICE_TIMEOUT, backend).await? else {
         return Ok(Vec::new());
     };
-    // mpv は UTF-8 で出力する。壊れたバイト列は lossy で読み、
+    // ワーカーは UTF-8 で出力する。壊れたバイト列は lossy で読み、
     // パースできない行は parse 側が捨てる
     Ok(parse_audio_device_list(&String::from_utf8_lossy(&stdout)))
 }
@@ -147,10 +165,29 @@ mod tests {
         };
 
         let start = std::time::Instant::now();
-        let err = super::collect_command_stdout(cmd, super::Duration::from_millis(80))
-            .await
-            .unwrap_err();
+        let err = super::collect_command_stdout(
+            cmd,
+            super::Duration::from_millis(80),
+            super::PlayerBackend::Mpv,
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, super::MpvError::SocketTimeout));
         assert!(start.elapsed() < super::Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn ytb_player_missing_program_returns_backend_spawn() {
+        let missing = std::path::Path::new("ytb-player-definitely-missing-binary-for-test");
+        let err = super::list_audio_devices_with_program(missing, super::PlayerBackend::YtbPlayer)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            super::MpvError::BackendSpawn {
+                backend: super::PlayerBackend::YtbPlayer,
+                ..
+            }
+        ));
     }
 }

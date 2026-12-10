@@ -899,12 +899,7 @@ impl ShellView {
                         }
                     }
                     Ok(Err(e)) => {
-                        let msg = e.to_string();
-                        view.push_toast(
-                            t_fmt(view.lang, "queue.startFailed", &[("message", &msg)]),
-                            ToastKind::Danger,
-                            cx,
-                        );
+                        view.push_play_error_toast(&e, "queue.startFailed", cx);
                     }
                     Err(e) => {
                         let msg = e.to_string();
@@ -1227,12 +1222,7 @@ impl ShellView {
                     cx.notify();
                 }
                 Ok(Err(e)) => {
-                    let msg = e.to_string();
-                    view.push_toast(
-                        t_fmt(view.lang, "bookmark.playFailed", &[("message", &msg)]),
-                        ToastKind::Danger,
-                        cx,
-                    );
+                    view.push_play_error_toast(&e, "bookmark.playFailed", cx);
                 }
                 Err(e) => {
                     let msg = e.to_string();
