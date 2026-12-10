@@ -261,6 +261,8 @@ struct PacketQueueInner {
     events: VecDeque<(DemuxEvent, usize)>,
     used_bytes: usize,
     closed: bool,
+    #[cfg(test)]
+    stream_budget_waiters: usize,
 }
 
 /// 1 ストリーム分の ordered packet queue。制御 event は bytes 上限の対象外。
@@ -270,6 +272,8 @@ pub struct DemuxPacketStream {
     stream_capacity_bytes: Option<usize>,
     woke: Condvar,
     space_available: Condvar,
+    #[cfg(test)]
+    budget_wait_entered: Condvar,
 }
 
 impl DemuxPacketStream {
@@ -279,11 +283,15 @@ impl DemuxPacketStream {
                 events: VecDeque::new(),
                 used_bytes: 0,
                 closed: false,
+                #[cfg(test)]
+                stream_budget_waiters: 0,
             }),
             memory,
             stream_capacity_bytes: stream_capacity_bytes.map(|limit| limit.max(1)),
             woke: Condvar::new(),
             space_available: Condvar::new(),
+            #[cfg(test)]
+            budget_wait_entered: Condvar::new(),
         }
     }
 
@@ -301,19 +309,65 @@ impl DemuxPacketStream {
             return true;
         }
         let mut inner = self.inner.lock().expect("packet queue poisoned");
-        loop {
+        #[cfg(test)]
+        let mut counted_waiter = false;
+        let allowed = loop {
             if inner.closed || cancel.load(Ordering::Acquire) || interrupt.load(Ordering::Acquire) {
-                return false;
+                break false;
             }
             if inner.used_bytes + bytes <= limit || (inner.used_bytes == 0 && bytes > limit) {
-                return true;
+                break true;
+            }
+            #[cfg(test)]
+            if !counted_waiter {
+                inner.stream_budget_waiters += 1;
+                counted_waiter = true;
+                self.budget_wait_entered.notify_all();
             }
             let (next_guard, _) = self
                 .space_available
                 .wait_timeout(inner, Duration::from_millis(50))
                 .expect("packet queue poisoned");
             inner = next_guard;
+        };
+        #[cfg(test)]
+        if counted_waiter {
+            inner.stream_budget_waiters = inner.stream_budget_waiters.saturating_sub(1);
+            self.budget_wait_entered.notify_all();
         }
+        allowed
+    }
+
+    #[cfg(test)]
+    fn wait_until_stream_budget_blocked(
+        &self,
+        expected: usize,
+        aborted: &AtomicBool,
+        timeout: Duration,
+    ) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut inner = self.inner.lock().expect("packet queue poisoned");
+        while inner.stream_budget_waiters < expected {
+            if inner.closed || aborted.load(Ordering::Acquire) {
+                return false;
+            }
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            let wait_for = remaining.min(Duration::from_millis(50));
+            let (next_guard, _) = self
+                .budget_wait_entered
+                .wait_timeout(inner, wait_for)
+                .expect("packet queue poisoned");
+            inner = next_guard;
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn notify_budget_wait_observer(&self) {
+        let _guard = self.inner.lock().expect("packet queue poisoned");
+        self.budget_wait_entered.notify_all();
     }
 
     fn push_packet(
@@ -424,6 +478,8 @@ impl DemuxPacketStream {
         self.memory.release(released);
         self.woke.notify_all();
         self.space_available.notify_all();
+        #[cfg(test)]
+        self.budget_wait_entered.notify_all();
     }
 
     fn wake(&self) {
@@ -1392,24 +1448,32 @@ mod tests {
         assert!(full_video_bytes <= video_cap);
 
         // 映像サブ上限を超える追加パケットは共有総予算に空きがあっても待機すること
-        let (started_tx, started_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
+        let push_finished = Arc::new(AtomicBool::new(false));
         let video_stream_for_thread = Arc::clone(&video_stream);
+        let push_finished_for_thread = Arc::clone(&push_finished);
+        let overflow_packet = Packet::new(2048);
         let overflow_pusher = thread::spawn(move || {
             let thread_cancel = AtomicBool::new(false);
             let thread_interrupt = AtomicBool::new(false);
-            started_tx.send(()).expect("開始通知を送れること");
             let ok = video_stream_for_thread.push_packet(
-                Packet::new(2048),
+                overflow_packet,
                 &thread_cancel,
                 &thread_interrupt,
                 None,
             );
+            push_finished_for_thread.store(true, Ordering::Release);
+            video_stream_for_thread.notify_budget_wait_observer();
             let _ = done_tx.send(ok);
         });
-        started_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("超過投入スレッドが開始すること");
+        assert!(
+            video_stream.wait_until_stream_budget_blocked(
+                1,
+                &push_finished,
+                Duration::from_secs(5),
+            ),
+            "映像サブ上限超過の追加パケットが wait_stream_budget で待機状態に入ること"
+        );
 
         // 映像先読み満杯のまま、音声側へ予約枠内で複数パケット（非空時の 2 パケット目を含む）を投入できること
         assert!(audio_stream.push_packet(Packet::new(1024), &cancel, &interrupt, None));
