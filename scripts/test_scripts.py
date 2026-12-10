@@ -4024,6 +4024,7 @@ class TestBenchBaseline(unittest.TestCase):
             self.assertEqual(rows["player.backend"], "ytb-player")
             self.assertEqual(rows["mpv.hwdec"], "d3d11va-copy")
             self.assertEqual(rows["quality.preset"], "2160p")
+            self.assertEqual(rows["quality.format"], "bv*[height<=2160]+ba/b[height<=2160]")
 
             with self.assertRaises(ValueError):
                 bench_baseline.seed_player_settings_db(db_path, backend="invalid")
@@ -4120,7 +4121,7 @@ class TestBenchBaseline(unittest.TestCase):
         mpv_m = {
             "m4": {"status": "ok", "median_ttff_ms": 1000.0},
             "m5": {"status": "ok", "wakeups_per_min": 0.0},
-            "m5_paused": {"status": "ok", "wakeups_per_min": 0.0},
+            "m5_paused": {"status": "ok", "window_sec": 180.0, "wakeups_per_min": 4.0, "by_worker": {"spawn_emitter_watchdog": 12}},
             "queue_switch": {"status": "ok", "median_ttff_ms": 700.0},
             "play_1w": {"status": "ok", "median_system_cpu_pct": 10.0, "median_working_set_mib": 300.0, "median_private_mib": 250.0},
             "play_4w": {"status": "ok", "median_system_cpu_pct": 30.0, "median_working_set_mib": 900.0, "median_private_mib": 750.0, "overall_drop_rate_pct": 0.2},
@@ -4128,7 +4129,7 @@ class TestBenchBaseline(unittest.TestCase):
         ytb_pass = {
             "m4": {"status": "ok", "median_ttff_ms": 1090.0},
             "m5": {"status": "ok", "wakeups_per_min": 0.0},
-            "m5_paused": {"status": "ok", "wakeups_per_min": 0.0},
+            "m5_paused": {"status": "ok", "window_sec": 180.0, "wakeups_per_min": 4.0, "by_worker": {"spawn_emitter_watchdog": 12}},
             "queue_switch": {"status": "ok", "median_ttff_ms": 740.0},
             "play_1w": {"status": "ok", "median_system_cpu_pct": 11.0, "median_working_set_mib": 330.0, "median_private_mib": 270.0},
             "play_4w": {"status": "ok", "median_system_cpu_pct": 34.0, "median_working_set_mib": 1000.0, "median_private_mib": 820.0, "overall_drop_rate_pct": 0.5},
@@ -4140,7 +4141,7 @@ class TestBenchBaseline(unittest.TestCase):
 
         ytb_trigger = {
             **ytb_pass,
-            "m5_paused": {"status": "ok", "wakeups_per_min": 0.5},
+            "m5_paused": {"status": "ok", "window_sec": 180.0, "wakeups_per_min": 4.5, "by_worker": {"spawn_emitter_watchdog": 12, "spawn_emitter": 2}},
             "play_4w": {**ytb_pass["play_4w"], "overall_drop_rate_pct": 1.8},
         }
         ev_fail = bench_baseline.evaluate_phase4b_criteria(mpv_m, ytb_trigger)

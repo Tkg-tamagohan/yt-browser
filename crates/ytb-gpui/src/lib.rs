@@ -429,7 +429,13 @@ pub fn run() {
     // isolated_perf 限定ベンチマークシナリオ起動フック（通常起動時は一切発火しない）
     if paths.isolated_perf {
         if let Some(scenario) = parse_isolated_perf_scenario(|key| std::env::var(key).ok()) {
-            spawn_isolated_perf_scenario(Arc::clone(&players), &rt_handle, scenario);
+            let ytdl_format = db
+                .setting_get(yt::SETTING_QUALITY_FORMAT)
+                .ok()
+                .flatten()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            spawn_isolated_perf_scenario(Arc::clone(&players), &rt_handle, scenario, ytdl_format);
         }
     }
 
@@ -660,11 +666,12 @@ fn spawn_isolated_perf_scenario(
     players: Arc<mpv::PlayerManager>,
     rt_handle: &tokio::runtime::Handle,
     scenario: IsolatedPerfScenario,
+    ytdl_format: Option<String>,
 ) {
     match scenario {
         IsolatedPerfScenario::M4Single { video_id } => {
             rt_handle.spawn(async move {
-                if let Err(e) = players.play(&video_id, 0.0, None, false).await {
+                if let Err(e) = players.play(&video_id, 0.0, ytdl_format, false).await {
                     tracing::warn!(video_id = %video_id, error = %e, "M4 ベンチ再生開始に失敗");
                     util::perf::log_startup_phase("m4_error", util::perf::elapsed_ms(), None);
                 }
@@ -672,7 +679,7 @@ fn spawn_isolated_perf_scenario(
         }
         IsolatedPerfScenario::M5Paused { video_id } => {
             rt_handle.spawn(async move {
-                let instance_id = match players.play(&video_id, 0.0, None, false).await {
+                let instance_id = match players.play(&video_id, 0.0, ytdl_format, false).await {
                     Ok(id) => id,
                     Err(e) => {
                         tracing::warn!(video_id = %video_id, error = %e, "M5 一時停止ベンチ再生開始に失敗");
@@ -739,7 +746,10 @@ fn spawn_isolated_perf_scenario(
             second_video_id,
         } => {
             rt_handle.spawn(async move {
-                let instance_id = match players.play(&first_video_id, 0.0, None, false).await {
+                let instance_id = match players
+                    .play(&first_video_id, 0.0, ytdl_format, false)
+                    .await
+                {
                     Ok(id) => id,
                     Err(e) => {
                         tracing::warn!(video_id = %first_video_id, error = %e, "連続再生切替ベンチの 1 本目再生開始に失敗");
@@ -810,8 +820,9 @@ fn spawn_isolated_perf_scenario(
                 let mut play_tasks = Vec::with_capacity(video_ids.len());
                 for vid in video_ids {
                     let p = Arc::clone(&players);
+                    let fmt = ytdl_format.clone();
                     play_tasks.push(tokio::spawn(async move {
-                        p.play(&vid, 0.0, None, false).await
+                        p.play(&vid, 0.0, fmt, false).await
                     }));
                 }
                 let mut instances = Vec::with_capacity(play_tasks.len());

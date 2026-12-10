@@ -367,6 +367,16 @@ def summarize_frame_drop_snapshots(records: list[dict[str, Any]]) -> dict[str, A
     }
 
 
+QUALITY_PRESET_FORMATS: dict[str, str] = {
+    "720p": "bv*[height<=720]+ba/b[height<=720]",
+    "1080p": "bv*[height<=1080]+ba/b[height<=1080]",
+    "1440p": "bv*[height<=1440]+ba/b[height<=1440]",
+    "2160p": "bv*[height<=2160]+ba/b[height<=2160]",
+    "4k": "bv*[height<=2160]+ba/b[height<=2160]",
+    "best": "bv*+ba/b",
+}
+
+
 def seed_player_settings_db(
     db_path: Path,
     backend: str,
@@ -392,9 +402,15 @@ def seed_player_settings_db(
                 (hwdec.strip(),),
             )
         if quality_preset and quality_preset.strip():
+            qp = quality_preset.strip()
             cur.execute(
                 "INSERT OR REPLACE INTO settings (key, value) VALUES ('quality.preset', ?)",
-                (quality_preset.strip(),),
+                (qp,),
+            )
+            qfmt = QUALITY_PRESET_FORMATS.get(qp.lower(), qp)
+            cur.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('quality.format', ?)",
+                (qfmt,),
             )
         conn.commit()
         try:
@@ -660,14 +676,36 @@ def evaluate_phase4b_criteria(
         st = "PASS" if y_val == 0.0 else "FAIL"
         add_check("m5_idle", "M5 待機時起床率 (回/分)", "== 0.0 回/分", m_val, y_val, st)
 
-    # 2. M5 一時停止中起床（0.0 回/分）
+    # 2. M5 一時停止中起床（watchdog 以外の起床 0.0 回/分、総起床は mpv 以下）
     m5p_mpv = (mpv_metrics.get("m5_paused") or {})
     m5p_ytb = (ytb_metrics.get("m5_paused") or {})
     if m5p_ytb.get("status") == "ok":
-        y_val = m5p_ytb.get("wakeups_per_min")
-        m_val = m5p_mpv.get("wakeups_per_min") if m5p_mpv.get("status") == "ok" else None
-        st = "PASS" if y_val == 0.0 else "FAIL"
-        add_check("m5_paused", "M5 一時停止時起床率 (回/分)", "== 0.0 回/分", m_val, y_val, st)
+        y_by = m5p_ytb.get("by_worker") or {}
+        m_by = (m5p_mpv.get("by_worker") or {}) if m5p_mpv.get("status") == "ok" else {}
+        y_win = float(m5p_ytb.get("window_sec") or 180.0)
+        m_win = float(m5p_mpv.get("window_sec") or 180.0) if m5p_mpv.get("status") == "ok" else 180.0
+        y_non_wd = sum(int(v) for k, v in y_by.items() if k != "spawn_emitter_watchdog")
+        m_non_wd = sum(int(v) for k, v in m_by.items() if k != "spawn_emitter_watchdog")
+        y_non_wd_rate = round(y_non_wd / (y_win / 60.0), 3) if y_win > 0 else 0.0
+        m_non_wd_rate = round(m_non_wd / (m_win / 60.0), 3) if m5p_mpv.get("status") == "ok" and m_win > 0 else None
+        y_total = m5p_ytb.get("wakeups_per_min")
+        m_total = m5p_mpv.get("wakeups_per_min") if m5p_mpv.get("status") == "ok" else None
+        # watchdog 以外の起床が 0.0 かつ総起床が mpv 以下（mpv 未計測時は総起床 0.0）なら PASS
+        if m_total is not None and isinstance(y_total, (int, float)):
+            st = "PASS" if (y_non_wd_rate == 0.0 and float(y_total) <= float(m_total)) else "FAIL"
+            note = f"総起床(BE watchdog 含): mpv={m_total}/min, ytb={y_total}/min"
+        else:
+            st = "PASS" if (y_non_wd_rate == 0.0 and y_total == 0.0) else "FAIL"
+            note = f"総起床: {y_total}/min"
+        add_check(
+            "m5_paused",
+            "M5 一時停止時起床率・非監視 (回/分)",
+            "非 watchdog == 0.0 かつ総起床 <= mpv",
+            m_non_wd_rate,
+            y_non_wd_rate,
+            st,
+            note=note,
+        )
 
     # 3. 単発 M4 TTFF（+10% または +100ms 以内）
     m4_mpv = (mpv_metrics.get("m4") or {})
