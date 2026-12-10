@@ -1186,21 +1186,19 @@ impl VideoPlaybackShared {
     }
 
     pub fn measured_peak_nits(&self) -> Option<f64> {
-        if let Some(frame) = self
-            .step_frame
-            .lock()
-            .expect("step frame poisoned")
-            .as_ref()
-        {
-            return self.ensure_measured_peak_nits(frame);
+        // step_frame / last_presented は短いロック区間で clone して即解放し、
+        // decode_write や color_metadata との逆順ロック（AB-BA デッドロック）を防ぐ。
+        let step_frame = self.step_frame.lock().expect("step frame poisoned").clone();
+        if let Some(frame) = step_frame {
+            return self.ensure_measured_peak_nits(&frame);
         }
-        if let Some(frame) = self
+        let last_presented = self
             .last_presented
             .lock()
             .expect("last presented poisoned")
-            .as_ref()
-        {
-            if let Some(peak) = self.ensure_measured_peak_nits(frame) {
+            .clone();
+        if let Some(frame) = last_presented {
+            if let Some(peak) = self.ensure_measured_peak_nits(&frame) {
                 return Some(peak);
             }
             if self.hdr_compute_peak()
@@ -1454,13 +1452,9 @@ impl VideoPlaybackShared {
     }
 
     fn frame_at_position(&self, target: f64, tolerance: f64) -> Option<TimedYuv420Frame> {
-        if let Some(frame) = self
-            .step_frame
-            .lock()
-            .expect("step frame poisoned")
-            .as_ref()
-        {
-            return Some(self.prepare_display_frame(frame.clone()));
+        let step_frame = self.step_frame.lock().expect("step frame poisoned").clone();
+        if let Some(frame) = step_frame {
+            return Some(self.prepare_display_frame(frame));
         }
         let cache_frame = self
             .frame_cache
@@ -1506,12 +1500,12 @@ impl VideoPlaybackShared {
                 return Some(self.prepare_display_frame(frame));
             }
         }
-        self.last_presented
+        let last_presented = self
+            .last_presented
             .lock()
             .expect("last presented poisoned")
-            .as_ref()
-            .cloned()
-            .map(|frame| self.prepare_display_frame(frame))
+            .clone();
+        last_presented.map(|frame| self.prepare_display_frame(frame))
     }
 
     /// コマ送りで提示するフレームを差し込む。次の take_due_frame で最優先される。
@@ -1637,7 +1631,8 @@ impl VideoPlaybackShared {
     /// 表示できなかった古いフレーム数を dropped_frames へ加算する。
     /// コマ送りで差し込まれたフレームはマスタークロックより優先される。
     pub fn take_due_frame(&self, master_seconds: f64) -> Option<TimedYuv420Frame> {
-        if let Some(frame) = self.step_frame.lock().expect("step frame poisoned").take() {
+        let step_frame = self.step_frame.lock().expect("step frame poisoned").take();
+        if let Some(frame) = step_frame {
             let frame = self.prepare_display_frame(frame);
             *self.last_presented.lock().expect("last presented poisoned") = Some(frame.clone());
             return Some(frame);
@@ -3694,5 +3689,86 @@ mod tests {
         // HLG エポック自身の計測値のみが受理されること
         shared.record_gpu_async_peak_nits(gen0, due_hlg3.transfer_epoch(), 180.0);
         assert_eq!(shared.measured_peak_nits(), Some(180.0));
+    }
+
+    #[test]
+    fn v42_zc_014_concurrent_measured_peak_nits_and_empty_queue_push_never_deadlocks() {
+        let pq_meta = VideoColorMetadata {
+            color_space: YuvColorSpace::Bt2020,
+            transfer: HdrTransfer::Pq,
+            ..VideoColorMetadata::default()
+        };
+        let shared = Arc::new(VideoPlaybackShared::new(
+            VideoParams {
+                width: 1920,
+                height: 1080,
+                fps: 60.0,
+                sar_num: 1,
+                sar_den: 1,
+            },
+            pq_meta,
+        ));
+        shared.set_hdr_compute_peak(true);
+        let gen0 = shared.decode_generation();
+        let epoch0 = shared.transfer_epoch();
+        // last_presented に未計測の GPU ゼロコピーフレームを 1 枚提示し、
+        // measured_peak_nits() が decode_generation() を呼ぶ経路を活性化させる。
+        shared.push_frame_with_metadata_for_generation(
+            TimedYuv420Frame::new(
+                0.0,
+                Yuv420Frame::new_gpu(1920, 1080, 10, 1, 1, true, Arc::new(DummyGpuZeroCopyHandle)),
+            )
+            .with_transfer_epoch(epoch0),
+            pq_meta,
+            gen0,
+        );
+        let _initial = shared.take_due_frame(0.0).expect("initial frame");
+        shared.record_gpu_async_peak_nits(gen0, epoch0, 600.0);
+
+        let done = Arc::new(AtomicBool::new(false));
+        let reader_shared = Arc::clone(&shared);
+        let reader_done = Arc::clone(&done);
+        let reader = std::thread::spawn(move || {
+            for _ in 0..2000 {
+                let peak = reader_shared.measured_peak_nits();
+                assert_eq!(peak, Some(600.0));
+            }
+            reader_done.store(true, Ordering::Release);
+        });
+
+        let writer_shared = Arc::clone(&shared);
+        let writer = std::thread::spawn(move || {
+            for i in 1_u32..=2000 {
+                let pts = f64::from(i) * 0.016;
+                // 空キューへの補充（decode_write 保持中に last_presented 参照）と
+                // 消費を反復し、reader との AB-BA デッドロックが起きないことを検証する。
+                writer_shared.push_frame_with_metadata_for_generation(
+                    TimedYuv420Frame::new(
+                        pts,
+                        Yuv420Frame::new_gpu(
+                            1920,
+                            1080,
+                            10,
+                            1,
+                            1,
+                            true,
+                            Arc::new(DummyGpuZeroCopyHandle),
+                        ),
+                    )
+                    .with_transfer_epoch(epoch0),
+                    pq_meta,
+                    gen0,
+                );
+                let _ = writer_shared.take_due_frame(pts);
+            }
+        });
+
+        reader
+            .join()
+            .expect("reader thread should finish without deadlock");
+        writer
+            .join()
+            .expect("writer thread should finish without deadlock");
+        assert!(done.load(Ordering::Acquire));
     }
 }
