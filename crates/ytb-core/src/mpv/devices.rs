@@ -190,4 +190,44 @@ mod tests {
             }
         ));
     }
+
+    #[tokio::test]
+    async fn ytb_player_stub_lists_audio_devices() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_path = dir.path().join("devices.txt");
+        std::fs::write(
+            &data_path,
+            "List of detected audio devices:\n  'auto' (Autoselect device)\n  'wasapi/{1}' (Headphones (USB))\n",
+        )
+        .unwrap();
+
+        #[cfg(windows)]
+        let stub_path = {
+            let p = dir.path().join("ytb-player-stub.cmd");
+            std::fs::write(
+                &p,
+                format!("@echo off\r\ntype \"{}\"\r\n", data_path.display()),
+            )
+            .unwrap();
+            p
+        };
+        #[cfg(not(windows))]
+        let stub_path = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = dir.path().join("ytb-player-stub.sh");
+            std::fs::write(&p, format!("#!/bin/sh\ncat \"{}\"\n", data_path.display())).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+
+        let devs =
+            super::list_audio_devices_with_program(&stub_path, super::PlayerBackend::YtbPlayer)
+                .await
+                .unwrap();
+        assert_eq!(devs.len(), 2);
+        assert_eq!(devs[0].name, "auto");
+        assert_eq!(devs[0].description, "Autoselect device");
+        assert_eq!(devs[1].name, "wasapi/{1}");
+        assert_eq!(devs[1].description, "Headphones (USB)");
+    }
 }

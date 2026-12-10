@@ -47,6 +47,9 @@ pub type VideoEndHook = Arc<dyn Fn(&str, bool, bool, bool) + Send + Sync>;
 /// （仕様決定 DY）。必ず `players` ロックを解放してから呼び出す。
 pub type VideoStartHook = Arc<dyn Fn(&str) + Send + Sync>;
 
+#[cfg(test)]
+type WorkerResolverFn = Arc<dyn Fn(PlayerBackend) -> Result<PathBuf, MpvError> + Send + Sync>;
+
 /// 呼び出し元（`livewait::auto_play` 等）が再生開始前から保持している
 /// チャンネル情報ヒント。待機削除直後の `history_upsert` に続けて書き戻すために使う。
 #[derive(Debug, Clone, Copy, Default)]
@@ -81,6 +84,8 @@ pub struct PlayerManager {
     /// 動画開始時の上位通知フック（`mpv` から `innertube` 等への直接依存を避ける、仕様決定 DY）。
     on_video_start: VideoStartHook,
     event_pump_fn: EventPumpFn,
+    #[cfg(test)]
+    worker_resolver_override: Option<WorkerResolverFn>,
 }
 
 struct PlayerEntry {
@@ -123,7 +128,18 @@ impl PlayerManager {
             on_video_end,
             on_video_start,
             event_pump_fn: super::event_pump_boxed,
+            #[cfg(test)]
+            worker_resolver_override: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_worker_resolver(
+        mut self,
+        resolver: impl Fn(PlayerBackend) -> Result<PathBuf, MpvError> + Send + Sync + 'static,
+    ) -> Self {
+        self.worker_resolver_override = Some(Arc::new(resolver));
+        self
     }
 
     /// `play_video` の実体。mpv 起動→監視タスク起動→履歴行の確保まで行う。
@@ -152,6 +168,13 @@ impl PlayerManager {
         let play_requested_at = crate::util::perf::enabled().then(std::time::Instant::now);
         // バックエンド解決を先に行い、ytb-player 未検出時は mpv へフォールバックせず即座にエラー停止する
         let backend = player_backend(self.db.setting_get(SETTING_PLAYER_BACKEND).ok().flatten());
+        #[cfg(test)]
+        let worker_program = if let Some(ref resolver) = self.worker_resolver_override {
+            resolver(backend)?
+        } else {
+            resolve_worker_program(backend)?
+        };
+        #[cfg(not(test))]
         let worker_program = resolve_worker_program(backend)?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let ytdlp_path = self.ytdlp_resolver.resolve(&self.db).await;
@@ -160,16 +183,14 @@ impl PlayerManager {
             PlayerBackend::Mpv => self.wheel_lua_path.as_deref().and_then(sync_wheel_lua),
             PlayerBackend::YtbPlayer => None,
         };
-        // 音量変化量は数値として解釈できる値だけを script-opts に渡す（mpv 時のみ）
-        let wheel_volume_delta = if backend == PlayerBackend::Mpv {
-            self.db
-                .setting_get(SETTING_WHEEL_VOLUME_DELTA)
-                .ok()
-                .flatten()
-                .filter(|v| v.trim().parse::<f64>().is_ok())
-        } else {
-            None
-        };
+        // 音量変化量は数値として解釈できる値だけを script-opts に渡す
+        // （ytb-player も --script-opts=wheel-volume_delta=<値> をネイティブ解釈するため両バックエンド共通）
+        let wheel_volume_delta = self
+            .db
+            .setting_get(SETTING_WHEEL_VOLUME_DELTA)
+            .ok()
+            .flatten()
+            .filter(|v| v.trim().parse::<f64>().is_ok());
         // HDR 設定（仕様決定 Y）。値は受理集合に検証してから渡し、
         // `auto` や空欄・不正値は未指定として mpv 既定に任せる
         let tone_mapping = self

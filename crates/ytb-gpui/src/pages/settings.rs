@@ -855,16 +855,17 @@ pub fn render_settings_page(
     // ---- 3. player（再生） ----
     if visible.contains(&SettingsSectionId::Player) {
         let on_nav = cb.on_toggle_navigate_on_play.clone();
-        let backend_opts = vec![
-            (
-                "mpv".to_string(),
-                t(lang, "settings.player.backend.mpv").to_string(),
-            ),
-            (
-                "ytb-player".to_string(),
-                t(lang, "settings.player.backend.ytbPlayer").to_string(),
-            ),
-        ];
+        let backend_opts: Vec<(String, String)> = crate::logic::settings::PLAYER_BACKEND_OPTIONS
+            .iter()
+            .map(|&v| {
+                let label_key = if v == "ytb-player" {
+                    "settings.player.backend.ytbPlayer"
+                } else {
+                    "settings.player.backend.mpv"
+                };
+                (v.to_string(), t(lang, label_key).to_string())
+            })
+            .collect();
         let card = section_card(
             t(lang, "settings.player.title"),
             Some(t(lang, "settings.player.desc").to_string().into()),

@@ -242,6 +242,8 @@ async fn run_windows_pipe_server(
     endpoint: &Path,
     session: Arc<PlayerSession>,
 ) -> Result<(), YtbError> {
+    const ERROR_NO_DATA: i32 = 232;
+
     let pipe_name = endpoint.to_string_lossy().to_string();
     let sddl = current_user_sddl()?;
     let mut server = create_restricted_pipe_server(&pipe_name, &sddl, true)?;
@@ -250,23 +252,36 @@ async fn run_windows_pipe_server(
     loop {
         tokio::select! {
             connected = server.connect() => {
-                connected?;
-                let connected_server = server;
-                server = create_restricted_pipe_server(&pipe_name, &sddl, false)?;
-                let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
-                    tracing::warn!(
-                        limit = MAX_IPC_CONCURRENT_CLIENTS,
-                        "IPC 同時接続上限に達したため接続を拒否しました"
-                    );
-                    drop(connected_server);
-                    continue;
-                };
-                let client_id = session.register_client();
-                let session_clone = Arc::clone(&session);
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    handle_client(connected_server, session_clone, client_id).await;
-                });
+                match connected {
+                    Ok(()) => {
+                        let connected_server = server;
+                        server = create_restricted_pipe_server(&pipe_name, &sddl, false)?;
+                        let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+                            tracing::warn!(
+                                limit = MAX_IPC_CONCURRENT_CLIENTS,
+                                "IPC 同時接続上限に達したため接続を拒否しました"
+                            );
+                            drop(connected_server);
+                            continue;
+                        };
+                        let client_id = session.register_client();
+                        let session_clone = Arc::clone(&session);
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            handle_client(connected_server, session_clone, client_id).await;
+                        });
+                    }
+                    // wait_for_socket のプローブが CreateFileW -> 即 CloseHandle を ConnectNamedPipe より先に
+                    // 完了すると Win32 は ERROR_NO_DATA (232) を返す。パイプ名が瞬間的に消えないよう
+                    // 次インスタンスを先に作って旧ハンドルを破棄し、待機を継続する。
+                    Err(err) if err.raw_os_error() == Some(ERROR_NO_DATA) => {
+                        let stale_server = server;
+                        server = create_restricted_pipe_server(&pipe_name, &sddl, false)?;
+                        drop(stale_server);
+                        continue;
+                    }
+                    Err(err) => return Err(err.into()),
+                }
             }
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
@@ -674,6 +689,78 @@ mod tests {
         assert!(
             std::sync::Arc::clone(&sem).try_acquire_owned().is_ok(),
             "切断で許可が解放されること"
+        );
+    }
+
+    #[tokio::test]
+    async fn windows_pipe_server_survives_immediate_probe_disconnect_before_real_client() {
+        let pipe_name = format!(
+            r"\\.\pipe\ytb-player-probe-race-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let endpoint = std::path::PathBuf::from(&pipe_name);
+        let session = crate::session::PlayerSession::new(
+            std::sync::Arc::new(crate::audio::NullAudioSink::new()),
+            true,
+            100.0,
+            1.0,
+            "auto".to_string(),
+        );
+        let server_task = tokio::spawn({
+            let endpoint = endpoint.clone();
+            let session = std::sync::Arc::clone(&session);
+            async move { super::run_windows_pipe_server(&endpoint, session).await }
+        });
+
+        // 複数回の即時 open -> drop プローブを連続送信して ERROR_NO_DATA (232) 競合を起こしても
+        // サーバーが終了せず後続の本クライアントへ正常応答することを確認する
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut probed = 0usize;
+        while probed < 5 && std::time::Instant::now() < deadline {
+            match ClientOptions::new().open(&pipe_name) {
+                Ok(client) => {
+                    drop(client);
+                    probed += 1;
+                }
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(5)).await,
+            }
+        }
+        assert_eq!(probed, 5, "プローブ接続が 5 回成立すること");
+
+        let mut client = loop {
+            match ClientOptions::new().open(&pipe_name) {
+                Ok(c) => break BufReader::new(c),
+                Err(_) if std::time::Instant::now() < deadline => {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                Err(e) => panic!("本クライアント接続に失敗: {e}"),
+            }
+        };
+        client
+            .write_all(br#"{"command":["get_property","mpv-version"],"request_id":1}"#)
+            .await
+            .unwrap();
+        client.write_all(b"\n").await.unwrap();
+        client.flush().await.unwrap();
+        let mut response = String::new();
+        client.read_line(&mut response).await.unwrap();
+        assert!(
+            response.contains(r#""error":"success""#),
+            "プローブ連続切断後も本クライアントが応答を得られること: {response}"
+        );
+
+        session.request_shutdown();
+        let server_res = tokio::time::timeout(std::time::Duration::from_secs(3), server_task)
+            .await
+            .expect("サーバーが停止すること")
+            .unwrap();
+        assert!(
+            server_res.is_ok(),
+            "サーバーが正常終了すること: {server_res:?}"
         );
     }
 }

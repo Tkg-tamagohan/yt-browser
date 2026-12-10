@@ -219,4 +219,50 @@ mod tests {
         assert_eq!(st2.path, None);
         assert_eq!(st2.version, None);
     }
+
+    #[tokio::test]
+    async fn probe_ytb_player_stub_detects_version_and_collect_deps_switches_backend() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_path = dir.path().join("version.txt");
+        std::fs::write(
+            &data_path,
+            "ytb-player 0.15.1 (ffmpeg 9.1)\nbuild details\n",
+        )
+        .unwrap();
+
+        #[cfg(windows)]
+        let stub_path = {
+            let p = dir.path().join("ytb-player-ver.cmd");
+            std::fs::write(
+                &p,
+                format!("@echo off\r\ntype \"{}\"\r\n", data_path.display()),
+            )
+            .unwrap();
+            p
+        };
+        #[cfg(not(windows))]
+        let stub_path = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = dir.path().join("ytb-player-ver.sh");
+            std::fs::write(&p, format!("#!/bin/sh\ncat \"{}\"\n", data_path.display())).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+
+        let st = probe_ytb_player_with_path(Some(&stub_path)).await;
+        assert_eq!(st.name, "ytb-player");
+        assert!(st.detected);
+        assert_eq!(st.path.as_deref(), Some(stub_path.to_str().unwrap()));
+        assert_eq!(st.version.as_deref(), Some("ytb-player 0.15.1"));
+
+        // player.backend = "ytb-player" 設定時は collect_deps_status の先頭行が ytb-player に切り替わる
+        let db = Db::connect_in_memory().unwrap();
+        db.setting_set(SETTING_PLAYER_BACKEND, "ytb-player")
+            .unwrap();
+        let deps = collect_deps_status(&db, &YtDlpResolver::new(None)).await;
+        assert_eq!(deps.len(), 3);
+        assert_eq!(deps[0].name, "ytb-player");
+        assert_eq!(deps[1].name, "yt-dlp");
+        assert_eq!(deps[2].name, "deno");
+    }
 }

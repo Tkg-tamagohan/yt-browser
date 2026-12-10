@@ -497,4 +497,42 @@ mod tests {
         let second = sync_wheel_lua(&target).unwrap();
         assert_eq!(second, target);
     }
+
+    #[test]
+    fn ytb_player_omits_wheel_script_but_keeps_wheel_volume_delta() {
+        let opts = SpawnOptions {
+            backend: PlayerBackend::YtbPlayer,
+            worker_program: PathBuf::from("ytb-player"),
+            video_id: "vid".into(),
+            start_sec: 0.0,
+            ytdl_format: "best".into(),
+            ytdlp_path: Some("yt-dlp".into()),
+            po_token: None,
+            wheel_script: None,
+            wheel_volume_delta: Some("5".into()),
+            pip_geometry: None,
+            pip_fit_aspect: true,
+            tone_mapping: None,
+            hdr_compute_peak: None,
+            extra_args: None,
+            screen: None,
+            network_timeout_ms: 0,
+            hwdec: "auto-safe".into(),
+            demuxer_max_bytes: None,
+            demuxer_max_back_bytes: None,
+            log_dir: None,
+            initial_speed: 1.0,
+            initial_volume: 100.0,
+        };
+        let args = mpv_args(&opts, Path::new("/tmp/test.sock"), None);
+        assert!(
+            !args.iter().any(|a| a.starts_with("--script=")),
+            "ytb-player では --script を渡さないこと"
+        );
+        assert!(
+            args.iter()
+                .any(|a| a == "--script-opts=ytdl_hook-ytdl_path=yt-dlp,wheel-volume_delta=5"),
+            "ytb-player でも --script-opts に wheel-volume_delta を渡すこと: {args:?}"
+        );
+    }
 }

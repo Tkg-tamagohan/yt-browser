@@ -56,7 +56,8 @@ impl fmt::Display for PlayerBackend {
 
 /// `player.backend` の受理値判定（設定保存・インポート検証用）。
 pub fn is_valid_player_backend(value: &str) -> bool {
-    matches!(value.trim(), "mpv" | "ytb-player")
+    let trimmed = value.trim();
+    trimmed.eq_ignore_ascii_case("mpv") || trimmed.eq_ignore_ascii_case("ytb-player")
 }
 
 /// `player.backend` の保存値を解釈する。
@@ -84,7 +85,7 @@ pub fn resolve_worker_program(backend: PlayerBackend) -> Result<PathBuf, MpvErro
 /// 3. `#[cfg(debug_assertions)]` 限定で `target/release/ytb-player[.exe]` → `target/debug/ytb-player[.exe]`
 /// 4. `PATH` 上の `ytb-player[.exe]`
 pub fn resolve_ytb_player_path() -> Result<PathBuf, MpvError> {
-    let env_override = std::env::var(ENV_YTB_PLAYER_PATH).ok();
+    let env_override = std::env::var_os(ENV_YTB_PLAYER_PATH);
     let current_exe = std::env::current_exe().ok();
     let cwd = std::env::current_dir().ok();
     let path_env = std::env::var_os("PATH");
@@ -97,17 +98,52 @@ pub fn resolve_ytb_player_path() -> Result<PathBuf, MpvError> {
     )
 }
 
+/// `OsStr` の前後 ASCII 空白を除き、非空なら `PathBuf` として返す。
+/// 非 UTF-8 の `OsStr` は空でない限りそのまま `PathBuf` として保持し、
+/// `YTB_PLAYER_PATH` 指定時に `None` へ落としてフォールバックしないようにする。
+fn non_empty_env_path(raw: &OsStr) -> Option<PathBuf> {
+    if raw.is_empty() {
+        return None;
+    }
+    match raw.to_str() {
+        Some(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(trimmed))
+            }
+        }
+        None => Some(PathBuf::from(raw)),
+    }
+}
+
+/// 相対パスを `cwd` 基準で解決し、`Command::new` が単一要素名を `PATH` 探索として
+/// 誤解釈するのを防ぐ。`cwd` が `None` で単一要素名の場合は `./<name>` とする。
+fn anchor_relative_path(path: PathBuf, cwd: Option<&Path>) -> PathBuf {
+    if path.is_absolute() {
+        return path;
+    }
+    if let Some(cwd_dir) = cwd {
+        cwd_dir.join(path)
+    } else if path.components().count() == 1 {
+        Path::new(".").join(path)
+    } else {
+        path
+    }
+}
+
 /// テスト用に環境依存値を差し替え可能な `ytb-player` パス解決本体。
 pub(crate) fn resolve_ytb_player_path_with(
-    env_override: Option<&str>,
+    env_override: Option<&OsStr>,
     current_exe: Option<&Path>,
     cwd: Option<&Path>,
     path_env: Option<&OsStr>,
     allow_dev_target: bool,
 ) -> Result<PathBuf, MpvError> {
     // 1. YTB_PLAYER_PATH（明示指定時はフォールバック禁止）
-    if let Some(raw) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
-        let candidate = PathBuf::from(raw);
+    if let Some(raw_path) = env_override.and_then(non_empty_env_path) {
+        let candidate = anchor_relative_path(raw_path, cwd);
         if is_executable_file(&candidate) {
             return Ok(candidate);
         }
@@ -140,10 +176,21 @@ pub(crate) fn resolve_ytb_player_path_with(
         }
     }
 
-    // 4. PATH
+    // 4. PATH（空要素は CWE-427 防止のためスキップし、相対要素は cwd 基準で解決する）
     if let Some(paths) = path_env {
         for dir in std::env::split_paths(paths) {
-            let candidate = dir.join(YTB_PLAYER_BIN);
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let base = if dir.is_relative() {
+                match cwd {
+                    Some(cwd_dir) => cwd_dir.join(&dir),
+                    None => dir,
+                }
+            } else {
+                dir
+            };
+            let candidate = base.join(YTB_PLAYER_BIN);
             if is_executable_file(&candidate) {
                 return Ok(candidate);
             }
@@ -261,7 +308,7 @@ mod tests {
 
         // 1. 有効な YTB_PLAYER_PATH は同階層より優先される
         let resolved = resolve_ytb_player_path_with(
-            Some(env_bin.to_str().unwrap()),
+            Some(env_bin.as_os_str()),
             Some(&fake_exe),
             None,
             None,
@@ -273,7 +320,7 @@ mod tests {
         // 2. 存在しない YTB_PLAYER_PATH は同階層が存在してもフォールバックせず即エラー
         let missing = dir.path().join("missing-ytb-player");
         let err = resolve_ytb_player_path_with(
-            Some(missing.to_str().unwrap()),
+            Some(missing.as_os_str()),
             Some(&fake_exe),
             None,
             None,
@@ -290,7 +337,7 @@ mod tests {
 
         // 3. ディレクトリ指定の YTB_PLAYER_PATH も即エラー（フォールバックしない）
         let err_dir = resolve_ytb_player_path_with(
-            Some(sibling_dir.to_str().unwrap()),
+            Some(sibling_dir.as_os_str()),
             Some(&fake_exe),
             None,
             None,
@@ -299,6 +346,73 @@ mod tests {
         .unwrap_err();
         assert!(matches!(
             err_dir,
+            MpvError::BackendNotFound {
+                backend: PlayerBackend::YtbPlayer,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn relative_env_override_and_empty_path_entries_and_non_utf8_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd_bin = dir.path().join(YTB_PLAYER_BIN);
+        create_stub_executable(&cwd_bin);
+
+        // 単一要素の相対 YTB_PLAYER_PATH は cwd 基準で解決され、ディレクトリ要素付きパスを返す
+        let resolved = resolve_ytb_player_path_with(
+            Some(OsStr::new(YTB_PLAYER_BIN)),
+            None,
+            Some(dir.path()),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(resolved, cwd_bin);
+
+        // PATH の空要素（""）は CWD 拾い上げ（CWE-427）を避けてスキップされる
+        let path_with_empty = std::env::join_paths([Path::new(""), Path::new("")]).unwrap();
+        let err = resolve_ytb_player_path_with(
+            None,
+            None,
+            Some(dir.path()),
+            Some(path_with_empty.as_os_str()),
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            MpvError::BackendNotFound {
+                backend: PlayerBackend::YtbPlayer,
+                ..
+            }
+        ));
+
+        // 非 UTF-8 の YTB_PLAYER_PATH も None に潰さず即エラーで停止する
+        #[cfg(windows)]
+        let bad_os = {
+            use std::os::windows::ffi::OsStringExt;
+            std::ffi::OsString::from_wide(&[0xD800])
+        };
+        #[cfg(unix)]
+        let bad_os = {
+            use std::os::unix::ffi::OsStringExt;
+            std::ffi::OsString::from_vec(vec![0xFF])
+        };
+        let sibling_dir = dir.path().join("app");
+        let sibling_bin = sibling_dir.join(YTB_PLAYER_BIN);
+        create_stub_executable(&sibling_bin);
+        let fake_exe = sibling_dir.join("ytb-gpui");
+        let err_non_utf8 = resolve_ytb_player_path_with(
+            Some(bad_os.as_os_str()),
+            Some(&fake_exe),
+            Some(dir.path()),
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_non_utf8,
             MpvError::BackendNotFound {
                 backend: PlayerBackend::YtbPlayer,
                 ..
@@ -325,7 +439,7 @@ mod tests {
 
         // PATH のみ存在
         let r = resolve_ytb_player_path_with(
-            Some("   "),
+            Some(OsStr::new("   ")),
             Some(&fake_exe),
             Some(dir.path()),
             Some(path_env.as_os_str()),
