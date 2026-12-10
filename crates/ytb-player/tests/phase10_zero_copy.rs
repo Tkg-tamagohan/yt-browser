@@ -326,6 +326,219 @@ fn v42_zc_004_20_resolution_switches_plane_pool_bounded_and_startup_barrier() {
     assert!(Arc::ptr_eq(&resolved, &shared_renderer));
 }
 
+#[cfg(windows)]
+#[test]
+fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_matches_cpu() {
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE, D3D11_MAPPED_SUBRESOURCE,
+        D3D11_MAP_WRITE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC,
+    };
+    use ytb_player::hdr::{normalized_luma, pq_eotf_nits};
+    use ytb_player::render::{D3d11ZeroCopyFrame, D3d11ZeroCopyRing};
+
+    let renderer = GpuYuvRenderer::new_headless().unwrap();
+    let shared_ctx = renderer.shared_device_context();
+
+    // 1. Padded NV12 Texture2DArray (64x64 allocated, 64x60 visible; rows 60..64 are bright magenta).
+    let tex_w = 64_u32;
+    let tex_h = 64_u32;
+    let vis_h = 60_u32;
+    let nv12_desc = D3D11_TEXTURE2D_DESC {
+        Width: tex_w,
+        Height: tex_h,
+        MipLevels: 1,
+        ArraySize: 2,
+        Format: DXGI_FORMAT_NV12,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut nv12_tex = None;
+    unsafe {
+        shared_ctx
+            .device()
+            .CreateTexture2D(&nv12_desc, None, Some(&mut nv12_tex))
+    }
+    .unwrap();
+    let nv12_tex = nv12_tex.unwrap();
+    let staging_nv12_desc = D3D11_TEXTURE2D_DESC {
+        ArraySize: 1,
+        Usage: D3D11_USAGE_STAGING,
+        BindFlags: 0,
+        CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+        ..nv12_desc
+    };
+    let mut staging_nv12 = None;
+    unsafe {
+        shared_ctx
+            .device()
+            .CreateTexture2D(&staging_nv12_desc, None, Some(&mut staging_nv12))
+    }
+    .unwrap();
+    let staging_nv12 = staging_nv12.unwrap();
+    // Fill staging NV12: visible rows 0..60 = black (Y=16, U=128, V=128),
+    // padding rows 60..64 = bright magenta (Y=235, U=240, V=240).
+    unsafe {
+        let _lock = shared_ctx.device_lock().lock();
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        shared_ctx
+            .context()
+            .Map(&staging_nv12, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))
+            .unwrap();
+        let pitch = mapped.RowPitch as usize;
+        let base = mapped.pData as *mut u8;
+        for y in 0..tex_h as usize {
+            let luma = if (y as u32) < vis_h { 16_u8 } else { 235_u8 };
+            std::slice::from_raw_parts_mut(base.add(y * pitch), tex_w as usize).fill(luma);
+        }
+        let uv_base = base.add(tex_h as usize * pitch);
+        for cy in 0..(tex_h as usize / 2) {
+            let (u, v) = if (cy as u32) < (vis_h / 2) { (128_u8, 128_u8) } else { (240_u8, 240_u8) };
+            let row = std::slice::from_raw_parts_mut(uv_base.add(cy * pitch), tex_w as usize);
+            for cx in 0..(tex_w as usize / 2) {
+                row[cx * 2] = u;
+                row[cx * 2 + 1] = v;
+            }
+        }
+        shared_ctx.context().Unmap(&staging_nv12, 0);
+        shared_ctx
+            .context()
+            .CopySubresourceRegion(&nv12_tex, 1, 0, 0, 0, &staging_nv12, 0, None);
+    }
+    let nv12_srvs = shared_ctx.create_direct_array_srvs(&nv12_tex, 1, false).unwrap();
+    let direct_nv12 = Arc::new(D3d11ZeroCopyFrame::from_direct_array_slice(
+        &nv12_tex,
+        nv12_srvs,
+        false,
+        Arc::new(()),
+    ));
+    let gpu_nv12_frame = Yuv420Frame::new_gpu(tex_w, vis_h, 8, 1, 1, false, direct_nv12);
+    let rgba = renderer.render_offscreen(&gpu_nv12_frame).unwrap();
+    assert_eq!(rgba.width, tex_w);
+    assert_eq!(rgba.height, vis_h);
+    // Check bottom-most visible row (y = 59): must be black with zero magenta bleed from row 60..64.
+    let bottom_row_start = ((vis_h - 1) * tex_w * 4) as usize;
+    for x in 0..tex_w as usize {
+        let px = &rgba.pixels[bottom_row_start + x * 4..bottom_row_start + x * 4 + 4];
+        assert!(
+            px[0] <= 2 && px[1] <= 2 && px[2] <= 2,
+            "uv_max クランプで端数パディング行のマゼンタ滲みを遮断すること (x={x}): {px:?}"
+        );
+    }
+
+    // 2. 10-bit P010 Texture2DArray: test cs_5_0 measure_gpu_peak_nits on DirectArraySlice and RingSlot.
+    let visible_peak_code = 700_u16 << 6;
+    let padding_bright_code = 940_u16 << 6;
+    let base_code = 64_u16 << 6;
+    let p010_desc = D3D11_TEXTURE2D_DESC {
+        Format: DXGI_FORMAT_P010,
+        ..nv12_desc
+    };
+    let mut p010_tex = None;
+    unsafe {
+        shared_ctx
+            .device()
+            .CreateTexture2D(&p010_desc, None, Some(&mut p010_tex))
+    }
+    .unwrap();
+    let p010_tex = p010_tex.unwrap();
+    let staging_p010_desc = D3D11_TEXTURE2D_DESC {
+        Format: DXGI_FORMAT_P010,
+        ..staging_nv12_desc
+    };
+    let mut staging_p010 = None;
+    unsafe {
+        shared_ctx
+            .device()
+            .CreateTexture2D(&staging_p010_desc, None, Some(&mut staging_p010))
+    }
+    .unwrap();
+    let staging_p010 = staging_p010.unwrap();
+    unsafe {
+        let _lock = shared_ctx.device_lock().lock();
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        shared_ctx
+            .context()
+            .Map(&staging_p010, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))
+            .unwrap();
+        let pitch = mapped.RowPitch as usize;
+        let base = mapped.pData as *mut u8;
+        for y in 0..tex_h as usize {
+            let row = std::slice::from_raw_parts_mut(base.add(y * pitch) as *mut u16, tex_w as usize);
+            for (x, slot) in row.iter_mut().enumerate() {
+                *slot = if (y as u32) >= vis_h {
+                    // Bright padding row that MUST be ignored by cs_peak_array_main (src_height = 60).
+                    padding_bright_code
+                } else if x < 16 && y < 16 {
+                    visible_peak_code
+                } else {
+                    base_code
+                };
+            }
+        }
+        let uv_base = base.add(tex_h as usize * pitch);
+        for cy in 0..(tex_h as usize / 2) {
+            let row = std::slice::from_raw_parts_mut(uv_base.add(cy * pitch) as *mut u16, tex_w as usize);
+            row.fill(512_u16 << 6);
+        }
+        shared_ctx.context().Unmap(&staging_p010, 0);
+        shared_ctx
+            .context()
+            .CopySubresourceRegion(&p010_tex, 1, 0, 0, 0, &staging_p010, 0, None);
+    }
+
+    let hdr_meta = VideoColorMetadata {
+        color_space: YuvColorSpace::Bt2020,
+        range: VideoColorRange::Limited,
+        transfer: HdrTransfer::Pq,
+        bt2020_primaries: true,
+        ..VideoColorMetadata::default()
+    };
+    let expected_nits = pq_eotf_nits(normalized_luma(
+        f64::from(visible_peak_code) / 65535.0,
+        VideoColorRange::Limited,
+        10,
+    ));
+
+    // DirectArraySlice (cs_peak_array_main)
+    let p010_srvs = shared_ctx.create_direct_array_srvs(&p010_tex, 1, true).unwrap();
+    let direct_p010 = Arc::new(D3d11ZeroCopyFrame::from_direct_array_slice(
+        &p010_tex,
+        p010_srvs,
+        true,
+        Arc::new(()),
+    ));
+    let gpu_p010_direct = Yuv420Frame::new_gpu(tex_w, vis_h, 10, 1, 1, true, direct_p010);
+    let direct_peak = renderer
+        .measure_gpu_peak_nits(&gpu_p010_direct, &hdr_meta)
+        .expect("DirectArraySlice で cs_5_0 ピーク輝度を計測できること");
+    assert!(
+        (direct_peak - expected_nits).abs() / expected_nits < 0.01,
+        "DirectArraySlice ピーク輝度が期待値と一致しパディング行を無視すること: got={direct_peak}, expected={expected_nits}"
+    );
+
+    // RingSlot (cs_peak_main)
+    let mut ring = D3d11ZeroCopyRing::new(shared_ctx);
+    let cancel = AtomicBool::new(false);
+    let ring_p010 = ring
+        .copy_from_array_slice(&p010_tex, 1, tex_w, vis_h, true, &cancel)
+        .unwrap()
+        .expect("P010 RingSlot を取得できること");
+    let gpu_p010_ring = Yuv420Frame::new_gpu(tex_w, vis_h, 10, 1, 1, true, ring_p010);
+    let ring_peak = renderer
+        .measure_gpu_peak_nits(&gpu_p010_ring, &hdr_meta)
+        .expect("RingSlot で cs_5_0 ピーク輝度を計測できること");
+    assert!(
+        (ring_peak - expected_nits).abs() / expected_nits < 0.01,
+        "RingSlot ピーク輝度が期待値と一致すること: got={ring_peak}, expected={expected_nits}"
+    );
+}
+
 fn mean_rgb_diff(a: &[u8], b: &[u8]) -> f64 {
     assert_eq!(a.len(), b.len());
     let mut sum = 0.0_f64;

@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, ThreadId};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use windows::core::Interface;
 use windows::Win32::Foundation::{CloseHandle, DXGI_STATUS_OCCLUDED, HANDLE, HWND, LUID, S_OK};
@@ -61,8 +61,12 @@ use crate::hdr::{
 };
 use crate::model::{GpuVideoFrameHandle, RgbaFrame, Yuv420Frame, Yuv420PlaneLayout};
 
-const MAX_DIRECT_ARRAY_SRV_CACHE: usize = 32;
 pub(crate) const ZERO_COPY_RING_SLOTS: usize = 4;
+
+/// `Texture2DArray` 直接 SRV 経路（B-2）で共有する `(Y SRV, UV SRV)` ペア。
+/// デコーダおよびインフライトフレームの `Arc` 寿命に紐付けることで、
+/// 解像度切替・動画切替時に旧 `Texture2DArray` の VRAM 残留とポインタ再利用 ABA を構造的に排除する。
+pub type DirectArraySrvs = (ID3D11ShaderResourceView, ID3D11ShaderResourceView);
 
 /// FFmpeg `AVD3D11VADeviceContext.lock` / `unlock` が要求する再入可能排他ロック。
 /// 描画スレッド（RAII ガード）と FFmpeg デコードスレッド（C コールバック）の双方が
@@ -171,6 +175,30 @@ impl D3d11SharedDeviceContext {
         !self.is_warp
     }
 
+    /// 与えられた `Texture2DArray` の指定スライスに対して `D3D11_SRV_DIMENSION_TEXTURE2DARRAY`
+    /// (`FirstArraySlice = array_slice, ArraySize = 1`) で NV12/P010 の Y/UV SRV を直接生成する（B-2 直接 SRV 経路）。
+    pub fn create_direct_array_srvs(
+        &self,
+        texture: &ID3D11Texture2D,
+        array_slice: u32,
+        is_10bit: bool,
+    ) -> Result<Arc<DirectArraySrvs>, YtbError> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut desc) };
+        if (desc.BindFlags & (D3D11_BIND_SHADER_RESOURCE.0 as u32)) == 0 {
+            return Err(YtbError::Render(
+                "Texture2DArray に D3D11_BIND_SHADER_RESOURCE が付与されていません".into(),
+            ));
+        }
+        if array_slice >= desc.ArraySize.max(1) {
+            return Err(YtbError::Render(format!(
+                "array_slice={array_slice} が ArraySize={} を超えています",
+                desc.ArraySize
+            )));
+        }
+        create_array_nv12_p010_srvs(&self.device, texture, array_slice, is_10bit).map(Arc::new)
+    }
+
     /// 与えられた `Texture2DArray` に対して `D3D11_SRV_DIMENSION_TEXTURE2DARRAY` で
     /// NV12/P010 の Y/UV SRV を直接生成できるか事前検証する（B-2 直接 SRV 判定）。
     pub fn can_sample_array_directly(
@@ -178,12 +206,7 @@ impl D3d11SharedDeviceContext {
         texture: &ID3D11Texture2D,
         is_10bit: bool,
     ) -> bool {
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        unsafe { texture.GetDesc(&mut desc) };
-        if (desc.BindFlags & (D3D11_BIND_SHADER_RESOURCE.0 as u32)) == 0 {
-            return false;
-        }
-        create_array_nv12_p010_srvs(&self.device, texture, desc.ArraySize, is_10bit).is_ok()
+        self.create_direct_array_srvs(texture, 0, is_10bit).is_ok()
     }
 }
 
@@ -308,10 +331,10 @@ impl Drop for D3d11RingSlotLease {
 
 enum D3d11ZeroCopyInner {
     /// B-2 一次経路: デコーダ `Texture2DArray` スライスを GPU コピー 0 回で直接 SRV サンプルする。
+    /// SRV は `FirstArraySlice = slice, ArraySize = 1` で生成しフレーム／デコーダの `Arc` 寿命に
+    /// 紐付けるため、解放と同時に `Texture2DArray` 参照も破棄される。
     DirectArraySlice {
-        texture: ID3D11Texture2D,
-        array_slice: u32,
-        array_size: u32,
+        srvs: Arc<DirectArraySrvs>,
         _owner: Arc<dyn Any + Send + Sync>,
     },
     /// B-1 自動退避経路: 同一デバイス内 `K = 4` 独立リングスロットをサンプルする。
@@ -341,10 +364,11 @@ impl std::fmt::Debug for D3d11ZeroCopyFrame {
 }
 
 impl D3d11ZeroCopyFrame {
-    /// B-2 一次経路: FFmpeg `AVFrame` の所有権 (`owner`) を保持したまま `Texture2DArray` スライスを包む。
+    /// B-2 一次経路: FFmpeg `AVFrame` の所有権 (`owner`) と共有 SRV を保持したまま
+    /// `Texture2DArray` スライスを包む。
     pub fn from_direct_array_slice(
-        texture: ID3D11Texture2D,
-        array_slice: u32,
+        texture: &ID3D11Texture2D,
+        srvs: Arc<DirectArraySrvs>,
         is_10bit: bool,
         owner: Arc<dyn Any + Send + Sync>,
     ) -> Self {
@@ -352,9 +376,7 @@ impl D3d11ZeroCopyFrame {
         unsafe { texture.GetDesc(&mut desc) };
         Self {
             inner: D3d11ZeroCopyInner::DirectArraySlice {
-                texture,
-                array_slice,
-                array_size: desc.ArraySize.max(1),
+                srvs,
                 _owner: owner,
             },
             tex_width: desc.Width.max(1),
@@ -422,7 +444,6 @@ pub struct GpuYuvRenderer {
     peak_staging_buf: ID3D11Buffer,
     last_uniform_bytes: Mutex<Option<[u8; 48]>>,
     plane_resources: Mutex<HashMap<PlaneResourceKey, PlaneResources>>,
-    direct_array_srvs: Mutex<HashMap<(usize, bool), (ID3D11ShaderResourceView, ID3D11ShaderResourceView)>>,
 }
 
 // SAFETY: D3D11 は `ID3D10Multithread::SetMultithreadProtected(TRUE)` を有効化したうえで、
@@ -679,7 +700,6 @@ impl GpuYuvRenderer {
             peak_staging_buf,
             last_uniform_bytes: Mutex::new(None),
             plane_resources: Mutex::new(HashMap::new()),
-            direct_array_srvs: Mutex::new(HashMap::new()),
         })
     }
 
@@ -710,17 +730,7 @@ impl GpuYuvRenderer {
             .and_then(|handle| handle.as_any().downcast_ref::<D3d11ZeroCopyFrame>())?;
         let _guard = self.device_lock.lock();
         let (y_srv, is_array, array_slice) = match &gpu.inner {
-            D3d11ZeroCopyInner::DirectArraySlice {
-                texture,
-                array_slice,
-                array_size,
-                ..
-            } => {
-                let (y_srv, _) = self
-                    .get_or_create_direct_array_srvs(texture, *array_size, gpu.is_10bit)
-                    .ok()?;
-                (y_srv, true, *array_slice)
-            }
+            D3d11ZeroCopyInner::DirectArraySlice { srvs, .. } => (srvs.0.clone(), true, 0),
             D3d11ZeroCopyInner::RingSlot { lease } => {
                 let slot = &lease.pool.slots[lease.slot_index];
                 (slot.y_srv.clone(), false, 0)
@@ -1045,15 +1055,9 @@ impl GpuYuvRenderer {
         let vp = make_viewport(target_width, target_height, viewport);
 
         match &gpu.inner {
-            D3d11ZeroCopyInner::DirectArraySlice {
-                texture,
-                array_slice,
-                array_size,
-                ..
-            } => {
-                let (y_srv, uv_srv) =
-                    self.get_or_create_direct_array_srvs(texture, *array_size, gpu.is_10bit)?;
-                self.update_array_cb_locked(*array_slice, frame.width, frame.height)?;
+            D3d11ZeroCopyInner::DirectArraySlice { srvs, .. } => {
+                let (y_srv, uv_srv) = (srvs.0.clone(), srvs.1.clone());
+                self.update_array_cb_locked(0, frame.width, frame.height)?;
                 unsafe {
                     self.context
                         .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);
@@ -1107,28 +1111,6 @@ impl GpuYuvRenderer {
             }
         }
         Ok(())
-    }
-
-    fn get_or_create_direct_array_srvs(
-        &self,
-        texture: &ID3D11Texture2D,
-        array_size: u32,
-        is_10bit: bool,
-    ) -> Result<(ID3D11ShaderResourceView, ID3D11ShaderResourceView), YtbError> {
-        let key = (texture.as_raw() as usize, is_10bit);
-        let mut cache = self
-            .direct_array_srvs
-            .lock()
-            .expect("direct array SRV cache poisoned");
-        if let Some(srvs) = cache.get(&key) {
-            return Ok(srvs.clone());
-        }
-        if cache.len() >= MAX_DIRECT_ARRAY_SRV_CACHE {
-            cache.clear();
-        }
-        let srvs = create_array_nv12_p010_srvs(&self.device, texture, array_size, is_10bit)?;
-        cache.insert(key, srvs.clone());
-        Ok(srvs)
     }
 
     fn update_array_cb_locked(
@@ -1651,7 +1633,7 @@ fn create_peak_compute_buffers(
 fn create_array_nv12_p010_srvs(
     device: &ID3D11Device,
     texture: &ID3D11Texture2D,
-    array_size: u32,
+    array_slice: u32,
     is_10bit: bool,
 ) -> Result<(ID3D11ShaderResourceView, ID3D11ShaderResourceView), YtbError> {
     let (y_fmt, uv_fmt) = if is_10bit {
@@ -1666,8 +1648,8 @@ fn create_array_nv12_p010_srvs(
             Texture2DArray: D3D11_TEX2D_ARRAY_SRV {
                 MostDetailedMip: 0,
                 MipLevels: 1,
-                FirstArraySlice: 0,
-                ArraySize: array_size.max(1),
+                FirstArraySlice: array_slice,
+                ArraySize: 1,
             },
         },
     };
@@ -1771,16 +1753,12 @@ fn acquire_ring_slot(pool: &RingPoolInner, cancel: &AtomicBool) -> Option<usize>
         .free_indices
         .lock()
         .expect("d3d11 ring free list poisoned");
-    let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         if cancel.load(Ordering::Acquire) {
             return None;
         }
         if let Some(index) = free.pop() {
             return Some(index);
-        }
-        if Instant::now() >= deadline {
-            return None;
         }
         let (next, _) = pool
             .slot_available

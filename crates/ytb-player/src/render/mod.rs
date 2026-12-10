@@ -9,7 +9,7 @@ mod d3d11;
 #[cfg(windows)]
 pub use d3d11::{
     D3d11SharedDeviceContext, D3d11WindowSurface, D3d11ZeroCopyFrame, D3d11ZeroCopyRing,
-    GpuYuvRenderer, ReentrantDeviceLock,
+    DirectArraySrvs, GpuYuvRenderer, ReentrantDeviceLock,
 };
 
 #[cfg(not(windows))]

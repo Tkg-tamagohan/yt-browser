@@ -131,7 +131,7 @@ impl SpscPcmRingBuffer {
             for (channel, frame_bits) in frame_bits.iter_mut().enumerate().take(self.channels) {
                 let position = head.wrapping_add(channel);
                 let slot = position % self.capacity_values;
-                *frame_bits = self.slots[slot].load(Ordering::Relaxed);
+                *frame_bits = self.slots[slot].load(Ordering::Acquire);
             }
             // スロット読み取り完了後に世代を再確認し、clear() 後の上書きデータ混入を遮断する。
             fence(Ordering::Acquire);

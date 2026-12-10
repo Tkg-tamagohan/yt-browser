@@ -25,7 +25,8 @@ use crate::model::{
 };
 #[cfg(windows)]
 use crate::render::{
-    D3d11SharedDeviceContext, D3d11ZeroCopyFrame, D3d11ZeroCopyRing, ReentrantDeviceLock,
+    D3d11SharedDeviceContext, D3d11ZeroCopyFrame, D3d11ZeroCopyRing, DirectArraySrvs,
+    ReentrantDeviceLock,
 };
 
 pub(crate) const VIDEO_QUEUE_CAPACITY_CPU: usize = 3;
@@ -725,11 +726,22 @@ unsafe impl Send for OwnedVideoFrame {}
 unsafe impl Sync for OwnedVideoFrame {}
 
 #[cfg(windows)]
+struct CachedDirectArraySrvs {
+    tex_ptr: usize,
+    array_size: u32,
+    is_10bit: bool,
+    slots: Vec<Option<Arc<DirectArraySrvs>>>,
+}
+
+#[cfg(windows)]
 struct D3d11ZeroCopyState {
     shared: D3d11SharedDeviceContext,
     ring: D3d11ZeroCopyRing,
     use_ring_fallback: bool,
-    verified_direct_tex: Option<usize>,
+    /// デコーダの `Texture2DArray` スライス単位で共有する直接 SRV キャッシュ。
+    /// `FirstArraySlice = slice, ArraySize = 1` で生成し、デコーダ破棄時に同時解放されるため
+    /// VRAM 残留・ポインタ再利用 ABA・AMD RDNA3 の配列 UV ストライド不整合をすべて回避する。
+    cached_direct_srvs: Option<CachedDirectArraySrvs>,
 }
 
 #[cfg(windows)]
@@ -740,7 +752,7 @@ impl D3d11ZeroCopyState {
             shared,
             ring,
             use_ring_fallback: false,
-            verified_direct_tex: None,
+            cached_direct_srvs: None,
         }
     }
 
@@ -751,7 +763,7 @@ impl D3d11ZeroCopyState {
         cancel: &AtomicBool,
     ) -> Result<Option<Yuv420Frame>, YtbError> {
         use windows::core::Interface;
-        use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+        use windows::Win32::Graphics::Direct3D11::{ID3D11Texture2D, D3D11_TEXTURE2D_DESC};
 
         let width = decoded.width();
         let height = decoded.height();
@@ -790,23 +802,62 @@ impl D3d11ZeroCopyState {
 
         // 一次経路 (B-2): デコーダ Texture2DArray スライスを GPU コピー 0 回で直接 SRV サンプル。
         if !self.use_ring_fallback {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { texture.GetDesc(&mut desc) };
             let tex_key = raw_tex as usize;
-            if self.verified_direct_tex != Some(tex_key) {
-                if self.shared.can_sample_array_directly(&texture, is_10bit) {
-                    self.verified_direct_tex = Some(tex_key);
-                } else {
-                    tracing::warn!(
-                        "D3D11VA 直接 SRV 作成不可のため同一デバイス内 K=4 リング経路 (B-1) へ自動退避します"
-                    );
-                    self.use_ring_fallback = true;
-                }
+            let array_size = desc.ArraySize.max(1);
+            let slice_idx = array_slice as usize;
+            let needs_reset = self.cached_direct_srvs.as_ref().is_none_or(|cached| {
+                cached.tex_ptr != tex_key
+                    || cached.array_size != array_size
+                    || cached.is_10bit != is_10bit
+            });
+            if needs_reset {
+                self.cached_direct_srvs = Some(CachedDirectArraySrvs {
+                    tex_ptr: tex_key,
+                    array_size,
+                    is_10bit,
+                    slots: vec![None; array_size as usize],
+                });
             }
-            if !self.use_ring_fallback {
+            let cached_slot = self
+                .cached_direct_srvs
+                .as_mut()
+                .and_then(|cached| cached.slots.get_mut(slice_idx));
+            let srvs = if let Some(slot) = cached_slot {
+                if let Some(existing) = slot.as_ref() {
+                    Some(Arc::clone(existing))
+                } else {
+                    match self
+                        .shared
+                        .create_direct_array_srvs(&texture, array_slice, is_10bit)
+                    {
+                        Ok(created) => {
+                            *slot = Some(Arc::clone(&created));
+                            Some(created)
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                error = %error,
+                                "D3D11VA 直接 SRV 作成不可のため同一デバイス内 K=4 リング経路 (B-1) へ自動退避します"
+                            );
+                            self.cached_direct_srvs = None;
+                            self.use_ring_fallback = true;
+                            None
+                        }
+                    }
+                }
+            } else {
+                self.cached_direct_srvs = None;
+                self.use_ring_fallback = true;
+                None
+            };
+            if let Some(srvs) = srvs {
                 let owner: Arc<dyn std::any::Any + Send + Sync> =
                     Arc::new(OwnedVideoFrame(decoded));
                 let gpu_frame = Arc::new(D3d11ZeroCopyFrame::from_direct_array_slice(
-                    texture,
-                    array_slice,
+                    &texture,
+                    srvs,
                     is_10bit,
                     owner,
                 ));
@@ -2095,114 +2146,130 @@ fn run_video_decoder(
                 Ok(())
             }
         };
-        if let Err(error) = result {
-            if !cancel.load(Ordering::Acquire) {
-                if prepared.hardware_copy && !hardware_output_started {
-                    #[cfg(windows)]
-                    let was_zero_copy = prepared.zero_copy.take().is_some();
-                    #[cfg(not(windows))]
-                    let was_zero_copy = false;
-                    let next_mode = if was_zero_copy {
-                        shared
-                            .queue_capacity_frames
-                            .store(cpu_video_queue_capacity(shared.params()), Ordering::Release);
-                        shared.wake_queue_waiters();
-                        tracing::warn!(
-                            error = %error,
-                            "d3d11va zero-copy failed before first output; retrying with hwdec-copy/software"
-                        );
-                        prepared.hwdec_mode
-                    } else {
-                        tracing::warn!(
-                            error = %error,
-                            "hwdec-copy decode failed before first output; retrying with software decoder"
-                        );
-                        eprintln!(
-                            "hwdec-copy decode failed before first output; retrying with software decoder: {}",
-                            error
-                        );
-                        HwDecodeMode::No
-                    };
-                    match open_video_decoder(prepared.parameters.clone(), next_mode) {
-                        Ok((decoder, hardware_copy)) => {
-                            prepared.decoder = decoder;
-                            prepared.hardware_copy = hardware_copy;
-                            scaler_state = None;
-                            hardware_output_started = false;
-                            let replay_packets = std::mem::take(&mut pending_hardware_packets);
-                            pending_hardware_bytes = 0;
-                            for (packet, _) in replay_packets {
-                                if cancel.load(Ordering::Acquire) {
-                                    break;
-                                }
-                                let replay_result = prepared
-                                    .decoder
-                                    .send_packet(&packet)
-                                    .map_err(YtbError::from)
-                                    .and_then(|()| {
-                                        drain_video_frames(
-                                            &mut prepared.decoder,
-                                            &timeline,
-                                            &shared,
-                                            &cancel,
-                                            &mut scaler_state,
-                                            &plane_pool,
-                                            &mut hw_transfer_frame,
-                                            #[cfg(windows)]
-                                            &mut prepared.zero_copy,
-                                            &mut seek_edge,
-                                            cache_leading_frames,
-                                            generation,
-                                            reconnect_discard_before_seconds,
-                                            &mut hardware_output_started,
-                                        )
-                                    });
-                                if let Err(replay_error) = replay_result {
-                                    shared.set_error_for_generation(
-                                        replay_error.to_string(),
-                                        generation,
-                                    );
-                                    break;
-                                }
-                            }
-                            if decoder_eof {
-                                let eof_result = prepared
-                                    .decoder
-                                    .send_eof()
-                                    .map_err(YtbError::from)
-                                    .and_then(|()| {
-                                        drain_video_frames(
-                                            &mut prepared.decoder,
-                                            &timeline,
-                                            &shared,
-                                            &cancel,
-                                            &mut scaler_state,
-                                            &plane_pool,
-                                            &mut hw_transfer_frame,
-                                            #[cfg(windows)]
-                                            &mut prepared.zero_copy,
-                                            &mut seek_edge,
-                                            cache_leading_frames,
-                                            generation,
-                                            reconnect_discard_before_seconds,
-                                            &mut hardware_output_started,
-                                        )
-                                    });
-                                match eof_result {
-                                    Ok(()) => shared.set_eof_for_generation(generation),
-                                    Err(eof_error) => shared.set_error_for_generation(
-                                        eof_error.to_string(),
-                                        generation,
-                                    ),
-                                }
-                            }
-                        }
-                        Err(fallback_error) => {
-                            shared.set_error_for_generation(fallback_error.to_string(), generation);
-                        }
-                    }
-                } else {
+        if let Err(mut error) = result {
+            while !cancel.load(Ordering::Acquire) {
+                if !prepared.hardware_copy || hardware_output_started {
                     shared.set_error_for_generation(error.to_string(), generation);
+                    break;
+                }
+                #[cfg(windows)]
+                let was_zero_copy = prepared.zero_copy.take().is_some();
+                #[cfg(not(windows))]
+                let was_zero_copy = false;
+                let next_mode = if was_zero_copy {
+                    shared
+                        .queue_capacity_frames
+                        .store(cpu_video_queue_capacity(shared.params()), Ordering::Release);
+                    shared.wake_queue_waiters();
+                    tracing::warn!(
+                        error = %error,
+                        "d3d11va zero-copy failed before first output; retrying with hwdec-copy/software"
+                    );
+                    prepared.hwdec_mode
+                } else {
+                    tracing::warn!(
+                        error = %error,
+                        "hwdec-copy decode failed before first output; retrying with software decoder"
+                    );
+                    eprintln!(
+                        "hwdec-copy decode failed before first output; retrying with software decoder: {}",
+                        error
+                    );
+                    HwDecodeMode::No
+                };
+                match open_video_decoder(prepared.parameters.clone(), next_mode) {
+                    Ok((decoder, hardware_copy)) => {
+                        prepared.decoder = decoder;
+                        prepared.hardware_copy = hardware_copy;
+                        scaler_state = None;
+                        hardware_output_started = false;
+                        // hwdec-copy がさらに失敗した場合に software へ再リプレイできるよう、
+                        // hardware_copy=true の間は pending_hardware_packets を保持して参照再生する。
+                        let mut replay_failed: Option<YtbError> = None;
+                        for (packet, _) in &pending_hardware_packets {
+                            if cancel.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let replay_result = prepared
+                                .decoder
+                                .send_packet(packet)
+                                .map_err(YtbError::from)
+                                .and_then(|()| {
+                                    drain_video_frames(
+                                        &mut prepared.decoder,
+                                        &timeline,
+                                        &shared,
+                                        &cancel,
+                                        &mut scaler_state,
+                                        &plane_pool,
+                                        &mut hw_transfer_frame,
+                                        #[cfg(windows)]
+                                        &mut prepared.zero_copy,
+                                        &mut seek_edge,
+                                        cache_leading_frames,
+                                        generation,
+                                        reconnect_discard_before_seconds,
+                                        &mut hardware_output_started,
+                                    )
+                                });
+                            if let Err(replay_error) = replay_result {
+                                replay_failed = Some(replay_error);
+                                break;
+                            }
+                        }
+                        if let Some(replay_error) = replay_failed {
+                            error = replay_error;
+                            continue;
+                        }
+                        if !prepared.hardware_copy || hardware_output_started {
+                            pending_hardware_packets.clear();
+                            pending_hardware_bytes = 0;
+                        }
+                        if decoder_eof {
+                            let eof_result = prepared
+                                .decoder
+                                .send_eof()
+                                .map_err(YtbError::from)
+                                .and_then(|()| {
+                                    drain_video_frames(
+                                        &mut prepared.decoder,
+                                        &timeline,
+                                        &shared,
+                                        &cancel,
+                                        &mut scaler_state,
+                                        &plane_pool,
+                                        &mut hw_transfer_frame,
+                                        #[cfg(windows)]
+                                        &mut prepared.zero_copy,
+                                        &mut seek_edge,
+                                        cache_leading_frames,
+                                        generation,
+                                        reconnect_discard_before_seconds,
+                                        &mut hardware_output_started,
+                                    )
+                                });
+                            match eof_result {
+                                Ok(()) => {
+                                    shared.set_eof_for_generation(generation);
+                                    break;
+                                }
+                                Err(eof_error) => {
+                                    error = eof_error;
+                                    continue;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    Err(fallback_error) => {
+                        if next_mode != HwDecodeMode::No {
+                            prepared.hardware_copy = true;
+                            error = fallback_error;
+                            continue;
+                        }
+                        shared.set_error_for_generation(fallback_error.to_string(), generation);
+                        break;
+                    }
                 }
             }
         }
