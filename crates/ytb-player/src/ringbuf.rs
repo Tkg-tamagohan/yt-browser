@@ -412,6 +412,9 @@ mod tests {
         stop.store(true, Ordering::Release);
         ring.close();
         producer.join().unwrap();
-        assert!(popped_frames > 0, "並行読み出しで 1 フレーム以上取得できること");
+        assert!(
+            popped_frames > 0,
+            "並行読み出しで 1 フレーム以上取得できること"
+        );
     }
 }

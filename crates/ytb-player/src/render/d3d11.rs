@@ -201,11 +201,7 @@ impl D3d11SharedDeviceContext {
 
     /// 与えられた `Texture2DArray` に対して `D3D11_SRV_DIMENSION_TEXTURE2DARRAY` で
     /// NV12/P010 の Y/UV SRV を直接生成できるか事前検証する（B-2 直接 SRV 判定）。
-    pub fn can_sample_array_directly(
-        &self,
-        texture: &ID3D11Texture2D,
-        is_10bit: bool,
-    ) -> bool {
+    pub fn can_sample_array_directly(&self, texture: &ID3D11Texture2D, is_10bit: bool) -> bool {
         self.create_direct_array_srvs(texture, 0, is_10bit).is_ok()
     }
 }
@@ -483,6 +479,11 @@ impl D3d11WindowSurface {
         &self.capabilities
     }
 
+    /// ウィンドウの表示先モニター変化後に DXGI 出力の HDR 対応状況を再取得する。
+    pub fn refresh_capabilities(&mut self) {
+        self.capabilities = probe_surface_capabilities(&self.swap_chain);
+    }
+
     pub fn format(&self) -> RenderTargetFormat {
         self.format
     }
@@ -593,10 +594,9 @@ impl GpuYuvRenderer {
             AlphaMode: DXGI_ALPHA_MODE_IGNORE,
             Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
         };
-        let swap_chain1 = unsafe {
-            factory.CreateSwapChainForHwnd(&renderer.device, hwnd, &desc, None, None)
-        }
-        .map_err(|e| YtbError::Render(format!("CreateSwapChainForHwnd 失敗: {e}")))?;
+        let swap_chain1 =
+            unsafe { factory.CreateSwapChainForHwnd(&renderer.device, hwnd, &desc, None, None) }
+                .map_err(|e| YtbError::Render(format!("CreateSwapChainForHwnd 失敗: {e}")))?;
         unsafe {
             let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
         }
@@ -675,7 +675,8 @@ impl GpuYuvRenderer {
         let mut sampler = None;
         unsafe { device.CreateSamplerState(&sampler_desc, Some(&mut sampler)) }
             .map_err(|e| YtbError::Render(format!("CreateSamplerState 失敗: {e}")))?;
-        let sampler = sampler.ok_or_else(|| YtbError::Render("SamplerState が null です".into()))?;
+        let sampler =
+            sampler.ok_or_else(|| YtbError::Render("SamplerState が null です".into()))?;
 
         let color_cb = create_dynamic_cbuffer(&device, 48)?;
         let array_cb = create_dynamic_cbuffer(&device, 16)?;
@@ -701,6 +702,11 @@ impl GpuYuvRenderer {
             last_uniform_bytes: Mutex::new(None),
             plane_resources: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// WARP ソフトウェアアダプター上で動作しているかを返す。
+    pub fn is_warp(&self) -> bool {
+        self.is_warp
     }
 
     /// FFmpeg D3D11VA デコーダと単一 `ID3D11Device` および再入可能排他ロックを共有するためのコンテキストを返す。
@@ -762,8 +768,7 @@ impl GpuYuvRenderer {
                 0,
                 Some(&[Some(self.color_cb.clone()), Some(self.array_cb.clone())]),
             );
-            self.context
-                .CSSetShaderResources(0, Some(&[Some(y_srv)]));
+            self.context.CSSetShaderResources(0, Some(&[Some(y_srv)]));
             self.context
                 .CSSetUnorderedAccessViews(0, 1, Some(&Some(self.peak_uav.clone())), None);
             self.context.Dispatch(groups_x, groups_y, 1);
@@ -774,7 +779,13 @@ impl GpuYuvRenderer {
                 .CopyResource(&self.peak_staging_buf, &self.peak_uav_buf);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
-                .Map(&self.peak_staging_buf, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .Map(
+                    &self.peak_staging_buf,
+                    0,
+                    D3D11_MAP_READ,
+                    0,
+                    Some(&mut mapped),
+                )
                 .ok()?;
             let value = *(mapped.pData as *const u32);
             self.context.Unmap(&self.peak_staging_buf, 0);
@@ -871,12 +882,18 @@ impl GpuYuvRenderer {
             MiscFlags: 0,
         };
         let mut rt_tex = None;
-        unsafe { self.device.CreateTexture2D(&rt_desc, None, Some(&mut rt_tex)) }
-            .map_err(|e| YtbError::Render(format!("offscreen RT 作成失敗: {e}")))?;
+        unsafe {
+            self.device
+                .CreateTexture2D(&rt_desc, None, Some(&mut rt_tex))
+        }
+        .map_err(|e| YtbError::Render(format!("offscreen RT 作成失敗: {e}")))?;
         let rt_tex = rt_tex.ok_or_else(|| YtbError::Render("offscreen RT が null です".into()))?;
         let mut rtv = None;
-        unsafe { self.device.CreateRenderTargetView(&rt_tex, None, Some(&mut rtv)) }
-            .map_err(|e| YtbError::Render(format!("offscreen RTV 作成失敗: {e}")))?;
+        unsafe {
+            self.device
+                .CreateRenderTargetView(&rt_tex, None, Some(&mut rtv))
+        }
+        .map_err(|e| YtbError::Render(format!("offscreen RTV 作成失敗: {e}")))?;
         let rtv = rtv.ok_or_else(|| YtbError::Render("offscreen RTV が null です".into()))?;
 
         let staging_desc = D3D11_TEXTURE2D_DESC {
@@ -928,7 +945,8 @@ impl GpuYuvRenderer {
         {
             let _guard = self.device_lock.lock();
             unsafe {
-                self.context.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);
+                self.context
+                    .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);
             }
         }
         present_swap_chain(&surface.swap_chain)
@@ -953,21 +971,10 @@ impl GpuYuvRenderer {
         let Some(rtv) = surface.rtv.as_ref() else {
             return SurfaceDrawResult::Outdated;
         };
-        let viewport = aspect_viewport(
-            surface.width,
-            surface.height,
-            frame.display_aspect_ratio(),
-        );
+        let viewport = aspect_viewport(surface.width, surface.height, frame.display_aspect_ratio());
         let draw_result = {
             let _guard = self.device_lock.lock();
-            self.draw_frame_locked(
-                frame,
-                options,
-                rtv,
-                surface.width,
-                surface.height,
-                viewport,
-            )
+            self.draw_frame_locked(frame, options, rtv, surface.width, surface.height, viewport)
         };
         if let Err(error) = draw_result {
             return SurfaceDrawResult::Failed(error.to_string());
@@ -999,18 +1006,17 @@ impl GpuYuvRenderer {
                 viewport,
             );
         }
-        let uniform = options.uniform_bytes(
-            frame.bit_depth,
-            frame.sample_scale(),
-            frame.plane_layout,
-        );
+        let uniform =
+            options.uniform_bytes(frame.bit_depth, frame.sample_scale(), frame.plane_layout);
         self.update_color_cb_if_changed_locked(uniform)?;
 
         let (y_srv, u_srv, v_srv) = self.upload_cpu_planes_locked(frame)?;
         let vp = make_viewport(target_width, target_height, viewport);
         unsafe {
-            self.context.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);
-            self.context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            self.context
+                .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);
+            self.context
+                .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
             self.context.RSSetViewports(Some(&[vp]));
             self.context
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -1123,7 +1129,13 @@ impl GpuYuvRenderer {
         unsafe {
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
-                .Map(&self.array_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                .Map(
+                    &self.array_cb,
+                    0,
+                    D3D11_MAP_WRITE_DISCARD,
+                    0,
+                    Some(&mut mapped),
+                )
                 .map_err(|e| YtbError::Render(format!("ArraySliceParams Map 失敗: {e}")))?;
             std::ptr::copy_nonoverlapping(data.as_ptr() as *const u8, mapped.pData as *mut u8, 16);
             self.context.Unmap(&self.array_cb, 0);
@@ -1142,7 +1154,13 @@ impl GpuYuvRenderer {
         unsafe {
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
-                .Map(&self.color_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                .Map(
+                    &self.color_cb,
+                    0,
+                    D3D11_MAP_WRITE_DISCARD,
+                    0,
+                    Some(&mut mapped),
+                )
                 .map_err(|e| YtbError::Render(format!("ColorParams Map 失敗: {e}")))?;
             std::ptr::copy_nonoverlapping(uniform.as_ptr(), mapped.pData as *mut u8, 48);
             self.context.Unmap(&self.color_cb, 0);
@@ -1317,17 +1335,19 @@ fn create_d3d11_device(
     adapter: Option<IDXGIAdapter1>,
 ) -> Result<(ID3D11Device, ID3D11DeviceContext, LUID, bool), YtbError> {
     let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
-    let flags_with_video =
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+    let flags_with_video = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
 
     if let Some(adapter) = adapter {
         let luid = unsafe { adapter.GetDesc1() }
             .map(|desc| desc.AdapterLuid)
             .unwrap_or_default();
         for flags in [flags_with_video, D3D11_CREATE_DEVICE_BGRA_SUPPORT] {
-            if let Ok((dev, ctx)) =
-                try_create_device(Some(&adapter), D3D_DRIVER_TYPE_UNKNOWN, flags, &feature_levels)
-            {
+            if let Ok((dev, ctx)) = try_create_device(
+                Some(&adapter),
+                D3D_DRIVER_TYPE_UNKNOWN,
+                flags,
+                &feature_levels,
+            ) {
                 return Ok((dev, ctx, luid, false));
             }
         }
@@ -1415,10 +1435,7 @@ fn probe_surface_capabilities(swap_chain: &IDXGISwapChain3) -> SurfaceCapabiliti
         if supports(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
             format_capabilities.push(SurfaceFormatCapability {
                 format: RenderTargetFormat::Rgb10a2Unorm,
-                color_spaces: vec![
-                    SurfaceColorSpaceKind::Srgb,
-                    SurfaceColorSpaceKind::Bt2100Pq,
-                ],
+                color_spaces: vec![SurfaceColorSpaceKind::Srgb, SurfaceColorSpaceKind::Bt2100Pq],
             });
         }
         if supports(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) {
@@ -1447,7 +1464,10 @@ fn present_swap_chain(swap_chain: &IDXGISwapChain3) -> SurfaceDrawResult {
     }
 }
 
-fn create_dynamic_cbuffer(device: &ID3D11Device, byte_width: u32) -> Result<ID3D11Buffer, YtbError> {
+fn create_dynamic_cbuffer(
+    device: &ID3D11Device,
+    byte_width: u32,
+) -> Result<ID3D11Buffer, YtbError> {
     let desc = D3D11_BUFFER_DESC {
         ByteWidth: byte_width,
         Usage: D3D11_USAGE_DYNAMIC,
@@ -1498,10 +1518,8 @@ fn create_dynamic_plane_texture(
         },
     };
     let mut srv = None;
-    unsafe {
-        device.CreateShaderResourceView(&texture, Some(&srv_desc), Some(&mut srv))
-    }
-    .map_err(|e| YtbError::Render(format!("Plane SRV 作成失敗: {e}")))?;
+    unsafe { device.CreateShaderResourceView(&texture, Some(&srv_desc), Some(&mut srv)) }
+        .map_err(|e| YtbError::Render(format!("Plane SRV 作成失敗: {e}")))?;
     let srv = srv.ok_or_else(|| YtbError::Render("Plane SRV が null です".into()))?;
     Ok((texture, srv))
 }

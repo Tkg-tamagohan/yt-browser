@@ -23,6 +23,7 @@ const AV_TIME_BASE_SECONDS: f64 = 1_000_000.0;
 pub(crate) fn audio_stream_sub_capacity(forward_capacity_bytes: usize) -> usize {
     AUDIO_SUB_CAPACITY_MAX_BYTES
         .min((forward_capacity_bytes / 8).max(64 * 1024))
+        .min((forward_capacity_bytes / 2).max(1))
         .max(1)
 }
 
@@ -30,8 +31,7 @@ pub(crate) fn audio_stream_sub_capacity(forward_capacity_bytes: usize) -> usize 
 /// HTTP ヘッダは signed URL と cookie を保護するためログへ出さず、AVOption へだけ渡す。
 pub fn ffmpeg_input_options(input: &MediaInput) -> ffmpeg::Dictionary<'_> {
     let mut options = ffmpeg::Dictionary::new();
-    let is_remote =
-        input.location.starts_with("http://") || input.location.starts_with("https://");
+    let is_remote = input.location.starts_with("http://") || input.location.starts_with("https://");
     if is_remote {
         // 4K AV1/VP9 の avformat_find_stream_info 内部プローブによる一時メモリ膨張を抑える。
         if !input.lavf_options.iter().any(|(k, _)| k == "probesize") {
@@ -216,6 +216,7 @@ impl SharedPacketMemory {
         cancel: &AtomicBool,
         interrupt: &AtomicBool,
         overflow_capacity: Option<usize>,
+        allow_if_stream_empty: bool,
     ) -> bool {
         let mut guard = self.state.lock().expect("packet memory poisoned");
         loop {
@@ -224,7 +225,10 @@ impl SharedPacketMemory {
             }
             let (used, capacity) = *guard;
             let effective_capacity = overflow_capacity.unwrap_or(capacity).max(capacity);
-            if used + bytes <= effective_capacity || (used == 0 && bytes > effective_capacity) {
+            if used + bytes <= effective_capacity
+                || (used == 0 && bytes > effective_capacity)
+                || allow_if_stream_empty
+            {
                 *guard = (used + bytes, capacity);
                 return true;
             }
@@ -323,9 +327,13 @@ impl DemuxPacketStream {
         if !self.wait_stream_budget(bytes, cancel, interrupt, overflow_capacity.is_some()) {
             return false;
         }
+        let stream_empty = {
+            let inner = self.inner.lock().expect("packet queue poisoned");
+            inner.used_bytes == 0
+        };
         if !self
             .memory
-            .acquire(bytes, cancel, interrupt, overflow_capacity)
+            .acquire(bytes, cancel, interrupt, overflow_capacity, stream_empty)
         {
             return false;
         }
@@ -489,8 +497,8 @@ impl SharedPacketDemuxer {
         want_audio: bool,
     ) -> Result<OpenedDemuxer, YtbError> {
         let memory = Arc::new(SharedPacketMemory::new(forward_capacity_bytes));
-        let audio_limit = (!want_video && want_audio)
-            .then(|| audio_stream_sub_capacity(forward_capacity_bytes));
+        let audio_limit =
+            (!want_video && want_audio).then(|| audio_stream_sub_capacity(forward_capacity_bytes));
         Self::open_with_selection_and_memory(
             input,
             external_cancel,
@@ -1047,5 +1055,36 @@ fn run_demux_thread(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v42_zc_009_dash_shared_packet_memory_reserves_audio_budget_when_video_fills_first() {
+        let total = 16 * 1024;
+        let audio_reserve = audio_stream_sub_capacity(total);
+        let video_cap = total.saturating_sub(audio_reserve).max(1);
+        let shared = Arc::new(SharedPacketMemory::new(total));
+        let video_stream = DemuxPacketStream::new(Arc::clone(&shared), Some(video_cap));
+        let audio_stream = DemuxPacketStream::new(Arc::clone(&shared), Some(audio_reserve));
+        let cancel = AtomicBool::new(false);
+        let interrupt = AtomicBool::new(false);
+
+        // 映像側が自身のサブ上限（total - audio_reserve）まで先に埋め切る
+        let mut video_pushed = 0_usize;
+        while video_stream.inner.lock().unwrap().used_bytes + 2048 + PACKET_ACCOUNTING_OVERHEAD
+            <= video_cap
+        {
+            assert!(video_stream.push_packet(Packet::new(2048), &cancel, &interrupt, None));
+            video_pushed += 1;
+        }
+        assert!(video_pushed > 0);
+
+        // 音声側は予約枠（および空キュー時の最低 1 パケット保証）で確実に先読みできること
+        assert!(audio_stream.push_packet(Packet::new(1024), &cancel, &interrupt, None));
+        assert!(audio_stream.inner.lock().unwrap().used_bytes >= 1024);
     }
 }

@@ -243,17 +243,7 @@ mod tests {
     #[test]
     fn renders_primary_red_offscreen() {
         let _gpu = GPU_TEST_LOCK.lock().expect("gpu test lock poisoned");
-        let frame = Yuv420Frame::new_planar(
-            2,
-            2,
-            8,
-            1,
-            1,
-            false,
-            vec![81; 4],
-            vec![90],
-            vec![240],
-        );
+        let frame = Yuv420Frame::new_planar(2, 2, 8, 1, 1, false, vec![81; 4], vec![90], vec![240]);
         let rgba = render_yuv420_offscreen(&frame).unwrap();
         assert_eq!(rgba.width, 2);
         assert_eq!(rgba.height, 2);

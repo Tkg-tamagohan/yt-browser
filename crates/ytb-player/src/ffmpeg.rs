@@ -773,7 +773,8 @@ impl D3d11ZeroCopyState {
             let raw_tex = (*ptr).data[0] as *mut std::ffi::c_void;
             let array_slice = (*ptr).data[1] as usize as u32;
             let is_10bit = if !(*ptr).hw_frames_ctx.is_null() {
-                let frames_ctx = (*(*ptr).hw_frames_ctx).data as *const ffmpeg::ffi::AVHWFramesContext;
+                let frames_ctx =
+                    (*(*ptr).hw_frames_ctx).data as *const ffmpeg::ffi::AVHWFramesContext;
                 !frames_ctx.is_null()
                     && matches!(
                         (*frames_ctx).sw_format,
@@ -792,9 +793,7 @@ impl D3d11ZeroCopyState {
         }
         let texture = unsafe {
             ID3D11Texture2D::from_raw_borrowed(&raw_tex)
-                .ok_or_else(|| {
-                    YtbError::Ffmpeg("ID3D11Texture2D の借用に失敗しました".into())
-                })?
+                .ok_or_else(|| YtbError::Ffmpeg("ID3D11Texture2D の借用に失敗しました".into()))?
                 .clone()
         };
         let bit_depth = if is_10bit { 10 } else { 8 };
@@ -856,10 +855,7 @@ impl D3d11ZeroCopyState {
                 let owner: Arc<dyn std::any::Any + Send + Sync> =
                     Arc::new(OwnedVideoFrame(decoded));
                 let gpu_frame = Arc::new(D3d11ZeroCopyFrame::from_direct_array_slice(
-                    &texture,
-                    srvs,
-                    is_10bit,
-                    owner,
+                    &texture, srvs, is_10bit, owner,
                 ));
                 let frame = Yuv420Frame::new_gpu(
                     width,
@@ -927,8 +923,9 @@ fn open_d3d11_zero_copy_decoder(
         ));
     };
     unsafe {
-        let mut device_ctx_buf =
-            ffmpeg::ffi::av_hwdevice_ctx_alloc(ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA);
+        let mut device_ctx_buf = ffmpeg::ffi::av_hwdevice_ctx_alloc(
+            ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA,
+        );
         if device_ctx_buf.is_null() {
             return Err(YtbError::Ffmpeg(
                 "av_hwdevice_ctx_alloc(D3D11VA) に失敗しました".into(),
@@ -2318,9 +2315,30 @@ fn transfer_hardware_frame_reused(frame: &Video, dst: &mut Video) -> Result<(), 
         if result < 0 {
             return Err(ffmpeg::Error::from(result).into());
         }
-        ffmpeg::ffi::av_frame_copy_props(dst_ptr, src_ptr);
+        // av_frame_copy_props は既存 side_data を置換せず追記するため、再利用 dst では呼ばない。
+        // 変換に必要なスカラー属性のみ転写元からコピーし、付随データの蓄積を防止する。
+        copy_reused_transfer_scalar_props(dst_ptr, src_ptr);
     }
     Ok(())
+}
+
+unsafe fn copy_reused_transfer_scalar_props(
+    dst_ptr: *mut ffmpeg::ffi::AVFrame,
+    src_ptr: *const ffmpeg::ffi::AVFrame,
+) {
+    loop {
+        if (*dst_ptr).nb_side_data <= 0 {
+            break;
+        }
+        let sd_type = (*(*(*dst_ptr).side_data)).type_;
+        ffmpeg::ffi::av_frame_remove_side_data(dst_ptr, sd_type);
+    }
+    (*dst_ptr).sample_aspect_ratio = (*src_ptr).sample_aspect_ratio;
+    (*dst_ptr).color_range = (*src_ptr).color_range;
+    (*dst_ptr).colorspace = (*src_ptr).colorspace;
+    (*dst_ptr).color_primaries = (*src_ptr).color_primaries;
+    (*dst_ptr).color_trc = (*src_ptr).color_trc;
+    (*dst_ptr).chroma_location = (*src_ptr).chroma_location;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2374,6 +2392,7 @@ fn drain_video_frames(
                     {
                         zero_copy.is_some()
                             && decoded.format() == Pixel::D3D11
+                            && !shared.frame_cache_enabled.load(Ordering::Acquire)
                             && !(will_skip_before_start && cache_leading_frames)
                     }
                     #[cfg(not(windows))]
@@ -2388,9 +2407,7 @@ fn drain_video_frames(
                         if !will_skip_before_start && !wait_for_queue_space(shared, cancel) {
                             return Ok(());
                         }
-                        let zc = zero_copy
-                            .as_mut()
-                            .expect("zero_copy checked above");
+                        let zc = zero_copy.as_mut().expect("zero_copy checked above");
                         match zc.build_gpu_frame(decoded, decoder_sar, cancel)? {
                             Some(frame) => frame,
                             None => return Ok(()),
@@ -2916,15 +2933,8 @@ mod tests {
             },
         );
         shared.set_hdr_compute_peak(true);
-        let gpu_frame = Yuv420Frame::new_gpu(
-            1920,
-            1080,
-            10,
-            1,
-            1,
-            true,
-            Arc::new(DummyGpuZeroCopyHandle),
-        );
+        let gpu_frame =
+            Yuv420Frame::new_gpu(1920, 1080, 10, 1, 1, true, Arc::new(DummyGpuZeroCopyHandle));
         shared.push_frame(TimedYuv420Frame::new(0.0, gpu_frame));
         let due = shared
             .take_due_frame(0.0)
@@ -2935,5 +2945,54 @@ mod tests {
         let computed = due.measured_peak_nits_or_compute(|| Some(777.5));
         assert_eq!(computed, Some(777.5));
         assert_eq!(shared.measured_peak_nits(), Some(777.5));
+    }
+
+    #[test]
+    fn v42_zc_007_reused_transfer_scalar_props_does_not_accumulate_side_data() {
+        ffmpeg::init().expect("ffmpeg init");
+        let mut src = Video::new(Pixel::NV12, 16, 16);
+        let mut dst = Video::new(Pixel::NV12, 16, 16);
+        unsafe {
+            let src_ptr = src.as_mut_ptr();
+            let dst_ptr = dst.as_mut_ptr();
+            (*src_ptr).sample_aspect_ratio = ffmpeg::ffi::AVRational { num: 4, den: 3 };
+            ffmpeg::ffi::av_frame_new_side_data(
+                src_ptr,
+                ffmpeg::ffi::AVFrameSideDataType::AV_FRAME_DATA_CONTENT_LIGHT_LEVEL,
+                16,
+            );
+            // 既に dst に古い side_data が残っていたとしても除去され、蓄積しないこと
+            ffmpeg::ffi::av_frame_new_side_data(
+                dst_ptr,
+                ffmpeg::ffi::AVFrameSideDataType::AV_FRAME_DATA_CONTENT_LIGHT_LEVEL,
+                16,
+            );
+            for _ in 0..8 {
+                copy_reused_transfer_scalar_props(dst_ptr, src_ptr);
+                assert_eq!((*dst_ptr).nb_side_data, 0);
+                assert_eq!((*dst_ptr).sample_aspect_ratio.num, 4);
+                assert_eq!((*dst_ptr).sample_aspect_ratio.den, 3);
+            }
+        }
+    }
+
+    #[test]
+    fn v42_zc_008_frame_cache_rejects_gpu_zero_copy_frames() {
+        let mut cache = crate::model::FrameCache::new(1024 * 1024);
+        let handle = Arc::new(DummyGpuZeroCopyHandle);
+        for i in 0..8 {
+            let gpu_frame = Yuv420Frame::new_gpu(
+                64,
+                64,
+                8,
+                1,
+                1,
+                false,
+                Arc::clone(&handle) as Arc<dyn crate::model::GpuVideoFrameHandle>,
+            );
+            cache.push(TimedYuv420Frame::new(f64::from(i) * 0.016, gpu_frame));
+        }
+        assert!(cache.is_empty());
+        assert_eq!(Arc::strong_count(&handle), 1);
     }
 }

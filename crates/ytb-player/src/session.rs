@@ -1759,7 +1759,9 @@ impl PlayerSession {
                     core.pause = pause;
                     (
                         core.playback.clone(),
-                        (!pause).then(|| core.video.as_ref().map(|v| v.shared())).flatten(),
+                        (!pause)
+                            .then(|| core.video.as_ref().map(|v| v.shared()))
+                            .flatten(),
                     )
                 };
                 if let Some(video_shared) = video {
@@ -1998,7 +2000,11 @@ impl PlayerSession {
                 surface_output: None,
                 sdr_output_is_srgb: false,
             };
-            let mut rgba = if let Some(window_renderer) = self.window_link.renderer() {
+            #[cfg(windows)]
+            let window_renderer = self.window_link.renderer();
+            #[cfg(not(windows))]
+            let window_renderer: Option<Arc<crate::render::GpuYuvRenderer>> = None;
+            let mut rgba = if let Some(window_renderer) = window_renderer {
                 window_renderer.render_offscreen_with_options(&frame.frame, &options)?
             } else {
                 let mut renderer_guard = self
@@ -3022,11 +3028,14 @@ fn load_stream_manifest(
         let video_cancel = cancel.cloned();
         let audio_cancel = cancel.cloned();
         // DASH 分離ストリーム間で単一 SharedPacketMemory（総上限 forward_capacity_bytes）を共有し、
-        // 音声ストリーム単体は 2 MiB（または予算の 1/8）以下に抑える。
+        // 音声ストリーム単体は 2 MiB（または予算の 1/8）以下に抑えつつ、映像側の上限を
+        // 総上限 - 音声予約枠 に制限して映像先読みによる音声飢餓デッドロックを防ぐ。
         let shared_memory = Arc::new(SharedPacketMemory::new(forward_capacity_bytes));
         let video_memory = Arc::clone(&shared_memory);
         let audio_memory = Arc::clone(&shared_memory);
-        let audio_sub_limit = Some(audio_stream_sub_capacity(forward_capacity_bytes));
+        let audio_reserve = audio_stream_sub_capacity(forward_capacity_bytes);
+        let audio_sub_limit = Some(audio_reserve);
+        let video_sub_limit = Some(forward_capacity_bytes.saturating_sub(audio_reserve).max(1));
         let (video_opened, audio_opened) = std::thread::scope(|scope| {
             let video_open = scope.spawn(|| {
                 SharedPacketDemuxer::open_with_selection_and_memory(
@@ -3036,7 +3045,7 @@ fn load_stream_manifest(
                     video_memory,
                     true,
                     false,
-                    None,
+                    video_sub_limit,
                 )
             });
             let audio_open = scope.spawn(|| {

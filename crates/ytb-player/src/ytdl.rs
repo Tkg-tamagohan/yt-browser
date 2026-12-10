@@ -752,9 +752,10 @@ fn is_auto_translated_caption_url(url: &str) -> bool {
         return false;
     };
     let query = query_and_fragment.split('#').next().unwrap_or_default();
-    query
-        .split('&')
-        .any(|pair| pair.split_once('=').is_some_and(|(key, val)| key == "tlang" && !val.is_empty()))
+    query.split('&').any(|pair| {
+        pair.split_once('=')
+            .is_some_and(|(key, val)| key == "tlang" && !val.is_empty())
+    })
 }
 
 fn expire_query_value(url: &str) -> Option<u64> {

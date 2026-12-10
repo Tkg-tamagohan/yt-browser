@@ -916,11 +916,7 @@ impl PlayerWindowApp {
             .as_raw()
         {
             RawWindowHandle::Win32(handle) => handle.hwnd.get(),
-            _ => {
-                return Err(YtbError::Render(
-                    "Win32 HWND を取得できませんでした".into(),
-                ))
-            }
+            _ => return Err(YtbError::Render("Win32 HWND を取得できませんでした".into())),
         };
         let size = window.inner_size();
         let (renderer, surface) = GpuYuvRenderer::new_for_hwnd(hwnd, size.width, size.height)?;
@@ -996,11 +992,12 @@ impl PlayerWindowApp {
         let window = Arc::new(event_loop.create_window(attributes).map_err(|error| {
             YtbError::Render(format!("winit ウィンドウを作成できません: {error}"))
         })?);
-        self.initialize_graphics(&window)?;
         if let Some(window_id) = numeric_window_id(&window) {
             self.link.set_window_id(window_id);
         }
-        self.window = Some(window);
+        // Windows で初期配置先モニターの HMONITOR に合わせてアダプター選定と HDR 対応判定を
+        // 行えるよう、ウィンドウ配置を確定してからグラフィックスを初期化する。
+        self.window = Some(Arc::clone(&window));
         self.apply_window_state(event_loop);
         if self.screen_index.is_some() {
             let state = self.link.window_control_state();
@@ -1010,16 +1007,16 @@ impl PlayerWindowApp {
                 .and_then(|value| parse_geometry(value).ok().flatten())
                 .is_some_and(|spec| spec.x.is_some() || spec.y.is_some());
             if !has_position {
-                if let Some(window) = self.window.as_ref() {
+                if let Some(window_ref) = self.window.as_ref() {
                     if let Some(monitor) =
-                        select_geometry_monitor(event_loop, window, self.screen_index)
+                        select_geometry_monitor(event_loop, window_ref, self.screen_index)
                     {
-                        let size = window.inner_size();
+                        let size = window_ref.inner_size();
                         let geometry = state
                             .geometry
                             .as_deref()
                             .and_then(|value| parse_geometry(value).ok().flatten());
-                        window.set_outer_position(resolve_geometry_position(
+                        window_ref.set_outer_position(resolve_geometry_position(
                             GeometrySpec {
                                 width: geometry.map(|spec| spec.width).unwrap_or(size.width),
                                 height: geometry.map(|spec| spec.height).unwrap_or(size.height),
@@ -1031,6 +1028,10 @@ impl PlayerWindowApp {
                     }
                 }
             }
+        }
+        if let Err(error) = self.initialize_graphics(&window) {
+            self.window = None;
+            return Err(error);
         }
         Ok(())
     }
@@ -1331,7 +1332,11 @@ impl PlayerWindowApp {
         }
     }
 
-    fn present_frame(&self, frame: &crate::model::Yuv420Frame, options: &RenderColorOptions) -> SurfaceDrawResult {
+    fn present_frame(
+        &self,
+        frame: &crate::model::Yuv420Frame,
+        options: &RenderColorOptions,
+    ) -> SurfaceDrawResult {
         #[cfg(windows)]
         {
             let (Some(renderer), Some(surface)) = (self.renderer.as_ref(), self.surface.as_ref())
@@ -1356,8 +1361,7 @@ impl PlayerWindowApp {
     fn resize_surface(&mut self, width: u32, height: u32) {
         #[cfg(windows)]
         {
-            if let (Some(surface), Some(renderer)) =
-                (self.surface.as_mut(), self.renderer.as_ref())
+            if let (Some(surface), Some(renderer)) = (self.surface.as_mut(), self.renderer.as_ref())
             {
                 if let Err(error) = surface.resize(renderer, width, height) {
                     tracing::warn!(%error, "D3D11 surface リサイズに失敗");
@@ -1524,6 +1528,16 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
             WindowEvent::Resized(size) => {
                 if size.width > 0 && size.height > 0 {
                     self.resize_surface(size.width, size.height);
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                }
+            }
+            WindowEvent::Moved(_) =>
+            {
+                #[cfg(windows)]
+                if let Some(surface) = self.surface.as_mut() {
+                    surface.refresh_capabilities();
                     if let Some(window) = &self.window {
                         window.request_redraw();
                     }

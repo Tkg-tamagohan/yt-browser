@@ -64,12 +64,17 @@ mod windows_shader_compile {
     }
 
     pub fn compile_all() {
-        let source = std::fs::read("src/shaders/yuv.hlsl")
-            .expect("src/shaders/yuv.hlsl を読み込めません");
+        let source =
+            std::fs::read("src/shaders/yuv.hlsl").expect("src/shaders/yuv.hlsl を読み込めません");
         compile_entry(&source, "vs_main", "vs_5_0", "yuv_vs.cso");
         compile_entry(&source, "ps_main", "ps_5_0", "yuv_ps.cso");
         compile_entry(&source, "ps_main_array", "ps_5_0", "yuv_ps_array.cso");
         compile_entry(&source, "cs_peak_main", "cs_5_0", "hdr_peak_cs.cso");
-        compile_entry(&source, "cs_peak_array_main", "cs_5_0", "hdr_peak_array_cs.cso");
+        compile_entry(
+            &source,
+            "cs_peak_array_main",
+            "cs_5_0",
+            "hdr_peak_array_cs.cso",
+        );
     }
 }

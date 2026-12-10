@@ -231,7 +231,10 @@ fn p7_hdr_004_hdr_surface_selection_falls_back_to_sdr_conversion() {
     let hlg_capable = surface_capabilities(&[
         (
             RenderTargetFormat::Rgb10a2Unorm,
-            &[SurfaceColorSpaceKind::Srgb, SurfaceColorSpaceKind::Bt2100Hlg],
+            &[
+                SurfaceColorSpaceKind::Srgb,
+                SurfaceColorSpaceKind::Bt2100Hlg,
+            ],
         ),
         (
             RenderTargetFormat::Rgba16Float,

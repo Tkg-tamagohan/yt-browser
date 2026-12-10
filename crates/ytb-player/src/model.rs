@@ -436,7 +436,9 @@ impl AsRef<[u8]> for PlaneBuffer {
 
 impl std::fmt::Debug for PlaneBuffer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_list().entries(self.as_slice().iter().take(16)).finish()
+        f.debug_list()
+            .entries(self.as_slice().iter().take(16))
+            .finish()
     }
 }
 
@@ -894,8 +896,11 @@ impl FrameCache {
     }
 
     /// フレームを追加する。容量超過分は古い順に eviction する。
-    /// 単体で容量を超えるフレームはキャッシュしない。
+    /// 単体で容量を超えるフレームや GPU ゼロコピーフレーム（リング／デコーダ面を占有する）はキャッシュしない。
     pub fn push(&mut self, frame: TimedYuv420Frame) {
+        if frame.frame.is_gpu_zero_copy() {
+            return;
+        }
         let bytes = Self::frame_bytes(&frame.frame);
         if bytes > self.capacity_bytes {
             return;

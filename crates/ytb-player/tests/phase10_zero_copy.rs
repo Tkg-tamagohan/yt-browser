@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ytb_player::ffmpeg::VideoPlaybackHandle;
-use ytb_player::hdr::{HdrTransfer, ToneMapping, VideoColorMetadata, VideoColorRange, YuvColorSpace};
+use ytb_player::hdr::{
+    HdrTransfer, ToneMapping, VideoColorMetadata, VideoColorRange, YuvColorSpace,
+};
 use ytb_player::model::{HwDecodeMode, PlaneBuffer, PlaneBufferPool, Yuv420Frame};
 use ytb_player::render::{GpuYuvRenderer, RenderColorOptions};
 use ytb_player::window::WindowPlaybackLink;
@@ -182,7 +184,10 @@ fn v42_zc_002_ring_slot_never_overwrites_in_use_slot_and_unblocks_within_100ms_o
         .unwrap();
     let elapsed = started.elapsed();
     trigger.join().unwrap();
-    assert!(fifth.is_none(), "キャンセル時はスロット上書きせず None で抜けること");
+    assert!(
+        fifth.is_none(),
+        "キャンセル時はスロット上書きせず None で抜けること"
+    );
     assert!(
         elapsed < Duration::from_millis(100),
         "停止有界性 100ms 以内を満たすこと: elapsed={elapsed:?}"
@@ -202,7 +207,17 @@ fn v42_zc_003_color_parity_nv12_p010_and_all_9_tone_mappers_within_1_lsb() {
     let renderer = GpuYuvRenderer::new_headless().unwrap();
 
     // 1. 8bit NV12 vs YUV420P (BT.709)
-    let planar8 = Yuv420Frame::new_planar(4, 4, 8, 1, 1, false, vec![160; 16], vec![100; 4], vec![200; 4]);
+    let planar8 = Yuv420Frame::new_planar(
+        4,
+        4,
+        8,
+        1,
+        1,
+        false,
+        vec![160; 16],
+        vec![100; 4],
+        vec![200; 4],
+    );
     let semi8 = Yuv420Frame::new_semi_planar(
         4,
         4,
@@ -222,10 +237,17 @@ fn v42_zc_003_color_parity_nv12_p010_and_all_9_tone_mappers_within_1_lsb() {
         },
         ..RenderColorOptions::default()
     };
-    let out_p8 = renderer.render_offscreen_with_options(&planar8, &bt709).unwrap();
-    let out_s8 = renderer.render_offscreen_with_options(&semi8, &bt709).unwrap();
+    let out_p8 = renderer
+        .render_offscreen_with_options(&planar8, &bt709)
+        .unwrap();
+    let out_s8 = renderer
+        .render_offscreen_with_options(&semi8, &bt709)
+        .unwrap();
     let mean_diff_8 = mean_rgb_diff(&out_p8.pixels, &out_s8.pixels);
-    assert!(mean_diff_8 < 1.0, "NV12/Planar8 平均 RGB 差が 1.0/255 未満: {mean_diff_8}");
+    assert!(
+        mean_diff_8 < 1.0,
+        "NV12/Planar8 平均 RGB 差が 1.0/255 未満: {mean_diff_8}"
+    );
 
     // 2. 10bit P010 vs 10bit planar across all 9 HDR tone-mapping modes
     let y10 = (700_u16 << 6).to_le_bytes().repeat(16);
@@ -253,8 +275,12 @@ fn v42_zc_003_color_parity_nv12_p010_and_all_9_tone_mappers_within_1_lsb() {
             tone_mapping,
             ..RenderColorOptions::default()
         };
-        let a = renderer.render_offscreen_with_options(&planar10, &opts).unwrap();
-        let b = renderer.render_offscreen_with_options(&semi10, &opts).unwrap();
+        let a = renderer
+            .render_offscreen_with_options(&planar10, &opts)
+            .unwrap();
+        let b = renderer
+            .render_offscreen_with_options(&semi10, &opts)
+            .unwrap();
         let diff = mean_rgb_diff(&a.pixels, &b.pixels);
         assert!(
             diff < 1.0,
@@ -342,6 +368,10 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
     let renderer = GpuYuvRenderer::new_headless().unwrap();
     let shared_ctx = renderer.shared_device_context();
 
+    // ハードウェア GPU（RX 7800 XT 等）では複数スライス配列の array_slice=1 の UV ストライド整合も
+    // 併せて検証する。CI のヘッドレス WARP では planar NV12 Texture2DArray の非 0 スライス UV SRV が
+    // 0 返却となるため slice=0 で uv_max クランプと cs_5_0 ピーク計測を検証する。
+    let test_slice = if renderer.is_warp() { 0_u32 } else { 1_u32 };
     // 1. Padded NV12 Texture2DArray (64x64 allocated, 64x60 visible; rows 60..64 are bright magenta).
     let tex_w = 64_u32;
     let tex_h = 64_u32;
@@ -352,7 +382,10 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
         MipLevels: 1,
         ArraySize: 2,
         Format: DXGI_FORMAT_NV12,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
         Usage: D3D11_USAGE_DEFAULT,
         BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
         CPUAccessFlags: 0,
@@ -398,7 +431,11 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
         }
         let uv_base = base.add(tex_h as usize * pitch);
         for cy in 0..(tex_h as usize / 2) {
-            let (u, v) = if (cy as u32) < (vis_h / 2) { (128_u8, 128_u8) } else { (240_u8, 240_u8) };
+            let (u, v) = if (cy as u32) < (vis_h / 2) {
+                (128_u8, 128_u8)
+            } else {
+                (240_u8, 240_u8)
+            };
             let row = std::slice::from_raw_parts_mut(uv_base.add(cy * pitch), tex_w as usize);
             for cx in 0..(tex_w as usize / 2) {
                 row[cx * 2] = u;
@@ -406,11 +443,20 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
             }
         }
         shared_ctx.context().Unmap(&staging_nv12, 0);
-        shared_ctx
-            .context()
-            .CopySubresourceRegion(&nv12_tex, 1, 0, 0, 0, &staging_nv12, 0, None);
+        shared_ctx.context().CopySubresourceRegion(
+            &nv12_tex,
+            test_slice,
+            0,
+            0,
+            0,
+            &staging_nv12,
+            0,
+            None,
+        );
     }
-    let nv12_srvs = shared_ctx.create_direct_array_srvs(&nv12_tex, 1, false).unwrap();
+    let nv12_srvs = shared_ctx
+        .create_direct_array_srvs(&nv12_tex, test_slice, false)
+        .unwrap();
     let direct_nv12 = Arc::new(D3d11ZeroCopyFrame::from_direct_array_slice(
         &nv12_tex,
         nv12_srvs,
@@ -469,7 +515,8 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
         let pitch = mapped.RowPitch as usize;
         let base = mapped.pData as *mut u8;
         for y in 0..tex_h as usize {
-            let row = std::slice::from_raw_parts_mut(base.add(y * pitch) as *mut u16, tex_w as usize);
+            let row =
+                std::slice::from_raw_parts_mut(base.add(y * pitch) as *mut u16, tex_w as usize);
             for (x, slot) in row.iter_mut().enumerate() {
                 *slot = if (y as u32) >= vis_h {
                     // Bright padding row that MUST be ignored by cs_peak_array_main (src_height = 60).
@@ -483,7 +530,8 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
         }
         let uv_base = base.add(tex_h as usize * pitch);
         for cy in 0..(tex_h as usize / 2) {
-            let row = std::slice::from_raw_parts_mut(uv_base.add(cy * pitch) as *mut u16, tex_w as usize);
+            let row =
+                std::slice::from_raw_parts_mut(uv_base.add(cy * pitch) as *mut u16, tex_w as usize);
             row.fill(512_u16 << 6);
         }
         shared_ctx.context().Unmap(&staging_p010, 0);
@@ -506,7 +554,9 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
     ));
 
     // DirectArraySlice (cs_peak_array_main)
-    let p010_srvs = shared_ctx.create_direct_array_srvs(&p010_tex, 1, true).unwrap();
+    let p010_srvs = shared_ctx
+        .create_direct_array_srvs(&p010_tex, 1, true)
+        .unwrap();
     let direct_p010 = Arc::new(D3d11ZeroCopyFrame::from_direct_array_slice(
         &p010_tex,
         p010_srvs,

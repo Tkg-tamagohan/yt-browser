@@ -585,7 +585,6 @@ impl GpuYuvRenderer {
         })
     }
 
-
     #[cfg(test)]
     pub(super) fn plane_cache_len(&self) -> usize {
         self.plane_resources
@@ -1154,7 +1153,6 @@ fn encode_draw(
     pass.draw(0..3, 0..1);
 }
 
-
 fn create_plane_texture(
     device: &wgpu::Device,
     label: &str,
@@ -1241,5 +1239,3 @@ fn uniform_layout_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
         count: None::<NonZeroU32>,
     }
 }
-
-/// RGBA8 フレームを PNG として保存する。
