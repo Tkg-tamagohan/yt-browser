@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -16,10 +16,13 @@ use crate::audio::PlaybackShared;
 use crate::error::YtbError;
 use crate::ffmpeg::VideoPlaybackShared;
 use crate::hdr::{
-    select_hdr_surface, HdrSurfaceOutput, RenderTargetFormat, SurfaceCapabilitiesInfo,
-    SurfaceColorSpaceKind, SurfaceFormatCapability, ToneMapping,
+    select_hdr_surface, HdrSurfaceOutput, RenderTargetFormat, SurfaceColorSpaceKind, ToneMapping,
 };
+#[cfg(not(windows))]
+use crate::hdr::{SurfaceCapabilitiesInfo, SurfaceFormatCapability};
 use crate::model::{due_frame_tolerance, TimedYuv420Frame};
+#[cfg(windows)]
+use crate::render::D3d11WindowSurface;
 use crate::render::{GpuYuvRenderer, RenderColorOptions, SurfaceDrawResult};
 
 struct WindowPlaybackState {
@@ -159,6 +162,13 @@ pub enum WindowPropertyValue {
     U64(u64),
 }
 
+/// 窓スレッド側の GPU 描画器初期化状態（起動順序バリア＋窓 `Arc<GpuYuvRenderer>` 共用）。
+pub enum RendererReadyState {
+    Pending,
+    Ready(Arc<GpuYuvRenderer>),
+    Unavailable,
+}
+
 /// IPC セッションと winit イベントループの間で再生対象と窓制御を受け渡す共有状態。
 pub struct WindowPlaybackLink {
     state: Mutex<WindowPlaybackState>,
@@ -174,6 +184,8 @@ pub struct WindowPlaybackLink {
     input_notify: Mutex<Option<WindowInputNotify>>,
     wake_notify: Mutex<Option<WindowWakeNotify>>,
     session_notify: Mutex<Option<WindowWakeNotify>>,
+    renderer_state: Mutex<RendererReadyState>,
+    renderer_ready: Condvar,
 }
 
 impl WindowPlaybackLink {
@@ -197,6 +209,73 @@ impl WindowPlaybackLink {
             input_notify: Mutex::new(None),
             wake_notify: Mutex::new(None),
             session_notify: Mutex::new(None),
+            renderer_state: Mutex::new(RendererReadyState::Unavailable),
+            renderer_ready: Condvar::new(),
+        }
+    }
+
+    pub fn set_renderer_ready(&self, renderer: Arc<GpuYuvRenderer>) {
+        let mut state = self
+            .renderer_state
+            .lock()
+            .expect("renderer ready state poisoned");
+        *state = RendererReadyState::Ready(renderer);
+        self.renderer_ready.notify_all();
+    }
+
+    pub fn set_renderer_unavailable(&self) {
+        let mut state = self
+            .renderer_state
+            .lock()
+            .expect("renderer ready state poisoned");
+        *state = RendererReadyState::Unavailable;
+        self.renderer_ready.notify_all();
+    }
+
+    pub fn renderer(&self) -> Option<Arc<GpuYuvRenderer>> {
+        let state = self
+            .renderer_state
+            .lock()
+            .expect("renderer ready state poisoned");
+        match &*state {
+            RendererReadyState::Ready(renderer) => Some(Arc::clone(renderer)),
+            RendererReadyState::Pending | RendererReadyState::Unavailable => None,
+        }
+    }
+
+    /// 窓モード起動時に `GpuYuvRenderer` の初期化完了をキャンセル監視付き（上限 `timeout`）で待つ。
+    /// ヘッドレス時は初期状態が `Unavailable` のため待機 0 ms で `None` を返す。
+    pub fn wait_for_renderer(
+        &self,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Option<Arc<GpuYuvRenderer>> {
+        let deadline = Instant::now() + timeout;
+        let mut state = self
+            .renderer_state
+            .lock()
+            .expect("renderer ready state poisoned");
+        loop {
+            match &*state {
+                RendererReadyState::Ready(renderer) => return Some(Arc::clone(renderer)),
+                RendererReadyState::Unavailable => return None,
+                RendererReadyState::Pending => {}
+            }
+            if self.shutdown.load(Ordering::Acquire)
+                || cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+            {
+                return None;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let wait_for = (deadline - now).min(Duration::from_millis(20));
+            let (next_state, _) = self
+                .renderer_ready
+                .wait_timeout(state, wait_for)
+                .expect("renderer ready state poisoned");
+            state = next_state;
         }
     }
 
@@ -591,6 +670,16 @@ impl WindowPlaybackLink {
 
     pub fn set_window_mode(&self, enabled: bool) {
         self.window_mode.store(enabled, Ordering::Release);
+        let mut state = self
+            .renderer_state
+            .lock()
+            .expect("renderer ready state poisoned");
+        if enabled && matches!(*state, RendererReadyState::Unavailable) {
+            *state = RendererReadyState::Pending;
+        } else if !enabled && matches!(*state, RendererReadyState::Pending) {
+            *state = RendererReadyState::Unavailable;
+            self.renderer_ready.notify_all();
+        }
     }
 
     pub fn is_window_mode(&self) -> bool {
@@ -716,12 +805,19 @@ struct PlayerWindowApp {
     link: Arc<WindowPlaybackLink>,
     title: String,
     window: Option<Arc<Window>>,
+    #[cfg(windows)]
+    surface: Option<D3d11WindowSurface>,
+    #[cfg(not(windows))]
     instance: Option<wgpu::Instance>,
+    #[cfg(not(windows))]
     surface: Option<wgpu::Surface<'static>>,
+    #[cfg(not(windows))]
     surface_config: Option<wgpu::SurfaceConfiguration>,
+    #[cfg(not(windows))]
     surface_capabilities: Option<wgpu::SurfaceCapabilities>,
+    #[cfg(not(windows))]
     sdr_surface_format: Option<wgpu::TextureFormat>,
-    renderer: Option<GpuYuvRenderer>,
+    renderer: Option<Arc<GpuYuvRenderer>>,
     current_frame: Option<TimedYuv420Frame>,
     current_generation: Option<u64>,
     surface_cleared: bool,
@@ -786,10 +882,17 @@ impl PlayerWindowApp {
             link,
             title,
             window: None,
-            instance: None,
+            #[cfg(windows)]
             surface: None,
+            #[cfg(not(windows))]
+            instance: None,
+            #[cfg(not(windows))]
+            surface: None,
+            #[cfg(not(windows))]
             surface_config: None,
+            #[cfg(not(windows))]
             surface_capabilities: None,
+            #[cfg(not(windows))]
             sdr_surface_format: None,
             renderer: None,
             current_frame: None,
@@ -805,16 +908,33 @@ impl PlayerWindowApp {
         }
     }
 
-    fn initialize(&mut self, event_loop: &ActiveEventLoop) -> Result<(), YtbError> {
-        if self.window.is_some() {
-            return Ok(());
-        }
-        let attributes = Window::default_attributes()
-            .with_title(self.title.clone())
-            .with_inner_size(LogicalSize::new(640.0, 360.0));
-        let window = Arc::new(event_loop.create_window(attributes).map_err(|error| {
-            YtbError::Render(format!("winit ウィンドウを作成できません: {error}"))
-        })?);
+    #[cfg(windows)]
+    fn initialize_graphics(&mut self, window: &Arc<Window>) -> Result<(), YtbError> {
+        let hwnd = match window
+            .window_handle()
+            .map_err(|error| YtbError::Render(format!("window handle 取得失敗: {error}")))?
+            .as_raw()
+        {
+            RawWindowHandle::Win32(handle) => handle.hwnd.get(),
+            _ => {
+                return Err(YtbError::Render(
+                    "Win32 HWND を取得できませんでした".into(),
+                ))
+            }
+        };
+        let size = window.inner_size();
+        let (renderer, surface) = GpuYuvRenderer::new_for_hwnd(hwnd, size.width, size.height)?;
+        let renderer = Arc::new(renderer);
+        let cleared = renderer.clear_surface(&surface);
+        self.surface_cleared = matches!(cleared, SurfaceDrawResult::Presented);
+        self.link.set_renderer_ready(Arc::clone(&renderer));
+        self.surface = Some(surface);
+        self.renderer = Some(renderer);
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    fn initialize_graphics(&mut self, window: &Arc<Window>) -> Result<(), YtbError> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::all(),
             ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -823,6 +943,7 @@ impl PlayerWindowApp {
             .create_surface(window.clone())
             .map_err(|error| YtbError::Render(format!("wgpu surface を作成できません: {error}")))?;
         let (renderer, capabilities) = GpuYuvRenderer::new_for_surface(&instance, &surface)?;
+        let renderer = Arc::new(renderer);
         if capabilities.formats.is_empty() || capabilities.present_modes.is_empty() {
             return Err(YtbError::Render(
                 "surface capabilities に利用可能な format または present mode がありません".into(),
@@ -855,16 +976,31 @@ impl PlayerWindowApp {
         surface.configure(renderer.device(), &config);
         let cleared = renderer.clear_surface(&surface);
         self.surface_cleared = matches!(cleared, SurfaceDrawResult::Presented);
-        if let Some(window_id) = numeric_window_id(&window) {
-            self.link.set_window_id(window_id);
-        }
-        self.window = Some(window);
+        self.link.set_renderer_ready(Arc::clone(&renderer));
         self.instance = Some(instance);
         self.surface = Some(surface);
         self.surface_config = Some(config);
         self.surface_capabilities = Some(capabilities);
         self.sdr_surface_format = Some(format);
         self.renderer = Some(renderer);
+        Ok(())
+    }
+
+    fn initialize(&mut self, event_loop: &ActiveEventLoop) -> Result<(), YtbError> {
+        if self.window.is_some() {
+            return Ok(());
+        }
+        let attributes = Window::default_attributes()
+            .with_title(self.title.clone())
+            .with_inner_size(LogicalSize::new(640.0, 360.0));
+        let window = Arc::new(event_loop.create_window(attributes).map_err(|error| {
+            YtbError::Render(format!("winit ウィンドウを作成できません: {error}"))
+        })?);
+        self.initialize_graphics(&window)?;
+        if let Some(window_id) = numeric_window_id(&window) {
+            self.link.set_window_id(window_id);
+        }
+        self.window = Some(window);
         self.apply_window_state(event_loop);
         if self.screen_index.is_some() {
             let state = self.link.window_control_state();
@@ -1017,7 +1153,23 @@ impl PlayerWindowApp {
         }
     }
 
-    fn reconfigure_surface(&self) {
+    #[cfg(windows)]
+    fn reconfigure_surface(&mut self) {
+        let (Some(surface), Some(renderer)) = (self.surface.as_mut(), self.renderer.as_ref())
+        else {
+            return;
+        };
+        let width = surface.width();
+        let height = surface.height();
+        let format = surface.format();
+        let color_space = surface.color_space();
+        if let Err(error) = surface.reconfigure(renderer, width, height, format, color_space) {
+            tracing::warn!(%error, "D3D11 surface の再構成に失敗");
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn reconfigure_surface(&mut self) {
         let (Some(surface), Some(config), Some(renderer)) = (
             self.surface.as_ref(),
             self.surface_config.as_ref(),
@@ -1052,6 +1204,55 @@ impl PlayerWindowApp {
         self.handle_clear_result(result);
     }
 
+    #[cfg(windows)]
+    fn configure_color_output(
+        &mut self,
+        metadata: crate::hdr::VideoColorMetadata,
+    ) -> Option<HdrSurfaceOutput> {
+        let (Some(surface), Some(renderer)) = (self.surface.as_mut(), self.renderer.as_ref())
+        else {
+            return None;
+        };
+        let selection = metadata
+            .is_hdr()
+            .then(|| select_hdr_surface(surface.capabilities(), metadata.transfer))
+            .flatten();
+        let width = surface.width();
+        let height = surface.height();
+        if let Some(selection) = selection {
+            if surface.format() != selection.format
+                || surface.color_space() != selection.color_space
+            {
+                if let Err(error) = surface.reconfigure(
+                    renderer,
+                    width,
+                    height,
+                    selection.format,
+                    selection.color_space,
+                ) {
+                    tracing::warn!(%error, "HDR surface 切替に失敗したため SDR 変換へ退避");
+                    return None;
+                }
+            }
+            return Some(selection.output);
+        }
+        if surface.format() != RenderTargetFormat::Bgra8Unorm
+            || surface.color_space() != SurfaceColorSpaceKind::Srgb
+        {
+            if let Err(error) = surface.reconfigure(
+                renderer,
+                width,
+                height,
+                RenderTargetFormat::Bgra8Unorm,
+                SurfaceColorSpaceKind::Srgb,
+            ) {
+                tracing::warn!(%error, "SDR surface 復帰に失敗");
+            }
+        }
+        None
+    }
+
+    #[cfg(not(windows))]
     fn configure_color_output(
         &mut self,
         metadata: crate::hdr::VideoColorMetadata,
@@ -1101,12 +1302,84 @@ impl PlayerWindowApp {
         }
     }
 
-    fn redraw(&mut self) {
-        if self.link.is_shutdown()
-            || self.renderer.is_none()
-            || self.surface.is_none()
-            || self.surface_config.is_none()
+    fn is_surface_ready(&self) -> bool {
+        #[cfg(windows)]
         {
+            self.renderer.is_some() && self.surface.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            self.renderer.is_some() && self.surface.is_some() && self.surface_config.is_some()
+        }
+    }
+
+    fn is_sdr_surface_srgb(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.surface.as_ref().is_some_and(|surface| {
+                matches!(
+                    surface.format(),
+                    RenderTargetFormat::Bgra8UnormSrgb | RenderTargetFormat::Rgba8UnormSrgb
+                )
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            self.surface_config
+                .as_ref()
+                .is_some_and(|config| config.format.is_srgb())
+        }
+    }
+
+    fn present_frame(&self, frame: &crate::model::Yuv420Frame, options: &RenderColorOptions) -> SurfaceDrawResult {
+        #[cfg(windows)]
+        {
+            let (Some(renderer), Some(surface)) = (self.renderer.as_ref(), self.surface.as_ref())
+            else {
+                return SurfaceDrawResult::Skipped;
+            };
+            renderer.render_to_surface_with_options(surface, frame, options)
+        }
+        #[cfg(not(windows))]
+        {
+            let (Some(renderer), Some(surface), Some(config)) = (
+                self.renderer.as_ref(),
+                self.surface.as_ref(),
+                self.surface_config.as_ref(),
+            ) else {
+                return SurfaceDrawResult::Skipped;
+            };
+            renderer.render_to_surface_with_options(frame, surface, config, options)
+        }
+    }
+
+    fn resize_surface(&mut self, width: u32, height: u32) {
+        #[cfg(windows)]
+        {
+            if let (Some(surface), Some(renderer)) =
+                (self.surface.as_mut(), self.renderer.as_ref())
+            {
+                if let Err(error) = surface.resize(renderer, width, height) {
+                    tracing::warn!(%error, "D3D11 surface リサイズに失敗");
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if let (Some(config), Some(surface), Some(renderer)) = (
+                self.surface_config.as_mut(),
+                self.surface.as_ref(),
+                self.renderer.as_ref(),
+            ) {
+                config.width = width;
+                config.height = height;
+                surface.configure(renderer.device(), config);
+            }
+        }
+    }
+
+    fn redraw(&mut self) {
+        if self.link.is_shutdown() || !self.is_surface_ready() {
             return;
         }
         let (video, audio, generation) = self.link.playback();
@@ -1147,19 +1420,9 @@ impl PlayerWindowApp {
             hdr_compute_peak,
             measured_peak_nits: video.ensure_measured_peak_nits(&frame),
             surface_output,
-            sdr_output_is_srgb: self
-                .surface_config
-                .as_ref()
-                .is_some_and(|config| config.format.is_srgb()),
+            sdr_output_is_srgb: self.is_sdr_surface_srgb(),
         };
-        let (Some(renderer), Some(surface), Some(config)) = (
-            self.renderer.as_ref(),
-            self.surface.as_ref(),
-            self.surface_config.as_ref(),
-        ) else {
-            return;
-        };
-        match renderer.render_to_surface_with_options(&frame.frame, surface, config, &options) {
+        match self.present_frame(&frame.frame, &options) {
             SurfaceDrawResult::Presented => self.surface_cleared = false,
             SurfaceDrawResult::Skipped => {}
             SurfaceDrawResult::Outdated | SurfaceDrawResult::Lost => self.reconfigure_surface(),
@@ -1211,6 +1474,7 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if let Err(error) = self.initialize(event_loop) {
             tracing::warn!(%error, "映像ウィンドウの初期化に失敗");
+            self.link.set_renderer_unavailable();
             self.init_error = Some(error.to_string());
             event_loop.exit();
         }
@@ -1244,15 +1508,7 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
             }
             WindowEvent::Resized(size) => {
                 if size.width > 0 && size.height > 0 {
-                    if let (Some(config), Some(surface), Some(renderer)) = (
-                        self.surface_config.as_mut(),
-                        self.surface.as_ref(),
-                        self.renderer.as_ref(),
-                    ) {
-                        config.width = size.width;
-                        config.height = size.height;
-                        surface.configure(renderer.device(), config);
-                    }
+                    self.resize_surface(size.width, size.height);
                     if let Some(window) = &self.window {
                         window.request_redraw();
                     }
@@ -1364,6 +1620,7 @@ pub fn run_player_window(
     })));
     let mut app = PlayerWindowApp::new(Arc::clone(&link), title, screen_index);
     let run_result = event_loop.run_app(&mut app);
+    link.set_renderer_unavailable();
     link.set_wake_notify(None);
     run_result
         .map_err(|error| YtbError::Render(format!("winit event loop を実行できません: {error}")))?;
@@ -1373,6 +1630,7 @@ pub fn run_player_window(
     Ok(())
 }
 
+#[cfg(not(windows))]
 fn surface_capabilities_to_info(
     capabilities: &wgpu::SurfaceCapabilities,
 ) -> SurfaceCapabilitiesInfo {
@@ -1422,6 +1680,7 @@ fn surface_capabilities_to_info(
     }
 }
 
+#[cfg(not(windows))]
 fn render_target_format_to_wgpu(format: RenderTargetFormat) -> wgpu::TextureFormat {
     match format {
         RenderTargetFormat::Bgra8Unorm => wgpu::TextureFormat::Bgra8Unorm,
@@ -1433,6 +1692,7 @@ fn render_target_format_to_wgpu(format: RenderTargetFormat) -> wgpu::TextureForm
     }
 }
 
+#[cfg(not(windows))]
 fn surface_color_space_to_wgpu(color_space: SurfaceColorSpaceKind) -> wgpu::SurfaceColorSpace {
     match color_space {
         SurfaceColorSpaceKind::Srgb => wgpu::SurfaceColorSpace::Srgb,

@@ -1994,17 +1994,21 @@ impl PlayerSession {
                 surface_output: None,
                 sdr_output_is_srgb: false,
             };
-            let mut renderer_guard = self
-                .offscreen_renderer
-                .lock()
-                .expect("offscreen renderer poisoned");
-            if renderer_guard.is_none() {
-                *renderer_guard = Some(crate::render::GpuYuvRenderer::new_headless()?);
-            }
-            let mut rgba = renderer_guard
-                .as_ref()
-                .expect("offscreen renderer は初期化済み")
-                .render_offscreen_with_options(&frame.frame, &options)?;
+            let mut rgba = if let Some(window_renderer) = self.window_link.renderer() {
+                window_renderer.render_offscreen_with_options(&frame.frame, &options)?
+            } else {
+                let mut renderer_guard = self
+                    .offscreen_renderer
+                    .lock()
+                    .expect("offscreen renderer poisoned");
+                if renderer_guard.is_none() {
+                    *renderer_guard = Some(crate::render::GpuYuvRenderer::new_headless()?);
+                }
+                renderer_guard
+                    .as_ref()
+                    .expect("offscreen renderer は初期化済み")
+                    .render_offscreen_with_options(&frame.frame, &options)?
+            };
             if !lines.is_empty() {
                 SubtitleRenderer::system_default()?.render(&mut rgba, &lines)?;
             }
