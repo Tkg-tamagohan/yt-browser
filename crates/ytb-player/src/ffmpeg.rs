@@ -1128,6 +1128,9 @@ impl VideoPlaybackShared {
         let Some(_guard) = self.decode_write_guard(decode_generation) else {
             return;
         };
+        if !self.color_metadata().is_hdr() {
+            return;
+        }
         *self
             .last_gpu_async_peak_nits
             .lock()
@@ -1152,7 +1155,10 @@ impl VideoPlaybackShared {
             if let Some(peak) = self.ensure_measured_peak_nits(frame) {
                 return Some(peak);
             }
-            if self.hdr_compute_peak() && frame.frame.is_gpu_zero_copy() {
+            if self.hdr_compute_peak()
+                && frame.frame.is_gpu_zero_copy()
+                && self.color_metadata().is_hdr()
+            {
                 let current_gen = self.decode_generation();
                 if let Some((recorded_gen, nits)) = *self
                     .last_gpu_async_peak_nits
@@ -1212,10 +1218,21 @@ impl VideoPlaybackShared {
     }
 
     fn update_color_metadata(&self, metadata: VideoColorMetadata) {
-        *self
-            .color_metadata
-            .lock()
-            .expect("video color metadata poisoned") = metadata;
+        let transfer_changed = {
+            let mut current = self
+                .color_metadata
+                .lock()
+                .expect("video color metadata poisoned");
+            let changed = current.transfer != metadata.transfer;
+            *current = metadata;
+            changed
+        };
+        if transfer_changed {
+            *self
+                .last_gpu_async_peak_nits
+                .lock()
+                .expect("last gpu async peak nits poisoned") = None;
+        }
     }
 
     pub(crate) fn decode_generation(&self) -> u64 {
@@ -3322,5 +3339,55 @@ mod tests {
         shared.push_frame(frame4);
         let _due4 = shared.take_due_frame(10.016).expect("frame4");
         assert_eq!(shared.measured_peak_nits(), None);
+    }
+
+    #[test]
+    fn v42_zc_012_transfer_switch_hdr_to_sdr_to_hdr_invalidates_async_gpu_peak() {
+        let hdr_meta = VideoColorMetadata {
+            color_space: YuvColorSpace::Bt2020,
+            transfer: HdrTransfer::Pq,
+            ..VideoColorMetadata::default()
+        };
+        let sdr_meta = VideoColorMetadata {
+            color_space: YuvColorSpace::Bt709,
+            transfer: HdrTransfer::Sdr,
+            ..VideoColorMetadata::default()
+        };
+        let shared = VideoPlaybackShared::new(
+            VideoParams {
+                width: 1920,
+                height: 1080,
+                fps: 60.0,
+                sar_num: 1,
+                sar_den: 1,
+            },
+            hdr_meta,
+        );
+        shared.set_hdr_compute_peak(true);
+        let gen0 = shared.decode_generation();
+
+        // PQ 区間で非同期ピーク 700.0 nit を記録
+        shared.push_frame(TimedYuv420Frame::new(
+            0.0,
+            Yuv420Frame::new_gpu(1920, 1080, 10, 1, 1, true, Arc::new(DummyGpuZeroCopyHandle)),
+        ));
+        let _due1 = shared.take_due_frame(0.0).expect("hdr frame");
+        shared.record_gpu_async_peak_nits(gen0, 700.0);
+        assert_eq!(shared.measured_peak_nits(), Some(700.0));
+
+        // シークなし（同一デコード世代）で SDR 区間へ切り替わるとピーク値が失効すること
+        shared.update_color_metadata_for_generation(sdr_meta, gen0);
+        assert_eq!(shared.measured_peak_nits(), None);
+        // SDR 区間中に遅延到着した記録も無視されること
+        shared.record_gpu_async_peak_nits(gen0, 700.0);
+        assert_eq!(shared.measured_peak_nits(), None);
+
+        // 再度 HDR 区間へ戻っても旧 HDR 区間の 700.0 nit が復活しないこと
+        shared.update_color_metadata_for_generation(hdr_meta, gen0);
+        assert_eq!(shared.measured_peak_nits(), None);
+
+        // 新しい HDR 区間で再計測された値のみが返ること
+        shared.record_gpu_async_peak_nits(gen0, 420.0);
+        assert_eq!(shared.measured_peak_nits(), Some(420.0));
     }
 }
