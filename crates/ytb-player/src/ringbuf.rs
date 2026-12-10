@@ -88,7 +88,7 @@ impl SpscPcmRingBuffer {
                 self.producer_waiting.store(true, Ordering::Release);
                 let (guard, _) = self
                     .space_available
-                    .wait_timeout(producer_gate, Duration::from_millis(5))
+                    .wait_timeout(producer_gate, Duration::from_millis(50))
                     .expect("pcm ring gate poisoned");
                 producer_gate = guard;
                 self.producer_waiting.store(false, Ordering::Release);

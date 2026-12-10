@@ -164,15 +164,15 @@ fn v42_zc_002_ring_slot_never_overwrites_in_use_slot_and_unblocks_within_100ms_o
     let mut ring = D3d11ZeroCopyRing::new(shared_ctx);
     let cancel = Arc::new(AtomicBool::new(false));
     let mut held = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..5 {
         let frame = ring
             .copy_from_array_slice(&src_tex, 0, 64, 64, false, &cancel)
             .unwrap()
-            .expect("K=4 スロットすべて取得できること");
+            .expect("K=5 スロットすべて取得できること");
         held.push(frame);
     }
 
-    // 5 枚目は全スロット使用中のためブロックし、cancel=true で 100ms 以内に解除されること。
+    // 6 枚目は全スロット使用中のためブロックし、cancel=true で 100ms 以内に解除されること。
     let cancel_trigger = Arc::clone(&cancel);
     let trigger = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(15));
@@ -586,6 +586,53 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
     assert!(
         (ring_peak - expected_nits).abs() / expected_nits < 0.01,
         "RingSlot ピーク輝度が期待値と一致すること: got={ring_peak}, expected={expected_nits}"
+    );
+
+    // 2 スロットピンポン非ブロッキング計測（measure_gpu_peak_nits_async）が
+    // 数フレーム以内に完了済みスロットを回収して同一ピーク輝度を返すこと。
+    let mut async_peak = None;
+    for _ in 0..20 {
+        async_peak = renderer.measure_gpu_peak_nits_async(&gpu_p010_ring, &hdr_meta);
+        if async_peak.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let async_peak =
+        async_peak.expect("measure_gpu_peak_nits_async が非ブロッキングでピーク輝度を回収すること");
+    assert!(
+        (async_peak - expected_nits).abs() / expected_nits < 0.01,
+        "非ブロッキング計測ピーク輝度が期待値と一致すること: got={async_peak}, expected={expected_nits}"
+    );
+
+    // 2 スロット双方が同時完了した際、古いスロット（bright）より新しいスロット（dim = slice 0）が
+    // 優先されて last_peak_nits に反映されること。
+    let ring_p010_dim = ring
+        .copy_from_array_slice(&p010_tex, 0, tex_w, vis_h, true, &cancel)
+        .unwrap()
+        .expect("P010 dim RingSlot を取得できること");
+    let gpu_p010_dim = Yuv420Frame::new_gpu(tex_w, vis_h, 10, 1, 1, true, ring_p010_dim);
+    // 先行ループで投入済みのスロットを完了させてから、新しい 2 スロット（bright → dim）を連続投入する。
+    let shared_for_flush = renderer.shared_device_context();
+    unsafe {
+        let _lock = shared_for_flush.device_lock().lock();
+        shared_for_flush.context().Flush();
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    let _ = renderer.measure_gpu_peak_nits_async(&gpu_p010_ring, &hdr_meta);
+    let _ = renderer.measure_gpu_peak_nits_async(&gpu_p010_dim, &hdr_meta);
+    // Present 相当の Flush で両スロットを GPU へ送信し、同時完了させる。
+    unsafe {
+        let _lock = shared_for_flush.device_lock().lock();
+        shared_for_flush.context().Flush();
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    let latest_peak = renderer
+        .measure_gpu_peak_nits_async(&gpu_p010_dim, &hdr_meta)
+        .expect("同時完了時に最新スロットのピーク輝度が返ること");
+    assert!(
+        latest_peak < 1.0,
+        "新しいスロット（dim）のピーク輝度が古いスロット（bright）で上書きされないこと: got={latest_peak}"
     );
 }
 

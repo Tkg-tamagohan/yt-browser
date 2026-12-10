@@ -21,7 +21,7 @@ cbuffer ArraySliceParams : register(b1) {
     uint array_slice;
     uint src_width;
     uint src_height;
-    uint array_pad;
+    float peak_sample_scale;
 };
 
 Texture2D<float4> y_tex : register(t0);
@@ -460,31 +460,49 @@ float4 ps_main_array(VertexOutput input) : SV_Target {
 }
 
 // HDR 実測ピーク輝度 (hdr-compute-peak=yes) 用 Compute Shader。
-// 4x4 ストライドで可視 Y 平面を走査し、uint (0..65535) 最大値を InterlockedMax で集約する。
+// 4x4 ストライドで可視 Y 平面を走査し、groupshared でスレッドグループ内 256 スレッドを
+// 集約してからグローバル InterlockedMax を 1 回だけ発行する。
 RWByteAddressBuffer peak_output : register(u0);
+groupshared uint s_peak_max;
 
 [numthreads(16, 16, 1)]
-void cs_peak_main(uint3 tid : SV_DispatchThreadID) {
+void cs_peak_main(uint3 tid : SV_DispatchThreadID, uint gidx : SV_GroupIndex) {
+    if (gidx == 0u) {
+        s_peak_max = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
     uint x = tid.x * 4u;
     uint y = tid.y * 4u;
-    if (x >= src_width || y >= src_height) {
-        return;
+    if (x < src_width && y < src_height) {
+        float luma = y_tex.Load(int3((int)x, (int)y, 0)).r * peak_sample_scale;
+        uint quantized = (uint)(saturate(luma) * 65535.0 + 0.5);
+        uint ignored;
+        InterlockedMax(s_peak_max, quantized, ignored);
     }
-    float luma = y_tex.Load(int3((int)x, (int)y, 0)).r * sample_scale;
-    uint quantized = (uint)(saturate(luma) * 65535.0 + 0.5);
-    uint ignored;
-    peak_output.InterlockedMax(0, quantized, ignored);
+    GroupMemoryBarrierWithGroupSync();
+    if (gidx == 0u && s_peak_max > 0u) {
+        uint ignored;
+        peak_output.InterlockedMax(0, s_peak_max, ignored);
+    }
 }
 
 [numthreads(16, 16, 1)]
-void cs_peak_array_main(uint3 tid : SV_DispatchThreadID) {
+void cs_peak_array_main(uint3 tid : SV_DispatchThreadID, uint gidx : SV_GroupIndex) {
+    if (gidx == 0u) {
+        s_peak_max = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
     uint x = tid.x * 4u;
     uint y = tid.y * 4u;
-    if (x >= src_width || y >= src_height) {
-        return;
+    if (x < src_width && y < src_height) {
+        float luma = y_tex_array.Load(int4((int)x, (int)y, (int)array_slice, 0)).r * peak_sample_scale;
+        uint quantized = (uint)(saturate(luma) * 65535.0 + 0.5);
+        uint ignored;
+        InterlockedMax(s_peak_max, quantized, ignored);
     }
-    float luma = y_tex_array.Load(int4((int)x, (int)y, (int)array_slice, 0)).r * sample_scale;
-    uint quantized = (uint)(saturate(luma) * 65535.0 + 0.5);
-    uint ignored;
-    peak_output.InterlockedMax(0, quantized, ignored);
+    GroupMemoryBarrierWithGroupSync();
+    if (gidx == 0u && s_peak_max > 0u) {
+        uint ignored;
+        peak_output.InterlockedMax(0, s_peak_max, ignored);
+    }
 }

@@ -20,15 +20,17 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Buffer, ID3D11ComputeShader, ID3D11Device, ID3D11DeviceContext,
     ID3D11Multithread, ID3D11PixelShader, ID3D11RenderTargetView, ID3D11SamplerState,
     ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11UnorderedAccessView, ID3D11VertexShader,
-    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
-    D3D11_BIND_UNORDERED_ACCESS, D3D11_BOX, D3D11_BUFFER_DESC, D3D11_BUFFER_UAV,
-    D3D11_BUFFER_UAV_FLAG_RAW, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_READ,
+    ID3D11VideoDevice, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS, D3D11_BOX, D3D11_BUFFER_DESC,
+    D3D11_BUFFER_UAV, D3D11_BUFFER_UAV_FLAG_RAW, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_READ,
     D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
-    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_MAP_READ, D3D11_MAP_WRITE_DISCARD, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS,
-    D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC,
-    D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_ARRAY_SRV, D3D11_TEX2D_SRV,
-    D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_UAV_DIMENSION_BUFFER,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+    D3D11_FORMAT_SUPPORT_DISPLAY, D3D11_FORMAT_SUPPORT_RENDER_TARGET,
+    D3D11_FORMAT_SUPPORT_SHADER_SAMPLE, D3D11_FORMAT_SUPPORT_TEXTURE2D, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ, D3D11_MAP_WRITE_DISCARD,
+    D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
+    D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_ARRAY_SRV,
+    D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_UAV_DIMENSION_BUFFER,
     D3D11_UNORDERED_ACCESS_VIEW_DESC, D3D11_UNORDERED_ACCESS_VIEW_DESC_0, D3D11_USAGE_DEFAULT,
     D3D11_USAGE_DYNAMIC, D3D11_USAGE_STAGING, D3D11_VIEWPORT,
 };
@@ -61,7 +63,7 @@ use crate::hdr::{
 };
 use crate::model::{GpuVideoFrameHandle, RgbaFrame, Yuv420Frame, Yuv420PlaneLayout};
 
-pub(crate) const ZERO_COPY_RING_SLOTS: usize = 4;
+pub(crate) const ZERO_COPY_RING_SLOTS: usize = 5;
 
 /// `Texture2DArray` 直接 SRV 経路（B-2）で共有する `(Y SRV, UV SRV)` ペア。
 /// デコーダおよびインフライトフレームの `Arc` 寿命に紐付けることで、
@@ -142,6 +144,7 @@ pub struct D3d11SharedDeviceContext {
     device_lock: Arc<ReentrantDeviceLock>,
     adapter_luid: LUID,
     is_warp: bool,
+    supports_zero_copy: bool,
 }
 
 // SAFETY: `ID3D11Device` は `ID3D11Multithread::SetMultithreadProtected(TRUE)` 下でスレッド安全、
@@ -170,9 +173,9 @@ impl D3d11SharedDeviceContext {
         self.is_warp
     }
 
-    /// ゼロコピー対象（非 WARP かつ D3D11 ビデオ対応デバイス）か。
+    /// ゼロコピー対象（非 WARP かつ D3D11 ビデオ・NV12 SRV 対応デバイス）か。
     pub fn supports_zero_copy(&self) -> bool {
-        !self.is_warp
+        self.supports_zero_copy
     }
 
     /// 与えられた `Texture2DArray` の指定スライスに対して `D3D11_SRV_DIMENSION_TEXTURE2DARRAY`
@@ -418,6 +421,12 @@ struct PlaneResources {
     texture_uploads: u64,
 }
 
+struct PeakAsyncReadbackState {
+    write_slot: usize,
+    pending: [Option<(VideoColorMetadata, u8)>; 2],
+    last_peak_nits: Option<f64>,
+}
+
 /// D3D11 単一デバイス上でオフスクリーン描画と DXGI Flip-Model 窓描画を担う描画器。
 /// すべての `ID3D11DeviceContext` 操作は `device_lock` で直列化し、
 /// Step 3 の FFmpeg D3D11VA ゼロコピー共有デバイスと同一ロックを共用する。
@@ -427,6 +436,7 @@ pub struct GpuYuvRenderer {
     device_lock: Arc<ReentrantDeviceLock>,
     adapter_luid: LUID,
     is_warp: bool,
+    supports_zero_copy: bool,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
     ps_array: ID3D11PixelShader,
@@ -438,7 +448,10 @@ pub struct GpuYuvRenderer {
     peak_uav_buf: ID3D11Buffer,
     peak_uav: ID3D11UnorderedAccessView,
     peak_staging_buf: ID3D11Buffer,
+    peak_async_staging_bufs: [ID3D11Buffer; 2],
+    peak_async_state: Mutex<PeakAsyncReadbackState>,
     last_uniform_bytes: Mutex<Option<[u8; 48]>>,
+    last_array_cb: Mutex<Option<[u32; 4]>>,
     plane_resources: Mutex<HashMap<PlaneResourceKey, PlaneResources>>,
 }
 
@@ -480,8 +493,8 @@ impl D3d11WindowSurface {
     }
 
     /// ウィンドウの表示先モニター変化後に DXGI 出力の HDR 対応状況を再取得する。
-    pub fn refresh_capabilities(&mut self) {
-        self.capabilities = probe_surface_capabilities(&self.swap_chain);
+    pub fn refresh_capabilities(&mut self, renderer: &GpuYuvRenderer) {
+        self.capabilities = probe_surface_capabilities(&renderer.device, &self.swap_chain);
     }
 
     pub fn format(&self) -> RenderTargetFormat {
@@ -522,26 +535,83 @@ impl D3d11WindowSurface {
         format: RenderTargetFormat,
         color_space: SurfaceColorSpaceKind,
     ) -> Result<(), YtbError> {
+        let dxgi_cs = surface_color_space_to_dxgi(color_space).ok_or_else(|| {
+            YtbError::Render(format!(
+                "DXGI 非対応の色空間が指定されました: {color_space:?}"
+            ))
+        })?;
         let width = width.max(1);
         let height = height.max(1);
+        let is_hdr_target =
+            format != RenderTargetFormat::Bgra8Unorm || color_space != SurfaceColorSpaceKind::Srgb;
         let _guard = renderer.device_lock.lock();
         self.rtv = None;
         unsafe {
             renderer.context.OMSetRenderTargets(None, None);
             renderer.context.Flush();
-            self.swap_chain
-                .ResizeBuffers(
+            let resize_result = self.swap_chain.ResizeBuffers(
+                2,
+                width,
+                height,
+                render_target_format_to_dxgi(format),
+                windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(
+                    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0,
+                ),
+            );
+            let hdr_failure = match resize_result {
+                Err(err) if is_hdr_target => {
+                    Some(format!("DXGI HDR ResizeBuffers({format:?}) 失敗: {err}"))
+                }
+                Err(err) => {
+                    return Err(YtbError::Render(format!("DXGI ResizeBuffers 失敗: {err}")));
+                }
+                Ok(()) => {
+                    let cs_supported = self
+                        .swap_chain
+                        .CheckColorSpaceSupport(dxgi_cs)
+                        .map(|flags| {
+                            (flags & (DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32))
+                                != 0
+                        })
+                        .unwrap_or(false);
+                    let set_cs_result = if cs_supported {
+                        self.swap_chain.SetColorSpace1(dxgi_cs)
+                    } else {
+                        Err(windows::core::Error::from_win32())
+                    };
+                    match set_cs_result {
+                        Err(err) if is_hdr_target => Some(format!(
+                            "DXGI HDR SetColorSpace1({color_space:?}) 失敗: {err}"
+                        )),
+                        _ => None,
+                    }
+                }
+            };
+            if let Some(reason) = hdr_failure {
+                // 失敗した HDR 候補を capabilities から除外して毎フレームの再試行スラッシングを防ぎ、
+                // SDR Bgra8Unorm へロールバックして RTV を復旧する。
+                remove_surface_capability(&mut self.capabilities, format, color_space);
+                let _ = self.swap_chain.ResizeBuffers(
                     2,
                     width,
                     height,
-                    render_target_format_to_dxgi(format),
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
                     windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(
                         DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0,
                     ),
-                )
-                .map_err(|e| YtbError::Render(format!("DXGI ResizeBuffers 失敗: {e}")))?;
-            let dxgi_cs = surface_color_space_to_dxgi(color_space);
-            let _ = self.swap_chain.SetColorSpace1(dxgi_cs);
+                );
+                let _ = self
+                    .swap_chain
+                    .SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+                if let Ok(rtv) = create_back_buffer_rtv(&renderer.device, &self.swap_chain) {
+                    self.rtv = Some(rtv);
+                }
+                self.width = width;
+                self.height = height;
+                self.format = RenderTargetFormat::Bgra8Unorm;
+                self.color_space = SurfaceColorSpaceKind::Srgb;
+                return Err(YtbError::Render(format!("{reason} のため SDR へ退避")));
+            }
             let rtv = create_back_buffer_rtv(&renderer.device, &self.swap_chain)?;
             self.rtv = Some(rtv);
         }
@@ -608,7 +678,7 @@ impl GpuYuvRenderer {
         }
         let waitable_object = unsafe { swap_chain.GetFrameLatencyWaitableObject() };
         let rtv = unsafe { create_back_buffer_rtv(&renderer.device, &swap_chain)? };
-        let capabilities = probe_surface_capabilities(&swap_chain);
+        let capabilities = probe_surface_capabilities(&renderer.device, &swap_chain);
 
         let surface = D3d11WindowSurface {
             swap_chain,
@@ -624,7 +694,8 @@ impl GpuYuvRenderer {
     }
 
     fn from_optional_adapter(adapter: Option<IDXGIAdapter1>) -> Result<Self, YtbError> {
-        let (device, context, adapter_luid, is_warp) = create_d3d11_device(adapter)?;
+        let (device, context, adapter_luid, is_warp, supports_zero_copy) =
+            create_d3d11_device(adapter)?;
         if let Ok(mt) = device.cast::<ID3D11Multithread>() {
             unsafe {
                 let _ = mt.SetMultithreadProtected(true);
@@ -680,7 +751,8 @@ impl GpuYuvRenderer {
 
         let color_cb = create_dynamic_cbuffer(&device, 48)?;
         let array_cb = create_dynamic_cbuffer(&device, 16)?;
-        let (peak_uav_buf, peak_uav, peak_staging_buf) = create_peak_compute_buffers(&device)?;
+        let (peak_uav_buf, peak_uav, peak_staging_buf, peak_async_staging_bufs) =
+            create_peak_compute_buffers(&device)?;
 
         Ok(Self {
             device,
@@ -688,6 +760,7 @@ impl GpuYuvRenderer {
             device_lock: Arc::new(ReentrantDeviceLock::new()),
             adapter_luid,
             is_warp,
+            supports_zero_copy,
             vs,
             ps,
             ps_array,
@@ -699,7 +772,14 @@ impl GpuYuvRenderer {
             peak_uav_buf,
             peak_uav,
             peak_staging_buf,
+            peak_async_staging_bufs,
+            peak_async_state: Mutex::new(PeakAsyncReadbackState {
+                write_slot: 0,
+                pending: [None, None],
+                last_peak_nits: None,
+            }),
             last_uniform_bytes: Mutex::new(None),
+            last_array_cb: Mutex::new(None),
             plane_resources: Mutex::new(HashMap::new()),
         })
     }
@@ -717,11 +797,13 @@ impl GpuYuvRenderer {
             device_lock: Arc::clone(&self.device_lock),
             adapter_luid: self.adapter_luid,
             is_warp: self.is_warp,
+            supports_zero_copy: self.supports_zero_copy,
         }
     }
 
     /// `hdr-compute-peak=yes` 時、GPU ゼロコピーフレームの可視 Y 平面最大輝度を
-    /// `cs_5_0`（4×4 ストライド `InterlockedMax`）で計測して cd/m^2 で返す。
+    /// `cs_5_0`（4×4 ストライド `groupshared` + `InterlockedMax`）で同期計測して cd/m^2 で返す。
+    /// 単一フレームの厳密値が必要なオフスクリーン撮影およびテスト用途向け。
     pub fn measure_gpu_peak_nits(
         &self,
         frame: &Yuv420Frame,
@@ -735,48 +817,8 @@ impl GpuYuvRenderer {
             .as_ref()
             .and_then(|handle| handle.as_any().downcast_ref::<D3d11ZeroCopyFrame>())?;
         let _guard = self.device_lock.lock();
-        let (y_srv, is_array, array_slice) = match &gpu.inner {
-            D3d11ZeroCopyInner::DirectArraySlice { srvs, .. } => (srvs.0.clone(), true, 0),
-            D3d11ZeroCopyInner::RingSlot { lease } => {
-                let slot = &lease.pool.slots[lease.slot_index];
-                (slot.y_srv.clone(), false, 0)
-            }
-        };
-        let uniform = RenderColorOptions::default().uniform_bytes(
-            frame.bit_depth,
-            frame.sample_scale(),
-            frame.plane_layout,
-        );
-        self.update_color_cb_if_changed_locked(uniform).ok()?;
-        self.update_array_cb_locked(array_slice, frame.width, frame.height)
-            .ok()?;
-
-        let groups_x = frame.width.div_ceil(4).div_ceil(16).max(1);
-        let groups_y = frame.height.div_ceil(4).div_ceil(16).max(1);
+        self.dispatch_peak_compute_locked(frame, gpu, &self.peak_staging_buf)?;
         let max_quantized = unsafe {
-            self.context
-                .ClearUnorderedAccessViewUint(&self.peak_uav, &[0, 0, 0, 0]);
-            self.context.CSSetShader(
-                if is_array {
-                    &self.cs_peak_array
-                } else {
-                    &self.cs_peak
-                },
-                None,
-            );
-            self.context.CSSetConstantBuffers(
-                0,
-                Some(&[Some(self.color_cb.clone()), Some(self.array_cb.clone())]),
-            );
-            self.context.CSSetShaderResources(0, Some(&[Some(y_srv)]));
-            self.context
-                .CSSetUnorderedAccessViews(0, 1, Some(&Some(self.peak_uav.clone())), None);
-            self.context.Dispatch(groups_x, groups_y, 1);
-            self.context.CSSetShaderResources(0, Some(&[None]));
-            self.context
-                .CSSetUnorderedAccessViews(0, 1, Some(&None), None);
-            self.context
-                .CopyResource(&self.peak_staging_buf, &self.peak_uav_buf);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
                 .Map(
@@ -791,13 +833,124 @@ impl GpuYuvRenderer {
             self.context.Unmap(&self.peak_staging_buf, 0);
             value
         };
-        let normalized_max = (f64::from(max_quantized) / 65535.0).clamp(0.0, 1.0);
-        let encoded = normalized_luma(normalized_max, metadata.range, frame.bit_depth);
-        match metadata.transfer {
-            HdrTransfer::Sdr => None,
-            HdrTransfer::Pq => Some(pq_eotf_nits(encoded)),
-            HdrTransfer::Hlg => Some(hlg_inverse_oetf(encoded) * 1000.0),
+        quantized_peak_to_nits(max_quantized, metadata, frame.bit_depth)
+    }
+
+    /// 連続再生の描画ループ向け: 2 スロットのピンポンステージングバッファと
+    /// `D3D11_MAP_FLAG_DO_NOT_WAIT` で 1 フレーム遅延の非ブロッキングピーク輝度計測を行う。
+    /// `device_lock` 保持中の GPU 完了待ちストールを回避する。
+    pub fn measure_gpu_peak_nits_async(
+        &self,
+        frame: &Yuv420Frame,
+        metadata: &VideoColorMetadata,
+    ) -> Option<f64> {
+        if !metadata.is_hdr() {
+            return None;
         }
+        let gpu = frame
+            .gpu_frame
+            .as_ref()
+            .and_then(|handle| handle.as_any().downcast_ref::<D3d11ZeroCopyFrame>())?;
+        let _guard = self.device_lock.lock();
+        let mut state = self
+            .peak_async_state
+            .lock()
+            .expect("d3d11 peak async state poisoned");
+        let write_idx = state.write_slot;
+        let read_idx = 1 - write_idx;
+        let mut still_drawing = false;
+        // 古いスロット（write_idx = 2 フレーム前）→ 新しいスロット（read_idx = 1 フレーム前）の順で
+        // 非ブロッキング回収し、両方完了していても常に最新フレームのピーク値が last_peak_nits に残るようにする。
+        for idx in [write_idx, read_idx] {
+            if let Some((prev_meta, prev_bit_depth)) = state.pending[idx] {
+                unsafe {
+                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                    if self
+                        .context
+                        .Map(
+                            &self.peak_async_staging_bufs[idx],
+                            0,
+                            D3D11_MAP_READ,
+                            D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
+                            Some(&mut mapped),
+                        )
+                        .is_ok()
+                    {
+                        let value = *(mapped.pData as *const u32);
+                        self.context.Unmap(&self.peak_async_staging_bufs[idx], 0);
+                        state.pending[idx] = None;
+                        if let Some(nits) =
+                            quantized_peak_to_nits(value, &prev_meta, prev_bit_depth)
+                        {
+                            state.last_peak_nits = Some(nits);
+                        }
+                    } else {
+                        still_drawing = true;
+                    }
+                }
+            }
+        }
+        if still_drawing {
+            // Present を伴わないヘッドレス呼び出しでもコマンドが GPU へ確実に送信されるよう非同期 Flush する。
+            unsafe { self.context.Flush() };
+        }
+        if state.pending[write_idx].is_none()
+            && self
+                .dispatch_peak_compute_locked(frame, gpu, &self.peak_async_staging_bufs[write_idx])
+                .is_some()
+        {
+            state.pending[write_idx] = Some((*metadata, frame.bit_depth));
+            state.write_slot = read_idx;
+        }
+        state.last_peak_nits
+    }
+
+    fn dispatch_peak_compute_locked(
+        &self,
+        frame: &Yuv420Frame,
+        gpu: &D3d11ZeroCopyFrame,
+        staging_buf: &ID3D11Buffer,
+    ) -> Option<()> {
+        let (y_srv, is_array, array_slice) = match &gpu.inner {
+            D3d11ZeroCopyInner::DirectArraySlice { srvs, .. } => (srvs.0.clone(), true, 0),
+            D3d11ZeroCopyInner::RingSlot { lease } => {
+                let slot = &lease.pool.slots[lease.slot_index];
+                (slot.y_srv.clone(), false, 0)
+            }
+        };
+        // `peak_sample_scale` を `array_cb` (b1) で渡すため `color_cb` (b0) の差分キャッシュを壊さない。
+        self.update_array_cb_if_changed_locked(
+            array_slice,
+            frame.width,
+            frame.height,
+            frame.sample_scale(),
+        )
+        .ok()?;
+        let groups_x = frame.width.div_ceil(4).div_ceil(16).max(1);
+        let groups_y = frame.height.div_ceil(4).div_ceil(16).max(1);
+        unsafe {
+            self.context
+                .ClearUnorderedAccessViewUint(&self.peak_uav, &[0, 0, 0, 0]);
+            self.context.CSSetShader(
+                if is_array {
+                    &self.cs_peak_array
+                } else {
+                    &self.cs_peak
+                },
+                None,
+            );
+            self.context
+                .CSSetConstantBuffers(1, Some(&[Some(self.array_cb.clone())]));
+            self.context.CSSetShaderResources(0, Some(&[Some(y_srv)]));
+            self.context
+                .CSSetUnorderedAccessViews(0, 1, Some(&Some(self.peak_uav.clone())), None);
+            self.context.Dispatch(groups_x, groups_y, 1);
+            self.context.CSSetShaderResources(0, Some(&[None]));
+            self.context
+                .CSSetUnorderedAccessViews(0, 1, Some(&None), None);
+            self.context.CopyResource(staging_buf, &self.peak_uav_buf);
+        }
+        Some(())
     }
 
     #[cfg(test)]
@@ -1012,9 +1165,12 @@ impl GpuYuvRenderer {
 
         let (y_srv, u_srv, v_srv) = self.upload_cpu_planes_locked(frame)?;
         let vp = make_viewport(target_width, target_height, viewport);
+        let needs_clear = !viewport_covers_target(&vp, target_width, target_height);
         unsafe {
-            self.context
-                .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);
+            if needs_clear {
+                self.context
+                    .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);
+            }
             self.context
                 .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
             self.context.RSSetViewports(Some(&[vp]));
@@ -1059,14 +1215,22 @@ impl GpuYuvRenderer {
         );
         self.update_color_cb_if_changed_locked(uniform)?;
         let vp = make_viewport(target_width, target_height, viewport);
+        let needs_clear = !viewport_covers_target(&vp, target_width, target_height);
 
         match &gpu.inner {
             D3d11ZeroCopyInner::DirectArraySlice { srvs, .. } => {
                 let (y_srv, uv_srv) = (srvs.0.clone(), srvs.1.clone());
-                self.update_array_cb_locked(0, frame.width, frame.height)?;
+                self.update_array_cb_if_changed_locked(
+                    0,
+                    frame.width,
+                    frame.height,
+                    frame.sample_scale(),
+                )?;
                 unsafe {
-                    self.context
-                        .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);
+                    if needs_clear {
+                        self.context
+                            .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);
+                    }
                     self.context
                         .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
                     self.context.RSSetViewports(Some(&[vp]));
@@ -1091,8 +1255,10 @@ impl GpuYuvRenderer {
             D3d11ZeroCopyInner::RingSlot { lease } => {
                 let slot = &lease.pool.slots[lease.slot_index];
                 unsafe {
-                    self.context
-                        .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);
+                    if needs_clear {
+                        self.context
+                            .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);
+                    }
                     self.context
                         .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
                     self.context.RSSetViewports(Some(&[vp]));
@@ -1119,13 +1285,26 @@ impl GpuYuvRenderer {
         Ok(())
     }
 
-    fn update_array_cb_locked(
+    fn update_array_cb_if_changed_locked(
         &self,
         array_slice: u32,
         src_width: u32,
         src_height: u32,
+        peak_sample_scale: f32,
     ) -> Result<(), YtbError> {
-        let data = [array_slice, src_width, src_height, 0_u32];
+        let data = [
+            array_slice,
+            src_width,
+            src_height,
+            peak_sample_scale.to_bits(),
+        ];
+        let mut last = self
+            .last_array_cb
+            .lock()
+            .expect("d3d11 array_cb cache poisoned");
+        if *last == Some(data) {
+            return Ok(());
+        }
         unsafe {
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
@@ -1140,6 +1319,7 @@ impl GpuYuvRenderer {
             std::ptr::copy_nonoverlapping(data.as_ptr() as *const u8, mapped.pData as *mut u8, 16);
             self.context.Unmap(&self.array_cb, 0);
         }
+        *last = Some(data);
         Ok(())
     }
 
@@ -1331,40 +1511,66 @@ fn pick_hardware_adapter(factory: &IDXGIFactory2) -> Option<IDXGIAdapter1> {
     None
 }
 
+fn device_supports_zero_copy(device: &ID3D11Device, is_warp: bool, has_video_flag: bool) -> bool {
+    if is_warp || !has_video_flag {
+        return false;
+    }
+    if device.cast::<ID3D11VideoDevice>().is_err() {
+        return false;
+    }
+    let required = (D3D11_FORMAT_SUPPORT_TEXTURE2D.0 | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE.0) as u32;
+    unsafe { device.CheckFormatSupport(DXGI_FORMAT_NV12) }
+        .map(|flags| (flags & required) == required)
+        .unwrap_or(false)
+}
+
 fn create_d3d11_device(
     adapter: Option<IDXGIAdapter1>,
-) -> Result<(ID3D11Device, ID3D11DeviceContext, LUID, bool), YtbError> {
+) -> Result<(ID3D11Device, ID3D11DeviceContext, LUID, bool, bool), YtbError> {
     let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
     let flags_with_video = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
 
     if let Some(adapter) = adapter {
-        let luid = unsafe { adapter.GetDesc1() }
-            .map(|desc| desc.AdapterLuid)
-            .unwrap_or_default();
-        for flags in [flags_with_video, D3D11_CREATE_DEVICE_BGRA_SUPPORT] {
+        let desc = unsafe { adapter.GetDesc1() }.ok();
+        let luid = desc.as_ref().map(|d| d.AdapterLuid).unwrap_or_default();
+        let is_software = desc
+            .as_ref()
+            .is_some_and(|d| (d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0);
+        for (flags, has_video) in [
+            (flags_with_video, true),
+            (D3D11_CREATE_DEVICE_BGRA_SUPPORT, false),
+        ] {
             if let Ok((dev, ctx)) = try_create_device(
                 Some(&adapter),
                 D3D_DRIVER_TYPE_UNKNOWN,
                 flags,
                 &feature_levels,
             ) {
-                return Ok((dev, ctx, luid, false));
+                let zc = device_supports_zero_copy(&dev, is_software, has_video);
+                return Ok((dev, ctx, luid, is_software, zc));
             }
         }
     }
 
     // 既定ハードウェア → WARP ヘッドレスフォールバック（Windows CI 対応）
-    for (driver_type, is_warp, flags) in [
-        (D3D_DRIVER_TYPE_HARDWARE, false, flags_with_video),
+    for (driver_type, is_warp, flags, has_video) in [
+        (D3D_DRIVER_TYPE_HARDWARE, false, flags_with_video, true),
         (
             D3D_DRIVER_TYPE_HARDWARE,
             false,
             D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            false,
         ),
-        (D3D_DRIVER_TYPE_WARP, true, D3D11_CREATE_DEVICE_BGRA_SUPPORT),
+        (
+            D3D_DRIVER_TYPE_WARP,
+            true,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            false,
+        ),
     ] {
         if let Ok((dev, ctx)) = try_create_device(None, driver_type, flags, &feature_levels) {
-            return Ok((dev, ctx, LUID::default(), is_warp));
+            let zc = device_supports_zero_copy(&dev, is_warp, has_video);
+            return Ok((dev, ctx, LUID::default(), is_warp, zc));
         }
     }
     Err(YtbError::Render(
@@ -1412,7 +1618,10 @@ unsafe fn create_back_buffer_rtv(
     rtv.ok_or_else(|| YtbError::Render("BackBuffer RTV が null です".into()))
 }
 
-fn probe_surface_capabilities(swap_chain: &IDXGISwapChain3) -> SurfaceCapabilitiesInfo {
+fn probe_surface_capabilities(
+    device: &ID3D11Device,
+    swap_chain: &IDXGISwapChain3,
+) -> SurfaceCapabilitiesInfo {
     let mut format_capabilities = vec![SurfaceFormatCapability {
         format: RenderTargetFormat::Bgra8Unorm,
         color_spaces: vec![SurfaceColorSpaceKind::Srgb],
@@ -1425,20 +1634,23 @@ fn probe_surface_capabilities(swap_chain: &IDXGISwapChain3) -> SurfaceCapabiliti
         .is_some_and(|desc| desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
 
     if output_is_hdr {
-        let supports = |cs: DXGI_COLOR_SPACE_TYPE| -> bool {
-            unsafe { swap_chain.CheckColorSpaceSupport(cs) }
-                .map(|flags| {
-                    (flags & (DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32)) != 0
-                })
+        // B8G8R8A8_UNORM スワップチェーン上で CheckColorSpaceSupport を呼ぶと常に HDR 非対応が返るため、
+        // ここでは出力の HDR 状態とデバイスの表示・RT フォーマット対応で候補登録し、
+        // 実際の色空間切替可否は ResizeBuffers 後の reconfigure 内で検証・フォールバックする。
+        let required =
+            (D3D11_FORMAT_SUPPORT_DISPLAY.0 | D3D11_FORMAT_SUPPORT_RENDER_TARGET.0) as u32;
+        let format_supported = |fmt: DXGI_FORMAT| -> bool {
+            unsafe { device.CheckFormatSupport(fmt) }
+                .map(|flags| (flags & required) == required)
                 .unwrap_or(false)
         };
-        if supports(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
+        if format_supported(DXGI_FORMAT_R10G10B10A2_UNORM) {
             format_capabilities.push(SurfaceFormatCapability {
                 format: RenderTargetFormat::Rgb10a2Unorm,
                 color_spaces: vec![SurfaceColorSpaceKind::Srgb, SurfaceColorSpaceKind::Bt2100Pq],
             });
         }
-        if supports(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) {
+        if format_supported(DXGI_FORMAT_R16G16B16A16_FLOAT) {
             format_capabilities.push(SurfaceFormatCapability {
                 format: RenderTargetFormat::Rgba16Float,
                 color_spaces: vec![SurfaceColorSpaceKind::ExtendedSrgbLinear],
@@ -1565,12 +1777,51 @@ fn render_target_format_to_dxgi(format: RenderTargetFormat) -> DXGI_FORMAT {
     }
 }
 
-fn surface_color_space_to_dxgi(color_space: SurfaceColorSpaceKind) -> DXGI_COLOR_SPACE_TYPE {
+fn surface_color_space_to_dxgi(
+    color_space: SurfaceColorSpaceKind,
+) -> Option<DXGI_COLOR_SPACE_TYPE> {
     match color_space {
-        SurfaceColorSpaceKind::Srgb => DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
-        SurfaceColorSpaceKind::Bt2100Pq => DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
-        SurfaceColorSpaceKind::Bt2100Hlg => DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
-        SurfaceColorSpaceKind::ExtendedSrgbLinear => DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+        SurfaceColorSpaceKind::Srgb => Some(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709),
+        SurfaceColorSpaceKind::Bt2100Pq => Some(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020),
+        // DXGI の RGB スワップチェーンに HLG 専用色空間はないため PQ への誤写像を禁止する。
+        SurfaceColorSpaceKind::Bt2100Hlg => None,
+        SurfaceColorSpaceKind::ExtendedSrgbLinear => Some(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709),
+    }
+}
+
+fn remove_surface_capability(
+    capabilities: &mut SurfaceCapabilitiesInfo,
+    format: RenderTargetFormat,
+    color_space: SurfaceColorSpaceKind,
+) {
+    for entry in &mut capabilities.format_capabilities {
+        if entry.format == format {
+            entry.color_spaces.retain(|cs| *cs != color_space);
+        }
+    }
+    capabilities
+        .format_capabilities
+        .retain(|entry| !entry.color_spaces.is_empty());
+}
+
+fn viewport_covers_target(vp: &D3D11_VIEWPORT, target_width: u32, target_height: u32) -> bool {
+    vp.TopLeftX <= 0.0
+        && vp.TopLeftY <= 0.0
+        && (vp.TopLeftX + vp.Width) >= target_width as f32
+        && (vp.TopLeftY + vp.Height) >= target_height as f32
+}
+
+fn quantized_peak_to_nits(
+    max_quantized: u32,
+    metadata: &VideoColorMetadata,
+    bit_depth: u8,
+) -> Option<f64> {
+    let normalized_max = (f64::from(max_quantized) / 65535.0).clamp(0.0, 1.0);
+    let encoded = normalized_luma(normalized_max, metadata.range, bit_depth);
+    match metadata.transfer {
+        HdrTransfer::Sdr => None,
+        HdrTransfer::Pq => Some(pq_eotf_nits(encoded)),
+        HdrTransfer::Hlg => Some(hlg_inverse_oetf(encoded) * 1000.0),
     }
 }
 
@@ -1601,7 +1852,15 @@ fn make_viewport(
 
 fn create_peak_compute_buffers(
     device: &ID3D11Device,
-) -> Result<(ID3D11Buffer, ID3D11UnorderedAccessView, ID3D11Buffer), YtbError> {
+) -> Result<
+    (
+        ID3D11Buffer,
+        ID3D11UnorderedAccessView,
+        ID3D11Buffer,
+        [ID3D11Buffer; 2],
+    ),
+    YtbError,
+> {
     let uav_desc = D3D11_BUFFER_DESC {
         ByteWidth: 4,
         Usage: D3D11_USAGE_DEFAULT,
@@ -1631,21 +1890,25 @@ fn create_peak_compute_buffers(
         .map_err(|e| YtbError::Render(format!("HDR peak UAV 作成失敗: {e}")))?;
     let uav = uav.ok_or_else(|| YtbError::Render("HDR peak UAV が null".into()))?;
 
-    let staging_desc = D3D11_BUFFER_DESC {
-        ByteWidth: 4,
-        Usage: D3D11_USAGE_STAGING,
-        BindFlags: 0,
-        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-        MiscFlags: 0,
-        StructureByteStride: 0,
+    let create_staging = || -> Result<ID3D11Buffer, YtbError> {
+        let staging_desc = D3D11_BUFFER_DESC {
+            ByteWidth: 4,
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+            StructureByteStride: 0,
+        };
+        let mut staging_buf = None;
+        unsafe { device.CreateBuffer(&staging_desc, None, Some(&mut staging_buf)) }
+            .map_err(|e| YtbError::Render(format!("HDR peak staging buffer 作成失敗: {e}")))?;
+        staging_buf.ok_or_else(|| YtbError::Render("HDR peak staging buffer が null".into()))
     };
-    let mut staging_buf = None;
-    unsafe { device.CreateBuffer(&staging_desc, None, Some(&mut staging_buf)) }
-        .map_err(|e| YtbError::Render(format!("HDR peak staging buffer 作成失敗: {e}")))?;
-    let staging_buf =
-        staging_buf.ok_or_else(|| YtbError::Render("HDR peak staging buffer が null".into()))?;
+    let staging_buf = create_staging()?;
+    let async_buf0 = create_staging()?;
+    let async_buf1 = create_staging()?;
 
-    Ok((uav_buf, uav, staging_buf))
+    Ok((uav_buf, uav, staging_buf, [async_buf0, async_buf1]))
 }
 
 fn create_array_nv12_p010_srvs(
@@ -1783,5 +2046,83 @@ fn acquire_ring_slot(pool: &RingPoolInner, cancel: &AtomicBool) -> Option<usize>
             .wait_timeout(free, Duration::from_millis(5))
             .expect("d3d11 ring free list poisoned");
         free = next;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hdr::select_hdr_surface;
+
+    #[test]
+    fn remove_surface_capability_prunes_failed_hdr_candidate_and_falls_back() {
+        let mut caps = SurfaceCapabilitiesInfo {
+            format_capabilities: vec![
+                SurfaceFormatCapability {
+                    format: RenderTargetFormat::Bgra8Unorm,
+                    color_spaces: vec![SurfaceColorSpaceKind::Srgb],
+                },
+                SurfaceFormatCapability {
+                    format: RenderTargetFormat::Rgb10a2Unorm,
+                    color_spaces: vec![
+                        SurfaceColorSpaceKind::Srgb,
+                        SurfaceColorSpaceKind::Bt2100Pq,
+                    ],
+                },
+                SurfaceFormatCapability {
+                    format: RenderTargetFormat::Rgba16Float,
+                    color_spaces: vec![SurfaceColorSpaceKind::ExtendedSrgbLinear],
+                },
+            ],
+        };
+        let first = select_hdr_surface(&caps, HdrTransfer::Pq).expect("PQ 候補が選ばれること");
+        assert_eq!(first.format, RenderTargetFormat::Rgb10a2Unorm);
+        assert_eq!(first.color_space, SurfaceColorSpaceKind::Bt2100Pq);
+
+        remove_surface_capability(&mut caps, first.format, first.color_space);
+        let second = select_hdr_surface(&caps, HdrTransfer::Pq)
+            .expect("次候補 Rgba16Float へフォールバック");
+        assert_eq!(second.format, RenderTargetFormat::Rgba16Float);
+        assert_eq!(
+            second.color_space,
+            SurfaceColorSpaceKind::ExtendedSrgbLinear
+        );
+
+        remove_surface_capability(&mut caps, second.format, second.color_space);
+        assert!(select_hdr_surface(&caps, HdrTransfer::Pq).is_none());
+    }
+
+    #[test]
+    fn viewport_covers_target_checks_right_and_bottom_edges_with_origin() {
+        let full = D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: 1920.0,
+            Height: 1080.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        assert!(viewport_covers_target(&full, 1920, 1080));
+
+        let shifted_left = D3D11_VIEWPORT {
+            TopLeftX: -10.0,
+            Width: 1920.0,
+            ..full
+        };
+        assert!(!viewport_covers_target(&shifted_left, 1920, 1080));
+
+        let letterboxed = D3D11_VIEWPORT {
+            TopLeftY: 100.0,
+            Height: 880.0,
+            ..full
+        };
+        assert!(!viewport_covers_target(&letterboxed, 1920, 1080));
+    }
+
+    #[test]
+    fn hlg_color_space_is_not_mismapped_to_pq() {
+        assert!(surface_color_space_to_dxgi(SurfaceColorSpaceKind::Bt2100Hlg).is_none());
+        assert!(surface_color_space_to_dxgi(SurfaceColorSpaceKind::Bt2100Pq).is_some());
+        assert!(surface_color_space_to_dxgi(SurfaceColorSpaceKind::ExtendedSrgbLinear).is_some());
     }
 }

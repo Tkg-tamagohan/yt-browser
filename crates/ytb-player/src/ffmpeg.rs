@@ -950,7 +950,7 @@ fn open_d3d11_zero_copy_decoder(
         }
         let context_ptr = context.as_mut_ptr();
         (*context_ptr).hw_device_ctx = device_ctx_buf;
-        (*context_ptr).extra_hw_frames = 3;
+        (*context_ptr).extra_hw_frames = 5;
         (*context_ptr).opaque = (pixel_format as i32 as usize + 1) as *mut std::ffi::c_void;
         (*context_ptr).get_format = Some(hardware_get_format);
     }
@@ -2124,18 +2124,50 @@ fn run_video_decoder(
                                 &mut hardware_output_started,
                             )
                         })
-                        .map(|()| {
+                        .and_then(|()| {
                             if !cancel.load(Ordering::Acquire) {
-                                if !seek_edge.pushed_any
-                                    && seek_edge.latest_skipped.is_some()
-                                    && wait_for_queue_space(&shared, &cancel)
-                                {
-                                    if let Some(frame) = seek_edge.latest_skipped.take() {
-                                        shared.push_frame_for_generation(frame, generation);
+                                if !seek_edge.pushed_any {
+                                    if let Some(raw) = seek_edge.latest_skipped_raw.take() {
+                                        if wait_for_queue_space(&shared, &cancel) {
+                                            let decoder_sar =
+                                                (shared.params().sar_num, shared.params().sar_den);
+                                            if let Some(yuv) = convert_decoded_video_frame(
+                                                raw.decoded,
+                                                decoder_sar,
+                                                &shared,
+                                                &cancel,
+                                                &mut scaler_state,
+                                                &plane_pool,
+                                                &mut hw_transfer_frame,
+                                                #[cfg(windows)]
+                                                &mut prepared.zero_copy,
+                                                false,
+                                            )? {
+                                                hardware_output_started = true;
+                                                let prior = shared.color_metadata();
+                                                if raw.metadata != prior {
+                                                    shared.update_color_metadata_for_generation(
+                                                        raw.metadata,
+                                                        generation,
+                                                    );
+                                                }
+                                                shared.push_frame_for_generation(
+                                                    TimedYuv420Frame::new(raw.pts_seconds, yuv),
+                                                    generation,
+                                                );
+                                            }
+                                        }
+                                    } else if seek_edge.latest_skipped.is_some()
+                                        && wait_for_queue_space(&shared, &cancel)
+                                    {
+                                        if let Some(frame) = seek_edge.latest_skipped.take() {
+                                            shared.push_frame_for_generation(frame, generation);
+                                        }
                                     }
                                 }
                                 shared.set_eof_for_generation(generation);
                             }
+                            Ok(())
                         })
                 }
             }
@@ -2274,10 +2306,67 @@ fn run_video_decoder(
     }
 }
 
+struct SkippedRawFrame {
+    pts_seconds: f64,
+    metadata: VideoColorMetadata,
+    decoded: Video,
+}
+
 #[derive(Default)]
 struct SeekEdgeFrame {
     latest_skipped: Option<TimedYuv420Frame>,
+    latest_skipped_raw: Option<SkippedRawFrame>,
     pushed_any: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn convert_decoded_video_frame(
+    decoded: Video,
+    decoder_sar: (u32, u32),
+    shared: &VideoPlaybackShared,
+    cancel: &AtomicBool,
+    scaler_state: &mut Option<(Pixel, u32, u32, ffmpeg::software::scaling::Context)>,
+    plane_pool: &Arc<PlaneBufferPool>,
+    hw_transfer_frame: &mut Video,
+    #[cfg(windows)] zero_copy: &mut Option<D3d11ZeroCopyState>,
+    force_cpu: bool,
+) -> Result<Option<Yuv420Frame>, YtbError> {
+    let use_zero_copy = {
+        #[cfg(windows)]
+        {
+            !force_cpu
+                && zero_copy.is_some()
+                && decoded.format() == Pixel::D3D11
+                && !shared.frame_cache_enabled.load(Ordering::Acquire)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = force_cpu;
+            false
+        }
+    };
+    if use_zero_copy {
+        #[cfg(windows)]
+        {
+            let zc = zero_copy.as_mut().expect("zero_copy checked above");
+            zc.build_gpu_frame(decoded, decoder_sar, cancel)
+        }
+        #[cfg(not(windows))]
+        {
+            unreachable!()
+        }
+    } else {
+        let decoded_ref: &Video = if is_hardware_frame_format(decoded.format()) {
+            transfer_hardware_frame_reused(&decoded, hw_transfer_frame)?;
+            hw_transfer_frame
+        } else {
+            &decoded
+        };
+        if cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        convert_frame_to_yuv420(decoded_ref, scaler_state, decoder_sar, Some(plane_pool)).map(Some)
+    }
 }
 
 struct VideoDecodeTimeline {
@@ -2387,6 +2476,17 @@ fn drain_video_frames(
                 let decoder_sar = (shared.params().sar_num, shared.params().sar_den);
 
                 let will_skip_before_start = pts_seconds + frame_duration < timeline.start_seconds;
+                // 通常シークのスキップ対象 GOP フレームでは GPU コピー・CPU 読み戻し・色変換を行わず、
+                // EOF フォールバック用の未変換フレーム 1 枚だけを保持してシーク遅延とロック競合を防ぐ。
+                if will_skip_before_start && !cache_leading_frames {
+                    seek_edge.latest_skipped = None;
+                    seek_edge.latest_skipped_raw = Some(SkippedRawFrame {
+                        pts_seconds,
+                        metadata: frame_metadata,
+                        decoded,
+                    });
+                    continue;
+                }
                 let use_zero_copy_for_frame = {
                     #[cfg(windows)]
                     {
@@ -2400,39 +2500,26 @@ fn drain_video_frames(
                         false
                     }
                 };
-
-                let yuv = if use_zero_copy_for_frame {
+                if use_zero_copy_for_frame
+                    && !will_skip_before_start
+                    && !wait_for_queue_space(shared, cancel)
+                {
+                    return Ok(());
+                }
+                let Some(yuv) = convert_decoded_video_frame(
+                    decoded,
+                    decoder_sar,
+                    shared,
+                    cancel,
+                    scaler_state,
+                    plane_pool,
+                    hw_transfer_frame,
                     #[cfg(windows)]
-                    {
-                        if !will_skip_before_start && !wait_for_queue_space(shared, cancel) {
-                            return Ok(());
-                        }
-                        let zc = zero_copy.as_mut().expect("zero_copy checked above");
-                        match zc.build_gpu_frame(decoded, decoder_sar, cancel)? {
-                            Some(frame) => frame,
-                            None => return Ok(()),
-                        }
-                    }
-                    #[cfg(not(windows))]
-                    {
-                        unreachable!()
-                    }
-                } else {
-                    let decoded_ref: &Video = if is_hardware_frame_format(decoded.format()) {
-                        transfer_hardware_frame_reused(&decoded, hw_transfer_frame)?;
-                        hw_transfer_frame
-                    } else {
-                        &decoded
-                    };
-                    if cancel.load(Ordering::Acquire) {
-                        return Ok(());
-                    }
-                    convert_frame_to_yuv420(
-                        decoded_ref,
-                        scaler_state,
-                        decoder_sar,
-                        Some(plane_pool),
-                    )?
+                    zero_copy,
+                    will_skip_before_start && cache_leading_frames,
+                )?
+                else {
+                    return Ok(());
                 };
                 *hardware_output_started = true;
                 if cancel.load(Ordering::Acquire) {
@@ -2479,6 +2566,9 @@ fn drain_video_frames(
                 }
                 shared.push_frame_for_generation(timed_frame, generation);
                 seek_edge.pushed_any = true;
+                // 最初の表示フレームを投入済みのため、シーク境界用の一時保持を即時解放する。
+                seek_edge.latest_skipped = None;
+                seek_edge.latest_skipped_raw = None;
             }
             Err(ffmpeg::Error::Eof) => return Ok(()),
             Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::util::error::EAGAIN => {

@@ -830,6 +830,7 @@ struct PlayerWindowApp {
     applied_geometry: Option<Option<String>>,
     modifiers: ModifiersState,
     timer_resolution: PlaybackTimerResolution,
+    pending_resize: Option<(u32, u32)>,
 }
 
 #[cfg(windows)]
@@ -905,6 +906,7 @@ impl PlayerWindowApp {
             applied_geometry: None,
             modifiers: ModifiersState::empty(),
             timer_resolution: PlaybackTimerResolution::default(),
+            pending_resize: None,
         }
     }
 
@@ -1214,28 +1216,32 @@ impl PlayerWindowApp {
         else {
             return None;
         };
-        let selection = metadata
-            .is_hdr()
-            .then(|| select_hdr_surface(surface.capabilities(), metadata.transfer))
-            .flatten();
         let width = surface.width();
         let height = surface.height();
-        if let Some(selection) = selection {
-            if surface.format() != selection.format
-                || surface.color_space() != selection.color_space
+        if metadata.is_hdr() {
+            while let Some(selection) =
+                select_hdr_surface(surface.capabilities(), metadata.transfer)
             {
-                if let Err(error) = surface.reconfigure(
+                if surface.format() == selection.format
+                    && surface.color_space() == selection.color_space
+                {
+                    return Some(selection.output);
+                }
+                match surface.reconfigure(
                     renderer,
                     width,
                     height,
                     selection.format,
                     selection.color_space,
                 ) {
-                    tracing::warn!(%error, "HDR surface 切替に失敗したため SDR 変換へ退避");
-                    return None;
+                    Ok(()) => return Some(selection.output),
+                    Err(error) => {
+                        // 失敗した候補は reconfigure 内で capabilities から除外済みのため、
+                        // 残余の別 HDR 候補（例: Rgba16Float）があれば続けて試行し、なければ SDR へ退避する。
+                        tracing::warn!(%error, "HDR surface 切替に失敗したため次候補または SDR 変換へ退避");
+                    }
                 }
             }
-            return Some(selection.output);
         }
         if surface.format() != RenderTargetFormat::Bgra8Unorm
             || surface.color_space() != SurfaceColorSpaceKind::Srgb
@@ -1386,6 +1392,9 @@ impl PlayerWindowApp {
         if self.link.is_shutdown() || !self.is_surface_ready() {
             return;
         }
+        if let Some((width, height)) = self.pending_resize.take() {
+            self.resize_surface(width, height);
+        }
         let (video, audio, generation) = self.link.playback();
         let Some(video) = video else {
             let had_frame =
@@ -1421,10 +1430,19 @@ impl PlayerWindowApp {
         let measured_peak_nits = {
             #[cfg(windows)]
             if hdr_compute_peak && frame.frame.is_gpu_zero_copy() {
-                let renderer = self.renderer.as_ref();
-                frame.measured_peak_nits_or_compute(|| {
-                    renderer.and_then(|r| r.measure_gpu_peak_nits(&frame.frame, &metadata))
-                })
+                if let Some(cached) = frame.measured_peak_nits() {
+                    Some(cached)
+                } else {
+                    let measured = self
+                        .renderer
+                        .as_ref()
+                        .and_then(|r| r.measure_gpu_peak_nits_async(&frame.frame, &metadata));
+                    // 初回フレーム等の未完了 None で frame の共有キャッシュを Some(None) 固定しない。
+                    if let Some(nits) = measured {
+                        frame.set_measured_peak_nits(Some(nits));
+                    }
+                    measured
+                }
             } else {
                 video.ensure_measured_peak_nits(&frame)
             }
@@ -1527,17 +1545,19 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
             }
             WindowEvent::Resized(size) => {
                 if size.width > 0 && size.height > 0 {
-                    self.resize_surface(size.width, size.height);
+                    // 高ポーリングレートでの連続ドラッグリサイズを 1 フレーム 1 回へコアレスする。
+                    self.pending_resize = Some((size.width, size.height));
                     if let Some(window) = &self.window {
                         window.request_redraw();
                     }
                 }
             }
-            WindowEvent::Moved(_) =>
-            {
+            WindowEvent::Moved(_) => {
                 #[cfg(windows)]
-                if let Some(surface) = self.surface.as_mut() {
-                    surface.refresh_capabilities();
+                if let (Some(surface), Some(renderer)) =
+                    (self.surface.as_mut(), self.renderer.as_ref())
+                {
+                    surface.refresh_capabilities(renderer);
                     if let Some(window) = &self.window {
                         window.request_redraw();
                     }
@@ -1589,15 +1609,20 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
                 || window.inner_size().width == 0
                 || window.inner_size().height == 0
         });
-        if hidden && playing {
+        let step_pending = video.as_ref().is_some_and(|video| video.has_step_frame());
+        if hidden && (playing || step_pending) {
             if let Some(video) = video.as_ref() {
                 self.sync_current_frame_generation(generation);
-                if let Some(frame) = video.take_latest_due_frame(master_seconds) {
+                let drained = if playing {
+                    video.take_latest_due_frame(master_seconds)
+                } else {
+                    video.take_due_frame(master_seconds)
+                };
+                if let Some(frame) = drained {
                     self.current_frame = Some(frame);
                 }
             }
         }
-        let step_pending = video.as_ref().is_some_and(|video| video.has_step_frame());
         let frame_interval = video
             .as_ref()
             .map(|video| video.params().frame_interval())

@@ -457,6 +457,7 @@ struct PlaneResources {
     u_texture: wgpu::Texture,
     v_texture: Option<wgpu::Texture>,
     uniform_buffer: wgpu::Buffer,
+    last_uniform_bytes: Option<[u8; 48]>,
     bind_group: wgpu::BindGroup,
     uploaded_frame_id: Option<u64>,
     texture_uploads: u64,
@@ -486,7 +487,7 @@ impl GpuYuvRenderer {
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
         let options = |force_fallback_adapter| wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
+            power_preference: wgpu::PowerPreference::None,
             force_fallback_adapter,
             compatible_surface: None,
             apply_limit_buckets: false,
@@ -520,7 +521,7 @@ impl GpuYuvRenderer {
         surface: &wgpu::Surface<'_>,
     ) -> Result<(Self, wgpu::SurfaceCapabilities), YtbError> {
         let options = |force_fallback_adapter| wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
+            power_preference: wgpu::PowerPreference::None,
             force_fallback_adapter,
             compatible_surface: Some(surface),
             apply_limit_buckets: false,
@@ -546,6 +547,7 @@ impl GpuYuvRenderer {
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("ytb-player-video-device"),
                 required_features: adapter.features() & wgpu::Features::TEXTURE_FORMAT_16BIT_NORM,
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
                 ..Default::default()
             })
             .await
@@ -979,6 +981,7 @@ impl GpuYuvRenderer {
                     u_texture,
                     v_texture,
                     uniform_buffer,
+                    last_uniform_bytes: None,
                     bind_group,
                     uploaded_frame_id: None,
                     texture_uploads: 0,
@@ -990,11 +993,13 @@ impl GpuYuvRenderer {
             .expect("plane resources は直前に初期化されていること");
         let effective_bit_depth = if use_16bit { frame.bit_depth } else { 8 };
         let sample_scale = if use_16bit { frame.sample_scale() } else { 1.0 };
-        self.queue.write_buffer(
-            &resources.uniform_buffer,
-            0,
-            &options.uniform_bytes(effective_bit_depth, sample_scale, frame.plane_layout),
-        );
+        let uniform_bytes =
+            options.uniform_bytes(effective_bit_depth, sample_scale, frame.plane_layout);
+        if resources.last_uniform_bytes != Some(uniform_bytes) {
+            self.queue
+                .write_buffer(&resources.uniform_buffer, 0, &uniform_bytes);
+            resources.last_uniform_bytes = Some(uniform_bytes);
+        }
         let should_upload = if frame.frame_id == 0 {
             true
         } else {

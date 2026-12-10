@@ -381,21 +381,36 @@ fn output_config_for_device(
             sample_format,
         ));
     }
-    let mut configs = device.supported_output_configs().map_err(|error| {
-        YtbError::InvalidInput(format!("対応音声出力形式を列挙できません: {error}"))
-    })?;
+    let configs: Vec<_> = device
+        .supported_output_configs()
+        .map_err(|error| {
+            YtbError::InvalidInput(format!("対応音声出力形式を列挙できません: {error}"))
+        })?
+        .filter_map(|range| {
+            supported_output_sample_format(range.sample_format()).map(|fmt| (range, fmt))
+        })
+        .collect();
+    // 48 kHz / 2ch に互換な構成を優先し、高レート DAC での 192〜384 kHz 強制アップサンプルを回避する。
+    let preferred_rate = 48_000_u32;
     configs
-        .find_map(|range| {
-            supported_output_sample_format(range.sample_format()).map(|sample_format| {
-                let config = range.with_max_sample_rate();
-                (
-                    AudioSpec {
-                        sample_rate: config.sample_rate(),
-                        channels: config.channels(),
-                    },
-                    sample_format,
-                )
-            })
+        .iter()
+        .find(|(range, _)| {
+            range.channels() == 2
+                && range.min_sample_rate() <= preferred_rate
+                && preferred_rate <= range.max_sample_rate()
+        })
+        .or_else(|| configs.iter().find(|(range, _)| range.channels() == 2))
+        .or_else(|| configs.first())
+        .map(|(range, sample_format)| {
+            let clamped = preferred_rate.clamp(range.min_sample_rate(), range.max_sample_rate());
+            let config = range.with_sample_rate(clamped);
+            (
+                AudioSpec {
+                    sample_rate: config.sample_rate(),
+                    channels: config.channels(),
+                },
+                *sample_format,
+            )
         })
         .ok_or_else(|| {
             YtbError::InvalidInput("対応している音声出力 sample format がありません".to_string())

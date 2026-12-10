@@ -493,42 +493,39 @@ impl PlayerSession {
         let notify = Arc::clone(&self.state_notify);
         let mut shutdown = self.shutdown_receiver();
         tokio::spawn(async move {
-            let mut position_task = None;
+            let mut action_task: Option<tokio::task::JoinHandle<()>> = None;
             loop {
                 let notified = notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
                 let active = session.position_notifier_active();
+                let mut pending_action = None;
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_millis(100)), if active => {
-                        if position_task
-                            .as_ref()
-                            .is_none_or(tokio::task::JoinHandle::is_finished)
-                        {
-                            let position_session = Arc::clone(&session);
-                            position_task = Some(tokio::task::spawn_blocking(move || {
-                                position_session.emit_time_position_if_changed();
-                            }));
-                        }
+                        pending_action = session.step_position_notifier();
                         session.emit_window_notifications();
                     }
                     _ = notified.as_mut() => {
                         session.emit_window_notifications();
-                        if session.position_notifier_active()
-                            && position_task
-                                .as_ref()
-                                .is_none_or(tokio::task::JoinHandle::is_finished)
-                        {
-                            let position_session = Arc::clone(&session);
-                            position_task = Some(tokio::task::spawn_blocking(move || {
-                                position_session.emit_time_position_if_changed();
-                            }));
+                        if session.position_notifier_active() {
+                            pending_action = session.step_position_notifier();
                         }
                     }
                     changed = shutdown.changed() => {
                         if changed.is_err() || *shutdown.borrow() {
                             break;
                         }
+                    }
+                }
+                if let Some(action) = pending_action {
+                    if action_task
+                        .as_ref()
+                        .is_none_or(tokio::task::JoinHandle::is_finished)
+                    {
+                        let action_session = Arc::clone(&session);
+                        action_task = Some(tokio::task::spawn_blocking(move || {
+                            action_session.execute_position_notifier_action(action);
+                        }));
                     }
                 }
                 if *shutdown.borrow() {
@@ -1992,18 +1989,41 @@ impl PlayerSession {
                 let core = self.core.lock().expect("session core poisoned");
                 (core.tone_mapping, core.hdr_compute_peak)
             };
-            let options = crate::render::RenderColorOptions {
-                metadata: video.shared().color_metadata(),
-                tone_mapping,
-                hdr_compute_peak,
-                measured_peak_nits: frame.measured_peak_nits(),
-                surface_output: None,
-                sdr_output_is_srgb: false,
-            };
+            let metadata = video.shared().color_metadata();
             #[cfg(windows)]
             let window_renderer = self.window_link.renderer();
             #[cfg(not(windows))]
             let window_renderer: Option<Arc<crate::render::GpuYuvRenderer>> = None;
+            let measured_peak_nits = {
+                #[cfg(windows)]
+                if hdr_compute_peak && frame.frame.is_gpu_zero_copy() {
+                    if let Some(renderer) = window_renderer.as_ref() {
+                        // ライブ描画の 1 フレーム遅延キャッシュに依存せず、撮影対象フレーム自身の
+                        // 厳密なピーク輝度を同期計測する。
+                        let peak = renderer.measure_gpu_peak_nits(&frame.frame, &metadata);
+                        if peak.is_some() {
+                            frame.set_measured_peak_nits(peak);
+                        }
+                        peak
+                    } else {
+                        frame.measured_peak_nits()
+                    }
+                } else {
+                    frame.measured_peak_nits()
+                }
+                #[cfg(not(windows))]
+                {
+                    frame.measured_peak_nits()
+                }
+            };
+            let options = crate::render::RenderColorOptions {
+                metadata,
+                tone_mapping,
+                hdr_compute_peak,
+                measured_peak_nits,
+                surface_output: None,
+                sdr_output_is_srgb: false,
+            };
             let mut rgba = if let Some(window_renderer) = window_renderer {
                 window_renderer.render_offscreen_with_options(&frame.frame, &options)?
             } else {
@@ -2334,7 +2354,44 @@ impl PlayerSession {
         }
     }
 
+    #[cfg(test)]
     fn emit_time_position_if_changed(self: &Arc<Self>) {
+        if let Some(action) = self.step_position_notifier() {
+            self.execute_position_notifier_action(action);
+        }
+    }
+
+    fn execute_position_notifier_action(self: &Arc<Self>, action: PositionNotifierAction) {
+        match action {
+            PositionNotifierAction::FailActiveStream { generation } => {
+                self.fail_active_stream(generation);
+            }
+            PositionNotifierAction::RetryFailedStream {
+                url,
+                position,
+                generation,
+                resume_paused,
+            } => {
+                self.retry_failed_stream(url, position, generation, resume_paused);
+            }
+            PositionNotifierAction::LoopSeek {
+                a,
+                b,
+                generation,
+                seek_seq,
+            } => {
+                self.loop_seek_if_still_valid(a, b, generation, seek_seq);
+            }
+            PositionNotifierAction::VideoEof { generation } => {
+                self.on_eof(generation, None);
+            }
+        }
+    }
+
+    /// 定常の再生位置・observer 通知を非ブロッキングに処理し、スレッド合流や再解決を伴う
+    /// 稀なブロッキング操作（エラー終了・403 リトライ・A-B ループシーク・映像のみ EOF）のみ
+    /// 呼び出し元へ返して `spawn_blocking` へ委譲する。
+    fn step_position_notifier(self: &Arc<Self>) -> Option<PositionNotifierAction> {
         let mut video_eof_generation = None;
         let mut retry_source = None;
         let mut cache_event = None;
@@ -2343,7 +2400,7 @@ impl PlayerSession {
         let (position, time_pos_changed) = {
             let mut core = self.core.lock().expect("session core poisoned");
             if core.seek_in_progress {
-                return;
+                return None;
             }
             let audio_error = core
                 .playback
@@ -2367,15 +2424,16 @@ impl PlayerSession {
                     retry_source = Some((url, position, core.generation, core.pause));
                 } else {
                     let generation = core.generation;
-                    drop(core);
-                    self.fail_active_stream(generation);
-                    return;
+                    return Some(PositionNotifierAction::FailActiveStream { generation });
                 }
             }
             if let Some((url, position, generation, resume_paused)) = retry_source {
-                drop(core);
-                self.retry_failed_stream(url, position, generation, resume_paused);
-                return;
+                return Some(PositionNotifierAction::RetryFailedStream {
+                    url,
+                    position,
+                    generation,
+                    resume_paused,
+                });
             }
             let position = if let Some(playback) = &core.playback {
                 playback.position_seconds()
@@ -2390,7 +2448,7 @@ impl PlayerSession {
                 }
                 clamp_media_position(unclamped, core.duration)
             } else {
-                return;
+                return None;
             };
             // A-B ループは終端処理より先に判定する。B と終端へ同じ監視周期で
             // 達した映像 only 入力でも終了せず A へ戻るため。
@@ -2401,10 +2459,12 @@ impl PlayerSession {
                     if a < b && position >= b {
                         let generation = core.generation;
                         let seek_seq = core.seek_seq;
-                        drop(core);
-                        // 世代・シーク系列・pause・ループ設定をロック下で再検証してから戻る。
-                        self.loop_seek_if_still_valid(a, b, generation, seek_seq);
-                        return;
+                        return Some(PositionNotifierAction::LoopSeek {
+                            a,
+                            b,
+                            generation,
+                            seek_seq,
+                        });
                     }
                 }
             }
@@ -2439,7 +2499,7 @@ impl PlayerSession {
                 && frame_drop_event.is_none()
                 && !pixel_format_changed
             {
-                return;
+                return None;
             }
             if time_pos_changed {
                 core.last_time_pos = Some(position);
@@ -2466,10 +2526,29 @@ impl PlayerSession {
         if !events.is_empty() {
             self.emit_events(events);
         }
-        if let Some(generation) = video_eof_generation {
-            self.on_eof(generation, None);
-        }
+        video_eof_generation.map(|generation| PositionNotifierAction::VideoEof { generation })
     }
+}
+
+enum PositionNotifierAction {
+    FailActiveStream {
+        generation: u64,
+    },
+    RetryFailedStream {
+        url: String,
+        position: f64,
+        generation: u64,
+        resume_paused: bool,
+    },
+    LoopSeek {
+        a: f64,
+        b: f64,
+        generation: u64,
+        seek_seq: u64,
+    },
+    VideoEof {
+        generation: u64,
+    },
 }
 
 fn selected_subtitle_track(core: &SessionCore) -> Option<&SubtitleTrack> {

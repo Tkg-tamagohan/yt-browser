@@ -26,6 +26,9 @@ struct AudioDecoderCore {
     input_rate: u32,
     stream_time_base: ffmpeg::Rational,
     pts_origin_seconds: f64,
+    decoded_frame: Audio,
+    converted_frame: Audio,
+    converted_capacity: usize,
 }
 
 struct PreparedAudioDecoder {
@@ -100,6 +103,9 @@ impl PreparedAudioDecoder {
                 input_rate,
                 stream_time_base,
                 pts_origin_seconds,
+                decoded_frame: Audio::empty(),
+                converted_frame: Audio::empty(),
+                converted_capacity: 0,
             },
         })
     }
@@ -118,37 +124,38 @@ impl AudioTrimState {
         }
     }
 
-    fn trim_chunk(
+    fn trim_slice<'a>(
         &mut self,
         decoded: &Audio,
-        mut chunk: Vec<f32>,
+        slice: &'a [f32],
         core: &AudioDecoderCore,
-    ) -> Vec<f32> {
-        if self.reached_target || chunk.is_empty() {
-            return chunk;
+    ) -> &'a [f32] {
+        if self.reached_target || slice.is_empty() {
+            return slice;
         }
         let Some(frame_start) = normalized_audio_pts_seconds(decoded, core) else {
             self.reached_target = true;
-            return chunk;
+            return slice;
         };
         let frame_duration = decoded.samples() as f64 / f64::from(core.input_rate.max(1));
         if frame_start + frame_duration <= self.target_seconds {
-            return Vec::new();
+            return &[];
         }
         if frame_start < self.target_seconds {
             let channels = usize::from(core.output_spec.channels);
-            let output_frames = chunk.len() / channels.max(1);
+            let output_frames = slice.len() / channels.max(1);
             let skip_seconds = self.target_seconds - frame_start;
             let skip_frames =
                 (skip_seconds * f64::from(core.output_spec.sample_rate)).round() as usize;
             if skip_frames >= output_frames {
-                return Vec::new();
+                return &[];
             }
             let skip_values = skip_frames * channels.max(1);
-            chunk.drain(..skip_values);
+            self.reached_target = true;
+            return &slice[skip_values..];
         }
         self.reached_target = true;
-        chunk
+        slice
     }
 }
 
@@ -169,30 +176,35 @@ fn normalized_pts_seconds(pts: i64, time_base: ffmpeg::Rational, pts_origin_seco
 fn drain_decoder(
     core: &mut AudioDecoderCore,
     trim: &mut AudioTrimState,
-    output: &mut dyn FnMut(Vec<f32>) -> Result<(), YtbError>,
+    output: &mut dyn FnMut(&[f32]) -> Result<(), YtbError>,
 ) -> Result<(), YtbError> {
     loop {
-        let mut decoded = Audio::empty();
-        match core.decoder.receive_frame(&mut decoded) {
+        match core.decoder.receive_frame(&mut core.decoded_frame) {
             Ok(()) => {
-                if decoded.samples() == 0 {
+                if core.decoded_frame.samples() == 0 {
                     continue;
                 }
-                if decoded.rate() == 0 {
-                    decoded.set_rate(core.input_rate);
+                if core.decoded_frame.rate() == 0 {
+                    core.decoded_frame.set_rate(core.input_rate);
                 }
-                let decoded = if core.extract_front_channels {
-                    extract_front_channel_frame(&decoded)?
-                } else {
-                    if decoded.channel_layout().is_empty() {
-                        decoded.set_channel_layout(core.input_layout);
+                if core.extract_front_channels {
+                    let extracted = extract_front_channel_frame(&core.decoded_frame)?;
+                    resample_frame_into(&extracted, core)?;
+                    let slice = converted_frame_slice(&core.converted_frame, core.output_spec);
+                    let trimmed = trim.trim_slice(&extracted, slice, core);
+                    if !trimmed.is_empty() {
+                        output(trimmed)?;
                     }
-                    decoded
-                };
-                let chunk = resample_frame(&decoded, core)?;
-                let chunk = trim.trim_chunk(&decoded, chunk, core);
-                if !chunk.is_empty() {
-                    output(chunk)?;
+                } else {
+                    if core.decoded_frame.channel_layout().is_empty() {
+                        core.decoded_frame.set_channel_layout(core.input_layout);
+                    }
+                    resample_decoded_in_place(core)?;
+                    let slice = converted_frame_slice(&core.converted_frame, core.output_spec);
+                    let trimmed = trim.trim_slice(&core.decoded_frame, slice, core);
+                    if !trimmed.is_empty() {
+                        output(trimmed)?;
+                    }
                 }
             }
             Err(ffmpeg::Error::Eof) => return Ok(()),
@@ -310,27 +322,64 @@ fn extract_front_channel_frame(decoded: &Audio) -> Result<Audio, YtbError> {
     Ok(extracted)
 }
 
-fn resample_frame(decoded: &Audio, core: &mut AudioDecoderCore) -> Result<Vec<f32>, YtbError> {
+fn ensure_converted_capacity(
+    converted_frame: &mut Audio,
+    converted_capacity: &mut usize,
+    output_layout: ChannelLayout,
+    required: usize,
+) {
+    if *converted_capacity < required {
+        *converted_frame = Audio::new(Sample::F32(SampleType::Packed), required, output_layout);
+        *converted_capacity = required;
+    } else {
+        converted_frame.set_samples(*converted_capacity);
+    }
+}
+
+fn resample_frame_into(decoded: &Audio, core: &mut AudioDecoderCore) -> Result<(), YtbError> {
     if decoded.samples() == 0 {
-        return Ok(Vec::new());
+        core.converted_frame.set_samples(0);
+        return Ok(());
     }
     let scaled = decoded.samples() as u64 * u64::from(core.output_spec.sample_rate)
         / u64::from(core.input_rate.max(1));
     let capacity = usize::try_from(scaled)
         .map_err(|_| YtbError::InvalidInput("音声フレーム数が usize に収まりません".into()))?
         .saturating_add(128);
-    let mut converted = Audio::new(
-        Sample::F32(SampleType::Packed),
-        capacity,
+    ensure_converted_capacity(
+        &mut core.converted_frame,
+        &mut core.converted_capacity,
         core.output_layout,
+        capacity,
     );
-    core.resampler.run(decoded, &mut converted)?;
-    Ok(converted_frame_samples(&converted, core.output_spec))
+    core.resampler.run(decoded, &mut core.converted_frame)?;
+    Ok(())
+}
+
+fn resample_decoded_in_place(core: &mut AudioDecoderCore) -> Result<(), YtbError> {
+    if core.decoded_frame.samples() == 0 {
+        core.converted_frame.set_samples(0);
+        return Ok(());
+    }
+    let scaled = core.decoded_frame.samples() as u64 * u64::from(core.output_spec.sample_rate)
+        / u64::from(core.input_rate.max(1));
+    let capacity = usize::try_from(scaled)
+        .map_err(|_| YtbError::InvalidInput("音声フレーム数が usize に収まりません".into()))?
+        .saturating_add(128);
+    ensure_converted_capacity(
+        &mut core.converted_frame,
+        &mut core.converted_capacity,
+        core.output_layout,
+        capacity,
+    );
+    core.resampler
+        .run(&core.decoded_frame, &mut core.converted_frame)?;
+    Ok(())
 }
 
 fn flush_resampler(
     core: &mut AudioDecoderCore,
-    output: &mut dyn FnMut(Vec<f32>) -> Result<(), YtbError>,
+    output: &mut dyn FnMut(&[f32]) -> Result<(), YtbError>,
 ) -> Result<(), YtbError> {
     for _ in 0..16 {
         let pending = core
@@ -344,30 +393,31 @@ fn flush_resampler(
         let capacity = usize::try_from(pending)
             .map_err(|_| YtbError::InvalidInput("resampler 遅延が usize に収まりません".into()))?
             .saturating_add(128);
-        let mut converted = Audio::new(
-            Sample::F32(SampleType::Packed),
-            capacity,
+        ensure_converted_capacity(
+            &mut core.converted_frame,
+            &mut core.converted_capacity,
             core.output_layout,
+            capacity,
         );
-        core.resampler.flush(&mut converted)?;
-        if converted.samples() == 0 {
+        core.resampler.flush(&mut core.converted_frame)?;
+        if core.converted_frame.samples() == 0 {
             break;
         }
-        let chunk = converted_frame_samples(&converted, core.output_spec);
-        if !chunk.is_empty() {
-            output(chunk)?;
+        let slice = converted_frame_slice(&core.converted_frame, core.output_spec);
+        if !slice.is_empty() {
+            output(slice)?;
         }
     }
     Ok(())
 }
 
-fn converted_frame_samples(frame: &Audio, spec: AudioSpec) -> Vec<f32> {
+fn converted_frame_slice(frame: &Audio, spec: AudioSpec) -> &[f32] {
     let frames = frame.samples();
     let values = frames * usize::from(spec.channels);
     if values == 0 {
-        Vec::new()
+        &[]
     } else {
-        frame.plane::<f32>(0)[..values].to_vec()
+        &frame.plane::<f32>(0)[..values]
     }
 }
 
@@ -659,7 +709,7 @@ fn run_streaming_audio_decoder(
                                 return Ok(());
                             }
                             if buffer
-                                .push_samples(&chunk, || {
+                                .push_samples(chunk, || {
                                     cancel.load(Ordering::Acquire)
                                         || output_blocked.load(Ordering::Acquire)
                                 })
@@ -721,7 +771,7 @@ fn run_streaming_audio_decoder(
                                     return Ok(());
                                 }
                                 if buffer
-                                    .push_samples(&chunk, || {
+                                    .push_samples(chunk, || {
                                         cancel.load(Ordering::Acquire)
                                             || output_blocked.load(Ordering::Acquire)
                                     })
@@ -751,7 +801,7 @@ fn run_streaming_audio_decoder(
                                     return Ok(());
                                 }
                                 if buffer
-                                    .push_samples(&chunk, || {
+                                    .push_samples(chunk, || {
                                         cancel.load(Ordering::Acquire)
                                             || output_blocked.load(Ordering::Acquire)
                                     })
