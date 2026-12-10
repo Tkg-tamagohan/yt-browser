@@ -1104,3 +1104,15 @@ fn fullscreen_reassert_suppressed_when_set_pip_exits_fullscreen() {
     assert!(!was_fs3);
     assert!(!st.should_reassert_fullscreen(was_fs3, exit_gen3));
 }
+
+/// V41-PERF-002: `frame-drop-count` IPC 応答値のパース（非負整数・浮動小数・負数/非数除外）。
+#[test]
+fn v41_perf_002_parse_frame_drop_count_handles_integer_float_and_invalid() {
+    assert_eq!(super::parse_frame_drop_count(&json!(0)), Some(0));
+    assert_eq!(super::parse_frame_drop_count(&json!(42)), Some(42));
+    assert_eq!(super::parse_frame_drop_count(&json!(3.0)), Some(3));
+    assert_eq!(super::parse_frame_drop_count(&json!(-1)), None);
+    assert_eq!(super::parse_frame_drop_count(&json!(-0.5)), None);
+    assert_eq!(super::parse_frame_drop_count(&json!(null)), None);
+    assert_eq!(super::parse_frame_drop_count(&json!("12")), None);
+}

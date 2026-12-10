@@ -152,7 +152,7 @@ fn run_windowed_player(options: PlayerOptions) -> i32 {
 
 fn initialize_logging(options: &PlayerOptions) -> io::Result<()> {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,ytb_player::ffmpeg=info"));
     if let Some(path) = &options.log_file {
         let file = open_log_file(path)?;
         tracing_subscriber::fmt()

@@ -309,9 +309,30 @@ pub struct Yuv420Frame {
     pub uv: Arc<[u8]>,
 }
 
+/// YUV420 の平面配置とビット深度から mpv の `video-params.pixelformat` 相当名を返す。
+pub(crate) fn yuv420_pixel_format_name(
+    plane_layout: Yuv420PlaneLayout,
+    bit_depth: u8,
+) -> &'static str {
+    match (plane_layout, bit_depth) {
+        (Yuv420PlaneLayout::SemiPlanar2, 8) => "nv12",
+        (Yuv420PlaneLayout::SemiPlanar2, 10) => "p010le",
+        (Yuv420PlaneLayout::Planar3, 9) => "yuv420p9le",
+        (Yuv420PlaneLayout::Planar3, 10) => "yuv420p10le",
+        (Yuv420PlaneLayout::Planar3, 12) => "yuv420p12le",
+        (Yuv420PlaneLayout::Planar3, 14) => "yuv420p14le",
+        (Yuv420PlaneLayout::Planar3, 16) => "yuv420p16le",
+        _ => "yuv420p",
+    }
+}
+
 impl Yuv420Frame {
     pub fn next_frame_id() -> u64 {
         NEXT_FRAME_ID.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn pixel_format_name(&self) -> &'static str {
+        yuv420_pixel_format_name(self.plane_layout, self.bit_depth)
     }
 
     #[allow(clippy::too_many_arguments)]

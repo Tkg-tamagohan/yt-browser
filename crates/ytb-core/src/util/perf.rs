@@ -148,6 +148,46 @@ pub(crate) fn log_mpv_file_loaded(instance_id: u32, ttff_ms: f64) {
     );
 }
 
+/// Phase 4B-3/4B-4: 連続再生キュー次項目切替から `file-loaded` 到達までの TTFF を記録する。
+pub(crate) fn log_queue_switch_loaded(instance_id: u32, ttff_ms: f64, mode: &str) {
+    if !enabled() {
+        return;
+    }
+    record_event(
+        "queue_switch_loaded",
+        elapsed_ms(),
+        json!({
+            "instance_id": instance_id,
+            "ttff_ms": round3(ttff_ms),
+            "mode": mode,
+        }),
+    );
+}
+
+/// Phase 4B-3: 単窓・4 窓再生のフレームドロップ率算出用スナップショットを記録する。
+pub fn log_frame_drop_snapshot(
+    instance_id: u32,
+    phase: &str,
+    frame_drop_count: Option<u64>,
+    fps: f64,
+    time_pos: f64,
+) {
+    if !enabled() {
+        return;
+    }
+    record_event(
+        "frame_drop_snapshot",
+        elapsed_ms(),
+        json!({
+            "instance_id": instance_id,
+            "phase": phase,
+            "frame_drop_count": frame_drop_count,
+            "fps": round3(fps),
+            "time_pos": round3(time_pos),
+        }),
+    );
+}
+
 /// M5: バックグラウンドポーラー・エミッタのループ起床を記録する。
 pub(crate) fn log_wakeup(worker: &str) {
     if !enabled() {
@@ -188,5 +228,39 @@ mod tests {
         let v = elapsed_ms();
         assert!(v.is_finite());
         assert!(v >= 0.0);
+    }
+
+    #[test]
+    fn v41_perf_001_phase4b_record_schemas_match_contract() {
+        let q = build_record(
+            "queue_switch_loaded",
+            100.1234,
+            json!({
+                "instance_id": 2u32,
+                "ttff_ms": round3(456.7891),
+                "mode": "loadfile",
+            }),
+        );
+        assert_eq!(q["event"], "queue_switch_loaded");
+        assert_eq!(q["data"]["instance_id"], 2);
+        assert_eq!(q["data"]["ttff_ms"], 456.789);
+        assert_eq!(q["data"]["mode"], "loadfile");
+
+        let f = build_record(
+            "frame_drop_snapshot",
+            200.5,
+            json!({
+                "instance_id": 1u32,
+                "phase": "end",
+                "frame_drop_count": Some(3u64),
+                "fps": round3(59.9401),
+                "time_pos": round3(31.2504),
+            }),
+        );
+        assert_eq!(f["event"], "frame_drop_snapshot");
+        assert_eq!(f["data"]["phase"], "end");
+        assert_eq!(f["data"]["frame_drop_count"], 3);
+        assert_eq!(f["data"]["fps"], 59.94);
+        assert_eq!(f["data"]["time_pos"], 31.25);
     }
 }

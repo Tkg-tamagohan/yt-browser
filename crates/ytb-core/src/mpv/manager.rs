@@ -1,7 +1,8 @@
 //! 全 mpv インスタンスの管理（`PlayerManager`）と履歴の永続化。
 use super::player::{
-    prune_mpv_logs, screenshot_file_name, sync_wheel_lua, EndedSignal, EventPumpFn, MpvPlayer,
-    SpawnOptions, LOADING_GRACE, MAX_RESTARTS, MPV_LOG_KEEP, RECOVERY_WINDOW,
+    prune_mpv_logs, screenshot_file_name, sync_wheel_lua, EndedSignal, EventPumpFn,
+    FrameDropSnapshot, MpvPlayer, SpawnOptions, LOADING_GRACE, MAX_RESTARTS, MPV_LOG_KEEP,
+    RECOVERY_WINDOW,
 };
 use super::{
     close_instance_on_end, close_on_eof_enabled, demuxer_max_back_bytes_arg, demuxer_max_bytes_arg,
@@ -24,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -467,6 +468,26 @@ impl PlayerManager {
             }
             _ => player.control(action).await,
         }
+    }
+
+    /// `isolated_perf` 用: 指定インスタンスの `file-loaded` 到達回数監視チャネルを購読する。
+    pub fn subscribe_file_loaded(&self, instance_id: u32) -> Option<watch::Receiver<u64>> {
+        lock(&self.players)
+            .get(&instance_id)
+            .map(|e| e.player.subscribe_file_loaded())
+    }
+
+    /// `isolated_perf` 用: 指定インスタンスの `frame-drop-count`・`fps`・`time-pos` を取得する。
+    pub async fn frame_drop_snapshot(
+        &self,
+        instance_id: u32,
+    ) -> Result<FrameDropSnapshot, MpvError> {
+        let player = {
+            let players = lock(&self.players);
+            players.get(&instance_id).map(|e| e.player.clone())
+        }
+        .ok_or(MpvError::NoSuchInstance(instance_id))?;
+        player.query_frame_drop_snapshot().await
     }
 
     /// `player_screenshot` の実体（FR-38、仕様決定 BN）。再生中フレームを

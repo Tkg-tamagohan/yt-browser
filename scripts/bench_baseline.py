@@ -66,6 +66,10 @@ DEFAULT_M2_CHANNELS: list[str] = [
 ]
 
 ALL_METRICS = ("m1", "m2", "m3", "m4", "m5", "m6", "m7")
+PHASE4B_EXTRA_METRICS = ("m5_paused", "queue_switch", "play_1w", "play_4w")
+PHASE4B_METRICS = ("m4", "m5", "m5_paused", "queue_switch", "play_1w", "play_4w")
+VALID_METRICS = ALL_METRICS + PHASE4B_EXTRA_METRICS
+VALID_BACKENDS = ("mpv", "ytb-player", "both")
 
 
 # ---------------------------------------------------------------------------
@@ -235,6 +239,538 @@ def summarize_m6_records(records: list[dict[str, Any]]) -> list[float]:
             if isinstance(cval, (int, float)):
                 durations.append(round(float(cval), 3))
     return durations
+
+
+def summarize_queue_switch_run(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """連続再生キュー次項目切替（`queue_switch_loaded`）レコードから TTFF を抽出する。"""
+    ttff_ms: float | None = None
+    mode: str | None = None
+    instance_id: int | None = None
+    had_error = False
+    for rec in records:
+        ev = rec.get("event")
+        data = rec.get("data") or {}
+        if ev == "queue_switch_loaded":
+            val = data.get("ttff_ms")
+            if isinstance(val, (int, float)):
+                ttff_ms = round(float(val), 3)
+            if isinstance(data.get("mode"), str):
+                mode = data["mode"]
+            if isinstance(data.get("instance_id"), int):
+                instance_id = data["instance_id"]
+        elif ev == "startup" and data.get("phase") == "queue_switch_error":
+            had_error = True
+    return {
+        "ttff_ms": ttff_ms,
+        "mode": mode,
+        "instance_id": instance_id,
+        "had_error": had_error,
+    }
+
+
+def compute_frame_drop_rate_pct(
+    start_drops: int | None,
+    end_drops: int | None,
+    fps: float | None,
+    start_pos: float | None,
+    end_pos: float | None,
+) -> float | None:
+    """開始・終了の `frame_drop_snapshot` 差分からフレームドロップ率（%）を算出する。"""
+    if (
+        start_drops is None
+        or end_drops is None
+        or fps is None
+        or start_pos is None
+        or end_pos is None
+    ):
+        return None
+    if not (fps > 0.0):
+        return None
+    delta_pos = float(end_pos) - float(start_pos)
+    if delta_pos <= 0.0:
+        return None
+    delta_drops = max(0, int(end_drops) - int(start_drops))
+    expected_frames = max(1.0, float(fps) * delta_pos)
+    return round((delta_drops / expected_frames) * 100.0, 4)
+
+
+def summarize_frame_drop_snapshots(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """`frame_drop_snapshot`（start / end）群から窓別・全体のフレームドロップ率を集計する。"""
+    starts: dict[int, dict[str, Any]] = {}
+    ends: dict[int, dict[str, Any]] = {}
+    for rec in records:
+        if rec.get("event") != "frame_drop_snapshot":
+            continue
+        data = rec.get("data") or {}
+        inst_id = data.get("instance_id")
+        if not isinstance(inst_id, int):
+            continue
+        phase = data.get("phase")
+        if phase == "start":
+            starts[inst_id] = data
+        elif phase == "end":
+            ends[inst_id] = data
+
+    windows: list[dict[str, Any]] = []
+    total_delta_drops = 0
+    total_expected_frames = 0.0
+    valid_drop_rates: list[float] = []
+    for inst_id in sorted(set(starts) | set(ends)):
+        s = starts.get(inst_id) or {}
+        e = ends.get(inst_id) or {}
+        s_drops = s.get("frame_drop_count")
+        e_drops = e.get("frame_drop_count")
+        s_pos = s.get("time_pos")
+        e_pos = e.get("time_pos")
+        fps_candidates = [v for v in (e.get("fps"), s.get("fps")) if isinstance(v, (int, float)) and v > 0]
+        fps = float(fps_candidates[0]) if fps_candidates else None
+        rate = compute_frame_drop_rate_pct(s_drops, e_drops, fps, s_pos, e_pos)
+        delta_drops = (
+            max(0, int(e_drops) - int(s_drops))
+            if isinstance(s_drops, int) and isinstance(e_drops, int)
+            else None
+        )
+        delta_pos = (
+            round(float(e_pos) - float(s_pos), 3)
+            if isinstance(s_pos, (int, float)) and isinstance(e_pos, (int, float))
+            else None
+        )
+        if rate is not None and delta_drops is not None and fps is not None and delta_pos is not None and delta_pos > 0.0:
+            total_delta_drops += delta_drops
+            total_expected_frames += max(1.0, fps * delta_pos)
+            valid_drop_rates.append(rate)
+        windows.append(
+            {
+                "instance_id": inst_id,
+                "start_drops": s_drops,
+                "end_drops": e_drops,
+                "delta_drops": delta_drops,
+                "fps": round(fps, 3) if fps is not None else None,
+                "delta_time_pos_sec": delta_pos,
+                "drop_rate_pct": rate,
+            }
+        )
+
+    overall_rate = (
+        round((total_delta_drops / max(1.0, total_expected_frames)) * 100.0, 4)
+        if valid_drop_rates and total_expected_frames > 0.0
+        else None
+    )
+    return {
+        "window_count": len(windows),
+        "valid_window_count": len(valid_drop_rates),
+        "windows": windows,
+        "total_delta_drops": total_delta_drops if valid_drop_rates else None,
+        "total_expected_frames": round(total_expected_frames, 2) if valid_drop_rates else None,
+        "overall_drop_rate_pct": overall_rate,
+        "max_window_drop_rate_pct": max(valid_drop_rates) if valid_drop_rates else None,
+    }
+
+
+def seed_player_settings_db(
+    db_path: Path,
+    backend: str,
+    hwdec: str | None = None,
+    quality_preset: str | None = None,
+) -> None:
+    """移行済み分離 DB の `settings` テーブルへバックエンド・デコード・画質設定を書き込む。"""
+    if backend not in ("mpv", "ytb-player"):
+        raise ValueError(f"不正な player.backend 指定: {backend}")
+    conn = sqlite3.connect(str(db_path))
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('setup.deps_shown', '1')"
+        )
+        cur.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('player.backend', ?)",
+            (backend,),
+        )
+        if hwdec and hwdec.strip():
+            cur.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('mpv.hwdec', ?)",
+                (hwdec.strip(),),
+            )
+        if quality_preset and quality_preset.strip():
+            cur.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('quality.preset', ?)",
+                (quality_preset.strip(),),
+            )
+        conn.commit()
+        try:
+            cur.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.OperationalError:
+            pass
+    finally:
+        conn.close()
+
+
+def resolve_ytb_player_binary(
+    override: str | None = None,
+    app_binary: Path | None = None,
+    repo_root: Path = ROOT,
+    env: dict[str, str] | None = None,
+) -> Path | None:
+    """`ytb-player` 実行ファイルを明示指定 → 環境変数 → release → 同階層 → PATH 順で解決する。"""
+    exe = "ytb-player.exe" if os.name == "nt" else "ytb-player"
+    if override:
+        p = Path(override)
+        return p if p.exists() else None
+    env_map = os.environ if env is None else env
+    env_val = (env_map.get("YTB_PLAYER_PATH") or "").strip()
+    if env_val:
+        p = Path(env_val)
+        if p.exists():
+            return p
+    rel = repo_root / "target" / "release" / exe
+    if rel.exists():
+        return rel
+    if app_binary is not None:
+        sibling = app_binary.parent / exe
+        if sibling.exists():
+            return sibling
+    found = shutil.which("ytb-player")
+    return Path(found) if found else None
+
+
+def resolve_ffmpeg_bin_dir(
+    override: str | None = None,
+    repo_root: Path = ROOT,
+) -> Path | None:
+    """`ytb-player` 用の FFmpeg 共有 DLL 配置ディレクトリ（`bin/`）を解決する。"""
+    if override:
+        p = Path(override)
+        return p if p.is_dir() else None
+    host = "windows" if os.name == "nt" else "linux"
+    candidate = repo_root / ".ffmpeg-cache" / host / "ffmpeg" / "bin"
+    return candidate if candidate.is_dir() else None
+
+
+def check_backend_available(
+    backend: str,
+    ytb_player_path: Path | None = None,
+) -> tuple[bool, str | None]:
+    """指定バックエンドのワーカーバイナリ存在を検査する。"""
+    if backend == "mpv":
+        if shutil.which("mpv") is None:
+            return False, "mpv が PATH に見つからない"
+        return True, None
+    if backend == "ytb-player":
+        if ytb_player_path is None or not ytb_player_path.exists():
+            return (
+                False,
+                "ytb-player 実行ファイルが見つからない（--ytb-player-path または cargo build --release -p ytb-player が必要）",
+            )
+        return True, None
+    return False, f"未知のバックエンド指定: {backend}"
+
+
+def build_backend_extra_env(
+    backend: str,
+    ytb_player_path: Path | None = None,
+    ffmpeg_bin: Path | None = None,
+    base_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """指定バックエンドの起動に必要な子プロセス追加環境変数を組み立てる。"""
+    if backend != "ytb-player":
+        return {}
+    env_map = os.environ if base_env is None else base_env
+    extra: dict[str, str] = {}
+    if ytb_player_path is not None:
+        extra["YTB_PLAYER_PATH"] = str(ytb_player_path)
+    if ffmpeg_bin is not None:
+        sep = ";" if os.name == "nt" else ":"
+        existing_path = env_map.get("PATH", "")
+        bin_str = str(ffmpeg_bin)
+        if bin_str not in existing_path.split(sep):
+            extra["PATH"] = f"{bin_str}{sep}{existing_path}" if existing_path else bin_str
+        if os.name != "nt":
+            lib_dir = ffmpeg_bin.parent / "lib"
+            if lib_dir.is_dir():
+                existing_ld = env_map.get("LD_LIBRARY_PATH", "")
+                lib_str = str(lib_dir)
+                if lib_str not in existing_ld.split(sep):
+                    extra["LD_LIBRARY_PATH"] = f"{lib_str}{sep}{existing_ld}" if existing_ld else lib_str
+    return extra
+
+
+def summarize_process_tree_samples(
+    samples: list[dict[str, Any]],
+    logical_cpus: int | None = None,
+) -> dict[str, Any]:
+    """プロセスツリー時系列サンプル群から CPU 使用率・Working Set・Private Bytes を集計する。"""
+    cpus = max(1, int(logical_cpus if logical_cpus is not None else (os.cpu_count() or 1)))
+    if not samples:
+        return {
+            "sample_count": 0,
+            "interval_count": 0,
+            "logical_cpus": cpus,
+            "total_cpu_time_delta_sec": None,
+            "median_system_cpu_pct": None,
+            "mean_system_cpu_pct": None,
+            "max_system_cpu_pct": None,
+            "median_core_cpu_pct": None,
+            "mean_core_cpu_pct": None,
+            "max_core_cpu_pct": None,
+            "median_working_set_mib": None,
+            "max_working_set_mib": None,
+            "median_root_working_set_mib": None,
+            "median_child_working_set_mib": None,
+            "median_private_mib": None,
+            "max_private_mib": None,
+            "median_root_private_mib": None,
+            "median_child_private_mib": None,
+            "max_process_count": 0,
+        }
+
+    ws_total_list: list[float] = []
+    ws_root_list: list[float] = []
+    ws_child_list: list[float] = []
+    priv_total_list: list[float] = []
+    priv_root_list: list[float] = []
+    priv_child_list: list[float] = []
+    max_procs = 0
+
+    for s in samples:
+        procs = s.get("processes") or {}
+        max_procs = max(max_procs, len(procs))
+        r_ws = 0
+        c_ws = 0
+        r_priv = 0
+        c_priv = 0
+        for pinfo in procs.values():
+            ws = int(pinfo.get("working_set_bytes") or 0)
+            priv = int(pinfo.get("private_bytes") or 0)
+            if pinfo.get("is_root"):
+                r_ws += ws
+                r_priv += priv
+            else:
+                c_ws += ws
+                c_priv += priv
+        mib = 1024 * 1024
+        ws_root_list.append(r_ws / mib)
+        ws_child_list.append(c_ws / mib)
+        ws_total_list.append((r_ws + c_ws) / mib)
+        priv_root_list.append(r_priv / mib)
+        priv_child_list.append(c_priv / mib)
+        priv_total_list.append((r_priv + c_priv) / mib)
+
+    sys_cpu_list: list[float] = []
+    core_cpu_list: list[float] = []
+    total_cpu_delta = 0.0
+    for s1, s2 in zip(samples, samples[1:]):
+        dt = float(s2.get("monotonic", 0.0)) - float(s1.get("monotonic", 0.0))
+        if dt <= 0.0:
+            continue
+        p1 = s1.get("processes") or {}
+        p2 = s2.get("processes") or {}
+        interval_cpu = 0.0
+        matched_any = False
+        for pid, info2 in p2.items():
+            info1 = p1.get(pid)
+            if info1 is None:
+                continue
+            c1 = info1.get("cpu_sec")
+            c2 = info2.get("cpu_sec")
+            if not isinstance(c1, (int, float)) or not isinstance(c2, (int, float)):
+                continue
+            dc = float(c2) - float(c1)
+            if dc < 0.0:
+                continue
+            interval_cpu += dc
+            matched_any = True
+        if matched_any:
+            total_cpu_delta += interval_cpu
+            core_pct = (interval_cpu / dt) * 100.0
+            sys_pct = (interval_cpu / (dt * cpus)) * 100.0
+            core_cpu_list.append(core_pct)
+            sys_cpu_list.append(sys_pct)
+
+    def _mean_or_none(vals: list[float]) -> float | None:
+        return round(float(statistics.mean(vals)), 3) if vals else None
+
+    def _max_or_none(vals: list[float]) -> float | None:
+        return round(float(max(vals)), 3) if vals else None
+
+    return {
+        "sample_count": len(samples),
+        "interval_count": len(sys_cpu_list),
+        "logical_cpus": cpus,
+        "total_cpu_time_delta_sec": round(total_cpu_delta, 4) if sys_cpu_list else None,
+        "median_system_cpu_pct": median_or_none(sys_cpu_list),
+        "mean_system_cpu_pct": _mean_or_none(sys_cpu_list),
+        "max_system_cpu_pct": _max_or_none(sys_cpu_list),
+        "median_core_cpu_pct": median_or_none(core_cpu_list),
+        "mean_core_cpu_pct": _mean_or_none(core_cpu_list),
+        "max_core_cpu_pct": _max_or_none(core_cpu_list),
+        "median_working_set_mib": median_or_none(ws_total_list),
+        "max_working_set_mib": _max_or_none(ws_total_list),
+        "median_root_working_set_mib": median_or_none(ws_root_list),
+        "median_child_working_set_mib": median_or_none(ws_child_list),
+        "median_private_mib": median_or_none(priv_total_list),
+        "max_private_mib": _max_or_none(priv_total_list),
+        "median_root_private_mib": median_or_none(priv_root_list),
+        "median_child_private_mib": median_or_none(priv_child_list),
+        "max_process_count": max_procs,
+    }
+
+
+def evaluate_phase4b_criteria(
+    mpv_metrics: dict[str, Any],
+    ytb_metrics: dict[str, Any],
+) -> dict[str, Any]:
+    """`mpv` と `ytb-player` の計測結果から Phase 4B-3 昇格判断基準の合否を判定する。"""
+    checks: list[dict[str, Any]] = []
+    triggers: list[str] = []
+
+    def add_check(
+        cid: str,
+        label: str,
+        criterion: str,
+        mpv_val: Any,
+        ytb_val: Any,
+        status: str,
+        ratio_pct: float | None = None,
+        note: str = "",
+    ) -> None:
+        checks.append(
+            {
+                "id": cid,
+                "label": label,
+                "criterion": criterion,
+                "mpv": mpv_val,
+                "ytb_player": ytb_val,
+                "delta_pct": ratio_pct,
+                "status": status,
+                "note": note,
+            }
+        )
+
+    def _rel_pct(base: float | None, cand: float | None) -> float | None:
+        if base is None or cand is None or base <= 0.0:
+            return None
+        return round(((cand - base) / base) * 100.0, 2)
+
+    # 1. M5 待機起床（0.0 回/分）
+    m5_mpv = (mpv_metrics.get("m5") or {})
+    m5_ytb = (ytb_metrics.get("m5") or {})
+    if m5_ytb.get("status") == "ok":
+        y_val = m5_ytb.get("wakeups_per_min")
+        m_val = m5_mpv.get("wakeups_per_min") if m5_mpv.get("status") == "ok" else None
+        st = "PASS" if y_val == 0.0 else "FAIL"
+        add_check("m5_idle", "M5 待機時起床率 (回/分)", "== 0.0 回/分", m_val, y_val, st)
+
+    # 2. M5 一時停止中起床（0.0 回/分）
+    m5p_mpv = (mpv_metrics.get("m5_paused") or {})
+    m5p_ytb = (ytb_metrics.get("m5_paused") or {})
+    if m5p_ytb.get("status") == "ok":
+        y_val = m5p_ytb.get("wakeups_per_min")
+        m_val = m5p_mpv.get("wakeups_per_min") if m5p_mpv.get("status") == "ok" else None
+        st = "PASS" if y_val == 0.0 else "FAIL"
+        add_check("m5_paused", "M5 一時停止時起床率 (回/分)", "== 0.0 回/分", m_val, y_val, st)
+
+    # 3. 単発 M4 TTFF（+10% または +100ms 以内）
+    m4_mpv = (mpv_metrics.get("m4") or {})
+    m4_ytb = (ytb_metrics.get("m4") or {})
+    if m4_mpv.get("status") == "ok" and m4_ytb.get("status") == "ok":
+        m_val = m4_mpv.get("median_ttff_ms")
+        y_val = m4_ytb.get("median_ttff_ms")
+        if isinstance(m_val, (int, float)) and isinstance(y_val, (int, float)):
+            limit = max(float(m_val) * 1.10, float(m_val) + 100.0)
+            st = "PASS" if float(y_val) <= limit else "FAIL"
+            add_check(
+                "m4_ttff",
+                "M4 単発再生 TTFF 中央値 (ms)",
+                "mpv +10% または +100ms 以内",
+                m_val,
+                y_val,
+                st,
+                ratio_pct=_rel_pct(float(m_val), float(y_val)),
+                note=f"上限 {round(limit, 1)} ms",
+            )
+
+    # 4. 連続再生キュー切替 TTFF（Phase 4B-4 #352 比較基準）
+    qs_mpv = (mpv_metrics.get("queue_switch") or {})
+    qs_ytb = (ytb_metrics.get("queue_switch") or {})
+    if qs_mpv.get("status") == "ok" or qs_ytb.get("status") == "ok":
+        m_val = qs_mpv.get("median_ttff_ms") if qs_mpv.get("status") == "ok" else None
+        y_val = qs_ytb.get("median_ttff_ms") if qs_ytb.get("status") == "ok" else None
+        add_check(
+            "queue_switch_ttff",
+            "連続再生キュー切替 TTFF (ms, loadfile)",
+            "参考基準値（#352 比較用）",
+            m_val,
+            y_val,
+            "INFO",
+            ratio_pct=_rel_pct(
+                float(m_val) if isinstance(m_val, (int, float)) else None,
+                float(y_val) if isinstance(y_val, (int, float)) else None,
+            ),
+        )
+
+    # 5. 単窓・4 窓 CPU / Working Set / Private Bytes（+15% 以内）
+    for key, title in (("play_1w", "単窓再生"), ("play_4w", "4 窓再生")):
+        mp = mpv_metrics.get(key) or {}
+        yp = ytb_metrics.get(key) or {}
+        if mp.get("status") == "ok" and yp.get("status") == "ok":
+            for field, label in (
+                ("median_system_cpu_pct", f"{title} システム CPU (%)"),
+                ("median_working_set_mib", f"{title} Working Set (MiB)"),
+                ("median_private_mib", f"{title} Private Bytes (MiB)"),
+            ):
+                m_val = mp.get(field)
+                y_val = yp.get(field)
+                if isinstance(m_val, (int, float)) and isinstance(y_val, (int, float)):
+                    limit = float(m_val) * 1.15
+                    st = "PASS" if float(y_val) <= limit else "FAIL"
+                    add_check(
+                        f"{key}_{field}",
+                        label,
+                        "mpv +15% 以内",
+                        m_val,
+                        y_val,
+                        st,
+                        ratio_pct=_rel_pct(float(m_val), float(y_val)),
+                        note=f"上限 {round(limit, 2)}",
+                    )
+
+    # 6. 4 窓フレームドロップ率（<= 1.0%、超過時はゼロコピー D3D11 共有再検討トリガ）
+    p4_mpv = ytb_drop_ref = mpv_metrics.get("play_4w") or {}
+    p4_ytb = ytb_metrics.get("play_4w") or {}
+    if p4_ytb.get("status") == "ok":
+        m_val = p4_mpv.get("overall_drop_rate_pct") if p4_mpv.get("status") == "ok" else None
+        y_val = p4_ytb.get("overall_drop_rate_pct")
+        if isinstance(y_val, (int, float)):
+            if float(y_val) <= 1.0:
+                add_check(
+                    "play_4w_drop_rate",
+                    "4 窓再生 フレームドロップ率 (%)",
+                    "<= 1.0%",
+                    m_val,
+                    y_val,
+                    "PASS",
+                )
+            else:
+                triggers.append("zero_copy_d3d11_frame_drop")
+                add_check(
+                    "play_4w_drop_rate",
+                    "4 窓再生 フレームドロップ率 (%)",
+                    "<= 1.0%",
+                    m_val,
+                    y_val,
+                    "TRIGGER",
+                    note="ゼロコピー D3D11 共有再検討トリガ発火",
+                )
+
+    evaluated = [c for c in checks if c["status"] in ("PASS", "FAIL", "TRIGGER")]
+    failed = [c for c in checks if c["status"] == "FAIL"]
+    return {
+        "overall_passed": bool(evaluated) and not failed and not triggers,
+        "failed_count": len(failed),
+        "trigger_count": len(triggers),
+        "triggers": triggers,
+        "checks": checks,
+    }
 
 
 def parse_linux_smaps_rollup_pss_bytes(text: str) -> int:
@@ -661,6 +1197,216 @@ def sample_tree_memory(root_pid: int) -> dict[str, Any]:
     if os.name == "nt":
         return sample_tree_memory_windows(root_pid)
     return sample_tree_memory_linux(root_pid)
+
+
+def _sample_process_tree_windows_ctypes(root_pid: int) -> dict[str, Any]:
+    """Windows の Win32 API（ctypes）で親 PID と全子孫の CPU 時間・Working Set・Private Bytes を取得する。"""
+    from ctypes import wintypes
+
+    TH32CS_SNAPPROCESS = 0x00000002
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    PROCESS_VM_READ = 0x0010
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", ctypes.c_wchar * 260),
+        ]
+
+    class FILETIME(ctypes.Structure):
+        _fields_ = [
+            ("dwLowDateTime", wintypes.DWORD),
+            ("dwHighDateTime", wintypes.DWORD),
+        ]
+
+    class PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD),
+            ("PageFaultCount", wintypes.DWORD),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+            ("PrivateUsage", ctypes.c_size_t),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    kernel32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel32.Process32FirstW.restype = wintypes.BOOL
+    kernel32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel32.Process32NextW.restype = wintypes.BOOL
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.GetProcessTimes.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(FILETIME),
+        ctypes.POINTER(FILETIME),
+        ctypes.POINTER(FILETIME),
+        ctypes.POINTER(FILETIME),
+    ]
+    kernel32.GetProcessTimes.restype = wintypes.BOOL
+    kernel32.K32GetProcessMemoryInfo.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(PROCESS_MEMORY_COUNTERS_EX),
+        wintypes.DWORD,
+    ]
+    kernel32.K32GetProcessMemoryInfo.restype = wintypes.BOOL
+
+    children_map: dict[int, list[int]] = {}
+    names: dict[int, str] = {}
+    snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if snap and snap != INVALID_HANDLE_VALUE:
+        try:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                pid = int(entry.th32ProcessID)
+                ppid = int(entry.th32ParentProcessID)
+                names[pid] = entry.szExeFile
+                children_map.setdefault(ppid, []).append(pid)
+                ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+        finally:
+            kernel32.CloseHandle(snap)
+
+    visited: set[int] = set()
+    queue = [root_pid]
+    while queue:
+        cur = queue.pop(0)
+        if cur in visited:
+            continue
+        visited.add(cur)
+        for child in children_map.get(cur, []):
+            if child not in visited:
+                queue.append(child)
+
+    ts = time.monotonic()
+    processes: dict[int, dict[str, Any]] = {}
+    for pid in sorted(visited):
+        handle = kernel32.OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, False, pid
+        )
+        if not handle:
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            continue
+        try:
+            ct, et, kt, ut = FILETIME(), FILETIME(), FILETIME(), FILETIME()
+            cpu_sec: float | None = None
+            if kernel32.GetProcessTimes(
+                handle, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)
+            ):
+                k_ticks = (kt.dwHighDateTime << 32) | kt.dwLowDateTime
+                u_ticks = (ut.dwHighDateTime << 32) | ut.dwLowDateTime
+                cpu_sec = (k_ticks + u_ticks) / 10_000_000.0
+            pmc = PROCESS_MEMORY_COUNTERS_EX()
+            pmc.cb = ctypes.sizeof(PROCESS_MEMORY_COUNTERS_EX)
+            ws_bytes = 0
+            priv_bytes = 0
+            if kernel32.K32GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb):
+                ws_bytes = int(pmc.WorkingSetSize)
+                priv_bytes = int(pmc.PrivateUsage)
+            processes[pid] = {
+                "name": names.get(pid, ""),
+                "is_root": pid == root_pid,
+                "cpu_sec": cpu_sec,
+                "working_set_bytes": ws_bytes,
+                "private_bytes": priv_bytes,
+            }
+        finally:
+            kernel32.CloseHandle(handle)
+
+    return {"monotonic": ts, "root_pid": root_pid, "processes": processes}
+
+
+def _sample_process_tree_linux(root_pid: int) -> dict[str, Any]:
+    """Linux の `/proc` から親 PID と全子孫の CPU 時間・メモリを取得する。"""
+    clk_tck = float(os.sysconf("SC_CLK_TCK")) if hasattr(os, "sysconf") else 100.0
+    children_map: dict[int, list[int]] = {}
+    stat_map: dict[int, tuple[str, float]] = {}
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            stat = (entry / "stat").read_text(encoding="utf-8", errors="ignore")
+            lparen = stat.find("(")
+            rparen = stat.rfind(")")
+            if lparen < 0 or rparen < 0:
+                continue
+            name = stat[lparen + 1 : rparen]
+            fields = stat[rparen + 2 :].split()
+            ppid = int(fields[1])
+            utime = int(fields[11])
+            stime = int(fields[12])
+            children_map.setdefault(ppid, []).append(pid)
+            stat_map[pid] = (name, (utime + stime) / clk_tck)
+        except (OSError, ValueError, IndexError):
+            continue
+
+    visited: set[int] = set()
+    queue = [root_pid]
+    while queue:
+        cur = queue.pop(0)
+        if cur in visited:
+            continue
+        visited.add(cur)
+        for child in children_map.get(cur, []):
+            if child not in visited:
+                queue.append(child)
+
+    ts = time.monotonic()
+    processes: dict[int, dict[str, Any]] = {}
+    for pid in sorted(visited):
+        if pid not in stat_map:
+            continue
+        name, cpu_sec = stat_map[pid]
+        rss_bytes = 0
+        priv_bytes = 0
+        try:
+            status = Path(f"/proc/{pid}/status").read_text(encoding="utf-8", errors="ignore")
+            m_rss = re.search(r"^VmRSS:\s+(\d+)\s+kB", status, re.MULTILINE)
+            m_anon = re.search(r"^RssAnon:\s+(\d+)\s+kB", status, re.MULTILINE)
+            if m_rss:
+                rss_bytes = int(m_rss.group(1)) * 1024
+            if m_anon:
+                priv_bytes = int(m_anon.group(1)) * 1024
+            else:
+                priv_bytes = rss_bytes
+        except OSError:
+            pass
+        processes[pid] = {
+            "name": name,
+            "is_root": pid == root_pid,
+            "cpu_sec": cpu_sec,
+            "working_set_bytes": rss_bytes,
+            "private_bytes": priv_bytes,
+        }
+    return {"monotonic": ts, "root_pid": root_pid, "processes": processes}
+
+
+def sample_process_tree_snapshot(root_pid: int) -> dict[str, Any]:
+    """親 PID と全子孫の CPU 時間・メモリ 1 サンプルを取得する。"""
+    if os.name == "nt":
+        return _sample_process_tree_windows_ctypes(root_pid)
+    return _sample_process_tree_linux(root_pid)
 
 
 # ---------------------------------------------------------------------------
@@ -1126,16 +1872,130 @@ def measure_m3(
     return result
 
 
+def _prepare_template_seeded_db(
+    binary: Path,
+    tmp_path: Path,
+    backend: str,
+    hwdec: str | None = None,
+    quality_preset: str | None = None,
+) -> Path | None:
+    """テンプレート分離 DB を 1 回だけマイグレーション生成し、設定をシードして返す。"""
+    tpl_dir = tmp_path / f"tpl-{backend}"
+    tpl_dir.mkdir(parents=True, exist_ok=True)
+    boot_log = tmp_path / f"perf-boot-{backend}.jsonl"
+    db_path = _bootstrap_db(binary, tpl_dir, boot_log)
+    if db_path is None:
+        return None
+    seed_player_settings_db(db_path, backend=backend, hwdec=hwdec, quality_preset=quality_preset)
+    return db_path
+
+
+def _install_seeded_db(template_db: Path, data_dir: Path) -> None:
+    """テンプレート DB を各試行の分離 `data_dir` へコピーする。"""
+    data_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(template_db, data_dir / "yt-browser.db")
+
+
+def _run_m4_trial(
+    binary: Path,
+    video_id: str,
+    run_index: int,
+    tmp_path: Path,
+    template_db: Path | None,
+    backend: str,
+    timeout_sec: float,
+    extra_backend_env: dict[str, str],
+) -> dict[str, Any]:
+    data_dir = tmp_path / f"{backend}-run-{run_index}"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    if template_db is not None:
+        _install_seeded_db(template_db, data_dir)
+    log_file = tmp_path / f"perf-m4-{backend}-{run_index}.jsonl"
+    env = {**extra_backend_env, "YB_PERF_M4_VIDEO_ID": video_id}
+    proc = _launch_perf_app(binary, data_dir, log_file, extra_env=env)
+    try:
+        reached, records = _wait_for_perf_event(
+            log_file,
+            lambda r: r.get("event") == "mpv_file_loaded"
+            or (
+                r.get("event") == "startup"
+                and (r.get("data") or {}).get("phase") == "m4_error"
+            ),
+            timeout_sec=timeout_sec,
+            proc=proc,
+        )
+        exit_code = proc.poll()
+        summary = summarize_m4_run(records)
+        return {
+            "run": run_index,
+            "cold": run_index == 1,
+            "reached": reached,
+            "exit_code": exit_code,
+            **summary,
+        }
+    finally:
+        _kill_perf_tree(proc)
+        time.sleep(1.5)
+
+
+def _aggregate_m4_runs(
+    video_id: str,
+    backend: str,
+    runs: int,
+    per_run: list[dict[str, Any]],
+) -> dict[str, Any]:
+    errors = [
+        f"run {r['run']}: mpv_file_loaded 未到達 (exit_code={r.get('exit_code')})"
+        for r in per_run
+        if not r.get("reached") or r.get("ttff_ms") is None
+    ]
+    ttff_vals = [r["ttff_ms"] for r in per_run if r.get("ttff_ms") is not None]
+    warm_vals = [r["ttff_ms"] for r in per_run[1:] if r.get("ttff_ms") is not None]
+    cold_val = per_run[0].get("ttff_ms") if per_run else None
+    if len(ttff_vals) < runs:
+        return {
+            "status": "error",
+            "backend": backend,
+            "video_id": video_id,
+            "error": "; ".join(errors) or f"有効サンプル不足 ({len(ttff_vals)}/{runs})",
+            "runs": per_run,
+        }
+    return {
+        "status": "ok",
+        "backend": backend,
+        "video_id": video_id,
+        "runs": per_run,
+        "cold_ttff_ms": cold_val,
+        "warm_median_ttff_ms": median_or_none(warm_vals),
+        "median_socket_ready_ms": median_or_none(
+            [r["socket_ready_ms"] for r in per_run if r.get("socket_ready_ms") is not None]
+        ),
+        "median_observe_done_ms": median_or_none(
+            [r["observe_done_ms"] for r in per_run if r.get("observe_done_ms") is not None]
+        ),
+        "median_ipc_observe_delta_ms": median_or_none(
+            [
+                r["ipc_observe_delta_ms"]
+                for r in per_run
+                if r.get("ipc_observe_delta_ms") is not None
+            ]
+        ),
+        "median_ttff_ms": median_or_none(ttff_vals),
+    }
+
+
 def measure_m4(
     binary: Path,
     video_id: str | None,
     runs: int = 5,
     timeout_sec: float = 45.0,
+    backend: str = "mpv",
+    hwdec: str | None = None,
+    quality_preset: str | None = None,
+    ytb_player_path: Path | None = None,
+    ffmpeg_bin: Path | None = None,
 ) -> dict[str, Any]:
-    """M4: リリースバイナリで再生初動 TTFF・`socket_ready_ms`・`observe_done_ms` を 5 回計測。
-
-    `YB_PERF_M4_VIDEO_ID` 指定により Windows / Linux 双方で CDP に依存せず計測する。
-    """
+    """M4: リリースバイナリで再生初動 TTFF・`socket_ready_ms`・`observe_done_ms` を計測。"""
     if not video_id:
         return {
             "status": "skipped",
@@ -1143,90 +2003,65 @@ def measure_m4(
         }
     if not binary.exists():
         return {"status": "error", "error": f"リリースバイナリが見つからない: {binary}"}
-    if shutil.which("mpv") is None:
-        return {"status": "skipped", "reason": "mpv が PATH に見つからない"}
+    ok, reason = check_backend_available(backend, ytb_player_path)
+    if not ok:
+        return {"status": "skipped", "reason": reason}
 
+    extra_backend_env = build_backend_extra_env(backend, ytb_player_path, ffmpeg_bin)
     per_run: list[dict[str, Any]] = []
-    errors: list[str] = []
     with tempfile.TemporaryDirectory(prefix="yb-bench-m4-", ignore_cleanup_errors=True) as tmp:
         tmp_path = Path(tmp)
+        needs_seed = backend != "mpv" or bool(hwdec) or bool(quality_preset)
+        template_db = (
+            _prepare_template_seeded_db(binary, tmp_path, backend, hwdec, quality_preset)
+            if needs_seed
+            else None
+        )
+        if needs_seed and template_db is None:
+            return {"status": "error", "backend": backend, "error": "分離 DB の初期ブートストラップに失敗"}
         for i in range(runs):
-            data_dir = tmp_path / f"run-{i + 1}"
-            data_dir.mkdir(parents=True, exist_ok=True)
-            log_file = tmp_path / f"perf-m4-{i + 1}.jsonl"
-            proc = _launch_perf_app(
-                binary,
-                data_dir,
-                log_file,
-                extra_env={"YB_PERF_M4_VIDEO_ID": video_id},
-            )
-            try:
-                reached, records = _wait_for_perf_event(
-                    log_file,
-                    lambda r: r.get("event") == "mpv_file_loaded"
-                    or (
-                        r.get("event") == "startup"
-                        and (r.get("data") or {}).get("phase") == "m4_error"
-                    ),
-                    timeout_sec=timeout_sec,
-                    proc=proc,
+            per_run.append(
+                _run_m4_trial(
+                    binary,
+                    video_id,
+                    i + 1,
+                    tmp_path,
+                    template_db,
+                    backend,
+                    timeout_sec,
+                    extra_backend_env,
                 )
-                exit_code = proc.poll()
-                summary = summarize_m4_run(records)
-                per_run.append({"run": i + 1, "reached": reached, "exit_code": exit_code, **summary})
-                if not reached or summary["ttff_ms"] is None:
-                    errors.append(
-                        f"run {i + 1}: mpv_file_loaded 未到達 (exit_code={exit_code})"
-                    )
-            finally:
-                _kill_perf_tree(proc)
-                time.sleep(1.5)
-
-    ttff_vals = [r["ttff_ms"] for r in per_run if r["ttff_ms"] is not None]
-    if len(ttff_vals) < runs:
-        return {
-            "status": "error",
-            "video_id": video_id,
-            "error": "; ".join(errors) or f"有効サンプル不足 ({len(ttff_vals)}/{runs})",
-            "runs": per_run,
-        }
-
-    return {
-        "status": "ok",
-        "video_id": video_id,
-        "runs": per_run,
-        "median_socket_ready_ms": median_or_none(
-            [r["socket_ready_ms"] for r in per_run if r["socket_ready_ms"] is not None]
-        ),
-        "median_observe_done_ms": median_or_none(
-            [r["observe_done_ms"] for r in per_run if r["observe_done_ms"] is not None]
-        ),
-        "median_ipc_observe_delta_ms": median_or_none(
-            [
-                r["ipc_observe_delta_ms"]
-                for r in per_run
-                if r["ipc_observe_delta_ms"] is not None
-            ]
-        ),
-        "median_ttff_ms": median_or_none(ttff_vals),
-    }
+            )
+    return _aggregate_m4_runs(video_id, backend, runs, per_run)
 
 
 def measure_m5(
     binary: Path,
     warmup_sec: float = 120.0,
     window_sec: float = 300.0,
+    backend: str = "mpv",
+    hwdec: str | None = None,
+    quality_preset: str | None = None,
+    ytb_player_path: Path | None = None,
+    ffmpeg_bin: Path | None = None,
 ) -> dict[str, Any]:
     """M5: 対象 0 件・再生停止状態で起動 `warmup_sec` 秒後から `window_sec` 秒間の起床集計。"""
     if not binary.exists():
         return {"status": "error", "error": f"リリースバイナリが見つからない: {binary}"}
 
+    extra_backend_env = build_backend_extra_env(backend, ytb_player_path, ffmpeg_bin)
     with tempfile.TemporaryDirectory(prefix="yb-bench-m5-", ignore_cleanup_errors=True) as tmp:
         tmp_path = Path(tmp)
         data_dir = tmp_path / "data"
         data_dir.mkdir(parents=True, exist_ok=True)
+        needs_seed = backend != "mpv" or bool(hwdec) or bool(quality_preset)
+        if needs_seed:
+            tpl = _prepare_template_seeded_db(binary, tmp_path, backend, hwdec, quality_preset)
+            if tpl is None:
+                return {"status": "error", "backend": backend, "error": "分離 DB の初期ブートストラップに失敗"}
+            _install_seeded_db(tpl, data_dir)
         log_file = tmp_path / "perf-m5.jsonl"
-        proc = _launch_perf_app(binary, data_dir, log_file)
+        proc = _launch_perf_app(binary, data_dir, log_file, extra_env=extra_backend_env)
         try:
             reached, _ = _wait_for_perf_event(
                 log_file,
@@ -1238,6 +2073,7 @@ def measure_m5(
             if not reached or proc.poll() is not None:
                 return {
                     "status": "error",
+                    "backend": backend,
                     "error": f"setup_done 到達前に終了またはタイムアウト (exit_code={proc.poll()})",
                 }
             deadline = time.monotonic() + warmup_sec + window_sec + 2.0
@@ -1245,6 +2081,7 @@ def measure_m5(
                 if proc.poll() is not None:
                     return {
                         "status": "error",
+                        "backend": backend,
                         "error": f"M5 待機中にプロセスが異常終了した (exit_code={proc.returncode})",
                     }
                 time.sleep(min(1.0, max(0.05, deadline - time.monotonic())))
@@ -1255,9 +2092,521 @@ def measure_m5(
                 warmup_ms=warmup_sec * 1000.0,
                 window_ms=window_sec * 1000.0,
             )
-            return {"status": "ok", **summary}
+            return {"status": "ok", "backend": backend, **summary}
         finally:
             _kill_perf_tree(proc)
+
+
+def measure_m5_paused(
+    binary: Path,
+    video_id: str | None,
+    warmup_sec: float = 60.0,
+    window_sec: float = 180.0,
+    timeout_sec: float = 90.0,
+    backend: str = "mpv",
+    hwdec: str | None = None,
+    quality_preset: str | None = None,
+    ytb_player_path: Path | None = None,
+    ffmpeg_bin: Path | None = None,
+) -> dict[str, Any]:
+    """M5（一時停止中）: 再生 → `pause(true)` → `m5_paused_ready` 後の起床集計と CPU 増分計測。"""
+    if not video_id:
+        return {
+            "status": "skipped",
+            "reason": "--m5-paused-video-id（または --m4-video-id）が未指定のためスキップ",
+        }
+    if not binary.exists():
+        return {"status": "error", "error": f"リリースバイナリが見つからない: {binary}"}
+    ok, reason = check_backend_available(backend, ytb_player_path)
+    if not ok:
+        return {"status": "skipped", "reason": reason}
+
+    extra_backend_env = build_backend_extra_env(backend, ytb_player_path, ffmpeg_bin)
+    with tempfile.TemporaryDirectory(prefix="yb-bench-m5p-", ignore_cleanup_errors=True) as tmp:
+        tmp_path = Path(tmp)
+        tpl = _prepare_template_seeded_db(binary, tmp_path, backend, hwdec, quality_preset)
+        if tpl is None:
+            return {"status": "error", "backend": backend, "error": "分離 DB の初期ブートストラップに失敗"}
+        data_dir = tmp_path / "data"
+        _install_seeded_db(tpl, data_dir)
+        log_file = tmp_path / "perf-m5-paused.jsonl"
+        env = {**extra_backend_env, "YB_PERF_M5_PAUSE_VIDEO_ID": video_id}
+        proc = _launch_perf_app(binary, data_dir, log_file, extra_env=env)
+        try:
+            reached, records = _wait_for_perf_event(
+                log_file,
+                lambda r: r.get("event") == "startup"
+                and (r.get("data") or {}).get("phase") in ("m5_paused_ready", "m5_paused_error"),
+                timeout_sec=timeout_sec,
+                proc=proc,
+            )
+            ready_rec = next(
+                (
+                    r
+                    for r in records
+                    if r.get("event") == "startup"
+                    and (r.get("data") or {}).get("phase") == "m5_paused_ready"
+                ),
+                None,
+            )
+            if not reached or ready_rec is None or proc.poll() is not None:
+                return {
+                    "status": "error",
+                    "backend": backend,
+                    "video_id": video_id,
+                    "error": f"m5_paused_ready 未到達 (exit_code={proc.poll()})",
+                }
+            ready_ts_ms = float(ready_rec.get("ts_ms") or 0.0)
+
+            # ウォームアップ待機
+            warmup_end = time.monotonic() + warmup_sec
+            while time.monotonic() < warmup_end:
+                if proc.poll() is not None:
+                    return {
+                        "status": "error",
+                        "backend": backend,
+                        "video_id": video_id,
+                        "error": f"M5 一時停止ウォームアップ中に異常終了 (exit_code={proc.returncode})",
+                    }
+                time.sleep(min(1.0, max(0.05, warmup_end - time.monotonic())))
+
+            # 計測窓の開始・終了でプロセスツリー CPU 時間スナップショットを取得
+            snap_start = sample_process_tree_snapshot(proc.pid)
+            window_end = time.monotonic() + window_sec + 1.0
+            while time.monotonic() < window_end:
+                if proc.poll() is not None:
+                    return {
+                        "status": "error",
+                        "backend": backend,
+                        "video_id": video_id,
+                        "error": f"M5 一時停止計測窓中に異常終了 (exit_code={proc.returncode})",
+                    }
+                time.sleep(min(1.0, max(0.05, window_end - time.monotonic())))
+            snap_end = sample_process_tree_snapshot(proc.pid)
+            tree_summary = summarize_process_tree_samples([snap_start, snap_end])
+
+            text = log_file.read_text(encoding="utf-8", errors="ignore") if log_file.exists() else ""
+            all_records = parse_perf_jsonl(text)
+            summary = summarize_m5_window(
+                all_records,
+                warmup_ms=ready_ts_ms + warmup_sec * 1000.0,
+                window_ms=window_sec * 1000.0,
+            )
+            return {
+                "status": "ok",
+                "backend": backend,
+                "video_id": video_id,
+                "ready_ts_ms": round(ready_ts_ms, 3),
+                "cpu_time_delta_sec": tree_summary.get("total_cpu_time_delta_sec"),
+                "system_cpu_pct": tree_summary.get("median_system_cpu_pct"),
+                "working_set_mib": tree_summary.get("median_working_set_mib"),
+                "private_mib": tree_summary.get("median_private_mib"),
+                **summary,
+            }
+        finally:
+            _kill_perf_tree(proc)
+            time.sleep(1.0)
+
+
+def _run_queue_switch_trial(
+    binary: Path,
+    video_pair: tuple[str, str],
+    run_index: int,
+    tmp_path: Path,
+    template_db: Path,
+    backend: str,
+    timeout_sec: float,
+    extra_backend_env: dict[str, str],
+) -> dict[str, Any]:
+    data_dir = tmp_path / f"{backend}-run-{run_index}"
+    _install_seeded_db(template_db, data_dir)
+    log_file = tmp_path / f"perf-qs-{backend}-{run_index}.jsonl"
+    env = {
+        **extra_backend_env,
+        "YB_PERF_QUEUE_SWITCH_VIDEOS": f"{video_pair[0]},{video_pair[1]}",
+    }
+    proc = _launch_perf_app(binary, data_dir, log_file, extra_env=env)
+    try:
+        reached, records = _wait_for_perf_event(
+            log_file,
+            lambda r: r.get("event") == "queue_switch_loaded"
+            or (
+                r.get("event") == "startup"
+                and (r.get("data") or {}).get("phase") == "queue_switch_error"
+            ),
+            timeout_sec=timeout_sec,
+            proc=proc,
+        )
+        exit_code = proc.poll()
+        summary = summarize_queue_switch_run(records)
+        return {
+            "run": run_index,
+            "cold": run_index == 1,
+            "reached": reached,
+            "exit_code": exit_code,
+            **summary,
+        }
+    finally:
+        _kill_perf_tree(proc)
+        time.sleep(1.5)
+
+
+def _aggregate_queue_switch_runs(
+    video_pair: tuple[str, str],
+    backend: str,
+    runs: int,
+    per_run: list[dict[str, Any]],
+) -> dict[str, Any]:
+    ttff_vals = [r["ttff_ms"] for r in per_run if r.get("ttff_ms") is not None]
+    warm_vals = [r["ttff_ms"] for r in per_run[1:] if r.get("ttff_ms") is not None]
+    cold_val = per_run[0].get("ttff_ms") if per_run else None
+    modes = [r["mode"] for r in per_run if r.get("mode")]
+    if len(ttff_vals) < runs:
+        errors = [
+            f"run {r['run']}: queue_switch_loaded 未到達 (had_error={r.get('had_error')}, exit_code={r.get('exit_code')})"
+            for r in per_run
+            if r.get("ttff_ms") is None
+        ]
+        return {
+            "status": "error",
+            "backend": backend,
+            "videos": list(video_pair),
+            "error": "; ".join(errors) or f"有効サンプル不足 ({len(ttff_vals)}/{runs})",
+            "runs": per_run,
+        }
+    return {
+        "status": "ok",
+        "backend": backend,
+        "videos": list(video_pair),
+        "mode": modes[0] if modes else "loadfile",
+        "runs": per_run,
+        "cold_ttff_ms": cold_val,
+        "warm_median_ttff_ms": median_or_none(warm_vals),
+        "median_ttff_ms": median_or_none(ttff_vals),
+    }
+
+
+def measure_queue_switch(
+    binary: Path,
+    video_pair: tuple[str, str] | None,
+    runs: int = 5,
+    timeout_sec: float = 90.0,
+    backend: str = "mpv",
+    hwdec: str | None = None,
+    quality_preset: str | None = None,
+    ytb_player_path: Path | None = None,
+    ffmpeg_bin: Path | None = None,
+) -> dict[str, Any]:
+    """連続再生キュー次項目切替（`loadfile` 経路）TTFF を計測する（#352 比較基準）。"""
+    if not video_pair:
+        return {
+            "status": "skipped",
+            "reason": "--queue-switch-videos <vid1>,<vid2> が未指定のためスキップ",
+        }
+    if not binary.exists():
+        return {"status": "error", "error": f"リリースバイナリが見つからない: {binary}"}
+    ok, reason = check_backend_available(backend, ytb_player_path)
+    if not ok:
+        return {"status": "skipped", "reason": reason}
+
+    extra_backend_env = build_backend_extra_env(backend, ytb_player_path, ffmpeg_bin)
+    per_run: list[dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(prefix="yb-bench-qs-", ignore_cleanup_errors=True) as tmp:
+        tmp_path = Path(tmp)
+        tpl = _prepare_template_seeded_db(binary, tmp_path, backend, hwdec, quality_preset)
+        if tpl is None:
+            return {"status": "error", "backend": backend, "error": "分離 DB の初期ブートストラップに失敗"}
+        for i in range(runs):
+            per_run.append(
+                _run_queue_switch_trial(
+                    binary,
+                    video_pair,
+                    i + 1,
+                    tmp_path,
+                    tpl,
+                    backend,
+                    timeout_sec,
+                    extra_backend_env,
+                )
+            )
+    return _aggregate_queue_switch_runs(video_pair, backend, runs, per_run)
+
+
+def _run_multi_play_trial(
+    binary: Path,
+    video_ids: list[str],
+    duration_sec: float,
+    run_index: int,
+    tmp_path: Path,
+    template_db: Path,
+    backend: str,
+    ready_timeout_sec: float,
+    extra_backend_env: dict[str, str],
+) -> dict[str, Any]:
+    data_dir = tmp_path / f"{backend}-run-{run_index}"
+    _install_seeded_db(template_db, data_dir)
+    log_file = tmp_path / f"perf-multi-{backend}-{run_index}.jsonl"
+    env = {
+        **extra_backend_env,
+        "YB_PERF_MULTI_VIDEO_IDS": ",".join(video_ids),
+        "YB_PERF_MULTI_DURATION_SEC": str(max(1, int(round(duration_sec)))),
+    }
+    proc = _launch_perf_app(binary, data_dir, log_file, extra_env=env)
+    try:
+        reached, records = _wait_for_perf_event(
+            log_file,
+            lambda r: r.get("event") == "startup"
+            and (r.get("data") or {}).get("phase") in ("multi_play_ready", "multi_play_error"),
+            timeout_sec=ready_timeout_sec,
+            proc=proc,
+        )
+        has_ready = any(
+            r.get("event") == "startup"
+            and (r.get("data") or {}).get("phase") == "multi_play_ready"
+            for r in records
+        )
+        if not reached or not has_ready or proc.poll() is not None:
+            return {
+                "run": run_index,
+                "reached": False,
+                "exit_code": proc.poll(),
+                "error": f"multi_play_ready 未到達 (exit_code={proc.poll()})",
+            }
+
+        samples: list[dict[str, Any]] = []
+        done_deadline = time.monotonic() + duration_sec + 30.0
+        done_reached = False
+        while time.monotonic() < done_deadline:
+            if proc.poll() is not None:
+                break
+            samples.append(sample_process_tree_snapshot(proc.pid))
+            if log_file.exists():
+                cur_records = parse_perf_jsonl(log_file.read_text(encoding="utf-8", errors="ignore"))
+                if any(
+                    r.get("event") == "startup"
+                    and (r.get("data") or {}).get("phase") in ("multi_play_done", "multi_play_error")
+                    for r in cur_records
+                ):
+                    done_reached = any(
+                        r.get("event") == "startup"
+                        and (r.get("data") or {}).get("phase") == "multi_play_done"
+                        for r in cur_records
+                    )
+                    break
+            time.sleep(1.0)
+
+        all_records = (
+            parse_perf_jsonl(log_file.read_text(encoding="utf-8", errors="ignore"))
+            if log_file.exists()
+            else []
+        )
+        tree_summary = summarize_process_tree_samples(samples)
+        drop_summary = summarize_frame_drop_snapshots(all_records)
+        return {
+            "run": run_index,
+            "reached": done_reached,
+            "exit_code": proc.poll(),
+            "tree": tree_summary,
+            "drops": drop_summary,
+        }
+    finally:
+        _kill_perf_tree(proc)
+        time.sleep(2.0)
+
+
+def _aggregate_multi_play_runs(
+    video_ids: list[str],
+    duration_sec: float,
+    backend: str,
+    runs: int,
+    per_run: list[dict[str, Any]],
+) -> dict[str, Any]:
+    ok_runs = [r for r in per_run if r.get("reached")]
+    if len(ok_runs) < runs:
+        errors = [
+            f"run {r['run']}: {r.get('error') or 'multi_play_done 未到達'}"
+            for r in per_run
+            if not r.get("reached")
+        ]
+        return {
+            "status": "error",
+            "backend": backend,
+            "videos": video_ids,
+            "window_count": len(video_ids),
+            "duration_sec": duration_sec,
+            "error": "; ".join(errors) or f"有効サンプル不足 ({len(ok_runs)}/{runs})",
+            "runs": per_run,
+        }
+
+    def _vals(section: str, key: str) -> list[float]:
+        return [
+            float(r[section][key])
+            for r in ok_runs
+            if isinstance((r.get(section) or {}).get(key), (int, float))
+        ]
+
+    return {
+        "status": "ok",
+        "backend": backend,
+        "videos": video_ids,
+        "window_count": len(video_ids),
+        "duration_sec": duration_sec,
+        "runs": per_run,
+        "median_system_cpu_pct": median_or_none(_vals("tree", "median_system_cpu_pct")),
+        "median_core_cpu_pct": median_or_none(_vals("tree", "median_core_cpu_pct")),
+        "median_working_set_mib": median_or_none(_vals("tree", "median_working_set_mib")),
+        "median_root_working_set_mib": median_or_none(_vals("tree", "median_root_working_set_mib")),
+        "median_child_working_set_mib": median_or_none(_vals("tree", "median_child_working_set_mib")),
+        "median_private_mib": median_or_none(_vals("tree", "median_private_mib")),
+        "median_root_private_mib": median_or_none(_vals("tree", "median_root_private_mib")),
+        "median_child_private_mib": median_or_none(_vals("tree", "median_child_private_mib")),
+        "overall_drop_rate_pct": median_or_none(_vals("drops", "overall_drop_rate_pct")),
+        "max_window_drop_rate_pct": median_or_none(_vals("drops", "max_window_drop_rate_pct")),
+    }
+
+
+def measure_multi_play(
+    binary: Path,
+    video_ids: list[str] | None,
+    duration_sec: float = 30.0,
+    runs: int = 1,
+    ready_timeout_sec: float = 120.0,
+    backend: str = "mpv",
+    hwdec: str | None = None,
+    quality_preset: str | None = None,
+    ytb_player_path: Path | None = None,
+    ffmpeg_bin: Path | None = None,
+) -> dict[str, Any]:
+    """単窓・4 窓再生のプロセスツリー CPU 使用率・Working Set・Private Bytes・フレームドロップ率を計測する。"""
+    if not video_ids:
+        return {"status": "skipped", "reason": "対象動画 ID が未指定のためスキップ"}
+    if not binary.exists():
+        return {"status": "error", "error": f"リリースバイナリが見つからない: {binary}"}
+    ok, reason = check_backend_available(backend, ytb_player_path)
+    if not ok:
+        return {"status": "skipped", "reason": reason}
+
+    extra_backend_env = build_backend_extra_env(backend, ytb_player_path, ffmpeg_bin)
+    per_run: list[dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(prefix="yb-bench-multi-", ignore_cleanup_errors=True) as tmp:
+        tmp_path = Path(tmp)
+        tpl = _prepare_template_seeded_db(binary, tmp_path, backend, hwdec, quality_preset)
+        if tpl is None:
+            return {"status": "error", "backend": backend, "error": "分離 DB の初期ブートストラップに失敗"}
+        for i in range(runs):
+            per_run.append(
+                _run_multi_play_trial(
+                    binary,
+                    video_ids,
+                    duration_sec,
+                    i + 1,
+                    tmp_path,
+                    tpl,
+                    backend,
+                    ready_timeout_sec,
+                    extra_backend_env,
+                )
+            )
+    return _aggregate_multi_play_runs(video_ids, duration_sec, backend, runs, per_run)
+
+
+def _measure_interleaved_pair(
+    metric: str,
+    binary: Path,
+    runs: int,
+    hwdec: str | None,
+    quality_preset: str | None,
+    ytb_player_path: Path | None,
+    ffmpeg_bin: Path | None,
+    **kwargs: Any,
+) -> dict[str, dict[str, Any]]:
+    """`--backend both` 時に 1 試行ごとに `mpv` と `ytb-player` を交互実行（A/B インターリーブ）する。"""
+    backends = ("mpv", "ytb-player")
+    results: dict[str, dict[str, Any]] = {}
+    avail: dict[str, tuple[bool, str | None]] = {
+        b: check_backend_available(b, ytb_player_path) for b in backends
+    }
+    for b, (ok, reason) in avail.items():
+        if not ok:
+            results[b] = {"status": "skipped", "backend": b, "reason": reason}
+    active = [b for b in backends if b not in results]
+    if not active:
+        return results
+
+    with tempfile.TemporaryDirectory(prefix=f"yb-bench-ab-{metric}-", ignore_cleanup_errors=True) as tmp:
+        tmp_path = Path(tmp)
+        tpls: dict[str, Path] = {}
+        envs: dict[str, dict[str, str]] = {}
+        for b in list(active):
+            tpl = _prepare_template_seeded_db(binary, tmp_path, b, hwdec, quality_preset)
+            if tpl is None:
+                results[b] = {"status": "error", "backend": b, "error": "分離 DB の初期ブートストラップに失敗"}
+                active.remove(b)
+                continue
+            tpls[b] = tpl
+            envs[b] = build_backend_extra_env(b, ytb_player_path, ffmpeg_bin)
+
+        per_backend_runs: dict[str, list[dict[str, Any]]] = {b: [] for b in active}
+        for i in range(runs):
+            order = active if i % 2 == 0 else list(reversed(active))
+            for b in order:
+                if metric == "m4":
+                    per_backend_runs[b].append(
+                        _run_m4_trial(
+                            binary,
+                            kwargs["video_id"],
+                            i + 1,
+                            tmp_path,
+                            tpls[b],
+                            b,
+                            kwargs.get("timeout_sec", 45.0),
+                            envs[b],
+                        )
+                    )
+                elif metric == "queue_switch":
+                    per_backend_runs[b].append(
+                        _run_queue_switch_trial(
+                            binary,
+                            kwargs["video_pair"],
+                            i + 1,
+                            tmp_path,
+                            tpls[b],
+                            b,
+                            kwargs.get("timeout_sec", 90.0),
+                            envs[b],
+                        )
+                    )
+                elif metric in ("play_1w", "play_4w"):
+                    per_backend_runs[b].append(
+                        _run_multi_play_trial(
+                            binary,
+                            kwargs["video_ids"],
+                            kwargs.get("duration_sec", 30.0),
+                            i + 1,
+                            tmp_path,
+                            tpls[b],
+                            b,
+                            kwargs.get("ready_timeout_sec", 120.0),
+                            envs[b],
+                        )
+                    )
+
+        for b in active:
+            if metric == "m4":
+                results[b] = _aggregate_m4_runs(kwargs["video_id"], b, runs, per_backend_runs[b])
+            elif metric == "queue_switch":
+                results[b] = _aggregate_queue_switch_runs(
+                    kwargs["video_pair"], b, runs, per_backend_runs[b]
+                )
+            elif metric in ("play_1w", "play_4w"):
+                results[b] = _aggregate_multi_play_runs(
+                    kwargs["video_ids"],
+                    kwargs.get("duration_sec", 30.0),
+                    b,
+                    runs,
+                    per_backend_runs[b],
+                )
+    return results
 
 
 def measure_m6(
@@ -1518,6 +2867,87 @@ def format_markdown_summary(report: dict[str, Any]) -> str:
             )
         row("M7", m7, val, m7.get("error") or f"wait={m7.get('wait_sec')}s, runs={len(m7.get('runs') or [])}")
 
+    def _append_phase4b_rows(target_metrics: dict[str, Any], prefix: str = "") -> None:
+        m5p = target_metrics.get("m5_paused")
+        if m5p:
+            val = (
+                f"{m5p.get('total_wakeups')} 回 / {m5p.get('window_sec')}s ({m5p.get('wakeups_per_min')} 回/分)"
+                if m5p.get("total_wakeups") is not None
+                else "-"
+            )
+            note = m5p.get("reason") or m5p.get("error") or f"cpu_delta={m5p.get('cpu_time_delta_sec')}s"
+            row(f"{prefix}M5(一時停止)", m5p, val, note)
+
+        qs = target_metrics.get("queue_switch")
+        if qs:
+            val = (
+                f"TTFF {qs.get('median_ttff_ms')} ms (cold {qs.get('cold_ttff_ms')} ms / warm {qs.get('warm_median_ttff_ms')} ms)"
+                if qs.get("median_ttff_ms") is not None
+                else "-"
+            )
+            row(f"{prefix}QueueSwitch", qs, val, qs.get("reason") or qs.get("error") or f"mode={qs.get('mode')}")
+
+        for key, label in (("play_1w", "単窓再生"), ("play_4w", "4 窓再生")):
+            pm = target_metrics.get(key)
+            if pm:
+                val = (
+                    f"CPU {pm.get('median_system_cpu_pct')}% (1コア {pm.get('median_core_cpu_pct')}%) / "
+                    f"WS {pm.get('median_working_set_mib')} MiB / Priv {pm.get('median_private_mib')} MiB / "
+                    f"Drop {pm.get('overall_drop_rate_pct')}%"
+                    if pm.get("median_system_cpu_pct") is not None
+                    else "-"
+                )
+                row(f"{prefix}{label}", pm, val, pm.get("reason") or pm.get("error") or f"windows={pm.get('window_count')}")
+
+    _append_phase4b_rows(metrics)
+
+    backends_data = report.get("backends") or {}
+    if backends_data:
+        for b_name in ("mpv", "ytb-player"):
+            bm = backends_data.get(b_name)
+            if not bm:
+                continue
+            bm4 = bm.get("m4")
+            if bm4:
+                val = (
+                    f"TTFF {bm4.get('median_ttff_ms')} ms (cold {bm4.get('cold_ttff_ms')} ms / warm {bm4.get('warm_median_ttff_ms')} ms)"
+                    if bm4.get("median_ttff_ms") is not None
+                    else "-"
+                )
+                row(f"[{b_name}] M4", bm4, val, bm4.get("reason") or bm4.get("error") or f"video={bm4.get('video_id')}")
+            bm5 = bm.get("m5")
+            if bm5:
+                val = (
+                    f"{bm5.get('total_wakeups')} 回 / {bm5.get('window_sec')}s ({bm5.get('wakeups_per_min')} 回/分)"
+                    if bm5.get("total_wakeups") is not None
+                    else "-"
+                )
+                row(f"[{b_name}] M5", bm5, val, bm5.get("error") or f"by_worker={bm5.get('by_worker')}")
+            _append_phase4b_rows(bm, prefix=f"[{b_name}] ")
+
+    comparison = report.get("comparison")
+    if comparison and comparison.get("checks"):
+        lines.extend(
+            [
+                "",
+                "### Phase 4B-3 昇格判断基準 比較表（mpv 対 ytb-player）",
+                "",
+                "| 項目 | 基準 | mpv | ytb-player | 差分 (%) | 判定 | 備考 |",
+                "| --- | --- | ---: | ---: | ---: | --- | --- |",
+            ]
+        )
+        for chk in comparison["checks"]:
+            delta = f"{chk['delta_pct']:+.2f}%" if chk.get("delta_pct") is not None else "-"
+            mpv_s = "-" if chk.get("mpv") is None else str(chk["mpv"])
+            ytb_s = "-" if chk.get("ytb_player") is None else str(chk["ytb_player"])
+            lines.append(
+                f"| {chk['label']} | {chk['criterion']} | {mpv_s} | {ytb_s} | {delta} | {chk['status']} | {chk.get('note', '')} |"
+            )
+        verdict = "PASS" if comparison.get("overall_passed") else "FAIL / 要確認"
+        trig = ", ".join(comparison.get("triggers") or []) or "なし"
+        lines.append("")
+        lines.append(f"- 総合判定: **{verdict}**（再検討トリガ: {trig}）")
+
     return "\n".join(lines)
 
 
@@ -1525,13 +2955,27 @@ def parse_metric_selection(raw: str) -> list[str]:
     val = raw.strip().lower()
     if val == "all":
         return list(ALL_METRICS)
+    if val == "phase4b":
+        return list(PHASE4B_METRICS)
     selected: list[str] = []
     for part in val.split(","):
         p = part.strip()
         if not p:
             continue
-        if p not in ALL_METRICS:
-            raise ValueError(f"未知のメトリクス指定: {p}（指定可能: {', '.join(ALL_METRICS)}, all）")
+        if p == "all":
+            for m in ALL_METRICS:
+                if m not in selected:
+                    selected.append(m)
+            continue
+        if p == "phase4b":
+            for m in PHASE4B_METRICS:
+                if m not in selected:
+                    selected.append(m)
+            continue
+        if p not in VALID_METRICS:
+            raise ValueError(
+                f"未知のメトリクス指定: {p}（指定可能: {', '.join(VALID_METRICS)}, all, phase4b）"
+            )
         if p not in selected:
             selected.append(p)
     if not selected:
@@ -1539,14 +2983,35 @@ def parse_metric_selection(raw: str) -> list[str]:
     return selected
 
 
+def _parse_video_pair(raw: str | None) -> tuple[str, str] | None:
+    if not raw:
+        return None
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if len(parts) < 2:
+        raise ValueError("--queue-switch-videos はカンマ区切りで 2 件指定する（例: vid1,vid2）")
+    return (parts[0], parts[1])
+
+
+def _parse_play_4w_videos(raw: str | None, fallback_single: str | None = None) -> list[str] | None:
+    source = raw if raw else fallback_single
+    if not source:
+        return None
+    parts = [p.strip() for p in source.split(",") if p.strip()]
+    if not parts:
+        return None
+    if len(parts) == 1:
+        return [parts[0]] * 4
+    return parts[:4]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="yt-browser Phase 0 ベースライン計測ハーネス（M1〜M7）"
+        description="yt-browser ベースライン計測ハーネス（M1〜M7・Phase 4B 比較）"
     )
     parser.add_argument(
         "--metrics",
         default="all",
-        help="計測対象（カンマ区切り m1,m2,... または all。既定: all）",
+        help="計測対象（カンマ区切り m1..m7, m5_paused, queue_switch, play_1w, play_4w, all, phase4b。既定: all）",
     )
     parser.add_argument("--output", default=None, help="JSON レポート出力先パス")
     parser.add_argument("--markdown", default=None, help="Markdown サマリ出力先パス")
@@ -1558,6 +3023,16 @@ def main() -> int:
         help="計測対象バイナリ種別（既定: gpui）",
     )
     parser.add_argument("--binary", default=None, help="リリースバイナリの明示パス")
+    parser.add_argument(
+        "--backend",
+        choices=VALID_BACKENDS,
+        default="mpv",
+        help="再生バックエンド指定（mpv | ytb-player | both。既定: mpv）",
+    )
+    parser.add_argument("--ytb-player-path", default=None, help="ytb-player 実行ファイルの明示パス")
+    parser.add_argument("--ffmpeg-bin", default=None, help="FFmpeg 共有 DLL の bin ディレクトリ")
+    parser.add_argument("--hwdec", default=None, help="分離 DB へ投入する mpv.hwdec 設定値（例: auto-safe, no）")
+    parser.add_argument("--quality-preset", default=None, help="分離 DB へ投入する quality.preset 設定値")
     parser.add_argument("--m2-runs", type=int, default=3)
     parser.add_argument("--m2-mock", action="store_true", help="M2 をローカルモック HTTP サーバで計測")
     parser.add_argument("--m3-runs", type=int, default=5)
@@ -1565,6 +3040,15 @@ def main() -> int:
     parser.add_argument("--m4-video-id", default=None, help="M4 計測対象の YouTube 動画 ID または URL")
     parser.add_argument("--m5-warmup", type=float, default=120.0)
     parser.add_argument("--m5-window", type=float, default=300.0)
+    parser.add_argument("--m5-paused-video-id", default=None, help="M5 一時停止計測の動画 ID（未指定時は --m4-video-id）")
+    parser.add_argument("--m5-paused-warmup", type=float, default=60.0)
+    parser.add_argument("--m5-paused-window", type=float, default=180.0)
+    parser.add_argument("--queue-switch-videos", default=None, help="連続再生キュー切替の 2 動画（vid1,vid2）")
+    parser.add_argument("--queue-switch-runs", type=int, default=5)
+    parser.add_argument("--play-1w-video-id", default=None, help="単窓再生計測の動画 ID（未指定時は --m4-video-id）")
+    parser.add_argument("--play-4w-video-ids", default=None, help="4 窓再生計測の動画 ID（1 件指定で 4 窓複製、最大 4 件カンマ区切り）")
+    parser.add_argument("--play-duration", type=float, default=30.0, help="単窓・4 窓再生の計測秒数（既定: 30）")
+    parser.add_argument("--play-runs", type=int, default=1, help="単窓・4 窓再生の試行回数（既定: 1）")
     parser.add_argument("--m6-runs", type=int, default=5)
     parser.add_argument("--m7-runs", type=int, default=3)
     parser.add_argument("--m7-wait", type=float, default=60.0)
@@ -1572,11 +3056,18 @@ def main() -> int:
 
     try:
         selected = parse_metric_selection(args.metrics)
+        queue_pair = _parse_video_pair(args.queue_switch_videos)
     except ValueError as e:
         print(f"引数エラー: {e}", file=sys.stderr)
         return 2
 
     binary = release_binary_path(args.binary, target=args.target)
+    ytb_player_path = resolve_ytb_player_binary(args.ytb_player_path, app_binary=binary)
+    ffmpeg_bin = resolve_ffmpeg_bin_dir(args.ffmpeg_bin)
+    m5_paused_vid = args.m5_paused_video_id or args.m4_video_id
+    play_1w_vid = args.play_1w_video_id or args.m4_video_id
+    play_4w_vids = _parse_play_4w_videos(args.play_4w_video_ids, fallback_single=args.m4_video_id)
+
     report: dict[str, Any] = {
         "meta": {
             "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -1585,7 +3076,12 @@ def main() -> int:
             "arch": platform.machine(),
             "python": platform.python_version(),
             "target": args.target,
+            "backend": args.backend,
+            "hwdec": args.hwdec,
+            "quality_preset": args.quality_preset,
             "binary": str(binary),
+            "ytb_player_path": str(ytb_player_path) if ytb_player_path else None,
+            "ffmpeg_bin": str(ffmpeg_bin) if ffmpeg_bin else None,
         },
         "metrics": {},
     }
@@ -1602,20 +3098,187 @@ def main() -> int:
         report["metrics"]["m3"] = measure_m3(
             binary, runs=args.m3_runs, target=args.target
         )
-    if "m4" in selected:
-        report["metrics"]["m4"] = measure_m4(
-            binary=binary, video_id=args.m4_video_id, runs=args.m4_runs
-        )
-    if "m5" in selected:
-        report["metrics"]["m5"] = measure_m5(
-            binary, warmup_sec=args.m5_warmup, window_sec=args.m5_window
-        )
     if "m6" in selected:
         report["metrics"]["m6"] = measure_m6(binary, runs=args.m6_runs)
     if "m7" in selected:
         report["metrics"]["m7"] = measure_m7(
             binary, runs=args.m7_runs, wait_sec=args.m7_wait, target=args.target
         )
+
+    if args.backend == "both":
+        ab: dict[str, dict[str, Any]] = {"mpv": {}, "ytb-player": {}}
+        if "m4" in selected:
+            if not args.m4_video_id:
+                for b in ab:
+                    ab[b]["m4"] = {"status": "skipped", "backend": b, "reason": "--m4-video-id が未指定"}
+            else:
+                pair_res = _measure_interleaved_pair(
+                    "m4",
+                    binary,
+                    args.m4_runs,
+                    args.hwdec,
+                    args.quality_preset,
+                    ytb_player_path,
+                    ffmpeg_bin,
+                    video_id=args.m4_video_id,
+                )
+                for b, r in pair_res.items():
+                    ab[b]["m4"] = r
+        if "m5" in selected:
+            for b in ("mpv", "ytb-player"):
+                ab[b]["m5"] = measure_m5(
+                    binary,
+                    warmup_sec=args.m5_warmup,
+                    window_sec=args.m5_window,
+                    backend=b,
+                    hwdec=args.hwdec,
+                    quality_preset=args.quality_preset,
+                    ytb_player_path=ytb_player_path,
+                    ffmpeg_bin=ffmpeg_bin,
+                )
+        if "m5_paused" in selected:
+            for b in ("mpv", "ytb-player"):
+                ab[b]["m5_paused"] = measure_m5_paused(
+                    binary,
+                    video_id=m5_paused_vid,
+                    warmup_sec=args.m5_paused_warmup,
+                    window_sec=args.m5_paused_window,
+                    backend=b,
+                    hwdec=args.hwdec,
+                    quality_preset=args.quality_preset,
+                    ytb_player_path=ytb_player_path,
+                    ffmpeg_bin=ffmpeg_bin,
+                )
+        if "queue_switch" in selected:
+            if not queue_pair:
+                for b in ab:
+                    ab[b]["queue_switch"] = {
+                        "status": "skipped",
+                        "backend": b,
+                        "reason": "--queue-switch-videos が未指定",
+                    }
+            else:
+                pair_res = _measure_interleaved_pair(
+                    "queue_switch",
+                    binary,
+                    args.queue_switch_runs,
+                    args.hwdec,
+                    args.quality_preset,
+                    ytb_player_path,
+                    ffmpeg_bin,
+                    video_pair=queue_pair,
+                )
+                for b, r in pair_res.items():
+                    ab[b]["queue_switch"] = r
+        if "play_1w" in selected:
+            if not play_1w_vid:
+                for b in ab:
+                    ab[b]["play_1w"] = {"status": "skipped", "backend": b, "reason": "対象動画 ID 未指定"}
+            else:
+                pair_res = _measure_interleaved_pair(
+                    "play_1w",
+                    binary,
+                    args.play_runs,
+                    args.hwdec,
+                    args.quality_preset,
+                    ytb_player_path,
+                    ffmpeg_bin,
+                    video_ids=[play_1w_vid],
+                    duration_sec=args.play_duration,
+                )
+                for b, r in pair_res.items():
+                    ab[b]["play_1w"] = r
+        if "play_4w" in selected:
+            if not play_4w_vids:
+                for b in ab:
+                    ab[b]["play_4w"] = {"status": "skipped", "backend": b, "reason": "対象動画 ID 未指定"}
+            else:
+                pair_res = _measure_interleaved_pair(
+                    "play_4w",
+                    binary,
+                    args.play_runs,
+                    args.hwdec,
+                    args.quality_preset,
+                    ytb_player_path,
+                    ffmpeg_bin,
+                    video_ids=play_4w_vids,
+                    duration_sec=args.play_duration,
+                )
+                for b, r in pair_res.items():
+                    ab[b]["play_4w"] = r
+        report["backends"] = ab
+        report["comparison"] = evaluate_phase4b_criteria(ab["mpv"], ab["ytb-player"])
+    else:
+        b = args.backend
+        if "m4" in selected:
+            report["metrics"]["m4"] = measure_m4(
+                binary=binary,
+                video_id=args.m4_video_id,
+                runs=args.m4_runs,
+                backend=b,
+                hwdec=args.hwdec,
+                quality_preset=args.quality_preset,
+                ytb_player_path=ytb_player_path,
+                ffmpeg_bin=ffmpeg_bin,
+            )
+        if "m5" in selected:
+            report["metrics"]["m5"] = measure_m5(
+                binary,
+                warmup_sec=args.m5_warmup,
+                window_sec=args.m5_window,
+                backend=b,
+                hwdec=args.hwdec,
+                quality_preset=args.quality_preset,
+                ytb_player_path=ytb_player_path,
+                ffmpeg_bin=ffmpeg_bin,
+            )
+        if "m5_paused" in selected:
+            report["metrics"]["m5_paused"] = measure_m5_paused(
+                binary,
+                video_id=m5_paused_vid,
+                warmup_sec=args.m5_paused_warmup,
+                window_sec=args.m5_paused_window,
+                backend=b,
+                hwdec=args.hwdec,
+                quality_preset=args.quality_preset,
+                ytb_player_path=ytb_player_path,
+                ffmpeg_bin=ffmpeg_bin,
+            )
+        if "queue_switch" in selected:
+            report["metrics"]["queue_switch"] = measure_queue_switch(
+                binary,
+                video_pair=queue_pair,
+                runs=args.queue_switch_runs,
+                backend=b,
+                hwdec=args.hwdec,
+                quality_preset=args.quality_preset,
+                ytb_player_path=ytb_player_path,
+                ffmpeg_bin=ffmpeg_bin,
+            )
+        if "play_1w" in selected:
+            report["metrics"]["play_1w"] = measure_multi_play(
+                binary,
+                video_ids=[play_1w_vid] if play_1w_vid else None,
+                duration_sec=args.play_duration,
+                runs=args.play_runs,
+                backend=b,
+                hwdec=args.hwdec,
+                quality_preset=args.quality_preset,
+                ytb_player_path=ytb_player_path,
+                ffmpeg_bin=ffmpeg_bin,
+            )
+        if "play_4w" in selected:
+            report["metrics"]["play_4w"] = measure_multi_play(
+                binary,
+                video_ids=play_4w_vids,
+                duration_sec=args.play_duration,
+                runs=args.play_runs,
+                backend=b,
+                hwdec=args.hwdec,
+                quality_preset=args.quality_preset,
+                ytb_player_path=ytb_player_path,
+                ffmpeg_bin=ffmpeg_bin,
+            )
 
     md = format_markdown_summary(report)
     print(md)
