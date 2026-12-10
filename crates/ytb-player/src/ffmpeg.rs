@@ -19,9 +19,9 @@ use crate::hdr::{
     measure_peak_nits, HdrTransfer, VideoColorMetadata, VideoColorRange, YuvColorSpace,
 };
 use crate::model::{
-    normalized_sample_aspect_ratio, select_due_frame, yuv420_pixel_format_name, FrameCache,
-    HwDecodeMode, MediaInput, PlaneBuffer, PlaneBufferPool, TimedYuv420Frame, VideoParams,
-    Yuv420Frame, Yuv420PlaneLayout,
+    normalized_sample_aspect_ratio, select_due_frame, select_forward_step_frame,
+    yuv420_pixel_format_name, FrameCache, HwDecodeMode, MediaInput, PlaneBuffer, PlaneBufferPool,
+    TimedYuv420Frame, VideoParams, Yuv420Frame, Yuv420PlaneLayout,
 };
 #[cfg(windows)]
 use crate::render::{
@@ -1675,7 +1675,7 @@ impl VideoPlaybackShared {
     pub fn take_forward_step_frame(&self, target_seconds: f64) -> Option<TimedYuv420Frame> {
         let (selection, popped_meta) = {
             let mut queue = self.queue.lock().expect("video queue poisoned");
-            let selection = select_due_frame(
+            let selection = select_forward_step_frame(
                 &mut queue.frames,
                 target_seconds,
                 self.params.frame_interval(),

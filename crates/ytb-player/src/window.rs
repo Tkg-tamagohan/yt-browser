@@ -183,6 +183,7 @@ pub struct WindowPlaybackLink {
     input_events: Mutex<VecDeque<WindowInputEvent>>,
     input_notify: Mutex<Option<WindowInputNotify>>,
     wake_notify: Mutex<Option<WindowWakeNotify>>,
+    frame_wake_notify: Mutex<Option<WindowWakeNotify>>,
     session_notify: Mutex<Option<WindowWakeNotify>>,
     renderer_state: Mutex<RendererReadyState>,
     renderer_ready: Condvar,
@@ -208,6 +209,7 @@ impl WindowPlaybackLink {
             input_events: Mutex::new(VecDeque::new()),
             input_notify: Mutex::new(None),
             wake_notify: Mutex::new(None),
+            frame_wake_notify: Mutex::new(None),
             session_notify: Mutex::new(None),
             renderer_state: Mutex::new(RendererReadyState::Unavailable),
             renderer_ready: Condvar::new(),
@@ -309,6 +311,14 @@ impl WindowPlaybackLink {
             .expect("window wake notify poisoned") = callback;
     }
 
+    /// 映像フレーム到着時にイベントループの起床スケジュール再評価だけを促すコールバックを登録する。
+    fn set_frame_wake_notify(&self, callback: Option<WindowWakeNotify>) {
+        *self
+            .frame_wake_notify
+            .lock()
+            .expect("window frame wake notify poisoned") = callback;
+    }
+
     pub fn set_session_notify(&self, callback: Option<WindowWakeNotify>) {
         *self
             .session_notify
@@ -341,6 +351,27 @@ impl WindowPlaybackLink {
         .into_iter()
         .flatten()
         {
+            callback();
+        }
+    }
+
+    fn notify_frame_arrival(&self) {
+        self.notify_session();
+        let frame_cb = self
+            .frame_wake_notify
+            .lock()
+            .expect("window frame wake notify poisoned")
+            .clone();
+        if let Some(callback) = frame_cb {
+            callback();
+            return;
+        }
+        let wake_cb = self
+            .wake_notify
+            .lock()
+            .expect("window wake notify poisoned")
+            .clone();
+        if let Some(callback) = wake_cb {
             callback();
         }
     }
@@ -417,7 +448,7 @@ impl WindowPlaybackLink {
             let weak = Arc::downgrade(self);
             video.set_frame_arrival_notify(Some(Arc::new(move || {
                 if let Some(link) = weak.upgrade() {
-                    link.notify_wake();
+                    link.notify_frame_arrival();
                 }
             })));
         }
@@ -831,6 +862,8 @@ struct PlayerWindowApp {
     modifiers: ModifiersState,
     timer_resolution: PlaybackTimerResolution,
     pending_resize: Option<(u32, u32)>,
+    scheduled_frame_redraw: bool,
+    force_repaint: bool,
 }
 
 #[cfg(windows)]
@@ -907,6 +940,8 @@ impl PlayerWindowApp {
             modifiers: ModifiersState::empty(),
             timer_resolution: PlaybackTimerResolution::default(),
             pending_resize: None,
+            scheduled_frame_redraw: false,
+            force_repaint: false,
         }
     }
 
@@ -1300,13 +1335,15 @@ impl PlayerWindowApp {
         None
     }
 
-    fn sync_current_frame_generation(&mut self, generation: u64) {
+    fn sync_current_frame_generation(&mut self, generation: u64) -> bool {
         if self.current_generation != Some(generation) {
             self.current_generation = Some(generation);
             if self.current_frame.take().is_some() {
                 self.surface_cleared = false;
             }
+            return true;
         }
+        false
     }
 
     fn is_surface_ready(&self) -> bool {
@@ -1392,8 +1429,13 @@ impl PlayerWindowApp {
         if self.link.is_shutdown() || !self.is_surface_ready() {
             return;
         }
+        let scheduled_only = self.scheduled_frame_redraw && !self.force_repaint;
+        self.scheduled_frame_redraw = false;
+        self.force_repaint = false;
+        let mut resized = false;
         if let Some((width, height)) = self.pending_resize.take() {
             self.resize_surface(width, height);
+            resized = true;
         }
         let (video, audio, generation) = self.link.playback();
         let Some(video) = video else {
@@ -1407,16 +1449,26 @@ impl PlayerWindowApp {
             }
             return;
         };
-        self.sync_current_frame_generation(generation);
+        let generation_changed = self.sync_current_frame_generation(generation);
         if let Some(error) = video.error() {
             tracing::warn!(%error, "映像 decode スレッドでエラー");
         }
         let master_seconds = audio
             .as_ref()
-            .map(|playback| playback.position_seconds())
+            .map(|playback| playback.pacing_position_seconds())
             .unwrap_or_else(|| self.link.fallback_seconds());
+        let mut has_new_frame = false;
         if let Some(frame) = video.take_due_frame(master_seconds) {
             self.current_frame = Some(frame);
+            has_new_frame = true;
+        }
+        if should_skip_redundant_present(
+            scheduled_only && !resized && !generation_changed,
+            has_new_frame,
+            self.current_frame.is_some(),
+            self.surface_cleared,
+        ) {
+            return;
         }
         let Some(frame) = self.current_frame.clone() else {
             if !self.surface_cleared {
@@ -1493,7 +1545,10 @@ impl PlayerWindowApp {
         match self.present_frame(&frame.frame, &options) {
             SurfaceDrawResult::Presented => self.surface_cleared = false,
             SurfaceDrawResult::Skipped => {}
-            SurfaceDrawResult::Outdated | SurfaceDrawResult::Lost => self.reconfigure_surface(),
+            SurfaceDrawResult::Outdated | SurfaceDrawResult::Lost => {
+                self.reconfigure_surface();
+                self.force_repaint = true;
+            }
             SurfaceDrawResult::Failed(error) => {
                 tracing::warn!(%error, "surface への映像描画に失敗");
             }
@@ -1501,9 +1556,21 @@ impl PlayerWindowApp {
     }
 }
 
+/// 予定起床由来の再描画で新規フレームが未到達かつ表示状態も変化していない場合、
+/// 同一フレームの重複 `Present`（1 VBlank 占有による次フレーム遅延）を抑止すべきか判定する。
+fn should_skip_redundant_present(
+    scheduled_only: bool,
+    has_new_frame: bool,
+    has_current_frame: bool,
+    surface_cleared: bool,
+) -> bool {
+    scheduled_only && !has_new_frame && has_current_frame && !surface_cleared
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WindowUserEvent {
     Wake,
+    FrameArrived,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1521,11 +1588,11 @@ fn window_wake_schedule(
     speed: f64,
     frame_interval: f64,
 ) -> WindowWakeSchedule {
-    if !playing {
-        return WindowWakeSchedule::Wait;
-    }
     if step_pending {
         return WindowWakeSchedule::WakeAt(now);
+    }
+    if !playing {
+        return WindowWakeSchedule::Wait;
     }
     let Some(pts_seconds) = next_pts_seconds else {
         return WindowWakeSchedule::Wait;
@@ -1549,9 +1616,23 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: WindowUserEvent) {
-        if matches!(event, WindowUserEvent::Wake) {
-            if let Some(window) = &self.window {
-                window.request_redraw();
+        match event {
+            WindowUserEvent::Wake => {
+                self.force_repaint = true;
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            WindowUserEvent::FrameArrived => {
+                // 再生中は即時 request_redraw せず about_to_wait 側の起床スケジュールへ委ね、
+                // 期限未到達フレームに対する旧フレームの重複 Present を防ぐ。
+                // 一時停止中のみシーク後・初期フレーム到着を即時反映させる。
+                if self.link.playback_paused() {
+                    self.scheduled_frame_redraw = true;
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                }
             }
         }
     }
@@ -1578,6 +1659,7 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
                 if size.width > 0 && size.height > 0 {
                     // 高ポーリングレートでの連続ドラッグリサイズを 1 フレーム 1 回へコアレスする。
                     self.pending_resize = Some((size.width, size.height));
+                    self.force_repaint = true;
                     if let Some(window) = &self.window {
                         window.request_redraw();
                     }
@@ -1589,6 +1671,7 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
                     (self.surface.as_mut(), self.renderer.as_ref())
                 {
                     surface.refresh_capabilities(renderer);
+                    self.force_repaint = true;
                     if let Some(window) = &self.window {
                         window.request_redraw();
                     }
@@ -1633,7 +1716,7 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
             .unwrap_or_else(|| self.link.playback_speed());
         let master_seconds = audio
             .as_ref()
-            .map(|playback| playback.position_seconds())
+            .map(|playback| playback.pacing_position_seconds())
             .unwrap_or_else(|| self.link.fallback_seconds());
         let hidden = self.window.as_ref().is_some_and(|window| {
             window.is_minimized() == Some(true)
@@ -1676,6 +1759,7 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
             WindowWakeSchedule::Wait => event_loop.set_control_flow(ControlFlow::Wait),
             WindowWakeSchedule::WakeAt(deadline) => {
                 if deadline <= Instant::now() {
+                    self.scheduled_frame_redraw = true;
                     if let Some(window) = &self.window {
                         window.request_redraw();
                     }
@@ -1699,14 +1783,19 @@ pub fn run_player_window(
         .build()
         .map_err(|error| YtbError::Render(format!("winit event loop を作成できません: {error}")))?;
     event_loop.set_control_flow(ControlFlow::Wait);
-    let proxy = event_loop.create_proxy();
+    let wake_proxy = event_loop.create_proxy();
     link.set_wake_notify(Some(Arc::new(move || {
-        let _ = proxy.send_event(WindowUserEvent::Wake);
+        let _ = wake_proxy.send_event(WindowUserEvent::Wake);
+    })));
+    let frame_proxy = event_loop.create_proxy();
+    link.set_frame_wake_notify(Some(Arc::new(move || {
+        let _ = frame_proxy.send_event(WindowUserEvent::FrameArrived);
     })));
     let mut app = PlayerWindowApp::new(Arc::clone(&link), title, screen_index);
     let run_result = event_loop.run_app(&mut app);
     link.set_renderer_unavailable();
     link.set_wake_notify(None);
+    link.set_frame_wake_notify(None);
     run_result
         .map_err(|error| YtbError::Render(format!("winit event loop を実行できません: {error}")))?;
     if let Some(error) = app.init_error {
@@ -2023,5 +2112,57 @@ mod tests {
         link.set_playback(None, None, 0.0, 1.0, 1);
         link.set_speed(2.0);
         assert_eq!(link.playback_speed(), 2.0);
+    }
+
+    #[test]
+    fn v42_pace_003_redundant_present_guard_frame_arrival_routing_and_paused_step() {
+        // 予定起床由来かつ新規フレーム未到達かつ表示中フレームありのときのみ重複 Present を抑止する
+        assert!(should_skip_redundant_present(true, false, true, false));
+        // 新規フレーム到着・OS 再描画（scheduled_only=false）・フレーム未保持・クリア直後は描画を省略しない
+        assert!(!should_skip_redundant_present(true, true, true, false));
+        assert!(!should_skip_redundant_present(false, false, true, false));
+        assert!(!should_skip_redundant_present(true, false, false, false));
+        assert!(!should_skip_redundant_present(true, false, true, true));
+
+        // 一時停止中でも step_pending は即時起床になること
+        let now = Instant::now();
+        assert_eq!(
+            window_wake_schedule(now, false, true, None, 0.0, 1.0, 1.0 / 60.0),
+            WindowWakeSchedule::WakeAt(now)
+        );
+
+        // フレーム到着通知は frame_wake_notify へ分離配送され、wake_notify の強制再描画を誘発しないこと
+        let link = WindowPlaybackLink::new();
+        let wake_calls = Arc::new(AtomicU64::new(0));
+        let frame_calls = Arc::new(AtomicU64::new(0));
+        let session_calls = Arc::new(AtomicU64::new(0));
+        link.set_wake_notify(Some(Arc::new({
+            let c = Arc::clone(&wake_calls);
+            move || {
+                c.fetch_add(1, Ordering::SeqCst);
+            }
+        })));
+        link.set_frame_wake_notify(Some(Arc::new({
+            let c = Arc::clone(&frame_calls);
+            move || {
+                c.fetch_add(1, Ordering::SeqCst);
+            }
+        })));
+        link.set_session_notify(Some(Arc::new({
+            let c = Arc::clone(&session_calls);
+            move || {
+                c.fetch_add(1, Ordering::SeqCst);
+            }
+        })));
+
+        link.notify_frame_arrival();
+        assert_eq!(wake_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(frame_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(session_calls.load(Ordering::SeqCst), 1);
+
+        link.notify_wake();
+        assert_eq!(wake_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(frame_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(session_calls.load(Ordering::SeqCst), 2);
     }
 }

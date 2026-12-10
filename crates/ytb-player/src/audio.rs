@@ -100,6 +100,7 @@ impl PlaybackShared {
             .lock()
             .expect("playback control poisoned")
             .paused = paused;
+        self.clock.reset_interpolation();
     }
 
     pub fn set_volume(&self, volume: f64) {
@@ -114,6 +115,7 @@ impl PlaybackShared {
             .lock()
             .expect("playback control poisoned")
             .speed = speed;
+        self.clock.reset_interpolation();
     }
 
     pub fn request_stop(&self) {
@@ -136,6 +138,19 @@ impl PlaybackShared {
 
     pub fn position_seconds(&self) -> f64 {
         self.clock.position_seconds(self.track.duration)
+    }
+
+    /// 映像フレームペーシング向けに、直近の音声コールバックからの経過時間を
+    /// 上限付きで内挿した再生位置を返す。
+    pub fn pacing_position_seconds(&self) -> f64 {
+        let control = self.control();
+        self.clock.interpolated_position_seconds(
+            self.track.duration,
+            control.paused || control.stop,
+            self.is_seeking(),
+            self.is_eof(),
+            control.speed,
+        )
     }
 
     pub fn total_frames(&self) -> u64 {
@@ -174,6 +189,7 @@ impl PlaybackShared {
     pub fn begin_seek(&self) {
         self.seek_in_progress.store(true, Ordering::Release);
         self.seek_epoch.fetch_add(1, Ordering::AcqRel);
+        self.clock.reset_interpolation();
     }
 
     pub fn finish_seek(&self, seconds: f64) {
