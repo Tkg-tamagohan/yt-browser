@@ -1447,7 +1447,7 @@ impl PlayerWindowApp {
                     let timeline_generation = (
                         generation,
                         video.decode_generation(),
-                        video.transfer_epoch(),
+                        frame.transfer_epoch(),
                     );
                     let measured = self.renderer.as_ref().map(|r| {
                         r.measure_gpu_peak_nits_async(

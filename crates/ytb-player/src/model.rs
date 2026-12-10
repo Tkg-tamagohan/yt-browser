@@ -968,6 +968,7 @@ static NEXT_TIMED_FRAME_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 #[derive(Debug, Clone)]
 pub struct TimedYuv420Frame {
     frame_id: u64,
+    transfer_epoch: u64,
     pub pts_seconds: f64,
     pub frame: Yuv420Frame,
     measured_peak_nits: Arc<Mutex<Option<Option<f64>>>>,
@@ -978,6 +979,7 @@ impl TimedYuv420Frame {
         let frame_id = NEXT_TIMED_FRAME_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self {
             frame_id,
+            transfer_epoch: 0,
             pts_seconds,
             frame,
             measured_peak_nits: Arc::new(Mutex::new(None)),
@@ -987,6 +989,17 @@ impl TimedYuv420Frame {
     /// 非同期ピーク計測のフレーム識別子（clone 間で同一 ID を維持する）。
     pub fn frame_id(&self) -> u64 {
         self.frame_id
+    }
+
+    /// デコード時に確定した伝達特性エポックを設定する。
+    pub fn with_transfer_epoch(mut self, transfer_epoch: u64) -> Self {
+        self.transfer_epoch = transfer_epoch;
+        self
+    }
+
+    /// このフレームが属する伝達特性エポックを返す。
+    pub fn transfer_epoch(&self) -> u64 {
+        self.transfer_epoch
     }
 
     pub fn with_measured_peak(pts_seconds: f64, frame: Yuv420Frame, peak_nits: f64) -> Self {

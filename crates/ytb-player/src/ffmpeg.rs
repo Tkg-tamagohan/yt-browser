@@ -1007,8 +1007,39 @@ fn open_video_decoder(
 type FrameArrivalNotify = Arc<dyn Fn() + Send + Sync>;
 
 /// decode 済み映像フレームの有界キューと EOF 状態。
+struct VideoQueueState {
+    frames: VecDeque<TimedYuv420Frame>,
+    frame_metadata: std::collections::HashMap<u64, VideoColorMetadata>,
+}
+
+impl VideoQueueState {
+    fn new() -> Self {
+        Self {
+            frames: VecDeque::new(),
+            frame_metadata: std::collections::HashMap::new(),
+        }
+    }
+
+    fn clear_and_shrink(&mut self) {
+        self.frames.clear();
+        self.frame_metadata.clear();
+        if self.frames.capacity() > 8 {
+            self.frames.shrink_to(8);
+        }
+    }
+
+    fn take_metadata_for(&mut self, frame_id: u64, dropped: usize) -> Option<VideoColorMetadata> {
+        let meta = self.frame_metadata.remove(&frame_id);
+        if dropped > 0 && !self.frame_metadata.is_empty() {
+            self.frame_metadata
+                .retain(|id, _| self.frames.iter().any(|f| f.frame_id() == *id));
+        }
+        meta
+    }
+}
+
 pub struct VideoPlaybackShared {
-    queue: Mutex<VecDeque<TimedYuv420Frame>>,
+    queue: Mutex<VideoQueueState>,
     queue_space_available: Condvar,
     queue_bytes: AtomicU64,
     queue_capacity_frames: AtomicUsize,
@@ -1021,9 +1052,11 @@ pub struct VideoPlaybackShared {
     step_frame: Mutex<Option<TimedYuv420Frame>>,
     last_presented: Mutex<Option<TimedYuv420Frame>>,
     color_metadata: Mutex<VideoColorMetadata>,
+    decode_color_metadata: Mutex<VideoColorMetadata>,
     pixel_format: Mutex<&'static str>,
     decode_write: Mutex<u64>,
     transfer_epoch: AtomicU64,
+    decode_transfer_epoch: AtomicU64,
     hdr_compute_peak: AtomicBool,
     last_gpu_async_peak_nits: Mutex<Option<(u64, u64, f64)>>,
     frame_arrival_notify: Mutex<Option<FrameArrivalNotify>>,
@@ -1056,7 +1089,7 @@ impl VideoPlaybackShared {
         queue_capacity_frames: usize,
     ) -> Self {
         Self {
-            queue: Mutex::new(VecDeque::new()),
+            queue: Mutex::new(VideoQueueState::new()),
             queue_space_available: Condvar::new(),
             queue_bytes: AtomicU64::new(0),
             queue_capacity_frames: AtomicUsize::new(queue_capacity_frames.max(1)),
@@ -1069,9 +1102,11 @@ impl VideoPlaybackShared {
             step_frame: Mutex::new(None),
             last_presented: Mutex::new(None),
             color_metadata: Mutex::new(color_metadata),
+            decode_color_metadata: Mutex::new(color_metadata),
             pixel_format: Mutex::new("yuv420p"),
             decode_write: Mutex::new(0),
             transfer_epoch: AtomicU64::new(0),
+            decode_transfer_epoch: AtomicU64::new(0),
             hdr_compute_peak: AtomicBool::new(false),
             last_gpu_async_peak_nits: Mutex::new(None),
             frame_arrival_notify: Mutex::new(None),
@@ -1179,7 +1214,10 @@ impl VideoPlaybackShared {
                     .lock()
                     .expect("last gpu async peak nits poisoned")
                 {
-                    if recorded_gen == current_gen && recorded_epoch == current_epoch {
+                    if recorded_gen == current_gen
+                        && recorded_epoch == current_epoch
+                        && recorded_epoch == frame.transfer_epoch()
+                    {
                         return Some(nits);
                     }
                 }
@@ -1231,7 +1269,32 @@ impl VideoPlaybackShared {
         frame
     }
 
+    fn decode_color_metadata(&self) -> VideoColorMetadata {
+        *self
+            .decode_color_metadata
+            .lock()
+            .expect("decode video color metadata poisoned")
+    }
+
     fn update_color_metadata(&self, metadata: VideoColorMetadata) {
+        let decode_transfer_changed = {
+            let mut decode_current = self
+                .decode_color_metadata
+                .lock()
+                .expect("decode video color metadata poisoned");
+            let changed = decode_current.transfer != metadata.transfer;
+            *decode_current = metadata;
+            changed
+        };
+        let next_epoch = if decode_transfer_changed {
+            self.decode_transfer_epoch.fetch_add(1, Ordering::AcqRel) + 1
+        } else {
+            self.decode_transfer_epoch.load(Ordering::Acquire)
+        };
+        self.apply_presented_frame_metadata(metadata, next_epoch);
+    }
+
+    fn apply_presented_frame_metadata(&self, metadata: VideoColorMetadata, frame_epoch: u64) {
         let transfer_changed = {
             let mut current = self
                 .color_metadata
@@ -1241,13 +1304,39 @@ impl VideoPlaybackShared {
             *current = metadata;
             changed
         };
-        if transfer_changed {
-            self.transfer_epoch.fetch_add(1, Ordering::AcqRel);
+        let prev_epoch = self.transfer_epoch.swap(frame_epoch, Ordering::AcqRel);
+        if transfer_changed || prev_epoch != frame_epoch {
             *self
                 .last_gpu_async_peak_nits
                 .lock()
                 .expect("last gpu async peak nits poisoned") = None;
         }
+    }
+
+    /// デコード先行フレーム用の色メタデータと伝達特性エポックを確定する。
+    /// キューに残っている旧区間の表示フレームへ先走りしないよう、ここでは表示側
+    /// `color_metadata` / `transfer_epoch` を上書きせず、デコード側状態だけを進める。
+    fn assign_decode_frame_metadata_for_generation(
+        &self,
+        metadata: VideoColorMetadata,
+        generation: u64,
+    ) -> Option<u64> {
+        let _guard = self.decode_write_guard(generation)?;
+        let transfer_changed = {
+            let mut decode_current = self
+                .decode_color_metadata
+                .lock()
+                .expect("decode video color metadata poisoned");
+            let changed = decode_current.transfer != metadata.transfer;
+            *decode_current = metadata;
+            changed
+        };
+        let epoch = if transfer_changed {
+            self.decode_transfer_epoch.fetch_add(1, Ordering::AcqRel) + 1
+        } else {
+            self.decode_transfer_epoch.load(Ordering::Acquire)
+        };
+        Some(epoch)
     }
 
     pub(crate) fn decode_generation(&self) -> u64 {
@@ -1298,6 +1387,18 @@ impl VideoPlaybackShared {
             return;
         };
         self.push_frame(frame);
+    }
+
+    fn push_frame_with_metadata_for_generation(
+        &self,
+        frame: TimedYuv420Frame,
+        metadata: VideoColorMetadata,
+        generation: u64,
+    ) {
+        let Some(_guard) = self.decode_write_guard(generation) else {
+            return;
+        };
+        self.push_frame_with_metadata(frame, Some(metadata));
     }
 
     fn set_eof_for_generation(&self, generation: u64) {
@@ -1371,6 +1472,7 @@ impl VideoPlaybackShared {
             let queue = self.queue.lock().expect("video queue poisoned");
             (
                 queue
+                    .frames
                     .iter()
                     .filter(|frame| frame.pts_seconds <= target + tolerance)
                     .max_by(|a, b| {
@@ -1380,6 +1482,7 @@ impl VideoPlaybackShared {
                     })
                     .cloned(),
                 queue
+                    .frames
                     .iter()
                     .any(|frame| frame.pts_seconds > target + tolerance),
             )
@@ -1454,7 +1557,7 @@ impl VideoPlaybackShared {
         }
         {
             let queue = self.queue.lock().expect("video queue poisoned");
-            for frame in queue.iter() {
+            for frame in queue.frames.iter() {
                 consider(frame.pts_seconds);
             }
         }
@@ -1473,6 +1576,7 @@ impl VideoPlaybackShared {
         self.queue
             .lock()
             .expect("video queue poisoned")
+            .frames
             .front()
             .map(|frame| frame.pts_seconds)
     }
@@ -1495,7 +1599,11 @@ impl VideoPlaybackShared {
     }
 
     pub fn queue_len(&self) -> usize {
-        self.queue.lock().expect("video queue poisoned").len()
+        self.queue
+            .lock()
+            .expect("video queue poisoned")
+            .frames
+            .len()
     }
 
     pub fn is_eof(&self) -> bool {
@@ -1534,10 +1642,17 @@ impl VideoPlaybackShared {
             *self.last_presented.lock().expect("last presented poisoned") = Some(frame.clone());
             return Some(frame);
         }
-        let selection = {
+        let (selection, popped_meta) = {
             let mut queue = self.queue.lock().expect("video queue poisoned");
-            select_due_frame(&mut queue, master_seconds, self.params.frame_interval())
-        }?;
+            let selection = select_due_frame(
+                &mut queue.frames,
+                master_seconds,
+                self.params.frame_interval(),
+            )?;
+            let meta = queue
+                .take_metadata_for(selection.frame.frame_id(), selection.dropped_before_present);
+            (selection, meta)
+        };
         if selection.dropped_before_present > 0 {
             self.dropped_frames
                 .fetch_add(selection.dropped_before_present as u64, Ordering::AcqRel);
@@ -1545,6 +1660,9 @@ impl VideoPlaybackShared {
         let frame_bytes = selection.frame.frame.plane_bytes();
         self.release_queue_bytes(frame_bytes * (selection.dropped_before_present + 1));
         self.queue_space_available.notify_all();
+        if let Some(meta) = popped_meta {
+            self.apply_presented_frame_metadata(meta, selection.frame.transfer_epoch());
+        }
         let frame = self.prepare_display_frame(selection.frame);
         *self.last_presented.lock().expect("last presented poisoned") = Some(frame.clone());
         Some(frame)
@@ -1560,14 +1678,25 @@ impl VideoPlaybackShared {
     /// 前進コマ送り用に、既にデコード済みの次フレームを queue から取り出す。
     /// 取得できた場合は demux/decoder へ一切制御を送らない。
     pub fn take_forward_step_frame(&self, target_seconds: f64) -> Option<TimedYuv420Frame> {
-        let selection = {
+        let (selection, popped_meta) = {
             let mut queue = self.queue.lock().expect("video queue poisoned");
-            select_due_frame(&mut queue, target_seconds, self.params.frame_interval())
+            let selection = select_due_frame(
+                &mut queue.frames,
+                target_seconds,
+                self.params.frame_interval(),
+            );
+            let meta = selection.as_ref().and_then(|sel| {
+                queue.take_metadata_for(sel.frame.frame_id(), sel.dropped_before_present)
+            });
+            (selection, meta)
         };
         if let Some(selection) = &selection {
             let frame_bytes = selection.frame.frame.plane_bytes();
             self.release_queue_bytes(frame_bytes * (selection.dropped_before_present + 1));
             self.queue_space_available.notify_all();
+            if let Some(meta) = popped_meta {
+                self.apply_presented_frame_metadata(meta, selection.frame.transfer_epoch());
+            }
         }
         selection.map(|selection| selection.frame)
     }
@@ -1586,10 +1715,7 @@ impl VideoPlaybackShared {
     pub fn clear_queue_keep_cache(&self) {
         {
             let mut queue = self.queue.lock().expect("video queue poisoned");
-            queue.clear();
-            if queue.capacity() > 8 {
-                queue.shrink_to(8);
-            }
+            queue.clear_and_shrink();
         }
         self.queue_bytes.store(0, Ordering::Release);
         self.queue_space_available.notify_all();
@@ -1599,11 +1725,26 @@ impl VideoPlaybackShared {
             .last_gpu_async_peak_nits
             .lock()
             .expect("last gpu async peak nits poisoned") = None;
+        let presented_meta = self.color_metadata();
+        *self
+            .decode_color_metadata
+            .lock()
+            .expect("decode video color metadata poisoned") = presented_meta;
+        self.decode_transfer_epoch
+            .store(self.transfer_epoch(), Ordering::Release);
         self.eof_reached.store(false, Ordering::Release);
         *self.error.lock().expect("video error poisoned") = None;
     }
 
     fn push_frame(&self, frame: TimedYuv420Frame) {
+        self.push_frame_with_metadata(frame, None);
+    }
+
+    fn push_frame_with_metadata(
+        &self,
+        frame: TimedYuv420Frame,
+        metadata: Option<VideoColorMetadata>,
+    ) {
         self.set_pixel_format(frame.frame.pixel_format_name());
         self.queue_bytes
             .fetch_add(frame.frame.plane_bytes() as u64, Ordering::AcqRel);
@@ -1613,13 +1754,28 @@ impl VideoPlaybackShared {
                 .expect("frame cache poisoned")
                 .push(frame.clone());
         }
+        let frame_id = frame.frame_id();
+        let frame_epoch = frame.transfer_epoch();
         let woke_empty_queue = {
             let mut queue = self.queue.lock().expect("video queue poisoned");
-            let was_empty = queue.is_empty();
-            queue.push_back(frame);
+            let was_empty = queue.frames.is_empty();
+            if let Some(meta) = metadata {
+                queue.frame_metadata.insert(frame_id, meta);
+            }
+            queue.frames.push_back(frame);
             was_empty
         };
         if woke_empty_queue {
+            if let Some(meta) = metadata {
+                let not_presented_yet = self
+                    .last_presented
+                    .lock()
+                    .expect("last presented poisoned")
+                    .is_none();
+                if not_presented_yet {
+                    self.apply_presented_frame_metadata(meta, frame_epoch);
+                }
+            }
             self.notify_frame_arrival();
         }
     }
@@ -1627,10 +1783,7 @@ impl VideoPlaybackShared {
     fn clear(&self) {
         {
             let mut queue = self.queue.lock().expect("video queue poisoned");
-            queue.clear();
-            if queue.capacity() > 8 {
-                queue.shrink_to(8);
-            }
+            queue.clear_and_shrink();
         }
         self.queue_bytes.store(0, Ordering::Release);
         self.queue_space_available.notify_all();
@@ -1644,6 +1797,13 @@ impl VideoPlaybackShared {
             .last_gpu_async_peak_nits
             .lock()
             .expect("last gpu async peak nits poisoned") = None;
+        let presented_meta = self.color_metadata();
+        *self
+            .decode_color_metadata
+            .lock()
+            .expect("decode video color metadata poisoned") = presented_meta;
+        self.decode_transfer_epoch
+            .store(self.transfer_epoch(), Ordering::Release);
         self.eof_reached.store(false, Ordering::Release);
         *self.error.lock().expect("video error poisoned") = None;
     }
@@ -2230,17 +2390,19 @@ fn run_video_decoder(
                                                 false,
                                             )? {
                                                 hardware_output_started = true;
-                                                let prior = shared.color_metadata();
-                                                if raw.metadata != prior {
-                                                    shared.update_color_metadata_for_generation(
+                                                if let Some(frame_epoch) = shared
+                                                    .assign_decode_frame_metadata_for_generation(
+                                                        raw.metadata,
+                                                        generation,
+                                                    )
+                                                {
+                                                    shared.push_frame_with_metadata_for_generation(
+                                                        TimedYuv420Frame::new(raw.pts_seconds, yuv)
+                                                            .with_transfer_epoch(frame_epoch),
                                                         raw.metadata,
                                                         generation,
                                                     );
                                                 }
-                                                shared.push_frame_for_generation(
-                                                    TimedYuv420Frame::new(raw.pts_seconds, yuv),
-                                                    generation,
-                                                );
                                             }
                                         }
                                     } else if seek_edge.latest_skipped.is_some()
@@ -2570,7 +2732,7 @@ fn drain_video_frames(
                 {
                     continue;
                 }
-                let prior_metadata = shared.color_metadata();
+                let prior_metadata = shared.decode_color_metadata();
                 let mut frame_metadata = color_metadata_from_frame(&decoded, prior_metadata);
                 let (mastering, max_cll, max_fall) = frame_hdr_side_data(&decoded);
                 frame_metadata.merge_side_data(mastering, max_cll, max_fall);
@@ -2638,14 +2800,15 @@ fn drain_video_frames(
                 if cancel.load(Ordering::Acquire) {
                     return Ok(());
                 }
-                if frame_metadata != prior_metadata {
-                    shared.update_color_metadata_for_generation(frame_metadata, generation);
-                }
-                if cancel.load(Ordering::Acquire) {
-                    return Ok(());
-                }
-                let timed_frame = TimedYuv420Frame::new(pts_seconds, yuv);
                 if will_skip_before_start {
+                    if frame_metadata != prior_metadata {
+                        shared.update_color_metadata_for_generation(frame_metadata, generation);
+                    }
+                    if cancel.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    let timed_frame = TimedYuv420Frame::new(pts_seconds, yuv)
+                        .with_transfer_epoch(shared.transfer_epoch());
                     if cache_leading_frames {
                         let params = shared.params();
                         let frame_bytes =
@@ -2677,7 +2840,18 @@ fn drain_video_frames(
                 if cancel.load(Ordering::Acquire) {
                     return Ok(());
                 }
-                shared.push_frame_for_generation(timed_frame, generation);
+                let Some(frame_epoch) =
+                    shared.assign_decode_frame_metadata_for_generation(frame_metadata, generation)
+                else {
+                    return Ok(());
+                };
+                let timed_frame =
+                    TimedYuv420Frame::new(pts_seconds, yuv).with_transfer_epoch(frame_epoch);
+                shared.push_frame_with_metadata_for_generation(
+                    timed_frame,
+                    frame_metadata,
+                    generation,
+                );
                 seek_edge.pushed_any = true;
                 // 最初の表示フレームを投入済みのため、シーク境界用の一時保持を即時解放する。
                 seek_edge.latest_skipped = None;
@@ -2733,7 +2907,7 @@ fn wait_for_queue_space(shared: &Arc<VideoPlaybackShared>, cancel: &Arc<AtomicBo
         if cancel.load(Ordering::Acquire) {
             return false;
         }
-        if queue.len() < shared.queue_capacity_frames() {
+        if queue.frames.len() < shared.queue_capacity_frames() {
             return true;
         }
         let (next_guard, _) = shared
@@ -3416,6 +3590,14 @@ mod tests {
         assert_eq!(shared.measured_peak_nits(), None);
 
         // 新しい HDR 区間で再計測された値のみが返ること
+        shared.push_frame(
+            TimedYuv420Frame::new(
+                1.0,
+                Yuv420Frame::new_gpu(1920, 1080, 10, 1, 1, true, Arc::new(DummyGpuZeroCopyHandle)),
+            )
+            .with_transfer_epoch(epoch_hdr2),
+        );
+        let _due2 = shared.take_due_frame(1.0).expect("hdr2 frame");
         shared.record_gpu_async_peak_nits(gen0, epoch_hdr2, 420.0);
         assert_eq!(shared.measured_peak_nits(), Some(420.0));
 
@@ -3423,5 +3605,94 @@ mod tests {
         shared.update_color_metadata_for_generation(hlg_meta, gen0);
         assert_eq!(shared.transfer_epoch(), epoch_hdr2 + 1);
         assert_eq!(shared.measured_peak_nits(), None);
+    }
+
+    #[test]
+    fn v42_zc_013_queued_pq_frame_keeps_epoch_and_peak_when_decoder_advances_to_hlg() {
+        let pq_meta = VideoColorMetadata {
+            color_space: YuvColorSpace::Bt2020,
+            transfer: HdrTransfer::Pq,
+            ..VideoColorMetadata::default()
+        };
+        let hlg_meta = VideoColorMetadata {
+            color_space: YuvColorSpace::Bt2020,
+            transfer: HdrTransfer::Hlg,
+            ..VideoColorMetadata::default()
+        };
+        let shared = VideoPlaybackShared::new(
+            VideoParams {
+                width: 1920,
+                height: 1080,
+                fps: 60.0,
+                sar_num: 1,
+                sar_den: 1,
+            },
+            pq_meta,
+        );
+        shared.set_hdr_compute_peak(true);
+        let gen0 = shared.decode_generation();
+
+        // デコーダが PQ フレーム 1・2 を先行投入
+        let ep_pq1 = shared
+            .assign_decode_frame_metadata_for_generation(pq_meta, gen0)
+            .expect("pq1 epoch");
+        let pq1 = TimedYuv420Frame::new(
+            0.0,
+            Yuv420Frame::new_gpu(1920, 1080, 10, 1, 1, true, Arc::new(DummyGpuZeroCopyHandle)),
+        )
+        .with_transfer_epoch(ep_pq1);
+        shared.push_frame_with_metadata_for_generation(pq1, pq_meta, gen0);
+
+        let ep_pq2 = shared
+            .assign_decode_frame_metadata_for_generation(pq_meta, gen0)
+            .expect("pq2 epoch");
+        assert_eq!(ep_pq1, ep_pq2);
+        let pq2 = TimedYuv420Frame::new(
+            0.016,
+            Yuv420Frame::new_gpu(1920, 1080, 10, 1, 1, true, Arc::new(DummyGpuZeroCopyHandle)),
+        )
+        .with_transfer_epoch(ep_pq2);
+        shared.push_frame_with_metadata_for_generation(pq2, pq_meta, gen0);
+
+        // 表示側が PQ1 を提示し、PQ 区間のピーク 700.0 nit を記録
+        let due_pq1 = shared.take_due_frame(0.0).expect("due pq1");
+        assert_eq!(due_pq1.transfer_epoch(), ep_pq1);
+        assert_eq!(shared.color_metadata().transfer, HdrTransfer::Pq);
+        shared.record_gpu_async_peak_nits(gen0, due_pq1.transfer_epoch(), 700.0);
+        assert_eq!(shared.measured_peak_nits(), Some(700.0));
+
+        // デコーダが先行して HLG フレーム 3 をデコード・投入しても、
+        // キューに PQ2 が残っている間は表示側のメタデータ・エポック・PQ ピークが維持されること
+        let ep_hlg = shared
+            .assign_decode_frame_metadata_for_generation(hlg_meta, gen0)
+            .expect("hlg epoch");
+        assert_eq!(ep_hlg, ep_pq1 + 1);
+        let hlg3 = TimedYuv420Frame::new(
+            0.033,
+            Yuv420Frame::new_gpu(1920, 1080, 10, 1, 1, true, Arc::new(DummyGpuZeroCopyHandle)),
+        )
+        .with_transfer_epoch(ep_hlg);
+        shared.push_frame_with_metadata_for_generation(hlg3, hlg_meta, gen0);
+
+        // 最後の PQ フレーム（PQ2）の描画までは PQ メタデータ・PQ エポック・700.0 nit が維持されること
+        let due_pq2 = shared.take_due_frame(0.016).expect("due pq2");
+        assert_eq!(due_pq2.transfer_epoch(), ep_pq1);
+        assert_eq!(shared.color_metadata().transfer, HdrTransfer::Pq);
+        assert_eq!(shared.transfer_epoch(), ep_pq1);
+        assert_eq!(shared.measured_peak_nits(), Some(700.0));
+
+        // 最初の HLG フレーム（HLG3）の描画に切り替わった時点で初めて HLG メタデータ・新エポックへ移行し、
+        // PQ 区間の 700.0 nit が引き継がれず、PQ エポックからの遅延記録も拒否されること
+        let due_hlg3 = shared.take_due_frame(0.033).expect("due hlg3");
+        assert_eq!(due_hlg3.transfer_epoch(), ep_hlg);
+        assert_eq!(shared.color_metadata().transfer, HdrTransfer::Hlg);
+        assert_eq!(shared.transfer_epoch(), ep_hlg);
+        assert_eq!(shared.measured_peak_nits(), None);
+        shared.record_gpu_async_peak_nits(gen0, due_pq2.transfer_epoch(), 700.0);
+        assert_eq!(shared.measured_peak_nits(), None);
+
+        // HLG エポック自身の計測値のみが受理されること
+        shared.record_gpu_async_peak_nits(gen0, due_hlg3.transfer_epoch(), 180.0);
+        assert_eq!(shared.measured_peak_nits(), Some(180.0));
     }
 }
