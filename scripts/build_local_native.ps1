@@ -1,0 +1,131 @@
+﻿<#
+.SYNOPSIS
+ローカル端末特化（-C target-cpu=native + release-local + 任意 PGO）で
+ytb-gpui（yt-browser）と ytb-player をビルドする補助スクリプト。
+
+.DESCRIPTION
+公開リリース・CI 用の [profile.release]（汎用 x86-64・M1 20 MiB 制約）を変更せず、
+ローカル実機向けに opt-level=3 / lto="fat" / -C target-cpu=native で最適化する。
+-PgoDataDir を指定すると PGO（-C profile-use）を有効化し、
+-PgoGenerate を指定すると計測用バイナリ（-C profile-generate）を出力する。
+#>
+
+[CmdletBinding()]
+param(
+    [switch]$PgoGenerate,
+    [string]$PgoDataDir = "",
+    [string]$FfmpegDir = "",
+    [string]$LibclangPath = ""
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+$RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
+$savedEnv = @{
+    FFMPEG_DIR              = $env:FFMPEG_DIR
+    PATH                    = $env:PATH
+    LIBCLANG_PATH           = $env:LIBCLANG_PATH
+    RUSTFLAGS               = $env:RUSTFLAGS
+    CARGO_ENCODED_RUSTFLAGS = $env:CARGO_ENCODED_RUSTFLAGS
+}
+
+function Find-LlvmProfdata {
+    $cmd = Get-Command llvm-profdata -ErrorAction SilentlyContinue
+    if ($cmd) {
+        return $cmd.Source
+    }
+    $sysroot = (& rustc --print sysroot).Trim()
+    if ($sysroot) {
+        $candidates = @(Get-ChildItem -Path (Join-Path $sysroot "lib\rustlib") -Filter "llvm-profdata.exe" -Recurse -ErrorAction SilentlyContinue)
+        if ($candidates.Count -gt 0) {
+            return $candidates[0].FullName
+        }
+    }
+    foreach ($dir in @("C:\Program Files\LLVM\bin", "$env:LOCALAPPDATA\Programs\LLVM\bin")) {
+        $candidate = Join-Path $dir "llvm-profdata.exe"
+        if (Test-Path $candidate) {
+            return $candidate
+        }
+    }
+    throw "llvm-profdata が見つかりません。rustup component add llvm-tools または LLVM のインストールが必要です。"
+}
+
+Push-Location $RepoRoot
+try {
+    if (-not $FfmpegDir) {
+        $defaultFfmpeg = Join-Path $RepoRoot ".ffmpeg-cache\windows\ffmpeg"
+        if (Test-Path $defaultFfmpeg) {
+            $FfmpegDir = (Resolve-Path $defaultFfmpeg).Path
+        }
+    }
+    if ($FfmpegDir) {
+        $env:FFMPEG_DIR = $FfmpegDir
+        $env:PATH = "$FfmpegDir\bin;$env:PATH"
+    }
+    if ($LibclangPath) {
+        $env:LIBCLANG_PATH = $LibclangPath
+    } elseif (-not $env:LIBCLANG_PATH) {
+        foreach ($candidate in @(
+            "C:\Program Files\LLVM\bin",
+            "$env:LOCALAPPDATA\Programs\LLVM\bin"
+        )) {
+            if (Test-Path (Join-Path $candidate "libclang.dll")) {
+                $env:LIBCLANG_PATH = $candidate
+                break
+            }
+        }
+    }
+
+    $flags = @("-C", "target-cpu=native")
+    if ($PgoGenerate) {
+        $genDir = if ($PgoDataDir) { $PgoDataDir } else { Join-Path $RepoRoot "target\pgo-data" }
+        New-Item -ItemType Directory -Force $genDir | Out-Null
+        $flags += @("-C", "profile-generate=$genDir")
+        Write-Host "[build_local_native] PGO generate mode: $genDir"
+    } elseif ($PgoDataDir) {
+        if (-not (Test-Path $PgoDataDir)) {
+            throw "PGO プロファイルが見つかりません: $PgoDataDir"
+        }
+        $resolvedPgo = (Resolve-Path $PgoDataDir).Path
+        $profdataPath = $resolvedPgo
+        if (Test-Path $resolvedPgo -PathType Container) {
+            $profrawFiles = @(Get-ChildItem -Path $resolvedPgo -Filter "*.profraw" -File)
+            if ($profrawFiles.Count -eq 0) {
+                throw "PGO ディレクトリに *.profraw が見つかりません: $resolvedPgo"
+            }
+            $profdataPath = Join-Path $resolvedPgo "merged.profdata"
+            $llvmProfdata = Find-LlvmProfdata
+            Write-Host "[build_local_native] llvm-profdata merge -> $profdataPath ($($profrawFiles.Count) files)"
+            & $llvmProfdata merge -o $profdataPath @($profrawFiles | ForEach-Object { $_.FullName })
+            if ($LASTEXITCODE -ne 0) {
+                throw "llvm-profdata merge が終了コード $LASTEXITCODE で失敗しました。"
+            }
+        }
+        $flags += @("-C", "profile-use=$profdataPath", "-C", "llvm-args=-pgo-warn-missing-function")
+        Write-Host "[build_local_native] PGO use mode: $profdataPath"
+    }
+
+    # パスに空白が含まれても破損しないよう CARGO_ENCODED_RUSTFLAGS（0x1f 区切り）を使用する。
+    Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+    $env:CARGO_ENCODED_RUSTFLAGS = ($flags -join [char]0x1f)
+    Write-Host "[build_local_native] CARGO_ENCODED_RUSTFLAGS=$($flags -join ' ')"
+
+    & cargo build --profile release-local --locked -p ytb-player -p ytb-gpui
+    if ($LASTEXITCODE -ne 0) {
+        throw "cargo build --profile release-local が終了コード $LASTEXITCODE で失敗しました。"
+    }
+
+    Write-Host "[build_local_native] ビルド完了:"
+    Write-Host "  target\release-local\yt-browser.exe"
+    Write-Host "  target\release-local\ytb-player.exe"
+} finally {
+    foreach ($key in $savedEnv.Keys) {
+        if ($null -eq $savedEnv[$key]) {
+            Remove-Item "Env:$key" -ErrorAction SilentlyContinue
+        } else {
+            Set-Item "Env:$key" $savedEnv[$key]
+        }
+    }
+    Pop-Location
+}

@@ -307,9 +307,11 @@ class TestCiChanges(unittest.TestCase):
 
     def test_sc01_player_test_subset_mapping_and_coverage(self) -> None:
         """SC-01: ytb-player のモジュール→結合テスト決定論的写像と実ファイル網羅。"""
-        # 実リポジトリの全 19 src モジュールと全 11 tests ファイルが写像表で網羅されていること
+        # 実リポジトリの全 src モジュール（*.rs および */mod.rs）と全結合テストが写像表で網羅されていること
         src_mods = {
             p.stem for p in (REPO_ROOT / "crates/ytb-player/src").glob("*.rs")
+        } | {
+            p.parent.name for p in (REPO_ROOT / "crates/ytb-player/src").glob("*/mod.rs")
         }
         mapped_mods = set(ci_changes.PLAYER_FULL_MODULES) | set(
             ci_changes.PLAYER_DOMAIN_TESTS

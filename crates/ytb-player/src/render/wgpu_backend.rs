@@ -1,12 +1,23 @@
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::num::NonZeroU32;
-use std::sync::mpsc;
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex};
 
 use crate::error::YtbError;
-use crate::hdr::{HdrSurfaceOutput, ToneMapping, VideoColorMetadata};
+use crate::hdr::RenderTargetFormat;
 use crate::model::{RgbaFrame, Yuv420Frame};
+
+use super::{aspect_viewport, plane_bytes_for_upload, RenderColorOptions, SurfaceDrawResult};
+
+fn render_target_format_to_wgpu(format: RenderTargetFormat) -> wgpu::TextureFormat {
+    match format {
+        RenderTargetFormat::Bgra8Unorm => wgpu::TextureFormat::Bgra8Unorm,
+        RenderTargetFormat::Bgra8UnormSrgb => wgpu::TextureFormat::Bgra8UnormSrgb,
+        RenderTargetFormat::Rgba8Unorm => wgpu::TextureFormat::Rgba8Unorm,
+        RenderTargetFormat::Rgba8UnormSrgb => wgpu::TextureFormat::Rgba8UnormSrgb,
+        RenderTargetFormat::Rgb10a2Unorm => wgpu::TextureFormat::Rgb10a2Unorm,
+        RenderTargetFormat::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
+    }
+}
 
 const SHADER: &str = r#"
 struct VertexOutput {
@@ -434,80 +445,6 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// 1 フレームの色変換設定。
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct RenderColorOptions {
-    pub metadata: VideoColorMetadata,
-    pub tone_mapping: ToneMapping,
-    pub hdr_compute_peak: bool,
-    pub measured_peak_nits: Option<f64>,
-    pub surface_output: Option<HdrSurfaceOutput>,
-    pub sdr_output_is_srgb: bool,
-}
-
-impl Default for RenderColorOptions {
-    fn default() -> Self {
-        Self {
-            metadata: VideoColorMetadata::default(),
-            tone_mapping: ToneMapping::Clip,
-            hdr_compute_peak: false,
-            measured_peak_nits: None,
-            surface_output: None,
-            sdr_output_is_srgb: false,
-        }
-    }
-}
-
-impl RenderColorOptions {
-    fn source_peak_nits(&self) -> f64 {
-        let measured = self
-            .measured_peak_nits
-            .filter(|value| self.hdr_compute_peak && value.is_finite() && *value > 0.0);
-        measured
-            .or_else(|| self.metadata.metadata_peak_nits())
-            .filter(|value| value.is_finite() && *value > 0.0)
-            .unwrap_or(1000.0)
-    }
-
-    fn uniform_bytes(
-        &self,
-        bit_depth: u8,
-        sample_scale: f32,
-        plane_layout: crate::model::Yuv420PlaneLayout,
-    ) -> [u8; 48] {
-        let mut out = [0_u8; 48];
-        for (offset, value) in [
-            self.metadata.matrix_kind(),
-            self.metadata.transfer_kind(),
-            self.tone_mapping.shader_kind(),
-            self.surface_output.map_or_else(
-                || u32::from(self.sdr_output_is_srgb),
-                HdrSurfaceOutput::shader_kind,
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            out[offset * 4..offset * 4 + 4].copy_from_slice(&value.to_ne_bytes());
-        }
-        out[16..20].copy_from_slice(&(self.source_peak_nits() as f32).to_ne_bytes());
-        out[20..24].copy_from_slice(&100.0_f32.to_ne_bytes());
-        out[24..28].copy_from_slice(
-            &(u32::from(self.metadata.range == crate::hdr::VideoColorRange::Full)).to_ne_bytes(),
-        );
-        out[28..32].copy_from_slice(&(u32::from(bit_depth)).to_ne_bytes());
-        out[32..36].copy_from_slice(&sample_scale.to_ne_bytes());
-        out[36..40].copy_from_slice(
-            &match plane_layout {
-                crate::model::Yuv420PlaneLayout::Planar3 => 0_u32,
-                crate::model::Yuv420PlaneLayout::SemiPlanar2 => 1_u32,
-            }
-            .to_ne_bytes(),
-        );
-        out
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct PlaneResourceKey {
     width: u32,
@@ -521,6 +458,7 @@ struct PlaneResources {
     u_texture: wgpu::Texture,
     v_texture: Option<wgpu::Texture>,
     uniform_buffer: wgpu::Buffer,
+    last_uniform_bytes: Option<[u8; 48]>,
     bind_group: wgpu::BindGroup,
     uploaded_frame_id: Option<u64>,
     texture_uploads: u64,
@@ -550,7 +488,7 @@ impl GpuYuvRenderer {
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
         let options = |force_fallback_adapter| wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
+            power_preference: wgpu::PowerPreference::None,
             force_fallback_adapter,
             compatible_surface: None,
             apply_limit_buckets: false,
@@ -584,7 +522,7 @@ impl GpuYuvRenderer {
         surface: &wgpu::Surface<'_>,
     ) -> Result<(Self, wgpu::SurfaceCapabilities), YtbError> {
         let options = |force_fallback_adapter| wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
+            power_preference: wgpu::PowerPreference::None,
             force_fallback_adapter,
             compatible_surface: Some(surface),
             apply_limit_buckets: false,
@@ -610,6 +548,7 @@ impl GpuYuvRenderer {
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("ytb-player-video-device"),
                 required_features: adapter.features() & wgpu::Features::TEXTURE_FORMAT_16BIT_NORM,
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
                 ..Default::default()
             })
             .await
@@ -649,6 +588,24 @@ impl GpuYuvRenderer {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn plane_cache_len(&self) -> usize {
+        self.plane_resources
+            .lock()
+            .expect("plane resource cache poisoned")
+            .len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn total_texture_uploads(&self) -> u64 {
+        self.plane_resources
+            .lock()
+            .expect("plane resource cache poisoned")
+            .values()
+            .map(|entry| entry.texture_uploads)
+            .sum()
+    }
+
     pub fn device(&self) -> &wgpu::Device {
         &self.device
     }
@@ -669,7 +626,7 @@ impl GpuYuvRenderer {
         options: &RenderColorOptions,
     ) -> Result<RgbaFrame, YtbError> {
         let (width, height, pixels) =
-            self.render_offscreen_raw(frame, options, wgpu::TextureFormat::Rgba8Unorm)?;
+            self.render_offscreen_raw(frame, options, RenderTargetFormat::Rgba8Unorm)?;
         Ok(RgbaFrame {
             width,
             height,
@@ -677,25 +634,26 @@ impl GpuYuvRenderer {
         })
     }
 
-    fn render_offscreen_raw(
+    pub(super) fn render_offscreen_raw(
         &self,
         frame: &Yuv420Frame,
         options: &RenderColorOptions,
-        format: wgpu::TextureFormat,
+        format: RenderTargetFormat,
     ) -> Result<(u32, u32, Vec<u8>), YtbError> {
         self.render_offscreen_raw_viewport(frame, options, format, frame.width, frame.height, None)
     }
 
-    fn render_offscreen_raw_viewport(
+    pub(super) fn render_offscreen_raw_viewport(
         &self,
         frame: &Yuv420Frame,
         options: &RenderColorOptions,
-        format: wgpu::TextureFormat,
+        format: RenderTargetFormat,
         output_width: u32,
         output_height: u32,
         viewport: Option<(f32, f32, f32, f32)>,
     ) -> Result<(u32, u32, Vec<u8>), YtbError> {
         frame.validate()?;
+        let format = render_target_format_to_wgpu(format);
         let bytes_per_pixel = match format {
             wgpu::TextureFormat::Rgba8Unorm => 4,
             wgpu::TextureFormat::Rgba16Float => 8,
@@ -1024,6 +982,7 @@ impl GpuYuvRenderer {
                     u_texture,
                     v_texture,
                     uniform_buffer,
+                    last_uniform_bytes: None,
                     bind_group,
                     uploaded_frame_id: None,
                     texture_uploads: 0,
@@ -1035,11 +994,13 @@ impl GpuYuvRenderer {
             .expect("plane resources は直前に初期化されていること");
         let effective_bit_depth = if use_16bit { frame.bit_depth } else { 8 };
         let sample_scale = if use_16bit { frame.sample_scale() } else { 1.0 };
-        self.queue.write_buffer(
-            &resources.uniform_buffer,
-            0,
-            &options.uniform_bytes(effective_bit_depth, sample_scale, frame.plane_layout),
-        );
+        let uniform_bytes =
+            options.uniform_bytes(effective_bit_depth, sample_scale, frame.plane_layout);
+        if resources.last_uniform_bytes != Some(uniform_bytes) {
+            self.queue
+                .write_buffer(&resources.uniform_buffer, 0, &uniform_bytes);
+            resources.last_uniform_bytes = Some(uniform_bytes);
+        }
         let should_upload = if frame.frame_id == 0 {
             true
         } else {
@@ -1166,51 +1127,6 @@ impl GpuYuvRenderer {
     }
 }
 
-/// surface への描画結果。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SurfaceDrawResult {
-    Presented,
-    Skipped,
-    Outdated,
-    Lost,
-    Failed(String),
-}
-
-/// YUV420P フレームを wgpu オフスクリーンテクスチャで RGBA8 へ変換する。
-pub fn render_yuv420_offscreen(frame: &Yuv420Frame) -> Result<RgbaFrame, YtbError> {
-    GpuYuvRenderer::new_headless()?.render_offscreen(frame)
-}
-
-/// 表面寸法と映像 DAR から中央配置の viewport を求める。
-pub fn aspect_viewport(
-    surface_width: u32,
-    surface_height: u32,
-    display_aspect_ratio: f64,
-) -> Option<(f32, f32, f32, f32)> {
-    if surface_width == 0
-        || surface_height == 0
-        || !display_aspect_ratio.is_finite()
-        || display_aspect_ratio <= 0.0
-    {
-        return None;
-    }
-    let surface_width_f = f64::from(surface_width);
-    let surface_height_f = f64::from(surface_height);
-    let surface_aspect = surface_width_f / surface_height_f;
-    let (width, height) = if surface_aspect > display_aspect_ratio {
-        (surface_height_f * display_aspect_ratio, surface_height_f)
-    } else {
-        (surface_width_f, surface_width_f / display_aspect_ratio)
-    };
-    let width = width.clamp(1.0, surface_width_f);
-    let height = height.clamp(1.0, surface_height_f);
-    let x = ((surface_width_f - width) / 2.0).max(0.0) as f32;
-    let y = ((surface_height_f - height) / 2.0).max(0.0) as f32;
-    let width = (width as f32).min(surface_width as f32 - x);
-    let height = (height as f32).min(surface_height as f32 - y);
-    Some((x, y, width, height))
-}
-
 fn encode_draw(
     encoder: &mut wgpu::CommandEncoder,
     output_view: &wgpu::TextureView,
@@ -1241,35 +1157,6 @@ fn encode_draw(
         pass.set_viewport(x, y, width, height, 0.0, 1.0);
     }
     pass.draw(0..3, 0..1);
-}
-
-fn plane_bytes_for_upload<'a>(
-    plane: &'a [u8],
-    bit_depth: u8,
-    upper_aligned: bool,
-    use_16bit: bool,
-) -> Cow<'a, [u8]> {
-    if bit_depth > 8 && !use_16bit {
-        Cow::Owned(high_bit_plane_to8(plane, bit_depth, upper_aligned))
-    } else {
-        Cow::Borrowed(plane)
-    }
-}
-
-fn high_bit_plane_to8(plane: &[u8], bit_depth: u8, upper_aligned: bool) -> Vec<u8> {
-    let bit_depth = bit_depth.clamp(9, 16);
-    let max_code = (1_u32 << u32::from(bit_depth)) - 1;
-    let shift = 16 - bit_depth;
-    plane
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|bytes| {
-            let raw = u32::from(u16::from_le_bytes([bytes[0], bytes[1]]));
-            let code = if upper_aligned { raw >> shift } else { raw };
-            ((code * 255 + max_code / 2) / max_code) as u8
-        })
-        .collect()
 }
 
 fn create_plane_texture(
@@ -1356,389 +1243,5 @@ fn uniform_layout_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
             min_binding_size: None,
         },
         count: None::<NonZeroU32>,
-    }
-}
-
-/// RGBA8 フレームを PNG として保存する。
-pub fn write_png(frame: &RgbaFrame, path: &std::path::Path) -> Result<(), YtbError> {
-    let file = std::fs::File::create(path)?;
-    let writer = std::io::BufWriter::new(file);
-    let mut encoder = png::Encoder::new(writer, frame.width, frame.height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder
-        .write_header()
-        .map_err(|e| YtbError::Render(format!("PNG header を書けません: {e}")))?;
-    writer
-        .write_image_data(&frame.pixels)
-        .map_err(|e| YtbError::Render(format!("PNG データを書けません: {e}")))?;
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Mutex;
-
-    static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    #[test]
-    fn rejects_zero_dimension_frame_before_creating_texture() {
-        let frame = Yuv420Frame::new_planar(0, 0, 8, 1, 1, false, vec![], vec![], vec![]);
-        assert!(render_yuv420_offscreen(&frame).is_err());
-    }
-
-    #[test]
-    fn p8_hw_010_gpu_uniform_carries_effective_bit_depth() {
-        let options = RenderColorOptions::default();
-        assert_eq!(
-            options.uniform_bytes(10, 1.0, crate::model::Yuv420PlaneLayout::Planar3)[28..32],
-            10_u32.to_ne_bytes()
-        );
-        assert_eq!(
-            options.uniform_bytes(8, 1.0, crate::model::Yuv420PlaneLayout::Planar3)[28..32],
-            8_u32.to_ne_bytes()
-        );
-    }
-
-    #[test]
-    fn p8_hw_008_high_bit_plane_fallback_uses_upper_byte() {
-        let input = [0x00, 0x40, 0xc0, 0xff, 0x40, 0x30];
-        assert_eq!(high_bit_plane_to8(&input, 10, true), vec![0x40, 0xff, 0x30]);
-    }
-
-    #[test]
-    fn renders_primary_red_offscreen() {
-        let _gpu = GPU_TEST_LOCK.lock().expect("gpu test lock poisoned");
-        let width = 4;
-        let height = 4;
-        // BT.601 limited range の純赤に近い YUV 値。
-        let frame = Yuv420Frame::new_planar(
-            width,
-            height,
-            8,
-            1,
-            1,
-            false,
-            vec![81; (width * height) as usize],
-            vec![90; ((width / 2) * (height / 2)) as usize],
-            vec![240; ((width / 2) * (height / 2)) as usize],
-        );
-        let rgba = render_yuv420_offscreen(&frame).unwrap();
-        let center = rgba.pixel(2, 2);
-        assert!(center[0] > 180, "red channel: {center:?}");
-        assert!(center[1] < 80, "green channel: {center:?}");
-        assert!(center[2] < 80, "blue channel: {center:?}");
-    }
-
-    fn gray_bt601_frame(y_value: u8) -> Yuv420Frame {
-        Yuv420Frame::new_planar(2, 2, 8, 1, 1, false, vec![y_value; 4], vec![128], vec![128])
-    }
-
-    #[test]
-    fn p9c_color_001_bt601_gray_is_achromatic_in_limited_and_full_range() {
-        let _gpu = GPU_TEST_LOCK.lock().expect("gpu test lock poisoned");
-        let renderer = GpuYuvRenderer::new_headless().unwrap();
-        let frame = gray_bt601_frame(128);
-        for range in [
-            crate::hdr::VideoColorRange::Limited,
-            crate::hdr::VideoColorRange::Full,
-        ] {
-            let options = RenderColorOptions {
-                metadata: crate::hdr::VideoColorMetadata {
-                    range,
-                    ..crate::hdr::VideoColorMetadata::default()
-                },
-                ..RenderColorOptions::default()
-            };
-            let rgba = renderer
-                .render_offscreen_with_options(&frame, &options)
-                .unwrap();
-            let center = rgba.pixel(1, 1);
-            assert!(
-                center[0].abs_diff(center[1]) <= 1 && center[1].abs_diff(center[2]) <= 1,
-                "{range:?} の無彩色グレーで色かぶりしないこと: {center:?}"
-            );
-            assert!(
-                (120..=136).contains(&center[0]),
-                "{range:?} の中間グレーが潰れないこと: {center:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn p9c_color_002_srgb_output_correction_darkens_linearized_mid_gray() {
-        let _gpu = GPU_TEST_LOCK.lock().expect("gpu test lock poisoned");
-        let renderer = GpuYuvRenderer::new_headless().unwrap();
-        let frame = gray_bt601_frame(128);
-        let plain = renderer
-            .render_offscreen_with_options(&frame, &RenderColorOptions::default())
-            .unwrap();
-        let corrected = renderer
-            .render_offscreen_with_options(
-                &frame,
-                &RenderColorOptions {
-                    sdr_output_is_srgb: true,
-                    ..RenderColorOptions::default()
-                },
-            )
-            .unwrap();
-        assert!(
-            corrected.pixel(1, 1)[0] < plain.pixel(1, 1)[0],
-            "sRGB 二重ガンマ防止では線形値へ下げること: plain={:?}, corrected={:?}",
-            plain.pixel(1, 1),
-            corrected.pixel(1, 1)
-        );
-    }
-
-    #[test]
-    fn p9c_viewport_001_aspect_viewport_calculates_pillarbox_and_letterbox() {
-        let pillar = aspect_viewport(1600, 900, 9.0 / 16.0).unwrap();
-        assert!((pillar.0 - 546.875).abs() < 0.01, "{pillar:?}");
-        assert_eq!(pillar.1, 0.0);
-        assert!((pillar.2 - 506.25).abs() < 0.01, "{pillar:?}");
-        assert_eq!(pillar.3, 900.0);
-
-        let letter = aspect_viewport(1600, 900, 16.0 / 9.0).unwrap();
-        assert_eq!(letter.0, 0.0);
-        assert_eq!(letter.1, 0.0);
-        assert_eq!(letter.2, 1600.0);
-        assert_eq!(letter.3, 900.0);
-
-        let wide_letter = aspect_viewport(1600, 900, 21.0 / 9.0).unwrap();
-        assert_eq!(wide_letter.0, 0.0);
-        assert!(wide_letter.1 > 0.0, "{wide_letter:?}");
-        assert_eq!(wide_letter.2, 1600.0);
-        assert!(wide_letter.3 < 900.0, "{wide_letter:?}");
-    }
-
-    #[test]
-    fn p9c_viewport_003_tiny_surface_viewport_stays_within_bounds() {
-        for dar in [16.0 / 9.0, 9.0 / 16.0] {
-            let (x, y, width, height) = aspect_viewport(1, 1, dar).unwrap();
-            assert!(x >= 0.0 && y >= 0.0);
-            assert!(width >= 1.0 && height >= 1.0);
-            assert!(x + width <= 1.0, "x={x}, width={width}");
-            assert!(y + height <= 1.0, "y={y}, height={height}");
-        }
-        let (x, y, width, height) = aspect_viewport(640, 1, 16.0 / 9.0).unwrap();
-        assert!(x >= 0.0 && y >= 0.0);
-        assert!(x + width <= 640.0, "x={x}, width={width}");
-        assert!(y + height <= 1.0, "y={y}, height={height}");
-    }
-
-    #[test]
-    fn p9c_viewport_002_offscreen_render_applies_pillarbox_viewport() {
-        let _gpu = GPU_TEST_LOCK.lock().expect("gpu test lock poisoned");
-        let renderer = GpuYuvRenderer::new_headless().unwrap();
-        let width = 90;
-        let height = 160;
-        let frame = Yuv420Frame::new_planar(
-            width,
-            height,
-            8,
-            1,
-            1,
-            false,
-            vec![235; (width * height) as usize],
-            vec![128; (width.div_ceil(2) * height.div_ceil(2)) as usize],
-            vec![128; (width.div_ceil(2) * height.div_ceil(2)) as usize],
-        );
-        let dar = frame.display_aspect_ratio();
-        let viewport = aspect_viewport(160, 90, dar);
-        let (_, _, pixels) = renderer
-            .render_offscreen_raw_viewport(
-                &frame,
-                &RenderColorOptions::default(),
-                wgpu::TextureFormat::Rgba8Unorm,
-                160,
-                90,
-                viewport,
-            )
-            .unwrap();
-        let pixel = |x, y| {
-            let index = (y as usize * 160 + x as usize) * 4;
-            [pixels[index], pixels[index + 1], pixels[index + 2]]
-        };
-        assert_eq!(pixel(20, 45), [0, 0, 0], "左黒帯が黒いこと");
-        assert!(
-            pixel(80, 45).iter().all(|value| *value > 240),
-            "中央に映像が描画されること: {:?}",
-            pixel(80, 45)
-        );
-        assert_eq!(pixel(140, 45), [0, 0, 0], "右黒帯が黒いこと");
-    }
-
-    fn half_to_f32(bytes: &[u8]) -> f32 {
-        let bits = u16::from_ne_bytes([bytes[0], bytes[1]]);
-        let sign = if bits & 0x8000 != 0 { -1.0_f32 } else { 1.0 };
-        let exponent = (bits >> 10) & 0x1f;
-        let fraction = bits & 0x3ff;
-        if exponent == 0 {
-            return sign * f32::from(fraction) * 2f32.powi(-24);
-        }
-        if exponent == 0x1f {
-            return if fraction == 0 {
-                sign * f32::INFINITY
-            } else {
-                f32::NAN
-            };
-        }
-        sign * (1.0 + f32::from(fraction) / 1024.0) * 2f32.powi(i32::from(exponent) - 15)
-    }
-
-    fn neutral_hdr_frame(y_value: u8) -> Yuv420Frame {
-        Yuv420Frame::new_planar(2, 2, 8, 1, 1, false, vec![y_value; 4], vec![128], vec![128])
-    }
-
-    fn extended_srgb_options(measured_peak_nits: f64) -> RenderColorOptions {
-        RenderColorOptions {
-            metadata: crate::hdr::VideoColorMetadata {
-                color_space: crate::hdr::YuvColorSpace::Bt2020,
-                transfer: crate::hdr::HdrTransfer::Pq,
-                ..crate::hdr::VideoColorMetadata::default()
-            },
-            hdr_compute_peak: true,
-            measured_peak_nits: Some(measured_peak_nits),
-            surface_output: Some(HdrSurfaceOutput::ExtendedSrgbLinear),
-            ..RenderColorOptions::default()
-        }
-    }
-
-    #[test]
-    fn p7_hdr_007_extended_srgb_linear_uses_absolute_luminance() {
-        let _gpu = GPU_TEST_LOCK.lock().expect("gpu test lock poisoned");
-        let renderer = GpuYuvRenderer::new_headless().unwrap();
-        let dark_frame = neutral_hdr_frame(49);
-        let (_, _, dark) = renderer
-            .render_offscreen_raw(
-                &dark_frame,
-                &extended_srgb_options(1.014_580_497_862_563_4),
-                wgpu::TextureFormat::Rgba16Float,
-            )
-            .unwrap();
-        let dark_red = half_to_f32(&dark[0..2]);
-        assert!(
-            (0.008..0.012).contains(&dark_red),
-            "約 1 nit は scRGB 1.0 ではなく約 0.01 になること: {dark_red}"
-        );
-
-        let bright_frame = neutral_hdr_frame(235);
-        let (_, _, bright) = renderer
-            .render_offscreen_raw(
-                &bright_frame,
-                &extended_srgb_options(10_000.0),
-                wgpu::TextureFormat::Rgba16Float,
-            )
-            .unwrap();
-        let bright_red = half_to_f32(&bright[0..2]);
-        assert!(
-            (63.0..=64.0).contains(&bright_red),
-            "10000 nit は乗算後に 64 へクランプされること: {bright_red}"
-        );
-    }
-
-    #[test]
-    fn p7_hdr_008_compute_peak_disabled_ignores_measured_peak() {
-        let metadata = crate::hdr::VideoColorMetadata {
-            transfer: crate::hdr::HdrTransfer::Pq,
-            ..crate::hdr::VideoColorMetadata::default()
-        };
-        let without_metadata = RenderColorOptions {
-            metadata,
-            hdr_compute_peak: false,
-            measured_peak_nits: Some(50.0),
-            ..RenderColorOptions::default()
-        };
-        assert_eq!(without_metadata.source_peak_nits(), 1000.0);
-
-        let with_metadata = RenderColorOptions {
-            metadata: crate::hdr::VideoColorMetadata {
-                max_cll: Some(700),
-                ..metadata
-            },
-            hdr_compute_peak: false,
-            measured_peak_nits: Some(50.0),
-            ..RenderColorOptions::default()
-        };
-        assert_eq!(with_metadata.source_peak_nits(), 700.0);
-
-        let computed = RenderColorOptions {
-            metadata,
-            hdr_compute_peak: true,
-            measured_peak_nits: Some(50.0),
-            ..RenderColorOptions::default()
-        };
-        assert_eq!(computed.source_peak_nits(), 50.0);
-    }
-
-    #[test]
-    fn p9d_gpu_001_semiplanar_and_planar_frames_render_same_color() {
-        let _gpu = GPU_TEST_LOCK.lock().expect("gpu test lock poisoned");
-        let renderer = GpuYuvRenderer::new_headless().unwrap();
-        let planar =
-            Yuv420Frame::new_planar(2, 2, 8, 1, 1, false, vec![81; 4], vec![90], vec![240]);
-        let semi_planar =
-            Yuv420Frame::new_semi_planar(2, 2, 8, 1, 1, false, vec![81; 4], vec![90, 240]);
-        let options = RenderColorOptions::default();
-        let planar_render = renderer
-            .render_offscreen_with_options(&planar, &options)
-            .unwrap();
-        let semi_render = renderer
-            .render_offscreen_with_options(&semi_planar, &options)
-            .unwrap();
-        assert_eq!(planar_render.pixels, semi_render.pixels);
-    }
-
-    #[test]
-    fn p9d_gpu_002_p010_semiplanar_matches_10bit_planar_conversion() {
-        let _gpu = GPU_TEST_LOCK.lock().expect("gpu test lock poisoned");
-        let renderer = GpuYuvRenderer::new_headless().unwrap();
-        let y = 0x3c00_u16.to_le_bytes().repeat(4);
-        let u = 0x2000_u16.to_le_bytes().to_vec();
-        let v = 0x3c00_u16.to_le_bytes().to_vec();
-        let planar = Yuv420Frame::new_planar(2, 2, 10, 1, 1, true, y.clone(), u.clone(), v.clone());
-        let semi_planar = Yuv420Frame::new_semi_planar(2, 2, 10, 1, 1, true, y, [u, v].concat());
-        let options = RenderColorOptions::default();
-        let planar_render = renderer
-            .render_offscreen_with_options(&planar, &options)
-            .unwrap();
-        let semi_render = renderer
-            .render_offscreen_with_options(&semi_planar, &options)
-            .unwrap();
-        assert_eq!(planar_render.pixels, semi_render.pixels);
-    }
-
-    #[test]
-    fn p9d_gpu_003_same_frame_id_skips_duplicate_texture_upload() {
-        let _gpu = GPU_TEST_LOCK.lock().expect("gpu test lock poisoned");
-        let renderer = GpuYuvRenderer::new_headless().unwrap();
-        let frame = neutral_hdr_frame(128);
-        let options = RenderColorOptions::default();
-        renderer
-            .render_offscreen_with_options(&frame, &options)
-            .unwrap();
-        renderer
-            .render_offscreen_with_options(&frame.clone(), &options)
-            .unwrap();
-        let cache = renderer
-            .plane_resources
-            .lock()
-            .expect("plane resource cache poisoned");
-        assert_eq!(cache.len(), 1);
-        assert_eq!(
-            cache
-                .values()
-                .map(|entry| entry.texture_uploads)
-                .sum::<u64>(),
-            1,
-            "同一 frame_id の 2 回目描画ではテクスチャ転送をしないこと"
-        );
-    }
-
-    #[test]
-    fn p9d_gpu_004_high_bit_fallback_supports_16bit_boundary() {
-        let input = 65535_u16.to_le_bytes();
-        assert_eq!(high_bit_plane_to8(&input, 16, false), vec![255]);
     }
 }

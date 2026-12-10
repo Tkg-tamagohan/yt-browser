@@ -3,7 +3,8 @@ use std::process::Command;
 
 use ytb_player::ffmpeg::{decode_first_yuv420_frame, probe_video_file, VideoPlaybackHandle};
 use ytb_player::hdr::{
-    measure_peak_nits, select_hdr_surface, HdrSurfaceOutput, HdrTransfer, ToneMapping,
+    measure_peak_nits, select_hdr_surface, HdrSurfaceOutput, HdrTransfer, RenderTargetFormat,
+    SurfaceCapabilitiesInfo, SurfaceColorSpaceKind, SurfaceFormatCapability, ToneMapping,
     YuvColorSpace,
 };
 use ytb_player::render::{write_png, GpuYuvRenderer, RenderColorOptions};
@@ -191,68 +192,67 @@ fn p7_hdr_003_tone_mapped_pngs_are_reproducible_and_distinct() {
 }
 
 fn surface_capabilities(
-    entries: &[(wgpu::TextureFormat, wgpu::SurfaceColorSpaces)],
-) -> wgpu::SurfaceCapabilities {
-    wgpu::SurfaceCapabilities {
-        formats: entries.iter().map(|entry| entry.0).collect(),
+    entries: &[(RenderTargetFormat, &[SurfaceColorSpaceKind])],
+) -> SurfaceCapabilitiesInfo {
+    SurfaceCapabilitiesInfo {
         format_capabilities: entries
             .iter()
-            .map(|entry| wgpu::SurfaceFormatCapabilities {
-                format: entry.0,
-                color_spaces: entry.1,
+            .map(|(format, color_spaces)| SurfaceFormatCapability {
+                format: *format,
+                color_spaces: color_spaces.to_vec(),
             })
             .collect(),
-        present_modes: vec![wgpu::PresentMode::Fifo],
-        alpha_modes: vec![wgpu::CompositeAlphaMode::Opaque],
-        usages: wgpu::TextureUsages::RENDER_ATTACHMENT,
     }
 }
 
 #[test]
 fn p7_hdr_004_hdr_surface_selection_falls_back_to_sdr_conversion() {
     let sdr_only = surface_capabilities(&[(
-        wgpu::TextureFormat::Rgba8Unorm,
-        wgpu::SurfaceColorSpaces::SRGB,
+        RenderTargetFormat::Rgba8Unorm,
+        &[SurfaceColorSpaceKind::Srgb],
     )]);
     assert_eq!(select_hdr_surface(&sdr_only, HdrTransfer::Pq), None);
 
     let pq_capable = surface_capabilities(&[
         (
-            wgpu::TextureFormat::Rgb10a2Unorm,
-            wgpu::SurfaceColorSpaces::SRGB | wgpu::SurfaceColorSpaces::BT2100_PQ,
+            RenderTargetFormat::Rgb10a2Unorm,
+            &[SurfaceColorSpaceKind::Srgb, SurfaceColorSpaceKind::Bt2100Pq],
         ),
         (
-            wgpu::TextureFormat::Rgba16Float,
-            wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR,
+            RenderTargetFormat::Rgba16Float,
+            &[SurfaceColorSpaceKind::ExtendedSrgbLinear],
         ),
     ]);
     let selection = select_hdr_surface(&pq_capable, HdrTransfer::Pq).unwrap();
     assert_eq!(selection.output, HdrSurfaceOutput::Pq);
-    assert_eq!(selection.format, wgpu::TextureFormat::Rgb10a2Unorm);
-    assert_eq!(selection.color_space, wgpu::SurfaceColorSpace::Bt2100Pq);
+    assert_eq!(selection.format, RenderTargetFormat::Rgb10a2Unorm);
+    assert_eq!(selection.color_space, SurfaceColorSpaceKind::Bt2100Pq);
 
     let hlg_capable = surface_capabilities(&[
         (
-            wgpu::TextureFormat::Rgb10a2Unorm,
-            wgpu::SurfaceColorSpaces::SRGB | wgpu::SurfaceColorSpaces::BT2100_HLG,
+            RenderTargetFormat::Rgb10a2Unorm,
+            &[
+                SurfaceColorSpaceKind::Srgb,
+                SurfaceColorSpaceKind::Bt2100Hlg,
+            ],
         ),
         (
-            wgpu::TextureFormat::Rgba16Float,
-            wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR,
+            RenderTargetFormat::Rgba16Float,
+            &[SurfaceColorSpaceKind::ExtendedSrgbLinear],
         ),
     ]);
     let selection = select_hdr_surface(&hlg_capable, HdrTransfer::Hlg).unwrap();
     assert_eq!(selection.output, HdrSurfaceOutput::Hlg);
-    assert_eq!(selection.format, wgpu::TextureFormat::Rgb10a2Unorm);
-    assert_eq!(selection.color_space, wgpu::SurfaceColorSpace::Bt2100Hlg);
+    assert_eq!(selection.format, RenderTargetFormat::Rgb10a2Unorm);
+    assert_eq!(selection.color_space, SurfaceColorSpaceKind::Bt2100Hlg);
 
     let linear_only = surface_capabilities(&[(
-        wgpu::TextureFormat::Rgba16Float,
-        wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR,
+        RenderTargetFormat::Rgba16Float,
+        &[SurfaceColorSpaceKind::ExtendedSrgbLinear],
     )]);
     let selection = select_hdr_surface(&linear_only, HdrTransfer::Pq).unwrap();
     assert_eq!(selection.output, HdrSurfaceOutput::ExtendedSrgbLinear);
-    assert_eq!(selection.format, wgpu::TextureFormat::Rgba16Float);
+    assert_eq!(selection.format, RenderTargetFormat::Rgba16Float);
 }
 
 #[test]

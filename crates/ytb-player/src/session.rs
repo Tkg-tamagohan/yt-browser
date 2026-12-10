@@ -10,8 +10,10 @@ use tokio::sync::{broadcast, watch, Notify};
 
 use crate::audio::{AudioSink, AudioSinkHandle, PlaybackShared};
 use crate::decode::StreamingAudioDecodeHandle;
-use crate::demux::DemuxStreamInfo;
-use crate::demux::{SharedPacketDemuxer, DEFAULT_DEMUXER_MAX_BYTES};
+use crate::demux::{
+    audio_stream_sub_capacity, DemuxStreamInfo, SharedPacketDemuxer, SharedPacketMemory,
+    DEFAULT_DEMUXER_MAX_BYTES,
+};
 use crate::error::is_http_forbidden_message;
 use crate::ffmpeg::VideoPlaybackHandle;
 use crate::hdr::{HdrTransfer, ToneMapping, YuvColorSpace};
@@ -491,42 +493,39 @@ impl PlayerSession {
         let notify = Arc::clone(&self.state_notify);
         let mut shutdown = self.shutdown_receiver();
         tokio::spawn(async move {
-            let mut position_task = None;
+            let mut action_task: Option<tokio::task::JoinHandle<()>> = None;
             loop {
                 let notified = notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
                 let active = session.position_notifier_active();
+                let mut pending_action = None;
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_millis(100)), if active => {
-                        if position_task
-                            .as_ref()
-                            .is_none_or(tokio::task::JoinHandle::is_finished)
-                        {
-                            let position_session = Arc::clone(&session);
-                            position_task = Some(tokio::task::spawn_blocking(move || {
-                                position_session.emit_time_position_if_changed();
-                            }));
-                        }
+                        pending_action = session.step_position_notifier();
                         session.emit_window_notifications();
                     }
                     _ = notified.as_mut() => {
                         session.emit_window_notifications();
-                        if session.position_notifier_active()
-                            && position_task
-                                .as_ref()
-                                .is_none_or(tokio::task::JoinHandle::is_finished)
-                        {
-                            let position_session = Arc::clone(&session);
-                            position_task = Some(tokio::task::spawn_blocking(move || {
-                                position_session.emit_time_position_if_changed();
-                            }));
+                        if session.position_notifier_active() {
+                            pending_action = session.step_position_notifier();
                         }
                     }
                     changed = shutdown.changed() => {
                         if changed.is_err() || *shutdown.borrow() {
                             break;
                         }
+                    }
+                }
+                if let Some(action) = pending_action {
+                    if action_task
+                        .as_ref()
+                        .is_none_or(tokio::task::JoinHandle::is_finished)
+                    {
+                        let action_session = Arc::clone(&session);
+                        action_task = Some(tokio::task::spawn_blocking(move || {
+                            action_session.execute_position_notifier_action(action);
+                        }));
                     }
                 }
                 if *shutdown.borrow() {
@@ -811,6 +810,7 @@ impl PlayerSession {
             core.active_load_cancel = Some(Arc::clone(&cancel));
         }
         tokio::task::spawn_blocking(move || {
+            let shared_device = wait_shared_zero_copy_device(&session.window_link, &cancel);
             let (result, diagnostics) = load_media_target_with_diagnostics(
                 &url,
                 spec,
@@ -821,6 +821,7 @@ impl PlayerSession {
                 hwdec,
                 cache_capacity_bytes,
                 forward_capacity_bytes,
+                shared_device,
             );
             match result {
                 Ok(media) => {
@@ -866,6 +867,7 @@ impl PlayerSession {
             core.active_load_cancel = Some(Arc::clone(&cancel));
         }
         tokio::task::spawn_blocking(move || {
+            let shared_device = wait_shared_zero_copy_device(&session.window_link, &cancel);
             let result = load_stream_manifest(
                 &manifest,
                 spec,
@@ -875,6 +877,7 @@ impl PlayerSession {
                 hwdec,
                 cache_capacity_bytes,
                 forward_capacity_bytes,
+                shared_device,
             );
             match result {
                 Ok(media) => {
@@ -996,6 +999,10 @@ impl PlayerSession {
             core.playback = playback.clone();
             core.sink_handle = sink_handle;
             core.streaming_audio = streaming_audio;
+            if let Some(video) = &video {
+                video.shared().set_frame_cache_enabled(false);
+                video.shared().clear_frame_cache();
+            }
             core.video = video;
             core.paused_for_cache = paused_for_cache(&core);
             let previous_sid = core.sid;
@@ -1739,7 +1746,7 @@ impl PlayerSession {
     ) -> CommandOutcome {
         let valid = match property {
             "pause" => value.as_bool().map(|pause| {
-                let playback = {
+                let (playback, video) = {
                     let mut core = self.core.lock().expect("session core poisoned");
                     if pause && !core.pause {
                         core.fallback_base = fallback_position(&core);
@@ -1748,8 +1755,17 @@ impl PlayerSession {
                         core.fallback_started = Instant::now();
                     }
                     core.pause = pause;
-                    core.playback.clone()
+                    (
+                        core.playback.clone(),
+                        (!pause)
+                            .then(|| core.video.as_ref().map(|v| v.shared()))
+                            .flatten(),
+                    )
                 };
+                if let Some(video_shared) = video {
+                    video_shared.set_frame_cache_enabled(false);
+                    video_shared.clear_frame_cache();
+                }
                 self.window_link.set_paused(pause);
                 if let Some(playback) = playback {
                     playback.set_paused(pause);
@@ -1974,25 +1990,56 @@ impl PlayerSession {
                 let core = self.core.lock().expect("session core poisoned");
                 (core.tone_mapping, core.hdr_compute_peak)
             };
+            let metadata = video.shared().color_metadata();
+            #[cfg(windows)]
+            let window_renderer = self.window_link.renderer();
+            #[cfg(not(windows))]
+            let window_renderer: Option<Arc<crate::render::GpuYuvRenderer>> = None;
+            let measured_peak_nits = {
+                #[cfg(windows)]
+                if hdr_compute_peak && frame.frame.is_gpu_zero_copy() {
+                    if let Some(renderer) = window_renderer.as_ref() {
+                        // ライブ描画の 1 フレーム遅延キャッシュに依存せず、撮影対象フレーム自身の
+                        // 厳密なピーク輝度を同期計測する。
+                        let peak = renderer.measure_gpu_peak_nits(&frame.frame, &metadata);
+                        if peak.is_some() {
+                            frame.set_measured_peak_nits(peak);
+                        }
+                        peak
+                    } else {
+                        frame.measured_peak_nits()
+                    }
+                } else {
+                    frame.measured_peak_nits()
+                }
+                #[cfg(not(windows))]
+                {
+                    frame.measured_peak_nits()
+                }
+            };
             let options = crate::render::RenderColorOptions {
-                metadata: video.shared().color_metadata(),
+                metadata,
                 tone_mapping,
                 hdr_compute_peak,
-                measured_peak_nits: frame.measured_peak_nits(),
+                measured_peak_nits,
                 surface_output: None,
                 sdr_output_is_srgb: false,
             };
-            let mut renderer_guard = self
-                .offscreen_renderer
-                .lock()
-                .expect("offscreen renderer poisoned");
-            if renderer_guard.is_none() {
-                *renderer_guard = Some(crate::render::GpuYuvRenderer::new_headless()?);
-            }
-            let mut rgba = renderer_guard
-                .as_ref()
-                .expect("offscreen renderer は初期化済み")
-                .render_offscreen_with_options(&frame.frame, &options)?;
+            let mut rgba = if let Some(window_renderer) = window_renderer {
+                window_renderer.render_offscreen_with_options(&frame.frame, &options)?
+            } else {
+                let mut renderer_guard = self
+                    .offscreen_renderer
+                    .lock()
+                    .expect("offscreen renderer poisoned");
+                if renderer_guard.is_none() {
+                    *renderer_guard = Some(crate::render::GpuYuvRenderer::new_headless()?);
+                }
+                renderer_guard
+                    .as_ref()
+                    .expect("offscreen renderer は初期化済み")
+                    .render_offscreen_with_options(&frame.frame, &options)?
+            };
             if !lines.is_empty() {
                 SubtitleRenderer::system_default()?.render(&mut rgba, &lines)?;
             }
@@ -2099,10 +2146,11 @@ impl PlayerSession {
         // フレームを起点にすると数秒前へのワープになるため、現在位置から
         // 1.5 フレーム期間以内のものだけを採用する。
         let mut target = if direction < 0 {
-            match video.shared().cache_lookup(position, interval * 0.5) {
-                Some(current) if (position - current.pts_seconds) <= interval * 1.5 => {
-                    current.pts_seconds - interval
-                }
+            match video
+                .shared()
+                .latest_pts_at_or_before(position, interval * 0.5)
+            {
+                Some(pts) if (position - pts) <= interval * 1.5 => pts - interval,
                 _ => position - interval,
             }
         } else {
@@ -2189,6 +2237,7 @@ impl PlayerSession {
                 }
             }
         }
+        video.shared().set_frame_cache_enabled(true);
         let seek_outcome = self.seek_to_locked(target, request_id, true);
         events.extend(seek_outcome.events);
         if let Some(frame) = cache_hit {
@@ -2306,7 +2355,44 @@ impl PlayerSession {
         }
     }
 
+    #[cfg(test)]
     fn emit_time_position_if_changed(self: &Arc<Self>) {
+        if let Some(action) = self.step_position_notifier() {
+            self.execute_position_notifier_action(action);
+        }
+    }
+
+    fn execute_position_notifier_action(self: &Arc<Self>, action: PositionNotifierAction) {
+        match action {
+            PositionNotifierAction::FailActiveStream { generation } => {
+                self.fail_active_stream(generation);
+            }
+            PositionNotifierAction::RetryFailedStream {
+                url,
+                position,
+                generation,
+                resume_paused,
+            } => {
+                self.retry_failed_stream(url, position, generation, resume_paused);
+            }
+            PositionNotifierAction::LoopSeek {
+                a,
+                b,
+                generation,
+                seek_seq,
+            } => {
+                self.loop_seek_if_still_valid(a, b, generation, seek_seq);
+            }
+            PositionNotifierAction::VideoEof { generation } => {
+                self.on_eof(generation, None);
+            }
+        }
+    }
+
+    /// 定常の再生位置・observer 通知を非ブロッキングに処理し、スレッド合流や再解決を伴う
+    /// 稀なブロッキング操作（エラー終了・403 リトライ・A-B ループシーク・映像のみ EOF）のみ
+    /// 呼び出し元へ返して `spawn_blocking` へ委譲する。
+    fn step_position_notifier(self: &Arc<Self>) -> Option<PositionNotifierAction> {
         let mut video_eof_generation = None;
         let mut retry_source = None;
         let mut cache_event = None;
@@ -2315,7 +2401,7 @@ impl PlayerSession {
         let (position, time_pos_changed) = {
             let mut core = self.core.lock().expect("session core poisoned");
             if core.seek_in_progress {
-                return;
+                return None;
             }
             let audio_error = core
                 .playback
@@ -2339,15 +2425,16 @@ impl PlayerSession {
                     retry_source = Some((url, position, core.generation, core.pause));
                 } else {
                     let generation = core.generation;
-                    drop(core);
-                    self.fail_active_stream(generation);
-                    return;
+                    return Some(PositionNotifierAction::FailActiveStream { generation });
                 }
             }
             if let Some((url, position, generation, resume_paused)) = retry_source {
-                drop(core);
-                self.retry_failed_stream(url, position, generation, resume_paused);
-                return;
+                return Some(PositionNotifierAction::RetryFailedStream {
+                    url,
+                    position,
+                    generation,
+                    resume_paused,
+                });
             }
             let position = if let Some(playback) = &core.playback {
                 playback.position_seconds()
@@ -2362,7 +2449,7 @@ impl PlayerSession {
                 }
                 clamp_media_position(unclamped, core.duration)
             } else {
-                return;
+                return None;
             };
             // A-B ループは終端処理より先に判定する。B と終端へ同じ監視周期で
             // 達した映像 only 入力でも終了せず A へ戻るため。
@@ -2373,10 +2460,12 @@ impl PlayerSession {
                     if a < b && position >= b {
                         let generation = core.generation;
                         let seek_seq = core.seek_seq;
-                        drop(core);
-                        // 世代・シーク系列・pause・ループ設定をロック下で再検証してから戻る。
-                        self.loop_seek_if_still_valid(a, b, generation, seek_seq);
-                        return;
+                        return Some(PositionNotifierAction::LoopSeek {
+                            a,
+                            b,
+                            generation,
+                            seek_seq,
+                        });
                     }
                 }
             }
@@ -2411,7 +2500,7 @@ impl PlayerSession {
                 && frame_drop_event.is_none()
                 && !pixel_format_changed
             {
-                return;
+                return None;
             }
             if time_pos_changed {
                 core.last_time_pos = Some(position);
@@ -2438,10 +2527,29 @@ impl PlayerSession {
         if !events.is_empty() {
             self.emit_events(events);
         }
-        if let Some(generation) = video_eof_generation {
-            self.on_eof(generation, None);
-        }
+        video_eof_generation.map(|generation| PositionNotifierAction::VideoEof { generation })
     }
+}
+
+enum PositionNotifierAction {
+    FailActiveStream {
+        generation: u64,
+    },
+    RetryFailedStream {
+        url: String,
+        position: f64,
+        generation: u64,
+        resume_paused: bool,
+    },
+    LoopSeek {
+        a: f64,
+        b: f64,
+        generation: u64,
+        seek_seq: u64,
+    },
+    VideoEof {
+        generation: u64,
+    },
 }
 
 fn selected_subtitle_track(core: &SessionCore) -> Option<&SubtitleTrack> {
@@ -2569,10 +2677,86 @@ fn clamp_media_position(position: f64, duration: Option<f64>) -> f64 {
     }
 }
 
+#[cfg(windows)]
+type SharedZeroCopyDevice = Option<crate::render::D3d11SharedDeviceContext>;
+#[cfg(not(windows))]
+#[derive(Clone, Default)]
+struct SharedZeroCopyDevice;
+
+#[cfg(test)]
+fn default_shared_zero_copy_device() -> SharedZeroCopyDevice {
+    #[cfg(windows)]
+    {
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        SharedZeroCopyDevice
+    }
+}
+
+fn wait_shared_zero_copy_device(
+    window_link: &WindowPlaybackLink,
+    cancel: &AtomicBool,
+) -> SharedZeroCopyDevice {
+    #[cfg(windows)]
+    {
+        window_link
+            .wait_for_renderer(Duration::from_secs(2), Some(cancel))
+            .map(|renderer| renderer.shared_device_context())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window_link, cancel);
+        SharedZeroCopyDevice
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_video_handle_shared(
+    demuxer: Arc<SharedPacketDemuxer>,
+    stream: DemuxStreamInfo,
+    start: f64,
+    hwdec: HwDecodeMode,
+    cache_capacity_bytes: usize,
+    forward_capacity_bytes: usize,
+    pts_origin_seconds: Option<f64>,
+    shared_device: SharedZeroCopyDevice,
+) -> Result<VideoPlaybackHandle, crate::error::YtbError> {
+    #[cfg(windows)]
+    {
+        VideoPlaybackHandle::start_shared_with_d3d11(
+            demuxer,
+            stream,
+            start,
+            hwdec,
+            cache_capacity_bytes,
+            forward_capacity_bytes,
+            pts_origin_seconds,
+            shared_device,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = shared_device;
+        VideoPlaybackHandle::start_shared(
+            demuxer,
+            stream,
+            start,
+            hwdec,
+            cache_capacity_bytes,
+            forward_capacity_bytes,
+            pts_origin_seconds,
+        )
+    }
+}
+
 fn fallback_position(core: &SessionCore) -> f64 {
     clamp_media_position(fallback_position_unclamped(core), core.duration)
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn load_media_file(
     path: &Path,
     output_spec: crate::model::AudioSpec,
@@ -2581,6 +2765,29 @@ fn load_media_file(
     hwdec: HwDecodeMode,
     cache_capacity_bytes: usize,
     forward_capacity_bytes: usize,
+) -> Result<LoadedMedia, crate::error::YtbError> {
+    load_media_file_with_device(
+        path,
+        output_spec,
+        start,
+        cancel,
+        hwdec,
+        cache_capacity_bytes,
+        forward_capacity_bytes,
+        default_shared_zero_copy_device(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_media_file_with_device(
+    path: &Path,
+    output_spec: crate::model::AudioSpec,
+    start: f64,
+    cancel: Option<Arc<AtomicBool>>,
+    hwdec: HwDecodeMode,
+    cache_capacity_bytes: usize,
+    forward_capacity_bytes: usize,
+    shared_device: SharedZeroCopyDevice,
 ) -> Result<LoadedMedia, crate::error::YtbError> {
     let input = crate::model::MediaInput::local(path);
     let opened = SharedPacketDemuxer::open(input, cancel, forward_capacity_bytes)?;
@@ -2614,7 +2821,7 @@ fn load_media_file(
     let video = opened
         .video
         .map(|stream| {
-            VideoPlaybackHandle::start_shared(
+            start_video_handle_shared(
                 demuxer,
                 stream,
                 start,
@@ -2622,6 +2829,7 @@ fn load_media_file(
                 cache_capacity_bytes,
                 forward_capacity_bytes,
                 None,
+                shared_device,
             )
             .map(Arc::new)
         })
@@ -2663,13 +2871,14 @@ fn load_media_target_with_diagnostics(
     hwdec: HwDecodeMode,
     cache_capacity_bytes: usize,
     forward_capacity_bytes: usize,
+    shared_device: SharedZeroCopyDevice,
 ) -> (
     Result<LoadedMedia, crate::error::YtbError>,
     Vec<YtdlDiagnostic>,
 ) {
     if !should_resolve_with_ytdl(url, ytdl_options.enabled) {
         return (
-            load_media_file(
+            load_media_file_with_device(
                 Path::new(url),
                 output_spec,
                 start,
@@ -2677,6 +2886,7 @@ fn load_media_target_with_diagnostics(
                 hwdec,
                 cache_capacity_bytes,
                 forward_capacity_bytes,
+                shared_device,
             ),
             Vec::new(),
         );
@@ -2685,7 +2895,7 @@ fn load_media_target_with_diagnostics(
         Some(cancel) => YtdlResolver::with_cancel(ytdl_options.clone(), cancel),
         None => YtdlResolver::new(ytdl_options.clone()),
     };
-    let result = load_media_target_with_resolver(
+    let result = load_media_target_with_resolver_and_device(
         url,
         output_spec,
         start,
@@ -2696,10 +2906,12 @@ fn load_media_target_with_diagnostics(
         hwdec,
         cache_capacity_bytes,
         forward_capacity_bytes,
+        shared_device,
     );
     (result, resolver.take_diagnostics())
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn load_media_target_with_resolver(
     url: &str,
@@ -2713,6 +2925,35 @@ fn load_media_target_with_resolver(
     cache_capacity_bytes: usize,
     forward_capacity_bytes: usize,
 ) -> Result<LoadedMedia, crate::error::YtbError> {
+    load_media_target_with_resolver_and_device(
+        url,
+        output_spec,
+        start,
+        ytdl_options,
+        format_expression,
+        resolver,
+        cancel,
+        hwdec,
+        cache_capacity_bytes,
+        forward_capacity_bytes,
+        default_shared_zero_copy_device(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_media_target_with_resolver_and_device(
+    url: &str,
+    output_spec: crate::model::AudioSpec,
+    start: f64,
+    ytdl_options: &YtdlOptions,
+    format_expression: &str,
+    resolver: &dyn StreamResolver,
+    cancel: Option<&Arc<AtomicBool>>,
+    hwdec: HwDecodeMode,
+    cache_capacity_bytes: usize,
+    forward_capacity_bytes: usize,
+    shared_device: SharedZeroCopyDevice,
+) -> Result<LoadedMedia, crate::error::YtbError> {
     let first = load_resolved_media_once(
         url,
         output_spec,
@@ -2724,6 +2965,7 @@ fn load_media_target_with_resolver(
         hwdec,
         cache_capacity_bytes,
         forward_capacity_bytes,
+        shared_device.clone(),
     );
     match first {
         Err(error) if error.is_http_forbidden() => {
@@ -2739,6 +2981,7 @@ fn load_media_target_with_resolver(
                 hwdec,
                 cache_capacity_bytes,
                 forward_capacity_bytes,
+                shared_device,
             )
         }
         result => result,
@@ -2757,6 +3000,7 @@ fn load_resolved_media_once(
     hwdec: HwDecodeMode,
     cache_capacity_bytes: usize,
     forward_capacity_bytes: usize,
+    shared_device: SharedZeroCopyDevice,
 ) -> Result<LoadedMedia, crate::error::YtbError> {
     let manifest = resolver.resolve(url, format_expression)?;
     if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
@@ -2773,6 +3017,7 @@ fn load_resolved_media_once(
         hwdec,
         cache_capacity_bytes,
         forward_capacity_bytes,
+        shared_device,
     )
 }
 
@@ -2828,6 +3073,7 @@ fn load_stream_manifest(
     hwdec: HwDecodeMode,
     cache_capacity_bytes: usize,
     forward_capacity_bytes: usize,
+    shared_device: SharedZeroCopyDevice,
 ) -> Result<LoadedMedia, crate::error::YtbError> {
     if !manifest.has_media() {
         return Err(crate::error::YtbError::InvalidInput(
@@ -2867,23 +3113,36 @@ fn load_stream_manifest(
         let audio_input_thread = audio_input.clone().expect("audio input checked");
         let video_cancel = cancel.cloned();
         let audio_cancel = cancel.cloned();
+        // DASH 分離ストリーム間で単一 SharedPacketMemory（総上限 forward_capacity_bytes）を共有し、
+        // 音声ストリーム単体は 2 MiB（または予算の 1/8）以下に抑えつつ、映像側の上限を
+        // 総上限 - 音声予約枠 に制限して映像先読みによる音声飢餓デッドロックを防ぐ。
+        let shared_memory = Arc::new(SharedPacketMemory::new(forward_capacity_bytes));
+        let video_memory = Arc::clone(&shared_memory);
+        let audio_memory = Arc::clone(&shared_memory);
+        let audio_reserve = audio_stream_sub_capacity(forward_capacity_bytes);
+        let audio_sub_limit = Some(audio_reserve);
+        let video_sub_limit = Some(forward_capacity_bytes.saturating_sub(audio_reserve).max(1));
         let (video_opened, audio_opened) = std::thread::scope(|scope| {
             let video_open = scope.spawn(|| {
-                SharedPacketDemuxer::open_with_selection(
+                SharedPacketDemuxer::open_with_selection_and_memory(
                     video_input_thread,
                     video_cancel,
                     forward_capacity_bytes,
+                    video_memory,
                     true,
                     false,
+                    video_sub_limit,
                 )
             });
             let audio_open = scope.spawn(|| {
-                SharedPacketDemuxer::open_with_selection(
+                SharedPacketDemuxer::open_with_selection_and_memory(
                     audio_input_thread,
                     audio_cancel,
                     forward_capacity_bytes,
+                    audio_memory,
                     false,
                     true,
+                    audio_sub_limit,
                 )
             });
             (
@@ -2961,7 +3220,7 @@ fn load_stream_manifest(
     let video = demux_video
         .and_then(|(demuxer, stream)| {
             stream.map(|stream| {
-                VideoPlaybackHandle::start_shared(
+                start_video_handle_shared(
                     demuxer,
                     stream,
                     start,
@@ -2969,6 +3228,7 @@ fn load_stream_manifest(
                     cache_capacity_bytes,
                     forward_capacity_bytes,
                     live_pts_origin,
+                    shared_device,
                 )
                 .map(Arc::new)
             })

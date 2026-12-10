@@ -1,0 +1,872 @@
+//! Step 3 D3D11VA 単一デバイスゼロコピー回帰テスト（v42_zc_001〜v42_zc_004）。
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+// Linux CI (Mesa llvmpipe) では同一プロセス内で複数スレッドが wgpu/Vulkan インスタンスを
+// 並行生成・破棄すると SIGSEGV を起こすことがあるため、ヘッドレス GPU テストを直列化する。
+static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+use ytb_player::ffmpeg::VideoPlaybackHandle;
+use ytb_player::hdr::{
+    HdrTransfer, ToneMapping, VideoColorMetadata, VideoColorRange, YuvColorSpace,
+};
+use ytb_player::model::{HwDecodeMode, PlaneBuffer, PlaneBufferPool, Yuv420Frame};
+use ytb_player::render::{GpuYuvRenderer, RenderColorOptions};
+use ytb_player::window::WindowPlaybackLink;
+
+fn ffmpeg_executable() -> PathBuf {
+    let root = std::env::var("FFMPEG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../.ffmpeg-cache")
+                .join(if cfg!(windows) { "windows" } else { "linux" })
+                .join("ffmpeg")
+        });
+    let exe = if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+    root.join("bin").join(exe)
+}
+
+fn generate_vp9_clip(path: &Path, width: u32, height: u32) {
+    let status = Command::new(ffmpeg_executable())
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c=red:s={width}x{height}:r=30:d=0.4"),
+            "-c:v",
+            "libvpx-vp9",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "10",
+            "-deadline",
+            "realtime",
+            "-cpu-used",
+            "8",
+        ])
+        .arg(path)
+        .status()
+        .expect("ffmpeg を実行できること");
+    assert!(status.success(), "テスト VP9 クリップ生成に失敗");
+}
+
+#[test]
+fn v42_zc_001_single_device_zero_copy_or_multistage_fallback_decodes_first_keyframe() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let temp = tempfile::tempdir().unwrap();
+    let clip = temp.path().join("red.webm");
+    generate_vp9_clip(&clip, 320, 180);
+
+    let renderer = Arc::new(GpuYuvRenderer::new_headless().unwrap());
+    let opened = ytb_player::demux::SharedPacketDemuxer::open_with_selection(
+        ytb_player::model::MediaInput::local(&clip),
+        None,
+        ytb_player::demux::DEFAULT_DEMUXER_MAX_BYTES,
+        true,
+        false,
+    )
+    .unwrap();
+    let stream = opened.video.expect("video stream");
+
+    #[cfg(windows)]
+    let playback = VideoPlaybackHandle::start_shared_with_d3d11(
+        opened.demuxer,
+        stream,
+        0.0,
+        HwDecodeMode::D3d11va,
+        ytb_player::ffmpeg::FRAME_CACHE_CAPACITY_BYTES,
+        ytb_player::demux::DEFAULT_DEMUXER_MAX_BYTES,
+        None,
+        Some(renderer.shared_device_context()),
+    )
+    .unwrap();
+
+    #[cfg(not(windows))]
+    let playback = VideoPlaybackHandle::start_shared(
+        opened.demuxer,
+        stream,
+        0.0,
+        HwDecodeMode::D3d11va,
+        ytb_player::ffmpeg::FRAME_CACHE_CAPACITY_BYTES,
+        ytb_player::demux::DEFAULT_DEMUXER_MAX_BYTES,
+        None,
+    )
+    .unwrap();
+
+    let shared = playback.shared();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut first_frame = None;
+    while Instant::now() < deadline {
+        if let Some(frame) = shared.take_due_frame(0.0) {
+            first_frame = Some(frame);
+            break;
+        }
+        assert_eq!(shared.error(), None, "デコードエラーが発生してはならない");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let frame = first_frame.expect("ゼロコピーまたは多段退避で先頭キーフレームが復号されること");
+    #[cfg(windows)]
+    if renderer.shared_device_context().supports_zero_copy() {
+        assert!(
+            frame.frame.is_gpu_zero_copy(),
+            "ゼロコピー対応デバイスでは起動先頭フレームが GPU ゼロコピー経路で復号されること"
+        );
+    }
+    let rgba = renderer.render_offscreen(&frame.frame).unwrap();
+    assert_eq!(rgba.width, 320);
+    assert_eq!(rgba.height, 180);
+    // 赤単色クリップなので R > 180, G < 60, B < 60 を満たす（黒画面ではない）。
+    let center = ((90 * 320) + 160) * 4;
+    assert!(
+        rgba.pixels[center] > 180 && rgba.pixels[center + 1] < 60 && rgba.pixels[center + 2] < 60,
+        "先頭フレームが黒画面にならず赤を描画すること: {:?}",
+        &rgba.pixels[center..center + 4]
+    );
+    playback.stop();
+}
+
+#[cfg(windows)]
+fn supports_planar_format(
+    device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+) -> bool {
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_FORMAT_SUPPORT_SHADER_SAMPLE, D3D11_FORMAT_SUPPORT_TEXTURE2D,
+    };
+    let required = (D3D11_FORMAT_SUPPORT_TEXTURE2D.0 | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE.0) as u32;
+    unsafe { device.CheckFormatSupport(format) }
+        .map(|flags| (flags & required) == required)
+        .unwrap_or(false)
+}
+
+#[cfg(windows)]
+#[test]
+fn v42_zc_002_ring_slot_never_overwrites_in_use_slot_and_unblocks_within_100ms_on_cancel() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+    use ytb_player::render::D3d11ZeroCopyRing;
+
+    let renderer = GpuYuvRenderer::new_headless().unwrap();
+    let shared_ctx = renderer.shared_device_context();
+    if !supports_planar_format(shared_ctx.device(), DXGI_FORMAT_NV12) {
+        return;
+    }
+
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: 64,
+        Height: 64,
+        MipLevels: 1,
+        ArraySize: 2,
+        Format: DXGI_FORMAT_NV12,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut src_tex = None;
+    unsafe {
+        shared_ctx
+            .device()
+            .CreateTexture2D(&desc, None, Some(&mut src_tex))
+    }
+    .unwrap();
+    let src_tex = src_tex.unwrap();
+
+    let mut ring = D3d11ZeroCopyRing::new(shared_ctx);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut held = Vec::new();
+    for _ in 0..5 {
+        let frame = ring
+            .copy_from_array_slice(&src_tex, 0, 64, 64, false, &cancel)
+            .unwrap()
+            .expect("K=5 スロットすべて取得できること");
+        held.push(frame);
+    }
+
+    // 6 枚目は全スロット使用中のためブロックし、cancel=true で 100ms 以内に解除されること。
+    let cancel_trigger = Arc::clone(&cancel);
+    let trigger = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(15));
+        cancel_trigger.store(true, Ordering::Release);
+    });
+    let started = Instant::now();
+    let fifth = ring
+        .copy_from_array_slice(&src_tex, 0, 64, 64, false, &cancel)
+        .unwrap();
+    let elapsed = started.elapsed();
+    trigger.join().unwrap();
+    assert!(
+        fifth.is_none(),
+        "キャンセル時はスロット上書きせず None で抜けること"
+    );
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "停止有界性 100ms 以内を満たすこと: elapsed={elapsed:?}"
+    );
+
+    // 1 スロット返却後は再取得できること。
+    cancel.store(false, Ordering::Release);
+    held.pop();
+    let reused = ring
+        .copy_from_array_slice(&src_tex, 0, 64, 64, false, &cancel)
+        .unwrap();
+    assert!(reused.is_some(), "解放されたスロットを再利用できること");
+}
+
+#[test]
+fn v42_zc_003_color_parity_nv12_p010_and_all_9_tone_mappers_within_1_lsb() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let renderer = GpuYuvRenderer::new_headless().unwrap();
+
+    // 1. 8bit NV12 vs YUV420P (BT.709)
+    let planar8 = Yuv420Frame::new_planar(
+        4,
+        4,
+        8,
+        1,
+        1,
+        false,
+        vec![160; 16],
+        vec![100; 4],
+        vec![200; 4],
+    );
+    let semi8 = Yuv420Frame::new_semi_planar(
+        4,
+        4,
+        8,
+        1,
+        1,
+        false,
+        vec![160; 16],
+        [100_u8, 200_u8].repeat(4),
+    );
+    let bt709 = RenderColorOptions {
+        metadata: VideoColorMetadata {
+            color_space: YuvColorSpace::Bt709,
+            range: VideoColorRange::Limited,
+            transfer: HdrTransfer::Sdr,
+            ..VideoColorMetadata::default()
+        },
+        ..RenderColorOptions::default()
+    };
+    let out_p8 = renderer
+        .render_offscreen_with_options(&planar8, &bt709)
+        .unwrap();
+    let out_s8 = renderer
+        .render_offscreen_with_options(&semi8, &bt709)
+        .unwrap();
+    let mean_diff_8 = mean_rgb_diff(&out_p8.pixels, &out_s8.pixels);
+    assert!(
+        mean_diff_8 < 1.0,
+        "NV12/Planar8 平均 RGB 差が 1.0/255 未満: {mean_diff_8}"
+    );
+
+    // 2. 10bit P010 vs 10bit planar across all 9 HDR tone-mapping modes
+    let y10 = (700_u16 << 6).to_le_bytes().repeat(16);
+    let u10 = (420_u16 << 6).to_le_bytes().repeat(4);
+    let v10 = (620_u16 << 6).to_le_bytes().repeat(4);
+    let mut uv10 = Vec::with_capacity(16);
+    for _ in 0..4 {
+        uv10.extend_from_slice(&(420_u16 << 6).to_le_bytes());
+        uv10.extend_from_slice(&(620_u16 << 6).to_le_bytes());
+    }
+    let planar10 = Yuv420Frame::new_planar(4, 4, 10, 1, 1, true, y10.clone(), u10, v10);
+    let semi10 = Yuv420Frame::new_semi_planar(4, 4, 10, 1, 1, true, y10, uv10);
+
+    for tone_mapping in ToneMapping::ALL {
+        let opts = RenderColorOptions {
+            metadata: VideoColorMetadata {
+                color_space: YuvColorSpace::Bt2020,
+                range: VideoColorRange::Limited,
+                transfer: HdrTransfer::Pq,
+                bt2020_primaries: true,
+                mastering_max_luminance: Some(1000.0),
+                max_cll: Some(1000),
+                max_fall: Some(400),
+            },
+            tone_mapping,
+            ..RenderColorOptions::default()
+        };
+        let a = renderer
+            .render_offscreen_with_options(&planar10, &opts)
+            .unwrap();
+        let b = renderer
+            .render_offscreen_with_options(&semi10, &opts)
+            .unwrap();
+        let diff = mean_rgb_diff(&a.pixels, &b.pixels);
+        assert!(
+            diff < 1.0,
+            "tone_mapping={tone_mapping:?} の P010/Planar10 差が 1.0/255 未満: {diff}"
+        );
+    }
+}
+
+#[test]
+fn v42_zc_004_20_resolution_switches_plane_pool_bounded_and_startup_barrier() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // 1. 20 回の解像度・ビット深度切替で PlaneBufferPool と描画キャッシュが有界であること。
+    let renderer = GpuYuvRenderer::new_headless().unwrap();
+    let pool = Arc::new(PlaneBufferPool::new());
+    for i in 0..20_u32 {
+        let w = 16 + (i % 5) * 4;
+        let h = 16 + (i % 4) * 4;
+        let is_10bit = !i.is_multiple_of(2);
+        let bps = if is_10bit { 2 } else { 1 };
+        let y_len = (w * h) as usize * bps;
+        let uv_len = (w.div_ceil(2) * h.div_ceil(2)) as usize * bps * 2;
+        let mut y_buf = pool.acquire(y_len);
+        y_buf.resize(y_len, 128);
+        let mut uv_buf = pool.acquire(uv_len);
+        uv_buf.resize(uv_len, 128);
+        let frame = Yuv420Frame::new_semi_planar_buffers(
+            w,
+            h,
+            if is_10bit { 10 } else { 8 },
+            1,
+            1,
+            is_10bit,
+            PlaneBuffer::from_pooled(y_buf, Arc::clone(&pool)),
+            PlaneBuffer::from_pooled(uv_buf, Arc::clone(&pool)),
+        );
+        let rgba = renderer.render_offscreen(&frame).unwrap();
+        assert_eq!(rgba.width, w);
+        assert_eq!(rgba.height, h);
+    }
+    assert!(
+        pool.pooled_count() <= 48,
+        "PlaneBufferPool が有界上限内に収まること: {}",
+        pool.pooled_count()
+    );
+
+    // 2. RendererReadyState 起動バリア: ヘッドレスは 0ms、窓モードは Ready 通知で即時起床。
+    let headless_link = WindowPlaybackLink::new();
+    let t0 = Instant::now();
+    assert!(headless_link
+        .wait_for_renderer(Duration::from_secs(2), None)
+        .is_none());
+    assert!(
+        t0.elapsed() < Duration::from_millis(50),
+        "ヘッドレス時の起動バリアは待機なしで通過すること"
+    );
+
+    let window_link = Arc::new(WindowPlaybackLink::new());
+    window_link.set_window_mode(true);
+    let link_for_thread = Arc::clone(&window_link);
+    let shared_renderer = Arc::new(renderer);
+    let renderer_for_thread = Arc::clone(&shared_renderer);
+    let setter = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(15));
+        link_for_thread.set_renderer_ready(renderer_for_thread);
+    });
+    let resolved = window_link
+        .wait_for_renderer(Duration::from_secs(2), None)
+        .expect("窓モード起動バリアが Ready を受け取ること");
+    setter.join().unwrap();
+    assert!(Arc::ptr_eq(&resolved, &shared_renderer));
+}
+
+#[cfg(windows)]
+#[test]
+fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_matches_cpu() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE, D3D11_MAPPED_SUBRESOURCE,
+        D3D11_MAP_WRITE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC,
+    };
+    use ytb_player::hdr::{normalized_luma, pq_eotf_nits};
+    use ytb_player::render::{D3d11ZeroCopyFrame, D3d11ZeroCopyRing};
+
+    let renderer = GpuYuvRenderer::new_headless().unwrap();
+    let shared_ctx = renderer.shared_device_context();
+
+    // ゼロコピー対応ハードウェア GPU（RX 7800 XT 等）では複数スライス配列の array_slice=1 で
+    // DirectArraySlice の UV ストライド整合と uv_max クランプを検証する。
+    // CI のヘッドレス WARP / Hyper-V 仮想アダプタ（supports_zero_copy() == false）では
+    // planar NV12 Texture2DArray の UV SRV が下半分で 0 返却となるドライバ制約があり本番でも
+    // ゼロコピー無効のため、RingSlot (Texture2D) 側で uv_max クランプを検証し、
+    // P010 の cs_5_0 ピーク計測は slice=0 で検証する。
+    let test_slice = if shared_ctx.supports_zero_copy() {
+        1_u32
+    } else {
+        0_u32
+    };
+    if !supports_planar_format(shared_ctx.device(), DXGI_FORMAT_NV12) {
+        return;
+    }
+    // 1. Padded NV12 Texture2DArray (64x64 allocated, 64x60 visible; rows 60..64 are bright magenta).
+    let tex_w = 64_u32;
+    let tex_h = 64_u32;
+    let vis_h = 60_u32;
+    let nv12_desc = D3D11_TEXTURE2D_DESC {
+        Width: tex_w,
+        Height: tex_h,
+        MipLevels: 1,
+        ArraySize: 2,
+        Format: DXGI_FORMAT_NV12,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut nv12_tex = None;
+    unsafe {
+        shared_ctx
+            .device()
+            .CreateTexture2D(&nv12_desc, None, Some(&mut nv12_tex))
+    }
+    .unwrap();
+    let nv12_tex = nv12_tex.unwrap();
+    let staging_nv12_desc = D3D11_TEXTURE2D_DESC {
+        ArraySize: 1,
+        Usage: D3D11_USAGE_STAGING,
+        BindFlags: 0,
+        CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+        ..nv12_desc
+    };
+    let mut staging_nv12 = None;
+    unsafe {
+        shared_ctx
+            .device()
+            .CreateTexture2D(&staging_nv12_desc, None, Some(&mut staging_nv12))
+    }
+    .unwrap();
+    let staging_nv12 = staging_nv12.unwrap();
+    // Fill staging NV12: visible rows 0..60 = black (Y=16, U=128, V=128),
+    // padding rows 60..64 = bright magenta (Y=235, U=240, V=240).
+    unsafe {
+        let _lock = shared_ctx.device_lock().lock();
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        shared_ctx
+            .context()
+            .Map(&staging_nv12, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))
+            .unwrap();
+        let pitch = mapped.RowPitch as usize;
+        let base = mapped.pData as *mut u8;
+        for y in 0..tex_h as usize {
+            let luma = if (y as u32) < vis_h { 16_u8 } else { 235_u8 };
+            std::slice::from_raw_parts_mut(base.add(y * pitch), tex_w as usize).fill(luma);
+        }
+        let uv_base = base.add(tex_h as usize * pitch);
+        for cy in 0..(tex_h as usize / 2) {
+            let (u, v) = if (cy as u32) < (vis_h / 2) {
+                (128_u8, 128_u8)
+            } else {
+                (240_u8, 240_u8)
+            };
+            let row = std::slice::from_raw_parts_mut(uv_base.add(cy * pitch), tex_w as usize);
+            for cx in 0..(tex_w as usize / 2) {
+                row[cx * 2] = u;
+                row[cx * 2 + 1] = v;
+            }
+        }
+        shared_ctx.context().Unmap(&staging_nv12, 0);
+        shared_ctx.context().CopySubresourceRegion(
+            &nv12_tex,
+            test_slice,
+            0,
+            0,
+            0,
+            &staging_nv12,
+            0,
+            None,
+        );
+    }
+    let mut nv12_ring = D3d11ZeroCopyRing::new(shared_ctx.clone());
+    let nv12_cancel = AtomicBool::new(false);
+    let ring_nv12 = nv12_ring
+        .copy_from_array_slice(&nv12_tex, test_slice, tex_w, vis_h, false, &nv12_cancel)
+        .unwrap()
+        .expect("NV12 RingSlot を取得できること");
+    let gpu_nv12_ring = Yuv420Frame::new_gpu(tex_w, vis_h, 8, 1, 1, false, ring_nv12);
+    let rgba_ring = renderer.render_offscreen(&gpu_nv12_ring).unwrap();
+    assert_eq!(rgba_ring.width, tex_w);
+    assert_eq!(rgba_ring.height, vis_h);
+    let bottom_row_start = ((vis_h - 1) * tex_w * 4) as usize;
+    for x in 0..tex_w as usize {
+        let px = &rgba_ring.pixels[bottom_row_start + x * 4..bottom_row_start + x * 4 + 4];
+        assert!(
+            px[0] <= 2 && px[1] <= 2 && px[2] <= 2,
+            "RingSlot の uv_max クランプで端数パディング行のマゼンタ滲みを遮断すること (x={x}): {px:?}"
+        );
+    }
+    if shared_ctx.supports_zero_copy() {
+        let nv12_srvs = shared_ctx
+            .create_direct_array_srvs(&nv12_tex, test_slice, false)
+            .unwrap();
+        let direct_nv12 = Arc::new(D3d11ZeroCopyFrame::from_direct_array_slice(
+            &nv12_tex,
+            nv12_srvs,
+            false,
+            Arc::new(()),
+        ));
+        let gpu_nv12_frame = Yuv420Frame::new_gpu(tex_w, vis_h, 8, 1, 1, false, direct_nv12);
+        let rgba = renderer.render_offscreen(&gpu_nv12_frame).unwrap();
+        assert_eq!(rgba.width, tex_w);
+        assert_eq!(rgba.height, vis_h);
+        // Check bottom-most visible row (y = 59): must be black with zero magenta bleed from row 60..64.
+        for x in 0..tex_w as usize {
+            let px = &rgba.pixels[bottom_row_start + x * 4..bottom_row_start + x * 4 + 4];
+            assert!(
+                px[0] <= 2 && px[1] <= 2 && px[2] <= 2,
+                "DirectArraySlice の uv_max クランプで端数パディング行のマゼンタ滲みを遮断すること (x={x}): {px:?}"
+            );
+        }
+    }
+
+    // 2. 10-bit P010 Texture2DArray: test cs_5_0 measure_gpu_peak_nits on DirectArraySlice and RingSlot.
+    if !supports_planar_format(shared_ctx.device(), DXGI_FORMAT_P010) {
+        return;
+    }
+    let visible_peak_code = 700_u16 << 6;
+    let padding_bright_code = 940_u16 << 6;
+    let base_code = 64_u16 << 6;
+    let p010_desc = D3D11_TEXTURE2D_DESC {
+        Format: DXGI_FORMAT_P010,
+        ..nv12_desc
+    };
+    let mut p010_tex = None;
+    unsafe {
+        shared_ctx
+            .device()
+            .CreateTexture2D(&p010_desc, None, Some(&mut p010_tex))
+    }
+    .unwrap();
+    let p010_tex = p010_tex.unwrap();
+    let staging_p010_desc = D3D11_TEXTURE2D_DESC {
+        Format: DXGI_FORMAT_P010,
+        ..staging_nv12_desc
+    };
+    let mut staging_p010 = None;
+    unsafe {
+        shared_ctx
+            .device()
+            .CreateTexture2D(&staging_p010_desc, None, Some(&mut staging_p010))
+    }
+    .unwrap();
+    let staging_p010 = staging_p010.unwrap();
+    unsafe {
+        let _lock = shared_ctx.device_lock().lock();
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        shared_ctx
+            .context()
+            .Map(&staging_p010, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))
+            .unwrap();
+        let pitch = mapped.RowPitch as usize;
+        let base = mapped.pData as *mut u8;
+        for y in 0..tex_h as usize {
+            let row =
+                std::slice::from_raw_parts_mut(base.add(y * pitch) as *mut u16, tex_w as usize);
+            for (x, slot) in row.iter_mut().enumerate() {
+                *slot = if (y as u32) >= vis_h {
+                    // Bright padding row that MUST be ignored by cs_peak_array_main (src_height = 60).
+                    padding_bright_code
+                } else if x < 16 && y < 16 {
+                    visible_peak_code
+                } else {
+                    base_code
+                };
+            }
+        }
+        let uv_base = base.add(tex_h as usize * pitch);
+        for cy in 0..(tex_h as usize / 2) {
+            let row =
+                std::slice::from_raw_parts_mut(uv_base.add(cy * pitch) as *mut u16, tex_w as usize);
+            row.fill(512_u16 << 6);
+        }
+        shared_ctx.context().Unmap(&staging_p010, 0);
+        shared_ctx.context().CopySubresourceRegion(
+            &p010_tex,
+            test_slice,
+            0,
+            0,
+            0,
+            &staging_p010,
+            0,
+            None,
+        );
+    }
+
+    let hdr_meta = VideoColorMetadata {
+        color_space: YuvColorSpace::Bt2020,
+        range: VideoColorRange::Limited,
+        transfer: HdrTransfer::Pq,
+        bt2020_primaries: true,
+        ..VideoColorMetadata::default()
+    };
+    let expected_nits = pq_eotf_nits(normalized_luma(
+        f64::from(visible_peak_code) / 65535.0,
+        VideoColorRange::Limited,
+        10,
+    ));
+
+    // DirectArraySlice (cs_peak_array_main)
+    let p010_srvs = shared_ctx
+        .create_direct_array_srvs(&p010_tex, test_slice, true)
+        .unwrap();
+    let direct_p010 = Arc::new(D3d11ZeroCopyFrame::from_direct_array_slice(
+        &p010_tex,
+        p010_srvs,
+        true,
+        Arc::new(()),
+    ));
+    let gpu_p010_direct = Yuv420Frame::new_gpu(tex_w, vis_h, 10, 1, 1, true, direct_p010);
+    let direct_peak = renderer
+        .measure_gpu_peak_nits(&gpu_p010_direct, &hdr_meta)
+        .expect("DirectArraySlice で cs_5_0 ピーク輝度を計測できること");
+    assert!(
+        (direct_peak - expected_nits).abs() / expected_nits < 0.01,
+        "DirectArraySlice ピーク輝度が期待値と一致しパディング行を無視すること: got={direct_peak}, expected={expected_nits}"
+    );
+
+    // RingSlot (cs_peak_main)
+    let mut ring = D3d11ZeroCopyRing::new(shared_ctx);
+    let cancel = AtomicBool::new(false);
+    let ring_p010 = ring
+        .copy_from_array_slice(&p010_tex, test_slice, tex_w, vis_h, true, &cancel)
+        .unwrap()
+        .expect("P010 RingSlot を取得できること");
+    let gpu_p010_ring = Yuv420Frame::new_gpu(tex_w, vis_h, 10, 1, 1, true, ring_p010);
+    let ring_peak = renderer
+        .measure_gpu_peak_nits(&gpu_p010_ring, &hdr_meta)
+        .expect("RingSlot で cs_5_0 ピーク輝度を計測できること");
+    assert!(
+        (ring_peak - expected_nits).abs() / expected_nits < 0.01,
+        "RingSlot ピーク輝度が期待値と一致すること: got={ring_peak}, expected={expected_nits}"
+    );
+
+    // 2 スロットピンポン非ブロッキング計測（measure_gpu_peak_nits_async）が
+    // 同一 frame_id・世代の完了済みスロットを exact_for_frame として回収すること。
+    let gen0 = (1_u64, 1_u64, 0_u64);
+    let bright_frame_id = 101_u64;
+    let mut async_exact = None;
+    for _ in 0..20 {
+        let m =
+            renderer.measure_gpu_peak_nits_async(&gpu_p010_ring, &hdr_meta, bright_frame_id, gen0);
+        if m.exact_for_frame.is_some() {
+            async_exact = m.exact_for_frame;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let async_peak = async_exact
+        .expect("measure_gpu_peak_nits_async が非ブロッキングで対象フレームの exact ピーク輝度を回収すること");
+    assert!(
+        (async_peak - expected_nits).abs() / expected_nits < 0.01,
+        "非ブロッキング計測ピーク輝度が期待値と一致すること: got={async_peak}, expected={expected_nits}"
+    );
+
+    // 暗色（base_code のみ）の別テクスチャを test_slice へ用意し、WARP でも非 0 スライスを参照しないようにする。
+    let mut p010_dim_tex = None;
+    unsafe {
+        let shared_for_dim = renderer.shared_device_context();
+        shared_for_dim
+            .device()
+            .CreateTexture2D(&p010_desc, None, Some(&mut p010_dim_tex))
+            .unwrap();
+        let p010_dim_tex = p010_dim_tex.as_ref().unwrap();
+        let _lock = shared_for_dim.device_lock().lock();
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        shared_for_dim
+            .context()
+            .Map(&staging_p010, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))
+            .unwrap();
+        let pitch = mapped.RowPitch as usize;
+        let base = mapped.pData as *mut u8;
+        for y in 0..tex_h as usize {
+            let row =
+                std::slice::from_raw_parts_mut(base.add(y * pitch) as *mut u16, tex_w as usize);
+            row.fill(base_code);
+        }
+        shared_for_dim.context().Unmap(&staging_p010, 0);
+        shared_for_dim.context().CopySubresourceRegion(
+            p010_dim_tex,
+            test_slice,
+            0,
+            0,
+            0,
+            &staging_p010,
+            0,
+            None,
+        );
+    }
+    let p010_dim_tex = p010_dim_tex.unwrap();
+    let ring_p010_dim = ring
+        .copy_from_array_slice(&p010_dim_tex, test_slice, tex_w, vis_h, true, &cancel)
+        .unwrap()
+        .expect("P010 dim RingSlot を取得できること");
+    let gpu_p010_dim = Yuv420Frame::new_gpu(tex_w, vis_h, 10, 1, 1, true, ring_p010_dim);
+
+    // (A) 同一世代で別フレーム（dim_frame_id）を描画した初回は、前の bright 値が
+    // display_peak_nits（連続再生用 1 フレーム遅延近似）に返っても exact_for_frame には入らないこと。
+    let dim_frame_id = 102_u64;
+    let first_dim =
+        renderer.measure_gpu_peak_nits_async(&gpu_p010_dim, &hdr_meta, dim_frame_id, gen0);
+    assert_eq!(
+        first_dim.exact_for_frame, None,
+        "別フレームの完了済みピーク値が新フレームの exact_for_frame に混入しないこと"
+    );
+    assert!(
+        first_dim
+            .display_peak_nits
+            .is_some_and(|n| (n - expected_nits).abs() / expected_nits < 0.01),
+        "同一世代の連続再生近似値 display_peak_nits は直近完了値を維持すること: {first_dim:?}"
+    );
+    // 同じ dim フレームを再描画し続けると、自身の計測完了時に exact_for_frame が dim (< 1.0 nits) で確定すること。
+    let mut dim_exact = None;
+    for _ in 0..20 {
+        let m = renderer.measure_gpu_peak_nits_async(&gpu_p010_dim, &hdr_meta, dim_frame_id, gen0);
+        if m.exact_for_frame.is_some() {
+            dim_exact = m.exact_for_frame;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let dim_exact = dim_exact.expect("dim フレーム自身の exact_for_frame が回収されること");
+    assert!(
+        dim_exact < 1.0,
+        "dim フレーム自身のピーク輝度が 1.0 nits 未満であること: got={dim_exact}"
+    );
+
+    // (B) シーク世代変更時（一時停止中の高輝度→暗部シーク想定）:
+    // 旧世代の bright 完了値が残っていても、新世代の初回呼び出しでは display_peak_nits / exact_for_frame
+    // の双方に旧世代値が持ち越されず、後続再描画で新世代の dim 値が exact_for_frame として回収されること。
+    let mut bright_again = None;
+    for _ in 0..20 {
+        let m = renderer.measure_gpu_peak_nits_async(&gpu_p010_ring, &hdr_meta, 103, gen0);
+        if m.exact_for_frame.is_some() {
+            bright_again = m.exact_for_frame;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(bright_again.is_some_and(|n| n > 100.0));
+
+    let gen1 = (1_u64, 2_u64, 0_u64);
+    let after_seek = renderer.measure_gpu_peak_nits_async(&gpu_p010_dim, &hdr_meta, 201, gen1);
+    assert_eq!(
+        after_seek.exact_for_frame, None,
+        "シーク直後の初回描画で旧世代値が exact_for_frame に入らないこと"
+    );
+    assert_eq!(
+        after_seek.display_peak_nits, None,
+        "シーク世代変更時は旧世代の display_peak_nits も持ち越さないこと"
+    );
+    let mut after_seek_exact = None;
+    for _ in 0..20 {
+        let m = renderer.measure_gpu_peak_nits_async(&gpu_p010_dim, &hdr_meta, 201, gen1);
+        if m.exact_for_frame.is_some() {
+            after_seek_exact = m.exact_for_frame;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let after_seek_exact = after_seek_exact
+        .expect("シーク後の再描画で移動先フレームの exact_for_frame が回収されること");
+    assert!(
+        after_seek_exact < 1.0,
+        "シーク先 dim フレームのピーク輝度が 1.0 nits 未満であること: got={after_seek_exact}"
+    );
+
+    // (C) 同一デコード世代での HDR(PQ) -> SDR -> HDR(PQ) および PQ -> HLG 切替時:
+    // transfer_epoch の変化（および SDR 経由）により GpuYuvRenderer 側の非同期ピーク状態が失効し、
+    // 再遷移初回描画の display_peak_nits に旧 HDR 区間の高輝度値が復活しないこと。
+    let mut pq_again = None;
+    for _ in 0..20 {
+        let m = renderer.measure_gpu_peak_nits_async(&gpu_p010_ring, &hdr_meta, 301, gen1);
+        if m.exact_for_frame.is_some() {
+            pq_again = m.exact_for_frame;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(pq_again.is_some_and(|n| n > 100.0));
+
+    let sdr_meta = VideoColorMetadata {
+        color_space: YuvColorSpace::Bt709,
+        transfer: HdrTransfer::Sdr,
+        ..VideoColorMetadata::default()
+    };
+    let gen1_sdr = (1_u64, 2_u64, 1_u64);
+    let sdr_res = renderer.measure_gpu_peak_nits_async(&gpu_p010_dim, &sdr_meta, 302, gen1_sdr);
+    assert_eq!(sdr_res.exact_for_frame, None);
+    assert_eq!(sdr_res.display_peak_nits, None);
+
+    // 最小化中に SDR を通過した場合も含め、transfer_epoch が進んだ再 HDR 区間の初回は None となること
+    let gen1_pq2 = (1_u64, 2_u64, 2_u64);
+    let after_sdr_to_pq =
+        renderer.measure_gpu_peak_nits_async(&gpu_p010_dim, &hdr_meta, 303, gen1_pq2);
+    assert_eq!(after_sdr_to_pq.exact_for_frame, None);
+    assert_eq!(
+        after_sdr_to_pq.display_peak_nits, None,
+        "HDR->SDR->HDR 遷移直後に旧 HDR 区間の display_peak_nits が復活しないこと"
+    );
+
+    // PQ -> HLG 直接切替でも旧 PQ 区間の高輝度値が復活しないこと
+    let mut pq2_bright = None;
+    for _ in 0..20 {
+        let m = renderer.measure_gpu_peak_nits_async(&gpu_p010_ring, &hdr_meta, 304, gen1_pq2);
+        if m.exact_for_frame.is_some() {
+            pq2_bright = m.exact_for_frame;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(pq2_bright.is_some_and(|n| n > 100.0));
+    let hlg_meta = VideoColorMetadata {
+        color_space: YuvColorSpace::Bt2020,
+        transfer: HdrTransfer::Hlg,
+        ..VideoColorMetadata::default()
+    };
+    let gen1_hlg = (1_u64, 2_u64, 3_u64);
+    let after_pq_to_hlg =
+        renderer.measure_gpu_peak_nits_async(&gpu_p010_dim, &hlg_meta, 305, gen1_hlg);
+    assert_eq!(after_pq_to_hlg.exact_for_frame, None);
+    assert_eq!(
+        after_pq_to_hlg.display_peak_nits, None,
+        "PQ->HLG 切替直後に旧 PQ 区間の display_peak_nits が復活しないこと"
+    );
+}
+
+fn mean_rgb_diff(a: &[u8], b: &[u8]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let mut sum = 0.0_f64;
+    let mut count = 0_usize;
+    for (pa, pb) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()) {
+        for c in 0..3 {
+            sum += (f64::from(pa[c]) - f64::from(pb[c])).abs();
+            count += 1;
+        }
+    }
+    if count == 0 {
+        0.0
+    } else {
+        sum / count as f64
+    }
+}

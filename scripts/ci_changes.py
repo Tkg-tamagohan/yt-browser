@@ -56,6 +56,7 @@ PLAYER_INTEGRATION_TESTS = (
     "phase7_hdr",
     "phase8_hwdecode",
     "phase9_cli_ipc",
+    "phase10_zero_copy",
 )
 PLAYER_INTEGRATION_TEST_SET = frozenset(PLAYER_INTEGRATION_TESTS)
 
@@ -79,11 +80,12 @@ PLAYER_DOMAIN_TESTS: dict[str, tuple[str, ...]] = {
         "phase4_playback",
         "phase7_hdr",
         "phase8_hwdecode",
+        "phase10_zero_copy",
     ),
-    "render": ("phase0_pipeline", "phase2_video", "phase7_hdr"),
+    "render": ("phase0_pipeline", "phase2_video", "phase7_hdr", "phase10_zero_copy"),
     "hdr": ("phase7_hdr",),
     "subtitle": ("phase5_subtitles",),
-    "window": ("phase2_video", "phase4_playback", "phase9_cli_ipc"),
+    "window": ("phase2_video", "phase4_playback", "phase9_cli_ipc", "phase10_zero_copy"),
     "ytdl": ("phase3_streams", "phase3_real_youtube", "phase9_cli_ipc"),
 }
 

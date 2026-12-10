@@ -126,6 +126,7 @@ pub enum HwDecodeMode {
     Auto,
     AutoCopy,
     AutoSafe,
+    D3d11va,
     D3d11vaCopy,
     NvdecCopy,
     VulkanCopy,
@@ -140,12 +141,13 @@ impl HwDecodeMode {
             "auto" => Some(Self::Auto),
             "auto-copy" | "auto-copy-safe" => Some(Self::AutoCopy),
             "auto-safe" => Some(Self::AutoSafe),
+            "d3d11va" => Some(Self::D3d11va),
             "d3d11va-copy" | "dxva2-copy" => Some(Self::D3d11vaCopy),
             "nvdec-copy" | "cuda-copy" => Some(Self::NvdecCopy),
             "vulkan-copy" => Some(Self::VulkanCopy),
             "vaapi-copy" => Some(Self::VaapiCopy),
             "vaapi" => Some(Self::VaapiCopy),
-            "d3d11va" | "dxva2" | "nvdec" | "cuda" | "vulkan" | "zero-copy-experimental" => {
+            "dxva2" | "nvdec" | "cuda" | "vulkan" | "zero-copy-experimental" => {
                 Some(Self::ZeroCopyExperimental)
             }
             _ => None,
@@ -158,12 +160,18 @@ impl HwDecodeMode {
             Self::Auto => "auto",
             Self::AutoCopy => "auto-copy",
             Self::AutoSafe => "auto-safe",
+            Self::D3d11va => "d3d11va",
             Self::D3d11vaCopy => "d3d11va-copy",
             Self::NvdecCopy => "nvdec-copy",
             Self::VulkanCopy => "vulkan-copy",
             Self::VaapiCopy => "vaapi-copy",
             Self::ZeroCopyExperimental => "zero-copy-experimental",
         }
+    }
+
+    /// Windows 窓モードで単一 `ID3D11Device` ゼロコピー経路を優先試行するモードか。
+    pub fn prefers_d3d11_zero_copy(self) -> bool {
+        matches!(self, Self::Auto | Self::AutoSafe | Self::D3d11va)
     }
 }
 
@@ -289,10 +297,171 @@ pub enum Yuv420PlaneLayout {
     SemiPlanar2,
 }
 
+const MAX_POOLED_PLANES_PER_BUCKET: usize = 6;
+const MAX_POOLED_BUCKETS: usize = 8;
+
+/// 同一バイト長の YUV 平面バッファを再利用する有界フリーリスト。
+/// `Vec<u8>` から `Arc<[u8]>` への変換に伴う隠れた全量再確保と毎フレームの
+/// `VirtualAlloc` / `VirtualFree` を排除する。
+#[derive(Debug, Default)]
+pub struct PlaneBufferPool {
+    buckets: Mutex<Vec<(usize, Vec<Vec<u8>>)>>,
+}
+
+impl PlaneBufferPool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `exact_len` バイト分の書き込み先 `Vec<u8>` を借り出す（`len() == 0`, `capacity() >= exact_len`）。
+    pub fn acquire(&self, exact_len: usize) -> Vec<u8> {
+        if exact_len == 0 {
+            return Vec::new();
+        }
+        let mut buckets = self.buckets.lock().expect("plane buffer pool poisoned");
+        if let Some((_, list)) = buckets.iter_mut().find(|(len, _)| *len == exact_len) {
+            if let Some(mut buf) = list.pop() {
+                buf.clear();
+                return buf;
+            }
+        }
+        drop(buckets);
+        Vec::with_capacity(exact_len)
+    }
+
+    /// 使い終えた平面バッファをプールへ返却する。上限超過時は即座に解放する。
+    pub fn release(&self, mut buf: Vec<u8>, exact_len: usize) {
+        if exact_len == 0 || buf.capacity() < exact_len {
+            return;
+        }
+        buf.clear();
+        let mut buckets = self.buckets.lock().expect("plane buffer pool poisoned");
+        if let Some((_, list)) = buckets.iter_mut().find(|(len, _)| *len == exact_len) {
+            if list.len() < MAX_POOLED_PLANES_PER_BUCKET {
+                list.push(buf);
+            }
+            return;
+        }
+        if buckets.len() >= MAX_POOLED_BUCKETS {
+            buckets.remove(0);
+        }
+        buckets.push((exact_len, vec![buf]));
+    }
+
+    /// テスト・診断用: 現在プール内に待機中のバッファ総数を返す。
+    pub fn pooled_count(&self) -> usize {
+        self.buckets
+            .lock()
+            .expect("plane buffer pool poisoned")
+            .iter()
+            .map(|(_, list)| list.len())
+            .sum()
+    }
+}
+
+struct PooledPlaneInner {
+    data: Vec<u8>,
+    pool: Option<Arc<PlaneBufferPool>>,
+}
+
+impl Drop for PooledPlaneInner {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            let data = std::mem::take(&mut self.data);
+            let exact_len = data.len();
+            pool.release(data, exact_len);
+        }
+    }
+}
+
+#[derive(Clone)]
+enum PlaneBufferRepr {
+    Empty,
+    Shared(Arc<PooledPlaneInner>),
+}
+
+/// 参照カウント共有とプール返却を両立する YUV 平面バッファ。
+/// `Vec<u8>` をコピーせずそのまま包むため、`Arc<[u8]>` 変換時の二重確保が発生しない。
+#[derive(Clone)]
+pub struct PlaneBuffer(PlaneBufferRepr);
+
+impl PlaneBuffer {
+    pub fn empty() -> Self {
+        Self(PlaneBufferRepr::Empty)
+    }
+
+    pub fn from_vec(data: Vec<u8>) -> Self {
+        if data.is_empty() {
+            Self(PlaneBufferRepr::Empty)
+        } else {
+            Self(PlaneBufferRepr::Shared(Arc::new(PooledPlaneInner {
+                data,
+                pool: None,
+            })))
+        }
+    }
+
+    pub fn from_pooled(data: Vec<u8>, pool: Arc<PlaneBufferPool>) -> Self {
+        if data.is_empty() {
+            Self(PlaneBufferRepr::Empty)
+        } else {
+            Self(PlaneBufferRepr::Shared(Arc::new(PooledPlaneInner {
+                data,
+                pool: Some(pool),
+            })))
+        }
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        match &self.0 {
+            PlaneBufferRepr::Empty => &[],
+            PlaneBufferRepr::Shared(inner) => inner.data.as_slice(),
+        }
+    }
+}
+
+impl std::ops::Deref for PlaneBuffer {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for PlaneBuffer {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl std::fmt::Debug for PlaneBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries(self.as_slice().iter().take(16))
+            .finish()
+    }
+}
+
+impl PartialEq for PlaneBuffer {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for PlaneBuffer {}
+
+/// ゼロコピー GPU フレームのバックエンド非依存ハンドル。
+/// 下位共有層 (`model.rs`) からドメイン層 (`render` / `ffmpeg`) への逆依存を避けるため
+/// 純粋トレイトとして定義し、具象型は `render/d3d11.rs` で実装して `Any` 経由で取り出す。
+pub trait GpuVideoFrameHandle: Send + Sync + std::fmt::Debug {
+    fn as_any(&self) -> &dyn std::any::Any;
+    fn is_10bit(&self) -> bool;
+}
+
 /// YUV420 の映像フレーム。
 /// 8bit では 1 画素 1 バイト、9bit 超では little-endian の 1 画素 2 バイトで保持する。
-/// 平面本体は `Arc<[u8]>` で共有し、clone は参照カウント操作だけで完了する。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 平面本体は `PlaneBuffer` で共有し、ゼロコピー時は `gpu_frame` のみ保持してシステム RAM 消費を 0 B にする。
+#[derive(Debug, Clone)]
 pub struct Yuv420Frame {
     pub width: u32,
     pub height: u32,
@@ -303,11 +472,37 @@ pub struct Yuv420Frame {
     pub plane_layout: Yuv420PlaneLayout,
     /// 9bit 超で上位詰め（P010LE など）なら true。planar 9〜16bit は通常 false で下位詰め。
     pub high_bit_upper_aligned: bool,
-    pub y: Arc<[u8]>,
-    pub u: Arc<[u8]>,
-    pub v: Arc<[u8]>,
-    pub uv: Arc<[u8]>,
+    pub y: PlaneBuffer,
+    pub u: PlaneBuffer,
+    pub v: PlaneBuffer,
+    pub uv: PlaneBuffer,
+    pub gpu_frame: Option<Arc<dyn GpuVideoFrameHandle>>,
 }
+
+impl PartialEq for Yuv420Frame {
+    fn eq(&self, other: &Self) -> bool {
+        let gpu_eq = match (&self.gpu_frame, &other.gpu_frame) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        self.width == other.width
+            && self.height == other.height
+            && self.bit_depth == other.bit_depth
+            && self.sar_num == other.sar_num
+            && self.sar_den == other.sar_den
+            && self.frame_id == other.frame_id
+            && self.plane_layout == other.plane_layout
+            && self.high_bit_upper_aligned == other.high_bit_upper_aligned
+            && self.y == other.y
+            && self.u == other.u
+            && self.v == other.v
+            && self.uv == other.uv
+            && gpu_eq
+    }
+}
+
+impl Eq for Yuv420Frame {}
 
 /// YUV420 の平面配置とビット深度から mpv の `video-params.pixelformat` 相当名を返す。
 pub(crate) fn yuv420_pixel_format_name(
@@ -347,6 +542,31 @@ impl Yuv420Frame {
         u: Vec<u8>,
         v: Vec<u8>,
     ) -> Self {
+        Self::new_planar_buffers(
+            width,
+            height,
+            bit_depth,
+            sar_num,
+            sar_den,
+            high_bit_upper_aligned,
+            PlaneBuffer::from_vec(y),
+            PlaneBuffer::from_vec(u),
+            PlaneBuffer::from_vec(v),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_planar_buffers(
+        width: u32,
+        height: u32,
+        bit_depth: u8,
+        sar_num: u32,
+        sar_den: u32,
+        high_bit_upper_aligned: bool,
+        y: PlaneBuffer,
+        u: PlaneBuffer,
+        v: PlaneBuffer,
+    ) -> Self {
         Self {
             width,
             height,
@@ -356,10 +576,11 @@ impl Yuv420Frame {
             frame_id: Self::next_frame_id(),
             plane_layout: Yuv420PlaneLayout::Planar3,
             high_bit_upper_aligned,
-            y: y.into(),
-            u: u.into(),
-            v: v.into(),
-            uv: Arc::from([]),
+            y,
+            u,
+            v,
+            uv: PlaneBuffer::empty(),
+            gpu_frame: None,
         }
     }
 
@@ -374,6 +595,29 @@ impl Yuv420Frame {
         y: Vec<u8>,
         uv: Vec<u8>,
     ) -> Self {
+        Self::new_semi_planar_buffers(
+            width,
+            height,
+            bit_depth,
+            sar_num,
+            sar_den,
+            high_bit_upper_aligned,
+            PlaneBuffer::from_vec(y),
+            PlaneBuffer::from_vec(uv),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_semi_planar_buffers(
+        width: u32,
+        height: u32,
+        bit_depth: u8,
+        sar_num: u32,
+        sar_den: u32,
+        high_bit_upper_aligned: bool,
+        y: PlaneBuffer,
+        uv: PlaneBuffer,
+    ) -> Self {
         Self {
             width,
             height,
@@ -383,11 +627,44 @@ impl Yuv420Frame {
             frame_id: Self::next_frame_id(),
             plane_layout: Yuv420PlaneLayout::SemiPlanar2,
             high_bit_upper_aligned,
-            y: y.into(),
-            u: Arc::from([]),
-            v: Arc::from([]),
-            uv: uv.into(),
+            y,
+            u: PlaneBuffer::empty(),
+            v: PlaneBuffer::empty(),
+            uv,
+            gpu_frame: None,
         }
+    }
+
+    /// GPU ゼロコピーテクスチャ（NV12 / P010）を直接保持するフレームを構築する。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_gpu(
+        width: u32,
+        height: u32,
+        bit_depth: u8,
+        sar_num: u32,
+        sar_den: u32,
+        high_bit_upper_aligned: bool,
+        gpu_frame: Arc<dyn GpuVideoFrameHandle>,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            bit_depth,
+            sar_num,
+            sar_den,
+            frame_id: Self::next_frame_id(),
+            plane_layout: Yuv420PlaneLayout::SemiPlanar2,
+            high_bit_upper_aligned,
+            y: PlaneBuffer::empty(),
+            u: PlaneBuffer::empty(),
+            v: PlaneBuffer::empty(),
+            uv: PlaneBuffer::empty(),
+            gpu_frame: Some(gpu_frame),
+        }
+    }
+
+    pub fn is_gpu_zero_copy(&self) -> bool {
+        self.gpu_frame.is_some()
     }
 
     pub fn display_aspect_ratio(&self) -> f64 {
@@ -438,6 +715,9 @@ impl Yuv420Frame {
             .ok_or_else(|| {
                 crate::error::YtbError::InvalidInput("YUV420  chroma 寸法が大きすぎます".into())
             })?;
+        if self.gpu_frame.is_some() {
+            return Ok(());
+        }
         let valid = match self.plane_layout {
             Yuv420PlaneLayout::Planar3 => {
                 self.y.len() == y_len && self.u.len() == c_len && self.v.len() == c_len
@@ -517,6 +797,9 @@ impl Yuv420Frame {
     }
 
     pub fn plane_bytes(&self) -> usize {
+        if self.gpu_frame.is_some() {
+            return 0;
+        }
         match self.plane_layout {
             Yuv420PlaneLayout::Planar3 => self.y.len() + self.u.len() + self.v.len(),
             Yuv420PlaneLayout::SemiPlanar2 => self.y.len() + self.uv.len(),
@@ -613,8 +896,11 @@ impl FrameCache {
     }
 
     /// フレームを追加する。容量超過分は古い順に eviction する。
-    /// 単体で容量を超えるフレームはキャッシュしない。
+    /// 単体で容量を超えるフレームや GPU ゼロコピーフレーム（リング／デコーダ面を占有する）はキャッシュしない。
     pub fn push(&mut self, frame: TimedYuv420Frame) {
+        if frame.frame.is_gpu_zero_copy() {
+            return;
+        }
         let bytes = Self::frame_bytes(&frame.frame);
         if bytes > self.capacity_bytes {
             return;
@@ -670,14 +956,19 @@ impl FrameCache {
 
     pub fn clear(&mut self) {
         self.frames.clear();
+        self.frames.shrink_to(0);
         self.total_bytes = 0;
     }
 }
+
+static NEXT_TIMED_FRAME_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// PTS を付けた YUV420 映像フレーム。
 /// HDR ピーク実測値だけは clone 間で共有し、表示対象になった最初の 1 回だけ計算する。
 #[derive(Debug, Clone)]
 pub struct TimedYuv420Frame {
+    frame_id: u64,
+    transfer_epoch: u64,
     pub pts_seconds: f64,
     pub frame: Yuv420Frame,
     measured_peak_nits: Arc<Mutex<Option<Option<f64>>>>,
@@ -685,11 +976,30 @@ pub struct TimedYuv420Frame {
 
 impl TimedYuv420Frame {
     pub fn new(pts_seconds: f64, frame: Yuv420Frame) -> Self {
+        let frame_id = NEXT_TIMED_FRAME_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self {
+            frame_id,
+            transfer_epoch: 0,
             pts_seconds,
             frame,
             measured_peak_nits: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// 非同期ピーク計測のフレーム識別子（clone 間で同一 ID を維持する）。
+    pub fn frame_id(&self) -> u64 {
+        self.frame_id
+    }
+
+    /// デコード時に確定した伝達特性エポックを設定する。
+    pub fn with_transfer_epoch(mut self, transfer_epoch: u64) -> Self {
+        self.transfer_epoch = transfer_epoch;
+        self
+    }
+
+    /// このフレームが属する伝達特性エポックを返す。
+    pub fn transfer_epoch(&self) -> u64 {
+        self.transfer_epoch
     }
 
     pub fn with_measured_peak(pts_seconds: f64, frame: Yuv420Frame, peak_nits: f64) -> Self {

@@ -241,28 +241,60 @@ impl HdrSurfaceOutput {
     }
 }
 
+/// 描画バックエンド非依存のレンダーターゲット形式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderTargetFormat {
+    Bgra8Unorm,
+    Bgra8UnormSrgb,
+    Rgba8Unorm,
+    Rgba8UnormSrgb,
+    Rgb10a2Unorm,
+    Rgba16Float,
+}
+
+/// 描画バックエンド非依存のサーフェス色空間。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SurfaceColorSpaceKind {
+    Srgb,
+    Bt2100Pq,
+    Bt2100Hlg,
+    ExtendedSrgbLinear,
+}
+
+/// 1 つのレンダーターゲット形式が対応する色空間一覧。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurfaceFormatCapability {
+    pub format: RenderTargetFormat,
+    pub color_spaces: Vec<SurfaceColorSpaceKind>,
+}
+
+/// バックエンド非依存のサーフェス色空間能力一覧。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SurfaceCapabilitiesInfo {
+    pub format_capabilities: Vec<SurfaceFormatCapability>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HdrSurfaceSelection {
-    pub format: wgpu::TextureFormat,
-    pub color_space: wgpu::SurfaceColorSpace,
+    pub format: RenderTargetFormat,
+    pub color_space: SurfaceColorSpaceKind,
     pub output: HdrSurfaceOutput,
 }
 
 /// transfer に合う HDR surface を選ぶ。使えない環境では None を返し、呼び出し側は SDR 変換へ退避する。
 pub fn select_hdr_surface(
-    capabilities: &wgpu::SurfaceCapabilities,
+    capabilities: &SurfaceCapabilitiesInfo,
     transfer: HdrTransfer,
 ) -> Option<HdrSurfaceSelection> {
     let (preferred, output) = match transfer {
         HdrTransfer::Sdr => return None,
-        HdrTransfer::Pq => (wgpu::SurfaceColorSpace::Bt2100Pq, HdrSurfaceOutput::Pq),
-        HdrTransfer::Hlg => (wgpu::SurfaceColorSpace::Bt2100Hlg, HdrSurfaceOutput::Hlg),
+        HdrTransfer::Pq => (SurfaceColorSpaceKind::Bt2100Pq, HdrSurfaceOutput::Pq),
+        HdrTransfer::Hlg => (SurfaceColorSpaceKind::Bt2100Hlg, HdrSurfaceOutput::Hlg),
     };
-    let preferred_spaces = preferred.to_color_spaces()?;
     if let Some(entry) = capabilities
         .format_capabilities
         .iter()
-        .find(|entry| entry.color_spaces.contains(preferred_spaces))
+        .find(|entry| entry.color_spaces.contains(&preferred))
     {
         return Some(HdrSurfaceSelection {
             format: entry.format,
@@ -270,12 +302,11 @@ pub fn select_hdr_surface(
             output,
         });
     }
-    let linear = wgpu::SurfaceColorSpace::ExtendedSrgbLinear;
-    let linear_spaces = linear.to_color_spaces()?;
+    let linear = SurfaceColorSpaceKind::ExtendedSrgbLinear;
     capabilities
         .format_capabilities
         .iter()
-        .find(|entry| entry.color_spaces.contains(linear_spaces))
+        .find(|entry| entry.color_spaces.contains(&linear))
         .map(|entry| HdrSurfaceSelection {
             format: entry.format,
             color_space: linear,
