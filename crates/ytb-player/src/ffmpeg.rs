@@ -1866,11 +1866,6 @@ impl VideoPlaybackHandle {
             cpu_video_queue_capacity(params),
         ));
         shared.set_pixel_format(initial_pixel_format);
-        // ゼロコピー有効時はデコーダ起動前から逆コマ送りキャッシュを無効化し、
-        // 起動直後の先頭フレーム群が CPU 転記経路へ迂回する競合窓を防ぐ。
-        if prepared.zero_copy.is_some() {
-            shared.set_frame_cache_enabled(false);
-        }
         let handle = Self {
             demuxer,
             packet_stream,

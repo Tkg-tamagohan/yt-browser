@@ -1432,6 +1432,17 @@ impl PlayerWindowApp {
             if hdr_compute_peak && frame.frame.is_gpu_zero_copy() {
                 if let Some(cached) = frame.measured_peak_nits() {
                     Some(cached)
+                } else if self.link.playback_paused() {
+                    // 一時停止中（シーク直後を含む）は ControlFlow::Wait へ入るため
+                    // 非同期計測の回収用再描画が発火しない。静止フレーム 1 枚だけ同期計測して即キャッシュする。
+                    let measured = self
+                        .renderer
+                        .as_ref()
+                        .and_then(|r| r.measure_gpu_peak_nits(&frame.frame, &metadata));
+                    if let Some(exact) = measured {
+                        frame.set_measured_peak_nits(Some(exact));
+                    }
+                    measured
                 } else {
                     let timeline_generation = (generation, video.decode_generation());
                     let measured = self.renderer.as_ref().map(|r| {

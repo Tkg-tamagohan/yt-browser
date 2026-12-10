@@ -716,6 +716,33 @@ impl GpuYuvRenderer {
     fn from_optional_adapter(adapter: Option<IDXGIAdapter1>) -> Result<Self, YtbError> {
         let (device, context, adapter_luid, is_warp, supports_zero_copy) =
             create_d3d11_device(adapter)?;
+        Self::from_device_parts(device, context, adapter_luid, is_warp, supports_zero_copy)
+    }
+
+    #[cfg(test)]
+    fn new_headless_warp() -> Result<Self, YtbError> {
+        let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+        let (device, context) = try_create_device(
+            None,
+            D3D_DRIVER_TYPE_WARP,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            &feature_levels,
+        )
+        .map_err(|e| YtbError::Render(format!("WARP 作成失敗: {e}")))?;
+        let (luid, is_software) =
+            inspect_device_adapter(&device).unwrap_or((LUID::default(), true));
+        let is_warp = is_software;
+        let supports_zero_copy = device_supports_zero_copy(&device, is_warp, false);
+        Self::from_device_parts(device, context, luid, is_warp, supports_zero_copy)
+    }
+
+    fn from_device_parts(
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        adapter_luid: LUID,
+        is_warp: bool,
+        supports_zero_copy: bool,
+    ) -> Result<Self, YtbError> {
         if let Ok(mt) = device.cast::<ID3D11Multithread>() {
             unsafe {
                 let _ = mt.SetMultithreadProtected(true);
@@ -2192,5 +2219,18 @@ mod tests {
         assert!(surface_color_space_to_dxgi(SurfaceColorSpaceKind::Bt2100Hlg).is_none());
         assert!(surface_color_space_to_dxgi(SurfaceColorSpaceKind::Bt2100Pq).is_some());
         assert!(surface_color_space_to_dxgi(SurfaceColorSpaceKind::ExtendedSrgbLinear).is_some());
+    }
+
+    #[test]
+    fn warp_device_reports_is_warp_and_disables_zero_copy() {
+        let renderer = GpuYuvRenderer::new_headless_warp().expect("WARP renderer");
+        assert!(
+            renderer.is_warp(),
+            "inspect_device_adapter が WARP をソフトウェアアダプタとして検出すること"
+        );
+        assert!(
+            !renderer.shared_device_context().supports_zero_copy(),
+            "WARP デバイスではゼロコピーが無効化されること"
+        );
     }
 }

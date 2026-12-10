@@ -393,9 +393,10 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
     let renderer = GpuYuvRenderer::new_headless().unwrap();
     let shared_ctx = renderer.shared_device_context();
 
-    // ハードウェア GPU（RX 7800 XT 等）では複数スライス配列の array_slice=1 の UV ストライド整合も
-    // 併せて検証する。CI のヘッドレス WARP では planar NV12 Texture2DArray の非 0 スライス UV SRV が
-    // 0 返却となるため slice=0 で uv_max クランプと cs_5_0 ピーク計測を検証する。
+    // ハードウェア GPU（RX 7800 XT 等）では複数スライス配列の array_slice=1 で DirectArraySlice の
+    // UV ストライド整合と uv_max クランプを検証する。CI のヘッドレス WARP では planar NV12 の
+    // Texture2DArray UV SRV が下半分で 0 返却となるドライバ制約があり本番でもゼロコピー無効のため、
+    // RingSlot (Texture2D) 側で uv_max クランプを検証し、P010 の cs_5_0 ピーク計測は slice=0 で検証する。
     let test_slice = if renderer.is_warp() { 0_u32 } else { 1_u32 };
     if !supports_planar_format(shared_ctx.device(), DXGI_FORMAT_NV12) {
         return;
@@ -482,27 +483,46 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
             None,
         );
     }
-    let nv12_srvs = shared_ctx
-        .create_direct_array_srvs(&nv12_tex, test_slice, false)
-        .unwrap();
-    let direct_nv12 = Arc::new(D3d11ZeroCopyFrame::from_direct_array_slice(
-        &nv12_tex,
-        nv12_srvs,
-        false,
-        Arc::new(()),
-    ));
-    let gpu_nv12_frame = Yuv420Frame::new_gpu(tex_w, vis_h, 8, 1, 1, false, direct_nv12);
-    let rgba = renderer.render_offscreen(&gpu_nv12_frame).unwrap();
-    assert_eq!(rgba.width, tex_w);
-    assert_eq!(rgba.height, vis_h);
-    // Check bottom-most visible row (y = 59): must be black with zero magenta bleed from row 60..64.
+    let mut nv12_ring = D3d11ZeroCopyRing::new(shared_ctx.clone());
+    let nv12_cancel = AtomicBool::new(false);
+    let ring_nv12 = nv12_ring
+        .copy_from_array_slice(&nv12_tex, test_slice, tex_w, vis_h, false, &nv12_cancel)
+        .unwrap()
+        .expect("NV12 RingSlot を取得できること");
+    let gpu_nv12_ring = Yuv420Frame::new_gpu(tex_w, vis_h, 8, 1, 1, false, ring_nv12);
+    let rgba_ring = renderer.render_offscreen(&gpu_nv12_ring).unwrap();
+    assert_eq!(rgba_ring.width, tex_w);
+    assert_eq!(rgba_ring.height, vis_h);
     let bottom_row_start = ((vis_h - 1) * tex_w * 4) as usize;
     for x in 0..tex_w as usize {
-        let px = &rgba.pixels[bottom_row_start + x * 4..bottom_row_start + x * 4 + 4];
+        let px = &rgba_ring.pixels[bottom_row_start + x * 4..bottom_row_start + x * 4 + 4];
         assert!(
             px[0] <= 2 && px[1] <= 2 && px[2] <= 2,
-            "uv_max クランプで端数パディング行のマゼンタ滲みを遮断すること (x={x}): {px:?}"
+            "RingSlot の uv_max クランプで端数パディング行のマゼンタ滲みを遮断すること (x={x}): {px:?}"
         );
+    }
+    if !renderer.is_warp() {
+        let nv12_srvs = shared_ctx
+            .create_direct_array_srvs(&nv12_tex, test_slice, false)
+            .unwrap();
+        let direct_nv12 = Arc::new(D3d11ZeroCopyFrame::from_direct_array_slice(
+            &nv12_tex,
+            nv12_srvs,
+            false,
+            Arc::new(()),
+        ));
+        let gpu_nv12_frame = Yuv420Frame::new_gpu(tex_w, vis_h, 8, 1, 1, false, direct_nv12);
+        let rgba = renderer.render_offscreen(&gpu_nv12_frame).unwrap();
+        assert_eq!(rgba.width, tex_w);
+        assert_eq!(rgba.height, vis_h);
+        // Check bottom-most visible row (y = 59): must be black with zero magenta bleed from row 60..64.
+        for x in 0..tex_w as usize {
+            let px = &rgba.pixels[bottom_row_start + x * 4..bottom_row_start + x * 4 + 4];
+            assert!(
+                px[0] <= 2 && px[1] <= 2 && px[2] <= 2,
+                "DirectArraySlice の uv_max クランプで端数パディング行のマゼンタ滲みを遮断すること (x={x}): {px:?}"
+            );
+        }
     }
 
     // 2. 10-bit P010 Texture2DArray: test cs_5_0 measure_gpu_peak_nits on DirectArraySlice and RingSlot.
