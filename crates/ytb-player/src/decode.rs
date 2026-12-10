@@ -14,7 +14,7 @@ use crate::demux::{
 use crate::error::YtbError;
 use crate::model::{AudioSpec, MediaInput, StreamingPcmBuffer};
 
-const STREAMING_PCM_CAPACITY_SECONDS: f64 = 12.0;
+const STREAMING_PCM_CAPACITY_SECONDS: f64 = 2.0;
 
 struct AudioDecoderCore {
     decoder: ffmpeg::decoder::Audio,

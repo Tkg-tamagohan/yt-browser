@@ -15,7 +15,10 @@ use winit::window::{Fullscreen, Window, WindowId, WindowLevel};
 use crate::audio::PlaybackShared;
 use crate::error::YtbError;
 use crate::ffmpeg::VideoPlaybackShared;
-use crate::hdr::{select_hdr_surface, HdrSurfaceOutput, ToneMapping};
+use crate::hdr::{
+    select_hdr_surface, HdrSurfaceOutput, RenderTargetFormat, SurfaceCapabilitiesInfo,
+    SurfaceColorSpaceKind, SurfaceFormatCapability, ToneMapping,
+};
 use crate::model::{due_frame_tolerance, TimedYuv420Frame};
 use crate::render::{GpuYuvRenderer, RenderColorOptions, SurfaceDrawResult};
 
@@ -1056,9 +1059,10 @@ impl PlayerWindowApp {
         let selection = metadata
             .is_hdr()
             .then(|| {
-                self.surface_capabilities
-                    .as_ref()
-                    .and_then(|capabilities| select_hdr_surface(capabilities, metadata.transfer))
+                self.surface_capabilities.as_ref().and_then(|capabilities| {
+                    let info = surface_capabilities_to_info(capabilities);
+                    select_hdr_surface(&info, metadata.transfer)
+                })
             })
             .flatten();
         let (Some(surface), Some(renderer), Some(config)) = (
@@ -1069,9 +1073,11 @@ impl PlayerWindowApp {
             return None;
         };
         if let Some(selection) = selection {
-            if config.format != selection.format || config.color_space != selection.color_space {
-                config.format = selection.format;
-                config.color_space = selection.color_space;
+            let wgpu_format = render_target_format_to_wgpu(selection.format);
+            let wgpu_color_space = surface_color_space_to_wgpu(selection.color_space);
+            if config.format != wgpu_format || config.color_space != wgpu_color_space {
+                config.format = wgpu_format;
+                config.color_space = wgpu_color_space;
                 surface.configure(renderer.device(), config);
             }
             return Some(selection.output);
@@ -1365,6 +1371,75 @@ pub fn run_player_window(
         return Err(YtbError::Render(error));
     }
     Ok(())
+}
+
+fn surface_capabilities_to_info(
+    capabilities: &wgpu::SurfaceCapabilities,
+) -> SurfaceCapabilitiesInfo {
+    let format_capabilities = capabilities
+        .format_capabilities
+        .iter()
+        .filter_map(|entry| {
+            let format = match entry.format {
+                wgpu::TextureFormat::Bgra8Unorm => RenderTargetFormat::Bgra8Unorm,
+                wgpu::TextureFormat::Bgra8UnormSrgb => RenderTargetFormat::Bgra8UnormSrgb,
+                wgpu::TextureFormat::Rgba8Unorm => RenderTargetFormat::Rgba8Unorm,
+                wgpu::TextureFormat::Rgba8UnormSrgb => RenderTargetFormat::Rgba8UnormSrgb,
+                wgpu::TextureFormat::Rgb10a2Unorm => RenderTargetFormat::Rgb10a2Unorm,
+                wgpu::TextureFormat::Rgba16Float => RenderTargetFormat::Rgba16Float,
+                _ => return None,
+            };
+            let mut color_spaces = Vec::new();
+            if entry.color_spaces.contains(wgpu::SurfaceColorSpaces::SRGB) {
+                color_spaces.push(SurfaceColorSpaceKind::Srgb);
+            }
+            if entry
+                .color_spaces
+                .contains(wgpu::SurfaceColorSpaces::BT2100_PQ)
+            {
+                color_spaces.push(SurfaceColorSpaceKind::Bt2100Pq);
+            }
+            if entry
+                .color_spaces
+                .contains(wgpu::SurfaceColorSpaces::BT2100_HLG)
+            {
+                color_spaces.push(SurfaceColorSpaceKind::Bt2100Hlg);
+            }
+            if entry
+                .color_spaces
+                .contains(wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR)
+            {
+                color_spaces.push(SurfaceColorSpaceKind::ExtendedSrgbLinear);
+            }
+            Some(SurfaceFormatCapability {
+                format,
+                color_spaces,
+            })
+        })
+        .collect();
+    SurfaceCapabilitiesInfo {
+        format_capabilities,
+    }
+}
+
+fn render_target_format_to_wgpu(format: RenderTargetFormat) -> wgpu::TextureFormat {
+    match format {
+        RenderTargetFormat::Bgra8Unorm => wgpu::TextureFormat::Bgra8Unorm,
+        RenderTargetFormat::Bgra8UnormSrgb => wgpu::TextureFormat::Bgra8UnormSrgb,
+        RenderTargetFormat::Rgba8Unorm => wgpu::TextureFormat::Rgba8Unorm,
+        RenderTargetFormat::Rgba8UnormSrgb => wgpu::TextureFormat::Rgba8UnormSrgb,
+        RenderTargetFormat::Rgb10a2Unorm => wgpu::TextureFormat::Rgb10a2Unorm,
+        RenderTargetFormat::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
+    }
+}
+
+fn surface_color_space_to_wgpu(color_space: SurfaceColorSpaceKind) -> wgpu::SurfaceColorSpace {
+    match color_space {
+        SurfaceColorSpaceKind::Srgb => wgpu::SurfaceColorSpace::Srgb,
+        SurfaceColorSpaceKind::Bt2100Pq => wgpu::SurfaceColorSpace::Bt2100Pq,
+        SurfaceColorSpaceKind::Bt2100Hlg => wgpu::SurfaceColorSpace::Bt2100Hlg,
+        SurfaceColorSpaceKind::ExtendedSrgbLinear => wgpu::SurfaceColorSpace::ExtendedSrgbLinear,
+    }
 }
 
 #[cfg(test)]

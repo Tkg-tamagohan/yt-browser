@@ -10,8 +10,10 @@ use tokio::sync::{broadcast, watch, Notify};
 
 use crate::audio::{AudioSink, AudioSinkHandle, PlaybackShared};
 use crate::decode::StreamingAudioDecodeHandle;
-use crate::demux::DemuxStreamInfo;
-use crate::demux::{SharedPacketDemuxer, DEFAULT_DEMUXER_MAX_BYTES};
+use crate::demux::{
+    audio_stream_sub_capacity, DemuxStreamInfo, SharedPacketDemuxer, SharedPacketMemory,
+    DEFAULT_DEMUXER_MAX_BYTES,
+};
 use crate::error::is_http_forbidden_message;
 use crate::ffmpeg::VideoPlaybackHandle;
 use crate::hdr::{HdrTransfer, ToneMapping, YuvColorSpace};
@@ -996,6 +998,9 @@ impl PlayerSession {
             core.playback = playback.clone();
             core.sink_handle = sink_handle;
             core.streaming_audio = streaming_audio;
+            if let Some(video) = &video {
+                video.shared().set_frame_cache_enabled(false);
+            }
             core.video = video;
             core.paused_for_cache = paused_for_cache(&core);
             let previous_sid = core.sid;
@@ -1739,7 +1744,7 @@ impl PlayerSession {
     ) -> CommandOutcome {
         let valid = match property {
             "pause" => value.as_bool().map(|pause| {
-                let playback = {
+                let (playback, video) = {
                     let mut core = self.core.lock().expect("session core poisoned");
                     if pause && !core.pause {
                         core.fallback_base = fallback_position(&core);
@@ -1748,8 +1753,15 @@ impl PlayerSession {
                         core.fallback_started = Instant::now();
                     }
                     core.pause = pause;
-                    core.playback.clone()
+                    (
+                        core.playback.clone(),
+                        (!pause).then(|| core.video.as_ref().map(|v| v.shared())).flatten(),
+                    )
                 };
+                if let Some(video_shared) = video {
+                    video_shared.set_frame_cache_enabled(false);
+                    video_shared.clear_frame_cache();
+                }
                 self.window_link.set_paused(pause);
                 if let Some(playback) = playback {
                     playback.set_paused(pause);
@@ -2099,10 +2111,11 @@ impl PlayerSession {
         // フレームを起点にすると数秒前へのワープになるため、現在位置から
         // 1.5 フレーム期間以内のものだけを採用する。
         let mut target = if direction < 0 {
-            match video.shared().cache_lookup(position, interval * 0.5) {
-                Some(current) if (position - current.pts_seconds) <= interval * 1.5 => {
-                    current.pts_seconds - interval
-                }
+            match video
+                .shared()
+                .latest_pts_at_or_before(position, interval * 0.5)
+            {
+                Some(pts) if (position - pts) <= interval * 1.5 => pts - interval,
                 _ => position - interval,
             }
         } else {
@@ -2189,6 +2202,7 @@ impl PlayerSession {
                 }
             }
         }
+        video.shared().set_frame_cache_enabled(true);
         let seek_outcome = self.seek_to_locked(target, request_id, true);
         events.extend(seek_outcome.events);
         if let Some(frame) = cache_hit {
@@ -2867,23 +2881,33 @@ fn load_stream_manifest(
         let audio_input_thread = audio_input.clone().expect("audio input checked");
         let video_cancel = cancel.cloned();
         let audio_cancel = cancel.cloned();
+        // DASH 分離ストリーム間で単一 SharedPacketMemory（総上限 forward_capacity_bytes）を共有し、
+        // 音声ストリーム単体は 2 MiB（または予算の 1/8）以下に抑える。
+        let shared_memory = Arc::new(SharedPacketMemory::new(forward_capacity_bytes));
+        let video_memory = Arc::clone(&shared_memory);
+        let audio_memory = Arc::clone(&shared_memory);
+        let audio_sub_limit = Some(audio_stream_sub_capacity(forward_capacity_bytes));
         let (video_opened, audio_opened) = std::thread::scope(|scope| {
             let video_open = scope.spawn(|| {
-                SharedPacketDemuxer::open_with_selection(
+                SharedPacketDemuxer::open_with_selection_and_memory(
                     video_input_thread,
                     video_cancel,
                     forward_capacity_bytes,
+                    video_memory,
                     true,
                     false,
+                    None,
                 )
             });
             let audio_open = scope.spawn(|| {
-                SharedPacketDemuxer::open_with_selection(
+                SharedPacketDemuxer::open_with_selection_and_memory(
                     audio_input_thread,
                     audio_cancel,
                     forward_capacity_bytes,
+                    audio_memory,
                     false,
                     true,
+                    audio_sub_limit,
                 )
             });
             (

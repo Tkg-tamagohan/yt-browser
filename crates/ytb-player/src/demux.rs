@@ -14,12 +14,37 @@ use crate::error::{is_http_forbidden_message, YtbError};
 use crate::model::{normalized_sample_aspect_ratio, MediaInput};
 
 pub const DEFAULT_DEMUXER_MAX_BYTES: usize = 48 * 1024 * 1024;
+pub const AUDIO_SUB_CAPACITY_MAX_BYTES: usize = 2 * 1024 * 1024;
+const PACKET_ACCOUNTING_OVERHEAD: usize = 256;
+const OVERFLOW_EXTRA_BYTES: usize = 4 * 1024 * 1024;
 const AV_TIME_BASE_SECONDS: f64 = 1_000_000.0;
+
+/// 分離音声ストリームの既定メモリ上限を算出する。
+pub(crate) fn audio_stream_sub_capacity(forward_capacity_bytes: usize) -> usize {
+    AUDIO_SUB_CAPACITY_MAX_BYTES
+        .min((forward_capacity_bytes / 8).max(64 * 1024))
+        .max(1)
+}
 
 /// FFmpeg の入力オプションを構築する。
 /// HTTP ヘッダは signed URL と cookie を保護するためログへ出さず、AVOption へだけ渡す。
 pub fn ffmpeg_input_options(input: &MediaInput) -> ffmpeg::Dictionary<'_> {
     let mut options = ffmpeg::Dictionary::new();
+    let is_remote =
+        input.location.starts_with("http://") || input.location.starts_with("https://");
+    if is_remote {
+        // 4K AV1/VP9 の avformat_find_stream_info 内部プローブによる一時メモリ膨張を抑える。
+        if !input.lavf_options.iter().any(|(k, _)| k == "probesize") {
+            options.set("probesize", "1048576");
+        }
+        if !input
+            .lavf_options
+            .iter()
+            .any(|(k, _)| k == "analyzeduration")
+        {
+            options.set("analyzeduration", "1000000");
+        }
+    }
     if let Some(headers) = input.ffmpeg_headers_payload() {
         options.set("headers", &headers);
     }
@@ -172,13 +197,13 @@ pub enum DemuxEvent {
     Error(String),
 }
 
-struct SharedPacketMemory {
+pub(crate) struct SharedPacketMemory {
     state: Mutex<(usize, usize)>,
     available: Condvar,
 }
 
 impl SharedPacketMemory {
-    fn new(capacity_bytes: usize) -> Self {
+    pub(crate) fn new(capacity_bytes: usize) -> Self {
         Self {
             state: Mutex::new((0, capacity_bytes.max(1))),
             available: Condvar::new(),
@@ -203,7 +228,7 @@ impl SharedPacketMemory {
                 *guard = (used + bytes, capacity);
                 return true;
             }
-            let timeout = Duration::from_millis(2);
+            let timeout = Duration::from_millis(50);
             let (next_guard, _) = self
                 .available
                 .wait_timeout(guard, timeout)
@@ -223,13 +248,14 @@ impl SharedPacketMemory {
         self.available.notify_all();
     }
 
-    fn wake(&self) {
+    pub(crate) fn wake(&self) {
         self.available.notify_all();
     }
 }
 
 struct PacketQueueInner {
     events: VecDeque<(DemuxEvent, usize)>,
+    used_bytes: usize,
     closed: bool,
 }
 
@@ -237,18 +263,52 @@ struct PacketQueueInner {
 pub struct DemuxPacketStream {
     inner: Mutex<PacketQueueInner>,
     memory: Arc<SharedPacketMemory>,
+    stream_capacity_bytes: Option<usize>,
     woke: Condvar,
+    space_available: Condvar,
 }
 
 impl DemuxPacketStream {
-    fn new(memory: Arc<SharedPacketMemory>) -> Self {
+    fn new(memory: Arc<SharedPacketMemory>, stream_capacity_bytes: Option<usize>) -> Self {
         Self {
             inner: Mutex::new(PacketQueueInner {
                 events: VecDeque::new(),
+                used_bytes: 0,
                 closed: false,
             }),
             memory,
+            stream_capacity_bytes: stream_capacity_bytes.map(|limit| limit.max(1)),
             woke: Condvar::new(),
+            space_available: Condvar::new(),
+        }
+    }
+
+    fn wait_stream_budget(
+        &self,
+        bytes: usize,
+        cancel: &AtomicBool,
+        interrupt: &AtomicBool,
+        ignore_stream_limit: bool,
+    ) -> bool {
+        let Some(limit) = self.stream_capacity_bytes else {
+            return true;
+        };
+        if ignore_stream_limit {
+            return true;
+        }
+        let mut inner = self.inner.lock().expect("packet queue poisoned");
+        loop {
+            if inner.closed || cancel.load(Ordering::Acquire) || interrupt.load(Ordering::Acquire) {
+                return false;
+            }
+            if inner.used_bytes + bytes <= limit || (inner.used_bytes == 0 && bytes > limit) {
+                return true;
+            }
+            let (next_guard, _) = self
+                .space_available
+                .wait_timeout(inner, Duration::from_millis(50))
+                .expect("packet queue poisoned");
+            inner = next_guard;
         }
     }
 
@@ -259,7 +319,10 @@ impl DemuxPacketStream {
         interrupt: &AtomicBool,
         overflow_capacity: Option<usize>,
     ) -> bool {
-        let bytes = packet.size();
+        let bytes = packet.size().saturating_add(PACKET_ACCOUNTING_OVERHEAD);
+        if !self.wait_stream_budget(bytes, cancel, interrupt, overflow_capacity.is_some()) {
+            return false;
+        }
         if !self
             .memory
             .acquire(bytes, cancel, interrupt, overflow_capacity)
@@ -272,6 +335,7 @@ impl DemuxPacketStream {
             self.memory.release(bytes);
             return false;
         }
+        inner.used_bytes = inner.used_bytes.saturating_add(bytes);
         inner.events.push_back((DemuxEvent::Packet(packet), bytes));
         drop(inner);
         self.woke.notify_one();
@@ -295,8 +359,13 @@ impl DemuxPacketStream {
             for (_, bytes) in inner.events.drain(..) {
                 released += bytes;
             }
+            inner.used_bytes = 0;
+            if inner.events.capacity() > 64 {
+                inner.events.shrink_to(64);
+            }
         }
         self.memory.release(released);
+        self.space_available.notify_all();
     }
 
     fn is_empty(&self) -> bool {
@@ -311,14 +380,18 @@ impl DemuxPacketStream {
         let mut inner = self.inner.lock().expect("packet queue poisoned");
         loop {
             if let Some((event, bytes)) = inner.events.pop_front() {
+                inner.used_bytes = inner.used_bytes.saturating_sub(bytes);
                 drop(inner);
                 self.memory.release(bytes);
+                if bytes > 0 {
+                    self.space_available.notify_all();
+                }
                 return Some(event);
             }
             if inner.closed {
                 return None;
             }
-            let timeout = Duration::from_millis(20);
+            let timeout = Duration::from_millis(100);
             let (next_guard, _) = self
                 .woke
                 .wait_timeout(inner, timeout)
@@ -331,18 +404,23 @@ impl DemuxPacketStream {
         let released = {
             let mut inner = self.inner.lock().expect("packet queue poisoned");
             inner.closed = true;
-            inner
+            inner.used_bytes = 0;
+            let total = inner
                 .events
                 .drain(..)
                 .map(|(_, bytes)| bytes)
-                .sum::<usize>()
+                .sum::<usize>();
+            inner.events.shrink_to(0);
+            total
         };
         self.memory.release(released);
         self.woke.notify_all();
+        self.space_available.notify_all();
     }
 
     fn wake(&self) {
         self.woke.notify_all();
+        self.space_available.notify_all();
     }
 }
 
@@ -410,6 +488,31 @@ impl SharedPacketDemuxer {
         want_video: bool,
         want_audio: bool,
     ) -> Result<OpenedDemuxer, YtbError> {
+        let memory = Arc::new(SharedPacketMemory::new(forward_capacity_bytes));
+        let audio_limit = (!want_video && want_audio)
+            .then(|| audio_stream_sub_capacity(forward_capacity_bytes));
+        Self::open_with_selection_and_memory(
+            input,
+            external_cancel,
+            forward_capacity_bytes,
+            memory,
+            want_video,
+            want_audio,
+            audio_limit,
+        )
+    }
+
+    /// 共有 `SharedPacketMemory` と任意ストリーム単位上限を指定して入力を開く。
+    /// DASH の分離映像・音声ストリーム間で単一パケット予算を共有するために使う。
+    pub(crate) fn open_with_selection_and_memory(
+        input: MediaInput,
+        external_cancel: Option<Arc<AtomicBool>>,
+        forward_capacity_bytes: usize,
+        memory: Arc<SharedPacketMemory>,
+        want_video: bool,
+        want_audio: bool,
+        audio_stream_capacity_bytes: Option<usize>,
+    ) -> Result<OpenedDemuxer, YtbError> {
         let cancel = external_cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         let interrupt = Arc::new(AtomicBool::new(false));
         let ictx =
@@ -451,17 +554,19 @@ impl SharedPacketDemuxer {
                 f64::max
             })
             .unwrap_or(0.0);
-        let memory = Arc::new(SharedPacketMemory::new(forward_capacity_bytes));
         let video_queue = video.as_ref().map(|stream| {
             (
                 stream.index,
-                Arc::new(DemuxPacketStream::new(Arc::clone(&memory))),
+                Arc::new(DemuxPacketStream::new(Arc::clone(&memory), None)),
             )
         });
         let audio_queue = audio.as_ref().map(|stream| {
             (
                 stream.index,
-                Arc::new(DemuxPacketStream::new(Arc::clone(&memory))),
+                Arc::new(DemuxPacketStream::new(
+                    Arc::clone(&memory),
+                    audio_stream_capacity_bytes,
+                )),
             )
         });
         let video_stream = video_queue
@@ -851,8 +956,7 @@ fn run_demux_thread(
                     let overflow_capacity = other_starving.then(|| {
                         state
                             .forward_capacity_bytes
-                            .saturating_mul(4)
-                            .max(state.forward_capacity_bytes)
+                            .saturating_add(OVERFLOW_EXTRA_BYTES)
                     });
                     if !queue.push_packet(
                         packet,

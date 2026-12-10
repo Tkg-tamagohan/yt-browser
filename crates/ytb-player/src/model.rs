@@ -289,9 +289,160 @@ pub enum Yuv420PlaneLayout {
     SemiPlanar2,
 }
 
+const MAX_POOLED_PLANES_PER_BUCKET: usize = 6;
+const MAX_POOLED_BUCKETS: usize = 8;
+
+/// 同一バイト長の YUV 平面バッファを再利用する有界フリーリスト。
+/// `Vec<u8>` から `Arc<[u8]>` への変換に伴う隠れた全量再確保と毎フレームの
+/// `VirtualAlloc` / `VirtualFree` を排除する。
+#[derive(Debug, Default)]
+pub struct PlaneBufferPool {
+    buckets: Mutex<Vec<(usize, Vec<Vec<u8>>)>>,
+}
+
+impl PlaneBufferPool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `exact_len` バイト分の書き込み先 `Vec<u8>` を借り出す（`len() == 0`, `capacity() >= exact_len`）。
+    pub fn acquire(&self, exact_len: usize) -> Vec<u8> {
+        if exact_len == 0 {
+            return Vec::new();
+        }
+        let mut buckets = self.buckets.lock().expect("plane buffer pool poisoned");
+        if let Some((_, list)) = buckets.iter_mut().find(|(len, _)| *len == exact_len) {
+            if let Some(mut buf) = list.pop() {
+                buf.clear();
+                return buf;
+            }
+        }
+        drop(buckets);
+        Vec::with_capacity(exact_len)
+    }
+
+    /// 使い終えた平面バッファをプールへ返却する。上限超過時は即座に解放する。
+    pub fn release(&self, mut buf: Vec<u8>, exact_len: usize) {
+        if exact_len == 0 || buf.capacity() < exact_len {
+            return;
+        }
+        buf.clear();
+        let mut buckets = self.buckets.lock().expect("plane buffer pool poisoned");
+        if let Some((_, list)) = buckets.iter_mut().find(|(len, _)| *len == exact_len) {
+            if list.len() < MAX_POOLED_PLANES_PER_BUCKET {
+                list.push(buf);
+            }
+            return;
+        }
+        if buckets.len() >= MAX_POOLED_BUCKETS {
+            buckets.remove(0);
+        }
+        buckets.push((exact_len, vec![buf]));
+    }
+
+    /// テスト・診断用: 現在プール内に待機中のバッファ総数を返す。
+    pub fn pooled_count(&self) -> usize {
+        self.buckets
+            .lock()
+            .expect("plane buffer pool poisoned")
+            .iter()
+            .map(|(_, list)| list.len())
+            .sum()
+    }
+}
+
+struct PooledPlaneInner {
+    data: Vec<u8>,
+    pool: Option<Arc<PlaneBufferPool>>,
+}
+
+impl Drop for PooledPlaneInner {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            let data = std::mem::take(&mut self.data);
+            let exact_len = data.len();
+            pool.release(data, exact_len);
+        }
+    }
+}
+
+#[derive(Clone)]
+enum PlaneBufferRepr {
+    Empty,
+    Shared(Arc<PooledPlaneInner>),
+}
+
+/// 参照カウント共有とプール返却を両立する YUV 平面バッファ。
+/// `Vec<u8>` をコピーせずそのまま包むため、`Arc<[u8]>` 変換時の二重確保が発生しない。
+#[derive(Clone)]
+pub struct PlaneBuffer(PlaneBufferRepr);
+
+impl PlaneBuffer {
+    pub fn empty() -> Self {
+        Self(PlaneBufferRepr::Empty)
+    }
+
+    pub fn from_vec(data: Vec<u8>) -> Self {
+        if data.is_empty() {
+            Self(PlaneBufferRepr::Empty)
+        } else {
+            Self(PlaneBufferRepr::Shared(Arc::new(PooledPlaneInner {
+                data,
+                pool: None,
+            })))
+        }
+    }
+
+    pub fn from_pooled(data: Vec<u8>, pool: Arc<PlaneBufferPool>) -> Self {
+        if data.is_empty() {
+            Self(PlaneBufferRepr::Empty)
+        } else {
+            Self(PlaneBufferRepr::Shared(Arc::new(PooledPlaneInner {
+                data,
+                pool: Some(pool),
+            })))
+        }
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        match &self.0 {
+            PlaneBufferRepr::Empty => &[],
+            PlaneBufferRepr::Shared(inner) => inner.data.as_slice(),
+        }
+    }
+}
+
+impl std::ops::Deref for PlaneBuffer {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for PlaneBuffer {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl std::fmt::Debug for PlaneBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.as_slice().iter().take(16)).finish()
+    }
+}
+
+impl PartialEq for PlaneBuffer {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for PlaneBuffer {}
+
 /// YUV420 の映像フレーム。
 /// 8bit では 1 画素 1 バイト、9bit 超では little-endian の 1 画素 2 バイトで保持する。
-/// 平面本体は `Arc<[u8]>` で共有し、clone は参照カウント操作だけで完了する。
+/// 平面本体は `PlaneBuffer` で共有し、clone は参照カウント操作だけで完了する。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Yuv420Frame {
     pub width: u32,
@@ -303,10 +454,10 @@ pub struct Yuv420Frame {
     pub plane_layout: Yuv420PlaneLayout,
     /// 9bit 超で上位詰め（P010LE など）なら true。planar 9〜16bit は通常 false で下位詰め。
     pub high_bit_upper_aligned: bool,
-    pub y: Arc<[u8]>,
-    pub u: Arc<[u8]>,
-    pub v: Arc<[u8]>,
-    pub uv: Arc<[u8]>,
+    pub y: PlaneBuffer,
+    pub u: PlaneBuffer,
+    pub v: PlaneBuffer,
+    pub uv: PlaneBuffer,
 }
 
 /// YUV420 の平面配置とビット深度から mpv の `video-params.pixelformat` 相当名を返す。
@@ -347,6 +498,31 @@ impl Yuv420Frame {
         u: Vec<u8>,
         v: Vec<u8>,
     ) -> Self {
+        Self::new_planar_buffers(
+            width,
+            height,
+            bit_depth,
+            sar_num,
+            sar_den,
+            high_bit_upper_aligned,
+            PlaneBuffer::from_vec(y),
+            PlaneBuffer::from_vec(u),
+            PlaneBuffer::from_vec(v),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_planar_buffers(
+        width: u32,
+        height: u32,
+        bit_depth: u8,
+        sar_num: u32,
+        sar_den: u32,
+        high_bit_upper_aligned: bool,
+        y: PlaneBuffer,
+        u: PlaneBuffer,
+        v: PlaneBuffer,
+    ) -> Self {
         Self {
             width,
             height,
@@ -356,10 +532,10 @@ impl Yuv420Frame {
             frame_id: Self::next_frame_id(),
             plane_layout: Yuv420PlaneLayout::Planar3,
             high_bit_upper_aligned,
-            y: y.into(),
-            u: u.into(),
-            v: v.into(),
-            uv: Arc::from([]),
+            y,
+            u,
+            v,
+            uv: PlaneBuffer::empty(),
         }
     }
 
@@ -374,6 +550,29 @@ impl Yuv420Frame {
         y: Vec<u8>,
         uv: Vec<u8>,
     ) -> Self {
+        Self::new_semi_planar_buffers(
+            width,
+            height,
+            bit_depth,
+            sar_num,
+            sar_den,
+            high_bit_upper_aligned,
+            PlaneBuffer::from_vec(y),
+            PlaneBuffer::from_vec(uv),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_semi_planar_buffers(
+        width: u32,
+        height: u32,
+        bit_depth: u8,
+        sar_num: u32,
+        sar_den: u32,
+        high_bit_upper_aligned: bool,
+        y: PlaneBuffer,
+        uv: PlaneBuffer,
+    ) -> Self {
         Self {
             width,
             height,
@@ -383,10 +582,10 @@ impl Yuv420Frame {
             frame_id: Self::next_frame_id(),
             plane_layout: Yuv420PlaneLayout::SemiPlanar2,
             high_bit_upper_aligned,
-            y: y.into(),
-            u: Arc::from([]),
-            v: Arc::from([]),
-            uv: uv.into(),
+            y,
+            u: PlaneBuffer::empty(),
+            v: PlaneBuffer::empty(),
+            uv,
         }
     }
 
@@ -670,6 +869,7 @@ impl FrameCache {
 
     pub fn clear(&mut self) {
         self.frames.clear();
+        self.frames.shrink_to(0);
         self.total_bytes = 0;
     }
 }

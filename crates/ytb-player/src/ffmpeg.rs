@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -20,10 +20,24 @@ use crate::hdr::{
 };
 use crate::model::{
     normalized_sample_aspect_ratio, select_due_frame, yuv420_pixel_format_name, FrameCache,
-    HwDecodeMode, MediaInput, TimedYuv420Frame, VideoParams, Yuv420Frame, Yuv420PlaneLayout,
+    HwDecodeMode, MediaInput, PlaneBuffer, PlaneBufferPool, TimedYuv420Frame, VideoParams,
+    Yuv420Frame, Yuv420PlaneLayout,
 };
 
-const VIDEO_QUEUE_CAPACITY: usize = 8;
+pub(crate) const VIDEO_QUEUE_CAPACITY_CPU: usize = 3;
+const VIDEO_QUEUE_CAPACITY_TINY_CPU: usize = 8;
+const TINY_VIDEO_PIXEL_THRESHOLD: u64 = 640 * 360;
+#[allow(dead_code)]
+pub(crate) const VIDEO_QUEUE_CAPACITY_ZERO_COPY: usize = 2;
+
+fn cpu_video_queue_capacity(params: VideoParams) -> usize {
+    let pixels = u64::from(params.width) * u64::from(params.height);
+    if pixels > 0 && pixels < TINY_VIDEO_PIXEL_THRESHOLD {
+        VIDEO_QUEUE_CAPACITY_TINY_CPU
+    } else {
+        VIDEO_QUEUE_CAPACITY_CPU
+    }
+}
 /// 逆コマ送りフレームキャッシュの既定総バイト数上限（16 MiB）。
 /// `--demuxer-max-back-bytes` 未指定時は mpv 同様の既定値へ合わせる。
 pub const FRAME_CACHE_CAPACITY_BYTES: usize = 16 * 1024 * 1024;
@@ -88,7 +102,7 @@ fn receive_first_frame(decoder: &mut ffmpeg::decoder::Video) -> Result<Option<Vi
 
 fn frame_from_video(frame: &Video, fallback_sar: (u32, u32)) -> Result<Yuv420Frame, YtbError> {
     let mut scaler_state = None;
-    convert_frame_to_yuv420(frame, &mut scaler_state, fallback_sar)
+    convert_frame_to_yuv420(frame, &mut scaler_state, fallback_sar, None)
 }
 
 fn sample_aspect_ratio(value: ffmpeg::Rational) -> (u32, u32) {
@@ -147,13 +161,14 @@ fn copy_yuv420_frame(
     frame: &Video,
     output: Yuv420OutputFormat,
     fallback_sar: (u32, u32),
+    plane_pool: Option<&Arc<PlaneBufferPool>>,
 ) -> Result<Yuv420Frame, YtbError> {
     let width = frame.width();
     let height = frame.height();
     let (sar_num, sar_den) = effective_frame_sample_aspect_ratio(frame, fallback_sar);
-    let y = copy_plane(frame, 0, width, height, output.bit_depth, 1);
+    let y = copy_plane_pooled(frame, 0, width, height, output.bit_depth, 1, plane_pool);
     let result = match output.plane_layout {
-        Yuv420PlaneLayout::Planar3 => Yuv420Frame::new_planar(
+        Yuv420PlaneLayout::Planar3 => Yuv420Frame::new_planar_buffers(
             width,
             height,
             output.bit_depth,
@@ -161,24 +176,26 @@ fn copy_yuv420_frame(
             sar_den,
             output.high_bit_upper_aligned,
             y,
-            copy_plane(
+            copy_plane_pooled(
                 frame,
                 1,
                 width.div_ceil(2),
                 height.div_ceil(2),
                 output.bit_depth,
                 1,
+                plane_pool,
             ),
-            copy_plane(
+            copy_plane_pooled(
                 frame,
                 2,
                 width.div_ceil(2),
                 height.div_ceil(2),
                 output.bit_depth,
                 1,
+                plane_pool,
             ),
         ),
-        Yuv420PlaneLayout::SemiPlanar2 => Yuv420Frame::new_semi_planar(
+        Yuv420PlaneLayout::SemiPlanar2 => Yuv420Frame::new_semi_planar_buffers(
             width,
             height,
             output.bit_depth,
@@ -186,13 +203,14 @@ fn copy_yuv420_frame(
             sar_den,
             output.high_bit_upper_aligned,
             y,
-            copy_plane(
+            copy_plane_pooled(
                 frame,
                 1,
                 width.div_ceil(2),
                 height.div_ceil(2),
                 output.bit_depth,
                 2,
+                plane_pool,
             ),
         ),
     };
@@ -200,6 +218,39 @@ fn copy_yuv420_frame(
     Ok(result)
 }
 
+fn copy_plane_pooled(
+    frame: &Video,
+    plane: usize,
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    components: usize,
+    plane_pool: Option<&Arc<PlaneBufferPool>>,
+) -> PlaneBuffer {
+    let stride = frame.stride(plane);
+    let bytes_per_sample = if bit_depth > 8 { 2 } else { 1 };
+    let row_len = width as usize * bytes_per_sample * components;
+    let total_len = row_len * height as usize;
+    let mut output = match plane_pool {
+        Some(pool) => pool.acquire(total_len),
+        None => Vec::with_capacity(total_len),
+    };
+    let data = frame.data(plane);
+    if stride == row_len {
+        output.extend_from_slice(&data[..total_len]);
+    } else {
+        for row in 0..height as usize {
+            let start = row * stride;
+            output.extend_from_slice(&data[start..start + row_len]);
+        }
+    }
+    match plane_pool {
+        Some(pool) => PlaneBuffer::from_pooled(output, Arc::clone(pool)),
+        None => PlaneBuffer::from_vec(output),
+    }
+}
+
+#[cfg(test)]
 fn copy_plane(
     frame: &Video,
     plane: usize,
@@ -208,16 +259,9 @@ fn copy_plane(
     bit_depth: u8,
     components: usize,
 ) -> Vec<u8> {
-    let stride = frame.stride(plane);
-    let bytes_per_sample = if bit_depth > 8 { 2 } else { 1 };
-    let row_len = width as usize * bytes_per_sample * components;
-    let mut output = Vec::with_capacity(row_len * height as usize);
-    let data = frame.data(plane);
-    for row in 0..height as usize {
-        let start = row * stride;
-        output.extend_from_slice(&data[start..start + row_len]);
-    }
-    output
+    copy_plane_pooled(frame, plane, width, height, bit_depth, components, None)
+        .as_slice()
+        .to_vec()
 }
 
 fn yuv420_output_format(source: Pixel) -> Yuv420OutputFormat {
@@ -689,13 +733,15 @@ type FrameArrivalNotify = Arc<dyn Fn() + Send + Sync>;
 /// decode 済み映像フレームの有界キューと EOF 状態。
 pub struct VideoPlaybackShared {
     queue: Mutex<VecDeque<TimedYuv420Frame>>,
+    queue_space_available: Condvar,
     queue_bytes: AtomicU64,
-    queue_capacity_bytes: usize,
+    queue_capacity_frames: AtomicUsize,
     params: VideoParams,
     eof_reached: AtomicBool,
     dropped_frames: AtomicU64,
     error: Mutex<Option<String>>,
     frame_cache: Mutex<FrameCache>,
+    frame_cache_enabled: AtomicBool,
     step_frame: Mutex<Option<TimedYuv420Frame>>,
     last_presented: Mutex<Option<TimedYuv420Frame>>,
     color_metadata: Mutex<VideoColorMetadata>,
@@ -721,7 +767,7 @@ impl VideoPlaybackShared {
             params,
             color_metadata,
             cache_capacity_bytes,
-            DEFAULT_DEMUXER_MAX_BYTES,
+            VIDEO_QUEUE_CAPACITY_CPU,
         )
     }
 
@@ -729,17 +775,19 @@ impl VideoPlaybackShared {
         params: VideoParams,
         color_metadata: VideoColorMetadata,
         cache_capacity_bytes: usize,
-        queue_capacity_bytes: usize,
+        queue_capacity_frames: usize,
     ) -> Self {
         Self {
             queue: Mutex::new(VecDeque::new()),
+            queue_space_available: Condvar::new(),
             queue_bytes: AtomicU64::new(0),
-            queue_capacity_bytes: queue_capacity_bytes.max(1),
+            queue_capacity_frames: AtomicUsize::new(queue_capacity_frames.max(1)),
             params,
             eof_reached: AtomicBool::new(false),
             dropped_frames: AtomicU64::new(0),
             error: Mutex::new(None),
             frame_cache: Mutex::new(FrameCache::new(cache_capacity_bytes)),
+            frame_cache_enabled: AtomicBool::new(true),
             step_frame: Mutex::new(None),
             last_presented: Mutex::new(None),
             color_metadata: Mutex::new(color_metadata),
@@ -748,6 +796,31 @@ impl VideoPlaybackShared {
             hdr_compute_peak: AtomicBool::new(false),
             frame_arrival_notify: Mutex::new(None),
         }
+    }
+
+    /// 逆コマ送り用フレームキャッシュへの常時蓄積を有効・無効化する。
+    /// 通常再生時は無効にして 16 MiB 相当の未圧縮フレーム常駐を防ぎ、
+    /// コマ送り開始時だけオンデマンドで有効化する。
+    pub fn set_frame_cache_enabled(&self, enabled: bool) {
+        self.frame_cache_enabled.store(enabled, Ordering::Release);
+    }
+
+    /// 逆コマ送り用フレームキャッシュを破棄し、内部バッファ容量も解放する。
+    pub fn clear_frame_cache(&self) {
+        self.frame_cache
+            .lock()
+            .expect("frame cache poisoned")
+            .clear();
+    }
+
+    /// 未圧縮映像キューの上限枚数を返す。
+    pub fn queue_capacity_frames(&self) -> usize {
+        self.queue_capacity_frames.load(Ordering::Acquire).max(1)
+    }
+
+    /// 未圧縮映像キューの待機スレッドを起床させる。
+    pub fn wake_queue_waiters(&self) {
+        self.queue_space_available.notify_all();
     }
 
     pub fn color_metadata(&self) -> VideoColorMetadata {
@@ -1003,6 +1076,50 @@ impl VideoPlaybackShared {
             .is_some()
     }
 
+    /// `target + tolerance` 以下で最も現在位置に近いフレーム PTS を返す。
+    /// `frame_cache` が無効な通常再生中でも `step_frame`・`queue`・`last_presented` から
+    /// 表示中フレームの PTS を取得できる。
+    pub fn latest_pts_at_or_before(&self, target: f64, tolerance: f64) -> Option<f64> {
+        let limit = target + tolerance;
+        let mut best: Option<f64> = None;
+        let mut consider = |pts: f64| {
+            if pts <= limit && best.is_none_or(|current| pts > current) {
+                best = Some(pts);
+            }
+        };
+        if let Some(frame) = self
+            .step_frame
+            .lock()
+            .expect("step frame poisoned")
+            .as_ref()
+        {
+            consider(frame.pts_seconds);
+        }
+        if let Some(frame) = self
+            .frame_cache
+            .lock()
+            .expect("frame cache poisoned")
+            .lookup(target, tolerance)
+        {
+            consider(frame.pts_seconds);
+        }
+        {
+            let queue = self.queue.lock().expect("video queue poisoned");
+            for frame in queue.iter() {
+                consider(frame.pts_seconds);
+            }
+        }
+        if let Some(frame) = self
+            .last_presented
+            .lock()
+            .expect("last presented poisoned")
+            .as_ref()
+        {
+            consider(frame.pts_seconds);
+        }
+        best
+    }
+
     pub fn front_pts_seconds(&self) -> Option<f64> {
         self.queue
             .lock()
@@ -1019,6 +1136,7 @@ impl VideoPlaybackShared {
             .ok();
     }
 
+    #[allow(dead_code)]
     fn queue_bytes(&self) -> usize {
         usize::try_from(self.queue_bytes.load(Ordering::Acquire)).unwrap_or(usize::MAX)
     }
@@ -1077,6 +1195,7 @@ impl VideoPlaybackShared {
         }
         let frame_bytes = selection.frame.frame.plane_bytes();
         self.release_queue_bytes(frame_bytes * (selection.dropped_before_present + 1));
+        self.queue_space_available.notify_all();
         let frame = self.prepare_display_frame(selection.frame);
         *self.last_presented.lock().expect("last presented poisoned") = Some(frame.clone());
         Some(frame)
@@ -1092,11 +1211,14 @@ impl VideoPlaybackShared {
     /// 前進コマ送り用に、既にデコード済みの次フレームを queue から取り出す。
     /// 取得できた場合は demux/decoder へ一切制御を送らない。
     pub fn take_forward_step_frame(&self, target_seconds: f64) -> Option<TimedYuv420Frame> {
-        let mut queue = self.queue.lock().expect("video queue poisoned");
-        let selection = select_due_frame(&mut queue, target_seconds, self.params.frame_interval());
+        let selection = {
+            let mut queue = self.queue.lock().expect("video queue poisoned");
+            select_due_frame(&mut queue, target_seconds, self.params.frame_interval())
+        };
         if let Some(selection) = &selection {
             let frame_bytes = selection.frame.frame.plane_bytes();
             self.release_queue_bytes(frame_bytes * (selection.dropped_before_present + 1));
+            self.queue_space_available.notify_all();
         }
         selection.map(|selection| selection.frame)
     }
@@ -1113,8 +1235,15 @@ impl VideoPlaybackShared {
     /// 表示キューと step フレームだけをクリアし、フレームキャッシュは保持する。
     /// コマ送りのパイプライン再整列用。通常のシークでは使わない。
     pub fn clear_queue_keep_cache(&self) {
-        self.queue.lock().expect("video queue poisoned").clear();
+        {
+            let mut queue = self.queue.lock().expect("video queue poisoned");
+            queue.clear();
+            if queue.capacity() > 8 {
+                queue.shrink_to(8);
+            }
+        }
         self.queue_bytes.store(0, Ordering::Release);
+        self.queue_space_available.notify_all();
         *self.step_frame.lock().expect("step frame poisoned") = None;
         *self.last_presented.lock().expect("last presented poisoned") = None;
         self.eof_reached.store(false, Ordering::Release);
@@ -1125,10 +1254,12 @@ impl VideoPlaybackShared {
         self.set_pixel_format(frame.frame.pixel_format_name());
         self.queue_bytes
             .fetch_add(frame.frame.plane_bytes() as u64, Ordering::AcqRel);
-        self.frame_cache
-            .lock()
-            .expect("frame cache poisoned")
-            .push(frame.clone());
+        if self.frame_cache_enabled.load(Ordering::Acquire) {
+            self.frame_cache
+                .lock()
+                .expect("frame cache poisoned")
+                .push(frame.clone());
+        }
         let woke_empty_queue = {
             let mut queue = self.queue.lock().expect("video queue poisoned");
             let was_empty = queue.is_empty();
@@ -1141,8 +1272,15 @@ impl VideoPlaybackShared {
     }
 
     fn clear(&self) {
-        self.queue.lock().expect("video queue poisoned").clear();
+        {
+            let mut queue = self.queue.lock().expect("video queue poisoned");
+            queue.clear();
+            if queue.capacity() > 8 {
+                queue.shrink_to(8);
+            }
+        }
         self.queue_bytes.store(0, Ordering::Release);
+        self.queue_space_available.notify_all();
         self.frame_cache
             .lock()
             .expect("frame cache poisoned")
@@ -1310,11 +1448,12 @@ impl VideoPlaybackHandle {
             time_base: stream.time_base,
             pts_origin_seconds: pts_origin_seconds.unwrap_or_else(|| demuxer.origin_seconds()),
         };
+        let _ = forward_capacity_bytes;
         let shared = Arc::new(VideoPlaybackShared::with_frame_capacities(
             params,
             color_metadata,
             cache_capacity_bytes,
-            forward_capacity_bytes,
+            cpu_video_queue_capacity(params),
         ));
         shared.set_pixel_format(initial_pixel_format);
         let handle = Self {
@@ -1404,6 +1543,7 @@ impl VideoPlaybackHandle {
         if let Some(task) = task {
             self.shared.block_decode_generation();
             task.cancel.store(true, Ordering::Release);
+            self.shared.wake_queue_waiters();
             self.packet_stream.close();
             join_decode_task(task);
         }
@@ -1450,6 +1590,8 @@ fn run_video_decoder(
         start_seconds,
     };
     let mut scaler_state: Option<(Pixel, u32, u32, ffmpeg::software::scaling::Context)> = None;
+    let plane_pool = Arc::new(PlaneBufferPool::new());
+    let mut hw_transfer_frame = Video::empty();
     let mut seek_edge = SeekEdgeFrame::default();
     let mut hardware_output_started = false;
     // HW decoder が初期化には成功しても最初の packet で decode 不可を返す環境では、
@@ -1499,6 +1641,8 @@ fn run_video_decoder(
                             &shared,
                             &cancel,
                             &mut scaler_state,
+                            &plane_pool,
+                            &mut hw_transfer_frame,
                             &mut seek_edge,
                             cache_leading_frames,
                             generation,
@@ -1563,6 +1707,8 @@ fn run_video_decoder(
                                 &shared,
                                 &cancel,
                                 &mut scaler_state,
+                                &plane_pool,
+                                &mut hw_transfer_frame,
                                 &mut seek_edge,
                                 cache_leading_frames,
                                 generation,
@@ -1574,15 +1720,7 @@ fn run_video_decoder(
                             if !cancel.load(Ordering::Acquire) {
                                 if !seek_edge.pushed_any
                                     && seek_edge.latest_skipped.is_some()
-                                    && wait_for_queue_space(
-                                        &shared,
-                                        &cancel,
-                                        seek_edge
-                                            .latest_skipped
-                                            .as_ref()
-                                            .map(|frame| frame.frame.plane_bytes())
-                                            .unwrap_or(0),
-                                    )
+                                    && wait_for_queue_space(&shared, &cancel)
                                 {
                                     if let Some(frame) = seek_edge.latest_skipped.take() {
                                         shared.push_frame_for_generation(frame, generation);
@@ -1632,6 +1770,8 @@ fn run_video_decoder(
                                             &shared,
                                             &cancel,
                                             &mut scaler_state,
+                                            &plane_pool,
+                                            &mut hw_transfer_frame,
                                             &mut seek_edge,
                                             cache_leading_frames,
                                             generation,
@@ -1659,6 +1799,8 @@ fn run_video_decoder(
                                             &shared,
                                             &cancel,
                                             &mut scaler_state,
+                                            &plane_pool,
+                                            &mut hw_transfer_frame,
                                             &mut seek_edge,
                                             cache_leading_frames,
                                             generation,
@@ -1706,17 +1848,31 @@ fn is_hardware_frame_format(format: Pixel) -> bool {
     )
 }
 
-fn transfer_hardware_frame(frame: &Video) -> Result<Video, YtbError> {
-    let mut software = Video::empty();
+/// HW デコードフレームを既存の転記先 `Video` バッファへ再利用転送する。
+/// 寸法やフォーマットが一致する定常フレームでは `av_frame_get_buffer`（大規模 `VirtualAlloc`）
+/// を回避し、不一致時または初回のみ `av_frame_unref` 後に再確保する。
+fn transfer_hardware_frame_reused(frame: &Video, dst: &mut Video) -> Result<(), YtbError> {
     unsafe {
-        let result =
-            ffmpeg::ffi::av_hwframe_transfer_data(software.as_mut_ptr(), frame.as_ptr(), 0);
+        let dst_ptr = dst.as_mut_ptr();
+        let src_ptr = frame.as_ptr();
+        let has_buffer = !(*dst_ptr).buf[0].is_null();
+        let dimensions_match =
+            (*dst_ptr).width == (*src_ptr).width && (*dst_ptr).height == (*src_ptr).height;
+        if has_buffer && (!dimensions_match || ffmpeg::ffi::av_frame_is_writable(dst_ptr) == 0) {
+            ffmpeg::ffi::av_frame_unref(dst_ptr);
+        }
+        let mut result = ffmpeg::ffi::av_hwframe_transfer_data(dst_ptr, src_ptr, 0);
+        if result < 0 && has_buffer {
+            // sw_format 変化等で既存バッファへ転記できなかった場合は解放して 1 回だけ再試行する。
+            ffmpeg::ffi::av_frame_unref(dst_ptr);
+            result = ffmpeg::ffi::av_hwframe_transfer_data(dst_ptr, src_ptr, 0);
+        }
         if result < 0 {
             return Err(ffmpeg::Error::from(result).into());
         }
-        ffmpeg::ffi::av_frame_copy_props(software.as_mut_ptr(), frame.as_ptr());
+        ffmpeg::ffi::av_frame_copy_props(dst_ptr, src_ptr);
     }
-    Ok(software)
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1726,6 +1882,8 @@ fn drain_video_frames(
     shared: &Arc<VideoPlaybackShared>,
     cancel: &Arc<AtomicBool>,
     scaler_state: &mut Option<(Pixel, u32, u32, ffmpeg::software::scaling::Context)>,
+    plane_pool: &Arc<PlaneBufferPool>,
+    hw_transfer_frame: &mut Video,
     seek_edge: &mut SeekEdgeFrame,
     cache_leading_frames: bool,
     generation: u64,
@@ -1739,15 +1897,16 @@ fn drain_video_frames(
         let mut decoded = Video::empty();
         match decoder.receive_frame(&mut decoded) {
             Ok(()) => {
-                let decoded = if is_hardware_frame_format(decoded.format()) {
-                    transfer_hardware_frame(&decoded)?
+                let decoded_ref: &Video = if is_hardware_frame_format(decoded.format()) {
+                    transfer_hardware_frame_reused(&decoded, hw_transfer_frame)?;
+                    hw_transfer_frame
                 } else {
-                    decoded
+                    &decoded
                 };
                 if cancel.load(Ordering::Acquire) {
                     return Ok(());
                 }
-                let pts_seconds = decoded.timestamp().or_else(|| decoded.pts()).map(|pts| {
+                let pts_seconds = decoded_ref.timestamp().or_else(|| decoded_ref.pts()).map(|pts| {
                     normalized_pts_seconds(pts, timeline.time_base, timeline.pts_origin_seconds)
                 });
                 let Some(pts_seconds) = pts_seconds else {
@@ -1759,16 +1918,21 @@ fn drain_video_frames(
                     continue;
                 }
                 let prior_metadata = shared.color_metadata();
-                let mut frame_metadata = color_metadata_from_frame(&decoded, prior_metadata);
-                let (mastering, max_cll, max_fall) = frame_hdr_side_data(&decoded);
+                let mut frame_metadata = color_metadata_from_frame(decoded_ref, prior_metadata);
+                let (mastering, max_cll, max_fall) = frame_hdr_side_data(decoded_ref);
                 frame_metadata.merge_side_data(mastering, max_cll, max_fall);
-                let frame_duration = if decoded.duration() > 0 {
-                    decoded.duration() as f64 * f64::from(timeline.time_base)
+                let frame_duration = if decoded_ref.duration() > 0 {
+                    decoded_ref.duration() as f64 * f64::from(timeline.time_base)
                 } else {
                     shared.params().frame_interval()
                 };
                 let decoder_sar = (shared.params().sar_num, shared.params().sar_den);
-                let yuv = convert_frame_to_yuv420(&decoded, scaler_state, decoder_sar)?;
+                let yuv = convert_frame_to_yuv420(
+                    decoded_ref,
+                    scaler_state,
+                    decoder_sar,
+                    Some(plane_pool),
+                )?;
                 *hardware_output_started = true;
                 if cancel.load(Ordering::Acquire) {
                     return Ok(());
@@ -1795,7 +1959,7 @@ fn drain_video_frames(
                             let capacity_frames =
                                 shared.cache_capacity_bytes() / frame_bytes.max(1);
                             let window_frames =
-                                capacity_frames.saturating_sub(VIDEO_QUEUE_CAPACITY);
+                                capacity_frames.saturating_sub(shared.queue_capacity_frames());
                             let window_seconds = window_frames as f64 * params.frame_interval();
                             if pts_seconds >= timeline.start_seconds - window_seconds {
                                 if cancel.load(Ordering::Acquire) {
@@ -1811,7 +1975,7 @@ fn drain_video_frames(
                     seek_edge.latest_skipped = Some(timed_frame);
                     continue;
                 }
-                if !wait_for_queue_space(shared, cancel, timed_frame.frame.plane_bytes()) {
+                if !wait_for_queue_space(shared, cancel) {
                     return Ok(());
                 }
                 if cancel.load(Ordering::Acquire) {
@@ -1837,10 +2001,11 @@ fn convert_frame_to_yuv420(
     frame: &Video,
     scaler_state: &mut Option<(Pixel, u32, u32, ffmpeg::software::scaling::Context)>,
     fallback_sar: (u32, u32),
+    plane_pool: Option<&Arc<PlaneBufferPool>>,
 ) -> Result<Yuv420Frame, YtbError> {
     let output = yuv420_output_format(frame.format());
     if frame.format() == output.pixel {
-        return copy_yuv420_frame(frame, output, fallback_sar);
+        return copy_yuv420_frame(frame, output, fallback_sar, plane_pool);
     }
     let key = (frame.format(), frame.width(), frame.height());
     if scaler_state
@@ -1860,25 +2025,23 @@ fn convert_frame_to_yuv420(
     let effective_sar = effective_frame_sample_aspect_ratio(frame, fallback_sar);
     let mut converted = Video::empty();
     scaler.run(frame, &mut converted)?;
-    copy_yuv420_frame(&converted, output, effective_sar)
+    copy_yuv420_frame(&converted, output, effective_sar, plane_pool)
 }
 
-fn wait_for_queue_space(
-    shared: &Arc<VideoPlaybackShared>,
-    cancel: &Arc<AtomicBool>,
-    frame_bytes: usize,
-) -> bool {
+fn wait_for_queue_space(shared: &Arc<VideoPlaybackShared>, cancel: &Arc<AtomicBool>) -> bool {
+    let mut queue = shared.queue.lock().expect("video queue poisoned");
     loop {
         if cancel.load(Ordering::Acquire) {
             return false;
         }
-        let queue_bytes = shared.queue_bytes();
-        let bytes_fit = queue_bytes + frame_bytes <= shared.queue_capacity_bytes
-            || (queue_bytes == 0 && frame_bytes > shared.queue_capacity_bytes);
-        if shared.queue_len() < VIDEO_QUEUE_CAPACITY && bytes_fit {
+        if queue.len() < shared.queue_capacity_frames() {
             return true;
         }
-        thread::sleep(Duration::from_millis(2));
+        let (next_guard, _) = shared
+            .queue_space_available
+            .wait_timeout(queue, Duration::from_millis(50))
+            .expect("video queue poisoned");
+        queue = next_guard;
     }
 }
 
