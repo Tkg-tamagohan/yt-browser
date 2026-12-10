@@ -1109,7 +1109,7 @@ impl VideoPlaybackShared {
     }
 
     pub fn ensure_measured_peak_nits(&self, frame: &TimedYuv420Frame) -> Option<f64> {
-        if self.hdr_compute_peak() {
+        if self.hdr_compute_peak() && !frame.frame.is_gpu_zero_copy() {
             let metadata = self.color_metadata();
             return frame
                 .measured_peak_nits_or_compute(|| measure_peak_nits(&frame.frame, &metadata));
@@ -1164,8 +1164,9 @@ impl VideoPlaybackShared {
     }
 
     /// 表示対象になったフレームだけ HDR ピークを遅延計測し、clone 間キャッシュへ保存する。
+    /// GPU ゼロコピーフレームは CPU 平面が空のため、ここでは計測せず窓描画側の `cs_5_0` 計測へ委ねる。
     fn prepare_display_frame(&self, frame: TimedYuv420Frame) -> TimedYuv420Frame {
-        if self.hdr_compute_peak() {
+        if self.hdr_compute_peak() && !frame.frame.is_gpu_zero_copy() {
             let metadata = self.color_metadata();
             frame.measured_peak_nits_or_compute(|| measure_peak_nits(&frame.frame, &metadata));
         }
@@ -2883,5 +2884,56 @@ mod tests {
                 ffmpeg::ffi::FF_THREAD_FRAME | ffmpeg::ffi::FF_THREAD_SLICE
             );
         }
+    }
+
+    #[derive(Debug)]
+    struct DummyGpuZeroCopyHandle;
+
+    impl crate::model::GpuVideoFrameHandle for DummyGpuZeroCopyHandle {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn is_10bit(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn v42_zc_006_gpu_zero_copy_frame_does_not_cache_none_before_gpu_peak_measurement() {
+        let shared = VideoPlaybackShared::new(
+            VideoParams {
+                width: 1920,
+                height: 1080,
+                fps: 60.0,
+                sar_num: 1,
+                sar_den: 1,
+            },
+            VideoColorMetadata {
+                color_space: YuvColorSpace::Bt2020,
+                transfer: HdrTransfer::Pq,
+                ..VideoColorMetadata::default()
+            },
+        );
+        shared.set_hdr_compute_peak(true);
+        let gpu_frame = Yuv420Frame::new_gpu(
+            1920,
+            1080,
+            10,
+            1,
+            1,
+            true,
+            Arc::new(DummyGpuZeroCopyHandle),
+        );
+        shared.push_frame(TimedYuv420Frame::new(0.0, gpu_frame));
+        let due = shared
+            .take_due_frame(0.0)
+            .expect("GPU ゼロコピーフレームを取得できること");
+        // prepare_display_frame / ensure_measured_peak_nits は CPU 計測で None をキャッシュしないこと
+        assert_eq!(shared.measured_peak_nits(), None);
+        // 窓描画側の GPU cs_5_0 計測がキャッシュを埋められること
+        let computed = due.measured_peak_nits_or_compute(|| Some(777.5));
+        assert_eq!(computed, Some(777.5));
+        assert_eq!(shared.measured_peak_nits(), Some(777.5));
     }
 }

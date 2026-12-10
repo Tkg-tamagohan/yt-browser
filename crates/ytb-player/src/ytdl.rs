@@ -725,6 +725,9 @@ fn parse_subtitles(root: &Value) -> Vec<SubtitleStream> {
                 let Some(url) = track.get("url").and_then(Value::as_str) else {
                     continue;
                 };
+                if automatic && is_auto_translated_caption_url(url) {
+                    continue;
+                }
                 let mut headers = fallback_headers.clone();
                 headers.extend(headers_of(track));
                 output.push(SubtitleStream {
@@ -742,6 +745,16 @@ fn parse_subtitles(root: &Value) -> Vec<SubtitleStream> {
         }
     }
     output
+}
+
+fn is_auto_translated_caption_url(url: &str) -> bool {
+    let Some((_, query_and_fragment)) = url.split_once('?') else {
+        return false;
+    };
+    let query = query_and_fragment.split('#').next().unwrap_or_default();
+    query
+        .split('&')
+        .any(|pair| pair.split_once('=').is_some_and(|(key, val)| key == "tlang" && !val.is_empty()))
 }
 
 fn expire_query_value(url: &str) -> Option<u64> {
@@ -908,5 +921,44 @@ mod tests {
             po_token_notice,
             "WARNING: [youtube] abc123: GVS PO Token: fallback"
         );
+    }
+
+    #[test]
+    fn p9_ytdl_002_auto_translated_captions_with_tlang_are_filtered_out() {
+        let json = serde_json::json!({
+            "title": "video",
+            "duration": 10.0,
+            "url": "https://video.example/v.mp4",
+            "vcodec": "avc1",
+            "acodec": "mp4a",
+            "subtitles": {
+                "en": [{"url": "https://www.youtube.com/api/timedtext?v=abc&lang=en&fmt=vtt", "ext": "vtt"}],
+                "ja": [{"url": "https://www.youtube.com/api/timedtext?v=abc&lang=ja&tlang=ja&fmt=vtt", "ext": "vtt"}]
+            },
+            "automatic_captions": {
+                "en-orig": [{"url": "https://www.youtube.com/api/timedtext?v=abc&caps=asr&lang=en&fmt=vtt", "ext": "vtt"}],
+                "en": [{"url": "https://www.youtube.com/api/timedtext?v=abc&caps=asr&lang=en&fmt=vtt", "ext": "vtt"}],
+                "ab": [{"url": "https://www.youtube.com/api/timedtext?v=abc&caps=asr&lang=en&tlang=ab&fmt=vtt", "ext": "vtt"}],
+                "zu": [{"url": "https://www.youtube.com/api/timedtext?v=abc&caps=asr&lang=en&tlang=zu&fmt=vtt", "ext": "vtt"}]
+            }
+        });
+        let manifest = parse_stream_manifest(
+            serde_json::to_vec(&json).unwrap().as_slice(),
+            "https://www.youtube.com/watch?v=abc",
+            "best",
+            vec![],
+        )
+        .unwrap();
+        let langs: Vec<(&str, bool)> = manifest
+            .subtitles
+            .iter()
+            .map(|s| (s.language.as_str(), s.automatic))
+            .collect();
+        assert!(langs.contains(&("en", false)));
+        assert!(langs.contains(&("ja", false)));
+        assert!(langs.contains(&("en-orig", true)));
+        assert!(langs.contains(&("en", true)));
+        assert!(!langs.iter().any(|(l, _)| *l == "ab" || *l == "zu"));
+        assert_eq!(manifest.subtitles.len(), 4);
     }
 }
