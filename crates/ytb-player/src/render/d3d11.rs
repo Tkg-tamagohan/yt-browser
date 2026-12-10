@@ -437,14 +437,14 @@ struct PendingPeakReadback {
     metadata: VideoColorMetadata,
     bit_depth: u8,
     frame_id: u64,
-    timeline_generation: (u64, u64),
+    timeline_generation: (u64, u64, u64),
 }
 
 struct PeakAsyncReadbackState {
     write_slot: usize,
     pending: [Option<PendingPeakReadback>; 2],
     last_peak_nits: Option<f64>,
-    last_generation: Option<(u64, u64)>,
+    last_generation: Option<(u64, u64, u64)>,
 }
 
 /// D3D11 単一デバイス上でオフスクリーン描画と DXGI Flip-Model 窓描画を担う描画器。
@@ -887,16 +887,22 @@ impl GpuYuvRenderer {
     /// 連続再生の描画ループ向け: 2 スロットのピンポンステージングバッファと
     /// `D3D11_MAP_FLAG_DO_NOT_WAIT` で 1 フレーム遅延の非ブロッキングピーク輝度計測を行う。
     /// `device_lock` 保持中の GPU 完了待ちストールを回避しつつ、
-    /// `frame_id` と `timeline_generation`（再生世代・シーク世代）で完了結果を紐付けることで
-    /// シーク直後や一時停止中に別シーンのピーク値がフレームキャッシュへ固定されるのを防ぐ。
+    /// `frame_id` と `timeline_generation`（再生世代・シーク世代・伝達特性エポック）で完了結果を紐付けることで
+    /// シーク直後・一時停止中・HDR↔SDR/PQ↔HLG 切替時に別シーンのピーク値が持ち越されるのを防ぐ。
     pub fn measure_gpu_peak_nits_async(
         &self,
         frame: &Yuv420Frame,
         metadata: &VideoColorMetadata,
         frame_id: u64,
-        timeline_generation: (u64, u64),
+        timeline_generation: (u64, u64, u64),
     ) -> AsyncPeakMeasurement {
         if !metadata.is_hdr() {
+            let mut state = self
+                .peak_async_state
+                .lock()
+                .expect("d3d11 peak async state poisoned");
+            state.last_peak_nits = None;
+            state.last_generation = Some(timeline_generation);
             return AsyncPeakMeasurement::default();
         }
         let Some(gpu) = frame

@@ -1023,8 +1023,9 @@ pub struct VideoPlaybackShared {
     color_metadata: Mutex<VideoColorMetadata>,
     pixel_format: Mutex<&'static str>,
     decode_write: Mutex<u64>,
+    transfer_epoch: AtomicU64,
     hdr_compute_peak: AtomicBool,
-    last_gpu_async_peak_nits: Mutex<Option<(u64, f64)>>,
+    last_gpu_async_peak_nits: Mutex<Option<(u64, u64, f64)>>,
     frame_arrival_notify: Mutex<Option<FrameArrivalNotify>>,
 }
 
@@ -1070,6 +1071,7 @@ impl VideoPlaybackShared {
             color_metadata: Mutex::new(color_metadata),
             pixel_format: Mutex::new("yuv420p"),
             decode_write: Mutex::new(0),
+            transfer_epoch: AtomicU64::new(0),
             hdr_compute_peak: AtomicBool::new(false),
             last_gpu_async_peak_nits: Mutex::new(None),
             frame_arrival_notify: Mutex::new(None),
@@ -1117,24 +1119,35 @@ impl VideoPlaybackShared {
         frame.measured_peak_nits()
     }
 
+    /// 伝達特性（`HdrTransfer`）が変化するたびに単調増加するエポックを返す。
+    pub fn transfer_epoch(&self) -> u64 {
+        self.transfer_epoch.load(Ordering::Acquire)
+    }
+
     /// 連続再生中の GPU ゼロコピー非同期ピーク計測値（`display_peak_nits`）を
-    /// 現行デコード世代と紐付けて記録する。
+    /// 現行デコード世代および伝達特性エポックと紐付けて記録する。
     /// フレーム個別キャッシュ（`exact_for_frame` 専用）とは分離して保持し、
     /// `video-params.measured-peak-nits` 参照時のフォールバックのみに使用する。
-    pub fn record_gpu_async_peak_nits(&self, decode_generation: u64, nits: f64) {
+    pub fn record_gpu_async_peak_nits(
+        &self,
+        decode_generation: u64,
+        transfer_epoch: u64,
+        nits: f64,
+    ) {
         if !self.hdr_compute_peak() {
             return;
         }
         let Some(_guard) = self.decode_write_guard(decode_generation) else {
             return;
         };
-        if !self.color_metadata().is_hdr() {
+        if !self.color_metadata().is_hdr() || transfer_epoch != self.transfer_epoch() {
             return;
         }
         *self
             .last_gpu_async_peak_nits
             .lock()
-            .expect("last gpu async peak nits poisoned") = Some((decode_generation, nits));
+            .expect("last gpu async peak nits poisoned") =
+            Some((decode_generation, transfer_epoch, nits));
     }
 
     pub fn measured_peak_nits(&self) -> Option<f64> {
@@ -1160,12 +1173,13 @@ impl VideoPlaybackShared {
                 && self.color_metadata().is_hdr()
             {
                 let current_gen = self.decode_generation();
-                if let Some((recorded_gen, nits)) = *self
+                let current_epoch = self.transfer_epoch();
+                if let Some((recorded_gen, recorded_epoch, nits)) = *self
                     .last_gpu_async_peak_nits
                     .lock()
                     .expect("last gpu async peak nits poisoned")
                 {
-                    if recorded_gen == current_gen {
+                    if recorded_gen == current_gen && recorded_epoch == current_epoch {
                         return Some(nits);
                     }
                 }
@@ -1228,6 +1242,7 @@ impl VideoPlaybackShared {
             changed
         };
         if transfer_changed {
+            self.transfer_epoch.fetch_add(1, Ordering::AcqRel);
             *self
                 .last_gpu_async_peak_nits
                 .lock()
@@ -3280,6 +3295,7 @@ mod tests {
         );
         shared.set_hdr_compute_peak(true);
         let gen0 = shared.decode_generation();
+        let epoch0 = shared.transfer_epoch();
 
         // 毎フレーム frame_id が進む連続再生を模擬（exact_for_frame が None のまま推移）
         let frame1 = TimedYuv420Frame::new(
@@ -3297,12 +3313,12 @@ mod tests {
         assert_eq!(shared.measured_peak_nits(), None);
 
         // 旧世代の非同期計測値は無視されること
-        shared.record_gpu_async_peak_nits(gen0.wrapping_add(99), 999.0);
+        shared.record_gpu_async_peak_nits(gen0.wrapping_add(99), epoch0, 999.0);
         assert_eq!(shared.measured_peak_nits(), None);
 
         // 現行世代の非同期計測値（display_peak_nits）を記録すると IPC 参照で返り、
         // かつフレーム個別キャッシュは汚染されないこと（PRG-004 維持）
-        shared.record_gpu_async_peak_nits(gen0, 712.5);
+        shared.record_gpu_async_peak_nits(gen0, epoch0, 712.5);
         assert_eq!(due1.measured_peak_nits(), None);
         assert_eq!(shared.measured_peak_nits(), Some(712.5));
 
@@ -3329,7 +3345,7 @@ mod tests {
         assert_eq!(shared.measured_peak_nits(), None);
 
         // clear_queue_keep_cache() でも非同期ピーク値が消去されること
-        shared.record_gpu_async_peak_nits(next_gen, 450.0);
+        shared.record_gpu_async_peak_nits(next_gen, epoch0, 450.0);
         assert_eq!(shared.measured_peak_nits(), Some(450.0));
         shared.clear_queue_keep_cache();
         let frame4 = TimedYuv420Frame::new(
@@ -3346,6 +3362,11 @@ mod tests {
         let hdr_meta = VideoColorMetadata {
             color_space: YuvColorSpace::Bt2020,
             transfer: HdrTransfer::Pq,
+            ..VideoColorMetadata::default()
+        };
+        let hlg_meta = VideoColorMetadata {
+            color_space: YuvColorSpace::Bt2020,
+            transfer: HdrTransfer::Hlg,
             ..VideoColorMetadata::default()
         };
         let sdr_meta = VideoColorMetadata {
@@ -3365,6 +3386,7 @@ mod tests {
         );
         shared.set_hdr_compute_peak(true);
         let gen0 = shared.decode_generation();
+        let epoch0 = shared.transfer_epoch();
 
         // PQ 区間で非同期ピーク 700.0 nit を記録
         shared.push_frame(TimedYuv420Frame::new(
@@ -3372,22 +3394,34 @@ mod tests {
             Yuv420Frame::new_gpu(1920, 1080, 10, 1, 1, true, Arc::new(DummyGpuZeroCopyHandle)),
         ));
         let _due1 = shared.take_due_frame(0.0).expect("hdr frame");
-        shared.record_gpu_async_peak_nits(gen0, 700.0);
+        shared.record_gpu_async_peak_nits(gen0, epoch0, 700.0);
         assert_eq!(shared.measured_peak_nits(), Some(700.0));
 
-        // シークなし（同一デコード世代）で SDR 区間へ切り替わるとピーク値が失効すること
+        // シークなし（同一デコード世代）で SDR 区間へ切り替わると transfer_epoch が進みピーク値が失効すること
         shared.update_color_metadata_for_generation(sdr_meta, gen0);
+        let epoch_sdr = shared.transfer_epoch();
+        assert_eq!(epoch_sdr, epoch0 + 1);
         assert_eq!(shared.measured_peak_nits(), None);
         // SDR 区間中に遅延到着した記録も無視されること
-        shared.record_gpu_async_peak_nits(gen0, 700.0);
+        shared.record_gpu_async_peak_nits(gen0, epoch0, 700.0);
+        shared.record_gpu_async_peak_nits(gen0, epoch_sdr, 700.0);
         assert_eq!(shared.measured_peak_nits(), None);
 
-        // 再度 HDR 区間へ戻っても旧 HDR 区間の 700.0 nit が復活しないこと
+        // 再度 HDR 区間へ戻っても旧 HDR 区間の 700.0 nit が復活しないこと（旧エポック記録も拒否）
         shared.update_color_metadata_for_generation(hdr_meta, gen0);
+        let epoch_hdr2 = shared.transfer_epoch();
+        assert_eq!(epoch_hdr2, epoch_sdr + 1);
+        assert_eq!(shared.measured_peak_nits(), None);
+        shared.record_gpu_async_peak_nits(gen0, epoch0, 700.0);
         assert_eq!(shared.measured_peak_nits(), None);
 
         // 新しい HDR 区間で再計測された値のみが返ること
-        shared.record_gpu_async_peak_nits(gen0, 420.0);
+        shared.record_gpu_async_peak_nits(gen0, epoch_hdr2, 420.0);
         assert_eq!(shared.measured_peak_nits(), Some(420.0));
+
+        // PQ -> HLG 直接切替でも transfer_epoch が進み旧 PQ ピーク値が失効すること
+        shared.update_color_metadata_for_generation(hlg_meta, gen0);
+        assert_eq!(shared.transfer_epoch(), epoch_hdr2 + 1);
+        assert_eq!(shared.measured_peak_nits(), None);
     }
 }

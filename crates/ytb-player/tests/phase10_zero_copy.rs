@@ -663,7 +663,7 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
 
     // 2 スロットピンポン非ブロッキング計測（measure_gpu_peak_nits_async）が
     // 同一 frame_id・世代の完了済みスロットを exact_for_frame として回収すること。
-    let gen0 = (1_u64, 1_u64);
+    let gen0 = (1_u64, 1_u64, 0_u64);
     let bright_frame_id = 101_u64;
     let mut async_exact = None;
     for _ in 0..20 {
@@ -768,7 +768,7 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
     }
     assert!(bright_again.is_some_and(|n| n > 100.0));
 
-    let gen1 = (1_u64, 2_u64);
+    let gen1 = (1_u64, 2_u64, 0_u64);
     let after_seek = renderer.measure_gpu_peak_nits_async(&gpu_p010_dim, &hdr_meta, 201, gen1);
     assert_eq!(
         after_seek.exact_for_frame, None,
@@ -792,6 +792,65 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
     assert!(
         after_seek_exact < 1.0,
         "シーク先 dim フレームのピーク輝度が 1.0 nits 未満であること: got={after_seek_exact}"
+    );
+
+    // (C) 同一デコード世代での HDR(PQ) -> SDR -> HDR(PQ) および PQ -> HLG 切替時:
+    // transfer_epoch の変化（および SDR 経由）により GpuYuvRenderer 側の非同期ピーク状態が失効し、
+    // 再遷移初回描画の display_peak_nits に旧 HDR 区間の高輝度値が復活しないこと。
+    let mut pq_again = None;
+    for _ in 0..20 {
+        let m = renderer.measure_gpu_peak_nits_async(&gpu_p010_ring, &hdr_meta, 301, gen1);
+        if m.exact_for_frame.is_some() {
+            pq_again = m.exact_for_frame;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(pq_again.is_some_and(|n| n > 100.0));
+
+    let sdr_meta = VideoColorMetadata {
+        color_space: YuvColorSpace::Bt709,
+        transfer: HdrTransfer::Sdr,
+        ..VideoColorMetadata::default()
+    };
+    let gen1_sdr = (1_u64, 2_u64, 1_u64);
+    let sdr_res = renderer.measure_gpu_peak_nits_async(&gpu_p010_dim, &sdr_meta, 302, gen1_sdr);
+    assert_eq!(sdr_res.exact_for_frame, None);
+    assert_eq!(sdr_res.display_peak_nits, None);
+
+    // 最小化中に SDR を通過した場合も含め、transfer_epoch が進んだ再 HDR 区間の初回は None となること
+    let gen1_pq2 = (1_u64, 2_u64, 2_u64);
+    let after_sdr_to_pq =
+        renderer.measure_gpu_peak_nits_async(&gpu_p010_dim, &hdr_meta, 303, gen1_pq2);
+    assert_eq!(after_sdr_to_pq.exact_for_frame, None);
+    assert_eq!(
+        after_sdr_to_pq.display_peak_nits, None,
+        "HDR->SDR->HDR 遷移直後に旧 HDR 区間の display_peak_nits が復活しないこと"
+    );
+
+    // PQ -> HLG 直接切替でも旧 PQ 区間の高輝度値が復活しないこと
+    let mut pq2_bright = None;
+    for _ in 0..20 {
+        let m = renderer.measure_gpu_peak_nits_async(&gpu_p010_ring, &hdr_meta, 304, gen1_pq2);
+        if m.exact_for_frame.is_some() {
+            pq2_bright = m.exact_for_frame;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(pq2_bright.is_some_and(|n| n > 100.0));
+    let hlg_meta = VideoColorMetadata {
+        color_space: YuvColorSpace::Bt2020,
+        transfer: HdrTransfer::Hlg,
+        ..VideoColorMetadata::default()
+    };
+    let gen1_hlg = (1_u64, 2_u64, 3_u64);
+    let after_pq_to_hlg =
+        renderer.measure_gpu_peak_nits_async(&gpu_p010_dim, &hlg_meta, 305, gen1_hlg);
+    assert_eq!(after_pq_to_hlg.exact_for_frame, None);
+    assert_eq!(
+        after_pq_to_hlg.display_peak_nits, None,
+        "PQ->HLG 切替直後に旧 PQ 区間の display_peak_nits が復活しないこと"
     );
 }
 

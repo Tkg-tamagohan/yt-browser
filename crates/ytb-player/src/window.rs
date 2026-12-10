@@ -1444,7 +1444,11 @@ impl PlayerWindowApp {
                     }
                     measured
                 } else {
-                    let timeline_generation = (generation, video.decode_generation());
+                    let timeline_generation = (
+                        generation,
+                        video.decode_generation(),
+                        video.transfer_epoch(),
+                    );
                     let measured = self.renderer.as_ref().map(|r| {
                         r.measure_gpu_peak_nits_async(
                             &frame.frame,
@@ -1455,14 +1459,18 @@ impl PlayerWindowApp {
                     });
                     // 対象フレーム自身の計測結果だけが確定したときにフレームキャッシュへ保存する。
                     // 連続再生時の 1 フレーム遅延近似値（display_peak_nits）は今回描画と
-                    // 世代紐付けの IPC フォールバックのみに使い、一時停止中やシーク直後に
-                    // 別シーンのピーク値がフレーム個別キャッシュへ固定されるのを防ぐ。
+                    // 世代・伝達特性エポック紐付けの IPC フォールバックのみに使い、一時停止中や
+                    // シーク・伝達特性切替直後に別シーンのピーク値が残留するのを防ぐ。
                     if let Some(exact) = measured.and_then(|m| m.exact_for_frame) {
                         frame.set_measured_peak_nits(Some(exact));
                     }
                     let display_peak = measured.and_then(|m| m.display_peak_nits);
                     if let Some(nits) = display_peak {
-                        video.record_gpu_async_peak_nits(timeline_generation.1, nits);
+                        video.record_gpu_async_peak_nits(
+                            timeline_generation.1,
+                            timeline_generation.2,
+                            nits,
+                        );
                     }
                     display_peak
                 }
