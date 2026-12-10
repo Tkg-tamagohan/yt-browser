@@ -12,7 +12,7 @@ use crate::audio::{AudioSink, AudioSinkHandle, PlaybackShared};
 use crate::decode::StreamingAudioDecodeHandle;
 use crate::demux::{
     audio_stream_sub_capacity, DemuxStreamInfo, SharedPacketDemuxer, SharedPacketMemory,
-    DEFAULT_DEMUXER_MAX_BYTES,
+    StreamCapacityLimits, DEFAULT_DEMUXER_MAX_BYTES,
 };
 use crate::error::is_http_forbidden_message;
 use crate::ffmpeg::VideoPlaybackHandle;
@@ -3131,7 +3131,10 @@ fn load_stream_manifest(
                     video_memory,
                     true,
                     false,
-                    video_sub_limit,
+                    StreamCapacityLimits {
+                        video: video_sub_limit,
+                        audio: None,
+                    },
                 )
             });
             let audio_open = scope.spawn(|| {
@@ -3142,7 +3145,10 @@ fn load_stream_manifest(
                     audio_memory,
                     false,
                     true,
-                    audio_sub_limit,
+                    StreamCapacityLimits {
+                        video: None,
+                        audio: audio_sub_limit,
+                    },
                 )
             });
             (

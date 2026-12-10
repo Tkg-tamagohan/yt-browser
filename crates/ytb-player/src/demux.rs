@@ -441,6 +441,13 @@ enum DemuxControl {
     },
 }
 
+/// 映像・音声それぞれのストリーム単位パケット容量上限（`None` は個別上限なし）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct StreamCapacityLimits {
+    pub(crate) video: Option<usize>,
+    pub(crate) audio: Option<usize>,
+}
+
 /// 開いた入力、選択ストリーム、常駐 demuxer をまとめたオープン結果。
 pub struct OpenedDemuxer {
     pub demuxer: Arc<SharedPacketDemuxer>,
@@ -506,7 +513,10 @@ impl SharedPacketDemuxer {
             memory,
             want_video,
             want_audio,
-            audio_limit,
+            StreamCapacityLimits {
+                video: None,
+                audio: audio_limit,
+            },
         )
     }
 
@@ -519,7 +529,7 @@ impl SharedPacketDemuxer {
         memory: Arc<SharedPacketMemory>,
         want_video: bool,
         want_audio: bool,
-        audio_stream_capacity_bytes: Option<usize>,
+        stream_capacities: StreamCapacityLimits,
     ) -> Result<OpenedDemuxer, YtbError> {
         let cancel = external_cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         let interrupt = Arc::new(AtomicBool::new(false));
@@ -565,7 +575,10 @@ impl SharedPacketDemuxer {
         let video_queue = video.as_ref().map(|stream| {
             (
                 stream.index,
-                Arc::new(DemuxPacketStream::new(Arc::clone(&memory), None)),
+                Arc::new(DemuxPacketStream::new(
+                    Arc::clone(&memory),
+                    stream_capacities.video,
+                )),
             )
         });
         let audio_queue = audio.as_ref().map(|stream| {
@@ -573,7 +586,7 @@ impl SharedPacketDemuxer {
                 stream.index,
                 Arc::new(DemuxPacketStream::new(
                     Arc::clone(&memory),
-                    audio_stream_capacity_bytes,
+                    stream_capacities.audio,
                 )),
             )
         });
@@ -1061,6 +1074,93 @@ fn run_demux_thread(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
+
+    static TEST_CLIP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempTestFile {
+        path: PathBuf,
+    }
+
+    impl TempTestFile {
+        fn new(suffix: &str) -> Self {
+            let seq = TEST_CLIP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "ytb-player-demux-test-{}-{seq}.{suffix}",
+                std::process::id()
+            ));
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempTestFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    fn ffmpeg_executable() -> PathBuf {
+        let root = std::env::var("FFMPEG_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../.ffmpeg-cache")
+                    .join(if cfg!(windows) { "windows" } else { "linux" })
+                    .join("ffmpeg")
+            });
+        let exe = if cfg!(windows) {
+            "ffmpeg.exe"
+        } else {
+            "ffmpeg"
+        };
+        root.join("bin").join(exe)
+    }
+
+    fn generate_av_clip(path: &Path) {
+        let status = Command::new(ffmpeg_executable())
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=64x64:r=10:d=0.2",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=44100:duration=0.2",
+                "-c:v",
+                "libvpx-vp9",
+                "-pix_fmt",
+                "yuv420p",
+                "-deadline",
+                "realtime",
+                "-cpu-used",
+                "8",
+                "-c:a",
+                "pcm_s16le",
+            ])
+            .arg(path)
+            .status()
+            .expect("ffmpeg を実行できること");
+        assert!(status.success(), "テスト用映像・音声クリップ生成に失敗");
+    }
+
+    fn drain_until_eof(stream: &DemuxPacketStream) {
+        loop {
+            match stream.pop() {
+                Some(DemuxEvent::Eof) => break,
+                Some(DemuxEvent::Error(err)) => panic!("テストクリップの demux に失敗: {err}"),
+                Some(_) => {}
+                None => panic!("EOF 到達前にストリームが閉じられた"),
+            }
+        }
+    }
 
     #[test]
     fn v42_zc_009_dash_shared_packet_memory_reserves_audio_budget_when_video_fills_first() {
@@ -1086,5 +1186,253 @@ mod tests {
         // 音声側は予約枠（および空キュー時の最低 1 パケット保証）で確実に先読みできること
         assert!(audio_stream.push_packet(Packet::new(1024), &cancel, &interrupt, None));
         assert!(audio_stream.inner.lock().unwrap().used_bytes >= 1024);
+    }
+
+    #[test]
+    fn dash_cap_01_open_with_selection_and_memory_wires_video_and_audio_sub_limits() {
+        let clip = TempTestFile::new("mkv");
+        generate_av_clip(clip.path());
+        let input = MediaInput::local(clip.path());
+
+        let total = 16 * 1024;
+        let audio_reserve = audio_stream_sub_capacity(total);
+        let video_cap = total.saturating_sub(audio_reserve).max(1);
+        let shared = Arc::new(SharedPacketMemory::new(total));
+
+        let video_opened = SharedPacketDemuxer::open_with_selection_and_memory(
+            input.clone(),
+            None,
+            total,
+            Arc::clone(&shared),
+            true,
+            false,
+            StreamCapacityLimits {
+                video: Some(video_cap),
+                audio: None,
+            },
+        )
+        .expect("DASH 分離映像のオープンに成功すること");
+        let audio_opened = SharedPacketDemuxer::open_with_selection_and_memory(
+            input.clone(),
+            None,
+            total,
+            Arc::clone(&shared),
+            false,
+            true,
+            StreamCapacityLimits {
+                video: None,
+                audio: Some(audio_reserve),
+            },
+        )
+        .expect("DASH 分離音声のオープンに成功すること");
+
+        let video_stream = video_opened
+            .demuxer
+            .video_stream()
+            .expect("映像ストリームが生成されていること");
+        assert_eq!(video_stream.stream_capacity_bytes, Some(video_cap));
+        assert!(video_opened.demuxer.audio_stream().is_none());
+
+        let audio_stream = audio_opened
+            .demuxer
+            .audio_stream()
+            .expect("音声ストリームが生成されていること");
+        assert!(audio_opened.demuxer.video_stream().is_none());
+        assert_eq!(audio_stream.stream_capacity_bytes, Some(audio_reserve));
+
+        // 0 指定時は DemuxPacketStream::new 側で max(1) 正規化されること
+        let zero_limit_opened = SharedPacketDemuxer::open_with_selection_and_memory(
+            input,
+            None,
+            total,
+            Arc::new(SharedPacketMemory::new(total)),
+            true,
+            false,
+            StreamCapacityLimits {
+                video: Some(0),
+                audio: None,
+            },
+        )
+        .expect("上限 0 指定の映像オープンに成功すること");
+        assert_eq!(
+            zero_limit_opened
+                .demuxer
+                .video_stream()
+                .expect("映像ストリームが生成されていること")
+                .stream_capacity_bytes,
+            Some(1)
+        );
+
+        video_opened.demuxer.stop();
+        audio_opened.demuxer.stop();
+        zero_limit_opened.demuxer.stop();
+    }
+
+    #[test]
+    fn dash_cap_02_open_with_selection_preserves_muxed_and_single_stream_limits() {
+        let clip = TempTestFile::new("mkv");
+        generate_av_clip(clip.path());
+        let input = MediaInput::local(clip.path());
+        let total = 16 * 1024;
+
+        let muxed =
+            SharedPacketDemuxer::open_with_selection(input.clone(), None, total, true, true)
+                .expect("単一コンテナ多重化のオープンに成功すること");
+        assert_eq!(
+            muxed
+                .demuxer
+                .video_stream()
+                .expect("映像ストリームが存在すること")
+                .stream_capacity_bytes,
+            None
+        );
+        assert_eq!(
+            muxed
+                .demuxer
+                .audio_stream()
+                .expect("音声ストリームが存在すること")
+                .stream_capacity_bytes,
+            None
+        );
+
+        let video_only =
+            SharedPacketDemuxer::open_with_selection(input.clone(), None, total, true, false)
+                .expect("映像単独オープンに成功すること");
+        assert_eq!(
+            video_only
+                .demuxer
+                .video_stream()
+                .expect("映像ストリームが存在すること")
+                .stream_capacity_bytes,
+            None
+        );
+        assert!(video_only.demuxer.audio_stream().is_none());
+
+        let audio_only = SharedPacketDemuxer::open_with_selection(input, None, total, false, true)
+            .expect("音声単独オープンに成功すること");
+        assert!(audio_only.demuxer.video_stream().is_none());
+        assert_eq!(
+            audio_only
+                .demuxer
+                .audio_stream()
+                .expect("音声ストリームが存在すること")
+                .stream_capacity_bytes,
+            Some(audio_stream_sub_capacity(total))
+        );
+
+        muxed.demuxer.stop();
+        video_only.demuxer.stop();
+        audio_only.demuxer.stop();
+    }
+
+    #[test]
+    fn dash_cap_03_open_with_selection_and_memory_shared_budget_reserves_audio_when_video_full() {
+        let clip = TempTestFile::new("mkv");
+        generate_av_clip(clip.path());
+        let input = MediaInput::local(clip.path());
+
+        let total = 16 * 1024;
+        let audio_reserve = audio_stream_sub_capacity(total);
+        let video_cap = total.saturating_sub(audio_reserve).max(1);
+        let shared = Arc::new(SharedPacketMemory::new(total));
+
+        let video_opened = SharedPacketDemuxer::open_with_selection_and_memory(
+            input.clone(),
+            None,
+            total,
+            Arc::clone(&shared),
+            true,
+            false,
+            StreamCapacityLimits {
+                video: Some(video_cap),
+                audio: None,
+            },
+        )
+        .expect("DASH 分離映像のオープンに成功すること");
+        let audio_opened = SharedPacketDemuxer::open_with_selection_and_memory(
+            input,
+            None,
+            total,
+            Arc::clone(&shared),
+            false,
+            true,
+            StreamCapacityLimits {
+                video: None,
+                audio: Some(audio_reserve),
+            },
+        )
+        .expect("DASH 分離音声のオープンに成功すること");
+
+        let video_stream = video_opened
+            .demuxer
+            .video_stream()
+            .expect("映像ストリームが存在すること");
+        let audio_stream = audio_opened
+            .demuxer
+            .audio_stream()
+            .expect("音声ストリームが存在すること");
+
+        // 初期ファイル読込分を EOF まで吸い出して demux スレッドを静止させる
+        drain_until_eof(&video_stream);
+        drain_until_eof(&audio_stream);
+
+        let cancel = AtomicBool::new(false);
+        let interrupt = AtomicBool::new(false);
+
+        // 映像側を自身のサブ上限（total - audio_reserve）まで満杯にする
+        let mut video_pushed = 0_usize;
+        while video_stream.inner.lock().unwrap().used_bytes + 2048 + PACKET_ACCOUNTING_OVERHEAD
+            <= video_cap
+        {
+            assert!(video_stream.push_packet(Packet::new(2048), &cancel, &interrupt, None));
+            video_pushed += 1;
+        }
+        assert!(video_pushed > 0);
+        let full_video_bytes = video_stream.inner.lock().unwrap().used_bytes;
+        assert!(full_video_bytes <= video_cap);
+
+        // 映像サブ上限を超える追加パケットは共有総予算に空きがあっても待機すること
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let video_stream_for_thread = Arc::clone(&video_stream);
+        let overflow_pusher = thread::spawn(move || {
+            let thread_cancel = AtomicBool::new(false);
+            let thread_interrupt = AtomicBool::new(false);
+            started_tx.send(()).expect("開始通知を送れること");
+            let ok = video_stream_for_thread.push_packet(
+                Packet::new(2048),
+                &thread_cancel,
+                &thread_interrupt,
+                None,
+            );
+            let _ = done_tx.send(ok);
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("超過投入スレッドが開始すること");
+
+        // 映像先読み満杯のまま、音声側へ予約枠内で複数パケット（非空時の 2 パケット目を含む）を投入できること
+        assert!(audio_stream.push_packet(Packet::new(1024), &cancel, &interrupt, None));
+        assert!(audio_stream.push_packet(Packet::new(1024), &cancel, &interrupt, None));
+        assert!(audio_stream.inner.lock().unwrap().used_bytes >= 2 * 1024);
+
+        // 映像側を消費するまでは映像サブ上限を超過しないこと
+        assert!(matches!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!(
+            video_stream.inner.lock().unwrap().used_bytes,
+            full_video_bytes
+        );
+
+        // 映像を 1 パケット消費すると待機していた映像投入が再開して完了すること
+        assert!(matches!(video_stream.pop(), Some(DemuxEvent::Packet(_))));
+        assert!(done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("映像解放後に待機パケット投入が完了すること"));
+        overflow_pusher
+            .join()
+            .expect("超過投入スレッドが正常終了すること");
+
+        video_opened.demuxer.stop();
+        audio_opened.demuxer.stop();
     }
 }
