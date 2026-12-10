@@ -1256,6 +1256,7 @@ impl MpvPlayer {
                 // ended_reason のみ解除して新ロードの失敗が飲み込まれるのを防ぐ（FR-95）
                 let armed_replace = self.terminal.prepare_replace();
                 let options = json!({ "start": format!("{}", pos) });
+                self.clear_load_requested_at();
                 self.arm_load(&url, options.clone());
                 if let Err(e) = loadfile_replace(&*self.ipc.read().await, &url, options).await {
                     self.terminal.cancel_prepared_replace(armed_replace);
@@ -1391,37 +1392,51 @@ impl MpvPlayer {
         Ok(())
     }
 
+    /// `get_property` を短い読取ロックで発行する。mpv/ワーカー側のプロパティ未提供（`IpcError::Mpv`）
+    /// のみ `Ok(None)` へフォールバックし、切断・タイムアウト・I/O エラーはそのまま伝播する。
+    async fn get_optional_property(
+        &self,
+        property: &'static str,
+    ) -> Result<Option<serde_json::Value>, MpvError> {
+        let res = {
+            let ipc = self.ipc.read().await;
+            ipc.command(vec![json!("get_property"), json!(property)])
+                .await
+        };
+        match res {
+            Ok(v) => Ok(Some(v)),
+            Err(super::IpcError::Mpv(_)) => Ok(None),
+            Err(e) => Err(MpvError::Ipc(e)),
+        }
+    }
+
     /// `isolated_perf` 用に `frame-drop-count`・`fps`・`time-pos` を IPC から取得する。
     pub(crate) async fn query_frame_drop_snapshot(&self) -> Result<FrameDropSnapshot, MpvError> {
-        let ipc = self.ipc.read().await;
-        let frame_drop_count = ipc
-            .command(vec![json!("get_property"), json!("frame-drop-count")])
-            .await
-            .ok()
-            .and_then(|v| parse_frame_drop_count(&v));
+        let frame_drop_count = self
+            .get_optional_property("frame-drop-count")
+            .await?
+            .as_ref()
+            .and_then(parse_frame_drop_count);
         let snap = self.snapshot();
-        let time_pos = ipc
-            .command(vec![json!("get_property"), json!("time-pos")])
-            .await
-            .ok()
+        let time_pos = self
+            .get_optional_property("time-pos")
+            .await?
             .and_then(|v| v.as_f64())
             .filter(|v| v.is_finite() && *v >= 0.0)
             .unwrap_or(snap.position);
         let mut fps = snap.fps;
         if !(fps.is_finite() && fps > 0.0) {
-            fps = ipc
-                .command(vec![json!("get_property"), json!("video-params")])
-                .await
-                .ok()
+            fps = self
+                .get_optional_property("video-params")
+                .await?
                 .and_then(|v| v.get("fps").and_then(|f| f.as_f64()))
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .unwrap_or(0.0);
         }
         if !(fps.is_finite() && fps > 0.0) {
-            fps = ipc
-                .command(vec![json!("get_property"), json!("container-fps")])
-                .await
-                .ok()
+            fps = self
+                .get_optional_property("container-fps")
+                .await?
                 .and_then(|v| v.as_f64())
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .unwrap_or(0.0);

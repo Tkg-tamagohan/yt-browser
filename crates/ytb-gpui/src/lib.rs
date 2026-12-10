@@ -692,6 +692,7 @@ fn spawn_isolated_perf_scenario(
                     }
                 };
                 let Some(mut rx) = players.subscribe_file_loaded(instance_id) else {
+                    let _ = players.close(instance_id).await;
                     util::perf::log_startup_phase(
                         "m5_paused_error",
                         util::perf::elapsed_ms(),
@@ -701,6 +702,7 @@ fn spawn_isolated_perf_scenario(
                 };
                 if !wait_for_file_loaded(&mut rx, 1, Duration::from_secs(90)).await {
                     tracing::warn!(instance_id, "M5 一時停止ベンチの file-loaded 待機がタイムアウト");
+                    let _ = players.close(instance_id).await;
                     util::perf::log_startup_phase(
                         "m5_paused_error",
                         util::perf::elapsed_ms(),
@@ -716,6 +718,7 @@ fn spawn_isolated_perf_scenario(
                     .await
                 {
                     tracing::warn!(instance_id, error = %e, "M5 一時停止ベンチの pause(true) に失敗");
+                    let _ = players.close(instance_id).await;
                     util::perf::log_startup_phase(
                         "m5_paused_error",
                         util::perf::elapsed_ms(),
@@ -724,15 +727,27 @@ fn spawn_isolated_perf_scenario(
                     return;
                 }
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                let mut pause_reflected = false;
                 while tokio::time::Instant::now() < deadline {
                     if players
                         .list()
                         .iter()
                         .any(|p| p.instance_id == instance_id && p.pause)
                     {
+                        pause_reflected = true;
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                if !pause_reflected {
+                    tracing::warn!(instance_id, "M5 一時停止ベンチの pause=true 反映確認がタイムアウト");
+                    let _ = players.close(instance_id).await;
+                    util::perf::log_startup_phase(
+                        "m5_paused_error",
+                        util::perf::elapsed_ms(),
+                        None,
+                    );
+                    return;
                 }
                 util::perf::log_startup_phase(
                     "m5_paused_ready",
@@ -762,6 +777,7 @@ fn spawn_isolated_perf_scenario(
                     }
                 };
                 let Some(mut rx) = players.subscribe_file_loaded(instance_id) else {
+                    let _ = players.close(instance_id).await;
                     util::perf::log_startup_phase(
                         "queue_switch_error",
                         util::perf::elapsed_ms(),
@@ -771,6 +787,7 @@ fn spawn_isolated_perf_scenario(
                 };
                 if !wait_for_file_loaded(&mut rx, 1, Duration::from_secs(90)).await {
                     tracing::warn!(instance_id, "連続再生切替ベンチの 1 本目 file-loaded 待機がタイムアウト");
+                    let _ = players.close(instance_id).await;
                     util::perf::log_startup_phase(
                         "queue_switch_error",
                         util::perf::elapsed_ms(),
@@ -784,6 +801,7 @@ fn spawn_isolated_perf_scenario(
                 }];
                 if let Err(e) = players.set_queue(instance_id, queue, false, None).await {
                     tracing::warn!(instance_id, error = %e, "連続再生切替ベンチの arm_queue に失敗");
+                    let _ = players.close(instance_id).await;
                     util::perf::log_startup_phase(
                         "queue_switch_error",
                         util::perf::elapsed_ms(),
@@ -795,6 +813,7 @@ fn spawn_isolated_perf_scenario(
                 let before_seq = *rx.borrow();
                 if let Err(e) = players.switch(instance_id, &second_video_id, 0.0).await {
                     tracing::warn!(instance_id, error = %e, "連続再生切替ベンチの次項目切替に失敗");
+                    let _ = players.close(instance_id).await;
                     util::perf::log_startup_phase(
                         "queue_switch_error",
                         util::perf::elapsed_ms(),
@@ -804,6 +823,7 @@ fn spawn_isolated_perf_scenario(
                 }
                 if !wait_for_file_loaded(&mut rx, before_seq + 1, Duration::from_secs(90)).await {
                     tracing::warn!(instance_id, "連続再生切替ベンチの 2 本目 file-loaded 待機がタイムアウト");
+                    let _ = players.close(instance_id).await;
                     util::perf::log_startup_phase(
                         "queue_switch_error",
                         util::perf::elapsed_ms(),
@@ -826,38 +846,42 @@ fn spawn_isolated_perf_scenario(
                     }));
                 }
                 let mut instances = Vec::with_capacity(play_tasks.len());
-                for task in play_tasks {
+                let mut play_failed = false;
+                let mut idx = 0;
+                while idx < play_tasks.len() {
+                    let task = &mut play_tasks[idx];
+                    idx += 1;
                     match task.await {
                         Ok(Ok(instance_id)) => {
                             let Some(rx) = players.subscribe_file_loaded(instance_id) else {
-                                util::perf::log_startup_phase(
-                                    "multi_play_error",
-                                    util::perf::elapsed_ms(),
-                                    None,
-                                );
-                                return;
+                                play_failed = true;
+                                break;
                             };
                             instances.push((instance_id, rx));
                         }
                         Ok(Err(e)) => {
                             tracing::warn!(error = %e, "マルチ再生ベンチのインスタンス起動に失敗");
-                            util::perf::log_startup_phase(
-                                "multi_play_error",
-                                util::perf::elapsed_ms(),
-                                None,
-                            );
-                            return;
+                            play_failed = true;
+                            break;
                         }
                         Err(e) => {
                             tracing::warn!(error = %e, "マルチ再生ベンチのタスク実行に失敗");
-                            util::perf::log_startup_phase(
-                                "multi_play_error",
-                                util::perf::elapsed_ms(),
-                                None,
-                            );
-                            return;
+                            play_failed = true;
+                            break;
                         }
                     }
+                }
+                if play_failed {
+                    for rem in &play_tasks[idx..] {
+                        rem.abort();
+                    }
+                    players.close_all().await;
+                    util::perf::log_startup_phase(
+                        "multi_play_error",
+                        util::perf::elapsed_ms(),
+                        None,
+                    );
+                    return;
                 }
                 let mut wait_tasks = Vec::with_capacity(instances.len());
                 let mut instance_ids = Vec::with_capacity(instances.len());
@@ -867,16 +891,28 @@ fn spawn_isolated_perf_scenario(
                         wait_for_file_loaded(&mut rx, 1, Duration::from_secs(120)).await
                     }));
                 }
-                for task in wait_tasks {
-                    if !task.await.unwrap_or(false) {
+                let mut wait_failed = false;
+                let mut w_idx = 0;
+                while w_idx < wait_tasks.len() {
+                    let ok = (&mut wait_tasks[w_idx]).await.unwrap_or(false);
+                    w_idx += 1;
+                    if !ok {
                         tracing::warn!("マルチ再生ベンチの file-loaded 待機がタイムアウト");
-                        util::perf::log_startup_phase(
-                            "multi_play_error",
-                            util::perf::elapsed_ms(),
-                            None,
-                        );
-                        return;
+                        wait_failed = true;
+                        break;
                     }
+                }
+                if wait_failed {
+                    for rem in &wait_tasks[w_idx..] {
+                        rem.abort();
+                    }
+                    players.close_all().await;
+                    util::perf::log_startup_phase(
+                        "multi_play_error",
+                        util::perf::elapsed_ms(),
+                        None,
+                    );
+                    return;
                 }
                 for &inst_id in &instance_ids {
                     match players.frame_drop_snapshot(inst_id).await {

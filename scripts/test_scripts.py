@@ -4161,6 +4161,19 @@ class TestBenchBaseline(unittest.TestCase):
         self.assertIn("zero_copy_d3d11_frame_drop", md)
         self.assertIn("TRIGGER", md)
 
+        # エラー指標や 4 窓ドロップ率欠損が混在したときは黙って PASS にせずフェイルクローズする
+        ytb_err = {
+            "m5": {"status": "ok", "wakeups_per_min": 0.0},
+            "m4": {"status": "error", "error": "timeout"},
+            "play_4w": {"status": "ok", "median_system_cpu_pct": 10.0, "median_working_set_mib": 100.0, "median_private_mib": 100.0, "overall_drop_rate_pct": None},
+        }
+        ev_err = bench_baseline.evaluate_phase4b_criteria(mpv_m, ytb_err)
+        self.assertFalse(ev_err["overall_passed"])
+        self.assertGreaterEqual(ev_err["failed_count"], 2)
+        err_ids = {c["id"] for c in ev_err["checks"] if c["status"] == "FAIL"}
+        self.assertIn("m4_error", err_ids)
+        self.assertIn("play_4w_drop_rate", err_ids)
+
 
 class TestDownloadFfmpeg(unittest.TestCase):
     """SC-13: download_ffmpeg のキャッシュキー生成・LGPL 構成検査。"""

@@ -773,7 +773,7 @@ def evaluate_phase4b_criteria(
                     )
 
     # 6. 4 窓フレームドロップ率（<= 1.0%、超過時はゼロコピー D3D11 共有再検討トリガ）
-    p4_mpv = ytb_drop_ref = mpv_metrics.get("play_4w") or {}
+    p4_mpv = mpv_metrics.get("play_4w") or {}
     p4_ytb = ytb_metrics.get("play_4w") or {}
     if p4_ytb.get("status") == "ok":
         m_val = p4_mpv.get("overall_drop_rate_pct") if p4_mpv.get("status") == "ok" else None
@@ -799,6 +799,43 @@ def evaluate_phase4b_criteria(
                     "TRIGGER",
                     note="ゼロコピー D3D11 共有再検討トリガ発火",
                 )
+        else:
+            add_check(
+                "play_4w_drop_rate",
+                "4 窓再生 フレームドロップ率 (%)",
+                "<= 1.0%",
+                m_val,
+                None,
+                "FAIL",
+                note="フレームドロップ率を取得できなかった（計測値欠損）",
+            )
+
+    # 7. いずれかの指標が status == "error" なら黙って除外せずフェイルクローズで FAIL を記録
+    for key, label in (
+        ("m5", "M5 待機時起床率"),
+        ("m5_paused", "M5 一時停止時起床率"),
+        ("m4", "M4 単発再生 TTFF"),
+        ("queue_switch", "連続再生キュー切替 TTFF"),
+        ("play_1w", "単窓再生"),
+        ("play_4w", "4 窓再生"),
+    ):
+        mp = mpv_metrics.get(key) or {}
+        yp = ytb_metrics.get(key) or {}
+        errs: list[str] = []
+        if mp.get("status") == "error":
+            errs.append(f"mpv={mp.get('error') or 'error'}")
+        if yp.get("status") == "error":
+            errs.append(f"ytb-player={yp.get('error') or 'error'}")
+        if errs:
+            add_check(
+                f"{key}_error",
+                f"{label}（計測エラー）",
+                "両バックエンド正常完走",
+                mp.get("status"),
+                yp.get("status"),
+                "FAIL",
+                note="; ".join(errs),
+            )
 
     evaluated = [c for c in checks if c["status"] in ("PASS", "FAIL", "TRIGGER")]
     failed = [c for c in checks if c["status"] == "FAIL"]
@@ -2560,6 +2597,11 @@ def _measure_interleaved_pair(
 ) -> dict[str, dict[str, Any]]:
     """`--backend both` 時に 1 試行ごとに `mpv` と `ytb-player` を交互実行（A/B インターリーブ）する。"""
     backends = ("mpv", "ytb-player")
+    if not binary.exists():
+        return {
+            b: {"status": "error", "backend": b, "error": f"リリースバイナリが見つからない: {binary}"}
+            for b in backends
+        }
     results: dict[str, dict[str, Any]] = {}
     avail: dict[str, tuple[bool, str | None]] = {
         b: check_backend_available(b, ytb_player_path) for b in backends

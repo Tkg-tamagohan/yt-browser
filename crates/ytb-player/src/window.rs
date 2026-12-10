@@ -1285,7 +1285,6 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
         self.apply_window_state(event_loop);
         let (video, audio, generation) = self.link.playback();
         let playing = video.is_some() && !self.link.playback_paused();
-        self.timer_resolution.set_playing(playing);
         let speed = audio
             .as_ref()
             .map(|playback| playback.control().speed)
@@ -1313,7 +1312,7 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
             .map(|video| video.params().frame_interval())
             .unwrap_or(1.0 / 30.0);
         let next_pts = video.and_then(|video| video.front_pts_seconds());
-        match window_wake_schedule(
+        let schedule = window_wake_schedule(
             Instant::now(),
             playing,
             step_pending,
@@ -1321,7 +1320,12 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
             master_seconds,
             speed,
             frame_interval,
-        ) {
+        );
+        // 実際に次フレーム起床が必要な間だけ 1ms タイマーを有効化し、
+        // 一時停止・空キュー・--keep-open=no の EOF 待機では即時解除する。
+        self.timer_resolution
+            .set_playing(matches!(schedule, WindowWakeSchedule::WakeAt(_)));
+        match schedule {
             WindowWakeSchedule::Wait => event_loop.set_control_flow(ControlFlow::Wait),
             WindowWakeSchedule::WakeAt(deadline) => {
                 if deadline <= Instant::now() {

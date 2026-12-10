@@ -260,6 +260,8 @@ async fn handle_load_error(player: Arc<MpvPlayer>, expected_gen: u64) {
         match player.try_begin_load_retry(expected_gen) {
             RetryAttempt::Stale => return,
             RetryAttempt::Scheduled(retry_gen) => {
+                // 自動再送は LOAD_RETRY_DELAY を含むため初回/切替 TTFF 計測対象から外す
+                player.clear_load_requested_at();
                 let p = player.clone();
                 tokio::spawn(async move { p.retry_failed_load(retry_gen, expected_gen).await });
                 return;
@@ -273,6 +275,7 @@ async fn handle_load_error(player: Arc<MpvPlayer>, expected_gen: u64) {
     if player.load_gen.load(Ordering::SeqCst) != expected_gen {
         return;
     }
+    player.clear_load_requested_at();
     player.end_loading();
     {
         let mut st = lock(&player.state);
