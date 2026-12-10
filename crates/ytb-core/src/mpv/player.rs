@@ -211,6 +211,28 @@ pub(crate) fn parse_frame_drop_count(value: &serde_json::Value) -> Option<u64> {
         })
 }
 
+/// `MpvPlayer::spawn` 途中でフューチャがキャンセルされた場合に `event_pump` を即座に中断し、
+/// `Arc<MpvPlayer>` の強参照サイクルとワーカープロセス残留を防ぐ RAII ガード。
+struct SpawnPumpGuard(Option<tokio::task::AbortHandle>);
+
+impl SpawnPumpGuard {
+    fn new(handle: tokio::task::AbortHandle) -> Self {
+        Self(Some(handle))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for SpawnPumpGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 /// mpv プロセス 1 台分の制御ハンドル。
 pub(crate) struct MpvPlayer {
     instance_id: u32,
@@ -695,9 +717,13 @@ impl MpvPlayer {
             has_wheel_script: opts.wheel_script.is_some(),
         });
 
-        // IPC イベント → 状態スナップショット/終了通知への変換ポンプ
-        *player.pump.lock().await =
-            Some(tokio::spawn((player.event_pump_fn)(player.clone(), ev_rx)));
+        // IPC イベント → 状態スナップショット/終了通知への変換ポンプ。
+        // `loadfile_replace` 待機中に `spawn` フューチャが `abort()` されると、
+        // `event_pump` が保持する `Arc<MpvPlayer>` 強参照サイクルにより `MpvPlayer` が Drop されず
+        // 子プロセスが孤立残留するため、成功返却まで `AbortHandle` を RAII ガードで保護する。
+        let pump_handle = tokio::spawn((player.event_pump_fn)(player.clone(), ev_rx));
+        let mut pump_guard = SpawnPumpGuard::new(pump_handle.abort_handle());
+        *player.pump.lock().await = Some(pump_handle);
 
         // ファイルロード（レジューム位置つき）。mpv 0.38 で loadfile の引数形式が
         // 変わったため loadfile_replace が新旧両形式に対応する。
@@ -708,10 +734,12 @@ impl MpvPlayer {
         if let Err(e) = loadfile_replace(&*player.ipc.read().await, &url, options).await {
             player.end_loading();
             // この時点ではまだマネージャ未登録なので、ここで mpv を確実に止める。
+            pump_guard.disarm();
             player.abort_pump().await;
             player.shutdown().await;
             return Err(MpvError::Ipc(e));
         }
+        pump_guard.disarm();
         Ok(player)
     }
 

@@ -875,6 +875,10 @@ fn spawn_isolated_perf_scenario(
                     for rem in &play_tasks[idx..] {
                         rem.abort();
                     }
+                    // 別ワーカースレッド上で進行中の spawn・登録完了を待ち切ってから close_all する
+                    for rem in &mut play_tasks[idx..] {
+                        let _ = rem.await;
+                    }
                     players.close_all().await;
                     util::perf::log_startup_phase(
                         "multi_play_error",
@@ -906,6 +910,9 @@ fn spawn_isolated_perf_scenario(
                     for rem in &wait_tasks[w_idx..] {
                         rem.abort();
                     }
+                    for rem in &mut wait_tasks[w_idx..] {
+                        let _ = rem.await;
+                    }
                     players.close_all().await;
                     util::perf::log_startup_phase(
                         "multi_play_error",
@@ -927,6 +934,13 @@ fn spawn_isolated_perf_scenario(
                         }
                         Err(e) => {
                             tracing::warn!(instance_id = inst_id, error = %e, "開始時 frame_drop_snapshot 取得に失敗");
+                            players.close_all().await;
+                            util::perf::log_startup_phase(
+                                "multi_play_error",
+                                util::perf::elapsed_ms(),
+                                None,
+                            );
+                            return;
                         }
                     }
                 }
@@ -949,6 +963,13 @@ fn spawn_isolated_perf_scenario(
                         }
                         Err(e) => {
                             tracing::warn!(instance_id = inst_id, error = %e, "終了時 frame_drop_snapshot 取得に失敗");
+                            players.close_all().await;
+                            util::perf::log_startup_phase(
+                                "multi_play_error",
+                                util::perf::elapsed_ms(),
+                                None,
+                            );
+                            return;
                         }
                     }
                 }

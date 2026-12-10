@@ -4026,6 +4026,22 @@ class TestBenchBaseline(unittest.TestCase):
             self.assertEqual(rows["quality.preset"], "2160p")
             self.assertEqual(rows["quality.format"], "bv*[height<=2160]+ba/b[height<=2160]")
 
+            # アプリ本体プリセット識別子（1080 / 1080p60 / av1）も有効な yt-dlp 式へ写像されること
+            for preset_id, expected_substr in (
+                ("1080", "height<=1080"),
+                ("1080p60", "fps>30"),
+                ("av1", "vcodec^=av01"),
+            ):
+                bench_baseline.seed_player_settings_db(
+                    db_path, backend="mpv", quality_preset=preset_id
+                )
+                conn = sqlite3.connect(str(db_path))
+                qfmt = conn.execute(
+                    "SELECT value FROM settings WHERE key = 'quality.format'"
+                ).fetchone()[0]
+                conn.close()
+                self.assertIn(expected_substr, qfmt)
+
             with self.assertRaises(ValueError):
                 bench_baseline.seed_player_settings_db(db_path, backend="invalid")
 
@@ -4173,6 +4189,77 @@ class TestBenchBaseline(unittest.TestCase):
         err_ids = {c["id"] for c in ev_err["checks"] if c["status"] == "FAIL"}
         self.assertIn("m4_error", err_ids)
         self.assertIn("play_4w_drop_rate", err_ids)
+
+        # 昇格必須指標が skipped のとき m5 のみ ok でも偽 PASS にしない
+        mpv_skip = {
+            "m5": {"status": "ok", "wakeups_per_min": 0.0},
+            "m4": {"status": "skipped", "reason": "no video"},
+            "play_1w": {"status": "skipped", "reason": "no video"},
+            "play_4w": {"status": "skipped", "reason": "no video"},
+        }
+        ytb_skip = {
+            "m5": {"status": "ok", "wakeups_per_min": 0.0},
+            "m4": {"status": "skipped", "reason": "no worker"},
+            "play_1w": {"status": "skipped", "reason": "no worker"},
+            "play_4w": {"status": "skipped", "reason": "no worker"},
+        }
+        ev_skip = bench_baseline.evaluate_phase4b_criteria(mpv_skip, ytb_skip)
+        self.assertFalse(ev_skip["overall_passed"])
+        skip_fail_ids = {c["id"] for c in ev_skip["checks"] if c["status"] == "FAIL"}
+        self.assertIn("m4_error", skip_fail_ids)
+        self.assertIn("play_1w_error", skip_fail_ids)
+        self.assertIn("play_4w_error", skip_fail_ids)
+
+        # status == ok でも CPU / TTFF が None なら欠損 FAIL となること
+        ev_none_cpu = bench_baseline.evaluate_phase4b_criteria(
+            {
+                "m4": {"status": "ok", "median_ttff_ms": 1000.0},
+                "play_1w": {"status": "ok", "median_system_cpu_pct": 10.0, "median_working_set_mib": 200.0, "median_private_mib": 150.0},
+            },
+            {
+                "m4": {"status": "ok", "median_ttff_ms": None},
+                "play_1w": {"status": "ok", "median_system_cpu_pct": None, "median_working_set_mib": 200.0, "median_private_mib": 150.0},
+            },
+        )
+        self.assertFalse(ev_none_cpu["overall_passed"])
+        none_fail_ids = {c["id"] for c in ev_none_cpu["checks"] if c["status"] == "FAIL"}
+        self.assertIn("m4_ttff", none_fail_ids)
+        self.assertIn("play_1w_median_system_cpu_pct", none_fail_ids)
+
+        # _aggregate_multi_play_runs: 4 窓中 1 窓のみ有効、または CPU 区間 0 は status == "error"
+        agg_partial_win = bench_baseline._aggregate_multi_play_runs(
+            ["v1", "v2", "v3", "v4"],
+            30.0,
+            "ytb-player",
+            1,
+            [
+                {
+                    "run": 1,
+                    "reached": True,
+                    "tree": {"interval_count": 29, "median_system_cpu_pct": 5.0},
+                    "drops": {"valid_window_count": 1, "overall_drop_rate_pct": 0.0},
+                }
+            ],
+        )
+        self.assertEqual(agg_partial_win["status"], "error")
+        self.assertIn("有効窓数不足", agg_partial_win["error"])
+
+        agg_zero_cpu = bench_baseline._aggregate_multi_play_runs(
+            ["v1"],
+            1.0,
+            "ytb-player",
+            1,
+            [
+                {
+                    "run": 1,
+                    "reached": True,
+                    "tree": {"interval_count": 0, "median_system_cpu_pct": None},
+                    "drops": {"valid_window_count": 1, "overall_drop_rate_pct": 0.0},
+                }
+            ],
+        )
+        self.assertEqual(agg_zero_cpu["status"], "error")
+        self.assertIn("CPU サンプリング区間不足", agg_zero_cpu["error"])
 
 
 class TestDownloadFfmpeg(unittest.TestCase):

@@ -369,7 +369,10 @@ def summarize_frame_drop_snapshots(records: list[dict[str, Any]]) -> dict[str, A
 
 QUALITY_PRESET_FORMATS: dict[str, str] = {
     "720p": "bv*[height<=720]+ba/b[height<=720]",
+    "1080": "bv*[height<=1080]+ba/b[height<=1080]",
     "1080p": "bv*[height<=1080]+ba/b[height<=1080]",
+    "1080p60": "bv*[height<=1080][fps>30]+ba/bv*[height<=1080]+ba/b[height<=1080]",
+    "av1": "bv*[vcodec^=av01][height<=1080]+ba/bv*[vcodec^=vp9][height<=1080]+ba/b[height<=1080]",
     "1440p": "bv*[height<=1440]+ba/b[height<=1440]",
     "2160p": "bv*[height<=2160]+ba/b[height<=2160]",
     "4k": "bv*[height<=2160]+ba/b[height<=2160]",
@@ -726,6 +729,16 @@ def evaluate_phase4b_criteria(
                 ratio_pct=_rel_pct(float(m_val), float(y_val)),
                 note=f"上限 {round(limit, 1)} ms",
             )
+        else:
+            add_check(
+                "m4_ttff",
+                "M4 単発再生 TTFF 中央値 (ms)",
+                "mpv +10% または +100ms 以内",
+                m_val,
+                y_val,
+                "FAIL",
+                note="計測値欠損",
+            )
 
     # 4. 連続再生キュー切替 TTFF（Phase 4B-4 #352 比較基準）
     qs_mpv = (mpv_metrics.get("queue_switch") or {})
@@ -771,6 +784,16 @@ def evaluate_phase4b_criteria(
                         ratio_pct=_rel_pct(float(m_val), float(y_val)),
                         note=f"上限 {round(limit, 2)}",
                     )
+                else:
+                    add_check(
+                        f"{key}_{field}",
+                        label,
+                        "mpv +15% 以内",
+                        m_val,
+                        y_val,
+                        "FAIL",
+                        note="計測値欠損",
+                    )
 
     # 6. 4 窓フレームドロップ率（<= 1.0%、超過時はゼロコピー D3D11 共有再検討トリガ）
     p4_mpv = mpv_metrics.get("play_4w") or {}
@@ -810,31 +833,41 @@ def evaluate_phase4b_criteria(
                 note="フレームドロップ率を取得できなかった（計測値欠損）",
             )
 
-    # 7. いずれかの指標が status == "error" なら黙って除外せずフェイルクローズで FAIL を記録
-    for key, label in (
-        ("m5", "M5 待機時起床率"),
-        ("m5_paused", "M5 一時停止時起床率"),
-        ("m4", "M4 単発再生 TTFF"),
-        ("queue_switch", "連続再生キュー切替 TTFF"),
-        ("play_1w", "単窓再生"),
-        ("play_4w", "4 窓再生"),
+    # 7. いずれかの指標が status == "error"、または昇格必須指標が skipped / 片側欠落なら
+    # 黙って除外せずフェイルクローズで FAIL を記録
+    for key, label, required_pair in (
+        ("m5", "M5 待機時起床率", True),
+        ("m5_paused", "M5 一時停止時起床率", True),
+        ("m4", "M4 単発再生 TTFF", True),
+        ("queue_switch", "連続再生キュー切替 TTFF", False),
+        ("play_1w", "単窓再生", True),
+        ("play_4w", "4 窓再生", True),
     ):
+        if key not in mpv_metrics and key not in ytb_metrics:
+            continue
         mp = mpv_metrics.get(key) or {}
         yp = ytb_metrics.get(key) or {}
-        errs: list[str] = []
-        if mp.get("status") == "error":
-            errs.append(f"mpv={mp.get('error') or 'error'}")
-        if yp.get("status") == "error":
-            errs.append(f"ytb-player={yp.get('error') or 'error'}")
-        if errs:
+        mp_st = mp.get("status")
+        yp_st = yp.get("status")
+        issues: list[str] = []
+        if mp_st == "error":
+            issues.append(f"mpv={mp.get('error') or 'error'}")
+        if yp_st == "error":
+            issues.append(f"ytb-player={yp.get('error') or 'error'}")
+        if required_pair:
+            if mp_st != "ok" and mp_st != "error":
+                issues.append(f"mpv={mp_st or 'missing'}")
+            if yp_st != "ok" and yp_st != "error":
+                issues.append(f"ytb-player={yp_st or 'missing'}")
+        if issues:
             add_check(
                 f"{key}_error",
-                f"{label}（計測エラー）",
+                f"{label}（未完走・計測エラー）",
                 "両バックエンド正常完走",
-                mp.get("status"),
-                yp.get("status"),
+                mp_st or "missing",
+                yp_st or "missing",
                 "FAIL",
-                note="; ".join(errs),
+                note="; ".join(issues),
             )
 
     evaluated = [c for c in checks if c["status"] in ("PASS", "FAIL", "TRIGGER")]
@@ -2496,18 +2529,36 @@ def _aggregate_multi_play_runs(
     runs: int,
     per_run: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    ok_runs = [r for r in per_run if r.get("reached")]
+    expected_windows = len(video_ids)
+    ok_runs: list[dict[str, Any]] = []
+    errors: list[str] = []
+    for r in per_run:
+        run_no = r.get("run")
+        if not r.get("reached"):
+            errors.append(f"run {run_no}: {r.get('error') or 'multi_play_done 未到達'}")
+            continue
+        tree = r.get("tree") or {}
+        drops = r.get("drops") or {}
+        valid_windows = int(drops.get("valid_window_count") or 0)
+        interval_count = int(tree.get("interval_count") or 0)
+        if valid_windows < expected_windows:
+            errors.append(
+                f"run {run_no}: 有効窓数不足 ({valid_windows}/{expected_windows})"
+            )
+            continue
+        if interval_count < 1 or not isinstance(tree.get("median_system_cpu_pct"), (int, float)):
+            errors.append(
+                f"run {run_no}: CPU サンプリング区間不足 (interval_count={interval_count})"
+            )
+            continue
+        ok_runs.append(r)
+
     if len(ok_runs) < runs:
-        errors = [
-            f"run {r['run']}: {r.get('error') or 'multi_play_done 未到達'}"
-            for r in per_run
-            if not r.get("reached")
-        ]
         return {
             "status": "error",
             "backend": backend,
             "videos": video_ids,
-            "window_count": len(video_ids),
+            "window_count": expected_windows,
             "duration_sec": duration_sec,
             "error": "; ".join(errors) or f"有効サンプル不足 ({len(ok_runs)}/{runs})",
             "runs": per_run,

@@ -1116,3 +1116,35 @@ fn v41_perf_002_parse_frame_drop_count_handles_integer_float_and_invalid() {
     assert_eq!(super::parse_frame_drop_count(&json!(null)), None);
     assert_eq!(super::parse_frame_drop_count(&json!("12")), None);
 }
+
+/// V41-CANCEL-001: `SpawnPumpGuard` は Drop 時に `event_pump` 相当タスクを中断して強参照サイクルを断ち、
+/// `disarm()` 後は Drop してもタスクを中断しない。
+#[tokio::test]
+async fn v41_cancel_001_spawn_pump_guard_aborts_on_drop_and_disarms_on_success() {
+    // 1. disarm せず Drop された場合: タスクが中断され強参照保持中の Arc が解放される
+    let token = std::sync::Arc::new(());
+    let weak = std::sync::Arc::downgrade(&token);
+    let handle = tokio::spawn(async move {
+        let _held = token;
+        std::future::pending::<()>().await;
+    });
+    {
+        let _guard = super::SpawnPumpGuard::new(handle.abort_handle());
+    }
+    let join_err = handle.await.expect_err("Drop によりタスクが中断されること");
+    assert!(join_err.is_cancelled());
+    assert!(
+        weak.upgrade().is_none(),
+        "中断後に強参照が解放されて循環参照が残らないこと"
+    );
+
+    // 2. disarm 後に Drop された場合: タスクは継続して正常完了できる
+    let (tx, rx) = tokio::sync::oneshot::channel::<u32>();
+    let handle2 = tokio::spawn(async move { rx.await.unwrap_or(0) });
+    {
+        let mut guard = super::SpawnPumpGuard::new(handle2.abort_handle());
+        guard.disarm();
+    }
+    let _ = tx.send(77);
+    assert_eq!(handle2.await.expect("正常完了すること"), 77);
+}
