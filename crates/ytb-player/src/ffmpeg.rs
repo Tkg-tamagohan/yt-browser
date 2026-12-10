@@ -1024,6 +1024,7 @@ pub struct VideoPlaybackShared {
     pixel_format: Mutex<&'static str>,
     decode_write: Mutex<u64>,
     hdr_compute_peak: AtomicBool,
+    last_gpu_async_peak_nits: Mutex<Option<(u64, f64)>>,
     frame_arrival_notify: Mutex<Option<FrameArrivalNotify>>,
 }
 
@@ -1070,6 +1071,7 @@ impl VideoPlaybackShared {
             pixel_format: Mutex::new("yuv420p"),
             decode_write: Mutex::new(0),
             hdr_compute_peak: AtomicBool::new(false),
+            last_gpu_async_peak_nits: Mutex::new(None),
             frame_arrival_notify: Mutex::new(None),
         }
     }
@@ -1115,6 +1117,23 @@ impl VideoPlaybackShared {
         frame.measured_peak_nits()
     }
 
+    /// 連続再生中の GPU ゼロコピー非同期ピーク計測値（`display_peak_nits`）を
+    /// 現行デコード世代と紐付けて記録する。
+    /// フレーム個別キャッシュ（`exact_for_frame` 専用）とは分離して保持し、
+    /// `video-params.measured-peak-nits` 参照時のフォールバックのみに使用する。
+    pub fn record_gpu_async_peak_nits(&self, decode_generation: u64, nits: f64) {
+        if !self.hdr_compute_peak() {
+            return;
+        }
+        let Some(_guard) = self.decode_write_guard(decode_generation) else {
+            return;
+        };
+        *self
+            .last_gpu_async_peak_nits
+            .lock()
+            .expect("last gpu async peak nits poisoned") = Some((decode_generation, nits));
+    }
+
     pub fn measured_peak_nits(&self) -> Option<f64> {
         if let Some(frame) = self
             .step_frame
@@ -1130,13 +1149,34 @@ impl VideoPlaybackShared {
             .expect("last presented poisoned")
             .as_ref()
         {
-            return self.ensure_measured_peak_nits(frame);
+            if let Some(peak) = self.ensure_measured_peak_nits(frame) {
+                return Some(peak);
+            }
+            if self.hdr_compute_peak() && frame.frame.is_gpu_zero_copy() {
+                let current_gen = self.decode_generation();
+                if let Some((recorded_gen, nits)) = *self
+                    .last_gpu_async_peak_nits
+                    .lock()
+                    .expect("last gpu async peak nits poisoned")
+                {
+                    if recorded_gen == current_gen {
+                        return Some(nits);
+                    }
+                }
+            }
+            return None;
         }
         None
     }
 
     pub fn set_hdr_compute_peak(&self, enabled: bool) {
         self.hdr_compute_peak.store(enabled, Ordering::Release);
+        if !enabled {
+            *self
+                .last_gpu_async_peak_nits
+                .lock()
+                .expect("last gpu async peak nits poisoned") = None;
+        }
     }
 
     pub fn hdr_compute_peak(&self) -> bool {
@@ -1523,6 +1563,10 @@ impl VideoPlaybackShared {
         self.queue_space_available.notify_all();
         *self.step_frame.lock().expect("step frame poisoned") = None;
         *self.last_presented.lock().expect("last presented poisoned") = None;
+        *self
+            .last_gpu_async_peak_nits
+            .lock()
+            .expect("last gpu async peak nits poisoned") = None;
         self.eof_reached.store(false, Ordering::Release);
         *self.error.lock().expect("video error poisoned") = None;
     }
@@ -1564,6 +1608,10 @@ impl VideoPlaybackShared {
             .clear();
         *self.step_frame.lock().expect("step frame poisoned") = None;
         *self.last_presented.lock().expect("last presented poisoned") = None;
+        *self
+            .last_gpu_async_peak_nits
+            .lock()
+            .expect("last gpu async peak nits poisoned") = None;
         self.eof_reached.store(false, Ordering::Release);
         *self.error.lock().expect("video error poisoned") = None;
     }
@@ -3195,5 +3243,84 @@ mod tests {
         display_meta.merge_side_data(m2, cll2, fall2);
         assert_eq!(display_meta.max_cll, Some(4000));
         assert_eq!(display_meta.max_fall, Some(1000));
+    }
+
+    #[test]
+    fn v42_zc_011_continuous_gpu_zero_copy_playback_reports_async_peak_and_clears_on_seek() {
+        let shared = VideoPlaybackShared::new(
+            VideoParams {
+                width: 1920,
+                height: 1080,
+                fps: 60.0,
+                sar_num: 1,
+                sar_den: 1,
+            },
+            VideoColorMetadata {
+                color_space: YuvColorSpace::Bt2020,
+                transfer: HdrTransfer::Pq,
+                ..VideoColorMetadata::default()
+            },
+        );
+        shared.set_hdr_compute_peak(true);
+        let gen0 = shared.decode_generation();
+
+        // 毎フレーム frame_id が進む連続再生を模擬（exact_for_frame が None のまま推移）
+        let frame1 = TimedYuv420Frame::new(
+            0.0,
+            Yuv420Frame::new_gpu(1920, 1080, 10, 1, 1, true, Arc::new(DummyGpuZeroCopyHandle)),
+        );
+        let frame2 = TimedYuv420Frame::new(
+            0.016,
+            Yuv420Frame::new_gpu(1920, 1080, 10, 1, 1, true, Arc::new(DummyGpuZeroCopyHandle)),
+        );
+        assert_ne!(frame1.frame_id(), frame2.frame_id());
+        shared.push_frame(frame1);
+        let due1 = shared.take_due_frame(0.0).expect("frame1");
+        // 未計測時は None
+        assert_eq!(shared.measured_peak_nits(), None);
+
+        // 旧世代の非同期計測値は無視されること
+        shared.record_gpu_async_peak_nits(gen0.wrapping_add(99), 999.0);
+        assert_eq!(shared.measured_peak_nits(), None);
+
+        // 現行世代の非同期計測値（display_peak_nits）を記録すると IPC 参照で返り、
+        // かつフレーム個別キャッシュは汚染されないこと（PRG-004 維持）
+        shared.record_gpu_async_peak_nits(gen0, 712.5);
+        assert_eq!(due1.measured_peak_nits(), None);
+        assert_eq!(shared.measured_peak_nits(), Some(712.5));
+
+        // 次フレームへ進んでも個別キャッシュ未確定のまま連続再生ピークが返ること
+        shared.push_frame(frame2);
+        let due2 = shared.take_due_frame(0.016).expect("frame2");
+        assert_eq!(due2.measured_peak_nits(), None);
+        assert_eq!(shared.measured_peak_nits(), Some(712.5));
+
+        // フレーム自身に exact_for_frame が確定すれば個別値が優先されること
+        due2.set_measured_peak_nits(Some(888.0));
+        assert_eq!(shared.measured_peak_nits(), Some(888.0));
+
+        // clear() / シーク世代更新で旧シーンの非同期ピーク値が消去されること
+        let next_gen = gen0 + 1;
+        shared.clear();
+        shared.set_decode_generation(next_gen);
+        let frame3 = TimedYuv420Frame::new(
+            10.0,
+            Yuv420Frame::new_gpu(1920, 1080, 10, 1, 1, true, Arc::new(DummyGpuZeroCopyHandle)),
+        );
+        shared.push_frame(frame3);
+        let _due3 = shared.take_due_frame(10.0).expect("frame3");
+        assert_eq!(shared.measured_peak_nits(), None);
+
+        // clear_queue_keep_cache() でも非同期ピーク値が消去されること
+        shared.record_gpu_async_peak_nits(next_gen, 450.0);
+        assert_eq!(shared.measured_peak_nits(), Some(450.0));
+        shared.clear_queue_keep_cache();
+        let frame4 = TimedYuv420Frame::new(
+            10.016,
+            Yuv420Frame::new_gpu(1920, 1080, 10, 1, 1, true, Arc::new(DummyGpuZeroCopyHandle)),
+        );
+        shared.push_frame(frame4);
+        let _due4 = shared.take_due_frame(10.016).expect("frame4");
+        assert_eq!(shared.measured_peak_nits(), None);
     }
 }

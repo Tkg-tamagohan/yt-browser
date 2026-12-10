@@ -1454,12 +1454,17 @@ impl PlayerWindowApp {
                         )
                     });
                     // 対象フレーム自身の計測結果だけが確定したときにフレームキャッシュへ保存する。
-                    // 連続再生時の 1 フレーム遅延近似値（display_peak_nits）は今回描画のみに使い、
-                    // 一時停止中やシーク直後に別シーンのピーク値がキャッシュ固定されるのを防ぐ。
+                    // 連続再生時の 1 フレーム遅延近似値（display_peak_nits）は今回描画と
+                    // 世代紐付けの IPC フォールバックのみに使い、一時停止中やシーク直後に
+                    // 別シーンのピーク値がフレーム個別キャッシュへ固定されるのを防ぐ。
                     if let Some(exact) = measured.and_then(|m| m.exact_for_frame) {
                         frame.set_measured_peak_nits(Some(exact));
                     }
-                    measured.and_then(|m| m.display_peak_nits)
+                    let display_peak = measured.and_then(|m| m.display_peak_nits);
+                    if let Some(nits) = display_peak {
+                        video.record_gpu_async_peak_nits(timeline_generation.1, nits);
+                    }
+                    display_peak
                 }
             } else {
                 video.ensure_measured_peak_nits(&frame)
