@@ -4,8 +4,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+// Linux CI (Mesa llvmpipe) では同一プロセス内で複数スレッドが wgpu/Vulkan インスタンスを
+// 並行生成・破棄すると SIGSEGV を起こすことがあるため、ヘッドレス GPU テストを直列化する。
+static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 use ytb_player::ffmpeg::VideoPlaybackHandle;
 use ytb_player::hdr::{
@@ -61,6 +65,7 @@ fn generate_vp9_clip(path: &Path, width: u32, height: u32) {
 
 #[test]
 fn v42_zc_001_single_device_zero_copy_or_multistage_fallback_decodes_first_keyframe() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let temp = tempfile::tempdir().unwrap();
     let clip = temp.path().join("red.webm");
     generate_vp9_clip(&clip, 320, 180);
@@ -150,6 +155,7 @@ fn supports_planar_format(
 #[cfg(windows)]
 #[test]
 fn v42_zc_002_ring_slot_never_overwrites_in_use_slot_and_unblocks_within_100ms_on_cancel() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
     };
@@ -229,6 +235,7 @@ fn v42_zc_002_ring_slot_never_overwrites_in_use_slot_and_unblocks_within_100ms_o
 
 #[test]
 fn v42_zc_003_color_parity_nv12_p010_and_all_9_tone_mappers_within_1_lsb() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let renderer = GpuYuvRenderer::new_headless().unwrap();
 
     // 1. 8bit NV12 vs YUV420P (BT.709)
@@ -316,6 +323,7 @@ fn v42_zc_003_color_parity_nv12_p010_and_all_9_tone_mappers_within_1_lsb() {
 
 #[test]
 fn v42_zc_004_20_resolution_switches_plane_pool_bounded_and_startup_barrier() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // 1. 20 回の解像度・ビット深度切替で PlaneBufferPool と描画キャッシュが有界であること。
     let renderer = GpuYuvRenderer::new_headless().unwrap();
     let pool = Arc::new(PlaneBufferPool::new());
@@ -380,6 +388,7 @@ fn v42_zc_004_20_resolution_switches_plane_pool_bounded_and_startup_barrier() {
 #[cfg(windows)]
 #[test]
 fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_matches_cpu() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE, D3D11_MAPPED_SUBRESOURCE,
         D3D11_MAP_WRITE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
@@ -393,11 +402,17 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
     let renderer = GpuYuvRenderer::new_headless().unwrap();
     let shared_ctx = renderer.shared_device_context();
 
-    // ハードウェア GPU（RX 7800 XT 等）では複数スライス配列の array_slice=1 で DirectArraySlice の
-    // UV ストライド整合と uv_max クランプを検証する。CI のヘッドレス WARP では planar NV12 の
-    // Texture2DArray UV SRV が下半分で 0 返却となるドライバ制約があり本番でもゼロコピー無効のため、
-    // RingSlot (Texture2D) 側で uv_max クランプを検証し、P010 の cs_5_0 ピーク計測は slice=0 で検証する。
-    let test_slice = if renderer.is_warp() { 0_u32 } else { 1_u32 };
+    // ゼロコピー対応ハードウェア GPU（RX 7800 XT 等）では複数スライス配列の array_slice=1 で
+    // DirectArraySlice の UV ストライド整合と uv_max クランプを検証する。
+    // CI のヘッドレス WARP / Hyper-V 仮想アダプタ（supports_zero_copy() == false）では
+    // planar NV12 Texture2DArray の UV SRV が下半分で 0 返却となるドライバ制約があり本番でも
+    // ゼロコピー無効のため、RingSlot (Texture2D) 側で uv_max クランプを検証し、
+    // P010 の cs_5_0 ピーク計測は slice=0 で検証する。
+    let test_slice = if shared_ctx.supports_zero_copy() {
+        1_u32
+    } else {
+        0_u32
+    };
     if !supports_planar_format(shared_ctx.device(), DXGI_FORMAT_NV12) {
         return;
     }
@@ -501,7 +516,7 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
             "RingSlot の uv_max クランプで端数パディング行のマゼンタ滲みを遮断すること (x={x}): {px:?}"
         );
     }
-    if !renderer.is_warp() {
+    if shared_ctx.supports_zero_copy() {
         let nv12_srvs = shared_ctx
             .create_direct_array_srvs(&nv12_tex, test_slice, false)
             .unwrap();

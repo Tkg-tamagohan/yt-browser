@@ -1579,12 +1579,18 @@ fn pick_adapter_for_monitor(
     None
 }
 
+fn is_software_adapter(desc: &windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1) -> bool {
+    const MICROSOFT_VENDOR_ID: u32 = 0x1414;
+    (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0
+        || desc.VendorId == MICROSOFT_VENDOR_ID
+}
+
 fn pick_hardware_adapter(factory: &IDXGIFactory2) -> Option<IDXGIAdapter1> {
     let mut index = 0_u32;
     while let Ok(adapter) = unsafe { factory.EnumAdapters1(index) } {
         index += 1;
         if let Ok(desc) = unsafe { adapter.GetDesc1() } {
-            if (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) == 0 {
+            if !is_software_adapter(&desc) {
                 return Some(adapter);
             }
         }
@@ -1614,9 +1620,7 @@ fn create_d3d11_device(
     if let Some(adapter) = adapter {
         let desc = unsafe { adapter.GetDesc1() }.ok();
         let luid = desc.as_ref().map(|d| d.AdapterLuid).unwrap_or_default();
-        let is_software = desc
-            .as_ref()
-            .is_some_and(|d| (d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0);
+        let is_software = desc.as_ref().is_some_and(is_software_adapter);
         for (flags, has_video) in [
             (flags_with_video, true),
             (D3D11_CREATE_DEVICE_BGRA_SUPPORT, false),
@@ -1669,7 +1673,7 @@ fn inspect_device_adapter(device: &ID3D11Device) -> Option<(LUID, bool)> {
     let adapter = unsafe { dxgi_device.GetAdapter() }.ok()?;
     let adapter1: IDXGIAdapter1 = adapter.cast().ok()?;
     let desc = unsafe { adapter1.GetDesc1() }.ok()?;
-    let is_software = (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0;
+    let is_software = is_software_adapter(&desc);
     Some((desc.AdapterLuid, is_software))
 }
 
