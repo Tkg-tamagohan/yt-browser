@@ -6,7 +6,6 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{Context, IntoElement, Window};
-use ytb_core::model::PlayerAction;
 use ytb_core::mpv::MpvError;
 use ytb_core::workflow;
 
@@ -500,9 +499,8 @@ impl ShellView {
                         let targets = select_quality_apply_targets(&live_ids, &overrides_snapshot);
                         let mut ok_cnt = 0usize;
                         let mut ng_cnt = 0usize;
-                        let action = PlayerAction::Quality { format };
                         for id in targets {
-                            match players_c.control(id, &action).await {
+                            match players_c.apply_global_quality(id, &format).await {
                                 Ok(()) => ok_cnt += 1,
                                 Err(MpvError::NoSuchInstance(_)) => {}
                                 Err(_) => {

@@ -221,8 +221,34 @@ fn extract_ytdl_diagnostics(stderr: &[u8]) -> Vec<YtdlDiagnostic> {
         .collect()
 }
 
-fn redact_ytdl_sensitive_text(text: &str) -> String {
+pub(crate) fn redact_ytdl_sensitive_text(text: &str) -> String {
     redact_key_values(&redact_bearer_tokens(&redact_url_userinfo(text)))
+}
+
+/// `load-manifest` 失敗時の診断テキストから署名付き URL クエリと機微情報をマスクする。
+pub(crate) fn redact_manifest_error_text(text: &str) -> String {
+    let mut masked_urls = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let Some(rel_scheme) = text[cursor..].find("://") else {
+            masked_urls.push_str(&text[cursor..]);
+            break;
+        };
+        let scheme_end = cursor + rel_scheme + 3;
+        masked_urls.push_str(&text[cursor..scheme_end]);
+        let url_end = text[scheme_end..]
+            .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ')' | ']' | '}' | '>'))
+            .map_or(text.len(), |off| scheme_end + off);
+        let rest = &text[scheme_end..url_end];
+        if let Some(q) = rest.find('?') {
+            masked_urls.push_str(&rest[..q]);
+            masked_urls.push_str("?<redacted>");
+        } else {
+            masked_urls.push_str(rest);
+        }
+        cursor = url_end;
+    }
+    redact_ytdl_sensitive_text(&masked_urls)
 }
 
 fn redact_url_userinfo(text: &str) -> String {

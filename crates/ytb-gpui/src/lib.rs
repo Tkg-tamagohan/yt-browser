@@ -662,6 +662,35 @@ async fn wait_for_file_loaded(
     .unwrap_or(false)
 }
 
+async fn wait_for_prefetch_settled(
+    rx: &mut tokio::sync::watch::Receiver<ytb_core::mpv::PrefetchStatus>,
+    target_video_id: &str,
+    timeout: Duration,
+) -> bool {
+    let is_settled = |status: &ytb_core::mpv::PrefetchStatus| {
+        matches!(
+            status,
+            ytb_core::mpv::PrefetchStatus::Ready(vid) | ytb_core::mpv::PrefetchStatus::Failed(vid)
+                if vid == target_video_id
+        )
+    };
+    if is_settled(&rx.borrow()) {
+        return true;
+    }
+    tokio::time::timeout(timeout, async {
+        loop {
+            if rx.changed().await.is_err() {
+                return false;
+            }
+            if is_settled(&rx.borrow_and_update()) {
+                return true;
+            }
+        }
+    })
+    .await
+    .unwrap_or(false)
+}
+
 fn spawn_isolated_perf_scenario(
     players: Arc<mpv::PlayerManager>,
     rt_handle: &tokio::runtime::Handle,
@@ -795,6 +824,7 @@ fn spawn_isolated_perf_scenario(
                     );
                     return;
                 }
+                let prefetch_rx = players.subscribe_prefetch_settled(instance_id);
                 let queue = vec![ytb_core::model::QueueArmItem {
                     uid: 1,
                     video_id: second_video_id.clone(),
@@ -809,7 +839,16 @@ fn spawn_isolated_perf_scenario(
                     );
                     return;
                 }
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                if let Some(mut prx) = prefetch_rx {
+                    let _ = wait_for_prefetch_settled(
+                        &mut prx,
+                        &second_video_id,
+                        Duration::from_secs(30),
+                    )
+                    .await;
+                } else {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
                 let before_seq = *rx.borrow();
                 if let Err(e) = players.switch(instance_id, &second_video_id, 0.0).await {
                     tracing::warn!(instance_id, error = %e, "連続再生切替ベンチの次項目切替に失敗");

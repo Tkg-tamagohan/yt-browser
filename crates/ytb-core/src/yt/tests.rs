@@ -341,3 +341,65 @@ fn po_token_args_empty_when_unset() {
     assert_eq!(po_token_extractor_arg(None), None);
     assert_eq!(po_token_extractor_arg(Some("  ")), None);
 }
+
+#[test]
+fn resolve_ytdlp_in_path_skips_empty_entries_and_finds_executable_without_spawning() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd_dir = tmp.path().join("cwd");
+    let bin_dir = tmp.path().join("bin");
+    std::fs::create_dir_all(&cwd_dir).unwrap();
+    std::fs::create_dir_all(&bin_dir).unwrap();
+
+    let bin_name = if cfg!(windows) {
+        "yt-dlp.exe"
+    } else {
+        "yt-dlp"
+    };
+    // CWE-427: PATH の空要素で cwd 側のファイルを誤検出しないこと
+    let cwd_decoy = cwd_dir.join(bin_name);
+    std::fs::write(&cwd_decoy, b"decoy").unwrap();
+    let real_bin = bin_dir.join(bin_name);
+    std::fs::write(&real_bin, b"real").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cwd_decoy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&real_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let path_str = format!("{sep}{}", bin_dir.display());
+    let found = resolve_ytdlp_in_path(
+        Some(std::ffi::OsStr::new(&path_str)),
+        Some(std::ffi::OsStr::new(".EXE;.CMD;.BAT")),
+        Some(&cwd_dir),
+    );
+    assert_eq!(found, Some(real_bin));
+
+    // 存在しないディレクトリのみなら None
+    let missing = tmp.path().join("missing");
+    assert_eq!(
+        resolve_ytdlp_in_path(
+            Some(missing.as_os_str()),
+            Some(std::ffi::OsStr::new(".EXE")),
+            Some(&cwd_dir),
+        ),
+        None
+    );
+
+    // Windows: CreateProcess 非対応の PATHEXT 拡張子（.VBS 等）は候補から除外すること
+    #[cfg(windows)]
+    {
+        let vbs_dir = tmp.path().join("vbs_only");
+        std::fs::create_dir_all(&vbs_dir).unwrap();
+        std::fs::write(vbs_dir.join("yt-dlp.vbs"), b"not exe").unwrap();
+        assert_eq!(
+            resolve_ytdlp_in_path(
+                Some(vbs_dir.as_os_str()),
+                Some(std::ffi::OsStr::new(".VBS;.EXE")),
+                Some(&cwd_dir),
+            ),
+            None
+        );
+    }
+}

@@ -99,6 +99,20 @@ pub async fn settings_set(
             .await;
     }
 
+    // 先読み条件（画質・PO Token・yt-dlp パス・タイムアウト・バックエンド）の変更時は
+    // 稼働中インスタンスの旧先読みを即時破棄して新条件で再評価する（Phase 4B-4 / Issue #352）。
+    if matches!(
+        key,
+        crate::yt::SETTING_QUALITY_FORMAT
+            | crate::yt::SETTING_PIP_QUALITY_FORMAT
+            | crate::yt::SETTING_PO_TOKEN
+            | crate::yt::SETTING_YTDLP_PATH
+            | crate::mpv::SETTING_MPV_NETWORK_TIMEOUT_MS
+            | crate::mpv::SETTING_PLAYER_BACKEND
+    ) {
+        players.refresh_prefetch_all();
+    }
+
     // コミット済みの値を載せて変更を通知する。秘匿設定はイベント経路への露出を
     // 防ぐため空文字へ伏せる（設計書 §3.2、FR-97）。
     let emit_value = mask_setting_event_value(key, value.to_string());
@@ -206,6 +220,9 @@ pub async fn data_import(
     players
         .set_pip_fit_all(crate::mpv::pip_fit_aspect_enabled(outcome.pip_fit_raw))
         .await;
+    // インポートで画質・PO Token・yt-dlp パス・タイムアウト等が更新され得るため、
+    // 稼働中インスタンスの旧条件先読みを即時破棄して再評価する。
+    players.refresh_prefetch_all();
     for (key, after) in outcome.changed {
         let value = mask_setting_event_value(&key, after.unwrap_or_default());
         emit_event(sink, "settings://changed", &SettingChanged { key, value });

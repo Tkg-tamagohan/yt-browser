@@ -335,8 +335,7 @@ pub fn probe_video_input_with_cancel(
     let fallback_rate = input.rate();
     let context_decoder = ffmpeg::codec::context::Context::from_parameters(input.parameters())?;
     let decoder = context_decoder.decoder().video()?;
-    let fps =
-        rational_seconds_per_frame(rate).or_else(|| rational_seconds_per_frame(fallback_rate));
+    let fps = resolve_video_fps(rate, fallback_rate, time_base, None);
     let duration = if ictx.duration() > 0 {
         ictx.duration() as f64 / AV_TIME_BASE_SECONDS
     } else if stream_duration > 0 {
@@ -349,7 +348,7 @@ pub fn probe_video_input_with_cancel(
         params: VideoParams {
             width: decoder.width(),
             height: decoder.height(),
-            fps: fps.unwrap_or(30.0),
+            fps,
             sar_num,
             sar_den,
         },
@@ -458,12 +457,56 @@ fn frame_hdr_side_data(frame: &Video) -> (Option<f64>, Option<u32>, Option<u32>)
     (mastering, max_cll, max_fall)
 }
 
+const MAX_PLAUSIBLE_VIDEO_FPS: f64 = 240.0;
+
 fn rational_seconds_per_frame(rate: ffmpeg::Rational) -> Option<f64> {
     if rate.denominator() == 0 || rate.numerator() <= 0 {
         return None;
     }
     let fps = f64::from(rate.numerator()) / f64::from(rate.denominator());
     (fps.is_finite() && fps > 0.0).then_some(fps)
+}
+
+fn plausible_video_fps(fps: f64) -> Option<f64> {
+    (fps.is_finite() && fps > 0.0 && fps <= MAX_PLAUSIBLE_VIDEO_FPS).then_some(fps)
+}
+
+fn rational_is_inverse_time_base(rate: ffmpeg::Rational, time_base: ffmpeg::Rational) -> bool {
+    if rate.numerator() <= 0
+        || rate.denominator() <= 0
+        || time_base.numerator() <= 0
+        || time_base.denominator() <= 0
+    {
+        return false;
+    }
+    i64::from(rate.numerator()) * i64::from(time_base.numerator())
+        == i64::from(rate.denominator()) * i64::from(time_base.denominator())
+}
+
+/// コンテナの `avg_frame_rate`、`r_frame_rate`（`frame_rate`）、およびマニフェスト由来の `fps_hint` から
+/// 妥当なフレームレートを解決する。
+/// `fpsprobesize=0` 下の `DefaultDuration` なし WebM 等では `r_frame_rate` に `1 / time_base`（`1000.0` 等）が
+/// 残るため、上限 `MAX_PLAUSIBLE_VIDEO_FPS` 超過値および `fps_hint` 存在時の `1 / time_base` 仮値を除外する。
+fn resolve_video_fps(
+    avg_frame_rate: ffmpeg::Rational,
+    frame_rate: ffmpeg::Rational,
+    time_base: ffmpeg::Rational,
+    fps_hint: Option<f64>,
+) -> f64 {
+    if let Some(avg) = rational_seconds_per_frame(avg_frame_rate).and_then(plausible_video_fps) {
+        return avg;
+    }
+    let hint = fps_hint.and_then(plausible_video_fps);
+    if let Some(r_fps) = rational_seconds_per_frame(frame_rate).and_then(plausible_video_fps) {
+        if !rational_is_inverse_time_base(frame_rate, time_base) {
+            return r_fps;
+        }
+        if let Some(h) = hint {
+            return h;
+        }
+        return r_fps;
+    }
+    hint.unwrap_or(30.0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2028,9 +2071,12 @@ impl VideoPlaybackHandle {
         } else {
             open_video_decoder(stream.parameters.clone(), hwdec)?
         };
-        let fps = rational_seconds_per_frame(stream.avg_frame_rate)
-            .or_else(|| rational_seconds_per_frame(stream.frame_rate))
-            .unwrap_or(30.0);
+        let fps = resolve_video_fps(
+            stream.avg_frame_rate,
+            stream.frame_rate,
+            stream.time_base,
+            stream.fps_hint,
+        );
         let (sar_num, sar_den) = stream.sample_aspect_ratio;
         let params = VideoParams {
             width: decoder.width(),
@@ -2096,9 +2142,12 @@ impl VideoPlaybackHandle {
             .video_stream()
             .ok_or(ffmpeg::Error::StreamNotFound)?;
         let (decoder, hardware_copy) = open_video_decoder(stream.parameters.clone(), hwdec)?;
-        let fps = rational_seconds_per_frame(stream.avg_frame_rate)
-            .or_else(|| rational_seconds_per_frame(stream.frame_rate))
-            .unwrap_or(30.0);
+        let fps = resolve_video_fps(
+            stream.avg_frame_rate,
+            stream.frame_rate,
+            stream.time_base,
+            stream.fps_hint,
+        );
         let (sar_num, sar_den) = stream.sample_aspect_ratio;
         let params = VideoParams {
             width: decoder.width(),
@@ -2171,6 +2220,18 @@ impl VideoPlaybackHandle {
             Ok(generation) => self.shared.set_decode_generation(generation),
             Err(error) => self.shared.set_error(error.to_string()),
         }
+    }
+
+    /// ブロッキング `join()` を行わずにデコード・デマクサへ停止シグナルだけを送出する。
+    pub fn request_stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.shared.block_decode_generation();
+        if let Some(task) = self.task.lock().expect("video task poisoned").as_ref() {
+            task.cancel.store(true, Ordering::Release);
+        }
+        self.shared.wake_queue_waiters();
+        self.packet_stream.close();
+        self.demuxer.request_stop();
     }
 
     pub fn stop(&self) {
@@ -3794,5 +3855,54 @@ mod tests {
             .join()
             .expect("writer thread should finish without deadlock");
         assert!(done.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn resolve_video_fps_prefers_fps_hint_over_time_base_fallback_under_fpsprobesize_zero() {
+        // DefaultDuration なし WebM (time_base = 1/1000) + fpsprobesize=0:
+        // avg_frame_rate = 0/0, r_frame_rate = 1000/1
+        let fps_webm = resolve_video_fps(
+            ffmpeg::Rational::new(0, 1),
+            ffmpeg::Rational::new(1000, 1),
+            ffmpeg::Rational::new(1, 1000),
+            Some(60.0),
+        );
+        assert_eq!(fps_webm, 60.0);
+
+        // fps_hint なしでも 1000.0 の異常値は採用せず 30.0 へフォールバックする
+        let fps_webm_no_hint = resolve_video_fps(
+            ffmpeg::Rational::new(0, 1),
+            ffmpeg::Rational::new(1000, 1),
+            ffmpeg::Rational::new(1, 1000),
+            None,
+        );
+        assert_eq!(fps_webm_no_hint, 30.0);
+
+        // fMP4 (time_base = 1/15360) で r_frame_rate = 15360/1 が残る場合
+        let fps_fmp4 = resolve_video_fps(
+            ffmpeg::Rational::new(0, 0),
+            ffmpeg::Rational::new(15360, 1),
+            ffmpeg::Rational::new(1, 15360),
+            Some(29.97),
+        );
+        assert!((fps_fmp4 - 29.97).abs() < 1e-6);
+
+        // time_base = 1/120 で r_frame_rate = 120/1 (1/time_base 仮値) かつ fps_hint = 60.0 なら fps_hint を優先する
+        let fps_tb_120 = resolve_video_fps(
+            ffmpeg::Rational::new(0, 1),
+            ffmpeg::Rational::new(120, 1),
+            ffmpeg::Rational::new(1, 120),
+            Some(60.0),
+        );
+        assert_eq!(fps_tb_120, 60.0);
+
+        // 正常な avg_frame_rate がある場合はコンテナの avg_frame_rate を最優先する
+        let fps_avg = resolve_video_fps(
+            ffmpeg::Rational::new(24000, 1001),
+            ffmpeg::Rational::new(1000, 1),
+            ffmpeg::Rational::new(1, 1000),
+            Some(60.0),
+        );
+        assert!((fps_avg - (24000.0 / 1001.0)).abs() < 1e-6);
     }
 }

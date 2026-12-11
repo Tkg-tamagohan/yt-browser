@@ -1655,8 +1655,11 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
             WindowUserEvent::FrameArrived => {
                 // 再生中は即時 request_redraw せず about_to_wait 側の起床スケジュールへ委ね、
                 // 期限未到達フレームに対する旧フレームの重複 Present を防ぐ。
-                // 一時停止中かつ可視状態のときのみシーク後・初期フレーム到着を即時反映させる。
-                if self.link.playback_paused() && !self.is_window_hidden() {
+                // 一時停止中または新世代の第 1 フレーム未提示状態（current_frame.is_none）かつ
+                // 可視状態のときのみシーク後・初期フレーム到着を即時反映させる。
+                if (self.link.playback_paused() || self.current_frame.is_none())
+                    && !self.is_window_hidden()
+                {
                     self.scheduled_frame_redraw = true;
                     if let Some(window) = &self.window {
                         window.request_redraw();

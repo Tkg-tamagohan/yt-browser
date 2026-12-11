@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
@@ -11,7 +11,7 @@ use ffmpeg::Packet;
 use ffmpeg_next as ffmpeg;
 
 use crate::error::{is_http_forbidden_message, YtbError};
-use crate::model::{normalized_sample_aspect_ratio, MediaInput};
+use crate::model::{normalized_sample_aspect_ratio, MediaInput, StreamSource};
 
 pub const DEFAULT_DEMUXER_MAX_BYTES: usize = 48 * 1024 * 1024;
 pub const AUDIO_SUB_CAPACITY_MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -25,6 +25,63 @@ pub(crate) fn audio_stream_sub_capacity(forward_capacity_bytes: usize) -> usize 
         .min((forward_capacity_bytes / 8).max(64 * 1024))
         .min((forward_capacity_bytes / 2).max(1))
         .max(1)
+}
+
+/// `load-manifest` の直接ストリームが HLS かどうかを判定する。
+fn is_hls_stream_source(source: &StreamSource) -> bool {
+    let proto = source.protocol.to_ascii_lowercase();
+    if proto.contains("m3u8") || proto.contains("hls") {
+        return true;
+    }
+    if source.extension.eq_ignore_ascii_case("m3u8") {
+        return true;
+    }
+    let path_without_query = source.url.split(['?', '#']).next().unwrap_or(&source.url);
+    path_without_query.to_ascii_lowercase().ends_with(".m3u8")
+}
+
+/// `load-manifest` 由来の直接 HTTP/HTTPS ストリーム向けに低遅延プローブ設定を補完する。
+/// 利用者や起動引数から `lavf_options` で明示指定済みのキーは上書きしない。
+pub(crate) fn apply_direct_manifest_probe_options(
+    lavf_options: &mut BTreeMap<String, String>,
+    source: &StreamSource,
+    want_video: bool,
+    want_audio: bool,
+) {
+    let is_remote = source.url.starts_with("https://") || source.url.starts_with("http://");
+    if !is_remote || is_hls_stream_source(source) {
+        return;
+    }
+    lavf_options
+        .entry("tcp_nodelay".to_string())
+        .or_insert_with(|| "1".to_string());
+    lavf_options
+        .entry("fpsprobesize".to_string())
+        .or_insert_with(|| "0".to_string());
+    match (want_video, want_audio) {
+        (false, true) => {
+            lavf_options
+                .entry("probesize".to_string())
+                .or_insert_with(|| "131072".to_string());
+            lavf_options
+                .entry("analyzeduration".to_string())
+                .or_insert_with(|| "200000".to_string());
+        }
+        (true, false) => {
+            let probesize = if source.height.is_some_and(|h| h > 0 && h <= 1080) {
+                "262144"
+            } else {
+                "1048576"
+            };
+            lavf_options
+                .entry("probesize".to_string())
+                .or_insert_with(|| probesize.to_string());
+            lavf_options
+                .entry("analyzeduration".to_string())
+                .or_insert_with(|| "200000".to_string());
+        }
+        _ => {}
+    }
 }
 
 /// FFmpeg の入力オプションを構築する。
@@ -135,6 +192,7 @@ pub struct DemuxStreamInfo {
     pub duration: i64,
     pub avg_frame_rate: ffmpeg::Rational,
     pub frame_rate: ffmpeg::Rational,
+    pub fps_hint: Option<f64>,
     pub parameters: ffmpeg::codec::Parameters,
     pub sample_aspect_ratio: (u32, u32),
 }
@@ -148,6 +206,7 @@ impl DemuxStreamInfo {
             duration: stream.duration(),
             avg_frame_rate: stream.avg_frame_rate(),
             frame_rate: stream.rate(),
+            fps_hint: None,
             parameters: stream.parameters(),
             sample_aspect_ratio: {
                 let stream_sar = unsafe { (*stream.as_ptr()).sample_aspect_ratio };
@@ -754,13 +813,19 @@ impl SharedPacketDemuxer {
         Ok(generation)
     }
 
-    pub fn stop(&self) {
+    /// ブロッキング `join()` を行わずに停止フラグと起床だけを送出する。
+    /// 連続切替時の `previous_teardown` オーバーラップで旧接続を即座に中断するために使う。
+    pub fn request_stop(&self) {
         self.cancel.store(true, Ordering::Release);
         self.interrupt.store(true, Ordering::Release);
         self.memory.wake();
         for stream in &self.streams {
             stream.close();
         }
+    }
+
+    pub fn stop(&self) {
+        self.request_stop();
         let join = self.join.lock().expect("demux join poisoned").take();
         if let Some(join) = join {
             let _ = join.join();
@@ -1498,5 +1563,92 @@ mod tests {
 
         video_opened.demuxer.stop();
         audio_opened.demuxer.stop();
+    }
+
+    #[test]
+    fn direct_manifest_probe_options_tuned_by_role_height_hls_and_overrides() {
+        let make_source =
+            |url: &str, protocol: &str, ext: &str, height: Option<u32>| StreamSource {
+                url: url.to_string(),
+                format_id: String::new(),
+                protocol: protocol.to_string(),
+                extension: ext.to_string(),
+                headers: BTreeMap::new(),
+                codec: String::new(),
+                width: None,
+                height,
+                fps: Some(60.0),
+            };
+
+        let audio_src = make_source(
+            "https://rr1---sn-test.googlevideo.com/videoplayback?itag=251",
+            "https",
+            "webm",
+            None,
+        );
+        let mut opts = BTreeMap::new();
+        apply_direct_manifest_probe_options(&mut opts, &audio_src, false, true);
+        assert_eq!(opts.get("tcp_nodelay").map(String::as_str), Some("1"));
+        assert_eq!(opts.get("fpsprobesize").map(String::as_str), Some("0"));
+        assert_eq!(opts.get("probesize").map(String::as_str), Some("131072"));
+        assert_eq!(
+            opts.get("analyzeduration").map(String::as_str),
+            Some("200000")
+        );
+
+        let video_1080 = make_source(
+            "https://rr1---sn-test.googlevideo.com/videoplayback?itag=137",
+            "https",
+            "mp4",
+            Some(1080),
+        );
+        let mut opts = BTreeMap::new();
+        apply_direct_manifest_probe_options(&mut opts, &video_1080, true, false);
+        assert_eq!(opts.get("probesize").map(String::as_str), Some("262144"));
+        assert_eq!(
+            opts.get("analyzeduration").map(String::as_str),
+            Some("200000")
+        );
+
+        let video_4k = make_source(
+            "https://rr1---sn-test.googlevideo.com/videoplayback?itag=313",
+            "https",
+            "webm",
+            Some(2160),
+        );
+        let mut opts = BTreeMap::new();
+        apply_direct_manifest_probe_options(&mut opts, &video_4k, true, false);
+        assert_eq!(opts.get("probesize").map(String::as_str), Some("1048576"));
+
+        let video_unknown = make_source(
+            "https://rr1---sn-test.googlevideo.com/videoplayback?itag=137",
+            "https",
+            "mp4",
+            None,
+        );
+        let mut opts = BTreeMap::new();
+        apply_direct_manifest_probe_options(&mut opts, &video_unknown, true, false);
+        assert_eq!(opts.get("probesize").map(String::as_str), Some("1048576"));
+
+        // HLS は直接単一ストリームプローブ対象外
+        let hls = make_source(
+            "https://manifest.googlevideo.com/api/manifest/hls_playlist/index.m3u8",
+            "m3u8_native",
+            "mp4",
+            Some(1080),
+        );
+        let mut opts = BTreeMap::new();
+        apply_direct_manifest_probe_options(&mut opts, &hls, true, false);
+        assert!(opts.is_empty());
+
+        // 明示 lavf_options は上書きされない
+        let mut opts = BTreeMap::from([
+            ("probesize".to_string(), "524288".to_string()),
+            ("tcp_nodelay".to_string(), "0".to_string()),
+        ]);
+        apply_direct_manifest_probe_options(&mut opts, &video_1080, true, false);
+        assert_eq!(opts.get("probesize").map(String::as_str), Some("524288"));
+        assert_eq!(opts.get("tcp_nodelay").map(String::as_str), Some("0"));
+        assert_eq!(opts.get("fpsprobesize").map(String::as_str), Some("0"));
     }
 }

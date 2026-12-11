@@ -11,6 +11,7 @@ mod manager;
 pub(crate) mod player;
 mod player_args;
 mod player_events;
+mod prefetch;
 mod spawn;
 mod terminal;
 
@@ -25,6 +26,7 @@ use ipc::{IpcError, IpcEvent};
 pub use manager::{HistoryChannelHint, PlayerManager, VideoEndHook, VideoStartHook};
 pub use player::FrameDropSnapshot;
 pub(crate) use player_events::event_pump_boxed;
+pub use prefetch::PrefetchStatus;
 use thiserror::Error;
 
 /// 未設定時の画質式（設計書 §4.3 の 1080p 上限プリセット）。
