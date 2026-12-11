@@ -91,20 +91,11 @@ pub async fn settings_set(
         ytapi.on_key_changed(Some(value));
     }
 
-    // PiP 追従の切替は稼働中のインスタンスへ即時反映する（仕様決定 AL）。
-    // emit より先に配っておくと、画面の再読み取り表示と窓の実態が揃う。
-    if key == crate::mpv::SETTING_PIP_FIT_ASPECT {
-        players
-            .set_pip_fit_all(crate::mpv::pip_fit_aspect_enabled(Some(value.to_string())))
-            .await;
-    }
-
     // 先読み条件（画質・PO Token・yt-dlp パス・タイムアウト・バックエンド）の変更時は
     // 稼働中インスタンスの旧先読みを即時破棄して新条件で再評価する（Phase 4B-4 / Issue #352）。
     if matches!(
         key,
         crate::yt::SETTING_QUALITY_FORMAT
-            | crate::yt::SETTING_PIP_QUALITY_FORMAT
             | crate::yt::SETTING_PO_TOKEN
             | crate::yt::SETTING_YTDLP_PATH
             | crate::mpv::SETTING_MPV_NETWORK_TIMEOUT_MS
@@ -192,7 +183,6 @@ pub async fn data_import(
     }
     struct ImportOutcome {
         changed: Vec<(String, Option<String>)>,
-        pip_fit_raw: Option<String>,
         ytapi_key: Option<String>,
     }
     let db_owned = db.clone();
@@ -203,23 +193,13 @@ pub async fn data_import(
         let dump: ExportDump = serde_json::from_str(&text)
             .map_err(|e| WorkflowError::invalid_input(format!("インポート形式が不正です: {e}")))?;
         let changed = db_owned.import_dump(&dump)?;
-        let pip_fit_raw = db_owned.setting_get(crate::mpv::SETTING_PIP_FIT_ASPECT)?;
         let ytapi_key = db_owned.setting_get(crate::ytapi::SETTING_YOUTUBE_API_KEY)?;
-        Ok(ImportOutcome {
-            changed,
-            pip_fit_raw,
-            ytapi_key,
-        })
+        Ok(ImportOutcome { changed, ytapi_key })
     })
     .await
     .map_err(|e| WorkflowError::internal(format!("ワーカーが中断しました: {e}")))??;
 
     ytapi.on_key_changed(outcome.ytapi_key.as_deref());
-    // 稼働中プレイヤーの PiP アスペクト比追従を最新設定（未設定時は既定 true）へ同期する。
-    // settings://changed 送出前に配って画面表示と窓の実態を揃える（settings_set と同順）。
-    players
-        .set_pip_fit_all(crate::mpv::pip_fit_aspect_enabled(outcome.pip_fit_raw))
-        .await;
     // インポートで画質・PO Token・yt-dlp パス・タイムアウト等が更新され得るため、
     // 稼働中インスタンスの旧条件先読みを即時破棄して再評価する。
     players.refresh_prefetch_all();
@@ -440,33 +420,33 @@ mod tests {
         assert_eq!(payload.value, "");
     }
 
-    /// SYS-06: `pip.fit_aspect` 保存時に稼働中プレイヤー反映経路を経て平文イベントを送出する。
+    /// SYS-06: `quality.format` 保存時に先読み再評価経路を経て平文イベントを送出する。
     #[tokio::test]
-    async fn sys_06_pip_fit_aspect_saves_and_emits() {
+    async fn sys_06_quality_format_saves_and_emits() {
         let (db, players, ytapi, sink) = test_fixtures();
         settings_set(
             &db,
             &players,
             &ytapi,
             sink.as_ref(),
-            crate::mpv::SETTING_PIP_FIT_ASPECT,
-            "off",
+            crate::yt::SETTING_QUALITY_FORMAT,
+            "bv*[height<=720]+ba/b",
         )
         .await
-        .expect("set pip.fit_aspect");
+        .expect("set quality.format");
 
         assert_eq!(
-            settings_get(&db, crate::mpv::SETTING_PIP_FIT_ASPECT)
+            settings_get(&db, crate::yt::SETTING_QUALITY_FORMAT)
                 .await
                 .unwrap()
                 .as_deref(),
-            Some("off")
+            Some("bv*[height<=720]+ba/b")
         );
         let events = sink.take();
         assert_eq!(events.len(), 1);
         let payload: SettingChanged = serde_json::from_value(events[0].1.clone()).unwrap();
-        assert_eq!(payload.key, crate::mpv::SETTING_PIP_FIT_ASPECT);
-        assert_eq!(payload.value, "off");
+        assert_eq!(payload.key, crate::yt::SETTING_QUALITY_FORMAT);
+        assert_eq!(payload.value, "bv*[height<=720]+ba/b");
     }
 
     /// SYS-07: `setup_deps_pending` が未設定 / off で `true`、on で `false` を返す。

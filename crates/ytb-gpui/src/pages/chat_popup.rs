@@ -25,7 +25,7 @@ use ytb_core::chat::{
 };
 use ytb_core::db::Db;
 use ytb_core::model::{ChatEvent, ChatReset, ChatStatus, PlayerEnded, PlayerState, SettingChanged};
-use ytb_core::mpv::{pip_default_enabled, PlayerManager};
+use ytb_core::mpv::{parse_default_on_bool, PlayerManager};
 use ytb_core::ports::{emit_event, EventSink};
 use ytb_core::workflow;
 
@@ -257,7 +257,7 @@ impl ChatPopupView {
                         return;
                     }
                     if !view.ontop_event_seen {
-                        let next_ontop = pip_default_enabled(ontop_raw);
+                        let next_ontop = parse_default_on_bool(ontop_raw);
                         if view.ontop != next_ontop {
                             view.ontop = next_ontop;
                             if let Some(h) = view.hwnd {
@@ -322,7 +322,7 @@ impl ChatPopupView {
                     if view.prefs_gen != start_gen {
                         return;
                     }
-                    let next_ontop = pip_default_enabled(ontop_raw);
+                    let next_ontop = parse_default_on_bool(ontop_raw);
                     if view.ontop != next_ontop {
                         view.ontop = next_ontop;
                         if let Some(h) = view.hwnd {
@@ -514,7 +514,7 @@ impl ChatPopupView {
                     } else if ev.key == SETTING_CHAT_POPUP_ONTOP {
                         self.prefs_gen = self.prefs_gen.wrapping_add(1);
                         self.ontop_event_seen = true;
-                        let next = pip_default_enabled(Some(ev.value));
+                        let next = parse_default_on_bool(Some(ev.value));
                         if self.ontop != next {
                             self.ontop = next;
                             if let Some(h) = self.hwnd {

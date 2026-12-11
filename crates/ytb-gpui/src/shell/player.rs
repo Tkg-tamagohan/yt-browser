@@ -108,12 +108,7 @@ impl ShellView {
         .detach();
     }
 
-    pub(super) fn trigger_play_from_input(
-        &mut self,
-        resume: bool,
-        pip: Option<bool>,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn trigger_play_from_input(&mut self, resume: bool, cx: &mut Context<Self>) {
         let query = self.play_input.read(cx).text().trim().to_string();
         if query.is_empty() {
             return;
@@ -133,8 +128,7 @@ impl ShellView {
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move {
-                    workflow::player::play_video(&query, resume, pip, None, None, &players, &db)
-                        .await
+                    workflow::player::play_video(&query, resume, None, None, &players, &db).await
                 })
                 .await;
             let _ = this.update(cx, |view, cx| match res {
@@ -479,13 +473,8 @@ impl ShellView {
         if self.pip_tile_busy {
             return;
         }
-        let pip_ids: Vec<u32> = self
-            .cards
-            .values()
-            .filter(|c| c.state.pip)
-            .map(|c| c.state.instance_id)
-            .collect();
-        if pip_ids.is_empty() {
+        let tile_ids: Vec<u32> = self.cards.values().map(|c| c.state.instance_id).collect();
+        if tile_ids.is_empty() {
             return;
         }
         self.pip_tile_busy = true;
@@ -494,7 +483,7 @@ impl ShellView {
         let players = Arc::clone(&self.players);
         let rt = self.rt_handle.clone();
         cx.spawn(async move |this, cx| {
-            let total = pip_ids.len();
+            let total = tile_ids.len();
             let outcome = rt
                 .spawn(async move {
                     let monitors = monitor_provider.list_monitors();
@@ -502,16 +491,13 @@ impl ShellView {
                     let Some(target) = pip_tile_monitor(&monitors, saved.as_deref()) else {
                         return Err::<(usize, Option<String>), &'static str>("no_monitor");
                     };
-                    let (cols, rows) = pip_tile_grid(pip_ids.len());
+                    let (cols, rows) = pip_tile_grid(tile_ids.len());
                     let mut ok_count = 0usize;
                     let mut first_err: Option<String> = None;
-                    for (idx, id) in pip_ids.into_iter().enumerate() {
+                    for (idx, id) in tile_ids.into_iter().enumerate() {
                         let geometry =
                             pip_tile_geometry(idx, cols, rows, target.width, target.height);
-                        match players
-                            .control(id, &PlayerAction::PipTile { geometry })
-                            .await
-                        {
+                        match players.control(id, &PlayerAction::Tile { geometry }).await {
                             Ok(()) => ok_count += 1,
                             Err(e) => {
                                 if first_err.is_none() {
@@ -783,13 +769,6 @@ impl ShellView {
         let lang = self.lang;
         let metrics = self.density.metrics();
 
-        let force_btn_label = if self.pip_default {
-            t(lang, "play.btn.forceNormal")
-        } else {
-            t(lang, "play.btn.forcePip")
-        };
-        let force_pip_value = !self.pip_default;
-
         let mut action_row = div()
             .flex()
             .flex_wrap()
@@ -802,7 +781,7 @@ impl ShellView {
                 false,
                 theme,
                 cx.listener(|this, _, _, cx| {
-                    this.trigger_play_from_input(false, None, cx);
+                    this.trigger_play_from_input(false, cx);
                 }),
             ));
 
@@ -815,32 +794,21 @@ impl ShellView {
                 false,
                 theme,
                 cx.listener(|this, _, _, cx| {
-                    this.trigger_play_from_input(true, None, cx);
+                    this.trigger_play_from_input(true, cx);
                 }),
             ));
         }
 
-        action_row = action_row
-            .child(button(
-                "play-btn-force-mode",
-                force_btn_label,
-                ButtonVariant::Ghost,
-                false,
-                theme,
-                cx.listener(move |this, _, _, cx| {
-                    this.trigger_play_from_input(false, Some(force_pip_value), cx);
-                }),
-            ))
-            .child(button(
-                "play-btn-queue-add",
-                t(lang, "queue.add"),
-                ButtonVariant::Default,
-                false,
-                theme,
-                cx.listener(|this, _, _, cx| {
-                    this.trigger_queue_add_from_input(cx);
-                }),
-            ));
+        action_row = action_row.child(button(
+            "play-btn-queue-add",
+            t(lang, "queue.add"),
+            ButtonVariant::Default,
+            false,
+            theme,
+            cx.listener(|this, _, _, cx| {
+                this.trigger_queue_add_from_input(cx);
+            }),
+        ));
 
         // ステータス行（DB + yt-dlp + 更新ボタン）
         let db_text = match (self.db_schema_version, &self.db_error) {
@@ -936,8 +904,8 @@ impl ShellView {
             );
 
         // プレイヤーカードセクション
-        let pip_count = self.cards.values().filter(|c| c.state.pip).count();
-        let pip_count_s = pip_count.to_string();
+        let window_count = self.cards.len();
+        let window_count_s = window_count.to_string();
 
         let mut cards_section = div().flex().flex_col().gap_3().child(
             div()
@@ -960,13 +928,13 @@ impl ShellView {
                         .child(div().text_xs().text_color(theme.fg_muted).child(t_fmt(
                             lang,
                             "player.pipTile.count",
-                            &[("count", &pip_count_s)],
+                            &[("count", &window_count_s)],
                         )))
                         .child(button(
                             "player-pip-tile",
                             t(lang, "player.pipTile"),
                             ButtonVariant::Default,
-                            self.pip_tile_busy || pip_count == 0,
+                            self.pip_tile_busy || window_count == 0,
                             theme,
                             cx.listener(|this, _, _, cx| {
                                 this.tile_pip_windows(cx);
@@ -1045,7 +1013,6 @@ impl ShellView {
         let vol_down = (st.volume - 10.0).clamp(0.0, 130.0);
         let vol_up = (st.volume + 10.0).clamp(0.0, 130.0);
         let vol_pct = st.volume.round() as i64;
-        let pip_next = !st.pip;
         let video_id_copy = st.video_id.clone();
         let media_title_copy = st.media_title.clone();
 
@@ -1433,16 +1400,6 @@ impl ShellView {
                                     .when(st.fps.is_finite() && st.fps > 0.0, |el| {
                                         el.child(format!("{:.0} fps", st.fps))
                                     })
-                                    .when(st.pip, |el| {
-                                        el.child(
-                                            div()
-                                                .px_1()
-                                                .rounded_sm()
-                                                .bg(theme.bg_highlight)
-                                                .text_color(theme.fg)
-                                                .child("PiP"),
-                                        )
-                                    })
                                     .when(!channel_title.is_empty(), |el| el.child(channel_title)),
                             ),
                     )
@@ -1573,31 +1530,13 @@ impl ShellView {
             .child(quality_row)
             .child(sub_row)
             .child(audio_row)
-            // PiP・前面化・スクショ・リンクコピー・概要欄
+            // 前面化・スクショ・リンクコピー・概要欄
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .gap_1p5()
-                    .child(button(
-                        SharedString::from(format!("p-{instance_id}-pip")),
-                        if st.pip {
-                            t(lang, "player.pip.on")
-                        } else {
-                            t(lang, "player.pip.off")
-                        },
-                        ButtonVariant::Default,
-                        false,
-                        theme,
-                        cx.listener(move |this, _, _, cx| {
-                            this.send_player_action(
-                                instance_id,
-                                PlayerAction::Pip { enabled: pip_next },
-                                cx,
-                            );
-                        }),
-                    ))
                     .child(button(
                         SharedString::from(format!("p-{instance_id}-focus")),
                         t(lang, "player.focus"),

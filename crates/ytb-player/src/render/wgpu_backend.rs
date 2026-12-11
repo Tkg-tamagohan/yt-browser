@@ -1182,8 +1182,7 @@ impl GpuYuvRenderer {
         };
         let overlay_draw = if let Some(quad) = overlay {
             let pipeline = self.overlay_pipeline_for_format(format)?;
-            let bind_group =
-                self.overlay_resources(quad, output_height, overlay_output_kind)?;
+            let bind_group = self.overlay_resources(quad, output_height, overlay_output_kind)?;
             encode_overlay_draw(&mut encoder, &output_view, &pipeline, &bind_group);
             Some((pipeline, bind_group))
         } else {
@@ -1245,9 +1244,10 @@ impl GpuYuvRenderer {
         let pixel_len = output_width as usize * output_height as usize * bytes_per_pixel as usize;
         let mut pixels = Vec::with_capacity(pixel_len);
         for row in 0..output_height {
-            let start = usize::try_from(u64::from(row) * padded_bytes_per_row_u64).map_err(|_| {
-                YtbError::InvalidInput("RGBA readback 位置が usize に収まりません".into())
-            })?;
+            let start =
+                usize::try_from(u64::from(row) * padded_bytes_per_row_u64).map_err(|_| {
+                    YtbError::InvalidInput("RGBA readback 位置が usize に収まりません".into())
+                })?;
             let end = start + bytes_per_row as usize;
             pixels.extend_from_slice(&mapped[start..end]);
         }
@@ -1336,7 +1336,14 @@ impl GpuYuvRenderer {
             res.last_params = Some(params);
         }
         if res.uploaded_revision != quad.revision || quad.revision == 0 {
-            write_plane(&self.queue, &res.texture, quad.rgba, quad.width, quad.height, 4);
+            write_plane(
+                &self.queue,
+                &res.texture,
+                quad.rgba,
+                quad.width,
+                quad.height,
+                4,
+            );
             res.uploaded_revision = quad.revision;
         }
         Ok(res.bind_group.clone())

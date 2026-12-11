@@ -81,7 +81,7 @@ impl ShellView {
     }
 
     /// `RecvError::Lagged` 復帰時に `ShellView` が購読する全表示設定（`ui.theme`・`ui.density`・
-    /// `ui.font_family`・`ui.language`・`ui.confirm_unsaved`・`pip.default`・
+    /// `ui.font_family`・`ui.language`・`ui.confirm_unsaved`・
     /// `sponsor.show_segments`）を各自の世代ガード付きで DB から非同期再読込する。
     pub(super) fn refresh_display_settings_after_lag(&mut self, cx: &mut Context<Self>) {
         self.ui_theme_req = self.ui_theme_req.wrapping_add(1);
@@ -89,14 +89,12 @@ impl ShellView {
         self.ui_font_req = self.ui_font_req.wrapping_add(1);
         self.ui_lang_req = self.ui_lang_req.wrapping_add(1);
         self.confirm_unsaved_req = self.confirm_unsaved_req.wrapping_add(1);
-        self.pip_default_req = self.pip_default_req.wrapping_add(1);
         self.sponsor_show_segments_req = self.sponsor_show_segments_req.wrapping_add(1);
         let theme_req = self.ui_theme_req;
         let density_req = self.ui_density_req;
         let font_req = self.ui_font_req;
         let lang_req = self.ui_lang_req;
         let confirm_req = self.confirm_unsaved_req;
-        let pip_req = self.pip_default_req;
         let seg_req = self.sponsor_show_segments_req;
 
         let db = self.db.clone();
@@ -111,7 +109,6 @@ impl ShellView {
                     let confirm_raw = db
                         .setting_get(crate::logic::settings::SETTING_UI_CONFIRM_UNSAVED)
                         .ok();
-                    let pip_raw = db.setting_get(ytb_core::mpv::SETTING_PIP_DEFAULT).ok();
                     let seg_raw = db
                         .setting_get(ytb_core::sponsor::SETTING_SHOW_SEGMENTS)
                         .ok();
@@ -121,14 +118,11 @@ impl ShellView {
                         font_raw,
                         lang_raw,
                         confirm_raw,
-                        pip_raw,
                         seg_raw,
                     )
                 })
                 .await;
-            let Ok((theme_raw, density_raw, font_raw, lang_raw, confirm_raw, pip_raw, seg_raw)) =
-                res
-            else {
+            let Ok((theme_raw, density_raw, font_raw, lang_raw, confirm_raw, seg_raw)) = res else {
                 return;
             };
             let _ = this.update(cx, |view, cx| {
@@ -168,11 +162,6 @@ impl ShellView {
                     if let Some(val) = confirm_raw {
                         view.confirm_unsaved =
                             crate::logic::settings::ui_confirm_unsaved_enabled(val.as_deref());
-                    }
-                }
-                if view.pip_default_req == pip_req {
-                    if let Some(val) = pip_raw {
-                        view.pip_default = ytb_core::mpv::pip_default_enabled(val);
                     }
                 }
                 if view.sponsor_show_segments_req == seg_req {
@@ -1240,8 +1229,7 @@ impl ShellView {
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move {
-                    workflow::player::play_video(&video_id, true, None, None, None, &players, &db)
-                        .await
+                    workflow::player::play_video(&video_id, true, None, None, &players, &db).await
                 })
                 .await;
             if let Ok(Err(e)) = res {
@@ -1836,8 +1824,7 @@ impl ShellView {
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move {
-                    workflow::player::play_video(&video_id, false, None, None, None, &players, &db)
-                        .await
+                    workflow::player::play_video(&video_id, false, None, None, &players, &db).await
                 })
                 .await;
             let _ = this.update(cx, |view, cx| match res {

@@ -37,14 +37,8 @@ pub(crate) const DEFAULT_YTDL_FORMAT: &str = "bv*[height<=1080]+ba/b[height<=108
 pub const WHEEL_LUA: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/mpv/wheel.lua"));
 /// 設定キー: ホイール音量の変化量（script-opts `wheel-volume_delta` に渡す）。
 pub(crate) const SETTING_WHEEL_VOLUME_DELTA: &str = "wheel.volume_delta";
-/// PiP 小窓の `--geometry` 値（設定キー `pip.geometry`）。
+/// 再生窓の初期 `--geometry` 値（DB 設定キー `pip.geometry` を後方互換のため維持）。
 pub(crate) const SETTING_PIP_GEOMETRY: &str = "pip.geometry";
-/// 設定キー: 再生の既定表示を PiP 小窓にするか（仕様決定 AJ）。
-/// 値は "on" / "off"。未設定・その他の値は "on"（PiP が既定）として扱う。
-pub const SETTING_PIP_DEFAULT: &str = "pip.default";
-/// 設定キー: PiP 小窓のサイズを動画のアスペクト比に追従させるか（仕様決定 AL）。
-/// 値は "on" / "off"。未設定・その他の値は "on"（追従する）として扱う。
-pub const SETTING_PIP_FIT_ASPECT: &str = "pip.fit_aspect";
 /// 設定キー: HDR→SDR 変換のトーンマッピング方式（mpv `--tone-mapping`、仕様決定 Y）。
 pub(crate) const SETTING_HDR_TONE_MAPPING: &str = "hdr.tone_mapping";
 /// 設定キー: HDR ピーク輝度のフレーム計測（mpv `--hdr-compute-peak`、仕様決定 Y）。
@@ -107,21 +101,11 @@ pub(crate) fn is_valid_pip_geometry(s: &str) -> bool {
     crate::util::parse_ascii_geometry(s, false).is_some()
 }
 
-/// `pip.default` の保存値を解釈する（仕様決定 AJ）。
-/// `off` / `false` / `0` / `no`（大小文字・前後空白を許容）だけが
-/// 通常窓既定（false）で、それ以外と未設定は PiP 既定（true）を返す。
-/// フロント側の同一解釈は `src/lib/pip.ts` の `pipDefaultEnabled`。
-pub fn pip_default_enabled(value: Option<String>) -> bool {
+/// 既定 on の真偽設定値（`chat.popup_ontop` 等）を解釈する。
+/// `off` / `false` / `0` / `no`（大小文字・前後空白を許容）だけが `false`、
+/// それ以外と未設定は `true` を返す。
+pub fn parse_default_on_bool(value: Option<String>) -> bool {
     crate::util::setting_off_disabled(value)
-}
-
-/// `pip.fit_aspect` の保存値を解釈する（仕様決定 AL）。
-/// `pip.default` と同じ受理集合: `off` / `false` / `0` / `no`
-/// （大小文字・前後空白を許容）だけが追従なし（false）で、
-/// それ以外と未設定は追従あり（true）を返す。
-/// フロント側の同一解釈は `src/lib/pip.ts` の `pipFitAspectEnabled`。
-pub fn pip_fit_aspect_enabled(value: Option<String>) -> bool {
-    pip_default_enabled(value)
 }
 
 /// `WxH±x±y` 形式の geometry 文字列を `(w, h, 位置サフィックス)` に分解する。
@@ -149,46 +133,43 @@ fn compute_fit_size(w: u32, h: u32, aspect: Option<f64>) -> (u32, u32) {
     }
 }
 
-/// PiP 小窓のサイズを動画のアスペクト比へ追従させる（仕様決定 AL、FR-19）。
-/// `base`（`pip.geometry` の `WxH±x±y`）の WxH を上限枠として、
-/// 表示アスペクト比を保ったまま内接するサイズに丸める。位置サフィックスは
-/// そのまま維持する（隅アンカーが変わらない）。`aspect` が未検出・不正
-/// （0 以下・非有限）なら `base` をそのまま返す。
-pub(crate) fn fit_pip_geometry(base: &str, aspect: Option<f64>) -> String {
-    let Some((w, h, pos)) = split_pip_geometry(base) else {
-        return base.to_string();
+/// 一括整列の格子セル geometry（`WxH+x+y` 等）を上限枠として、動画の DAR に内接する寸法と
+/// セル中央配置の新しい geometry を算出する。
+/// `aspect` が未取得・不正、または `cell_geometry` が解析不能な場合は元の値を返す。
+pub fn fit_tile_cell_geometry(cell_geometry: &str, aspect: Option<f64>) -> String {
+    let Some((cell_w, cell_h, pos)) = split_pip_geometry(cell_geometry) else {
+        return cell_geometry.to_string();
     };
-    let (nw, nh) = compute_fit_size(w, h, aspect);
-    format!("{nw}x{nh}{pos}")
+    let (nw, nh) = compute_fit_size(cell_w, cell_h, aspect);
+    if pos.is_empty() {
+        return format!("{nw}x{nh}");
+    }
+    let Some((sx, x, sy, y)) = parse_signed_offset_pair(pos) else {
+        return format!("{nw}x{nh}{pos}");
+    };
+    let dx = cell_w.saturating_sub(nw) / 2;
+    let dy = cell_h.saturating_sub(nh) / 2;
+    let nx = x.saturating_add(dx);
+    let ny = y.saturating_add(dy);
+    format!("{nw}x{nh}{sx}{nx}{sy}{ny}")
 }
 
-/// PiP 小窓のサイズのみを動画のアスペクト比へ追従させる（FR-103、仕様決定 EJ）。
-/// `video-params` 変化や設定変更の再適用時に位置オフセット（`±x±y`）を送らず
-/// `WxH` だけを返すことで、ユーザーが手動移動した位置を維持する。
-/// `aspect` が未検出・不正なら基底枠の `WxH`（位置なし）を返す。
-pub(crate) fn fit_pip_size(base: &str, aspect: Option<f64>) -> String {
-    let Some((w, h, _pos)) = split_pip_geometry(base) else {
-        return base.to_string();
-    };
-    let (nw, nh) = compute_fit_size(w, h, aspect);
-    format!("{nw}x{nh}")
-}
-
-/// 目標の `geometry` が直前の送信値 `sent` と実質同一かを判定する（FR-103、仕様決定 EJ）。
-/// 完全一致に加えて、`target` が位置なし（`WxH` のみ）の場合は `sent` のサイズ部と
-/// 一致していれば再送信を抑止する（例: PiP 起動時の `480x270-40-40` 後に 16:9 動画の
-/// `video-params` で `480x270` が算出されたときに不要な再送信を避ける）。
-pub(crate) fn geometry_already_applied(sent: Option<&str>, target: &str) -> bool {
-    let Some(prev) = sent else {
-        return false;
-    };
-    if prev == target {
-        return true;
+fn parse_signed_offset_pair(pos: &str) -> Option<(char, u32, char, u32)> {
+    let mut chars = pos.chars();
+    let sx = chars.next()?;
+    if sx != '+' && sx != '-' {
+        return None;
     }
-    match (split_pip_geometry(prev), split_pip_geometry(target)) {
-        (Some((pw, ph, _)), Some((tw, th, ""))) => pw == tw && ph == th,
-        _ => false,
+    let rest = &pos[1..];
+    let split = rest.find(['+', '-'])?;
+    let x = rest[..split].parse::<u32>().ok()?;
+    let second = &rest[split..];
+    let sy = second.chars().next()?;
+    if sy != '+' && sy != '-' {
+        return None;
     }
+    let y = second[1..].parse::<u32>().ok()?;
+    Some((sx, x, sy, y))
 }
 
 /// `hdr.tone_mapping` として受理する値（mpv 0.41 の列挙値のうち、
@@ -411,9 +392,7 @@ pub enum MpvError {
     NoSuchInstance(u32),
     #[error("geometry 値が不正です: {0}")]
     InvalidGeometry(String),
-    #[error("インスタンス {0} は PiP 表示ではありません")]
-    NotPip(u32),
-    #[error("PiP 窓の整列には mpv 0.38 以降が必要です（検出: {0}）")]
+    #[error("再生窓の整列には mpv 0.38 以降が必要です（検出: {0}）")]
     MpvTooOld(String),
     #[error(
         "インスタンス {0} の mpv 窓がまだありません（起動直後・窓のない状態では前面化できません）"
@@ -454,18 +433,16 @@ impl MpvError {
 mod tests {
     use super::{
         close_instance_on_end, close_on_eof_enabled, demuxer_max_back_bytes_arg,
-        demuxer_max_bytes_arg, fit_pip_geometry, fit_pip_size, geometry_already_applied,
-        hwdec_mode, initial_speed, initial_volume, is_valid_demuxer_max_back_bytes,
-        is_valid_demuxer_max_bytes, is_valid_hdr_compute_peak, is_valid_hwdec,
-        is_valid_pip_geometry, is_valid_tone_mapping, mpv_version_tuple, network_timeout_ms,
-        pip_default_enabled, pip_fit_aspect_enabled,
+        demuxer_max_bytes_arg, fit_tile_cell_geometry, hwdec_mode, initial_speed, initial_volume,
+        is_valid_demuxer_max_back_bytes, is_valid_demuxer_max_bytes, is_valid_hdr_compute_peak,
+        is_valid_hwdec, is_valid_pip_geometry, is_valid_tone_mapping, mpv_version_tuple,
+        network_timeout_ms, parse_default_on_bool,
         player::{prune_mpv_logs, split_extra_args, video_aspect_of},
         screen_index_of, DEFAULT_DEMUXER_MAX_BACK_BYTES, DEFAULT_DEMUXER_MAX_BYTES, DEFAULT_HWDEC,
         DEFAULT_INITIAL_SPEED, DEFAULT_INITIAL_VOLUME, DEFAULT_NETWORK_TIMEOUT_MS,
     };
 
-    /// 設計書 §4.5 の `pip.geometry` 受理形式（mpv に渡す値なので
-    /// WxH 必須・符号付き座標は任意・曖昧な入力は残さない）。
+    /// `pip.geometry` 受理形式（WxH 必須・符号付き座標は任意・曖昧な入力は残さない）。
     #[test]
     fn pip_geometry_validation() {
         for ok in [
@@ -492,97 +469,54 @@ mod tests {
         }
     }
 
-    /// `pip.default` の解釈（仕様決定 AJ）。off 系のみ通常窓既定、
-    /// それ以外と未設定は PiP 既定。
+    /// 既定 on 真偽値パーサ（`chat.popup_ontop` 等）。off 系のみ false、それ以外と未設定は true。
     #[test]
-    fn pip_default_enabled_values() {
+    fn parse_default_on_bool_values() {
         for off in ["off", "OFF", " false ", "0", "no"] {
             assert!(
-                !pip_default_enabled(Some(off.to_string())),
-                "{off} は通常窓既定になるべき"
+                !parse_default_on_bool(Some(off.to_string())),
+                "{off} は false になるべき"
             );
         }
         for on in ["on", "true", "1", "yes", "", "  ", "invalid"] {
             assert!(
-                pip_default_enabled(Some(on.to_string())),
-                "{on} は PiP 既定になるべき"
+                parse_default_on_bool(Some(on.to_string())),
+                "{on} は true になるべき"
             );
         }
-        assert!(pip_default_enabled(None));
+        assert!(parse_default_on_bool(None));
     }
 
-    /// DB-PF-01: `pip.fit_aspect` の解釈（仕様決定 AL）。off 系のみ追従なし、
-    /// それ以外と未設定は追従あり（既定 on）。
+    /// P11-TILE-001: 一括整列セルへの DAR 内接＋中央配置計算。
     #[test]
-    fn pip_fit_aspect_enabled_values() {
-        for off in ["off", "OFF", " false ", "0", "no"] {
-            assert!(
-                !pip_fit_aspect_enabled(Some(off.to_string())),
-                "{off} は追従なしになるべき"
-            );
-        }
-        for on in ["on", "true", "1", "yes", "", "  ", "invalid"] {
-            assert!(
-                pip_fit_aspect_enabled(Some(on.to_string())),
-                "{on} は追従ありになるべき"
-            );
-        }
-        assert!(pip_fit_aspect_enabled(None));
-    }
+    fn p11_tile_001_fit_tile_cell_geometry_inscribed_and_centered() {
+        // 2x2 (1920x1080 -> 960x540 セル) へ 16:9 動画: 隙間なく一致
+        assert_eq!(
+            fit_tile_cell_geometry("960x540+0+0", Some(16.0 / 9.0)),
+            "960x540+0+0"
+        );
+        assert_eq!(
+            fit_tile_cell_geometry("960x540+960+540", Some(16.0 / 9.0)),
+            "960x540+960+540"
+        );
 
-    /// DB-PF-02: 枠内フィット（FR-19）。枠より横長の動画は高さが縮み、
-    /// 位置サフィックスは維持される。
-    #[test]
-    fn fit_pip_geometry_wide() {
-        // 2.39:1 相当（854x358）を 480x270 枠へ内接 → 480x201
+        // 2x1 (1920x1080 -> 960x1080 セル) へ 16:9 動画: 960x540 で上下中央 (+0+270 / +960+270)
         assert_eq!(
-            fit_pip_geometry("480x270-40-40", Some(854.0 / 358.0)),
-            "480x201-40-40"
+            fit_tile_cell_geometry("960x1080+0+0", Some(16.0 / 9.0)),
+            "960x540+0+270"
         );
-        // 位置部なしの geometry も受理される
-        assert_eq!(fit_pip_geometry("480x270", Some(854.0 / 358.0)), "480x201");
-    }
+        assert_eq!(
+            fit_tile_cell_geometry("960x1080+960+0", Some(16.0 / 9.0)),
+            "960x540+960+270"
+        );
 
-    /// DB-PF-03: 枠内フィット（FR-19）。枠より縦長の動画は幅が縮む。
-    #[test]
-    fn fit_pip_geometry_tall() {
-        // 9:16（0.5625）を 480x270 枠へ内接 → 152x270
+        // 9:16 縦長動画を 960x540 セルへ配置: 304x540 で左右中央 (dx = (960 - 304) / 2 = 328)
         assert_eq!(
-            fit_pip_geometry("480x270-40-40", Some(9.0 / 16.0)),
-            "152x270-40-40"
+            fit_tile_cell_geometry("960x540+960+0", Some(9.0 / 16.0)),
+            "304x540+1288+0"
         );
-        // 1:1 は 270x270
-        assert_eq!(
-            fit_pip_geometry("480x270-40-40", Some(1.0)),
-            "270x270-40-40"
-        );
-    }
 
-    /// DB-PF-04: 枠と同じ比率（16:9）はそのまま。丸めで 1px 未満にならない。
-    #[test]
-    fn fit_pip_geometry_same_and_tiny() {
-        assert_eq!(
-            fit_pip_geometry("480x270-40-40", Some(16.0 / 9.0)),
-            "480x270-40-40"
-        );
-        // 極端な横長（100:1）でも高さは最低 1px を維持する
-        assert_eq!(
-            fit_pip_geometry("480x270-40-40", Some(100.0)),
-            "480x5-40-40"
-        );
-    }
-
-    /// FR-103（仕様決定 EJ）: 位置オフセットを含まないサイズ専用ヘルパー `fit_pip_size`。
-    /// 座標 `±x±y` を除去して `WxH` のみを返し、手動移動した位置を保持する。
-    #[test]
-    fn fit_pip_size_drops_offset_and_fits_aspect() {
-        assert_eq!(
-            fit_pip_size("480x270-40-40", Some(854.0 / 358.0)),
-            "480x201"
-        );
-        assert_eq!(fit_pip_size("480x270-40-40", Some(9.0 / 16.0)), "152x270");
-        assert_eq!(fit_pip_size("480x270+100+200", Some(16.0 / 9.0)), "480x270");
-        // aspect 未取得・不正時は基底枠のサイズ部のみを返す
+        // アスペクト未取得・不正値・不正 geometry はフォールバック
         for bad in [
             None,
             Some(0.0),
@@ -590,49 +524,9 @@ mod tests {
             Some(f64::NAN),
             Some(f64::INFINITY),
         ] {
-            assert_eq!(fit_pip_size("480x270-40-40", bad), "480x270");
+            assert_eq!(fit_tile_cell_geometry("960x540+0+0", bad), "960x540+0+0");
         }
-        assert_eq!(fit_pip_size("garbage", Some(1.0)), "garbage");
-    }
-
-    /// FR-103（仕様決定 EJ）: `geometry_already_applied` の重複送信抑止。
-    /// 位置なし目標 `WxH` は直前送信値のサイズ部一致で再送信を抑止し、
-    /// 位置付き目標は位置変更を反映するため完全一致のみ抑止する。
-    #[test]
-    fn geometry_already_applied_deduplicates_size_only() {
-        assert!(!geometry_already_applied(None, "480x270"));
-        assert!(geometry_already_applied(
-            Some("480x270-40-40"),
-            "480x270-40-40"
-        ));
-        assert!(geometry_already_applied(Some("480x270-40-40"), "480x270"));
-        assert!(!geometry_already_applied(Some("480x270-40-40"), "152x270"));
-        // 位置指定あり（pip_tile や PiP 切替）はサイズ同一でも位置付き送信を通す
-        assert!(!geometry_already_applied(
-            Some("480x270"),
-            "480x270+120+120"
-        ));
-        assert!(!geometry_already_applied(
-            Some("480x270-40-40"),
-            "480x270+120+120"
-        ));
-    }
-
-    /// DB-PF-05: アスペクト未取得・不正値・不正 geometry はベース値をそのまま返す。
-    #[test]
-    fn fit_pip_geometry_fallback() {
-        for base in ["480x270-40-40", "640x360"] {
-            for bad in [None, Some(0.0), Some(-1.0), Some(f64::NAN)] {
-                assert_eq!(
-                    fit_pip_geometry(base, bad),
-                    base,
-                    "{base} / {bad:?} はベース値を返すべき"
-                );
-            }
-        }
-        // 受理形式でない文字列は無加工で返す（呼び出し側は検証済み前提だが
-        // 壊れた値を増幅させない）
-        assert_eq!(fit_pip_geometry("garbage", Some(1.0)), "garbage");
+        assert_eq!(fit_tile_cell_geometry("garbage", Some(1.0)), "garbage");
     }
 
     /// DB-PF-06: `video-params` からのアスペクト取得（FR-19）。`aspect`

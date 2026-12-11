@@ -56,14 +56,13 @@ pub struct SettingsPageState {
     pub filter_query: String,
     pub mgmt: SettingsMgmtState,
 
-    // 全 15 入力欄
+    // 全 14 入力欄
     pub filter_input: Entity<TextInput>,
     pub custom_format_input: Entity<TextInput>,
     pub wheel_delta_input: Entity<TextInput>,
     pub initial_speed_input: Entity<TextInput>,
     pub initial_volume_input: Entity<TextInput>,
     pub pip_geometry_input: Entity<TextInput>,
-    pub pip_quality_input: Entity<TextInput>,
     pub mpv_extra_args_input: Entity<TextInput>,
     pub mpv_network_timeout_input: Entity<TextInput>,
     pub feed_auto_read_days_input: Entity<TextInput>,
@@ -99,7 +98,6 @@ impl SettingsPageState {
             input.set_text(form.pip_geometry.clone(), cx);
             input
         });
-        let pip_quality_input = cx.new(|cx| TextInput::new(cx, "", theme));
         let mpv_extra_args_input = cx.new(|cx| TextInput::new(cx, "--demuxer-lavf-o=...", theme));
         let mpv_network_timeout_input = cx.new(|cx| TextInput::new(cx, "30000", theme));
         let feed_auto_read_days_input = cx.new(|cx| {
@@ -161,7 +159,6 @@ impl SettingsPageState {
             initial_speed_input,
             initial_volume_input,
             pip_geometry_input,
-            pip_quality_input,
             mpv_extra_args_input,
             mpv_network_timeout_input,
             feed_auto_read_days_input,
@@ -183,8 +180,8 @@ impl SettingsPageState {
         self.ytapi_test_result = None;
     }
 
-    /// 全 17 個の `TextInput` への参照一覧（購読登録・テーマ同期・IME 解除用）。
-    pub fn all_inputs(&self) -> [&Entity<TextInput>; 17] {
+    /// 全 16 個の `TextInput` への参照一覧（購読登録・テーマ同期・IME 解除用）。
+    pub fn all_inputs(&self) -> [&Entity<TextInput>; 16] {
         [
             &self.filter_input,
             &self.custom_format_input,
@@ -192,7 +189,6 @@ impl SettingsPageState {
             &self.initial_speed_input,
             &self.initial_volume_input,
             &self.pip_geometry_input,
-            &self.pip_quality_input,
             &self.mpv_extra_args_input,
             &self.mpv_network_timeout_input,
             &self.feed_auto_read_days_input,
@@ -206,7 +202,7 @@ impl SettingsPageState {
         ]
     }
 
-    /// フォーム入力 14 個（節検索入力を除く）の有効/無効状態を一括切替する（保存中相互排他用）。
+    /// フォーム入力 13 個（節検索入力を除く）の有効/無効状態を一括切替する（保存中相互排他用）。
     pub fn set_form_inputs_disabled(&self, disabled: bool, cx: &mut App) {
         for input in [
             &self.custom_format_input,
@@ -214,7 +210,6 @@ impl SettingsPageState {
             &self.initial_speed_input,
             &self.initial_volume_input,
             &self.pip_geometry_input,
-            &self.pip_quality_input,
             &self.mpv_extra_args_input,
             &self.mpv_network_timeout_input,
             &self.feed_auto_read_days_input,
@@ -228,14 +223,14 @@ impl SettingsPageState {
         }
     }
 
-    /// 全 17 個の `TextInput` の可視条件（実マウント条件と完全一致）とフォーカス状態を返す。
+    /// 全 16 個の `TextInput` の可視条件（実マウント条件と完全一致）とフォーカス状態を返す。
     pub fn text_input_focus_states(
         &self,
         on_settings_tab: bool,
         lang: Language,
         window: &Window,
         cx: &App,
-    ) -> [TextInputFocusState; 17] {
+    ) -> [TextInputFocusState; 16] {
         let visible_sections = if on_settings_tab {
             Some(filter_section_ids(&self.filter_query, lang))
         } else {
@@ -276,12 +271,8 @@ impl SettingsPageState {
                 handle_focused: focused(&self.initial_volume_input),
             },
             TextInputFocusState {
-                visible: vis(SettingsSectionId::Pip),
+                visible: vis(SettingsSectionId::Window),
                 handle_focused: focused(&self.pip_geometry_input),
-            },
-            TextInputFocusState {
-                visible: vis(SettingsSectionId::Pip),
-                handle_focused: focused(&self.pip_quality_input),
             },
             TextInputFocusState {
                 visible: vis(SettingsSectionId::Hdr),
@@ -367,15 +358,14 @@ impl SettingsPageState {
         self.mgmt.sync_placeholders(lang, cx);
     }
 
-    /// `self.form` の各フィールド値を 14 フォーム `TextInput` へ反映する。
+    /// `self.form` の各フィールド値を 13 フォーム `TextInput` へ反映する。
     pub fn sync_inputs_from_form(&self, cx: &mut App) {
-        let pairs: [(&Entity<TextInput>, &str); 14] = [
+        let pairs: [(&Entity<TextInput>, &str); 13] = [
             (&self.custom_format_input, &self.form.custom_format),
             (&self.wheel_delta_input, &self.form.wheel_delta),
             (&self.initial_speed_input, &self.form.initial_speed),
             (&self.initial_volume_input, &self.form.initial_volume),
             (&self.pip_geometry_input, &self.form.pip_geometry),
-            (&self.pip_quality_input, &self.form.pip_quality),
             (&self.mpv_extra_args_input, &self.form.mpv_extra_args),
             (
                 &self.mpv_network_timeout_input,
@@ -418,8 +408,6 @@ pub struct SettingsCallbacks {
     pub on_select_quality: StrCb,
     pub on_select_player_backend: StrCb,
     pub on_toggle_navigate_on_play: UnitCb,
-    pub on_toggle_pip_default: UnitCb,
-    pub on_toggle_pip_fit_aspect: UnitCb,
     pub on_select_window_screen: StrCb,
     pub on_toggle_close_on_eof: UnitCb,
     pub on_select_tone_mapping: StrCb,
@@ -928,63 +916,7 @@ pub fn render_settings_page(
         page = page.child(card);
     }
 
-    // ---- 4. pip（PiP） ----
-    if visible.contains(&SettingsSectionId::Pip) {
-        let on_pip_def = cb.on_toggle_pip_default.clone();
-        let on_pip_fit = cb.on_toggle_pip_fit_aspect.clone();
-        let card = section_card(
-            t(lang, "settings.pip.title"),
-            Some(t(lang, "settings.pip.desc").to_string().into()),
-            theme,
-            pad,
-        )
-        .child(toggle(
-            "set-pip-default",
-            t(lang, "settings.pip.default"),
-            state.form.pip_default,
-            busy,
-            theme,
-            move |_, win, cx| on_pip_def(win, cx),
-        ))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(toggle(
-                    "set-pip-fit-aspect",
-                    t(lang, "settings.pip.fitAspect"),
-                    state.form.pip_fit_aspect,
-                    busy,
-                    theme,
-                    move |_, win, cx| on_pip_fit(win, cx),
-                ))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.fg_muted)
-                        .child(t(lang, "settings.pip.fitAspect.desc").to_string()),
-                ),
-        )
-        .child(field_block(
-            t(lang, "settings.pip.geometry"),
-            None,
-            div()
-                .w(px(260.0))
-                .child(state.pip_geometry_input.clone())
-                .into_any_element(),
-            theme,
-        ))
-        .child(field_block(
-            t(lang, "settings.pip.quality"),
-            Some(t(lang, "settings.pip.quality.desc").to_string().into()),
-            state.pip_quality_input.clone().into_any_element(),
-            theme,
-        ));
-        page = page.child(card);
-    }
-
-    // ---- 5. window（再生窓） ----
+    // ---- 4. window（再生窓） ----
     if visible.contains(&SettingsSectionId::Window) {
         let mut screen_opts = vec![(
             String::new(),
@@ -1031,6 +963,15 @@ pub fn render_settings_page(
                 theme,
                 cb.on_select_window_screen.clone(),
             ),
+            theme,
+        ))
+        .child(field_block(
+            t(lang, "settings.window.geometry"),
+            Some(t(lang, "settings.window.geometry.desc").to_string().into()),
+            div()
+                .w(px(260.0))
+                .child(state.pip_geometry_input.clone())
+                .into_any_element(),
             theme,
         ))
         .child(

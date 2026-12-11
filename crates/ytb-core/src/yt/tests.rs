@@ -219,41 +219,27 @@ fn extract_video_channel_info_extracts_title_and_prefers_channel_over_uploader()
     ));
 }
 
-/// 起動時画質の解決順（実装レベル細目「PiP 画質の解決順」）。
+/// 起動時画質の解決順。
 #[test]
 fn resolve_launch_format_priority() {
     let global = Some("g".to_string());
-    let pip = Some("p".to_string());
-    // インスタンス別指定が最優先（PiP でも全体指定でも同じ）
+    // インスタンス別指定が最優先
     assert_eq!(
-        resolve_launch_format(Some("x"), true, pip.clone(), global.clone()),
+        resolve_launch_format(Some("x"), global.clone()),
         Some("x".to_string())
     );
-    // PiP は pip.quality.format が次点。未設定・空文字なら全体既定
+    // 未設定・空白のみなら全体既定
     assert_eq!(
-        resolve_launch_format(None, true, pip.clone(), global.clone()),
-        Some("p".to_string())
-    );
-    assert_eq!(
-        resolve_launch_format(None, true, Some("  ".to_string()), global.clone()),
+        resolve_launch_format(None, global.clone()),
         Some("g".to_string())
     );
     assert_eq!(
-        resolve_launch_format(None, true, None, global.clone()),
+        resolve_launch_format(Some("  "), global.clone()),
         Some("g".to_string())
-    );
-    // 通常起動は pip.quality.format を見ずに全体既定
-    assert_eq!(
-        resolve_launch_format(None, false, pip.clone(), global.clone()),
-        Some("g".to_string())
-    );
-    // 空白のインスタンス別指定は未設定扱い
-    assert_eq!(
-        resolve_launch_format(Some("  "), true, pip.clone(), global.clone()),
-        Some("p".to_string())
     );
     // 全部無ければ None（呼び出し側で DEFAULT_YTDL_FORMAT になる）
-    assert_eq!(resolve_launch_format(None, true, None, None), None);
+    assert_eq!(resolve_launch_format(None, None), None);
+    assert_eq!(resolve_launch_format(None, Some("  ".to_string())), None);
 }
 
 /// バックフィルのチャンネルタブ応答パース（FR-21、仕様決定 AN）。

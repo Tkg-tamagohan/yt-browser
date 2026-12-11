@@ -127,7 +127,8 @@ pub fn compute_title_bar_layout(window_width_logical: f64) -> TitleBarLayout {
         let available_for_buttons =
             (width - TITLE_LEFT_MARGIN_LOGICAL - BUTTON_RIGHT_MARGIN_LOGICAL).max(0.0);
         let needed = |count: usize| -> f64 {
-            count as f64 * BUTTON_WIDTH_LOGICAL + count.saturating_sub(1) as f64 * BUTTON_GAP_LOGICAL
+            count as f64 * BUTTON_WIDTH_LOGICAL
+                + count.saturating_sub(1) as f64 * BUTTON_GAP_LOGICAL
         };
         if available_for_buttons >= needed(3) {
             &[
@@ -199,7 +200,8 @@ pub fn hit_test_window(
 ) -> HitZone {
     let (x, y) = pos_logical;
     let (w, h) = window_size_logical;
-    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0
+    {
         return HitZone::VideoCanvas;
     }
 
@@ -360,7 +362,13 @@ pub fn truncate_title_with_ellipsis(
     }
     let single_line: String = title
         .chars()
-        .map(|ch| if ch == '\n' || ch == '\r' || ch == '\t' { ' ' } else { ch })
+        .map(|ch| {
+            if ch == '\n' || ch == '\r' || ch == '\t' {
+                ' '
+            } else {
+                ch
+            }
+        })
         .collect();
     let full_width: f32 = single_line
         .chars()
@@ -570,7 +578,13 @@ fn draw_rounded_rect_sdf(
             let dist = (dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0)) - radius;
             let cov = (0.5 - dist).clamp(0.0, 1.0);
             if cov > 0.0 {
-                blend_pixel_straight(buf, w, px, py, [color[0], color[1], color[2], color[3] * cov]);
+                blend_pixel_straight(
+                    buf,
+                    w,
+                    px,
+                    py,
+                    [color[0], color[1], color[2], color[3] * cov],
+                );
             }
         }
     }
@@ -610,30 +624,49 @@ fn draw_segment_sdf(
     let max_y = ((ay.max(by) + pad).ceil() as usize).min(h);
     for py in min_y..max_y {
         for px in min_x..max_x {
-            let dist = sd_segment(px as f32 + 0.5, py as f32 + 0.5, ax, ay, bx, by) - half_thickness;
+            let dist =
+                sd_segment(px as f32 + 0.5, py as f32 + 0.5, ax, ay, bx, by) - half_thickness;
             let cov = (0.5 - dist).clamp(0.0, 1.0);
             if cov > 0.0 {
-                blend_pixel_straight(buf, w, px, py, [color[0], color[1], color[2], color[3] * cov]);
+                blend_pixel_straight(
+                    buf,
+                    w,
+                    px,
+                    py,
+                    [color[0], color[1], color[2], color[3] * cov],
+                );
             }
         }
     }
 }
 
-fn draw_close_icon(
-    buf: &mut [u8],
-    w: usize,
-    h: usize,
-    cx: f32,
-    cy: f32,
-    s: f32,
-    color: [f32; 4],
-) {
+fn draw_close_icon(buf: &mut [u8], w: usize, h: usize, cx: f32, cy: f32, s: f32, color: [f32; 4]) {
     let half = (4.5 * s).round().max(3.0);
     let thick = (0.75 * s).max(0.65);
     let cx = cx.round();
     let cy = cy.round();
-    draw_segment_sdf(buf, w, h, cx - half, cy - half, cx + half, cy + half, thick, color);
-    draw_segment_sdf(buf, w, h, cx + half, cy - half, cx - half, cy + half, thick, color);
+    draw_segment_sdf(
+        buf,
+        w,
+        h,
+        cx - half,
+        cy - half,
+        cx + half,
+        cy + half,
+        thick,
+        color,
+    );
+    draw_segment_sdf(
+        buf,
+        w,
+        h,
+        cx + half,
+        cy - half,
+        cx - half,
+        cy + half,
+        thick,
+        color,
+    );
 }
 
 fn draw_minimize_icon(
@@ -671,33 +704,193 @@ fn draw_fullscreen_icon(
         let outer = (5.0 * s).round().max(3.0);
         let arm = (3.0 * s).round().max(2.0);
         // 左上
-        draw_segment_sdf(buf, w, h, cx - outer, cy - outer, cx - outer + arm, cy - outer, thick, color);
-        draw_segment_sdf(buf, w, h, cx - outer, cy - outer, cx - outer, cy - outer + arm, thick, color);
+        draw_segment_sdf(
+            buf,
+            w,
+            h,
+            cx - outer,
+            cy - outer,
+            cx - outer + arm,
+            cy - outer,
+            thick,
+            color,
+        );
+        draw_segment_sdf(
+            buf,
+            w,
+            h,
+            cx - outer,
+            cy - outer,
+            cx - outer,
+            cy - outer + arm,
+            thick,
+            color,
+        );
         // 右上
-        draw_segment_sdf(buf, w, h, cx + outer, cy - outer, cx + outer - arm, cy - outer, thick, color);
-        draw_segment_sdf(buf, w, h, cx + outer, cy - outer, cx + outer, cy - outer + arm, thick, color);
+        draw_segment_sdf(
+            buf,
+            w,
+            h,
+            cx + outer,
+            cy - outer,
+            cx + outer - arm,
+            cy - outer,
+            thick,
+            color,
+        );
+        draw_segment_sdf(
+            buf,
+            w,
+            h,
+            cx + outer,
+            cy - outer,
+            cx + outer,
+            cy - outer + arm,
+            thick,
+            color,
+        );
         // 左下
-        draw_segment_sdf(buf, w, h, cx - outer, cy + outer, cx - outer + arm, cy + outer, thick, color);
-        draw_segment_sdf(buf, w, h, cx - outer, cy + outer, cx - outer, cy + outer - arm, thick, color);
+        draw_segment_sdf(
+            buf,
+            w,
+            h,
+            cx - outer,
+            cy + outer,
+            cx - outer + arm,
+            cy + outer,
+            thick,
+            color,
+        );
+        draw_segment_sdf(
+            buf,
+            w,
+            h,
+            cx - outer,
+            cy + outer,
+            cx - outer,
+            cy + outer - arm,
+            thick,
+            color,
+        );
         // 右下
-        draw_segment_sdf(buf, w, h, cx + outer, cy + outer, cx + outer - arm, cy + outer, thick, color);
-        draw_segment_sdf(buf, w, h, cx + outer, cy + outer, cx + outer, cy + outer - arm, thick, color);
+        draw_segment_sdf(
+            buf,
+            w,
+            h,
+            cx + outer,
+            cy + outer,
+            cx + outer - arm,
+            cy + outer,
+            thick,
+            color,
+        );
+        draw_segment_sdf(
+            buf,
+            w,
+            h,
+            cx + outer,
+            cy + outer,
+            cx + outer,
+            cy + outer - arm,
+            thick,
+            color,
+        );
     } else {
         // 内向き縮小ブラケット（フルスクリーン解除）
         let inner = (2.0 * s).round().max(1.0);
         let outer = (5.0 * s).round().max(3.0);
         // 左上コーナーが内側へ向く
-        draw_segment_sdf(buf, w, h, cx - outer, cy - inner, cx - inner, cy - inner, thick, color);
-        draw_segment_sdf(buf, w, h, cx - inner, cy - outer, cx - inner, cy - inner, thick, color);
+        draw_segment_sdf(
+            buf,
+            w,
+            h,
+            cx - outer,
+            cy - inner,
+            cx - inner,
+            cy - inner,
+            thick,
+            color,
+        );
+        draw_segment_sdf(
+            buf,
+            w,
+            h,
+            cx - inner,
+            cy - outer,
+            cx - inner,
+            cy - inner,
+            thick,
+            color,
+        );
         // 右上
-        draw_segment_sdf(buf, w, h, cx + inner, cy - inner, cx + outer, cy - inner, thick, color);
-        draw_segment_sdf(buf, w, h, cx + inner, cy - outer, cx + inner, cy - inner, thick, color);
+        draw_segment_sdf(
+            buf,
+            w,
+            h,
+            cx + inner,
+            cy - inner,
+            cx + outer,
+            cy - inner,
+            thick,
+            color,
+        );
+        draw_segment_sdf(
+            buf,
+            w,
+            h,
+            cx + inner,
+            cy - outer,
+            cx + inner,
+            cy - inner,
+            thick,
+            color,
+        );
         // 左下
-        draw_segment_sdf(buf, w, h, cx - outer, cy + inner, cx - inner, cy + inner, thick, color);
-        draw_segment_sdf(buf, w, h, cx - inner, cy + inner, cx - inner, cy + outer, thick, color);
+        draw_segment_sdf(
+            buf,
+            w,
+            h,
+            cx - outer,
+            cy + inner,
+            cx - inner,
+            cy + inner,
+            thick,
+            color,
+        );
+        draw_segment_sdf(
+            buf,
+            w,
+            h,
+            cx - inner,
+            cy + inner,
+            cx - inner,
+            cy + outer,
+            thick,
+            color,
+        );
         // 右下
-        draw_segment_sdf(buf, w, h, cx + inner, cy + inner, cx + outer, cy + inner, thick, color);
-        draw_segment_sdf(buf, w, h, cx + inner, cy + inner, cx + inner, cy + outer, thick, color);
+        draw_segment_sdf(
+            buf,
+            w,
+            h,
+            cx + inner,
+            cy + inner,
+            cx + outer,
+            cy + inner,
+            thick,
+            color,
+        );
+        draw_segment_sdf(
+            buf,
+            w,
+            h,
+            cx + inner,
+            cy + inner,
+            cx + inner,
+            cy + outer,
+            thick,
+            color,
+        );
     }
 }
 
@@ -736,12 +929,52 @@ fn draw_pin_icon(
             color,
         );
     } else {
-        draw_segment_sdf(buf, w, h, cx - head_half, top_y, cx + head_half, top_y, thick, color);
-        draw_segment_sdf(buf, w, h, cx - head_half, top_y, cx - head_half, collar_y, thick, color);
-        draw_segment_sdf(buf, w, h, cx + head_half, top_y, cx + head_half, collar_y, thick, color);
+        draw_segment_sdf(
+            buf,
+            w,
+            h,
+            cx - head_half,
+            top_y,
+            cx + head_half,
+            top_y,
+            thick,
+            color,
+        );
+        draw_segment_sdf(
+            buf,
+            w,
+            h,
+            cx - head_half,
+            top_y,
+            cx - head_half,
+            collar_y,
+            thick,
+            color,
+        );
+        draw_segment_sdf(
+            buf,
+            w,
+            h,
+            cx + head_half,
+            top_y,
+            cx + head_half,
+            collar_y,
+            thick,
+            color,
+        );
     }
     // 鍔の横棒
-    draw_segment_sdf(buf, w, h, cx - collar_half, collar_y, cx + collar_half, collar_y, thick, color);
+    draw_segment_sdf(
+        buf,
+        w,
+        h,
+        cx - collar_half,
+        collar_y,
+        cx + collar_half,
+        collar_y,
+        thick,
+        color,
+    );
     // 針
     draw_segment_sdf(buf, w, h, cx, collar_y, cx, tip_y, thick, color);
 }
@@ -955,7 +1188,11 @@ mod tests {
         let narrow_3 = compute_title_bar_layout(120.0);
         assert!(!narrow_3.show_title);
         assert_eq!(
-            narrow_3.buttons.iter().map(|b| b.button).collect::<Vec<_>>(),
+            narrow_3
+                .buttons
+                .iter()
+                .map(|b| b.button)
+                .collect::<Vec<_>>(),
             vec![
                 TitleBarButton::ToggleOntop,
                 TitleBarButton::ToggleFullscreen,
@@ -965,13 +1202,21 @@ mod tests {
 
         let narrow_2 = compute_title_bar_layout(90.0);
         assert_eq!(
-            narrow_2.buttons.iter().map(|b| b.button).collect::<Vec<_>>(),
+            narrow_2
+                .buttons
+                .iter()
+                .map(|b| b.button)
+                .collect::<Vec<_>>(),
             vec![TitleBarButton::ToggleOntop, TitleBarButton::Close]
         );
 
         let narrow_1 = compute_title_bar_layout(50.0);
         assert_eq!(
-            narrow_1.buttons.iter().map(|b| b.button).collect::<Vec<_>>(),
+            narrow_1
+                .buttons
+                .iter()
+                .map(|b| b.button)
+                .collect::<Vec<_>>(),
             vec![TitleBarButton::Close]
         );
 

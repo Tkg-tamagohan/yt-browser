@@ -663,9 +663,7 @@ mod tests {
         let g10 = (packed >> 10) & 0x3ff;
         let b10 = (packed >> 20) & 0x3ff;
         assert!(
-            (588..=600).contains(&r10)
-                && (588..=600).contains(&g10)
-                && (588..=600).contains(&b10),
+            (588..=600).contains(&r10) && (588..=600).contains(&g10) && (588..=600).contains(&b10),
             "HDR PQ の UI 基準白 203 nits は 10bit PQ 約 594 になること: r={r10}, g={g10}, b={b10}"
         );
 

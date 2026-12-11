@@ -8,7 +8,6 @@ use ytb_core::model::{
     ChatEvent, ChatReset, ChatStatus, FeedNewItems, FeedReadUpdated, FeedStatus, LiveWaitStatus,
     PlayerEnded, PlayerState, SettingChanged,
 };
-use ytb_core::mpv::{pip_default_enabled, SETTING_PIP_DEFAULT};
 use ytb_core::sponsor::SETTING_SHOW_SEGMENTS;
 use ytb_core::util::setting_off_disabled;
 use ytb_core::workflow;
@@ -251,11 +250,7 @@ impl ShellView {
             }
             "settings://changed" => {
                 if let Ok(ev) = serde_json::from_value::<SettingChanged>(payload) {
-                    if ev.key == SETTING_PIP_DEFAULT {
-                        self.pip_default_req = self.pip_default_req.wrapping_add(1);
-                        self.pip_default = pip_default_enabled(Some(ev.value));
-                        cx.notify();
-                    } else if ev.key == SETTING_SHOW_SEGMENTS {
+                    if ev.key == SETTING_SHOW_SEGMENTS {
                         self.sponsor_show_segments_req =
                             self.sponsor_show_segments_req.wrapping_add(1);
                         self.apply_sponsor_show_segments(setting_off_disabled(Some(ev.value)), cx);
@@ -318,7 +313,7 @@ impl ShellView {
                     let res = rt
                         .spawn(async move {
                             workflow::player::play_video(
-                                &video_id, false, None, None, start_sec, &players, &db,
+                                &video_id, false, None, start_sec, &players, &db,
                             )
                             .await
                         })

@@ -21,7 +21,7 @@ use ytb_core::chat::{
     SETTING_CHAT_POPUP_ONTOP, SETTING_CHAT_POPUP_OPACITY, SETTING_CHAT_POPUP_SHOW_AUTHOR,
 };
 use ytb_core::model::{ChatEvent, ChatReset, ChatStatus, PlayerState};
-use ytb_core::mpv::pip_default_enabled;
+use ytb_core::mpv::parse_default_on_bool;
 use ytb_core::workflow;
 
 use crate::components::button::{button, ButtonVariant};
@@ -188,7 +188,7 @@ impl ShellView {
         cx.spawn(async move |this, cx| {
             let db_res = rt
                 .spawn_blocking(move || {
-                    let ontop = pip_default_enabled(
+                    let ontop = parse_default_on_bool(
                         db.setting_get(SETTING_CHAT_POPUP_ONTOP).ok().flatten(),
                     );
                     let geom = parse_popup_geometry(

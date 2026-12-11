@@ -46,7 +46,7 @@ use ytb_core::model::{
     AudioDevice, DepStatus, FeedItem, LiveWait, PlayerState, PlayingChannel, Playlist,
     VideoBookmark, VideoRef, WatchHistory, YtDlpStatus,
 };
-use ytb_core::mpv::{pip_default_enabled, PlayerManager, SETTING_PIP_DEFAULT};
+use ytb_core::mpv::PlayerManager;
 use ytb_core::ports::{EventSink, MonitorProvider, NotifierPort};
 use ytb_core::sponsor::SETTING_SHOW_SEGMENTS;
 use ytb_core::util::http::HttpClients;
@@ -409,7 +409,6 @@ pub struct ShellView {
     play_input: Entity<TextInput>,
     resume_hint: Option<WatchHistory>,
     resume_req: u64,
-    pip_default: bool,
     sponsor_show_segments: bool,
     db_schema_version: Option<u32>,
     db_error: Option<String>,
@@ -493,7 +492,6 @@ pub struct ShellView {
     pub(crate) ui_font_req: u64,
     ui_lang_req: u64,
     confirm_unsaved_req: u64,
-    pip_default_req: u64,
     sponsor_show_segments_req: u64,
     navigate_on_play: bool,
     navigate_on_play_event_seen: bool,
@@ -589,9 +587,6 @@ impl ShellView {
         sub_settings_input!(settings_page.pip_geometry_input, |this: &mut Self, v| {
             this.settings.form.pip_geometry = v;
         });
-        sub_settings_input!(settings_page.pip_quality_input, |this: &mut Self, v| {
-            this.settings.form.pip_quality = v;
-        });
         sub_settings_input!(settings_page.mpv_extra_args_input, |this: &mut Self, v| {
             this.settings.form.mpv_extra_args = v;
         });
@@ -667,7 +662,7 @@ impl ShellView {
                     this.schedule_resume_hint(cx);
                 }
                 TextInputEvent::Submit(_) => {
-                    this.trigger_play_from_input(false, None, cx);
+                    this.trigger_play_from_input(false, cx);
                 }
                 TextInputEvent::Cancel => {}
                 TextInputEvent::Focus => {
@@ -921,9 +916,7 @@ impl ShellView {
             this.on_global_keystroke(ev, window, cx);
         });
 
-        // 起動時設定の先読み（pip.default / sponsor.show_segments / ui.confirm_unsaved / setup.deps_shown / db_status）
-        let pip_default =
-            pip_default_enabled(init.db.setting_get(SETTING_PIP_DEFAULT).ok().flatten());
+        // 起動時設定の先読み（sponsor.show_segments / ui.confirm_unsaved / setup.deps_shown / db_status）
         let sponsor_show_segments =
             setting_off_disabled(init.db.setting_get(SETTING_SHOW_SEGMENTS).ok().flatten());
         let confirm_unsaved = ui_confirm_unsaved_enabled(
@@ -987,7 +980,6 @@ impl ShellView {
             play_input,
             resume_hint: None,
             resume_req: 0,
-            pip_default,
             sponsor_show_segments,
             db_schema_version,
             db_error,
@@ -1064,7 +1056,6 @@ impl ShellView {
             ui_font_req: 0,
             ui_lang_req: 0,
             confirm_unsaved_req: 0,
-            pip_default_req: 0,
             sponsor_show_segments_req: 0,
             navigate_on_play: true,
             navigate_on_play_event_seen: false,

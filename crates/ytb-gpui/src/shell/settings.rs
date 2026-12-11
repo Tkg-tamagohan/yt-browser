@@ -692,14 +692,6 @@ impl ShellView {
                 this.settings.form.navigate_on_play = !this.settings.form.navigate_on_play;
                 cx.notify();
             }),
-            on_toggle_pip_default: mk_unit(|this, _, cx| {
-                this.settings.form.pip_default = !this.settings.form.pip_default;
-                cx.notify();
-            }),
-            on_toggle_pip_fit_aspect: mk_unit(|this, _, cx| {
-                this.settings.form.pip_fit_aspect = !this.settings.form.pip_fit_aspect;
-                cx.notify();
-            }),
             on_select_window_screen: mk_str(|this, v, cx| {
                 this.settings.form.window_screen = v;
                 cx.notify();

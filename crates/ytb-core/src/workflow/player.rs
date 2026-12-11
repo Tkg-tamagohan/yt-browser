@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::db::Db;
 use crate::model::{parse_start_seconds, QueueArmItem};
-use crate::mpv::{pip_default_enabled, PlayerManager, SETTING_PIP_DEFAULT};
+use crate::mpv::PlayerManager;
 use crate::yt;
 
 use super::{parse_video_id, run_db, WorkflowError};
@@ -21,12 +21,10 @@ fn validate_explicit_start(start_sec: Option<f64>) -> Result<Option<f64>, Workfl
 
 /// `play_video` の共通ワークフロー。
 /// 開始位置の解決順: 明示 `start_sec` > URL の `t=`/`start=` > `resume` 履歴位置 > 0。
-/// `pip` 省略時は設定 `pip.default`（未設定は PiP 既定）で解決する。
-/// 画質式の解決順: インスタンス別指定 > PiP なら `pip.quality.format` > `quality.format`。
+/// 画質式の解決順: インスタンス別指定 > `quality.format`。
 pub async fn play_video(
     video_id: &str,
     resume: bool,
-    pip: Option<bool>,
     format: Option<&str>,
     start_sec: Option<f64>,
     players: &PlayerManager,
@@ -36,7 +34,7 @@ pub async fn play_video(
     let explicit_start =
         validate_explicit_start(start_sec)?.or_else(|| parse_start_seconds(video_id));
     let id_db = id.clone();
-    let (resolved_start, resolved_pip, global_format, pip_format) = run_db(db, move |db| {
+    let (resolved_start, global_format) = run_db(db, move |db| {
         let start_sec = match explicit_start {
             Some(sec) => sec,
             None if resume => db
@@ -46,23 +44,12 @@ pub async fn play_video(
                 .unwrap_or(0.0),
             None => 0.0,
         };
-        let pip = match pip {
-            Some(v) => v,
-            None => pip_default_enabled(db.setting_get(SETTING_PIP_DEFAULT)?),
-        };
         let global = db.setting_get(yt::SETTING_QUALITY_FORMAT)?;
-        let pip_format = if pip {
-            db.setting_get(yt::SETTING_PIP_QUALITY_FORMAT)?
-        } else {
-            None
-        };
-        Ok((start_sec, pip, global, pip_format))
+        Ok((start_sec, global))
     })
     .await?;
-    let ytdl_format = yt::resolve_launch_format(format, resolved_pip, pip_format, global_format);
-    Ok(players
-        .play(&id, resolved_start, ytdl_format, resolved_pip)
-        .await?)
+    let ytdl_format = yt::resolve_launch_format(format, global_format);
+    Ok(players.play(&id, resolved_start, ytdl_format).await?)
 }
 
 /// `player_switch` の共通ワークフロー。
@@ -166,7 +153,7 @@ mod tests {
 
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             assert!(matches!(
-                play_video("dQw4w9WgXcQ", false, None, None, Some(bad), &players, &db).await,
+                play_video("dQw4w9WgXcQ", false, None, Some(bad), &players, &db).await,
                 Err(WorkflowError::InvalidInput(_))
             ));
             assert!(matches!(
@@ -189,7 +176,7 @@ mod tests {
             })
         });
 
-        let err = play_video("dQw4w9WgXcQ", false, None, None, None, &players, &db)
+        let err = play_video("dQw4w9WgXcQ", false, None, None, &players, &db)
             .await
             .unwrap_err();
         match err {

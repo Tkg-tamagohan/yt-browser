@@ -27,10 +27,10 @@ use crate::overlay::{
     hit_test_window, title_bar_height_px, HitZone, ResizeEdge, TitleBarButton,
     TitleBarOverlayCache, TitleBarVisualKey, RIGHT_CLICK_SLOP_LOGICAL, TITLE_BAR_HEIGHT_LOGICAL,
 };
-#[cfg(windows)]
-use crate::render::D3d11WindowSurface;
 #[cfg(not(windows))]
 use crate::render::surface_output_kind;
+#[cfg(windows)]
+use crate::render::D3d11WindowSurface;
 use crate::render::{GpuYuvRenderer, OverlayQuad, RenderColorOptions, SurfaceDrawResult};
 
 struct WindowPlaybackState {
@@ -1269,9 +1269,7 @@ fn win32_set_window_pos_move(hwnd: windows_sys::Win32::Foundation::HWND, x: i32,
 
 #[cfg(windows)]
 fn win32_set_window_pos_rect(hwnd: windows_sys::Win32::Foundation::HWND, rect: PixelRect) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER};
     // SAFETY: 単一 SetWindowPos 呼び出しで座標と寸法を同時適用する。
     unsafe {
         SetWindowPos(
@@ -2237,9 +2235,8 @@ impl PlayerWindowApp {
                 else {
                     return SurfaceDrawResult::Skipped;
                 };
-                renderer.render_to_surface_with_options_and_overlay(
-                    surface, frame, options, overlay,
-                )
+                renderer
+                    .render_to_surface_with_options_and_overlay(surface, frame, options, overlay)
             }
             #[cfg(not(windows))]
             {
@@ -2824,8 +2821,8 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
                                     }
                                 }
                             }
-                            self.overlay_visible = pos_logical.1 >= 0.0
-                                && pos_logical.1 <= TITLE_BAR_HEIGHT_LOGICAL;
+                            self.overlay_visible =
+                                pos_logical.1 >= 0.0 && pos_logical.1 <= TITLE_BAR_HEIGHT_LOGICAL;
                             self.hovered_button = match hit {
                                 HitZone::TitleBarButton(b) if self.overlay_visible => Some(b),
                                 _ => None,
@@ -2838,9 +2835,11 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
                             .on_press(hit, pos_logical, self.is_dragging());
                     }
                     (MouseButton::Right, ElementState::Released)
-                        if self
-                            .right_click_tracker
-                            .on_release(hit, pos_logical, self.is_dragging()) =>
+                        if self.right_click_tracker.on_release(
+                            hit,
+                            pos_logical,
+                            self.is_dragging(),
+                        ) =>
                     {
                         self.link.push_input_event(WindowInputEvent::TogglePause);
                     }
@@ -3586,10 +3585,12 @@ mod tests {
 
         // reference_area_px 基準での 16:9 -> 9:16 -> 16:9 往復一致
         let ref_area = 480.0 * 270.0;
-        let (w1, h1) = compute_size_for_reference_area(ref_area, 16.0 / 9.0, 1.0, Some(work), (0, 0));
+        let (w1, h1) =
+            compute_size_for_reference_area(ref_area, 16.0 / 9.0, 1.0, Some(work), (0, 0));
         let (w_vert, h_vert) =
             compute_size_for_reference_area(ref_area, 9.0 / 16.0, 1.0, Some(work), (0, 0));
-        let (w2, h2) = compute_size_for_reference_area(ref_area, 16.0 / 9.0, 1.0, Some(work), (0, 0));
+        let (w2, h2) =
+            compute_size_for_reference_area(ref_area, 16.0 / 9.0, 1.0, Some(work), (0, 0));
         assert_eq!((w1, h1), (480, 270));
         assert_eq!((w_vert, h_vert), (270, 480));
         assert_eq!((w2, h2), (480, 270));

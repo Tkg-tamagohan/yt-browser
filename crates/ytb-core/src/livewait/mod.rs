@@ -587,30 +587,15 @@ impl LiveWaitPoller {
         }
     }
 
-    /// 新規インスタンスでの自動再生。`play_video` と同じ解決順
-    /// （pip.default → pip.quality.format → quality.format）で起動引数を作る。
+    /// 新規インスタンスでの自動再生。`play_video` と同じ解決順（`quality.format`）で起動引数を作る。
     /// レジューム位置は使わない（配信は先頭・ライブ端で開く）。
     async fn auto_play(&self, wait: &LiveWait) -> Result<(), crate::mpv::MpvError> {
-        let pip = crate::mpv::pip_default_enabled(
-            self.db
-                .setting_get(crate::mpv::SETTING_PIP_DEFAULT)
-                .ok()
-                .flatten(),
-        );
         let global = self
             .db
             .setting_get(crate::yt::SETTING_QUALITY_FORMAT)
             .ok()
             .flatten();
-        let pip_format = if pip {
-            self.db
-                .setting_get(crate::yt::SETTING_PIP_QUALITY_FORMAT)
-                .ok()
-                .flatten()
-        } else {
-            None
-        };
-        let ytdl_format = crate::yt::resolve_launch_format(None, pip, pip_format, global);
+        let ytdl_format = crate::yt::resolve_launch_format(None, global);
         let Some(players) = &self.players else {
             return Ok(());
         };
@@ -619,7 +604,6 @@ impl LiveWaitPoller {
                 &wait.video_id,
                 0.0,
                 ytdl_format,
-                pip,
                 Some(crate::mpv::HistoryChannelHint {
                     channel_id: wait.channel_id.as_deref(),
                     channel_title: wait.channel_title.as_deref(),
