@@ -1,7 +1,7 @@
 [package]
 name = "ytb-player"
 version = "0.17.0"
-description = "mpv 置き換えを検証する Rust メディアワーカー"
+description = "yt-browser 同梱の既定 Rust メディア再生ワーカー"
 edition = "2021"
 license = "MIT"
 

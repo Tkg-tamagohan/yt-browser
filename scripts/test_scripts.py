@@ -2620,10 +2620,15 @@ fn db_bad_01_without_attr() {}
             self.assertIn("DB-BAD-01` の直後", err_msgs)
 
     def test_sc06_dev_assets_and_invariants(self) -> None:
-        # 現行リポジトリは check 20 を通過すること
-        self.assertEqual(cdc.check_dev_assets_and_invariants().worst(), cdc.OK)
+        # 現行リポジトリは check 20 で ERROR 0 件となること（巨大 invariants の WARN は許容）
+        real_res = cdc.check_dev_assets_and_invariants()
+        self.assertNotEqual(real_res.worst(), cdc.ERROR, real_res.items)
 
         def write_valid_fixture(root: Path) -> None:
+            _write_text(
+                root / "AGENTS.md",
+                "# AGENTS.md\n\n- 簡潔な規約。\n",
+            )
             _write_text(
                 root / ".devin/skills/sample-skill/SKILL.md",
                 "---\n"
@@ -2791,6 +2796,39 @@ fn db_bad_01_without_attr() {}
                 },
                 "一致する実ファイルが無い",
             ),
+            (
+                "agents_md_exceeds_max_bytes",
+                {
+                    "AGENTS.md": "# AGENTS.md\n\n"
+                    + ("a" * 100 + "\n") * 125
+                },
+                "上限 12288 B を超過",
+            ),
+            (
+                "agents_md_bullet_exceeds_max_chars",
+                {
+                    "AGENTS.md": "# AGENTS.md\n\n- " + ("あ" * 499) + "\n",
+                },
+                "AGENTS.md:3: 箇条書きが 501 文字で上限 500 文字を超過",
+            ),
+            (
+                "agents_md_wrapped_bullet_exceeds_max_chars",
+                {
+                    "AGENTS.md": "# AGENTS.md\n\n  - "
+                    + ("a" * 300)
+                    + "\n    "
+                    + ("b" * 200)
+                    + "\n",
+                },
+                "AGENTS.md:3: 箇条書きが 503 文字で上限 500 文字を超過",
+            ),
+            (
+                "agents_md_forbidden_phrase",
+                {
+                    "AGENTS.md": "# AGENTS.md\n\n- diff に含まれる変更対象のみ評価する。\n",
+                },
+                "禁止定型文 `diff に含まれる変更対象` を検出",
+            ),
         )
         for case_name, overrides, expected_msg in negative_mutations:
             with self.subTest(check20_negative=case_name):
@@ -2803,8 +2841,50 @@ fn db_bad_01_without_attr() {}
                     self.assertEqual(res.worst(), cdc.ERROR, res.items)
                     self.assertIn(expected_msg, "\n".join(msg for _, msg in res.items))
 
+        # AGENTS.md 不在時は ERROR
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            write_valid_fixture(root)
+            (root / "AGENTS.md").unlink()
+            res = cdc.check_dev_assets_and_invariants(root)
+            self.assertEqual(res.worst(), cdc.ERROR, res.items)
+            self.assertIn("AGENTS.md が見つからない", "\n".join(msg for _, msg in res.items))
+
+        # invariants.json に 12,000 文字超エントリがある場合は WARN のみ（ERROR にしない）
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            write_valid_fixture(root)
+            _write_text(
+                root / ".agents/invariants.json",
+                json.dumps(
+                    {
+                        "questions": {
+                            "huge_rule": {
+                                "instructions": "x" * 7000,
+                                "criteria": {
+                                    "true_description": "y" * 3000,
+                                    "false_description": "z" * 2001,
+                                },
+                                "path_globs": ["scripts/*.py"],
+                            }
+                        }
+                    }
+                )
+                + "\n",
+            )
+            res = cdc.check_dev_assets_and_invariants(root)
+            self.assertEqual(res.worst(), cdc.WARN, res.items)
+            self.assertIn(
+                "目安上限 12000 文字を超過",
+                "\n".join(msg for _, msg in res.items),
+            )
+
     def test_sc06_dev_assets_edge_positive_and_decode_error(self) -> None:
         def write_valid_fixture(root: Path) -> None:
+            _write_text(
+                root / "AGENTS.md",
+                "# AGENTS.md\n\n- 簡潔な規約。\n",
+            )
             _write_text(
                 root / ".devin/skills/sample-skill/SKILL.md",
                 "---\n"
@@ -2862,6 +2942,16 @@ fn db_bad_01_without_attr() {}
                         "---\nname: sample-skill\ndescription: # 注釈\n"
                         "  開発環境を起動する手順\n---\n"
                         "参照: docs/spec.md\n"
+                    )
+                },
+            ),
+            (
+                "agents_md_long_bullet_inside_code_fence_is_ignored",
+                {
+                    "AGENTS.md": (
+                        "# AGENTS.md\n\n```text\n- "
+                        + ("a" * 600)
+                        + "\n```\n\n- 通常行。\n"
                     )
                 },
             ),

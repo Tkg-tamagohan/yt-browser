@@ -145,7 +145,11 @@ def format_ffmpeg_notice(manifest: dict[str, Any]) -> str:
 
 
 def _normalize_license_label(pkg: dict[str, Any]) -> str:
-    """クレートのライセンス表記を正規化し、ホスト固有の絶対パス露出（CWE-200）を防ぐ。"""
+    """クレートのライセンス表記を正規化し、ホスト固有の絶対パス露出（CWE-200）を防ぐ。
+
+    PRG-001 契約: license_file はファイル名のみへ正規化して SEE LICENSE IN <filename> 形式にし、
+    ワークスペースクレートの license フォールバックと resolve.nodes 直接 deps 厳密解決と併せて SC-10 で回帰検証する。
+    """
     raw_license = pkg.get("license")
     if isinstance(raw_license, str) and raw_license.strip():
         return raw_license.strip()

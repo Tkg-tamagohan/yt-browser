@@ -371,7 +371,8 @@ Section "Install"
     Delete "$INSTDIR\licenses\GPL-3.0.txt.bak"
     Delete "$INSTDIR\licenses\FFMPEG-NOTICE.txt.bak"
     Delete "$INSTDIR\licenses\THIRD-PARTY-LICENSES.txt.bak"
-    ; 上書き更新時は .bak 削除前の GetSize が新旧二重計上となるため、削除後の実サイズで更新する
+    ; PRG-002 契約: 上書き更新時は .bak 削除前の GetSize が新旧二重計上となるため削除直後に実サイズへ再計算する。
+    ; 併せて CheckAllRuntimeFilesUnlocked の uninstall.exe 包含・孤立 .bak 削除・Abort 直前ロールバックを SC-10 / WIN-SIGN-08 で検証する。
     ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
     IntFmt $0 "0x%08X" $0
     WriteRegDWORD HKCU "${UNINSTALL_REG_KEY}" "EstimatedSize" "$0"

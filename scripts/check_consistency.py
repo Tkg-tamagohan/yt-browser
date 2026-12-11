@@ -1636,6 +1636,83 @@ def _parse_skill_frontmatter(text: str) -> dict[str, str] | None:
 
 
 
+AGENTS_MD_MAX_BYTES = 12_288
+AGENTS_MD_MAX_BULLET_CHARS = 500
+AGENTS_MD_FORBIDDEN_PHRASES: tuple[str, ...] = (
+    "diff に含まれる変更対象",
+    "未変更で diff に現れない",
+    "ハンクに対してのみ評価",
+)
+INVARIANT_ENTRY_WARN_CHARS = 12_000
+
+
+def _invariant_entry_char_count(entry: dict[str, object]) -> int:
+    """invariants.json の 1 質問エントリにおける instructions + criteria の総文字数を返す。"""
+    instructions = entry.get("instructions")
+    total = len(instructions) if isinstance(instructions, str) else 0
+    criteria = entry.get("criteria")
+    if isinstance(criteria, dict):
+        total += sum(len(v) for v in criteria.values() if isinstance(v, str))
+    elif isinstance(criteria, list):
+        total += sum(len(v) for v in criteria if isinstance(v, str))
+    elif isinstance(criteria, str):
+        total += len(criteria)
+    return total
+
+
+def _iter_markdown_bullets(text: str) -> list[tuple[int, str]]:
+    """フェンスコードブロック外の箇条書き（先頭 `- ` と継続行）を開始行番号付きで返す。"""
+    bullets: list[tuple[int, str]] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    current_start: int | None = None
+    current_parts: list[str] = []
+
+    def flush() -> None:
+        nonlocal current_start, current_parts
+        if current_start is not None:
+            bullets.append((current_start, " ".join(current_parts)))
+            current_start = None
+            current_parts = []
+
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        stripped = line.lstrip(" \t")
+        if in_fence:
+            close_candidate = stripped.rstrip()
+            if (
+                len(close_candidate) >= fence_len
+                and set(close_candidate) == {fence_char}
+            ):
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+            continue
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            flush()
+            fence_char = stripped[0]
+            fence_len = len(stripped) - len(stripped.lstrip(fence_char))
+            in_fence = True
+            continue
+        if stripped.startswith("- "):
+            flush()
+            current_start = lineno
+            current_parts = [stripped.rstrip()]
+            continue
+        if current_start is not None:
+            if (
+                not stripped
+                or stripped.startswith("#")
+                or stripped.startswith(">")
+                or stripped.startswith("|")
+            ):
+                flush()
+            else:
+                current_parts.append(stripped.rstrip())
+    flush()
+    return bullets
+
+
 def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
     """開発資産と恒久不変条件の整合を検証する（check 20）。
 
@@ -1643,7 +1720,10 @@ def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
        description 非空）、本文中のリポジトリ相対パス引用の存在、および
        廃止済み `.e2e-backup` 不在。
     2. `scripts/README.md` のスクリプト一覧表と `scripts/*.{py,ps1}` 実ファイル集合の一致。
-    3. `.agents/invariants.json` の各質問エントリの `path_globs` が少なくとも 1 件の実ファイルへ一致すること。
+    3. `.agents/invariants.json` の各質問エントリの `path_globs` が少なくとも 1 件の実ファイルへ一致すること、
+       および 1 エントリが `INVARIANT_ENTRY_WARN_CHARS` を超える場合の `WARN` 出力。
+    4. `AGENTS.md` の存在、サイズ上限（`AGENTS_MD_MAX_BYTES`）、単一箇条書き文字数上限
+       （`AGENTS_MD_MAX_BULLET_CHARS`）、およびレビュープロンプト禁止定型文の不在。
     """
     f = Findings([])
 
@@ -1752,6 +1832,13 @@ def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
             else:
                 for q_name, q_entry in sorted(questions.items()):
                     checked_invariants += 1
+                    if isinstance(q_entry, dict):
+                        entry_chars = _invariant_entry_char_count(q_entry)
+                        if entry_chars > INVARIANT_ENTRY_WARN_CHARS:
+                            f.warn(
+                                f".agents/invariants.json: `{q_name}` が {entry_chars} 文字で"
+                                f"目安上限 {INVARIANT_ENTRY_WARN_CHARS} 文字を超過"
+                            )
                     globs = q_entry.get("path_globs") if isinstance(q_entry, dict) else None
                     if not isinstance(globs, list) or not globs:
                         f.error(f".agents/invariants.json: `{q_name}` に path_globs が無い")
@@ -1762,11 +1849,42 @@ def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
                                 f".agents/invariants.json: `{q_name}` の path_globs `{pattern}` に一致する実ファイルが無い"
                             )
 
+    # 4. AGENTS.md の肥大化・単一箇条書き長・禁止定型文チェック
+    agents_md = root / "AGENTS.md"
+    agents_bytes: int | None = None
+    if not agents_md.is_file():
+        f.error("AGENTS.md が見つからない")
+    else:
+        raw_agents = agents_md.read_bytes()
+        agents_bytes = len(raw_agents)
+        if agents_bytes > AGENTS_MD_MAX_BYTES:
+            f.error(
+                f"AGENTS.md が {agents_bytes} B で上限 {AGENTS_MD_MAX_BYTES} B を超過"
+            )
+        try:
+            agents_text = raw_agents.decode("utf-8")
+        except UnicodeDecodeError as e:
+            f.error(f"AGENTS.md: UTF-8 デコードに失敗（{e}）")
+        else:
+            for start_line, bullet_text in _iter_markdown_bullets(agents_text):
+                if len(bullet_text) > AGENTS_MD_MAX_BULLET_CHARS:
+                    f.error(
+                        f"AGENTS.md:{start_line}: 箇条書きが {len(bullet_text)} 文字で"
+                        f"上限 {AGENTS_MD_MAX_BULLET_CHARS} 文字を超過"
+                    )
+            for phrase in AGENTS_MD_FORBIDDEN_PHRASES:
+                if phrase in agents_text:
+                    f.error(
+                        f"AGENTS.md: 禁止定型文 `{phrase}` を検出"
+                        "（詳細不変条件は .agents/invariants.json 側へ分離してください）"
+                    )
+
     if f.worst() == OK:
         f.ok(
             f"スキル {len(skill_files)} 件（参照 {checked_skill_refs} 件）・"
             f"scripts 一覧 {len(actual_scripts)} 件・"
-            f"invariants {checked_invariants} 件が整合"
+            f"invariants {checked_invariants} 件・"
+            f"AGENTS.md ({agents_bytes} B) が整合"
         )
     return f
 
