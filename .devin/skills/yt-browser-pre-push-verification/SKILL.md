@@ -7,7 +7,7 @@ description: yt-browser で push・PR 作成・CI 赤対応・自己レビュー
 
 ## CI が実際に走らせるもの（= ローカル検証ゲート）
 
-`.github/workflows/ci.yml` は二層 CI 構成をとる。`pull_request`（第 1 層）では `changes` ジョブ（`scripts/ci_changes.py`）が変更ファイルとクレート逆依存から 5 フラグ（`run_rustfmt`・`run_rust`・`run_windows`・`run_windows_gpui`・`run_windows_signing`）を判定して必要なジョブ・スコープのみ実行し、`push`（`main`）・`merge_group`・`workflow_dispatch`・差分取得不能時（第 2 層統合ゲート）では全 5 フラグ `true` のフルスイートを実行する。必須チェック `CI`（`ci-status`）が全ジョブ結果を集約する。
+`.github/workflows/ci.yml` は二層 CI 構成をとる。`pull_request`（第 1 層）では `changes` ジョブ（`scripts/ci_changes.py`）が変更ファイルとクレート逆依存から 6 フラグ（`run_rustfmt`・`run_rust`・`run_windows`・`run_windows_gpui`・`run_windows_signing`・`run_player`）を判定して必要なジョブ・スコープのみ実行し、`push`（`main`）・`merge_group`・`workflow_dispatch`・差分取得不能時（第 2 層統合ゲート）では全 6 フラグ `true` のフルスイートを実行する。必須チェック `CI`（`ci-status`）が全ジョブ結果を集約する。
 
 - `consistency`（常時実行）: `python3 -W error -m py_compile scripts/*.py`、
   `python3 -W error -m unittest discover -s scripts -p "test_*.py" -v`、
@@ -17,6 +17,7 @@ description: yt-browser で push・PR 作成・CI 赤対応・自己レビュー
 - `rustfmt`（`run_rustfmt`）: `cargo fmt --all --check`
 - `rust`（`run_rust`・Ubuntu）: `cargo clippy -p ytb-core --all-targets --locked -- -D warnings`、`cargo test -p ytb-core --locked`
 - `windows`（`run_windows`）: `cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`（`run_windows_gpui`）、`scripts\test_windows_signing_ci.ps1` および Windows 厳格警告 `python -W error -m unittest`（`run_windows_signing`）
+- `player`（`run_player`）: `ytb-player` の clippy とテスト（ローカル実行時は `scripts/ci_changes.py` が `FFMPEG_DIR` 等を自動注入）
 
 ### 標準のローカル検証手順（`scripts/ci_changes.py`）
 

@@ -20,7 +20,7 @@ consistency ジョブ）の双方から実行できる。
     14. 残存 Markdown のリンク切れ検証
     18. テキスト健全性（U+FFFD・競合マーカー）と JSON/XML 構文
     19. Rust モジュールの循環依存と下位共有層からの逆参照（rust_cycle_check.py へ分離）
-    20. 開発資産および不変条件の整合（.devin/skills・scripts/README.md・.agents/invariants.json）
+    20. 開発資産および不変条件の整合（.devin/skills・scripts/README.md・.agents/invariants.json・AGENTS.md）
 
 見出しへの anchor は節番号ではなく見出し語で行い、節の採番が変わっても
 追従できるようにする。
@@ -1050,6 +1050,7 @@ def check_ci_gate(ci_yml: Path = CI_YML) -> Findings:
     gate_name: str | None = None
     gate_if: str | None = None
     gate_conditional: dict[str, str] | None = None
+    gate_lines: list[str] = []
     changes_outputs: set[str] = set()
     referenced_change_outputs: list[tuple[str, str]] = []
     job_conditional_flags: dict[str, str] = {}
@@ -1077,6 +1078,7 @@ def check_ci_gate(ci_yml: Path = CI_YML) -> Findings:
             in_job_needs = False
             continue
         if current_job == GATE_JOB_ID:
+            gate_lines.append(line)
             m = re.match(r"^    needs:\s*\[([^\]]*)\]\s*(?:#.*)?$", line)
             if m:
                 gate_needs = [
@@ -1254,6 +1256,28 @@ def check_ci_gate(ci_yml: Path = CI_YML) -> Findings:
                         f"`{GATE_JOB_ID}` の `conditional` にある `{job_id}` に対応する "
                         "ジョブ直下 `if: needs.changes.outputs.<flag> == 'true'` が無い"
                     )
+
+            gate_body = "\n".join(gate_lines)
+            if not re.search(
+                r"EVENT_NAME:\s*\$\{\{\s*github\.event_name\s*\}\}", gate_body
+            ):
+                f.error(
+                    f"`{GATE_JOB_ID}` に `EVENT_NAME: ${{{{ github.event_name }}}}` の受け渡しが無い"
+                )
+            if not re.search(
+                r"""flag\s+not\s+in\s*\(\s*['"]true['"]\s*,\s*['"]false['"]\s*\)""",
+                gate_body,
+            ):
+                f.error(
+                    f"`{GATE_JOB_ID}` に `changes.outputs.<flag>` の不正値フェイルクローズ（`flag not in (\"true\", \"false\")`）が無い"
+                )
+            if not re.search(
+                r"""event_name\s*!=\s*['"]pull_request['"]\s+and\s+flag\s*!=\s*['"]true['"]""",
+                gate_body,
+            ):
+                f.error(
+                    f"`{GATE_JOB_ID}` に非 `pull_request` イベント時の全フラグ `'true'` 強制検証が無い"
+                )
 
     if f.worst() == OK:
         f.ok(
@@ -1514,7 +1538,7 @@ def check_rust_module_cycles(
 
 
 # ---------------------------------------------------------------------------
-# チェック 20: 開発資産（.devin/skills・scripts/README.md・.agents/invariants.json）整合
+# チェック 20: 開発資産（.devin/skills・scripts/README.md・.agents/invariants.json・AGENTS.md）整合
 # ---------------------------------------------------------------------------
 
 _SKILL_PATH_REF_RE = re.compile(
@@ -1636,6 +1660,94 @@ def _parse_skill_frontmatter(text: str) -> dict[str, str] | None:
 
 
 
+AGENTS_MD_MAX_BYTES = 12_288
+AGENTS_MD_MAX_BULLET_CHARS = 500
+AGENTS_MD_FORBIDDEN_PHRASES: tuple[str, ...] = (
+    "diff に含まれる変更対象",
+    "未変更で diff に現れない",
+    "ハンクに対してのみ評価",
+)
+INVARIANT_ENTRY_WARN_CHARS = 12_000
+
+
+def _invariant_entry_char_count(entry: dict[str, object]) -> int:
+    """invariants.json の 1 質問エントリにおける instructions + criteria の総文字数を返す。"""
+    instructions = entry.get("instructions")
+    total = len(instructions) if isinstance(instructions, str) else 0
+    criteria = entry.get("criteria")
+    if isinstance(criteria, dict):
+        total += sum(len(v) for v in criteria.values() if isinstance(v, str))
+    elif isinstance(criteria, list):
+        total += sum(len(v) for v in criteria if isinstance(v, str))
+    elif isinstance(criteria, str):
+        total += len(criteria)
+    return total
+
+
+_FENCE_BACKTICK_OPEN_RE = re.compile(r"^ {0,3}(`{3,})([^`]*)$")
+_FENCE_TILDE_OPEN_RE = re.compile(r"^ {0,3}(~{3,})(.*)$")
+_THEMATIC_BREAK_RE = re.compile(
+    r"^ {0,3}(?:(?:-[ \t]*){3,}|(?:_[ \t]*){3,}|(?:\*[ \t]*){3,})$"
+)
+_LIST_ITEM_START_RE = re.compile(r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+")
+
+
+def _iter_markdown_bullets(text: str) -> list[tuple[int, str]]:
+    """フェンスコードブロック外の箇条書き（`-`/`*`/`+`/番号付きと継続行）を開始行番号付きで返す。"""
+    bullets: list[tuple[int, str]] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    current_start: int | None = None
+    current_parts: list[str] = []
+
+    def flush() -> None:
+        nonlocal current_start, current_parts
+        if current_start is not None:
+            bullets.append((current_start, " ".join(current_parts)))
+            current_start = None
+            current_parts = []
+
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if in_fence:
+            m_close = re.match(
+                rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line
+            )
+            if m_close:
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+            continue
+        m_fence = _FENCE_BACKTICK_OPEN_RE.match(line) or _FENCE_TILDE_OPEN_RE.match(line)
+        if m_fence:
+            flush()
+            fence_char = m_fence.group(1)[0]
+            fence_len = len(m_fence.group(1))
+            in_fence = True
+            continue
+        if _THEMATIC_BREAK_RE.match(line):
+            flush()
+            continue
+        if _LIST_ITEM_START_RE.match(line):
+            flush()
+            current_start = lineno
+            current_parts = [line.strip()]
+            continue
+        stripped = line.lstrip(" \t")
+        if current_start is not None:
+            if (
+                not stripped
+                or stripped.startswith("#")
+                or stripped.startswith(">")
+                or stripped.startswith("|")
+            ):
+                flush()
+            else:
+                current_parts.append(stripped.rstrip())
+    flush()
+    return bullets
+
+
 def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
     """開発資産と恒久不変条件の整合を検証する（check 20）。
 
@@ -1643,7 +1755,10 @@ def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
        description 非空）、本文中のリポジトリ相対パス引用の存在、および
        廃止済み `.e2e-backup` 不在。
     2. `scripts/README.md` のスクリプト一覧表と `scripts/*.{py,ps1}` 実ファイル集合の一致。
-    3. `.agents/invariants.json` の各質問エントリの `path_globs` が少なくとも 1 件の実ファイルへ一致すること。
+    3. `.agents/invariants.json` の各質問エントリの `path_globs` が少なくとも 1 件の実ファイルへ一致すること、
+       および 1 エントリが `INVARIANT_ENTRY_WARN_CHARS` を超える場合の `WARN` 出力。
+    4. `AGENTS.md` の存在、サイズ上限（`AGENTS_MD_MAX_BYTES`）、単一箇条書き文字数上限
+       （`AGENTS_MD_MAX_BULLET_CHARS`）、およびレビュープロンプト禁止定型文の不在。
     """
     f = Findings([])
 
@@ -1752,6 +1867,13 @@ def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
             else:
                 for q_name, q_entry in sorted(questions.items()):
                     checked_invariants += 1
+                    if isinstance(q_entry, dict):
+                        entry_chars = _invariant_entry_char_count(q_entry)
+                        if entry_chars > INVARIANT_ENTRY_WARN_CHARS:
+                            f.warn(
+                                f".agents/invariants.json: `{q_name}` が {entry_chars} 文字で"
+                                f"目安上限 {INVARIANT_ENTRY_WARN_CHARS} 文字を超過"
+                            )
                     globs = q_entry.get("path_globs") if isinstance(q_entry, dict) else None
                     if not isinstance(globs, list) or not globs:
                         f.error(f".agents/invariants.json: `{q_name}` に path_globs が無い")
@@ -1762,11 +1884,42 @@ def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
                                 f".agents/invariants.json: `{q_name}` の path_globs `{pattern}` に一致する実ファイルが無い"
                             )
 
-    if f.worst() == OK:
+    # 4. AGENTS.md の肥大化・単一箇条書き長・禁止定型文チェック
+    agents_md = root / "AGENTS.md"
+    agents_bytes: int | None = None
+    if not agents_md.is_file():
+        f.error("AGENTS.md が見つからない")
+    else:
+        raw_agents = agents_md.read_bytes()
+        agents_bytes = len(raw_agents)
+        if agents_bytes > AGENTS_MD_MAX_BYTES:
+            f.error(
+                f"AGENTS.md が {agents_bytes} B で上限 {AGENTS_MD_MAX_BYTES} B を超過"
+            )
+        try:
+            agents_text = raw_agents.decode("utf-8")
+        except UnicodeDecodeError as e:
+            f.error(f"AGENTS.md: UTF-8 デコードに失敗（{e}）")
+        else:
+            for start_line, bullet_text in _iter_markdown_bullets(agents_text):
+                if len(bullet_text) > AGENTS_MD_MAX_BULLET_CHARS:
+                    f.error(
+                        f"AGENTS.md:{start_line}: 箇条書きが {len(bullet_text)} 文字で"
+                        f"上限 {AGENTS_MD_MAX_BULLET_CHARS} 文字を超過"
+                    )
+            for phrase in AGENTS_MD_FORBIDDEN_PHRASES:
+                if phrase in agents_text:
+                    f.error(
+                        f"AGENTS.md: 禁止定型文 `{phrase}` を検出"
+                        "（詳細不変条件は .agents/invariants.json 側へ分離してください）"
+                    )
+
+    if f.worst() != ERROR:
         f.ok(
             f"スキル {len(skill_files)} 件（参照 {checked_skill_refs} 件）・"
             f"scripts 一覧 {len(actual_scripts)} 件・"
-            f"invariants {checked_invariants} 件が整合"
+            f"invariants {checked_invariants} 件・"
+            f"AGENTS.md ({agents_bytes} B) が整合"
         )
     return f
 

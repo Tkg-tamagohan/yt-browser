@@ -966,11 +966,17 @@ jobs:
     runs-on: ubuntu-26.04
     if: always()
     steps:
-      - run: |
+      - env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
           conditional = {
               "frontend": "run_frontend",
               "windows": "run_windows",
           }
+          if flag not in ("true", "false"):
+              pass
+          if event_name != "pull_request" and flag != "true":
+              pass
 """,
             )
             self.assertEqual(cdc.check_ci_gate(ci).worst(), cdc.OK)
@@ -1040,6 +1046,9 @@ jobs:
             self.assertIn("rustfmt", joined_cond)
             self.assertIn("run_wrong_flag", joined_cond)
             self.assertIn("consistency", joined_cond)
+            self.assertIn("EVENT_NAME", joined_cond)
+            self.assertIn("フェイルクローズ", joined_cond)
+            self.assertIn("非 `pull_request`", joined_cond)
 
     def test_sc06_extension_constants_and_text_syntax(self) -> None:
         # 現行リポジトリの鍵が native_host.rs の定数と導出一致すること
@@ -2620,10 +2629,15 @@ fn db_bad_01_without_attr() {}
             self.assertIn("DB-BAD-01` の直後", err_msgs)
 
     def test_sc06_dev_assets_and_invariants(self) -> None:
-        # 現行リポジトリは check 20 を通過すること
-        self.assertEqual(cdc.check_dev_assets_and_invariants().worst(), cdc.OK)
+        # 現行リポジトリは check 20 で ERROR 0 件となること（巨大 invariants の WARN は許容）
+        real_res = cdc.check_dev_assets_and_invariants()
+        self.assertNotEqual(real_res.worst(), cdc.ERROR, real_res.items)
 
         def write_valid_fixture(root: Path) -> None:
+            _write_text(
+                root / "AGENTS.md",
+                "# AGENTS.md\n\n- 簡潔な規約。\n",
+            )
             _write_text(
                 root / ".devin/skills/sample-skill/SKILL.md",
                 "---\n"
@@ -2791,6 +2805,62 @@ fn db_bad_01_without_attr() {}
                 },
                 "一致する実ファイルが無い",
             ),
+            (
+                "agents_md_exceeds_max_bytes",
+                {
+                    "AGENTS.md": "# AGENTS.md\n\n"
+                    + ("a" * 100 + "\n") * 125
+                },
+                "上限 12288 B を超過",
+            ),
+            (
+                "agents_md_bullet_exceeds_max_chars",
+                {
+                    "AGENTS.md": "# AGENTS.md\n\n- " + ("あ" * 499) + "\n",
+                },
+                "AGENTS.md:3: 箇条書きが 501 文字で上限 500 文字を超過",
+            ),
+            (
+                "agents_md_wrapped_bullet_exceeds_max_chars",
+                {
+                    "AGENTS.md": "# AGENTS.md\n\n  - "
+                    + ("a" * 300)
+                    + "\n    "
+                    + ("b" * 200)
+                    + "\n",
+                },
+                "AGENTS.md:3: 箇条書きが 503 文字で上限 500 文字を超過",
+            ),
+            (
+                "agents_md_forbidden_phrase",
+                {
+                    "AGENTS.md": "# AGENTS.md\n\n- diff に含まれる変更対象のみ評価する。\n",
+                },
+                "禁止定型文 `diff に含まれる変更対象` を検出",
+            ),
+            (
+                "agents_md_asterisk_bullet_exceeds_max_chars",
+                {
+                    "AGENTS.md": "# AGENTS.md\n\n* " + ("あ" * 499) + "\n",
+                },
+                "AGENTS.md:3: 箇条書きが 501 文字で上限 500 文字を超過",
+            ),
+            (
+                "agents_md_ordered_bullet_exceeds_max_chars",
+                {
+                    "AGENTS.md": "# AGENTS.md\n\n1. " + ("あ" * 498) + "\n",
+                },
+                "AGENTS.md:3: 箇条書きが 501 文字で上限 500 文字を超過",
+            ),
+            (
+                "agents_md_inline_triple_backtick_does_not_disable_bullet_check",
+                {
+                    "AGENTS.md": "# AGENTS.md\n\n```foo``` の直後\n\n- "
+                    + ("あ" * 499)
+                    + "\n",
+                },
+                "AGENTS.md:5: 箇条書きが 501 文字で上限 500 文字を超過",
+            ),
         )
         for case_name, overrides, expected_msg in negative_mutations:
             with self.subTest(check20_negative=case_name):
@@ -2803,8 +2873,50 @@ fn db_bad_01_without_attr() {}
                     self.assertEqual(res.worst(), cdc.ERROR, res.items)
                     self.assertIn(expected_msg, "\n".join(msg for _, msg in res.items))
 
+        # AGENTS.md 不在時は ERROR
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            write_valid_fixture(root)
+            (root / "AGENTS.md").unlink()
+            res = cdc.check_dev_assets_and_invariants(root)
+            self.assertEqual(res.worst(), cdc.ERROR, res.items)
+            self.assertIn("AGENTS.md が見つからない", "\n".join(msg for _, msg in res.items))
+
+        # invariants.json に 12,000 文字超エントリがある場合は WARN のみ（ERROR にしない）
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            write_valid_fixture(root)
+            _write_text(
+                root / ".agents/invariants.json",
+                json.dumps(
+                    {
+                        "questions": {
+                            "huge_rule": {
+                                "instructions": "x" * 7000,
+                                "criteria": {
+                                    "true_description": "y" * 3000,
+                                    "false_description": "z" * 2001,
+                                },
+                                "path_globs": ["scripts/*.py"],
+                            }
+                        }
+                    }
+                )
+                + "\n",
+            )
+            res = cdc.check_dev_assets_and_invariants(root)
+            self.assertEqual(res.worst(), cdc.WARN, res.items)
+            self.assertIn(
+                "目安上限 12000 文字を超過",
+                "\n".join(msg for _, msg in res.items),
+            )
+
     def test_sc06_dev_assets_edge_positive_and_decode_error(self) -> None:
         def write_valid_fixture(root: Path) -> None:
+            _write_text(
+                root / "AGENTS.md",
+                "# AGENTS.md\n\n- 簡潔な規約。\n",
+            )
             _write_text(
                 root / ".devin/skills/sample-skill/SKILL.md",
                 "---\n"
@@ -2862,6 +2974,28 @@ fn db_bad_01_without_attr() {}
                         "---\nname: sample-skill\ndescription: # 注釈\n"
                         "  開発環境を起動する手順\n---\n"
                         "参照: docs/spec.md\n"
+                    )
+                },
+            ),
+            (
+                "agents_md_long_bullet_inside_code_fence_is_ignored",
+                {
+                    "AGENTS.md": (
+                        "# AGENTS.md\n\n```text\n- "
+                        + ("a" * 600)
+                        + "\n```\n\n- 通常行。\n"
+                    )
+                },
+            ),
+            (
+                "agents_md_thematic_break_separates_bullets",
+                {
+                    "AGENTS.md": (
+                        "# AGENTS.md\n\n- "
+                        + ("a" * 300)
+                        + "\n---\n* "
+                        + ("b" * 300)
+                        + "\n"
                     )
                 },
             ),
@@ -3614,6 +3748,57 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
             msg="EstimatedSize 書き込み後に全同梱物の .bak 削除・EstimatedSize 再算出・$HadBackup リセットが並んでいること",
         )
 
+        # PRG-002: CheckAllRuntimeFilesUnlocked の uninstall.exe 包含、BackupExistingFile 先頭の孤立 .bak 削除、
+        # および BackupExistingFile / WriteBundledFile / WriteUninstaller の全 Abort 直前ロールバック契約
+        check_unlocked_match = re.search(
+            r"(?s)!macro\s+CheckAllRuntimeFilesUnlocked\b(.*?)!macroend", nsi_text
+        )
+        self.assertIsNotNone(check_unlocked_match)
+        assert check_unlocked_match is not None
+        self.assertIn(
+            '!insertmacro CheckFileUnlockedIfExists "uninstall.exe"',
+            check_unlocked_match.group(1),
+        )
+
+        backup_macro_match = re.search(
+            r"(?s)!macro\s+BackupExistingFile\b[^\n]*\n(.*?)!macroend", nsi_text
+        )
+        self.assertIsNotNone(backup_macro_match)
+        assert backup_macro_match is not None
+        backup_body = backup_macro_match.group(1)
+        backup_code_lines = [
+            ln.strip()
+            for ln in backup_body.splitlines()
+            if ln.strip() and not ln.strip().startswith(";")
+        ]
+        self.assertEqual(
+            backup_code_lines[0],
+            'Delete "$INSTDIR\\${REL_PATH}.bak"',
+            "BackupExistingFile 先頭で孤立 .bak を無条件削除すること",
+        )
+        self.assertRegex(
+            backup_body,
+            r'(?s)Delete\s+"\$INSTDIR\\\$\{REL_PATH\}\.bak".*?\$\{If\}\s+\$\{FileExists\}\s+"\$INSTDIR\\\$\{REL_PATH\}\.bak"\s+!insertmacro\s+RollbackAllBundledFiles\s+Abort\b',
+        )
+        self.assertRegex(
+            backup_body,
+            r'(?s)Rename\s+"\$INSTDIR\\\$\{REL_PATH\}"\s+"\$INSTDIR\\\$\{REL_PATH\}\.bak".*?\$\{If\}\s+\$\{Errors\}\s+!insertmacro\s+RollbackAllBundledFiles\s+Abort\b',
+        )
+
+        write_macro_match = re.search(
+            r"(?s)!macro\s+WriteBundledFile\b[^\n]*\n(.*?)!macroend", nsi_text
+        )
+        self.assertIsNotNone(write_macro_match)
+        assert write_macro_match is not None
+        self.assertRegex(
+            write_macro_match.group(1),
+            r"(?s)\$\{If\}\s+\$\{Errors\}\s+!insertmacro\s+RollbackAllBundledFiles\s+Abort\b",
+        )
+        self.assertRegex(
+            install_sec,
+            r'(?s)WriteUninstaller\s+"\$INSTDIR\\uninstall\.exe".*?\$\{If\}\s+\$\{Errors\}\s+!insertmacro\s+RollbackAllBundledFiles\s+Abort\s+"Failed to write uninstall\.exe to \$INSTDIR\."',
+        )
+
         for token in (
             "node --test extension/shared.test.js",
             "choco install nsis",
@@ -3875,6 +4060,28 @@ class TestInvariantsAndWorkflowContracts(unittest.TestCase):
                         1,
                         f"{q_name} の path_globs `{pattern}` に一致する実ファイルが無い",
                     )
+
+        # 4. crates/ytb-player/{src,tests}/**/*.rs の .ffmpeg-cache フォールバック参照は CARGO_MANIFEST_DIR 基準であること
+        player_root = REPO_ROOT / "crates" / "ytb-player"
+        checked_cache_files = 0
+        for subdir in ("src", "tests"):
+            for rs_path in sorted((player_root / subdir).rglob("*.rs")):
+                src = rs_path.read_text(encoding="utf-8")
+                if ".ffmpeg-cache" not in src:
+                    continue
+                checked_cache_files += 1
+                with self.subTest(player_ffmpeg_cache=rs_path.relative_to(REPO_ROOT).as_posix()):
+                    self.assertIn(
+                        'env!("CARGO_MANIFEST_DIR")',
+                        src,
+                        f"{rs_path} は .ffmpeg-cache 参照時に env!(\"CARGO_MANIFEST_DIR\") を使用すること",
+                    )
+                    self.assertNotRegex(
+                        src,
+                        r'(?:Path::new|PathBuf::from)\(\s*"(?:\./)?\.ffmpeg-cache',
+                        f"{rs_path} で .ffmpeg-cache をカレントディレクトリ相対で直指定しないこと",
+                    )
+        self.assertGreaterEqual(checked_cache_files, 1)
 
     def test_sc11_ci_player_cargo_steps_do_not_use_bash_on_windows_msvc(self) -> None:
         """SC-11: ilammy/msvc-dev-cmd を使う player ジョブの cargo 実行ステップは shell: bash を禁止する。
