@@ -66,7 +66,7 @@ const OBSERVED_PROPERTIES: &[(u64, &str)] = &[
     (11, "track-list"),
     (12, "sid"),
     // フルスクリーン状態（FR-103、仕様決定 EJ）。フルスクリーン中の
-    // PiP geometry 再適用抑止と連続再生・respawn 時の維持・復元に使う
+    // geometry 再適用抑止と連続再生・respawn 時の維持・復元に使う
     (13, "fullscreen"),
 ];
 
@@ -301,7 +301,7 @@ pub(crate) struct MpvPlayer {
     /// wait/kill のため tokio Mutex で保持（async 文脈で &mut を取る）。
     child: tokio::sync::Mutex<tokio::process::Child>,
     socket_path: PathBuf,
-    /// 再起動時に再利用する起動条件。動画・画質・PiP は差し替え時に
+    /// 再起動時に再利用する起動条件。動画・画質は差し替え時に
     /// 現在値で上書きして使う。
     spawn_opts: Mutex<SpawnOptions>,
     /// spawn の世代（初回=1、再起動ごとに +1）。ログファイル名の世代番号に使う。

@@ -2022,7 +2022,7 @@ impl PlayerWindowApp {
         if entering_fullscreen {
             apply_fullscreen(&window);
         }
-        if previous.ontop != desired.ontop {
+        if should_apply_window_level(previous.ontop, desired.ontop, exiting_fullscreen) {
             window.set_window_level(if desired.ontop {
                 WindowLevel::AlwaysOnTop
             } else {
@@ -2612,6 +2612,17 @@ impl PlayerWindowApp {
 
 /// 予定起床由来の再描画で新規フレームが未到達かつ現行フレームが既にサーフェスへ提示済みの場合、
 /// 同一フレームの重複 `Present`（1 VBlank 占有による次フレーム遅延）を抑止すべきか判定する。
+/// フルスクリーン解除時に Windows の `set_fullscreen(None)` が `HWND_TOPMOST` を
+/// 落とす可能性に備え、`ontop` の変化時に加えて `exiting_fullscreen && desired_ontop`
+/// でも `window.set_window_level` を再適用する。
+fn should_apply_window_level(
+    previous_ontop: bool,
+    desired_ontop: bool,
+    exiting_fullscreen: bool,
+) -> bool {
+    previous_ontop != desired_ontop || (exiting_fullscreen && desired_ontop)
+}
+
 fn should_skip_redundant_present(
     scheduled_only: bool,
     has_new_frame: bool,
@@ -3897,5 +3908,21 @@ mod tests {
         link.set_geometry(Some("960x540+0+270".to_string()));
         let rev2 = link.geometry_revision();
         assert!(rev1 > rev0 && rev2 > rev1);
+    }
+
+    #[test]
+    fn should_apply_window_level_reapplies_ontop_when_exiting_fullscreen() {
+        // フルスクリーン解除時に ontop=true なら HWND_TOPMOST 脱落対策で再適用する
+        assert!(should_apply_window_level(true, true, true));
+        // 通常時の変化なしは不要
+        assert!(!should_apply_window_level(true, true, false));
+        assert!(!should_apply_window_level(false, false, false));
+        // フルスクリーン解除時でも ontop=false のままなら再適用不要
+        assert!(!should_apply_window_level(false, false, true));
+        // ontop の明示切替は常に適用する
+        assert!(should_apply_window_level(false, true, false));
+        assert!(should_apply_window_level(true, false, false));
+        assert!(should_apply_window_level(true, false, true));
+        assert!(should_apply_window_level(false, true, true));
     }
 }

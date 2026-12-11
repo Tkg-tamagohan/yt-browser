@@ -1,4 +1,4 @@
-//! PiP 窓の一括整列（FR-41、仕様決定 BQ）の整列先モニター解決と格子計算。
+//! 再生窓の一括整列（FR-41、仕様決定 BQ）の整列先モニター解決と格子計算。
 
 use ytb_core::model::MonitorInfo;
 
@@ -24,7 +24,7 @@ pub fn pip_tile_monitor<'a>(
         .or_else(|| monitors.first())
 }
 
-/// PiP 窓 `count` 台を並べる格子の `(cols, rows)` を返す。
+/// 再生窓 `count` 台を並べる格子の `(cols, rows)` を返す。
 pub fn pip_tile_grid(count: usize) -> (usize, usize) {
     let n = count.max(1);
     let cols = (n as f64).sqrt().ceil() as usize;

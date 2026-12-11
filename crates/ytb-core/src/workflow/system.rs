@@ -64,7 +64,7 @@ pub async fn settings_get(db: &Db, key: &str) -> Result<Option<String>, Workflow
     run_db(db, move |db| Ok(db.setting_get(&key_owned)?)).await
 }
 
-/// 設定値の保存と副作用適用（API キー即時ホットリロード・PiP アスペクト追従即時反映・
+/// 設定値の保存と副作用適用（API キー即時ホットリロード・先読み条件変更時の再評価・
 /// 秘匿設定を空文字へ伏せた `settings://changed` 送出）。
 pub async fn settings_set(
     db: &Db,

@@ -471,7 +471,7 @@ impl PlayerManager {
     }
 
     /// `/settings` 全体画質保存を個別画質未指定インスタンスへ適用する。
-    /// `explicit_format` をラッチせず PiP 専用画質設定を尊重する（仕様決定 X）。
+    /// `explicit_format` をラッチせず全体画質をそのまま反映する（仕様決定 X）。
     pub async fn apply_global_quality(
         &self,
         instance_id: u32,
