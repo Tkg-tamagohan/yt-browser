@@ -2547,6 +2547,24 @@ mod tests {
         assert!(plan2.validation_errors.is_empty());
         assert_eq!(plan2.ops[0].db_key, "pip.geometry");
         assert_eq!(plan2.ops[0].write_value, DEFAULT_PIP_GEOMETRY);
+
+        // 旧 DB に廃止 3 キーが残存していてもロード・差分判定・保存計画にエラーや不要差分が出ないこと
+        let mut legacy_vals = HashMap::new();
+        legacy_vals.insert("pip.default".to_string(), Some("off".to_string()));
+        legacy_vals.insert("pip.fit_aspect".to_string(), Some("off".to_string()));
+        legacy_vals.insert(
+            "pip.quality.format".to_string(),
+            Some("bv*[height<=480]+ba/b".to_string()),
+        );
+        legacy_vals.insert(
+            "pip.geometry".to_string(),
+            Some("640x360-20-20".to_string()),
+        );
+        let parsed_legacy = parse_settings_form_state(&legacy_vals);
+        assert_eq!(parsed_legacy.pip_geometry, "640x360-20-20");
+        let legacy_plan = build_save_plan(&parsed_legacy, &parsed_legacy);
+        assert!(legacy_plan.validation_errors.is_empty());
+        assert!(legacy_plan.ops.is_empty());
     }
 
     /// ST-13: 節検索フィルタが日本語・英語・`extra_labels`・大小無視・0 件・全 20 節を正しく判定する。

@@ -24,7 +24,7 @@ use crate::hdr::{
 use crate::hdr::{SurfaceCapabilitiesInfo, SurfaceFormatCapability};
 use crate::model::{due_frame_tolerance, TimedYuv420Frame};
 use crate::overlay::{
-    hit_test_window, title_bar_height_px, HitZone, ResizeEdge, TitleBarButton,
+    hit_test_window, is_pos_in_window, title_bar_height_px, HitZone, ResizeEdge, TitleBarButton,
     TitleBarOverlayCache, TitleBarVisualKey, RIGHT_CLICK_SLOP_LOGICAL, TITLE_BAR_HEIGHT_LOGICAL,
 };
 #[cfg(not(windows))]
@@ -183,6 +183,7 @@ pub struct WindowPlaybackLink {
     state: Mutex<WindowPlaybackState>,
     window_control: Mutex<WindowControlState>,
     window_control_revision: AtomicU64,
+    geometry_revision: AtomicU64,
     media_title: Mutex<Option<String>>,
     window_id: Mutex<Option<u64>>,
     window_mode: AtomicBool,
@@ -210,6 +211,7 @@ impl WindowPlaybackLink {
             }),
             window_control: Mutex::new(WindowControlState::default()),
             window_control_revision: AtomicU64::new(0),
+            geometry_revision: AtomicU64::new(0),
             media_title: Mutex::new(None),
             window_id: Mutex::new(None),
             window_mode: AtomicBool::new(false),
@@ -570,12 +572,17 @@ impl WindowPlaybackLink {
 
     pub fn configure_window_control(&self, state: WindowControlState) {
         *self.window_control.lock().expect("window control poisoned") = state;
+        self.geometry_revision.fetch_add(1, Ordering::AcqRel);
         self.window_control_revision.fetch_add(1, Ordering::AcqRel);
         self.notify_wake();
     }
 
     pub fn window_control_revision(&self) -> u64 {
         self.window_control_revision.load(Ordering::Acquire)
+    }
+
+    pub fn geometry_revision(&self) -> u64 {
+        self.geometry_revision.load(Ordering::Acquire)
     }
 
     fn bump_window_control_revision(&self) {
@@ -685,6 +692,7 @@ impl WindowPlaybackLink {
             .lock()
             .expect("window control poisoned")
             .geometry = geometry;
+        self.geometry_revision.fetch_add(1, Ordering::AcqRel);
         self.bump_window_control_revision();
     }
 
@@ -842,6 +850,7 @@ fn resolve_geometry_position(spec: GeometrySpec, monitor: &MonitorHandle) -> Phy
     )
 }
 
+#[cfg(windows)]
 fn apply_geometry_to_window(window: &Window, spec: GeometrySpec, monitor: Option<&MonitorHandle>) {
     let _ = window.request_inner_size(PhysicalSize::new(spec.width, spec.height));
     if spec.x.is_some() || spec.y.is_some() {
@@ -1090,6 +1099,49 @@ pub fn clamp_position_right_bottom(
     (x, y)
 }
 
+/// 非 Windows 環境の `WindowEvent::Resized` 用 DAR 補正寸法を算出する。
+///
+/// 変更された軸（水平辺のみ・垂直辺のみ・両軸同時）に応じて基準軸を選び、
+/// 最小短辺 `MIN_SHORT_EDGE_LOGICAL` および作業領域内接上限へクランプした `(cw, ch)` を返す。
+/// 既に DAR と上下限を満たす場合は `None` を返す。
+pub fn compute_non_windows_dar_corrected_size(
+    prev_size: Option<(u32, u32)>,
+    new_size: (u32, u32),
+    dar: f64,
+    scale_factor: f64,
+    work_area: Option<PixelRect>,
+) -> Option<(u32, u32)> {
+    if new_size.0 == 0 || new_size.1 == 0 {
+        return None;
+    }
+    let dar = sanitize_dar(dar);
+    let (min_h, max_h) = dar_client_height_bounds(dar, scale_factor, work_area, (0, 0));
+    let expected_w = (f64::from(new_size.1) * dar).round().max(1.0) as u32;
+    let h_f = f64::from(new_size.1);
+    let within_bounds = h_f + 1.0 >= min_h && h_f - 1.0 <= max_h;
+    if expected_w.abs_diff(new_size.0) <= 2 && within_bounds {
+        return None;
+    }
+    let raw_ch = match prev_size {
+        Some((pw, ph)) => {
+            let dw = new_size.0.abs_diff(pw);
+            let dh = new_size.1.abs_diff(ph);
+            if dw > 0 && dh == 0 {
+                f64::from(new_size.0) / dar
+            } else if dh > 0 && dw == 0 {
+                f64::from(new_size.1)
+            } else {
+                (f64::from(new_size.0) * dar + f64::from(new_size.1)) / (dar * dar + 1.0)
+            }
+        }
+        None => (f64::from(new_size.0) * dar + f64::from(new_size.1)) / (dar * dar + 1.0),
+    };
+    let ch = raw_ch.clamp(min_h, max_h);
+    let cw = (ch * dar).round().max(1.0) as u32;
+    let ch = ch.round().max(1.0) as u32;
+    ((cw, ch) != new_size).then_some((cw, ch))
+}
+
 /// 右クリック一時停止の押下〜解放状態機械（タイトルバー抑止・5 px スロップ判定）。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RightClickPauseTracker {
@@ -1102,6 +1154,15 @@ impl RightClickPauseTracker {
             self.press_origin_logical = Some(pos_logical);
         } else {
             self.press_origin_logical = None;
+        }
+    }
+
+    pub fn on_move(&mut self, pos_logical: (f64, f64)) {
+        if let Some(origin) = self.press_origin_logical {
+            if (pos_logical.0 - origin.0).hypot(pos_logical.1 - origin.1) > RIGHT_CLICK_SLOP_LOGICAL
+            {
+                self.press_origin_logical = None;
+            }
         }
     }
 
@@ -1328,9 +1389,9 @@ struct PlayerWindowApp {
     screen_index: Option<usize>,
     applied_window_state: Option<WindowControlState>,
     pending_mode_change: Option<Instant>,
-    /// 全画面・最大化中に保留された geometry を通常窓復帰後へ適用するため、
-    /// 実際に適用済みの geometry だけを独立して記録する。
-    applied_geometry: Option<Option<String>>,
+    /// 全画面・最大化中に保留された geometry を通常窓復帰後へ適用し、
+    /// 同一文字列の再整列（Tile）も確実に再適用するため、適用済みの geometry 世代番号を記録する。
+    applied_geometry_revision: Option<u64>,
     modifiers: ModifiersState,
     timer_resolution: PlaybackTimerResolution,
     pending_resize: Option<(u32, u32)>,
@@ -1350,8 +1411,12 @@ struct PlayerWindowApp {
     pre_fullscreen_pos: Option<PhysicalPosition<i32>>,
     #[cfg(windows)]
     active_drag: Option<ActiveWindowDrag>,
+    #[cfg(windows)]
+    button_capture_active: bool,
     #[cfg(not(windows))]
-    correcting_dar_resize: bool,
+    last_inner_size: Option<(u32, u32)>,
+    #[cfg(not(windows))]
+    pending_dar_correction: Option<(u32, u32)>,
 }
 
 #[cfg(windows)]
@@ -1426,7 +1491,7 @@ impl PlayerWindowApp {
             screen_index,
             applied_window_state: None,
             pending_mode_change: None,
-            applied_geometry: None,
+            applied_geometry_revision: None,
             modifiers: ModifiersState::empty(),
             timer_resolution: PlaybackTimerResolution::default(),
             pending_resize: None,
@@ -1446,8 +1511,12 @@ impl PlayerWindowApp {
             pre_fullscreen_pos: None,
             #[cfg(windows)]
             active_drag: None,
+            #[cfg(windows)]
+            button_capture_active: false,
             #[cfg(not(windows))]
-            correcting_dar_resize: false,
+            last_inner_size: None,
+            #[cfg(not(windows))]
+            pending_dar_correction: None,
         }
     }
 
@@ -1592,6 +1661,80 @@ impl PlayerWindowApp {
         }
     }
 
+    fn release_button_capture(&mut self) {
+        #[cfg(windows)]
+        if self.button_capture_active {
+            self.button_capture_active = false;
+            win32_release_capture();
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn request_programmatic_inner_size(&mut self, window: &Window, cw: u32, ch: u32) {
+        let target = PhysicalSize::new(cw.max(1), ch.max(1));
+        if window.inner_size() == target {
+            self.pending_dar_correction = None;
+            self.last_inner_size = Some((target.width, target.height));
+            return;
+        }
+        match window.request_inner_size(target) {
+            Some(actual) => {
+                self.pending_dar_correction = None;
+                self.last_inner_size = Some((actual.width, actual.height));
+            }
+            None => {
+                self.pending_dar_correction = Some((target.width, target.height));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn sync_hover_from_win32_cursor(&mut self, window: &Window) {
+        let Some((cx, cy)) = win32_cursor_pos() else {
+            return;
+        };
+        let Ok(inner_pos) = window.inner_position() else {
+            return;
+        };
+        let scale = sanitize_scale(window.scale_factor());
+        let inner = window.inner_size();
+        let win_size_logical = (
+            f64::from(inner.width) / scale,
+            f64::from(inner.height) / scale,
+        );
+        let pos_logical = (
+            f64::from(cx - inner_pos.x) / scale,
+            f64::from(cy - inner_pos.y) / scale,
+        );
+        let in_window = is_pos_in_window(pos_logical, win_size_logical);
+        self.last_cursor_logical = in_window.then_some(pos_logical);
+        let state = self.link.window_control_state();
+        let in_title_bar = in_window && pos_logical.1 <= TITLE_BAR_HEIGHT_LOGICAL;
+        let want_visible = in_title_bar || self.pressed_button.is_some();
+        let hit = if in_window {
+            hit_test_window(
+                pos_logical,
+                win_size_logical,
+                want_visible,
+                state.fullscreen,
+                state.maximized,
+            )
+        } else {
+            HitZone::VideoCanvas
+        };
+        window.set_cursor(if in_window {
+            cursor_icon_for_hit(hit)
+        } else {
+            CursorIcon::Default
+        });
+        self.overlay_visible = want_visible;
+        self.hovered_button = match hit {
+            HitZone::TitleBarButton(button) if in_window => Some(button),
+            _ => None,
+        };
+        self.request_overlay_repaint_if_changed();
+    }
+
     fn end_active_drag(&mut self, update_reference_area: bool) {
         #[cfg(windows)]
         {
@@ -1660,9 +1803,8 @@ impl PlayerWindowApp {
         }
 
         #[cfg(not(windows))]
-        {
-            self.correcting_dar_resize = true;
-        }
+        self.request_programmatic_inner_size(window, cw, ch);
+        #[cfg(windows)]
         let _ = window.request_inner_size(PhysicalSize::new(cw, ch));
         if let Some((x, y)) = target_pos {
             window.set_outer_position(PhysicalPosition::new(x, y));
@@ -1787,6 +1929,10 @@ impl PlayerWindowApp {
         self.window = Some(Arc::clone(&window));
         self.apply_window_state(event_loop);
         let init_inner = window.inner_size();
+        #[cfg(not(windows))]
+        if init_inner.width > 0 && init_inner.height > 0 {
+            self.last_inner_size = Some((init_inner.width, init_inner.height));
+        }
         if let Some(spec) = initial_spec {
             self.reference_area_px = f64::from(spec.width.max(1)) * f64::from(spec.height.max(1));
         } else if init_inner.width > 0 && init_inner.height > 0 {
@@ -1836,6 +1982,7 @@ impl PlayerWindowApp {
             return;
         };
         let control_revision = self.link.window_control_revision();
+        let geometry_revision = self.link.geometry_revision();
         let desired = self.link.window_control_state();
         let previous = self.applied_window_state.clone().unwrap_or_default();
         let screen_index = self.screen_index;
@@ -1886,10 +2033,11 @@ impl PlayerWindowApp {
             window.set_decorations(desired.border);
         }
         // geometry は全画面・最大化中に変更されることがある。その場合は実ウィンドウへ
-        // 適用せず、通常窓へ戻った時点で保留分を適用する。空 geometry は指定解除であり、
-        // ytb-player の既定配置（640x360 の中央）へ戻す。
+        // 適用せず、通常窓へ戻った時点で保留分を適用する。また同一文字列の再整列（Tile）も
+        // 手動移動・リサイズ後に確実に再適用するため、文字列比較ではなく世代番号で判定する。
+        // 空 geometry は指定解除であり、ytb-player の既定配置（640x360 の中央）へ戻す。
         let mut applied_new_geometry = false;
-        if self.applied_geometry != Some(desired.geometry.clone())
+        if self.applied_geometry_revision != Some(geometry_revision)
             && !desired.fullscreen
             && !desired.maximized
         {
@@ -1898,6 +2046,18 @@ impl PlayerWindowApp {
                     if let Ok(Some(spec)) = parse_geometry(value) {
                         let monitor =
                             select_geometry_monitor(event_loop, &window, self.screen_index);
+                        #[cfg(not(windows))]
+                        {
+                            self.request_programmatic_inner_size(&window, spec.width, spec.height);
+                            if spec.x.is_some() || spec.y.is_some() {
+                                if let Some(monitor) = monitor.as_ref() {
+                                    window.set_outer_position(resolve_geometry_position(
+                                        spec, monitor,
+                                    ));
+                                }
+                            }
+                        }
+                        #[cfg(windows)]
                         apply_geometry_to_window(&window, spec, monitor.as_ref());
                         self.reference_area_px =
                             f64::from(spec.width.max(1)) * f64::from(spec.height.max(1));
@@ -1911,6 +2071,9 @@ impl PlayerWindowApp {
                         y: None,
                     };
                     let monitor = select_geometry_monitor(event_loop, &window, self.screen_index);
+                    #[cfg(not(windows))]
+                    self.request_programmatic_inner_size(&window, spec.width, spec.height);
+                    #[cfg(windows)]
                     let _ = window.request_inner_size(PhysicalSize::new(spec.width, spec.height));
                     if let Some(monitor) = monitor.as_ref() {
                         window.set_outer_position(resolve_geometry_position(spec, monitor));
@@ -1918,7 +2081,7 @@ impl PlayerWindowApp {
                     self.reference_area_px = f64::from(spec.width) * f64::from(spec.height);
                 }
             }
-            self.applied_geometry = Some(desired.geometry.clone());
+            self.applied_geometry_revision = Some(geometry_revision);
             applied_new_geometry = true;
         }
         // フルスクリーン解除時は pre_fullscreen_pos と (reference_area_px, current_dar) へ復帰させる。
@@ -2547,14 +2710,17 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
         match event {
             WindowEvent::CloseRequested => {
                 self.end_active_drag(false);
+                self.release_button_capture();
                 self.link.request_shutdown();
                 event_loop.exit();
             }
             WindowEvent::Destroyed => {
                 self.end_active_drag(false);
+                self.release_button_capture();
             }
             WindowEvent::Focused(false) => {
                 self.end_active_drag(false);
+                self.release_button_capture();
                 self.pressed_button = None;
                 self.hovered_button = None;
                 self.right_click_tracker.cancel();
@@ -2576,27 +2742,35 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
                     #[cfg(not(windows))]
                     {
                         let state = self.link.window_control_state();
-                        if self.correcting_dar_resize {
-                            self.correcting_dar_resize = false;
-                        } else if !state.fullscreen && !state.maximized {
-                            let dar = self.current_dar();
-                            let expected_w = (f64::from(size.height) * dar).round() as u32;
-                            if expected_w.abs_diff(size.width) > 2 {
-                                if let Some(window) = self.window.as_ref() {
+                        let matched_pending = self.pending_dar_correction.is_some_and(|exp| {
+                            exp.0.abs_diff(size.width) <= 2 && exp.1.abs_diff(size.height) <= 2
+                        });
+                        if matched_pending {
+                            self.pending_dar_correction = None;
+                            self.last_inner_size = Some((size.width, size.height));
+                        } else {
+                            self.pending_dar_correction = None;
+                            let prev_size = self.last_inner_size;
+                            self.last_inner_size = Some((size.width, size.height));
+                            if !state.fullscreen && !state.maximized {
+                                let dar = self.current_dar();
+                                if let Some(window) = self.window.clone() {
                                     let scale = sanitize_scale(window.scale_factor());
-                                    let work_area = self.current_work_area(window);
-                                    let (min_h, max_h) =
-                                        dar_client_height_bounds(dar, scale, work_area, (0, 0));
-                                    let ch = f64::from(size.height).clamp(min_h, max_h);
-                                    let cw = (ch * dar).round().max(1.0) as u32;
-                                    let ch = ch.round().max(1.0) as u32;
-                                    self.correcting_dar_resize = true;
-                                    let _ = window.request_inner_size(PhysicalSize::new(cw, ch));
-                                    self.reference_area_px = f64::from(cw) * f64::from(ch);
+                                    let work_area = self.current_work_area(&window);
+                                    if let Some((cw, ch)) = compute_non_windows_dar_corrected_size(
+                                        prev_size,
+                                        (size.width, size.height),
+                                        dar,
+                                        scale,
+                                        work_area,
+                                    ) {
+                                        self.request_programmatic_inner_size(&window, cw, ch);
+                                        self.reference_area_px = f64::from(cw) * f64::from(ch);
+                                    } else {
+                                        self.reference_area_px =
+                                            f64::from(size.width) * f64::from(size.height);
+                                    }
                                 }
-                            } else {
-                                self.reference_area_px =
-                                    f64::from(size.width) * f64::from(size.height);
                             }
                         }
                     }
@@ -2672,21 +2846,31 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
                     f64::from(inner.height) / scale,
                 );
                 let pos_logical = (position.x / scale, position.y / scale);
-                self.last_cursor_logical = Some(pos_logical);
+                self.right_click_tracker.on_move(pos_logical);
+                let in_window = is_pos_in_window(pos_logical, win_size_logical);
+                self.last_cursor_logical = in_window.then_some(pos_logical);
                 let state = self.link.window_control_state();
-                let want_visible =
-                    pos_logical.1 <= TITLE_BAR_HEIGHT_LOGICAL || self.pressed_button.is_some();
-                let hit = hit_test_window(
-                    pos_logical,
-                    win_size_logical,
-                    want_visible,
-                    state.fullscreen,
-                    state.maximized,
-                );
-                window.set_cursor(cursor_icon_for_hit(hit));
+                let in_title_bar = in_window && pos_logical.1 <= TITLE_BAR_HEIGHT_LOGICAL;
+                let want_visible = in_title_bar || self.pressed_button.is_some();
+                let hit = if in_window {
+                    hit_test_window(
+                        pos_logical,
+                        win_size_logical,
+                        want_visible,
+                        state.fullscreen,
+                        state.maximized,
+                    )
+                } else {
+                    HitZone::VideoCanvas
+                };
+                window.set_cursor(if in_window {
+                    cursor_icon_for_hit(hit)
+                } else {
+                    CursorIcon::Default
+                });
                 self.overlay_visible = want_visible;
                 self.hovered_button = match hit {
-                    HitZone::TitleBarButton(button) => Some(button),
+                    HitZone::TitleBarButton(button) if in_window => Some(button),
                     _ => None,
                 };
                 self.request_overlay_repaint_if_changed();
@@ -2695,6 +2879,7 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
                 if self.is_dragging() {
                     return;
                 }
+                self.last_cursor_logical = None;
                 self.right_click_tracker.cancel();
                 self.hovered_button = None;
                 if self.pressed_button.is_none() {
@@ -2713,25 +2898,39 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
                     f64::from(inner.height) / scale,
                 );
                 let ctrl = self.link.window_control_state();
-                let pos_logical = self.last_cursor_logical.unwrap_or((-1.0, -1.0));
-                let hit = hit_test_window(
-                    pos_logical,
-                    win_size_logical,
-                    self.overlay_visible,
-                    ctrl.fullscreen,
-                    ctrl.maximized,
-                );
+                let in_window_pos = self
+                    .last_cursor_logical
+                    .filter(|&pos| is_pos_in_window(pos, win_size_logical));
+                let hit = in_window_pos.map(|pos| {
+                    hit_test_window(
+                        pos,
+                        win_size_logical,
+                        self.overlay_visible,
+                        ctrl.fullscreen,
+                        ctrl.maximized,
+                    )
+                });
 
                 match (button, state) {
                     (MouseButton::Left, ElementState::Pressed) => {
                         self.right_click_tracker.cancel();
+                        let Some(hit) = hit else {
+                            return;
+                        };
                         match hit {
                             HitZone::TitleBarButton(btn) => {
                                 self.pressed_button = Some(btn);
                                 self.hovered_button = Some(btn);
+                                #[cfg(windows)]
+                                if let Some(hwnd) = win32_hwnd(&window) {
+                                    win32_set_capture(hwnd);
+                                    self.button_capture_active = true;
+                                }
                                 self.request_overlay_repaint_if_changed();
                             }
                             HitZone::Resize(edge) => {
+                                self.pressed_button = None;
+                                self.release_button_capture();
                                 if !ctrl.fullscreen && !ctrl.maximized {
                                     #[cfg(windows)]
                                     if let (Some(hwnd), Some(start_cursor)) =
@@ -2768,6 +2967,8 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
                                 }
                             }
                             HitZone::TitleBarDrag | HitZone::VideoCanvas => {
+                                self.pressed_button = None;
+                                self.release_button_capture();
                                 if !ctrl.fullscreen && !ctrl.maximized {
                                     #[cfg(windows)]
                                     if let (Some(hwnd), Some(start_cursor)) =
@@ -2798,9 +2999,12 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
                     (MouseButton::Left, ElementState::Released) => {
                         if self.is_dragging() {
                             self.end_active_drag(true);
+                            #[cfg(windows)]
+                            self.sync_hover_from_win32_cursor(&window);
                         }
                         if let Some(pressed) = self.pressed_button.take() {
-                            if hit == HitZone::TitleBarButton(pressed) {
+                            self.release_button_capture();
+                            if hit == Some(HitZone::TitleBarButton(pressed)) {
                                 match pressed {
                                     TitleBarButton::Close => {
                                         self.end_active_drag(false);
@@ -2822,26 +3026,33 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
                                 }
                             }
                             self.overlay_visible =
-                                pos_logical.1 >= 0.0 && pos_logical.1 <= TITLE_BAR_HEIGHT_LOGICAL;
+                                in_window_pos.is_some_and(|pos| pos.1 <= TITLE_BAR_HEIGHT_LOGICAL);
                             self.hovered_button = match hit {
-                                HitZone::TitleBarButton(b) if self.overlay_visible => Some(b),
+                                Some(HitZone::TitleBarButton(b)) if self.overlay_visible => Some(b),
                                 _ => None,
                             };
                             self.request_overlay_repaint_if_changed();
                         }
                     }
                     (MouseButton::Right, ElementState::Pressed) => {
-                        self.right_click_tracker
-                            .on_press(hit, pos_logical, self.is_dragging());
+                        if let (Some(pos), Some(hit)) = (in_window_pos, hit) {
+                            self.right_click_tracker
+                                .on_press(hit, pos, self.is_dragging());
+                        } else {
+                            self.right_click_tracker.cancel();
+                        }
                     }
-                    (MouseButton::Right, ElementState::Released)
-                        if self.right_click_tracker.on_release(
-                            hit,
-                            pos_logical,
-                            self.is_dragging(),
-                        ) =>
-                    {
-                        self.link.push_input_event(WindowInputEvent::TogglePause);
+                    (MouseButton::Right, ElementState::Released) => {
+                        if let (Some(pos), Some(hit)) = (in_window_pos, hit) {
+                            if self
+                                .right_click_tracker
+                                .on_release(hit, pos, self.is_dragging())
+                            {
+                                self.link.push_input_event(WindowInputEvent::TogglePause);
+                            }
+                        } else {
+                            self.right_click_tracker.cancel();
+                        }
                     }
                     _ => {}
                 }
@@ -2951,6 +3162,7 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
 impl Drop for PlayerWindowApp {
     fn drop(&mut self) {
         self.end_active_drag(false);
+        self.release_button_capture();
     }
 }
 
@@ -3463,6 +3675,12 @@ mod tests {
         assert!(!tracker.on_release(HitZone::VideoCanvas, (200.0, 120.0), true));
         tracker.on_press(HitZone::VideoCanvas, (200.0, 120.0), false);
         assert!(!tracker.on_release(HitZone::VideoCanvas, (200.0, 120.0), true));
+
+        // 一度 5 px 超へ離れてから元位置付近へ戻した場合も抑止されること
+        tracker.on_press(HitZone::VideoCanvas, (200.0, 120.0), false);
+        tracker.on_move((220.0, 120.0));
+        tracker.on_move((201.0, 120.0));
+        assert!(!tracker.on_release(HitZone::VideoCanvas, (201.0, 120.0), false));
     }
 
     #[test]
@@ -3617,5 +3835,67 @@ mod tests {
         let rel_y_100 = (cursor.1 - pos_100.1) as f64 / 270.0;
         assert!((rel_x_100 - ratio_mid.0).abs() < 0.01);
         assert!((rel_y_100 - ratio_mid.1).abs() < 0.01);
+    }
+
+    #[test]
+    fn p11_aspect_002_non_windows_dar_correction_and_geometry_revision_reapply() {
+        let work = PixelRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let dar = 16.0 / 9.0;
+
+        // 水平辺ドラッグ（幅のみ変化）で幅基準に高さが追従し、元の幅へ戻されないこと
+        let east_drag = compute_non_windows_dar_corrected_size(
+            Some((480, 270)),
+            (640, 270),
+            dar,
+            1.0,
+            Some(work),
+        );
+        assert_eq!(east_drag, Some((640, 360)));
+
+        // 垂直辺ドラッグ（高さのみ変化）で高さ基準に幅が追従すること
+        let south_drag = compute_non_windows_dar_corrected_size(
+            Some((480, 270)),
+            (480, 360),
+            dar,
+            1.0,
+            Some(work),
+        );
+        assert_eq!(south_drag, Some((640, 360)));
+
+        // 既に DAR かつ上下限を満たす寸法は補正不要 (None)
+        assert_eq!(
+            compute_non_windows_dar_corrected_size(
+                Some((480, 270)),
+                (640, 360),
+                dar,
+                1.0,
+                Some(work)
+            ),
+            None
+        );
+
+        // 最小短辺 (160 px) を下回る縮小はクランプされること
+        let clamped_min = compute_non_windows_dar_corrected_size(
+            Some((480, 270)),
+            (100, 100),
+            dar,
+            1.0,
+            Some(work),
+        );
+        assert_eq!(clamped_min, Some((284, 160)));
+
+        // 同一 geometry 文字列の連続 set_geometry でも geometry_revision が増加し再整列 (Tile) が効くこと
+        let link = WindowPlaybackLink::new();
+        let rev0 = link.geometry_revision();
+        link.set_geometry(Some("960x540+0+270".to_string()));
+        let rev1 = link.geometry_revision();
+        link.set_geometry(Some("960x540+0+270".to_string()));
+        let rev2 = link.geometry_revision();
+        assert!(rev1 > rev0 && rev2 > rev1);
     }
 }

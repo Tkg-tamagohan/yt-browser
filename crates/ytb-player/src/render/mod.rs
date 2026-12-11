@@ -691,6 +691,80 @@ mod tests {
             "HDR scRGB の UI 基準白 203 nits は約 2.03 になること: ({sr}, {sg}, {sb})"
         );
 
+        // 4b) HDR HLG (output_kind = 3) での UI 基準白 203 nits 符号化検証
+        //     hlg_oetf(203 / 1000) ≈ 0.6969 -> 10-bit code ≈ 713 (許容誤差 ±8)
+        let hlg_opts = RenderColorOptions {
+            surface_output: Some(HdrSurfaceOutput::Hlg),
+            ..RenderColorOptions::default()
+        };
+        let (_, _, hlg_pixels) = renderer
+            .render_offscreen_with_overlay_for_test(
+                None,
+                &hlg_opts,
+                RenderTargetFormat::Rgb10a2Unorm,
+                64,
+                64,
+                Some(quad),
+                HdrSurfaceOutput::Hlg.shader_kind(),
+            )
+            .unwrap();
+        let hlg_packed = u32::from_le_bytes(hlg_pixels[top_idx..top_idx + 4].try_into().unwrap());
+        let hr10 = hlg_packed & 0x3ff;
+        let hg10 = (hlg_packed >> 10) & 0x3ff;
+        let hb10 = (hlg_packed >> 20) & 0x3ff;
+        assert!(
+            (705..=721).contains(&hr10)
+                && (705..=721).contains(&hg10)
+                && (705..=721).contains(&hb10),
+            "HDR HLG の UI 基準白 203 nits は 10bit HLG 約 713 になること: r={hr10}, g={hg10}, b={hb10}"
+        );
+
+        // 4c) 半透明アルファブレンド検証: 白映像上に 50% 黒バーを合成 -> 上帯が中間灰 (~128)、下帯は白 (~255)
+        let white_frame = Yuv420Frame::new_planar(
+            64,
+            64,
+            8,
+            1,
+            1,
+            false,
+            vec![235; 64 * 64],
+            vec![128; 32 * 32],
+            vec![128; 32 * 32],
+        );
+        let mut half_black_bar = vec![0_u8; 64 * 16 * 4];
+        for px in half_black_bar.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[0, 0, 0, 128]);
+        }
+        let half_quad = OverlayQuad {
+            width: 64,
+            height: 16,
+            rgba: &half_black_bar,
+            revision: 2,
+        };
+        let (_, _, blended) = renderer
+            .render_offscreen_with_overlay_for_test(
+                Some(&white_frame),
+                &sdr_opts,
+                RenderTargetFormat::Rgba8Unorm,
+                64,
+                64,
+                Some(half_quad),
+                0,
+            )
+            .unwrap();
+        assert!(
+            (115..=140).contains(&blended[top_idx])
+                && (115..=140).contains(&blended[top_idx + 1])
+                && (115..=140).contains(&blended[top_idx + 2]),
+            "50% アルファの黒オーバーレイが白背景と中間値へ合成されること: {:?}",
+            &blended[top_idx..top_idx + 4]
+        );
+        assert!(
+            blended[bot_idx] >= 245 && blended[bot_idx + 1] >= 245 && blended[bot_idx + 2] >= 245,
+            "オーバーレイ下部は白映像のまま維持されること: {:?}",
+            &blended[bot_idx..bot_idx + 4]
+        );
+
         // 5) screenshot-to-file が使う render_offscreen へはオーバーレイが一切混入しないこと
         let offscreen = renderer.render_offscreen(&black_frame).unwrap();
         assert!(

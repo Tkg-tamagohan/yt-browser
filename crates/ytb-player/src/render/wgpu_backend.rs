@@ -526,8 +526,8 @@ fn overlay_hlg_oetf(linear_val: f32) -> f32 {
 }
 
 @fragment
-fn fs_overlay_main(in: OverlayVertexOutput) -> @location(0) vec4<f32> {
-    let rgba = textureSample(overlay_tex, overlay_sampler, in.uv);
+fn fs_overlay_main(input: OverlayVertexOutput) -> @location(0) vec4<f32> {
+    let rgba = textureSample(overlay_tex, overlay_sampler, input.uv);
     let srgb = clamp(rgba.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
     if overlay_params.output_kind == 0u {
         return vec4<f32>(srgb, rgba.a);

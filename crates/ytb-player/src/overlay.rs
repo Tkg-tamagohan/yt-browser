@@ -187,10 +187,25 @@ pub fn compute_title_bar_layout(window_width_logical: f64) -> TitleBarLayout {
     }
 }
 
+/// 論理座標がウィンドウクライアント領域 `[0, w) x [0, h)` 内にあるか判定する。
+pub fn is_pos_in_window(pos_logical: (f64, f64), window_size_logical: (f64, f64)) -> bool {
+    let (x, y) = pos_logical;
+    let (w, h) = window_size_logical;
+    x.is_finite()
+        && y.is_finite()
+        && w.is_finite()
+        && h.is_finite()
+        && w > 0.0
+        && h > 0.0
+        && (0.0..w).contains(&x)
+        && (0.0..h).contains(&y)
+}
+
 /// 優先順 `Resize -> TitleBarButton -> TitleBarDrag -> VideoCanvas` で 4 ゾーンヒットテストを行う。
 ///
 /// 四隅リサイズ帯は外周（上 `6 px` / 左右下 `8 px`）上にある端から `14 px` 以内の L 字帯とし、
 /// `y = 6..30 px`・右余白 `8 px` に配置された `TitleBarButton` と重複しない。
+/// クライアント領域外（`x < 0`, `y < 0`, `x >= w`, `y >= h`）ではリサイズ帯やタイトルバーへ誤ヒットさせない。
 pub fn hit_test_window(
     pos_logical: (f64, f64),
     window_size_logical: (f64, f64),
@@ -198,12 +213,11 @@ pub fn hit_test_window(
     fullscreen: bool,
     maximized: bool,
 ) -> HitZone {
-    let (x, y) = pos_logical;
-    let (w, h) = window_size_logical;
-    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0
-    {
+    if !is_pos_in_window(pos_logical, window_size_logical) {
         return HitZone::VideoCanvas;
     }
+    let (x, y) = pos_logical;
+    let (w, h) = window_size_logical;
 
     // Zone 1: Resize（通常窓のみ。フルスクリーンおよび最大化時は無効）
     if !fullscreen && !maximized {
@@ -1159,6 +1173,22 @@ mod tests {
             hit_test_window((475.0, 265.0), size, false, false, true),
             HitZone::VideoCanvas
         );
+
+        // クライアント領域外の座標は Zone 1/2/3 に誤ヒットしないこと
+        for out_pos in [
+            (-1.0, -1.0),
+            (-5.0, 18.0),
+            (240.0, -2.0),
+            (480.0, 18.0),
+            (240.0, 270.0),
+        ] {
+            assert!(!is_pos_in_window(out_pos, size));
+            assert_eq!(
+                hit_test_window(out_pos, size, true, false, false),
+                HitZone::VideoCanvas,
+                "領域外座標 {out_pos:?} は Resize や TitleBar にヒットしないこと"
+            );
+        }
     }
 
     #[test]
