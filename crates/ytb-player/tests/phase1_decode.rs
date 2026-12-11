@@ -1,60 +1,11 @@
-use std::path::{Path, PathBuf};
+mod common;
+
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use common::{ffmpeg_executable, generate_sine};
 use ytb_player::decode::StreamingAudioDecodeHandle;
 use ytb_player::model::{AudioSpec, MediaInput};
-
-fn ffmpeg_executable() -> PathBuf {
-    let root = std::env::var("FFMPEG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../.ffmpeg-cache")
-                .join(host_key())
-                .join("ffmpeg")
-        });
-    let exe = if cfg!(windows) {
-        "ffmpeg.exe"
-    } else {
-        "ffmpeg"
-    };
-    root.join("bin").join(exe)
-}
-
-fn host_key() -> &'static str {
-    if cfg!(windows) {
-        "windows"
-    } else {
-        "linux"
-    }
-}
-
-fn generate_sine(path: &Path) {
-    let output = Command::new(ffmpeg_executable())
-        .args([
-            "-hide_banner",
-            "-v",
-            "error",
-            "-y",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=frequency=440:duration=0.25",
-            "-ar",
-            "48000",
-            "-ac",
-            "2",
-        ])
-        .arg(path)
-        .output()
-        .expect("ffmpeg を起動できること");
-    assert!(
-        output.status.success(),
-        "ffmpeg failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
 
 #[test]
 fn p1_dec_001_single_file_audio_is_decoded_to_interleaved_pcm() {

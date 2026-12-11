@@ -309,7 +309,9 @@ class TestCiChanges(unittest.TestCase):
         """SC-01: ytb-player のモジュール→結合テスト決定論的写像と実ファイル網羅。"""
         # 実リポジトリの全 src モジュール（*.rs および */mod.rs）と全結合テストが写像表で網羅されていること
         src_mods = {
-            p.stem for p in (REPO_ROOT / "crates/ytb-player/src").glob("*.rs")
+            p.stem
+            for p in (REPO_ROOT / "crates/ytb-player/src").glob("*.rs")
+            if not p.stem.endswith("_tests")
         } | {
             p.parent.name for p in (REPO_ROOT / "crates/ytb-player/src").glob("*/mod.rs")
         }
@@ -326,6 +328,17 @@ class TestCiChanges(unittest.TestCase):
         self.assertEqual(
             ci_changes.select_player_integration_tests(["crates/ytb-player/src/hdr.rs"]),
             ("phase7_hdr",),
+        )
+        self.assertEqual(
+            ci_changes.select_player_integration_tests(
+                ["crates/ytb-player/src/ffmpeg_tests.rs"]
+            ),
+            tuple(sorted(ci_changes.PLAYER_DOMAIN_TESTS["ffmpeg"])),
+        )
+        self.assertIsNone(
+            ci_changes.select_player_integration_tests(
+                ["crates/ytb-player/src/session_tests.rs"]
+            )
         )
         self.assertEqual(
             ci_changes.build_player_test_args(("phase7_hdr",)),

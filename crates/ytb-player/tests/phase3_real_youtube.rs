@@ -1,128 +1,36 @@
-use std::path::{Path, PathBuf};
+mod common;
+
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use common::{
+    connect_ipc, endpoint as ipc_endpoint, read_json_line_with_timeout,
+    send_request as send_command, wait_event_named, wait_response_with_limit, ChildGuard,
+};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
 
-struct ChildGuard(std::process::Child);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if self.0.try_wait().ok().flatten().is_none() {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-}
-
-fn endpoint(temp: &Path) -> PathBuf {
-    #[cfg(unix)]
-    {
-        temp.join("ytb-player-phase3-real.sock")
-    }
-    #[cfg(windows)]
-    {
-        let _ = temp;
-        PathBuf::from(format!(
-            r"\\.\pipe\ytb-player-phase3-real-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ))
-    }
-}
-
-#[cfg(unix)]
-async fn connect_ipc(path: &Path) -> tokio::net::UnixStream {
-    for _ in 0..200 {
-        if let Ok(stream) = tokio::net::UnixStream::connect(path).await {
-            return stream;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("IPC socket へ接続できません");
-}
-
-#[cfg(windows)]
-async fn connect_ipc(path: &Path) -> tokio::net::windows::named_pipe::NamedPipeClient {
-    use tokio::net::windows::named_pipe::ClientOptions;
-    for _ in 0..200 {
-        if let Ok(stream) = ClientOptions::new().open(path) {
-            return stream;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("IPC named pipe へ接続できません");
-}
-
-async fn send_command<W>(writer: &mut W, request_id: u64, command: Value)
-where
-    W: AsyncWrite + Unpin,
-{
-    let body = json!({"command": command, "request_id": request_id});
-    writer
-        .write_all((serde_json::to_string(&body).unwrap() + "\n").as_bytes())
-        .await
-        .unwrap();
-    writer.flush().await.unwrap();
-}
+const REAL_IPC_TIMEOUT: Duration = Duration::from_secs(30);
 
 async fn read_json_line<R>(reader: &mut R, events: &mut Vec<Value>) -> Value
 where
     R: AsyncBufReadExt + Unpin,
 {
-    let mut line = String::new();
-    let read = tokio::time::timeout(Duration::from_secs(30), reader.read_line(&mut line))
-        .await
-        .expect("IPC メッセージがタイムアウト")
-        .unwrap();
-    assert!(read > 0, "IPC 接続が閉じました");
-    let value: Value = serde_json::from_str(line.trim()).unwrap();
-    if value.get("event").is_some() {
-        events.push(value.clone());
-    }
-    value
+    read_json_line_with_timeout(reader, events, REAL_IPC_TIMEOUT).await
 }
 
 async fn wait_response<R>(reader: &mut R, events: &mut Vec<Value>, request_id: u64) -> Value
 where
     R: AsyncBufReadExt + Unpin,
 {
-    for _ in 0..300 {
-        let value = read_json_line(reader, events).await;
-        if value.get("request_id").and_then(Value::as_u64) == Some(request_id) {
-            return value;
-        }
-    }
-    panic!("request_id={request_id} の応答がありません");
+    wait_response_with_limit(reader, events, request_id, 300, REAL_IPC_TIMEOUT).await
 }
 
 async fn wait_event<R>(reader: &mut R, events: &mut Vec<Value>, event_name: &str) -> Value
 where
     R: AsyncBufReadExt + Unpin,
 {
-    if let Some(index) = events
-        .iter()
-        .position(|value| value.get("event").and_then(Value::as_str) == Some(event_name))
-    {
-        return events.remove(index);
-    }
-    for _ in 0..300 {
-        let value = read_json_line(reader, events).await;
-        if value.get("event").and_then(Value::as_str) == Some(event_name) {
-            if let Some(index) = events
-                .iter()
-                .rposition(|event| event.get("event").and_then(Value::as_str) == Some(event_name))
-            {
-                events.remove(index);
-            }
-            return value;
-        }
-    }
-    panic!("{event_name} event がありません");
+    wait_event_named(reader, events, event_name, 300, REAL_IPC_TIMEOUT).await
 }
 
 async fn wait_positions<R>(reader: &mut R, events: &mut Vec<Value>, count: usize) -> Vec<f64>
@@ -271,7 +179,7 @@ async fn p3_youtube_001_to_003_watch_url_separated_streams_and_quality_change() 
     } else {
         panic!("YOUTUBE_COOKIES_TXT または YOUTUBE_COOKIES_FILE が必要です");
     }
-    let endpoint = endpoint(temp.path());
+    let endpoint = ipc_endpoint(temp.path(), "phase3-real");
     let ytdlp = std::env::var("YT_DLP_PATH").unwrap_or_else(|_| "yt-dlp".to_string());
     let mut child = ChildGuard(
         Command::new(env!("CARGO_BIN_EXE_ytb-player"))

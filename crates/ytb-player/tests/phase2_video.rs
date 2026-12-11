@@ -1,112 +1,22 @@
-use std::path::{Path, PathBuf};
+mod common;
+
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use common::{
+    connect_ipc, endpoint as ipc_endpoint, generate_mp4_av, generate_webm_video,
+    read_json_line as read_ipc_json_line, send_command, wait_file_loaded,
+    wait_response as wait_response_collecting, wait_response_discarding as wait_response,
+    wait_until, ChildGuard,
+};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
 use ytb_player::ffmpeg::{probe_video_file, VideoPlaybackHandle};
 use ytb_player::render::render_yuv420_offscreen;
 
 static PLAYBACK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-struct ChildGuard(std::process::Child);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if self.0.try_wait().ok().flatten().is_none() {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-}
-
-fn ffmpeg_executable() -> PathBuf {
-    let root = std::env::var("FFMPEG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../.ffmpeg-cache")
-                .join(if cfg!(windows) { "windows" } else { "linux" })
-                .join("ffmpeg")
-        });
-    let exe = if cfg!(windows) {
-        "ffmpeg.exe"
-    } else {
-        "ffmpeg"
-    };
-    root.join("bin").join(exe)
-}
-
-fn run_ffmpeg(args: &[&str], output: &Path) {
-    let status = Command::new(ffmpeg_executable())
-        .args(["-hide_banner", "-v", "error", "-y"])
-        .args(args)
-        .arg(output)
-        .output()
-        .expect("ffmpeg を起動できること");
-    assert!(
-        status.status.success(),
-        "ffmpeg failed: {}",
-        String::from_utf8_lossy(&status.stderr)
-    );
-}
-
-fn generate_mp4_av(path: &Path) {
-    run_ffmpeg(
-        &[
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc2=size=64x48:rate=10:duration=1.2",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=frequency=440:duration=1.2",
-            "-shortest",
-            "-c:v",
-            "mpeg4",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:a",
-            "aac",
-            "-ar",
-            "48000",
-            "-ac",
-            "2",
-        ],
-        path,
-    );
-}
-
-fn generate_webm_video(path: &Path) {
-    run_ffmpeg(
-        &[
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc2=size=64x48:rate=10:duration=1.0",
-            "-c:v",
-            "libvpx",
-            "-pix_fmt",
-            "yuv420p",
-            "-b:v",
-            "100k",
-        ],
-        path,
-    );
-}
-
-fn wait_until(mut condition: impl FnMut() -> bool, message: &str) {
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while Instant::now() < deadline {
-        if condition() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    panic!("{message}");
-}
 
 #[test]
 fn p2_dec_001_mp4_video_is_decoded_to_timed_yuv420_frames() {
@@ -267,139 +177,11 @@ fn p2_seek_003_seek_past_end_keeps_final_video_frame() {
     playback.stop();
 }
 
-fn endpoint(temp: &Path) -> PathBuf {
-    #[cfg(unix)]
-    {
-        temp.join("ytb-player-phase2-test.sock")
-    }
-    #[cfg(windows)]
-    {
-        let _ = temp;
-        PathBuf::from(format!(
-            r"\\.\pipe\ytb-player-phase2-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ))
-    }
-}
-
-#[cfg(unix)]
-async fn connect_ipc(path: &Path) -> tokio::net::UnixStream {
-    for _ in 0..200 {
-        if let Ok(stream) = tokio::net::UnixStream::connect(path).await {
-            return stream;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("IPC socket へ接続できません");
-}
-
-#[cfg(windows)]
-async fn connect_ipc(path: &Path) -> tokio::net::windows::named_pipe::NamedPipeClient {
-    use tokio::net::windows::named_pipe::ClientOptions;
-    for _ in 0..200 {
-        if let Ok(stream) = ClientOptions::new().open(path) {
-            return stream;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("IPC named pipe へ接続できません");
-}
-
-async fn send_command<W>(writer: &mut W, command: Value)
-where
-    W: AsyncWrite + Unpin,
-{
-    writer
-        .write_all((serde_json::to_string(&command).unwrap() + "\n").as_bytes())
-        .await
-        .unwrap();
-    writer.flush().await.unwrap();
-}
-
-async fn wait_response<R>(reader: &mut R, request_id: u64) -> Value
+async fn read_json_line<R>(reader: &mut R, events: &mut Vec<Value>, _timeout_message: &str) -> Value
 where
     R: AsyncBufReadExt + Unpin,
 {
-    for _ in 0..100 {
-        let mut line = String::new();
-        let read = tokio::time::timeout(Duration::from_secs(4), reader.read_line(&mut line))
-            .await
-            .expect("IPC 応答がタイムアウト")
-            .unwrap();
-        assert!(read > 0, "IPC 接続が閉じました");
-        let value: Value = serde_json::from_str(line.trim()).unwrap();
-        if value.get("request_id").and_then(Value::as_u64) == Some(request_id) {
-            return value;
-        }
-    }
-    panic!("request_id={request_id} の応答がありません");
-}
-
-async fn wait_file_loaded<R>(reader: &mut R, events: &mut Vec<Value>)
-where
-    R: AsyncBufReadExt + Unpin,
-{
-    if let Some(index) = events
-        .iter()
-        .position(|value| value.get("event").and_then(Value::as_str) == Some("file-loaded"))
-    {
-        events.remove(index);
-        return;
-    }
-    for _ in 0..100 {
-        let mut line = String::new();
-        let read = tokio::time::timeout(Duration::from_secs(4), reader.read_line(&mut line))
-            .await
-            .expect("IPC event がタイムアウト")
-            .unwrap();
-        assert!(read > 0, "IPC 接続が閉じました");
-        let value: Value = serde_json::from_str(line.trim()).unwrap();
-        if value.get("event").and_then(Value::as_str) == Some("file-loaded") {
-            return;
-        }
-        if value.get("event").is_some() {
-            events.push(value);
-        }
-    }
-    panic!("file-loaded event がありません");
-}
-
-async fn read_json_line<R>(reader: &mut R, events: &mut Vec<Value>, timeout_message: &str) -> Value
-where
-    R: AsyncBufReadExt + Unpin,
-{
-    let mut line = String::new();
-    let read = tokio::time::timeout(Duration::from_secs(4), reader.read_line(&mut line))
-        .await
-        .expect(timeout_message)
-        .unwrap();
-    assert!(read > 0, "IPC 接続が閉じました");
-    let value: Value = serde_json::from_str(line.trim()).unwrap();
-    if value.get("event").is_some() {
-        events.push(value.clone());
-    }
-    value
-}
-
-async fn wait_response_collecting<R>(
-    reader: &mut R,
-    events: &mut Vec<Value>,
-    request_id: u64,
-) -> Value
-where
-    R: AsyncBufReadExt + Unpin,
-{
-    for _ in 0..100 {
-        let value = read_json_line(reader, events, "IPC 応答がタイムアウト").await;
-        if value.get("request_id").and_then(Value::as_u64) == Some(request_id) {
-            return value;
-        }
-    }
-    panic!("request_id={request_id} の応答がありません");
+    read_ipc_json_line(reader, events).await
 }
 
 async fn wait_time_pos_event<R>(
@@ -690,7 +472,7 @@ async fn p2_ipc_001_video_params_and_absolute_seek_are_available_over_ipc() {
     generate_mp4_av(&media);
     let video_only = temp.path().join("video-only.webm");
     generate_webm_video(&video_only);
-    let endpoint = endpoint(temp.path());
+    let endpoint = ipc_endpoint(temp.path(), "phase2-test");
     let mut child = ChildGuard(
         Command::new(env!("CARGO_BIN_EXE_ytb-player"))
             .arg("--idle=yes")

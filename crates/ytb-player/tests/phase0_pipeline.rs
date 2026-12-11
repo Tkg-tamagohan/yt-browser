@@ -1,62 +1,9 @@
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod common;
 
+use common::generate_color_pattern;
 use ytb_player::ffmpeg::decode_first_yuv420_frame;
 use ytb_player::model::Yuv420Frame;
 use ytb_player::render::render_yuv420_offscreen;
-
-fn ffmpeg_executable() -> PathBuf {
-    let root = std::env::var("FFMPEG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../.ffmpeg-cache")
-                .join(host_key())
-                .join("ffmpeg")
-        });
-    let exe = if cfg!(windows) {
-        "ffmpeg.exe"
-    } else {
-        "ffmpeg"
-    };
-    root.join("bin").join(exe)
-}
-
-fn host_key() -> &'static str {
-    if cfg!(windows) {
-        "windows"
-    } else {
-        "linux"
-    }
-}
-
-fn generate_color_pattern(path: &Path) {
-    let output = Command::new(ffmpeg_executable())
-        .args([
-            "-hide_banner",
-            "-v",
-            "error",
-            "-y",
-            "-f",
-            "lavfi",
-            "-i",
-            "smptebars=size=64x64:rate=1",
-            "-frames:v",
-            "1",
-            "-c:v",
-            "mpeg4",
-            "-pix_fmt",
-            "yuv420p",
-        ])
-        .arg(path)
-        .output()
-        .expect("ffmpeg を起動できること");
-    assert!(
-        output.status.success(),
-        "ffmpeg failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
 
 fn reference_bt601_limited(y: f32, u: f32, v: f32) -> [u8; 3] {
     let yy = (y * 255.0 - 16.0) / 219.0;
