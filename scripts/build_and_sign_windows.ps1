@@ -8,17 +8,24 @@ release.yml の Windows GPUI ビルド・Authenticode 署名・NSIS パッケー
 PFX の証明書数と秘密鍵有無をメモリ上（EphemeralKeySet）で事前検証してから Cert:\CurrentUser\My へ
 非エクスポートでインポートする。ビルド開始前に PFX ファイルと PFX Secrets 環境変数を破棄し、
 1) cargo build --release --locked -p ytb-gpui --bin yt-browser
-2) yt-browser.exe の Authenticode 署名（app キャプチャ）
-3) makensis による NSIS インストーラ生成（!uninstfinalize によるアンインストーラ署名・uninstaller キャプチャ）
-4) *-setup.exe の Authenticode 署名
-5) verify_windows_signature.ps1 による 3 点（app / uninstaller / *-setup.exe）一括検証
-6) sign_minisign.ps1 による既存 TAURI_SIGNING_PRIVATE_KEY 互換の *-setup.exe.sig 生成
+2) cargo build --release --locked -p ytb-player --bin ytb-player
+3) prepare_windows_licenses.py による $INSTDIR\licenses\ 同梱文書群生成と FFmpeg 共有 DLL 非署名確認
+4) yt-browser.exe の Authenticode 署名（app キャプチャ）
+5) ytb-player.exe の Authenticode 署名（player キャプチャ）
+6) makensis による NSIS インストーラ生成（!uninstfinalize によるアンインストーラ署名・uninstaller キャプチャ）
+7) *-setup.exe の Authenticode 署名（setup 記録）
+8) verify_windows_signature.ps1 による 4 点（app / player / uninstaller / *-setup.exe）一括検証
+9) sign_minisign.ps1 による既存 TAURI_SIGNING_PRIVATE_KEY 互換の *-setup.exe.sig 生成
 を実行し、finally で証明書ストア・秘密環境変数・一時領域を確実に掃討する。
 #>
 param(
     [string]$MakensisPath = '',
 
     [string]$MinisignPath = '',
+
+    [string]$FfmpegDir = '',
+
+    [string]$PythonExe = '',
 
     [switch]$SkipCargoBuild,
 
@@ -56,6 +63,42 @@ function Resolve-Makensis {
         }
     }
     throw "makensis.exe が見つかりません（NSIS を導入するか -MakensisPath を指定してください）。"
+}
+
+function Resolve-PythonExe {
+    param([string]$ExplicitPath)
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
+        if (-not (Test-Path -LiteralPath $ExplicitPath -PathType Leaf)) {
+            throw "指定された PythonExe が見つかりません: $ExplicitPath"
+        }
+        return (Resolve-Path -LiteralPath $ExplicitPath).ProviderPath
+    }
+    foreach ($name in @('python.exe', 'python3.exe')) {
+        $cmd = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -ne $cmd -and -not [string]::IsNullOrWhiteSpace($cmd.Source)) {
+            return $cmd.Source
+        }
+    }
+    throw "python.exe が見つかりません（Python 3.10+ を導入するか -PythonExe を指定してください）。"
+}
+
+function Resolve-FfmpegRoot {
+    param(
+        [string]$ExplicitPath,
+        [Parameter(Mandatory = $true)]
+        [string]$RepoRoot
+    )
+    $candidate = if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
+        $ExplicitPath
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:FFMPEG_DIR)) {
+        $env:FFMPEG_DIR
+    } else {
+        Join-Path $RepoRoot '.ffmpeg-cache\windows\ffmpeg'
+    }
+    if (-not (Test-Path -LiteralPath $candidate -PathType Container)) {
+        throw "FFmpeg ルートディレクトリが見つかりません: $candidate (scripts/download_ffmpeg.py を先に実行してください)"
+    }
+    return (Resolve-Path -LiteralPath $candidate).ProviderPath
 }
 
 function Read-GpuiPackageVersion {
@@ -329,11 +372,49 @@ try {
     $signScript = Join-Path $repoRoot 'scripts\sign_windows.ps1'
     $verifyScript = Join-Path $repoRoot 'scripts\verify_windows_signature.ps1'
     $minisignScript = Join-Path $repoRoot 'scripts\sign_minisign.ps1'
+    $licenseScript = Join-Path $repoRoot 'scripts\prepare_windows_licenses.py'
     $nsiScript = Join-Path $repoRoot 'installer\yt-browser.nsi'
     $iconPath = Join-Path $repoRoot 'crates\ytb-gpui\assets\icon.ico'
     $gpuiCargoToml = Join-Path $repoRoot 'crates\ytb-gpui\Cargo.toml'
 
     $makensisExe = Resolve-Makensis -ExplicitPath $MakensisPath
+    $pythonPath = Resolve-PythonExe -ExplicitPath $PythonExe
+    $resolvedFfmpegDir = Resolve-FfmpegRoot -ExplicitPath $FfmpegDir -RepoRoot $repoRoot
+    $ffmpegBinDir = Join-Path $resolvedFfmpegDir 'bin'
+    $requiredFfmpegDlls = @(
+        'avcodec-63.dll',
+        'avformat-63.dll',
+        'avutil-61.dll',
+        'swresample-7.dll',
+        'swscale-10.dll'
+    )
+    foreach ($dllName in $requiredFfmpegDlls) {
+        $dllPath = Join-Path $ffmpegBinDir $dllName
+        if (-not (Test-Path -LiteralPath $dllPath -PathType Leaf)) {
+            throw "同梱対象の FFmpeg 共有 DLL が見つかりません: $dllPath"
+        }
+        $dllSig = Get-AuthenticodeSignature -FilePath $dllPath
+        if ($dllSig.Status -ne [System.Management.Automation.SignatureStatus]::NotSigned) {
+            throw "同梱対象の FFmpeg 共有 DLL は未改変・非署名である必要があります ($dllName : Status=$($dllSig.Status))"
+        }
+    }
+
+    $licensesDir = Join-Path $workDir 'licenses'
+    $prevPythonUtf8 = $env:PYTHONUTF8
+    try {
+        $env:PYTHONUTF8 = '1'
+        & $pythonPath $licenseScript --repo-root $repoRoot --ffmpeg-dir $resolvedFfmpegDir --output-dir $licensesDir
+        if ($LASTEXITCODE -ne 0) {
+            throw "prepare_windows_licenses.py が終了コード $LASTEXITCODE で失敗しました。"
+        }
+    } finally {
+        if ($null -eq $prevPythonUtf8) {
+            Remove-Item Env:PYTHONUTF8 -ErrorAction SilentlyContinue
+        } else {
+            $env:PYTHONUTF8 = $prevPythonUtf8
+        }
+    }
+
     $appVersion = Read-GpuiPackageVersion -CargoTomlPath $gpuiCargoToml
     $appViVersion = ConvertTo-FourPartVersion -Semver $appVersion
 
@@ -341,17 +422,39 @@ try {
     $env:CODE_SIGN_AUDIT_DIR = $auditDir
     $env:CODE_SIGN_CAPTURE_DIR = $captureDir
 
-    Write-Host "GPUI Windows ビルドと Authenticode 署名を開始します (Version=$appVersion, Thumbprint=$thumbprint)"
+    Write-Host "GPUI Windows ビルドと 4 点 Authenticode 署名を開始します (Version=$appVersion, Thumbprint=$thumbprint)"
     if (-not $SkipCargoBuild) {
         & cargo build --release --locked -p ytb-gpui --bin yt-browser
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build --release --locked -p ytb-gpui --bin yt-browser が終了コード $LASTEXITCODE で失敗しました。"
+        }
+
+        $prevFfmpegDirEnv = $env:FFMPEG_DIR
+        $prevPathEnv = $env:PATH
+        try {
+            $env:FFMPEG_DIR = $resolvedFfmpegDir
+            $env:PATH = "$ffmpegBinDir;$prevPathEnv"
+            & cargo build --release --locked -p ytb-player --bin ytb-player
+            if ($LASTEXITCODE -ne 0) {
+                throw "cargo build --release --locked -p ytb-player --bin ytb-player が終了コード $LASTEXITCODE で失敗しました。"
+            }
+        } finally {
+            if ($null -eq $prevFfmpegDirEnv) {
+                Remove-Item Env:FFMPEG_DIR -ErrorAction SilentlyContinue
+            } else {
+                $env:FFMPEG_DIR = $prevFfmpegDirEnv
+            }
+            $env:PATH = $prevPathEnv
         }
     }
 
     $appExe = Join-Path $repoRoot 'target\release\yt-browser.exe'
     if (-not (Test-Path -LiteralPath $appExe -PathType Leaf)) {
         throw "ビルド済みバイナリが見つかりません: $appExe"
+    }
+    $playerExe = Join-Path $repoRoot 'target\release\ytb-player.exe'
+    if (-not (Test-Path -LiteralPath $playerExe -PathType Leaf)) {
+        throw "ビルド済みメディアワーカーが見つかりません: $playerExe"
     }
 
     # 1. アプリ本体 yt-browser.exe へ Authenticode 署名（sign_windows.ps1 が app として捕捉）
@@ -360,7 +463,13 @@ try {
         throw "yt-browser.exe の Authenticode 署名が終了コード $LASTEXITCODE で失敗しました。"
     }
 
-    # 2. NSIS インストーラ生成（!uninstfinalize 経由で一時アンインストーラへ署名・捕捉）
+    # 2. メディアワーカー ytb-player.exe へ Authenticode 署名（sign_windows.ps1 が player として捕捉）
+    & $signScript -TargetFile $playerExe
+    if ($LASTEXITCODE -ne 0) {
+        throw "ytb-player.exe の Authenticode 署名が終了コード $LASTEXITCODE で失敗しました。"
+    }
+
+    # 3. NSIS インストーラ生成（!uninstfinalize 経由で一時アンインストーラへ署名・捕捉）
     $nsisDir = Join-Path $repoRoot 'target\release\bundle\nsis'
     New-Item -ItemType Directory -Path $nsisDir -Force | Out-Null
     Get-ChildItem -Path $nsisDir -Filter '*-setup.exe*' -File -ErrorAction SilentlyContinue | Remove-Item -Force
@@ -370,6 +479,9 @@ try {
         "/DAPP_VERSION=$appVersion" `
         "/DAPP_VI_VERSION=$appViVersion" `
         "/DAPP_EXE=$appExe" `
+        "/DPLAYER_EXE=$playerExe" `
+        "/DFFMPEG_BIN_DIR=$ffmpegBinDir" `
+        "/DLICENSES_DIR=$licensesDir" `
         "/DICON_PATH=$iconPath" `
         "/DOUT_FILE=$setupExe" `
         "/DSIGN_UNINST_SCRIPT=$signScript" `
@@ -381,7 +493,7 @@ try {
         throw "NSIS インストーラが生成されませんでした: $setupExe"
     }
 
-    # 3. 生成した *-setup.exe へ Authenticode 署名
+    # 4. 生成した *-setup.exe へ Authenticode 署名（setup として記録）
     & $signScript -TargetFile $setupExe
     if ($LASTEXITCODE -ne 0) {
         throw "NSIS セットアップの Authenticode 署名が終了コード $LASTEXITCODE で失敗しました。"
@@ -392,7 +504,7 @@ try {
         throw "NSIS インストーラが見つかりません: $nsisDir"
     }
 
-    # 4. 3 点監査検証（セットアップ exe + -AuditDir 経由の捕捉済み app / uninstaller）
+    # 5. 4 点監査検証（セットアップ exe + -AuditDir 経由の捕捉済み app / player / uninstaller）
     $verifyTargets = @($nsisExes | ForEach-Object { $_.FullName })
     $verifyArgs = @{
         TargetPaths        = $verifyTargets

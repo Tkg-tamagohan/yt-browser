@@ -1,6 +1,9 @@
 //! mpv 起動・IPC 接続確立の下請け。エンドポイント解決・ソケット待機・
 //! 失敗時の掃除・`loadfile ... replace` 送信をまとめる。
-use super::{IpcClient, IpcError, IpcEvent, MpvError};
+use super::{
+    socket_timeout_error_for, spawn_error_for, IpcClient, IpcError, IpcEvent, MpvError,
+    PlayerBackend,
+};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,18 +15,20 @@ use tokio::sync::mpsc;
 /// 失敗時は子プロセスを kill してソケット残骸を掃除してから返す。
 /// `observed` は `observe_property` に渡す (id, プロパティ名) の並び。
 pub(crate) async fn launch(
+    program: &Path,
+    backend: PlayerBackend,
     socket_path: &Path,
     args: &[String],
     observed: &[(u64, &str)],
 ) -> Result<(tokio::process::Child, IpcClient, mpsc::Receiver<IpcEvent>), MpvError> {
     let perf_start = crate::util::perf::enabled().then(Instant::now);
-    let mut mpv_cmd = tokio::process::Command::new("mpv");
+    let mut mpv_cmd = tokio::process::Command::new(program);
     mpv_cmd.args(args).kill_on_drop(true);
     #[cfg(windows)]
     mpv_cmd.creation_flags(crate::util::CREATE_NO_WINDOW);
-    let mut child = mpv_cmd.spawn().map_err(MpvError::Spawn)?;
+    let mut child = mpv_cmd.spawn().map_err(|e| spawn_error_for(backend, e))?;
 
-    if let Err(e) = wait_for_socket(socket_path, &mut child).await {
+    if let Err(e) = wait_for_socket(socket_path, &mut child, backend).await {
         cleanup_failed_spawn(&mut child, socket_path).await;
         return Err(e);
     }
@@ -176,6 +181,7 @@ pub(crate) fn ipc_endpoint(_socket_dir: &Path, instance_id: u32) -> PathBuf {
 pub(crate) async fn wait_for_socket(
     socket_path: &Path,
     child: &mut tokio::process::Child,
+    backend: PlayerBackend,
 ) -> Result<(), MpvError> {
     let deadline = Instant::now() + SOCKET_WAIT_TIMEOUT;
     let mut backoff = SOCKET_POLL_INITIAL;
@@ -184,13 +190,16 @@ pub(crate) async fn wait_for_socket(
             return Ok(());
         }
         if let Some(status) = child.try_wait().ok().flatten() {
-            return Err(MpvError::Spawn(std::io::Error::other(format!(
-                "mpv がソケット作成前に終了しました: {status}"
-            ))));
+            return Err(spawn_error_for(
+                backend,
+                std::io::Error::other(format!(
+                    "{backend} がソケット作成前に終了しました: {status}"
+                )),
+            ));
         }
         let now = Instant::now();
         if now >= deadline {
-            return Err(MpvError::SocketTimeout);
+            return Err(socket_timeout_error_for(backend));
         }
         let wait = backoff.min(deadline.saturating_duration_since(now));
         tokio::time::sleep(wait).await;
@@ -207,6 +216,7 @@ pub(crate) async fn wait_for_socket(
 pub(crate) async fn wait_for_socket(
     socket_path: &Path,
     child: &mut tokio::process::Child,
+    backend: PlayerBackend,
 ) -> Result<(), MpvError> {
     use tokio::net::windows::named_pipe::ClientOptions;
     const ERROR_FILE_NOT_FOUND: i32 = 2;
@@ -225,13 +235,14 @@ pub(crate) async fn wait_for_socket(
             Err(e) => return Err(MpvError::Ipc(IpcError::Io(e))),
         }
         if let Some(status) = child.try_wait().ok().flatten() {
-            return Err(MpvError::Spawn(std::io::Error::other(format!(
-                "mpv がパイプ作成前に終了しました: {status}"
-            ))));
+            return Err(spawn_error_for(
+                backend,
+                std::io::Error::other(format!("{backend} がパイプ作成前に終了しました: {status}")),
+            ));
         }
         let now = Instant::now();
         if now >= deadline {
-            return Err(MpvError::SocketTimeout);
+            return Err(socket_timeout_error_for(backend));
         }
         let wait = backoff.min(deadline.saturating_duration_since(now));
         tokio::time::sleep(wait).await;

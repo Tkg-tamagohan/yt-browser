@@ -98,8 +98,11 @@ pub const DEMUXER_MAX_BACK_BYTES_OPTIONS: &[&str; 6] =
 /// ライブ待機開始時アクションの選択肢。
 pub const LIVE_WAIT_ACTIONS: &[&str; 2] = &["play", "notify"];
 
-/// `/settings` で読み書きする全 38 設定キー（`src/lib/settings-save-logic.ts` 準拠 + GPUI 独自 `ui.font_family`）。
-pub const SETTING_KEYS: &[&str; 38] = &[
+/// 再生バックエンド（`player.backend`）の選択肢。
+pub const PLAYER_BACKEND_OPTIONS: &[&str; 2] = &["ytb-player", "mpv"];
+
+/// `/settings` で読み書きする全 39 設定キー（`src/lib/settings-save-logic.ts` 準拠 + GPUI 独自 `ui.font_family` + `player.backend`）。
+pub const SETTING_KEYS: &[&str; 39] = &[
     "quality.format",
     "sponsor.categories",
     "sponsor.show_segments",
@@ -118,6 +121,7 @@ pub const SETTING_KEYS: &[&str; 38] = &[
     "chat.popup_font_size",
     "chat.popup_opacity",
     "chat.popup_close_on_end",
+    "player.backend",
     "player.initial_speed",
     "player.initial_volume",
     "player.navigate_on_play",
@@ -289,11 +293,12 @@ pub const SETTINGS_SECTION_DEFS: &[SettingsSectionDef; 21] = &[
         id: SettingsSectionId::Player,
         label_keys: &[
             "settings.player.title",
+            "settings.player.backend",
             "settings.player.initialSpeed",
             "settings.player.initialVolume",
             "settings.player.navigateOnPlay",
         ],
-        extra_labels: &["player.navigate_on_play"],
+        extra_labels: &["player.backend", "player.navigate_on_play"],
     },
     SettingsSectionDef {
         id: SettingsSectionId::Pip,
@@ -517,6 +522,7 @@ pub struct SettingsFormState {
     pub chat_font_size: String,
     pub chat_opacity: String,
     pub chat_close_on_end: bool,
+    pub player_backend: String,
     pub initial_speed: String,
     pub initial_volume: String,
     pub window_screen: String,
@@ -566,6 +572,7 @@ pub fn default_settings_form_state() -> SettingsFormState {
         chat_font_size: String::new(),
         chat_opacity: String::new(),
         chat_close_on_end: true,
+        player_backend: "ytb-player".to_string(),
         initial_speed: String::new(),
         initial_volume: String::new(),
         window_screen: String::new(),
@@ -740,6 +747,9 @@ pub fn parse_settings_form_state(values: &HashMap<String, Option<String>>) -> Se
     }
     next.chat_close_on_end = parse_off_disabled_enabled(raw("chat.popup_close_on_end"));
 
+    next.player_backend = ytb_core::mpv::player_backend(raw("player.backend").map(str::to_string))
+        .as_str()
+        .to_string();
     next.initial_speed = parse_optional_finite_text(raw("player.initial_speed"));
     next.initial_volume = parse_optional_finite_text(raw("player.initial_volume"));
     next.navigate_on_play = parse_off_disabled_enabled(raw("player.navigate_on_play"));
@@ -1021,6 +1031,21 @@ pub fn diff_settings_form_state(
     }
 
     // 3. 再生（player.*）
+    push_trimmed(
+        &mut items,
+        "player.backend",
+        "settings.player.title",
+        "settings.player.backend",
+        &saved.player_backend,
+        &current.player_backend,
+        &|v, _| {
+            if v == "ytb-player" {
+                t(lang, "settings.player.backend.ytbPlayer").to_string()
+            } else {
+                t(lang, "settings.player.backend.mpv").to_string()
+            }
+        },
+    );
     push_trimmed(
         &mut items,
         "player.initial_speed",
@@ -1529,6 +1554,7 @@ pub enum CommittedField {
     ChatFontSize(String),
     ChatOpacity(String),
     ChatCloseOnEnd(bool),
+    PlayerBackend(String),
     InitialSpeed(String),
     InitialVolume(String),
     NavigateOnPlay(bool),
@@ -1773,6 +1799,16 @@ pub fn build_save_plan(saved: &SettingsFormState, form: &SettingsFormState) -> S
     }
 
     // 8. player.*
+    if form.player_backend != saved.player_backend {
+        let normalized = ytb_core::mpv::player_backend(Some(form.player_backend.clone()))
+            .as_str()
+            .to_string();
+        plan.ops.push(SettingsWriteOp {
+            db_key: "player.backend",
+            write_value: normalized.clone(),
+            committed: CommittedField::PlayerBackend(normalized),
+        });
+    }
     if normalize_optional_raw(&form.initial_speed) != normalize_optional_raw(&saved.initial_speed) {
         match validate_optional_range(&form.initial_speed, 0.25, 4.0) {
             RangeResult::Ok(v) => {
@@ -1996,6 +2032,7 @@ pub fn apply_committed_field(saved: &mut SettingsFormState, field: &CommittedFie
         CommittedField::ChatFontSize(v) => saved.chat_font_size = v.clone(),
         CommittedField::ChatOpacity(v) => saved.chat_opacity = v.clone(),
         CommittedField::ChatCloseOnEnd(v) => saved.chat_close_on_end = *v,
+        CommittedField::PlayerBackend(v) => saved.player_backend = v.clone(),
         CommittedField::InitialSpeed(v) => saved.initial_speed = v.clone(),
         CommittedField::InitialVolume(v) => saved.initial_volume = v.clone(),
         CommittedField::NavigateOnPlay(v) => saved.navigate_on_play = *v,
@@ -2202,7 +2239,7 @@ mod tests {
         assert_eq!(HWDEC_MODES.len(), 11);
         assert_eq!(DEMUXER_MAX_BYTES_OPTIONS.len(), 7);
         assert_eq!(DEMUXER_MAX_BACK_BYTES_OPTIONS.len(), 6);
-        assert_eq!(SETTING_KEYS.len(), 38);
+        assert_eq!(SETTING_KEYS.len(), 39);
 
         let def = default_settings_form_state();
         assert_eq!(def.selected, QUALITY_PRESETS[0].format);
@@ -2791,5 +2828,49 @@ mod tests {
         // 節検索で UI 節がヒットする
         assert!(filter_section_ids("UI フォント", Language::Ja).contains(&SettingsSectionId::Ui));
         assert!(filter_section_ids("ui.font_family", Language::En).contains(&SettingsSectionId::Ui));
+    }
+
+    #[test]
+    fn player_backend_setting_parse_diff_and_save_plan() {
+        for (raw_val, expected) in [
+            (None, "ytb-player"),
+            (Some("mpv"), "mpv"),
+            (Some(" MPV "), "mpv"),
+            (Some("ytb-player"), "ytb-player"),
+            (Some(" YTB-PLAYER "), "ytb-player"),
+            (Some("invalid"), "ytb-player"),
+            (Some(""), "ytb-player"),
+        ] {
+            let mut vals = HashMap::new();
+            vals.insert("player.backend".to_string(), raw_val.map(str::to_string));
+            assert_eq!(parse_settings_form_state(&vals).player_backend, expected);
+        }
+
+        let mut saved = default_settings_form_state();
+        assert_eq!(saved.player_backend, "ytb-player");
+        let mut form = saved.clone();
+        form.player_backend = "mpv".to_string();
+
+        let diffs_ja = diff_settings_form_state(&saved, &form, Language::Ja, &[]);
+        assert_eq!(diffs_ja.len(), 1);
+        assert_eq!(diffs_ja[0].id, "player.backend");
+
+        let plan = build_save_plan(&saved, &form);
+        assert!(plan.validation_errors.is_empty());
+        assert_eq!(plan.ops.len(), 1);
+        assert_eq!(plan.ops[0].db_key, "player.backend");
+        assert_eq!(plan.ops[0].write_value, "mpv");
+        assert_eq!(
+            plan.ops[0].committed,
+            CommittedField::PlayerBackend("mpv".to_string())
+        );
+
+        apply_committed_field(&mut saved, &plan.ops[0].committed);
+        assert_eq!(saved.player_backend, "mpv");
+        assert!(diff_settings_form_state(&saved, &form, Language::Ja, &[]).is_empty());
+
+        assert!(
+            filter_section_ids("player.backend", Language::En).contains(&SettingsSectionId::Player)
+        );
     }
 }

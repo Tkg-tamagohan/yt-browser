@@ -4,6 +4,8 @@
 //! バックエンドの差し替え面はこのモジュール内の関数群が担う
 //! （トレイト抽象化は導入を遅延。decision-records「Phase 5 で確定した事項」参照）。
 
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use thiserror::Error;
@@ -119,19 +121,15 @@ impl YtDlpResolver {
         Self { resource_dir }
     }
 
-    /// 利用する yt-dlp を解決する。見つからなければ None。
-    /// 戻り値は実行可能なパスまたは `yt-dlp`（PATH 解決名）。
-    pub async fn resolve(&self, db: &Db) -> Option<String> {
-        // 1. 設定による明示パス（Tokio ワーカースレッドの同期 DB ブロックを避ける）
-        let db_owned = db.clone();
-        if let Ok(Ok(Some(path))) =
-            tokio::task::spawn_blocking(move || db_owned.setting_get(SETTING_YTDLP_PATH)).await
-        {
-            if !path.is_empty() {
-                return Some(path);
+    /// 利用する yt-dlp を同期的に解決する（設定 → 同梱リソース → ファイルシステム PATH 走査）。
+    /// 子プロセスは一切起動しない。
+    pub fn resolve_sync(&self, db: &Db) -> Option<String> {
+        if let Ok(Some(path)) = db.setting_get(SETTING_YTDLP_PATH) {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
             }
         }
-        // 2. 同梱リソース
         if let Some(dir) = &self.resource_dir {
             let name = if cfg!(windows) {
                 "yt-dlp.exe"
@@ -139,15 +137,27 @@ impl YtDlpResolver {
                 "yt-dlp"
             };
             let bundled = dir.join(name);
-            if bundled.exists() {
+            if is_executable_file(&bundled) {
                 return Some(bundled.to_string_lossy().into_owned());
             }
         }
-        // 3. PATH
-        if which_exists("yt-dlp").await {
-            return Some("yt-dlp".to_string());
-        }
-        None
+        let path_env = std::env::var_os("PATH");
+        let pathext_env = std::env::var_os("PATHEXT");
+        let cwd = std::env::current_dir().ok();
+        resolve_ytdlp_in_path(path_env.as_deref(), pathext_env.as_deref(), cwd.as_deref())
+            .map(|p| p.to_string_lossy().into_owned())
+    }
+
+    /// 利用する yt-dlp を解決する。見つからなければ None。
+    /// 戻り値は実行可能なパス。
+    pub async fn resolve(&self, db: &Db) -> Option<String> {
+        // 1. 設定による明示パス（Tokio ワーカースレッドの同期 DB ブロックを避ける）
+        let db_owned = db.clone();
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.resolve_sync(&db_owned))
+            .await
+            .ok()
+            .flatten()
     }
 
     /// `ytdlp_status` 用に解決パスとバージョンを得る。
@@ -434,19 +444,89 @@ fn parse_playlist_meta(v: &serde_json::Value) -> (Option<String>, Vec<crate::mod
     (title, items)
 }
 
-/// PATH 解決可否。`--version` が起動できれば存在するとみなす。
-/// 応答しない実行ファイルに引きずられないよう 10 秒で打ち切る。
-async fn which_exists(name: &str) -> bool {
-    let mut cmd = Command::new(name);
-    cmd.arg("--version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
+/// PATH 環境変数をファイルシステム走査して `yt-dlp` 実行ファイルのフルパスを解決する。
+/// 空の PATH 要素は CWE-427 防止のためスキップし、相対要素は `cwd` 基準で解決する。
+pub(crate) fn resolve_ytdlp_in_path(
+    path_env: Option<&OsStr>,
+    pathext_env: Option<&OsStr>,
+    cwd: Option<&Path>,
+) -> Option<PathBuf> {
+    let paths = path_env?;
+    let candidates = ytdlp_candidate_names(pathext_env);
+    for dir in std::env::split_paths(paths) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let base = if dir.is_relative() {
+            match cwd {
+                Some(cwd_dir) => cwd_dir.join(&dir),
+                None => dir,
+            }
+        } else {
+            dir
+        };
+        for name in &candidates {
+            let candidate = base.join(name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn ytdlp_candidate_names(pathext_env: Option<&OsStr>) -> Vec<String> {
     #[cfg(windows)]
-    cmd.creation_flags(crate::util::CREATE_NO_WINDOW);
-    match tokio::time::timeout(Duration::from_secs(10), cmd.status()).await {
-        Ok(res) => res.map(|s| s.success()).unwrap_or(false),
-        Err(_) => false,
+    {
+        let raw = pathext_env
+            .and_then(|v| v.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(".EXE;.CMD;.BAT");
+        let mut names = Vec::new();
+        for ext in raw.split(';') {
+            let ext = ext.trim();
+            if ext.is_empty() {
+                continue;
+            }
+            let normalized = if ext.starts_with('.') {
+                ext.to_ascii_lowercase()
+            } else {
+                format!(".{}", ext.to_ascii_lowercase())
+            };
+            if !matches!(normalized.as_str(), ".exe" | ".cmd" | ".bat" | ".com") {
+                continue;
+            }
+            let name = format!("yt-dlp{normalized}");
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        for fallback in ["yt-dlp.exe", "yt-dlp.cmd", "yt-dlp.bat"] {
+            if !names.iter().any(|n| n == fallback) {
+                names.push(fallback.to_string());
+            }
+        }
+        names
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pathext_env;
+        vec!["yt-dlp".to_string()]
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
     }
 }
 

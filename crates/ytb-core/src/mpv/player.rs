@@ -5,7 +5,7 @@ use super::player_args::{
     log_file_path, mpv_args, parse_sid, prepare_mpv_log_file, sid_of, sub_tracks_of,
 };
 pub(crate) use super::player_args::{
-    prune_mpv_logs, screenshot_file_name, SpawnOptions, MPV_LOG_KEEP,
+    prune_mpv_logs, screenshot_file_name, sync_wheel_lua, SpawnOptions, MPV_LOG_KEEP,
 };
 #[cfg(test)]
 pub(super) use super::player_args::{split_extra_args, video_aspect_of};
@@ -13,13 +13,18 @@ pub(super) use super::player_args::{split_extra_args, video_aspect_of};
 use super::player_events::{
     execute_sponsor_skip, should_retry_load_error, wait_for_load_error_snapshot, SponsorSkipOutcome,
 };
+use super::prefetch::{
+    build_load_manifest_command, PrefetchContext, PrefetchController, PrefetchKey,
+    PrefetchResolverHook, PrefetchStatus,
+};
 use super::spawn::{enable_ytdl_verbose_once, ipc_endpoint, launch, loadfile_replace};
 use super::terminal::TerminalTracker;
-use super::IpcEvent;
 use super::{
     fit_pip_geometry, fit_pip_size, geometry_already_applied, is_valid_pip_geometry,
-    mpv_version_tuple, IpcClient, MpvError, DEFAULT_PIP_GEOMETRY, MIN_TILE_MPV_VERSION,
+    mpv_version_tuple, IpcClient, MpvError, PlayerBackend, DEFAULT_PIP_GEOMETRY,
+    MIN_TILE_MPV_VERSION,
 };
+use super::{IpcError, IpcEvent};
 use crate::model::{PlayStatus, PlayerAction, PlayerState, QueueArmItem};
 use crate::ports::EventSink;
 use crate::util::lock;
@@ -88,32 +93,77 @@ struct LoadRetryState {
     gen: u64,
 }
 
-/// 最後に発行した loadfile のパラメータ。
+/// 直近ロードの発行方式（`loadfile` か `load-manifest` か）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LoadMethod {
+    Loadfile,
+    PrefetchedManifest,
+}
+
+/// 最後に発行したロードのパラメータ。
 struct LoadSpec {
     url: String,
     options: serde_json::Value,
     gen: u64,
-    /// このロードに対して再送済みか。
+    method: LoadMethod,
+    /// 通常の `loadfile` に対して 1 回自動再送済みか。
     retried: bool,
+    /// `PrefetchedManifest` からの `loadfile` フォールバックを 1 回実行済みか。
+    manifest_fallback_used: bool,
 }
 
 impl LoadRetryState {
-    /// 新しい loadfile の発行を記録し、再送回数をリセットする。
+    /// 新しい `loadfile` の発行を記録し、再送回数をリセットする。
     fn arm(&mut self, url: &str, options: serde_json::Value) {
+        self.arm_with_method(url, options, LoadMethod::Loadfile);
+    }
+
+    /// 新しい `load-manifest` の発行を記録する（失敗時は最大 1 回 `loadfile` へ即時フォールバック）。
+    fn arm_manifest(&mut self, url: &str, options: serde_json::Value) {
+        self.arm_with_method(url, options, LoadMethod::PrefetchedManifest);
+    }
+
+    fn arm_with_method(&mut self, url: &str, options: serde_json::Value, method: LoadMethod) {
         self.gen += 1;
         self.spec = Some(LoadSpec {
             url: url.to_string(),
             options,
             gen: self.gen,
+            method,
             retried: false,
+            manifest_fallback_used: false,
         });
     }
 
-    /// 再送を 1 回だけ予約する。予約できれば再送の世代を返す。
+    fn is_prefetched_manifest(&self) -> bool {
+        self.spec.as_ref().is_some_and(|s| {
+            s.method == LoadMethod::PrefetchedManifest && !s.manifest_fallback_used
+        })
+    }
+
+    /// 再送を 1 回だけ予約する（通常 `loadfile` 互換 API）。
+    #[cfg(test)]
     fn begin_retry(&mut self) -> Option<u64> {
         let spec = self.spec.as_mut().filter(|s| !s.retried)?;
         spec.retried = true;
         Some(spec.gen)
+    }
+
+    /// 失敗時の再試行種別を決定する。
+    /// `PrefetchedManifest` 初回失敗時は即時 `loadfile` フォールバック（`true`）を最大 1 回だけ許可し、
+    /// 以降の再試行は通常の `loadfile` 1 回自動再送（`false`）へ合流して無限ループを防ぐ。
+    fn begin_retry_or_fallback(&mut self) -> Option<(u64, bool)> {
+        let spec = self.spec.as_mut()?;
+        if spec.method == LoadMethod::PrefetchedManifest && !spec.manifest_fallback_used {
+            spec.manifest_fallback_used = true;
+            spec.method = LoadMethod::Loadfile;
+            return Some((spec.gen, true));
+        }
+        if spec.retried {
+            return None;
+        }
+        spec.retried = true;
+        Some((spec.gen, false))
     }
 
     /// 世代が一致する再送対象のパラメータを返す。世代ずれは None。
@@ -171,6 +221,8 @@ impl EndedSignal {
 pub(super) enum RetryAttempt {
     /// 待機中に新規読み込みやポンプ停止が起き、世代が失効した。
     Stale,
+    /// `load-manifest` 失敗に対し、`LOAD_RETRY_DELAY` なしで最大 1 回だけ `loadfile` へフォールバックする。
+    ManifestFallbackToLoadfile(u64),
     /// 自動再送を 1 回予約した（値は `LoadRetryState` の世代）。
     Scheduled(u64),
     /// 既に再送済み、または再送対象が未武装。
@@ -181,6 +233,57 @@ pub(super) enum RetryAttempt {
 /// 起動側から注入された関数だけを呼ぶ（mpv 内サブモジュール循環の防止）。
 pub(crate) type EventPumpFn =
     fn(Arc<MpvPlayer>, mpsc::Receiver<IpcEvent>) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// `file-loaded` 到達時の TTFF 計測種別（`YB_PERF_LOG=1` 時のみ使用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LoadMeasureKind {
+    /// 初回 `play()` 起動からの TTFF（M4）。
+    Initial,
+    /// 連続再生キュー次項目切替からの TTFF（Phase 4B-3/4B-4、値は `"loadfile"` / `"load-manifest"`）。
+    QueueSwitch(&'static str),
+}
+
+/// 単窓・4 窓再生のフレームドロップ率算出用スナップショット（Phase 4B-3）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameDropSnapshot {
+    pub frame_drop_count: Option<u64>,
+    pub fps: f64,
+    pub time_pos: f64,
+}
+
+pub(crate) fn parse_frame_drop_count(value: &serde_json::Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_i64().and_then(|v| u64::try_from(v).ok()))
+        .or_else(|| {
+            value
+                .as_f64()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| v.round() as u64)
+        })
+}
+
+/// `MpvPlayer::spawn` 途中でフューチャがキャンセルされた場合に `event_pump` を即座に中断し、
+/// `Arc<MpvPlayer>` の強参照サイクルとワーカープロセス残留を防ぐ RAII ガード。
+struct SpawnPumpGuard(Option<tokio::task::AbortHandle>);
+
+impl SpawnPumpGuard {
+    fn new(handle: tokio::task::AbortHandle) -> Self {
+        Self(Some(handle))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for SpawnPumpGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
 
 /// mpv プロセス 1 台分の制御ハンドル。
 pub(crate) struct MpvPlayer {
@@ -210,8 +313,10 @@ pub(crate) struct MpvPlayer {
     /// `loadfile` 処理中の開始時刻。猶予中はウォッチドッグの無応答判定を
     /// 止める（オープン中はプレイループが正常に詰まるため）。
     loading_since: Mutex<Option<Instant>>,
-    /// 再生要求の開始時刻（M4 計測用、`YB_PERF_LOG=1` 指定時のみ設定）。
-    play_requested_at: Mutex<Option<Instant>>,
+    /// 再生要求・切替要求の開始時刻（M4 / Phase 4B-3 計測用、`YB_PERF_LOG=1` 指定時のみ設定）。
+    play_requested_at: Mutex<Option<(LoadMeasureKind, Instant)>>,
+    /// `file-loaded` 到達回数（`isolated_perf` シナリオの同期待機用）。
+    file_loaded_tx: watch::Sender<u64>,
     /// `file-loaded` 前の失敗への自動再送の予約状態
     /// （BG-9・仕様決定 BJ）。発行のたびに世代が進む。
     load_retry: Mutex<LoadRetryState>,
@@ -260,6 +365,20 @@ pub(crate) struct MpvPlayer {
     /// 再武装を待つ設計（再武装が終端に間に合わず途切れる競合があった）を
     /// 置き換えたもの（仕様決定 AD）。
     pub(super) armed: Mutex<ArmedQueue>,
+    /// 起動バックエンド（`mpv` では先読みを一切起動しない）。
+    backend: PlayerBackend,
+    /// プレイヤーカード上で明示指定された画質式（`PlayerAction::Quality` 実行時に更新）。
+    explicit_format: Mutex<Option<String>>,
+    /// ワーカーへ直近適用済みの `ytdl-format`（`loadfile` フォールバック時の差分同期用）。
+    applied_ytdl_format: Mutex<String>,
+    /// ワーカーへ直近適用済みの正規化済み PO Token（`loadfile` フォールバック時の差分同期用）。
+    applied_po_token: Mutex<Option<String>>,
+    /// 現在の読み込みが `file-loaded` へ到達済みか（ライブ配信 `duration == 0.0` を含む再生中判定）。
+    current_file_loaded: AtomicBool,
+    /// 現在の読み込みが `eof-reached` に達しているか。
+    eof_reached: AtomicBool,
+    /// `ytb-player` 向けの次項目ストリーム先読み調停器（最大 1 件・3 状態スロット）。
+    prefetch: Arc<PrefetchController>,
     /// set_pip の遷移を直列化する。並行呼び出しが state.pip のチェックを
     /// 同時に通過して保存値や mpv プロパティを競合させるのを防ぐ
     pip_op: tokio::sync::Mutex<()>,
@@ -452,6 +571,11 @@ impl ArmedQueue {
         true
     }
 
+    /// 次に再生される武装キューの先頭項目を非破壊で参照する（先読み対象決定用）。
+    pub(super) fn peek_next(&self) -> Option<&QueueArmItem> {
+        self.items.front()
+    }
+
     /// `file-loaded` 到達時に連続エラー記録をリセットする。
     pub(super) fn reset_error_streak(&mut self) {
         self.failed_uids.clear();
@@ -574,6 +698,7 @@ impl MpvPlayer {
     /// mpv を起動し、IPC ソケットに接続してプロパティ監視とファイルロードを行う。
     /// イベントポンプ（IPC イベント→状態変換）は player 内部が所有し、
     /// 終了・再起動の経路で張り替える。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn spawn(
         instance_id: u32,
         socket_dir: &Path,
@@ -581,6 +706,9 @@ impl MpvPlayer {
         event_pump_fn: EventPumpFn,
         events: Arc<dyn EventSink>,
         play_requested_at: Option<Instant>,
+        prefetch_ctx: Option<PrefetchContext>,
+        explicit_format: Option<String>,
+        prefetch_resolver_override: Option<PrefetchResolverHook>,
     ) -> Result<Arc<Self>, MpvError> {
         let socket_path = ipc_endpoint(socket_dir, instance_id);
         // 同名ソケットが残っていれば掃除する（前回プロセスの残骸対策）
@@ -591,10 +719,33 @@ impl MpvPlayer {
             prepare_mpv_log_file(path);
         }
         let args = mpv_args(&opts, &socket_path, log_file);
-        let (child, ipc, ev_rx) = launch(&socket_path, &args, OBSERVED_PROPERTIES).await?;
+        let (child, ipc, ev_rx) = launch(
+            &opts.worker_program,
+            opts.backend,
+            &socket_path,
+            &args,
+            OBSERVED_PROPERTIES,
+        )
+        .await?;
 
         let (ended_tx, _) = broadcast::channel(8);
         let (ytdl_signal_tx, _) = watch::channel(0u64);
+        let (file_loaded_tx, _) = watch::channel(0u64);
+        let normalized_po_token = opts
+            .po_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let prefetch = PrefetchController::new(
+            opts.backend,
+            prefetch_ctx,
+            opts.ytdl_format.clone(),
+            normalized_po_token.clone(),
+            opts.network_timeout_ms,
+            opts.ytdlp_path.clone(),
+            prefetch_resolver_override,
+        );
         let player = Arc::new(Self {
             instance_id,
             ipc: RwLock::new(ipc),
@@ -607,7 +758,8 @@ impl MpvPlayer {
             restarts: AtomicU32::new(0),
             last_healthy: Mutex::new(None),
             loading_since: Mutex::new(None),
-            play_requested_at: Mutex::new(play_requested_at),
+            play_requested_at: Mutex::new(play_requested_at.map(|t| (LoadMeasureKind::Initial, t))),
+            file_loaded_tx,
             load_retry: Mutex::new(LoadRetryState::default()),
             ytdl_errors: Mutex::new(YtdlErrorBuffer::default()),
             ytdl_signal_tx,
@@ -652,12 +804,23 @@ impl MpvPlayer {
             sponsor_gen: AtomicU64::new(0),
             video_switch_op: tokio::sync::Mutex::new(()),
             armed: Mutex::new(ArmedQueue::default()),
+            backend: opts.backend,
+            explicit_format: Mutex::new(explicit_format),
+            applied_ytdl_format: Mutex::new(opts.ytdl_format.clone()),
+            applied_po_token: Mutex::new(normalized_po_token),
+            current_file_loaded: AtomicBool::new(false),
+            eof_reached: AtomicBool::new(false),
+            prefetch,
             has_wheel_script: opts.wheel_script.is_some(),
         });
 
-        // IPC イベント → 状態スナップショット/終了通知への変換ポンプ
-        *player.pump.lock().await =
-            Some(tokio::spawn((player.event_pump_fn)(player.clone(), ev_rx)));
+        // IPC イベント → 状態スナップショット/終了通知への変換ポンプ。
+        // `loadfile_replace` 待機中に `spawn` フューチャが `abort()` されると、
+        // `event_pump` が保持する `Arc<MpvPlayer>` 強参照サイクルにより `MpvPlayer` が Drop されず
+        // 子プロセスが孤立残留するため、成功返却まで `AbortHandle` を RAII ガードで保護する。
+        let pump_handle = tokio::spawn((player.event_pump_fn)(player.clone(), ev_rx));
+        let mut pump_guard = SpawnPumpGuard::new(pump_handle.abort_handle());
+        *player.pump.lock().await = Some(pump_handle);
 
         // ファイルロード（レジューム位置つき）。mpv 0.38 で loadfile の引数形式が
         // 変わったため loadfile_replace が新旧両形式に対応する。
@@ -668,10 +831,12 @@ impl MpvPlayer {
         if let Err(e) = loadfile_replace(&*player.ipc.read().await, &url, options).await {
             player.end_loading();
             // この時点ではまだマネージャ未登録なので、ここで mpv を確実に止める。
+            pump_guard.disarm();
             player.abort_pump().await;
             player.shutdown().await;
             return Err(MpvError::Ipc(e));
         }
+        pump_guard.disarm();
         Ok(player)
     }
 
@@ -679,11 +844,26 @@ impl MpvPlayer {
         self.instance_id
     }
 
-    /// 再生要求から現在までの経過ミリ秒を 1 回だけ消費して返す（M4 計測用）。
-    pub(super) fn take_play_requested_elapsed_ms(&self) -> Option<f64> {
+    /// 再生要求・切替要求から現在までの経過ミリ秒と種別を 1 回だけ消費して返す（M4 / Phase 4B-3 計測用）。
+    pub(super) fn take_load_requested_elapsed_ms(&self) -> Option<(LoadMeasureKind, f64)> {
         lock(&self.play_requested_at)
             .take()
-            .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+            .map(|(kind, t)| (kind, t.elapsed().as_secs_f64() * 1000.0))
+    }
+
+    /// 計測待ちの再生・切替タイムスタンプを破棄する（失敗・切断時の誤計測防止）。
+    pub(super) fn clear_load_requested_at(&self) {
+        *lock(&self.play_requested_at) = None;
+    }
+
+    /// `file-loaded` 到達回数の監視チャネルを購読する（`isolated_perf` 同期待機用）。
+    pub(crate) fn subscribe_file_loaded(&self) -> watch::Receiver<u64> {
+        self.file_loaded_tx.subscribe()
+    }
+
+    /// `isolated_perf` 用: `ytb-player` 時の先読み進捗監視チャネルを購読する（`mpv` は `None`）。
+    pub(crate) fn subscribe_prefetch_settled(&self) -> Option<watch::Receiver<PrefetchStatus>> {
+        self.prefetch.subscribe_status()
     }
 
     /// `sponsor://segments` など、管理側からのイベント送出に使う（FR-36）。
@@ -729,13 +909,18 @@ impl MpvPlayer {
         reason: &str,
         ended_video_id: &str,
     ) -> Option<QueueArmItem> {
-        lock(&self.armed).take_next_for_end(reason, ended_video_id)
+        let next = lock(&self.armed).take_next_for_end(reason, ended_video_id)?;
+        // ポップ直後から `continue_video` が `take_or_await_for_load` へ入るまでの間に、
+        // 並行する `pause=true` 等が一致 `InFlight` を横取りキャンセルしないよう先行保護する。
+        self.prefetch.protect_in_flight_for_continue(&next.video_id);
+        Some(next)
     }
 
     /// `close_on_eof=off` の eof 終端でインスタンスを残すときに呼ぶ
     /// （FR-43、仕様決定 BS）。終端理由を解除して後続の終端を受理させる。
     pub(crate) fn rearm_after_eof(&self) {
         self.terminal.rearm_after_eof();
+        self.prefetch.cancel_in_flight_on_pause();
     }
 
     /// 連続再生の次項目読み込み前に `TerminalTracker` を次ファイル向けに整える用途を
@@ -803,7 +988,57 @@ impl MpvPlayer {
         base_seq: Option<u64>,
     ) -> bool {
         let cur_vid = self.video_id();
-        lock(&self.armed).set(items, loop_all, base_seq, Some(&cur_vid))
+        let applied = lock(&self.armed).set(items, loop_all, base_seq, Some(&cur_vid));
+        if applied {
+            self.reevaluate_prefetch();
+        }
+        applied
+    }
+
+    /// 4 イベントエッジ（`file-loaded` / `set_queue` / `pause` / 設定・画質・PiP 変更）から
+    /// 先読みスロットの温存・破棄・起動を再評価する。
+    /// `mpv` バックエンド時および非再生中（未ロード・一時停止・EOF・次項目なし）は起動しない。
+    pub(crate) fn reevaluate_prefetch(&self) {
+        if self.backend != PlayerBackend::YtbPlayer {
+            return;
+        }
+        let head_video_id = lock(&self.armed)
+            .peek_next()
+            .map(|item| item.video_id.clone());
+        let (paused, is_pip) = {
+            let st = lock(&self.state);
+            (st.pause, st.pip)
+        };
+        let explicit_format = lock(&self.explicit_format).clone();
+        let eligible = self.current_file_loaded.load(Ordering::Acquire)
+            && !paused
+            && !self.eof_reached.load(Ordering::Acquire)
+            && head_video_id.is_some();
+        self.prefetch.sync_queue_head(
+            eligible,
+            head_video_id.as_deref(),
+            explicit_format.as_deref(),
+            is_pip,
+        );
+    }
+
+    /// `file-loaded` 到達エッジで再生中フラグを立てて次項目の先読みを起動する。
+    pub(super) fn on_file_loaded_for_prefetch(&self) {
+        self.current_file_loaded.store(true, Ordering::Release);
+        self.eof_reached.store(false, Ordering::Release);
+        self.reevaluate_prefetch();
+    }
+
+    /// 終端 `end-file` 到達エッジ。継続再生の `continue_video` が直後に先読みを消費できるよう
+    /// スロット自体は維持し、新規先読み起動だけを抑止する。
+    pub(super) fn on_end_file_for_prefetch(&self) {
+        self.current_file_loaded.store(false, Ordering::Release);
+    }
+
+    /// 切断・再起動・終了時に進行中の先読みタスクとキャッシュを即時破棄する。
+    pub(super) fn cancel_all_prefetch(&self) {
+        self.current_file_loaded.store(false, Ordering::Release);
+        self.prefetch.cancel_all();
     }
 
     /// 取り出し世代（`player://ended` に載せてフロントの置換基準に使う）。
@@ -856,37 +1091,59 @@ impl MpvPlayer {
         lock(&self.load_retry).arm(url, options);
     }
 
+    fn arm_load_manifest(&self, url: &str, options: serde_json::Value) {
+        self.load_gen.fetch_add(1, Ordering::SeqCst);
+        lock(&self.ytdl_errors).clear();
+        self.notify_ytdl_signal();
+        self.begin_loading();
+        lock(&self.load_retry).arm_manifest(url, options);
+    }
+
+    pub(super) fn is_prefetched_manifest_load(&self, expected_load_gen: u64) -> bool {
+        self.load_gen.load(Ordering::SeqCst) == expected_load_gen
+            && lock(&self.load_retry).is_prefetched_manifest()
+    }
+
     pub(super) fn end_loading(&self) {
         *lock(&self.loading_since) = None;
     }
 
-    /// `file-loaded` 前の読み込み失敗への自動再送を 1 回だけ予約する
-    /// （BG-9、仕様決定 BJ）。再送対象のパラメータがあって未再送なら、
-    /// 記録済みの終端理由を撤回し、初回と再送の診断行を合算できるよう
-    /// 保持行を残したまま終端印フラグだけをリセットする（FR-95、仕様決定 EA）。
+    /// `file-loaded` 前の読み込み失敗に対する再試行を 1 回だけ予約する。
+    /// - `load-manifest` 初回失敗: `ManifestFallbackToLoadfile`（`LOAD_RETRY_DELAY` なしで最大 1 回 `loadfile` へフォールバック）
+    /// - 通常 `loadfile` 失敗: `Scheduled`（BG-9、仕様決定 BJ）
     pub(super) fn try_begin_load_retry(&self, expected_load_gen: u64) -> RetryAttempt {
         let mut retry = lock(&self.load_retry);
         if self.load_gen.load(Ordering::SeqCst) != expected_load_gen {
             return RetryAttempt::Stale;
         }
-        let Some(gen) = retry.begin_retry() else {
+        let Some((gen, is_manifest_fallback)) = retry.begin_retry_or_fallback() else {
             return RetryAttempt::Exhausted;
         };
-        lock(&self.ytdl_errors).reset_end_marker_for_retry();
-        self.terminal.clear_ended_reason();
-        RetryAttempt::Scheduled(gen)
+        if is_manifest_fallback {
+            // `loadfile` フォールバック時は古い先読みキャッシュを破棄し、
+            // 以降の FR-95 診断を `loadfile` 側の fresh yt-dlp 出力で分類する。
+            self.prefetch.cancel_all();
+            lock(&self.ytdl_errors).clear();
+            self.terminal.clear_ended_reason();
+            RetryAttempt::ManifestFallbackToLoadfile(gen)
+        } else {
+            lock(&self.ytdl_errors).reset_end_marker_for_retry();
+            self.terminal.clear_ended_reason();
+            RetryAttempt::Scheduled(gen)
+        }
     }
 
-    /// 予約済みの自動再送。遅延の間にインスタンス終了・ポンプ停止・別のロードへの
-    /// 置き換え・IPC 切断が起きた世代は再送しない（表示用 `PlayStatus::Ended` は
-    /// `--keep-open=no` の EOF 後に画質変更した際も残存し得るため使わない）。
-    /// 再送コマンド自体の失敗は従来の reason=error 終端経路へ流す。
+    /// 予約済みの自動再送（または `load-manifest` 失敗時のゼロ待機 `loadfile` フォールバック）。
+    /// 遅延の間にインスタンス終了・ポンプ停止・別のロードへの置き換え・IPC 切断が起きた世代は実行しない。
     pub(super) async fn retry_failed_load(
         self: &Arc<Self>,
         retry_gen: u64,
         expected_load_gen: u64,
+        immediate_manifest_fallback: bool,
     ) {
-        tokio::time::sleep(LOAD_RETRY_DELAY).await;
+        if !immediate_manifest_fallback {
+            tokio::time::sleep(LOAD_RETRY_DELAY).await;
+        }
         let _switch = self.video_switch_op.lock().await;
         if !can_execute_load_retry(
             self.load_gen.load(Ordering::SeqCst),
@@ -897,14 +1154,41 @@ impl MpvPlayer {
         }
         let spec = lock(&self.load_retry).spec_for(retry_gen);
         let Some((url, options)) = spec else { return };
-        tracing::info!(
-            instance_id = self.instance_id(),
-            "ロード失敗のため loadfile を再送する"
-        );
+        if immediate_manifest_fallback {
+            tracing::info!(
+                instance_id = self.instance_id(),
+                "load-manifest 失敗のため待機なしで loadfile 経路へ 1 回フォールバックする"
+            );
+        } else {
+            tracing::info!(
+                instance_id = self.instance_id(),
+                "ロード失敗のため loadfile を再送する"
+            );
+        }
         self.terminal.mark_loading_started();
         self.begin_loading();
         let ipc = self.ipc.read().await;
-        enable_ytdl_verbose_once(&self.ytdl_verbose_enabled, &ipc).await;
+        if immediate_manifest_fallback {
+            let is_pip = lock(&self.state).pip;
+            let explicit = lock(&self.explicit_format).clone();
+            let params = self
+                .prefetch
+                .resolve_effective_params(explicit.as_deref(), is_pip);
+            let sync_cmds = self
+                .build_worker_ytdl_sync_commands(&params.ytdl_format, params.po_token.as_deref());
+            if !sync_cmds.is_empty() {
+                if let Ok(sync_res) = ipc.command_batch(sync_cmds).await {
+                    if sync_res.iter().all(Result::is_ok) {
+                        self.record_worker_ytdl_applied(
+                            &params.ytdl_format,
+                            params.po_token.as_deref(),
+                        );
+                    }
+                }
+            }
+        } else {
+            enable_ytdl_verbose_once(&self.ytdl_verbose_enabled, &ipc).await;
+        }
         if let Err(e) = loadfile_replace(&ipc, &url, options).await {
             self.terminal.cancel_prepared_replace(false);
             self.end_loading();
@@ -917,9 +1201,65 @@ impl MpvPlayer {
         }
     }
 
+    fn build_worker_ytdl_sync_commands(
+        &self,
+        effective_format: &str,
+        effective_po_token: Option<&str>,
+    ) -> Vec<Vec<serde_json::Value>> {
+        let mut cmds = Vec::new();
+        if *lock(&self.applied_ytdl_format) != effective_format {
+            cmds.push(vec![
+                json!("set_property"),
+                json!("ytdl-format"),
+                json!(effective_format),
+            ]);
+        }
+        let normalized_po = effective_po_token
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if *lock(&self.applied_po_token) != normalized_po {
+            if let Some(arg) = crate::yt::po_token_extractor_arg(normalized_po.as_deref()) {
+                cmds.push(vec![
+                    json!("change-list"),
+                    json!("ytdl-raw-options"),
+                    json!("set"),
+                    json!(format!("extractor-args={arg}")),
+                ]);
+            } else {
+                cmds.push(vec![
+                    json!("change-list"),
+                    json!("ytdl-raw-options"),
+                    json!("clr"),
+                    json!(""),
+                ]);
+            }
+        }
+        cmds
+    }
+
+    fn record_worker_ytdl_applied(&self, effective_format: &str, effective_po_token: Option<&str>) {
+        *lock(&self.applied_ytdl_format) = effective_format.to_string();
+        let normalized_po = effective_po_token
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mut applied_po = lock(&self.applied_po_token);
+        if *applied_po != normalized_po {
+            *applied_po = normalized_po;
+            // `change-list ytdl-raw-options set/clr` で `verbose=` も上書き消去されるため
+            // 次回の FR-95 リトライ診断で再付与できるようフラグを戻す。
+            self.ytdl_verbose_enabled.store(false, Ordering::Release);
+        }
+        drop(applied_po);
+        lock(&self.state).format = effective_format.to_string();
+    }
+
     /// `file-loaded` 到達の記録（回復判定の基準時刻、仕様決定 BE）。
     pub(super) fn mark_healthy(&self) {
         *lock(&self.last_healthy) = Some(Instant::now());
+        self.file_loaded_tx
+            .send_modify(|n| *n = n.saturating_add(1));
     }
 
     /// 直近の `file-loaded` から `window` 以上稼働していれば回復済みとみなす。
@@ -941,6 +1281,7 @@ impl MpvPlayer {
     /// 殺してから後始末を行い、古いイベントを本物の終端にしない。
     /// 進行中のエラー分類待機・再送タスクも世代更新で即時無効化する。
     pub(crate) async fn abort_pump(&self) {
+        self.cancel_all_prefetch();
         self.load_gen.fetch_add(1, Ordering::SeqCst);
         self.notify_ytdl_signal();
         if let Some(p) = self.pump.lock().await.take() {
@@ -960,6 +1301,7 @@ impl MpvPlayer {
     /// 打ち切りが、通常の終端処理（履歴保存・ended 送出・掃除）を
     /// 再利用するための口。
     pub(crate) fn end_with(&self, reason: &str) {
+        self.clear_load_requested_at();
         let _ = self.ended_tx.send(EndedSignal::plain(reason));
     }
 
@@ -976,6 +1318,7 @@ impl MpvPlayer {
         // 先に旧ポンプを止める: kill で上がる Disconnected を本物の終端に
         // しないため。ended_tx は保持するので emitter の購読は維持される
         self.abort_pump().await;
+        self.clear_load_requested_at();
         {
             let mut child = self.child.lock().await;
             let _ = child.kill().await;
@@ -1001,7 +1344,14 @@ impl MpvPlayer {
         }
         let args = mpv_args(&opts, &self.socket_path, log_file);
 
-        let (child, ipc, ev_rx) = launch(&self.socket_path, &args, OBSERVED_PROPERTIES).await?;
+        let (child, ipc, ev_rx) = launch(
+            &opts.worker_program,
+            opts.backend,
+            &self.socket_path,
+            &args,
+            OBSERVED_PROPERTIES,
+        )
+        .await?;
         let _switch = self.video_switch_op.lock().await;
         *self.ipc.write().await = ipc;
         *self.child.lock().await = child;
@@ -1013,6 +1363,15 @@ impl MpvPlayer {
         // file-loaded へ達する前に wedge しても「回復済み」と誤判定されて
         // 再起動カウンタが毎回リセットされるため、ここで消す
         self.terminal.reset();
+        self.current_file_loaded.store(false, Ordering::Release);
+        self.eof_reached.store(false, Ordering::Release);
+        *lock(&self.applied_ytdl_format) = opts.ytdl_format.clone();
+        *lock(&self.applied_po_token) = opts
+            .po_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         *lock(&self.last_healthy) = None;
         self.reset_sponsor_state();
         *lock(&self.video_aspect) = None;
@@ -1068,13 +1427,43 @@ impl MpvPlayer {
         start_sec: f64,
         prep: LoadTerminalPrep<'_>,
     ) -> Result<(), MpvError> {
+        let switch_started_at = crate::util::perf::enabled().then(Instant::now);
         // 旧動画の SponsorBlock 予約シークが次動画へ誤発火しないよう即座に無効化し、
-        // 実行中のスキップシークがあれば完了を待ってから loadfile を発行する。
+        // 実行中のスキップシークがあれば完了を待ってから読み込みを発行する。
         self.sponsor_gen.fetch_add(1, Ordering::SeqCst);
         let _switch = self.video_switch_op.lock().await;
         self.reset_sponsor_state();
+        self.current_file_loaded.store(false, Ordering::Release);
+        self.eof_reached.store(false, Ordering::Release);
+
+        let is_pip = lock(&self.state).pip;
+        let explicit_format = lock(&self.explicit_format).clone();
+        let params = self
+            .prefetch
+            .resolve_effective_params(explicit_format.as_deref(), is_pip);
+
         let url = format!("https://www.youtube.com/watch?v={video_id}");
         let options = json!({ "start": format!("{start_sec}") });
+
+        // `ytb-player` 時は一致する `Ready` 即時消費または `InFlight` 完了への合流を試みる。
+        // 失敗・期限切れ・256 KiB 超過時は既存の `loadfile` 経路へ安全にフォールバックする。
+        let manifest_cmd = if self.backend == PlayerBackend::YtbPlayer {
+            let target_key = PrefetchKey {
+                video_id: video_id.to_string(),
+                ytdl_format: params.ytdl_format.clone(),
+                po_token: params.po_token.clone(),
+                ytdlp_program: params.ytdlp_program.clone(),
+            };
+            self.prefetch
+                .take_or_await_for_load(&target_key)
+                .await
+                .and_then(|entry| {
+                    build_load_manifest_command(&entry.manifest, start_sec, Some(&url))
+                })
+        } else {
+            None
+        };
+
         let armed_replace = match prep {
             LoadTerminalPrep::Replace => self.terminal.prepare_replace(),
             LoadTerminalPrep::Continue { reason, kept_open } => {
@@ -1082,49 +1471,221 @@ impl MpvPlayer {
             }
         };
         let (was_fullscreen, fs_exit_gen) = lock(&self.fs_pip).snapshot_for_load();
-        self.arm_load(&url, options.clone());
-        if let Err(e) = loadfile_replace(&*self.ipc.read().await, &url, options).await {
-            self.terminal.cancel_prepared_replace(armed_replace);
-            self.end_loading();
-            return Err(MpvError::Ipc(e));
-        }
-        // --keep-open=yes 下では EOF 後の mpv が pause=true で残るため、
-        // loadfile だけでは次項目が一時停止のまま黒画面で止まる（実機検証で確認）。
-        // 読み替えのたびに pause を明示的に解除する
-        self.ipc
-            .read()
-            .await
-            .command(vec![json!("set_property"), json!("pause"), json!(false)])
-            .await?;
-        // 連続再生・動画切替前のフルスクリーン状態を再保証する（FR-103、仕様決定 EJ）。
-        // Windows 実機では --auto-window-resize=no + --force-window=yes で維持されるが、
-        // 環境差による解除を防ぐため冪等に再適用する（失敗は連続再生自体を止めない）。
-        // 待機中に set_pip(true) が明示的にフルスクリーンを解除していた場合は世代不一致で抑止する
-        if lock(&self.fs_pip).should_reassert_fullscreen(was_fullscreen, fs_exit_gen) {
-            if let Err(e) = self
-                .ipc
-                .read()
-                .await
-                .command(vec![
+        let reassert_fs =
+            lock(&self.fs_pip).should_reassert_fullscreen(was_fullscreen, fs_exit_gen);
+
+        if let Some(load_manifest_cmd) = manifest_cmd {
+            self.arm_load_manifest(&url, options.clone());
+            if let Some(started) = switch_started_at {
+                *lock(&self.play_requested_at) =
+                    Some((LoadMeasureKind::QueueSwitch("load-manifest"), started));
+            }
+            // 再生途中の HTTP 403 ワーカー内再解決でも最新の画質式・PO Token が使われるよう
+            // 差分があれば同一バッチの先頭へ同期コマンドを積む（未変更時は 0 件で往復増なし）。
+            let sync_cmds = self
+                .build_worker_ytdl_sync_commands(&params.ytdl_format, params.po_token.as_deref());
+            let sync_len = sync_cmds.len();
+            let mut batch = sync_cmds;
+            let load_idx = batch.len();
+            batch.push(load_manifest_cmd);
+            let pause_idx = batch.len();
+            batch.push(vec![json!("set_property"), json!("pause"), json!(false)]);
+            let fs_idx = if reassert_fs {
+                let idx = batch.len();
+                batch.push(vec![
                     json!("set_property"),
                     json!("fullscreen"),
                     json!(true),
-                ])
-                .await
+                ]);
+                Some(idx)
+            } else {
+                None
+            };
+            let ab_a_idx = batch.len();
+            batch.push(vec![json!("set_property"), json!("ab-loop-a"), json!("no")]);
+            let ab_b_idx = batch.len();
+            batch.push(vec![json!("set_property"), json!("ab-loop-b"), json!("no")]);
+
+            let results = match self.ipc.read().await.command_batch(batch).await {
+                Ok(results) => results,
+                Err(e) => {
+                    self.clear_load_requested_at();
+                    self.terminal.cancel_prepared_replace(armed_replace);
+                    self.end_loading();
+                    return Err(MpvError::Ipc(e));
+                }
+            };
+            if sync_len > 0
+                && results.len() >= sync_len
+                && results[..sync_len].iter().all(Result::is_ok)
             {
-                tracing::warn!(
-                    instance_id = self.instance_id,
-                    error = %e,
-                    "動画切替後のフルスクリーン再保証に失敗"
-                );
+                self.record_worker_ytdl_applied(&params.ytdl_format, params.po_token.as_deref());
+            }
+            if let Some(Err(e)) = results.get(load_idx) {
+                if matches!(e, IpcError::Mpv(_)) {
+                    // `ytb-player` の `handle_load_manifest` がマニフェスト検証で `invalid parameter` を
+                    // 返した経路では、ワーカー側が既に `end-file("stop")` と `fail_load`（`end-file("error")`）
+                    // を送出済み。`armed_replace` と `loading` を維持したままイベントポンプ側の
+                    // ゼロ待機 `ManifestFallbackToLoadfile` へ委ね、誤終端や切替失敗を防ぐ。
+                    tracing::warn!(
+                        instance_id = self.instance_id,
+                        error = %e,
+                        "load-manifest がワーカーに拒否されたため loadfile フォールバックへ委譲する"
+                    );
+                    self.clear_load_requested_at();
+                    self.prefetch.cancel_all();
+                } else {
+                    self.clear_load_requested_at();
+                    self.terminal.cancel_prepared_replace(armed_replace);
+                    self.end_loading();
+                    return Err(MpvError::Ipc(clone_ipc_error(e)));
+                }
+            }
+            if let Some(Err(e)) = results.get(pause_idx) {
+                return Err(MpvError::Ipc(clone_ipc_error(e)));
+            }
+            if let Some(idx) = fs_idx {
+                if let Some(Err(e)) = results.get(idx) {
+                    tracing::warn!(
+                        instance_id = self.instance_id,
+                        error = %e,
+                        "動画切替後のフルスクリーン再保証に失敗"
+                    );
+                }
+            }
+            for idx in [ab_a_idx, ab_b_idx] {
+                if let Some(Err(e)) = results.get(idx) {
+                    return Err(MpvError::Ipc(clone_ipc_error(e)));
+                }
+            }
+        } else {
+            self.arm_load(&url, options.clone());
+            if let Some(started) = switch_started_at {
+                *lock(&self.play_requested_at) =
+                    Some((LoadMeasureKind::QueueSwitch("loadfile"), started));
+            }
+            let sync_cmds = self
+                .build_worker_ytdl_sync_commands(&params.ytdl_format, params.po_token.as_deref());
+            if self.backend == PlayerBackend::YtbPlayer {
+                let sync_len = sync_cmds.len();
+                let mut batch = sync_cmds;
+                let load_idx = batch.len();
+                batch.push(vec![
+                    json!("loadfile"),
+                    json!(&url),
+                    json!("replace"),
+                    json!(-1),
+                    options.clone(),
+                ]);
+                let pause_idx = batch.len();
+                batch.push(vec![json!("set_property"), json!("pause"), json!(false)]);
+                let fs_idx = if reassert_fs {
+                    let idx = batch.len();
+                    batch.push(vec![
+                        json!("set_property"),
+                        json!("fullscreen"),
+                        json!(true),
+                    ]);
+                    Some(idx)
+                } else {
+                    None
+                };
+                let ab_a_idx = batch.len();
+                batch.push(vec![json!("set_property"), json!("ab-loop-a"), json!("no")]);
+                let ab_b_idx = batch.len();
+                batch.push(vec![json!("set_property"), json!("ab-loop-b"), json!("no")]);
+
+                let results = match self.ipc.read().await.command_batch(batch).await {
+                    Ok(results) => results,
+                    Err(e) => {
+                        self.clear_load_requested_at();
+                        self.terminal.cancel_prepared_replace(armed_replace);
+                        self.end_loading();
+                        return Err(MpvError::Ipc(e));
+                    }
+                };
+                if sync_len > 0 && results[..sync_len].iter().all(Result::is_ok) {
+                    self.record_worker_ytdl_applied(
+                        &params.ytdl_format,
+                        params.po_token.as_deref(),
+                    );
+                }
+                if let Some(Err(e)) = results.get(load_idx) {
+                    self.clear_load_requested_at();
+                    self.terminal.cancel_prepared_replace(armed_replace);
+                    self.end_loading();
+                    return Err(MpvError::Ipc(clone_ipc_error(e)));
+                }
+                if let Some(Err(e)) = results.get(pause_idx) {
+                    return Err(MpvError::Ipc(clone_ipc_error(e)));
+                }
+                if let Some(idx) = fs_idx {
+                    if let Some(Err(e)) = results.get(idx) {
+                        tracing::warn!(
+                            instance_id = self.instance_id,
+                            error = %e,
+                            "動画切替後のフルスクリーン再保証に失敗"
+                        );
+                    }
+                }
+                for idx in [ab_a_idx, ab_b_idx] {
+                    if let Some(Err(e)) = results.get(idx) {
+                        return Err(MpvError::Ipc(clone_ipc_error(e)));
+                    }
+                }
+            } else {
+                if !sync_cmds.is_empty() {
+                    if let Ok(sync_res) = self.ipc.read().await.command_batch(sync_cmds).await {
+                        if sync_res.iter().all(Result::is_ok) {
+                            self.record_worker_ytdl_applied(
+                                &params.ytdl_format,
+                                params.po_token.as_deref(),
+                            );
+                        }
+                    }
+                }
+                if let Err(e) = loadfile_replace(&*self.ipc.read().await, &url, options).await {
+                    self.clear_load_requested_at();
+                    self.terminal.cancel_prepared_replace(armed_replace);
+                    self.end_loading();
+                    return Err(MpvError::Ipc(e));
+                }
+                // --keep-open=yes 下では EOF 後の mpv が pause=true で残るため、
+                // loadfile だけでは次項目が一時停止のまま黒画面で止まる（実機検証で確認）。
+                // 読み替えのたびに pause を明示的に解除する
+                self.ipc
+                    .read()
+                    .await
+                    .command(vec![json!("set_property"), json!("pause"), json!(false)])
+                    .await?;
+                if reassert_fs {
+                    if let Err(e) = self
+                        .ipc
+                        .read()
+                        .await
+                        .command(vec![
+                            json!("set_property"),
+                            json!("fullscreen"),
+                            json!(true),
+                        ])
+                        .await
+                    {
+                        tracing::warn!(
+                            instance_id = self.instance_id,
+                            error = %e,
+                            "動画切替後のフルスクリーン再保証に失敗"
+                        );
+                    }
+                }
+                // A-B リピートは動画の切替で引き継がない（FR-37、仕様決定 BM）。
+                // ab-loop-a/b は loadfile では mpv が自動解除しないため明示的に消す
+                self.clear_ab_points().await?;
             }
         }
-        // A-B リピートは動画の切替で引き継がない（FR-37、仕様決定 BM）。
-        // ab-loop-a/b は loadfile では mpv が自動解除しないため明示的に消す
-        self.clear_ab_points().await?;
         {
             let mut st = lock(&self.state);
             st.video_id = video_id.to_string();
+            st.format = params.ytdl_format;
             st.media_title.clear();
             st.position = 0.0;
             st.duration = 0.0;
@@ -1144,6 +1705,9 @@ impl MpvPlayer {
     pub(crate) async fn control(&self, action: &PlayerAction) -> Result<(), MpvError> {
         match action {
             PlayerAction::Pause { value } => {
+                if *value {
+                    self.prefetch.cancel_in_flight_on_pause();
+                }
                 self.ipc
                     .read()
                     .await
@@ -1174,39 +1738,8 @@ impl MpvPlayer {
                     .await?;
             }
             PlayerAction::Quality { format } => {
-                // 画質式を差し替え、現在位置を保持してリロードする（設計書 §4.3）
-                let _switch = self.video_switch_op.lock().await;
-                self.ipc
-                    .read()
-                    .await
-                    .command(vec![
-                        json!("set_property"),
-                        json!("ytdl-format"),
-                        json!(format),
-                    ])
-                    .await?;
-                let pos = self.snapshot().position;
-                let url = format!("https://www.youtube.com/watch?v={}", self.video_id());
-                // 未アンロード時だけ replace 予約を張り、既に end-file(error) 済みの場合は
-                // ended_reason のみ解除して新ロードの失敗が飲み込まれるのを防ぐ（FR-95）
-                let armed_replace = self.terminal.prepare_replace();
-                let options = json!({ "start": format!("{}", pos) });
-                self.arm_load(&url, options.clone());
-                if let Err(e) = loadfile_replace(&*self.ipc.read().await, &url, options).await {
-                    self.terminal.cancel_prepared_replace(armed_replace);
-                    self.end_loading();
-                    return Err(MpvError::Ipc(e));
-                }
-                // 適用済みの画質式を反映し、EOF 後の Ended 状態から再読み込みする場合のみ Idle へ戻す
-                // （一時停止中の画質変更で Paused が Idle に上書きされて残るのを防ぐ）
-                {
-                    let mut st = lock(&self.state);
-                    st.format = format.clone();
-                    if st.state == PlayStatus::Ended {
-                        st.state = PlayStatus::Idle;
-                    }
-                }
-                self.notify_state_dirty();
+                // プレイヤーカード上の明示画質変更: `explicit_format` を設定して現在位置でリロードする
+                self.reload_with_quality(format, true).await?;
             }
             PlayerAction::FrameStep => {
                 // コマ送りは wheel.lua の無音化ラッパへ委譲する（FR-22、仕様決定 AO）。
@@ -1278,6 +1811,69 @@ impl MpvPlayer {
         Ok(())
     }
 
+    /// `/settings` の全体画質保存を個別画質未指定インスタンスへ適用する（仕様決定 X）。
+    /// `explicit_format` をラッチせず（`None` のまま維持）、PiP 中に `pip.quality.format` が
+    /// 有効なインスタンスは PiP 画質を尊重して不要な上書きリロードを避ける。
+    pub(crate) async fn apply_global_quality(&self, global_format: &str) -> Result<(), MpvError> {
+        let is_pip = lock(&self.state).pip;
+        let effective = self
+            .prefetch
+            .resolve_global_quality_for_instance(global_format, is_pip);
+        if is_pip && *lock(&self.applied_ytdl_format) == effective {
+            self.reevaluate_prefetch();
+            return Ok(());
+        }
+        self.reload_with_quality(&effective, false).await
+    }
+
+    async fn reload_with_quality(
+        &self,
+        format: &str,
+        mark_explicit_override: bool,
+    ) -> Result<(), MpvError> {
+        // 画質式を差し替え、現在位置を保持してリロードする（設計書 §4.3）
+        let _switch = self.video_switch_op.lock().await;
+        self.current_file_loaded.store(false, Ordering::Release);
+        if mark_explicit_override {
+            *lock(&self.explicit_format) = Some(format.to_string());
+        }
+        self.reevaluate_prefetch();
+        self.ipc
+            .read()
+            .await
+            .command(vec![
+                json!("set_property"),
+                json!("ytdl-format"),
+                json!(format),
+            ])
+            .await?;
+        *lock(&self.applied_ytdl_format) = format.to_string();
+        let pos = self.snapshot().position;
+        let url = format!("https://www.youtube.com/watch?v={}", self.video_id());
+        // 未アンロード時だけ replace 予約を張り、既に end-file(error) 済みの場合は
+        // ended_reason のみ解除して新ロードの失敗が飲み込まれるのを防ぐ（FR-95）
+        let armed_replace = self.terminal.prepare_replace();
+        let options = json!({ "start": format!("{}", pos) });
+        self.clear_load_requested_at();
+        self.arm_load(&url, options.clone());
+        if let Err(e) = loadfile_replace(&*self.ipc.read().await, &url, options).await {
+            self.terminal.cancel_prepared_replace(armed_replace);
+            self.end_loading();
+            return Err(MpvError::Ipc(e));
+        }
+        // 適用済みの画質式を反映し、EOF 後の Ended 状態から再読み込みする場合のみ Idle へ戻す
+        // （一時停止中の画質変更で Paused が Idle に上書きされて残るのを防ぐ）
+        {
+            let mut st = lock(&self.state);
+            st.format = format.to_string();
+            if st.state == PlayStatus::Ended {
+                st.state = PlayStatus::Idle;
+            }
+        }
+        self.notify_state_dirty();
+        Ok(())
+    }
+
     /// A-B リピートの地点を現在位置へ設定する（FR-37、仕様決定 BM）。
     /// 現在位置は `get_property time-pos` で都度読み、状態スナップショット
     /// （300ms 間隔のサンプリング）の遅れを入れない。未取得（未ロード等）
@@ -1324,6 +1920,62 @@ impl MpvPlayer {
             ])
             .await?;
         Ok(())
+    }
+
+    /// `get_property` を短い読取ロックで発行する。mpv/ワーカー側のプロパティ未提供（`IpcError::Mpv`）
+    /// のみ `Ok(None)` へフォールバックし、切断・タイムアウト・I/O エラーはそのまま伝播する。
+    async fn get_optional_property(
+        &self,
+        property: &'static str,
+    ) -> Result<Option<serde_json::Value>, MpvError> {
+        let res = {
+            let ipc = self.ipc.read().await;
+            ipc.command(vec![json!("get_property"), json!(property)])
+                .await
+        };
+        match res {
+            Ok(v) => Ok(Some(v)),
+            Err(super::IpcError::Mpv(_)) => Ok(None),
+            Err(e) => Err(MpvError::Ipc(e)),
+        }
+    }
+
+    /// `isolated_perf` 用に `frame-drop-count`・`fps`・`time-pos` を IPC から取得する。
+    pub(crate) async fn query_frame_drop_snapshot(&self) -> Result<FrameDropSnapshot, MpvError> {
+        let frame_drop_count = self
+            .get_optional_property("frame-drop-count")
+            .await?
+            .as_ref()
+            .and_then(parse_frame_drop_count);
+        let snap = self.snapshot();
+        let time_pos = self
+            .get_optional_property("time-pos")
+            .await?
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(snap.position);
+        let mut fps = snap.fps;
+        if !(fps.is_finite() && fps > 0.0) {
+            fps = self
+                .get_optional_property("video-params")
+                .await?
+                .and_then(|v| v.get("fps").and_then(|f| f.as_f64()))
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(0.0);
+        }
+        if !(fps.is_finite() && fps > 0.0) {
+            fps = self
+                .get_optional_property("container-fps")
+                .await?
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(0.0);
+        }
+        Ok(FrameDropSnapshot {
+            frame_drop_count,
+            fps,
+            time_pos,
+        })
     }
 
     /// mpv 窓の前面化（FR-42、仕様決定 BR）。
@@ -1603,11 +2255,13 @@ impl MpvPlayer {
         }
         lock(&self.state).pip = enabled;
         self.notify_state_dirty();
+        self.reevaluate_prefetch();
         Ok(())
     }
 
     /// mpv を終了させる。quit を送り、猶予後に生きていれば kill する。
     pub(crate) async fn shutdown(&self) {
+        self.cancel_all_prefetch();
         let _ = tokio::time::timeout(QUIT_GRACE, async {
             let ipc = self.ipc.read().await;
             ipc.command(vec![json!("quit")]).await
@@ -1662,12 +2316,28 @@ impl MpvPlayer {
                     .unwrap_or(st.fps);
             }
             "eof-reached" => {
-                if data.as_bool().unwrap_or(false) {
+                let eof = data.as_bool().unwrap_or(false);
+                let prev_eof = self.eof_reached.swap(eof, Ordering::AcqRel);
+                if eof {
                     st.state = PlayStatus::Ended;
                 }
+                drop(st);
+                if eof {
+                    // 連続再生キューに次項目が武装済みなら直後の `continue_video` が
+                    // `InFlight` 先読みへ合流できるよう温存する（非継続時は `rearm_after_eof` で解放）。
+                    if lock(&self.armed).peek_next().is_none() {
+                        self.prefetch.cancel_in_flight_on_pause();
+                    }
+                } else if prev_eof {
+                    self.reevaluate_prefetch();
+                }
+                self.notify_state_dirty();
+                return;
             }
             "pause" => {
+                let prev_pause = st.pause;
                 st.pause = data.as_bool().unwrap_or(false);
+                let now_paused = st.pause;
                 // Ended / Buffering は上書きしない
                 if st.state != PlayStatus::Ended && st.state != PlayStatus::Buffering {
                     st.state = if st.pause {
@@ -1678,6 +2348,21 @@ impl MpvPlayer {
                         PlayStatus::Idle
                     };
                 }
+                drop(st);
+                if now_paused {
+                    // `--keep-open=yes` の EOF 直後に付随する `pause=true` では、次項目武装中なら
+                    // 直後の `continue_video` 合流のため `InFlight` を温存する。
+                    // 通常の一時停止や次項目なし EOF では即座に `InFlight` をキャンセルし M5 を維持する。
+                    let continuing_at_eof = self.eof_reached.load(Ordering::Acquire)
+                        && lock(&self.armed).peek_next().is_some();
+                    if !continuing_at_eof {
+                        self.prefetch.cancel_in_flight_on_pause();
+                    }
+                } else if prev_pause {
+                    self.reevaluate_prefetch();
+                }
+                self.notify_state_dirty();
+                return;
             }
             _ => return,
         }
@@ -1691,6 +2376,147 @@ impl MpvPlayer {
 
     pub(crate) fn notify_state_dirty(&self) {
         self.state_dirty.notify_one();
+    }
+
+    /// 結合テスト用: 既存の `IpcClient` + `event_pump` に接続された `MpvPlayer` を構築する。
+    #[cfg(test)]
+    pub(super) async fn new_for_ipc_test(
+        backend: PlayerBackend,
+        ipc: IpcClient,
+        ev_rx: mpsc::Receiver<IpcEvent>,
+        prefetch_ctx: Option<PrefetchContext>,
+        prefetch_resolver: Option<PrefetchResolverHook>,
+    ) -> Arc<Self> {
+        let mut dummy = if cfg!(windows) {
+            let mut c = tokio::process::Command::new("cmd");
+            c.args(["/C", "exit", "0"]);
+            c
+        } else {
+            tokio::process::Command::new("true")
+        };
+        let child = dummy
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("dummy child spawn");
+        let (ended_tx, _) = broadcast::channel(8);
+        let (ytdl_signal_tx, _) = watch::channel(0u64);
+        let (file_loaded_tx, _) = watch::channel(0u64);
+        let default_fmt = super::DEFAULT_YTDL_FORMAT.to_string();
+        let prefetch = PrefetchController::new(
+            backend,
+            prefetch_ctx,
+            default_fmt.clone(),
+            None,
+            30_000,
+            Some("yt-dlp".to_string()),
+            prefetch_resolver,
+        );
+        let opts = SpawnOptions {
+            backend,
+            worker_program: PathBuf::from("dummy"),
+            video_id: "VID_A".to_string(),
+            start_sec: 0.0,
+            ytdl_format: default_fmt.clone(),
+            ytdlp_path: Some("yt-dlp".to_string()),
+            po_token: None,
+            wheel_script: None,
+            wheel_volume_delta: None,
+            pip_geometry: None,
+            pip_fit_aspect: true,
+            tone_mapping: None,
+            hdr_compute_peak: None,
+            extra_args: None,
+            screen: None,
+            network_timeout_ms: 30_000,
+            hwdec: "auto-safe".to_string(),
+            demuxer_max_bytes: None,
+            demuxer_max_back_bytes: None,
+            log_dir: None,
+            initial_speed: 1.0,
+            initial_volume: 100.0,
+        };
+        let player = Arc::new(Self {
+            instance_id: 1,
+            ipc: RwLock::new(ipc),
+            pump: tokio::sync::Mutex::new(None),
+            event_pump_fn: super::event_pump_boxed,
+            child: tokio::sync::Mutex::new(child),
+            socket_path: PathBuf::from("dummy-test-sock"),
+            spawn_opts: Mutex::new(opts),
+            spawn_gen: AtomicU32::new(1),
+            restarts: AtomicU32::new(0),
+            last_healthy: Mutex::new(None),
+            loading_since: Mutex::new(None),
+            play_requested_at: Mutex::new(None),
+            file_loaded_tx,
+            load_retry: Mutex::new(LoadRetryState::default()),
+            ytdl_errors: Mutex::new(YtdlErrorBuffer::default()),
+            ytdl_signal_tx,
+            ytdl_verbose_enabled: AtomicBool::new(false),
+            load_gen: AtomicU64::new(0),
+            respawn_op: tokio::sync::Mutex::new(()),
+            state: Mutex::new(PlayerState {
+                instance_id: 1,
+                video_id: "VID_A".to_string(),
+                pause: false,
+                position: 0.0,
+                duration: 0.0,
+                fps: 0.0,
+                state: PlayStatus::Idle,
+                volume: 100.0,
+                speed: 1.0,
+                media_title: String::new(),
+                pip: false,
+                format: default_fmt.clone(),
+                audio_device: "auto".to_string(),
+                sub_tracks: Vec::new(),
+                sid: "auto".to_string(),
+            }),
+            state_dirty: Arc::new(tokio::sync::Notify::new()),
+            ended_tx,
+            terminal: TerminalTracker::default(),
+            events: Arc::new(crate::ports::NoopEventSink),
+            sponsor: Mutex::new(SponsorState::default()),
+            pip_prev_maximized: Mutex::new(false),
+            pip_prev_fullscreen: Mutex::new(false),
+            fs_pip: Mutex::new(FullscreenPipState::default()),
+            pip_base: Mutex::new(None),
+            pip_fit: Mutex::new(true),
+            video_aspect: Mutex::new(None),
+            pip_sent: Mutex::new(None),
+            pip_op: tokio::sync::Mutex::new(()),
+            pip_reapply_seq: AtomicU64::new(0),
+            sponsor_gen: AtomicU64::new(0),
+            video_switch_op: tokio::sync::Mutex::new(()),
+            armed: Mutex::new(ArmedQueue::default()),
+            backend,
+            explicit_format: Mutex::new(None),
+            applied_ytdl_format: Mutex::new(default_fmt),
+            applied_po_token: Mutex::new(None),
+            current_file_loaded: AtomicBool::new(false),
+            eof_reached: AtomicBool::new(false),
+            prefetch,
+            has_wheel_script: false,
+        });
+        let pump = tokio::spawn((player.event_pump_fn)(player.clone(), ev_rx));
+        *player.pump.lock().await = Some(pump);
+        player
+    }
+}
+
+impl Drop for MpvPlayer {
+    fn drop(&mut self) {
+        self.prefetch.cancel_all();
+    }
+}
+
+fn clone_ipc_error(err: &IpcError) -> IpcError {
+    match err {
+        IpcError::Io(e) => IpcError::Io(std::io::Error::new(e.kind(), e.to_string())),
+        IpcError::Mpv(msg) => IpcError::Mpv(msg.clone()),
+        IpcError::Timeout => IpcError::Timeout,
+        IpcError::Closed => IpcError::Closed,
     }
 }
 

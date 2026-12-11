@@ -41,7 +41,53 @@ ALL_FLAG_NAMES = (
     "run_windows",
     "run_windows_gpui",
     "run_windows_signing",
+    "run_player",
 )
+
+PLAYER_INTEGRATION_TESTS = (
+    "phase0_pipeline",
+    "phase1_audio_ipc",
+    "phase1_decode",
+    "phase2_video",
+    "phase3_real_youtube",
+    "phase3_streams",
+    "phase4_playback",
+    "phase5_subtitles",
+    "phase7_hdr",
+    "phase8_hwdecode",
+    "phase9_cli_ipc",
+    "phase10_zero_copy",
+)
+PLAYER_INTEGRATION_TEST_SET = frozenset(PLAYER_INTEGRATION_TESTS)
+
+# 下位共有層・上位統合層の変更は影響範囲が全体に及ぶため全 11 結合テストを実行する
+PLAYER_FULL_MODULES = frozenset(
+    {"model", "protocol", "ringbuf", "error", "session", "lib", "main"}
+)
+
+# 個別ドメインモジュール変更時の対象結合テスト写像
+PLAYER_DOMAIN_TESTS: dict[str, tuple[str, ...]] = {
+    "cli": ("phase1_audio_ipc", "phase9_cli_ipc"),
+    "ipc": ("phase1_audio_ipc", "phase9_cli_ipc"),
+    "audio": ("phase1_audio_ipc", "phase1_decode", "phase4_playback"),
+    "clock": ("phase1_audio_ipc", "phase4_playback"),
+    "demux": ("phase0_pipeline", "phase1_decode", "phase3_streams", "phase4_playback"),
+    "decode": ("phase1_decode", "phase3_streams", "phase4_playback"),
+    "ffmpeg": (
+        "phase0_pipeline",
+        "phase2_video",
+        "phase3_streams",
+        "phase4_playback",
+        "phase7_hdr",
+        "phase8_hwdecode",
+        "phase10_zero_copy",
+    ),
+    "render": ("phase0_pipeline", "phase2_video", "phase7_hdr", "phase10_zero_copy"),
+    "hdr": ("phase7_hdr",),
+    "subtitle": ("phase5_subtitles",),
+    "window": ("phase2_video", "phase4_playback", "phase9_cli_ipc", "phase10_zero_copy"),
+    "ytdl": ("phase3_streams", "phase3_real_youtube", "phase9_cli_ipc"),
+}
 
 # 非コードファイル（スキップ判定で安全にコード検証から外せる対象）
 # SC-11 により全パスの実在が検証される。
@@ -78,12 +124,12 @@ class VerificationStep:
 
 
 def all_true_flags() -> dict[str, bool]:
-    """全 5 フラグ True（フルスイート / フェイルセーフ）を返す。"""
+    """全フラグ True（フルスイート / フェイルセーフ）を返す。"""
     return {name: True for name in ALL_FLAG_NAMES}
 
 
 def all_false_flags() -> dict[str, bool]:
-    """全 5 フラグ False（consistency 常時実行のみ）を返す。"""
+    """全フラグ False（consistency 常時実行のみ）を返す。"""
     return {name: False for name in ALL_FLAG_NAMES}
 
 
@@ -113,16 +159,22 @@ def _is_root_script_file(p: str, suffix: str) -> bool:
 
 
 def _classify_single_path(p: str) -> dict[str, bool]:
-    """正規化済み単一パスに対応する 5 フラグを返す（未知パスは全 True）。"""
+    """正規化済み単一パスに対応する 6 フラグを返す（未知パスは全 True）。"""
     # 1. 非コード文書・開発メタ
     if is_doc_or_meta_path(p):
         return all_false_flags()
 
-    # 2. CI 判定本体・ワークフロー（全 5 フラグ True）
+    # 2. CI 判定本体・ワークフロー（全フラグ True）
     if p == "scripts/ci_changes.py" or p.startswith(".github/"):
         return all_true_flags()
 
-    # 3. 補助 Python スクリプト（ci_changes.py 除く、consistency 常時実行で検証）
+    # 2b. FFmpeg LGPL 取得・検査スクリプト（ytb-player の両 OS 検証を起動）
+    if p == "scripts/download_ffmpeg.py":
+        flags = all_false_flags()
+        flags["run_player"] = True
+        return flags
+
+    # 3. 補助 Python スクリプト（ci_changes.py / download_ffmpeg.py 除く、consistency 常時実行で検証）
     if _is_root_script_file(p, ".py"):
         return all_false_flags()
 
@@ -137,8 +189,18 @@ def _classify_single_path(p: str) -> dict[str, bool]:
         flags["run_windows_signing"] = True
         return flags
 
-    # 6. Rust ワークスペース共通基盤・共有コア ytb-core（ytb-gpui へ波及）
-    if p in RUST_COMMON_FILES or p.startswith(".cargo/") or p.startswith("crates/ytb-core/"):
+    # 6. Rust ワークスペース共通基盤（ytb-core / ytb-gpui / ytb-player 全クレートへ波及）
+    if p in RUST_COMMON_FILES or p.startswith(".cargo/"):
+        flags = all_false_flags()
+        flags["run_rustfmt"] = True
+        flags["run_rust"] = True
+        flags["run_windows"] = True
+        flags["run_windows_gpui"] = True
+        flags["run_player"] = True
+        return flags
+
+    # 6b. 共有コア ytb-core（ytb-gpui へ波及、独立ワーカー ytb-player には波及しない）
+    if p.startswith("crates/ytb-core/"):
         flags = all_false_flags()
         flags["run_rustfmt"] = True
         flags["run_rust"] = True
@@ -154,8 +216,82 @@ def _classify_single_path(p: str) -> dict[str, bool]:
         flags["run_windows_gpui"] = True
         return flags
 
-    # 8. 未知パスは安全側へ倒して全 5 フラグ True
+    # 7b. メディアワーカー ytb-player 単独
+    if p.startswith("crates/ytb-player/"):
+        flags = all_false_flags()
+        flags["run_rustfmt"] = True
+        flags["run_player"] = True
+        return flags
+
+    # 8. 未知パスは安全側へ倒して全フラグ True
     return all_true_flags()
+
+
+def select_player_integration_tests(
+    paths: Sequence[str] | None,
+) -> tuple[str, ...] | None:
+    """変更ファイル群から ytb-player の対象結合テストを決定論的に選ぶ。
+
+    Returns:
+        - `None`: フル実行（`--all-targets`、統合ゲート・共有層/統合層・共通基盤変更・未知パス）
+        - `()`: `run_player` 対象の変更なし
+        - `tuple[str, ...]`: PR サブセット実行する結合テストターゲット名（昇順）
+    """
+    if not paths:
+        return None
+
+    normalized = [normalize_path(p) for p in paths if normalize_path(p)]
+    if not normalized:
+        return None
+
+    selected: set[str] = set()
+    for p in normalized:
+        if (
+            p == "scripts/ci_changes.py"
+            or p == "scripts/download_ffmpeg.py"
+            or p.startswith(".github/")
+            or p in RUST_COMMON_FILES
+            or p.startswith(".cargo/")
+            or p == "crates/ytb-player/Cargo.toml"
+        ):
+            return None
+
+        if not p.startswith("crates/ytb-player/"):
+            # 未知パス（run_player=True に倒れる安全側対象）はフル実行へ倒す
+            if _classify_single_path(p)["run_player"]:
+                return None
+            continue
+
+        rel = p[len("crates/ytb-player/") :]
+        if rel.startswith("src/") and rel.endswith(".rs"):
+            mod_name = rel[len("src/") : -len(".rs")].split("/", 1)[0]
+            if mod_name in PLAYER_FULL_MODULES:
+                return None
+            if mod_name in PLAYER_DOMAIN_TESTS:
+                selected.update(PLAYER_DOMAIN_TESTS[mod_name])
+                continue
+            return None
+
+        if rel.startswith("tests/") and rel.endswith(".rs"):
+            stem = rel[len("tests/") : -len(".rs")]
+            if "/" not in stem and stem in PLAYER_INTEGRATION_TEST_SET:
+                selected.add(stem)
+                continue
+            return None
+
+        return None
+
+    return tuple(sorted(selected))
+
+
+def build_player_test_args(targets: tuple[str, ...] | None) -> list[str]:
+    """`cargo test -p ytb-player --locked` へ渡すターゲット引数一覧を組み立てる。"""
+    if not targets:
+        return ["--all-targets"]
+    args = ["--lib"]
+    for name in targets:
+        args.extend(["--test", name])
+    return args
 
 
 def classify_paths(paths: Sequence[str] | None) -> dict[str, bool]:
@@ -254,6 +390,19 @@ def detect_changed_files(
     if not merge_base_sha:
         return None
     return _git_diff_names(repo_root, merge_base_sha, head_sha)
+
+
+def resolve_default_local_base(repo_root: Path = ROOT) -> str | None:
+    """特定開発ブランチ名をハードコードせず、既定のローカル比較基準 ref を動的解決する。"""
+    sym = _git(repo_root, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])
+    if sym.returncode == 0:
+        ref = sym.stdout.decode("utf-8", errors="replace").strip()
+        if ref and _resolve_commit_ref(repo_root, ref):
+            return ref
+    for candidate in ("origin/main", "main"):
+        if _resolve_commit_ref(repo_root, candidate):
+            return candidate
+    return None
 
 
 def detect_local_changed_files(
@@ -361,12 +510,39 @@ def check_node_major_version(
     return None
 
 
+def _build_player_ffmpeg_env(
+    repo_root: Path,
+    platform: str,
+    base_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """ytb-player のビルド・テスト向け FFmpeg 環境変数（FFMPEG_DIR / PATH / LD_LIBRARY_PATH）を組み立てる。"""
+    is_win = platform == "win32"
+    host = "windows" if is_win else "linux"
+    sep = ";" if is_win else ":"
+    ffmpeg_root = (repo_root / ".ffmpeg-cache" / host / "ffmpeg").resolve()
+    ffmpeg_bin = ffmpeg_root / "bin"
+    current = os.environ if base_env is None else base_env
+    existing_path = current.get("PATH", "")
+    overrides: dict[str, str] = {
+        "FFMPEG_DIR": str(ffmpeg_root),
+        "PATH": f"{ffmpeg_bin}{sep}{existing_path}" if existing_path else str(ffmpeg_bin),
+    }
+    if not is_win:
+        ffmpeg_lib = ffmpeg_root / "lib"
+        existing_ld = current.get("LD_LIBRARY_PATH", "")
+        overrides["LD_LIBRARY_PATH"] = (
+            f"{ffmpeg_lib}{sep}{existing_ld}" if existing_ld else str(ffmpeg_lib)
+        )
+    return overrides
+
+
 def build_local_verification_plan(
     flags: dict[str, bool],
     *,
     platform: str = sys.platform,
     repo_root: Path = ROOT,
     python_exe: str = sys.executable,
+    player_targets: tuple[str, ...] | None = None,
 ) -> list[VerificationStep]:
     """判定フラグと実行 OS からローカル検証ステップ一覧を組み立てる。"""
     py_env = {"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
@@ -447,12 +623,15 @@ def build_local_verification_plan(
             steps.extend(
                 [
                     VerificationStep(
-                        name="windows:clippy-workspace",
-                        display_command="cargo clippy --workspace --all-targets --locked -- -D warnings",
+                        name="windows:clippy-default",
+                        display_command="cargo clippy -p ytb-core -p ytb-gpui --all-targets --locked -- -D warnings",
                         argv=(
                             cargo,
                             "clippy",
-                            "--workspace",
+                            "-p",
+                            "ytb-core",
+                            "-p",
+                            "ytb-gpui",
                             "--all-targets",
                             "--locked",
                             "--",
@@ -461,9 +640,9 @@ def build_local_verification_plan(
                         ),
                     ),
                     VerificationStep(
-                        name="windows:test-workspace",
-                        display_command="cargo test --workspace --locked",
-                        argv=(cargo, "test", "--workspace", "--locked"),
+                        name="windows:test-default",
+                        display_command="cargo test -p ytb-core -p ytb-gpui --locked",
+                        argv=(cargo, "test", "-p", "ytb-core", "-p", "ytb-gpui", "--locked"),
                     ),
                 ]
             )
@@ -515,7 +694,7 @@ def build_local_verification_plan(
             steps.append(
                 VerificationStep(
                     name="windows:gpui",
-                    display_command="cargo clippy/test --workspace (Windows only)",
+                    display_command="cargo clippy/test -p ytb-core -p ytb-gpui (Windows only)",
                     skip_reason="non-Windows",
                 )
             )
@@ -527,6 +706,43 @@ def build_local_verification_plan(
                     skip_reason="non-Windows",
                 )
             )
+
+    if flags.get("run_player"):
+        player_args = build_player_test_args(player_targets)
+        player_args_str = " ".join(player_args)
+        player_env = _build_player_ffmpeg_env(repo_root, platform)
+        steps.extend(
+            [
+                VerificationStep(
+                    name="player:download-ffmpeg",
+                    display_command="python scripts/download_ffmpeg.py",
+                    argv=(python_exe, "scripts/download_ffmpeg.py"),
+                    env_overrides=py_env,
+                ),
+                VerificationStep(
+                    name="player:clippy",
+                    display_command="cargo clippy -p ytb-player --locked --all-targets -- -D warnings",
+                    argv=(
+                        cargo,
+                        "clippy",
+                        "-p",
+                        "ytb-player",
+                        "--locked",
+                        "--all-targets",
+                        "--",
+                        "-D",
+                        "warnings",
+                    ),
+                    env_overrides=player_env,
+                ),
+                VerificationStep(
+                    name="player:test",
+                    display_command=f"cargo test -p ytb-player --locked {player_args_str}",
+                    argv=(cargo, "test", "-p", "ytb-player", "--locked", *player_args),
+                    env_overrides=player_env,
+                ),
+            ]
+        )
 
     return steps
 
@@ -594,7 +810,15 @@ def run_local_mode(
         changed = None
 
     flags = all_true_flags() if full else classify_paths(changed)
-    plan = build_local_verification_plan(flags, platform=platform, repo_root=repo_root)
+    player_targets = (
+        None if full else select_player_integration_tests(changed)
+    )
+    plan = build_local_verification_plan(
+        flags,
+        platform=platform,
+        repo_root=repo_root,
+        player_targets=player_targets,
+    )
 
     results: list[tuple[VerificationStep, str]] = []
     exit_code = 0
@@ -695,17 +919,38 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="ローカル検証モードで変更差分にかかわらずフルスイートを対象にする",
     )
+    parser.add_argument(
+        "--player-test-args",
+        action="store_true",
+        help="ytb-player の cargo test 対象引数（1 行 1 引数）のみ出力して終了する",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     if args.plan and args.run:
         parser.error("--plan と --run は同時に指定できません")
 
+    if args.player_test_args:
+        changed = detect_changed_files(
+            event=args.event,
+            base=args.base,
+            head=args.head,
+            before=args.before,
+            after=args.after,
+        )
+        targets = select_player_integration_tests(changed)
+        for token in build_player_test_args(targets):
+            print(token)
+        return 0
+
     local_mode = args.local_base is not None or args.plan or args.run or args.full
     if local_mode:
-        if args.local_base is None and not args.full:
-            parser.error("--plan / --run には --local-base または --full が必要です")
+        effective_base = args.local_base
+        if effective_base is None and not args.full:
+            effective_base = resolve_default_local_base()
+            if effective_base is None:
+                parser.error("--plan / --run には --local-base または --full が必要です")
         return run_local_mode(
-            base_ref=args.local_base,
+            base_ref=effective_base,
             run_steps=args.run,
             full=args.full,
         )

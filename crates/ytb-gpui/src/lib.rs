@@ -120,27 +120,6 @@ fn resolve_host_integration_policy(
     }
 }
 
-/// `wheel.lua` を埋め込み内容と同期する（既存一致時は書き込みスキップ）。
-fn sync_wheel_lua(path: &Path) -> Option<PathBuf> {
-    if let Ok(existing) = std::fs::read(path) {
-        if existing == mpv::WHEEL_LUA.as_bytes() {
-            return Some(path.to_path_buf());
-        }
-    }
-    let write_res = path
-        .parent()
-        .map(std::fs::create_dir_all)
-        .transpose()
-        .and_then(|_| std::fs::write(path, mpv::WHEEL_LUA));
-    match write_res {
-        Ok(()) => Some(path.to_path_buf()),
-        Err(e) => {
-            tracing::warn!(error = %e, "wheel.lua の書き出しに失敗");
-            None
-        }
-    }
-}
-
 /// GPUI ネイティブアプリケーションのエントリポイント。
 pub fn run() {
     util::perf::mark_process_start();
@@ -278,7 +257,7 @@ pub fn run() {
         ytapi_initial_key,
         http_clients.standard.clone(),
     ));
-    let wheel_script = sync_wheel_lua(&paths.data_dir.join("mpv").join("wheel.lua"));
+    let wheel_lua_path = Some(paths.data_dir.join("mpv").join("wheel.lua"));
 
     let popup_close_hook: mpv::VideoEndHook = {
         let hook_popup = Arc::clone(&popup_window);
@@ -328,7 +307,7 @@ pub fn run() {
         db.clone(),
         paths.socket_dir.clone(),
         ytdlp_resolver.clone(),
-        wheel_script,
+        wheel_lua_path,
         Some(paths.log_dir.clone()),
         http_clients.standard.clone(),
         popup_close_hook,
@@ -447,20 +426,16 @@ pub fn run() {
     // cold start の argv deep link を取り込む
     deep_link::handle_argv(&pending_urls, event_sink.as_ref(), &argv);
 
-    // M4 計測フック: isolated_perf かつ YB_PERF_M4_VIDEO_ID 指定時に自動再生を開始する
+    // isolated_perf 限定ベンチマークシナリオ起動フック（通常起動時は一切発火しない）
     if paths.isolated_perf {
-        if let Some(vid) = std::env::var("YB_PERF_M4_VIDEO_ID")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-        {
-            let m4_players = Arc::clone(&players);
-            rt_handle.spawn(async move {
-                if let Err(e) = m4_players.play(&vid, 0.0, None, false).await {
-                    tracing::warn!(video_id = %vid, error = %e, "M4 ベンチ再生開始に失敗");
-                    util::perf::log_startup_phase("m4_error", util::perf::elapsed_ms(), None);
-                }
-            });
+        if let Some(scenario) = parse_isolated_perf_scenario(|key| std::env::var(key).ok()) {
+            let ytdl_format = db
+                .setting_get(yt::SETTING_QUALITY_FORMAT)
+                .ok()
+                .flatten()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            spawn_isolated_perf_scenario(Arc::clone(&players), &rt_handle, scenario, ytdl_format);
         }
     }
 
@@ -593,6 +568,460 @@ pub fn run() {
     }
 }
 
+/// `isolated_perf` 限定で排他起動するベンチマークシナリオ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum IsolatedPerfScenario {
+    M4Single {
+        video_id: String,
+    },
+    M5Paused {
+        video_id: String,
+    },
+    QueueSwitch {
+        first_video_id: String,
+        second_video_id: String,
+    },
+    MultiPlay {
+        video_ids: Vec<String>,
+        duration_sec: u64,
+    },
+}
+
+const DEFAULT_MULTI_PLAY_DURATION_SEC: u64 = 30;
+const MAX_MULTI_PLAY_WINDOWS: usize = 4;
+
+fn parse_isolated_perf_scenario<F>(get_env: F) -> Option<IsolatedPerfScenario>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let non_empty = |key: &str| {
+        get_env(key)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    if let Some(video_id) = non_empty("YB_PERF_M4_VIDEO_ID") {
+        return Some(IsolatedPerfScenario::M4Single { video_id });
+    }
+    if let Some(video_id) = non_empty("YB_PERF_M5_PAUSE_VIDEO_ID") {
+        return Some(IsolatedPerfScenario::M5Paused { video_id });
+    }
+    if let Some(raw) = non_empty("YB_PERF_QUEUE_SWITCH_VIDEOS") {
+        let mut parts = raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if let (Some(first_video_id), Some(second_video_id)) = (parts.next(), parts.next()) {
+            return Some(IsolatedPerfScenario::QueueSwitch {
+                first_video_id,
+                second_video_id,
+            });
+        }
+    }
+    if let Some(raw) = non_empty("YB_PERF_MULTI_VIDEO_IDS") {
+        let video_ids: Vec<String> = raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .take(MAX_MULTI_PLAY_WINDOWS)
+            .map(ToString::to_string)
+            .collect();
+        if !video_ids.is_empty() {
+            let duration_sec = non_empty("YB_PERF_MULTI_DURATION_SEC")
+                .and_then(|s| s.parse::<u64>().ok())
+                .map(|v| v.clamp(1, 600))
+                .unwrap_or(DEFAULT_MULTI_PLAY_DURATION_SEC);
+            return Some(IsolatedPerfScenario::MultiPlay {
+                video_ids,
+                duration_sec,
+            });
+        }
+    }
+    None
+}
+
+async fn wait_for_file_loaded(
+    rx: &mut tokio::sync::watch::Receiver<u64>,
+    target_count: u64,
+    timeout: Duration,
+) -> bool {
+    if *rx.borrow() >= target_count {
+        return true;
+    }
+    tokio::time::timeout(timeout, async {
+        loop {
+            if rx.changed().await.is_err() {
+                return false;
+            }
+            if *rx.borrow_and_update() >= target_count {
+                return true;
+            }
+        }
+    })
+    .await
+    .unwrap_or(false)
+}
+
+async fn wait_for_prefetch_settled(
+    rx: &mut tokio::sync::watch::Receiver<ytb_core::mpv::PrefetchStatus>,
+    target_video_id: &str,
+    timeout: Duration,
+) -> bool {
+    let is_settled = |status: &ytb_core::mpv::PrefetchStatus| {
+        matches!(
+            status,
+            ytb_core::mpv::PrefetchStatus::Ready(vid) | ytb_core::mpv::PrefetchStatus::Failed(vid)
+                if vid == target_video_id
+        )
+    };
+    if is_settled(&rx.borrow()) {
+        return true;
+    }
+    tokio::time::timeout(timeout, async {
+        loop {
+            if rx.changed().await.is_err() {
+                return false;
+            }
+            if is_settled(&rx.borrow_and_update()) {
+                return true;
+            }
+        }
+    })
+    .await
+    .unwrap_or(false)
+}
+
+fn spawn_isolated_perf_scenario(
+    players: Arc<mpv::PlayerManager>,
+    rt_handle: &tokio::runtime::Handle,
+    scenario: IsolatedPerfScenario,
+    ytdl_format: Option<String>,
+) {
+    match scenario {
+        IsolatedPerfScenario::M4Single { video_id } => {
+            rt_handle.spawn(async move {
+                if let Err(e) = players.play(&video_id, 0.0, ytdl_format, false).await {
+                    tracing::warn!(video_id = %video_id, error = %e, "M4 ベンチ再生開始に失敗");
+                    util::perf::log_startup_phase("m4_error", util::perf::elapsed_ms(), None);
+                }
+            });
+        }
+        IsolatedPerfScenario::M5Paused { video_id } => {
+            rt_handle.spawn(async move {
+                let instance_id = match players.play(&video_id, 0.0, ytdl_format, false).await {
+                    Ok(id) => id,
+                    Err(e) => {
+                        tracing::warn!(video_id = %video_id, error = %e, "M5 一時停止ベンチ再生開始に失敗");
+                        util::perf::log_startup_phase(
+                            "m5_paused_error",
+                            util::perf::elapsed_ms(),
+                            None,
+                        );
+                        return;
+                    }
+                };
+                let Some(mut rx) = players.subscribe_file_loaded(instance_id) else {
+                    let _ = players.close(instance_id).await;
+                    util::perf::log_startup_phase(
+                        "m5_paused_error",
+                        util::perf::elapsed_ms(),
+                        None,
+                    );
+                    return;
+                };
+                if !wait_for_file_loaded(&mut rx, 1, Duration::from_secs(90)).await {
+                    tracing::warn!(instance_id, "M5 一時停止ベンチの file-loaded 待機がタイムアウト");
+                    let _ = players.close(instance_id).await;
+                    util::perf::log_startup_phase(
+                        "m5_paused_error",
+                        util::perf::elapsed_ms(),
+                        None,
+                    );
+                    return;
+                }
+                if let Err(e) = players
+                    .control(
+                        instance_id,
+                        &ytb_core::model::PlayerAction::Pause { value: true },
+                    )
+                    .await
+                {
+                    tracing::warn!(instance_id, error = %e, "M5 一時停止ベンチの pause(true) に失敗");
+                    let _ = players.close(instance_id).await;
+                    util::perf::log_startup_phase(
+                        "m5_paused_error",
+                        util::perf::elapsed_ms(),
+                        None,
+                    );
+                    return;
+                }
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                let mut pause_reflected = false;
+                while tokio::time::Instant::now() < deadline {
+                    if players
+                        .list()
+                        .iter()
+                        .any(|p| p.instance_id == instance_id && p.pause)
+                    {
+                        pause_reflected = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                if !pause_reflected {
+                    tracing::warn!(instance_id, "M5 一時停止ベンチの pause=true 反映確認がタイムアウト");
+                    let _ = players.close(instance_id).await;
+                    util::perf::log_startup_phase(
+                        "m5_paused_error",
+                        util::perf::elapsed_ms(),
+                        None,
+                    );
+                    return;
+                }
+                util::perf::log_startup_phase(
+                    "m5_paused_ready",
+                    util::perf::elapsed_ms(),
+                    None,
+                );
+            });
+        }
+        IsolatedPerfScenario::QueueSwitch {
+            first_video_id,
+            second_video_id,
+        } => {
+            rt_handle.spawn(async move {
+                let instance_id = match players
+                    .play(&first_video_id, 0.0, ytdl_format, false)
+                    .await
+                {
+                    Ok(id) => id,
+                    Err(e) => {
+                        tracing::warn!(video_id = %first_video_id, error = %e, "連続再生切替ベンチの 1 本目再生開始に失敗");
+                        util::perf::log_startup_phase(
+                            "queue_switch_error",
+                            util::perf::elapsed_ms(),
+                            None,
+                        );
+                        return;
+                    }
+                };
+                let Some(mut rx) = players.subscribe_file_loaded(instance_id) else {
+                    let _ = players.close(instance_id).await;
+                    util::perf::log_startup_phase(
+                        "queue_switch_error",
+                        util::perf::elapsed_ms(),
+                        None,
+                    );
+                    return;
+                };
+                if !wait_for_file_loaded(&mut rx, 1, Duration::from_secs(90)).await {
+                    tracing::warn!(instance_id, "連続再生切替ベンチの 1 本目 file-loaded 待機がタイムアウト");
+                    let _ = players.close(instance_id).await;
+                    util::perf::log_startup_phase(
+                        "queue_switch_error",
+                        util::perf::elapsed_ms(),
+                        None,
+                    );
+                    return;
+                }
+                let prefetch_rx = players.subscribe_prefetch_settled(instance_id);
+                let queue = vec![ytb_core::model::QueueArmItem {
+                    uid: 1,
+                    video_id: second_video_id.clone(),
+                }];
+                if let Err(e) = players.set_queue(instance_id, queue, false, None).await {
+                    tracing::warn!(instance_id, error = %e, "連続再生切替ベンチの arm_queue に失敗");
+                    let _ = players.close(instance_id).await;
+                    util::perf::log_startup_phase(
+                        "queue_switch_error",
+                        util::perf::elapsed_ms(),
+                        None,
+                    );
+                    return;
+                }
+                if let Some(mut prx) = prefetch_rx {
+                    let _ = wait_for_prefetch_settled(
+                        &mut prx,
+                        &second_video_id,
+                        Duration::from_secs(30),
+                    )
+                    .await;
+                } else {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                let before_seq = *rx.borrow();
+                if let Err(e) = players.switch(instance_id, &second_video_id, 0.0).await {
+                    tracing::warn!(instance_id, error = %e, "連続再生切替ベンチの次項目切替に失敗");
+                    let _ = players.close(instance_id).await;
+                    util::perf::log_startup_phase(
+                        "queue_switch_error",
+                        util::perf::elapsed_ms(),
+                        None,
+                    );
+                    return;
+                }
+                if !wait_for_file_loaded(&mut rx, before_seq + 1, Duration::from_secs(90)).await {
+                    tracing::warn!(instance_id, "連続再生切替ベンチの 2 本目 file-loaded 待機がタイムアウト");
+                    let _ = players.close(instance_id).await;
+                    util::perf::log_startup_phase(
+                        "queue_switch_error",
+                        util::perf::elapsed_ms(),
+                        None,
+                    );
+                }
+            });
+        }
+        IsolatedPerfScenario::MultiPlay {
+            video_ids,
+            duration_sec,
+        } => {
+            rt_handle.spawn(async move {
+                let mut play_tasks = Vec::with_capacity(video_ids.len());
+                for vid in video_ids {
+                    let p = Arc::clone(&players);
+                    let fmt = ytdl_format.clone();
+                    play_tasks.push(tokio::spawn(async move {
+                        p.play(&vid, 0.0, fmt, false).await
+                    }));
+                }
+                let mut instances = Vec::with_capacity(play_tasks.len());
+                let mut play_failed = false;
+                let mut idx = 0;
+                while idx < play_tasks.len() {
+                    let task = &mut play_tasks[idx];
+                    idx += 1;
+                    match task.await {
+                        Ok(Ok(instance_id)) => {
+                            let Some(rx) = players.subscribe_file_loaded(instance_id) else {
+                                play_failed = true;
+                                break;
+                            };
+                            instances.push((instance_id, rx));
+                        }
+                        Ok(Err(e)) => {
+                            tracing::warn!(error = %e, "マルチ再生ベンチのインスタンス起動に失敗");
+                            play_failed = true;
+                            break;
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "マルチ再生ベンチのタスク実行に失敗");
+                            play_failed = true;
+                            break;
+                        }
+                    }
+                }
+                if play_failed {
+                    for rem in &play_tasks[idx..] {
+                        rem.abort();
+                    }
+                    // 別ワーカースレッド上で進行中の spawn・登録完了を待ち切ってから close_all する
+                    for rem in &mut play_tasks[idx..] {
+                        let _ = rem.await;
+                    }
+                    players.close_all().await;
+                    util::perf::log_startup_phase(
+                        "multi_play_error",
+                        util::perf::elapsed_ms(),
+                        None,
+                    );
+                    return;
+                }
+                let mut wait_tasks = Vec::with_capacity(instances.len());
+                let mut instance_ids = Vec::with_capacity(instances.len());
+                for (inst_id, mut rx) in instances {
+                    instance_ids.push(inst_id);
+                    wait_tasks.push(tokio::spawn(async move {
+                        wait_for_file_loaded(&mut rx, 1, Duration::from_secs(120)).await
+                    }));
+                }
+                let mut wait_failed = false;
+                let mut w_idx = 0;
+                while w_idx < wait_tasks.len() {
+                    let ok = (&mut wait_tasks[w_idx]).await.unwrap_or(false);
+                    w_idx += 1;
+                    if !ok {
+                        tracing::warn!("マルチ再生ベンチの file-loaded 待機がタイムアウト");
+                        wait_failed = true;
+                        break;
+                    }
+                }
+                if wait_failed {
+                    for rem in &wait_tasks[w_idx..] {
+                        rem.abort();
+                    }
+                    for rem in &mut wait_tasks[w_idx..] {
+                        let _ = rem.await;
+                    }
+                    players.close_all().await;
+                    util::perf::log_startup_phase(
+                        "multi_play_error",
+                        util::perf::elapsed_ms(),
+                        None,
+                    );
+                    return;
+                }
+                for &inst_id in &instance_ids {
+                    match players.frame_drop_snapshot(inst_id).await {
+                        Ok(snap) => {
+                            util::perf::log_frame_drop_snapshot(
+                                inst_id,
+                                "start",
+                                snap.frame_drop_count,
+                                snap.fps,
+                                snap.time_pos,
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!(instance_id = inst_id, error = %e, "開始時 frame_drop_snapshot 取得に失敗");
+                            players.close_all().await;
+                            util::perf::log_startup_phase(
+                                "multi_play_error",
+                                util::perf::elapsed_ms(),
+                                None,
+                            );
+                            return;
+                        }
+                    }
+                }
+                util::perf::log_startup_phase(
+                    "multi_play_ready",
+                    util::perf::elapsed_ms(),
+                    None,
+                );
+                tokio::time::sleep(Duration::from_secs(duration_sec)).await;
+                for &inst_id in &instance_ids {
+                    match players.frame_drop_snapshot(inst_id).await {
+                        Ok(snap) => {
+                            util::perf::log_frame_drop_snapshot(
+                                inst_id,
+                                "end",
+                                snap.frame_drop_count,
+                                snap.fps,
+                                snap.time_pos,
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!(instance_id = inst_id, error = %e, "終了時 frame_drop_snapshot 取得に失敗");
+                            players.close_all().await;
+                            util::perf::log_startup_phase(
+                                "multi_play_error",
+                                util::perf::elapsed_ms(),
+                                None,
+                            );
+                            return;
+                        }
+                    }
+                }
+                util::perf::log_startup_phase(
+                    "multi_play_done",
+                    util::perf::elapsed_ms(),
+                    None,
+                );
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -635,5 +1064,72 @@ mod tests {
         assert!(!perf.register_native_host);
         assert!(!perf.register_deep_link);
         assert!(!perf.start_native_ipc);
+    }
+
+    /// V41-PERF-003: `isolated_perf` シナリオ環境変数の排他解決とパラメータ解析。
+    #[test]
+    fn v41_perf_003_parse_isolated_perf_scenario_handles_all_modes_and_exclusivity() {
+        let none = parse_isolated_perf_scenario(|_| None);
+        assert_eq!(none, None);
+
+        let m4 = parse_isolated_perf_scenario(|k| match k {
+            "YB_PERF_M4_VIDEO_ID" => Some(" dQw4w9WgXcQ ".to_string()),
+            "YB_PERF_M5_PAUSE_VIDEO_ID" => Some("ignored".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            m4,
+            Some(IsolatedPerfScenario::M4Single {
+                video_id: "dQw4w9WgXcQ".to_string()
+            })
+        );
+
+        let m5 = parse_isolated_perf_scenario(|k| match k {
+            "YB_PERF_M5_PAUSE_VIDEO_ID" => Some("vidPause01".to_string()),
+            "YB_PERF_QUEUE_SWITCH_VIDEOS" => Some("a,b".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            m5,
+            Some(IsolatedPerfScenario::M5Paused {
+                video_id: "vidPause01".to_string()
+            })
+        );
+
+        let qs = parse_isolated_perf_scenario(|k| match k {
+            "YB_PERF_QUEUE_SWITCH_VIDEOS" => Some(" vid1 , vid2 , vid3 ".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            qs,
+            Some(IsolatedPerfScenario::QueueSwitch {
+                first_video_id: "vid1".to_string(),
+                second_video_id: "vid2".to_string(),
+            })
+        );
+
+        let qs_invalid = parse_isolated_perf_scenario(|k| match k {
+            "YB_PERF_QUEUE_SWITCH_VIDEOS" => Some("only_one".to_string()),
+            _ => None,
+        });
+        assert_eq!(qs_invalid, None);
+
+        let multi = parse_isolated_perf_scenario(|k| match k {
+            "YB_PERF_MULTI_VIDEO_IDS" => Some("v1, v2, v3, v4, v5".to_string()),
+            "YB_PERF_MULTI_DURATION_SEC" => Some("45".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            multi,
+            Some(IsolatedPerfScenario::MultiPlay {
+                video_ids: vec![
+                    "v1".to_string(),
+                    "v2".to_string(),
+                    "v3".to_string(),
+                    "v4".to_string(),
+                ],
+                duration_sec: 45,
+            })
+        );
     }
 }

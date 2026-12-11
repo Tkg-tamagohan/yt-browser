@@ -9,7 +9,7 @@ Windows バイナリの Authenticode 署名（構造・信頼チェーン・SHA-
 CI ランナー上でのみ -TrustCertPath を指定することで、秘密鍵を含まない公開証明書（.cer）を
 Cert:\LocalMachine\Root へ一時登録して検証し、finally で必ず削除する。
 -AuditDir を指定した場合は sign_windows.ps1 の監査ログ（失敗ゼロ・未完了ゼロ・対象一致・
-アプリ本体と NSIS アンインストーラのキャプチャ存在）を検証し、両キャプチャも署名検証対象へ加える。
+アプリ本体・メディアワーカー・NSIS アンインストーラのキャプチャ存在）を検証し、3 点キャプチャとセットアップの 4 点を一括検証する。
 #>
 param(
     [Parameter(Mandatory = $true)]
@@ -62,6 +62,7 @@ if (-not [string]::IsNullOrWhiteSpace($AuditDir)) {
     $okById = @{}
     $okTargets = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     $appCapturedPaths = @()
+    $playerCapturedPaths = @()
     $uninstallerCapturedPaths = @()
     foreach ($of in $okFiles) {
         $okObj = [System.IO.File]::ReadAllText($of.FullName, $utf8NoBom) | ConvertFrom-Json
@@ -69,19 +70,30 @@ if (-not [string]::IsNullOrWhiteSpace($AuditDir)) {
         if (-not [string]::IsNullOrWhiteSpace($okObj.target)) {
             [void]$okTargets.Add($okObj.target)
         }
+        if ($null -ne $okObj.PSObject.Properties['leaf'] -and -not [string]::IsNullOrWhiteSpace($okObj.leaf)) {
+            if ($okObj.leaf -imatch '^(av|sw).+\.dll$') {
+                throw "署名監査ログに非署名対象であるべき FFmpeg 共有 DLL の署名記録があります: $($okObj.leaf)"
+            }
+        }
         if ($null -ne $okObj.PSObject.Properties['capturedPath'] -and -not [string]::IsNullOrWhiteSpace($okObj.capturedPath)) {
             $kind = ''
             if ($null -ne $okObj.PSObject.Properties['captureKind'] -and -not [string]::IsNullOrWhiteSpace($okObj.captureKind)) {
                 $kind = $okObj.captureKind.Trim().ToLowerInvariant()
             } elseif ($null -ne $okObj.PSObject.Properties['leaf'] -and $okObj.leaf -ieq 'yt-browser.exe') {
                 $kind = 'app'
+            } elseif ($null -ne $okObj.PSObject.Properties['leaf'] -and $okObj.leaf -ieq 'ytb-player.exe') {
+                $kind = 'player'
             } else {
                 $kind = 'uninstaller'
             }
             if ($kind -eq 'app') {
                 $appCapturedPaths += $okObj.capturedPath
-            } else {
+            } elseif ($kind -eq 'player') {
+                $playerCapturedPaths += $okObj.capturedPath
+            } elseif ($kind -eq 'uninstaller') {
                 $uninstallerCapturedPaths += $okObj.capturedPath
+            } else {
+                throw "署名監査ログに想定外の captureKind が記録されています: $kind"
             }
         }
     }
@@ -102,11 +114,14 @@ if (-not [string]::IsNullOrWhiteSpace($AuditDir)) {
     if ($appCapturedPaths.Count -eq 0) {
         throw "署名監査ログにアプリ本体 (yt-browser.exe) の署名キャプチャが見つかりません。"
     }
+    if ($playerCapturedPaths.Count -eq 0) {
+        throw "署名監査ログにメディアワーカー (ytb-player.exe) の署名キャプチャが見つかりません。"
+    }
     if ($uninstallerCapturedPaths.Count -eq 0) {
         throw "署名監査ログに NSIS アンインストーラの署名キャプチャが見つかりません (!uninstfinalize の未実行または署名失敗の可能性があります)。"
     }
 
-    foreach ($cap in @($appCapturedPaths + $uninstallerCapturedPaths)) {
+    foreach ($cap in @($appCapturedPaths + $playerCapturedPaths + $uninstallerCapturedPaths)) {
         if (-not (Test-Path -LiteralPath $cap -PathType Leaf)) {
             throw "キャプチャ済み署名ファイルが見つかりません: $cap"
         }
@@ -115,7 +130,7 @@ if (-not [string]::IsNullOrWhiteSpace($AuditDir)) {
             $resolvedTargets += $resolvedCap
         }
     }
-    Write-Host "署名監査ログ検証 OK (実行=$($startFiles.Count) 件、失敗=0 件、本体捕捉=$($appCapturedPaths.Count) 件、アンインストーラ捕捉=$($uninstallerCapturedPaths.Count) 件)"
+    Write-Host "署名監査ログ検証 OK (実行=$($startFiles.Count) 件、失敗=0 件、本体捕捉=$($appCapturedPaths.Count) 件、ワーカー捕捉=$($playerCapturedPaths.Count) 件、アンインストーラ捕捉=$($uninstallerCapturedPaths.Count) 件)"
 }
 
 $normalizedExpected = ''

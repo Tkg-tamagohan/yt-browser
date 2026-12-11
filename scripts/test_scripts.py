@@ -11,6 +11,7 @@
   SC-10: release.yml / ci.yml と Windows 署名・NSIS・minisign 契約
   SC-11: Ubuntu ランナー版固定・ci_changes 実在パス・invariants.json path_globs
   SC-12: bench_baseline のパーサ・集計・シード DB・ローカルモック M2 計測
+  SC-13: download_ffmpeg のキャッシュキー生成・LGPL 構成検査
 """
 
 from __future__ import annotations
@@ -37,6 +38,7 @@ import bench_baseline  # noqa: E402
 import bump_version  # noqa: E402
 import check_consistency as cdc  # noqa: E402
 import ci_changes  # noqa: E402
+import download_ffmpeg  # noqa: E402
 import make_latest_json  # noqa: E402
 import rust_cycle_check  # noqa: E402
 import verify_release  # noqa: E402
@@ -87,6 +89,8 @@ def _git_run(repo: Path, *args: str) -> str:
 
 
 def _create_temp_version_repo(root: Path, versions: dict[str, str]) -> None:
+    player_toml_ver = versions.get("player_toml", versions["core_toml"])
+    player_lock_ver = versions.get("player_lock", versions["core_lock"])
     _write_text(
         root / "crates/ytb-core/Cargo.toml",
         f'[package]\nname = "ytb-core"\nversion = "{versions["core_toml"]}"\nedition = "2021"\n',
@@ -94,6 +98,10 @@ def _create_temp_version_repo(root: Path, versions: dict[str, str]) -> None:
     _write_text(
         root / "crates/ytb-gpui/Cargo.toml",
         f'[package]\nname = "ytb-gpui"\nversion = "{versions["gpui_toml"]}"\nedition = "2021"\n',
+    )
+    _write_text(
+        root / "crates/ytb-player/Cargo.toml",
+        f'[package]\nname = "ytb-player"\nversion = "{player_toml_ver}"\nedition = "2021"\n',
     )
     _write_text(
         root / "extension/manifest.json",
@@ -119,7 +127,10 @@ def _create_temp_version_repo(root: Path, versions: dict[str, str]) -> None:
             f'version = "{versions["core_lock"]}"\n\n'
             "[[package]]\n"
             'name = "ytb-gpui"\n'
-            f'version = "{versions["gpui_lock"]}"\n'
+            f'version = "{versions["gpui_lock"]}"\n\n'
+            "[[package]]\n"
+            'name = "ytb-player"\n'
+            f'version = "{player_lock_ver}"\n'
         ),
     )
 
@@ -204,12 +215,13 @@ class TestCiChanges(unittest.TestCase):
             with self.subTest(path=ci_path):
                 self.assertEqual(ci_changes.classify_paths([ci_path]), all_true)
 
-        # 4. Rust 共通基盤・共有コア ytb-core（ytb-gpui へ波及）
+        # 4. Rust ワークスペース共通基盤（ytb-core / ytb-gpui / ytb-player 全クレートへ波及）
         rust_common_expected = self._flags(
             run_rustfmt=True,
             run_rust=True,
             run_windows=True,
             run_windows_gpui=True,
+            run_player=True,
         )
         for path in (
             "Cargo.toml",
@@ -217,15 +229,35 @@ class TestCiChanges(unittest.TestCase):
             ".cargo/config.toml",
             "rust-toolchain",
             "rust-toolchain.toml",
-            "crates/ytb-core/src/lib.rs",
         ):
             with self.subTest(path=path):
                 self.assertEqual(ci_changes.classify_paths([path]), rust_common_expected)
 
-        # 5. GPUI 上位クレート単独
+        # 4b. 共有コア ytb-core 単独（ytb-gpui へ波及、独立ワーカー ytb-player には波及しない）
+        self.assertEqual(
+            ci_changes.classify_paths(["crates/ytb-core/src/lib.rs"]),
+            self._flags(
+                run_rustfmt=True,
+                run_rust=True,
+                run_windows=True,
+                run_windows_gpui=True,
+            ),
+        )
+
+        # 5. GPUI 上位クレート単独（run_player=False）
         self.assertEqual(
             ci_changes.classify_paths(["crates/ytb-gpui/src/main.rs"]),
             self._flags(run_rustfmt=True, run_windows=True, run_windows_gpui=True),
+        )
+
+        # 5b. ytb-player 単独および scripts/download_ffmpeg.py
+        self.assertEqual(
+            ci_changes.classify_paths(["crates/ytb-player/src/hdr.rs"]),
+            self._flags(run_rustfmt=True, run_player=True),
+        )
+        self.assertEqual(
+            ci_changes.classify_paths(["scripts/download_ffmpeg.py"]),
+            self._flags(run_player=True),
         )
 
         # 6. 複合変更の論理和（OR）
@@ -269,8 +301,73 @@ class TestCiChanges(unittest.TestCase):
                     "run_windows=true\n"
                     "run_windows_gpui=true\n"
                     "run_windows_signing=false\n"
+                    "run_player=false\n"
                 ),
             )
+
+    def test_sc01_player_test_subset_mapping_and_coverage(self) -> None:
+        """SC-01: ytb-player のモジュール→結合テスト決定論的写像と実ファイル網羅。"""
+        # 実リポジトリの全 src モジュール（*.rs および */mod.rs）と全結合テストが写像表で網羅されていること
+        src_mods = {
+            p.stem for p in (REPO_ROOT / "crates/ytb-player/src").glob("*.rs")
+        } | {
+            p.parent.name for p in (REPO_ROOT / "crates/ytb-player/src").glob("*/mod.rs")
+        }
+        mapped_mods = set(ci_changes.PLAYER_FULL_MODULES) | set(
+            ci_changes.PLAYER_DOMAIN_TESTS
+        )
+        self.assertEqual(src_mods, mapped_mods)
+        test_stems = {
+            p.stem for p in (REPO_ROOT / "crates/ytb-player/tests").glob("*.rs")
+        }
+        self.assertEqual(test_stems, set(ci_changes.PLAYER_INTEGRATION_TESTS))
+
+        # 個別ドメイン変更はサブセット、共有層・統合層・共通基盤・None はフル（None）
+        self.assertEqual(
+            ci_changes.select_player_integration_tests(["crates/ytb-player/src/hdr.rs"]),
+            ("phase7_hdr",),
+        )
+        self.assertEqual(
+            ci_changes.build_player_test_args(("phase7_hdr",)),
+            ["--lib", "--test", "phase7_hdr"],
+        )
+        self.assertEqual(
+            ci_changes.select_player_integration_tests(
+                ["crates/ytb-player/src/subtitle.rs", "docs/ffmpeg-lgpl.md"]
+            ),
+            ("phase5_subtitles",),
+        )
+        self.assertEqual(
+            ci_changes.select_player_integration_tests(
+                ["crates/ytb-player/src/cli.rs", "crates/ytb-core/src/lib.rs"]
+            ),
+            ("phase1_audio_ipc", "phase9_cli_ipc"),
+        )
+        self.assertEqual(
+            ci_changes.select_player_integration_tests(
+                ["crates/ytb-player/tests/phase8_hwdecode.rs"]
+            ),
+            ("phase8_hwdecode",),
+        )
+        self.assertEqual(
+            ci_changes.select_player_integration_tests(["crates/ytb-core/src/lib.rs"]),
+            (),
+        )
+        for full_paths in (
+            None,
+            [],
+            ["crates/ytb-player/src/model.rs"],
+            ["crates/ytb-player/src/error.rs"],
+            ["crates/ytb-player/src/session.rs"],
+            ["crates/ytb-player/Cargo.toml"],
+            ["Cargo.toml"],
+            ["scripts/download_ffmpeg.py"],
+            ["crates/ytb-player/src/new_unmapped.rs"],
+            ["crates/ytb-player/tests/new_test.rs"],
+        ):
+            with self.subTest(full_paths=full_paths):
+                self.assertIsNone(ci_changes.select_player_integration_tests(full_paths))
+                self.assertEqual(ci_changes.build_player_test_args(None), ["--all-targets"])
 
     def test_sc02_detect_changed_files_with_real_git(self) -> None:
         """SC-02: 一時 git リポジトリでの二層イベント判定・リネーム保護・全件フォールバック。"""
@@ -449,12 +546,20 @@ class TestCiChanges(unittest.TestCase):
             self.assertIn("`dirty`: `true`", out_win)
             self.assertIn("`run_windows_gpui=true`", out_win)
             self.assertIn("`run_windows_signing=true`", out_win)
+            self.assertIn("`run_player=false`", out_win)
             self.assertIn("cargo fmt --all --check", out_win)
-            self.assertIn("cargo clippy --workspace --all-targets --locked -- -D warnings", out_win)
-            self.assertIn("cargo test --workspace --locked", out_win)
+            self.assertIn(
+                "cargo clippy -p ytb-core -p ytb-gpui --all-targets --locked -- -D warnings",
+                out_win,
+            )
+            self.assertIn("cargo test -p ytb-core -p ytb-gpui --locked", out_win)
             self.assertIn("test_windows_signing_ci.ps1", out_win)
+            self.assertNotIn("player:clippy", out_win)
 
-            # --full 指定時は全 5 フラグ True
+            # 既定 --local-base の動的解決（特定開発ブランチ名ハードコードなし）
+            self.assertEqual(ci_changes.resolve_default_local_base(repo_root=repo), "main")
+
+            # --full 指定時は全 6 フラグ True（ytb-player 含む）
             buf_full = io.StringIO()
             with redirect_stdout(buf_full):
                 rc_full = ci_changes.run_local_mode(
@@ -467,8 +572,44 @@ class TestCiChanges(unittest.TestCase):
             self.assertEqual(rc_full, 0)
             out_full = buf_full.getvalue()
             self.assertIn("`full=true`", out_full)
-            self.assertIn("cargo clippy --workspace --all-targets --locked -- -D warnings", out_full)
+            self.assertIn(
+                "cargo clippy -p ytb-core -p ytb-gpui --all-targets --locked -- -D warnings",
+                out_full,
+            )
             self.assertIn("test_windows_signing_ci.ps1", out_full)
+            self.assertIn("player:download-ffmpeg", out_full)
+            self.assertIn(
+                "cargo clippy -p ytb-player --locked --all-targets -- -D warnings",
+                out_full,
+            )
+            self.assertIn("cargo test -p ytb-player --locked --all-targets", out_full)
+
+            # player:clippy / player:test の env_overrides へ FFMPEG_DIR / PATH / LD_LIBRARY_PATH が注入されること
+            win_plan = ci_changes.build_local_verification_plan(
+                ci_changes.all_true_flags(), platform="win32", repo_root=repo
+            )
+            win_by_name = {s.name: s for s in win_plan}
+            expected_win_root = str((repo / ".ffmpeg-cache" / "windows" / "ffmpeg").resolve())
+            expected_win_bin = str((repo / ".ffmpeg-cache" / "windows" / "ffmpeg" / "bin").resolve())
+            for step_name in ("player:clippy", "player:test"):
+                env_map = win_by_name[step_name].env_overrides
+                self.assertEqual(env_map.get("FFMPEG_DIR"), expected_win_root)
+                self.assertTrue(env_map.get("PATH", "").startswith(expected_win_bin))
+                self.assertNotIn("LD_LIBRARY_PATH", env_map)
+
+            lin_env = ci_changes._build_player_ffmpeg_env(
+                repo, "linux", base_env={"PATH": "/usr/bin", "LD_LIBRARY_PATH": "/usr/lib"}
+            )
+            expected_lin_root = str((repo / ".ffmpeg-cache" / "linux" / "ffmpeg").resolve())
+            self.assertEqual(lin_env["FFMPEG_DIR"], expected_lin_root)
+            self.assertEqual(
+                lin_env["PATH"],
+                f"{(repo / '.ffmpeg-cache' / 'linux' / 'ffmpeg' / 'bin').resolve()}:/usr/bin",
+            )
+            self.assertEqual(
+                lin_env["LD_LIBRARY_PATH"],
+                f"{(repo / '.ffmpeg-cache' / 'linux' / 'ffmpeg' / 'lib').resolve()}:/usr/lib",
+            )
 
             # 非 Windows 環境では Windows 専用項目を SKIP (non-Windows) として明示する
             buf_linux = io.StringIO()
@@ -683,8 +824,10 @@ class TestBumpAndReleaseScripts(unittest.TestCase):
                 {
                     "core_toml": "0.14.0",
                     "gpui_toml": "0.14.0",
+                    "player_toml": "0.14.0",
                     "core_lock": "0.14.0",
                     "gpui_lock": "0.14.0",
+                    "player_lock": "0.14.0",
                     "ext": "0.14.0",
                 },
             )
@@ -930,6 +1073,15 @@ jobs:
             )
             _write_text(root / "broken.json", "{invalid json}\n")
             _write_text(root / "broken.xml", "<root><unclosed></root>\n")
+            # .ffmpeg-cache 配下の外部 HTML/JSON は check 18 の走査対象から除外されること
+            _write_text(
+                root / ".ffmpeg-cache/windows/ffmpeg/doc/ffmpeg.html",
+                f"external {chr(0xFFFD)}\n{CONFLICT_MID}",
+            )
+            _write_text(
+                root / ".ffmpeg-cache/windows/ffmpeg/ytb-ffmpeg-manifest.json",
+                "{invalid external cache}\n",
+            )
 
             syn = cdc.check_text_and_syntax(root=root)
             self.assertEqual(syn.worst(), cdc.ERROR)
@@ -938,6 +1090,7 @@ jobs:
             self.assertIn("conflict.md", joined)
             self.assertIn("broken.json", joined)
             self.assertIn("broken.xml", joined)
+            self.assertNotIn(".ffmpeg-cache", joined)
 
     def _assert_rust_cycles_ok(self, files: dict[str, str]) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1043,8 +1196,57 @@ jobs:
             self.assertIn("gpui-macros", bad_joined)
 
     def test_sc06_rust_module_cycles(self) -> None:
-        # 現行リポジトリの非テスト Rust コードに循環・逆参照が無いこと
+        # 現行リポジトリの非テスト Rust コード（ytb-core / ytb-gpui / ytb-player）に循環・逆参照が無いこと
         self.assertEqual(cdc.check_rust_module_cycles().worst(), cdc.OK)
+
+        # ytb-player 固有層（error が下位共有層、session が上位層）の許可・逆参照検出
+        with tempfile.TemporaryDirectory() as td:
+            p_src = Path(td)
+            _write_text(p_src / "error.rs", "pub struct Err;\n")
+            _write_text(p_src / "hdr.rs", "use crate::error::Err;\npub fn tone() -> Err { Err }\n")
+            _write_text(p_src / "session.rs", "use crate::hdr::tone;\npub fn run() { let _ = tone(); }\n")
+            ok_player = cdc.check_rust_module_cycles(
+                p_src,
+                upper_modules=cdc.PLAYER_UPPER_MODULES,
+                shared_modules=cdc.PLAYER_SHARED_MODULES,
+            )
+            self.assertEqual(ok_player.worst(), cdc.OK, ok_player.items)
+
+            # ytb-player で下位共有層 error がドメイン層 hdr を参照すると ERROR
+            _write_text(p_src / "error.rs", "use crate::hdr::tone;\npub fn bad() { let _ = tone(); }\n")
+            bad_shared = cdc.check_rust_module_cycles(
+                p_src,
+                upper_modules=cdc.PLAYER_UPPER_MODULES,
+                shared_modules=cdc.PLAYER_SHARED_MODULES,
+            )
+            self.assertEqual(bad_shared.worst(), cdc.ERROR)
+            self.assertIn("下位共有層 `error` がドメイン層 `hdr`", "\n".join(m for _, m in bad_shared.items))
+
+            # ytb-player でドメイン層 hdr が上位層 session を参照すると ERROR
+            _write_text(p_src / "error.rs", "pub struct Err;\n")
+            _write_text(p_src / "hdr.rs", "use crate::session::run;\npub fn tone() { run(); }\n")
+            bad_upper = cdc.check_rust_module_cycles(
+                p_src,
+                upper_modules=cdc.PLAYER_UPPER_MODULES,
+                shared_modules=cdc.PLAYER_SHARED_MODULES,
+            )
+            self.assertEqual(bad_upper.worst(), cdc.ERROR)
+            self.assertIn("ドメイン層 `hdr` が上位層 `session`", "\n".join(m for _, m in bad_upper.items))
+
+            # クレート間非依存境界: ytb-gpui -> ytb-player / ytb-player -> ytb-core を検出
+            f_iso = rust_cycle_check.Findings([])
+            bad_gpui_toml = p_src / "gpui_Cargo.toml"
+            _write_text(bad_gpui_toml, '[dependencies]\nytb-player = { path = "../ytb-player" }\n')
+            rust_cycle_check._check_crate_no_forbidden_deps(
+                "ytb-gpui",
+                bad_gpui_toml,
+                p_src / "none.lock",
+                rust_cycle_check._FORBIDDEN_GPUI_DEP_EXACT,
+                (),
+                f_iso,
+            )
+            self.assertEqual(f_iso.worst(), rust_cycle_check.ERROR)
+            self.assertIn("ytb-player", "\n".join(m for _, m in f_iso.items))
 
         ok_cases: tuple[tuple[str, dict[str, str]], ...] = (
             (
@@ -3321,11 +3523,16 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
             "scripts\\sign_windows.ps1",
             "scripts\\sign_minisign.ps1",
             "scripts\\verify_windows_signature.ps1",
+            "scripts\\prepare_windows_licenses.py",
             "installer\\yt-browser.nsi",
             "-AuditDir",
             "[switch]$DryRun",
             "New-DryRunSigningMaterial",
             "cargo build --release --locked -p ytb-gpui --bin yt-browser",
+            "cargo build --release --locked -p ytb-player --bin ytb-player",
+            "/DPLAYER_EXE=",
+            "/DFFMPEG_BIN_DIR=",
+            "/DLICENSES_DIR=",
         ):
             self.assertIn(token, build_ps1, f"build_and_sign_windows.ps1 に {token} がありません")
 
@@ -3361,6 +3568,19 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
             'WriteUninstaller "$INSTDIR\\uninstall.exe"',
             'Abort "Failed to write uninstall.exe to $INSTDIR."',
             'Section "Uninstall"',
+            'PLAYER_EXE_NAME "ytb-player.exe"',
+            "FFMPEG_BIN_DIR",
+            "LICENSES_DIR",
+            "avcodec-63.dll",
+            "avformat-63.dll",
+            "avutil-61.dll",
+            "swresample-7.dll",
+            "swscale-10.dll",
+            "LGPL-3.0.txt",
+            "GPL-3.0.txt",
+            "FFMPEG-NOTICE.txt",
+            "THIRD-PARTY-LICENSES.txt",
+            'CheckFileUnlockedIfExists "uninstall.exe"',
         ):
             self.assertIn(token, nsi_text, f"installer/yt-browser.nsi に {token} がありません")
         uninstall_sec = nsi_text.split('Section "Uninstall"', 1)[1]
@@ -3368,6 +3588,9 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
         self.assertNotIn("$APPDATA", uninstall_sec)
         self.assertIn("FileOpen", uninstall_sec)
         self.assertIn('Abort "Failed to delete ${APP_EXE_NAME}', uninstall_sec)
+        self.assertIn('UnDeleteAndVerify "${PLAYER_EXE_NAME}"', uninstall_sec)
+        self.assertIn('UnDeleteAndVerify "${FFMPEG_AVCODEC_DLL}"', uninstall_sec)
+        self.assertIn('RMDir "$INSTDIR\\licenses"', uninstall_sec)
 
         # WriteUninstaller エラー判定およびレジストリ書込より後で .bak 削除と $HadBackup リセットを行う順序契約
         install_sec = nsi_text.split('Section "Install"', 1)[1].split("SectionEnd", 1)[0]
@@ -3382,34 +3605,45 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
             'WriteUninstaller "$INSTDIR\\uninstall.exe"', 1
         )[0]
         self.assertNotIn('Delete "$INSTDIR\\${APP_EXE_NAME}.bak"', between_overwrite_and_uninst)
+        self.assertNotIn('Delete "$INSTDIR\\${PLAYER_EXE_NAME}.bak"', between_overwrite_and_uninst)
         self.assertNotIn('StrCpy $HadBackup "0"', between_overwrite_and_uninst)
         after_reg = install_sec[reg_idx:]
         self.assertRegex(
             after_reg,
-            r'\$\{If\}\s+\$HadBackup\s+==\s+"1"\s+Delete\s+"\$INSTDIR\\\$\{APP_EXE_NAME\}\.bak"\s+StrCpy\s+\$HadBackup\s+"0"\s+\$\{EndIf\}',
+            r'(?s)\$\{If\}\s+\$HadBackup\s+==\s+"1".*?Delete\s+"\$INSTDIR\\\$\{APP_EXE_NAME\}\.bak".*?Delete\s+"\$INSTDIR\\\$\{PLAYER_EXE_NAME\}\.bak".*?Delete\s+"\$INSTDIR\\\$\{FFMPEG_AVCODEC_DLL\}\.bak".*?WriteRegDWORD\s+HKCU\s+"\$\{UNINSTALL_REG_KEY\}"\s+"EstimatedSize"\s+"\$0".*?StrCpy\s+\$HadBackup\s+"0"\s+\$\{EndIf\}',
+            msg="EstimatedSize 書き込み後に全同梱物の .bak 削除・EstimatedSize 再算出・$HadBackup リセットが並んでいること",
         )
 
         for token in (
             "node --test extension/shared.test.js",
             "choco install nsis",
+            "scripts/download_ffmpeg.py",
+            "LIBCLANG_PATH",
+            "ilammy/msvc-dev-cmd@v1",
+            "verify-dry-run:",
             'endswith(".AppImage")',
             'endswith(".deb")',
             'endswith(".rpm")',
         ):
             self.assertIn(token, release_yml, f"release.yml に {token} がありません")
+        verify_dry_run_sec = release_yml.split("verify-dry-run:", 1)[1]
+        self.assertNotIn("gh release", verify_dry_run_sec)
+        self.assertNotIn("contents: write", verify_dry_run_sec)
 
         verify_ps1 = ps_texts["verify_windows_signature.ps1"]
         self.assertIn("Hash of file \\(sha256\\)", verify_ps1)
         self.assertNotIn("Hash Algorithm", verify_ps1)
         self.assertIn("$AuditDir", verify_ps1)
         self.assertIn("appCapturedPaths", verify_ps1)
+        self.assertIn("playerCapturedPaths", verify_ps1)
         self.assertIn("uninstallerCapturedPaths", verify_ps1)
+        self.assertIn("^(av|sw).+\\.dll$", verify_ps1)
 
         sign_ps1 = ps_texts["sign_windows.ps1"]
-        for token in ("captureKind", "'app'", "'uninstaller'"):
+        for token in ("captureKind", "'app'", "'player'", "'uninstaller'", "'setup'"):
             self.assertIn(token, sign_ps1, f"sign_windows.ps1 に {token} がありません")
 
-        # sign_windows.ps1 の監査キャプチャ経由で検証される $appExe を $verifyTargets へ直接含めないこと
+        # sign_windows.ps1 の監査キャプチャ経由で検証される $appExe / $playerExe を $verifyTargets へ直接含めないこと
         verify_targets_matches = re.findall(
             r"^\s*\$verifyTargets\s*=\s*(.+)$",
             build_ps1,
@@ -3418,6 +3652,7 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
         self.assertEqual(len(verify_targets_matches), 1)
         self.assertIn("$nsisExes", verify_targets_matches[0])
         self.assertNotIn("$appExe", verify_targets_matches[0])
+        self.assertNotIn("$playerExe", verify_targets_matches[0])
 
         cleanup_ps1 = ps_texts["cleanup_windows_signing.ps1"]
         self.assertIn("CODE_SIGN_CLEANUP_THUMBPRINTS", cleanup_ps1)
@@ -3426,6 +3661,153 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
         self.assertIn("$global:LASTEXITCODE = 0", test_ps1)
         self.assertIn("function global:Import-PfxCertificate", test_ps1)
         self.assertIn("WIN-SIGN-13", test_ps1)
+
+    def test_sc10_prepare_windows_licenses_bundle(self) -> None:
+        """SC-10: prepare_windows_licenses.py が LGPLv3/GPLv3/Notice/Third-Party 一式を生成し GPL ビルドや DLL 欠落を拒否すること。"""
+        import prepare_windows_licenses
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            ffmpeg = root / "ffmpeg"
+            out_dir = root / "out"
+            _write_text(repo / "LICENSE", "MIT License\nCopyright (c) 2026 Tkg-tamagohan\n")
+            _write_text(
+                repo / "installer/licenses/GPL-3.0.txt",
+                "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n",
+            )
+            _write_text(
+                ffmpeg / "LICENSE.txt",
+                "GNU LESSER GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n",
+            )
+            for dll in prepare_windows_licenses.REQUIRED_FFMPEG_DLLS:
+                (ffmpeg / "bin").mkdir(parents=True, exist_ok=True)
+                (ffmpeg / "bin" / dll).write_bytes(b"MZstub")
+            manifest = {
+                "ffmpeg_series": "9.1",
+                "release_tag": "autobuild-2026-12-02-15-56",
+                "asset_url": "https://example.invalid/ffmpeg.zip",
+                "sha256": "a" * 64,
+                "lgpl_version": "LGPLv3",
+                "configuration": "--enable-shared --enable-version3 --disable-static",
+                "version_line": "ffmpeg version n9.1-7-gb19b76de55-20261202",
+            }
+            _write_text(ffmpeg / "ytb-ffmpeg-manifest.json", json.dumps(manifest))
+            meta = {
+                "packages": [
+                    {
+                        "id": "ytb-core 0.15.1",
+                        "name": "ytb-core",
+                        "version": "0.15.1",
+                        "license": None,
+                        "source": None,
+                        "dependencies": [{"name": "windows", "kind": None}],
+                    },
+                    {
+                        "id": "ytb-player 0.15.1",
+                        "name": "ytb-player",
+                        "version": "0.15.1",
+                        "license": "MIT",
+                        "source": None,
+                        "dependencies": [{"name": "ffmpeg-next", "kind": None}],
+                    },
+                    {
+                        "id": "ffmpeg-next 9.1.0",
+                        "name": "ffmpeg-next",
+                        "version": "9.1.0",
+                        "license": "WTFPL",
+                        "source": "registry+https://github.com/rust-lang/crates.io-index",
+                        "repository": "https://github.com/zmwangx/rust-ffmpeg",
+                        "dependencies": [],
+                    },
+                    {
+                        "id": "windows 0.61.3",
+                        "name": "windows",
+                        "version": "0.61.3",
+                        "license": "MIT OR Apache-2.0",
+                        "source": "registry+https://github.com/rust-lang/crates.io-index",
+                        "repository": "https://github.com/microsoft/windows-rs",
+                        "dependencies": [],
+                    },
+                    {
+                        "id": "windows 0.62.2",
+                        "name": "windows",
+                        "version": "0.62.2",
+                        "license": "MIT OR Apache-2.0",
+                        "source": "registry+https://github.com/rust-lang/crates.io-index",
+                        "repository": "https://github.com/microsoft/windows-rs",
+                        "dependencies": [],
+                    },
+                    {
+                        "id": "ring 0.17.14",
+                        "name": "ring",
+                        "version": "0.17.14",
+                        "license": None,
+                        "license_file": r"C:\Users\builder\.cargo\registry\src\index.crates.io-abc\ring-0.17.14\LICENSE",
+                        "source": "registry+https://github.com/rust-lang/crates.io-index",
+                        "repository": "https://github.com/briansmith/ring",
+                        "dependencies": [],
+                    },
+                ],
+                "resolve": {
+                    "nodes": [
+                        {
+                            "id": "ytb-core 0.15.1",
+                            "deps": [
+                                {"pkg": "windows 0.61.3", "dep_kinds": [{"kind": None}]},
+                            ],
+                        },
+                        {
+                            "id": "ytb-player 0.15.1",
+                            "deps": [
+                                {"pkg": "ffmpeg-next 9.1.0", "dep_kinds": [{"kind": None}]},
+                            ],
+                        },
+                    ]
+                },
+            }
+            meta_path = root / "cargo-metadata.json"
+            _write_text(meta_path, json.dumps(meta))
+
+            written = prepare_windows_licenses.prepare_licenses(
+                repo_root=repo,
+                ffmpeg_dir=ffmpeg,
+                output_dir=out_dir,
+                metadata_json=meta_path,
+            )
+            self.assertEqual(
+                [p.name for p in written],
+                list(prepare_windows_licenses.EXPECTED_LICENSE_FILES),
+            )
+            notice = (out_dir / "FFMPEG-NOTICE.txt").read_text(encoding="utf-8")
+            self.assertIn("autobuild-2026-12-02-15-56", notice)
+            self.assertIn("avcodec-63.dll", notice)
+            self.assertIn("GPL-3.0.txt", notice)
+            tp = (out_dir / "THIRD-PARTY-LICENSES.txt").read_text(encoding="utf-8")
+            self.assertIn("- ytb-core 0.15.1 | MIT", tp)
+            self.assertNotIn("| None", tp)
+            self.assertIn("ring 0.17.14 | SEE LICENSE IN LICENSE", tp)
+            self.assertNotIn("C:\\Users\\builder", tp)
+            direct_sec = tp.split("Direct External Dependencies", 1)[1].split(
+                "All Resolved Third-Party Rust Crates", 1
+            )[0]
+            self.assertIn("ffmpeg-next 9.1.0", direct_sec)
+            self.assertIn("windows 0.61.3", direct_sec)
+            self.assertNotIn("windows 0.62.2", direct_sec)
+            all_sec = tp.split("All Resolved Third-Party Rust Crates", 1)[1]
+            self.assertIn("windows 0.62.2", all_sec)
+
+            # GPL 有効マニフェストは拒否する
+            bad_manifest = dict(manifest, configuration="--enable-shared --enable-gpl")
+            _write_text(ffmpeg / "ytb-ffmpeg-manifest.json", json.dumps(bad_manifest))
+            with self.assertRaises(RuntimeError):
+                prepare_windows_licenses.prepare_licenses(repo, ffmpeg, out_dir, meta_path)
+
+            # 必須 DLL 欠落は拒否する
+            _write_text(ffmpeg / "ytb-ffmpeg-manifest.json", json.dumps(manifest))
+            (ffmpeg / "bin" / "swscale-10.dll").unlink()
+            with self.assertRaises(RuntimeError):
+                prepare_windows_licenses.prepare_licenses(repo, ffmpeg, out_dir, meta_path)
 
 
 class TestInvariantsAndWorkflowContracts(unittest.TestCase):
@@ -3493,6 +3875,59 @@ class TestInvariantsAndWorkflowContracts(unittest.TestCase):
                         1,
                         f"{q_name} の path_globs `{pattern}` に一致する実ファイルが無い",
                     )
+
+    def test_sc11_ci_player_cargo_steps_do_not_use_bash_on_windows_msvc(self) -> None:
+        """SC-11: ilammy/msvc-dev-cmd を使う player ジョブの cargo 実行ステップは shell: bash を禁止する。
+
+        Windows の Git Bash は /usr/bin/link.exe（GNU coreutils）を PATH 先頭へ挿入するため、
+        MSVC link.exe を使う cargo clippy / cargo test ステップに shell: bash を付けると
+        exit code 101 でリンク失敗する回帰を機械検証で防止する。
+        """
+        ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        lines = ci_text.splitlines()
+        # player ジョブ範囲を抽出
+        start = next(i for i, line in enumerate(lines) if line.startswith("  player:"))
+        end = next(
+            (i for i in range(start + 1, len(lines)) if re.match(r"^  [A-Za-z0-9_-]+:", lines[i])),
+            len(lines),
+        )
+        player_lines = lines[start:end]
+        player_block = "\n".join(player_lines)
+        self.assertIn("ilammy/msvc-dev-cmd@v1", player_block)
+        self.assertIn("steps.player-args.outputs.args", player_block)
+
+        # ステップ単位へ分割（`      - ` が各ステップの開始）
+        steps: list[list[str]] = []
+        current: list[str] = []
+        for line in player_lines:
+            if line.startswith("      - "):
+                if current:
+                    steps.append(current)
+                current = [line]
+            elif current:
+                current.append(line)
+        if current:
+            steps.append(current)
+
+        cargo_steps = 0
+        for step in steps:
+            step_text = "\n".join(step)
+            has_bash = any(
+                _strip_yaml_inline_comment(l).strip() == "shell: bash"
+                for l in step
+            )
+            # 実行コマンド行として cargo clippy / cargo test を呼ぶステップを判定（echo のみの行は除外）
+            runs_cargo = any(
+                re.match(r"^(?:run:\s*)?cargo\s+(?:clippy|test|check|build)\b", l.strip())
+                for l in step
+            )
+            if runs_cargo:
+                cargo_steps += 1
+                self.assertFalse(
+                    has_bash,
+                    f"player ジョブの cargo 実行ステップに shell: bash が指定されている:\n{step_text}",
+                )
+        self.assertGreaterEqual(cargo_steps, 2, "player ジョブに clippy / test の cargo ステップが必要")
 
 
 class TestBenchBaseline(unittest.TestCase):
@@ -3734,6 +4169,344 @@ class TestBenchBaseline(unittest.TestCase):
             if parent.stdout:
                 parent.stdout.close()
             bench_baseline._kill_perf_tree(parent)
+
+    def test_sc12_phase4b_metrics_seeding_and_env_resolution(self) -> None:
+        import os
+        import sqlite3
+
+        # 既存 all の後方互換と phase4b エイリアス
+        self.assertEqual(
+            bench_baseline.parse_metric_selection("all"),
+            ["m1", "m2", "m3", "m4", "m5", "m6", "m7"],
+        )
+        self.assertEqual(
+            bench_baseline.parse_metric_selection("phase4b"),
+            ["m4", "m5", "m5_paused", "queue_switch", "play_1w", "play_4w"],
+        )
+        self.assertEqual(
+            bench_baseline.parse_metric_selection("m5_paused, queue_switch, play_1w, play_4w"),
+            ["m5_paused", "queue_switch", "play_1w", "play_4w"],
+        )
+
+        # 分離 DB への player.backend / mpv.hwdec / quality.preset シード
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            db_path = td_path / "yt-browser.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            conn.close()
+
+            bench_baseline.seed_player_settings_db(
+                db_path, backend="ytb-player", hwdec="d3d11va-copy", quality_preset="2160p"
+            )
+            conn = sqlite3.connect(str(db_path))
+            rows = dict(conn.execute("SELECT key, value FROM settings").fetchall())
+            conn.close()
+            self.assertEqual(rows["setup.deps_shown"], "1")
+            self.assertEqual(rows["player.backend"], "ytb-player")
+            self.assertEqual(rows["mpv.hwdec"], "d3d11va-copy")
+            self.assertEqual(rows["quality.preset"], "2160p")
+            self.assertEqual(rows["quality.format"], "bv*[height<=2160]+ba/b[height<=2160]")
+
+            # アプリ本体プリセット識別子（1080 / 1080p60 / av1）も有効な yt-dlp 式へ写像されること
+            for preset_id, expected_substr in (
+                ("1080", "height<=1080"),
+                ("1080p60", "fps>30"),
+                ("av1", "vcodec^=av01"),
+            ):
+                bench_baseline.seed_player_settings_db(
+                    db_path, backend="mpv", quality_preset=preset_id
+                )
+                conn = sqlite3.connect(str(db_path))
+                qfmt = conn.execute(
+                    "SELECT value FROM settings WHERE key = 'quality.format'"
+                ).fetchone()[0]
+                conn.close()
+                self.assertIn(expected_substr, qfmt)
+
+            with self.assertRaises(ValueError):
+                bench_baseline.seed_player_settings_db(db_path, backend="invalid")
+
+            # ytb-player バイナリと FFmpeg bin 解決 + 環境変数生成
+            exe_name = "ytb-player.exe" if os.name == "nt" else "ytb-player"
+            fake_worker = td_path / "target" / "release" / exe_name
+            fake_worker.parent.mkdir(parents=True, exist_ok=True)
+            fake_worker.write_bytes(b"fake")
+            host = "windows" if os.name == "nt" else "linux"
+            fake_ff_bin = td_path / ".ffmpeg-cache" / host / "ffmpeg" / "bin"
+            fake_ff_bin.mkdir(parents=True, exist_ok=True)
+
+            resolved = bench_baseline.resolve_ytb_player_binary(repo_root=td_path, env={})
+            self.assertEqual(resolved, fake_worker)
+            self.assertEqual(
+                bench_baseline.resolve_ffmpeg_bin_dir(repo_root=td_path),
+                fake_ff_bin,
+            )
+            ok, reason = bench_baseline.check_backend_available("ytb-player", fake_worker)
+            self.assertTrue(ok)
+            self.assertIsNone(reason)
+            ok_missing, reason_missing = bench_baseline.check_backend_available("ytb-player", None)
+            self.assertFalse(ok_missing)
+            self.assertIsNotNone(reason_missing)
+
+            extra_env = bench_baseline.build_backend_extra_env(
+                "ytb-player", fake_worker, fake_ff_bin, base_env={"PATH": "orig"}
+            )
+            self.assertEqual(extra_env["YTB_PLAYER_PATH"], str(fake_worker))
+            self.assertTrue(extra_env["PATH"].startswith(str(fake_ff_bin)))
+            self.assertEqual(bench_baseline.build_backend_extra_env("mpv", fake_worker, fake_ff_bin), {})
+
+    def test_sc12_phase4b_summarizers_tree_sampler_and_criteria(self) -> None:
+        import os
+
+        # 1. queue_switch / frame_drop_snapshot 集計
+        qs_records = [
+            {"event": "queue_switch_loaded", "ts_ms": 5000.0, "data": {"instance_id": 1, "ttff_ms": 620.5, "mode": "loadfile"}},
+        ]
+        qs = bench_baseline.summarize_queue_switch_run(qs_records)
+        self.assertEqual(qs["ttff_ms"], 620.5)
+        self.assertEqual(qs["mode"], "loadfile")
+        self.assertFalse(qs["had_error"])
+
+        fd_records = [
+            {"event": "frame_drop_snapshot", "ts_ms": 1000.0, "data": {"instance_id": 1, "phase": "start", "frame_drop_count": 2, "fps": 60.0, "time_pos": 5.0}},
+            {"event": "frame_drop_snapshot", "ts_ms": 1001.0, "data": {"instance_id": 2, "phase": "start", "frame_drop_count": 0, "fps": 60.0, "time_pos": 4.0}},
+            {"event": "frame_drop_snapshot", "ts_ms": 31000.0, "data": {"instance_id": 1, "phase": "end", "frame_drop_count": 8, "fps": 60.0, "time_pos": 35.0}},
+            {"event": "frame_drop_snapshot", "ts_ms": 31001.0, "data": {"instance_id": 2, "phase": "end", "frame_drop_count": 3, "fps": 60.0, "time_pos": 34.0}},
+        ]
+        fd = bench_baseline.summarize_frame_drop_snapshots(fd_records)
+        self.assertEqual(fd["valid_window_count"], 2)
+        self.assertEqual(fd["total_delta_drops"], 9)
+        # 9 / (60 * 30 * 2) * 100 = 0.25%
+        self.assertAlmostEqual(fd["overall_drop_rate_pct"], 0.25, places=3)
+        self.assertIsNone(bench_baseline.compute_frame_drop_rate_pct(0, 5, 60.0, 10.0, 10.0))
+
+        # 2. プロセスツリー時系列集計（負差分 PID の除外・親子内訳）
+        mib = 1024 * 1024
+        samples = [
+            {
+                "monotonic": 10.0,
+                "root_pid": 100,
+                "processes": {
+                    100: {"name": "yt-browser.exe", "is_root": True, "cpu_sec": 1.0, "working_set_bytes": 100 * mib, "private_bytes": 80 * mib},
+                    200: {"name": "ytb-player.exe", "is_root": False, "cpu_sec": 2.0, "working_set_bytes": 200 * mib, "private_bytes": 160 * mib},
+                    300: {"name": "reused.exe", "is_root": False, "cpu_sec": 5.0, "working_set_bytes": 10 * mib, "private_bytes": 10 * mib},
+                },
+            },
+            {
+                "monotonic": 11.0,
+                "root_pid": 100,
+                "processes": {
+                    100: {"name": "yt-browser.exe", "is_root": True, "cpu_sec": 1.1, "working_set_bytes": 100 * mib, "private_bytes": 80 * mib},
+                    200: {"name": "ytb-player.exe", "is_root": False, "cpu_sec": 2.3, "working_set_bytes": 220 * mib, "private_bytes": 180 * mib},
+                    300: {"name": "reused.exe", "is_root": False, "cpu_sec": 1.0, "working_set_bytes": 10 * mib, "private_bytes": 10 * mib},
+                },
+            },
+        ]
+        tree = bench_baseline.summarize_process_tree_samples(samples, logical_cpus=4)
+        # delta_cpu = 0.1 + 0.3 = 0.4s over 1.0s => core 40%, system 10%（PID 300 は負差分で除外）
+        self.assertAlmostEqual(tree["median_core_cpu_pct"], 40.0, places=2)
+        self.assertAlmostEqual(tree["median_system_cpu_pct"], 10.0, places=2)
+        self.assertAlmostEqual(tree["median_root_working_set_mib"], 100.0, places=2)
+        self.assertAlmostEqual(tree["median_child_working_set_mib"], 220.0, places=2)
+
+        # 自プロセスの実機スナップショット取得スモーク
+        live = bench_baseline.sample_process_tree_snapshot(os.getpid())
+        self.assertIn(os.getpid(), live["processes"])
+        self.assertGreater(live["processes"][os.getpid()]["working_set_bytes"], 0)
+
+        # 3. 昇格判断基準の PASS / FAIL / TRIGGER 判定と Markdown 比較表出力
+        mpv_m = {
+            "m4": {"status": "ok", "median_ttff_ms": 1000.0},
+            "m5": {"status": "ok", "wakeups_per_min": 0.0},
+            "m5_paused": {"status": "ok", "window_sec": 180.0, "wakeups_per_min": 4.0, "by_worker": {"spawn_emitter_watchdog": 12}},
+            "queue_switch": {"status": "ok", "median_ttff_ms": 700.0},
+            "play_1w": {"status": "ok", "median_system_cpu_pct": 10.0, "median_working_set_mib": 300.0, "median_private_mib": 250.0},
+            "play_4w": {"status": "ok", "median_system_cpu_pct": 30.0, "median_working_set_mib": 900.0, "median_private_mib": 750.0, "overall_drop_rate_pct": 0.2},
+        }
+        ytb_pass = {
+            "m4": {"status": "ok", "median_ttff_ms": 1090.0},
+            "m5": {"status": "ok", "wakeups_per_min": 0.0},
+            "m5_paused": {"status": "ok", "window_sec": 180.0, "wakeups_per_min": 4.0, "by_worker": {"spawn_emitter_watchdog": 12}},
+            "queue_switch": {"status": "ok", "median_ttff_ms": 740.0},
+            "play_1w": {"status": "ok", "median_system_cpu_pct": 11.0, "median_working_set_mib": 330.0, "median_private_mib": 270.0},
+            "play_4w": {"status": "ok", "median_system_cpu_pct": 34.0, "median_working_set_mib": 1000.0, "median_private_mib": 820.0, "overall_drop_rate_pct": 0.5},
+        }
+        ev_pass = bench_baseline.evaluate_phase4b_criteria(mpv_m, ytb_pass)
+        self.assertTrue(ev_pass["overall_passed"])
+        self.assertEqual(ev_pass["failed_count"], 0)
+        self.assertEqual(ev_pass["triggers"], [])
+
+        ytb_trigger = {
+            **ytb_pass,
+            "m5_paused": {"status": "ok", "window_sec": 180.0, "wakeups_per_min": 4.5, "by_worker": {"spawn_emitter_watchdog": 12, "spawn_emitter": 2}},
+            "play_4w": {**ytb_pass["play_4w"], "overall_drop_rate_pct": 1.8},
+        }
+        ev_fail = bench_baseline.evaluate_phase4b_criteria(mpv_m, ytb_trigger)
+        self.assertFalse(ev_fail["overall_passed"])
+        self.assertEqual(ev_fail["failed_count"], 1)
+        self.assertEqual(ev_fail["triggers"], ["zero_copy_d3d11_frame_drop"])
+
+        md = bench_baseline.format_markdown_summary(
+            {
+                "meta": {"os": "Windows", "arch": "AMD64", "timestamp": "2026-12-10T00:00:00Z"},
+                "metrics": {},
+                "backends": {"mpv": mpv_m, "ytb-player": ytb_trigger},
+                "comparison": ev_fail,
+            }
+        )
+        self.assertIn("Phase 4B-3 昇格判断基準 比較表", md)
+        self.assertIn("zero_copy_d3d11_frame_drop", md)
+        self.assertIn("TRIGGER", md)
+
+        # エラー指標や 4 窓ドロップ率欠損が混在したときは黙って PASS にせずフェイルクローズする
+        ytb_err = {
+            "m5": {"status": "ok", "wakeups_per_min": 0.0},
+            "m4": {"status": "error", "error": "timeout"},
+            "play_4w": {"status": "ok", "median_system_cpu_pct": 10.0, "median_working_set_mib": 100.0, "median_private_mib": 100.0, "overall_drop_rate_pct": None},
+        }
+        ev_err = bench_baseline.evaluate_phase4b_criteria(mpv_m, ytb_err)
+        self.assertFalse(ev_err["overall_passed"])
+        self.assertGreaterEqual(ev_err["failed_count"], 2)
+        err_ids = {c["id"] for c in ev_err["checks"] if c["status"] == "FAIL"}
+        self.assertIn("m4_error", err_ids)
+        self.assertIn("play_4w_drop_rate", err_ids)
+
+        # 昇格必須指標が skipped のとき m5 のみ ok でも偽 PASS にしない
+        mpv_skip = {
+            "m5": {"status": "ok", "wakeups_per_min": 0.0},
+            "m4": {"status": "skipped", "reason": "no video"},
+            "play_1w": {"status": "skipped", "reason": "no video"},
+            "play_4w": {"status": "skipped", "reason": "no video"},
+        }
+        ytb_skip = {
+            "m5": {"status": "ok", "wakeups_per_min": 0.0},
+            "m4": {"status": "skipped", "reason": "no worker"},
+            "play_1w": {"status": "skipped", "reason": "no worker"},
+            "play_4w": {"status": "skipped", "reason": "no worker"},
+        }
+        ev_skip = bench_baseline.evaluate_phase4b_criteria(mpv_skip, ytb_skip)
+        self.assertFalse(ev_skip["overall_passed"])
+        skip_fail_ids = {c["id"] for c in ev_skip["checks"] if c["status"] == "FAIL"}
+        self.assertIn("m4_error", skip_fail_ids)
+        self.assertIn("play_1w_error", skip_fail_ids)
+        self.assertIn("play_4w_error", skip_fail_ids)
+
+        # status == ok でも CPU / TTFF が None なら欠損 FAIL となること
+        ev_none_cpu = bench_baseline.evaluate_phase4b_criteria(
+            {
+                "m4": {"status": "ok", "median_ttff_ms": 1000.0},
+                "play_1w": {"status": "ok", "median_system_cpu_pct": 10.0, "median_working_set_mib": 200.0, "median_private_mib": 150.0},
+            },
+            {
+                "m4": {"status": "ok", "median_ttff_ms": None},
+                "play_1w": {"status": "ok", "median_system_cpu_pct": None, "median_working_set_mib": 200.0, "median_private_mib": 150.0},
+            },
+        )
+        self.assertFalse(ev_none_cpu["overall_passed"])
+        none_fail_ids = {c["id"] for c in ev_none_cpu["checks"] if c["status"] == "FAIL"}
+        self.assertIn("m4_ttff", none_fail_ids)
+        self.assertIn("play_1w_median_system_cpu_pct", none_fail_ids)
+
+        # _aggregate_multi_play_runs: 4 窓中 1 窓のみ有効、または CPU 区間 0 は status == "error"
+        agg_partial_win = bench_baseline._aggregate_multi_play_runs(
+            ["v1", "v2", "v3", "v4"],
+            30.0,
+            "ytb-player",
+            1,
+            [
+                {
+                    "run": 1,
+                    "reached": True,
+                    "tree": {"interval_count": 29, "median_system_cpu_pct": 5.0},
+                    "drops": {"valid_window_count": 1, "overall_drop_rate_pct": 0.0},
+                }
+            ],
+        )
+        self.assertEqual(agg_partial_win["status"], "error")
+        self.assertIn("有効窓数不足", agg_partial_win["error"])
+
+        agg_zero_cpu = bench_baseline._aggregate_multi_play_runs(
+            ["v1"],
+            1.0,
+            "ytb-player",
+            1,
+            [
+                {
+                    "run": 1,
+                    "reached": True,
+                    "tree": {"interval_count": 0, "median_system_cpu_pct": None},
+                    "drops": {"valid_window_count": 1, "overall_drop_rate_pct": 0.0},
+                }
+            ],
+        )
+        self.assertEqual(agg_zero_cpu["status"], "error")
+        self.assertIn("CPU サンプリング区間不足", agg_zero_cpu["error"])
+
+
+class TestDownloadFfmpeg(unittest.TestCase):
+    """SC-13: download_ffmpeg のキャッシュキー生成・LGPL 構成検査。"""
+
+    def test_sc13_cache_key_and_inspect_ffmpeg(self) -> None:
+        from unittest import mock
+
+        win_key = download_ffmpeg.cache_key("windows")
+        lin_key = download_ffmpeg.cache_key("linux")
+        self.assertIn("windows", win_key)
+        self.assertIn(download_ffmpeg.TAG, win_key)
+        self.assertIn(download_ffmpeg.ASSETS["windows"]["sha256"][:16], win_key)
+        self.assertIn("linux", lin_key)
+        self.assertNotEqual(win_key, lin_key)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "bin").mkdir()
+            (root / "lib").mkdir()
+            if download_ffmpeg.host_key() == "windows":
+                (root / "bin" / "avcodec-63.dll").write_bytes(b"dll")
+            else:
+                (root / "lib" / "libavcodec.so.63").write_bytes(b"so")
+
+            def _mock_version(cfg: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.CompletedProcess(
+                    ["ffmpeg"],
+                    0,
+                    stdout=f"ffmpeg version n9.1\nconfiguration: {cfg}\n",
+                    stderr="",
+                )
+
+            # LGPLv3 (--enable-version3 + --enable-shared) は受理し lgpl_version=LGPLv3 を記録
+            with mock.patch.object(
+                download_ffmpeg.subprocess,
+                "run",
+                return_value=_mock_version("--enable-version3 --enable-shared"),
+            ):
+                info_v3 = download_ffmpeg.inspect_ffmpeg(root)
+            self.assertEqual(info_v3["lgpl_version"], "LGPLv3")
+
+            # LGPLv2.1+ (--enable-shared のみ) は lgpl_version=LGPLv2.1+ を記録
+            with mock.patch.object(
+                download_ffmpeg.subprocess,
+                "run",
+                return_value=_mock_version("--enable-shared"),
+            ):
+                info_v2 = download_ffmpeg.inspect_ffmpeg(root)
+            self.assertEqual(info_v2["lgpl_version"], "LGPLv2.1+")
+
+            # --enable-gpl / --enable-nonfree / --enable-shared 欠落は拒否
+            for bad_cfg in (
+                "--enable-gpl --enable-shared",
+                "--enable-nonfree --enable-shared",
+                "--enable-version3 --disable-shared",
+            ):
+                with self.subTest(bad_cfg=bad_cfg):
+                    with mock.patch.object(
+                        download_ffmpeg.subprocess,
+                        "run",
+                        return_value=_mock_version(bad_cfg),
+                    ):
+                        with self.assertRaises(RuntimeError):
+                            download_ffmpeg.inspect_ffmpeg(root)
 
 
 if __name__ == "__main__":

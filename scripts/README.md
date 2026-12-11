@@ -9,17 +9,20 @@
 | `check_consistency.py` | コードと残存開発資産の静的整合チェック（CI の consistency ジョブと同一） |
 | `rust_cycle_check.py` | Rust モジュールの 3 層逆参照とファイル分割を含む循環依存の静的検査（check 19） |
 | `ci_changes.py` | 二層 CI の領域別判定（`changes` ジョブ）およびローカル差分検証（`--local-base`） |
-| `bump_version.py` | バージョン 4 ファイル（5 箇所）の一括更新（リリース準備用・`--expect-tag` でタグ照合） |
+| `bump_version.py` | バージョン 5 ファイル（7 箇所）の一括更新（リリース準備用・`--expect-tag` でタグ照合） |
 | `make_latest_json.py` | リリースワークフローの `latest.json` 生成（`windows-x86_64` NSIS 向け） |
 | `verify_release.py` | リリース公開直前の `dist/`・`latest.json`・拡張 zip 検証（`release.yml`） |
 | `sign_windows.ps1` | `build_and_sign_windows.ps1` および NSIS `!uninstfinalize` から呼ぶ Windows Authenticode 署名・監査記録（PowerShell 5.1） |
 | `sign_minisign.ps1` | 既存 `TAURI_SIGNING_PRIVATE_KEY` 互換の minisign 署名（Base64 `.sig`）生成（PowerShell 5.1） |
-| `verify_windows_signature.ps1` | Windows 実行ファイル・捕捉済み本体／アンインストーラの Authenticode 署名とタイムスタンプ検証（PowerShell 5.1） |
-| `build_and_sign_windows.ps1` | `release.yml` の Windows GPUI ビルド・NSIS 梱包・Authenticode 署名・検証・minisign 署名（PowerShell 5.1） |
+| `verify_windows_signature.ps1` | Windows 実行ファイル・捕捉済み本体／ワーカー／アンインストーラの 4 点 Authenticode 署名とタイムスタンプ検証（PowerShell 5.1） |
+| `build_and_sign_windows.ps1` | `release.yml` の Windows GPUI + ytb-player ビルド・NSIS 梱包・4 点 Authenticode 署名・検証・minisign 署名（PowerShell 5.1） |
+| `build_local_native.ps1` | ローカル端末特化（`-C target-cpu=native`・`release-local`・任意 PGO）で `ytb-gpui` / `ytb-player` をビルドする補助スクリプト（PowerShell 5.1） |
 | `cleanup_windows_signing.ps1` | `release.yml` の保険クリーンアップ（一時領域と証明書ストア掃討、PowerShell 5.1） |
 | `test_windows_signing_ci.ps1` | `ci.yml` の Windows 署名補助スクリプト群テスト（構文・BOM・正常/異常系、PowerShell 5.1） |
 | `test_scripts.py` | 上記スクリプト群の `unittest` 単体テスト（CI の consistency / windows ジョブで実行） |
 | `bench_baseline.py` | GPUI リリースバイナリの定量指標（M1〜M7）ベースライン計測ハーネス（`YB_PERF_LOG=1` 対応） |
+| `download_ffmpeg.py` | `ytb-player` 向け FFmpeg 9.1 LGPL 共有ビルドの固定 URL・SHA-256 取得・LGPL 構成検査と CI キャッシュキー出力 |
+| `prepare_windows_licenses.py` | Windows NSIS インストーラの `$INSTDIR\licenses\` 同梱文書一式（MIT・LGPLv3・GPLv3・FFmpeg 構成とソース案内・サードパーティ一覧）生成 |
 
 ## ローカル検証の標準実行
 

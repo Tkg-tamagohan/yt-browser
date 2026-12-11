@@ -787,6 +787,16 @@ impl ShellView {
 
         self.settings_load_db_size(cx);
         self.settings_load_all(cx);
+        self.refresh_deps_status(cx);
+        let should_refresh_audio = self.audio_devices_loaded || !self.cards.is_empty();
+        self.audio_devices.clear();
+        self.audio_devices_loaded = false;
+        if should_refresh_audio {
+            self.refresh_audio_devices(cx);
+        } else {
+            self.audio_devices_req = self.audio_devices_req.wrapping_add(1);
+            self.audio_devices_loading = false;
+        }
         self.refresh_display_settings_after_lag(cx);
         self.refresh_shortcuts(cx);
         self.refresh_navigate_on_play(cx);

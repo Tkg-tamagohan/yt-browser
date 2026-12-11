@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """アプリのバージョンを一括更新する（リリース準備用）。
 
-書き換え対象は 4 ファイル（5 箇所）:
-  - crates/ytb-core/Cargo.toml : コアライブラリのバージョン（diag / updater の CARGO_PKG_VERSION 等）
-  - crates/ytb-gpui/Cargo.toml : GPUI 本体パッケージのバージョン（Windows リソース・NSIS 成果物名）
-  - Cargo.lock                 : ytb-core / ytb-gpui エントリ（cargo update で正規に再生成）
-  - extension/manifest.json    : Chrome 拡張のバージョン
+書き換え対象は 5 ファイル（7 箇所）:
+  - crates/ytb-core/Cargo.toml   : コアライブラリのバージョン（diag / updater の CARGO_PKG_VERSION 等）
+  - crates/ytb-gpui/Cargo.toml   : GPUI 本体パッケージのバージョン（Windows リソース・NSIS 成果物名）
+  - crates/ytb-player/Cargo.toml : メディアワーカーパッケージのバージョン
+  - Cargo.lock                   : ytb-core / ytb-gpui / ytb-player エントリ（cargo update で正規に再生成）
+  - extension/manifest.json      : Chrome 拡張のバージョン
 
 引数は semver。先頭に v が付いていてもよい（保存時は除去する）。
 `latest.json` 側の v 除去は scripts/make_latest_json.py が行うため、
@@ -41,6 +42,7 @@ SEMVER = re.compile(
 TARGET_PATTERNS = [
     ("crates/ytb-core/Cargo.toml", re.compile(r'^(version = ")[^"]*"')),
     ("crates/ytb-gpui/Cargo.toml", re.compile(r'^(version = ")[^"]*"')),
+    ("crates/ytb-player/Cargo.toml", re.compile(r'^(version = ")[^"]*"')),
     ("extension/manifest.json", re.compile(r'^(\s*)"version": "[^"]*"')),
 ]
 
@@ -49,7 +51,7 @@ def fail(msg: str) -> NoReturn:
     sys.exit(f"bump_version 失敗: {msg}")
 
 
-WORKSPACE_LOCK_PACKAGES = ("ytb-core", "ytb-gpui")
+WORKSPACE_LOCK_PACKAGES = ("ytb-core", "ytb-gpui", "ytb-player")
 
 
 def _cargo_lock_pkg_re(pkg: str) -> re.Pattern[str]:
@@ -92,17 +94,21 @@ def current_versions(root: Path = ROOT) -> dict[str, str | None]:
     """ワークスペース内の全バージョン管理箇所の現行バージョンを読む。"""
     core_cargo = _read_cargo_toml_version(root / "crates/ytb-core/Cargo.toml")
     gpui_cargo = _read_cargo_toml_version(root / "crates/ytb-gpui/Cargo.toml")
+    player_cargo = _read_cargo_toml_version(root / "crates/ytb-player/Cargo.toml")
     ext_manifest = json.loads(
         (root / "extension/manifest.json").read_text(encoding="utf-8")
     )
     lock_path = root / "Cargo.lock"
     lock_core = current_versions_lock(lock_path, "ytb-core")
     lock_gpui = current_versions_lock(lock_path, "ytb-gpui")
+    lock_player = current_versions_lock(lock_path, "ytb-player")
     return {
         "crates/ytb-core/Cargo.toml": core_cargo,
         "crates/ytb-gpui/Cargo.toml": gpui_cargo,
+        "crates/ytb-player/Cargo.toml": player_cargo,
         "Cargo.lock (ytb-core)": lock_core,
         "Cargo.lock (ytb-gpui)": lock_gpui,
+        "Cargo.lock (ytb-player)": lock_player,
         "extension/manifest.json": ext_manifest.get("version"),
     }
 
@@ -121,6 +127,8 @@ def update_lock(version: str, root: Path = ROOT) -> None:
                     "ytb-core",
                     "-p",
                     "ytb-gpui",
+                    "-p",
+                    "ytb-player",
                 ],
                 cwd=root,
                 capture_output=True,

@@ -99,6 +99,20 @@ pub async fn settings_set(
             .await;
     }
 
+    // 先読み条件（画質・PO Token・yt-dlp パス・タイムアウト・バックエンド）の変更時は
+    // 稼働中インスタンスの旧先読みを即時破棄して新条件で再評価する（Phase 4B-4 / Issue #352）。
+    if matches!(
+        key,
+        crate::yt::SETTING_QUALITY_FORMAT
+            | crate::yt::SETTING_PIP_QUALITY_FORMAT
+            | crate::yt::SETTING_PO_TOKEN
+            | crate::yt::SETTING_YTDLP_PATH
+            | crate::mpv::SETTING_MPV_NETWORK_TIMEOUT_MS
+            | crate::mpv::SETTING_PLAYER_BACKEND
+    ) {
+        players.refresh_prefetch_all();
+    }
+
     // コミット済みの値を載せて変更を通知する。秘匿設定はイベント経路への露出を
     // 防ぐため空文字へ伏せる（設計書 §3.2、FR-97）。
     let emit_value = mask_setting_event_value(key, value.to_string());
@@ -206,6 +220,9 @@ pub async fn data_import(
     players
         .set_pip_fit_all(crate::mpv::pip_fit_aspect_enabled(outcome.pip_fit_raw))
         .await;
+    // インポートで画質・PO Token・yt-dlp パス・タイムアウト等が更新され得るため、
+    // 稼働中インスタンスの旧条件先読みを即時破棄して再評価する。
+    players.refresh_prefetch_all();
     for (key, after) in outcome.changed {
         let value = mask_setting_event_value(&key, after.unwrap_or_default());
         emit_event(sink, "settings://changed", &SettingChanged { key, value });
@@ -483,14 +500,20 @@ mod tests {
         assert!(setup_deps_pending(&db).await.unwrap());
     }
 
-    /// SYS-08: `deps_status` が mpv / yt-dlp / deno の 3 エントリを返す。
+    /// SYS-08: `deps_status` が既定で ytb-player / yt-dlp / deno、mpv 選択時は mpv / yt-dlp / deno の 3 エントリを返す。
     #[tokio::test]
     async fn sys_08_deps_status_returns_three_tools() {
         let (db, _, _, _) = test_fixtures();
         let resolver = YtDlpResolver::new(None);
         let list = deps_status(&db, &resolver).await;
         let names: Vec<&str> = list.iter().map(|d| d.name.as_str()).collect();
-        assert_eq!(names, vec!["mpv", "yt-dlp", "deno"]);
+        assert_eq!(names, vec!["ytb-player", "yt-dlp", "deno"]);
+
+        db.setting_set(crate::mpv::SETTING_PLAYER_BACKEND, "mpv")
+            .unwrap();
+        let mpv_list = deps_status(&db, &resolver).await;
+        let mpv_names: Vec<&str> = mpv_list.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(mpv_names, vec!["mpv", "yt-dlp", "deno"]);
     }
 
     /// SYS-09: `data_export` と `data_import` の往復で設定・カテゴリが復元され、`settings://changed` 差分が送出される。

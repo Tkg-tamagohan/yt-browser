@@ -1,17 +1,21 @@
 //! 全 mpv インスタンスの管理（`PlayerManager`）と履歴の永続化。
 use super::player::{
-    prune_mpv_logs, screenshot_file_name, EndedSignal, EventPumpFn, MpvPlayer, SpawnOptions,
-    LOADING_GRACE, MAX_RESTARTS, MPV_LOG_KEEP, RECOVERY_WINDOW,
+    prune_mpv_logs, screenshot_file_name, sync_wheel_lua, EndedSignal, EventPumpFn,
+    FrameDropSnapshot, MpvPlayer, SpawnOptions, LOADING_GRACE, MAX_RESTARTS, MPV_LOG_KEEP,
+    RECOVERY_WINDOW,
 };
+use super::prefetch::{PrefetchContext, PrefetchStatus};
 use super::{
     close_instance_on_end, close_on_eof_enabled, demuxer_max_back_bytes_arg, demuxer_max_bytes_arg,
     hwdec_mode, initial_speed, initial_volume, is_valid_hdr_compute_peak, is_valid_pip_geometry,
-    is_valid_tone_mapping, network_timeout_ms, pip_fit_aspect_enabled, screen_index_of, MpvError,
-    DEFAULT_PIP_GEOMETRY, DEFAULT_YTDL_FORMAT, SETTING_HDR_COMPUTE_PEAK, SETTING_HDR_TONE_MAPPING,
+    is_valid_tone_mapping, network_timeout_ms, pip_fit_aspect_enabled, player_backend,
+    resolve_worker_program, screen_index_of, MpvError, PlayerBackend, DEFAULT_PIP_GEOMETRY,
+    DEFAULT_YTDL_FORMAT, SETTING_HDR_COMPUTE_PEAK, SETTING_HDR_TONE_MAPPING,
     SETTING_MPV_DEMUXER_MAX_BACK_BYTES, SETTING_MPV_DEMUXER_MAX_BYTES, SETTING_MPV_EXTRA_ARGS,
     SETTING_MPV_HWDEC, SETTING_MPV_NETWORK_TIMEOUT_MS, SETTING_PIP_FIT_ASPECT,
-    SETTING_PIP_GEOMETRY, SETTING_PLAYER_CLOSE_ON_EOF, SETTING_PLAYER_INITIAL_SPEED,
-    SETTING_PLAYER_INITIAL_VOLUME, SETTING_WHEEL_VOLUME_DELTA, SETTING_WINDOW_SCREEN,
+    SETTING_PIP_GEOMETRY, SETTING_PLAYER_BACKEND, SETTING_PLAYER_CLOSE_ON_EOF,
+    SETTING_PLAYER_INITIAL_SPEED, SETTING_PLAYER_INITIAL_VOLUME, SETTING_WHEEL_VOLUME_DELTA,
+    SETTING_WINDOW_SCREEN,
 };
 use crate::db::Db;
 use crate::model::{PlayerAction, PlayerEnded, PlayerState, QueueArmItem};
@@ -22,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -45,6 +49,9 @@ pub type VideoEndHook = Arc<dyn Fn(&str, bool, bool, bool) + Send + Sync>;
 /// （仕様決定 DY）。必ず `players` ロックを解放してから呼び出す。
 pub type VideoStartHook = Arc<dyn Fn(&str) + Send + Sync>;
 
+#[cfg(test)]
+type WorkerResolverFn = Arc<dyn Fn(PlayerBackend) -> Result<PathBuf, MpvError> + Send + Sync>;
+
 /// 呼び出し元（`livewait::auto_play` 等）が再生開始前から保持している
 /// チャンネル情報ヒント。待機削除直後の `history_upsert` に続けて書き戻すために使う。
 #[derive(Debug, Clone, Copy, Default)]
@@ -66,8 +73,9 @@ pub struct PlayerManager {
     socket_dir: PathBuf,
     /// yt-dlp パスの解決器（settings `ytdlp.path` → 同梱リソース → PATH）。
     ytdlp_resolver: crate::yt::YtDlpResolver,
-    /// `--script` で読ませる wheel.lua のパス。書き出しに失敗した環境では None。
-    wheel_script: Option<PathBuf>,
+    /// `player.backend = "mpv"` 再生時に書き出して `--script` へ渡す wheel.lua の保存先パス。
+    /// `ytb-player` 時は書き出しと `--script` 付与を省略する。
+    wheel_lua_path: Option<PathBuf>,
     /// mpv の `--log-file` 出力先（アプリのログディレクトリ、仕様決定 BE）。
     /// 取得不能な環境では mpv ログを付けない。
     log_dir: Option<PathBuf>,
@@ -78,6 +86,8 @@ pub struct PlayerManager {
     /// 動画開始時の上位通知フック（`mpv` から `innertube` 等への直接依存を避ける、仕様決定 DY）。
     on_video_start: VideoStartHook,
     event_pump_fn: EventPumpFn,
+    #[cfg(test)]
+    worker_resolver_override: Option<WorkerResolverFn>,
 }
 
 struct PlayerEntry {
@@ -95,7 +105,7 @@ impl PlayerManager {
         db: Db,
         socket_dir: PathBuf,
         ytdlp_resolver: crate::yt::YtDlpResolver,
-        wheel_script: Option<PathBuf>,
+        wheel_lua_path: Option<PathBuf>,
         log_dir: Option<PathBuf>,
         http: reqwest::Client,
         on_video_end: VideoEndHook,
@@ -114,13 +124,24 @@ impl PlayerManager {
             db,
             socket_dir,
             ytdlp_resolver,
-            wheel_script,
+            wheel_lua_path,
             log_dir,
             http,
             on_video_end,
             on_video_start,
             event_pump_fn: super::event_pump_boxed,
+            #[cfg(test)]
+            worker_resolver_override: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_worker_resolver(
+        mut self,
+        resolver: impl Fn(PlayerBackend) -> Result<PathBuf, MpvError> + Send + Sync + 'static,
+    ) -> Self {
+        self.worker_resolver_override = Some(Arc::new(resolver));
+        self
     }
 
     /// `play_video` の実体。mpv 起動→監視タスク起動→履歴行の確保まで行う。
@@ -147,9 +168,25 @@ impl PlayerManager {
         channel_hint: Option<HistoryChannelHint<'_>>,
     ) -> Result<u32, MpvError> {
         let play_requested_at = crate::util::perf::enabled().then(std::time::Instant::now);
+        // バックエンド解決を先に行い、ytb-player 未検出時は mpv へフォールバックせず即座にエラー停止する
+        let backend = player_backend(self.db.setting_get(SETTING_PLAYER_BACKEND).ok().flatten());
+        #[cfg(test)]
+        let worker_program = if let Some(ref resolver) = self.worker_resolver_override {
+            resolver(backend)?
+        } else {
+            resolve_worker_program(backend)?
+        };
+        #[cfg(not(test))]
+        let worker_program = resolve_worker_program(backend)?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let ytdlp_path = self.ytdlp_resolver.resolve(&self.db).await;
+        // wheel.lua の書き出しと --script 付与は mpv 時のみ行い、ytb-player 時は省略する
+        let wheel_script = match backend {
+            PlayerBackend::Mpv => self.wheel_lua_path.as_deref().and_then(sync_wheel_lua),
+            PlayerBackend::YtbPlayer => None,
+        };
         // 音量変化量は数値として解釈できる値だけを script-opts に渡す
+        // （ytb-player も --script-opts=wheel-volume_delta=<値> をネイティブ解釈するため両バックエンド共通）
         let wheel_volume_delta = self
             .db
             .setting_get(SETTING_WHEEL_VOLUME_DELTA)
@@ -179,7 +216,26 @@ impl PlayerManager {
             .flatten()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let db_pip_fmt = self
+            .db
+            .setting_get(crate::yt::SETTING_PIP_QUALITY_FORMAT)
+            .ok()
+            .flatten();
+        let db_global_fmt = self
+            .db
+            .setting_get(crate::yt::SETTING_QUALITY_FORMAT)
+            .ok()
+            .flatten();
+        let db_default_fmt = crate::yt::resolve_launch_format(None, pip, db_pip_fmt, db_global_fmt);
+        let explicit_format = ytdl_format
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter(|s| db_default_fmt.as_deref().unwrap_or(DEFAULT_YTDL_FORMAT) != *s)
+            .map(str::to_string);
         let opts = SpawnOptions {
+            backend,
+            worker_program,
             video_id: video_id.to_string(),
             start_sec,
             ytdl_format: ytdl_format.unwrap_or_else(|| DEFAULT_YTDL_FORMAT.to_string()),
@@ -187,7 +243,7 @@ impl PlayerManager {
             // PO Token（FR-86、仕様決定 DK）。起動引数へ載せるため
             // 変更は次回の再生開始から有効（ytdlp.path と同じ有効化経路）
             po_token: crate::yt::po_token_setting(&self.db),
-            wheel_script: self.wheel_script.clone(),
+            wheel_script,
             wheel_volume_delta,
             pip_geometry: pip.then(|| self.pip_geometry()),
             // 追従フラグは PiP 起動かどうかに関わらず解決して持たせる
@@ -232,6 +288,10 @@ impl PlayerManager {
                     .flatten(),
             ),
         };
+        let prefetch_ctx = Some(PrefetchContext {
+            db: self.db.clone(),
+            ytdlp_resolver: self.ytdlp_resolver.clone(),
+        });
         let player = MpvPlayer::spawn(
             id,
             &self.socket_dir,
@@ -239,6 +299,9 @@ impl PlayerManager {
             self.event_pump_fn,
             Arc::clone(&self.events),
             play_requested_at,
+            prefetch_ctx,
+            explicit_format,
+            None,
         )
         .await?;
         // 再生開始時点で履歴行を確保（タイトルは media-title 変化で追従）。
@@ -432,6 +495,51 @@ impl PlayerManager {
         }
     }
 
+    /// `/settings` 全体画質保存を個別画質未指定インスタンスへ適用する。
+    /// `explicit_format` をラッチせず PiP 専用画質設定を尊重する（仕様決定 X）。
+    pub async fn apply_global_quality(
+        &self,
+        instance_id: u32,
+        format: &str,
+    ) -> Result<(), MpvError> {
+        let player = {
+            let players = lock(&self.players);
+            players.get(&instance_id).map(|e| e.player.clone())
+        };
+        let player = player.ok_or(MpvError::NoSuchInstance(instance_id))?;
+        player.apply_global_quality(format).await
+    }
+
+    /// `isolated_perf` 用: 指定インスタンスの `file-loaded` 到達回数監視チャネルを購読する。
+    pub fn subscribe_file_loaded(&self, instance_id: u32) -> Option<watch::Receiver<u64>> {
+        lock(&self.players)
+            .get(&instance_id)
+            .map(|e| e.player.subscribe_file_loaded())
+    }
+
+    /// `isolated_perf` 用: 指定インスタンスの先読み進捗監視チャネルを購読する（`mpv` は `None`）。
+    pub fn subscribe_prefetch_settled(
+        &self,
+        instance_id: u32,
+    ) -> Option<watch::Receiver<PrefetchStatus>> {
+        lock(&self.players)
+            .get(&instance_id)
+            .and_then(|e| e.player.subscribe_prefetch_settled())
+    }
+
+    /// `isolated_perf` 用: 指定インスタンスの `frame-drop-count`・`fps`・`time-pos` を取得する。
+    pub async fn frame_drop_snapshot(
+        &self,
+        instance_id: u32,
+    ) -> Result<FrameDropSnapshot, MpvError> {
+        let player = {
+            let players = lock(&self.players);
+            players.get(&instance_id).map(|e| e.player.clone())
+        }
+        .ok_or(MpvError::NoSuchInstance(instance_id))?;
+        player.query_frame_drop_snapshot().await
+    }
+
     /// `player_screenshot` の実体（FR-38、仕様決定 BN）。再生中フレームを
     /// 字幕込み PNG で `<dir>/ytb-<videoId>-<timestamp>.png` へ保存し、
     /// 保存先パスを返す。`dir` は呼び出し側で作成済み前提、`timestamp` は
@@ -490,6 +598,18 @@ impl PlayerManager {
             .collect();
         for p in players {
             p.set_pip_fit(enabled).await;
+        }
+    }
+
+    /// 画質・PO Token・yt-dlp パス・タイムアウト等の設定変更を稼働中インスタンスの
+    /// 先読み状態機械へ通知し、条件が変わったキャッシュを即時破棄して再評価する。
+    pub fn refresh_prefetch_all(&self) {
+        let players: Vec<Arc<MpvPlayer>> = lock(&self.players)
+            .values()
+            .map(|e| e.player.clone())
+            .collect();
+        for p in players {
+            p.reevaluate_prefetch();
         }
     }
 

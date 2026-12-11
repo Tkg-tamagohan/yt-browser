@@ -173,7 +173,7 @@ const JA_MESSAGES: &[(&str, &str)] = &[
     ("setup.title", "初回セットアップ — 依存ツールの確認"),
     (
         "setup.desc",
-        "yt-browser の再生とメタデータ取得には mpv・yt-dlp・deno を使用します。現在の検出状況を確認して開始してください。",
+        "yt-browser の再生とメタデータ取得には再生バックエンド（既定は同梱 ytb-player、設定で mpv へ切替可）・yt-dlp・deno を使用します。現在の検出状況を確認して開始してください。",
     ),
     ("setup.ok", "はじめる"),
     ("deps.loading", "依存ツールを確認中..."),
@@ -242,6 +242,10 @@ const JA_MESSAGES: &[(&str, &str)] = &[
     ("player.empty", "現在再生中のプレイヤーはありません。URL または動画 ID から再生を開始してください。"),
     ("player.resumeApplied", "前回の位置（{position}）から再開しました"),
     ("player.error", "再生エラー: {message}"),
+    (
+        "player.backendFailed",
+        "再生バックエンドを起動できませんでした: {message}。設定画面で依存ツールと再生バックエンドを確認してください。",
+    ),
     ("player.ended", "再生が終了しました（{reason}）"),
     ("player.restarted", "プレイヤー #{id} が異常終了したため再起動しました"),
     (
@@ -698,6 +702,13 @@ const JA_MESSAGES: &[(&str, &str)] = &[
     ("settings.wheel.volumeDelta", "音量変化量（ノッチあたり）"),
     ("settings.player.title", "再生"),
     ("settings.player.desc", "変更は次回再生から反映"),
+    ("settings.player.backend", "再生バックエンド"),
+    (
+        "settings.player.backend.desc",
+        "変更は次回再生から反映（保存時に依存検出と音声出力デバイス一覧を即時更新します）",
+    ),
+    ("settings.player.backend.mpv", "mpv（外部）"),
+    ("settings.player.backend.ytbPlayer", "ytb-player（既定）"),
     ("settings.player.initialSpeed", "初期速度"),
     ("settings.player.initialSpeed.desc", "0.25〜4.0（空欄で既定 1.0）"),
     ("settings.player.initialVolume", "初期音量（%）"),
@@ -1076,7 +1087,7 @@ const EN_MESSAGES: &[(&str, &str)] = &[
     ("setup.title", "First-run Setup — Dependency Check"),
     (
         "setup.desc",
-        "yt-browser uses mpv, yt-dlp, and deno for playback and metadata. Review their status below to get started.",
+        "yt-browser uses the playback backend (bundled ytb-player by default, switchable to mpv in Settings), yt-dlp, and deno for playback and metadata. Review their status below to get started.",
     ),
     ("setup.ok", "Get Started"),
     ("deps.loading", "Checking dependencies..."),
@@ -1145,6 +1156,10 @@ const EN_MESSAGES: &[(&str, &str)] = &[
     ("player.empty", "No active players. Start playback from a YouTube URL or video ID above."),
     ("player.resumeApplied", "Resumed from {position}"),
     ("player.error", "Playback error: {message}"),
+    (
+        "player.backendFailed",
+        "Failed to start playback backend: {message}. Check dependencies and playback backend in Settings.",
+    ),
     ("player.ended", "Playback ended ({reason})"),
     ("player.restarted", "Player #{id} crashed and was restarted"),
     (
@@ -1613,6 +1628,13 @@ const EN_MESSAGES: &[(&str, &str)] = &[
     ("settings.wheel.volumeDelta", "Volume change (per notch)"),
     ("settings.player.title", "Playback"),
     ("settings.player.desc", "Takes effect from the next playback"),
+    ("settings.player.backend", "Playback backend"),
+    (
+        "settings.player.backend.desc",
+        "Takes effect from the next playback (saving immediately refreshes dependency status and audio devices)",
+    ),
+    ("settings.player.backend.mpv", "mpv (external)"),
+    ("settings.player.backend.ytbPlayer", "ytb-player (default)"),
     ("settings.player.initialSpeed", "Initial speed"),
     (
         "settings.player.initialSpeed.desc",
