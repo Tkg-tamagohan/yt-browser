@@ -1,4 +1,4 @@
-//! PiP 窓の一括整列（FR-41、仕様決定 BQ）の整列先モニター解決と格子計算。
+//! 再生窓の一括整列（FR-41、仕様決定 BQ）の整列先モニター解決と格子計算。
 
 use ytb_core::model::MonitorInfo;
 
@@ -24,7 +24,7 @@ pub fn pip_tile_monitor<'a>(
         .or_else(|| monitors.first())
 }
 
-/// PiP 窓 `count` 台を並べる格子の `(cols, rows)` を返す。
+/// 再生窓 `count` 台を並べる格子の `(cols, rows)` を返す。
 pub fn pip_tile_grid(count: usize) -> (usize, usize) {
     let n = count.max(1);
     let cols = (n as f64).sqrt().ceil() as usize;
@@ -49,6 +49,63 @@ pub fn pip_tile_geometry(
     let y1 = (row as u64 * screen_h as u64) / rows as u64;
     let y2 = ((row + 1) as u64 * screen_h as u64) / rows as u64;
     format!("{}x{}+{}+{}", x2 - x1, y2 - y1, x1, y1)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MonitorGroupKey {
+    Name(String),
+    Bounds(i32, i32, u32, u32),
+}
+
+fn monitor_group_key(monitor: &MonitorInfo) -> MonitorGroupKey {
+    if let Some(name) = monitor
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        MonitorGroupKey::Name(name.to_string())
+    } else {
+        MonitorGroupKey::Bounds(monitor.x, monitor.y, monitor.width, monitor.height)
+    }
+}
+
+/// 各再生窓（`(instance_id, 現在表示中のモニター)`）をモニターごとにグルーピングし、
+/// モニター単位の格子セル geometry（解像度全体基準）を算出する。
+///
+/// 現在モニターが未取得の窓は `fallback`（設定ディスプレイ／プライマリ）へ割り当て、
+/// 同じモニター上の窓と合流して整列する。
+pub fn plan_tile_geometries(
+    entries: &[(u32, Option<MonitorInfo>)],
+    fallback: Option<&MonitorInfo>,
+) -> Vec<(u32, String)> {
+    let mut groups: Vec<(MonitorGroupKey, MonitorInfo, Vec<u32>)> = Vec::new();
+    for (id, current) in entries {
+        let Some(monitor) = current.as_ref().or(fallback) else {
+            continue;
+        };
+        if monitor.width == 0 || monitor.height == 0 {
+            continue;
+        }
+        let key = monitor_group_key(monitor);
+        if let Some((_, _, ids)) = groups.iter_mut().find(|(k, _, _)| *k == key) {
+            ids.push(*id);
+        } else {
+            groups.push((key, monitor.clone(), vec![*id]));
+        }
+    }
+
+    let mut plan = Vec::with_capacity(entries.len());
+    for (_, monitor, ids) in groups {
+        let (cols, rows) = pip_tile_grid(ids.len());
+        for (idx, id) in ids.into_iter().enumerate() {
+            plan.push((
+                id,
+                pip_tile_geometry(idx, cols, rows, monitor.width, monitor.height),
+            ));
+        }
+    }
+    plan
 }
 
 #[cfg(test)]
@@ -112,5 +169,51 @@ mod tests {
         // 割り切れない幅（1366）でも隙間なく敷き詰める
         assert_eq!(pip_tile_geometry(0, 2, 2, 1366, 768), "683x384+0+0");
         assert_eq!(pip_tile_geometry(1, 2, 2, 1366, 768), "683x384+683+0");
+    }
+
+    /// PT-02: モニター単位のグルーピング整列・解像度差・フォールバック合流。
+    #[test]
+    fn pt_02_plan_tile_geometries_groups_by_current_monitor() {
+        let mon_a = mon(0, r"\\.\DISPLAY1", true);
+        let mon_b = MonitorInfo {
+            name: Some(r"\\.\DISPLAY2".into()),
+            index: 1,
+            width: 2560,
+            height: 1440,
+            x: 1920,
+            y: 0,
+            primary: false,
+        };
+        // モニター A に 2 窓、モニター B に 1 窓 → A は 2x1、B は 1x1 でそれぞれの解像度基準
+        let plan = plan_tile_geometries(
+            &[
+                (1, Some(mon_a.clone())),
+                (2, Some(mon_b.clone())),
+                (3, Some(mon_a.clone())),
+            ],
+            Some(&mon_a),
+        );
+        assert_eq!(
+            plan,
+            vec![
+                (1, "960x1080+0+0".to_string()),
+                (3, "960x1080+960+0".to_string()),
+                (2, "2560x1440+0+0".to_string()),
+            ]
+        );
+
+        // 現在モニター未取得（None）はフォールバックモニターへ合流して整列される
+        let fallback_plan =
+            plan_tile_geometries(&[(10, Some(mon_b.clone())), (11, None)], Some(&mon_b));
+        assert_eq!(
+            fallback_plan,
+            vec![
+                (10, "1280x1440+0+0".to_string()),
+                (11, "1280x1440+1280+0".to_string()),
+            ]
+        );
+
+        // 全窓未取得かつフォールバック不在なら空を返す
+        assert!(plan_tile_geometries(&[(1, None)], None).is_empty());
     }
 }

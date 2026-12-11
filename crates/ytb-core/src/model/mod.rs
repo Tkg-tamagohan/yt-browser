@@ -66,8 +66,6 @@ pub struct PlayerState {
     pub volume: f64,
     pub speed: f64,
     pub media_title: String,
-    /// PiP（最前面・枠なしの小窓）表示中かどうか（設計書 §4.5）。
-    pub pip: bool,
     /// 現在適用中の画質式（`ytdl-format`）。起動時解決値または Quality 変更後の値。
     pub format: String,
     /// 現在の音声出力デバイス（mpv `audio-device`、FR-32、仕様決定 BA）。
@@ -151,12 +149,9 @@ pub enum PlayerAction {
     FrameStep,
     /// 1 フレーム後退。
     FrameBackStep,
-    /// PiP 表示の切り替え（設計書 §4.5: ontop・枠なし・小窓配置）。
-    Pip { enabled: bool },
-    /// PiP 窓の一括整列（FR-41、仕様決定 BQ）。格子計算済みの目標
-    /// geometry（`WxH+x+y`、対象ディスプレイ左上を原点とする相対座標）を
-    /// PiP 表示中の窓へ適用する。セッション内のみ有効。
-    PipTile { geometry: String },
+    /// 再生窓の一括整列。格子計算済みのセル geometry（`WxH+x+y`、対象ディスプレイ左上を
+    /// 原点とする相対座標）を上限枠として動画 DAR に内接・中央配置で適用する。
+    Tile { geometry: String },
     /// 音声出力デバイスの切り替え（mpv `audio-device`、FR-32、仕様決定 BA）。
     /// 値は `audio_device_list` が返すデバイス名（`auto` は mpv 既定）。
     /// セッション内のみ有効で DB には保存しない。

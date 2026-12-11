@@ -144,6 +144,10 @@ impl MonitorProvider for GpuiMonitorProvider {
     fn list_monitors(&self) -> Vec<ytb_core::model::MonitorInfo> {
         platform::enumerate_monitors()
     }
+
+    fn monitor_for_window_id(&self, window_id: u64) -> Option<ytb_core::model::MonitorInfo> {
+        platform::monitor_for_window_id(window_id)
+    }
 }
 
 /// 既存 `windows-sys` を用いたデスクトップ通知（`NotifierPort` 実装）。

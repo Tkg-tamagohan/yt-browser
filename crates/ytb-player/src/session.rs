@@ -510,6 +510,49 @@ impl PlayerSession {
         self.emit_events(self.observer_events("volume", serde_json::json!(volume)));
     }
 
+    fn toggle_pause_from_window_input(&self) {
+        let (pause, playback, video, cache_update) = {
+            let mut core = self.core.lock().expect("session core poisoned");
+            let pause = !core.pause;
+            if pause {
+                core.fallback_base = fallback_position(&core);
+            } else {
+                core.fallback_started = Instant::now();
+            }
+            core.pause = pause;
+            let cache_paused = paused_for_cache(&core);
+            let cache_update = if cache_paused != core.paused_for_cache {
+                core.paused_for_cache = cache_paused;
+                Some(Value::Bool(cache_paused))
+            } else {
+                None
+            };
+            (
+                pause,
+                core.playback.clone(),
+                (!pause)
+                    .then(|| core.video.as_ref().map(|v| v.shared()))
+                    .flatten(),
+                cache_update,
+            )
+        };
+        if let Some(video_shared) = video {
+            video_shared.set_frame_cache_enabled(false);
+            video_shared.clear_frame_cache();
+        }
+        self.window_link.set_paused(pause);
+        if let Some(playback) = playback {
+            playback.set_paused(pause);
+        }
+        self.notify_state_change();
+        self.window_link.wake();
+        let mut events = self.observer_events("pause", Value::Bool(pause));
+        if let Some(value) = cache_update {
+            events.extend(self.observer_events("paused-for-cache", value));
+        }
+        self.emit_events(events);
+    }
+
     fn process_window_input_events(&self) {
         for event in self.window_link.drain_input_events() {
             match event {
@@ -523,6 +566,9 @@ impl PlayerSession {
                 crate::window::WindowInputEvent::SilentFrameBackStep => {
                     let outcome = self.frame_step(-1, None);
                     self.emit_events(outcome.events);
+                }
+                crate::window::WindowInputEvent::TogglePause => {
+                    self.toggle_pause_from_window_input();
                 }
             }
         }
@@ -1155,6 +1201,7 @@ impl PlayerSession {
             media.duration,
             generation,
         );
+        self.window_link.set_media_title(Some(media.title));
         self.window_link.set_paused(effective_paused);
         let initial_speed = self.current_speed();
         if (initial_speed - 1.0).abs() > f64::EPSILON {
@@ -1567,6 +1614,7 @@ impl PlayerSession {
         let cache_was_paused = stopped_cache_state;
         let had_media = playback.is_some() || video.is_some();
         self.window_link.clear_playback(generation);
+        self.window_link.set_media_title(None);
         if overlap_teardown {
             if let Some(playback) = &playback {
                 playback.request_stop();
@@ -2538,6 +2586,7 @@ impl PlayerSession {
             let current = match (property, value) {
                 ("fullscreen", WindowPropertyValue::Bool(value)) => value == state.fullscreen,
                 ("window-maximized", WindowPropertyValue::Bool(value)) => value == state.maximized,
+                ("ontop", WindowPropertyValue::Bool(value)) => value == state.ontop,
                 ("window-id", WindowPropertyValue::U64(value)) => {
                     self.window_link.window_id() == Some(value)
                 }
@@ -5535,5 +5584,78 @@ mod tests {
             Vec::new(),
         );
         assert_eq!(sink.release_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn p11_input_001_toggle_pause_and_ui_window_notifications_reach_observers() {
+        let session = session();
+        let mut rx = session.subscribe();
+        for (id, prop) in [(1_u64, "pause"), (2, "ontop"), (3, "fullscreen")] {
+            let outcome = session.handle_command(
+                1,
+                CommandRequest {
+                    command: vec![
+                        Value::from("observe_property"),
+                        Value::from(id),
+                        Value::from(prop),
+                    ],
+                    request_id: Some(id),
+                },
+            );
+            assert_eq!(outcome.response.error, "success", "{prop}");
+        }
+
+        // 右クリック TogglePause 入力イベントで pause が反転し、observe_property 購読者へ通知されること
+        assert_eq!(session.property_value("pause"), Some(Value::Bool(false)));
+        session
+            .window_link()
+            .push_input_event(crate::window::WindowInputEvent::TogglePause);
+        session.process_window_input_events();
+        assert_eq!(session.property_value("pause"), Some(Value::Bool(true)));
+        let mut received = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let SessionEvent::Targeted { value, .. } = ev {
+                received.push(value);
+            }
+        }
+        assert!(
+            received.iter().any(|v| {
+                v.get("name").and_then(Value::as_str) == Some("pause")
+                    && v.get("data") == Some(&Value::Bool(true))
+            }),
+            "TogglePause で pause=true が observer へ通知されること: {received:?}"
+        );
+
+        // もう 1 回 TogglePause で false へ戻る
+        session
+            .window_link()
+            .push_input_event(crate::window::WindowInputEvent::TogglePause);
+        session.process_window_input_events();
+        assert_eq!(session.property_value("pause"), Some(Value::Bool(false)));
+
+        // 窓 UI 起点の ontop / fullscreen 切替が observer へ通知されること
+        session.window_link().set_ontop_from_ui(false);
+        session.window_link().set_fullscreen_from_ui(true);
+        session.emit_window_notifications();
+        let mut ui_events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let SessionEvent::Targeted { value, .. } = ev {
+                ui_events.push(value);
+            }
+        }
+        assert!(
+            ui_events.iter().any(|v| {
+                v.get("name").and_then(Value::as_str) == Some("ontop")
+                    && v.get("data") == Some(&Value::Bool(false))
+            }),
+            "set_ontop_from_ui が observer へ通知されること: {ui_events:?}"
+        );
+        assert!(
+            ui_events.iter().any(|v| {
+                v.get("name").and_then(Value::as_str) == Some("fullscreen")
+                    && v.get("data") == Some(&Value::Bool(true))
+            }),
+            "set_fullscreen_from_ui が observer へ通知されること: {ui_events:?}"
+        );
     }
 }

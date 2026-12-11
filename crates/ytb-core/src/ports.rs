@@ -60,7 +60,7 @@ impl PopupWindowPort for NoopPopupWindow {
     fn close_popup(&self, _video_id: &str) {}
 }
 
-/// 接続中モニターの一覧取得ポート（`mpv::manager` の `--screen` 解決・PiP 整列で利用）。
+/// 接続中モニターの一覧取得ポート（`mpv::manager` の `--screen` 解決・再生窓整列で利用）。
 pub trait MonitorProvider: Send + Sync {
     /// 現在接続中モニターの表示名一覧を返す（列挙失敗時は `None`）。
     fn monitor_names(&self) -> Option<Vec<Option<String>>>;
@@ -68,6 +68,12 @@ pub trait MonitorProvider: Send + Sync {
     /// 現在接続中モニターの詳細一覧（座標・解像度・プライマリ）を返す。
     fn list_monitors(&self) -> Vec<crate::model::MonitorInfo> {
         Vec::new()
+    }
+
+    /// 指定ネイティブ窓 ID（Windows では HWND）が現在表示中のモニター情報を返す。
+    /// 取得できない場合や非対応環境では `None` を返す。
+    fn monitor_for_window_id(&self, _window_id: u64) -> Option<crate::model::MonitorInfo> {
+        None
     }
 }
 

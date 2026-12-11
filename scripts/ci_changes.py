@@ -82,6 +82,7 @@ PLAYER_DOMAIN_TESTS: dict[str, tuple[str, ...]] = {
         "phase8_hwdecode",
         "phase10_zero_copy",
     ),
+    "overlay": ("phase2_video", "phase5_subtitles", "phase7_hdr"),
     "render": ("phase0_pipeline", "phase2_video", "phase7_hdr", "phase10_zero_copy"),
     "hdr": ("phase7_hdr",),
     "subtitle": ("phase5_subtitles",),

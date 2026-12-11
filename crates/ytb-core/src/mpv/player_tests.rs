@@ -16,8 +16,7 @@ fn base_spawn_opts() -> SpawnOptions {
         po_token: None,
         wheel_script: None,
         wheel_volume_delta: None,
-        pip_geometry: None,
-        pip_fit_aspect: true,
+        window_geometry: super::DEFAULT_PIP_GEOMETRY.to_string(),
         tone_mapping: None,
         hdr_compute_peak: None,
         extra_args: None,
@@ -862,25 +861,24 @@ fn prepare_replace_handles_unloaded_error_and_retry_windows() {
     assert!(retry.begin_retry().is_none());
 }
 
-/// FR-103（仕様決定 EJ）: 全インスタンス既定で `--auto-window-resize=no` と
-/// `--force-window=yes` が mpv 起動引数へ付与される（通常ウィンドウ・PiP 共通）。
+/// 全インスタンス既定で `--ontop=yes`・`--border=no`・`--geometry=...`・
+/// `--auto-window-resize=no`・`--force-window=yes` が起動引数へ付与される。
 #[test]
 fn mpv_args_includes_auto_window_resize_no_and_force_window_for_all_instances() {
     let socket = Path::new("sock");
 
-    // 通常ウィンドウ起動
-    let normal_opts = base_spawn_opts();
-    let normal_args = mpv_args(&normal_opts, socket, None);
-    assert!(normal_args.contains(&"--auto-window-resize=no".to_string()));
-    assert!(normal_args.contains(&"--force-window=yes".to_string()));
+    let opts = base_spawn_opts();
+    let args = mpv_args(&opts, socket, None);
+    assert!(args.contains(&"--ontop=yes".to_string()));
+    assert!(args.contains(&"--border=no".to_string()));
+    assert!(args.contains(&"--geometry=480x270-40-40".to_string()));
+    assert!(args.contains(&"--auto-window-resize=no".to_string()));
+    assert!(args.contains(&"--force-window=yes".to_string()));
 
-    // PiP 起動
-    let mut pip_opts = base_spawn_opts();
-    pip_opts.pip_geometry = Some("480x270-40-40".to_string());
-    let pip_args = mpv_args(&pip_opts, socket, None);
-    assert!(pip_args.contains(&"--auto-window-resize=no".to_string()));
-    assert!(pip_args.contains(&"--force-window=yes".to_string()));
-    assert!(pip_args.contains(&"--geometry=480x270-40-40".to_string()));
+    let mut custom_geo = base_spawn_opts();
+    custom_geo.window_geometry = "640x360+100+100".to_string();
+    let custom_args = mpv_args(&custom_geo, socket, None);
+    assert!(custom_args.contains(&"--geometry=640x360+100+100".to_string()));
 
     // extra_args は末尾に置かれ、必要なら上書きできる
     let mut override_opts = base_spawn_opts();
@@ -982,57 +980,7 @@ fn observed_properties_includes_fullscreen() {
     assert!(has_fullscreen, "OBSERVED_PROPERTIES に fullscreen が必要");
 }
 
-/// FR-103（仕様決定 EJ）: フルスクリーン中は PiP アスペクト追従の geometry 再適用を抑止し、
-/// フルスクリーン解除時（`true -> false`）に `pip && pip_fit` なら遅延再適用を発火させる。
-#[test]
-fn fullscreen_pip_state_defers_reapply_until_fullscreen_exit() {
-    let mut st = super::FullscreenPipState::default();
-
-    // 通常 PiP + fit_aspect=on は即時再適用を許可
-    assert!(st.on_aspect_change_needs_reapply(true, true));
-    assert!(!st.reapply_pending);
-
-    // fit_aspect=off または非 PiP では再適用しない
-    assert!(!st.on_aspect_change_needs_reapply(true, false));
-    assert!(!st.on_aspect_change_needs_reapply(false, true));
-
-    // フルスクリーン突入
-    assert!(!st.on_fullscreen_change(true, true, true));
-    assert!(st.active);
-
-    // フルスクリーン中のアスペクト比変化は即時送信を抑止し、保留フラグを立てる
-    assert!(!st.on_aspect_change_needs_reapply(true, true));
-    assert!(st.reapply_pending);
-
-    // reapply_pip_geometry 側の二重防御もフルスクリーン中は抑止する
-    assert!(!st.check_or_defer_reapply(true));
-    assert!(st.reapply_pending);
-
-    // フルスクリーン解除（true -> false）時に pip && pip_fit なら遅延再適用を発火し保留を消す
-    assert!(st.on_fullscreen_change(false, true, true));
-    assert!(!st.active);
-    assert!(!st.reapply_pending);
-
-    // 再度の false 通知では重複発火しない
-    assert!(!st.on_fullscreen_change(false, true, true));
-
-    // フルスクリーン中に比率変化がなければ解除しても再適用しない
-    assert!(!st.on_fullscreen_change(true, true, true));
-    assert!(!st.on_fullscreen_change(false, true, true));
-
-    // フルスクリーン中に保留が立ったあと fit_aspect=off になった場合は解除時に再適用しない
-    assert!(!st.on_fullscreen_change(true, true, true));
-    assert!(!st.on_aspect_change_needs_reapply(true, true));
-    assert!(!st.on_fullscreen_change(false, true, false));
-    assert!(!st.reapply_pending);
-
-    // 非 PiP 時は check_or_defer_reapply が保留を消して抑止する
-    st.reapply_pending = true;
-    assert!(!st.check_or_defer_reapply(false));
-    assert!(!st.reapply_pending);
-}
-
-/// FR-103（仕様決定 EJ）: 自動再起動（`respawn`）の実行時復元プロパティ一覧に、
+/// 自動再起動（`respawn`）の実行時復元プロパティ一覧に、
 /// 再起動前がフルスクリーンだった場合のみ `fullscreen=true` が含まれる。
 #[test]
 fn respawn_restore_properties_includes_fullscreen_only_when_active() {
@@ -1047,21 +995,18 @@ fn respawn_restore_properties_includes_fullscreen_only_when_active() {
         volume: 80.0,
         speed: 1.25,
         media_title: "title".to_string(),
-        pip: true,
         format: "best".to_string(),
         audio_device: "auto".to_string(),
         sub_tracks: Vec::new(),
         sid: "auto".to_string(),
     };
 
-    let mut st = super::FullscreenPipState {
+    let mut st = super::FullscreenTrackState {
         active: true,
-        reapply_pending: true,
         explicit_exit_gen: 0,
     };
     let was_fs = st.take_for_respawn();
     assert!(was_fs);
-    assert!(!st.reapply_pending);
 
     let props_fs = super::respawn_restore_properties(&snap, was_fs);
     assert!(props_fs.contains(&("fullscreen", json!(true))));
@@ -1070,33 +1015,28 @@ fn respawn_restore_properties_includes_fullscreen_only_when_active() {
     assert!(props_normal.iter().all(|(name, _)| *name != "fullscreen"));
 }
 
-/// FR-103（仕様決定 EJ）: `load_video_inner` がフルスクリーン状態のスナップショットを取得した後に
-/// `set_pip(true)` による明示的なフルスクリーン解除が割り込んだ場合、明示解除世代の不一致により
-/// `load_video_inner` 側のフルスクリーン再保証を抑止し、PiP 化をフルスクリーンへ引き戻さない。
-/// 一方で、環境差等で mpv 側から `fullscreen=false` 通知だけが来た場合（明示解除なし）は
-/// 再保証を許可する。
+/// `load_video_inner` がフルスクリーン状態のスナップショットを取得した後に
+/// 一括整列（`Tile`）等の明示的なフルスクリーン解除が割り込んだ場合、明示解除世代の不一致により
+/// `load_video_inner` 側のフルスクリーン再保証を抑止する。
 #[test]
-fn fullscreen_reassert_suppressed_when_set_pip_exits_fullscreen() {
-    let mut st = super::FullscreenPipState {
+fn fullscreen_reassert_suppressed_when_explicit_exit_interrupts() {
+    let mut st = super::FullscreenTrackState {
         active: true,
-        reapply_pending: true,
         explicit_exit_gen: 0,
     };
 
-    // 1. 割り込みなし、または mpv 側の自動解除通知だけなら再保証を許可する
+    // 1. 割り込みなし、またはワーカー側の自動解除通知だけなら再保証を許可する
     let (was_fs, exit_gen) = st.snapshot_for_load();
     assert!(was_fs);
     assert!(st.should_reassert_fullscreen(was_fs, exit_gen));
-    let _ = st.on_fullscreen_change(false, true, true);
+    st.on_fullscreen_change(false);
     assert!(st.should_reassert_fullscreen(was_fs, exit_gen));
 
-    // 2. スナップショット取得後に set_pip(true) の明示解除が割り込んだら再保証を抑止する
+    // 2. スナップショット取得後に明示解除が割り込んだら再保証を抑止する
     st.active = true;
-    st.reapply_pending = true;
     let (was_fs2, exit_gen2) = st.snapshot_for_load();
     st.mark_explicit_exit();
     assert!(!st.active);
-    assert!(!st.reapply_pending);
     assert!(!st.should_reassert_fullscreen(was_fs2, exit_gen2));
 
     // 3. もともとフルスクリーンでなかった場合は再保証しない
@@ -1809,10 +1749,10 @@ async fn v42_e2e_sync_invalid_parameter_on_load_manifest_recovers_via_loadfile_f
     server_handle.abort();
 }
 
-/// V42-E2E-005: `/settings` 全体画質適用が `explicit_format` をラッチせず PiP 画質を尊重すること、
+/// V42-E2E-005: `/settings` 全体画質適用が `explicit_format` をラッチしないこと、
 /// および `load-manifest` バッチ送信でワーカーへ最新 `ytdl-format` / `po_token` と `source_url` を同期すること。
 #[tokio::test]
-async fn v42_e2e_global_quality_preserves_pip_format_and_load_manifest_syncs_ytdl() {
+async fn v42_e2e_global_quality_no_latch_and_load_manifest_syncs_ytdl() {
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -1820,11 +1760,6 @@ async fn v42_e2e_global_quality_preserves_pip_format_and_load_manifest_syncs_ytd
     let db = crate::db::Db::connect_in_memory().expect("in-memory db");
     db.setting_set(crate::yt::SETTING_QUALITY_FORMAT, "bv*[height<=720]+ba/b")
         .unwrap();
-    db.setting_set(
-        crate::yt::SETTING_PIP_QUALITY_FORMAT,
-        "bv*[height<=480]+ba/b",
-    )
-    .unwrap();
     let seen_keys: Arc<Mutex<Vec<super::PrefetchKey>>> = Arc::new(Mutex::new(Vec::new()));
     let hook: super::PrefetchResolverHook = {
         let seen_keys = Arc::clone(&seen_keys);
@@ -1846,7 +1781,7 @@ async fn v42_e2e_global_quality_preserves_pip_format_and_load_manifest_syncs_ytd
                         audio: None,
                         duration_seconds: Some(60.0),
                         subtitles: Vec::new(),
-                        title: "PiP Next".to_string(),
+                        title: "Next Video".to_string(),
                         source_url: None,
                     },
                     expires_at: Instant::now() + Duration::from_secs(600),
@@ -1882,14 +1817,13 @@ async fn v42_e2e_global_quality_preserves_pip_format_and_load_manifest_syncs_ytd
         "全体画質適用で explicit_format がラッチされないこと"
     );
 
-    // 2. PiP 化 + PO Token 更新後、先読みは pip.quality.format (480p) を使用すること
-    db.setting_set(crate::yt::SETTING_PO_TOKEN, "web.gvs+PIPTOKEN")
+    // 2. 全体画質 + PO Token 更新後、先読みは最新の quality.format (480p) と po_token を使用すること
+    db.setting_set(crate::yt::SETTING_QUALITY_FORMAT, "bv*[height<=480]+ba/b")
         .unwrap();
-    player
-        .set_pip(true, super::super::DEFAULT_PIP_GEOMETRY)
-        .await
-        .expect("set_pip 成功");
-    assert!(player.set_queue(vec![arm(1, "VID_PIP")], false, None));
+    db.setting_set(crate::yt::SETTING_PO_TOKEN, "web.gvs+NEXTTOKEN")
+        .unwrap();
+    player.reevaluate_prefetch();
+    assert!(player.set_queue(vec![arm(1, "VID_NEXT")], false, None));
     push_tx
         .send(json!({"event":"file-loaded"}).to_string())
         .await
@@ -1898,7 +1832,7 @@ async fn v42_e2e_global_quality_preserves_pip_format_and_load_manifest_syncs_ytd
         while *loaded_rx.borrow() < 1 {
             loaded_rx.changed().await.unwrap();
         }
-        while *prefetch_rx.borrow() != super::PrefetchStatus::Ready("VID_PIP".to_string()) {
+        while *prefetch_rx.borrow() != super::PrefetchStatus::Ready("VID_NEXT".to_string()) {
             prefetch_rx.changed().await.unwrap();
         }
     })
@@ -1908,13 +1842,13 @@ async fn v42_e2e_global_quality_preserves_pip_format_and_load_manifest_syncs_ytd
         let keys = seen_keys.lock().unwrap();
         let last = keys.last().expect("先読みキーが記録されていること");
         assert_eq!(last.ytdl_format, "bv*[height<=480]+ba/b");
-        assert_eq!(last.po_token.as_deref(), Some("web.gvs+PIPTOKEN"));
+        assert_eq!(last.po_token.as_deref(), Some("web.gvs+NEXTTOKEN"));
     }
 
     // 3. load-manifest 遷移バッチに ytdl-format / ytdl-raw-options 同期と source_url が含まれること
     received.lock().unwrap().clear();
     player
-        .switch_video("VID_PIP", 0.0)
+        .switch_video("VID_NEXT", 0.0)
         .await
         .expect("switch_video 成功");
     let cmds = received.lock().unwrap().clone();
@@ -1935,20 +1869,24 @@ async fn v42_e2e_global_quality_preserves_pip_format_and_load_manifest_syncs_ytd
         .expect("load-manifest が送出されること");
     assert_eq!(
         manifest_cmd[1]["source_url"],
-        json!("https://www.youtube.com/watch?v=VID_PIP")
+        json!("https://www.youtube.com/watch?v=VID_NEXT")
     );
 
-    // 4. PiP 中に再度 `/settings` 全体画質適用が来ても、pip.quality.format (480p) が維持され不要リロードしないこと
+    // 4. 再度の `/settings` 全体画質適用でも explicit_format はラッチされず新画質でリロードされること
     received.lock().unwrap().clear();
     db.setting_set(crate::yt::SETTING_QUALITY_FORMAT, "bv*[height<=1080]+ba/b")
         .unwrap();
     player
         .apply_global_quality("bv*[height<=1080]+ba/b")
         .await
-        .expect("PiP 中の全体画質適用は安全に完了すること");
+        .expect("全体画質再適用成功");
+    assert!(player.explicit_format.lock().unwrap().is_none());
+    let reload_cmds = received.lock().unwrap().clone();
     assert!(
-        received.lock().unwrap().is_empty(),
-        "PiP 専用画質で既に再生中なら全体画質変更で上書きリロードしないこと"
+        reload_cmds.iter().any(|c| c[0] == "set_property"
+            && c[1] == "ytdl-format"
+            && c[2] == "bv*[height<=1080]+ba/b"),
+        "全体画質変更で新画質へリロードされること: {reload_cmds:?}"
     );
 
     player.abort_pump().await;

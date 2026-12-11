@@ -6,7 +6,9 @@ use crate::error::YtbError;
 use crate::hdr::RenderTargetFormat;
 use crate::model::{RgbaFrame, Yuv420Frame};
 
-use super::{aspect_viewport, plane_bytes_for_upload, RenderColorOptions, SurfaceDrawResult};
+use super::{
+    aspect_viewport, plane_bytes_for_upload, OverlayQuad, RenderColorOptions, SurfaceDrawResult,
+};
 
 fn render_target_format_to_wgpu(format: RenderTargetFormat) -> wgpu::TextureFormat {
     match format {
@@ -445,6 +447,134 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 }
 "#;
 
+const OVERLAY_SHADER: &str = r#"
+struct OverlayVertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+struct OverlayParams {
+    bar_height_ndc: f32,
+    output_kind: u32,
+    pad0: u32,
+    pad1: u32,
+};
+
+@group(0) @binding(0) var overlay_tex: texture_2d<f32>;
+@group(0) @binding(1) var overlay_sampler: sampler;
+@group(0) @binding(2) var<uniform> overlay_params: OverlayParams;
+
+@vertex
+fn vs_overlay_main(@builtin(vertex_index) index: u32) -> OverlayVertexOutput {
+    let y_bottom = 1.0 - clamp(overlay_params.bar_height_ndc, 0.0, 2.0);
+    var positions = array<vec2<f32>, 6>(
+        vec2<f32>(-1.0, 1.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(1.0, y_bottom),
+        vec2<f32>(-1.0, 1.0),
+        vec2<f32>(1.0, y_bottom),
+        vec2<f32>(-1.0, y_bottom),
+    );
+    var uvs = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 1.0),
+    );
+    var out: OverlayVertexOutput;
+    out.position = vec4<f32>(positions[index], 0.0, 1.0);
+    out.uv = uvs[index];
+    return out;
+}
+
+fn overlay_srgb_decode(encoded: f32) -> f32 {
+    let clamped = clamp(encoded, 0.0, 1.0);
+    if clamped <= 0.04045 {
+        return clamped / 12.92;
+    }
+    return pow((clamped + 0.055) / 1.055, 2.4);
+}
+
+fn overlay_bt709_to_bt2020(rgb: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        0.627404 * rgb.x + 0.329283 * rgb.y + 0.043313 * rgb.z,
+        0.069097 * rgb.x + 0.919541 * rgb.y + 0.011362 * rgb.z,
+        0.016391 * rgb.x + 0.088013 * rgb.y + 0.895596 * rgb.z,
+    );
+}
+
+fn overlay_pq_encode(linear_val: f32) -> f32 {
+    let m1 = 0.1593017578125;
+    let m2 = 78.84375;
+    let c1 = 0.8359375;
+    let c2 = 18.8515625;
+    let c3 = 18.6875;
+    let powered = pow(clamp(linear_val, 0.0, 1.0), m1);
+    return pow((c1 + c2 * powered) / (1.0 + c3 * powered), m2);
+}
+
+fn overlay_hlg_oetf(linear_val: f32) -> f32 {
+    let a = 0.17883277;
+    let b = 0.28466892;
+    let c = 0.55991073;
+    if linear_val <= 1.0 / 12.0 {
+        return sqrt(max(3.0 * linear_val, 0.0));
+    }
+    return a * log(max(12.0 * linear_val - b, 0.0000001)) + c;
+}
+
+@fragment
+fn fs_overlay_main(input: OverlayVertexOutput) -> @location(0) vec4<f32> {
+    let rgba = textureSample(overlay_tex, overlay_sampler, input.uv);
+    let srgb = clamp(rgba.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    if overlay_params.output_kind == 0u {
+        return vec4<f32>(srgb, rgba.a);
+    }
+    let linear_bt709 = vec3<f32>(
+        overlay_srgb_decode(srgb.x),
+        overlay_srgb_decode(srgb.y),
+        overlay_srgb_decode(srgb.z),
+    );
+    if overlay_params.output_kind == 1u {
+        return vec4<f32>(linear_bt709, rgba.a);
+    }
+    if overlay_params.output_kind == 2u {
+        let linear_bt2020 = clamp(overlay_bt709_to_bt2020(linear_bt709), vec3<f32>(0.0), vec3<f32>(1.0))
+            * (203.0 / 10000.0);
+        return vec4<f32>(
+            overlay_pq_encode(linear_bt2020.x),
+            overlay_pq_encode(linear_bt2020.y),
+            overlay_pq_encode(linear_bt2020.z),
+            rgba.a,
+        );
+    }
+    if overlay_params.output_kind == 3u {
+        let linear_bt2020 = clamp(overlay_bt709_to_bt2020(linear_bt709), vec3<f32>(0.0), vec3<f32>(1.0))
+            * (203.0 / 1000.0);
+        return vec4<f32>(
+            overlay_hlg_oetf(linear_bt2020.x),
+            overlay_hlg_oetf(linear_bt2020.y),
+            overlay_hlg_oetf(linear_bt2020.z),
+            rgba.a,
+        );
+    }
+    let scrgb = linear_bt709 * (203.0 / 100.0);
+    return vec4<f32>(clamp(scrgb, vec3<f32>(0.0), vec3<f32>(64.0)), rgba.a);
+}
+"#;
+
+struct OverlayGpuResource {
+    width: u32,
+    height: u32,
+    texture: wgpu::Texture,
+    uniform_buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    uploaded_revision: u64,
+    last_params: Option<[u32; 4]>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct PlaneResourceKey {
     width: u32,
@@ -471,8 +601,12 @@ pub struct GpuYuvRenderer {
     queue: wgpu::Queue,
     shader: wgpu::ShaderModule,
     bind_group_layout: wgpu::BindGroupLayout,
+    overlay_shader: wgpu::ShaderModule,
+    overlay_bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     pipelines: Mutex<HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>>,
+    overlay_pipelines: Mutex<HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>>,
+    overlay_resource: Mutex<Option<OverlayGpuResource>>,
     plane_resources: Mutex<HashMap<PlaneResourceKey, PlaneResources>>,
 }
 
@@ -567,6 +701,28 @@ impl GpuYuvRenderer {
                 uniform_layout_entry(4),
             ],
         });
+        let overlay_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("titlebar-overlay-shader"),
+            source: wgpu::ShaderSource::Wgsl(OVERLAY_SHADER.into()),
+        });
+        let overlay_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("titlebar-overlay-bind-group-layout"),
+                entries: &[
+                    plane_layout_entry(0),
+                    sampler_layout_entry(1),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None::<NonZeroU32>,
+                    },
+                ],
+            });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("yuv420-linear-sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -582,8 +738,12 @@ impl GpuYuvRenderer {
             queue,
             shader,
             bind_group_layout,
+            overlay_shader,
+            overlay_bind_group_layout,
             sampler,
             pipelines: Mutex::new(HashMap::new()),
+            overlay_pipelines: Mutex::new(HashMap::new()),
+            overlay_resource: Mutex::new(None),
             plane_resources: Mutex::new(HashMap::new()),
         })
     }
@@ -787,6 +947,18 @@ impl GpuYuvRenderer {
         config: &wgpu::SurfaceConfiguration,
         options: &RenderColorOptions,
     ) -> SurfaceDrawResult {
+        self.render_to_surface_with_options_and_overlay(frame, surface, config, options, None)
+    }
+
+    /// 色メタデータ・トーンマッピング設定と上端オーバーレイを同一 CommandEncoder で合成して surface へ描画する。
+    pub fn render_to_surface_with_options_and_overlay(
+        &self,
+        frame: &Yuv420Frame,
+        surface: &wgpu::Surface<'_>,
+        config: &wgpu::SurfaceConfiguration,
+        options: &RenderColorOptions,
+        overlay: Option<OverlayQuad<'_>>,
+    ) -> SurfaceDrawResult {
         if let Err(error) = frame.validate() {
             return SurfaceDrawResult::Failed(error.to_string());
         }
@@ -809,6 +981,14 @@ impl GpuYuvRenderer {
             .create_view(&wgpu::TextureViewDescriptor::default());
         let result = self.frame_resources(frame, options).and_then(|bind_group| {
             let pipeline = self.pipeline_for_format(config.format)?;
+            let overlay_draw = if let Some(quad) = overlay {
+                let ovl_pipeline = self.overlay_pipeline_for_format(config.format)?;
+                let ovl_bind_group =
+                    self.overlay_resources(quad, config.height, options.output_kind())?;
+                Some((ovl_pipeline, ovl_bind_group))
+            } else {
+                None
+            };
             let mut encoder = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -822,7 +1002,11 @@ impl GpuYuvRenderer {
                 "yuv420-surface-pass",
                 aspect_viewport(config.width, config.height, frame.display_aspect_ratio()),
             );
+            if let Some((ovl_pipeline, ovl_bind_group)) = overlay_draw.as_ref() {
+                encode_overlay_draw(&mut encoder, &view, ovl_pipeline, ovl_bind_group);
+            }
             self.queue.submit([encoder.finish()]);
+            drop(overlay_draw);
             drop(bind_group);
             Ok(())
         });
@@ -837,6 +1021,25 @@ impl GpuYuvRenderer {
 
     /// 現在の surface texture を黒でクリアして present する。
     pub fn clear_surface(&self, surface: &wgpu::Surface<'_>) -> SurfaceDrawResult {
+        self.clear_surface_inner(surface, None)
+    }
+
+    /// 現在の surface texture を黒でクリアし、必要なら上端オーバーレイを合成して present する。
+    pub fn clear_surface_with_overlay(
+        &self,
+        surface: &wgpu::Surface<'_>,
+        config: &wgpu::SurfaceConfiguration,
+        overlay: Option<OverlayQuad<'_>>,
+        output_kind: u32,
+    ) -> SurfaceDrawResult {
+        self.clear_surface_inner(surface, overlay.map(|quad| (config, quad, output_kind)))
+    }
+
+    fn clear_surface_inner(
+        &self,
+        surface: &wgpu::Surface<'_>,
+        overlay: Option<(&wgpu::SurfaceConfiguration, OverlayQuad<'_>, u32)>,
+    ) -> SurfaceDrawResult {
         let surface_texture = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(texture)
             | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
@@ -854,6 +1057,20 @@ impl GpuYuvRenderer {
         let view = surface_texture
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
+        let overlay_draw = match overlay {
+            Some((config, quad, output_kind)) => {
+                match self
+                    .overlay_pipeline_for_format(config.format)
+                    .and_then(|pipeline| {
+                        self.overlay_resources(quad, config.height, output_kind)
+                            .map(|bind_group| (pipeline, bind_group))
+                    }) {
+                    Ok(pair) => Some(pair),
+                    Err(error) => return SurfaceDrawResult::Failed(error.to_string()),
+                }
+            }
+            None => None,
+        };
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -877,9 +1094,314 @@ impl GpuYuvRenderer {
                 multiview_mask: None,
             });
         }
+        if let Some((ovl_pipeline, ovl_bind_group)) = overlay_draw.as_ref() {
+            encode_overlay_draw(&mut encoder, &view, ovl_pipeline, ovl_bind_group);
+        }
         self.queue.submit([encoder.finish()]);
+        drop(overlay_draw);
         self.queue.present(surface_texture);
         SurfaceDrawResult::Presented
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_offscreen_with_overlay_for_test(
+        &self,
+        frame: Option<&Yuv420Frame>,
+        options: &RenderColorOptions,
+        format: RenderTargetFormat,
+        output_width: u32,
+        output_height: u32,
+        overlay: Option<OverlayQuad<'_>>,
+        overlay_output_kind: u32,
+    ) -> Result<(u32, u32, Vec<u8>), YtbError> {
+        if let Some(f) = frame {
+            f.validate()?;
+        }
+        let format = render_target_format_to_wgpu(format);
+        let bytes_per_pixel = match format {
+            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgb10a2Unorm => 4_u32,
+            wgpu::TextureFormat::Rgba16Float => 8_u32,
+            _ => {
+                return Err(YtbError::InvalidInput(format!(
+                    "overlay test readback は {format:?} に対応しません"
+                )))
+            }
+        };
+        let output_size = wgpu::Extent3d {
+            width: output_width,
+            height: output_height,
+            depth_or_array_layers: 1,
+        };
+        let output_texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("overlay-test-output"),
+            size: output_size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let output_view = output_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("overlay-test-encoder"),
+            });
+        let frame_bind_group = if let Some(f) = frame {
+            let bg = self.frame_resources(f, options)?;
+            let pipeline = self.pipeline_for_format(format)?;
+            encode_draw(
+                &mut encoder,
+                &output_view,
+                &pipeline,
+                &bg,
+                "overlay-test-frame-pass",
+                None,
+            );
+            Some(bg)
+        } else {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("overlay-test-clear-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &output_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            None
+        };
+        let overlay_draw = if let Some(quad) = overlay {
+            let pipeline = self.overlay_pipeline_for_format(format)?;
+            let bind_group = self.overlay_resources(quad, output_height, overlay_output_kind)?;
+            encode_overlay_draw(&mut encoder, &output_view, &pipeline, &bind_group);
+            Some((pipeline, bind_group))
+        } else {
+            None
+        };
+
+        let bytes_per_row = output_width
+            .checked_mul(bytes_per_pixel)
+            .ok_or_else(|| YtbError::InvalidInput("RGBA 行バイト数が u32 に収まりません".into()))?;
+        let padded_bytes_per_row_u64 = u64::from(bytes_per_row).div_ceil(256) * 256;
+        let padded_bytes_per_row = u32::try_from(padded_bytes_per_row_u64)
+            .map_err(|_| YtbError::InvalidInput("RGBA 行バイト数が大きすぎます".into()))?;
+        let output_buffer_size = padded_bytes_per_row_u64
+            .checked_mul(u64::from(output_height))
+            .ok_or_else(|| YtbError::InvalidInput("RGBA 出力寸法が大きすぎます".into()))?;
+        let output_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("overlay-test-readback"),
+            size: output_buffer_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &output_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &output_buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bytes_per_row),
+                    rows_per_image: Some(output_height),
+                },
+            },
+            output_size,
+        );
+        self.queue.submit([encoder.finish()]);
+        drop(overlay_draw);
+        drop(frame_bind_group);
+
+        let slice = output_buffer.slice(..);
+        let (sender, receiver) = mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| YtbError::Render(format!("wgpu poll に失敗しました: {e}")))?;
+        receiver
+            .recv()
+            .map_err(|e| YtbError::Render(format!("map 通知を受信できません: {e}")))?
+            .map_err(|e| YtbError::Render(format!("readback buffer を map できません: {e}")))?;
+
+        let mapped = slice.get_mapped_range().map_err(|e| {
+            YtbError::Render(format!("readback buffer の範囲を取得できません: {e}"))
+        })?;
+        let pixel_len = output_width as usize * output_height as usize * bytes_per_pixel as usize;
+        let mut pixels = Vec::with_capacity(pixel_len);
+        for row in 0..output_height {
+            let start =
+                usize::try_from(u64::from(row) * padded_bytes_per_row_u64).map_err(|_| {
+                    YtbError::InvalidInput("RGBA readback 位置が usize に収まりません".into())
+                })?;
+            let end = start + bytes_per_row as usize;
+            pixels.extend_from_slice(&mapped[start..end]);
+        }
+        drop(mapped);
+        output_buffer.unmap();
+        Ok((output_width, output_height, pixels))
+    }
+
+    fn overlay_resources(
+        &self,
+        quad: OverlayQuad<'_>,
+        target_height: u32,
+        output_kind: u32,
+    ) -> Result<wgpu::BindGroup, YtbError> {
+        if quad.width == 0 || quad.height == 0 || target_height == 0 {
+            return Err(YtbError::InvalidInput("オーバーレイ寸法が 0 です".into()));
+        }
+        let expected_bytes = quad.width as usize * quad.height as usize * 4;
+        if quad.rgba.len() < expected_bytes {
+            return Err(YtbError::InvalidInput(
+                "オーバーレイ RGBA バッファ長が不足しています".into(),
+            ));
+        }
+        let mut slot = self
+            .overlay_resource
+            .lock()
+            .expect("wgpu overlay resource poisoned");
+        let needs_recreate = match slot.as_ref() {
+            Some(res) => res.width != quad.width || res.height != quad.height,
+            None => true,
+        };
+        if needs_recreate {
+            let texture = create_plane_texture(
+                &self.device,
+                "titlebar-overlay-tex",
+                quad.width,
+                quad.height,
+                wgpu::TextureFormat::Rgba8Unorm,
+            );
+            let uniform_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("titlebar-overlay-uniform"),
+                size: 16,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("titlebar-overlay-bind-group"),
+                layout: &self.overlay_bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: uniform_buffer.as_entire_binding(),
+                    },
+                ],
+            });
+            *slot = Some(OverlayGpuResource {
+                width: quad.width,
+                height: quad.height,
+                texture,
+                uniform_buffer,
+                bind_group,
+                uploaded_revision: 0,
+                last_params: None,
+            });
+        }
+        let res = slot
+            .as_mut()
+            .expect("wgpu overlay resource must be initialized");
+        let bar_height_ndc = (2.0 * (quad.height as f32 / target_height as f32)).clamp(0.0, 2.0);
+        let params = [bar_height_ndc.to_bits(), output_kind, 0, 0];
+        if res.last_params != Some(params) {
+            let mut bytes = [0_u8; 16];
+            for (idx, word) in params.iter().enumerate() {
+                bytes[idx * 4..idx * 4 + 4].copy_from_slice(&word.to_ne_bytes());
+            }
+            self.queue.write_buffer(&res.uniform_buffer, 0, &bytes);
+            res.last_params = Some(params);
+        }
+        if res.uploaded_revision != quad.revision || quad.revision == 0 {
+            write_plane(
+                &self.queue,
+                &res.texture,
+                quad.rgba,
+                quad.width,
+                quad.height,
+                4,
+            );
+            res.uploaded_revision = quad.revision;
+        }
+        Ok(res.bind_group.clone())
+    }
+
+    fn overlay_pipeline_for_format(
+        &self,
+        format: wgpu::TextureFormat,
+    ) -> Result<wgpu::RenderPipeline, YtbError> {
+        if let Some(pipeline) = self
+            .overlay_pipelines
+            .lock()
+            .expect("overlay pipeline cache poisoned")
+            .get(&format)
+            .cloned()
+        {
+            return Ok(pipeline);
+        }
+        let pipeline_layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("titlebar-overlay-pipeline-layout"),
+                bind_group_layouts: &[Some(&self.overlay_bind_group_layout)],
+                immediate_size: 0,
+            });
+        let color_target = Some(wgpu::ColorTargetState {
+            format,
+            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+            write_mask: wgpu::ColorWrites::ALL,
+        });
+        let pipeline = self
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("titlebar-overlay-render-pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &self.overlay_shader,
+                    entry_point: Some("vs_overlay_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &self.overlay_shader,
+                    entry_point: Some("fs_overlay_main"),
+                    compilation_options: Default::default(),
+                    targets: &[color_target],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+        self.overlay_pipelines
+            .lock()
+            .expect("overlay pipeline cache poisoned")
+            .insert(format, pipeline.clone());
+        Ok(pipeline)
     }
 
     #[allow(clippy::map_entry)]
@@ -1157,6 +1679,33 @@ fn encode_draw(
         pass.set_viewport(x, y, width, height, 0.0, 1.0);
     }
     pass.draw(0..3, 0..1);
+}
+
+fn encode_overlay_draw(
+    encoder: &mut wgpu::CommandEncoder,
+    output_view: &wgpu::TextureView,
+    pipeline: &wgpu::RenderPipeline,
+    bind_group: &wgpu::BindGroup,
+) {
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("titlebar-overlay-pass"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: output_view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, bind_group, &[]);
+    pass.draw(0..6, 0..1);
 }
 
 fn create_plane_texture(

@@ -26,17 +26,12 @@ pub const SETTING_YTDLP_PATH: &str = "ytdlp.path";
 pub const SETTING_PO_TOKEN: &str = "ytdlp.po_token";
 /// 設定キー: 画質式（`ytdl-format`）のユーザー上書き。
 pub const SETTING_QUALITY_FORMAT: &str = "quality.format";
-/// 設定キー: PiP で起動するインスタンスの既定画質式（仕様決定 W）。
-/// 未設定・空文字は `quality.format` に従う。
-pub const SETTING_PIP_QUALITY_FORMAT: &str = "pip.quality.format";
 
-/// インスタンス起動時の画質式を解決する（実装レベル細目「PiP 画質の解決順」）。
-/// 優先順は「インスタンス別の指定 > PiP なら `pip.quality.format` > `quality.format`」。
+/// インスタンス起動時の画質式を解決する。
+/// 優先順は「インスタンス別の指定 > `quality.format`」。
 /// いずれも空文字・空白のみは未設定として扱い、下の段へ進む。
 pub fn resolve_launch_format(
     explicit: Option<&str>,
-    pip: bool,
-    pip_format: Option<String>,
     global_format: Option<String>,
 ) -> Option<String> {
     let normalize = |s: &str| {
@@ -45,11 +40,6 @@ pub fn resolve_launch_format(
     };
     if let Some(f) = explicit.and_then(normalize) {
         return Some(f);
-    }
-    if pip {
-        if let Some(f) = pip_format.and_then(|s| normalize(&s)) {
-            return Some(f);
-        }
     }
     global_format.and_then(|s| normalize(&s))
 }

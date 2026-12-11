@@ -24,12 +24,21 @@ cbuffer ArraySliceParams : register(b1) {
     float peak_sample_scale;
 };
 
+cbuffer OverlayParams : register(b2) {
+    float bar_height_ndc;
+    uint overlay_output_kind;
+    float overlay_pad0;
+    float overlay_pad1;
+};
+
 Texture2D<float4> y_tex : register(t0);
 Texture2D<float4> u_tex : register(t1);
 Texture2D<float4> v_tex : register(t2);
 
 Texture2DArray<float4> y_tex_array : register(t0);
 Texture2DArray<float4> uv_tex_array : register(t1);
+
+Texture2D<float4> overlay_tex : register(t0);
 
 SamplerState plane_sampler : register(s0);
 
@@ -505,4 +514,73 @@ void cs_peak_array_main(uint3 tid : SV_DispatchThreadID, uint gidx : SV_GroupInd
         uint ignored;
         peak_output.InterlockedMax(0, s_peak_max, ignored);
     }
+}
+
+float3 bt709_to_bt2020(float3 rgb) {
+    return float3(
+        0.627404 * rgb.x + 0.329283 * rgb.y + 0.043313 * rgb.z,
+        0.069097 * rgb.x + 0.919541 * rgb.y + 0.011362 * rgb.z,
+        0.016391 * rgb.x + 0.088013 * rgb.y + 0.895596 * rgb.z
+    );
+}
+
+VertexOutput vs_overlay_main(uint vertex_index : SV_VertexID) {
+    float y_bottom = 1.0 - clamp(bar_height_ndc, 0.0, 2.0);
+    float2 positions[6] = {
+        float2(-1.0, 1.0),
+        float2(1.0, 1.0),
+        float2(1.0, y_bottom),
+        float2(-1.0, 1.0),
+        float2(1.0, y_bottom),
+        float2(-1.0, y_bottom),
+    };
+    float2 uvs[6] = {
+        float2(0.0, 0.0),
+        float2(1.0, 0.0),
+        float2(1.0, 1.0),
+        float2(0.0, 0.0),
+        float2(1.0, 1.0),
+        float2(0.0, 1.0),
+    };
+    VertexOutput output;
+    output.position = float4(positions[vertex_index], 0.0, 1.0);
+    output.uv = uvs[vertex_index];
+    return output;
+}
+
+float4 ps_overlay_main(VertexOutput input) : SV_Target {
+    float4 rgba = overlay_tex.Sample(plane_sampler, input.uv);
+    float3 srgb = saturate(rgba.rgb);
+    if (overlay_output_kind == 0u) {
+        return float4(srgb, rgba.a);
+    }
+    float3 linear_bt709 = float3(
+        srgb_decode_channel(srgb.x),
+        srgb_decode_channel(srgb.y),
+        srgb_decode_channel(srgb.z)
+    );
+    if (overlay_output_kind == 1u) {
+        return float4(linear_bt709, rgba.a);
+    }
+    if (overlay_output_kind == 2u) {
+        float3 linear_bt2020 = saturate(bt709_to_bt2020(linear_bt709)) * (203.0 / 10000.0);
+        return float4(
+            pq_encode_channel(linear_bt2020.x),
+            pq_encode_channel(linear_bt2020.y),
+            pq_encode_channel(linear_bt2020.z),
+            rgba.a
+        );
+    }
+    if (overlay_output_kind == 3u) {
+        float3 linear_bt2020 = saturate(bt709_to_bt2020(linear_bt709)) * (203.0 / 1000.0);
+        return float4(
+            hlg_oetf_channel(linear_bt2020.x),
+            hlg_oetf_channel(linear_bt2020.y),
+            hlg_oetf_channel(linear_bt2020.z),
+            rgba.a
+        );
+    }
+    // output_kind == 4u: ExtendedSrgbLinear (yuv.hlsl の scRGB 基準 1.0 = 100 nits -> UI 基準白 203 nits = 2.03)
+    float3 scrgb = linear_bt709 * (203.0 / 100.0);
+    return float4(clamp(scrgb, float3(0.0, 0.0, 0.0), float3(64.0, 64.0, 64.0)), rgba.a);
 }

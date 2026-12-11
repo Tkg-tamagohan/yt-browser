@@ -700,7 +700,7 @@ fn spawn_isolated_perf_scenario(
     match scenario {
         IsolatedPerfScenario::M4Single { video_id } => {
             rt_handle.spawn(async move {
-                if let Err(e) = players.play(&video_id, 0.0, ytdl_format, false).await {
+                if let Err(e) = players.play(&video_id, 0.0, ytdl_format).await {
                     tracing::warn!(video_id = %video_id, error = %e, "M4 ベンチ再生開始に失敗");
                     util::perf::log_startup_phase("m4_error", util::perf::elapsed_ms(), None);
                 }
@@ -708,7 +708,7 @@ fn spawn_isolated_perf_scenario(
         }
         IsolatedPerfScenario::M5Paused { video_id } => {
             rt_handle.spawn(async move {
-                let instance_id = match players.play(&video_id, 0.0, ytdl_format, false).await {
+                let instance_id = match players.play(&video_id, 0.0, ytdl_format).await {
                     Ok(id) => id,
                     Err(e) => {
                         tracing::warn!(video_id = %video_id, error = %e, "M5 一時停止ベンチ再生開始に失敗");
@@ -791,7 +791,7 @@ fn spawn_isolated_perf_scenario(
         } => {
             rt_handle.spawn(async move {
                 let instance_id = match players
-                    .play(&first_video_id, 0.0, ytdl_format, false)
+                    .play(&first_video_id, 0.0, ytdl_format)
                     .await
                 {
                     Ok(id) => id,
@@ -881,7 +881,7 @@ fn spawn_isolated_perf_scenario(
                     let p = Arc::clone(&players);
                     let fmt = ytdl_format.clone();
                     play_tasks.push(tokio::spawn(async move {
-                        p.play(&vid, 0.0, fmt, false).await
+                        p.play(&vid, 0.0, fmt).await
                     }));
                 }
                 let mut instances = Vec::with_capacity(play_tasks.len());

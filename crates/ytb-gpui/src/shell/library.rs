@@ -1072,8 +1072,7 @@ impl ShellView {
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move {
-                    workflow::player::play_video(&video_id, resume, None, None, None, &players, &db)
-                        .await
+                    workflow::player::play_video(&video_id, resume, None, None, &players, &db).await
                 })
                 .await;
             let _ = this.update(cx, |view, cx| match res {
@@ -2749,16 +2748,8 @@ impl ShellView {
                         .await?;
                         Ok::<u32, workflow::WorkflowError>(inst_id)
                     } else {
-                        workflow::player::play_video(
-                            &target_vid,
-                            true,
-                            None,
-                            None,
-                            None,
-                            &players,
-                            &db,
-                        )
-                        .await
+                        workflow::player::play_video(&target_vid, true, None, None, &players, &db)
+                            .await
                     }
                 })
                 .await;

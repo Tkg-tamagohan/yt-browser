@@ -20,10 +20,7 @@ use super::{
     network_timeout_ms, PlayerBackend, DEFAULT_YTDL_FORMAT, SETTING_MPV_NETWORK_TIMEOUT_MS,
 };
 use crate::db::Db;
-use crate::yt::{
-    po_token_setting, resolve_launch_format, YtDlpResolver, SETTING_PIP_QUALITY_FORMAT,
-    SETTING_QUALITY_FORMAT,
-};
+use crate::yt::{po_token_setting, resolve_launch_format, YtDlpResolver, SETTING_QUALITY_FORMAT};
 
 /// `load-manifest` の字幕トラック数上限（`ytb-player` 側の受信上限と一致）。
 pub(crate) const MAX_IPC_MANIFEST_SUBTITLE_TRACKS: usize = 128;
@@ -258,16 +255,10 @@ impl PrefetchController {
     pub(crate) fn resolve_effective_params(
         &self,
         explicit_format: Option<&str>,
-        is_pip: bool,
     ) -> EffectiveYtdlParams {
         if let Some(ctx) = &self.ctx {
-            let pip_fmt = ctx
-                .db
-                .setting_get(SETTING_PIP_QUALITY_FORMAT)
-                .ok()
-                .flatten();
             let global_fmt = ctx.db.setting_get(SETTING_QUALITY_FORMAT).ok().flatten();
-            let ytdl_format = resolve_launch_format(explicit_format, is_pip, pip_fmt, global_fmt)
+            let ytdl_format = resolve_launch_format(explicit_format, global_fmt)
                 .unwrap_or_else(|| DEFAULT_YTDL_FORMAT.to_string());
             let po_token = po_token_setting(&ctx.db);
             let timeout_ms = network_timeout_ms(
@@ -301,14 +292,13 @@ impl PrefetchController {
         }
     }
 
-    /// 4 エッジ（`file-loaded` / `set_queue` / `pause` / 設定・画質・PiP 変更）から呼ばれ、
+    /// 4 エッジ（`file-loaded` / `set_queue` / `pause` / 設定・画質変更）から呼ばれ、
     /// 先頭項目と条件の変化に応じて先読みスロットを温存・破棄・起動する。
     pub(crate) fn sync_queue_head(
         self: &Arc<Self>,
         eligible: bool,
         head_video_id: Option<&str>,
         explicit_format: Option<&str>,
-        is_pip: bool,
     ) {
         if self.backend != PlayerBackend::YtbPlayer {
             return;
@@ -329,7 +319,7 @@ impl PrefetchController {
             }
             return;
         };
-        let params = self.resolve_effective_params(explicit_format, is_pip);
+        let params = self.resolve_effective_params(explicit_format);
         let desired_key = PrefetchKey {
             video_id: head_vid.to_string(),
             ytdl_format: params.ytdl_format,
@@ -448,29 +438,15 @@ impl PrefetchController {
     }
 
     /// `/settings` の全体画質保存適用時: 個別画質未指定インスタンス向けの実効画質式を返す。
-    /// PiP 中に `pip.quality.format` が設定されていれば全体画質で上書きせず PiP 側を尊重する。
-    pub(crate) fn resolve_global_quality_for_instance(
-        &self,
-        global_format: &str,
-        is_pip: bool,
-    ) -> String {
+    pub(crate) fn resolve_global_quality_for_instance(&self, global_format: &str) -> String {
         let trimmed = global_format.trim();
         let fallback_global = if trimmed.is_empty() {
             None
         } else {
             Some(trimmed.to_string())
         };
-        if let Some(ctx) = &self.ctx {
-            let pip_fmt = ctx
-                .db
-                .setting_get(crate::yt::SETTING_PIP_QUALITY_FORMAT)
-                .ok()
-                .flatten();
-            crate::yt::resolve_launch_format(None, is_pip, pip_fmt, fallback_global)
-                .unwrap_or_else(|| DEFAULT_YTDL_FORMAT.to_string())
-        } else {
-            fallback_global.unwrap_or_else(|| DEFAULT_YTDL_FORMAT.to_string())
-        }
+        crate::yt::resolve_launch_format(None, fallback_global)
+            .unwrap_or_else(|| DEFAULT_YTDL_FORMAT.to_string())
     }
 
     /// `--keep-open=yes` EOF の `take_next_for_end` で次項目を取り出した直後から
@@ -1623,7 +1599,7 @@ mod tests {
             Some(Arc::clone(&hook)),
         );
         assert!(mpv_ctrl.subscribe_status().is_none());
-        mpv_ctrl.sync_queue_head(true, Some("VID_B"), None, false);
+        mpv_ctrl.sync_queue_head(true, Some("VID_B"), None);
         tokio::task::yield_now().await;
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
@@ -1641,12 +1617,12 @@ mod tests {
             Some(Arc::clone(&hook)),
         );
         let mut status_rx = ctrl.subscribe_status().expect("ytb-player exposes status");
-        ctrl.sync_queue_head(false, Some("VID_B"), None, false);
+        ctrl.sync_queue_head(false, Some("VID_B"), None);
         tokio::task::yield_now().await;
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
         // 3. 再生中（ライブ duration==0.0 含む eligible=true）で起動して Ready へ到達
-        ctrl.sync_queue_head(true, Some("VID_B"), None, false);
+        ctrl.sync_queue_head(true, Some("VID_B"), None);
         tokio::time::timeout(Duration::from_secs(2), async {
             while *status_rx.borrow() != PrefetchStatus::Ready("VID_B".to_string()) {
                 status_rx.changed().await.unwrap();
@@ -1657,7 +1633,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         // 4. 先頭不変の再武装ではキャッシュを温存し再起動しない
-        ctrl.sync_queue_head(true, Some("VID_B"), None, false);
+        ctrl.sync_queue_head(true, Some("VID_B"), None);
         tokio::task::yield_now().await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
@@ -1671,7 +1647,7 @@ mod tests {
         // 6. 画質設定変更・PO Token 変更時は旧キャッシュを破棄して再先読みする
         db.setting_set(SETTING_QUALITY_FORMAT, "bv*[height<=720]+ba/b")
             .unwrap();
-        ctrl.sync_queue_head(true, Some("VID_B"), None, false);
+        ctrl.sync_queue_head(true, Some("VID_B"), None);
         tokio::time::timeout(Duration::from_secs(2), async {
             while calls.load(Ordering::SeqCst) < 2 {
                 tokio::task::yield_now().await;
@@ -1685,7 +1661,7 @@ mod tests {
 
         db.setting_set(crate::yt::SETTING_PO_TOKEN, "web.gvs+NEWTOKEN")
             .unwrap();
-        ctrl.sync_queue_head(true, Some("VID_B"), None, false);
+        ctrl.sync_queue_head(true, Some("VID_B"), None);
         tokio::time::timeout(Duration::from_secs(2), async {
             while calls.load(Ordering::SeqCst) < 3 {
                 tokio::task::yield_now().await;
@@ -1699,7 +1675,7 @@ mod tests {
 
         // 7. InFlight 中に一時停止・先頭変更・キュークリアが来たら即座に abort される
         block_next.store(true, Ordering::SeqCst);
-        ctrl.sync_queue_head(true, Some("VID_C"), None, false);
+        ctrl.sync_queue_head(true, Some("VID_C"), None);
         assert_eq!(
             *status_rx.borrow(),
             PrefetchStatus::InFlight("VID_C".to_string())
@@ -1716,9 +1692,9 @@ mod tests {
         assert_eq!(*status_rx.borrow(), PrefetchStatus::Idle);
 
         // キュークリア（head = None）でも InFlight を即時キャンセル
-        ctrl.sync_queue_head(true, Some("VID_D"), None, false);
+        ctrl.sync_queue_head(true, Some("VID_D"), None);
         tokio::task::yield_now().await;
-        ctrl.sync_queue_head(true, None, None, false);
+        ctrl.sync_queue_head(true, None, None);
         tokio::time::timeout(Duration::from_secs(2), async {
             while aborted.load(Ordering::SeqCst) < 2 {
                 tokio::task::yield_now().await;
@@ -1776,7 +1752,7 @@ mod tests {
             Some("yt-dlp".to_string()),
             Some(hook),
         );
-        ctrl.sync_queue_head(true, Some("VID_COALESCE"), None, false);
+        ctrl.sync_queue_head(true, Some("VID_COALESCE"), None);
         tokio::task::yield_now().await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
@@ -1867,7 +1843,7 @@ mod tests {
             Some("yt-dlp".to_string()),
             Some(hook),
         );
-        ctrl.sync_queue_head(true, Some("VID_COAL"), None, false);
+        ctrl.sync_queue_head(true, Some("VID_COAL"), None);
         tokio::task::yield_now().await;
 
         let key = PrefetchKey {
@@ -1885,8 +1861,8 @@ mod tests {
 
         // 合流待機中に pause や eligible=false のキュー更新・キュークリアが割り込んでも潰されないこと
         ctrl.cancel_in_flight_on_pause();
-        ctrl.sync_queue_head(false, Some("VID_COAL"), None, false);
-        ctrl.sync_queue_head(false, None, None, false);
+        ctrl.sync_queue_head(false, Some("VID_COAL"), None);
+        ctrl.sync_queue_head(false, None, None);
 
         release.notify_one();
         let entry = waiter

@@ -553,7 +553,7 @@ pub struct SubtitleRenderer {
 impl SubtitleRenderer {
     pub fn system_default() -> Result<Self, YtbError> {
         Ok(Self {
-            font: system_font()?,
+            font: shared_system_font()?,
         })
     }
 
@@ -594,7 +594,7 @@ impl SubtitleRenderer {
     }
 }
 
-fn system_font() -> Result<Arc<Font>, YtbError> {
+pub(crate) fn shared_system_font() -> Result<Arc<Font>, YtbError> {
     static FONT: OnceLock<Result<Arc<Font>, String>> = OnceLock::new();
     FONT.get_or_init(|| {
         let Some(path) = default_font_path() else {

@@ -26,12 +26,8 @@ pub(crate) struct SpawnOptions {
     pub(crate) wheel_script: Option<PathBuf>,
     /// `wheel-volume_delta` に渡す音量変化量。None なら Lua 既定（2）。
     pub(crate) wheel_volume_delta: Option<String>,
-    /// PiP（最前面・枠なしの小窓）で起動するときの `--geometry` 値。
-    /// None なら通常ウィンドウで起動する（設計書 §4.5）。
-    pub(crate) pip_geometry: Option<String>,
-    /// PiP 小窓を動画のアスペクト比へ追従させるか（`pip.fit_aspect`、
-    /// 仕様決定 AL）。解決済みの値を受け取る。
-    pub(crate) pip_fit_aspect: bool,
+    /// 再生窓の初期 `--geometry` 値（設定キー `pip.geometry`、未設定時は `480x270-40-40`）。
+    pub(crate) window_geometry: String,
     /// `--tone-mapping` に渡す方式名（設定 `hdr.tone_mapping`、仕様決定 Y）。
     /// None なら mpv 既定（auto）。
     pub(crate) tone_mapping: Option<String>,
@@ -141,12 +137,10 @@ pub(super) fn mpv_args(
     if let Some(screen) = opts.screen {
         args.push(format!("--screen={screen}"));
     }
-    // PiP は起動時フラグで指定する（設計書 §4.5: ontop・枠なし・小窓配置）
-    if let Some(geo) = &opts.pip_geometry {
-        args.push("--ontop=yes".into());
-        args.push("--border=no".into());
-        args.push(format!("--geometry={geo}"));
-    }
+    // 常時最前面ボーダーレス再生窓へ一本化（Issue #394）
+    args.push("--ontop=yes".into());
+    args.push("--border=no".into());
+    args.push(format!("--geometry={}", opts.window_geometry));
     // HDR 関連（仕様決定 Y）。値は呼び出し側で受理集合に検証済み
     if let Some(tm) = &opts.tone_mapping {
         args.push(format!("--tone-mapping={tm}"));
@@ -435,8 +429,7 @@ mod tests {
             po_token: None,
             wheel_script: None,
             wheel_volume_delta: None,
-            pip_geometry: None,
-            pip_fit_aspect: true,
+            window_geometry: crate::mpv::DEFAULT_PIP_GEOMETRY.to_string(),
             tone_mapping: None,
             hdr_compute_peak: None,
             extra_args: None,
@@ -510,8 +503,7 @@ mod tests {
             po_token: None,
             wheel_script: None,
             wheel_volume_delta: Some("5".into()),
-            pip_geometry: None,
-            pip_fit_aspect: true,
+            window_geometry: crate::mpv::DEFAULT_PIP_GEOMETRY.to_string(),
             tone_mapping: None,
             hdr_compute_peak: None,
             extra_args: None,

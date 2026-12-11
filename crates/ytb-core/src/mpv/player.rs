@@ -19,10 +19,11 @@ use super::prefetch::{
 };
 use super::spawn::{enable_ytdl_verbose_once, ipc_endpoint, launch, loadfile_replace};
 use super::terminal::TerminalTracker;
+#[cfg(test)]
+use super::DEFAULT_PIP_GEOMETRY;
 use super::{
-    fit_pip_geometry, fit_pip_size, geometry_already_applied, is_valid_pip_geometry,
-    mpv_version_tuple, IpcClient, MpvError, PlayerBackend, DEFAULT_PIP_GEOMETRY,
-    MIN_TILE_MPV_VERSION,
+    fit_tile_cell_geometry, is_valid_pip_geometry, mpv_version_tuple, IpcClient, MpvError,
+    PlayerBackend, MIN_TILE_MPV_VERSION,
 };
 use super::{IpcError, IpcEvent};
 use crate::model::{PlayStatus, PlayerAction, PlayerState, QueueArmItem};
@@ -65,7 +66,7 @@ const OBSERVED_PROPERTIES: &[(u64, &str)] = &[
     (11, "track-list"),
     (12, "sid"),
     // フルスクリーン状態（FR-103、仕様決定 EJ）。フルスクリーン中の
-    // PiP geometry 再適用抑止と連続再生・respawn 時の維持・復元に使う
+    // geometry 再適用抑止と連続再生・respawn 時の維持・復元に使う
     (13, "fullscreen"),
 ];
 
@@ -300,7 +301,7 @@ pub(crate) struct MpvPlayer {
     /// wait/kill のため tokio Mutex で保持（async 文脈で &mut を取る）。
     child: tokio::sync::Mutex<tokio::process::Child>,
     socket_path: PathBuf,
-    /// 再起動時に再利用する起動条件。動画・画質・PiP は差し替え時に
+    /// 再起動時に再利用する起動条件。動画・画質は差し替え時に
     /// 現在値で上書きして使う。
     spawn_opts: Mutex<SpawnOptions>,
     /// spawn の世代（初回=1、再起動ごとに +1）。ログファイル名の世代番号に使う。
@@ -341,24 +342,10 @@ pub(crate) struct MpvPlayer {
     pub(super) events: Arc<dyn EventSink>,
     /// SponsorBlock の区間と発火済みフラグ（設計書 §4.4）。
     pub(super) sponsor: Mutex<SponsorState>,
-    /// PiP 化で解除した最大化状態。PiP 解除時に復元する。
-    pip_prev_maximized: Mutex<bool>,
-    /// PiP 化で解除したフルスクリーン状態（FR-103、仕様決定 EJ）。PiP 解除時に復元する。
-    pip_prev_fullscreen: Mutex<bool>,
-    /// フルスクリーン現在値と、フルスクリーン中に抑止された PiP 再適用の保留状態
-    /// （FR-103、仕様決定 EJ）。
-    pub(super) fs_pip: Mutex<FullscreenPipState>,
-    /// PiP 中の基底 geometry（`pip.geometry` 設定値、`WxH±x±y`）。
-    /// 追従時の上限枠として使う。非 PiP では None。
-    pip_base: Mutex<Option<String>>,
-    /// PiP サイズの動画アスペクト比への追従フラグ（`pip.fit_aspect`、
-    /// 仕様決定 AL）。spawn 時と set_pip・設定変更で更新する。
-    pub(super) pip_fit: Mutex<bool>,
-    /// 直近の `video-params` 由来の表示アスペクト比。未取得は None。
+    /// フルスクリーン現在値と明示解除世代（respawn 復元および連続再生時の再保証競合防止）。
+    pub(super) fs_track: Mutex<FullscreenTrackState>,
+    /// 直近の `video-params` 由来の表示アスペクト比。未取得は None（一括整列のセル内接配置に使用）。
     pub(super) video_aspect: Mutex<Option<f64>>,
-    /// 最後に mpv へ送った geometry 値。同一値の再送信を抑止する。
-    /// PiP 起動時は起動引数の値で初期化する。
-    pip_sent: Mutex<Option<String>>,
     /// 連続再生の武装キュー（FR-10、仕様決定 S・AD）。
     /// 終端のたびに emitter が先頭を取り出して同一 mpv で再生する。
     /// 将来の項目をまとめて登録する方式で、継続のたびにフロントの
@@ -379,11 +366,8 @@ pub(crate) struct MpvPlayer {
     eof_reached: AtomicBool,
     /// `ytb-player` 向けの次項目ストリーム先読み調停器（最大 1 件・3 状態スロット）。
     prefetch: Arc<PrefetchController>,
-    /// set_pip の遷移を直列化する。並行呼び出しが state.pip のチェックを
-    /// 同時に通過して保存値や mpv プロパティを競合させるのを防ぐ
-    pip_op: tokio::sync::Mutex<()>,
-    /// event_pump から逃がした PiP geometry 再適用の世代番号（連打時は最新だけ適用する）。
-    pub(super) pip_reapply_seq: AtomicU64,
+    /// 一括整列（`Tile`）のフルスクリーン／最大化解除と geometry 適用を直列化する。
+    tile_op: tokio::sync::Mutex<()>,
     /// SponsorBlock 状態世代。動画切替・再起動でインクリメントし、飛行中の seek が
     /// 切替後の動画へ副作用を及ぼさないようにする。
     pub(super) sponsor_gen: AtomicU64,
@@ -400,94 +384,43 @@ pub(crate) struct MpvPlayer {
     ytdl_verbose_enabled: AtomicBool,
 }
 
-/// フルスクリーン状態と PiP アスペクト追従再適用の保留管理（FR-103、仕様決定 EJ）。
-/// `fullscreen == true` の間は `set_property geometry` によるアスペクト再適用を抑止し、
-/// フルスクリーン解除時（`true -> false`）に `pip && pip_fit` なら遅延再適用を発火させる。
-/// また、`set_pip(true)` による明示的なフルスクリーン解除の世代（`explicit_exit_gen`）を
-/// 追跡し、非直列化で並行する `load_video_inner` のフルスクリーン再保証が
-/// PiP 化をフルスクリーンへ引き戻す競合を防ぐ。
+/// フルスクリーン現在値と明示解除世代の管理。
+/// `respawn` 時のフルスクリーン復元、`load_video_inner` での連続再生時フルスクリーン再保証、
+/// および一括整列（`Tile`）による明示解除との競合防止に使う。
 #[derive(Default)]
-pub(super) struct FullscreenPipState {
-    /// mpv の `fullscreen` プロパティ現在値（`OBSERVED_PROPERTIES` で追従）。
+pub(super) struct FullscreenTrackState {
+    /// ワーカーの `fullscreen` プロパティ現在値（`OBSERVED_PROPERTIES` で追従）。
     pub(super) active: bool,
-    /// フルスクリーン中に PiP アスペクト追従の再適用が抑止されたか。
-    pub(super) reapply_pending: bool,
-    /// `set_pip(true)` による明示的なフルスクリーン解除の世代番号。
+    /// 一括整列等による明示的なフルスクリーン解除の世代番号。
     pub(super) explicit_exit_gen: u64,
 }
 
-impl FullscreenPipState {
+impl FullscreenTrackState {
     /// `load_video_inner` 開始時の `(fullscreen 現在値, 明示解除世代)` を取得する。
     pub(super) fn snapshot_for_load(&self) -> (bool, u64) {
         (self.active, self.explicit_exit_gen)
     }
 
-    /// `set_pip(true)` で `set_property fullscreen false` を送信した直後に呼び、
+    /// 明示的に `set_property fullscreen false` を送信した直後に呼び、
     /// `active` を同期的に落としつつ明示解除世代を進める。
     pub(super) fn mark_explicit_exit(&mut self) {
         self.active = false;
-        self.reapply_pending = false;
         self.explicit_exit_gen = self.explicit_exit_gen.wrapping_add(1);
     }
 
     /// `load_video_inner` の `loadfile` 後にフルスクリーンを再保証してよいか判定する。
-    /// ロード開始前にフルスクリーンであり、かつその間に `set_pip(true)` の明示解除が
-    /// 割り込んでいない（世代一致）場合のみ `true` を返す。
+    /// ロード開始前にフルスクリーンであり、かつその間に明示解除が割り込んでいない場合のみ `true` を返す。
     pub(super) fn should_reassert_fullscreen(&self, was_fullscreen: bool, exit_gen: u64) -> bool {
         was_fullscreen && self.explicit_exit_gen == exit_gen
     }
-    /// `fullscreen` プロパティ変化を反映し、フルスクリーン解除時の遅延再適用が
-    /// 必要かどうかを返す。
-    pub(super) fn on_fullscreen_change(
-        &mut self,
-        is_fs: bool,
-        is_pip: bool,
-        pip_fit: bool,
-    ) -> bool {
-        let was_fs = std::mem::replace(&mut self.active, is_fs);
-        if was_fs && !is_fs {
-            let pending = std::mem::take(&mut self.reapply_pending);
-            return pending && is_pip && pip_fit;
-        }
-        false
+
+    /// `fullscreen` プロパティ変化を反映する。
+    pub(super) fn on_fullscreen_change(&mut self, is_fs: bool) {
+        self.active = is_fs;
     }
 
-    /// `video-params` でアスペクト比が変化したとき、即時再適用すべきかを判定する。
-    /// フルスクリーン中なら再適用を保留して `false` を返す。
-    pub(super) fn on_aspect_change_needs_reapply(&mut self, is_pip: bool, pip_fit: bool) -> bool {
-        if !is_pip || !pip_fit {
-            return false;
-        }
-        if self.active {
-            self.reapply_pending = true;
-            return false;
-        }
-        true
-    }
-
-    /// `reapply_pip_geometry` 実行直前の二重防御。非 PiP なら保留を消して抑止、
-    /// フルスクリーン中なら保留を立てて抑止、それ以外は保留を消して適用許可を返す。
-    pub(super) fn check_or_defer_reapply(&mut self, is_pip: bool) -> bool {
-        if !is_pip {
-            self.reapply_pending = false;
-            return false;
-        }
-        if self.active {
-            self.reapply_pending = true;
-            return false;
-        }
-        self.reapply_pending = false;
-        true
-    }
-
-    /// PiP 切替や解除時に保留フラグを消す。
-    pub(super) fn clear_pending(&mut self) {
-        self.reapply_pending = false;
-    }
-
-    /// 自動再起動（`respawn`）前のフルスクリーン状態を返し、保留フラグを初期化する。
+    /// 自動再起動（`respawn`）前のフルスクリーン状態を返す。
     pub(super) fn take_for_respawn(&mut self) -> bool {
-        self.reapply_pending = false;
         self.active
     }
 }
@@ -778,7 +711,6 @@ impl MpvPlayer {
                 volume: opts.initial_volume,
                 speed: opts.initial_speed,
                 media_title: String::new(),
-                pip: opts.pip_geometry.is_some(),
                 format: opts.ytdl_format.clone(),
                 // 起動直後は mpv 既定。監視経由で実値へ追従する
                 audio_device: "auto".to_string(),
@@ -791,16 +723,9 @@ impl MpvPlayer {
             terminal: TerminalTracker::default(),
             events,
             sponsor: Mutex::new(SponsorState::default()),
-            pip_prev_maximized: Mutex::new(false),
-            pip_prev_fullscreen: Mutex::new(false),
-            fs_pip: Mutex::new(FullscreenPipState::default()),
-            pip_base: Mutex::new(opts.pip_geometry.clone()),
-            pip_fit: Mutex::new(opts.pip_fit_aspect),
+            fs_track: Mutex::new(FullscreenTrackState::default()),
             video_aspect: Mutex::new(None),
-            // PiP 起動時は --geometry で適用済みの値を記録しておく
-            pip_sent: Mutex::new(opts.pip_geometry.clone()),
-            pip_op: tokio::sync::Mutex::new(()),
-            pip_reapply_seq: AtomicU64::new(0),
+            tile_op: tokio::sync::Mutex::new(()),
             sponsor_gen: AtomicU64::new(0),
             video_switch_op: tokio::sync::Mutex::new(()),
             armed: Mutex::new(ArmedQueue::default()),
@@ -995,7 +920,7 @@ impl MpvPlayer {
         applied
     }
 
-    /// 4 イベントエッジ（`file-loaded` / `set_queue` / `pause` / 設定・画質・PiP 変更）から
+    /// 4 イベントエッジ（`file-loaded` / `set_queue` / `pause` / 設定・画質変更）から
     /// 先読みスロットの温存・破棄・起動を再評価する。
     /// `mpv` バックエンド時および非再生中（未ロード・一時停止・EOF・次項目なし）は起動しない。
     pub(crate) fn reevaluate_prefetch(&self) {
@@ -1005,10 +930,7 @@ impl MpvPlayer {
         let head_video_id = lock(&self.armed)
             .peek_next()
             .map(|item| item.video_id.clone());
-        let (paused, is_pip) = {
-            let st = lock(&self.state);
-            (st.pause, st.pip)
-        };
+        let paused = lock(&self.state).pause;
         let explicit_format = lock(&self.explicit_format).clone();
         let eligible = self.current_file_loaded.load(Ordering::Acquire)
             && !paused
@@ -1018,7 +940,6 @@ impl MpvPlayer {
             eligible,
             head_video_id.as_deref(),
             explicit_format.as_deref(),
-            is_pip,
         );
     }
 
@@ -1169,11 +1090,8 @@ impl MpvPlayer {
         self.begin_loading();
         let ipc = self.ipc.read().await;
         if immediate_manifest_fallback {
-            let is_pip = lock(&self.state).pip;
             let explicit = lock(&self.explicit_format).clone();
-            let params = self
-                .prefetch
-                .resolve_effective_params(explicit.as_deref(), is_pip);
+            let params = self.prefetch.resolve_effective_params(explicit.as_deref());
             let sync_cmds = self
                 .build_worker_ytdl_sync_commands(&params.ytdl_format, params.po_token.as_deref());
             if !sync_cmds.is_empty() {
@@ -1328,16 +1246,11 @@ impl MpvPlayer {
 
         let generation = self.spawn_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let snap = self.snapshot();
-        let was_fullscreen = lock(&self.fs_pip).take_for_respawn();
-        // 起動条件は現在値へ引き直す（画質・動画の変更と PiP の切り替えを温存する）
+        let was_fullscreen = lock(&self.fs_track).take_for_respawn();
+        // 起動条件は現在値へ引き直す（画質・動画の変更を温存する）
         let mut opts = lock(&self.spawn_opts).clone();
         opts.video_id = snap.video_id.clone();
         opts.ytdl_format = snap.format.clone();
-        opts.pip_geometry = snap.pip.then(|| {
-            lock(&self.pip_base)
-                .clone()
-                .unwrap_or_else(|| DEFAULT_PIP_GEOMETRY.to_string())
-        });
         let log_file = log_file_path(&opts, self.instance_id, generation);
         if let Some(ref path) = log_file {
             prepare_mpv_log_file(path);
@@ -1375,10 +1288,6 @@ impl MpvPlayer {
         *lock(&self.last_healthy) = None;
         self.reset_sponsor_state();
         *lock(&self.video_aspect) = None;
-        // PiP 起動時は --geometry で適用済みの値を記録する（spawn と同じ要領）
-        *lock(&self.pip_sent) = opts.pip_geometry.clone();
-        *lock(&self.pip_prev_maximized) = false;
-        *lock(&self.pip_prev_fullscreen) = false;
         {
             let mut st = lock(&self.state);
             st.state = PlayStatus::Idle;
@@ -1436,11 +1345,10 @@ impl MpvPlayer {
         self.current_file_loaded.store(false, Ordering::Release);
         self.eof_reached.store(false, Ordering::Release);
 
-        let is_pip = lock(&self.state).pip;
         let explicit_format = lock(&self.explicit_format).clone();
         let params = self
             .prefetch
-            .resolve_effective_params(explicit_format.as_deref(), is_pip);
+            .resolve_effective_params(explicit_format.as_deref());
 
         let url = format!("https://www.youtube.com/watch?v={video_id}");
         let options = json!({ "start": format!("{start_sec}") });
@@ -1470,9 +1378,9 @@ impl MpvPlayer {
                 prepare_terminal_for_continue(&self.terminal, reason, kept_open)
             }
         };
-        let (was_fullscreen, fs_exit_gen) = lock(&self.fs_pip).snapshot_for_load();
+        let (was_fullscreen, fs_exit_gen) = lock(&self.fs_track).snapshot_for_load();
         let reassert_fs =
-            lock(&self.fs_pip).should_reassert_fullscreen(was_fullscreen, fs_exit_gen);
+            lock(&self.fs_track).should_reassert_fullscreen(was_fullscreen, fs_exit_gen);
 
         if let Some(load_manifest_cmd) = manifest_cmd {
             self.arm_load_manifest(&url, options.clone());
@@ -1760,14 +1668,8 @@ impl MpvPlayer {
                 };
                 self.ipc.read().await.command(cmd).await?;
             }
-            PlayerAction::Pip { enabled } => {
-                // 設定値（pip.geometry）の解決は PlayerManager::control で行う。
-                // ここに直接届いた場合は既定値で切り替える。追従フラグは
-                // 保持中の値（spawn 時の解決値＋set_pip_fit の反映分）を使う
-                self.set_pip(*enabled, DEFAULT_PIP_GEOMETRY).await?;
-            }
-            PlayerAction::PipTile { geometry } => {
-                self.set_pip_tile_geometry(geometry).await?;
+            PlayerAction::Tile { geometry } => {
+                self.set_tile_geometry(geometry).await?;
             }
             PlayerAction::AudioDevice { device } => {
                 // 実行時変更可（mpv 0.41 で実機確認）。未知のデバイス名も
@@ -1812,17 +1714,11 @@ impl MpvPlayer {
     }
 
     /// `/settings` の全体画質保存を個別画質未指定インスタンスへ適用する（仕様決定 X）。
-    /// `explicit_format` をラッチせず（`None` のまま維持）、PiP 中に `pip.quality.format` が
-    /// 有効なインスタンスは PiP 画質を尊重して不要な上書きリロードを避ける。
+    /// `explicit_format` をラッチせず（`None` のまま維持）全体画質でリロードする。
     pub(crate) async fn apply_global_quality(&self, global_format: &str) -> Result<(), MpvError> {
-        let is_pip = lock(&self.state).pip;
         let effective = self
             .prefetch
-            .resolve_global_quality_for_instance(global_format, is_pip);
-        if is_pip && *lock(&self.applied_ytdl_format) == effective {
-            self.reevaluate_prefetch();
-            return Ok(());
-        }
+            .resolve_global_quality_for_instance(global_format);
         self.reload_with_quality(&effective, false).await
     }
 
@@ -2004,89 +1900,31 @@ impl MpvPlayer {
         super::foreground::focus_mpv_window(ws, window_id, pid, self.instance_id)
     }
 
-    /// PiP 中に適用する geometry を算出する（FR-19、仕様決定 AL）。
-    /// 追従フラグが on で映像の表示アスペクト比が取れていれば、基底
-    /// geometry の WxH を上限枠として比率を保った内接サイズへ丸める。
-    /// それ以外は基底値をそのまま返す。基底が未保持なら既定値を使う。
-    fn pip_target_geometry(&self) -> String {
-        let base = lock(&self.pip_base)
-            .clone()
-            .unwrap_or_else(|| DEFAULT_PIP_GEOMETRY.to_string());
-        if *lock(&self.pip_fit) {
-            fit_pip_geometry(&base, *lock(&self.video_aspect))
-        } else {
-            base
-        }
-    }
-
-    /// PiP 中の再適用（`video-params` 変化・設定変更・フルスクリーン解除時）用の
-    /// 位置オフセットを含まないサイズ文字列（`WxH`）を算出する（FR-103、仕様決定 EJ）。
-    /// 手動移動したウィンドウ位置を `pip_base` へ引き戻さないために座標部を送らない。
-    fn pip_target_size(&self) -> String {
-        let base = lock(&self.pip_base)
-            .clone()
-            .unwrap_or_else(|| DEFAULT_PIP_GEOMETRY.to_string());
-        if *lock(&self.pip_fit) {
-            fit_pip_size(&base, *lock(&self.video_aspect))
-        } else {
-            fit_pip_size(&base, None)
-        }
-    }
-
-    /// geometry を mpv へ送る。最後に送った値と実質同一なら何もしない
-    /// （video-params の再通知で同サイズを送り直してユーザーの手動
-    /// リサイズを戻してしまうのを防ぐ）。送信成否に関わらず呼び出し側の
-    /// 遷移自体は継続させるため、失敗は警告に留める経路でも使う。
-    async fn apply_geometry(&self, target: &str) -> Result<(), MpvError> {
-        if geometry_already_applied(lock(&self.pip_sent).as_deref(), target) {
-            return Ok(());
+    /// 一括整列時の現在モニター特定向けに `window-id`（Windows では HWND）を返す。
+    /// 外部 `mpv` は対象外のため `None` を返し、呼び出し側のフォールバック配置へ委ねる。
+    pub(crate) async fn tile_window_id(&self) -> Option<u64> {
+        if self.backend != PlayerBackend::YtbPlayer {
+            return None;
         }
         self.ipc
             .read()
             .await
-            .command(vec![
-                json!("set_property"),
-                json!("geometry"),
-                json!(target),
-            ])
-            .await?;
-        *lock(&self.pip_sent) = Some(target.to_string());
-        Ok(())
+            .command(vec![json!("get_property"), json!("window-id")])
+            .await
+            .ok()
+            .and_then(|v| v.as_i64())
+            .and_then(super::foreground::native_window_id)
     }
 
-    /// PiP 中なら現在の追従フラグとアスペクト比で窓サイズのみを再適用する。
-    /// video-params の変化、`pip.fit_aspect` の設定変更、およびフルスクリーン解除時の
-    /// 遅延再適用から呼ぶ（FR-103、仕様決定 EJ）。
-    /// フルスクリーン中は送信を抑止して保留フラグを立て、`pip_op` で set_pip と
-    /// 直列化するため、PiP 解除との競合で解除後にサイズ指定が後着することはない。
-    pub(super) async fn reapply_pip_geometry(&self) -> Result<(), MpvError> {
-        let _op = self.pip_op.lock().await;
-        let is_pip = lock(&self.state).pip;
-        if !lock(&self.fs_pip).check_or_defer_reapply(is_pip) {
-            return Ok(());
-        }
-        self.apply_geometry(&self.pip_target_size()).await
-    }
-
-    /// PiP 窓の一括整列（FR-41、仕様決定 BQ）。フロントが格子計算した
-    /// 目標 geometry（`WxH+x+y`、対象ディスプレイ左上原点の相対座標）を
-    /// PiP 中の窓へ適用する。`pip_base` を差し替えるためアスペクト追従
-    /// （FR-19、仕様決定 AL）は割り当てられたマス目を上限枠として継続する。
-    /// 実行時の geometry で位置オフセットが効くのは mpv 0.38 以降
-    /// （仕様決定 BU）。それ未満ではサイズだけ変わる半端な結果になるため、
-    /// バージョンを確認してから適用する。set_pip と同じく `pip_op` で
-    /// 直列化し、PiP 解除との競合を防ぐ。
-    async fn set_pip_tile_geometry(&self, geometry: &str) -> Result<(), MpvError> {
-        let _op = self.pip_op.lock().await;
+    /// 再生窓の一括整列。格子セル geometry（`WxH+x+y`）を上限枠として動画 DAR へ
+    /// 内接・中央配置した寸法と座標を適用する。フルスクリーン・最大化中であれば
+    /// 先に解除（`mark_explicit_exit()` 含む）してから適用する。
+    async fn set_tile_geometry(&self, geometry: &str) -> Result<(), MpvError> {
+        let _op = self.tile_op.lock().await;
         if !is_valid_pip_geometry(geometry) {
             return Err(MpvError::InvalidGeometry(geometry.to_string()));
         }
-        if !lock(&self.state).pip {
-            return Err(MpvError::NotPip(self.instance_id));
-        }
-        // バージョン文字列を解釈できない構成（mpv-git 等）は判定を保留して
-        // 適用を続ける。get_property 自体が失敗する状態では後続の geometry
-        // 送信も失敗するため、ここでは成否を見ない
+        // バージョン文字列を解釈できない構成（mpv-git 等）は判定を保留して適用を続ける。
         let version = self
             .ipc
             .read()
@@ -2102,160 +1940,60 @@ impl MpvPlayer {
                 }
             }
         }
-        *lock(&self.pip_base) = Some(geometry.to_string());
-        self.apply_geometry(&self.pip_target_geometry()).await
-    }
-
-    /// `pip.fit_aspect` の稼働中反映（settings_set 経路、仕様決定 AL）。
-    /// フラグを更新し、PiP 中なら即座に窓サイズを再適用する
-    /// （off への変更は基底 geometry の固定サイズへ戻る）。
-    pub(crate) async fn set_pip_fit(&self, enabled: bool) {
-        {
-            let mut fit = lock(&self.pip_fit);
-            if *fit == enabled {
-                return;
-            }
-            *fit = enabled;
-        }
-        if let Err(e) = self.reapply_pip_geometry().await {
-            tracing::warn!(instance_id = self.instance_id, error = %e, "PiP 追従の再適用に失敗");
-        }
-    }
-
-    /// PiP 表示の切り替え（設計書 §4.5）。ontop・枠なし・小窓配置をまとめて適用し、
-    /// 解除時は geometry を空に戻す（mpv は空文字で既定配置に戻す）。
-    /// いずれのプロパティも実行時に変更可能（mpv 0.34 系で確認済み）。
-    /// `geometry` は基底値（`pip.geometry`）で、追従が有効なら映像の
-    /// アスペクト比に合わせて内接サイズへ丸めてから適用する（FR-19）。
-    ///
-    /// 最大化中のウィンドウでは geometry が効かず枠なし最前面の巨大ウィンドウが
-    /// デスクトップを覆うため（実機検証で確認）、PiP 化前に最大化を解除し、
-    /// 解除時に復元する。
-    pub(crate) async fn set_pip(&self, enabled: bool, geometry: &str) -> Result<(), MpvError> {
-        // 遷移全体を直列化する。並行する set_pip が state.pip チェックを
-        // 同時に通過して pip_prev_maximized を上書きしたり、mpv への
-        // プロパティ送信を交互させたりするのを防ぐ
-        let _op = self.pip_op.lock().await;
-        if enabled {
-            // 最大化・フルスクリーンの記録は false→true の遷移時だけ行う。
-            // PiP 中の再適用（enabled=true の重複送信）で保存値を上書きしない。
-            // 解除自体は毎回読んで適用する（PiP 中の外部操作で再最大化・
-            // フルスクリーン化された場合も正しく解除できるように）
-            let maximized = self
-                .ipc
-                .read()
-                .await
-                .command(vec![json!("get_property"), json!("window-maximized")])
-                .await
-                .ok()
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let fullscreen = self
-                .ipc
-                .read()
-                .await
-                .command(vec![json!("get_property"), json!("fullscreen")])
-                .await
-                .ok()
-                .and_then(|v| v.as_bool())
-                .unwrap_or_else(|| lock(&self.fs_pip).active);
-            if !lock(&self.state).pip {
-                *lock(&self.pip_prev_maximized) = maximized;
-                *lock(&self.pip_prev_fullscreen) = fullscreen;
-            }
-            if maximized {
-                self.ipc
-                    .read()
-                    .await
-                    .command(vec![
-                        json!("set_property"),
-                        json!("window-maximized"),
-                        json!(false),
-                    ])
-                    .await?;
-            }
-            if fullscreen {
-                self.ipc
-                    .read()
-                    .await
-                    .command(vec![
-                        json!("set_property"),
-                        json!("fullscreen"),
-                        json!(false),
-                    ])
-                    .await?;
-                // 並行する load_video_inner のフルスクリーン再保証が待機中に
-                // フルスクリーンへ引き戻さないよう、同期的に状態と明示解除世代を更新する
-                lock(&self.fs_pip).mark_explicit_exit();
-            }
-            if maximized || fullscreen {
-                // 最大化・フルスクリーン解除は非同期の WM 遷移で、遷移中に届く
-                // geometry のリサイズ要求はドロップされる（実機検証で確認）。
-                // 遷移完了を待つ実機確認済みの猶予を挟んでから後続を送る
-                tokio::time::sleep(PWM_TRANSITION_WAIT).await;
-            }
-        }
-        // PiP 切替時はフルスクリーン中保留の再適用フラグをクリアする
-        lock(&self.fs_pip).clear_pending();
-        // 基底値を記録してから geometry を適用する
-        // （追従時は pip_target_geometry が映像比率へ内接させる）。
-        // 追従フラグはここでは書き換えない。設定変更の正規経路は
-        // set_pip_fit で、切替遷移中に呼び出し側が解決した古い値で
-        // 上書きすると遷移中の設定変更が失われるため
-        *lock(&self.pip_base) = enabled.then(|| geometry.to_string());
-        self.ipc
+        let fullscreen = self
+            .ipc
             .read()
             .await
-            .command(vec![json!("set_property"), json!("ontop"), json!(enabled)])
-            .await?;
+            .command(vec![json!("get_property"), json!("fullscreen")])
+            .await
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| lock(&self.fs_track).active);
+        let maximized = self
+            .ipc
+            .read()
+            .await
+            .command(vec![json!("get_property"), json!("window-maximized")])
+            .await
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if fullscreen {
+            self.ipc
+                .read()
+                .await
+                .command(vec![
+                    json!("set_property"),
+                    json!("fullscreen"),
+                    json!(false),
+                ])
+                .await?;
+            lock(&self.fs_track).mark_explicit_exit();
+        }
+        if maximized {
+            self.ipc
+                .read()
+                .await
+                .command(vec![
+                    json!("set_property"),
+                    json!("window-maximized"),
+                    json!(false),
+                ])
+                .await?;
+        }
+        if fullscreen || maximized {
+            tokio::time::sleep(PWM_TRANSITION_WAIT).await;
+        }
+        let target = fit_tile_cell_geometry(geometry, *lock(&self.video_aspect));
         self.ipc
             .read()
             .await
             .command(vec![
                 json!("set_property"),
-                json!("border"),
-                json!(!enabled),
+                json!("geometry"),
+                json!(target),
             ])
             .await?;
-        self.apply_geometry(&if enabled {
-            self.pip_target_geometry()
-        } else {
-            String::new()
-        })
-        .await?;
-        if !enabled {
-            // PiP 化で解除した最大化・フルスクリーンを復元する
-            // （復元失敗は解除自体を失敗にしない）
-            let restore_max = std::mem::take(&mut *lock(&self.pip_prev_maximized));
-            if restore_max {
-                let _ = self
-                    .ipc
-                    .read()
-                    .await
-                    .command(vec![
-                        json!("set_property"),
-                        json!("window-maximized"),
-                        json!(true),
-                    ])
-                    .await;
-            }
-            let restore_fs = std::mem::take(&mut *lock(&self.pip_prev_fullscreen));
-            if restore_fs {
-                let _ = self
-                    .ipc
-                    .read()
-                    .await
-                    .command(vec![
-                        json!("set_property"),
-                        json!("fullscreen"),
-                        json!(true),
-                    ])
-                    .await;
-            }
-        }
-        lock(&self.state).pip = enabled;
-        self.notify_state_dirty();
-        self.reevaluate_prefetch();
         Ok(())
     }
 
@@ -2422,8 +2160,7 @@ impl MpvPlayer {
             po_token: None,
             wheel_script: None,
             wheel_volume_delta: None,
-            pip_geometry: None,
-            pip_fit_aspect: true,
+            window_geometry: DEFAULT_PIP_GEOMETRY.to_string(),
             tone_mapping: None,
             hdr_compute_peak: None,
             extra_args: None,
@@ -2467,7 +2204,6 @@ impl MpvPlayer {
                 volume: 100.0,
                 speed: 1.0,
                 media_title: String::new(),
-                pip: false,
                 format: default_fmt.clone(),
                 audio_device: "auto".to_string(),
                 sub_tracks: Vec::new(),
@@ -2478,15 +2214,9 @@ impl MpvPlayer {
             terminal: TerminalTracker::default(),
             events: Arc::new(crate::ports::NoopEventSink),
             sponsor: Mutex::new(SponsorState::default()),
-            pip_prev_maximized: Mutex::new(false),
-            pip_prev_fullscreen: Mutex::new(false),
-            fs_pip: Mutex::new(FullscreenPipState::default()),
-            pip_base: Mutex::new(None),
-            pip_fit: Mutex::new(true),
+            fs_track: Mutex::new(FullscreenTrackState::default()),
             video_aspect: Mutex::new(None),
-            pip_sent: Mutex::new(None),
-            pip_op: tokio::sync::Mutex::new(()),
-            pip_reapply_seq: AtomicU64::new(0),
+            tile_op: tokio::sync::Mutex::new(()),
             sponsor_gen: AtomicU64::new(0),
             video_switch_op: tokio::sync::Mutex::new(()),
             armed: Mutex::new(ArmedQueue::default()),

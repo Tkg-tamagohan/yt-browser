@@ -656,8 +656,7 @@ impl ShellView {
             let vid_play = vid.clone();
             let play_res = rt
                 .spawn(async move {
-                    workflow::player::play_video(&vid_play, false, None, None, None, &players, &db)
-                        .await
+                    workflow::player::play_video(&vid_play, false, None, None, &players, &db).await
                 })
                 .await;
             match play_res {

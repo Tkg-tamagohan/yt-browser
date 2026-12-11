@@ -101,16 +101,13 @@ pub const LIVE_WAIT_ACTIONS: &[&str; 2] = &["play", "notify"];
 /// 再生バックエンド（`player.backend`）の選択肢。
 pub const PLAYER_BACKEND_OPTIONS: &[&str; 2] = &["ytb-player", "mpv"];
 
-/// `/settings` で読み書きする全 39 設定キー（`src/lib/settings-save-logic.ts` 準拠 + GPUI 独自 `ui.font_family` + `player.backend`）。
-pub const SETTING_KEYS: &[&str; 39] = &[
+/// `/settings` で読み書きする全 36 設定キー。
+pub const SETTING_KEYS: &[&str; 36] = &[
     "quality.format",
     "sponsor.categories",
     "sponsor.show_segments",
     "wheel.volume_delta",
-    "pip.default",
-    "pip.fit_aspect",
     "pip.geometry",
-    "pip.quality.format",
     "feed.show_shorts",
     "feed.notify_new",
     "feed.auto_read_played",
@@ -239,13 +236,12 @@ pub fn compute_peak_label_key(value: &str) -> &'static str {
     }
 }
 
-/// `/settings` 設定画面の 21 節識別子（Phase 4-8a 14 節 + Phase 4-8b 管理・運用 6 節 + Phase 4-8c 更新 1 節）。
+/// `/settings` 設定画面の 20 節識別子。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SettingsSectionId {
     Quality,
     Wheel,
     Player,
-    Pip,
     Window,
     Hdr,
     Sponsor,
@@ -273,8 +269,8 @@ pub struct SettingsSectionDef {
     pub extra_labels: &'static [&'static str],
 }
 
-/// `/settings` の全 21 節定義一覧（画面表示順）。
-pub const SETTINGS_SECTION_DEFS: &[SettingsSectionDef; 21] = &[
+/// `/settings` の全 20 節定義一覧（画面表示順）。
+pub const SETTINGS_SECTION_DEFS: &[SettingsSectionDef; 20] = &[
     SettingsSectionDef {
         id: SettingsSectionId::Quality,
         label_keys: &[
@@ -301,24 +297,14 @@ pub const SETTINGS_SECTION_DEFS: &[SettingsSectionDef; 21] = &[
         extra_labels: &["player.backend", "player.navigate_on_play"],
     },
     SettingsSectionDef {
-        id: SettingsSectionId::Pip,
-        label_keys: &[
-            "settings.pip.title",
-            "settings.pip.default",
-            "settings.pip.fitAspect",
-            "settings.pip.geometry",
-            "settings.pip.quality",
-        ],
-        extra_labels: &["pip.default", "pip.fit_aspect", "pip.geometry"],
-    },
-    SettingsSectionDef {
         id: SettingsSectionId::Window,
         label_keys: &[
             "settings.window.title",
             "settings.window.screen",
+            "settings.window.geometry",
             "settings.window.closeOnEof",
         ],
-        extra_labels: &["window.screen", "player.close_on_eof"],
+        extra_labels: &["window.screen", "pip.geometry", "player.close_on_eof"],
     },
     SettingsSectionDef {
         id: SettingsSectionId::Hdr,
@@ -508,10 +494,7 @@ pub struct SettingsFormState {
     pub sponsor_actions: BTreeMap<String, String>,
     pub sponsor_show_segments: bool,
     pub wheel_delta: String,
-    pub pip_default: bool,
-    pub pip_fit_aspect: bool,
     pub pip_geometry: String,
-    pub pip_quality: String,
     pub feed_show_shorts: bool,
     pub feed_notify_new: bool,
     pub feed_auto_read_played: bool,
@@ -558,10 +541,7 @@ pub fn default_settings_form_state() -> SettingsFormState {
         sponsor_actions,
         sponsor_show_segments: true,
         wheel_delta: "2".to_string(),
-        pip_default: true,
-        pip_fit_aspect: true,
         pip_geometry: DEFAULT_PIP_GEOMETRY.to_string(),
-        pip_quality: String::new(),
         feed_show_shorts: false,
         feed_notify_new: false,
         feed_auto_read_played: false,
@@ -716,15 +696,10 @@ pub fn parse_settings_form_state(values: &HashMap<String, Option<String>>) -> Se
         }
     }
 
-    next.pip_default = parse_off_disabled_enabled(raw("pip.default"));
-    next.pip_fit_aspect = parse_off_disabled_enabled(raw("pip.fit_aspect"));
     if let Some(geo) = raw("pip.geometry").map(str::trim) {
         if is_valid_pip_geometry(geo) {
             next.pip_geometry = geo.to_string();
         }
-    }
-    if let Some(pq) = raw("pip.quality.format") {
-        next.pip_quality = pq.trim().to_string();
     }
 
     next.feed_show_shorts = parse_on_off_enabled(raw("feed.show_shorts"));
@@ -1073,43 +1048,7 @@ pub fn diff_settings_form_state(
         current.navigate_on_play,
     );
 
-    // 4. PiP（pip.*）
-    push_toggle(
-        &mut items,
-        "pip.default",
-        "settings.pip.title",
-        "settings.pip.default",
-        saved.pip_default,
-        current.pip_default,
-    );
-    push_toggle(
-        &mut items,
-        "pip.fit_aspect",
-        "settings.pip.title",
-        "settings.pip.fitAspect",
-        saved.pip_fit_aspect,
-        current.pip_fit_aspect,
-    );
-    push_trimmed(
-        &mut items,
-        "pip.geometry",
-        "settings.pip.title",
-        "settings.pip.geometry",
-        &saved.pip_geometry,
-        &current.pip_geometry,
-        &|v, is_after| optional_reset_text(v, is_after, DEFAULT_PIP_GEOMETRY),
-    );
-    push_trimmed(
-        &mut items,
-        "pip.quality.format",
-        "settings.pip.title",
-        "settings.pip.quality",
-        &saved.pip_quality,
-        &current.pip_quality,
-        &|v, _| or_empty(v),
-    );
-
-    // 5. 再生窓
+    // 4. 再生窓
     push_select(
         &mut items,
         "window.screen",
@@ -1118,6 +1057,15 @@ pub fn diff_settings_form_state(
         &saved.window_screen,
         &current.window_screen,
         &|v| format_screen_label(v, monitors, lang),
+    );
+    push_trimmed(
+        &mut items,
+        "pip.geometry",
+        "settings.window.title",
+        "settings.window.geometry",
+        &saved.pip_geometry,
+        &current.pip_geometry,
+        &|v, is_after| optional_reset_text(v, is_after, DEFAULT_PIP_GEOMETRY),
     );
     push_toggle(
         &mut items,
@@ -1540,10 +1488,7 @@ pub enum CommittedField {
     SponsorActions(BTreeMap<String, String>),
     SponsorShowSegments(bool),
     WheelDelta(String),
-    PipDefault(bool),
-    PipFitAspect(bool),
     PipGeometry(String),
-    PipQuality(String),
     FeedShowShorts(bool),
     FeedNotifyNew(bool),
     FeedAutoReadPlayed(bool),
@@ -1655,21 +1600,7 @@ pub fn build_save_plan(saved: &SettingsFormState, form: &SettingsFormState) -> S
         }
     }
 
-    // 4. pip.*
-    if form.pip_default != saved.pip_default {
-        plan.ops.push(SettingsWriteOp {
-            db_key: "pip.default",
-            write_value: bool_to_on_off(form.pip_default),
-            committed: CommittedField::PipDefault(form.pip_default),
-        });
-    }
-    if form.pip_fit_aspect != saved.pip_fit_aspect {
-        plan.ops.push(SettingsWriteOp {
-            db_key: "pip.fit_aspect",
-            write_value: bool_to_on_off(form.pip_fit_aspect),
-            committed: CommittedField::PipFitAspect(form.pip_fit_aspect),
-        });
-    }
+    // 4. pip.geometry（再生窓の初期位置とサイズ）
     if form.pip_geometry.trim() != saved.pip_geometry.trim() {
         let geo = form.pip_geometry.trim();
         if geo.is_empty() {
@@ -1687,14 +1618,6 @@ pub fn build_save_plan(saved: &SettingsFormState, form: &SettingsFormState) -> S
         } else {
             plan.validation_errors.push(format!("pip.geometry: {geo}"));
         }
-    }
-    if form.pip_quality.trim() != saved.pip_quality.trim() {
-        let pq = form.pip_quality.trim().to_string();
-        plan.ops.push(SettingsWriteOp {
-            db_key: "pip.quality.format",
-            write_value: pq.clone(),
-            committed: CommittedField::PipQuality(pq),
-        });
     }
 
     // 5. feed.*
@@ -2018,10 +1941,7 @@ pub fn apply_committed_field(saved: &mut SettingsFormState, field: &CommittedFie
         }
         CommittedField::SponsorShowSegments(v) => saved.sponsor_show_segments = *v,
         CommittedField::WheelDelta(v) => saved.wheel_delta = v.clone(),
-        CommittedField::PipDefault(v) => saved.pip_default = *v,
-        CommittedField::PipFitAspect(v) => saved.pip_fit_aspect = *v,
         CommittedField::PipGeometry(v) => saved.pip_geometry = v.clone(),
-        CommittedField::PipQuality(v) => saved.pip_quality = v.clone(),
         CommittedField::FeedShowShorts(v) => saved.feed_show_shorts = *v,
         CommittedField::FeedNotifyNew(v) => saved.feed_notify_new = *v,
         CommittedField::FeedAutoReadPlayed(v) => saved.feed_auto_read_played = *v,
@@ -2239,7 +2159,7 @@ mod tests {
         assert_eq!(HWDEC_MODES.len(), 11);
         assert_eq!(DEMUXER_MAX_BYTES_OPTIONS.len(), 7);
         assert_eq!(DEMUXER_MAX_BACK_BYTES_OPTIONS.len(), 6);
-        assert_eq!(SETTING_KEYS.len(), 39);
+        assert_eq!(SETTING_KEYS.len(), 36);
 
         let def = default_settings_form_state();
         assert_eq!(def.selected, QUALITY_PRESETS[0].format);
@@ -2256,8 +2176,6 @@ mod tests {
         }
         assert!(def.sponsor_show_segments);
         assert_eq!(def.wheel_delta, "2");
-        assert!(def.pip_default);
-        assert!(def.pip_fit_aspect);
         assert_eq!(def.pip_geometry, DEFAULT_PIP_GEOMETRY);
         assert_eq!(def.feed_auto_read_days, "0");
         assert_eq!(def.live_wait_action, "play");
@@ -2284,7 +2202,6 @@ mod tests {
         );
         vals.insert("hdr.tone_mapping".to_string(), Some("bt.2390".to_string()));
         vals.insert("hdr.compute_peak".to_string(), Some("yes".to_string()));
-        vals.insert("pip.default".to_string(), Some("off".to_string()));
         vals.insert("pip.geometry".to_string(), Some("invalid-geo".to_string()));
         vals.insert("mpv.hwdec".to_string(), Some("unknown-mode".to_string()));
         vals.insert("ui.theme".to_string(), Some("LIGHT".to_string()));
@@ -2311,7 +2228,6 @@ mod tests {
         assert_eq!(parsed.custom_format, "bestvideo+bestaudio");
         assert_eq!(parsed.tone_mapping, "bt2390");
         assert_eq!(parsed.compute_peak, "yes");
-        assert!(!parsed.pip_default);
         // 不正値は既定値を維持する
         assert_eq!(parsed.pip_geometry, DEFAULT_PIP_GEOMETRY);
         assert_eq!(parsed.mpv_hwdec, "auto-safe");
@@ -2593,24 +2509,74 @@ mod tests {
         let mut saved = default_settings_form_state();
         let mut form = saved.clone();
         form.initial_speed = "9.9".to_string(); // 範囲外（0.25..4.0）
-        form.pip_default = false; // 有効
+        form.close_on_eof = true; // 有効
 
         let res = execute_settings_save(&mut saved, &form, |_k, _v| Ok(()));
         assert_eq!(res.validation_errors, vec!["player.initial_speed: 9.9"]);
-        assert_eq!(res.committed_keys, vec!["pip.default"]);
-        assert!(!saved.pip_default);
+        assert_eq!(res.committed_keys, vec!["player.close_on_eof"]);
+        assert!(saved.close_on_eof);
         assert_eq!(saved.initial_speed, "");
     }
 
-    /// ST-13: 節検索フィルタが日本語・英語・`extra_labels`・大小無視・0 件・全 21 節を正しく判定する。
+    /// P11-TILE-001: `/settings` 保存計画が廃止 3 キーを除外し `pip.geometry` の空欄復元・検証を行う。
+    #[test]
+    fn p11_tile_001_settings_save_plan_handles_pip_geometry_and_omits_obsolete_keys() {
+        for removed in ["pip.default", "pip.fit_aspect", "pip.quality.format"] {
+            assert!(
+                !SETTING_KEYS.contains(&removed),
+                "廃止キー {removed} が SETTING_KEYS に残っていないこと"
+            );
+        }
+        assert!(SETTING_KEYS.contains(&"pip.geometry"));
+
+        let saved = default_settings_form_state();
+        let mut form = saved.clone();
+        form.pip_geometry = "640x360+20+20".to_string();
+        let plan = build_save_plan(&saved, &form);
+        assert!(plan.validation_errors.is_empty());
+        assert_eq!(plan.ops.len(), 1);
+        assert_eq!(plan.ops[0].db_key, "pip.geometry");
+        assert_eq!(plan.ops[0].write_value, "640x360+20+20");
+
+        // 空欄入力は既定値 "480x270-40-40" へ復元保存される
+        let mut saved2 = saved.clone();
+        saved2.pip_geometry = "640x360+20+20".to_string();
+        let mut form2 = saved2.clone();
+        form2.pip_geometry = "   ".to_string();
+        let plan2 = build_save_plan(&saved2, &form2);
+        assert!(plan2.validation_errors.is_empty());
+        assert_eq!(plan2.ops[0].db_key, "pip.geometry");
+        assert_eq!(plan2.ops[0].write_value, DEFAULT_PIP_GEOMETRY);
+
+        // 旧 DB に廃止 3 キーが残存していてもロード・差分判定・保存計画にエラーや不要差分が出ないこと
+        let mut legacy_vals = HashMap::new();
+        legacy_vals.insert("pip.default".to_string(), Some("off".to_string()));
+        legacy_vals.insert("pip.fit_aspect".to_string(), Some("off".to_string()));
+        legacy_vals.insert(
+            "pip.quality.format".to_string(),
+            Some("bv*[height<=480]+ba/b".to_string()),
+        );
+        legacy_vals.insert(
+            "pip.geometry".to_string(),
+            Some("640x360-20-20".to_string()),
+        );
+        let parsed_legacy = parse_settings_form_state(&legacy_vals);
+        assert_eq!(parsed_legacy.pip_geometry, "640x360-20-20");
+        let legacy_plan = build_save_plan(&parsed_legacy, &parsed_legacy);
+        assert!(legacy_plan.validation_errors.is_empty());
+        assert!(legacy_plan.ops.is_empty());
+    }
+
+    /// ST-13: 節検索フィルタが日本語・英語・`extra_labels`・大小無視・0 件・全 20 節を正しく判定する。
     #[test]
     fn st_13_filter_section_ids() {
-        assert_eq!(filter_section_ids("", Language::Ja).len(), 21);
-        assert_eq!(filter_section_ids("   ", Language::En).len(), 21);
+        assert_eq!(filter_section_ids("", Language::Ja).len(), 20);
+        assert_eq!(filter_section_ids("   ", Language::En).len(), 20);
 
         let ja_hits = filter_section_ids("画質", Language::Ja);
         assert!(ja_hits.contains(&SettingsSectionId::Quality));
-        assert!(ja_hits.contains(&SettingsSectionId::Pip));
+        let geo_hits = filter_section_ids("pip.geometry", Language::Ja);
+        assert!(geo_hits.contains(&SettingsSectionId::Window));
 
         let en_hits = filter_section_ids("TONE MAPPING", Language::En);
         assert!(en_hits.contains(&SettingsSectionId::Hdr));

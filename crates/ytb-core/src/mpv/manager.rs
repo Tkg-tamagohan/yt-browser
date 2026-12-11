@@ -8,14 +8,13 @@ use super::prefetch::{PrefetchContext, PrefetchStatus};
 use super::{
     close_instance_on_end, close_on_eof_enabled, demuxer_max_back_bytes_arg, demuxer_max_bytes_arg,
     hwdec_mode, initial_speed, initial_volume, is_valid_hdr_compute_peak, is_valid_pip_geometry,
-    is_valid_tone_mapping, network_timeout_ms, pip_fit_aspect_enabled, player_backend,
-    resolve_worker_program, screen_index_of, MpvError, PlayerBackend, DEFAULT_PIP_GEOMETRY,
-    DEFAULT_YTDL_FORMAT, SETTING_HDR_COMPUTE_PEAK, SETTING_HDR_TONE_MAPPING,
-    SETTING_MPV_DEMUXER_MAX_BACK_BYTES, SETTING_MPV_DEMUXER_MAX_BYTES, SETTING_MPV_EXTRA_ARGS,
-    SETTING_MPV_HWDEC, SETTING_MPV_NETWORK_TIMEOUT_MS, SETTING_PIP_FIT_ASPECT,
-    SETTING_PIP_GEOMETRY, SETTING_PLAYER_BACKEND, SETTING_PLAYER_CLOSE_ON_EOF,
-    SETTING_PLAYER_INITIAL_SPEED, SETTING_PLAYER_INITIAL_VOLUME, SETTING_WHEEL_VOLUME_DELTA,
-    SETTING_WINDOW_SCREEN,
+    is_valid_tone_mapping, network_timeout_ms, player_backend, resolve_worker_program,
+    screen_index_of, MpvError, PlayerBackend, DEFAULT_PIP_GEOMETRY, DEFAULT_YTDL_FORMAT,
+    SETTING_HDR_COMPUTE_PEAK, SETTING_HDR_TONE_MAPPING, SETTING_MPV_DEMUXER_MAX_BACK_BYTES,
+    SETTING_MPV_DEMUXER_MAX_BYTES, SETTING_MPV_EXTRA_ARGS, SETTING_MPV_HWDEC,
+    SETTING_MPV_NETWORK_TIMEOUT_MS, SETTING_PIP_GEOMETRY, SETTING_PLAYER_BACKEND,
+    SETTING_PLAYER_CLOSE_ON_EOF, SETTING_PLAYER_INITIAL_SPEED, SETTING_PLAYER_INITIAL_VOLUME,
+    SETTING_WHEEL_VOLUME_DELTA, SETTING_WINDOW_SCREEN,
 };
 use crate::db::Db;
 use crate::model::{PlayerAction, PlayerEnded, PlayerState, QueueArmItem};
@@ -144,27 +143,24 @@ impl PlayerManager {
         self
     }
 
-    /// `play_video` の実体。mpv 起動→監視タスク起動→履歴行の確保まで行う。
+    /// `play_video` の実体。再生ワーカー起動→監視タスク起動→履歴行の確保まで行う。
     /// `start_sec` はレジューム位置（0 で先頭）。
-    /// `pip` が true なら最前面・枠なしの小窓で起動する（設計書 §4.5）。
     pub async fn play(
         &self,
         video_id: &str,
         start_sec: f64,
         ytdl_format: Option<String>,
-        pip: bool,
     ) -> Result<u32, MpvError> {
-        self.play_with_channel_hint(video_id, start_sec, ytdl_format, pip, None)
+        self.play_with_channel_hint(video_id, start_sec, ytdl_format, None)
             .await
     }
 
-    /// 再生開始元の既知チャンネルヒント付きで mpv を起動する（ライブ待機自動再生用）。
+    /// 再生開始元の既知チャンネルヒント付きで再生ワーカーを起動する（ライブ待機自動再生用）。
     pub async fn play_with_channel_hint(
         &self,
         video_id: &str,
         start_sec: f64,
         ytdl_format: Option<String>,
-        pip: bool,
         channel_hint: Option<HistoryChannelHint<'_>>,
     ) -> Result<u32, MpvError> {
         let play_requested_at = crate::util::perf::enabled().then(std::time::Instant::now);
@@ -216,17 +212,12 @@ impl PlayerManager {
             .flatten()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let db_pip_fmt = self
-            .db
-            .setting_get(crate::yt::SETTING_PIP_QUALITY_FORMAT)
-            .ok()
-            .flatten();
         let db_global_fmt = self
             .db
             .setting_get(crate::yt::SETTING_QUALITY_FORMAT)
             .ok()
             .flatten();
-        let db_default_fmt = crate::yt::resolve_launch_format(None, pip, db_pip_fmt, db_global_fmt);
+        let db_default_fmt = crate::yt::resolve_launch_format(None, db_global_fmt);
         let explicit_format = ytdl_format
             .as_deref()
             .map(str::trim)
@@ -245,10 +236,7 @@ impl PlayerManager {
             po_token: crate::yt::po_token_setting(&self.db),
             wheel_script,
             wheel_volume_delta,
-            pip_geometry: pip.then(|| self.pip_geometry()),
-            // 追従フラグは PiP 起動かどうかに関わらず解決して持たせる
-            // （稼働中に PiP 化したときにも参照される、仕様決定 AL）
-            pip_fit_aspect: self.pip_fit_aspect(),
+            window_geometry: self.pip_geometry(),
             tone_mapping,
             hdr_compute_peak,
             extra_args,
@@ -335,11 +323,6 @@ impl PlayerManager {
                 emitter,
             },
         );
-        // `pip.fit_aspect` の起動中変更を取りこぼさない。spawn 時の解決値を
-        // 持って登録されるが、set_pip_fit_all は管理表を見るため、登録前に
-        // 保存された変更は届かない。登録時点の DB 値を読み直して反映する
-        // （変化がなければ set_pip_fit 側で早期 return する）
-        player.set_pip_fit(self.pip_fit_aspect()).await;
         (self.on_video_start)(video_id);
         Ok(id)
     }
@@ -477,26 +460,28 @@ impl PlayerManager {
         Ok(())
     }
 
-    /// `player_control` の実体。
-    /// `Pip` は設定値 `pip.geometry` を参照してここで処理し、
-    /// 残りはプレイヤー固有の `control` に委譲する。
+    /// `player_control` の実体。各プレイヤー固有の `control` へ委譲する。
     pub async fn control(&self, instance_id: u32, action: &PlayerAction) -> Result<(), MpvError> {
         let player = {
             let players = lock(&self.players);
             players.get(&instance_id).map(|e| e.player.clone())
         };
         let player = player.ok_or(MpvError::NoSuchInstance(instance_id))?;
-        match action {
-            PlayerAction::Pip { enabled } => {
-                let geometry = self.pip_geometry();
-                player.set_pip(*enabled, &geometry).await
-            }
-            _ => player.control(action).await,
-        }
+        player.control(action).await
+    }
+
+    /// 一括整列時の現在モニター特定向けに、指定インスタンスのネイティブ窓 ID を返す。
+    /// 外部 `mpv` バックエンドや未起動窓は `None` を返す。
+    pub async fn tile_window_id(&self, instance_id: u32) -> Option<u64> {
+        let player = {
+            let players = lock(&self.players);
+            players.get(&instance_id).map(|e| e.player.clone())
+        }?;
+        player.tile_window_id().await
     }
 
     /// `/settings` 全体画質保存を個別画質未指定インスタンスへ適用する。
-    /// `explicit_format` をラッチせず PiP 専用画質設定を尊重する（仕様決定 X）。
+    /// `explicit_format` をラッチせず全体画質をそのまま反映する（仕様決定 X）。
     pub async fn apply_global_quality(
         &self,
         instance_id: u32,
@@ -572,11 +557,6 @@ impl PlayerManager {
             .unwrap_or_else(|| DEFAULT_PIP_GEOMETRY.to_string())
     }
 
-    /// `pip.fit_aspect` 設定値の解釈（仕様決定 AL）。未設定・その他は on。
-    fn pip_fit_aspect(&self) -> bool {
-        pip_fit_aspect_enabled(self.db.setting_get(SETTING_PIP_FIT_ASPECT).ok().flatten())
-    }
-
     /// `window.screen` の保存名を現在接続中モニターのインデックスへ解決する
     /// （FR-31、仕様決定 AZ）。未設定・保存名が現在の列挙に無い・モニター
     /// 列挙自体の失敗は None（mpv 既定の配置にフォールバックする）。
@@ -585,20 +565,6 @@ impl PlayerManager {
         let saved = self.db.setting_get(SETTING_WINDOW_SCREEN).ok().flatten()?;
         let names = self.monitors.monitor_names()?;
         screen_index_of(&names, saved.trim())
-    }
-
-    /// `pip.fit_aspect` の変更を稼働中の全インスタンスへ反映する
-    /// （`settings_set` 経路、仕様決定 AL）。PiP 中のインスタンスは
-    /// on なら映像比率へのフィット、off なら基底 geometry の固定サイズへ
-    /// 即座に戻る。
-    pub async fn set_pip_fit_all(&self, enabled: bool) {
-        let players: Vec<Arc<MpvPlayer>> = lock(&self.players)
-            .values()
-            .map(|e| e.player.clone())
-            .collect();
-        for p in players {
-            p.set_pip_fit(enabled).await;
-        }
     }
 
     /// 画質・PO Token・yt-dlp パス・タイムアウト等の設定変更を稼働中インスタンスの
@@ -1077,7 +1043,6 @@ mod tests {
             volume: vol,
             speed: 1.0,
             media_title: "Test".to_string(),
-            pip: false,
             format: "best".to_string(),
             audio_device: "auto".to_string(),
             sub_tracks: Vec::new(),
@@ -1163,7 +1128,6 @@ mod tests {
             volume: 100.0,
             speed: 1.0,
             media_title: "EOF Video".to_string(),
-            pip: false,
             format: "best".to_string(),
             audio_device: "auto".to_string(),
             sub_tracks: Vec::new(),
