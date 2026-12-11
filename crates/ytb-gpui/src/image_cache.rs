@@ -2,6 +2,9 @@
 //!
 //! - `HttpClients::no_redirect` の `reqwest::Client` を共用する
 //! - 同時フェッチ上限（`Semaphore`）・in-flight 重複排除・1 枚サイズ上限・タイムアウトを強制する
+//! - 外部ラスタ画像デコーダ（`decode_thumbnail_image` 等）は `ImageReader::limits` でソース寸法上限
+//!   （`MAX_THUMB_SOURCE_DIM`）と最大割当バイト上限（`MAX_THUMB_DECODE_ALLOC_BYTES`）を設定して解凍爆弾
+//!   （CWE-400）を遮断し、`DynamicImage::crop_imm` による中間フル複製ではなく `image::imageops::crop_imm` ビューを使う
 //! - LRU エビクションまたはクリア時に追い出された `Arc<RenderImage>` を保持し、
 //!   UI スレッドの `flush_evicted_gpu()` で `cx.drop_image()` により GPU テクスチャを解放する
 

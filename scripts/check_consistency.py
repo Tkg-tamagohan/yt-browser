@@ -20,7 +20,7 @@ consistency ジョブ）の双方から実行できる。
     14. 残存 Markdown のリンク切れ検証
     18. テキスト健全性（U+FFFD・競合マーカー）と JSON/XML 構文
     19. Rust モジュールの循環依存と下位共有層からの逆参照（rust_cycle_check.py へ分離）
-    20. 開発資産および不変条件の整合（.devin/skills・scripts/README.md・.agents/invariants.json）
+    20. 開発資産および不変条件の整合（.devin/skills・scripts/README.md・.agents/invariants.json・AGENTS.md）
 
 見出しへの anchor は節番号ではなく見出し語で行い、節の採番が変わっても
 追従できるようにする。
@@ -1050,6 +1050,7 @@ def check_ci_gate(ci_yml: Path = CI_YML) -> Findings:
     gate_name: str | None = None
     gate_if: str | None = None
     gate_conditional: dict[str, str] | None = None
+    gate_lines: list[str] = []
     changes_outputs: set[str] = set()
     referenced_change_outputs: list[tuple[str, str]] = []
     job_conditional_flags: dict[str, str] = {}
@@ -1077,6 +1078,7 @@ def check_ci_gate(ci_yml: Path = CI_YML) -> Findings:
             in_job_needs = False
             continue
         if current_job == GATE_JOB_ID:
+            gate_lines.append(line)
             m = re.match(r"^    needs:\s*\[([^\]]*)\]\s*(?:#.*)?$", line)
             if m:
                 gate_needs = [
@@ -1254,6 +1256,28 @@ def check_ci_gate(ci_yml: Path = CI_YML) -> Findings:
                         f"`{GATE_JOB_ID}` の `conditional` にある `{job_id}` に対応する "
                         "ジョブ直下 `if: needs.changes.outputs.<flag> == 'true'` が無い"
                     )
+
+            gate_body = "\n".join(gate_lines)
+            if not re.search(
+                r"EVENT_NAME:\s*\$\{\{\s*github\.event_name\s*\}\}", gate_body
+            ):
+                f.error(
+                    f"`{GATE_JOB_ID}` に `EVENT_NAME: ${{{{ github.event_name }}}}` の受け渡しが無い"
+                )
+            if not re.search(
+                r"""flag\s+not\s+in\s*\(\s*['"]true['"]\s*,\s*['"]false['"]\s*\)""",
+                gate_body,
+            ):
+                f.error(
+                    f"`{GATE_JOB_ID}` に `changes.outputs.<flag>` の不正値フェイルクローズ（`flag not in (\"true\", \"false\")`）が無い"
+                )
+            if not re.search(
+                r"""event_name\s*!=\s*['"]pull_request['"]\s+and\s+flag\s*!=\s*['"]true['"]""",
+                gate_body,
+            ):
+                f.error(
+                    f"`{GATE_JOB_ID}` に非 `pull_request` イベント時の全フラグ `'true'` 強制検証が無い"
+                )
 
     if f.worst() == OK:
         f.ok(
@@ -1514,7 +1538,7 @@ def check_rust_module_cycles(
 
 
 # ---------------------------------------------------------------------------
-# チェック 20: 開発資産（.devin/skills・scripts/README.md・.agents/invariants.json）整合
+# チェック 20: 開発資産（.devin/skills・scripts/README.md・.agents/invariants.json・AGENTS.md）整合
 # ---------------------------------------------------------------------------
 
 _SKILL_PATH_REF_RE = re.compile(
@@ -1660,8 +1684,16 @@ def _invariant_entry_char_count(entry: dict[str, object]) -> int:
     return total
 
 
+_FENCE_BACKTICK_OPEN_RE = re.compile(r"^ {0,3}(`{3,})([^`]*)$")
+_FENCE_TILDE_OPEN_RE = re.compile(r"^ {0,3}(~{3,})(.*)$")
+_THEMATIC_BREAK_RE = re.compile(
+    r"^ {0,3}(?:(?:-[ \t]*){3,}|(?:_[ \t]*){3,}|(?:\*[ \t]*){3,})$"
+)
+_LIST_ITEM_START_RE = re.compile(r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+")
+
+
 def _iter_markdown_bullets(text: str) -> list[tuple[int, str]]:
-    """フェンスコードブロック外の箇条書き（先頭 `- ` と継続行）を開始行番号付きで返す。"""
+    """フェンスコードブロック外の箇条書き（`-`/`*`/`+`/番号付きと継続行）を開始行番号付きで返す。"""
     bullets: list[tuple[int, str]] = []
     in_fence = False
     fence_char = ""
@@ -1677,28 +1709,31 @@ def _iter_markdown_bullets(text: str) -> list[tuple[int, str]]:
             current_parts = []
 
     for lineno, line in enumerate(text.splitlines(), start=1):
-        stripped = line.lstrip(" \t")
         if in_fence:
-            close_candidate = stripped.rstrip()
-            if (
-                len(close_candidate) >= fence_len
-                and set(close_candidate) == {fence_char}
-            ):
+            m_close = re.match(
+                rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line
+            )
+            if m_close:
                 in_fence = False
                 fence_char = ""
                 fence_len = 0
             continue
-        if stripped.startswith("```") or stripped.startswith("~~~"):
+        m_fence = _FENCE_BACKTICK_OPEN_RE.match(line) or _FENCE_TILDE_OPEN_RE.match(line)
+        if m_fence:
             flush()
-            fence_char = stripped[0]
-            fence_len = len(stripped) - len(stripped.lstrip(fence_char))
+            fence_char = m_fence.group(1)[0]
+            fence_len = len(m_fence.group(1))
             in_fence = True
             continue
-        if stripped.startswith("- "):
+        if _THEMATIC_BREAK_RE.match(line):
+            flush()
+            continue
+        if _LIST_ITEM_START_RE.match(line):
             flush()
             current_start = lineno
-            current_parts = [stripped.rstrip()]
+            current_parts = [line.strip()]
             continue
+        stripped = line.lstrip(" \t")
         if current_start is not None:
             if (
                 not stripped
@@ -1879,7 +1914,7 @@ def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
                         "（詳細不変条件は .agents/invariants.json 側へ分離してください）"
                     )
 
-    if f.worst() == OK:
+    if f.worst() != ERROR:
         f.ok(
             f"スキル {len(skill_files)} 件（参照 {checked_skill_refs} 件）・"
             f"scripts 一覧 {len(actual_scripts)} 件・"
