@@ -1900,6 +1900,22 @@ impl MpvPlayer {
         super::foreground::focus_mpv_window(ws, window_id, pid, self.instance_id)
     }
 
+    /// 一括整列時の現在モニター特定向けに `window-id`（Windows では HWND）を返す。
+    /// 外部 `mpv` は対象外のため `None` を返し、呼び出し側のフォールバック配置へ委ねる。
+    pub(crate) async fn tile_window_id(&self) -> Option<u64> {
+        if self.backend != PlayerBackend::YtbPlayer {
+            return None;
+        }
+        self.ipc
+            .read()
+            .await
+            .command(vec![json!("get_property"), json!("window-id")])
+            .await
+            .ok()
+            .and_then(|v| v.as_i64())
+            .and_then(super::foreground::native_window_id)
+    }
+
     /// 再生窓の一括整列。格子セル geometry（`WxH+x+y`）を上限枠として動画 DAR へ
     /// 内接・中央配置した寸法と座標を適用する。フルスクリーン・最大化中であれば
     /// 先に解除（`mark_explicit_exit()` 含む）してから適用する。

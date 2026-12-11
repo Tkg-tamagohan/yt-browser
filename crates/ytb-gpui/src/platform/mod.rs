@@ -357,6 +357,82 @@ pub fn enumerate_monitors() -> Vec<ytb_core::model::MonitorInfo> {
     Vec::new()
 }
 
+/// 指定ネイティブ窓 ID（Windows では HWND）が現在表示中のモニター情報（解像度全体）を返す。
+/// 最小化中は `GetWindowPlacement` の復元矩形から元モニターを特定し、無効なハンドルは `None`。
+#[cfg(windows)]
+pub fn monitor_for_window_id(window_id: u64) -> Option<ytb_core::model::MonitorInfo> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, MONITORINFOEXW,
+        MONITOR_DEFAULTTONEAREST,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowPlacement, IsIconic, IsWindow, WINDOWPLACEMENT,
+    };
+
+    const MONITORINFOF_PRIMARY: u32 = 1;
+
+    if window_id == 0 {
+        return None;
+    }
+    let hwnd = window_id as usize as HWND;
+    if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
+        return None;
+    }
+
+    let hmonitor = if unsafe { IsIconic(hwnd) } != 0 {
+        let mut wp: WINDOWPLACEMENT = unsafe { std::mem::zeroed() };
+        wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+        if unsafe { GetWindowPlacement(hwnd, &mut wp) } != 0 {
+            unsafe { MonitorFromRect(&wp.rcNormalPosition, MONITOR_DEFAULTTONEAREST) }
+        } else {
+            unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }
+        }
+    } else {
+        unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }
+    };
+    if hmonitor.is_null() {
+        return None;
+    }
+
+    let mut info: MONITORINFOEXW = unsafe { std::mem::zeroed() };
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    if unsafe { GetMonitorInfoW(hmonitor, &mut info.monitorInfo as *mut _) } == 0 {
+        return None;
+    }
+    let len = info
+        .szDevice
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(info.szDevice.len());
+    let name = OsString::from_wide(&info.szDevice[..len])
+        .to_string_lossy()
+        .trim()
+        .to_string();
+    let r = info.monitorInfo.rcMonitor;
+    let width = (r.right - r.left).max(0) as u32;
+    let height = (r.bottom - r.top).max(0) as u32;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(ytb_core::model::MonitorInfo {
+        name: if name.is_empty() { None } else { Some(name) },
+        index: 0,
+        x: r.left,
+        y: r.top,
+        width,
+        height,
+        primary: (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0,
+    })
+}
+
+#[cfg(not(windows))]
+pub fn monitor_for_window_id(_window_id: u64) -> Option<ytb_core::model::MonitorInfo> {
+    None
+}
+
 /// 現プロセスに属するトップレベルウィンドウをタイトル一致で検索し `HWND`（`isize`）を返す。
 #[cfg(windows)]
 pub fn find_current_process_window_by_title(expected_title: &str) -> Option<isize> {

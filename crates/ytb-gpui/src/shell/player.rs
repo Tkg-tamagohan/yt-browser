@@ -23,7 +23,7 @@ use crate::logic::format::{
     fmt_duration, link_copy_text, quality_label, sanitize_media_title, sub_track_label,
     QUALITY_PRESETS, SPEED_PRESETS,
 };
-use crate::logic::pip_tile::{pip_tile_geometry, pip_tile_grid, pip_tile_monitor};
+use crate::logic::pip_tile::{pip_tile_monitor, plan_tile_geometries};
 use crate::logic::playback_error::PLAYBACK_ERROR_TOAST_DURATION;
 use crate::logic::queue::LoopMode;
 use crate::platform;
@@ -488,15 +488,22 @@ impl ShellView {
                 .spawn(async move {
                     let monitors = monitor_provider.list_monitors();
                     let saved = db.setting_get(SETTING_WINDOW_SCREEN).ok().flatten();
-                    let Some(target) = pip_tile_monitor(&monitors, saved.as_deref()) else {
+                    let fallback = pip_tile_monitor(&monitors, saved.as_deref());
+                    let mut entries = Vec::with_capacity(tile_ids.len());
+                    for id in tile_ids {
+                        let current_monitor = match players.tile_window_id(id).await {
+                            Some(wid) => monitor_provider.monitor_for_window_id(wid),
+                            None => None,
+                        };
+                        entries.push((id, current_monitor));
+                    }
+                    let plan = plan_tile_geometries(&entries, fallback);
+                    if plan.is_empty() {
                         return Err::<(usize, Option<String>), &'static str>("no_monitor");
-                    };
-                    let (cols, rows) = pip_tile_grid(tile_ids.len());
+                    }
                     let mut ok_count = 0usize;
                     let mut first_err: Option<String> = None;
-                    for (idx, id) in tile_ids.into_iter().enumerate() {
-                        let geometry =
-                            pip_tile_geometry(idx, cols, rows, target.width, target.height);
+                    for (id, geometry) in plan {
                         match players.control(id, &PlayerAction::Tile { geometry }).await {
                             Ok(()) => ok_count += 1,
                             Err(e) => {

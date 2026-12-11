@@ -819,10 +819,43 @@ fn select_geometry_monitor(
     screen_index: Option<usize>,
 ) -> Option<MonitorHandle> {
     let monitors: Vec<MonitorHandle> = event_loop.available_monitors().collect();
-    screen_index
-        .and_then(|index| monitors.get(index).cloned())
-        .or_else(|| window.current_monitor())
-        .or_else(|| monitors.first().cloned())
+    resolve_preferred_monitor(
+        false,
+        window.current_monitor(),
+        screen_index.and_then(|index| monitors.get(index).cloned()),
+        monitors.into_iter().next(),
+    )
+}
+
+/// 実行時のフルスクリーン切替や geometry 再適用（一括整列等）向けのモニター選択。
+/// 起動時指定（`--screen`）より現在ウィンドウが表示中のモニターを優先し、
+/// 取得できない場合のみ起動時指定・先頭モニターへフォールバックする。
+fn select_current_monitor(
+    event_loop: &ActiveEventLoop,
+    window: &Window,
+    screen_index: Option<usize>,
+) -> Option<MonitorHandle> {
+    let monitors: Vec<MonitorHandle> = event_loop.available_monitors().collect();
+    resolve_preferred_monitor(
+        true,
+        window.current_monitor(),
+        screen_index.and_then(|index| monitors.get(index).cloned()),
+        monitors.into_iter().next(),
+    )
+}
+
+/// 初期配置か実行時操作かに応じて優先するモニターを選ぶ純粋ヘルパ。
+fn resolve_preferred_monitor<T>(
+    prefer_current: bool,
+    current_monitor: Option<T>,
+    configured_monitor: Option<T>,
+    fallback_monitor: Option<T>,
+) -> Option<T> {
+    if prefer_current {
+        current_monitor.or(configured_monitor).or(fallback_monitor)
+    } else {
+        configured_monitor.or(current_monitor).or(fallback_monitor)
+    }
 }
 
 fn resolve_geometry_position(spec: GeometrySpec, monitor: &MonitorHandle) -> PhysicalPosition<i32> {
@@ -1413,6 +1446,9 @@ struct PlayerWindowApp {
     /// 全画面・最大化中に保留された geometry を通常窓復帰後へ適用し、
     /// 同一文字列の再整列（Tile）も確実に再適用するため、適用済みの geometry 世代番号を記録する。
     applied_geometry_revision: Option<u64>,
+    /// 起動直後の初期配置（`--screen` 優先）が完了したか。
+    /// 完了後のフルスクリーン切替や実行時 `geometry` 再適用（整列等）は現在表示中モニターを優先する。
+    initial_placement_done: bool,
     modifiers: ModifiersState,
     timer_resolution: PlaybackTimerResolution,
     pending_resize: Option<(u32, u32)>,
@@ -1513,6 +1549,7 @@ impl PlayerWindowApp {
             applied_window_state: None,
             pending_mode_change: None,
             applied_geometry_revision: None,
+            initial_placement_done: false,
             modifiers: ModifiersState::empty(),
             timer_resolution: PlaybackTimerResolution::default(),
             pending_resize: None,
@@ -1989,6 +2026,7 @@ impl PlayerWindowApp {
                 }
             }
         }
+        self.initial_placement_done = true;
         if let Err(error) = self.initialize_graphics(&window) {
             self.window = None;
             return Err(error);
@@ -2010,7 +2048,7 @@ impl PlayerWindowApp {
         let apply_fullscreen = |window: &Window| {
             let monitor = desired
                 .fullscreen
-                .then(|| select_geometry_monitor(event_loop, window, screen_index))
+                .then(|| select_current_monitor(event_loop, window, screen_index))
                 .flatten();
             window.set_fullscreen(
                 desired
@@ -2065,8 +2103,11 @@ impl PlayerWindowApp {
             match desired.geometry.as_deref() {
                 Some(value) => {
                     if let Ok(Some(spec)) = parse_geometry(value) {
-                        let monitor =
-                            select_geometry_monitor(event_loop, &window, self.screen_index);
+                        let monitor = if self.initial_placement_done {
+                            select_current_monitor(event_loop, &window, self.screen_index)
+                        } else {
+                            select_geometry_monitor(event_loop, &window, self.screen_index)
+                        };
                         #[cfg(not(windows))]
                         {
                             self.request_programmatic_inner_size(&window, spec.width, spec.height);
@@ -2091,7 +2132,11 @@ impl PlayerWindowApp {
                         x: None,
                         y: None,
                     };
-                    let monitor = select_geometry_monitor(event_loop, &window, self.screen_index);
+                    let monitor = if self.initial_placement_done {
+                        select_current_monitor(event_loop, &window, self.screen_index)
+                    } else {
+                        select_geometry_monitor(event_loop, &window, self.screen_index)
+                    };
                     #[cfg(not(windows))]
                     self.request_programmatic_inner_size(&window, spec.width, spec.height);
                     #[cfg(windows)]
@@ -3976,5 +4021,36 @@ mod tests {
         assert!(should_apply_window_level(true, false, false));
         assert!(should_apply_window_level(true, false, true));
         assert!(should_apply_window_level(false, true, true));
+    }
+
+    #[test]
+    fn resolve_preferred_monitor_uses_current_at_runtime_and_configured_at_startup() {
+        // 起動直後の初期配置は設定モニター (--screen) を優先する
+        assert_eq!(
+            resolve_preferred_monitor(false, Some("mon1"), Some("mon2"), Some("mon0")),
+            Some("mon2")
+        );
+        assert_eq!(
+            resolve_preferred_monitor(false, Some("mon1"), None, Some("mon0")),
+            Some("mon1")
+        );
+        // 実行時操作（フルスクリーン切替・整列）は現在表示中モニターを優先する
+        assert_eq!(
+            resolve_preferred_monitor(true, Some("mon1"), Some("mon2"), Some("mon0")),
+            Some("mon1")
+        );
+        // 現在モニターが取れない場合は設定モニター→先頭モニターへフォールバックする
+        assert_eq!(
+            resolve_preferred_monitor(true, None, Some("mon2"), Some("mon0")),
+            Some("mon2")
+        );
+        assert_eq!(
+            resolve_preferred_monitor(true, None, None, Some("mon0")),
+            Some("mon0")
+        );
+        assert_eq!(
+            resolve_preferred_monitor::<&str>(true, None, None, None),
+            None
+        );
     }
 }

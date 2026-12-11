@@ -470,6 +470,16 @@ impl PlayerManager {
         player.control(action).await
     }
 
+    /// 一括整列時の現在モニター特定向けに、指定インスタンスのネイティブ窓 ID を返す。
+    /// 外部 `mpv` バックエンドや未起動窓は `None` を返す。
+    pub async fn tile_window_id(&self, instance_id: u32) -> Option<u64> {
+        let player = {
+            let players = lock(&self.players);
+            players.get(&instance_id).map(|e| e.player.clone())
+        }?;
+        player.tile_window_id().await
+    }
+
     /// `/settings` 全体画質保存を個別画質未指定インスタンスへ適用する。
     /// `explicit_format` をラッチせず全体画質をそのまま反映する（仕様決定 X）。
     pub async fn apply_global_quality(

@@ -69,6 +69,12 @@ pub trait MonitorProvider: Send + Sync {
     fn list_monitors(&self) -> Vec<crate::model::MonitorInfo> {
         Vec::new()
     }
+
+    /// 指定ネイティブ窓 ID（Windows では HWND）が現在表示中のモニター情報を返す。
+    /// 取得できない場合や非対応環境では `None` を返す。
+    fn monitor_for_window_id(&self, _window_id: u64) -> Option<crate::model::MonitorInfo> {
+        None
+    }
 }
 
 /// テストやヘッドレス実行向けの何もしない `MonitorProvider`。
