@@ -1737,11 +1737,47 @@ impl PlayerWindowApp {
         }
         match window.request_inner_size(target) {
             Some(actual) => {
-                self.pending_dar_correction = None;
+                // 同期返却後にも `WindowEvent::Resized(actual)` が配送される環境があるため、
+                // 期待寸法を保持して後続イベントでの `reference_area_px` 上書きを防ぐ。
+                self.pending_dar_correction = Some((actual.width, actual.height));
                 self.last_inner_size = Some((actual.width, actual.height));
             }
             None => {
                 self.pending_dar_correction = Some((target.width, target.height));
+            }
+        }
+    }
+
+    /// モード遷移・geometry 再適用・DAR 追従リサイズで窓位置や寸法が変わった直後に、
+    /// 残留ホバー／オーバーレイ表示を実カーソル状態と再同期する。
+    fn sync_hover_after_window_geometry_change(&mut self, window: &Window, mode_changed: bool) {
+        if !self.overlay_visible && self.last_cursor_logical.is_none() {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            let _ = mode_changed;
+            self.sync_hover_from_win32_cursor(window);
+        }
+        #[cfg(not(windows))]
+        {
+            let scale = sanitize_scale(window.scale_factor());
+            let inner = window.inner_size();
+            let win_size_logical = (
+                f64::from(inner.width) / scale,
+                f64::from(inner.height) / scale,
+            );
+            if should_clear_hover_after_geometry_change(
+                mode_changed,
+                self.last_cursor_logical,
+                win_size_logical,
+                self.pressed_button.is_some(),
+            ) {
+                self.last_cursor_logical = None;
+                self.hovered_button = None;
+                self.overlay_visible = false;
+                window.set_cursor(CursorIcon::Default);
+                self.request_overlay_repaint_if_changed();
             }
         }
     }
@@ -1857,6 +1893,7 @@ impl PlayerWindowApp {
                     height: outer_h,
                 },
             );
+            self.sync_hover_after_window_geometry_change(window, false);
             return;
         }
 
@@ -1867,6 +1904,7 @@ impl PlayerWindowApp {
         if let Some((x, y)) = target_pos {
             window.set_outer_position(PhysicalPosition::new(x, y));
         }
+        self.sync_hover_after_window_geometry_change(window, false);
     }
 
     #[cfg(windows)]
@@ -2166,6 +2204,9 @@ impl PlayerWindowApp {
             previous.ontop != desired.ontop || previous.fullscreen != desired.fullscreen;
         self.applied_window_state = Some(desired.clone());
         self.sync_actual_window_mode(&window, desired, control_revision);
+        if mode_command_changed || applied_new_geometry {
+            self.sync_hover_after_window_geometry_change(&window, mode_command_changed);
+        }
         if visual_state_changed && self.overlay_visible {
             self.request_overlay_repaint_if_changed();
         }
@@ -2704,6 +2745,60 @@ fn should_apply_window_level(
     previous_ontop != desired_ontop || (exiting_fullscreen && desired_ontop)
 }
 
+#[cfg(any(not(windows), test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NonWindowsResizeAction {
+    /// プログラム側リサイズに対する期待 `Resized` を消費完了（`reference_area_px` 不変、`last_inner_size` 更新）。
+    ConsumeProgrammatic,
+    /// 全画面・最大化・モード遷移中の `Resized` を無視（`pending_dar_correction`・`last_inner_size`・`reference_area_px` すべて不変）。
+    IgnoreModeTransition,
+    /// 映像 DAR 未確定（未ロード）時の `Resized` をそのまま受理（`reference_area_px` 不変、`last_inner_size` 更新）。
+    RecordWithoutDarCorrection,
+    /// ユーザー手動リサイズとして DAR 補正と `reference_area_px` 更新を行う。
+    ApplyUserResize,
+}
+
+#[cfg(any(not(windows), test))]
+fn decide_non_windows_resize_action(
+    pending_programmatic: Option<(u32, u32)>,
+    new_size: (u32, u32),
+    in_fullscreen_or_maximized: bool,
+    mode_change_pending: bool,
+    has_known_video_dar: bool,
+) -> NonWindowsResizeAction {
+    let matched_pending = pending_programmatic
+        .is_some_and(|exp| exp.0.abs_diff(new_size.0) <= 2 && exp.1.abs_diff(new_size.1) <= 2);
+    if matched_pending {
+        return NonWindowsResizeAction::ConsumeProgrammatic;
+    }
+    if in_fullscreen_or_maximized || mode_change_pending {
+        return NonWindowsResizeAction::IgnoreModeTransition;
+    }
+    if !has_known_video_dar {
+        return NonWindowsResizeAction::RecordWithoutDarCorrection;
+    }
+    NonWindowsResizeAction::ApplyUserResize
+}
+
+#[cfg(any(not(windows), test))]
+fn should_clear_hover_after_geometry_change(
+    mode_changed: bool,
+    last_cursor_logical: Option<(f64, f64)>,
+    win_size_logical: (f64, f64),
+    button_pressed: bool,
+) -> bool {
+    if button_pressed {
+        return false;
+    }
+    if mode_changed {
+        return true;
+    }
+    match last_cursor_logical {
+        Some(pos) => !is_pos_in_window(pos, win_size_logical) || pos.1 > TITLE_BAR_HEIGHT_LOGICAL,
+        None => true,
+    }
+}
+
 /// フルスクリーン解除後に最前面（Windows は `HWND_TOPMOST` 直接再適用）を再適用すべきか判定する。
 /// `winit 0.30` の Windows 実装は内部 `WindowFlags` 差分が空だと `SetWindowPos` を省略するため、
 /// `ontop` が既に有効なフルスクリーン解除では Win32 API での直接再適用が必要になる。
@@ -2846,17 +2941,38 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
                     #[cfg(not(windows))]
                     {
                         let state = self.link.window_control_state();
-                        let matched_pending = self.pending_dar_correction.is_some_and(|exp| {
-                            exp.0.abs_diff(size.width) <= 2 && exp.1.abs_diff(size.height) <= 2
-                        });
-                        if matched_pending {
-                            self.pending_dar_correction = None;
-                            self.last_inner_size = Some((size.width, size.height));
-                        } else {
-                            self.pending_dar_correction = None;
-                            let prev_size = self.last_inner_size;
-                            self.last_inner_size = Some((size.width, size.height));
-                            if !state.fullscreen && !state.maximized {
+                        let actual_fs_or_max = self
+                            .window
+                            .as_ref()
+                            .is_some_and(|w| w.fullscreen().is_some() || w.is_maximized());
+                        let mode_change_pending = self
+                            .pending_mode_change
+                            .is_some_and(|started| started.elapsed() < Duration::from_millis(500));
+                        let has_known_video_dar =
+                            self.current_frame.is_some() || self.last_video_dar.is_some();
+                        match decide_non_windows_resize_action(
+                            self.pending_dar_correction,
+                            (size.width, size.height),
+                            state.fullscreen || state.maximized || actual_fs_or_max,
+                            mode_change_pending,
+                            has_known_video_dar,
+                        ) {
+                            NonWindowsResizeAction::ConsumeProgrammatic => {
+                                self.pending_dar_correction = None;
+                                self.last_inner_size = Some((size.width, size.height));
+                            }
+                            NonWindowsResizeAction::IgnoreModeTransition => {
+                                // 全画面・最大化・モード遷移中は pending_dar_correction /
+                                // last_inner_size / reference_area_px を汚染しない。
+                            }
+                            NonWindowsResizeAction::RecordWithoutDarCorrection => {
+                                self.pending_dar_correction = None;
+                                self.last_inner_size = Some((size.width, size.height));
+                            }
+                            NonWindowsResizeAction::ApplyUserResize => {
+                                self.pending_dar_correction = None;
+                                let prev_size = self.last_inner_size;
+                                self.last_inner_size = Some((size.width, size.height));
                                 let dar = self.current_dar();
                                 if let Some(window) = self.window.clone() {
                                     let scale = sanitize_scale(window.scale_factor());
@@ -4052,5 +4168,70 @@ mod tests {
             resolve_preferred_monitor::<&str>(true, None, None, None),
             None
         );
+    }
+
+    #[test]
+    fn non_windows_resize_action_guards_mode_transition_programmatic_and_unloaded_dar() {
+        // 1) プログラム側リサイズ（Some(actual) 同期返却含む）の期待寸法一致は reference_area_px を変えず消費
+        assert_eq!(
+            decide_non_windows_resize_action(Some((270, 480)), (270, 480), false, false, true),
+            NonWindowsResizeAction::ConsumeProgrammatic
+        );
+        // モード遷移中であっても、期待したプログラム側復帰寸法に一致すれば消費して last_inner_size を同期する
+        assert_eq!(
+            decide_non_windows_resize_action(Some((270, 480)), (271, 480), false, true, true),
+            NonWindowsResizeAction::ConsumeProgrammatic
+        );
+        // 2) OS/WM 主導の全画面・最大化やモード遷移中の中間 Resized は無視して reference_area_px を守る
+        assert_eq!(
+            decide_non_windows_resize_action(None, (1920, 1080), true, false, true),
+            NonWindowsResizeAction::IgnoreModeTransition
+        );
+        assert_eq!(
+            decide_non_windows_resize_action(Some((270, 480)), (480, 270), false, true, true),
+            NonWindowsResizeAction::IgnoreModeTransition
+        );
+        // 3) 映像未ロード（DAR 未確定）時は非 16:9 初期 geometry を仮 16:9 へ強制変形しない
+        assert_eq!(
+            decide_non_windows_resize_action(None, (360, 640), false, false, false),
+            NonWindowsResizeAction::RecordWithoutDarCorrection
+        );
+        // 4) 通常時のユーザー手動リサイズのみ DAR 補正＋reference_area_px 更新へ進む
+        assert_eq!(
+            decide_non_windows_resize_action(None, (640, 270), false, false, true),
+            NonWindowsResizeAction::ApplyUserResize
+        );
+    }
+
+    #[test]
+    fn hover_clear_after_geometry_change_handles_mode_and_bounds() {
+        // モード遷移（フルスクリーン突入・解除）は押下中でなければ即クリア
+        assert!(should_clear_hover_after_geometry_change(
+            true,
+            Some((460.0, 18.0)),
+            (480.0, 270.0),
+            false,
+        ));
+        // ボタン押下ホールド中はクリアしない
+        assert!(!should_clear_hover_after_geometry_change(
+            true,
+            Some((460.0, 18.0)),
+            (480.0, 270.0),
+            true,
+        ));
+        // DAR 縮小で旧カーソルが新クライアント幅外へ出たらクリア
+        assert!(should_clear_hover_after_geometry_change(
+            false,
+            Some((460.0, 18.0)),
+            (270.0, 480.0),
+            false,
+        ));
+        // DAR 縮小後も上端 36 px 帯内に残っていれば維持
+        assert!(!should_clear_hover_after_geometry_change(
+            false,
+            Some((120.0, 18.0)),
+            (270.0, 480.0),
+            false,
+        ));
     }
 }
