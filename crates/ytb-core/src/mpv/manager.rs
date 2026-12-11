@@ -495,6 +495,21 @@ impl PlayerManager {
         }
     }
 
+    /// `/settings` 全体画質保存を個別画質未指定インスタンスへ適用する。
+    /// `explicit_format` をラッチせず PiP 専用画質設定を尊重する（仕様決定 X）。
+    pub async fn apply_global_quality(
+        &self,
+        instance_id: u32,
+        format: &str,
+    ) -> Result<(), MpvError> {
+        let player = {
+            let players = lock(&self.players);
+            players.get(&instance_id).map(|e| e.player.clone())
+        };
+        let player = player.ok_or(MpvError::NoSuchInstance(instance_id))?;
+        player.apply_global_quality(format).await
+    }
+
     /// `isolated_perf` 用: 指定インスタンスの `file-loaded` 到達回数監視チャネルを購読する。
     pub fn subscribe_file_loaded(&self, instance_id: u32) -> Option<watch::Receiver<u64>> {
         lock(&self.players)

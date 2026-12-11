@@ -53,14 +53,7 @@ pub(super) async fn event_pump(player: Arc<MpvPlayer>, mut rx: mpsc::Receiver<Ip
     while let Some(ev) = rx.recv().await {
         match ev {
             IpcEvent::PropertyChange { name, data, .. } => {
-                // --keep-open=yes では EOF で end-file が発生せず mpv が pause で残るため、
-                // observe 済みの eof-reached を終端（reason=eof）として扱う
-                if name == "eof-reached"
-                    && data.as_bool().unwrap_or(false)
-                    && player.terminal.on_eof()
-                {
-                    let _ = player.ended_tx.send(EndedSignal::eof_kept_open());
-                }
+                let eof_reached_now = name == "eof-reached" && data.as_bool().unwrap_or(false);
                 // フルスクリーン状態の追従（FR-103、仕様決定 EJ）。
                 // フルスクリーン中にアスペクト比変化で抑止された PiP 再適用があれば、
                 // フルスクリーン解除時（true -> false）に遅延再適用する
@@ -93,6 +86,12 @@ pub(super) async fn event_pump(player: Arc<MpvPlayer>, mut rx: mpsc::Receiver<Ip
                     None
                 };
                 player.apply_property(&name, data);
+                // --keep-open=yes では EOF で end-file が発生せず mpv が pause で残るため、
+                // observe 済みの eof-reached を終端（reason=eof）として扱う。
+                // 先に apply_property で eof_reached=true / Ended 状態を確定してから終端監視タスクへ通知する。
+                if eof_reached_now && player.terminal.on_eof() {
+                    let _ = player.ended_tx.send(EndedSignal::eof_kept_open());
+                }
                 if let Some(pos) = pos {
                     sponsor_check(&player, pos);
                 }

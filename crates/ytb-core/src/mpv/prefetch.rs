@@ -100,6 +100,8 @@ pub(crate) struct IpcManifestPayload {
     pub(crate) duration_seconds: Option<f64>,
     pub(crate) subtitles: Vec<IpcManifestSubtitleSource>,
     pub(crate) title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) source_url: Option<String>,
 }
 
 /// 先読み完了済みのマニフェストと有効期限。
@@ -445,6 +447,52 @@ impl PrefetchController {
         };
     }
 
+    /// `/settings` の全体画質保存適用時: 個別画質未指定インスタンス向けの実効画質式を返す。
+    /// PiP 中に `pip.quality.format` が設定されていれば全体画質で上書きせず PiP 側を尊重する。
+    pub(crate) fn resolve_global_quality_for_instance(
+        &self,
+        global_format: &str,
+        is_pip: bool,
+    ) -> String {
+        let trimmed = global_format.trim();
+        let fallback_global = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        if let Some(ctx) = &self.ctx {
+            let pip_fmt = ctx
+                .db
+                .setting_get(crate::yt::SETTING_PIP_QUALITY_FORMAT)
+                .ok()
+                .flatten();
+            crate::yt::resolve_launch_format(None, is_pip, pip_fmt, fallback_global)
+                .unwrap_or_else(|| DEFAULT_YTDL_FORMAT.to_string())
+        } else {
+            fallback_global.unwrap_or_else(|| DEFAULT_YTDL_FORMAT.to_string())
+        }
+    }
+
+    /// `--keep-open=yes` EOF の `take_next_for_end` で次項目を取り出した直後から
+    /// `continue_video` が `take_or_await_for_load` へ入るまでの間に、並行スレッドの
+    /// `pause=true` や `eof-reached=true` で一致 `InFlight` が横取りキャンセルされるのを防ぐ。
+    pub(crate) fn protect_in_flight_for_continue(&self, video_id: &str) {
+        if self.backend != PlayerBackend::YtbPlayer {
+            return;
+        }
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let PrefetchSlot::InFlight {
+            ref key,
+            ref mut coalescing,
+            ..
+        } = *slot
+        {
+            if key.video_id == video_id {
+                *coalescing = true;
+            }
+        }
+    }
+
     /// 一時停止遷移時: 進行中タスクだけを即時キャンセルし、`Ready` は有効期限内なら温存する。
     pub(crate) fn cancel_in_flight_on_pause(&self) {
         if self.backend != PlayerBackend::YtbPlayer {
@@ -754,14 +802,17 @@ fn validate_stream_url(url: &str, allow_http_for_test: bool) -> Result<(), Prefe
     Ok(())
 }
 
-/// HTTP ヘッダ名・値に制御文字（`\r`, `\n`, `\0` 等）や不正なヘッダ名文字（`:`・空白）が
-/// 含まれていないことを検証する（`ytb-player` 側検証契約と一致させる）。
+/// RFC 7230 `tchar`（`ytb-player/src/subtitle.rs::is_valid_header` と同一契約）。
+fn is_http_header_tchar(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
+}
+
+/// HTTP ヘッダ名が RFC 7230 `tchar` のみで構成され、ヘッダ値に制御文字（`\r`, `\n`, `\0` 等）が
+/// 含まれていないことを検証する（`ytb-player` 側検証契約および `subtitle.rs` と一致させる）。
 fn validate_headers(headers: &BTreeMap<String, String>) -> Result<(), PrefetchError> {
     for (name, value) in headers {
         if name.is_empty()
-            || name
-                .chars()
-                .any(|ch| ch.is_control() || ch == ':' || ch.is_whitespace())
+            || !name.bytes().all(is_http_header_tchar)
             || value.chars().any(char::is_control)
         {
             return Err(PrefetchError::SecurityRejected(
@@ -843,6 +894,7 @@ fn subtitle_lang_priority(language: &str) -> u8 {
 fn collect_normalized_subtitles(
     manual: &BTreeMap<String, Vec<RawYtDlpSubtitle>>,
     automatic: &BTreeMap<String, Vec<RawYtDlpSubtitle>>,
+    fallback_headers: &BTreeMap<String, String>,
     allow_http_for_test: bool,
 ) -> Vec<IpcManifestSubtitleSource> {
     let mut seen: HashSet<(String, bool)> = HashSet::new();
@@ -869,7 +921,14 @@ fn collect_normalized_subtitles(
                 if validate_stream_url(url, allow_http_for_test).is_err() {
                     continue;
                 }
-                if validate_headers(&entry.http_headers).is_err() {
+                let mut merged_headers = fallback_headers.clone();
+                merged_headers.extend(
+                    entry
+                        .http_headers
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone())),
+                );
+                if validate_headers(&merged_headers).is_err() {
                     continue;
                 }
                 seen.insert(dedup_key.clone());
@@ -878,7 +937,7 @@ fn collect_normalized_subtitles(
                     language: language.clone(),
                     extension: "vtt".to_string(),
                     automatic: is_auto,
-                    headers: entry.http_headers.clone(),
+                    headers: merged_headers,
                 });
                 break;
             }
@@ -1017,8 +1076,12 @@ pub(crate) fn parse_ytdlp_manifest_bytes(
     })?;
 
     let duration_seconds = raw.duration.filter(|d| d.is_finite() && *d >= 0.0);
-    let subtitles =
-        collect_normalized_subtitles(&raw.subtitles, &raw.automatic_captions, allow_http_for_test);
+    let subtitles = collect_normalized_subtitles(
+        &raw.subtitles,
+        &raw.automatic_captions,
+        &raw.http_headers,
+        allow_http_for_test,
+    );
     let ttl = compute_prefetch_ttl(
         &video.url,
         audio.as_ref().map(|a| a.url.as_str()),
@@ -1033,6 +1096,7 @@ pub(crate) fn parse_ytdlp_manifest_bytes(
             duration_seconds,
             subtitles,
             title: raw.title,
+            source_url: None,
         },
         expires_at,
     })
@@ -1043,6 +1107,7 @@ pub(crate) fn parse_ytdlp_manifest_bytes(
 pub(crate) fn build_load_manifest_command(
     manifest: &IpcManifestPayload,
     start_sec: f64,
+    source_url: Option<&str>,
 ) -> Option<Vec<Value>> {
     let start_opt = if start_sec.is_finite() && start_sec > 0.0 {
         Some(json!({ "start": format!("{start_sec}") }))
@@ -1051,6 +1116,9 @@ pub(crate) fn build_load_manifest_command(
     };
 
     let mut candidate = manifest.clone();
+    if candidate.source_url.is_none() {
+        candidate.source_url = source_url.map(str::to_string);
+    }
     for cap in [MAX_IPC_MANIFEST_SUBTITLE_TRACKS, 64, 0] {
         if candidate.subtitles.len() > cap {
             candidate.subtitles.truncate(cap);
@@ -1385,9 +1453,18 @@ mod tests {
             duration_seconds: Some(120.0),
             subtitles,
             title: "Oversized Subtitles".to_string(),
+            source_url: None,
         };
-        let cmd = build_load_manifest_command(&manifest, 15.5)
-            .expect("字幕段階縮小で 256 KiB 未満に収まること");
+        let cmd = build_load_manifest_command(
+            &manifest,
+            15.5,
+            Some("https://www.youtube.com/watch?v=test"),
+        )
+        .expect("字幕段階縮小で 256 KiB 未満に収まること");
+        assert_eq!(
+            cmd[1]["source_url"],
+            json!("https://www.youtube.com/watch?v=test")
+        );
         let serialized = serde_json::to_string(&cmd).unwrap();
         assert!(serialized.len() + IPC_ENVELOPE_OVERHEAD_BYTES < MAX_IPC_LINE_BYTES);
         assert_eq!(cmd[3], json!({ "start": "15.5" }));
@@ -1413,8 +1490,9 @@ mod tests {
             duration_seconds: None,
             subtitles: Vec::new(),
             title: String::new(),
+            source_url: None,
         };
-        assert!(build_load_manifest_command(&huge_manifest, 0.0).is_none());
+        assert!(build_load_manifest_command(&huge_manifest, 0.0, None).is_none());
     }
 
     #[test]
@@ -1480,6 +1558,7 @@ mod tests {
                 duration_seconds: Some(120.0),
                 subtitles: Vec::new(),
                 title: "Test".to_string(),
+                source_url: None,
             },
             expires_at,
         }
@@ -1720,7 +1799,7 @@ mod tests {
             .unwrap()
             .expect("InFlight 完了に合流してマニフェストを受け取れること");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        let cmd = build_load_manifest_command(&entry.manifest, 42.5).expect("cmd built");
+        let cmd = build_load_manifest_command(&entry.manifest, 42.5, None).expect("cmd built");
         assert_eq!(cmd[0], json!("load-manifest"));
         assert_eq!(cmd[2], json!("replace"));
         assert_eq!(cmd[3], json!({ "start": "42.5" }));
@@ -1819,5 +1898,77 @@ mod tests {
             "https://rr1---sn-test.googlevideo.com/VID_COAL"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn subtitles_inherit_top_level_headers_and_reject_non_tchar_header_names() {
+        let now = Instant::now();
+        let bytes = serde_json::to_vec(&json!({
+            "title": "Sub Headers",
+            "duration": 60.0,
+            "http_headers": {
+                "User-Agent": "Mozilla/5.0 Test",
+                "Accept-Language": "ja,en;q=0.9"
+            },
+            "url": "https://rr1---sn-test.googlevideo.com/v.mp4?expire=1700001000",
+            "vcodec": "av01",
+            "acodec": "opus",
+            "subtitles": {
+                "ja": [{
+                    "ext": "vtt",
+                    "url": "https://www.youtube.com/api/timedtext?v=abc&lang=ja"
+                }],
+                "en": [{
+                    "ext": "vtt",
+                    "url": "https://www.youtube.com/api/timedtext?v=abc&lang=en",
+                    "http_headers": {
+                        "Accept-Language": "en-US"
+                    }
+                }],
+                "fr": [{
+                    "ext": "vtt",
+                    "url": "https://www.youtube.com/api/timedtext?v=abc&lang=fr",
+                    "http_headers": {
+                        "Bad(Header)": "x"
+                    }
+                }]
+            }
+        }))
+        .unwrap();
+        let parsed = parse_ytdlp_manifest_bytes(&bytes, 1_700_000_000, now, false).unwrap();
+        // `fr` は非 tchar ヘッダ名 `Bad(Header)` を含むため除外されること
+        assert_eq!(parsed.manifest.subtitles.len(), 2);
+        let ja = &parsed.manifest.subtitles[0];
+        assert_eq!(ja.language, "ja");
+        assert_eq!(
+            ja.headers.get("User-Agent").map(String::as_str),
+            Some("Mozilla/5.0 Test")
+        );
+        assert_eq!(
+            ja.headers.get("Accept-Language").map(String::as_str),
+            Some("ja,en;q=0.9")
+        );
+        let en = &parsed.manifest.subtitles[1];
+        assert_eq!(en.language, "en");
+        assert_eq!(
+            en.headers.get("User-Agent").map(String::as_str),
+            Some("Mozilla/5.0 Test")
+        );
+        assert_eq!(
+            en.headers.get("Accept-Language").map(String::as_str),
+            Some("en-US")
+        );
+
+        // ストリーム本体側も非 tchar ヘッダ名（`/` や `(` 等）を拒否すること
+        let bad_stream = serde_json::to_vec(&json!({
+            "title": "Bad Header",
+            "url": "https://rr1---sn-test.googlevideo.com/v.mp4",
+            "http_headers": { "X/Bad": "1" }
+        }))
+        .unwrap();
+        assert!(matches!(
+            parse_ytdlp_manifest_bytes(&bad_stream, 1_700_000_000, now, false),
+            Err(PrefetchError::SecurityRejected(_))
+        ));
     }
 }

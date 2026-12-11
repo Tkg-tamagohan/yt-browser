@@ -133,6 +133,8 @@ struct IpcStreamManifest {
     subtitles: Vec<IpcSubtitleSource>,
     #[serde(default)]
     title: String,
+    #[serde(default)]
+    source_url: Option<String>,
 }
 
 fn ipc_source_to_stream_source(source: IpcStreamSource) -> StreamSource {
@@ -177,8 +179,26 @@ fn parse_ipc_stream_manifest(value: &Value) -> Result<StreamManifest, String> {
     {
         return Err("duration_seconds は 0 以上の有限値である必要があります".to_string());
     }
+    let validated_source_url = match parsed
+        .source_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+    {
+        Some(url) => {
+            if !(url.starts_with("https://") || url.starts_with("http://"))
+                || url.chars().any(char::is_control)
+            {
+                return Err(
+                    "source_url は制御文字を含まない http/https である必要があります".to_string(),
+                );
+            }
+            Some(url.to_string())
+        }
+        None => None,
+    };
     let manifest = StreamManifest {
-        original_url: parsed.video.url.clone(),
+        original_url: validated_source_url.unwrap_or_else(|| parsed.video.url.clone()),
         title: parsed.title,
         duration_seconds: parsed.duration_seconds.unwrap_or(0.0),
         format_expression: String::new(),
@@ -842,6 +862,12 @@ impl PlayerSession {
                 return outcome(CommandResponse::invalid_parameter(request_id));
             }
         };
+        if should_resolve_with_ytdl(&manifest.original_url, self.ytdl_options.enabled) {
+            let mut core = self.core.lock().expect("session core poisoned");
+            if core.generation == generation {
+                core.source_url = Some(manifest.original_url.clone());
+            }
+        }
         let resume_paused = self.core.lock().expect("session core poisoned").pause;
         self.spawn_manifest_load(generation, manifest, start, resume_paused);
         outcome(CommandResponse::success(None, request_id))
@@ -1053,6 +1079,9 @@ impl PlayerSession {
                     return;
                 }
             }
+        } else {
+            // 音声なし動画への遷移では、前動画から遷移温存していたアイドル音声出力ストリームを解放する。
+            self.sink.release_idle_stream();
         }
         let video = media.video;
         let video_shared = video.as_ref().map(|handle| handle.shared());
@@ -1060,12 +1089,16 @@ impl PlayerSession {
         {
             let mut core = self.core.lock().expect("session core poisoned");
             if core.generation != generation {
+                let release_idle = core.sink_handle.is_none() && core.active_load_cancel.is_none();
                 drop(core);
                 if let Some(playback) = &playback {
                     playback.request_stop();
                 }
                 if let Some(handle) = sink_handle.as_mut() {
                     handle.stop_and_join();
+                }
+                if release_idle {
+                    self.sink.release_idle_stream();
                 }
                 if let Some(video) = video {
                     video.stop();
@@ -5378,5 +5411,129 @@ mod tests {
             },
         );
         assert_eq!(bad_mode.response.error, "invalid parameter");
+    }
+
+    #[test]
+    fn load_manifest_preserves_source_url_for_mid_playback_403_retry() {
+        let ytdl_options = YtdlOptions {
+            enabled: true,
+            ..YtdlOptions::default()
+        };
+        let session = PlayerSession::new_with_ytdl(
+            Arc::new(NullAudioSink::new()),
+            true,
+            100.0,
+            1.0,
+            "auto".to_string(),
+            ytdl_options,
+        );
+        let manifest_val = serde_json::json!({
+            "video": {"url": "https://rr1---sn-test.googlevideo.com/videoplayback?itag=137", "headers": {}},
+            "source_url": "https://www.youtube.com/watch?v=aqz-KE-bpKQ"
+        });
+        let manifest = parse_ipc_stream_manifest(&manifest_val).expect("source_url accepted");
+        assert_eq!(
+            manifest.original_url,
+            "https://www.youtube.com/watch?v=aqz-KE-bpKQ"
+        );
+
+        let (_, generation) = session.stop_current_playback_for_load("load-manifest");
+        let spec = crate::model::AudioSpec::null_default();
+        let buffer = Arc::new(crate::model::StreamingPcmBuffer::new(spec, 10.0));
+        let track = AudioTrack {
+            spec,
+            samples: Vec::new(),
+            duration: 10.0,
+            title: "stream".to_string(),
+        };
+        let playback = PlaybackShared::new_streaming(
+            track,
+            PlaybackControl::new(false, 100.0),
+            0.0,
+            Arc::clone(&buffer),
+        );
+        {
+            let mut core = session.core.lock().expect("core lock");
+            assert_eq!(core.generation, generation);
+            if should_resolve_with_ytdl(&manifest.original_url, session.ytdl_options.enabled) {
+                core.source_url = Some(manifest.original_url.clone());
+            }
+            core.playback = Some(playback);
+            core.duration = Some(10.0);
+        }
+        // 再生途中の HTTP 403 ストリームエラーを注入し、RetryFailedStream が発火することを検証する。
+        buffer.set_error("HTTP error 403 Forbidden".to_string());
+        let action = session
+            .step_position_notifier()
+            .expect("retry action expected");
+        match action {
+            PositionNotifierAction::RetryFailedStream { url, .. } => {
+                assert_eq!(url, "https://www.youtube.com/watch?v=aqz-KE-bpKQ");
+            }
+            _ => panic!("expected RetryFailedStream"),
+        }
+
+        // 不正な制御文字入り source_url は拒否されること
+        let bad_source = serde_json::json!({
+            "video": {"url": "https://example.com/a.mp4", "headers": {}},
+            "source_url": "https://www.youtube.com/watch?v=abc\r\nInjected"
+        });
+        assert!(parse_ipc_stream_manifest(&bad_source).is_err());
+    }
+
+    #[test]
+    fn finish_media_load_without_audio_releases_idle_sink_stream() {
+        struct CountingIdleSink {
+            inner: NullAudioSink,
+            release_calls: AtomicUsize,
+        }
+        impl AudioSink for CountingIdleSink {
+            fn spec(&self) -> crate::model::AudioSpec {
+                self.inner.spec()
+            }
+            fn start(
+                &self,
+                playback: Arc<PlaybackShared>,
+                on_eof: Box<dyn Fn(u64) + Send>,
+            ) -> Result<AudioSinkHandle, YtbError> {
+                self.inner.start(playback, on_eof)
+            }
+            fn release_idle_stream(&self) {
+                self.release_calls.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let sink = Arc::new(CountingIdleSink {
+            inner: NullAudioSink::new(),
+            release_calls: AtomicUsize::new(0),
+        });
+        let session = PlayerSession::new(sink.clone(), true, 100.0, 1.0, "auto".to_string());
+        let spec = session.sink.spec();
+        let (_, generation) = session.stop_current_playback_for_load("https://example.com/v1.mp4");
+        let track = AudioTrack {
+            spec,
+            samples: vec![0.0_f32; 4800],
+            duration: 0.05,
+            title: "v1".to_string(),
+        };
+        session.finish_load(generation, track, 0.0);
+        assert_eq!(sink.release_calls.load(Ordering::SeqCst), 0);
+
+        // 次動画へ音声なしで遷移した際に release_idle_stream() が呼ばれること
+        let (_, next_gen) = session.stop_current_playback_for_load("https://example.com/v2.mp4");
+        session.finish_media_load(
+            next_gen,
+            LoadedMedia {
+                audio_track: None,
+                streaming_audio: None,
+                video: None,
+                duration: 10.0,
+                title: "silent-video".to_string(),
+                subtitles: Vec::new(),
+            },
+            0.0,
+            false,
+            Vec::new(),
+        );
+        assert_eq!(sink.release_calls.load(Ordering::SeqCst), 1);
     }
 }

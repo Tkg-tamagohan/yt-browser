@@ -220,6 +220,9 @@ pub async fn data_import(
     players
         .set_pip_fit_all(crate::mpv::pip_fit_aspect_enabled(outcome.pip_fit_raw))
         .await;
+    // インポートで画質・PO Token・yt-dlp パス・タイムアウト等が更新され得るため、
+    // 稼働中インスタンスの旧条件先読みを即時破棄して再評価する。
+    players.refresh_prefetch_all();
     for (key, after) in outcome.changed {
         let value = mask_setting_event_value(&key, after.unwrap_or_default());
         emit_event(sink, "settings://changed", &SettingChanged { key, value });

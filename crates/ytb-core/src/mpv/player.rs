@@ -909,7 +909,11 @@ impl MpvPlayer {
         reason: &str,
         ended_video_id: &str,
     ) -> Option<QueueArmItem> {
-        lock(&self.armed).take_next_for_end(reason, ended_video_id)
+        let next = lock(&self.armed).take_next_for_end(reason, ended_video_id)?;
+        // ポップ直後から `continue_video` が `take_or_await_for_load` へ入るまでの間に、
+        // 並行する `pause=true` 等が一致 `InFlight` を横取りキャンセルしないよう先行保護する。
+        self.prefetch.protect_in_flight_for_continue(&next.video_id);
+        Some(next)
     }
 
     /// `close_on_eof=off` の eof 終端でインスタンスを残すときに呼ぶ
@@ -1453,7 +1457,9 @@ impl MpvPlayer {
             self.prefetch
                 .take_or_await_for_load(&target_key)
                 .await
-                .and_then(|entry| build_load_manifest_command(&entry.manifest, start_sec))
+                .and_then(|entry| {
+                    build_load_manifest_command(&entry.manifest, start_sec, Some(&url))
+                })
         } else {
             None
         };
@@ -1474,10 +1480,16 @@ impl MpvPlayer {
                 *lock(&self.play_requested_at) =
                     Some((LoadMeasureKind::QueueSwitch("load-manifest"), started));
             }
-            let mut batch = vec![
-                load_manifest_cmd,
-                vec![json!("set_property"), json!("pause"), json!(false)],
-            ];
+            // 再生途中の HTTP 403 ワーカー内再解決でも最新の画質式・PO Token が使われるよう
+            // 差分があれば同一バッチの先頭へ同期コマンドを積む（未変更時は 0 件で往復増なし）。
+            let sync_cmds = self
+                .build_worker_ytdl_sync_commands(&params.ytdl_format, params.po_token.as_deref());
+            let sync_len = sync_cmds.len();
+            let mut batch = sync_cmds;
+            let load_idx = batch.len();
+            batch.push(load_manifest_cmd);
+            let pause_idx = batch.len();
+            batch.push(vec![json!("set_property"), json!("pause"), json!(false)]);
             let fs_idx = if reassert_fs {
                 let idx = batch.len();
                 batch.push(vec![
@@ -1503,7 +1515,13 @@ impl MpvPlayer {
                     return Err(MpvError::Ipc(e));
                 }
             };
-            if let Some(Err(e)) = results.first() {
+            if sync_len > 0
+                && results.len() >= sync_len
+                && results[..sync_len].iter().all(Result::is_ok)
+            {
+                self.record_worker_ytdl_applied(&params.ytdl_format, params.po_token.as_deref());
+            }
+            if let Some(Err(e)) = results.get(load_idx) {
                 if matches!(e, IpcError::Mpv(_)) {
                     // `ytb-player` の `handle_load_manifest` がマニフェスト検証で `invalid parameter` を
                     // 返した経路では、ワーカー側が既に `end-file("stop")` と `fail_load`（`end-file("error")`）
@@ -1523,7 +1541,7 @@ impl MpvPlayer {
                     return Err(MpvError::Ipc(clone_ipc_error(e)));
                 }
             }
-            if let Some(Err(e)) = results.get(1) {
+            if let Some(Err(e)) = results.get(pause_idx) {
                 return Err(MpvError::Ipc(clone_ipc_error(e)));
             }
             if let Some(idx) = fs_idx {
@@ -1720,44 +1738,8 @@ impl MpvPlayer {
                     .await?;
             }
             PlayerAction::Quality { format } => {
-                // 画質式を差し替え、現在位置を保持してリロードする（設計書 §4.3）
-                let _switch = self.video_switch_op.lock().await;
-                self.current_file_loaded.store(false, Ordering::Release);
-                *lock(&self.explicit_format) = Some(format.clone());
-                self.reevaluate_prefetch();
-                self.ipc
-                    .read()
-                    .await
-                    .command(vec![
-                        json!("set_property"),
-                        json!("ytdl-format"),
-                        json!(format),
-                    ])
-                    .await?;
-                *lock(&self.applied_ytdl_format) = format.clone();
-                let pos = self.snapshot().position;
-                let url = format!("https://www.youtube.com/watch?v={}", self.video_id());
-                // 未アンロード時だけ replace 予約を張り、既に end-file(error) 済みの場合は
-                // ended_reason のみ解除して新ロードの失敗が飲み込まれるのを防ぐ（FR-95）
-                let armed_replace = self.terminal.prepare_replace();
-                let options = json!({ "start": format!("{}", pos) });
-                self.clear_load_requested_at();
-                self.arm_load(&url, options.clone());
-                if let Err(e) = loadfile_replace(&*self.ipc.read().await, &url, options).await {
-                    self.terminal.cancel_prepared_replace(armed_replace);
-                    self.end_loading();
-                    return Err(MpvError::Ipc(e));
-                }
-                // 適用済みの画質式を反映し、EOF 後の Ended 状態から再読み込みする場合のみ Idle へ戻す
-                // （一時停止中の画質変更で Paused が Idle に上書きされて残るのを防ぐ）
-                {
-                    let mut st = lock(&self.state);
-                    st.format = format.clone();
-                    if st.state == PlayStatus::Ended {
-                        st.state = PlayStatus::Idle;
-                    }
-                }
-                self.notify_state_dirty();
+                // プレイヤーカード上の明示画質変更: `explicit_format` を設定して現在位置でリロードする
+                self.reload_with_quality(format, true).await?;
             }
             PlayerAction::FrameStep => {
                 // コマ送りは wheel.lua の無音化ラッパへ委譲する（FR-22、仕様決定 AO）。
@@ -1826,6 +1808,69 @@ impl MpvPlayer {
                 self.focus_window().await?;
             }
         }
+        Ok(())
+    }
+
+    /// `/settings` の全体画質保存を個別画質未指定インスタンスへ適用する（仕様決定 X）。
+    /// `explicit_format` をラッチせず（`None` のまま維持）、PiP 中に `pip.quality.format` が
+    /// 有効なインスタンスは PiP 画質を尊重して不要な上書きリロードを避ける。
+    pub(crate) async fn apply_global_quality(&self, global_format: &str) -> Result<(), MpvError> {
+        let is_pip = lock(&self.state).pip;
+        let effective = self
+            .prefetch
+            .resolve_global_quality_for_instance(global_format, is_pip);
+        if is_pip && *lock(&self.applied_ytdl_format) == effective {
+            self.reevaluate_prefetch();
+            return Ok(());
+        }
+        self.reload_with_quality(&effective, false).await
+    }
+
+    async fn reload_with_quality(
+        &self,
+        format: &str,
+        mark_explicit_override: bool,
+    ) -> Result<(), MpvError> {
+        // 画質式を差し替え、現在位置を保持してリロードする（設計書 §4.3）
+        let _switch = self.video_switch_op.lock().await;
+        self.current_file_loaded.store(false, Ordering::Release);
+        if mark_explicit_override {
+            *lock(&self.explicit_format) = Some(format.to_string());
+        }
+        self.reevaluate_prefetch();
+        self.ipc
+            .read()
+            .await
+            .command(vec![
+                json!("set_property"),
+                json!("ytdl-format"),
+                json!(format),
+            ])
+            .await?;
+        *lock(&self.applied_ytdl_format) = format.to_string();
+        let pos = self.snapshot().position;
+        let url = format!("https://www.youtube.com/watch?v={}", self.video_id());
+        // 未アンロード時だけ replace 予約を張り、既に end-file(error) 済みの場合は
+        // ended_reason のみ解除して新ロードの失敗が飲み込まれるのを防ぐ（FR-95）
+        let armed_replace = self.terminal.prepare_replace();
+        let options = json!({ "start": format!("{}", pos) });
+        self.clear_load_requested_at();
+        self.arm_load(&url, options.clone());
+        if let Err(e) = loadfile_replace(&*self.ipc.read().await, &url, options).await {
+            self.terminal.cancel_prepared_replace(armed_replace);
+            self.end_loading();
+            return Err(MpvError::Ipc(e));
+        }
+        // 適用済みの画質式を反映し、EOF 後の Ended 状態から再読み込みする場合のみ Idle へ戻す
+        // （一時停止中の画質変更で Paused が Idle に上書きされて残るのを防ぐ）
+        {
+            let mut st = lock(&self.state);
+            st.format = format.to_string();
+            if st.state == PlayStatus::Ended {
+                st.state = PlayStatus::Idle;
+            }
+        }
+        self.notify_state_dirty();
         Ok(())
     }
 

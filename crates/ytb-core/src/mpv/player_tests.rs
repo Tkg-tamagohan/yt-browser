@@ -1409,6 +1409,7 @@ async fn v42_e2e_inflight_coalesce_resume_and_403_zero_wait_loadfile_fallback() 
                         duration_seconds: Some(120.0),
                         subtitles: Vec::new(),
                         title: "Next".to_string(),
+                        source_url: None,
                     },
                     expires_at: Instant::now() + Duration::from_secs(600),
                 })
@@ -1603,6 +1604,7 @@ async fn v42_e2e_eof_keep_open_preserves_inflight_for_continue_video_coalescing(
                         duration_seconds: Some(60.0),
                         subtitles: Vec::new(),
                         title: "Next".to_string(),
+                        source_url: None,
                     },
                     expires_at: Instant::now() + Duration::from_secs(600),
                 })
@@ -1637,15 +1639,14 @@ async fn v42_e2e_eof_keep_open_preserves_inflight_for_continue_video_coalescing(
     .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-    // 実機 ytb-player の keep-open EOF 順序（eof-reached=true -> pause=true）を送出
+    // 実機マルチスレッド Tokio の最悪競合順序を再現:
+    // 1. eof-reached=true 到着 -> ended_rx で即起床 -> sleep なしで take_next_for_end が VID_B をポップ
+    // 2. continue_video 到達前に pause=true が到着（armed.peek_next() は既に None）
+    // 3. それでも先行保護により InFlight(VID_B) が生存し、continue_video が load-manifest へ合流する
     push_tx
         .send(
             json!({"event":"property-change","id":1,"name":"eof-reached","data":true}).to_string(),
         )
-        .await
-        .unwrap();
-    push_tx
-        .send(json!({"event":"property-change","id":2,"name":"pause","data":true}).to_string())
         .await
         .unwrap();
     let sig = tokio::time::timeout(Duration::from_secs(2), ended_rx.recv())
@@ -1654,13 +1655,18 @@ async fn v42_e2e_eof_keep_open_preserves_inflight_for_continue_video_coalescing(
         .unwrap();
     assert_eq!(sig.reason, "eof");
     assert!(sig.kept_open);
-    // pause=true 到着まで少し待ってから continue_video を開始する
-    tokio::time::sleep(Duration::from_millis(20)).await;
 
     let next = player
         .take_next_for_end(&sig.reason, "VID_A")
         .expect("次項目が取り出せること");
     assert_eq!(next.video_id, "VID_B");
+
+    // 武装キューが空になった後に pause=true が到着しても、合流予定の InFlight を潰さないこと
+    push_tx
+        .send(json!({"event":"property-change","id":2,"name":"pause","data":true}).to_string())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
 
     let continue_task = {
         let p = Arc::clone(&player);
@@ -1683,9 +1689,13 @@ async fn v42_e2e_eof_keep_open_preserves_inflight_for_continue_video_coalescing(
 
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let cmds = received.lock().unwrap().clone();
-    assert!(
-        cmds.iter().any(|c| c[0] == "load-manifest"),
-        "EOF 後の continue_video が InFlight へ合流して load-manifest を送出すること: {cmds:?}"
+    let manifest_cmd = cmds
+        .iter()
+        .find(|c| c[0] == "load-manifest")
+        .expect("EOF 後の continue_video が InFlight へ合流して load-manifest を送出すること");
+    assert_eq!(
+        manifest_cmd[1]["source_url"],
+        json!("https://www.youtube.com/watch?v=VID_B")
     );
     assert!(
         cmds.iter().all(|c| c[0] != "loadfile"),
@@ -1723,6 +1733,7 @@ async fn v42_e2e_sync_invalid_parameter_on_load_manifest_recovers_via_loadfile_f
                     duration_seconds: Some(60.0),
                     subtitles: Vec::new(),
                     title: "Rejected".to_string(),
+                    source_url: None,
                 },
                 expires_at: Instant::now() + Duration::from_secs(600),
             })
@@ -1791,6 +1802,153 @@ async fn v42_e2e_sync_invalid_parameter_on_load_manifest_recovers_via_loadfile_f
             .ytdl_verbose_enabled
             .load(std::sync::atomic::Ordering::Acquire),
         "ytdl-raw-options set/clr 後は verbose 再付与フラグがリセットされること"
+    );
+
+    player.abort_pump().await;
+    drop(push_tx);
+    server_handle.abort();
+}
+
+/// V42-E2E-005: `/settings` 全体画質適用が `explicit_format` をラッチせず PiP 画質を尊重すること、
+/// および `load-manifest` バッチ送信でワーカーへ最新 `ytdl-format` / `po_token` と `source_url` を同期すること。
+#[tokio::test]
+async fn v42_e2e_global_quality_preserves_pip_format_and_load_manifest_syncs_ytdl() {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    let db = crate::db::Db::connect_in_memory().expect("in-memory db");
+    db.setting_set(crate::yt::SETTING_QUALITY_FORMAT, "bv*[height<=720]+ba/b")
+        .unwrap();
+    db.setting_set(
+        crate::yt::SETTING_PIP_QUALITY_FORMAT,
+        "bv*[height<=480]+ba/b",
+    )
+    .unwrap();
+    let seen_keys: Arc<Mutex<Vec<super::PrefetchKey>>> = Arc::new(Mutex::new(Vec::new()));
+    let hook: super::PrefetchResolverHook = {
+        let seen_keys = Arc::clone(&seen_keys);
+        Arc::new(move |key, _timeout| {
+            seen_keys.lock().unwrap().push(key.clone());
+            Box::pin(async move {
+                Ok(super::super::prefetch::PrefetchedManifest {
+                    manifest: super::super::prefetch::IpcManifestPayload {
+                        video: super::super::prefetch::IpcManifestStreamSource {
+                            url: format!("https://rr1---sn-test.googlevideo.com/{}", key.video_id),
+                            headers: BTreeMap::new(),
+                            ext: "mp4".to_string(),
+                            protocol: "https".to_string(),
+                            codec: "av01".to_string(),
+                            width: Some(854),
+                            height: Some(480),
+                            fps: Some(30.0),
+                        },
+                        audio: None,
+                        duration_seconds: Some(60.0),
+                        subtitles: Vec::new(),
+                        title: "PiP Next".to_string(),
+                        source_url: None,
+                    },
+                    expires_at: Instant::now() + Duration::from_secs(600),
+                })
+            })
+        })
+    };
+
+    let (ipc, ev_rx, received, push_tx, server_handle) =
+        spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+    let ctx = super::PrefetchContext {
+        db: db.clone(),
+        ytdlp_resolver: crate::yt::YtDlpResolver::new(None),
+    };
+    let player = super::MpvPlayer::new_for_ipc_test(
+        super::PlayerBackend::YtbPlayer,
+        ipc,
+        ev_rx,
+        Some(ctx),
+        Some(hook),
+    )
+    .await;
+    let mut loaded_rx = player.subscribe_file_loaded();
+    let mut prefetch_rx = player.subscribe_prefetch_settled().unwrap();
+
+    // 1. `/settings` 全体画質適用では explicit_format をラッチしない
+    player
+        .apply_global_quality("bv*[height<=720]+ba/b")
+        .await
+        .expect("全体画質適用成功");
+    assert!(
+        player.explicit_format.lock().unwrap().is_none(),
+        "全体画質適用で explicit_format がラッチされないこと"
+    );
+
+    // 2. PiP 化 + PO Token 更新後、先読みは pip.quality.format (480p) を使用すること
+    db.setting_set(crate::yt::SETTING_PO_TOKEN, "web.gvs+PIPTOKEN")
+        .unwrap();
+    player
+        .set_pip(true, super::super::DEFAULT_PIP_GEOMETRY)
+        .await
+        .expect("set_pip 成功");
+    assert!(player.set_queue(vec![arm(1, "VID_PIP")], false, None));
+    push_tx
+        .send(json!({"event":"file-loaded"}).to_string())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while *loaded_rx.borrow() < 1 {
+            loaded_rx.changed().await.unwrap();
+        }
+        while *prefetch_rx.borrow() != super::PrefetchStatus::Ready("VID_PIP".to_string()) {
+            prefetch_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    {
+        let keys = seen_keys.lock().unwrap();
+        let last = keys.last().expect("先読みキーが記録されていること");
+        assert_eq!(last.ytdl_format, "bv*[height<=480]+ba/b");
+        assert_eq!(last.po_token.as_deref(), Some("web.gvs+PIPTOKEN"));
+    }
+
+    // 3. load-manifest 遷移バッチに ytdl-format / ytdl-raw-options 同期と source_url が含まれること
+    received.lock().unwrap().clear();
+    player
+        .switch_video("VID_PIP", 0.0)
+        .await
+        .expect("switch_video 成功");
+    let cmds = received.lock().unwrap().clone();
+    assert!(
+        cmds.iter().any(|c| c[0] == "set_property"
+            && c[1] == "ytdl-format"
+            && c[2] == "bv*[height<=480]+ba/b"),
+        "load-manifest 遷移で ytdl-format がワーカーへ同期されること: {cmds:?}"
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| c[0] == "change-list" && c[1] == "ytdl-raw-options" && c[2] == "set"),
+        "load-manifest 遷移で po_token がワーカーへ同期されること: {cmds:?}"
+    );
+    let manifest_cmd = cmds
+        .iter()
+        .find(|c| c[0] == "load-manifest")
+        .expect("load-manifest が送出されること");
+    assert_eq!(
+        manifest_cmd[1]["source_url"],
+        json!("https://www.youtube.com/watch?v=VID_PIP")
+    );
+
+    // 4. PiP 中に再度 `/settings` 全体画質適用が来ても、pip.quality.format (480p) が維持され不要リロードしないこと
+    received.lock().unwrap().clear();
+    db.setting_set(crate::yt::SETTING_QUALITY_FORMAT, "bv*[height<=1080]+ba/b")
+        .unwrap();
+    player
+        .apply_global_quality("bv*[height<=1080]+ba/b")
+        .await
+        .expect("PiP 中の全体画質適用は安全に完了すること");
+    assert!(
+        received.lock().unwrap().is_empty(),
+        "PiP 専用画質で既に再生中なら全体画質変更で上書きリロードしないこと"
     );
 
     player.abort_pump().await;
