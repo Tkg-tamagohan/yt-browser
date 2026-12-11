@@ -150,17 +150,21 @@ Var CmdParams
   !insertmacro CheckFileUnlockedIfExists "${FFMPEG_AVUTIL_DLL}"
   !insertmacro CheckFileUnlockedIfExists "${FFMPEG_SWRESAMPLE_DLL}"
   !insertmacro CheckFileUnlockedIfExists "${FFMPEG_SWSCALE_DLL}"
+  !insertmacro CheckFileUnlockedIfExists "uninstall.exe"
 !macroend
 
 !macro BackupExistingFile REL_PATH
+  ; 本体不在で孤立残存した過去 .bak も無条件に掃除し、失敗時の誤復元や完了後の残留を防ぐ
+  Delete "$INSTDIR\${REL_PATH}.bak"
+  ${If} ${FileExists} "$INSTDIR\${REL_PATH}.bak"
+    !insertmacro RollbackAllBundledFiles
+    Abort "Existing ${REL_PATH}.bak is locked. Please close ${APP_NAME} and try again."
+  ${EndIf}
   ${If} ${FileExists} "$INSTDIR\${REL_PATH}"
-    Delete "$INSTDIR\${REL_PATH}.bak"
-    ${If} ${FileExists} "$INSTDIR\${REL_PATH}.bak"
-      Abort "Existing ${REL_PATH}.bak is locked. Please close ${APP_NAME} and try again."
-    ${EndIf}
     ClearErrors
     Rename "$INSTDIR\${REL_PATH}" "$INSTDIR\${REL_PATH}.bak"
     ${If} ${Errors}
+      !insertmacro RollbackAllBundledFiles
       Abort "Failed to back up existing ${REL_PATH}."
     ${EndIf}
     StrCpy $HadBackup "1"
@@ -327,6 +331,7 @@ Section "Install"
   ClearErrors
   WriteUninstaller "$INSTDIR\uninstall.exe"
   ${If} ${Errors}
+    !insertmacro RollbackAllBundledFiles
     Abort "Failed to write uninstall.exe to $INSTDIR."
   ${EndIf}
 
@@ -366,6 +371,10 @@ Section "Install"
     Delete "$INSTDIR\licenses\GPL-3.0.txt.bak"
     Delete "$INSTDIR\licenses\FFMPEG-NOTICE.txt.bak"
     Delete "$INSTDIR\licenses\THIRD-PARTY-LICENSES.txt.bak"
+    ; 上書き更新時は .bak 削除前の GetSize が新旧二重計上となるため、削除後の実サイズで更新する
+    ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
+    IntFmt $0 "0x%08X" $0
+    WriteRegDWORD HKCU "${UNINSTALL_REG_KEY}" "EstimatedSize" "$0"
     StrCpy $HadBackup "0"
   ${EndIf}
   StrCpy $WritePhaseStarted "0"

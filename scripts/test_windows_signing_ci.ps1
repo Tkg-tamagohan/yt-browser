@@ -310,7 +310,7 @@ try {
 
     $simApp = Join-Path $sandbox 'yt-browser.exe'
     $simPlayer = Join-Path $sandbox 'ytb-player.exe'
-    $simDll = Join-Path $sandbox 'avcodec-63.dll'
+    $simDll = Join-Path $sandbox 'helper_plugin.dll'
     $simUninst = Join-Path $sandbox 'nsu1234.exe'
     $simSetup = Join-Path $sandbox 'yt-browser_0.15.1_x64-setup.exe'
     # 初期状態は未署名 PE とし、sign_windows.ps1 が正しい引数で署名コマンドを呼んだ後のみ署名済みになることを担保する
@@ -347,7 +347,7 @@ try {
     foreach ($rec in $okRecords08) {
         $kindByLeaf[$rec.leaf] = $rec.captureKind
     }
-    if ($kindByLeaf['yt-browser.exe'] -ne 'app' -or $kindByLeaf['ytb-player.exe'] -ne 'player' -or $kindByLeaf['nsu1234.exe'] -ne 'uninstaller' -or $kindByLeaf['yt-browser_0.15.1_x64-setup.exe'] -ne 'setup' -or -not [string]::IsNullOrEmpty($kindByLeaf['avcodec-63.dll'])) {
+    if ($kindByLeaf['yt-browser.exe'] -ne 'app' -or $kindByLeaf['ytb-player.exe'] -ne 'player' -or $kindByLeaf['nsu1234.exe'] -ne 'uninstaller' -or $kindByLeaf['yt-browser_0.15.1_x64-setup.exe'] -ne 'setup' -or -not [string]::IsNullOrEmpty($kindByLeaf['helper_plugin.dll'])) {
         throw "[WIN-SIGN-08] sign_windows.ps1 の 4 分類 captureKind が期待と一致しません: $($kindByLeaf | ConvertTo-Json -Compress)"
     }
 
@@ -427,7 +427,27 @@ try {
     if ($res08e.Output -notmatch 'No signature found') {
         throw "[WIN-SIGN-08] 未署名メディアワーカーキャプチャの拒否理由が想定外です: $($res08e.Output)"
     }
-    Write-Host "[WIN-SIGN-08] OK: 4 点監査の欠落拒否、未署名キャプチャ拒否、4 分類捕捉・検証通過を確認"
+
+    # FFmpeg 共有 DLL（av*.dll / sw*.dll）が監査ログに記録されている場合は LGPLv3 非署名不変条件違反として拒否する
+    $auditSignedFfmpegDllDir = Join-Path $sandbox 'audit-signed-ffmpeg-dll'
+    New-Item -ItemType Directory -Path $auditSignedFfmpegDllDir -Force | Out-Null
+    $okFfmpegDllId = '55555555555555555555555555555555'
+    [System.IO.File]::WriteAllText((Join-Path $auditSignedFfmpegDllDir "start-$okAppId.json"), (@{ id = $okAppId; target = $signToolPath; leaf = 'yt-browser.exe' } | ConvertTo-Json), $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $auditSignedFfmpegDllDir "ok-$okAppId.json"), (@{ id = $okAppId; target = $signToolPath; leaf = 'yt-browser.exe'; captureKind = 'app'; capturedPath = $signToolPath } | ConvertTo-Json), $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $auditSignedFfmpegDllDir "start-$okPlayerId.json"), (@{ id = $okPlayerId; target = $signToolPath; leaf = 'ytb-player.exe' } | ConvertTo-Json), $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $auditSignedFfmpegDllDir "ok-$okPlayerId.json"), (@{ id = $okPlayerId; target = $signToolPath; leaf = 'ytb-player.exe'; captureKind = 'player'; capturedPath = $signToolPath } | ConvertTo-Json), $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $auditSignedFfmpegDllDir "start-$okUninstId.json"), (@{ id = $okUninstId; target = $signToolPath; leaf = 'nst1234.tmp' } | ConvertTo-Json), $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $auditSignedFfmpegDllDir "ok-$okUninstId.json"), (@{ id = $okUninstId; target = $signToolPath; leaf = 'nst1234.tmp'; captureKind = 'uninstaller'; capturedPath = $signToolPath } | ConvertTo-Json), $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $auditSignedFfmpegDllDir "start-$okFfmpegDllId.json"), (@{ id = $okFfmpegDllId; target = $signToolPath; leaf = 'avcodec-63.dll' } | ConvertTo-Json), $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $auditSignedFfmpegDllDir "ok-$okFfmpegDllId.json"), (@{ id = $okFfmpegDllId; target = $signToolPath; leaf = 'avcodec-63.dll'; captureKind = ''; capturedPath = '' } | ConvertTo-Json), $utf8NoBom)
+    $res08f = Invoke-PsScript -ScriptPath $verifyScript -ScriptArgs @('-TargetPaths', $signToolPath, '-AuditDir', $auditSignedFfmpegDllDir)
+    if ($res08f.ExitCode -eq 0) {
+        throw "[WIN-SIGN-08] 監査ログに FFmpeg 共有 DLL (avcodec-63.dll) の署名記録があるのに verify_windows_signature.ps1 が成功しました。"
+    }
+    if ($res08f.Output -notmatch 'avcodec-63\.dll') {
+        throw "[WIN-SIGN-08] FFmpeg 共有 DLL 署名記録の拒否理由が想定外です: $($res08f.Output)"
+    }
+    Write-Host "[WIN-SIGN-08] OK: 4 点監査の欠落拒否、未署名キャプチャ拒否、FFmpeg DLL 署名記録拒否、4 分類捕捉・検証通過を確認"
 
     # WIN-SIGN-09: 複数証明書 PFX・秘密鍵なし PFX が Import-PfxCertificate 呼び出し前に拒否され、
     # かつ有効な秘密鍵付き単一証明書 PFX のみが EphemeralKeySet 事前検証を通過してスパイへ到達すること

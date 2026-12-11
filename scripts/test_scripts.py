@@ -3580,6 +3580,7 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
             "GPL-3.0.txt",
             "FFMPEG-NOTICE.txt",
             "THIRD-PARTY-LICENSES.txt",
+            'CheckFileUnlockedIfExists "uninstall.exe"',
         ):
             self.assertIn(token, nsi_text, f"installer/yt-browser.nsi に {token} がありません")
         uninstall_sec = nsi_text.split('Section "Uninstall"', 1)[1]
@@ -3609,8 +3610,8 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
         after_reg = install_sec[reg_idx:]
         self.assertRegex(
             after_reg,
-            r'(?s)\$\{If\}\s+\$HadBackup\s+==\s+"1".*?Delete\s+"\$INSTDIR\\\$\{APP_EXE_NAME\}\.bak".*?Delete\s+"\$INSTDIR\\\$\{PLAYER_EXE_NAME\}\.bak".*?Delete\s+"\$INSTDIR\\\$\{FFMPEG_AVCODEC_DLL\}\.bak".*?StrCpy\s+\$HadBackup\s+"0"\s+\$\{EndIf\}',
-            msg="EstimatedSize 書き込み後に全同梱物の .bak 削除と $HadBackup リセットが並んでいること",
+            r'(?s)\$\{If\}\s+\$HadBackup\s+==\s+"1".*?Delete\s+"\$INSTDIR\\\$\{APP_EXE_NAME\}\.bak".*?Delete\s+"\$INSTDIR\\\$\{PLAYER_EXE_NAME\}\.bak".*?Delete\s+"\$INSTDIR\\\$\{FFMPEG_AVCODEC_DLL\}\.bak".*?WriteRegDWORD\s+HKCU\s+"\$\{UNINSTALL_REG_KEY\}"\s+"EstimatedSize"\s+"\$0".*?StrCpy\s+\$HadBackup\s+"0"\s+\$\{EndIf\}',
+            msg="EstimatedSize 書き込み後に全同梱物の .bak 削除・EstimatedSize 再算出・$HadBackup リセットが並んでいること",
         )
 
         for token in (
@@ -3636,6 +3637,7 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
         self.assertIn("appCapturedPaths", verify_ps1)
         self.assertIn("playerCapturedPaths", verify_ps1)
         self.assertIn("uninstallerCapturedPaths", verify_ps1)
+        self.assertIn("^(av|sw).+\\.dll$", verify_ps1)
 
         sign_ps1 = ps_texts["sign_windows.ps1"]
         for token in ("captureKind", "'app'", "'player'", "'uninstaller'", "'setup'"):
@@ -3694,6 +3696,14 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
             meta = {
                 "packages": [
                     {
+                        "id": "ytb-core 0.15.1",
+                        "name": "ytb-core",
+                        "version": "0.15.1",
+                        "license": None,
+                        "source": None,
+                        "dependencies": [{"name": "windows", "kind": None}],
+                    },
+                    {
                         "id": "ytb-player 0.15.1",
                         "name": "ytb-player",
                         "version": "0.15.1",
@@ -3710,7 +3720,51 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
                         "repository": "https://github.com/zmwangx/rust-ffmpeg",
                         "dependencies": [],
                     },
-                ]
+                    {
+                        "id": "windows 0.61.3",
+                        "name": "windows",
+                        "version": "0.61.3",
+                        "license": "MIT OR Apache-2.0",
+                        "source": "registry+https://github.com/rust-lang/crates.io-index",
+                        "repository": "https://github.com/microsoft/windows-rs",
+                        "dependencies": [],
+                    },
+                    {
+                        "id": "windows 0.62.2",
+                        "name": "windows",
+                        "version": "0.62.2",
+                        "license": "MIT OR Apache-2.0",
+                        "source": "registry+https://github.com/rust-lang/crates.io-index",
+                        "repository": "https://github.com/microsoft/windows-rs",
+                        "dependencies": [],
+                    },
+                    {
+                        "id": "ring 0.17.14",
+                        "name": "ring",
+                        "version": "0.17.14",
+                        "license": None,
+                        "license_file": r"C:\Users\builder\.cargo\registry\src\index.crates.io-abc\ring-0.17.14\LICENSE",
+                        "source": "registry+https://github.com/rust-lang/crates.io-index",
+                        "repository": "https://github.com/briansmith/ring",
+                        "dependencies": [],
+                    },
+                ],
+                "resolve": {
+                    "nodes": [
+                        {
+                            "id": "ytb-core 0.15.1",
+                            "deps": [
+                                {"pkg": "windows 0.61.3", "dep_kinds": [{"kind": None}]},
+                            ],
+                        },
+                        {
+                            "id": "ytb-player 0.15.1",
+                            "deps": [
+                                {"pkg": "ffmpeg-next 9.1.0", "dep_kinds": [{"kind": None}]},
+                            ],
+                        },
+                    ]
+                },
             }
             meta_path = root / "cargo-metadata.json"
             _write_text(meta_path, json.dumps(meta))
@@ -3730,7 +3784,18 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
             self.assertIn("avcodec-63.dll", notice)
             self.assertIn("GPL-3.0.txt", notice)
             tp = (out_dir / "THIRD-PARTY-LICENSES.txt").read_text(encoding="utf-8")
-            self.assertIn("ffmpeg-next 9.1.0", tp)
+            self.assertIn("- ytb-core 0.15.1 | MIT", tp)
+            self.assertNotIn("| None", tp)
+            self.assertIn("ring 0.17.14 | SEE LICENSE IN LICENSE", tp)
+            self.assertNotIn("C:\\Users\\builder", tp)
+            direct_sec = tp.split("Direct External Dependencies", 1)[1].split(
+                "All Resolved Third-Party Rust Crates", 1
+            )[0]
+            self.assertIn("ffmpeg-next 9.1.0", direct_sec)
+            self.assertIn("windows 0.61.3", direct_sec)
+            self.assertNotIn("windows 0.62.2", direct_sec)
+            all_sec = tp.split("All Resolved Third-Party Rust Crates", 1)[1]
+            self.assertIn("windows 0.62.2", all_sec)
 
             # GPL 有効マニフェストは拒否する
             bad_manifest = dict(manifest, configuration="--enable-shared --enable-gpl")

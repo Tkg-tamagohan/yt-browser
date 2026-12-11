@@ -16,7 +16,7 @@ import argparse
 import json
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Sequence
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -144,6 +144,23 @@ def format_ffmpeg_notice(manifest: dict[str, Any]) -> str:
     )
 
 
+def _normalize_license_label(pkg: dict[str, Any]) -> str:
+    """クレートのライセンス表記を正規化し、ホスト固有の絶対パス露出（CWE-200）を防ぐ。"""
+    raw_license = pkg.get("license")
+    if isinstance(raw_license, str) and raw_license.strip():
+        return raw_license.strip()
+    raw_file = pkg.get("license_file")
+    if isinstance(raw_file, str) and raw_file.strip():
+        trimmed = raw_file.strip()
+        if "\\" in trimmed or (len(trimmed) >= 2 and trimmed[1] == ":"):
+            basename = PureWindowsPath(trimmed).name
+        else:
+            basename = PurePosixPath(trimmed).name
+        if basename:
+            return f"SEE LICENSE IN {basename}"
+    return "UNKNOWN"
+
+
 def format_third_party_licenses(metadata: dict[str, Any]) -> str:
     """cargo metadata JSON からサードパーティクレート一覧を構築する。"""
     packages = metadata.get("packages")
@@ -152,6 +169,7 @@ def format_third_party_licenses(metadata: dict[str, Any]) -> str:
 
     by_id: dict[str, dict[str, Any]] = {}
     workspace_pkgs: dict[str, dict[str, Any]] = {}
+    workspace_ids: set[str] = set()
     third_party: list[dict[str, Any]] = []
     for pkg in packages:
         pkg_id = str(pkg.get("id", ""))
@@ -160,41 +178,73 @@ def format_third_party_licenses(metadata: dict[str, Any]) -> str:
             by_id[pkg_id] = pkg
         if name in WORKSPACE_CRATES and pkg.get("source") is None:
             workspace_pkgs[name] = pkg
+            if pkg_id:
+                workspace_ids.add(pkg_id)
         elif pkg.get("source") is not None:
             third_party.append(pkg)
 
-    direct_names: set[str] = set()
-    for ws_name in WORKSPACE_CRATES:
-        ws_pkg = workspace_pkgs.get(ws_name)
-        if not ws_pkg:
-            continue
-        for dep in ws_pkg.get("dependencies", []):
-            kind = dep.get("kind")
-            if kind in (None, "build"):
-                dep_name = str(dep.get("name", "")).strip()
-                if dep_name and dep_name not in WORKSPACE_CRATES:
-                    direct_names.add(dep_name)
-
     third_party.sort(key=lambda p: (str(p.get("name", "")).lower(), str(p.get("version", ""))))
+
+    # resolve.nodes がある場合はワークスペース各クレートの解決済み直接依存 ID を厳密抽出し、
+    # 同名クレートの推移的別バージョン混入を防ぐ。
+    resolve_nodes = (metadata.get("resolve") or {}).get("nodes")
+    direct_pkgs: list[dict[str, Any]] = []
+    if isinstance(resolve_nodes, list) and resolve_nodes:
+        node_by_id = {str(n.get("id", "")): n for n in resolve_nodes if isinstance(n, dict)}
+        direct_ids: set[str] = set()
+        for ws_pkg in workspace_pkgs.values():
+            ws_id = str(ws_pkg.get("id", ""))
+            node = node_by_id.get(ws_id)
+            if not node:
+                continue
+            for dep in node.get("deps", []):
+                if not isinstance(dep, dict):
+                    continue
+                dep_id = str(dep.get("pkg", ""))
+                if not dep_id or dep_id in workspace_ids:
+                    continue
+                dep_kinds = dep.get("dep_kinds")
+                if isinstance(dep_kinds, list) and dep_kinds:
+                    if not any(
+                        isinstance(dk, dict) and dk.get("kind") in (None, "build")
+                        for dk in dep_kinds
+                    ):
+                        continue
+                direct_ids.add(dep_id)
+        direct_pkgs = [p for p in third_party if str(p.get("id", "")) in direct_ids]
+    else:
+        direct_names: set[str] = set()
+        for ws_name in WORKSPACE_CRATES:
+            ws_pkg = workspace_pkgs.get(ws_name)
+            if not ws_pkg:
+                continue
+            for dep in ws_pkg.get("dependencies", []):
+                kind = dep.get("kind")
+                if kind in (None, "build"):
+                    dep_name = str(dep.get("name", "")).strip()
+                    if dep_name and dep_name not in WORKSPACE_CRATES:
+                        direct_names.add(dep_name)
+        direct_pkgs = [p for p in third_party if str(p.get("name", "")) in direct_names]
 
     def fmt_pkg(pkg: dict[str, Any]) -> str:
         name = str(pkg.get("name", ""))
         version = str(pkg.get("version", ""))
-        lic = str(pkg.get("license") or pkg.get("license_file") or "UNKNOWN")
+        lic = _normalize_license_label(pkg)
         repo = str(pkg.get("repository") or pkg.get("homepage") or "")
         if repo:
             return f"- {name} {version} | {lic} | {repo}"
         return f"- {name} {version} | {lic}"
 
-    direct_lines = [fmt_pkg(p) for p in third_party if str(p.get("name", "")) in direct_names]
+    direct_lines = [fmt_pkg(p) for p in direct_pkgs]
     all_lines = [fmt_pkg(p) for p in third_party]
 
     ws_lines = []
     for ws_name in WORKSPACE_CRATES:
         ws_pkg = workspace_pkgs.get(ws_name)
         if ws_pkg:
+            ws_lic = ws_pkg.get("license") or "MIT"
             ws_lines.append(
-                f"- {ws_name} {ws_pkg.get('version', '')} | {ws_pkg.get('license', 'MIT')}"
+                f"- {ws_name} {ws_pkg.get('version', '')} | {ws_lic}"
             )
 
     sections = [

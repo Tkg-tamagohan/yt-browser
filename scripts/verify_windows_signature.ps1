@@ -70,6 +70,11 @@ if (-not [string]::IsNullOrWhiteSpace($AuditDir)) {
         if (-not [string]::IsNullOrWhiteSpace($okObj.target)) {
             [void]$okTargets.Add($okObj.target)
         }
+        if ($null -ne $okObj.PSObject.Properties['leaf'] -and -not [string]::IsNullOrWhiteSpace($okObj.leaf)) {
+            if ($okObj.leaf -imatch '^(av|sw).+\.dll$') {
+                throw "署名監査ログに非署名対象であるべき FFmpeg 共有 DLL の署名記録があります: $($okObj.leaf)"
+            }
+        }
         if ($null -ne $okObj.PSObject.Properties['capturedPath'] -and -not [string]::IsNullOrWhiteSpace($okObj.capturedPath)) {
             $kind = ''
             if ($null -ne $okObj.PSObject.Properties['captureKind'] -and -not [string]::IsNullOrWhiteSpace($okObj.captureKind)) {
