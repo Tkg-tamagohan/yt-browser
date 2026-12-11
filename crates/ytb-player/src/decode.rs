@@ -596,6 +596,24 @@ impl StreamingAudioDecodeHandle {
         Arc::as_ptr(&self.demuxer)
     }
 
+    /// ブロッキング `join()` を行わずにデコード・デマクサへ停止シグナルだけを送出する。
+    pub fn request_stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.output_blocked.store(true, Ordering::Release);
+        self.buffer.close();
+        if let Some(task) = self
+            .task
+            .lock()
+            .expect("audio decode task poisoned")
+            .as_ref()
+        {
+            task.cancel.store(true, Ordering::Release);
+        }
+        self.packet_stream.close();
+        self.buffer.wake_waiters();
+        self.demuxer.request_stop();
+    }
+
     pub fn stop(&self) {
         let _operation = self.operation.lock().expect("audio operation poisoned");
         self.stopped.store(true, Ordering::Release);

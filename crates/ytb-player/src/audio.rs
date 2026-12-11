@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::sync_channel;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -253,17 +253,43 @@ pub trait AudioSink: Send + Sync {
             )))
         }
     }
+
+    /// 連続遷移向けに温存している未バインドの出力ストリームがあれば解放する。
+    /// 無メディア停止（`fail_load` / `quit` / 破棄）でデバイスを拘束し続けないために呼ぶ。
+    fn release_idle_stream(&self) {}
 }
 
-/// スレッド終了待ちだけを持つ音声シンクハンドル。
+/// 音声出力シンクの再生ハンドル。
+/// 温存可能なバックエンドでは `detach_for_transition()` でストリームを破棄せずに無音化し、
+/// 通常の停止・終了時は `stop_and_join()` と `AudioSink::release_idle_stream()` で確実に解放する。
 pub struct AudioSinkHandle {
     join: Option<JoinHandle<()>>,
+    detach: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl AudioSinkHandle {
+    /// 連続遷移（`loadfile` / `load-manifest` 差し替え）向けにバインディングだけを解除する。
+    /// 温存ストリームを持たないシンクでは何もしない（後続の `stop_and_join()` で回収される）。
+    pub fn detach_for_transition(&mut self) {
+        if let Some(detach) = self.detach.take() {
+            detach();
+        }
+    }
+
     pub fn stop_and_join(&mut self) {
+        if let Some(detach) = self.detach.take() {
+            detach();
+        }
         if let Some(join) = self.join.take() {
             let _ = join.join();
+        }
+    }
+}
+
+impl Drop for AudioSinkHandle {
+    fn drop(&mut self) {
+        if let Some(detach) = self.detach.take() {
+            detach();
         }
     }
 }
@@ -299,7 +325,10 @@ impl AudioSink for NullAudioSink {
     ) -> Result<AudioSinkHandle, YtbError> {
         let output_epoch = playback.output_epoch();
         let join = thread::spawn(move || run_null_sink(playback, output_epoch, on_eof));
-        Ok(AudioSinkHandle { join: Some(join) })
+        Ok(AudioSinkHandle {
+            join: Some(join),
+            detach: None,
+        })
     }
 
     fn supports_output_device(&self, _device_name: &str) -> bool {
@@ -367,9 +396,95 @@ fn run_null_sink(
     }
 }
 
+type SharedEofCallback = Arc<Mutex<Box<dyn Fn(u64) + Send>>>;
+
+/// 温存中の CPAL 出力ストリームへ差し替え可能に接続される再生バインディング。
+struct ActiveAudioBinding {
+    binding_id: u64,
+    playback: Arc<PlaybackShared>,
+    output_epoch: u64,
+    on_eof: SharedEofCallback,
+}
+
+/// 同一デバイス・同一 `AudioSpec` の連続遷移で再利用する CPAL 出力スロット。
+struct PersistentCpalSlot {
+    device_name: String,
+    spec: AudioSpec,
+    binding: Arc<Mutex<Option<ActiveAudioBinding>>>,
+    stop_stream: Arc<AtomicBool>,
+    stream_failed: Arc<AtomicBool>,
+    wake: Arc<(Mutex<bool>, Condvar)>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl PersistentCpalSlot {
+    fn is_reusable_for(&self, device_name: &str, spec: AudioSpec) -> bool {
+        self.device_name == device_name
+            && self.spec == spec
+            && !self.stop_stream.load(Ordering::Acquire)
+            && !self.stream_failed.load(Ordering::Acquire)
+    }
+
+    fn bind(
+        &self,
+        binding_id: u64,
+        playback: Arc<PlaybackShared>,
+        on_eof: Box<dyn Fn(u64) + Send>,
+    ) -> AudioSinkHandle {
+        let output_epoch = playback.output_epoch();
+        *self.binding.lock().expect("cpal binding poisoned") = Some(ActiveAudioBinding {
+            binding_id,
+            playback,
+            output_epoch,
+            on_eof: Arc::new(Mutex::new(on_eof)),
+        });
+        let binding = Arc::clone(&self.binding);
+        AudioSinkHandle {
+            join: None,
+            detach: Some(Box::new(move || {
+                let mut guard = binding.lock().expect("cpal binding poisoned");
+                if guard.as_ref().is_some_and(|b| b.binding_id == binding_id) {
+                    *guard = None;
+                }
+            })),
+        }
+    }
+
+    fn is_idle(&self) -> bool {
+        self.binding
+            .lock()
+            .expect("cpal binding poisoned")
+            .is_none()
+    }
+
+    fn shutdown(&mut self) {
+        *self.binding.lock().expect("cpal binding poisoned") = None;
+        self.stop_stream.store(true, Ordering::Release);
+        {
+            let (lock, cvar) = &*self.wake;
+            let mut signaled = lock.lock().expect("cpal wake poisoned");
+            *signaled = true;
+            cvar.notify_all();
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for PersistentCpalSlot {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 /// cpal の既定出力デバイスを使うシンク。
+/// 同一出力デバイスかつ同一 `AudioSpec` の連続遷移では `cpal::Stream` を温存し、
+/// コールバック参照先のみを差し替えることで WASAPI 再初期化遅延を抑える。
 pub struct CpalAudioSink {
     spec: AudioSpec,
+    active_slot: Mutex<Option<PersistentCpalSlot>>,
+    next_binding_id: AtomicU64,
 }
 
 fn supported_output_sample_format(format: SampleFormat) -> Option<OutputSampleFormat> {
@@ -440,7 +555,21 @@ impl CpalAudioSink {
             YtbError::InvalidInput("既定音声出力デバイスがありません".to_string())
         })?;
         let (spec, _) = output_config_for_device(&device)?;
-        Ok(Self { spec })
+        Ok(Self {
+            spec,
+            active_slot: Mutex::new(None),
+            next_binding_id: AtomicU64::new(1),
+        })
+    }
+}
+
+impl Drop for CpalAudioSink {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.active_slot.lock() {
+            if let Some(mut active) = slot.take() {
+                active.shutdown();
+            }
+        }
     }
 }
 
@@ -467,6 +596,16 @@ impl AudioSink for CpalAudioSink {
         device_name: &str,
         on_eof: Box<dyn Fn(u64) + Send>,
     ) -> Result<AudioSinkHandle, YtbError> {
+        let binding_id = self.next_binding_id.fetch_add(1, Ordering::Relaxed);
+        let mut active_guard = self.active_slot.lock().expect("cpal active slot poisoned");
+        if let Some(slot) = active_guard.as_ref() {
+            if slot.is_reusable_for(device_name, playback.track.spec) {
+                return Ok(slot.bind(binding_id, playback, on_eof));
+            }
+        }
+        if let Some(mut previous) = active_guard.take() {
+            previous.shutdown();
+        }
         let device = if device_name == "auto" {
             cpal::default_host()
                 .default_output_device()
@@ -477,7 +616,29 @@ impl AudioSink for CpalAudioSink {
             find_output_device(device_name)?
         };
         let (spec, sample_format) = output_config_for_device(&device)?;
-        start_cpal_output(device, spec, sample_format, playback, on_eof)
+        let (slot, handle) = start_persistent_cpal_output(
+            device_name.to_string(),
+            device,
+            spec,
+            sample_format,
+            binding_id,
+            playback,
+            on_eof,
+        )?;
+        *active_guard = Some(slot);
+        Ok(handle)
+    }
+
+    fn release_idle_stream(&self) {
+        let mut active_guard = self.active_slot.lock().expect("cpal active slot poisoned");
+        if active_guard
+            .as_ref()
+            .is_some_and(PersistentCpalSlot::is_idle)
+        {
+            if let Some(mut slot) = active_guard.take() {
+                slot.shutdown();
+            }
+        }
     }
 }
 
@@ -571,28 +732,67 @@ fn find_output_device(device_name: &str) -> Result<cpal::Device, YtbError> {
         })
 }
 
-fn start_cpal_output(
+fn start_persistent_cpal_output(
+    device_name: String,
     device: cpal::Device,
     spec: AudioSpec,
     sample_format: OutputSampleFormat,
+    binding_id: u64,
     playback: Arc<PlaybackShared>,
     on_eof: Box<dyn Fn(u64) + Send>,
-) -> Result<AudioSinkHandle, YtbError> {
+) -> Result<(PersistentCpalSlot, AudioSinkHandle), YtbError> {
     let output_epoch = playback.output_epoch();
+    let binding = Arc::new(Mutex::new(Some(ActiveAudioBinding {
+        binding_id,
+        playback,
+        output_epoch,
+        on_eof: Arc::new(Mutex::new(on_eof)),
+    })));
+    let stop_stream = Arc::new(AtomicBool::new(false));
+    let stream_failed = Arc::new(AtomicBool::new(false));
+    let wake = Arc::new((Mutex::new(false), Condvar::new()));
     let (startup_tx, startup_rx) = sync_channel(1);
-    let join = thread::spawn(move || {
-        run_cpal_sink(
-            device,
-            spec,
-            sample_format,
-            playback,
-            output_epoch,
-            on_eof,
-            startup_tx,
-        );
+    let join = thread::spawn({
+        let binding = Arc::clone(&binding);
+        let stop_stream = Arc::clone(&stop_stream);
+        let stream_failed = Arc::clone(&stream_failed);
+        let wake = Arc::clone(&wake);
+        move || {
+            run_cpal_sink(
+                device,
+                spec,
+                sample_format,
+                binding,
+                stop_stream,
+                stream_failed,
+                wake,
+                startup_tx,
+            );
+        }
     });
     match startup_rx.recv() {
-        Ok(Ok(())) => Ok(AudioSinkHandle { join: Some(join) }),
+        Ok(Ok(())) => {
+            let detach_binding = Arc::clone(&binding);
+            let handle = AudioSinkHandle {
+                join: None,
+                detach: Some(Box::new(move || {
+                    let mut guard = detach_binding.lock().expect("cpal binding poisoned");
+                    if guard.as_ref().is_some_and(|b| b.binding_id == binding_id) {
+                        *guard = None;
+                    }
+                })),
+            };
+            let slot = PersistentCpalSlot {
+                device_name,
+                spec,
+                binding,
+                stop_stream,
+                stream_failed,
+                wake,
+                join: Some(join),
+            };
+            Ok((slot, handle))
+        }
         Ok(Err(error)) => {
             let _ = join.join();
             Err(error)
@@ -606,13 +806,15 @@ fn start_cpal_output(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_cpal_sink(
     device: cpal::Device,
     spec: AudioSpec,
     sample_format: OutputSampleFormat,
-    playback: Arc<PlaybackShared>,
-    output_epoch: u64,
-    on_eof: Box<dyn Fn(u64) + Send>,
+    binding: Arc<Mutex<Option<ActiveAudioBinding>>>,
+    stop_stream: Arc<AtomicBool>,
+    stream_failed: Arc<AtomicBool>,
+    wake: Arc<(Mutex<bool>, Condvar)>,
     startup_tx: std::sync::mpsc::SyncSender<Result<(), YtbError>>,
 ) {
     let config = cpal::StreamConfig {
@@ -621,18 +823,34 @@ fn run_cpal_sink(
         buffer_size: cpal::BufferSize::Default,
     };
     let stream = match sample_format {
-        OutputSampleFormat::F32 => {
-            build_cpal_stream::<f32>(&device, config, playback.clone(), on_eof)
-        }
-        OutputSampleFormat::I16 => {
-            build_cpal_stream::<i16>(&device, config, playback.clone(), on_eof)
-        }
-        OutputSampleFormat::U16 => {
-            build_cpal_stream::<u16>(&device, config, playback.clone(), on_eof)
-        }
-        OutputSampleFormat::I32 => {
-            build_cpal_stream::<i32>(&device, config, playback.clone(), on_eof)
-        }
+        OutputSampleFormat::F32 => build_cpal_stream::<f32>(
+            &device,
+            config,
+            Arc::clone(&binding),
+            Arc::clone(&stream_failed),
+            Arc::clone(&wake),
+        ),
+        OutputSampleFormat::I16 => build_cpal_stream::<i16>(
+            &device,
+            config,
+            Arc::clone(&binding),
+            Arc::clone(&stream_failed),
+            Arc::clone(&wake),
+        ),
+        OutputSampleFormat::U16 => build_cpal_stream::<u16>(
+            &device,
+            config,
+            Arc::clone(&binding),
+            Arc::clone(&stream_failed),
+            Arc::clone(&wake),
+        ),
+        OutputSampleFormat::I32 => build_cpal_stream::<i32>(
+            &device,
+            config,
+            Arc::clone(&binding),
+            Arc::clone(&stream_failed),
+            Arc::clone(&wake),
+        ),
     };
     let stream = match stream {
         Ok(stream) => stream,
@@ -648,21 +866,62 @@ fn run_cpal_sink(
         return;
     }
     let _ = startup_tx.send(Ok(()));
-    loop {
-        let control = playback.control();
-        if control.stop || control.output_epoch != output_epoch {
-            drop(stream);
-            return;
+    let (lock, cvar) = &*wake;
+    let mut signaled = lock.lock().expect("cpal wake poisoned");
+    while !stop_stream.load(Ordering::Acquire) && !stream_failed.load(Ordering::Acquire) {
+        *signaled = false;
+        signaled = cvar.wait(signaled).expect("cpal wake poisoned");
+    }
+    drop(signaled);
+    drop(stream);
+}
+
+fn fill_from_active_binding<T>(
+    data: &mut [T],
+    binding: &Mutex<Option<ActiveAudioBinding>>,
+    channels: u16,
+    sample_rate: u32,
+) where
+    T: Sample + FromSample<f32>,
+{
+    let eof_trigger = {
+        let guard = binding.lock().expect("cpal binding poisoned");
+        if let Some(active) = guard.as_ref() {
+            let control = active.playback.control();
+            if control.stop || control.output_epoch != active.output_epoch {
+                for sample in data.iter_mut() {
+                    *sample = T::from_sample(0.0_f32);
+                }
+                None
+            } else {
+                let reached_eof = fill_output(data, &active.playback, channels, sample_rate);
+                if reached_eof {
+                    active
+                        .playback
+                        .claim_eof_notification()
+                        .map(|epoch| (Arc::clone(&active.on_eof), epoch))
+                } else {
+                    None
+                }
+            }
+        } else {
+            for sample in data.iter_mut() {
+                *sample = T::from_sample(0.0_f32);
+            }
+            None
         }
-        thread::sleep(Duration::from_millis(10));
+    };
+    if let Some((on_eof, epoch)) = eof_trigger {
+        (on_eof.lock().expect("cpal on_eof poisoned"))(epoch);
     }
 }
 
 fn build_cpal_stream<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
-    playback: Arc<PlaybackShared>,
-    on_eof: Box<dyn Fn(u64) + Send>,
+    binding: Arc<Mutex<Option<ActiveAudioBinding>>>,
+    stream_failed: Arc<AtomicBool>,
+    wake: Arc<(Mutex<bool>, Condvar)>,
 ) -> Result<cpal::Stream, YtbError>
 where
     T: SizedSample + Sample + FromSample<f32>,
@@ -671,15 +930,16 @@ where
         .build_output_stream(
             config,
             move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
-                let reached_eof = fill_output(data, &playback, config.channels, config.sample_rate);
-                if reached_eof {
-                    if let Some(epoch) = playback.claim_eof_notification() {
-                        on_eof(epoch);
-                    }
-                }
+                fill_from_active_binding(data, &binding, config.channels, config.sample_rate);
             },
             move |error| {
                 tracing::warn!(%error, "cpal 出力コールバックエラー");
+                stream_failed.store(true, Ordering::Release);
+                let (lock, cvar) = &*wake;
+                if let Ok(mut signaled) = lock.lock() {
+                    *signaled = true;
+                    cvar.notify_all();
+                }
             },
             None,
         )
@@ -1241,5 +1501,74 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn persistent_cpal_binding_swap_outputs_silence_on_detach_and_guards_stale_detach() {
+        let spec = AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        let track1 = AudioTrack {
+            spec,
+            samples: vec![0.5; 480],
+            duration: 0.005,
+            title: "t1".to_string(),
+        };
+        let track2 = AudioTrack {
+            spec,
+            samples: vec![-0.25; 480],
+            duration: 0.005,
+            title: "t2".to_string(),
+        };
+        let pb1 = PlaybackShared::new(track1, PlaybackControl::new(false, 100.0), 0.0);
+        pb1.mark_ready();
+        let pb2 = PlaybackShared::new(track2, PlaybackControl::new(false, 100.0), 0.0);
+        pb2.mark_ready();
+
+        let slot = PersistentCpalSlot {
+            device_name: "auto".to_string(),
+            spec,
+            binding: Arc::new(Mutex::new(None)),
+            stop_stream: Arc::new(AtomicBool::new(false)),
+            stream_failed: Arc::new(AtomicBool::new(false)),
+            wake: Arc::new((Mutex::new(false), Condvar::new())),
+            join: None,
+        };
+
+        assert!(slot.is_reusable_for("auto", spec));
+        assert!(!slot.is_reusable_for("wasapi/other", spec));
+        assert!(!slot.is_reusable_for(
+            "auto",
+            AudioSpec {
+                sample_rate: 44_100,
+                channels: 2,
+            }
+        ));
+
+        let mut h1 = slot.bind(1, Arc::clone(&pb1), Box::new(|_| {}));
+        let mut buf = [0.0_f32; 8];
+        fill_from_active_binding(&mut buf, &slot.binding, 2, 48_000);
+        assert!(buf.iter().all(|&s| (s - 0.5).abs() < 1e-6));
+
+        // 遷移デタッチ後は無音出力になり、スロット自体は再利用可能なまま残る
+        h1.detach_for_transition();
+        assert!(slot.is_idle());
+        fill_from_active_binding(&mut buf, &slot.binding, 2, 48_000);
+        assert!(buf.iter().all(|&s| s == 0.0));
+
+        // 次動画を再バインドし、古いハンドル h1 を再デタッチしても新バインディングを消さない
+        let mut h2 = slot.bind(2, Arc::clone(&pb2), Box::new(|_| {}));
+        h1.stop_and_join();
+        assert!(!slot.is_idle());
+        fill_from_active_binding(&mut buf, &slot.binding, 2, 48_000);
+        assert!(buf.iter().all(|&s| (s + 0.25).abs() < 1e-6));
+
+        h2.stop_and_join();
+        assert!(slot.is_idle());
+
+        // stream_failed 時は再利用不可になる
+        slot.stream_failed.store(true, Ordering::Release);
+        assert!(!slot.is_reusable_for("auto", spec));
     }
 }

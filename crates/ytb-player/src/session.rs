@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -11,8 +12,8 @@ use tokio::sync::{broadcast, watch, Notify};
 use crate::audio::{AudioSink, AudioSinkHandle, PlaybackShared};
 use crate::decode::StreamingAudioDecodeHandle;
 use crate::demux::{
-    audio_stream_sub_capacity, DemuxStreamInfo, SharedPacketDemuxer, SharedPacketMemory,
-    StreamCapacityLimits, DEFAULT_DEMUXER_MAX_BYTES,
+    apply_direct_manifest_probe_options, audio_stream_sub_capacity, DemuxStreamInfo,
+    SharedPacketDemuxer, SharedPacketMemory, StreamCapacityLimits, DEFAULT_DEMUXER_MAX_BYTES,
 };
 use crate::error::is_http_forbidden_message;
 use crate::ffmpeg::VideoPlaybackHandle;
@@ -27,7 +28,8 @@ use crate::render::GpuYuvRenderer;
 use crate::subtitle::{subtitle_tracks_from_streams, SubtitleRenderer, SubtitleTrack};
 use crate::window::{parse_geometry, WindowPlaybackLink, WindowPropertyValue};
 use crate::ytdl::{
-    validate_stream_manifest_security, StreamResolver, YtdlDiagnostic, YtdlOptions, YtdlResolver,
+    redact_manifest_error_text, validate_stream_manifest_security, StreamResolver, YtdlDiagnostic,
+    YtdlOptions, YtdlResolver,
 };
 
 const OBSERVABLE_PROPERTIES: &[&str] = &[
@@ -95,6 +97,18 @@ struct IpcStreamSource {
     url: String,
     #[serde(default)]
     headers: BTreeMap<String, String>,
+    #[serde(default, alias = "extension")]
+    ext: String,
+    #[serde(default)]
+    protocol: String,
+    #[serde(default)]
+    codec: String,
+    #[serde(default)]
+    width: Option<u32>,
+    #[serde(default)]
+    height: Option<u32>,
+    #[serde(default)]
+    fps: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -125,14 +139,28 @@ fn ipc_source_to_stream_source(source: IpcStreamSource) -> StreamSource {
     StreamSource {
         url: source.url,
         format_id: String::new(),
-        protocol: String::new(),
-        extension: String::new(),
+        protocol: source.protocol,
+        extension: source.ext,
         headers: source.headers,
-        codec: String::new(),
-        width: None,
-        height: None,
-        fps: None,
+        codec: source.codec,
+        width: source.width.filter(|&v| v > 0),
+        height: source.height.filter(|&v| v > 0),
+        fps: source.fps.filter(|v| v.is_finite() && *v > 0.0),
     }
+}
+
+fn manifest_failure_diagnostics(error: &str) -> Vec<YtdlDiagnostic> {
+    let sanitized = redact_manifest_error_text(error);
+    vec![
+        YtdlDiagnostic {
+            level: "error".to_string(),
+            text: format!("ERROR: load-manifest failed: {sanitized}\n"),
+        },
+        YtdlDiagnostic {
+            level: "error".to_string(),
+            text: "youtube-dl failed\n".to_string(),
+        },
+    ]
 }
 
 fn parse_ipc_stream_manifest(value: &Value) -> Result<StreamManifest, String> {
@@ -205,7 +233,7 @@ struct SessionCore {
     seek_seq: u64,
     seek_in_progress: bool,
     ytdl_format: String,
-    extra_ytdl_raw_options: Vec<String>,
+    ytdl_raw_options: Vec<String>,
     source_url: Option<String>,
     stream_retry_used: bool,
     active_load_cancel: Option<Arc<AtomicBool>>,
@@ -246,6 +274,7 @@ pub struct PlayerSession {
     keep_open: bool,
     window_link: Arc<WindowPlaybackLink>,
     playback_operation: Mutex<()>,
+    previous_teardown: Mutex<Option<JoinHandle<()>>>,
     screenshot_operation: Mutex<()>,
     offscreen_renderer: Mutex<Option<GpuYuvRenderer>>,
     input_worker_started: AtomicBool,
@@ -318,7 +347,7 @@ impl PlayerSession {
                 seek_seq: 0,
                 seek_in_progress: false,
                 ytdl_format: ytdl_options.format_expression.clone(),
-                extra_ytdl_raw_options: Vec::new(),
+                ytdl_raw_options: ytdl_options.raw_options.clone(),
                 source_url: None,
                 stream_retry_used: false,
                 active_load_cancel: None,
@@ -339,6 +368,7 @@ impl PlayerSession {
             keep_open,
             window_link,
             playback_operation: Mutex::new(()),
+            previous_teardown: Mutex::new(None),
             screenshot_operation: Mutex::new(()),
             offscreen_renderer: Mutex::new(None),
             input_worker_started: AtomicBool::new(false),
@@ -661,18 +691,47 @@ impl PlayerSession {
         let Some(operation) = command.get(2).and_then(Value::as_str) else {
             return outcome(CommandResponse::invalid_parameter(request_id));
         };
-        let Some(value) = command.get(3).and_then(Value::as_str) else {
-            return outcome(CommandResponse::invalid_parameter(request_id));
-        };
-        if property != "ytdl-raw-options" || operation != "append" {
+        if property != "ytdl-raw-options" {
             return outcome(CommandResponse::invalid_parameter(request_id));
         }
-        self.core
-            .lock()
-            .expect("session core poisoned")
-            .extra_ytdl_raw_options
-            .push(value.to_string());
-        outcome(CommandResponse::success(None, request_id))
+        match operation {
+            "append" => {
+                let Some(value) = command.get(3).and_then(Value::as_str) else {
+                    return outcome(CommandResponse::invalid_parameter(request_id));
+                };
+                self.core
+                    .lock()
+                    .expect("session core poisoned")
+                    .ytdl_raw_options
+                    .push(value.to_string());
+                outcome(CommandResponse::success(None, request_id))
+            }
+            "set" => {
+                let Some(value) = command.get(3).and_then(Value::as_str) else {
+                    return outcome(CommandResponse::invalid_parameter(request_id));
+                };
+                let mut core = self.core.lock().expect("session core poisoned");
+                core.ytdl_raw_options.clear();
+                if !value.trim().is_empty() {
+                    core.ytdl_raw_options.push(value.to_string());
+                }
+                outcome(CommandResponse::success(None, request_id))
+            }
+            "clr" => {
+                if command.len() > 4
+                    || (command.len() == 4 && command.get(3).and_then(Value::as_str).is_none())
+                {
+                    return outcome(CommandResponse::invalid_parameter(request_id));
+                }
+                self.core
+                    .lock()
+                    .expect("session core poisoned")
+                    .ytdl_raw_options
+                    .clear();
+                outcome(CommandResponse::success(None, request_id))
+            }
+            _ => outcome(CommandResponse::invalid_parameter(request_id)),
+        }
     }
 
     fn handle_loadfile(
@@ -732,12 +791,34 @@ impl PlayerSession {
         let Some(manifest_value) = command.get(1) else {
             return outcome(CommandResponse::invalid_parameter(request_id));
         };
-        if command.len() < 2 || command.len() > 3 {
+        if command.len() < 2 || command.len() > 4 {
             return outcome(CommandResponse::invalid_parameter(request_id));
         }
-        if let Some(mode) = command.get(2) {
-            if mode.as_str() != Some("replace") {
+        let options_value = match command.get(2) {
+            None => None,
+            Some(Value::String(mode)) => {
+                if mode != "replace" {
+                    return outcome(CommandResponse::invalid_parameter(request_id));
+                }
+                command.get(3)
+            }
+            Some(Value::Object(_)) if command.len() == 3 => command.get(2),
+            Some(_) => return outcome(CommandResponse::invalid_parameter(request_id)),
+        };
+        let mut start = 0.0;
+        if let Some(options) = options_value {
+            let Some(options) = options.as_object() else {
                 return outcome(CommandResponse::invalid_parameter(request_id));
+            };
+            if let Some(value) = options.get("start") {
+                start = value
+                    .as_str()
+                    .and_then(|text| text.parse::<f64>().ok())
+                    .or_else(|| value.as_f64())
+                    .unwrap_or(f64::NAN);
+                if !start.is_finite() || start < 0.0 {
+                    return outcome(CommandResponse::invalid_parameter(request_id));
+                }
             }
         }
         let (had_file, generation) = self.stop_current_playback_for_load("load-manifest");
@@ -756,21 +837,20 @@ impl PlayerSession {
         let manifest = match parse_ipc_stream_manifest(manifest_value) {
             Ok(manifest) => manifest,
             Err(error) => {
-                self.fail_load(generation, error, Vec::new());
+                let diagnostics = manifest_failure_diagnostics(&error);
+                self.fail_load(generation, error, diagnostics);
                 return outcome(CommandResponse::invalid_parameter(request_id));
             }
         };
         let resume_paused = self.core.lock().expect("session core poisoned").pause;
-        self.spawn_manifest_load(generation, manifest, 0.0, resume_paused);
+        self.spawn_manifest_load(generation, manifest, start, resume_paused);
         outcome(CommandResponse::success(None, request_id))
     }
 
     fn current_ytdl_options(&self) -> (YtdlOptions, String) {
         let core = self.core.lock().expect("session core poisoned");
         let mut options = self.ytdl_options.clone();
-        options
-            .raw_options
-            .extend(core.extra_ytdl_raw_options.iter().cloned());
+        options.raw_options = core.ytdl_raw_options.clone();
         (options, core.ytdl_format.clone())
     }
 
@@ -811,6 +891,7 @@ impl PlayerSession {
         }
         tokio::task::spawn_blocking(move || {
             let shared_device = wait_shared_zero_copy_device(&session.window_link, &cancel);
+            let before_decoder = || session.join_previous_teardown();
             let (result, diagnostics) = load_media_target_with_diagnostics(
                 &url,
                 spec,
@@ -822,6 +903,7 @@ impl PlayerSession {
                 cache_capacity_bytes,
                 forward_capacity_bytes,
                 shared_device,
+                before_decoder,
             );
             match result {
                 Ok(media) => {
@@ -868,7 +950,7 @@ impl PlayerSession {
         }
         tokio::task::spawn_blocking(move || {
             let shared_device = wait_shared_zero_copy_device(&session.window_link, &cancel);
-            let result = load_stream_manifest(
+            let result = load_stream_manifest_with_options(
                 &manifest,
                 spec,
                 start,
@@ -878,12 +960,18 @@ impl PlayerSession {
                 cache_capacity_bytes,
                 forward_capacity_bytes,
                 shared_device,
+                true,
+                || session.join_previous_teardown(),
             );
             match result {
                 Ok(media) => {
                     session.finish_media_load(generation, media, start, resume_paused, Vec::new())
                 }
-                Err(error) => session.fail_load(generation, error.to_string(), Vec::new()),
+                Err(error) => {
+                    let error_text = error.to_string();
+                    let diagnostics = manifest_failure_diagnostics(&error_text);
+                    session.fail_load(generation, error_text, diagnostics);
+                }
             }
         });
     }
@@ -916,6 +1004,7 @@ impl PlayerSession {
         if !self.is_current_generation(generation) {
             return;
         }
+        self.join_previous_teardown();
         self.emit_ytdl_log_messages(&diagnostics);
         let mut playback = None;
         let mut sink_handle = None;
@@ -1089,6 +1178,13 @@ impl PlayerSession {
         let mut events = self.ytdl_log_events(diagnostics);
         events.push(SessionEvent::Broadcast(end_file_event("error")));
         self.emit_events(events);
+        let has_active_media = {
+            let core = self.core.lock().expect("session core poisoned");
+            core.playback.is_some() || core.video.is_some()
+        };
+        if !has_active_media {
+            self.sink.release_idle_stream();
+        }
     }
 
     fn on_eof(self: &Arc<Self>, generation: u64, audio_epoch: Option<u64>) {
@@ -1295,6 +1391,8 @@ impl PlayerSession {
             }
             let Some(playback) = core.playback.clone() else {
                 core.audio_device = device.to_string();
+                drop(core);
+                self.sink.release_idle_stream();
                 return true;
             };
             (
@@ -1357,13 +1455,24 @@ impl PlayerSession {
         }
     }
 
+    fn join_previous_teardown(&self) {
+        let handle = self
+            .previous_teardown
+            .lock()
+            .expect("previous teardown poisoned")
+            .take();
+        if let Some(join) = handle {
+            let _ = join.join();
+        }
+    }
+
     fn stop_current_playback(&self, advance_generation: bool) -> (bool, u64) {
-        self.stop_current_playback_matching(advance_generation, None, None)
+        self.stop_current_playback_matching(advance_generation, None, None, false)
             .expect("generation を限定しない停止は必ず実行できる")
     }
 
     fn stop_current_playback_for_load(&self, url: &str) -> (bool, u64) {
-        self.stop_current_playback_matching(true, None, Some(url))
+        self.stop_current_playback_matching(true, None, Some(url), true)
             .expect("generation を限定しない停止は必ず実行できる")
     }
 
@@ -1372,6 +1481,7 @@ impl PlayerSession {
         advance_generation: bool,
         expected_generation: Option<u64>,
         new_source_url: Option<&str>,
+        overlap_teardown: bool,
     ) -> Option<(bool, u64)> {
         let _operation = self
             .playback_operation
@@ -1422,23 +1532,78 @@ impl PlayerSession {
             )
         };
         let cache_was_paused = stopped_cache_state;
+        let had_media = playback.is_some() || video.is_some();
         self.window_link.clear_playback(generation);
-        if let Some(playback) = &playback {
-            playback.request_stop();
-        }
-        if let Some(handle) = handle.as_mut() {
-            handle.stop_and_join();
-        }
-        if let Some(streaming) = &streaming_audio {
-            streaming.stop();
-        }
-        if let Some(video) = &video {
-            video.stop();
+        if overlap_teardown {
+            if let Some(playback) = &playback {
+                playback.request_stop();
+            }
+            if let Some(handle) = handle.as_mut() {
+                handle.detach_for_transition();
+            }
+            if let Some(streaming) = &streaming_audio {
+                streaming.request_stop();
+            }
+            if let Some(video) = &video {
+                video.request_stop();
+            }
+            // 先行する回収スレッドがあれば先に合流して同時稼働数を 1 本に有界化する。
+            self.join_previous_teardown();
+            if playback.is_some()
+                || handle.is_some()
+                || streaming_audio.is_some()
+                || video.is_some()
+            {
+                let join = std::thread::Builder::new()
+                    .name("ytb-prev-teardown".to_string())
+                    .spawn(move || {
+                        if let Some(mut handle) = handle {
+                            handle.stop_and_join();
+                        }
+                        if let Some(streaming) = streaming_audio {
+                            streaming.stop();
+                        }
+                        if let Some(video) = video {
+                            video.stop();
+                        }
+                        drop(playback);
+                    });
+                match join {
+                    Ok(join) => {
+                        let replaced = self
+                            .previous_teardown
+                            .lock()
+                            .expect("previous teardown poisoned")
+                            .replace(join);
+                        if let Some(old) = replaced {
+                            let _ = old.join();
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "旧ストリーム回収スレッド起動失敗のため同期回収へ退避");
+                    }
+                }
+            }
+        } else {
+            self.join_previous_teardown();
+            if let Some(playback) = &playback {
+                playback.request_stop();
+            }
+            if let Some(handle) = handle.as_mut() {
+                handle.stop_and_join();
+            }
+            if let Some(streaming) = &streaming_audio {
+                streaming.stop();
+            }
+            if let Some(video) = &video {
+                video.stop();
+            }
+            self.sink.release_idle_stream();
         }
         if cache_was_paused {
             self.emit_events(self.observer_events("paused-for-cache", Value::Bool(false)));
         }
-        Some((playback.is_some() || video.is_some(), generation))
+        Some((had_media, generation))
     }
 
     fn property_value(&self, property: &str) -> Option<Value> {
@@ -2342,7 +2507,7 @@ impl PlayerSession {
         resume_paused: bool,
     ) {
         let Some((_, generation)) =
-            self.stop_current_playback_matching(true, Some(generation), None)
+            self.stop_current_playback_matching(true, Some(generation), None, true)
         else {
             return;
         };
@@ -2352,7 +2517,7 @@ impl PlayerSession {
 
     fn fail_active_stream(self: &Arc<Self>, generation: u64) {
         if self
-            .stop_current_playback_matching(true, Some(generation), None)
+            .stop_current_playback_matching(true, Some(generation), None, false)
             .is_some()
         {
             self.emit_events(vec![SessionEvent::Broadcast(end_file_event("error"))]);
@@ -2532,6 +2697,13 @@ impl PlayerSession {
             self.emit_events(events);
         }
         video_eof_generation.map(|generation| PositionNotifierAction::VideoEof { generation })
+    }
+}
+
+impl Drop for PlayerSession {
+    fn drop(&mut self) {
+        self.join_previous_teardown();
+        self.sink.release_idle_stream();
     }
 }
 
@@ -2896,7 +3068,7 @@ fn load_media_file_with_device(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn load_media_target_with_diagnostics(
+fn load_media_target_with_diagnostics<F>(
     url: &str,
     output_spec: crate::model::AudioSpec,
     start: f64,
@@ -2907,11 +3079,16 @@ fn load_media_target_with_diagnostics(
     cache_capacity_bytes: usize,
     forward_capacity_bytes: usize,
     shared_device: SharedZeroCopyDevice,
+    before_decoder_init: F,
 ) -> (
     Result<LoadedMedia, crate::error::YtbError>,
     Vec<YtdlDiagnostic>,
-) {
+)
+where
+    F: Fn(),
+{
     if !should_resolve_with_ytdl(url, ytdl_options.enabled) {
+        before_decoder_init();
         return (
             load_media_file_with_device(
                 Path::new(url),
@@ -2930,7 +3107,7 @@ fn load_media_target_with_diagnostics(
         Some(cancel) => YtdlResolver::with_cancel(ytdl_options.clone(), cancel),
         None => YtdlResolver::new(ytdl_options.clone()),
     };
-    let result = load_media_target_with_resolver_and_device(
+    let result = load_media_target_with_resolver_and_device_hook(
         url,
         output_spec,
         start,
@@ -2942,6 +3119,7 @@ fn load_media_target_with_diagnostics(
         cache_capacity_bytes,
         forward_capacity_bytes,
         shared_device,
+        &before_decoder_init,
     );
     (result, resolver.take_diagnostics())
 }
@@ -2975,6 +3153,7 @@ fn load_media_target_with_resolver(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn load_media_target_with_resolver_and_device(
     url: &str,
@@ -2989,6 +3168,37 @@ fn load_media_target_with_resolver_and_device(
     forward_capacity_bytes: usize,
     shared_device: SharedZeroCopyDevice,
 ) -> Result<LoadedMedia, crate::error::YtbError> {
+    load_media_target_with_resolver_and_device_hook(
+        url,
+        output_spec,
+        start,
+        ytdl_options,
+        format_expression,
+        resolver,
+        cancel,
+        hwdec,
+        cache_capacity_bytes,
+        forward_capacity_bytes,
+        shared_device,
+        &|| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_media_target_with_resolver_and_device_hook(
+    url: &str,
+    output_spec: crate::model::AudioSpec,
+    start: f64,
+    ytdl_options: &YtdlOptions,
+    format_expression: &str,
+    resolver: &dyn StreamResolver,
+    cancel: Option<&Arc<AtomicBool>>,
+    hwdec: HwDecodeMode,
+    cache_capacity_bytes: usize,
+    forward_capacity_bytes: usize,
+    shared_device: SharedZeroCopyDevice,
+    before_decoder_init: &dyn Fn(),
+) -> Result<LoadedMedia, crate::error::YtbError> {
     let first = load_resolved_media_once(
         url,
         output_spec,
@@ -3001,6 +3211,7 @@ fn load_media_target_with_resolver_and_device(
         cache_capacity_bytes,
         forward_capacity_bytes,
         shared_device.clone(),
+        before_decoder_init,
     );
     match first {
         Err(error) if error.is_http_forbidden() => {
@@ -3017,6 +3228,7 @@ fn load_media_target_with_resolver_and_device(
                 cache_capacity_bytes,
                 forward_capacity_bytes,
                 shared_device,
+                before_decoder_init,
             )
         }
         result => result,
@@ -3036,6 +3248,7 @@ fn load_resolved_media_once(
     cache_capacity_bytes: usize,
     forward_capacity_bytes: usize,
     shared_device: SharedZeroCopyDevice,
+    before_decoder_init: &dyn Fn(),
 ) -> Result<LoadedMedia, crate::error::YtbError> {
     let manifest = resolver.resolve(url, format_expression)?;
     if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
@@ -3043,7 +3256,7 @@ fn load_resolved_media_once(
             "loadfile がキャンセルされました".to_string(),
         ));
     }
-    load_stream_manifest(
+    load_stream_manifest_with_options(
         &manifest,
         output_spec,
         start,
@@ -3053,6 +3266,8 @@ fn load_resolved_media_once(
         cache_capacity_bytes,
         forward_capacity_bytes,
         shared_device,
+        false,
+        before_decoder_init,
     )
 }
 
@@ -3099,7 +3314,7 @@ fn youtube_url_kind(url: &str) -> Option<()> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn load_stream_manifest(
+fn load_stream_manifest_with_options<F>(
     manifest: &StreamManifest,
     output_spec: crate::model::AudioSpec,
     start: f64,
@@ -3109,26 +3324,37 @@ fn load_stream_manifest(
     cache_capacity_bytes: usize,
     forward_capacity_bytes: usize,
     shared_device: SharedZeroCopyDevice,
-) -> Result<LoadedMedia, crate::error::YtbError> {
+    direct_manifest_probe: bool,
+    before_decoder_init: F,
+) -> Result<LoadedMedia, crate::error::YtbError>
+where
+    F: FnOnce(),
+{
     if !manifest.has_media() {
         return Err(crate::error::YtbError::InvalidInput(
             "StreamManifest に映像と音声のどちらもありません".to_string(),
         ));
     }
+    let same_source_urls = match (&manifest.video, &manifest.audio) {
+        (Some(video), Some(audio)) => video.url == audio.url && video.headers == audio.headers,
+        _ => false,
+    };
+    let build_media_input = |source: &StreamSource, want_video: bool, want_audio: bool| {
+        let mut lavf = ytdl_options.lavf_options.clone();
+        if direct_manifest_probe {
+            apply_direct_manifest_probe_options(&mut lavf, source, want_video, want_audio);
+        }
+        source.to_media_input(&lavf)
+    };
     let video_input = manifest
         .video
         .as_ref()
-        .map(|source| source.to_media_input(&ytdl_options.lavf_options));
+        .map(|source| build_media_input(source, true, same_source_urls));
     let audio_input = manifest
         .audio
         .as_ref()
-        .map(|source| source.to_media_input(&ytdl_options.lavf_options));
-    let same_media_input = match (&video_input, &audio_input) {
-        (Some(video), Some(audio)) => {
-            video.location == audio.location && video.headers == audio.headers
-        }
-        _ => false,
-    };
+        .map(|source| build_media_input(source, same_source_urls, true));
+    let same_media_input = same_source_urls && video_input.is_some() && audio_input.is_some();
     let mut demux_video = None;
     let mut demux_audio = None;
     let mut probed_duration = 0.0_f64;
@@ -3258,9 +3484,14 @@ fn load_stream_manifest(
     } else {
         None
     };
+    let video_fps_hint = manifest.video.as_ref().and_then(|v| v.fps);
+    // 旧デコーダ・旧デマクサの回収を新規 D3D11VA/音声デコーダ初期化より前に完了させ、
+    // 単一 ID3D11Device やメモリ上限との競合を構造的に排除する。
+    before_decoder_init();
     let video = demux_video
         .and_then(|(demuxer, stream)| {
-            stream.map(|stream| {
+            stream.map(|mut stream| {
+                stream.fps_hint = video_fps_hint;
                 start_video_handle_shared(
                     demuxer,
                     stream,
@@ -4934,5 +5165,195 @@ mod tests {
         assert!((headless_fwd - (1.0 + interval)).abs() < 1e-6);
         let stale_fwd = compute_frame_step_target(1, 5.0, interval, 1.0, Some(1.0), || None);
         assert!((stale_fwd - (5.0 + interval)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parse_ipc_stream_manifest_accepts_optional_metadata_hints_and_masks_failure_diagnostics() {
+        let manifest_with_hints = serde_json::json!({
+            "video": {
+                "url": "https://rr1---sn-test.googlevideo.com/videoplayback?expire=9999999999&sig=SECRET",
+                "headers": {"User-Agent": "Mozilla/5.0"},
+                "ext": "mp4",
+                "protocol": "https",
+                "codec": "av01.0.08M.08",
+                "width": 1920,
+                "height": 1080,
+                "fps": 60.0
+            },
+            "audio": {
+                "url": "https://rr1---sn-test.googlevideo.com/videoplayback?itag=251",
+                "headers": {},
+                "ext": "webm",
+                "protocol": "https"
+            },
+            "duration_seconds": 120.5,
+            "subtitles": [],
+            "title": "Hint Test"
+        });
+        let parsed = parse_ipc_stream_manifest(&manifest_with_hints).expect("hints parsed");
+        let video = parsed.video.expect("video present");
+        assert_eq!(video.extension, "mp4");
+        assert_eq!(video.protocol, "https");
+        assert_eq!(video.codec, "av01.0.08M.08");
+        assert_eq!(video.width, Some(1920));
+        assert_eq!(video.height, Some(1080));
+        assert_eq!(video.fps, Some(60.0));
+
+        // 既存クライアント互換: ヒント省略でも受理
+        let minimal = serde_json::json!({
+            "video": {"url": "https://example.com/v.mp4", "headers": {}}
+        });
+        let parsed_min = parse_ipc_stream_manifest(&minimal).expect("minimal parsed");
+        assert_eq!(parsed_min.video.expect("video").height, None);
+
+        // 診断ログは署名クエリや token を伏せ字にし、終端印を同時生成する
+        let diags = manifest_failure_diagnostics(
+            "HTTP 403 Forbidden https://rr1---sn-test.googlevideo.com/videoplayback?expire=1&sig=SUPERSECRET&po_token=TOK123",
+        );
+        assert_eq!(diags.len(), 2);
+        assert!(diags[0].text.starts_with("ERROR: load-manifest failed:"));
+        assert!(!diags[0].text.contains("SUPERSECRET"));
+        assert!(!diags[0].text.contains("TOK123"));
+        assert!(diags[0].text.contains("?<redacted>"));
+        assert_eq!(diags[1].text, "youtube-dl failed\n");
+    }
+
+    #[test]
+    fn change_list_ytdl_raw_options_supports_append_set_and_clr() {
+        let mut ytdl_options = YtdlOptions::default();
+        ytdl_options
+            .raw_options
+            .push("extractor-args=youtube:po_token=INITIAL".to_string());
+        let session = PlayerSession::new_with_ytdl(
+            Arc::new(NullAudioSink::new()),
+            true,
+            100.0,
+            1.0,
+            "auto".to_string(),
+            ytdl_options,
+        );
+
+        let r_set = session.handle_command(
+            1,
+            CommandRequest {
+                command: vec![
+                    Value::from("change-list"),
+                    Value::from("ytdl-raw-options"),
+                    Value::from("set"),
+                    Value::from("extractor-args=youtube:po_token=UPDATED"),
+                ],
+                request_id: Some(1),
+            },
+        );
+        assert_eq!(r_set.response.error, "success");
+        assert_eq!(
+            session.current_ytdl_options().0.raw_options,
+            vec!["extractor-args=youtube:po_token=UPDATED".to_string()]
+        );
+
+        let r_append = session.handle_command(
+            1,
+            CommandRequest {
+                command: vec![
+                    Value::from("change-list"),
+                    Value::from("ytdl-raw-options"),
+                    Value::from("append"),
+                    Value::from("cookies-from-browser=firefox"),
+                ],
+                request_id: Some(2),
+            },
+        );
+        assert_eq!(r_append.response.error, "success");
+        assert_eq!(session.current_ytdl_options().0.raw_options.len(), 2);
+
+        let r_clr = session.handle_command(
+            1,
+            CommandRequest {
+                command: vec![
+                    Value::from("change-list"),
+                    Value::from("ytdl-raw-options"),
+                    Value::from("clr"),
+                    Value::from(""),
+                ],
+                request_id: Some(3),
+            },
+        );
+        assert_eq!(r_clr.response.error, "success");
+        assert!(session.current_ytdl_options().0.raw_options.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rapid_20_consecutive_switches_keep_teardown_bounded_and_clean() {
+        let session = PlayerSession::new(
+            Arc::new(NullAudioSink::new()),
+            true,
+            100.0,
+            1.0,
+            "auto".to_string(),
+        );
+        let spec = session.sink.spec();
+        for i in 0..20_u64 {
+            let track = AudioTrack {
+                spec,
+                samples: vec![0.1; 4800],
+                duration: 0.05,
+                title: format!("clip-{i}"),
+            };
+            let (_, generation) =
+                session.stop_current_playback_for_load(&format!("https://example.com/v{i}.mp4"));
+            session.finish_load(generation, track, 0.0);
+        }
+        // quit で最終停止・全スレッド回収が完了すること
+        let quit = session.handle_command(
+            1,
+            CommandRequest {
+                command: vec![Value::from("quit")],
+                request_id: Some(99),
+            },
+        );
+        assert_eq!(quit.response.error, "success");
+        assert!(quit.shutdown);
+        assert!(session
+            .previous_teardown
+            .lock()
+            .expect("teardown lock")
+            .is_none());
+    }
+
+    #[test]
+    fn handle_load_manifest_validates_start_option_and_rejects_invalid_values() {
+        let session = PlayerSession::new(
+            Arc::new(NullAudioSink::new()),
+            true,
+            100.0,
+            1.0,
+            "auto".to_string(),
+        );
+        let bad_neg = session.handle_command(
+            1,
+            CommandRequest {
+                command: vec![
+                    Value::from("load-manifest"),
+                    serde_json::json!({"video":{"url":"https://example.com/a.mp4","headers":{}}}),
+                    Value::from("replace"),
+                    serde_json::json!({"start": "-5"}),
+                ],
+                request_id: Some(10),
+            },
+        );
+        assert_eq!(bad_neg.response.error, "invalid parameter");
+
+        let bad_mode = session.handle_command(
+            1,
+            CommandRequest {
+                command: vec![
+                    Value::from("load-manifest"),
+                    serde_json::json!({"video":{"url":"https://example.com/a.mp4","headers":{}}}),
+                    Value::from("append"),
+                ],
+                request_id: Some(11),
+            },
+        );
+        assert_eq!(bad_mode.response.error, "invalid parameter");
     }
 }

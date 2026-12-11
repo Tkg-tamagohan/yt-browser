@@ -2030,6 +2030,7 @@ impl VideoPlaybackHandle {
         };
         let fps = rational_seconds_per_frame(stream.avg_frame_rate)
             .or_else(|| rational_seconds_per_frame(stream.frame_rate))
+            .or_else(|| stream.fps_hint.filter(|v| v.is_finite() && *v > 0.0))
             .unwrap_or(30.0);
         let (sar_num, sar_den) = stream.sample_aspect_ratio;
         let params = VideoParams {
@@ -2098,6 +2099,7 @@ impl VideoPlaybackHandle {
         let (decoder, hardware_copy) = open_video_decoder(stream.parameters.clone(), hwdec)?;
         let fps = rational_seconds_per_frame(stream.avg_frame_rate)
             .or_else(|| rational_seconds_per_frame(stream.frame_rate))
+            .or_else(|| stream.fps_hint.filter(|v| v.is_finite() && *v > 0.0))
             .unwrap_or(30.0);
         let (sar_num, sar_den) = stream.sample_aspect_ratio;
         let params = VideoParams {
@@ -2171,6 +2173,18 @@ impl VideoPlaybackHandle {
             Ok(generation) => self.shared.set_decode_generation(generation),
             Err(error) => self.shared.set_error(error.to_string()),
         }
+    }
+
+    /// ブロッキング `join()` を行わずにデコード・デマクサへ停止シグナルだけを送出する。
+    pub fn request_stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.shared.block_decode_generation();
+        if let Some(task) = self.task.lock().expect("video task poisoned").as_ref() {
+            task.cancel.store(true, Ordering::Release);
+        }
+        self.shared.wake_queue_waiters();
+        self.packet_stream.close();
+        self.demuxer.request_stop();
     }
 
     pub fn stop(&self) {
