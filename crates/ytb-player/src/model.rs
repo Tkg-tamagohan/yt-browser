@@ -1114,10 +1114,48 @@ pub fn due_frame_tolerance(frame_interval: f64) -> f64 {
 
 /// 表示期限を過ぎたフレームだけを取り出し、表示しない古いフレームを落とす。
 /// まだ表示時刻に達していないフレームはキューへ残す。
+/// 先頭フレームは `master_seconds + tolerance` で早出し受理する一方、
+/// 古い先頭フレームを破棄して後続へ進めるのは後続フレームの PTS が実際に
+/// `master_seconds` へ到達済みの場合に限定し、微小遅延で未来フレームを前倒し選択して
+/// 不要なフレームドロップが発生するのを防ぐ。
 pub fn select_due_frame(
     queue: &mut std::collections::VecDeque<TimedYuv420Frame>,
     master_seconds: f64,
     frame_interval: f64,
+) -> Option<DueFrameSelection> {
+    select_due_frame_with_drop_limit(queue, master_seconds, frame_interval, master_seconds)
+}
+
+/// 前進コマ送り向けに、`target_seconds ± tolerance` の範囲に目標フレームが
+/// 到着済みの場合のみ最新候補まで進める。
+/// まだ目標フレームがデコード済みキューへ届いていない場合はキューを消費せず `None` を返し、
+/// 呼び出し側のシーク再整列へ委ねる。
+pub fn select_forward_step_frame(
+    queue: &mut std::collections::VecDeque<TimedYuv420Frame>,
+    target_seconds: f64,
+    frame_interval: f64,
+) -> Option<DueFrameSelection> {
+    let tolerance = due_frame_tolerance(frame_interval);
+    let has_target_candidate = queue.iter().any(|frame| {
+        frame.pts_seconds >= target_seconds - tolerance
+            && frame.pts_seconds <= target_seconds + tolerance
+    });
+    if !has_target_candidate {
+        return None;
+    }
+    select_due_frame_with_drop_limit(
+        queue,
+        target_seconds,
+        frame_interval,
+        target_seconds + tolerance,
+    )
+}
+
+fn select_due_frame_with_drop_limit(
+    queue: &mut std::collections::VecDeque<TimedYuv420Frame>,
+    master_seconds: f64,
+    frame_interval: f64,
+    drop_limit_seconds: f64,
 ) -> Option<DueFrameSelection> {
     let tolerance = due_frame_tolerance(frame_interval);
     if queue
@@ -1126,18 +1164,18 @@ pub fn select_due_frame(
     {
         return None;
     }
-    let mut selected = None;
-    let mut popped = 0_usize;
-    while let Some(frame) = queue.front() {
-        if frame.pts_seconds > master_seconds + tolerance {
+    let mut selected = queue.pop_front()?;
+    let mut dropped = 0_usize;
+    while let Some(next) = queue.front() {
+        if next.pts_seconds > drop_limit_seconds {
             break;
         }
-        selected = queue.pop_front();
-        popped += 1;
+        selected = queue.pop_front().expect("front verified");
+        dropped += 1;
     }
-    selected.map(|frame| DueFrameSelection {
-        frame,
-        dropped_before_present: popped.saturating_sub(1),
+    Some(DueFrameSelection {
+        frame: selected,
+        dropped_before_present: dropped,
     })
 }
 
@@ -1381,5 +1419,53 @@ mod tests {
             Some(HwDecodeMode::VaapiCopy)
         );
         assert_eq!(HwDecodeMode::VaapiCopy.as_mpv_name(), "vaapi-copy");
+    }
+
+    #[test]
+    fn v42_pace_001_select_due_frame_keeps_front_until_next_frame_reaches_master() {
+        let make = |pts: f64| {
+            TimedYuv420Frame::new(
+                pts,
+                Yuv420Frame::new_planar(
+                    2,
+                    2,
+                    8,
+                    1,
+                    1,
+                    false,
+                    vec![0; 4],
+                    vec![128; 1],
+                    vec![128; 1],
+                ),
+            )
+        };
+        let interval = 1.0 / 60.0;
+        // 先頭フレーム (8.5333s) が 8.7ms 遅れていても、後続フレーム (8.5500s) は
+        // まだ master (8.5420s) より未来にあるため、先頭を破棄せずそのまま選択すること。
+        let mut queue = std::collections::VecDeque::from([make(8.533333), make(8.550000)]);
+        let selected = select_due_frame(&mut queue, 8.5420, interval).expect("front frame");
+        assert!((selected.frame.pts_seconds - 8.533333).abs() < 1e-6);
+        assert_eq!(selected.dropped_before_present, 0);
+        assert_eq!(queue.len(), 1);
+        assert!((queue.front().unwrap().pts_seconds - 8.550000).abs() < 1e-6);
+
+        // 後続フレーム (8.5500s) が実際に master (8.5510s) へ到達済みのときは、
+        // 古い先頭 (8.5333s) を 1 枚ドロップして 8.5500s を選択すること。
+        let mut late_queue =
+            std::collections::VecDeque::from([make(8.533333), make(8.550000), make(8.566667)]);
+        let late = select_due_frame(&mut late_queue, 8.5510, interval).expect("catch-up frame");
+        assert!((late.frame.pts_seconds - 8.550000).abs() < 1e-6);
+        assert_eq!(late.dropped_before_present, 1);
+        assert_eq!(late_queue.len(), 1);
+
+        // 前進コマ送り (target=0.6, interval=0.1) は目標近傍が未到着ならキューを消費せず None を返し、
+        // 目標フレーム到着済みなら現在フレーム (0.5) を飛び越えて 0.6 を返すこと。
+        let mut incomplete = std::collections::VecDeque::from([make(0.4), make(0.5)]);
+        assert!(select_forward_step_frame(&mut incomplete, 0.6, 0.1).is_none());
+        assert_eq!(incomplete.len(), 2);
+        incomplete.push_back(make(0.6));
+        let stepped =
+            select_forward_step_frame(&mut incomplete, 0.6, 0.1).expect("forward step target");
+        assert!((stepped.frame.pts_seconds - 0.6).abs() < 1e-6);
     }
 }
