@@ -1346,6 +1346,27 @@ fn win32_set_window_pos_rect(hwnd: windows_sys::Win32::Foundation::HWND, rect: P
 }
 
 #[cfg(windows)]
+fn win32_reapply_topmost(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    };
+    // SAFETY: 自スレッド所有のウィンドウ HWND へ HWND_TOPMOST を直接再適用する。
+    // winit 0.30 の set_window_level は内部 WindowFlags 差分が空のとき SetWindowPos を
+    // 省略するため、フルスクリーン解除時の最前面維持には Win32 API を直接呼ぶ必要がある。
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+#[cfg(windows)]
 enum ActiveWindowDrag {
     Move {
         hwnd: windows_sys::Win32::Foundation::HWND,
@@ -2090,6 +2111,12 @@ impl PlayerWindowApp {
             let restore_pos = self.pre_fullscreen_pos;
             self.apply_dar_size_for_current_area(&window, dar, restore_pos);
         }
+        #[cfg(windows)]
+        if should_reapply_topmost_on_fullscreen_exit(desired.ontop, exiting_fullscreen) {
+            if let Some(hwnd) = win32_hwnd(&window) {
+                win32_reapply_topmost(hwnd);
+            }
+        }
         let visual_state_changed =
             previous.ontop != desired.ontop || previous.fullscreen != desired.fullscreen;
         self.applied_window_state = Some(desired.clone());
@@ -2128,9 +2155,21 @@ impl PlayerWindowApp {
         ) {
             return;
         }
+        let mut os_exited_fullscreen_with_ontop = false;
         if let Some(applied) = self.applied_window_state.as_mut() {
+            os_exited_fullscreen_with_ontop = should_reapply_topmost_on_fullscreen_exit(
+                applied.ontop,
+                applied.fullscreen && !actual_fullscreen,
+            );
             applied.fullscreen = actual_fullscreen;
             applied.maximized = actual_maximized;
+        }
+        if os_exited_fullscreen_with_ontop {
+            window.set_window_level(WindowLevel::AlwaysOnTop);
+            #[cfg(windows)]
+            if let Some(hwnd) = win32_hwnd(window) {
+                win32_reapply_topmost(hwnd);
+            }
         }
     }
 
@@ -2424,6 +2463,7 @@ impl PlayerWindowApp {
 
     fn resize_surface(&mut self, width: u32, height: u32) {
         self.current_frame_presented = false;
+        self.surface_cleared = false;
         #[cfg(windows)]
         {
             if let (Some(surface), Some(renderer)) = (self.surface.as_mut(), self.renderer.as_ref())
@@ -2610,11 +2650,7 @@ impl PlayerWindowApp {
     }
 }
 
-/// 予定起床由来の再描画で新規フレームが未到達かつ現行フレームが既にサーフェスへ提示済みの場合、
-/// 同一フレームの重複 `Present`（1 VBlank 占有による次フレーム遅延）を抑止すべきか判定する。
-/// フルスクリーン解除時に Windows の `set_fullscreen(None)` が `HWND_TOPMOST` を
-/// 落とす可能性に備え、`ontop` の変化時に加えて `exiting_fullscreen && desired_ontop`
-/// でも `window.set_window_level` を再適用する。
+/// フルスクリーン解除時に `ontop` が有効なままなら `window.set_window_level` の再適用対象とする。
 fn should_apply_window_level(
     previous_ontop: bool,
     desired_ontop: bool,
@@ -2623,6 +2659,18 @@ fn should_apply_window_level(
     previous_ontop != desired_ontop || (exiting_fullscreen && desired_ontop)
 }
 
+/// フルスクリーン解除後に最前面（Windows は `HWND_TOPMOST` 直接再適用）を再適用すべきか判定する。
+/// `winit 0.30` の Windows 実装は内部 `WindowFlags` 差分が空だと `SetWindowPos` を省略するため、
+/// `ontop` が既に有効なフルスクリーン解除では Win32 API での直接再適用が必要になる。
+fn should_reapply_topmost_on_fullscreen_exit(
+    desired_ontop: bool,
+    exiting_fullscreen: bool,
+) -> bool {
+    exiting_fullscreen && desired_ontop
+}
+
+/// 予定起床由来の再描画で新規フレームが未到達かつ現行フレームが既にサーフェスへ提示済みの場合、
+/// 同一フレームの重複 `Present`（1 VBlank 占有による次フレーム遅延）を抑止すべきか判定する。
 fn should_skip_redundant_present(
     scheduled_only: bool,
     has_new_frame: bool,
@@ -3914,11 +3962,15 @@ mod tests {
     fn should_apply_window_level_reapplies_ontop_when_exiting_fullscreen() {
         // フルスクリーン解除時に ontop=true なら HWND_TOPMOST 脱落対策で再適用する
         assert!(should_apply_window_level(true, true, true));
+        assert!(should_reapply_topmost_on_fullscreen_exit(true, true));
         // 通常時の変化なしは不要
         assert!(!should_apply_window_level(true, true, false));
+        assert!(!should_reapply_topmost_on_fullscreen_exit(true, false));
         assert!(!should_apply_window_level(false, false, false));
+        assert!(!should_reapply_topmost_on_fullscreen_exit(false, false));
         // フルスクリーン解除時でも ontop=false のままなら再適用不要
         assert!(!should_apply_window_level(false, false, true));
+        assert!(!should_reapply_topmost_on_fullscreen_exit(false, true));
         // ontop の明示切替は常に適用する
         assert!(should_apply_window_level(false, true, false));
         assert!(should_apply_window_level(true, false, false));

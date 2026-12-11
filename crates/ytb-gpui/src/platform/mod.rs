@@ -291,7 +291,7 @@ pub fn enumerate_monitor_names() -> Option<Vec<Option<String>>> {
     None
 }
 
-/// 接続中モニターの詳細一覧（位置・サイズ・プライマリ）を Win32 API で列挙する（PiP 整列用）。
+/// 接続中モニターの詳細一覧（位置・サイズ・プライマリ）を Win32 API で列挙する（再生窓整列用）。
 #[cfg(windows)]
 pub fn enumerate_monitors() -> Vec<ytb_core::model::MonitorInfo> {
     use std::ffi::OsString;

@@ -60,7 +60,7 @@ impl PopupWindowPort for NoopPopupWindow {
     fn close_popup(&self, _video_id: &str) {}
 }
 
-/// 接続中モニターの一覧取得ポート（`mpv::manager` の `--screen` 解決・PiP 整列で利用）。
+/// 接続中モニターの一覧取得ポート（`mpv::manager` の `--screen` 解決・再生窓整列で利用）。
 pub trait MonitorProvider: Send + Sync {
     /// 現在接続中モニターの表示名一覧を返す（列挙失敗時は `None`）。
     fn monitor_names(&self) -> Option<Vec<Option<String>>>;
