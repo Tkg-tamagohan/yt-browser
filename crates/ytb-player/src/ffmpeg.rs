@@ -1069,7 +1069,7 @@ impl VideoPlaybackShared {
     }
 
     #[cfg(test)]
-    fn with_cache_capacity(
+    pub(crate) fn with_cache_capacity(
         params: VideoParams,
         color_metadata: VideoColorMetadata,
         cache_capacity_bytes: usize,
@@ -1522,6 +1522,25 @@ impl VideoPlaybackShared {
             .is_some()
     }
 
+    /// 現在画面へ提示中（または差し込み済み `step_frame`）のフレーム PTS を返す。
+    /// 複数ロックを同時に保持しないリーフロック規律を守る。
+    pub fn presented_pts_seconds(&self) -> Option<f64> {
+        if let Some(pts) = self
+            .step_frame
+            .lock()
+            .expect("step frame poisoned")
+            .as_ref()
+            .map(|frame| frame.pts_seconds)
+        {
+            return Some(pts);
+        }
+        self.last_presented
+            .lock()
+            .expect("last presented poisoned")
+            .as_ref()
+            .map(|frame| frame.pts_seconds)
+    }
+
     /// `target + tolerance` 以下で最も現在位置に近いフレーム PTS を返す。
     /// `frame_cache` が無効な通常再生中でも `step_frame`・`queue`・`last_presented` から
     /// 表示中フレームの PTS を取得できる。
@@ -1729,6 +1748,11 @@ impl VideoPlaybackShared {
             .store(self.transfer_epoch(), Ordering::Release);
         self.eof_reached.store(false, Ordering::Release);
         *self.error.lock().expect("video error poisoned") = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_test_frame_for_pacing(&self, frame: TimedYuv420Frame) {
+        self.push_frame(frame);
     }
 
     fn push_frame(&self, frame: TimedYuv420Frame) {

@@ -2118,7 +2118,7 @@ impl PlayerSession {
             .playback_operation
             .lock()
             .expect("playback operation poisoned");
-        let (playback, video, duration, was_paused, generation) = {
+        let (playback, video, duration, was_paused, generation, core_speed) = {
             let core = self.core.lock().expect("session core poisoned");
             (
                 core.playback.clone(),
@@ -2126,12 +2126,17 @@ impl PlayerSession {
                 core.duration,
                 core.pause,
                 core.generation,
+                core.speed,
             )
         };
         let Some(video) = video else {
             return outcome(CommandResponse::success(None, request_id));
         };
         let interval = video.shared().params().frame_interval();
+        let current_speed = playback
+            .as_ref()
+            .map(|playback| playback.control().speed)
+            .unwrap_or(core_speed);
         let position = {
             let core = self.core.lock().expect("session core poisoned");
             playback
@@ -2139,23 +2144,22 @@ impl PlayerSession {
                 .map(|playback| playback.position_seconds())
                 .unwrap_or_else(|| fallback_position(&core))
         };
-        // 逆方向は表示中フレームの pts を起点にする。
-        // 再生終了時など position が最終フレームの末端にあると、
-        // position - interval が同じフレームへ落ちて最初の 1 回が動かないため。
-        // 起点フレームは表示中フレームに限る。GOP 遡及デコード途中の古い先行
-        // フレームを起点にすると数秒前へのワープになるため、現在位置から
-        // 1.5 フレーム期間以内のものだけを採用する。
-        let mut target = if direction < 0 {
-            match video
-                .shared()
-                .latest_pts_at_or_before(position, interval * 0.5)
-            {
-                Some(pts) if (position - pts) <= interval * 1.5 => pts - interval,
-                _ => position - interval,
-            }
-        } else {
-            position + interval
-        };
+        // 画面へ提示済みのフレーム PTS（内挿ペーシングで確定音声位置より先行した場合を含む）が
+        // 有効範囲にあれば、前進・後退とも表示中フレームを起点に ±1 フレームだけ進める。
+        // 未提示のヘッドレス実行や範囲外の古い提示値では従来の音声位置基準へフォールバックする。
+        let presented_pts = video.shared().presented_pts_seconds();
+        let mut target = compute_frame_step_target(
+            direction,
+            position,
+            interval,
+            current_speed,
+            presented_pts,
+            || {
+                video
+                    .shared()
+                    .latest_pts_at_or_before(position, interval * 0.5)
+            },
+        );
         if target < 0.0 {
             target = 0.0;
         }
@@ -2674,6 +2678,37 @@ fn clamp_media_position(position: f64, duration: Option<f64>) -> f64 {
     match duration {
         Some(duration) if duration.is_finite() && duration > 0.0 => position.min(duration),
         _ => position,
+    }
+}
+
+/// コマ送りの目標時刻を算出する。
+/// 画面へ提示済みのフレーム PTS（内挿ペーシングで確定音声位置より先行した場合を含む）が
+/// 有効範囲にあれば、前進・後退とも表示中フレームを起点に ±1 フレームだけ進める。
+fn compute_frame_step_target(
+    direction: i32,
+    position: f64,
+    interval: f64,
+    speed: f64,
+    presented_pts: Option<f64>,
+    fallback_backward_pts: impl FnOnce() -> Option<f64>,
+) -> f64 {
+    let max_forward_lead =
+        crate::clock::MAX_CLOCK_INTERPOLATION_SECONDS * speed.max(1.0) + interval * 1.5;
+    let valid_presented = presented_pts
+        .filter(|&pts| pts >= position - interval * 1.5 && pts <= position + max_forward_lead);
+    if direction < 0 {
+        if let Some(pts) = valid_presented {
+            pts - interval
+        } else {
+            match fallback_backward_pts() {
+                Some(pts) if (position - pts) <= interval * 1.5 => pts - interval,
+                _ => position - interval,
+            }
+        }
+    } else if let Some(pts) = valid_presented {
+        pts + interval
+    } else {
+        position + interval
     }
 }
 
@@ -4781,5 +4816,123 @@ mod tests {
         assert_eq!(yuv10_frame.pixel_format_name(), "yuv420p10le");
 
         playing.stop_current_playback(false);
+    }
+
+    #[test]
+    fn v42_pace_004_frame_step_uses_presented_pts_across_interpolated_pacing_lead() {
+        let interval = 1.0 / 60.0;
+        let make_frame = |pts: f64| {
+            crate::model::TimedYuv420Frame::new(
+                pts,
+                crate::model::Yuv420Frame::new_planar(
+                    2,
+                    2,
+                    8,
+                    1,
+                    1,
+                    false,
+                    vec![0; 4],
+                    vec![128; 1],
+                    vec![128; 1],
+                ),
+            )
+        };
+
+        // 1.0x: 確定音声位置 1.000s に対し、内挿ペーシング位置 1.010s で 1.0167s が提示済み
+        let shared = crate::ffmpeg::VideoPlaybackShared::with_cache_capacity(
+            crate::model::VideoParams {
+                width: 2,
+                height: 2,
+                fps: 60.0,
+                sar_num: 1,
+                sar_den: 1,
+            },
+            crate::hdr::VideoColorMetadata::default(),
+            1024,
+        );
+        for pts in [
+            1.0,
+            1.0 + interval,
+            1.0 + interval * 2.0,
+            1.0 + interval * 3.0,
+        ] {
+            shared.push_test_frame_for_pacing(make_frame(pts));
+        }
+        // 先行 VBlank で 1.000s を表示した後、内挿ペーシング位置 1.010s で 1.0167s が提示済み
+        let _ = shared.take_due_frame(1.000).expect("1.0x initial");
+        let presented = shared.take_due_frame(1.010).expect("1.0x presented");
+        assert!((presented.pts_seconds - (1.0 + interval)).abs() < 1e-6);
+        assert_eq!(shared.presented_pts_seconds(), Some(presented.pts_seconds));
+
+        let fwd_target = compute_frame_step_target(
+            1,
+            1.0,
+            interval,
+            1.0,
+            shared.presented_pts_seconds(),
+            || shared.latest_pts_at_or_before(1.0, interval * 0.5),
+        );
+        assert!((fwd_target - (1.0 + interval * 2.0)).abs() < 1e-6);
+        // キュー先頭 (1.0333s) から O(1) で直接取り出せること（シーク退避・ゼロコピー解除しない）
+        let stepped = shared
+            .take_forward_step_frame(fwd_target)
+            .expect("queue fast-path hit at 1.0x");
+        assert!((stepped.pts_seconds - (1.0 + interval * 2.0)).abs() < 1e-6);
+
+        let bwd_target =
+            compute_frame_step_target(-1, 1.0, interval, 1.0, Some(1.0 + interval), || {
+                shared.latest_pts_at_or_before(1.0, interval * 0.5)
+            });
+        assert!((bwd_target - 1.0).abs() < 1e-6);
+
+        // 2.0x: 確定音声位置 1.000s に対し、内挿 1.030s で 1.0333s が提示済み
+        let shared_2x = crate::ffmpeg::VideoPlaybackShared::with_cache_capacity(
+            crate::model::VideoParams {
+                width: 2,
+                height: 2,
+                fps: 60.0,
+                sar_num: 1,
+                sar_den: 1,
+            },
+            crate::hdr::VideoColorMetadata::default(),
+            1024,
+        );
+        for k in 0..=4 {
+            shared_2x.push_test_frame_for_pacing(make_frame(1.0 + interval * k as f64));
+        }
+        let _ = shared_2x.take_due_frame(1.000).expect("2.0x f0");
+        let _ = shared_2x.take_due_frame(1.015).expect("2.0x f1");
+        let presented_2x = shared_2x.take_due_frame(1.030).expect("2.0x presented");
+        assert!((presented_2x.pts_seconds - (1.0 + interval * 2.0)).abs() < 1e-6);
+
+        let fwd_2x = compute_frame_step_target(
+            1,
+            1.0,
+            interval,
+            2.0,
+            shared_2x.presented_pts_seconds(),
+            || shared_2x.latest_pts_at_or_before(1.0, interval * 0.5),
+        );
+        assert!((fwd_2x - (1.0 + interval * 3.0)).abs() < 1e-6);
+        let stepped_2x = shared_2x
+            .take_forward_step_frame(fwd_2x)
+            .expect("queue fast-path hit at 2.0x");
+        assert!((stepped_2x.pts_seconds - (1.0 + interval * 3.0)).abs() < 1e-6);
+
+        let bwd_2x = compute_frame_step_target(
+            -1,
+            1.0,
+            interval,
+            2.0,
+            shared_2x.presented_pts_seconds(),
+            || shared_2x.latest_pts_at_or_before(1.0, interval * 0.5),
+        );
+        assert!((bwd_2x - (1.0 + interval)).abs() < 1e-6);
+
+        // 未提示（ヘッドレス）や有効範囲外の古い提示値では音声位置基準へフォールバックすること
+        let headless_fwd = compute_frame_step_target(1, 1.0, interval, 1.0, None, || None);
+        assert!((headless_fwd - (1.0 + interval)).abs() < 1e-6);
+        let stale_fwd = compute_frame_step_target(1, 5.0, interval, 1.0, Some(1.0), || None);
+        assert!((stale_fwd - (5.0 + interval)).abs() < 1e-6);
     }
 }

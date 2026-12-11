@@ -850,6 +850,7 @@ struct PlayerWindowApp {
     sdr_surface_format: Option<wgpu::TextureFormat>,
     renderer: Option<Arc<GpuYuvRenderer>>,
     current_frame: Option<TimedYuv420Frame>,
+    current_frame_presented: bool,
     current_generation: Option<u64>,
     surface_cleared: bool,
     init_error: Option<String>,
@@ -930,6 +931,7 @@ impl PlayerWindowApp {
             sdr_surface_format: None,
             renderer: None,
             current_frame: None,
+            current_frame_presented: false,
             current_generation: None,
             surface_cleared: false,
             init_error: None,
@@ -1193,6 +1195,7 @@ impl PlayerWindowApp {
 
     #[cfg(windows)]
     fn reconfigure_surface(&mut self) {
+        self.current_frame_presented = false;
         let (Some(surface), Some(renderer)) = (self.surface.as_mut(), self.renderer.as_ref())
         else {
             return;
@@ -1208,6 +1211,7 @@ impl PlayerWindowApp {
 
     #[cfg(not(windows))]
     fn reconfigure_surface(&mut self) {
+        self.current_frame_presented = false;
         let (Some(surface), Some(config), Some(renderer)) = (
             self.surface.as_ref(),
             self.surface_config.as_ref(),
@@ -1269,7 +1273,10 @@ impl PlayerWindowApp {
                     selection.format,
                     selection.color_space,
                 ) {
-                    Ok(()) => return Some(selection.output),
+                    Ok(()) => {
+                        self.current_frame_presented = false;
+                        return Some(selection.output);
+                    }
                     Err(error) => {
                         // 失敗した候補は reconfigure 内で capabilities から除外済みのため、
                         // 残余の別 HDR 候補（例: Rgba16Float）があれば続けて試行し、なければ SDR へ退避する。
@@ -1281,6 +1288,7 @@ impl PlayerWindowApp {
         if surface.format() != RenderTargetFormat::Bgra8Unorm
             || surface.color_space() != SurfaceColorSpaceKind::Srgb
         {
+            self.current_frame_presented = false;
             if let Err(error) = surface.reconfigure(
                 renderer,
                 width,
@@ -1322,6 +1330,7 @@ impl PlayerWindowApp {
                 config.format = wgpu_format;
                 config.color_space = wgpu_color_space;
                 surface.configure(renderer.device(), config);
+                self.current_frame_presented = false;
             }
             return Some(selection.output);
         }
@@ -1330,6 +1339,7 @@ impl PlayerWindowApp {
                 config.format = sdr_format;
                 config.color_space = wgpu::SurfaceColorSpace::Auto;
                 surface.configure(renderer.device(), config);
+                self.current_frame_presented = false;
             }
         }
         None
@@ -1338,12 +1348,21 @@ impl PlayerWindowApp {
     fn sync_current_frame_generation(&mut self, generation: u64) -> bool {
         if self.current_generation != Some(generation) {
             self.current_generation = Some(generation);
+            self.current_frame_presented = false;
             if self.current_frame.take().is_some() {
                 self.surface_cleared = false;
             }
             return true;
         }
         false
+    }
+
+    fn is_window_hidden(&self) -> bool {
+        self.window.as_ref().is_some_and(|window| {
+            window.is_minimized() == Some(true)
+                || window.inner_size().width == 0
+                || window.inner_size().height == 0
+        })
     }
 
     fn is_surface_ready(&self) -> bool {
@@ -1402,6 +1421,7 @@ impl PlayerWindowApp {
     }
 
     fn resize_surface(&mut self, width: u32, height: u32) {
+        self.current_frame_presented = false;
         #[cfg(windows)]
         {
             if let (Some(surface), Some(renderer)) = (self.surface.as_mut(), self.renderer.as_ref())
@@ -1441,6 +1461,7 @@ impl PlayerWindowApp {
         let Some(video) = video else {
             let had_frame =
                 self.current_frame.take().is_some() || self.current_generation.take().is_some();
+            self.current_frame_presented = false;
             if had_frame {
                 self.surface_cleared = false;
             }
@@ -1460,12 +1481,13 @@ impl PlayerWindowApp {
         let mut has_new_frame = false;
         if let Some(frame) = video.take_due_frame(master_seconds) {
             self.current_frame = Some(frame);
+            self.current_frame_presented = false;
             has_new_frame = true;
         }
         if should_skip_redundant_present(
             scheduled_only && !resized && !generation_changed,
             has_new_frame,
-            self.current_frame.is_some(),
+            self.current_frame_presented,
             self.surface_cleared,
         ) {
             return;
@@ -1543,28 +1565,35 @@ impl PlayerWindowApp {
             sdr_output_is_srgb: self.is_sdr_surface_srgb(),
         };
         match self.present_frame(&frame.frame, &options) {
-            SurfaceDrawResult::Presented => self.surface_cleared = false,
-            SurfaceDrawResult::Skipped => {}
+            SurfaceDrawResult::Presented => {
+                self.surface_cleared = false;
+                self.current_frame_presented = true;
+            }
+            SurfaceDrawResult::Skipped => {
+                self.current_frame_presented = false;
+            }
             SurfaceDrawResult::Outdated | SurfaceDrawResult::Lost => {
+                self.current_frame_presented = false;
                 self.reconfigure_surface();
                 self.force_repaint = true;
             }
             SurfaceDrawResult::Failed(error) => {
+                self.current_frame_presented = false;
                 tracing::warn!(%error, "surface への映像描画に失敗");
             }
         }
     }
 }
 
-/// 予定起床由来の再描画で新規フレームが未到達かつ表示状態も変化していない場合、
+/// 予定起床由来の再描画で新規フレームが未到達かつ現行フレームが既にサーフェスへ提示済みの場合、
 /// 同一フレームの重複 `Present`（1 VBlank 占有による次フレーム遅延）を抑止すべきか判定する。
 fn should_skip_redundant_present(
     scheduled_only: bool,
     has_new_frame: bool,
-    has_current_frame: bool,
+    current_frame_presented: bool,
     surface_cleared: bool,
 ) -> bool {
-    scheduled_only && !has_new_frame && has_current_frame && !surface_cleared
+    scheduled_only && !has_new_frame && current_frame_presented && !surface_cleared
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1626,8 +1655,8 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
             WindowUserEvent::FrameArrived => {
                 // 再生中は即時 request_redraw せず about_to_wait 側の起床スケジュールへ委ね、
                 // 期限未到達フレームに対する旧フレームの重複 Present を防ぐ。
-                // 一時停止中のみシーク後・初期フレーム到着を即時反映させる。
-                if self.link.playback_paused() {
+                // 一時停止中かつ可視状態のときのみシーク後・初期フレーム到着を即時反映させる。
+                if self.link.playback_paused() && !self.is_window_hidden() {
                     self.scheduled_frame_redraw = true;
                     if let Some(window) = &self.window {
                         window.request_redraw();
@@ -1718,12 +1747,8 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
             .as_ref()
             .map(|playback| playback.pacing_position_seconds())
             .unwrap_or_else(|| self.link.fallback_seconds());
-        let hidden = self.window.as_ref().is_some_and(|window| {
-            window.is_minimized() == Some(true)
-                || window.inner_size().width == 0
-                || window.inner_size().height == 0
-        });
-        let step_pending = video.as_ref().is_some_and(|video| video.has_step_frame());
+        let hidden = self.is_window_hidden();
+        let mut step_pending = video.as_ref().is_some_and(|video| video.has_step_frame());
         if hidden && (playing || step_pending) {
             if let Some(video) = video.as_ref() {
                 self.sync_current_frame_generation(generation);
@@ -1734,7 +1759,11 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
                 };
                 if let Some(frame) = drained {
                     self.current_frame = Some(frame);
+                    self.current_frame_presented = false;
                 }
+                // 非表示ドレインで step_frame を消費済みなら最新の状態へ更新し、
+                // 一時停止中コマ送り後に不要な即時起床・request_redraw が残るのを防ぐ。
+                step_pending = video.has_step_frame();
             }
         }
         let frame_interval = video
@@ -1758,12 +1787,19 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
         match schedule {
             WindowWakeSchedule::Wait => event_loop.set_control_flow(ControlFlow::Wait),
             WindowWakeSchedule::WakeAt(deadline) => {
-                if deadline <= Instant::now() {
-                    self.scheduled_frame_redraw = true;
-                    if let Some(window) = &self.window {
-                        window.request_redraw();
+                let now = Instant::now();
+                if deadline <= now {
+                    if hidden {
+                        event_loop.set_control_flow(ControlFlow::WaitUntil(
+                            now + Duration::from_millis(1),
+                        ));
+                    } else {
+                        self.scheduled_frame_redraw = true;
+                        if let Some(window) = &self.window {
+                            window.request_redraw();
+                        }
+                        event_loop.set_control_flow(ControlFlow::Wait);
                     }
-                    event_loop.set_control_flow(ControlFlow::Wait);
                 } else {
                     event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
                 }
@@ -2164,5 +2200,66 @@ mod tests {
         assert_eq!(wake_calls.load(Ordering::SeqCst), 1);
         assert_eq!(frame_calls.load(Ordering::SeqCst), 1);
         assert_eq!(session_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn v42_pace_005_unpresented_frame_and_hidden_step_drain_converge() {
+        // Skipped / Failed / hidden ドレイン直後のように current_frame_presented == false のときは、
+        // scheduled_only かつ新規フレーム未到達でも再提示をスキップしないこと。
+        assert!(!should_skip_redundant_present(true, false, false, false));
+        // 実際に SurfaceDrawResult::Presented 済みなら重複 Present をスキップすること。
+        assert!(should_skip_redundant_present(true, false, true, false));
+
+        // 非表示中の一時停止コマ送りドレインを模擬: step_frame 消費後は has_step_frame() == false
+        // になり、window_wake_schedule が一時停止中 Wait へ収束すること。
+        let shared = crate::ffmpeg::VideoPlaybackShared::with_cache_capacity(
+            crate::model::VideoParams {
+                width: 2,
+                height: 2,
+                fps: 60.0,
+                sar_num: 1,
+                sar_den: 1,
+            },
+            crate::hdr::VideoColorMetadata::default(),
+            1024,
+        );
+        let step = TimedYuv420Frame::new(
+            1.0,
+            crate::model::Yuv420Frame::new_planar(
+                2,
+                2,
+                8,
+                1,
+                1,
+                false,
+                vec![0; 4],
+                vec![128; 1],
+                vec![128; 1],
+            ),
+        );
+        shared.present_step_frame(step);
+        assert!(shared.has_step_frame());
+
+        let link = Arc::new(WindowPlaybackLink::new());
+        let mut app = PlayerWindowApp::new(link, "test".to_string(), None);
+        app.current_frame_presented = true;
+        if let Some(frame) = shared.take_due_frame(0.0) {
+            app.current_frame = Some(frame);
+            app.current_frame_presented = false;
+        }
+        assert!(!app.current_frame_presented);
+        assert!(!shared.has_step_frame());
+        assert_eq!(
+            window_wake_schedule(
+                Instant::now(),
+                false,
+                shared.has_step_frame(),
+                shared.front_pts_seconds(),
+                0.0,
+                1.0,
+                1.0 / 60.0
+            ),
+            WindowWakeSchedule::Wait
+        );
     }
 }

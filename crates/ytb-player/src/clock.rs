@@ -6,7 +6,7 @@ use crate::model::AudioSpec;
 /// 音声コールバック間隔の内挿上限（秒）。
 /// WASAPI 既定周期（10ms〜20ms）の階段更新を滑らかに補間しつつ、
 /// アンダーランや出力停止時に映像クロックが独走するのを防ぐ。
-const MAX_CLOCK_INTERPOLATION_SECONDS: f64 = 0.025;
+pub(crate) const MAX_CLOCK_INTERPOLATION_SECONDS: f64 = 0.025;
 
 /// 実際に音声フレームを消費した量を基準にするマスタークロック。
 #[derive(Debug)]
