@@ -17,20 +17,23 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_SRV_DIMENSION_TEXTURE2D, D3D_SRV_DIMENSION_TEXTURE2DARRAY,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Buffer, ID3D11ComputeShader, ID3D11Device, ID3D11DeviceContext,
-    ID3D11Multithread, ID3D11PixelShader, ID3D11RenderTargetView, ID3D11SamplerState,
-    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11UnorderedAccessView, ID3D11VertexShader,
-    ID3D11VideoDevice, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET,
-    D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS, D3D11_BOX, D3D11_BUFFER_DESC,
-    D3D11_BUFFER_UAV, D3D11_BUFFER_UAV_FLAG_RAW, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_READ,
+    D3D11CreateDevice, ID3D11BlendState, ID3D11Buffer, ID3D11ComputeShader, ID3D11Device,
+    ID3D11DeviceContext, ID3D11Multithread, ID3D11PixelShader, ID3D11RenderTargetView,
+    ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11UnorderedAccessView,
+    ID3D11VertexShader, ID3D11VideoDevice, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS, D3D11_BLEND_DESC,
+    D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BLEND_SRC_ALPHA,
+    D3D11_BOX, D3D11_BUFFER_DESC, D3D11_BUFFER_UAV, D3D11_BUFFER_UAV_FLAG_RAW,
+    D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_READ,
     D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
     D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
     D3D11_FORMAT_SUPPORT_DISPLAY, D3D11_FORMAT_SUPPORT_RENDER_TARGET,
     D3D11_FORMAT_SUPPORT_SHADER_SAMPLE, D3D11_FORMAT_SUPPORT_TEXTURE2D, D3D11_MAPPED_SUBRESOURCE,
     D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ, D3D11_MAP_WRITE_DISCARD,
-    D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
-    D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_ARRAY_SRV,
-    D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_UAV_DIMENSION_BUFFER,
+    D3D11_RENDER_TARGET_BLEND_DESC, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS,
+    D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC,
+    D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_ARRAY_SRV, D3D11_TEX2D_SRV,
+    D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_UAV_DIMENSION_BUFFER,
     D3D11_UNORDERED_ACCESS_VIEW_DESC, D3D11_UNORDERED_ACCESS_VIEW_DESC_0, D3D11_USAGE_DEFAULT,
     D3D11_USAGE_DYNAMIC, D3D11_USAGE_STAGING, D3D11_VIEWPORT,
 };
@@ -55,7 +58,9 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::Graphics::Gdi::{MonitorFromWindow, HMONITOR, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::Threading::WaitForSingleObjectEx;
 
-use super::{aspect_viewport, RenderColorOptions, SurfaceDrawResult};
+use super::{
+    aspect_viewport, surface_output_kind, OverlayQuad, RenderColorOptions, SurfaceDrawResult,
+};
 use crate::error::YtbError;
 use crate::hdr::{
     hlg_inverse_oetf, normalized_luma, pq_eotf_nits, HdrTransfer, RenderTargetFormat,
@@ -401,6 +406,16 @@ const YUV_PS_ARRAY_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/yuv_p
 const HDR_PEAK_CS_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hdr_peak_cs.cso"));
 const HDR_PEAK_ARRAY_CS_DXBC: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/hdr_peak_array_cs.cso"));
+const OVERLAY_VS_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/overlay_vs.cso"));
+const OVERLAY_PS_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/overlay_ps.cso"));
+
+struct OverlayGpuResource {
+    width: u32,
+    height: u32,
+    texture: ID3D11Texture2D,
+    srv: ID3D11ShaderResourceView,
+    uploaded_revision: u64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct PlaneResourceKey {
@@ -462,6 +477,10 @@ pub struct GpuYuvRenderer {
     ps_array: ID3D11PixelShader,
     cs_peak: ID3D11ComputeShader,
     cs_peak_array: ID3D11ComputeShader,
+    overlay_vs: ID3D11VertexShader,
+    overlay_ps: ID3D11PixelShader,
+    overlay_cb: ID3D11Buffer,
+    overlay_blend_state: ID3D11BlendState,
     sampler: ID3D11SamplerState,
     color_cb: ID3D11Buffer,
     array_cb: ID3D11Buffer,
@@ -472,6 +491,8 @@ pub struct GpuYuvRenderer {
     peak_async_state: Mutex<PeakAsyncReadbackState>,
     last_uniform_bytes: Mutex<Option<[u8; 48]>>,
     last_array_cb: Mutex<Option<[u32; 4]>>,
+    last_overlay_cb: Mutex<Option<[u32; 4]>>,
+    overlay_resource: Mutex<Option<OverlayGpuResource>>,
     plane_resources: Mutex<HashMap<PlaneResourceKey, PlaneResources>>,
 }
 
@@ -778,6 +799,35 @@ impl GpuYuvRenderer {
         let cs_peak_array = cs_peak_array
             .ok_or_else(|| YtbError::Render("ComputeShader(peak_array) が null です".into()))?;
 
+        let mut overlay_vs = None;
+        unsafe { device.CreateVertexShader(OVERLAY_VS_DXBC, None, Some(&mut overlay_vs)) }
+            .map_err(|e| YtbError::Render(format!("CreateVertexShader(overlay) 失敗: {e}")))?;
+        let overlay_vs =
+            overlay_vs.ok_or_else(|| YtbError::Render("VertexShader(overlay) が null です".into()))?;
+
+        let mut overlay_ps = None;
+        unsafe { device.CreatePixelShader(OVERLAY_PS_DXBC, None, Some(&mut overlay_ps)) }
+            .map_err(|e| YtbError::Render(format!("CreatePixelShader(overlay) 失敗: {e}")))?;
+        let overlay_ps =
+            overlay_ps.ok_or_else(|| YtbError::Render("PixelShader(overlay) が null です".into()))?;
+
+        let mut blend_desc = D3D11_BLEND_DESC::default();
+        blend_desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: true.into(),
+            SrcBlend: D3D11_BLEND_SRC_ALPHA,
+            DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+            BlendOp: D3D11_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D11_BLEND_ONE,
+            DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
+            BlendOpAlpha: D3D11_BLEND_OP_ADD,
+            RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+        };
+        let mut overlay_blend_state = None;
+        unsafe { device.CreateBlendState(&blend_desc, Some(&mut overlay_blend_state)) }
+            .map_err(|e| YtbError::Render(format!("CreateBlendState(overlay) 失敗: {e}")))?;
+        let overlay_blend_state = overlay_blend_state
+            .ok_or_else(|| YtbError::Render("BlendState(overlay) が null です".into()))?;
+
         let sampler_desc = D3D11_SAMPLER_DESC {
             Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
             AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
@@ -798,6 +848,7 @@ impl GpuYuvRenderer {
 
         let color_cb = create_dynamic_cbuffer(&device, 48)?;
         let array_cb = create_dynamic_cbuffer(&device, 16)?;
+        let overlay_cb = create_dynamic_cbuffer(&device, 16)?;
         let (peak_uav_buf, peak_uav, peak_staging_buf, peak_async_staging_bufs) =
             create_peak_compute_buffers(&device)?;
 
@@ -813,6 +864,10 @@ impl GpuYuvRenderer {
             ps_array,
             cs_peak,
             cs_peak_array,
+            overlay_vs,
+            overlay_ps,
+            overlay_cb,
+            overlay_blend_state,
             sampler,
             color_cb,
             array_cb,
@@ -828,6 +883,8 @@ impl GpuYuvRenderer {
             }),
             last_uniform_bytes: Mutex::new(None),
             last_array_cb: Mutex::new(None),
+            last_overlay_cb: Mutex::new(None),
+            overlay_resource: Mutex::new(None),
             plane_resources: Mutex::new(HashMap::new()),
         })
     }
@@ -1174,6 +1231,15 @@ impl GpuYuvRenderer {
 
     /// 窓サーフェスを黒でクリアして 1 フレーム提示する。
     pub fn clear_surface(&self, surface: &D3d11WindowSurface) -> SurfaceDrawResult {
+        self.clear_surface_with_overlay(surface, None)
+    }
+
+    /// 窓サーフェスを黒でクリアし、必要なら上端オーバーレイを合成して 1 フレーム提示する。
+    pub fn clear_surface_with_overlay(
+        &self,
+        surface: &D3d11WindowSurface,
+        overlay: Option<OverlayQuad<'_>>,
+    ) -> SurfaceDrawResult {
         if !surface.waitable_object.is_invalid() {
             unsafe {
                 WaitForSingleObjectEx(surface.waitable_object, 100, false);
@@ -1182,12 +1248,21 @@ impl GpuYuvRenderer {
         let Some(rtv) = surface.rtv.as_ref() else {
             return SurfaceDrawResult::Outdated;
         };
-        {
+        let draw_result = {
             let _guard = self.device_lock.lock();
             unsafe {
                 self.context
                     .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);
             }
+            if let Some(quad) = overlay {
+                let output_kind = surface_output_kind(surface.format, surface.color_space);
+                self.draw_overlay_locked(quad, rtv, surface.width, surface.height, output_kind)
+            } else {
+                Ok(())
+            }
+        };
+        if let Err(error) = draw_result {
+            return SurfaceDrawResult::Failed(error.to_string());
         }
         present_swap_chain(&surface.swap_chain)
     }
@@ -1199,6 +1274,17 @@ impl GpuYuvRenderer {
         surface: &D3d11WindowSurface,
         frame: &Yuv420Frame,
         options: &RenderColorOptions,
+    ) -> SurfaceDrawResult {
+        self.render_to_surface_with_options_and_overlay(surface, frame, options, None)
+    }
+
+    /// 窓サーフェスへ YUV420 フレームを描画し、必要なら同一ロック内で上端オーバーレイを 1 パス合成して提示する。
+    pub fn render_to_surface_with_options_and_overlay(
+        &self,
+        surface: &D3d11WindowSurface,
+        frame: &Yuv420Frame,
+        options: &RenderColorOptions,
+        overlay: Option<OverlayQuad<'_>>,
     ) -> SurfaceDrawResult {
         if let Err(error) = frame.validate() {
             return SurfaceDrawResult::Failed(error.to_string());
@@ -1215,11 +1301,262 @@ impl GpuYuvRenderer {
         let draw_result = {
             let _guard = self.device_lock.lock();
             self.draw_frame_locked(frame, options, rtv, surface.width, surface.height, viewport)
+                .and_then(|()| {
+                    if let Some(quad) = overlay {
+                        self.draw_overlay_locked(
+                            quad,
+                            rtv,
+                            surface.width,
+                            surface.height,
+                            options.output_kind(),
+                        )
+                    } else {
+                        Ok(())
+                    }
+                })
         };
         if let Err(error) = draw_result {
             return SurfaceDrawResult::Failed(error.to_string());
         }
         present_swap_chain(&surface.swap_chain)
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_offscreen_with_overlay_for_test(
+        &self,
+        frame: Option<&Yuv420Frame>,
+        options: &RenderColorOptions,
+        format: RenderTargetFormat,
+        output_width: u32,
+        output_height: u32,
+        overlay: Option<OverlayQuad<'_>>,
+        overlay_output_kind: u32,
+    ) -> Result<(u32, u32, Vec<u8>), YtbError> {
+        if let Some(f) = frame {
+            f.validate()?;
+        }
+        let (dxgi_format, bytes_per_pixel) = match format {
+            RenderTargetFormat::Rgba8Unorm => (DXGI_FORMAT_R8G8B8A8_UNORM, 4_usize),
+            RenderTargetFormat::Rgb10a2Unorm => (DXGI_FORMAT_R10G10B10A2_UNORM, 4_usize),
+            RenderTargetFormat::Rgba16Float => (DXGI_FORMAT_R16G16B16A16_FLOAT, 8_usize),
+            other => {
+                return Err(YtbError::InvalidInput(format!(
+                    "overlay test readback は {other:?} に対応しません"
+                )))
+            }
+        };
+        let rt_desc = D3D11_TEXTURE2D_DESC {
+            Width: output_width,
+            Height: output_height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: dxgi_format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut rt_tex = None;
+        unsafe {
+            self.device
+                .CreateTexture2D(&rt_desc, None, Some(&mut rt_tex))
+        }
+        .map_err(|e| YtbError::Render(format!("overlay test RT 作成失敗: {e}")))?;
+        let rt_tex =
+            rt_tex.ok_or_else(|| YtbError::Render("overlay test RT が null です".into()))?;
+        let mut rtv = None;
+        unsafe {
+            self.device
+                .CreateRenderTargetView(&rt_tex, None, Some(&mut rtv))
+        }
+        .map_err(|e| YtbError::Render(format!("overlay test RTV 作成失敗: {e}")))?;
+        let rtv = rtv.ok_or_else(|| YtbError::Render("overlay test RTV が null です".into()))?;
+
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..rt_desc
+        };
+        let mut staging_tex = None;
+        unsafe {
+            self.device
+                .CreateTexture2D(&staging_desc, None, Some(&mut staging_tex))
+        }
+        .map_err(|e| YtbError::Render(format!("overlay test staging 作成失敗: {e}")))?;
+        let staging_tex = staging_tex
+            .ok_or_else(|| YtbError::Render("overlay test staging が null です".into()))?;
+
+        let _guard = self.device_lock.lock();
+        if let Some(f) = frame {
+            self.draw_frame_locked(f, options, &rtv, output_width, output_height, None)?;
+        } else {
+            unsafe {
+                self.context
+                    .ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
+            }
+        }
+        if let Some(quad) = overlay {
+            self.draw_overlay_locked(
+                quad,
+                &rtv,
+                output_width,
+                output_height,
+                overlay_output_kind,
+            )?;
+        }
+        unsafe {
+            self.context.CopyResource(&staging_tex, &rt_tex);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context
+                .Map(&staging_tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .map_err(|e| YtbError::Render(format!("overlay test staging Map 失敗: {e}")))?;
+            let row_bytes = output_width as usize * bytes_per_pixel;
+            let row_pitch = mapped.RowPitch as usize;
+            let mut pixels = vec![0_u8; row_bytes * output_height as usize];
+            let src_ptr = mapped.pData as *const u8;
+            for row in 0..output_height as usize {
+                let src_row = std::slice::from_raw_parts(src_ptr.add(row * row_pitch), row_bytes);
+                pixels[row * row_bytes..(row + 1) * row_bytes].copy_from_slice(src_row);
+            }
+            self.context.Unmap(&staging_tex, 0);
+            Ok((output_width, output_height, pixels))
+        }
+    }
+
+    fn draw_overlay_locked(
+        &self,
+        quad: OverlayQuad<'_>,
+        rtv: &ID3D11RenderTargetView,
+        target_width: u32,
+        target_height: u32,
+        output_kind: u32,
+    ) -> Result<(), YtbError> {
+        if quad.width == 0 || quad.height == 0 || target_width == 0 || target_height == 0 {
+            return Ok(());
+        }
+        let expected_bytes = quad.width as usize * quad.height as usize * 4;
+        if quad.rgba.len() < expected_bytes {
+            return Err(YtbError::InvalidInput(
+                "オーバーレイ RGBA バッファ長が不足しています".into(),
+            ));
+        }
+
+        let srv = self.upload_overlay_texture_locked(quad)?;
+        let bar_height_ndc = (2.0 * (quad.height as f32 / target_height as f32)).clamp(0.0, 2.0);
+        self.update_overlay_cb_if_changed_locked(bar_height_ndc, output_kind)?;
+
+        let vp = D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: target_width as f32,
+            Height: target_height as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        unsafe {
+            self.context
+                .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            self.context
+                .OMSetBlendState(&self.overlay_blend_state, None, 0xffffffff);
+            self.context.RSSetViewports(Some(&[vp]));
+            self.context
+                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            self.context.IASetInputLayout(None);
+            self.context.VSSetShader(&self.overlay_vs, None);
+            self.context
+                .VSSetConstantBuffers(2, Some(&[Some(self.overlay_cb.clone())]));
+            self.context.PSSetShader(&self.overlay_ps, None);
+            self.context
+                .PSSetConstantBuffers(2, Some(&[Some(self.overlay_cb.clone())]));
+            self.context
+                .PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            self.context.PSSetShaderResources(0, Some(&[Some(srv)]));
+            self.context.Draw(6, 0);
+            self.context.PSSetShaderResources(0, Some(&[None]));
+            self.context.OMSetBlendState(None, None, 0xffffffff);
+            self.context.OMSetRenderTargets(None, None);
+        }
+        Ok(())
+    }
+
+    fn upload_overlay_texture_locked(
+        &self,
+        quad: OverlayQuad<'_>,
+    ) -> Result<ID3D11ShaderResourceView, YtbError> {
+        let mut slot = self
+            .overlay_resource
+            .lock()
+            .expect("d3d11 overlay resource poisoned");
+        let needs_recreate = match slot.as_ref() {
+            Some(res) => res.width != quad.width || res.height != quad.height,
+            None => true,
+        };
+        if needs_recreate {
+            let (texture, srv) = create_dynamic_plane_texture(
+                &self.device,
+                quad.width,
+                quad.height,
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+            )?;
+            *slot = Some(OverlayGpuResource {
+                width: quad.width,
+                height: quad.height,
+                texture,
+                srv,
+                uploaded_revision: 0,
+            });
+        }
+        let res = slot
+            .as_mut()
+            .expect("d3d11 overlay resource must be initialized");
+        if res.uploaded_revision != quad.revision || quad.revision == 0 {
+            upload_dynamic_texture(
+                &self.context,
+                &res.texture,
+                quad.rgba,
+                quad.width as usize * 4,
+                quad.height as usize,
+            )?;
+            res.uploaded_revision = quad.revision;
+        }
+        Ok(res.srv.clone())
+    }
+
+    fn update_overlay_cb_if_changed_locked(
+        &self,
+        bar_height_ndc: f32,
+        output_kind: u32,
+    ) -> Result<(), YtbError> {
+        let data = [bar_height_ndc.to_bits(), output_kind, 0, 0];
+        let mut last = self
+            .last_overlay_cb
+            .lock()
+            .expect("d3d11 overlay_cb cache poisoned");
+        if *last == Some(data) {
+            return Ok(());
+        }
+        unsafe {
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context
+                .Map(
+                    &self.overlay_cb,
+                    0,
+                    D3D11_MAP_WRITE_DISCARD,
+                    0,
+                    Some(&mut mapped),
+                )
+                .map_err(|e| YtbError::Render(format!("OverlayParams Map 失敗: {e}")))?;
+            std::ptr::copy_nonoverlapping(data.as_ptr() as *const u8, mapped.pData as *mut u8, 16);
+            self.context.Unmap(&self.overlay_cb, 0);
+        }
+        *last = Some(data);
+        Ok(())
     }
 
     fn draw_frame_locked(

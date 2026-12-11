@@ -79,6 +79,8 @@ mod windows_shader_compile {
             "cs_5_0",
             "hdr_peak_array_cs.cso",
         );
+        compile_entry(&source, "vs_overlay_main", "vs_5_0", "overlay_vs.cso");
+        compile_entry(&source, "ps_overlay_main", "ps_5_0", "overlay_ps.cso");
     }
 }
 

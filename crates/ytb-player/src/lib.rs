@@ -11,6 +11,7 @@ pub mod ffmpeg;
 pub mod hdr;
 pub mod ipc;
 pub mod model;
+pub mod overlay;
 pub mod protocol;
 pub mod render;
 pub mod ringbuf;

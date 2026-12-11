@@ -1,8 +1,34 @@
 use std::borrow::Cow;
 
 use crate::error::YtbError;
-use crate::hdr::{HdrSurfaceOutput, ToneMapping, VideoColorMetadata};
+use crate::hdr::{
+    HdrSurfaceOutput, RenderTargetFormat, SurfaceColorSpaceKind, ToneMapping, VideoColorMetadata,
+};
 use crate::model::{RgbaFrame, Yuv420Frame, Yuv420PlaneLayout};
+
+/// スワップチェーン末尾へ合成するタイトルバーオーバーレイ入力。
+#[derive(Debug, Clone, Copy)]
+pub struct OverlayQuad<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: &'a [u8],
+    pub revision: u64,
+}
+
+/// サーフェスのレンダーターゲット形式と色空間からオーバーレイシェーダの `output_kind` (0..=4) を返す。
+pub fn surface_output_kind(format: RenderTargetFormat, color_space: SurfaceColorSpaceKind) -> u32 {
+    match color_space {
+        SurfaceColorSpaceKind::Bt2100Pq => HdrSurfaceOutput::Pq.shader_kind(),
+        SurfaceColorSpaceKind::Bt2100Hlg => HdrSurfaceOutput::Hlg.shader_kind(),
+        SurfaceColorSpaceKind::ExtendedSrgbLinear => {
+            HdrSurfaceOutput::ExtendedSrgbLinear.shader_kind()
+        }
+        SurfaceColorSpaceKind::Srgb => u32::from(matches!(
+            format,
+            RenderTargetFormat::Bgra8UnormSrgb | RenderTargetFormat::Rgba8UnormSrgb
+        )),
+    }
+}
 
 #[cfg(windows)]
 mod d3d11;
@@ -61,6 +87,13 @@ impl RenderColorOptions {
         self.uniform_bytes_with_uv_max(bit_depth, sample_scale, plane_layout, 1.0, 1.0)
     }
 
+    pub(crate) fn output_kind(&self) -> u32 {
+        self.surface_output.map_or_else(
+            || u32::from(self.sdr_output_is_srgb),
+            HdrSurfaceOutput::shader_kind,
+        )
+    }
+
     pub(crate) fn uniform_bytes_with_uv_max(
         &self,
         bit_depth: u8,
@@ -74,10 +107,7 @@ impl RenderColorOptions {
             self.metadata.matrix_kind(),
             self.metadata.transfer_kind(),
             self.tone_mapping.shader_kind(),
-            self.surface_output.map_or_else(
-                || u32::from(self.sdr_output_is_srgb),
-                HdrSurfaceOutput::shader_kind,
-            ),
+            self.output_kind(),
         ]
         .into_iter()
         .enumerate()
@@ -534,5 +564,143 @@ mod tests {
     fn p9d_gpu_004_high_bit_fallback_supports_16bit_boundary() {
         let input = 65535_u16.to_le_bytes();
         assert_eq!(high_bit_plane_to8(&input, 16, false), vec![255]);
+    }
+
+    #[test]
+    fn p11_ovl_002_overlay_composition_hdr_203_nits_and_offscreen_isolation() {
+        let _gpu = GPU_TEST_LOCK.lock().expect("gpu test lock poisoned");
+        let renderer = GpuYuvRenderer::new_headless().unwrap();
+
+        // 1) SDR 映像上端への 1 パス合成（上帯のみ変化し下帯は変化しない）
+        let black_frame = Yuv420Frame::new_planar(
+            64,
+            64,
+            8,
+            1,
+            1,
+            false,
+            vec![16; 64 * 64],
+            vec![128; 32 * 32],
+            vec![128; 32 * 32],
+        );
+        let mut white_bar = vec![0_u8; 64 * 16 * 4];
+        for px in white_bar.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[255, 255, 255, 255]);
+        }
+        let quad = OverlayQuad {
+            width: 64,
+            height: 16,
+            rgba: &white_bar,
+            revision: 1,
+        };
+        let sdr_opts = RenderColorOptions::default();
+        let (_, _, sdr_with_ovl) = renderer
+            .render_offscreen_with_overlay_for_test(
+                Some(&black_frame),
+                &sdr_opts,
+                RenderTargetFormat::Rgba8Unorm,
+                64,
+                64,
+                Some(quad),
+                0,
+            )
+            .unwrap();
+        // 上帯内 (y = 4, x = 32) は白く合成されていること
+        let top_idx = (4 * 64 + 32) * 4;
+        assert!(
+            sdr_with_ovl[top_idx] >= 250
+                && sdr_with_ovl[top_idx + 1] >= 250
+                && sdr_with_ovl[top_idx + 2] >= 250,
+            "SDR オーバーレイ上帯が白く合成されること: {:?}",
+            &sdr_with_ovl[top_idx..top_idx + 4]
+        );
+        // 上帯外 (y = 40, x = 32) は黒のままであること
+        let bot_idx = (40 * 64 + 32) * 4;
+        assert!(
+            sdr_with_ovl[bot_idx] <= 5
+                && sdr_with_ovl[bot_idx + 1] <= 5
+                && sdr_with_ovl[bot_idx + 2] <= 5,
+            "SDR オーバーレイ下部は背景黒のまま維持されること: {:?}",
+            &sdr_with_ovl[bot_idx..bot_idx + 4]
+        );
+
+        // 2) video == None (clear_surface) 相当の黒背景上への合成
+        let (_, _, clear_with_ovl) = renderer
+            .render_offscreen_with_overlay_for_test(
+                None,
+                &sdr_opts,
+                RenderTargetFormat::Rgba8Unorm,
+                64,
+                64,
+                Some(quad),
+                0,
+            )
+            .unwrap();
+        assert!(
+            clear_with_ovl[top_idx] >= 250 && clear_with_ovl[bot_idx] <= 5,
+            "video == None クリアパスでも上端オーバーレイが合成されること"
+        );
+
+        // 3) HDR PQ (output_kind = 2) での UI 基準白 203 nits 符号化検証
+        //    pq_encode(203 / 10000) ≈ 0.5807 -> 10-bit code ≈ 594 (許容誤差 ±6)
+        let pq_opts = RenderColorOptions {
+            surface_output: Some(HdrSurfaceOutput::Pq),
+            ..RenderColorOptions::default()
+        };
+        let (_, _, pq_pixels) = renderer
+            .render_offscreen_with_overlay_for_test(
+                None,
+                &pq_opts,
+                RenderTargetFormat::Rgb10a2Unorm,
+                64,
+                64,
+                Some(quad),
+                HdrSurfaceOutput::Pq.shader_kind(),
+            )
+            .unwrap();
+        let packed = u32::from_le_bytes(pq_pixels[top_idx..top_idx + 4].try_into().unwrap());
+        let r10 = packed & 0x3ff;
+        let g10 = (packed >> 10) & 0x3ff;
+        let b10 = (packed >> 20) & 0x3ff;
+        assert!(
+            (588..=600).contains(&r10)
+                && (588..=600).contains(&g10)
+                && (588..=600).contains(&b10),
+            "HDR PQ の UI 基準白 203 nits は 10bit PQ 約 594 になること: r={r10}, g={g10}, b={b10}"
+        );
+
+        // 4) HDR scRGB (output_kind = 4) での UI 基準白 203 nits 符号化検証 (2.03 ± 0.05)
+        let scrgb_opts = extended_srgb_options(1000.0);
+        let (_, _, scrgb_pixels) = renderer
+            .render_offscreen_with_overlay_for_test(
+                None,
+                &scrgb_opts,
+                RenderTargetFormat::Rgba16Float,
+                64,
+                64,
+                Some(quad),
+                HdrSurfaceOutput::ExtendedSrgbLinear.shader_kind(),
+            )
+            .unwrap();
+        let f16_top = (4 * 64 + 32) * 8;
+        let sr = half_to_f32(&scrgb_pixels[f16_top..f16_top + 2]);
+        let sg = half_to_f32(&scrgb_pixels[f16_top + 2..f16_top + 4]);
+        let sb = half_to_f32(&scrgb_pixels[f16_top + 4..f16_top + 6]);
+        assert!(
+            (1.98..=2.08).contains(&sr)
+                && (1.98..=2.08).contains(&sg)
+                && (1.98..=2.08).contains(&sb),
+            "HDR scRGB の UI 基準白 203 nits は約 2.03 になること: ({sr}, {sg}, {sb})"
+        );
+
+        // 5) screenshot-to-file が使う render_offscreen へはオーバーレイが一切混入しないこと
+        let offscreen = renderer.render_offscreen(&black_frame).unwrap();
+        assert!(
+            offscreen.pixels[top_idx] <= 5
+                && offscreen.pixels[top_idx + 1] <= 5
+                && offscreen.pixels[top_idx + 2] <= 5,
+            "render_offscreen にオーバーレイが混入しないこと: {:?}",
+            &offscreen.pixels[top_idx..top_idx + 4]
+        );
     }
 }
