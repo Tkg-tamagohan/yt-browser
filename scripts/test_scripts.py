@@ -315,6 +315,11 @@ class TestCiChanges(unittest.TestCase):
         } | {
             p.parent.name for p in (REPO_ROOT / "crates/ytb-player/src").glob("*/mod.rs")
         }
+        test_parent_mods = {
+            p.stem[: -len("_tests")]
+            for p in (REPO_ROOT / "crates/ytb-player/src").glob("*_tests.rs")
+        }
+        self.assertLessEqual(test_parent_mods, src_mods)
         mapped_mods = set(ci_changes.PLAYER_FULL_MODULES) | set(
             ci_changes.PLAYER_DOMAIN_TESTS
         )
@@ -377,6 +382,8 @@ class TestCiChanges(unittest.TestCase):
             ["scripts/download_ffmpeg.py"],
             ["crates/ytb-player/src/new_unmapped.rs"],
             ["crates/ytb-player/tests/new_test.rs"],
+            ["crates/ytb-player/tests/common/mod.rs"],
+            ["crates/ytb-player/tests/common/ipc.rs"],
         ):
             with self.subTest(full_paths=full_paths):
                 self.assertIsNone(ci_changes.select_player_integration_tests(full_paths))

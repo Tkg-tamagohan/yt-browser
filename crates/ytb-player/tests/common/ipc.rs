@@ -22,18 +22,21 @@ impl Drop for ChildGuard {
 
 /// プラットフォーム別のテスト用 IPC エンドポイントパスを生成する。
 pub fn endpoint(temp: &Path, tag: &str) -> PathBuf {
-    let _ = temp;
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
     let seq = ENDPOINT_COUNTER.fetch_add(1, Ordering::Relaxed);
     #[cfg(unix)]
     {
-        temp.join(format!("ytb-player-{tag}-{unique}-{seq}.sock"))
+        let _ = tag;
+        // Unix ドメインソケットの SUN_LEN 上限（macOS: 103 B / Linux: 107 B）を超えないよう
+        // テストごとに隔離済みの TempDir 配下で短名にする。
+        temp.join(format!("ipc-{seq}.sock"))
     }
     #[cfg(windows)]
     {
+        let _ = temp;
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         PathBuf::from(format!(
             r"\\.\pipe\ytb-player-{tag}-{}-{unique}-{seq}",
             std::process::id()

@@ -5,8 +5,8 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use common::{
-    connect_ipc, endpoint as ipc_endpoint, generate_black_mp4, send_command, wait_file_loaded,
-    wait_response, ChildGuard, StaticHttpServer,
+    connect_ipc, endpoint as ipc_endpoint, generate_black_mp4, get_property, send_command,
+    set_property, wait_file_loaded, wait_response, ChildGuard, StaticHttpServer,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
@@ -40,47 +40,6 @@ fn fake_ytdlp(temp: &Path, manifest: &str) -> PathBuf {
         std::fs::write(&wrapper, format!("@echo off\r\npython \"{python}\"\r\n")).unwrap();
         wrapper
     }
-}
-
-async fn get_property<R, W>(
-    reader: &mut R,
-    writer: &mut W,
-    events: &mut Vec<Value>,
-    request_id: u64,
-    name: &str,
-) -> Value
-where
-    R: AsyncBufReadExt + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    send_command(
-        writer,
-        json!({"command":["get_property",name],"request_id":request_id}),
-    )
-    .await;
-    let response = wait_response(reader, events, request_id).await;
-    assert_eq!(response["error"], "success", "{name}: {response}");
-    response["data"].clone()
-}
-
-async fn set_property<R, W>(
-    reader: &mut R,
-    writer: &mut W,
-    events: &mut Vec<Value>,
-    request_id: u64,
-    name: &str,
-    value: Value,
-) where
-    R: AsyncBufReadExt + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    send_command(
-        writer,
-        json!({"command":["set_property",name,value],"request_id":request_id}),
-    )
-    .await;
-    let response = wait_response(reader, events, request_id).await;
-    assert_eq!(response["error"], "success", "{name}: {response}");
 }
 
 async fn screenshot_once<R, W>(

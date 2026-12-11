@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use common::{
     connect_ipc, endpoint as ipc_endpoint, generate_mp4_av, generate_webm_video,
-    read_json_line as read_ipc_json_line, send_command, wait_file_loaded,
+    read_json_line as read_ipc_json_line, send_command, wait_event_named, wait_file_loaded,
     wait_response as wait_response_collecting, wait_response_discarding as wait_response,
     wait_until, ChildGuard,
 };
@@ -225,25 +225,7 @@ async fn wait_event_collecting<R>(
 where
     R: AsyncBufReadExt + Unpin,
 {
-    if let Some(index) = events
-        .iter()
-        .position(|value| value.get("event").and_then(Value::as_str) == Some(event_name))
-    {
-        return events.remove(index);
-    }
-    for _ in 0..100 {
-        let value = read_json_line(reader, events, "IPC event がタイムアウト").await;
-        if value.get("event").and_then(Value::as_str) == Some(event_name) {
-            if let Some(index) = events
-                .iter()
-                .rposition(|event| event.get("event").and_then(Value::as_str) == Some(event_name))
-            {
-                events.remove(index);
-            }
-            return value;
-        }
-    }
-    panic!("{event_name} event がありません");
+    wait_event_named(reader, events, event_name, 100, Duration::from_secs(5)).await
 }
 
 async fn run_video_ipc_scenario<S>(stream: S, media: &Path, video_only: &Path)
