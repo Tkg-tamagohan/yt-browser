@@ -255,8 +255,23 @@ mod tests {
         assert_eq!(st.path.as_deref(), Some(stub_path.to_str().unwrap()));
         assert_eq!(st.version.as_deref(), Some("ytb-player 0.15.1"));
 
-        // player.backend = "ytb-player" 設定時は collect_deps_status の先頭行が ytb-player に切り替わる
+        // 未設定時は既定バックエンド ytb-player が先頭行になる
         let db = Db::connect_in_memory().unwrap();
+        let default_deps = collect_deps_status(&db, &YtDlpResolver::new(None)).await;
+        assert_eq!(default_deps.len(), 3);
+        assert_eq!(default_deps[0].name, "ytb-player");
+        assert_eq!(default_deps[1].name, "yt-dlp");
+        assert_eq!(default_deps[2].name, "deno");
+
+        // player.backend = "mpv" 設定時は collect_deps_status の先頭行が mpv に切り替わる
+        db.setting_set(SETTING_PLAYER_BACKEND, "mpv").unwrap();
+        let mpv_deps = collect_deps_status(&db, &YtDlpResolver::new(None)).await;
+        assert_eq!(mpv_deps.len(), 3);
+        assert_eq!(mpv_deps[0].name, "mpv");
+        assert_eq!(mpv_deps[1].name, "yt-dlp");
+        assert_eq!(mpv_deps[2].name, "deno");
+
+        // player.backend = "ytb-player" 明示指定時は ytb-player に戻る
         db.setting_set(SETTING_PLAYER_BACKEND, "ytb-player")
             .unwrap();
         let deps = collect_deps_status(&db, &YtDlpResolver::new(None)).await;

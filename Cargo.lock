@@ -7818,6 +7818,7 @@ name = "ytb-player"
 version = "0.15.1"
 dependencies = [
  "cpal",
+ "embed-resource",
  "ffmpeg-next",
  "fontdue",
  "png 0.18.1",

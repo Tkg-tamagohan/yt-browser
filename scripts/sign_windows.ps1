@@ -8,7 +8,8 @@ build_and_sign_windows.ps1 および NSIS !uninstfinalize から呼び出され�
 Windows SDK の signtool.exe で SHA-256 署名と RFC 3161 タイムスタンプを付与する。
 秘密鍵ファイル（.pfx）やパスワードを引数・環境変数へ残さない前提で動作する。
 環境変数 CODE_SIGN_AUDIT_DIR が設定されている場合は開始・成功・失敗の監査 JSON を記録し、
-CODE_SIGN_CAPTURE_DIR が設定されている場合は NSIS 梱包用アプリ本体と一時アンインストーラの署名済みコピーを保全する。
+CODE_SIGN_CAPTURE_DIR が設定されている場合は NSIS 梱包用アプリ本体（yt-browser.exe）・
+メディアワーカー（ytb-player.exe）・一時アンインストーラの署名済みコピーを保全する。
 #>
 param(
     [Parameter(Mandatory = $true)]
@@ -127,19 +128,29 @@ try {
 
     $capturedPath = ''
     $captureKind = ''
+    $isAppBinary = ($targetName -ieq 'yt-browser.exe')
+    $isPlayerBinary = ($targetName -ieq 'ytb-player.exe')
+    $isSetupBinary = ($targetName -ilike '*-setup.exe')
+    $isTransientUninstaller = ($targetExt -ine '.dll') -and (-not $isAppBinary) -and (-not $isPlayerBinary) -and (-not $isSetupBinary)
+
+    if ($isAppBinary) {
+        $captureKind = 'app'
+    } elseif ($isPlayerBinary) {
+        $captureKind = 'player'
+    } elseif ($isSetupBinary) {
+        $captureKind = 'setup'
+    } elseif ($isTransientUninstaller) {
+        $captureKind = 'uninstaller'
+    }
+
     $captureEnabled = (-not [string]::IsNullOrEmpty($captureDir)) -and (Test-Path -LiteralPath $captureDir -PathType Container)
-    if ($captureEnabled) {
-        # NSIS パッケージング時のアプリ本体と、
-        # !uninstfinalize が渡す一時アンインストーラは直後に削除されるため、
-        # アプリ本体および一時アンインストーラの署名済みコピーを検証用に保全する。
-        $isAppBinary = ($targetName -ieq 'yt-browser.exe')
-        $isTransientUninstaller = ($targetExt -ine '.dll') -and (-not $isAppBinary) -and ($targetName -inotlike '*-setup.exe')
-        if ($isAppBinary -or $isTransientUninstaller) {
-            $captureKind = if ($isAppBinary) { 'app' } else { 'uninstaller' }
-            $captureLeaf = if ($targetExt -ieq '.exe') { "$invocationId-$targetName" } else { "$invocationId-$targetName.exe" }
-            $capturedPath = Join-Path $captureDir $captureLeaf
-            Copy-Item -LiteralPath $resolvedTarget -Destination $capturedPath -Force
-        }
+    if ($captureEnabled -and ($isAppBinary -or $isPlayerBinary -or $isTransientUninstaller)) {
+        # NSIS パッケージング時のアプリ本体・メディアワーカー、および
+        # !uninstfinalize が渡す一時アンインストーラは後続工程で削除・変化し得るため、
+        # 署名済みコピーを 4 点監査検証用に保全する（setup は TargetPaths で直接検証）。
+        $captureLeaf = if ($targetExt -ieq '.exe') { "$invocationId-$targetName" } else { "$invocationId-$targetName.exe" }
+        $capturedPath = Join-Path $captureDir $captureLeaf
+        Copy-Item -LiteralPath $resolvedTarget -Destination $capturedPath -Force
     }
 
     if ($auditEnabled) {

@@ -3523,11 +3523,16 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
             "scripts\\sign_windows.ps1",
             "scripts\\sign_minisign.ps1",
             "scripts\\verify_windows_signature.ps1",
+            "scripts\\prepare_windows_licenses.py",
             "installer\\yt-browser.nsi",
             "-AuditDir",
             "[switch]$DryRun",
             "New-DryRunSigningMaterial",
             "cargo build --release --locked -p ytb-gpui --bin yt-browser",
+            "cargo build --release --locked -p ytb-player --bin ytb-player",
+            "/DPLAYER_EXE=",
+            "/DFFMPEG_BIN_DIR=",
+            "/DLICENSES_DIR=",
         ):
             self.assertIn(token, build_ps1, f"build_and_sign_windows.ps1 に {token} がありません")
 
@@ -3563,6 +3568,19 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
             'WriteUninstaller "$INSTDIR\\uninstall.exe"',
             'Abort "Failed to write uninstall.exe to $INSTDIR."',
             'Section "Uninstall"',
+            'PLAYER_EXE_NAME "ytb-player.exe"',
+            "FFMPEG_BIN_DIR",
+            "LICENSES_DIR",
+            "avcodec-63.dll",
+            "avformat-63.dll",
+            "avutil-61.dll",
+            "swresample-7.dll",
+            "swscale-10.dll",
+            "LGPL-3.0.txt",
+            "GPL-3.0.txt",
+            "FFMPEG-NOTICE.txt",
+            "THIRD-PARTY-LICENSES.txt",
+            'CheckFileUnlockedIfExists "uninstall.exe"',
         ):
             self.assertIn(token, nsi_text, f"installer/yt-browser.nsi に {token} がありません")
         uninstall_sec = nsi_text.split('Section "Uninstall"', 1)[1]
@@ -3570,6 +3588,9 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
         self.assertNotIn("$APPDATA", uninstall_sec)
         self.assertIn("FileOpen", uninstall_sec)
         self.assertIn('Abort "Failed to delete ${APP_EXE_NAME}', uninstall_sec)
+        self.assertIn('UnDeleteAndVerify "${PLAYER_EXE_NAME}"', uninstall_sec)
+        self.assertIn('UnDeleteAndVerify "${FFMPEG_AVCODEC_DLL}"', uninstall_sec)
+        self.assertIn('RMDir "$INSTDIR\\licenses"', uninstall_sec)
 
         # WriteUninstaller エラー判定およびレジストリ書込より後で .bak 削除と $HadBackup リセットを行う順序契約
         install_sec = nsi_text.split('Section "Install"', 1)[1].split("SectionEnd", 1)[0]
@@ -3584,34 +3605,45 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
             'WriteUninstaller "$INSTDIR\\uninstall.exe"', 1
         )[0]
         self.assertNotIn('Delete "$INSTDIR\\${APP_EXE_NAME}.bak"', between_overwrite_and_uninst)
+        self.assertNotIn('Delete "$INSTDIR\\${PLAYER_EXE_NAME}.bak"', between_overwrite_and_uninst)
         self.assertNotIn('StrCpy $HadBackup "0"', between_overwrite_and_uninst)
         after_reg = install_sec[reg_idx:]
         self.assertRegex(
             after_reg,
-            r'\$\{If\}\s+\$HadBackup\s+==\s+"1"\s+Delete\s+"\$INSTDIR\\\$\{APP_EXE_NAME\}\.bak"\s+StrCpy\s+\$HadBackup\s+"0"\s+\$\{EndIf\}',
+            r'(?s)\$\{If\}\s+\$HadBackup\s+==\s+"1".*?Delete\s+"\$INSTDIR\\\$\{APP_EXE_NAME\}\.bak".*?Delete\s+"\$INSTDIR\\\$\{PLAYER_EXE_NAME\}\.bak".*?Delete\s+"\$INSTDIR\\\$\{FFMPEG_AVCODEC_DLL\}\.bak".*?WriteRegDWORD\s+HKCU\s+"\$\{UNINSTALL_REG_KEY\}"\s+"EstimatedSize"\s+"\$0".*?StrCpy\s+\$HadBackup\s+"0"\s+\$\{EndIf\}',
+            msg="EstimatedSize 書き込み後に全同梱物の .bak 削除・EstimatedSize 再算出・$HadBackup リセットが並んでいること",
         )
 
         for token in (
             "node --test extension/shared.test.js",
             "choco install nsis",
+            "scripts/download_ffmpeg.py",
+            "LIBCLANG_PATH",
+            "ilammy/msvc-dev-cmd@v1",
+            "verify-dry-run:",
             'endswith(".AppImage")',
             'endswith(".deb")',
             'endswith(".rpm")',
         ):
             self.assertIn(token, release_yml, f"release.yml に {token} がありません")
+        verify_dry_run_sec = release_yml.split("verify-dry-run:", 1)[1]
+        self.assertNotIn("gh release", verify_dry_run_sec)
+        self.assertNotIn("contents: write", verify_dry_run_sec)
 
         verify_ps1 = ps_texts["verify_windows_signature.ps1"]
         self.assertIn("Hash of file \\(sha256\\)", verify_ps1)
         self.assertNotIn("Hash Algorithm", verify_ps1)
         self.assertIn("$AuditDir", verify_ps1)
         self.assertIn("appCapturedPaths", verify_ps1)
+        self.assertIn("playerCapturedPaths", verify_ps1)
         self.assertIn("uninstallerCapturedPaths", verify_ps1)
+        self.assertIn("^(av|sw).+\\.dll$", verify_ps1)
 
         sign_ps1 = ps_texts["sign_windows.ps1"]
-        for token in ("captureKind", "'app'", "'uninstaller'"):
+        for token in ("captureKind", "'app'", "'player'", "'uninstaller'", "'setup'"):
             self.assertIn(token, sign_ps1, f"sign_windows.ps1 に {token} がありません")
 
-        # sign_windows.ps1 の監査キャプチャ経由で検証される $appExe を $verifyTargets へ直接含めないこと
+        # sign_windows.ps1 の監査キャプチャ経由で検証される $appExe / $playerExe を $verifyTargets へ直接含めないこと
         verify_targets_matches = re.findall(
             r"^\s*\$verifyTargets\s*=\s*(.+)$",
             build_ps1,
@@ -3620,6 +3652,7 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
         self.assertEqual(len(verify_targets_matches), 1)
         self.assertIn("$nsisExes", verify_targets_matches[0])
         self.assertNotIn("$appExe", verify_targets_matches[0])
+        self.assertNotIn("$playerExe", verify_targets_matches[0])
 
         cleanup_ps1 = ps_texts["cleanup_windows_signing.ps1"]
         self.assertIn("CODE_SIGN_CLEANUP_THUMBPRINTS", cleanup_ps1)
@@ -3628,6 +3661,153 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
         self.assertIn("$global:LASTEXITCODE = 0", test_ps1)
         self.assertIn("function global:Import-PfxCertificate", test_ps1)
         self.assertIn("WIN-SIGN-13", test_ps1)
+
+    def test_sc10_prepare_windows_licenses_bundle(self) -> None:
+        """SC-10: prepare_windows_licenses.py が LGPLv3/GPLv3/Notice/Third-Party 一式を生成し GPL ビルドや DLL 欠落を拒否すること。"""
+        import prepare_windows_licenses
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            ffmpeg = root / "ffmpeg"
+            out_dir = root / "out"
+            _write_text(repo / "LICENSE", "MIT License\nCopyright (c) 2026 Tkg-tamagohan\n")
+            _write_text(
+                repo / "installer/licenses/GPL-3.0.txt",
+                "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n",
+            )
+            _write_text(
+                ffmpeg / "LICENSE.txt",
+                "GNU LESSER GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n",
+            )
+            for dll in prepare_windows_licenses.REQUIRED_FFMPEG_DLLS:
+                (ffmpeg / "bin").mkdir(parents=True, exist_ok=True)
+                (ffmpeg / "bin" / dll).write_bytes(b"MZstub")
+            manifest = {
+                "ffmpeg_series": "9.1",
+                "release_tag": "autobuild-2026-12-02-15-56",
+                "asset_url": "https://example.invalid/ffmpeg.zip",
+                "sha256": "a" * 64,
+                "lgpl_version": "LGPLv3",
+                "configuration": "--enable-shared --enable-version3 --disable-static",
+                "version_line": "ffmpeg version n9.1-7-gb19b76de55-20261202",
+            }
+            _write_text(ffmpeg / "ytb-ffmpeg-manifest.json", json.dumps(manifest))
+            meta = {
+                "packages": [
+                    {
+                        "id": "ytb-core 0.15.1",
+                        "name": "ytb-core",
+                        "version": "0.15.1",
+                        "license": None,
+                        "source": None,
+                        "dependencies": [{"name": "windows", "kind": None}],
+                    },
+                    {
+                        "id": "ytb-player 0.15.1",
+                        "name": "ytb-player",
+                        "version": "0.15.1",
+                        "license": "MIT",
+                        "source": None,
+                        "dependencies": [{"name": "ffmpeg-next", "kind": None}],
+                    },
+                    {
+                        "id": "ffmpeg-next 9.1.0",
+                        "name": "ffmpeg-next",
+                        "version": "9.1.0",
+                        "license": "WTFPL",
+                        "source": "registry+https://github.com/rust-lang/crates.io-index",
+                        "repository": "https://github.com/zmwangx/rust-ffmpeg",
+                        "dependencies": [],
+                    },
+                    {
+                        "id": "windows 0.61.3",
+                        "name": "windows",
+                        "version": "0.61.3",
+                        "license": "MIT OR Apache-2.0",
+                        "source": "registry+https://github.com/rust-lang/crates.io-index",
+                        "repository": "https://github.com/microsoft/windows-rs",
+                        "dependencies": [],
+                    },
+                    {
+                        "id": "windows 0.62.2",
+                        "name": "windows",
+                        "version": "0.62.2",
+                        "license": "MIT OR Apache-2.0",
+                        "source": "registry+https://github.com/rust-lang/crates.io-index",
+                        "repository": "https://github.com/microsoft/windows-rs",
+                        "dependencies": [],
+                    },
+                    {
+                        "id": "ring 0.17.14",
+                        "name": "ring",
+                        "version": "0.17.14",
+                        "license": None,
+                        "license_file": r"C:\Users\builder\.cargo\registry\src\index.crates.io-abc\ring-0.17.14\LICENSE",
+                        "source": "registry+https://github.com/rust-lang/crates.io-index",
+                        "repository": "https://github.com/briansmith/ring",
+                        "dependencies": [],
+                    },
+                ],
+                "resolve": {
+                    "nodes": [
+                        {
+                            "id": "ytb-core 0.15.1",
+                            "deps": [
+                                {"pkg": "windows 0.61.3", "dep_kinds": [{"kind": None}]},
+                            ],
+                        },
+                        {
+                            "id": "ytb-player 0.15.1",
+                            "deps": [
+                                {"pkg": "ffmpeg-next 9.1.0", "dep_kinds": [{"kind": None}]},
+                            ],
+                        },
+                    ]
+                },
+            }
+            meta_path = root / "cargo-metadata.json"
+            _write_text(meta_path, json.dumps(meta))
+
+            written = prepare_windows_licenses.prepare_licenses(
+                repo_root=repo,
+                ffmpeg_dir=ffmpeg,
+                output_dir=out_dir,
+                metadata_json=meta_path,
+            )
+            self.assertEqual(
+                [p.name for p in written],
+                list(prepare_windows_licenses.EXPECTED_LICENSE_FILES),
+            )
+            notice = (out_dir / "FFMPEG-NOTICE.txt").read_text(encoding="utf-8")
+            self.assertIn("autobuild-2026-12-02-15-56", notice)
+            self.assertIn("avcodec-63.dll", notice)
+            self.assertIn("GPL-3.0.txt", notice)
+            tp = (out_dir / "THIRD-PARTY-LICENSES.txt").read_text(encoding="utf-8")
+            self.assertIn("- ytb-core 0.15.1 | MIT", tp)
+            self.assertNotIn("| None", tp)
+            self.assertIn("ring 0.17.14 | SEE LICENSE IN LICENSE", tp)
+            self.assertNotIn("C:\\Users\\builder", tp)
+            direct_sec = tp.split("Direct External Dependencies", 1)[1].split(
+                "All Resolved Third-Party Rust Crates", 1
+            )[0]
+            self.assertIn("ffmpeg-next 9.1.0", direct_sec)
+            self.assertIn("windows 0.61.3", direct_sec)
+            self.assertNotIn("windows 0.62.2", direct_sec)
+            all_sec = tp.split("All Resolved Third-Party Rust Crates", 1)[1]
+            self.assertIn("windows 0.62.2", all_sec)
+
+            # GPL 有効マニフェストは拒否する
+            bad_manifest = dict(manifest, configuration="--enable-shared --enable-gpl")
+            _write_text(ffmpeg / "ytb-ffmpeg-manifest.json", json.dumps(bad_manifest))
+            with self.assertRaises(RuntimeError):
+                prepare_windows_licenses.prepare_licenses(repo, ffmpeg, out_dir, meta_path)
+
+            # 必須 DLL 欠落は拒否する
+            _write_text(ffmpeg / "ytb-ffmpeg-manifest.json", json.dumps(manifest))
+            (ffmpeg / "bin" / "swscale-10.dll").unlink()
+            with self.assertRaises(RuntimeError):
+                prepare_windows_licenses.prepare_licenses(repo, ffmpeg, out_dir, meta_path)
 
 
 class TestInvariantsAndWorkflowContracts(unittest.TestCase):

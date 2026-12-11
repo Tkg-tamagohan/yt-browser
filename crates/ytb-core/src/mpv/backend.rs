@@ -1,6 +1,7 @@
 //! 再生バックエンド設定（`player.backend`）と `ytb-player` バイナリ解決。
 //!
-//! 暫定既定値は `"mpv"`（未設定・空・不正値も `"mpv"` へフォールバック）。
+//! 初期既定値は `"ytb-player"`（未設定・空・不正値も `"ytb-player"` へフォールバック、
+//! `"mpv"` は設定で選択可能を維持）。
 //! `"ytb-player"` 選択時は暗黙の `mpv` フォールバックを行わず、未検出・起動失敗時に
 //! `MpvError::BackendNotFound` / `BackendSpawn` / `BackendSocketTimeout` で停止する。
 
@@ -9,7 +10,7 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-/// 設定キー: 再生バックエンド（`"mpv"` 既定 / `"ytb-player"`）。
+/// 設定キー: 再生バックエンド（`"ytb-player"` 既定 / `"mpv"`）。
 pub const SETTING_PLAYER_BACKEND: &str = "player.backend";
 
 /// `ytb-player` バイナリの明示上書き環境変数。
@@ -25,8 +26,8 @@ const YTB_PLAYER_BIN: &str = "ytb-player";
 /// 再生ワーカーのバックエンド種別。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PlayerBackend {
-    #[default]
     Mpv,
+    #[default]
     YtbPlayer,
 }
 
@@ -61,11 +62,11 @@ pub fn is_valid_player_backend(value: &str) -> bool {
 }
 
 /// `player.backend` の保存値を解釈する。
-/// 未設定・空・不正値は暫定既定の `PlayerBackend::Mpv` へフォールバックする。
+/// 未設定・空・不正値は初期既定の `PlayerBackend::YtbPlayer` へフォールバックする。
 pub fn player_backend(value: Option<String>) -> PlayerBackend {
     match value.as_deref().map(str::trim) {
-        Some(v) if v.eq_ignore_ascii_case("ytb-player") => PlayerBackend::YtbPlayer,
-        _ => PlayerBackend::Mpv,
+        Some(v) if v.eq_ignore_ascii_case("mpv") => PlayerBackend::Mpv,
+        _ => PlayerBackend::YtbPlayer,
     }
 }
 
@@ -278,8 +279,12 @@ mod tests {
 
     #[test]
     fn player_backend_defaults_and_parses() {
-        assert_eq!(player_backend(None), PlayerBackend::Mpv);
-        assert_eq!(player_backend(Some(String::new())), PlayerBackend::Mpv);
+        assert_eq!(PlayerBackend::default(), PlayerBackend::YtbPlayer);
+        assert_eq!(player_backend(None), PlayerBackend::YtbPlayer);
+        assert_eq!(
+            player_backend(Some(String::new())),
+            PlayerBackend::YtbPlayer
+        );
         assert_eq!(player_backend(Some("mpv".into())), PlayerBackend::Mpv);
         assert_eq!(player_backend(Some(" MPV ".into())), PlayerBackend::Mpv);
         assert_eq!(
@@ -290,7 +295,10 @@ mod tests {
             player_backend(Some(" YTB-PLAYER ".into())),
             PlayerBackend::YtbPlayer
         );
-        assert_eq!(player_backend(Some("unknown".into())), PlayerBackend::Mpv);
+        assert_eq!(
+            player_backend(Some("unknown".into())),
+            PlayerBackend::YtbPlayer
+        );
         assert!(is_valid_player_backend("mpv"));
         assert!(is_valid_player_backend("ytb-player"));
         assert!(!is_valid_player_backend("vlc"));
