@@ -48,6 +48,8 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [target.'cfg(windows)'.build-dependencies]
+# Cargo.lock に既存の embed-resource 3 系を共用し、推移依存増 0 で VS_VERSION_INFO を埋め込む。
+embed-resource = "3"
 windows = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_Graphics_Direct3D",

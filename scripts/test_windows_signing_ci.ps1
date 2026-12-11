@@ -219,11 +219,14 @@ try {
     }
     Write-Host "[WIN-SIGN-07] OK: アンインストーラ署名失敗を監査ログ経由で拒否 (exit=$($res07.ExitCode))"
 
-    # WIN-SIGN-08: 本体・アンインストーラの署名キャプチャ欠落拒否と、原本復元後も通過すること
+    # WIN-SIGN-08: 本体・ワーカー・アンインストーラの 4 点署名キャプチャ欠落拒否と、原本復元後も通過すること
+    $okPlayerOnlyId = '11111111111111111111111111111113'
     $auditMissingUninstDir = Join-Path $sandbox 'audit-missing-uninst-cap'
     New-Item -ItemType Directory -Path $auditMissingUninstDir -Force | Out-Null
     [System.IO.File]::WriteAllText((Join-Path $auditMissingUninstDir "start-$okMainId.json"), (@{ id = $okMainId; target = $signToolPath; leaf = 'yt-browser.exe' } | ConvertTo-Json), $utf8NoBom)
     [System.IO.File]::WriteAllText((Join-Path $auditMissingUninstDir "ok-$okMainId.json"), (@{ id = $okMainId; target = $signToolPath; leaf = 'yt-browser.exe'; captureKind = 'app'; capturedPath = $signToolPath } | ConvertTo-Json), $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $auditMissingUninstDir "start-$okPlayerOnlyId.json"), (@{ id = $okPlayerOnlyId; target = $signToolPath; leaf = 'ytb-player.exe' } | ConvertTo-Json), $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $auditMissingUninstDir "ok-$okPlayerOnlyId.json"), (@{ id = $okPlayerOnlyId; target = $signToolPath; leaf = 'ytb-player.exe'; captureKind = 'player'; capturedPath = $signToolPath } | ConvertTo-Json), $utf8NoBom)
 
     $res08a = Invoke-PsScript -ScriptPath $verifyScript -ScriptArgs @('-TargetPaths', $signToolPath, '-AuditDir', $auditMissingUninstDir)
     if ($res08a.ExitCode -eq 0) {
@@ -237,7 +240,9 @@ try {
     New-Item -ItemType Directory -Path $auditMissingAppDir -Force | Out-Null
     $okUninstOnlyId = '11111111111111111111111111111112'
     [System.IO.File]::WriteAllText((Join-Path $auditMissingAppDir "start-$okMainId.json"), (@{ id = $okMainId; target = $signToolPath; leaf = 'signtool.exe' } | ConvertTo-Json), $utf8NoBom)
-    [System.IO.File]::WriteAllText((Join-Path $auditMissingAppDir "ok-$okMainId.json"), (@{ id = $okMainId; target = $signToolPath; leaf = 'signtool.exe'; captureKind = ''; capturedPath = '' } | ConvertTo-Json), $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $auditMissingAppDir "ok-$okMainId.json"), (@{ id = $okMainId; target = $signToolPath; leaf = 'signtool.exe'; captureKind = 'setup'; capturedPath = '' } | ConvertTo-Json), $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $auditMissingAppDir "start-$okPlayerOnlyId.json"), (@{ id = $okPlayerOnlyId; target = $signToolPath; leaf = 'ytb-player.exe' } | ConvertTo-Json), $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $auditMissingAppDir "ok-$okPlayerOnlyId.json"), (@{ id = $okPlayerOnlyId; target = $signToolPath; leaf = 'ytb-player.exe'; captureKind = 'player'; capturedPath = $signToolPath } | ConvertTo-Json), $utf8NoBom)
     [System.IO.File]::WriteAllText((Join-Path $auditMissingAppDir "start-$okUninstOnlyId.json"), (@{ id = $okUninstOnlyId; target = $signToolPath; leaf = 'nst1234.tmp' } | ConvertTo-Json), $utf8NoBom)
     [System.IO.File]::WriteAllText((Join-Path $auditMissingAppDir "ok-$okUninstOnlyId.json"), (@{ id = $okUninstOnlyId; target = $signToolPath; leaf = 'nst1234.tmp'; captureKind = 'uninstaller'; capturedPath = $signToolPath } | ConvertTo-Json), $utf8NoBom)
 
@@ -249,12 +254,27 @@ try {
         throw "[WIN-SIGN-08] アプリ本体欠落エラーの理由が想定外です: $($res08a2.Output)"
     }
 
+    $auditMissingPlayerDir = Join-Path $sandbox 'audit-missing-player-cap'
+    New-Item -ItemType Directory -Path $auditMissingPlayerDir -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $auditMissingPlayerDir "start-$okMainId.json"), (@{ id = $okMainId; target = $signToolPath; leaf = 'yt-browser.exe' } | ConvertTo-Json), $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $auditMissingPlayerDir "ok-$okMainId.json"), (@{ id = $okMainId; target = $signToolPath; leaf = 'yt-browser.exe'; captureKind = 'app'; capturedPath = $signToolPath } | ConvertTo-Json), $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $auditMissingPlayerDir "start-$okUninstOnlyId.json"), (@{ id = $okUninstOnlyId; target = $signToolPath; leaf = 'nst1234.tmp' } | ConvertTo-Json), $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $auditMissingPlayerDir "ok-$okUninstOnlyId.json"), (@{ id = $okUninstOnlyId; target = $signToolPath; leaf = 'nst1234.tmp'; captureKind = 'uninstaller'; capturedPath = $signToolPath } | ConvertTo-Json), $utf8NoBom)
+
+    $res08a3 = Invoke-PsScript -ScriptPath $verifyScript -ScriptArgs @('-TargetPaths', $signToolPath, '-AuditDir', $auditMissingPlayerDir)
+    if ($res08a3.ExitCode -eq 0) {
+        throw "[WIN-SIGN-08] メディアワーカー署名キャプチャ欠落なのに verify_windows_signature.ps1 が成功しました。"
+    }
+    if ($res08a3.Output -notmatch 'ytb-player\.exe') {
+        throw "[WIN-SIGN-08] メディアワーカー欠落エラーの理由が想定外です: $($res08a3.Output)"
+    }
+
     $auditValidCapDir = Join-Path $sandbox 'audit-valid-cap'
     $captureValidDir = Join-Path $sandbox 'capture-valid-cap'
     New-Item -ItemType Directory -Path $auditValidCapDir -Force | Out-Null
     New-Item -ItemType Directory -Path $captureValidDir -Force | Out-Null
 
-    # sign_windows.ps1 の実際の監査・一時アンインストーラ捕捉経路（本体・DLL・一時アンインストーラ・セットアップ）を通す
+    # sign_windows.ps1 の実際の監査・4 点捕捉経路（本体・ワーカー・DLL 非捕捉・一時アンインストーラ・セットアップ）を通す
     # モックは全 12 引数（サムプリント・タイムスタンプ URL・対象ファイルパス・余剰引数なし）を厳密照合し、
     # 一致したときのみ未署名ファイルを署名済みフィクスチャへ置換することで「署名後に捕捉していること」まで検証する
     $mockSignTool = Join-Path $sandbox 'mock_signtool.cmd'
@@ -289,18 +309,20 @@ try {
     [System.IO.File]::WriteAllText($mockSignTool, (($mockCmdLines -join "`r`n") + "`r`n"), [System.Text.Encoding]::ASCII)
 
     $simApp = Join-Path $sandbox 'yt-browser.exe'
-    $simDll = Join-Path $sandbox 'nsis_tauri_utils.dll'
+    $simPlayer = Join-Path $sandbox 'ytb-player.exe'
+    $simDll = Join-Path $sandbox 'avcodec-63.dll'
     $simUninst = Join-Path $sandbox 'nsu1234.exe'
-    $simSetup = Join-Path $sandbox 'yt-browser_0.11.11_x64-setup.exe'
+    $simSetup = Join-Path $sandbox 'yt-browser_0.15.1_x64-setup.exe'
     # 初期状態は未署名 PE とし、sign_windows.ps1 が正しい引数で署名コマンドを呼んだ後のみ署名済みになることを担保する
     Copy-Item -LiteralPath $unsignedPe -Destination $simApp -Force
+    Copy-Item -LiteralPath $unsignedPe -Destination $simPlayer -Force
     Copy-Item -LiteralPath $unsignedPe -Destination $simDll -Force
     Copy-Item -LiteralPath $unsignedPe -Destination $simUninst -Force
     Copy-Item -LiteralPath $unsignedPe -Destination $simSetup -Force
 
     $expectedThumb = 'A' * 40
     $expectedTsUrl = 'http://timestamp.example.invalid/rfc3161'
-    foreach ($simTarget in @($simApp, $simDll, $simUninst, $simSetup)) {
+    foreach ($simTarget in @($simApp, $simPlayer, $simDll, $simUninst, $simSetup)) {
         $resolvedSimTarget = (Resolve-Path -LiteralPath $simTarget).ProviderPath
         $signEnv = @{
             CODE_SIGN_CERT_THUMBPRINT  = $expectedThumb
@@ -317,36 +339,53 @@ try {
             throw "[WIN-SIGN-08] sign_windows.ps1 の捕捉経路テストに失敗しました ($simTarget, exit=$($rSign.ExitCode)): $($rSign.Output)"
         }
     }
+    # ytb-player.exe が 'uninstaller' へ誤分類されず 'player' として記録され、setup が 'setup' として記録されていることを直接検証する
+    $okRecords08 = @(Get-ChildItem -LiteralPath $auditValidCapDir -Filter 'ok-*.json' -File | ForEach-Object {
+        [System.IO.File]::ReadAllText($_.FullName, $utf8NoBom) | ConvertFrom-Json
+    })
+    $kindByLeaf = @{}
+    foreach ($rec in $okRecords08) {
+        $kindByLeaf[$rec.leaf] = $rec.captureKind
+    }
+    if ($kindByLeaf['yt-browser.exe'] -ne 'app' -or $kindByLeaf['ytb-player.exe'] -ne 'player' -or $kindByLeaf['nsu1234.exe'] -ne 'uninstaller' -or $kindByLeaf['yt-browser_0.15.1_x64-setup.exe'] -ne 'setup' -or -not [string]::IsNullOrEmpty($kindByLeaf['avcodec-63.dll'])) {
+        throw "[WIN-SIGN-08] sign_windows.ps1 の 4 分類 captureKind が期待と一致しません: $($kindByLeaf | ConvertTo-Json -Compress)"
+    }
+
     # NSIS が !uninstfinalize 直後に一時アンインストーラを削除する挙動と、
-    # Tauri v2 がビルド完了時に yt-browser.exe を未署名原本へ復元する挙動の両方を再現する
+    # ビルド後にアプリ本体・ワーカーが未署名原本へ置換されても捕捉済みコピーで検証できる挙動を再現する
     Remove-Item -LiteralPath $simUninst -Force
     Copy-Item -LiteralPath $unsignedPe -Destination $simApp -Force
+    Copy-Item -LiteralPath $unsignedPe -Destination $simPlayer -Force
 
     $capturedFiles = @(Get-ChildItem -LiteralPath $captureValidDir -File -ErrorAction SilentlyContinue | Sort-Object Name)
     $hasAppCapture = @($capturedFiles | Where-Object { $_.Name -like '*-yt-browser.exe' }).Count -eq 1
+    $hasPlayerCapture = @($capturedFiles | Where-Object { $_.Name -like '*-ytb-player.exe' }).Count -eq 1
     $hasUninstCapture = @($capturedFiles | Where-Object { $_.Name -like '*-nsu1234.exe' }).Count -eq 1
-    if ($capturedFiles.Count -ne 2 -or (-not $hasAppCapture) -or (-not $hasUninstCapture)) {
+    if ($capturedFiles.Count -ne 3 -or (-not $hasAppCapture) -or (-not $hasPlayerCapture) -or (-not $hasUninstCapture)) {
         $names = ($capturedFiles | ForEach-Object { $_.Name }) -join ', '
-        throw "[WIN-SIGN-08] 本体と一時アンインストーラの 2 件が捕捉されるべきですが実測は ($($capturedFiles.Count) 件: $names) です。"
+        throw "[WIN-SIGN-08] 本体・ワーカー・一時アンインストーラの 3 件が捕捉されるべきですが実測は ($($capturedFiles.Count) 件: $names) です。"
     }
 
-    # build_and_sign_windows.ps1 と同様にセットアップのみ -TargetPaths へ渡し、本体とアンインストーラは監査キャプチャ経由で検証する
+    # build_and_sign_windows.ps1 と同様にセットアップのみ -TargetPaths へ渡し、本体・ワーカー・アンインストーラは監査キャプチャ経由で 4 点検証する
     $verify08Output = (& $verifyScript -TargetPaths @($simSetup) -AuditDir $auditValidCapDir *>&1 | ForEach-Object { $_.ToString() }) -join [Environment]::NewLine
     if ($LASTEXITCODE -ne 0) {
-        throw "[WIN-SIGN-08] sign_windows.ps1 生成の監査ログ・捕捉バイナリ検証が失敗しました: $verify08Output"
+        throw "[WIN-SIGN-08] sign_windows.ps1 生成の監査ログ・捕捉バイナリ 4 点検証が失敗しました: $verify08Output"
     }
-    foreach ($expectedName in @('yt-browser\.exe', 'nsu1234\.exe', 'yt-browser_0\.11\.11_x64-setup\.exe')) {
+    foreach ($expectedName in @('yt-browser\.exe', 'ytb-player\.exe', 'nsu1234\.exe', 'yt-browser_0\.15\.1_x64-setup\.exe')) {
         if ($verify08Output -notmatch "検証成功:.*$expectedName") {
             throw "[WIN-SIGN-08] 検証成功出力に '$expectedName' が確認できません: $verify08Output"
         }
     }
     $okUninstId = '22222222222222222222222222222222'
     $okAppId = '33333333333333333333333333333333'
+    $okPlayerId = '44444444444444444444444444444444'
 
     $auditUnsignedCapDir = Join-Path $sandbox 'audit-unsigned-cap'
     New-Item -ItemType Directory -Path $auditUnsignedCapDir -Force | Out-Null
     [System.IO.File]::WriteAllText((Join-Path $auditUnsignedCapDir "start-$okAppId.json"), (@{ id = $okAppId; target = $signToolPath; leaf = 'yt-browser.exe' } | ConvertTo-Json), $utf8NoBom)
     [System.IO.File]::WriteAllText((Join-Path $auditUnsignedCapDir "ok-$okAppId.json"), (@{ id = $okAppId; target = $signToolPath; leaf = 'yt-browser.exe'; captureKind = 'app'; capturedPath = $signToolPath } | ConvertTo-Json), $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $auditUnsignedCapDir "start-$okPlayerId.json"), (@{ id = $okPlayerId; target = $signToolPath; leaf = 'ytb-player.exe' } | ConvertTo-Json), $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $auditUnsignedCapDir "ok-$okPlayerId.json"), (@{ id = $okPlayerId; target = $signToolPath; leaf = 'ytb-player.exe'; captureKind = 'player'; capturedPath = $signToolPath } | ConvertTo-Json), $utf8NoBom)
     [System.IO.File]::WriteAllText((Join-Path $auditUnsignedCapDir "start-$okUninstId.json"), (@{ id = $okUninstId; target = $unsignedPe; leaf = 'unsigned_valid_pe.exe' } | ConvertTo-Json), $utf8NoBom)
     [System.IO.File]::WriteAllText((Join-Path $auditUnsignedCapDir "ok-$okUninstId.json"), (@{ id = $okUninstId; target = $unsignedPe; leaf = 'unsigned_valid_pe.exe'; captureKind = 'uninstaller'; capturedPath = $unsignedPe } | ConvertTo-Json), $utf8NoBom)
     $res08c = Invoke-PsScript -ScriptPath $verifyScript -ScriptArgs @('-TargetPaths', $signToolPath, '-AuditDir', $auditUnsignedCapDir)
@@ -361,6 +400,8 @@ try {
     New-Item -ItemType Directory -Path $auditUnsignedAppCapDir -Force | Out-Null
     [System.IO.File]::WriteAllText((Join-Path $auditUnsignedAppCapDir "start-$okAppId.json"), (@{ id = $okAppId; target = $unsignedPe; leaf = 'yt-browser.exe' } | ConvertTo-Json), $utf8NoBom)
     [System.IO.File]::WriteAllText((Join-Path $auditUnsignedAppCapDir "ok-$okAppId.json"), (@{ id = $okAppId; target = $unsignedPe; leaf = 'yt-browser.exe'; captureKind = 'app'; capturedPath = $unsignedPe } | ConvertTo-Json), $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $auditUnsignedAppCapDir "start-$okPlayerId.json"), (@{ id = $okPlayerId; target = $signToolPath; leaf = 'ytb-player.exe' } | ConvertTo-Json), $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $auditUnsignedAppCapDir "ok-$okPlayerId.json"), (@{ id = $okPlayerId; target = $signToolPath; leaf = 'ytb-player.exe'; captureKind = 'player'; capturedPath = $signToolPath } | ConvertTo-Json), $utf8NoBom)
     [System.IO.File]::WriteAllText((Join-Path $auditUnsignedAppCapDir "start-$okUninstId.json"), (@{ id = $okUninstId; target = $signToolPath; leaf = 'nst1234.tmp' } | ConvertTo-Json), $utf8NoBom)
     [System.IO.File]::WriteAllText((Join-Path $auditUnsignedAppCapDir "ok-$okUninstId.json"), (@{ id = $okUninstId; target = $signToolPath; leaf = 'nst1234.tmp'; captureKind = 'uninstaller'; capturedPath = $signToolPath } | ConvertTo-Json), $utf8NoBom)
     $res08d = Invoke-PsScript -ScriptPath $verifyScript -ScriptArgs @('-TargetPaths', $signToolPath, '-AuditDir', $auditUnsignedAppCapDir)
@@ -370,7 +411,23 @@ try {
     if ($res08d.Output -notmatch 'No signature found') {
         throw "[WIN-SIGN-08] 未署名アプリ本体キャプチャの拒否理由が想定外です: $($res08d.Output)"
     }
-    Write-Host "[WIN-SIGN-08] OK: 本体・アンインストーラ欠落拒否、未署名キャプチャ拒否、原本復元後の署名検証通過を確認"
+
+    $auditUnsignedPlayerCapDir = Join-Path $sandbox 'audit-unsigned-player-cap'
+    New-Item -ItemType Directory -Path $auditUnsignedPlayerCapDir -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $auditUnsignedPlayerCapDir "start-$okAppId.json"), (@{ id = $okAppId; target = $signToolPath; leaf = 'yt-browser.exe' } | ConvertTo-Json), $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $auditUnsignedPlayerCapDir "ok-$okAppId.json"), (@{ id = $okAppId; target = $signToolPath; leaf = 'yt-browser.exe'; captureKind = 'app'; capturedPath = $signToolPath } | ConvertTo-Json), $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $auditUnsignedPlayerCapDir "start-$okPlayerId.json"), (@{ id = $okPlayerId; target = $unsignedPe; leaf = 'ytb-player.exe' } | ConvertTo-Json), $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $auditUnsignedPlayerCapDir "ok-$okPlayerId.json"), (@{ id = $okPlayerId; target = $unsignedPe; leaf = 'ytb-player.exe'; captureKind = 'player'; capturedPath = $unsignedPe } | ConvertTo-Json), $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $auditUnsignedPlayerCapDir "start-$okUninstId.json"), (@{ id = $okUninstId; target = $signToolPath; leaf = 'nst1234.tmp' } | ConvertTo-Json), $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $auditUnsignedPlayerCapDir "ok-$okUninstId.json"), (@{ id = $okUninstId; target = $signToolPath; leaf = 'nst1234.tmp'; captureKind = 'uninstaller'; capturedPath = $signToolPath } | ConvertTo-Json), $utf8NoBom)
+    $res08e = Invoke-PsScript -ScriptPath $verifyScript -ScriptArgs @('-TargetPaths', $signToolPath, '-AuditDir', $auditUnsignedPlayerCapDir)
+    if ($res08e.ExitCode -eq 0) {
+        throw "[WIN-SIGN-08] 未署名のキャプチャ済みメディアワーカーで verify_windows_signature.ps1 が成功しました。"
+    }
+    if ($res08e.Output -notmatch 'No signature found') {
+        throw "[WIN-SIGN-08] 未署名メディアワーカーキャプチャの拒否理由が想定外です: $($res08e.Output)"
+    }
+    Write-Host "[WIN-SIGN-08] OK: 4 点監査の欠落拒否、未署名キャプチャ拒否、4 分類捕捉・検証通過を確認"
 
     # WIN-SIGN-09: 複数証明書 PFX・秘密鍵なし PFX が Import-PfxCertificate 呼び出し前に拒否され、
     # かつ有効な秘密鍵付き単一証明書 PFX のみが EphemeralKeySet 事前検証を通過してスパイへ到達すること

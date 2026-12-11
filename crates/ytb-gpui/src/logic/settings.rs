@@ -99,7 +99,7 @@ pub const DEMUXER_MAX_BACK_BYTES_OPTIONS: &[&str; 6] =
 pub const LIVE_WAIT_ACTIONS: &[&str; 2] = &["play", "notify"];
 
 /// 再生バックエンド（`player.backend`）の選択肢。
-pub const PLAYER_BACKEND_OPTIONS: &[&str; 2] = &["mpv", "ytb-player"];
+pub const PLAYER_BACKEND_OPTIONS: &[&str; 2] = &["ytb-player", "mpv"];
 
 /// `/settings` で読み書きする全 39 設定キー（`src/lib/settings-save-logic.ts` 準拠 + GPUI 独自 `ui.font_family` + `player.backend`）。
 pub const SETTING_KEYS: &[&str; 39] = &[
@@ -572,7 +572,7 @@ pub fn default_settings_form_state() -> SettingsFormState {
         chat_font_size: String::new(),
         chat_opacity: String::new(),
         chat_close_on_end: true,
-        player_backend: "mpv".to_string(),
+        player_backend: "ytb-player".to_string(),
         initial_speed: String::new(),
         initial_volume: String::new(),
         window_screen: String::new(),
@@ -2833,12 +2833,13 @@ mod tests {
     #[test]
     fn player_backend_setting_parse_diff_and_save_plan() {
         for (raw_val, expected) in [
-            (None, "mpv"),
+            (None, "ytb-player"),
             (Some("mpv"), "mpv"),
+            (Some(" MPV "), "mpv"),
             (Some("ytb-player"), "ytb-player"),
             (Some(" YTB-PLAYER "), "ytb-player"),
-            (Some("invalid"), "mpv"),
-            (Some(""), "mpv"),
+            (Some("invalid"), "ytb-player"),
+            (Some(""), "ytb-player"),
         ] {
             let mut vals = HashMap::new();
             vals.insert("player.backend".to_string(), raw_val.map(str::to_string));
@@ -2846,9 +2847,9 @@ mod tests {
         }
 
         let mut saved = default_settings_form_state();
-        assert_eq!(saved.player_backend, "mpv");
+        assert_eq!(saved.player_backend, "ytb-player");
         let mut form = saved.clone();
-        form.player_backend = "ytb-player".to_string();
+        form.player_backend = "mpv".to_string();
 
         let diffs_ja = diff_settings_form_state(&saved, &form, Language::Ja, &[]);
         assert_eq!(diffs_ja.len(), 1);
@@ -2858,14 +2859,14 @@ mod tests {
         assert!(plan.validation_errors.is_empty());
         assert_eq!(plan.ops.len(), 1);
         assert_eq!(plan.ops[0].db_key, "player.backend");
-        assert_eq!(plan.ops[0].write_value, "ytb-player");
+        assert_eq!(plan.ops[0].write_value, "mpv");
         assert_eq!(
             plan.ops[0].committed,
-            CommittedField::PlayerBackend("ytb-player".to_string())
+            CommittedField::PlayerBackend("mpv".to_string())
         );
 
         apply_committed_field(&mut saved, &plan.ops[0].committed);
-        assert_eq!(saved.player_backend, "ytb-player");
+        assert_eq!(saved.player_backend, "mpv");
         assert!(diff_settings_form_state(&saved, &form, Language::Ja, &[]).is_empty());
 
         assert!(

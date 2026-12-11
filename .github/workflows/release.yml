@@ -96,7 +96,36 @@ jobs:
         with:
           ref: ${{ needs.preflight.outputs.source_sha }}
       - uses: dtolnay/rust-toolchain@stable
+      - uses: ilammy/msvc-dev-cmd@v1
       - uses: Swatinem/rust-cache@v2
+      - name: Compute FFmpeg cache key
+        id: ffmpeg-key
+        shell: bash
+        run: |
+          key="$(python scripts/download_ffmpeg.py --print-cache-key | tr -d '\r')"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - name: Restore FFmpeg cache
+        uses: actions/cache@v6
+        with:
+          path: .ffmpeg-cache
+          key: ${{ steps.ffmpeg-key.outputs.key }}
+      - name: Install LLVM on Windows when missing
+        shell: pwsh
+        run: |
+          if (!(Test-Path 'C:\Program Files\LLVM\bin\libclang.dll')) {
+            choco install llvm --yes --no-progress
+          }
+          echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+      - name: Download and inspect pinned FFmpeg
+        shell: bash
+        run: |
+          python scripts/download_ffmpeg.py
+      - name: Configure Windows FFmpeg environment
+        shell: bash
+        run: |
+          win_root="$(cygpath -w "$PWD/.ffmpeg-cache/windows/ffmpeg")"
+          echo "FFMPEG_DIR=$win_root" >> "$GITHUB_ENV"
+          echo "$(cygpath -w "$PWD/.ffmpeg-cache/windows/ffmpeg/bin")" >> "$GITHUB_PATH"
       - name: Install NSIS (makensis)
         shell: powershell
         run: |
@@ -256,3 +285,43 @@ jobs:
           gh release upload "$TAG_NAME" --clobber -- dist/latest.json
           # 既存リリースがドラフトのまま残った場合もここで公開状態に揃える
           gh release edit "$TAG_NAME" --draft=false
+
+  verify-dry-run:
+    # workflow_dispatch (dry_run=true) では公開操作を行わず、使い捨て鍵で生成した
+    # 成果物に対して Chrome 拡張 zip・latest.json・verify_release.py まで一気通貫検証する。
+    # なおコンパイル済みバイナリは本番公開鍵リングを埋め込んでいるため、一時鍵署名は信頼しない。
+    if: github.event_name == 'workflow_dispatch' && needs.preflight.outputs.dry_run == 'true'
+    needs: [preflight, build]
+    permissions:
+      contents: read
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.preflight.outputs.source_sha }}
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: bundles-*
+          path: dist
+          merge-multiple: true
+      - name: Resolve dry-run tag from workspace version
+        id: dry_tag
+        run: |
+          VER=$(python3 -c 'import re, pathlib; m = re.search(r"^version = \"([^\"]+)\"", pathlib.Path("crates/ytb-gpui/Cargo.toml").read_text(encoding="utf-8"), re.M); assert m; print(m.group(1))')
+          echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
+      - name: Package Chrome extension (dry-run)
+        env:
+          TAG_NAME: ${{ steps.dry_tag.outputs.tag }}
+        run: |
+          (cd extension && zip -r "../dist/yt-browser-extension-${TAG_NAME}.zip" . -x "*.test.js")
+      - name: Generate and verify release manifest (dry-run, no publish)
+        env:
+          GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ steps.dry_tag.outputs.tag }}
+        run: |
+          python3 scripts/make_latest_json.py "$GH_REPO" "$TAG_NAME" dist > dist/latest.json
+          cat dist/latest.json
+          rm -f dist/*.sig
+          ls -la dist
+          python3 scripts/verify_release.py "$GH_REPO" "$TAG_NAME" dist
