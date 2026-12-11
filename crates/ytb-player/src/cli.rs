@@ -71,8 +71,8 @@ pub fn parse_args(args: &[String]) -> Result<CliMode, String> {
     let mut force_window = false;
     let mut title = "ytb-player".to_string();
     let mut screen_index = None;
-    let mut ontop = false;
-    let mut border = true;
+    let mut ontop = true;
+    let mut border = false;
     let mut geometry = None;
     let mut tone_mapping = ToneMapping::Clip;
     let mut hdr_compute_peak = false;
