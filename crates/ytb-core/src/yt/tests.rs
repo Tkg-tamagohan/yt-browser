@@ -386,4 +386,20 @@ fn resolve_ytdlp_in_path_skips_empty_entries_and_finds_executable_without_spawni
         ),
         None
     );
+
+    // Windows: CreateProcess 非対応の PATHEXT 拡張子（.VBS 等）は候補から除外すること
+    #[cfg(windows)]
+    {
+        let vbs_dir = tmp.path().join("vbs_only");
+        std::fs::create_dir_all(&vbs_dir).unwrap();
+        std::fs::write(vbs_dir.join("yt-dlp.vbs"), b"not exe").unwrap();
+        assert_eq!(
+            resolve_ytdlp_in_path(
+                Some(vbs_dir.as_os_str()),
+                Some(std::ffi::OsStr::new(".VBS;.EXE")),
+                Some(&cwd_dir),
+            ),
+            None
+        );
+    }
 }

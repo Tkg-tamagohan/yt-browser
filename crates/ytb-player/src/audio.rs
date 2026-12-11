@@ -1571,4 +1571,50 @@ mod tests {
         slot.stream_failed.store(true, Ordering::Release);
         assert!(!slot.is_reusable_for("auto", spec));
     }
+
+    #[test]
+    fn persistent_cpal_slot_survives_20_rapid_switches_with_delayed_stale_drops() {
+        let spec = AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        let slot = PersistentCpalSlot {
+            device_name: "auto".to_string(),
+            spec,
+            binding: Arc::new(Mutex::new(None)),
+            stop_stream: Arc::new(AtomicBool::new(false)),
+            stream_failed: Arc::new(AtomicBool::new(false)),
+            wake: Arc::new((Mutex::new(false), Condvar::new())),
+            join: None,
+        };
+        let mut stale_handles = Vec::new();
+        let mut buf = [0.0_f32; 8];
+        for i in 1..=20_u64 {
+            let amp = (i as f32) * 0.02;
+            let track = AudioTrack {
+                spec,
+                samples: vec![amp; 480],
+                duration: 0.005,
+                title: format!("clip-{i}"),
+            };
+            let pb = PlaybackShared::new(track, PlaybackControl::new(false, 100.0), 0.0);
+            pb.mark_ready();
+            let mut h = slot.bind(i, pb, Box::new(|_| {}));
+            fill_from_active_binding(&mut buf, &slot.binding, 2, 48_000);
+            assert!(buf.iter().all(|&s| (s - amp).abs() < 1e-5));
+            if i < 20 {
+                h.detach_for_transition();
+                assert!(slot.is_idle());
+                stale_handles.push(h);
+            } else {
+                // 旧ハンドルを一斉に破棄しても最新バインディング(20)を破壊しないこと
+                stale_handles.clear();
+                assert!(!slot.is_idle());
+                fill_from_active_binding(&mut buf, &slot.binding, 2, 48_000);
+                assert!(buf.iter().all(|&s| (s - amp).abs() < 1e-5));
+                h.stop_and_join();
+            }
+        }
+        assert!(slot.is_idle());
+    }
 }

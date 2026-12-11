@@ -1173,8 +1173,14 @@ impl MpvPlayer {
             let sync_cmds = self
                 .build_worker_ytdl_sync_commands(&params.ytdl_format, params.po_token.as_deref());
             if !sync_cmds.is_empty() {
-                let _ = ipc.command_batch(sync_cmds).await;
-                self.record_worker_ytdl_applied(&params.ytdl_format, params.po_token.as_deref());
+                if let Ok(sync_res) = ipc.command_batch(sync_cmds).await {
+                    if sync_res.iter().all(Result::is_ok) {
+                        self.record_worker_ytdl_applied(
+                            &params.ytdl_format,
+                            params.po_token.as_deref(),
+                        );
+                    }
+                }
             }
         } else {
             enable_ytdl_verbose_once(&self.ytdl_verbose_enabled, &ipc).await;
@@ -1230,10 +1236,18 @@ impl MpvPlayer {
 
     fn record_worker_ytdl_applied(&self, effective_format: &str, effective_po_token: Option<&str>) {
         *lock(&self.applied_ytdl_format) = effective_format.to_string();
-        *lock(&self.applied_po_token) = effective_po_token
+        let normalized_po = effective_po_token
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let mut applied_po = lock(&self.applied_po_token);
+        if *applied_po != normalized_po {
+            *applied_po = normalized_po;
+            // `change-list ytdl-raw-options set/clr` で `verbose=` も上書き消去されるため
+            // 次回の FR-95 リトライ診断で再付与できるようフラグを戻す。
+            self.ytdl_verbose_enabled.store(false, Ordering::Release);
+        }
+        drop(applied_po);
         lock(&self.state).format = effective_format.to_string();
     }
 
@@ -1490,10 +1504,24 @@ impl MpvPlayer {
                 }
             };
             if let Some(Err(e)) = results.first() {
-                self.clear_load_requested_at();
-                self.terminal.cancel_prepared_replace(armed_replace);
-                self.end_loading();
-                return Err(MpvError::Ipc(clone_ipc_error(e)));
+                if matches!(e, IpcError::Mpv(_)) {
+                    // `ytb-player` の `handle_load_manifest` がマニフェスト検証で `invalid parameter` を
+                    // 返した経路では、ワーカー側が既に `end-file("stop")` と `fail_load`（`end-file("error")`）
+                    // を送出済み。`armed_replace` と `loading` を維持したままイベントポンプ側の
+                    // ゼロ待機 `ManifestFallbackToLoadfile` へ委ね、誤終端や切替失敗を防ぐ。
+                    tracing::warn!(
+                        instance_id = self.instance_id,
+                        error = %e,
+                        "load-manifest がワーカーに拒否されたため loadfile フォールバックへ委譲する"
+                    );
+                    self.clear_load_requested_at();
+                    self.prefetch.cancel_all();
+                } else {
+                    self.clear_load_requested_at();
+                    self.terminal.cancel_prepared_replace(armed_replace);
+                    self.end_loading();
+                    return Err(MpvError::Ipc(clone_ipc_error(e)));
+                }
             }
             if let Some(Err(e)) = results.get(1) {
                 return Err(MpvError::Ipc(clone_ipc_error(e)));
@@ -2250,7 +2278,11 @@ impl MpvPlayer {
                 }
                 drop(st);
                 if eof {
-                    self.prefetch.cancel_in_flight_on_pause();
+                    // 連続再生キューに次項目が武装済みなら直後の `continue_video` が
+                    // `InFlight` 先読みへ合流できるよう温存する（非継続時は `rearm_after_eof` で解放）。
+                    if lock(&self.armed).peek_next().is_none() {
+                        self.prefetch.cancel_in_flight_on_pause();
+                    }
                 } else if prev_eof {
                     self.reevaluate_prefetch();
                 }
@@ -2273,7 +2305,14 @@ impl MpvPlayer {
                 }
                 drop(st);
                 if now_paused {
-                    self.prefetch.cancel_in_flight_on_pause();
+                    // `--keep-open=yes` の EOF 直後に付随する `pause=true` では、次項目武装中なら
+                    // 直後の `continue_video` 合流のため `InFlight` を温存する。
+                    // 通常の一時停止や次項目なし EOF では即座に `InFlight` をキャンセルし M5 を維持する。
+                    let continuing_at_eof = self.eof_reached.load(Ordering::Acquire)
+                        && lock(&self.armed).peek_next().is_some();
+                    if !continuing_at_eof {
+                        self.prefetch.cancel_in_flight_on_pause();
+                    }
                 } else if prev_pause {
                     self.reevaluate_prefetch();
                 }

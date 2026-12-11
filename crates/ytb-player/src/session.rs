@@ -1554,19 +1554,41 @@ impl PlayerSession {
                 || streaming_audio.is_some()
                 || video.is_some()
             {
+                struct PreviousPlaybackTeardown {
+                    handle: Option<AudioSinkHandle>,
+                    streaming_audio: Option<Arc<StreamingAudioDecodeHandle>>,
+                    video: Option<Arc<VideoPlaybackHandle>>,
+                    playback: Option<Arc<PlaybackShared>>,
+                }
+                impl PreviousPlaybackTeardown {
+                    fn run(&mut self) {
+                        if let Some(mut handle) = self.handle.take() {
+                            handle.stop_and_join();
+                        }
+                        if let Some(streaming) = self.streaming_audio.take() {
+                            streaming.stop();
+                        }
+                        if let Some(video) = self.video.take() {
+                            video.stop();
+                        }
+                        let _ = self.playback.take();
+                    }
+                }
+                impl Drop for PreviousPlaybackTeardown {
+                    fn drop(&mut self) {
+                        self.run();
+                    }
+                }
+                let mut teardown = PreviousPlaybackTeardown {
+                    handle,
+                    streaming_audio,
+                    video,
+                    playback,
+                };
                 let join = std::thread::Builder::new()
                     .name("ytb-prev-teardown".to_string())
                     .spawn(move || {
-                        if let Some(mut handle) = handle {
-                            handle.stop_and_join();
-                        }
-                        if let Some(streaming) = streaming_audio {
-                            streaming.stop();
-                        }
-                        if let Some(video) = video {
-                            video.stop();
-                        }
-                        drop(playback);
+                        teardown.run();
                     });
                 match join {
                     Ok(join) => {
@@ -1580,6 +1602,7 @@ impl PlayerSession {
                         }
                     }
                     Err(error) => {
+                        // クロージャ破棄時に `PreviousPlaybackTeardown::drop` が同期回収を実行済み
                         tracing::warn!(%error, "旧ストリーム回収スレッド起動失敗のため同期回収へ退避");
                     }
                 }

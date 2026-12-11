@@ -493,6 +493,9 @@ fn ytdlp_candidate_names(pathext_env: Option<&OsStr>) -> Vec<String> {
             } else {
                 format!(".{}", ext.to_ascii_lowercase())
             };
+            if !matches!(normalized.as_str(), ".exe" | ".cmd" | ".bat" | ".com") {
+                continue;
+            }
             let name = format!("yt-dlp{normalized}");
             if !names.contains(&name) {
                 names.push(name);

@@ -161,6 +161,9 @@ pub(crate) enum PrefetchSlot {
         key: PrefetchKey,
         abort_guard: PrefetchAbortGuard,
         rx: watch::Receiver<PrefetchWatchValue>,
+        /// `take_or_await_for_load` が合流待機中か。待機中は一時停止通知や
+        /// `eligible == false` の再評価で横取りキャンセルさせない（`cancel_all` は常に優先）。
+        coalescing: bool,
     },
     Ready {
         key: PrefetchKey,
@@ -170,9 +173,12 @@ pub(crate) enum PrefetchSlot {
 
 impl PrefetchSlot {
     /// 一時停止遷移時に進行中タスクだけを即時キャンセルし、`Ready` キャッシュは有効期限内なら温存する。
+    /// `take_or_await_for_load` が合流待機中の `InFlight` は横取りキャンセルしない。
     pub(crate) fn cancel_in_flight_only(&mut self, now: Instant) -> bool {
         match self {
-            Self::InFlight { .. } => {
+            Self::InFlight {
+                coalescing: false, ..
+            } => {
                 *self = Self::Empty;
                 true
             }
@@ -306,7 +312,19 @@ impl PrefetchController {
             return;
         }
         let Some(head_vid) = head_video_id else {
-            self.cancel_all();
+            let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            if !matches!(
+                *slot,
+                PrefetchSlot::Empty
+                    | PrefetchSlot::InFlight {
+                        coalescing: true,
+                        ..
+                    }
+            ) {
+                self.gen.fetch_add(1, Ordering::SeqCst);
+                *slot = PrefetchSlot::Empty;
+                let _ = self.status_tx.send(PrefetchStatus::Idle);
+            }
             return;
         };
         let params = self.resolve_effective_params(explicit_format, is_pip);
@@ -324,13 +342,22 @@ impl PrefetchController {
             {
                 return;
             }
-            PrefetchSlot::InFlight { key, .. } if *key == desired_key => {
-                if eligible {
+            PrefetchSlot::InFlight {
+                key, coalescing, ..
+            } if *key == desired_key => {
+                if eligible || *coalescing {
                     return;
                 }
                 self.gen.fetch_add(1, Ordering::SeqCst);
                 *slot = PrefetchSlot::Empty;
                 let _ = self.status_tx.send(PrefetchStatus::Idle);
+                return;
+            }
+            PrefetchSlot::InFlight {
+                coalescing: true, ..
+            } => {
+                // `load_video_inner` が合流待機中の `InFlight` は後続キュー更新で潰さない
+                // （インスタンス終了や再起動時は `cancel_all()` が明示破棄する）。
                 return;
             }
             _ => {}
@@ -414,6 +441,7 @@ impl PrefetchController {
             key: desired_key,
             abort_guard: PrefetchAbortGuard::new(handle.abort_handle()),
             rx,
+            coalescing: false,
         };
     }
 
@@ -460,13 +488,16 @@ impl PrefetchController {
                     key,
                     abort_guard,
                     rx,
+                    ..
                 } if key == *target_key => {
-                    // `cancel_all()` が割り込めるようスロットに InFlight を戻したまま rx を購読する
+                    // `cancel_all()` が割り込めるようスロットに InFlight を戻したまま rx を購読する。
+                    // 待機中に `pause` や `set_queue` で潰されないよう `coalescing = true` を立てる。
                     let rx_clone = rx.clone();
                     *slot = PrefetchSlot::InFlight {
                         key,
                         abort_guard,
                         rx,
+                        coalescing: true,
                     };
                     Some(rx_clone)
                 }
@@ -481,9 +512,39 @@ impl PrefetchController {
         };
 
         let mut rx = inflight_rx?;
+        struct CoalesceResetGuard<'a> {
+            ctrl: &'a PrefetchController,
+            target_key: &'a PrefetchKey,
+            active: bool,
+        }
+        impl Drop for CoalesceResetGuard<'_> {
+            fn drop(&mut self) {
+                if !self.active {
+                    return;
+                }
+                if let Ok(mut slot) = self.ctrl.slot.lock() {
+                    if let PrefetchSlot::InFlight {
+                        ref key,
+                        ref mut coalescing,
+                        ..
+                    } = *slot
+                    {
+                        if *key == *self.target_key {
+                            *coalescing = false;
+                        }
+                    }
+                }
+            }
+        }
+        let mut guard = CoalesceResetGuard {
+            ctrl: self,
+            target_key,
+            active: true,
+        };
         loop {
             if let Some(res) = rx.borrow().clone() {
                 // 合流完了したスロットを消費して Empty へ戻す
+                guard.active = false;
                 let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
                 let same_key = matches!(
                     &*slot,
@@ -665,17 +726,20 @@ fn codec_is_present(codec: Option<&str>) -> bool {
     codec.is_some_and(|c| !c.is_empty() && c != "none")
 }
 
-/// 本番経路は `https://` 限定。テスト専用フック下のみ `http://` を許可する。
+/// 本番経路は `https://` 限定（`ytb-player` 側検証と合わせ小文字厳格一致）。
+/// テスト専用フック下のみ `http://` を許可する。
 fn validate_stream_url(url: &str, allow_http_for_test: bool) -> Result<(), PrefetchError> {
     if url.is_empty() || url.chars().any(char::is_control) {
         return Err(PrefetchError::SecurityRejected(
             "URL に制御文字または空文字が含まれています".to_string(),
         ));
     }
-    let rest = if url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://") {
-        &url[8..]
-    } else if allow_http_for_test && url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://") {
-        &url[7..]
+    let rest = if let Some(rest) = url.strip_prefix("https://") {
+        rest
+    } else if allow_http_for_test {
+        url.strip_prefix("http://").ok_or_else(|| {
+            PrefetchError::SecurityRejected("許可されていない URL スキームです".to_string())
+        })?
     } else {
         return Err(PrefetchError::SecurityRejected(
             "許可されていない URL スキームです".to_string(),
@@ -690,15 +754,18 @@ fn validate_stream_url(url: &str, allow_http_for_test: bool) -> Result<(), Prefe
     Ok(())
 }
 
-/// HTTP ヘッダ名・値に制御文字（`\r`, `\n`, `\0` 等）が含まれていないことを検証する。
+/// HTTP ヘッダ名・値に制御文字（`\r`, `\n`, `\0` 等）や不正なヘッダ名文字（`:`・空白）が
+/// 含まれていないことを検証する（`ytb-player` 側検証契約と一致させる）。
 fn validate_headers(headers: &BTreeMap<String, String>) -> Result<(), PrefetchError> {
     for (name, value) in headers {
         if name.is_empty()
-            || name.chars().any(char::is_control)
+            || name
+                .chars()
+                .any(|ch| ch.is_control() || ch == ':' || ch.is_whitespace())
             || value.chars().any(char::is_control)
         {
             return Err(PrefetchError::SecurityRejected(
-                "HTTP ヘッダに制御文字または空のヘッダ名が含まれています".to_string(),
+                "HTTP ヘッダに制御文字または不正なヘッダ名が含まれています".to_string(),
             ));
         }
     }
@@ -934,11 +1001,13 @@ pub(crate) fn parse_ytdlp_manifest_bytes(
         )?;
         let has_v = codec_is_present(raw.vcodec.as_deref());
         let has_a = codec_is_present(raw.acodec.as_deref());
-        // muxed 単一 URL で vcodec/acodec が明示されない場合は video として扱う
-        if has_v || !has_a {
+        let codecs_unspecified = raw.vcodec.is_none() && raw.acodec.is_none();
+        // muxed 単一 URL で vcodec/acodec が両方省略された場合は video/audio 同一 URL とし、
+        // ytb-player の `same_media_input` 経路で映像・音声の双方を開けるようにする。
+        if has_v || codecs_unspecified || !has_a {
             video = Some(src.clone());
         }
-        if has_a {
+        if has_a || codecs_unspecified {
             audio = Some(src);
         }
     }
@@ -1163,6 +1232,13 @@ mod tests {
             parse_ytdlp_manifest_bytes(&file_json, 1_700_000_000, now, true),
             Err(PrefetchError::SecurityRejected(_))
         ));
+
+        // ytb-player 側の検証契約に合わせ、大文字スキームも送信前に拒否する
+        let upper_json = sample_ytdlp_json("HTTPS://rr1---sn-test.googlevideo.com/v.mp4", None);
+        assert!(matches!(
+            parse_ytdlp_manifest_bytes(&upper_json, 1_700_000_000, now, false),
+            Err(PrefetchError::SecurityRejected(_))
+        ));
     }
 
     #[test]
@@ -1173,6 +1249,8 @@ mod tests {
             ("X-Good", "val\r\nEvil: 1"),
             ("X-Null\0", "ok"),
             ("X-Good", "val\0null"),
+            ("X-Colon:Bad", "ok"),
+            ("X-Space Bad", "ok"),
         ] {
             let payload = serde_json::to_vec(&json!({
                 "title": "Bad Header",
@@ -1646,5 +1724,100 @@ mod tests {
         assert_eq!(cmd[0], json!("load-manifest"));
         assert_eq!(cmd[2], json!("replace"));
         assert_eq!(cmd[3], json!({ "start": "42.5" }));
+    }
+
+    #[test]
+    fn muxed_single_url_without_codec_fields_populates_both_video_and_audio() {
+        let now = Instant::now();
+        let muxed_unspecified = serde_json::to_vec(&json!({
+            "title": "Muxed Unspecified",
+            "duration": 90.0,
+            "url": "https://rr1---sn-test.googlevideo.com/muxed.mp4?expire=1700001000"
+        }))
+        .unwrap();
+        let parsed =
+            parse_ytdlp_manifest_bytes(&muxed_unspecified, 1_700_000_000, now, false).unwrap();
+        assert_eq!(
+            parsed.manifest.audio.as_ref().map(|a| a.url.as_str()),
+            Some(parsed.manifest.video.url.as_str()),
+            "vcodec/acodec 省略の単一 URL は same_media_input 経路で音声も開けるよう audio にも設定すること"
+        );
+
+        let video_only = serde_json::to_vec(&json!({
+            "title": "Video Only",
+            "duration": 90.0,
+            "url": "https://rr1---sn-test.googlevideo.com/vonly.mp4?expire=1700001000",
+            "vcodec": "av01",
+            "acodec": "none"
+        }))
+        .unwrap();
+        let parsed_vonly =
+            parse_ytdlp_manifest_bytes(&video_only, 1_700_000_000, now, false).unwrap();
+        assert!(parsed_vonly.manifest.audio.is_none());
+    }
+
+    #[tokio::test]
+    async fn coalescing_inflight_survives_pause_and_queue_update_until_resolved() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::sync::Notify;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(Notify::new());
+        let hook: PrefetchResolverHook = {
+            let calls = Arc::clone(&calls);
+            let release = Arc::clone(&release);
+            Arc::new(move |key: PrefetchKey, _timeout_ms: u64| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let release = Arc::clone(&release);
+                Box::pin(async move {
+                    release.notified().await;
+                    Ok(make_test_manifest(
+                        &format!("https://rr1---sn-test.googlevideo.com/{}", key.video_id),
+                        Instant::now() + Duration::from_secs(600),
+                    ))
+                })
+            })
+        };
+
+        let ctrl = PrefetchController::new(
+            PlayerBackend::YtbPlayer,
+            None,
+            DEFAULT_YTDL_FORMAT.to_string(),
+            None,
+            30_000,
+            Some("yt-dlp".to_string()),
+            Some(hook),
+        );
+        ctrl.sync_queue_head(true, Some("VID_COAL"), None, false);
+        tokio::task::yield_now().await;
+
+        let key = PrefetchKey {
+            video_id: "VID_COAL".to_string(),
+            ytdl_format: DEFAULT_YTDL_FORMAT.to_string(),
+            po_token: None,
+            ytdlp_program: "yt-dlp".to_string(),
+        };
+        let waiter = {
+            let ctrl = Arc::clone(&ctrl);
+            let key = key.clone();
+            tokio::spawn(async move { ctrl.take_or_await_for_load(&key).await })
+        };
+        tokio::task::yield_now().await;
+
+        // 合流待機中に pause や eligible=false のキュー更新・キュークリアが割り込んでも潰されないこと
+        ctrl.cancel_in_flight_on_pause();
+        ctrl.sync_queue_head(false, Some("VID_COAL"), None, false);
+        ctrl.sync_queue_head(false, None, None, false);
+
+        release.notify_one();
+        let entry = waiter
+            .await
+            .unwrap()
+            .expect("合流待機中の InFlight は一時停止・キュー更新で中断されず完了すること");
+        assert_eq!(
+            entry.manifest.video.url,
+            "https://rr1---sn-test.googlevideo.com/VID_COAL"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
