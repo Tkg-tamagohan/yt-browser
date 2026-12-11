@@ -4,6 +4,7 @@ use super::player::{
     FrameDropSnapshot, MpvPlayer, SpawnOptions, LOADING_GRACE, MAX_RESTARTS, MPV_LOG_KEEP,
     RECOVERY_WINDOW,
 };
+use super::prefetch::{PrefetchContext, PrefetchStatus};
 use super::{
     close_instance_on_end, close_on_eof_enabled, demuxer_max_back_bytes_arg, demuxer_max_bytes_arg,
     hwdec_mode, initial_speed, initial_volume, is_valid_hdr_compute_peak, is_valid_pip_geometry,
@@ -215,6 +216,23 @@ impl PlayerManager {
             .flatten()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let db_pip_fmt = self
+            .db
+            .setting_get(crate::yt::SETTING_PIP_QUALITY_FORMAT)
+            .ok()
+            .flatten();
+        let db_global_fmt = self
+            .db
+            .setting_get(crate::yt::SETTING_QUALITY_FORMAT)
+            .ok()
+            .flatten();
+        let db_default_fmt = crate::yt::resolve_launch_format(None, pip, db_pip_fmt, db_global_fmt);
+        let explicit_format = ytdl_format
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter(|s| db_default_fmt.as_deref().unwrap_or(DEFAULT_YTDL_FORMAT) != *s)
+            .map(str::to_string);
         let opts = SpawnOptions {
             backend,
             worker_program,
@@ -270,6 +288,10 @@ impl PlayerManager {
                     .flatten(),
             ),
         };
+        let prefetch_ctx = Some(PrefetchContext {
+            db: self.db.clone(),
+            ytdlp_resolver: self.ytdlp_resolver.clone(),
+        });
         let player = MpvPlayer::spawn(
             id,
             &self.socket_dir,
@@ -277,6 +299,9 @@ impl PlayerManager {
             self.event_pump_fn,
             Arc::clone(&self.events),
             play_requested_at,
+            prefetch_ctx,
+            explicit_format,
+            None,
         )
         .await?;
         // 再生開始時点で履歴行を確保（タイトルは media-title 変化で追従）。
@@ -477,6 +502,16 @@ impl PlayerManager {
             .map(|e| e.player.subscribe_file_loaded())
     }
 
+    /// `isolated_perf` 用: 指定インスタンスの先読み進捗監視チャネルを購読する（`mpv` は `None`）。
+    pub fn subscribe_prefetch_settled(
+        &self,
+        instance_id: u32,
+    ) -> Option<watch::Receiver<PrefetchStatus>> {
+        lock(&self.players)
+            .get(&instance_id)
+            .and_then(|e| e.player.subscribe_prefetch_settled())
+    }
+
     /// `isolated_perf` 用: 指定インスタンスの `frame-drop-count`・`fps`・`time-pos` を取得する。
     pub async fn frame_drop_snapshot(
         &self,
@@ -548,6 +583,18 @@ impl PlayerManager {
             .collect();
         for p in players {
             p.set_pip_fit(enabled).await;
+        }
+    }
+
+    /// 画質・PO Token・yt-dlp パス・タイムアウト等の設定変更を稼働中インスタンスの
+    /// 先読み状態機械へ通知し、条件が変わったキャッシュを即時破棄して再評価する。
+    pub fn refresh_prefetch_all(&self) {
+        let players: Vec<Arc<MpvPlayer>> = lock(&self.players)
+            .values()
+            .map(|e| e.player.clone())
+            .collect();
+        for p in players {
+            p.reevaluate_prefetch();
         }
     }
 

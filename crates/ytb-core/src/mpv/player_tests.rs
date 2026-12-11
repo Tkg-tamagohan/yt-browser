@@ -1148,3 +1148,365 @@ async fn v41_cancel_001_spawn_pump_guard_aborts_on_drop_and_disarms_on_success()
     let _ = tx.send(77);
     assert_eq!(handle2.await.expect("正常完了すること"), 77);
 }
+
+/// V42-FALLBACK-001: `load-manifest` 初回失敗時は待機なし `loadfile` フォールバックを
+/// 最大 1 回だけ許可し、その後の `loadfile` 失敗では `load-manifest` へ戻らず無限ループしない。
+#[test]
+fn v42_fallback_001_manifest_failure_falls_back_once_to_loadfile_without_loop() {
+    let mut retry = LoadRetryState::default();
+    retry.arm_manifest(
+        "https://www.youtube.com/watch?v=abc",
+        json!({"start": "12.5"}),
+    );
+    assert!(retry.is_prefetched_manifest());
+
+    // 1 回目失敗: 即時 loadfile フォールバック（true）
+    let (gen1, is_manifest_fallback) = retry
+        .begin_retry_or_fallback()
+        .expect("load-manifest 初回失敗は loadfile へフォールバックすること");
+    assert!(is_manifest_fallback);
+    assert!(!retry.is_prefetched_manifest());
+    assert_eq!(
+        retry.spec_for(gen1),
+        Some((
+            "https://www.youtube.com/watch?v=abc".to_string(),
+            json!({"start": "12.5"}),
+        ))
+    );
+
+    // 2 回目失敗（フォールバック先 loadfile 失敗）: 通常 BJ 再送（false）へ合流し、load-manifest へ戻らない
+    let (gen2, is_manifest_fallback_2) = retry
+        .begin_retry_or_fallback()
+        .expect("フォールバック後 loadfile の通常 BJ 再送へ合流すること");
+    assert_eq!(gen2, gen1);
+    assert!(!is_manifest_fallback_2);
+
+    // 3 回目失敗: 打ち切り（無限ループしない）
+    assert!(retry.begin_retry_or_fallback().is_none());
+}
+
+/// テスト用のモック IPC サーバ（Windows Named Pipe / Unix Domain Socket 両対応）。
+async fn spawn_mock_ipc_worker(
+    fail_load_manifest_with_403: bool,
+) -> (
+    super::IpcClient,
+    tokio::sync::mpsc::Receiver<super::IpcEvent>,
+    std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    tokio::sync::mpsc::UnboundedSender<String>,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let (push_tx, mut push_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+
+    #[cfg(windows)]
+    let (endpoint, server_handle) = {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tokio::net::windows::named_pipe::ServerOptions;
+
+        static PIPE_SEQ: AtomicU64 = AtomicU64::new(1);
+        let pipe = std::path::PathBuf::from(format!(
+            r"\\.\pipe\ytb-player-test-{}-{}",
+            std::process::id(),
+            PIPE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let server = ServerOptions::new().create(&pipe).unwrap();
+        let received_srv = std::sync::Arc::clone(&received);
+        let handle = tokio::spawn(async move {
+            server.connect().await.unwrap();
+            let (r, mut w) = tokio::io::split(server);
+            let mut lines = BufReader::new(r).lines();
+            loop {
+                tokio::select! {
+                    line = lines.next_line() => {
+                        let Ok(Some(line)) = line else { break };
+                        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let req_id = v["request_id"].as_u64().unwrap();
+                        let cmd = v["command"].clone();
+                        let cmd_name = cmd[0].as_str().unwrap_or("").to_string();
+                        received_srv.lock().unwrap().push(cmd);
+                        let reply = json!({"request_id": req_id, "error": "success"});
+                        if w.write_all((reply.to_string() + "\n").as_bytes()).await.is_err() {
+                            break;
+                        }
+                        if cmd_name == "load-manifest" && fail_load_manifest_with_403 {
+                            // 実機 ytb-player / mpv 同様、置換元の旧ファイル終了 (stop) を先に出してから
+                            // 新規 load-manifest の 403 診断行・終端印・end-file(error) を送出する。
+                            let events = [
+                                json!({"event":"end-file","reason":"stop"}),
+                                json!({"event":"start-file"}),
+                                json!({"event":"log-message","prefix":"ytdl_hook","level":"error","text":"ERROR: load-manifest failed: HTTP 403 Forbidden\n"}),
+                                json!({"event":"log-message","prefix":"ytdl_hook","level":"error","text":"youtube-dl failed\n"}),
+                                json!({"event":"end-file","reason":"error"}),
+                            ];
+                            for ev in events {
+                                let _ = w.write_all((ev.to_string() + "\n").as_bytes()).await;
+                            }
+                        } else if cmd_name == "loadfile" || cmd_name == "load-manifest" {
+                            let ev = json!({"event":"file-loaded"});
+                            let _ = w.write_all((ev.to_string() + "\n").as_bytes()).await;
+                        }
+                    }
+                    pushed = push_rx.recv() => {
+                        let Some(ev) = pushed else { break };
+                        if w.write_all((ev + "\n").as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        (pipe, handle)
+    };
+
+    #[cfg(unix)]
+    let (endpoint, server_handle) = {
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mock.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let received_srv = std::sync::Arc::clone(&received);
+        let handle = tokio::spawn(async move {
+            let _keep_dir = dir;
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, mut w) = tokio::io::split(stream);
+            let mut lines = BufReader::new(r).lines();
+            loop {
+                tokio::select! {
+                    line = lines.next_line() => {
+                        let Ok(Some(line)) = line else { break };
+                        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let req_id = v["request_id"].as_u64().unwrap();
+                        let cmd = v["command"].clone();
+                        let cmd_name = cmd[0].as_str().unwrap_or("").to_string();
+                        received_srv.lock().unwrap().push(cmd);
+                        let reply = json!({"request_id": req_id, "error": "success"});
+                        if w.write_all((reply.to_string() + "\n").as_bytes()).await.is_err() {
+                            break;
+                        }
+                        if cmd_name == "load-manifest" && fail_load_manifest_with_403 {
+                            // 実機 ytb-player / mpv 同様、置換元の旧ファイル終了 (stop) を先に出してから
+                            // 新規 load-manifest の 403 診断行・終端印・end-file(error) を送出する。
+                            let events = [
+                                json!({"event":"end-file","reason":"stop"}),
+                                json!({"event":"start-file"}),
+                                json!({"event":"log-message","prefix":"ytdl_hook","level":"error","text":"ERROR: load-manifest failed: HTTP 403 Forbidden\n"}),
+                                json!({"event":"log-message","prefix":"ytdl_hook","level":"error","text":"youtube-dl failed\n"}),
+                                json!({"event":"end-file","reason":"error"}),
+                            ];
+                            for ev in events {
+                                let _ = w.write_all((ev.to_string() + "\n").as_bytes()).await;
+                            }
+                        } else if cmd_name == "loadfile" || cmd_name == "load-manifest" {
+                            let ev = json!({"event":"file-loaded"});
+                            let _ = w.write_all((ev.to_string() + "\n").as_bytes()).await;
+                        }
+                    }
+                    pushed = push_rx.recv() => {
+                        let Some(ev) = pushed else { break };
+                        if w.write_all((ev + "\n").as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        (sock, handle)
+    };
+
+    let (ev_tx, ev_rx) = tokio::sync::mpsc::channel(32);
+    let client = super::IpcClient::connect(&endpoint, ev_tx).await.unwrap();
+    (client, ev_rx, received, push_tx, server_handle)
+}
+
+/// V42-E2E-001: ライブ配信（duration == 0.0）再生中の `InFlight` 合流による
+/// `load-manifest`（`start_sec > 0.0`）送出、および 403 失敗時の
+/// `LOAD_RETRY_DELAY`（1500ms）なし 1 回 `loadfile` フォールバックを実証する。
+#[tokio::test]
+async fn v42_e2e_inflight_coalesce_resume_and_403_zero_wait_loadfile_fallback() {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use tokio::sync::Notify;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(Notify::new());
+    let hook: super::PrefetchResolverHook = {
+        let calls = Arc::clone(&calls);
+        let release = Arc::clone(&release);
+        Arc::new(move |key, _timeout| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let release = Arc::clone(&release);
+            Box::pin(async move {
+                release.notified().await;
+                Ok(super::super::prefetch::PrefetchedManifest {
+                    manifest: super::super::prefetch::IpcManifestPayload {
+                        video: super::super::prefetch::IpcManifestStreamSource {
+                            url: format!("https://rr1---sn-test.googlevideo.com/{}", key.video_id),
+                            headers: BTreeMap::new(),
+                            ext: "mp4".to_string(),
+                            protocol: "https".to_string(),
+                            codec: "av01".to_string(),
+                            width: Some(1920),
+                            height: Some(1080),
+                            fps: Some(60.0),
+                        },
+                        audio: None,
+                        duration_seconds: Some(120.0),
+                        subtitles: Vec::new(),
+                        title: "Next".to_string(),
+                    },
+                    expires_at: Instant::now() + Duration::from_secs(600),
+                })
+            })
+        })
+    };
+
+    let (ipc, ev_rx, received, push_tx, server_handle) = spawn_mock_ipc_worker(true).await;
+    let player = super::MpvPlayer::new_for_ipc_test(
+        super::PlayerBackend::YtbPlayer,
+        ipc,
+        ev_rx,
+        None,
+        Some(hook),
+    )
+    .await;
+
+    // 1. file-loaded 前に set_queue しても先読みは起動しない（1 本目 TTFF 非干渉）
+    assert!(player.set_queue(vec![arm(1, "VID_B")], false, None));
+    tokio::task::yield_now().await;
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // 2. ライブ配信（duration == 0.0）の file-loaded 到達で先読みが InFlight 起動する
+    let mut loaded_rx = player.subscribe_file_loaded();
+    push_tx
+        .send(json!({"event":"file-loaded"}).to_string())
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while *loaded_rx.borrow() < 1 {
+            loaded_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("1 本目 file-loaded 到達");
+    assert_eq!(player.snapshot().duration, 0.0);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // 3. InFlight 中にレジューム位置付き switch_video を呼ぶと、二重起動せず合流して
+    //    load-manifest (start=33.5) を送り、403 失敗後に LOAD_RETRY_DELAY(1500ms) なしで
+    //    即座に loadfile へ 1 回フォールバックして file-loaded へ到達する
+    let switch_start = Instant::now();
+    let switch_task = {
+        let p = Arc::clone(&player);
+        tokio::spawn(async move { p.switch_video("VID_B", 33.5).await })
+    };
+    tokio::task::yield_now().await;
+    release.notify_one();
+    switch_task.await.unwrap().expect("switch_video 成功");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "InFlight 合流により switch 時点で yt-dlp 二重起動が起きないこと"
+    );
+    // PlayerManager::switch と同じく切替直後に旧武装キューを解除する
+    assert!(player.set_queue(Vec::new(), false, None));
+
+    // 403 フォールバック後の loadfile が file-loaded へ到達するまで待機
+    tokio::time::timeout(Duration::from_millis(900), async {
+        while *loaded_rx.borrow() < 2 {
+            loaded_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("LOAD_RETRY_DELAY(1500ms) を挟まず即時 loadfile フォールバックで回復すること");
+    assert!(
+        switch_start.elapsed() < Duration::from_millis(1200),
+        "403 フォールバックが LOAD_RETRY_DELAY なしで完了すること"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "InFlight 合流により yt-dlp 二重起動が起きないこと"
+    );
+
+    let cmds = received.lock().unwrap().clone();
+    let manifest_cmd = cmds
+        .iter()
+        .find(|c| c[0] == "load-manifest")
+        .expect("load-manifest が送出されていること");
+    assert_eq!(manifest_cmd[2], json!("replace"));
+    assert_eq!(manifest_cmd[3], json!({"start": "33.5"}));
+
+    let loadfile_cmds: Vec<_> = cmds.iter().filter(|c| c[0] == "loadfile").collect();
+    assert_eq!(
+        loadfile_cmds.len(),
+        1,
+        "403 失敗時に loadfile フォールバックが厳密に 1 回だけ送出されること"
+    );
+    assert_eq!(
+        loadfile_cmds[0][1],
+        json!("https://www.youtube.com/watch?v=VID_B")
+    );
+
+    player.abort_pump().await;
+    drop(push_tx);
+    server_handle.abort();
+}
+
+/// V42-E2E-002: `player.backend == "mpv"` 選択時は先読み `yt-dlp` を 0 回起動とし、
+/// 従来どおり `loadfile` のみを送出する（M5・非対象契約の担保）。
+#[tokio::test]
+async fn v42_e2e_mpv_backend_never_prefetches_and_always_uses_loadfile() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let hook: super::PrefetchResolverHook = {
+        let calls = Arc::clone(&calls);
+        Arc::new(move |_key, _timeout| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(super::super::prefetch::PrefetchError::Cancelled) })
+        })
+    };
+
+    let (ipc, ev_rx, received, push_tx, server_handle) = spawn_mock_ipc_worker(false).await;
+    let player =
+        super::MpvPlayer::new_for_ipc_test(super::PlayerBackend::Mpv, ipc, ev_rx, None, Some(hook))
+            .await;
+
+    let mut loaded_rx = player.subscribe_file_loaded();
+    push_tx
+        .send(json!({"event":"file-loaded"}).to_string())
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while *loaded_rx.borrow() < 1 {
+            loaded_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+
+    assert!(player.set_queue(vec![arm(1, "VID_B")], false, None));
+    assert!(player.subscribe_prefetch_settled().is_none());
+    player.switch_video("VID_B", 0.0).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while *loaded_rx.borrow() < 2 {
+            loaded_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let cmds = received.lock().unwrap().clone();
+    assert!(cmds.iter().all(|c| c[0] != "load-manifest"));
+    assert!(cmds.iter().any(|c| c[0] == "loadfile"));
+
+    player.abort_pump().await;
+    drop(push_tx);
+    server_handle.abort();
+}

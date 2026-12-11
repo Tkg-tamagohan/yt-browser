@@ -136,6 +136,7 @@ pub(super) async fn event_pump(player: Arc<MpvPlayer>, mut rx: mpsc::Receiver<Ip
                     }
                     player.clear_load_requested_at();
                     player.end_loading();
+                    player.on_end_file_for_prefetch();
                     {
                         let mut st = lock(&player.state);
                         st.state = PlayStatus::Ended;
@@ -156,11 +157,11 @@ pub(super) async fn event_pump(player: Arc<MpvPlayer>, mut rx: mpsc::Receiver<Ip
                                         ttff_ms,
                                     );
                                 }
-                                LoadMeasureKind::QueueSwitch => {
+                                LoadMeasureKind::QueueSwitch(mode) => {
                                     crate::util::perf::log_queue_switch_loaded(
                                         player.instance_id(),
                                         ttff_ms,
-                                        "loadfile",
+                                        mode,
                                     );
                                 }
                             }
@@ -170,10 +171,12 @@ pub(super) async fn event_pump(player: Arc<MpvPlayer>, mut rx: mpsc::Receiver<Ip
                     lock(&player.armed).reset_error_streak();
                     player.end_loading();
                     player.mark_healthy();
+                    player.on_file_loaded_for_prefetch();
                 }
                 _ => {}
             },
             IpcEvent::Disconnected => {
+                player.cancel_all_prefetch();
                 lock(&player.ytdl_errors).mark_disconnected();
                 player.notify_ytdl_signal();
                 player.clear_load_requested_at();
@@ -256,14 +259,28 @@ async fn handle_load_error(player: Arc<MpvPlayer>, expected_gen: u64) {
     );
 
     let disconnected = lock(&player.ytdl_errors).is_disconnected();
-    if !disconnected && should_retry_load_error(summary.kind) {
+    if !disconnected
+        && (player.is_prefetched_manifest_load(expected_gen)
+            || should_retry_load_error(summary.kind))
+    {
         match player.try_begin_load_retry(expected_gen) {
             RetryAttempt::Stale => return,
+            RetryAttempt::ManifestFallbackToLoadfile(retry_gen) => {
+                // `load-manifest` 失敗時は `LOAD_RETRY_DELAY` なしで最大 1 回 `loadfile` へ即時フォールバックする
+                player.clear_load_requested_at();
+                let p = player.clone();
+                tokio::spawn(
+                    async move { p.retry_failed_load(retry_gen, expected_gen, true).await },
+                );
+                return;
+            }
             RetryAttempt::Scheduled(retry_gen) => {
                 // 自動再送は LOAD_RETRY_DELAY を含むため初回/切替 TTFF 計測対象から外す
                 player.clear_load_requested_at();
                 let p = player.clone();
-                tokio::spawn(async move { p.retry_failed_load(retry_gen, expected_gen).await });
+                tokio::spawn(
+                    async move { p.retry_failed_load(retry_gen, expected_gen, false).await },
+                );
                 return;
             }
             RetryAttempt::Exhausted => {}
@@ -277,6 +294,7 @@ async fn handle_load_error(player: Arc<MpvPlayer>, expected_gen: u64) {
     }
     player.clear_load_requested_at();
     player.end_loading();
+    player.on_end_file_for_prefetch();
     {
         let mut st = lock(&player.state);
         st.state = PlayStatus::Ended;
