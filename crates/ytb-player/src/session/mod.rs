@@ -1,0 +1,490 @@
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Instant;
+
+use serde_json::Value;
+use tokio::sync::{broadcast, watch, Notify};
+
+use crate::audio::{AudioSink, AudioSinkHandle, PlaybackShared};
+use crate::decode::StreamingAudioDecodeHandle;
+use crate::ffmpeg::VideoPlaybackHandle;
+use crate::hdr::ToneMapping;
+use crate::model::{AudioTrack, HwDecodeMode};
+use crate::protocol::CommandResponse;
+use crate::render::GpuYuvRenderer;
+use crate::subtitle::SubtitleTrack;
+use crate::window::WindowPlaybackLink;
+use crate::ytdl::YtdlOptions;
+
+mod ipc_dispatch;
+mod lifecycle;
+mod media_load;
+mod playback_loop;
+mod properties;
+
+pub use properties::ObservableProperty;
+
+#[cfg(test)]
+use crate::demux::DEFAULT_DEMUXER_MAX_BYTES;
+#[cfg(test)]
+use crate::model::{PlaybackControl, StreamManifest};
+#[cfg(test)]
+use crate::protocol::CommandRequest;
+#[cfg(test)]
+use crate::ytdl::{StreamResolver, YtdlDiagnostic};
+#[cfg(test)]
+use ipc_dispatch::{manifest_failure_diagnostics, parse_ipc_stream_manifest};
+#[cfg(test)]
+use media_load::{
+    load_media_file_with_device, load_media_target_with_resolver_and_device_hook,
+    should_resolve_with_ytdl, SharedZeroCopyDevice,
+};
+#[cfg(test)]
+use playback_loop::{compute_frame_step_target, position_notifier_active, PositionNotifierAction};
+#[cfg(test)]
+use std::path::Path;
+#[cfg(test)]
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidSelection {
+    Auto,
+    No,
+    Track(u64),
+}
+
+/// IPC クライアントへ配信する内部イベント。
+#[derive(Debug, Clone)]
+pub enum SessionEvent {
+    Broadcast(Value),
+    Targeted { client_id: u64, value: Value },
+}
+
+/// 1 コマンドの応答と、応答後に順序付けて送るイベント。
+pub struct CommandOutcome {
+    pub response: CommandResponse,
+    pub events: Vec<SessionEvent>,
+    pub shutdown: bool,
+}
+
+struct LoadedMedia {
+    audio_track: Option<AudioTrack>,
+    streaming_audio: Option<Arc<StreamingAudioDecodeHandle>>,
+    video: Option<Arc<VideoPlaybackHandle>>,
+    duration: f64,
+    title: String,
+    subtitles: Vec<SubtitleTrack>,
+}
+
+struct SessionCore {
+    observers: HashMap<u64, Vec<(u64, ObservableProperty)>>,
+    log_levels: HashMap<u64, String>,
+    playback: Option<Arc<PlaybackShared>>,
+    sink_handle: Option<AudioSinkHandle>,
+    streaming_audio: Option<Arc<StreamingAudioDecodeHandle>>,
+    video: Option<Arc<VideoPlaybackHandle>>,
+    duration: Option<f64>,
+    title: Option<String>,
+    pause: bool,
+    volume: f64,
+    speed: f64,
+    audio_device: String,
+    eof_reached: bool,
+    paused_for_cache: bool,
+    generation: u64,
+    last_time_pos: Option<f64>,
+    last_frame_drop_count: Option<u64>,
+    last_pixel_format: Option<&'static str>,
+    fallback_base: f64,
+    fallback_started: Instant,
+    seek_seq: u64,
+    seek_in_progress: bool,
+    ytdl_format: String,
+    ytdl_raw_options: Vec<String>,
+    source_url: Option<String>,
+    stream_retry_used: bool,
+    active_load_cancel: Option<Arc<AtomicBool>>,
+    ab_loop_a: Option<f64>,
+    ab_loop_b: Option<f64>,
+    subtitles: Vec<SubtitleTrack>,
+    sid: SidSelection,
+    tone_mapping: ToneMapping,
+    hdr_compute_peak: bool,
+    hwdec: HwDecodeMode,
+    demuxer_max_bytes: Option<u64>,
+    demuxer_max_back_bytes: Option<u64>,
+    wheel_volume_delta: f64,
+}
+
+/// 再生状態、observer 登録、非同期 loadfile を束ねる最小セッション。
+pub struct PlayerSession {
+    core: Mutex<SessionCore>,
+    event_tx: broadcast::Sender<SessionEvent>,
+    shutdown_tx: watch::Sender<bool>,
+    sink: Arc<dyn AudioSink>,
+    keep_open: bool,
+    window_link: Arc<WindowPlaybackLink>,
+    playback_operation: Mutex<()>,
+    previous_teardown: Mutex<Option<JoinHandle<()>>>,
+    screenshot_operation: Mutex<()>,
+    offscreen_renderer: Mutex<Option<GpuYuvRenderer>>,
+    input_worker_started: AtomicBool,
+    state_notify: Arc<Notify>,
+    next_client_id: AtomicU64,
+    ytdl_options: YtdlOptions,
+}
+
+impl PlayerSession {
+    pub fn new(
+        sink: Arc<dyn AudioSink>,
+        keep_open: bool,
+        volume: f64,
+        speed: f64,
+        audio_device: String,
+    ) -> Arc<Self> {
+        Self::new_with_ytdl(
+            sink,
+            keep_open,
+            volume,
+            speed,
+            audio_device,
+            YtdlOptions::default(),
+        )
+    }
+
+    pub fn new_with_ytdl(
+        sink: Arc<dyn AudioSink>,
+        keep_open: bool,
+        volume: f64,
+        speed: f64,
+        audio_device: String,
+        ytdl_options: YtdlOptions,
+    ) -> Arc<Self> {
+        let (event_tx, _) = broadcast::channel(256);
+        let (shutdown_tx, _) = watch::channel(false);
+        let speed = if speed.is_finite() && speed > 0.0 {
+            speed.clamp(0.1, 16.0)
+        } else {
+            1.0
+        };
+        let state_notify = Arc::new(Notify::new());
+        let window_link = Arc::new(WindowPlaybackLink::new());
+        window_link.set_session_notify(Some({
+            let state_notify = Arc::clone(&state_notify);
+            Arc::new(move || state_notify.notify_one())
+        }));
+        Arc::new(Self {
+            core: Mutex::new(SessionCore {
+                observers: HashMap::new(),
+                log_levels: HashMap::new(),
+                playback: None,
+                sink_handle: None,
+                streaming_audio: None,
+                video: None,
+                duration: None,
+                title: None,
+                pause: false,
+                volume,
+                speed,
+                audio_device,
+                eof_reached: false,
+                paused_for_cache: false,
+                generation: 0,
+                last_time_pos: None,
+                last_frame_drop_count: None,
+                last_pixel_format: None,
+                fallback_base: 0.0,
+                fallback_started: Instant::now(),
+                seek_seq: 0,
+                seek_in_progress: false,
+                ytdl_format: ytdl_options.format_expression.clone(),
+                ytdl_raw_options: ytdl_options.raw_options.clone(),
+                source_url: None,
+                stream_retry_used: false,
+                active_load_cancel: None,
+                ab_loop_a: None,
+                ab_loop_b: None,
+                subtitles: Vec::new(),
+                sid: SidSelection::Auto,
+                tone_mapping: ToneMapping::Clip,
+                hdr_compute_peak: false,
+                hwdec: HwDecodeMode::No,
+                demuxer_max_bytes: None,
+                demuxer_max_back_bytes: None,
+                wheel_volume_delta: 5.0,
+            }),
+            event_tx,
+            shutdown_tx,
+            sink,
+            keep_open,
+            window_link,
+            playback_operation: Mutex::new(()),
+            previous_teardown: Mutex::new(None),
+            screenshot_operation: Mutex::new(()),
+            offscreen_renderer: Mutex::new(None),
+            input_worker_started: AtomicBool::new(false),
+            state_notify,
+            next_client_id: AtomicU64::new(1),
+            ytdl_options,
+        })
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<SessionEvent> {
+        self.event_tx.subscribe()
+    }
+
+    pub fn window_link(&self) -> Arc<WindowPlaybackLink> {
+        Arc::clone(&self.window_link)
+    }
+
+    /// 起動引数で与えられた HDR 変換設定を IPC 状態と窓描画へ反映する。
+    pub fn configure_hdr_options(&self, tone_mapping: ToneMapping, hdr_compute_peak: bool) {
+        {
+            let mut core = self.core.lock().expect("session core poisoned");
+            core.tone_mapping = tone_mapping;
+            core.hdr_compute_peak = hdr_compute_peak;
+        }
+        self.window_link
+            .set_hdr_options(tone_mapping, hdr_compute_peak);
+        if let Some(video) = self
+            .core
+            .lock()
+            .expect("session core poisoned")
+            .video
+            .as_ref()
+        {
+            video.shared().set_hdr_compute_peak(hdr_compute_peak);
+        }
+        self.notify_state_change();
+    }
+
+    /// 起動引数で与えられた hwdec 方針を保持する。
+    pub fn configure_hwdec(&self, hwdec: HwDecodeMode) {
+        self.core.lock().expect("session core poisoned").hwdec = hwdec;
+    }
+
+    /// mpv 互換の demuxer/cache 上限とホイール音量刻みを保持する。
+    /// demuxer-max-back-bytes は逆コマ送りフレームキャッシュの保持上限へ使う。
+    pub fn configure_cache_options(
+        &self,
+        demuxer_max_bytes: Option<u64>,
+        demuxer_max_back_bytes: Option<u64>,
+        wheel_volume_delta: f64,
+    ) {
+        let mut core = self.core.lock().expect("session core poisoned");
+        core.demuxer_max_bytes = demuxer_max_bytes;
+        core.demuxer_max_back_bytes = demuxer_max_back_bytes;
+        core.wheel_volume_delta = wheel_volume_delta.clamp(1.0, 20.0);
+        drop(core);
+        self.notify_state_change();
+    }
+
+    pub fn cache_options(&self) -> (Option<u64>, Option<u64>, f64) {
+        let core = self.core.lock().expect("session core poisoned");
+        (
+            core.demuxer_max_bytes,
+            core.demuxer_max_back_bytes,
+            core.wheel_volume_delta,
+        )
+    }
+
+    pub fn shutdown_receiver(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    pub fn register_client(&self) -> u64 {
+        self.next_client_id.fetch_add(1, Ordering::SeqCst)
+    }
+
+    pub fn unregister_client(&self, client_id: u64) {
+        let mut core = self.core.lock().expect("session core poisoned");
+        core.observers.remove(&client_id);
+        core.log_levels.remove(&client_id);
+    }
+
+    fn start_window_input_worker(self: &Arc<Self>) {
+        if self.input_worker_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let (notify_tx, notify_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        self.window_link.set_input_notify(Some(Arc::new(move || {
+            let _ = notify_tx.try_send(());
+        })));
+        let session = Arc::downgrade(self);
+        let shutdown = self.shutdown_receiver();
+        std::thread::spawn(move || {
+            while !*shutdown.borrow() {
+                if notify_rx.recv().is_err() || *shutdown.borrow() {
+                    break;
+                }
+                let Some(session) = session.upgrade() else {
+                    break;
+                };
+                session.process_window_input_events();
+            }
+        });
+    }
+
+    fn adjust_volume_ticks(&self, ticks: f64) {
+        if !ticks.is_finite() || ticks == 0.0 {
+            return;
+        }
+        let (playback, volume) = {
+            let mut core = self.core.lock().expect("session core poisoned");
+            let volume = (core.volume + core.wheel_volume_delta * ticks).clamp(0.0, 100.0);
+            core.volume = volume;
+            (core.playback.clone(), volume)
+        };
+        if let Some(playback) = playback {
+            playback.set_volume(volume);
+        }
+        self.emit_events(
+            self.observer_events(ObservableProperty::Volume, serde_json::json!(volume)),
+        );
+    }
+
+    fn toggle_pause_from_window_input(&self) {
+        let (pause, playback, video, cache_update) = {
+            let mut core = self.core.lock().expect("session core poisoned");
+            let pause = !core.pause;
+            if pause {
+                core.fallback_base = fallback_position(&core);
+            } else {
+                core.fallback_started = Instant::now();
+            }
+            core.pause = pause;
+            let cache_paused = paused_for_cache(&core);
+            let cache_update = if cache_paused != core.paused_for_cache {
+                core.paused_for_cache = cache_paused;
+                Some(Value::Bool(cache_paused))
+            } else {
+                None
+            };
+            (
+                pause,
+                core.playback.clone(),
+                (!pause)
+                    .then(|| core.video.as_ref().map(|v| v.shared()))
+                    .flatten(),
+                cache_update,
+            )
+        };
+        if let Some(video_shared) = video {
+            video_shared.set_frame_cache_enabled(false);
+            video_shared.clear_frame_cache();
+        }
+        self.window_link.set_paused(pause);
+        if let Some(playback) = playback {
+            playback.set_paused(pause);
+        }
+        self.notify_state_change();
+        self.window_link.wake();
+        let mut events = self.observer_events(ObservableProperty::Pause, Value::Bool(pause));
+        if let Some(value) = cache_update {
+            events.extend(self.observer_events(ObservableProperty::PausedForCache, value));
+        }
+        self.emit_events(events);
+    }
+
+    fn process_window_input_events(&self) {
+        for event in self.window_link.drain_input_events() {
+            match event {
+                crate::window::WindowInputEvent::AdjustVolumeTicks(ticks) => {
+                    self.adjust_volume_ticks(ticks);
+                }
+                crate::window::WindowInputEvent::SilentFrameStep => {
+                    let outcome = self.frame_step(1, None);
+                    self.emit_events(outcome.events);
+                }
+                crate::window::WindowInputEvent::SilentFrameBackStep => {
+                    let outcome = self.frame_step(-1, None);
+                    self.emit_events(outcome.events);
+                }
+                crate::window::WindowInputEvent::TogglePause => {
+                    self.toggle_pause_from_window_input();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn notify_state_change(&self) {
+        self.state_notify.notify_one();
+    }
+
+    pub fn request_shutdown(&self) {
+        self.window_link.request_shutdown();
+        self.shutdown_tx.send_replace(true);
+    }
+
+    pub fn emit_events(&self, events: Vec<SessionEvent>) {
+        for event in events {
+            let _ = self.event_tx.send(event);
+        }
+    }
+}
+
+impl Drop for PlayerSession {
+    fn drop(&mut self) {
+        self.join_previous_teardown();
+        self.sink.release_idle_stream();
+    }
+}
+
+fn video_eof_reached(core: &SessionCore) -> bool {
+    if core.pause {
+        return false;
+    }
+    let Some(video) = core.video.as_ref() else {
+        return false;
+    };
+    video.shared().is_eof() && video.shared().queue_len() == 0
+}
+
+fn paused_for_cache(core: &SessionCore) -> bool {
+    if core.pause || core.eof_reached || core.seek_in_progress {
+        return false;
+    }
+    let audio_starved = core
+        .playback
+        .as_ref()
+        .and_then(|playback| playback.streaming_buffer())
+        .is_some_and(|stream| !stream.is_eof() && stream.buffered_frames() == 0);
+    let video_starved = core
+        .video
+        .as_ref()
+        .is_some_and(|video| !video.shared().is_eof() && video.shared().queue_len() == 0);
+    audio_starved || video_starved
+}
+
+fn fallback_position_unclamped(core: &SessionCore) -> f64 {
+    let elapsed = if core.pause {
+        0.0
+    } else {
+        core.fallback_started.elapsed().as_secs_f64() * core.speed.max(0.0)
+    };
+    core.fallback_base + elapsed
+}
+
+fn clamp_media_position(position: f64, duration: Option<f64>) -> f64 {
+    match duration {
+        Some(duration) if duration.is_finite() && duration > 0.0 => position.min(duration),
+        _ => position,
+    }
+}
+
+fn fallback_position(core: &SessionCore) -> f64 {
+    clamp_media_position(fallback_position_unclamped(core), core.duration)
+}
+
+fn outcome(response: CommandResponse) -> CommandOutcome {
+    CommandOutcome {
+        response,
+        events: Vec::new(),
+        shutdown: false,
+    }
+}
+
+#[cfg(test)]
+mod tests;
