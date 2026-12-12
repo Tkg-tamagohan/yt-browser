@@ -324,15 +324,45 @@ class TestCiChanges(unittest.TestCase):
             ci_changes.PLAYER_DOMAIN_TESTS
         )
         self.assertEqual(src_mods, mapped_mods)
-        test_stems = {
-            p.stem for p in (REPO_ROOT / "crates/ytb-player/tests").glob("*.rs")
-        }
+        tests_root = REPO_ROOT / "crates/ytb-player/tests"
+        test_stems = {p.stem for p in tests_root.glob("*.rs")}
         self.assertEqual(test_stems, set(ci_changes.PLAYER_INTEGRATION_TESTS))
+
+        # tests/ 直下のサブディレクトリが既知スイートまたは common のみであり、
+        # 独立バイナリ化する main.rs が無く、各スイート配下の *.rs が親エントリへ漏れなく配線されていること
+        test_subdirs = {p.name for p in tests_root.iterdir() if p.is_dir()}
+        self.assertLessEqual(
+            test_subdirs,
+            set(ci_changes.PLAYER_INTEGRATION_TESTS) | {"common"},
+        )
+        for subdir_name in sorted(test_subdirs):
+            subdir = tests_root / subdir_name
+            self.assertFalse(
+                (subdir / "main.rs").exists(),
+                f"tests/{subdir_name}/main.rs は独立バイナリになるため禁止",
+            )
+            if subdir_name == "common":
+                continue
+            entry_text = (tests_root / f"{subdir_name}.rs").read_text(encoding="utf-8")
+            wired_paths = set(
+                re.findall(
+                    r'#\[path\s*=\s*"([^"]+)"\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*;',
+                    entry_text,
+                )
+            )
+            actual_children = {
+                p.relative_to(tests_root).as_posix() for p in subdir.rglob("*.rs")
+            }
+            self.assertEqual(
+                actual_children,
+                wired_paths,
+                f"tests/{subdir_name}.rs のサブモジュール配線が実ファイルと一致しない",
+            )
 
         # 個別ドメイン変更はサブセット、共有層・統合層・共通基盤・None はフル（None）
         self.assertEqual(
             ci_changes.select_player_integration_tests(["crates/ytb-player/src/hdr.rs"]),
-            ("phase7_hdr",),
+            ("it_render_hdr_gpu",),
         )
         self.assertEqual(
             ci_changes.select_player_integration_tests(
@@ -346,26 +376,38 @@ class TestCiChanges(unittest.TestCase):
             )
         )
         self.assertEqual(
-            ci_changes.build_player_test_args(("phase7_hdr",)),
-            ["--lib", "--test", "phase7_hdr"],
+            ci_changes.build_player_test_args(("it_render_hdr_gpu",)),
+            ["--lib", "--test", "it_render_hdr_gpu"],
         )
         self.assertEqual(
             ci_changes.select_player_integration_tests(
                 ["crates/ytb-player/src/subtitle.rs", "docs/ffmpeg-lgpl.md"]
             ),
-            ("phase5_subtitles",),
+            ("it_ipc_cli",),
         )
         self.assertEqual(
             ci_changes.select_player_integration_tests(
                 ["crates/ytb-player/src/cli.rs", "crates/ytb-core/src/lib.rs"]
             ),
-            ("phase1_audio_ipc", "phase9_cli_ipc"),
+            ("it_ipc_cli",),
         )
         self.assertEqual(
             ci_changes.select_player_integration_tests(
-                ["crates/ytb-player/tests/phase8_hwdecode.rs"]
+                ["crates/ytb-player/tests/it_render_hdr_gpu.rs"]
             ),
-            ("phase8_hwdecode",),
+            ("it_render_hdr_gpu",),
+        )
+        self.assertEqual(
+            ci_changes.select_player_integration_tests(
+                ["crates/ytb-player/tests/it_render_hdr_gpu/hwdecode.rs"]
+            ),
+            ("it_render_hdr_gpu",),
+        )
+        self.assertEqual(
+            ci_changes.select_player_integration_tests(
+                ["crates/ytb-player/tests/it_decode_playback/playback.rs"]
+            ),
+            ("it_decode_playback",),
         )
         self.assertEqual(
             ci_changes.select_player_integration_tests(["crates/ytb-core/src/lib.rs"]),

@@ -1,6 +1,5 @@
-mod common;
-
-use common::generate_color_pattern;
+use crate::common::generate_color_pattern;
+use crate::GPU_TEST_LOCK;
 use ytb_player::ffmpeg::decode_first_yuv420_frame;
 use ytb_player::model::Yuv420Frame;
 use ytb_player::render::render_yuv420_offscreen;
@@ -53,6 +52,7 @@ fn assert_near(actual: [u8; 4], expected: [u8; 3], x: u32, y: u32) {
 
 #[test]
 fn p0_ren_001_generated_color_pattern_decodes_and_matches_wgpu_conversion() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let temp = tempfile::tempdir().unwrap();
     let input = temp.path().join("color-pattern.mp4");
     generate_color_pattern(&input);

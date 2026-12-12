@@ -45,49 +45,33 @@ ALL_FLAG_NAMES = (
 )
 
 PLAYER_INTEGRATION_TESTS = (
-    "phase0_pipeline",
-    "phase1_audio_ipc",
-    "phase1_decode",
-    "phase2_video",
-    "phase3_real_youtube",
-    "phase3_streams",
-    "phase4_playback",
-    "phase5_subtitles",
-    "phase7_hdr",
-    "phase8_hwdecode",
-    "phase9_cli_ipc",
-    "phase10_zero_copy",
+    "it_decode_playback",
+    "it_ipc_cli",
+    "it_render_hdr_gpu",
+    "manual_real_youtube",
 )
 PLAYER_INTEGRATION_TEST_SET = frozenset(PLAYER_INTEGRATION_TESTS)
 
-# 下位共有層・上位統合層の変更は影響範囲が全体に及ぶため全 11 結合テストを実行する
+# 下位共有層・上位統合層の変更は影響範囲が全体に及ぶため全結合テストを実行する
 PLAYER_FULL_MODULES = frozenset(
     {"model", "protocol", "ringbuf", "error", "session", "lib", "main"}
 )
 
 # 個別ドメインモジュール変更時の対象結合テスト写像
 PLAYER_DOMAIN_TESTS: dict[str, tuple[str, ...]] = {
-    "cli": ("phase1_audio_ipc", "phase9_cli_ipc"),
-    "ipc": ("phase1_audio_ipc", "phase9_cli_ipc"),
-    "audio": ("phase1_audio_ipc", "phase1_decode", "phase4_playback"),
-    "clock": ("phase1_audio_ipc", "phase4_playback"),
-    "demux": ("phase0_pipeline", "phase1_decode", "phase3_streams", "phase4_playback"),
-    "decode": ("phase1_decode", "phase3_streams", "phase4_playback"),
-    "ffmpeg": (
-        "phase0_pipeline",
-        "phase2_video",
-        "phase3_streams",
-        "phase4_playback",
-        "phase7_hdr",
-        "phase8_hwdecode",
-        "phase10_zero_copy",
-    ),
-    "overlay": ("phase2_video", "phase5_subtitles", "phase7_hdr"),
-    "render": ("phase0_pipeline", "phase2_video", "phase7_hdr", "phase10_zero_copy"),
-    "hdr": ("phase7_hdr",),
-    "subtitle": ("phase5_subtitles",),
-    "window": ("phase2_video", "phase4_playback", "phase9_cli_ipc", "phase10_zero_copy"),
-    "ytdl": ("phase3_streams", "phase3_real_youtube", "phase9_cli_ipc"),
+    "cli": ("it_ipc_cli",),
+    "ipc": ("it_ipc_cli",),
+    "audio": ("it_decode_playback", "it_ipc_cli"),
+    "clock": ("it_decode_playback", "it_ipc_cli"),
+    "demux": ("it_decode_playback", "it_render_hdr_gpu"),
+    "decode": ("it_decode_playback",),
+    "ffmpeg": ("it_decode_playback", "it_render_hdr_gpu"),
+    "overlay": ("it_decode_playback", "it_ipc_cli", "it_render_hdr_gpu"),
+    "render": ("it_decode_playback", "it_render_hdr_gpu"),
+    "hdr": ("it_render_hdr_gpu",),
+    "subtitle": ("it_ipc_cli",),
+    "window": ("it_decode_playback", "it_ipc_cli", "it_render_hdr_gpu"),
+    "ytdl": ("it_decode_playback", "it_ipc_cli", "manual_real_youtube"),
 }
 
 # 非コードファイル（スキップ判定で安全にコード検証から外せる対象）
@@ -277,8 +261,9 @@ def select_player_integration_tests(
 
         if rel.startswith("tests/") and rel.endswith(".rs"):
             stem = rel[len("tests/") : -len(".rs")]
-            if "/" not in stem and stem in PLAYER_INTEGRATION_TEST_SET:
-                selected.add(stem)
+            top_stem = stem.split("/", 1)[0]
+            if top_stem in PLAYER_INTEGRATION_TEST_SET:
+                selected.add(top_stem)
                 continue
             return None
 

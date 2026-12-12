@@ -1,5 +1,3 @@
-mod common;
-
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -7,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{generate_av_mkv, wait_until, RangeHttpServer};
+use crate::common::{generate_av_mkv, wait_until, RangeHttpServer};
 use ytb_player::decode::StreamingAudioDecodeHandle;
 use ytb_player::demux::open_media_input;
 use ytb_player::ffmpeg::VideoPlaybackHandle;

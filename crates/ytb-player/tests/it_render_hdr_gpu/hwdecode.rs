@@ -1,6 +1,5 @@
-mod common;
-
-use common::{generate_10bit_input, wait_until};
+use crate::common::{generate_10bit_input, wait_until};
+use crate::GPU_TEST_LOCK;
 use ytb_player::ffmpeg::{decode_first_yuv420_frame, VideoPlaybackHandle};
 use ytb_player::model::{HwDecodeMode, MediaInput};
 
@@ -19,6 +18,7 @@ fn p8_hw_001_copy_path_preserves_10bit_plane_depth() {
 
 #[test]
 fn p8_hw_002_hw_init_failure_falls_back_to_software_decode() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let temp = tempfile::tempdir().unwrap();
     let input = temp.path().join("pq10.mkv");
     generate_10bit_input(&input);

@@ -1,17 +1,12 @@
 //! Step 3 D3D11VA 単一デバイスゼロコピー回帰テスト（v42_zc_001〜v42_zc_004）。
 
-mod common;
-
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::generate_vp9_clip;
-
-// Linux CI (Mesa llvmpipe) では同一プロセス内で複数スレッドが wgpu/Vulkan インスタンスを
-// 並行生成・破棄すると SIGSEGV を起こすことがあるため、ヘッドレス GPU テストを直列化する。
-static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
+use crate::common::generate_vp9_clip;
+use crate::GPU_TEST_LOCK;
 
 use ytb_player::ffmpeg::VideoPlaybackHandle;
 use ytb_player::hdr::{

@@ -1,22 +1,19 @@
-mod common;
-
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{
+use crate::common::{
     connect_ipc, endpoint as ipc_endpoint, generate_mp4_av, generate_webm_video,
     read_json_line as read_ipc_json_line, send_command, wait_event_named, wait_file_loaded,
     wait_response as wait_response_collecting, wait_response_discarding as wait_response,
     wait_until, ChildGuard,
 };
+use crate::PLAYBACK_TEST_LOCK;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
 use ytb_player::ffmpeg::{probe_video_file, VideoPlaybackHandle};
 use ytb_player::render::render_yuv420_offscreen;
-
-static PLAYBACK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
 fn p2_dec_001_mp4_video_is_decoded_to_timed_yuv420_frames() {
