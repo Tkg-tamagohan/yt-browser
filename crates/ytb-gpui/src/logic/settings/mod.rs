@@ -1,0 +1,504 @@
+//! `/settings` 画面の純粋ロジック（定数・フォーム状態・DB 読込・差分・保存計画・バリデーション・節検索）。
+//!
+//! `src/lib/settings-consts.ts`・`settings-diff-logic.ts`・`settings-save-logic.ts`・
+//! `settings-filter.ts` の仕様を GPUI 向けに移植した UI 非依存モジュール。
+
+mod diff;
+mod draft;
+#[cfg(test)]
+mod tests;
+mod validation;
+
+use std::collections::BTreeSet;
+
+use crate::i18n::{t, Language};
+
+pub use diff::{diff_settings_form_state, format_screen_label, SettingsChangeItem};
+pub use draft::{
+    apply_committed_field, build_save_plan, default_settings_form_state, execute_settings_save,
+    parse_settings_form_state, CommittedField, SettingsFormState, SettingsSaveExecution,
+    SettingsSavePlan, SettingsWriteOp,
+};
+pub use validation::{
+    can_edit_or_save_settings, effective_quality_format, is_settings_custom_quality_input_visible,
+    is_settings_section_input_visible, is_unsaved_leave_modal_active, is_valid_pip_geometry,
+    normalize_optional_raw, parse_feed_auto_read_days, parse_off_disabled_enabled,
+    parse_on_off_enabled, resolve_quality_to_apply, select_quality_apply_targets,
+    should_confirm_unsaved_leave, should_show_ytapi_test_result, ui_confirm_unsaved_enabled,
+    validate_auto_read_days, validate_non_negative_int_optional, validate_optional_range,
+    validate_wheel_delta, RangeResult, UnsavedLeaveModalFocusState, WheelDeltaResult,
+};
+
+/// カスタム画質式の選択肢値。
+pub const CUSTOM_QUALITY: &str = "custom";
+
+/// `pip.geometry` の既定値（`ytb-core::mpv::DEFAULT_PIP_GEOMETRY` と同一）。
+pub const DEFAULT_PIP_GEOMETRY: &str = "480x270-40-40";
+
+/// `ui.confirm_unsaved` の設定キー。
+pub const SETTING_UI_CONFIRM_UNSAVED: &str = "ui.confirm_unsaved";
+
+/// 画質プリセット定義。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QualityPreset {
+    pub label_key: &'static str,
+    pub format: &'static str,
+}
+
+/// 画質式（`ytdl-format`）プリセット表（`src/lib/quality.ts` 準拠）。
+pub const QUALITY_PRESETS: &[QualityPreset; 4] = &[
+    QualityPreset {
+        label_key: "settings.quality.preset.1080",
+        format: "bv*[height<=1080]+ba/b[height<=1080]",
+    },
+    QualityPreset {
+        label_key: "settings.quality.preset.1080p60",
+        format: "bv*[height<=1080][fps>30]+ba/bv*[height<=1080]+ba/b[height<=1080]",
+    },
+    QualityPreset {
+        label_key: "settings.quality.preset.av1",
+        format:
+            "bv*[vcodec^=av01][height<=1080]+ba/bv*[vcodec^=vp9][height<=1080]+ba/b[height<=1080]",
+    },
+    QualityPreset {
+        label_key: "settings.quality.preset.best",
+        format: "bv*+ba/b",
+    },
+];
+
+/// SponsorBlock の 9 カテゴリ（`src/lib/settings-consts.ts` 準拠）。
+pub const SPONSOR_CATEGORIES: &[&str; 9] = &[
+    "sponsor",
+    "selfpromo",
+    "interaction",
+    "intro",
+    "outro",
+    "preview",
+    "poi_highlight",
+    "music_offtopic",
+    "filler",
+];
+
+/// SponsorBlock の動作選択肢。
+pub const SPONSOR_ACTIONS: &[&str; 3] = &["skip", "notify", "off"];
+
+/// HDR トーンマッピングの選択肢 ID（ドット入り mpv 値との対応は `tone_mapping_to_mpv` で変換）。
+pub const TONE_MAPPINGS: &[&str; 10] = &[
+    "auto", "clip", "hable", "mobius", "reinhard", "gamma", "linear", "spline", "bt2390", "bt2446a",
+];
+
+/// HDR ピーク輝度計測の選択肢。
+pub const COMPUTE_PEAK_OPTIONS: &[&str; 3] = &["auto", "yes", "no"];
+
+/// `mpv --hwdec` の選択肢（`ytb-core::mpv::is_valid_hwdec` と一致）。
+pub const HWDEC_MODES: &[&str; 11] = &[
+    "auto-safe",
+    "auto",
+    "auto-copy",
+    "d3d11va",
+    "d3d11va-copy",
+    "dxva2",
+    "dxva2-copy",
+    "nvdec",
+    "nvdec-copy",
+    "vulkan",
+    "no",
+];
+
+/// `mpv --demuxer-max-bytes` の選択肢。
+pub const DEMUXER_MAX_BYTES_OPTIONS: &[&str; 7] = &[
+    "16MiB", "32MiB", "48MiB", "64MiB", "128MiB", "256MiB", "mpv",
+];
+
+/// `mpv --demuxer-max-back-bytes` の選択肢。
+pub const DEMUXER_MAX_BACK_BYTES_OPTIONS: &[&str; 6] =
+    &["8MiB", "16MiB", "32MiB", "64MiB", "128MiB", "mpv"];
+
+/// ライブ待機開始時アクションの選択肢。
+pub const LIVE_WAIT_ACTIONS: &[&str; 2] = &["play", "notify"];
+
+/// 再生バックエンド（`player.backend`）の選択肢。
+pub const PLAYER_BACKEND_OPTIONS: &[&str; 2] = &["ytb-player", "mpv"];
+
+/// `/settings` で読み書きする全 36 設定キー。
+pub const SETTING_KEYS: &[&str; 36] = &[
+    "quality.format",
+    "sponsor.categories",
+    "sponsor.show_segments",
+    "wheel.volume_delta",
+    "pip.geometry",
+    "feed.show_shorts",
+    "feed.notify_new",
+    "feed.auto_read_played",
+    "feed.auto_read_days",
+    "live_wait.action",
+    "ui.shortcuts",
+    "chat.popup_show_author",
+    "chat.popup_font_size",
+    "chat.popup_opacity",
+    "chat.popup_close_on_end",
+    "player.backend",
+    "player.initial_speed",
+    "player.initial_volume",
+    "player.navigate_on_play",
+    "window.screen",
+    "player.close_on_eof",
+    "ui.theme",
+    "ui.density",
+    "ui.font_family",
+    "ui.language",
+    "ui.confirm_unsaved",
+    "hdr.tone_mapping",
+    "hdr.compute_peak",
+    "mpv.extra_args",
+    "mpv.network_timeout_ms",
+    "mpv.hwdec",
+    "mpv.demuxer_max_bytes",
+    "mpv.demuxer_max_back_bytes",
+    "ytdlp.path",
+    "ytdlp.po_token",
+    "youtube.api_key",
+];
+
+/// トーンマッピング選択肢 ID を mpv の `--tone-mapping` 実値へ変換する。
+pub fn tone_mapping_to_mpv(id: &str) -> &str {
+    match id {
+        "bt2390" => "bt.2390",
+        "bt2446a" => "bt.2446a",
+        other => other,
+    }
+}
+
+/// DB 保存値（mpv 実値または ID）をトーンマッピング選択肢 ID へ解決する。
+pub fn tone_mapping_from_mpv(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    match trimmed {
+        "bt.2390" => Some("bt2390"),
+        "bt.2446a" => Some("bt2446a"),
+        _ => TONE_MAPPINGS.iter().copied().find(|&id| id == trimmed),
+    }
+}
+
+/// SponsorBlock カテゴリの i18n キーを返す。
+pub fn sponsor_category_label_key(cat: &str) -> &'static str {
+    match cat {
+        "sponsor" => "sponsor.cat.sponsor",
+        "selfpromo" => "sponsor.cat.selfpromo",
+        "interaction" => "sponsor.cat.interaction",
+        "intro" => "sponsor.cat.intro",
+        "outro" => "sponsor.cat.outro",
+        "preview" => "sponsor.cat.preview",
+        "poi_highlight" => "sponsor.cat.poi_highlight",
+        "music_offtopic" => "sponsor.cat.music_offtopic",
+        "filler" => "sponsor.cat.filler",
+        _ => "sponsor.cat.sponsor",
+    }
+}
+
+/// SponsorBlock 動作の i18n キーを返す。
+pub fn sponsor_action_label_key(action: &str) -> &'static str {
+    match action {
+        "skip" => "settings.sponsor.action.skip",
+        "notify" => "settings.sponsor.action.notify",
+        _ => "settings.sponsor.action.off",
+    }
+}
+
+/// テーマ設定値の i18n キーを返す。
+pub fn theme_label_key(value: &str) -> &'static str {
+    match value {
+        "light" => "settings.ui.theme.light",
+        "system" => "settings.ui.theme.system",
+        _ => "settings.ui.theme.dark",
+    }
+}
+
+/// 表示密度設定値の i18n キーを返す。
+pub fn density_label_key(value: &str) -> &'static str {
+    match value {
+        "compact" => "settings.ui.density.compact",
+        _ => "settings.ui.density.comfortable",
+    }
+}
+
+/// UI フォント設定値の i18n キーを返す。
+pub fn font_family_label_key(value: &str) -> &'static str {
+    match value {
+        "biz_udp_gothic" => "settings.ui.fontFamily.bizUdpGothic",
+        "system" => "settings.ui.fontFamily.system",
+        _ => "settings.ui.fontFamily.meiryoUi",
+    }
+}
+
+/// 言語設定値の i18n キーを返す。
+pub fn language_label_key(value: &str) -> &'static str {
+    match value {
+        "en" => "settings.ui.language.en",
+        _ => "settings.ui.language.ja",
+    }
+}
+
+/// ライブ待機アクションの i18n キーを返す。
+pub fn live_wait_action_label_key(value: &str) -> &'static str {
+    match value {
+        "notify" => "settings.livewait.action.notify",
+        _ => "settings.livewait.action.play",
+    }
+}
+
+/// HDR ピーク輝度計測の i18n キーを返す。
+pub fn compute_peak_label_key(value: &str) -> &'static str {
+    match value {
+        "yes" => "settings.hdr.yes",
+        "no" => "settings.hdr.no",
+        _ => "settings.hdr.auto",
+    }
+}
+
+/// `/settings` 設定画面の 20 節識別子。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SettingsSectionId {
+    Quality,
+    Wheel,
+    Player,
+    Window,
+    Hdr,
+    Sponsor,
+    Feed,
+    Categories,
+    LiveWait,
+    Shortcuts,
+    ChatPopup,
+    Ui,
+    Blocked,
+    Filters,
+    NgUsers,
+    Deps,
+    Diag,
+    Ops,
+    Notices,
+    Update,
+}
+
+/// 節検索定義（`src/lib/settings-filter.ts` の全 21 節）。
+#[derive(Clone, Copy, Debug)]
+pub struct SettingsSectionDef {
+    pub id: SettingsSectionId,
+    pub label_keys: &'static [&'static str],
+    pub extra_labels: &'static [&'static str],
+}
+
+/// `/settings` の全 20 節定義一覧（画面表示順）。
+pub const SETTINGS_SECTION_DEFS: &[SettingsSectionDef; 20] = &[
+    SettingsSectionDef {
+        id: SettingsSectionId::Quality,
+        label_keys: &[
+            "settings.quality.title",
+            "settings.quality.format.label",
+            "settings.quality.custom",
+        ],
+        extra_labels: &["quality.format", "ytdl-format"],
+    },
+    SettingsSectionDef {
+        id: SettingsSectionId::Wheel,
+        label_keys: &["settings.wheel.title", "settings.wheel.volumeDelta"],
+        extra_labels: &["wheel.volume_delta"],
+    },
+    SettingsSectionDef {
+        id: SettingsSectionId::Player,
+        label_keys: &[
+            "settings.player.title",
+            "settings.player.backend",
+            "settings.player.initialSpeed",
+            "settings.player.initialVolume",
+            "settings.player.navigateOnPlay",
+        ],
+        extra_labels: &["player.backend", "player.navigate_on_play"],
+    },
+    SettingsSectionDef {
+        id: SettingsSectionId::Window,
+        label_keys: &[
+            "settings.window.title",
+            "settings.window.screen",
+            "settings.window.geometry",
+            "settings.window.closeOnEof",
+        ],
+        extra_labels: &["window.screen", "pip.geometry", "player.close_on_eof"],
+    },
+    SettingsSectionDef {
+        id: SettingsSectionId::Hdr,
+        label_keys: &[
+            "settings.hdr.title",
+            "settings.hdr.toneMapping",
+            "settings.hdr.computePeak",
+            "settings.hdr.extraArgs",
+            "settings.hdr.networkTimeout",
+            "settings.hdr.hwdec",
+            "settings.hdr.demuxerMaxBytes",
+            "settings.hdr.demuxerMaxBackBytes",
+        ],
+        extra_labels: &["mpv", "hwdec", "demuxer", "hdr"],
+    },
+    SettingsSectionDef {
+        id: SettingsSectionId::Sponsor,
+        label_keys: &["settings.sponsor.title", "settings.sponsor.showSegments"],
+        extra_labels: &["sponsorblock", "sponsor.categories"],
+    },
+    SettingsSectionDef {
+        id: SettingsSectionId::Feed,
+        label_keys: &[
+            "settings.feed.title",
+            "settings.feed.showShorts",
+            "settings.feed.notifyNew",
+            "settings.feed.autoReadPlayed",
+            "settings.feed.autoReadDays",
+        ],
+        extra_labels: &["shorts", "feed.show_shorts"],
+    },
+    SettingsSectionDef {
+        id: SettingsSectionId::Categories,
+        label_keys: &["settings.categories.title"],
+        extra_labels: &["category", "reorder"],
+    },
+    SettingsSectionDef {
+        id: SettingsSectionId::LiveWait,
+        label_keys: &["settings.livewait.title", "settings.livewait.action"],
+        extra_labels: &["live_wait.action"],
+    },
+    SettingsSectionDef {
+        id: SettingsSectionId::Shortcuts,
+        label_keys: &["settings.shortcuts.title", "settings.shortcuts.enabled"],
+        extra_labels: &["ui.shortcuts"],
+    },
+    SettingsSectionDef {
+        id: SettingsSectionId::ChatPopup,
+        label_keys: &[
+            "settings.chatpopup.title",
+            "settings.chatpopup.showAuthor",
+            "settings.chatpopup.fontSize",
+            "settings.chatpopup.opacity",
+            "settings.chatpopup.closeOnEnd",
+        ],
+        extra_labels: &["chat.popup_close_on_end"],
+    },
+    SettingsSectionDef {
+        id: SettingsSectionId::Ui,
+        label_keys: &[
+            "settings.ui.title",
+            "settings.ui.theme",
+            "settings.ui.density",
+            "settings.ui.fontFamily",
+            "settings.ui.language",
+            "settings.ui.confirmUnsaved",
+        ],
+        extra_labels: &[
+            "ui.confirm_unsaved",
+            "ui.theme",
+            "ui.density",
+            "ui.font_family",
+            "ui.language",
+        ],
+    },
+    SettingsSectionDef {
+        id: SettingsSectionId::Blocked,
+        label_keys: &["blocked.title"],
+        extra_labels: &["block", "channel"],
+    },
+    SettingsSectionDef {
+        id: SettingsSectionId::Filters,
+        label_keys: &[
+            "settings.filters.title",
+            "settings.filters.target",
+            "settings.filters.kind",
+        ],
+        extra_labels: &["ng", "regex", "highlight"],
+    },
+    SettingsSectionDef {
+        id: SettingsSectionId::NgUsers,
+        label_keys: &["settings.ngusers.title"],
+        extra_labels: &["chat_author", "ng"],
+    },
+    SettingsSectionDef {
+        id: SettingsSectionId::Deps,
+        label_keys: &[
+            "settings.deps.title",
+            "settings.deps.ytdlpPath",
+            "settings.deps.poToken",
+            "settings.deps.youtubeApiKey",
+        ],
+        extra_labels: &[
+            "yt-dlp",
+            "ytdlp.path",
+            "ytdlp.po_token",
+            "po token",
+            "youtube.api_key",
+            "api key",
+            "youtube data api",
+        ],
+    },
+    SettingsSectionDef {
+        id: SettingsSectionId::Diag,
+        label_keys: &["settings.diag.title"],
+        extra_labels: &["mpv", "yt-dlp", "deno"],
+    },
+    SettingsSectionDef {
+        id: SettingsSectionId::Ops,
+        label_keys: &[
+            "settings.ops.title",
+            "settings.ops.export",
+            "settings.ops.export.label",
+            "settings.ops.import",
+            "settings.ops.import.label",
+            "settings.ops.diag",
+            "settings.ops.dbSize",
+            "settings.ops.vacuum",
+            "settings.ops.vacuum.label",
+            "settings.ops.cleanup",
+            "settings.ops.cleanup.label",
+        ],
+        extra_labels: &["backup", "json", "zip", "sqlite"],
+    },
+    SettingsSectionDef {
+        id: SettingsSectionId::Notices,
+        label_keys: &["settings.notices.title"],
+        extra_labels: &["toast", "history"],
+    },
+    SettingsSectionDef {
+        id: SettingsSectionId::Update,
+        label_keys: &["settings.update.title", "settings.update.check"],
+        extra_labels: &["update", "version"],
+    },
+];
+
+/// 1 節が絞り込みクエリに一致するか判定する（空クエリは常に一致、大小文字無視部分一致）。
+pub fn section_matches(query: &str, labels: &[String]) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    labels.iter().any(|label| label.to_lowercase().contains(&q))
+}
+
+/// 絞り込みクエリに一致する節 ID 集合を返す（空・空白のみなら全 21 節）。
+pub fn filter_section_ids(query: &str, lang: Language) -> BTreeSet<SettingsSectionId> {
+    let q = query.trim();
+    if q.is_empty() {
+        return SETTINGS_SECTION_DEFS.iter().map(|def| def.id).collect();
+    }
+    let q_lower = q.to_lowercase();
+    let mut visible = BTreeSet::new();
+    for def in SETTINGS_SECTION_DEFS {
+        let hit = def
+            .label_keys
+            .iter()
+            .any(|k| t(lang, k).to_lowercase().contains(&q_lower))
+            || def
+                .extra_labels
+                .iter()
+                .any(|s| s.to_lowercase().contains(&q_lower));
+        if hit {
+            visible.insert(def.id);
+        }
+    }
+    visible
+}

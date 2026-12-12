@@ -1,0 +1,422 @@
+//! `/settings` のフィード・カテゴリ・ライブ待機・依存コマンド・PO Token・YouTube API・診断セクション描画。
+
+use gpui::{div, prelude::*, px, AnyElement};
+use ytb_core::model::{YtApiAvailability, YtApiStatus};
+
+use crate::components::button::{button, ButtonVariant};
+use crate::components::toggle::toggle;
+use crate::i18n::{t, t_fmt};
+use crate::logic::format::fmt_broadcast_datetime;
+use crate::logic::settings::{
+    live_wait_action_label_key, should_show_ytapi_test_result, SettingsSectionId, LIVE_WAIT_ACTIONS,
+};
+use crate::pages::settings_mgmt::render_categories_section;
+
+use super::{chip_select, field_block, section_card, SettingsSectionRenderCtx};
+
+fn ytapi_status_label_key(status: Option<&YtApiStatus>) -> &'static str {
+    match status.map(|s| s.state) {
+        Some(YtApiAvailability::Active) => "settings.deps.youtubeApiKeyStatusActive",
+        Some(YtApiAvailability::KeyInvalid) => "settings.deps.youtubeApiKeyStatusKeyInvalid",
+        Some(YtApiAvailability::SharedQuota) => "settings.deps.youtubeApiKeyStatusSharedQuota",
+        Some(YtApiAvailability::SearchQuota) => "settings.deps.youtubeApiKeyStatusSearchQuota",
+        _ => "settings.deps.youtubeApiKeyStatusUnset",
+    }
+}
+
+pub(super) fn push_feed_sections(ctx: &SettingsSectionRenderCtx<'_>, cards: &mut Vec<AnyElement>) {
+    let SettingsSectionRenderCtx {
+        state,
+        visible,
+        busy,
+        pad,
+        theme,
+        lang,
+        cb,
+        mgmt_cb,
+        ..
+    } = *ctx;
+    // ---- 8. feed（フィード） ----
+    if visible.contains(&SettingsSectionId::Feed) {
+        let on_shorts = cb.on_toggle_feed_show_shorts.clone();
+        let on_notify = cb.on_toggle_feed_notify_new.clone();
+        let on_played = cb.on_toggle_feed_auto_read_played.clone();
+        let card = section_card(
+            t(lang, "settings.feed.title"),
+            Some(t(lang, "settings.feed.desc").to_string().into()),
+            theme,
+            pad,
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(toggle(
+                    "set-feed-shorts",
+                    t(lang, "settings.feed.showShorts"),
+                    state.form.feed_show_shorts,
+                    busy,
+                    theme,
+                    move |_, win, cx| on_shorts(win, cx),
+                ))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.fg_muted)
+                        .child(t(lang, "settings.feed.showShorts.desc").to_string()),
+                ),
+        )
+        .child(toggle(
+            "set-feed-notify",
+            t(lang, "settings.feed.notifyNew"),
+            state.form.feed_notify_new,
+            busy,
+            theme,
+            move |_, win, cx| on_notify(win, cx),
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(toggle(
+                    "set-feed-auto-read-played",
+                    t(lang, "settings.feed.autoReadPlayed"),
+                    state.form.feed_auto_read_played,
+                    busy,
+                    theme,
+                    move |_, win, cx| on_played(win, cx),
+                ))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.fg_muted)
+                        .child(t(lang, "settings.feed.autoReadPlayed.desc").to_string()),
+                ),
+        )
+        .child(field_block(
+            t(lang, "settings.feed.autoReadDays"),
+            Some(
+                t(lang, "settings.feed.autoReadDays.desc")
+                    .to_string()
+                    .into(),
+            ),
+            div()
+                .w(px(140.0))
+                .child(state.feed_auto_read_days_input.clone())
+                .into_any_element(),
+            theme,
+        ));
+        cards.push(card.into_any_element());
+    }
+
+    // ---- 9. categories（カテゴリ並べ替え: 即時保存） ----
+    if visible.contains(&SettingsSectionId::Categories) {
+        cards.push(render_categories_section(
+            &state.mgmt,
+            theme,
+            pad,
+            lang,
+            mgmt_cb.on_move_category.clone(),
+        ));
+    }
+
+    // ---- 10. livewait（ライブ待機） ----
+    if visible.contains(&SettingsSectionId::LiveWait) {
+        let lw_opts: Vec<(String, String)> = LIVE_WAIT_ACTIONS
+            .iter()
+            .map(|&v| {
+                (
+                    v.to_string(),
+                    t(lang, live_wait_action_label_key(v)).to_string(),
+                )
+            })
+            .collect();
+        let card = section_card(
+            t(lang, "settings.livewait.title"),
+            Some(t(lang, "settings.livewait.desc").to_string().into()),
+            theme,
+            pad,
+        )
+        .child(field_block(
+            t(lang, "settings.livewait.action"),
+            None,
+            chip_select(
+                "set-livewait-action",
+                &lw_opts,
+                &state.form.live_wait_action,
+                busy,
+                theme,
+                cb.on_select_live_wait_action.clone(),
+            ),
+            theme,
+        ));
+        cards.push(card.into_any_element());
+    }
+}
+
+pub(super) fn push_deps_and_diag_sections(
+    ctx: &SettingsSectionRenderCtx<'_>,
+    cards: &mut Vec<AnyElement>,
+) {
+    let SettingsSectionRenderCtx {
+        state,
+        visible,
+        deps_list,
+        deps_loading,
+        tz_offset_minutes,
+        busy,
+        pad,
+        theme,
+        lang,
+        cb,
+        ..
+    } = *ctx;
+    // ---- 17. deps（依存コマンド・PO Token・YouTube Data API キー） ----
+    if visible.contains(&SettingsSectionId::Deps) {
+        let on_toggle_po = cb.on_toggle_show_po_token.clone();
+        let on_clear_po = cb.on_clear_po_token.clone();
+        let on_toggle_api = cb.on_toggle_show_api_key.clone();
+        let on_clear_api = cb.on_clear_api_key.clone();
+        let on_test_api = cb.on_test_ytapi.clone();
+
+        let badge_key = ytapi_status_label_key(state.ytapi_status.as_ref());
+        let badge_color = match state.ytapi_status.as_ref().map(|s| s.state) {
+            Some(YtApiAvailability::Active) => theme.success,
+            Some(YtApiAvailability::KeyInvalid) => theme.danger,
+            Some(YtApiAvailability::SharedQuota | YtApiAvailability::SearchQuota) => theme.warn,
+            _ => theme.fg_muted,
+        };
+        let reset_ms = state.ytapi_status.as_ref().and_then(|s| match s.state {
+            YtApiAvailability::SharedQuota => s.shared_reset_ms,
+            YtApiAvailability::SearchQuota => s.search_reset_ms,
+            _ => s.shared_reset_ms.or(s.search_reset_ms),
+        });
+        let reset_text = reset_ms
+            .map(|ms| fmt_broadcast_datetime(ms, tz_offset_minutes))
+            .filter(|s| !s.is_empty());
+
+        let mut ytapi_status_row = div().flex().flex_wrap().items_center().gap_2().child(
+            div()
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .bg(theme.bg_subtle)
+                .border_1()
+                .border_color(badge_color)
+                .text_xs()
+                .text_color(badge_color)
+                .child(t(lang, badge_key).to_string()),
+        );
+        if let Some(rt) = reset_text {
+            ytapi_status_row =
+                ytapi_status_row.child(div().text_xs().text_color(theme.fg_muted).child(t_fmt(
+                    lang,
+                    "settings.deps.youtubeApiKeyResetAt",
+                    &[("time", &rt)],
+                )));
+        }
+        let test_label = if state.ytapi_testing {
+            t(lang, "settings.deps.youtubeApiKeyTesting")
+        } else {
+            t(lang, "settings.deps.youtubeApiKeyTest")
+        };
+        ytapi_status_row = ytapi_status_row.child(button(
+            "set-ytapi-test-btn",
+            test_label,
+            ButtonVariant::Default,
+            busy || state.ytapi_testing || state.form.youtube_api_key.trim().is_empty(),
+            theme,
+            move |_, win, cx| on_test_api(win, cx),
+        ));
+
+        let mut card = section_card(t(lang, "settings.deps.title"), None, theme, pad)
+            .child(field_block(
+                t(lang, "settings.deps.ytdlpPath"),
+                Some(t(lang, "settings.deps.ytdlpPath.desc").to_string().into()),
+                state.ytdlp_path_input.clone().into_any_element(),
+                theme,
+            ))
+            .child(field_block(
+                t(lang, "settings.deps.poToken"),
+                Some(t(lang, "settings.deps.poToken.desc").to_string().into()),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(state.po_token_input.clone()))
+                    .child(button(
+                        "set-po-toggle-vis",
+                        if state.show_po_token {
+                            t(lang, "settings.deps.youtubeApiKeyHide")
+                        } else {
+                            t(lang, "settings.deps.youtubeApiKeyShow")
+                        },
+                        ButtonVariant::Default,
+                        false,
+                        theme,
+                        move |_, win, cx| on_toggle_po(win, cx),
+                    ))
+                    .child(button(
+                        "set-po-clear",
+                        t(lang, "settings.deps.clear"),
+                        ButtonVariant::Default,
+                        busy || state.form.po_token.is_empty(),
+                        theme,
+                        move |_, win, cx| on_clear_po(win, cx),
+                    ))
+                    .into_any_element(),
+                theme,
+            ))
+            .child(field_block(
+                t(lang, "settings.deps.youtubeApiKey"),
+                Some(
+                    t(lang, "settings.deps.youtubeApiKeyDesc")
+                        .to_string()
+                        .into(),
+                ),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(state.youtube_api_key_input.clone()),
+                            )
+                            .child(button(
+                                "set-ytapi-toggle-vis",
+                                if state.show_api_key {
+                                    t(lang, "settings.deps.youtubeApiKeyHide")
+                                } else {
+                                    t(lang, "settings.deps.youtubeApiKeyShow")
+                                },
+                                ButtonVariant::Default,
+                                false,
+                                theme,
+                                move |_, win, cx| on_toggle_api(win, cx),
+                            ))
+                            .child(button(
+                                "set-ytapi-clear",
+                                t(lang, "settings.deps.clear"),
+                                ButtonVariant::Default,
+                                busy || state.form.youtube_api_key.is_empty(),
+                                theme,
+                                move |_, win, cx| on_clear_api(win, cx),
+                            )),
+                    )
+                    .child(ytapi_status_row)
+                    .into_any_element(),
+                theme,
+            ));
+
+        if let Some((tested_key, res)) = &state.ytapi_test_result {
+            if should_show_ytapi_test_result(tested_key, &state.form.youtube_api_key) {
+                let (msg, color) = if res.ok {
+                    (
+                        t(lang, "settings.deps.youtubeApiKeyTestOk").to_string(),
+                        theme.success,
+                    )
+                } else {
+                    let reason = res.reason.as_deref().unwrap_or("unknown");
+                    (
+                        t_fmt(
+                            lang,
+                            "settings.deps.youtubeApiKeyTestFailed",
+                            &[("reason", reason)],
+                        ),
+                        theme.danger,
+                    )
+                };
+                card = card.child(div().text_xs().text_color(color).child(msg));
+            }
+        }
+
+        cards.push(card.into_any_element());
+    }
+
+    // ---- 14. diag（依存診断） ----
+    if visible.contains(&SettingsSectionId::Diag) {
+        let on_refresh_deps = cb.on_refresh_deps.clone();
+        let mut list = div().flex().flex_col().gap_1p5();
+        if deps_loading && deps_list.is_empty() {
+            list = list.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.fg_muted)
+                    .child(t(lang, "deps.loading").to_string()),
+            );
+        } else {
+            for dep in deps_list {
+                let (status_text, status_color) = if dep.detected {
+                    (t(lang, "deps.ok"), theme.success)
+                } else {
+                    (t(lang, "deps.missing"), theme.danger)
+                };
+                list = list.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .py_1()
+                        .border_t_1()
+                        .border_color(theme.border_row)
+                        .text_xs()
+                        .child(
+                            div()
+                                .w(px(72.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.fg)
+                                .child(dep.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .w(px(72.0))
+                                .text_color(status_color)
+                                .child(status_text.to_string()),
+                        )
+                        .child(
+                            div()
+                                .w(px(150.0))
+                                .text_color(theme.fg_muted)
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(dep.version.clone().unwrap_or_else(|| "—".to_string())),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(theme.fg_muted)
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(dep.path.clone().unwrap_or_else(|| "—".to_string())),
+                        ),
+                );
+            }
+        }
+        let refresh_label = if deps_loading {
+            t(lang, "deps.loading")
+        } else {
+            t(lang, "deps.recheck")
+        };
+        let card = section_card(t(lang, "settings.diag.title"), None, theme, pad)
+            .child(list)
+            .child(div().pt_1().child(button(
+                "set-deps-refresh",
+                refresh_label,
+                ButtonVariant::Default,
+                deps_loading,
+                theme,
+                move |_, win, cx| on_refresh_deps(win, cx),
+            )));
+        cards.push(card.into_any_element());
+    }
+}
