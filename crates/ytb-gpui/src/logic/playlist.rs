@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use ytb_core::model::{Playlist, PlaylistEntry, VideoRef};
 
+use crate::logic::async_guard::{GenerationToken, InFlightTracker, RequestGeneration};
 use crate::logic::feed::PrefetchGuard;
 
 /// プレイリスト項目 1 ページの取得件数（Svelte 版 `PL_PAGE` 準拠）。
@@ -114,9 +115,9 @@ pub struct RestoreItemOutcome {
 pub struct PlaylistTabState {
     pub selected_id: Option<i64>,
     pub items: Vec<PlaylistEntry>,
-    pub items_req: u64,
+    pub items_req: RequestGeneration,
     pub items_loading: bool,
-    pub lists_req: u64,
+    pub lists_req: RequestGeneration,
     pub playlist_mut_seq: HashMap<i64, u64>,
     pub lists_snapshot_seq: u64,
     pub list_refresh_running: bool,
@@ -126,7 +127,7 @@ pub struct PlaylistTabState {
     pub pl_has_more: bool,
     pub pl_loading_more: bool,
     /// 現在進行中の `load_more` 要求 `(items_req, playlist_id)`。失効時に `pl_loading_more` を確実に解除する。
-    pub pl_loading_more_target: Option<(u64, i64)>,
+    pub pl_loading_more_target: Option<(GenerationToken, i64)>,
     pub pl_tail_dirty: bool,
     pub items_removed_during_load: HashSet<String>,
     pub creating: bool,
@@ -134,8 +135,8 @@ pub struct PlaylistTabState {
     pub renaming_id: Option<i64>,
     pub renaming_submitting: bool,
     /// インラインリネームの編集セッション世代（別プレイリストへ切り替えた直後の先行完了保護）。
-    pub renaming_edit_gen: u64,
-    pub deleting_playlist_ids: HashSet<i64>,
+    pub renaming_edit_gen: RequestGeneration,
+    pub deleting_playlist_ids: InFlightTracker<i64>,
     pub syncing_id: Option<i64>,
     pub sync_reloading: bool,
     pub sort_busy: bool,
@@ -145,8 +146,8 @@ pub struct PlaylistTabState {
     pub list_reorder_busy: bool,
     pub list_reorder_again: bool,
     /// 同一項目 `(playlist_id, video_id)` の非同期削除・Undo 復元を単一集合で相互排他する。
-    pub item_mut_in_flight: HashSet<(i64, String)>,
-    pub play_queue_busy: bool,
+    pub item_mut_in_flight: InFlightTracker<(i64, String)>,
+    pub play_queue_busy: InFlightTracker<()>,
     pub prefetch_guard: PrefetchGuard,
 }
 
@@ -177,14 +178,11 @@ impl PlaylistTabState {
 
     pub fn is_item_mut_in_flight(&self, playlist_id: i64, video_id: &str) -> bool {
         self.item_mut_in_flight
-            .iter()
             .any(|(pid, vid)| *pid == playlist_id && vid == video_id)
     }
 
     pub fn has_item_mut_in_flight_for(&self, playlist_id: i64) -> bool {
-        self.item_mut_in_flight
-            .iter()
-            .any(|(pid, _)| *pid == playlist_id)
+        self.item_mut_in_flight.any(|(pid, _)| *pid == playlist_id)
     }
 
     pub fn is_renaming_target_existing(&self, playlists: &[Playlist]) -> bool {
@@ -193,25 +191,24 @@ impl PlaylistTabState {
     }
 
     /// インラインリネームを開始し、編集世代を進める。
-    pub fn begin_rename(&mut self, playlist_id: i64) -> u64 {
+    pub fn begin_rename(&mut self, playlist_id: i64) -> GenerationToken {
         self.renaming_id = Some(playlist_id);
         self.renaming_submitting = false;
-        self.renaming_edit_gen = self.renaming_edit_gen.wrapping_add(1);
-        self.renaming_edit_gen
+        self.renaming_edit_gen.issue()
     }
 
     /// インラインリネームを解除し、編集世代を進める。
     pub fn clear_rename(&mut self) {
         self.renaming_id = None;
         self.renaming_submitting = false;
-        self.renaming_edit_gen = self.renaming_edit_gen.wrapping_add(1);
+        self.renaming_edit_gen.invalidate();
     }
 
     /// `data_import` 後の全再同期向けにリネーム状態・選択中プレイリスト・項目キャッシュと世代を初期化する。
     pub fn reset_for_import(&mut self) {
         self.clear_rename();
         self.selected_id = None;
-        self.items_req = self.items_req.wrapping_add(1);
+        self.items_req.invalidate();
         self.clear_selected_items();
     }
 
@@ -249,7 +246,7 @@ impl PlaylistTabState {
             && self.syncing_id.is_none()
             && !self.sort_busy
             && !self.reorder_busy
-            && !self.play_queue_busy
+            && !self.play_queue_busy.is_active()
             && !self.pl_loading_more
             && !self.has_item_mut_in_flight_for(playlist_id)
     }
@@ -263,7 +260,7 @@ impl PlaylistTabState {
     pub fn can_move_item(&self, index: usize, dir: isize) -> bool {
         if self.reorder_busy
             || self.sort_busy
-            || self.play_queue_busy
+            || self.play_queue_busy.is_active()
             || (self.syncing_id.is_some() && self.syncing_id == self.selected_id)
             || index >= self.items.len()
         {
@@ -284,16 +281,16 @@ impl PlaylistTabState {
             && self.pl_has_more
             && !self.pl_loading_more
             && !self.reorder_busy
-            && !self.play_queue_busy
+            && !self.play_queue_busy.is_active()
             && self.syncing_id != Some(playlist_id)
     }
 
     // ---- 選択・作成・リネーム・削除・取込 ----
 
     pub fn on_playlist_created(&mut self, playlist_id: i64) {
-        self.lists_req = self.lists_req.wrapping_add(1);
+        self.lists_req.invalidate();
         self.bump_playlist_mut(playlist_id);
-        self.items_req = self.items_req.wrapping_add(1);
+        self.items_req.invalidate();
         self.selected_id = Some(playlist_id);
         if self.renaming_id.is_some() {
             self.clear_rename();
@@ -303,10 +300,11 @@ impl PlaylistTabState {
 
     /// リネーム確定成功を反映する。`captured_gen` が現行編集セッションと一致する場合のみ
     /// 編集状態を解除し、`true` を返す（別プレイリスト編集へ切り替わっていた場合は入力を保護）。
-    pub fn on_playlist_renamed(&mut self, playlist_id: i64, captured_gen: u64) -> bool {
-        self.lists_req = self.lists_req.wrapping_add(1);
+    pub fn on_playlist_renamed(&mut self, playlist_id: i64, captured_gen: GenerationToken) -> bool {
+        self.lists_req.invalidate();
         self.bump_playlist_mut(playlist_id);
-        if self.renaming_id == Some(playlist_id) && self.renaming_edit_gen == captured_gen {
+        if self.renaming_id == Some(playlist_id) && self.renaming_edit_gen.is_current(captured_gen)
+        {
             self.clear_rename();
             true
         } else {
@@ -315,13 +313,13 @@ impl PlaylistTabState {
     }
 
     pub fn on_playlist_deleted(&mut self, playlist_id: i64) -> bool {
-        self.lists_req = self.lists_req.wrapping_add(1);
+        self.lists_req.invalidate();
         self.bump_playlist_mut(playlist_id);
         if self.renaming_id == Some(playlist_id) {
             self.clear_rename();
         }
         if self.selected_id == Some(playlist_id) {
-            self.items_req = self.items_req.wrapping_add(1);
+            self.items_req.invalidate();
             self.selected_id = None;
             self.clear_selected_items();
             true
@@ -331,28 +329,27 @@ impl PlaylistTabState {
     }
 
     pub fn on_playlist_imported(&mut self, playlist_id: i64) {
-        self.lists_req = self.lists_req.wrapping_add(1);
+        self.lists_req.invalidate();
         self.bump_playlist_mut(playlist_id);
     }
 
-    pub fn select_playlist(&mut self, playlist_id: i64) -> u64 {
+    pub fn select_playlist(&mut self, playlist_id: i64) -> GenerationToken {
         self.selected_id = Some(playlist_id);
         if self.renaming_id.is_some() {
             self.clear_rename();
         }
         self.clear_selected_items();
         self.items_loading = true;
-        self.items_req = self.items_req.wrapping_add(1);
-        self.items_req
+        self.items_req.issue()
     }
 
     pub fn apply_initial_items(
         &mut self,
-        req: u64,
+        req: GenerationToken,
         playlist_id: i64,
         items: Vec<PlaylistEntry>,
     ) -> bool {
-        if req != self.items_req || self.selected_id != Some(playlist_id) {
+        if !self.items_req.is_current(req) || self.selected_id != Some(playlist_id) {
             return false;
         }
         self.items_loading = false;
@@ -367,8 +364,8 @@ impl PlaylistTabState {
         true
     }
 
-    pub fn finish_items_err(&mut self, req: u64) -> bool {
-        if req != self.items_req {
+    pub fn finish_items_err(&mut self, req: GenerationToken) -> bool {
+        if !self.items_req.is_current(req) {
             return false;
         }
         self.items_loading = false;
@@ -379,11 +376,11 @@ impl PlaylistTabState {
 
     pub fn apply_full_items(
         &mut self,
-        req: u64,
+        req: GenerationToken,
         playlist_id: i64,
         items: Vec<PlaylistEntry>,
     ) -> bool {
-        if req != self.items_req || self.selected_id != Some(playlist_id) {
+        if !self.items_req.is_current(req) || self.selected_id != Some(playlist_id) {
             return false;
         }
         self.items_loading = false;
@@ -401,18 +398,19 @@ impl PlaylistTabState {
     // ---- ページング追加読み込み・全件読込 ----
 
     /// 次ページ読み込みを開始する（`items_req` は進めない。切替や再読込が来たら自動失効する）。
-    pub fn begin_load_more(&mut self, playlist_id: i64) -> Option<(u64, Option<i64>)> {
+    pub fn begin_load_more(&mut self, playlist_id: i64) -> Option<(GenerationToken, Option<i64>)> {
         if !self.can_load_more(playlist_id) {
             return None;
         }
+        let token = self.items_req.current();
         self.pl_loading_more = true;
-        self.pl_loading_more_target = Some((self.items_req, playlist_id));
-        Some((self.items_req, self.pl_tail_pos))
+        self.pl_loading_more_target = Some((token, playlist_id));
+        Some((token, self.pl_tail_pos))
     }
 
     pub fn apply_load_more(
         &mut self,
-        req: u64,
+        req: GenerationToken,
         playlist_id: i64,
         incoming: Vec<PlaylistEntry>,
     ) -> bool {
@@ -420,7 +418,7 @@ impl PlaylistTabState {
             self.pl_loading_more = false;
             self.pl_loading_more_target = None;
         }
-        if req != self.items_req || self.selected_id != Some(playlist_id) {
+        if !self.items_req.is_current(req) || self.selected_id != Some(playlist_id) {
             return false;
         }
         let has_more = incoming.len() >= PLAYLIST_ITEMS_PAGE_LIMIT as usize;
@@ -439,7 +437,7 @@ impl PlaylistTabState {
         true
     }
 
-    pub fn finish_load_more_err(&mut self, req: u64) -> bool {
+    pub fn finish_load_more_err(&mut self, req: GenerationToken) -> bool {
         if self
             .pl_loading_more_target
             .is_some_and(|(active_req, _)| active_req == req)
@@ -447,26 +445,29 @@ impl PlaylistTabState {
             self.pl_loading_more = false;
             self.pl_loading_more_target = None;
         }
-        req == self.items_req
+        self.items_req.is_current(req)
     }
 
     /// `ensure_all_items_loaded` 用の未取得末尾読み込みを予約する。
     /// すでに全件取得済み（`!pl_has_more`）なら `None` を返す。
-    pub fn begin_ensure_all_items(&mut self, playlist_id: i64) -> Option<(u64, Option<i64>)> {
+    pub fn begin_ensure_all_items(
+        &mut self,
+        playlist_id: i64,
+    ) -> Option<(GenerationToken, Option<i64>)> {
         if self.selected_id != Some(playlist_id) || !self.pl_has_more {
             return None;
         }
-        self.items_req = self.items_req.wrapping_add(1);
-        Some((self.items_req, self.pl_tail_pos))
+        let token = self.items_req.issue();
+        Some((token, self.pl_tail_pos))
     }
 
     pub fn apply_ensure_all_items(
         &mut self,
-        req: u64,
+        req: GenerationToken,
         playlist_id: i64,
         incoming: Vec<PlaylistEntry>,
     ) -> bool {
-        if req != self.items_req || self.selected_id != Some(playlist_id) {
+        if !self.items_req.is_current(req) || self.selected_id != Some(playlist_id) {
             return false;
         }
         self.pl_loading_more = false;
@@ -502,19 +503,22 @@ impl PlaylistTabState {
         ListRefreshDecision::Start
     }
 
-    pub fn begin_list_refresh_iteration(&mut self) -> u64 {
+    pub fn begin_list_refresh_iteration(&mut self) -> GenerationToken {
         self.list_refresh_again = false;
-        self.lists_req = self.lists_req.wrapping_add(1);
-        self.lists_req
+        self.lists_req.issue()
     }
 
-    pub fn finish_list_refresh_iteration(&mut self, req: u64, succeeded: bool) -> ListRefreshStep {
+    pub fn finish_list_refresh_iteration(
+        &mut self,
+        req: GenerationToken,
+        succeeded: bool,
+    ) -> ListRefreshStep {
         if !succeeded {
             self.list_refresh_running = false;
             self.list_refresh_again = false;
             return ListRefreshStep::ErrorDone;
         }
-        if req == self.lists_req {
+        if self.lists_req.is_current(req) {
             self.lists_snapshot_seq = self.lists_snapshot_seq.wrapping_add(1);
             if self.list_refresh_again {
                 ListRefreshStep::AppliedAndRepeat
@@ -539,7 +543,7 @@ impl PlaylistTabState {
             return false;
         }
         *playlists = move_array_item(playlists, from, to);
-        self.lists_req = self.lists_req.wrapping_add(1);
+        self.lists_req.invalidate();
         true
     }
 
@@ -583,12 +587,12 @@ impl PlaylistTabState {
     }
 
     pub fn commit_direct_sync_snapshot(&mut self) {
-        self.lists_req = self.lists_req.wrapping_add(1);
+        self.lists_req.invalidate();
         self.lists_snapshot_seq = self.lists_snapshot_seq.wrapping_add(1);
     }
 
     pub fn commit_fallback_sync_timestamp(&mut self) {
-        self.lists_req = self.lists_req.wrapping_add(1);
+        self.lists_req.invalidate();
     }
 
     pub fn should_reload_items_after_sync(&self, playlist_id: i64, added_count: usize) -> bool {
@@ -610,12 +614,12 @@ impl PlaylistTabState {
 
     pub fn apply_sync_reloaded_items(
         &mut self,
-        req: u64,
+        req: GenerationToken,
         playlist_id: i64,
         page_limit: Option<u32>,
         items: Vec<PlaylistEntry>,
     ) -> bool {
-        if req != self.items_req || self.selected_id != Some(playlist_id) {
+        if !self.items_req.is_current(req) || self.selected_id != Some(playlist_id) {
             return false;
         }
         self.items_loading = false;
@@ -638,13 +642,13 @@ impl PlaylistTabState {
         video_id: &str,
         removed_pos: i64,
     ) -> RemoveItemOutcome {
-        self.lists_req = self.lists_req.wrapping_add(1);
+        self.lists_req.invalidate();
         self.bump_playlist_mut(playlist_id);
         let mut lowered_tail_on_remove = false;
         let mut needs_initial_refetch = false;
         if self.selected_id == Some(playlist_id) {
             needs_initial_refetch = self.items_loading;
-            self.items_req = self.items_req.wrapping_add(1);
+            self.items_req.invalidate();
             self.items_loading = false;
             if self.pl_loading_more {
                 self.items_removed_during_load.insert(video_id.to_string());
@@ -675,7 +679,7 @@ impl PlaylistTabState {
         snapshot_before: u64,
     ) -> RestoreItemOutcome {
         let refreshed_during_restore = self.lists_snapshot_seq != snapshot_before;
-        self.lists_req = self.lists_req.wrapping_add(1);
+        self.lists_req.invalidate();
         self.bump_playlist_mut(playlist_id);
         self.items_removed_during_load.remove(&restored.video_id);
         let mut needs_initial_refetch = false;
@@ -683,7 +687,7 @@ impl PlaylistTabState {
             if self.items_loading {
                 // 先頭ページ取得進行中の Undo 復元で空一覧へ 1 件のみ差し込むと
                 // 先行取得が世代失効して 1 件表示へ固着するため、再取得へ切り替える
-                self.items_req = self.items_req.wrapping_add(1);
+                self.items_req.invalidate();
                 self.items_loading = false;
                 needs_initial_refetch = true;
             } else {
@@ -699,7 +703,7 @@ impl PlaylistTabState {
                         && self.pl_tail_dirty
                         && restored.position <= removed_pos);
                 if !already_present && in_visible_range {
-                    self.items_req = self.items_req.wrapping_add(1);
+                    self.items_req.invalidate();
                     let pos = restored.position;
                     let at = self
                         .items
@@ -795,13 +799,20 @@ mod tests {
         st.syncing_id = None;
 
         // 削除/復元 in-flight 中は同一項目の二重操作と当該プレイリストの同期を抑止し、他プレイリストは阻害しない
-        st.item_mut_in_flight.insert((20, "v9".to_string()));
+        let p_other = st
+            .item_mut_in_flight
+            .try_acquire((20, "v9".to_string()))
+            .expect("acquire other");
         assert!(st.can_sync(10));
-        st.item_mut_in_flight.insert((10, "v1".to_string()));
+        let p_target = st
+            .item_mut_in_flight
+            .try_acquire((10, "v1".to_string()))
+            .expect("acquire target");
         assert!(!st.can_remove_item(10, "v1"));
         assert!(st.can_remove_item(10, "v2"));
         assert!(!st.can_sync(10));
-        st.item_mut_in_flight.clear();
+        drop(p_target);
+        drop(p_other);
 
         // reorder_busy 中は同期・追加読込・項目移動を抑止する
         st.reorder_busy = true;
@@ -811,11 +822,11 @@ mod tests {
         st.reorder_busy = false;
 
         // play_queue_busy 中は同期・追加読込・項目移動を抑止する
-        st.play_queue_busy = true;
+        let pq_permit = st.play_queue_busy.try_acquire(()).expect("play_queue_busy");
         assert!(!st.can_sync(10));
         assert!(!st.can_load_more(10));
         assert!(!st.can_move_item(0, 1));
-        st.play_queue_busy = false;
+        pq_permit.release();
 
         // sort_busy 中は同期・一括操作・項目移動を抑止する
         st.sort_busy = true;
@@ -998,7 +1009,7 @@ mod tests {
         // P1 の完了が届いても P2 の編集状態は解除されず false を返す
         assert!(!st.on_playlist_renamed(1, gen_p1));
         assert_eq!(st.renaming_id, Some(2));
-        assert_eq!(st.renaming_edit_gen, gen_p2);
+        assert!(st.renaming_edit_gen.is_current(gen_p2));
 
         // P2 自身の世代で完了すれば解除され true を返す
         assert!(st.on_playlist_renamed(2, gen_p2));
@@ -1019,7 +1030,7 @@ mod tests {
         assert_eq!(st.selected_id, None);
         assert_eq!(st.renaming_id, None);
         assert!(!st.renaming_submitting);
-        assert_ne!(st.renaming_edit_gen, gen_before);
+        assert!(!st.renaming_edit_gen.is_current(gen_before));
         assert!(st.items.is_empty());
         // インポート前の進行中リネーム完了や項目取得応答は世代不一致で拒否される
         assert!(!st.on_playlist_renamed(1, gen_before));
@@ -1089,8 +1100,7 @@ mod tests {
         // 3. 外部の直接 items_req 加算（一括ソート・同期リロード等）で失効し、再同期後に新 load_more が始まった場合は
         //    旧応答が新しい pl_loading_more を誤解除しない
         let (lm_req3, _) = st.begin_load_more(1).unwrap();
-        st.items_req = st.items_req.wrapping_add(1);
-        let sync_req = st.items_req;
+        let sync_req = st.items_req.issue();
         assert!(st.apply_sync_reloaded_items(sync_req, 1, Some(100), page1));
         assert!(!st.pl_loading_more);
         let (lm_req4, _) = st.begin_load_more(1).unwrap();

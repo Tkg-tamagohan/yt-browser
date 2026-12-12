@@ -2,6 +2,7 @@
 //!
 //! 3 層一方向依存を維持するため、`shell` へ逆参照せず全操作をコールバック経由で受け取る。
 
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use gpui::{
@@ -15,6 +16,7 @@ use crate::components::modal::{modal_overlay_closable, DismissModal};
 use crate::components::text_input::TextInput;
 use crate::components::toggle::toggle;
 use crate::i18n::{t, t_fmt, Language};
+use crate::logic::async_guard::RequestGeneration;
 use crate::logic::format::fmt_broadcast_datetime;
 use crate::logic::settings::{
     can_edit_or_save_settings, compute_peak_label_key, default_settings_form_state,
@@ -36,11 +38,58 @@ use crate::pages::settings_mgmt::{
 };
 use crate::theme::{Density, Theme};
 
-/// `/settings` ページが所有するフォーム状態・管理状態と 17 個の `TextInput` エンティティ。
+/// `/settings` ページが保持する全 16 個の `TextInput` スロット識別子。
+///
+/// 新規入力欄を追加した際に [`SettingsPageState::text_input`] と
+/// [`SettingsPageState::is_text_input_visible`] の双方の網羅的 `match` を
+/// コンパイル時に強制し、フォーカス検査・IME 未確定文字列クリアの片側登録漏れを防ぐ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SettingsTextInputSlot {
+    Filter,
+    CustomFormat,
+    WheelDelta,
+    InitialSpeed,
+    InitialVolume,
+    PipGeometry,
+    MpvExtraArgs,
+    MpvNetworkTimeout,
+    FeedAutoReadDays,
+    ChatFontSize,
+    ChatOpacity,
+    YtDlpPath,
+    PoToken,
+    YoutubeApiKey,
+    MgmtFilterPattern,
+    MgmtNgUserPattern,
+}
+
+impl SettingsTextInputSlot {
+    /// `/settings` 内の全 16 `TextInput` スロットの単一列挙テーブル。
+    pub const ALL: [Self; 16] = [
+        Self::Filter,
+        Self::CustomFormat,
+        Self::WheelDelta,
+        Self::InitialSpeed,
+        Self::InitialVolume,
+        Self::PipGeometry,
+        Self::MpvExtraArgs,
+        Self::MpvNetworkTimeout,
+        Self::FeedAutoReadDays,
+        Self::ChatFontSize,
+        Self::ChatOpacity,
+        Self::YtDlpPath,
+        Self::PoToken,
+        Self::YoutubeApiKey,
+        Self::MgmtFilterPattern,
+        Self::MgmtNgUserPattern,
+    ];
+}
+
+/// `/settings` ページが所有するフォーム状態・管理状態と 16 個の `TextInput` エンティティ。
 pub struct SettingsPageState {
     pub initialized: bool,
     pub loading: bool,
-    pub load_req: u64,
+    pub load_req: RequestGeneration,
     pub load_error: Option<String>,
     pub saving: bool,
     pub pending_quality_apply: Option<String>,
@@ -49,7 +98,7 @@ pub struct SettingsPageState {
     pub monitors: Vec<MonitorInfo>,
     pub ytapi_status: Option<YtApiStatus>,
     pub ytapi_testing: bool,
-    pub ytapi_test_req: u64,
+    pub ytapi_test_req: RequestGeneration,
     pub ytapi_test_result: Option<(String, YtApiTestOutcome)>,
     pub show_po_token: bool,
     pub show_api_key: bool,
@@ -138,7 +187,7 @@ impl SettingsPageState {
         let state = Self {
             initialized: false,
             loading: false,
-            load_req: 0,
+            load_req: RequestGeneration::new(),
             load_error: None,
             saving: false,
             pending_quality_apply: None,
@@ -147,7 +196,7 @@ impl SettingsPageState {
             monitors: Vec::new(),
             ytapi_status: None,
             ytapi_testing: false,
-            ytapi_test_req: 0,
+            ytapi_test_req: RequestGeneration::new(),
             ytapi_test_result: None,
             show_po_token: false,
             show_api_key: false,
@@ -175,31 +224,95 @@ impl SettingsPageState {
 
     /// 進行中の YouTube Data API 接続テストを失効させ、旧キーの結果を破棄する。
     pub fn invalidate_ytapi_test(&mut self) {
-        self.ytapi_test_req = self.ytapi_test_req.wrapping_add(1);
+        self.ytapi_test_req.invalidate();
         self.ytapi_testing = false;
         self.ytapi_test_result = None;
     }
 
+    /// スロット識別子から対応する `Entity<TextInput>` を網羅的 `match` で引く。
+    pub fn text_input(&self, slot: SettingsTextInputSlot) -> &Entity<TextInput> {
+        match slot {
+            SettingsTextInputSlot::Filter => &self.filter_input,
+            SettingsTextInputSlot::CustomFormat => &self.custom_format_input,
+            SettingsTextInputSlot::WheelDelta => &self.wheel_delta_input,
+            SettingsTextInputSlot::InitialSpeed => &self.initial_speed_input,
+            SettingsTextInputSlot::InitialVolume => &self.initial_volume_input,
+            SettingsTextInputSlot::PipGeometry => &self.pip_geometry_input,
+            SettingsTextInputSlot::MpvExtraArgs => &self.mpv_extra_args_input,
+            SettingsTextInputSlot::MpvNetworkTimeout => &self.mpv_network_timeout_input,
+            SettingsTextInputSlot::FeedAutoReadDays => &self.feed_auto_read_days_input,
+            SettingsTextInputSlot::ChatFontSize => &self.chat_font_size_input,
+            SettingsTextInputSlot::ChatOpacity => &self.chat_opacity_input,
+            SettingsTextInputSlot::YtDlpPath => &self.ytdlp_path_input,
+            SettingsTextInputSlot::PoToken => &self.po_token_input,
+            SettingsTextInputSlot::YoutubeApiKey => &self.youtube_api_key_input,
+            SettingsTextInputSlot::MgmtFilterPattern => &self.mgmt.filter_pattern_input,
+            SettingsTextInputSlot::MgmtNgUserPattern => &self.mgmt.nguser_pattern_input,
+        }
+    }
+
+    /// スロット識別子に対応する実マウント可視条件を網羅的 `match` で判定する。
+    pub fn is_text_input_visible(
+        &self,
+        slot: SettingsTextInputSlot,
+        on_settings_tab: bool,
+        visible_sections: Option<&BTreeSet<SettingsSectionId>>,
+    ) -> bool {
+        let vis = |sec: SettingsSectionId| {
+            is_settings_section_input_visible(
+                on_settings_tab,
+                visible_sections.is_some_and(|s| s.contains(&sec)),
+            )
+        };
+        match slot {
+            SettingsTextInputSlot::Filter => on_settings_tab,
+            SettingsTextInputSlot::CustomFormat => is_settings_custom_quality_input_visible(
+                on_settings_tab,
+                visible_sections.is_some_and(|s| s.contains(&SettingsSectionId::Quality)),
+                self.form.selected == CUSTOM_QUALITY,
+            ),
+            SettingsTextInputSlot::WheelDelta => vis(SettingsSectionId::Wheel),
+            SettingsTextInputSlot::InitialSpeed | SettingsTextInputSlot::InitialVolume => {
+                vis(SettingsSectionId::Player)
+            }
+            SettingsTextInputSlot::PipGeometry => vis(SettingsSectionId::Window),
+            SettingsTextInputSlot::MpvExtraArgs | SettingsTextInputSlot::MpvNetworkTimeout => {
+                vis(SettingsSectionId::Hdr)
+            }
+            SettingsTextInputSlot::FeedAutoReadDays => vis(SettingsSectionId::Feed),
+            SettingsTextInputSlot::ChatFontSize | SettingsTextInputSlot::ChatOpacity => {
+                vis(SettingsSectionId::ChatPopup)
+            }
+            SettingsTextInputSlot::YtDlpPath
+            | SettingsTextInputSlot::PoToken
+            | SettingsTextInputSlot::YoutubeApiKey => vis(SettingsSectionId::Deps),
+            SettingsTextInputSlot::MgmtFilterPattern => vis(SettingsSectionId::Filters),
+            SettingsTextInputSlot::MgmtNgUserPattern => vis(SettingsSectionId::NgUsers),
+        }
+    }
+
+    /// 全 16 個の `TextInput` と可視条件の組を単一レジストリとして返す。
+    pub fn registered_text_inputs(
+        &self,
+        on_settings_tab: bool,
+        lang: Language,
+    ) -> [(&Entity<TextInput>, bool); 16] {
+        let visible_sections = if on_settings_tab {
+            Some(filter_section_ids(&self.filter_query, lang))
+        } else {
+            None
+        };
+        SettingsTextInputSlot::ALL.map(|slot| {
+            (
+                self.text_input(slot),
+                self.is_text_input_visible(slot, on_settings_tab, visible_sections.as_ref()),
+            )
+        })
+    }
+
     /// 全 16 個の `TextInput` への参照一覧（購読登録・テーマ同期・IME 解除用）。
     pub fn all_inputs(&self) -> [&Entity<TextInput>; 16] {
-        [
-            &self.filter_input,
-            &self.custom_format_input,
-            &self.wheel_delta_input,
-            &self.initial_speed_input,
-            &self.initial_volume_input,
-            &self.pip_geometry_input,
-            &self.mpv_extra_args_input,
-            &self.mpv_network_timeout_input,
-            &self.feed_auto_read_days_input,
-            &self.chat_font_size_input,
-            &self.chat_opacity_input,
-            &self.ytdlp_path_input,
-            &self.po_token_input,
-            &self.youtube_api_key_input,
-            &self.mgmt.filter_pattern_input,
-            &self.mgmt.nguser_pattern_input,
-        ]
+        SettingsTextInputSlot::ALL.map(|slot| self.text_input(slot))
     }
 
     /// フォーム入力 13 個（節検索入力を除く）の有効/無効状態を一括切替する（保存中相互排他用）。
@@ -231,93 +344,14 @@ impl SettingsPageState {
         window: &Window,
         cx: &App,
     ) -> [TextInputFocusState; 16] {
-        let visible_sections = if on_settings_tab {
-            Some(filter_section_ids(&self.filter_query, lang))
-        } else {
-            None
-        };
-        let vis = |sec: SettingsSectionId| {
-            is_settings_section_input_visible(
-                on_settings_tab,
-                visible_sections.as_ref().is_some_and(|s| s.contains(&sec)),
-            )
-        };
-        let focused = |e: &Entity<TextInput>| e.read(cx).focus_handle(cx).is_focused(window);
-        [
-            TextInputFocusState {
-                visible: on_settings_tab,
-                handle_focused: focused(&self.filter_input),
-            },
-            TextInputFocusState {
-                visible: is_settings_custom_quality_input_visible(
-                    on_settings_tab,
-                    visible_sections
-                        .as_ref()
-                        .is_some_and(|s| s.contains(&SettingsSectionId::Quality)),
-                    self.form.selected == CUSTOM_QUALITY,
-                ),
-                handle_focused: focused(&self.custom_format_input),
-            },
-            TextInputFocusState {
-                visible: vis(SettingsSectionId::Wheel),
-                handle_focused: focused(&self.wheel_delta_input),
-            },
-            TextInputFocusState {
-                visible: vis(SettingsSectionId::Player),
-                handle_focused: focused(&self.initial_speed_input),
-            },
-            TextInputFocusState {
-                visible: vis(SettingsSectionId::Player),
-                handle_focused: focused(&self.initial_volume_input),
-            },
-            TextInputFocusState {
-                visible: vis(SettingsSectionId::Window),
-                handle_focused: focused(&self.pip_geometry_input),
-            },
-            TextInputFocusState {
-                visible: vis(SettingsSectionId::Hdr),
-                handle_focused: focused(&self.mpv_extra_args_input),
-            },
-            TextInputFocusState {
-                visible: vis(SettingsSectionId::Hdr),
-                handle_focused: focused(&self.mpv_network_timeout_input),
-            },
-            TextInputFocusState {
-                visible: vis(SettingsSectionId::Feed),
-                handle_focused: focused(&self.feed_auto_read_days_input),
-            },
-            TextInputFocusState {
-                visible: vis(SettingsSectionId::ChatPopup),
-                handle_focused: focused(&self.chat_font_size_input),
-            },
-            TextInputFocusState {
-                visible: vis(SettingsSectionId::ChatPopup),
-                handle_focused: focused(&self.chat_opacity_input),
-            },
-            TextInputFocusState {
-                visible: vis(SettingsSectionId::Deps),
-                handle_focused: focused(&self.ytdlp_path_input),
-            },
-            TextInputFocusState {
-                visible: vis(SettingsSectionId::Deps),
-                handle_focused: focused(&self.po_token_input),
-            },
-            TextInputFocusState {
-                visible: vis(SettingsSectionId::Deps),
-                handle_focused: focused(&self.youtube_api_key_input),
-            },
-            TextInputFocusState {
-                visible: vis(SettingsSectionId::Filters),
-                handle_focused: focused(&self.mgmt.filter_pattern_input),
-            },
-            TextInputFocusState {
-                visible: vis(SettingsSectionId::NgUsers),
-                handle_focused: focused(&self.mgmt.nguser_pattern_input),
-            },
-        ]
+        self.registered_text_inputs(on_settings_tab, lang)
+            .map(|(input, visible)| TextInputFocusState {
+                visible,
+                handle_focused: input.read(cx).focus_handle(cx).is_focused(window),
+            })
     }
 
-    /// 全 15 入力欄の MS-IME 未確定変換範囲のみを解除する。
+    /// 全 16 入力欄の MS-IME 未確定変換範囲のみを解除する。
     pub fn clear_marked_text(&self, cx: &mut App) {
         for input in self.all_inputs() {
             if input.read(cx).has_marked_text() {
@@ -562,7 +596,7 @@ pub fn render_settings_page(
     let metrics = density.metrics();
     let pad = metrics.row_pad_y + 6.0;
     let busy = !can_edit_or_save_settings(state.initialized, state.loading, state.saving)
-        || state.mgmt.ops_busy
+        || state.mgmt.ops_busy.is_active()
         || state.mgmt.ops_dialog_open;
     let changes = if state.initialized {
         state.changes(lang)
@@ -623,7 +657,7 @@ pub fn render_settings_page(
                     ButtonVariant::Primary,
                     state.loading
                         || state.saving
-                        || state.mgmt.ops_busy
+                        || state.mgmt.ops_busy.is_active()
                         || state.mgmt.ops_dialog_open,
                     theme,
                     move |_, win, cx| on_reload(win, cx),
@@ -1980,4 +2014,43 @@ pub fn render_unsaved_leave_modal(
         move |_, win, cx| on_cancel_close(win, cx),
     )
     .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    /// TIR-01: `SettingsTextInputSlot::ALL` に重複がなく全 16 バリアントを網羅していることを検証する。
+    #[test]
+    fn tir_01_settings_text_input_slot_all_is_unique_and_exhaustive() {
+        let unique: HashSet<SettingsTextInputSlot> =
+            SettingsTextInputSlot::ALL.into_iter().collect();
+        assert_eq!(unique.len(), SettingsTextInputSlot::ALL.len());
+        assert_eq!(SettingsTextInputSlot::ALL.len(), 16);
+
+        // 網羅的 match により新規バリアント追加時の ALL 漏れを検出する
+        for slot in SettingsTextInputSlot::ALL {
+            let covered = match slot {
+                SettingsTextInputSlot::Filter
+                | SettingsTextInputSlot::CustomFormat
+                | SettingsTextInputSlot::WheelDelta
+                | SettingsTextInputSlot::InitialSpeed
+                | SettingsTextInputSlot::InitialVolume
+                | SettingsTextInputSlot::PipGeometry
+                | SettingsTextInputSlot::MpvExtraArgs
+                | SettingsTextInputSlot::MpvNetworkTimeout
+                | SettingsTextInputSlot::FeedAutoReadDays
+                | SettingsTextInputSlot::ChatFontSize
+                | SettingsTextInputSlot::ChatOpacity
+                | SettingsTextInputSlot::YtDlpPath
+                | SettingsTextInputSlot::PoToken
+                | SettingsTextInputSlot::YoutubeApiKey
+                | SettingsTextInputSlot::MgmtFilterPattern
+                | SettingsTextInputSlot::MgmtNgUserPattern => true,
+            };
+            assert!(covered);
+        }
+    }
 }

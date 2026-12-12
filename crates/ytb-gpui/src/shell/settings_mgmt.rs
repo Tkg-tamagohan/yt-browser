@@ -12,6 +12,7 @@ use ytb_core::workflow;
 
 use crate::components::toast::ToastKind;
 use crate::i18n::{t, t_fmt};
+use crate::logic::async_guard::InFlightPermit;
 use crate::logic::settings_mgmt::{
     apply_blocked_list_excluding_unblocking, apply_filter_list_excluding_removing,
     can_cancel_settings_ops_confirm, can_start_settings_ops, diag_file_name, fmt_bytes,
@@ -36,8 +37,7 @@ impl ShellView {
 
     /// カテゴリ一覧を DB から再取得する。
     pub(super) fn settings_load_categories(&mut self, cx: &mut Context<Self>) {
-        self.settings.mgmt.categories_req = self.settings.mgmt.categories_req.wrapping_add(1);
-        let req = self.settings.mgmt.categories_req;
+        let req = self.settings.mgmt.categories_req.issue();
         let db = self.db.clone();
         let rt = self.rt_handle.clone();
         cx.spawn(async move |this, cx| {
@@ -45,7 +45,7 @@ impl ShellView {
                 .spawn(async move { workflow::feed::list_categories(&db).await })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                if view.settings.mgmt.categories_req != req {
+                if !view.settings.mgmt.categories_req.is_current(req) {
                     return;
                 }
                 match res {
@@ -94,7 +94,7 @@ impl ShellView {
             return;
         }
         // 進行中の古い `list_categories` 応答で並びを上書きさせない
-        self.settings.mgmt.categories_req = self.settings.mgmt.categories_req.wrapping_add(1);
+        self.settings.mgmt.categories_req.invalidate();
         if let Some(seq) = self.settings.mgmt.category_reorder.request_persist() {
             self.settings_spawn_category_reorder(seq, cx);
         }
@@ -159,8 +159,7 @@ impl ShellView {
 
     /// ブロック中チャンネル一覧を取得する。
     pub(super) fn settings_load_blocked(&mut self, cx: &mut Context<Self>) {
-        self.settings.mgmt.blocked_req = self.settings.mgmt.blocked_req.wrapping_add(1);
-        let req = self.settings.mgmt.blocked_req;
+        let req = self.settings.mgmt.blocked_req.issue();
         let db = self.db.clone();
         let rt = self.rt_handle.clone();
         cx.spawn(async move |this, cx| {
@@ -168,7 +167,7 @@ impl ShellView {
                 .spawn(async move { workflow::filter::blocked_channels(&db).await })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                if view.settings.mgmt.blocked_req != req {
+                if !view.settings.mgmt.blocked_req.is_current(req) {
                     return;
                 }
                 if let Ok(Ok(list)) = res {
@@ -192,9 +191,14 @@ impl ShellView {
         title: String,
         cx: &mut Context<Self>,
     ) {
-        if !self.settings.mgmt.unblocking_ids.insert(channel_id.clone()) {
+        let Some(permit) = self
+            .settings
+            .mgmt
+            .unblocking_ids
+            .try_acquire(channel_id.clone())
+        else {
             return;
-        }
+        };
         cx.notify();
 
         let cid_for_req = channel_id.clone();
@@ -205,7 +209,7 @@ impl ShellView {
                 .spawn(async move { workflow::filter::unblock_channel(&cid_for_req, &db).await })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.settings.mgmt.unblocking_ids.remove(&channel_id);
+                permit.release();
                 match res {
                     Ok(Ok(())) => {
                         view.settings
@@ -251,8 +255,7 @@ impl ShellView {
 
     /// 登録済み NG フィルタ一覧を取得する（`filters` / `ngusers` 双方で共用）。
     pub(super) fn settings_load_filters(&mut self, cx: &mut Context<Self>) {
-        self.settings.mgmt.filters_req = self.settings.mgmt.filters_req.wrapping_add(1);
-        let req = self.settings.mgmt.filters_req;
+        let req = self.settings.mgmt.filters_req.issue();
         let db = self.db.clone();
         let rt = self.rt_handle.clone();
         cx.spawn(async move |this, cx| {
@@ -260,7 +263,7 @@ impl ShellView {
                 .spawn(async move { workflow::filter::filter_list(&db).await })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                if view.settings.mgmt.filters_req != req {
+                if !view.settings.mgmt.filters_req.is_current(req) {
                     return;
                 }
                 if let Ok(Ok(list)) = res {
@@ -279,16 +282,15 @@ impl ShellView {
 
     /// `filters` 節から NG フィルタを追加する（登録後 `filters` / `ngusers` を同期再取得）。
     pub(super) fn settings_add_filter(&mut self, cx: &mut Context<Self>) {
-        if self.settings.mgmt.filter_adding {
-            return;
-        }
         let pattern = self.settings.mgmt.filter_pattern.trim().to_string();
         if pattern.is_empty() {
             return;
         }
+        let Some(permit) = self.settings.mgmt.filter_adding.try_acquire(()) else {
+            return;
+        };
         let target = self.settings.mgmt.filter_target.clone();
         let kind = self.settings.mgmt.filter_kind.clone();
-        self.settings.mgmt.filter_adding = true;
         cx.notify();
 
         let db = self.db.clone();
@@ -301,7 +303,7 @@ impl ShellView {
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.settings.mgmt.filter_adding = false;
+                permit.release();
                 match res {
                     Ok(Ok(added)) => {
                         view.settings.mgmt.filter_pattern.clear();
@@ -354,14 +356,13 @@ impl ShellView {
 
     /// `ngusers` 節から `chat_author` / `literal` 固定で NG ユーザーを追加する。
     pub(super) fn settings_add_nguser(&mut self, cx: &mut Context<Self>) {
-        if self.settings.mgmt.nguser_adding {
-            return;
-        }
         let pattern = self.settings.mgmt.nguser_pattern.trim().to_string();
         if pattern.is_empty() {
             return;
         }
-        self.settings.mgmt.nguser_adding = true;
+        let Some(permit) = self.settings.mgmt.nguser_adding.try_acquire(()) else {
+            return;
+        };
         cx.notify();
 
         let db = self.db.clone();
@@ -374,7 +375,7 @@ impl ShellView {
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.settings.mgmt.nguser_adding = false;
+                permit.release();
                 match res {
                     Ok(Ok(added)) => {
                         view.settings.mgmt.nguser_pattern.clear();
@@ -432,9 +433,9 @@ impl ShellView {
         from_ngusers: bool,
         cx: &mut Context<Self>,
     ) {
-        if !self.settings.mgmt.filter_removing_ids.insert(id) {
+        let Some(permit) = self.settings.mgmt.filter_removing_ids.try_acquire(id) else {
             return;
-        }
+        };
         cx.notify();
 
         let db = self.db.clone();
@@ -445,7 +446,7 @@ impl ShellView {
                 .spawn(async move { workflow::filter::filter_remove(id, &db, &ng).await })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.settings.mgmt.filter_removing_ids.remove(&id);
+                permit.release();
                 match res {
                     Ok(Ok(())) => {
                         view.settings.mgmt.filters.retain(|f| f.id != id);
@@ -493,8 +494,7 @@ impl ShellView {
 
     /// DB サイズを取得する。
     pub(super) fn settings_load_db_size(&mut self, cx: &mut Context<Self>) {
-        self.settings.mgmt.db_size_req = self.settings.mgmt.db_size_req.wrapping_add(1);
-        let req = self.settings.mgmt.db_size_req;
+        let req = self.settings.mgmt.db_size_req.issue();
         let db = self.db.clone();
         let rt = self.rt_handle.clone();
         cx.spawn(async move |this, cx| {
@@ -502,7 +502,7 @@ impl ShellView {
                 .spawn(async move { workflow::system::db_size(&db).await })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                if view.settings.mgmt.db_size_req != req {
+                if !view.settings.mgmt.db_size_req.is_current(req) {
                     return;
                 }
                 match res {
@@ -554,13 +554,19 @@ impl ShellView {
         let should_disable = !self.settings.initialized
             || self.settings.loading
             || self.settings.saving
-            || self.settings.mgmt.ops_busy
+            || self.settings.mgmt.ops_busy.is_active()
             || self.settings.mgmt.ops_dialog_open;
         self.settings.set_form_inputs_disabled(should_disable, cx);
     }
 
-    fn set_ops_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
-        self.settings.mgmt.ops_busy = busy;
+    fn try_enter_ops_busy(&mut self, cx: &mut Context<Self>) -> Option<InFlightPermit<()>> {
+        let permit = self.settings.mgmt.ops_busy.try_acquire(())?;
+        self.sync_form_inputs_for_ops(cx);
+        Some(permit)
+    }
+
+    fn leave_ops_busy(&mut self, permit: InFlightPermit<()>, cx: &mut Context<Self>) {
+        permit.release();
         self.sync_form_inputs_for_ops(cx);
     }
 
@@ -572,7 +578,7 @@ impl ShellView {
     /// データエクスポート（保存ダイアログ → `data_export`）。
     pub(super) fn settings_ops_export(&mut self, cx: &mut Context<Self>) {
         if !can_start_settings_ops(
-            self.settings.mgmt.ops_busy,
+            self.settings.mgmt.ops_busy.is_active(),
             self.settings.mgmt.ops_dialog_open,
             self.settings.saving,
         ) {
@@ -595,28 +601,27 @@ impl ShellView {
                 return;
             };
             let path_str = path.to_string_lossy().to_string();
-            let mut should_run = false;
+            let mut permit: Option<InFlightPermit<()>> = None;
             let _ = this.update(cx, |view, cx| {
                 view.set_ops_dialog_open(false, cx);
                 if can_start_settings_ops(
-                    view.settings.mgmt.ops_busy,
+                    view.settings.mgmt.ops_busy.is_active(),
                     view.settings.mgmt.ops_dialog_open,
                     view.settings.saving,
                 ) {
-                    view.set_ops_busy(true, cx);
-                    should_run = true;
+                    permit = view.try_enter_ops_busy(cx);
                 }
                 cx.notify();
             });
-            if !should_run {
+            let Some(permit) = permit else {
                 return;
-            }
+            };
             let path_for_run = path_str.clone();
             let res = rt
                 .spawn(async move { workflow::system::data_export(&path_for_run, &db).await })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.set_ops_busy(false, cx);
+                view.leave_ops_busy(permit, cx);
                 match res {
                     Ok(Ok(())) => {
                         view.push_toast(
@@ -651,7 +656,7 @@ impl ShellView {
     /// データインポート用のファイル選択ダイアログを開き、選択後に GPUI 確認モーダルを起動する。
     pub(super) fn settings_ops_import_pick(&mut self, cx: &mut Context<Self>) {
         if !can_start_settings_ops(
-            self.settings.mgmt.ops_busy,
+            self.settings.mgmt.ops_busy.is_active(),
             self.settings.mgmt.ops_dialog_open,
             self.settings.saving,
         ) || self.is_modal_open()
@@ -672,7 +677,7 @@ impl ShellView {
                 };
                 if view.active_tab != NavTab::Settings
                     || !can_start_settings_ops(
-                        view.settings.mgmt.ops_busy,
+                        view.settings.mgmt.ops_busy.is_active(),
                         view.settings.mgmt.ops_dialog_open,
                         view.settings.saving,
                     )
@@ -699,16 +704,18 @@ impl ShellView {
     /// 承認済みデータインポートを実行する（`begin_import_queue_guard` 待機・`end_import_queue_guard` 確実解除・全再同期）。
     fn settings_ops_import_execute(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if !can_start_settings_ops(
-            self.settings.mgmt.ops_busy,
+            self.settings.mgmt.ops_busy.is_active(),
             self.settings.mgmt.ops_dialog_open,
             self.settings.saving,
         ) {
             return;
         }
-        self.settings.mgmt.import_gen = self.settings.mgmt.import_gen.wrapping_add(1);
+        let Some(permit) = self.try_enter_ops_busy(cx) else {
+            return;
+        };
+        self.settings.mgmt.import_gen.invalidate();
         self.settings_leave_target = None;
         self.settings_leave_modal_focus_state.clear();
-        self.set_ops_busy(true, cx);
         let guard_rx = self.begin_import_queue_guard();
         cx.notify();
 
@@ -743,7 +750,7 @@ impl ShellView {
                 let imported = matches!(&res, Ok(Ok(())));
                 // 成功・失敗いずれでもキューインポートガードと相互排他フラグを必ず解放する
                 view.end_import_queue_guard(imported, cx);
-                view.set_ops_busy(false, cx);
+                view.leave_ops_busy(permit, cx);
                 match res {
                     Ok(Ok(())) => {
                         view.push_toast(
@@ -778,7 +785,7 @@ impl ShellView {
 
     /// データインポート成功後の全再同期（`src/routes/settings/+page.svelte` の `handleImported` 相当＋各管理節・他タブ同期）。
     fn settings_handle_imported(&mut self, cx: &mut Context<Self>) {
-        self.settings.mgmt.import_gen = self.settings.mgmt.import_gen.wrapping_add(1);
+        self.settings.mgmt.import_gen.invalidate();
         self.settings_leave_target = None;
         self.settings_leave_modal_focus_state.clear();
         self.settings.invalidate_ytapi_test();
@@ -843,7 +850,7 @@ impl ShellView {
     /// 診断 zip エクスポート（保存ダイアログ → `workflow::diag::diag_export`）。
     pub(super) fn settings_ops_diag_export(&mut self, cx: &mut Context<Self>) {
         if !can_start_settings_ops(
-            self.settings.mgmt.ops_busy,
+            self.settings.mgmt.ops_busy.is_active(),
             self.settings.mgmt.ops_dialog_open,
             self.settings.saving,
         ) {
@@ -870,22 +877,21 @@ impl ShellView {
                 return;
             };
             let path_str = path.to_string_lossy().to_string();
-            let mut should_run = false;
+            let mut permit: Option<InFlightPermit<()>> = None;
             let _ = this.update(cx, |view, cx| {
                 view.set_ops_dialog_open(false, cx);
                 if can_start_settings_ops(
-                    view.settings.mgmt.ops_busy,
+                    view.settings.mgmt.ops_busy.is_active(),
                     view.settings.mgmt.ops_dialog_open,
                     view.settings.saving,
                 ) {
-                    view.set_ops_busy(true, cx);
-                    should_run = true;
+                    permit = view.try_enter_ops_busy(cx);
                 }
                 cx.notify();
             });
-            if !should_run {
+            let Some(permit) = permit else {
                 return;
-            }
+            };
             let path_for_run = path_str.clone();
             let res = rt
                 .spawn(async move {
@@ -906,7 +912,7 @@ impl ShellView {
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.set_ops_busy(false, cx);
+                view.leave_ops_busy(permit, cx);
                 match res {
                     Ok(Ok(())) => {
                         view.push_toast(
@@ -945,13 +951,15 @@ impl ShellView {
     /// DB `VACUUM` を確認なしで即時実行し、実行前後サイズを通知する。
     pub(super) fn settings_ops_vacuum(&mut self, cx: &mut Context<Self>) {
         if !can_start_settings_ops(
-            self.settings.mgmt.ops_busy,
+            self.settings.mgmt.ops_busy.is_active(),
             self.settings.mgmt.ops_dialog_open,
             self.settings.saving,
         ) {
             return;
         }
-        self.set_ops_busy(true, cx);
+        let Some(permit) = self.try_enter_ops_busy(cx) else {
+            return;
+        };
         let before = self.settings.mgmt.db_bytes;
         cx.notify();
 
@@ -966,11 +974,10 @@ impl ShellView {
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.set_ops_busy(false, cx);
+                view.leave_ops_busy(permit, cx);
                 match res {
                     Ok(Ok(after)) => {
-                        view.settings.mgmt.db_size_req =
-                            view.settings.mgmt.db_size_req.wrapping_add(1);
+                        view.settings.mgmt.db_size_req.invalidate();
                         if let Some(bytes) = after {
                             view.settings.mgmt.db_bytes = Some(bytes);
                         }
@@ -1019,7 +1026,7 @@ impl ShellView {
         cx: &mut Context<Self>,
     ) {
         if !can_start_settings_ops(
-            self.settings.mgmt.ops_busy,
+            self.settings.mgmt.ops_busy.is_active(),
             self.settings.mgmt.ops_dialog_open,
             self.settings.saving,
         ) || self.is_modal_open()
@@ -1038,13 +1045,15 @@ impl ShellView {
     /// 承認済み孤児行削除を実行し、削除件数通知＋DB サイズ再取得を行う。
     fn settings_ops_cleanup_execute(&mut self, cx: &mut Context<Self>) {
         if !can_start_settings_ops(
-            self.settings.mgmt.ops_busy,
+            self.settings.mgmt.ops_busy.is_active(),
             self.settings.mgmt.ops_dialog_open,
             self.settings.saving,
         ) {
             return;
         }
-        self.set_ops_busy(true, cx);
+        let Some(permit) = self.try_enter_ops_busy(cx) else {
+            return;
+        };
         cx.notify();
 
         let db = self.db.clone();
@@ -1054,7 +1063,7 @@ impl ShellView {
                 .spawn(async move { workflow::system::db_cleanup_orphans(&db).await })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.set_ops_busy(false, cx);
+                view.leave_ops_busy(permit, cx);
                 match res {
                     Ok(Ok(count)) => {
                         let cnt = count.to_string();
@@ -1102,7 +1111,10 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !can_cancel_settings_ops_confirm(self.settings.mgmt.ops_busy, self.settings.saving) {
+        if !can_cancel_settings_ops_confirm(
+            self.settings.mgmt.ops_busy.is_active(),
+            self.settings.saving,
+        ) {
             return;
         }
         if self.settings_ops_confirm.is_some() {
@@ -1121,7 +1133,7 @@ impl ShellView {
         cx: &mut Context<Self>,
     ) {
         if !can_start_settings_ops(
-            self.settings.mgmt.ops_busy,
+            self.settings.mgmt.ops_busy.is_active(),
             self.settings.mgmt.ops_dialog_open,
             self.settings.saving,
         ) {
@@ -1152,7 +1164,7 @@ impl ShellView {
         render_ops_confirm_modal(
             &self.settings_leave_modal_focus,
             action,
-            self.settings.mgmt.ops_busy || self.settings.saving,
+            self.settings.mgmt.ops_busy.is_active() || self.settings.saving,
             self.theme,
             self.lang,
             Rc::new(move |win, cx| {

@@ -3,7 +3,6 @@
 //!
 //! 3 層一方向依存を維持するため、`shell` や兄弟ページへ逆参照せず全操作をコールバック経由で受け取る。
 
-use std::collections::HashSet;
 use std::rc::Rc;
 
 use gpui::{
@@ -15,6 +14,7 @@ use crate::components::button::{button, ButtonVariant};
 use crate::components::modal::{modal_overlay_closable, DismissModal};
 use crate::components::text_input::TextInput;
 use crate::i18n::{t, t_fmt, Language};
+use crate::logic::async_guard::{InFlightTracker, RequestGeneration};
 use crate::logic::settings_mgmt::{
     can_start_settings_ops, filter_kind_label, filter_target_label, fmt_bytes, format_notice_at,
     ng_author_rows, CategoryReorderState, NoticeHistoryStore, OpsConfirmAction, FILTER_KINDS,
@@ -32,33 +32,33 @@ pub type MgmtFilterRemoveCb = Rc<dyn Fn(i64, bool, &mut Window, &mut App)>;
 pub struct SettingsMgmtState {
     // ---- categories ----
     pub categories: Vec<Category>,
-    pub categories_req: u64,
+    pub categories_req: RequestGeneration,
     pub category_reorder: CategoryReorderState,
 
     // ---- blocked ----
     pub blocked: Vec<BlockedChannel>,
-    pub blocked_req: u64,
-    pub unblocking_ids: HashSet<String>,
+    pub blocked_req: RequestGeneration,
+    pub unblocking_ids: InFlightTracker<String>,
 
     // ---- filters & ngusers（共有バックエンド一覧で常に同期） ----
     pub filters: Vec<Filter>,
-    pub filters_req: u64,
+    pub filters_req: RequestGeneration,
     pub filter_target: String,
     pub filter_kind: String,
     pub filter_pattern: String,
     pub filter_pattern_input: Entity<TextInput>,
-    pub filter_adding: bool,
+    pub filter_adding: InFlightTracker<()>,
     pub nguser_pattern: String,
     pub nguser_pattern_input: Entity<TextInput>,
-    pub nguser_adding: bool,
-    pub filter_removing_ids: HashSet<i64>,
+    pub nguser_adding: InFlightTracker<()>,
+    pub filter_removing_ids: InFlightTracker<i64>,
 
     // ---- ops ----
     pub db_bytes: Option<u64>,
-    pub db_size_req: u64,
+    pub db_size_req: RequestGeneration,
     pub ops_dialog_open: bool,
-    pub ops_busy: bool,
-    pub import_gen: u64,
+    pub ops_busy: InFlightTracker<()>,
+    pub import_gen: RequestGeneration,
 }
 
 impl SettingsMgmtState {
@@ -79,27 +79,27 @@ impl SettingsMgmtState {
         });
         Self {
             categories: Vec::new(),
-            categories_req: 0,
+            categories_req: RequestGeneration::new(),
             category_reorder: CategoryReorderState::default(),
             blocked: Vec::new(),
-            blocked_req: 0,
-            unblocking_ids: HashSet::new(),
+            blocked_req: RequestGeneration::new(),
+            unblocking_ids: InFlightTracker::new(),
             filters: Vec::new(),
-            filters_req: 0,
+            filters_req: RequestGeneration::new(),
             filter_target: "chat_text".to_string(),
             filter_kind: "literal".to_string(),
             filter_pattern: String::new(),
             filter_pattern_input,
-            filter_adding: false,
+            filter_adding: InFlightTracker::new(),
             nguser_pattern: String::new(),
             nguser_pattern_input,
-            nguser_adding: false,
-            filter_removing_ids: HashSet::new(),
+            nguser_adding: InFlightTracker::new(),
+            filter_removing_ids: InFlightTracker::new(),
             db_bytes: None,
-            db_size_req: 0,
+            db_size_req: RequestGeneration::new(),
             ops_dialog_open: false,
-            ops_busy: false,
-            import_gen: 0,
+            ops_busy: InFlightTracker::new(),
+            import_gen: RequestGeneration::new(),
         }
     }
 
@@ -365,7 +365,8 @@ pub fn render_filters_section(
         .map(|&v| (v.to_string(), filter_kind_label(lang, v)))
         .collect();
 
-    let add_disabled = state.filter_adding || state.filter_pattern.trim().is_empty();
+    let filter_adding = state.filter_adding.is_active();
+    let add_disabled = filter_adding || state.filter_pattern.trim().is_empty();
     let on_add_btn = on_add;
 
     let mut card = mgmt_card(
@@ -389,7 +390,7 @@ pub fn render_filters_section(
                 "set-filter-target",
                 &target_opts,
                 &state.filter_target,
-                state.filter_adding,
+                filter_adding,
                 theme,
                 on_select_target,
             )),
@@ -409,7 +410,7 @@ pub fn render_filters_section(
                 "set-filter-kind",
                 &kind_opts,
                 &state.filter_kind,
-                state.filter_adding,
+                filter_adding,
                 theme,
                 on_select_kind,
             )),
@@ -516,7 +517,7 @@ pub fn render_ngusers_section(
     on_remove: MgmtFilterRemoveCb,
 ) -> AnyElement {
     let rows = ng_author_rows(&state.filters);
-    let add_disabled = state.nguser_adding || state.nguser_pattern.trim().is_empty();
+    let add_disabled = state.nguser_adding.is_active() || state.nguser_pattern.trim().is_empty();
 
     let mut card = mgmt_card(
         t(lang, "settings.ngusers.title"),
@@ -654,17 +655,18 @@ pub fn render_ops_section(
     on_vacuum: MgmtUnitCb,
     on_cleanup: MgmtUnitCb,
 ) -> AnyElement {
-    let busy = !can_start_settings_ops(state.ops_busy, state.ops_dialog_open, settings_saving);
+    let ops_busy = state.ops_busy.is_active();
+    let busy = !can_start_settings_ops(ops_busy, state.ops_dialog_open, settings_saving);
     let size_text = state
         .db_bytes
         .map(fmt_bytes)
         .unwrap_or_else(|| "-".to_string());
-    let vacuum_label = if state.ops_busy {
+    let vacuum_label = if ops_busy {
         t(lang, "settings.ops.busy")
     } else {
         t(lang, "settings.ops.vacuum")
     };
-    let cleanup_label = if state.ops_busy {
+    let cleanup_label = if ops_busy {
         t(lang, "settings.ops.busy")
     } else {
         t(lang, "settings.ops.cleanup")

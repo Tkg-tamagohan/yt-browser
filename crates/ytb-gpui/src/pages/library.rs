@@ -25,6 +25,7 @@ use crate::components::video_row::{
 };
 use crate::i18n::{t, t_fmt, Language};
 use crate::image_cache::ImageCache;
+use crate::logic::async_guard::{GenerationToken, InFlightTracker, RequestGeneration};
 use crate::logic::feed::{fmt_published_date_time, PrefetchGuard};
 use crate::logic::library::{
     can_play_from_start, fmt_watch_sec, format_history_progress, library_source_label_key,
@@ -195,28 +196,28 @@ pub struct LibrarySessionState {
     pub history_loading: bool,
     pub history_loading_more: bool,
     pub history_query: String,
-    pub history_req: u64,
+    pub history_req: RequestGeneration,
     /// 履歴削除・Undo 復元の同一 `video_id` 相互排他用インフライト集合。
-    pub history_in_flight: HashSet<String>,
+    pub history_in_flight: InFlightTracker<String>,
     /// 追加読み込み進行中に削除された `video_id`（遅延到着した次ページ応答への再混入防止）。
     pub history_removed_during_load: HashSet<String>,
     pub history_prefetch_guard: PrefetchGuard,
 
     // お気に入りタブ
     pub favorites: Vec<FavoriteEntry>,
-    pub favorites_req: u64,
+    pub favorites_req: RequestGeneration,
     pub favorites_prefetch_guard: PrefetchGuard,
 
     // あとで見るタブ
     pub watch_later: Vec<WatchLaterEntry>,
-    pub watch_later_req: u64,
+    pub watch_later_req: RequestGeneration,
     pub watch_later_prefetch_guard: PrefetchGuard,
 
     // 横断検索タブ
     pub search_query: String,
     pub search_items: Vec<LibrarySearchItem>,
     pub search_loading: bool,
-    pub search_req: u64,
+    pub search_req: RequestGeneration,
     pub search_prefetch_guard: PrefetchGuard,
 
     // プレイリストタブ
@@ -225,7 +226,7 @@ pub struct LibrarySessionState {
     // 視聴統計タブ
     pub stats: Option<HistoryStats>,
     pub stats_loading: bool,
-    pub stats_req: u64,
+    pub stats_req: RequestGeneration,
 }
 
 impl Default for LibrarySessionState {
@@ -246,25 +247,25 @@ impl LibrarySessionState {
             history_loading: false,
             history_loading_more: false,
             history_query: String::new(),
-            history_req: 0,
-            history_in_flight: HashSet::new(),
+            history_req: RequestGeneration::new(),
+            history_in_flight: InFlightTracker::new(),
             history_removed_during_load: HashSet::new(),
             history_prefetch_guard: PrefetchGuard::default(),
             favorites: Vec::new(),
-            favorites_req: 0,
+            favorites_req: RequestGeneration::new(),
             favorites_prefetch_guard: PrefetchGuard::default(),
             watch_later: Vec::new(),
-            watch_later_req: 0,
+            watch_later_req: RequestGeneration::new(),
             watch_later_prefetch_guard: PrefetchGuard::default(),
             search_query: String::new(),
             search_items: Vec::new(),
             search_loading: false,
-            search_req: 0,
+            search_req: RequestGeneration::new(),
             search_prefetch_guard: PrefetchGuard::default(),
             playlist: PlaylistTabState::default(),
             stats: None,
             stats_loading: false,
-            stats_req: 0,
+            stats_req: RequestGeneration::new(),
         }
     }
 
@@ -278,29 +279,27 @@ impl LibrarySessionState {
     }
 
     /// 履歴先頭ページの取得を開始し、要求世代を返す。
-    pub fn begin_history_load(&mut self) -> u64 {
-        self.history_req = self.history_req.wrapping_add(1);
+    pub fn begin_history_load(&mut self) -> GenerationToken {
         self.history_loading = true;
         self.history_loading_more = false;
         self.history_removed_during_load.clear();
-        self.history_req
+        self.history_req.issue()
     }
 
     /// 履歴検索入力の変更を記録し、ページング状態を初期化して新世代を返す。
-    pub fn set_history_query(&mut self, value: String) -> u64 {
+    pub fn set_history_query(&mut self, value: String) -> GenerationToken {
         self.history_query = value;
         self.history_cursor = None;
         self.history_has_more = false;
         self.history_loading_more = false;
         self.history_removed_during_load.clear();
-        self.history_req = self.history_req.wrapping_add(1);
         self.history_loading = true;
-        self.history_req
+        self.history_req.issue()
     }
 
     /// 履歴先頭ページ応答を適用する。旧世代なら破棄し `false`。
-    pub fn apply_history_initial(&mut self, req: u64, page: HistoryPage) -> bool {
-        if req != self.history_req {
+    pub fn apply_history_initial(&mut self, req: GenerationToken, page: HistoryPage) -> bool {
+        if !self.history_req.is_current(req) {
             return false;
         }
         self.history_loading = false;
@@ -314,19 +313,23 @@ impl LibrarySessionState {
 
     /// 履歴「さらに読み込む」を開始する。先頭再読込（`history_loading`）や追加読込中は抑止し、
     /// 世代は進めずに検索語変更・再読込で自動失効させる。
-    pub fn begin_history_load_more(&mut self) -> Option<(u64, HistoryCursor, String)> {
+    pub fn begin_history_load_more(&mut self) -> Option<(GenerationToken, HistoryCursor, String)> {
         if self.history_loading || self.history_loading_more || !self.history_has_more {
             return None;
         }
         let cursor = self.history_cursor.clone()?;
         self.history_loading_more = true;
-        Some((self.history_req, cursor, self.history_query.clone()))
+        Some((
+            self.history_req.current(),
+            cursor,
+            self.history_query.clone(),
+        ))
     }
 
     /// 履歴次ページ応答を `merge_history_page` で追記する。旧世代なら破棄し `false`。
     /// 追加読み込み進行中に削除された `video_id` は再混入させない。
-    pub fn apply_history_load_more(&mut self, req: u64, page: HistoryPage) -> bool {
-        if req != self.history_req {
+    pub fn apply_history_load_more(&mut self, req: GenerationToken, page: HistoryPage) -> bool {
+        if !self.history_req.is_current(req) {
             return false;
         }
         self.history_loading_more = false;
@@ -346,8 +349,8 @@ impl LibrarySessionState {
     }
 
     /// 履歴初回取得エラー完了。最新世代なら `loading` を解除し `true`。
-    pub fn finish_history_err(&mut self, req: u64) -> bool {
-        if req != self.history_req {
+    pub fn finish_history_err(&mut self, req: GenerationToken) -> bool {
+        if !self.history_req.is_current(req) {
             return false;
         }
         self.history_loading = false;
@@ -356,8 +359,8 @@ impl LibrarySessionState {
     }
 
     /// 履歴追加読み込みエラー完了。最新世代なら `loading_more` を解除し `true`。
-    pub fn finish_history_load_more_err(&mut self, req: u64) -> bool {
-        if req != self.history_req {
+    pub fn finish_history_load_more_err(&mut self, req: GenerationToken) -> bool {
+        if !self.history_req.is_current(req) {
             return false;
         }
         self.history_loading_more = false;
@@ -391,14 +394,13 @@ impl LibrarySessionState {
     }
 
     /// お気に入り一覧取得開始。
-    pub fn begin_favorites_load(&mut self) -> u64 {
-        self.favorites_req = self.favorites_req.wrapping_add(1);
-        self.favorites_req
+    pub fn begin_favorites_load(&mut self) -> GenerationToken {
+        self.favorites_req.issue()
     }
 
     /// お気に入り一覧応答を適用する。旧世代は破棄。
-    pub fn apply_favorites(&mut self, req: u64, items: Vec<FavoriteEntry>) -> bool {
-        if req != self.favorites_req {
+    pub fn apply_favorites(&mut self, req: GenerationToken, items: Vec<FavoriteEntry>) -> bool {
+        if !self.favorites_req.is_current(req) {
             return false;
         }
         self.favorites = items;
@@ -408,7 +410,7 @@ impl LibrarySessionState {
 
     /// お気に入り一覧から指定 `video_id` を即時除去し、先行取得の世代を失効させて復活を防ぐ。
     pub fn remove_favorite_local(&mut self, video_id: &str) -> bool {
-        self.favorites_req = self.favorites_req.wrapping_add(1);
+        self.favorites_req.invalidate();
         let before = self.favorites.len();
         self.favorites.retain(|f| f.video_id != video_id);
         let removed = self.favorites.len() != before;
@@ -419,14 +421,13 @@ impl LibrarySessionState {
     }
 
     /// あとで見る一覧取得開始。
-    pub fn begin_watch_later_load(&mut self) -> u64 {
-        self.watch_later_req = self.watch_later_req.wrapping_add(1);
-        self.watch_later_req
+    pub fn begin_watch_later_load(&mut self) -> GenerationToken {
+        self.watch_later_req.issue()
     }
 
     /// あとで見る一覧応答を適用する。旧世代は破棄。
-    pub fn apply_watch_later(&mut self, req: u64, items: Vec<WatchLaterEntry>) -> bool {
-        if req != self.watch_later_req {
+    pub fn apply_watch_later(&mut self, req: GenerationToken, items: Vec<WatchLaterEntry>) -> bool {
+        if !self.watch_later_req.is_current(req) {
             return false;
         }
         self.watch_later = items;
@@ -436,7 +437,7 @@ impl LibrarySessionState {
 
     /// あとで見る一覧から指定 `video_id` を即時除去し、先行取得の世代を失効させて復活を防ぐ。
     pub fn remove_watch_later_local(&mut self, video_id: &str) -> bool {
-        self.watch_later_req = self.watch_later_req.wrapping_add(1);
+        self.watch_later_req.invalidate();
         let before = self.watch_later.len();
         self.watch_later.retain(|w| w.video_id != video_id);
         let removed = self.watch_later.len() != before;
@@ -447,35 +448,35 @@ impl LibrarySessionState {
     }
 
     /// 横断検索入力の変更を記録し、新世代と送信すべき正規化クエリ（空なら `None`）を返す。
-    pub fn set_search_query(&mut self, value: String) -> (u64, Option<String>) {
+    pub fn set_search_query(&mut self, value: String) -> (GenerationToken, Option<String>) {
         self.search_query = value;
-        self.search_req = self.search_req.wrapping_add(1);
+        let req = self.search_req.issue();
         self.search_prefetch_guard.clear();
         let q = normalize_library_search_query(&self.search_query).to_string();
         if q.is_empty() {
             self.search_items.clear();
             self.search_loading = false;
-            (self.search_req, None)
+            (req, None)
         } else {
             self.search_loading = true;
-            (self.search_req, Some(q))
+            (req, Some(q))
         }
     }
 
     /// 現在の横断検索クエリで即時再検索を開始する（他画面同期用）。空クエリ時は `None`。
-    pub fn begin_search_refresh(&mut self) -> Option<(u64, String)> {
+    pub fn begin_search_refresh(&mut self) -> Option<(GenerationToken, String)> {
         let q = normalize_library_search_query(&self.search_query).to_string();
         if q.is_empty() {
             return None;
         }
-        self.search_req = self.search_req.wrapping_add(1);
+        let req = self.search_req.issue();
         self.search_loading = true;
-        Some((self.search_req, q))
+        Some((req, q))
     }
 
     /// 横断検索応答を適用する。旧世代は破棄。
-    pub fn apply_search(&mut self, req: u64, items: Vec<LibrarySearchItem>) -> bool {
-        if req != self.search_req {
+    pub fn apply_search(&mut self, req: GenerationToken, items: Vec<LibrarySearchItem>) -> bool {
+        if !self.search_req.is_current(req) {
             return false;
         }
         self.search_loading = false;
@@ -485,8 +486,8 @@ impl LibrarySessionState {
     }
 
     /// 横断検索エラー完了。最新世代なら結果を空へ戻し `true`。
-    pub fn finish_search_err(&mut self, req: u64) -> bool {
-        if req != self.search_req {
+    pub fn finish_search_err(&mut self, req: GenerationToken) -> bool {
+        if !self.search_req.is_current(req) {
             return false;
         }
         self.search_loading = false;
@@ -496,15 +497,14 @@ impl LibrarySessionState {
     }
 
     /// 視聴統計の取得を開始し、要求世代を返す。
-    pub fn begin_stats_load(&mut self) -> u64 {
-        self.stats_req = self.stats_req.wrapping_add(1);
+    pub fn begin_stats_load(&mut self) -> GenerationToken {
         self.stats_loading = true;
-        self.stats_req
+        self.stats_req.issue()
     }
 
     /// 視聴統計応答を適用する。旧世代は破棄。
-    pub fn apply_stats(&mut self, req: u64, stats: HistoryStats) -> bool {
-        if req != self.stats_req {
+    pub fn apply_stats(&mut self, req: GenerationToken, stats: HistoryStats) -> bool {
+        if !self.stats_req.is_current(req) {
             return false;
         }
         self.stats_loading = false;
@@ -513,8 +513,8 @@ impl LibrarySessionState {
     }
 
     /// 視聴統計エラー完了。最新世代なら `stats_loading` を解除し `true`。
-    pub fn finish_stats_err(&mut self, req: u64) -> bool {
-        if req != self.stats_req {
+    pub fn finish_stats_err(&mut self, req: GenerationToken) -> bool {
+        if !self.stats_req.is_current(req) {
             return false;
         }
         self.stats_loading = false;
@@ -590,7 +590,7 @@ impl LibraryPageState {
     }
 
     /// 履歴先頭ページ応答を反映し、適用できた場合はスクロール位置を先頭へ戻す。
-    pub fn apply_history_initial(&mut self, req: u64, page: HistoryPage) -> bool {
+    pub fn apply_history_initial(&mut self, req: GenerationToken, page: HistoryPage) -> bool {
         if self.session.apply_history_initial(req, page) {
             self.history_scroll_handle = UniformListScrollHandle::new();
             true
@@ -600,7 +600,7 @@ impl LibraryPageState {
     }
 
     /// 横断検索応答を反映し、適用できた場合はスクロール位置を先頭へ戻す。
-    pub fn apply_search(&mut self, req: u64, items: Vec<LibrarySearchItem>) -> bool {
+    pub fn apply_search(&mut self, req: GenerationToken, items: Vec<LibrarySearchItem>) -> bool {
         if self.session.apply_search(req, items) {
             self.search_scroll_handle = UniformListScrollHandle::new();
             true
@@ -1815,7 +1815,7 @@ pub fn render_library_playlist_item_row(
         t(lang, "library.playlist.queue"),
         false,
         false,
-        queue_playing_at || pl_state.play_queue_busy,
+        queue_playing_at || pl_state.play_queue_busy.is_active(),
         theme,
         move |_, win, cx| on_play_queue(idx, win, cx),
     ));

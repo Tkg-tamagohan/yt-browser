@@ -39,11 +39,10 @@ impl ShellView {
 
     /// DB から `/settings` 対象の全 37 設定を非同期読込する。
     pub(super) fn settings_load_all(&mut self, cx: &mut Context<Self>) {
-        if self.settings.mgmt.ops_busy || self.settings.mgmt.ops_dialog_open {
+        if self.settings.mgmt.ops_busy.is_active() || self.settings.mgmt.ops_dialog_open {
             return;
         }
-        self.settings.load_req = self.settings.load_req.wrapping_add(1);
-        let req = self.settings.load_req;
+        let req = self.settings.load_req.issue();
         self.settings.loading = true;
         self.settings.load_error = None;
         self.settings.invalidate_ytapi_test();
@@ -72,7 +71,7 @@ impl ShellView {
                 Ok(Ok((values, monitors, ytapi_status))) => {
                     let parsed = parse_settings_form_state(&values);
                     let _ = this.update(cx, |view, cx| {
-                        if view.settings.load_req != req {
+                        if !view.settings.load_req.is_current(req) {
                             return;
                         }
                         view.settings.initialized = true;
@@ -84,7 +83,7 @@ impl ShellView {
                         view.settings.saved_snapshot = parsed;
                         view.settings.sync_inputs_from_form(cx);
                         if !view.settings.saving
-                            && !view.settings.mgmt.ops_busy
+                            && !view.settings.mgmt.ops_busy.is_active()
                             && !view.settings.mgmt.ops_dialog_open
                         {
                             view.settings.set_form_inputs_disabled(false, cx);
@@ -94,13 +93,13 @@ impl ShellView {
                 }
                 Ok(Err(err_msg)) => {
                     let _ = this.update(cx, |view, cx| {
-                        if view.settings.load_req == req {
+                        if view.settings.load_req.is_current(req) {
                             view.settings.loading = false;
                             view.settings.load_error = Some(err_msg.clone());
                             // 未初期化のままなら既定値フォームの誤編集・誤保存を防ぐため無効状態を維持する
                             if view.settings.initialized
                                 && !view.settings.saving
-                                && !view.settings.mgmt.ops_busy
+                                && !view.settings.mgmt.ops_busy.is_active()
                                 && !view.settings.mgmt.ops_dialog_open
                             {
                                 view.settings.set_form_inputs_disabled(false, cx);
@@ -117,12 +116,12 @@ impl ShellView {
                 Err(join_err) => {
                     let err_msg = join_err.to_string();
                     let _ = this.update(cx, |view, cx| {
-                        if view.settings.load_req == req {
+                        if view.settings.load_req.is_current(req) {
                             view.settings.loading = false;
                             view.settings.load_error = Some(err_msg.clone());
                             if view.settings.initialized
                                 && !view.settings.saving
-                                && !view.settings.mgmt.ops_busy
+                                && !view.settings.mgmt.ops_busy.is_active()
                                 && !view.settings.mgmt.ops_dialog_open
                             {
                                 view.settings.set_form_inputs_disabled(false, cx);
@@ -149,7 +148,7 @@ impl ShellView {
         cx: &mut Context<Self>,
     ) {
         if self.settings.saving
-            || self.settings.mgmt.ops_busy
+            || self.settings.mgmt.ops_busy.is_active()
             || self.app_update.installing
             || self.is_update_modal_open()
         {
@@ -183,7 +182,7 @@ impl ShellView {
             return;
         }
         if self.active_tab == NavTab::Settings && tab != NavTab::Settings {
-            if self.settings.saving || self.settings.mgmt.ops_busy {
+            if self.settings.saving || self.settings.mgmt.ops_busy.is_active() {
                 return;
             }
             if should_confirm_unsaved_leave(
@@ -214,7 +213,7 @@ impl ShellView {
             self.settings.initialized,
             self.settings.loading,
             self.settings.saving,
-        ) || self.settings.mgmt.ops_busy
+        ) || self.settings.mgmt.ops_busy.is_active()
             || self.settings.mgmt.ops_dialog_open
         {
             return;
@@ -281,7 +280,7 @@ impl ShellView {
             self.settings.initialized,
             self.settings.loading,
             self.settings.saving,
-        ) || self.settings.mgmt.ops_busy
+        ) || self.settings.mgmt.ops_busy.is_active()
             || self.settings.mgmt.ops_dialog_open
         {
             return;
@@ -357,7 +356,7 @@ impl ShellView {
         let quality_to_apply = plan.quality_to_apply;
         let initial_pending_q = self.settings.pending_quality_apply.clone();
         let overrides_snapshot = self.format_overrides.clone();
-        let save_import_gen = self.settings.mgmt.import_gen;
+        let save_import_gen = self.settings.mgmt.import_gen.current();
 
         cx.spawn(async move |this, cx| {
             let mut committed_quality: Option<String> = None;
@@ -532,7 +531,7 @@ impl ShellView {
                 view.settings.saving = false;
                 if view.settings.initialized
                     && !view.settings.loading
-                    && !view.settings.mgmt.ops_busy
+                    && !view.settings.mgmt.ops_busy.is_active()
                     && !view.settings.mgmt.ops_dialog_open
                 {
                     view.settings.set_form_inputs_disabled(false, cx);
@@ -608,7 +607,7 @@ impl ShellView {
             self.settings.initialized,
             self.settings.loading,
             self.settings.saving,
-        ) || self.settings.mgmt.ops_busy
+        ) || self.settings.mgmt.ops_busy.is_active()
             || self.settings.mgmt.ops_dialog_open
             || self.settings.ytapi_testing
         {
@@ -618,8 +617,7 @@ impl ShellView {
         if key_trimmed.is_empty() {
             return;
         }
-        self.settings.ytapi_test_req = self.settings.ytapi_test_req.wrapping_add(1);
-        let req = self.settings.ytapi_test_req;
+        let req = self.settings.ytapi_test_req.issue();
         self.settings.ytapi_testing = true;
         self.settings.ytapi_test_result = None;
         cx.notify();
@@ -638,7 +636,7 @@ impl ShellView {
                 .await;
 
             let _ = this.update(cx, |view, cx| {
-                if view.settings.ytapi_test_req != req {
+                if !view.settings.ytapi_test_req.is_current(req) {
                     return;
                 }
                 view.settings.ytapi_testing = false;

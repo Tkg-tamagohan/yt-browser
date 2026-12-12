@@ -1,5 +1,6 @@
 //! タブ切替・フォーカス/ショートカット・サムネイル非同期取得・関連動画パネル・共有 `VideoActions`・共有 `VideoContextMenu`。
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use gpui::{App, Context, Entity, Focusable, KeystrokeEvent, ScrollStrategy, Window};
@@ -26,6 +27,7 @@ use crate::logic::library::{
 use crate::logic::livewait::wait_add_outcome_key;
 use crate::logic::playlist::video_ref_from_playlist_entry;
 use crate::logic::queue::{QueuePanelSideTab, MAX_QUEUE_ITEMS};
+use crate::logic::settings::{filter_section_ids, SettingsSectionId};
 use crate::logic::shortcuts::{
     can_dispatch_shortcut, has_any_focused_text_input_handle, has_visible_focused_text_input,
     is_bookmark_label_input_visible, is_library_tab_input_visible,
@@ -37,10 +39,68 @@ use crate::logic::video_actions::{
     fallback_thumbnail_url, is_allowed_thumbnail_url, video_ref_from_feed, video_ref_from_search,
 };
 
+use crate::pages::settings::SettingsTextInputSlot;
+
 use super::{
     fetch_video_action_snapshot, NavTab, ShellView, ShortcutPlayTarget, ShortcutScrollTarget,
     VisibleVideoRow, NORMAL_TOAST_DURATION,
 };
+
+/// `ShellView` 配下の全 29 個の `TextInput` スロットを一意に識別する列挙型。
+///
+/// 新規 `TextInput` スロット追加時に [`ShellView::text_input_entity`] と
+/// [`ShellView::is_text_input_slot_visible`] の双方の網羅的 `match` がコンパイルエラーとなり、
+/// フォーカス検査と IME `marked_text` クリアの片側登録漏れを構造的に防ぐ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum TextInputSlotId {
+    PlayUrl,
+    SavePlaylistName,
+    BookmarkLabel,
+    ContextMenuNewPlaylist,
+    FeedSubUrl,
+    FeedNewCategory,
+    SearchQuery,
+    LibraryHistorySearch,
+    LibraryCrossSearch,
+    LibraryPlaylistNewName,
+    LibraryPlaylistImportUrl,
+    LibraryPlaylistImportName,
+    LibraryPlaylistRename,
+    Settings(SettingsTextInputSlot),
+}
+
+impl TextInputSlotId {
+    const DIRECT_SLOTS: [Self; 13] = [
+        Self::PlayUrl,
+        Self::SavePlaylistName,
+        Self::BookmarkLabel,
+        Self::ContextMenuNewPlaylist,
+        Self::FeedSubUrl,
+        Self::FeedNewCategory,
+        Self::SearchQuery,
+        Self::LibraryHistorySearch,
+        Self::LibraryCrossSearch,
+        Self::LibraryPlaylistNewName,
+        Self::LibraryPlaylistImportUrl,
+        Self::LibraryPlaylistImportName,
+        Self::LibraryPlaylistRename,
+    ];
+
+    /// 全 29 スロット（直接管理 13 スロット + `/settings` 16 スロット）を単一順序で列挙する。
+    pub(super) fn all() -> [Self; 29] {
+        let mut out = [Self::PlayUrl; 29];
+        let mut idx = 0;
+        for slot in Self::DIRECT_SLOTS {
+            out[idx] = slot;
+            idx += 1;
+        }
+        for slot in SettingsTextInputSlot::ALL {
+            out[idx] = Self::Settings(slot);
+            idx += 1;
+        }
+        out
+    }
+}
 
 /// `shell/overlays.rs` 以外からの状態書き換えをコンパイル時に遮断するコンテキストメニュー所有者。
 ///
@@ -400,111 +460,106 @@ impl ShellView {
         self.is_settings_modal_open() || self.is_update_modal_open()
     }
 
-    /// 全 29 `TextInput`（既存 12 スロット + `/settings` 17 スロット）の
-    /// 可視状態と `FocusHandle` 状態を一元収集する。
+    /// スロット識別子から対応する `Entity<TextInput>` を網羅的 `match` で引く。
+    fn text_input_entity(&self, slot: TextInputSlotId) -> &Entity<TextInput> {
+        match slot {
+            TextInputSlotId::PlayUrl => &self.play_input,
+            TextInputSlotId::SavePlaylistName => &self.save_playlist_input,
+            TextInputSlotId::BookmarkLabel => &self.bookmark_label_input,
+            TextInputSlotId::ContextMenuNewPlaylist => self.context_menu.input(),
+            TextInputSlotId::FeedSubUrl => &self.feed.sub_input,
+            TextInputSlotId::FeedNewCategory => &self.feed.new_cat_input,
+            TextInputSlotId::SearchQuery => &self.search.query_input,
+            TextInputSlotId::LibraryHistorySearch => &self.library.history_search_input,
+            TextInputSlotId::LibraryCrossSearch => &self.library.cross_search_input,
+            TextInputSlotId::LibraryPlaylistNewName => &self.library.playlist_new_name_input,
+            TextInputSlotId::LibraryPlaylistImportUrl => &self.library.playlist_import_url_input,
+            TextInputSlotId::LibraryPlaylistImportName => &self.library.playlist_import_name_input,
+            TextInputSlotId::LibraryPlaylistRename => &self.library.playlist_rename_input,
+            TextInputSlotId::Settings(s) => self.settings.text_input(s),
+        }
+    }
+
+    /// スロット識別子に対応する実マウント可視条件を網羅的 `match` で判定する。
+    fn is_text_input_slot_visible(
+        &self,
+        slot: TextInputSlotId,
+        settings_visible_sections: Option<&BTreeSet<SettingsSectionId>>,
+    ) -> bool {
+        match slot {
+            TextInputSlotId::PlayUrl => self.active_tab == NavTab::Play,
+            TextInputSlotId::SavePlaylistName => is_save_playlist_input_visible(
+                self.queue_store.panel_open,
+                self.queue_store.panel_side_tab.is_none(),
+                self.save_playlist.open,
+                self.selected_queue_has_items(),
+            ),
+            TextInputSlotId::BookmarkLabel => is_bookmark_label_input_visible(
+                self.queue_store.panel_open,
+                self.queue_store.panel_side_tab == Some(QueuePanelSideTab::Bookmarks),
+                self.bookmark_edit
+                    .editing_id
+                    .is_some_and(|id| self.bookmarks.iter().any(|b| b.id == id)),
+            ),
+            TextInputSlotId::ContextMenuNewPlaylist => self.context_menu.is_open(),
+            TextInputSlotId::FeedSubUrl | TextInputSlotId::FeedNewCategory => {
+                self.active_tab == NavTab::Feed
+            }
+            TextInputSlotId::SearchQuery => self.active_tab == NavTab::Search,
+            TextInputSlotId::LibraryHistorySearch => is_library_tab_input_visible(
+                self.active_tab == NavTab::Library,
+                self.library.session.active_tab == LibraryTab::History,
+            ),
+            TextInputSlotId::LibraryCrossSearch => is_library_tab_input_visible(
+                self.active_tab == NavTab::Library,
+                self.library.session.active_tab == LibraryTab::Search,
+            ),
+            TextInputSlotId::LibraryPlaylistNewName
+            | TextInputSlotId::LibraryPlaylistImportUrl
+            | TextInputSlotId::LibraryPlaylistImportName => is_library_tab_input_visible(
+                self.active_tab == NavTab::Library,
+                self.library.session.active_tab == LibraryTab::Playlists,
+            ),
+            TextInputSlotId::LibraryPlaylistRename => is_playlist_rename_input_visible(
+                self.active_tab == NavTab::Library,
+                self.library.session.active_tab == LibraryTab::Playlists,
+                self.library
+                    .session
+                    .playlist
+                    .is_renaming_target_existing(&self.library.session.video_actions.playlists),
+            ),
+            TextInputSlotId::Settings(s) => self.settings.is_text_input_visible(
+                s,
+                self.active_tab == NavTab::Settings,
+                settings_visible_sections,
+            ),
+        }
+    }
+
+    /// 全 29 `TextInput`（直接管理 13 スロット + `/settings` 16 スロット）と可視条件の組を
+    /// 1 箇所から列挙する単一レジストリ。
+    fn visit_text_inputs(&self, mut f: impl FnMut(TextInputSlotId, &Entity<TextInput>, bool)) {
+        let settings_visible_sections = if self.active_tab == NavTab::Settings {
+            Some(filter_section_ids(&self.settings.filter_query, self.lang))
+        } else {
+            None
+        };
+        for slot in TextInputSlotId::all() {
+            let input = self.text_input_entity(slot);
+            let visible = self.is_text_input_slot_visible(slot, settings_visible_sections.as_ref());
+            f(slot, input, visible);
+        }
+    }
+
+    /// 全 29 `TextInput` の可視状態と `FocusHandle` 状態を単一レジストリから収集する。
     fn text_input_focus_states(&self, window: &Window, cx: &App) -> Vec<TextInputFocusState> {
-        let mut states = vec![
-            TextInputFocusState {
-                visible: self.active_tab == NavTab::Play,
-                handle_focused: self.play_input.read(cx).focus_handle(cx).is_focused(window),
-            },
-            TextInputFocusState {
-                visible: is_save_playlist_input_visible(
-                    self.queue_store.panel_open,
-                    self.queue_store.panel_side_tab.is_none(),
-                    self.save_playlist.open,
-                    self.selected_queue_has_items(),
-                ),
-                handle_focused: self
-                    .save_playlist_input
-                    .read(cx)
-                    .focus_handle(cx)
-                    .is_focused(window),
-            },
-            TextInputFocusState {
-                visible: is_bookmark_label_input_visible(
-                    self.queue_store.panel_open,
-                    self.queue_store.panel_side_tab == Some(QueuePanelSideTab::Bookmarks),
-                    self.bookmark_edit
-                        .editing_id
-                        .is_some_and(|id| self.bookmarks.iter().any(|b| b.id == id)),
-                ),
-                handle_focused: self
-                    .bookmark_label_input
-                    .read(cx)
-                    .focus_handle(cx)
-                    .is_focused(window),
-            },
-            TextInputFocusState {
-                visible: self.context_menu.is_open(),
-                handle_focused: self
-                    .context_menu
-                    .input()
-                    .read(cx)
-                    .focus_handle(cx)
-                    .is_focused(window),
-            },
-            TextInputFocusState {
-                visible: self.active_tab == NavTab::Feed,
-                handle_focused: self.feed.is_any_text_input_focused(window, cx),
-            },
-            TextInputFocusState {
-                visible: self.active_tab == NavTab::Search,
-                handle_focused: self.search.is_any_text_input_focused(window, cx),
-            },
-            TextInputFocusState {
-                visible: is_library_tab_input_visible(
-                    self.active_tab == NavTab::Library,
-                    self.library.session.active_tab == LibraryTab::History,
-                ),
-                handle_focused: self.library.is_history_search_focused(window, cx),
-            },
-            TextInputFocusState {
-                visible: is_library_tab_input_visible(
-                    self.active_tab == NavTab::Library,
-                    self.library.session.active_tab == LibraryTab::Search,
-                ),
-                handle_focused: self.library.is_cross_search_focused(window, cx),
-            },
-            TextInputFocusState {
-                visible: is_library_tab_input_visible(
-                    self.active_tab == NavTab::Library,
-                    self.library.session.active_tab == LibraryTab::Playlists,
-                ),
-                handle_focused: self.library.is_playlist_new_name_focused(window, cx),
-            },
-            TextInputFocusState {
-                visible: is_library_tab_input_visible(
-                    self.active_tab == NavTab::Library,
-                    self.library.session.active_tab == LibraryTab::Playlists,
-                ),
-                handle_focused: self.library.is_playlist_import_url_focused(window, cx),
-            },
-            TextInputFocusState {
-                visible: is_library_tab_input_visible(
-                    self.active_tab == NavTab::Library,
-                    self.library.session.active_tab == LibraryTab::Playlists,
-                ),
-                handle_focused: self.library.is_playlist_import_name_focused(window, cx),
-            },
-            TextInputFocusState {
-                visible: is_playlist_rename_input_visible(
-                    self.active_tab == NavTab::Library,
-                    self.library.session.active_tab == LibraryTab::Playlists,
-                    self.library
-                        .session
-                        .playlist
-                        .is_renaming_target_existing(&self.library.session.video_actions.playlists),
-                ),
-                handle_focused: self.library.is_playlist_rename_focused(window, cx),
-            },
-        ];
-        states.extend(self.settings.text_input_focus_states(
-            self.active_tab == NavTab::Settings,
-            self.lang,
-            window,
-            cx,
-        ));
+        let mut states = Vec::with_capacity(29);
+        self.visit_text_inputs(|_, input, visible| {
+            states.push(TextInputFocusState {
+                visible,
+                handle_focused: input.read(cx).focus_handle(cx).is_focused(window),
+            });
+        });
         states
     }
 
@@ -513,22 +568,28 @@ impl ShellView {
         has_visible_focused_text_input(&self.text_input_focus_states(window, cx))
     }
 
-    /// 全 `TextInput` の孤立し得る MS-IME 未確定変換範囲のみを解除する（入力文字列は保持）。
+    /// いずれかの `TextInput` が MS-IME 未確定変換中か単一レジストリから判定する。
+    fn has_any_text_input_marked_text(&self, cx: &App) -> bool {
+        let mut marked = false;
+        self.visit_text_inputs(|_, input, _| {
+            if !marked && input.read(cx).has_marked_text() {
+                marked = true;
+            }
+        });
+        marked
+    }
+
+    /// 全 `TextInput` の孤立し得る MS-IME 未確定変換範囲のみを単一レジストリ経由で解除する（入力文字列は保持）。
     pub(super) fn clear_all_text_input_marked_text(&self, cx: &mut Context<Self>) {
-        for input in [
-            &self.play_input,
-            &self.save_playlist_input,
-            &self.bookmark_label_input,
-            self.context_menu.input(),
-        ] {
+        let mut inputs = Vec::with_capacity(29);
+        self.visit_text_inputs(|_, input, _| {
+            inputs.push(input.clone());
+        });
+        for input in inputs {
             if input.read(cx).has_marked_text() {
                 input.update(cx, |i, cx| i.clear_marked_text(cx));
             }
         }
-        self.feed.clear_marked_text(cx);
-        self.search.clear_marked_text(cx);
-        self.library.clear_marked_text(cx);
-        self.settings.clear_marked_text(cx);
     }
 
     /// 可視・非表示を問わずいずれかの `TextInput` の `FocusHandle` がフォーカス中なら `window.blur()` し、
@@ -846,11 +907,7 @@ impl ShellView {
         if matches!(ev.keystroke.key.as_str(), "escape" | "Escape")
             && !consumed_by_dismiss_modal
             && !self.setup_open
-            && !self.context_menu.input().read(cx).has_marked_text()
-            && !self.feed.has_marked_text(cx)
-            && !self.search.has_marked_text(cx)
-            && !self.library.has_marked_text(cx)
-            && !self.settings.has_marked_text(cx)
+            && !self.has_any_text_input_marked_text(cx)
         {
             if self.is_modal_open() {
                 if self.is_update_modal_open() {
@@ -2266,5 +2323,47 @@ impl ShellView {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    /// TIR-02: `TextInputSlotId::all()` に重複がなく、直接 13 スロット + `/settings` 16 スロットの全 29 要素を網羅していることを検証する。
+    #[test]
+    fn tir_02_text_input_slot_id_all_is_unique_and_exhaustive() {
+        let all = TextInputSlotId::all();
+        let unique: HashSet<TextInputSlotId> = all.into_iter().collect();
+        assert_eq!(unique.len(), all.len());
+        assert_eq!(all.len(), 29);
+
+        // `/settings` の全 16 スロットが 1 対 1 で含まれること
+        for s in SettingsTextInputSlot::ALL {
+            assert!(unique.contains(&TextInputSlotId::Settings(s)));
+        }
+
+        // 網羅的 match により新規バリアント追加時の ALL 漏れを検出する
+        for slot in all {
+            let covered = match slot {
+                TextInputSlotId::PlayUrl
+                | TextInputSlotId::SavePlaylistName
+                | TextInputSlotId::BookmarkLabel
+                | TextInputSlotId::ContextMenuNewPlaylist
+                | TextInputSlotId::FeedSubUrl
+                | TextInputSlotId::FeedNewCategory
+                | TextInputSlotId::SearchQuery
+                | TextInputSlotId::LibraryHistorySearch
+                | TextInputSlotId::LibraryCrossSearch
+                | TextInputSlotId::LibraryPlaylistNewName
+                | TextInputSlotId::LibraryPlaylistImportUrl
+                | TextInputSlotId::LibraryPlaylistImportName
+                | TextInputSlotId::LibraryPlaylistRename
+                | TextInputSlotId::Settings(_) => true,
+            };
+            assert!(covered);
+        }
     }
 }
