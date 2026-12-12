@@ -32,140 +32,70 @@ use crate::ytdl::{
     YtdlOptions, YtdlResolver,
 };
 
-/// `observe_property` / `get_property` で扱う観測可能プロパティの単一定義テーブル。
-///
-/// 新規バリアントを追加すると `as_str`・`read_value` の網羅 `match` がコンパイルエラーとなり、
-/// 名前解決と値取得の実装漏れを防ぐ。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ObservableProperty {
-    MpvVersion,
-    TimePos,
-    Duration,
-    Pause,
-    Volume,
-    EofReached,
-    AudioDevice,
-    Speed,
-    PausedForCache,
-    MediaTitle,
-    VideoParams,
-    VideoOutParams,
-    TrackList,
-    Sid,
-    YtdlFormat,
-    AbLoopA,
-    AbLoopB,
-    Fullscreen,
-    WindowMaximized,
-    WindowId,
-    Geometry,
-    Ontop,
-    Border,
-    ToneMapping,
-    HdrComputePeak,
-    Hwdec,
-    FrameDropCount,
+macro_rules! define_observable_properties {
+    ($($variant:ident => $name:literal),+ $(,)?) => {
+        /// `observe_property` / `get_property` で扱う観測可能プロパティの単一定義テーブル。
+        ///
+        /// バリアントと IPC 名を 1 箇所で定義して `ALL`・`as_str`・`from_name` を一括生成し、
+        /// `read_value` の網羅 `match` と合わせて登録漏れ・重複名・値取得漏れをコンパイル時に防ぐ。
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum ObservableProperty {
+            $($variant,)+
+        }
+
+        impl ObservableProperty {
+            /// 全観測可能プロパティの一覧。
+            pub const ALL: &'static [Self] = &[$(Self::$variant,)+];
+
+            /// IPC プロトコル上のプロパティ名を返す。
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)+
+                }
+            }
+
+            /// IPC プロトコル上のプロパティ名から列挙子へ変換する。
+            pub fn from_name(name: &str) -> Option<Self> {
+                match name {
+                    $($name => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+define_observable_properties! {
+    MpvVersion => "mpv-version",
+    TimePos => "time-pos",
+    Duration => "duration",
+    Pause => "pause",
+    Volume => "volume",
+    EofReached => "eof-reached",
+    AudioDevice => "audio-device",
+    Speed => "speed",
+    PausedForCache => "paused-for-cache",
+    MediaTitle => "media-title",
+    VideoParams => "video-params",
+    VideoOutParams => "video-out-params",
+    TrackList => "track-list",
+    Sid => "sid",
+    YtdlFormat => "ytdl-format",
+    AbLoopA => "ab-loop-a",
+    AbLoopB => "ab-loop-b",
+    Fullscreen => "fullscreen",
+    WindowMaximized => "window-maximized",
+    WindowId => "window-id",
+    Geometry => "geometry",
+    Ontop => "ontop",
+    Border => "border",
+    ToneMapping => "tone-mapping",
+    HdrComputePeak => "hdr-compute-peak",
+    Hwdec => "hwdec",
+    FrameDropCount => "frame-drop-count",
 }
 
 impl ObservableProperty {
-    /// 全観測可能プロパティの一覧。
-    pub const ALL: &'static [Self] = &[
-        Self::MpvVersion,
-        Self::TimePos,
-        Self::Duration,
-        Self::Pause,
-        Self::Volume,
-        Self::EofReached,
-        Self::AudioDevice,
-        Self::Speed,
-        Self::PausedForCache,
-        Self::MediaTitle,
-        Self::VideoParams,
-        Self::VideoOutParams,
-        Self::TrackList,
-        Self::Sid,
-        Self::YtdlFormat,
-        Self::AbLoopA,
-        Self::AbLoopB,
-        Self::Fullscreen,
-        Self::WindowMaximized,
-        Self::WindowId,
-        Self::Geometry,
-        Self::Ontop,
-        Self::Border,
-        Self::ToneMapping,
-        Self::HdrComputePeak,
-        Self::Hwdec,
-        Self::FrameDropCount,
-    ];
-
-    /// IPC プロトコル上のプロパティ名を返す。
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::MpvVersion => "mpv-version",
-            Self::TimePos => "time-pos",
-            Self::Duration => "duration",
-            Self::Pause => "pause",
-            Self::Volume => "volume",
-            Self::EofReached => "eof-reached",
-            Self::AudioDevice => "audio-device",
-            Self::Speed => "speed",
-            Self::PausedForCache => "paused-for-cache",
-            Self::MediaTitle => "media-title",
-            Self::VideoParams => "video-params",
-            Self::VideoOutParams => "video-out-params",
-            Self::TrackList => "track-list",
-            Self::Sid => "sid",
-            Self::YtdlFormat => "ytdl-format",
-            Self::AbLoopA => "ab-loop-a",
-            Self::AbLoopB => "ab-loop-b",
-            Self::Fullscreen => "fullscreen",
-            Self::WindowMaximized => "window-maximized",
-            Self::WindowId => "window-id",
-            Self::Geometry => "geometry",
-            Self::Ontop => "ontop",
-            Self::Border => "border",
-            Self::ToneMapping => "tone-mapping",
-            Self::HdrComputePeak => "hdr-compute-peak",
-            Self::Hwdec => "hwdec",
-            Self::FrameDropCount => "frame-drop-count",
-        }
-    }
-
-    /// IPC プロトコル上のプロパティ名から列挙子へ変換する。
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "mpv-version" => Some(Self::MpvVersion),
-            "time-pos" => Some(Self::TimePos),
-            "duration" => Some(Self::Duration),
-            "pause" => Some(Self::Pause),
-            "volume" => Some(Self::Volume),
-            "eof-reached" => Some(Self::EofReached),
-            "audio-device" => Some(Self::AudioDevice),
-            "speed" => Some(Self::Speed),
-            "paused-for-cache" => Some(Self::PausedForCache),
-            "media-title" => Some(Self::MediaTitle),
-            "video-params" => Some(Self::VideoParams),
-            "video-out-params" => Some(Self::VideoOutParams),
-            "track-list" => Some(Self::TrackList),
-            "sid" => Some(Self::Sid),
-            "ytdl-format" => Some(Self::YtdlFormat),
-            "ab-loop-a" => Some(Self::AbLoopA),
-            "ab-loop-b" => Some(Self::AbLoopB),
-            "fullscreen" => Some(Self::Fullscreen),
-            "window-maximized" => Some(Self::WindowMaximized),
-            "window-id" => Some(Self::WindowId),
-            "geometry" => Some(Self::Geometry),
-            "ontop" => Some(Self::Ontop),
-            "border" => Some(Self::Border),
-            "tone-mapping" => Some(Self::ToneMapping),
-            "hdr-compute-peak" => Some(Self::HdrComputePeak),
-            "hwdec" => Some(Self::Hwdec),
-            "frame-drop-count" => Some(Self::FrameDropCount),
-            _ => None,
-        }
-    }
-
     /// セッションの現在状態からこのプロパティの値を読み出す。
     pub fn read_value(self, session: &PlayerSession) -> Option<Value> {
         let core = session.core.lock().expect("session core poisoned");
@@ -2715,6 +2645,7 @@ impl PlayerSession {
         let mut events = Vec::new();
         for (property, value) in notifications {
             let Some(observable) = ObservableProperty::from_name(property) else {
+                debug_assert!(false, "unknown window notification property: {property}");
                 continue;
             };
             let state = self.window_link.window_control_state();

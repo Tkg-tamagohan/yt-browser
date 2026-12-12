@@ -488,11 +488,25 @@ fn db_bad_01_without_attr() {}
                 ".gitignore:3: ディレクトリ除外 `.onnx-cache` が scripts/check_consistency.py の SKIP_DIR_NAMES に未登録",
             ),
             (
+                "gitignore_unregistered_unslashed_dir",
+                {
+                    ".gitignore": "node_modules\n.onnx-cache\n",
+                },
+                ".gitignore:2: ディレクトリ除外 `.onnx-cache` が scripts/check_consistency.py の SKIP_DIR_NAMES に未登録",
+            ),
+            (
                 "gitignore_unregistered_trailing_slash_dir",
                 {
                     ".gitignore": "__pycache__/\n.model-cache/\n",
                 },
-                ".gitignore:2: ディレクトリ除外 `.model-cache` が scripts/check_consistency.py の SKIP_DIR_NAMES に未登録",
+                ".gitignore:2: ディレクトリ除外 `.model-cache/` が scripts/check_consistency.py の SKIP_DIR_NAMES に未登録",
+            ),
+            (
+                "gitignore_unregistered_nested_trailing_slash_dir",
+                {
+                    ".gitignore": "/target\n.cache/onnx/\n",
+                },
+                ".gitignore:2: ディレクトリ除外 `.cache/onnx/` が scripts/check_consistency.py の SKIP_DIR_NAMES に未登録",
             ),
         )
         for case_name, overrides, expected_msg in negative_mutations:
@@ -640,10 +654,14 @@ fn db_bad_01_without_attr() {}
                     ".gitignore": (
                         "# /.commented-cache\n"
                         "!/.negated-cache\n"
+                        ".DS_Store\n"
+                        ".env\n"
                         "/.env.local\n"
                         "/debug.log\n"
                         "*.timestamp-*\n"
+                        "node_modules\n"
                         "/target\n"
+                        "target/subcache/\n"
                         "__pycache__/\n"
                     )
                 },

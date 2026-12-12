@@ -1749,15 +1749,18 @@ def _iter_markdown_bullets(text: str) -> list[tuple[int, str]]:
 
 
 _GITIGNORE_WILDCARD_CHARS = frozenset("*?[]")
+_GITIGNORE_KNOWN_FILES = frozenset({".DS_Store", ".env"})
 
 
-def _extract_gitignore_dir_names(text: str) -> list[tuple[int, str]]:
-    """`.gitignore` から `SKIP_DIR_NAMES` と同期すべきディレクトリ除外名を抽出する。
+def _extract_gitignore_dir_entries(text: str) -> list[tuple[int, str, tuple[str, ...]]]:
+    """`.gitignore` から `SKIP_DIR_NAMES` と同期すべきディレクトリ除外エントリを抽出する。
 
-    コメント、否定パターン、ワイルドカードを含む行を除き、末尾 `/` のディレクトリ指定、
-    または先頭 `/` で拡張子を持たない単一セグメント名を `(1始まりの行番号, ディレクトリ名)` で返す。
+    コメント、否定パターン、ワイルドカードを含む行を除き、次の行を
+    `(1始まりの行番号, 正規化パターン, パス構成要素タプル)` として返す:
+    - 末尾 `/` のディレクトリ指定（複数セグメントや中間ドットも許容）
+    - 末尾 `/` なしの単一セグメント行のうち、既知ファイル名を除き拡張子を持たないエントリ
     """
-    entries: list[tuple[int, str]] = []
+    entries: list[tuple[int, str, tuple[str, ...]]] = []
     for line_no, raw_line in enumerate(text.splitlines(), start=1):
         line = raw_line.strip()
         if not line or line.startswith("#") or line.startswith("!"):
@@ -1765,14 +1768,20 @@ def _extract_gitignore_dir_names(text: str) -> list[tuple[int, str]]:
         if any(ch in _GITIGNORE_WILDCARD_CHARS for ch in line):
             continue
         is_dir_pattern = line.endswith("/")
-        is_root_anchored = line.startswith("/")
-        if not (is_dir_pattern or is_root_anchored):
-            continue
         name = line.strip("/")
-        if not name or "/" in name:
+        if not name:
             continue
-        if is_dir_pattern or PurePosixPath(name).suffix == "":
-            entries.append((line_no, name))
+        if is_dir_pattern:
+            parts = tuple(p for p in PurePosixPath(name).parts if p not in ("", "/"))
+            if parts:
+                entries.append((line_no, line, parts))
+            continue
+        if "/" in name:
+            continue
+        if name in _GITIGNORE_KNOWN_FILES:
+            continue
+        if PurePosixPath(name).suffix == "":
+            entries.append((line_no, name, (name,)))
     return entries
 
 
@@ -1787,8 +1796,9 @@ def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
        および 1 エントリが `INVARIANT_ENTRY_WARN_CHARS` を超える場合の `WARN` 出力。
     4. `AGENTS.md` の存在、サイズ上限（`AGENTS_MD_MAX_BYTES`）、単一箇条書き文字数上限
        （`AGENTS_MD_MAX_BULLET_CHARS`）、およびレビュープロンプト禁止定型文の不在。
-    5. ルート `.gitignore` のディレクトリ除外エントリ（末尾 `/` または先頭 `/` で拡張子と
-       ワイルドカードを持たない単一ディレクトリ名）が `SKIP_DIR_NAMES` にすべて含まれること。
+    5. ルート `.gitignore` のディレクトリ除外エントリ（末尾 `/` のディレクトリ指定、および
+       既知ファイル名を除き拡張子・ワイルドカードを持たない単一セグメント名）がいずれかの
+       パス構成要素で `SKIP_DIR_NAMES` に一致すること。
     """
     f = Findings([])
 
@@ -1955,11 +1965,11 @@ def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
         except UnicodeDecodeError as e:
             f.error(f".gitignore: UTF-8 デコードに失敗（{e}）")
         else:
-            for line_no, dir_name in _extract_gitignore_dir_names(gitignore_text):
+            for line_no, display_name, parts in _extract_gitignore_dir_entries(gitignore_text):
                 checked_gitignore_dirs += 1
-                if dir_name not in SKIP_DIR_NAMES:
+                if not any(part in SKIP_DIR_NAMES for part in parts):
                     f.error(
-                        f".gitignore:{line_no}: ディレクトリ除外 `{dir_name}` が "
+                        f".gitignore:{line_no}: ディレクトリ除外 `{display_name}` が "
                         "scripts/check_consistency.py の SKIP_DIR_NAMES に未登録"
                     )
 
