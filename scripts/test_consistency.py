@@ -1205,13 +1205,14 @@ fn db_bad_01_without_attr() {}
 
     def test_sc06_consistency_package_unified_reexports(self) -> None:
         import rust_cycle_check
-        from _consistency import model, rust_cfg, rust_lex
+        from _consistency import dev_assets, model, rust_cfg, rust_lex
 
         self.assertTrue((model.ROOT / "Cargo.toml").is_file())
         self.assertEqual(cdc.ROOT, model.ROOT)
         self.assertEqual(rust_cycle_check.ROOT, model.ROOT)
         self.assertIs(cdc.Findings, model.Findings)
         self.assertIs(rust_cycle_check.Findings, model.Findings)
+        self.assertIs(cdc.AGENTS_MD_FORBIDDEN_PHRASES, dev_assets.AGENTS_MD_FORBIDDEN_PHRASES)
         self.assertIs(cdc._blank_rust_comments_and_strings, rust_lex._blank_rust_comments_and_strings)
         self.assertIs(
             rust_cycle_check._blank_rust_comments_and_strings,

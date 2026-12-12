@@ -1,7 +1,7 @@
 //! 常時最前面ボーダーレス再生窓のタイトルバーレイアウト、4 ゾーンヒットテスト、
 //! および RGBA8 ラスタライズキャッシュを担う純粋ドメインモジュール。
 //!
-//! 3 層一方向依存（check 19）に従い、`crate::subtitle::shared_system_font` のみを参照し、
+//! 3 層一方向依存（C-07: rust-cycles）に従い、`crate::subtitle::shared_system_font` のみを参照し、
 //! `window` や `render` への逆参照を持たない。
 
 use fontdue::Font;

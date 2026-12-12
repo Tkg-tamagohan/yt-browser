@@ -25,7 +25,7 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
-from _consistency.model import (  # noqa: E402
+from _consistency.model import (  # noqa: E402, F401
     ERROR,
     Findings,
     OK,
@@ -40,7 +40,7 @@ from _consistency.model import (  # noqa: E402
     WARN,
     read_text,
 )
-from _consistency.rust_cfg import (  # noqa: E402
+from _consistency.rust_cfg import (  # noqa: E402, F401
     _CFG_TRUE,
     _cfg_all,
     _cfg_any,
@@ -48,7 +48,7 @@ from _consistency.rust_cfg import (  # noqa: E402
     _eval_cfg_non_test,
     _simplify_cfg_non_test,
 )
-from _consistency.rust_lex import (  # noqa: E402
+from _consistency.rust_lex import (  # noqa: E402, F401
     _RUST_IDENT_RE,
     _RUST_RAW_OR_IDENT_RE,
     _attr_cfg_expr,

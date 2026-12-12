@@ -44,6 +44,7 @@ from _consistency.ci_and_constants import (  # noqa: E402, F401
     derive_extension_id,
 )
 from _consistency.dev_assets import (  # noqa: E402, F401
+    AGENTS_MD_FORBIDDEN_PHRASES,
     AGENTS_MD_MAX_BULLET_CHARS,
     AGENTS_MD_MAX_BYTES,
     INVARIANT_ENTRY_WARN_CHARS,

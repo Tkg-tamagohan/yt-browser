@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import xml.etree.ElementTree as ET
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 from .model import DOCS_DIR, Findings, OK, ROOT, SCRIPTS_DIR, iter_files, read_text
 
