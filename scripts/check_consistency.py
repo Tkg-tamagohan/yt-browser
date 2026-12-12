@@ -20,7 +20,7 @@ consistency ジョブ）の双方から実行できる。
     14. 残存 Markdown のリンク切れ検証
     18. テキスト健全性（U+FFFD・競合マーカー）と JSON/XML 構文
     19. Rust モジュールの循環依存と下位共有層からの逆参照（rust_cycle_check.py へ分離）
-    20. 開発資産および不変条件の整合（.devin/skills・scripts/README.md・.agents/invariants.json・AGENTS.md）
+    20. 開発資産および不変条件の整合（.devin/skills・scripts/README.md・.agents/invariants.json・AGENTS.md・.gitignore）
 
 見出しへの anchor は節番号ではなく見出し語で行い、節の採番が変わっても
 追従できるようにする。
@@ -35,7 +35,7 @@ import re
 import sys
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
@@ -1748,6 +1748,34 @@ def _iter_markdown_bullets(text: str) -> list[tuple[int, str]]:
     return bullets
 
 
+_GITIGNORE_WILDCARD_CHARS = frozenset("*?[]")
+
+
+def _extract_gitignore_dir_names(text: str) -> list[tuple[int, str]]:
+    """`.gitignore` から `SKIP_DIR_NAMES` と同期すべきディレクトリ除外名を抽出する。
+
+    コメント、否定パターン、ワイルドカードを含む行を除き、末尾 `/` のディレクトリ指定、
+    または先頭 `/` で拡張子を持たない単一セグメント名を `(1始まりの行番号, ディレクトリ名)` で返す。
+    """
+    entries: list[tuple[int, str]] = []
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith("!"):
+            continue
+        if any(ch in _GITIGNORE_WILDCARD_CHARS for ch in line):
+            continue
+        is_dir_pattern = line.endswith("/")
+        is_root_anchored = line.startswith("/")
+        if not (is_dir_pattern or is_root_anchored):
+            continue
+        name = line.strip("/")
+        if not name or "/" in name:
+            continue
+        if is_dir_pattern or PurePosixPath(name).suffix == "":
+            entries.append((line_no, name))
+    return entries
+
+
 def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
     """開発資産と恒久不変条件の整合を検証する（check 20）。
 
@@ -1759,6 +1787,8 @@ def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
        および 1 エントリが `INVARIANT_ENTRY_WARN_CHARS` を超える場合の `WARN` 出力。
     4. `AGENTS.md` の存在、サイズ上限（`AGENTS_MD_MAX_BYTES`）、単一箇条書き文字数上限
        （`AGENTS_MD_MAX_BULLET_CHARS`）、およびレビュープロンプト禁止定型文の不在。
+    5. ルート `.gitignore` のディレクトリ除外エントリ（末尾 `/` または先頭 `/` で拡張子と
+       ワイルドカードを持たない単一ディレクトリ名）が `SKIP_DIR_NAMES` にすべて含まれること。
     """
     f = Findings([])
 
@@ -1914,12 +1944,32 @@ def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
                         "（詳細不変条件は .agents/invariants.json 側へ分離してください）"
                     )
 
+    # 5. .gitignore のディレクトリ除外エントリ ↔ SKIP_DIR_NAMES の整合
+    gitignore_path = root / ".gitignore"
+    checked_gitignore_dirs = 0
+    if not gitignore_path.is_file():
+        f.error(".gitignore が見つからない")
+    else:
+        try:
+            gitignore_text = read_text(gitignore_path)
+        except UnicodeDecodeError as e:
+            f.error(f".gitignore: UTF-8 デコードに失敗（{e}）")
+        else:
+            for line_no, dir_name in _extract_gitignore_dir_names(gitignore_text):
+                checked_gitignore_dirs += 1
+                if dir_name not in SKIP_DIR_NAMES:
+                    f.error(
+                        f".gitignore:{line_no}: ディレクトリ除外 `{dir_name}` が "
+                        "scripts/check_consistency.py の SKIP_DIR_NAMES に未登録"
+                    )
+
     if f.worst() != ERROR:
         f.ok(
             f"スキル {len(skill_files)} 件（参照 {checked_skill_refs} 件）・"
             f"scripts 一覧 {len(actual_scripts)} 件・"
             f"invariants {checked_invariants} 件・"
-            f"AGENTS.md ({agents_bytes} B) が整合"
+            f"AGENTS.md ({agents_bytes} B)・"
+            f".gitignore 除外 {checked_gitignore_dirs} 件が整合"
         )
     return f
 
