@@ -97,7 +97,7 @@ impl ShellView {
     pub(super) fn updater_apply(&mut self, cx: &mut Context<Self>) {
         let Some(update) = self.app_update.begin_apply(
             self.settings.saving,
-            self.settings.mgmt.ops_busy,
+            self.settings.mgmt.ops_busy.is_active(),
             self.settings.mgmt.ops_dialog_open,
             self.is_settings_modal_open(),
         ) else {
@@ -177,7 +177,7 @@ impl ShellView {
         };
         let apply_disabled = !self.app_update.can_apply_update(
             self.settings.saving,
-            self.settings.mgmt.ops_busy,
+            self.settings.mgmt.ops_busy.is_active(),
             self.settings.mgmt.ops_dialog_open,
             self.is_settings_modal_open(),
         );

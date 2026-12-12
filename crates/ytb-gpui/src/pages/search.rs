@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use gpui::{
-    div, prelude::*, px, AnyElement, App, Entity, Focusable, IntoElement, SharedString,
+    div, prelude::*, px, AnyElement, App, Entity, IntoElement, SharedString,
     UniformListScrollHandle, Window,
 };
 use ytb_core::model::{SearchPage, SearchResult, VideoRef};
@@ -282,26 +282,6 @@ impl SearchPageState {
             true
         } else {
             false
-        }
-    }
-
-    /// `/search` 画面内の検索語入力欄がフォーカス中か。
-    pub fn is_any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
-        self.query_input
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window)
-    }
-
-    /// `/search` 画面内の検索語入力欄が IME 未確定文字を保持中か。
-    pub fn has_marked_text(&self, cx: &App) -> bool {
-        self.query_input.read(cx).has_marked_text()
-    }
-
-    /// `/search` 画面内の検索語入力欄に残る MS-IME 未確定範囲のみを解除する（入力文字列は保持）。
-    pub fn clear_marked_text(&self, cx: &mut App) {
-        if self.query_input.read(cx).has_marked_text() {
-            self.query_input.update(cx, |i, cx| i.clear_marked_text(cx));
         }
     }
 

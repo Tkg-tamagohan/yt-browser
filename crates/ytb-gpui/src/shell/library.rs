@@ -15,6 +15,7 @@ use crate::components::video_context_menu::{
 };
 use crate::components::virtual_list::virtual_list;
 use crate::i18n::{t, t_fmt};
+use crate::logic::async_guard::{GenerationToken, InFlightPermit};
 use crate::logic::feed::{
     ordered_prefetch_indices, prefetch_window_for_visible, DEFAULT_PREFETCH_VISIBLE_COUNT,
 };
@@ -329,7 +330,7 @@ impl ShellView {
     /// `/library` の行アクション状態（お気に入り ID・プレイリスト一覧・あとで見る ID）を同期する。
     pub(super) fn refresh_library_video_actions(&mut self, cx: &mut Context<Self>) {
         let seq = self.library.session.video_actions.begin_load();
-        let lists_req_before = self.library.session.playlist.lists_req;
+        let lists_req_before = self.library.session.playlist.lists_req.current();
         let db = self.db.clone();
         let rt = self.rt_handle.clone();
         cx.spawn(async move |this, cx| {
@@ -337,8 +338,12 @@ impl ShellView {
             if let Ok(Ok((fav_ids, playlists, wl_ids))) = res {
                 let _ = this.update(cx, |view, cx| {
                     // プレイリスト一覧の先行取得応答が削除・並べ替え後の状態を巻き戻さないよう世代検査する
-                    let can_replace_playlists = view.library.session.playlist.lists_req
-                        == lists_req_before
+                    let can_replace_playlists = view
+                        .library
+                        .session
+                        .playlist
+                        .lists_req
+                        .is_current(lists_req_before)
                         && !view.library.session.playlist.list_reorder_busy;
                     let playlists_to_apply = if can_replace_playlists {
                         playlists.clone()
@@ -401,7 +406,7 @@ impl ShellView {
 
     fn spawn_library_history_initial(
         &mut self,
-        req: u64,
+        req: GenerationToken,
         query: String,
         debounce: bool,
         same_filter: bool,
@@ -417,7 +422,9 @@ impl ShellView {
                     })
                     .await;
                 let still_current = this
-                    .update(cx, |view, _| view.library.session.history_req == req)
+                    .update(cx, |view, _| {
+                        view.library.session.history_req.is_current(req)
+                    })
                     .unwrap_or(false);
                 if !still_current {
                     return;
@@ -550,14 +557,14 @@ impl ShellView {
     }
 
     fn library_remove_history(&mut self, video_id: String, cx: &mut Context<Self>) {
-        if !self
+        let Some(permit) = self
             .library
             .session
             .history_in_flight
-            .insert(video_id.clone())
-        {
+            .try_acquire(video_id.clone())
+        else {
             return;
-        }
+        };
         let db = self.db.clone();
         let rt = self.rt_handle.clone();
         let vid_req = video_id.clone();
@@ -568,7 +575,7 @@ impl ShellView {
                 .spawn(async move { workflow::library::history_remove(&vid_req, &db).await })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.library.session.history_in_flight.remove(&video_id);
+                permit.release();
                 match res {
                     Ok(Ok(removed_snapshot)) => {
                         let was_loading_initial = view.library.session.history_loading;
@@ -637,9 +644,14 @@ impl ShellView {
 
     pub(super) fn restore_history(&mut self, entry: WatchHistory, cx: &mut Context<Self>) {
         let vid = entry.video_id.clone();
-        if !self.library.session.history_in_flight.insert(vid.clone()) {
+        let Some(permit) = self
+            .library
+            .session
+            .history_in_flight
+            .try_acquire(vid.clone())
+        else {
             return;
-        }
+        };
         let db = self.db.clone();
         let rt = self.rt_handle.clone();
         cx.notify();
@@ -648,7 +660,7 @@ impl ShellView {
                 .spawn(async move { workflow::library::history_restore(entry, &db).await })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.library.session.history_in_flight.remove(&vid);
+                permit.release();
                 match res {
                     Ok(Ok(())) => {
                         view.library
@@ -734,7 +746,7 @@ impl ShellView {
                         }
                     }
                     Ok(Err(e)) => {
-                        if view.library.session.favorites_req == req {
+                        if view.library.session.favorites_req.is_current(req) {
                             let msg = e.to_string();
                             view.push_toast(
                                 t_fmt(view.lang, "library.failed", &[("message", &msg)]),
@@ -744,7 +756,7 @@ impl ShellView {
                         }
                     }
                     Err(e) => {
-                        if view.library.session.favorites_req == req {
+                        if view.library.session.favorites_req.is_current(req) {
                             let msg = e.to_string();
                             view.push_toast(
                                 t_fmt(view.lang, "library.failed", &[("message", &msg)]),
@@ -816,7 +828,7 @@ impl ShellView {
                         }
                     }
                     Ok(Err(e)) => {
-                        if view.library.session.watch_later_req == req {
+                        if view.library.session.watch_later_req.is_current(req) {
                             let msg = e.to_string();
                             view.push_toast(
                                 t_fmt(view.lang, "library.failed", &[("message", &msg)]),
@@ -826,7 +838,7 @@ impl ShellView {
                         }
                     }
                     Err(e) => {
-                        if view.library.session.watch_later_req == req {
+                        if view.library.session.watch_later_req.is_current(req) {
                             let msg = e.to_string();
                             view.push_toast(
                                 t_fmt(view.lang, "library.failed", &[("message", &msg)]),
@@ -910,7 +922,7 @@ impl ShellView {
 
     fn spawn_library_search(
         &mut self,
-        req: u64,
+        req: GenerationToken,
         query: String,
         debounce: bool,
         same_filter: bool,
@@ -926,7 +938,9 @@ impl ShellView {
                     })
                     .await;
                 let still_current = this
-                    .update(cx, |view, _| view.library.session.search_req == req)
+                    .update(cx, |view, _| {
+                        view.library.session.search_req.is_current(req)
+                    })
                     .unwrap_or(false);
                 if !still_current {
                     return;
@@ -1309,9 +1323,7 @@ impl ShellView {
             self.library_refresh_search_now(cx);
         }
         if self.library.session.playlist.selected_id == Some(playlist_id) {
-            self.library.session.playlist.items_req =
-                self.library.session.playlist.items_req.wrapping_add(1);
-            let req = self.library.session.playlist.items_req;
+            let req = self.library.session.playlist.items_req.issue();
             let db = self.db.clone();
             let rt = self.rt_handle.clone();
             cx.spawn(async move |this, cx| {
@@ -1735,7 +1747,7 @@ impl ShellView {
             cx.notify();
             return;
         }
-        let edit_gen = self.library.session.playlist.renaming_edit_gen;
+        let edit_gen = self.library.session.playlist.renaming_edit_gen.current();
         self.library.session.playlist.renaming_submitting = true;
         cx.notify();
 
@@ -1750,7 +1762,12 @@ impl ShellView {
                 .await;
             let _ = this.update(cx, |view, cx| {
                 let same_session = view.library.session.playlist.renaming_id == Some(playlist_id)
-                    && view.library.session.playlist.renaming_edit_gen == edit_gen;
+                    && view
+                        .library
+                        .session
+                        .playlist
+                        .renaming_edit_gen
+                        .is_current(edit_gen);
                 if same_session {
                     view.library.session.playlist.renaming_submitting = false;
                 }
@@ -1803,15 +1820,15 @@ impl ShellView {
     }
 
     pub(super) fn library_playlist_delete(&mut self, playlist_id: i64, cx: &mut Context<Self>) {
-        if !self
+        let Some(permit) = self
             .library
             .session
             .playlist
             .deleting_playlist_ids
-            .insert(playlist_id)
-        {
+            .try_acquire(playlist_id)
+        else {
             return;
-        }
+        };
         cx.notify();
 
         let db = self.db.clone();
@@ -1821,11 +1838,7 @@ impl ShellView {
                 .spawn(async move { workflow::playlist::playlist_delete(playlist_id, &db).await })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.library
-                    .session
-                    .playlist
-                    .deleting_playlist_ids
-                    .remove(&playlist_id);
+                permit.release();
                 match res {
                     Ok(Ok(())) => {
                         // 対象プレイリストのキューを消滅させる（FR-26）
@@ -2098,9 +2111,7 @@ impl ShellView {
                             .session
                             .playlist
                             .sync_reload_page_limit(added_count);
-                        view.library.session.playlist.items_req =
-                            view.library.session.playlist.items_req.wrapping_add(1);
-                        let req = view.library.session.playlist.items_req;
+                        let req = view.library.session.playlist.items_req.issue();
                         view.library.session.playlist.sync_reloading = true;
                         let db_reload = view.db.clone();
                         let rt_reload = view.rt_handle.clone();
@@ -2471,9 +2482,7 @@ impl ShellView {
     }
 
     fn refetch_full_playlist_items(&mut self, pl_id: i64, cx: &mut Context<Self>) {
-        self.library.session.playlist.items_req =
-            self.library.session.playlist.items_req.wrapping_add(1);
-        let req = self.library.session.playlist.items_req;
+        let req = self.library.session.playlist.items_req.issue();
         let db = self.db.clone();
         let rt = self.rt_handle.clone();
         cx.spawn(async move |this, cx| {
@@ -2543,9 +2552,7 @@ impl ShellView {
             cx.notify();
             return;
         }
-        self.library.session.playlist.items_req =
-            self.library.session.playlist.items_req.wrapping_add(1);
-        let req = self.library.session.playlist.items_req;
+        let req = self.library.session.playlist.items_req.issue();
         let done_key = match op {
             BulkPlaylistOp::SortByPublished => "library.playlist.sorted",
             BulkPlaylistOp::Reverse => "library.playlist.reversed",
@@ -2643,10 +2650,15 @@ impl ShellView {
         let Some(pl_id) = self.library.session.playlist.selected_id else {
             return;
         };
-        if self.library.session.playlist.play_queue_busy {
+        let Some(permit) = self
+            .library
+            .session
+            .playlist
+            .play_queue_busy
+            .try_acquire(())
+        else {
             return;
-        }
-        self.library.session.playlist.play_queue_busy = true;
+        };
         cx.notify();
 
         if let Some((all_req, tail_pos)) =
@@ -2668,14 +2680,14 @@ impl ShellView {
                             .playlist
                             .apply_ensure_all_items(all_req, pl_id, tail_items)
                         {
-                            view.launch_playlist_queue_from(pl_id, index, cx);
+                            view.launch_playlist_queue_from(pl_id, index, permit, cx);
                         } else {
-                            view.library.session.playlist.play_queue_busy = false;
+                            permit.release();
                             cx.notify();
                         }
                     }
                     Ok(Err(e)) => {
-                        view.library.session.playlist.play_queue_busy = false;
+                        permit.release();
                         let msg = e.to_string();
                         view.push_toast(
                             t_fmt(view.lang, "library.failed", &[("message", &msg)]),
@@ -2685,7 +2697,7 @@ impl ShellView {
                         cx.notify();
                     }
                     Err(e) => {
-                        view.library.session.playlist.play_queue_busy = false;
+                        permit.release();
                         let msg = e.to_string();
                         view.push_toast(
                             t_fmt(view.lang, "library.failed", &[("message", &msg)]),
@@ -2698,19 +2710,25 @@ impl ShellView {
             })
             .detach();
         } else {
-            self.launch_playlist_queue_from(pl_id, index, cx);
+            self.launch_playlist_queue_from(pl_id, index, permit, cx);
         }
     }
 
-    fn launch_playlist_queue_from(&mut self, pl_id: i64, index: usize, cx: &mut Context<Self>) {
+    fn launch_playlist_queue_from(
+        &mut self,
+        pl_id: i64,
+        index: usize,
+        permit: InFlightPermit<()>,
+        cx: &mut Context<Self>,
+    ) {
         if self.library.session.playlist.selected_id != Some(pl_id) {
-            self.library.session.playlist.play_queue_busy = false;
+            permit.release();
             cx.notify();
             return;
         }
         let items = self.library.session.playlist.items.clone();
         let Some(target) = items.get(index) else {
-            self.library.session.playlist.play_queue_busy = false;
+            permit.release();
             cx.notify();
             return;
         };
@@ -2753,7 +2771,7 @@ impl ShellView {
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.library.session.playlist.play_queue_busy = false;
+                permit.release();
                 match res {
                     Ok(Ok(instance_id)) => {
                         if view
@@ -2836,15 +2854,15 @@ impl ShellView {
             return;
         }
         let key = (pl_id, vid.clone());
-        if !self
+        let Some(permit) = self
             .library
             .session
             .playlist
             .item_mut_in_flight
-            .insert(key.clone())
-        {
+            .try_acquire(key.clone())
+        else {
             return;
-        }
+        };
         cx.notify();
 
         let fallback_pos = entry.position;
@@ -2855,11 +2873,7 @@ impl ShellView {
                 .spawn(async move { workflow::playlist::playlist_remove(pl_id, &vid, &db).await })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.library
-                    .session
-                    .playlist
-                    .item_mut_in_flight
-                    .remove(&key);
+                permit.release();
                 match res {
                     Ok(Ok(removed)) => {
                         let removed_pos =
@@ -2948,15 +2962,15 @@ impl ShellView {
         cx: &mut Context<Self>,
     ) {
         let key = (playlist_id, entry.video_id.clone());
-        if !self
+        let Some(permit) = self
             .library
             .session
             .playlist
             .item_mut_in_flight
-            .insert(key.clone())
-        {
+            .try_acquire(key.clone())
+        else {
             return;
-        }
+        };
         cx.notify();
 
         let snapshot_before = self.library.session.playlist.lists_snapshot_seq;
@@ -2977,11 +2991,7 @@ impl ShellView {
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.library
-                    .session
-                    .playlist
-                    .item_mut_in_flight
-                    .remove(&key);
+                permit.release();
                 match res {
                     Ok(Ok(restored)) => {
                         let outcome = view.library.session.playlist.apply_restored_item_local(

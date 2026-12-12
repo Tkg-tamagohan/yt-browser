@@ -9,8 +9,8 @@ use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    div, prelude::*, px, rgb, AnyElement, App, ClickEvent, Entity, Focusable, FontWeight,
-    IntoElement, MouseButton, ScrollHandle, SharedString, UniformListScrollHandle, Window,
+    div, prelude::*, px, rgb, AnyElement, App, ClickEvent, Entity, FontWeight, IntoElement,
+    MouseButton, ScrollHandle, SharedString, UniformListScrollHandle, Window,
 };
 use ytb_core::model::{Category, Channel, FeedCursor, FeedFilter, FeedItem, VideoRef};
 
@@ -549,32 +549,6 @@ impl FeedPageState {
                 FeedDisplayRow::ChannelHeader { .. } | FeedDisplayRow::LoadMore => None,
             })
             .collect()
-    }
-
-    /// `/feed` 画面内のいずれかの `TextInput` がフォーカス中か。
-    pub fn is_any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
-        self.sub_input.read(cx).focus_handle(cx).is_focused(window)
-            || self
-                .new_cat_input
-                .read(cx)
-                .focus_handle(cx)
-                .is_focused(window)
-    }
-
-    /// `/feed` 画面内の `TextInput` が IME 未確定文字を保持中か。
-    pub fn has_marked_text(&self, cx: &App) -> bool {
-        self.sub_input.read(cx).has_marked_text() || self.new_cat_input.read(cx).has_marked_text()
-    }
-
-    /// `/feed` 画面内の `TextInput` に残る MS-IME 未確定範囲のみを解除する（入力文字列は保持）。
-    pub fn clear_marked_text(&self, cx: &mut App) {
-        if self.sub_input.read(cx).has_marked_text() {
-            self.sub_input.update(cx, |i, cx| i.clear_marked_text(cx));
-        }
-        if self.new_cat_input.read(cx).has_marked_text() {
-            self.new_cat_input
-                .update(cx, |i, cx| i.clear_marked_text(cx));
-        }
     }
 
     /// テーマ・言語変更を `/feed` 内の入力欄へ反映する。

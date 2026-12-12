@@ -3,7 +3,7 @@
 //!
 //! 兄弟モジュールへの依存を持たず、`i18n` と `ytb_core::model` のみへ依存する。
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,6 +13,7 @@ use ytb_core::model::{
 };
 
 use crate::i18n::{t, Language};
+use crate::logic::async_guard::{GenerationToken, InFlightTracker, RequestGeneration};
 
 /// NG フィルタ対象一覧（`ytb_core::model::FILTER_TARGETS` と同一）。
 pub const FILTER_TARGETS: &[&str] = CORE_FILTER_TARGETS;
@@ -302,12 +303,19 @@ pub fn can_cancel_settings_ops_confirm(ops_busy: bool, settings_saving: bool) ->
 }
 
 /// `settings_save` の逐次書込ループや完了反映を継続してよいか、インポート世代の一致で判定する。
-pub fn should_continue_settings_save(captured_import_gen: u64, current_import_gen: u64) -> bool {
-    captured_import_gen == current_import_gen
+pub fn should_continue_settings_save(
+    captured_import_gen: GenerationToken,
+    current_import_gen: RequestGeneration,
+) -> bool {
+    current_import_gen.is_current(captured_import_gen)
 }
 
 /// `filter_add` 成功時に新規行を `id` 昇順で即時反映する（削除飛行中の ID は挿入しない）。
-pub fn upsert_filter_sorted(filters: &mut Vec<Filter>, added: Filter, removing_ids: &HashSet<i64>) {
+pub fn upsert_filter_sorted(
+    filters: &mut Vec<Filter>,
+    added: Filter,
+    removing_ids: &InFlightTracker<i64>,
+) {
     if removing_ids.contains(&added.id) {
         return;
     }
@@ -322,7 +330,7 @@ pub fn upsert_filter_sorted(filters: &mut Vec<Filter>, added: Filter, removing_i
 /// `filter_list` 取得結果から現在削除飛行中の ID を除外して返す（連続削除中の一時復活を防止）。
 pub fn apply_filter_list_excluding_removing(
     mut fetched: Vec<Filter>,
-    removing_ids: &HashSet<i64>,
+    removing_ids: &InFlightTracker<i64>,
 ) -> Vec<Filter> {
     fetched.retain(|f| !removing_ids.contains(&f.id));
     fetched
@@ -331,7 +339,7 @@ pub fn apply_filter_list_excluding_removing(
 /// `blocked_channels` 取得結果から現在解除飛行中のチャンネル ID を除外して返す。
 pub fn apply_blocked_list_excluding_unblocking(
     mut fetched: Vec<BlockedChannel>,
-    unblocking_ids: &HashSet<String>,
+    unblocking_ids: &InFlightTracker<String>,
 ) -> Vec<BlockedChannel> {
     fetched.retain(|b| !unblocking_ids.contains(&b.channel_id));
     fetched
@@ -526,9 +534,13 @@ mod tests {
         assert!(!can_start_settings_ops(false, true, false));
         assert!(!can_start_settings_ops(false, false, true));
 
-        assert!(should_continue_settings_save(0, 0));
-        assert!(should_continue_settings_save(5, 5));
-        assert!(!should_continue_settings_save(5, 6));
+        let mut import_gen = RequestGeneration::new();
+        let g0 = import_gen.current();
+        assert!(should_continue_settings_save(g0, import_gen));
+        let g1 = import_gen.issue();
+        assert!(should_continue_settings_save(g1, import_gen));
+        import_gen.invalidate();
+        assert!(!should_continue_settings_save(g1, import_gen));
     }
 
     /// SM-09: `filters` / `blocked` の追加・削除・再取得並走時の昇順即時挿入と削除飛行中除外を検証する。
@@ -538,7 +550,8 @@ mod tests {
             mk_filter(1, "chat_text", "literal", "a"),
             mk_filter(5, "chat_author", "literal", "u5"),
         ];
-        let mut removing = HashSet::from([3i64]);
+        let mut removing: InFlightTracker<i64> = InFlightTracker::new();
+        let _rm3 = removing.try_acquire(3).expect("acquire 3");
 
         // 削除飛行中の ID=3 は挿入されず、ID=2 は昇順位置へ即時挿入される
         upsert_filter_sorted(
@@ -557,7 +570,7 @@ mod tests {
         );
 
         // 先行読取結果に削除飛行中 ID=3 や ID=5 が含まれていても除外される
-        removing.insert(5);
+        let _rm5 = removing.try_acquire(5).expect("acquire 5");
         let reconciled = apply_filter_list_excluding_removing(
             vec![
                 mk_filter(1, "chat_text", "literal", "a"),
@@ -573,7 +586,10 @@ mod tests {
         );
 
         // ブロック解除飛行中のチャンネルも再取得結果から除外される
-        let unblocking = HashSet::from(["UC_RM".to_string()]);
+        let mut unblocking: InFlightTracker<String> = InFlightTracker::new();
+        let _ub = unblocking
+            .try_acquire("UC_RM".to_string())
+            .expect("acquire UC_RM");
         let blocked = apply_blocked_list_excluding_unblocking(
             vec![
                 BlockedChannel {

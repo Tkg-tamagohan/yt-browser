@@ -3,6 +3,7 @@
 //! 兄弟サブモジュール間の相互参照を持たず、`i18n` と `ytb_core` の型のみに依存する。
 
 pub mod ab;
+pub mod async_guard;
 pub mod bookmark;
 pub mod chat;
 pub mod context_menu;
