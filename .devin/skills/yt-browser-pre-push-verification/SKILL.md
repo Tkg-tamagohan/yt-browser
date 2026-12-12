@@ -9,7 +9,7 @@ description: yt-browser で push・PR 作成・CI 赤対応・自己レビュー
 
 `.github/workflows/ci.yml` は二層 CI 構成をとる。`pull_request`（第 1 層）では `changes` ジョブ（`scripts/ci_changes.py`）が変更ファイルとクレート逆依存から 6 フラグ（`run_rustfmt`・`run_rust`・`run_windows`・`run_windows_gpui`・`run_windows_signing`・`run_player`）を判定して必要なジョブ・スコープのみ実行し、`push`（`main`）・`merge_group`・`workflow_dispatch`・差分取得不能時（第 2 層統合ゲート）では全 6 フラグ `true` のフルスイートを実行する。必須チェック `CI`（`ci-status`）が全ジョブ結果を集約する。
 
-- `consistency`（常時実行）: `python3 -W error -m py_compile scripts/*.py`、
+- `consistency`（常時実行）: `python3 -W error -m py_compile scripts/*.py scripts/_test_support/*.py`、
   `python3 -W error -m unittest discover -s scripts -p "test_*.py" -v`、
   `python3 scripts/check_consistency.py`、
   `python3 scripts/bump_version.py --check`、
@@ -35,7 +35,7 @@ python scripts/ci_changes.py --local-base origin/main --full --run
 
 ### 個別切り分け用の手動実行手順（PowerShell 5.1 向け）
 
-- PowerShell 5.1 は外部コマンド引数中のワイルドカードを展開しないため、`py_compile` は `python -W error -m py_compile (Get-ChildItem scripts\*.py).FullName` として展開済みパスを渡す。
+- PowerShell 5.1 は外部コマンド引数中のワイルドカードを展開しないため、`py_compile` は `python -W error -m py_compile (Get-ChildItem -Recurse scripts\*.py).FullName` として展開済みパスを渡す。
 - `scripts\test_windows_signing_ci.ps1` は Windows SDK（`C:\Program Files (x86)\Windows Kits\10\bin` 配下の `*\x64\signtool.exe`）を要求し、見つからない環境では失敗する。
 
 ```powershell
@@ -45,7 +45,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings; if ($LASTEXITCOD
 cargo test --workspace --locked; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File 'scripts\test_windows_signing_ci.ps1'; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 node --test extension/shared.test.js; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-python -W error -m py_compile (Get-ChildItem scripts\*.py).FullName; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+python -W error -m py_compile (Get-ChildItem -Recurse scripts\*.py).FullName; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 python -W error -m unittest discover -s scripts -p "test_*.py" -v; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 python scripts/check_consistency.py; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 python scripts/bump_version.py --check

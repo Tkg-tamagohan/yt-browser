@@ -536,7 +536,7 @@ def build_local_verification_plan(
     py_env = {"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
     scripts_dir = repo_root / "scripts"
     py_scripts = (
-        sorted(p.relative_to(repo_root).as_posix() for p in scripts_dir.glob("*.py"))
+        sorted(p.relative_to(repo_root).as_posix() for p in scripts_dir.rglob("*.py"))
         if scripts_dir.is_dir()
         else []
     )
@@ -549,7 +549,7 @@ def build_local_verification_plan(
     steps: list[VerificationStep] = [
         VerificationStep(
             name="consistency:py_compile",
-            display_command="python -W error -m py_compile scripts/*.py",
+            display_command="python -W error -m py_compile scripts/*.py scripts/_test_support/*.py",
             argv=py_compile_argv,
             env_overrides=py_env,
         ),

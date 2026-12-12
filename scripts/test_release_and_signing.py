@@ -1,0 +1,729 @@
+#!/usr/bin/env python3
+"""バージョン更新・リリース検証・Windows 署名契約・FFmpeg 取得の単体テスト。
+
+テスト ID:
+  SC-03: bump_version の整合検査・タグ照合・ロールバック
+  SC-04: make_latest_json の正常生成と異常系
+  SC-05: verify_release の配布成果物・拡張 zip 検証
+  SC-10: release.yml / ci.yml と Windows 署名・NSIS・minisign 契約
+  SC-13: download_ffmpeg のキャッシュキー生成・LGPL 構成検査
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import bump_version  # noqa: E402
+import download_ffmpeg  # noqa: E402
+import make_latest_json  # noqa: E402
+import verify_release  # noqa: E402
+from _test_support import (  # noqa: E402
+    REPO_ROOT,
+    _create_temp_version_repo,
+    _create_valid_dist,
+    _write_text,
+)
+
+
+class TestBumpAndReleaseScripts(unittest.TestCase):
+    """SC-03〜SC-05: bump_version / make_latest_json / verify_release の単体テスト。"""
+
+    def test_sc03_bump_version_check_expect_tag_and_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _create_temp_version_repo(
+                root,
+                {
+                    "core_toml": "0.14.0",
+                    "gpui_toml": "0.14.0",
+                    "player_toml": "0.14.0",
+                    "core_lock": "0.14.0",
+                    "gpui_lock": "0.14.0",
+                    "player_lock": "0.14.0",
+                    "ext": "0.14.0",
+                },
+            )
+            with redirect_stdout(io.StringIO()):
+                actual = bump_version.check_versions(expect_tag="v0.14.0", root=root)
+            self.assertEqual(actual, "0.14.0")
+
+            # タグ不一致および不正形式は SystemExit
+            with redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    bump_version.check_versions(expect_tag="v0.15.0", root=root)
+                with self.assertRaises(SystemExit):
+                    bump_version.check_versions(expect_tag="0.14.0", root=root)
+
+            # 改行コード（Cargo.toml を CRLF に設定）を壊さず全箇所更新できること
+            toml_path = root / "crates/ytb-gpui/Cargo.toml"
+            _write_text(toml_path, toml_path.read_text(encoding="utf-8"), newline="\r\n")
+            with redirect_stdout(io.StringIO()):
+                bump_version.bump("0.15.0", root=root, use_cargo=False)
+                self.assertEqual(
+                    bump_version.check_versions(expect_tag="v0.15.0", root=root),
+                    "0.15.0",
+                )
+            self.assertIn(b"\r\n", toml_path.read_bytes())
+
+            # 途中ファイルに version 行が無い場合はロールバックされること
+            _write_text(root / "extension/manifest.json", '{"manifest_version": 3}\n')
+            with self.assertRaises(SystemExit):
+                bump_version.bump("0.16.0", root=root, use_cargo=False)
+            self.assertIn('version = "0.15.0"', toml_path.read_text(encoding="utf-8"))
+
+    def test_sc04_make_latest_json(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dist = Path(td)
+            (dist / "yt-browser 1.2.3_x64-setup.exe").write_bytes(b"exe")
+            _write_text(dist / "yt-browser 1.2.3_x64-setup.exe.sig", " sig-win \n")
+
+            manifest = make_latest_json.build_manifest(
+                "org/repo", "v1.2.3", dist, pub_date="2026-05-01T12:00:00Z"
+            )
+            self.assertEqual(manifest["version"], "1.2.3")
+            self.assertEqual(manifest["pub_date"], "2026-05-01T12:00:00Z")
+            self.assertEqual(list(manifest["platforms"].keys()), ["windows-x86_64"])
+            self.assertEqual(
+                manifest["platforms"]["windows-x86_64"],
+                {
+                    "signature": "sig-win",
+                    "url": "https://github.com/org/repo/releases/download/v1.2.3/yt-browser%201.2.3_x64-setup.exe",
+                },
+            )
+
+            # 署名欠落・空署名・複数バンドルは失敗する
+            (dist / "yt-browser 1.2.3_x64-setup.exe.sig").unlink()
+            with self.assertRaises(SystemExit):
+                make_latest_json.build_manifest("org/repo", "v1.2.3", dist)
+
+            _write_text(dist / "yt-browser 1.2.3_x64-setup.exe.sig", "   \n")
+            with self.assertRaises(SystemExit):
+                make_latest_json.build_manifest("org/repo", "v1.2.3", dist)
+
+            _write_text(dist / "yt-browser 1.2.3_x64-setup.exe.sig", "ok\n")
+            (dist / "extra-setup.exe").write_bytes(b"dup")
+            with self.assertRaises(SystemExit):
+                make_latest_json.build_manifest("org/repo", "v1.2.3", dist)
+
+    def test_sc05_verify_release(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dist = Path(td)
+            _create_valid_dist(dist)
+            verify_release.verify_dist("owner/yt-browser", "v1.2.3", dist)
+
+            # .sig / .msi / 廃止済み Linux 形式 (.AppImage/.deb/.rpm) の残存で失敗
+            for bad_name in ("foo.sig", "app.msi", "yt-browser.AppImage", "yt-browser.deb", "yt-browser.rpm"):
+                bad_file = dist / bad_name
+                bad_file.write_bytes(b"forbidden")
+                with self.assertRaises(SystemExit, msg=f"{bad_name} が拒否されなかった"):
+                    verify_release.verify_dist("owner/yt-browser", "v1.2.3", dist)
+                bad_file.unlink()
+
+            # 拡張 zip へのテスト混入で失敗
+            _create_valid_dist(
+                dist / "bad_zip",
+                extra_ext_files={"shared.test.js": "test('x', () => {});\n"},
+            )
+            with self.assertRaises(SystemExit):
+                verify_release.verify_dist("owner/yt-browser", "v1.2.3", dist / "bad_zip")
+
+            # latest.json の version とタグの不一致で失敗
+            with self.assertRaises(SystemExit):
+                verify_release.verify_dist("owner/yt-browser", "v9.9.9", dist)
+
+
+class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
+    """SC-10: release.yml / ci.yml と Windows 署名 PowerShell スクリプト群の契約を検証する。"""
+
+    @staticmethod
+    def _extract_powershell_run_blocks(workflow_text: str) -> list[str]:
+        """`shell: powershell` を持つステップから `run:` 本文一覧を抽出する（キー順序非依存）。"""
+        lines = workflow_text.splitlines()
+        blocks: list[str] = []
+        i = 0
+        while i < len(lines):
+            raw = lines[i]
+            stripped = raw.lstrip(" ")
+            if stripped.startswith("- "):
+                item_indent = len(raw) - len(stripped)
+                # このリスト項目に属する行範囲を集める
+                step_lines = [raw]
+                j = i + 1
+                while j < len(lines):
+                    nxt = lines[j]
+                    nxt_stripped = nxt.lstrip(" ")
+                    if nxt_stripped and not nxt_stripped.startswith("#"):
+                        nxt_indent = len(nxt) - len(nxt_stripped)
+                        if nxt_indent < item_indent or (
+                            nxt_indent == item_indent and nxt_stripped.startswith("- ")
+                        ):
+                            break
+                    step_lines.append(nxt)
+                    j += 1
+
+                # ステップ直下のキーインデント（`- key:` の場合は item_indent + 2）
+                key_indent = item_indent + 2
+                has_powershell_shell = False
+                step_runs: list[str] = []
+                idx = 0
+                while idx < len(step_lines):
+                    cur = step_lines[idx]
+                    if idx == 0:
+                        # `- name: ...` や `- shell: powershell` の先頭行
+                        cur_key = cur[item_indent + 2 :].strip()
+                        cur_key_indent = key_indent
+                    else:
+                        cur_stripped = cur.lstrip(" ")
+                        if not cur_stripped or cur_stripped.startswith("#"):
+                            idx += 1
+                            continue
+                        cur_key_indent = len(cur) - len(cur_stripped)
+                        cur_key = cur_stripped.strip()
+
+                    if cur_key_indent == key_indent:
+                        key_no_comment = re.split(r"\s+#", cur_key, maxsplit=1)[0].strip()
+                        if key_no_comment == "shell: powershell":
+                            has_powershell_shell = True
+                        elif cur_key.startswith("run:"):
+                            after = cur_key[len("run:") :].strip()
+                            after_no_comment = re.split(r"\s+#", after, maxsplit=1)[0].strip()
+                            if re.fullmatch(r"[|>](?:[+-]?\d*|\d*[+-]?)", after_no_comment):
+                                body_lines: list[str] = []
+                                k = idx + 1
+                                while k < len(step_lines):
+                                    b = step_lines[k]
+                                    if b.strip() == "":
+                                        body_lines.append("")
+                                        k += 1
+                                        continue
+                                    b_indent = len(b) - len(b.lstrip(" "))
+                                    if b_indent <= cur_key_indent:
+                                        break
+                                    body_lines.append(b)
+                                    k += 1
+                                step_runs.append("\n".join(body_lines))
+                                idx = k
+                                continue
+                            step_runs.append(after)
+                    idx += 1
+
+                if has_powershell_shell:
+                    blocks.extend(step_runs)
+                i = j
+                continue
+            i += 1
+        return blocks
+
+    def test_sc10_release_and_ci_signing_security_contract(self) -> None:
+        release_yml = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        ci_yml = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+
+        ps_files = {
+            name: (SCRIPTS_DIR / name).read_bytes()
+            for name in (
+                "sign_windows.ps1",
+                "sign_minisign.ps1",
+                "verify_windows_signature.ps1",
+                "build_and_sign_windows.ps1",
+                "cleanup_windows_signing.ps1",
+                "test_windows_signing_ci.ps1",
+            )
+        }
+        ps_texts = {name: raw.decode("utf-8-sig") for name, raw in ps_files.items()}
+
+        # 1. release.yml に pull_request トリガーが存在しないこと（コメント除く）
+        on_section = release_yml.split("permissions:", 1)[0]
+        on_non_comment = "\n".join(
+            line for line in on_section.splitlines() if not line.lstrip().startswith("#")
+        )
+        self.assertNotIn("pull_request", on_non_comment)
+
+        # 2. ci.yml がコード署名 Secrets を一切参照しないこと
+        self.assertNotIn("CODE_SIGN_PFX_BASE64", ci_yml)
+        self.assertNotIn("CODE_SIGN_PFX_PASSWORD", ci_yml)
+        self.assertIn("scripts\\test_windows_signing_ci.ps1", ci_yml)
+
+        # 3. release.yml の必須セキュリティ要件（SHA 固定・dry_run 鍵分離・原子的アップロード・Secrets 検査・PR ガード・always 掃除・release 制限・外部 .ps1 呼び出し）
+        for token in (
+            "CODE_SIGN_PFX_BASE64",
+            "CODE_SIGN_PFX_PASSWORD",
+            "github.event_name != 'pull_request'",
+            "if: always() && runner.os == 'Windows'",
+            "if: github.event_name == 'push'",
+            "scripts\\build_and_sign_windows.ps1",
+            "scripts\\cleanup_windows_signing.ps1",
+            "ref: ${{ github.sha }}",
+            "git rev-parse --verify HEAD",
+            "ref: ${{ needs.preflight.outputs.source_sha }}",
+            "needs: [preflight, build]",
+            "dry_run:",
+            "type: boolean",
+            "default: true",
+            "-DryRun",
+            'gh release upload "$TAG_NAME" --clobber -- dist/latest.json',
+        ):
+            self.assertIn(token, release_yml)
+        self.assertNotIn('gh release upload "$TAG_NAME" --clobber -- dist/*', release_yml)
+
+        # 4. 全 workflow の shell: powershell run: ブロックが ASCII のみであること
+        # （GitHub Actions は BOM なしで一時 .ps1 を生成し PowerShell 5.1 が CP1252 誤読するため）
+        for wf_name, wf_text in (("release.yml", release_yml), ("ci.yml", ci_yml)):
+            blocks = self._extract_powershell_run_blocks(wf_text)
+            self.assertGreaterEqual(len(blocks), 1, wf_name)
+            for idx, block in enumerate(blocks):
+                non_ascii = [ch for ch in block if ord(ch) > 127]
+                self.assertEqual(
+                    non_ascii,
+                    [],
+                    f"{wf_name} の shell: powershell run ブロック #{idx} に非 ASCII 文字が含まれています: {non_ascii[:5]}",
+                )
+
+        # 4b. 抽出ヘルパが run: 先行や行末コメント付きブロックスカラも見落とさないこと
+        synthetic_wf = (
+            "jobs:\n"
+            "  w:\n"
+            "    steps:\n"
+            "      - name: Reversed order with inline comments\n"
+            "        run: |  # inline script\n"
+            "          Write-Host '日本語'\n"
+            "        shell: powershell  # win\n"
+        )
+        synthetic_blocks = self._extract_powershell_run_blocks(synthetic_wf)
+        self.assertEqual(len(synthetic_blocks), 1)
+        self.assertIn("日本語", synthetic_blocks[0])
+
+        # 5. 全 Windows 署名 PowerShell スクリプトが UTF-8 BOM 付き・5.1 互換（#Requires -Version 5.1 あり・&& なし）であること
+        for name, raw in ps_files.items():
+            self.assertTrue(raw.startswith(b"\xef\xbb\xbf"), f"{name} に UTF-8 BOM がありません")
+            body = ps_texts[name]
+            self.assertIn("#Requires -Version 5.1", body, name)
+            self.assertNotIn("&&", body, name)
+
+        # 6. 分離先スクリプト群のセキュリティ・監査・SHA-256 検証契約
+        build_ps1 = ps_texts["build_and_sign_windows.ps1"]
+        for token in (
+            "try {",
+            "} finally {",
+            "EphemeralKeySet",
+            "CODE_SIGN_CLEANUP_THUMBPRINTS",
+            "CODE_SIGN_AUDIT_DIR",
+            "CODE_SIGN_CAPTURE_DIR",
+            "scripts\\sign_windows.ps1",
+            "scripts\\sign_minisign.ps1",
+            "scripts\\verify_windows_signature.ps1",
+            "scripts\\prepare_windows_licenses.py",
+            "installer\\yt-browser.nsi",
+            "-AuditDir",
+            "[switch]$DryRun",
+            "New-DryRunSigningMaterial",
+            "cargo build --release --locked -p ytb-gpui --bin yt-browser",
+            "cargo build --release --locked -p ytb-player --bin ytb-player",
+            "/DPLAYER_EXE=",
+            "/DFFMPEG_BIN_DIR=",
+            "/DLICENSES_DIR=",
+        ):
+            self.assertIn(token, build_ps1, f"build_and_sign_windows.ps1 に {token} がありません")
+
+        minisign_ps1 = ps_texts["sign_minisign.ps1"]
+        for token in (
+            "MINISIGN_ZIP_SHA256",
+            "MINISIGN_EXE_SHA256",
+            "-CommandType Application",
+            "-RedirectStandardInput",
+            "Remove-SecretFile",
+            "} finally {",
+            "TAURI_SIGNING_PRIVATE_KEY",
+        ):
+            self.assertIn(token, minisign_ps1, f"sign_minisign.ps1 に {token} がありません")
+
+        nsi_raw = (REPO_ROOT / "installer" / "yt-browser.nsi").read_bytes()
+        self.assertTrue(nsi_raw.startswith(b"\xef\xbb\xbf"), "installer/yt-browser.nsi に UTF-8 BOM がありません")
+        nsi_text = nsi_raw.decode("utf-8-sig")
+        for token in (
+            "RequestExecutionLevel user",
+            "$LOCALAPPDATA\\${APP_NAME}",
+            "!uninstfinalize",
+            "' = 0",
+            "SetOverwrite try",
+            "Function .onInstFailed",
+            '"/UPDATE"',
+            '"/P"',
+            "MUI_PAGE_CUSTOMFUNCTION_PRE DirectoryPagePre",
+            "Function DirectoryPagePre",
+            "SetAutoClose true",
+            '"/R"',
+            "QuietUninstallString",
+            'WriteUninstaller "$INSTDIR\\uninstall.exe"',
+            'Abort "Failed to write uninstall.exe to $INSTDIR."',
+            'Section "Uninstall"',
+            'PLAYER_EXE_NAME "ytb-player.exe"',
+            "FFMPEG_BIN_DIR",
+            "LICENSES_DIR",
+            "avcodec-63.dll",
+            "avformat-63.dll",
+            "avutil-61.dll",
+            "swresample-7.dll",
+            "swscale-10.dll",
+            "LGPL-3.0.txt",
+            "GPL-3.0.txt",
+            "FFMPEG-NOTICE.txt",
+            "THIRD-PARTY-LICENSES.txt",
+            'CheckFileUnlockedIfExists "uninstall.exe"',
+        ):
+            self.assertIn(token, nsi_text, f"installer/yt-browser.nsi に {token} がありません")
+        uninstall_sec = nsi_text.split('Section "Uninstall"', 1)[1]
+        self.assertNotIn("RMDir /r", uninstall_sec)
+        self.assertNotIn("$APPDATA", uninstall_sec)
+        self.assertIn("FileOpen", uninstall_sec)
+        self.assertIn('Abort "Failed to delete ${APP_EXE_NAME}', uninstall_sec)
+        self.assertIn('UnDeleteAndVerify "${PLAYER_EXE_NAME}"', uninstall_sec)
+        self.assertIn('UnDeleteAndVerify "${FFMPEG_AVCODEC_DLL}"', uninstall_sec)
+        self.assertIn('RMDir "$INSTDIR\\licenses"', uninstall_sec)
+
+        # WriteUninstaller エラー判定およびレジストリ書込より後で .bak 削除と $HadBackup リセットを行う順序契約
+        install_sec = nsi_text.split('Section "Install"', 1)[1].split("SectionEnd", 1)[0]
+        uninst_abort_marker = 'Abort "Failed to write uninstall.exe to $INSTDIR."'
+        reg_marker = 'WriteRegDWORD HKCU "${UNINSTALL_REG_KEY}" "EstimatedSize"'
+        self.assertIn(uninst_abort_marker, install_sec)
+        self.assertIn(reg_marker, install_sec)
+        uninst_abort_idx = install_sec.index(uninst_abort_marker)
+        reg_idx = install_sec.index(reg_marker)
+        self.assertLess(uninst_abort_idx, reg_idx)
+        between_overwrite_and_uninst = install_sec.split("SetOverwrite on", 1)[1].split(
+            'WriteUninstaller "$INSTDIR\\uninstall.exe"', 1
+        )[0]
+        self.assertNotIn('Delete "$INSTDIR\\${APP_EXE_NAME}.bak"', between_overwrite_and_uninst)
+        self.assertNotIn('Delete "$INSTDIR\\${PLAYER_EXE_NAME}.bak"', between_overwrite_and_uninst)
+        self.assertNotIn('StrCpy $HadBackup "0"', between_overwrite_and_uninst)
+        after_reg = install_sec[reg_idx:]
+        self.assertRegex(
+            after_reg,
+            r'(?s)\$\{If\}\s+\$HadBackup\s+==\s+"1".*?Delete\s+"\$INSTDIR\\\$\{APP_EXE_NAME\}\.bak".*?Delete\s+"\$INSTDIR\\\$\{PLAYER_EXE_NAME\}\.bak".*?Delete\s+"\$INSTDIR\\\$\{FFMPEG_AVCODEC_DLL\}\.bak".*?WriteRegDWORD\s+HKCU\s+"\$\{UNINSTALL_REG_KEY\}"\s+"EstimatedSize"\s+"\$0".*?StrCpy\s+\$HadBackup\s+"0"\s+\$\{EndIf\}',
+            msg="EstimatedSize 書き込み後に全同梱物の .bak 削除・EstimatedSize 再算出・$HadBackup リセットが並んでいること",
+        )
+
+        # PRG-002: CheckAllRuntimeFilesUnlocked の uninstall.exe 包含、BackupExistingFile 先頭の孤立 .bak 削除、
+        # および BackupExistingFile / WriteBundledFile / WriteUninstaller の全 Abort 直前ロールバック契約
+        check_unlocked_match = re.search(
+            r"(?s)!macro\s+CheckAllRuntimeFilesUnlocked\b(.*?)!macroend", nsi_text
+        )
+        self.assertIsNotNone(check_unlocked_match)
+        assert check_unlocked_match is not None
+        self.assertIn(
+            '!insertmacro CheckFileUnlockedIfExists "uninstall.exe"',
+            check_unlocked_match.group(1),
+        )
+
+        backup_macro_match = re.search(
+            r"(?s)!macro\s+BackupExistingFile\b[^\n]*\n(.*?)!macroend", nsi_text
+        )
+        self.assertIsNotNone(backup_macro_match)
+        assert backup_macro_match is not None
+        backup_body = backup_macro_match.group(1)
+        backup_code_lines = [
+            ln.strip()
+            for ln in backup_body.splitlines()
+            if ln.strip() and not ln.strip().startswith(";")
+        ]
+        self.assertEqual(
+            backup_code_lines[0],
+            'Delete "$INSTDIR\\${REL_PATH}.bak"',
+            "BackupExistingFile 先頭で孤立 .bak を無条件削除すること",
+        )
+        self.assertRegex(
+            backup_body,
+            r'(?s)Delete\s+"\$INSTDIR\\\$\{REL_PATH\}\.bak".*?\$\{If\}\s+\$\{FileExists\}\s+"\$INSTDIR\\\$\{REL_PATH\}\.bak"\s+!insertmacro\s+RollbackAllBundledFiles\s+Abort\b',
+        )
+        self.assertRegex(
+            backup_body,
+            r'(?s)Rename\s+"\$INSTDIR\\\$\{REL_PATH\}"\s+"\$INSTDIR\\\$\{REL_PATH\}\.bak".*?\$\{If\}\s+\$\{Errors\}\s+!insertmacro\s+RollbackAllBundledFiles\s+Abort\b',
+        )
+
+        write_macro_match = re.search(
+            r"(?s)!macro\s+WriteBundledFile\b[^\n]*\n(.*?)!macroend", nsi_text
+        )
+        self.assertIsNotNone(write_macro_match)
+        assert write_macro_match is not None
+        self.assertRegex(
+            write_macro_match.group(1),
+            r"(?s)\$\{If\}\s+\$\{Errors\}\s+!insertmacro\s+RollbackAllBundledFiles\s+Abort\b",
+        )
+        self.assertRegex(
+            install_sec,
+            r'(?s)WriteUninstaller\s+"\$INSTDIR\\uninstall\.exe".*?\$\{If\}\s+\$\{Errors\}\s+!insertmacro\s+RollbackAllBundledFiles\s+Abort\s+"Failed to write uninstall\.exe to \$INSTDIR\."',
+        )
+
+        for token in (
+            "node --test extension/shared.test.js",
+            "choco install nsis",
+            "scripts/download_ffmpeg.py",
+            "LIBCLANG_PATH",
+            "ilammy/msvc-dev-cmd@v1",
+            "verify-dry-run:",
+            'endswith(".AppImage")',
+            'endswith(".deb")',
+            'endswith(".rpm")',
+        ):
+            self.assertIn(token, release_yml, f"release.yml に {token} がありません")
+        verify_dry_run_sec = release_yml.split("verify-dry-run:", 1)[1]
+        self.assertNotIn("gh release", verify_dry_run_sec)
+        self.assertNotIn("contents: write", verify_dry_run_sec)
+
+        verify_ps1 = ps_texts["verify_windows_signature.ps1"]
+        self.assertIn("Hash of file \\(sha256\\)", verify_ps1)
+        self.assertNotIn("Hash Algorithm", verify_ps1)
+        self.assertIn("$AuditDir", verify_ps1)
+        self.assertIn("appCapturedPaths", verify_ps1)
+        self.assertIn("playerCapturedPaths", verify_ps1)
+        self.assertIn("uninstallerCapturedPaths", verify_ps1)
+        self.assertIn("^(av|sw).+\\.dll$", verify_ps1)
+
+        sign_ps1 = ps_texts["sign_windows.ps1"]
+        for token in ("captureKind", "'app'", "'player'", "'uninstaller'", "'setup'"):
+            self.assertIn(token, sign_ps1, f"sign_windows.ps1 に {token} がありません")
+
+        # sign_windows.ps1 の監査キャプチャ経由で検証される $appExe / $playerExe を $verifyTargets へ直接含めないこと
+        verify_targets_matches = re.findall(
+            r"^\s*\$verifyTargets\s*=\s*(.+)$",
+            build_ps1,
+            re.MULTILINE,
+        )
+        self.assertEqual(len(verify_targets_matches), 1)
+        self.assertIn("$nsisExes", verify_targets_matches[0])
+        self.assertNotIn("$appExe", verify_targets_matches[0])
+        self.assertNotIn("$playerExe", verify_targets_matches[0])
+
+        cleanup_ps1 = ps_texts["cleanup_windows_signing.ps1"]
+        self.assertIn("CODE_SIGN_CLEANUP_THUMBPRINTS", cleanup_ps1)
+
+        test_ps1 = ps_texts["test_windows_signing_ci.ps1"]
+        self.assertIn("$global:LASTEXITCODE = 0", test_ps1)
+        self.assertIn("function global:Import-PfxCertificate", test_ps1)
+        self.assertIn("WIN-SIGN-13", test_ps1)
+
+    def test_sc10_prepare_windows_licenses_bundle(self) -> None:
+        """SC-10: prepare_windows_licenses.py が LGPLv3/GPLv3/Notice/Third-Party 一式を生成し GPL ビルドや DLL 欠落を拒否すること。"""
+        import prepare_windows_licenses
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            ffmpeg = root / "ffmpeg"
+            out_dir = root / "out"
+            _write_text(repo / "LICENSE", "MIT License\nCopyright (c) 2026 Tkg-tamagohan\n")
+            _write_text(
+                repo / "installer/licenses/GPL-3.0.txt",
+                "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n",
+            )
+            _write_text(
+                ffmpeg / "LICENSE.txt",
+                "GNU LESSER GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n",
+            )
+            for dll in prepare_windows_licenses.REQUIRED_FFMPEG_DLLS:
+                (ffmpeg / "bin").mkdir(parents=True, exist_ok=True)
+                (ffmpeg / "bin" / dll).write_bytes(b"MZstub")
+            manifest = {
+                "ffmpeg_series": "9.1",
+                "release_tag": "autobuild-2026-12-02-15-56",
+                "asset_url": "https://example.invalid/ffmpeg.zip",
+                "sha256": "a" * 64,
+                "lgpl_version": "LGPLv3",
+                "configuration": "--enable-shared --enable-version3 --disable-static",
+                "version_line": "ffmpeg version n9.1-7-gb19b76de55-20261202",
+            }
+            _write_text(ffmpeg / "ytb-ffmpeg-manifest.json", json.dumps(manifest))
+            meta = {
+                "packages": [
+                    {
+                        "id": "ytb-core 0.15.1",
+                        "name": "ytb-core",
+                        "version": "0.15.1",
+                        "license": None,
+                        "source": None,
+                        "dependencies": [{"name": "windows", "kind": None}],
+                    },
+                    {
+                        "id": "ytb-player 0.15.1",
+                        "name": "ytb-player",
+                        "version": "0.15.1",
+                        "license": "MIT",
+                        "source": None,
+                        "dependencies": [{"name": "ffmpeg-next", "kind": None}],
+                    },
+                    {
+                        "id": "ffmpeg-next 9.1.0",
+                        "name": "ffmpeg-next",
+                        "version": "9.1.0",
+                        "license": "WTFPL",
+                        "source": "registry+https://github.com/rust-lang/crates.io-index",
+                        "repository": "https://github.com/zmwangx/rust-ffmpeg",
+                        "dependencies": [],
+                    },
+                    {
+                        "id": "windows 0.61.3",
+                        "name": "windows",
+                        "version": "0.61.3",
+                        "license": "MIT OR Apache-2.0",
+                        "source": "registry+https://github.com/rust-lang/crates.io-index",
+                        "repository": "https://github.com/microsoft/windows-rs",
+                        "dependencies": [],
+                    },
+                    {
+                        "id": "windows 0.62.2",
+                        "name": "windows",
+                        "version": "0.62.2",
+                        "license": "MIT OR Apache-2.0",
+                        "source": "registry+https://github.com/rust-lang/crates.io-index",
+                        "repository": "https://github.com/microsoft/windows-rs",
+                        "dependencies": [],
+                    },
+                    {
+                        "id": "ring 0.17.14",
+                        "name": "ring",
+                        "version": "0.17.14",
+                        "license": None,
+                        "license_file": r"C:\Users\builder\.cargo\registry\src\index.crates.io-abc\ring-0.17.14\LICENSE",
+                        "source": "registry+https://github.com/rust-lang/crates.io-index",
+                        "repository": "https://github.com/briansmith/ring",
+                        "dependencies": [],
+                    },
+                ],
+                "resolve": {
+                    "nodes": [
+                        {
+                            "id": "ytb-core 0.15.1",
+                            "deps": [
+                                {"pkg": "windows 0.61.3", "dep_kinds": [{"kind": None}]},
+                            ],
+                        },
+                        {
+                            "id": "ytb-player 0.15.1",
+                            "deps": [
+                                {"pkg": "ffmpeg-next 9.1.0", "dep_kinds": [{"kind": None}]},
+                            ],
+                        },
+                    ]
+                },
+            }
+            meta_path = root / "cargo-metadata.json"
+            _write_text(meta_path, json.dumps(meta))
+
+            written = prepare_windows_licenses.prepare_licenses(
+                repo_root=repo,
+                ffmpeg_dir=ffmpeg,
+                output_dir=out_dir,
+                metadata_json=meta_path,
+            )
+            self.assertEqual(
+                [p.name for p in written],
+                list(prepare_windows_licenses.EXPECTED_LICENSE_FILES),
+            )
+            notice = (out_dir / "FFMPEG-NOTICE.txt").read_text(encoding="utf-8")
+            self.assertIn("autobuild-2026-12-02-15-56", notice)
+            self.assertIn("avcodec-63.dll", notice)
+            self.assertIn("GPL-3.0.txt", notice)
+            tp = (out_dir / "THIRD-PARTY-LICENSES.txt").read_text(encoding="utf-8")
+            self.assertIn("- ytb-core 0.15.1 | MIT", tp)
+            self.assertNotIn("| None", tp)
+            self.assertIn("ring 0.17.14 | SEE LICENSE IN LICENSE", tp)
+            self.assertNotIn("C:\\Users\\builder", tp)
+            direct_sec = tp.split("Direct External Dependencies", 1)[1].split(
+                "All Resolved Third-Party Rust Crates", 1
+            )[0]
+            self.assertIn("ffmpeg-next 9.1.0", direct_sec)
+            self.assertIn("windows 0.61.3", direct_sec)
+            self.assertNotIn("windows 0.62.2", direct_sec)
+            all_sec = tp.split("All Resolved Third-Party Rust Crates", 1)[1]
+            self.assertIn("windows 0.62.2", all_sec)
+
+            # GPL 有効マニフェストは拒否する
+            bad_manifest = dict(manifest, configuration="--enable-shared --enable-gpl")
+            _write_text(ffmpeg / "ytb-ffmpeg-manifest.json", json.dumps(bad_manifest))
+            with self.assertRaises(RuntimeError):
+                prepare_windows_licenses.prepare_licenses(repo, ffmpeg, out_dir, meta_path)
+
+            # 必須 DLL 欠落は拒否する
+            _write_text(ffmpeg / "ytb-ffmpeg-manifest.json", json.dumps(manifest))
+            (ffmpeg / "bin" / "swscale-10.dll").unlink()
+            with self.assertRaises(RuntimeError):
+                prepare_windows_licenses.prepare_licenses(repo, ffmpeg, out_dir, meta_path)
+
+
+class TestDownloadFfmpeg(unittest.TestCase):
+    """SC-13: download_ffmpeg のキャッシュキー生成・LGPL 構成検査。"""
+
+    def test_sc13_cache_key_and_inspect_ffmpeg(self) -> None:
+        from unittest import mock
+
+        win_key = download_ffmpeg.cache_key("windows")
+        lin_key = download_ffmpeg.cache_key("linux")
+        self.assertIn("windows", win_key)
+        self.assertIn(download_ffmpeg.TAG, win_key)
+        self.assertIn(download_ffmpeg.ASSETS["windows"]["sha256"][:16], win_key)
+        self.assertIn("linux", lin_key)
+        self.assertNotEqual(win_key, lin_key)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "bin").mkdir()
+            (root / "lib").mkdir()
+            if download_ffmpeg.host_key() == "windows":
+                (root / "bin" / "avcodec-63.dll").write_bytes(b"dll")
+            else:
+                (root / "lib" / "libavcodec.so.63").write_bytes(b"so")
+
+            def _mock_version(cfg: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.CompletedProcess(
+                    ["ffmpeg"],
+                    0,
+                    stdout=f"ffmpeg version n9.1\nconfiguration: {cfg}\n",
+                    stderr="",
+                )
+
+            # LGPLv3 (--enable-version3 + --enable-shared) は受理し lgpl_version=LGPLv3 を記録
+            with mock.patch.object(
+                download_ffmpeg.subprocess,
+                "run",
+                return_value=_mock_version("--enable-version3 --enable-shared"),
+            ):
+                info_v3 = download_ffmpeg.inspect_ffmpeg(root)
+            self.assertEqual(info_v3["lgpl_version"], "LGPLv3")
+
+            # LGPLv2.1+ (--enable-shared のみ) は lgpl_version=LGPLv2.1+ を記録
+            with mock.patch.object(
+                download_ffmpeg.subprocess,
+                "run",
+                return_value=_mock_version("--enable-shared"),
+            ):
+                info_v2 = download_ffmpeg.inspect_ffmpeg(root)
+            self.assertEqual(info_v2["lgpl_version"], "LGPLv2.1+")
+
+            # --enable-gpl / --enable-nonfree / --enable-shared 欠落は拒否
+            for bad_cfg in (
+                "--enable-gpl --enable-shared",
+                "--enable-nonfree --enable-shared",
+                "--enable-version3 --disable-shared",
+            ):
+                with self.subTest(bad_cfg=bad_cfg):
+                    with mock.patch.object(
+                        download_ffmpeg.subprocess,
+                        "run",
+                        return_value=_mock_version(bad_cfg),
+                    ):
+                        with self.assertRaises(RuntimeError):
+                            download_ffmpeg.inspect_ffmpeg(root)
+
+if __name__ == "__main__":
+    unittest.main()

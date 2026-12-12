@@ -19,7 +19,11 @@
 | `build_local_native.ps1` | ローカル端末特化（`-C target-cpu=native`・`release-local`・任意 PGO）で `ytb-gpui` / `ytb-player` をビルドする補助スクリプト（PowerShell 5.1） |
 | `cleanup_windows_signing.ps1` | `release.yml` の保険クリーンアップ（一時領域と証明書ストア掃討、PowerShell 5.1） |
 | `test_windows_signing_ci.ps1` | `ci.yml` の Windows 署名補助スクリプト群テスト（構文・BOM・正常/異常系、PowerShell 5.1） |
-| `test_scripts.py` | 上記スクリプト群の `unittest` 単体テスト（CI の consistency / windows ジョブで実行） |
+| `test_ci_changes.py` | `ci_changes.py`・ワークフロー・不変条件契約の `unittest` 単体テスト（CI の consistency / windows ジョブで実行） |
+| `test_release_and_signing.py` | バージョン更新・リリース検証・Windows 署名契約・FFmpeg 取得の `unittest` 単体テスト |
+| `test_consistency.py` | `check_consistency.py`（check 19 以外）の `unittest` 単体テスト |
+| `test_rust_cycle_check.py` | `rust_cycle_check.py`（check 19）の `unittest` 単体テスト |
+| `test_bench_baseline.py` | `bench_baseline.py` の `unittest` 単体テスト |
 | `bench_baseline.py` | GPUI リリースバイナリの定量指標（M1〜M7）ベースライン計測ハーネス（`YB_PERF_LOG=1` 対応） |
 | `download_ffmpeg.py` | `ytb-player` 向け FFmpeg 9.1 LGPL 共有ビルドの固定 URL・SHA-256 取得・LGPL 構成検査と CI キャッシュキー出力 |
 | `prepare_windows_licenses.py` | Windows NSIS インストーラの `$INSTDIR\licenses\` 同梱文書一式（MIT・LGPLv3・GPLv3・FFmpeg 構成とソース案内・サードパーティ一覧）生成 |
