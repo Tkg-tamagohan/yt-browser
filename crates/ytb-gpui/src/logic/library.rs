@@ -3,9 +3,11 @@
 //! 兄弟サブモジュールへの依存を持たず、`i18n` と `ytb_core::model` のみへ依存する。
 
 use std::collections::HashSet;
+use std::ops::Range;
 
 use ytb_core::model::{
-    FavoriteEntry, LibrarySearchItem, LibrarySource, VideoRef, WatchHistory, WatchLaterEntry,
+    FavoriteEntry, LibrarySearchItem, LibrarySource, Playlist, VideoRef, WatchHistory,
+    WatchLaterEntry,
 };
 
 use crate::i18n::{t, t_fmt, Language};
@@ -271,6 +273,112 @@ pub fn video_ref_from_library_search(it: &LibrarySearchItem) -> VideoRef {
     }
 }
 
+/// 履歴検索入力変更時にデバウンス待機すべきか（空白のみ・空文字は即時クリア読込）。
+pub fn should_debounce_history_query(query: &str) -> bool {
+    !query.trim().is_empty()
+}
+
+/// お気に入り一覧から指定 `video_id` の `VideoRef` を解決する（未見時は最小 `VideoRef` フォールバック）。
+pub fn resolve_favorite_video_ref(favorites: &[FavoriteEntry], video_id: String) -> VideoRef {
+    favorites
+        .iter()
+        .find(|f| f.video_id == video_id)
+        .map(video_ref_from_favorite)
+        .unwrap_or(VideoRef {
+            video_id,
+            title: String::new(),
+            channel_id: None,
+            channel_title: None,
+            thumbnail_url: None,
+        })
+}
+
+/// あとで見る一覧から指定 `video_id` の `VideoRef` を解決する（未見時は最小 `VideoRef` フォールバック）。
+pub fn resolve_watch_later_video_ref(
+    watch_later: &[WatchLaterEntry],
+    video_id: String,
+) -> VideoRef {
+    watch_later
+        .iter()
+        .find(|w| w.video_id == video_id)
+        .map(video_ref_from_watch_later)
+        .unwrap_or(VideoRef {
+            video_id,
+            title: String::new(),
+            channel_id: None,
+            channel_title: None,
+            thumbnail_url: None,
+        })
+}
+
+/// 一覧の件数・アンカー・可視件数からクランプ済み可視インデックス範囲を返す（空一覧は `None`）。
+pub fn clamped_library_visible_range(
+    len: usize,
+    anchor: usize,
+    visible_count: usize,
+) -> Option<Range<usize>> {
+    if len == 0 {
+        return None;
+    }
+    let clamped_anchor = anchor.min(len - 1);
+    let vis_count = visible_count.max(1);
+    Some(clamped_anchor..clamped_anchor.saturating_add(vis_count).min(len))
+}
+
+/// インポート時の任意プレイリスト名入力を正規化する（空白のみは `None`）。
+pub fn normalize_optional_playlist_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// プレイリスト一覧に同一 ID がまだ無い場合のみ末尾へ追加したスナップショットを返す。
+pub fn append_playlist_if_absent(playlists: &[Playlist], created: Playlist) -> Vec<Playlist> {
+    let mut next = playlists.to_vec();
+    if !next.iter().any(|p| p.id == created.id) {
+        next.push(created);
+    }
+    next
+}
+
+/// プレイリスト一覧内の該当 ID 要素を更新済みスナップショットへ差し替える。
+pub fn replace_playlist_in_snapshot(playlists: &[Playlist], updated: &Playlist) -> Vec<Playlist> {
+    let mut next = playlists.to_vec();
+    for p in &mut next {
+        if p.id == updated.id {
+            *p = updated.clone();
+        }
+    }
+    next
+}
+
+/// プレイリスト一覧内の該当 ID の `synced_at` のみをフォールバック更新したスナップショットを返す。
+pub fn update_playlist_synced_at_in_snapshot(
+    playlists: &[Playlist],
+    playlist_id: i64,
+    synced_at: Option<&str>,
+) -> Vec<Playlist> {
+    let mut next = playlists.to_vec();
+    for p in &mut next {
+        if p.id == playlist_id {
+            p.synced_at = synced_at.map(str::to_string);
+        }
+    }
+    next
+}
+
+/// プレイリスト一覧から指定 ID の表示名を解決する（未見時は空文字列）。
+pub fn find_playlist_name(playlists: &[Playlist], playlist_id: i64) -> String {
+    playlists
+        .iter()
+        .find(|p| p.id == playlist_id)
+        .map(|p| p.name.clone())
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,5 +570,105 @@ mod tests {
             stats_channel_display_name(None, Some(""), Language::En),
             "(unknown)"
         );
+    }
+
+    fn sample_playlist(id: i64, name: &str, synced_at: Option<&str>) -> Playlist {
+        Playlist {
+            id,
+            name: name.to_string(),
+            sort_order: id,
+            item_count: 0,
+            source_list_id: None,
+            synced_at: synced_at.map(str::to_string),
+        }
+    }
+
+    /// LB-07: 履歴デバウンス・可視範囲クランプ・お気に入り/あとで見る VideoRef 解決の境界条件。
+    #[test]
+    fn lb_07_query_debounce_visible_range_and_bookmark_video_ref_resolution() {
+        assert!(!should_debounce_history_query(""));
+        assert!(!should_debounce_history_query("   \t "));
+        assert!(should_debounce_history_query("rust"));
+
+        assert_eq!(clamped_library_visible_range(0, 0, 12), None);
+        assert_eq!(clamped_library_visible_range(5, 0, 0), Some(0..1));
+        assert_eq!(clamped_library_visible_range(5, 100, 10), Some(4..5));
+        assert_eq!(clamped_library_visible_range(20, 3, 5), Some(3..8));
+
+        let favs = vec![FavoriteEntry {
+            video_id: "fav1".to_string(),
+            title: "Fav Title".to_string(),
+            channel_id: Some("UC1".to_string()),
+            channel_title: Some("Ch1".to_string()),
+            thumbnail_url: Some("https://img.example/1.jpg".to_string()),
+            added_at: "2026-04-01T00:00:00Z".to_string(),
+        }];
+        let resolved_fav = resolve_favorite_video_ref(&favs, "fav1".to_string());
+        assert_eq!(resolved_fav.title, "Fav Title");
+        assert_eq!(
+            resolved_fav.thumbnail_url.as_deref(),
+            Some("https://img.example/1.jpg")
+        );
+        let fallback_fav = resolve_favorite_video_ref(&favs, "missing".to_string());
+        assert_eq!(fallback_fav.video_id, "missing");
+        assert!(fallback_fav.title.is_empty());
+
+        let wls = vec![WatchLaterEntry {
+            video_id: "wl1".to_string(),
+            title: "WL Title".to_string(),
+            channel_id: Some("UC2".to_string()),
+            channel_title: Some("Ch2".to_string()),
+            thumbnail_url: None,
+            added_at: "2026-04-01T00:00:00Z".to_string(),
+        }];
+        let resolved_wl = resolve_watch_later_video_ref(&wls, "wl1".to_string());
+        assert_eq!(resolved_wl.title, "WL Title");
+        let fallback_wl = resolve_watch_later_video_ref(&wls, "missing".to_string());
+        assert_eq!(fallback_wl.video_id, "missing");
+        assert!(fallback_wl.title.is_empty());
+    }
+
+    /// LB-08: プレイリスト名正規化・スナップショット追加/差し替え/synced_at 更新・名前解決。
+    #[test]
+    fn lb_08_playlist_snapshot_helpers() {
+        assert_eq!(normalize_optional_playlist_name(""), None);
+        assert_eq!(normalize_optional_playlist_name("   \n "), None);
+        assert_eq!(
+            normalize_optional_playlist_name("  My List  ").as_deref(),
+            Some("My List")
+        );
+
+        let base = vec![
+            sample_playlist(1, "Alpha", None),
+            sample_playlist(2, "Beta", Some("2026-04-01T00:00:00Z")),
+        ];
+        // 既存 ID は重複追加しない
+        let same = append_playlist_if_absent(&base, sample_playlist(1, "Dup", None));
+        assert_eq!(same.len(), 2);
+        assert_eq!(same[0].name, "Alpha");
+        // 新規 ID は末尾追記
+        let added = append_playlist_if_absent(&base, sample_playlist(3, "Gamma", None));
+        assert_eq!(added.len(), 3);
+        assert_eq!(added[2].id, 3);
+
+        // 差し替えは該当 ID のみ更新
+        let replaced = replace_playlist_in_snapshot(
+            &base,
+            &sample_playlist(2, "Beta Updated", Some("2026-04-02T00:00:00Z")),
+        );
+        assert_eq!(replaced[0].name, "Alpha");
+        assert_eq!(replaced[1].name, "Beta Updated");
+        assert_eq!(
+            replaced[1].synced_at.as_deref(),
+            Some("2026-04-02T00:00:00Z")
+        );
+
+        // synced_at フォールバック更新
+        let synced = update_playlist_synced_at_in_snapshot(&base, 1, Some("2026-04-03T12:00:00Z"));
+        assert_eq!(synced[0].synced_at.as_deref(), Some("2026-04-03T12:00:00Z"));
+        assert_eq!(synced[1].synced_at.as_deref(), Some("2026-04-01T00:00:00Z"));
+
+        assert_eq!(find_playlist_name(&base, 2), "Beta");
+        assert_eq!(find_playlist_name(&base, 999), "");
     }
 }
