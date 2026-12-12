@@ -1,0 +1,1095 @@
+#!/usr/bin/env python3
+"""check_consistency（check 19 以外）の単体テスト。
+
+テスト ID:
+  SC-06: check_consistency のパーサ・新規静的検査（4b, 5, 7, 13, 14, 18, 20）
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import check_consistency as cdc  # noqa: E402
+from _test_support import (  # noqa: E402
+    CONFLICT_BEGIN,
+    CONFLICT_END,
+    CONFLICT_MID,
+    _write_text,
+)
+
+
+class TestConsistencyChecks(unittest.TestCase):
+    """SC-06: check_consistency のパーサ・新規検査の単体テスト。"""
+
+    def test_sc06_find_call_open_paren_generics(self) -> None:
+        rust_lt = "app.emit_to::<'a, Payload>(\"chat\", \"chat://reset\");"
+        open_rs = cdc.find_call_open_paren(
+            rust_lt, rust_lt.index("emit_to") + len("emit_to"), rust=True
+        )
+        self.assertIsNotNone(open_rs)
+        assert open_rs is not None
+        self.assertEqual(rust_lt[open_rs], "(")
+
+        not_call = "if (invoke < other) { let z = invoke < a; invoke_later(); }"
+        self.assertIsNone(cdc.find_call_open_paren(not_call, len("if (invoke")))
+
+    def test_sc06_ci_gate_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ci = Path(td) / "ci.yml"
+            _write_text(
+                ci,
+                """name: CI
+jobs:
+  changes:
+    outputs:
+      run_frontend: ${{ steps.c.outputs.run_frontend }}
+      run_windows: ${{ steps.c.outputs.run_windows }}
+      run_windows_gpui: ${{ steps.c.outputs.run_windows_gpui }}
+  consistency:
+    runs-on: ubuntu-26.04
+  frontend:
+    needs: changes
+    if: needs.changes.outputs.run_frontend == 'true'
+  windows:
+    needs:
+      - changes
+    if: needs.changes.outputs.run_windows == 'true'
+    steps:
+      - name: GPUI only
+        if: needs.changes.outputs.run_windows_gpui == 'true'
+        run: echo gpui
+  ci-status:
+    name: CI
+    needs: [changes, consistency, frontend, windows]
+    runs-on: ubuntu-26.04
+    if: always()
+    steps:
+      - env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          conditional = {
+              "frontend": "run_frontend",
+              "windows": "run_windows",
+          }
+          if flag not in ("true", "false"):
+              pass
+          if event_name != "pull_request" and flag != "true":
+              pass
+""",
+            )
+            self.assertEqual(cdc.check_ci_gate(ci).worst(), cdc.OK)
+
+            # 存在しない changes output 参照・needs: changes 欠落・steps.outputs typo・非単一 if を ERROR 検出
+            _write_text(
+                ci,
+                """name: CI
+jobs:
+  changes:
+    outputs:
+      run_frontend: ${{ steps.c.outputs.run_typo }}
+  consistency:
+    runs-on: ubuntu-26.04
+    if: github.event_name == 'push'
+  frontend:
+    if: needs.changes.outputs.run_missing == 'true'
+  ci-status:
+    name: CI
+    needs: [consistency, frontend]
+    runs-on: ubuntu-26.04
+""",
+            )
+            res = cdc.check_ci_gate(ci)
+            self.assertEqual(res.worst(), cdc.ERROR)
+            joined = "\n".join(msg for _, msg in res.items)
+            self.assertIn("if: always()", joined)
+            self.assertIn("changes", joined)
+            self.assertIn("run_missing", joined)
+            self.assertIn("run_typo", joined)
+            self.assertIn("単一フラグ形式", joined)
+            self.assertIn("`needs:` に `changes`", joined)
+
+            # conditional 辞書とジョブ直下 if: の不一致（未登録・フラグ不一致・余剰キー）を ERROR 検出
+            _write_text(
+                ci,
+                """name: CI
+jobs:
+  changes:
+    outputs:
+      run_frontend: ${{ steps.c.outputs.run_frontend }}
+      run_rustfmt: ${{ steps.c.outputs.run_rustfmt }}
+  consistency:
+    runs-on: ubuntu-26.04
+  frontend:
+    needs: changes
+    if: needs.changes.outputs.run_frontend == 'true'
+  rustfmt:
+    needs: changes
+    if: needs.changes.outputs.run_rustfmt == 'true'
+  ci-status:
+    name: CI
+    needs: [changes, consistency, frontend, rustfmt]
+    runs-on: ubuntu-26.04
+    if: always()
+    steps:
+      - run: |
+          conditional = {
+              "frontend": "run_wrong_flag",
+              "consistency": "run_frontend",
+          }
+""",
+            )
+            res_cond = cdc.check_ci_gate(ci)
+            self.assertEqual(res_cond.worst(), cdc.ERROR)
+            joined_cond = "\n".join(msg for _, msg in res_cond.items)
+            self.assertIn("rustfmt", joined_cond)
+            self.assertIn("run_wrong_flag", joined_cond)
+            self.assertIn("consistency", joined_cond)
+            self.assertIn("EVENT_NAME", joined_cond)
+            self.assertIn("フェイルクローズ", joined_cond)
+            self.assertIn("非 `pull_request`", joined_cond)
+
+    def test_sc06_extension_constants_and_text_syntax(self) -> None:
+        # 現行リポジトリの鍵が native_host.rs の定数と導出一致すること
+        self.assertEqual(cdc.check_extension_constants().worst(), cdc.OK)
+
+        with tempfile.TemporaryDirectory() as td:
+            bad_mf = Path(td) / "manifest.json"
+            _write_text(
+                bad_mf,
+                json.dumps(
+                    {
+                        "key": base64.b64encode(b"tampered-public-key").decode("ascii"),
+                        "background": {"service_worker": "missing_bg.js"},
+                    }
+                ),
+            )
+            res = cdc.check_extension_constants(manifest_path=bad_mf)
+            self.assertEqual(res.worst(), cdc.ERROR)
+            msgs = "\n".join(msg for _, msg in res.items)
+            self.assertIn("不一致", msgs)
+            self.assertIn("missing_bg.js", msgs)
+
+        # check_text_and_syntax の不正ファイル検出
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_text(root / "ok.json", '{"ok": true}\n')
+            _write_text(root / "bad_utf8.md", f"mojibake: {chr(0xFFFD)}\n")
+            _write_text(
+                root / "conflict.md",
+                f"{CONFLICT_BEGIN}a\n{CONFLICT_MID}b\n{CONFLICT_END}",
+            )
+            _write_text(root / "broken.json", "{invalid json}\n")
+            _write_text(root / "broken.xml", "<root><unclosed></root>\n")
+            # .ffmpeg-cache 配下の外部 HTML/JSON は check 18 の走査対象から除外されること
+            _write_text(
+                root / ".ffmpeg-cache/windows/ffmpeg/doc/ffmpeg.html",
+                f"external {chr(0xFFFD)}\n{CONFLICT_MID}",
+            )
+            _write_text(
+                root / ".ffmpeg-cache/windows/ffmpeg/ytb-ffmpeg-manifest.json",
+                "{invalid external cache}\n",
+            )
+
+            syn = cdc.check_text_and_syntax(root=root)
+            self.assertEqual(syn.worst(), cdc.ERROR)
+            joined = "\n".join(msg for _, msg in syn.items)
+            self.assertIn("bad_utf8.md", joined)
+            self.assertIn("conflict.md", joined)
+            self.assertIn("broken.json", joined)
+            self.assertIn("broken.xml", joined)
+            self.assertNotIn(".ffmpeg-cache", joined)
+
+    def test_sc06_test_ids_duplicates_and_placement(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_rs = root / "crates" / "ytb-core" / "src"
+            src_tests = root / "crates" / "ytb-core" / "tests"
+            _write_text(
+                src_rs / "lib.rs",
+                """/// DB-OK-01
+#[test]
+fn db_ok_01() {}
+""",
+            )
+            ok_res = cdc.check_test_ids(src_dir=src_rs, tests_dir=src_tests)
+            self.assertEqual(ok_res.worst(), cdc.OK, ok_res.items)
+
+            _write_text(
+                src_rs / "dup.rs",
+                """/// DB-OK-01
+#[test]
+fn db_ok_01_dup() {}
+""",
+            )
+            _write_text(
+                src_tests / "misplaced.rs",
+                """/// DB-BAD-01
+fn db_bad_01_without_attr() {}
+""",
+            )
+            err_res = cdc.check_test_ids(src_dir=src_rs, tests_dir=src_tests)
+            self.assertEqual(err_res.worst(), cdc.ERROR)
+            err_msgs = chr(10).join(msg for _, msg in err_res.items)
+            self.assertIn("DB-OK-01` が重複", err_msgs)
+            self.assertIn("DB-BAD-01` の直後", err_msgs)
+
+    def test_sc06_dev_assets_and_invariants(self) -> None:
+        # 現行リポジトリは check 20 で ERROR 0 件となること（巨大 invariants の WARN は許容）
+        real_res = cdc.check_dev_assets_and_invariants()
+        self.assertNotEqual(real_res.worst(), cdc.ERROR, real_res.items)
+
+        def write_valid_fixture(root: Path) -> None:
+            _write_text(
+                root / "AGENTS.md",
+                "# AGENTS.md\n\n- 簡潔な規約。\n",
+            )
+            _write_text(
+                root / ".devin/skills/sample-skill/SKILL.md",
+                "---\n"
+                "name: sample-skill\n"
+                "description: サンプル手順\n"
+                "---\n"
+                "参照: scripts/tool.py と docs/spec.md\n",
+            )
+            _write_text(root / "scripts/tool.py", "print('ok')\n")
+            _write_text(
+                root / "scripts/README.md",
+                "# scripts/\n\n## スクリプト一覧\n\n"
+                "| スクリプト | 用途 |\n"
+                "|---|---|\n"
+                "| `tool.py` | 補助 |\n",
+            )
+            _write_text(root / "docs/spec.md", "# spec\n")
+            _write_text(
+                root / ".agents/invariants.json",
+                json.dumps(
+                    {
+                        "questions": {
+                            "sample_q": {
+                                "path_globs": ["scripts/*.py"],
+                            }
+                        }
+                    }
+                )
+                + "\n",
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            write_valid_fixture(root)
+            self.assertEqual(cdc.check_dev_assets_and_invariants(root).worst(), cdc.OK)
+
+        negative_mutations: tuple[tuple[str, dict[str, str], str], ...] = (
+            (
+                "skill_name_mismatch",
+                {
+                    ".devin/skills/sample-skill/SKILL.md": (
+                        "---\nname: wrong-name\ndescription: desc\n---\n"
+                    )
+                },
+                "親ディレクトリ名 `sample-skill` と一致しない",
+            ),
+            (
+                "skill_empty_description",
+                {
+                    ".devin/skills/sample-skill/SKILL.md": (
+                        "---\nname: sample-skill\ndescription:   \n---\n"
+                    )
+                },
+                "description が空または未定義",
+            ),
+            (
+                "skill_stale_e2e_backup",
+                {
+                    ".devin/skills/sample-skill/SKILL.md": (
+                        "---\nname: sample-skill\ndescription: desc\n---\n"
+                        "退避ファイル .e2e-backup を残す\n"
+                    )
+                },
+                ".e2e-backup",
+            ),
+            (
+                "skill_missing_path_ref",
+                {
+                    ".devin/skills/sample-skill/SKILL.md": (
+                        "---\nname: sample-skill\ndescription: desc\n---\n"
+                        "存在しない docs/missing.md を参照\n"
+                    )
+                },
+                "docs/missing.md",
+            ),
+            (
+                "scripts_readme_missing_entry",
+                {
+                    "scripts/extra.py": "print('extra')\n",
+                },
+                "scripts/extra.py が scripts/README.md のスクリプト一覧表に未掲載",
+            ),
+            (
+                "scripts_readme_stale_entry",
+                {
+                    "scripts/README.md": (
+                        "# scripts/\n\n## スクリプト一覧\n\n"
+                        "| スクリプト | 用途 |\n"
+                        "|---|---|\n"
+                        "| `tool.py` | 補助 |\n"
+                        "| `ghost.ps1` | 存在しない |\n"
+                    )
+                },
+                "`ghost.ps1` が scripts/ に存在しない",
+            ),
+            (
+                "skill_null_description",
+                {
+                    ".devin/skills/sample-skill/SKILL.md": (
+                        "---\nname: sample-skill\ndescription: null\n---\n"
+                    )
+                },
+                "description が空または未定義",
+            ),
+            (
+                "skill_comment_only_continuation_description",
+                {
+                    ".devin/skills/sample-skill/SKILL.md": (
+                        "---\nname: sample-skill\ndescription: # 注釈\n"
+                        "  # 説明は後で追加\n---\n参照: docs/spec.md\n"
+                    )
+                },
+                "description が空または未定義",
+            ),
+            (
+                "scripts_readme_blank_line_split",
+                {
+                    "scripts/extra.py": "print('extra')\n",
+                    "scripts/README.md": (
+                        "# scripts/\n\n## スクリプト一覧\n\n"
+                        "| スクリプト | 用途 |\n"
+                        "|---|---|\n"
+                        "| `tool.py` | 補助 |\n"
+                        "\n"
+                        "| `extra.py` | 表の外 |\n"
+                    ),
+                },
+                "scripts/extra.py が scripts/README.md のスクリプト一覧表に未掲載",
+            ),
+            (
+                "script_table_separator_column_mismatch",
+                {
+                    "scripts/README.md": (
+                        "# scripts/\n\n## スクリプト一覧\n\n"
+                        "| スクリプト | 用途 |\n"
+                        "|---|\n"
+                        "| `tool.py` | 補助 |\n"
+                    )
+                },
+                "区切り行の列数が見出しと一致しない",
+            ),
+            (
+                "skill_url_then_missing_repo_path",
+                {
+                    ".devin/skills/sample-skill/SKILL.md": (
+                        "---\nname: sample-skill\ndescription: desc\n---\n"
+                        "`https://example.com`、`docs/missing.md` を参照\n"
+                    )
+                },
+                "docs/missing.md",
+            ),
+            (
+                "invariants_broken_path_glob",
+                {
+                    ".agents/invariants.json": json.dumps(
+                        {
+                            "questions": {
+                                "stale_rule": {
+                                    "path_globs": ["src-tauri/src/**/*.rs"],
+                                }
+                            }
+                        }
+                    )
+                    + "\n"
+                },
+                "一致する実ファイルが無い",
+            ),
+            (
+                "agents_md_exceeds_max_bytes",
+                {
+                    "AGENTS.md": "# AGENTS.md\n\n"
+                    + ("a" * 100 + "\n") * 125
+                },
+                "上限 12288 B を超過",
+            ),
+            (
+                "agents_md_bullet_exceeds_max_chars",
+                {
+                    "AGENTS.md": "# AGENTS.md\n\n- " + ("あ" * 499) + "\n",
+                },
+                "AGENTS.md:3: 箇条書きが 501 文字で上限 500 文字を超過",
+            ),
+            (
+                "agents_md_wrapped_bullet_exceeds_max_chars",
+                {
+                    "AGENTS.md": "# AGENTS.md\n\n  - "
+                    + ("a" * 300)
+                    + "\n    "
+                    + ("b" * 200)
+                    + "\n",
+                },
+                "AGENTS.md:3: 箇条書きが 503 文字で上限 500 文字を超過",
+            ),
+            (
+                "agents_md_forbidden_phrase",
+                {
+                    "AGENTS.md": "# AGENTS.md\n\n- diff に含まれる変更対象のみ評価する。\n",
+                },
+                "禁止定型文 `diff に含まれる変更対象` を検出",
+            ),
+            (
+                "agents_md_asterisk_bullet_exceeds_max_chars",
+                {
+                    "AGENTS.md": "# AGENTS.md\n\n* " + ("あ" * 499) + "\n",
+                },
+                "AGENTS.md:3: 箇条書きが 501 文字で上限 500 文字を超過",
+            ),
+            (
+                "agents_md_ordered_bullet_exceeds_max_chars",
+                {
+                    "AGENTS.md": "# AGENTS.md\n\n1. " + ("あ" * 498) + "\n",
+                },
+                "AGENTS.md:3: 箇条書きが 501 文字で上限 500 文字を超過",
+            ),
+            (
+                "agents_md_inline_triple_backtick_does_not_disable_bullet_check",
+                {
+                    "AGENTS.md": "# AGENTS.md\n\n```foo``` の直後\n\n- "
+                    + ("あ" * 499)
+                    + "\n",
+                },
+                "AGENTS.md:5: 箇条書きが 501 文字で上限 500 文字を超過",
+            ),
+        )
+        for case_name, overrides, expected_msg in negative_mutations:
+            with self.subTest(check20_negative=case_name):
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    write_valid_fixture(root)
+                    for rel, body in overrides.items():
+                        _write_text(root / rel, body)
+                    res = cdc.check_dev_assets_and_invariants(root)
+                    self.assertEqual(res.worst(), cdc.ERROR, res.items)
+                    self.assertIn(expected_msg, "\n".join(msg for _, msg in res.items))
+
+        # AGENTS.md 不在時は ERROR
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            write_valid_fixture(root)
+            (root / "AGENTS.md").unlink()
+            res = cdc.check_dev_assets_and_invariants(root)
+            self.assertEqual(res.worst(), cdc.ERROR, res.items)
+            self.assertIn("AGENTS.md が見つからない", "\n".join(msg for _, msg in res.items))
+
+        # invariants.json に 12,000 文字超エントリがある場合は WARN のみ（ERROR にしない）
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            write_valid_fixture(root)
+            _write_text(
+                root / ".agents/invariants.json",
+                json.dumps(
+                    {
+                        "questions": {
+                            "huge_rule": {
+                                "instructions": "x" * 7000,
+                                "criteria": {
+                                    "true_description": "y" * 3000,
+                                    "false_description": "z" * 2001,
+                                },
+                                "path_globs": ["scripts/*.py"],
+                            }
+                        }
+                    }
+                )
+                + "\n",
+            )
+            res = cdc.check_dev_assets_and_invariants(root)
+            self.assertEqual(res.worst(), cdc.WARN, res.items)
+            self.assertIn(
+                "目安上限 12000 文字を超過",
+                "\n".join(msg for _, msg in res.items),
+            )
+
+    def test_sc06_dev_assets_edge_positive_and_decode_error(self) -> None:
+        def write_valid_fixture(root: Path) -> None:
+            _write_text(
+                root / "AGENTS.md",
+                "# AGENTS.md\n\n- 簡潔な規約。\n",
+            )
+            _write_text(
+                root / ".devin/skills/sample-skill/SKILL.md",
+                "---\n"
+                "name: sample-skill\n"
+                "description: サンプル手順\n"
+                "---\n"
+                "参照: scripts/tool.py と docs/spec.md\n",
+            )
+            _write_text(root / "scripts/tool.py", "print('ok')\n")
+            _write_text(
+                root / "scripts/README.md",
+                "# scripts/\n\n## スクリプト一覧\n\n"
+                "| スクリプト | 用途 |\n"
+                "|---|---|\n"
+                "| `tool.py` | 補助 |\n",
+            )
+            _write_text(root / "docs/spec.md", "# spec\n")
+            _write_text(
+                root / ".agents/invariants.json",
+                json.dumps(
+                    {
+                        "questions": {
+                            "sample_q": {
+                                "path_globs": ["scripts/*.py"],
+                            }
+                        }
+                    }
+                )
+                + "\n",
+            )
+
+        positive_cases = (
+            (
+                "external_url_is_not_repo_path",
+                {
+                    ".devin/skills/sample-skill/SKILL.md": (
+                        "---\nname: sample-skill\ndescription: desc\n---\n"
+                        "[MDN](https://developer.mozilla.org/en-US/docs/Web/JavaScript) と docs/spec.md\n"
+                    )
+                },
+            ),
+            (
+                "yaml_comment_and_quoted_null",
+                {
+                    ".devin/skills/sample-skill/SKILL.md": (
+                        "---\nname: sample-skill # 識別子\ndescription: \"null\"\n---\n"
+                        "参照: docs/spec.md\n"
+                    )
+                },
+            ),
+            (
+                "yaml_comment_then_indented_description",
+                {
+                    ".devin/skills/sample-skill/SKILL.md": (
+                        "---\nname: sample-skill\ndescription: # 注釈\n"
+                        "  開発環境を起動する手順\n---\n"
+                        "参照: docs/spec.md\n"
+                    )
+                },
+            ),
+            (
+                "agents_md_long_bullet_inside_code_fence_is_ignored",
+                {
+                    "AGENTS.md": (
+                        "# AGENTS.md\n\n```text\n- "
+                        + ("a" * 600)
+                        + "\n```\n\n- 通常行。\n"
+                    )
+                },
+            ),
+            (
+                "agents_md_thematic_break_separates_bullets",
+                {
+                    "AGENTS.md": (
+                        "# AGENTS.md\n\n- "
+                        + ("a" * 300)
+                        + "\n---\n* "
+                        + ("b" * 300)
+                        + "\n"
+                    )
+                },
+            ),
+        )
+        for case_name, overrides in positive_cases:
+            with self.subTest(check20_positive=case_name):
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    write_valid_fixture(root)
+                    for rel, body in overrides.items():
+                        _write_text(root / rel, body)
+                    res = cdc.check_dev_assets_and_invariants(root)
+                    self.assertEqual(res.worst(), cdc.OK, res.items)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            write_valid_fixture(root)
+            skill = root / ".devin/skills/sample-skill/SKILL.md"
+            skill.write_bytes(b"\xff\xfeinvalid utf8")
+            res = cdc.check_dev_assets_and_invariants(root)
+            self.assertEqual(res.worst(), cdc.ERROR)
+            self.assertIn("UTF-8 デコードに失敗", "\n".join(msg for _, msg in res.items))
+
+    def _write_gpui_i18n_fixture(
+        self,
+        root: Path,
+        *,
+        ja_entries: tuple[tuple[str, str], ...] = (
+            ("a.b", "項目 B"),
+            ("a.c", "項目 C"),
+            ("a.fmt", "値: {name}"),
+            ("a.multi", "範囲: {min}〜{max}（\\\"引用\\\"）"),
+        ),
+        en_entries: tuple[tuple[str, str], ...] = (
+            ("a.b", "Item B"),
+            ("a.c", "Item C"),
+            ("a.fmt", "Value: {name}"),
+            ("a.multi", "Range: {min}-{max} (\\\"quote\\\")"),
+        ),
+        extra_files: dict[str, str] | None = None,
+    ) -> None:
+        def fmt_table(name: str, entries: tuple[tuple[str, str], ...]) -> str:
+            rows = "\n".join(f'    ("{k}", "{v}"),' for k, v in entries)
+            return f"const {name}: &[(&str, &str)] = &[\n{rows}\n];\n"
+
+        i18n_src = (
+            "pub enum Language { Ja, En }\n"
+            + fmt_table("JA_MESSAGES", ja_entries)
+            + fmt_table("EN_MESSAGES", en_entries)
+            + "#[cfg(test)]\n"
+            + "mod tests {\n"
+            + '    const DUMMY: &str = "missing.in.i18n.test";\n'
+            + "}\n"
+        )
+        _write_text(root / "crates/ytb-gpui/src/i18n.rs", i18n_src)
+        for rel, body in (extra_files or {}).items():
+            _write_text(root / "crates/ytb-gpui/src" / rel, body)
+
+    def test_sc06_gpui_i18n_real_repo_passes(self) -> None:
+        res = cdc.check_gpui_i18n()
+        self.assertEqual(res.worst(), cdc.OK, res.items)
+
+    def test_sc06_gpui_i18n_valid_and_false_positive_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write_gpui_i18n_fixture(
+                root,
+                extra_files={
+                    "pages/sample.rs": (
+                        "use crate::i18n::{t, t_fmt, Language};\n"
+                        "struct Preset { label_key: &'static str, action_label_key: Option<&'static str> }\n"
+                        "const P: Preset = Preset {\n"
+                        '    label_key: "a.b",\n'
+                        '    action_label_key: Some("a.c"),\n'
+                        "};\n"
+                        "fn label_key(x: u8) -> &'static str {\n"
+                        "    match x {\n"
+                        '        0 => "a.b",\n'
+                        '        _ => "a.c",\n'
+                        "    }\n"
+                        "}\n"
+                        "fn sub_label_key(flag: bool) -> &'static str {\n"
+                        '    if flag { return "a.b"; }\n'
+                        '    "a.c"\n'
+                        "}\n"
+                        "fn render(lang: Language, cond: bool, s: &str, dyn_k: &str, dyn_args: &[(&str, &str)], pair: (&str, &str)) {\n"
+                        '    let _ = t(lang, "a.b");\n'
+                        '    let _ = i18n::t(lang, "a.c");\n'
+                        '    let _ = crate::i18n::t_fmt(lang, "a.fmt", &[("name", "v")]);\n'
+                        '    let _ = t_fmt(lang, "a.multi", &[("min", "1"), ("max", "9"),]);\n'
+                        '    let _ = t(lang, if cond { "a.b" } else { "a.c" });\n'
+                        '    let _ = t(lang, if s == "literal" { "a.b" } else { "a.c" });\n'
+                        '    let _ = t(lang, match s { "pat" => "a.b", _ => "a.c" });\n'
+                        '    // t(lang, "comment.line.missing")\n'
+                        '    /* t(lang, "comment.block.missing") */\n'
+                        '    let _ = obj.t("not.a.key");\n'
+                        '    let _ = other_mod::t(lang, "other.mod.key");\n'
+                        "    let _ = t(lang, dyn_k);\n"
+                        '    let _ = t_fmt(lang, "a.fmt", dyn_args);\n'
+                        '    let _ = t_fmt(lang, "a.fmt", &[pair]);\n'
+                        "}\n"
+                        "fn t(_lang: Language, _key: &str) {}\n"
+                        "#[cfg(test)]\n"
+                        "mod tests {\n"
+                        "    fn helper() {\n"
+                        '        let _ = t(Language::Ja, "missing.in.test");\n'
+                        '        let _ = "t(lang, \\"missing.in.test.str\\")";\n'
+                        "    }\n"
+                        "}\n"
+                    ),
+                },
+            )
+            res = cdc.check_gpui_i18n(root)
+            self.assertEqual(res.worst(), cdc.OK, res.items)
+
+    def test_sc06_gpui_i18n_missing_keys_direct_branch_and_indirect(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write_gpui_i18n_fixture(
+                root,
+                extra_files={
+                    "pages/feed.rs": (
+                        "fn render(lang: Language, cond: bool, n: u8) {\n"
+                        '    let _ = t(lang, "feed.items.loadingMore");\n'
+                        '    let _ = t_fmt(lang, "missing.fmt", &[("x", "1")]);\n'
+                        '    let _ = t(lang, if cond { "a.b" } else { "missing.branch" });\n'
+                        '    let _ = t(lang, match n { 0 => "a.b", _ => "missing.match" });\n'
+                        "}\n"
+                        "fn label_key(n: u8) -> &'static str {\n"
+                        "    match n {\n"
+                        '        0 => "a.b",\n'
+                        '        _ => "missing.fn",\n'
+                        "    }\n"
+                        "}\n"
+                        "fn make_preset() {\n"
+                        "    let _ = Preset {\n"
+                        '        label_key: "missing.field",\n'
+                        '        action_label_key: Some("missing.action"),\n'
+                        "    };\n"
+                        "}\n"
+                    ),
+                },
+            )
+            res = cdc.check_gpui_i18n(root)
+            self.assertEqual(res.worst(), cdc.ERROR)
+            error_msgs = [msg for lvl, msg in res.items if lvl == cdc.ERROR]
+            joined = "\n".join(error_msgs)
+            expected_missing = (
+                "feed.items.loadingMore",
+                "missing.fmt",
+                "missing.branch",
+                "missing.match",
+                "missing.fn",
+                "missing.field",
+                "missing.action",
+            )
+            self.assertEqual(len(error_msgs), len(expected_missing), error_msgs)
+            for key in expected_missing:
+                self.assertTrue(
+                    any(f"`{key}`" in msg and "pages/feed.rs:" in msg for msg in error_msgs),
+                    f"missing error for {key}: {error_msgs}",
+                )
+            self.assertNotIn("`a.b`", joined)
+
+    def test_sc06_gpui_i18n_cfg_test_and_brace_string_resilience(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write_gpui_i18n_fixture(
+                root,
+                extra_files={
+                    "pages/resilience.rs": (
+                        "fn prod_before(lang: Language) {\n"
+                        '    let _brace_open = "{";\n'
+                        '    let _brace_close = "}";\n'
+                        '    let _fake_attr = "#[cfg(test)] mod fake { fn f() { t(lang, \\"not.code\\"); } }";\n'
+                        '    let _ = t(lang, "a.b");\n'
+                        "}\n"
+                        "#[cfg(test)]\n"
+                        "mod tests {\n"
+                        "    fn test_with_braces() {\n"
+                        '        let _ = "}";\n'
+                        '        let _raw = r#"}"#;\n'
+                        "        let _ch = '}';\n"
+                        '        let _ = t(Language::Ja, "missing.in.test");\n'
+                        '        let _ = "t(lang, \\"missing.in.test.str\\")";\n'
+                        "    }\n"
+                        "}\n"
+                        "fn prod_after(lang: Language) {\n"
+                        '    let _ = t(lang, "missing.after.test");\n'
+                        "}\n"
+                    ),
+                },
+            )
+            res = cdc.check_gpui_i18n(root)
+            self.assertEqual(res.worst(), cdc.ERROR)
+            error_msgs = [msg for lvl, msg in res.items if lvl == cdc.ERROR]
+            self.assertEqual(len(error_msgs), 1, error_msgs)
+            self.assertIn("`missing.after.test`", error_msgs[0])
+            self.assertNotIn("missing.in.test", error_msgs[0])
+            self.assertNotIn("not.code", error_msgs[0])
+
+    def test_sc06_gpui_i18n_table_integrity_and_placeholders(self) -> None:
+        cases = (
+            (
+                "ja_only_key",
+                dict(
+                    ja_entries=(("a.b", "B"), ("only.ja", "JA")),
+                    en_entries=(("a.b", "B"),),
+                ),
+                "only.ja",
+            ),
+            (
+                "en_only_key",
+                dict(
+                    ja_entries=(("a.b", "B"),),
+                    en_entries=(("a.b", "B"), ("only.en", "EN")),
+                ),
+                "only.en",
+            ),
+            (
+                "duplicate_ja_key",
+                dict(
+                    ja_entries=(("a.b", "B1"), ("a.b", "B2")),
+                    en_entries=(("a.b", "B"),),
+                ),
+                "重複キー `a.b`",
+            ),
+            (
+                "duplicate_en_key",
+                dict(
+                    ja_entries=(("a.b", "B"),),
+                    en_entries=(("a.b", "B1"), ("a.b", "B2")),
+                ),
+                "重複キー `a.b`",
+            ),
+            (
+                "placeholder_mismatch_ja_en",
+                dict(
+                    ja_entries=(("a.fmt", "値: {name}"),),
+                    en_entries=(("a.fmt", "Value: {other}"),),
+                ),
+                "プレースホルダが JA/EN で不一致",
+            ),
+            (
+                "t_fmt_missing_placeholder",
+                dict(
+                    extra_files={
+                        "pages/fmt.rs": 'fn f(lang: Language) { let _ = t_fmt(lang, "a.fmt", &[]); }\n'
+                    }
+                ),
+                "不足=['name']",
+            ),
+            (
+                "t_fmt_extra_placeholder",
+                dict(
+                    extra_files={
+                        "pages/fmt.rs": (
+                            'fn f(lang: Language) {\n'
+                            '    let _ = t_fmt(lang, "a.fmt", &[("name", "1"), ("extra", "2")]);\n'
+                            "}\n"
+                        )
+                    }
+                ),
+                "余剰=['extra']",
+            ),
+        )
+        for case_name, kwargs, expected_substr in cases:
+            with self.subTest(gpui_i18n_error=case_name):
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    self._write_gpui_i18n_fixture(root, **kwargs)
+                    res = cdc.check_gpui_i18n(root)
+                    self.assertEqual(res.worst(), cdc.ERROR, res.items)
+                    joined = "\n".join(msg for lvl, msg in res.items if lvl == cdc.ERROR)
+                    self.assertIn(expected_substr, joined)
+
+        # i18n.rs 不在時は ERROR
+        with tempfile.TemporaryDirectory() as td:
+            res = cdc.check_gpui_i18n(Path(td))
+            self.assertEqual(res.worst(), cdc.ERROR)
+            self.assertIn("見つからない", "\n".join(msg for _, msg in res.items))
+
+    def test_sc06_gpui_i18n_local_let_and_key_fn_and_stmt_tail(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write_gpui_i18n_fixture(
+                root,
+                extra_files={
+                    "logic/indirect.rs": (
+                        "pub fn wait_add_outcome_key(code: u8) -> &'static str {\n"
+                        "    match code {\n"
+                        '        0 => "a.b",\n'
+                        '        1 => { let _ = 1; "missing.stmt_match" },\n'
+                        '        _ => "missing.outcome",\n'
+                        "    }\n"
+                        "}\n"
+                        "fn render(lang: Language, cond: bool, n: u8) {\n"
+                        '    let k_if = if cond { "missing.let_if" } else { "a.b" };\n'
+                        "    let _ = t(lang, k_if);\n"
+                        '    let k_match = match n { 0 => "a.b", _ => "missing.let_match" };\n'
+                        "    let _ = t(lang, k_match);\n"
+                        '    let k_fmt = if cond { "a.fmt" } else { "a.fmt" };\n'
+                        '    let _ = t_fmt(lang, k_fmt, &[("wrong", "1")]);\n'
+                        '    let _ = t(lang, if cond { let _ = 1; "missing.stmt_if" } else { "a.b" });\n'
+                        "}\n"
+                    ),
+                    "logic/scoping_ok.rs": (
+                        "fn scoped(lang: Language, cond: bool, dyn_k: &str) {\n"
+                        "    {\n"
+                        '        let dyn_k = if cond { "missing.sibling" } else { "a.b" };\n'
+                        "        let _ = dyn_k;\n"
+                        "    }\n"
+                        "    let _ = t(lang, dyn_k);\n"
+                        '    let shadowed = if cond { "missing.outer" } else { "a.b" };\n'
+                        "    let _ = shadowed;\n"
+                        "    {\n"
+                        "        let shadowed = get_dynamic();\n"
+                        "        let _ = t(lang, shadowed);\n"
+                        "    }\n"
+                        "}\n"
+                    ),
+                },
+            )
+            res = cdc.check_gpui_i18n(root)
+            self.assertEqual(res.worst(), cdc.ERROR)
+            error_msgs = [msg for lvl, msg in res.items if lvl == cdc.ERROR]
+            joined = "\n".join(error_msgs)
+            expected_tokens = (
+                "`missing.stmt_match`",
+                "`missing.outcome`",
+                "`missing.let_if`",
+                "`missing.let_match`",
+                "`missing.stmt_if`",
+                "不足=['name'], 余剰=['wrong']",
+            )
+            self.assertEqual(len(error_msgs), len(expected_tokens), error_msgs)
+            for token in expected_tokens:
+                self.assertIn(token, joined)
+            self.assertNotIn("missing.sibling", joined)
+            self.assertNotIn("missing.outer", joined)
+
+    def test_sc06_gpui_i18n_raw_string_args_and_module_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write_gpui_i18n_fixture(
+                root,
+                extra_files={
+                    "pages/raw_args.rs": (
+                        "fn render(lang: Language) {\n"
+                        '    let _ = t_fmt(lang, "a.fmt", &[("wrong_ph", r"C:\\data\\")]);\n'
+                        '    let _ = t(Language::from_setting(Some(r#"foo" ) bar"#)), "missing.after_raw");\n'
+                        '    let _ = t_fmt(lang, "a.fmt", &[("name", r#"foo"] , bar"#), ("extra_ph", "1")]);\n'
+                        '    let _ = other_mod::i18n::t(lang, "ignored.other_mod");\n'
+                        '    let _ = super::super::i18n::t(lang, "missing.super_i18n");\n'
+                        "}\n"
+                        "fn sample_key(flag: bool) -> &'static str {\n"
+                        '    let _b = br#"}"#;\n'
+                        '    let _c = cr#"}"#;\n'
+                        '    if flag { "a.b" } else { "a.c" }\n'
+                        "}\n"
+                    ),
+                },
+            )
+            res = cdc.check_gpui_i18n(root)
+            self.assertEqual(res.worst(), cdc.ERROR)
+            error_msgs = [msg for lvl, msg in res.items if lvl == cdc.ERROR]
+            joined = "\n".join(error_msgs)
+            self.assertEqual(len(error_msgs), 4, error_msgs)
+            self.assertIn("不足=['name'], 余剰=['wrong_ph']", joined)
+            self.assertIn("`missing.after_raw`", joined)
+            self.assertIn("余剰=['extra_ph']", joined)
+            self.assertIn("`missing.super_i18n`", joined)
+            self.assertNotIn("ignored.other_mod", joined)
+
+        # 3 要素タプルを明示配列として誤認せずスキップすること
+        self.assertIsNone(
+            cdc._extract_t_fmt_arg_names('&[("name", "1", "unexpected")]')
+        )
+        self.assertEqual(
+            cdc._extract_t_fmt_arg_names('&[("name", "1",),]'),
+            {"name"},
+        )
+
+    def test_sc06_gpui_i18n_unicode_escapes_invalid_ph_and_t_misuse(self) -> None:
+        # Unicode / 16 進エスケープはデコードされ、{2026} をプレースホルダ誤認しない
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write_gpui_i18n_fixture(
+                root,
+                ja_entries=(
+                    ("a.b", "読み込み中\\u{2026}\\x21"),
+                    ("a.fmt", "値: {name}"),
+                    ("a.multi", "範囲: {min}〜{max}"),
+                ),
+                en_entries=(
+                    ("a.b", "Loading\\u{2026}\\x21"),
+                    ("a.fmt", "Value: {name}"),
+                    ("a.multi", "Range: {min}-{max}"),
+                ),
+                extra_files={
+                    "pages/ok.rs": (
+                        "fn f(lang: Language, cond: bool) {\n"
+                        '    let _ = t(lang, "a.b");\n'
+                        '    let _ = t_fmt(lang, if cond { "a.fmt" } else { "a.multi" }, &[("name", "v"), ("min", "1"), ("max", "9")]);\n'
+                        "}\n"
+                    ),
+                },
+            )
+            res = cdc.check_gpui_i18n(root)
+            self.assertEqual(res.worst(), cdc.OK, res.items)
+
+        # 不正なプレースホルダ構文（ハイフン・空・未閉鎖）を辞書検証で検出
+        for case_name, bad_val in (
+            ("hyphen", "値: {video-id}"),
+            ("empty", "値: {}"),
+            ("unclosed", "値: {name"),
+        ):
+            with self.subTest(invalid_placeholder=case_name):
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    self._write_gpui_i18n_fixture(
+                        root,
+                        ja_entries=(("a.bad", bad_val),),
+                        en_entries=(("a.bad", "Valid"),),
+                    )
+                    res = cdc.check_gpui_i18n(root)
+                    self.assertEqual(res.worst(), cdc.ERROR)
+                    self.assertIn(
+                        "不正なプレースホルダ構文",
+                        "\n".join(msg for lvl, msg in res.items if lvl == cdc.ERROR),
+                    )
+
+        # プレースホルダ必須キーへの t() 誤用と分岐 t_fmt() の不足検出
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write_gpui_i18n_fixture(
+                root,
+                extra_files={
+                    "pages/misuse.rs": (
+                        "fn f(lang: Language, cond: bool) {\n"
+                        '    let _ = t(lang, "a.fmt");\n'
+                        '    let _ = t(lang, if cond { "a.b" } else { "a.fmt" });\n'
+                        '    let _ = t_fmt(lang, if cond { "a.fmt" } else { "a.multi" }, &[("name", "v")]);\n'
+                        "}\n"
+                    ),
+                },
+            )
+            res = cdc.check_gpui_i18n(root)
+            self.assertEqual(res.worst(), cdc.ERROR)
+            error_msgs = [msg for lvl, msg in res.items if lvl == cdc.ERROR]
+            joined = "\n".join(error_msgs)
+            self.assertEqual(len(error_msgs), 3, error_msgs)
+            self.assertIn("t_fmt ではなく t で参照している", joined)
+            self.assertIn("不足=['max', 'min']", joined)
+
+    def test_sc06_gpui_i18n_block_comment_line_numbers_and_nesting(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write_gpui_i18n_fixture(
+                root,
+                extra_files={
+                    "pages/comments.rs": (
+                        "/*\n"
+                        " * 複数行ブロックコメント\n"
+                        " * /* ネスト内側コメント */ t(lang, \"missing.in.nested\")\n"
+                        " */\n"
+                        "fn f(lang: Language) {\n"
+                        '    let _ = t(lang, "a.b");\n'
+                        '    let _ = t(lang, "missing.on.line7");\n'
+                        "}\n"
+                    ),
+                },
+            )
+            res = cdc.check_gpui_i18n(root)
+            self.assertEqual(res.worst(), cdc.ERROR)
+            error_msgs = [msg for lvl, msg in res.items if lvl == cdc.ERROR]
+            self.assertEqual(len(error_msgs), 1, error_msgs)
+            self.assertIn("pages/comments.rs:7:", error_msgs[0])
+            self.assertIn("`missing.on.line7`", error_msgs[0])
+            self.assertNotIn("missing.in.nested", error_msgs[0])
+
+if __name__ == "__main__":
+    unittest.main()

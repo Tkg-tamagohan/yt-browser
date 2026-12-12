@@ -136,11 +136,15 @@ def is_doc_or_meta_path(path: str) -> bool:
     return any(p.startswith(prefix) for prefix in NON_CODE_PREFIXES)
 
 
-def _is_root_script_file(p: str, suffix: str) -> bool:
-    if not p.startswith("scripts/") or not p.endswith(suffix):
+def _is_direct_file_in_dir(p: str, prefix: str, suffix: str) -> bool:
+    if not p.startswith(prefix) or not p.endswith(suffix):
         return False
-    rest = p[len("scripts/") :]
+    rest = p[len(prefix) :]
     return bool(rest) and "/" not in rest
+
+
+def _is_root_script_file(p: str, suffix: str) -> bool:
+    return _is_direct_file_in_dir(p, "scripts/", suffix)
 
 
 def _classify_single_path(p: str) -> dict[str, bool]:
@@ -160,7 +164,9 @@ def _classify_single_path(p: str) -> dict[str, bool]:
         return flags
 
     # 3. 補助 Python スクリプト（ci_changes.py / download_ffmpeg.py 除く、consistency 常時実行で検証）
-    if _is_root_script_file(p, ".py"):
+    if _is_root_script_file(p, ".py") or _is_direct_file_in_dir(
+        p, "scripts/_test_support/", ".py"
+    ):
         return all_false_flags()
 
     # 4. Chrome 拡張（consistency 常時実行の node --check / node --test / check_consistency で検証）
@@ -536,7 +542,7 @@ def build_local_verification_plan(
     py_env = {"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
     scripts_dir = repo_root / "scripts"
     py_scripts = (
-        sorted(p.relative_to(repo_root).as_posix() for p in scripts_dir.glob("*.py"))
+        sorted(p.relative_to(repo_root).as_posix() for p in scripts_dir.rglob("*.py"))
         if scripts_dir.is_dir()
         else []
     )
@@ -549,7 +555,7 @@ def build_local_verification_plan(
     steps: list[VerificationStep] = [
         VerificationStep(
             name="consistency:py_compile",
-            display_command="python -W error -m py_compile scripts/*.py",
+            display_command="python -W error -m py_compile scripts/*.py scripts/_test_support/*.py",
             argv=py_compile_argv,
             env_overrides=py_env,
         ),

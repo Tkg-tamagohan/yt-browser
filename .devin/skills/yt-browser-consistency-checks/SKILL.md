@@ -25,7 +25,7 @@ description: yt-browser の scripts/check_consistency.py を拡張・修正す�
 3. 正常系を実行して期待どおり `[OK]` が出ることと終了コード 0 を確認する。
 4. 対象ファイルを一時的に改竄し、想定の `[ERROR]`（または `[WARN]`）が出ることを確認してから復帰する。
    新チェックはこの改竄ネガティブテストを抜くと、実効性のない（何も検出しない）検出器を見逃しうる。
-5. `scripts/test_scripts.py` にフィクスチャベースの単体テストを追加する。
+5. `scripts/test_consistency.py`（check 19 関連は `scripts/test_rust_cycle_check.py`）にフィクスチャベースの単体テストを追加する。
 
 ## Windows cp932 環境での注意
 
@@ -38,5 +38,5 @@ description: yt-browser の scripts/check_consistency.py を拡張・修正す�
 
 ## CI との関係
 
-`consistency` ジョブは `py_compile`・`scripts/test_scripts.py`・`check_consistency.py`・`bump_version.py --check`・Chrome 拡張の `node --check` / `node --test` を実行する。
+`consistency` ジョブは `py_compile`・`unittest discover -s scripts -p "test_*.py"`・`check_consistency.py`・`bump_version.py --check`・Chrome 拡張の `node --check` / `node --test` を実行する。
 チェックを追加して CI を常時赤くしないよう、意図的な現状のずれは `[WARN]` に落とす設計にする。
