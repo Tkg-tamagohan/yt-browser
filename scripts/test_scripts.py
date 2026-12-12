@@ -324,10 +324,40 @@ class TestCiChanges(unittest.TestCase):
             ci_changes.PLAYER_DOMAIN_TESTS
         )
         self.assertEqual(src_mods, mapped_mods)
-        test_stems = {
-            p.stem for p in (REPO_ROOT / "crates/ytb-player/tests").glob("*.rs")
-        }
+        tests_root = REPO_ROOT / "crates/ytb-player/tests"
+        test_stems = {p.stem for p in tests_root.glob("*.rs")}
         self.assertEqual(test_stems, set(ci_changes.PLAYER_INTEGRATION_TESTS))
+
+        # tests/ 直下のサブディレクトリが既知スイートまたは common のみであり、
+        # 独立バイナリ化する main.rs が無く、各スイート配下の *.rs が親エントリへ漏れなく配線されていること
+        test_subdirs = {p.name for p in tests_root.iterdir() if p.is_dir()}
+        self.assertLessEqual(
+            test_subdirs,
+            set(ci_changes.PLAYER_INTEGRATION_TESTS) | {"common"},
+        )
+        for subdir_name in sorted(test_subdirs):
+            subdir = tests_root / subdir_name
+            self.assertFalse(
+                (subdir / "main.rs").exists(),
+                f"tests/{subdir_name}/main.rs は独立バイナリになるため禁止",
+            )
+            if subdir_name == "common":
+                continue
+            entry_text = (tests_root / f"{subdir_name}.rs").read_text(encoding="utf-8")
+            wired_paths = set(
+                re.findall(
+                    r'#\[path\s*=\s*"([^"]+)"\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*;',
+                    entry_text,
+                )
+            )
+            actual_children = {
+                p.relative_to(tests_root).as_posix() for p in subdir.rglob("*.rs")
+            }
+            self.assertEqual(
+                actual_children,
+                wired_paths,
+                f"tests/{subdir_name}.rs のサブモジュール配線が実ファイルと一致しない",
+            )
 
         # 個別ドメイン変更はサブセット、共有層・統合層・共通基盤・None はフル（None）
         self.assertEqual(
