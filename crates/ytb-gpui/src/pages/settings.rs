@@ -6,8 +6,7 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use gpui::{
-    div, prelude::*, px, AnyElement, App, Entity, FocusHandle, Focusable, IntoElement,
-    SharedString, Window,
+    div, prelude::*, px, AnyElement, App, Entity, FocusHandle, IntoElement, SharedString, Window,
 };
 use ytb_core::model::{DepStatus, MonitorInfo, YtApiAvailability, YtApiStatus, YtApiTestOutcome};
 
@@ -30,7 +29,6 @@ use crate::logic::settings::{
     SPONSOR_CATEGORIES, TONE_MAPPINGS,
 };
 use crate::logic::settings_mgmt::NoticeHistoryStore;
-use crate::logic::shortcuts::TextInputFocusState;
 use crate::pages::settings_mgmt::{
     render_blocked_section, render_categories_section, render_filters_section,
     render_ngusers_section, render_notices_section, render_ops_section, SettingsMgmtCallbacks,
@@ -38,13 +36,27 @@ use crate::pages::settings_mgmt::{
 };
 use crate::theme::{Density, Theme};
 
-/// `/settings` ページが保持する全 16 個の `TextInput` スロット識別子。
+/// `/settings` ページが保持する全 16 個の `TextInput` スロット列挙と固定長テーブル `ALL` を単一リストから同時生成する。
 ///
-/// 新規入力欄を追加した際に [`SettingsPageState::text_input`] と
-/// [`SettingsPageState::is_text_input_visible`] の双方の網羅的 `match` を
-/// コンパイル時に強制し、フォーカス検査・IME 未確定文字列クリアの片側登録漏れを防ぐ。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SettingsTextInputSlot {
+/// 列挙バリアント追加時に `ALL` 配列への登録漏れが構文上起こらないことを保証し、
+/// あわせて [`SettingsPageState::text_input`]・[`SettingsPageState::is_text_input_visible`] の
+/// 網羅的 `match` によりフォーカス検査・IME 未確定文字列クリア・テーマ同期の登録漏れをコンパイル時に防ぐ。
+macro_rules! define_settings_text_input_slots {
+    ($count:literal; $($variant:ident),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum SettingsTextInputSlot {
+            $($variant,)+
+        }
+
+        impl SettingsTextInputSlot {
+            /// `/settings` 内の全 `TextInput` スロットの単一列挙テーブル。
+            pub const ALL: [Self; $count] = [$(Self::$variant),+];
+        }
+    };
+}
+
+define_settings_text_input_slots!(
+    16;
     Filter,
     CustomFormat,
     WheelDelta,
@@ -61,29 +73,7 @@ pub enum SettingsTextInputSlot {
     YoutubeApiKey,
     MgmtFilterPattern,
     MgmtNgUserPattern,
-}
-
-impl SettingsTextInputSlot {
-    /// `/settings` 内の全 16 `TextInput` スロットの単一列挙テーブル。
-    pub const ALL: [Self; 16] = [
-        Self::Filter,
-        Self::CustomFormat,
-        Self::WheelDelta,
-        Self::InitialSpeed,
-        Self::InitialVolume,
-        Self::PipGeometry,
-        Self::MpvExtraArgs,
-        Self::MpvNetworkTimeout,
-        Self::FeedAutoReadDays,
-        Self::ChatFontSize,
-        Self::ChatOpacity,
-        Self::YtDlpPath,
-        Self::PoToken,
-        Self::YoutubeApiKey,
-        Self::MgmtFilterPattern,
-        Self::MgmtNgUserPattern,
-    ];
-}
+);
 
 /// `/settings` ページが所有するフォーム状態・管理状態と 16 個の `TextInput` エンティティ。
 pub struct SettingsPageState {
@@ -291,26 +281,7 @@ impl SettingsPageState {
         }
     }
 
-    /// 全 16 個の `TextInput` と可視条件の組を単一レジストリとして返す。
-    pub fn registered_text_inputs(
-        &self,
-        on_settings_tab: bool,
-        lang: Language,
-    ) -> [(&Entity<TextInput>, bool); 16] {
-        let visible_sections = if on_settings_tab {
-            Some(filter_section_ids(&self.filter_query, lang))
-        } else {
-            None
-        };
-        SettingsTextInputSlot::ALL.map(|slot| {
-            (
-                self.text_input(slot),
-                self.is_text_input_visible(slot, on_settings_tab, visible_sections.as_ref()),
-            )
-        })
-    }
-
-    /// 全 16 個の `TextInput` への参照一覧（購読登録・テーマ同期・IME 解除用）。
+    /// 全 16 個の `TextInput` への参照一覧（購読登録・テーマ同期用）。
     pub fn all_inputs(&self) -> [&Entity<TextInput>; 16] {
         SettingsTextInputSlot::ALL.map(|slot| self.text_input(slot))
     }
@@ -336,38 +307,7 @@ impl SettingsPageState {
         }
     }
 
-    /// 全 16 個の `TextInput` の可視条件（実マウント条件と完全一致）とフォーカス状態を返す。
-    pub fn text_input_focus_states(
-        &self,
-        on_settings_tab: bool,
-        lang: Language,
-        window: &Window,
-        cx: &App,
-    ) -> [TextInputFocusState; 16] {
-        self.registered_text_inputs(on_settings_tab, lang)
-            .map(|(input, visible)| TextInputFocusState {
-                visible,
-                handle_focused: input.read(cx).focus_handle(cx).is_focused(window),
-            })
-    }
-
-    /// 全 16 入力欄の MS-IME 未確定変換範囲のみを解除する。
-    pub fn clear_marked_text(&self, cx: &mut App) {
-        for input in self.all_inputs() {
-            if input.read(cx).has_marked_text() {
-                input.update(cx, |i, cx| i.clear_marked_text(cx));
-            }
-        }
-    }
-
-    /// いずれかの入力欄が MS-IME 未確定変換中か返す。
-    pub fn has_marked_text(&self, cx: &App) -> bool {
-        self.all_inputs()
-            .iter()
-            .any(|i| i.read(cx).has_marked_text())
-    }
-
-    /// 全 15 入力欄へテーマを反映する。
+    /// 全 16 入力欄へテーマを反映する。
     pub fn sync_theme(&self, theme: Theme, cx: &mut App) {
         for input in self.all_inputs() {
             input.update(cx, |i, cx| i.set_theme(theme, cx));
@@ -2022,35 +1962,12 @@ mod tests {
 
     use super::*;
 
-    /// TIR-01: `SettingsTextInputSlot::ALL` に重複がなく全 16 バリアントを網羅していることを検証する。
+    /// TIR-01: マクロ生成された `SettingsTextInputSlot::ALL` に重複がなく全 16 バリアントを網羅していることを検証する。
     #[test]
     fn tir_01_settings_text_input_slot_all_is_unique_and_exhaustive() {
         let unique: HashSet<SettingsTextInputSlot> =
             SettingsTextInputSlot::ALL.into_iter().collect();
         assert_eq!(unique.len(), SettingsTextInputSlot::ALL.len());
         assert_eq!(SettingsTextInputSlot::ALL.len(), 16);
-
-        // 網羅的 match により新規バリアント追加時の ALL 漏れを検出する
-        for slot in SettingsTextInputSlot::ALL {
-            let covered = match slot {
-                SettingsTextInputSlot::Filter
-                | SettingsTextInputSlot::CustomFormat
-                | SettingsTextInputSlot::WheelDelta
-                | SettingsTextInputSlot::InitialSpeed
-                | SettingsTextInputSlot::InitialVolume
-                | SettingsTextInputSlot::PipGeometry
-                | SettingsTextInputSlot::MpvExtraArgs
-                | SettingsTextInputSlot::MpvNetworkTimeout
-                | SettingsTextInputSlot::FeedAutoReadDays
-                | SettingsTextInputSlot::ChatFontSize
-                | SettingsTextInputSlot::ChatOpacity
-                | SettingsTextInputSlot::YtDlpPath
-                | SettingsTextInputSlot::PoToken
-                | SettingsTextInputSlot::YoutubeApiKey
-                | SettingsTextInputSlot::MgmtFilterPattern
-                | SettingsTextInputSlot::MgmtNgUserPattern => true,
-            };
-            assert!(covered);
-        }
     }
 }

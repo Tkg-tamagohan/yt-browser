@@ -46,13 +46,42 @@ use super::{
     VisibleVideoRow, NORMAL_TOAST_DURATION,
 };
 
-/// `ShellView` 配下の全 29 個の `TextInput` スロットを一意に識別する列挙型。
+/// `ShellView` 直接管理の `TextInput` スロット群と固定長テーブル `DIRECT_SLOTS` を単一リストから同時生成する。
 ///
-/// 新規 `TextInput` スロット追加時に [`ShellView::text_input_entity`] と
-/// [`ShellView::is_text_input_slot_visible`] の双方の網羅的 `match` がコンパイルエラーとなり、
-/// フォーカス検査と IME `marked_text` クリアの片側登録漏れを構造的に防ぐ。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum TextInputSlotId {
+/// 列挙バリアント追加時に `DIRECT_SLOTS` 配列への登録漏れが構文上起こらないことを保証し、
+/// あわせて [`ShellView::text_input_entity`]・[`ShellView::is_text_input_slot_visible`] の
+/// 網羅的 `match` によりフォーカス検査・IME `marked_text` クリアの片側登録漏れをコンパイル時に防ぐ。
+macro_rules! define_text_input_slot_ids {
+    ($count:literal; $($variant:ident),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub(super) enum TextInputSlotId {
+            $($variant,)+
+            Settings(SettingsTextInputSlot),
+        }
+
+        impl TextInputSlotId {
+            const DIRECT_SLOTS: [Self; $count] = [$(Self::$variant),+];
+
+            /// 全 29 スロット（直接管理 13 スロット + `/settings` 16 スロット）を単一順序で列挙する。
+            pub(super) fn all() -> [Self; $count + SettingsTextInputSlot::ALL.len()] {
+                let mut out = [Self::PlayUrl; $count + SettingsTextInputSlot::ALL.len()];
+                let mut idx = 0;
+                for slot in Self::DIRECT_SLOTS {
+                    out[idx] = slot;
+                    idx += 1;
+                }
+                for slot in SettingsTextInputSlot::ALL {
+                    out[idx] = Self::Settings(slot);
+                    idx += 1;
+                }
+                out
+            }
+        }
+    };
+}
+
+define_text_input_slot_ids!(
+    13;
     PlayUrl,
     SavePlaylistName,
     BookmarkLabel,
@@ -66,41 +95,7 @@ pub(super) enum TextInputSlotId {
     LibraryPlaylistImportUrl,
     LibraryPlaylistImportName,
     LibraryPlaylistRename,
-    Settings(SettingsTextInputSlot),
-}
-
-impl TextInputSlotId {
-    const DIRECT_SLOTS: [Self; 13] = [
-        Self::PlayUrl,
-        Self::SavePlaylistName,
-        Self::BookmarkLabel,
-        Self::ContextMenuNewPlaylist,
-        Self::FeedSubUrl,
-        Self::FeedNewCategory,
-        Self::SearchQuery,
-        Self::LibraryHistorySearch,
-        Self::LibraryCrossSearch,
-        Self::LibraryPlaylistNewName,
-        Self::LibraryPlaylistImportUrl,
-        Self::LibraryPlaylistImportName,
-        Self::LibraryPlaylistRename,
-    ];
-
-    /// 全 29 スロット（直接管理 13 スロット + `/settings` 16 スロット）を単一順序で列挙する。
-    pub(super) fn all() -> [Self; 29] {
-        let mut out = [Self::PlayUrl; 29];
-        let mut idx = 0;
-        for slot in Self::DIRECT_SLOTS {
-            out[idx] = slot;
-            idx += 1;
-        }
-        for slot in SettingsTextInputSlot::ALL {
-            out[idx] = Self::Settings(slot);
-            idx += 1;
-        }
-        out
-    }
-}
+);
 
 /// `shell/overlays.rs` 以外からの状態書き換えをコンパイル時に遮断するコンテキストメニュー所有者。
 ///
@@ -2332,38 +2327,24 @@ mod tests {
 
     use super::*;
 
-    /// TIR-02: `TextInputSlotId::all()` に重複がなく、直接 13 スロット + `/settings` 16 スロットの全 29 要素を網羅していることを検証する。
+    /// TIR-02: マクロ生成された `TextInputSlotId::all()` に重複がなく、直接 13 スロット + `/settings` 16 スロットの全 29 要素を 1 対 1 で網羅していることを検証する。
     #[test]
     fn tir_02_text_input_slot_id_all_is_unique_and_exhaustive() {
         let all = TextInputSlotId::all();
         let unique: HashSet<TextInputSlotId> = all.into_iter().collect();
         assert_eq!(unique.len(), all.len());
+        assert_eq!(
+            all.len(),
+            TextInputSlotId::DIRECT_SLOTS.len() + SettingsTextInputSlot::ALL.len()
+        );
         assert_eq!(all.len(), 29);
 
-        // `/settings` の全 16 スロットが 1 対 1 で含まれること
+        // 直接スロットと `/settings` の全 16 スロットが 1 対 1 で含まれること
+        for slot in TextInputSlotId::DIRECT_SLOTS {
+            assert!(unique.contains(&slot));
+        }
         for s in SettingsTextInputSlot::ALL {
             assert!(unique.contains(&TextInputSlotId::Settings(s)));
-        }
-
-        // 網羅的 match により新規バリアント追加時の ALL 漏れを検出する
-        for slot in all {
-            let covered = match slot {
-                TextInputSlotId::PlayUrl
-                | TextInputSlotId::SavePlaylistName
-                | TextInputSlotId::BookmarkLabel
-                | TextInputSlotId::ContextMenuNewPlaylist
-                | TextInputSlotId::FeedSubUrl
-                | TextInputSlotId::FeedNewCategory
-                | TextInputSlotId::SearchQuery
-                | TextInputSlotId::LibraryHistorySearch
-                | TextInputSlotId::LibraryCrossSearch
-                | TextInputSlotId::LibraryPlaylistNewName
-                | TextInputSlotId::LibraryPlaylistImportUrl
-                | TextInputSlotId::LibraryPlaylistImportName
-                | TextInputSlotId::LibraryPlaylistRename
-                | TextInputSlotId::Settings(_) => true,
-            };
-            assert!(covered);
         }
     }
 }

@@ -111,7 +111,7 @@ pub struct RestoreItemOutcome {
 /// エンティティ更新世代（`playlist_mut_seq`）、スナップショット世代（`lists_snapshot_seq`）、
 /// 直列化再取得（`refresh_playlists`）、およびページングカーソル（`pl_tail_pos`・`pl_has_more`・
 /// `pl_tail_dirty`）と WAL 競合除外集合（`items_removed_during_load`）を一元管理する。
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct PlaylistTabState {
     pub selected_id: Option<i64>,
     pub items: Vec<PlaylistEntry>,

@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use gpui::{
-    div, prelude::*, px, AnyElement, App, Entity, Focusable, IntoElement, SharedString,
+    div, prelude::*, px, AnyElement, App, Entity, IntoElement, SharedString,
     UniformListScrollHandle, Window,
 };
 use ytb_core::model::{
@@ -606,80 +606,6 @@ impl LibraryPageState {
             true
         } else {
             false
-        }
-    }
-
-    /// 履歴検索入力欄の `FocusHandle` がフォーカス中か。
-    pub fn is_history_search_focused(&self, window: &Window, cx: &App) -> bool {
-        self.history_search_input
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window)
-    }
-
-    /// 横断検索入力欄の `FocusHandle` がフォーカス中か。
-    pub fn is_cross_search_focused(&self, window: &Window, cx: &App) -> bool {
-        self.cross_search_input
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window)
-    }
-
-    /// プレイリスト新規作成名入力欄の `FocusHandle` がフォーカス中か。
-    pub fn is_playlist_new_name_focused(&self, window: &Window, cx: &App) -> bool {
-        self.playlist_new_name_input
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window)
-    }
-
-    /// プレイリスト取込 URL 入力欄の `FocusHandle` がフォーカス中か。
-    pub fn is_playlist_import_url_focused(&self, window: &Window, cx: &App) -> bool {
-        self.playlist_import_url_input
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window)
-    }
-
-    /// プレイリスト取込任意名入力欄の `FocusHandle` がフォーカス中か。
-    pub fn is_playlist_import_name_focused(&self, window: &Window, cx: &App) -> bool {
-        self.playlist_import_name_input
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window)
-    }
-
-    /// プレイリストインラインリネーム入力欄の `FocusHandle` がフォーカス中か。
-    pub fn is_playlist_rename_focused(&self, window: &Window, cx: &App) -> bool {
-        self.playlist_rename_input
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window)
-    }
-
-    /// `/library` 画面内のいずれかの入力欄が IME 未確定文字を保持中か。
-    pub fn has_marked_text(&self, cx: &App) -> bool {
-        self.history_search_input.read(cx).has_marked_text()
-            || self.cross_search_input.read(cx).has_marked_text()
-            || self.playlist_new_name_input.read(cx).has_marked_text()
-            || self.playlist_import_url_input.read(cx).has_marked_text()
-            || self.playlist_import_name_input.read(cx).has_marked_text()
-            || self.playlist_rename_input.read(cx).has_marked_text()
-    }
-
-    /// `/library` 画面内の全 `TextInput` に残る MS-IME 未確定範囲のみを解除する（入力文字列は保持）。
-    pub fn clear_marked_text(&self, cx: &mut App) {
-        for input in [
-            &self.history_search_input,
-            &self.cross_search_input,
-            &self.playlist_new_name_input,
-            &self.playlist_import_url_input,
-            &self.playlist_import_name_input,
-            &self.playlist_rename_input,
-        ] {
-            if input.read(cx).has_marked_text() {
-                input.update(cx, |i, cx| i.clear_marked_text(cx));
-            }
         }
     }
 

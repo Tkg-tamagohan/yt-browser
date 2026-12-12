@@ -87,19 +87,6 @@ impl<K> Default for InFlightTracker<K> {
     }
 }
 
-impl<K: Clone> Clone for InFlightTracker<K> {
-    fn clone(&self) -> Self {
-        let snapshot = self
-            .active
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        Self {
-            active: Arc::new(Mutex::new(snapshot)),
-        }
-    }
-}
-
 impl<K: fmt::Debug> fmt::Debug for InFlightTracker<K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
