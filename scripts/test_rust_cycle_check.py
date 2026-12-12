@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""rust_cycle_check（check 19: Rust 循環依存・層逆参照・cfg 除去）の単体テスト。
+"""rust_cycle_check（C-07: rust-cycles: Rust 循環依存・層逆参照・cfg 除去）の単体テスト。
 
 テスト ID:
-  SC-06: check_consistency / rust_cycle_check の check 19 静的検査
+  SC-06: check_consistency / rust_cycle_check の C-07 (rust-cycles) 静的検査
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from _test_support import _write_text  # noqa: E402
 
 
 class RustCycleCase(NamedTuple):
-    """check 19（Rust 循環依存・層逆参照）のテーブル駆動テストケース。"""
+    """C-07 (rust-cycles: Rust 循環依存・層逆参照) のテーブル駆動テストケース。"""
 
     name: str
     files: dict[str, str]
@@ -1191,7 +1191,7 @@ _UPPER_LAYER_REVERSE_REF_CASES: tuple[RustCycleCase, ...] = (
 
 
 class TestRustCycleCheck(unittest.TestCase):
-    """SC-06 (check 19): Rust 循環依存・層逆参照・cfg 除去・use ツリー解決。"""
+    """SC-06 (C-07: rust-cycles): Rust 循環依存・層逆参照・cfg 除去・use ツリー解決。"""
 
     def _assert_rust_cycles_ok(
         self,

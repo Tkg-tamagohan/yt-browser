@@ -20,12 +20,12 @@ description: yt-browser の scripts/check_consistency.py を拡張・修正す�
 1. `check_xxx() -> Findings` 関数を実装する。
    対象はリポジトリ内のコード、テスト、CI 定義、開発資産に限定する。
    移管済みの要件・設計・計画文書を入力に取ってはならない。
-2. `main()` の `checks.append(("check N: 名前", check_xxx()))` に登録する。
-   既存チェックは移行前の番号を維持しているため、欠番を詰めず新しい番号を使う。
+2. `main()` の `checks` に `("C-NN (<slug>): 名前", check_xxx())`（例: `C-01 (gpui-i18n)`〜`C-08 (dev-assets)`）として登録する。
+   内部実装は責務に応じて `scripts/_consistency/` 配下のモジュールへ配置し、`scripts/check_consistency.py` から再エクスポートする。
 3. 正常系を実行して期待どおり `[OK]` が出ることと終了コード 0 を確認する。
 4. 対象ファイルを一時的に改竄し、想定の `[ERROR]`（または `[WARN]`）が出ることを確認してから復帰する。
    新チェックはこの改竄ネガティブテストを抜くと、実効性のない（何も検出しない）検出器を見逃しうる。
-5. `scripts/test_consistency.py`（check 19 関連は `scripts/test_rust_cycle_check.py`）にフィクスチャベースの単体テストを追加する。
+5. `scripts/test_consistency.py`（C-07 (rust-cycles) 関連は `scripts/test_rust_cycle_check.py`）にフィクスチャベースの単体テストを追加する。
 
 ## Windows cp932 環境での注意
 

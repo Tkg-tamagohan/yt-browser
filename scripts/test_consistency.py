@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
-"""check_consistency（check 19 以外）の単体テスト。
+"""check_consistency（C-07: rust-cycles 以外）の単体テスト。
 
 テスト ID:
-  SC-06: check_consistency のパーサ・新規静的検査（4b, 5, 7, 13, 14, 18, 20）
+  SC-06: check_consistency のパーサ・新規静的検査（C-01〜C-06, C-08）
 """
 
 from __future__ import annotations
 
 import base64
+import contextlib
+import io
 import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
@@ -189,7 +192,7 @@ jobs:
             )
             _write_text(root / "broken.json", "{invalid json}\n")
             _write_text(root / "broken.xml", "<root><unclosed></root>\n")
-            # .ffmpeg-cache 配下の外部 HTML/JSON は check 18 の走査対象から除外されること
+            # .ffmpeg-cache 配下の外部 HTML/JSON は C-06 (text-and-syntax) の走査対象から除外されること
             _write_text(
                 root / ".ffmpeg-cache/windows/ffmpeg/doc/ffmpeg.html",
                 f"external {chr(0xFFFD)}\n{CONFLICT_MID}",
@@ -243,7 +246,7 @@ fn db_bad_01_without_attr() {}
             self.assertIn("DB-BAD-01` の直後", err_msgs)
 
     def test_sc06_dev_assets_and_invariants(self) -> None:
-        # 現行リポジトリは check 20 で ERROR 0 件となること（巨大 invariants の WARN は許容）
+        # 現行リポジトリは C-08 (dev-assets) で ERROR 0 件となること（巨大 invariants の WARN は許容）
         real_res = cdc.check_dev_assets_and_invariants()
         self.assertNotEqual(real_res.worst(), cdc.ERROR, real_res.items)
 
@@ -1155,6 +1158,70 @@ fn db_bad_01_without_attr() {}
             self.assertIn("pages/comments.rs:7:", error_msgs[0])
             self.assertIn("`missing.on.line7`", error_msgs[0])
             self.assertNotIn("missing.in.nested", error_msgs[0])
+
+    def test_sc06_main_output_labels_and_exit_code(self) -> None:
+        expected_labels = [
+            "C-01 (gpui-i18n): GPUI i18n キー",
+            "C-02 (rust-test-ids): Rust テスト ID",
+            "C-03 (ci-gate): CI 集約ジョブ",
+            "C-04 (extension-constants): 拡張・識別子定数",
+            "C-05 (doc-links): 残存 Markdown リンク",
+            "C-06 (text-and-syntax): テキスト健全性と構文",
+            "C-07 (rust-cycles): Rust モジュール循環依存・層方向",
+            "C-08 (dev-assets): 開発資産・不変条件整合",
+        ]
+        ok_findings = cdc.Findings([(cdc.OK, "ok")])
+        err_findings = cdc.Findings([(cdc.ERROR, "boom")])
+        check_names = (
+            "check_gpui_i18n",
+            "check_test_ids",
+            "check_ci_gate",
+            "check_extension_constants",
+            "check_doc_links",
+            "check_text_and_syntax",
+            "check_rust_module_cycles",
+            "check_dev_assets_and_invariants",
+        )
+        with contextlib.ExitStack() as stack:
+            for name in check_names:
+                stack.enter_context(mock.patch.object(cdc, name, return_value=ok_findings))
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cdc.main()
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        for label in expected_labels:
+            self.assertIn(f"[OK] {label}", out)
+
+        with contextlib.ExitStack() as stack:
+            for name in check_names[:-1]:
+                stack.enter_context(mock.patch.object(cdc, name, return_value=ok_findings))
+            stack.enter_context(mock.patch.object(cdc, check_names[-1], return_value=err_findings))
+            buf_err = io.StringIO()
+            with contextlib.redirect_stdout(buf_err):
+                rc_err = cdc.main()
+        self.assertEqual(rc_err, 1)
+        self.assertIn("[ERROR] C-08 (dev-assets): 開発資産・不変条件整合", buf_err.getvalue())
+
+    def test_sc06_consistency_package_unified_reexports(self) -> None:
+        import rust_cycle_check
+        from _consistency import model, rust_cfg, rust_lex
+
+        self.assertTrue((model.ROOT / "Cargo.toml").is_file())
+        self.assertEqual(cdc.ROOT, model.ROOT)
+        self.assertEqual(rust_cycle_check.ROOT, model.ROOT)
+        self.assertIs(cdc.Findings, model.Findings)
+        self.assertIs(rust_cycle_check.Findings, model.Findings)
+        self.assertIs(cdc._blank_rust_comments_and_strings, rust_lex._blank_rust_comments_and_strings)
+        self.assertIs(
+            rust_cycle_check._blank_rust_comments_and_strings,
+            rust_lex._blank_rust_comments_and_strings,
+        )
+        self.assertIs(cdc._strip_cfg_test_items, rust_lex._strip_cfg_test_items)
+        self.assertIs(rust_cycle_check._strip_cfg_test_items, rust_lex._strip_cfg_test_items)
+        self.assertIs(cdc._eval_cfg_non_test, rust_cfg._eval_cfg_non_test)
+        self.assertIs(rust_cycle_check._eval_cfg_non_test, rust_cfg._eval_cfg_non_test)
+
 
 if __name__ == "__main__":
     unittest.main()

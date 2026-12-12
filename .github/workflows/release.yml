@@ -55,7 +55,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: "24"
-      - run: python3 -W error -m py_compile scripts/*.py scripts/_test_support/*.py
+      - run: python3 -W error -m py_compile scripts/*.py scripts/_test_support/*.py scripts/_consistency/*.py
       - run: python3 -W error -m unittest discover -s scripts -p "test_*.py" -v
       - run: python3 scripts/check_consistency.py
       - name: Chrome 拡張 JS の構文・単体テスト
