@@ -254,7 +254,7 @@ class TestCiChanges(unittest.TestCase):
         )
         self.assertIsNone(
             ci_changes.select_player_integration_tests(
-                ["crates/ytb-player/src/session_tests.rs"]
+                ["crates/ytb-player/src/session/tests.rs"]
             )
         )
         self.assertEqual(
@@ -300,7 +300,8 @@ class TestCiChanges(unittest.TestCase):
             [],
             ["crates/ytb-player/src/model.rs"],
             ["crates/ytb-player/src/error.rs"],
-            ["crates/ytb-player/src/session.rs"],
+            ["crates/ytb-player/src/session/mod.rs"],
+            ["crates/ytb-player/src/session/playback_loop.rs"],
             ["crates/ytb-player/Cargo.toml"],
             ["Cargo.toml"],
             ["scripts/download_ffmpeg.py"],
