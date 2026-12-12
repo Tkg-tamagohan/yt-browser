@@ -1,0 +1,709 @@
+//! `logic::settings` の単体テスト。
+
+use std::collections::{HashMap, HashSet};
+
+use ytb_core::model::MonitorInfo;
+
+use super::*;
+
+fn sample_monitors() -> Vec<MonitorInfo> {
+    vec![
+        MonitorInfo {
+            name: Some("DISPLAY1".to_string()),
+            index: 0,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            primary: true,
+        },
+        MonitorInfo {
+            name: Some("DISPLAY2".to_string()),
+            index: 1,
+            x: 1920,
+            y: 0,
+            width: 2560,
+            height: 1440,
+            primary: false,
+        },
+    ]
+}
+
+/// ST-01: 既定フォーム状態と定数群の件数・初期値を検証する。
+#[test]
+fn st_01_default_form_state_and_constants() {
+    assert_eq!(SPONSOR_CATEGORIES.len(), 9);
+    assert_eq!(TONE_MAPPINGS.len(), 10);
+    assert_eq!(HWDEC_MODES.len(), 11);
+    assert_eq!(DEMUXER_MAX_BYTES_OPTIONS.len(), 7);
+    assert_eq!(DEMUXER_MAX_BACK_BYTES_OPTIONS.len(), 6);
+    assert_eq!(SETTING_KEYS.len(), 36);
+
+    let def = default_settings_form_state();
+    assert_eq!(def.selected, QUALITY_PRESETS[0].format);
+    assert_eq!(def.sponsor_actions.len(), 9);
+    assert_eq!(
+        def.sponsor_actions.get("sponsor").map(String::as_str),
+        Some("skip")
+    );
+    for &cat in &SPONSOR_CATEGORIES[1..] {
+        assert_eq!(
+            def.sponsor_actions.get(cat).map(String::as_str),
+            Some("off")
+        );
+    }
+    assert!(def.sponsor_show_segments);
+    assert_eq!(def.wheel_delta, "2");
+    assert_eq!(def.pip_geometry, DEFAULT_PIP_GEOMETRY);
+    assert_eq!(def.feed_auto_read_days, "0");
+    assert_eq!(def.live_wait_action, "play");
+    assert!(!def.shortcuts_on);
+    assert!(def.chat_close_on_end);
+    assert!(def.confirm_unsaved);
+    assert!(def.navigate_on_play);
+    assert_eq!(def.ui_theme, "dark");
+    assert_eq!(def.ui_density, "comfortable");
+    assert_eq!(def.ui_font_family, "meiryo_ui");
+    assert_eq!(def.ui_language, "ja");
+    assert_eq!(def.mpv_hwdec, "auto-safe");
+    assert_eq!(def.mpv_demuxer_max_bytes, "48MiB");
+    assert_eq!(def.mpv_demuxer_max_back_bytes, "16MiB");
+}
+
+/// ST-02: DB 生文字列群のパース（カスタム画質・bt.2390 逆引き・不正値フォールバック）を検証する。
+#[test]
+fn st_02_parse_settings_form_state() {
+    let mut vals = HashMap::new();
+    vals.insert(
+        "quality.format".to_string(),
+        Some("bestvideo+bestaudio".to_string()),
+    );
+    vals.insert("hdr.tone_mapping".to_string(), Some("bt.2390".to_string()));
+    vals.insert("hdr.compute_peak".to_string(), Some("yes".to_string()));
+    vals.insert("pip.geometry".to_string(), Some("invalid-geo".to_string()));
+    vals.insert("mpv.hwdec".to_string(), Some("unknown-mode".to_string()));
+    vals.insert("ui.theme".to_string(), Some("LIGHT".to_string()));
+    vals.insert("ui.density".to_string(), Some("compact".to_string()));
+    vals.insert(
+        "ui.font_family".to_string(),
+        Some(" BIZ_UDP_GOTHIC ".to_string()),
+    );
+    vals.insert("ui.language".to_string(), Some("EN".to_string()));
+    vals.insert("ui.confirm_unsaved".to_string(), Some("false".to_string()));
+    vals.insert(
+        "sponsor.categories".to_string(),
+        Some("{broken json".to_string()),
+    );
+    vals.insert(
+        "sponsor.show_segments".to_string(),
+        Some(" FALSE ".to_string()),
+    );
+    vals.insert("feed.auto_read_days".to_string(), Some("14".to_string()));
+    vals.insert("wheel.volume_delta".to_string(), Some("5".to_string()));
+
+    let parsed = parse_settings_form_state(&vals);
+    assert_eq!(parsed.selected, CUSTOM_QUALITY);
+    assert_eq!(parsed.custom_format, "bestvideo+bestaudio");
+    assert_eq!(parsed.tone_mapping, "bt2390");
+    assert_eq!(parsed.compute_peak, "yes");
+    // 不正値は既定値を維持する
+    assert_eq!(parsed.pip_geometry, DEFAULT_PIP_GEOMETRY);
+    assert_eq!(parsed.mpv_hwdec, "auto-safe");
+    assert_eq!(parsed.ui_theme, "light");
+    assert_eq!(parsed.ui_density, "compact");
+    assert_eq!(parsed.ui_font_family, "biz_udp_gothic");
+    assert_eq!(parsed.ui_language, "en");
+    assert!(!parsed.confirm_unsaved);
+    assert!(!parsed.sponsor_show_segments);
+    assert_eq!(
+        parsed.sponsor_actions.get("sponsor").map(String::as_str),
+        Some("skip")
+    );
+    assert_eq!(parsed.feed_auto_read_days, "14");
+    assert_eq!(parsed.wheel_delta, "5");
+
+    // sponsor.show_segments の "0" / "no" も false、未設定は true
+    let mut vals_zero = HashMap::new();
+    vals_zero.insert("sponsor.show_segments".to_string(), Some("0".to_string()));
+    assert!(!parse_settings_form_state(&vals_zero).sponsor_show_segments);
+    let mut vals_no = HashMap::new();
+    vals_no.insert("sponsor.show_segments".to_string(), Some("no".to_string()));
+    assert!(!parse_settings_form_state(&vals_no).sponsor_show_segments);
+    assert!(parse_settings_form_state(&HashMap::new()).sponsor_show_segments);
+}
+
+/// ST-03: `effective_quality_format` がプリセットとカスタム（トリム）を正しく返す。
+#[test]
+fn st_03_effective_quality_format() {
+    assert_eq!(effective_quality_format("bv*+ba/b", "ignored"), "bv*+ba/b");
+    assert_eq!(
+        effective_quality_format(CUSTOM_QUALITY, "  bv*[height<=720]+ba  "),
+        "bv*[height<=720]+ba"
+    );
+    assert_eq!(effective_quality_format(CUSTOM_QUALITY, "   "), "");
+}
+
+/// ST-04: `diff_settings_form_state` が無変更・各種変更・空カスタムスキップ注記・モニター表示を算出する。
+#[test]
+fn st_04_diff_settings_form_state_changes_and_monitors() {
+    let saved = default_settings_form_state();
+    let monitors = sample_monitors();
+    assert!(diff_settings_form_state(&saved, &saved, Language::Ja, &monitors).is_empty());
+
+    let mut curr = saved.clone();
+    curr.selected = CUSTOM_QUALITY.to_string();
+    curr.custom_format = "   ".to_string();
+    curr.window_screen = "DISPLAY1".to_string();
+    curr.tone_mapping = "bt2446a".to_string();
+    curr.sponsor_actions
+        .insert("intro".to_string(), "notify".to_string());
+
+    let diff = diff_settings_form_state(&saved, &curr, Language::Ja, &monitors);
+    let ids: Vec<&str> = diff.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "quality.format",
+            "window.screen",
+            "hdr.tone_mapping",
+            "sponsor.categories:intro",
+        ]
+    );
+    assert!(diff[0].note.is_some());
+    assert!(diff[1].after_text.contains("DISPLAY1"));
+    assert!(diff[1].after_text.contains("1920x1080"));
+    assert_eq!(diff[2].after_text, "bt.2446a");
+}
+
+/// ST-05: 秘匿設定（`ytdlp.po_token` / `youtube.api_key`）の差分表示に平文が露出しない。
+#[test]
+fn st_05_diff_masks_secret_values() {
+    let mut saved = default_settings_form_state();
+    let mut curr = saved.clone();
+    let secret_a = ["Secret", "Token", "Alpha", "111"].concat();
+    let secret_b = ["Secret", "ApiKey", "Beta", "222"].concat();
+    curr.po_token = secret_a.clone();
+    curr.youtube_api_key = secret_b.clone();
+
+    let diff1 = diff_settings_form_state(&saved, &curr, Language::En, &[]);
+    assert_eq!(diff1.len(), 2);
+    for item in &diff1 {
+        assert!(!item.before_text.contains(&secret_a));
+        assert!(!item.after_text.contains(&secret_a));
+        assert!(!item.before_text.contains(&secret_b));
+        assert!(!item.after_text.contains(&secret_b));
+        assert_eq!(item.before_text, "Unset");
+        assert_eq!(item.after_text, "***");
+    }
+
+    saved.youtube_api_key = secret_b;
+    curr.youtube_api_key = ["Secret", "ApiKey", "Gamma", "333"].concat();
+    curr.po_token.clear();
+    let diff2 = diff_settings_form_state(&saved, &curr, Language::En, &[]);
+    assert_eq!(diff2.len(), 1);
+    assert_eq!(diff2[0].id, "youtube.api_key");
+    assert_eq!(diff2[0].before_text, "***");
+    assert_eq!(diff2[0].after_text, "*** (modified)");
+}
+
+/// ST-06: `validate_optional_range` の境界値・空欄・不正文字列を検証する。
+#[test]
+fn st_06_validate_optional_range() {
+    assert_eq!(
+        validate_optional_range("   ", 0.25, 4.0),
+        RangeResult::Ok(String::new())
+    );
+    assert_eq!(
+        validate_optional_range("0.25", 0.25, 4.0),
+        RangeResult::Ok("0.25".to_string())
+    );
+    assert_eq!(
+        validate_optional_range(" 4.0 ", 0.25, 4.0),
+        RangeResult::Ok("4.0".to_string())
+    );
+    assert_eq!(
+        validate_optional_range("0.24", 0.25, 4.0),
+        RangeResult::Invalid("0.24".to_string())
+    );
+    assert_eq!(
+        validate_optional_range("4.1", 0.25, 4.0),
+        RangeResult::Invalid("4.1".to_string())
+    );
+    assert_eq!(
+        validate_optional_range("abc", 0.25, 4.0),
+        RangeResult::Invalid("abc".to_string())
+    );
+    assert_eq!(
+        validate_optional_range("NaN", 0.25, 4.0),
+        RangeResult::Invalid("NaN".to_string())
+    );
+}
+
+/// ST-07: `validate_auto_read_days` の空欄・0 以上整数・負数・小数・非数を検証する。
+#[test]
+fn st_07_validate_auto_read_days() {
+    assert_eq!(
+        validate_auto_read_days(""),
+        RangeResult::Ok("0".to_string())
+    );
+    assert_eq!(
+        validate_auto_read_days(" 0 "),
+        RangeResult::Ok("0".to_string())
+    );
+    assert_eq!(
+        validate_auto_read_days("30"),
+        RangeResult::Ok("30".to_string())
+    );
+    assert_eq!(
+        validate_auto_read_days("-1"),
+        RangeResult::Invalid("-1".to_string())
+    );
+    assert_eq!(
+        validate_auto_read_days("1.5"),
+        RangeResult::Invalid("1.5".to_string())
+    );
+    assert_eq!(
+        validate_auto_read_days("xyz"),
+        RangeResult::Invalid("xyz".to_string())
+    );
+}
+
+/// ST-08: `validate_wheel_delta` の空欄スキップ・境界 ±100・範囲外・非数を検証する。
+#[test]
+fn st_08_validate_wheel_delta() {
+    assert_eq!(validate_wheel_delta("  "), WheelDeltaResult::Skip);
+    assert_eq!(
+        validate_wheel_delta("-100"),
+        WheelDeltaResult::Ok("-100".to_string())
+    );
+    assert_eq!(
+        validate_wheel_delta("100"),
+        WheelDeltaResult::Ok("100".to_string())
+    );
+    assert_eq!(
+        validate_wheel_delta("2.5"),
+        WheelDeltaResult::Ok("2.5".to_string())
+    );
+    assert_eq!(
+        validate_wheel_delta("101"),
+        WheelDeltaResult::Invalid("101".to_string())
+    );
+    assert_eq!(
+        validate_wheel_delta("-100.5"),
+        WheelDeltaResult::Invalid("-100.5".to_string())
+    );
+    assert_eq!(
+        validate_wheel_delta("inf"),
+        WheelDeltaResult::Invalid("inf".to_string())
+    );
+}
+
+/// ST-09: `is_valid_pip_geometry`・`validate_non_negative_int_optional`・`normalize_optional_raw` を検証する。
+#[test]
+fn st_09_pip_geometry_and_timeout_validation() {
+    assert!(is_valid_pip_geometry("480x270"));
+    assert!(is_valid_pip_geometry("480x270-40-40"));
+    assert!(is_valid_pip_geometry("1280x720+10+20"));
+    assert!(!is_valid_pip_geometry("4x4"));
+    assert!(!is_valid_pip_geometry("480x270-40"));
+    assert!(!is_valid_pip_geometry("abc"));
+
+    assert_eq!(
+        validate_non_negative_int_optional(""),
+        RangeResult::Ok(String::new())
+    );
+    assert_eq!(
+        validate_non_negative_int_optional("0"),
+        RangeResult::Ok("0".to_string())
+    );
+    assert_eq!(
+        validate_non_negative_int_optional("30000"),
+        RangeResult::Ok("30000".to_string())
+    );
+    assert_eq!(
+        validate_non_negative_int_optional("-5"),
+        RangeResult::Invalid("-5".to_string())
+    );
+    assert_eq!(normalize_optional_raw("  42  "), "42");
+}
+
+/// ST-10: 全保存成功時に全変更項目が `saved_snapshot` に確定され差分 0 になる。
+#[test]
+fn st_10_execute_settings_save_commits_all_on_success() {
+    let mut saved = default_settings_form_state();
+    let mut form = saved.clone();
+    form.ui_theme = "light".to_string();
+    form.ui_density = "compact".to_string();
+    form.tone_mapping = "bt2390".to_string();
+    form.shortcuts_on = true;
+
+    let mut written = Vec::new();
+    let res = execute_settings_save(&mut saved, &form, |k, v| {
+        written.push((k, v.to_string()));
+        Ok(())
+    });
+
+    assert!(res.validation_errors.is_empty());
+    assert!(res.failed_writes.is_empty());
+    assert!(written.contains(&("hdr.tone_mapping", "bt.2390".to_string())));
+    assert!(written.contains(&("ui.shortcuts", "on".to_string())));
+    assert!(diff_settings_form_state(&saved, &form, Language::Ja, &[]).is_empty());
+}
+
+/// ST-11: 途中失敗時は成功済み項目だけ `saved_snapshot` へ反映し、失敗項目以降は未保存のまま残す（`onCommitted` 不変条件）。
+#[test]
+fn st_11_execute_settings_save_partial_failure_keeps_failed_unsaved() {
+    let mut saved = default_settings_form_state();
+    let mut form = saved.clone();
+    form.ui_theme = "light".to_string();
+    form.ui_density = "compact".to_string();
+    form.ui_language = "en".to_string();
+
+    let res = execute_settings_save(&mut saved, &form, |k, _| {
+        if k == "ui.density" {
+            Err("db busy".to_string())
+        } else {
+            Ok(())
+        }
+    });
+
+    assert_eq!(res.committed_keys, vec!["ui.theme"]);
+    assert_eq!(res.failed_writes.len(), 1);
+    assert_eq!(res.failed_writes[0].0, "ui.density");
+    // 成功済みの ui.theme だけスナップショットへ反映済み
+    assert_eq!(saved.ui_theme, "light");
+    // 失敗した ui.density と未実行の ui.language は未保存のまま残る
+    assert_eq!(saved.ui_density, "comfortable");
+    assert_eq!(saved.ui_language, "ja");
+
+    let remaining = diff_settings_form_state(&saved, &form, Language::Ja, &[]);
+    let remaining_ids: Vec<&str> = remaining.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(remaining_ids, vec!["ui.density", "ui.language"]);
+}
+
+/// ST-12: バリデーション不正項目と有効項目が混在するとき、有効項目のみ保存・コミットし不正項目はエラー報告する。
+#[test]
+fn st_12_execute_settings_save_mixed_valid_and_invalid() {
+    let mut saved = default_settings_form_state();
+    let mut form = saved.clone();
+    form.initial_speed = "9.9".to_string(); // 範囲外（0.25..4.0）
+    form.close_on_eof = true; // 有効
+
+    let res = execute_settings_save(&mut saved, &form, |_k, _v| Ok(()));
+    assert_eq!(res.validation_errors, vec!["player.initial_speed: 9.9"]);
+    assert_eq!(res.committed_keys, vec!["player.close_on_eof"]);
+    assert!(saved.close_on_eof);
+    assert_eq!(saved.initial_speed, "");
+}
+
+/// P11-TILE-001: `/settings` 保存計画が廃止 3 キーを除外し `pip.geometry` の空欄復元・検証を行う。
+#[test]
+fn p11_tile_001_settings_save_plan_handles_pip_geometry_and_omits_obsolete_keys() {
+    for removed in ["pip.default", "pip.fit_aspect", "pip.quality.format"] {
+        assert!(
+            !SETTING_KEYS.contains(&removed),
+            "廃止キー {removed} が SETTING_KEYS に残っていないこと"
+        );
+    }
+    assert!(SETTING_KEYS.contains(&"pip.geometry"));
+
+    let saved = default_settings_form_state();
+    let mut form = saved.clone();
+    form.pip_geometry = "640x360+20+20".to_string();
+    let plan = build_save_plan(&saved, &form);
+    assert!(plan.validation_errors.is_empty());
+    assert_eq!(plan.ops.len(), 1);
+    assert_eq!(plan.ops[0].db_key, "pip.geometry");
+    assert_eq!(plan.ops[0].write_value, "640x360+20+20");
+
+    // 空欄入力は既定値 "480x270-40-40" へ復元保存される
+    let mut saved2 = saved.clone();
+    saved2.pip_geometry = "640x360+20+20".to_string();
+    let mut form2 = saved2.clone();
+    form2.pip_geometry = "   ".to_string();
+    let plan2 = build_save_plan(&saved2, &form2);
+    assert!(plan2.validation_errors.is_empty());
+    assert_eq!(plan2.ops[0].db_key, "pip.geometry");
+    assert_eq!(plan2.ops[0].write_value, DEFAULT_PIP_GEOMETRY);
+
+    // 旧 DB に廃止 3 キーが残存していてもロード・差分判定・保存計画にエラーや不要差分が出ないこと
+    let mut legacy_vals = HashMap::new();
+    legacy_vals.insert("pip.default".to_string(), Some("off".to_string()));
+    legacy_vals.insert("pip.fit_aspect".to_string(), Some("off".to_string()));
+    legacy_vals.insert(
+        "pip.quality.format".to_string(),
+        Some("bv*[height<=480]+ba/b".to_string()),
+    );
+    legacy_vals.insert(
+        "pip.geometry".to_string(),
+        Some("640x360-20-20".to_string()),
+    );
+    let parsed_legacy = parse_settings_form_state(&legacy_vals);
+    assert_eq!(parsed_legacy.pip_geometry, "640x360-20-20");
+    let legacy_plan = build_save_plan(&parsed_legacy, &parsed_legacy);
+    assert!(legacy_plan.validation_errors.is_empty());
+    assert!(legacy_plan.ops.is_empty());
+}
+
+/// ST-13: 節検索フィルタが日本語・英語・`extra_labels`・大小無視・0 件・全 20 節を正しく判定する。
+#[test]
+fn st_13_filter_section_ids() {
+    assert_eq!(filter_section_ids("", Language::Ja).len(), 20);
+    assert_eq!(filter_section_ids("   ", Language::En).len(), 20);
+
+    let ja_hits = filter_section_ids("画質", Language::Ja);
+    assert!(ja_hits.contains(&SettingsSectionId::Quality));
+    let geo_hits = filter_section_ids("pip.geometry", Language::Ja);
+    assert!(geo_hits.contains(&SettingsSectionId::Window));
+
+    let en_hits = filter_section_ids("TONE MAPPING", Language::En);
+    assert!(en_hits.contains(&SettingsSectionId::Hdr));
+    assert_eq!(en_hits.len(), 1);
+
+    let extra_hits = filter_section_ids("PO TOKEN", Language::Ja);
+    assert!(extra_hits.contains(&SettingsSectionId::Deps));
+
+    let diag_hits = filter_section_ids("deno", Language::Ja);
+    assert!(diag_hits.contains(&SettingsSectionId::Diag));
+
+    // Phase 4-8b 追加 6 節の検索確認
+    assert!(filter_section_ids("カテゴリ", Language::Ja).contains(&SettingsSectionId::Categories));
+    assert!(filter_section_ids("ブロック", Language::Ja).contains(&SettingsSectionId::Blocked));
+    assert!(filter_section_ids("NG フィルタ", Language::Ja).contains(&SettingsSectionId::Filters));
+    assert!(filter_section_ids("NG ユーザー", Language::Ja).contains(&SettingsSectionId::NgUsers));
+    assert!(filter_section_ids("VACUUM", Language::En).contains(&SettingsSectionId::Ops));
+    assert!(filter_section_ids("通知履歴", Language::Ja).contains(&SettingsSectionId::Notices));
+
+    // Phase 4-8c 追加 update 節の検索確認
+    assert!(filter_section_ids("アプリの更新", Language::Ja).contains(&SettingsSectionId::Update));
+    assert!(filter_section_ids("今すぐ確認", Language::Ja).contains(&SettingsSectionId::Update));
+    assert!(filter_section_ids("App update", Language::En).contains(&SettingsSectionId::Update));
+
+    assert!(filter_section_ids("zzz_no_such_setting_xyz", Language::Ja).is_empty());
+}
+
+/// ST-14: 離脱確認判定と TextInput 可視判定ヘルパを検証する。
+#[test]
+fn st_14_unsaved_leave_and_input_visibility_helpers() {
+    assert!(should_confirm_unsaved_leave(false, true, true, true, false));
+    assert!(!should_confirm_unsaved_leave(true, true, true, true, false));
+    assert!(!should_confirm_unsaved_leave(
+        false, false, true, true, false
+    ));
+    assert!(!should_confirm_unsaved_leave(
+        false, true, false, true, false
+    ));
+    assert!(!should_confirm_unsaved_leave(false, true, true, true, true));
+    assert!(!should_confirm_unsaved_leave(
+        false, true, true, false, false
+    ));
+
+    assert!(is_settings_section_input_visible(true, true));
+    assert!(!is_settings_section_input_visible(false, true));
+    assert!(!is_settings_section_input_visible(true, false));
+
+    assert!(is_settings_custom_quality_input_visible(true, true, true));
+    assert!(!is_settings_custom_quality_input_visible(true, true, false));
+    assert!(!is_settings_custom_quality_input_visible(false, true, true));
+}
+
+/// ST-15: `TONE_MAPPINGS` と mpv 値の双方向変換を検証する。
+#[test]
+fn st_15_tone_mapping_roundtrip() {
+    assert_eq!(tone_mapping_to_mpv("bt2390"), "bt.2390");
+    assert_eq!(tone_mapping_to_mpv("bt2446a"), "bt.2446a");
+    assert_eq!(tone_mapping_to_mpv("hable"), "hable");
+    assert_eq!(tone_mapping_from_mpv("bt.2390"), Some("bt2390"));
+    assert_eq!(tone_mapping_from_mpv("bt.2446a"), Some("bt2446a"));
+    assert_eq!(tone_mapping_from_mpv("bt2390"), Some("bt2390"));
+    assert_eq!(tone_mapping_from_mpv("unknown"), None);
+}
+
+/// ST-16: 全体画質適用時の個別指定除外（`format_overrides`）と部分失敗後の再適用対象解決を検証する。
+#[test]
+fn st_16_quality_apply_targets_and_pending_retry() {
+    let overrides = HashSet::from([2u32, 4u32]);
+    assert_eq!(
+        select_quality_apply_targets(&[1, 2, 3, 4, 5], &overrides),
+        vec![1, 3, 5]
+    );
+    // 新規コミットがある場合はその式を優先
+    assert_eq!(
+        resolve_quality_to_apply(Some("bv*+ba/b"), None, "bv*+ba/b"),
+        Some("bv*+ba/b".to_string())
+    );
+    // 新規コミットなしでも前回部分失敗の pending が現在実効式と一致すれば再適用対象になる
+    assert_eq!(
+        resolve_quality_to_apply(None, Some("bv*+ba/b"), "bv*+ba/b"),
+        Some("bv*+ba/b".to_string())
+    );
+    // 現在実効式と不一致または空なら再適用しない
+    assert_eq!(
+        resolve_quality_to_apply(
+            None,
+            Some("bv*+ba/b"),
+            "bv*[height<=1080]+ba/b[height<=1080]"
+        ),
+        None
+    );
+    assert_eq!(resolve_quality_to_apply(None, Some("bv*+ba/b"), ""), None);
+}
+
+/// ST-17: 非 `/settings` タブ遷移時に未保存離脱モーダルが孤立残留しないことを検証する。
+#[test]
+fn st_17_unsaved_leave_modal_requires_settings_tab() {
+    assert!(is_unsaved_leave_modal_active(true, true));
+    assert!(!is_unsaved_leave_modal_active(false, true));
+    assert!(!is_unsaved_leave_modal_active(true, false));
+    assert!(!is_unsaved_leave_modal_active(false, false));
+}
+
+/// ST-18: YouTube Data API 接続テスト結果がテスト時キーと現在入力一致かつ非空のときのみ表示されることを検証する。
+#[test]
+fn st_18_ytapi_test_result_matches_current_key_only() {
+    let key_a = ["Sample", "Key", "Alpha"].concat();
+    let key_b = ["Sample", "Key", "Beta"].concat();
+    assert!(should_show_ytapi_test_result(
+        &key_a,
+        &format!("  {key_a}  ")
+    ));
+    assert!(!should_show_ytapi_test_result(&key_a, &key_b));
+    assert!(!should_show_ytapi_test_result(&key_a, ""));
+    assert!(!should_show_ytapi_test_result("", ""));
+}
+
+/// ST-19: 未初期化・読込中・保存中の設定フォームは編集・保存・接続テスト不可であることを検証する。
+#[test]
+fn st_19_uninitialized_settings_blocks_edit_and_save() {
+    assert!(can_edit_or_save_settings(true, false, false));
+    assert!(!can_edit_or_save_settings(false, false, false));
+    assert!(!can_edit_or_save_settings(true, true, false));
+    assert!(!can_edit_or_save_settings(true, false, true));
+}
+
+/// ST-20: 非 `Window` 経路からの離脱モーダル起動時の遅延フォーカス要求・1 回消費・非アクティブ/閉鎖時解除を検証する。
+#[test]
+fn st_20_unsaved_leave_modal_deferred_focus_lifecycle() {
+    let mut st = UnsavedLeaveModalFocusState::default();
+    assert!(!st.take_deferred_focus(true));
+
+    // 起動要求 → アクティブ時の初回消費のみ true、2 回目は false
+    st.request_deferred_focus();
+    assert!(st.needs_focus);
+    assert!(st.take_deferred_focus(true));
+    assert!(!st.needs_focus);
+    assert!(!st.take_deferred_focus(true));
+
+    // モーダルが既に非アクティブ（他タブ遷移等）なら要求を破棄して false
+    st.request_deferred_focus();
+    assert!(!st.take_deferred_focus(false));
+    assert!(!st.needs_focus);
+
+    // 明示的な clear でも解除される
+    st.request_deferred_focus();
+    st.clear();
+    assert!(!st.needs_focus);
+    assert!(!st.take_deferred_focus(true));
+}
+
+/// ST-21: `ui.font_family` の既定値・正規化・差分検出・保存計画・`apply_committed_field`・節検索を検証する。
+#[test]
+fn st_21_ui_font_family_parse_diff_save_and_commit() {
+    let def = default_settings_form_state();
+    assert_eq!(def.ui_font_family, "meiryo_ui");
+
+    // 正規化（未設定・未知値→meiryo_ui、前後空白・大文字許容）
+    for (raw_val, expected) in [
+        (None, "meiryo_ui"),
+        (Some("meiryo_ui"), "meiryo_ui"),
+        (Some("biz_udp_gothic"), "biz_udp_gothic"),
+        (Some("  BIZ_UDP_GOTHIC  "), "biz_udp_gothic"),
+        (Some("system"), "system"),
+        (Some(" SYSTEM "), "system"),
+        (Some("unknown_font"), "meiryo_ui"),
+        (Some(""), "meiryo_ui"),
+    ] {
+        let mut vals = HashMap::new();
+        vals.insert("ui.font_family".to_string(), raw_val.map(str::to_string));
+        assert_eq!(parse_settings_form_state(&vals).ui_font_family, expected);
+    }
+
+    // 差分検出（日本語・英語）
+    let mut saved = default_settings_form_state();
+    let mut form = saved.clone();
+    form.ui_font_family = "system".to_string();
+
+    let diffs_ja = diff_settings_form_state(&saved, &form, Language::Ja, &[]);
+    assert_eq!(diffs_ja.len(), 1);
+    assert_eq!(diffs_ja[0].id, "ui.font_family");
+    assert_eq!(diffs_ja[0].field_label, "UI フォント");
+    assert_eq!(diffs_ja[0].before_text, "Meiryo UI");
+    assert_eq!(diffs_ja[0].after_text, "システム既定");
+
+    let diffs_en = diff_settings_form_state(&saved, &form, Language::En, &[]);
+    assert_eq!(diffs_en.len(), 1);
+    assert_eq!(diffs_en[0].field_label, "UI font");
+    assert_eq!(diffs_en[0].before_text, "Meiryo UI");
+    assert_eq!(diffs_en[0].after_text, "System default");
+
+    // 保存計画と apply_committed_field
+    let plan = build_save_plan(&saved, &form);
+    assert!(plan.validation_errors.is_empty());
+    assert_eq!(plan.ops.len(), 1);
+    assert_eq!(plan.ops[0].db_key, "ui.font_family");
+    assert_eq!(plan.ops[0].write_value, "system");
+    assert_eq!(
+        plan.ops[0].committed,
+        CommittedField::UiFontFamily("system".to_string())
+    );
+
+    apply_committed_field(&mut saved, &plan.ops[0].committed);
+    assert_eq!(saved.ui_font_family, "system");
+    assert!(diff_settings_form_state(&saved, &form, Language::Ja, &[]).is_empty());
+
+    // 節検索で UI 節がヒットする
+    assert!(filter_section_ids("UI フォント", Language::Ja).contains(&SettingsSectionId::Ui));
+    assert!(filter_section_ids("ui.font_family", Language::En).contains(&SettingsSectionId::Ui));
+}
+
+#[test]
+fn player_backend_setting_parse_diff_and_save_plan() {
+    for (raw_val, expected) in [
+        (None, "ytb-player"),
+        (Some("mpv"), "mpv"),
+        (Some(" MPV "), "mpv"),
+        (Some("ytb-player"), "ytb-player"),
+        (Some(" YTB-PLAYER "), "ytb-player"),
+        (Some("invalid"), "ytb-player"),
+        (Some(""), "ytb-player"),
+    ] {
+        let mut vals = HashMap::new();
+        vals.insert("player.backend".to_string(), raw_val.map(str::to_string));
+        assert_eq!(parse_settings_form_state(&vals).player_backend, expected);
+    }
+
+    let mut saved = default_settings_form_state();
+    assert_eq!(saved.player_backend, "ytb-player");
+    let mut form = saved.clone();
+    form.player_backend = "mpv".to_string();
+
+    let diffs_ja = diff_settings_form_state(&saved, &form, Language::Ja, &[]);
+    assert_eq!(diffs_ja.len(), 1);
+    assert_eq!(diffs_ja[0].id, "player.backend");
+
+    let plan = build_save_plan(&saved, &form);
+    assert!(plan.validation_errors.is_empty());
+    assert_eq!(plan.ops.len(), 1);
+    assert_eq!(plan.ops[0].db_key, "player.backend");
+    assert_eq!(plan.ops[0].write_value, "mpv");
+    assert_eq!(
+        plan.ops[0].committed,
+        CommittedField::PlayerBackend("mpv".to_string())
+    );
+
+    apply_committed_field(&mut saved, &plan.ops[0].committed);
+    assert_eq!(saved.player_backend, "mpv");
+    assert!(diff_settings_form_state(&saved, &form, Language::Ja, &[]).is_empty());
+
+    assert!(filter_section_ids("player.backend", Language::En).contains(&SettingsSectionId::Player));
+}
