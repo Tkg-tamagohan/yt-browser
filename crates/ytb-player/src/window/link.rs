@@ -1,0 +1,789 @@
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::audio::PlaybackShared;
+use crate::ffmpeg::VideoPlaybackShared;
+use crate::hdr::ToneMapping;
+use crate::render::GpuYuvRenderer;
+
+struct WindowPlaybackState {
+    video: Option<Arc<VideoPlaybackShared>>,
+    audio: Option<Arc<PlaybackShared>>,
+    /// (開始時刻, 基準位置, pause, duration, speed)
+    fallback_clock: Option<(Instant, f64, bool, f64, f64)>,
+    generation: u64,
+}
+
+/// mpv 互換の窓制御状態。`geometry` は `WxH` または `WxH±x±y`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowControlState {
+    pub fullscreen: bool,
+    pub maximized: bool,
+    pub ontop: bool,
+    pub border: bool,
+    pub geometry: Option<String>,
+}
+
+impl Default for WindowControlState {
+    fn default() -> Self {
+        Self {
+            fullscreen: false,
+            maximized: false,
+            ontop: true,
+            border: false,
+            geometry: None,
+        }
+    }
+}
+
+/// geometry 文字列が mpv 互換形式でないことを表すエラー。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GeometryParseError;
+
+impl std::fmt::Display for GeometryParseError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("invalid geometry")
+    }
+}
+
+impl std::error::Error for GeometryParseError {}
+
+/// `WxH±x±y` の解釈済み geometry。負の座標は mpv 同様に右・下からの距離を表す。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GeometrySpec {
+    pub width: u32,
+    pub height: u32,
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+}
+
+/// mpv geometry 文字列を解釈する。空文字は「指定なし」として受理する。
+pub fn parse_geometry(value: &str) -> Result<Option<GeometrySpec>, GeometryParseError> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let position_at = value.find(['+', '-']).unwrap_or(value.len());
+    let (size, position) = value.split_at(position_at);
+    let (width, height) = size.split_once('x').ok_or(GeometryParseError)?;
+    if width.is_empty()
+        || height.is_empty()
+        || !width.bytes().all(|byte| byte.is_ascii_digit())
+        || !height.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(GeometryParseError);
+    }
+    let width = width.parse::<u32>().map_err(|_| GeometryParseError)?;
+    let height = height.parse::<u32>().map_err(|_| GeometryParseError)?;
+    if width == 0 || height == 0 {
+        return Err(GeometryParseError);
+    }
+    if position.is_empty() {
+        return Ok(Some(GeometrySpec {
+            width,
+            height,
+            x: None,
+            y: None,
+        }));
+    }
+    let (x, y) = parse_signed_pair(position).ok_or(GeometryParseError)?;
+    Ok(Some(GeometrySpec {
+        width,
+        height,
+        x: Some(x),
+        y: Some(y),
+    }))
+}
+
+fn parse_signed_pair(value: &str) -> Option<(i32, i32)> {
+    let first_sign = match value.as_bytes().first()? {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let rest = &value[1..];
+    let digits = rest
+        .bytes()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    if digits == 0 {
+        return None;
+    }
+    let x = rest[..digits].parse::<i32>().ok()? * first_sign;
+    let remainder = &rest[digits..];
+    let second_sign = match remainder.as_bytes().first()? {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let y_digits = &remainder[1..];
+    if y_digits.is_empty() || !y_digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let y = y_digits.parse::<i32>().ok()? * second_sign;
+    Some((x, y))
+}
+
+/// 窓入力から上位層へ受け渡す再生操作イベント。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WindowInputEvent {
+    AdjustVolumeTicks(f64),
+    SilentFrameStep,
+    SilentFrameBackStep,
+    TogglePause,
+}
+
+type WindowInputNotify = Arc<dyn Fn() + Send + Sync>;
+type WindowWakeNotify = Arc<dyn Fn() + Send + Sync>;
+
+pub(super) const WINDOW_INPUT_QUEUE_CAPACITY: usize = 64;
+
+/// イベントループ側で検出した窓プロパティ変更。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowPropertyValue {
+    Bool(bool),
+    U64(u64),
+}
+
+/// 窓スレッド側の GPU 描画器初期化状態（起動順序バリア＋窓 `Arc<GpuYuvRenderer>` 共用）。
+pub enum RendererReadyState {
+    Pending,
+    Ready(Arc<GpuYuvRenderer>),
+    Unavailable,
+}
+
+/// IPC セッションと winit イベントループの間で再生対象と窓制御を受け渡す共有状態。
+pub struct WindowPlaybackLink {
+    state: Mutex<WindowPlaybackState>,
+    window_control: Mutex<WindowControlState>,
+    window_control_revision: AtomicU64,
+    geometry_revision: AtomicU64,
+    media_title: Mutex<Option<String>>,
+    window_id: Mutex<Option<u64>>,
+    window_mode: AtomicBool,
+    window_notifications: Mutex<Vec<(&'static str, WindowPropertyValue)>>,
+    shutdown: AtomicBool,
+    tone_mapping: Mutex<ToneMapping>,
+    hdr_compute_peak: AtomicBool,
+    input_events: Mutex<VecDeque<WindowInputEvent>>,
+    input_notify: Mutex<Option<WindowInputNotify>>,
+    wake_notify: Mutex<Option<WindowWakeNotify>>,
+    frame_wake_notify: Mutex<Option<WindowWakeNotify>>,
+    session_notify: Mutex<Option<WindowWakeNotify>>,
+    renderer_state: Mutex<RendererReadyState>,
+    renderer_ready: Condvar,
+}
+
+impl WindowPlaybackLink {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(WindowPlaybackState {
+                video: None,
+                audio: None,
+                fallback_clock: None,
+                generation: 0,
+            }),
+            window_control: Mutex::new(WindowControlState::default()),
+            window_control_revision: AtomicU64::new(0),
+            geometry_revision: AtomicU64::new(0),
+            media_title: Mutex::new(None),
+            window_id: Mutex::new(None),
+            window_mode: AtomicBool::new(false),
+            window_notifications: Mutex::new(Vec::new()),
+            shutdown: AtomicBool::new(false),
+            tone_mapping: Mutex::new(ToneMapping::Clip),
+            hdr_compute_peak: AtomicBool::new(false),
+            input_events: Mutex::new(VecDeque::new()),
+            input_notify: Mutex::new(None),
+            wake_notify: Mutex::new(None),
+            frame_wake_notify: Mutex::new(None),
+            session_notify: Mutex::new(None),
+            renderer_state: Mutex::new(RendererReadyState::Unavailable),
+            renderer_ready: Condvar::new(),
+        }
+    }
+
+    pub fn set_renderer_ready(&self, renderer: Arc<GpuYuvRenderer>) {
+        let mut state = self
+            .renderer_state
+            .lock()
+            .expect("renderer ready state poisoned");
+        *state = RendererReadyState::Ready(renderer);
+        self.renderer_ready.notify_all();
+    }
+
+    pub fn set_renderer_unavailable(&self) {
+        let mut state = self
+            .renderer_state
+            .lock()
+            .expect("renderer ready state poisoned");
+        *state = RendererReadyState::Unavailable;
+        self.renderer_ready.notify_all();
+    }
+
+    pub fn renderer(&self) -> Option<Arc<GpuYuvRenderer>> {
+        let state = self
+            .renderer_state
+            .lock()
+            .expect("renderer ready state poisoned");
+        match &*state {
+            RendererReadyState::Ready(renderer) => Some(Arc::clone(renderer)),
+            RendererReadyState::Pending | RendererReadyState::Unavailable => None,
+        }
+    }
+
+    /// 窓モード起動時に `GpuYuvRenderer` の初期化完了をキャンセル監視付き（上限 `timeout`）で待つ。
+    /// ヘッドレス時は初期状態が `Unavailable` のため待機 0 ms で `None` を返す。
+    pub fn wait_for_renderer(
+        &self,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Option<Arc<GpuYuvRenderer>> {
+        let deadline = Instant::now() + timeout;
+        let mut state = self
+            .renderer_state
+            .lock()
+            .expect("renderer ready state poisoned");
+        loop {
+            match &*state {
+                RendererReadyState::Ready(renderer) => return Some(Arc::clone(renderer)),
+                RendererReadyState::Unavailable => return None,
+                RendererReadyState::Pending => {}
+            }
+            if self.shutdown.load(Ordering::Acquire)
+                || cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+            {
+                return None;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let wait_for = (deadline - now).min(Duration::from_millis(20));
+            let (next_state, _) = self
+                .renderer_ready
+                .wait_timeout(state, wait_for)
+                .expect("renderer ready state poisoned");
+            state = next_state;
+        }
+    }
+
+    pub fn set_hdr_options(&self, tone_mapping: ToneMapping, hdr_compute_peak: bool) {
+        *self.tone_mapping.lock().expect("tone mapping poisoned") = tone_mapping;
+        self.hdr_compute_peak
+            .store(hdr_compute_peak, Ordering::Release);
+        self.notify_wake();
+    }
+
+    pub fn hdr_options(&self) -> (ToneMapping, bool) {
+        (
+            *self.tone_mapping.lock().expect("tone mapping poisoned"),
+            self.hdr_compute_peak.load(Ordering::Acquire),
+        )
+    }
+
+    /// 入力イベント到着を上位層へ知らせるコールバックを登録する。
+    pub fn set_input_notify(&self, callback: Option<WindowInputNotify>) {
+        *self
+            .input_notify
+            .lock()
+            .expect("window input notify poisoned") = callback;
+    }
+
+    /// イベントループを即時起床させるコールバックを登録する。
+    pub fn set_wake_notify(&self, callback: Option<WindowWakeNotify>) {
+        *self
+            .wake_notify
+            .lock()
+            .expect("window wake notify poisoned") = callback;
+    }
+
+    /// 映像フレーム到着時にイベントループの起床スケジュール再評価だけを促すコールバックを登録する。
+    pub(super) fn set_frame_wake_notify(&self, callback: Option<WindowWakeNotify>) {
+        *self
+            .frame_wake_notify
+            .lock()
+            .expect("window frame wake notify poisoned") = callback;
+    }
+
+    pub fn set_session_notify(&self, callback: Option<WindowWakeNotify>) {
+        *self
+            .session_notify
+            .lock()
+            .expect("window session notify poisoned") = callback;
+    }
+
+    pub fn wake(&self) {
+        self.notify_wake();
+    }
+
+    fn notify_session(&self) {
+        if let Some(callback) = self
+            .session_notify
+            .lock()
+            .expect("window session notify poisoned")
+            .clone()
+        {
+            callback();
+        }
+    }
+
+    pub(super) fn notify_wake(&self) {
+        self.notify_session();
+        for callback in [self
+            .wake_notify
+            .lock()
+            .expect("window wake notify poisoned")
+            .clone()]
+        .into_iter()
+        .flatten()
+        {
+            callback();
+        }
+    }
+
+    pub(super) fn notify_frame_arrival(&self) {
+        self.notify_session();
+        let frame_cb = self
+            .frame_wake_notify
+            .lock()
+            .expect("window frame wake notify poisoned")
+            .clone();
+        if let Some(callback) = frame_cb {
+            callback();
+            return;
+        }
+        let wake_cb = self
+            .wake_notify
+            .lock()
+            .expect("window wake notify poisoned")
+            .clone();
+        if let Some(callback) = wake_cb {
+            callback();
+        }
+    }
+
+    pub(super) fn playback_paused(&self) -> bool {
+        self.state
+            .lock()
+            .expect("window playback state poisoned")
+            .fallback_clock
+            .map(|(_, _, paused, _, _)| paused)
+            .unwrap_or(true)
+    }
+
+    pub(crate) fn push_input_event(&self, event: WindowInputEvent) {
+        {
+            let mut events = self
+                .input_events
+                .lock()
+                .expect("window input events poisoned");
+            let mut coalesced = false;
+            if let WindowInputEvent::AdjustVolumeTicks(ticks) = event {
+                if let Some(WindowInputEvent::AdjustVolumeTicks(pending)) = events
+                    .iter_mut()
+                    .rev()
+                    .find(|queued| matches!(queued, WindowInputEvent::AdjustVolumeTicks(_)))
+                {
+                    *pending += ticks;
+                    coalesced = true;
+                }
+            }
+            if !coalesced {
+                if events.len() >= WINDOW_INPUT_QUEUE_CAPACITY {
+                    events.pop_front();
+                }
+                events.push_back(event);
+            }
+        }
+        let callback = self
+            .input_notify
+            .lock()
+            .expect("window input notify poisoned")
+            .clone();
+        if let Some(callback) = callback {
+            callback();
+        }
+    }
+
+    pub fn drain_input_events(&self) -> Vec<WindowInputEvent> {
+        self.input_events
+            .lock()
+            .expect("window input events poisoned")
+            .drain(..)
+            .collect()
+    }
+
+    pub fn set_playback(
+        self: &Arc<Self>,
+        video: Option<Arc<VideoPlaybackShared>>,
+        audio: Option<Arc<PlaybackShared>>,
+        start_seconds: f64,
+        duration_seconds: f64,
+        generation: u64,
+    ) {
+        let mut state = self.state.lock().expect("window playback state poisoned");
+        if generation < state.generation {
+            return;
+        }
+        state.generation = generation;
+        state.video = video;
+        state.audio = audio;
+        state.fallback_clock = Some((Instant::now(), start_seconds, false, duration_seconds, 1.0));
+        drop(state);
+        if let Some(video) = self.playback().0 {
+            let weak = Arc::downgrade(self);
+            video.set_frame_arrival_notify(Some(Arc::new(move || {
+                if let Some(link) = weak.upgrade() {
+                    link.notify_frame_arrival();
+                }
+            })));
+        }
+        self.notify_wake();
+    }
+
+    pub fn notify_seek(&self, seconds: f64, generation: u64) {
+        let mut state = self.state.lock().expect("window playback state poisoned");
+        if generation != state.generation {
+            return;
+        }
+        if let Some((instant, base, _, duration, _)) = state.fallback_clock.as_mut() {
+            *instant = Instant::now();
+            *base = clamp_media_seconds(seconds, *duration);
+        }
+        self.notify_wake();
+    }
+
+    /// 倍速をフォールバッククロックへ反映する。位置の連続性を保つため基準を畳み込む。
+    pub fn set_speed(&self, speed: f64) {
+        if let Some((instant, base, paused, duration, current)) = self
+            .state
+            .lock()
+            .expect("window playback state poisoned")
+            .fallback_clock
+            .as_mut()
+        {
+            if !*paused {
+                *base = clamp_media_seconds(
+                    *base + instant.elapsed().as_secs_f64() * (*current).max(0.0),
+                    *duration,
+                );
+                *instant = Instant::now();
+            }
+            *current = speed;
+        }
+        self.notify_wake();
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        if let Some((instant, base, current, duration, speed)) = self
+            .state
+            .lock()
+            .expect("window playback state poisoned")
+            .fallback_clock
+            .as_mut()
+        {
+            if paused == *current {
+                return;
+            }
+            if paused {
+                *base = clamp_media_seconds(
+                    *base + instant.elapsed().as_secs_f64() * (*speed).max(0.0),
+                    *duration,
+                );
+            } else {
+                *instant = Instant::now();
+            }
+            *current = paused;
+        }
+        self.notify_wake();
+    }
+
+    pub fn fallback_seconds(&self) -> f64 {
+        self.state
+            .lock()
+            .expect("window playback state poisoned")
+            .fallback_clock
+            .map(|(instant, base, paused, _duration, speed)| {
+                if paused {
+                    base
+                } else {
+                    base + instant.elapsed().as_secs_f64() * speed.max(0.0)
+                }
+            })
+            .unwrap_or(0.0)
+    }
+
+    pub fn playback_speed(&self) -> f64 {
+        self.state
+            .lock()
+            .expect("window playback state poisoned")
+            .fallback_clock
+            .map(|(_, _, _, _, speed)| speed)
+            .unwrap_or(1.0)
+    }
+
+    pub fn playback(
+        &self,
+    ) -> (
+        Option<Arc<VideoPlaybackShared>>,
+        Option<Arc<PlaybackShared>>,
+        u64,
+    ) {
+        let state = self.state.lock().expect("window playback state poisoned");
+        (state.video.clone(), state.audio.clone(), state.generation)
+    }
+
+    pub fn clear_playback(&self, generation: u64) {
+        let mut state = self.state.lock().expect("window playback state poisoned");
+        state.generation = state.generation.max(generation);
+        state.video = None;
+        state.audio = None;
+        state.fallback_clock = None;
+        drop(state);
+        self.notify_wake();
+    }
+
+    pub fn configure_window_control(&self, state: WindowControlState) {
+        *self.window_control.lock().expect("window control poisoned") = state;
+        self.geometry_revision.fetch_add(1, Ordering::AcqRel);
+        self.window_control_revision.fetch_add(1, Ordering::AcqRel);
+        self.notify_wake();
+    }
+
+    pub fn window_control_revision(&self) -> u64 {
+        self.window_control_revision.load(Ordering::Acquire)
+    }
+
+    pub fn geometry_revision(&self) -> u64 {
+        self.geometry_revision.load(Ordering::Acquire)
+    }
+
+    fn bump_window_control_revision(&self) {
+        self.window_control_revision.fetch_add(1, Ordering::AcqRel);
+        self.notify_wake();
+    }
+
+    fn remove_pending_window_notification_locked(
+        &self,
+        property: &'static str,
+        _control: &mut WindowControlState,
+    ) {
+        self.window_notifications
+            .lock()
+            .expect("window notifications poisoned")
+            .retain(|(queued, _)| *queued != property);
+    }
+
+    pub fn window_control_state(&self) -> WindowControlState {
+        self.window_control
+            .lock()
+            .expect("window control poisoned")
+            .clone()
+    }
+
+    pub fn set_fullscreen(&self, fullscreen: bool) {
+        let mut control = self.window_control.lock().expect("window control poisoned");
+        control.fullscreen = fullscreen;
+        self.bump_window_control_revision();
+        self.remove_pending_window_notification_locked("fullscreen", &mut control);
+    }
+
+    pub fn set_maximized(&self, maximized: bool) {
+        let mut control = self.window_control.lock().expect("window control poisoned");
+        control.maximized = maximized;
+        self.bump_window_control_revision();
+        self.remove_pending_window_notification_locked("window-maximized", &mut control);
+    }
+
+    pub fn set_ontop(&self, ontop: bool) {
+        let mut control = self.window_control.lock().expect("window control poisoned");
+        control.ontop = ontop;
+        self.bump_window_control_revision();
+        self.remove_pending_window_notification_locked("ontop", &mut control);
+    }
+
+    /// 窓 UI 起点でフルスクリーン状態を切り替え、IPC observer 通知もキューする。
+    pub fn set_fullscreen_from_ui(&self, fullscreen: bool) {
+        {
+            let mut control = self.window_control.lock().expect("window control poisoned");
+            control.fullscreen = fullscreen;
+            self.window_control_revision.fetch_add(1, Ordering::AcqRel);
+            let mut notifications = self
+                .window_notifications
+                .lock()
+                .expect("window notifications poisoned");
+            notifications.retain(|(queued, _)| *queued != "fullscreen");
+            notifications.push(("fullscreen", WindowPropertyValue::Bool(fullscreen)));
+        }
+        self.notify_session();
+        self.notify_wake();
+    }
+
+    /// 窓 UI 起点で常時最前面状態を切り替え、IPC observer 通知もキューする。
+    pub fn set_ontop_from_ui(&self, ontop: bool) {
+        {
+            let mut control = self.window_control.lock().expect("window control poisoned");
+            control.ontop = ontop;
+            self.window_control_revision.fetch_add(1, Ordering::AcqRel);
+            let mut notifications = self
+                .window_notifications
+                .lock()
+                .expect("window notifications poisoned");
+            notifications.retain(|(queued, _)| *queued != "ontop");
+            notifications.push(("ontop", WindowPropertyValue::Bool(ontop)));
+        }
+        self.notify_session();
+        self.notify_wake();
+    }
+
+    pub fn set_media_title(&self, title: Option<String>) {
+        let mut current = self.media_title.lock().expect("media title poisoned");
+        if *current != title {
+            *current = title;
+            drop(current);
+            self.notify_wake();
+        }
+    }
+
+    pub fn media_title(&self) -> Option<String> {
+        self.media_title
+            .lock()
+            .expect("media title poisoned")
+            .clone()
+    }
+
+    pub fn set_border(&self, border: bool) {
+        self.window_control
+            .lock()
+            .expect("window control poisoned")
+            .border = border;
+        self.bump_window_control_revision();
+    }
+
+    pub fn set_geometry(&self, geometry: Option<String>) {
+        self.window_control
+            .lock()
+            .expect("window control poisoned")
+            .geometry = geometry;
+        self.geometry_revision.fetch_add(1, Ordering::AcqRel);
+        self.bump_window_control_revision();
+    }
+
+    pub fn set_window_id(&self, window_id: u64) {
+        let mut current = self.window_id.lock().expect("window id poisoned");
+        if *current != Some(window_id) {
+            *current = Some(window_id);
+            self.queue_window_notification("window-id", WindowPropertyValue::U64(window_id));
+        }
+    }
+
+    /// OS 側で検出した fullscreen/maximized を、IPC 側の control revision が
+    /// 変わっていない場合だけ反映する。返り値は実際に反映できたかどうか。
+    pub fn sync_window_mode_if_revision(
+        &self,
+        fullscreen: bool,
+        maximized: bool,
+        expected_revision: u64,
+    ) -> bool {
+        let mut control = self.window_control.lock().expect("window control poisoned");
+        if self.window_control_revision() != expected_revision {
+            return false;
+        }
+        let changed = {
+            let mut notifications = self
+                .window_notifications
+                .lock()
+                .expect("window notifications poisoned");
+            let mut changed = false;
+            if control.fullscreen != fullscreen {
+                control.fullscreen = fullscreen;
+                notifications.retain(|(queued, _)| *queued != "fullscreen");
+                notifications.push(("fullscreen", WindowPropertyValue::Bool(fullscreen)));
+                changed = true;
+            }
+            if control.maximized != maximized {
+                control.maximized = maximized;
+                notifications.retain(|(queued, _)| *queued != "window-maximized");
+                notifications.push(("window-maximized", WindowPropertyValue::Bool(maximized)));
+                changed = true;
+            }
+            changed
+        };
+        drop(control);
+        if changed {
+            self.notify_session();
+        }
+        true
+    }
+
+    pub fn queue_window_notification(&self, property: &'static str, value: WindowPropertyValue) {
+        let mut notifications = self
+            .window_notifications
+            .lock()
+            .expect("window notifications poisoned");
+        notifications.retain(|(queued, _)| *queued != property);
+        notifications.push((property, value));
+        drop(notifications);
+        self.notify_session();
+    }
+
+    pub fn drain_window_notifications(&self) -> Vec<(&'static str, WindowPropertyValue)> {
+        std::mem::take(
+            &mut *self
+                .window_notifications
+                .lock()
+                .expect("window notifications poisoned"),
+        )
+    }
+
+    pub fn window_id(&self) -> Option<u64> {
+        *self.window_id.lock().expect("window id poisoned")
+    }
+
+    pub fn set_window_mode(&self, enabled: bool) {
+        self.window_mode.store(enabled, Ordering::Release);
+        let mut state = self
+            .renderer_state
+            .lock()
+            .expect("renderer ready state poisoned");
+        if enabled && matches!(*state, RendererReadyState::Unavailable) {
+            *state = RendererReadyState::Pending;
+        } else if !enabled && matches!(*state, RendererReadyState::Pending) {
+            *state = RendererReadyState::Unavailable;
+            self.renderer_ready.notify_all();
+        }
+    }
+
+    pub fn is_window_mode(&self) -> bool {
+        self.window_mode.load(Ordering::Acquire)
+    }
+
+    pub fn request_shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.notify_wake();
+        self.input_notify
+            .lock()
+            .expect("window input notify poisoned")
+            .take();
+    }
+
+    pub fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire)
+    }
+}
+
+fn clamp_media_seconds(seconds: f64, duration: f64) -> f64 {
+    if duration.is_finite() && duration > 0.0 {
+        seconds.min(duration)
+    } else {
+        seconds
+    }
+}
+
+impl Default for WindowPlaybackLink {
+    fn default() -> Self {
+        Self::new()
+    }
+}
