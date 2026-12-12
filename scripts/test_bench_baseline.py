@@ -535,5 +535,33 @@ class TestBenchBaseline(unittest.TestCase):
         self.assertEqual(agg_zero_cpu["status"], "error")
         self.assertIn("CPU サンプリング区間不足", agg_zero_cpu["error"])
 
+    def test_sc12_bench_package_reexports_and_cli_help(self) -> None:
+        from _bench import process_sampler, report, runners, seed_and_proxy, summary
+
+        self.assertIs(bench_baseline.parse_perf_jsonl, summary.parse_perf_jsonl)
+        self.assertIs(bench_baseline.evaluate_phase4b_criteria, summary.evaluate_phase4b_criteria)
+        self.assertIs(bench_baseline.WireCountingProxy, seed_and_proxy.WireCountingProxy)
+        self.assertIs(bench_baseline.seed_feed_db, seed_and_proxy.seed_feed_db)
+        self.assertIs(bench_baseline.sample_process_tree_snapshot, process_sampler.sample_process_tree_snapshot)
+        self.assertIs(bench_baseline._kill_perf_tree, process_sampler._kill_perf_tree)
+        self.assertIs(bench_baseline.measure_m2, runners.measure_m2)
+        self.assertIs(bench_baseline._aggregate_multi_play_runs, runners._aggregate_multi_play_runs)
+        self.assertIs(bench_baseline.format_markdown_summary, report.format_markdown_summary)
+        self.assertIs(bench_baseline.parse_metric_selection, report.parse_metric_selection)
+        self.assertEqual(bench_baseline.SCRIPTS_DIR, Path(__file__).resolve().parent)
+        self.assertEqual(bench_baseline.ROOT, Path(__file__).resolve().parent.parent)
+
+        proc = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve().parent / "bench_baseline.py"), "--help"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("--metrics", proc.stdout)
+        self.assertIn("--backend", proc.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

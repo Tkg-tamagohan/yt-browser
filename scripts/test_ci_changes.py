@@ -63,6 +63,8 @@ class TestCiChanges(unittest.TestCase):
                     "scripts/_test_support/helpers.py",
                     "scripts/_consistency/__init__.py",
                     "scripts/_consistency/rust_lex.py",
+                    "scripts/_bench/__init__.py",
+                    "scripts/_bench/summary.py",
                     "extension/popup.js",
                     "extension/manifest.json",
                 ]
@@ -160,6 +162,7 @@ class TestCiChanges(unittest.TestCase):
             ["scripts/subdir/tool.py"],
             ["scripts/_test_support/nested/tool.py"],
             ["scripts/_consistency/nested/tool.py"],
+            ["scripts/_bench/nested/tool.py"],
             ["scripts/helper.sh"],
         ):
             with self.subTest(unknown=unknown):
