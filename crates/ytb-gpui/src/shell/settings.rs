@@ -149,8 +149,10 @@ impl ShellView {
     ) {
         if self.settings.saving
             || self.settings.mgmt.ops_busy.is_active()
-            || self.app_update.installing
-            || self.is_update_modal_open()
+            || crate::logic::overlays::is_operation_locked_by_update_apply(
+                self.app_update.installing,
+                self.is_update_modal_open(),
+            )
         {
             return;
         }
@@ -178,7 +180,10 @@ impl ShellView {
     /// 非 `Window` 経路（キュー開始・ブックマーク再生・deep link・トースト再生・各画面の非同期再生完了）からの自動タブ遷移。
     /// `/settings` で保存中または未保存離脱確認対象の場合は強制遷移せずモーダル確認へ委譲する。
     pub(super) fn switch_tab_respecting_unsaved(&mut self, tab: NavTab, cx: &mut Context<Self>) {
-        if self.app_update.installing || self.is_update_modal_open() {
+        if crate::logic::overlays::is_operation_locked_by_update_apply(
+            self.app_update.installing,
+            self.is_update_modal_open(),
+        ) {
             return;
         }
         if self.active_tab == NavTab::Settings && tab != NavTab::Settings {
