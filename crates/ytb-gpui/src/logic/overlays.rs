@@ -133,17 +133,6 @@ pub const fn is_operation_locked_by_update_apply(
     update_installing || update_modal_open
 }
 
-/// アプリ更新確認モーダルを `Escape` や閉じるボタンで閉じられるか判定する。
-///
-/// `setup_open` 中は非表示、かつ更新適用処理（`update_installing`）中は閉鎖禁止とする。
-pub const fn can_dismiss_update_modal(
-    setup_open: bool,
-    update_modal_visible: bool,
-    update_installing: bool,
-) -> bool {
-    !setup_open && update_modal_visible && !update_installing
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,17 +312,12 @@ mod tests {
         );
     }
 
-    /// OV-04: アプリ更新適用中・更新モーダル表示中の操作ロック判定と閉鎖可否判定。
+    /// OV-04: アプリ更新適用中・更新モーダル表示中の操作ロック判定。
     #[test]
-    fn ov_04_update_apply_operation_lock_and_dismiss_guard() {
+    fn ov_04_update_apply_operation_lock() {
         assert!(!is_operation_locked_by_update_apply(false, false));
         assert!(is_operation_locked_by_update_apply(true, false));
         assert!(is_operation_locked_by_update_apply(false, true));
         assert!(is_operation_locked_by_update_apply(true, true));
-
-        assert!(!can_dismiss_update_modal(false, false, false));
-        assert!(can_dismiss_update_modal(false, true, false));
-        assert!(!can_dismiss_update_modal(false, true, true));
-        assert!(!can_dismiss_update_modal(true, true, false));
     }
 }

@@ -16,9 +16,9 @@ use crate::logic::context_menu::finish_playlist_add_with;
 
 use super::super::{NavTab, ShellView};
 
-/// `shell/overlays.rs` 以外からの状態書き換えをコンパイル時に遮断するコンテキストメニュー所有者。
+/// `shell/overlays/menus_and_dropdowns.rs` 以外からの状態書き換えをコンパイル時に遮断するコンテキストメニュー所有者。
 ///
-/// 全フィールドと状態遷移メソッドを `shell/overlays.rs` に非公開として閉じ込め、
+/// 全フィールドと状態遷移メソッドを `shell/overlays/menus_and_dropdowns.rs` に非公開として閉じ込め、
 /// 他モジュール（`shell/*` および `pages/*`）には読み取り専用参照のみを公開する。
 pub(in crate::shell) struct ManagedVideoContextMenu {
     target: Option<VideoContextMenuTarget>,
