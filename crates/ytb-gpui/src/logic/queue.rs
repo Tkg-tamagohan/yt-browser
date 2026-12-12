@@ -658,7 +658,7 @@ pub struct QueueStore {
     playlist_import_suspended: bool,
     deferred_playlist_persists: BTreeMap<i64, PlaylistPersistOp>,
     pub panel_open: bool,
-    pub panel_selected: QueueKey,
+    panel_selected: QueueKey,
     pub panel_side_tab: Option<QueuePanelSideTab>,
 }
 
@@ -726,12 +726,37 @@ impl QueueStore {
             .expect("一時キューエントリは常に存在する")
     }
 
-    /// 選択中タブの実効キー（消滅済みなら一時キュー `None` へ戻す）。
-    pub fn selected_queue_key(&self) -> QueueKey {
+    /// 選択中タブの実効キー（実在キー検証込み。消滅済みなら一時キュー `None` を返す）。
+    pub fn selected_panel(&self) -> QueueKey {
         if self.queues.contains_key(&self.panel_selected) {
             self.panel_selected
         } else {
             None
+        }
+    }
+
+    /// 選択中タブの実効キー（`selected_panel` の別名）。
+    pub fn selected_queue_key(&self) -> QueueKey {
+        self.selected_panel()
+    }
+
+    /// パネルの選択中タブを更新する。存在しないキーが渡された場合は一時キュー `None` へ正規化する。
+    pub fn set_selected_panel(&mut self, key: QueueKey) -> QueueKey {
+        self.panel_selected = if self.queues.contains_key(&key) {
+            key
+        } else {
+            None
+        };
+        self.panel_selected
+    }
+
+    /// 選択中タブが消滅済みキューを指していれば一時キュー `None` へ戻し、変更が発生したら `true` を返す。
+    pub fn reconcile_selected_panel(&mut self) -> bool {
+        if self.panel_selected.is_some() && !self.queues.contains_key(&self.panel_selected) {
+            self.panel_selected = None;
+            true
+        } else {
+            false
         }
     }
 
@@ -1230,13 +1255,12 @@ impl QueueStore {
                 q.index = 0;
                 q.playing_current = true;
             }
-            if self.panel_selected.is_none() {
+            if self.selected_panel().is_none() {
                 fx.selected_queue_invalidated = true;
             }
         } else {
             self.queues.remove(&key);
-            if self.panel_selected == key {
-                self.panel_selected = None;
+            if self.reconcile_selected_panel() {
                 fx.selected_queue_invalidated = true;
             }
         }
@@ -1274,10 +1298,7 @@ impl QueueStore {
     /// 「キューに追加」（FR-20・FR-45）。パネル選択中のキュー（消滅済みなら一時キュー）末尾へ積む。
     /// 対象キューが `MAX_QUEUE_ITEMS` に達している場合はメモリを変更せず `Err(QueueLimitError)` を返す。
     pub fn queue_add(&mut self, v: &VideoRef) -> Result<QueueEffects, QueueLimitError> {
-        let key = resolve_add_target(
-            self.panel_selected,
-            self.queues.contains_key(&self.panel_selected),
-        );
+        let key = self.selected_panel();
         self.queue_add_for_key(key, v)
     }
 
@@ -1609,8 +1630,7 @@ impl QueueStore {
                 }
             }
         }
-        if self.panel_selected.is_some() && !self.queues.contains_key(&self.panel_selected) {
-            self.panel_selected = None;
+        if self.reconcile_selected_panel() {
             fx.selected_queue_invalidated = true;
         }
         self.prune_meta();
@@ -2291,5 +2311,31 @@ mod tests {
             Some(10),
             gen_launched
         ));
+    }
+
+    #[test]
+    fn panel_selected_encapsulation_validates_and_reconciles() {
+        let mut store = QueueStore::new();
+        assert_eq!(store.selected_panel(), None);
+        assert!(!store.reconcile_selected_panel());
+
+        // 存在しないキューキーを指定しても一時キュー None へ正規化される
+        assert_eq!(store.set_selected_panel(Some(99)), None);
+        assert_eq!(store.selected_panel(), None);
+
+        // 実在するプレイリストキューを作成すれば選択でき、selected_queue_key とも一致する
+        let entry = store.new_entry("vidEncap001");
+        let _ = store.start_queue(Some(42), "PL42".into(), vec![entry], 0, 1);
+        assert_eq!(store.set_selected_panel(Some(42)), Some(42));
+        assert_eq!(store.selected_panel(), Some(42));
+        assert_eq!(store.selected_queue_key(), Some(42));
+        assert!(!store.reconcile_selected_panel());
+
+        // 内部的にキューが消滅した場合は selected_panel() が None を返し、
+        // reconcile_selected_panel() が true を返して内部状態も修復する
+        store.queues.remove(&Some(42));
+        assert_eq!(store.selected_panel(), None);
+        assert!(store.reconcile_selected_panel());
+        assert!(!store.reconcile_selected_panel());
     }
 }

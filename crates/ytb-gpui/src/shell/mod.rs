@@ -62,7 +62,7 @@ use crate::components::seek_bar::SeekBar;
 use crate::components::text_input::{TextInput, TextInputEvent};
 use crate::components::toast::{toast_stack, ToastAction, ToastKind, ToastQueue};
 use crate::components::video_context_menu::{
-    render_video_context_menu, ContextMenuSource, VideoContextMenuCallbacks, VideoContextMenuState,
+    render_video_context_menu, ContextMenuSource, VideoContextMenuCallbacks,
 };
 use crate::components::video_row::ThumbnailTracker;
 use crate::i18n::{t, t_fmt, Language};
@@ -463,7 +463,7 @@ pub struct ShellView {
     tz_offset_minutes: i32,
 
     // Phase 4-3c 共有コンテキストメニュー・行アクション多重送信ガード・一覧ショートカット
-    context_menu: VideoContextMenuState,
+    context_menu: overlays::ManagedVideoContextMenu,
     fav_in_flight: HashSet<String>,
     watch_later_in_flight: HashSet<String>,
     live_wait_in_flight: HashSet<String>,
@@ -898,7 +898,7 @@ impl ShellView {
                 TextInputEvent::Cancel => {
                     if this
                         .context_menu
-                        .input
+                        .input()
                         .read(cx)
                         .focus_handle(cx)
                         .is_focused(window)
@@ -1023,7 +1023,7 @@ impl ShellView {
             live_wait_ids: HashSet::new(),
             live_waits_req: 0,
             tz_offset_minutes,
-            context_menu: VideoContextMenuState::new(context_menu_input),
+            context_menu: overlays::ManagedVideoContextMenu::new(context_menu_input),
             fav_in_flight: HashSet::new(),
             watch_later_in_flight: HashSet::new(),
             live_wait_in_flight: HashSet::new(),
@@ -1124,7 +1124,7 @@ impl ShellView {
                         }
                         view.prune_shortcut_selection();
                         let close_stale_menu = matches!(
-                            view.context_menu.target.as_ref(),
+                            view.context_menu.target(),
                             Some(target)
                                 if matches!(
                                     target.source,
@@ -1216,7 +1216,7 @@ impl ShellView {
         self.save_playlist_input.update(cx, |input, cx| {
             input.set_theme(theme, cx);
         });
-        self.context_menu.input.update(cx, |input, cx| {
+        self.context_menu.input().update(cx, |input, cx| {
             input.set_theme(theme, cx);
         });
         self.bookmark_label_input.update(cx, |input, cx| {
@@ -1257,7 +1257,7 @@ impl ShellView {
         self.save_playlist_input.update(cx, |input, cx| {
             input.set_placeholder(save_pl_placeholder, cx);
         });
-        self.context_menu.input.update(cx, |input, cx| {
+        self.context_menu.input().update(cx, |input, cx| {
             input.set_placeholder(save_pl_placeholder, cx);
         });
         let bm_placeholder = t(lang, "bookmark.labelPlaceholder");
@@ -1848,17 +1848,17 @@ impl Render for ShellView {
         }
 
         // 共有コンテキストメニュー（QueuePanel より手前、トーストより奥）
-        if let Some(target) = self.context_menu.target.clone() {
+        if let Some(target) = self.context_menu.target().cloned() {
             let playlists = self.playlists_for_context_menu_source(target.source);
-            let input_non_empty = !self.context_menu.input.read(cx).text().trim().is_empty();
+            let input_non_empty = !self.context_menu.input().read(cx).text().trim().is_empty();
             let e_select = cx.entity().clone();
             let e_create = cx.entity().clone();
             root = root.child(render_video_context_menu(
                 &target,
                 &playlists,
-                self.context_menu.input.clone(),
+                self.context_menu.input().clone(),
                 input_non_empty,
-                self.context_menu.submitting,
+                self.context_menu.submitting(),
                 vp_w,
                 vp_h,
                 theme,
@@ -1868,14 +1868,14 @@ impl Render for ShellView {
                         e_select.update(cx, |this, cx| {
                             if this
                                 .context_menu
-                                .input
+                                .input()
                                 .read(cx)
                                 .focus_handle(cx)
                                 .is_focused(win)
                             {
                                 win.blur();
                                 this.context_menu
-                                    .input
+                                    .input()
                                     .update(cx, |i, cx| i.clear_marked_text(cx));
                             }
                             this.context_menu_select_playlist(pl_id, pl_name, cx);

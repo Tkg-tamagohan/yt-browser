@@ -152,9 +152,8 @@ impl ShellView {
                 match res {
                     Ok(Ok(page)) => {
                         if view.search.apply_initial(seq, q, page) {
-                            if should_close_context_menu_on_search_reset(
-                                view.context_menu.target.as_ref(),
-                            ) {
+                            if should_close_context_menu_on_search_reset(view.context_menu.target())
+                            {
                                 view.close_video_context_menu(cx);
                             }
                             if matches!(view.shortcut_selected, Some(ShortcutRowKey::Search(_))) {
@@ -512,13 +511,10 @@ impl ShellView {
                     });
 
                     let active_trigger =
-                        this.context_menu
-                            .target
-                            .as_ref()
-                            .and_then(|t| match &t.trigger {
-                                ContextMenuTrigger::ActionButton(k) => Some(k.as_str()),
-                                ContextMenuTrigger::RowRightClick => None,
-                            });
+                        this.context_menu.target().and_then(|t| match &t.trigger {
+                            ContextMenuTrigger::ActionButton(k) => Some(k.as_str()),
+                            ContextMenuTrigger::RowRightClick => None,
+                        });
                     let selected_vid = this.selected_search_video_id().map(str::to_string);
                     let render_ctx = SearchRowRenderCtx {
                         state: &this.search,

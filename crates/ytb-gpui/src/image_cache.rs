@@ -463,12 +463,14 @@ impl ImageCache {
         Ok(render_img)
     }
 
-    /// URL からバックグラウンドで画像を取得・デコードし、キャッシュへ格納して返す。
+    /// URL からバックグラウンドで画像を取得・デコードし、キャッシュへ格納して返す（テスト専用）。
     ///
+    /// 本番コードからは URL 検証コールバック必須の `fetch_or_get_validated` のみを使用する。
     /// - 既にキャッシュ済みなら即座に返す
     /// - 同一 URL が取得中なら in-flight へ合流して重複 HTTP 取得を抑止する
     /// - `Semaphore` で同時取得数を制限し、1 枚サイズ上限とタイムアウトを強制する
-    pub async fn fetch_or_get(
+    #[cfg(test)]
+    async fn fetch_or_get(
         &self,
         url: String,
         decoder: ImageDecoder,

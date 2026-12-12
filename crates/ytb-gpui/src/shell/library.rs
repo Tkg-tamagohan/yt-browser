@@ -80,7 +80,7 @@ impl ShellView {
         cx: &mut Context<Self>,
     ) {
         self.blur_any_focused_text_input(window, cx);
-        if should_close_context_menu_on_library_reset(self.context_menu.target.as_ref()) {
+        if should_close_context_menu_on_library_reset(self.context_menu.target()) {
             self.close_video_context_menu(cx);
         }
         if !self.library.session.switch_tab(tab) {
@@ -439,7 +439,7 @@ impl ShellView {
                     Ok(Ok(page)) => {
                         if view.library.apply_history_initial(req, page) {
                             if should_close_context_menu_on_library_reload(
-                                view.context_menu.target.as_ref(),
+                                view.context_menu.target(),
                                 view.library.session.active_tab == LibraryTab::History,
                                 same_filter,
                                 |vid| {
@@ -579,7 +579,7 @@ impl ShellView {
                         }
                         if view.library.session.active_tab == LibraryTab::History
                             && should_close_context_menu_on_library_item_removal(
-                                view.context_menu.target.as_ref(),
+                                view.context_menu.target(),
                                 &video_id,
                             )
                         {
@@ -711,7 +711,7 @@ impl ShellView {
                     Ok(Ok(items)) => {
                         if view.library.session.apply_favorites(req, items) {
                             if should_close_context_menu_on_library_reload(
-                                view.context_menu.target.as_ref(),
+                                view.context_menu.target(),
                                 view.library.session.active_tab == LibraryTab::Favorites,
                                 true,
                                 |vid| {
@@ -793,7 +793,7 @@ impl ShellView {
                     Ok(Ok(items)) => {
                         if view.library.session.apply_watch_later(req, items) {
                             if should_close_context_menu_on_library_reload(
-                                view.context_menu.target.as_ref(),
+                                view.context_menu.target(),
                                 view.library.session.active_tab == LibraryTab::WatchLater,
                                 true,
                                 |vid| {
@@ -867,7 +867,7 @@ impl ShellView {
         match maybe_q {
             None => {
                 if self.library.session.active_tab == LibraryTab::Search
-                    && should_close_context_menu_on_library_reset(self.context_menu.target.as_ref())
+                    && should_close_context_menu_on_library_reset(self.context_menu.target())
                 {
                     self.close_video_context_menu(cx);
                 }
@@ -887,7 +887,7 @@ impl ShellView {
         match maybe_q {
             None => {
                 if self.library.session.active_tab == LibraryTab::Search
-                    && should_close_context_menu_on_library_reset(self.context_menu.target.as_ref())
+                    && should_close_context_menu_on_library_reset(self.context_menu.target())
                 {
                     self.close_video_context_menu(cx);
                 }
@@ -942,7 +942,7 @@ impl ShellView {
                     Ok(Ok(items)) => {
                         if view.library.apply_search(req, items) {
                             if should_close_context_menu_on_library_reload(
-                                view.context_menu.target.as_ref(),
+                                view.context_menu.target(),
                                 view.library.session.active_tab == LibraryTab::Search,
                                 same_filter,
                                 |vid| {
@@ -968,7 +968,7 @@ impl ShellView {
                         if view.library.session.finish_search_err(req) {
                             if view.library.session.active_tab == LibraryTab::Search
                                 && should_close_context_menu_on_library_reset(
-                                    view.context_menu.target.as_ref(),
+                                    view.context_menu.target(),
                                 )
                             {
                                 view.close_video_context_menu(cx);
@@ -986,7 +986,7 @@ impl ShellView {
                         if view.library.session.finish_search_err(req) {
                             if view.library.session.active_tab == LibraryTab::Search
                                 && should_close_context_menu_on_library_reset(
-                                    view.context_menu.target.as_ref(),
+                                    view.context_menu.target(),
                                 )
                             {
                                 view.close_video_context_menu(cx);
@@ -1135,7 +1135,7 @@ impl ShellView {
             if !playlists.iter().any(|p| p.id == sel_id) {
                 self.library.session.playlist.on_playlist_deleted(sel_id);
                 if self.library.session.active_tab == LibraryTab::Playlists
-                    && should_close_context_menu_on_library_reset(self.context_menu.target.as_ref())
+                    && should_close_context_menu_on_library_reset(self.context_menu.target())
                 {
                     self.close_video_context_menu(cx);
                 }
@@ -1285,8 +1285,7 @@ impl ShellView {
             if self.active_tab == NavTab::Library {
                 if self.library.session.switch_tab(LibraryTab::Playlists) {
                     self.clear_protected_thumbnail_keys();
-                    if should_close_context_menu_on_library_reset(self.context_menu.target.as_ref())
-                    {
+                    if should_close_context_menu_on_library_reset(self.context_menu.target()) {
                         self.close_video_context_menu(cx);
                     }
                     if matches!(self.shortcut_selected, Some(ShortcutRowKey::Library(_, _))) {
@@ -1338,7 +1337,7 @@ impl ShellView {
                                 .map(|i| i.video_id.as_str())
                                 .collect();
                             if should_close_context_menu_on_library_reload(
-                                view.context_menu.target.as_ref(),
+                                view.context_menu.target(),
                                 view.library.session.active_tab == LibraryTab::Playlists,
                                 true,
                                 |vid| valid_ids.contains(vid),
@@ -1400,7 +1399,7 @@ impl ShellView {
                         view.apply_authoritative_playlists_snapshot(next, cx);
                         if view.library.session.active_tab == LibraryTab::Playlists
                             && should_close_context_menu_on_library_reset(
-                                view.context_menu.target.as_ref(),
+                                view.context_menu.target(),
                             )
                         {
                             view.close_video_context_menu(cx);
@@ -1560,7 +1559,7 @@ impl ShellView {
     pub(super) fn library_select_playlist(&mut self, playlist_id: i64, cx: &mut Context<Self>) {
         if self.library.session.active_tab == LibraryTab::Playlists {
             self.clear_protected_thumbnail_keys();
-            if should_close_context_menu_on_library_reset(self.context_menu.target.as_ref()) {
+            if should_close_context_menu_on_library_reset(self.context_menu.target()) {
                 self.close_video_context_menu(cx);
             }
         }
@@ -1616,7 +1615,7 @@ impl ShellView {
                             .map(|i| i.video_id.as_str())
                             .collect();
                         if should_close_context_menu_on_library_reload(
-                            view.context_menu.target.as_ref(),
+                            view.context_menu.target(),
                             view.library.session.active_tab == LibraryTab::Playlists,
                             true,
                             |vid| valid_ids.contains(vid),
@@ -1857,7 +1856,7 @@ impl ShellView {
                         if cleared_sel {
                             if view.library.session.active_tab == LibraryTab::Playlists
                                 && should_close_context_menu_on_library_reset(
-                                    view.context_menu.target.as_ref(),
+                                    view.context_menu.target(),
                                 )
                             {
                                 view.close_video_context_menu(cx);
@@ -2134,7 +2133,7 @@ impl ShellView {
                                             .map(|i| i.video_id.as_str())
                                             .collect();
                                         if should_close_context_menu_on_library_reload(
-                                            v.context_menu.target.as_ref(),
+                                            v.context_menu.target(),
                                             v.library.session.active_tab == LibraryTab::Playlists,
                                             true,
                                             |vid| valid_ids.contains(vid),
@@ -2498,7 +2497,7 @@ impl ShellView {
                             .map(|i| i.video_id.as_str())
                             .collect();
                         if should_close_context_menu_on_library_reload(
-                            view.context_menu.target.as_ref(),
+                            view.context_menu.target(),
                             view.library.session.active_tab == LibraryTab::Playlists,
                             true,
                             |vid| valid_ids.contains(vid),
@@ -2586,7 +2585,7 @@ impl ShellView {
                                 .map(|i| i.video_id.as_str())
                                 .collect();
                             if should_close_context_menu_on_library_reload(
-                                view.context_menu.target.as_ref(),
+                                view.context_menu.target(),
                                 view.library.session.active_tab == LibraryTab::Playlists,
                                 true,
                                 |vid| valid_ids.contains(vid),
@@ -2884,7 +2883,7 @@ impl ShellView {
                         if view.library.session.active_tab == LibraryTab::Playlists
                             && view.library.session.playlist.selected_id == Some(pl_id)
                             && should_close_context_menu_on_library_item_removal(
-                                view.context_menu.target.as_ref(),
+                                view.context_menu.target(),
                                 &key.1,
                             )
                         {
@@ -3251,13 +3250,10 @@ impl ShellView {
                                 urls: protected_urls,
                             });
                             let active_trigger =
-                                this.context_menu
-                                    .target
-                                    .as_ref()
-                                    .and_then(|t| match &t.trigger {
-                                        ContextMenuTrigger::ActionButton(k) => Some(k.as_str()),
-                                        ContextMenuTrigger::RowRightClick => None,
-                                    });
+                                this.context_menu.target().and_then(|t| match &t.trigger {
+                                    ContextMenuTrigger::ActionButton(k) => Some(k.as_str()),
+                                    ContextMenuTrigger::RowRightClick => None,
+                                });
                             let selected_vid = this
                                 .selected_library_video_id(LibraryShortcutTab::History)
                                 .map(str::to_string);
@@ -3376,13 +3372,10 @@ impl ShellView {
                                 urls: protected_urls,
                             });
                             let active_trigger =
-                                this.context_menu
-                                    .target
-                                    .as_ref()
-                                    .and_then(|t| match &t.trigger {
-                                        ContextMenuTrigger::ActionButton(k) => Some(k.as_str()),
-                                        ContextMenuTrigger::RowRightClick => None,
-                                    });
+                                this.context_menu.target().and_then(|t| match &t.trigger {
+                                    ContextMenuTrigger::ActionButton(k) => Some(k.as_str()),
+                                    ContextMenuTrigger::RowRightClick => None,
+                                });
                             let selected_vid = this
                                 .selected_library_video_id(LibraryShortcutTab::Favorites)
                                 .map(str::to_string);
@@ -3492,13 +3485,10 @@ impl ShellView {
                                 urls: protected_urls,
                             });
                             let active_trigger =
-                                this.context_menu
-                                    .target
-                                    .as_ref()
-                                    .and_then(|t| match &t.trigger {
-                                        ContextMenuTrigger::ActionButton(k) => Some(k.as_str()),
-                                        ContextMenuTrigger::RowRightClick => None,
-                                    });
+                                this.context_menu.target().and_then(|t| match &t.trigger {
+                                    ContextMenuTrigger::ActionButton(k) => Some(k.as_str()),
+                                    ContextMenuTrigger::RowRightClick => None,
+                                });
                             let selected_vid = this
                                 .selected_library_video_id(LibraryShortcutTab::WatchLater)
                                 .map(str::to_string);
@@ -3605,13 +3595,10 @@ impl ShellView {
                                 urls: protected_urls,
                             });
                             let active_trigger =
-                                this.context_menu
-                                    .target
-                                    .as_ref()
-                                    .and_then(|t| match &t.trigger {
-                                        ContextMenuTrigger::ActionButton(k) => Some(k.as_str()),
-                                        ContextMenuTrigger::RowRightClick => None,
-                                    });
+                                this.context_menu.target().and_then(|t| match &t.trigger {
+                                    ContextMenuTrigger::ActionButton(k) => Some(k.as_str()),
+                                    ContextMenuTrigger::RowRightClick => None,
+                                });
                             let selected_vid = this
                                 .selected_library_video_id(LibraryShortcutTab::Search)
                                 .map(str::to_string);
@@ -3725,11 +3712,9 @@ impl ShellView {
                                     urls: protected_urls,
                                 });
                                 let active_trigger =
-                                    this.context_menu.target.as_ref().and_then(|t| {
-                                        match &t.trigger {
-                                            ContextMenuTrigger::ActionButton(k) => Some(k.as_str()),
-                                            ContextMenuTrigger::RowRightClick => None,
-                                        }
+                                    this.context_menu.target().and_then(|t| match &t.trigger {
+                                        ContextMenuTrigger::ActionButton(k) => Some(k.as_str()),
+                                        ContextMenuTrigger::RowRightClick => None,
                                     });
                                 let selected_vid = this
                                     .selected_library_video_id(LibraryShortcutTab::Playlists)
