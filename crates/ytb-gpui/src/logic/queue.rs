@@ -1255,7 +1255,7 @@ impl QueueStore {
                 q.index = 0;
                 q.playing_current = true;
             }
-            if self.panel_selected.is_none() {
+            if self.selected_panel().is_none() {
                 fx.selected_queue_invalidated = true;
             }
         } else {
@@ -1298,10 +1298,7 @@ impl QueueStore {
     /// 「キューに追加」（FR-20・FR-45）。パネル選択中のキュー（消滅済みなら一時キュー）末尾へ積む。
     /// 対象キューが `MAX_QUEUE_ITEMS` に達している場合はメモリを変更せず `Err(QueueLimitError)` を返す。
     pub fn queue_add(&mut self, v: &VideoRef) -> Result<QueueEffects, QueueLimitError> {
-        let key = resolve_add_target(
-            self.panel_selected,
-            self.queues.contains_key(&self.panel_selected),
-        );
+        let key = self.selected_panel();
         self.queue_add_for_key(key, v)
     }
 
