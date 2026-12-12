@@ -249,6 +249,11 @@ fn db_bad_01_without_attr() {}
 
         def write_valid_fixture(root: Path) -> None:
             _write_text(
+                root / ".gitignore",
+                ".DS_Store\nnode_modules\n/build\n/target\n/.ffmpeg-cache\n"
+                ".env\n.env.*\n!.env.example\n__pycache__/\n*.py[cod]\n",
+            )
+            _write_text(
                 root / "AGENTS.md",
                 "# AGENTS.md\n\n- 簡潔な規約。\n",
             )
@@ -475,6 +480,34 @@ fn db_bad_01_without_attr() {}
                 },
                 "AGENTS.md:5: 箇条書きが 501 文字で上限 500 文字を超過",
             ),
+            (
+                "gitignore_unregistered_cache_dir",
+                {
+                    ".gitignore": "/target\n/.ffmpeg-cache\n/.onnx-cache\n",
+                },
+                ".gitignore:3: ディレクトリ除外 `.onnx-cache` が scripts/check_consistency.py の SKIP_DIR_NAMES に未登録",
+            ),
+            (
+                "gitignore_unregistered_unslashed_dir",
+                {
+                    ".gitignore": "node_modules\n.onnx-cache\n",
+                },
+                ".gitignore:2: ディレクトリ除外 `.onnx-cache` が scripts/check_consistency.py の SKIP_DIR_NAMES に未登録",
+            ),
+            (
+                "gitignore_unregistered_trailing_slash_dir",
+                {
+                    ".gitignore": "__pycache__/\n.model-cache/\n",
+                },
+                ".gitignore:2: ディレクトリ除外 `.model-cache/` が scripts/check_consistency.py の SKIP_DIR_NAMES に未登録",
+            ),
+            (
+                "gitignore_unregistered_nested_trailing_slash_dir",
+                {
+                    ".gitignore": "/target\n.cache/onnx/\n",
+                },
+                ".gitignore:2: ディレクトリ除外 `.cache/onnx/` が scripts/check_consistency.py の SKIP_DIR_NAMES に未登録",
+            ),
         )
         for case_name, overrides, expected_msg in negative_mutations:
             with self.subTest(check20_negative=case_name):
@@ -495,6 +528,15 @@ fn db_bad_01_without_attr() {}
             res = cdc.check_dev_assets_and_invariants(root)
             self.assertEqual(res.worst(), cdc.ERROR, res.items)
             self.assertIn("AGENTS.md が見つからない", "\n".join(msg for _, msg in res.items))
+
+        # .gitignore 不在時は ERROR
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            write_valid_fixture(root)
+            (root / ".gitignore").unlink()
+            res = cdc.check_dev_assets_and_invariants(root)
+            self.assertEqual(res.worst(), cdc.ERROR, res.items)
+            self.assertIn(".gitignore が見つからない", "\n".join(msg for _, msg in res.items))
 
         # invariants.json に 12,000 文字超エントリがある場合は WARN のみ（ERROR にしない）
         with tempfile.TemporaryDirectory() as td:
@@ -527,6 +569,11 @@ fn db_bad_01_without_attr() {}
 
     def test_sc06_dev_assets_edge_positive_and_decode_error(self) -> None:
         def write_valid_fixture(root: Path) -> None:
+            _write_text(
+                root / ".gitignore",
+                ".DS_Store\nnode_modules\n/build\n/target\n/.ffmpeg-cache\n"
+                ".env\n.env.*\n!.env.example\n__pycache__/\n*.py[cod]\n",
+            )
             _write_text(
                 root / "AGENTS.md",
                 "# AGENTS.md\n\n- 簡潔な規約。\n",
@@ -598,6 +645,24 @@ fn db_bad_01_without_attr() {}
                         "# AGENTS.md\n\n```text\n- "
                         + ("a" * 600)
                         + "\n```\n\n- 通常行。\n"
+                    )
+                },
+            ),
+            (
+                "gitignore_non_dir_entries_are_ignored",
+                {
+                    ".gitignore": (
+                        "# /.commented-cache\n"
+                        "!/.negated-cache\n"
+                        ".DS_Store\n"
+                        ".env\n"
+                        "/.env.local\n"
+                        "/debug.log\n"
+                        "*.timestamp-*\n"
+                        "node_modules\n"
+                        "/target\n"
+                        "target/subcache/\n"
+                        "__pycache__/\n"
                     )
                 },
             ),

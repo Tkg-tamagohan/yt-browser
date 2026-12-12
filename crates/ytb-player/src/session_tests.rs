@@ -2070,3 +2070,36 @@ fn p11_input_001_toggle_pause_and_ui_window_notifications_reach_observers() {
         "set_fullscreen_from_ui が observer へ通知されること: {ui_events:?}"
     );
 }
+
+#[test]
+fn observable_property_all_roundtrip_and_uniqueness() {
+    use std::collections::HashSet;
+
+    let session = session();
+    let mut seen_variants = HashSet::new();
+    let mut seen_names = HashSet::new();
+    for &prop in ObservableProperty::ALL {
+        assert!(
+            seen_variants.insert(prop),
+            "ObservableProperty::ALL に重複バリアントがある: {prop:?}"
+        );
+        let name = prop.as_str();
+        assert!(
+            seen_names.insert(name),
+            "ObservableProperty::as_str に重複名がある: {name}"
+        );
+        assert_eq!(
+            ObservableProperty::from_name(name),
+            Some(prop),
+            "from_name(as_str()) が往復一致すること: {prop:?} ({name})"
+        );
+        assert_eq!(
+            prop.read_value(&session),
+            session.property_value(name),
+            "read_value と property_value が一致すること: {name}"
+        );
+    }
+    assert_eq!(seen_variants.len(), ObservableProperty::ALL.len());
+    assert_eq!(seen_names.len(), ObservableProperty::ALL.len());
+    assert_eq!(ObservableProperty::from_name("unknown-property"), None);
+}

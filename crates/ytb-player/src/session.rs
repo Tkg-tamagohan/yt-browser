@@ -32,35 +32,159 @@ use crate::ytdl::{
     YtdlOptions, YtdlResolver,
 };
 
-const OBSERVABLE_PROPERTIES: &[&str] = &[
-    "mpv-version",
-    "time-pos",
-    "duration",
-    "pause",
-    "volume",
-    "eof-reached",
-    "audio-device",
-    "speed",
-    "paused-for-cache",
-    "media-title",
-    "video-params",
-    "video-out-params",
-    "track-list",
-    "sid",
-    "ytdl-format",
-    "ab-loop-a",
-    "ab-loop-b",
-    "fullscreen",
-    "window-maximized",
-    "window-id",
-    "geometry",
-    "ontop",
-    "border",
-    "tone-mapping",
-    "hdr-compute-peak",
-    "hwdec",
-    "frame-drop-count",
-];
+macro_rules! define_observable_properties {
+    ($($variant:ident => $name:literal),+ $(,)?) => {
+        /// `observe_property` / `get_property` で扱う観測可能プロパティの単一定義テーブル。
+        ///
+        /// バリアントと IPC 名を 1 箇所で定義して `ALL`・`as_str`・`from_name` を一括生成し、
+        /// `read_value` の網羅 `match` と合わせて登録漏れ・重複名・値取得漏れをコンパイル時に防ぐ。
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum ObservableProperty {
+            $($variant,)+
+        }
+
+        impl ObservableProperty {
+            /// 全観測可能プロパティの一覧。
+            pub const ALL: &'static [Self] = &[$(Self::$variant,)+];
+
+            /// IPC プロトコル上のプロパティ名を返す。
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)+
+                }
+            }
+
+            /// IPC プロトコル上のプロパティ名から列挙子へ変換する。
+            pub fn from_name(name: &str) -> Option<Self> {
+                match name {
+                    $($name => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+define_observable_properties! {
+    MpvVersion => "mpv-version",
+    TimePos => "time-pos",
+    Duration => "duration",
+    Pause => "pause",
+    Volume => "volume",
+    EofReached => "eof-reached",
+    AudioDevice => "audio-device",
+    Speed => "speed",
+    PausedForCache => "paused-for-cache",
+    MediaTitle => "media-title",
+    VideoParams => "video-params",
+    VideoOutParams => "video-out-params",
+    TrackList => "track-list",
+    Sid => "sid",
+    YtdlFormat => "ytdl-format",
+    AbLoopA => "ab-loop-a",
+    AbLoopB => "ab-loop-b",
+    Fullscreen => "fullscreen",
+    WindowMaximized => "window-maximized",
+    WindowId => "window-id",
+    Geometry => "geometry",
+    Ontop => "ontop",
+    Border => "border",
+    ToneMapping => "tone-mapping",
+    HdrComputePeak => "hdr-compute-peak",
+    Hwdec => "hwdec",
+    FrameDropCount => "frame-drop-count",
+}
+
+impl ObservableProperty {
+    /// セッションの現在状態からこのプロパティの値を読み出す。
+    pub fn read_value(self, session: &PlayerSession) -> Option<Value> {
+        let core = session.core.lock().expect("session core poisoned");
+        match self {
+            Self::MpvVersion => Some(Value::String(format!(
+                "ytb-player {}",
+                crate::engine_version()
+            ))),
+            Self::TimePos => core
+                .playback
+                .as_ref()
+                .map(|playback| serde_json::json!(playback.position_seconds()))
+                .or_else(|| {
+                    core.video
+                        .as_ref()
+                        .map(|_| serde_json::json!(fallback_position(&core)))
+                }),
+            Self::Duration => core.duration.map(serde_json::Value::from),
+            Self::Pause => Some(Value::Bool(core.pause)),
+            Self::Volume => Some(serde_json::json!(core.volume)),
+            Self::EofReached => Some(Value::Bool(core.eof_reached)),
+            Self::AudioDevice => Some(Value::String(core.audio_device.clone())),
+            Self::Speed => Some(serde_json::json!(core.speed)),
+            Self::PausedForCache => Some(Value::Bool(paused_for_cache(&core))),
+            Self::MediaTitle => core
+                .title
+                .as_ref()
+                .map(|title| Value::String(title.clone())),
+            Self::YtdlFormat => Some(Value::String(core.ytdl_format.clone())),
+            Self::AbLoopA => Some(match core.ab_loop_a {
+                Some(value) => serde_json::json!(value),
+                None => Value::String("no".to_string()),
+            }),
+            Self::AbLoopB => Some(match core.ab_loop_b {
+                Some(value) => serde_json::json!(value),
+                None => Value::String("no".to_string()),
+            }),
+            Self::TrackList => Some(track_list_json(&core)),
+            Self::Sid => Some(sid_json(core.sid)),
+            Self::Fullscreen => Some(Value::Bool(
+                session.window_link.window_control_state().fullscreen,
+            )),
+            Self::WindowMaximized => Some(Value::Bool(
+                session.window_link.window_control_state().maximized,
+            )),
+            Self::WindowId => session.window_link.window_id().map(serde_json::Value::from),
+            Self::Geometry => Some(Value::String(
+                session
+                    .window_link
+                    .window_control_state()
+                    .geometry
+                    .unwrap_or_default(),
+            )),
+            Self::Ontop => Some(Value::Bool(
+                session.window_link.window_control_state().ontop,
+            )),
+            Self::Border => Some(Value::Bool(
+                session.window_link.window_control_state().border,
+            )),
+            Self::ToneMapping => Some(Value::String(core.tone_mapping.as_mpv_name().to_string())),
+            Self::HdrComputePeak => Some(Value::Bool(core.hdr_compute_peak)),
+            Self::Hwdec => Some(Value::String(core.hwdec.as_mpv_name().to_string())),
+            Self::FrameDropCount => core
+                .video
+                .as_ref()
+                .map(|video| serde_json::json!(video.shared().dropped_frames())),
+            Self::VideoParams | Self::VideoOutParams => core.video.as_ref().map(|video| {
+                let params = video.shared().params();
+                let metadata = video.shared().color_metadata();
+                serde_json::json!({
+                    "w": params.width,
+                    "h": params.height,
+                    "dw": params.display_width().round() as u32,
+                    "dh": params.display_height().round() as u32,
+                    "aspect": params.display_aspect_ratio(),
+                    "fps": params.fps,
+                    "pixelformat": video.shared().pixel_format(),
+                    "colormatrix": color_matrix_name(metadata.color_space),
+                    "colorprimaries": if metadata.bt2020_primaries { "bt2020" } else { "unknown" },
+                    "colortrc": transfer_name(metadata.transfer),
+                    "max-cll": metadata.max_cll,
+                    "max-fall": metadata.max_fall,
+                    "mastering-max-luminance": metadata.mastering_max_luminance,
+                    "measured-peak-nits": video.shared().measured_peak_nits(),
+                })
+            }),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SidSelection {
@@ -230,7 +354,7 @@ fn parse_ipc_stream_manifest(value: &Value) -> Result<StreamManifest, String> {
 }
 
 struct SessionCore {
-    observers: HashMap<u64, Vec<(u64, String)>>,
+    observers: HashMap<u64, Vec<(u64, ObservableProperty)>>,
     log_levels: HashMap<u64, String>,
     playback: Option<Arc<PlaybackShared>>,
     sink_handle: Option<AudioSinkHandle>,
@@ -507,7 +631,9 @@ impl PlayerSession {
         if let Some(playback) = playback {
             playback.set_volume(volume);
         }
-        self.emit_events(self.observer_events("volume", serde_json::json!(volume)));
+        self.emit_events(
+            self.observer_events(ObservableProperty::Volume, serde_json::json!(volume)),
+        );
     }
 
     fn toggle_pause_from_window_input(&self) {
@@ -546,9 +672,9 @@ impl PlayerSession {
         }
         self.notify_state_change();
         self.window_link.wake();
-        let mut events = self.observer_events("pause", Value::Bool(pause));
+        let mut events = self.observer_events(ObservableProperty::Pause, Value::Bool(pause));
         if let Some(value) = cache_update {
-            events.extend(self.observer_events("paused-for-cache", value));
+            events.extend(self.observer_events(ObservableProperty::PausedForCache, value));
         }
         self.emit_events(events);
     }
@@ -1213,27 +1339,27 @@ impl PlayerSession {
         self.notify_state_change();
         let mut events = vec![SessionEvent::Broadcast(simple_event("file-loaded"))];
         for property in [
-            "duration",
-            "time-pos",
-            "pause",
-            "eof-reached",
-            "paused-for-cache",
-            "media-title",
-            "video-params",
-            "video-out-params",
-            "frame-drop-count",
-            "track-list",
-            "sid",
-            "ab-loop-a",
-            "ab-loop-b",
+            ObservableProperty::Duration,
+            ObservableProperty::TimePos,
+            ObservableProperty::Pause,
+            ObservableProperty::EofReached,
+            ObservableProperty::PausedForCache,
+            ObservableProperty::MediaTitle,
+            ObservableProperty::VideoParams,
+            ObservableProperty::VideoOutParams,
+            ObservableProperty::FrameDropCount,
+            ObservableProperty::TrackList,
+            ObservableProperty::Sid,
+            ObservableProperty::AbLoopA,
+            ObservableProperty::AbLoopB,
         ] {
-            if let Some(value) = self.property_value(property) {
+            if let Some(value) = property.read_value(self) {
                 events.extend(self.observer_events(property, value));
             }
         }
         if audio_device_fell_back {
-            if let Some(value) = self.property_value("audio-device") {
-                events.extend(self.observer_events("audio-device", value));
+            if let Some(value) = ObservableProperty::AudioDevice.read_value(self) {
+                events.extend(self.observer_events(ObservableProperty::AudioDevice, value));
             }
         }
         self.emit_events(events);
@@ -1401,7 +1527,7 @@ impl PlayerSession {
             }
         }
         if let Some(value) = cache_event {
-            events.extend(self.observer_events("paused-for-cache", value));
+            events.extend(self.observer_events(ObservableProperty::PausedForCache, value));
         }
         if self.keep_open {
             if let Some(playback) = &playback {
@@ -1409,16 +1535,16 @@ impl PlayerSession {
             }
             self.window_link.set_paused(true);
         }
-        if let Some(value) = self.property_value("eof-reached") {
-            events.extend(self.observer_events("eof-reached", value));
+        if let Some(value) = ObservableProperty::EofReached.read_value(self) {
+            events.extend(self.observer_events(ObservableProperty::EofReached, value));
         }
         if self.keep_open {
-            if let Some(value) = self.property_value("pause") {
-                events.extend(self.observer_events("pause", value));
+            if let Some(value) = ObservableProperty::Pause.read_value(self) {
+                events.extend(self.observer_events(ObservableProperty::Pause, value));
             }
         }
-        if let Some(value) = self.property_value("time-pos") {
-            events.extend(self.observer_events("time-pos", value));
+        if let Some(value) = ObservableProperty::TimePos.read_value(self) {
+            events.extend(self.observer_events(ObservableProperty::TimePos, value));
         }
         events.push(SessionEvent::Broadcast(end_file_event("eof")));
         self.emit_events(events);
@@ -1705,93 +1831,15 @@ impl PlayerSession {
             self.sink.release_idle_stream();
         }
         if cache_was_paused {
-            self.emit_events(self.observer_events("paused-for-cache", Value::Bool(false)));
+            self.emit_events(
+                self.observer_events(ObservableProperty::PausedForCache, Value::Bool(false)),
+            );
         }
         Some((had_media, generation))
     }
 
     fn property_value(&self, property: &str) -> Option<Value> {
-        let core = self.core.lock().expect("session core poisoned");
-        match property {
-            "mpv-version" => Some(Value::String(format!(
-                "ytb-player {}",
-                crate::engine_version()
-            ))),
-            "time-pos" => core
-                .playback
-                .as_ref()
-                .map(|playback| serde_json::json!(playback.position_seconds()))
-                .or_else(|| {
-                    core.video
-                        .as_ref()
-                        .map(|_| serde_json::json!(fallback_position(&core)))
-                }),
-            "duration" => core.duration.map(serde_json::Value::from),
-            "pause" => Some(Value::Bool(core.pause)),
-            "volume" => Some(serde_json::json!(core.volume)),
-            "eof-reached" => Some(Value::Bool(core.eof_reached)),
-            "audio-device" => Some(Value::String(core.audio_device.clone())),
-            "speed" => Some(serde_json::json!(core.speed)),
-            "paused-for-cache" => Some(Value::Bool(paused_for_cache(&core))),
-            "media-title" => core
-                .title
-                .as_ref()
-                .map(|title| Value::String(title.clone())),
-            "ytdl-format" => Some(Value::String(core.ytdl_format.clone())),
-            "ab-loop-a" => Some(match core.ab_loop_a {
-                Some(value) => serde_json::json!(value),
-                None => Value::String("no".to_string()),
-            }),
-            "ab-loop-b" => Some(match core.ab_loop_b {
-                Some(value) => serde_json::json!(value),
-                None => Value::String("no".to_string()),
-            }),
-            "track-list" => Some(track_list_json(&core)),
-            "sid" => Some(sid_json(core.sid)),
-            "fullscreen" => Some(Value::Bool(
-                self.window_link.window_control_state().fullscreen,
-            )),
-            "window-maximized" => Some(Value::Bool(
-                self.window_link.window_control_state().maximized,
-            )),
-            "window-id" => self.window_link.window_id().map(serde_json::Value::from),
-            "geometry" => Some(Value::String(
-                self.window_link
-                    .window_control_state()
-                    .geometry
-                    .unwrap_or_default(),
-            )),
-            "ontop" => Some(Value::Bool(self.window_link.window_control_state().ontop)),
-            "border" => Some(Value::Bool(self.window_link.window_control_state().border)),
-            "tone-mapping" => Some(Value::String(core.tone_mapping.as_mpv_name().to_string())),
-            "hdr-compute-peak" => Some(Value::Bool(core.hdr_compute_peak)),
-            "hwdec" => Some(Value::String(core.hwdec.as_mpv_name().to_string())),
-            "frame-drop-count" => core
-                .video
-                .as_ref()
-                .map(|video| serde_json::json!(video.shared().dropped_frames())),
-            "video-params" | "video-out-params" => core.video.as_ref().map(|video| {
-                let params = video.shared().params();
-                let metadata = video.shared().color_metadata();
-                serde_json::json!({
-                    "w": params.width,
-                    "h": params.height,
-                    "dw": params.display_width().round() as u32,
-                    "dh": params.display_height().round() as u32,
-                    "aspect": params.display_aspect_ratio(),
-                    "fps": params.fps,
-                    "pixelformat": video.shared().pixel_format(),
-                    "colormatrix": color_matrix_name(metadata.color_space),
-                    "colorprimaries": if metadata.bt2020_primaries { "bt2020" } else { "unknown" },
-                    "colortrc": transfer_name(metadata.transfer),
-                    "max-cll": metadata.max_cll,
-                    "max-fall": metadata.max_fall,
-                    "mastering-max-luminance": metadata.mastering_max_luminance,
-                    "measured-peak-nits": video.shared().measured_peak_nits(),
-                })
-            }),
-            _ => None,
-        }
+        ObservableProperty::from_name(property).and_then(|property| property.read_value(self))
     }
 
     fn observe_property(
@@ -1801,20 +1849,20 @@ impl PlayerSession {
         property: &str,
         request_id: Option<u64>,
     ) -> CommandOutcome {
-        if !OBSERVABLE_PROPERTIES.contains(&property) {
+        let Some(observable) = ObservableProperty::from_name(property) else {
             return outcome(CommandResponse::property_unavailable(request_id));
-        }
+        };
         {
             let mut core = self.core.lock().expect("session core poisoned");
             let entries = core.observers.entry(client_id).or_default();
             entries.retain(|(existing_id, _)| *existing_id != id);
-            entries.push((id, property.to_string()));
+            entries.push((id, observable));
         }
         let mut events = Vec::new();
-        if let Some(value) = self.property_value(property) {
+        if let Some(value) = observable.read_value(self) {
             events.push(SessionEvent::Targeted {
                 client_id,
-                value: property_change_event(id, property, value),
+                value: property_change_event(id, observable.as_str(), value),
             });
         }
         CommandOutcome {
@@ -1995,10 +2043,12 @@ impl PlayerSession {
         self.window_link.notify_seek(target, generation);
         let mut events = Vec::new();
         if cache_was_paused {
-            events.extend(self.observer_events("paused-for-cache", Value::Bool(false)));
+            events.extend(
+                self.observer_events(ObservableProperty::PausedForCache, Value::Bool(false)),
+            );
         }
-        events.extend(self.observer_events("eof-reached", Value::Bool(false)));
-        events.extend(self.observer_events("time-pos", serde_json::json!(target)));
+        events.extend(self.observer_events(ObservableProperty::EofReached, Value::Bool(false)));
+        events.extend(self.observer_events(ObservableProperty::TimePos, serde_json::json!(target)));
         self.notify_state_change();
         CommandOutcome {
             response: CommandResponse::success(None, request_id),
@@ -2013,8 +2063,11 @@ impl PlayerSession {
         value: Value,
         request_id: Option<u64>,
     ) -> CommandOutcome {
-        let valid = match property {
-            "pause" => value.as_bool().map(|pause| {
+        let Some(observable) = ObservableProperty::from_name(property) else {
+            return outcome(CommandResponse::property_unavailable(request_id));
+        };
+        let valid = match observable {
+            ObservableProperty::Pause => value.as_bool().map(|pause| {
                 let (playback, video) = {
                     let mut core = self.core.lock().expect("session core poisoned");
                     if pause && !core.pause {
@@ -2040,27 +2093,29 @@ impl PlayerSession {
                     playback.set_paused(pause);
                 }
             }),
-            "volume" => value
-                .as_f64()
-                .filter(|volume| volume.is_finite())
-                .map(|volume| {
-                    let playback = {
-                        let mut core = self.core.lock().expect("session core poisoned");
-                        core.volume = volume;
-                        core.playback.clone()
-                    };
-                    if let Some(playback) = playback {
-                        playback.set_volume(volume);
-                    }
-                }),
-            "audio-device" => value
+            ObservableProperty::Volume => {
+                value
+                    .as_f64()
+                    .filter(|volume| volume.is_finite())
+                    .map(|volume| {
+                        let playback = {
+                            let mut core = self.core.lock().expect("session core poisoned");
+                            core.volume = volume;
+                            core.playback.clone()
+                        };
+                        if let Some(playback) = playback {
+                            playback.set_volume(volume);
+                        }
+                    })
+            }
+            ObservableProperty::AudioDevice => value
                 .as_str()
                 .filter(|device| !device.is_empty())
                 .and_then(|device| self.switch_audio_device(device).then_some(())),
-            "ytdl-format" => value.as_str().map(|format| {
+            ObservableProperty::YtdlFormat => value.as_str().map(|format| {
                 self.core.lock().expect("session core poisoned").ytdl_format = format.to_string();
             }),
-            "speed" => value
+            ObservableProperty::Speed => value
                 .as_f64()
                 .filter(|speed| speed.is_finite() && *speed > 0.0)
                 .map(|speed| {
@@ -2077,50 +2132,56 @@ impl PlayerSession {
                         playback.set_speed(clamped);
                     }
                 }),
-            "ab-loop-a" => self.set_ab_loop_value(value.clone(), true).then_some(()),
-            "ab-loop-b" => self.set_ab_loop_value(value.clone(), false).then_some(()),
-            "sid" => self.set_sid_value(value.clone()).then_some(()),
-            "fullscreen" => value.as_bool().map(|fullscreen| {
+            ObservableProperty::AbLoopA => {
+                self.set_ab_loop_value(value.clone(), true).then_some(())
+            }
+            ObservableProperty::AbLoopB => {
+                self.set_ab_loop_value(value.clone(), false).then_some(())
+            }
+            ObservableProperty::Sid => self.set_sid_value(value.clone()).then_some(()),
+            ObservableProperty::Fullscreen => value.as_bool().map(|fullscreen| {
                 self.window_link.set_fullscreen(fullscreen);
             }),
-            "window-maximized" => value.as_bool().map(|maximized| {
+            ObservableProperty::WindowMaximized => value.as_bool().map(|maximized| {
                 self.window_link.set_maximized(maximized);
             }),
-            "ontop" => value.as_bool().map(|ontop| {
+            ObservableProperty::Ontop => value.as_bool().map(|ontop| {
                 self.window_link.set_ontop(ontop);
             }),
-            "border" => value.as_bool().map(|border| {
+            ObservableProperty::Border => value.as_bool().map(|border| {
                 self.window_link.set_border(border);
             }),
-            "geometry" => value
+            ObservableProperty::Geometry => value
                 .as_str()
                 .filter(|geometry| parse_geometry(geometry).is_ok())
                 .map(|geometry| {
                     self.window_link
                         .set_geometry((!geometry.is_empty()).then(|| geometry.to_string()));
                 }),
-            "tone-mapping" => value
-                .as_str()
-                .and_then(ToneMapping::parse)
-                .map(|tone_mapping| {
-                    let hdr_compute_peak = {
-                        let mut core = self.core.lock().expect("session core poisoned");
-                        core.tone_mapping = tone_mapping;
-                        core.hdr_compute_peak
-                    };
-                    self.window_link
-                        .set_hdr_options(tone_mapping, hdr_compute_peak);
-                    if let Some(video) = self
-                        .core
-                        .lock()
-                        .expect("session core poisoned")
-                        .video
-                        .as_ref()
-                    {
-                        video.shared().set_hdr_compute_peak(hdr_compute_peak);
-                    }
-                }),
-            "hdr-compute-peak" => value.as_bool().map(|hdr_compute_peak| {
+            ObservableProperty::ToneMapping => {
+                value
+                    .as_str()
+                    .and_then(ToneMapping::parse)
+                    .map(|tone_mapping| {
+                        let hdr_compute_peak = {
+                            let mut core = self.core.lock().expect("session core poisoned");
+                            core.tone_mapping = tone_mapping;
+                            core.hdr_compute_peak
+                        };
+                        self.window_link
+                            .set_hdr_options(tone_mapping, hdr_compute_peak);
+                        if let Some(video) = self
+                            .core
+                            .lock()
+                            .expect("session core poisoned")
+                            .video
+                            .as_ref()
+                        {
+                            video.shared().set_hdr_compute_peak(hdr_compute_peak);
+                        }
+                    })
+            }
+            ObservableProperty::HdrComputePeak => value.as_bool().map(|hdr_compute_peak| {
                 let tone_mapping = {
                     let mut core = self.core.lock().expect("session core poisoned");
                     core.hdr_compute_peak = hdr_compute_peak;
@@ -2138,24 +2199,22 @@ impl PlayerSession {
                     video.shared().set_hdr_compute_peak(hdr_compute_peak);
                 }
             }),
-            "hwdec" => value.as_str().and_then(HwDecodeMode::parse).map(|hwdec| {
-                self.core.lock().expect("session core poisoned").hwdec = hwdec;
-            }),
+            ObservableProperty::Hwdec => {
+                value.as_str().and_then(HwDecodeMode::parse).map(|hwdec| {
+                    self.core.lock().expect("session core poisoned").hwdec = hwdec;
+                })
+            }
             _ => None,
         };
         if valid.is_none() {
-            return if OBSERVABLE_PROPERTIES.contains(&property) {
-                outcome(CommandResponse::invalid_parameter(request_id))
-            } else {
-                outcome(CommandResponse::property_unavailable(request_id))
-            };
+            return outcome(CommandResponse::invalid_parameter(request_id));
         }
         // 通知値はクランプ・正規化後の実状態から取る（speed 100→16 等）。
         self.notify_state_change();
         self.window_link.wake();
-        let notify_value = self.property_value(property).unwrap_or(value);
-        let mut events = self.observer_events(property, notify_value);
-        if property == "pause" {
+        let notify_value = observable.read_value(self).unwrap_or(value);
+        let mut events = self.observer_events(observable, notify_value);
+        if observable == ObservableProperty::Pause {
             let cache_update = {
                 let mut core = self.core.lock().expect("session core poisoned");
                 let cache_paused = paused_for_cache(&core);
@@ -2167,12 +2226,12 @@ impl PlayerSession {
                 }
             };
             if let Some(value) = cache_update {
-                events.extend(self.observer_events("paused-for-cache", value));
+                events.extend(self.observer_events(ObservableProperty::PausedForCache, value));
             }
         }
-        if property == "sid" {
-            if let Some(track_list) = self.property_value("track-list") {
-                events.extend(self.observer_events("track-list", track_list));
+        if observable == ObservableProperty::Sid {
+            if let Some(track_list) = ObservableProperty::TrackList.read_value(self) {
+                events.extend(self.observer_events(ObservableProperty::TrackList, track_list));
             }
         }
         CommandOutcome {
@@ -2336,7 +2395,7 @@ impl PlayerSession {
             if !same_generation || after_track_list == before_track_list {
                 Vec::new()
             } else {
-                self.observer_events("track-list", after_track_list)
+                self.observer_events(ObservableProperty::TrackList, after_track_list)
             }
         };
         match result {
@@ -2448,13 +2507,15 @@ impl PlayerSession {
                 cache_was_paused
             };
             if cache_was_paused {
-                events.extend(self.observer_events("paused-for-cache", Value::Bool(false)));
+                events.extend(
+                    self.observer_events(ObservableProperty::PausedForCache, Value::Bool(false)),
+                );
             }
             self.window_link.set_paused(true);
             if let Some(playback) = &playback {
                 playback.set_paused(true);
             }
-            events.extend(self.observer_events("pause", Value::Bool(true)));
+            events.extend(self.observer_events(ObservableProperty::Pause, Value::Bool(true)));
         }
         // キャッシュに目標フレームがあればシーク後の初提示へ使う。
         // 逆方向はデコードパイプラインの位置が巻き戻るため、命中時も
@@ -2497,9 +2558,10 @@ impl PlayerSession {
                         playback.finish_seek(frame_position);
                     }
                     self.window_link.notify_seek(frame_position, generation);
-                    events.extend(
-                        self.observer_events("time-pos", serde_json::json!(frame_position)),
-                    );
+                    events.extend(self.observer_events(
+                        ObservableProperty::TimePos,
+                        serde_json::json!(frame_position),
+                    ));
                     video.shared().present_step_frame(frame);
                     self.notify_state_change();
                     return CommandOutcome {
@@ -2559,15 +2621,15 @@ impl PlayerSession {
         true
     }
 
-    fn observer_events(&self, property: &str, value: Value) -> Vec<SessionEvent> {
+    fn observer_events(&self, property: ObservableProperty, value: Value) -> Vec<SessionEvent> {
         let core = self.core.lock().expect("session core poisoned");
         let mut events = Vec::new();
         for (client_id, registrations) in &core.observers {
             for (id, registered_property) in registrations {
-                if registered_property == property {
+                if *registered_property == property {
                     events.push(SessionEvent::Targeted {
                         client_id: *client_id,
-                        value: property_change_event(*id, property, value.clone()),
+                        value: property_change_event(*id, property.as_str(), value.clone()),
                     });
                 }
             }
@@ -2582,12 +2644,22 @@ impl PlayerSession {
         }
         let mut events = Vec::new();
         for (property, value) in notifications {
+            let Some(observable) = ObservableProperty::from_name(property) else {
+                debug_assert!(false, "unknown window notification property: {property}");
+                continue;
+            };
             let state = self.window_link.window_control_state();
-            let current = match (property, value) {
-                ("fullscreen", WindowPropertyValue::Bool(value)) => value == state.fullscreen,
-                ("window-maximized", WindowPropertyValue::Bool(value)) => value == state.maximized,
-                ("ontop", WindowPropertyValue::Bool(value)) => value == state.ontop,
-                ("window-id", WindowPropertyValue::U64(value)) => {
+            let current = match (observable, value) {
+                (ObservableProperty::Fullscreen, WindowPropertyValue::Bool(value)) => {
+                    value == state.fullscreen
+                }
+                (ObservableProperty::WindowMaximized, WindowPropertyValue::Bool(value)) => {
+                    value == state.maximized
+                }
+                (ObservableProperty::Ontop, WindowPropertyValue::Bool(value)) => {
+                    value == state.ontop
+                }
+                (ObservableProperty::WindowId, WindowPropertyValue::U64(value)) => {
                     self.window_link.window_id() == Some(value)
                 }
                 _ => true,
@@ -2599,7 +2671,7 @@ impl PlayerSession {
                 WindowPropertyValue::Bool(value) => Value::Bool(value),
                 WindowPropertyValue::U64(value) => Value::from(value),
             };
-            events.extend(self.observer_events(property, value));
+            events.extend(self.observer_events(observable, value));
         }
         self.emit_events(events);
     }
@@ -2783,20 +2855,25 @@ impl PlayerSession {
         };
         let mut events = Vec::new();
         if let Some(value) = cache_event {
-            events.extend(self.observer_events("paused-for-cache", value));
+            events.extend(self.observer_events(ObservableProperty::PausedForCache, value));
         }
         if let Some(value) = frame_drop_event {
-            events.extend(self.observer_events("frame-drop-count", value));
+            events.extend(self.observer_events(ObservableProperty::FrameDropCount, value));
         }
         if pixel_format_changed {
-            for property in ["video-params", "video-out-params"] {
-                if let Some(value) = self.property_value(property) {
+            for property in [
+                ObservableProperty::VideoParams,
+                ObservableProperty::VideoOutParams,
+            ] {
+                if let Some(value) = property.read_value(self) {
                     events.extend(self.observer_events(property, value));
                 }
             }
         }
         if time_pos_changed {
-            events.extend(self.observer_events("time-pos", serde_json::json!(position)));
+            events.extend(
+                self.observer_events(ObservableProperty::TimePos, serde_json::json!(position)),
+            );
         }
         if !events.is_empty() {
             self.emit_events(events);

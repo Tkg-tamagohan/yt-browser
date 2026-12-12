@@ -20,7 +20,7 @@ consistency ジョブ）の双方から実行できる。
     14. 残存 Markdown のリンク切れ検証
     18. テキスト健全性（U+FFFD・競合マーカー）と JSON/XML 構文
     19. Rust モジュールの循環依存と下位共有層からの逆参照（rust_cycle_check.py へ分離）
-    20. 開発資産および不変条件の整合（.devin/skills・scripts/README.md・.agents/invariants.json・AGENTS.md）
+    20. 開発資産および不変条件の整合（.devin/skills・scripts/README.md・.agents/invariants.json・AGENTS.md・.gitignore）
 
 見出しへの anchor は節番号ではなく見出し語で行い、節の採番が変わっても
 追従できるようにする。
@@ -35,7 +35,7 @@ import re
 import sys
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
@@ -1748,6 +1748,43 @@ def _iter_markdown_bullets(text: str) -> list[tuple[int, str]]:
     return bullets
 
 
+_GITIGNORE_WILDCARD_CHARS = frozenset("*?[]")
+_GITIGNORE_KNOWN_FILES = frozenset({".DS_Store", ".env"})
+
+
+def _extract_gitignore_dir_entries(text: str) -> list[tuple[int, str, tuple[str, ...]]]:
+    """`.gitignore` から `SKIP_DIR_NAMES` と同期すべきディレクトリ除外エントリを抽出する。
+
+    コメント、否定パターン、ワイルドカードを含む行を除き、次の行を
+    `(1始まりの行番号, 正規化パターン, パス構成要素タプル)` として返す:
+    - 末尾 `/` のディレクトリ指定（複数セグメントや中間ドットも許容）
+    - 末尾 `/` なしの単一セグメント行のうち、既知ファイル名を除き拡張子を持たないエントリ
+    """
+    entries: list[tuple[int, str, tuple[str, ...]]] = []
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith("!"):
+            continue
+        if any(ch in _GITIGNORE_WILDCARD_CHARS for ch in line):
+            continue
+        is_dir_pattern = line.endswith("/")
+        name = line.strip("/")
+        if not name:
+            continue
+        if is_dir_pattern:
+            parts = tuple(p for p in PurePosixPath(name).parts if p not in ("", "/"))
+            if parts:
+                entries.append((line_no, line, parts))
+            continue
+        if "/" in name:
+            continue
+        if name in _GITIGNORE_KNOWN_FILES:
+            continue
+        if PurePosixPath(name).suffix == "":
+            entries.append((line_no, name, (name,)))
+    return entries
+
+
 def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
     """開発資産と恒久不変条件の整合を検証する（check 20）。
 
@@ -1759,6 +1796,9 @@ def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
        および 1 エントリが `INVARIANT_ENTRY_WARN_CHARS` を超える場合の `WARN` 出力。
     4. `AGENTS.md` の存在、サイズ上限（`AGENTS_MD_MAX_BYTES`）、単一箇条書き文字数上限
        （`AGENTS_MD_MAX_BULLET_CHARS`）、およびレビュープロンプト禁止定型文の不在。
+    5. ルート `.gitignore` のディレクトリ除外エントリ（末尾 `/` のディレクトリ指定、および
+       既知ファイル名を除き拡張子・ワイルドカードを持たない単一セグメント名）がいずれかの
+       パス構成要素で `SKIP_DIR_NAMES` に一致すること。
     """
     f = Findings([])
 
@@ -1914,12 +1954,32 @@ def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
                         "（詳細不変条件は .agents/invariants.json 側へ分離してください）"
                     )
 
+    # 5. .gitignore のディレクトリ除外エントリ ↔ SKIP_DIR_NAMES の整合
+    gitignore_path = root / ".gitignore"
+    checked_gitignore_dirs = 0
+    if not gitignore_path.is_file():
+        f.error(".gitignore が見つからない")
+    else:
+        try:
+            gitignore_text = read_text(gitignore_path)
+        except UnicodeDecodeError as e:
+            f.error(f".gitignore: UTF-8 デコードに失敗（{e}）")
+        else:
+            for line_no, display_name, parts in _extract_gitignore_dir_entries(gitignore_text):
+                checked_gitignore_dirs += 1
+                if not any(part in SKIP_DIR_NAMES for part in parts):
+                    f.error(
+                        f".gitignore:{line_no}: ディレクトリ除外 `{display_name}` が "
+                        "scripts/check_consistency.py の SKIP_DIR_NAMES に未登録"
+                    )
+
     if f.worst() != ERROR:
         f.ok(
             f"スキル {len(skill_files)} 件（参照 {checked_skill_refs} 件）・"
             f"scripts 一覧 {len(actual_scripts)} 件・"
             f"invariants {checked_invariants} 件・"
-            f"AGENTS.md ({agents_bytes} B) が整合"
+            f"AGENTS.md ({agents_bytes} B)・"
+            f".gitignore 除外 {checked_gitignore_dirs} 件が整合"
         )
     return f
 
