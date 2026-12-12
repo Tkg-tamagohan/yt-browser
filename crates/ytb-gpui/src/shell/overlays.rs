@@ -2,14 +2,16 @@
 
 use std::sync::Arc;
 
-use gpui::{App, Context, Focusable, KeystrokeEvent, ScrollStrategy, Window};
+use gpui::{App, Context, Entity, Focusable, KeystrokeEvent, ScrollStrategy, Window};
 use ytb_core::model::{FavoriteEntry, LiveWaitAddOutcome, Playlist, VideoRef};
 use ytb_core::workflow;
 
+use crate::components::text_input::TextInput;
 use crate::components::toast::{ToastAction, ToastKind};
 use crate::components::video_context_menu::{
     should_close_context_menu_on_channel_block, should_close_context_menu_on_library_item_removal,
-    ContextMenuSource, ContextMenuTrigger,
+    ContextMenuSource, ContextMenuTrigger, OverlayMutationGuard, VideoContextMenuState,
+    VideoContextMenuTarget,
 };
 use crate::components::video_row::ThumbResolve;
 use crate::i18n::{t, t_fmt};
@@ -40,6 +42,38 @@ use super::{
     fetch_video_action_snapshot, NavTab, ShellView, ShortcutPlayTarget, ShortcutScrollTarget,
     VisibleVideoRow, NORMAL_TOAST_DURATION,
 };
+
+/// `shell/overlays.rs` 以外からの状態書き換えをコンパイル時に遮断するコンテキストメニュー所有者。
+///
+/// 他モジュール（`shell/*` および `pages/*`）には読み取り専用参照のみを公開し、
+/// 開閉・送信状態の更新は必ず `ShellView` の調停ヘルパ経由で行う。
+pub(super) struct ManagedVideoContextMenu {
+    state: VideoContextMenuState,
+}
+
+impl ManagedVideoContextMenu {
+    pub(super) fn new(input: Entity<TextInput>) -> Self {
+        Self {
+            state: VideoContextMenuState::new(input),
+        }
+    }
+
+    pub(super) fn target(&self) -> Option<&VideoContextMenuTarget> {
+        self.state.target()
+    }
+
+    pub(super) fn is_open(&self) -> bool {
+        self.state.is_open()
+    }
+
+    pub(super) fn input(&self) -> &Entity<TextInput> {
+        &self.state.input
+    }
+
+    pub(super) fn submitting(&self) -> bool {
+        self.state.submitting
+    }
+}
 
 impl ShellView {
     // =========================================================================
@@ -347,7 +381,7 @@ impl ShellView {
                 visible: self.context_menu.is_open(),
                 handle_focused: self
                     .context_menu
-                    .input
+                    .input()
                     .read(cx)
                     .focus_handle(cx)
                     .is_focused(window),
@@ -427,7 +461,7 @@ impl ShellView {
             &self.play_input,
             &self.save_playlist_input,
             &self.bookmark_label_input,
-            &self.context_menu.input,
+            self.context_menu.input(),
         ] {
             if input.read(cx).has_marked_text() {
                 input.update(cx, |i, cx| i.clear_marked_text(cx));
@@ -754,7 +788,7 @@ impl ShellView {
         if matches!(ev.keystroke.key.as_str(), "escape" | "Escape")
             && !consumed_by_dismiss_modal
             && !self.setup_open
-            && !self.context_menu.input.read(cx).has_marked_text()
+            && !self.context_menu.input().read(cx).has_marked_text()
             && !self.feed.has_marked_text(cx)
             && !self.search.has_marked_text(cx)
             && !self.library.has_marked_text(cx)
@@ -773,7 +807,7 @@ impl ShellView {
             if self.context_menu.is_open() {
                 if self
                     .context_menu
-                    .input
+                    .input()
                     .read(cx)
                     .focus_handle(cx)
                     .is_focused(window)
@@ -1288,7 +1322,7 @@ impl ShellView {
                         view.feed.remove_channel_items(&channel_id);
                         view.search.session.remove_blocked_channel(&channel_id);
                         if should_close_context_menu_on_channel_block(
-                            view.context_menu.target.as_ref(),
+                            view.context_menu.target(),
                             &channel_id,
                         ) {
                             view.close_video_context_menu(cx);
@@ -1399,7 +1433,7 @@ impl ShellView {
                                 view.library.session.remove_favorite_local(&vid);
                                 if view.library.session.active_tab == LibraryTab::Favorites
                                     && should_close_context_menu_on_library_item_removal(
-                                        view.context_menu.target.as_ref(),
+                                        view.context_menu.target(),
                                         &vid,
                                     )
                                 {
@@ -1619,7 +1653,7 @@ impl ShellView {
                                 view.library.session.remove_watch_later_local(&vid);
                                 if view.library.session.active_tab == LibraryTab::WatchLater
                                     && should_close_context_menu_on_library_item_removal(
-                                        view.context_menu.target.as_ref(),
+                                        view.context_menu.target(),
                                         &vid,
                                     )
                                 {
@@ -1863,7 +1897,9 @@ impl ShellView {
     ) {
         self.blur_any_focused_text_input(window, cx);
         self.feed.close_dropdown();
-        self.context_menu.open_at(
+        let guard = OverlayMutationGuard::new_for_shell_overlay();
+        self.context_menu.state.open_at(
+            &guard,
             video,
             anchor_x,
             anchor_y,
@@ -1871,6 +1907,7 @@ impl ShellView {
             source,
         );
         self.context_menu
+            .state
             .input
             .update(cx, |i, cx| i.set_text("", cx));
         cx.notify();
@@ -1887,10 +1924,17 @@ impl ShellView {
     ) {
         self.blur_any_focused_text_input(window, cx);
         self.feed.close_dropdown();
-        let _opened =
-            self.context_menu
-                .toggle_from_button(trigger_key, video, anchor.0, anchor.1, source);
+        let guard = OverlayMutationGuard::new_for_shell_overlay();
+        let _opened = self.context_menu.state.toggle_from_button(
+            &guard,
+            trigger_key,
+            video,
+            anchor.0,
+            anchor.1,
+            source,
+        );
         self.context_menu
+            .state
             .input
             .update(cx, |i, cx| i.set_text("", cx));
         cx.notify();
@@ -1898,8 +1942,10 @@ impl ShellView {
 
     pub(super) fn close_video_context_menu(&mut self, cx: &mut Context<Self>) {
         if self.context_menu.is_open() {
-            self.context_menu.close();
+            let guard = OverlayMutationGuard::new_for_shell_overlay();
+            self.context_menu.state.close(&guard);
             self.context_menu
+                .state
                 .input
                 .update(cx, |i, cx| i.set_text("", cx));
             cx.notify();
@@ -1918,7 +1964,7 @@ impl ShellView {
         cx: &mut Context<Self>,
     ) {
         let should_close = matches!(
-            self.context_menu.target.as_ref(),
+            self.context_menu.target(),
             Some(target)
                 if matches!(
                     target.source,
@@ -1985,14 +2031,14 @@ impl ShellView {
         playlist_name: String,
         cx: &mut Context<Self>,
     ) {
-        if self.context_menu.submitting {
+        if self.context_menu.submitting() {
             return;
         }
-        let Some(target) = self.context_menu.target.clone() else {
+        let Some(target) = self.context_menu.target().cloned() else {
             return;
         };
-        let menu_gen = self.context_menu.session_gen;
-        self.context_menu.submitting = true;
+        let menu_gen = self.context_menu.state.session_gen;
+        self.context_menu.state.submitting = true;
         cx.notify();
 
         let db = self.db.clone();
@@ -2008,7 +2054,7 @@ impl ShellView {
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.context_menu.submitting = false;
+                view.context_menu.state.submitting = false;
                 match res {
                     Ok(Ok(())) => {
                         view.push_toast(
@@ -2024,7 +2070,7 @@ impl ShellView {
                             &mut (&mut *view, &mut *cx),
                             playlist_id,
                             Some(|(v, cx): &mut (&mut ShellView, &mut Context<ShellView>)| {
-                                if v.context_menu.session_gen == menu_gen {
+                                if v.context_menu.state.session_gen == menu_gen {
                                     v.close_video_context_menu(cx);
                                 }
                             }),
@@ -2067,18 +2113,18 @@ impl ShellView {
     }
 
     pub(super) fn context_menu_create_and_add(&mut self, cx: &mut Context<Self>) {
-        if self.context_menu.submitting {
+        if self.context_menu.submitting() {
             return;
         }
-        let name = self.context_menu.input.read(cx).text().trim().to_string();
+        let name = self.context_menu.input().read(cx).text().trim().to_string();
         if name.is_empty() {
             return;
         }
-        let Some(target) = self.context_menu.target.clone() else {
+        let Some(target) = self.context_menu.target().cloned() else {
             return;
         };
-        let menu_gen = self.context_menu.session_gen;
-        self.context_menu.submitting = true;
+        let menu_gen = self.context_menu.state.session_gen;
+        self.context_menu.state.submitting = true;
         cx.notify();
 
         let db = self.db.clone();
@@ -2097,7 +2143,7 @@ impl ShellView {
                 .await;
 
             let _ = this.update(cx, |view, cx| {
-                view.context_menu.submitting = false;
+                view.context_menu.state.submitting = false;
                 match res {
                     Ok(Ok(pl)) => {
                         let pl_id = pl.id;
@@ -2134,7 +2180,7 @@ impl ShellView {
                             &mut (&mut *view, &mut *cx),
                             pl_id,
                             Some(|(v, cx): &mut (&mut ShellView, &mut Context<ShellView>)| {
-                                if v.context_menu.session_gen == menu_gen {
+                                if v.context_menu.state.session_gen == menu_gen {
                                     v.close_video_context_menu(cx);
                                 }
                             }),

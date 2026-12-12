@@ -1606,7 +1606,7 @@ impl ShellView {
         }
 
         if entry.related.open {
-            let active_trigger = match self.context_menu.target.as_ref().map(|t| &t.trigger) {
+            let active_trigger = match self.context_menu.target().map(|t| &t.trigger) {
                 Some(ContextMenuTrigger::ActionButton(k)) => Some(k.as_str()),
                 _ => None,
             };

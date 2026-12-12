@@ -114,7 +114,7 @@ impl ShellView {
                         view.feed.apply_reload(seq, filter_key, items)
                     {
                         if should_close_context_menu_on_feed_reload(
-                            view.context_menu.target.as_ref(),
+                            view.context_menu.target(),
                             same_filter,
                             |vid| view.feed.items.iter().any(|it| it.video_id == vid),
                         ) {
@@ -367,7 +367,7 @@ impl ShellView {
                     Ok(Ok(())) => {
                         view.feed.remove_unsubscribed_channel(&ch_id);
                         if should_close_context_menu_on_feed_channel_removal(
-                            view.context_menu.target.as_ref(),
+                            view.context_menu.target(),
                             &ch_id,
                         ) {
                             view.close_video_context_menu(cx);
@@ -457,7 +457,7 @@ impl ShellView {
                         if !channel_matches_category_filter(category_id, view.feed.filter_cat) {
                             view.feed.remove_channel_items(&channel_id);
                             if should_close_context_menu_on_feed_channel_removal(
-                                view.context_menu.target.as_ref(),
+                                view.context_menu.target(),
                                 &channel_id,
                             ) {
                                 view.close_video_context_menu(cx);
@@ -567,7 +567,7 @@ impl ShellView {
                     Ok(Ok(_)) => {
                         view.feed.mark_item_read_local(&video_id);
                         if should_close_context_menu_on_feed_read(
-                            view.context_menu.target.as_ref(),
+                            view.context_menu.target(),
                             &video_id,
                             view.feed.unread_only,
                         ) {
@@ -692,7 +692,7 @@ impl ShellView {
                     Ok(Ok(_)) => {
                         view.feed.mark_item_read_local(&vid);
                         if should_close_context_menu_on_feed_read(
-                            view.context_menu.target.as_ref(),
+                            view.context_menu.target(),
                             &vid,
                             view.feed.unread_only,
                         ) {
@@ -967,13 +967,10 @@ impl ShellView {
                     });
 
                     let active_trigger =
-                        this.context_menu
-                            .target
-                            .as_ref()
-                            .and_then(|t| match &t.trigger {
-                                ContextMenuTrigger::ActionButton(k) => Some(k.as_str()),
-                                ContextMenuTrigger::RowRightClick => None,
-                            });
+                        this.context_menu.target().and_then(|t| match &t.trigger {
+                            ContextMenuTrigger::ActionButton(k) => Some(k.as_str()),
+                            ContextMenuTrigger::RowRightClick => None,
+                        });
                     let selected_vid = this.selected_feed_video_id().map(str::to_string);
                     let render_ctx = FeedRowRenderCtx {
                         state: &this.feed,
@@ -1032,14 +1029,10 @@ impl ShellView {
             None
         };
 
-        let active_trigger = self
-            .context_menu
-            .target
-            .as_ref()
-            .and_then(|t| match &t.trigger {
-                ContextMenuTrigger::ActionButton(k) => Some(k.as_str()),
-                ContextMenuTrigger::RowRightClick => None,
-            });
+        let active_trigger = self.context_menu.target().and_then(|t| match &t.trigger {
+            ContextMenuTrigger::ActionButton(k) => Some(k.as_str()),
+            ContextMenuTrigger::RowRightClick => None,
+        });
         let selected_vid = self.selected_feed_video_id().map(str::to_string);
         let render_ctx = FeedRowRenderCtx {
             state: &self.feed,

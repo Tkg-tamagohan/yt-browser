@@ -220,7 +220,7 @@ impl ShellView {
     }
 
     pub(super) fn select_queue_panel_tab(&mut self, target_key: QueueKey, cx: &mut Context<Self>) {
-        self.queue_store.panel_selected = target_key;
+        self.queue_store.set_selected_panel(target_key);
         self.queue_store.panel_side_tab = None;
         self.close_save_playlist_input(cx);
         self.cancel_bookmark_label_edit(cx);

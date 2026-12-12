@@ -37,9 +37,24 @@ pub struct VideoContextMenuTarget {
     pub source: ContextMenuSource,
 }
 
+/// `ShellView` の調停ヘルパ（`shell/overlays.rs`）のみが生成して渡す状態変更ガード。
+///
+/// `pages/*` や他モジュールから `VideoContextMenuState` の開閉メソッドを直接呼ぶことを防ぐ。
+#[derive(Debug)]
+pub struct OverlayMutationGuard {
+    _private: (),
+}
+
+impl OverlayMutationGuard {
+    #[doc(hidden)]
+    pub const fn new_for_shell_overlay() -> Self {
+        Self { _private: () }
+    }
+}
+
 /// シェル全体で 1 つだけ保持する共有コンテキストメニュー状態。
 pub struct VideoContextMenuState {
-    pub target: Option<VideoContextMenuTarget>,
+    target: Option<VideoContextMenuTarget>,
     pub input: Entity<TextInput>,
     pub submitting: bool,
     /// メニューを開く・閉じるたびに単調増加するセッション世代（進行中送信による別セッション閉鎖防止）。
@@ -54,6 +69,10 @@ impl VideoContextMenuState {
             submitting: false,
             session_gen: 0,
         }
+    }
+
+    pub fn target(&self) -> Option<&VideoContextMenuTarget> {
+        self.target.as_ref()
     }
 
     pub fn is_open(&self) -> bool {
@@ -73,6 +92,7 @@ impl VideoContextMenuState {
     /// `ShellView::open_video_context_menu` 等の開閉ヘルパ経由で開くこと。
     pub fn open_at(
         &mut self,
+        _guard: &OverlayMutationGuard,
         video: VideoRef,
         anchor_x: f32,
         anchor_y: f32,
@@ -96,6 +116,7 @@ impl VideoContextMenuState {
     /// `ShellView::toggle_video_context_menu_from_button` 等の開閉ヘルパ経由で呼ぶこと。
     pub fn toggle_from_button(
         &mut self,
+        guard: &OverlayMutationGuard,
         trigger_key: String,
         video: VideoRef,
         anchor_x: f32,
@@ -103,10 +124,11 @@ impl VideoContextMenuState {
         source: ContextMenuSource,
     ) -> bool {
         if self.is_triggered_by(&trigger_key) {
-            self.close();
+            self.close(guard);
             return false;
         }
         self.open_at(
+            guard,
             video,
             anchor_x,
             anchor_y,
@@ -120,7 +142,7 @@ impl VideoContextMenuState {
     ///
     /// UI 層では内部 `TextInput` と MS-IME 未確定状態の初期化を漏らさないよう直接呼ばず、
     /// `ShellView::close_video_context_menu` 等の閉鎖ヘルパ経由で閉じること。
-    pub fn close(&mut self) {
+    pub fn close(&mut self, _guard: &OverlayMutationGuard) {
         self.session_gen = self.session_gen.wrapping_add(1);
         self.target = None;
     }
