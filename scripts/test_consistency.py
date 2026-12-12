@@ -488,28 +488,28 @@ fn db_bad_01_without_attr() {}
                 {
                     ".gitignore": "/target\n/.ffmpeg-cache\n/.onnx-cache\n",
                 },
-                ".gitignore:3: ディレクトリ除外 `.onnx-cache` が scripts/check_consistency.py の SKIP_DIR_NAMES に未登録",
+                ".gitignore:3: ディレクトリ除外 `.onnx-cache` が scripts/_consistency/docs_and_syntax.py の SKIP_DIR_NAMES に未登録",
             ),
             (
                 "gitignore_unregistered_unslashed_dir",
                 {
                     ".gitignore": "node_modules\n.onnx-cache\n",
                 },
-                ".gitignore:2: ディレクトリ除外 `.onnx-cache` が scripts/check_consistency.py の SKIP_DIR_NAMES に未登録",
+                ".gitignore:2: ディレクトリ除外 `.onnx-cache` が scripts/_consistency/docs_and_syntax.py の SKIP_DIR_NAMES に未登録",
             ),
             (
                 "gitignore_unregistered_trailing_slash_dir",
                 {
                     ".gitignore": "__pycache__/\n.model-cache/\n",
                 },
-                ".gitignore:2: ディレクトリ除外 `.model-cache/` が scripts/check_consistency.py の SKIP_DIR_NAMES に未登録",
+                ".gitignore:2: ディレクトリ除外 `.model-cache/` が scripts/_consistency/docs_and_syntax.py の SKIP_DIR_NAMES に未登録",
             ),
             (
                 "gitignore_unregistered_nested_trailing_slash_dir",
                 {
                     ".gitignore": "/target\n.cache/onnx/\n",
                 },
-                ".gitignore:2: ディレクトリ除外 `.cache/onnx/` が scripts/check_consistency.py の SKIP_DIR_NAMES に未登録",
+                ".gitignore:2: ディレクトリ除外 `.cache/onnx/` が scripts/_consistency/docs_and_syntax.py の SKIP_DIR_NAMES に未登録",
             ),
         )
         for case_name, overrides, expected_msg in negative_mutations:
@@ -1160,48 +1160,86 @@ fn db_bad_01_without_attr() {}
             self.assertNotIn("missing.in.nested", error_msgs[0])
 
     def test_sc06_main_output_labels_and_exit_code(self) -> None:
-        expected_labels = [
-            "C-01 (gpui-i18n): GPUI i18n キー",
-            "C-02 (rust-test-ids): Rust テスト ID",
-            "C-03 (ci-gate): CI 集約ジョブ",
-            "C-04 (extension-constants): 拡張・識別子定数",
-            "C-05 (doc-links): 残存 Markdown リンク",
-            "C-06 (text-and-syntax): テキスト健全性と構文",
-            "C-07 (rust-cycles): Rust モジュール循環依存・層方向",
-            "C-08 (dev-assets): 開発資産・不変条件整合",
+        check_specs = [
+            ("check_gpui_i18n", "C-01 (gpui-i18n): GPUI i18n キー"),
+            ("check_test_ids", "C-02 (rust-test-ids): Rust テスト ID"),
+            ("check_ci_gate", "C-03 (ci-gate): CI 集約ジョブ"),
+            ("check_extension_constants", "C-04 (extension-constants): 拡張・識別子定数"),
+            ("check_doc_links", "C-05 (doc-links): 残存 Markdown リンク"),
+            ("check_text_and_syntax", "C-06 (text-and-syntax): テキスト健全性と構文"),
+            ("check_rust_module_cycles", "C-07 (rust-cycles): Rust モジュール循環依存・層方向"),
+            ("check_dev_assets_and_invariants", "C-08 (dev-assets): 開発資産・不変条件整合"),
         ]
-        ok_findings = cdc.Findings([(cdc.OK, "ok")])
-        err_findings = cdc.Findings([(cdc.ERROR, "boom")])
-        check_names = (
-            "check_gpui_i18n",
-            "check_test_ids",
-            "check_ci_gate",
-            "check_extension_constants",
-            "check_doc_links",
-            "check_text_and_syntax",
-            "check_rust_module_cycles",
-            "check_dev_assets_and_invariants",
-        )
+        # 正常系: 各 check_* の固有出力・1 回呼び出し・順序を検証する
         with contextlib.ExitStack() as stack:
-            for name in check_names:
-                stack.enter_context(mock.patch.object(cdc, name, return_value=ok_findings))
+            mocks = [
+                stack.enter_context(
+                    mock.patch.object(
+                        cdc,
+                        name,
+                        return_value=cdc.Findings([(cdc.OK, f"marker:{name}")]),
+                    )
+                )
+                for name, _ in check_specs
+            ]
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 rc = cdc.main()
         self.assertEqual(rc, 0)
-        out = buf.getvalue()
-        for label in expected_labels:
-            self.assertIn(f"[OK] {label}", out)
+        for m in mocks:
+            m.assert_called_once_with()
+        expected_ok_out = "".join(
+            f"[OK] {label}\n    OK: marker:{name}\n" for name, label in check_specs
+        )
+        self.assertEqual(buf.getvalue(), expected_ok_out)
 
+        # WARN のみ: [WARN] 出力かつ終了コード 0 を維持する
         with contextlib.ExitStack() as stack:
-            for name in check_names[:-1]:
-                stack.enter_context(mock.patch.object(cdc, name, return_value=ok_findings))
-            stack.enter_context(mock.patch.object(cdc, check_names[-1], return_value=err_findings))
+            for name, _ in check_specs[:-1]:
+                stack.enter_context(
+                    mock.patch.object(
+                        cdc, name, return_value=cdc.Findings([(cdc.OK, f"ok:{name}")])
+                    )
+                )
+            stack.enter_context(
+                mock.patch.object(
+                    cdc,
+                    check_specs[-1][0],
+                    return_value=cdc.Findings([(cdc.WARN, "advisory warning")]),
+                )
+            )
+            buf_warn = io.StringIO()
+            with contextlib.redirect_stdout(buf_warn):
+                rc_warn = cdc.main()
+        self.assertEqual(rc_warn, 0)
+        self.assertIn(
+            "[WARN] C-08 (dev-assets): 開発資産・不変条件整合\n    WARN: advisory warning\n",
+            buf_warn.getvalue(),
+        )
+
+        # ERROR あり: [ERROR] 出力かつ終了コード 1 を返す
+        with contextlib.ExitStack() as stack:
+            for name, _ in check_specs[:-1]:
+                stack.enter_context(
+                    mock.patch.object(
+                        cdc, name, return_value=cdc.Findings([(cdc.OK, f"ok:{name}")])
+                    )
+                )
+            stack.enter_context(
+                mock.patch.object(
+                    cdc,
+                    check_specs[-1][0],
+                    return_value=cdc.Findings([(cdc.ERROR, "boom")]),
+                )
+            )
             buf_err = io.StringIO()
             with contextlib.redirect_stdout(buf_err):
                 rc_err = cdc.main()
         self.assertEqual(rc_err, 1)
-        self.assertIn("[ERROR] C-08 (dev-assets): 開発資産・不変条件整合", buf_err.getvalue())
+        self.assertIn(
+            "[ERROR] C-08 (dev-assets): 開発資産・不変条件整合\n    ERROR: boom\n",
+            buf_err.getvalue(),
+        )
 
     def test_sc06_consistency_package_unified_reexports(self) -> None:
         import rust_cycle_check

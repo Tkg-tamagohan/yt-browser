@@ -438,7 +438,7 @@ def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
                 if not any(part in SKIP_DIR_NAMES for part in parts):
                     f.error(
                         f".gitignore:{line_no}: ディレクトリ除外 `{display_name}` が "
-                        "scripts/check_consistency.py の SKIP_DIR_NAMES に未登録"
+                        "scripts/_consistency/docs_and_syntax.py の SKIP_DIR_NAMES に未登録"
                     )
 
     if f.worst() != ERROR:

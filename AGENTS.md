@@ -29,7 +29,7 @@
 
 - Rust コードベース（`crates/ytb-core/src/`・`crates/ytb-gpui/src/`）の依存方向は「上位層 → ドメイン層 → 下位共有層」の 3 層一方向とし、`ytb-core` の UI 非依存と同一ドメイン内を含む循環依存禁止を維持する（`python scripts/check_consistency.py` の C-07 (rust-cycles) / `scripts/rust_cycle_check.py` で機械検証する）。
 - 依存更新時は共有クレートのメジャー版分裂を `cargo tree -d` で確認する。
-- `.gitignore` へ外部キャッシュディレクトリを追加するときは `scripts/check_consistency.py` の `SKIP_DIR_NAMES` にも同時追加する。
+- `.gitignore` へ外部キャッシュディレクトリを追加するときは `scripts/_consistency/docs_and_syntax.py` の `SKIP_DIR_NAMES` にも同時追加する。
 
 ## 不変条件と検証ゲート
 
