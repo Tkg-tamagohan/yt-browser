@@ -1,8 +1,9 @@
-mod common;
-
 use std::process::Command;
 
-use common::{ffmpeg_executable, generate_hdr_brightness_steps, generate_hdr_input, wait_until};
+use crate::common::{
+    ffmpeg_executable, generate_hdr_brightness_steps, generate_hdr_input, wait_until,
+};
+use crate::GPU_TEST_LOCK;
 use ytb_player::ffmpeg::{decode_first_yuv420_frame, probe_video_file, VideoPlaybackHandle};
 use ytb_player::hdr::{
     measure_peak_nits, select_hdr_surface, HdrSurfaceOutput, HdrTransfer, RenderTargetFormat,
@@ -55,6 +56,7 @@ fn p7_hdr_002_probe_interprets_bt2020_hlg_metadata() {
 
 #[test]
 fn p7_hdr_003_tone_mapped_pngs_are_reproducible_and_distinct() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let temp = tempfile::tempdir().unwrap();
     let input = temp.path().join("pq.mkv");
     generate_hdr_input(&input, "smpte2084");
@@ -218,6 +220,7 @@ fn neutral_pq_frame(y_value: u8) -> ytb_player::model::Yuv420Frame {
 
 #[test]
 fn p9c_hdr_001_all_tone_mapping_modes_preserve_hdr_brightness_order() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let renderer = GpuYuvRenderer::new_headless().unwrap();
     let metadata = ytb_player::hdr::VideoColorMetadata {
         color_space: YuvColorSpace::Bt2020,

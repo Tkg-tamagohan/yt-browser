@@ -332,7 +332,7 @@ class TestCiChanges(unittest.TestCase):
         # 個別ドメイン変更はサブセット、共有層・統合層・共通基盤・None はフル（None）
         self.assertEqual(
             ci_changes.select_player_integration_tests(["crates/ytb-player/src/hdr.rs"]),
-            ("phase7_hdr",),
+            ("it_render_hdr_gpu",),
         )
         self.assertEqual(
             ci_changes.select_player_integration_tests(
@@ -346,26 +346,38 @@ class TestCiChanges(unittest.TestCase):
             )
         )
         self.assertEqual(
-            ci_changes.build_player_test_args(("phase7_hdr",)),
-            ["--lib", "--test", "phase7_hdr"],
+            ci_changes.build_player_test_args(("it_render_hdr_gpu",)),
+            ["--lib", "--test", "it_render_hdr_gpu"],
         )
         self.assertEqual(
             ci_changes.select_player_integration_tests(
                 ["crates/ytb-player/src/subtitle.rs", "docs/ffmpeg-lgpl.md"]
             ),
-            ("phase5_subtitles",),
+            ("it_ipc_cli",),
         )
         self.assertEqual(
             ci_changes.select_player_integration_tests(
                 ["crates/ytb-player/src/cli.rs", "crates/ytb-core/src/lib.rs"]
             ),
-            ("phase1_audio_ipc", "phase9_cli_ipc"),
+            ("it_ipc_cli",),
         )
         self.assertEqual(
             ci_changes.select_player_integration_tests(
-                ["crates/ytb-player/tests/phase8_hwdecode.rs"]
+                ["crates/ytb-player/tests/it_render_hdr_gpu.rs"]
             ),
-            ("phase8_hwdecode",),
+            ("it_render_hdr_gpu",),
+        )
+        self.assertEqual(
+            ci_changes.select_player_integration_tests(
+                ["crates/ytb-player/tests/it_render_hdr_gpu/hwdecode.rs"]
+            ),
+            ("it_render_hdr_gpu",),
+        )
+        self.assertEqual(
+            ci_changes.select_player_integration_tests(
+                ["crates/ytb-player/tests/it_decode_playback/playback.rs"]
+            ),
+            ("it_decode_playback",),
         )
         self.assertEqual(
             ci_changes.select_player_integration_tests(["crates/ytb-core/src/lib.rs"]),

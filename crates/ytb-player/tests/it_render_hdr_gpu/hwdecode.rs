@@ -1,6 +1,4 @@
-mod common;
-
-use common::{generate_10bit_input, wait_until};
+use crate::common::{generate_10bit_input, wait_until};
 use ytb_player::ffmpeg::{decode_first_yuv420_frame, VideoPlaybackHandle};
 use ytb_player::model::{HwDecodeMode, MediaInput};
 

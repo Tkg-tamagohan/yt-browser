@@ -1,9 +1,7 @@
-mod common;
-
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use common::{ffmpeg_executable, generate_sine};
+use crate::common::{ffmpeg_executable, generate_sine};
 use ytb_player::decode::StreamingAudioDecodeHandle;
 use ytb_player::model::{AudioSpec, MediaInput};
 

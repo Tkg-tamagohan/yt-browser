@@ -1,20 +1,17 @@
-mod common;
-
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use common::{
+use crate::common::{
     connect_ipc, endpoint as ipc_endpoint, generate_mp4_av_long_gop as generate_mp4_av,
     generate_mp4_short_audio, get_property, read_json_line, send_command, set_property,
     wait_file_loaded, wait_response as wait_response_collecting,
     wait_response_discarding as wait_response, wait_until, ChildGuard,
 };
+use crate::PLAYBACK_TEST_LOCK;
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use ytb_player::ffmpeg::VideoPlaybackHandle;
-
-static PLAYBACK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 // ---------------------------------------------------------------------------
 // デコード層: 精密シークの先頭フレーム精度と逆コマ送りのキャッシュ / 再デコード
