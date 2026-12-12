@@ -1,0 +1,861 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::Instant;
+
+use serde_json::Value;
+
+use crate::audio::{AudioSinkHandle, PlaybackShared};
+use crate::decode::StreamingAudioDecodeHandle;
+use crate::demux::DEFAULT_DEMUXER_MAX_BYTES;
+use crate::ffmpeg::VideoPlaybackHandle;
+#[cfg(test)]
+use crate::model::AudioTrack;
+use crate::model::{PlaybackControl, StreamManifest};
+use crate::protocol::{end_file_event, simple_event};
+use crate::ytdl::{YtdlDiagnostic, YtdlOptions};
+
+use super::ipc_dispatch::manifest_failure_diagnostics;
+use super::media_load::{
+    load_media_target_with_diagnostics, load_stream_manifest_with_options,
+    wait_shared_zero_copy_device,
+};
+use super::{
+    fallback_position, paused_for_cache, video_eof_reached, LoadedMedia, ObservableProperty,
+    PlayerSession, SessionEvent, SidSelection,
+};
+
+impl PlayerSession {
+    pub(super) fn current_ytdl_options(&self) -> (YtdlOptions, String) {
+        let core = self.core.lock().expect("session core poisoned");
+        let mut options = self.ytdl_options.clone();
+        options.raw_options = core.ytdl_raw_options.clone();
+        (options, core.ytdl_format.clone())
+    }
+
+    pub(super) fn current_hdr_compute_peak(&self) -> bool {
+        self.core
+            .lock()
+            .expect("session core poisoned")
+            .hdr_compute_peak
+    }
+
+    pub(super) fn spawn_load(
+        self: &Arc<Self>,
+        generation: u64,
+        url: String,
+        start: f64,
+        resume_paused: bool,
+    ) {
+        let _operation = self
+            .playback_operation
+            .lock()
+            .expect("playback operation poisoned");
+        let session = Arc::clone(self);
+        let spec = self.sink.spec();
+        let (ytdl_options, format_expression) = self.current_ytdl_options();
+        let (hwdec, cache_capacity_bytes, forward_capacity_bytes) = {
+            let core = self.core.lock().expect("session core poisoned");
+            (
+                core.hwdec,
+                core.demuxer_max_back_bytes
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(crate::ffmpeg::FRAME_CACHE_CAPACITY_BYTES),
+                core.demuxer_max_bytes
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(DEFAULT_DEMUXER_MAX_BYTES),
+            )
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut core = self.core.lock().expect("session core poisoned");
+            if core.generation != generation || *self.shutdown_tx.borrow() {
+                return;
+            }
+            core.active_load_cancel = Some(Arc::clone(&cancel));
+        }
+        tokio::task::spawn_blocking(move || {
+            let shared_device = wait_shared_zero_copy_device(&session.window_link, &cancel);
+            let before_decoder = || session.join_previous_teardown();
+            let (result, diagnostics) = load_media_target_with_diagnostics(
+                &url,
+                spec,
+                start,
+                &ytdl_options,
+                &format_expression,
+                Some(cancel),
+                hwdec,
+                cache_capacity_bytes,
+                forward_capacity_bytes,
+                shared_device,
+                before_decoder,
+            );
+            match result {
+                Ok(media) => {
+                    session.finish_media_load(generation, media, start, resume_paused, diagnostics)
+                }
+                Err(error) => session.fail_load(generation, error.to_string(), diagnostics),
+            }
+        });
+    }
+
+    pub(super) fn spawn_manifest_load(
+        self: &Arc<Self>,
+        generation: u64,
+        manifest: StreamManifest,
+        start: f64,
+        resume_paused: bool,
+    ) {
+        let _operation = self
+            .playback_operation
+            .lock()
+            .expect("playback operation poisoned");
+        let session = Arc::clone(self);
+        let spec = self.sink.spec();
+        let ytdl_options = self.ytdl_options.clone();
+        let (hwdec, cache_capacity_bytes, forward_capacity_bytes) = {
+            let core = self.core.lock().expect("session core poisoned");
+            (
+                core.hwdec,
+                core.demuxer_max_back_bytes
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(crate::ffmpeg::FRAME_CACHE_CAPACITY_BYTES),
+                core.demuxer_max_bytes
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(DEFAULT_DEMUXER_MAX_BYTES),
+            )
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut core = self.core.lock().expect("session core poisoned");
+            if core.generation != generation || *self.shutdown_tx.borrow() {
+                return;
+            }
+            core.active_load_cancel = Some(Arc::clone(&cancel));
+        }
+        tokio::task::spawn_blocking(move || {
+            let shared_device = wait_shared_zero_copy_device(&session.window_link, &cancel);
+            let result = load_stream_manifest_with_options(
+                &manifest,
+                spec,
+                start,
+                &ytdl_options,
+                Some(cancel).as_ref(),
+                hwdec,
+                cache_capacity_bytes,
+                forward_capacity_bytes,
+                shared_device,
+                true,
+                || session.join_previous_teardown(),
+            );
+            match result {
+                Ok(media) => {
+                    session.finish_media_load(generation, media, start, resume_paused, Vec::new())
+                }
+                Err(error) => {
+                    let error_text = error.to_string();
+                    let diagnostics = manifest_failure_diagnostics(&error_text);
+                    session.fail_load(generation, error_text, diagnostics);
+                }
+            }
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn finish_load(self: &Arc<Self>, generation: u64, track: AudioTrack, start: f64) {
+        let media = LoadedMedia {
+            duration: track.duration,
+            title: track.title.clone(),
+            audio_track: Some(track),
+            streaming_audio: None,
+            video: None,
+            subtitles: Vec::new(),
+        };
+        self.finish_media_load(generation, media, start, false, Vec::new());
+    }
+
+    pub(super) fn finish_media_load(
+        self: &Arc<Self>,
+        generation: u64,
+        media: LoadedMedia,
+        start: f64,
+        resume_paused: bool,
+        diagnostics: Vec<YtdlDiagnostic>,
+    ) {
+        let _operation = self
+            .playback_operation
+            .lock()
+            .expect("playback operation poisoned");
+        if !self.is_current_generation(generation) {
+            return;
+        }
+        self.join_previous_teardown();
+        self.emit_ytdl_log_messages(&diagnostics);
+        let mut playback = None;
+        let mut sink_handle = None;
+        let mut effective_audio_device = None;
+        let mut audio_device_fell_back = false;
+        let streaming_audio = media.streaming_audio.clone();
+        if let Some(track) = media.audio_track {
+            let mut initial = PlaybackControl::new(resume_paused, self.current_volume());
+            initial.speed = self.current_speed();
+            let audio_playback = if let Some(streaming) = &streaming_audio {
+                PlaybackShared::new_streaming(track, initial, 0.0, streaming.buffer())
+            } else {
+                PlaybackShared::new(track, initial, 0.0)
+            };
+            if start > 0.0 {
+                audio_playback
+                    .clock
+                    .seek_to(start, audio_playback.total_frames());
+            }
+            let on_eof = self.eof_callback(generation);
+            let audio_device = self.current_audio_device();
+            let mut actual_audio_device = audio_device.clone();
+            let mut start_result =
+                self.sink
+                    .start_on_device(audio_playback.clone(), &audio_device, on_eof);
+            if start_result.is_err() && audio_device != "auto" {
+                if let Err(error) = &start_result {
+                    tracing::warn!(%error, %audio_device, "指定音声出力を使えないため auto へ退避");
+                }
+                actual_audio_device = "auto".to_string();
+                audio_device_fell_back = true;
+                start_result = self.sink.start_on_device(
+                    audio_playback.clone(),
+                    "auto",
+                    self.eof_callback(generation),
+                );
+            }
+            match start_result {
+                Ok(handle) => {
+                    sink_handle = Some(handle);
+                    playback = Some(audio_playback);
+                    effective_audio_device = Some(actual_audio_device);
+                }
+                Err(error) => {
+                    self.fail_load_locked(generation, error.to_string(), &[]);
+                    return;
+                }
+            }
+        } else {
+            // 音声なし動画への遷移では、前動画から遷移温存していたアイドル音声出力ストリームを解放する。
+            self.sink.release_idle_stream();
+        }
+        let video = media.video;
+        let video_shared = video.as_ref().map(|handle| handle.shared());
+        let effective_paused;
+        {
+            let mut core = self.core.lock().expect("session core poisoned");
+            if core.generation != generation {
+                let release_idle = core.sink_handle.is_none() && core.active_load_cancel.is_none();
+                drop(core);
+                if let Some(playback) = &playback {
+                    playback.request_stop();
+                }
+                if let Some(handle) = sink_handle.as_mut() {
+                    handle.stop_and_join();
+                }
+                if release_idle {
+                    self.sink.release_idle_stream();
+                }
+                if let Some(video) = video {
+                    video.stop();
+                }
+                if let Some(streaming) = &streaming_audio {
+                    streaming.stop();
+                }
+                return;
+            }
+            effective_paused = core.pause;
+            if let Some(playback) = &playback {
+                playback.set_paused(effective_paused);
+            }
+            core.eof_reached = false;
+            if let Some(device) = effective_audio_device {
+                core.audio_device = device;
+            }
+            core.duration = Some(media.duration);
+            core.title = Some(media.title.clone());
+            core.playback = playback.clone();
+            core.sink_handle = sink_handle;
+            core.streaming_audio = streaming_audio;
+            if let Some(video) = &video {
+                video.shared().set_frame_cache_enabled(false);
+                video.shared().clear_frame_cache();
+            }
+            core.video = video;
+            core.paused_for_cache = paused_for_cache(&core);
+            let previous_sid = core.sid;
+            core.subtitles = media.subtitles.clone();
+            core.sid = match previous_sid {
+                SidSelection::Track(id) if core.subtitles.iter().any(|track| track.id == id) => {
+                    previous_sid
+                }
+                SidSelection::No => SidSelection::No,
+                _ => SidSelection::Auto,
+            };
+            core.last_time_pos = None;
+            core.last_frame_drop_count = core
+                .video
+                .as_ref()
+                .map(|video| video.shared().dropped_frames());
+            core.last_pixel_format = core
+                .video
+                .as_ref()
+                .map(|video| video.shared().pixel_format());
+            core.fallback_base = start;
+            core.fallback_started = Instant::now();
+        }
+        self.window_link.set_playback(
+            video_shared.clone(),
+            playback.clone(),
+            start,
+            media.duration,
+            generation,
+        );
+        self.window_link.set_media_title(Some(media.title));
+        self.window_link.set_paused(effective_paused);
+        let initial_speed = self.current_speed();
+        if (initial_speed - 1.0).abs() > f64::EPSILON {
+            self.window_link.set_speed(initial_speed);
+        }
+        if let Some(video) = video_shared.as_ref() {
+            video.set_hdr_compute_peak(self.current_hdr_compute_peak());
+        }
+        self.notify_state_change();
+        let mut events = vec![SessionEvent::Broadcast(simple_event("file-loaded"))];
+        for property in [
+            ObservableProperty::Duration,
+            ObservableProperty::TimePos,
+            ObservableProperty::Pause,
+            ObservableProperty::EofReached,
+            ObservableProperty::PausedForCache,
+            ObservableProperty::MediaTitle,
+            ObservableProperty::VideoParams,
+            ObservableProperty::VideoOutParams,
+            ObservableProperty::FrameDropCount,
+            ObservableProperty::TrackList,
+            ObservableProperty::Sid,
+            ObservableProperty::AbLoopA,
+            ObservableProperty::AbLoopB,
+        ] {
+            if let Some(value) = property.read_value(self) {
+                events.extend(self.observer_events(property, value));
+            }
+        }
+        if audio_device_fell_back {
+            if let Some(value) = ObservableProperty::AudioDevice.read_value(self) {
+                events.extend(self.observer_events(ObservableProperty::AudioDevice, value));
+            }
+        }
+        self.emit_events(events);
+        if let Some(playback) = playback {
+            playback.mark_ready();
+        }
+    }
+
+    pub(super) fn fail_load(
+        &self,
+        generation: u64,
+        error: String,
+        diagnostics: Vec<YtdlDiagnostic>,
+    ) {
+        let _operation = self
+            .playback_operation
+            .lock()
+            .expect("playback operation poisoned");
+        self.fail_load_locked(generation, error, &diagnostics);
+    }
+
+    pub(super) fn fail_load_locked(
+        &self,
+        generation: u64,
+        error: String,
+        diagnostics: &[YtdlDiagnostic],
+    ) {
+        if !self.is_current_generation(generation) {
+            return;
+        }
+        tracing::warn!(%error, "loadfile に失敗");
+        let mut events = self.ytdl_log_events(diagnostics);
+        events.push(SessionEvent::Broadcast(end_file_event("error")));
+        self.emit_events(events);
+        let has_active_media = {
+            let core = self.core.lock().expect("session core poisoned");
+            core.playback.is_some() || core.video.is_some()
+        };
+        if !has_active_media {
+            self.sink.release_idle_stream();
+        }
+    }
+
+    pub(super) fn on_eof(self: &Arc<Self>, generation: u64, audio_epoch: Option<u64>) {
+        if !self.is_current_generation(generation) {
+            return;
+        }
+        // 終端検証とループ判定は単一の core ロックで行う。分割すると解放隙間に
+        // 手動シークが割り込み、新しい seek_seq を採取してループシークが
+        // 手動シーク結果を上書きし得る（TOCTOU）。
+        // ループ判定をこの検証より先に行ってもいけない。手動シーク完了後の
+        // 非 EOF 状態では effective_end が duration へ引き上げられて条件が
+        // 常時成立し、やはり手動シークを上書きする。
+        let loop_delegation = {
+            let core = self.core.lock().expect("session core poisoned");
+            if core.generation != generation || core.eof_reached || core.seek_in_progress {
+                return;
+            }
+            let playback = core.playback.clone();
+            if let (Some(playback), Some(epoch)) = (&playback, audio_epoch) {
+                if playback.seek_epoch() != epoch || !playback.is_eof() {
+                    return;
+                }
+            }
+            let position = if let Some(playback) = &playback {
+                if !playback.is_eof() {
+                    return;
+                }
+                playback.position_seconds()
+            } else if core.video.is_some() {
+                if !video_eof_reached(&core) {
+                    return;
+                }
+                fallback_position(&core)
+            } else {
+                return;
+            };
+            // 音声付き入力では音声スレッドが位置監視より先に終端へ達する。
+            // 音声トラックが映像より短いコンテナや yt-dlp メタデータの丸めで
+            // position が b に届かないことがあるため、EOF 到達済みである事実を
+            // もとに実効終端を duration まで引き上げて比較する。
+            if !core.pause {
+                if let (Some(a), Some(b)) = (core.ab_loop_a, core.ab_loop_b) {
+                    let effective_end = core.duration.unwrap_or(position).max(position);
+                    if a < b && effective_end >= b && a + 1e-3 < position {
+                        Some((a, b, core.seek_seq))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        // リアルタイムの音声コールバックをデコーダ join で塞がないよう別スレッドへ委譲し、
+        // 委譲先でループ条件が失効していた場合は EOF 確定処理へ直接フォールバックする。
+        if let Some((a, b, seek_seq)) = loop_delegation {
+            let session = Arc::clone(self);
+            std::thread::spawn(move || {
+                if !session.loop_seek_if_still_valid(a, b, generation, seek_seq) {
+                    // ループ解除や手動シークと競合した場合でも EOF は確定させる。
+                    // eof_notified はワンショットで消費済みのため、
+                    // ここでフォールバックしないと EOF が永久に失われる。
+                    // finalize_eof は終端到達を再検証するため、手動シークで
+                    // 終端を離れていれば自然に無害化される。
+                    session.finalize_eof(generation, audio_epoch);
+                }
+            });
+            return;
+        }
+        self.finalize_eof(generation, audio_epoch);
+    }
+
+    /// 終端到達を世代・シーク系列・音声 epoch 付きで再検証し、
+    /// eof-reached / end-file("eof") を確定送出する。
+    pub(super) fn finalize_eof(&self, generation: u64, audio_epoch: Option<u64>) {
+        let (playback, position, seek_seq) = {
+            let core = self.core.lock().expect("session core poisoned");
+            if core.generation != generation || core.eof_reached || core.seek_in_progress {
+                return;
+            }
+            let playback = core.playback.clone();
+            if let (Some(playback), Some(epoch)) = (&playback, audio_epoch) {
+                if playback.seek_epoch() != epoch || !playback.is_eof() {
+                    return;
+                }
+            }
+            let position = if let Some(playback) = &playback {
+                if !playback.is_eof() {
+                    return;
+                }
+                playback.position_seconds()
+            } else if core.video.is_some() {
+                if !video_eof_reached(&core) {
+                    return;
+                }
+                fallback_position(&core)
+            } else {
+                return;
+            };
+            (playback, position, core.seek_seq)
+        };
+        let mut events = Vec::new();
+        let mut cache_event = None;
+        {
+            let mut core = self.core.lock().expect("session core poisoned");
+            if core.generation != generation
+                || core.eof_reached
+                || core.seek_in_progress
+                || core.seek_seq != seek_seq
+            {
+                return;
+            }
+            if let (Some(playback), Some(epoch)) = (&playback, audio_epoch) {
+                if playback.seek_epoch() != epoch || !playback.is_eof() {
+                    return;
+                }
+            }
+            if playback.is_none() && !video_eof_reached(&core) {
+                return;
+            }
+            core.eof_reached = true;
+            if self.keep_open {
+                core.pause = true;
+                core.fallback_base = position;
+                core.fallback_started = Instant::now();
+            }
+            core.last_time_pos = Some(position);
+            let cache_paused = paused_for_cache(&core);
+            if cache_paused != core.paused_for_cache {
+                core.paused_for_cache = cache_paused;
+                cache_event = Some(Value::Bool(cache_paused));
+            }
+        }
+        if let Some(value) = cache_event {
+            events.extend(self.observer_events(ObservableProperty::PausedForCache, value));
+        }
+        if self.keep_open {
+            if let Some(playback) = &playback {
+                playback.set_paused(true);
+            }
+            self.window_link.set_paused(true);
+        }
+        if let Some(value) = ObservableProperty::EofReached.read_value(self) {
+            events.extend(self.observer_events(ObservableProperty::EofReached, value));
+        }
+        if self.keep_open {
+            if let Some(value) = ObservableProperty::Pause.read_value(self) {
+                events.extend(self.observer_events(ObservableProperty::Pause, value));
+            }
+        }
+        if let Some(value) = ObservableProperty::TimePos.read_value(self) {
+            events.extend(self.observer_events(ObservableProperty::TimePos, value));
+        }
+        events.push(SessionEvent::Broadcast(end_file_event("eof")));
+        self.emit_events(events);
+        self.notify_state_change();
+    }
+
+    pub(super) fn is_current_generation(&self, generation: u64) -> bool {
+        self.core.lock().expect("session core poisoned").generation == generation
+    }
+
+    pub(super) fn current_volume(&self) -> f64 {
+        self.core.lock().expect("session core poisoned").volume
+    }
+
+    pub(super) fn current_speed(&self) -> f64 {
+        self.core.lock().expect("session core poisoned").speed
+    }
+
+    pub(super) fn current_audio_device(&self) -> String {
+        self.core
+            .lock()
+            .expect("session core poisoned")
+            .audio_device
+            .clone()
+    }
+
+    pub(super) fn eof_callback(self: &Arc<Self>, generation: u64) -> Box<dyn Fn(u64) + Send> {
+        let weak: Weak<PlayerSession> = Arc::downgrade(self);
+        Box::new(move |eof_epoch| {
+            if let Some(session) = weak.upgrade() {
+                session.on_eof(generation, Some(eof_epoch));
+            }
+        })
+    }
+
+    /// 音声出力先をストリーム再構築で切り替える。
+    /// PlaybackShared と AudioClock は同一インスタンスを使い回し、再生位置を巻き戻さない。
+    pub(super) fn switch_audio_device(self: &Arc<Self>, device: &str) -> bool {
+        if !self.sink.supports_output_device(device) {
+            return false;
+        }
+        let _operation = self
+            .playback_operation
+            .lock()
+            .expect("playback operation poisoned");
+        let (playback, generation, previous_device, mut old_handle) = {
+            let mut core = self.core.lock().expect("session core poisoned");
+            if core.audio_device == device {
+                return true;
+            }
+            let Some(playback) = core.playback.clone() else {
+                core.audio_device = device.to_string();
+                drop(core);
+                self.sink.release_idle_stream();
+                return true;
+            };
+            (
+                playback,
+                core.generation,
+                core.audio_device.clone(),
+                core.sink_handle.take(),
+            )
+        };
+        playback.request_output_rebuild();
+        if let Some(handle) = old_handle.as_mut() {
+            handle.stop_and_join();
+        }
+        match self
+            .sink
+            .start_on_device(playback.clone(), device, self.eof_callback(generation))
+        {
+            Ok(handle) => {
+                let mut core = self.core.lock().expect("session core poisoned");
+                core.sink_handle = Some(handle);
+                core.audio_device = device.to_string();
+                true
+            }
+            Err(error) => {
+                tracing::warn!(%error, %device, "音声出力デバイスの切替に失敗");
+                let mut restored = false;
+                match self.sink.start_on_device(
+                    playback.clone(),
+                    &previous_device,
+                    self.eof_callback(generation),
+                ) {
+                    Ok(handle) => {
+                        self.core.lock().expect("session core poisoned").sink_handle = Some(handle);
+                        restored = true;
+                    }
+                    Err(restore_error) => {
+                        tracing::warn!(%restore_error, "切替失敗後の音声出力復帰に失敗");
+                    }
+                }
+                let mut fell_back_to_auto = false;
+                if !restored {
+                    match self.sink.start_on_device(
+                        playback.clone(),
+                        "auto",
+                        self.eof_callback(generation),
+                    ) {
+                        Ok(handle) => {
+                            let mut core = self.core.lock().expect("session core poisoned");
+                            core.sink_handle = Some(handle);
+                            core.audio_device = "auto".to_string();
+                            fell_back_to_auto = true;
+                        }
+                        Err(auto_error) => {
+                            tracing::warn!(%auto_error, "音声出力 auto への退避にも失敗");
+                        }
+                    }
+                }
+                fell_back_to_auto
+            }
+        }
+    }
+
+    pub(super) fn join_previous_teardown(&self) {
+        let handle = self
+            .previous_teardown
+            .lock()
+            .expect("previous teardown poisoned")
+            .take();
+        if let Some(join) = handle {
+            let _ = join.join();
+        }
+    }
+
+    pub(super) fn stop_current_playback(&self, advance_generation: bool) -> (bool, u64) {
+        self.stop_current_playback_matching(advance_generation, None, None, false)
+            .expect("generation を限定しない停止は必ず実行できる")
+    }
+
+    pub(super) fn stop_current_playback_for_load(&self, url: &str) -> (bool, u64) {
+        self.stop_current_playback_matching(true, None, Some(url), true)
+            .expect("generation を限定しない停止は必ず実行できる")
+    }
+
+    pub(super) fn stop_current_playback_matching(
+        &self,
+        advance_generation: bool,
+        expected_generation: Option<u64>,
+        new_source_url: Option<&str>,
+        overlap_teardown: bool,
+    ) -> Option<(bool, u64)> {
+        let _operation = self
+            .playback_operation
+            .lock()
+            .expect("playback operation poisoned");
+        let (playback, mut handle, streaming_audio, video, generation, stopped_cache_state) = {
+            let mut core = self.core.lock().expect("session core poisoned");
+            if expected_generation.is_some_and(|expected| core.generation != expected) {
+                return None;
+            }
+            if let Some(cancel) = core.active_load_cancel.take() {
+                cancel.store(true, Ordering::Release);
+            }
+            if let Some(url) = new_source_url {
+                let same_source = core.source_url.as_deref() == Some(url);
+                core.source_url = Some(url.to_string());
+                core.stream_retry_used = false;
+                core.ab_loop_a = None;
+                core.ab_loop_b = None;
+                if !same_source {
+                    core.subtitles.clear();
+                    core.sid = SidSelection::Auto;
+                }
+            }
+            if advance_generation {
+                core.generation += 1;
+            }
+            let playback = core.playback.take();
+            let handle = core.sink_handle.take();
+            let streaming_audio = core.streaming_audio.take();
+            let video = core.video.take();
+            core.duration = None;
+            core.title = None;
+            core.eof_reached = false;
+            let cache_was_paused = core.paused_for_cache;
+            core.paused_for_cache = false;
+            core.last_time_pos = None;
+            core.last_frame_drop_count = None;
+            core.last_pixel_format = None;
+            core.seek_in_progress = false;
+            (
+                playback,
+                handle,
+                streaming_audio,
+                video,
+                core.generation,
+                cache_was_paused,
+            )
+        };
+        let cache_was_paused = stopped_cache_state;
+        let had_media = playback.is_some() || video.is_some();
+        self.window_link.clear_playback(generation);
+        self.window_link.set_media_title(None);
+        if overlap_teardown {
+            if let Some(playback) = &playback {
+                playback.request_stop();
+            }
+            if let Some(handle) = handle.as_mut() {
+                handle.detach_for_transition();
+            }
+            if let Some(streaming) = &streaming_audio {
+                streaming.request_stop();
+            }
+            if let Some(video) = &video {
+                video.request_stop();
+            }
+            // 先行する回収スレッドがあれば先に合流して同時稼働数を 1 本に有界化する。
+            self.join_previous_teardown();
+            if playback.is_some()
+                || handle.is_some()
+                || streaming_audio.is_some()
+                || video.is_some()
+            {
+                struct PreviousPlaybackTeardown {
+                    handle: Option<AudioSinkHandle>,
+                    streaming_audio: Option<Arc<StreamingAudioDecodeHandle>>,
+                    video: Option<Arc<VideoPlaybackHandle>>,
+                    playback: Option<Arc<PlaybackShared>>,
+                }
+                impl PreviousPlaybackTeardown {
+                    fn run(&mut self) {
+                        if let Some(mut handle) = self.handle.take() {
+                            handle.stop_and_join();
+                        }
+                        if let Some(streaming) = self.streaming_audio.take() {
+                            streaming.stop();
+                        }
+                        if let Some(video) = self.video.take() {
+                            video.stop();
+                        }
+                        let _ = self.playback.take();
+                    }
+                }
+                impl Drop for PreviousPlaybackTeardown {
+                    fn drop(&mut self) {
+                        self.run();
+                    }
+                }
+                let mut teardown = PreviousPlaybackTeardown {
+                    handle,
+                    streaming_audio,
+                    video,
+                    playback,
+                };
+                let join = std::thread::Builder::new()
+                    .name("ytb-prev-teardown".to_string())
+                    .spawn(move || {
+                        teardown.run();
+                    });
+                match join {
+                    Ok(join) => {
+                        let replaced = self
+                            .previous_teardown
+                            .lock()
+                            .expect("previous teardown poisoned")
+                            .replace(join);
+                        if let Some(old) = replaced {
+                            let _ = old.join();
+                        }
+                    }
+                    Err(error) => {
+                        // クロージャ破棄時に `PreviousPlaybackTeardown::drop` が同期回収を実行済み
+                        tracing::warn!(%error, "旧ストリーム回収スレッド起動失敗のため同期回収へ退避");
+                    }
+                }
+            }
+        } else {
+            self.join_previous_teardown();
+            if let Some(playback) = &playback {
+                playback.request_stop();
+            }
+            if let Some(handle) = handle.as_mut() {
+                handle.stop_and_join();
+            }
+            if let Some(streaming) = &streaming_audio {
+                streaming.stop();
+            }
+            if let Some(video) = &video {
+                video.stop();
+            }
+            self.sink.release_idle_stream();
+        }
+        if cache_was_paused {
+            self.emit_events(
+                self.observer_events(ObservableProperty::PausedForCache, Value::Bool(false)),
+            );
+        }
+        Some((had_media, generation))
+    }
+
+    pub(super) fn retry_failed_stream(
+        self: &Arc<Self>,
+        url: String,
+        position: f64,
+        generation: u64,
+        resume_paused: bool,
+    ) {
+        let Some((_, generation)) =
+            self.stop_current_playback_matching(true, Some(generation), None, true)
+        else {
+            return;
+        };
+        tracing::warn!("再生中のストリームが 403 を返したため現在位置から 1 回だけ再解決する");
+        self.spawn_load(generation, url, position, resume_paused);
+    }
+
+    pub(super) fn fail_active_stream(self: &Arc<Self>, generation: u64) {
+        if self
+            .stop_current_playback_matching(true, Some(generation), None, false)
+            .is_some()
+        {
+            self.emit_events(vec![SessionEvent::Broadcast(end_file_event("error"))]);
+        }
+    }
+}
