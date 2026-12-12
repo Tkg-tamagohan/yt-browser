@@ -266,6 +266,8 @@ def select_player_integration_tests(
         rel = p[len("crates/ytb-player/") :]
         if rel.startswith("src/") and rel.endswith(".rs"):
             mod_name = rel[len("src/") : -len(".rs")].split("/", 1)[0]
+            if mod_name.endswith("_tests"):
+                mod_name = mod_name[: -len("_tests")]
             if mod_name in PLAYER_FULL_MODULES:
                 return None
             if mod_name in PLAYER_DOMAIN_TESTS:

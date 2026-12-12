@@ -1,11 +1,13 @@
 //! Step 3 D3D11VA 単一デバイスゼロコピー回帰テスト（v42_zc_001〜v42_zc_004）。
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod common;
+
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use common::generate_vp9_clip;
 
 // Linux CI (Mesa llvmpipe) では同一プロセス内で複数スレッドが wgpu/Vulkan インスタンスを
 // 並行生成・破棄すると SIGSEGV を起こすことがあるため、ヘッドレス GPU テストを直列化する。
@@ -18,50 +20,6 @@ use ytb_player::hdr::{
 use ytb_player::model::{HwDecodeMode, PlaneBuffer, PlaneBufferPool, Yuv420Frame};
 use ytb_player::render::{GpuYuvRenderer, RenderColorOptions};
 use ytb_player::window::WindowPlaybackLink;
-
-fn ffmpeg_executable() -> PathBuf {
-    let root = std::env::var("FFMPEG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../.ffmpeg-cache")
-                .join(if cfg!(windows) { "windows" } else { "linux" })
-                .join("ffmpeg")
-        });
-    let exe = if cfg!(windows) {
-        "ffmpeg.exe"
-    } else {
-        "ffmpeg"
-    };
-    root.join("bin").join(exe)
-}
-
-fn generate_vp9_clip(path: &Path, width: u32, height: u32) {
-    let status = Command::new(ffmpeg_executable())
-        .args([
-            "-y",
-            "-v",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            &format!("color=c=red:s={width}x{height}:r=30:d=0.4"),
-            "-c:v",
-            "libvpx-vp9",
-            "-pix_fmt",
-            "yuv420p",
-            "-g",
-            "10",
-            "-deadline",
-            "realtime",
-            "-cpu-used",
-            "8",
-        ])
-        .arg(path)
-        .status()
-        .expect("ffmpeg を実行できること");
-    assert!(status.success(), "テスト VP9 クリップ生成に失敗");
-}
 
 #[test]
 fn v42_zc_001_single_device_zero_copy_or_multistage_fallback_decodes_first_keyframe() {

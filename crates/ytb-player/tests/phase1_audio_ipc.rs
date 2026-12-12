@@ -1,183 +1,15 @@
-use std::path::{Path, PathBuf};
+mod common;
+
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use common::{
+    connect_ipc, endpoint as ipc_endpoint, generate_sine, property_event, send_command, wait_event,
+    wait_response, ChildGuard,
+};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-
-struct ChildGuard(std::process::Child);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if self.0.try_wait().ok().flatten().is_none() {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-}
-
-fn ffmpeg_executable() -> PathBuf {
-    let root = std::env::var("FFMPEG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../.ffmpeg-cache")
-                .join(host_key())
-                .join("ffmpeg")
-        });
-    let exe = if cfg!(windows) {
-        "ffmpeg.exe"
-    } else {
-        "ffmpeg"
-    };
-    root.join("bin").join(exe)
-}
-
-fn host_key() -> &'static str {
-    if cfg!(windows) {
-        "windows"
-    } else {
-        "linux"
-    }
-}
-
-fn generate_sine(path: &Path) {
-    let output = Command::new(ffmpeg_executable())
-        .args([
-            "-hide_banner",
-            "-v",
-            "error",
-            "-y",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=frequency=440:duration=0.25",
-            "-ar",
-            "48000",
-            "-ac",
-            "2",
-        ])
-        .arg(path)
-        .output()
-        .expect("ffmpeg を起動できること");
-    assert!(
-        output.status.success(),
-        "ffmpeg failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-fn endpoint(temp: &Path) -> PathBuf {
-    let _ = temp;
-    #[cfg(unix)]
-    {
-        temp.join("ytb-player-test.sock")
-    }
-    #[cfg(windows)]
-    {
-        PathBuf::from(format!(
-            r"\\.\pipe\ytb-player-phase1-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ))
-    }
-}
-
-#[cfg(unix)]
-async fn connect_ipc(path: &Path) -> tokio::net::UnixStream {
-    for _ in 0..200 {
-        if let Ok(stream) = tokio::net::UnixStream::connect(path).await {
-            return stream;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("IPC socket へ接続できません: {}", path.display());
-}
-
-#[cfg(windows)]
-async fn connect_ipc(path: &Path) -> tokio::net::windows::named_pipe::NamedPipeClient {
-    use tokio::net::windows::named_pipe::ClientOptions;
-
-    for _ in 0..200 {
-        if let Ok(stream) = ClientOptions::new().open(path) {
-            return stream;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("IPC named pipe へ接続できません: {}", path.display());
-}
-
-async fn send_command<W>(writer: &mut W, command: Value) -> String
-where
-    W: AsyncWrite + Unpin,
-{
-    let encoded = serde_json::to_string(&command).unwrap() + "\n";
-    writer.write_all(encoded.as_bytes()).await.unwrap();
-    writer.flush().await.unwrap();
-    encoded
-}
-
-async fn read_json_line<R>(reader: &mut R, events: &mut Vec<Value>) -> Value
-where
-    R: AsyncBufReadExt + Unpin,
-{
-    let mut line = String::new();
-    let read = tokio::time::timeout(Duration::from_secs(4), reader.read_line(&mut line))
-        .await
-        .expect("IPC 応答がタイムアウト")
-        .unwrap();
-    assert!(read > 0, "IPC 接続が閉じました");
-    let value: Value = serde_json::from_str(line.trim()).unwrap();
-    if value.get("event").is_some() {
-        events.push(value.clone());
-    }
-    value
-}
-
-async fn wait_response<R>(reader: &mut R, events: &mut Vec<Value>, request_id: u64) -> Value
-where
-    R: AsyncBufReadExt + Unpin,
-{
-    for _ in 0..100 {
-        let value = read_json_line(reader, events).await;
-        if value.get("request_id").and_then(Value::as_u64) == Some(request_id) {
-            return value;
-        }
-    }
-    panic!("request_id={request_id} の応答がありません");
-}
-
-async fn wait_event<R>(
-    reader: &mut R,
-    events: &mut Vec<Value>,
-    matches: impl Fn(&Value) -> bool,
-) -> Value
-where
-    R: AsyncBufReadExt + Unpin,
-{
-    if let Some(index) = events.iter().position(&matches) {
-        return events.remove(index);
-    }
-    for _ in 0..100 {
-        let value = read_json_line(reader, events).await;
-        if matches(&value) {
-            return value;
-        }
-    }
-    panic!("期待した IPC event がありません");
-}
-
-fn property_event(name: &str, expected: Value) -> impl Fn(&Value) -> bool {
-    let name = name.to_string();
-    move |value| {
-        value.get("event").and_then(Value::as_str) == Some("property-change")
-            && value.get("name").and_then(Value::as_str) == Some(name.as_str())
-            && value.get("data") == Some(&expected)
-    }
-}
+use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 
 async fn run_ipc_scenario<S>(stream: S, audio_path: &Path)
 where
@@ -328,7 +160,7 @@ async fn p1_ipc_001_audio_playback_and_keep_open_eof_are_mpv_compatible() {
     let temp = tempfile::tempdir().unwrap();
     let audio = temp.path().join("sine.wav");
     generate_sine(&audio);
-    let endpoint = endpoint(temp.path());
+    let endpoint = ipc_endpoint(temp.path(), "phase1-test");
     let mut child = ChildGuard(
         Command::new(env!("CARGO_BIN_EXE_ytb-player"))
             .arg("--idle=yes")
@@ -357,7 +189,7 @@ async fn p1_ipc_001_audio_playback_and_keep_open_eof_are_mpv_compatible() {
 #[tokio::test]
 async fn p5_ipc_002_quit_without_waiting_for_response_still_shuts_down() {
     let temp = tempfile::tempdir().unwrap();
-    let endpoint = endpoint(temp.path());
+    let endpoint = ipc_endpoint(temp.path(), "phase1-test");
     let mut child = ChildGuard(
         Command::new(env!("CARGO_BIN_EXE_ytb-player"))
             .arg("--idle=yes")
