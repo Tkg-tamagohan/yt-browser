@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
-"""check_consistency（check 19 以外）の単体テスト。
+"""check_consistency（C-07: rust-cycles 以外）の単体テスト。
 
 テスト ID:
-  SC-06: check_consistency のパーサ・新規静的検査（4b, 5, 7, 13, 14, 18, 20）
+  SC-06: check_consistency のパーサ・新規静的検査（C-01〜C-06, C-08）
 """
 
 from __future__ import annotations
 
 import base64
+import contextlib
+import io
 import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
@@ -189,7 +192,7 @@ jobs:
             )
             _write_text(root / "broken.json", "{invalid json}\n")
             _write_text(root / "broken.xml", "<root><unclosed></root>\n")
-            # .ffmpeg-cache 配下の外部 HTML/JSON は check 18 の走査対象から除外されること
+            # .ffmpeg-cache 配下の外部 HTML/JSON は C-06 (text-and-syntax) の走査対象から除外されること
             _write_text(
                 root / ".ffmpeg-cache/windows/ffmpeg/doc/ffmpeg.html",
                 f"external {chr(0xFFFD)}\n{CONFLICT_MID}",
@@ -243,7 +246,7 @@ fn db_bad_01_without_attr() {}
             self.assertIn("DB-BAD-01` の直後", err_msgs)
 
     def test_sc06_dev_assets_and_invariants(self) -> None:
-        # 現行リポジトリは check 20 で ERROR 0 件となること（巨大 invariants の WARN は許容）
+        # 現行リポジトリは C-08 (dev-assets) で ERROR 0 件となること（巨大 invariants の WARN は許容）
         real_res = cdc.check_dev_assets_and_invariants()
         self.assertNotEqual(real_res.worst(), cdc.ERROR, real_res.items)
 
@@ -485,28 +488,28 @@ fn db_bad_01_without_attr() {}
                 {
                     ".gitignore": "/target\n/.ffmpeg-cache\n/.onnx-cache\n",
                 },
-                ".gitignore:3: ディレクトリ除外 `.onnx-cache` が scripts/check_consistency.py の SKIP_DIR_NAMES に未登録",
+                ".gitignore:3: ディレクトリ除外 `.onnx-cache` が scripts/_consistency/docs_and_syntax.py の SKIP_DIR_NAMES に未登録",
             ),
             (
                 "gitignore_unregistered_unslashed_dir",
                 {
                     ".gitignore": "node_modules\n.onnx-cache\n",
                 },
-                ".gitignore:2: ディレクトリ除外 `.onnx-cache` が scripts/check_consistency.py の SKIP_DIR_NAMES に未登録",
+                ".gitignore:2: ディレクトリ除外 `.onnx-cache` が scripts/_consistency/docs_and_syntax.py の SKIP_DIR_NAMES に未登録",
             ),
             (
                 "gitignore_unregistered_trailing_slash_dir",
                 {
                     ".gitignore": "__pycache__/\n.model-cache/\n",
                 },
-                ".gitignore:2: ディレクトリ除外 `.model-cache/` が scripts/check_consistency.py の SKIP_DIR_NAMES に未登録",
+                ".gitignore:2: ディレクトリ除外 `.model-cache/` が scripts/_consistency/docs_and_syntax.py の SKIP_DIR_NAMES に未登録",
             ),
             (
                 "gitignore_unregistered_nested_trailing_slash_dir",
                 {
                     ".gitignore": "/target\n.cache/onnx/\n",
                 },
-                ".gitignore:2: ディレクトリ除外 `.cache/onnx/` が scripts/check_consistency.py の SKIP_DIR_NAMES に未登録",
+                ".gitignore:2: ディレクトリ除外 `.cache/onnx/` が scripts/_consistency/docs_and_syntax.py の SKIP_DIR_NAMES に未登録",
             ),
         )
         for case_name, overrides, expected_msg in negative_mutations:
@@ -1155,6 +1158,109 @@ fn db_bad_01_without_attr() {}
             self.assertIn("pages/comments.rs:7:", error_msgs[0])
             self.assertIn("`missing.on.line7`", error_msgs[0])
             self.assertNotIn("missing.in.nested", error_msgs[0])
+
+    def test_sc06_main_output_labels_and_exit_code(self) -> None:
+        check_specs = [
+            ("check_gpui_i18n", "C-01 (gpui-i18n): GPUI i18n キー"),
+            ("check_test_ids", "C-02 (rust-test-ids): Rust テスト ID"),
+            ("check_ci_gate", "C-03 (ci-gate): CI 集約ジョブ"),
+            ("check_extension_constants", "C-04 (extension-constants): 拡張・識別子定数"),
+            ("check_doc_links", "C-05 (doc-links): 残存 Markdown リンク"),
+            ("check_text_and_syntax", "C-06 (text-and-syntax): テキスト健全性と構文"),
+            ("check_rust_module_cycles", "C-07 (rust-cycles): Rust モジュール循環依存・層方向"),
+            ("check_dev_assets_and_invariants", "C-08 (dev-assets): 開発資産・不変条件整合"),
+        ]
+        # 正常系: 各 check_* の固有出力・1 回呼び出し・順序を検証する
+        with contextlib.ExitStack() as stack:
+            mocks = [
+                stack.enter_context(
+                    mock.patch.object(
+                        cdc,
+                        name,
+                        return_value=cdc.Findings([(cdc.OK, f"marker:{name}")]),
+                    )
+                )
+                for name, _ in check_specs
+            ]
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cdc.main()
+        self.assertEqual(rc, 0)
+        for m in mocks:
+            m.assert_called_once_with()
+        expected_ok_out = "".join(
+            f"[OK] {label}\n    OK: marker:{name}\n" for name, label in check_specs
+        )
+        self.assertEqual(buf.getvalue(), expected_ok_out)
+
+        # WARN のみ: [WARN] 出力かつ終了コード 0 を維持する
+        with contextlib.ExitStack() as stack:
+            for name, _ in check_specs[:-1]:
+                stack.enter_context(
+                    mock.patch.object(
+                        cdc, name, return_value=cdc.Findings([(cdc.OK, f"ok:{name}")])
+                    )
+                )
+            stack.enter_context(
+                mock.patch.object(
+                    cdc,
+                    check_specs[-1][0],
+                    return_value=cdc.Findings([(cdc.WARN, "advisory warning")]),
+                )
+            )
+            buf_warn = io.StringIO()
+            with contextlib.redirect_stdout(buf_warn):
+                rc_warn = cdc.main()
+        self.assertEqual(rc_warn, 0)
+        self.assertIn(
+            "[WARN] C-08 (dev-assets): 開発資産・不変条件整合\n    WARN: advisory warning\n",
+            buf_warn.getvalue(),
+        )
+
+        # ERROR あり: [ERROR] 出力かつ終了コード 1 を返す
+        with contextlib.ExitStack() as stack:
+            for name, _ in check_specs[:-1]:
+                stack.enter_context(
+                    mock.patch.object(
+                        cdc, name, return_value=cdc.Findings([(cdc.OK, f"ok:{name}")])
+                    )
+                )
+            stack.enter_context(
+                mock.patch.object(
+                    cdc,
+                    check_specs[-1][0],
+                    return_value=cdc.Findings([(cdc.ERROR, "boom")]),
+                )
+            )
+            buf_err = io.StringIO()
+            with contextlib.redirect_stdout(buf_err):
+                rc_err = cdc.main()
+        self.assertEqual(rc_err, 1)
+        self.assertIn(
+            "[ERROR] C-08 (dev-assets): 開発資産・不変条件整合\n    ERROR: boom\n",
+            buf_err.getvalue(),
+        )
+
+    def test_sc06_consistency_package_unified_reexports(self) -> None:
+        import rust_cycle_check
+        from _consistency import dev_assets, model, rust_cfg, rust_lex
+
+        self.assertTrue((model.ROOT / "Cargo.toml").is_file())
+        self.assertEqual(cdc.ROOT, model.ROOT)
+        self.assertEqual(rust_cycle_check.ROOT, model.ROOT)
+        self.assertIs(cdc.Findings, model.Findings)
+        self.assertIs(rust_cycle_check.Findings, model.Findings)
+        self.assertIs(cdc.AGENTS_MD_FORBIDDEN_PHRASES, dev_assets.AGENTS_MD_FORBIDDEN_PHRASES)
+        self.assertIs(cdc._blank_rust_comments_and_strings, rust_lex._blank_rust_comments_and_strings)
+        self.assertIs(
+            rust_cycle_check._blank_rust_comments_and_strings,
+            rust_lex._blank_rust_comments_and_strings,
+        )
+        self.assertIs(cdc._strip_cfg_test_items, rust_lex._strip_cfg_test_items)
+        self.assertIs(rust_cycle_check._strip_cfg_test_items, rust_lex._strip_cfg_test_items)
+        self.assertIs(cdc._eval_cfg_non_test, rust_cfg._eval_cfg_non_test)
+        self.assertIs(rust_cycle_check._eval_cfg_non_test, rust_cfg._eval_cfg_non_test)
+
 
 if __name__ == "__main__":
     unittest.main()

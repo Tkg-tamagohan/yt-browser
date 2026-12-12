@@ -61,6 +61,8 @@ class TestCiChanges(unittest.TestCase):
                     "scripts/test_ci_changes.py",
                     "scripts/_test_support/__init__.py",
                     "scripts/_test_support/helpers.py",
+                    "scripts/_consistency/__init__.py",
+                    "scripts/_consistency/rust_lex.py",
                     "extension/popup.js",
                     "extension/manifest.json",
                 ]
@@ -157,6 +159,7 @@ class TestCiChanges(unittest.TestCase):
             ["crates/ytb-future/src/lib.rs"],
             ["scripts/subdir/tool.py"],
             ["scripts/_test_support/nested/tool.py"],
+            ["scripts/_consistency/nested/tool.py"],
             ["scripts/helper.sh"],
         ):
             with self.subTest(unknown=unknown):

@@ -164,8 +164,10 @@ def _classify_single_path(p: str) -> dict[str, bool]:
         return flags
 
     # 3. 補助 Python スクリプト（ci_changes.py / download_ffmpeg.py 除く、consistency 常時実行で検証）
-    if _is_root_script_file(p, ".py") or _is_direct_file_in_dir(
-        p, "scripts/_test_support/", ".py"
+    if (
+        _is_root_script_file(p, ".py")
+        or _is_direct_file_in_dir(p, "scripts/_test_support/", ".py")
+        or _is_direct_file_in_dir(p, "scripts/_consistency/", ".py")
     ):
         return all_false_flags()
 
@@ -555,7 +557,7 @@ def build_local_verification_plan(
     steps: list[VerificationStep] = [
         VerificationStep(
             name="consistency:py_compile",
-            display_command="python -W error -m py_compile scripts/*.py scripts/_test_support/*.py",
+            display_command="python -W error -m py_compile scripts/*.py scripts/_test_support/*.py scripts/_consistency/*.py",
             argv=py_compile_argv,
             env_overrides=py_env,
         ),

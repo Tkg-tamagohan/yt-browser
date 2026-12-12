@@ -7,7 +7,7 @@
 | スクリプト | 用途 |
 |------------|------|
 | `check_consistency.py` | コードと残存開発資産の静的整合チェック（CI の consistency ジョブと同一） |
-| `rust_cycle_check.py` | Rust モジュールの 3 層逆参照とファイル分割を含む循環依存の静的検査（check 19） |
+| `rust_cycle_check.py` | Rust モジュールの 3 層逆参照とファイル分割を含む循環依存の静的検査（C-07: rust-cycles） |
 | `ci_changes.py` | 二層 CI の領域別判定（`changes` ジョブ）およびローカル差分検証（`--local-base`） |
 | `bump_version.py` | バージョン 5 ファイル（7 箇所）の一括更新（リリース準備用・`--expect-tag` でタグ照合） |
 | `make_latest_json.py` | リリースワークフローの `latest.json` 生成（`windows-x86_64` NSIS 向け） |
@@ -21,8 +21,8 @@
 | `test_windows_signing_ci.ps1` | `ci.yml` の Windows 署名補助スクリプト群テスト（構文・BOM・正常/異常系、PowerShell 5.1） |
 | `test_ci_changes.py` | `ci_changes.py`・ワークフロー・不変条件契約の `unittest` 単体テスト（CI の consistency / windows ジョブで実行） |
 | `test_release_and_signing.py` | バージョン更新・リリース検証・Windows 署名契約・FFmpeg 取得の `unittest` 単体テスト |
-| `test_consistency.py` | `check_consistency.py`（check 19 以外）の `unittest` 単体テスト |
-| `test_rust_cycle_check.py` | `rust_cycle_check.py`（check 19）の `unittest` 単体テスト |
+| `test_consistency.py` | `check_consistency.py`（C-07: rust-cycles 以外）の `unittest` 単体テスト |
+| `test_rust_cycle_check.py` | `rust_cycle_check.py`（C-07: rust-cycles）の `unittest` 単体テスト |
 | `test_bench_baseline.py` | `bench_baseline.py` の `unittest` 単体テスト |
 | `bench_baseline.py` | GPUI リリースバイナリの定量指標（M1〜M7）ベースライン計測ハーネス（`YB_PERF_LOG=1` 対応） |
 | `download_ffmpeg.py` | `ytb-player` 向け FFmpeg 9.1 LGPL 共有ビルドの固定 URL・SHA-256 取得・LGPL 構成検査と CI キャッシュキー出力 |

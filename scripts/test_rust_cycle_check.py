@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
-"""rust_cycle_check（check 19: Rust 循環依存・層逆参照・cfg 除去）の単体テスト。
+"""rust_cycle_check（C-07: rust-cycles: Rust 循環依存・層逆参照・cfg 除去）の単体テスト。
 
 テスト ID:
-  SC-06: check_consistency / rust_cycle_check の check 19 静的検査
+  SC-06: check_consistency / rust_cycle_check の C-07 (rust-cycles) 静的検査
 """
 
 from __future__ import annotations
 
+import contextlib
+import io
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from typing import NamedTuple
+from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
@@ -23,7 +26,7 @@ from _test_support import _write_text  # noqa: E402
 
 
 class RustCycleCase(NamedTuple):
-    """check 19（Rust 循環依存・層逆参照）のテーブル駆動テストケース。"""
+    """C-07 (rust-cycles: Rust 循環依存・層逆参照) のテーブル駆動テストケース。"""
 
     name: str
     files: dict[str, str]
@@ -1191,7 +1194,7 @@ _UPPER_LAYER_REVERSE_REF_CASES: tuple[RustCycleCase, ...] = (
 
 
 class TestRustCycleCheck(unittest.TestCase):
-    """SC-06 (check 19): Rust 循環依存・層逆参照・cfg 除去・use ツリー解決。"""
+    """SC-06 (C-07: rust-cycles): Rust 循環依存・層逆参照・cfg 除去・use ツリー解決。"""
 
     def _assert_rust_cycles_ok(
         self,
@@ -1554,6 +1557,33 @@ class TestRustCycleCheck(unittest.TestCase):
 
     def test_sc06_rust_upper_layer_reverse_refs(self) -> None:
         self._run_rust_cycle_cases(_UPPER_LAYER_REVERSE_REF_CASES)
+
+    def test_sc06_rust_cycle_check_main_output_and_exit_code(self) -> None:
+        ok_findings = rust_cycle_check.Findings([(rust_cycle_check.OK, "ok")])
+        with mock.patch.object(
+            rust_cycle_check, "check_rust_module_cycles", return_value=ok_findings
+        ):
+            buf_ok = io.StringIO()
+            with contextlib.redirect_stdout(buf_ok):
+                rc_ok = rust_cycle_check.main()
+        self.assertEqual(rc_ok, 0)
+        self.assertIn(
+            "[OK] C-07 (rust-cycles): Rust モジュール循環依存・層方向",
+            buf_ok.getvalue(),
+        )
+
+        err_findings = rust_cycle_check.Findings([(rust_cycle_check.ERROR, "cycle")])
+        with mock.patch.object(
+            rust_cycle_check, "check_rust_module_cycles", return_value=err_findings
+        ):
+            buf_err = io.StringIO()
+            with contextlib.redirect_stdout(buf_err):
+                rc_err = rust_cycle_check.main()
+        self.assertEqual(rc_err, 1)
+        self.assertIn(
+            "[ERROR] C-07 (rust-cycles): Rust モジュール循環依存・層方向",
+            buf_err.getvalue(),
+        )
 
 
 if __name__ == "__main__":
