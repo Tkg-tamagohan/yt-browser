@@ -13,6 +13,7 @@ pub mod feed;
 pub mod format;
 pub mod library;
 pub mod livewait;
+pub mod overlays;
 pub mod pip_tile;
 pub mod playback_error;
 pub mod playlist;
