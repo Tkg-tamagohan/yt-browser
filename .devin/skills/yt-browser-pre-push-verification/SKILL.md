@@ -9,7 +9,7 @@ description: yt-browser で push・PR 作成・CI 赤対応・自己レビュー
 
 `.github/workflows/ci.yml` は二層 CI 構成をとる。`pull_request`（第 1 層）では `changes` ジョブ（`scripts/ci_changes.py`）が変更ファイルとクレート逆依存から 6 フラグ（`run_rustfmt`・`run_rust`・`run_windows`・`run_windows_gpui`・`run_windows_signing`・`run_player`）を判定して必要なジョブ・スコープのみ実行し、`push`（`main`）・`merge_group`・`workflow_dispatch`・差分取得不能時（第 2 層統合ゲート）では全 6 フラグ `true` のフルスイートを実行する。必須チェック `CI`（`ci-status`）が全ジョブ結果を集約する。
 
-- `consistency`（常時実行）: `python3 -W error -m py_compile scripts/*.py scripts/_test_support/*.py scripts/_consistency/*.py`、
+- `consistency`（常時実行）: `python3 -W error -m py_compile scripts/*.py scripts/_test_support/*.py scripts/_consistency/*.py scripts/_bench/*.py`、
   `python3 -W error -m unittest discover -s scripts -p "test_*.py" -v`、
   `python3 scripts/check_consistency.py`、
   `python3 scripts/bump_version.py --check`、

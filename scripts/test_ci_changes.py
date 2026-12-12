@@ -63,6 +63,8 @@ class TestCiChanges(unittest.TestCase):
                     "scripts/_test_support/helpers.py",
                     "scripts/_consistency/__init__.py",
                     "scripts/_consistency/rust_lex.py",
+                    "scripts/_bench/__init__.py",
+                    "scripts/_bench/summary.py",
                     "extension/popup.js",
                     "extension/manifest.json",
                 ]
@@ -160,6 +162,7 @@ class TestCiChanges(unittest.TestCase):
             ["scripts/subdir/tool.py"],
             ["scripts/_test_support/nested/tool.py"],
             ["scripts/_consistency/nested/tool.py"],
+            ["scripts/_bench/nested/tool.py"],
             ["scripts/helper.sh"],
         ):
             with self.subTest(unknown=unknown):
@@ -894,6 +897,70 @@ class TestInvariantsAndWorkflowContracts(unittest.TestCase):
                     f"player ジョブの cargo 実行ステップに shell: bash が指定されている:\n{step_text}",
                 )
         self.assertGreaterEqual(cargo_steps, 2, "player ジョブに clippy / test の cargo ステップが必要")
+
+    def test_sc11_internal_script_packages_synced_in_py_compile_and_ci_changes(self) -> None:
+        """SC-11: scripts/_*/ 内部パッケージが py_compile と ci_changes に漏れなく同期されていること。"""
+        scripts_dir = REPO_ROOT / "scripts"
+        pkg_names = sorted(
+            d.name
+            for d in scripts_dir.iterdir()
+            if d.is_dir()
+            and d.name.startswith("_")
+            and d.name != "__pycache__"
+            and any(d.glob("*.py"))
+        )
+        self.assertGreaterEqual(len(pkg_names), 1, "scripts/_* 内部パッケージが見つからない")
+
+        ci_py_compile_lines = [
+            line
+            for line in (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8").splitlines()
+            if "py_compile" in line
+        ]
+        release_py_compile_lines = [
+            line
+            for line in (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8").splitlines()
+            if "py_compile" in line
+        ]
+        skill_py_compile_lines = [
+            line
+            for line in (
+                REPO_ROOT / ".devin" / "skills" / "yt-browser-pre-push-verification" / "SKILL.md"
+            ).read_text(encoding="utf-8").splitlines()
+            if "python3 -W error -m py_compile" in line
+        ]
+        plan = ci_changes.build_local_verification_plan(ci_changes.all_false_flags())
+        py_compile_step = next(s for s in plan if s.name == "consistency:py_compile")
+
+        self.assertGreaterEqual(len(ci_py_compile_lines), 1)
+        self.assertGreaterEqual(len(release_py_compile_lines), 1)
+        self.assertGreaterEqual(len(skill_py_compile_lines), 1)
+
+        for pkg in pkg_names:
+            glob_token = f"scripts/{pkg}/*.py"
+            with self.subTest(package=pkg):
+                self.assertTrue(
+                    any(glob_token in line for line in ci_py_compile_lines),
+                    f".github/workflows/ci.yml の py_compile に `{glob_token}` が無い",
+                )
+                self.assertTrue(
+                    any(glob_token in line for line in release_py_compile_lines),
+                    f".github/workflows/release.yml の py_compile に `{glob_token}` が無い",
+                )
+                self.assertTrue(
+                    any(glob_token in line for line in skill_py_compile_lines),
+                    f".devin/skills/yt-browser-pre-push-verification/SKILL.md の py_compile に `{glob_token}` が無い",
+                )
+                self.assertIn(
+                    glob_token,
+                    py_compile_step.display_command,
+                    f"scripts/ci_changes.py の consistency:py_compile display_command に `{glob_token}` が無い",
+                )
+                self.assertEqual(
+                    ci_changes.classify_paths([f"scripts/{pkg}/__init__.py"]),
+                    ci_changes.all_false_flags(),
+                    f"scripts/ci_changes.py の分類で `scripts/{pkg}/__init__.py` が consistency のみ扱いになっていない",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
