@@ -1,3 +1,6 @@
+#[cfg(not(windows))]
+use std::time::Duration;
+
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta};
 use winit::event_loop::ActiveEventLoop;

@@ -4,11 +4,9 @@ use std::time::{Duration, Instant};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event_loop::ActiveEventLoop;
-#[cfg(windows)]
-use winit::window::CursorIcon;
 #[cfg(not(windows))]
 use winit::window::ResizeDirection;
-use winit::window::{Fullscreen, Window, WindowLevel};
+use winit::window::{CursorIcon, Fullscreen, Window, WindowLevel};
 
 use crate::overlay::ResizeEdge;
 #[cfg(windows)]

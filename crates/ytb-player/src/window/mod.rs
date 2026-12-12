@@ -9,8 +9,6 @@ use winit::keyboard::ModifiersState;
 use winit::window::{Window, WindowId};
 
 use crate::error::YtbError;
-#[cfg(not(windows))]
-use crate::hdr::HdrSurfaceOutput;
 use crate::model::{due_frame_tolerance, TimedYuv420Frame};
 use crate::overlay::{
     title_bar_height_px, TitleBarButton, TitleBarOverlayCache, TitleBarVisualKey,
