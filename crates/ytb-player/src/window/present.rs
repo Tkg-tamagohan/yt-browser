@@ -1,0 +1,760 @@
+use std::sync::Arc;
+
+#[cfg(windows)]
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use winit::dpi::{LogicalSize, PhysicalSize};
+use winit::event_loop::ActiveEventLoop;
+use winit::window::{Window, WindowLevel};
+
+use crate::error::YtbError;
+use crate::hdr::{select_hdr_surface, HdrSurfaceOutput, RenderTargetFormat, SurfaceColorSpaceKind};
+#[cfg(not(windows))]
+use crate::hdr::{SurfaceCapabilitiesInfo, SurfaceFormatCapability};
+#[cfg(not(windows))]
+use crate::render::surface_output_kind;
+use crate::render::{GpuYuvRenderer, OverlayQuad, RenderColorOptions, SurfaceDrawResult};
+
+use super::geometry::{
+    numeric_window_id, resolve_geometry_position, sanitize_dar, sanitize_scale,
+    select_geometry_monitor, should_skip_redundant_present,
+};
+use super::link::{parse_geometry, GeometrySpec, WindowControlState};
+use super::PlayerWindowApp;
+
+impl PlayerWindowApp {
+    #[cfg(windows)]
+    fn initialize_graphics(&mut self, window: &Arc<Window>) -> Result<(), YtbError> {
+        let hwnd = match window
+            .window_handle()
+            .map_err(|error| YtbError::Render(format!("window handle 取得失敗: {error}")))?
+            .as_raw()
+        {
+            RawWindowHandle::Win32(handle) => handle.hwnd.get(),
+            _ => return Err(YtbError::Render("Win32 HWND を取得できませんでした".into())),
+        };
+        let size = window.inner_size();
+        let (renderer, surface) = GpuYuvRenderer::new_for_hwnd(hwnd, size.width, size.height)?;
+        let renderer = Arc::new(renderer);
+        let cleared = renderer.clear_surface(&surface);
+        self.surface_cleared = matches!(cleared, SurfaceDrawResult::Presented);
+        self.link.set_renderer_ready(Arc::clone(&renderer));
+        self.surface = Some(surface);
+        self.renderer = Some(renderer);
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    fn initialize_graphics(&mut self, window: &Arc<Window>) -> Result<(), YtbError> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::all(),
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let surface = instance
+            .create_surface(window.clone())
+            .map_err(|error| YtbError::Render(format!("wgpu surface を作成できません: {error}")))?;
+        let (renderer, capabilities) = GpuYuvRenderer::new_for_surface(&instance, &surface)?;
+        let renderer = Arc::new(renderer);
+        if capabilities.formats.is_empty() || capabilities.present_modes.is_empty() {
+            return Err(YtbError::Render(
+                "surface capabilities に利用可能な format または present mode がありません".into(),
+            ));
+        }
+        let size = window.inner_size();
+        let format = capabilities
+            .formats
+            .iter()
+            .copied()
+            .find(|format| !format.is_srgb())
+            .unwrap_or(capabilities.formats[0]);
+        let present_mode = capabilities
+            .present_modes
+            .iter()
+            .copied()
+            .find(|mode| *mode == wgpu::PresentMode::Fifo)
+            .unwrap_or(capabilities.present_modes[0]);
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            desired_maximum_frame_latency: 2,
+            present_mode,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            view_formats: vec![],
+        };
+        surface.configure(renderer.device(), &config);
+        let cleared = renderer.clear_surface(&surface);
+        self.surface_cleared = matches!(cleared, SurfaceDrawResult::Presented);
+        self.link.set_renderer_ready(Arc::clone(&renderer));
+        self.instance = Some(instance);
+        self.surface = Some(surface);
+        self.surface_config = Some(config);
+        self.surface_capabilities = Some(capabilities);
+        self.sdr_surface_format = Some(format);
+        self.renderer = Some(renderer);
+        Ok(())
+    }
+
+    pub(super) fn initialize(&mut self, event_loop: &ActiveEventLoop) -> Result<(), YtbError> {
+        if self.window.is_some() {
+            return Ok(());
+        }
+        let initial = self.link.window_control_state();
+        let initial_title = self.effective_title();
+        self.last_window_title = initial_title.clone();
+        let initial_spec = initial
+            .geometry
+            .as_deref()
+            .and_then(|value| parse_geometry(value).ok().flatten());
+        // 生成時点で decorations / window_level / 初期寸法を確定し、1 フレーム白枠フラッシュと寸法ずれを防ぐ。
+        let mut attributes = Window::default_attributes()
+            .with_title(initial_title)
+            .with_decorations(initial.border)
+            .with_window_level(if initial.ontop {
+                WindowLevel::AlwaysOnTop
+            } else {
+                WindowLevel::Normal
+            });
+        attributes = if let Some(spec) = initial_spec {
+            attributes.with_inner_size(PhysicalSize::new(spec.width, spec.height))
+        } else {
+            attributes.with_inner_size(LogicalSize::new(640.0, 360.0))
+        };
+        let window = Arc::new(event_loop.create_window(attributes).map_err(|error| {
+            YtbError::Render(format!("winit ウィンドウを作成できません: {error}"))
+        })?);
+        if let Some(window_id) = numeric_window_id(&window) {
+            self.link.set_window_id(window_id);
+        }
+        self.applied_window_state = Some(WindowControlState {
+            fullscreen: false,
+            maximized: false,
+            ontop: initial.ontop,
+            border: initial.border,
+            geometry: None,
+        });
+        self.last_scale_factor = sanitize_scale(window.scale_factor());
+        // Windows で初期配置先モニターの HMONITOR に合わせてアダプター選定と HDR 対応判定を
+        // 行えるよう、ウィンドウ配置を確定してからグラフィックスを初期化する。
+        self.window = Some(Arc::clone(&window));
+        self.apply_window_state(event_loop);
+        let init_inner = window.inner_size();
+        #[cfg(not(windows))]
+        if init_inner.width > 0 && init_inner.height > 0 {
+            self.last_inner_size = Some((init_inner.width, init_inner.height));
+        }
+        if let Some(spec) = initial_spec {
+            self.reference_area_px = f64::from(spec.width.max(1)) * f64::from(spec.height.max(1));
+        } else if init_inner.width > 0 && init_inner.height > 0 {
+            self.reference_area_px = f64::from(init_inner.width) * f64::from(init_inner.height);
+        }
+        if self.screen_index.is_some() {
+            let state = self.link.window_control_state();
+            let has_position = state
+                .geometry
+                .as_deref()
+                .and_then(|value| parse_geometry(value).ok().flatten())
+                .is_some_and(|spec| spec.x.is_some() || spec.y.is_some());
+            if !has_position {
+                if let Some(window_ref) = self.window.as_ref() {
+                    if let Some(monitor) =
+                        select_geometry_monitor(event_loop, window_ref, self.screen_index)
+                    {
+                        let size = window_ref.inner_size();
+                        let geometry = state
+                            .geometry
+                            .as_deref()
+                            .and_then(|value| parse_geometry(value).ok().flatten());
+                        window_ref.set_outer_position(resolve_geometry_position(
+                            GeometrySpec {
+                                width: geometry.map(|spec| spec.width).unwrap_or(size.width),
+                                height: geometry.map(|spec| spec.height).unwrap_or(size.height),
+                                x: None,
+                                y: None,
+                            },
+                            &monitor,
+                        ));
+                    }
+                }
+            }
+        }
+        self.initial_placement_done = true;
+        if let Err(error) = self.initialize_graphics(&window) {
+            self.window = None;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn reconfigure_surface(&mut self) {
+        self.current_frame_presented = false;
+        let (Some(surface), Some(renderer)) = (self.surface.as_mut(), self.renderer.as_ref())
+        else {
+            return;
+        };
+        let width = surface.width();
+        let height = surface.height();
+        let format = surface.format();
+        let color_space = surface.color_space();
+        if let Err(error) = surface.reconfigure(renderer, width, height, format, color_space) {
+            tracing::warn!(%error, "D3D11 surface の再構成に失敗");
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub(super) fn reconfigure_surface(&mut self) {
+        self.current_frame_presented = false;
+        let (Some(surface), Some(config), Some(renderer)) = (
+            self.surface.as_ref(),
+            self.surface_config.as_ref(),
+            self.renderer.as_ref(),
+        ) else {
+            return;
+        };
+        surface.configure(renderer.device(), config);
+    }
+
+    pub(super) fn handle_clear_result(&mut self, result: SurfaceDrawResult) {
+        match result {
+            SurfaceDrawResult::Presented => self.surface_cleared = true,
+            SurfaceDrawResult::Outdated | SurfaceDrawResult::Lost => {
+                self.surface_cleared = false;
+                self.reconfigure_surface();
+            }
+            SurfaceDrawResult::Skipped => self.surface_cleared = false,
+            SurfaceDrawResult::Failed(error) => {
+                self.surface_cleared = false;
+                tracing::warn!(%error, "surface の黒画面クリアに失敗");
+            }
+        }
+    }
+
+    pub(super) fn clear_surface_once(&mut self) {
+        let visual_key = self
+            .surface_dimensions()
+            .and_then(|(w, h)| self.build_title_bar_visual_key(w, h));
+        let rendered_key = visual_key.clone();
+        let overlay = visual_key
+            .and_then(|key| self.overlay_cache.ensure_rendered(key))
+            .map(|r| OverlayQuad {
+                width: r.width,
+                height: r.height,
+                rgba: r.rgba,
+                revision: r.revision,
+            });
+        let result = {
+            #[cfg(windows)]
+            {
+                let (Some(renderer), Some(surface)) =
+                    (self.renderer.as_ref(), self.surface.as_ref())
+                else {
+                    return;
+                };
+                renderer.clear_surface_with_overlay(surface, overlay)
+            }
+            #[cfg(not(windows))]
+            {
+                let (Some(renderer), Some(surface), Some(config)) = (
+                    self.renderer.as_ref(),
+                    self.surface.as_ref(),
+                    self.surface_config.as_ref(),
+                ) else {
+                    return;
+                };
+                let output_kind = surface_output_kind(
+                    wgpu_format_to_render_target_format(config.format)
+                        .unwrap_or(RenderTargetFormat::Bgra8Unorm),
+                    wgpu_color_space_to_kind(config.color_space),
+                );
+                renderer.clear_surface_with_overlay(surface, config, overlay, output_kind)
+            }
+        };
+        if matches!(result, SurfaceDrawResult::Presented) {
+            self.last_drawn_overlay_visible = rendered_key.is_some();
+            self.last_drawn_visual_key = rendered_key;
+        }
+        self.handle_clear_result(result);
+    }
+
+    #[cfg(windows)]
+    pub(super) fn configure_color_output(
+        &mut self,
+        metadata: crate::hdr::VideoColorMetadata,
+    ) -> Option<HdrSurfaceOutput> {
+        let (Some(surface), Some(renderer)) = (self.surface.as_mut(), self.renderer.as_ref())
+        else {
+            return None;
+        };
+        let width = surface.width();
+        let height = surface.height();
+        if metadata.is_hdr() {
+            while let Some(selection) =
+                select_hdr_surface(surface.capabilities(), metadata.transfer)
+            {
+                if surface.format() == selection.format
+                    && surface.color_space() == selection.color_space
+                {
+                    return Some(selection.output);
+                }
+                match surface.reconfigure(
+                    renderer,
+                    width,
+                    height,
+                    selection.format,
+                    selection.color_space,
+                ) {
+                    Ok(()) => {
+                        self.current_frame_presented = false;
+                        return Some(selection.output);
+                    }
+                    Err(error) => {
+                        // 失敗した候補は reconfigure 内で capabilities から除外済みのため、
+                        // 残余の別 HDR 候補（例: Rgba16Float）があれば続けて試行し、なければ SDR へ退避する。
+                        tracing::warn!(%error, "HDR surface 切替に失敗したため次候補または SDR 変換へ退避");
+                    }
+                }
+            }
+        }
+        if surface.format() != RenderTargetFormat::Bgra8Unorm
+            || surface.color_space() != SurfaceColorSpaceKind::Srgb
+        {
+            self.current_frame_presented = false;
+            if let Err(error) = surface.reconfigure(
+                renderer,
+                width,
+                height,
+                RenderTargetFormat::Bgra8Unorm,
+                SurfaceColorSpaceKind::Srgb,
+            ) {
+                tracing::warn!(%error, "SDR surface 復帰に失敗");
+            }
+        }
+        None
+    }
+
+    #[cfg(not(windows))]
+    pub(super) fn configure_color_output(
+        &mut self,
+        metadata: crate::hdr::VideoColorMetadata,
+    ) -> Option<HdrSurfaceOutput> {
+        let selection = metadata
+            .is_hdr()
+            .then(|| {
+                self.surface_capabilities.as_ref().and_then(|capabilities| {
+                    let info = surface_capabilities_to_info(capabilities);
+                    select_hdr_surface(&info, metadata.transfer)
+                })
+            })
+            .flatten();
+        let (Some(surface), Some(renderer), Some(config)) = (
+            self.surface.as_ref(),
+            self.renderer.as_ref(),
+            self.surface_config.as_mut(),
+        ) else {
+            return None;
+        };
+        if let Some(selection) = selection {
+            let wgpu_format = render_target_format_to_wgpu(selection.format);
+            let wgpu_color_space = surface_color_space_to_wgpu(selection.color_space);
+            if config.format != wgpu_format || config.color_space != wgpu_color_space {
+                config.format = wgpu_format;
+                config.color_space = wgpu_color_space;
+                surface.configure(renderer.device(), config);
+                self.current_frame_presented = false;
+            }
+            return Some(selection.output);
+        }
+        if let Some(sdr_format) = self.sdr_surface_format {
+            if config.format != sdr_format || config.color_space != wgpu::SurfaceColorSpace::Auto {
+                config.format = sdr_format;
+                config.color_space = wgpu::SurfaceColorSpace::Auto;
+                surface.configure(renderer.device(), config);
+                self.current_frame_presented = false;
+            }
+        }
+        None
+    }
+
+    pub(super) fn sync_current_frame_generation(&mut self, generation: u64) -> bool {
+        if self.current_generation != Some(generation) {
+            self.current_generation = Some(generation);
+            self.current_frame_presented = false;
+            if self.current_frame.take().is_some() {
+                self.surface_cleared = false;
+            }
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn is_window_hidden(&self) -> bool {
+        self.window.as_ref().is_some_and(|window| {
+            window.is_minimized() == Some(true)
+                || window.inner_size().width == 0
+                || window.inner_size().height == 0
+        })
+    }
+
+    pub(super) fn is_surface_ready(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.renderer.is_some() && self.surface.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            self.renderer.is_some() && self.surface.is_some() && self.surface_config.is_some()
+        }
+    }
+
+    pub(super) fn is_sdr_surface_srgb(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.surface.as_ref().is_some_and(|surface| {
+                matches!(
+                    surface.format(),
+                    RenderTargetFormat::Bgra8UnormSrgb | RenderTargetFormat::Rgba8UnormSrgb
+                )
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            self.surface_config
+                .as_ref()
+                .is_some_and(|config| config.format.is_srgb())
+        }
+    }
+
+    pub(super) fn present_frame(
+        &mut self,
+        frame: &crate::model::Yuv420Frame,
+        options: &RenderColorOptions,
+    ) -> SurfaceDrawResult {
+        let visual_key = self
+            .surface_dimensions()
+            .and_then(|(w, h)| self.build_title_bar_visual_key(w, h));
+        let rendered_key = visual_key.clone();
+        let overlay = visual_key
+            .and_then(|key| self.overlay_cache.ensure_rendered(key))
+            .map(|r| OverlayQuad {
+                width: r.width,
+                height: r.height,
+                rgba: r.rgba,
+                revision: r.revision,
+            });
+        let result = {
+            #[cfg(windows)]
+            {
+                let (Some(renderer), Some(surface)) =
+                    (self.renderer.as_ref(), self.surface.as_ref())
+                else {
+                    return SurfaceDrawResult::Skipped;
+                };
+                renderer
+                    .render_to_surface_with_options_and_overlay(surface, frame, options, overlay)
+            }
+            #[cfg(not(windows))]
+            {
+                let (Some(renderer), Some(surface), Some(config)) = (
+                    self.renderer.as_ref(),
+                    self.surface.as_ref(),
+                    self.surface_config.as_ref(),
+                ) else {
+                    return SurfaceDrawResult::Skipped;
+                };
+                renderer.render_to_surface_with_options_and_overlay(
+                    frame, surface, config, options, overlay,
+                )
+            }
+        };
+        if matches!(result, SurfaceDrawResult::Presented) {
+            self.last_drawn_overlay_visible = rendered_key.is_some();
+            self.last_drawn_visual_key = rendered_key;
+        }
+        result
+    }
+
+    pub(super) fn resize_surface(&mut self, width: u32, height: u32) {
+        self.current_frame_presented = false;
+        self.surface_cleared = false;
+        #[cfg(windows)]
+        {
+            if let (Some(surface), Some(renderer)) = (self.surface.as_mut(), self.renderer.as_ref())
+            {
+                if let Err(error) = surface.resize(renderer, width, height) {
+                    tracing::warn!(%error, "D3D11 surface リサイズに失敗");
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if let (Some(config), Some(surface), Some(renderer)) = (
+                self.surface_config.as_mut(),
+                self.surface.as_ref(),
+                self.renderer.as_ref(),
+            ) {
+                config.width = width;
+                config.height = height;
+                surface.configure(renderer.device(), config);
+            }
+        }
+    }
+
+    pub(super) fn redraw(&mut self) {
+        if self.link.is_shutdown() || !self.is_surface_ready() {
+            return;
+        }
+        self.sync_window_title();
+        let scheduled_only = self.scheduled_frame_redraw && !self.force_repaint;
+        self.scheduled_frame_redraw = false;
+        self.force_repaint = false;
+        let mut resized = false;
+        if let Some((width, height)) = self.pending_resize.take() {
+            self.resize_surface(width, height);
+            resized = true;
+        }
+        let (video, audio, generation) = self.link.playback();
+        let Some(video) = video else {
+            let had_frame =
+                self.current_frame.take().is_some() || self.current_generation.take().is_some();
+            self.current_frame_presented = false;
+            if had_frame {
+                self.surface_cleared = false;
+            }
+            if !self.surface_cleared {
+                self.clear_surface_once();
+            }
+            return;
+        };
+        let generation_changed = self.sync_current_frame_generation(generation);
+        if let Some(error) = video.error() {
+            tracing::warn!(%error, "映像 decode スレッドでエラー");
+        }
+        let master_seconds = audio
+            .as_ref()
+            .map(|playback| playback.pacing_position_seconds())
+            .unwrap_or_else(|| self.link.fallback_seconds());
+        let mut has_new_frame = false;
+        if let Some(frame) = video.take_due_frame(master_seconds) {
+            self.current_frame = Some(frame);
+            self.current_frame_presented = false;
+            has_new_frame = true;
+        }
+        if should_skip_redundant_present(
+            scheduled_only && !resized && !generation_changed,
+            has_new_frame,
+            self.current_frame_presented,
+            self.surface_cleared,
+        ) {
+            return;
+        }
+        let Some(frame) = self.current_frame.clone() else {
+            if !self.surface_cleared {
+                self.clear_surface_once();
+            }
+            return;
+        };
+        // 動画切替による DAR 変化時は reference_area_px を不変のまま新寸法へ追従させる。
+        let frame_dar = sanitize_dar(frame.frame.display_aspect_ratio());
+        let dar_changed = self
+            .last_video_dar
+            .is_none_or(|prev| (prev - frame_dar).abs() > 0.005);
+        if dar_changed {
+            self.last_video_dar = Some(frame_dar);
+            let state = self.link.window_control_state();
+            if !state.fullscreen && !state.maximized && !self.is_dragging() {
+                if let Some(window) = self.window.clone() {
+                    let inner = window.inner_size();
+                    let current_aspect = if inner.height > 0 {
+                        f64::from(inner.width) / f64::from(inner.height)
+                    } else {
+                        frame_dar
+                    };
+                    if (current_aspect - frame_dar).abs() > 0.01 {
+                        self.apply_dar_size_for_current_area(&window, frame_dar, None);
+                    }
+                }
+            }
+        }
+        let metadata = video.color_metadata();
+        let surface_output = self.configure_color_output(metadata);
+        let (tone_mapping, hdr_compute_peak) = self.link.hdr_options();
+        let measured_peak_nits = {
+            #[cfg(windows)]
+            if hdr_compute_peak && frame.frame.is_gpu_zero_copy() {
+                if let Some(cached) = frame.measured_peak_nits() {
+                    Some(cached)
+                } else if self.link.playback_paused() {
+                    // 一時停止中（シーク直後を含む）は ControlFlow::Wait へ入るため
+                    // 非同期計測の回収用再描画が発火しない。静止フレーム 1 枚だけ同期計測して即キャッシュする。
+                    let measured = self
+                        .renderer
+                        .as_ref()
+                        .and_then(|r| r.measure_gpu_peak_nits(&frame.frame, &metadata));
+                    if let Some(exact) = measured {
+                        frame.set_measured_peak_nits(Some(exact));
+                    }
+                    measured
+                } else {
+                    let timeline_generation = (
+                        generation,
+                        video.decode_generation(),
+                        frame.transfer_epoch(),
+                    );
+                    let measured = self.renderer.as_ref().map(|r| {
+                        r.measure_gpu_peak_nits_async(
+                            &frame.frame,
+                            &metadata,
+                            frame.frame_id(),
+                            timeline_generation,
+                        )
+                    });
+                    // 対象フレーム自身の計測結果だけが確定したときにフレームキャッシュへ保存する。
+                    // 連続再生時の 1 フレーム遅延近似値（display_peak_nits）は今回描画と
+                    // 世代・伝達特性エポック紐付けの IPC フォールバックのみに使い、一時停止中や
+                    // シーク・伝達特性切替直後に別シーンのピーク値が残留するのを防ぐ。
+                    if let Some(exact) = measured.and_then(|m| m.exact_for_frame) {
+                        frame.set_measured_peak_nits(Some(exact));
+                    }
+                    let display_peak = measured.and_then(|m| m.display_peak_nits);
+                    if let Some(nits) = display_peak {
+                        video.record_gpu_async_peak_nits(
+                            timeline_generation.1,
+                            timeline_generation.2,
+                            nits,
+                        );
+                    }
+                    display_peak
+                }
+            } else {
+                video.ensure_measured_peak_nits(&frame)
+            }
+            #[cfg(not(windows))]
+            {
+                video.ensure_measured_peak_nits(&frame)
+            }
+        };
+        let options = RenderColorOptions {
+            metadata,
+            tone_mapping,
+            hdr_compute_peak,
+            measured_peak_nits,
+            surface_output,
+            sdr_output_is_srgb: self.is_sdr_surface_srgb(),
+        };
+        match self.present_frame(&frame.frame, &options) {
+            SurfaceDrawResult::Presented => {
+                self.surface_cleared = false;
+                self.current_frame_presented = true;
+            }
+            SurfaceDrawResult::Skipped => {
+                self.current_frame_presented = false;
+            }
+            SurfaceDrawResult::Outdated | SurfaceDrawResult::Lost => {
+                self.current_frame_presented = false;
+                self.reconfigure_surface();
+                self.force_repaint = true;
+            }
+            SurfaceDrawResult::Failed(error) => {
+                self.current_frame_presented = false;
+                tracing::warn!(%error, "surface への映像描画に失敗");
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn surface_capabilities_to_info(
+    capabilities: &wgpu::SurfaceCapabilities,
+) -> SurfaceCapabilitiesInfo {
+    let format_capabilities = capabilities
+        .format_capabilities
+        .iter()
+        .filter_map(|entry| {
+            let format = match entry.format {
+                wgpu::TextureFormat::Bgra8Unorm => RenderTargetFormat::Bgra8Unorm,
+                wgpu::TextureFormat::Bgra8UnormSrgb => RenderTargetFormat::Bgra8UnormSrgb,
+                wgpu::TextureFormat::Rgba8Unorm => RenderTargetFormat::Rgba8Unorm,
+                wgpu::TextureFormat::Rgba8UnormSrgb => RenderTargetFormat::Rgba8UnormSrgb,
+                wgpu::TextureFormat::Rgb10a2Unorm => RenderTargetFormat::Rgb10a2Unorm,
+                wgpu::TextureFormat::Rgba16Float => RenderTargetFormat::Rgba16Float,
+                _ => return None,
+            };
+            let mut color_spaces = Vec::new();
+            if entry.color_spaces.contains(wgpu::SurfaceColorSpaces::SRGB) {
+                color_spaces.push(SurfaceColorSpaceKind::Srgb);
+            }
+            if entry
+                .color_spaces
+                .contains(wgpu::SurfaceColorSpaces::BT2100_PQ)
+            {
+                color_spaces.push(SurfaceColorSpaceKind::Bt2100Pq);
+            }
+            if entry
+                .color_spaces
+                .contains(wgpu::SurfaceColorSpaces::BT2100_HLG)
+            {
+                color_spaces.push(SurfaceColorSpaceKind::Bt2100Hlg);
+            }
+            if entry
+                .color_spaces
+                .contains(wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR)
+            {
+                color_spaces.push(SurfaceColorSpaceKind::ExtendedSrgbLinear);
+            }
+            Some(SurfaceFormatCapability {
+                format,
+                color_spaces,
+            })
+        })
+        .collect();
+    SurfaceCapabilitiesInfo {
+        format_capabilities,
+    }
+}
+
+#[cfg(not(windows))]
+fn render_target_format_to_wgpu(format: RenderTargetFormat) -> wgpu::TextureFormat {
+    match format {
+        RenderTargetFormat::Bgra8Unorm => wgpu::TextureFormat::Bgra8Unorm,
+        RenderTargetFormat::Bgra8UnormSrgb => wgpu::TextureFormat::Bgra8UnormSrgb,
+        RenderTargetFormat::Rgba8Unorm => wgpu::TextureFormat::Rgba8Unorm,
+        RenderTargetFormat::Rgba8UnormSrgb => wgpu::TextureFormat::Rgba8UnormSrgb,
+        RenderTargetFormat::Rgb10a2Unorm => wgpu::TextureFormat::Rgb10a2Unorm,
+        RenderTargetFormat::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
+    }
+}
+
+#[cfg(not(windows))]
+fn surface_color_space_to_wgpu(color_space: SurfaceColorSpaceKind) -> wgpu::SurfaceColorSpace {
+    match color_space {
+        SurfaceColorSpaceKind::Srgb => wgpu::SurfaceColorSpace::Srgb,
+        SurfaceColorSpaceKind::Bt2100Pq => wgpu::SurfaceColorSpace::Bt2100Pq,
+        SurfaceColorSpaceKind::Bt2100Hlg => wgpu::SurfaceColorSpace::Bt2100Hlg,
+        SurfaceColorSpaceKind::ExtendedSrgbLinear => wgpu::SurfaceColorSpace::ExtendedSrgbLinear,
+    }
+}
+
+#[cfg(not(windows))]
+fn wgpu_format_to_render_target_format(format: wgpu::TextureFormat) -> Option<RenderTargetFormat> {
+    match format {
+        wgpu::TextureFormat::Bgra8Unorm => Some(RenderTargetFormat::Bgra8Unorm),
+        wgpu::TextureFormat::Bgra8UnormSrgb => Some(RenderTargetFormat::Bgra8UnormSrgb),
+        wgpu::TextureFormat::Rgba8Unorm => Some(RenderTargetFormat::Rgba8Unorm),
+        wgpu::TextureFormat::Rgba8UnormSrgb => Some(RenderTargetFormat::Rgba8UnormSrgb),
+        wgpu::TextureFormat::Rgb10a2Unorm => Some(RenderTargetFormat::Rgb10a2Unorm),
+        wgpu::TextureFormat::Rgba16Float => Some(RenderTargetFormat::Rgba16Float),
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+fn wgpu_color_space_to_kind(color_space: wgpu::SurfaceColorSpace) -> SurfaceColorSpaceKind {
+    match color_space {
+        wgpu::SurfaceColorSpace::Bt2100Pq => SurfaceColorSpaceKind::Bt2100Pq,
+        wgpu::SurfaceColorSpace::Bt2100Hlg => SurfaceColorSpaceKind::Bt2100Hlg,
+        wgpu::SurfaceColorSpace::ExtendedSrgbLinear => SurfaceColorSpaceKind::ExtendedSrgbLinear,
+        _ => SurfaceColorSpaceKind::Srgb,
+    }
+}

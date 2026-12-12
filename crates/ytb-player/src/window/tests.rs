@@ -1,0 +1,696 @@
+use super::*;
+
+#[test]
+fn p6_geo_001_mpv_geometry_text_is_parsed() {
+    assert_eq!(parse_geometry(""), Ok(None));
+    assert_eq!(
+        parse_geometry("480x270"),
+        Ok(Some(GeometrySpec {
+            width: 480,
+            height: 270,
+            x: None,
+            y: None,
+        }))
+    );
+    assert_eq!(
+        parse_geometry("480x270-40+30"),
+        Ok(Some(GeometrySpec {
+            width: 480,
+            height: 270,
+            x: Some(-40),
+            y: Some(30),
+        }))
+    );
+    assert!(parse_geometry("0x270").is_err());
+    assert!(parse_geometry("480x270+10").is_err());
+    assert!(parse_geometry("garbage").is_err());
+}
+
+#[test]
+fn p6_win_005_window_id_initialization_is_queued_for_observers() {
+    let link = WindowPlaybackLink::new();
+    link.set_window_id(42);
+    assert_eq!(
+        link.drain_window_notifications(),
+        vec![("window-id", WindowPropertyValue::U64(42))]
+    );
+    assert!(link.drain_window_notifications().is_empty());
+}
+
+#[test]
+fn p6_win_007_ipc_update_discards_pending_os_mode_notification() {
+    let link = WindowPlaybackLink::new();
+    let revision = link.window_control_revision();
+    assert!(link.sync_window_mode_if_revision(false, true, revision));
+    link.set_maximized(false);
+    assert!(
+        link.drain_window_notifications().is_empty(),
+        "IPC 更新時に古い OS 通知が残っていないこと"
+    );
+}
+
+#[test]
+fn p6_win_008_stale_revision_does_not_overwrite_ipc_mode_update() {
+    let link = WindowPlaybackLink::new();
+    let stale_revision = link.window_control_revision();
+    link.set_maximized(true);
+    assert!(!link.sync_window_mode_if_revision(false, false, stale_revision));
+    assert!(link.window_control_state().maximized);
+}
+
+#[test]
+fn p2_sync_002_video_only_fallback_clock_pauses_and_resumes() {
+    let link = Arc::new(WindowPlaybackLink::new());
+    link.set_playback(None, None, 0.2, 1.0, 1);
+    std::thread::sleep(Duration::from_millis(10));
+    link.set_paused(true);
+    let paused = link.fallback_seconds();
+    std::thread::sleep(Duration::from_millis(10));
+    assert_eq!(link.fallback_seconds(), paused);
+    link.set_paused(false);
+    std::thread::sleep(Duration::from_millis(5));
+    let resumed = link.fallback_seconds();
+    assert!(resumed >= paused, "paused={paused}, resumed={resumed}");
+    assert!(resumed < paused + 0.2, "paused={paused}, resumed={resumed}");
+}
+#[test]
+fn p9c_input_003_volume_events_coalesce_and_input_queue_is_bounded() {
+    let link = WindowPlaybackLink::new();
+    link.push_input_event(WindowInputEvent::AdjustVolumeTicks(0.5));
+    link.push_input_event(WindowInputEvent::SilentFrameStep);
+    link.push_input_event(WindowInputEvent::AdjustVolumeTicks(1.5));
+    let events = link.drain_input_events();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0], WindowInputEvent::AdjustVolumeTicks(2.0));
+    assert_eq!(events[1], WindowInputEvent::SilentFrameStep);
+
+    for _ in 0..(WINDOW_INPUT_QUEUE_CAPACITY + 20) {
+        link.push_input_event(WindowInputEvent::SilentFrameBackStep);
+    }
+    assert_eq!(link.drain_input_events().len(), WINDOW_INPUT_QUEUE_CAPACITY);
+}
+
+#[test]
+fn p9c_input_000_mouse_wheel_and_unmodified_keys_map_to_window_events() {
+    assert_eq!(
+        mouse_wheel_volume_ticks(MouseScrollDelta::LineDelta(0.0, 2.0)),
+        2.0
+    );
+    assert_eq!(
+        mouse_wheel_volume_ticks(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+            0.0, 60.0
+        ))),
+        2.0
+    );
+    assert_eq!(
+        unmodified_frame_step_key(",", ModifiersState::empty()),
+        Some(WindowInputEvent::SilentFrameBackStep)
+    );
+    assert_eq!(
+        unmodified_frame_step_key(".", ModifiersState::empty()),
+        Some(WindowInputEvent::SilentFrameStep)
+    );
+    assert_eq!(unmodified_frame_step_key(",", ModifiersState::SHIFT), None);
+    assert_eq!(
+        unmodified_frame_step_key("x", ModifiersState::empty()),
+        None
+    );
+}
+
+#[test]
+fn p9d_window_001_paused_or_empty_queue_waits_without_timer_wakeup() {
+    let now = Instant::now();
+    let interval = 1.0 / 60.0;
+    assert_eq!(
+        window_wake_schedule(now, false, false, Some(1.0), 0.0, 1.0, interval),
+        WindowWakeSchedule::Wait
+    );
+    assert_eq!(
+        window_wake_schedule(now, true, false, None, 0.0, 1.0, interval),
+        WindowWakeSchedule::Wait
+    );
+}
+
+#[test]
+fn p9d_window_002_playing_frame_deadline_and_step_frame_are_scheduled() {
+    let now = Instant::now();
+    let interval = 0.02;
+    assert_eq!(
+        window_wake_schedule(now, true, true, None, 0.0, 1.0, interval),
+        WindowWakeSchedule::WakeAt(now)
+    );
+    // tolerance = 0.01s なので (0.21 - 0.01 - 0.0) / 2.0 = 0.10s
+    assert_eq!(
+        window_wake_schedule(now, true, false, Some(0.21), 0.0, 2.0, interval),
+        WindowWakeSchedule::WakeAt(now + Duration::from_millis(100))
+    );
+}
+
+#[test]
+fn v41_pace_001_wake_schedule_matches_due_frame_tolerance_and_avoids_busy_spin() {
+    let now = Instant::now();
+    let interval = 1.0 / 60.0;
+    let tol = due_frame_tolerance(interval);
+    // select_due_frame が受理する境界内は即時再描画（0ms）になること
+    assert_eq!(
+        window_wake_schedule(now, true, false, Some(1.0), 1.0 - tol, 1.0, interval),
+        WindowWakeSchedule::WakeAt(now)
+    );
+    // 境界より 0.1ms 手前は 0ms スピンせず最低 1ms 待機すること
+    assert_eq!(
+        window_wake_schedule(
+            now,
+            true,
+            false,
+            Some(1.0),
+            1.0 - tol - 0.0001,
+            1.0,
+            interval
+        ),
+        WindowWakeSchedule::WakeAt(now + Duration::from_millis(1))
+    );
+    // 60fps で現在フレーム表示直後（next_pts = master + interval）は interval/2（約 8.33ms）で起床し、
+    // WASAPI 10ms 刻みや OS 揺らぎがあっても次々フレームと同時消費しない余白を確保すること
+    match window_wake_schedule(now, true, false, Some(interval), 0.0, 1.0, interval) {
+        WindowWakeSchedule::WakeAt(deadline) => {
+            let wait = deadline.duration_since(now);
+            assert!(
+                wait >= Duration::from_millis(8) && wait <= Duration::from_millis(9),
+                "60fps の次フレーム起床間隔は 約 8.33ms のはず: {wait:?}"
+            );
+        }
+        WindowWakeSchedule::Wait => panic!("再生中は WaitAt が返ること"),
+    }
+}
+
+#[test]
+fn p9d_window_003_window_notification_wakes_session_notifier() {
+    let link = WindowPlaybackLink::new();
+    let calls = Arc::new(AtomicU64::new(0));
+    let counting = Arc::clone(&calls);
+    link.set_session_notify(Some(Arc::new(move || {
+        counting.fetch_add(1, Ordering::SeqCst);
+    })));
+    link.queue_window_notification("window-id", WindowPropertyValue::U64(1));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let revision = link.window_control_revision();
+    assert!(link.sync_window_mode_if_revision(true, false, revision));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn p9d_window_005_generation_sync_discards_stale_frame() {
+    let link = Arc::new(WindowPlaybackLink::new());
+    let mut app = PlayerWindowApp::new(link, "test".to_string(), None);
+    let frame = TimedYuv420Frame::new(
+        0.0,
+        crate::model::Yuv420Frame::new_planar(
+            2,
+            2,
+            8,
+            1,
+            1,
+            false,
+            vec![0; 4],
+            vec![128; 1],
+            vec![128; 1],
+        ),
+    );
+    app.current_frame = Some(frame);
+    app.surface_cleared = true;
+
+    app.sync_current_frame_generation(7);
+
+    assert_eq!(app.current_generation, Some(7));
+    assert!(app.current_frame.is_none());
+    assert!(!app.surface_cleared);
+}
+
+#[test]
+fn p9d_window_004_fallback_clock_speed_is_used_for_frame_deadline() {
+    let link = Arc::new(WindowPlaybackLink::new());
+    link.set_playback(None, None, 0.0, 1.0, 1);
+    link.set_speed(2.0);
+    assert_eq!(link.playback_speed(), 2.0);
+}
+
+#[test]
+fn v42_pace_003_redundant_present_guard_frame_arrival_routing_and_paused_step() {
+    // 予定起床由来かつ新規フレーム未到達かつ表示中フレームありのときのみ重複 Present を抑止する
+    assert!(should_skip_redundant_present(true, false, true, false));
+    // 新規フレーム到着・OS 再描画（scheduled_only=false）・フレーム未保持・クリア直後は描画を省略しない
+    assert!(!should_skip_redundant_present(true, true, true, false));
+    assert!(!should_skip_redundant_present(false, false, true, false));
+    assert!(!should_skip_redundant_present(true, false, false, false));
+    assert!(!should_skip_redundant_present(true, false, true, true));
+
+    // 一時停止中でも step_pending は即時起床になること
+    let now = Instant::now();
+    assert_eq!(
+        window_wake_schedule(now, false, true, None, 0.0, 1.0, 1.0 / 60.0),
+        WindowWakeSchedule::WakeAt(now)
+    );
+
+    // フレーム到着通知は frame_wake_notify へ分離配送され、wake_notify の強制再描画を誘発しないこと
+    let link = WindowPlaybackLink::new();
+    let wake_calls = Arc::new(AtomicU64::new(0));
+    let frame_calls = Arc::new(AtomicU64::new(0));
+    let session_calls = Arc::new(AtomicU64::new(0));
+    link.set_wake_notify(Some(Arc::new({
+        let c = Arc::clone(&wake_calls);
+        move || {
+            c.fetch_add(1, Ordering::SeqCst);
+        }
+    })));
+    link.set_frame_wake_notify(Some(Arc::new({
+        let c = Arc::clone(&frame_calls);
+        move || {
+            c.fetch_add(1, Ordering::SeqCst);
+        }
+    })));
+    link.set_session_notify(Some(Arc::new({
+        let c = Arc::clone(&session_calls);
+        move || {
+            c.fetch_add(1, Ordering::SeqCst);
+        }
+    })));
+
+    link.notify_frame_arrival();
+    assert_eq!(wake_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(frame_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(session_calls.load(Ordering::SeqCst), 1);
+
+    link.notify_wake();
+    assert_eq!(wake_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(frame_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(session_calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn v42_pace_005_unpresented_frame_and_hidden_step_drain_converge() {
+    // Skipped / Failed / hidden ドレイン直後のように current_frame_presented == false のときは、
+    // scheduled_only かつ新規フレーム未到達でも再提示をスキップしないこと。
+    assert!(!should_skip_redundant_present(true, false, false, false));
+    // 実際に SurfaceDrawResult::Presented 済みなら重複 Present をスキップすること。
+    assert!(should_skip_redundant_present(true, false, true, false));
+
+    // 非表示中の一時停止コマ送りドレインを模擬: step_frame 消費後は has_step_frame() == false
+    // になり、window_wake_schedule が一時停止中 Wait へ収束すること。
+    let shared = crate::ffmpeg::VideoPlaybackShared::with_cache_capacity(
+        crate::model::VideoParams {
+            width: 2,
+            height: 2,
+            fps: 60.0,
+            sar_num: 1,
+            sar_den: 1,
+        },
+        crate::hdr::VideoColorMetadata::default(),
+        1024,
+    );
+    let step = TimedYuv420Frame::new(
+        1.0,
+        crate::model::Yuv420Frame::new_planar(
+            2,
+            2,
+            8,
+            1,
+            1,
+            false,
+            vec![0; 4],
+            vec![128; 1],
+            vec![128; 1],
+        ),
+    );
+    shared.present_step_frame(step);
+    assert!(shared.has_step_frame());
+
+    let link = Arc::new(WindowPlaybackLink::new());
+    let mut app = PlayerWindowApp::new(link, "test".to_string(), None);
+    app.current_frame_presented = true;
+    if let Some(frame) = shared.take_due_frame(0.0) {
+        app.current_frame = Some(frame);
+        app.current_frame_presented = false;
+    }
+    assert!(!app.current_frame_presented);
+    assert!(!shared.has_step_frame());
+    assert_eq!(
+        window_wake_schedule(
+            Instant::now(),
+            false,
+            shared.has_step_frame(),
+            shared.front_pts_seconds(),
+            0.0,
+            1.0,
+            1.0 / 60.0
+        ),
+        WindowWakeSchedule::Wait
+    );
+}
+
+#[test]
+fn p11_hit_001_right_click_pause_suppression_and_slop() {
+    let mut tracker = RightClickPauseTracker::default();
+
+    // Zone 4 押下 -> 移動 3 px 以内で Zone 4 解放 -> TogglePause 発火
+    tracker.on_press(HitZone::VideoCanvas, (200.0, 120.0), false);
+    assert!(tracker.on_release(HitZone::VideoCanvas, (203.0, 124.0), false));
+
+    // 移動距離 > 5.0 px で抑止
+    tracker.on_press(HitZone::VideoCanvas, (200.0, 120.0), false);
+    assert!(!tracker.on_release(HitZone::VideoCanvas, (206.0, 120.0), false));
+
+    // タイトルバー (Zone 2 / Zone 3) 上での右クリックは抑止
+    tracker.on_press(HitZone::TitleBarDrag, (100.0, 18.0), false);
+    assert!(!tracker.on_release(HitZone::TitleBarDrag, (100.0, 18.0), false));
+    tracker.on_press(
+        HitZone::TitleBarButton(TitleBarButton::Close),
+        (455.0, 18.0),
+        false,
+    );
+    assert!(!tracker.on_release(
+        HitZone::TitleBarButton(TitleBarButton::Close),
+        (455.0, 18.0),
+        false
+    ));
+
+    // 左ドラッグ実行中は抑止
+    tracker.on_press(HitZone::VideoCanvas, (200.0, 120.0), true);
+    assert!(!tracker.on_release(HitZone::VideoCanvas, (200.0, 120.0), true));
+    tracker.on_press(HitZone::VideoCanvas, (200.0, 120.0), false);
+    assert!(!tracker.on_release(HitZone::VideoCanvas, (200.0, 120.0), true));
+
+    // 一度 5 px 超へ離れてから元位置付近へ戻した場合も抑止されること
+    tracker.on_press(HitZone::VideoCanvas, (200.0, 120.0), false);
+    tracker.on_move((220.0, 120.0));
+    tracker.on_move((201.0, 120.0));
+    assert!(!tracker.on_release(HitZone::VideoCanvas, (201.0, 120.0), false));
+}
+
+#[test]
+fn p11_aspect_001_eight_direction_dar_resize_anchor_clamp_and_reference_area_roundtrip() {
+    let work = PixelRect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1040,
+    };
+    let start = PixelRect {
+        x: 200,
+        y: 150,
+        width: 640,
+        height: 360,
+    };
+    let dar = 16.0 / 9.0;
+    let start_right = start.x + start.width;
+    let start_bottom = start.y + start.height;
+    let start_cx = start.x as f64 + start.width as f64 * 0.5;
+    let start_cy = start.y as f64 + start.height as f64 * 0.5;
+
+    // 8 方向すべての対向辺・対向角不変性と DAR 固定を検証
+    for (edge, delta) in [
+        (ResizeEdge::East, (160, 0)),
+        (ResizeEdge::West, (-160, 0)),
+        (ResizeEdge::South, (0, 90)),
+        (ResizeEdge::North, (0, -90)),
+        (ResizeEdge::SouthEast, (160, 90)),
+        (ResizeEdge::SouthWest, (-160, 90)),
+        (ResizeEdge::NorthEast, (160, -90)),
+        (ResizeEdge::NorthWest, (-160, -90)),
+    ] {
+        let next = compute_dar_resize_rect(
+            edge,
+            start,
+            (0, 0),
+            (500, 300),
+            (500 + delta.0, 300 + delta.1),
+            dar,
+            1.0,
+            work,
+        );
+        let actual_dar = next.width as f64 / next.height as f64;
+        assert!(
+            (actual_dar - dar).abs() < 0.02,
+            "{edge:?} で DAR が維持されること: actual={actual_dar}, expected={dar}"
+        );
+        match edge {
+            ResizeEdge::East => {
+                assert_eq!(next.x, start.x);
+                let cy = next.y as f64 + next.height as f64 * 0.5;
+                assert!((cy - start_cy).abs() <= 1.0);
+            }
+            ResizeEdge::West => {
+                assert_eq!(next.x + next.width, start_right);
+                let cy = next.y as f64 + next.height as f64 * 0.5;
+                assert!((cy - start_cy).abs() <= 1.0);
+            }
+            ResizeEdge::South => {
+                assert_eq!(next.y, start.y);
+                let cx = next.x as f64 + next.width as f64 * 0.5;
+                assert!((cx - start_cx).abs() <= 1.0);
+            }
+            ResizeEdge::North => {
+                assert_eq!(next.y + next.height, start_bottom);
+                let cx = next.x as f64 + next.width as f64 * 0.5;
+                assert!((cx - start_cx).abs() <= 1.0);
+            }
+            ResizeEdge::SouthEast => {
+                assert_eq!((next.x, next.y), (start.x, start.y));
+            }
+            ResizeEdge::SouthWest => {
+                assert_eq!((next.x + next.width, next.y), (start_right, start.y));
+            }
+            ResizeEdge::NorthEast => {
+                assert_eq!((next.x, next.y + next.height), (start.x, start_bottom));
+            }
+            ResizeEdge::NorthWest => {
+                assert_eq!(
+                    (next.x + next.width, next.y + next.height),
+                    (start_right, start_bottom)
+                );
+            }
+        }
+    }
+
+    // 最小短辺クランプ (160 px @ 100% DPI -> 16:9 で高さ 160 px, 幅 284 px)
+    let shrunk = compute_dar_resize_rect(
+        ResizeEdge::SouthEast,
+        start,
+        (0, 0),
+        (840, 510),
+        (200, 150),
+        dar,
+        1.0,
+        work,
+    );
+    assert_eq!(shrunk.height, 160);
+    assert!((shrunk.width - 284).abs() <= 1);
+
+    // --border=yes 相当の外枠差分 (16, 39) がクライアント比を壊さないこと
+    let bordered = compute_dar_resize_rect(
+        ResizeEdge::SouthEast,
+        PixelRect {
+            x: 100,
+            y: 100,
+            width: 640 + 16,
+            height: 360 + 39,
+        },
+        (16, 39),
+        (756, 499),
+        (916, 589),
+        dar,
+        1.0,
+        work,
+    );
+    let client_dar = (bordered.width - 16) as f64 / (bordered.height - 39) as f64;
+    assert!((client_dar - dar).abs() < 0.02);
+
+    // reference_area_px 基準での 16:9 -> 9:16 -> 16:9 往復一致
+    let ref_area = 480.0 * 270.0;
+    let (w1, h1) = compute_size_for_reference_area(ref_area, 16.0 / 9.0, 1.0, Some(work), (0, 0));
+    let (w_vert, h_vert) =
+        compute_size_for_reference_area(ref_area, 9.0 / 16.0, 1.0, Some(work), (0, 0));
+    let (w2, h2) = compute_size_for_reference_area(ref_area, 16.0 / 9.0, 1.0, Some(work), (0, 0));
+    assert_eq!((w1, h1), (480, 270));
+    assert_eq!((w_vert, h_vert), (270, 480));
+    assert_eq!((w2, h2), (480, 270));
+}
+
+#[test]
+fn p11_move_001_proportional_anchor_same_dpi_and_cross_dpi_shrink() {
+    // 同一 DPI での 1:1 追従
+    let size = (480, 270);
+    let grab_ratio = (120.0 / 480.0, 20.0 / 270.0);
+    let p0 = compute_proportional_move_position((220, 120), grab_ratio, size);
+    let p1 = compute_proportional_move_position((300, 155), grab_ratio, size);
+    assert_eq!(p0, (100, 100));
+    assert_eq!(p1, (180, 135));
+
+    // 150% (720x405) -> 100% (480x270) 縮小時もカーソル相対掴み位置を維持する
+    let ratio_mid = (0.5, 0.25);
+    let cursor = (1000, 200);
+    let pos_150 = compute_proportional_move_position(cursor, ratio_mid, (720, 405));
+    let pos_100 = compute_proportional_move_position(cursor, ratio_mid, (480, 270));
+    assert_eq!(pos_150, (640, 99));
+    assert_eq!(pos_100, (760, 133));
+    let rel_x_100 = (cursor.0 - pos_100.0) as f64 / 480.0;
+    let rel_y_100 = (cursor.1 - pos_100.1) as f64 / 270.0;
+    assert!((rel_x_100 - ratio_mid.0).abs() < 0.01);
+    assert!((rel_y_100 - ratio_mid.1).abs() < 0.01);
+}
+
+#[test]
+fn p11_aspect_002_non_windows_dar_correction_and_geometry_revision_reapply() {
+    let work = PixelRect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    };
+    let dar = 16.0 / 9.0;
+
+    // 水平辺ドラッグ（幅のみ変化）で幅基準に高さが追従し、元の幅へ戻されないこと
+    let east_drag =
+        compute_non_windows_dar_corrected_size(Some((480, 270)), (640, 270), dar, 1.0, Some(work));
+    assert_eq!(east_drag, Some((640, 360)));
+
+    // 垂直辺ドラッグ（高さのみ変化）で高さ基準に幅が追従すること
+    let south_drag =
+        compute_non_windows_dar_corrected_size(Some((480, 270)), (480, 360), dar, 1.0, Some(work));
+    assert_eq!(south_drag, Some((640, 360)));
+
+    // 既に DAR かつ上下限を満たす寸法は補正不要 (None)
+    assert_eq!(
+        compute_non_windows_dar_corrected_size(Some((480, 270)), (640, 360), dar, 1.0, Some(work)),
+        None
+    );
+
+    // 最小短辺 (160 px) を下回る縮小はクランプされること
+    let clamped_min =
+        compute_non_windows_dar_corrected_size(Some((480, 270)), (100, 100), dar, 1.0, Some(work));
+    assert_eq!(clamped_min, Some((284, 160)));
+
+    // 同一 geometry 文字列の連続 set_geometry でも geometry_revision が増加し再整列 (Tile) が効くこと
+    let link = WindowPlaybackLink::new();
+    let rev0 = link.geometry_revision();
+    link.set_geometry(Some("960x540+0+270".to_string()));
+    let rev1 = link.geometry_revision();
+    link.set_geometry(Some("960x540+0+270".to_string()));
+    let rev2 = link.geometry_revision();
+    assert!(rev1 > rev0 && rev2 > rev1);
+}
+
+#[test]
+fn should_apply_window_level_reapplies_ontop_when_exiting_fullscreen() {
+    // フルスクリーン解除時に ontop=true なら HWND_TOPMOST 脱落対策で再適用する
+    assert!(should_apply_window_level(true, true, true));
+    assert!(should_reapply_topmost_on_fullscreen_exit(true, true));
+    // 通常時の変化なしは不要
+    assert!(!should_apply_window_level(true, true, false));
+    assert!(!should_reapply_topmost_on_fullscreen_exit(true, false));
+    assert!(!should_apply_window_level(false, false, false));
+    assert!(!should_reapply_topmost_on_fullscreen_exit(false, false));
+    // フルスクリーン解除時でも ontop=false のままなら再適用不要
+    assert!(!should_apply_window_level(false, false, true));
+    assert!(!should_reapply_topmost_on_fullscreen_exit(false, true));
+    // ontop の明示切替は常に適用する
+    assert!(should_apply_window_level(false, true, false));
+    assert!(should_apply_window_level(true, false, false));
+    assert!(should_apply_window_level(true, false, true));
+    assert!(should_apply_window_level(false, true, true));
+}
+
+#[test]
+fn resolve_preferred_monitor_uses_current_at_runtime_and_configured_at_startup() {
+    // 起動直後の初期配置は設定モニター (--screen) を優先する
+    assert_eq!(
+        resolve_preferred_monitor(false, Some("mon1"), Some("mon2"), Some("mon0")),
+        Some("mon2")
+    );
+    assert_eq!(
+        resolve_preferred_monitor(false, Some("mon1"), None, Some("mon0")),
+        Some("mon1")
+    );
+    // 実行時操作（フルスクリーン切替・整列）は現在表示中モニターを優先する
+    assert_eq!(
+        resolve_preferred_monitor(true, Some("mon1"), Some("mon2"), Some("mon0")),
+        Some("mon1")
+    );
+    // 現在モニターが取れない場合は設定モニター→先頭モニターへフォールバックする
+    assert_eq!(
+        resolve_preferred_monitor(true, None, Some("mon2"), Some("mon0")),
+        Some("mon2")
+    );
+    assert_eq!(
+        resolve_preferred_monitor(true, None, None, Some("mon0")),
+        Some("mon0")
+    );
+    assert_eq!(
+        resolve_preferred_monitor::<&str>(true, None, None, None),
+        None
+    );
+}
+
+#[test]
+fn non_windows_resize_action_guards_mode_transition_programmatic_and_unloaded_dar() {
+    // 1) プログラム側リサイズ（Some(actual) 同期返却含む）の期待寸法一致は reference_area_px を変えず消費
+    assert_eq!(
+        decide_non_windows_resize_action(Some((270, 480)), (270, 480), false, false, true),
+        NonWindowsResizeAction::ConsumeProgrammatic
+    );
+    // モード遷移中であっても、期待したプログラム側復帰寸法に一致すれば消費して last_inner_size を同期する
+    assert_eq!(
+        decide_non_windows_resize_action(Some((270, 480)), (271, 480), false, true, true),
+        NonWindowsResizeAction::ConsumeProgrammatic
+    );
+    // 2) OS/WM 主導の全画面・最大化やモード遷移中の中間 Resized は無視して reference_area_px を守る
+    assert_eq!(
+        decide_non_windows_resize_action(None, (1920, 1080), true, false, true),
+        NonWindowsResizeAction::IgnoreModeTransition
+    );
+    assert_eq!(
+        decide_non_windows_resize_action(Some((270, 480)), (480, 270), false, true, true),
+        NonWindowsResizeAction::IgnoreModeTransition
+    );
+    // 3) 映像未ロード（DAR 未確定）時は非 16:9 初期 geometry を仮 16:9 へ強制変形しない
+    assert_eq!(
+        decide_non_windows_resize_action(None, (360, 640), false, false, false),
+        NonWindowsResizeAction::RecordWithoutDarCorrection
+    );
+    // 4) 通常時のユーザー手動リサイズのみ DAR 補正＋reference_area_px 更新へ進む
+    assert_eq!(
+        decide_non_windows_resize_action(None, (640, 270), false, false, true),
+        NonWindowsResizeAction::ApplyUserResize
+    );
+}
+
+#[test]
+fn hover_clear_after_geometry_change_handles_mode_and_bounds() {
+    // モード遷移（フルスクリーン突入・解除）は押下中でなければ即クリア
+    assert!(should_clear_hover_after_geometry_change(
+        true,
+        Some((460.0, 18.0)),
+        (480.0, 270.0),
+        false,
+    ));
+    // ボタン押下ホールド中はクリアしない
+    assert!(!should_clear_hover_after_geometry_change(
+        true,
+        Some((460.0, 18.0)),
+        (480.0, 270.0),
+        true,
+    ));
+    // DAR 縮小で旧カーソルが新クライアント幅外へ出たらクリア
+    assert!(should_clear_hover_after_geometry_change(
+        false,
+        Some((460.0, 18.0)),
+        (270.0, 480.0),
+        false,
+    ));
+    // DAR 縮小後も上端 36 px 帯内に残っていれば維持
+    assert!(!should_clear_hover_after_geometry_change(
+        false,
+        Some((120.0, 18.0)),
+        (270.0, 480.0),
+        false,
+    ));
+}
