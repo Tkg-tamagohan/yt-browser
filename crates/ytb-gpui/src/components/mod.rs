@@ -1,4 +1,4 @@
-//! 最小自社 UI コンポーネント基盤（`gpui = "=0.2.2"` 単体構成）。
+//! 最小自社 UI コンポーネント基盤（`gpui = "=0.3.0"` + `gpui_platform = "=0.3.0"` 構成）。
 
 pub mod button;
 pub mod chat_list;

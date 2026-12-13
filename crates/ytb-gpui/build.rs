@@ -45,7 +45,7 @@ mod windows_res {
         let (major, minor, patch, build) = parse_version_quad(&version);
         let icon_rc_path = icon_path.to_string_lossy().replace('\\', "/");
 
-        // gpui 0.2.2 の WindowsPlatform::load_icon は整数リソース ID 1（PCWSTR(1)）を読み込むため、
+        // gpui 0.3.0 の gpui_platform_windows::load_icon は整数リソース ID 1（PCWSTR(1)）を読み込むため、
         // IDI_ICON を 1 として定義し、RT_MANIFEST は重複回避のため含めない。
         let rc_content = format!(
             r#"#pragma code_page(65001)

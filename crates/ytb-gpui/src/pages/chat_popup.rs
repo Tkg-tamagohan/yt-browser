@@ -399,6 +399,11 @@ impl ChatPopupView {
         }
     }
 
+    /// 既にクリーンアップ（閉鎖処理）済みかを返す。
+    pub fn is_cleaned_up(&self) -> bool {
+        self.cleaned_up
+    }
+
     /// 窓破棄直前に現在の bounds を反映した上で最終 geometry 保存・利用者解放・登録解除を同期完了させる。
     pub fn finalize_cleanup_with_bounds(&mut self, window: &Window) {
         if self.cleaned_up {

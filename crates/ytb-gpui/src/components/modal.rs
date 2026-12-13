@@ -95,12 +95,12 @@ pub fn modal_overlay_closable(
         .key_context("YtbModal")
         .track_focus(focus_handle)
         .on_action(on_dismiss_action)
-        .on_action(move |_: &TrapTab, window, _cx| {
+        .on_action(move |_: &TrapTab, window, cx| {
             // フォーカスがモーダル外へ抜けないようモーダル内へ留める
-            window.focus(&focus_for_trap);
+            window.focus(&focus_for_trap, cx);
         })
-        .on_action(move |_: &TrapShiftTab, window, _cx| {
-            window.focus(&focus_for_shift_trap);
+        .on_action(move |_: &TrapShiftTab, window, cx| {
+            window.focus(&focus_for_shift_trap, cx);
         })
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
