@@ -309,7 +309,7 @@ impl TextInput {
         }
         cx.stop_propagation();
         self.is_selecting = true;
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         cx.emit(TextInputEvent::Focus);
         if event.modifiers.shift {
             self.select_to(self.index_for_mouse_position(event.position), cx);
@@ -609,14 +609,6 @@ struct PrepaintState {
     scroll_x: Pixels,
 }
 
-impl IntoElement for TextElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for TextElement {
     type RequestLayoutState = ();
     type PrepaintState = PrepaintState;
@@ -806,6 +798,8 @@ impl Element for TextElement {
             let _ = line.paint(
                 point(bounds.origin.x - prepaint.scroll_x, bounds.origin.y),
                 window.line_height(),
+                gpui::TextAlign::Left,
+                None,
                 window,
                 cx,
             );
