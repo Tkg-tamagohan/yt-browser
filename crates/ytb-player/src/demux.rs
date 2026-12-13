@@ -292,13 +292,17 @@ impl LivePtsAnchor {
         self.state.lock().expect("live pts anchor poisoned").epoch
     }
 
-    /// raw PTS（秒）を現在のエポックで正規化し、`(epoch, normalized_seconds)` を返す。
+    /// raw PTS（秒）を現在のエポックで正規化し、`Some((epoch, normalized_seconds))` を返す。
     /// アンカー未確定であれば、このパケットの raw PTS を初回アンカーとして原子的に確定する。
-    pub fn normalize(&self, raw_pts_seconds: f64) -> (u64, f64) {
+    /// 非有限値（NaN / Inf）はアンカーを汚染しないよう `None` を返して拒否する。
+    pub fn normalize(&self, raw_pts_seconds: f64) -> Option<(u64, f64)> {
+        if !raw_pts_seconds.is_finite() {
+            return None;
+        }
         let mut state = self.state.lock().expect("live pts anchor poisoned");
         let anchor = *state.anchor_raw_pts.get_or_insert(raw_pts_seconds);
         let normalized = state.base_master_seconds + (raw_pts_seconds - anchor);
-        (state.epoch, normalized)
+        Some((state.epoch, normalized))
     }
 
     /// 再接続時など、次に到達する有効パケットの raw PTS を基準マスター位置へ再紐付けするため
@@ -314,19 +318,27 @@ impl LivePtsAnchor {
     }
 
     /// 期待するエポックと一致している場合にのみ、現在の `last_master_seconds` を基準に
-    /// 指定された `raw_pts_seconds` へ再アンカーし、`(new_epoch, normalized_seconds, resynced)` を返す。
+    /// 指定された `raw_pts_seconds` へ再アンカーし、`Some((new_epoch, normalized_seconds, resynced))` を返す。
     /// 既に別スレッドでエポックが進んでいた場合は、新エポックで正規化した結果を `resynced = false` で返す。
-    pub fn resync_if_epoch(&self, expected_epoch: u64, raw_pts_seconds: f64) -> (u64, f64, bool) {
+    /// 非有限値（NaN / Inf）は `None` を返して拒否する。
+    pub fn resync_if_epoch(
+        &self,
+        expected_epoch: u64,
+        raw_pts_seconds: f64,
+    ) -> Option<(u64, f64, bool)> {
+        if !raw_pts_seconds.is_finite() {
+            return None;
+        }
         let mut state = self.state.lock().expect("live pts anchor poisoned");
         if state.epoch == expected_epoch {
             state.epoch = state.epoch.saturating_add(1);
             state.base_master_seconds = state.last_master_seconds;
             state.anchor_raw_pts = Some(raw_pts_seconds);
-            (state.epoch, state.base_master_seconds, true)
+            Some((state.epoch, state.base_master_seconds, true))
         } else {
             let anchor = *state.anchor_raw_pts.get_or_insert(raw_pts_seconds);
             let normalized = state.base_master_seconds + (raw_pts_seconds - anchor);
-            (state.epoch, normalized, false)
+            Some((state.epoch, normalized, false))
         }
     }
 }
@@ -677,7 +689,6 @@ struct DemuxThreadState {
     origin_seconds: f64,
     duration_seconds: f64,
     is_live: bool,
-    live_pts_anchor: Option<Arc<LivePtsAnchor>>,
     forward_capacity_bytes: usize,
     video_time_base: Option<ffmpeg::Rational>,
     audio_time_base: Option<ffmpeg::Rational>,
@@ -852,7 +863,6 @@ impl SharedPacketDemuxer {
             origin_seconds,
             duration_seconds,
             is_live: live.is_live,
-            live_pts_anchor: live.live_pts_anchor.clone(),
             forward_capacity_bytes,
             video_time_base: video.as_ref().map(|stream| stream.time_base),
             audio_time_base: audio.as_ref().map(|stream| stream.time_base),
@@ -1283,15 +1293,14 @@ fn run_demux_thread(
                     Ok(mut reopened) => {
                         state.interrupt.store(false, Ordering::Release);
                         if state.is_live {
-                            // ライブ配信では過去位置へシークせずライブエッジから再開し、
-                            // 共有 LivePtsAnchor の再同期エポックを進めて現在の master_seconds へ接続する。
+                            // ライブ配信では過去位置へシークせずライブエッジから再開する。
+                            // 共有 LivePtsAnchor の再同期エポック更新は帯域外で行わず、
+                            // インバンドの DemuxEvent::Reconnect { None } を受信した映像デコーダ側で
+                            // キュー内旧パケット消費後に実行し、旧パケット誤確定と DASH 片側干渉を防ぐ。
                             *state
                                 .stream_positions
                                 .lock()
                                 .expect("stream positions poisoned") = (None, None);
-                            if let Some(anchor) = &state.live_pts_anchor {
-                                anchor.begin_resync(None);
-                            }
                             broadcast_reconnect(&state, None);
                             ictx = reopened;
                             eprintln!("ライブ入力が切断されたためライブエッジから再接続しました");
@@ -1806,13 +1815,17 @@ mod tests {
     #[test]
     fn live_pts_anchor_defers_origin_and_resyncs_across_reconnect_epochs() {
         let anchor = LivePtsAnchor::new(0.0);
+        // 非有限値はアンカーを汚染せず None を返す
+        assert!(anchor.normalize(f64::NAN).is_none());
+        assert!(anchor.normalize(f64::INFINITY).is_none());
+
         // DVR 窓を持つ HLS で初回パケットが 3600.0 秒から届いた場合、0.0 秒基準へ正規化される
-        let (ep0, first_video) = anchor.normalize(3600.0);
+        let (ep0, first_video) = anchor.normalize(3600.0).expect("finite pts");
         assert_eq!(ep0, 0);
         assert!((first_video - 0.0).abs() < 1e-6);
 
         // 共有している音声側も同一アンカーで連続した PTS を得る
-        let (ep0_audio, first_audio) = anchor.normalize(3600.25);
+        let (ep0_audio, first_audio) = anchor.normalize(3600.25).expect("finite pts");
         assert_eq!(ep0_audio, 0);
         assert!((first_audio - 0.25).abs() < 1e-6);
 
@@ -1823,24 +1836,26 @@ mod tests {
 
         // 再接続後の新ストリームが全く別タイムライン（raw PTS = 10.0 秒）から始まっても
         // 現在の master_seconds (42.5 秒) へ滑らかに接続される
-        let (ep1_obs, resumed) = anchor.normalize(10.0);
+        let (ep1_obs, resumed) = anchor.normalize(10.0).expect("finite pts");
         assert_eq!(ep1_obs, 1);
         assert!((resumed - 42.5).abs() < 1e-6);
-        let (_, next_frame) = anchor.normalize(10.5);
+        let (_, next_frame) = anchor.normalize(10.5).expect("finite pts");
         assert!((next_frame - 43.0).abs() < 1e-6);
 
         // resync_if_epoch は古いエポックでは再同期せず新エポックで正規化する
-        let (ep_stale, stale_pts, did_resync) = anchor.resync_if_epoch(0, 11.0);
+        let (ep_stale, stale_pts, did_resync) =
+            anchor.resync_if_epoch(0, 11.0).expect("finite pts");
         assert_eq!(ep_stale, 1);
         assert!(!did_resync);
         assert!((stale_pts - 43.5).abs() < 1e-6);
 
         // 現行エポック一致時はエポックを進めて現在の master_seconds へ再アンカーする
         anchor.update_master_seconds(50.0);
-        let (ep2, resynced_pts, did_resync) = anchor.resync_if_epoch(1, 900.0);
+        let (ep2, resynced_pts, did_resync) = anchor.resync_if_epoch(1, 900.0).expect("finite pts");
         assert_eq!(ep2, 2);
         assert!(did_resync);
         assert!((resynced_pts - 50.0).abs() < 1e-6);
+        assert!(anchor.resync_if_epoch(2, f64::NAN).is_none());
     }
 
     #[test]

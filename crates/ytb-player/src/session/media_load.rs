@@ -154,6 +154,8 @@ pub(super) fn load_media_file_with_device(
         streaming_audio,
         video,
         duration: audio_duration.max(video_duration),
+        is_live: false,
+        live_pts_anchor: None,
         title,
         subtitles: Vec::new(),
     })
@@ -388,7 +390,10 @@ where
         .map(|source| build_media_input(source, same_source_urls, true));
     let same_media_input = same_source_urls && video_input.is_some() && audio_input.is_some();
     let is_live = manifest.is_live;
-    let live_pts_anchor = is_live.then(|| Arc::new(LivePtsAnchor::new(start)));
+    // ライブ配信では画質変更・403 再解決・respawn 時に現在 time-pos (> 0) が渡されても
+    // 過去位置へのシークを行わずライブエッジから再開する（output_blocked 永久ブロックも防止）。
+    let effective_start = if is_live { 0.0 } else { start };
+    let live_pts_anchor = is_live.then(|| Arc::new(LivePtsAnchor::new(0.0)));
     let demux_live = DemuxLiveConfig {
         is_live,
         live_pts_anchor: live_pts_anchor.clone(),
@@ -502,15 +507,15 @@ where
     } else {
         None
     };
-    if start > 0.0 {
+    if effective_start > 0.0 {
         if let Some(demuxer) = &shared_demuxer_for_both {
-            demuxer.seek(start)?;
+            demuxer.seek(effective_start)?;
         } else {
             if let Some((demuxer, _)) = &demux_video {
-                demuxer.seek(start)?;
+                demuxer.seek(effective_start)?;
             }
             if let Some((Some(demuxer), _)) = &demux_audio {
-                demuxer.seek(start)?;
+                demuxer.seek(effective_start)?;
             }
         }
     }
@@ -528,7 +533,7 @@ where
                 start_video_handle_shared(
                     demuxer,
                     stream,
-                    start,
+                    effective_start,
                     hwdec,
                     cache_capacity_bytes,
                     forward_capacity_bytes,
@@ -547,7 +552,7 @@ where
                     demuxer,
                     stream,
                     output_spec,
-                    start,
+                    effective_start,
                     if is_live { 0.0 } else { probed_duration },
                     live_pts_origin,
                 )
@@ -574,6 +579,8 @@ where
         streaming_audio,
         video,
         duration,
+        is_live,
+        live_pts_anchor,
         title: manifest.title.clone(),
         subtitles,
     })

@@ -418,6 +418,27 @@ impl VideoPlaybackShared {
         self.push_frame(frame);
     }
 
+    /// ライブ不連続再同期時にデコーダスレッドから待機フレームキューだけを世代排他付きで破棄する。
+    /// セッション制御用の `error`・`eof_reached`・`step_frame`・`last_presented` は保持する。
+    pub(super) fn flush_pending_queue_for_generation(&self, generation: u64) {
+        let Some(_guard) = self.decode_write_guard(generation) else {
+            return;
+        };
+        {
+            let mut queue = self.queue.lock().expect("video queue poisoned");
+            queue.clear_and_shrink();
+        }
+        self.queue_bytes.store(0, Ordering::Release);
+        self.queue_space_available.notify_all();
+        let presented_meta = self.color_metadata();
+        *self
+            .decode_color_metadata
+            .lock()
+            .expect("decode video color metadata poisoned") = presented_meta;
+        self.decode_transfer_epoch
+            .store(self.transfer_epoch(), Ordering::Release);
+    }
+
     pub(super) fn push_frame_with_metadata_for_generation(
         &self,
         frame: TimedYuv420Frame,

@@ -171,14 +171,17 @@ impl AudioTrimState {
 }
 
 fn normalized_audio_pts_seconds(decoded: &Audio, core: &AudioDecoderCore) -> Option<f64> {
-    decoded.timestamp().or_else(|| decoded.pts()).map(|pts| {
-        if let Some(anchor) = &core.live_pts_anchor {
-            let raw_pts_seconds = pts as f64 * f64::from(core.stream_time_base);
-            anchor.normalize(raw_pts_seconds).1
-        } else {
-            normalized_pts_seconds(pts, core.stream_time_base, core.pts_origin_seconds)
-        }
-    })
+    let pts = decoded.timestamp().or_else(|| decoded.pts())?;
+    if let Some(anchor) = &core.live_pts_anchor {
+        let raw_pts_seconds = pts as f64 * f64::from(core.stream_time_base);
+        anchor.normalize(raw_pts_seconds).map(|(_, norm)| norm)
+    } else {
+        Some(normalized_pts_seconds(
+            pts,
+            core.stream_time_base,
+            core.pts_origin_seconds,
+        ))
+    }
 }
 
 fn normalized_pts_seconds(pts: i64, time_base: ffmpeg::Rational, pts_origin_seconds: f64) -> f64 {

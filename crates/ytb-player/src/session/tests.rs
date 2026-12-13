@@ -1015,6 +1015,8 @@ fn p3_retry_004_resume_paused_state_is_preserved_across_reload() {
     };
     let media = LoadedMedia {
         duration: track.duration,
+        is_live: false,
+        live_pts_anchor: None,
         title: track.title.clone(),
         audio_track: Some(track),
         streaming_audio: None,
@@ -1225,6 +1227,8 @@ fn p9e_pause_001_pause_set_during_delayed_load_survives_file_loaded() {
     };
     let media = LoadedMedia {
         duration: track.duration,
+        is_live: false,
+        live_pts_anchor: None,
         title: track.title.clone(),
         audio_track: Some(track),
         streaming_audio: None,
@@ -1989,6 +1993,8 @@ fn finish_media_load_without_audio_releases_idle_sink_stream() {
             streaming_audio: None,
             video: None,
             duration: 10.0,
+            is_live: false,
+            live_pts_anchor: None,
             title: "silent-video".to_string(),
             subtitles: Vec::new(),
         },
@@ -2103,4 +2109,65 @@ fn observable_property_all_roundtrip_and_uniqueness() {
     assert_eq!(seen_variants.len(), ObservableProperty::ALL.len());
     assert_eq!(seen_names.len(), ObservableProperty::ALL.len());
     assert_eq!(ObservableProperty::from_name("unknown-property"), None);
+}
+
+#[test]
+fn live_session_normalizes_nonzero_start_suppresses_seek_and_updates_anchor_master_clock() {
+    let session = session();
+    let anchor = Arc::new(crate::demux::LivePtsAnchor::new(0.0));
+    let track = AudioTrack {
+        spec: crate::model::AudioSpec::null_default(),
+        samples: vec![0.0; 48_000 * 2 * 2],
+        duration: 0.0,
+        title: "live-stream".to_string(),
+    };
+    let media = LoadedMedia {
+        audio_track: Some(track),
+        streaming_audio: None,
+        video: None,
+        duration: 0.0,
+        is_live: true,
+        live_pts_anchor: Some(Arc::clone(&anchor)),
+        title: "live-stream".to_string(),
+        subtitles: Vec::new(),
+    };
+
+    // 画質変更・403 再解決等で start = 45.0 が渡されてもライブは 0.0 起点へ正規化される
+    session.finish_media_load(0, media, 45.0, false, Vec::new());
+    let initial_pos = session
+        .property_value("time-pos")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(-1.0);
+    assert!(
+        initial_pos < 1.0,
+        "ライブの開始位置が 0.0 基準へ正規化されること: {initial_pos}"
+    );
+
+    // ライブ中の seek コマンドは demuxer.seek を発行せず早期リターンし、再生位置もエラーも破壊しない
+    let seek_outcome = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![
+                Value::from("seek"),
+                Value::from(30.0),
+                Value::from("absolute"),
+            ],
+            request_id: Some(101),
+        },
+    );
+    assert_eq!(seek_outcome.response.error, "success");
+    assert!(seek_outcome.events.is_empty());
+
+    // 音声クロック進行時に step_position_notifier 経由で LivePtsAnchor.master_seconds が更新される
+    {
+        let core = session.core.lock().expect("session core poisoned");
+        let playback = core.playback.as_ref().expect("playback");
+        playback.clock.advance(48_000);
+    }
+    session.emit_time_position_if_changed();
+    assert!(
+        (anchor.master_seconds() - 1.0).abs() < 0.05,
+        "step_position_notifier で LivePtsAnchor.master_seconds が更新されること: {}",
+        anchor.master_seconds()
+    );
 }
