@@ -367,23 +367,49 @@ impl ShellView {
 
             match open_task.await {
                 Ok(win_handle) => {
-                    let updated = this.update(cx, |view, cx| {
-                        view.chat_popup_opening.remove(&vid_for_task);
-                        if let Ok(mut map) = view.chat_popups.lock() {
-                            map.insert(vid_for_task.clone(), win_handle);
-                        }
-                        // POPUP_CONSUMER 登録後にパネルを閉じ panel:<id> を解放する
-                        view.close_embedded_panel_after_popup(instance_id, &vid_for_task, cx);
-                        // OS ウィンドウ閉鎖・自動閉鎖時にもポップアウトボタンの強調表示を即時解除する
-                        cx.spawn(async move |this, cx| {
-                            if cleanup_rx.await.is_ok() {
-                                let _ = this.update(cx, |_, cx| cx.notify());
+                    // 待機窓で先行クローズ・on_cleanup 済みの窓を生存確認せずに登録すると、
+                    // 二度と除去されない破棄済み WindowHandle が chat_popups に残留し
+                    // 埋め込みパネルまで誤閉鎖されるため、更新前に生存判定を確定する。
+                    let popup_alive = win_handle
+                        .update(cx, |popup, window, _| {
+                            if popup.is_cleaned_up() {
+                                window.remove_window();
+                                false
+                            } else {
+                                true
                             }
                         })
-                        .detach();
-                        cx.notify();
+                        .unwrap_or(false);
+                    let updated = this.update(cx, |view, cx| {
+                        match commit_chat_popup_open(
+                            &mut view.chat_popup_opening,
+                            &view.chat_popups,
+                            &vid_for_task,
+                            win_handle,
+                            popup_alive,
+                        ) {
+                            PopupOpenCommitOutcome::Registered => {
+                                // POPUP_CONSUMER 登録後にパネルを閉じ panel:<id> を解放する
+                                view.close_embedded_panel_after_popup(
+                                    instance_id,
+                                    &vid_for_task,
+                                    cx,
+                                );
+                                // OS ウィンドウ閉鎖・自動閉鎖時にもポップアウトボタンの強調表示を即時解除する
+                                cx.spawn(async move |this, cx| {
+                                    if cleanup_rx.await.is_ok() {
+                                        let _ = this.update(cx, |_, cx| cx.notify());
+                                    }
+                                })
+                                .detach();
+                                cx.notify();
+                            }
+                            PopupOpenCommitOutcome::AlreadyClosed => {
+                                cx.notify();
+                            }
+                        }
                     });
-                    if updated.is_err() {
+                    if updated.is_err() && popup_alive {
                         // 親 ShellView が窓作成完了前に解放されていた場合は窓と関連リソースを即時回収する
                         let _ = win_handle.update(cx, |view, window, _cx| {
                             view.finalize_cleanup_with_bounds(window);
@@ -792,5 +818,69 @@ impl ShellView {
         }
 
         panel_div
+    }
+}
+
+/// 非同期 `cx.open_window` 完了後のチャットポップアップ状態収束結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PopupOpenCommitOutcome {
+    /// 窓が生存しているため `chat_popups` へ登録し、埋め込みパネルを閉じてよい。
+    Registered,
+    /// 待機中に先行クローズ／`on_cleanup` 済みだったため登録せず埋め込みパネルも維持する。
+    AlreadyClosed,
+}
+
+/// 非同期 `cx.open_window` 完了時の `chat_popup_opening`・`chat_popups` 状態収束を確定する。
+///
+/// `popup_alive == false`（待機窓での先行クローズ・`on_cleanup` 済み）のときは
+/// `chat_popups` へ破棄済みハンドルを挿入せず、呼び出し側でも埋め込みパネル閉鎖を行わない。
+fn commit_chat_popup_open<H>(
+    opening: &mut std::collections::HashSet<String>,
+    popups: &Mutex<HashMap<String, H>>,
+    video_id: &str,
+    win_handle: H,
+    popup_alive: bool,
+) -> PopupOpenCommitOutcome {
+    opening.remove(video_id);
+    if !popup_alive {
+        return PopupOpenCommitOutcome::AlreadyClosed;
+    }
+    if let Ok(mut map) = popups.lock() {
+        map.insert(video_id.to_string(), win_handle);
+    }
+    PopupOpenCommitOutcome::Registered
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Mutex;
+
+    use super::{commit_chat_popup_open, PopupOpenCommitOutcome};
+
+    /// CH-10: 非同期 `cx.open_window` 待機窓で先行クローズ（`on_cleanup` 空振り）が起きた場合、
+    /// 破棄済みハンドルを `chat_popups` へ残留させず埋め込みパネル閉鎖も抑止する。
+    #[test]
+    fn ch_10_async_open_window_early_close_does_not_leak_handle_or_close_panel() {
+        let mut opening = HashSet::from(["vidA".to_string(), "vidKeep".to_string()]);
+        let popups: Mutex<HashMap<String, u32>> = Mutex::new(HashMap::from([("other".into(), 99)]));
+
+        // 先行 on_cleanup で map.remove("vidA") が空振りした状態を模擬
+        assert!(popups.lock().unwrap().remove("vidA").is_none());
+
+        // popup_alive == false のときは破棄済みハンドルを登録せず AlreadyClosed を返す
+        let outcome = commit_chat_popup_open(&mut opening, &popups, "vidA", 1, false);
+        assert_eq!(outcome, PopupOpenCommitOutcome::AlreadyClosed);
+        assert!(!opening.contains("vidA"));
+        assert!(opening.contains("vidKeep"));
+        assert!(!popups.lock().unwrap().contains_key("vidA"));
+        assert_eq!(popups.lock().unwrap().get("other"), Some(&99));
+
+        // 正常完了（popup_alive == true）では登録され、以後の on_cleanup で除去できる
+        let ok_outcome = commit_chat_popup_open(&mut opening, &popups, "vidKeep", 2, true);
+        assert_eq!(ok_outcome, PopupOpenCommitOutcome::Registered);
+        assert!(!opening.contains("vidKeep"));
+        assert_eq!(popups.lock().unwrap().get("vidKeep"), Some(&2));
+        assert_eq!(popups.lock().unwrap().remove("vidKeep"), Some(2));
     }
 }

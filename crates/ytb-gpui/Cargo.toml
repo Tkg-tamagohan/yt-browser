@@ -18,7 +18,9 @@ path = "src/main.rs"
 [dependencies]
 ytb-core = { path = "../ytb-core" }
 # Zed 公式 crates.io 公開版（ライセンス: Apache-2.0）。
-# Windows 専用ビルドのため wayland / x11 feature は含めない。
+# Windows 専用ビルドのため ytb-gpui 側は windows-manifest のみ明示し、
+# gpui_platform 側も default-features = false で Linux 向けバックエンドを除外する
+# （Windows ターゲットでは gpui_platform_windows の既定 feature により d3d11 が自動選択される）。
 gpui = { version = "=0.3.0", default-features = false, features = [
   "windows-manifest",
 ] }
