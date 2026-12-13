@@ -102,6 +102,7 @@ pub struct StreamManifest {
     pub original_url: String,
     pub title: String,
     pub duration_seconds: f64,
+    pub is_live: bool,
     pub format_expression: String,
     pub selected_format_id: String,
     pub video: Option<StreamSource>,

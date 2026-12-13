@@ -223,6 +223,7 @@ impl VideoPlaybackHandle {
         } else {
             cpu_video_queue_capacity(params)
         };
+        let live_pts_anchor = demuxer.live_pts_anchor();
         let prepared = PreparedVideoDecoder {
             decoder,
             hardware_copy,
@@ -231,14 +232,18 @@ impl VideoPlaybackHandle {
             parameters: stream.parameters.clone(),
             time_base: stream.time_base,
             pts_origin_seconds: pts_origin_seconds.unwrap_or_else(|| demuxer.origin_seconds()),
+            live_pts_anchor: live_pts_anchor.clone(),
         };
         let _ = forward_capacity_bytes;
-        let shared = Arc::new(VideoPlaybackShared::with_frame_capacities(
-            params,
-            color_metadata,
-            cache_capacity_bytes,
-            queue_capacity,
-        ));
+        let shared = Arc::new(
+            VideoPlaybackShared::with_frame_capacities(
+                params,
+                color_metadata,
+                cache_capacity_bytes,
+                queue_capacity,
+            )
+            .with_live_pts_anchor(live_pts_anchor),
+        );
         shared.set_pixel_format(initial_pixel_format);
         // ゼロコピー有効時はデコーダ起動前から逆コマ送りキャッシュを無効化し、
         // 起動直後の先頭フレーム群が CPU 転記経路へ迂回する競合窓を防ぐ。
@@ -289,6 +294,7 @@ impl VideoPlaybackHandle {
         };
         let color_metadata = color_metadata_from_decoder(&decoder);
         let initial_pixel_format = yuv420_output_format(decoder.format()).pixel_format_name();
+        let live_pts_anchor = demuxer.live_pts_anchor();
         let prepared = PreparedVideoDecoder {
             decoder,
             hardware_copy,
@@ -296,14 +302,18 @@ impl VideoPlaybackHandle {
             parameters: stream.parameters.clone(),
             time_base: stream.time_base,
             pts_origin_seconds: pts_origin_seconds.unwrap_or_else(|| demuxer.origin_seconds()),
+            live_pts_anchor: live_pts_anchor.clone(),
         };
         let _ = forward_capacity_bytes;
-        let shared = Arc::new(VideoPlaybackShared::with_frame_capacities(
-            params,
-            color_metadata,
-            cache_capacity_bytes,
-            cpu_video_queue_capacity(params),
-        ));
+        let shared = Arc::new(
+            VideoPlaybackShared::with_frame_capacities(
+                params,
+                color_metadata,
+                cache_capacity_bytes,
+                cpu_video_queue_capacity(params),
+            )
+            .with_live_pts_anchor(live_pts_anchor),
+        );
         shared.set_pixel_format(initial_pixel_format);
         let handle = Self {
             demuxer,

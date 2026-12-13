@@ -4,6 +4,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::demux::LivePtsAnchor;
 use crate::hdr::{measure_peak_nits, VideoColorMetadata};
 use crate::model::{
     select_due_frame, select_forward_step_frame, FrameCache, TimedYuv420Frame, VideoParams,
@@ -72,6 +73,7 @@ pub struct VideoPlaybackShared {
     pub(super) hdr_compute_peak: AtomicBool,
     last_gpu_async_peak_nits: Mutex<Option<(u64, u64, f64)>>,
     pub(super) frame_arrival_notify: Mutex<Option<FrameArrivalNotify>>,
+    live_pts_anchor: Option<Arc<LivePtsAnchor>>,
 }
 
 impl VideoPlaybackShared {
@@ -122,7 +124,13 @@ impl VideoPlaybackShared {
             hdr_compute_peak: AtomicBool::new(false),
             last_gpu_async_peak_nits: Mutex::new(None),
             frame_arrival_notify: Mutex::new(None),
+            live_pts_anchor: None,
         }
+    }
+
+    pub(super) fn with_live_pts_anchor(mut self, anchor: Option<Arc<LivePtsAnchor>>) -> Self {
+        self.live_pts_anchor = anchor;
+        self
     }
 
     /// 逆コマ送り用フレームキャッシュへの常時蓄積を有効・無効化する。
@@ -677,6 +685,9 @@ impl VideoPlaybackShared {
     /// 表示できなかった古いフレーム数を dropped_frames へ加算する。
     /// コマ送りで差し込まれたフレームはマスタークロックより優先される。
     pub fn take_due_frame(&self, master_seconds: f64) -> Option<TimedYuv420Frame> {
+        if let Some(anchor) = &self.live_pts_anchor {
+            anchor.update_master_seconds(master_seconds);
+        }
         let step_frame = self.step_frame.lock().expect("step frame poisoned").take();
         if let Some(frame) = step_frame {
             let frame = self.prepare_display_frame(frame);

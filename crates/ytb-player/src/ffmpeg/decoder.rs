@@ -7,7 +7,7 @@ use ffmpeg::format::Pixel;
 use ffmpeg::util::frame::video::Video;
 use ffmpeg_next as ffmpeg;
 
-use crate::demux::{DemuxEvent, DemuxPacketStream};
+use crate::demux::{DemuxEvent, DemuxPacketStream, LivePtsAnchor};
 use crate::error::YtbError;
 use crate::hdr::VideoColorMetadata;
 use crate::model::{HwDecodeMode, PlaneBufferPool, TimedYuv420Frame, Yuv420Frame};
@@ -28,6 +28,7 @@ pub(super) struct PreparedVideoDecoder {
     pub(super) parameters: ffmpeg::codec::Parameters,
     pub(super) time_base: ffmpeg::Rational,
     pub(super) pts_origin_seconds: f64,
+    pub(super) live_pts_anchor: Option<Arc<LivePtsAnchor>>,
 }
 
 // decoder は生成スレッドから worker へ一度だけ移し、以後は worker だけが触れる。
@@ -45,6 +46,7 @@ pub(super) fn run_video_decoder(
         time_base: prepared.time_base,
         pts_origin_seconds: prepared.pts_origin_seconds,
         start_seconds,
+        live_resync: prepared.live_pts_anchor.map(LivePtsResyncTracker::new),
     };
     let mut scaler_state: Option<(Pixel, u32, u32, ffmpeg::software::scaling::Context)> = None;
     let plane_pool = Arc::new(PlaneBufferPool::new());
@@ -94,7 +96,7 @@ pub(super) fn run_video_decoder(
                     .and_then(|()| {
                         drain_video_frames(
                             &mut prepared.decoder,
-                            &timeline,
+                            &mut timeline,
                             &shared,
                             &cancel,
                             &mut scaler_state,
@@ -145,7 +147,13 @@ pub(super) fn run_video_decoder(
             } => {
                 prepared.decoder.flush();
                 decoder_eof = false;
-                reconnect_discard_before_seconds = Some(discard_before_seconds);
+                reconnect_discard_before_seconds = discard_before_seconds;
+                if discard_before_seconds.is_none() {
+                    timeline.start_seconds = 0.0;
+                    if let Some(tracker) = &mut timeline.live_resync {
+                        tracker.reset_streak();
+                    }
+                }
                 pending_hardware_packets.clear();
                 pending_hardware_bytes = 0;
                 Ok(())
@@ -162,7 +170,7 @@ pub(super) fn run_video_decoder(
                         .and_then(|()| {
                             drain_video_frames(
                                 &mut prepared.decoder,
-                                &timeline,
+                                &mut timeline,
                                 &shared,
                                 &cancel,
                                 &mut scaler_state,
@@ -282,7 +290,7 @@ pub(super) fn run_video_decoder(
                                 .and_then(|()| {
                                     drain_video_frames(
                                         &mut prepared.decoder,
-                                        &timeline,
+                                        &mut timeline,
                                         &shared,
                                         &cancel,
                                         &mut scaler_state,
@@ -318,7 +326,7 @@ pub(super) fn run_video_decoder(
                                 .and_then(|()| {
                                     drain_video_frames(
                                         &mut prepared.decoder,
-                                        &timeline,
+                                        &mut timeline,
                                         &shared,
                                         &cancel,
                                         &mut scaler_state,
@@ -424,10 +432,62 @@ fn convert_decoded_video_frame(
     }
 }
 
+pub(super) const LIVE_PTS_DISCONTINUITY_THRESHOLD_SECONDS: f64 = 5.0;
+pub(super) const LIVE_PTS_DISCONTINUITY_STREAK_LIMIT: usize = 3;
+
+pub(super) struct LivePtsResyncTracker {
+    anchor: Arc<LivePtsAnchor>,
+    last_epoch: u64,
+    discontinuity_streak: usize,
+}
+
+impl LivePtsResyncTracker {
+    pub(super) fn new(anchor: Arc<LivePtsAnchor>) -> Self {
+        let last_epoch = anchor.epoch();
+        Self {
+            anchor,
+            last_epoch,
+            discontinuity_streak: 0,
+        }
+    }
+
+    pub(super) fn reset_streak(&mut self) {
+        self.discontinuity_streak = 0;
+        self.last_epoch = self.anchor.epoch();
+    }
+
+    /// ライブフレームの raw PTS（秒）を正規化し、`(normalized_pts_seconds, should_flush_queue)` を返す。
+    /// 正規化後 PTS と現在の `master_seconds` の乖離が許容閾値（5.0 秒）を超えて連続 3 フレーム
+    /// 持続した場合、共有アンカーのエポックを進めて現在の `master_seconds` 基準へ再アンカーし、
+    /// `should_flush_queue = true` を返す。
+    pub(super) fn normalize_and_check_resync(&mut self, raw_pts_seconds: f64) -> (f64, bool) {
+        let (epoch, normalized) = self.anchor.normalize(raw_pts_seconds);
+        if epoch != self.last_epoch {
+            self.last_epoch = epoch;
+            self.discontinuity_streak = 0;
+        }
+        let master = self.anchor.master_seconds();
+        if (normalized - master).abs() > LIVE_PTS_DISCONTINUITY_THRESHOLD_SECONDS {
+            self.discontinuity_streak += 1;
+            if self.discontinuity_streak >= LIVE_PTS_DISCONTINUITY_STREAK_LIMIT {
+                let (next_epoch, resynced_pts, resynced) =
+                    self.anchor.resync_if_epoch(epoch, raw_pts_seconds);
+                self.last_epoch = next_epoch;
+                self.discontinuity_streak = 0;
+                return (resynced_pts, resynced);
+            }
+        } else {
+            self.discontinuity_streak = 0;
+        }
+        (normalized, false)
+    }
+}
+
 struct VideoDecodeTimeline {
     time_base: ffmpeg::Rational,
     pts_origin_seconds: f64,
     start_seconds: f64,
+    live_resync: Option<LivePtsResyncTracker>,
 }
 
 fn is_hardware_frame_format(format: Pixel) -> bool {
@@ -508,7 +568,7 @@ pub(super) fn record_skipped_seek_frame(
 #[allow(clippy::too_many_arguments)]
 fn drain_video_frames(
     decoder: &mut ffmpeg::decoder::Video,
-    timeline: &VideoDecodeTimeline,
+    timeline: &mut VideoDecodeTimeline,
     shared: &Arc<VideoPlaybackShared>,
     cancel: &Arc<AtomicBool>,
     scaler_state: &mut Option<(Pixel, u32, u32, ffmpeg::software::scaling::Context)>,
@@ -528,11 +588,24 @@ fn drain_video_frames(
         let mut decoded = Video::empty();
         match decoder.receive_frame(&mut decoded) {
             Ok(()) => {
-                let pts_seconds = decoded.timestamp().or_else(|| decoded.pts()).map(|pts| {
-                    normalized_pts_seconds(pts, timeline.time_base, timeline.pts_origin_seconds)
-                });
-                let Some(pts_seconds) = pts_seconds else {
+                let Some(raw_pts) = decoded.timestamp().or_else(|| decoded.pts()) else {
                     continue;
+                };
+                let pts_seconds = if let Some(tracker) = &mut timeline.live_resync {
+                    let raw_pts_seconds = raw_pts as f64 * f64::from(timeline.time_base);
+                    let (normalized, should_flush) =
+                        tracker.normalize_and_check_resync(raw_pts_seconds);
+                    if should_flush {
+                        // 不連続再同期時は古い待機フレームをフラッシュし、
+                        // 再アンカー後のフレームが即座に提示されるようにする。
+                        // LivePtsAnchor のロックは既に解放済みのためロック順序違反は起きない。
+                        shared.clear_queue_keep_cache();
+                        *seek_edge = SeekEdgeFrame::default();
+                        timeline.start_seconds = normalized;
+                    }
+                    normalized
+                } else {
+                    normalized_pts_seconds(raw_pts, timeline.time_base, timeline.pts_origin_seconds)
                 };
                 if reconnect_discard_before_seconds
                     .is_some_and(|threshold| pts_seconds <= threshold)

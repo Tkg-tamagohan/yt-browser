@@ -409,7 +409,8 @@ impl MpvPlayer {
                 if st.state != PlayStatus::Ended && st.state != PlayStatus::Buffering {
                     st.state = if st.pause {
                         PlayStatus::Paused
-                    } else if st.duration > 0.0 {
+                    } else if st.duration > 0.0 || self.current_file_loaded.load(Ordering::Acquire)
+                    {
                         PlayStatus::Playing
                     } else {
                         PlayStatus::Idle

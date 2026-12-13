@@ -903,3 +903,73 @@ fn resolve_video_fps_prefers_fps_hint_over_time_base_fallback_under_fpsprobesize
     );
     assert!((fps_avg - (24000.0 / 1001.0)).abs() < 1e-6);
 }
+
+#[test]
+fn live_pts_resync_tracker_reanchors_after_sustained_discontinuity_and_ignores_transient_spikes() {
+    use super::decoder::LivePtsResyncTracker;
+    use crate::demux::LivePtsAnchor;
+
+    let anchor = Arc::new(LivePtsAnchor::new(0.0));
+    let mut tracker = LivePtsResyncTracker::new(Arc::clone(&anchor));
+
+    // 初回パケット（raw PTS = 7200.0s）を 0.0s にアンカー
+    let (pts0, flush0) = tracker.normalize_and_check_resync(7200.0);
+    assert!((pts0 - 0.0).abs() < 1e-6);
+    assert!(!flush0);
+
+    // 正常再生（master = 20.0s 付近）
+    anchor.update_master_seconds(20.0);
+    let (pts1, flush1) = tracker.normalize_and_check_resync(7220.2);
+    assert!((pts1 - 20.2).abs() < 1e-6);
+    assert!(!flush1);
+
+    // 一時的な 1〜2 フレームの PTS 跳び（5 秒超乖離）では再同期しない
+    let (_, flush_spike1) = tracker.normalize_and_check_resync(7300.0);
+    assert!(!flush_spike1);
+    let (_, flush_spike2) = tracker.normalize_and_check_resync(7300.033);
+    assert!(!flush_spike2);
+    // 正常値に戻れば連続カウンタはリセットされる
+    let (pts_back, flush_back) = tracker.normalize_and_check_resync(7220.3);
+    assert!((pts_back - 20.3).abs() < 1e-6);
+    assert!(!flush_back);
+
+    // 持続的な PTS 不連続（3 フレーム連続で 5 秒超乖離）で現在の master_seconds へ再アンカーし
+    // 古い待機フレームのフラッシュを指示する
+    let (_, f1) = tracker.normalize_and_check_resync(100.0);
+    assert!(!f1);
+    let (_, f2) = tracker.normalize_and_check_resync(100.033);
+    assert!(!f2);
+    let (resynced_pts, f3) = tracker.normalize_and_check_resync(100.066);
+    assert!(f3);
+    assert!((resynced_pts - 20.0).abs() < 1e-6);
+    assert_eq!(anchor.epoch(), 1);
+
+    // 再同期後の後続フレームは 20.0s 基準で連続する
+    let (after_pts, f4) = tracker.normalize_and_check_resync(100.166);
+    assert!(!f4);
+    assert!((after_pts - 20.1).abs() < 1e-6);
+}
+
+#[test]
+fn video_playback_shared_take_due_frame_updates_live_pts_anchor_master_seconds() {
+    use crate::demux::LivePtsAnchor;
+
+    let anchor = Arc::new(LivePtsAnchor::new(0.0));
+    let params = VideoParams {
+        width: 16,
+        height: 16,
+        fps: 30.0,
+        sar_num: 1,
+        sar_den: 1,
+    };
+    let shared = VideoPlaybackShared::with_frame_capacities(
+        params,
+        VideoColorMetadata::default(),
+        1024 * 1024,
+        4,
+    )
+    .with_live_pts_anchor(Some(Arc::clone(&anchor)));
+
+    assert!(shared.take_due_frame(12.75).is_none());
+    assert!((anchor.master_seconds() - 12.75).abs() < 1e-6);
+}

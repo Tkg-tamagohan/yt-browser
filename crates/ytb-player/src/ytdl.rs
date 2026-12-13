@@ -636,6 +636,12 @@ pub fn parse_stream_manifest(
         .filter_map(|source| expire_query_value(&source.url))
         .min();
     let subtitles = parse_subtitles(&root);
+    let duration_seconds = root.get("duration").and_then(Value::as_f64).unwrap_or(0.0);
+    let is_live = derive_is_live(
+        root.get("is_live").and_then(Value::as_bool),
+        root.get("live_status").and_then(Value::as_str),
+        duration_seconds,
+    );
     let manifest = StreamManifest {
         original_url: original_url.to_string(),
         title: root
@@ -643,7 +649,8 @@ pub fn parse_stream_manifest(
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string(),
-        duration_seconds: root.get("duration").and_then(Value::as_f64).unwrap_or(0.0),
+        duration_seconds,
+        is_live,
         format_expression: format_expression.to_string(),
         selected_format_id,
         video,
@@ -658,6 +665,20 @@ pub fn parse_stream_manifest(
         ));
     }
     Ok(manifest)
+}
+
+fn derive_is_live(
+    is_live_flag: Option<bool>,
+    live_status: Option<&str>,
+    duration_seconds: f64,
+) -> bool {
+    if is_live_flag == Some(true) || live_status == Some("is_live") {
+        true
+    } else if is_live_flag.is_some() || live_status.is_some() {
+        false
+    } else {
+        duration_seconds <= 0.0
+    }
 }
 
 fn codec_present(format: &Value, key: &str) -> bool {
@@ -987,5 +1008,79 @@ mod tests {
         assert!(langs.contains(&("en", true)));
         assert!(!langs.iter().any(|(l, _)| *l == "ab" || *l == "zu"));
         assert_eq!(manifest.subtitles.len(), 4);
+    }
+
+    #[test]
+    fn live_01_stream_manifest_derives_is_live_from_ytdlp_metadata() {
+        // 1. DVR 窓尺（duration > 0）があっても is_live == true ならライブ扱い
+        let dvr_live = serde_json::json!({
+            "title": "DVR Live",
+            "duration": 7200.0,
+            "is_live": true,
+            "url": "https://manifest.example/live.m3u8",
+            "vcodec": "avc1",
+            "acodec": "mp4a"
+        });
+        let manifest = parse_stream_manifest(
+            serde_json::to_vec(&dvr_live).unwrap().as_slice(),
+            "https://www.youtube.com/watch?v=live1",
+            "best",
+            vec![],
+        )
+        .unwrap();
+        assert!(manifest.is_live);
+
+        // 2. is_live フィールドがなくても live_status == "is_live" ならライブ扱い
+        let status_live = serde_json::json!({
+            "title": "Status Live",
+            "duration": 3600.0,
+            "live_status": "is_live",
+            "url": "https://manifest.example/live2.m3u8",
+            "vcodec": "avc1",
+            "acodec": "mp4a"
+        });
+        let manifest = parse_stream_manifest(
+            serde_json::to_vec(&status_live).unwrap().as_slice(),
+            "https://www.youtube.com/watch?v=live2",
+            "best",
+            vec![],
+        )
+        .unwrap();
+        assert!(manifest.is_live);
+
+        // 3. 明示的に was_live / is_live=false なら duration=0 でも非ライブ
+        let was_live = serde_json::json!({
+            "title": "Archive",
+            "duration": 0.0,
+            "is_live": false,
+            "live_status": "was_live",
+            "url": "https://video.example/vod.mp4",
+            "vcodec": "avc1",
+            "acodec": "mp4a"
+        });
+        let manifest = parse_stream_manifest(
+            serde_json::to_vec(&was_live).unwrap().as_slice(),
+            "https://www.youtube.com/watch?v=vod1",
+            "best",
+            vec![],
+        )
+        .unwrap();
+        assert!(!manifest.is_live);
+
+        // 4. 両者未指定時は duration_seconds <= 0.0 へフォールバック
+        let fallback_live = serde_json::json!({
+            "title": "Unknown Duration",
+            "url": "https://manifest.example/live3.m3u8",
+            "vcodec": "avc1",
+            "acodec": "mp4a"
+        });
+        let manifest = parse_stream_manifest(
+            serde_json::to_vec(&fallback_live).unwrap().as_slice(),
+            "https://www.youtube.com/watch?v=live3",
+            "best",
+            vec![],
+        )
+        .unwrap();
+        assert!(manifest.is_live);
     }
 }

@@ -9,7 +9,8 @@ use ffmpeg::ChannelLayout;
 use ffmpeg_next as ffmpeg;
 
 use crate::demux::{
-    DemuxEvent, DemuxPacketStream, DemuxStreamInfo, SharedPacketDemuxer, DEFAULT_DEMUXER_MAX_BYTES,
+    DemuxEvent, DemuxPacketStream, DemuxStreamInfo, LivePtsAnchor, SharedPacketDemuxer,
+    DEFAULT_DEMUXER_MAX_BYTES,
 };
 use crate::error::YtbError;
 use crate::model::{AudioSpec, MediaInput, StreamingPcmBuffer};
@@ -26,6 +27,7 @@ struct AudioDecoderCore {
     input_rate: u32,
     stream_time_base: ffmpeg::Rational,
     pts_origin_seconds: f64,
+    live_pts_anchor: Option<Arc<LivePtsAnchor>>,
     decoded_frame: Audio,
     converted_frame: Audio,
     converted_capacity: usize,
@@ -75,6 +77,7 @@ impl PreparedAudioDecoder {
         output_spec: AudioSpec,
         stream_time_base: ffmpeg::Rational,
         pts_origin_seconds: f64,
+        live_pts_anchor: Option<Arc<LivePtsAnchor>>,
     ) -> Result<Self, YtbError> {
         let input_rate = decoder.rate();
         let input_channels = decoder.channels();
@@ -103,6 +106,7 @@ impl PreparedAudioDecoder {
                 input_rate,
                 stream_time_base,
                 pts_origin_seconds,
+                live_pts_anchor,
                 decoded_frame: Audio::empty(),
                 converted_frame: Audio::empty(),
                 converted_capacity: 0,
@@ -121,6 +125,13 @@ impl AudioTrimState {
         Self {
             target_seconds,
             reached_target: false,
+        }
+    }
+
+    fn pass_through() -> Self {
+        Self {
+            target_seconds: 0.0,
+            reached_target: true,
         }
     }
 
@@ -160,10 +171,14 @@ impl AudioTrimState {
 }
 
 fn normalized_audio_pts_seconds(decoded: &Audio, core: &AudioDecoderCore) -> Option<f64> {
-    decoded
-        .timestamp()
-        .or_else(|| decoded.pts())
-        .map(|pts| normalized_pts_seconds(pts, core.stream_time_base, core.pts_origin_seconds))
+    decoded.timestamp().or_else(|| decoded.pts()).map(|pts| {
+        if let Some(anchor) = &core.live_pts_anchor {
+            let raw_pts_seconds = pts as f64 * f64::from(core.stream_time_base);
+            anchor.normalize(raw_pts_seconds).1
+        } else {
+            normalized_pts_seconds(pts, core.stream_time_base, core.pts_origin_seconds)
+        }
+    })
 }
 
 fn normalized_pts_seconds(pts: i64, time_base: ffmpeg::Rational, pts_origin_seconds: f64) -> f64 {
@@ -517,14 +532,19 @@ impl StreamingAudioDecodeHandle {
         let context_decoder =
             ffmpeg::codec::context::Context::from_parameters(stream.parameters.clone())?;
         let decoder = context_decoder.decoder().audio()?;
+        let live_pts_anchor = demuxer.live_pts_anchor();
+        let is_live = live_pts_anchor.is_some();
         let prepared = PreparedAudioDecoder::new(
             decoder,
             output_spec,
             stream.time_base,
             pts_origin_seconds.unwrap_or_else(|| demuxer.origin_seconds()),
+            live_pts_anchor,
         )?;
         let output_spec = prepared.core.output_spec;
-        let duration_seconds = if duration_seconds > 0.0 {
+        let duration_seconds = if is_live {
+            0.0
+        } else if duration_seconds > 0.0 {
             duration_seconds
         } else if stream.duration > 0 {
             stream.duration as f64 * f64::from(stream.time_base)
@@ -766,7 +786,10 @@ fn run_streaming_audio_decoder(
                 discard_before_seconds,
             } => {
                 prepared.core.decoder.flush();
-                trim = AudioTrimState::new(discard_before_seconds);
+                trim = match discard_before_seconds {
+                    Some(target) => AudioTrimState::new(target),
+                    None => AudioTrimState::pass_through(),
+                };
                 decoder_eof = false;
                 output_blocked.store(false, Ordering::Release);
                 Ok(())

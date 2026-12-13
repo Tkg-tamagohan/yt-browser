@@ -849,6 +849,7 @@ fn audio_manifest(path: &std::path::Path) -> StreamManifest {
         original_url: "https://www.youtube.com/watch?v=test".to_string(),
         title: "manifest-test".to_string(),
         duration_seconds: 0.1,
+        is_live: false,
         format_expression: "bestaudio".to_string(),
         selected_format_id: "audio".to_string(),
         video: None,
