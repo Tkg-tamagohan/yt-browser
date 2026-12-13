@@ -2098,10 +2098,10 @@ async fn issue426_ready_prefetch_keep_open_eof_does_not_skip_track() {
     server_handle.abort();
 }
 
-/// Issue #428: `respawn_restore_properties` は `sid == "no"`（既定）のとき復元対象へ含めず、
-/// 選択中のトラック ID や `"auto"` のみ復元対象へ含めること。
+/// Issue #428: `respawn_restore_properties` と `respawn_sid_arg` は `"no"` を含め有効な `sid` を
+/// すべて復元対象へ含め、不正値（`"invalid"` や起動引数で拒否される `"0"`）を除外すること。
 #[test]
-fn issue_428_respawn_restore_properties_restores_non_default_sid_only() {
+fn issue_428_respawn_restore_properties_and_sid_arg_restore_all_valid_sids() {
     let base_snap = |sid: &str| crate::model::PlayerState {
         instance_id: 1,
         video_id: "vid00000000".to_string(),
@@ -2121,20 +2121,26 @@ fn issue_428_respawn_restore_properties_restores_non_default_sid_only() {
 
     let props_no = super::respawn_restore_properties(&base_snap("no"), false);
     assert!(
-        props_no.iter().all(|(name, _)| *name != "sid"),
-        "sid == \"no\" のときは復元プロパティに sid を含めないこと: {props_no:?}"
+        props_no.contains(&("sid", json!("no"))),
+        "extra_args に --sid=auto 等があっても自動再起動後に \"no\" を復元すること: {props_no:?}"
     );
+    assert_eq!(super::respawn_sid_arg("no").as_deref(), Some("--sid=no"));
 
     let props_track = super::respawn_restore_properties(&base_snap("2"), false);
     assert!(
         props_track.contains(&("sid", json!(2))),
         "sid == \"2\" のときは数値 2 として復元すること: {props_track:?}"
     );
+    assert_eq!(super::respawn_sid_arg("2").as_deref(), Some("--sid=2"));
 
     let props_auto = super::respawn_restore_properties(&base_snap("auto"), false);
     assert!(
         props_auto.contains(&("sid", json!("auto"))),
         "sid == \"auto\" のときは \"auto\" として復元すること: {props_auto:?}"
+    );
+    assert_eq!(
+        super::respawn_sid_arg("auto").as_deref(),
+        Some("--sid=auto")
     );
 
     let props_invalid = super::respawn_restore_properties(&base_snap("invalid"), false);
@@ -2142,6 +2148,8 @@ fn issue_428_respawn_restore_properties_restores_non_default_sid_only() {
         props_invalid.iter().all(|(name, _)| *name != "sid"),
         "不正な sid 文字列は復元対象から除外すること: {props_invalid:?}"
     );
+    assert_eq!(super::respawn_sid_arg("invalid"), None);
+    assert_eq!(super::respawn_sid_arg("0"), None);
 }
 
 /// Issue #428: 初期 `sid == "no"`、同一動画の画質変更（`Quality`）での `sid` 維持、

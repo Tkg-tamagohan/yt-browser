@@ -2122,10 +2122,33 @@ fn issue_428_initial_sid_defaults_to_no_and_configure_sid_applies_override() {
     session.configure_sid(SidSelection::Track(2));
     assert_eq!(session.property_value("sid"), Some(serde_json::json!(2)));
 
-    // load-manifest 相当（clear_subtitles = true）の切替で SidSelection::No へリセットされること
+    // 初回 load-manifest（source_url == None）では起動時 CLI の sid を保持すること
     session.stop_current_playback_for_load_and_start("load-manifest", true);
     assert_eq!(
         session.core.lock().expect("session core poisoned").sid,
+        SidSelection::Track(2),
+        "初回ロードでは起動時 sid を保持すること"
+    );
+
+    // 2 本目の load-manifest（source_url == Some）では SidSelection::No へリセットされること
+    session.stop_current_playback_for_load_and_start("load-manifest", true);
+    assert_eq!(
+        session.core.lock().expect("session core poisoned").sid,
+        SidSelection::No,
+        "2 本目以降の切替では sid を No へリセットすること"
+    );
+
+    // 初回 loadfile でも起動時 sid を保持し、別 URL への切替で No へリセットされること
+    let session2 = self::session();
+    session2.configure_sid(SidSelection::Auto);
+    session2.stop_current_playback_for_load("https://www.youtube.com/watch?v=first");
+    assert_eq!(
+        session2.core.lock().expect("session core poisoned").sid,
+        SidSelection::Auto
+    );
+    session2.stop_current_playback_for_load("https://www.youtube.com/watch?v=second");
+    assert_eq!(
+        session2.core.lock().expect("session core poisoned").sid,
         SidSelection::No
     );
 }

@@ -31,7 +31,7 @@ use events::{
     execute_sponsor_skip, should_retry_load_error, wait_for_load_error_snapshot, SponsorSkipOutcome,
 };
 #[cfg(test)]
-use lifecycle::{respawn_restore_properties, SpawnPumpGuard};
+use lifecycle::{respawn_restore_properties, respawn_sid_arg, SpawnPumpGuard};
 use state::{
     apply_sponsor_segments_if_current, ArmedQueue as PlayerArmedQueue,
     FullscreenTrackState as PlayerFullscreenTrackState, LoadRetryState as PlayerLoadRetryState,

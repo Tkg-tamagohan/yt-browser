@@ -62,12 +62,24 @@ pub(super) fn respawn_restore_properties(
     if was_fullscreen {
         props.push(("fullscreen", json!(true)));
     }
-    if snap.sid != "no" {
-        if let Some(val) = parse_sid(&snap.sid) {
-            props.push(("sid", val));
-        }
+    if let Some(val) = parse_sid(&snap.sid) {
+        props.push(("sid", val));
     }
     props
+}
+
+/// 自動再起動（`respawn`）時の起動引数末尾へ付与する `--sid=` 引数を構築する。
+/// `extra_args` より後段へ配置することで、`ytb-player` のロード完了後復元と
+/// 外部 `mpv` の `extra_args` 上書き抑止（`"no"` 復元含む）を両立する。
+pub(super) fn respawn_sid_arg(sid: &str) -> Option<String> {
+    match sid {
+        "no" | "auto" => Some(format!("--sid={sid}")),
+        _ => sid
+            .parse::<u64>()
+            .ok()
+            .filter(|&id| id > 0)
+            .map(|id| format!("--sid={id}")),
+    }
 }
 
 impl MpvPlayer {
@@ -277,7 +289,10 @@ impl MpvPlayer {
         if let Some(ref path) = log_file {
             prepare_mpv_log_file(path);
         }
-        let args = mpv_args(&opts, &self.socket_path, log_file);
+        let mut args = mpv_args(&opts, &self.socket_path, log_file);
+        if let Some(sid_arg) = respawn_sid_arg(&snap.sid) {
+            args.push(sid_arg);
+        }
 
         let (child, ipc, ev_rx) = launch(
             &opts.worker_program,
