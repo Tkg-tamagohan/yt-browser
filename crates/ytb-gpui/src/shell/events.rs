@@ -293,9 +293,10 @@ impl ShellView {
                         cx.notify();
                     } else if ev.key == ytb_core::yt::SETTING_QUALITY_FORMAT {
                         if self.custom_quality_format.is_none() {
-                            if let Some(cf) =
-                                crate::logic::format::resolve_saved_custom_quality(None, Some(&ev.value))
-                            {
+                            if let Some(cf) = crate::logic::format::resolve_saved_custom_quality(
+                                None,
+                                Some(&ev.value),
+                            ) {
                                 self.custom_quality_event_seen = true;
                                 self.custom_quality_req = self.custom_quality_req.wrapping_add(1);
                                 self.custom_quality_format = Some(cf);

@@ -4,16 +4,22 @@
 //! トリガーのみ各カード・ツールバー内へ配置し、展開パネルは `ShellView::render` ルート直下へ
 //! 画面端クランプ付き `.absolute()` で描画する。
 
-use gpui::{div, prelude::*, px, AnyElement, App, ClickEvent, IntoElement, MouseButton, SharedString, Window};
+use gpui::{
+    div, prelude::*, px, AnyElement, App, ClickEvent, IntoElement, MouseButton, SharedString,
+    Window,
+};
 
 use crate::logic::context_menu::{context_menu_max_height, context_menu_pos_with_size};
 use crate::theme::Theme;
+
+/// プルダウン選択肢クリック時のコールバック型。
+pub type DropdownSelectCb = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
 /// プルダウンメニューの 1 選択肢。
 pub struct DropdownOption {
     pub label: SharedString,
     pub selected: bool,
-    pub on_select: Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
+    pub on_select: DropdownSelectCb,
 }
 
 /// プルダウントリガーボタンを構築する。

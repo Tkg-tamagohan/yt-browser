@@ -140,6 +140,14 @@ impl ShellView {
         cx.notify();
     }
 
+    /// 同一動画の独立チャットポップアップ窓が現在開いているか返す。
+    pub(super) fn has_open_chat_popup(&self, video_id: &str) -> bool {
+        self.chat_popups
+            .lock()
+            .ok()
+            .is_some_and(|map| map.contains_key(video_id))
+    }
+
     /// 埋め込みパネルから独立ポップアップ窓 `/chat` へ切り替える。
     /// 既存窓があれば前面化のみ行い、新規作成時は先に `POPUP_CONSUMER` を登録してから
     /// パネルを閉じて `panel:<id>` を解放する（共有ポーラーを途切れさせない）。
@@ -342,6 +350,7 @@ impl ShellView {
                         }
                         // POPUP_CONSUMER 登録後にパネルを閉じ panel:<id> を解放する
                         view.close_embedded_panel_after_popup(instance_id, &vid_for_task, cx);
+                        cx.notify();
                     }
                     Err(e) => {
                         // 窓作成に失敗した場合は登録済みリソースを対称ロールバックする

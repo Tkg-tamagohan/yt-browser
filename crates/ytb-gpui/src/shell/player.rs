@@ -21,8 +21,8 @@ use crate::logic::ab::AbState;
 use crate::logic::deeplink::parse_time_param_from_str;
 use crate::logic::desc::{parse_description, DescSegment};
 use crate::logic::format::{
-    fmt_duration, link_copy_text, quality_label, sanitize_media_title,
-    selected_audio_device_label, selected_sub_label, SPEED_PRESETS,
+    fmt_duration, link_copy_text, quality_label, sanitize_media_title, selected_audio_device_label,
+    selected_sub_label, SPEED_PRESETS,
 };
 use crate::logic::pip_tile::{pip_tile_monitor, plan_tile_geometries};
 use crate::logic::playback_error::PLAYBACK_ERROR_TOAST_DURATION;
@@ -1187,8 +1187,10 @@ impl ShellView {
         let vid_for_ab = st.video_id.clone();
         let vid_for_bm = st.video_id.clone();
         let vid_for_chat = st.video_id.clone();
+        let vid_for_popout = st.video_id.clone();
         let pos_for_bm = st.position;
         let chat_open = self.is_chat_panel_open(instance_id, &st.video_id);
+        let chat_popup_open = self.has_open_chat_popup(&st.video_id);
 
         let extra_actions_row = div()
             .flex()
@@ -1212,20 +1214,6 @@ impl ShellView {
                         .unwrap_or(None);
                     this.open_queue_panel_for_key(target_key, cx);
                     cx.notify();
-                }),
-            ))
-            .child(button(
-                SharedString::from(format!("p-{instance_id}-loop")),
-                t(lang, loop_mode.label_key()),
-                if loop_mode != LoopMode::None {
-                    ButtonVariant::Primary
-                } else {
-                    ButtonVariant::Default
-                },
-                false,
-                theme,
-                cx.listener(move |this, _, _, cx| {
-                    this.cycle_player_loop(instance_id, cx);
                 }),
             ))
             .child(button(
@@ -1309,6 +1297,7 @@ impl ShellView {
                     .gap_2()
                     .child(
                         div()
+                            .flex_1()
                             .flex()
                             .flex_col()
                             .min_w_0()
@@ -1335,8 +1324,23 @@ impl ShellView {
                     .child(
                         div()
                             .flex()
+                            .flex_shrink_0()
                             .items_center()
                             .gap_1p5()
+                            .child(button(
+                                SharedString::from(format!("p-{instance_id}-loop")),
+                                t(lang, loop_mode.label_key()),
+                                if loop_mode != LoopMode::None {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Default
+                                },
+                                false,
+                                theme,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.cycle_player_loop(instance_id, cx);
+                                }),
+                            ))
                             .when(can_subscribe || is_subscribed || entry.subscribing, |el| {
                                 let label = if entry.subscribing {
                                     t(lang, "player.channel.subscribing")
@@ -1397,6 +1401,20 @@ impl ShellView {
                                 PlayerAction::Pause { value: pause_next },
                                 cx,
                             );
+                        }),
+                    ))
+                    .child(button(
+                        SharedString::from(format!("p-{instance_id}-chat-popout")),
+                        t(lang, "player.chatPopout"),
+                        if chat_popup_open {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Default
+                        },
+                        false,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.open_chat_popup(instance_id, vid_for_popout.clone(), cx);
                         }),
                     ))
                     .child(button(

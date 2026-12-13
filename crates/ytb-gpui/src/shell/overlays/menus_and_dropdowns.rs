@@ -237,7 +237,10 @@ impl ShellView {
         }
     }
 
-    pub(in crate::shell) fn close_play_dropdown_if_instance_missing(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn close_play_dropdown_if_instance_missing(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) {
         if self
             .play_dropdown
             .is_some_and(|d| !self.cards.contains_key(&d.instance_id))

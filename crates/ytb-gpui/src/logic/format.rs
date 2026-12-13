@@ -369,7 +369,10 @@ mod tests {
             selected_sub_label(Language::Ja, "", &tracks),
             t(Language::Ja, "player.subtitle.auto")
         );
-        assert_eq!(selected_sub_label(Language::Ja, "1", &tracks), "日本語 (ja)");
+        assert_eq!(
+            selected_sub_label(Language::Ja, "1", &tracks),
+            "日本語 (ja)"
+        );
         assert_eq!(selected_sub_label(Language::Ja, "2", &tracks), "en");
         assert_eq!(selected_sub_label(Language::Ja, "99", &tracks), "#99");
 
@@ -407,7 +410,10 @@ mod tests {
 
         // カスタム画質解決（優先順位と後方互換）
         assert_eq!(
-            resolve_saved_custom_quality(Some("  bv*[height<=1440]+ba  "), Some(QUALITY_PRESETS[0].format)),
+            resolve_saved_custom_quality(
+                Some("  bv*[height<=1440]+ba  "),
+                Some(QUALITY_PRESETS[0].format)
+            ),
             Some("bv*[height<=1440]+ba".to_string())
         );
         assert_eq!(

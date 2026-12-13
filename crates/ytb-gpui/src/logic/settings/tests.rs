@@ -724,8 +724,14 @@ fn st_16_quality_custom_format_persistence_and_backcompat() {
     let mut switched = parsed_legacy.clone();
     switched.selected = QUALITY_PRESETS[0].format.to_string();
     let switch_plan = build_save_plan(&parsed_legacy, &switched);
-    assert!(switch_plan.ops.iter().any(|op| op.db_key == "quality.format" && op.write_value == QUALITY_PRESETS[0].format));
-    assert!(switch_plan.ops.iter().any(|op| op.db_key == "quality.custom_format" && op.write_value == custom_expr));
+    assert!(switch_plan
+        .ops
+        .iter()
+        .any(|op| op.db_key == "quality.format" && op.write_value == QUALITY_PRESETS[0].format));
+    assert!(switch_plan
+        .ops
+        .iter()
+        .any(|op| op.db_key == "quality.custom_format" && op.write_value == custom_expr));
 
     // 3. quality.format がプリセットでも quality.custom_format があれば custom_format に復元される
     let mut with_saved_custom = HashMap::new();

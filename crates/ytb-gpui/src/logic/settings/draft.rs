@@ -269,9 +269,7 @@ pub fn parse_settings_form_state(values: &HashMap<String, Option<String>>) -> Se
 /// 1 件の DB 書込操作とコミット後のスナップショット反映内容。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommittedField {
-    Quality {
-        selected: String,
-    },
+    Quality { selected: String },
     QualityCustomFormat(String),
     SponsorActions(BTreeMap<String, String>),
     SponsorShowSegments(bool),
