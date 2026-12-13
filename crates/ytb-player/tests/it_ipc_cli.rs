@@ -323,6 +323,127 @@ async fn p1_ipc_keep_open_no_emits_end_file_eof() {
 }
 
 #[tokio::test]
+async fn p1_ipc_keep_open_no_concurrent_load_after_eof_preserves_event_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let audio = temp.path().join("sine.wav");
+    generate_sine(&audio);
+    let endpoint = ipc_endpoint(temp.path(), "phase1-keep-open-no-concurrent");
+    let mut child = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_ytb-player"))
+            .arg("--idle=yes")
+            .arg(format!("--input-ipc-server={}", endpoint.to_string_lossy()))
+            .arg("--keep-open=no")
+            .arg("--volume=100")
+            .env("YTB_PLAYER_AUDIO", "null")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("ytb-player を起動できること"),
+    );
+    let stream = connect_ipc(&endpoint).await;
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut reader = BufReader::new(reader);
+    let mut events = Vec::new();
+
+    send_command(
+        &mut writer,
+        json!({"command":["observe_property",101,"eof-reached"],"request_id":1}),
+    )
+    .await;
+    assert_eq!(
+        wait_response(&mut reader, &mut events, 1).await["error"],
+        "success"
+    );
+
+    send_command(
+        &mut writer,
+        json!({"command":["loadfile",audio.to_string_lossy(),"replace",-1,{"start":"0"}],"request_id":2}),
+    )
+    .await;
+    assert_eq!(
+        wait_response(&mut reader, &mut events, 2).await["error"],
+        "success"
+    );
+    wait_event(&mut reader, &mut events, |value| {
+        value.get("event").and_then(Value::as_str) == Some("file-loaded")
+    })
+    .await;
+
+    // eof-reached=true 受信直後に end-file("eof") を待たず次ファイルを並行 loadfile する
+    wait_event(
+        &mut reader,
+        &mut events,
+        property_event("eof-reached", json!(true)),
+    )
+    .await;
+    events.clear();
+
+    send_command(
+        &mut writer,
+        json!({"command":["loadfile",audio.to_string_lossy(),"replace",-1,{"start":"0"}],"request_id":3}),
+    )
+    .await;
+    assert_eq!(
+        wait_response(&mut reader, &mut events, 3).await["error"],
+        "success"
+    );
+
+    // 2 本目の file-loaded まで全ライフサイクルイベントを順番通り収集する
+    let mut lifecycle = Vec::new();
+    for ev in events.drain(..) {
+        if let Some(name) = ev.get("event").and_then(Value::as_str) {
+            if matches!(name, "end-file" | "start-file" | "file-loaded") {
+                lifecycle.push(ev);
+            }
+        }
+    }
+    let has_loaded = |list: &[Value]| {
+        list.iter()
+            .any(|v| v.get("event").and_then(Value::as_str) == Some("file-loaded"))
+    };
+    while !has_loaded(&lifecycle) {
+        let ev = wait_event(&mut reader, &mut events, |value| {
+            matches!(
+                value.get("event").and_then(Value::as_str),
+                Some("end-file" | "start-file" | "file-loaded")
+            )
+        })
+        .await;
+        lifecycle.push(ev);
+    }
+
+    let names: Vec<&str> = lifecycle
+        .iter()
+        .filter_map(|v| v.get("event").and_then(Value::as_str))
+        .collect();
+    assert_eq!(
+        names,
+        vec!["end-file", "start-file", "file-loaded"],
+        "並行 loadfile 時も end-file -> start-file -> file-loaded の順で 1 回ずつ送出されること: {lifecycle:?}"
+    );
+    let end_reason = lifecycle[0]["reason"].as_str().unwrap_or("");
+    assert!(
+        matches!(end_reason, "eof" | "stop"),
+        "先行 end-file は eof または stop であること: {lifecycle:?}"
+    );
+
+    send_command(&mut writer, json!({"command":["quit"],"request_id":4})).await;
+    assert_eq!(
+        wait_response(&mut reader, &mut events, 4).await["error"],
+        "success"
+    );
+    for _ in 0..100 {
+        if let Ok(Some(_)) = child.0.try_wait() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = child.0.kill();
+    panic!("quit 後も ytb-player が終了しません");
+}
+
+#[tokio::test]
 async fn p5_ipc_002_quit_without_waiting_for_response_still_shuts_down() {
     let temp = tempfile::tempdir().unwrap();
     let endpoint = ipc_endpoint(temp.path(), "phase1-test");

@@ -553,10 +553,15 @@ impl PlayerSession {
                 .name("ytb-eof-unload".to_string())
                 .spawn(move || {
                     if session
-                        .stop_current_playback_matching(true, Some(generation), None, false)
+                        .stop_current_playback_matching_with_events(
+                            true,
+                            Some(generation),
+                            None,
+                            false,
+                            |_had_media| vec![SessionEvent::Broadcast(end_file_event("eof"))],
+                        )
                         .is_some()
                     {
-                        session.emit_events(vec![SessionEvent::Broadcast(end_file_event("eof"))]);
                         session.notify_state_change();
                     }
                 });
@@ -694,9 +699,31 @@ impl PlayerSession {
             .expect("generation を限定しない停止は必ず実行できる")
     }
 
+    #[cfg(test)]
     pub(super) fn stop_current_playback_for_load(&self, url: &str) -> (bool, u64) {
         self.stop_current_playback_matching(true, None, Some(url), true)
             .expect("generation を限定しない停止は必ず実行できる")
+    }
+
+    pub(super) fn stop_current_playback_for_load_and_start(
+        &self,
+        url: &str,
+        clear_subtitles: bool,
+    ) -> (bool, u64) {
+        let _operation = self
+            .playback_operation
+            .lock()
+            .expect("playback operation poisoned");
+        let (had_media, generation) = self
+            .stop_current_playback_locked(true, None, Some(url), true, clear_subtitles)
+            .expect("generation を限定しない停止は必ず実行できる");
+        let mut events = Vec::new();
+        if had_media {
+            events.push(SessionEvent::Broadcast(end_file_event("stop")));
+        }
+        events.push(SessionEvent::Broadcast(simple_event("start-file")));
+        self.emit_events(events);
+        (had_media, generation)
     }
 
     pub(super) fn stop_current_playback_matching(
@@ -706,10 +733,49 @@ impl PlayerSession {
         new_source_url: Option<&str>,
         overlap_teardown: bool,
     ) -> Option<(bool, u64)> {
+        self.stop_current_playback_matching_with_events(
+            advance_generation,
+            expected_generation,
+            new_source_url,
+            overlap_teardown,
+            |_| Vec::new(),
+        )
+    }
+
+    pub(super) fn stop_current_playback_matching_with_events(
+        &self,
+        advance_generation: bool,
+        expected_generation: Option<u64>,
+        new_source_url: Option<&str>,
+        overlap_teardown: bool,
+        build_events: impl FnOnce(bool) -> Vec<SessionEvent>,
+    ) -> Option<(bool, u64)> {
         let _operation = self
             .playback_operation
             .lock()
             .expect("playback operation poisoned");
+        let result = self.stop_current_playback_locked(
+            advance_generation,
+            expected_generation,
+            new_source_url,
+            overlap_teardown,
+            false,
+        )?;
+        let extra_events = build_events(result.0);
+        if !extra_events.is_empty() {
+            self.emit_events(extra_events);
+        }
+        Some(result)
+    }
+
+    fn stop_current_playback_locked(
+        &self,
+        advance_generation: bool,
+        expected_generation: Option<u64>,
+        new_source_url: Option<&str>,
+        overlap_teardown: bool,
+        clear_subtitles: bool,
+    ) -> Option<(bool, u64)> {
         let (playback, mut handle, streaming_audio, video, generation, stopped_cache_state) = {
             let mut core = self.core.lock().expect("session core poisoned");
             if expected_generation.is_some_and(|expected| core.generation != expected) {
@@ -728,6 +794,10 @@ impl PlayerSession {
                     core.subtitles.clear();
                     core.sid = SidSelection::Auto;
                 }
+            }
+            if clear_subtitles {
+                core.subtitles.clear();
+                core.sid = SidSelection::Auto;
             }
             if advance_generation {
                 core.generation += 1;
@@ -872,11 +942,12 @@ impl PlayerSession {
     }
 
     pub(super) fn fail_active_stream(self: &Arc<Self>, generation: u64) {
-        if self
-            .stop_current_playback_matching(true, Some(generation), None, false)
-            .is_some()
-        {
-            self.emit_events(vec![SessionEvent::Broadcast(end_file_event("error"))]);
-        }
+        let _ = self.stop_current_playback_matching_with_events(
+            true,
+            Some(generation),
+            None,
+            false,
+            |_| vec![SessionEvent::Broadcast(end_file_event("error"))],
+        );
     }
 }

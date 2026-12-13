@@ -66,9 +66,10 @@ impl TerminalTracker {
             self.stale_eof_state.store(STALE_EOF_NONE, Ordering::SeqCst);
             false
         } else {
-            self.pending_replaces.fetch_add(1, Ordering::SeqCst);
-            self.stale_eof_state
-                .store(STALE_EOF_ARMED, Ordering::SeqCst);
+            let prev_stale = self.stale_eof_state.swap(STALE_EOF_ARMED, Ordering::SeqCst);
+            if prev_stale != STALE_EOF_CONSUMED {
+                self.pending_replaces.fetch_add(1, Ordering::SeqCst);
+            }
             true
         }
     }
@@ -87,13 +88,15 @@ impl TerminalTracker {
             self.stale_eof_state.store(STALE_EOF_NONE, Ordering::SeqCst);
             false
         } else {
-            self.pending_replaces.fetch_add(1, Ordering::SeqCst);
             let next_stale = if was_eof {
                 STALE_EOF_ARMED
             } else {
                 STALE_EOF_NONE
             };
-            self.stale_eof_state.store(next_stale, Ordering::SeqCst);
+            let prev_stale = self.stale_eof_state.swap(next_stale, Ordering::SeqCst);
+            if prev_stale != STALE_EOF_CONSUMED {
+                self.pending_replaces.fetch_add(1, Ordering::SeqCst);
+            }
             true
         }
     }
@@ -491,6 +494,25 @@ mod tests {
         assert!(t.on_eof());
         assert!(!t.on_end_file("eof"));
         assert!(!t.prepare_replace_from_kept_open_eof());
+        assert!(t.on_end_file("error"));
+        assert!(!t.completed());
+    }
+
+    /// 多層防御: `STALE_EOF_CONSUMED` 状態中に手動切替や画質変更で `prepare_replace()` が
+    /// 呼ばれたとき、未精算の置換予約 1 件を流用して `pending_replaces` のリークを防ぎ、
+    /// 2 曲目中断の `end-file("stop")` 後に続く 3 曲目の `end-file("error")` を受理できることを検証する。
+    #[test]
+    fn prepare_replace_during_stale_eof_consumed_reuses_pending_replace() {
+        let t = TerminalTracker::default();
+        assert!(t.on_eof());
+        assert!(t.prepare_replace_from_kept_open_eof());
+        // 1 曲目の実アンロード end-file("eof") で STALE_EOF_CONSUMED へ遷移
+        assert!(!t.on_end_file("eof"));
+        // 2 曲目の file-loaded 前に手動切替／画質変更で prepare_replace() が呼ばれる
+        assert!(t.prepare_replace());
+        // 2 曲目中断の end-file("stop") は流用した置換予約 1 件で吸収される
+        assert!(!t.on_end_file("stop"));
+        // 3 曲目のロード失敗 end-file("error") はリークした予約に飲み込まれず受理される
         assert!(t.on_end_file("error"));
         assert!(!t.completed());
     }
