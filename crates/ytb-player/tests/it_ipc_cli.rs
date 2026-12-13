@@ -629,10 +629,10 @@ where
     assert_eq!(tracks[1]["lang"], "ja");
     assert_eq!(tracks[2]["id"], 3);
     assert_eq!(tracks[2]["lang"], "en");
-    assert_eq!(tracks[0]["selected"], true);
+    assert_eq!(tracks[0]["selected"], false);
     assert_eq!(
         get_property(&mut reader, &mut writer, &mut events, 5, "sid").await,
-        "auto"
+        "no"
     );
 
     send_command(
@@ -655,6 +655,7 @@ where
         "invalid parameter"
     );
 
+    set_property(&mut reader, &mut writer, &mut events, 101, "sid", json!(1)).await;
     let en_png = screenshot_dir.join("en.png");
     screenshot_once(&mut reader, &mut writer, &mut events, 100, &en_png).await;
 
@@ -1177,6 +1178,195 @@ async fn p9f_manifest_002_rejects_file_scheme_and_control_character_headers() {
     }
     send_command(&mut writer, json!({"command":["quit"],"request_id":112})).await;
     let response = wait_response(&mut reader, &mut events, 112).await;
+    assert_eq!(response["error"], "success");
+    assert_child_exits(&mut child);
+}
+
+#[tokio::test]
+async fn issue_428_default_sid_no_and_video_switch_reset_vs_same_url_preserve() {
+    let temp = tempfile::tempdir().unwrap();
+    let media = temp.path().join("black.mp4");
+    generate_black_mp4(&media);
+    let media_bytes = std::fs::read(&media).unwrap();
+    let vtt_en = b"WEBVTT\n\n00:00:00.000 --> 00:00:01.200\nEN\n".to_vec();
+    let vtt_ja = b"WEBVTT\n\n00:00:00.000 --> 00:00:01.200\nJA\n".to_vec();
+    let server = StaticHttpServer::start(vec![
+        ("/video1.mp4".to_string(), media_bytes.clone(), "video/mp4"),
+        ("/video2.mp4".to_string(), media_bytes, "video/mp4"),
+        ("/en.vtt".to_string(), vtt_en, "text/vtt"),
+        ("/ja.vtt".to_string(), vtt_ja, "text/vtt"),
+    ]);
+    let manifest1 = json!({
+        "title": "video1",
+        "duration_seconds": 1.2,
+        "video": { "url": server.url("/video1.mp4"), "headers": {} },
+        "subtitles": [
+            { "language": "en", "extension": "vtt", "url": server.url("/en.vtt"), "automatic": false },
+            { "language": "ja", "extension": "vtt", "url": server.url("/ja.vtt"), "automatic": false }
+        ]
+    });
+    let manifest2 = json!({
+        "title": "video2",
+        "duration_seconds": 1.2,
+        "video": { "url": server.url("/video2.mp4"), "headers": {} },
+        "subtitles": [
+            { "language": "en", "extension": "vtt", "url": server.url("/en.vtt"), "automatic": false }
+        ]
+    });
+
+    let endpoint = endpoint(temp.path(), "issue-428-sid-default-and-reset");
+    let mut child = spawn_player(&endpoint, &["--sid=no".to_string()]);
+    let stream = connect_ipc(&endpoint).await;
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut reader = BufReader::new(reader);
+    let mut events = Vec::new();
+
+    // 1. 再生開始直後は sid == "no" かつ全字幕トラックが非選択であること
+    send_command(
+        &mut writer,
+        json!({"command":["load-manifest", manifest1, "replace"],"request_id":1}),
+    )
+    .await;
+    assert_eq!(
+        wait_response(&mut reader, &mut events, 1).await["error"],
+        "success"
+    );
+    wait_event_named(
+        &mut reader,
+        &mut events,
+        "file-loaded",
+        100,
+        Duration::from_secs(5),
+    )
+    .await;
+
+    assert_eq!(
+        get_property(&mut reader, &mut writer, &mut events, 2, "sid").await,
+        "no"
+    );
+    let tracks = get_property(&mut reader, &mut writer, &mut events, 3, "track-list").await;
+    let tracks = tracks.as_array().expect("track-list は配列");
+    assert_eq!(tracks.len(), 2);
+    assert!(
+        tracks.iter().all(|t| t["selected"] == false),
+        "既定 sid=no では全字幕トラックが非選択であること: {tracks:?}"
+    );
+
+    // 2. 字幕トラック 2 を選択後、別動画の load-manifest で "no" へリセットされること
+    set_property(&mut reader, &mut writer, &mut events, 4, "sid", json!(2)).await;
+    assert_eq!(
+        get_property(&mut reader, &mut writer, &mut events, 5, "sid").await,
+        2
+    );
+
+    send_command(
+        &mut writer,
+        json!({"command":["load-manifest", manifest2, "replace"],"request_id":6}),
+    )
+    .await;
+    assert_eq!(
+        wait_response(&mut reader, &mut events, 6).await["error"],
+        "success"
+    );
+    wait_event_named(
+        &mut reader,
+        &mut events,
+        "file-loaded",
+        100,
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(
+        get_property(&mut reader, &mut writer, &mut events, 7, "sid").await,
+        "no",
+        "別動画への load-manifest 切替後は sid が \"no\" にリセットされること"
+    );
+
+    // 3. loadfile 経路: 同一 URL 再ロードでは sid を維持し、別 URL 切替では "no" へリセットすること
+    let url1 = server.url("/video1.mp4");
+    let url2 = server.url("/video2.mp4");
+    send_command(
+        &mut writer,
+        json!({"command":["loadfile", url1, "replace"],"request_id":8}),
+    )
+    .await;
+    assert_eq!(
+        wait_response(&mut reader, &mut events, 8).await["error"],
+        "success"
+    );
+    wait_event_named(
+        &mut reader,
+        &mut events,
+        "file-loaded",
+        100,
+        Duration::from_secs(5),
+    )
+    .await;
+
+    set_property(
+        &mut reader,
+        &mut writer,
+        &mut events,
+        9,
+        "sid",
+        json!("auto"),
+    )
+    .await;
+    assert_eq!(
+        get_property(&mut reader, &mut writer, &mut events, 10, "sid").await,
+        "auto"
+    );
+
+    // 同一 URL 再ロード（画質変更リロード相当）では sid を維持する
+    send_command(
+        &mut writer,
+        json!({"command":["loadfile", url1, "replace"],"request_id":11}),
+    )
+    .await;
+    assert_eq!(
+        wait_response(&mut reader, &mut events, 11).await["error"],
+        "success"
+    );
+    wait_event_named(
+        &mut reader,
+        &mut events,
+        "file-loaded",
+        100,
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(
+        get_property(&mut reader, &mut writer, &mut events, 12, "sid").await,
+        "auto",
+        "同一 URL の再ロードでは sid を維持すること"
+    );
+
+    // 別 URL への切替では "no" へリセットする
+    send_command(
+        &mut writer,
+        json!({"command":["loadfile", url2, "replace"],"request_id":13}),
+    )
+    .await;
+    assert_eq!(
+        wait_response(&mut reader, &mut events, 13).await["error"],
+        "success"
+    );
+    wait_event_named(
+        &mut reader,
+        &mut events,
+        "file-loaded",
+        100,
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(
+        get_property(&mut reader, &mut writer, &mut events, 14, "sid").await,
+        "no",
+        "別 URL への loadfile 切替では sid が \"no\" へリセットされること"
+    );
+
+    send_command(&mut writer, json!({"command":["quit"],"request_id":15})).await;
+    let response = wait_response(&mut reader, &mut events, 15).await;
     assert_eq!(response["error"], "success");
     assert_child_exits(&mut child);
 }

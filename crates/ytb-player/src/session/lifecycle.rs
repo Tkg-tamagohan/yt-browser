@@ -291,8 +291,8 @@ impl PlayerSession {
                 SidSelection::Track(id) if core.subtitles.iter().any(|track| track.id == id) => {
                     previous_sid
                 }
-                SidSelection::No => SidSelection::No,
-                _ => SidSelection::Auto,
+                SidSelection::Auto => SidSelection::Auto,
+                SidSelection::No | SidSelection::Track(_) => SidSelection::No,
             };
             core.last_time_pos = None;
             core.last_frame_drop_count = core
@@ -792,12 +792,12 @@ impl PlayerSession {
                 core.ab_loop_b = None;
                 if !same_source {
                     core.subtitles.clear();
-                    core.sid = SidSelection::Auto;
+                    core.sid = SidSelection::No;
                 }
             }
             if clear_subtitles {
                 core.subtitles.clear();
-                core.sid = SidSelection::Auto;
+                core.sid = SidSelection::No;
             }
             if advance_generation {
                 core.generation += 1;

@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use crate::hdr::ToneMapping;
 use crate::model::HwDecodeMode;
+use crate::session::SidSelection;
 use crate::window::parse_geometry;
 use crate::ytdl::YtdlOptions;
 
@@ -35,6 +36,7 @@ pub struct PlayerOptions {
     pub demuxer_max_bytes: Option<u64>,
     pub demuxer_max_back_bytes: Option<u64>,
     pub wheel_volume_delta: f64,
+    pub sid: SidSelection,
     pub log_file: Option<PathBuf>,
     pub ytdl_options: YtdlOptions,
 }
@@ -80,6 +82,7 @@ pub fn parse_args(args: &[String]) -> Result<CliMode, String> {
     let mut demuxer_max_bytes = None;
     let mut demuxer_max_back_bytes = None;
     let mut wheel_volume_delta = 5.0;
+    let mut sid = SidSelection::No;
     let mut log_file = None;
     let mut ytdl_enabled = false;
     let mut ytdl_format = String::new();
@@ -153,6 +156,11 @@ pub fn parse_args(args: &[String]) -> Result<CliMode, String> {
                 return Err(format!("invalid --hwdec value: {value}"));
             };
             hwdec = parsed;
+        } else if let Some(value) = arg.strip_prefix("--sid=") {
+            let Some(parsed) = SidSelection::parse(value) else {
+                return Err(format!("invalid --sid value: {value}"));
+            };
+            sid = parsed;
         } else if let Some(value) = arg.strip_prefix("--stream-lavf-o-append=") {
             for entry in split_mpv_csv(value) {
                 if let Some((name, option_value)) = entry.split_once('=') {
@@ -191,6 +199,7 @@ pub fn parse_args(args: &[String]) -> Result<CliMode, String> {
         demuxer_max_bytes,
         demuxer_max_back_bytes,
         wheel_volume_delta,
+        sid,
         log_file,
         ytdl_options: YtdlOptions {
             enabled: ytdl_enabled,
@@ -469,5 +478,55 @@ mod tests {
         );
         assert_eq!(redact_cli_argument_value("--idle=yes"), "--idle=<redacted>");
         assert_eq!(redact_cli_argument_value("--idle"), "--idle");
+    }
+
+    #[test]
+    fn cli_sid_defaults_to_no_and_parses_supported_values() {
+        let CliMode::Player(default_opts) =
+            parse_args(&["ytb-player".to_string(), "--input-ipc-server=x".to_string()]).unwrap()
+        else {
+            panic!("player mode になること");
+        };
+        assert_eq!(default_opts.sid, SidSelection::No);
+
+        for (arg, expected) in [
+            ("--sid=no", SidSelection::No),
+            ("--sid=auto", SidSelection::Auto),
+            ("--sid=2", SidSelection::Track(2)),
+        ] {
+            let CliMode::Player(opts) = parse_args(&[
+                "ytb-player".to_string(),
+                "--input-ipc-server=x".to_string(),
+                arg.to_string(),
+            ])
+            .unwrap() else {
+                panic!("player mode になること");
+            };
+            assert_eq!(opts.sid, expected);
+        }
+
+        // 複数指定時は後勝ち上書きされること
+        let CliMode::Player(overridden) = parse_args(&[
+            "ytb-player".to_string(),
+            "--input-ipc-server=x".to_string(),
+            "--sid=no".to_string(),
+            "--sid=auto".to_string(),
+        ])
+        .unwrap() else {
+            panic!("player mode になること");
+        };
+        assert_eq!(overridden.sid, SidSelection::Auto);
+
+        for invalid in ["--sid=0", "--sid=invalid", "--sid="] {
+            assert!(
+                parse_args(&[
+                    "ytb-player".to_string(),
+                    "--input-ipc-server=x".to_string(),
+                    invalid.to_string(),
+                ])
+                .is_err(),
+                "{invalid} はエラーになること"
+            );
+        }
     }
 }

@@ -1092,7 +1092,7 @@ fn p5_sid_001_same_source_load_preserves_sid_and_other_source_resets_it() {
     session.stop_current_playback_for_load("https://www.youtube.com/watch?v=other");
     assert_eq!(
         session.core.lock().expect("session core poisoned").sid,
-        SidSelection::Auto
+        SidSelection::No
     );
 }
 
@@ -2102,4 +2102,30 @@ fn observable_property_all_roundtrip_and_uniqueness() {
     assert_eq!(seen_variants.len(), ObservableProperty::ALL.len());
     assert_eq!(seen_names.len(), ObservableProperty::ALL.len());
     assert_eq!(ObservableProperty::from_name("unknown-property"), None);
+}
+
+#[test]
+fn issue_428_initial_sid_defaults_to_no_and_configure_sid_applies_override() {
+    let session = session();
+    assert_eq!(
+        session.property_value("sid"),
+        Some(Value::String("no".to_string())),
+        "PlayerSession の初期 sid は \"no\" であること"
+    );
+
+    session.configure_sid(SidSelection::Auto);
+    assert_eq!(
+        session.property_value("sid"),
+        Some(Value::String("auto".to_string()))
+    );
+
+    session.configure_sid(SidSelection::Track(2));
+    assert_eq!(session.property_value("sid"), Some(serde_json::json!(2)));
+
+    // load-manifest 相当（clear_subtitles = true）の切替で SidSelection::No へリセットされること
+    session.stop_current_playback_for_load_and_start("load-manifest", true);
+    assert_eq!(
+        session.core.lock().expect("session core poisoned").sid,
+        SidSelection::No
+    );
 }

@@ -3,7 +3,9 @@ use super::state::{ArmedQueue, FullscreenTrackState, LoadRetryState, SponsorStat
 use super::{EventPumpFn, LoadMeasureKind, MpvPlayer, OBSERVED_PROPERTIES, QUIT_GRACE};
 use crate::model::{PlayStatus, PlayerState};
 use crate::mpv::error_diag::YtdlErrorBuffer;
-use crate::mpv::player_args::{log_file_path, mpv_args, prepare_mpv_log_file, SpawnOptions};
+use crate::mpv::player_args::{
+    log_file_path, mpv_args, parse_sid, prepare_mpv_log_file, SpawnOptions,
+};
 use crate::mpv::prefetch::{PrefetchContext, PrefetchController, PrefetchResolverHook};
 use crate::mpv::spawn::{ipc_endpoint, launch, loadfile_replace};
 use crate::mpv::terminal::TerminalTracker;
@@ -59,6 +61,11 @@ pub(super) fn respawn_restore_properties(
     ];
     if was_fullscreen {
         props.push(("fullscreen", json!(true)));
+    }
+    if snap.sid != "no" {
+        if let Some(val) = parse_sid(&snap.sid) {
+            props.push(("sid", val));
+        }
     }
     props
 }
@@ -150,9 +157,9 @@ impl MpvPlayer {
                 format: opts.ytdl_format.clone(),
                 // 起動直後は mpv 既定。監視経由で実値へ追従する
                 audio_device: "auto".to_string(),
-                // 字幕は track-list 未到着の間は空・自動選択として扱う（FR-40）
+                // 字幕は再生開始時は既定オフ（--sid=no）。監視経由で実値へ追従する（Issue #428）
                 sub_tracks: Vec::new(),
-                sid: "auto".to_string(),
+                sid: "no".to_string(),
             }),
             state_dirty: Arc::new(tokio::sync::Notify::new()),
             ended_tx,
@@ -442,7 +449,7 @@ impl MpvPlayer {
                 format: default_fmt.clone(),
                 audio_device: "auto".to_string(),
                 sub_tracks: Vec::new(),
-                sid: "auto".to_string(),
+                sid: "no".to_string(),
             }),
             state_dirty: Arc::new(tokio::sync::Notify::new()),
             ended_tx,
