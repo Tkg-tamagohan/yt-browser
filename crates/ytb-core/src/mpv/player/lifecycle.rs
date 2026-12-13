@@ -1,0 +1,471 @@
+//! `MpvPlayer` のライフサイクル管理（起動・初期監視登録・自動再起動・終了回収）。
+use super::state::{ArmedQueue, FullscreenTrackState, LoadRetryState, SponsorState};
+use super::{EventPumpFn, LoadMeasureKind, MpvPlayer, OBSERVED_PROPERTIES, QUIT_GRACE};
+use crate::model::{PlayStatus, PlayerState};
+use crate::mpv::error_diag::YtdlErrorBuffer;
+use crate::mpv::player_args::{log_file_path, mpv_args, prepare_mpv_log_file, SpawnOptions};
+use crate::mpv::prefetch::{PrefetchContext, PrefetchController, PrefetchResolverHook};
+use crate::mpv::spawn::{ipc_endpoint, launch, loadfile_replace};
+use crate::mpv::terminal::TerminalTracker;
+use crate::mpv::MpvError;
+#[cfg(test)]
+use crate::mpv::{IpcClient, IpcEvent, PlayerBackend, DEFAULT_PIP_GEOMETRY, DEFAULT_YTDL_FORMAT};
+use crate::ports::EventSink;
+use crate::util::lock;
+use serde_json::json;
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+#[cfg(test)]
+use tokio::sync::mpsc;
+use tokio::sync::{broadcast, watch, RwLock};
+
+/// `MpvPlayer::spawn` 途中でフューチャがキャンセルされた場合に `event_pump` を即座に中断し、
+/// `Arc<MpvPlayer>` の強参照サイクルとワーカープロセス残留を防ぐ RAII ガード。
+pub(super) struct SpawnPumpGuard(Option<tokio::task::AbortHandle>);
+
+impl SpawnPumpGuard {
+    pub(super) fn new(handle: tokio::task::AbortHandle) -> Self {
+        Self(Some(handle))
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for SpawnPumpGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// 自動再起動（`respawn`）後に新プロセスへ復元する実行時プロパティ一覧を構築する
+/// （仕様決定 BE・EJ）。フルスクリーンは `was_fullscreen == true` のときだけ送る。
+pub(super) fn respawn_restore_properties(
+    snap: &PlayerState,
+    was_fullscreen: bool,
+) -> Vec<(&'static str, serde_json::Value)> {
+    let mut props = vec![
+        ("volume", json!(snap.volume)),
+        ("speed", json!(snap.speed)),
+        ("audio-device", json!(snap.audio_device)),
+        ("pause", json!(snap.pause)),
+    ];
+    if was_fullscreen {
+        props.push(("fullscreen", json!(true)));
+    }
+    props
+}
+
+impl MpvPlayer {
+    /// mpv を起動し、IPC ソケットに接続してプロパティ監視とファイルロードを行う。
+    /// イベントポンプ（IPC イベント→状態変換）は player 内部が所有し、
+    /// 終了・再起動の経路で張り替える。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn spawn(
+        instance_id: u32,
+        socket_dir: &Path,
+        opts: SpawnOptions,
+        event_pump_fn: EventPumpFn,
+        events: Arc<dyn EventSink>,
+        play_requested_at: Option<Instant>,
+        prefetch_ctx: Option<PrefetchContext>,
+        explicit_format: Option<String>,
+        prefetch_resolver_override: Option<PrefetchResolverHook>,
+    ) -> Result<Arc<Self>, MpvError> {
+        let socket_path = ipc_endpoint(socket_dir, instance_id);
+        // 同名ソケットが残っていれば掃除する（前回プロセスの残骸対策）
+        let _ = tokio::fs::remove_file(&socket_path).await;
+
+        let log_file = log_file_path(&opts, instance_id, 1);
+        if let Some(ref path) = log_file {
+            prepare_mpv_log_file(path);
+        }
+        let args = mpv_args(&opts, &socket_path, log_file);
+        let (child, ipc, ev_rx) = launch(
+            &opts.worker_program,
+            opts.backend,
+            &socket_path,
+            &args,
+            OBSERVED_PROPERTIES,
+        )
+        .await?;
+
+        let (ended_tx, _) = broadcast::channel(8);
+        let (ytdl_signal_tx, _) = watch::channel(0u64);
+        let (file_loaded_tx, _) = watch::channel(0u64);
+        let normalized_po_token = opts
+            .po_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let prefetch = PrefetchController::new(
+            opts.backend,
+            prefetch_ctx,
+            opts.ytdl_format.clone(),
+            normalized_po_token.clone(),
+            opts.network_timeout_ms,
+            opts.ytdlp_path.clone(),
+            prefetch_resolver_override,
+        );
+        let player = Arc::new(Self {
+            instance_id,
+            ipc: RwLock::new(ipc),
+            pump: tokio::sync::Mutex::new(None),
+            event_pump_fn,
+            child: tokio::sync::Mutex::new(child),
+            socket_path,
+            spawn_opts: Mutex::new(opts.clone()),
+            spawn_gen: AtomicU32::new(1),
+            restarts: AtomicU32::new(0),
+            last_healthy: Mutex::new(None),
+            loading_since: Mutex::new(None),
+            play_requested_at: Mutex::new(play_requested_at.map(|t| (LoadMeasureKind::Initial, t))),
+            file_loaded_tx,
+            load_retry: Mutex::new(LoadRetryState::default()),
+            ytdl_errors: Mutex::new(YtdlErrorBuffer::default()),
+            ytdl_signal_tx,
+            ytdl_verbose_enabled: AtomicBool::new(false),
+            load_gen: AtomicU64::new(0),
+            respawn_op: tokio::sync::Mutex::new(()),
+            state: Mutex::new(PlayerState {
+                instance_id,
+                video_id: opts.video_id.clone(),
+                pause: false,
+                position: 0.0,
+                duration: 0.0,
+                fps: 0.0,
+                state: PlayStatus::Idle,
+                // 起動引数で指定した初期値（FR-39）。監視経由で実値へ追従する
+                volume: opts.initial_volume,
+                speed: opts.initial_speed,
+                media_title: String::new(),
+                format: opts.ytdl_format.clone(),
+                // 起動直後は mpv 既定。監視経由で実値へ追従する
+                audio_device: "auto".to_string(),
+                // 字幕は track-list 未到着の間は空・自動選択として扱う（FR-40）
+                sub_tracks: Vec::new(),
+                sid: "auto".to_string(),
+            }),
+            state_dirty: Arc::new(tokio::sync::Notify::new()),
+            ended_tx,
+            terminal: TerminalTracker::default(),
+            events,
+            sponsor: Mutex::new(SponsorState::default()),
+            fs_track: Mutex::new(FullscreenTrackState::default()),
+            video_aspect: Mutex::new(None),
+            tile_op: tokio::sync::Mutex::new(()),
+            sponsor_gen: AtomicU64::new(0),
+            video_switch_op: tokio::sync::Mutex::new(()),
+            armed: Mutex::new(ArmedQueue::default()),
+            backend: opts.backend,
+            explicit_format: Mutex::new(explicit_format),
+            applied_ytdl_format: Mutex::new(opts.ytdl_format.clone()),
+            applied_po_token: Mutex::new(normalized_po_token),
+            current_file_loaded: AtomicBool::new(false),
+            eof_reached: AtomicBool::new(false),
+            prefetch,
+            has_wheel_script: opts.wheel_script.is_some(),
+        });
+
+        // IPC イベント → 状態スナップショット/終了通知への変換ポンプ。
+        // `loadfile_replace` 待機中に `spawn` フューチャが `abort()` されると、
+        // `event_pump` が保持する `Arc<MpvPlayer>` 強参照サイクルにより `MpvPlayer` が Drop されず
+        // 子プロセスが孤立残留するため、成功返却まで `AbortHandle` を RAII ガードで保護する。
+        let pump_handle = tokio::spawn((player.event_pump_fn)(player.clone(), ev_rx));
+        let mut pump_guard = SpawnPumpGuard::new(pump_handle.abort_handle());
+        *player.pump.lock().await = Some(pump_handle);
+
+        // ファイルロード（レジューム位置つき）。mpv 0.38 で loadfile の引数形式が
+        // 変わったため loadfile_replace が新旧両形式に対応する。
+        // options の値は文字列のみ受ける mpv（0.34 系など）があるため文字列で渡す。
+        let url = format!("https://www.youtube.com/watch?v={}", player.video_id());
+        let options = json!({ "start": format!("{}", opts.start_sec) });
+        player.arm_load(&url, options.clone());
+        if let Err(e) = loadfile_replace(&*player.ipc.read().await, &url, options).await {
+            player.end_loading();
+            // この時点ではまだマネージャ未登録なので、ここで mpv を確実に止める。
+            pump_guard.disarm();
+            player.abort_pump().await;
+            player.shutdown().await;
+            return Err(MpvError::Ipc(e));
+        }
+        pump_guard.disarm();
+        Ok(player)
+    }
+
+    /// 生存確認用の軽いコマンド（ウォッチドッグの ping、仕様決定 BE）。
+    /// 応答の中身は使わず、届くかどうかだけを見る。
+    pub(crate) async fn ping(&self) -> Result<(), MpvError> {
+        self.ipc
+            .read()
+            .await
+            .command(vec![json!("get_property"), json!("mpv-version")])
+            .await
+            .map(|_| ())
+            .map_err(MpvError::Ipc)
+    }
+
+    /// IPC 受信が止まってからの経過時間（ウォッチドッグの判定入力）。
+    pub(crate) async fn ipc_idle(&self) -> Duration {
+        self.ipc.read().await.idle_for()
+    }
+
+    /// イベントポンプを止める。再起動・終了のどちらでも旧ポンプを先に
+    /// 殺してから後始末を行い、古いイベントを本物の終端にしない。
+    /// 進行中のエラー分類待機・再送タスクも世代更新で即時無効化する。
+    pub(crate) async fn abort_pump(&self) {
+        self.cancel_all_prefetch();
+        self.load_gen.fetch_add(1, Ordering::SeqCst);
+        self.notify_ytdl_signal();
+        if let Some(p) = self.pump.lock().await.take() {
+            p.abort();
+        }
+    }
+
+    /// mpv プロセスを即 kill する。応答しない wedge 状態のインスタンスを
+    /// 捨てる用途で、quit コマンドが通らない前提で直接殺す。
+    pub(crate) async fn kill_child(&self) {
+        let mut child = self.child.lock().await;
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+
+    /// IPC 無応答 wedge からの同一インスタンス再起動（仕様決定 BE）。
+    /// 旧プロセスを kill してプロセス・IPC・イベントポンプを差し替え、
+    /// 最終スナップショット位置で `loadfile` を再実行する。
+    /// `instanceId`・PlayerState・連続再生の武装キューは保持し、
+    /// 終了イベントは発火しない（再起動前の mpv プロセスだけを捨てる）。
+    /// 失敗時は呼び出し側が打ち切り（終端 reason=error 経路）を決める。
+    pub(crate) async fn respawn(self: &Arc<Self>) -> Result<(), MpvError> {
+        let _op = self.respawn_op.lock().await;
+        // 旧プロセスの wedge IPC を切る前に SponsorBlock 予約を無効化しておく
+        self.sponsor_gen.fetch_add(1, Ordering::SeqCst);
+        // 先に旧ポンプを止める: kill で上がる Disconnected を本物の終端に
+        // しないため。ended_tx は保持するので emitter の購読は維持される
+        self.abort_pump().await;
+        self.clear_load_requested_at();
+        {
+            let mut child = self.child.lock().await;
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        let _ = tokio::fs::remove_file(&self.socket_path).await;
+
+        let generation = self.spawn_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let snap = self.snapshot();
+        let was_fullscreen = lock(&self.fs_track).take_for_respawn();
+        // 起動条件は現在値へ引き直す（画質・動画の変更を温存する）
+        let mut opts = lock(&self.spawn_opts).clone();
+        opts.video_id = snap.video_id.clone();
+        opts.ytdl_format = snap.format.clone();
+        let log_file = log_file_path(&opts, self.instance_id, generation);
+        if let Some(ref path) = log_file {
+            prepare_mpv_log_file(path);
+        }
+        let args = mpv_args(&opts, &self.socket_path, log_file);
+
+        let (child, ipc, ev_rx) = launch(
+            &opts.worker_program,
+            opts.backend,
+            &self.socket_path,
+            &args,
+            OBSERVED_PROPERTIES,
+        )
+        .await?;
+        let _switch = self.video_switch_op.lock().await;
+        *self.ipc.write().await = ipc;
+        *self.child.lock().await = child;
+        self.ytdl_verbose_enabled.store(false, Ordering::Release);
+        *self.pump.lock().await = Some(tokio::spawn((self.event_pump_fn)(self.clone(), ev_rx)));
+
+        // 新プロセス用に終端トラッカーと SponsorBlock 状態を掃除する。
+        // last_healthy は旧世代の file-loaded 時刻が残ると、新世代が
+        // file-loaded へ達する前に wedge しても「回復済み」と誤判定されて
+        // 再起動カウンタが毎回リセットされるため、ここで消す
+        self.terminal.reset();
+        self.current_file_loaded.store(false, Ordering::Release);
+        self.eof_reached.store(false, Ordering::Release);
+        *lock(&self.applied_ytdl_format) = opts.ytdl_format.clone();
+        *lock(&self.applied_po_token) = opts
+            .po_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        *lock(&self.last_healthy) = None;
+        self.reset_sponsor_state();
+        *lock(&self.video_aspect) = None;
+        {
+            let mut st = lock(&self.state);
+            st.state = PlayStatus::Idle;
+            st.pause = false;
+            // position は保持する（再ロードの開始位置とカード表示の連続性のため）
+        }
+        self.notify_state_dirty();
+
+        let url = format!("https://www.youtube.com/watch?v={}", self.video_id());
+        let options = json!({ "start": format!("{}", snap.position) });
+        self.arm_load(&url, options.clone());
+        if let Err(e) = loadfile_replace(&*self.ipc.read().await, &url, options).await {
+            self.end_loading();
+            return Err(MpvError::Ipc(e));
+        }
+        // 実行時設定を新プロセスへ復元する（mpv は再起動で音量・速度・
+        // 出力先・一時停止・フルスクリーンを既定へ戻す）。復元失敗は再開自体を止めない
+        for (name, value) in respawn_restore_properties(&snap, was_fullscreen) {
+            let _ = self
+                .ipc
+                .read()
+                .await
+                .command(vec![json!("set_property"), json!(name), value])
+                .await;
+        }
+        Ok(())
+    }
+
+    /// mpv を終了させる。quit を送り、猶予後に生きていれば kill する。
+    pub(crate) async fn shutdown(&self) {
+        self.cancel_all_prefetch();
+        let _ = tokio::time::timeout(QUIT_GRACE, async {
+            let ipc = self.ipc.read().await;
+            ipc.command(vec![json!("quit")]).await
+        })
+        .await;
+        let mut child = self.child.lock().await;
+        tokio::select! {
+            _ = child.wait() => {}
+            _ = tokio::time::sleep(QUIT_GRACE) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+        }
+        drop(child);
+        let _ = tokio::fs::remove_file(&self.socket_path).await;
+    }
+
+    /// 結合テスト用: 既存の `IpcClient` + `event_pump` に接続された `MpvPlayer` を構築する。
+    #[cfg(test)]
+    pub(super) async fn new_for_ipc_test(
+        backend: PlayerBackend,
+        ipc: IpcClient,
+        ev_rx: mpsc::Receiver<IpcEvent>,
+        prefetch_ctx: Option<PrefetchContext>,
+        prefetch_resolver: Option<PrefetchResolverHook>,
+    ) -> Arc<Self> {
+        let mut dummy = if cfg!(windows) {
+            let mut c = tokio::process::Command::new("cmd");
+            c.args(["/C", "exit", "0"]);
+            c
+        } else {
+            tokio::process::Command::new("true")
+        };
+        let child = dummy
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("dummy child spawn");
+        let (ended_tx, _) = broadcast::channel(8);
+        let (ytdl_signal_tx, _) = watch::channel(0u64);
+        let (file_loaded_tx, _) = watch::channel(0u64);
+        let default_fmt = DEFAULT_YTDL_FORMAT.to_string();
+        let prefetch = PrefetchController::new(
+            backend,
+            prefetch_ctx,
+            default_fmt.clone(),
+            None,
+            30_000,
+            Some("yt-dlp".to_string()),
+            prefetch_resolver,
+        );
+        let opts = SpawnOptions {
+            backend,
+            worker_program: PathBuf::from("dummy"),
+            video_id: "VID_A".to_string(),
+            start_sec: 0.0,
+            ytdl_format: default_fmt.clone(),
+            ytdlp_path: Some("yt-dlp".to_string()),
+            po_token: None,
+            wheel_script: None,
+            wheel_volume_delta: None,
+            window_geometry: DEFAULT_PIP_GEOMETRY.to_string(),
+            tone_mapping: None,
+            hdr_compute_peak: None,
+            extra_args: None,
+            screen: None,
+            network_timeout_ms: 30_000,
+            hwdec: "auto-safe".to_string(),
+            demuxer_max_bytes: None,
+            demuxer_max_back_bytes: None,
+            log_dir: None,
+            initial_speed: 1.0,
+            initial_volume: 100.0,
+        };
+        let player = Arc::new(Self {
+            instance_id: 1,
+            ipc: RwLock::new(ipc),
+            pump: tokio::sync::Mutex::new(None),
+            event_pump_fn: super::event_pump_boxed,
+            child: tokio::sync::Mutex::new(child),
+            socket_path: PathBuf::from("dummy-test-sock"),
+            spawn_opts: Mutex::new(opts),
+            spawn_gen: AtomicU32::new(1),
+            restarts: AtomicU32::new(0),
+            last_healthy: Mutex::new(None),
+            loading_since: Mutex::new(None),
+            play_requested_at: Mutex::new(None),
+            file_loaded_tx,
+            load_retry: Mutex::new(LoadRetryState::default()),
+            ytdl_errors: Mutex::new(YtdlErrorBuffer::default()),
+            ytdl_signal_tx,
+            ytdl_verbose_enabled: AtomicBool::new(false),
+            load_gen: AtomicU64::new(0),
+            respawn_op: tokio::sync::Mutex::new(()),
+            state: Mutex::new(PlayerState {
+                instance_id: 1,
+                video_id: "VID_A".to_string(),
+                pause: false,
+                position: 0.0,
+                duration: 0.0,
+                fps: 0.0,
+                state: PlayStatus::Idle,
+                volume: 100.0,
+                speed: 1.0,
+                media_title: String::new(),
+                format: default_fmt.clone(),
+                audio_device: "auto".to_string(),
+                sub_tracks: Vec::new(),
+                sid: "auto".to_string(),
+            }),
+            state_dirty: Arc::new(tokio::sync::Notify::new()),
+            ended_tx,
+            terminal: TerminalTracker::default(),
+            events: Arc::new(crate::ports::NoopEventSink),
+            sponsor: Mutex::new(SponsorState::default()),
+            fs_track: Mutex::new(FullscreenTrackState::default()),
+            video_aspect: Mutex::new(None),
+            tile_op: tokio::sync::Mutex::new(()),
+            sponsor_gen: AtomicU64::new(0),
+            video_switch_op: tokio::sync::Mutex::new(()),
+            armed: Mutex::new(ArmedQueue::default()),
+            backend,
+            explicit_format: Mutex::new(None),
+            applied_ytdl_format: Mutex::new(default_fmt),
+            applied_po_token: Mutex::new(None),
+            current_file_loaded: AtomicBool::new(false),
+            eof_reached: AtomicBool::new(false),
+            prefetch,
+            has_wheel_script: false,
+        });
+        let pump = tokio::spawn((player.event_pump_fn)(player.clone(), ev_rx));
+        *player.pump.lock().await = Some(pump);
+        player
+    }
+}

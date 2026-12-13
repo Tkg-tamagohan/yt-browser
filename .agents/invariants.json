@@ -255,7 +255,7 @@
         "false_description": "In the resulting post-diff non-test Rust code ('+' and context lines) within the modified files/functions/hunks of crates/ytb-core/src/mpv/player.rs and crates/ytb-gpui/src/lib.rs: MpvPlayer::spawn protects the spawned event_pump AbortHandle with an RAII Drop-aborting guard (SpawnPumpGuard) disarmed only immediately before Ok(player) or immediately before explicit abort_pump().await + shutdown().await error cleanup, and parallel-task failure cleanup in crates/ytb-gpui/src/lib.rs awaits all remaining aborted tasks before calling players.close_all().await (while allowing MpvPlayer::respawn on already-registered instances, normal players.close_all() calls without parallel-task abort(), untouched counterpart files or untouched distant functions/hunks, test-only code, and diffs unrelated to MpvPlayer::spawn or parallel-task cleanup)."
       },
       "path_globs": [
-        "crates/ytb-core/src/mpv/player.rs",
+        "crates/ytb-core/src/mpv/player/**/*.rs",
         "crates/ytb-gpui/src/lib.rs"
       ],
       "threshold": 0.7,
@@ -362,7 +362,7 @@
       },
       "path_globs": [
         "crates/ytb-core/src/mpv/prefetch.rs",
-        "crates/ytb-core/src/mpv/player.rs",
+        "crates/ytb-core/src/mpv/player/**/*.rs",
         "crates/ytb-player/src/session/**/*.rs"
       ],
       "threshold": 0.7,
@@ -375,7 +375,7 @@
         "false_description": "In the resulting post-diff non-test Rust code ('+' and context lines) within the modified files/functions/hunks of crates/ytb-core/src/mpv/player.rs, crates/ytb-core/src/mpv/manager.rs, crates/ytb-core/src/mpv/prefetch.rs, crates/ytb-gpui/src/shell/settings.rs, and crates/ytb-core/src/workflow/system.rs: shell/settings.rs routes global quality application via players.apply_global_quality; manager.rs delegates PlayerManager::apply_global_quality to player.apply_global_quality and keeps explicit_format = None in PlayerManager::play when ytdl_format matches db_default_fmt (setting Some(...) only on differing explicit overrides); prefetch.rs PrefetchController::resolve_global_quality_for_instance resolves global quality via resolve_launch_format(None, fallback_global); player.rs MpvPlayer::apply_global_quality resolves global quality via resolve_global_quality_for_instance and reloads via reload_with_quality(&effective, false) without latching explicit_format; and workflow/system.rs calls players.refresh_prefetch_all() for the 5 prefetch-affecting keys in settings_set as well as in data_import / bulk settings update paths (while allowing per-instance PlayerAction::Quality latching via reload_with_quality(format, true), PlayerManager::play explicit_format = Some(...) on differing explicit overrides, MpvPlayer::spawn explicit_format initialization, settings_set for non-prefetch keys, untouched counterpart files or untouched distant functions/hunks, test-only code, and unrelated diffs)."
       },
       "path_globs": [
-        "crates/ytb-core/src/mpv/player.rs",
+        "crates/ytb-core/src/mpv/player/**/*.rs",
         "crates/ytb-core/src/mpv/manager.rs",
         "crates/ytb-core/src/mpv/prefetch.rs",
         "crates/ytb-gpui/src/shell/settings.rs",
@@ -416,8 +416,7 @@
         "false_description": "In the resulting post-diff non-test Rust code ('+' and context lines) within the modified files/functions/hunks of crates/ytb-core/src/mpv/player_events.rs, crates/ytb-core/src/mpv/player.rs, and crates/ytb-core/src/mpv/prefetch.rs: player_events.rs commits state via player.apply_property(&name, data) before sending EndedSignal::eof_kept_open() on eof-reached=true; player.rs MpvPlayer::take_next_for_end calls self.prefetch.protect_in_flight_for_continue(&next.video_id) immediately after popping the next item and MpvPlayer::apply_property preserves InFlight (does not call cancel_in_flight_on_pause()) on \"eof-reached\" (eof == true) when lock(&self.armed).peek_next().is_some() and on \"pause\" (now_paused == true) when continuing_at_eof (self.eof_reached.load(Ordering::Acquire) && lock(&self.armed).peek_next().is_some()) is true; and prefetch.rs protect_in_flight_for_continue sets *coalescing = true on a matching PrefetchSlot::InFlight under PlayerBackend::YtbPlayer (while allowing pure ArmedQueue::take_next_for_end, cancel_in_flight_on_pause() in rearm_after_eof / PlayerAction::Pause (*value == true) / \"eof-reached\" with peek_next().is_none() / \"pause\" with !continuing_at_eof, cancel_all() on shutdown/respawn/queue-clear/403-failure, early return for non-YtbPlayer backends, untouched counterpart files or untouched distant functions/hunks, test-only code, and unrelated diffs)."
       },
       "path_globs": [
-        "crates/ytb-core/src/mpv/player_events.rs",
-        "crates/ytb-core/src/mpv/player.rs",
+        "crates/ytb-core/src/mpv/player/**/*.rs",
         "crates/ytb-core/src/mpv/prefetch.rs"
       ],
       "threshold": 0.7,

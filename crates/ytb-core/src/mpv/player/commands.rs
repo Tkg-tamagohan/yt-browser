@@ -1,0 +1,439 @@
+//! 再生制御・プロパティ取得と状態反映（pause / seek / volume / speed / sid /
+//! audio-device / ab-loop / screenshot / geometry・tile 等）。
+//! 同梱 `ytb-player` 固有経路（`tile_window_id` 等）と共通 IPC 経路を分離する。
+use super::{parse_frame_drop_count, FrameDropSnapshot, MpvPlayer, PWM_TRANSITION_WAIT};
+use crate::model::{PlayStatus, PlayerAction};
+use crate::mpv::player_args::{parse_sid, sid_of, sub_tracks_of};
+use crate::mpv::spawn::loadfile_replace;
+use crate::mpv::{
+    fit_tile_cell_geometry, foreground, is_valid_pip_geometry, mpv_version_tuple, IpcError,
+    MpvError, PlayerBackend, MIN_TILE_MPV_VERSION,
+};
+use crate::util::lock;
+use serde_json::json;
+use std::path::Path;
+use std::sync::atomic::Ordering;
+
+impl MpvPlayer {
+    /// `ytb-player` / 外部 `mpv` 双方で共通の `set_property` IPC を送信する。
+    async fn set_property_ipc(
+        &self,
+        property: &'static str,
+        value: serde_json::Value,
+    ) -> Result<(), MpvError> {
+        self.ipc
+            .read()
+            .await
+            .command(vec![json!("set_property"), json!(property), value])
+            .await?;
+        Ok(())
+    }
+
+    /// `ytb-player` / 外部 `mpv` 双方で共通の `get_property` IPC を送信する。
+    async fn get_property_ipc(
+        &self,
+        property: &'static str,
+    ) -> Result<serde_json::Value, IpcError> {
+        self.ipc
+            .read()
+            .await
+            .command(vec![json!("get_property"), json!(property)])
+            .await
+    }
+
+    /// `player_control` の操作を mpv コマンドへ変換して送る。
+    pub(crate) async fn control(&self, action: &PlayerAction) -> Result<(), MpvError> {
+        match action {
+            PlayerAction::Pause { value } => {
+                if *value {
+                    self.prefetch.cancel_in_flight_on_pause();
+                }
+                self.set_property_ipc("pause", json!(value)).await?;
+            }
+            PlayerAction::Seek { seconds } => {
+                self.ipc
+                    .read()
+                    .await
+                    .command(vec![json!("seek"), json!(seconds), json!("absolute")])
+                    .await?;
+            }
+            PlayerAction::Volume { value } => {
+                let v = value.clamp(0.0, 130.0);
+                self.set_property_ipc("volume", json!(v)).await?;
+            }
+            PlayerAction::Speed { value } => {
+                let v = value.clamp(0.1, 16.0);
+                self.set_property_ipc("speed", json!(v)).await?;
+            }
+            PlayerAction::Quality { format } => {
+                // プレイヤーカード上の明示画質変更: `explicit_format` を設定して現在位置でリロードする
+                self.reload_with_quality(format, true).await?;
+            }
+            PlayerAction::FrameStep => {
+                // コマ送りは wheel.lua の無音化ラッパへ委譲する（FR-22、仕様決定 AO）。
+                // スクリプト未搭載時は素の frame-step へ縮退する（縮退経路でも
+                // UI のコマ送り自体は動くべきで、無音化だけが欠ける状態に留める）
+                let cmd = if self.has_wheel_script {
+                    vec![json!("script-message"), json!("yb_frame_step")]
+                } else {
+                    vec![json!("frame-step")]
+                };
+                self.ipc.read().await.command(cmd).await?;
+            }
+            PlayerAction::FrameBackStep => {
+                let cmd = if self.has_wheel_script {
+                    vec![json!("script-message"), json!("yb_frame_back_step")]
+                } else {
+                    vec![json!("frame-back-step")]
+                };
+                self.ipc.read().await.command(cmd).await?;
+            }
+            PlayerAction::Tile { geometry } => {
+                self.set_tile_geometry(geometry).await?;
+            }
+            PlayerAction::AudioDevice { device } => {
+                // 実行時変更可（mpv 0.41 で実機確認）。未知のデバイス名も
+                // プロパティ自体は受理され、AO の初期化時に mpv 側が
+                // フォールバックする。状態への反映は監視プロパティ経由
+                self.set_property_ipc("audio-device", json!(device)).await?;
+            }
+            PlayerAction::AbLoopSetA => {
+                self.set_ab_point("ab-loop-a").await?;
+            }
+            PlayerAction::AbLoopSetB => {
+                self.set_ab_point("ab-loop-b").await?;
+            }
+            PlayerAction::AbLoopClear => {
+                self.clear_ab_points().await?;
+            }
+            PlayerAction::SubTrack { sid } => {
+                // 字幕選択（FR-40、仕様決定 BP）。mpv の sid プロパティへ
+                // "no"/"auto"/トラック ID を渡す。セッション内のみ有効。
+                // 状態への反映は監視プロパティ経由で行う
+                if let Some(v) = parse_sid(sid) {
+                    self.set_property_ipc("sid", v).await?;
+                }
+            }
+            PlayerAction::FocusWindow => {
+                self.focus_window().await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `/settings` の全体画質保存を個別画質未指定インスタンスへ適用する（仕様決定 X）。
+    /// `explicit_format` をラッチせず（`None` のまま維持）全体画質でリロードする。
+    pub(crate) async fn apply_global_quality(&self, global_format: &str) -> Result<(), MpvError> {
+        let effective = self
+            .prefetch
+            .resolve_global_quality_for_instance(global_format);
+        self.reload_with_quality(&effective, false).await
+    }
+
+    async fn reload_with_quality(
+        &self,
+        format: &str,
+        mark_explicit_override: bool,
+    ) -> Result<(), MpvError> {
+        // 画質式を差し替え、現在位置を保持してリロードする（設計書 §4.3）
+        let _switch = self.video_switch_op.lock().await;
+        self.current_file_loaded.store(false, Ordering::Release);
+        if mark_explicit_override {
+            *lock(&self.explicit_format) = Some(format.to_string());
+        }
+        self.reevaluate_prefetch();
+        self.set_property_ipc("ytdl-format", json!(format)).await?;
+        *lock(&self.applied_ytdl_format) = format.to_string();
+        let pos = self.snapshot().position;
+        let url = format!("https://www.youtube.com/watch?v={}", self.video_id());
+        // 未アンロード時だけ replace 予約を張り、既に end-file(error) 済みの場合は
+        // ended_reason のみ解除して新ロードの失敗が飲み込まれるのを防ぐ（FR-95）
+        let armed_replace = self.terminal.prepare_replace();
+        let options = json!({ "start": format!("{}", pos) });
+        self.clear_load_requested_at();
+        self.arm_load(&url, options.clone());
+        if let Err(e) = loadfile_replace(&*self.ipc.read().await, &url, options).await {
+            self.terminal.cancel_prepared_replace(armed_replace);
+            self.end_loading();
+            return Err(MpvError::Ipc(e));
+        }
+        // 適用済みの画質式を反映し、EOF 後の Ended 状態から再読み込みする場合のみ Idle へ戻す
+        // （一時停止中の画質変更で Paused が Idle に上書きされて残るのを防ぐ）
+        {
+            let mut st = lock(&self.state);
+            st.format = format.to_string();
+            if st.state == PlayStatus::Ended {
+                st.state = PlayStatus::Idle;
+            }
+        }
+        self.notify_state_dirty();
+        Ok(())
+    }
+
+    /// A-B リピートの地点を現在位置へ設定する（FR-37、仕様決定 BM）。
+    /// 現在位置は `get_property time-pos` で都度読み、状態スナップショット
+    /// （300ms 間隔のサンプリング）の遅れを入れない。未取得（未ロード等）
+    /// のときはスナップショットの位置へ退く。
+    async fn set_ab_point(&self, prop: &'static str) -> Result<(), MpvError> {
+        let pos = self
+            .get_property_ipc("time-pos")
+            .await?
+            .as_f64()
+            .unwrap_or_else(|| self.snapshot().position);
+        self.set_property_ipc(prop, json!(pos)).await
+    }
+
+    /// A-B リピートを解除する。`ab-loop-a` / `ab-loop-b` は loadfile しても
+    /// mpv が自動解除しないため、ボタンの解除と読み替え時の引き継ぎ防止の
+    /// 両方で両方へ `"no"` を送る（FR-37、仕様決定 BM）。
+    async fn clear_ab_points(&self) -> Result<(), MpvError> {
+        let ipc = self.ipc.read().await;
+        for prop in ["ab-loop-a", "ab-loop-b"] {
+            ipc.command(vec![json!("set_property"), json!(prop), json!("no")])
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// 現在フレームを字幕込み PNG で `path` へ保存する（FR-38、仕様決定 BN）。
+    /// 保存先はフルパス指定で、mpv 側のファイル名生成には委ねない。
+    pub(crate) async fn screenshot(&self, path: &Path) -> Result<(), MpvError> {
+        self.ipc
+            .read()
+            .await
+            .command(vec![
+                json!("screenshot-to-file"),
+                json!(path.to_string_lossy().to_string()),
+                json!("subtitles"),
+            ])
+            .await?;
+        Ok(())
+    }
+
+    /// `get_property` を短い読取ロックで発行する。mpv/ワーカー側のプロパティ未提供（`IpcError::Mpv`）
+    /// のみ `Ok(None)` へフォールバックし、切断・タイムアウト・I/O エラーはそのまま伝播する。
+    async fn get_optional_property(
+        &self,
+        property: &'static str,
+    ) -> Result<Option<serde_json::Value>, MpvError> {
+        match self.get_property_ipc(property).await {
+            Ok(v) => Ok(Some(v)),
+            Err(IpcError::Mpv(_)) => Ok(None),
+            Err(e) => Err(MpvError::Ipc(e)),
+        }
+    }
+
+    /// `isolated_perf` 用に `frame-drop-count`・`fps`・`time-pos` を IPC から取得する。
+    pub(crate) async fn query_frame_drop_snapshot(&self) -> Result<FrameDropSnapshot, MpvError> {
+        let frame_drop_count = self
+            .get_optional_property("frame-drop-count")
+            .await?
+            .as_ref()
+            .and_then(parse_frame_drop_count);
+        let snap = self.snapshot();
+        let time_pos = self
+            .get_optional_property("time-pos")
+            .await?
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(snap.position);
+        let mut fps = snap.fps;
+        if !(fps.is_finite() && fps > 0.0) {
+            fps = self
+                .get_optional_property("video-params")
+                .await?
+                .and_then(|v| v.get("fps").and_then(|f| f.as_f64()))
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(0.0);
+        }
+        if !(fps.is_finite() && fps > 0.0) {
+            fps = self
+                .get_optional_property("container-fps")
+                .await?
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(0.0);
+        }
+        Ok(FrameDropSnapshot {
+            frame_drop_count,
+            fps,
+            time_pos,
+        })
+    }
+
+    /// mpv 窓の前面化（FR-42、仕様決定 BR）。
+    /// `window-id`（x11: 0.36+ の XID、win32: 0.37+ の HWND）を先に読み、
+    /// Windows では取れなければプロセス ID の可視トップレベル窓列挙へ退く。
+    /// 起動直後・アイドル中など窓未作成のとき、x11 では window-id が唯一の
+    /// 特定経路のため `WindowNotReady`、Windows では列挙も見つからなければ
+    /// 同じく `WindowNotReady` を返す。Wayland・その他の環境は恒久制限
+    /// （仕様決定 BU）として `UnsupportedWindowing` で拒否する。
+    async fn focus_window(&self) -> Result<(), MpvError> {
+        let ws = crate::mpv::windowing_system();
+        if ws != "windows" && ws != "x11" {
+            return Err(MpvError::UnsupportedWindowing(ws.to_string()));
+        }
+        // window-id は窓ができるまでプロパティ自体が取れない。IPC エラー
+        // （切断中等）もここでは未取得として扱い、OS 側の経路へ委ねる
+        let window_id = self
+            .get_property_ipc("window-id")
+            .await
+            .ok()
+            .and_then(|v| v.as_i64());
+        let pid = self.child.lock().await.id();
+        foreground::focus_mpv_window(ws, window_id, pid, self.instance_id)
+    }
+
+    /// 一括整列時の現在モニター特定向けに `window-id`（Windows では HWND）を返す。
+    /// 外部 `mpv` は対象外のため `None` を返し、呼び出し側のフォールバック配置へ委ねる。
+    pub(crate) async fn tile_window_id(&self) -> Option<u64> {
+        match self.backend {
+            PlayerBackend::YtbPlayer => self
+                .get_property_ipc("window-id")
+                .await
+                .ok()
+                .and_then(|v| v.as_i64())
+                .and_then(foreground::native_window_id),
+            PlayerBackend::Mpv => None,
+        }
+    }
+
+    /// 再生窓の一括整列。格子セル geometry（`WxH+x+y`）を上限枠として動画 DAR へ
+    /// 内接・中央配置した寸法と座標を適用する。フルスクリーン・最大化中であれば
+    /// 先に解除（`mark_explicit_exit()` 含む）してから適用する。
+    async fn set_tile_geometry(&self, geometry: &str) -> Result<(), MpvError> {
+        let _op = self.tile_op.lock().await;
+        if !is_valid_pip_geometry(geometry) {
+            return Err(MpvError::InvalidGeometry(geometry.to_string()));
+        }
+        // バージョン文字列を解釈できない構成（mpv-git 等）は判定を保留して適用を続ける。
+        let version = self
+            .get_property_ipc("mpv-version")
+            .await
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string));
+        if let Some(v) = version.as_deref() {
+            if let Some((major, minor)) = mpv_version_tuple(v) {
+                if (major, minor) < MIN_TILE_MPV_VERSION {
+                    return Err(MpvError::MpvTooOld(v.to_string()));
+                }
+            }
+        }
+        let fullscreen = self
+            .get_property_ipc("fullscreen")
+            .await
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| lock(&self.fs_track).active);
+        let maximized = self
+            .get_property_ipc("window-maximized")
+            .await
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if fullscreen {
+            self.set_property_ipc("fullscreen", json!(false)).await?;
+            lock(&self.fs_track).mark_explicit_exit();
+        }
+        if maximized {
+            self.set_property_ipc("window-maximized", json!(false))
+                .await?;
+        }
+        if fullscreen || maximized {
+            tokio::time::sleep(PWM_TRANSITION_WAIT).await;
+        }
+        let target = fit_tile_cell_geometry(geometry, *lock(&self.video_aspect));
+        self.set_property_ipc("geometry", json!(target)).await
+    }
+
+    pub(super) fn apply_property(&self, name: &str, data: serde_json::Value) {
+        let mut st = lock(&self.state);
+        match name {
+            "time-pos" => st.position = data.as_f64().unwrap_or(0.0),
+            "duration" => st.duration = data.as_f64().unwrap_or(0.0),
+            "media-title" => st.media_title = data.as_str().unwrap_or_default().to_string(),
+            "volume" => st.volume = data.as_f64().unwrap_or(st.volume),
+            "speed" => st.speed = data.as_f64().unwrap_or(st.speed),
+            // 出力先の現在値（FR-32）。文字列プロパティ
+            "audio-device" => st.audio_device = data.as_str().unwrap_or_default().to_string(),
+            // 字幕選択（FR-40）。track-list から sub トラックを抽出し、
+            // sid の現在値を "no"/"auto"/ID 文字列で保持する
+            "track-list" => st.sub_tracks = sub_tracks_of(&data),
+            "sid" => {
+                let s = sid_of(&data);
+                if !s.is_empty() {
+                    st.sid = s;
+                }
+            }
+            "paused-for-cache" => {
+                if data.as_bool().unwrap_or(false) {
+                    st.state = PlayStatus::Buffering;
+                } else if st.state == PlayStatus::Buffering {
+                    st.state = if st.pause {
+                        PlayStatus::Paused
+                    } else {
+                        PlayStatus::Playing
+                    };
+                }
+            }
+            "video-params" => {
+                st.fps = data
+                    .get("fps")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(st.fps);
+            }
+            "eof-reached" => {
+                let eof = data.as_bool().unwrap_or(false);
+                let prev_eof = self.eof_reached.swap(eof, Ordering::AcqRel);
+                if eof {
+                    st.state = PlayStatus::Ended;
+                }
+                drop(st);
+                if eof {
+                    // 連続再生キューに次項目が武装済みなら直後の `continue_video` が
+                    // `InFlight` 先読みへ合流できるよう温存する（非継続時は `rearm_after_eof` で解放）。
+                    if lock(&self.armed).peek_next().is_none() {
+                        self.prefetch.cancel_in_flight_on_pause();
+                    }
+                } else if prev_eof {
+                    self.reevaluate_prefetch();
+                }
+                self.notify_state_dirty();
+                return;
+            }
+            "pause" => {
+                let prev_pause = st.pause;
+                st.pause = data.as_bool().unwrap_or(false);
+                let now_paused = st.pause;
+                // Ended / Buffering は上書きしない
+                if st.state != PlayStatus::Ended && st.state != PlayStatus::Buffering {
+                    st.state = if st.pause {
+                        PlayStatus::Paused
+                    } else if st.duration > 0.0 {
+                        PlayStatus::Playing
+                    } else {
+                        PlayStatus::Idle
+                    };
+                }
+                drop(st);
+                if now_paused {
+                    // `--keep-open=yes` の EOF 直後に付随する `pause=true` では、次項目武装中なら
+                    // 直後の `continue_video` 合流のため `InFlight` を温存する。
+                    // 通常の一時停止や次項目なし EOF では即座に `InFlight` をキャンセルし M5 を維持する。
+                    let continuing_at_eof = self.eof_reached.load(Ordering::Acquire)
+                        && lock(&self.armed).peek_next().is_some();
+                    if !continuing_at_eof {
+                        self.prefetch.cancel_in_flight_on_pause();
+                    }
+                } else if prev_pause {
+                    self.reevaluate_prefetch();
+                }
+                self.notify_state_dirty();
+                return;
+            }
+            _ => return,
+        }
+        drop(st);
+        self.notify_state_dirty();
+    }
+}

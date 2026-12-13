@@ -1,9 +1,10 @@
 //! mpv の IPC イベントポンプ、ロード失敗診断と自動再送、SponsorBlock スキップ処理。
-use super::error_diag::{self, PlaybackErrorKind, YtdlErrorBuffer, END_MARKER_WAIT};
-use super::player::{EndedSignal, LoadMeasureKind, MpvPlayer, RetryAttempt, SponsorState};
-use super::player_args::video_aspect_of;
-use super::IpcEvent;
+use super::state::{EndedSignal, RetryAttempt, SponsorState};
+use super::{LoadMeasureKind, MpvPlayer};
 use crate::model::{PlayStatus, PlayerAction};
+use crate::mpv::error_diag::{self, PlaybackErrorKind, YtdlErrorBuffer, END_MARKER_WAIT};
+use crate::mpv::player_args::video_aspect_of;
+use crate::mpv::IpcEvent;
 use crate::ports::emit_event;
 use crate::util::lock;
 use std::future::Future;
