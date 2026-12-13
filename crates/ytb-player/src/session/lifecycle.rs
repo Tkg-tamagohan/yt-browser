@@ -462,7 +462,7 @@ impl PlayerSession {
     }
 
     /// 終端到達を世代・シーク系列・音声 epoch 付きで再検証し、
-    /// eof-reached / end-file("eof") を確定送出する。
+    /// eof-reached を確定送出する（keep-open 無効時のみ end-file("eof") も送出する）。
     pub(super) fn finalize_eof(&self, generation: u64, audio_epoch: Option<u64>) {
         let (playback, position, seek_seq) = {
             let core = self.core.lock().expect("session core poisoned");
@@ -542,7 +542,9 @@ impl PlayerSession {
         if let Some(value) = ObservableProperty::TimePos.read_value(self) {
             events.extend(self.observer_events(ObservableProperty::TimePos, value));
         }
-        events.push(SessionEvent::Broadcast(end_file_event("eof")));
+        if !self.keep_open {
+            events.push(SessionEvent::Broadcast(end_file_event("eof")));
+        }
         self.emit_events(events);
         self.notify_state_change();
     }

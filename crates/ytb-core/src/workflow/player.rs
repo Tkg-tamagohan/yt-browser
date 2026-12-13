@@ -19,6 +19,28 @@ fn validate_explicit_start(start_sec: Option<f64>) -> Result<Option<f64>, Workfl
     }
 }
 
+/// `play_video` / `player_switch` の共通開始位置解決。
+/// 優先順: 明示 `start_sec` > URL の `t=`/`start=` > `resume` 履歴位置 > 0.0。
+pub fn resolve_playback_start_sec(
+    video_id: &str,
+    resume: bool,
+    start_sec: Option<f64>,
+    db: &Db,
+) -> Result<f64, WorkflowError> {
+    let id = parse_video_id(video_id)?;
+    let explicit_start =
+        validate_explicit_start(start_sec)?.or_else(|| parse_start_seconds(video_id));
+    match explicit_start {
+        Some(sec) => Ok(sec),
+        None if resume => Ok(db
+            .history_get(&id)?
+            .filter(|h| !h.completed)
+            .map(|h| h.position_sec as f64)
+            .unwrap_or(0.0)),
+        None => Ok(0.0),
+    }
+}
+
 /// `play_video` の共通ワークフロー。
 /// 開始位置の解決順: 明示 `start_sec` > URL の `t=`/`start=` > `resume` 履歴位置 > 0。
 /// 画質式の解決順: インスタンス別指定 > `quality.format`。
@@ -31,19 +53,9 @@ pub async fn play_video(
     db: &Db,
 ) -> Result<u32, WorkflowError> {
     let id = parse_video_id(video_id)?;
-    let explicit_start =
-        validate_explicit_start(start_sec)?.or_else(|| parse_start_seconds(video_id));
-    let id_db = id.clone();
+    let video_input = video_id.to_string();
     let (resolved_start, global_format) = run_db(db, move |db| {
-        let start_sec = match explicit_start {
-            Some(sec) => sec,
-            None if resume => db
-                .history_get(&id_db)?
-                .filter(|h| !h.completed)
-                .map(|h| h.position_sec as f64)
-                .unwrap_or(0.0),
-            None => 0.0,
-        };
+        let start_sec = resolve_playback_start_sec(&video_input, resume, start_sec, db)?;
         let global = db.setting_get(yt::SETTING_QUALITY_FORMAT)?;
         Ok((start_sec, global))
     })
@@ -63,23 +75,11 @@ pub async fn player_switch(
     db: &Db,
 ) -> Result<(), WorkflowError> {
     let id = parse_video_id(video_id)?;
-    let resolved_start = if let Some(sec) = validate_explicit_start(start_sec)? {
-        sec
-    } else if let Some(sec) = parse_start_seconds(video_id) {
-        sec
-    } else if resume {
-        let id_db = id.clone();
-        run_db(db, move |db| {
-            Ok(db
-                .history_get(&id_db)?
-                .filter(|h| !h.completed)
-                .map(|h| h.position_sec as f64)
-                .unwrap_or(0.0))
-        })
-        .await?
-    } else {
-        0.0
-    };
+    let video_input = video_id.to_string();
+    let resolved_start = run_db(db, move |db| {
+        resolve_playback_start_sec(&video_input, resume, start_sec, db)
+    })
+    .await?;
     Ok(players.switch(instance_id, &id, resolved_start).await?)
 }
 
