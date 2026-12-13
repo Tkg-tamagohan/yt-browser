@@ -214,142 +214,161 @@ impl ShellView {
                 })
                 .await;
 
-            let _ = this.update(cx, |view, cx| {
-                view.chat_popup_opening.remove(&vid_for_task);
-                let Ok((ontop, geom, prefs)) = db_res else {
-                    return;
-                };
+            let open_prep = this
+                .update(cx, |view, cx| {
+                    let Ok((ontop, geom, prefs)) = db_res else {
+                        view.chat_popup_opening.remove(&vid_for_task);
+                        return None;
+                    };
 
-                // DB 読込中に起票元プレイヤーが終了または別動画へ切り替わっていれば起動しない
-                if !view.cards.contains_key(&instance_id)
-                    || view
-                        .players
-                        .position_of_instance(instance_id, &vid_for_task)
-                        .is_none()
-                {
-                    return;
-                }
+                    // DB 読込中に起票元プレイヤーが終了または別動画へ切り替わっていれば起動しない
+                    if !view.cards.contains_key(&instance_id)
+                        || view
+                            .players
+                            .position_of_instance(instance_id, &vid_for_task)
+                            .is_none()
+                    {
+                        view.chat_popup_opening.remove(&vid_for_task);
+                        return None;
+                    }
 
-                // 待機中に同動画のポップアップが開かれていたら前面化のみ
-                if view.focus_existing_chat_popup(&vid_for_task, cx) {
-                    view.close_embedded_panel_after_popup(instance_id, &vid_for_task, cx);
-                    return;
-                }
+                    // 待機中に同動画のポップアップが開かれていたら前面化のみ
+                    if view.focus_existing_chat_popup(&vid_for_task, cx) {
+                        view.close_embedded_panel_after_popup(instance_id, &vid_for_task, cx);
+                        view.chat_popup_opening.remove(&vid_for_task);
+                        return None;
+                    }
 
-                // 論理モニター矩形を収集し、画面外保存座標をガードする
-                let displays = cx.displays();
-                let logical_monitors: Vec<(i32, i32, u32, u32)> = if !displays.is_empty() {
-                    displays
-                        .iter()
-                        .map(|d| {
-                            let b = d.bounds();
-                            (
-                                f32::from(b.origin.x).round() as i32,
-                                f32::from(b.origin.y).round() as i32,
-                                f32::from(b.size.width).round().max(0.0) as u32,
-                                f32::from(b.size.height).round().max(0.0) as u32,
-                            )
-                        })
-                        .collect()
-                } else {
-                    view.monitor_provider
-                        .list_monitors()
-                        .into_iter()
-                        .map(|m| (m.x, m.y, m.width, m.height))
-                        .collect()
-                };
+                    // 論理モニター矩形を収集し、画面外保存座標をガードする
+                    let displays = cx.displays();
+                    let logical_monitors: Vec<(i32, i32, u32, u32)> = if !displays.is_empty() {
+                        displays
+                            .iter()
+                            .map(|d| {
+                                let b = d.bounds();
+                                (
+                                    f32::from(b.origin.x).round() as i32,
+                                    f32::from(b.origin.y).round() as i32,
+                                    f32::from(b.size.width).round().max(0.0) as u32,
+                                    f32::from(b.size.height).round().max(0.0) as u32,
+                                )
+                            })
+                            .collect()
+                    } else {
+                        view.monitor_provider
+                            .list_monitors()
+                            .into_iter()
+                            .map(|m| (m.x, m.y, m.width, m.height))
+                            .collect()
+                    };
 
-                let placement = resolve_popup_window_placement(geom, &logical_monitors);
-                let window_size = size(px(placement.width), px(placement.height));
-                let window_bounds = match (placement.x, placement.y) {
-                    (Some(x), Some(y)) => WindowBounds::Windowed(Bounds::new(
-                        point(px(x as f32), px(y as f32)),
-                        window_size,
-                    )),
-                    _ => WindowBounds::Windowed(Bounds::centered(None, window_size, cx)),
-                };
-                let display_id = placement
-                    .display_index
-                    .and_then(|idx| displays.get(idx))
-                    .map(|d| d.id());
-                let title = format!("{} - {}", t(view.lang, "chat.title"), vid_for_task);
+                    let placement = resolve_popup_window_placement(geom, &logical_monitors);
+                    let window_size = size(px(placement.width), px(placement.height));
+                    let window_bounds = match (placement.x, placement.y) {
+                        (Some(x), Some(y)) => WindowBounds::Windowed(Bounds::new(
+                            point(px(x as f32), px(y as f32)),
+                            window_size,
+                        )),
+                        _ => WindowBounds::Windowed(Bounds::centered(None, window_size, cx)),
+                    };
+                    let display_id = placement
+                        .display_index
+                        .and_then(|idx| displays.get(idx))
+                        .map(|d| d.id());
+                    let title = format!("{} - {}", t(view.lang, "chat.title"), vid_for_task);
 
-                // 先にイベント購読・利用者登録・クローズポート登録を行う（作成失敗時は全ロールバック）
-                let event_rx = (view.subscribe_events)();
-                let (close_tx, close_rx) = oneshot::channel::<()>();
-                let close_tx_slot = Arc::new(Mutex::new(Some(close_tx)));
-                {
-                    let _enter = view.rt_handle.enter();
-                    view.chat_poller
-                        .acquire(&vid_for_task, POPUP_CONSUMER, Some(instance_id));
-                }
-                view.popup_registry.register_popup(
-                    &vid_for_task,
-                    Box::new(move || {
-                        if let Ok(mut guard) = close_tx_slot.lock() {
-                            if let Some(tx) = guard.take() {
+                    // 先にイベント購読・利用者登録・クローズポート登録を行う（作成失敗時は全ロールバック）
+                    let event_rx = (view.subscribe_events)();
+                    let (close_tx, close_rx) = oneshot::channel::<()>();
+                    let close_tx_slot = Arc::new(Mutex::new(Some(close_tx)));
+                    {
+                        let _enter = view.rt_handle.enter();
+                        view.chat_poller
+                            .acquire(&vid_for_task, POPUP_CONSUMER, Some(instance_id));
+                    }
+                    view.popup_registry.register_popup(
+                        &vid_for_task,
+                        Box::new(move || {
+                            if let Ok(mut guard) = close_tx_slot.lock() {
+                                if let Some(tx) = guard.take() {
+                                    let _ = tx.send(());
+                                }
+                            }
+                        }),
+                    );
+
+                    let registry_for_cleanup = Arc::clone(&view.popup_registry);
+                    let popups_for_cleanup = Arc::clone(&view.chat_popups);
+                    let (cleanup_tx, cleanup_rx) = tokio::sync::oneshot::channel::<()>();
+                    let cleanup_tx = std::sync::Mutex::new(Some(cleanup_tx));
+                    let init = ChatPopupInit {
+                        video_id: vid_for_task.clone(),
+                        instance_id,
+                        db: view.db.clone(),
+                        rt_handle: view.rt_handle.clone(),
+                        poller: Arc::clone(&view.chat_poller),
+                        players: Arc::clone(&view.players),
+                        event_sink: Arc::clone(&view.event_sink),
+                        event_rx,
+                        close_rx,
+                        initial_ontop: ontop,
+                        initial_prefs: prefs,
+                        initial_theme: view.theme,
+                        initial_lang: view.lang,
+                        initial_ui_font: view.ui_font,
+                        tz_offset_minutes: view.tz_offset_minutes,
+                        window_title: title.clone(),
+                        on_cleanup: Box::new(move |vid| {
+                            registry_for_cleanup.unregister_popup(vid);
+                            if let Ok(mut map) = popups_for_cleanup.lock() {
+                                map.remove(vid);
+                            }
+                            if let Some(tx) = cleanup_tx.lock().ok().and_then(|mut g| g.take()) {
                                 let _ = tx.send(());
                             }
-                        }
-                    }),
-                );
-
-                let registry_for_cleanup = Arc::clone(&view.popup_registry);
-                let popups_for_cleanup = Arc::clone(&view.chat_popups);
-                let (cleanup_tx, cleanup_rx) = tokio::sync::oneshot::channel::<()>();
-                let cleanup_tx = std::sync::Mutex::new(Some(cleanup_tx));
-                let init = ChatPopupInit {
-                    video_id: vid_for_task.clone(),
-                    instance_id,
-                    db: view.db.clone(),
-                    rt_handle: view.rt_handle.clone(),
-                    poller: Arc::clone(&view.chat_poller),
-                    players: Arc::clone(&view.players),
-                    event_sink: Arc::clone(&view.event_sink),
-                    event_rx,
-                    close_rx,
-                    initial_ontop: ontop,
-                    initial_prefs: prefs,
-                    initial_theme: view.theme,
-                    initial_lang: view.lang,
-                    initial_ui_font: view.ui_font,
-                    tz_offset_minutes: view.tz_offset_minutes,
-                    window_title: title.clone(),
-                    on_cleanup: Box::new(move |vid| {
-                        registry_for_cleanup.unregister_popup(vid);
-                        if let Ok(mut map) = popups_for_cleanup.lock() {
-                            map.remove(vid);
-                        }
-                        if let Some(tx) = cleanup_tx.lock().ok().and_then(|mut g| g.take()) {
-                            let _ = tx.send(());
-                        }
-                    }),
-                };
-
-                let open_res = cx.open_window(
-                    WindowOptions {
-                        window_bounds: Some(window_bounds),
-                        titlebar: Some(TitlebarOptions {
-                            title: Some(SharedString::from(title)),
-                            appears_transparent: false,
-                            ..Default::default()
                         }),
-                        display_id,
-                        window_min_size: Some(size(
-                            px(POPUP_MIN_WIDTH_PX),
-                            px(POPUP_MIN_HEIGHT_PX),
-                        )),
-                        is_resizable: true,
-                        is_movable: true,
-                        focus: true,
-                        show: true,
-                        ..Default::default()
-                    },
-                    move |window, cx| cx.new(|cx| ChatPopupView::new(init, window, cx)),
-                );
+                    };
 
-                match open_res {
-                    Ok(win_handle) => {
+                    let open_task = cx.open_window(
+                        WindowOptions {
+                            window_bounds: Some(window_bounds),
+                            titlebar: Some(TitlebarOptions {
+                                title: Some(SharedString::from(title)),
+                                appears_transparent: false,
+                                ..Default::default()
+                            }),
+                            display_id,
+                            window_min_size: Some(size(
+                                px(POPUP_MIN_WIDTH_PX),
+                                px(POPUP_MIN_HEIGHT_PX),
+                            )),
+                            is_resizable: true,
+                            is_movable: true,
+                            focus: true,
+                            show: true,
+                            ..Default::default()
+                        },
+                        move |window, cx| cx.new(|cx| ChatPopupView::new(init, window, cx)),
+                    );
+
+                    Some((
+                        open_task,
+                        cleanup_rx,
+                        Arc::clone(&view.popup_registry),
+                        Arc::clone(&view.chat_poller),
+                    ))
+                })
+                .ok()
+                .flatten();
+
+            let Some((open_task, cleanup_rx, popup_registry, chat_poller)) = open_prep else {
+                return;
+            };
+
+            match open_task.await {
+                Ok(win_handle) => {
+                    let updated = this.update(cx, |view, cx| {
+                        view.chat_popup_opening.remove(&vid_for_task);
                         if let Ok(mut map) = view.chat_popups.lock() {
                             map.insert(vid_for_task.clone(), win_handle);
                         }
@@ -363,8 +382,18 @@ impl ShellView {
                         })
                         .detach();
                         cx.notify();
+                    });
+                    if updated.is_err() {
+                        // 親 ShellView が窓作成完了前に解放されていた場合は窓と関連リソースを即時回収する
+                        let _ = win_handle.update(cx, |view, window, _cx| {
+                            view.finalize_cleanup_with_bounds(window);
+                            window.remove_window();
+                        });
                     }
-                    Err(e) => {
+                }
+                Err(e) => {
+                    let updated = this.update(cx, |view, cx| {
+                        view.chat_popup_opening.remove(&vid_for_task);
                         // 窓作成に失敗した場合は登録済みリソースを対称ロールバックする
                         view.popup_registry.unregister_popup(&vid_for_task);
                         view.chat_poller.release(&vid_for_task, POPUP_CONSUMER);
@@ -376,9 +405,13 @@ impl ShellView {
                             ToastKind::Danger,
                             cx,
                         );
+                    });
+                    if updated.is_err() {
+                        popup_registry.unregister_popup(&vid_for_task);
+                        chat_poller.release(&vid_for_task, POPUP_CONSUMER);
                     }
                 }
-            });
+            }
         })
         .detach();
     }

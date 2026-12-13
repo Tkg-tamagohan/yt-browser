@@ -18,8 +18,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    px, size, AnyWindowHandle, AppContext, Application, Bounds, SharedString, TitlebarOptions,
-    WindowBounds, WindowOptions,
+    px, size, AnyWindowHandle, AppContext, Bounds, SharedString, TitlebarOptions, WindowBounds,
+    WindowOptions,
 };
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
@@ -471,7 +471,7 @@ pub fn run() {
     };
 
     let init_slot = std::sync::Mutex::new(Some(shell_init));
-    Application::new()
+    gpui_platform::application()
         .with_assets(nav_icons::NavIconAssets)
         .run(move |cx| {
             components::bind_keys(cx);
@@ -479,7 +479,7 @@ pub fn run() {
             let closing_children: Rc<Cell<bool>> = Rc::new(Cell::new(false));
             let main_for_close = Rc::clone(&main_window_handle);
             let closing_for_close = Rc::clone(&closing_children);
-            cx.on_window_closed(move |cx| {
+            cx.on_window_closed(move |cx, _closed_window_id| {
                 // メインウィンドウ閉鎖時は開いている全チャットポップアップを確実に閉鎖し、
                 // 最終 geometry を確定保存してからアプリを終了する
                 if let Some(main_h) = main_for_close.get() {
@@ -510,7 +510,8 @@ pub fn run() {
             let init = init_slot.lock().ok().and_then(|mut s| s.take());
             if let Some(init) = init {
                 const MAIN_WINDOW_TITLE: &str = "yt-browser";
-                if let Ok(handle) = cx.open_window(
+                let main_for_open = Rc::clone(&main_window_handle);
+                let open_task = cx.open_window(
                     WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
                         titlebar: Some(TitlebarOptions {
@@ -525,18 +526,28 @@ pub fn run() {
                         ..Default::default()
                     },
                     move |window, cx| cx.new(|cx| ShellView::new(init, window, cx)),
-                ) {
-                    main_window_handle.set(Some(handle.into()));
-                    if let Some(hwnd) =
-                        platform::find_current_process_window_by_title(MAIN_WINDOW_TITLE)
-                            .or_else(find_current_process_first_window)
-                    {
-                        register_main_window_hwnd(hwnd);
-                        platform::apply_app_icon_to_hwnd(hwnd);
+                );
+                cx.spawn(async move |cx| match open_task.await {
+                    Ok(handle) => {
+                        main_for_open.set(Some(handle.into()));
+                        if let Some(hwnd) =
+                            platform::find_current_process_window_by_title(MAIN_WINDOW_TITLE)
+                                .or_else(find_current_process_first_window)
+                        {
+                            register_main_window_hwnd(hwnd);
+                            platform::apply_app_icon_to_hwnd(hwnd);
+                        }
+                        cx.update(|cx| cx.activate(true));
                     }
-                }
+                    Err(e) => {
+                        tracing::error!(error = %e, "メインウィンドウの作成に失敗");
+                        cx.update(|cx| cx.quit());
+                    }
+                })
+                .detach();
+            } else {
+                cx.activate(true);
             }
-            cx.activate(true);
         });
 
     // ---- 終了時クリーンアップ ----

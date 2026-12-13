@@ -223,7 +223,7 @@ impl ShellView {
         cx: &mut Context<Self>,
     ) {
         if has_any_focused_text_input_handle(&self.text_input_focus_states(window, cx)) {
-            window.blur();
+            window.blur(cx);
         }
         self.clear_all_text_input_marked_text(cx);
     }
@@ -564,7 +564,7 @@ impl ShellView {
                             .focus_handle(cx)
                             .is_focused(window)
                         {
-                            window.blur();
+                            window.blur(cx);
                         }
                         self.close_video_context_menu(cx);
                     }

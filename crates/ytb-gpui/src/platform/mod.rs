@@ -559,7 +559,7 @@ pub fn bring_hwnd_to_front(_hwnd: isize) {}
 
 /// 実行ファイル埋め込みアイコン（`IDI_ICON = 1`）を指定ウィンドウの `ICON_BIG` / `ICON_SMALL` へ適用する。
 ///
-/// `gpui 0.2.2` は `WNDCLASSW.hIcon` へ ID 1 を自動ロードするが、16x16 タイトルバー用
+/// `gpui 0.3.0` は `WNDCLASSW.hIcon` へ ID 1 を自動ロードするが、16x16 タイトルバー用
 /// `ICON_SMALL` を明示適用することでタスクバー・タイトルバー双方を最適解像度で表示する。
 #[cfg(windows)]
 pub fn apply_app_icon_to_hwnd(hwnd: isize) {

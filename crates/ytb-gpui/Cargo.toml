@@ -17,13 +17,13 @@ path = "src/main.rs"
 
 [dependencies]
 ytb-core = { path = "../ytb-core" }
-# Zed 公式 crates.io 公開版（公開 7 日ルール適合、ライセンス: Apache-2.0）。
-# Windows では不要な wayland / x11 feature を除外する。
-gpui = { version = "=0.2.2", default-features = false, features = [
-  "font-kit",
+# Zed 公式 crates.io 公開版（ライセンス: Apache-2.0）。
+# Windows 専用ビルドのため wayland / x11 feature は含めない。
+gpui = { version = "=0.3.0", default-features = false, features = [
   "windows-manifest",
 ] }
-# gpui 0.2.2 が既に依存している image 0.25.10（MIT OR Apache-2.0）を共用し、Cargo.lock 推移依存増 0 を維持する。
+gpui_platform = { version = "=0.3.0", default-features = false }
+# gpui 0.3.0 が依存している image 0.25 系（MIT OR Apache-2.0）を共用する。
 image = { version = "0.25", default-features = false, features = [
   "bmp",
   "gif",
@@ -68,7 +68,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [target."cfg(windows)".build-dependencies]
-# gpui 0.2.2 が既に依存している embed-resource 3 系を共用し、Cargo.lock 推移依存増 0 を維持する。
+# gpui 0.3.0 が依存している embed-resource 3 系を共用する。
 embed-resource = "3"
 
 [dev-dependencies]

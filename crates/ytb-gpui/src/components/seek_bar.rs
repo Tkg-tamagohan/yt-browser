@@ -92,7 +92,7 @@ impl SeekBar {
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         cx.emit(SeekBarEvent::Focus);
         if !self.has_valid_duration() {
             return;

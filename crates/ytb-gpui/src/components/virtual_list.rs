@@ -45,7 +45,7 @@ pub fn visible_range_with_overscan(
     start..end
 }
 
-/// `gpui 0.2.2` の `uniform_list` が毎フレーム先頭 2 回呼ぶ `measure_item`（`0..1`）かを判定する。
+/// `gpui 0.3.0` の `uniform_list` が毎フレーム先頭 2 回呼ぶ `measure_item`（`0..1`）かを判定する。
 ///
 /// `request_layout` と `prepaint` 冒頭の計 2 回は固定行高ダミーを返して `render_range` の
 /// 副作用（`ProtectedThumbScope` の `0..1` 反転・`PrefetchGuard` のバケット 0 反転・
@@ -85,7 +85,7 @@ where
                 .collect::<Vec<AnyElement>>()
         }),
     )
-    .track_scroll(scroll_handle.clone())
+    .track_scroll(scroll_handle)
 }
 
 #[cfg(test)]
