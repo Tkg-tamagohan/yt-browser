@@ -462,8 +462,9 @@ impl PlayerSession {
     }
 
     /// 終端到達を世代・シーク系列・音声 epoch 付きで再検証し、
-    /// eof-reached / end-file("eof") を確定送出する。
-    pub(super) fn finalize_eof(&self, generation: u64, audio_epoch: Option<u64>) {
+    /// eof-reached を確定送出する（keep-open 無効時は別スレッドでメディアを
+    /// アンロードしてから end-file("eof") を送出する）。
+    pub(super) fn finalize_eof(self: &Arc<Self>, generation: u64, audio_epoch: Option<u64>) {
         let (playback, position, seek_seq) = {
             let core = self.core.lock().expect("session core poisoned");
             if core.generation != generation || core.eof_reached || core.seek_in_progress {
@@ -542,9 +543,34 @@ impl PlayerSession {
         if let Some(value) = ObservableProperty::TimePos.read_value(self) {
             events.extend(self.observer_events(ObservableProperty::TimePos, value));
         }
-        events.push(SessionEvent::Broadcast(end_file_event("eof")));
         self.emit_events(events);
         self.notify_state_change();
+        if !self.keep_open {
+            // 音声出力コールバック／スレッド上での自己 join デッドロックを避けるため、
+            // メディア実体のアンロードとアイドル音声ストリーム解放を別スレッドへ委譲する。
+            let session = Arc::clone(self);
+            let spawn_res = std::thread::Builder::new()
+                .name("ytb-eof-unload".to_string())
+                .spawn(move || {
+                    if session
+                        .stop_current_playback_matching_with_events(
+                            true,
+                            Some(generation),
+                            None,
+                            false,
+                            |_had_media| vec![SessionEvent::Broadcast(end_file_event("eof"))],
+                        )
+                        .is_some()
+                    {
+                        session.notify_state_change();
+                    }
+                });
+            if let Err(error) = spawn_res {
+                tracing::warn!(%error, "EOF アンロードスレッド起動失敗のため end-file(\"eof\") のみ送出");
+                self.emit_events(vec![SessionEvent::Broadcast(end_file_event("eof"))]);
+                self.notify_state_change();
+            }
+        }
     }
 
     pub(super) fn is_current_generation(&self, generation: u64) -> bool {
@@ -673,9 +699,31 @@ impl PlayerSession {
             .expect("generation を限定しない停止は必ず実行できる")
     }
 
+    #[cfg(test)]
     pub(super) fn stop_current_playback_for_load(&self, url: &str) -> (bool, u64) {
         self.stop_current_playback_matching(true, None, Some(url), true)
             .expect("generation を限定しない停止は必ず実行できる")
+    }
+
+    pub(super) fn stop_current_playback_for_load_and_start(
+        &self,
+        url: &str,
+        clear_subtitles: bool,
+    ) -> (bool, u64) {
+        let _operation = self
+            .playback_operation
+            .lock()
+            .expect("playback operation poisoned");
+        let (had_media, generation) = self
+            .stop_current_playback_locked(true, None, Some(url), true, clear_subtitles)
+            .expect("generation を限定しない停止は必ず実行できる");
+        let mut events = Vec::new();
+        if had_media {
+            events.push(SessionEvent::Broadcast(end_file_event("stop")));
+        }
+        events.push(SessionEvent::Broadcast(simple_event("start-file")));
+        self.emit_events(events);
+        (had_media, generation)
     }
 
     pub(super) fn stop_current_playback_matching(
@@ -685,10 +733,49 @@ impl PlayerSession {
         new_source_url: Option<&str>,
         overlap_teardown: bool,
     ) -> Option<(bool, u64)> {
+        self.stop_current_playback_matching_with_events(
+            advance_generation,
+            expected_generation,
+            new_source_url,
+            overlap_teardown,
+            |_| Vec::new(),
+        )
+    }
+
+    pub(super) fn stop_current_playback_matching_with_events(
+        &self,
+        advance_generation: bool,
+        expected_generation: Option<u64>,
+        new_source_url: Option<&str>,
+        overlap_teardown: bool,
+        build_events: impl FnOnce(bool) -> Vec<SessionEvent>,
+    ) -> Option<(bool, u64)> {
         let _operation = self
             .playback_operation
             .lock()
             .expect("playback operation poisoned");
+        let result = self.stop_current_playback_locked(
+            advance_generation,
+            expected_generation,
+            new_source_url,
+            overlap_teardown,
+            false,
+        )?;
+        let extra_events = build_events(result.0);
+        if !extra_events.is_empty() {
+            self.emit_events(extra_events);
+        }
+        Some(result)
+    }
+
+    fn stop_current_playback_locked(
+        &self,
+        advance_generation: bool,
+        expected_generation: Option<u64>,
+        new_source_url: Option<&str>,
+        overlap_teardown: bool,
+        clear_subtitles: bool,
+    ) -> Option<(bool, u64)> {
         let (playback, mut handle, streaming_audio, video, generation, stopped_cache_state) = {
             let mut core = self.core.lock().expect("session core poisoned");
             if expected_generation.is_some_and(|expected| core.generation != expected) {
@@ -707,6 +794,10 @@ impl PlayerSession {
                     core.subtitles.clear();
                     core.sid = SidSelection::Auto;
                 }
+            }
+            if clear_subtitles {
+                core.subtitles.clear();
+                core.sid = SidSelection::Auto;
             }
             if advance_generation {
                 core.generation += 1;
@@ -851,11 +942,12 @@ impl PlayerSession {
     }
 
     pub(super) fn fail_active_stream(self: &Arc<Self>, generation: u64) {
-        if self
-            .stop_current_playback_matching(true, Some(generation), None, false)
-            .is_some()
-        {
-            self.emit_events(vec![SessionEvent::Broadcast(end_file_event("error"))]);
-        }
+        let _ = self.stop_current_playback_matching_with_events(
+            true,
+            Some(generation),
+            None,
+            false,
+            |_| vec![SessionEvent::Broadcast(end_file_event("error"))],
+        );
     }
 }

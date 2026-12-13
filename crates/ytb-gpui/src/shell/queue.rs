@@ -8,6 +8,9 @@ use tokio::sync::oneshot;
 use ytb_core::model::{normalize_video_id, VideoRef};
 use ytb_core::workflow;
 
+/// キュー連続再生開始時のレジューム設定（Issue #426: 常に先頭 0.0 秒から開始する）。
+pub(super) const QUEUE_START_RESUME: bool = false;
+
 use crate::components::button::{button, ButtonVariant};
 use crate::components::toast::ToastKind;
 use crate::i18n::{t, t_fmt};
@@ -881,7 +884,15 @@ impl ShellView {
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move {
-                    workflow::player::play_video(&vid, true, None, None, &players, &db).await
+                    workflow::player::play_video(
+                        &vid,
+                        QUEUE_START_RESUME,
+                        None,
+                        None,
+                        &players,
+                        &db,
+                    )
+                    .await
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {

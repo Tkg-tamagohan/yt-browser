@@ -1128,6 +1128,8 @@ fn v42_fallback_001_manifest_failure_falls_back_once_to_loadfile_without_loop() 
 #[derive(Clone, Copy)]
 enum MockManifestBehavior {
     Succeed,
+    /// `load-manifest` / `loadfile` で遅延 `end-file("eof")` + アンロード `end-file("stop")` + `file-loaded` を送る。
+    SucceedWithStaleEofAndStop,
     Fail403Async,
     RejectInvalidParamWithEndFile,
 }
@@ -1214,8 +1216,22 @@ async fn spawn_mock_ipc_worker(
                                 let _ = w.write_all((ev.to_string() + "\n").as_bytes()).await;
                             }
                         } else if cmd_name == "loadfile" || cmd_name == "load-manifest" {
-                            let ev = json!({"event":"file-loaded"});
-                            let _ = w.write_all((ev.to_string() + "\n").as_bytes()).await;
+                            if matches!(
+                                manifest_behavior,
+                                MockManifestBehavior::SucceedWithStaleEofAndStop
+                            ) {
+                                let events = [
+                                    json!({"event":"end-file","reason":"eof"}),
+                                    json!({"event":"end-file","reason":"stop"}),
+                                    json!({"event":"file-loaded"}),
+                                ];
+                                for ev in events {
+                                    let _ = w.write_all((ev.to_string() + "\n").as_bytes()).await;
+                                }
+                            } else {
+                                let ev = json!({"event":"file-loaded"});
+                                let _ = w.write_all((ev.to_string() + "\n").as_bytes()).await;
+                            }
                         }
                     }
                     pushed = push_rx.recv() => {
@@ -1291,8 +1307,22 @@ async fn spawn_mock_ipc_worker(
                                 let _ = w.write_all((ev.to_string() + "\n").as_bytes()).await;
                             }
                         } else if cmd_name == "loadfile" || cmd_name == "load-manifest" {
-                            let ev = json!({"event":"file-loaded"});
-                            let _ = w.write_all((ev.to_string() + "\n").as_bytes()).await;
+                            if matches!(
+                                manifest_behavior,
+                                MockManifestBehavior::SucceedWithStaleEofAndStop
+                            ) {
+                                let events = [
+                                    json!({"event":"end-file","reason":"eof"}),
+                                    json!({"event":"end-file","reason":"stop"}),
+                                    json!({"event":"file-loaded"}),
+                                ];
+                                for ev in events {
+                                    let _ = w.write_all((ev.to_string() + "\n").as_bytes()).await;
+                                }
+                            } else {
+                                let ev = json!({"event":"file-loaded"});
+                                let _ = w.write_all((ev.to_string() + "\n").as_bytes()).await;
+                            }
                         }
                     }
                     pushed = push_rx.recv() => {
@@ -1887,6 +1917,180 @@ async fn v42_e2e_global_quality_no_latch_and_load_manifest_syncs_ytdl() {
             && c[1] == "ytdl-format"
             && c[2] == "bv*[height<=1080]+ba/b"),
         "全体画質変更で新画質へリロードされること: {reload_cmds:?}"
+    );
+
+    player.abort_pump().await;
+    drop(push_tx);
+    server_handle.abort();
+}
+
+/// Issue #426 回帰テスト: `PrefetchSlot::Ready` ヒット時の `--keep-open=yes` 連続再生で
+/// `eof-reached=true` → `load-manifest` → 遅延 `end-file("eof")` + アンロード `end-file("stop")`
+/// が連続到着しても `end-file("stop")` が終端誤認されず、Track 1 → Track 2 → Track 3 が
+/// 1 曲飛ばしなく順番に再生されることを検証する。
+#[tokio::test]
+async fn issue426_ready_prefetch_keep_open_eof_does_not_skip_track() {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use tokio::sync::Notify;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let resolved_notify = Arc::new(Notify::new());
+    let hook: super::PrefetchResolverHook = {
+        let calls = Arc::clone(&calls);
+        let resolved_notify = Arc::clone(&resolved_notify);
+        Arc::new(move |key, _timeout| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let resolved_notify = Arc::clone(&resolved_notify);
+            Box::pin(async move {
+                let manifest = super::super::prefetch::PrefetchedManifest {
+                    manifest: super::super::prefetch::IpcManifestPayload {
+                        video: super::super::prefetch::IpcManifestStreamSource {
+                            url: format!("https://rr1---sn-test.googlevideo.com/{}", key.video_id),
+                            headers: BTreeMap::new(),
+                            ext: "mp4".to_string(),
+                            protocol: "https".to_string(),
+                            codec: "av01".to_string(),
+                            width: Some(1920),
+                            height: Some(1080),
+                            fps: Some(60.0),
+                        },
+                        audio: None,
+                        duration_seconds: Some(60.0),
+                        subtitles: Vec::new(),
+                        title: key.video_id.clone(),
+                        source_url: None,
+                    },
+                    expires_at: Instant::now() + Duration::from_secs(600),
+                };
+                resolved_notify.notify_waiters();
+                Ok(manifest)
+            })
+        })
+    };
+
+    let (ipc, ev_rx, received, push_tx, server_handle) =
+        spawn_mock_ipc_worker(MockManifestBehavior::SucceedWithStaleEofAndStop).await;
+    let player = super::MpvPlayer::new_for_ipc_test(
+        super::PlayerBackend::YtbPlayer,
+        ipc,
+        ev_rx,
+        None,
+        Some(hook),
+    )
+    .await;
+    let mut loaded_rx = player.subscribe_file_loaded();
+    let mut ended_rx = player.subscribe_ended();
+
+    // Track 1 再生中としてキューに Track 2 (VID_2) と Track 3 (VID_3) を武装する
+    assert!(player.set_queue(vec![arm(2, "VID_2"), arm(3, "VID_3")], false, None));
+    push_tx
+        .send(json!({"event":"file-loaded"}).to_string())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while *loaded_rx.borrow() < 1 {
+            loaded_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    // VID_2 の先読みが Ready 状態へ完了するまで待機する
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while calls.load(Ordering::SeqCst) < 1 {
+            resolved_notify.notified().await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Track 1 の自然終端 (keep-open=yes)
+    push_tx
+        .send(
+            json!({"event":"property-change","id":1,"name":"eof-reached","data":true}).to_string(),
+        )
+        .await
+        .unwrap();
+    let sig1 = tokio::time::timeout(Duration::from_secs(2), ended_rx.recv())
+        .await
+        .expect("Track 1 の eof 終端通知")
+        .unwrap();
+    assert_eq!(sig1.reason, "eof");
+    assert!(sig1.kept_open);
+
+    let next1 = player
+        .take_next_for_end(&sig1.reason, "VID_1")
+        .expect("Track 2 が取り出せること");
+    assert_eq!(next1.video_id, "VID_2");
+
+    // Ready ヒットで load-manifest を送出（モックが遅延 end-file("eof") + end-file("stop") + file-loaded を返す）
+    player
+        .continue_video("VID_2", 0.0, &sig1.reason, sig1.kept_open)
+        .await
+        .expect("Track 2 の continue_video が成功すること");
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while *loaded_rx.borrow() < 2 {
+            loaded_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    // end-file("stop") が誤って終端通知（1 曲飛ばし）を発火していないこと
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        ended_rx.try_recv().is_err(),
+        "Track 2 遷移時の end-file(eof/stop) が誤終端として発火してはいけない"
+    );
+
+    // Track 2 の自然終端 (keep-open=yes) → Track 3 へ正しく遷移する
+    push_tx
+        .send(
+            json!({"event":"property-change","id":1,"name":"eof-reached","data":true}).to_string(),
+        )
+        .await
+        .unwrap();
+    let sig2 = tokio::time::timeout(Duration::from_secs(2), ended_rx.recv())
+        .await
+        .expect("Track 2 の eof 終端通知")
+        .unwrap();
+    assert_eq!(sig2.reason, "eof");
+    assert!(sig2.kept_open);
+
+    let next2 = player
+        .take_next_for_end(&sig2.reason, "VID_2")
+        .expect("Track 3 が取り出せること");
+    assert_eq!(next2.video_id, "VID_3");
+
+    player
+        .continue_video("VID_3", 0.0, &sig2.reason, sig2.kept_open)
+        .await
+        .expect("Track 3 の continue_video が成功すること");
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while *loaded_rx.borrow() < 3 {
+            loaded_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+
+    let cmds = received.lock().unwrap().clone();
+    let manifest_urls: Vec<&str> = cmds
+        .iter()
+        .filter(|c| c[0] == "load-manifest")
+        .filter_map(|c| c[1]["source_url"].as_str())
+        .collect();
+    assert_eq!(
+        manifest_urls,
+        vec![
+            "https://www.youtube.com/watch?v=VID_2",
+            "https://www.youtube.com/watch?v=VID_3",
+        ],
+        "Track 2 と Track 3 が欠落せず順番に load-manifest で再生されること: {cmds:?}"
     );
 
     player.abort_pump().await;

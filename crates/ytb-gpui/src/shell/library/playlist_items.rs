@@ -22,6 +22,9 @@ use crate::logic::queue::{PersistJob, QueueEffects};
 
 use super::super::{NavTab, ShellView};
 
+/// プレイリスト連続再生開始・切替時のレジューム設定（Issue #426: 常に先頭 0.0 秒から開始する）。
+const PLAYLIST_QUEUE_RESUME: bool = false;
+
 impl ShellView {
     /// プレイリスト項目一覧の再取得反映後に、コンテキストメニュー・ショートカット選択・先読みを整える。
     fn sync_playlist_items_after_reload(&mut self, cx: &mut Context<Self>) {
@@ -668,7 +671,7 @@ impl ShellView {
                         workflow::player::player_switch(
                             inst_id,
                             &target_vid,
-                            true,
+                            PLAYLIST_QUEUE_RESUME,
                             None,
                             &players,
                             &db,
@@ -676,8 +679,15 @@ impl ShellView {
                         .await?;
                         Ok::<u32, workflow::WorkflowError>(inst_id)
                     } else {
-                        workflow::player::play_video(&target_vid, true, None, None, &players, &db)
-                            .await
+                        workflow::player::play_video(
+                            &target_vid,
+                            PLAYLIST_QUEUE_RESUME,
+                            None,
+                            None,
+                            &players,
+                            &db,
+                        )
+                        .await
                     }
                 })
                 .await;
@@ -973,5 +983,36 @@ impl ShellView {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PLAYLIST_QUEUE_RESUME;
+    use crate::shell::queue::QUEUE_START_RESUME;
+    use ytb_core::db::Db;
+    use ytb_core::workflow::player::resolve_playback_start_sec;
+
+    /// Issue #426 回帰テスト: 未完了履歴（position_sec > 0, completed = false）が存在しても、
+    /// プレイリスト連続再生（`PLAYLIST_QUEUE_RESUME`）およびキュー開始（`QUEUE_START_RESUME`）は
+    /// 常に 0.0 秒から開始され、対照群である単発レジューム再生（`resume = true`）は履歴位置を
+    /// 維持することを検証する。
+    #[test]
+    fn issue426_playlist_and_queue_launch_start_at_zero_even_with_unfinished_history() {
+        let db = Db::connect_in_memory().unwrap();
+        let vid = "dQw4w9WgXcQ";
+        db.history_update_progress(vid, "Sample", 123.0, Some(300), false)
+            .unwrap();
+
+        let playlist_start =
+            resolve_playback_start_sec(vid, PLAYLIST_QUEUE_RESUME, None, &db).unwrap();
+        assert_eq!(playlist_start, 0.0);
+
+        let queue_start = resolve_playback_start_sec(vid, QUEUE_START_RESUME, None, &db).unwrap();
+        assert_eq!(queue_start, 0.0);
+
+        // 対照群: 単発再生のレジューム指定では未完了履歴の位置が復元される
+        let single_resume_start = resolve_playback_start_sec(vid, true, None, &db).unwrap();
+        assert_eq!(single_resume_start, 123.0);
     }
 }
