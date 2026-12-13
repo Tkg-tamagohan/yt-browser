@@ -314,7 +314,7 @@ impl PlayerSession {
         self.window_link.set_playback(
             video_shared.clone(),
             playback.clone(),
-            start,
+            effective_start,
             media.duration,
             generation,
         );

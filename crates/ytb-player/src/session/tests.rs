@@ -2170,4 +2170,53 @@ fn live_session_normalizes_nonzero_start_suppresses_seek_and_updates_anchor_mast
         "step_position_notifier で LivePtsAnchor.master_seconds が更新されること: {}",
         anchor.master_seconds()
     );
+
+    // ライブ配信中に A-B ループが設定されて position >= b に達しても
+    // step_position_notifier は LoopSeek を返さず、time-pos 通知が継続する
+    {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.ab_loop_a = Some(0.2);
+        core.ab_loop_b = Some(0.5);
+        let playback = core.playback.as_ref().expect("playback");
+        playback.clock.advance(48_000);
+    }
+    assert!(
+        session.step_position_notifier().is_none(),
+        "ライブ配信では A-B ループの LoopSeek アクションを発火しないこと"
+    );
+    assert!(
+        !session.loop_seek_if_still_valid(0.2, 0.5, 0, 0),
+        "ライブ配信では loop_seek_if_still_valid も false を返すこと"
+    );
+    let updated_pos = session
+        .property_value("time-pos")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(-1.0);
+    assert!(
+        (updated_pos - 2.0).abs() < 0.05,
+        "A-B ループ設定下でもライブの time-pos 通知が継続すること: {updated_pos}"
+    );
+}
+
+#[test]
+fn live_video_only_finish_media_load_normalizes_window_link_fallback_clock() {
+    let session = session();
+    let media = LoadedMedia {
+        audio_track: None,
+        streaming_audio: None,
+        video: None,
+        duration: 0.0,
+        is_live: true,
+        live_pts_anchor: Some(Arc::new(crate::demux::LivePtsAnchor::new(0.0))),
+        title: "video-only-live".to_string(),
+        subtitles: Vec::new(),
+    };
+
+    // 音声なしライブの再ロードで start = 45.0 が渡されても window_link の fallback_clock は 0.0 基準になる
+    session.finish_media_load(0, media, 45.0, false, Vec::new());
+    let fallback = session.window_link.fallback_seconds();
+    assert!(
+        fallback < 1.0,
+        "window_link.fallback_seconds() が 0.0 基準へ正規化されること: {fallback}"
+    );
 }
