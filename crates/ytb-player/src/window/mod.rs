@@ -37,15 +37,21 @@ pub use link::{
 #[cfg(windows)]
 use borderless_win32::ActiveWindowDrag;
 use borderless_win32::PlaybackTimerResolution;
-use geometry::{sanitize_dar, sanitize_scale};
+#[cfg(windows)]
+use geometry::DragCoalescer;
+use geometry::{merge_resize_retry_schedule, sanitize_dar, sanitize_scale, WindowWakeSchedule};
 
 #[cfg(test)]
 use crate::overlay::{HitZone, ResizeEdge};
+#[cfg(all(test, not(windows)))]
+use geometry::DragCoalescer;
 #[cfg(test)]
 use geometry::{
-    decide_non_windows_resize_action, resolve_preferred_monitor, should_apply_window_level,
-    should_clear_hover_after_geometry_change, should_reapply_topmost_on_fullscreen_exit,
-    should_skip_redundant_present, NonWindowsResizeAction,
+    decide_non_windows_resize_action, decide_resize_waitable_step, resolve_preferred_monitor,
+    should_apply_window_level, should_clear_hover_after_geometry_change,
+    should_reapply_topmost_on_fullscreen_exit, should_skip_redundant_present,
+    NonWindowsResizeAction, ResizeRetryScheduleMerge, ResizeWaitableDecision,
+    RESIZE_RETRY_INTERVAL, RESIZE_WAITABLE_FALLBACK_MAX,
 };
 #[cfg(test)]
 use input::{mouse_wheel_volume_ticks, unmodified_frame_step_key};
@@ -91,6 +97,9 @@ struct PlayerWindowApp {
     modifiers: ModifiersState,
     timer_resolution: PlaybackTimerResolution,
     pending_resize: Option<(u32, u32)>,
+    #[cfg(windows)]
+    pending_resize_since: Option<Instant>,
+    resize_retry_deadline: Option<Instant>,
     scheduled_frame_redraw: bool,
     force_repaint: bool,
     overlay_cache: TitleBarOverlayCache,
@@ -107,6 +116,8 @@ struct PlayerWindowApp {
     pre_fullscreen_pos: Option<PhysicalPosition<i32>>,
     #[cfg(windows)]
     active_drag: Option<ActiveWindowDrag>,
+    #[cfg(windows)]
+    drag_coalescer: DragCoalescer,
     #[cfg(windows)]
     button_capture_active: bool,
     #[cfg(not(windows))]
@@ -148,6 +159,9 @@ impl PlayerWindowApp {
             modifiers: ModifiersState::empty(),
             timer_resolution: PlaybackTimerResolution::default(),
             pending_resize: None,
+            #[cfg(windows)]
+            pending_resize_since: None,
+            resize_retry_deadline: None,
             scheduled_frame_redraw: false,
             force_repaint: false,
             overlay_cache: TitleBarOverlayCache::new(),
@@ -164,6 +178,8 @@ impl PlayerWindowApp {
             pre_fullscreen_pos: None,
             #[cfg(windows)]
             active_drag: None,
+            #[cfg(windows)]
+            drag_coalescer: DragCoalescer::default(),
             #[cfg(windows)]
             button_capture_active: false,
             #[cfg(not(windows))]
@@ -274,12 +290,6 @@ impl PlayerWindowApp {
 enum WindowUserEvent {
     Wake,
     FrameArrived,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WindowWakeSchedule {
-    Wait,
-    WakeAt(Instant),
 }
 
 fn window_wake_schedule(
@@ -410,6 +420,7 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
             return;
         }
         self.apply_window_state(event_loop);
+        self.flush_pending_drag(false);
         let (video, audio, generation) = self.link.playback();
         let playing = video.is_some() && !self.link.playback_paused();
         let speed = audio
@@ -444,8 +455,9 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
             .map(|video| video.params().frame_interval())
             .unwrap_or(1.0 / 30.0);
         let next_pts = video.and_then(|video| video.front_pts_seconds());
-        let schedule = window_wake_schedule(
-            Instant::now(),
+        let now = Instant::now();
+        let base_schedule = window_wake_schedule(
+            now,
             playing,
             step_pending,
             next_pts,
@@ -453,6 +465,18 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
             speed,
             frame_interval,
         );
+        let merged =
+            merge_resize_retry_schedule(now, hidden, base_schedule, self.resize_retry_deadline);
+        self.resize_retry_deadline = merged.remaining_deadline;
+        let mut redraw_requested = false;
+        if merged.trigger_resize_redraw {
+            self.force_repaint = true;
+            if let Some(window) = &self.window {
+                window.request_redraw();
+                redraw_requested = true;
+            }
+        }
+        let schedule = merged.schedule;
         // 実際に次フレーム起床が必要な間だけ 1ms タイマーを有効化し、
         // 一時停止・空キュー・--keep-open=no の EOF 待機では即時解除する。
         self.timer_resolution
@@ -468,8 +492,10 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
                         ));
                     } else {
                         self.scheduled_frame_redraw = true;
-                        if let Some(window) = &self.window {
-                            window.request_redraw();
+                        if !redraw_requested {
+                            if let Some(window) = &self.window {
+                                window.request_redraw();
+                            }
                         }
                         event_loop.set_control_flow(ControlFlow::Wait);
                     }

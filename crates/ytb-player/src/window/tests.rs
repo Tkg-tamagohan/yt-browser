@@ -694,3 +694,196 @@ fn hover_clear_after_geometry_change_handles_mode_and_bounds() {
         false,
     ));
 }
+
+#[test]
+fn p12_drag_001_coalescer_batches_moves_skips_duplicates_and_tracks_dpi_size_changes() {
+    let start_rect = PixelRect {
+        x: 100,
+        y: 200,
+        width: 480,
+        height: 270,
+    };
+    let mut coalescer = DragCoalescer::default();
+    coalescer.start(Some(start_rect));
+
+    // 1) 未保留かつ force=false では計算クロージャを呼ばず None を返す
+    let mut calls = 0usize;
+    assert_eq!(
+        coalescer.take_update(false, || {
+            calls += 1;
+            Some(start_rect)
+        }),
+        None
+    );
+    assert_eq!(calls, 0);
+
+    // 2) 初期矩形と同値なら SetWindowPos を再発行しない
+    coalescer.mark_pending();
+    assert_eq!(coalescer.take_update(false, || Some(start_rect)), None);
+
+    // 3) 連続 mark_pending() を 1 回の take_update へコアレスし、2 回目は未保留でスキップ
+    coalescer.mark_pending();
+    coalescer.mark_pending();
+    coalescer.mark_pending();
+    let moved_rect = PixelRect {
+        x: 140,
+        y: 230,
+        width: 480,
+        height: 270,
+    };
+    assert_eq!(
+        coalescer.take_update(false, || Some(moved_rect)),
+        Some(moved_rect)
+    );
+    assert_eq!(coalescer.take_update(false, || Some(moved_rect)), None);
+
+    // 4) 異 DPI 跨ぎ等で座標が同一でも幅高が変わった場合は同値扱いせず更新を返す
+    coalescer.mark_pending();
+    let dpi_resized_rect = PixelRect {
+        x: 140,
+        y: 230,
+        width: 720,
+        height: 405,
+    };
+    assert_eq!(
+        coalescer.take_update(false, || Some(dpi_resized_rect)),
+        Some(dpi_resized_rect)
+    );
+
+    // 5) Left Released 相当の force=true は未保留でも最新位置を取りこぼさず適用する
+    let final_rect = PixelRect {
+        x: 160,
+        y: 250,
+        width: 720,
+        height: 405,
+    };
+    assert_eq!(
+        coalescer.take_update(true, || Some(final_rect)),
+        Some(final_rect)
+    );
+    // 同じ矩形の再 force は重複適用しない
+    assert_eq!(coalescer.take_update(true, || Some(final_rect)), None);
+
+    // 6) reset() で保留と直前矩形が初期化され、次ドラッグで旧最終矩形でも適用可能になる
+    coalescer.mark_pending();
+    coalescer.reset();
+    assert_eq!(coalescer.take_update(false, || Some(final_rect)), None);
+    coalescer.mark_pending();
+    assert_eq!(
+        coalescer.take_update(false, || Some(final_rect)),
+        Some(final_rect)
+    );
+}
+
+#[test]
+fn p12_wait_001_nonblocking_waitable_decision_and_retry_schedule_merge() {
+    let t0 = Instant::now();
+
+    // 1) slot 取得成功時は即 Proceed
+    assert_eq!(
+        decide_resize_waitable_step(t0, true, Some(t0), None),
+        ResizeWaitableDecision::Proceed
+    );
+
+    // 2) slot 未取得かつ経過 < 32 ms は 2 ms 後の deadline を設定して延期
+    let first_deadline = t0 + RESIZE_RETRY_INTERVAL;
+    assert_eq!(
+        decide_resize_waitable_step(t0, false, Some(t0), None),
+        ResizeWaitableDecision::Defer {
+            next_deadline: first_deadline,
+        }
+    );
+
+    // 3) 延期中の連続 WM_SIZE（1 ms 後）で既存の未期限切れ deadline を後ろ倒ししない（飢餓防止）
+    let t_mid = t0 + Duration::from_millis(1);
+    assert_eq!(
+        decide_resize_waitable_step(t_mid, false, Some(t0), Some(first_deadline)),
+        ResizeWaitableDecision::Defer {
+            next_deadline: first_deadline,
+        }
+    );
+
+    // 4) 既存 deadline に到達済み（<= now）かつ < 32 ms なら新しく now + 2 ms を設定する
+    assert_eq!(
+        decide_resize_waitable_step(first_deadline, false, Some(t0), Some(first_deadline)),
+        ResizeWaitableDecision::Defer {
+            next_deadline: first_deadline + RESIZE_RETRY_INTERVAL,
+        }
+    );
+
+    // 5) 経過 >= 32 ms で上限フォールバック（Proceed）
+    let t_fallback = t0 + RESIZE_WAITABLE_FALLBACK_MAX;
+    assert_eq!(
+        decide_resize_waitable_step(t_fallback, false, Some(t0), Some(first_deadline)),
+        ResizeWaitableDecision::Proceed
+    );
+
+    // 6) about_to_wait 合流: hidden=true は期限到達済みでも再描画せずスケジュール不変
+    assert_eq!(
+        merge_resize_retry_schedule(
+            first_deadline,
+            true,
+            WindowWakeSchedule::Wait,
+            Some(first_deadline),
+        ),
+        ResizeRetryScheduleMerge {
+            schedule: WindowWakeSchedule::Wait,
+            remaining_deadline: Some(first_deadline),
+            trigger_resize_redraw: false,
+        }
+    );
+
+    // 7) !hidden かつ未到達: 一時停止中（Wait）を retry_at へ繰り上げる
+    assert_eq!(
+        merge_resize_retry_schedule(t0, false, WindowWakeSchedule::Wait, Some(first_deadline)),
+        ResizeRetryScheduleMerge {
+            schedule: WindowWakeSchedule::WakeAt(first_deadline),
+            remaining_deadline: Some(first_deadline),
+            trigger_resize_redraw: false,
+        }
+    );
+
+    // 8) !hidden かつ未到達: 再生中（+10ms）を retry_at（+2ms）へ繰り上げ、より早い再生起床（+1ms）は維持
+    assert_eq!(
+        merge_resize_retry_schedule(
+            t0,
+            false,
+            WindowWakeSchedule::WakeAt(t0 + Duration::from_millis(10)),
+            Some(first_deadline),
+        ),
+        ResizeRetryScheduleMerge {
+            schedule: WindowWakeSchedule::WakeAt(first_deadline),
+            remaining_deadline: Some(first_deadline),
+            trigger_resize_redraw: false,
+        }
+    );
+    let earlier_frame = t0 + Duration::from_millis(1);
+    assert_eq!(
+        merge_resize_retry_schedule(
+            t0,
+            false,
+            WindowWakeSchedule::WakeAt(earlier_frame),
+            Some(first_deadline),
+        ),
+        ResizeRetryScheduleMerge {
+            schedule: WindowWakeSchedule::WakeAt(earlier_frame),
+            remaining_deadline: Some(first_deadline),
+            trigger_resize_redraw: false,
+        }
+    );
+
+    // 9) !hidden かつ期限到達: deadline を消費して redraw を発火し、一時停止中なら即 Wait へ収束
+    assert_eq!(
+        merge_resize_retry_schedule(
+            first_deadline,
+            false,
+            WindowWakeSchedule::Wait,
+            Some(first_deadline),
+        ),
+        ResizeRetryScheduleMerge {
+            schedule: WindowWakeSchedule::Wait,
+            remaining_deadline: None,
+            trigger_resize_redraw: true,
+        }
+    );
+}

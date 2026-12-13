@@ -1,5 +1,9 @@
+use std::cell::Cell;
+
 use windows::core::Interface;
-use windows::Win32::Foundation::{CloseHandle, DXGI_STATUS_OCCLUDED, HANDLE, S_OK};
+use windows::Win32::Foundation::{
+    CloseHandle, DXGI_STATUS_OCCLUDED, HANDLE, HWND, S_OK, WAIT_OBJECT_0,
+};
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11RenderTargetView, ID3D11Texture2D, D3D11_FORMAT_SUPPORT_DISPLAY,
     D3D11_FORMAT_SUPPORT_RENDER_TARGET,
@@ -15,6 +19,8 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_PRESENT, DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT,
     DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
 };
+use windows::Win32::Graphics::Gdi::{MonitorFromWindow, HMONITOR, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::System::Threading::WaitForSingleObjectEx;
 
 use super::super::SurfaceDrawResult;
 use super::GpuYuvRenderer;
@@ -25,8 +31,11 @@ use crate::hdr::{
 
 /// DXGI Flip-Model (`FLIP_DISCARD` + `FRAME_LATENCY_WAITABLE_OBJECT`) 窓サーフェス。
 pub struct D3d11WindowSurface {
+    pub(super) hwnd: HWND,
+    pub(super) current_monitor: HMONITOR,
     pub(super) swap_chain: IDXGISwapChain3,
     pub(super) waitable_object: HANDLE,
+    pub(super) frame_latency_acquired: Cell<bool>,
     pub(super) rtv: Option<ID3D11RenderTargetView>,
     pub(super) width: u32,
     pub(super) height: u32,
@@ -60,6 +69,31 @@ impl D3d11WindowSurface {
         self.capabilities = probe_surface_capabilities(&renderer.device, &self.swap_chain);
     }
 
+    /// ウィンドウの表示先 `HMONITOR` が変化した場合のみ DXGI 出力の HDR 対応状況を再取得する。
+    pub fn refresh_capabilities_if_monitor_changed(&mut self, renderer: &GpuYuvRenderer) -> bool {
+        let next_monitor = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
+        if !should_refresh_for_monitor_change(
+            self.current_monitor.0 as isize,
+            next_monitor.0 as isize,
+        ) {
+            return false;
+        }
+        self.current_monitor = next_monitor;
+        self.refresh_capabilities(renderer);
+        true
+    }
+
+    /// `FRAME_LATENCY_WAITABLE_OBJECT` を非ブロッキング（0 ms）で取得試行する。
+    /// `WAIT_OBJECT_0` の場合のみ `frame_latency_acquired` を `true` にして二重待機を防ぐ。
+    pub fn try_acquire_frame_latency_slot(&self) -> bool {
+        try_acquire_waitable_handle(self.waitable_object, &self.frame_latency_acquired)
+    }
+
+    /// `Present` 前に未取得なら `FRAME_LATENCY_WAITABLE_OBJECT` を待機して取得する。
+    pub(super) fn ensure_frame_latency_slot(&self) {
+        ensure_waitable_handle(self.waitable_object, &self.frame_latency_acquired, 100);
+    }
+
     pub fn format(&self) -> RenderTargetFormat {
         self.format
     }
@@ -87,7 +121,54 @@ impl D3d11WindowSurface {
         if self.width == width && self.height == height && self.rtv.is_some() {
             return Ok(());
         }
-        self.reconfigure(renderer, width, height, self.format, self.color_space)
+        self.resize_buffers_same_format(renderer, width, height)
+    }
+
+    /// 現行のフォーマットと色空間を維持したままスワップチェーンのバックバッファ寸法だけを再確保する。
+    /// フォーマット切替を伴わない通常リサイズで `Flush` や `SetColorSpace1` 再交渉を省き、
+    /// HDR フォーマット維持での `ResizeBuffers` 失敗時のみフル `reconfigure`（SDR 退避付き）へフォールバックする。
+    fn resize_buffers_same_format(
+        &mut self,
+        renderer: &GpuYuvRenderer,
+        width: u32,
+        height: u32,
+    ) -> Result<(), YtbError> {
+        let format = self.format;
+        let color_space = self.color_space;
+        let is_hdr_target =
+            format != RenderTargetFormat::Bgra8Unorm || color_space != SurfaceColorSpaceKind::Srgb;
+        let fallback_to_reconfigure = {
+            let _guard = renderer.device_lock.lock();
+            self.rtv = None;
+            unsafe {
+                renderer.context.OMSetRenderTargets(None, None);
+                match self.swap_chain.ResizeBuffers(
+                    2,
+                    width,
+                    height,
+                    render_target_format_to_dxgi(format),
+                    windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(
+                        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0,
+                    ),
+                ) {
+                    Err(_) if is_hdr_target => true,
+                    Err(err) => {
+                        return Err(YtbError::Render(format!("DXGI ResizeBuffers 失敗: {err}")));
+                    }
+                    Ok(()) => {
+                        let rtv = create_back_buffer_rtv(&renderer.device, &self.swap_chain)?;
+                        self.rtv = Some(rtv);
+                        self.width = width;
+                        self.height = height;
+                        return Ok(());
+                    }
+                }
+            }
+        };
+        if fallback_to_reconfigure {
+            return self.reconfigure(renderer, width, height, format, color_space);
+        }
+        Ok(())
     }
 
     pub fn reconfigure(
@@ -245,8 +326,38 @@ pub(super) fn probe_surface_capabilities(
     }
 }
 
-pub(super) fn present_swap_chain(swap_chain: &IDXGISwapChain3) -> SurfaceDrawResult {
-    let hr = unsafe { swap_chain.Present(1, DXGI_PRESENT(0)) };
+pub(super) fn try_acquire_waitable_handle(handle: HANDLE, acquired: &Cell<bool>) -> bool {
+    if acquired.get() || handle.is_invalid() {
+        return true;
+    }
+    let status = unsafe { WaitForSingleObjectEx(handle, 0, false) };
+    if status == WAIT_OBJECT_0 {
+        acquired.set(true);
+        true
+    } else {
+        false
+    }
+}
+
+pub(super) fn ensure_waitable_handle(handle: HANDLE, acquired: &Cell<bool>, timeout_ms: u32) {
+    if acquired.get() || handle.is_invalid() {
+        return;
+    }
+    let status = unsafe { WaitForSingleObjectEx(handle, timeout_ms, false) };
+    if status == WAIT_OBJECT_0 {
+        acquired.set(true);
+    }
+}
+
+pub(super) fn should_refresh_for_monitor_change(current: isize, next: isize) -> bool {
+    next != 0 && next != current
+}
+
+pub(super) fn present_swap_chain(
+    swap_chain: &IDXGISwapChain3,
+    sync_interval: u32,
+) -> SurfaceDrawResult {
+    let hr = unsafe { swap_chain.Present(sync_interval, DXGI_PRESENT(0)) };
     if hr == S_OK {
         SurfaceDrawResult::Presented
     } else if hr == DXGI_STATUS_OCCLUDED {

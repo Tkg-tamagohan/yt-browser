@@ -15,7 +15,10 @@ use crate::overlay::{hit_test_window, is_pos_in_window, HitZone, TITLE_BAR_HEIGH
 #[cfg(not(windows))]
 use super::geometry::should_clear_hover_after_geometry_change;
 #[cfg(windows)]
-use super::geometry::{apply_geometry_to_window, cursor_icon_for_hit};
+use super::geometry::{
+    apply_geometry_to_window, compute_dar_resize_rect, compute_proportional_move_position,
+    cursor_icon_for_hit,
+};
 use super::geometry::{
     clamp_position_right_bottom, compute_size_for_reference_area, resolve_geometry_position,
     sanitize_scale, select_current_monitor, select_geometry_monitor, should_apply_window_level,
@@ -204,6 +207,7 @@ pub(super) fn win32_reapply_topmost(hwnd: windows_sys::Win32::Foundation::HWND) 
 }
 
 #[cfg(windows)]
+#[derive(Clone, Copy)]
 pub(super) enum ActiveWindowDrag {
     Move {
         hwnd: windows_sys::Win32::Foundation::HWND,
@@ -425,9 +429,70 @@ impl PlayerWindowApp {
         self.request_overlay_repaint_if_changed();
     }
 
+    pub(super) fn flush_pending_drag(&mut self, force: bool) {
+        #[cfg(windows)]
+        {
+            let Some(drag) = self.active_drag else {
+                return;
+            };
+            match drag {
+                ActiveWindowDrag::Move { hwnd, grab_ratio } => {
+                    if let Some(next_rect) = self.drag_coalescer.take_update(force, || {
+                        let cursor_px = win32_cursor_pos()?;
+                        let cur_rect = win32_window_rect(hwnd)?;
+                        let (new_x, new_y) = compute_proportional_move_position(
+                            cursor_px,
+                            grab_ratio,
+                            (cur_rect.width, cur_rect.height),
+                        );
+                        Some(PixelRect {
+                            x: new_x,
+                            y: new_y,
+                            width: cur_rect.width,
+                            height: cur_rect.height,
+                        })
+                    }) {
+                        win32_set_window_pos_move(hwnd, next_rect.x, next_rect.y);
+                    }
+                }
+                ActiveWindowDrag::Resize {
+                    hwnd,
+                    edge,
+                    start_outer,
+                    frame_extra,
+                    start_cursor,
+                    dar,
+                    scale_factor,
+                    work_area,
+                } => {
+                    if let Some(next_rect) = self.drag_coalescer.take_update(force, || {
+                        let cursor_px = win32_cursor_pos()?;
+                        Some(compute_dar_resize_rect(
+                            edge,
+                            start_outer,
+                            frame_extra,
+                            start_cursor,
+                            cursor_px,
+                            dar,
+                            scale_factor,
+                            work_area,
+                        ))
+                    }) {
+                        win32_set_window_pos_rect(hwnd, next_rect);
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = force;
+        }
+    }
+
     pub(super) fn end_active_drag(&mut self, update_reference_area: bool) {
         #[cfg(windows)]
         {
+            self.drag_coalescer.reset();
             let was_resize = matches!(self.active_drag, Some(ActiveWindowDrag::Resize { .. }));
             if self.active_drag.take().is_some() {
                 win32_release_capture();

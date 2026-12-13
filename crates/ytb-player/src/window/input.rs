@@ -1,5 +1,7 @@
 #[cfg(not(windows))]
 use std::time::Duration;
+#[cfg(windows)]
+use std::time::Instant;
 
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta};
@@ -16,11 +18,11 @@ use crate::overlay::{
 use super::borderless_win32::resize_edge_to_winit;
 #[cfg(windows)]
 use super::borderless_win32::{
-    win32_cursor_pos, win32_frame_extra, win32_hwnd, win32_set_capture, win32_set_window_pos_move,
-    win32_set_window_pos_rect, win32_window_rect, win32_work_area, ActiveWindowDrag,
+    win32_cursor_pos, win32_frame_extra, win32_hwnd, win32_set_capture, win32_window_rect,
+    win32_work_area, ActiveWindowDrag,
 };
 #[cfg(windows)]
-use super::geometry::{compute_dar_resize_rect, compute_proportional_move_position, PixelRect};
+use super::geometry::PixelRect;
 #[cfg(not(windows))]
 use super::geometry::{
     compute_non_windows_dar_corrected_size, decide_non_windows_resize_action,
@@ -156,6 +158,8 @@ impl PlayerWindowApp {
             }
             // 高ポーリングレートでの連続ドラッグリサイズを 1 フレーム 1 回へコアレスする。
             self.pending_resize = Some((size.width, size.height));
+            #[cfg(windows)]
+            self.pending_resize_since.get_or_insert_with(Instant::now);
             self.force_repaint = true;
             if let Some(window) = &self.window {
                 window.request_redraw();
@@ -166,53 +170,19 @@ impl PlayerWindowApp {
     pub(super) fn handle_moved(&mut self) {
         #[cfg(windows)]
         if let (Some(surface), Some(renderer)) = (self.surface.as_mut(), self.renderer.as_ref()) {
-            surface.refresh_capabilities(renderer);
-            self.force_repaint = true;
-            if let Some(window) = &self.window {
-                window.request_redraw();
+            if surface.refresh_capabilities_if_monitor_changed(renderer) {
+                self.force_repaint = true;
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
             }
         }
     }
 
     pub(super) fn handle_cursor_moved(&mut self, position: PhysicalPosition<f64>) {
         #[cfg(windows)]
-        if let Some(drag) = self.active_drag.as_ref() {
-            if let Some(cursor_px) = win32_cursor_pos() {
-                match *drag {
-                    ActiveWindowDrag::Move { hwnd, grab_ratio } => {
-                        if let Some(cur_rect) = win32_window_rect(hwnd) {
-                            let (new_x, new_y) = compute_proportional_move_position(
-                                cursor_px,
-                                grab_ratio,
-                                (cur_rect.width, cur_rect.height),
-                            );
-                            win32_set_window_pos_move(hwnd, new_x, new_y);
-                        }
-                    }
-                    ActiveWindowDrag::Resize {
-                        hwnd,
-                        edge,
-                        start_outer,
-                        frame_extra,
-                        start_cursor,
-                        dar,
-                        scale_factor,
-                        work_area,
-                    } => {
-                        let next_rect = compute_dar_resize_rect(
-                            edge,
-                            start_outer,
-                            frame_extra,
-                            start_cursor,
-                            cursor_px,
-                            dar,
-                            scale_factor,
-                            work_area,
-                        );
-                        win32_set_window_pos_rect(hwnd, next_rect);
-                    }
-                }
-            }
+        if self.active_drag.is_some() {
+            self.drag_coalescer.mark_pending();
             return;
         }
 
@@ -343,6 +313,7 @@ impl PlayerWindowApp {
                                         scale_factor: scale,
                                         work_area,
                                     });
+                                    self.drag_coalescer.start(Some(start_outer));
                                 }
                             }
                             #[cfg(not(windows))]
@@ -371,6 +342,7 @@ impl PlayerWindowApp {
                                         hwnd,
                                         grab_ratio: (rx, ry),
                                     });
+                                    self.drag_coalescer.start(Some(rect));
                                 }
                             }
                             #[cfg(not(windows))]
@@ -383,6 +355,7 @@ impl PlayerWindowApp {
             }
             (MouseButton::Left, ElementState::Released) => {
                 if self.is_dragging() {
+                    self.flush_pending_drag(true);
                     self.end_active_drag(true);
                     #[cfg(windows)]
                     self.sync_hover_from_win32_cursor(&window);
