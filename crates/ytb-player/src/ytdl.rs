@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,7 +12,10 @@ use serde_json::Value;
 
 use crate::error::YtbError;
 use crate::model::{StreamManifest, StreamSource, SubtitleStream};
-use crate::subtitle::subtitle_lang_priority;
+use crate::subtitle::{
+    is_valid_header, is_valid_subtitle_http_url, is_webvtt_stream, subtitle_lang_priority,
+    MAX_SUBTITLE_TRACKS,
+};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -556,9 +559,7 @@ pub fn validate_stream_manifest_security(manifest: &StreamManifest) -> Result<()
 }
 
 fn validate_http_url(url: &str, label: &str) -> Result<(), YtbError> {
-    if !(url.starts_with("https://") || url.starts_with("http://"))
-        || url.chars().any(char::is_control)
-    {
+    if !is_valid_subtitle_http_url(url) {
         return Err(YtbError::StreamResolution(format!(
             "{label} URL は制御文字を含まない http/https である必要があります"
         )));
@@ -760,13 +761,22 @@ fn headers_of(value: &Value) -> BTreeMap<String, String> {
 
 fn parse_subtitles(root: &Value) -> Vec<SubtitleStream> {
     let fallback_headers = headers_of(root);
+    let mut seen = HashSet::<(String, bool)>::new();
     let mut output = Vec::new();
     for (key, automatic) in [("subtitles", false), ("automatic_captions", true)] {
         let Some(languages) = root.get(key).and_then(Value::as_object) else {
             continue;
         };
-        for (language, tracks) in languages {
+        // ワークスペースの feature 統合で serde_json/preserve_order が有効化されても
+        // ytb-core/prefetch.rs (BTreeMap) と同一の ASCII 辞書順で先勝ち重複排除する。
+        let mut sorted_languages: Vec<(&String, &Value)> = languages.iter().collect();
+        sorted_languages.sort_by_key(|(a, _)| *a);
+        for (language, tracks) in sorted_languages {
             if language.trim().is_empty() || language.chars().any(char::is_control) {
+                continue;
+            }
+            let dedup_key = (language.to_ascii_lowercase(), automatic);
+            if seen.contains(&dedup_key) {
                 continue;
             }
             let Some(tracks) = tracks.as_array() else {
@@ -785,7 +795,7 @@ fn parse_subtitles(root: &Value) -> Vec<SubtitleStream> {
                 }
                 let mut headers = fallback_headers.clone();
                 headers.extend(headers_of(track));
-                output.push(SubtitleStream {
+                let candidate = SubtitleStream {
                     url: url.to_string(),
                     language: language.clone(),
                     extension: track
@@ -795,7 +805,19 @@ fn parse_subtitles(root: &Value) -> Vec<SubtitleStream> {
                         .to_string(),
                     automatic,
                     headers,
-                });
+                };
+                if !is_webvtt_stream(&candidate)
+                    || !is_valid_subtitle_http_url(&candidate.url)
+                    || !candidate
+                        .headers
+                        .iter()
+                        .all(|(name, value)| is_valid_header(name, value))
+                {
+                    continue;
+                }
+                seen.insert(dedup_key);
+                output.push(candidate);
+                break;
             }
         }
     }
@@ -811,6 +833,7 @@ fn parse_subtitles(root: &Value) -> Vec<SubtitleStream> {
                     .cmp(&b.language.to_ascii_lowercase())
             })
     });
+    output.truncate(MAX_SUBTITLE_TRACKS);
     output
 }
 
@@ -1102,6 +1125,129 @@ mod tests {
                 (7, "en", true),
                 (8, "fr", true),
             ]
+        );
+    }
+
+    #[test]
+    fn issue_439_parse_validate_and_tracks_fallback_and_ascii_key_order() {
+        // 生の JSON 文字列で "en" を "EN" より先、さらに非 WebVTT の非 HTTP URL・不正ヘッダ・空ホストを混在させる
+        let raw_json = r#"{
+            "title": "video",
+            "duration": 10.0,
+            "url": "https://video.example/v.mp4",
+            "vcodec": "avc1",
+            "acodec": "mp4a",
+            "subtitles": {
+                "live_chat": [
+                    {"url": "file:///unused-live-chat.json3", "ext": "json3", "http_headers": {"Bad Header": "x"}}
+                ],
+                "ja": [
+                    {"url": "file:///ja.srv3", "ext": "srv3"},
+                    {"url": "https://caption.example/ja-bad-hdr.vtt", "ext": "vtt", "http_headers": {"Bad Header": "x"}},
+                    {"url": "https://caption.example/ja-crlf.vtt", "ext": "vtt", "http_headers": {"X-Test": "bad\r\nval"}},
+                    {"url": "https://caption.example/ja-ok.vtt", "ext": "vtt", "http_headers": {"User-Agent": "ytb-test"}}
+                ],
+                "en": [
+                    {"url": "https://caption.example/en-lower.vtt", "ext": "vtt"}
+                ],
+                "EN": [
+                    {"url": "https://caption.example/EN-upper.vtt", "ext": "vtt"}
+                ],
+                "FR": [
+                    {"url": "https:///broken-upper.vtt", "ext": "vtt"}
+                ],
+                "fr": [
+                    {"url": "https://caption.example/fr-fallback.vtt", "ext": "vtt"}
+                ],
+                "de": [
+                    {"url": "https:///broken.vtt", "ext": "vtt"},
+                    {"url": "file:///de-local.vtt", "ext": "vtt"}
+                ]
+            }
+        }"#;
+        let manifest = parse_stream_manifest(
+            raw_json.as_bytes(),
+            "https://www.youtube.com/watch?v=abc",
+            "best",
+            vec![],
+        )
+        .unwrap();
+        // parse_subtitles 段階で不正候補が個別除外済みのため loadfile 全体検証が成功する
+        validate_resolved_manifest_urls(&manifest)
+            .expect("正常な第 2 候補へのフォールバック後に検証通過すること");
+
+        let manifest_summary: Vec<(&str, &str)> = manifest
+            .subtitles
+            .iter()
+            .map(|s| (s.language.as_str(), s.url.as_str()))
+            .collect();
+        assert_eq!(
+            manifest_summary,
+            vec![
+                ("ja", "https://caption.example/ja-ok.vtt"),
+                // ASCII 辞書順（BTreeMap 相当）により "EN" が "en" より先勝ち採用されること
+                ("EN", "https://caption.example/EN-upper.vtt"),
+                // "FR" が空ホスト URL で全候補失敗した場合は "fr" へフォールバックすること（"de" 除外で ID ずれなし）
+                ("fr", "https://caption.example/fr-fallback.vtt"),
+            ]
+        );
+
+        let tracks = crate::subtitle::subtitle_tracks_from_streams(&manifest.subtitles);
+        let summary: Vec<(u64, &str)> =
+            tracks.iter().map(|t| (t.id, t.language.as_str())).collect();
+        assert_eq!(summary, vec![(1, "ja"), (2, "EN"), (3, "fr")]);
+
+        // 空ホスト URL の動画本体は validate_resolved_manifest_urls で拒否されること
+        let bad_host_video = serde_json::json!({
+            "title": "bad",
+            "duration": 1.0,
+            "url": "https:///broken.mp4",
+            "vcodec": "avc1",
+            "acodec": "mp4a"
+        });
+        let bad_manifest = parse_stream_manifest(
+            serde_json::to_vec(&bad_host_video).unwrap().as_slice(),
+            "https://www.youtube.com/watch?v=bad",
+            "best",
+            vec![],
+        )
+        .unwrap();
+        assert!(validate_resolved_manifest_urls(&bad_manifest).is_err());
+
+        // 128 件を超える字幕言語が JSON に含まれても MAX_SUBTITLE_TRACKS で切り詰められること
+        let mut many_subs = serde_json::Map::new();
+        for idx in 0..(MAX_SUBTITLE_TRACKS + 10) {
+            many_subs.insert(
+                format!("lang-{idx:03}"),
+                serde_json::json!([{
+                    "url": format!("https://caption.example/{idx}.vtt"),
+                    "ext": "vtt"
+                }]),
+            );
+        }
+        let many_json = serde_json::json!({
+            "title": "many",
+            "duration": 10.0,
+            "url": "https://video.example/v.mp4",
+            "vcodec": "avc1",
+            "acodec": "mp4a",
+            "subtitles": many_subs
+        });
+        let many_manifest = parse_stream_manifest(
+            serde_json::to_vec(&many_json).unwrap().as_slice(),
+            "https://www.youtube.com/watch?v=many",
+            "best",
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(many_manifest.subtitles.len(), MAX_SUBTITLE_TRACKS);
+        assert_eq!(
+            many_manifest.subtitles.first().unwrap().language,
+            "lang-000"
+        );
+        assert_eq!(
+            many_manifest.subtitles.last().unwrap().language,
+            format!("lang-{:03}", MAX_SUBTITLE_TRACKS - 1)
         );
     }
 

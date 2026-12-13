@@ -185,6 +185,22 @@ pub(crate) fn subtitle_lang_priority(language: &str) -> u8 {
     }
 }
 
+/// 字幕 URL が制御文字を含まない `http://` または `https://` であり、ホスト部（authority）が
+/// 非空であることを検証する（`ytb-core/src/mpv/prefetch.rs::validate_stream_url` のホスト判定と一致）。
+pub(crate) fn is_valid_subtitle_http_url(url: &str) -> bool {
+    if url.chars().any(char::is_control) {
+        return false;
+    }
+    let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !authority.is_empty()
+}
+
 /// yt-dlp / load-manifest の字幕候補から WebVTT だけを選び、正規化・重複排除・整列・上限適用して
 /// 再生用トラックへ変換する。ネットワーク取得はここでは行わず、選択されたトラックの `ensure_loaded` で行う。
 pub fn subtitle_tracks_from_streams(streams: &[SubtitleStream]) -> Vec<SubtitleTrack> {
@@ -194,7 +210,7 @@ pub fn subtitle_tracks_from_streams(streams: &[SubtitleStream]) -> Vec<SubtitleT
         if stream.language.trim().is_empty() || stream.language.chars().any(char::is_control) {
             continue;
         }
-        if stream.url.is_empty() || !is_webvtt_stream(stream) {
+        if !is_valid_subtitle_http_url(&stream.url) || !is_webvtt_stream(stream) {
             continue;
         }
         let dedup_key = (stream.language.to_ascii_lowercase(), stream.automatic);
@@ -231,7 +247,7 @@ pub fn subtitle_tracks_from_streams(streams: &[SubtitleStream]) -> Vec<SubtitleT
         .collect()
 }
 
-fn is_webvtt_stream(stream: &SubtitleStream) -> bool {
+pub(crate) fn is_webvtt_stream(stream: &SubtitleStream) -> bool {
     stream.extension.eq_ignore_ascii_case("vtt")
         || stream
             .url
@@ -409,7 +425,7 @@ fn fetch_subtitle_text(
     })
 }
 
-fn is_valid_header(name: &str, value: &str) -> bool {
+pub(crate) fn is_valid_header(name: &str, value: &str) -> bool {
     !name.is_empty()
         && name
             .bytes()
@@ -1146,6 +1162,8 @@ mod tests {
                 BTreeMap::new(),
             ),
             make_stream("es", "", "vtt", false, BTreeMap::new()),
+            make_stream("es", "file:///es.vtt", "vtt", false, BTreeMap::new()),
+            make_stream("es", "https:///broken.vtt", "vtt", false, BTreeMap::new()),
             make_stream(
                 "pt",
                 "https://example.test/pt.srv3",
@@ -1182,7 +1200,15 @@ mod tests {
                 true,
                 BTreeMap::new(),
             ),
-            // 手動字幕: 不正ヘッダ候補をスキップして次候補へフォールバック
+            // 手動字幕: 非 HTTP / 空ホスト / 不正ヘッダ候補をスキップして次候補へフォールバック
+            make_stream("en", "file:///en-local.vtt", "vtt", false, BTreeMap::new()),
+            make_stream(
+                "en",
+                "https:///en-nohost.vtt",
+                "vtt",
+                false,
+                BTreeMap::new(),
+            ),
             make_stream(
                 "en",
                 "https://example.test/en-bad.vtt",
