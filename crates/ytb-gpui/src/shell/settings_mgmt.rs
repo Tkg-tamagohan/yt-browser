@@ -1042,7 +1042,7 @@ impl ShellView {
         self.close_play_dropdown(cx);
         self.settings_ops_confirm = Some(OpsConfirmAction::DbCleanupOrphans);
         self.settings_leave_modal_focus_state.clear();
-        window.focus(&self.settings_leave_modal_focus);
+        window.focus(&self.settings_leave_modal_focus, cx);
         cx.notify();
     }
 
@@ -1124,7 +1124,7 @@ impl ShellView {
         if self.settings_ops_confirm.is_some() {
             self.settings_ops_confirm = None;
             self.settings_leave_modal_focus_state.clear();
-            window.blur();
+            window.blur(cx);
             self.clear_all_text_input_marked_text(cx);
             cx.notify();
         }
@@ -1147,7 +1147,7 @@ impl ShellView {
             return;
         };
         self.settings_leave_modal_focus_state.clear();
-        window.blur();
+        window.blur(cx);
         self.clear_all_text_input_marked_text(cx);
         match action {
             OpsConfirmAction::DataImport { path } => self.settings_ops_import_execute(path, cx),

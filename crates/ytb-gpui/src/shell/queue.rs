@@ -170,7 +170,7 @@ impl ShellView {
         self.save_playlist_input
             .update(cx, |inp, cx| inp.set_text("", cx));
         let fh = self.save_playlist_input.read(cx).focus_handle(cx);
-        window.focus(&fh);
+        window.focus(&fh, cx);
     }
 
     pub(super) fn toggle_save_playlist_input(
@@ -199,7 +199,7 @@ impl ShellView {
             inp.set_text(initial_label, cx);
         });
         let fh = self.bookmark_label_input.read(cx).focus_handle(cx);
-        window.focus(&fh);
+        window.focus(&fh, cx);
     }
 
     pub(super) fn cancel_bookmark_label_edit(&mut self, cx: &mut Context<Self>) {

@@ -451,7 +451,7 @@ impl ShellView {
             .playlist_rename_input
             .update(cx, |i, cx| i.set_text(name, cx));
         let fh = self.library.playlist_rename_input.read(cx).focus_handle(cx);
-        fh.focus(window);
+        fh.focus(window, cx);
         cx.notify();
     }
 

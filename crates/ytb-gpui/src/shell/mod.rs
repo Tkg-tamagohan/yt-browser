@@ -922,7 +922,7 @@ impl ShellView {
                         .focus_handle(cx)
                         .is_focused(window)
                     {
-                        window.blur();
+                        window.blur(cx);
                     }
                     this.close_video_context_menu(cx);
                 }
@@ -1103,7 +1103,7 @@ impl ShellView {
         view.refresh_ytdlp_status(cx);
         view.updater_check_at_startup(cx);
         if view.setup_open {
-            window.focus(&view.setup_focus);
+            window.focus(&view.setup_focus, cx);
             view.refresh_deps_status(cx);
         }
 
@@ -1409,9 +1409,9 @@ impl ShellView {
         self.setup_open = false;
         if self.is_update_modal_open() {
             self.update_modal_focus_state.clear();
-            window.focus(&self.update_modal_focus);
+            window.focus(&self.update_modal_focus, cx);
         } else {
-            window.blur();
+            window.blur(cx);
         }
         if let Err(e) = self.db.setting_set(SETTING_SETUP_DEPS_SHOWN, "on") {
             tracing::warn!(error = %e, "setup.deps_shown の保存に失敗");
@@ -1799,7 +1799,7 @@ impl Render for ShellView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
-                    window.blur();
+                    window.blur(cx);
                     this.clear_all_text_input_marked_text(cx);
                     this.close_video_context_menu(cx);
                     this.close_feed_dropdown(cx);
@@ -1809,7 +1809,7 @@ impl Render for ShellView {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, _, window, cx| {
-                    window.blur();
+                    window.blur(cx);
                     this.clear_all_text_input_marked_text(cx);
                     this.close_video_context_menu(cx);
                     this.close_feed_dropdown(cx);
@@ -1910,7 +1910,7 @@ impl Render for ShellView {
                                 .focus_handle(cx)
                                 .is_focused(win)
                             {
-                                win.blur();
+                                win.blur(cx);
                                 this.context_menu
                                     .input()
                                     .update(cx, |i, cx| i.clear_marked_text(cx));
@@ -1956,7 +1956,7 @@ impl Render for ShellView {
                         && !this.setup_open
                     {
                         this.blur_any_focused_text_input(window, cx);
-                        window.focus(&this.settings_leave_modal_focus);
+                        window.focus(&this.settings_leave_modal_focus, cx);
                     }
                 });
             });
@@ -1972,7 +1972,7 @@ impl Render for ShellView {
                 entity.update(cx, |this, cx| {
                     if this.is_update_modal_open() {
                         this.blur_any_focused_text_input(window, cx);
-                        window.focus(&this.update_modal_focus);
+                        window.focus(&this.update_modal_focus, cx);
                     }
                 });
             });

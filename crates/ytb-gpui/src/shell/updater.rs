@@ -86,9 +86,9 @@ impl ShellView {
         self.update_modal_focus_state.clear();
         if self.is_settings_modal_open() {
             self.settings_leave_modal_focus_state.clear();
-            window.focus(&self.settings_leave_modal_focus);
+            window.focus(&self.settings_leave_modal_focus, cx);
         } else {
-            window.blur();
+            window.blur(cx);
         }
         self.clear_all_text_input_marked_text(cx);
         cx.notify();

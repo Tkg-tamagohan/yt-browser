@@ -170,7 +170,7 @@ impl ShellView {
             self.settings_ops_confirm = None;
             self.settings_leave_target = Some(tab);
             self.settings_leave_modal_focus_state.clear();
-            window.focus(&self.settings_leave_modal_focus);
+            window.focus(&self.settings_leave_modal_focus, cx);
             cx.notify();
             return;
         }
@@ -239,7 +239,7 @@ impl ShellView {
         if self.settings_leave_target.is_some() {
             self.settings_leave_target = None;
             self.settings_leave_modal_focus_state.clear();
-            window.blur();
+            window.blur(cx);
             self.clear_all_text_input_marked_text(cx);
             cx.notify();
         }
@@ -258,7 +258,7 @@ impl ShellView {
             return;
         };
         self.settings_leave_modal_focus_state.clear();
-        window.blur();
+        window.blur(cx);
         self.clear_all_text_input_marked_text(cx);
         self.settings.form = self.settings.saved_snapshot.clone();
         self.settings.invalidate_ytapi_test();
@@ -273,7 +273,7 @@ impl ShellView {
             return;
         };
         self.settings_leave_modal_focus_state.clear();
-        window.blur();
+        window.blur(cx);
         self.clear_all_text_input_marked_text(cx);
         self.settings_save(Some(target), cx);
     }
