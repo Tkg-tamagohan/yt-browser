@@ -1,7 +1,7 @@
 //! mpv プロセス 1 台分の制御。起動・プロパティ監視・再生制御・
 //! SponsorBlock 判定を `MpvPlayer` にまとめる。
-//! 子モジュール間は `state` → `lifecycle` → `manifest_load` / `commands` → `events` の
-//! 単方向 DAG とし、循環依存を作らない。
+//! 子モジュール間は `{lifecycle, manifest_load, events} -> state` および
+//! `commands -> super` の単方向 DAG とし、循環依存を作らない。
 mod commands;
 mod events;
 mod lifecycle;
