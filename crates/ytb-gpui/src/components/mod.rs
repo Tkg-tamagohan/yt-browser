@@ -2,6 +2,7 @@
 
 pub mod button;
 pub mod chat_list;
+pub mod dropdown;
 pub mod modal;
 pub mod related_panel;
 pub mod seek_bar;

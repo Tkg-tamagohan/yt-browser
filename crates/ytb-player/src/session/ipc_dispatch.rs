@@ -6,11 +6,11 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::model::{StreamManifest, StreamSource, SubtitleStream};
-use crate::protocol::{end_file_event, simple_event, CommandRequest, CommandResponse};
+use crate::protocol::{CommandRequest, CommandResponse};
 use crate::ytdl::{redact_manifest_error_text, validate_stream_manifest_security, YtdlDiagnostic};
 
 use super::media_load::should_resolve_with_ytdl;
-use super::{outcome, CommandOutcome, PlayerSession, SessionEvent, SidSelection};
+use super::{outcome, CommandOutcome, PlayerSession};
 
 #[derive(Debug, Deserialize)]
 struct IpcStreamSource {
@@ -350,13 +350,7 @@ impl PlayerSession {
                 }
             }
         }
-        let (had_file, generation) = self.stop_current_playback_for_load(url);
-        let mut events = Vec::new();
-        if had_file {
-            events.push(SessionEvent::Broadcast(end_file_event("stop")));
-        }
-        events.push(SessionEvent::Broadcast(simple_event("start-file")));
-        self.emit_events(events);
+        let (_had_file, generation) = self.stop_current_playback_for_load_and_start(url, false);
         let resume_paused = self.core.lock().expect("session core poisoned").pause;
         self.spawn_load(generation, url.to_string(), start, resume_paused);
         outcome(CommandResponse::success(None, request_id))
@@ -400,19 +394,9 @@ impl PlayerSession {
                 }
             }
         }
-        let (had_file, generation) = self.stop_current_playback_for_load("load-manifest");
-        {
-            // load-manifest は replace だけを受け付けるため、前動画の字幕選択を残さない。
-            let mut core = self.core.lock().expect("session core poisoned");
-            core.subtitles.clear();
-            core.sid = SidSelection::Auto;
-        }
-        let mut events = Vec::new();
-        if had_file {
-            events.push(SessionEvent::Broadcast(end_file_event("stop")));
-        }
-        events.push(SessionEvent::Broadcast(simple_event("start-file")));
-        self.emit_events(events);
+        // load-manifest は replace だけを受け付けるため、前動画の字幕選択を残さない。
+        let (_had_file, generation) =
+            self.stop_current_playback_for_load_and_start("load-manifest", true);
         let manifest = match parse_ipc_stream_manifest(manifest_value) {
             Ok(manifest) => manifest,
             Err(error) => {

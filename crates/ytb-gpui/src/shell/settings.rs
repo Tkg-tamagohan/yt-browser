@@ -166,6 +166,7 @@ impl ShellView {
             self.blur_any_focused_text_input(window, cx);
             self.close_video_context_menu(cx);
             self.close_feed_dropdown(cx);
+            self.close_play_dropdown(cx);
             self.settings_ops_confirm = None;
             self.settings_leave_target = Some(tab);
             self.settings_leave_modal_focus_state.clear();
@@ -201,6 +202,7 @@ impl ShellView {
                 self.clear_all_text_input_marked_text(cx);
                 self.close_video_context_menu(cx);
                 self.close_feed_dropdown(cx);
+                self.close_play_dropdown(cx);
                 self.settings_ops_confirm = None;
                 self.settings_leave_target = Some(tab);
                 self.settings_leave_modal_focus_state
@@ -473,6 +475,10 @@ impl ShellView {
                     ) {
                         aborted_by_import = true;
                         return;
+                    }
+                    if view.settings.form.selected != crate::logic::settings::CUSTOM_QUALITY {
+                        view.settings.form.custom_format =
+                            view.settings.saved_snapshot.custom_format.clone();
                     }
                     view.settings.sync_inputs_from_form(cx);
                     cx.notify();

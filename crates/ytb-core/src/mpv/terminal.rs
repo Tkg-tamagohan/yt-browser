@@ -1,7 +1,14 @@
 //! 終端イベント（end-file / ソケット切断）と意図的リロードの区別を管理する。
 use crate::util::lock;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::Mutex;
+
+/// 遅延 `end-file("eof")` 吸収状態: 未武装。
+const STALE_EOF_NONE: u8 = 0;
+/// 遅延 `end-file("eof")` 吸収状態: 武装中（次に来る `end-file("eof")` を 1 回保留吸収）。
+const STALE_EOF_ARMED: u8 = 1;
+/// 遅延 `end-file("eof")` 吸収状態: `eof` 吸収済み（後続が `stop`/`redirect` なら予約消化、それ以外の実終端なら予約精算して受理）。
+const STALE_EOF_CONSUMED: u8 = 2;
 
 /// 終端イベント（end-file / ソケット切断）と意図的なリロードの区別を管理する。
 /// `loadfile ... replace`（画質変更）は旧ファイルの `end-file` を発生させるが、
@@ -22,10 +29,15 @@ pub(crate) struct TerminalTracker {
     /// `loadfile replace` するとき、不要な `pending_replaces` を積んで次動画の失敗を
     /// 飲み込むのを防ぐ（FR-95、仕様決定 EA）。
     unloaded: AtomicBool,
+    /// `--keep-open=yes` の `eof-reached=true` から次動画へ replace 遷移する直前に、
+    /// 旧ファイル由来の遅延 `end-file("eof")` を吸収しつつ、`--keep-open=no` 経路での
+    /// 後続 `end-file("error")` 黙殺も防ぐための 3 状態フラグ（`STALE_EOF_*`）。
+    stale_eof_state: AtomicU8,
 }
 
 impl TerminalTracker {
     /// `loadfile ... replace` を発行する直前に呼ぶ。発生する end-file は無視される。
+    #[cfg(test)]
     pub(crate) fn begin_replace(&self) {
         self.pending_replaces.fetch_add(1, Ordering::SeqCst);
     }
@@ -40,6 +52,26 @@ impl TerminalTracker {
     /// replace コマンド自体が失敗したときに予約を取り消す。
     pub(crate) fn cancel_replace(&self) {
         let _ = self.try_consume_replace();
+        self.stale_eof_state.store(STALE_EOF_NONE, Ordering::SeqCst);
+    }
+
+    /// `--keep-open=yes` の EOF 待機状態から連続再生の次項目へ replace 遷移する直前に呼ぶ。
+    /// `ended_reason` ロック配下で `unloaded` を確認し、未アンロードであれば `pending_replaces` 予約・
+    /// `ended_reason` 解除・遅延 `end-file("eof")` 吸収武装を一括設定して `true` を返す。
+    /// 既に実 `end-file` でアンロード済み（`--keep-open=no` 等）であれば予約を積まず `false` を返す。
+    pub(crate) fn prepare_replace_from_kept_open_eof(&self) -> bool {
+        let mut ended = lock(&self.ended_reason);
+        *ended = None;
+        if self.unloaded.swap(false, Ordering::SeqCst) {
+            self.stale_eof_state.store(STALE_EOF_NONE, Ordering::SeqCst);
+            false
+        } else {
+            let prev_stale = self.stale_eof_state.swap(STALE_EOF_ARMED, Ordering::SeqCst);
+            if prev_stale != STALE_EOF_CONSUMED {
+                self.pending_replaces.fetch_add(1, Ordering::SeqCst);
+            }
+            true
+        }
     }
 
     /// `switch` や画質変更で `loadfile ... replace` を発行する直前に呼ぶ（FR-95）。
@@ -50,11 +82,21 @@ impl TerminalTracker {
     /// 解除して `unloaded` を `false` に戻し `false` を返す。
     pub(crate) fn prepare_replace(&self) -> bool {
         let mut ended = lock(&self.ended_reason);
+        let was_eof = ended.as_deref() == Some("eof");
         *ended = None;
         if self.unloaded.swap(false, Ordering::SeqCst) {
+            self.stale_eof_state.store(STALE_EOF_NONE, Ordering::SeqCst);
             false
         } else {
-            self.pending_replaces.fetch_add(1, Ordering::SeqCst);
+            let next_stale = if was_eof {
+                STALE_EOF_ARMED
+            } else {
+                STALE_EOF_NONE
+            };
+            let prev_stale = self.stale_eof_state.swap(next_stale, Ordering::SeqCst);
+            if prev_stale != STALE_EOF_CONSUMED {
+                self.pending_replaces.fetch_add(1, Ordering::SeqCst);
+            }
             true
         }
     }
@@ -85,6 +127,7 @@ impl TerminalTracker {
         self.pending_replaces.store(0, Ordering::SeqCst);
         self.kept_eof.store(0, Ordering::SeqCst);
         self.unloaded.store(false, Ordering::SeqCst);
+        self.stale_eof_state.store(STALE_EOF_NONE, Ordering::SeqCst);
         *ended = None;
     }
 
@@ -92,10 +135,36 @@ impl TerminalTracker {
     /// replace 由来の end-file は消化して false を返す。二重記録はしない。
     pub(crate) fn on_end_file(&self, reason: &str) -> bool {
         let mut ended = lock(&self.ended_reason);
+        let stale = self.stale_eof_state.load(Ordering::SeqCst);
+        if reason == "eof" && stale == STALE_EOF_ARMED {
+            self.stale_eof_state
+                .store(STALE_EOF_CONSUMED, Ordering::SeqCst);
+            return false;
+        }
+        if stale == STALE_EOF_CONSUMED {
+            self.stale_eof_state.store(STALE_EOF_NONE, Ordering::SeqCst);
+            if matches!(reason, "stop" | "redirect") {
+                let _ = self.try_consume_replace();
+                return false;
+            }
+            // `stop` / `redirect` を伴わず実終端（`error` や次曲の `eof` 等）が到着した場合、
+            // 先行の `end-file("eof")` は `--keep-open=no` による実アンロードだったため、
+            // 未消化の置換予約 1 件を精算したうえで本終端を受理する。
+            let _ = self.try_consume_replace();
+            if ended.is_some() {
+                self.unloaded.store(true, Ordering::SeqCst);
+                return false;
+            }
+            *ended = Some(reason.to_string());
+            self.unloaded.store(true, Ordering::SeqCst);
+            return true;
+        }
         if self.try_consume_replace() {
+            self.stale_eof_state.store(STALE_EOF_NONE, Ordering::SeqCst);
             return false;
         }
         if ended.is_some() {
+            self.unloaded.store(true, Ordering::SeqCst);
             return false;
         }
         *ended = Some(reason.to_string());
@@ -163,6 +232,7 @@ impl TerminalTracker {
         self.pending_replaces.store(0, Ordering::SeqCst);
         self.kept_eof.store(0, Ordering::SeqCst);
         self.unloaded.store(false, Ordering::SeqCst);
+        self.stale_eof_state.store(STALE_EOF_NONE, Ordering::SeqCst);
     }
 }
 
@@ -337,6 +407,112 @@ mod tests {
         assert!(t.prepare_replace());
         t.cancel_replace();
         t.cancel_replace();
+        assert!(t.on_end_file("error"));
+        assert!(!t.completed());
+    }
+
+    /// 多層防御: keep-open EOF からの replace 遷移後に旧ファイルの遅延 end-file("eof") が
+    /// 到着しても pending_replaces を消費せず、続くアンロード由来の end-file("stop") を
+    /// 正しく吸収し、その後の次トラック終端を受理できることを検証する。
+    #[test]
+    fn kept_open_eof_replace_absorbs_stale_eof_without_consuming_replace() {
+        let t = TerminalTracker::default();
+        assert!(t.on_eof());
+        assert!(t.completed());
+
+        t.prepare_replace_from_kept_open_eof();
+        // 旧ファイル由来の遅延 end-file("eof") は pending_replaces を消費せず無視される
+        assert!(!t.on_end_file("eof"));
+        // 続く新ファイル読み込みに伴うアンロード end-file("stop") も予約で吸収される
+        assert!(!t.on_end_file("stop"));
+        t.on_file_loaded();
+
+        // 次トラックの自然終端は通常通り受理される
+        assert!(t.on_eof());
+        assert!(t.completed());
+    }
+
+    /// 多層防御: 遅延 end-file("eof") が来ない正常系（end-file("stop") のみ）では
+    /// try_consume_replace() により ignore_stale_eof_end_file がリセットされ、
+    /// 次トラックの end-file("eof") が誤って吸収されないことを検証する。
+    #[test]
+    fn normal_replace_stop_clears_stale_eof_flag() {
+        let t = TerminalTracker::default();
+        assert!(t.on_eof());
+        t.prepare_replace_from_kept_open_eof();
+        // 正常系: stop のみ到着して予約を消費
+        assert!(!t.on_end_file("stop"));
+        // on_file_loaded を待たずに次トラックが end-file("eof") を返しても受理される
+        assert!(t.on_end_file("eof"));
+        assert!(t.completed());
+    }
+
+    /// 多層防御: prepare_replace() で keep-open EOF（未アンロードかつ ended == Some("eof")）
+    /// から遷移した場合も遅延 end-file("eof") を吸収し、cancel_replace / on_file_loaded / reset
+    /// でフラグがクリアされることを検証する。
+    #[test]
+    fn prepare_replace_from_eof_sets_and_resets_stale_eof_flag() {
+        // prepare_replace 経路での吸収
+        let t = TerminalTracker::default();
+        assert!(t.on_eof());
+        assert!(t.prepare_replace());
+        assert!(!t.on_end_file("eof"));
+        assert!(!t.on_end_file("stop"));
+        t.on_file_loaded();
+        assert!(t.on_end_file("eof"));
+
+        // cancel_replace でフラグがクリアされる
+        let t = TerminalTracker::default();
+        assert!(t.on_eof());
+        t.prepare_replace_from_kept_open_eof();
+        t.cancel_replace();
+        assert!(t.on_end_file("eof"));
+
+        // reset でフラグがクリアされる
+        let t = TerminalTracker::default();
+        assert!(t.on_eof());
+        assert!(t.prepare_replace_from_kept_open_eof());
+        t.reset();
+        assert!(t.on_end_file("eof"));
+    }
+
+    /// 多層防御: `--keep-open=no`（`mpv.extra_args` 上書き）で `eof-reached=true` と
+    /// 実アンロードの `end-file("eof")` が連続発生する 2 経路いずれでも、
+    /// 次曲のロード失敗 `end-file("error")` が置換予約に飲み込まれず受理されることを検証する。
+    #[test]
+    fn keep_open_no_continue_does_not_swallow_next_item_load_error() {
+        // 経路 1: on_eof -> prepare_replace_from_kept_open_eof -> end-file("eof") -> 次曲 end-file("error")
+        let t = TerminalTracker::default();
+        assert!(t.on_eof());
+        assert!(t.prepare_replace_from_kept_open_eof());
+        assert!(!t.on_end_file("eof"));
+        assert!(t.on_end_file("error"));
+        assert!(!t.completed());
+
+        // 経路 2: on_eof -> end-file("eof") 先着（unloaded=true 記録） -> prepare_replace_from_kept_open_eof (false) -> 次曲 end-file("error")
+        let t = TerminalTracker::default();
+        assert!(t.on_eof());
+        assert!(!t.on_end_file("eof"));
+        assert!(!t.prepare_replace_from_kept_open_eof());
+        assert!(t.on_end_file("error"));
+        assert!(!t.completed());
+    }
+
+    /// 多層防御: `STALE_EOF_CONSUMED` 状態中に手動切替や画質変更で `prepare_replace()` が
+    /// 呼ばれたとき、未精算の置換予約 1 件を流用して `pending_replaces` のリークを防ぎ、
+    /// 2 曲目中断の `end-file("stop")` 後に続く 3 曲目の `end-file("error")` を受理できることを検証する。
+    #[test]
+    fn prepare_replace_during_stale_eof_consumed_reuses_pending_replace() {
+        let t = TerminalTracker::default();
+        assert!(t.on_eof());
+        assert!(t.prepare_replace_from_kept_open_eof());
+        // 1 曲目の実アンロード end-file("eof") で STALE_EOF_CONSUMED へ遷移
+        assert!(!t.on_end_file("eof"));
+        // 2 曲目の file-loaded 前に手動切替／画質変更で prepare_replace() が呼ばれる
+        assert!(t.prepare_replace());
+        // 2 曲目中断の end-file("stop") は流用した置換予約 1 件で吸収される
+        assert!(!t.on_end_file("stop"));
+        // 3 曲目のロード失敗 end-file("error") はリークした予約に飲み込まれず受理される
         assert!(t.on_end_file("error"));
         assert!(!t.completed());
     }

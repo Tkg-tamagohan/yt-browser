@@ -75,6 +75,8 @@ pub enum EscapeCloseTarget {
     VideoContextMenu,
     /// `/feed` のドロップダウン（チャンネル・カテゴリ等）。
     FeedDropdown,
+    /// `/` 再生タブのプルダウン（画質・字幕・音声出力先）。
+    PlayDropdown,
 }
 
 /// グローバル `Escape` 押下時のオーバーレイ・IME 状態スナップショット。
@@ -90,6 +92,8 @@ pub struct EscapeOverlayState {
     pub context_menu_open: bool,
     /// `/feed` ドロップダウンが開いているか。
     pub feed_dropdown_open: bool,
+    /// `/` 再生タブのプルダウンが開いているか。
+    pub play_dropdown_open: bool,
 }
 
 /// `Escape` 押下時にグローバルフォールバックで閉じる最前面レイヤを選択する。
@@ -98,7 +102,7 @@ pub struct EscapeOverlayState {
 ///   または IME 未確定変換中（`has_ime_marked_text`）の場合は連鎖閉鎖を避けて `None` を返す。
 /// - モーダルが開いている場合は優先順位順（`AppUpdate` > `SettingsOpsConfirm` > `SettingsUnsavedLeave`）で
 ///   最前面モーダルのみを閉じる。
-/// - モーダルが閉じている場合は `VideoContextMenu` > `FeedDropdown` の順で閉じる。
+/// - モーダルが閉じている場合は `VideoContextMenu` > `FeedDropdown` > `PlayDropdown` の順で閉じる。
 pub const fn select_escape_close_target(state: EscapeOverlayState) -> Option<EscapeCloseTarget> {
     if state.consumed_by_dismiss_modal || state.modals.setup_open || state.has_ime_marked_text {
         return None;
@@ -117,6 +121,8 @@ pub const fn select_escape_close_target(state: EscapeOverlayState) -> Option<Esc
                 Some(EscapeCloseTarget::VideoContextMenu)
             } else if state.feed_dropdown_open {
                 Some(EscapeCloseTarget::FeedDropdown)
+            } else if state.play_dropdown_open {
+                Some(EscapeCloseTarget::PlayDropdown)
             } else {
                 None
             }
@@ -190,7 +196,7 @@ mod tests {
         assert!(!is_any_dialog_modal_open(off_settings));
     }
 
-    /// OV-02: `Escape` 閉鎖対象選択のレイヤ優先順（UpdateModal > OpsConfirm > UnsavedLeave > VideoContextMenu > FeedDropdown）。
+    /// OV-02: `Escape` 閉鎖対象選択のレイヤ優先順（UpdateModal > OpsConfirm > UnsavedLeave > VideoContextMenu > FeedDropdown > PlayDropdown）。
     #[test]
     fn ov_02_select_escape_close_target_layer_order() {
         let base = EscapeOverlayState {
@@ -205,6 +211,7 @@ mod tests {
             },
             context_menu_open: true,
             feed_dropdown_open: true,
+            play_dropdown_open: true,
         };
         assert_eq!(
             select_escape_close_target(base),
@@ -253,9 +260,18 @@ mod tests {
             Some(EscapeCloseTarget::FeedDropdown)
         );
 
-        let none_open = EscapeOverlayState {
+        let play_dropdown_only = EscapeOverlayState {
             feed_dropdown_open: false,
             ..dropdown_only
+        };
+        assert_eq!(
+            select_escape_close_target(play_dropdown_only),
+            Some(EscapeCloseTarget::PlayDropdown)
+        );
+
+        let none_open = EscapeOverlayState {
+            play_dropdown_open: false,
+            ..play_dropdown_only
         };
         assert_eq!(select_escape_close_target(none_open), None);
     }
@@ -275,6 +291,7 @@ mod tests {
             },
             context_menu_open: true,
             feed_dropdown_open: true,
+            play_dropdown_open: true,
         };
         assert_eq!(
             select_escape_close_target(active),

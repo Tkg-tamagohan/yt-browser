@@ -347,9 +347,7 @@ pub(super) fn prepare_terminal_for_continue(
     kept_open: bool,
 ) -> bool {
     if kept_open {
-        terminal.begin_replace();
-        terminal.clear_ended_reason();
-        return true;
+        return terminal.prepare_replace_from_kept_open_eof();
     }
     if matches!(reason, "eof" | "error") {
         terminal.clear_ended_reason();

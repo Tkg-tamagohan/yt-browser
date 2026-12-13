@@ -26,6 +26,8 @@ pub const SETTING_YTDLP_PATH: &str = "ytdlp.path";
 pub const SETTING_PO_TOKEN: &str = "ytdlp.po_token";
 /// 設定キー: 画質式（`ytdl-format`）のユーザー上書き。
 pub const SETTING_QUALITY_FORMAT: &str = "quality.format";
+/// 設定キー: カスタム画質式の永続保持（プリセット切替後も再生タブから再選択可能にする）。
+pub const SETTING_QUALITY_CUSTOM_FORMAT: &str = "quality.custom_format";
 
 /// インスタンス起動時の画質式を解決する。
 /// 優先順は「インスタンス別の指定 > `quality.format`」。

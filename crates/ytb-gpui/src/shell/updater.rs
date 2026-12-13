@@ -67,6 +67,7 @@ impl ShellView {
                     view.clear_all_text_input_marked_text(cx);
                     view.close_video_context_menu(cx);
                     view.close_feed_dropdown(cx);
+                    view.close_play_dropdown(cx);
                     view.update_modal_focus_state.request_deferred_focus();
                 }
 

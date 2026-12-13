@@ -1,6 +1,6 @@
 //! 時間表記・タイトル付きリンクコピー・画質プリセット・字幕ラベルの純粋ロジック。
 
-use ytb_core::model::SubTrack;
+use ytb_core::model::{AudioDevice, SubTrack};
 
 use crate::i18n::{t, t_fmt, Language};
 
@@ -126,15 +126,72 @@ pub fn sub_track_label(track: &SubTrack) -> String {
     }
 }
 
-/// 画質式の表示名を返す。プリセットに一致しなければ式そのままを返す。
+/// 選択中の字幕トラック表示名を返す（プルダウントリガー用）。
+pub fn selected_sub_label(lang: Language, sid: &str, tracks: &[SubTrack]) -> String {
+    if sid == "no" {
+        return t(lang, "player.subtitle.off").to_string();
+    }
+    if sid.is_empty() || sid == "auto" {
+        return t(lang, "player.subtitle.auto").to_string();
+    }
+    if let Some(track) = tracks.iter().find(|tr| tr.id.to_string() == sid) {
+        sub_track_label(track)
+    } else {
+        format!("#{sid}")
+    }
+}
+
+/// 選択中の音声出力先表示名を返す（プルダウントリガー用）。
+pub fn selected_audio_device_label(
+    lang: Language,
+    current_audio: &str,
+    devices: &[AudioDevice],
+) -> String {
+    if current_audio.is_empty() || current_audio == "auto" {
+        return t(lang, "player.audioDevice.auto").to_string();
+    }
+    if let Some(dev) = devices.iter().find(|d| d.name == current_audio) {
+        if dev.name == "auto" {
+            t(lang, "player.audioDevice.auto").to_string()
+        } else if !dev.description.trim().is_empty() {
+            dev.description.clone()
+        } else {
+            dev.name.clone()
+        }
+    } else {
+        current_audio.to_string()
+    }
+}
+
+/// 画質式の表示名を返す。プリセットに一致しない非空文字列は生の式を露出せず「カスタム」を返す。
 pub fn quality_label(lang: Language, format: &str) -> String {
     if let Some(p) = QUALITY_PRESETS.iter().find(|p| p.format == format) {
         t(lang, p.label_key).to_string()
     } else if format.is_empty() {
         t(lang, "settings.quality.preset.1080").to_string()
     } else {
-        format.to_string()
+        t(lang, "settings.quality.custom").to_string()
     }
+}
+
+/// DB から読み込んだ `quality.custom_format` と `quality.format` から保存済みカスタム画質式を解決する。
+///
+/// `parse_settings_form_state` と優先順位を揃え、`quality.format` がプリセット外の非空文字列であれば
+/// それを最優先で返し、プリセットまたは空の場合のみ `quality.custom_format` を返す。
+pub fn resolve_saved_custom_quality(
+    custom_format_raw: Option<&str>,
+    quality_format_raw: Option<&str>,
+) -> Option<String> {
+    if let Some(qf) = quality_format_raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !QUALITY_PRESETS.iter().any(|p| p.format == *s))
+    {
+        return Some(qf.to_string());
+    }
+    custom_format_raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 fn format_thousands_i64(n: i64) -> String {
@@ -263,5 +320,117 @@ mod tests {
         // 実タイムスタンプ例: 2023-11-14 22:13:20 UTC (1_700_000_000_000_000) -> JST 07:13:20
         assert_eq!(fmt_chat_time(1_700_000_000_123_456, 0), "22:13:20");
         assert_eq!(fmt_chat_time(1_700_000_000_123_456, 540), "07:13:20");
+    }
+
+    /// FM-04: `quality_label` がプリセット外で生フォーマット式を露出しないこと・字幕/音声ラベル解決・カスタム画質解決。
+    #[test]
+    fn fm_04_quality_sub_and_audio_dropdown_labels() {
+        // プリセット一致
+        assert_eq!(
+            quality_label(Language::Ja, QUALITY_PRESETS[0].format),
+            t(Language::Ja, "settings.quality.preset.1080")
+        );
+        // 空文字は 1080p 既定
+        assert_eq!(
+            quality_label(Language::En, ""),
+            t(Language::En, "settings.quality.preset.1080")
+        );
+        // プリセット外は生の式を返さず「カスタム」を返す
+        let custom_expr = "bv*[height<=1440]+ba/b";
+        assert_eq!(
+            quality_label(Language::Ja, custom_expr),
+            t(Language::Ja, "settings.quality.custom")
+        );
+        assert_eq!(
+            quality_label(Language::En, custom_expr),
+            t(Language::En, "settings.quality.custom")
+        );
+        assert!(!quality_label(Language::Ja, custom_expr).contains("bv*"));
+
+        // 字幕ラベル
+        let tracks = vec![
+            SubTrack {
+                id: 1,
+                title: Some("日本語".into()),
+                lang: Some("ja".into()),
+            },
+            SubTrack {
+                id: 2,
+                title: None,
+                lang: Some("en".into()),
+            },
+        ];
+        assert_eq!(
+            selected_sub_label(Language::Ja, "no", &tracks),
+            t(Language::Ja, "player.subtitle.off")
+        );
+        assert_eq!(
+            selected_sub_label(Language::Ja, "auto", &tracks),
+            t(Language::Ja, "player.subtitle.auto")
+        );
+        assert_eq!(
+            selected_sub_label(Language::Ja, "", &tracks),
+            t(Language::Ja, "player.subtitle.auto")
+        );
+        assert_eq!(
+            selected_sub_label(Language::Ja, "1", &tracks),
+            "日本語 (ja)"
+        );
+        assert_eq!(selected_sub_label(Language::Ja, "2", &tracks), "en");
+        assert_eq!(selected_sub_label(Language::Ja, "99", &tracks), "#99");
+
+        // 音声出力先ラベル
+        let devices = vec![
+            AudioDevice {
+                name: "wasapi/speakers".into(),
+                description: "Speakers (USB)".into(),
+            },
+            AudioDevice {
+                name: "wasapi/headphones".into(),
+                description: "   ".into(),
+            },
+        ];
+        assert_eq!(
+            selected_audio_device_label(Language::Ja, "", &devices),
+            t(Language::Ja, "player.audioDevice.auto")
+        );
+        assert_eq!(
+            selected_audio_device_label(Language::En, "auto", &devices),
+            t(Language::En, "player.audioDevice.auto")
+        );
+        assert_eq!(
+            selected_audio_device_label(Language::Ja, "wasapi/speakers", &devices),
+            "Speakers (USB)"
+        );
+        assert_eq!(
+            selected_audio_device_label(Language::Ja, "wasapi/headphones", &devices),
+            "wasapi/headphones"
+        );
+        assert_eq!(
+            selected_audio_device_label(Language::Ja, "wasapi/unknown", &devices),
+            "wasapi/unknown"
+        );
+
+        // カスタム画質解決（優先順位と後方互換）
+        assert_eq!(
+            resolve_saved_custom_quality(
+                Some("  bv*[height<=1440]+ba  "),
+                Some(QUALITY_PRESETS[0].format)
+            ),
+            Some("bv*[height<=1440]+ba".to_string())
+        );
+        assert_eq!(
+            resolve_saved_custom_quality(None, Some("bv*[height<=1440]+ba")),
+            Some("bv*[height<=1440]+ba".to_string())
+        );
+        assert_eq!(
+            resolve_saved_custom_quality(None, Some(QUALITY_PRESETS[0].format)),
+            None
+        );
+        // 両キー不一致かつ quality.format が非プリセットなら quality.format を最優先（parse_settings_form_state と統一）
+        assert_eq!(
+            resolve_saved_custom_quality(Some("bv*[height<=720]+ba"), Some("bv*[height<=1440]+ba")),
+            Some("bv*[height<=1440]+ba".to_string())
+        );
     }
 }

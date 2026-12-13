@@ -9,6 +9,7 @@ use ytb_core::model::{normalize_video_id, PlayStatus, PlayerAction, PlayerState,
 use ytb_core::workflow;
 
 use crate::components::button::{button, ButtonVariant};
+use crate::components::dropdown::dropdown_trigger_button;
 use crate::components::related_panel::{
     render_related_panel, RelatedPanelCallbacks, RelatedPanelState,
 };
@@ -20,14 +21,15 @@ use crate::logic::ab::AbState;
 use crate::logic::deeplink::parse_time_param_from_str;
 use crate::logic::desc::{parse_description, DescSegment};
 use crate::logic::format::{
-    fmt_duration, link_copy_text, quality_label, sanitize_media_title, sub_track_label,
-    QUALITY_PRESETS, SPEED_PRESETS,
+    fmt_duration, link_copy_text, quality_label, sanitize_media_title, selected_audio_device_label,
+    selected_sub_label, SPEED_PRESETS,
 };
 use crate::logic::pip_tile::{pip_tile_monitor, plan_tile_geometries};
 use crate::logic::playback_error::PLAYBACK_ERROR_TOAST_DURATION;
 use crate::logic::queue::LoopMode;
 use crate::platform;
 
+use super::overlays::PlayDropdownKind;
 use super::{
     CachedDescLine, CachedDescSegment, PlayerCardEntry, ShellView, NORMAL_TOAST_DURATION,
     SETTING_WINDOW_SCREEN,
@@ -216,6 +218,7 @@ impl ShellView {
                     }
                     SeekBarEvent::Focus => {
                         this.close_video_context_menu(cx);
+                        this.close_play_dropdown(cx);
                     }
                 },
             )
@@ -251,6 +254,9 @@ impl ShellView {
             prev_video_for_chat.as_deref(),
             &video_id,
         );
+        if prev_video_for_chat.is_some() {
+            self.close_play_dropdown_for_instance(instance_id, cx);
+        }
 
         if need_channel_fetch {
             self.fetch_playing_channel(instance_id, video_id.clone(), cx);
@@ -363,7 +369,7 @@ impl ShellView {
         cx.notify();
     }
 
-    fn send_player_action(
+    pub(super) fn send_player_action(
         &mut self,
         instance_id: u32,
         action: PlayerAction,
@@ -410,6 +416,7 @@ impl ShellView {
                 view.format_overrides.remove(&instance_id);
                 view.sponsor_segments.remove(&instance_id);
                 view.close_context_menu_if_source_card(instance_id, cx);
+                view.close_play_dropdown_on_card_removed(instance_id, cx);
                 view.prune_shortcut_selection();
                 view.refresh_resume_hint_now(cx);
                 cx.notify();
@@ -1048,43 +1055,46 @@ impl ShellView {
             ));
         }
 
-        // 画質プリセット群
-        let mut quality_row = div().flex().flex_wrap().items_center().gap_1().child(
-            div().text_xs().text_color(theme.fg_muted).child(format!(
-                "{}: {}",
-                t(lang, "player.quality"),
-                quality_label(lang, &st.format)
-            )),
-        );
-        for (idx, preset) in QUALITY_PRESETS.iter().enumerate() {
-            let active = st.format == preset.format;
-            let fmt_str = preset.format.to_string();
-            quality_row = quality_row.child(button(
-                SharedString::from(format!("p-{instance_id}-q-{idx}")),
-                t(lang, preset.label_key),
-                if active {
-                    ButtonVariant::Primary
-                } else {
-                    ButtonVariant::Ghost
-                },
-                false,
-                theme,
-                cx.listener(move |this, _, _, cx| {
-                    this.send_player_action(
-                        instance_id,
-                        PlayerAction::Quality {
-                            format: fmt_str.clone(),
-                        },
-                        cx,
-                    );
-                }),
-            ));
-        }
+        // 画質・字幕・音声出力先 プルダウン群
+        let open_dd = self
+            .play_dropdown
+            .filter(|d| d.instance_id == instance_id)
+            .map(|d| d.kind);
 
-        // 字幕トラック切替群
-        let mut sub_row = div()
+        let e_q_dd = cx.entity().clone();
+        let quality_group = div()
             .flex()
-            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.fg_muted)
+                    .child(format!("{}:", t(lang, "player.quality"))),
+            )
+            .child(dropdown_trigger_button(
+                SharedString::from(format!("p-{instance_id}-q-dd")),
+                quality_label(lang, &st.format),
+                open_dd == Some(PlayDropdownKind::Quality),
+                Some(160.0),
+                theme,
+                move |x, y, win, cx| {
+                    e_q_dd.update(cx, |this, cx| {
+                        this.toggle_play_dropdown(
+                            instance_id,
+                            PlayDropdownKind::Quality,
+                            x,
+                            y,
+                            win,
+                            cx,
+                        );
+                    });
+                },
+            ));
+
+        let e_sub_dd = cx.entity().clone();
+        let sub_group = div()
+            .flex()
             .items_center()
             .gap_1()
             .child(
@@ -1093,169 +1103,84 @@ impl ShellView {
                     .text_color(theme.fg_muted)
                     .child(format!("{}:", t(lang, "player.subtitle"))),
             )
-            .child(button(
-                SharedString::from(format!("p-{instance_id}-sub-no")),
-                t(lang, "player.subtitle.off"),
-                if st.sid == "no" {
-                    ButtonVariant::Primary
-                } else {
-                    ButtonVariant::Ghost
-                },
-                false,
+            .child(dropdown_trigger_button(
+                SharedString::from(format!("p-{instance_id}-sub-dd")),
+                selected_sub_label(lang, &st.sid, &st.sub_tracks),
+                open_dd == Some(PlayDropdownKind::Subtitle),
+                Some(160.0),
                 theme,
-                cx.listener(move |this, _, _, cx| {
-                    this.send_player_action(
-                        instance_id,
-                        PlayerAction::SubTrack { sid: "no".into() },
-                        cx,
-                    );
-                }),
-            ))
-            .child(button(
-                SharedString::from(format!("p-{instance_id}-sub-auto")),
-                t(lang, "player.subtitle.auto"),
-                if st.sid == "auto" {
-                    ButtonVariant::Primary
-                } else {
-                    ButtonVariant::Ghost
+                move |x, y, win, cx| {
+                    e_sub_dd.update(cx, |this, cx| {
+                        this.toggle_play_dropdown(
+                            instance_id,
+                            PlayDropdownKind::Subtitle,
+                            x,
+                            y,
+                            win,
+                            cx,
+                        );
+                    });
                 },
-                false,
-                theme,
-                cx.listener(move |this, _, _, cx| {
-                    this.send_player_action(
-                        instance_id,
-                        PlayerAction::SubTrack { sid: "auto".into() },
-                        cx,
-                    );
-                }),
             ));
-        for track in &st.sub_tracks {
-            let sid_str = track.id.to_string();
-            let active = st.sid == sid_str;
-            let label = sub_track_label(track);
-            sub_row = sub_row.child(button(
-                SharedString::from(format!("p-{instance_id}-sub-{}", track.id)),
-                label,
-                if active {
-                    ButtonVariant::Primary
-                } else {
-                    ButtonVariant::Ghost
-                },
-                false,
-                theme,
-                cx.listener(move |this, _, _, cx| {
-                    this.send_player_action(
-                        instance_id,
-                        PlayerAction::SubTrack {
-                            sid: sid_str.clone(),
-                        },
-                        cx,
-                    );
-                }),
-            ));
-        }
 
-        // 音声出力先選択群（FR-32）
         let current_audio = if st.audio_device.is_empty() {
             "auto"
         } else {
             st.audio_device.as_str()
         };
-        let mut audio_row = div().flex().flex_wrap().items_center().gap_1().child(
-            div()
-                .text_xs()
-                .text_color(theme.fg_muted)
-                .child(format!("{}:", t(lang, "player.audioDevice"))),
-        );
-        let has_auto = self.audio_devices.iter().any(|d| d.name == "auto");
-        if !has_auto {
-            audio_row = audio_row.child(button(
-                SharedString::from(format!("p-{instance_id}-adev-auto")),
-                t(lang, "player.audioDevice.auto"),
-                if current_audio == "auto" {
-                    ButtonVariant::Primary
-                } else {
-                    ButtonVariant::Ghost
+        let e_audio_dd = cx.entity().clone();
+        let audio_group = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.fg_muted)
+                    .child(format!("{}:", t(lang, "player.audioDevice"))),
+            )
+            .child(dropdown_trigger_button(
+                SharedString::from(format!("p-{instance_id}-adev-dd")),
+                selected_audio_device_label(lang, current_audio, &self.audio_devices),
+                open_dd == Some(PlayDropdownKind::AudioDevice),
+                Some(200.0),
+                theme,
+                move |x, y, win, cx| {
+                    e_audio_dd.update(cx, |this, cx| {
+                        this.toggle_play_dropdown(
+                            instance_id,
+                            PlayDropdownKind::AudioDevice,
+                            x,
+                            y,
+                            win,
+                            cx,
+                        );
+                    });
                 },
-                false,
-                theme,
-                cx.listener(move |this, _, _, cx| {
-                    this.send_player_action(
-                        instance_id,
-                        PlayerAction::AudioDevice {
-                            device: "auto".to_string(),
-                        },
-                        cx,
-                    );
-                }),
-            ));
-        }
-        for (idx, dev) in self.audio_devices.iter().enumerate() {
-            let active = current_audio == dev.name;
-            let dev_name = dev.name.clone();
-            let label = if dev.name == "auto" {
-                t(lang, "player.audioDevice.auto").to_string()
-            } else if !dev.description.trim().is_empty() {
-                dev.description.clone()
-            } else {
-                dev.name.clone()
-            };
-            audio_row = audio_row.child(button(
-                SharedString::from(format!("p-{instance_id}-adev-{idx}")),
-                label,
-                if active {
-                    ButtonVariant::Primary
+            ))
+            .child(button(
+                SharedString::from(format!("p-{instance_id}-adev-refresh")),
+                if self.audio_devices_loading {
+                    t(lang, "player.audioDevice.loading")
                 } else {
-                    ButtonVariant::Ghost
+                    t(lang, "player.audioDevice.refresh")
                 },
-                false,
+                ButtonVariant::Ghost,
+                self.audio_devices_loading,
                 theme,
-                cx.listener(move |this, _, _, cx| {
-                    this.send_player_action(
-                        instance_id,
-                        PlayerAction::AudioDevice {
-                            device: dev_name.clone(),
-                        },
-                        cx,
-                    );
+                cx.listener(|this, _, _, cx| {
+                    this.refresh_audio_devices(cx);
                 }),
             ));
-        }
-        let current_in_list =
-            current_audio == "auto" || self.audio_devices.iter().any(|d| d.name == current_audio);
-        if !current_in_list {
-            let current_name = current_audio.to_string();
-            audio_row = audio_row.child(button(
-                SharedString::from(format!("p-{instance_id}-adev-current")),
-                current_name.clone(),
-                ButtonVariant::Primary,
-                false,
-                theme,
-                cx.listener(move |this, _, _, cx| {
-                    this.send_player_action(
-                        instance_id,
-                        PlayerAction::AudioDevice {
-                            device: current_name.clone(),
-                        },
-                        cx,
-                    );
-                }),
-            ));
-        }
-        audio_row = audio_row.child(button(
-            SharedString::from(format!("p-{instance_id}-adev-refresh")),
-            if self.audio_devices_loading {
-                t(lang, "player.audioDevice.loading")
-            } else {
-                t(lang, "player.audioDevice.refresh")
-            },
-            ButtonVariant::Ghost,
-            self.audio_devices_loading,
-            theme,
-            cx.listener(|this, _, _, cx| {
-                this.refresh_audio_devices(cx);
-            }),
-        ));
+
+        let selectors_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_3()
+            .child(quality_group)
+            .child(sub_group)
+            .child(audio_group);
 
         // プレイヤーカード拡張ボタン群（キュー・ループ・A-B・ブックマーク・関連動画・ライブチャット）
         let loop_mode = self.queue_store.loop_mode(instance_id);
@@ -1265,8 +1190,10 @@ impl ShellView {
         let vid_for_ab = st.video_id.clone();
         let vid_for_bm = st.video_id.clone();
         let vid_for_chat = st.video_id.clone();
+        let vid_for_popout = st.video_id.clone();
         let pos_for_bm = st.position;
         let chat_open = self.is_chat_panel_open(instance_id, &st.video_id);
+        let chat_popup_open = self.has_open_chat_popup(&st.video_id);
 
         let extra_actions_row = div()
             .flex()
@@ -1290,20 +1217,6 @@ impl ShellView {
                         .unwrap_or(None);
                     this.open_queue_panel_for_key(target_key, cx);
                     cx.notify();
-                }),
-            ))
-            .child(button(
-                SharedString::from(format!("p-{instance_id}-loop")),
-                t(lang, loop_mode.label_key()),
-                if loop_mode != LoopMode::None {
-                    ButtonVariant::Primary
-                } else {
-                    ButtonVariant::Default
-                },
-                false,
-                theme,
-                cx.listener(move |this, _, _, cx| {
-                    this.cycle_player_loop(instance_id, cx);
                 }),
             ))
             .child(button(
@@ -1387,6 +1300,7 @@ impl ShellView {
                     .gap_2()
                     .child(
                         div()
+                            .flex_1()
                             .flex()
                             .flex_col()
                             .min_w_0()
@@ -1413,8 +1327,23 @@ impl ShellView {
                     .child(
                         div()
                             .flex()
+                            .flex_shrink_0()
                             .items_center()
                             .gap_1p5()
+                            .child(button(
+                                SharedString::from(format!("p-{instance_id}-loop")),
+                                t(lang, loop_mode.label_key()),
+                                if loop_mode != LoopMode::None {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Default
+                                },
+                                false,
+                                theme,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.cycle_player_loop(instance_id, cx);
+                                }),
+                            ))
                             .when(can_subscribe || is_subscribed || entry.subscribing, |el| {
                                 let label = if entry.subscribing {
                                     t(lang, "player.channel.subscribing")
@@ -1478,6 +1407,20 @@ impl ShellView {
                         }),
                     ))
                     .child(button(
+                        SharedString::from(format!("p-{instance_id}-chat-popout")),
+                        t(lang, "player.chatPopout"),
+                        if chat_popup_open {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Default
+                        },
+                        false,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.open_chat_popup(instance_id, vid_for_popout.clone(), cx);
+                        }),
+                    ))
+                    .child(button(
                         SharedString::from(format!("p-{instance_id}-fb")),
                         t(lang, "player.frameBack"),
                         ButtonVariant::Default,
@@ -1534,9 +1477,7 @@ impl ShellView {
                     )),
             )
             .child(speed_row)
-            .child(quality_row)
-            .child(sub_row)
-            .child(audio_row)
+            .child(selectors_row)
             // 前面化・スクショ・リンクコピー・概要欄
             .child(
                 div()

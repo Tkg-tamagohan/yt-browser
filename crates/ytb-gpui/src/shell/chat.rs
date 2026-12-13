@@ -140,6 +140,14 @@ impl ShellView {
         cx.notify();
     }
 
+    /// 同一動画の独立チャットポップアップ窓が現在開いているか返す。
+    pub(super) fn has_open_chat_popup(&self, video_id: &str) -> bool {
+        self.chat_popups
+            .lock()
+            .ok()
+            .is_some_and(|map| map.contains_key(video_id))
+    }
+
     /// 埋め込みパネルから独立ポップアップ窓 `/chat` へ切り替える。
     /// 既存窓があれば前面化のみ行い、新規作成時は先に `POPUP_CONSUMER` を登録してから
     /// パネルを閉じて `panel:<id>` を解放する（共有ポーラーを途切れさせない）。
@@ -288,6 +296,8 @@ impl ShellView {
 
                 let registry_for_cleanup = Arc::clone(&view.popup_registry);
                 let popups_for_cleanup = Arc::clone(&view.chat_popups);
+                let (cleanup_tx, cleanup_rx) = tokio::sync::oneshot::channel::<()>();
+                let cleanup_tx = std::sync::Mutex::new(Some(cleanup_tx));
                 let init = ChatPopupInit {
                     video_id: vid_for_task.clone(),
                     instance_id,
@@ -309,6 +319,9 @@ impl ShellView {
                         registry_for_cleanup.unregister_popup(vid);
                         if let Ok(mut map) = popups_for_cleanup.lock() {
                             map.remove(vid);
+                        }
+                        if let Some(tx) = cleanup_tx.lock().ok().and_then(|mut g| g.take()) {
+                            let _ = tx.send(());
                         }
                     }),
                 };
@@ -342,6 +355,14 @@ impl ShellView {
                         }
                         // POPUP_CONSUMER 登録後にパネルを閉じ panel:<id> を解放する
                         view.close_embedded_panel_after_popup(instance_id, &vid_for_task, cx);
+                        // OS ウィンドウ閉鎖・自動閉鎖時にもポップアウトボタンの強調表示を即時解除する
+                        cx.spawn(async move |this, cx| {
+                            if cleanup_rx.await.is_ok() {
+                                let _ = this.update(cx, |_, cx| cx.notify());
+                            }
+                        })
+                        .detach();
+                        cx.notify();
                     }
                     Err(e) => {
                         // 窓作成に失敗した場合は登録済みリソースを対称ロールバックする

@@ -12,7 +12,9 @@ use crate::logic::shortcuts::{shortcuts_enabled, SETTING_UI_SHORTCUTS};
 
 use super::{NavTab, ShellView};
 
-pub(super) use menus_and_dropdowns::ManagedVideoContextMenu;
+pub(super) use menus_and_dropdowns::{
+    ManagedVideoContextMenu, PlayDropdownKind, PlayDropdownState,
+};
 
 impl ShellView {
     // =========================================================================
@@ -32,6 +34,7 @@ impl ShellView {
             self.clear_protected_thumbnail_keys();
             self.close_video_context_menu(cx);
             self.close_feed_dropdown(cx);
+            self.close_play_dropdown(cx);
             self.shortcut_selected = None;
             if tab == NavTab::Play {
                 // `/` 復帰時は開いている関連動画パネルの行アクション状態と未取得サムネイルを同期する
@@ -250,6 +253,76 @@ impl ShellView {
                     view.shortcut_selected = None;
                 }
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 起動時に `quality.custom_format`（未設定時は `quality.format` のプリセット外値）を非同期読込する
+    /// （イベント上書き防止付き）。
+    pub(super) fn init_custom_quality_format(&mut self, cx: &mut Context<Self>) {
+        self.custom_quality_req = self.custom_quality_req.wrapping_add(1);
+        let req = self.custom_quality_req;
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || {
+                    let custom_raw = db
+                        .setting_get(ytb_core::yt::SETTING_QUALITY_CUSTOM_FORMAT)
+                        .ok()
+                        .flatten();
+                    let fmt_raw = db
+                        .setting_get(ytb_core::yt::SETTING_QUALITY_FORMAT)
+                        .ok()
+                        .flatten();
+                    (custom_raw, fmt_raw)
+                })
+                .await
+                .ok();
+            let Some((custom_raw, fmt_raw)) = res else {
+                return;
+            };
+            let _ = this.update(cx, |view, cx| {
+                if !view.custom_quality_event_seen && view.custom_quality_req == req {
+                    view.custom_quality_format = crate::logic::format::resolve_saved_custom_quality(
+                        custom_raw.as_deref(),
+                        fmt_raw.as_deref(),
+                    );
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// DB から `quality.custom_format` を再読込して反映する（データインポート後・Lagged 再同期用）。
+    pub(super) fn refresh_custom_quality_format(&mut self, cx: &mut Context<Self>) {
+        self.custom_quality_req = self.custom_quality_req.wrapping_add(1);
+        let req = self.custom_quality_req;
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || {
+                    let custom_raw = db.setting_get(ytb_core::yt::SETTING_QUALITY_CUSTOM_FORMAT)?;
+                    let fmt_raw = db.setting_get(ytb_core::yt::SETTING_QUALITY_FORMAT)?;
+                    Ok::<_, ytb_core::db::DbError>((custom_raw, fmt_raw))
+                })
+                .await
+                .ok()
+                .and_then(|r| r.ok());
+            let Some((custom_raw, fmt_raw)) = res else {
+                return;
+            };
+            let _ = this.update(cx, |view, cx| {
+                if view.custom_quality_req == req {
+                    view.custom_quality_format = crate::logic::format::resolve_saved_custom_quality(
+                        custom_raw.as_deref(),
+                        fmt_raw.as_deref(),
+                    );
+                    cx.notify();
+                }
             });
         })
         .detach();

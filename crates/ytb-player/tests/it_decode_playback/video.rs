@@ -4,10 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::common::{
-    connect_ipc, endpoint as ipc_endpoint, generate_mp4_av, generate_webm_video,
-    read_json_line as read_ipc_json_line, send_command, wait_event_named, wait_file_loaded,
-    wait_response as wait_response_collecting, wait_response_discarding as wait_response,
-    wait_until, ChildGuard,
+    connect_ipc, endpoint as ipc_endpoint, generate_mp4_av, generate_webm_video, property_event,
+    send_command, wait_event, wait_file_loaded, wait_response as wait_response_collecting,
+    wait_response_discarding as wait_response, wait_until, ChildGuard,
 };
 use crate::PLAYBACK_TEST_LOCK;
 use serde_json::{json, Value};
@@ -174,13 +173,6 @@ fn p2_seek_003_seek_past_end_keeps_final_video_frame() {
     playback.stop();
 }
 
-async fn read_json_line<R>(reader: &mut R, events: &mut Vec<Value>, _timeout_message: &str) -> Value
-where
-    R: AsyncBufReadExt + Unpin,
-{
-    read_ipc_json_line(reader, events).await
-}
-
 async fn wait_time_pos_event<R>(
     reader: &mut R,
     events: &mut Vec<Value>,
@@ -189,40 +181,31 @@ async fn wait_time_pos_event<R>(
 where
     R: AsyncBufReadExt + Unpin,
 {
-    let is_time_pos = |value: &Value| {
+    let value = wait_event(reader, events, |value| {
         value.get("event").and_then(Value::as_str) == Some("property-change")
             && value.get("name").and_then(Value::as_str) == Some("time-pos")
-    };
-    if let Some(index) = events.iter().position(is_time_pos) {
-        let value = events.remove(index);
-        if let Some(data) = value.get("data").and_then(Value::as_f64) {
-            if matches(data) {
-                return data;
-            }
-        }
-    }
-    for _ in 0..100 {
-        let value = read_json_line(reader, events, "time-pos event がタイムアウト").await;
-        if is_time_pos(&value) {
-            if let Some(data) = value.get("data").and_then(Value::as_f64) {
-                if matches(data) {
-                    return data;
-                }
-            }
-        }
-    }
-    panic!("期待した time-pos event がありません");
+            && value
+                .get("data")
+                .and_then(Value::as_f64)
+                .is_some_and(&matches)
+    })
+    .await;
+    value
+        .get("data")
+        .and_then(Value::as_f64)
+        .expect("time-pos event に数値 data があること")
 }
 
-async fn wait_event_collecting<R>(
-    reader: &mut R,
-    events: &mut Vec<Value>,
-    event_name: &str,
-) -> Value
+async fn wait_eof_reached_event<R>(reader: &mut R, events: &mut Vec<Value>, expected: bool)
 where
     R: AsyncBufReadExt + Unpin,
 {
-    wait_event_named(reader, events, event_name, 100, Duration::from_secs(5)).await
+    let _ = wait_event(
+        reader,
+        events,
+        property_event("eof-reached", json!(expected)),
+    )
+    .await;
 }
 
 async fn run_video_ipc_scenario<S>(stream: S, media: &Path, video_only: &Path)
@@ -291,6 +274,12 @@ where
     assert_eq!(wait_response(&mut reader, 20).await["error"], "success");
     send_command(
         &mut writer,
+        json!({"command":["observe_property",202,"eof-reached"],"request_id":202}),
+    )
+    .await;
+    assert_eq!(wait_response(&mut reader, 202).await["error"], "success");
+    send_command(
+        &mut writer,
         json!({"command":["seek",999.0,"absolute"],"request_id":21}),
     )
     .await;
@@ -303,8 +292,7 @@ where
     })
     .await;
     assert!(clamped <= duration + 0.001);
-    let end_file = wait_event_collecting(&mut reader, &mut events, "end-file").await;
-    assert_eq!(end_file["reason"], "eof");
+    wait_eof_reached_event(&mut reader, &mut events, true).await;
     send_command(
         &mut writer,
         json!({"command":["get_property","eof-reached"],"request_id":22}),
@@ -333,8 +321,7 @@ where
         wait_response_collecting(&mut reader, &mut events, 24).await["error"],
         "success"
     );
-    let end_file = wait_event_collecting(&mut reader, &mut events, "end-file").await;
-    assert_eq!(end_file["reason"], "eof");
+    wait_eof_reached_event(&mut reader, &mut events, true).await;
     send_command(
         &mut writer,
         json!({"command":["get_property","eof-reached"],"request_id":25}),
@@ -380,8 +367,7 @@ where
     let first = wait_time_pos_event(&mut reader, &mut events, |_| true).await;
     let second = wait_time_pos_event(&mut reader, &mut events, |position| position > first).await;
     assert!(second > first, "first={first}, second={second}");
-    let end_file = wait_event_collecting(&mut reader, &mut events, "end-file").await;
-    assert_eq!(end_file["reason"], "eof");
+    wait_eof_reached_event(&mut reader, &mut events, true).await;
     send_command(
         &mut writer,
         json!({"command":["get_property","eof-reached"],"request_id":31}),
@@ -426,8 +412,7 @@ where
         wait_response_collecting(&mut reader, &mut events, 35).await["error"],
         "success"
     );
-    let end_file = wait_event_collecting(&mut reader, &mut events, "end-file").await;
-    assert_eq!(end_file["reason"], "eof");
+    wait_eof_reached_event(&mut reader, &mut events, true).await;
     send_command(
         &mut writer,
         json!({"command":["get_property","eof-reached"],"request_id":36}),
