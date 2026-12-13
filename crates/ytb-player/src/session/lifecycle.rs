@@ -164,6 +164,8 @@ impl PlayerSession {
     pub(super) fn finish_load(self: &Arc<Self>, generation: u64, track: AudioTrack, start: f64) {
         let media = LoadedMedia {
             duration: track.duration,
+            is_live: false,
+            live_pts_anchor: None,
             title: track.title.clone(),
             audio_track: Some(track),
             streaming_audio: None,
@@ -194,6 +196,7 @@ impl PlayerSession {
         let mut sink_handle = None;
         let mut effective_audio_device = None;
         let mut audio_device_fell_back = false;
+        let effective_start = if media.is_live { 0.0 } else { start };
         let streaming_audio = media.streaming_audio.clone();
         if let Some(track) = media.audio_track {
             let mut initial = PlaybackControl::new(resume_paused, self.current_volume());
@@ -203,10 +206,10 @@ impl PlayerSession {
             } else {
                 PlaybackShared::new(track, initial, 0.0)
             };
-            if start > 0.0 {
+            if effective_start > 0.0 {
                 audio_playback
                     .clock
-                    .seek_to(start, audio_playback.total_frames());
+                    .seek_to(effective_start, audio_playback.total_frames());
             }
             let on_eof = self.eof_callback(generation);
             let audio_device = self.current_audio_device();
@@ -275,6 +278,8 @@ impl PlayerSession {
                 core.audio_device = device;
             }
             core.duration = Some(media.duration);
+            core.is_live = media.is_live;
+            core.live_pts_anchor = media.live_pts_anchor;
             core.title = Some(media.title.clone());
             core.playback = playback.clone();
             core.sink_handle = sink_handle;
@@ -303,13 +308,13 @@ impl PlayerSession {
                 .video
                 .as_ref()
                 .map(|video| video.shared().pixel_format());
-            core.fallback_base = start;
+            core.fallback_base = effective_start;
             core.fallback_started = Instant::now();
         }
         self.window_link.set_playback(
             video_shared.clone(),
             playback.clone(),
-            start,
+            effective_start,
             media.duration,
             generation,
         );
@@ -812,6 +817,8 @@ impl PlayerSession {
             let streaming_audio = core.streaming_audio.take();
             let video = core.video.take();
             core.duration = None;
+            core.is_live = false;
+            core.live_pts_anchor = None;
             core.title = None;
             core.eof_reached = false;
             let cache_was_paused = core.paused_for_cache;

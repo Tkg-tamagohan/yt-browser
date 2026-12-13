@@ -1377,6 +1377,7 @@ async fn v42_e2e_inflight_coalesce_resume_and_403_zero_wait_loadfile_fallback() 
                         },
                         audio: None,
                         duration_seconds: Some(120.0),
+                        is_live: None,
                         subtitles: Vec::new(),
                         title: "Next".to_string(),
                         source_url: None,
@@ -1572,6 +1573,7 @@ async fn v42_e2e_eof_keep_open_preserves_inflight_for_continue_video_coalescing(
                         },
                         audio: None,
                         duration_seconds: Some(60.0),
+                        is_live: None,
                         subtitles: Vec::new(),
                         title: "Next".to_string(),
                         source_url: None,
@@ -1701,6 +1703,7 @@ async fn v42_e2e_sync_invalid_parameter_on_load_manifest_recovers_via_loadfile_f
                     },
                     audio: None,
                     duration_seconds: Some(60.0),
+                    is_live: None,
                     subtitles: Vec::new(),
                     title: "Rejected".to_string(),
                     source_url: None,
@@ -1810,6 +1813,7 @@ async fn v42_e2e_global_quality_no_latch_and_load_manifest_syncs_ytdl() {
                         },
                         audio: None,
                         duration_seconds: Some(60.0),
+                        is_live: None,
                         subtitles: Vec::new(),
                         title: "Next Video".to_string(),
                         source_url: None,
@@ -1959,6 +1963,7 @@ async fn issue426_ready_prefetch_keep_open_eof_does_not_skip_track() {
                         },
                         audio: None,
                         duration_seconds: Some(60.0),
+                        is_live: None,
                         subtitles: Vec::new(),
                         title: key.video_id.clone(),
                         source_url: None,
@@ -2092,6 +2097,51 @@ async fn issue426_ready_prefetch_keep_open_eof_does_not_skip_track() {
         ],
         "Track 2 と Track 3 が欠落せず順番に load-manifest で再生されること: {cmds:?}"
     );
+
+    player.abort_pump().await;
+    drop(push_tx);
+    server_handle.abort();
+}
+
+/// ライブ配信（duration == 0.0）では `file-loaded` 後に `pause: true -> false` を受けても
+/// `PlayStatus::Idle` へ戻らず `PlayStatus::Playing` へ復帰すること。
+/// 未ロード時（`current_file_loaded == false`）は従来通り `PlayStatus::Idle` を維持する。
+#[tokio::test]
+async fn live_pause_resume_transitions_to_playing_when_file_loaded() {
+    use std::time::Duration;
+
+    let (ipc, ev_rx, _received, push_tx, server_handle) =
+        spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+    let player =
+        super::MpvPlayer::new_for_ipc_test(super::PlayerBackend::YtbPlayer, ipc, ev_rx, None, None)
+            .await;
+
+    // 1. 未ロード時は duration == 0.0 かつ pause=false で Idle のまま
+    player.apply_property("pause", json!(true));
+    assert_eq!(player.snapshot().state, crate::model::PlayStatus::Paused);
+    player.apply_property("pause", json!(false));
+    assert_eq!(player.snapshot().state, crate::model::PlayStatus::Idle);
+
+    // 2. ライブ配信として file-loaded 到達（duration == 0.0 のまま）
+    let mut loaded_rx = player.subscribe_file_loaded();
+    push_tx
+        .send(json!({"event":"file-loaded"}).to_string())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while *loaded_rx.borrow() < 1 {
+            loaded_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("ライブ file-loaded 到達");
+    assert_eq!(player.snapshot().duration, 0.0);
+
+    // 3. 一時停止 -> 解除で Paused -> Playing へ遷移する
+    player.apply_property("pause", json!(true));
+    assert_eq!(player.snapshot().state, crate::model::PlayStatus::Paused);
+    player.apply_property("pause", json!(false));
+    assert_eq!(player.snapshot().state, crate::model::PlayStatus::Playing);
 
     player.abort_pump().await;
     drop(push_tx);

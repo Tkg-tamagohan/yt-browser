@@ -88,7 +88,7 @@ impl PlayerSession {
         request_id: Option<u64>,
         keep_cache: bool,
     ) -> CommandOutcome {
-        let (generation, playback, streaming_audio, video, has_media, duration) = {
+        let (generation, playback, streaming_audio, video, has_media, duration, is_live) = {
             let core = self.core.lock().expect("session core poisoned");
             (
                 core.generation,
@@ -97,9 +97,10 @@ impl PlayerSession {
                 core.video.clone(),
                 core.playback.is_some() || core.video.is_some(),
                 core.duration,
+                core.is_live,
             )
         };
-        if !has_media {
+        if !has_media || is_live {
             return outcome(CommandResponse::success(None, request_id));
         }
         let target = duration
@@ -499,6 +500,7 @@ impl PlayerSession {
             let still_valid = core.generation == generation
                 && core.seek_seq == expected_seek_seq
                 && !core.pause
+                && !core.is_live
                 && core.ab_loop_a == Some(a)
                 && core.ab_loop_b == Some(b)
                 && (core.playback.is_some() || core.video.is_some());
@@ -610,11 +612,14 @@ impl PlayerSession {
             } else {
                 return None;
             };
+            if let Some(anchor) = &core.live_pts_anchor {
+                anchor.update_master_seconds(position);
+            }
             // A-B ループは終端処理より先に判定する。B と終端へ同じ監視周期で
             // 達した映像 only 入力でも終了せず A へ戻るため。
-            // pause 中は発火させない。一時停止したまま B 以降へシークした
-            // 位置を上書きしないための mpv 準拠の振る舞い。
-            if !core.pause {
+            // pause 中およびライブ配信中は発火させない（ライブは seek が no-op のため
+            // LoopSeek で早期リターンすると後続のプロパティ通知が永久停止する）。
+            if !core.pause && !core.is_live {
                 if let (Some(a), Some(b)) = (core.ab_loop_a, core.ab_loop_b) {
                     if a < b && position >= b {
                         let generation = core.generation;

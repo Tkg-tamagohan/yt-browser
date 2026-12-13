@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use crate::decode::StreamingAudioDecodeHandle;
 use crate::demux::{
-    apply_direct_manifest_probe_options, audio_stream_sub_capacity, DemuxStreamInfo,
-    SharedPacketDemuxer, SharedPacketMemory, StreamCapacityLimits,
+    apply_direct_manifest_probe_options, audio_stream_sub_capacity, DemuxLiveConfig,
+    DemuxStreamInfo, LivePtsAnchor, SharedPacketDemuxer, SharedPacketMemory, StreamCapacityLimits,
 };
 use crate::ffmpeg::VideoPlaybackHandle;
 use crate::model::{AudioTrack, HwDecodeMode, StreamManifest, StreamSource};
@@ -154,6 +154,8 @@ pub(super) fn load_media_file_with_device(
         streaming_audio,
         video,
         duration: audio_duration.max(video_duration),
+        is_live: false,
+        live_pts_anchor: None,
         title,
         subtitles: Vec::new(),
     })
@@ -387,14 +389,26 @@ where
         .as_ref()
         .map(|source| build_media_input(source, same_source_urls, true));
     let same_media_input = same_source_urls && video_input.is_some() && audio_input.is_some();
+    let is_live = manifest.is_live;
+    // ライブ配信では画質変更・403 再解決・respawn 時に現在 time-pos (> 0) が渡されても
+    // 過去位置へのシークを行わずライブエッジから再開する（output_blocked 永久ブロックも防止）。
+    let effective_start = if is_live { 0.0 } else { start };
+    let live_pts_anchor = is_live.then(|| Arc::new(LivePtsAnchor::new(0.0)));
+    let demux_live = DemuxLiveConfig {
+        is_live,
+        live_pts_anchor: live_pts_anchor.clone(),
+    };
     let mut demux_video = None;
     let mut demux_audio = None;
     let mut probed_duration = 0.0_f64;
     if same_media_input {
-        let opened = SharedPacketDemuxer::open(
+        let opened = SharedPacketDemuxer::open_with_selection_and_live(
             video_input.clone().expect("same input checked"),
             cancel.cloned(),
             forward_capacity_bytes,
+            true,
+            true,
+            demux_live.clone(),
         )?;
         probed_duration = opened.duration_seconds;
         demux_video = Some((opened.demuxer, opened.video));
@@ -406,6 +420,8 @@ where
         let audio_input_thread = audio_input.clone().expect("audio input checked");
         let video_cancel = cancel.cloned();
         let audio_cancel = cancel.cloned();
+        let video_live = demux_live.clone();
+        let audio_live = demux_live.clone();
         // DASH 分離ストリーム間で単一 SharedPacketMemory（総上限 forward_capacity_bytes）を共有し、
         // 音声ストリーム単体は 2 MiB（または予算の 1/8）以下に抑えつつ、映像側の上限を
         // 総上限 - 音声予約枠 に制限して映像先読みによる音声飢餓デッドロックを防ぐ。
@@ -428,6 +444,7 @@ where
                         video: video_sub_limit,
                         audio: None,
                     },
+                    video_live,
                 )
             });
             let audio_open = scope.spawn(|| {
@@ -442,6 +459,7 @@ where
                         video: None,
                         audio: audio_sub_limit,
                     },
+                    audio_live,
                 )
             });
             (
@@ -459,22 +477,24 @@ where
             .audio
             .map(|audio| (Some(audio_opened.demuxer), audio));
     } else if let Some(input) = video_input.clone() {
-        let opened = SharedPacketDemuxer::open_with_selection(
+        let opened = SharedPacketDemuxer::open_with_selection_and_live(
             input,
             cancel.cloned(),
             forward_capacity_bytes,
             true,
             false,
+            demux_live.clone(),
         )?;
         probed_duration = opened.duration_seconds;
         demux_video = Some((opened.demuxer, opened.video));
     } else if let Some(input) = audio_input.clone() {
-        let opened = SharedPacketDemuxer::open_with_selection(
+        let opened = SharedPacketDemuxer::open_with_selection_and_live(
             input,
             cancel.cloned(),
             forward_capacity_bytes,
             false,
             true,
+            demux_live,
         )?;
         probed_duration = opened.duration_seconds;
         demux_audio = opened.audio.map(|audio| (Some(opened.demuxer), audio));
@@ -487,35 +507,21 @@ where
     } else {
         None
     };
-    if start > 0.0 {
+    if effective_start > 0.0 {
         if let Some(demuxer) = &shared_demuxer_for_both {
-            demuxer.seek(start)?;
+            demuxer.seek(effective_start)?;
         } else {
             if let Some((demuxer, _)) = &demux_video {
-                demuxer.seek(start)?;
+                demuxer.seek(effective_start)?;
             }
             if let Some((Some(demuxer), _)) = &demux_audio {
-                demuxer.seek(start)?;
+                demuxer.seek(effective_start)?;
             }
         }
     }
-    let live_pts_origin = if manifest.duration_seconds <= 0.0 && probed_duration <= 0.0 {
-        let video_start = demux_video
-            .as_ref()
-            .and_then(|(_, stream)| stream.as_ref())
-            .map(DemuxStreamInfo::start_seconds);
-        let audio_start = demux_audio
-            .as_ref()
-            .map(|(_, stream)| stream.start_seconds());
-        match (video_start, audio_start) {
-            (Some(video), Some(audio)) => Some(video.max(audio)),
-            (Some(video), None) => Some(video),
-            (None, Some(audio)) => Some(audio),
-            (None, None) => None,
-        }
-    } else {
-        None
-    };
+    // ライブ配信は共有 LivePtsAnchor で初回到達パケットから遅延確定するため、
+    // プローブ時の stream.start_time 固定オフセットは使用しない。
+    let live_pts_origin = None;
     let video_fps_hint = manifest.video.as_ref().and_then(|v| v.fps);
     // 旧デコーダ・旧デマクサの回収を新規 D3D11VA/音声デコーダ初期化より前に完了させ、
     // 単一 ID3D11Device やメモリ上限との競合を構造的に排除する。
@@ -527,7 +533,7 @@ where
                 start_video_handle_shared(
                     demuxer,
                     stream,
-                    start,
+                    effective_start,
                     hwdec,
                     cache_capacity_bytes,
                     forward_capacity_bytes,
@@ -546,15 +552,17 @@ where
                     demuxer,
                     stream,
                     output_spec,
-                    start,
-                    probed_duration,
+                    effective_start,
+                    if is_live { 0.0 } else { probed_duration },
                     live_pts_origin,
                 )
                 .map(Arc::new),
             )
         })
         .transpose()?;
-    let duration = if manifest.duration_seconds.is_finite() && manifest.duration_seconds > 0.0 {
+    let duration = if is_live {
+        0.0
+    } else if manifest.duration_seconds.is_finite() && manifest.duration_seconds > 0.0 {
         manifest.duration_seconds
     } else {
         probed_duration.max(0.0)
@@ -571,6 +579,8 @@ where
         streaming_audio,
         video,
         duration,
+        is_live,
+        live_pts_anchor,
         title: manifest.title.clone(),
         subtitles,
     })

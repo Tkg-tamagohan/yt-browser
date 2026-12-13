@@ -241,6 +241,115 @@ fn timestamp_seconds(timestamp: i64, time_base: ffmpeg::Rational) -> f64 {
     }
 }
 
+/// ライブ配信で音声・映像・デマクサが共有する遅延確定 PTS アンカー。
+/// プローブ時の `stream.start_time` ではなく、最初に到達した有効パケットの raw PTS と
+/// 基準マスター位置（初回 0.0 秒、再接続・再同期時は現在の master_seconds）を原子的に紐付ける。
+/// リーフロックとして扱い、内部ロック保持中に他のロックを取得しない。
+pub struct LivePtsAnchor {
+    state: Mutex<LivePtsAnchorState>,
+}
+
+struct LivePtsAnchorState {
+    epoch: u64,
+    base_master_seconds: f64,
+    anchor_raw_pts: Option<f64>,
+    last_master_seconds: f64,
+}
+
+impl LivePtsAnchor {
+    pub fn new(initial_master_seconds: f64) -> Self {
+        let base = if initial_master_seconds.is_finite() && initial_master_seconds > 0.0 {
+            initial_master_seconds
+        } else {
+            0.0
+        };
+        Self {
+            state: Mutex::new(LivePtsAnchorState {
+                epoch: 0,
+                base_master_seconds: base,
+                anchor_raw_pts: None,
+                last_master_seconds: base,
+            }),
+        }
+    }
+
+    pub fn update_master_seconds(&self, master_seconds: f64) {
+        if !master_seconds.is_finite() || master_seconds < 0.0 {
+            return;
+        }
+        let mut state = self.state.lock().expect("live pts anchor poisoned");
+        state.last_master_seconds = master_seconds;
+    }
+
+    pub fn master_seconds(&self) -> f64 {
+        self.state
+            .lock()
+            .expect("live pts anchor poisoned")
+            .last_master_seconds
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.state.lock().expect("live pts anchor poisoned").epoch
+    }
+
+    /// raw PTS（秒）を現在のエポックで正規化し、`Some((epoch, normalized_seconds))` を返す。
+    /// アンカー未確定であれば、このパケットの raw PTS を初回アンカーとして原子的に確定する。
+    /// 非有限値（NaN / Inf）はアンカーを汚染しないよう `None` を返して拒否する。
+    pub fn normalize(&self, raw_pts_seconds: f64) -> Option<(u64, f64)> {
+        if !raw_pts_seconds.is_finite() {
+            return None;
+        }
+        let mut state = self.state.lock().expect("live pts anchor poisoned");
+        let anchor = *state.anchor_raw_pts.get_or_insert(raw_pts_seconds);
+        let normalized = state.base_master_seconds + (raw_pts_seconds - anchor);
+        Some((state.epoch, normalized))
+    }
+
+    /// 再接続時など、次に到達する有効パケットの raw PTS を基準マスター位置へ再紐付けするため
+    /// エポックを進めてアンカーを未確定へ戻す。
+    pub fn begin_resync(&self, target_master_seconds: Option<f64>) -> u64 {
+        let mut state = self.state.lock().expect("live pts anchor poisoned");
+        state.epoch = state.epoch.saturating_add(1);
+        state.base_master_seconds = target_master_seconds
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(state.last_master_seconds);
+        state.anchor_raw_pts = None;
+        state.epoch
+    }
+
+    /// 期待するエポックと一致している場合にのみ、現在の `last_master_seconds` を基準に
+    /// 指定された `raw_pts_seconds` へ再アンカーし、`Some((new_epoch, normalized_seconds, resynced))` を返す。
+    /// 既に別スレッドでエポックが進んでいた場合は、新エポックで正規化した結果を `resynced = false` で返す。
+    /// 非有限値（NaN / Inf）は `None` を返して拒否する。
+    pub fn resync_if_epoch(
+        &self,
+        expected_epoch: u64,
+        raw_pts_seconds: f64,
+    ) -> Option<(u64, f64, bool)> {
+        if !raw_pts_seconds.is_finite() {
+            return None;
+        }
+        let mut state = self.state.lock().expect("live pts anchor poisoned");
+        if state.epoch == expected_epoch {
+            state.epoch = state.epoch.saturating_add(1);
+            state.base_master_seconds = state.last_master_seconds;
+            state.anchor_raw_pts = Some(raw_pts_seconds);
+            Some((state.epoch, state.base_master_seconds, true))
+        } else {
+            let anchor = *state.anchor_raw_pts.get_or_insert(raw_pts_seconds);
+            let normalized = state.base_master_seconds + (raw_pts_seconds - anchor);
+            Some((state.epoch, normalized, false))
+        }
+    }
+}
+
+/// demuxer のライブ配信向け設定。
+#[derive(Clone, Default)]
+pub(crate) struct DemuxLiveConfig {
+    pub(crate) is_live: bool,
+    pub(crate) live_pts_anchor: Option<Arc<LivePtsAnchor>>,
+}
+
 /// seek 後の decoder flush や EOF を decoder worker へ届ける ordered event。
 pub enum DemuxEvent {
     Packet(Packet),
@@ -250,7 +359,7 @@ pub enum DemuxEvent {
         cache_leading_frames: bool,
     },
     Reconnect {
-        discard_before_seconds: f64,
+        discard_before_seconds: Option<f64>,
     },
     Eof,
     Error(String),
@@ -579,6 +688,7 @@ struct DemuxThreadState {
     audio_stream: Option<(usize, Arc<DemuxPacketStream>)>,
     origin_seconds: f64,
     duration_seconds: f64,
+    is_live: bool,
     forward_capacity_bytes: usize,
     video_time_base: Option<ffmpeg::Rational>,
     audio_time_base: Option<ffmpeg::Rational>,
@@ -593,6 +703,7 @@ pub struct SharedPacketDemuxer {
     interrupt: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     origin_seconds: f64,
+    live_pts_anchor: Option<Arc<LivePtsAnchor>>,
     memory: Arc<SharedPacketMemory>,
     video_queue: Option<Arc<DemuxPacketStream>>,
     audio_queue: Option<Arc<DemuxPacketStream>>,
@@ -618,6 +729,24 @@ impl SharedPacketDemuxer {
         want_video: bool,
         want_audio: bool,
     ) -> Result<OpenedDemuxer, YtbError> {
+        Self::open_with_selection_and_live(
+            input,
+            external_cancel,
+            forward_capacity_bytes,
+            want_video,
+            want_audio,
+            DemuxLiveConfig::default(),
+        )
+    }
+
+    pub(crate) fn open_with_selection_and_live(
+        input: MediaInput,
+        external_cancel: Option<Arc<AtomicBool>>,
+        forward_capacity_bytes: usize,
+        want_video: bool,
+        want_audio: bool,
+        live: DemuxLiveConfig,
+    ) -> Result<OpenedDemuxer, YtbError> {
         let memory = Arc::new(SharedPacketMemory::new(forward_capacity_bytes));
         let audio_limit =
             (!want_video && want_audio).then(|| audio_stream_sub_capacity(forward_capacity_bytes));
@@ -632,11 +761,13 @@ impl SharedPacketDemuxer {
                 video: None,
                 audio: audio_limit,
             },
+            live,
         )
     }
 
     /// 共有 `SharedPacketMemory` と任意ストリーム単位上限を指定して入力を開く。
     /// DASH の分離映像・音声ストリーム間で単一パケット予算を共有するために使う。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_with_selection_and_memory(
         input: MediaInput,
         external_cancel: Option<Arc<AtomicBool>>,
@@ -645,6 +776,7 @@ impl SharedPacketDemuxer {
         want_video: bool,
         want_audio: bool,
         stream_capacities: StreamCapacityLimits,
+        live: DemuxLiveConfig,
     ) -> Result<OpenedDemuxer, YtbError> {
         let cancel = external_cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         let interrupt = Arc::new(AtomicBool::new(false));
@@ -664,7 +796,9 @@ impl SharedPacketDemuxer {
                     .map(|stream| DemuxStreamInfo::from_stream(&stream))
             })
             .flatten();
-        let duration_seconds = if ictx.duration() > 0 {
+        let duration_seconds = if live.is_live {
+            0.0
+        } else if ictx.duration() > 0 {
             ictx.duration() as f64 / AV_TIME_BASE_SECONDS
         } else {
             let video_duration = video
@@ -728,6 +862,7 @@ impl SharedPacketDemuxer {
             audio_stream,
             origin_seconds,
             duration_seconds,
+            is_live: live.is_live,
             forward_capacity_bytes,
             video_time_base: video.as_ref().map(|stream| stream.time_base),
             audio_time_base: audio.as_ref().map(|stream| stream.time_base),
@@ -741,6 +876,7 @@ impl SharedPacketDemuxer {
             interrupt,
             generation,
             origin_seconds,
+            live_pts_anchor: live.live_pts_anchor,
             memory,
             video_queue: video_queue.map(|(_, queue)| queue),
             audio_queue: audio_queue.map(|(_, queue)| queue),
@@ -769,6 +905,10 @@ impl SharedPacketDemuxer {
 
     pub fn origin_seconds(&self) -> f64 {
         self.origin_seconds
+    }
+
+    pub fn live_pts_anchor(&self) -> Option<Arc<LivePtsAnchor>> {
+        self.live_pts_anchor.clone()
     }
 
     /// 既存接続上で seek し、decoder 側へ ordered flush event を配信する。
@@ -937,7 +1077,7 @@ fn reset_positions_for_seek(state: &DemuxThreadState, target_seconds: f64) {
         .expect("stream positions poisoned") = (None, None);
 }
 
-fn broadcast_reconnect(state: &DemuxThreadState, discard_before_seconds: f64) {
+fn broadcast_reconnect(state: &DemuxThreadState, discard_before_seconds: Option<f64>) {
     for (_, queue) in [&state.video_stream, &state.audio_stream]
         .into_iter()
         .flatten()
@@ -1129,7 +1269,8 @@ fn run_demux_thread(
                     continue;
                 }
                 let latest_position = resume_position_after_reopen(&state).max(0.0);
-                let near_eof = state.duration_seconds.is_finite()
+                let near_eof = !state.is_live
+                    && state.duration_seconds.is_finite()
                     && state.duration_seconds > 0.0
                     && latest_position >= (state.duration_seconds - 0.3).max(0.0);
                 if near_eof {
@@ -1151,31 +1292,45 @@ fn run_demux_thread(
                 match reopen_input(&state) {
                     Ok(mut reopened) => {
                         state.interrupt.store(false, Ordering::Release);
-                        let resume_target = latest_position;
-                        match perform_seek(&mut reopened, state.origin_seconds, resume_target) {
-                            Ok(()) => {
-                                // decoder 内の連続した圧縮状態は再接続後の packet と
-                                // 整合しないため、通常 seek と同じ flush event を配信する。
-                                // 既存 packet queue と decode 済み出力は保持し、
-                                // decoder の圧縮状態だけを再接続境界で flush する。
-                                *state
-                                    .stream_positions
-                                    .lock()
-                                    .expect("stream positions poisoned") = (None, None);
-                                broadcast_reconnect(&state, resume_target);
-                                ictx = reopened;
-                                eprintln!(
-                                    "入力が切断されたため {resume_target:.3} 秒から再接続しました"
-                                );
-                            }
-                            Err(seek_error) => {
-                                broadcast_error(
-                                    &state,
-                                    format!(
-                                        "入力読み取りに失敗: {error_text}; 再接続後の位置復帰に失敗: {seek_error}"
-                                    ),
-                                );
-                                eof = true;
+                        if state.is_live {
+                            // ライブ配信では過去位置へシークせずライブエッジから再開する。
+                            // 共有 LivePtsAnchor の再同期エポック更新は帯域外で行わず、
+                            // インバンドの DemuxEvent::Reconnect { None } を受信した映像デコーダ側で
+                            // キュー内旧パケット消費後に実行し、旧パケット誤確定と DASH 片側干渉を防ぐ。
+                            *state
+                                .stream_positions
+                                .lock()
+                                .expect("stream positions poisoned") = (None, None);
+                            broadcast_reconnect(&state, None);
+                            ictx = reopened;
+                            eprintln!("ライブ入力が切断されたためライブエッジから再接続しました");
+                        } else {
+                            let resume_target = latest_position;
+                            match perform_seek(&mut reopened, state.origin_seconds, resume_target) {
+                                Ok(()) => {
+                                    // decoder 内の連続した圧縮状態は再接続後の packet と
+                                    // 整合しないため、通常 seek と同じ flush event を配信する。
+                                    // 既存 packet queue と decode 済み出力は保持し、
+                                    // decoder の圧縮状態だけを再接続境界で flush する。
+                                    *state
+                                        .stream_positions
+                                        .lock()
+                                        .expect("stream positions poisoned") = (None, None);
+                                    broadcast_reconnect(&state, Some(resume_target));
+                                    ictx = reopened;
+                                    eprintln!(
+                                        "入力が切断されたため {resume_target:.3} 秒から再接続しました"
+                                    );
+                                }
+                                Err(seek_error) => {
+                                    broadcast_error(
+                                        &state,
+                                        format!(
+                                            "入力読み取りに失敗: {error_text}; 再接続後の位置復帰に失敗: {seek_error}"
+                                        ),
+                                    );
+                                    eof = true;
+                                }
                             }
                         }
                     }
@@ -1331,6 +1486,7 @@ mod tests {
                 video: Some(video_cap),
                 audio: None,
             },
+            DemuxLiveConfig::default(),
         )
         .expect("DASH 分離映像のオープンに成功すること");
         let audio_opened = SharedPacketDemuxer::open_with_selection_and_memory(
@@ -1344,6 +1500,7 @@ mod tests {
                 video: None,
                 audio: Some(audio_reserve),
             },
+            DemuxLiveConfig::default(),
         )
         .expect("DASH 分離音声のオープンに成功すること");
 
@@ -1373,6 +1530,7 @@ mod tests {
                 video: Some(0),
                 audio: None,
             },
+            DemuxLiveConfig::default(),
         )
         .expect("上限 0 指定の映像オープンに成功すること");
         assert_eq!(
@@ -1468,6 +1626,7 @@ mod tests {
                 video: Some(video_cap),
                 audio: None,
             },
+            DemuxLiveConfig::default(),
         )
         .expect("DASH 分離映像のオープンに成功すること");
         let audio_opened = SharedPacketDemuxer::open_with_selection_and_memory(
@@ -1481,6 +1640,7 @@ mod tests {
                 video: None,
                 audio: Some(audio_reserve),
             },
+            DemuxLiveConfig::default(),
         )
         .expect("DASH 分離音声のオープンに成功すること");
 
@@ -1650,5 +1810,80 @@ mod tests {
         assert_eq!(opts.get("probesize").map(String::as_str), Some("524288"));
         assert_eq!(opts.get("tcp_nodelay").map(String::as_str), Some("0"));
         assert_eq!(opts.get("fpsprobesize").map(String::as_str), Some("0"));
+    }
+
+    #[test]
+    fn live_pts_anchor_defers_origin_and_resyncs_across_reconnect_epochs() {
+        let anchor = LivePtsAnchor::new(0.0);
+        // 非有限値はアンカーを汚染せず None を返す
+        assert!(anchor.normalize(f64::NAN).is_none());
+        assert!(anchor.normalize(f64::INFINITY).is_none());
+
+        // DVR 窓を持つ HLS で初回パケットが 3600.0 秒から届いた場合、0.0 秒基準へ正規化される
+        let (ep0, first_video) = anchor.normalize(3600.0).expect("finite pts");
+        assert_eq!(ep0, 0);
+        assert!((first_video - 0.0).abs() < 1e-6);
+
+        // 共有している音声側も同一アンカーで連続した PTS を得る
+        let (ep0_audio, first_audio) = anchor.normalize(3600.25).expect("finite pts");
+        assert_eq!(ep0_audio, 0);
+        assert!((first_audio - 0.25).abs() < 1e-6);
+
+        // 再生進行に伴い master_seconds が 42.5 秒まで進んだあと再接続が発生
+        anchor.update_master_seconds(42.5);
+        let ep1 = anchor.begin_resync(None);
+        assert_eq!(ep1, 1);
+
+        // 再接続後の新ストリームが全く別タイムライン（raw PTS = 10.0 秒）から始まっても
+        // 現在の master_seconds (42.5 秒) へ滑らかに接続される
+        let (ep1_obs, resumed) = anchor.normalize(10.0).expect("finite pts");
+        assert_eq!(ep1_obs, 1);
+        assert!((resumed - 42.5).abs() < 1e-6);
+        let (_, next_frame) = anchor.normalize(10.5).expect("finite pts");
+        assert!((next_frame - 43.0).abs() < 1e-6);
+
+        // resync_if_epoch は古いエポックでは再同期せず新エポックで正規化する
+        let (ep_stale, stale_pts, did_resync) =
+            anchor.resync_if_epoch(0, 11.0).expect("finite pts");
+        assert_eq!(ep_stale, 1);
+        assert!(!did_resync);
+        assert!((stale_pts - 43.5).abs() < 1e-6);
+
+        // 現行エポック一致時はエポックを進めて現在の master_seconds へ再アンカーする
+        anchor.update_master_seconds(50.0);
+        let (ep2, resynced_pts, did_resync) = anchor.resync_if_epoch(1, 900.0).expect("finite pts");
+        assert_eq!(ep2, 2);
+        assert!(did_resync);
+        assert!((resynced_pts - 50.0).abs() < 1e-6);
+        assert!(anchor.resync_if_epoch(2, f64::NAN).is_none());
+    }
+
+    #[test]
+    fn live_demux_open_forces_zero_duration_despite_probed_dvr_window() {
+        let clip = TempTestFile::new("mkv");
+        generate_av_clip(clip.path());
+        let input = MediaInput::local(clip.path());
+
+        let vod =
+            SharedPacketDemuxer::open_with_selection(input.clone(), None, 64 * 1024, true, true)
+                .expect("VOD オープンに成功すること");
+        assert!(vod.duration_seconds > 0.0);
+        vod.demuxer.stop();
+
+        let anchor = Arc::new(LivePtsAnchor::new(0.0));
+        let live = SharedPacketDemuxer::open_with_selection_and_live(
+            input,
+            None,
+            64 * 1024,
+            true,
+            true,
+            DemuxLiveConfig {
+                is_live: true,
+                live_pts_anchor: Some(anchor),
+            },
+        )
+        .expect("ライブオープンに成功すること");
+        assert_eq!(live.duration_seconds, 0.0);
+        live.demuxer.stop();
     }
 }
