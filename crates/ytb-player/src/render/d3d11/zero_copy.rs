@@ -1,0 +1,493 @@
+use std::any::Any;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, ThreadId};
+use std::time::Duration;
+
+use windows::Win32::Foundation::LUID;
+use windows::Win32::Graphics::Direct3D::{
+    D3D_SRV_DIMENSION_TEXTURE2D, D3D_SRV_DIMENSION_TEXTURE2DARRAY,
+};
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11Device, ID3D11DeviceContext, ID3D11ShaderResourceView, ID3D11Texture2D,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_SHADER_RESOURCE_VIEW_DESC,
+    D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_ARRAY_SRV, D3D11_TEX2D_SRV,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16_UNORM,
+    DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
+};
+
+use crate::error::YtbError;
+use crate::model::GpuVideoFrameHandle;
+
+pub(crate) const ZERO_COPY_RING_SLOTS: usize = 5;
+
+/// `Texture2DArray` 直接 SRV 経路（B-2）で共有する `(Y SRV, UV SRV)` ペア。
+/// デコーダおよびインフライトフレームの `Arc` 寿命に紐付けることで、
+/// 解像度切替・動画切替時に旧 `Texture2DArray` の VRAM 残留とポインタ再利用 ABA を構造的に排除する。
+pub type DirectArraySrvs = (ID3D11ShaderResourceView, ID3D11ShaderResourceView);
+
+/// FFmpeg `AVD3D11VADeviceContext.lock` / `unlock` が要求する再入可能排他ロック。
+/// 描画スレッド（RAII ガード）と FFmpeg デコードスレッド（C コールバック）の双方が
+/// 単一 `ID3D11DeviceContext` の操作区間だけを直列化し、DXGI 待機や `Present` 前に必ず解放する。
+#[derive(Default)]
+pub struct ReentrantDeviceLock {
+    state: Mutex<(Option<ThreadId>, usize)>,
+    released: Condvar,
+}
+
+pub struct ReentrantLockGuard<'a> {
+    lock: &'a ReentrantDeviceLock,
+}
+
+impl Drop for ReentrantLockGuard<'_> {
+    fn drop(&mut self) {
+        self.lock.unlock_raw();
+    }
+}
+
+impl ReentrantDeviceLock {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn lock(&self) -> ReentrantLockGuard<'_> {
+        self.lock_raw();
+        ReentrantLockGuard { lock: self }
+    }
+
+    pub fn lock_raw(&self) {
+        let current = thread::current().id();
+        let mut state = self.state.lock().expect("d3d11 device lock poisoned");
+        loop {
+            match state.0 {
+                None => {
+                    state.0 = Some(current);
+                    state.1 = 1;
+                    return;
+                }
+                Some(owner) if owner == current => {
+                    state.1 += 1;
+                    return;
+                }
+                Some(_) => {
+                    state = self
+                        .released
+                        .wait(state)
+                        .expect("d3d11 device lock poisoned");
+                }
+            }
+        }
+    }
+
+    pub fn unlock_raw(&self) {
+        let current = thread::current().id();
+        let mut state = self.state.lock().expect("d3d11 device lock poisoned");
+        if state.0 == Some(current) && state.1 > 0 {
+            state.1 -= 1;
+            if state.1 == 0 {
+                state.0 = None;
+                self.released.notify_one();
+            }
+        }
+    }
+}
+
+/// FFmpeg D3D11VA と描画器の間で共有する単一 `ID3D11Device` コンテキスト。
+#[derive(Clone)]
+pub struct D3d11SharedDeviceContext {
+    pub(super) device: ID3D11Device,
+    pub(super) context: ID3D11DeviceContext,
+    pub(super) device_lock: Arc<ReentrantDeviceLock>,
+    pub(super) adapter_luid: LUID,
+    pub(super) is_warp: bool,
+    pub(super) supports_zero_copy: bool,
+}
+
+// SAFETY: `ID3D11Device` は `ID3D11Multithread::SetMultithreadProtected(TRUE)` 下でスレッド安全、
+// `ID3D11DeviceContext` は `device_lock` で直列化される。
+unsafe impl Send for D3d11SharedDeviceContext {}
+unsafe impl Sync for D3d11SharedDeviceContext {}
+
+impl D3d11SharedDeviceContext {
+    pub fn device(&self) -> &ID3D11Device {
+        &self.device
+    }
+
+    pub fn context(&self) -> &ID3D11DeviceContext {
+        &self.context
+    }
+
+    pub fn device_lock(&self) -> &Arc<ReentrantDeviceLock> {
+        &self.device_lock
+    }
+
+    pub fn adapter_luid(&self) -> LUID {
+        self.adapter_luid
+    }
+
+    pub fn is_warp(&self) -> bool {
+        self.is_warp
+    }
+
+    /// ゼロコピー対象（非 WARP かつ D3D11 ビデオ・NV12 SRV 対応デバイス）か。
+    pub fn supports_zero_copy(&self) -> bool {
+        self.supports_zero_copy
+    }
+
+    /// 与えられた `Texture2DArray` の指定スライスに対して `D3D11_SRV_DIMENSION_TEXTURE2DARRAY`
+    /// (`FirstArraySlice = array_slice, ArraySize = 1`) で NV12/P010 の Y/UV SRV を直接生成する（B-2 直接 SRV 経路）。
+    pub fn create_direct_array_srvs(
+        &self,
+        texture: &ID3D11Texture2D,
+        array_slice: u32,
+        is_10bit: bool,
+    ) -> Result<Arc<DirectArraySrvs>, YtbError> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut desc) };
+        if (desc.BindFlags & (D3D11_BIND_SHADER_RESOURCE.0 as u32)) == 0 {
+            return Err(YtbError::Render(
+                "Texture2DArray に D3D11_BIND_SHADER_RESOURCE が付与されていません".into(),
+            ));
+        }
+        if array_slice >= desc.ArraySize.max(1) {
+            return Err(YtbError::Render(format!(
+                "array_slice={array_slice} が ArraySize={} を超えています",
+                desc.ArraySize
+            )));
+        }
+        create_array_nv12_p010_srvs(&self.device, texture, array_slice, is_10bit).map(Arc::new)
+    }
+
+    /// 与えられた `Texture2DArray` に対して `D3D11_SRV_DIMENSION_TEXTURE2DARRAY` で
+    /// NV12/P010 の Y/UV SRV を直接生成できるか事前検証する（B-2 直接 SRV 判定）。
+    pub fn can_sample_array_directly(&self, texture: &ID3D11Texture2D, is_10bit: bool) -> bool {
+        self.create_direct_array_srvs(texture, 0, is_10bit).is_ok()
+    }
+}
+
+pub(super) struct RingSlotEntry {
+    texture: ID3D11Texture2D,
+    pub(super) y_srv: ID3D11ShaderResourceView,
+    pub(super) uv_srv: ID3D11ShaderResourceView,
+}
+
+pub(super) struct RingPoolInner {
+    width: u32,
+    height: u32,
+    is_10bit: bool,
+    pub(super) slots: Vec<RingSlotEntry>,
+    free_indices: Mutex<Vec<usize>>,
+    slot_available: Condvar,
+}
+
+// SAFETY: `ID3D11Texture2D` / `ID3D11ShaderResourceView` は不変生成後の共有参照のみで扱う。
+unsafe impl Send for RingPoolInner {}
+unsafe impl Sync for RingPoolInner {}
+
+/// B-1 自動退避用: 同一 `ID3D11Device` 上の独立 `NV12` / `P010` テクスチャリング（`K = 4`）。
+/// 共有ハンドルやクロス API フェンスを使わず、同一デバイス内の `CopySubresourceRegion` で完結する。
+pub struct D3d11ZeroCopyRing {
+    shared: D3d11SharedDeviceContext,
+    pool: Option<Arc<RingPoolInner>>,
+}
+
+impl D3d11ZeroCopyRing {
+    pub fn new(shared: D3d11SharedDeviceContext) -> Self {
+        Self { shared, pool: None }
+    }
+
+    /// デコーダ `Texture2DArray` スライスの可視領域（`D3D11_BOX`）を独立リングスロットへ GPU コピーする。
+    /// 全スロット使用中は `Condvar` で待機し、`cancel` 時は即座に `Ok(None)` で解除する。
+    pub fn copy_from_array_slice(
+        &mut self,
+        src_texture: &ID3D11Texture2D,
+        array_slice: u32,
+        visible_width: u32,
+        visible_height: u32,
+        is_10bit: bool,
+        cancel: &AtomicBool,
+    ) -> Result<Option<Arc<D3d11ZeroCopyFrame>>, YtbError> {
+        let aligned_w = visible_width.next_multiple_of(2).max(2);
+        let aligned_h = visible_height.next_multiple_of(2).max(2);
+        let needs_rebuild = self.pool.as_ref().is_none_or(|p| {
+            p.width != aligned_w || p.height != aligned_h || p.is_10bit != is_10bit
+        });
+        if needs_rebuild {
+            self.pool = Some(Arc::new(create_ring_pool(
+                self.shared.device(),
+                aligned_w,
+                aligned_h,
+                is_10bit,
+            )?));
+        }
+        let pool = Arc::clone(self.pool.as_ref().expect("ring pool initialized"));
+        let Some(slot_index) = acquire_ring_slot(&pool, cancel) else {
+            return Ok(None);
+        };
+        let slot = &pool.slots[slot_index];
+        let src_box = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: aligned_w,
+            bottom: aligned_h,
+            back: 1,
+        };
+        {
+            let _guard = self.shared.device_lock().lock();
+            unsafe {
+                self.shared.context().CopySubresourceRegion(
+                    &slot.texture,
+                    0,
+                    0,
+                    0,
+                    0,
+                    src_texture,
+                    array_slice,
+                    Some(&src_box),
+                );
+            }
+        }
+        let lease = Arc::new(D3d11RingSlotLease {
+            pool: Arc::clone(&pool),
+            slot_index,
+        });
+        Ok(Some(Arc::new(D3d11ZeroCopyFrame {
+            inner: D3d11ZeroCopyInner::RingSlot { lease },
+            tex_width: aligned_w,
+            tex_height: aligned_h,
+            is_10bit,
+        })))
+    }
+
+    pub fn wake_waiters(&self) {
+        if let Some(pool) = &self.pool {
+            pool.slot_available.notify_all();
+        }
+    }
+}
+
+pub(super) struct D3d11RingSlotLease {
+    pub(super) pool: Arc<RingPoolInner>,
+    pub(super) slot_index: usize,
+}
+
+impl Drop for D3d11RingSlotLease {
+    fn drop(&mut self) {
+        let mut free = self
+            .pool
+            .free_indices
+            .lock()
+            .expect("d3d11 ring free list poisoned");
+        free.push(self.slot_index);
+        self.pool.slot_available.notify_one();
+    }
+}
+
+pub(super) enum D3d11ZeroCopyInner {
+    /// B-2 一次経路: デコーダ `Texture2DArray` スライスを GPU コピー 0 回で直接 SRV サンプルする。
+    /// SRV は `FirstArraySlice = slice, ArraySize = 1` で生成しフレーム／デコーダの `Arc` 寿命に
+    /// 紐付けるため、解放と同時に `Texture2DArray` 参照も破棄される。
+    DirectArraySlice {
+        srvs: Arc<DirectArraySrvs>,
+        _owner: Arc<dyn Any + Send + Sync>,
+    },
+    /// B-1 自動退避経路: 同一デバイス内 `K = 4` 独立リングスロットをサンプルする。
+    RingSlot { lease: Arc<D3d11RingSlotLease> },
+}
+
+/// D3D11VA ゼロコピーフレーム（`model::GpuVideoFrameHandle` の Windows 具象実装）。
+pub struct D3d11ZeroCopyFrame {
+    pub(super) inner: D3d11ZeroCopyInner,
+    pub(super) tex_width: u32,
+    pub(super) tex_height: u32,
+    is_10bit: bool,
+}
+
+// SAFETY: 内部の `ID3D11Texture2D` と `Arc` はスレッド安全に共有・解放できる。
+unsafe impl Send for D3d11ZeroCopyFrame {}
+unsafe impl Sync for D3d11ZeroCopyFrame {}
+
+impl std::fmt::Debug for D3d11ZeroCopyFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("D3d11ZeroCopyFrame")
+            .field("tex_width", &self.tex_width)
+            .field("tex_height", &self.tex_height)
+            .field("is_10bit", &self.is_10bit)
+            .finish()
+    }
+}
+
+impl D3d11ZeroCopyFrame {
+    /// B-2 一次経路: FFmpeg `AVFrame` の所有権 (`owner`) と共有 SRV を保持したまま
+    /// `Texture2DArray` スライスを包む。
+    pub fn from_direct_array_slice(
+        texture: &ID3D11Texture2D,
+        srvs: Arc<DirectArraySrvs>,
+        is_10bit: bool,
+        owner: Arc<dyn Any + Send + Sync>,
+    ) -> Self {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut desc) };
+        Self {
+            inner: D3d11ZeroCopyInner::DirectArraySlice {
+                srvs,
+                _owner: owner,
+            },
+            tex_width: desc.Width.max(1),
+            tex_height: desc.Height.max(1),
+            is_10bit,
+        }
+    }
+}
+
+impl GpuVideoFrameHandle for D3d11ZeroCopyFrame {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn is_10bit(&self) -> bool {
+        self.is_10bit
+    }
+}
+
+pub(super) fn create_array_nv12_p010_srvs(
+    device: &ID3D11Device,
+    texture: &ID3D11Texture2D,
+    array_slice: u32,
+    is_10bit: bool,
+) -> Result<(ID3D11ShaderResourceView, ID3D11ShaderResourceView), YtbError> {
+    let (y_fmt, uv_fmt) = if is_10bit {
+        (DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM)
+    } else {
+        (DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM)
+    };
+    let y_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+        Format: y_fmt,
+        ViewDimension: D3D_SRV_DIMENSION_TEXTURE2DARRAY,
+        Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2DArray: D3D11_TEX2D_ARRAY_SRV {
+                MostDetailedMip: 0,
+                MipLevels: 1,
+                FirstArraySlice: array_slice,
+                ArraySize: 1,
+            },
+        },
+    };
+    let uv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+        Format: uv_fmt,
+        ..y_desc
+    };
+    let mut y_srv = None;
+    unsafe { device.CreateShaderResourceView(texture, Some(&y_desc), Some(&mut y_srv)) }
+        .map_err(|e| YtbError::Render(format!("DirectArray Y SRV 作成失敗: {e}")))?;
+    let mut uv_srv = None;
+    unsafe { device.CreateShaderResourceView(texture, Some(&uv_desc), Some(&mut uv_srv)) }
+        .map_err(|e| YtbError::Render(format!("DirectArray UV SRV 作成失敗: {e}")))?;
+    Ok((
+        y_srv.ok_or_else(|| YtbError::Render("DirectArray Y SRV が null".into()))?,
+        uv_srv.ok_or_else(|| YtbError::Render("DirectArray UV SRV が null".into()))?,
+    ))
+}
+
+fn create_ring_pool(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+    is_10bit: bool,
+) -> Result<RingPoolInner, YtbError> {
+    let (tex_fmt, y_fmt, uv_fmt) = if is_10bit {
+        (
+            DXGI_FORMAT_P010,
+            DXGI_FORMAT_R16_UNORM,
+            DXGI_FORMAT_R16G16_UNORM,
+        )
+    } else {
+        (
+            DXGI_FORMAT_NV12,
+            DXGI_FORMAT_R8_UNORM,
+            DXGI_FORMAT_R8G8_UNORM,
+        )
+    };
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: tex_fmt,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let y_srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+        Format: y_fmt,
+        ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D11_TEX2D_SRV {
+                MostDetailedMip: 0,
+                MipLevels: 1,
+            },
+        },
+    };
+    let uv_srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+        Format: uv_fmt,
+        ..y_srv_desc
+    };
+    let mut slots = Vec::with_capacity(ZERO_COPY_RING_SLOTS);
+    for _ in 0..ZERO_COPY_RING_SLOTS {
+        let mut texture = None;
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }
+            .map_err(|e| YtbError::Render(format!("ZeroCopy Ring Texture2D 作成失敗: {e}")))?;
+        let texture =
+            texture.ok_or_else(|| YtbError::Render("ZeroCopy Ring Texture2D が null".into()))?;
+        let mut y_srv = None;
+        unsafe { device.CreateShaderResourceView(&texture, Some(&y_srv_desc), Some(&mut y_srv)) }
+            .map_err(|e| YtbError::Render(format!("ZeroCopy Ring Y SRV 作成失敗: {e}")))?;
+        let mut uv_srv = None;
+        unsafe { device.CreateShaderResourceView(&texture, Some(&uv_srv_desc), Some(&mut uv_srv)) }
+            .map_err(|e| YtbError::Render(format!("ZeroCopy Ring UV SRV 作成失敗: {e}")))?;
+        slots.push(RingSlotEntry {
+            texture,
+            y_srv: y_srv.ok_or_else(|| YtbError::Render("ZeroCopy Ring Y SRV が null".into()))?,
+            uv_srv: uv_srv
+                .ok_or_else(|| YtbError::Render("ZeroCopy Ring UV SRV が null".into()))?,
+        });
+    }
+    let free_indices = (0..ZERO_COPY_RING_SLOTS).rev().collect();
+    Ok(RingPoolInner {
+        width,
+        height,
+        is_10bit,
+        slots,
+        free_indices: Mutex::new(free_indices),
+        slot_available: Condvar::new(),
+    })
+}
+
+fn acquire_ring_slot(pool: &RingPoolInner, cancel: &AtomicBool) -> Option<usize> {
+    let mut free = pool
+        .free_indices
+        .lock()
+        .expect("d3d11 ring free list poisoned");
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        if let Some(index) = free.pop() {
+            return Some(index);
+        }
+        let (next, _) = pool
+            .slot_available
+            .wait_timeout(free, Duration::from_millis(5))
+            .expect("d3d11 ring free list poisoned");
+        free = next;
+    }
+}
