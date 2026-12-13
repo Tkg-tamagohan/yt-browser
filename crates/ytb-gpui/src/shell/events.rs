@@ -97,7 +97,7 @@ impl ShellView {
                         self.format_overrides.remove(&ev.instance_id);
                         self.sponsor_segments.remove(&ev.instance_id);
                         self.close_context_menu_if_source_card(ev.instance_id, cx);
-                        self.close_play_dropdown_for_instance(ev.instance_id, cx);
+                        self.close_play_dropdown_on_card_removed(ev.instance_id, cx);
                         self.prune_shortcut_selection();
                     } else if ev
                         .continued_video_id
@@ -105,6 +105,7 @@ impl ShellView {
                         .is_some_and(|next| next != ev.video_id)
                     {
                         self.cleanup_chat_panel(ev.instance_id, Some(&ev.video_id));
+                        self.close_play_dropdown_for_instance(ev.instance_id, cx);
                     }
                     self.refresh_resume_hint_now(cx);
                     cx.notify();
@@ -120,7 +121,7 @@ impl ShellView {
                     self.format_overrides.remove(&ev.instance_id);
                     self.sponsor_segments.remove(&ev.instance_id);
                     self.close_context_menu_if_source_card(ev.instance_id, cx);
-                    self.close_play_dropdown_for_instance(ev.instance_id, cx);
+                    self.close_play_dropdown_on_card_removed(ev.instance_id, cx);
                     self.prune_shortcut_selection();
                     self.refresh_resume_hint_now(cx);
                     cx.notify();
@@ -292,16 +293,14 @@ impl ShellView {
                             (!trimmed.is_empty()).then(|| trimmed.to_string());
                         cx.notify();
                     } else if ev.key == ytb_core::yt::SETTING_QUALITY_FORMAT {
-                        if self.custom_quality_format.is_none() {
-                            if let Some(cf) = crate::logic::format::resolve_saved_custom_quality(
-                                None,
-                                Some(&ev.value),
-                            ) {
-                                self.custom_quality_event_seen = true;
-                                self.custom_quality_req = self.custom_quality_req.wrapping_add(1);
-                                self.custom_quality_format = Some(cf);
-                                cx.notify();
-                            }
+                        if let Some(cf) = crate::logic::format::resolve_saved_custom_quality(
+                            None,
+                            Some(&ev.value),
+                        ) {
+                            self.custom_quality_event_seen = true;
+                            self.custom_quality_req = self.custom_quality_req.wrapping_add(1);
+                            self.custom_quality_format = Some(cf);
+                            cx.notify();
                         }
                     } else if ev.key == ytb_core::yt::SETTING_YTDLP_PATH {
                         self.refresh_deps_status(cx);

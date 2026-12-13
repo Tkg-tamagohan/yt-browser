@@ -84,7 +84,7 @@ pub fn dropdown_trigger_button(
 /// オーバーレイ内操作でルート側の閉鎖ハンドラが発火しないようにする。
 #[allow(clippy::too_many_arguments)]
 pub fn render_dropdown_overlay(
-    id_prefix: &'static str,
+    id_prefix: impl Into<SharedString>,
     anchor_x: f32,
     anchor_y: f32,
     width: f32,
@@ -93,6 +93,7 @@ pub fn render_dropdown_overlay(
     options: Vec<DropdownOption>,
     theme: Theme,
 ) -> AnyElement {
+    let id_prefix: SharedString = id_prefix.into();
     let est_height = ((options.len().max(1) as f32) * 28.0 + 12.0).min(260.0);
     let pos = context_menu_pos_with_size(
         anchor_x,
@@ -105,7 +106,7 @@ pub fn render_dropdown_overlay(
     let max_h = context_menu_max_height(pos.y, viewport_height).min(280.0);
 
     let mut list = div()
-        .id((id_prefix, 0usize))
+        .id((id_prefix.clone(), 0usize))
         .flex()
         .flex_col()
         .gap_0p5()
@@ -117,7 +118,7 @@ pub fn render_dropdown_overlay(
         let on_select = opt.on_select;
         list = list.child(
             div()
-                .id((id_prefix, idx + 1))
+                .id((id_prefix.clone(), idx + 1))
                 .px_2()
                 .py_1()
                 .rounded_sm()

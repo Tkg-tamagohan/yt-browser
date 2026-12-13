@@ -176,18 +176,21 @@ pub fn quality_label(lang: Language, format: &str) -> String {
 
 /// DB から読み込んだ `quality.custom_format` と `quality.format` から保存済みカスタム画質式を解決する。
 ///
-/// `quality.custom_format` が設定されていればそれを優先し、未設定かつ `quality.format` が
-/// プリセット外の非空文字列であれば後方互換として `quality.format` を返す。
+/// `parse_settings_form_state` と優先順位を揃え、`quality.format` がプリセット外の非空文字列であれば
+/// それを最優先で返し、プリセットまたは空の場合のみ `quality.custom_format` を返す。
 pub fn resolve_saved_custom_quality(
     custom_format_raw: Option<&str>,
     quality_format_raw: Option<&str>,
 ) -> Option<String> {
-    if let Some(cf) = custom_format_raw.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(cf.to_string());
-    }
-    quality_format_raw
+    if let Some(qf) = quality_format_raw
         .map(str::trim)
         .filter(|s| !s.is_empty() && !QUALITY_PRESETS.iter().any(|p| p.format == *s))
+    {
+        return Some(qf.to_string());
+    }
+    custom_format_raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(str::to_string)
 }
 
@@ -423,6 +426,11 @@ mod tests {
         assert_eq!(
             resolve_saved_custom_quality(None, Some(QUALITY_PRESETS[0].format)),
             None
+        );
+        // 両キー不一致かつ quality.format が非プリセットなら quality.format を最優先（parse_settings_form_state と統一）
+        assert_eq!(
+            resolve_saved_custom_quality(Some("bv*[height<=720]+ba"), Some("bv*[height<=1440]+ba")),
+            Some("bv*[height<=1440]+ba".to_string())
         );
     }
 }

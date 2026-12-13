@@ -298,7 +298,7 @@ pub const SETTINGS_SECTION_DEFS: &[SettingsSectionDef; 20] = &[
             "settings.quality.format.label",
             "settings.quality.custom",
         ],
-        extra_labels: &["quality.format", "ytdl-format"],
+        extra_labels: &["quality.format", "quality.custom_format", "ytdl-format"],
     },
     SettingsSectionDef {
         id: SettingsSectionId::Wheel,

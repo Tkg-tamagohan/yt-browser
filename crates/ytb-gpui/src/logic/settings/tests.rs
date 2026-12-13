@@ -763,4 +763,34 @@ fn st_16_quality_custom_format_persistence_and_backcompat() {
     }
     assert_eq!(saved.selected, CUSTOM_QUALITY);
     assert_eq!(saved.custom_format, custom_expr);
+
+    // 5. 部分コミット（ops[0]: quality.format のみ成功し ops[1] が中断）でも saved.custom_format が更新され未保存固定化しない
+    let mut partial_saved = default_settings_form_state();
+    let mut partial_form = partial_saved.clone();
+    partial_form.selected = CUSTOM_QUALITY.to_string();
+    partial_form.custom_format = custom_expr.to_string();
+    let partial_plan = build_save_plan(&partial_saved, &partial_form);
+    apply_committed_field(&mut partial_saved, &partial_plan.ops[0].committed);
+    assert_eq!(partial_saved.selected, CUSTOM_QUALITY);
+    assert_eq!(partial_saved.custom_format, custom_expr);
+    assert!(diff_settings_form_state(&partial_saved, &partial_saved, Language::Ja, &[]).is_empty());
+
+    // 6. カスタム入力後にプリセットへ戻して保存するとき、非表示下書きが quality.custom_format を上書きしない
+    let saved_preset = parse_settings_form_state(&with_saved_custom);
+    let mut draft_abandoned = saved_preset.clone();
+    draft_abandoned.custom_format = "draft_should_not_persist".to_string();
+    draft_abandoned.selected = QUALITY_PRESETS[1].format.to_string();
+    let abandon_plan = build_save_plan(&saved_preset, &draft_abandoned);
+    assert_eq!(abandon_plan.ops.len(), 1);
+    assert_eq!(abandon_plan.ops[0].db_key, "quality.format");
+
+    // 7. 旧 DB カスタム状態から下書き編集後にプリセットへ切替時は、未確定下書きではなく saved_cf が退避される
+    let mut legacy_switched_with_draft = parsed_legacy.clone();
+    legacy_switched_with_draft.custom_format = "draft_should_not_persist".to_string();
+    legacy_switched_with_draft.selected = QUALITY_PRESETS[0].format.to_string();
+    let legacy_plan = build_save_plan(&parsed_legacy, &legacy_switched_with_draft);
+    assert!(legacy_plan
+        .ops
+        .iter()
+        .any(|op| op.db_key == "quality.custom_format" && op.write_value == custom_expr));
 }

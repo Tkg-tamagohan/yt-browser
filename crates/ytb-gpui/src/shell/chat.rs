@@ -296,6 +296,8 @@ impl ShellView {
 
                 let registry_for_cleanup = Arc::clone(&view.popup_registry);
                 let popups_for_cleanup = Arc::clone(&view.chat_popups);
+                let (cleanup_tx, cleanup_rx) = tokio::sync::oneshot::channel::<()>();
+                let cleanup_tx = std::sync::Mutex::new(Some(cleanup_tx));
                 let init = ChatPopupInit {
                     video_id: vid_for_task.clone(),
                     instance_id,
@@ -317,6 +319,9 @@ impl ShellView {
                         registry_for_cleanup.unregister_popup(vid);
                         if let Ok(mut map) = popups_for_cleanup.lock() {
                             map.remove(vid);
+                        }
+                        if let Some(tx) = cleanup_tx.lock().ok().and_then(|mut g| g.take()) {
+                            let _ = tx.send(());
                         }
                     }),
                 };
@@ -350,6 +355,13 @@ impl ShellView {
                         }
                         // POPUP_CONSUMER 登録後にパネルを閉じ panel:<id> を解放する
                         view.close_embedded_panel_after_popup(instance_id, &vid_for_task, cx);
+                        // OS ウィンドウ閉鎖・自動閉鎖時にもポップアウトボタンの強調表示を即時解除する
+                        cx.spawn(async move |this, cx| {
+                            if cleanup_rx.await.is_ok() {
+                                let _ = this.update(cx, |_, cx| cx.notify());
+                            }
+                        })
+                        .detach();
                         cx.notify();
                     }
                     Err(e) => {

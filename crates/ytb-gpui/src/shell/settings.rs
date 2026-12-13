@@ -476,6 +476,10 @@ impl ShellView {
                         aborted_by_import = true;
                         return;
                     }
+                    if view.settings.form.selected != crate::logic::settings::CUSTOM_QUALITY {
+                        view.settings.form.custom_format =
+                            view.settings.saved_snapshot.custom_format.clone();
+                    }
                     view.settings.sync_inputs_from_form(cx);
                     cx.notify();
                 });

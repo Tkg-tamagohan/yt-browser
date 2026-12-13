@@ -593,7 +593,9 @@ impl ShellView {
         let guard = ShortcutGuard {
             modal_open: self.is_modal_open(),
             setup_open: self.setup_open,
-            context_menu_open: self.context_menu.is_open() || self.feed.dropdown.is_some(),
+            context_menu_open: self.context_menu.is_open()
+                || self.feed.dropdown.is_some()
+                || self.play_dropdown.is_some(),
             text_input_focused: self.is_any_text_input_focused(window, cx),
             activate_target_focused: self.is_activate_target_focused(window, cx),
         };

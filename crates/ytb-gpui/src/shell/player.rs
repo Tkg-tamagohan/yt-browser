@@ -254,6 +254,9 @@ impl ShellView {
             prev_video_for_chat.as_deref(),
             &video_id,
         );
+        if prev_video_for_chat.is_some() {
+            self.close_play_dropdown_for_instance(instance_id, cx);
+        }
 
         if need_channel_fetch {
             self.fetch_playing_channel(instance_id, video_id.clone(), cx);
@@ -413,7 +416,7 @@ impl ShellView {
                 view.format_overrides.remove(&instance_id);
                 view.sponsor_segments.remove(&instance_id);
                 view.close_context_menu_if_source_card(instance_id, cx);
-                view.close_play_dropdown_for_instance(instance_id, cx);
+                view.close_play_dropdown_on_card_removed(instance_id, cx);
                 view.prune_shortcut_selection();
                 view.refresh_resume_hint_now(cx);
                 cx.notify();

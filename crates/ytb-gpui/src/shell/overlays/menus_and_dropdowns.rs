@@ -237,6 +237,22 @@ impl ShellView {
         }
     }
 
+    /// プレイヤーカードが削除された際に、当該カードおよび下段カード（`BTreeMap` 昇順で縦位置が上へ詰まる）の
+    /// プルダウンを閉じる。
+    pub(in crate::shell) fn close_play_dropdown_on_card_removed(
+        &mut self,
+        removed_instance_id: u32,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .play_dropdown
+            .is_some_and(|d| d.instance_id >= removed_instance_id)
+        {
+            self.play_dropdown = None;
+            cx.notify();
+        }
+    }
+
     pub(in crate::shell) fn close_play_dropdown_if_instance_missing(
         &mut self,
         cx: &mut Context<Self>,
@@ -462,8 +478,13 @@ impl ShellView {
             }
         };
 
+        let kind_tag = match dd.kind {
+            PlayDropdownKind::Quality => "q",
+            PlayDropdownKind::Subtitle => "sub",
+            PlayDropdownKind::AudioDevice => "adev",
+        };
         Some(crate::components::dropdown::render_dropdown_overlay(
-            "play-dropdown-overlay",
+            format!("play-dd-{}-{kind_tag}", dd.instance_id),
             dd.anchor_x,
             dd.anchor_y,
             width,
