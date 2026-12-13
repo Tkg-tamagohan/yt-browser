@@ -1,3 +1,7 @@
 # 公開 7 日経過ルール（仕様決定 DP）。Rust 1.100 以降（Cargo RFC 3923）で有効。
-[registry]
-global-min-publish-age = "7 days"
+# 一時解除（Issue #370 / gpui-0.3 専用基準ブランチ限定）:
+# gpui / gpui_platform 0.3.0 移行と実機検証を先行完了させるため一時コメントアウト中。
+# 復元条件: 2026-12-17 03:38 JST 以降、かつ新規追加された全推移クレートの公開 7 日経過後に
+# Step 3 で必ず原状復元する（解除状態のコミットは main へ統合しない）。
+# [registry]
+# global-min-publish-age = "7 days"
