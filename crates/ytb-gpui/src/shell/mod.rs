@@ -464,6 +464,7 @@ pub struct ShellView {
 
     // Phase 4-3c 共有コンテキストメニュー・行アクション多重送信ガード・一覧ショートカット
     context_menu: overlays::ManagedVideoContextMenu,
+    play_dropdown: Option<overlays::PlayDropdownState>,
     fav_in_flight: HashSet<String>,
     watch_later_in_flight: HashSet<String>,
     live_wait_in_flight: HashSet<String>,
@@ -563,6 +564,7 @@ impl ShellView {
                         TextInputEvent::Focus => {
                             this.close_video_context_menu(cx);
                             this.close_feed_dropdown(cx);
+                            this.close_play_dropdown(cx);
                         }
                     },
                 )
@@ -632,6 +634,7 @@ impl ShellView {
                 TextInputEvent::Focus => {
                     this.close_video_context_menu(cx);
                     this.close_feed_dropdown(cx);
+                    this.close_play_dropdown(cx);
                 }
             },
         )
@@ -650,6 +653,7 @@ impl ShellView {
                 TextInputEvent::Focus => {
                     this.close_video_context_menu(cx);
                     this.close_feed_dropdown(cx);
+                    this.close_play_dropdown(cx);
                 }
             },
         )
@@ -668,6 +672,7 @@ impl ShellView {
                 TextInputEvent::Focus => {
                     this.close_video_context_menu(cx);
                     this.close_feed_dropdown(cx);
+                    this.close_play_dropdown(cx);
                 }
             },
         )
@@ -689,6 +694,7 @@ impl ShellView {
                 TextInputEvent::Focus => {
                     this.close_video_context_menu(cx);
                     this.close_feed_dropdown(cx);
+                    this.close_play_dropdown(cx);
                 }
             },
         )
@@ -710,6 +716,7 @@ impl ShellView {
                 TextInputEvent::Focus => {
                     this.close_video_context_menu(cx);
                     this.close_feed_dropdown(cx);
+                    this.close_play_dropdown(cx);
                 }
             },
         )
@@ -730,6 +737,7 @@ impl ShellView {
                 TextInputEvent::Focus => {
                     this.close_video_context_menu(cx);
                     this.close_feed_dropdown(cx);
+                    this.close_play_dropdown(cx);
                 }
             },
         )
@@ -750,6 +758,7 @@ impl ShellView {
                 TextInputEvent::Focus => {
                     this.close_video_context_menu(cx);
                     this.close_feed_dropdown(cx);
+                    this.close_play_dropdown(cx);
                 }
             },
         )
@@ -768,6 +777,7 @@ impl ShellView {
                 TextInputEvent::Focus => {
                     this.close_video_context_menu(cx);
                     this.close_feed_dropdown(cx);
+                    this.close_play_dropdown(cx);
                 }
             },
         )
@@ -786,6 +796,7 @@ impl ShellView {
                 TextInputEvent::Focus => {
                     this.close_video_context_menu(cx);
                     this.close_feed_dropdown(cx);
+                    this.close_play_dropdown(cx);
                 }
             },
         )
@@ -804,6 +815,7 @@ impl ShellView {
                 TextInputEvent::Focus => {
                     this.close_video_context_menu(cx);
                     this.close_feed_dropdown(cx);
+                    this.close_play_dropdown(cx);
                 }
             },
         )
@@ -822,6 +834,7 @@ impl ShellView {
                 TextInputEvent::Focus => {
                     this.close_video_context_menu(cx);
                     this.close_feed_dropdown(cx);
+                    this.close_play_dropdown(cx);
                 }
             },
         )
@@ -840,6 +853,7 @@ impl ShellView {
                 TextInputEvent::Focus => {
                     this.close_video_context_menu(cx);
                     this.close_feed_dropdown(cx);
+                    this.close_play_dropdown(cx);
                 }
             },
         )
@@ -858,6 +872,7 @@ impl ShellView {
                 TextInputEvent::Focus => {
                     this.close_video_context_menu(cx);
                     this.close_feed_dropdown(cx);
+                    this.close_play_dropdown(cx);
                 }
             },
         )
@@ -880,6 +895,7 @@ impl ShellView {
                 TextInputEvent::Focus => {
                     this.close_video_context_menu(cx);
                     this.close_feed_dropdown(cx);
+                    this.close_play_dropdown(cx);
                 }
             },
         )
@@ -1024,6 +1040,7 @@ impl ShellView {
             live_waits_req: 0,
             tz_offset_minutes,
             context_menu: overlays::ManagedVideoContextMenu::new(context_menu_input),
+            play_dropdown: None,
             fav_in_flight: HashSet::new(),
             watch_later_in_flight: HashSet::new(),
             live_wait_in_flight: HashSet::new(),
@@ -1135,6 +1152,7 @@ impl ShellView {
                         if close_stale_menu {
                             view.close_video_context_menu(cx);
                         }
+                        view.close_play_dropdown_if_instance_missing(cx);
                         view.refresh_all_open_related_video_actions(cx);
                         if view.active_tab == NavTab::Feed {
                             view.feed_refresh_all(cx);
@@ -1777,6 +1795,7 @@ impl Render for ShellView {
                     this.clear_all_text_input_marked_text(cx);
                     this.close_video_context_menu(cx);
                     this.close_feed_dropdown(cx);
+                    this.close_play_dropdown(cx);
                 }),
             )
             .on_mouse_down(
@@ -1786,10 +1805,20 @@ impl Render for ShellView {
                     this.clear_all_text_input_marked_text(cx);
                     this.close_video_context_menu(cx);
                     this.close_feed_dropdown(cx);
+                    this.close_play_dropdown(cx);
                 }),
             )
             .child(self.render_nav_bar(cx))
             .child(main_area);
+
+        // `/` 再生タブのプルダウンオーバーレイ（スクロールクリップ回避のためルート直下へ配置）
+        if self.active_tab == NavTab::Play {
+            if let Some(dd) = self.play_dropdown {
+                if let Some(overlay) = self.render_play_dropdown_overlay(dd, vp_w, vp_h, cx) {
+                    root = root.child(overlay);
+                }
+            }
+        }
 
         // `/feed` ドロップダウンオーバーレイ（スクロールクリップ回避のためルート直下へ配置）
         if self.active_tab == NavTab::Feed {

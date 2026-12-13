@@ -12,7 +12,9 @@ use crate::logic::shortcuts::{shortcuts_enabled, SETTING_UI_SHORTCUTS};
 
 use super::{NavTab, ShellView};
 
-pub(super) use menus_and_dropdowns::ManagedVideoContextMenu;
+pub(super) use menus_and_dropdowns::{
+    ManagedVideoContextMenu, PlayDropdownKind, PlayDropdownState,
+};
 
 impl ShellView {
     // =========================================================================
@@ -32,6 +34,7 @@ impl ShellView {
             self.clear_protected_thumbnail_keys();
             self.close_video_context_menu(cx);
             self.close_feed_dropdown(cx);
+            self.close_play_dropdown(cx);
             self.shortcut_selected = None;
             if tab == NavTab::Play {
                 // `/` 復帰時は開いている関連動画パネルの行アクション状態と未取得サムネイルを同期する

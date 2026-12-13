@@ -543,6 +543,7 @@ impl ShellView {
                 modals: self.overlay_modal_state(),
                 context_menu_open: self.context_menu.is_open(),
                 feed_dropdown_open: self.feed.dropdown.is_some(),
+                play_dropdown_open: self.play_dropdown.is_some(),
             };
             if let Some(target) = select_escape_close_target(escape_state) {
                 match target {
@@ -569,6 +570,9 @@ impl ShellView {
                     }
                     EscapeCloseTarget::FeedDropdown => {
                         self.close_feed_dropdown(cx);
+                    }
+                    EscapeCloseTarget::PlayDropdown => {
+                        self.close_play_dropdown(cx);
                     }
                 }
                 return;

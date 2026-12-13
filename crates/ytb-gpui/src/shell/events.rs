@@ -97,6 +97,7 @@ impl ShellView {
                         self.format_overrides.remove(&ev.instance_id);
                         self.sponsor_segments.remove(&ev.instance_id);
                         self.close_context_menu_if_source_card(ev.instance_id, cx);
+                        self.close_play_dropdown_for_instance(ev.instance_id, cx);
                         self.prune_shortcut_selection();
                     } else if ev
                         .continued_video_id
@@ -119,6 +120,7 @@ impl ShellView {
                     self.format_overrides.remove(&ev.instance_id);
                     self.sponsor_segments.remove(&ev.instance_id);
                     self.close_context_menu_if_source_card(ev.instance_id, cx);
+                    self.close_play_dropdown_for_instance(ev.instance_id, cx);
                     self.prune_shortcut_selection();
                     self.refresh_resume_hint_now(cx);
                     cx.notify();

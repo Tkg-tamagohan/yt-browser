@@ -216,6 +216,7 @@ impl ShellView {
                     }
                     SeekBarEvent::Focus => {
                         this.close_video_context_menu(cx);
+                        this.close_play_dropdown(cx);
                     }
                 },
             )
@@ -410,6 +411,7 @@ impl ShellView {
                 view.format_overrides.remove(&instance_id);
                 view.sponsor_segments.remove(&instance_id);
                 view.close_context_menu_if_source_card(instance_id, cx);
+                view.close_play_dropdown_for_instance(instance_id, cx);
                 view.prune_shortcut_selection();
                 view.refresh_resume_hint_now(cx);
                 cx.notify();

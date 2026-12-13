@@ -16,6 +16,23 @@ use crate::logic::context_menu::finish_playlist_add_with;
 
 use super::super::{NavTab, ShellView};
 
+/// `/` 再生タブのカード内プルダウン種別。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::shell) enum PlayDropdownKind {
+    Quality,
+    Subtitle,
+    AudioDevice,
+}
+
+/// `/` 再生タブで現在開いているプルダウン状態。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::shell) struct PlayDropdownState {
+    pub instance_id: u32,
+    pub kind: PlayDropdownKind,
+    pub anchor_x: f32,
+    pub anchor_y: f32,
+}
+
 /// `shell/overlays/menus_and_dropdowns.rs` 以外からの状態書き換えをコンパイル時に遮断するコンテキストメニュー所有者。
 ///
 /// 全フィールドと状態遷移メソッドを `shell/overlays/menus_and_dropdowns.rs` に非公開として閉じ込め、
@@ -121,6 +138,7 @@ impl ShellView {
     ) {
         self.blur_any_focused_text_input(window, cx);
         self.feed.close_dropdown();
+        self.play_dropdown = None;
         self.context_menu.open_at(
             video,
             anchor_x,
@@ -145,6 +163,7 @@ impl ShellView {
     ) {
         self.blur_any_focused_text_input(window, cx);
         self.feed.close_dropdown();
+        self.play_dropdown = None;
         let _opened =
             self.context_menu
                 .toggle_from_button(trigger_key, video, anchor.0, anchor.1, source);
@@ -168,6 +187,93 @@ impl ShellView {
         if self.feed.close_dropdown() {
             cx.notify();
         }
+    }
+
+    pub(in crate::shell) fn toggle_play_dropdown(
+        &mut self,
+        instance_id: u32,
+        kind: PlayDropdownKind,
+        anchor_x: f32,
+        anchor_y: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.blur_any_focused_text_input(window, cx);
+        self.close_video_context_menu(cx);
+        self.close_feed_dropdown(cx);
+        let same = self
+            .play_dropdown
+            .is_some_and(|d| d.instance_id == instance_id && d.kind == kind);
+        if same {
+            self.play_dropdown = None;
+        } else {
+            self.play_dropdown = Some(PlayDropdownState {
+                instance_id,
+                kind,
+                anchor_x,
+                anchor_y,
+            });
+        }
+        cx.notify();
+    }
+
+    pub(in crate::shell) fn close_play_dropdown(&mut self, cx: &mut Context<Self>) {
+        if self.play_dropdown.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(in crate::shell) fn close_play_dropdown_for_instance(
+        &mut self,
+        instance_id: u32,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .play_dropdown
+            .is_some_and(|d| d.instance_id == instance_id)
+        {
+            self.play_dropdown = None;
+            cx.notify();
+        }
+    }
+
+    pub(in crate::shell) fn close_play_dropdown_if_instance_missing(&mut self, cx: &mut Context<Self>) {
+        if self
+            .play_dropdown
+            .is_some_and(|d| !self.cards.contains_key(&d.instance_id))
+        {
+            self.play_dropdown = None;
+            cx.notify();
+        }
+    }
+
+    /// `/` 再生タブで開いているプルダウンオーバーレイを描画する。
+    pub(in crate::shell) fn render_play_dropdown_overlay(
+        &self,
+        dd: PlayDropdownState,
+        viewport_width: f32,
+        viewport_height: f32,
+        _cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if !self.cards.contains_key(&dd.instance_id) {
+            return None;
+        }
+        let width = match dd.kind {
+            PlayDropdownKind::Quality => 200.0,
+            PlayDropdownKind::Subtitle => 220.0,
+            PlayDropdownKind::AudioDevice => 260.0,
+        };
+        let options: Vec<crate::components::dropdown::DropdownOption> = Vec::new();
+        Some(crate::components::dropdown::render_dropdown_overlay(
+            "play-dropdown-overlay",
+            dd.anchor_x,
+            dd.anchor_y,
+            width,
+            viewport_width,
+            viewport_height,
+            options,
+            self.theme,
+        ))
     }
 
     pub(in crate::shell) fn close_context_menu_if_source_card(
