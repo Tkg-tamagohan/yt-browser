@@ -624,9 +624,9 @@ where
     assert_eq!(tracks.len(), 3, "track-list={tracks:?}");
     assert_eq!(tracks[0]["id"], 1);
     assert_eq!(tracks[0]["type"], "sub");
-    assert_eq!(tracks[0]["lang"], "en");
+    assert_eq!(tracks[0]["lang"], "ja");
     assert_eq!(tracks[1]["id"], 2);
-    assert_eq!(tracks[1]["lang"], "ja");
+    assert_eq!(tracks[1]["lang"], "en");
     assert_eq!(tracks[2]["id"], 3);
     assert_eq!(tracks[2]["lang"], "en");
     assert_eq!(tracks[0]["selected"], false);
@@ -655,14 +655,14 @@ where
         "invalid parameter"
     );
 
-    set_property(&mut reader, &mut writer, &mut events, 101, "sid", json!(1)).await;
+    set_property(&mut reader, &mut writer, &mut events, 101, "sid", json!(2)).await;
     let en_png = screenshot_dir.join("en.png");
     screenshot_once(&mut reader, &mut writer, &mut events, 100, &en_png).await;
 
-    set_property(&mut reader, &mut writer, &mut events, 7, "sid", json!(2)).await;
+    set_property(&mut reader, &mut writer, &mut events, 7, "sid", json!(1)).await;
     assert_eq!(
         get_property(&mut reader, &mut writer, &mut events, 8, "sid").await,
-        2
+        1
     );
     assert!(events.iter().any(|event| {
         event.get("name").and_then(Value::as_str) == Some("track-list")
@@ -672,7 +672,7 @@ where
                 .is_some_and(|tracks| {
                     tracks
                         .iter()
-                        .any(|track| track["id"] == 2 && track["selected"] == true)
+                        .any(|track| track["id"] == 1 && track["selected"] == true)
                 })
     }));
     let ja_png = screenshot_dir.join("ja.png");

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -12,6 +13,8 @@ use crate::error::YtbError;
 use crate::model::{RgbaFrame, SubtitleStream};
 
 const MAX_SUBTITLE_BYTES: u64 = 8 * 1024 * 1024;
+/// `ytb-core` 側の `MAX_IPC_MANIFEST_SUBTITLE_TRACKS` と揃えた字幕トラック数上限。
+pub const MAX_SUBTITLE_TRACKS: usize = 128;
 
 /// WebVTT の 1 キュー。テキストは表示行へ分解済みとする。
 #[derive(Debug, Clone, PartialEq)]
@@ -47,7 +50,7 @@ pub struct SubtitleTrack {
 }
 
 impl SubtitleTrack {
-    fn new(id: u64, source: SubtitleStream) -> Self {
+    pub(crate) fn new(id: u64, source: SubtitleStream) -> Self {
         Self {
             id,
             language: source.language.clone(),
@@ -170,24 +173,61 @@ fn is_cancelled(cancel: Option<&Arc<AtomicBool>>) -> bool {
     cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire))
 }
 
-/// yt-dlp の字幕候補から WebVTT だけを選び、メタデータを再生用トラックへ変換する。
-/// ネットワーク取得はここでは行わず、選択されたトラックの `ensure_loaded` で行う。
-pub fn subtitle_tracks_from_streams(streams: &[SubtitleStream]) -> Vec<SubtitleTrack> {
-    let mut selected = Vec::<(usize, &SubtitleStream)>::new();
-    for stream in streams {
-        if !is_webvtt_stream(stream) {
-            continue;
-        }
-        if selected.iter().any(|(_, existing)| {
-            existing.language == stream.language && existing.automatic == stream.automatic
-        }) {
-            continue;
-        }
-        selected.push((selected.len() + 1, stream));
+/// `ytb-core` の `load-manifest` 側と一致する字幕言語優先度（`ja` < `en` < その他）。
+pub(crate) fn subtitle_lang_priority(language: &str) -> u8 {
+    let lower = language.to_ascii_lowercase();
+    if lower == "ja" || lower.starts_with("ja-") || lower.starts_with("ja_") {
+        0
+    } else if lower == "en" || lower.starts_with("en-") || lower.starts_with("en_") {
+        1
+    } else {
+        2
     }
+}
+
+/// yt-dlp / load-manifest の字幕候補から WebVTT だけを選び、正規化・重複排除・整列・上限適用して
+/// 再生用トラックへ変換する。ネットワーク取得はここでは行わず、選択されたトラックの `ensure_loaded` で行う。
+pub fn subtitle_tracks_from_streams(streams: &[SubtitleStream]) -> Vec<SubtitleTrack> {
+    let mut seen = HashSet::<(String, bool)>::new();
+    let mut selected = Vec::<&SubtitleStream>::new();
+    for stream in streams {
+        if stream.language.trim().is_empty() || stream.language.chars().any(char::is_control) {
+            continue;
+        }
+        if stream.url.is_empty() || !is_webvtt_stream(stream) {
+            continue;
+        }
+        let dedup_key = (stream.language.to_ascii_lowercase(), stream.automatic);
+        if seen.contains(&dedup_key) {
+            continue;
+        }
+        if !stream
+            .headers
+            .iter()
+            .all(|(name, value)| is_valid_header(name, value))
+        {
+            continue;
+        }
+        seen.insert(dedup_key);
+        selected.push(stream);
+    }
+    selected.sort_by(|a, b| {
+        a.automatic
+            .cmp(&b.automatic)
+            .then_with(|| {
+                subtitle_lang_priority(&a.language).cmp(&subtitle_lang_priority(&b.language))
+            })
+            .then_with(|| {
+                a.language
+                    .to_ascii_lowercase()
+                    .cmp(&b.language.to_ascii_lowercase())
+            })
+    });
+    selected.truncate(MAX_SUBTITLE_TRACKS);
     selected
         .into_iter()
-        .map(|(id, stream)| SubtitleTrack::new(id as u64, stream.clone()))
+        .enumerate()
+        .map(|(index, stream)| SubtitleTrack::new((index + 1) as u64, stream.clone()))
         .collect()
 }
 
@@ -198,6 +238,7 @@ fn is_webvtt_stream(stream: &SubtitleStream) -> bool {
             .split(['?', '#'])
             .next()
             .unwrap_or_default()
+            .to_ascii_lowercase()
             .ends_with(".vtt")
 }
 
@@ -1056,6 +1097,200 @@ mod tests {
                 .iter()
                 .any(|pixel| pixel[0] > 200),
             "白い字幕グリフが描画されていません"
+        );
+    }
+
+    #[test]
+    fn issue_439_subtitle_tracks_normalize_sort_dedup_header_fallback_and_cap() {
+        let mut bad_headers = BTreeMap::new();
+        bad_headers.insert("Bad Header".to_string(), "ok".to_string());
+        let mut bad_val_headers = BTreeMap::new();
+        bad_val_headers.insert("X-Test".to_string(), "bad\r\nvalue".to_string());
+        let mut good_headers = BTreeMap::new();
+        good_headers.insert("User-Agent".to_string(), "yt-browser-test".to_string());
+
+        let make_stream =
+            |language: &str,
+             url: &str,
+             extension: &str,
+             automatic: bool,
+             headers: BTreeMap<String, String>| SubtitleStream {
+                url: url.to_string(),
+                language: language.to_string(),
+                extension: extension.to_string(),
+                automatic,
+                headers,
+            };
+
+        let streams = vec![
+            // 境界外: 空/空白/制御文字言語、空 URL、非 VTT、不正ヘッダのみ
+            make_stream(
+                "",
+                "https://example.test/empty.vtt",
+                "vtt",
+                false,
+                BTreeMap::new(),
+            ),
+            make_stream(
+                "   ",
+                "https://example.test/ws.vtt",
+                "vtt",
+                false,
+                BTreeMap::new(),
+            ),
+            make_stream(
+                "ja\n",
+                "https://example.test/ctrl.vtt",
+                "vtt",
+                false,
+                BTreeMap::new(),
+            ),
+            make_stream("es", "", "vtt", false, BTreeMap::new()),
+            make_stream(
+                "pt",
+                "https://example.test/pt.srv3",
+                "srv3",
+                false,
+                BTreeMap::new(),
+            ),
+            make_stream(
+                "it",
+                "https://example.test/it.vtt",
+                "vtt",
+                false,
+                bad_headers.clone(),
+            ),
+            // 自動字幕（手動より後になること）
+            make_stream(
+                "en",
+                "https://example.test/en-auto.vtt",
+                "vtt",
+                true,
+                BTreeMap::new(),
+            ),
+            make_stream(
+                "ja",
+                "https://example.test/ja-auto.vtt",
+                "vtt",
+                true,
+                BTreeMap::new(),
+            ),
+            make_stream(
+                "de",
+                "https://example.test/de-auto.vtt",
+                "vtt",
+                true,
+                BTreeMap::new(),
+            ),
+            // 手動字幕: 不正ヘッダ候補をスキップして次候補へフォールバック
+            make_stream(
+                "en",
+                "https://example.test/en-bad.vtt",
+                "vtt",
+                false,
+                bad_val_headers,
+            ),
+            make_stream(
+                "en",
+                "https://example.test/en-good.vtt",
+                "vtt",
+                false,
+                good_headers.clone(),
+            ),
+            // 大文字小文字違い重複は先勝ち 1 件採用
+            make_stream(
+                "EN",
+                "https://example.test/en-dup.vtt",
+                "vtt",
+                false,
+                BTreeMap::new(),
+            ),
+            // 大文字 .VTT URL でも拡張子空で受理されること
+            make_stream(
+                "fr",
+                "https://example.test/FR.VTT?foo=1#top",
+                "",
+                false,
+                BTreeMap::new(),
+            ),
+            // 優先度: ja / ja-JP / ja_JP < en / en-US / en_GB < その他辞書順
+            make_stream(
+                "en_GB",
+                "https://example.test/en-gb.vtt",
+                "vtt",
+                false,
+                BTreeMap::new(),
+            ),
+            make_stream(
+                "ja_JP",
+                "https://example.test/ja-jp-u.vtt",
+                "vtt",
+                false,
+                BTreeMap::new(),
+            ),
+            make_stream(
+                "ja-JP",
+                "https://example.test/ja-jp.vtt",
+                "vtt",
+                false,
+                BTreeMap::new(),
+            ),
+            make_stream(
+                "ja",
+                "https://example.test/ja.vtt",
+                "vtt",
+                false,
+                BTreeMap::new(),
+            ),
+        ];
+
+        let tracks = subtitle_tracks_from_streams(&streams);
+        let summary: Vec<(u64, &str, bool, &str)> = tracks
+            .iter()
+            .map(|t| {
+                (
+                    t.id,
+                    t.language.as_str(),
+                    t.automatic,
+                    t.source.url.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (1, "ja", false, "https://example.test/ja.vtt"),
+                (2, "ja-JP", false, "https://example.test/ja-jp.vtt"),
+                (3, "ja_JP", false, "https://example.test/ja-jp-u.vtt"),
+                (4, "en", false, "https://example.test/en-good.vtt"),
+                (5, "en_GB", false, "https://example.test/en-gb.vtt"),
+                (6, "fr", false, "https://example.test/FR.VTT?foo=1#top"),
+                (7, "ja", true, "https://example.test/ja-auto.vtt"),
+                (8, "en", true, "https://example.test/en-auto.vtt"),
+                (9, "de", true, "https://example.test/de-auto.vtt"),
+            ]
+        );
+
+        // 上限 MAX_SUBTITLE_TRACKS (128) で truncate 後に 1..=128 が採番されること
+        let many: Vec<SubtitleStream> = (0..(MAX_SUBTITLE_TRACKS + 10))
+            .map(|idx| {
+                make_stream(
+                    &format!("lang-{idx:03}"),
+                    &format!("https://example.test/{idx}.vtt"),
+                    "vtt",
+                    false,
+                    BTreeMap::new(),
+                )
+            })
+            .collect();
+        let capped = subtitle_tracks_from_streams(&many);
+        assert_eq!(capped.len(), MAX_SUBTITLE_TRACKS);
+        assert_eq!(capped.first().unwrap().id, 1);
+        assert_eq!(capped.first().unwrap().language, "lang-000");
+        assert_eq!(capped.last().unwrap().id, MAX_SUBTITLE_TRACKS as u64);
+        assert_eq!(
+            capped.last().unwrap().language,
+            format!("lang-{:03}", MAX_SUBTITLE_TRACKS - 1)
         );
     }
 }

@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use crate::error::YtbError;
 use crate::model::{StreamManifest, StreamSource, SubtitleStream};
+use crate::subtitle::subtitle_lang_priority;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -765,11 +766,18 @@ fn parse_subtitles(root: &Value) -> Vec<SubtitleStream> {
             continue;
         };
         for (language, tracks) in languages {
+            if language.trim().is_empty() || language.chars().any(char::is_control) {
+                continue;
+            }
             let Some(tracks) = tracks.as_array() else {
                 continue;
             };
             for track in tracks {
-                let Some(url) = track.get("url").and_then(Value::as_str) else {
+                let Some(url) = track
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .filter(|url| !url.is_empty())
+                else {
                     continue;
                 };
                 if automatic && is_auto_translated_caption_url(url) {
@@ -791,6 +799,18 @@ fn parse_subtitles(root: &Value) -> Vec<SubtitleStream> {
             }
         }
     }
+    output.sort_by(|a, b| {
+        a.automatic
+            .cmp(&b.automatic)
+            .then_with(|| {
+                subtitle_lang_priority(&a.language).cmp(&subtitle_lang_priority(&b.language))
+            })
+            .then_with(|| {
+                a.language
+                    .to_ascii_lowercase()
+                    .cmp(&b.language.to_ascii_lowercase())
+            })
+    });
     output
 }
 
@@ -800,8 +820,8 @@ fn is_auto_translated_caption_url(url: &str) -> bool {
     };
     let query = query_and_fragment.split('#').next().unwrap_or_default();
     query.split('&').any(|pair| {
-        pair.split_once('=')
-            .is_some_and(|(key, val)| key == "tlang" && !val.is_empty())
+        let key = pair.split('=').next().unwrap_or_default();
+        key.eq_ignore_ascii_case("tlang")
     })
 }
 
@@ -1002,12 +1022,87 @@ mod tests {
             .iter()
             .map(|s| (s.language.as_str(), s.automatic))
             .collect();
-        assert!(langs.contains(&("en", false)));
-        assert!(langs.contains(&("ja", false)));
-        assert!(langs.contains(&("en-orig", true)));
-        assert!(langs.contains(&("en", true)));
-        assert!(!langs.iter().any(|(l, _)| *l == "ab" || *l == "zu"));
-        assert_eq!(manifest.subtitles.len(), 4);
+        assert_eq!(
+            langs,
+            vec![
+                ("ja", false),
+                ("en", false),
+                ("en", true),
+                ("en-orig", true)
+            ]
+        );
+    }
+
+    #[test]
+    fn issue_439_parse_subtitles_matches_prefetch_order_and_filtering() {
+        let json = serde_json::json!({
+            "title": "video",
+            "duration": 10.0,
+            "url": "https://video.example/v.mp4",
+            "vcodec": "avc1",
+            "acodec": "mp4a",
+            "subtitles": {
+                "": [{"url": "https://www.youtube.com/api/timedtext?v=abc&lang=empty&fmt=vtt", "ext": "vtt"}],
+                "es\n": [{"url": "https://www.youtube.com/api/timedtext?v=abc&lang=es&fmt=vtt", "ext": "vtt"}],
+                "de": [{"url": "", "ext": "vtt"}],
+                "fr": [{"url": "https://www.youtube.com/api/timedtext?v=abc&lang=fr&fmt=vtt", "ext": "vtt"}],
+                "en-US": [{"url": "https://www.youtube.com/api/timedtext?v=abc&lang=en-US&fmt=vtt", "ext": "vtt"}],
+                "en": [{"url": "https://www.youtube.com/api/timedtext?v=abc&lang=en&fmt=vtt", "ext": "vtt"}],
+                "ja-JP": [{"url": "https://www.youtube.com/api/timedtext?v=abc&lang=ja-JP&fmt=vtt", "ext": "vtt"}],
+                "ja": [{"url": "https://www.youtube.com/api/timedtext?v=abc&lang=ja&tlang=ja&fmt=vtt", "ext": "vtt"}]
+            },
+            "automatic_captions": {
+                "fr": [{"url": "https://www.youtube.com/api/timedtext?v=abc&caps=asr&lang=fr&fmt=vtt", "ext": "vtt"}],
+                "en": [{"url": "https://www.youtube.com/api/timedtext?v=abc&caps=asr&lang=en&fmt=vtt", "ext": "vtt"}],
+                "ja": [{"url": "https://www.youtube.com/api/timedtext?v=abc&caps=asr&lang=ja&fmt=vtt", "ext": "vtt"}],
+                "ko": [{"url": "https://www.youtube.com/api/timedtext?v=abc&caps=asr&lang=en&tlang=&fmt=vtt", "ext": "vtt"}],
+                "zh": [{"url": "https://www.youtube.com/api/timedtext?v=abc&caps=asr&lang=en&TLANG=zh&fmt=vtt", "ext": "vtt"}],
+                "ru": [{"url": "https://www.youtube.com/api/timedtext?v=abc&caps=asr&lang=en&tlang#frag", "ext": "vtt"}]
+            }
+        });
+        let manifest = parse_stream_manifest(
+            serde_json::to_vec(&json).unwrap().as_slice(),
+            "https://www.youtube.com/watch?v=abc",
+            "best",
+            vec![],
+        )
+        .unwrap();
+        let langs: Vec<(&str, bool)> = manifest
+            .subtitles
+            .iter()
+            .map(|s| (s.language.as_str(), s.automatic))
+            .collect();
+        assert_eq!(
+            langs,
+            vec![
+                ("ja", false),
+                ("ja-JP", false),
+                ("en", false),
+                ("en-US", false),
+                ("fr", false),
+                ("ja", true),
+                ("en", true),
+                ("fr", true),
+            ]
+        );
+        let tracks = crate::subtitle::subtitle_tracks_from_streams(&manifest.subtitles);
+        let track_summary: Vec<(u64, &str, bool)> = tracks
+            .iter()
+            .map(|t| (t.id, t.language.as_str(), t.automatic))
+            .collect();
+        assert_eq!(
+            track_summary,
+            vec![
+                (1, "ja", false),
+                (2, "ja-JP", false),
+                (3, "en", false),
+                (4, "en-US", false),
+                (5, "fr", false),
+                (6, "ja", true),
+                (7, "en", true),
+                (8, "fr", true),
+            ]
+        );
     }
 
     #[test]
