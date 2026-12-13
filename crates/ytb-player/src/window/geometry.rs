@@ -1,3 +1,7 @@
+#[cfg(any(windows, test))]
+use std::time::Duration;
+use std::time::Instant;
+
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::dpi::PhysicalPosition;
 #[cfg(windows)]
@@ -455,5 +459,144 @@ pub(super) fn cursor_icon_for_hit(hit: HitZone) -> CursorIcon {
         HitZone::Resize(ResizeEdge::NorthWest | ResizeEdge::SouthEast) => CursorIcon::NwseResize,
         HitZone::TitleBarButton(_) => CursorIcon::Pointer,
         HitZone::TitleBarDrag | HitZone::VideoCanvas => CursorIcon::Default,
+    }
+}
+
+/// リサイズ時の非ブロッキング `FRAME_LATENCY_WAITABLE_OBJECT` 延期の上限時間。
+/// この上限に達したら GPU 待機へフォールバックして確実にリサイズを完了させる。
+#[cfg(any(windows, test))]
+pub(super) const RESIZE_WAITABLE_FALLBACK_MAX: Duration = Duration::from_millis(32);
+
+/// リサイズ延期時の次回再試行までの最小間隔。
+#[cfg(any(windows, test))]
+pub(super) const RESIZE_RETRY_INTERVAL: Duration = Duration::from_millis(2);
+
+/// 非モーダルドラッグ（移動・リサイズ）中の高頻度カーソル移動イベントを
+/// `about_to_wait` / `Released` 単位の 1 回へコアレスし、同値矩形の再適用を抑止する状態器。
+#[cfg(any(windows, test))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DragCoalescer {
+    pending: bool,
+    last_applied: Option<PixelRect>,
+}
+
+#[cfg(any(windows, test))]
+impl DragCoalescer {
+    pub(super) fn start(&mut self, initial_rect: Option<PixelRect>) {
+        self.pending = false;
+        self.last_applied = initial_rect;
+    }
+
+    pub(super) fn mark_pending(&mut self) {
+        self.pending = true;
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.pending = false;
+        self.last_applied = None;
+    }
+
+    /// 保留中のドラッグ更新を評価する。
+    /// `force == false` かつ未保留なら何もしない。
+    /// 保留を消費した上で `compute_rect()` を呼び、直前適用矩形と異なる場合のみ `Some(rect)` を返す。
+    pub(super) fn take_update<F>(&mut self, force: bool, compute_rect: F) -> Option<PixelRect>
+    where
+        F: FnOnce() -> Option<PixelRect>,
+    {
+        if !force && !self.pending {
+            return None;
+        }
+        self.pending = false;
+        let next_rect = compute_rect()?;
+        if self.last_applied == Some(next_rect) {
+            return None;
+        }
+        self.last_applied = Some(next_rect);
+        Some(next_rect)
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ResizeWaitableDecision {
+    /// リサイズを今すぐ実行して描画へ進む（slot 取得成功、または 32 ms 上限到達）。
+    Proceed,
+    /// `pending_resize` を保持して次回起床まで延期する（既存の未期限切れ deadline は後ろ倒ししない）。
+    Defer { next_deadline: Instant },
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn decide_resize_waitable_step(
+    now: Instant,
+    slot_acquired: bool,
+    pending_since: Option<Instant>,
+    existing_deadline: Option<Instant>,
+) -> ResizeWaitableDecision {
+    if slot_acquired {
+        return ResizeWaitableDecision::Proceed;
+    }
+    let elapsed =
+        pending_since.map_or(Duration::ZERO, |since| now.saturating_duration_since(since));
+    if elapsed >= RESIZE_WAITABLE_FALLBACK_MAX {
+        return ResizeWaitableDecision::Proceed;
+    }
+    let next_deadline = match existing_deadline {
+        Some(deadline) if deadline > now => deadline,
+        _ => now + RESIZE_RETRY_INTERVAL,
+    };
+    ResizeWaitableDecision::Defer { next_deadline }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WindowWakeSchedule {
+    Wait,
+    WakeAt(Instant),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ResizeRetryScheduleMerge {
+    pub(super) schedule: WindowWakeSchedule,
+    pub(super) remaining_deadline: Option<Instant>,
+    pub(super) trigger_resize_redraw: bool,
+}
+
+/// 通常の再生起床スケジュールへリサイズリトライ期限を合流する。
+/// - `hidden == true` では再描画抑止・高頻度タイマー抑止の不変条件を守るためスケジュールも期限も変更しない。
+/// - `!hidden` かつ期限到達時は期限を消費して `trigger_resize_redraw = true` を返し、
+///   元のスケジュール（一時停止中なら `Wait`）を維持することで消化後に即 `Wait` + `timeEndPeriod(1)` へ収束させる。
+/// - `!hidden` かつ未到達時は、直前の `redraw()` で DXGI waitable スロットがビジー（`take_due_frame` 前で
+///   早期 return する状態）と判明しているため、`base_schedule` が `WakeAt(now)` 等でも 0 ms 間隔の
+///   `request_redraw` ビジースピンを起こさず `WakeAt(retry_at)` までクールダウンする。
+pub(super) fn merge_resize_retry_schedule(
+    now: Instant,
+    hidden: bool,
+    base_schedule: WindowWakeSchedule,
+    retry_deadline: Option<Instant>,
+) -> ResizeRetryScheduleMerge {
+    if hidden {
+        return ResizeRetryScheduleMerge {
+            schedule: base_schedule,
+            remaining_deadline: retry_deadline,
+            trigger_resize_redraw: false,
+        };
+    }
+    let Some(retry_at) = retry_deadline else {
+        return ResizeRetryScheduleMerge {
+            schedule: base_schedule,
+            remaining_deadline: None,
+            trigger_resize_redraw: false,
+        };
+    };
+    if retry_at <= now {
+        return ResizeRetryScheduleMerge {
+            schedule: base_schedule,
+            remaining_deadline: None,
+            trigger_resize_redraw: true,
+        };
+    }
+    ResizeRetryScheduleMerge {
+        schedule: WindowWakeSchedule::WakeAt(retry_at),
+        remaining_deadline: Some(retry_at),
+        trigger_resize_redraw: false,
     }
 }

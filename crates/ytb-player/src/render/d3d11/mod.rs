@@ -2,6 +2,7 @@
 //! wgpu / D3D12 / Vulkan を一切ロードせず、単一の ID3D11Device とビルド時コンパイル済み
 //! DXBC シェーダで YUV420→RGB 色変換・HDR トーンマッピング 9 方式・DXGI Flip-Model 提示を行う。
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -38,7 +39,6 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::Graphics::Gdi::{MonitorFromWindow, HMONITOR, MONITOR_DEFAULTTONEAREST};
-use windows::Win32::System::Threading::WaitForSingleObjectEx;
 
 use super::{
     aspect_viewport, surface_output_kind, OverlayQuad, RenderColorOptions, SurfaceDrawResult,
@@ -72,7 +72,10 @@ use shaders::{
 };
 use swapchain::{create_back_buffer_rtv, present_swap_chain, probe_surface_capabilities};
 #[cfg(test)]
-use swapchain::{remove_surface_capability, surface_color_space_to_dxgi};
+use swapchain::{
+    ensure_waitable_handle, remove_surface_capability, should_refresh_for_monitor_change,
+    surface_color_space_to_dxgi, try_acquire_waitable_handle,
+};
 
 /// D3D11 単一デバイス上でオフスクリーン描画と DXGI Flip-Model 窓描画を担う描画器。
 /// すべての `ID3D11DeviceContext` 操作は `device_lock` で直列化し、
@@ -171,8 +174,11 @@ impl GpuYuvRenderer {
         let capabilities = probe_surface_capabilities(&renderer.device, &swap_chain);
 
         let surface = D3d11WindowSurface {
+            hwnd,
+            current_monitor: monitor,
             swap_chain,
             waitable_object,
+            frame_latency_acquired: Cell::new(false),
             rtv: Some(rtv),
             width,
             height,
@@ -480,14 +486,20 @@ impl GpuYuvRenderer {
         surface: &D3d11WindowSurface,
         overlay: Option<OverlayQuad<'_>>,
     ) -> SurfaceDrawResult {
-        if !surface.waitable_object.is_invalid() {
-            unsafe {
-                WaitForSingleObjectEx(surface.waitable_object, 100, false);
-            }
-        }
+        self.clear_surface_with_overlay_and_sync(surface, overlay, 1)
+    }
+
+    /// 窓サーフェスを黒でクリアし、指定の `sync_interval` で 1 フレーム提示する。
+    pub fn clear_surface_with_overlay_and_sync(
+        &self,
+        surface: &D3d11WindowSurface,
+        overlay: Option<OverlayQuad<'_>>,
+        sync_interval: u32,
+    ) -> SurfaceDrawResult {
         let Some(rtv) = surface.rtv.as_ref() else {
             return SurfaceDrawResult::Outdated;
         };
+        surface.ensure_frame_latency_slot();
         let draw_result = {
             let _guard = self.device_lock.lock();
             unsafe {
@@ -504,7 +516,8 @@ impl GpuYuvRenderer {
         if let Err(error) = draw_result {
             return SurfaceDrawResult::Failed(error.to_string());
         }
-        present_swap_chain(&surface.swap_chain)
+        surface.frame_latency_acquired.set(false);
+        present_swap_chain(&surface.swap_chain, sync_interval)
     }
 
     /// 窓サーフェスへ YUV420 フレームを描画して提示する。
@@ -526,17 +539,27 @@ impl GpuYuvRenderer {
         options: &RenderColorOptions,
         overlay: Option<OverlayQuad<'_>>,
     ) -> SurfaceDrawResult {
+        self.render_to_surface_with_options_and_overlay_and_sync(
+            surface, frame, options, overlay, 1,
+        )
+    }
+
+    /// 窓サーフェスへ YUV420 フレームと任意の上端オーバーレイを 1 パス合成し、指定の `sync_interval` で提示する。
+    pub fn render_to_surface_with_options_and_overlay_and_sync(
+        &self,
+        surface: &D3d11WindowSurface,
+        frame: &Yuv420Frame,
+        options: &RenderColorOptions,
+        overlay: Option<OverlayQuad<'_>>,
+        sync_interval: u32,
+    ) -> SurfaceDrawResult {
         if let Err(error) = frame.validate() {
             return SurfaceDrawResult::Failed(error.to_string());
-        }
-        if !surface.waitable_object.is_invalid() {
-            unsafe {
-                WaitForSingleObjectEx(surface.waitable_object, 100, false);
-            }
         }
         let Some(rtv) = surface.rtv.as_ref() else {
             return SurfaceDrawResult::Outdated;
         };
+        surface.ensure_frame_latency_slot();
         let viewport = aspect_viewport(surface.width, surface.height, frame.display_aspect_ratio());
         let draw_result = {
             let _guard = self.device_lock.lock();
@@ -558,7 +581,8 @@ impl GpuYuvRenderer {
         if let Err(error) = draw_result {
             return SurfaceDrawResult::Failed(error.to_string());
         }
-        present_swap_chain(&surface.swap_chain)
+        surface.frame_latency_acquired.set(false);
+        present_swap_chain(&surface.swap_chain, sync_interval)
     }
 
     #[cfg(test)]

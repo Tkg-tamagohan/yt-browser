@@ -1,4 +1,6 @@
 use std::sync::Arc;
+#[cfg(windows)]
+use std::time::Instant;
 
 #[cfg(windows)]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -14,6 +16,8 @@ use crate::hdr::{SurfaceCapabilitiesInfo, SurfaceFormatCapability};
 use crate::render::surface_output_kind;
 use crate::render::{GpuYuvRenderer, OverlayQuad, RenderColorOptions, SurfaceDrawResult};
 
+#[cfg(windows)]
+use super::geometry::{decide_resize_waitable_step, ResizeWaitableDecision};
 use super::geometry::{
     numeric_window_id, resolve_geometry_position, sanitize_dar, sanitize_scale,
     select_geometry_monitor, should_skip_redundant_present,
@@ -190,6 +194,7 @@ impl PlayerWindowApp {
     #[cfg(windows)]
     pub(super) fn reconfigure_surface(&mut self) {
         self.current_frame_presented = false;
+        self.surface_cleared = false;
         let (Some(surface), Some(renderer)) = (self.surface.as_mut(), self.renderer.as_ref())
         else {
             return;
@@ -206,6 +211,7 @@ impl PlayerWindowApp {
     #[cfg(not(windows))]
     pub(super) fn reconfigure_surface(&mut self) {
         self.current_frame_presented = false;
+        self.surface_cleared = false;
         let (Some(surface), Some(config), Some(renderer)) = (
             self.surface.as_ref(),
             self.surface_config.as_ref(),
@@ -231,7 +237,7 @@ impl PlayerWindowApp {
         }
     }
 
-    pub(super) fn clear_surface_once(&mut self) {
+    pub(super) fn clear_surface_once(&mut self, sync_interval: u32) {
         let visual_key = self
             .surface_dimensions()
             .and_then(|(w, h)| self.build_title_bar_visual_key(w, h));
@@ -252,10 +258,11 @@ impl PlayerWindowApp {
                 else {
                     return;
                 };
-                renderer.clear_surface_with_overlay(surface, overlay)
+                renderer.clear_surface_with_overlay_and_sync(surface, overlay, sync_interval)
             }
             #[cfg(not(windows))]
             {
+                let _ = sync_interval;
                 let (Some(renderer), Some(surface), Some(config)) = (
                     self.renderer.as_ref(),
                     self.surface.as_ref(),
@@ -430,6 +437,7 @@ impl PlayerWindowApp {
         &mut self,
         frame: &crate::model::Yuv420Frame,
         options: &RenderColorOptions,
+        sync_interval: u32,
     ) -> SurfaceDrawResult {
         let visual_key = self
             .surface_dimensions()
@@ -451,11 +459,17 @@ impl PlayerWindowApp {
                 else {
                     return SurfaceDrawResult::Skipped;
                 };
-                renderer
-                    .render_to_surface_with_options_and_overlay(surface, frame, options, overlay)
+                renderer.render_to_surface_with_options_and_overlay_and_sync(
+                    surface,
+                    frame,
+                    options,
+                    overlay,
+                    sync_interval,
+                )
             }
             #[cfg(not(windows))]
             {
+                let _ = sync_interval;
                 let (Some(renderer), Some(surface), Some(config)) = (
                     self.renderer.as_ref(),
                     self.surface.as_ref(),
@@ -489,14 +503,18 @@ impl PlayerWindowApp {
         }
         #[cfg(not(windows))]
         {
+            let width = width.max(1);
+            let height = height.max(1);
             if let (Some(config), Some(surface), Some(renderer)) = (
                 self.surface_config.as_mut(),
                 self.surface.as_ref(),
                 self.renderer.as_ref(),
             ) {
-                config.width = width;
-                config.height = height;
-                surface.configure(renderer.device(), config);
+                if config.width != width || config.height != height {
+                    config.width = width;
+                    config.height = height;
+                    surface.configure(renderer.device(), config);
+                }
             }
         }
     }
@@ -505,15 +523,43 @@ impl PlayerWindowApp {
         if self.link.is_shutdown() || !self.is_surface_ready() {
             return;
         }
+        let is_fullscreen = self.link.window_control_state().fullscreen
+            || self
+                .window
+                .as_ref()
+                .is_some_and(|window| window.fullscreen().is_some());
+        #[cfg(windows)]
+        if self.pending_resize.is_some() && !is_fullscreen {
+            let now = Instant::now();
+            let slot_acquired = self
+                .surface
+                .as_ref()
+                .is_none_or(|surface| surface.try_acquire_frame_latency_slot());
+            if let ResizeWaitableDecision::Defer { next_deadline } = decide_resize_waitable_step(
+                now,
+                slot_acquired,
+                self.pending_resize_since,
+                self.resize_retry_deadline,
+            ) {
+                self.resize_retry_deadline = Some(next_deadline);
+                return;
+            }
+        }
         self.sync_window_title();
         let scheduled_only = self.scheduled_frame_redraw && !self.force_repaint;
         self.scheduled_frame_redraw = false;
         self.force_repaint = false;
         let mut resized = false;
         if let Some((width, height)) = self.pending_resize.take() {
+            #[cfg(windows)]
+            {
+                self.pending_resize_since = None;
+            }
+            self.resize_retry_deadline = None;
             self.resize_surface(width, height);
             resized = true;
         }
+        let sync_interval = if resized && !is_fullscreen { 0 } else { 1 };
         let (video, audio, generation) = self.link.playback();
         let Some(video) = video else {
             let had_frame =
@@ -523,7 +569,7 @@ impl PlayerWindowApp {
                 self.surface_cleared = false;
             }
             if !self.surface_cleared {
-                self.clear_surface_once();
+                self.clear_surface_once(sync_interval);
             }
             return;
         };
@@ -551,7 +597,7 @@ impl PlayerWindowApp {
         }
         let Some(frame) = self.current_frame.clone() else {
             if !self.surface_cleared {
-                self.clear_surface_once();
+                self.clear_surface_once(sync_interval);
             }
             return;
         };
@@ -643,7 +689,7 @@ impl PlayerWindowApp {
             surface_output,
             sdr_output_is_srgb: self.is_sdr_surface_srgb(),
         };
-        match self.present_frame(&frame.frame, &options) {
+        match self.present_frame(&frame.frame, &options, sync_interval) {
             SurfaceDrawResult::Presented => {
                 self.surface_cleared = false;
                 self.current_frame_presented = true;
