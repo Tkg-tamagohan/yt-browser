@@ -1,0 +1,815 @@
+//! Windows ネイティブ D3D11 直接描画バックエンド。
+//! wgpu / D3D12 / Vulkan を一切ロードせず、単一の ID3D11Device とビルド時コンパイル済み
+//! DXBC シェーダで YUV420→RGB 色変換・HDR トーンマッピング 9 方式・DXGI Flip-Model 提示を行う。
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use windows::core::Interface;
+use windows::Win32::Foundation::{HWND, LUID};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL,
+    D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+};
+#[cfg(test)]
+use windows::Win32::Graphics::Direct3D11::D3D11_VIEWPORT;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11BlendState, ID3D11Buffer, ID3D11ComputeShader, ID3D11Device,
+    ID3D11DeviceContext, ID3D11Multithread, ID3D11PixelShader, ID3D11SamplerState,
+    ID3D11UnorderedAccessView, ID3D11VertexShader, ID3D11VideoDevice, D3D11_BIND_RENDER_TARGET,
+    D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
+    D3D11_BLEND_SRC_ALPHA, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_NEVER,
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+    D3D11_FORMAT_SUPPORT_SHADER_SAMPLE, D3D11_FORMAT_SUPPORT_TEXTURE2D, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_MAP_READ, D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
+    D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+};
+#[cfg(test)]
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R10G10B10A2_UNORM;
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12,
+    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory2, IDXGISwapChain3,
+    DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_MWA_NO_ALT_ENTER, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT,
+};
+use windows::Win32::Graphics::Gdi::{MonitorFromWindow, HMONITOR, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::System::Threading::WaitForSingleObjectEx;
+
+use super::{
+    aspect_viewport, surface_output_kind, OverlayQuad, RenderColorOptions, SurfaceDrawResult,
+};
+use crate::error::YtbError;
+#[cfg(test)]
+use crate::hdr::{HdrTransfer, SurfaceCapabilitiesInfo, SurfaceFormatCapability};
+use crate::hdr::{RenderTargetFormat, SurfaceColorSpaceKind};
+use crate::model::{RgbaFrame, Yuv420Frame};
+
+mod peak;
+mod shaders;
+mod swapchain;
+mod zero_copy;
+
+pub use peak::AsyncPeakMeasurement;
+pub use swapchain::D3d11WindowSurface;
+pub use zero_copy::{
+    D3d11SharedDeviceContext, D3d11ZeroCopyFrame, D3d11ZeroCopyRing, DirectArraySrvs,
+    ReentrantDeviceLock,
+};
+
+use peak::{
+    create_peak_compute_buffers, PeakAsyncReadbackState, HDR_PEAK_ARRAY_CS_DXBC, HDR_PEAK_CS_DXBC,
+};
+#[cfg(test)]
+use shaders::viewport_covers_target;
+use shaders::{
+    create_dynamic_cbuffer, OverlayGpuResource, PlaneResourceKey, PlaneResources, OVERLAY_PS_DXBC,
+    OVERLAY_VS_DXBC, YUV_PS_ARRAY_DXBC, YUV_PS_DXBC, YUV_VS_DXBC,
+};
+use swapchain::{create_back_buffer_rtv, present_swap_chain, probe_surface_capabilities};
+#[cfg(test)]
+use swapchain::{remove_surface_capability, surface_color_space_to_dxgi};
+
+/// D3D11 単一デバイス上でオフスクリーン描画と DXGI Flip-Model 窓描画を担う描画器。
+/// すべての `ID3D11DeviceContext` 操作は `device_lock` で直列化し、
+/// Step 3 の FFmpeg D3D11VA ゼロコピー共有デバイスと同一ロックを共用する。
+pub struct GpuYuvRenderer {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    device_lock: Arc<ReentrantDeviceLock>,
+    adapter_luid: LUID,
+    is_warp: bool,
+    supports_zero_copy: bool,
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    ps_array: ID3D11PixelShader,
+    cs_peak: ID3D11ComputeShader,
+    cs_peak_array: ID3D11ComputeShader,
+    overlay_vs: ID3D11VertexShader,
+    overlay_ps: ID3D11PixelShader,
+    overlay_cb: ID3D11Buffer,
+    overlay_blend_state: ID3D11BlendState,
+    sampler: ID3D11SamplerState,
+    color_cb: ID3D11Buffer,
+    array_cb: ID3D11Buffer,
+    peak_uav_buf: ID3D11Buffer,
+    peak_uav: ID3D11UnorderedAccessView,
+    peak_staging_buf: ID3D11Buffer,
+    peak_async_staging_bufs: [ID3D11Buffer; 2],
+    peak_async_state: Mutex<PeakAsyncReadbackState>,
+    last_uniform_bytes: Mutex<Option<[u8; 48]>>,
+    last_array_cb: Mutex<Option<[u32; 4]>>,
+    last_overlay_cb: Mutex<Option<[u32; 4]>>,
+    overlay_resource: Mutex<Option<OverlayGpuResource>>,
+    plane_resources: Mutex<HashMap<PlaneResourceKey, PlaneResources>>,
+}
+
+// SAFETY: D3D11 は `ID3D10Multithread::SetMultithreadProtected(TRUE)` を有効化したうえで、
+// すべての `ID3D11DeviceContext` 操作を `device_lock` で保護しているためスレッド間共有できる。
+unsafe impl Send for GpuYuvRenderer {}
+unsafe impl Sync for GpuYuvRenderer {}
+
+impl GpuYuvRenderer {
+    /// ヘッドレス描画器を作成する（非ソフトウェア GPU 優先、無ければ WARP へフォールバック）。
+    pub fn new_headless() -> Result<Self, YtbError> {
+        let factory: IDXGIFactory2 = unsafe { CreateDXGIFactory1() }
+            .map_err(|e| YtbError::Render(format!("CreateDXGIFactory1 失敗: {e}")))?;
+        let selected = pick_hardware_adapter(&factory);
+        Self::from_optional_adapter(selected)
+    }
+
+    /// 窓 `HWND` の表示モニタに一致する物理 GPU 上で D3D11 デバイスと DXGI Flip-Model サーフェスを構築する。
+    pub fn new_for_hwnd(
+        hwnd: isize,
+        width: u32,
+        height: u32,
+    ) -> Result<(Self, D3d11WindowSurface), YtbError> {
+        let hwnd = HWND(hwnd as *mut std::ffi::c_void);
+        let factory: IDXGIFactory2 = unsafe { CreateDXGIFactory1() }
+            .map_err(|e| YtbError::Render(format!("CreateDXGIFactory1 失敗: {e}")))?;
+        let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        let selected =
+            pick_adapter_for_monitor(&factory, monitor).or_else(|| pick_hardware_adapter(&factory));
+        let renderer = Self::from_optional_adapter(selected)?;
+
+        let width = width.max(1);
+        let height = height.max(1);
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: width,
+            Height: height,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Stereo: false.into(),
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+            Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
+        };
+        let swap_chain1 =
+            unsafe { factory.CreateSwapChainForHwnd(&renderer.device, hwnd, &desc, None, None) }
+                .map_err(|e| YtbError::Render(format!("CreateSwapChainForHwnd 失敗: {e}")))?;
+        unsafe {
+            let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+        }
+        let swap_chain: IDXGISwapChain3 = swap_chain1
+            .cast()
+            .map_err(|e| YtbError::Render(format!("IDXGISwapChain3 取得失敗: {e}")))?;
+        unsafe {
+            let _ = swap_chain.SetMaximumFrameLatency(1);
+        }
+        let waitable_object = unsafe { swap_chain.GetFrameLatencyWaitableObject() };
+        let rtv = unsafe { create_back_buffer_rtv(&renderer.device, &swap_chain)? };
+        let capabilities = probe_surface_capabilities(&renderer.device, &swap_chain);
+
+        let surface = D3d11WindowSurface {
+            swap_chain,
+            waitable_object,
+            rtv: Some(rtv),
+            width,
+            height,
+            format: RenderTargetFormat::Bgra8Unorm,
+            color_space: SurfaceColorSpaceKind::Srgb,
+            capabilities,
+        };
+        Ok((renderer, surface))
+    }
+
+    fn from_optional_adapter(adapter: Option<IDXGIAdapter1>) -> Result<Self, YtbError> {
+        let (device, context, adapter_luid, is_warp, supports_zero_copy) =
+            create_d3d11_device(adapter)?;
+        Self::from_device_parts(device, context, adapter_luid, is_warp, supports_zero_copy)
+    }
+
+    #[cfg(test)]
+    fn new_headless_warp() -> Result<Self, YtbError> {
+        let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+        let (device, context) = try_create_device(
+            None,
+            D3D_DRIVER_TYPE_WARP,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            &feature_levels,
+        )
+        .map_err(|e| YtbError::Render(format!("WARP 作成失敗: {e}")))?;
+        let (luid, is_software) =
+            inspect_device_adapter(&device).unwrap_or((LUID::default(), true));
+        let is_warp = is_software;
+        let supports_zero_copy = device_supports_zero_copy(&device, is_warp, false);
+        Self::from_device_parts(device, context, luid, is_warp, supports_zero_copy)
+    }
+
+    fn from_device_parts(
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        adapter_luid: LUID,
+        is_warp: bool,
+        supports_zero_copy: bool,
+    ) -> Result<Self, YtbError> {
+        if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+            unsafe {
+                let _ = mt.SetMultithreadProtected(true);
+            }
+        }
+        let mut vs = None;
+        unsafe { device.CreateVertexShader(YUV_VS_DXBC, None, Some(&mut vs)) }
+            .map_err(|e| YtbError::Render(format!("CreateVertexShader 失敗: {e}")))?;
+        let vs = vs.ok_or_else(|| YtbError::Render("VertexShader が null です".into()))?;
+
+        let mut ps = None;
+        unsafe { device.CreatePixelShader(YUV_PS_DXBC, None, Some(&mut ps)) }
+            .map_err(|e| YtbError::Render(format!("CreatePixelShader 失敗: {e}")))?;
+        let ps = ps.ok_or_else(|| YtbError::Render("PixelShader が null です".into()))?;
+
+        let mut ps_array = None;
+        unsafe { device.CreatePixelShader(YUV_PS_ARRAY_DXBC, None, Some(&mut ps_array)) }
+            .map_err(|e| YtbError::Render(format!("CreatePixelShader(array) 失敗: {e}")))?;
+        let ps_array =
+            ps_array.ok_or_else(|| YtbError::Render("PixelShader(array) が null です".into()))?;
+
+        let mut cs_peak = None;
+        unsafe { device.CreateComputeShader(HDR_PEAK_CS_DXBC, None, Some(&mut cs_peak)) }
+            .map_err(|e| YtbError::Render(format!("CreateComputeShader(peak) 失敗: {e}")))?;
+        let cs_peak =
+            cs_peak.ok_or_else(|| YtbError::Render("ComputeShader(peak) が null です".into()))?;
+
+        let mut cs_peak_array = None;
+        unsafe {
+            device.CreateComputeShader(HDR_PEAK_ARRAY_CS_DXBC, None, Some(&mut cs_peak_array))
+        }
+        .map_err(|e| YtbError::Render(format!("CreateComputeShader(peak_array) 失敗: {e}")))?;
+        let cs_peak_array = cs_peak_array
+            .ok_or_else(|| YtbError::Render("ComputeShader(peak_array) が null です".into()))?;
+
+        let mut overlay_vs = None;
+        unsafe { device.CreateVertexShader(OVERLAY_VS_DXBC, None, Some(&mut overlay_vs)) }
+            .map_err(|e| YtbError::Render(format!("CreateVertexShader(overlay) 失敗: {e}")))?;
+        let overlay_vs = overlay_vs
+            .ok_or_else(|| YtbError::Render("VertexShader(overlay) が null です".into()))?;
+
+        let mut overlay_ps = None;
+        unsafe { device.CreatePixelShader(OVERLAY_PS_DXBC, None, Some(&mut overlay_ps)) }
+            .map_err(|e| YtbError::Render(format!("CreatePixelShader(overlay) 失敗: {e}")))?;
+        let overlay_ps = overlay_ps
+            .ok_or_else(|| YtbError::Render("PixelShader(overlay) が null です".into()))?;
+
+        let mut blend_desc = D3D11_BLEND_DESC::default();
+        blend_desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: true.into(),
+            SrcBlend: D3D11_BLEND_SRC_ALPHA,
+            DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+            BlendOp: D3D11_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D11_BLEND_ONE,
+            DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
+            BlendOpAlpha: D3D11_BLEND_OP_ADD,
+            RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+        };
+        let mut overlay_blend_state = None;
+        unsafe { device.CreateBlendState(&blend_desc, Some(&mut overlay_blend_state)) }
+            .map_err(|e| YtbError::Render(format!("CreateBlendState(overlay) 失敗: {e}")))?;
+        let overlay_blend_state = overlay_blend_state
+            .ok_or_else(|| YtbError::Render("BlendState(overlay) が null です".into()))?;
+
+        let sampler_desc = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+            MipLODBias: 0.0,
+            MaxAnisotropy: 1,
+            ComparisonFunc: D3D11_COMPARISON_NEVER,
+            BorderColor: [0.0; 4],
+            MinLOD: 0.0,
+            MaxLOD: f32::MAX,
+        };
+        let mut sampler = None;
+        unsafe { device.CreateSamplerState(&sampler_desc, Some(&mut sampler)) }
+            .map_err(|e| YtbError::Render(format!("CreateSamplerState 失敗: {e}")))?;
+        let sampler =
+            sampler.ok_or_else(|| YtbError::Render("SamplerState が null です".into()))?;
+
+        let color_cb = create_dynamic_cbuffer(&device, 48)?;
+        let array_cb = create_dynamic_cbuffer(&device, 16)?;
+        let overlay_cb = create_dynamic_cbuffer(&device, 16)?;
+        let (peak_uav_buf, peak_uav, peak_staging_buf, peak_async_staging_bufs) =
+            create_peak_compute_buffers(&device)?;
+
+        Ok(Self {
+            device,
+            context,
+            device_lock: Arc::new(ReentrantDeviceLock::new()),
+            adapter_luid,
+            is_warp,
+            supports_zero_copy,
+            vs,
+            ps,
+            ps_array,
+            cs_peak,
+            cs_peak_array,
+            overlay_vs,
+            overlay_ps,
+            overlay_cb,
+            overlay_blend_state,
+            sampler,
+            color_cb,
+            array_cb,
+            peak_uav_buf,
+            peak_uav,
+            peak_staging_buf,
+            peak_async_staging_bufs,
+            peak_async_state: Mutex::new(PeakAsyncReadbackState {
+                write_slot: 0,
+                pending: [None, None],
+                last_peak_nits: None,
+                last_generation: None,
+            }),
+            last_uniform_bytes: Mutex::new(None),
+            last_array_cb: Mutex::new(None),
+            last_overlay_cb: Mutex::new(None),
+            overlay_resource: Mutex::new(None),
+            plane_resources: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// WARP ソフトウェアアダプター上で動作しているかを返す。
+    pub fn is_warp(&self) -> bool {
+        self.is_warp
+    }
+
+    /// FFmpeg D3D11VA デコーダと単一 `ID3D11Device` および再入可能排他ロックを共有するためのコンテキストを返す。
+    pub fn shared_device_context(&self) -> D3d11SharedDeviceContext {
+        D3d11SharedDeviceContext {
+            device: self.device.clone(),
+            context: self.context.clone(),
+            device_lock: Arc::clone(&self.device_lock),
+            adapter_luid: self.adapter_luid,
+            is_warp: self.is_warp,
+            supports_zero_copy: self.supports_zero_copy,
+        }
+    }
+
+    /// オフスクリーン RGBA8 テクスチャへ描画し、CPU readback する。
+    pub fn render_offscreen(&self, frame: &Yuv420Frame) -> Result<RgbaFrame, YtbError> {
+        self.render_offscreen_with_options(frame, &RenderColorOptions::default())
+    }
+
+    /// 色メタデータとトーンマッピング設定を使ってオフスクリーン描画する。
+    pub fn render_offscreen_with_options(
+        &self,
+        frame: &Yuv420Frame,
+        options: &RenderColorOptions,
+    ) -> Result<RgbaFrame, YtbError> {
+        let (width, height, pixels) =
+            self.render_offscreen_raw(frame, options, RenderTargetFormat::Rgba8Unorm)?;
+        Ok(RgbaFrame {
+            width,
+            height,
+            pixels,
+        })
+    }
+
+    pub(super) fn render_offscreen_raw(
+        &self,
+        frame: &Yuv420Frame,
+        options: &RenderColorOptions,
+        format: RenderTargetFormat,
+    ) -> Result<(u32, u32, Vec<u8>), YtbError> {
+        self.render_offscreen_raw_viewport(frame, options, format, frame.width, frame.height, None)
+    }
+
+    pub(super) fn render_offscreen_raw_viewport(
+        &self,
+        frame: &Yuv420Frame,
+        options: &RenderColorOptions,
+        format: RenderTargetFormat,
+        output_width: u32,
+        output_height: u32,
+        viewport: Option<(f32, f32, f32, f32)>,
+    ) -> Result<(u32, u32, Vec<u8>), YtbError> {
+        frame.validate()?;
+        let (dxgi_format, bytes_per_pixel) = match format {
+            RenderTargetFormat::Rgba8Unorm => (DXGI_FORMAT_R8G8B8A8_UNORM, 4_usize),
+            RenderTargetFormat::Rgba16Float => (DXGI_FORMAT_R16G16B16A16_FLOAT, 8_usize),
+            other => {
+                return Err(YtbError::InvalidInput(format!(
+                    "offscreen readback は {other:?} に対応しません"
+                )))
+            }
+        };
+        let rt_desc = D3D11_TEXTURE2D_DESC {
+            Width: output_width,
+            Height: output_height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: dxgi_format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut rt_tex = None;
+        unsafe {
+            self.device
+                .CreateTexture2D(&rt_desc, None, Some(&mut rt_tex))
+        }
+        .map_err(|e| YtbError::Render(format!("offscreen RT 作成失敗: {e}")))?;
+        let rt_tex = rt_tex.ok_or_else(|| YtbError::Render("offscreen RT が null です".into()))?;
+        let mut rtv = None;
+        unsafe {
+            self.device
+                .CreateRenderTargetView(&rt_tex, None, Some(&mut rtv))
+        }
+        .map_err(|e| YtbError::Render(format!("offscreen RTV 作成失敗: {e}")))?;
+        let rtv = rtv.ok_or_else(|| YtbError::Render("offscreen RTV が null です".into()))?;
+
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..rt_desc
+        };
+        let mut staging_tex = None;
+        unsafe {
+            self.device
+                .CreateTexture2D(&staging_desc, None, Some(&mut staging_tex))
+        }
+        .map_err(|e| YtbError::Render(format!("staging テクスチャ作成失敗: {e}")))?;
+        let staging_tex =
+            staging_tex.ok_or_else(|| YtbError::Render("staging テクスチャが null です".into()))?;
+
+        let _guard = self.device_lock.lock();
+        self.draw_frame_locked(frame, options, &rtv, output_width, output_height, viewport)?;
+        unsafe {
+            self.context.CopyResource(&staging_tex, &rt_tex);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context
+                .Map(&staging_tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .map_err(|e| YtbError::Render(format!("staging Map 失敗: {e}")))?;
+            let row_bytes = output_width as usize * bytes_per_pixel;
+            let row_pitch = mapped.RowPitch as usize;
+            let mut pixels = vec![0_u8; row_bytes * output_height as usize];
+            let src_ptr = mapped.pData as *const u8;
+            for row in 0..output_height as usize {
+                let src_row = std::slice::from_raw_parts(src_ptr.add(row * row_pitch), row_bytes);
+                pixels[row * row_bytes..(row + 1) * row_bytes].copy_from_slice(src_row);
+            }
+            self.context.Unmap(&staging_tex, 0);
+            Ok((output_width, output_height, pixels))
+        }
+    }
+
+    /// 窓サーフェスを黒でクリアして 1 フレーム提示する。
+    pub fn clear_surface(&self, surface: &D3d11WindowSurface) -> SurfaceDrawResult {
+        self.clear_surface_with_overlay(surface, None)
+    }
+
+    /// 窓サーフェスを黒でクリアし、必要なら上端オーバーレイを合成して 1 フレーム提示する。
+    pub fn clear_surface_with_overlay(
+        &self,
+        surface: &D3d11WindowSurface,
+        overlay: Option<OverlayQuad<'_>>,
+    ) -> SurfaceDrawResult {
+        if !surface.waitable_object.is_invalid() {
+            unsafe {
+                WaitForSingleObjectEx(surface.waitable_object, 100, false);
+            }
+        }
+        let Some(rtv) = surface.rtv.as_ref() else {
+            return SurfaceDrawResult::Outdated;
+        };
+        let draw_result = {
+            let _guard = self.device_lock.lock();
+            unsafe {
+                self.context
+                    .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);
+            }
+            if let Some(quad) = overlay {
+                let output_kind = surface_output_kind(surface.format, surface.color_space);
+                self.draw_overlay_locked(quad, rtv, surface.width, surface.height, output_kind)
+            } else {
+                Ok(())
+            }
+        };
+        if let Err(error) = draw_result {
+            return SurfaceDrawResult::Failed(error.to_string());
+        }
+        present_swap_chain(&surface.swap_chain)
+    }
+
+    /// 窓サーフェスへ YUV420 フレームを描画して提示する。
+    /// 排他ロックは GPU コマンド投入区間のみ保持し、DXGI 待機と `Present` 前に必ず解放する。
+    pub fn render_to_surface_with_options(
+        &self,
+        surface: &D3d11WindowSurface,
+        frame: &Yuv420Frame,
+        options: &RenderColorOptions,
+    ) -> SurfaceDrawResult {
+        self.render_to_surface_with_options_and_overlay(surface, frame, options, None)
+    }
+
+    /// 窓サーフェスへ YUV420 フレームを描画し、必要なら同一ロック内で上端オーバーレイを 1 パス合成して提示する。
+    pub fn render_to_surface_with_options_and_overlay(
+        &self,
+        surface: &D3d11WindowSurface,
+        frame: &Yuv420Frame,
+        options: &RenderColorOptions,
+        overlay: Option<OverlayQuad<'_>>,
+    ) -> SurfaceDrawResult {
+        if let Err(error) = frame.validate() {
+            return SurfaceDrawResult::Failed(error.to_string());
+        }
+        if !surface.waitable_object.is_invalid() {
+            unsafe {
+                WaitForSingleObjectEx(surface.waitable_object, 100, false);
+            }
+        }
+        let Some(rtv) = surface.rtv.as_ref() else {
+            return SurfaceDrawResult::Outdated;
+        };
+        let viewport = aspect_viewport(surface.width, surface.height, frame.display_aspect_ratio());
+        let draw_result = {
+            let _guard = self.device_lock.lock();
+            self.draw_frame_locked(frame, options, rtv, surface.width, surface.height, viewport)
+                .and_then(|()| {
+                    if let Some(quad) = overlay {
+                        self.draw_overlay_locked(
+                            quad,
+                            rtv,
+                            surface.width,
+                            surface.height,
+                            options.output_kind(),
+                        )
+                    } else {
+                        Ok(())
+                    }
+                })
+        };
+        if let Err(error) = draw_result {
+            return SurfaceDrawResult::Failed(error.to_string());
+        }
+        present_swap_chain(&surface.swap_chain)
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_offscreen_with_overlay_for_test(
+        &self,
+        frame: Option<&Yuv420Frame>,
+        options: &RenderColorOptions,
+        format: RenderTargetFormat,
+        output_width: u32,
+        output_height: u32,
+        overlay: Option<OverlayQuad<'_>>,
+        overlay_output_kind: u32,
+    ) -> Result<(u32, u32, Vec<u8>), YtbError> {
+        if let Some(f) = frame {
+            f.validate()?;
+        }
+        let (dxgi_format, bytes_per_pixel) = match format {
+            RenderTargetFormat::Rgba8Unorm => (DXGI_FORMAT_R8G8B8A8_UNORM, 4_usize),
+            RenderTargetFormat::Rgb10a2Unorm => (DXGI_FORMAT_R10G10B10A2_UNORM, 4_usize),
+            RenderTargetFormat::Rgba16Float => (DXGI_FORMAT_R16G16B16A16_FLOAT, 8_usize),
+            other => {
+                return Err(YtbError::InvalidInput(format!(
+                    "overlay test readback は {other:?} に対応しません"
+                )))
+            }
+        };
+        let rt_desc = D3D11_TEXTURE2D_DESC {
+            Width: output_width,
+            Height: output_height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: dxgi_format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut rt_tex = None;
+        unsafe {
+            self.device
+                .CreateTexture2D(&rt_desc, None, Some(&mut rt_tex))
+        }
+        .map_err(|e| YtbError::Render(format!("overlay test RT 作成失敗: {e}")))?;
+        let rt_tex =
+            rt_tex.ok_or_else(|| YtbError::Render("overlay test RT が null です".into()))?;
+        let mut rtv = None;
+        unsafe {
+            self.device
+                .CreateRenderTargetView(&rt_tex, None, Some(&mut rtv))
+        }
+        .map_err(|e| YtbError::Render(format!("overlay test RTV 作成失敗: {e}")))?;
+        let rtv = rtv.ok_or_else(|| YtbError::Render("overlay test RTV が null です".into()))?;
+
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..rt_desc
+        };
+        let mut staging_tex = None;
+        unsafe {
+            self.device
+                .CreateTexture2D(&staging_desc, None, Some(&mut staging_tex))
+        }
+        .map_err(|e| YtbError::Render(format!("overlay test staging 作成失敗: {e}")))?;
+        let staging_tex = staging_tex
+            .ok_or_else(|| YtbError::Render("overlay test staging が null です".into()))?;
+
+        let _guard = self.device_lock.lock();
+        if let Some(f) = frame {
+            self.draw_frame_locked(f, options, &rtv, output_width, output_height, None)?;
+        } else {
+            unsafe {
+                self.context
+                    .ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
+            }
+        }
+        if let Some(quad) = overlay {
+            self.draw_overlay_locked(quad, &rtv, output_width, output_height, overlay_output_kind)?;
+        }
+        unsafe {
+            self.context.CopyResource(&staging_tex, &rt_tex);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context
+                .Map(&staging_tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .map_err(|e| YtbError::Render(format!("overlay test staging Map 失敗: {e}")))?;
+            let row_bytes = output_width as usize * bytes_per_pixel;
+            let row_pitch = mapped.RowPitch as usize;
+            let mut pixels = vec![0_u8; row_bytes * output_height as usize];
+            let src_ptr = mapped.pData as *const u8;
+            for row in 0..output_height as usize {
+                let src_row = std::slice::from_raw_parts(src_ptr.add(row * row_pitch), row_bytes);
+                pixels[row * row_bytes..(row + 1) * row_bytes].copy_from_slice(src_row);
+            }
+            self.context.Unmap(&staging_tex, 0);
+            Ok((output_width, output_height, pixels))
+        }
+    }
+}
+
+fn pick_adapter_for_monitor(
+    factory: &IDXGIFactory2,
+    target_monitor: HMONITOR,
+) -> Option<IDXGIAdapter1> {
+    if target_monitor.0.is_null() {
+        return None;
+    }
+    let mut index = 0_u32;
+    while let Ok(adapter) = unsafe { factory.EnumAdapters1(index) } {
+        index += 1;
+        let mut out_index = 0_u32;
+        while let Ok(output) = unsafe { adapter.EnumOutputs(out_index) } {
+            out_index += 1;
+            if let Ok(desc) = unsafe { output.GetDesc() } {
+                if desc.Monitor == target_monitor {
+                    return Some(adapter);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_software_adapter(desc: &windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1) -> bool {
+    const MICROSOFT_VENDOR_ID: u32 = 0x1414;
+    (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0
+        || desc.VendorId == MICROSOFT_VENDOR_ID
+}
+
+fn pick_hardware_adapter(factory: &IDXGIFactory2) -> Option<IDXGIAdapter1> {
+    let mut index = 0_u32;
+    while let Ok(adapter) = unsafe { factory.EnumAdapters1(index) } {
+        index += 1;
+        if let Ok(desc) = unsafe { adapter.GetDesc1() } {
+            if !is_software_adapter(&desc) {
+                return Some(adapter);
+            }
+        }
+    }
+    None
+}
+
+fn device_supports_zero_copy(device: &ID3D11Device, is_warp: bool, has_video_flag: bool) -> bool {
+    if is_warp || !has_video_flag {
+        return false;
+    }
+    if device.cast::<ID3D11VideoDevice>().is_err() {
+        return false;
+    }
+    let required = (D3D11_FORMAT_SUPPORT_TEXTURE2D.0 | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE.0) as u32;
+    unsafe { device.CheckFormatSupport(DXGI_FORMAT_NV12) }
+        .map(|flags| (flags & required) == required)
+        .unwrap_or(false)
+}
+
+fn create_d3d11_device(
+    adapter: Option<IDXGIAdapter1>,
+) -> Result<(ID3D11Device, ID3D11DeviceContext, LUID, bool, bool), YtbError> {
+    let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+    let flags_with_video = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+
+    if let Some(adapter) = adapter {
+        let desc = unsafe { adapter.GetDesc1() }.ok();
+        let luid = desc.as_ref().map(|d| d.AdapterLuid).unwrap_or_default();
+        let is_software = desc.as_ref().is_some_and(is_software_adapter);
+        for (flags, has_video) in [
+            (flags_with_video, true),
+            (D3D11_CREATE_DEVICE_BGRA_SUPPORT, false),
+        ] {
+            if let Ok((dev, ctx)) = try_create_device(
+                Some(&adapter),
+                D3D_DRIVER_TYPE_UNKNOWN,
+                flags,
+                &feature_levels,
+            ) {
+                let zc = device_supports_zero_copy(&dev, is_software, has_video);
+                return Ok((dev, ctx, luid, is_software, zc));
+            }
+        }
+    }
+
+    // 既定ハードウェア → WARP ヘッドレスフォールバック（Windows CI 対応）
+    for (driver_type, fallback_is_warp, flags, has_video) in [
+        (D3D_DRIVER_TYPE_HARDWARE, false, flags_with_video, true),
+        (
+            D3D_DRIVER_TYPE_HARDWARE,
+            false,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            false,
+        ),
+        (
+            D3D_DRIVER_TYPE_WARP,
+            true,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            false,
+        ),
+    ] {
+        if let Ok((dev, ctx)) = try_create_device(None, driver_type, flags, &feature_levels) {
+            // Microsoft Basic Render Driver 上で D3D_DRIVER_TYPE_HARDWARE が成功した場合も
+            // DXGI アダプタ属性から実際の LUID とソフトウェアフラグを検査して is_warp を確定する。
+            let (luid, is_software) =
+                inspect_device_adapter(&dev).unwrap_or((LUID::default(), fallback_is_warp));
+            let is_warp = fallback_is_warp || is_software;
+            let zc = device_supports_zero_copy(&dev, is_warp, has_video);
+            return Ok((dev, ctx, luid, is_warp, zc));
+        }
+    }
+    Err(YtbError::Render(
+        "D3D11 デバイス（Hardware / WARP とも）を作成できません".into(),
+    ))
+}
+
+fn inspect_device_adapter(device: &ID3D11Device) -> Option<(LUID, bool)> {
+    let dxgi_device: IDXGIDevice = device.cast().ok()?;
+    let adapter = unsafe { dxgi_device.GetAdapter() }.ok()?;
+    let adapter1: IDXGIAdapter1 = adapter.cast().ok()?;
+    let desc = unsafe { adapter1.GetDesc1() }.ok()?;
+    let is_software = is_software_adapter(&desc);
+    Some((desc.AdapterLuid, is_software))
+}
+
+fn try_create_device(
+    adapter: Option<&IDXGIAdapter1>,
+    driver_type: windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE,
+    flags: D3D11_CREATE_DEVICE_FLAG,
+    feature_levels: &[D3D_FEATURE_LEVEL],
+) -> Result<(ID3D11Device, ID3D11DeviceContext), windows::core::Error> {
+    let mut device = None;
+    let mut context = None;
+    unsafe {
+        D3D11CreateDevice(
+            adapter.map(|a| a as &windows::Win32::Graphics::Dxgi::IDXGIAdapter),
+            driver_type,
+            windows::Win32::Foundation::HMODULE::default(),
+            flags,
+            Some(feature_levels),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )?;
+    }
+    let device = device.ok_or_else(windows::core::Error::from_win32)?;
+    let context = context.ok_or_else(windows::core::Error::from_win32)?;
+    Ok((device, context))
+}
+
+#[cfg(test)]
+mod tests;

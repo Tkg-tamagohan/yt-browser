@@ -452,7 +452,7 @@ impl Eq for PlaneBuffer {}
 
 /// ゼロコピー GPU フレームのバックエンド非依存ハンドル。
 /// 下位共有層 (`model.rs`) からドメイン層 (`render` / `ffmpeg`) への逆依存を避けるため
-/// 純粋トレイトとして定義し、具象型は `render/d3d11.rs` で実装して `Any` 経由で取り出す。
+/// 純粋トレイトとして定義し、具象型は `render/d3d11/` で実装して `Any` 経由で取り出す。
 pub trait GpuVideoFrameHandle: Send + Sync + std::fmt::Debug {
     fn as_any(&self) -> &dyn std::any::Any;
     fn is_10bit(&self) -> bool;
