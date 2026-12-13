@@ -903,3 +903,173 @@ fn resolve_video_fps_prefers_fps_hint_over_time_base_fallback_under_fpsprobesize
     );
     assert!((fps_avg - (24000.0 / 1001.0)).abs() < 1e-6);
 }
+
+#[test]
+fn live_pts_resync_tracker_drops_transient_spikes_without_blocking_fifo_and_reanchors_on_sustained_jump(
+) {
+    use super::decoder::{LivePtsDecision, LivePtsResyncTracker};
+    use crate::demux::LivePtsAnchor;
+
+    let anchor = Arc::new(LivePtsAnchor::new(0.0));
+    let mut tracker = LivePtsResyncTracker::new(Arc::clone(&anchor));
+    let params = VideoParams {
+        width: 16,
+        height: 16,
+        fps: 30.0,
+        sar_num: 1,
+        sar_den: 1,
+    };
+    let shared = VideoPlaybackShared::with_frame_capacities(
+        params,
+        VideoColorMetadata::default(),
+        1024 * 1024,
+        8,
+    )
+    .with_live_pts_anchor(Some(Arc::clone(&anchor)));
+
+    // 非有限 PTS は DropOutlier として破棄し、アンカーを汚染しない
+    assert_eq!(
+        tracker.normalize_and_check_resync(f64::NAN),
+        LivePtsDecision::DropOutlier
+    );
+
+    // 初回パケット（raw PTS = 7200.0s）を 0.0s にアンカー
+    assert_eq!(
+        tracker.normalize_and_check_resync(7200.0),
+        LivePtsDecision::Accept {
+            pts_seconds: 0.0,
+            flush_queue: false,
+        }
+    );
+
+    // 正常再生（master = 20.0s 付近）
+    anchor.update_master_seconds(20.0);
+    assert!(matches!(
+        tracker.normalize_and_check_resync(7220.2),
+        LivePtsDecision::Accept {
+            pts_seconds,
+            flush_queue: false,
+        } if (pts_seconds - 20.2).abs() < 1e-6
+    ));
+
+    // 一時的な 1〜2 フレームの前方 PTS スパイク（100.0s）は DropOutlier でキューへ積まない
+    assert_eq!(
+        tracker.normalize_and_check_resync(7300.0),
+        LivePtsDecision::DropOutlier
+    );
+    assert_eq!(
+        tracker.normalize_and_check_resync(7300.033),
+        LivePtsDecision::DropOutlier
+    );
+    // 後続の正常フレーム（20.3s）がキュー先頭を塞がれずそのまま提示できる
+    let normal_decision = tracker.normalize_and_check_resync(7220.3);
+    let normal_pts = match normal_decision {
+        LivePtsDecision::Accept {
+            pts_seconds,
+            flush_queue: false,
+        } => pts_seconds,
+        other => panic!("正常フレームが採用されること: {other:?}"),
+    };
+    assert!((normal_pts - 20.3).abs() < 1e-6);
+    shared.push_frame_for_generation(test_timed_frame(normal_pts), 0);
+    let presented = shared
+        .take_due_frame(20.35)
+        .expect("単発スパイク後の正常フレームが FIFO ブロックされず提示されること");
+    assert!((presented.pts_seconds - 20.3).abs() < 1e-6);
+
+    // 持続的な PTS 不連続（3 フレーム連続で 5 秒超乖離）で現在の master_seconds へ再アンカーし
+    // 古い待機フレームのフラッシュを指示する
+    assert_eq!(
+        tracker.normalize_and_check_resync(100.0),
+        LivePtsDecision::DropOutlier
+    );
+    assert_eq!(
+        tracker.normalize_and_check_resync(100.033),
+        LivePtsDecision::DropOutlier
+    );
+    assert!(matches!(
+        tracker.normalize_and_check_resync(100.066),
+        LivePtsDecision::Accept {
+            pts_seconds,
+            flush_queue: true,
+        } if (pts_seconds - 20.35).abs() < 1e-6
+    ));
+    assert_eq!(anchor.epoch(), 1);
+
+    // インバンド再接続（DemuxEvent::Reconnect { None } 相当）:
+    // キュー内旧パケットを消費し終えてから begin_resync() を呼ぶことで、
+    // 再接続後の新タイムライン初回パケットが現在の master_seconds へ正確に紐付く
+    anchor.update_master_seconds(35.0);
+    tracker.begin_resync();
+    assert_eq!(anchor.epoch(), 2);
+    assert!(matches!(
+        tracker.normalize_and_check_resync(500.0),
+        LivePtsDecision::Accept {
+            pts_seconds,
+            flush_queue: false,
+        } if (pts_seconds - 35.0).abs() < 1e-6
+    ));
+}
+
+#[test]
+fn flush_pending_queue_for_generation_respects_generation_and_preserves_error_and_last_presented() {
+    let params = VideoParams {
+        width: 16,
+        height: 16,
+        fps: 30.0,
+        sar_num: 1,
+        sar_den: 1,
+    };
+    let shared = VideoPlaybackShared::with_frame_capacities(
+        params,
+        VideoColorMetadata::default(),
+        1024 * 1024,
+        8,
+    );
+
+    // 世代 0 でフレームを 1 枚提示し、さらに待機フレームを 1 枚積む
+    shared.push_frame_for_generation(test_timed_frame(1.0), 0);
+    let _ = shared.take_due_frame(1.0).expect("1 枚目を提示");
+    shared.push_frame_for_generation(test_timed_frame(2.0), 0);
+    assert_eq!(shared.queue_len(), 1);
+
+    // 現行世代 0 でフラッシュすると待機キューだけクリアされ、last_presented は保持される
+    shared.flush_pending_queue_for_generation(0);
+    assert_eq!(shared.queue_len(), 0);
+    assert_eq!(shared.presented_pts_seconds(), Some(1.0));
+
+    // セッション側で世代ブロック + エラー記録後に旧世代 0 からフラッシュを呼んでも
+    // error と last_presented（および新世代キュー）は一切消去されない
+    shared.block_decode_generation();
+    shared.set_error("session error".to_string());
+    shared.set_decode_generation(1);
+    shared.push_frame_for_generation(test_timed_frame(3.0), 1);
+    shared.flush_pending_queue_for_generation(0);
+    assert_eq!(shared.error().as_deref(), Some("session error"));
+    assert_eq!(shared.presented_pts_seconds(), Some(1.0));
+    assert_eq!(shared.queue_len(), 1);
+}
+
+#[test]
+fn video_playback_shared_take_due_frame_updates_live_pts_anchor_master_seconds() {
+    use crate::demux::LivePtsAnchor;
+
+    let anchor = Arc::new(LivePtsAnchor::new(0.0));
+    let params = VideoParams {
+        width: 16,
+        height: 16,
+        fps: 30.0,
+        sar_num: 1,
+        sar_den: 1,
+    };
+    let shared = VideoPlaybackShared::with_frame_capacities(
+        params,
+        VideoColorMetadata::default(),
+        1024 * 1024,
+        4,
+    )
+    .with_live_pts_anchor(Some(Arc::clone(&anchor)));
+
+    assert!(shared.take_due_frame(12.75).is_none());
+    assert!((anchor.master_seconds() - 12.75).abs() < 1e-6);
+}

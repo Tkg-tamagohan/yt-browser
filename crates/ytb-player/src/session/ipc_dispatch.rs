@@ -50,6 +50,8 @@ struct IpcStreamManifest {
     audio: Option<IpcStreamSource>,
     duration_seconds: Option<f64>,
     #[serde(default)]
+    is_live: Option<bool>,
+    #[serde(default)]
     subtitles: Vec<IpcSubtitleSource>,
     #[serde(default)]
     title: String,
@@ -117,10 +119,13 @@ pub(super) fn parse_ipc_stream_manifest(value: &Value) -> Result<StreamManifest,
         }
         None => None,
     };
+    let duration_seconds = parsed.duration_seconds.unwrap_or(0.0);
+    let is_live = parsed.is_live.unwrap_or(duration_seconds <= 0.0);
     let manifest = StreamManifest {
         original_url: validated_source_url.unwrap_or_else(|| parsed.video.url.clone()),
         title: parsed.title,
-        duration_seconds: parsed.duration_seconds.unwrap_or(0.0),
+        duration_seconds,
+        is_live,
         format_expression: String::new(),
         selected_format_id: String::new(),
         video: Some(ipc_source_to_stream_source(parsed.video)),
@@ -409,5 +414,49 @@ impl PlayerSession {
         let resume_paused = self.core.lock().expect("session core poisoned").pause;
         self.spawn_manifest_load(generation, manifest, start, resume_paused);
         outcome(CommandResponse::success(None, request_id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_ipc_stream_manifest;
+    use serde_json::json;
+
+    #[test]
+    fn parse_ipc_stream_manifest_propagates_is_live_with_duration_fallback() {
+        let explicit_live = json!({
+            "video": { "url": "https://manifest.example/live.m3u8" },
+            "duration_seconds": 7200.0,
+            "is_live": true,
+            "title": "Live with DVR"
+        });
+        let parsed = parse_ipc_stream_manifest(&explicit_live).expect("valid live manifest");
+        assert!(parsed.is_live);
+
+        let explicit_vod = json!({
+            "video": { "url": "https://video.example/vod.mp4" },
+            "duration_seconds": 0.0,
+            "is_live": false,
+            "title": "VOD"
+        });
+        let parsed = parse_ipc_stream_manifest(&explicit_vod).expect("valid vod manifest");
+        assert!(!parsed.is_live);
+
+        let omitted_zero = json!({
+            "video": { "url": "https://manifest.example/live2.m3u8" },
+            "duration_seconds": 0.0,
+            "title": "Legacy Live"
+        });
+        let parsed = parse_ipc_stream_manifest(&omitted_zero).expect("valid legacy live manifest");
+        assert!(parsed.is_live);
+
+        let omitted_positive = json!({
+            "video": { "url": "https://video.example/vod2.mp4" },
+            "duration_seconds": 120.0,
+            "title": "Legacy VOD"
+        });
+        let parsed =
+            parse_ipc_stream_manifest(&omitted_positive).expect("valid legacy vod manifest");
+        assert!(!parsed.is_live);
     }
 }

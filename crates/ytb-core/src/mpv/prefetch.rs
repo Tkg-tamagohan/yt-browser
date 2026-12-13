@@ -95,6 +95,8 @@ pub(crate) struct IpcManifestPayload {
     pub(crate) audio: Option<IpcManifestStreamSource>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) duration_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) is_live: Option<bool>,
     pub(crate) subtitles: Vec<IpcManifestSubtitleSource>,
     pub(crate) title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -688,6 +690,10 @@ struct RawYtDlpJson {
     title: String,
     #[serde(default)]
     duration: Option<f64>,
+    #[serde(default)]
+    is_live: Option<bool>,
+    #[serde(default)]
+    live_status: Option<String>,
     #[serde(default, deserialize_with = "deserialize_headers_map")]
     http_headers: BTreeMap<String, String>,
     #[serde(default)]
@@ -1052,6 +1058,13 @@ pub(crate) fn parse_ytdlp_manifest_bytes(
     })?;
 
     let duration_seconds = raw.duration.filter(|d| d.is_finite() && *d >= 0.0);
+    let is_live = if raw.is_live == Some(true) || raw.live_status.as_deref() == Some("is_live") {
+        Some(true)
+    } else if raw.is_live.is_some() || raw.live_status.is_some() {
+        Some(false)
+    } else {
+        None
+    };
     let subtitles = collect_normalized_subtitles(
         &raw.subtitles,
         &raw.automatic_captions,
@@ -1070,6 +1083,7 @@ pub(crate) fn parse_ytdlp_manifest_bytes(
             video,
             audio,
             duration_seconds,
+            is_live,
             subtitles,
             title: raw.title,
             source_url: None,
@@ -1427,6 +1441,7 @@ mod tests {
             },
             audio: None,
             duration_seconds: Some(120.0),
+            is_live: None,
             subtitles,
             title: "Oversized Subtitles".to_string(),
             source_url: None,
@@ -1464,6 +1479,7 @@ mod tests {
             },
             audio: None,
             duration_seconds: None,
+            is_live: None,
             subtitles: Vec::new(),
             title: String::new(),
             source_url: None,
@@ -1532,6 +1548,7 @@ mod tests {
                 },
                 audio: None,
                 duration_seconds: Some(120.0),
+                is_live: None,
                 subtitles: Vec::new(),
                 title: "Test".to_string(),
                 source_url: None,
