@@ -564,7 +564,9 @@ pub(super) struct ResizeRetryScheduleMerge {
 /// - `hidden == true` では再描画抑止・高頻度タイマー抑止の不変条件を守るためスケジュールも期限も変更しない。
 /// - `!hidden` かつ期限到達時は期限を消費して `trigger_resize_redraw = true` を返し、
 ///   元のスケジュール（一時停止中なら `Wait`）を維持することで消化後に即 `Wait` + `timeEndPeriod(1)` へ収束させる。
-/// - `!hidden` かつ未到達時は起床時刻を `retry_deadline` へ繰り上げて期限を保持する。
+/// - `!hidden` かつ未到達時は、直前の `redraw()` で DXGI waitable スロットがビジー（`take_due_frame` 前で
+///   早期 return する状態）と判明しているため、`base_schedule` が `WakeAt(now)` 等でも 0 ms 間隔の
+///   `request_redraw` ビジースピンを起こさず `WakeAt(retry_at)` までクールダウンする。
 pub(super) fn merge_resize_retry_schedule(
     now: Instant,
     hidden: bool,
@@ -592,12 +594,8 @@ pub(super) fn merge_resize_retry_schedule(
             trigger_resize_redraw: true,
         };
     }
-    let merged = match base_schedule {
-        WindowWakeSchedule::Wait => WindowWakeSchedule::WakeAt(retry_at),
-        WindowWakeSchedule::WakeAt(base_at) => WindowWakeSchedule::WakeAt(base_at.min(retry_at)),
-    };
     ResizeRetryScheduleMerge {
-        schedule: merged,
+        schedule: WindowWakeSchedule::WakeAt(retry_at),
         remaining_deadline: Some(retry_at),
         trigger_resize_redraw: false,
     }

@@ -477,10 +477,10 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
             }
         }
         let schedule = merged.schedule;
-        // 実際に次フレーム起床が必要な間だけ 1ms タイマーを有効化し、
-        // 一時停止・空キュー・--keep-open=no の EOF 待機では即時解除する。
+        // 実際に次フレーム起床またはリトライ再描画が必要な間だけ 1ms タイマーを有効化し、
+        // 一時停止・空キュー・--keep-open=no の EOF 待機では完了直後に即時解除する。
         self.timer_resolution
-            .set_playing(matches!(schedule, WindowWakeSchedule::WakeAt(_)));
+            .set_playing(matches!(schedule, WindowWakeSchedule::WakeAt(_)) || redraw_requested);
         match schedule {
             WindowWakeSchedule::Wait => event_loop.set_control_flow(ControlFlow::Wait),
             WindowWakeSchedule::WakeAt(deadline) => {

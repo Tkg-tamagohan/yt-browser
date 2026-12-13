@@ -453,6 +453,10 @@ impl PlayerWindowApp {
                         })
                     }) {
                         win32_set_window_pos_move(hwnd, next_rect.x, next_rect.y);
+                        // about_to_wait 内の同期 SetWindowPos では winit 0.30 が WindowEvent::Moved を
+                        // event_buffer へ退避し ControlFlow::Wait へ入る場合があるため、ここで HMONITOR
+                        // 変化を即時評価する（後続 Moved 配送時は HMONITOR 不変で二重プローブを抑止）。
+                        self.handle_moved();
                     }
                 }
                 ActiveWindowDrag::Resize {
@@ -479,6 +483,7 @@ impl PlayerWindowApp {
                         ))
                     }) {
                         win32_set_window_pos_rect(hwnd, next_rect);
+                        self.handle_moved();
                     }
                 }
             }

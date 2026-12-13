@@ -843,12 +843,27 @@ fn p12_wait_001_nonblocking_waitable_decision_and_retry_schedule_merge() {
         }
     );
 
-    // 8) !hidden かつ未到達: 再生中（+10ms）を retry_at（+2ms）へ繰り上げ、より早い再生起床（+1ms）は維持
+    // 8) !hidden かつ未到達: 再生中（+10ms）は retry_at（+2ms）へ繰り上げ、
+    //    既に提示期限到来のフレーム（now）や retry_at より早い起床（+1ms）でも
+    //    waitable ビジー中の 0 ms request_redraw ビジースピンを防ぐため retry_at までクールダウンする
     assert_eq!(
         merge_resize_retry_schedule(
             t0,
             false,
             WindowWakeSchedule::WakeAt(t0 + Duration::from_millis(10)),
+            Some(first_deadline),
+        ),
+        ResizeRetryScheduleMerge {
+            schedule: WindowWakeSchedule::WakeAt(first_deadline),
+            remaining_deadline: Some(first_deadline),
+            trigger_resize_redraw: false,
+        }
+    );
+    assert_eq!(
+        merge_resize_retry_schedule(
+            t0,
+            false,
+            WindowWakeSchedule::WakeAt(t0),
             Some(first_deadline),
         ),
         ResizeRetryScheduleMerge {
@@ -866,7 +881,7 @@ fn p12_wait_001_nonblocking_waitable_decision_and_retry_schedule_merge() {
             Some(first_deadline),
         ),
         ResizeRetryScheduleMerge {
-            schedule: WindowWakeSchedule::WakeAt(earlier_frame),
+            schedule: WindowWakeSchedule::WakeAt(first_deadline),
             remaining_deadline: Some(first_deadline),
             trigger_resize_redraw: false,
         }
