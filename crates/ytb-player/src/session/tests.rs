@@ -2269,3 +2269,218 @@ fn issue_428_initial_sid_defaults_to_no_and_configure_sid_applies_override() {
         SidSelection::No
     );
 }
+
+#[test]
+fn issue_439_resolve_reloaded_sid_remaps_by_lang_and_automatic_with_fail_closed() {
+    let make_track = |id: u64, language: &str, automatic: bool| {
+        crate::subtitle::SubtitleTrack::new(
+            id,
+            crate::model::SubtitleStream {
+                url: format!("https://example.test/{language}-{automatic}.vtt"),
+                language: language.to_string(),
+                extension: "vtt".to_string(),
+                automatic,
+                headers: Default::default(),
+            },
+        )
+    };
+
+    let previous = vec![
+        make_track(1, "ja", false),
+        make_track(2, "EN", false),
+        make_track(3, "en", true),
+    ];
+    let reordered = vec![
+        make_track(1, "fr", false),
+        make_track(2, "ja", false),
+        make_track(3, "en", false),
+        make_track(4, "en", true),
+    ];
+
+    // 同一動画リロードで旧 ID 2 (EN manual) が新 ID 3 (en manual) へ移動しても言語+automatic で追従する
+    assert_eq!(
+        lifecycle::resolve_reloaded_sid(SidSelection::Track(2), &previous, &reordered),
+        SidSelection::Track(3)
+    );
+    // 自動字幕 (旧 ID 3) も新 ID 4 へ正しく追従し、手動 en (ID 3) へ誤一致しない
+    assert_eq!(
+        lifecycle::resolve_reloaded_sid(SidSelection::Track(3), &previous, &reordered),
+        SidSelection::Track(4)
+    );
+
+    // 新一覧に手動 en が消えて自動 en だけ残った場合、別言語や自動字幕へずらさず No へフェイルクローズする
+    let auto_only = vec![make_track(1, "ja", false), make_track(2, "en", true)];
+    assert_eq!(
+        lifecycle::resolve_reloaded_sid(SidSelection::Track(2), &previous, &auto_only),
+        SidSelection::No
+    );
+
+    // 初回ロード / respawn 起動直後（previous_tracks が空）では従来の ID 直接一致を維持し、存在しなければ No
+    assert_eq!(
+        lifecycle::resolve_reloaded_sid(SidSelection::Track(2), &[], &reordered),
+        SidSelection::Track(2)
+    );
+    assert_eq!(
+        lifecycle::resolve_reloaded_sid(SidSelection::Track(99), &[], &reordered),
+        SidSelection::No
+    );
+
+    // Auto / No はそのまま維持される
+    assert_eq!(
+        lifecycle::resolve_reloaded_sid(SidSelection::Auto, &previous, &reordered),
+        SidSelection::Auto
+    );
+    assert_eq!(
+        lifecycle::resolve_reloaded_sid(SidSelection::No, &previous, &reordered),
+        SidSelection::No
+    );
+}
+
+#[test]
+fn issue_439_finish_media_load_same_source_reload_remaps_sid_and_emits_property_changes() {
+    let make_track = |id: u64, language: &str, automatic: bool| {
+        crate::subtitle::SubtitleTrack::new(
+            id,
+            crate::model::SubtitleStream {
+                url: format!("https://example.test/{language}-{automatic}.vtt"),
+                language: language.to_string(),
+                extension: "vtt".to_string(),
+                automatic,
+                headers: Default::default(),
+            },
+        )
+    };
+    let make_media = |subtitles: Vec<crate::subtitle::SubtitleTrack>| LoadedMedia {
+        audio_track: None,
+        streaming_audio: None,
+        video: None,
+        duration: 120.0,
+        is_live: false,
+        live_pts_anchor: None,
+        title: "subtitle-reload-test".to_string(),
+        subtitles,
+    };
+
+    let session = session();
+    for (id, prop) in [(1, "track-list"), (2, "sid")] {
+        let outcome = session.handle_command(
+            9,
+            CommandRequest {
+                command: vec![
+                    Value::from("observe_property"),
+                    Value::from(id),
+                    Value::from(prop),
+                ],
+                request_id: Some(id),
+            },
+        );
+        assert_eq!(outcome.response.error, "success");
+    }
+    let mut receiver = session.subscribe();
+
+    let url = "https://www.youtube.com/watch?v=sub439";
+    let (_, gen1) = session.stop_current_playback_for_load(url);
+    session.finish_media_load(
+        gen1,
+        make_media(vec![
+            make_track(1, "ja", false),
+            make_track(2, "en", false),
+            make_track(3, "fr", false),
+        ]),
+        0.0,
+        false,
+        Vec::new(),
+    );
+    // ユーザー操作で ID 2 (en manual) を選択
+    let set_sid = session.handle_command(
+        9,
+        CommandRequest {
+            command: vec![
+                Value::from("set_property"),
+                Value::from("sid"),
+                Value::from(2),
+            ],
+            request_id: Some(10),
+        },
+    );
+    assert_eq!(set_sid.response.error, "success");
+    assert_eq!(session.property_value("sid"), Some(serde_json::json!(2)));
+    while receiver.try_recv().is_ok() {}
+
+    // 同一動画リロードで ja が消え、en が ID 1、fr が ID 2 になった状況を再現
+    let (_, gen2) = session.stop_current_playback_for_load(url);
+    session.finish_media_load(
+        gen2,
+        make_media(vec![make_track(1, "en", false), make_track(2, "fr", false)]),
+        0.0,
+        false,
+        Vec::new(),
+    );
+    assert_eq!(
+        session.core.lock().expect("session core poisoned").sid,
+        SidSelection::Track(1),
+        "同一動画リロードで en manual が新 ID 1 へ再照合されること"
+    );
+    assert_eq!(session.property_value("sid"), Some(serde_json::json!(1)));
+
+    let mut observed_track_list = None;
+    let mut observed_sid = None;
+    while let Ok(event) = receiver.try_recv() {
+        if let SessionEvent::Targeted {
+            client_id: 9,
+            value,
+        } = event
+        {
+            if value["event"] == "property-change" {
+                match value["name"].as_str() {
+                    Some("track-list") => observed_track_list = Some(value["data"].clone()),
+                    Some("sid") => observed_sid = Some(value["data"].clone()),
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert_eq!(observed_sid, Some(serde_json::json!(1)));
+    let track_list = observed_track_list.expect("track-list property-change が送出されること");
+    let sub_tracks: Vec<(u64, &str, bool)> = track_list
+        .as_array()
+        .expect("track-list は配列であること")
+        .iter()
+        .filter(|item| item["type"] == "sub")
+        .map(|item| {
+            (
+                item["id"].as_u64().unwrap(),
+                item["lang"].as_str().unwrap(),
+                item["selected"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(sub_tracks, vec![(1, "en", true), (2, "fr", false)]);
+
+    // さらに再ロードで en manual が消滅し自動 en のみになった場合は No へフェイルクローズし通知される
+    let (_, gen3) = session.stop_current_playback_for_load(url);
+    session.finish_media_load(
+        gen3,
+        make_media(vec![make_track(1, "fr", false), make_track(2, "en", true)]),
+        0.0,
+        false,
+        Vec::new(),
+    );
+    assert_eq!(
+        session.core.lock().expect("session core poisoned").sid,
+        SidSelection::No
+    );
+    let mut observed_sid_after_loss = None;
+    while let Ok(event) = receiver.try_recv() {
+        if let SessionEvent::Targeted {
+            client_id: 9,
+            value,
+        } = event
+        {
+            if value["event"] == "property-change" && value["name"] == "sid" {
+                observed_sid_after_loss = Some(value["data"].clone());
+            }
+        }
+    }
+    assert_eq!(observed_sid_after_loss, Some(serde_json::json!("no")));
+}

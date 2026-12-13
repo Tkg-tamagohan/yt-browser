@@ -12,6 +12,7 @@ use crate::ffmpeg::VideoPlaybackHandle;
 use crate::model::AudioTrack;
 use crate::model::{PlaybackControl, StreamManifest};
 use crate::protocol::{end_file_event, simple_event};
+use crate::subtitle::SubtitleTrack;
 use crate::ytdl::{YtdlDiagnostic, YtdlOptions};
 
 use super::ipc_dispatch::manifest_failure_diagnostics;
@@ -291,14 +292,9 @@ impl PlayerSession {
             core.video = video;
             core.paused_for_cache = paused_for_cache(&core);
             let previous_sid = core.sid;
-            core.subtitles = media.subtitles.clone();
-            core.sid = match previous_sid {
-                SidSelection::Track(id) if core.subtitles.iter().any(|track| track.id == id) => {
-                    previous_sid
-                }
-                SidSelection::Auto => SidSelection::Auto,
-                SidSelection::No | SidSelection::Track(_) => SidSelection::No,
-            };
+            let previous_subtitles =
+                std::mem::replace(&mut core.subtitles, media.subtitles.clone());
+            core.sid = resolve_reloaded_sid(previous_sid, &previous_subtitles, &core.subtitles);
             core.last_time_pos = None;
             core.last_frame_drop_count = core
                 .video
@@ -961,5 +957,36 @@ impl PlayerSession {
             false,
             |_| vec![SessionEvent::Broadcast(end_file_event("error"))],
         );
+    }
+}
+
+/// 同一動画リロード時に旧トラック一覧の `(language.to_ascii_lowercase(), automatic)` で
+/// 新トラック一覧を再照合して `sid` を復元する。旧一覧に該当 ID が無い初回／再起動直後は
+/// 従来どおり新一覧の ID 直接一致へフォールバックし、見つからなければ `SidSelection::No` へ閉じる。
+pub(super) fn resolve_reloaded_sid(
+    previous_sid: SidSelection,
+    previous_tracks: &[SubtitleTrack],
+    new_tracks: &[SubtitleTrack],
+) -> SidSelection {
+    match previous_sid {
+        SidSelection::Auto => SidSelection::Auto,
+        SidSelection::No => SidSelection::No,
+        SidSelection::Track(prev_id) => {
+            if let Some(prev_track) = previous_tracks.iter().find(|track| track.id == prev_id) {
+                let target_lang = prev_track.language.to_ascii_lowercase();
+                let target_auto = prev_track.automatic;
+                new_tracks
+                    .iter()
+                    .find(|track| {
+                        track.automatic == target_auto
+                            && track.language.to_ascii_lowercase() == target_lang
+                    })
+                    .map_or(SidSelection::No, |track| SidSelection::Track(track.id))
+            } else if new_tracks.iter().any(|track| track.id == prev_id) {
+                SidSelection::Track(prev_id)
+            } else {
+                SidSelection::No
+            }
+        }
     }
 }
