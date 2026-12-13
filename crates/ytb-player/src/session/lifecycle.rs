@@ -462,8 +462,9 @@ impl PlayerSession {
     }
 
     /// 終端到達を世代・シーク系列・音声 epoch 付きで再検証し、
-    /// eof-reached を確定送出する（keep-open 無効時のみ end-file("eof") も送出する）。
-    pub(super) fn finalize_eof(&self, generation: u64, audio_epoch: Option<u64>) {
+    /// eof-reached を確定送出する（keep-open 無効時は別スレッドでメディアを
+    /// アンロードしてから end-file("eof") を送出する）。
+    pub(super) fn finalize_eof(self: &Arc<Self>, generation: u64, audio_epoch: Option<u64>) {
         let (playback, position, seek_seq) = {
             let core = self.core.lock().expect("session core poisoned");
             if core.generation != generation || core.eof_reached || core.seek_in_progress {
@@ -542,11 +543,29 @@ impl PlayerSession {
         if let Some(value) = ObservableProperty::TimePos.read_value(self) {
             events.extend(self.observer_events(ObservableProperty::TimePos, value));
         }
-        if !self.keep_open {
-            events.push(SessionEvent::Broadcast(end_file_event("eof")));
-        }
         self.emit_events(events);
         self.notify_state_change();
+        if !self.keep_open {
+            // 音声出力コールバック／スレッド上での自己 join デッドロックを避けるため、
+            // メディア実体のアンロードとアイドル音声ストリーム解放を別スレッドへ委譲する。
+            let session = Arc::clone(self);
+            let spawn_res = std::thread::Builder::new()
+                .name("ytb-eof-unload".to_string())
+                .spawn(move || {
+                    if session
+                        .stop_current_playback_matching(true, Some(generation), None, false)
+                        .is_some()
+                    {
+                        session.emit_events(vec![SessionEvent::Broadcast(end_file_event("eof"))]);
+                        session.notify_state_change();
+                    }
+                });
+            if let Err(error) = spawn_res {
+                tracing::warn!(%error, "EOF アンロードスレッド起動失敗のため end-file(\"eof\") のみ送出");
+                self.emit_events(vec![SessionEvent::Broadcast(end_file_event("eof"))]);
+                self.notify_state_change();
+            }
+        }
     }
 
     pub(super) fn is_current_generation(&self, generation: u64) -> bool {

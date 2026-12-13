@@ -4,10 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::common::{
-    connect_ipc, endpoint as ipc_endpoint, generate_mp4_av, generate_webm_video,
-    read_json_line as read_ipc_json_line, send_command, wait_file_loaded,
-    wait_response as wait_response_collecting, wait_response_discarding as wait_response,
-    wait_until, ChildGuard,
+    connect_ipc, endpoint as ipc_endpoint, generate_mp4_av, generate_webm_video, property_event,
+    send_command, wait_event, wait_file_loaded, wait_response as wait_response_collecting,
+    wait_response_discarding as wait_response, wait_until, ChildGuard,
 };
 use crate::PLAYBACK_TEST_LOCK;
 use serde_json::{json, Value};
@@ -174,13 +173,6 @@ fn p2_seek_003_seek_past_end_keeps_final_video_frame() {
     playback.stop();
 }
 
-async fn read_json_line<R>(reader: &mut R, events: &mut Vec<Value>, _timeout_message: &str) -> Value
-where
-    R: AsyncBufReadExt + Unpin,
-{
-    read_ipc_json_line(reader, events).await
-}
-
 async fn wait_time_pos_event<R>(
     reader: &mut R,
     events: &mut Vec<Value>,
@@ -189,54 +181,31 @@ async fn wait_time_pos_event<R>(
 where
     R: AsyncBufReadExt + Unpin,
 {
-    let is_time_pos = |value: &Value| {
+    let value = wait_event(reader, events, |value| {
         value.get("event").and_then(Value::as_str) == Some("property-change")
             && value.get("name").and_then(Value::as_str) == Some("time-pos")
-    };
-    if let Some(index) = events.iter().position(is_time_pos) {
-        let value = events.remove(index);
-        if let Some(data) = value.get("data").and_then(Value::as_f64) {
-            if matches(data) {
-                return data;
-            }
-        }
-    }
-    for _ in 0..100 {
-        let value = read_json_line(reader, events, "time-pos event がタイムアウト").await;
-        if is_time_pos(&value) {
-            if let Some(data) = value.get("data").and_then(Value::as_f64) {
-                if matches(data) {
-                    return data;
-                }
-            }
-        } else {
-            events.push(value);
-        }
-    }
-    panic!("期待した time-pos event がありません");
+            && value
+                .get("data")
+                .and_then(Value::as_f64)
+                .is_some_and(&matches)
+    })
+    .await;
+    value
+        .get("data")
+        .and_then(Value::as_f64)
+        .expect("time-pos event に数値 data があること")
 }
 
 async fn wait_eof_reached_event<R>(reader: &mut R, events: &mut Vec<Value>, expected: bool)
 where
     R: AsyncBufReadExt + Unpin,
 {
-    let is_target = |value: &Value| {
-        value.get("event").and_then(Value::as_str) == Some("property-change")
-            && value.get("name").and_then(Value::as_str) == Some("eof-reached")
-            && value.get("data").and_then(Value::as_bool) == Some(expected)
-    };
-    if let Some(index) = events.iter().position(is_target) {
-        events.remove(index);
-        return;
-    }
-    for _ in 0..100 {
-        let value = read_json_line(reader, events, "eof-reached event がタイムアウト").await;
-        if is_target(&value) {
-            return;
-        }
-        events.push(value);
-    }
-    panic!("期待した eof-reached={expected} event がありません");
+    let _ = wait_event(
+        reader,
+        events,
+        property_event("eof-reached", json!(expected)),
+    )
+    .await;
 }
 
 async fn run_video_ipc_scenario<S>(stream: S, media: &Path, video_only: &Path)
@@ -334,7 +303,6 @@ where
         true
     );
 
-    events.clear();
     send_command(
         &mut writer,
         json!({"command":["seek",duration - 0.001,"absolute"],"request_id":23}),
@@ -426,7 +394,6 @@ where
     .await;
     let response = wait_response_collecting(&mut reader, &mut events, 33).await;
     let video_duration = response["data"].as_f64().unwrap();
-    events.clear();
     send_command(
         &mut writer,
         json!({"command":["seek",video_duration - 0.001,"absolute"],"request_id":34}),

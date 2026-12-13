@@ -285,6 +285,28 @@ async fn p1_ipc_keep_open_no_emits_end_file_eof() {
     })
     .await;
 
+    // --keep-open=no で自然終端時はアンロード済みのため、次ファイル読み込みで
+    // end-file("stop") が追加送出されないことを検証する
+    send_command(
+        &mut writer,
+        json!({"command":["loadfile",audio.to_string_lossy(),"replace",-1,{"start":"0"}],"request_id":4}),
+    )
+    .await;
+    assert_eq!(
+        wait_response(&mut reader, &mut events, 4).await["error"],
+        "success"
+    );
+    wait_event(&mut reader, &mut events, |value| {
+        value.get("event").and_then(Value::as_str) == Some("file-loaded")
+    })
+    .await;
+    assert!(
+        !events
+            .iter()
+            .any(|v| v.get("event").and_then(Value::as_str) == Some("end-file")),
+        "--keep-open=no の EOF 後再ロードで end-file(\"stop\") が二重送出されないこと: {events:?}"
+    );
+
     send_command(&mut writer, json!({"command":["quit"],"request_id":3})).await;
     assert_eq!(
         wait_response(&mut reader, &mut events, 3).await["error"],
