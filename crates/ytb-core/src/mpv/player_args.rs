@@ -157,6 +157,9 @@ pub(super) fn mpv_args(
         args.push(format!("--demuxer-max-back-bytes={max_back_bytes}"));
     }
     args.push("--load-stats-overlay=no".into());
+    // 再生開始時の字幕は既定オフとする（Issue #428）。
+    // `mpv.extra_args` より前に配置して後勝ち上書きを維持する。
+    args.push("--sid=no".into());
     // 汎用追加引数は末尾に置き、必要なら固定引数を上書きできるようにする。
     // 無効な引数は mpv の起動失敗として MpvError::Spawn の通知経路に乗る（暫定）
     if let Some(extra) = &opts.extra_args {
@@ -525,6 +528,46 @@ mod tests {
             args.iter()
                 .any(|a| a == "--script-opts=ytdl_hook-ytdl_path=yt-dlp,wheel-volume_delta=5"),
             "ytb-player でも --script-opts に wheel-volume_delta を渡すこと: {args:?}"
+        );
+    }
+
+    #[test]
+    fn mpv_args_defaults_sid_to_no_before_extra_args() {
+        let opts = SpawnOptions {
+            backend: PlayerBackend::Mpv,
+            worker_program: PathBuf::from("mpv"),
+            video_id: "vid".into(),
+            start_sec: 0.0,
+            ytdl_format: "best".into(),
+            ytdlp_path: None,
+            po_token: None,
+            wheel_script: None,
+            wheel_volume_delta: None,
+            window_geometry: crate::mpv::DEFAULT_PIP_GEOMETRY.to_string(),
+            tone_mapping: None,
+            hdr_compute_peak: None,
+            extra_args: Some("--sid=auto".into()),
+            screen: None,
+            network_timeout_ms: 0,
+            hwdec: "auto-safe".into(),
+            demuxer_max_bytes: None,
+            demuxer_max_back_bytes: None,
+            log_dir: None,
+            initial_speed: 1.0,
+            initial_volume: 100.0,
+        };
+        let args = mpv_args(&opts, Path::new("/tmp/test.sock"), None);
+        let default_pos = args
+            .iter()
+            .position(|a| a == "--sid=no")
+            .expect("--sid=no が既定引数に含まれること");
+        let extra_pos = args
+            .iter()
+            .position(|a| a == "--sid=auto")
+            .expect("extra_args の --sid=auto が含まれること");
+        assert!(
+            default_pos < extra_pos,
+            "--sid=no は extra_args より手前に配置して後勝ち上書きを維持すること: {args:?}"
         );
     }
 }

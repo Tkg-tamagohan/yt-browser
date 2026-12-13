@@ -411,10 +411,10 @@ impl MpvPlayer {
                 );
             }
         }
-        // A-B リピートは動画の切替で引き継がない（FR-37、仕様決定 BM）。
-        // ab-loop-a/b は loadfile では mpv が自動解除しないため明示的に消す
+        // A-B リピートと字幕選択は動画の切替で引き継がない（FR-37、Issue #428）。
+        // ab-loop-a/b と sid は loadfile では mpv が自動解除しないため明示的に "no" へ戻す
         let ipc = self.ipc.read().await;
-        for prop in ["ab-loop-a", "ab-loop-b"] {
+        for prop in ["ab-loop-a", "ab-loop-b", "sid"] {
             ipc.command(vec![json!("set_property"), json!(prop), json!("no")])
                 .await?;
         }
@@ -542,10 +542,10 @@ impl MpvPlayer {
             st.fps = 0.0;
             st.state = PlayStatus::Idle;
             st.pause = false;
-            // 字幕選択は動画ごとに mpv の自動選択へ戻る（FR-40、仕様決定 BP）。
+            // 字幕選択は動画ごとにオフ（"no"）へ戻す（Issue #428）。
             // 一覧は次の track-list 通知で再構成される
             st.sub_tracks.clear();
-            st.sid = "auto".to_string();
+            st.sid = "no".to_string();
         }
         self.notify_state_dirty();
         Ok(())

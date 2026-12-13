@@ -68,6 +68,7 @@ fn run_ipc_only_player(options: PlayerOptions) -> i32 {
         );
         session.configure_hdr_options(options.tone_mapping, options.hdr_compute_peak);
         session.configure_hwdec(options.hwdec);
+        session.configure_sid(options.sid);
         session.configure_cache_options(
             options.demuxer_max_bytes,
             options.demuxer_max_back_bytes,
@@ -105,6 +106,7 @@ fn run_windowed_player(options: PlayerOptions) -> i32 {
     );
     session.configure_hdr_options(options.tone_mapping, options.hdr_compute_peak);
     session.configure_hwdec(options.hwdec);
+    session.configure_sid(options.sid);
     session.configure_cache_options(
         options.demuxer_max_bytes,
         options.demuxer_max_back_bytes,

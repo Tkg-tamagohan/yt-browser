@@ -1095,7 +1095,7 @@ fn p5_sid_001_same_source_load_preserves_sid_and_other_source_resets_it() {
     session.stop_current_playback_for_load("https://www.youtube.com/watch?v=other");
     assert_eq!(
         session.core.lock().expect("session core poisoned").sid,
-        SidSelection::Auto
+        SidSelection::No
     );
 }
 
@@ -2218,5 +2218,54 @@ fn live_video_only_finish_media_load_normalizes_window_link_fallback_clock() {
     assert!(
         fallback < 1.0,
         "window_link.fallback_seconds() が 0.0 基準へ正規化されること: {fallback}"
+    );
+}
+
+#[test]
+fn issue_428_initial_sid_defaults_to_no_and_configure_sid_applies_override() {
+    let session = session();
+    assert_eq!(
+        session.property_value("sid"),
+        Some(Value::String("no".to_string())),
+        "PlayerSession の初期 sid は \"no\" であること"
+    );
+
+    session.configure_sid(SidSelection::Auto);
+    assert_eq!(
+        session.property_value("sid"),
+        Some(Value::String("auto".to_string()))
+    );
+
+    session.configure_sid(SidSelection::Track(2));
+    assert_eq!(session.property_value("sid"), Some(serde_json::json!(2)));
+
+    // 初回 load-manifest（source_url == None）では起動時 CLI の sid を保持すること
+    session.stop_current_playback_for_load_and_start("load-manifest", true);
+    assert_eq!(
+        session.core.lock().expect("session core poisoned").sid,
+        SidSelection::Track(2),
+        "初回ロードでは起動時 sid を保持すること"
+    );
+
+    // 2 本目の load-manifest（source_url == Some）では SidSelection::No へリセットされること
+    session.stop_current_playback_for_load_and_start("load-manifest", true);
+    assert_eq!(
+        session.core.lock().expect("session core poisoned").sid,
+        SidSelection::No,
+        "2 本目以降の切替では sid を No へリセットすること"
+    );
+
+    // 初回 loadfile でも起動時 sid を保持し、別 URL への切替で No へリセットされること
+    let session2 = self::session();
+    session2.configure_sid(SidSelection::Auto);
+    session2.stop_current_playback_for_load("https://www.youtube.com/watch?v=first");
+    assert_eq!(
+        session2.core.lock().expect("session core poisoned").sid,
+        SidSelection::Auto
+    );
+    session2.stop_current_playback_for_load("https://www.youtube.com/watch?v=second");
+    assert_eq!(
+        session2.core.lock().expect("session core poisoned").sid,
+        SidSelection::No
     );
 }

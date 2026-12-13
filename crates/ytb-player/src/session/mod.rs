@@ -48,11 +48,27 @@ use std::path::Path;
 #[cfg(test)]
 use std::time::Duration;
 
+/// 字幕トラックの選択状態（mpv の `sid` プロパティ相当）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SidSelection {
+pub enum SidSelection {
     Auto,
     No,
     Track(u64),
+}
+
+impl SidSelection {
+    /// CLI 引数 `--sid=` の値を解釈する（`"no"` / `"auto"` / 正整数トラック ID）。
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "no" => Some(Self::No),
+            "auto" => Some(Self::Auto),
+            _ => value
+                .parse::<u64>()
+                .ok()
+                .filter(|&id| id > 0)
+                .map(Self::Track),
+        }
+    }
 }
 
 /// IPC クライアントへ配信する内部イベント。
@@ -213,7 +229,7 @@ impl PlayerSession {
                 ab_loop_a: None,
                 ab_loop_b: None,
                 subtitles: Vec::new(),
-                sid: SidSelection::Auto,
+                sid: SidSelection::No,
                 tone_mapping: ToneMapping::Clip,
                 hdr_compute_peak: false,
                 hwdec: HwDecodeMode::No,
@@ -269,6 +285,11 @@ impl PlayerSession {
     /// 起動引数で与えられた hwdec 方針を保持する。
     pub fn configure_hwdec(&self, hwdec: HwDecodeMode) {
         self.core.lock().expect("session core poisoned").hwdec = hwdec;
+    }
+
+    /// 起動引数で与えられた初期字幕選択を保持する。
+    pub fn configure_sid(&self, sid: SidSelection) {
+        self.core.lock().expect("session core poisoned").sid = sid;
     }
 
     /// mpv 互換の demuxer/cache 上限とホイール音量刻みを保持する。

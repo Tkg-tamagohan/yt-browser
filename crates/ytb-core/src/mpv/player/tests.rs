@@ -2147,3 +2147,163 @@ async fn live_pause_resume_transitions_to_playing_when_file_loaded() {
     drop(push_tx);
     server_handle.abort();
 }
+
+/// Issue #428: `respawn_restore_properties` と `respawn_sid_arg` は `"no"` を含め有効な `sid` を
+/// すべて復元対象へ含め、不正値（`"invalid"` や起動引数で拒否される `"0"`）を除外すること。
+#[test]
+fn issue_428_respawn_restore_properties_and_sid_arg_restore_all_valid_sids() {
+    let base_snap = |sid: &str| crate::model::PlayerState {
+        instance_id: 1,
+        video_id: "vid00000000".to_string(),
+        pause: false,
+        position: 12.0,
+        duration: 120.0,
+        fps: 30.0,
+        state: crate::model::PlayStatus::Playing,
+        volume: 80.0,
+        speed: 1.0,
+        media_title: "title".to_string(),
+        format: "best".to_string(),
+        audio_device: "auto".to_string(),
+        sub_tracks: Vec::new(),
+        sid: sid.to_string(),
+    };
+
+    let props_no = super::respawn_restore_properties(&base_snap("no"), false);
+    assert!(
+        props_no.contains(&("sid", json!("no"))),
+        "extra_args に --sid=auto 等があっても自動再起動後に \"no\" を復元すること: {props_no:?}"
+    );
+    assert_eq!(super::respawn_sid_arg("no").as_deref(), Some("--sid=no"));
+
+    let props_track = super::respawn_restore_properties(&base_snap("2"), false);
+    assert!(
+        props_track.contains(&("sid", json!(2))),
+        "sid == \"2\" のときは数値 2 として復元すること: {props_track:?}"
+    );
+    assert_eq!(super::respawn_sid_arg("2").as_deref(), Some("--sid=2"));
+
+    let props_auto = super::respawn_restore_properties(&base_snap("auto"), false);
+    assert!(
+        props_auto.contains(&("sid", json!("auto"))),
+        "sid == \"auto\" のときは \"auto\" として復元すること: {props_auto:?}"
+    );
+    assert_eq!(
+        super::respawn_sid_arg("auto").as_deref(),
+        Some("--sid=auto")
+    );
+
+    let props_invalid = super::respawn_restore_properties(&base_snap("invalid"), false);
+    assert!(
+        props_invalid.iter().all(|(name, _)| *name != "sid"),
+        "不正な sid 文字列は復元対象から除外すること: {props_invalid:?}"
+    );
+    assert_eq!(super::respawn_sid_arg("invalid"), None);
+    assert_eq!(super::respawn_sid_arg("0"), None);
+}
+
+/// Issue #428: 初期 `sid == "no"`、同一動画の画質変更（`Quality`）での `sid` 維持、
+/// および `switch_video` / `continue_video` での `"no"` リセットと外部 mpv への
+/// `set_property("sid", "no")` 送出を検証する。
+#[tokio::test]
+async fn issue_428_sid_default_no_switch_reset_and_quality_reload_preserve() {
+    use crate::model::PlayerAction;
+    use std::time::Duration;
+
+    let (ipc, ev_rx, received, push_tx, server_handle) =
+        spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+    let player =
+        super::MpvPlayer::new_for_ipc_test(super::PlayerBackend::Mpv, ipc, ev_rx, None, None).await;
+
+    // 1. 起動直後の既定値は "no"
+    assert_eq!(player.snapshot().sid, "no");
+
+    let mut loaded_rx = player.subscribe_file_loaded();
+    push_tx
+        .send(json!({"event":"file-loaded"}).to_string())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while *loaded_rx.borrow() < 1 {
+            loaded_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+
+    // 2. 字幕トラック 2 を選択した状態で同一動画の画質変更を行っても sid は維持される
+    push_tx
+        .send(json!({"event":"property-change","id":1,"name":"sid","data":2}).to_string())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while player.snapshot().sid != "2" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    received.lock().unwrap().clear();
+    player
+        .control(&PlayerAction::Quality {
+            format: "bestvideo[height<=720]+bestaudio/best".to_string(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        player.snapshot().sid,
+        "2",
+        "同一動画の画質変更では選択中の字幕を維持すること"
+    );
+    let quality_cmds = received.lock().unwrap().clone();
+    assert!(
+        !quality_cmds
+            .iter()
+            .any(|c| c == &json!(["set_property", "sid", "no"])),
+        "画質変更リロードでは set_property(sid, no) を送出しないこと: {quality_cmds:?}"
+    );
+
+    // 3. switch_video では外部 mpv へ set_property("sid", "no") を送り、状態も "no" へ戻す
+    received.lock().unwrap().clear();
+    player.switch_video("VID_B", 0.0).await.unwrap();
+    assert_eq!(player.snapshot().sid, "no");
+    let switch_cmds = received.lock().unwrap().clone();
+    assert!(
+        switch_cmds
+            .iter()
+            .any(|c| c == &json!(["set_property", "sid", "no"])),
+        "switch_video で外部 mpv へ set_property(sid, no) を送出すること: {switch_cmds:?}"
+    );
+
+    // 4. continue_video（連続再生遷移）でも同様に "no" へリセットする
+    push_tx
+        .send(json!({"event":"property-change","id":1,"name":"sid","data":3}).to_string())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while player.snapshot().sid != "3" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    received.lock().unwrap().clear();
+    player
+        .continue_video("VID_C", 0.0, "eof", true)
+        .await
+        .unwrap();
+    assert_eq!(player.snapshot().sid, "no");
+    let continue_cmds = received.lock().unwrap().clone();
+    assert!(
+        continue_cmds
+            .iter()
+            .any(|c| c == &json!(["set_property", "sid", "no"])),
+        "continue_video で外部 mpv へ set_property(sid, no) を送出すること: {continue_cmds:?}"
+    );
+
+    player.abort_pump().await;
+    drop(push_tx);
+    server_handle.abort();
+}

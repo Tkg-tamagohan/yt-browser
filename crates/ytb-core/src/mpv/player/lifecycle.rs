@@ -3,7 +3,9 @@ use super::state::{ArmedQueue, FullscreenTrackState, LoadRetryState, SponsorStat
 use super::{EventPumpFn, LoadMeasureKind, MpvPlayer, OBSERVED_PROPERTIES, QUIT_GRACE};
 use crate::model::{PlayStatus, PlayerState};
 use crate::mpv::error_diag::YtdlErrorBuffer;
-use crate::mpv::player_args::{log_file_path, mpv_args, prepare_mpv_log_file, SpawnOptions};
+use crate::mpv::player_args::{
+    log_file_path, mpv_args, parse_sid, prepare_mpv_log_file, SpawnOptions,
+};
 use crate::mpv::prefetch::{PrefetchContext, PrefetchController, PrefetchResolverHook};
 use crate::mpv::spawn::{ipc_endpoint, launch, loadfile_replace};
 use crate::mpv::terminal::TerminalTracker;
@@ -60,7 +62,24 @@ pub(super) fn respawn_restore_properties(
     if was_fullscreen {
         props.push(("fullscreen", json!(true)));
     }
+    if let Some(val) = parse_sid(&snap.sid) {
+        props.push(("sid", val));
+    }
     props
+}
+
+/// 自動再起動（`respawn`）時の起動引数末尾へ付与する `--sid=` 引数を構築する。
+/// `extra_args` より後段へ配置することで、`ytb-player` のロード完了後復元と
+/// 外部 `mpv` の `extra_args` 上書き抑止（`"no"` 復元含む）を両立する。
+pub(super) fn respawn_sid_arg(sid: &str) -> Option<String> {
+    match sid {
+        "no" | "auto" => Some(format!("--sid={sid}")),
+        _ => sid
+            .parse::<u64>()
+            .ok()
+            .filter(|&id| id > 0)
+            .map(|id| format!("--sid={id}")),
+    }
 }
 
 impl MpvPlayer {
@@ -150,9 +169,9 @@ impl MpvPlayer {
                 format: opts.ytdl_format.clone(),
                 // 起動直後は mpv 既定。監視経由で実値へ追従する
                 audio_device: "auto".to_string(),
-                // 字幕は track-list 未到着の間は空・自動選択として扱う（FR-40）
+                // 字幕は再生開始時は既定オフ（--sid=no）。監視経由で実値へ追従する（Issue #428）
                 sub_tracks: Vec::new(),
-                sid: "auto".to_string(),
+                sid: "no".to_string(),
             }),
             state_dirty: Arc::new(tokio::sync::Notify::new()),
             ended_tx,
@@ -270,7 +289,10 @@ impl MpvPlayer {
         if let Some(ref path) = log_file {
             prepare_mpv_log_file(path);
         }
-        let args = mpv_args(&opts, &self.socket_path, log_file);
+        let mut args = mpv_args(&opts, &self.socket_path, log_file);
+        if let Some(sid_arg) = respawn_sid_arg(&snap.sid) {
+            args.push(sid_arg);
+        }
 
         let (child, ipc, ev_rx) = launch(
             &opts.worker_program,
@@ -442,7 +464,7 @@ impl MpvPlayer {
                 format: default_fmt.clone(),
                 audio_device: "auto".to_string(),
                 sub_tracks: Vec::new(),
-                sid: "auto".to_string(),
+                sid: "no".to_string(),
             }),
             state_dirty: Arc::new(tokio::sync::Notify::new()),
             ended_tx,
