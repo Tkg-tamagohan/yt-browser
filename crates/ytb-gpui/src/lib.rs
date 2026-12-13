@@ -525,11 +525,9 @@ pub fn run() {
                         )),
                         ..Default::default()
                     },
-                    move |window, cx| cx.new(|cx| ShellView::new(init, window, cx)),
-                );
-                cx.spawn(async move |cx| match open_task.await {
-                    Ok(handle) => {
-                        main_for_open.set(Some(handle.into()));
+                    move |window, cx| {
+                        // 初回描画・起動時タスクより前にメインハンドル・HWND・16x16 ICON_SMALL を同期登録する
+                        main_for_open.set(Some(window.window_handle()));
                         if let Some(hwnd) =
                             platform::find_current_process_window_by_title(MAIN_WINDOW_TITLE)
                                 .or_else(find_current_process_first_window)
@@ -537,6 +535,11 @@ pub fn run() {
                             register_main_window_hwnd(hwnd);
                             platform::apply_app_icon_to_hwnd(hwnd);
                         }
+                        cx.new(|cx| ShellView::new(init, window, cx))
+                    },
+                );
+                cx.spawn(async move |cx| match open_task.await {
+                    Ok(_handle) => {
                         cx.update(|cx| cx.activate(true));
                     }
                     Err(e) => {
