@@ -692,6 +692,7 @@ impl ShellView {
                 view.clear_all_text_input_marked_text(cx);
                 view.close_video_context_menu(cx);
                 view.close_feed_dropdown(cx);
+                view.close_play_dropdown(cx);
                 view.settings_ops_confirm = Some(OpsConfirmAction::DataImport { path });
                 view.settings_leave_modal_focus_state
                     .request_deferred_focus();
@@ -807,6 +808,7 @@ impl ShellView {
         self.refresh_display_settings_after_lag(cx);
         self.refresh_shortcuts(cx);
         self.refresh_navigate_on_play(cx);
+        self.refresh_custom_quality_format(cx);
         self.refresh_queues(cx);
         self.refresh_bookmarks(cx);
         self.refresh_live_waits(cx);
@@ -816,6 +818,7 @@ impl ShellView {
 
         // 常駐 `/feed` の旧カテゴリ／チャンネルフィルタと末尾一覧キャッシュを初期化してから再読込する
         self.close_feed_dropdown(cx);
+        self.close_play_dropdown(cx);
         self.feed.reset_for_import();
         if self.feed.initialized {
             self.feed_refresh_all(cx);
@@ -1036,6 +1039,7 @@ impl ShellView {
         self.blur_any_focused_text_input(window, cx);
         self.close_video_context_menu(cx);
         self.close_feed_dropdown(cx);
+        self.close_play_dropdown(cx);
         self.settings_ops_confirm = Some(OpsConfirmAction::DbCleanupOrphans);
         self.settings_leave_modal_focus_state.clear();
         window.focus(&self.settings_leave_modal_focus);

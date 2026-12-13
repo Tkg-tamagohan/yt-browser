@@ -543,6 +543,7 @@ impl ShellView {
                 modals: self.overlay_modal_state(),
                 context_menu_open: self.context_menu.is_open(),
                 feed_dropdown_open: self.feed.dropdown.is_some(),
+                play_dropdown_open: self.play_dropdown.is_some(),
             };
             if let Some(target) = select_escape_close_target(escape_state) {
                 match target {
@@ -570,6 +571,9 @@ impl ShellView {
                     EscapeCloseTarget::FeedDropdown => {
                         self.close_feed_dropdown(cx);
                     }
+                    EscapeCloseTarget::PlayDropdown => {
+                        self.close_play_dropdown(cx);
+                    }
                 }
                 return;
             }
@@ -589,7 +593,9 @@ impl ShellView {
         let guard = ShortcutGuard {
             modal_open: self.is_modal_open(),
             setup_open: self.setup_open,
-            context_menu_open: self.context_menu.is_open() || self.feed.dropdown.is_some(),
+            context_menu_open: self.context_menu.is_open()
+                || self.feed.dropdown.is_some()
+                || self.play_dropdown.is_some(),
             text_input_focused: self.is_any_text_input_focused(window, cx),
             activate_target_focused: self.is_activate_target_focused(window, cx),
         };

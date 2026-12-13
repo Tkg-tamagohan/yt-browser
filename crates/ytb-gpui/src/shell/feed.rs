@@ -1079,6 +1079,7 @@ impl ShellView {
                     e_dd.update(cx, |this, cx| {
                         this.blur_any_focused_text_input(win, cx);
                         this.close_video_context_menu(cx);
+                        this.close_play_dropdown(cx);
                         this.feed.toggle_dropdown(kind, x, y);
                         cx.notify();
                     });
