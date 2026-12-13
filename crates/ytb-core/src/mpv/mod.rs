@@ -10,7 +10,6 @@ mod ipc;
 mod manager;
 pub(crate) mod player;
 mod player_args;
-mod player_events;
 mod prefetch;
 mod spawn;
 mod terminal;
@@ -24,8 +23,8 @@ pub use devices::{list_audio_devices, list_audio_devices_for};
 pub(crate) use ipc::IpcClient;
 use ipc::{IpcError, IpcEvent};
 pub use manager::{HistoryChannelHint, PlayerManager, VideoEndHook, VideoStartHook};
+pub(crate) use player::event_pump_boxed;
 pub use player::FrameDropSnapshot;
-pub(crate) use player_events::event_pump_boxed;
 pub use prefetch::PrefetchStatus;
 use thiserror::Error;
 
