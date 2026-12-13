@@ -248,7 +248,13 @@ class TestCiChanges(unittest.TestCase):
         )
         self.assertEqual(
             ci_changes.select_player_integration_tests(
-                ["crates/ytb-player/src/ffmpeg_tests.rs"]
+                ["crates/ytb-player/src/ffmpeg/tests.rs"]
+            ),
+            tuple(sorted(ci_changes.PLAYER_DOMAIN_TESTS["ffmpeg"])),
+        )
+        self.assertEqual(
+            ci_changes.select_player_integration_tests(
+                ["crates/ytb-player/src/ffmpeg/decoder.rs"]
             ),
             tuple(sorted(ci_changes.PLAYER_DOMAIN_TESTS["ffmpeg"])),
         )

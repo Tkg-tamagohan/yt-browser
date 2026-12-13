@@ -1,0 +1,699 @@
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use ffmpeg::format::Pixel;
+use ffmpeg::util::frame::video::Video;
+use ffmpeg_next as ffmpeg;
+
+use crate::demux::{DemuxEvent, DemuxPacketStream};
+use crate::error::YtbError;
+use crate::hdr::VideoColorMetadata;
+use crate::model::{HwDecodeMode, PlaneBufferPool, TimedYuv420Frame, Yuv420Frame};
+
+use super::cpu_video_queue_capacity;
+use super::frame_cache::VideoPlaybackShared;
+use super::hdr::{color_metadata_from_frame, convert_frame_to_yuv420, frame_hdr_side_data};
+use super::hwdec::open_video_decoder;
+#[cfg(windows)]
+use super::hwdec::D3d11ZeroCopyState;
+
+pub(super) struct PreparedVideoDecoder {
+    pub(super) decoder: ffmpeg::decoder::Video,
+    pub(super) hardware_copy: bool,
+    pub(super) hwdec_mode: HwDecodeMode,
+    #[cfg(windows)]
+    pub(super) zero_copy: Option<D3d11ZeroCopyState>,
+    pub(super) parameters: ffmpeg::codec::Parameters,
+    pub(super) time_base: ffmpeg::Rational,
+    pub(super) pts_origin_seconds: f64,
+}
+
+// decoder は生成スレッドから worker へ一度だけ移し、以後は worker だけが触れる。
+unsafe impl Send for PreparedVideoDecoder {}
+
+pub(super) fn run_video_decoder(
+    mut prepared: PreparedVideoDecoder,
+    start_seconds: f64,
+    packet_stream: Arc<DemuxPacketStream>,
+    shared: Arc<VideoPlaybackShared>,
+    cancel: Arc<AtomicBool>,
+    initial_generation: u64,
+) {
+    let mut timeline = VideoDecodeTimeline {
+        time_base: prepared.time_base,
+        pts_origin_seconds: prepared.pts_origin_seconds,
+        start_seconds,
+    };
+    let mut scaler_state: Option<(Pixel, u32, u32, ffmpeg::software::scaling::Context)> = None;
+    let plane_pool = Arc::new(PlaneBufferPool::new());
+    let mut hw_transfer_frame = Video::empty();
+    let mut seek_edge = SeekEdgeFrame::default();
+    let mut hardware_output_started = false;
+    // HW decoder が初期化には成功しても最初の packet で decode 不可を返す環境では、
+    // 既読 packet を software decoder へ replay しないと映像先頭の keyframe を失う。
+    // 最初の HW 出力が得られるまでの短期間だけ保持し、8 MiB で複製メモリを抑える。
+    let mut pending_hardware_packets = VecDeque::new();
+    let mut pending_hardware_bytes = 0usize;
+    let mut generation = initial_generation;
+    let mut decoder_eof = false;
+    let mut cache_leading_frames = false;
+    let mut reconnect_discard_before_seconds = None;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(event) = packet_stream.pop() else {
+            return;
+        };
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
+        let result = match event {
+            DemuxEvent::Packet(packet) => {
+                if decoder_eof {
+                    continue;
+                }
+                if prepared.hardware_copy && !hardware_output_started {
+                    let packet_bytes = packet.size();
+                    pending_hardware_packets.push_back((packet.clone(), packet_bytes));
+                    pending_hardware_bytes += packet_bytes;
+                    while pending_hardware_bytes > 8 * 1024 * 1024 {
+                        if let Some((_, dropped_bytes)) = pending_hardware_packets.pop_front() {
+                            pending_hardware_bytes -= dropped_bytes;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                let decode_result = prepared
+                    .decoder
+                    .send_packet(&packet)
+                    .map_err(YtbError::from)
+                    .and_then(|()| {
+                        drain_video_frames(
+                            &mut prepared.decoder,
+                            &timeline,
+                            &shared,
+                            &cancel,
+                            &mut scaler_state,
+                            &plane_pool,
+                            &mut hw_transfer_frame,
+                            #[cfg(windows)]
+                            &mut prepared.zero_copy,
+                            &mut seek_edge,
+                            cache_leading_frames,
+                            generation,
+                            reconnect_discard_before_seconds,
+                            &mut hardware_output_started,
+                        )
+                    });
+                if hardware_output_started {
+                    pending_hardware_packets.clear();
+                    pending_hardware_bytes = 0;
+                }
+                decode_result
+            }
+            DemuxEvent::Seek {
+                target_seconds,
+                generation: next_generation,
+                cache_leading_frames: next_cache_leading_frames,
+            } => {
+                prepared.decoder.flush();
+                timeline.start_seconds = target_seconds;
+                seek_edge = SeekEdgeFrame::default();
+                generation = next_generation;
+                {
+                    let mut write = shared
+                        .decode_write
+                        .lock()
+                        .expect("video decode generation poisoned");
+                    if *write != u64::MAX && next_generation > *write {
+                        *write = next_generation;
+                    }
+                }
+                decoder_eof = false;
+                cache_leading_frames = next_cache_leading_frames;
+                reconnect_discard_before_seconds = None;
+                pending_hardware_packets.clear();
+                pending_hardware_bytes = 0;
+                Ok(())
+            }
+            DemuxEvent::Reconnect {
+                discard_before_seconds,
+            } => {
+                prepared.decoder.flush();
+                decoder_eof = false;
+                reconnect_discard_before_seconds = Some(discard_before_seconds);
+                pending_hardware_packets.clear();
+                pending_hardware_bytes = 0;
+                Ok(())
+            }
+            DemuxEvent::Eof => {
+                if decoder_eof {
+                    Ok(())
+                } else {
+                    decoder_eof = true;
+                    prepared
+                        .decoder
+                        .send_eof()
+                        .map_err(YtbError::from)
+                        .and_then(|()| {
+                            drain_video_frames(
+                                &mut prepared.decoder,
+                                &timeline,
+                                &shared,
+                                &cancel,
+                                &mut scaler_state,
+                                &plane_pool,
+                                &mut hw_transfer_frame,
+                                #[cfg(windows)]
+                                &mut prepared.zero_copy,
+                                &mut seek_edge,
+                                cache_leading_frames,
+                                generation,
+                                reconnect_discard_before_seconds,
+                                &mut hardware_output_started,
+                            )
+                        })
+                        .and_then(|()| {
+                            if !cancel.load(Ordering::Acquire) {
+                                if !seek_edge.pushed_any {
+                                    if let Some(raw) = seek_edge.latest_skipped_raw.take() {
+                                        if wait_for_queue_space(&shared, &cancel) {
+                                            let decoder_sar =
+                                                (shared.params().sar_num, shared.params().sar_den);
+                                            if let Some(yuv) = convert_decoded_video_frame(
+                                                raw.decoded,
+                                                decoder_sar,
+                                                &shared,
+                                                &cancel,
+                                                &mut scaler_state,
+                                                &plane_pool,
+                                                &mut hw_transfer_frame,
+                                                #[cfg(windows)]
+                                                &mut prepared.zero_copy,
+                                                false,
+                                            )? {
+                                                hardware_output_started = true;
+                                                if let Some(frame_epoch) = shared
+                                                    .assign_decode_frame_metadata_for_generation(
+                                                        raw.metadata,
+                                                        generation,
+                                                    )
+                                                {
+                                                    shared.push_frame_with_metadata_for_generation(
+                                                        TimedYuv420Frame::new(raw.pts_seconds, yuv)
+                                                            .with_transfer_epoch(frame_epoch),
+                                                        raw.metadata,
+                                                        generation,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    } else if seek_edge.latest_skipped.is_some()
+                                        && wait_for_queue_space(&shared, &cancel)
+                                    {
+                                        if let Some(frame) = seek_edge.latest_skipped.take() {
+                                            shared.push_frame_for_generation(frame, generation);
+                                        }
+                                    }
+                                }
+                                shared.set_eof_for_generation(generation);
+                            }
+                            Ok(())
+                        })
+                }
+            }
+            DemuxEvent::Error(error) => {
+                shared.set_error_for_generation(error, generation);
+                Ok(())
+            }
+        };
+        if let Err(mut error) = result {
+            while !cancel.load(Ordering::Acquire) {
+                if !prepared.hardware_copy || hardware_output_started {
+                    shared.set_error_for_generation(error.to_string(), generation);
+                    break;
+                }
+                #[cfg(windows)]
+                let was_zero_copy = prepared.zero_copy.take().is_some();
+                #[cfg(not(windows))]
+                let was_zero_copy = false;
+                let next_mode = if was_zero_copy {
+                    shared
+                        .queue_capacity_frames
+                        .store(cpu_video_queue_capacity(shared.params()), Ordering::Release);
+                    shared.wake_queue_waiters();
+                    tracing::warn!(
+                        error = %error,
+                        "d3d11va zero-copy failed before first output; retrying with hwdec-copy/software"
+                    );
+                    prepared.hwdec_mode
+                } else {
+                    tracing::warn!(
+                        error = %error,
+                        "hwdec-copy decode failed before first output; retrying with software decoder"
+                    );
+                    eprintln!(
+                        "hwdec-copy decode failed before first output; retrying with software decoder: {}",
+                        error
+                    );
+                    HwDecodeMode::No
+                };
+                match open_video_decoder(prepared.parameters.clone(), next_mode) {
+                    Ok((decoder, hardware_copy)) => {
+                        prepared.decoder = decoder;
+                        prepared.hardware_copy = hardware_copy;
+                        scaler_state = None;
+                        hardware_output_started = false;
+                        // hwdec-copy がさらに失敗した場合に software へ再リプレイできるよう、
+                        // hardware_copy=true の間は pending_hardware_packets を保持して参照再生する。
+                        let mut replay_failed: Option<YtbError> = None;
+                        for (packet, _) in &pending_hardware_packets {
+                            if cancel.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let replay_result = prepared
+                                .decoder
+                                .send_packet(packet)
+                                .map_err(YtbError::from)
+                                .and_then(|()| {
+                                    drain_video_frames(
+                                        &mut prepared.decoder,
+                                        &timeline,
+                                        &shared,
+                                        &cancel,
+                                        &mut scaler_state,
+                                        &plane_pool,
+                                        &mut hw_transfer_frame,
+                                        #[cfg(windows)]
+                                        &mut prepared.zero_copy,
+                                        &mut seek_edge,
+                                        cache_leading_frames,
+                                        generation,
+                                        reconnect_discard_before_seconds,
+                                        &mut hardware_output_started,
+                                    )
+                                });
+                            if let Err(replay_error) = replay_result {
+                                replay_failed = Some(replay_error);
+                                break;
+                            }
+                        }
+                        if let Some(replay_error) = replay_failed {
+                            error = replay_error;
+                            continue;
+                        }
+                        if !prepared.hardware_copy || hardware_output_started {
+                            pending_hardware_packets.clear();
+                            pending_hardware_bytes = 0;
+                        }
+                        if decoder_eof {
+                            let eof_result = prepared
+                                .decoder
+                                .send_eof()
+                                .map_err(YtbError::from)
+                                .and_then(|()| {
+                                    drain_video_frames(
+                                        &mut prepared.decoder,
+                                        &timeline,
+                                        &shared,
+                                        &cancel,
+                                        &mut scaler_state,
+                                        &plane_pool,
+                                        &mut hw_transfer_frame,
+                                        #[cfg(windows)]
+                                        &mut prepared.zero_copy,
+                                        &mut seek_edge,
+                                        cache_leading_frames,
+                                        generation,
+                                        reconnect_discard_before_seconds,
+                                        &mut hardware_output_started,
+                                    )
+                                });
+                            match eof_result {
+                                Ok(()) => {
+                                    shared.set_eof_for_generation(generation);
+                                    break;
+                                }
+                                Err(eof_error) => {
+                                    error = eof_error;
+                                    continue;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    Err(fallback_error) => {
+                        if next_mode != HwDecodeMode::No {
+                            prepared.hardware_copy = true;
+                            error = fallback_error;
+                            continue;
+                        }
+                        shared.set_error_for_generation(fallback_error.to_string(), generation);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(super) struct SkippedRawFrame {
+    pts_seconds: f64,
+    metadata: VideoColorMetadata,
+    decoded: Video,
+}
+
+#[derive(Default)]
+pub(super) struct SeekEdgeFrame {
+    latest_skipped: Option<TimedYuv420Frame>,
+    latest_skipped_raw: Option<SkippedRawFrame>,
+    pushed_any: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn convert_decoded_video_frame(
+    decoded: Video,
+    decoder_sar: (u32, u32),
+    shared: &VideoPlaybackShared,
+    cancel: &AtomicBool,
+    scaler_state: &mut Option<(Pixel, u32, u32, ffmpeg::software::scaling::Context)>,
+    plane_pool: &Arc<PlaneBufferPool>,
+    hw_transfer_frame: &mut Video,
+    #[cfg(windows)] zero_copy: &mut Option<D3d11ZeroCopyState>,
+    force_cpu: bool,
+) -> Result<Option<Yuv420Frame>, YtbError> {
+    let use_zero_copy = {
+        #[cfg(windows)]
+        {
+            !force_cpu
+                && zero_copy.is_some()
+                && decoded.format() == Pixel::D3D11
+                && !shared.frame_cache_enabled.load(Ordering::Acquire)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (shared, force_cpu);
+            false
+        }
+    };
+    if use_zero_copy {
+        #[cfg(windows)]
+        {
+            let zc = zero_copy.as_mut().expect("zero_copy checked above");
+            zc.build_gpu_frame(decoded, decoder_sar, cancel)
+        }
+        #[cfg(not(windows))]
+        {
+            unreachable!()
+        }
+    } else {
+        let decoded_ref: &Video = if is_hardware_frame_format(decoded.format()) {
+            transfer_hardware_frame_reused(&decoded, hw_transfer_frame)?;
+            hw_transfer_frame
+        } else {
+            &decoded
+        };
+        if cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        convert_frame_to_yuv420(decoded_ref, scaler_state, decoder_sar, Some(plane_pool)).map(Some)
+    }
+}
+
+struct VideoDecodeTimeline {
+    time_base: ffmpeg::Rational,
+    pts_origin_seconds: f64,
+    start_seconds: f64,
+}
+
+fn is_hardware_frame_format(format: Pixel) -> bool {
+    matches!(
+        format,
+        Pixel::D3D11 | Pixel::CUDA | Pixel::VULKAN | Pixel::D3D11VA_VLD | Pixel::VAAPI
+    )
+}
+
+/// HW デコードフレームを既存の転記先 `Video` バッファへ再利用転送する。
+/// 寸法やフォーマットが一致する定常フレームでは `av_frame_get_buffer`（大規模 `VirtualAlloc`）
+/// を回避し、不一致時または初回のみ `av_frame_unref` 後に再確保する。
+fn transfer_hardware_frame_reused(frame: &Video, dst: &mut Video) -> Result<(), YtbError> {
+    unsafe {
+        let dst_ptr = dst.as_mut_ptr();
+        let src_ptr = frame.as_ptr();
+        let has_buffer = !(*dst_ptr).buf[0].is_null();
+        let dimensions_match =
+            (*dst_ptr).width == (*src_ptr).width && (*dst_ptr).height == (*src_ptr).height;
+        if has_buffer && (!dimensions_match || ffmpeg::ffi::av_frame_is_writable(dst_ptr) == 0) {
+            ffmpeg::ffi::av_frame_unref(dst_ptr);
+        }
+        let mut result = ffmpeg::ffi::av_hwframe_transfer_data(dst_ptr, src_ptr, 0);
+        if result < 0 && has_buffer {
+            // sw_format 変化等で既存バッファへ転記できなかった場合は解放して 1 回だけ再試行する。
+            ffmpeg::ffi::av_frame_unref(dst_ptr);
+            result = ffmpeg::ffi::av_hwframe_transfer_data(dst_ptr, src_ptr, 0);
+        }
+        if result < 0 {
+            return Err(ffmpeg::Error::from(result).into());
+        }
+        // av_frame_copy_props は既存 side_data を置換せず追記するため、再利用 dst では呼ばない。
+        // 変換に必要なスカラー属性のみ転写元からコピーし、付随データの蓄積を防止する。
+        copy_reused_transfer_scalar_props(dst_ptr, src_ptr);
+    }
+    Ok(())
+}
+
+pub(super) unsafe fn copy_reused_transfer_scalar_props(
+    dst_ptr: *mut ffmpeg::ffi::AVFrame,
+    src_ptr: *const ffmpeg::ffi::AVFrame,
+) {
+    loop {
+        if (*dst_ptr).nb_side_data <= 0 {
+            break;
+        }
+        let sd_type = (*(*(*dst_ptr).side_data)).type_;
+        ffmpeg::ffi::av_frame_remove_side_data(dst_ptr, sd_type);
+    }
+    (*dst_ptr).sample_aspect_ratio = (*src_ptr).sample_aspect_ratio;
+    (*dst_ptr).color_range = (*src_ptr).color_range;
+    (*dst_ptr).colorspace = (*src_ptr).colorspace;
+    (*dst_ptr).color_primaries = (*src_ptr).color_primaries;
+    (*dst_ptr).color_trc = (*src_ptr).color_trc;
+    (*dst_ptr).chroma_location = (*src_ptr).chroma_location;
+}
+
+pub(super) fn record_skipped_seek_frame(
+    shared: &VideoPlaybackShared,
+    seek_edge: &mut SeekEdgeFrame,
+    prior_metadata: VideoColorMetadata,
+    frame_metadata: VideoColorMetadata,
+    pts_seconds: f64,
+    decoded: Video,
+    generation: u64,
+) {
+    if frame_metadata != prior_metadata {
+        shared.update_color_metadata_for_generation(frame_metadata, generation);
+    }
+    seek_edge.latest_skipped = None;
+    seek_edge.latest_skipped_raw = Some(SkippedRawFrame {
+        pts_seconds,
+        metadata: frame_metadata,
+        decoded,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drain_video_frames(
+    decoder: &mut ffmpeg::decoder::Video,
+    timeline: &VideoDecodeTimeline,
+    shared: &Arc<VideoPlaybackShared>,
+    cancel: &Arc<AtomicBool>,
+    scaler_state: &mut Option<(Pixel, u32, u32, ffmpeg::software::scaling::Context)>,
+    plane_pool: &Arc<PlaneBufferPool>,
+    hw_transfer_frame: &mut Video,
+    #[cfg(windows)] zero_copy: &mut Option<D3d11ZeroCopyState>,
+    seek_edge: &mut SeekEdgeFrame,
+    cache_leading_frames: bool,
+    generation: u64,
+    reconnect_discard_before_seconds: Option<f64>,
+    hardware_output_started: &mut bool,
+) -> Result<(), YtbError> {
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut decoded = Video::empty();
+        match decoder.receive_frame(&mut decoded) {
+            Ok(()) => {
+                let pts_seconds = decoded.timestamp().or_else(|| decoded.pts()).map(|pts| {
+                    normalized_pts_seconds(pts, timeline.time_base, timeline.pts_origin_seconds)
+                });
+                let Some(pts_seconds) = pts_seconds else {
+                    continue;
+                };
+                if reconnect_discard_before_seconds
+                    .is_some_and(|threshold| pts_seconds <= threshold)
+                {
+                    continue;
+                }
+                let prior_metadata = shared.decode_color_metadata();
+                let mut frame_metadata = color_metadata_from_frame(&decoded, prior_metadata);
+                let (mastering, max_cll, max_fall) = frame_hdr_side_data(&decoded);
+                frame_metadata.merge_side_data(mastering, max_cll, max_fall);
+                let frame_duration = if decoded.duration() > 0 {
+                    decoded.duration() as f64 * f64::from(timeline.time_base)
+                } else {
+                    shared.params().frame_interval()
+                };
+                let decoder_sar = (shared.params().sar_num, shared.params().sar_den);
+
+                let will_skip_before_start = pts_seconds + frame_duration < timeline.start_seconds;
+                // 通常シークのスキップ対象 GOP フレームでは GPU コピー・CPU 読み戻し・色変換を行わず、
+                // EOF フォールバック用の未変換フレーム 1 枚だけを保持してシーク遅延とロック競合を防ぐ。
+                // ただし先行フレームにのみ付随する HDR 輝度情報（MaxCLL 等）が後続表示フレームへ
+                // 引き継がれるよう、色メタデータの更新だけは現行世代の共有状態へ反映する。
+                if will_skip_before_start && !cache_leading_frames {
+                    if !cancel.load(Ordering::Acquire) {
+                        record_skipped_seek_frame(
+                            shared,
+                            seek_edge,
+                            prior_metadata,
+                            frame_metadata,
+                            pts_seconds,
+                            decoded,
+                            generation,
+                        );
+                    }
+                    continue;
+                }
+                let use_zero_copy_for_frame = {
+                    #[cfg(windows)]
+                    {
+                        zero_copy.is_some()
+                            && decoded.format() == Pixel::D3D11
+                            && !shared.frame_cache_enabled.load(Ordering::Acquire)
+                            && !(will_skip_before_start && cache_leading_frames)
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        false
+                    }
+                };
+                if use_zero_copy_for_frame
+                    && !will_skip_before_start
+                    && !wait_for_queue_space(shared, cancel)
+                {
+                    return Ok(());
+                }
+                let Some(yuv) = convert_decoded_video_frame(
+                    decoded,
+                    decoder_sar,
+                    shared,
+                    cancel,
+                    scaler_state,
+                    plane_pool,
+                    hw_transfer_frame,
+                    #[cfg(windows)]
+                    zero_copy,
+                    will_skip_before_start && cache_leading_frames,
+                )?
+                else {
+                    return Ok(());
+                };
+                *hardware_output_started = true;
+                if cancel.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                if will_skip_before_start {
+                    if frame_metadata != prior_metadata {
+                        shared.update_color_metadata_for_generation(frame_metadata, generation);
+                    }
+                    if cancel.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    let timed_frame = TimedYuv420Frame::new(pts_seconds, yuv)
+                        .with_transfer_epoch(shared.transfer_epoch());
+                    if cache_leading_frames {
+                        let params = shared.params();
+                        let frame_bytes =
+                            usize::try_from(params.width * params.height).unwrap_or(0) * 3 / 2
+                                * usize::from(timed_frame.frame.bytes_per_sample());
+                        if frame_bytes > 0 {
+                            let capacity_frames =
+                                shared.cache_capacity_bytes() / frame_bytes.max(1);
+                            let window_frames =
+                                capacity_frames.saturating_sub(shared.queue_capacity_frames());
+                            let window_seconds = window_frames as f64 * params.frame_interval();
+                            if pts_seconds >= timeline.start_seconds - window_seconds {
+                                if cancel.load(Ordering::Acquire) {
+                                    return Ok(());
+                                }
+                                shared.cache_only_frame_for_generation(
+                                    timed_frame.clone(),
+                                    generation,
+                                );
+                            }
+                        }
+                    }
+                    seek_edge.latest_skipped = Some(timed_frame);
+                    continue;
+                }
+                if !use_zero_copy_for_frame && !wait_for_queue_space(shared, cancel) {
+                    return Ok(());
+                }
+                if cancel.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                let Some(frame_epoch) =
+                    shared.assign_decode_frame_metadata_for_generation(frame_metadata, generation)
+                else {
+                    return Ok(());
+                };
+                let timed_frame =
+                    TimedYuv420Frame::new(pts_seconds, yuv).with_transfer_epoch(frame_epoch);
+                shared.push_frame_with_metadata_for_generation(
+                    timed_frame,
+                    frame_metadata,
+                    generation,
+                );
+                seek_edge.pushed_any = true;
+                // 最初の表示フレームを投入済みのため、シーク境界用の一時保持を即時解放する。
+                seek_edge.latest_skipped = None;
+                seek_edge.latest_skipped_raw = None;
+            }
+            Err(ffmpeg::Error::Eof) => return Ok(()),
+            Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::util::error::EAGAIN => {
+                return Ok(())
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+pub(super) fn normalized_pts_seconds(
+    pts: i64,
+    time_base: ffmpeg::Rational,
+    pts_origin_seconds: f64,
+) -> f64 {
+    pts as f64 * f64::from(time_base) - pts_origin_seconds
+}
+
+fn wait_for_queue_space(shared: &Arc<VideoPlaybackShared>, cancel: &Arc<AtomicBool>) -> bool {
+    let mut queue = shared.queue.lock().expect("video queue poisoned");
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return false;
+        }
+        if queue.frames.len() < shared.queue_capacity_frames() {
+            return true;
+        }
+        let (next_guard, _) = shared
+            .queue_space_available
+            .wait_timeout(queue, Duration::from_millis(50))
+            .expect("video queue poisoned");
+        queue = next_guard;
+    }
+}
