@@ -115,6 +115,13 @@ pub fn parse_settings_form_state(values: &HashMap<String, Option<String>>) -> Se
 
     let mut next = default_settings_form_state();
 
+    if let Some(cf) = raw(ytb_core::yt::SETTING_QUALITY_CUSTOM_FORMAT)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        next.custom_format = cf.to_string();
+    }
+
     if let Some(stored) = raw("quality.format")
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -264,8 +271,8 @@ pub fn parse_settings_form_state(values: &HashMap<String, Option<String>>) -> Se
 pub enum CommittedField {
     Quality {
         selected: String,
-        custom_format: String,
     },
+    QualityCustomFormat(String),
     SponsorActions(BTreeMap<String, String>),
     SponsorShowSegments(bool),
     WheelDelta(String),
@@ -326,7 +333,7 @@ pub struct SettingsSavePlan {
 pub fn build_save_plan(saved: &SettingsFormState, form: &SettingsFormState) -> SettingsSavePlan {
     let mut plan = SettingsSavePlan::default();
 
-    // 1. quality.format
+    // 1. quality.format / quality.custom_format
     let saved_q = effective_quality_format(&saved.selected, &saved.custom_format);
     let curr_q = effective_quality_format(&form.selected, &form.custom_format);
     if form.selected == CUSTOM_QUALITY && curr_q.is_empty() {
@@ -338,8 +345,20 @@ pub fn build_save_plan(saved: &SettingsFormState, form: &SettingsFormState) -> S
             write_value: curr_q,
             committed: CommittedField::Quality {
                 selected: form.selected.clone(),
-                custom_format: form.custom_format.trim().to_string(),
             },
+        });
+    }
+    let saved_cf = saved.custom_format.trim();
+    let curr_cf = form.custom_format.trim();
+    if !curr_cf.is_empty()
+        && (curr_cf != saved_cf
+            || (saved.selected == CUSTOM_QUALITY && form.selected != CUSTOM_QUALITY))
+    {
+        let cf = curr_cf.to_string();
+        plan.ops.push(SettingsWriteOp {
+            db_key: ytb_core::yt::SETTING_QUALITY_CUSTOM_FORMAT,
+            write_value: cf.clone(),
+            committed: CommittedField::QualityCustomFormat(cf),
         });
     }
 
@@ -710,12 +729,11 @@ fn bool_to_on_off(v: bool) -> String {
 /// DB 書込成功直後にのみ呼び、`saved_snapshot` の該当項目を 1 件ずつ確定させる（`onCommitted` 不変条件）。
 pub fn apply_committed_field(saved: &mut SettingsFormState, field: &CommittedField) {
     match field {
-        CommittedField::Quality {
-            selected,
-            custom_format,
-        } => {
+        CommittedField::Quality { selected } => {
             saved.selected = selected.clone();
-            saved.custom_format = custom_format.clone();
+        }
+        CommittedField::QualityCustomFormat(v) => {
+            saved.custom_format = v.clone();
         }
         CommittedField::SponsorActions(actions) => {
             saved.sponsor_actions = actions.clone();

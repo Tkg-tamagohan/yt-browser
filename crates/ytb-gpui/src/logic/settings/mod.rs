@@ -120,9 +120,10 @@ pub const LIVE_WAIT_ACTIONS: &[&str; 2] = &["play", "notify"];
 /// 再生バックエンド（`player.backend`）の選択肢。
 pub const PLAYER_BACKEND_OPTIONS: &[&str; 2] = &["ytb-player", "mpv"];
 
-/// `/settings` で読み書きする全 36 設定キー。
-pub const SETTING_KEYS: &[&str; 36] = &[
+/// `/settings` で読み書きする全 37 設定キー。
+pub const SETTING_KEYS: &[&str; 37] = &[
     "quality.format",
+    "quality.custom_format",
     "sponsor.categories",
     "sponsor.show_segments",
     "wheel.volume_delta",

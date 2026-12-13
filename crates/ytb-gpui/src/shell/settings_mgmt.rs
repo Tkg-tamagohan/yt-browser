@@ -808,6 +808,7 @@ impl ShellView {
         self.refresh_display_settings_after_lag(cx);
         self.refresh_shortcuts(cx);
         self.refresh_navigate_on_play(cx);
+        self.refresh_custom_quality_format(cx);
         self.refresh_queues(cx);
         self.refresh_bookmarks(cx);
         self.refresh_live_waits(cx);

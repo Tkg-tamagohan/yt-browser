@@ -37,7 +37,7 @@ fn st_01_default_form_state_and_constants() {
     assert_eq!(HWDEC_MODES.len(), 11);
     assert_eq!(DEMUXER_MAX_BYTES_OPTIONS.len(), 7);
     assert_eq!(DEMUXER_MAX_BACK_BYTES_OPTIONS.len(), 6);
-    assert_eq!(SETTING_KEYS.len(), 36);
+    assert_eq!(SETTING_KEYS.len(), 37);
 
     let def = default_settings_form_state();
     assert_eq!(def.selected, QUALITY_PRESETS[0].format);
@@ -706,4 +706,55 @@ fn player_backend_setting_parse_diff_and_save_plan() {
     assert!(diff_settings_form_state(&saved, &form, Language::Ja, &[]).is_empty());
 
     assert!(filter_section_ids("player.backend", Language::En).contains(&SettingsSectionId::Player));
+}
+
+/// ST-16: `quality.custom_format` の永続保持・プリセット切替後保持・旧 DB 後方互換補完を検証する。
+#[test]
+fn st_16_quality_custom_format_persistence_and_backcompat() {
+    let custom_expr = "bv*[height<=1440]+ba/b";
+
+    // 1. 旧 DB（quality.custom_format 未設定、quality.format がプリセット外）からの自動補完
+    let mut legacy = HashMap::new();
+    legacy.insert("quality.format".to_string(), Some(custom_expr.to_string()));
+    let parsed_legacy = parse_settings_form_state(&legacy);
+    assert_eq!(parsed_legacy.selected, CUSTOM_QUALITY);
+    assert_eq!(parsed_legacy.custom_format, custom_expr);
+
+    // 2. 旧 DB のカスタム状態からプリセットへ切替保存するとき、quality.custom_format にも退避される
+    let mut switched = parsed_legacy.clone();
+    switched.selected = QUALITY_PRESETS[0].format.to_string();
+    let switch_plan = build_save_plan(&parsed_legacy, &switched);
+    assert!(switch_plan.ops.iter().any(|op| op.db_key == "quality.format" && op.write_value == QUALITY_PRESETS[0].format));
+    assert!(switch_plan.ops.iter().any(|op| op.db_key == "quality.custom_format" && op.write_value == custom_expr));
+
+    // 3. quality.format がプリセットでも quality.custom_format があれば custom_format に復元される
+    let mut with_saved_custom = HashMap::new();
+    with_saved_custom.insert(
+        "quality.format".to_string(),
+        Some(QUALITY_PRESETS[0].format.to_string()),
+    );
+    with_saved_custom.insert(
+        "quality.custom_format".to_string(),
+        Some(custom_expr.to_string()),
+    );
+    let parsed = parse_settings_form_state(&with_saved_custom);
+    assert_eq!(parsed.selected, QUALITY_PRESETS[0].format);
+    assert_eq!(parsed.custom_format, custom_expr);
+
+    // 4. 新規カスタム式保存時に quality.format と quality.custom_format の両方が書き込まれる
+    let mut saved = default_settings_form_state();
+    let mut form = saved.clone();
+    form.selected = CUSTOM_QUALITY.to_string();
+    form.custom_format = format!("  {custom_expr}  ");
+    let plan = build_save_plan(&saved, &form);
+    assert_eq!(plan.ops.len(), 2);
+    assert_eq!(plan.ops[0].db_key, "quality.format");
+    assert_eq!(plan.ops[0].write_value, custom_expr);
+    assert_eq!(plan.ops[1].db_key, "quality.custom_format");
+    assert_eq!(plan.ops[1].write_value, custom_expr);
+    for op in &plan.ops {
+        apply_committed_field(&mut saved, &op.committed);
+    }
+    assert_eq!(saved.selected, CUSTOM_QUALITY);
+    assert_eq!(saved.custom_format, custom_expr);
 }

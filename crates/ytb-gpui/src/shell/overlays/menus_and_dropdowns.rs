@@ -253,17 +253,212 @@ impl ShellView {
         dd: PlayDropdownState,
         viewport_width: f32,
         viewport_height: f32,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        if !self.cards.contains_key(&dd.instance_id) {
-            return None;
-        }
-        let width = match dd.kind {
-            PlayDropdownKind::Quality => 200.0,
-            PlayDropdownKind::Subtitle => 220.0,
-            PlayDropdownKind::AudioDevice => 260.0,
+        let entry = self.cards.get(&dd.instance_id)?;
+        let st = &entry.state;
+        let lang = self.lang;
+        let instance_id = dd.instance_id;
+        let entity = cx.entity().clone();
+
+        let (width, options) = match dd.kind {
+            PlayDropdownKind::Quality => {
+                let mut opts = Vec::with_capacity(crate::logic::format::QUALITY_PRESETS.len() + 1);
+                for preset in crate::logic::format::QUALITY_PRESETS {
+                    let fmt_str = preset.format.to_string();
+                    let active = st.format == preset.format;
+                    let e = entity.clone();
+                    opts.push(crate::components::dropdown::DropdownOption {
+                        label: crate::i18n::t(lang, preset.label_key).into(),
+                        selected: active,
+                        on_select: Box::new(move |_, _, cx| {
+                            let fmt = fmt_str.clone();
+                            e.update(cx, |this, cx| {
+                                this.close_play_dropdown(cx);
+                                this.send_player_action(
+                                    instance_id,
+                                    ytb_core::model::PlayerAction::Quality { format: fmt },
+                                    cx,
+                                );
+                            });
+                        }),
+                    });
+                }
+                let is_custom_active = !st.format.is_empty()
+                    && !crate::logic::format::QUALITY_PRESETS
+                        .iter()
+                        .any(|p| p.format == st.format);
+                if let Some(custom_fmt) = self.custom_quality_format.clone() {
+                    let e = entity.clone();
+                    opts.push(crate::components::dropdown::DropdownOption {
+                        label: crate::i18n::t(lang, "settings.quality.custom").into(),
+                        selected: is_custom_active,
+                        on_select: Box::new(move |_, _, cx| {
+                            let fmt = custom_fmt.clone();
+                            e.update(cx, |this, cx| {
+                                this.close_play_dropdown(cx);
+                                this.send_player_action(
+                                    instance_id,
+                                    ytb_core::model::PlayerAction::Quality { format: fmt },
+                                    cx,
+                                );
+                            });
+                        }),
+                    });
+                } else {
+                    let e = entity.clone();
+                    opts.push(crate::components::dropdown::DropdownOption {
+                        label: crate::i18n::t(lang, "player.quality.customConfigure").into(),
+                        selected: is_custom_active,
+                        on_select: Box::new(move |_, _, cx| {
+                            e.update(cx, |this, cx| {
+                                this.close_play_dropdown(cx);
+                                this.switch_tab_respecting_unsaved(NavTab::Settings, cx);
+                                cx.notify();
+                            });
+                        }),
+                    });
+                }
+                (210.0, opts)
+            }
+            PlayDropdownKind::Subtitle => {
+                let mut opts = Vec::with_capacity(st.sub_tracks.len() + 2);
+                {
+                    let e = entity.clone();
+                    opts.push(crate::components::dropdown::DropdownOption {
+                        label: crate::i18n::t(lang, "player.subtitle.off").into(),
+                        selected: st.sid == "no",
+                        on_select: Box::new(move |_, _, cx| {
+                            e.update(cx, |this, cx| {
+                                this.close_play_dropdown(cx);
+                                this.send_player_action(
+                                    instance_id,
+                                    ytb_core::model::PlayerAction::SubTrack { sid: "no".into() },
+                                    cx,
+                                );
+                            });
+                        }),
+                    });
+                }
+                {
+                    let e = entity.clone();
+                    opts.push(crate::components::dropdown::DropdownOption {
+                        label: crate::i18n::t(lang, "player.subtitle.auto").into(),
+                        selected: st.sid.is_empty() || st.sid == "auto",
+                        on_select: Box::new(move |_, _, cx| {
+                            e.update(cx, |this, cx| {
+                                this.close_play_dropdown(cx);
+                                this.send_player_action(
+                                    instance_id,
+                                    ytb_core::model::PlayerAction::SubTrack { sid: "auto".into() },
+                                    cx,
+                                );
+                            });
+                        }),
+                    });
+                }
+                for track in &st.sub_tracks {
+                    let sid_str = track.id.to_string();
+                    let active = st.sid == sid_str;
+                    let label = crate::logic::format::sub_track_label(track);
+                    let e = entity.clone();
+                    opts.push(crate::components::dropdown::DropdownOption {
+                        label: label.into(),
+                        selected: active,
+                        on_select: Box::new(move |_, _, cx| {
+                            let sid = sid_str.clone();
+                            e.update(cx, |this, cx| {
+                                this.close_play_dropdown(cx);
+                                this.send_player_action(
+                                    instance_id,
+                                    ytb_core::model::PlayerAction::SubTrack { sid },
+                                    cx,
+                                );
+                            });
+                        }),
+                    });
+                }
+                (220.0, opts)
+            }
+            PlayDropdownKind::AudioDevice => {
+                let current_audio = if st.audio_device.is_empty() {
+                    "auto"
+                } else {
+                    st.audio_device.as_str()
+                };
+                let mut opts = Vec::with_capacity(self.audio_devices.len() + 2);
+                let has_auto = self.audio_devices.iter().any(|d| d.name == "auto");
+                if !has_auto {
+                    let e = entity.clone();
+                    opts.push(crate::components::dropdown::DropdownOption {
+                        label: crate::i18n::t(lang, "player.audioDevice.auto").into(),
+                        selected: current_audio == "auto",
+                        on_select: Box::new(move |_, _, cx| {
+                            e.update(cx, |this, cx| {
+                                this.close_play_dropdown(cx);
+                                this.send_player_action(
+                                    instance_id,
+                                    ytb_core::model::PlayerAction::AudioDevice {
+                                        device: "auto".to_string(),
+                                    },
+                                    cx,
+                                );
+                            });
+                        }),
+                    });
+                }
+                for dev in &self.audio_devices {
+                    let active = current_audio == dev.name;
+                    let dev_name = dev.name.clone();
+                    let label = if dev.name == "auto" {
+                        crate::i18n::t(lang, "player.audioDevice.auto").to_string()
+                    } else if !dev.description.trim().is_empty() {
+                        dev.description.clone()
+                    } else {
+                        dev.name.clone()
+                    };
+                    let e = entity.clone();
+                    opts.push(crate::components::dropdown::DropdownOption {
+                        label: label.into(),
+                        selected: active,
+                        on_select: Box::new(move |_, _, cx| {
+                            let device = dev_name.clone();
+                            e.update(cx, |this, cx| {
+                                this.close_play_dropdown(cx);
+                                this.send_player_action(
+                                    instance_id,
+                                    ytb_core::model::PlayerAction::AudioDevice { device },
+                                    cx,
+                                );
+                            });
+                        }),
+                    });
+                }
+                let current_in_list = current_audio == "auto"
+                    || self.audio_devices.iter().any(|d| d.name == current_audio);
+                if !current_in_list {
+                    let current_name = current_audio.to_string();
+                    let e = entity.clone();
+                    opts.push(crate::components::dropdown::DropdownOption {
+                        label: current_name.clone().into(),
+                        selected: true,
+                        on_select: Box::new(move |_, _, cx| {
+                            let device = current_name.clone();
+                            e.update(cx, |this, cx| {
+                                this.close_play_dropdown(cx);
+                                this.send_player_action(
+                                    instance_id,
+                                    ytb_core::model::PlayerAction::AudioDevice { device },
+                                    cx,
+                                );
+                            });
+                        }),
+                    });
+                }
+                (280.0, opts)
+            }
         };
-        let options: Vec<crate::components::dropdown::DropdownOption> = Vec::new();
+
         Some(crate::components::dropdown::render_dropdown_overlay(
             "play-dropdown-overlay",
             dd.anchor_x,

@@ -497,6 +497,9 @@ pub struct ShellView {
     navigate_on_play: bool,
     navigate_on_play_event_seen: bool,
     navigate_on_play_req: u64,
+    custom_quality_format: Option<String>,
+    custom_quality_event_seen: bool,
+    custom_quality_req: u64,
     m6_bench: Option<M6BenchState>,
 
     // 通知トースト・セッション内通知履歴（上限 200 件）
@@ -1077,6 +1080,9 @@ impl ShellView {
             navigate_on_play: true,
             navigate_on_play_event_seen: false,
             navigate_on_play_req: 0,
+            custom_quality_format: None,
+            custom_quality_event_seen: false,
+            custom_quality_req: 0,
             m6_bench: init_m6_bench_state(isolated_perf),
             toasts: ToastQueue::new(5),
             notice_history: NoticeHistoryStore::default(),
@@ -1134,6 +1140,7 @@ impl ShellView {
                         view.refresh_bookmarks(cx);
                         view.refresh_shortcuts(cx);
                         view.refresh_navigate_on_play(cx);
+                        view.refresh_custom_quality_format(cx);
                         view.refresh_display_settings_after_lag(cx);
                         view.refresh_ytdlp_status(cx);
                         if view.active_tab == NavTab::Settings || !view.deps_list.is_empty() {
@@ -1172,6 +1179,7 @@ impl ShellView {
         // （遅延読込による settings://changed 上書き防止付き）
         view.init_shortcuts(cx);
         view.init_navigate_on_play(cx);
+        view.init_custom_quality_format(cx);
 
         // M6 計測時のタイムアウト安全弁（isolated_perf かつ YB_PERF_M6_ITEMS 指定時のみ）
         if let Some(m6) = &view.m6_bench {
