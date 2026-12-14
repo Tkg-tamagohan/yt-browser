@@ -1,6 +1,6 @@
 //! 最小自社ボタンコンポーネント（`Default` / `Primary` / `Selected` / `Danger` / `Ghost`、disabled 対応）。
 
-use gpui::{div, prelude::*, px, App, ClickEvent, ElementId, IntoElement, SharedString, Window};
+use gpui::{div, prelude::*, px, App, ClickEvent, Div, ElementId, SharedString, Stateful, Window};
 
 use crate::theme::Theme;
 
@@ -23,7 +23,7 @@ pub fn button(
     disabled: bool,
     theme: Theme,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
+) -> Stateful<Div> {
     let (bg, hover_bg, active_bg, fg, border) = match variant {
         ButtonVariant::Default => (
             theme.bg_button,

@@ -162,6 +162,12 @@ impl UiFontFamily {
     }
 }
 
+/// 独立ルートで描画されるツールチップ等から参照する UI フォント設定の共有グローバル。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UiFontGlobal(pub UiFontFamily);
+
+impl gpui::Global for UiFontGlobal {}
+
 /// `src/app.css` の色トークン一式。
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
