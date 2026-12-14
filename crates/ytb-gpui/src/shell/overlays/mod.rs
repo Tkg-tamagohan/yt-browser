@@ -35,6 +35,7 @@ impl ShellView {
         }
         if changed {
             self.modal_prev_focus = None;
+            self.mouse_down_prev_focus = None;
             self.clear_protected_thumbnail_keys();
             self.close_video_context_menu(cx);
             self.close_feed_dropdown(cx);

@@ -492,6 +492,7 @@ pub struct ShellView {
     update_modal_focus_state: UpdateModalFocusState,
     update_modal_focus_index: usize,
     modal_prev_focus: Option<overlays::ModalPrevFocus>,
+    mouse_down_prev_focus: Option<overlays::ModalPrevFocus>,
     confirm_unsaved: bool,
     ui_theme_req: u64,
     ui_density_req: u64,
@@ -1083,6 +1084,7 @@ impl ShellView {
             update_modal_focus_state: UpdateModalFocusState::default(),
             update_modal_focus_index: 0,
             modal_prev_focus: None,
+            mouse_down_prev_focus: None,
             confirm_unsaved,
             ui_theme_req: 0,
             ui_density_req: 0,
@@ -1819,6 +1821,7 @@ impl Render for ShellView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
+                    this.capture_mouse_down_prev_focus(window, cx);
                     window.blur(cx);
                     this.clear_all_text_input_marked_text(cx);
                     this.close_video_context_menu(cx);
@@ -1826,9 +1829,27 @@ impl Render for ShellView {
                     this.close_play_dropdown(cx);
                 }),
             )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|_this, _, window, cx| {
+                    let entity = cx.entity().clone();
+                    window.defer(cx, move |_window, cx| {
+                        entity.update(cx, |this, _cx| {
+                            this.mouse_down_prev_focus = None;
+                        });
+                    });
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _window, _cx| {
+                    this.mouse_down_prev_focus = None;
+                }),
+            )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, _, window, cx| {
+                    this.mouse_down_prev_focus = None;
                     window.blur(cx);
                     this.clear_all_text_input_marked_text(cx);
                     this.close_video_context_menu(cx);
@@ -1961,6 +1982,27 @@ impl Render for ShellView {
                 });
             },
         ));
+
+        if !self.is_settings_modal_open()
+            && !self.is_update_modal_open()
+            && !self.setup_open
+            && self.settings_leave_modal_focus.is_focused(window)
+        {
+            // 非同期の settings_save 完了等で /settings モーダルが閉じた後の残留フォーカスを解放する
+            let entity = cx.entity().clone();
+            window.defer(cx, move |window, cx| {
+                entity.update(cx, |this, cx| {
+                    if !this.is_settings_modal_open()
+                        && !this.is_update_modal_open()
+                        && !this.setup_open
+                        && this.settings_leave_modal_focus.is_focused(window)
+                    {
+                        window.blur(cx);
+                        this.clear_all_text_input_marked_text(cx);
+                    }
+                });
+            });
+        }
 
         if !self.is_update_modal_open()
             && !self.setup_open

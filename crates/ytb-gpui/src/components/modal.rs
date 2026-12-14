@@ -161,6 +161,48 @@ pub fn modal_overlay(
     )
 }
 
+/// 1 描画フレーム内で同期ディスパッチされる連続キー入力（`Tab` / `Shift+Tab` / `Enter` / `Space`）間で
+/// 最新のフォーカスインデックスと 1 回限り発火ガードを共有する状態。
+struct ModalFocusFrameState {
+    current_index: Cell<usize>,
+    action_disabled: Vec<bool>,
+    closable: bool,
+    activated: Cell<bool>,
+}
+
+impl ModalFocusFrameState {
+    fn new(initial_index: usize, action_disabled: Vec<bool>, closable: bool) -> Self {
+        Self {
+            current_index: Cell::new(initial_index),
+            action_disabled,
+            closable,
+            activated: Cell::new(false),
+        }
+    }
+
+    fn step(&self, forward: bool) -> Option<usize> {
+        let next = step_modal_focus(
+            self.current_index.get(),
+            &self.action_disabled,
+            self.closable,
+            forward,
+        )?;
+        self.current_index.set(next);
+        Some(next)
+    }
+
+    fn try_activate(&self) -> Option<ModalFocusSlot> {
+        if self.activated.replace(true) {
+            return None;
+        }
+        resolve_modal_focus(
+            self.current_index.get(),
+            &self.action_disabled,
+            self.closable,
+        )
+    }
+}
+
 /// 右上の閉じるボタン表示有無を切り替えられるモーダルオーバーレイ要素を生成する。
 ///
 /// 更新適用中や保存処理中など途中閉鎖を抑止したいモーダルでは `closable = false` を渡す。
@@ -184,20 +226,24 @@ pub fn modal_overlay_closable(
     let action_disabled: Vec<bool> = actions.iter().map(|action| action.disabled).collect();
     let active_slot = resolve_modal_focus(focused_index, &action_disabled, closable);
 
-    let activate_target: Option<ModalActionCb> = match active_slot {
-        Some(ModalFocusSlot::Action(idx)) => actions
-            .get(idx)
-            .filter(|action| !action.disabled)
-            .map(|action| action.on_activate.clone()),
-        Some(ModalFocusSlot::CloseButton) if closable => Some(on_close.clone()),
-        _ => None,
-    };
-    let activated_this_frame = Rc::new(Cell::new(false));
+    let frame_state = Rc::new(ModalFocusFrameState::new(
+        focused_index,
+        action_disabled,
+        closable,
+    ));
+    let action_callbacks: Rc<Vec<ModalActionCb>> = Rc::new(
+        actions
+            .iter()
+            .map(|action| action.on_activate.clone())
+            .collect(),
+    );
+    let close_cb_for_activate = on_close.clone();
 
-    let action_disabled_tab = action_disabled.clone();
+    let frame_state_tab = frame_state.clone();
     let on_focus_tab = on_focus_index_change.clone();
-    let action_disabled_shift_tab = action_disabled;
+    let frame_state_shift_tab = frame_state.clone();
     let on_focus_shift_tab = on_focus_index_change;
+    let frame_state_activate = frame_state;
 
     let mut header = div().flex().items_center().justify_between().gap_2().child(
         div()
@@ -287,29 +333,32 @@ pub fn modal_overlay_closable(
         .on_action(on_dismiss_action)
         .on_action(move |_: &TrapTab, window, cx| {
             // フォーカスがモーダル外へ抜けないようモーダル内スロットを順循環する
-            if let Some(next_idx) =
-                step_modal_focus(focused_index, &action_disabled_tab, closable, true)
-            {
+            if let Some(next_idx) = frame_state_tab.step(true) {
                 on_focus_tab(next_idx, window, cx);
             }
             window.focus(&focus_for_trap, cx);
         })
         .on_action(move |_: &TrapShiftTab, window, cx| {
             // モーダル内スロットを逆循環する
-            if let Some(next_idx) =
-                step_modal_focus(focused_index, &action_disabled_shift_tab, closable, false)
-            {
+            if let Some(next_idx) = frame_state_shift_tab.step(false) {
                 on_focus_shift_tab(next_idx, window, cx);
             }
             window.focus(&focus_for_shift_trap, cx);
         })
         .on_action(move |_: &ActivateModalFocus, window, cx| {
-            // キーリピート等による同一描画フレーム内の二重発火を遮断する
-            if activated_this_frame.replace(true) {
-                return;
-            }
-            if let Some(cb) = &activate_target {
-                cb(window, cx);
+            // 同一描画フレーム内の連続移動（Tab/Shift+Tab）結果を反映した最新スロットを 1 回だけ確定する
+            if let Some(slot) = frame_state_activate.try_activate() {
+                match slot {
+                    ModalFocusSlot::Action(idx) => {
+                        if let Some(cb) = action_callbacks.get(idx) {
+                            cb(window, cx);
+                        }
+                    }
+                    ModalFocusSlot::CloseButton if closable => {
+                        close_cb_for_activate(window, cx);
+                    }
+                    ModalFocusSlot::CloseButton => {}
+                }
             }
         })
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -468,5 +517,39 @@ mod tests {
                 "{name} trailing slot must resolve CloseButton"
             );
         }
+    }
+
+    /// MODAL-06: 同一描画フレーム内の連続キー入力（`Shift+Tab -> Enter`、`Tab -> Tab -> Enter`、二重 `Enter`）で
+    /// 最新の移動先スロットが 1 回だけ解決され、移動前の破壊的操作が誤発火しない。
+    #[test]
+    fn modal_06_same_frame_rapid_key_rollover_activates_latest_slot_once() {
+        // Danger ボタン（index 1）から Shift+Tab -> Enter を同一フレーム内で行うと index 0（安全側）が確定し、2 回目は抑止される
+        let rollover_cancel = ModalFocusFrameState::new(1, vec![false, false], true);
+        assert_eq!(rollover_cancel.step(false), Some(0));
+        assert_eq!(
+            rollover_cancel.try_activate(),
+            Some(ModalFocusSlot::Action(0))
+        );
+        assert_eq!(rollover_cancel.try_activate(), None);
+
+        // 3 ボタン構成で同一フレーム内に Tab -> Tab -> Enter すると 2 段進んだ index 2 が確定する
+        let double_tab = ModalFocusFrameState::new(0, vec![false, false, false], true);
+        assert_eq!(double_tab.step(true), Some(1));
+        assert_eq!(double_tab.step(true), Some(2));
+        assert_eq!(double_tab.try_activate(), Some(ModalFocusSlot::Action(2)));
+        assert_eq!(double_tab.try_activate(), None);
+
+        // 無効アクションをスキップして CloseButton へ進み、同一フレーム内で確定できる
+        let skip_to_close = ModalFocusFrameState::new(0, vec![false, true], true);
+        assert_eq!(skip_to_close.step(true), Some(2));
+        assert_eq!(
+            skip_to_close.try_activate(),
+            Some(ModalFocusSlot::CloseButton)
+        );
+
+        // 有効 0 件では step / try_activate とも None
+        let disabled_all = ModalFocusFrameState::new(0, vec![true, true], false);
+        assert_eq!(disabled_all.step(true), None);
+        assert_eq!(disabled_all.try_activate(), None);
     }
 }
