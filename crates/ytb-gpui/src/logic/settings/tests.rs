@@ -1013,3 +1013,46 @@ fn st_25_settings_effective_width_and_sidebar_breakpoint() {
     assert_eq!(settings_effective_width(200.0, true), 0.0);
     assert!(!settings_use_sidebar_layout(200.0, true));
 }
+
+/// ST-26: 差分展開後に手動復元またはスキップ保存で変更 0 件へ戻った際、`diff_expanded` が `false` へ正規化され再編集時に自動展開されないことを検証する。
+#[test]
+fn st_26_reconcile_settings_diff_expanded_resets_when_changes_empty() {
+    let saved = default_settings_form_state();
+    let mut form = saved.clone();
+
+    // 1. 変更 → 差分展開 → 手動で保存済み値へ戻す → 再編集しても自動展開しない
+    form.navigate_on_play = !saved.navigate_on_play;
+    let has_changes_after_edit =
+        !diff_settings_form_state(&saved, &form, Language::Ja, &[]).is_empty();
+    assert!(has_changes_after_edit);
+    let mut diff_expanded = reconcile_settings_diff_expanded(true, has_changes_after_edit);
+    assert!(diff_expanded);
+
+    form.navigate_on_play = saved.navigate_on_play;
+    let has_changes_after_revert =
+        !diff_settings_form_state(&saved, &form, Language::Ja, &[]).is_empty();
+    assert!(!has_changes_after_revert);
+    diff_expanded = reconcile_settings_diff_expanded(diff_expanded, has_changes_after_revert);
+    assert!(!diff_expanded);
+
+    form.navigate_on_play = !saved.navigate_on_play;
+    let has_changes_after_reedit =
+        !diff_settings_form_state(&saved, &form, Language::Ja, &[]).is_empty();
+    assert!(has_changes_after_reedit);
+    diff_expanded = reconcile_settings_diff_expanded(diff_expanded, has_changes_after_reedit);
+    assert!(!diff_expanded);
+
+    // 2. スキップ保存経路（空の CUSTOM_QUALITY を選択して保存計画作成 → 巻き戻し後に差分 0 件）
+    let mut skipped_form = saved.clone();
+    skipped_form.selected = CUSTOM_QUALITY.to_string();
+    skipped_form.custom_format.clear();
+    let skipped_diff = diff_settings_form_state(&saved, &skipped_form, Language::Ja, &[]);
+    assert!(!skipped_diff.is_empty());
+    let plan = build_save_plan(&saved, &skipped_form);
+    assert!(plan.quality_skipped);
+    assert!(plan.ops.is_empty());
+    skipped_form.selected = saved.selected.clone();
+    skipped_form.custom_format = saved.custom_format.clone();
+    assert!(diff_settings_form_state(&saved, &skipped_form, Language::Ja, &[]).is_empty());
+    assert!(!reconcile_settings_diff_expanded(true, false));
+}

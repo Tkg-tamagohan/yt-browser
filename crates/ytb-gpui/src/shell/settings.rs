@@ -13,8 +13,8 @@ use crate::components::toast::ToastKind;
 use crate::i18n::{t, t_fmt};
 use crate::logic::settings::{
     apply_committed_field, build_save_plan, can_edit_or_save_settings, effective_quality_format,
-    parse_settings_form_state, resolve_quality_to_apply, select_quality_apply_targets,
-    should_confirm_unsaved_leave, CommittedField, SETTING_KEYS,
+    parse_settings_form_state, reconcile_settings_diff_expanded, resolve_quality_to_apply,
+    select_quality_apply_targets, should_confirm_unsaved_leave, CommittedField, SETTING_KEYS,
 };
 use crate::logic::settings_mgmt::should_continue_settings_save;
 use crate::pages::settings::{render_settings_page, render_unsaved_leave_modal, SettingsCallbacks};
@@ -139,6 +139,16 @@ impl ShellView {
     /// `/settings` に未保存変更があるか判定する（未初期化時は常に false）。
     pub(super) fn settings_has_unsaved_changes(&self) -> bool {
         self.settings.initialized && !self.settings.changes(self.lang).is_empty()
+    }
+
+    /// 未保存変更が 0 件へ戻った際に差分展開フラグを閉鎖へ正規化する。
+    pub(super) fn sync_settings_diff_expanded(&mut self) {
+        if self.settings.diff_expanded {
+            self.settings.diff_expanded = reconcile_settings_diff_expanded(
+                self.settings.diff_expanded,
+                self.settings_has_unsaved_changes(),
+            );
+        }
     }
 
     /// ナビゲーションバーからのタブ切替要求（未保存離脱確認モーダル対応）。
@@ -348,6 +358,7 @@ impl ShellView {
 
         // 書き込むべき有効キーも未適用画質の再試行も無い場合
         if plan.ops.is_empty() && pending_retry_q.is_none() {
+            self.sync_settings_diff_expanded();
             if !had_error {
                 let msg = if plan.quality_skipped {
                     t(self.lang, "settings.savedQualitySkipped").to_string()
@@ -564,9 +575,7 @@ impl ShellView {
 
             let _ = this.update(cx, |view, cx| {
                 view.settings.saving = false;
-                if !view.settings_has_unsaved_changes() {
-                    view.settings.diff_expanded = false;
-                }
+                view.sync_settings_diff_expanded();
                 if view.settings.initialized
                     && !view.settings.loading
                     && !view.settings.mgmt.ops_busy.is_active()
@@ -702,13 +711,19 @@ impl ShellView {
         let mk_unit = |f: fn(&mut ShellView, &mut Window, &mut Context<ShellView>)| {
             let e = e.clone();
             Rc::new(move |win: &mut Window, cx: &mut gpui::App| {
-                e.update(cx, |this, cx| f(this, win, cx));
+                e.update(cx, |this, cx| {
+                    f(this, win, cx);
+                    this.sync_settings_diff_expanded();
+                });
             })
         };
         let mk_str = |f: fn(&mut ShellView, String, &mut Context<ShellView>)| {
             let e = e.clone();
             Rc::new(move |val: String, _: &mut Window, cx: &mut gpui::App| {
-                e.update(cx, |this, cx| f(this, val, cx));
+                e.update(cx, |this, cx| {
+                    f(this, val, cx);
+                    this.sync_settings_diff_expanded();
+                });
             })
         };
         let e_cat = e.clone();
@@ -728,6 +743,7 @@ impl ShellView {
                         return;
                     }
                     this.settings.active_category = category;
+                    this.settings.sections_scroll_handle = gpui::ScrollHandle::new();
                     let filter_focused = this
                         .settings
                         .filter_input
@@ -799,6 +815,7 @@ impl ShellView {
             on_select_sponsor_action: Rc::new(move |cat, act, _, cx| {
                 e_sponsor.update(cx, |this, cx| {
                     this.settings.form.sponsor_actions.insert(cat, act);
+                    this.sync_settings_diff_expanded();
                     cx.notify();
                 });
             }),

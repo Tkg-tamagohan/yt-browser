@@ -332,6 +332,12 @@ impl ShellView {
                         on_select: Box::new(move |_, _, cx| {
                             e.update(cx, |this, cx| {
                                 this.close_play_dropdown(cx);
+                                this.settings.filter_query.clear();
+                                this.settings.active_category = None;
+                                this.settings.sections_scroll_handle = gpui::ScrollHandle::new();
+                                this.settings
+                                    .filter_input
+                                    .update(cx, |i, cx| i.set_text("", cx));
                                 this.switch_tab_respecting_unsaved(NavTab::Settings, cx);
                                 cx.notify();
                             });
