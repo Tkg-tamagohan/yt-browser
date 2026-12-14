@@ -45,7 +45,7 @@ description: yt-browser の scripts/check_consistency.py を拡張・修正す�
 
 `.agents/invariants.json` へ質問エントリを追加または改訂するときは、`C-08 (dev-assets)` の構造・閾値・`EXCEPT` 整合検査を通したうえで、次の 4 点を確認する。
 
-1. **`EXCEPT '-' lines` の三者記載**: `NOT removed '-' lines` 等の削除行除外を書く場合は、保護対象ガードの単独削除（`-U3` 含む）を見落とさないよう、`EXCEPT '-' lines` による削除例外を `instructions`・`criteria.true_description`・`criteria.false_description` の三者へ一致させて記載する。
+1. **`EXCEPT '-' lines` の整合記載**: `NOT removed '-' lines` や `ignoring removed '-' lines` 等の削除行除外を書く場合は、保護対象ガードの単独削除（`-U3` 含む）を見落とさないよう、`instructions` と `criteria.true_description` の双方に `EXCEPT '-' lines`（または `except '-' deletions`）による削除例外を一致させて記載し、`criteria.false_description` には矛盾する無条件の削除行除外を書かない（言及する場合は `EXCEPT` 句に従う旨を明記する）。
 2. **同一ファイル内の未変更遠隔ハンク除外**: 除外範囲に未変更別ファイルだけでなく同一ファイル内の未変更遠隔関数・ハンク（`untouched distant functions/hunks in the same file`）を三者で明記する。
 3. **`path_globs` 横断照合と実在関数名確認**: `path_globs` が一致する全ファイルを `rg` で横断検索し、同名別層ラッパーと対象メソッドの同期・非同期呼び出し元を洗い出したうえで、許容リストへ記載する関数名が実コードに存在することを確認する。
 4. **合成差分による陽性・陰性検証**: `-U15` の標準差分に加え、代表的な保護ガードの単独削除（`-U3`）での陽性判定、および同一ファイル遠隔ハンクや同名別層ラッパー変更での陰性判定を検証する。

@@ -137,11 +137,20 @@ AGENTS_MD_FORBIDDEN_PHRASES: tuple[str, ...] = (
     "ハンクに対してのみ評価",
 )
 INVARIANT_ENTRY_WARN_CHARS = 12_000
+DEFAULT_INVARIANT_THRESHOLD = 0.70
+DEFAULT_INVARIANT_WARN_THRESHOLD = 0.40
 _INVARIANT_NOT_REMOVED_RE = re.compile(
-    r"NOT\s+(?:removed\s+)?'-'\s+lines|ignoring\s+removed\s+'-'\s+lines",
+    r"(?:NOT|ignoring)\s+(?:removed\s+)?'-'\s+lines",
     re.IGNORECASE,
 )
-_INVARIANT_EXCEPT_RE = re.compile(r"\bexcept\b", re.IGNORECASE)
+_INVARIANT_EXCEPT_RE = re.compile(
+    r"\bexcept\b(?:\s+for)?\s+'-'\s+(?:lines|deletions)",
+    re.IGNORECASE,
+)
+_INVARIANT_FALSE_DESC_EXCEPT_RE = re.compile(
+    r"\bexcept\b(?:\s+for)?\s+'-'\s+(?:lines|deletions)|per\s+the\s+EXCEPT\s+clause",
+    re.IGNORECASE,
+)
 # 既存キーのうち `NOT removed '-' lines` を書きつつ両側 `EXCEPT` 未記載のベースライン集合（#469）。
 # 既存キー改訂時に両側 `EXCEPT` が揃った場合は WARN で整理を促す。
 LEGACY_NO_EXCEPT_INVARIANT_KEYS: frozenset[str] = frozenset(
@@ -428,6 +437,7 @@ def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
 
                     criteria = q_entry.get("criteria")
                     true_desc_str = ""
+                    false_desc_str = ""
                     if not isinstance(criteria, dict):
                         f.error(f".agents/invariants.json: `{q_name}` の criteria が欠落または不正")
                     else:
@@ -443,17 +453,22 @@ def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
                             f.error(
                                 f".agents/invariants.json: `{q_name}` の criteria.false_description が空または不正"
                             )
+                        else:
+                            false_desc_str = false_desc
 
                     has_threshold = "threshold" in q_entry
                     has_warn_threshold = "warn_threshold" in q_entry
                     threshold_val: float | None = None
                     warn_threshold_val: float | None = None
+                    threshold_invalid = False
+                    warn_invalid = False
                     if has_threshold:
                         raw_threshold = q_entry["threshold"]
                         if not _is_valid_threshold_number(raw_threshold):
                             f.error(
                                 f".agents/invariants.json: `{q_name}` の threshold が有効な数値ではない"
                             )
+                            threshold_invalid = True
                         else:
                             threshold_val = float(raw_threshold)
                             if not (0.0 < threshold_val <= 1.0):
@@ -461,12 +476,14 @@ def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
                                     f".agents/invariants.json: `{q_name}` の threshold={threshold_val} が"
                                     "有効範囲 (0.0, 1.0] 外"
                                 )
+                                threshold_invalid = True
                     if has_warn_threshold:
                         raw_warn = q_entry["warn_threshold"]
                         if not _is_valid_threshold_number(raw_warn):
                             f.error(
                                 f".agents/invariants.json: `{q_name}` の warn_threshold が有効な数値ではない"
                             )
+                            warn_invalid = True
                         else:
                             warn_threshold_val = float(raw_warn)
                             if not (0.0 < warn_threshold_val < 1.0):
@@ -474,15 +491,27 @@ def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
                                     f".agents/invariants.json: `{q_name}` の warn_threshold={warn_threshold_val} が"
                                     "有効範囲 (0.0, 1.0) 外"
                                 )
+                                warn_invalid = True
                     if (
-                        threshold_val is not None
-                        and warn_threshold_val is not None
-                        and not (warn_threshold_val < threshold_val)
+                        not threshold_invalid
+                        and not warn_invalid
+                        and (has_threshold or has_warn_threshold)
                     ):
-                        f.error(
-                            f".agents/invariants.json: `{q_name}` は 0.0 < warn_threshold < threshold <= 1.0 "
-                            f"を満たす必要がある（warn_threshold={warn_threshold_val}, threshold={threshold_val}）"
+                        eff_threshold = (
+                            threshold_val
+                            if threshold_val is not None
+                            else DEFAULT_INVARIANT_THRESHOLD
                         )
+                        eff_warn = (
+                            warn_threshold_val
+                            if warn_threshold_val is not None
+                            else DEFAULT_INVARIANT_WARN_THRESHOLD
+                        )
+                        if not (eff_warn < eff_threshold):
+                            f.error(
+                                f".agents/invariants.json: `{q_name}` は 0.0 < warn_threshold < threshold <= 1.0 "
+                                f"を満たす必要がある（実効 warn_threshold={eff_warn}, threshold={eff_threshold}）"
+                            )
 
                     if instructions_str and true_desc_str and (
                         _INVARIANT_NOT_REMOVED_RE.search(instructions_str)
@@ -501,6 +530,15 @@ def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
                                 f".agents/invariants.json: `{q_name}` は両側 EXCEPT を備えたため "
                                 "LEGACY_NO_EXCEPT_INVARIANT_KEYS から除外可能"
                             )
+                    if (
+                        false_desc_str
+                        and _INVARIANT_NOT_REMOVED_RE.search(false_desc_str)
+                        and not _INVARIANT_FALSE_DESC_EXCEPT_RE.search(false_desc_str)
+                    ):
+                        f.error(
+                            f".agents/invariants.json: `{q_name}` の criteria.false_description に "
+                            "EXCEPT 削除例外を伴わない削除行除外がある"
+                        )
 
                     globs = q_entry.get("path_globs")
                     if not isinstance(globs, list) or not globs:

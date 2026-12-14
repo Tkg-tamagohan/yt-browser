@@ -644,6 +644,133 @@ fn db_bad_01_without_attr() {}
                 "有効範囲 (0.0, 1.0) 外",
             ),
             (
+                "invariants_not_removed_generic_except_bypass",
+                {
+                    ".agents/invariants.json": json.dumps(
+                        {
+                            "questions": {
+                                "new_rule": {
+                                    "instructions": (
+                                        "Evaluate ONLY added '+' lines (NOT removed '-' lines). "
+                                        "Must not call reopen_input except in Seek retry."
+                                    ),
+                                    "criteria": {
+                                        "true_description": (
+                                            "Added '+' lines (NOT removed '-' lines) violate guard, "
+                                            "except allowed path."
+                                        ),
+                                        "false_description": "No violation.",
+                                    },
+                                    "threshold": 0.7,
+                                    "warn_threshold": 0.4,
+                                    "path_globs": ["scripts/*.py"],
+                                }
+                            }
+                        }
+                    )
+                    + "\n"
+                },
+                "双方に EXCEPT 削除例外が揃っていない",
+            ),
+            (
+                "invariants_ignoring_short_form_without_except",
+                {
+                    ".agents/invariants.json": json.dumps(
+                        {
+                            "questions": {
+                                "new_rule": {
+                                    "instructions": "Evaluate '+' lines (ignoring '-' lines).",
+                                    "criteria": {
+                                        "true_description": "Added '+' lines (ignoring '-' lines) break guard.",
+                                        "false_description": "No violation.",
+                                    },
+                                    "threshold": 0.7,
+                                    "warn_threshold": 0.4,
+                                    "path_globs": ["scripts/*.py"],
+                                }
+                            }
+                        }
+                    )
+                    + "\n"
+                },
+                "双方に EXCEPT 削除例外が揃っていない",
+            ),
+            (
+                "invariants_false_description_not_removed_without_except",
+                {
+                    ".agents/invariants.json": json.dumps(
+                        {
+                            "questions": {
+                                "new_rule": {
+                                    "instructions": (
+                                        "Evaluate ONLY added '+' lines (NOT removed '-' lines, "
+                                        "EXCEPT '-' lines deleting guard)."
+                                    ),
+                                    "criteria": {
+                                        "true_description": (
+                                            "Added '+' lines (ignoring removed '-' lines, "
+                                            "except '-' deletions of guard) break guard."
+                                        ),
+                                        "false_description": (
+                                            "Added '+' lines (NOT removed '-' lines) preserve guard."
+                                        ),
+                                    },
+                                    "threshold": 0.7,
+                                    "warn_threshold": 0.4,
+                                    "path_globs": ["scripts/*.py"],
+                                }
+                            }
+                        }
+                    )
+                    + "\n"
+                },
+                "criteria.false_description に EXCEPT 削除例外を伴わない削除行除外がある",
+            ),
+            (
+                "invariants_threshold_only_below_default_warn",
+                {
+                    ".agents/invariants.json": json.dumps(
+                        {
+                            "questions": {
+                                "bad_rule": {
+                                    "instructions": "Check added lines.",
+                                    "criteria": {
+                                        "true_description": "Violation.",
+                                        "false_description": "No violation.",
+                                    },
+                                    "threshold": 0.3,
+                                    "path_globs": ["scripts/*.py"],
+                                }
+                            }
+                        }
+                    )
+                    + "\n"
+                },
+                "実効 warn_threshold=0.4, threshold=0.3",
+            ),
+            (
+                "invariants_warn_only_above_default_threshold",
+                {
+                    ".agents/invariants.json": json.dumps(
+                        {
+                            "questions": {
+                                "bad_rule": {
+                                    "instructions": "Check added lines.",
+                                    "criteria": {
+                                        "true_description": "Violation.",
+                                        "false_description": "No violation.",
+                                    },
+                                    "warn_threshold": 0.8,
+                                    "path_globs": ["scripts/*.py"],
+                                }
+                            }
+                        }
+                    )
+                    + "\n"
+                },
+                "実効 warn_threshold=0.8, threshold=0.7",
+            ),
+            (
                 "agents_md_exceeds_max_bytes",
                 {
                     "AGENTS.md": "# AGENTS.md\n\n"
@@ -819,7 +946,7 @@ fn db_bad_01_without_attr() {}
             res = cdc.check_dev_assets_and_invariants(root)
             self.assertEqual(res.worst(), cdc.OK, res.items)
 
-        # ベースライン対象キーで EXCEPT 未記載は既存互換として OK
+        # ベースライン対象キーで一般語 except のみ（削除例外句なし）は既存互換として OK（誤 WARN しない）
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             write_valid_fixture(root)
@@ -829,9 +956,15 @@ fn db_bad_01_without_attr() {}
                     {
                         "questions": {
                             "mpv_wheel_stepping_guards": {
-                                "instructions": "Evaluate ONLY added '+' lines (NOT removed '-' lines).",
+                                "instructions": (
+                                    "Evaluate ONLY added '+' lines (NOT removed '-' lines), "
+                                    "except allowed caller."
+                                ),
                                 "criteria": {
-                                    "true_description": "Added '+' lines violate guard, except allowed path.",
+                                    "true_description": (
+                                        "Added '+' lines (ignoring removed '-' lines except for '-' deletions) "
+                                        "violate guard."
+                                    ),
                                     "false_description": "No violation.",
                                 },
                                 "threshold": 0.7,
