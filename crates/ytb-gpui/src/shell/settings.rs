@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use gpui::{Context, IntoElement, Window};
+use gpui::{Context, Focusable, IntoElement, Window};
 use ytb_core::mpv::MpvError;
 use ytb_core::workflow;
 
@@ -81,6 +81,7 @@ impl ShellView {
                         view.settings.ytapi_status = Some(ytapi_status);
                         view.settings.form = parsed.clone();
                         view.settings.saved_snapshot = parsed;
+                        view.settings.diff_expanded = false;
                         view.settings.sync_inputs_from_form(cx);
                         if !view.settings.saving
                             && !view.settings.mgmt.ops_busy.is_active()
@@ -230,6 +231,7 @@ impl ShellView {
             return;
         }
         self.settings.form = self.settings.saved_snapshot.clone();
+        self.settings.diff_expanded = false;
         self.settings.invalidate_ytapi_test();
         self.settings.sync_inputs_from_form(cx);
         cx.notify();
@@ -269,6 +271,7 @@ impl ShellView {
         window.blur(cx);
         self.clear_all_text_input_marked_text(cx);
         self.settings.form = self.settings.saved_snapshot.clone();
+        self.settings.diff_expanded = false;
         self.settings.invalidate_ytapi_test();
         self.settings.sync_inputs_from_form(cx);
         self.switch_tab(target, cx);
@@ -561,6 +564,9 @@ impl ShellView {
 
             let _ = this.update(cx, |view, cx| {
                 view.settings.saving = false;
+                if !view.settings_has_unsaved_changes() {
+                    view.settings.diff_expanded = false;
+                }
                 if view.settings.initialized
                     && !view.settings.loading
                     && !view.settings.mgmt.ops_busy.is_active()
@@ -687,7 +693,11 @@ impl ShellView {
     }
 
     /// `/settings` タブ本体を描画する。
-    pub(super) fn render_settings_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_settings_tab(
+        &self,
+        viewport_width: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let e = cx.entity().clone();
         let mk_unit = |f: fn(&mut ShellView, &mut Window, &mut Context<ShellView>)| {
             let e = e.clone();
@@ -701,6 +711,7 @@ impl ShellView {
                 e.update(cx, |this, cx| f(this, val, cx));
             })
         };
+        let e_cat = e.clone();
         let e_sponsor = e.clone();
 
         let cb = SettingsCallbacks {
@@ -709,6 +720,32 @@ impl ShellView {
                 this.settings
                     .filter_input
                     .update(cx, |i, cx| i.set_text("", cx));
+                cx.notify();
+            }),
+            on_select_category: Rc::new(move |category, win, cx| {
+                e_cat.update(cx, |this, cx| {
+                    if this.settings.active_category == category {
+                        return;
+                    }
+                    this.settings.active_category = category;
+                    let filter_focused = this
+                        .settings
+                        .filter_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(win);
+                    if !filter_focused {
+                        this.blur_any_focused_text_input(win, cx);
+                    }
+                    cx.notify();
+                });
+            }),
+            on_toggle_diff_expanded: mk_unit(|this, _, cx| {
+                if this.settings_has_unsaved_changes() {
+                    this.settings.diff_expanded = !this.settings.diff_expanded;
+                } else {
+                    this.settings.diff_expanded = false;
+                }
                 cx.notify();
             }),
             on_reload: mk_unit(|this, _, cx| this.settings_load_all(cx)),
@@ -859,6 +896,8 @@ impl ShellView {
             self.tz_offset_minutes,
             self.app_update.checking,
             self.app_update.installing,
+            viewport_width,
+            self.queue_store.panel_open,
             self.theme,
             self.density,
             self.lang,

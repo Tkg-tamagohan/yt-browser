@@ -794,3 +794,222 @@ fn st_16_quality_custom_format_persistence_and_backcompat() {
         .iter()
         .any(|op| op.db_key == "quality.custom_format" && op.write_value == custom_expr));
 }
+
+/// ST-22: `SETTINGS_SECTION_DEFS` 全 20 節が 5 大分類へ重複・漏れなく割り当てられる不変テスト。
+#[test]
+fn st_22_settings_category_partition_covers_all_20_sections() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    assert_eq!(SETTINGS_SECTION_DEFS.len(), 20);
+    assert_eq!(SettingsCategory::ALL.len(), 5);
+
+    let mut seen_ids = BTreeSet::new();
+    let mut by_category: BTreeMap<SettingsCategory, Vec<SettingsSectionId>> = BTreeMap::new();
+    for def in SETTINGS_SECTION_DEFS {
+        assert!(
+            seen_ids.insert(def.id),
+            "duplicate section id in SETTINGS_SECTION_DEFS: {:?}",
+            def.id
+        );
+        by_category
+            .entry(def.id.category())
+            .or_default()
+            .push(def.id);
+    }
+
+    assert_eq!(seen_ids.len(), 20);
+    assert_eq!(
+        by_category
+            .get(&SettingsCategory::Playback)
+            .map(Vec::as_slice),
+        Some(
+            &[
+                SettingsSectionId::Quality,
+                SettingsSectionId::Wheel,
+                SettingsSectionId::Player,
+                SettingsSectionId::Window,
+                SettingsSectionId::Hdr,
+                SettingsSectionId::Sponsor,
+            ][..]
+        )
+    );
+    assert_eq!(
+        by_category
+            .get(&SettingsCategory::FeedAndLive)
+            .map(Vec::as_slice),
+        Some(
+            &[
+                SettingsSectionId::Feed,
+                SettingsSectionId::Categories,
+                SettingsSectionId::LiveWait,
+            ][..]
+        )
+    );
+    assert_eq!(
+        by_category
+            .get(&SettingsCategory::DisplayAndControls)
+            .map(Vec::as_slice),
+        Some(
+            &[
+                SettingsSectionId::Shortcuts,
+                SettingsSectionId::ChatPopup,
+                SettingsSectionId::Ui,
+            ][..]
+        )
+    );
+    assert_eq!(
+        by_category
+            .get(&SettingsCategory::Filters)
+            .map(Vec::as_slice),
+        Some(
+            &[
+                SettingsSectionId::Blocked,
+                SettingsSectionId::Filters,
+                SettingsSectionId::NgUsers,
+            ][..]
+        )
+    );
+    assert_eq!(
+        by_category
+            .get(&SettingsCategory::DepsAndData)
+            .map(Vec::as_slice),
+        Some(
+            &[
+                SettingsSectionId::Deps,
+                SettingsSectionId::Diag,
+                SettingsSectionId::Ops,
+                SettingsSectionId::Notices,
+                SettingsSectionId::Update,
+            ][..]
+        )
+    );
+
+    let total: usize = SettingsCategory::ALL
+        .iter()
+        .map(|cat| by_category.get(cat).map_or(0, Vec::len))
+        .sum();
+    assert_eq!(total, 20);
+
+    for cat in SettingsCategory::ALL {
+        let key = cat.label_key();
+        assert_ne!(crate::i18n::t(Language::Ja, key), key);
+        assert_ne!(crate::i18n::t(Language::En, key), key);
+    }
+}
+
+/// ST-23: `filter_section_ids_with_category` のカテゴリ単独・AND 結合・全横断検索を検証する。
+#[test]
+fn st_23_filter_section_ids_with_category_and_query() {
+    assert_eq!(
+        filter_section_ids_with_category(None, "", Language::Ja).len(),
+        20
+    );
+    assert_eq!(
+        filter_section_ids_with_category(Some(SettingsCategory::Playback), "", Language::Ja).len(),
+        6
+    );
+    assert_eq!(
+        filter_section_ids_with_category(Some(SettingsCategory::FeedAndLive), "", Language::En)
+            .len(),
+        3
+    );
+    assert_eq!(
+        filter_section_ids_with_category(
+            Some(SettingsCategory::DisplayAndControls),
+            "",
+            Language::Ja
+        )
+        .len(),
+        3
+    );
+    assert_eq!(
+        filter_section_ids_with_category(Some(SettingsCategory::Filters), "", Language::Ja).len(),
+        3
+    );
+    assert_eq!(
+        filter_section_ids_with_category(Some(SettingsCategory::DepsAndData), "", Language::Ja)
+            .len(),
+        5
+    );
+
+    // カテゴリ内一致（AND 結合）
+    let playback_quality =
+        filter_section_ids_with_category(Some(SettingsCategory::Playback), "画質", Language::Ja);
+    assert!(playback_quality.contains(&SettingsSectionId::Quality));
+    assert!(playback_quality
+        .iter()
+        .all(|id| id.category() == SettingsCategory::Playback));
+
+    // 他カテゴリの語句は AND 結合で除外される
+    let deps_quality =
+        filter_section_ids_with_category(Some(SettingsCategory::DepsAndData), "画質", Language::Ja);
+    assert!(deps_quality.is_empty());
+
+    // None（すべて）なら全横断検索
+    let all_quality = filter_section_ids_with_category(None, "画質", Language::Ja);
+    assert!(all_quality.contains(&SettingsSectionId::Quality));
+
+    let deps_deno =
+        filter_section_ids_with_category(Some(SettingsCategory::DepsAndData), "deno", Language::Ja);
+    assert_eq!(deps_deno.len(), 1);
+    assert!(deps_deno.contains(&SettingsSectionId::Diag));
+
+    let ui_font = filter_section_ids_with_category(
+        Some(SettingsCategory::DisplayAndControls),
+        "ui.font_family",
+        Language::En,
+    );
+    assert_eq!(ui_font.len(), 1);
+    assert!(ui_font.contains(&SettingsSectionId::Ui));
+}
+
+/// ST-24: `should_show_search_all_categories_action` の 0 件リセット導線表示条件を検証する。
+#[test]
+fn st_24_should_show_search_all_categories_action_conditions() {
+    assert!(should_show_search_all_categories_action(
+        Some(SettingsCategory::Playback),
+        "deno",
+        0
+    ));
+    assert!(!should_show_search_all_categories_action(
+        Some(SettingsCategory::Playback),
+        "deno",
+        1
+    ));
+    assert!(!should_show_search_all_categories_action(
+        Some(SettingsCategory::Playback),
+        "",
+        0
+    ));
+    assert!(!should_show_search_all_categories_action(
+        Some(SettingsCategory::Playback),
+        "   ",
+        0
+    ));
+    assert!(!should_show_search_all_categories_action(None, "deno", 0));
+    assert!(!should_show_search_all_categories_action(None, "", 0));
+}
+
+/// ST-25: `settings_effective_width` と `settings_use_sidebar_layout` の `840px` 境界を検証する。
+#[test]
+fn st_25_settings_effective_width_and_sidebar_breakpoint() {
+    // QueuePanel 閉
+    assert_eq!(settings_effective_width(839.0, false), 839.0);
+    assert!(!settings_use_sidebar_layout(839.0, false));
+    assert_eq!(settings_effective_width(840.0, false), 840.0);
+    assert!(settings_use_sidebar_layout(840.0, false));
+    assert_eq!(settings_effective_width(600.0, false), 600.0);
+    assert!(!settings_use_sidebar_layout(600.0, false));
+    assert_eq!(settings_effective_width(-10.0, false), 0.0);
+    assert!(!settings_use_sidebar_layout(-10.0, false));
+
+    // QueuePanel 開（340px 差し引き）
+    assert_eq!(settings_effective_width(1179.0, true), 839.0);
+    assert!(!settings_use_sidebar_layout(1179.0, true));
+    assert_eq!(settings_effective_width(1180.0, true), 840.0);
+    assert!(settings_use_sidebar_layout(1180.0, true));
+    assert_eq!(settings_effective_width(600.0, true), 260.0);
+    assert!(!settings_use_sidebar_layout(600.0, true));
+    assert_eq!(settings_effective_width(200.0, true), 0.0);
+    assert!(!settings_use_sidebar_layout(200.0, true));
+}

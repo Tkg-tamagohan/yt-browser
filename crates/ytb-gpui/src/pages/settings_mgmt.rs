@@ -628,10 +628,19 @@ fn ops_row(
                 .child(desc.into()),
         );
     if let Some(note) = extra_note {
-        left = left.child(div().text_xs().text_color(theme.fg_muted).child(note));
+        left = left.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .truncate()
+                .text_xs()
+                .text_color(theme.fg_muted)
+                .child(note),
+        );
     }
     div()
         .flex()
+        .flex_wrap()
         .items_center()
         .justify_between()
         .gap_3()
@@ -639,7 +648,7 @@ fn ops_row(
         .border_t_1()
         .border_color(theme.border_row)
         .child(left)
-        .child(right)
+        .child(div().flex_shrink_0().child(right))
         .into_any_element()
 }
 

@@ -256,6 +256,45 @@ pub fn compute_peak_label_key(value: &str) -> &'static str {
     }
 }
 
+/// `/settings` 設定画面の 5 大分類カテゴリ。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SettingsCategory {
+    Playback,
+    FeedAndLive,
+    DisplayAndControls,
+    Filters,
+    DepsAndData,
+}
+
+impl SettingsCategory {
+    /// 表示順固定の全 5 大分類一覧。
+    pub const ALL: [Self; 5] = [
+        Self::Playback,
+        Self::FeedAndLive,
+        Self::DisplayAndControls,
+        Self::Filters,
+        Self::DepsAndData,
+    ];
+
+    /// カテゴリ表示名の i18n キーを返す。
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::Playback => "settings.category.playback",
+            Self::FeedAndLive => "settings.category.feedAndLive",
+            Self::DisplayAndControls => "settings.category.displayAndControls",
+            Self::Filters => "settings.category.filters",
+            Self::DepsAndData => "settings.category.depsAndData",
+        }
+    }
+}
+
+/// `/settings` 左サイドバー配置へ切り替える最小有効幅（px）。
+pub const SETTINGS_SIDEBAR_BREAKPOINT_PX: f32 = 840.0;
+/// `/settings` 左カテゴリサイドバーの固定幅（px）。
+pub const SETTINGS_SIDEBAR_WIDTH_PX: f32 = 184.0;
+/// `/settings` 有効幅計算で差し引く `QueuePanel` 幅（px）。
+pub const SETTINGS_QUEUE_PANEL_WIDTH_PX: f32 = 340.0;
+
 /// `/settings` 設定画面の 20 節識別子。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SettingsSectionId {
@@ -279,6 +318,26 @@ pub enum SettingsSectionId {
     Ops,
     Notices,
     Update,
+}
+
+impl SettingsSectionId {
+    /// セクションが属する大分類カテゴリを返す。
+    pub fn category(self) -> SettingsCategory {
+        match self {
+            Self::Quality
+            | Self::Wheel
+            | Self::Player
+            | Self::Window
+            | Self::Hdr
+            | Self::Sponsor => SettingsCategory::Playback,
+            Self::Feed | Self::Categories | Self::LiveWait => SettingsCategory::FeedAndLive,
+            Self::Shortcuts | Self::ChatPopup | Self::Ui => SettingsCategory::DisplayAndControls,
+            Self::Blocked | Self::Filters | Self::NgUsers => SettingsCategory::Filters,
+            Self::Deps | Self::Diag | Self::Ops | Self::Notices | Self::Update => {
+                SettingsCategory::DepsAndData
+            }
+        }
+    }
 }
 
 /// 節検索定義（`src/lib/settings-filter.ts` の全 21 節）。
@@ -502,4 +561,40 @@ pub fn filter_section_ids(query: &str, lang: Language) -> BTreeSet<SettingsSecti
         }
     }
     visible
+}
+
+/// カテゴリと絞り込みクエリの AND 条件に一致する節 ID 集合を返す。
+pub fn filter_section_ids_with_category(
+    category: Option<SettingsCategory>,
+    query: &str,
+    lang: Language,
+) -> BTreeSet<SettingsSectionId> {
+    let mut visible = filter_section_ids(query, lang);
+    if let Some(cat) = category {
+        visible.retain(|id| id.category() == cat);
+    }
+    visible
+}
+
+/// 特定カテゴリ絞り込み中に検索 0 件となった際、「すべてで検索」導線を表示するか判定する。
+pub fn should_show_search_all_categories_action(
+    category: Option<SettingsCategory>,
+    query: &str,
+    visible_count: usize,
+) -> bool {
+    category.is_some() && !query.trim().is_empty() && visible_count == 0
+}
+
+/// `QueuePanel` 開閉状態を考慮した `/settings` ペイン有効幅を返す。
+pub fn settings_effective_width(viewport_width: f32, queue_open: bool) -> f32 {
+    if queue_open {
+        (viewport_width - SETTINGS_QUEUE_PANEL_WIDTH_PX).max(0.0)
+    } else {
+        viewport_width.max(0.0)
+    }
+}
+
+/// 有効幅が閾値以上で左カテゴリサイドバー配置を使うべきか判定する。
+pub fn settings_use_sidebar_layout(viewport_width: f32, queue_open: bool) -> bool {
+    settings_effective_width(viewport_width, queue_open) >= SETTINGS_SIDEBAR_BREAKPOINT_PX
 }
