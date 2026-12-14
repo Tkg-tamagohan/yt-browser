@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use crate::audio::PlaybackShared;
 use crate::ffmpeg::VideoPlaybackShared;
 use crate::hdr::ToneMapping;
+pub use crate::model::OverlaySubTrack;
 use crate::model::SidSelection;
 use crate::render::GpuYuvRenderer;
 
@@ -124,14 +125,6 @@ fn parse_signed_pair(value: &str) -> Option<(i32, i32)> {
     }
     let y = y_digits.parse::<i32>().ok()? * second_sign;
     Some((x, y))
-}
-
-/// 窓オーバーレイ描画用の軽量字幕トラック情報。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OverlaySubTrack {
-    pub id: u64,
-    pub language: String,
-    pub automatic: bool,
 }
 
 /// 窓スレッドが `SessionCore` ロックを掴まずに下部バーを描画するための軽量スナップショット。

@@ -8,10 +8,12 @@ use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{Key, ModifiersState};
 use winit::window::CursorIcon;
 
+use crate::model::SidSelection;
 use crate::overlay::{
-    compute_control_bar_layout, hit_test_window, is_pos_in_window, quantize_duration_sec,
-    quantize_position_sec, seek_ratio_at_x, volume_percent_at_x, ControlWidget, HitZone,
-    TitleBarButton, RIGHT_CLICK_SLOP_LOGICAL,
+    compute_control_bar_layout, hit_test_window_with_context, is_pos_in_window,
+    quantize_duration_sec, quantize_position_sec, seek_ratio_at_x, volume_percent_at_x,
+    ControlWidget, HitTestContext, HitZone, PopoverItemId, PopoverKind, TitleBarButton,
+    RIGHT_CLICK_SLOP_LOGICAL, SEEK_SKIP_SECONDS,
 };
 
 #[cfg(not(windows))]
@@ -62,6 +64,24 @@ pub(super) fn mouse_wheel_volume_ticks(delta: MouseScrollDelta) -> f64 {
     match delta {
         MouseScrollDelta::LineDelta(_, y) => f64::from(y),
         MouseScrollDelta::PixelDelta(PhysicalPosition { y, .. }) => y / 30.0,
+    }
+}
+
+/// ポップオーバー内のマウスホイール移動量から新しいスクロール先頭インデックスを計算する。
+/// 下方向ホイール（負の ticks）でオフセットを増やし、上方向ホイール（正の ticks）で減らす。
+pub(super) fn apply_popover_wheel_scroll(
+    current_offset: usize,
+    max_offset: usize,
+    ticks: f64,
+) -> usize {
+    if !ticks.is_finite() || ticks == 0.0 || max_offset == 0 {
+        return current_offset.min(max_offset);
+    }
+    let lines = ticks.abs().round().max(1.0) as usize;
+    if ticks < 0.0 {
+        current_offset.saturating_add(lines).min(max_offset)
+    } else {
+        current_offset.saturating_sub(lines).min(max_offset)
     }
 }
 
@@ -183,6 +203,19 @@ impl PlayerWindowApp {
                 }
             }
             // 高ポーリングレートでの連続ドラッグリサイズを 1 フレーム 1 回へコアレスする。
+            let scale = self
+                .window
+                .as_ref()
+                .map(|w| sanitize_scale(w.scale_factor()))
+                .unwrap_or_else(|| sanitize_scale(self.last_scale_factor));
+            self.validate_open_popover_for_size(
+                (
+                    f64::from(size.width) / scale,
+                    f64::from(size.height) / scale,
+                ),
+                scale,
+                size.width,
+            );
             self.pending_resize = Some((size.width, size.height));
             #[cfg(windows)]
             self.pending_resize_since.get_or_insert_with(Instant::now);
@@ -296,17 +329,22 @@ impl PlayerWindowApp {
         let has_hour = position_sec >= 3600 || duration_sec.unwrap_or(0) >= 3600;
         let has_active_interaction = self.pressed_button.is_some()
             || self.pressed_control.is_some()
+            || self.pressed_popover_item.is_some()
             || self.open_popover.is_some();
         let want_visible = in_window || has_active_interaction;
+        let popover_layout = self.current_popover_layout(win_size_logical, &snap, has_hour);
         let hit = if in_window {
-            hit_test_window(
+            hit_test_window_with_context(
                 pos_logical,
-                win_size_logical,
-                want_visible,
-                state.fullscreen,
-                state.maximized,
-                snap.is_live,
-                has_hour,
+                &HitTestContext {
+                    window_size_logical: win_size_logical,
+                    overlay_visible: want_visible,
+                    fullscreen: state.fullscreen,
+                    maximized: state.maximized,
+                    is_live: snap.is_live,
+                    has_hour,
+                    popover: popover_layout.as_ref(),
+                },
             )
         } else {
             HitZone::VideoCanvas
@@ -323,6 +361,10 @@ impl PlayerWindowApp {
         };
         self.hovered_control = match hit {
             HitZone::ControlBarWidget(widget) if in_window => Some(widget),
+            _ => None,
+        };
+        self.hovered_popover_item = match hit {
+            HitZone::PopoverItem(id) if in_window => Some(id),
             _ => None,
         };
         self.hover_seek_preview = if in_window
@@ -366,9 +408,12 @@ impl PlayerWindowApp {
         if self.active_control_drag.is_some()
             || self.pressed_button.is_some()
             || self.pressed_control.is_some()
+            || self.pressed_popover_item.is_some()
+            || self.open_popover.is_some()
         {
             self.hovered_button = None;
             self.hovered_control = None;
+            self.hovered_popover_item = None;
             self.hover_seek_preview = None;
             if let Some(window) = self.window.as_ref() {
                 window.set_cursor(CursorIcon::Default);
@@ -406,15 +451,19 @@ impl PlayerWindowApp {
         let in_window_pos = self
             .last_cursor_logical
             .filter(|&pos| is_pos_in_window(pos, win_size_logical));
+        let popover_layout = self.current_popover_layout(win_size_logical, &snap, has_hour);
         let hit = in_window_pos.map(|pos| {
-            hit_test_window(
+            hit_test_window_with_context(
                 pos,
-                win_size_logical,
-                self.overlay_visible,
-                ctrl.fullscreen,
-                ctrl.maximized,
-                snap.is_live,
-                has_hour,
+                &HitTestContext {
+                    window_size_logical: win_size_logical,
+                    overlay_visible: self.overlay_visible,
+                    fullscreen: ctrl.fullscreen,
+                    maximized: ctrl.maximized,
+                    is_live: snap.is_live,
+                    has_hour,
+                    popover: popover_layout.as_ref(),
+                },
             )
         });
 
@@ -422,8 +471,69 @@ impl PlayerWindowApp {
             (MouseButton::Left, ElementState::Pressed) => {
                 self.right_click_tracker.cancel();
                 let Some(hit) = hit else {
+                    if self.open_popover.is_some() {
+                        self.dismiss_popover_outside_click(win_size_logical, scale, inner.width);
+                        window.set_cursor(CursorIcon::Default);
+                        self.request_overlay_repaint_if_changed();
+                    }
                     return;
                 };
+                // ポップオーバー展開中はポップオーバー内操作・アンカーボタン以外を閉鎖消費とし、
+                // ウィンドウ移動ドラッグや背面ボタン操作へ遷移させない。
+                if self.open_popover.is_some() {
+                    match hit {
+                        HitZone::PopoverItem(id) => {
+                            self.pressed_button = None;
+                            self.pressed_control = None;
+                            self.pressed_popover_item = Some(id);
+                            self.hovered_popover_item = Some(id);
+                            self.overlay_hide_deadline = None;
+                            #[cfg(windows)]
+                            if let Some(hwnd) = win32_hwnd(&window) {
+                                win32_set_capture(hwnd);
+                                self.button_capture_active = true;
+                            }
+                            self.request_overlay_repaint_if_changed();
+                            return;
+                        }
+                        HitZone::PopoverBackground => {
+                            self.pressed_button = None;
+                            self.pressed_control = None;
+                            self.pressed_popover_item = None;
+                            self.overlay_hide_deadline = None;
+                            return;
+                        }
+                        HitZone::ControlBarWidget(
+                            widget @ (ControlWidget::SpeedButton | ControlWidget::SubtitleButton),
+                        ) => {
+                            self.pressed_button = None;
+                            self.pressed_popover_item = None;
+                            self.pressed_control = Some(widget);
+                            self.hovered_control = Some(widget);
+                            self.overlay_hide_deadline = None;
+                            #[cfg(windows)]
+                            if let Some(hwnd) = win32_hwnd(&window) {
+                                win32_set_capture(hwnd);
+                                self.button_capture_active = true;
+                            }
+                            self.request_overlay_repaint_if_changed();
+                            return;
+                        }
+                        _ => {
+                            let post_hit = self.dismiss_popover_outside_click(
+                                win_size_logical,
+                                scale,
+                                inner.width,
+                            );
+                            window.set_cursor(match post_hit {
+                                Some(h) if self.overlay_visible => cursor_icon_for_hit(h),
+                                _ => CursorIcon::Default,
+                            });
+                            self.request_overlay_repaint_if_changed();
+                            return;
+                        }
+                    }
+                }
                 match hit {
                     HitZone::TitleBarButton(btn) => {
                         self.pressed_button = Some(btn);
@@ -681,6 +791,7 @@ impl PlayerWindowApp {
                             Some(HitZone::ControlBarWidget(w)) if self.overlay_visible => Some(w),
                             _ => None,
                         };
+                        self.hovered_popover_item = None;
                         self.hover_seek_preview = match (in_window_pos, hit) {
                             (
                                 Some(pos),
@@ -716,6 +827,19 @@ impl PlayerWindowApp {
                         self.request_overlay_repaint_if_changed();
                     }
                 }
+                if let Some(pressed_item) = self.pressed_popover_item.take() {
+                    self.release_button_capture();
+                    if hit == Some(HitZone::PopoverItem(pressed_item)) {
+                        self.apply_popover_item_selection(pressed_item);
+                    }
+                    let post_hit =
+                        self.refresh_hover_and_hide_deadline(win_size_logical, scale, inner.width);
+                    window.set_cursor(match post_hit {
+                        Some(h) if self.overlay_visible => cursor_icon_for_hit(h),
+                        _ => CursorIcon::Default,
+                    });
+                    self.request_overlay_repaint_if_changed();
+                }
                 if let Some(pressed) = self.pressed_button.take() {
                     self.release_button_capture();
                     if hit == Some(HitZone::TitleBarButton(pressed)) {
@@ -735,17 +859,12 @@ impl PlayerWindowApp {
                             }
                         }
                     }
-                    self.overlay_visible = in_window_pos.is_some();
-                    self.hovered_button = match hit {
-                        Some(HitZone::TitleBarButton(b)) if self.overlay_visible => Some(b),
-                        _ => None,
-                    };
-                    self.overlay_hide_deadline = match hit {
-                        Some(h) if self.overlay_visible && !h.suppresses_auto_hide() => {
-                            Some(Instant::now() + OVERLAY_AUTO_HIDE_DELAY)
-                        }
-                        _ => None,
-                    };
+                    let post_hit =
+                        self.refresh_hover_and_hide_deadline(win_size_logical, scale, inner.width);
+                    window.set_cursor(match post_hit {
+                        Some(h) if self.overlay_visible => cursor_icon_for_hit(h),
+                        _ => CursorIcon::Default,
+                    });
                     self.request_overlay_repaint_if_changed();
                 }
                 if let Some(pressed) = self.pressed_control.take() {
@@ -755,35 +874,45 @@ impl PlayerWindowApp {
                             ControlWidget::PlayPause => {
                                 self.link.push_input_event(WindowInputEvent::TogglePause);
                             }
+                            ControlWidget::SkipBack => {
+                                if !snap.is_live {
+                                    self.link.push_input_event(WindowInputEvent::SeekRelative(
+                                        -SEEK_SKIP_SECONDS,
+                                    ));
+                                }
+                            }
+                            ControlWidget::SkipForward => {
+                                if !snap.is_live {
+                                    self.link.push_input_event(WindowInputEvent::SeekRelative(
+                                        SEEK_SKIP_SECONDS,
+                                    ));
+                                }
+                            }
                             ControlWidget::Mute => {
                                 self.link.push_input_event(WindowInputEvent::ToggleMute);
                             }
                             ControlWidget::JumpToLive => {
                                 self.link.push_input_event(WindowInputEvent::JumpToLive);
                             }
+                            ControlWidget::SpeedButton => {
+                                self.toggle_popover(PopoverKind::Speed, win_size_logical);
+                            }
+                            ControlWidget::SubtitleButton => {
+                                self.toggle_popover(PopoverKind::Subtitle, win_size_logical);
+                            }
                             ControlWidget::Fullscreen => {
                                 let next = !self.link.window_control_state().fullscreen;
                                 self.link.set_fullscreen_from_ui(next);
                             }
-                            ControlWidget::SeekTrack
-                            | ControlWidget::VolumeTrack
-                            | ControlWidget::SkipBack
-                            | ControlWidget::SkipForward
-                            | ControlWidget::SpeedButton
-                            | ControlWidget::SubtitleButton => {}
+                            ControlWidget::SeekTrack | ControlWidget::VolumeTrack => {}
                         }
                     }
-                    self.overlay_visible = in_window_pos.is_some();
-                    self.hovered_control = match hit {
-                        Some(HitZone::ControlBarWidget(w)) if self.overlay_visible => Some(w),
-                        _ => None,
-                    };
-                    self.overlay_hide_deadline = match hit {
-                        Some(h) if self.overlay_visible && !h.suppresses_auto_hide() => {
-                            Some(Instant::now() + OVERLAY_AUTO_HIDE_DELAY)
-                        }
-                        _ => None,
-                    };
+                    let post_hit =
+                        self.refresh_hover_and_hide_deadline(win_size_logical, scale, inner.width);
+                    window.set_cursor(match post_hit {
+                        Some(h) if self.overlay_visible => cursor_icon_for_hit(h),
+                        _ => CursorIcon::Default,
+                    });
                     self.request_overlay_repaint_if_changed();
                 }
             }
@@ -811,12 +940,136 @@ impl PlayerWindowApp {
         }
     }
 
-    pub(super) fn handle_mouse_wheel(&mut self, delta: MouseScrollDelta) {
+    pub(super) fn toggle_popover(&mut self, kind: PopoverKind, win_size_logical: (f64, f64)) {
+        if self.open_popover == Some(kind) {
+            self.close_popover();
+            return;
+        }
+        let snap = self.link.overlay_snapshot();
+        let position_sec = quantize_position_sec(self.current_playback_position_seconds());
+        let duration_sec = quantize_duration_sec(snap.duration);
+        let has_hour = position_sec >= 3600 || duration_sec.unwrap_or(0) >= 3600;
+        self.open_popover = Some(kind);
+        self.popover_scroll_offset = 0;
+        self.hovered_popover_item = None;
+        self.pressed_popover_item = None;
+        if self
+            .current_popover_layout(win_size_logical, &snap, has_hour)
+            .is_none()
+        {
+            // 極小高さ等で 3 行すら収まらない場合は開いたままにしない
+            self.close_popover();
+        }
+    }
+
+    pub(super) fn apply_popover_item_selection(&mut self, item: PopoverItemId) {
+        match item {
+            PopoverItemId::Speed(centi) => {
+                self.link
+                    .push_input_event(WindowInputEvent::SetSpeed(f64::from(centi) / 100.0));
+            }
+            PopoverItemId::SubtitleNo => {
+                self.link
+                    .push_input_event(WindowInputEvent::SetSid(SidSelection::No));
+            }
+            PopoverItemId::SubtitleAuto => {
+                self.link
+                    .push_input_event(WindowInputEvent::SetSid(SidSelection::Auto));
+            }
+            PopoverItemId::SubtitleTrack(id) => {
+                self.link
+                    .push_input_event(WindowInputEvent::SetSid(SidSelection::Track(id)));
+            }
+        }
+        self.close_popover();
+    }
+
+    pub(super) fn dismiss_popover_outside_click(
+        &mut self,
+        win_size_logical: (f64, f64),
+        scale: f64,
+        surface_width: u32,
+    ) -> Option<HitZone> {
+        self.close_popover();
+        self.pressed_button = None;
+        self.pressed_control = None;
+        self.refresh_hover_and_hide_deadline(win_size_logical, scale, surface_width)
+    }
+
+    pub(super) fn handle_mouse_wheel_at_size(
+        &mut self,
+        delta: MouseScrollDelta,
+        win_size_logical: Option<(f64, f64)>,
+    ) {
         let ticks = mouse_wheel_volume_ticks(delta);
+        if self.open_popover.is_some() && self.overlay_visible {
+            if let (Some(size), Some(pos)) = (win_size_logical, self.last_cursor_logical) {
+                if is_pos_in_window(pos, size) {
+                    let ctrl = self.link.window_control_state();
+                    let snap = self.link.overlay_snapshot();
+                    let position_sec =
+                        quantize_position_sec(self.current_playback_position_seconds());
+                    let duration_sec = quantize_duration_sec(snap.duration);
+                    let has_hour = position_sec >= 3600 || duration_sec.unwrap_or(0) >= 3600;
+                    if let Some(layout) = self.current_popover_layout(size, &snap, has_hour) {
+                        let hit = hit_test_window_with_context(
+                            pos,
+                            &HitTestContext {
+                                window_size_logical: size,
+                                overlay_visible: true,
+                                fullscreen: ctrl.fullscreen,
+                                maximized: ctrl.maximized,
+                                is_live: snap.is_live,
+                                has_hour,
+                                popover: Some(&layout),
+                            },
+                        );
+                        if matches!(hit, HitZone::PopoverItem(_) | HitZone::PopoverBackground) {
+                            self.popover_scroll_offset = apply_popover_wheel_scroll(
+                                layout.scroll_offset,
+                                layout.max_scroll_offset,
+                                ticks,
+                            );
+                            let updated = self.current_popover_layout(size, &snap, has_hour);
+                            let post_hit = hit_test_window_with_context(
+                                pos,
+                                &HitTestContext {
+                                    window_size_logical: size,
+                                    overlay_visible: true,
+                                    fullscreen: ctrl.fullscreen,
+                                    maximized: ctrl.maximized,
+                                    is_live: snap.is_live,
+                                    has_hour,
+                                    popover: updated.as_ref(),
+                                },
+                            );
+                            self.hovered_popover_item = match post_hit {
+                                HitZone::PopoverItem(id) => Some(id),
+                                _ => None,
+                            };
+                            self.request_overlay_repaint_if_changed();
+                            return;
+                        }
+                    }
+                }
+            }
+        }
         if ticks != 0.0 {
             self.link
                 .push_input_event(WindowInputEvent::AdjustVolumeTicks(ticks));
         }
+    }
+
+    pub(super) fn handle_mouse_wheel(&mut self, delta: MouseScrollDelta) {
+        let win_size_logical = self.window.as_ref().map(|window| {
+            let scale = sanitize_scale(window.scale_factor());
+            let inner = window.inner_size();
+            (
+                f64::from(inner.width) / scale,
+                f64::from(inner.height) / scale,
+            )
+        });
+        self.handle_mouse_wheel_at_size(delta, win_size_logical);
     }
 
     pub(super) fn handle_keyboard_input(&mut self, event: &KeyEvent) {

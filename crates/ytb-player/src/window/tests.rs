@@ -1040,3 +1040,174 @@ fn seek_release_dedup_pending_preview_and_cursor_left_while_pressed() {
     link.set_paused(false);
     assert!(!link.overlay_snapshot().pause);
 }
+
+#[test]
+fn p2_win_001_popover_auto_hide_suppression_rearm_and_wait_recovery() {
+    use crate::model::SidSelection;
+    use crate::overlay::{PopoverItemId, PopoverKind};
+
+    let link = Arc::new(WindowPlaybackLink::new());
+    link.update_overlay_snapshot(|snap| {
+        snap.duration = Some(300.0);
+        snap.sub_tracks = vec![
+            OverlaySubTrack {
+                id: 7,
+                language: "日本語".to_string(),
+                automatic: false,
+            },
+            OverlaySubTrack {
+                id: 9,
+                language: "English".to_string(),
+                automatic: true,
+            },
+        ];
+    });
+
+    let mut app = PlayerWindowApp::new(Arc::clone(&link), "test".to_string(), None);
+    let size = (640.0, 360.0);
+    app.overlay_visible = true;
+    app.last_cursor_logical = Some((320.0, 180.0)); // VideoCanvas
+
+    // 1) ポップオーバー展開中は自動非表示タイマーを抑止し ControlFlow::Wait を維持する
+    app.toggle_popover(PopoverKind::Speed, size);
+    assert_eq!(app.open_popover, Some(PopoverKind::Speed));
+    app.refresh_hover_and_hide_deadline(size, 1.0, 640);
+    assert!(app.overlay_visible);
+    assert!(app.overlay_hide_deadline.is_none());
+    let wait_while_open =
+        merge_overlay_hide_schedule(Instant::now(), false, WindowWakeSchedule::Wait, None);
+    assert_eq!(wait_while_open.schedule, WindowWakeSchedule::Wait);
+    assert!(!wait_while_open.expired);
+
+    // 2) 別種ポップオーバー切替でスクロール位置が 0 へリセットされる
+    app.popover_scroll_offset = 2;
+    app.toggle_popover(PopoverKind::Subtitle, size);
+    assert_eq!(app.open_popover, Some(PopoverKind::Subtitle));
+    assert_eq!(app.popover_scroll_offset, 0);
+
+    // 3) 項目選択で WindowInputEvent::SetSid が送出され、閉鎖後に VideoCanvas 上なら
+    //    自動非表示タイマーが再設定され、期限到達後に ControlFlow::Wait へ復帰する
+    app.apply_popover_item_selection(PopoverItemId::SubtitleTrack(7));
+    assert_eq!(app.open_popover, None);
+    assert_eq!(
+        link.drain_input_events(),
+        vec![WindowInputEvent::SetSid(SidSelection::Track(7))]
+    );
+    let post_hit = app.refresh_hover_and_hide_deadline(size, 1.0, 640);
+    assert_eq!(post_hit, Some(HitZone::VideoCanvas));
+    let deadline = app
+        .overlay_hide_deadline
+        .expect("閉鎖後に VideoCanvas 上なら自動非表示タイマーが再設定されること");
+
+    let expired = merge_overlay_hide_schedule(
+        deadline + Duration::from_millis(1),
+        false,
+        WindowWakeSchedule::Wait,
+        Some(deadline),
+    );
+    assert!(expired.expired);
+    assert_eq!(expired.remaining_deadline, None);
+    assert_eq!(expired.schedule, WindowWakeSchedule::Wait);
+
+    // 4) 速度項目選択で SetSpeed が送出される
+    app.toggle_popover(PopoverKind::Speed, size);
+    app.apply_popover_item_selection(PopoverItemId::Speed(150));
+    assert_eq!(
+        link.drain_input_events(),
+        vec![WindowInputEvent::SetSpeed(1.5)]
+    );
+
+    // 5) ポップオーバー外クリック閉鎖: VideoCanvas 上なら自動非表示タイマー再設定、
+    //    ControlBarBackground 上ならタイマー抑止維持
+    app.toggle_popover(PopoverKind::Speed, size);
+    app.last_cursor_logical = Some((300.0, 180.0)); // VideoCanvas
+    let outside_video = app.dismiss_popover_outside_click(size, 1.0, 640);
+    assert_eq!(app.open_popover, None);
+    assert_eq!(outside_video, Some(HitZone::VideoCanvas));
+    assert!(app.overlay_hide_deadline.is_some());
+
+    app.toggle_popover(PopoverKind::Speed, size);
+    app.last_cursor_logical = Some((320.0, 340.0)); // ControlBarBackground
+    let outside_bar = app.dismiss_popover_outside_click(size, 1.0, 640);
+    assert_eq!(app.open_popover, None);
+    assert_eq!(outside_bar, Some(HitZone::ControlBarBackground));
+    assert!(app.overlay_hide_deadline.is_none());
+}
+
+#[test]
+fn p2_win_002_popover_wheel_scroll_consumption_and_resize_auto_close() {
+    use crate::overlay::PopoverKind;
+
+    assert_eq!(apply_popover_wheel_scroll(0, 122, -1.0), 1);
+    assert_eq!(apply_popover_wheel_scroll(0, 122, -5.0), 5);
+    assert_eq!(apply_popover_wheel_scroll(120, 122, -10.0), 122);
+    assert_eq!(apply_popover_wheel_scroll(3, 122, 10.0), 0);
+    assert_eq!(apply_popover_wheel_scroll(5, 0, -1.0), 0);
+
+    let link = Arc::new(WindowPlaybackLink::new());
+    link.update_overlay_snapshot(|snap| {
+        snap.duration = Some(600.0);
+        snap.sub_tracks = (1..=128)
+            .map(|id| OverlaySubTrack {
+                id,
+                language: format!("Lang {id:03}"),
+                automatic: false,
+            })
+            .collect();
+    });
+
+    let mut app = PlayerWindowApp::new(Arc::clone(&link), "test".to_string(), None);
+    let size = (640.0, 400.0);
+    app.overlay_visible = true;
+    app.toggle_popover(PopoverKind::Subtitle, size);
+    assert_eq!(app.open_popover, Some(PopoverKind::Subtitle));
+
+    // 展開中かつポップオーバー内カーソル位置でのホイールはスクロールへ消費され、音量調整へ漏れない
+    let keys_open = app.build_overlay_visual_keys(640, 400);
+    let pop_key = keys_open
+        .popover
+        .expect("ポップオーバー展開中は PopoverVisualKey が生成されること");
+    let inside_popover = (
+        f64::from(pop_key.x_px) + f64::from(pop_key.width_px) * 0.5,
+        f64::from(pop_key.y_px) + f64::from(pop_key.height_px) * 0.5,
+    );
+    app.last_cursor_logical = Some(inside_popover);
+    app.handle_mouse_wheel_at_size(MouseScrollDelta::LineDelta(0.0, -3.0), Some(size));
+    assert_eq!(app.popover_scroll_offset, 3);
+    assert!(
+        link.drain_input_events().is_empty(),
+        "ポップオーバー内ホイールは AdjustVolumeTicks へ漏れないこと"
+    );
+
+    app.handle_mouse_wheel_at_size(MouseScrollDelta::LineDelta(0.0, 2.0), Some(size));
+    assert_eq!(app.popover_scroll_offset, 1);
+    assert!(link.drain_input_events().is_empty());
+
+    // ポップオーバー外の映像領域上では既存の音量調整ホイールが維持される
+    app.last_cursor_logical = Some((40.0, 180.0));
+    app.handle_mouse_wheel_at_size(MouseScrollDelta::LineDelta(0.0, 1.0), Some(size));
+    assert_eq!(app.popover_scroll_offset, 1);
+    assert_eq!(
+        link.drain_input_events(),
+        vec![WindowInputEvent::AdjustVolumeTicks(1.0)]
+    );
+
+    // 狭幅 (< 280 px) リサイズでアンカーボタン非表示 -> 自動閉鎖 & 自動非表示タイマー再評価
+    app.validate_open_popover_for_size((240.0, 360.0), 1.0, 240);
+    assert_eq!(app.open_popover, None);
+    assert_eq!(app.popover_scroll_offset, 0);
+    assert!(app.overlay_hide_deadline.is_some());
+    assert!(app.build_overlay_visual_keys(240, 360).popover.is_none());
+
+    // 狭高 (180 px, 3 行未満) では開けない・リサイズで自動閉鎖される
+    app.toggle_popover(PopoverKind::Subtitle, size);
+    assert_eq!(app.open_popover, Some(PopoverKind::Subtitle));
+    app.validate_open_popover_for_size((480.0, 180.0), 1.0, 480);
+    assert_eq!(app.open_popover, None);
+
+    app.toggle_popover(PopoverKind::Speed, (480.0, 180.0));
+    assert_eq!(
+        app.open_popover, None,
+        "極小高 (180 px) ではポップオーバーが開いたまま残らないこと"
+    );
+}

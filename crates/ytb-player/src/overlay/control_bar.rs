@@ -2,10 +2,10 @@
 
 use crate::subtitle::shared_system_font;
 
-use super::layout::{compute_control_bar_layout, ControlWidget, MAX_VOLUME_PERCENT};
+use super::layout::{compute_control_bar_layout, ControlWidget, PopoverKind, MAX_VOLUME_PERCENT};
 use super::raster::{
     draw_circle_sdf, draw_fullscreen_icon, draw_pause_icon, draw_play_icon, draw_rounded_rect_sdf,
-    draw_text_in_box, draw_volume_icon, measure_text_width, TextAlign,
+    draw_subtitle_icon, draw_text_in_box, draw_volume_icon, measure_text_width, TextAlign,
 };
 use super::RenderedOverlay;
 
@@ -27,6 +27,8 @@ pub struct ControlBarVisualKey {
     pub volume_percent: u16,
     pub muted: bool,
     pub speed_centi: u16,
+    pub subtitle_active: bool,
+    pub open_popover: Option<PopoverKind>,
     pub fullscreen: bool,
     pub hovered_widget: Option<ControlWidget>,
     pub pressed_widget: Option<ControlWidget>,
@@ -64,6 +66,17 @@ pub fn quantize_speed_centi(speed: f64) -> u16 {
         (speed * 100.0).round().clamp(1.0, 1000.0) as u16
     } else {
         100
+    }
+}
+
+/// 0.01 倍単位の速度値から表示ラベル（例: `1x`, `1.25x`, `0.5x`）を生成する。
+pub fn format_speed_label(speed_centi: u16) -> String {
+    if speed_centi.is_multiple_of(100) {
+        format!("{}x", speed_centi / 100)
+    } else if speed_centi.is_multiple_of(10) {
+        format!("{}.{}x", speed_centi / 100, (speed_centi % 100) / 10)
+    } else {
+        format!("{}.{:02}x", speed_centi / 100, speed_centi % 100)
     }
 }
 
@@ -307,7 +320,11 @@ fn rasterize_control_bar(buf: &mut [u8], key: &ControlBarVisualKey) {
     }
 
     if let (Some(time_rect), Some(font)) = (layout.time_rect, font.as_ref()) {
-        let text = format_time_display(key.position_sec, key.duration_sec);
+        let text = if layout.show_duration {
+            format_time_display(key.position_sec, key.duration_sec)
+        } else {
+            format_timestamp_seconds(key.position_sec)
+        };
         let font_size = (11.5 * s).clamp(9.5, 28.0);
         draw_text_in_box(
             buf,
@@ -514,10 +531,154 @@ fn rasterize_control_bar(buf: &mut [u8], key: &ControlBarVisualKey) {
                     },
                 );
             }
-            ControlWidget::SkipBack
-            | ControlWidget::SkipForward
-            | ControlWidget::SpeedButton
-            | ControlWidget::SubtitleButton => {}
+            ControlWidget::SkipBack | ControlWidget::SkipForward => {
+                if pressed {
+                    draw_rounded_rect_sdf(
+                        buf,
+                        w,
+                        h,
+                        rx0,
+                        ry0,
+                        rw,
+                        rh,
+                        4.0 * s,
+                        [1.0, 1.0, 1.0, 0.24],
+                    );
+                } else if hovered {
+                    draw_rounded_rect_sdf(
+                        buf,
+                        w,
+                        h,
+                        rx0,
+                        ry0,
+                        rw,
+                        rh,
+                        4.0 * s,
+                        [1.0, 1.0, 1.0, 0.14],
+                    );
+                }
+                if let Some(font) = font.as_ref() {
+                    let label = if item.widget == ControlWidget::SkipBack {
+                        "-5s"
+                    } else {
+                        "+5s"
+                    };
+                    let font_size = (10.5 * s).clamp(9.0, 24.0);
+                    let color = if hovered || pressed {
+                        [1.0, 1.0, 1.0, 0.98]
+                    } else {
+                        [236.0 / 255.0, 236.0 / 255.0, 242.0 / 255.0, 0.90]
+                    };
+                    draw_text_in_box(
+                        buf,
+                        w,
+                        h,
+                        font,
+                        label,
+                        font_size,
+                        rx0,
+                        ry0,
+                        rw,
+                        rh,
+                        TextAlign::Center,
+                        color,
+                    );
+                }
+            }
+            ControlWidget::SpeedButton => {
+                let active = key.open_popover == Some(PopoverKind::Speed);
+                if pressed || active {
+                    draw_rounded_rect_sdf(
+                        buf,
+                        w,
+                        h,
+                        rx0,
+                        ry0,
+                        rw,
+                        rh,
+                        4.0 * s,
+                        [1.0, 1.0, 1.0, 0.24],
+                    );
+                } else if hovered {
+                    draw_rounded_rect_sdf(
+                        buf,
+                        w,
+                        h,
+                        rx0,
+                        ry0,
+                        rw,
+                        rh,
+                        4.0 * s,
+                        [1.0, 1.0, 1.0, 0.14],
+                    );
+                }
+                if let Some(font) = font.as_ref() {
+                    let label = format_speed_label(key.speed_centi);
+                    let font_size = (11.0 * s).clamp(9.0, 26.0);
+                    let color = if active || hovered || pressed || key.speed_centi != 100 {
+                        [1.0, 1.0, 1.0, 0.98]
+                    } else {
+                        [236.0 / 255.0, 236.0 / 255.0, 242.0 / 255.0, 0.92]
+                    };
+                    draw_text_in_box(
+                        buf,
+                        w,
+                        h,
+                        font,
+                        &label,
+                        font_size,
+                        rx0,
+                        ry0,
+                        rw,
+                        rh,
+                        TextAlign::Center,
+                        color,
+                    );
+                }
+            }
+            ControlWidget::SubtitleButton => {
+                let active = key.open_popover == Some(PopoverKind::Subtitle);
+                if pressed || active {
+                    draw_rounded_rect_sdf(
+                        buf,
+                        w,
+                        h,
+                        rx0,
+                        ry0,
+                        rw,
+                        rh,
+                        4.0 * s,
+                        [1.0, 1.0, 1.0, 0.24],
+                    );
+                } else if hovered {
+                    draw_rounded_rect_sdf(
+                        buf,
+                        w,
+                        h,
+                        rx0,
+                        ry0,
+                        rw,
+                        rh,
+                        4.0 * s,
+                        [1.0, 1.0, 1.0, 0.14],
+                    );
+                }
+                let icon_color = if active || hovered || pressed || key.subtitle_active {
+                    [1.0, 1.0, 1.0, 0.98]
+                } else {
+                    [238.0 / 255.0, 238.0 / 255.0, 244.0 / 255.0, 0.90]
+                };
+                draw_subtitle_icon(
+                    buf,
+                    w,
+                    h,
+                    rx0 + rw * 0.5,
+                    ry0 + rh * 0.5,
+                    s,
+                    key.subtitle_active,
+                    icon_color,
+                );
+            }
         }
     }
 

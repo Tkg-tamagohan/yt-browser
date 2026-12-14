@@ -973,4 +973,239 @@ mod tests {
         let offscreen = renderer.render_offscreen(&black_frame).unwrap();
         assert!(offscreen.pixels[top_idx] <= 5 && offscreen.pixels[bot_idx] <= 5);
     }
+
+    #[test]
+    fn p2_ren_001_three_quad_overlay_composition_z_order_sdr_and_hdr_203_nits() {
+        let _gpu = GPU_TEST_LOCK.lock().expect("gpu test lock poisoned");
+        let renderer = GpuYuvRenderer::new_headless().unwrap();
+
+        let black_frame = Yuv420Frame::new_planar(
+            64,
+            64,
+            8,
+            1,
+            1,
+            false,
+            vec![16; 64 * 64],
+            vec![128; 32 * 32],
+            vec![128; 32 * 32],
+        );
+        let mut white_top = vec![0_u8; 64 * 12 * 4];
+        for px in white_top.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[255, 255, 255, 255]);
+        }
+        let mut white_bottom = vec![0_u8; 64 * 16 * 4];
+        for px in white_bottom.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[255, 255, 255, 255]);
+        }
+        let mut red_popover = vec![0_u8; 32 * 32 * 4];
+        for px in red_popover.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[255, 0, 0, 255]);
+        }
+        let mut white_popover = vec![0_u8; 32 * 32 * 4];
+        for px in white_popover.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[255, 255, 255, 255]);
+        }
+
+        // Popover (x=20..52, y=20..52) を BottomBar (y=48..64) と意図的に重ね、最前面描画順を検証する
+        let sdr_quads = [
+            OverlayQuad {
+                slot: OverlaySlot::TopBar,
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 12,
+                rgba: &white_top,
+                revision: 20,
+            },
+            OverlayQuad {
+                slot: OverlaySlot::BottomBar,
+                x: 0,
+                y: 48,
+                width: 64,
+                height: 16,
+                rgba: &white_bottom,
+                revision: 21,
+            },
+            OverlayQuad {
+                slot: OverlaySlot::Popover,
+                x: 20,
+                y: 20,
+                width: 32,
+                height: 32,
+                rgba: &red_popover,
+                revision: 22,
+            },
+        ];
+
+        let top_idx = (4 * 64 + 32) * 4;
+        let video_idx = (32 * 64 + 8) * 4;
+        let bottom_only_idx = (56 * 64 + 8) * 4;
+        let popover_only_idx = (30 * 64 + 36) * 4;
+        let overlap_idx = (50 * 64 + 36) * 4;
+
+        // 1) SDR: 3 クワッド同時合成 + Popover 最前面（BottomBar との重複部で赤が勝つ）
+        let sdr_opts = RenderColorOptions::default();
+        let (_, _, sdr_pixels) = renderer
+            .render_offscreen_with_overlay_for_test(
+                Some(&black_frame),
+                &sdr_opts,
+                RenderTargetFormat::Rgba8Unorm,
+                64,
+                64,
+                &sdr_quads,
+                0,
+            )
+            .unwrap();
+        assert!(sdr_pixels[top_idx] >= 250 && sdr_pixels[top_idx + 1] >= 250);
+        assert!(sdr_pixels[video_idx] <= 5 && sdr_pixels[video_idx + 1] <= 5);
+        assert!(sdr_pixels[bottom_only_idx] >= 250 && sdr_pixels[bottom_only_idx + 1] >= 250);
+        assert!(
+            sdr_pixels[popover_only_idx] >= 250
+                && sdr_pixels[popover_only_idx + 1] <= 5
+                && sdr_pixels[popover_only_idx + 2] <= 5,
+            "Popover 単独領域が赤になること: {:?}",
+            &sdr_pixels[popover_only_idx..popover_only_idx + 4]
+        );
+        assert!(
+            sdr_pixels[overlap_idx] >= 250
+                && sdr_pixels[overlap_idx + 1] <= 5
+                && sdr_pixels[overlap_idx + 2] <= 5,
+            "BottomBar と重なる領域で Popover が最前面になること: {:?}",
+            &sdr_pixels[overlap_idx..overlap_idx + 4]
+        );
+
+        let hdr_quads = [
+            sdr_quads[0],
+            sdr_quads[1],
+            OverlayQuad {
+                slot: OverlaySlot::Popover,
+                x: 20,
+                y: 20,
+                width: 32,
+                height: 32,
+                rgba: &white_popover,
+                revision: 23,
+            },
+        ];
+
+        // 2) HDR PQ (output_kind = 2): 3 スロットとも 203 nits (10bit PQ 約 594)
+        let pq_opts = RenderColorOptions {
+            surface_output: Some(HdrSurfaceOutput::Pq),
+            ..RenderColorOptions::default()
+        };
+        let (_, _, pq_pixels) = renderer
+            .render_offscreen_with_overlay_for_test(
+                None,
+                &pq_opts,
+                RenderTargetFormat::Rgb10a2Unorm,
+                64,
+                64,
+                &hdr_quads,
+                HdrSurfaceOutput::Pq.shader_kind(),
+            )
+            .unwrap();
+        for idx in [top_idx, bottom_only_idx, popover_only_idx] {
+            let packed = u32::from_le_bytes(pq_pixels[idx..idx + 4].try_into().unwrap());
+            let r10 = packed & 0x3ff;
+            let g10 = (packed >> 10) & 0x3ff;
+            let b10 = (packed >> 20) & 0x3ff;
+            assert!(
+                (588..=600).contains(&r10)
+                    && (588..=600).contains(&g10)
+                    && (588..=600).contains(&b10),
+                "PQ 3クワッド合成で 203 nits になること: r={r10}, g={g10}, b={b10}"
+            );
+        }
+        let pq_video = u32::from_le_bytes(pq_pixels[video_idx..video_idx + 4].try_into().unwrap());
+        assert_eq!(pq_video & 0x3ff, 0);
+
+        // 3) HDR HLG (output_kind = 3): 3 スロットとも 203 nits (10bit HLG 約 713)
+        let hlg_opts = RenderColorOptions {
+            surface_output: Some(HdrSurfaceOutput::Hlg),
+            ..RenderColorOptions::default()
+        };
+        let (_, _, hlg_pixels) = renderer
+            .render_offscreen_with_overlay_for_test(
+                None,
+                &hlg_opts,
+                RenderTargetFormat::Rgb10a2Unorm,
+                64,
+                64,
+                &hdr_quads,
+                HdrSurfaceOutput::Hlg.shader_kind(),
+            )
+            .unwrap();
+        for idx in [top_idx, bottom_only_idx, popover_only_idx] {
+            let packed = u32::from_le_bytes(hlg_pixels[idx..idx + 4].try_into().unwrap());
+            let r10 = packed & 0x3ff;
+            let g10 = (packed >> 10) & 0x3ff;
+            let b10 = (packed >> 20) & 0x3ff;
+            assert!(
+                (705..=721).contains(&r10)
+                    && (705..=721).contains(&g10)
+                    && (705..=721).contains(&b10),
+                "HLG 3クワッド合成で 203 nits になること: r={r10}, g={g10}, b={b10}"
+            );
+        }
+
+        // 4) HDR scRGB (output_kind = 4): 3 スロットとも 2.03 ± 0.05、未覆領域は 0.0
+        let scrgb_opts = extended_srgb_options(1000.0);
+        let (_, _, scrgb_pixels) = renderer
+            .render_offscreen_with_overlay_for_test(
+                None,
+                &scrgb_opts,
+                RenderTargetFormat::Rgba16Float,
+                64,
+                64,
+                &hdr_quads,
+                HdrSurfaceOutput::ExtendedSrgbLinear.shader_kind(),
+            )
+            .unwrap();
+        for (row, col) in [(4_usize, 32_usize), (56, 8), (30, 36)] {
+            let f16_idx = (row * 64 + col) * 8;
+            let sr = half_to_f32(&scrgb_pixels[f16_idx..f16_idx + 2]);
+            let sg = half_to_f32(&scrgb_pixels[f16_idx + 2..f16_idx + 4]);
+            let sb = half_to_f32(&scrgb_pixels[f16_idx + 4..f16_idx + 6]);
+            assert!(
+                (1.98..=2.08).contains(&sr)
+                    && (1.98..=2.08).contains(&sg)
+                    && (1.98..=2.08).contains(&sb),
+                "scRGB 3クワッド合成で 2.03 になること: ({sr}, {sg}, {sb})"
+            );
+        }
+        let video_f16_idx = (32 * 64 + 8) * 8;
+        let vr = half_to_f32(&scrgb_pixels[video_f16_idx..video_f16_idx + 2]);
+        assert!(vr.abs() < 0.02, "未覆映像領域が 0.0 であること: {vr}");
+
+        // 5) オフスクリーン隔離: screenshot 用 render_offscreen にもオーバーレイ無し描画にも混入しないこと
+        let offscreen = renderer.render_offscreen(&black_frame).unwrap();
+        for idx in [top_idx, bottom_only_idx, popover_only_idx] {
+            assert!(
+                offscreen.pixels[idx] <= 5
+                    && offscreen.pixels[idx + 1] <= 5
+                    && offscreen.pixels[idx + 2] <= 5,
+                "screenshot 用 render_offscreen に 3 クワッドが混入しないこと: {:?}",
+                &offscreen.pixels[idx..idx + 4]
+            );
+        }
+        let (_, _, clean_pixels) = renderer
+            .render_offscreen_with_overlay_for_test(
+                Some(&black_frame),
+                &sdr_opts,
+                RenderTargetFormat::Rgba8Unorm,
+                64,
+                64,
+                &[],
+                0,
+            )
+            .unwrap();
+        for idx in [top_idx, bottom_only_idx, popover_only_idx] {
+            assert!(
+                clean_pixels[idx] <= 5 && clean_pixels[idx + 1] <= 5 && clean_pixels[idx + 2] <= 5,
+                "オーバーレイ無し描画に前フレームの 3 クワッド残留がないこと: {:?}",
+                &clean_pixels[idx..idx + 4]
+            );
+        }
+    }
 }

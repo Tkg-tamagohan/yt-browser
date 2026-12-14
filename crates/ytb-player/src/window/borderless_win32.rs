@@ -11,8 +11,9 @@ use winit::window::{CursorIcon, Fullscreen, Window, WindowLevel};
 use crate::overlay::ResizeEdge;
 #[cfg(windows)]
 use crate::overlay::{
-    compute_control_bar_layout, hit_test_window, is_pos_in_window, quantize_duration_sec,
-    quantize_position_sec, seek_ratio_at_x, ControlWidget, HitZone,
+    compute_control_bar_layout, hit_test_window_with_context, is_pos_in_window,
+    quantize_duration_sec, quantize_position_sec, seek_ratio_at_x, ControlWidget, HitTestContext,
+    HitZone,
 };
 
 #[cfg(not(windows))]
@@ -376,11 +377,15 @@ impl PlayerWindowApp {
                 win_size_logical,
                 self.pressed_button.is_some()
                     || self.pressed_control.is_some()
+                    || self.pressed_popover_item.is_some()
                     || self.active_control_drag.is_some(),
             ) {
                 self.last_cursor_logical = None;
                 self.clear_overlay_state_without_repaint();
                 window.set_cursor(CursorIcon::Default);
+                self.request_overlay_repaint_if_changed();
+            } else {
+                self.validate_open_popover_for_size(win_size_logical, scale, inner.width);
                 self.request_overlay_repaint_if_changed();
             }
         }
@@ -406,6 +411,7 @@ impl PlayerWindowApp {
         );
         let in_window = is_pos_in_window(pos_logical, win_size_logical);
         self.last_cursor_logical = in_window.then_some(pos_logical);
+        self.validate_open_popover_for_size(win_size_logical, scale, inner.width);
         let state = self.link.window_control_state();
         let snap = self.link.overlay_snapshot();
         let position_sec = quantize_position_sec(self.current_playback_position_seconds());
@@ -413,18 +419,23 @@ impl PlayerWindowApp {
         let has_hour = position_sec >= 3600 || duration_sec.unwrap_or(0) >= 3600;
         let has_active_interaction = self.pressed_button.is_some()
             || self.pressed_control.is_some()
+            || self.pressed_popover_item.is_some()
             || self.active_control_drag.is_some()
             || self.open_popover.is_some();
         let want_visible = in_window || has_active_interaction;
+        let popover_layout = self.current_popover_layout(win_size_logical, &snap, has_hour);
         let hit = if in_window {
-            hit_test_window(
+            hit_test_window_with_context(
                 pos_logical,
-                win_size_logical,
-                want_visible,
-                state.fullscreen,
-                state.maximized,
-                snap.is_live,
-                has_hour,
+                &HitTestContext {
+                    window_size_logical: win_size_logical,
+                    overlay_visible: want_visible,
+                    fullscreen: state.fullscreen,
+                    maximized: state.maximized,
+                    is_live: snap.is_live,
+                    has_hour,
+                    popover: popover_layout.as_ref(),
+                },
             )
         } else {
             HitZone::VideoCanvas
@@ -441,6 +452,10 @@ impl PlayerWindowApp {
         };
         self.hovered_control = match hit {
             HitZone::ControlBarWidget(widget) if in_window => Some(widget),
+            _ => None,
+        };
+        self.hovered_popover_item = match hit {
+            HitZone::PopoverItem(id) if in_window => Some(id),
             _ => None,
         };
         self.hover_seek_preview = if in_window

@@ -38,6 +38,12 @@ pub const CONTROL_BAR_BOTTOM_MARGIN_LOGICAL: f64 = 8.0;
 pub const CONTROL_BAR_PADDING_X_LOGICAL: f64 = 12.0;
 /// 下部コントロールバーの標準ボタン論理幅（px）。
 pub const CONTROL_BUTTON_WIDTH_LOGICAL: f64 = 28.0;
+/// 下部コントロールバーの前後スキップボタン（`-5s` / `+5s`）論理幅（px）。
+pub const SKIP_BUTTON_WIDTH_LOGICAL: f64 = 32.0;
+/// 下部コントロールバーの再生速度ボタン論理幅（px）。
+pub const SPEED_BUTTON_WIDTH_LOGICAL: f64 = 40.0;
+/// 下部コントロールバーの字幕ボタン論理幅（px）。
+pub const SUBTITLE_BUTTON_WIDTH_LOGICAL: f64 = 30.0;
 /// 下部コントロールバーのボタン間論理間隔（px）。
 pub const CONTROL_BUTTON_GAP_LOGICAL: f64 = 4.0;
 /// 音量スライダートラックの論理幅（px）。
@@ -50,6 +56,26 @@ pub const LIVE_BADGE_WIDTH_LOGICAL: f64 = 50.0;
 pub const JUMP_TO_LIVE_WIDTH_LOGICAL: f64 = 96.0;
 /// 音量スライダー上限（%）。
 pub const MAX_VOLUME_PERCENT: f64 = 130.0;
+/// 前後スキップボタンの移動秒数（D1 固定定数）。
+pub const SEEK_SKIP_SECONDS: f64 = 5.0;
+
+/// 下部バー狭幅レスポンシブ縮退の段階境界（論理幅 px）。
+pub const CONTROL_BAR_NORMAL_MIN_WIDTH_LOGICAL: f64 = 480.0;
+pub const CONTROL_BAR_MEDIUM_MIN_WIDTH_LOGICAL: f64 = 360.0;
+pub const CONTROL_BAR_NARROW_MIN_WIDTH_LOGICAL: f64 = 280.0;
+pub const CONTROL_BAR_SMALL_MIN_WIDTH_LOGICAL: f64 = 200.0;
+
+/// ポップオーバーの幾何定数（論理 px / 件数）。
+pub const POPOVER_ROW_HEIGHT_LOGICAL: f64 = 26.0;
+pub const POPOVER_PADDING_Y_LOGICAL: f64 = 4.0;
+pub const POPOVER_GAP_ABOVE_BAR_LOGICAL: f64 = 6.0;
+pub const POPOVER_GAP_BELOW_TITLE_LOGICAL: f64 = 4.0;
+pub const POPOVER_SPEED_WIDTH_LOGICAL: f64 = 112.0;
+pub const POPOVER_SUBTITLE_MAX_WIDTH_LOGICAL: f64 = 220.0;
+pub const POPOVER_MAX_VISIBLE_ITEMS: usize = 8;
+pub const POPOVER_MIN_VISIBLE_ITEMS: usize = 3;
+pub const POPOVER_SCROLLBAR_WIDTH_LOGICAL: f64 = 4.0;
+pub const POPOVER_SCROLLBAR_MARGIN_LOGICAL: f64 = 4.0;
 
 /// Zone 1 上辺リサイズ帯の論理高さ（px）。
 pub const RESIZE_TOP_LOGICAL: f64 = 6.0;
@@ -171,12 +197,16 @@ pub struct PopoverItemLayout {
     pub rect: LogicalRect,
 }
 
-/// ポップオーバー全体の配置情報（Phase 2 向け）。
+/// ポップオーバー全体の配置情報。
 #[derive(Debug, Clone, PartialEq)]
 pub struct PopoverLayout {
     pub kind: PopoverKind,
     pub rect: LogicalRect,
     pub items: Vec<PopoverItemLayout>,
+    pub total_items: usize,
+    pub visible_items: usize,
+    pub scroll_offset: usize,
+    pub max_scroll_offset: usize,
 }
 
 /// タイトルバー個別ボタンの配置情報。
@@ -209,8 +239,10 @@ pub struct ControlBarLayout {
     pub bar_rect: LogicalRect,
     /// シークバー描画トラックの論理矩形（ライブ時は非活性表示用）。
     pub seek_track_rect: Option<LogicalRect>,
-    /// VOD 時の `経過 / 総尺` テキスト矩形。
+    /// VOD 時の時刻テキスト矩形（通常/中幅は `経過 / 総尺`、狭幅は経過のみ）。
     pub time_rect: Option<LogicalRect>,
+    /// `time_rect` に総尺も含めるか（狭幅時は `false` で経過時刻のみ）。
+    pub show_duration: bool,
     /// ライブ時の `LIVE` バッジ矩形。
     pub live_badge_rect: Option<LogicalRect>,
     /// 音量数値ラベル矩形。
@@ -343,16 +375,22 @@ pub fn compute_control_bar_layout(
     let row2_y = row1_y + row1_h + CONTROL_BAR_ROW_GAP_LOGICAL;
     let row2_h = CONTROL_BAR_BUTTON_ROW_HEIGHT_LOGICAL;
 
-    let mut widgets = Vec::with_capacity(6);
+    let mut widgets = Vec::with_capacity(10);
     let mut seek_track_rect = None;
     let mut time_rect = None;
+    let mut show_duration = false;
     let mut live_badge_rect = None;
     let mut volume_label_rect = None;
 
-    // 上段: シークバー + 時刻（VOD）、または LIVE バッジ + 「ライブ先頭へ」（ライブ）
+    let is_normal = w >= CONTROL_BAR_NORMAL_MIN_WIDTH_LOGICAL;
+    let is_medium = w >= CONTROL_BAR_MEDIUM_MIN_WIDTH_LOGICAL;
+    let is_narrow = w >= CONTROL_BAR_NARROW_MIN_WIDTH_LOGICAL;
+    let is_small = w >= CONTROL_BAR_SMALL_MIN_WIDTH_LOGICAL;
+
+    // 1) 上段: シークバー + 時刻（VOD）、または LIVE バッジ + 「ライブ先頭へ」（ライブ）
     if is_live {
         let jump_w = JUMP_TO_LIVE_WIDTH_LOGICAL.min(inner_width);
-        if inner_width >= LIVE_BADGE_WIDTH_LOGICAL + 8.0 + jump_w {
+        if is_narrow && inner_width >= LIVE_BADGE_WIDTH_LOGICAL + 8.0 + jump_w {
             let badge = LogicalRect {
                 x: inner_left,
                 y: row1_y,
@@ -384,14 +422,15 @@ pub fn compute_control_bar_layout(
             widgets.push(ControlWidgetLayout {
                 widget: ControlWidget::JumpToLive,
                 rect: LogicalRect {
-                    x: inner_left,
+                    x: inner_right - jump_w,
                     y: row1_y,
-                    width: inner_width,
+                    width: jump_w,
                     height: row1_h,
                 },
             });
         }
-    } else {
+    } else if is_medium {
+        // >= 360 px: シークバー + 経過 / 総尺
         let time_w = if has_hour { 114.0 } else { 86.0 };
         let time_gap = 10.0;
         if inner_width >= time_w + time_gap + 60.0 {
@@ -413,6 +452,7 @@ pub fn compute_control_bar_layout(
                 width: time_w,
                 height: row1_h,
             });
+            show_duration = true;
         } else if inner_width >= 20.0 {
             let track_rect = LogicalRect {
                 x: inner_left,
@@ -426,24 +466,108 @@ pub fn compute_control_bar_layout(
                 rect: track_rect,
             });
         }
+    } else if is_narrow {
+        // 280..360 px: シークバー + 経過時刻のみ（総尺省略）
+        let time_w = if has_hour { 56.0 } else { 42.0 };
+        let time_gap = 8.0;
+        if inner_width >= time_w + time_gap + 40.0 {
+            let track_w = inner_width - time_w - time_gap;
+            let track_rect = LogicalRect {
+                x: inner_left,
+                y: row1_y,
+                width: track_w,
+                height: row1_h,
+            };
+            seek_track_rect = Some(track_rect);
+            widgets.push(ControlWidgetLayout {
+                widget: ControlWidget::SeekTrack,
+                rect: track_rect,
+            });
+            time_rect = Some(LogicalRect {
+                x: inner_right - time_w,
+                y: row1_y,
+                width: time_w,
+                height: row1_h,
+            });
+            show_duration = false;
+        } else if inner_width >= 20.0 {
+            let track_rect = LogicalRect {
+                x: inner_left,
+                y: row1_y,
+                width: inner_width,
+                height: row1_h,
+            };
+            seek_track_rect = Some(track_rect);
+            widgets.push(ControlWidgetLayout {
+                widget: ControlWidget::SeekTrack,
+                rect: track_rect,
+            });
+        }
+    } else if inner_width >= 20.0 {
+        // < 280 px: シークバーのみ（時刻省略）
+        let track_rect = LogicalRect {
+            x: inner_left,
+            y: row1_y,
+            width: inner_width,
+            height: row1_h,
+        };
+        seek_track_rect = Some(track_rect);
+        widgets.push(ControlWidgetLayout {
+            widget: ControlWidget::SeekTrack,
+            rect: track_rect,
+        });
     }
 
-    // 下段: 左（再生/一時停止、ミュート、音量スライダー、音量数値）、右（フルスクリーン）
-    let fullscreen_rect =
-        if inner_width >= CONTROL_BUTTON_WIDTH_LOGICAL * 2.0 + CONTROL_BUTTON_GAP_LOGICAL {
-            Some(LogicalRect {
-                x: inner_right - CONTROL_BUTTON_WIDTH_LOGICAL,
+    // 2) 下段右側グループ: 速度ボタン・字幕ボタン（>= 280 px）・フルスクリーン
+    let mut right_widgets: Vec<ControlWidgetLayout> = Vec::with_capacity(3);
+    let mut right_cursor = inner_right;
+    let can_show_fullscreen =
+        inner_width >= CONTROL_BUTTON_WIDTH_LOGICAL * 2.0 + CONTROL_BUTTON_GAP_LOGICAL;
+    if can_show_fullscreen {
+        right_cursor -= CONTROL_BUTTON_WIDTH_LOGICAL;
+        right_widgets.push(ControlWidgetLayout {
+            widget: ControlWidget::Fullscreen,
+            rect: LogicalRect {
+                x: right_cursor,
                 y: row2_y,
                 width: CONTROL_BUTTON_WIDTH_LOGICAL,
                 height: row2_h,
-            })
-        } else {
-            None
-        };
-    let right_limit = fullscreen_rect
-        .map(|r| r.x - CONTROL_BUTTON_GAP_LOGICAL)
-        .unwrap_or(inner_right);
+            },
+        });
+    }
+    if is_narrow && can_show_fullscreen {
+        let sub_x = right_cursor - CONTROL_BUTTON_GAP_LOGICAL - SUBTITLE_BUTTON_WIDTH_LOGICAL;
+        let speed_x = sub_x - CONTROL_BUTTON_GAP_LOGICAL - SPEED_BUTTON_WIDTH_LOGICAL;
+        if speed_x >= inner_left + CONTROL_BUTTON_WIDTH_LOGICAL + CONTROL_BUTTON_GAP_LOGICAL {
+            right_widgets.push(ControlWidgetLayout {
+                widget: ControlWidget::SubtitleButton,
+                rect: LogicalRect {
+                    x: sub_x,
+                    y: row2_y,
+                    width: SUBTITLE_BUTTON_WIDTH_LOGICAL,
+                    height: row2_h,
+                },
+            });
+            right_widgets.push(ControlWidgetLayout {
+                widget: ControlWidget::SpeedButton,
+                rect: LogicalRect {
+                    x: speed_x,
+                    y: row2_y,
+                    width: SPEED_BUTTON_WIDTH_LOGICAL,
+                    height: row2_h,
+                },
+            });
+            right_cursor = speed_x;
+        }
+    }
+    right_widgets.reverse();
+    let right_limit = if right_widgets.is_empty() {
+        inner_right
+    } else {
+        right_cursor - CONTROL_BUTTON_GAP_LOGICAL
+    };
 
+    // 3) 下段左側グループ: 5 段階レスポンシブ縮退
     let mut x = inner_left;
     if x + CONTROL_BUTTON_WIDTH_LOGICAL <= inner_right {
         widgets.push(ControlWidgetLayout {
@@ -458,7 +582,35 @@ pub fn compute_control_bar_layout(
         x += CONTROL_BUTTON_WIDTH_LOGICAL + CONTROL_BUTTON_GAP_LOGICAL;
     }
 
-    if x + CONTROL_BUTTON_WIDTH_LOGICAL <= right_limit {
+    // >= 480 px かつ VOD のみ前後スキップ（-5s / +5s）を表示
+    if is_normal && !is_live {
+        let skip_pair_w = SKIP_BUTTON_WIDTH_LOGICAL * 2.0 + CONTROL_BUTTON_GAP_LOGICAL;
+        if x + skip_pair_w <= right_limit {
+            widgets.push(ControlWidgetLayout {
+                widget: ControlWidget::SkipBack,
+                rect: LogicalRect {
+                    x,
+                    y: row2_y,
+                    width: SKIP_BUTTON_WIDTH_LOGICAL,
+                    height: row2_h,
+                },
+            });
+            x += SKIP_BUTTON_WIDTH_LOGICAL + CONTROL_BUTTON_GAP_LOGICAL;
+            widgets.push(ControlWidgetLayout {
+                widget: ControlWidget::SkipForward,
+                rect: LogicalRect {
+                    x,
+                    y: row2_y,
+                    width: SKIP_BUTTON_WIDTH_LOGICAL,
+                    height: row2_h,
+                },
+            });
+            x += SKIP_BUTTON_WIDTH_LOGICAL + CONTROL_BUTTON_GAP_LOGICAL;
+        }
+    }
+
+    // >= 200 px: ミュートボタン
+    if is_small && x + CONTROL_BUTTON_WIDTH_LOGICAL <= right_limit {
         widgets.push(ControlWidgetLayout {
             widget: ControlWidget::Mute,
             rect: LogicalRect {
@@ -471,7 +623,8 @@ pub fn compute_control_bar_layout(
         x += CONTROL_BUTTON_WIDTH_LOGICAL + CONTROL_BUTTON_GAP_LOGICAL;
     }
 
-    if x + VOLUME_TRACK_WIDTH_LOGICAL <= right_limit {
+    // >= 360 px: 音量スライダートラック
+    if is_medium && x + VOLUME_TRACK_WIDTH_LOGICAL <= right_limit {
         widgets.push(ControlWidgetLayout {
             widget: ControlWidget::VolumeTrack,
             rect: LogicalRect {
@@ -484,7 +637,8 @@ pub fn compute_control_bar_layout(
         x += VOLUME_TRACK_WIDTH_LOGICAL + CONTROL_BUTTON_GAP_LOGICAL;
     }
 
-    if x + VOLUME_LABEL_WIDTH_LOGICAL <= right_limit {
+    // >= 280 px: 音量数値ラベル
+    if is_narrow && x + VOLUME_LABEL_WIDTH_LOGICAL <= right_limit {
         volume_label_rect = Some(LogicalRect {
             x,
             y: row2_y,
@@ -493,20 +647,120 @@ pub fn compute_control_bar_layout(
         });
     }
 
-    if let Some(rect) = fullscreen_rect {
-        widgets.push(ControlWidgetLayout {
-            widget: ControlWidget::Fullscreen,
-            rect,
-        });
-    }
+    widgets.extend(right_widgets);
 
     Some(ControlBarLayout {
         bar_rect,
         seek_track_rect,
         time_rect,
+        show_duration,
         live_badge_rect,
         volume_label_rect,
         widgets,
+    })
+}
+
+/// ポップオーバー（再生速度 / 字幕トラック）の配置・可視件数・スクロール範囲を計算する。
+///
+/// - アンカーボタン（`SpeedButton` / `SubtitleButton`）直上に下部バー上端から 6 px 空けて配置する。
+/// - 左右は Zone 1 リサイズ帯（`8 px`）の内側へクランプし、上端は `TITLE_BAR_HEIGHT_LOGICAL + 4 px` を下回らない。
+/// - 最大可視件数は 8 件。ウィンドウ高さが狭い場合は利用可能高さから 3〜8 件へ動的縮小し、
+///   3 件すら収まらない極小高またはアンカーボタン非表示時は `None` を返す（自動閉鎖トリガ）。
+pub fn compute_popover_layout(
+    kind: PopoverKind,
+    window_size_logical: (f64, f64),
+    control_layout: &ControlBarLayout,
+    item_ids: &[PopoverItemId],
+    scroll_offset: usize,
+) -> Option<PopoverLayout> {
+    let (win_w, win_h) = window_size_logical;
+    if !win_w.is_finite()
+        || !win_h.is_finite()
+        || win_w <= 0.0
+        || win_h <= 0.0
+        || item_ids.is_empty()
+    {
+        return None;
+    }
+
+    let anchor_widget = match kind {
+        PopoverKind::Speed => ControlWidget::SpeedButton,
+        PopoverKind::Subtitle => ControlWidget::SubtitleButton,
+    };
+    let anchor = control_layout.widget_rect(anchor_widget)?;
+
+    let min_y = TITLE_BAR_HEIGHT_LOGICAL + POPOVER_GAP_BELOW_TITLE_LOGICAL;
+    let max_bottom = control_layout.bar_rect.y - POPOVER_GAP_ABOVE_BAR_LOGICAL;
+    let available_h = max_bottom - min_y;
+    if available_h <= POPOVER_PADDING_Y_LOGICAL * 2.0 {
+        return None;
+    }
+    let max_rows_by_height = ((available_h - POPOVER_PADDING_Y_LOGICAL * 2.0)
+        / POPOVER_ROW_HEIGHT_LOGICAL)
+        .floor() as usize;
+    if max_rows_by_height < POPOVER_MIN_VISIBLE_ITEMS {
+        return None;
+    }
+
+    let total_items = item_ids.len();
+    let visible_items = total_items
+        .min(POPOVER_MAX_VISIBLE_ITEMS)
+        .min(max_rows_by_height);
+    if visible_items == 0 {
+        return None;
+    }
+
+    let max_allowed_w = (win_w - RESIZE_SIDE_BOTTOM_LOGICAL * 2.0).max(0.0);
+    let preferred_w = match kind {
+        PopoverKind::Speed => POPOVER_SPEED_WIDTH_LOGICAL,
+        PopoverKind::Subtitle => POPOVER_SUBTITLE_MAX_WIDTH_LOGICAL,
+    };
+    let popover_w = preferred_w.min(max_allowed_w);
+    if popover_w < 40.0 {
+        return None;
+    }
+
+    let popover_h =
+        visible_items as f64 * POPOVER_ROW_HEIGHT_LOGICAL + POPOVER_PADDING_Y_LOGICAL * 2.0;
+    let y = (max_bottom - popover_h).max(min_y);
+    let ideal_x = anchor.x + anchor.width * 0.5 - popover_w * 0.5;
+    let min_x = RESIZE_SIDE_BOTTOM_LOGICAL;
+    let max_x = (win_w - RESIZE_SIDE_BOTTOM_LOGICAL - popover_w).max(min_x);
+    let x = ideal_x.clamp(min_x, max_x);
+
+    let max_scroll_offset = total_items.saturating_sub(visible_items);
+    let clamped_scroll = scroll_offset.min(max_scroll_offset);
+    let mut items = Vec::with_capacity(visible_items);
+    for (idx, &id) in item_ids
+        .iter()
+        .skip(clamped_scroll)
+        .take(visible_items)
+        .enumerate()
+    {
+        items.push(PopoverItemLayout {
+            id,
+            rect: LogicalRect {
+                x,
+                y: y + POPOVER_PADDING_Y_LOGICAL + idx as f64 * POPOVER_ROW_HEIGHT_LOGICAL,
+                width: popover_w,
+                height: POPOVER_ROW_HEIGHT_LOGICAL,
+            },
+        });
+    }
+
+    Some(PopoverLayout {
+        kind,
+        rect: LogicalRect {
+            x,
+            y,
+            width: popover_w,
+            height: popover_h,
+        },
+        items,
+        total_items,
+        visible_items,
+        scroll_offset: clamped_scroll,
+        max_scroll_offset,
     })
 }
 
