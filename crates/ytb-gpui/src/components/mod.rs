@@ -10,6 +10,7 @@ pub mod select;
 pub mod text_input;
 pub mod toast;
 pub mod toggle;
+pub mod tooltip;
 pub mod video_actions;
 pub mod video_context_menu;
 pub mod video_row;
