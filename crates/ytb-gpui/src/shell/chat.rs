@@ -27,6 +27,7 @@ use ytb_core::workflow;
 use crate::components::button::{button, ButtonVariant};
 use crate::components::chat_list::{render_chat_list, ChatListOptions};
 use crate::components::toast::ToastKind;
+use crate::components::tooltip::text_tooltip;
 use crate::i18n::{t, t_fmt};
 use crate::logic::chat::{
     compact_chat_buffer, enqueue_chat_events, plan_chat_panel_cleanup, plan_chat_panel_reconcile,
@@ -784,16 +785,19 @@ impl ShellView {
                             .text_color(theme.fg_strong)
                             .child(t(lang, "chat.title")),
                     )
-                    .child(button(
-                        SharedString::from(format!("p-{instance_id}-chat-popup")),
-                        t(lang, "chat.popup"),
-                        ButtonVariant::Ghost,
-                        false,
-                        theme,
-                        cx.listener(move |this, _, _, cx| {
-                            this.open_chat_popup(instance_id, vid_for_popup.clone(), cx);
-                        }),
-                    )),
+                    .child(
+                        button(
+                            SharedString::from(format!("p-{instance_id}-chat-popup")),
+                            t(lang, "chat.popup"),
+                            ButtonVariant::Ghost,
+                            false,
+                            theme,
+                            cx.listener(move |this, _, _, cx| {
+                                this.open_chat_popup(instance_id, vid_for_popup.clone(), cx);
+                            }),
+                        )
+                        .tooltip(text_tooltip(t(lang, "chat.popup.hint"), theme)),
+                    ),
             );
 
         if let Some(panel) = self.chat_panels.get(&instance_id) {

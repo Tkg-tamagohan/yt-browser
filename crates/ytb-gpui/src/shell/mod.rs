@@ -96,7 +96,7 @@ use crate::pages::search::SearchPageState;
 use crate::pages::settings::SettingsPageState;
 use crate::platform;
 use crate::platform::paths::AppPaths;
-use crate::theme::{Density, Theme, ThemeMode, UiFontFamily};
+use crate::theme::{Density, Theme, ThemeMode, UiFontFamily, UiFontGlobal};
 
 const NORMAL_TOAST_DURATION: Duration = Duration::from_secs(6);
 const SETTING_WINDOW_SCREEN: &str = "window.screen";
@@ -956,6 +956,9 @@ impl ShellView {
         let isolated_perf = init.paths.isolated_perf;
         let tz_offset_minutes = init.db.local_tz_offset_minutes().unwrap_or(0);
 
+        // 独立ルート描画のツールチップへ起動時 UI フォントを同期する
+        cx.set_global(UiFontGlobal(init.initial_ui_font));
+
         // 起動時に保留されていた deep link をドレインする
         let drained_urls = init.pending_urls.drain();
         // 既存プレイヤー一覧を初期同期する
@@ -1270,6 +1273,7 @@ impl ShellView {
 
     pub(crate) fn apply_ui_font(&mut self, font: UiFontFamily, cx: &mut Context<Self>) {
         self.ui_font = font;
+        cx.set_global(UiFontGlobal(font));
         cx.notify();
     }
 
