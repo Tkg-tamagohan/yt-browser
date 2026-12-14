@@ -585,6 +585,11 @@ pub fn should_show_search_all_categories_action(
     category.is_some() && !query.trim().is_empty() && visible_count == 0
 }
 
+/// 未保存変更の有無に応じて差分展開フラグを正規化する（変更 0 件時は自動で閉鎖へ戻す）。
+pub fn reconcile_settings_diff_expanded(diff_expanded: bool, has_changes: bool) -> bool {
+    diff_expanded && has_changes
+}
+
 /// `QueuePanel` 開閉状態を考慮した `/settings` ペイン有効幅を返す。
 pub fn settings_effective_width(viewport_width: f32, queue_open: bool) -> f32 {
     if queue_open {

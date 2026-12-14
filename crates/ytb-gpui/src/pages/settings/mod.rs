@@ -9,7 +9,9 @@ mod sections_shortcuts_and_data;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
-use gpui::{div, prelude::*, px, AnyElement, App, Entity, IntoElement, SharedString, Window};
+use gpui::{
+    div, prelude::*, px, AnyElement, App, Entity, IntoElement, ScrollHandle, SharedString, Window,
+};
 use ytb_core::model::{DepStatus, MonitorInfo, YtApiStatus, YtApiTestOutcome};
 
 use crate::components::button::{button, ButtonVariant};
@@ -89,6 +91,7 @@ pub struct SettingsPageState {
     pub filter_query: String,
     pub active_category: Option<SettingsCategory>,
     pub diff_expanded: bool,
+    pub sections_scroll_handle: ScrollHandle,
     pub mgmt: SettingsMgmtState,
 
     // 全 14 入力欄
@@ -189,6 +192,7 @@ impl SettingsPageState {
             filter_query: String::new(),
             active_category: None,
             diff_expanded: false,
+            sections_scroll_handle: ScrollHandle::new(),
             mgmt,
             filter_input,
             custom_format_input,
@@ -815,7 +819,8 @@ pub fn render_settings_page(
                         .flex_wrap()
                         .items_center()
                         .gap_1p5()
-                        .flex_shrink_0()
+                        .min_w_0()
+                        .max_w_full()
                         .child(button(
                             "settings-diff-toggle-btn",
                             if diff_open {
@@ -897,6 +902,7 @@ pub fn render_settings_page(
         .min_w_0()
         .min_h_0()
         .overflow_y_scroll()
+        .track_scroll(&state.sections_scroll_handle)
         .pr_1()
         .flex()
         .flex_col()

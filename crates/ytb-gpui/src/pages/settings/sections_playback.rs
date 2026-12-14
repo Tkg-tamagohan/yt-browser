@@ -218,6 +218,7 @@ pub(super) fn push_playback_sections(
             Some(t(lang, "settings.window.geometry.desc").to_string().into()),
             div()
                 .w(px(260.0))
+                .max_w_full()
                 .child(state.pip_geometry_input.clone())
                 .into_any_element(),
             theme,

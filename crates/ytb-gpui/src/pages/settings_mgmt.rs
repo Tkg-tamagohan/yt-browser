@@ -616,7 +616,8 @@ fn ops_row(
 ) -> AnyElement {
     let mut left = div()
         .flex_1()
-        .min_w_0()
+        .min_w(px(140.0))
+        .max_w_full()
         .flex()
         .flex_col()
         .gap_0p5()
@@ -632,7 +633,6 @@ fn ops_row(
             div()
                 .w_full()
                 .min_w_0()
-                .truncate()
                 .text_xs()
                 .text_color(theme.fg_muted)
                 .child(note),
