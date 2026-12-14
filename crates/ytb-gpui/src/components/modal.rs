@@ -121,6 +121,7 @@ pub fn modal_focus_ring(
     child: impl IntoElement,
 ) -> impl IntoElement {
     div()
+        .flex_shrink_0()
         .p(px(2.0))
         .border_2()
         .rounded(px(radius_px))
@@ -245,13 +246,21 @@ pub fn modal_overlay_closable(
     let on_focus_shift_tab = on_focus_index_change;
     let frame_state_activate = frame_state;
 
-    let mut header = div().flex().items_center().justify_between().gap_2().child(
-        div()
-            .text_base()
-            .font_weight(gpui::FontWeight::SEMIBOLD)
-            .text_color(theme.fg_strong)
-            .child(title.into()),
-    );
+    let mut header = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .flex_shrink_0()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_base()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme.fg_strong)
+                .child(title.into()),
+        );
     if closable {
         let close_focused = active_slot == Some(ModalFocusSlot::CloseButton);
         let on_close_click = on_close;
@@ -279,7 +288,8 @@ pub fn modal_overlay_closable(
     let mut dialog = div()
         .id("ytb-modal-dialog")
         .w(px(440.0))
-        .max_w(px(540.0))
+        .max_w_full()
+        .max_h_full()
         .rounded_lg()
         .bg(theme.bg_panel)
         .border_1()
@@ -290,12 +300,21 @@ pub fn modal_overlay_closable(
         .flex_col()
         .gap_3()
         .child(header)
-        .child(body);
+        .child(
+            div()
+                .id("ytb-modal-body-scroll")
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .overflow_y_scroll()
+                .child(body),
+        );
 
     if !actions.is_empty() {
         let mut footer = div()
             .flex()
             .flex_wrap()
+            .flex_shrink_0()
             .justify_end()
             .items_center()
             .gap_1p5()
@@ -324,6 +343,7 @@ pub fn modal_overlay_closable(
         .id("ytb-modal-backdrop")
         .absolute()
         .inset_0()
+        .p_3()
         .bg(theme.overlay)
         .flex()
         .items_center()

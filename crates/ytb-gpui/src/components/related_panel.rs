@@ -126,6 +126,7 @@ pub fn render_related_panel(
     waiting_ids: &HashSet<String>,
     active_menu_trigger_key: Option<&str>,
     selected_row_in_panel: Option<usize>,
+    actions_placement: ActionsPlacement,
     metrics: DensityMetrics,
     theme: Theme,
     lang: Language,
@@ -280,7 +281,7 @@ pub fn render_related_panel(
                 thumb_size: ThumbSize::Md,
                 dimmed: false,
                 dense: true,
-                actions_placement: ActionsPlacement::Below,
+                actions_placement,
                 selected,
                 max_title_lines: None,
                 hide_bottom_border: false,
@@ -289,7 +290,11 @@ pub fn render_related_panel(
             },
             VideoRowSlots {
                 leading: None,
-                sub: div().child(sub_text).into_any_element(),
+                sub: div()
+                    .min_w_0()
+                    .truncate()
+                    .child(sub_text)
+                    .into_any_element(),
                 actions: actions_el.into_any_element(),
                 on_play: Some(Box::new(move |_, win, cx| {
                     on_play_title(vid_title.clone(), win, cx);

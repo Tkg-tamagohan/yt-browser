@@ -179,6 +179,7 @@ pub fn toast_stack(
                     div()
                         .flex_1()
                         .min_w_0()
+                        .overflow_hidden()
                         .text_sm()
                         .text_color(theme.fg)
                         .child(item.message.clone()),
