@@ -8,8 +8,10 @@ use std::rc::Rc;
 use gpui::{div, prelude::*, AnyElement, App, FocusHandle, Window};
 use ytb_core::updater::AvailableUpdate;
 
-use crate::components::button::{button, ButtonVariant};
-use crate::components::modal::{modal_overlay_closable, DismissModal};
+use crate::components::button::ButtonVariant;
+use crate::components::modal::{
+    modal_overlay_closable, DismissModal, ModalAction, ModalFocusIndexCb,
+};
 use crate::i18n::{t, t_fmt, Language};
 use crate::theme::Theme;
 
@@ -22,8 +24,10 @@ pub fn render_update_modal(
     update: &AvailableUpdate,
     installing: bool,
     apply_disabled: bool,
+    focused_index: usize,
     theme: Theme,
     lang: Language,
+    on_focus_index_change: ModalFocusIndexCb,
     on_dismiss: UnitCb,
     on_apply: UnitCb,
 ) -> AnyElement {
@@ -42,39 +46,32 @@ pub fn render_update_modal(
                 &[("version", update.version.as_str())],
             )));
 
-    if installing {
+    let actions = if installing {
         body = body.child(
             div()
                 .text_xs()
                 .text_color(theme.fg_muted)
                 .child(t(lang, "update.installing").to_string()),
         );
+        Vec::new()
     } else {
-        body = body.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .justify_end()
-                .gap_2()
-                .pt_2()
-                .child(button(
-                    "update-modal-later",
-                    t(lang, "update.later"),
-                    ButtonVariant::Default,
-                    false,
-                    theme,
-                    move |_, win, cx| on_dismiss_later(win, cx),
-                ))
-                .child(button(
-                    "update-modal-apply",
-                    t(lang, "update.apply"),
-                    ButtonVariant::Primary,
-                    apply_disabled,
-                    theme,
-                    move |_, win, cx| on_apply(win, cx),
-                )),
-        );
-    }
+        vec![
+            ModalAction {
+                id: "update-modal-later".into(),
+                label: t(lang, "update.later").into(),
+                variant: ButtonVariant::Default,
+                disabled: false,
+                on_activate: on_dismiss_later,
+            },
+            ModalAction {
+                id: "update-modal-apply".into(),
+                label: t(lang, "update.apply").into(),
+                variant: ButtonVariant::Primary,
+                disabled: apply_disabled,
+                on_activate: on_apply,
+            },
+        ]
+    };
 
     modal_overlay_closable(
         focus_handle,
@@ -82,9 +79,12 @@ pub fn render_update_modal(
         t(lang, "common.close"),
         !installing,
         body.into_any_element(),
+        actions,
+        focused_index,
         theme,
+        on_focus_index_change,
         move |_: &DismissModal, win, cx| on_dismiss_action(win, cx),
-        move |_, win, cx| on_dismiss_close(win, cx),
+        on_dismiss_close,
     )
     .into_any_element()
 }

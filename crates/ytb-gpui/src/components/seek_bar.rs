@@ -4,8 +4,9 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    canvas, div, prelude::*, px, relative, rgb, Context, EventEmitter, FocusHandle, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, Window,
+    canvas, div, prelude::*, px, relative, rgb, App, Context, EventEmitter, FocusHandle, Focusable,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render,
+    Window,
 };
 
 use crate::i18n::{sponsor_action_label, sponsor_category_label, t, Language};
@@ -39,6 +40,12 @@ pub struct SeekBar {
 }
 
 impl EventEmitter<SeekBarEvent> for SeekBar {}
+
+impl Focusable for SeekBar {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
 
 impl SeekBar {
     pub fn new(cx: &mut Context<Self>, theme: Theme, lang: Language, show_segments: bool) -> Self {
