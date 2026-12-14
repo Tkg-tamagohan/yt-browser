@@ -567,6 +567,7 @@ impl ShellView {
                     |this, _, event: &TextInputEvent, cx| match event {
                         TextInputEvent::Change(val) => {
                             ($on_change)(this, val.clone());
+                            this.sync_settings_diff_expanded();
                             cx.notify();
                         }
                         TextInputEvent::Submit(_) | TextInputEvent::Cancel => {}
@@ -1376,8 +1377,10 @@ impl ShellView {
         self.toasts.dismiss(id);
         match action {
             ToastAction::OpenDeps => {
-                // 既存の節検索フィルタで依存・診断節が隠れないよう解除してから遷移する（FR-95）
+                // 既存の節検索フィルタ・カテゴリ絞り込みで依存・診断節が隠れないよう解除してから遷移する（FR-95）
                 self.settings.filter_query.clear();
+                self.settings.active_category = None;
+                self.settings.sections_scroll_handle = gpui::ScrollHandle::new();
                 self.settings
                     .filter_input
                     .update(cx, |i, cx| i.set_text("", cx));
@@ -1774,7 +1777,7 @@ impl Render for ShellView {
             NavTab::Feed => self.render_feed_tab(vp_w, vp_h, cx).into_any_element(),
             NavTab::Search => self.render_search_tab(vp_w, cx).into_any_element(),
             NavTab::Library => self.render_library_tab(vp_w, cx).into_any_element(),
-            NavTab::Settings => self.render_settings_tab(cx).into_any_element(),
+            NavTab::Settings => self.render_settings_tab(vp_w, cx).into_any_element(),
         };
 
         let toast_dismiss_entity = cx.entity().clone();

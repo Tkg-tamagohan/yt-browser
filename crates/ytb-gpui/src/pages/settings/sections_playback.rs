@@ -218,6 +218,7 @@ pub(super) fn push_playback_sections(
             Some(t(lang, "settings.window.geometry.desc").to_string().into()),
             div()
                 .w(px(260.0))
+                .max_w_full()
                 .child(state.pip_geometry_input.clone())
                 .into_any_element(),
             theme,
@@ -413,7 +414,7 @@ pub(super) fn push_playback_sections(
                 .get(cat)
                 .map(String::as_str)
                 .unwrap_or("off");
-            let mut action_btns = div().flex().items_center().gap_1();
+            let mut action_btns = div().flex().flex_wrap().items_center().gap_1();
             for (act_idx, &act) in SPONSOR_ACTIONS.iter().enumerate() {
                 let active = current_act == act;
                 let cat_s = cat.to_string();
@@ -450,6 +451,7 @@ pub(super) fn push_playback_sections(
             rows = rows.child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_2()
@@ -458,6 +460,7 @@ pub(super) fn push_playback_sections(
                     .border_color(theme.border_row)
                     .child(
                         div()
+                            .min_w_0()
                             .text_xs()
                             .text_color(theme.fg)
                             .child(t(lang, sponsor_category_label_key(cat)).to_string()),

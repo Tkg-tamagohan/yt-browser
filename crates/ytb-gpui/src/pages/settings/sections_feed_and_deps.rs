@@ -5,6 +5,7 @@ use ytb_core::model::{YtApiAvailability, YtApiStatus};
 
 use crate::components::button::{button, ButtonVariant};
 use crate::components::toggle::toggle;
+use crate::components::tooltip::text_tooltip;
 use crate::i18n::{t, t_fmt};
 use crate::logic::format::fmt_broadcast_datetime;
 use crate::logic::settings::{
@@ -354,17 +355,33 @@ pub(super) fn push_deps_and_diag_sections(
                     .child(t(lang, "deps.loading").to_string()),
             );
         } else {
-            for dep in deps_list {
+            for (idx, dep) in deps_list.iter().enumerate() {
                 let (status_text, status_color) = if dep.detected {
                     (t(lang, "deps.ok"), theme.success)
                 } else {
                     (t(lang, "deps.missing"), theme.danger)
                 };
+                let path_display = dep.path.clone().unwrap_or_else(|| "—".to_string());
+                let path_cell = div()
+                    .id(("set-dep-path", idx))
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(theme.fg_muted)
+                    .truncate()
+                    .child(path_display);
+                let path_cell = match dep.path.as_deref() {
+                    Some(raw_path) if !raw_path.is_empty() => {
+                        path_cell.tooltip(text_tooltip(raw_path.to_string(), theme))
+                    }
+                    _ => path_cell,
+                };
                 list = list.child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
-                        .gap_3()
+                        .gap_x_2()
+                        .gap_y_1()
                         .py_1()
                         .border_t_1()
                         .border_color(theme.border_row)
@@ -390,15 +407,7 @@ pub(super) fn push_deps_and_diag_sections(
                                 .whitespace_nowrap()
                                 .child(dep.version.clone().unwrap_or_else(|| "—".to_string())),
                         )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_color(theme.fg_muted)
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .child(dep.path.clone().unwrap_or_else(|| "—".to_string())),
-                        ),
+                        .child(path_cell),
                 );
             }
         }

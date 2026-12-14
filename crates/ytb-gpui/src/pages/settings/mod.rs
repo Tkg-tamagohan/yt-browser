@@ -9,7 +9,9 @@ mod sections_shortcuts_and_data;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
-use gpui::{div, prelude::*, px, AnyElement, App, Entity, IntoElement, SharedString, Window};
+use gpui::{
+    div, prelude::*, px, AnyElement, App, Entity, IntoElement, ScrollHandle, SharedString, Window,
+};
 use ytb_core::model::{DepStatus, MonitorInfo, YtApiStatus, YtApiTestOutcome};
 
 use crate::components::button::{button, ButtonVariant};
@@ -18,9 +20,11 @@ use crate::i18n::{t, t_fmt, Language};
 use crate::logic::async_guard::RequestGeneration;
 use crate::logic::settings::{
     can_edit_or_save_settings, default_settings_form_state, diff_settings_form_state,
-    filter_section_ids, is_settings_custom_quality_input_visible,
-    is_settings_section_input_visible, SettingsChangeItem, SettingsFormState, SettingsSectionId,
-    CUSTOM_QUALITY, DEFAULT_PIP_GEOMETRY,
+    filter_section_ids_with_category, is_settings_custom_quality_input_visible,
+    is_settings_section_input_visible, settings_use_sidebar_layout,
+    should_show_search_all_categories_action, SettingsCategory, SettingsChangeItem,
+    SettingsFormState, SettingsSectionId, CUSTOM_QUALITY, DEFAULT_PIP_GEOMETRY,
+    SETTINGS_SIDEBAR_WIDTH_PX,
 };
 use crate::logic::settings_mgmt::NoticeHistoryStore;
 use crate::pages::settings_mgmt::{SettingsMgmtCallbacks, SettingsMgmtState};
@@ -85,6 +89,9 @@ pub struct SettingsPageState {
     pub show_po_token: bool,
     pub show_api_key: bool,
     pub filter_query: String,
+    pub active_category: Option<SettingsCategory>,
+    pub diff_expanded: bool,
+    pub sections_scroll_handle: ScrollHandle,
     pub mgmt: SettingsMgmtState,
 
     // 全 14 入力欄
@@ -183,6 +190,9 @@ impl SettingsPageState {
             show_po_token: false,
             show_api_key: false,
             filter_query: String::new(),
+            active_category: None,
+            diff_expanded: false,
+            sections_scroll_handle: ScrollHandle::new(),
             mgmt,
             filter_input,
             custom_format_input,
@@ -364,10 +374,13 @@ impl SettingsPageState {
 pub type UnitCb = Rc<dyn Fn(&mut Window, &mut App)>;
 pub type StrCb = Rc<dyn Fn(String, &mut Window, &mut App)>;
 pub type PairStrCb = Rc<dyn Fn(String, String, &mut Window, &mut App)>;
+pub type CategoryCb = Rc<dyn Fn(Option<SettingsCategory>, &mut Window, &mut App)>;
 
 /// `/settings` 画面のユーザー操作コールバック束。
 pub struct SettingsCallbacks {
     pub on_clear_filter: UnitCb,
+    pub on_select_category: CategoryCb,
+    pub on_toggle_diff_expanded: UnitCb,
     pub on_reload: UnitCb,
     pub on_save: UnitCb,
     pub on_reset: UnitCb,
@@ -517,6 +530,130 @@ pub(super) struct SettingsSectionRenderCtx<'a> {
     pub mgmt_cb: &'a SettingsMgmtCallbacks,
 }
 
+fn render_category_nav_item(
+    id: (&'static str, usize),
+    label: &'static str,
+    category: Option<SettingsCategory>,
+    selected: bool,
+    is_sidebar: bool,
+    theme: Theme,
+    on_select: CategoryCb,
+) -> AnyElement {
+    let bg = if selected {
+        theme.bg_selected
+    } else if is_sidebar {
+        theme.bg_panel
+    } else {
+        theme.bg_deep
+    };
+    let border_color = if selected { theme.accent } else { theme.border };
+    let text_color = if selected {
+        theme.accent_bright
+    } else {
+        theme.fg_dim
+    };
+    let mut item = div()
+        .id(id)
+        .rounded_md()
+        .border_1()
+        .border_color(border_color)
+        .bg(bg)
+        .text_xs()
+        .text_color(text_color)
+        .hover(move |s| s.bg(theme.bg_hover))
+        .active(move |s| s.bg(theme.bg_active))
+        .on_click(move |_, win, cx| on_select(category, win, cx));
+    if selected {
+        item = item.font_weight(gpui::FontWeight::SEMIBOLD);
+    }
+    if is_sidebar {
+        item.w_full()
+            .px_2p5()
+            .py_1p5()
+            .child(div().min_w_0().truncate().child(label.to_string()))
+            .into_any_element()
+    } else {
+        item.px_2p5()
+            .py_1()
+            .child(label.to_string())
+            .into_any_element()
+    }
+}
+
+fn render_category_sidebar(
+    active_category: Option<SettingsCategory>,
+    theme: Theme,
+    lang: Language,
+    on_select: CategoryCb,
+) -> AnyElement {
+    let mut sidebar = div()
+        .id("settings-category-sidebar")
+        .w(px(SETTINGS_SIDEBAR_WIDTH_PX))
+        .flex_shrink_0()
+        .min_h_0()
+        .overflow_y_scroll()
+        .pr_1()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(render_category_nav_item(
+            ("settings-cat-sidebar", 0),
+            t(lang, "settings.category.all"),
+            None,
+            active_category.is_none(),
+            true,
+            theme,
+            on_select.clone(),
+        ));
+    for (idx, cat) in SettingsCategory::ALL.into_iter().enumerate() {
+        sidebar = sidebar.child(render_category_nav_item(
+            ("settings-cat-sidebar", idx + 1),
+            t(lang, cat.label_key()),
+            Some(cat),
+            active_category == Some(cat),
+            true,
+            theme,
+            on_select.clone(),
+        ));
+    }
+    sidebar.into_any_element()
+}
+
+fn render_category_pills(
+    active_category: Option<SettingsCategory>,
+    theme: Theme,
+    lang: Language,
+    on_select: CategoryCb,
+) -> AnyElement {
+    let mut pills =
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .child(render_category_nav_item(
+                ("settings-cat-pill", 0),
+                t(lang, "settings.category.all"),
+                None,
+                active_category.is_none(),
+                false,
+                theme,
+                on_select.clone(),
+            ));
+    for (idx, cat) in SettingsCategory::ALL.into_iter().enumerate() {
+        pills = pills.child(render_category_nav_item(
+            ("settings-cat-pill", idx + 1),
+            t(lang, cat.label_key()),
+            Some(cat),
+            active_category == Some(cat),
+            false,
+            theme,
+            on_select.clone(),
+        ));
+    }
+    pills.into_any_element()
+}
+
 /// `/settings` 画面全体を描画する。
 #[allow(clippy::too_many_arguments)]
 pub fn render_settings_page(
@@ -527,6 +664,8 @@ pub fn render_settings_page(
     tz_offset_minutes: i32,
     update_checking: bool,
     update_installing: bool,
+    viewport_width: f32,
+    queue_open: bool,
     theme: Theme,
     density: Density,
     lang: Language,
@@ -545,7 +684,9 @@ pub fn render_settings_page(
     };
     let has_changes = !changes.is_empty();
     let has_pending_apply = state.pending_quality_apply.is_some();
-    let visible = filter_section_ids(&state.filter_query, lang);
+    let visible =
+        filter_section_ids_with_category(state.active_category, &state.filter_query, lang);
+    let use_sidebar = settings_use_sidebar_layout(viewport_width, queue_open);
 
     let mut header = div()
         .flex_shrink_0()
@@ -571,6 +712,15 @@ pub fn render_settings_page(
                 move |_, win, cx| on_clear_filter(win, cx),
             )),
     );
+
+    if !use_sidebar {
+        header = header.child(render_category_pills(
+            state.active_category,
+            theme,
+            lang,
+            cb.on_select_category.clone(),
+        ));
+    }
 
     // ---- 読込エラーバナー（未初期化時のみ表示・再読込導線付き） ----
     if let Some(err_msg) = &state.load_error {
@@ -605,7 +755,9 @@ pub fn render_settings_page(
         );
     }
 
-    // ---- 未保存変更バー ----
+    // ---- 固定 1 行高 未保存変更バー ----
+    let bar_active = has_changes || has_pending_apply;
+    let diff_open = has_changes && state.diff_expanded;
     let count_str = changes.len().to_string();
     let changes_heading = if has_changes {
         t_fmt(lang, "settings.changes.count", &[("count", &count_str)])
@@ -617,26 +769,30 @@ pub fn render_settings_page(
     } else {
         t(lang, "settings.saveAll")
     };
+    let on_toggle_diff_expanded = cb.on_toggle_diff_expanded.clone();
     let on_save = cb.on_save.clone();
     let on_reset = cb.on_reset.clone();
 
     let mut unsaved_bar = div()
-        .p(px(pad))
+        .px_3()
+        .py_1p5()
+        .min_h(px(40.0))
         .rounded_md()
-        .bg(if has_changes {
-            theme.bg_highlight
+        .bg(if bar_active {
+            theme.bg_selected
         } else {
             theme.bg_panel
         })
         .border_1()
-        .border_color(if has_changes {
+        .border_color(if bar_active {
             theme.accent
         } else {
             theme.border
         })
         .flex()
         .flex_col()
-        .gap_2()
+        .justify_center()
+        .gap_1p5()
         .child(
             div()
                 .flex()
@@ -646,9 +802,11 @@ pub fn render_settings_page(
                 .gap_2()
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .text_sm()
                         .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(if has_changes {
+                        .text_color(if bar_active {
                             theme.fg_strong
                         } else {
                             theme.fg_muted
@@ -658,8 +816,27 @@ pub fn render_settings_page(
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
-                        .gap_2()
+                        .gap_1p5()
+                        .min_w_0()
+                        .max_w_full()
+                        .child(button(
+                            "settings-diff-toggle-btn",
+                            if diff_open {
+                                t(lang, "settings.changes.hideDiff")
+                            } else {
+                                t(lang, "settings.changes.showDiff")
+                            },
+                            if diff_open {
+                                ButtonVariant::Selected
+                            } else {
+                                ButtonVariant::Ghost
+                            },
+                            !has_changes,
+                            theme,
+                            move |_, win, cx| on_toggle_diff_expanded(win, cx),
+                        ))
                         .child(button(
                             "settings-reset-btn",
                             t(lang, "settings.reset"),
@@ -679,7 +856,7 @@ pub fn render_settings_page(
                 ),
         );
 
-    if has_changes {
+    if diff_open {
         let mut diff_list = div()
             .id("settings-changes-diff")
             .max_h(px(140.0))
@@ -722,8 +899,10 @@ pub fn render_settings_page(
     let mut page = div()
         .id("settings-sections-scroll")
         .flex_1()
+        .min_w_0()
         .min_h_0()
         .overflow_y_scroll()
+        .track_scroll(&state.sections_scroll_handle)
         .pr_1()
         .flex()
         .flex_col()
@@ -732,53 +911,86 @@ pub fn render_settings_page(
 
     // ---- 検索 0 件時 ----
     if visible.is_empty() {
-        page = page.child(
-            div()
-                .p(px(pad))
-                .rounded_md()
-                .bg(theme.bg_panel)
-                .border_1()
-                .border_color(theme.border)
-                .text_sm()
-                .text_color(theme.fg_muted)
-                .child(t(lang, "settings.filter.noMatch").to_string()),
-        );
-        return div()
-            .size_full()
-            .min_h_0()
+        let mut empty_card = div()
+            .p(px(pad))
+            .rounded_md()
+            .bg(theme.bg_panel)
+            .border_1()
+            .border_color(theme.border)
             .flex()
-            .flex_col()
-            .gap(px(metrics.row_gap))
-            .child(header)
-            .child(page)
-            .into_any_element();
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.fg_muted)
+                    .child(t(lang, "settings.filter.noMatch").to_string()),
+            );
+        if should_show_search_all_categories_action(
+            state.active_category,
+            &state.filter_query,
+            visible.len(),
+        ) {
+            let on_select_all = cb.on_select_category.clone();
+            empty_card = empty_card.child(button(
+                "settings-filter-search-all",
+                t(lang, "settings.filter.searchAll"),
+                ButtonVariant::Default,
+                false,
+                theme,
+                move |_, win, cx| on_select_all(None, win, cx),
+            ));
+        }
+        page = page.child(empty_card);
+    } else {
+        let ctx = SettingsSectionRenderCtx {
+            state,
+            visible: &visible,
+            deps_list,
+            deps_loading,
+            notice_history,
+            tz_offset_minutes,
+            update_checking,
+            update_installing,
+            busy,
+            pad,
+            theme,
+            lang,
+            cb: &cb,
+            mgmt_cb: &mgmt_cb,
+        };
+        let mut cards: Vec<AnyElement> = Vec::new();
+        sections_playback::push_playback_sections(&ctx, &mut cards);
+        sections_feed_and_deps::push_feed_sections(&ctx, &mut cards);
+        sections_shortcuts_and_data::push_shortcuts_section(&ctx, &mut cards);
+        sections_playback::push_ui_and_chat_sections(&ctx, &mut cards);
+        sections_shortcuts_and_data::push_management_sections(&ctx, &mut cards);
+        sections_feed_and_deps::push_deps_and_diag_sections(&ctx, &mut cards);
+        sections_shortcuts_and_data::push_ops_notices_update_sections(&ctx, &mut cards);
+        page = page.children(cards);
     }
 
-    let ctx = SettingsSectionRenderCtx {
-        state,
-        visible: &visible,
-        deps_list,
-        deps_loading,
-        notice_history,
-        tz_offset_minutes,
-        update_checking,
-        update_installing,
-        busy,
-        pad,
-        theme,
-        lang,
-        cb: &cb,
-        mgmt_cb: &mgmt_cb,
+    let content: AnyElement = if use_sidebar {
+        let sidebar = render_category_sidebar(
+            state.active_category,
+            theme,
+            lang,
+            cb.on_select_category.clone(),
+        );
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_row()
+            .gap(px(metrics.row_gap))
+            .child(sidebar)
+            .child(page)
+            .into_any_element()
+    } else {
+        page.into_any_element()
     };
-    let mut cards: Vec<AnyElement> = Vec::new();
-    sections_playback::push_playback_sections(&ctx, &mut cards);
-    sections_feed_and_deps::push_feed_sections(&ctx, &mut cards);
-    sections_shortcuts_and_data::push_shortcuts_section(&ctx, &mut cards);
-    sections_playback::push_ui_and_chat_sections(&ctx, &mut cards);
-    sections_shortcuts_and_data::push_management_sections(&ctx, &mut cards);
-    sections_feed_and_deps::push_deps_and_diag_sections(&ctx, &mut cards);
-    sections_shortcuts_and_data::push_ops_notices_update_sections(&ctx, &mut cards);
-    page = page.children(cards);
 
     div()
         .size_full()
@@ -787,7 +999,7 @@ pub fn render_settings_page(
         .flex_col()
         .gap(px(metrics.row_gap))
         .child(header)
-        .child(page)
+        .child(content)
         .into_any_element()
 }
 
