@@ -1001,6 +1001,10 @@ const JA_MESSAGES: &[(&str, &str)] = &[
     ("player.desc.tooltip", "動画の概要欄を表示 / 非表示"),
     ("player.chat.tooltip", "埋め込みライブチャットを表示 / 非表示"),
     (
+        "player.chatPopout.tooltip",
+        "ライブチャットを別ウィンドウで開く（埋め込みチャット表示中は閉じます）",
+    ),
+    (
         "player.queue.tooltip",
         "このプレイヤーのキューパネルを開く (Q)",
     ),
@@ -2007,6 +2011,10 @@ const EN_MESSAGES: &[(&str, &str)] = &[
     ),
     ("player.desc.tooltip", "Toggle video description"),
     ("player.chat.tooltip", "Toggle embedded live chat"),
+    (
+        "player.chatPopout.tooltip",
+        "Open live chat in a separate window (closes embedded chat if open)",
+    ),
     (
         "player.queue.tooltip",
         "Open queue panel for this player (Q)",

@@ -852,22 +852,23 @@ impl ShellView {
             t(lang, "play.ytdlp.missing").to_string()
         };
 
-        let ytdlp_path_found = self
+        let ytdlp_ready = self
             .ytdlp_status
             .as_ref()
-            .and_then(|st| st.path.as_ref())
-            .is_some();
+            .is_some_and(|st| is_ytdlp_ready(st.path.as_deref(), st.version.as_deref()));
         let ytdlp_version = self
             .ytdlp_status
             .as_ref()
             .and_then(|st| st.version.as_deref())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
             .unwrap_or("?");
         let expand_diag = should_expand_play_diag(
             self.db_schema_version,
             self.db_error.as_deref(),
             self.ytdlp_checking,
             self.ytdlp_updating,
-            ytdlp_path_found,
+            ytdlp_ready,
         );
         let diag_status_el = if expand_diag {
             let db_color = if self.db_error.is_some() {
@@ -875,7 +876,7 @@ impl ShellView {
             } else {
                 theme.fg_muted
             };
-            let ytdlp_color = if !self.ytdlp_checking && !self.ytdlp_updating && !ytdlp_path_found {
+            let ytdlp_color = if !self.ytdlp_checking && !self.ytdlp_updating && !ytdlp_ready {
                 theme.warn
             } else {
                 theme.fg_muted
@@ -1495,7 +1496,7 @@ impl ShellView {
                                 this.open_chat_popup(instance_id, vid_for_popout.clone(), cx);
                             }),
                         )
-                        .tooltip(text_tooltip(t(lang, "chat.popup.hint"), theme)),
+                        .tooltip(text_tooltip(t(lang, "player.chatPopout.tooltip"), theme)),
                     )
                     .child(
                         button(
@@ -1905,22 +1906,27 @@ fn parse_description_lines(text: &str) -> Vec<CachedDescLine> {
         .collect()
 }
 
+/// `yt-dlp` のパス解決と `--version` 応答取得の双方が成功しているか判定する。
+fn is_ytdlp_ready(path: Option<&str>, version: Option<&str>) -> bool {
+    path.is_some_and(|p| !p.trim().is_empty()) && version.is_some_and(|v| !v.trim().is_empty())
+}
+
 /// 再生入力カード下部診断行を詳細前面表示へ展開すべきか判定する。
 ///
-/// DB スキーマ初期化済み・DB エラーなし・`yt-dlp` 確認/更新中でない・`yt-dlp` 検出済みを
-/// すべて満たす正常時のみ `false`（コンパクト 1 行表示）を返す。
+/// DB スキーマ初期化済み・DB エラーなし・`yt-dlp` 確認/更新中でない・`yt-dlp` 実行確認済み
+/// （パス解決かつバージョン応答取得済み）をすべて満たす正常時のみ `false`（コンパクト 1 行表示）を返す。
 fn should_expand_play_diag(
     db_schema_version: Option<u32>,
     db_error: Option<&str>,
     ytdlp_checking: bool,
     ytdlp_updating: bool,
-    ytdlp_path_found: bool,
+    ytdlp_ready: bool,
 ) -> bool {
     !(db_schema_version.is_some()
         && db_error.is_none()
         && !ytdlp_checking
         && !ytdlp_updating
-        && ytdlp_path_found)
+        && ytdlp_ready)
 }
 
 /// 現在再生速度に一致するプリセット値文字列を返す（該当なし時は空文字）。
@@ -2031,5 +2037,32 @@ mod tests {
         assert_eq!(selected_speed_preset(1.1), "");
         assert_eq!(selected_speed_preset(3.0), "");
         assert_eq!(selected_speed_preset(f64::NAN), "");
+    }
+
+    /// PL-06: `ytdlp.path` に不正パスや起動不能バイナリ（`path: Some`, `version: None`/空）がある場合は正常縮約せず展開すること。
+    #[test]
+    fn pl_06_invalid_ytdlp_path_without_version_is_not_ready_and_expands() {
+        assert!(!is_ytdlp_ready(Some("/invalid/yt-dlp"), None));
+        assert!(!is_ytdlp_ready(Some("/invalid/yt-dlp"), Some("")));
+        assert!(!is_ytdlp_ready(Some("/invalid/yt-dlp"), Some("   ")));
+        assert!(!is_ytdlp_ready(Some(""), Some("2025.01.01")));
+        assert!(!is_ytdlp_ready(None, Some("2025.01.01")));
+        assert!(should_expand_play_diag(
+            Some(10),
+            None,
+            false,
+            false,
+            is_ytdlp_ready(Some("/invalid/yt-dlp"), None)
+        ));
+
+        let ready = is_ytdlp_ready(Some("/usr/bin/yt-dlp"), Some("2025.01.01"));
+        assert!(ready);
+        assert!(!should_expand_play_diag(
+            Some(10),
+            None,
+            false,
+            false,
+            ready
+        ));
     }
 }
