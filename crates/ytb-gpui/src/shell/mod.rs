@@ -1561,11 +1561,18 @@ impl ShellView {
     // 描画ヘルパ
     // =========================================================================
 
-    fn render_nav_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_nav_bar(&self, vp_w: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         let lang = self.lang;
+        let compact = nav_bar_is_compact(vp_w);
+        let item_gap = if compact { px(4.0) } else { px(6.0) };
 
-        let mut nav_items = div().flex().items_center().gap_4().flex_shrink_0();
+        let mut nav_items = div()
+            .flex()
+            .items_center()
+            .min_w_0()
+            .when(compact, |el| el.gap_2p5())
+            .when(!compact, |el| el.gap_4().flex_shrink_0());
         for tab in NavTab::ALL {
             let active = self.active_tab == tab;
             let label = t(lang, tab.label_key()).to_string();
@@ -1588,7 +1595,7 @@ impl ShellView {
                     .group(group_name)
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(item_gap)
                     .text_sm()
                     .whitespace_nowrap()
                     .text_color(if active {
@@ -1631,7 +1638,7 @@ impl ShellView {
             .group("nav-tab-queue")
             .flex()
             .items_center()
-            .gap(px(6.0))
+            .gap(item_gap)
             .text_sm()
             .whitespace_nowrap()
             .flex_shrink_0()
@@ -1652,7 +1659,8 @@ impl ShellView {
 
         div()
             .w_full()
-            .px_6()
+            .when(compact, |el| el.px_3().gap_2())
+            .when(!compact, |el| el.px_6().gap_4())
             .py_3()
             .bg(theme.bg_panel)
             .border_b_1()
@@ -1660,7 +1668,6 @@ impl ShellView {
             .flex()
             .items_center()
             .justify_between()
-            .gap_4()
             .child(nav_items)
             .child(queue_btn)
     }
@@ -1740,6 +1747,17 @@ impl ShellView {
     }
 }
 
+/// 上部ナビバーを狭幅コンパクト配置へ切り替えるビューポート幅閾値（px）。
+///
+/// 最小幅 `600px` で英語 5 タブ＋`Queue (999)`＋3 フォントすべてを 1 行へ収めるため、
+/// `720px` 未満で外側パディングと項目間隔を詰める。
+pub(crate) const NAV_BAR_COMPACT_BREAKPOINT_PX: f32 = 720.0;
+
+/// 上部ナビバーを狭幅コンパクト配置で描画すべきか判定する。
+pub(crate) fn nav_bar_is_compact(viewport_width: f32) -> bool {
+    viewport_width < NAV_BAR_COMPACT_BREAKPOINT_PX
+}
+
 impl Render for ShellView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.first_frame_logged {
@@ -1773,7 +1791,7 @@ impl Render for ShellView {
             || self.active_tab == NavTab::Settings;
 
         let body = match self.active_tab {
-            NavTab::Play => self.render_play_tab(cx).into_any_element(),
+            NavTab::Play => self.render_play_tab(vp_w, cx).into_any_element(),
             NavTab::Feed => self.render_feed_tab(vp_w, vp_h, cx).into_any_element(),
             NavTab::Search => self.render_search_tab(vp_w, cx).into_any_element(),
             NavTab::Library => self.render_library_tab(vp_w, cx).into_any_element(),
@@ -1860,7 +1878,7 @@ impl Render for ShellView {
                     this.close_play_dropdown(cx);
                 }),
             )
-            .child(self.render_nav_bar(cx))
+            .child(self.render_nav_bar(vp_w, cx))
             .child(main_area);
 
         // `/` 再生タブのプルダウンオーバーレイ（スクロールクリップ回避のためルート直下へ配置）
@@ -2219,5 +2237,15 @@ mod tests {
             ..base.clone()
         };
         assert_ne!(base, diff_urls);
+    }
+
+    /// NAV-01: 最小ウィンドウ幅（600px）および 720px 閾値でナビバーのコンパクト判定が切り替わる。
+    #[test]
+    fn nav_01_compact_breakpoint_handles_min_window_and_wide() {
+        assert_eq!(NAV_BAR_COMPACT_BREAKPOINT_PX, 720.0);
+        assert!(nav_bar_is_compact(600.0));
+        assert!(nav_bar_is_compact(719.9));
+        assert!(!nav_bar_is_compact(720.0));
+        assert!(!nav_bar_is_compact(1280.0));
     }
 }
