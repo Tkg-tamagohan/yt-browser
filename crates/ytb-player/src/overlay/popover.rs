@@ -5,8 +5,9 @@ use crate::subtitle::shared_system_font;
 
 use super::control_bar::{format_speed_label, quantize_speed_centi};
 use super::layout::{
-    PopoverItemId, PopoverKind, PopoverLayout, POPOVER_PADDING_Y_LOGICAL,
-    POPOVER_ROW_HEIGHT_LOGICAL, POPOVER_SCROLLBAR_MARGIN_LOGICAL, POPOVER_SCROLLBAR_WIDTH_LOGICAL,
+    effective_overlay_scale, quantize_scale_milli, PopoverItemId, PopoverKind, PopoverLayout,
+    POPOVER_PADDING_Y_LOGICAL, POPOVER_ROW_HEIGHT_LOGICAL, POPOVER_SCROLLBAR_MARGIN_LOGICAL,
+    POPOVER_SCROLLBAR_WIDTH_LOGICAL,
 };
 use super::raster::{
     draw_checkmark_icon, draw_rounded_rect_sdf, draw_text_in_box, truncate_title_with_ellipsis,
@@ -66,6 +67,7 @@ pub fn selected_popover_item(
             .iter()
             .map(|&s| quantize_speed_centi(s))
             .min_by_key(|&preset| preset.abs_diff(speed_centi))
+            .filter(|&preset| preset.abs_diff(speed_centi) <= 1)
             .map(PopoverItemId::Speed),
         PopoverKind::Subtitle => Some(match sid {
             SidSelection::No => PopoverItemId::SubtitleNo,
@@ -115,8 +117,8 @@ pub fn build_popover_visual_key(
     if surface_width == 0 || surface_height == 0 || layout.items.is_empty() {
         return None;
     }
-    let scale = scale.max(0.25);
-    let scale_milli = (scale * 1000.0).round().max(250.0) as u32;
+    let scale_milli = quantize_scale_milli(scale);
+    let scale = effective_overlay_scale(scale);
     let x_px = (layout.rect.x * scale)
         .round()
         .clamp(0.0, surface_width.saturating_sub(1) as f64) as i32;

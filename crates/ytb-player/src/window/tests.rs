@@ -1138,11 +1138,38 @@ fn p2_win_001_popover_auto_hide_suppression_rearm_and_wait_recovery() {
 fn p2_win_002_popover_wheel_scroll_consumption_and_resize_auto_close() {
     use crate::overlay::PopoverKind;
 
-    assert_eq!(apply_popover_wheel_scroll(0, 122, -1.0), 1);
-    assert_eq!(apply_popover_wheel_scroll(0, 122, -5.0), 5);
-    assert_eq!(apply_popover_wheel_scroll(120, 122, -10.0), 122);
-    assert_eq!(apply_popover_wheel_scroll(3, 122, 10.0), 0);
-    assert_eq!(apply_popover_wheel_scroll(5, 0, -1.0), 0);
+    // 1) 端数蓄積スクロール: 整数 1 ノッチは即時移動、高分解能 0.125x8 は 8 回目で 1 行移動、方向反転で端数破棄
+    let mut accum = 0.0;
+    assert_eq!(accumulate_popover_wheel_scroll(0, 122, &mut accum, -1.0), 1);
+    assert_eq!(accumulate_popover_wheel_scroll(1, 122, &mut accum, -5.0), 6);
+    assert_eq!(
+        accumulate_popover_wheel_scroll(120, 122, &mut accum, -10.0),
+        122
+    );
+    assert_eq!(accum, 0.0);
+    assert_eq!(accumulate_popover_wheel_scroll(3, 122, &mut accum, 10.0), 0);
+    assert_eq!(accum, 0.0);
+    assert_eq!(accumulate_popover_wheel_scroll(5, 0, &mut accum, -1.0), 0);
+
+    let mut frac_offset = 0;
+    let mut frac_accum = 0.0;
+    for step in 0..7 {
+        frac_offset = accumulate_popover_wheel_scroll(frac_offset, 122, &mut frac_accum, -0.125);
+        assert_eq!(
+            frac_offset, 0,
+            "高分解能ホイール {step} 回目までは 1 行未満で暴走しないこと"
+        );
+    }
+    frac_offset = accumulate_popover_wheel_scroll(frac_offset, 122, &mut frac_accum, -0.125);
+    assert_eq!(frac_offset, 1, "8 回目で合計 -1.0 に達し 1 行進むこと");
+    assert_eq!(frac_accum, 0.0);
+    // 途中まで下方向蓄積後に上方向へ反転すると下方向端数を破棄して上方向蓄積へ切り替わる
+    frac_offset = accumulate_popover_wheel_scroll(frac_offset, 122, &mut frac_accum, -0.5);
+    assert_eq!(frac_offset, 1);
+    frac_offset = accumulate_popover_wheel_scroll(frac_offset, 122, &mut frac_accum, 0.5);
+    assert_eq!(frac_offset, 1);
+    frac_offset = accumulate_popover_wheel_scroll(frac_offset, 122, &mut frac_accum, 0.5);
+    assert_eq!(frac_offset, 0);
 
     let link = Arc::new(WindowPlaybackLink::new());
     link.update_overlay_snapshot(|snap| {
@@ -1183,10 +1210,28 @@ fn p2_win_002_popover_wheel_scroll_consumption_and_resize_auto_close() {
     assert_eq!(app.popover_scroll_offset, 1);
     assert!(link.drain_input_events().is_empty());
 
+    // タッチパッド PixelDelta の微小連続入力（-10 px × 3 = -30 px = 1 行）で暴走しないこと
+    app.handle_mouse_wheel_at_size(
+        MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -10.0)),
+        Some(size),
+    );
+    assert_eq!(app.popover_scroll_offset, 1);
+    app.handle_mouse_wheel_at_size(
+        MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -10.0)),
+        Some(size),
+    );
+    assert_eq!(app.popover_scroll_offset, 1);
+    app.handle_mouse_wheel_at_size(
+        MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -10.0)),
+        Some(size),
+    );
+    assert_eq!(app.popover_scroll_offset, 2);
+    assert!(link.drain_input_events().is_empty());
+
     // ポップオーバー外の映像領域上では既存の音量調整ホイールが維持される
     app.last_cursor_logical = Some((40.0, 180.0));
     app.handle_mouse_wheel_at_size(MouseScrollDelta::LineDelta(0.0, 1.0), Some(size));
-    assert_eq!(app.popover_scroll_offset, 1);
+    assert_eq!(app.popover_scroll_offset, 2);
     assert_eq!(
         link.drain_input_events(),
         vec![WindowInputEvent::AdjustVolumeTicks(1.0)]
@@ -1196,6 +1241,7 @@ fn p2_win_002_popover_wheel_scroll_consumption_and_resize_auto_close() {
     app.validate_open_popover_for_size((240.0, 360.0), 1.0, 240);
     assert_eq!(app.open_popover, None);
     assert_eq!(app.popover_scroll_offset, 0);
+    assert_eq!(app.popover_wheel_accum, 0.0);
     assert!(app.overlay_hide_deadline.is_some());
     assert!(app.build_overlay_visual_keys(240, 360).popover.is_none());
 
@@ -1209,5 +1255,78 @@ fn p2_win_002_popover_wheel_scroll_consumption_and_resize_auto_close() {
     assert_eq!(
         app.open_popover, None,
         "極小高 (180 px) ではポップオーバーが開いたまま残らないこと"
+    );
+}
+
+#[test]
+fn p2_win_003_popover_resize_passthrough_scale_factor_and_pending_resize_validation() {
+    use crate::overlay::{PopoverItemId, PopoverKind};
+
+    // 1) ポップオーバー展開中の Zone 1 リサイズ帯左押下は外クリック閉鎖へ吸収せずリサイズ開始経路へ通す
+    for edge in [
+        ResizeEdge::North,
+        ResizeEdge::South,
+        ResizeEdge::East,
+        ResizeEdge::West,
+        ResizeEdge::NorthEast,
+        ResizeEdge::NorthWest,
+        ResizeEdge::SouthEast,
+        ResizeEdge::SouthWest,
+    ] {
+        assert_eq!(
+            classify_left_press_while_popover_open(HitZone::Resize(edge)),
+            PopoverLeftPressDecision::PassthroughResize
+        );
+    }
+    assert_eq!(
+        classify_left_press_while_popover_open(HitZone::PopoverItem(PopoverItemId::Speed(125))),
+        PopoverLeftPressDecision::PressItem(PopoverItemId::Speed(125))
+    );
+    assert_eq!(
+        classify_left_press_while_popover_open(HitZone::PopoverBackground),
+        PopoverLeftPressDecision::ConsumeBackground
+    );
+    assert_eq!(
+        classify_left_press_while_popover_open(HitZone::ControlBarWidget(
+            ControlWidget::SpeedButton
+        )),
+        PopoverLeftPressDecision::PressAnchor(ControlWidget::SpeedButton)
+    );
+    assert_eq!(
+        classify_left_press_while_popover_open(HitZone::ControlBarWidget(
+            ControlWidget::SubtitleButton
+        )),
+        PopoverLeftPressDecision::PressAnchor(ControlWidget::SubtitleButton)
+    );
+    for outside in [
+        HitZone::VideoCanvas,
+        HitZone::ControlBarBackground,
+        HitZone::TitleBarDrag,
+        HitZone::TitleBarButton(TitleBarButton::Close),
+        HitZone::ControlBarWidget(ControlWidget::PlayPause),
+    ] {
+        assert_eq!(
+            classify_left_press_while_popover_open(outside),
+            PopoverLeftPressDecision::DismissOutside
+        );
+    }
+
+    // 2) ScaleFactorChanged で物理寸法不変のまま論理寸法が縮小（480x360 @ 1.0 -> 240x180 @ 2.0）したとき、
+    //    非描画の open_popover が残留せず自動閉鎖・タイマー再評価されること
+    let link = Arc::new(WindowPlaybackLink::new());
+    let mut app = PlayerWindowApp::new(Arc::clone(&link), "test".to_string(), None);
+    app.overlay_visible = true;
+    app.last_scale_factor = 1.0;
+    app.pending_resize = Some((480, 360));
+    app.last_cursor_logical = Some((120.0, 90.0)); // VideoCanvas
+    app.toggle_popover(PopoverKind::Speed, (480.0, 360.0));
+    assert_eq!(app.open_popover, Some(PopoverKind::Speed));
+    assert_eq!(app.effective_overlay_pixel_dimensions(), Some((480, 360)));
+
+    app.handle_scale_factor_changed(2.0);
+    assert_eq!(app.open_popover, None);
+    assert!(
+        app.overlay_hide_deadline.is_some(),
+        "ScaleFactorChanged による自動閉鎖後に VideoCanvas 上なら自動非表示タイマーが再設定されること"
     );
 }

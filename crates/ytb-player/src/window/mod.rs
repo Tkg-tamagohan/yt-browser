@@ -12,12 +12,12 @@ use crate::error::YtbError;
 use crate::model::{due_frame_tolerance, SidSelection, TimedYuv420Frame};
 use crate::overlay::{
     build_popover_item_ids, build_popover_visual_key, compute_control_bar_layout,
-    compute_popover_layout, control_bar_height_px, hit_test_window_with_context, is_pos_in_window,
-    quantize_duration_sec, quantize_position_sec, quantize_seek_fill_px, quantize_speed_centi,
-    quantize_volume_percent, seek_ratio_at_x, title_bar_height_px, ControlBarOverlayCache,
-    ControlBarVisualKey, ControlWidget, HitTestContext, HitZone, OverlayFrameVisualKeys,
-    PopoverItemId, PopoverKind, PopoverLayout, PopoverOverlayCache, TitleBarButton,
-    TitleBarOverlayCache, TitleBarVisualKey,
+    compute_popover_layout, control_bar_height_px, effective_overlay_scale,
+    hit_test_window_with_context, is_pos_in_window, quantize_duration_sec, quantize_position_sec,
+    quantize_scale_milli, quantize_seek_fill_px, quantize_speed_centi, quantize_volume_percent,
+    seek_ratio_at_x, title_bar_height_px, ControlBarOverlayCache, ControlBarVisualKey,
+    ControlWidget, HitTestContext, HitZone, OverlayFrameVisualKeys, PopoverItemId, PopoverKind,
+    PopoverLayout, PopoverOverlayCache, TitleBarButton, TitleBarOverlayCache, TitleBarVisualKey,
 };
 #[cfg(windows)]
 use crate::render::D3d11WindowSurface;
@@ -66,8 +66,9 @@ use geometry::{
 };
 #[cfg(test)]
 use input::{
-    apply_popover_wheel_scroll, mouse_wheel_volume_ticks, should_emit_seek_on_release,
-    unmodified_frame_step_key,
+    accumulate_popover_wheel_scroll, classify_left_press_while_popover_open,
+    mouse_wheel_volume_ticks, should_emit_seek_on_release, unmodified_frame_step_key,
+    PopoverLeftPressDecision,
 };
 #[cfg(test)]
 use link::WINDOW_INPUT_QUEUE_CAPACITY;
@@ -125,6 +126,7 @@ struct PlayerWindowApp {
     hovered_popover_item: Option<PopoverItemId>,
     pressed_popover_item: Option<PopoverItemId>,
     popover_scroll_offset: usize,
+    popover_wheel_accum: f64,
     hovered_button: Option<TitleBarButton>,
     pressed_button: Option<TitleBarButton>,
     hovered_control: Option<ControlWidget>,
@@ -201,6 +203,7 @@ impl PlayerWindowApp {
             hovered_popover_item: None,
             pressed_popover_item: None,
             popover_scroll_offset: 0,
+            popover_wheel_accum: 0.0,
             hovered_button: None,
             pressed_button: None,
             hovered_control: None,
@@ -315,6 +318,39 @@ impl PlayerWindowApp {
         self.hovered_popover_item = None;
         self.pressed_popover_item = None;
         self.popover_scroll_offset = 0;
+        self.popover_wheel_accum = 0.0;
+    }
+
+    /// オーバーレイ検証に使う実効物理ピクセル寸法（未適用リサイズ -> 実窓寸法 -> 既存サーフェス寸法の優先順）。
+    fn effective_overlay_pixel_dimensions(&self) -> Option<(u32, u32)> {
+        self.pending_resize
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .or_else(|| {
+                self.window.as_ref().and_then(|window| {
+                    let size = window.inner_size();
+                    (size.width > 0 && size.height > 0).then_some((size.width, size.height))
+                })
+            })
+            .or_else(|| self.surface_dimensions())
+    }
+
+    fn handle_scale_factor_changed(&mut self, scale_factor: f64) {
+        let next_scale = sanitize_scale(scale_factor);
+        let prev_scale = sanitize_scale(self.last_scale_factor);
+        if (next_scale - prev_scale).abs() > 1e-6 {
+            let ratio = next_scale / prev_scale;
+            self.reference_area_px *= ratio * ratio;
+            self.last_scale_factor = next_scale;
+            if let Some((w, h)) = self.effective_overlay_pixel_dimensions() {
+                let overlay_scale = effective_overlay_scale(next_scale);
+                self.validate_open_popover_for_size(
+                    (f64::from(w) / overlay_scale, f64::from(h) / overlay_scale),
+                    overlay_scale,
+                    w,
+                );
+            }
+            self.request_overlay_repaint_if_changed();
+        }
     }
 
     fn refresh_hover_and_hide_deadline(
@@ -432,12 +468,13 @@ impl PlayerWindowApp {
         if !self.overlay_visible || surface_width == 0 || surface_height == 0 {
             return OverlayFrameVisualKeys::default();
         }
-        let scale = self
+        let raw_scale = self
             .window
             .as_ref()
             .map(|w| sanitize_scale(w.scale_factor()))
             .unwrap_or_else(|| sanitize_scale(self.last_scale_factor));
-        let scale_milli = (scale * 1000.0).round().max(250.0) as u32;
+        let scale_milli = quantize_scale_milli(raw_scale);
+        let scale = effective_overlay_scale(raw_scale);
         let state = self.link.window_control_state();
         let top_height_px = title_bar_height_px(scale, surface_height);
         let title_bar = if top_height_px > 0 {
@@ -679,14 +716,7 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
                 self.request_overlay_repaint_if_changed();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                let next_scale = sanitize_scale(scale_factor);
-                let prev_scale = sanitize_scale(self.last_scale_factor);
-                if (next_scale - prev_scale).abs() > 1e-6 {
-                    let ratio = next_scale / prev_scale;
-                    self.reference_area_px *= ratio * ratio;
-                    self.last_scale_factor = next_scale;
-                    self.request_overlay_repaint_if_changed();
-                }
+                self.handle_scale_factor_changed(scale_factor);
             }
             WindowEvent::Resized(size) => self.handle_resized(size),
             WindowEvent::Moved(_) => self.handle_moved(),
@@ -740,12 +770,13 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
         let snapshot_rev = self.link.overlay_snapshot_revision();
         if snapshot_rev != self.last_seen_overlay_snapshot_revision {
             self.last_seen_overlay_snapshot_revision = snapshot_rev;
-            if let Some((w, h)) = self.surface_dimensions() {
-                let scale = self
+            if let Some((w, h)) = self.effective_overlay_pixel_dimensions() {
+                let raw_scale = self
                     .window
                     .as_ref()
                     .map(|win| sanitize_scale(win.scale_factor()))
                     .unwrap_or_else(|| sanitize_scale(self.last_scale_factor));
+                let scale = effective_overlay_scale(raw_scale);
                 self.validate_open_popover_for_size(
                     (f64::from(w) / scale, f64::from(h) / scale),
                     scale,

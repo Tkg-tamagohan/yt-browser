@@ -10,10 +10,10 @@ use winit::window::CursorIcon;
 
 use crate::model::SidSelection;
 use crate::overlay::{
-    compute_control_bar_layout, hit_test_window_with_context, is_pos_in_window,
-    quantize_duration_sec, quantize_position_sec, seek_ratio_at_x, volume_percent_at_x,
-    ControlWidget, HitTestContext, HitZone, PopoverItemId, PopoverKind, TitleBarButton,
-    RIGHT_CLICK_SLOP_LOGICAL, SEEK_SKIP_SECONDS,
+    compute_control_bar_layout, effective_overlay_scale, hit_test_window_with_context,
+    is_pos_in_window, quantize_duration_sec, quantize_position_sec, seek_ratio_at_x,
+    volume_percent_at_x, ControlWidget, HitTestContext, HitZone, PopoverItemId, PopoverKind,
+    TitleBarButton, RIGHT_CLICK_SLOP_LOGICAL, SEEK_SKIP_SECONDS,
 };
 
 #[cfg(not(windows))]
@@ -67,22 +67,65 @@ pub(super) fn mouse_wheel_volume_ticks(delta: MouseScrollDelta) -> f64 {
     }
 }
 
-/// ポップオーバー内のマウスホイール移動量から新しいスクロール先頭インデックスを計算する。
+/// ポップオーバー展開中の左押下に対する処理分岐。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PopoverLeftPressDecision {
+    PressItem(PopoverItemId),
+    ConsumeBackground,
+    PressAnchor(ControlWidget),
+    PassthroughResize,
+    DismissOutside,
+}
+
+/// ポップオーバー展開中の左押下を分類する。
+/// Zone 1 リサイズ帯（`HitZone::Resize`）はポップオーバーと幾何的に非重複のため
+/// 外クリック閉鎖へ吸収せず通常のリサイズ開始経路へ通す。
+pub(super) fn classify_left_press_while_popover_open(hit: HitZone) -> PopoverLeftPressDecision {
+    match hit {
+        HitZone::PopoverItem(id) => PopoverLeftPressDecision::PressItem(id),
+        HitZone::PopoverBackground => PopoverLeftPressDecision::ConsumeBackground,
+        HitZone::ControlBarWidget(
+            widget @ (ControlWidget::SpeedButton | ControlWidget::SubtitleButton),
+        ) => PopoverLeftPressDecision::PressAnchor(widget),
+        HitZone::Resize(_) => PopoverLeftPressDecision::PassthroughResize,
+        _ => PopoverLeftPressDecision::DismissOutside,
+    }
+}
+
+/// ポップオーバー内のマウスホイール移動量を端数蓄積しつつ新しいスクロール先頭インデックスを計算する。
 /// 下方向ホイール（負の ticks）でオフセットを増やし、上方向ホイール（正の ticks）で減らす。
-pub(super) fn apply_popover_wheel_scroll(
+/// 高分解能マウスやタッチパッドの微小連続入力は `|accum| >= 1.0` に達した整数分だけ進める。
+pub(super) fn accumulate_popover_wheel_scroll(
     current_offset: usize,
     max_offset: usize,
+    accum: &mut f64,
     ticks: f64,
 ) -> usize {
     if !ticks.is_finite() || ticks == 0.0 || max_offset == 0 {
+        if max_offset == 0 {
+            *accum = 0.0;
+        }
         return current_offset.min(max_offset);
     }
-    let lines = ticks.abs().round().max(1.0) as usize;
-    if ticks < 0.0 {
+    if *accum != 0.0 && accum.signum() != ticks.signum() {
+        *accum = 0.0;
+    }
+    *accum += ticks;
+    let whole = accum.trunc();
+    if whole == 0.0 {
+        return current_offset.min(max_offset);
+    }
+    *accum -= whole;
+    let lines = whole.abs() as usize;
+    let next = if whole < 0.0 {
         current_offset.saturating_add(lines).min(max_offset)
     } else {
         current_offset.saturating_sub(lines).min(max_offset)
+    };
+    if next == 0 || next == max_offset {
+        *accum = 0.0;
     }
+    next
 }
 
 pub(super) fn unmodified_frame_step_key(
@@ -203,11 +246,12 @@ impl PlayerWindowApp {
                 }
             }
             // 高ポーリングレートでの連続ドラッグリサイズを 1 フレーム 1 回へコアレスする。
-            let scale = self
+            let raw_scale = self
                 .window
                 .as_ref()
                 .map(|w| sanitize_scale(w.scale_factor()))
                 .unwrap_or_else(|| sanitize_scale(self.last_scale_factor));
+            let scale = effective_overlay_scale(raw_scale);
             self.validate_open_popover_for_size(
                 (
                     f64::from(size.width) / scale,
@@ -248,7 +292,7 @@ impl PlayerWindowApp {
         let Some(window) = self.window.as_ref() else {
             return;
         };
-        let scale = sanitize_scale(window.scale_factor());
+        let scale = effective_overlay_scale(sanitize_scale(window.scale_factor()));
         let inner = window.inner_size();
         let win_size_logical = (
             f64::from(inner.width) / scale,
@@ -437,7 +481,8 @@ impl PlayerWindowApp {
         let Some(window) = self.window.clone() else {
             return;
         };
-        let scale = sanitize_scale(window.scale_factor());
+        let raw_scale = sanitize_scale(window.scale_factor());
+        let scale = effective_overlay_scale(raw_scale);
         let inner = window.inner_size();
         let win_size_logical = (
             f64::from(inner.width) / scale,
@@ -478,11 +523,11 @@ impl PlayerWindowApp {
                     }
                     return;
                 };
-                // ポップオーバー展開中はポップオーバー内操作・アンカーボタン以外を閉鎖消費とし、
-                // ウィンドウ移動ドラッグや背面ボタン操作へ遷移させない。
+                // ポップオーバー展開中はポップオーバー内操作・アンカーボタン・Zone 1 リサイズ帯以外を
+                // 閉鎖消費とし、ウィンドウ移動ドラッグや背面ボタン操作へ遷移させない。
                 if self.open_popover.is_some() {
-                    match hit {
-                        HitZone::PopoverItem(id) => {
+                    match classify_left_press_while_popover_open(hit) {
+                        PopoverLeftPressDecision::PressItem(id) => {
                             self.pressed_button = None;
                             self.pressed_control = None;
                             self.pressed_popover_item = Some(id);
@@ -496,16 +541,14 @@ impl PlayerWindowApp {
                             self.request_overlay_repaint_if_changed();
                             return;
                         }
-                        HitZone::PopoverBackground => {
+                        PopoverLeftPressDecision::ConsumeBackground => {
                             self.pressed_button = None;
                             self.pressed_control = None;
                             self.pressed_popover_item = None;
                             self.overlay_hide_deadline = None;
                             return;
                         }
-                        HitZone::ControlBarWidget(
-                            widget @ (ControlWidget::SpeedButton | ControlWidget::SubtitleButton),
-                        ) => {
+                        PopoverLeftPressDecision::PressAnchor(widget) => {
                             self.pressed_button = None;
                             self.pressed_popover_item = None;
                             self.pressed_control = Some(widget);
@@ -519,7 +562,11 @@ impl PlayerWindowApp {
                             self.request_overlay_repaint_if_changed();
                             return;
                         }
-                        _ => {
+                        PopoverLeftPressDecision::PassthroughResize => {
+                            // 後段の HitZone::Resize(edge) へ進み、ドラッグリサイズを開始する。
+                            // 幅高不足時の自動閉鎖は handle_resized -> validate_open_popover_for_size が担う。
+                        }
+                        PopoverLeftPressDecision::DismissOutside => {
                             let post_hit = self.dismiss_popover_outside_click(
                                 win_size_logical,
                                 scale,
@@ -671,7 +718,7 @@ impl PlayerWindowApp {
                                         frame_extra,
                                         start_cursor,
                                         dar,
-                                        scale_factor: scale,
+                                        scale_factor: raw_scale,
                                         work_area,
                                     });
                                     self.drag_coalescer.start(Some(start_outer));
@@ -951,6 +998,7 @@ impl PlayerWindowApp {
         let has_hour = position_sec >= 3600 || duration_sec.unwrap_or(0) >= 3600;
         self.open_popover = Some(kind);
         self.popover_scroll_offset = 0;
+        self.popover_wheel_accum = 0.0;
         self.hovered_popover_item = None;
         self.pressed_popover_item = None;
         if self
@@ -1025,9 +1073,10 @@ impl PlayerWindowApp {
                             },
                         );
                         if matches!(hit, HitZone::PopoverItem(_) | HitZone::PopoverBackground) {
-                            self.popover_scroll_offset = apply_popover_wheel_scroll(
+                            self.popover_scroll_offset = accumulate_popover_wheel_scroll(
                                 layout.scroll_offset,
                                 layout.max_scroll_offset,
+                                &mut self.popover_wheel_accum,
                                 ticks,
                             );
                             let updated = self.current_popover_layout(size, &snap, has_hour);
@@ -1062,7 +1111,7 @@ impl PlayerWindowApp {
 
     pub(super) fn handle_mouse_wheel(&mut self, delta: MouseScrollDelta) {
         let win_size_logical = self.window.as_ref().map(|window| {
-            let scale = sanitize_scale(window.scale_factor());
+            let scale = effective_overlay_scale(sanitize_scale(window.scale_factor()));
             let inner = window.inner_size();
             (
                 f64::from(inner.width) / scale,

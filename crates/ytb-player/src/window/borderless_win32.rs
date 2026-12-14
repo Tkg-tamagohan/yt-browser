@@ -8,13 +8,13 @@ use winit::event_loop::ActiveEventLoop;
 use winit::window::ResizeDirection;
 use winit::window::{CursorIcon, Fullscreen, Window, WindowLevel};
 
-use crate::overlay::ResizeEdge;
 #[cfg(windows)]
 use crate::overlay::{
     compute_control_bar_layout, hit_test_window_with_context, is_pos_in_window,
     quantize_duration_sec, quantize_position_sec, seek_ratio_at_x, ControlWidget, HitTestContext,
     HitZone,
 };
+use crate::overlay::{effective_overlay_scale, ResizeEdge};
 
 #[cfg(not(windows))]
 use super::geometry::should_clear_hover_after_geometry_change;
@@ -365,7 +365,7 @@ impl PlayerWindowApp {
         }
         #[cfg(not(windows))]
         {
-            let scale = sanitize_scale(window.scale_factor());
+            let scale = effective_overlay_scale(sanitize_scale(window.scale_factor()));
             let inner = window.inner_size();
             let win_size_logical = (
                 f64::from(inner.width) / scale,
@@ -399,7 +399,7 @@ impl PlayerWindowApp {
         let Ok(inner_pos) = window.inner_position() else {
             return;
         };
-        let scale = sanitize_scale(window.scale_factor());
+        let scale = effective_overlay_scale(sanitize_scale(window.scale_factor()));
         let inner = window.inner_size();
         let win_size_logical = (
             f64::from(inner.width) / scale,

@@ -797,11 +797,12 @@ pub(super) fn draw_subtitle_icon(
     color: [f32; 4],
 ) {
     // 字幕カード枠（角丸矩形の輪郭）+ 内部 2 行のキャプション線
+    // draw_segment_sdf の太さ引数は半径（half_thickness）のため既存アイコンと同等の 0.65*s を使う。
     let box_w = (15.0 * s).max(11.0);
     let box_h = (11.0 * s).max(8.0);
     let x0 = cx - box_w * 0.5;
     let y0 = cy - box_h * 0.5 - if active { 1.0 * s } else { 0.0 };
-    let thick = (1.3 * s).max(1.0);
+    let thick = (0.65 * s).max(0.55);
     let x1 = x0 + box_w;
     let y1 = y0 + box_h;
 
@@ -810,10 +811,10 @@ pub(super) fn draw_subtitle_icon(
     draw_segment_sdf(buf, w, h, x1, y1, x0, y1, thick, color);
     draw_segment_sdf(buf, w, h, x0, y1, x0, y0, thick, color);
 
-    // 内部のキャプション表現（上段長め・下段2分割）
-    let line_t = (1.3 * s).max(1.0);
+    // 内部のキャプション表現（上段長め・下段 2 分割、枠内余白と分割間隙を確保）
+    let line_t = (0.65 * s).max(0.55);
     let pad = 2.6 * s;
-    let row1_y = y0 + box_h * 0.38;
+    let row1_y = y0 + box_h * 0.36;
     let row2_y = y0 + box_h * 0.68;
     draw_segment_sdf(buf, w, h, x0 + pad, row1_y, x1 - pad, row1_y, line_t, color);
     draw_segment_sdf(
@@ -822,7 +823,7 @@ pub(super) fn draw_subtitle_icon(
         h,
         x0 + pad,
         row2_y,
-        cx - 0.6 * s,
+        cx - 1.1 * s,
         row2_y,
         line_t,
         color,
@@ -831,7 +832,7 @@ pub(super) fn draw_subtitle_icon(
         buf,
         w,
         h,
-        cx + 1.4 * s,
+        cx + 1.3 * s,
         row2_y,
         x1 - pad,
         row2_y,
@@ -866,7 +867,7 @@ pub(super) fn draw_checkmark_icon(
     s: f32,
     color: [f32; 4],
 ) {
-    let thick = (1.6 * s).max(1.2);
+    let thick = (0.85 * s).max(0.7);
     let ax = cx - 4.0 * s;
     let ay = cy + 0.2 * s;
     let bx = cx - 1.2 * s;

@@ -17,10 +17,11 @@ pub use control_bar::{
 };
 pub use layout::{
     compute_control_bar_layout, compute_popover_layout, compute_title_bar_layout,
-    control_bar_height_px, hit_test_window, hit_test_window_with_context, is_pos_in_window,
-    seek_ratio_at_x, title_bar_height_px, volume_percent_at_x, ButtonLayout, ControlBarLayout,
-    ControlWidget, ControlWidgetLayout, HitTestContext, HitZone, LogicalRect, PopoverItemId,
-    PopoverItemLayout, PopoverKind, PopoverLayout, ResizeEdge, TitleBarButton, TitleBarLayout,
+    control_bar_height_px, effective_overlay_scale, hit_test_window, hit_test_window_with_context,
+    is_pos_in_window, quantize_scale_milli, seek_ratio_at_x, title_bar_height_px,
+    volume_percent_at_x, ButtonLayout, ControlBarLayout, ControlWidget, ControlWidgetLayout,
+    HitTestContext, HitZone, LogicalRect, PopoverItemId, PopoverItemLayout, PopoverKind,
+    PopoverLayout, ResizeEdge, TitleBarButton, TitleBarLayout,
     ALL_BUTTONS_MIN_WINDOW_WIDTH_LOGICAL, BUTTON_GAP_LOGICAL, BUTTON_HEIGHT_LOGICAL,
     BUTTON_RIGHT_MARGIN_LOGICAL, BUTTON_TOP_MARGIN_LOGICAL, BUTTON_WIDTH_LOGICAL,
     CONTROL_BAR_BOTTOM_MARGIN_LOGICAL, CONTROL_BAR_BUTTON_ROW_HEIGHT_LOGICAL,
@@ -791,5 +792,113 @@ mod tests {
         let r3 = cache.ensure_rendered(key2).expect("scrolled popover");
         assert!(r3.revision > rev1);
         assert_eq!(cache.rasterize_count(), 2);
+    }
+
+    #[test]
+    fn p2_ovl_003_fractional_dpi_scale_out_of_preset_speed_and_subtitle_icon_separation() {
+        use crate::model::SidSelection;
+
+        // 1) 非整数 DPI（5/3 = 167%、7/6 = 117%）で量子化実効スケールが描画とヒットテストで完全一致すること
+        for (raw_scale, phys_w, phys_h) in [(5.0 / 3.0, 800_u32, 450_u32), (7.0 / 6.0, 560, 315)] {
+            let scale_milli = quantize_scale_milli(raw_scale);
+            let eff_scale = effective_overlay_scale(raw_scale);
+            assert_eq!(eff_scale, f64::from(scale_milli) / 1000.0);
+
+            let input_logical = (f64::from(phys_w) / eff_scale, f64::from(phys_h) / eff_scale);
+            let raster_logical = (
+                f64::from(phys_w) / (f64::from(scale_milli) / 1000.0),
+                f64::from(phys_h) / (f64::from(scale_milli) / 1000.0),
+            );
+            let input_layout =
+                compute_control_bar_layout(input_logical, false, false).expect("input layout");
+            let raster_layout =
+                compute_control_bar_layout(raster_logical, false, false).expect("raster layout");
+            assert_eq!(input_layout, raster_layout);
+            assert_eq!(
+                input_layout.widget_rect(ControlWidget::Mute),
+                raster_layout.widget_rect(ControlWidget::Mute)
+            );
+        }
+
+        // 2) プリセット外速度はチェック選択なし（None）、0.01x 丸め誤差のみ許容
+        assert_eq!(
+            selected_popover_item(PopoverKind::Speed, 124, SidSelection::No),
+            Some(PopoverItemId::Speed(125))
+        );
+        assert_eq!(
+            selected_popover_item(PopoverKind::Speed, 126, SidSelection::No),
+            Some(PopoverItemId::Speed(125))
+        );
+        for out_of_preset in [25_u16, 110, 133, 250, 300, 400] {
+            assert_eq!(
+                selected_popover_item(PopoverKind::Speed, out_of_preset, SidSelection::No),
+                None,
+                "プリセット外速度 ({out_of_preset}) で最近傍プリセットを誤選択しないこと"
+            );
+        }
+
+        // 3) 字幕アイコンの枠線・内部キャプション線が半幅ストロークで分離され白塊化しないこと
+        let mut cache = ControlBarOverlayCache::new();
+        let key = ControlBarVisualKey {
+            surface_width: 640,
+            surface_height: 360,
+            bar_height_px: 64,
+            scale_milli: 1000,
+            paused: false,
+            is_live: false,
+            position_sec: 30,
+            duration_sec: Some(120),
+            seek_fill_px: 120,
+            hover_preview_sec: None,
+            hover_x_px: None,
+            volume_percent: 100,
+            muted: false,
+            speed_centi: 100,
+            subtitle_active: false,
+            open_popover: None,
+            fullscreen: false,
+            hovered_widget: None,
+            pressed_widget: None,
+            seeking: false,
+        };
+        let layout = compute_control_bar_layout((640.0, 360.0), false, false).expect("layout");
+        let sub_rect = layout
+            .widget_rect(ControlWidget::SubtitleButton)
+            .expect("subtitle button");
+        let rendered = cache.ensure_rendered(key).expect("rendered");
+        let cx = (sub_rect.x + sub_rect.width * 0.5) as f32;
+        let cy = (sub_rect.y - layout.bar_rect.y + sub_rect.height * 0.5) as f32;
+        let x0 = cx - 7.5;
+        let y0 = cy - 5.5;
+        // draw_segment_sdf の画素中心は (x + 0.5, y + 0.5) のため floor で該当画素を選ぶ
+        let pixel_r = |px: f32, py: f32| -> u8 {
+            let x = px.floor().max(0.0) as usize;
+            let y = py.floor().max(0.0) as usize;
+            rendered.rgba[(y * 640 + x) * 4]
+        };
+        // 上枠線は明るく描画されていること
+        assert!(
+            pixel_r(cx, y0) > 150,
+            "字幕アイコン枠線が描画されていること: r={}",
+            pixel_r(cx, y0)
+        );
+        // 枠内上余白（枠線と上段線の間）および下段 2 分割線の間隙は暗い背景が残ること
+        let row2_y = y0 + 11.0 * 0.68;
+        let split_gap_r = pixel_r(cx + 0.1, row2_y);
+        assert!(
+            split_gap_r < 80,
+            "字幕アイコン下段 2 分割線の間隙が潰れていないこと: r={split_gap_r}"
+        );
+        let row1_y = y0 + 11.0 * 0.36;
+        let left_inner_gap_r = pixel_r(x0 + 1.3, row1_y);
+        assert!(
+            left_inner_gap_r < 80,
+            "字幕アイコン左枠と上段線の間隙が潰れていないこと: r={left_inner_gap_r}"
+        );
+        let top_inner_gap_r = pixel_r(cx, y0 + 2.0);
+        assert!(
+            top_inner_gap_r < 80,
+            "字幕アイコン上枠と上段線の間隙が潰れていないこと: r={top_inner_gap_r}"
+        );
     }
 }

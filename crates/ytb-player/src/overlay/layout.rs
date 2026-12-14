@@ -921,6 +921,22 @@ pub fn hit_test_window(
 }
 
 /// 論理高さ `36 px` に対するタイトルバー物理ピクセル高さを算出する（サーフェス高さ上限へクランプ）。
+/// DPI スケール係数を 1/1000 単位へ量子化する（下限 0.25 = 250）。
+pub fn quantize_scale_milli(scale: f64) -> u32 {
+    if scale.is_finite() && scale > 0.0 {
+        (scale * 1000.0).round().clamp(250.0, 100_000.0) as u32
+    } else {
+        1000
+    }
+}
+
+/// 量子化済み `scale_milli` から復元した実効 DPI スケールを返す。
+/// ヒットテスト・レイアウト計算・視覚キー構築・ラスタライズの全経路でこれを共有し、
+/// 非整数 DPI（例: 5/3 = 167%）の段階境界幅でも描画と入力判定の乖離を防ぐ。
+pub fn effective_overlay_scale(scale: f64) -> f64 {
+    f64::from(quantize_scale_milli(scale)) / 1000.0
+}
+
 pub fn title_bar_height_px(scale_factor: f64, surface_height: u32) -> u32 {
     scaled_bar_height_px(TITLE_BAR_HEIGHT_LOGICAL, scale_factor, surface_height)
 }
