@@ -77,6 +77,7 @@ define_observable_properties! {
     HdrComputePeak => "hdr-compute-peak",
     Hwdec => "hwdec",
     FrameDropCount => "frame-drop-count",
+    IsLive => "is-live",
 }
 
 impl ObservableProperty {
@@ -98,6 +99,7 @@ impl ObservableProperty {
                         .map(|_| serde_json::json!(fallback_position(&core)))
                 }),
             Self::Duration => core.duration.map(serde_json::Value::from),
+            Self::IsLive => Some(Value::Bool(core.is_live)),
             Self::Pause => Some(Value::Bool(core.pause)),
             Self::Volume => Some(serde_json::json!(core.volume)),
             Self::EofReached => Some(Value::Bool(core.eof_reached)),

@@ -546,6 +546,7 @@ impl MpvPlayer {
             // 一覧は次の track-list 通知で再構成される
             st.sub_tracks.clear();
             st.sid = "no".to_string();
+            st.is_live = false;
         }
         self.notify_state_dirty();
         Ok(())

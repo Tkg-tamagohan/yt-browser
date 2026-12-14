@@ -363,10 +363,46 @@ impl VideoPlaybackHandle {
         }
     }
 
+    /// ライブ最新位置復帰に先立ち、世代書き込みを遮断して待機キューを破棄する（`last_presented` は保持）。
+    /// 失敗時復旧用の直前世代を返す。停止済みの場合は `None`。
+    pub fn prepare_live_jump(&self) -> Option<u64> {
+        let _operation = self.operation.lock().expect("video operation poisoned");
+        if self.stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        let prev_generation = self.shared.decode_generation();
+        self.shared.block_decode_generation();
+        self.shared.clear_for_live_jump();
+        Some(prev_generation)
+    }
+
+    /// 映像側 demuxer をライブ最新位置へ再接続し、新しい世代番号を返す。
+    pub fn jump_to_live_demuxer(
+        &self,
+        jump_id: u64,
+        target_master_seconds: f64,
+    ) -> Result<u64, YtbError> {
+        let _operation = self.operation.lock().expect("video operation poisoned");
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(YtbError::InvalidInput(
+                "video decoder は停止済みです".to_string(),
+            ));
+        }
+        self.demuxer.jump_to_live(jump_id, target_master_seconds)
+    }
+
+    /// ライブ復帰完了または失敗時復旧で書き込み許可世代を設定する。
+    pub fn finish_live_jump(&self, generation: u64) {
+        let _operation = self.operation.lock().expect("video operation poisoned");
+        if !self.stopped.load(Ordering::Acquire) {
+            self.shared.set_decode_generation(generation);
+        }
+    }
+
     /// ブロッキング `join()` を行わずにデコード・デマクサへ停止シグナルだけを送出する。
     pub fn request_stop(&self) {
         self.stopped.store(true, Ordering::Release);
-        self.shared.block_decode_generation();
+        self.shared.block_decode_permanently();
         if let Some(task) = self.task.lock().expect("video task poisoned").as_ref() {
             task.cancel.store(true, Ordering::Release);
         }
@@ -412,7 +448,7 @@ impl VideoPlaybackHandle {
     fn stop_task(&self) {
         let task = self.task.lock().expect("video task poisoned").take();
         if let Some(task) = task {
-            self.shared.block_decode_generation();
+            self.shared.block_decode_permanently();
             task.cancel.store(true, Ordering::Release);
             self.shared.wake_queue_waiters();
             self.packet_stream.close();

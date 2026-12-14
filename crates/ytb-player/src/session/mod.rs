@@ -120,6 +120,7 @@ struct SessionCore {
     fallback_base: f64,
     fallback_started: Instant,
     seek_seq: u64,
+    live_jump_seq: u64,
     seek_in_progress: bool,
     ytdl_format: String,
     ytdl_raw_options: Vec<String>,
@@ -220,6 +221,7 @@ impl PlayerSession {
                 fallback_base: 0.0,
                 fallback_started: Instant::now(),
                 seek_seq: 0,
+                live_jump_seq: 0,
                 seek_in_progress: false,
                 ytdl_format: ytdl_options.format_expression.clone(),
                 ytdl_raw_options: ytdl_options.raw_options.clone(),
@@ -341,7 +343,9 @@ impl PlayerSession {
         })));
         let session = Arc::downgrade(self);
         let shutdown = self.shutdown_receiver();
+        let runtime = tokio::runtime::Handle::try_current().ok();
         std::thread::spawn(move || {
+            let _runtime_guard = runtime.as_ref().map(tokio::runtime::Handle::enter);
             while !*shutdown.borrow() {
                 if notify_rx.recv().is_err() || *shutdown.borrow() {
                     break;
@@ -415,7 +419,7 @@ impl PlayerSession {
         self.emit_events(events);
     }
 
-    fn process_window_input_events(&self) {
+    fn process_window_input_events(self: &Arc<Self>) {
         for event in self.window_link.drain_input_events() {
             match event {
                 crate::window::WindowInputEvent::AdjustVolumeTicks(ticks) => {
@@ -431,6 +435,10 @@ impl PlayerSession {
                 }
                 crate::window::WindowInputEvent::TogglePause => {
                     self.toggle_pause_from_window_input();
+                }
+                crate::window::WindowInputEvent::JumpToLive => {
+                    let outcome = self.jump_to_live(None);
+                    self.emit_events(outcome.events);
                 }
             }
         }

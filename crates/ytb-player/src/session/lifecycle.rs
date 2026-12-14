@@ -74,7 +74,7 @@ impl PlayerSession {
             }
             core.active_load_cancel = Some(Arc::clone(&cancel));
         }
-        tokio::task::spawn_blocking(move || {
+        let load_task = move || {
             let shared_device = wait_shared_zero_copy_device(&session.window_link, &cancel);
             let before_decoder = || session.join_previous_teardown();
             let (result, diagnostics) = load_media_target_with_diagnostics(
@@ -96,7 +96,15 @@ impl PlayerSession {
                 }
                 Err(error) => session.fail_load(generation, error.to_string(), diagnostics),
             }
-        });
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(load_task);
+        } else if let Err(error) = std::thread::Builder::new()
+            .name("ytb-media-load".to_string())
+            .spawn(load_task)
+        {
+            tracing::warn!(%error, "メディア読み込みスレッドの起動に失敗");
+        }
     }
 
     pub(super) fn spawn_manifest_load(
@@ -315,6 +323,7 @@ impl PlayerSession {
             generation,
         );
         self.window_link.set_media_title(Some(media.title));
+        self.window_link.set_is_live(media.is_live);
         self.window_link.set_paused(effective_paused);
         let initial_speed = self.current_speed();
         if (initial_speed - 1.0).abs() > f64::EPSILON {
@@ -327,6 +336,7 @@ impl PlayerSession {
         let mut events = vec![SessionEvent::Broadcast(simple_event("file-loaded"))];
         for property in [
             ObservableProperty::Duration,
+            ObservableProperty::IsLive,
             ObservableProperty::TimePos,
             ObservableProperty::Pause,
             ObservableProperty::EofReached,
@@ -777,7 +787,15 @@ impl PlayerSession {
         overlap_teardown: bool,
         clear_subtitles: bool,
     ) -> Option<(bool, u64)> {
-        let (playback, mut handle, streaming_audio, video, generation, stopped_cache_state) = {
+        let (
+            playback,
+            mut handle,
+            streaming_audio,
+            video,
+            generation,
+            stopped_cache_state,
+            was_live,
+        ) = {
             let mut core = self.core.lock().expect("session core poisoned");
             if expected_generation.is_some_and(|expected| core.generation != expected) {
                 return None;
@@ -813,6 +831,7 @@ impl PlayerSession {
             let streaming_audio = core.streaming_audio.take();
             let video = core.video.take();
             core.duration = None;
+            let was_live = core.is_live;
             core.is_live = false;
             core.live_pts_anchor = None;
             core.title = None;
@@ -830,12 +849,14 @@ impl PlayerSession {
                 video,
                 core.generation,
                 cache_was_paused,
+                was_live,
             )
         };
         let cache_was_paused = stopped_cache_state;
         let had_media = playback.is_some() || video.is_some();
         self.window_link.clear_playback(generation);
         self.window_link.set_media_title(None);
+        self.window_link.set_is_live(false);
         if overlap_teardown {
             if let Some(playback) = &playback {
                 playback.request_stop();
@@ -929,6 +950,9 @@ impl PlayerSession {
             self.emit_events(
                 self.observer_events(ObservableProperty::PausedForCache, Value::Bool(false)),
             );
+        }
+        if was_live {
+            self.emit_events(self.observer_events(ObservableProperty::IsLive, Value::Bool(false)));
         }
         Some((had_media, generation))
     }

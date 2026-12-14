@@ -132,6 +132,7 @@ pub enum WindowInputEvent {
     SilentFrameStep,
     SilentFrameBackStep,
     TogglePause,
+    JumpToLive,
 }
 
 type WindowInputNotify = Arc<dyn Fn() + Send + Sync>;
@@ -160,6 +161,7 @@ pub struct WindowPlaybackLink {
     window_control_revision: AtomicU64,
     geometry_revision: AtomicU64,
     media_title: Mutex<Option<String>>,
+    is_live: AtomicBool,
     window_id: Mutex<Option<u64>>,
     window_mode: AtomicBool,
     window_notifications: Mutex<Vec<(&'static str, WindowPropertyValue)>>,
@@ -188,6 +190,7 @@ impl WindowPlaybackLink {
             window_control_revision: AtomicU64::new(0),
             geometry_revision: AtomicU64::new(0),
             media_title: Mutex::new(None),
+            is_live: AtomicBool::new(false),
             window_id: Mutex::new(None),
             window_mode: AtomicBool::new(false),
             window_notifications: Mutex::new(Vec::new()),
@@ -364,7 +367,7 @@ impl WindowPlaybackLink {
         }
     }
 
-    pub(super) fn playback_paused(&self) -> bool {
+    pub(crate) fn playback_paused(&self) -> bool {
         self.state
             .lock()
             .expect("window playback state poisoned")
@@ -380,15 +383,25 @@ impl WindowPlaybackLink {
                 .lock()
                 .expect("window input events poisoned");
             let mut coalesced = false;
-            if let WindowInputEvent::AdjustVolumeTicks(ticks) = event {
-                if let Some(WindowInputEvent::AdjustVolumeTicks(pending)) = events
-                    .iter_mut()
-                    .rev()
-                    .find(|queued| matches!(queued, WindowInputEvent::AdjustVolumeTicks(_)))
+            match event {
+                WindowInputEvent::AdjustVolumeTicks(ticks) => {
+                    if let Some(WindowInputEvent::AdjustVolumeTicks(pending)) = events
+                        .iter_mut()
+                        .rev()
+                        .find(|queued| matches!(queued, WindowInputEvent::AdjustVolumeTicks(_)))
+                    {
+                        *pending += ticks;
+                        coalesced = true;
+                    }
+                }
+                WindowInputEvent::JumpToLive
+                    if events
+                        .iter()
+                        .any(|queued| matches!(queued, WindowInputEvent::JumpToLive)) =>
                 {
-                    *pending += ticks;
                     coalesced = true;
                 }
+                _ => {}
             }
             if !coalesced {
                 if events.len() >= WINDOW_INPUT_QUEUE_CAPACITY {
@@ -652,6 +665,16 @@ impl WindowPlaybackLink {
             .lock()
             .expect("media title poisoned")
             .clone()
+    }
+
+    pub fn set_is_live(&self, is_live: bool) {
+        if self.is_live.swap(is_live, Ordering::AcqRel) != is_live {
+            self.notify_wake();
+        }
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.is_live.load(Ordering::Acquire)
     }
 
     pub fn set_border(&self, border: bool) {

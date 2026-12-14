@@ -999,6 +999,7 @@ fn respawn_restore_properties_includes_fullscreen_only_when_active() {
         audio_device: "auto".to_string(),
         sub_tracks: Vec::new(),
         sid: "auto".to_string(),
+        is_live: false,
     };
 
     let mut st = super::FullscreenTrackState {
@@ -2167,6 +2168,7 @@ fn issue_428_respawn_restore_properties_and_sid_arg_restore_all_valid_sids() {
         audio_device: "auto".to_string(),
         sub_tracks: Vec::new(),
         sid: sid.to_string(),
+        is_live: false,
     };
 
     let props_no = super::respawn_restore_properties(&base_snap("no"), false);
@@ -2306,4 +2308,124 @@ async fn issue_428_sid_default_no_switch_reset_and_quality_reload_preserve() {
     player.abort_pump().await;
     drop(push_tx);
     server_handle.abort();
+}
+
+/// Issue #453 (JTL-CORE-01): `observed_properties_for_backend` は ID 重複がなく、
+/// `YtbPlayer` のみ `(14, "is-live")` を含み、外部 `Mpv` には含めないこと。
+#[test]
+fn jtl_core_01_observed_properties_include_is_live_only_for_ytb_player_without_duplicate_ids() {
+    let ytb_props = super::observed_properties_for_backend(super::PlayerBackend::YtbPlayer);
+    let mut ytb_ids = std::collections::HashSet::new();
+    for (id, _) in &ytb_props {
+        assert!(ytb_ids.insert(*id), "YtbPlayer 監視 ID {id} が重複している");
+    }
+    assert!(
+        ytb_props.contains(&(14, "is-live")),
+        "YtbPlayer 監視一覧に (14, \"is-live\") が含まれること"
+    );
+
+    let mpv_props = super::observed_properties_for_backend(super::PlayerBackend::Mpv);
+    let mut mpv_ids = std::collections::HashSet::new();
+    for (id, name) in &mpv_props {
+        assert!(mpv_ids.insert(*id), "Mpv 監視 ID {id} が重複している");
+        assert_ne!(
+            *name, "is-live",
+            "外部 mpv の必須監視バッチへ is-live を混ぜないこと"
+        );
+    }
+}
+
+/// Issue #453 (JTL-CORE-02): `apply_property("is-live", ...)`、動画切替リセット、
+/// および `isLive` 欠落の旧形式 JSON からの `PlayerState` デシリアライズ既定値を検証する。
+#[tokio::test]
+async fn jtl_core_02_apply_property_is_live_and_video_switch_reset_and_legacy_json_default() {
+    let legacy_json = json!({
+        "instanceId": 1,
+        "videoId": "VID_LEGACY",
+        "pause": false,
+        "position": 10.0,
+        "duration": 100.0,
+        "fps": 30.0,
+        "state": "playing",
+        "volume": 100.0,
+        "speed": 1.0,
+        "mediaTitle": "Legacy",
+        "format": "best",
+        "audioDevice": "auto",
+        "subTracks": [],
+        "sid": "no"
+    });
+    let deserialized: crate::model::PlayerState =
+        serde_json::from_value(legacy_json).expect("isLive 欠落 JSON がデシリアライズできること");
+    assert!(!deserialized.is_live);
+
+    let (ipc, ev_rx, _received, push_tx, server_handle) =
+        spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+    let player =
+        super::MpvPlayer::new_for_ipc_test(super::PlayerBackend::YtbPlayer, ipc, ev_rx, None, None)
+            .await;
+
+    assert!(!player.snapshot().is_live);
+    player.apply_property("is-live", json!(true));
+    assert!(player.snapshot().is_live);
+    player.apply_property("is-live", json!(false));
+    assert!(!player.snapshot().is_live);
+
+    // ライブ再生中から別動画へ切り替えた直後に is_live が false へリセットされること
+    player.apply_property("is-live", json!(true));
+    assert!(player.snapshot().is_live);
+    player.switch_video("VID_B", 0.0).await.unwrap();
+    assert!(
+        !player.snapshot().is_live,
+        "動画切替時に is_live が false へリセットされること"
+    );
+
+    player.abort_pump().await;
+    drop(push_tx);
+    server_handle.abort();
+}
+
+/// Issue #453 (JTL-CORE-03): `PlayerAction::JumpToLive` が `YtbPlayer` では `["jump-to-live"]`、
+/// 外部 `Mpv` では `["seek", 100, "absolute-percent"]` を送信すること。
+#[tokio::test]
+async fn jtl_core_03_jump_to_live_action_dispatches_per_backend() {
+    use crate::model::PlayerAction;
+
+    // 1. YtbPlayer バックエンド
+    let (ipc_ytb, ev_rx_ytb, received_ytb, push_tx_ytb, server_ytb) =
+        spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+    let ytb_player = super::MpvPlayer::new_for_ipc_test(
+        super::PlayerBackend::YtbPlayer,
+        ipc_ytb,
+        ev_rx_ytb,
+        None,
+        None,
+    )
+    .await;
+    received_ytb.lock().unwrap().clear();
+    ytb_player.control(&PlayerAction::JumpToLive).await.unwrap();
+    let ytb_cmds = received_ytb.lock().unwrap().clone();
+    assert_eq!(ytb_cmds, vec![json!(["jump-to-live"])]);
+    ytb_player.abort_pump().await;
+    drop(push_tx_ytb);
+    server_ytb.abort();
+
+    // 2. 外部 Mpv バックエンド
+    let (ipc_mpv, ev_rx_mpv, received_mpv, push_tx_mpv, server_mpv) =
+        spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+    let mpv_player = super::MpvPlayer::new_for_ipc_test(
+        super::PlayerBackend::Mpv,
+        ipc_mpv,
+        ev_rx_mpv,
+        None,
+        None,
+    )
+    .await;
+    received_mpv.lock().unwrap().clear();
+    mpv_player.control(&PlayerAction::JumpToLive).await.unwrap();
+    let mpv_cmds = received_mpv.lock().unwrap().clone();
+    assert_eq!(mpv_cmds, vec![json!(["seek", 100, "absolute-percent"])]);
+    mpv_player.abort_pump().await;
+    drop(push_tx_mpv);
+    server_mpv.abort();
 }

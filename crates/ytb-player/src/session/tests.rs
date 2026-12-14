@@ -2484,3 +2484,604 @@ fn issue_439_finish_media_load_same_source_reload_remaps_sid_and_emits_property_
     }
     assert_eq!(observed_sid_after_loss, Some(serde_json::json!("no")));
 }
+
+fn generate_live_test_av_clip(path: &std::path::Path) {
+    let output = std::process::Command::new(ffmpeg_executable())
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=1.5:size=32x32:rate=15",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1.5:sample_rate=48000",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "aac",
+        ])
+        .arg(path)
+        .output()
+        .expect("ffmpeg を起動できること");
+    assert!(
+        output.status.success(),
+        "ffmpeg failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn load_live_av_session_from_input(
+    session: &Arc<PlayerSession>,
+    input: crate::model::MediaInput,
+) -> Arc<crate::demux::LivePtsAnchor> {
+    let anchor = Arc::new(crate::demux::LivePtsAnchor::new(0.0));
+    let opened = crate::demux::SharedPacketDemuxer::open_with_selection_and_live(
+        input,
+        None,
+        256 * 1024,
+        true,
+        true,
+        crate::demux::DemuxLiveConfig {
+            is_live: true,
+            live_pts_anchor: Some(Arc::clone(&anchor)),
+        },
+    )
+    .expect("live demuxer open");
+    let video_stream = opened.video.expect("video stream");
+    let audio_stream = opened.audio.expect("audio stream");
+    let video = Arc::new(
+        crate::ffmpeg::VideoPlaybackHandle::start_shared(
+            Arc::clone(&opened.demuxer),
+            video_stream,
+            0.0,
+            crate::model::HwDecodeMode::No,
+            256 * 1024,
+            256 * 1024,
+            None,
+        )
+        .expect("video handle"),
+    );
+    let streaming_audio = Arc::new(
+        crate::decode::StreamingAudioDecodeHandle::start_shared(
+            opened.demuxer,
+            audio_stream,
+            crate::model::AudioSpec::null_default(),
+            0.0,
+            0.0,
+            None,
+        )
+        .expect("audio handle"),
+    );
+    let media = LoadedMedia {
+        audio_track: None,
+        streaming_audio: Some(streaming_audio),
+        video: Some(video),
+        duration: 0.0,
+        is_live: true,
+        live_pts_anchor: Some(Arc::clone(&anchor)),
+        title: "live-av".to_string(),
+        subtitles: Vec::new(),
+    };
+    session.finish_media_load(0, media, 0.0, false, Vec::new());
+    anchor
+}
+
+fn load_live_av_session(
+    session: &Arc<PlayerSession>,
+    clip_path: &std::path::Path,
+) -> Arc<crate::demux::LivePtsAnchor> {
+    load_live_av_session_from_input(session, crate::model::MediaInput::local(clip_path))
+}
+
+struct ToggleableClipHttpServer {
+    url: String,
+    fail_with_403: Arc<std::sync::atomic::AtomicBool>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    addr: std::net::SocketAddr,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ToggleableClipHttpServer {
+    fn start(payload: Vec<u8>) -> Self {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let fail_with_403 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_clone = Arc::clone(&fail_with_403);
+        let stop_clone = Arc::clone(&stop);
+        let join = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_clone.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(mut stream) = stream else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+                let mut req_buf = [0u8; 2048];
+                let _ = stream.read(&mut req_buf);
+                if fail_clone.load(Ordering::Acquire) {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: video/x-matroska\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&payload);
+                }
+                let _ = stream.flush();
+            }
+        });
+        Self {
+            url: format!("http://{addr}/live.mkv"),
+            fail_with_403,
+            stop,
+            addr,
+            join: Some(join),
+        }
+    }
+
+    fn media_input(&self) -> crate::model::MediaInput {
+        crate::model::MediaInput::remote(
+            self.url.clone(),
+            std::collections::BTreeMap::new(),
+            std::collections::BTreeMap::new(),
+        )
+    }
+
+    fn start_returning_403(&self) {
+        self.fail_with_403.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for ToggleableClipHttpServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(self.addr);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+#[test]
+fn jtl_04_is_live_propagates_on_load_and_resets_on_stop() {
+    let session = session();
+    let mut receiver = session.subscribe();
+    let observe = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![
+                Value::from("observe_property"),
+                Value::from(14),
+                Value::from("is-live"),
+            ],
+            request_id: Some(1),
+        },
+    );
+    assert_eq!(observe.response.error, "success");
+    assert_eq!(session.property_value("is-live"), Some(Value::Bool(false)));
+    assert!(!session.window_link.is_live());
+
+    let media = LoadedMedia {
+        audio_track: Some(test_audio_track(
+            crate::model::AudioSpec::null_default(),
+            1.0,
+        )),
+        streaming_audio: None,
+        video: None,
+        duration: 0.0,
+        is_live: true,
+        live_pts_anchor: Some(Arc::new(crate::demux::LivePtsAnchor::new(0.0))),
+        title: "live-stream".to_string(),
+        subtitles: Vec::new(),
+    };
+    session.finish_media_load(0, media, 0.0, false, Vec::new());
+    assert_eq!(session.property_value("is-live"), Some(Value::Bool(true)));
+    assert!(session.window_link.is_live());
+
+    let mut saw_live_true = false;
+    while let Ok(event) = receiver.try_recv() {
+        if let SessionEvent::Targeted {
+            client_id: 1,
+            value,
+        } = event
+        {
+            if value["event"] == "property-change"
+                && value["name"] == "is-live"
+                && value["data"] == Value::Bool(true)
+            {
+                saw_live_true = true;
+            }
+        }
+    }
+    assert!(
+        saw_live_true,
+        "finish_media_load で is-live=true が通知されること"
+    );
+
+    session.stop_current_playback_matching(true, None, None, false);
+    assert_eq!(session.property_value("is-live"), Some(Value::Bool(false)));
+    assert!(!session.window_link.is_live());
+
+    let mut saw_live_false = false;
+    while let Ok(event) = receiver.try_recv() {
+        if let SessionEvent::Targeted {
+            client_id: 1,
+            value,
+        } = event
+        {
+            if value["event"] == "property-change"
+                && value["name"] == "is-live"
+                && value["data"] == Value::Bool(false)
+            {
+                saw_live_false = true;
+            }
+        }
+    }
+    assert!(
+        saw_live_false,
+        "stop_current_playback_matching で is-live=false がリセット通知されること"
+    );
+}
+
+#[test]
+fn jtl_05_jump_to_live_resumes_paused_live_stream_and_resyncs_anchor() {
+    let temp = tempfile::tempdir().unwrap();
+    let clip = temp.path().join("live_av.mkv");
+    generate_live_test_av_clip(&clip);
+
+    let session = session();
+    for (id, prop) in [(1, "pause"), (2, "eof-reached"), (3, "time-pos")] {
+        let res = session.handle_command(
+            1,
+            CommandRequest {
+                command: vec![
+                    Value::from("observe_property"),
+                    Value::from(id),
+                    Value::from(prop),
+                ],
+                request_id: Some(id),
+            },
+        );
+        assert_eq!(res.response.error, "success");
+    }
+
+    let anchor = load_live_av_session(&session, &clip);
+
+    // 一時停止 + EOF 状態にしてから jump-to-live を実行する
+    let pause_res = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![
+                Value::from("set_property"),
+                Value::from("pause"),
+                Value::Bool(true),
+            ],
+            request_id: Some(10),
+        },
+    );
+    assert_eq!(pause_res.response.error, "success");
+    {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.eof_reached = true;
+    }
+
+    let outcome = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![Value::from("jump-to-live")],
+            request_id: Some(11),
+        },
+    );
+    assert_eq!(outcome.response.error, "success");
+    assert_eq!(session.property_value("pause"), Some(Value::Bool(false)));
+    assert_eq!(
+        session.property_value("eof-reached"),
+        Some(Value::Bool(false))
+    );
+    assert!(!session.window_link.playback_paused());
+
+    let mut saw_pause_false = false;
+    let mut saw_eof_false = false;
+    for event in &outcome.events {
+        if let SessionEvent::Targeted {
+            client_id: 1,
+            value,
+        } = event
+        {
+            if value["event"] == "property-change" && value["name"] == "pause" {
+                saw_pause_false |= value["data"] == Value::Bool(false);
+            }
+            if value["event"] == "property-change" && value["name"] == "eof-reached" {
+                saw_eof_false |= value["data"] == Value::Bool(false);
+            }
+        }
+    }
+    assert!(
+        saw_pause_false,
+        "一時停止からの自動再開で pause=false が通知されること"
+    );
+    assert!(saw_eof_false, "eof-reached=false が通知されること");
+
+    // デコーダが DemuxEvent::LiveJump を消費して共有 LivePtsAnchor を再同期すること
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while anchor.epoch() == 0 && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert!(
+        anchor.epoch() >= 1,
+        "DemuxEvent::LiveJump で LivePtsAnchor エポックが進むこと"
+    );
+
+    session.stop_current_playback(true);
+}
+
+#[test]
+fn jtl_06_window_input_jump_to_live_coalesces_duplicates_and_invokes_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let clip = temp.path().join("live_window_input.mkv");
+    generate_live_test_av_clip(&clip);
+
+    let session = session();
+    // 重複する JumpToLive イベントは 1 件に集約されること
+    session
+        .window_link
+        .push_input_event(crate::window::WindowInputEvent::JumpToLive);
+    session
+        .window_link
+        .push_input_event(crate::window::WindowInputEvent::JumpToLive);
+    session
+        .window_link
+        .push_input_event(crate::window::WindowInputEvent::JumpToLive);
+    let drained = session.window_link.drain_input_events();
+    assert_eq!(drained, vec![crate::window::WindowInputEvent::JumpToLive]);
+
+    let anchor = load_live_av_session(&session, &clip);
+    let pause_res = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![
+                Value::from("set_property"),
+                Value::from("pause"),
+                Value::Bool(true),
+            ],
+            request_id: Some(20),
+        },
+    );
+    assert_eq!(pause_res.response.error, "success");
+
+    session
+        .window_link
+        .push_input_event(crate::window::WindowInputEvent::JumpToLive);
+    session.process_window_input_events();
+
+    assert_eq!(session.property_value("pause"), Some(Value::Bool(false)));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while anchor.epoch() == 0 && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert!(anchor.epoch() >= 1);
+
+    session.stop_current_playback(true);
+}
+
+#[test]
+fn jtl_07_jump_to_live_is_noop_for_vod_and_unloaded_sessions() {
+    // 1. 未ロード時は無害な no-op
+    let unloaded = session();
+    let res = unloaded.handle_command(
+        1,
+        CommandRequest {
+            command: vec![Value::from("jump-to-live")],
+            request_id: Some(30),
+        },
+    );
+    assert_eq!(res.response.error, "success");
+    assert!(res.events.is_empty());
+
+    // 2. VOD（is_live == false）かつ一時停止中は no-op で pause を変えない
+    let vod = session();
+    let media = LoadedMedia {
+        audio_track: Some(test_audio_track(
+            crate::model::AudioSpec::null_default(),
+            2.0,
+        )),
+        streaming_audio: None,
+        video: None,
+        duration: 2.0,
+        is_live: false,
+        live_pts_anchor: None,
+        title: "vod".to_string(),
+        subtitles: Vec::new(),
+    };
+    vod.finish_media_load(0, media, 0.0, false, Vec::new());
+    let _ = vod.handle_command(
+        1,
+        CommandRequest {
+            command: vec![
+                Value::from("set_property"),
+                Value::from("pause"),
+                Value::Bool(true),
+            ],
+            request_id: Some(31),
+        },
+    );
+
+    let res = vod.handle_command(
+        1,
+        CommandRequest {
+            command: vec![Value::from("jump-to-live")],
+            request_id: Some(32),
+        },
+    );
+    assert_eq!(res.response.error, "success");
+    assert!(res.events.is_empty());
+    assert_eq!(vod.property_value("pause"), Some(Value::Bool(true)));
+}
+
+#[test]
+fn jtl_08_jump_to_live_reopen_failure_falls_back_to_source_url_without_deadlock() {
+    let temp = tempfile::tempdir().unwrap();
+    let clip = temp.path().join("live_fallback.mkv");
+    generate_live_test_av_clip(&clip);
+    let server = ToggleableClipHttpServer::start(std::fs::read(&clip).expect("read clip"));
+
+    let ytdl_options = YtdlOptions {
+        enabled: true,
+        executable: "yt-dlp-nonexistent-for-jtl-08-test".to_string(),
+        ..YtdlOptions::default()
+    };
+    let session = PlayerSession::new_with_ytdl(
+        Arc::new(NullAudioSink::new()),
+        true,
+        100.0,
+        1.0,
+        "auto".to_string(),
+        ytdl_options,
+    );
+    let _ = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![
+                Value::from("observe_property"),
+                Value::from(1),
+                Value::from("pause"),
+            ],
+            request_id: Some(40),
+        },
+    );
+
+    let _anchor = load_live_av_session_from_input(&session, server.media_input());
+    {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.source_url = Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string());
+    }
+    let _ = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![
+                Value::from("set_property"),
+                Value::from("pause"),
+                Value::Bool(true),
+            ],
+            request_id: Some(41),
+        },
+    );
+    let before_gen = session
+        .core
+        .lock()
+        .expect("session core poisoned")
+        .generation;
+
+    // 以降の再接続（reopen_input）へ 403 Forbidden を返してフォールバック経路へ誘導する
+    server.start_returning_403();
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let session_for_call = Arc::clone(&session);
+    std::thread::spawn(move || {
+        let outcome = session_for_call.handle_command(
+            1,
+            CommandRequest {
+                command: vec![Value::from("jump-to-live")],
+                request_id: Some(42),
+            },
+        );
+        let _ = done_tx.send(outcome);
+    });
+    let outcome = done_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("reopen 失敗フォールバックが playback_operation でデッドロックしないこと");
+
+    assert_eq!(outcome.response.error, "success");
+    assert_eq!(
+        session.property_value("pause"),
+        Some(Value::Bool(false)),
+        "フォールバック再解決前に core.pause が false へ更新されること"
+    );
+    assert!(
+        !session.window_link.is_live(),
+        "フォールバックの stop_current_playback_matching で window_link.is_live がリセットされること"
+    );
+    assert!(
+        session
+            .core
+            .lock()
+            .expect("session core poisoned")
+            .generation
+            > before_gen,
+        "フォールバックで stop_current_playback_matching と spawn_load が実行されること"
+    );
+    let saw_pause_false = outcome.events.iter().any(|event| {
+        matches!(
+            event,
+            SessionEvent::Targeted {
+                client_id: 1,
+                value,
+            } if value["event"] == "property-change"
+                && value["name"] == "pause"
+                && value["data"] == Value::Bool(false)
+        )
+    });
+    assert!(
+        saw_pause_false,
+        "フォールバック時にも pause=false が通知されること"
+    );
+    session.stop_current_playback(true);
+}
+
+#[test]
+fn jtl_09_jump_to_live_reopen_failure_without_fallback_restores_pipeline_and_returns_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let clip = temp.path().join("live_no_fallback.mkv");
+    generate_live_test_av_clip(&clip);
+    let server = ToggleableClipHttpServer::start(std::fs::read(&clip).expect("read clip"));
+
+    let session = session();
+    let _anchor = load_live_av_session_from_input(&session, server.media_input());
+    let prev_video_gen = {
+        let core = session.core.lock().expect("session core poisoned");
+        core.video
+            .as_ref()
+            .expect("video handle")
+            .shared()
+            .decode_generation()
+    };
+
+    // source_url なし（フォールバック不可）で以降の reopen_input に 403 を返して失敗させる
+    server.start_returning_403();
+
+    let outcome = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![Value::from("jump-to-live")],
+            request_id: Some(50),
+        },
+    );
+    assert_ne!(outcome.response.error, "success");
+
+    let core = session.core.lock().expect("session core poisoned");
+    assert!(
+        !core.seek_in_progress,
+        "失敗後も seek_in_progress が解除されること"
+    );
+    assert_eq!(
+        core.video
+            .as_ref()
+            .expect("video handle")
+            .shared()
+            .decode_generation(),
+        prev_video_gen,
+        "フォールバック不可時は映像書き込み世代が直前世代へ復旧すること"
+    );
+    drop(core);
+    session.stop_current_playback(true);
+}

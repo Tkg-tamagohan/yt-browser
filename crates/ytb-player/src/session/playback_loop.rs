@@ -15,6 +15,16 @@ use super::{
     paused_for_cache, video_eof_reached, CommandOutcome, ObservableProperty, PlayerSession,
 };
 
+enum JumpToLiveAction {
+    Done(CommandOutcome),
+    FallbackReload {
+        url: String,
+        generation: u64,
+        resumed_from_pause: bool,
+        cache_was_paused: bool,
+    },
+}
+
 impl PlayerSession {
     pub(super) fn position_notifier_active(&self) -> bool {
         let core = self.core.lock().expect("session core poisoned");
@@ -173,6 +183,241 @@ impl PlayerSession {
             events,
             shutdown: false,
         }
+    }
+
+    /// ライブ配信の最新位置（ライブエッジ）へ復帰する。
+    /// 既存接続の再オープン失敗かつ `source_url` 解決可能な場合は `playback_operation` ロック外で再解決へフォールバックする。
+    pub(super) fn jump_to_live(self: &Arc<Self>, request_id: Option<u64>) -> CommandOutcome {
+        let action = {
+            let _operation = self
+                .playback_operation
+                .lock()
+                .expect("playback operation poisoned");
+            self.jump_to_live_locked(request_id)
+        };
+        match action {
+            JumpToLiveAction::Done(outcome) => outcome,
+            JumpToLiveAction::FallbackReload {
+                url,
+                generation,
+                resumed_from_pause,
+                cache_was_paused,
+            } => {
+                let mut events = Vec::new();
+                if resumed_from_pause {
+                    self.window_link.set_paused(false);
+                    events.extend(
+                        self.observer_events(ObservableProperty::Pause, Value::Bool(false)),
+                    );
+                }
+                if cache_was_paused {
+                    events.extend(
+                        self.observer_events(
+                            ObservableProperty::PausedForCache,
+                            Value::Bool(false),
+                        ),
+                    );
+                }
+                if let Some((_, next_generation)) =
+                    self.stop_current_playback_matching(true, Some(generation), None, true)
+                {
+                    self.spawn_load(next_generation, url, 0.0, false);
+                }
+                CommandOutcome {
+                    response: CommandResponse::success(None, request_id),
+                    events,
+                    shutdown: false,
+                }
+            }
+        }
+    }
+
+    fn jump_to_live_locked(&self, request_id: Option<u64>) -> JumpToLiveAction {
+        let (
+            generation,
+            current_pos,
+            playback,
+            streaming_audio,
+            video,
+            source_url,
+            cache_was_paused,
+            jump_id,
+        ) = {
+            let mut core = self.core.lock().expect("session core poisoned");
+            let has_media = core.playback.is_some() || core.video.is_some();
+            if !has_media || !core.is_live {
+                return JumpToLiveAction::Done(outcome(CommandResponse::success(None, request_id)));
+            }
+            let current_pos = core
+                .playback
+                .as_ref()
+                .map(|playback| playback.position_seconds())
+                .unwrap_or_else(|| fallback_position(&core));
+            let next_jump_id = core.live_jump_seq.wrapping_add(1);
+            let jump_id = if next_jump_id == 0 { 1 } else { next_jump_id };
+            core.live_jump_seq = jump_id;
+            core.seek_seq = core.seek_seq.wrapping_add(1);
+            core.seek_in_progress = true;
+            let cache_was_paused = core.paused_for_cache;
+            core.paused_for_cache = false;
+            if let Some(playback) = &core.playback {
+                playback.begin_seek();
+            }
+            (
+                core.generation,
+                current_pos,
+                core.playback.clone(),
+                core.streaming_audio.clone(),
+                core.video.clone(),
+                core.source_url.clone(),
+                cache_was_paused,
+                jump_id,
+            )
+        };
+
+        if let Some(streaming) = &streaming_audio {
+            streaming.prepare_live_jump_buffers();
+        }
+        let prev_video_gen = video.as_ref().and_then(|video| video.prepare_live_jump());
+
+        let shared_demuxer = match (&streaming_audio, &video) {
+            (Some(streaming), Some(video)) => streaming.demuxer_ptr() == video.demuxer_ptr(),
+            _ => false,
+        };
+        let mut video_gen: Option<u64> = None;
+        let mut jump_error = None;
+        if let Some(video) = &video {
+            match video.jump_to_live_demuxer(jump_id, current_pos) {
+                Ok(next_gen) => {
+                    video.finish_live_jump(next_gen);
+                    video_gen = Some(next_gen);
+                }
+                Err(error) => {
+                    jump_error = Some(error);
+                }
+            }
+        }
+        if jump_error.is_none() && !shared_demuxer {
+            if let Some(streaming) = &streaming_audio {
+                if let Err(error) = streaming.jump_to_live(jump_id, current_pos) {
+                    jump_error = Some(error);
+                }
+            }
+        }
+
+        if let Some(error) = jump_error {
+            let can_fallback = source_url
+                .as_ref()
+                .is_some_and(|url| should_resolve_with_ytdl(url, self.ytdl_options.enabled));
+            if can_fallback {
+                let fallback = {
+                    let mut core = self.core.lock().expect("session core poisoned");
+                    if core.generation != generation {
+                        if let Some(playback) = &playback {
+                            playback.finish_seek(current_pos);
+                        }
+                        core.seek_in_progress = false;
+                        None
+                    } else {
+                        let resumed_from_pause = core.pause;
+                        core.pause = false;
+                        core.seek_in_progress = false;
+                        Some(resumed_from_pause)
+                    }
+                };
+                if let Some(resumed_from_pause) = fallback {
+                    tracing::warn!(
+                        %error,
+                        "ライブエッジ再接続失敗のため source_url 再解決へフォールバック"
+                    );
+                    if let Some(url) = source_url {
+                        return JumpToLiveAction::FallbackReload {
+                            url,
+                            generation,
+                            resumed_from_pause,
+                            cache_was_paused,
+                        };
+                    }
+                } else {
+                    return JumpToLiveAction::Done(outcome(CommandResponse::success(
+                        None, request_id,
+                    )));
+                }
+            }
+
+            if let Some(video) = &video {
+                if let Some(target_gen) = video_gen.or(prev_video_gen) {
+                    video.finish_live_jump(target_gen);
+                }
+            }
+            if let Some(streaming) = &streaming_audio {
+                streaming.restore_after_failed_live_jump();
+            }
+            {
+                let mut core = self.core.lock().expect("session core poisoned");
+                if let Some(playback) = &playback {
+                    playback.finish_seek(current_pos);
+                }
+                core.seek_in_progress = false;
+            }
+            tracing::warn!(%error, "ライブエッジへの再接続に失敗");
+            let mut events = Vec::new();
+            if cache_was_paused {
+                events.extend(
+                    self.observer_events(ObservableProperty::PausedForCache, Value::Bool(false)),
+                );
+            }
+            return JumpToLiveAction::Done(CommandOutcome {
+                response: CommandResponse::operation_error(request_id),
+                events,
+                shutdown: false,
+            });
+        }
+
+        let resumed_from_pause = {
+            let mut core = self.core.lock().expect("session core poisoned");
+            if core.generation != generation {
+                if let Some(playback) = &playback {
+                    playback.finish_seek(current_pos);
+                }
+                core.seek_in_progress = false;
+                return JumpToLiveAction::Done(outcome(CommandResponse::success(None, request_id)));
+            }
+            core.eof_reached = false;
+            core.last_time_pos = Some(current_pos);
+            core.fallback_base = current_pos;
+            core.fallback_started = Instant::now();
+            core.seek_in_progress = false;
+            let resumed_from_pause = core.pause;
+            core.pause = false;
+            if let Some(playback) = &playback {
+                playback.set_paused(false);
+                playback.finish_seek(current_pos);
+            }
+            resumed_from_pause
+        };
+        self.window_link.set_paused(false);
+        self.window_link.notify_seek(current_pos, generation);
+        self.window_link.wake();
+        self.notify_state_change();
+        let mut events = Vec::new();
+        if cache_was_paused {
+            events.extend(
+                self.observer_events(ObservableProperty::PausedForCache, Value::Bool(false)),
+            );
+        }
+        events.extend(self.observer_events(ObservableProperty::EofReached, Value::Bool(false)));
+        if resumed_from_pause {
+            events.extend(self.observer_events(ObservableProperty::Pause, Value::Bool(false)));
+        }
+        events.extend(
+            self.observer_events(ObservableProperty::TimePos, serde_json::json!(current_pos)),
+        );
+        JumpToLiveAction::Done(CommandOutcome {
+            response: CommandResponse::success(None, request_id),
+            events,
+            shutdown: false,
+        })
     }
 
     /// 現在の decode 済みフレームを PNG へ保存し、選択字幕を合成する。

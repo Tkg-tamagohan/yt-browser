@@ -615,6 +615,34 @@ impl StreamingAudioDecodeHandle {
         self.buffer.clear();
     }
 
+    /// ライブ最新位置復帰に先立ち、出力を遮断して PCM バッファを破棄する。
+    pub fn prepare_live_jump_buffers(&self) {
+        let _operation = self.operation.lock().expect("audio operation poisoned");
+        if !self.stopped.load(Ordering::Acquire) {
+            self.prepare_seek_buffers();
+        }
+    }
+
+    /// 音声専用 demuxer（split DASH 等）をライブ最新位置へ再接続する。
+    /// 失敗時は `buffer.set_error` を立てず、呼び出し側のフォールバックまたは復旧に委ねる。
+    pub fn jump_to_live(&self, jump_id: u64, target_master_seconds: f64) -> Result<u64, YtbError> {
+        let _operation = self.operation.lock().expect("audio operation poisoned");
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(YtbError::InvalidInput(
+                "audio decoder は停止済みです".to_string(),
+            ));
+        }
+        self.demuxer.jump_to_live(jump_id, target_master_seconds)
+    }
+
+    /// ライブ復帰失敗時にフォールバックせず既存パイプラインへ戻すため出力遮断を解除する。
+    pub fn restore_after_failed_live_jump(&self) {
+        let _operation = self.operation.lock().expect("audio operation poisoned");
+        if !self.stopped.load(Ordering::Acquire) {
+            self.output_blocked.store(false, Ordering::Release);
+        }
+    }
+
     pub(crate) fn demuxer_ptr(&self) -> *const SharedPacketDemuxer {
         Arc::as_ptr(&self.demuxer)
     }
@@ -794,6 +822,22 @@ fn run_streaming_audio_decoder(
                     None => AudioTrimState::pass_through(),
                 };
                 decoder_eof = false;
+                output_blocked.store(false, Ordering::Release);
+                Ok(())
+            }
+            DemuxEvent::LiveJump {
+                generation,
+                jump_id,
+                target_master_seconds,
+            } => {
+                prepared.core.decoder.flush();
+                if let Some(anchor) = &prepared.core.live_pts_anchor {
+                    anchor.begin_resync_for_jump(jump_id, Some(target_master_seconds));
+                }
+                trim = AudioTrimState::pass_through();
+                local_generation = generation;
+                decoder_eof = false;
+                buffer.clear();
                 output_blocked.store(false, Ordering::Release);
                 Ok(())
             }

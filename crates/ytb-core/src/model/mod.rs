@@ -77,6 +77,9 @@ pub struct PlayerState {
     /// 現在の字幕選択（mpv `sid`、FR-40、仕様決定 BP）。
     /// "no"（なし）/"auto"（自動）/トラック ID の文字列。
     pub sid: String,
+    /// 現在再生中のストリームがライブ配信のとき true。
+    #[serde(default)]
+    pub is_live: bool,
 }
 
 /// 字幕トラック 1 件分（FR-40、仕様決定 BP）。
@@ -172,6 +175,8 @@ pub enum PlayerAction {
     /// 窓ハンドルを特定して前面化、X11 は `window-id` の XID へ
     /// EWMH `_NET_ACTIVE_WINDOW` を送る。Wayland は恒久制限で非対応。
     FocusWindow,
+    /// ライブ配信再生中に最新位置（ライブエッジ）へ復帰する（Issue #453）。
+    JumpToLive,
 }
 
 /// `audio_device_list` コマンドの戻り値要素（FR-32、仕様決定 BA）。

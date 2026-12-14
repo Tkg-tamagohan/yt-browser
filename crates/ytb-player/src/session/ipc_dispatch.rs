@@ -227,6 +227,7 @@ impl PlayerSession {
             }
             "frame-step" => self.frame_step(1, request_id),
             "frame-back-step" => self.frame_step(-1, request_id),
+            "jump-to-live" => self.jump_to_live(request_id),
             "script-message" => {
                 let Some(message) = request.command.get(1).and_then(Value::as_str) else {
                     return outcome(CommandResponse::invalid_parameter(request_id));

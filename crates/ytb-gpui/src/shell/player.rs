@@ -1406,6 +1406,18 @@ impl ShellView {
                             );
                         }),
                     ))
+                    .when(should_show_jump_to_live_button(st), |el| {
+                        el.child(button(
+                            SharedString::from(format!("p-{instance_id}-live")),
+                            t(lang, "player.jumpToLive"),
+                            ButtonVariant::Primary,
+                            false,
+                            theme,
+                            cx.listener(move |this, _, _, cx| {
+                                this.send_player_action(instance_id, PlayerAction::JumpToLive, cx);
+                            }),
+                        ))
+                    })
                     .child(button(
                         SharedString::from(format!("p-{instance_id}-chat-popout")),
                         t(lang, "player.chatPopout"),
@@ -1755,6 +1767,10 @@ impl ShellView {
     }
 }
 
+fn should_show_jump_to_live_button(state: &PlayerState) -> bool {
+    state.is_live
+}
+
 fn parse_description_lines(text: &str) -> Vec<CachedDescLine> {
     text.split('\n')
         .map(|raw_line| {
@@ -1780,4 +1796,49 @@ fn parse_description_lines(text: &str) -> Vec<CachedDescLine> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_player_state(is_live: bool, state: PlayStatus) -> PlayerState {
+        PlayerState {
+            instance_id: 1,
+            video_id: "dQw4w9WgXcQ".to_string(),
+            pause: false,
+            position: 42.0,
+            duration: 0.0,
+            fps: 60.0,
+            state,
+            volume: 100.0,
+            speed: 1.0,
+            media_title: "Live Stream".to_string(),
+            format: "best".to_string(),
+            audio_device: "auto".to_string(),
+            sub_tracks: Vec::new(),
+            sid: "no".to_string(),
+            is_live,
+        }
+    }
+
+    #[test]
+    fn jtl_ui_01_should_show_jump_to_live_button_only_when_live() {
+        assert!(should_show_jump_to_live_button(&sample_player_state(
+            true,
+            PlayStatus::Playing
+        )));
+        assert!(should_show_jump_to_live_button(&sample_player_state(
+            true,
+            PlayStatus::Paused
+        )));
+        assert!(!should_show_jump_to_live_button(&sample_player_state(
+            false,
+            PlayStatus::Playing
+        )));
+        assert!(!should_show_jump_to_live_button(&sample_player_state(
+            false,
+            PlayStatus::Idle
+        )));
+    }
 }
