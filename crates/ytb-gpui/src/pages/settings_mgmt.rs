@@ -11,7 +11,9 @@ use gpui::{
 use ytb_core::model::{BlockedChannel, Category, Filter};
 
 use crate::components::button::{button, ButtonVariant};
-use crate::components::modal::{modal_overlay_closable, DismissModal};
+use crate::components::modal::{
+    modal_overlay_closable, DismissModal, ModalAction, ModalFocusIndexCb,
+};
 use crate::components::text_input::TextInput;
 use crate::i18n::{t, t_fmt, Language};
 use crate::logic::async_guard::{InFlightTracker, RequestGeneration};
@@ -844,8 +846,10 @@ pub fn render_ops_confirm_modal(
     focus_handle: &FocusHandle,
     action: &OpsConfirmAction,
     busy: bool,
+    focused_index: usize,
     theme: Theme,
     lang: Language,
+    on_focus_index_change: ModalFocusIndexCb,
     on_cancel: MgmtUnitCb,
     on_confirm: MgmtUnitCb,
 ) -> AnyElement {
@@ -888,34 +892,27 @@ pub fn render_ops_confirm_modal(
                 .child(path_str),
         );
     }
-    body = body.child(
-        div()
-            .flex()
-            .flex_wrap()
-            .justify_end()
-            .gap_2()
-            .pt_2()
-            .child(button(
-                "ops-confirm-cancel",
-                t(lang, "common.cancel"),
-                ButtonVariant::Default,
-                busy,
-                theme,
-                move |_, win, cx| on_cancel_btn(win, cx),
-            ))
-            .child(button(
-                "ops-confirm-ok",
-                if busy {
-                    t(lang, "settings.ops.busy")
-                } else {
-                    confirm_label
-                },
-                ButtonVariant::Danger,
-                busy,
-                theme,
-                move |_, win, cx| on_confirm(win, cx),
-            )),
-    );
+    let actions = vec![
+        ModalAction {
+            id: "ops-confirm-cancel".into(),
+            label: t(lang, "common.cancel").into(),
+            variant: ButtonVariant::Default,
+            disabled: busy,
+            on_activate: on_cancel_btn,
+        },
+        ModalAction {
+            id: "ops-confirm-ok".into(),
+            label: if busy {
+                t(lang, "settings.ops.busy")
+            } else {
+                confirm_label
+            }
+            .into(),
+            variant: ButtonVariant::Danger,
+            disabled: busy,
+            on_activate: on_confirm,
+        },
+    ];
 
     modal_overlay_closable(
         focus_handle,
@@ -923,9 +920,12 @@ pub fn render_ops_confirm_modal(
         t(lang, "common.close"),
         !busy,
         body.into_any_element(),
+        actions,
+        focused_index,
         theme,
+        on_focus_index_change,
         move |_: &DismissModal, win, cx| on_cancel_dismiss(win, cx),
-        move |_, win, cx| on_cancel_close(win, cx),
+        on_cancel_close,
     )
     .into_any_element()
 }

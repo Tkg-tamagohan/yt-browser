@@ -694,6 +694,7 @@ impl ShellView {
                 view.close_feed_dropdown(cx);
                 view.close_play_dropdown(cx);
                 view.settings_ops_confirm = Some(OpsConfirmAction::DataImport { path });
+                view.settings_ops_confirm_focus_index = 0;
                 view.settings_leave_modal_focus_state
                     .request_deferred_focus();
                 cx.notify();
@@ -1036,11 +1037,13 @@ impl ShellView {
         {
             return;
         }
+        self.capture_modal_prev_focus(window, cx);
         self.blur_any_focused_text_input(window, cx);
         self.close_video_context_menu(cx);
         self.close_feed_dropdown(cx);
         self.close_play_dropdown(cx);
         self.settings_ops_confirm = Some(OpsConfirmAction::DbCleanupOrphans);
+        self.settings_ops_confirm_focus_index = 0;
         self.settings_leave_modal_focus_state.clear();
         window.focus(&self.settings_leave_modal_focus, cx);
         cx.notify();
@@ -1123,8 +1126,15 @@ impl ShellView {
         }
         if self.settings_ops_confirm.is_some() {
             self.settings_ops_confirm = None;
+            self.settings_ops_confirm_focus_index = 0;
             self.settings_leave_modal_focus_state.clear();
-            window.blur(cx);
+            if self.settings_leave_target.is_some() && self.active_tab == NavTab::Settings {
+                self.settings_leave_modal_focus_index = 0;
+                window.focus(&self.settings_leave_modal_focus, cx);
+            } else {
+                window.blur(cx);
+                self.restore_modal_prev_focus_after_blur(window, cx);
+            }
             self.clear_all_text_input_marked_text(cx);
             cx.notify();
         }
@@ -1146,8 +1156,15 @@ impl ShellView {
         let Some(action) = self.settings_ops_confirm.take() else {
             return;
         };
+        self.settings_ops_confirm_focus_index = 0;
         self.settings_leave_modal_focus_state.clear();
-        window.blur(cx);
+        if self.settings_leave_target.is_some() && self.active_tab == NavTab::Settings {
+            self.settings_leave_modal_focus_index = 0;
+            window.focus(&self.settings_leave_modal_focus, cx);
+        } else {
+            self.modal_prev_focus = None;
+            window.blur(cx);
+        }
         self.clear_all_text_input_marked_text(cx);
         match action {
             OpsConfirmAction::DataImport { path } => self.settings_ops_import_execute(path, cx),
@@ -1163,14 +1180,22 @@ impl ShellView {
         let Some(action) = self.settings_ops_confirm.as_ref() else {
             return gpui::div().into_any_element();
         };
+        let e_focus = cx.entity().clone();
         let e_cancel = cx.entity().clone();
         let e_confirm = cx.entity().clone();
         render_ops_confirm_modal(
             &self.settings_leave_modal_focus,
             action,
             self.settings.mgmt.ops_busy.is_active() || self.settings.saving,
+            self.settings_ops_confirm_focus_index,
             self.theme,
             self.lang,
+            Rc::new(move |idx, _win, cx| {
+                e_focus.update(cx, |this, cx| {
+                    this.settings_ops_confirm_focus_index = idx;
+                    cx.notify();
+                });
+            }),
             Rc::new(move |win, cx| {
                 e_cancel.update(cx, |this, cx| this.settings_cancel_ops_confirm(win, cx));
             }),

@@ -68,6 +68,7 @@ impl ShellView {
                     view.close_video_context_menu(cx);
                     view.close_feed_dropdown(cx);
                     view.close_play_dropdown(cx);
+                    view.update_modal_focus_index = 0;
                     view.update_modal_focus_state.request_deferred_focus();
                 }
 
@@ -84,11 +85,18 @@ impl ShellView {
             return;
         }
         self.update_modal_focus_state.clear();
+        self.update_modal_focus_index = 0;
         if self.is_settings_modal_open() {
             self.settings_leave_modal_focus_state.clear();
+            if self.settings_ops_confirm.is_some() {
+                self.settings_ops_confirm_focus_index = 0;
+            } else {
+                self.settings_leave_modal_focus_index = 0;
+            }
             window.focus(&self.settings_leave_modal_focus, cx);
         } else {
             window.blur(cx);
+            self.restore_modal_prev_focus_after_blur(window, cx);
         }
         self.clear_all_text_input_marked_text(cx);
         cx.notify();
@@ -105,6 +113,7 @@ impl ShellView {
             return;
         };
         self.update_modal_focus_state.clear();
+        self.update_modal_focus_index = 0;
         cx.notify();
 
         let http = self.http_clients.clone();
@@ -182,6 +191,7 @@ impl ShellView {
             self.settings.mgmt.ops_dialog_open,
             self.is_settings_modal_open(),
         );
+        let e_focus = cx.entity().clone();
         let e_dismiss = cx.entity().clone();
         let e_apply = cx.entity().clone();
         render_update_modal(
@@ -189,8 +199,15 @@ impl ShellView {
             update,
             self.app_update.installing,
             apply_disabled,
+            self.update_modal_focus_index,
             self.theme,
             self.lang,
+            Rc::new(move |idx, _win, cx| {
+                e_focus.update(cx, |this, cx| {
+                    this.update_modal_focus_index = idx;
+                    cx.notify();
+                });
+            }),
             Rc::new(move |win, cx| {
                 e_dismiss.update(cx, |this, cx| this.updater_dismiss(win, cx));
             }),

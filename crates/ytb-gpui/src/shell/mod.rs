@@ -56,7 +56,7 @@ use ytb_core::yt::{self, YtDlpResolver};
 use ytb_core::ytapi::YtApi;
 
 use crate::components::button::{button, ButtonVariant};
-use crate::components::modal::{modal_overlay, DismissModal};
+use crate::components::modal::{modal_overlay, DismissModal, ModalAction};
 use crate::components::related_panel::RelatedPanelState;
 use crate::components::seek_bar::SeekBar;
 use crate::components::text_input::{TextInput, TextInputEvent};
@@ -401,6 +401,7 @@ pub struct ShellView {
     // SetupWizard & 依存検出
     setup_open: bool,
     setup_focus: FocusHandle,
+    setup_modal_focus_index: usize,
     deps_list: Vec<DepStatus>,
     deps_loading: bool,
     deps_req: u64,
@@ -483,10 +484,14 @@ pub struct ShellView {
     settings_ops_confirm: Option<OpsConfirmAction>,
     settings_leave_modal_focus: FocusHandle,
     settings_leave_modal_focus_state: UnsavedLeaveModalFocusState,
+    settings_leave_modal_focus_index: usize,
+    settings_ops_confirm_focus_index: usize,
     // Phase 4-8c ネイティブ自動更新状態・更新モーダル遅延フォーカス
     app_update: UpdateState,
     update_modal_focus: FocusHandle,
     update_modal_focus_state: UpdateModalFocusState,
+    update_modal_focus_index: usize,
+    modal_prev_focus: Option<overlays::ModalPrevFocus>,
     confirm_unsaved: bool,
     ui_theme_req: u64,
     ui_density_req: u64,
@@ -996,6 +1001,7 @@ impl ShellView {
             first_frame_logged: false,
             setup_open,
             setup_focus: cx.focus_handle(),
+            setup_modal_focus_index: 0,
             deps_list: Vec::new(),
             deps_loading: false,
             deps_req: 0,
@@ -1070,9 +1076,13 @@ impl ShellView {
             settings_ops_confirm: None,
             settings_leave_modal_focus: cx.focus_handle(),
             settings_leave_modal_focus_state: UnsavedLeaveModalFocusState::default(),
+            settings_leave_modal_focus_index: 0,
+            settings_ops_confirm_focus_index: 0,
             app_update: UpdateState::default(),
             update_modal_focus: cx.focus_handle(),
             update_modal_focus_state: UpdateModalFocusState::default(),
+            update_modal_focus_index: 0,
+            modal_prev_focus: None,
             confirm_unsaved,
             ui_theme_req: 0,
             ui_density_req: 0,
@@ -1410,12 +1420,18 @@ impl ShellView {
     // =========================================================================
 
     fn dismiss_setup_wizard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.setup_open {
+            return;
+        }
         self.setup_open = false;
+        self.setup_modal_focus_index = 0;
         if self.is_update_modal_open() {
             self.update_modal_focus_state.clear();
+            self.update_modal_focus_index = 0;
             window.focus(&self.update_modal_focus, cx);
         } else {
             window.blur(cx);
+            self.restore_modal_prev_focus_after_blur(window, cx);
         }
         if let Err(e) = self.db.setting_set(SETTING_SETUP_DEPS_SHOWN, "on") {
             tracing::warn!(error = %e, "setup.deps_shown の保存に失敗");
@@ -1959,6 +1975,7 @@ impl Render for ShellView {
                         && !this.is_update_modal_open()
                         && !this.setup_open
                     {
+                        this.capture_modal_prev_focus(window, cx);
                         this.blur_any_focused_text_input(window, cx);
                         window.focus(&this.settings_leave_modal_focus, cx);
                     }
@@ -1975,6 +1992,7 @@ impl Render for ShellView {
             window.defer(cx, move |window, cx| {
                 entity.update(cx, |this, cx| {
                     if this.is_update_modal_open() {
+                        this.capture_modal_prev_focus(window, cx);
                         this.blur_any_focused_text_input(window, cx);
                         window.focus(&this.update_modal_focus, cx);
                     }
@@ -2006,28 +2024,38 @@ impl Render for ShellView {
                         .child(t(lang, "setup.desc").to_string()),
                 )
                 .child(self.render_deps_list(cx))
-                .child(div().flex().justify_end().pt_2().child(button(
-                    "setup-wizard-ok",
-                    t(lang, "setup.ok"),
-                    ButtonVariant::Primary,
-                    false,
-                    theme,
-                    cx.listener(|this, _, window, cx| {
-                        this.dismiss_setup_wizard(window, cx);
-                    }),
-                )))
                 .into_any_element();
+            let e_focus = cx.entity().clone();
+            let e_ok = cx.entity().clone();
+            let e_close = cx.entity().clone();
+            let actions = vec![ModalAction {
+                id: "setup-wizard-ok".into(),
+                label: t(lang, "setup.ok").into(),
+                variant: ButtonVariant::Primary,
+                disabled: false,
+                on_activate: Rc::new(move |window, cx| {
+                    e_ok.update(cx, |this, cx| this.dismiss_setup_wizard(window, cx));
+                }),
+            }];
             root = root.child(modal_overlay(
                 &self.setup_focus,
                 t(lang, "setup.title"),
                 t(lang, "common.close"),
                 wizard_body,
+                actions,
+                self.setup_modal_focus_index,
                 theme,
+                Rc::new(move |idx, _window, cx| {
+                    e_focus.update(cx, |this, cx| {
+                        this.setup_modal_focus_index = idx;
+                        cx.notify();
+                    });
+                }),
                 cx.listener(|this, _: &DismissModal, window, cx| {
                     this.dismiss_setup_wizard(window, cx);
                 }),
-                cx.listener(|this, _, window, cx| {
-                    this.dismiss_setup_wizard(window, cx);
+                Rc::new(move |window, cx| {
+                    e_close.update(cx, |this, cx| this.dismiss_setup_wizard(window, cx));
                 }),
             ));
         }
