@@ -1073,3 +1073,49 @@ fn video_playback_shared_take_due_frame_updates_live_pts_anchor_master_seconds()
     assert!(shared.take_due_frame(12.75).is_none());
     assert!((anchor.master_seconds() - 12.75).abs() < 1e-6);
 }
+
+#[test]
+fn jtl_03_clear_for_live_jump_discards_queue_and_step_frame_while_preserving_last_presented() {
+    let params = VideoParams {
+        width: 16,
+        height: 16,
+        fps: 30.0,
+        sar_num: 1,
+        sar_den: 1,
+    };
+    let shared = VideoPlaybackShared::new(params, VideoColorMetadata::default());
+    shared.push_frame(test_timed_frame(1.0));
+    shared.push_frame(test_timed_frame(2.0));
+    shared.push_frame(test_timed_frame(3.0));
+
+    // 1.0 秒フレームを提示して last_presented を確定させ、さらに step_frame / eof / error を立てる
+    let presented = shared.take_due_frame(1.0).expect("presented frame");
+    assert!((presented.pts_seconds - 1.0).abs() < 1e-6);
+    assert_eq!(shared.queue_len(), 2);
+    assert!(shared.cache_len() >= 1);
+    shared.present_step_frame(test_timed_frame(2.0));
+    assert!(shared.has_step_frame());
+    assert_eq!(shared.presented_pts_seconds(), Some(2.0));
+    shared.set_frame_cache_enabled(true);
+    assert!(shared.is_frame_cache_enabled());
+    shared.set_eof();
+    shared.set_error("transient error".to_string());
+
+    shared.clear_for_live_jump();
+
+    assert_eq!(shared.queue_len(), 0, "待機キューは空になること");
+    assert_eq!(shared.cache_len(), 0, "フレームキャッシュは空になること");
+    assert!(
+        !shared.is_frame_cache_enabled(),
+        "D3D11VA ゼロコピー復帰のため frame_cache_enabled が false へ戻ること"
+    );
+    assert!(!shared.has_step_frame(), "step_frame がクリアされること");
+    assert!(!shared.is_eof(), "eof_reached がリセットされること");
+    assert!(shared.error().is_none(), "error がリセットされること");
+    // step_frame がクリアされ、last_presented (pts=1.0) が保持されていること
+    assert_eq!(shared.presented_pts_seconds(), Some(1.0));
+    let retained = shared
+        .frame_for_screenshot(99.0)
+        .expect("暗転回避のため last_presented が保持されること");
+    assert!((retained.pts_seconds - 1.0).abs() < 1e-6);
+}

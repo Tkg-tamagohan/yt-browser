@@ -22,9 +22,9 @@ pub(super) use super::player_args::{split_extra_args, video_aspect_of};
 use super::prefetch::{PrefetchContext, PrefetchKey, PrefetchResolverHook};
 use super::prefetch::{PrefetchController, PrefetchStatus};
 use super::terminal::TerminalTracker;
-use super::IpcEvent;
 #[cfg(test)]
-use super::{IpcClient, PlayerBackend, DEFAULT_PIP_GEOMETRY};
+use super::{IpcClient, DEFAULT_PIP_GEOMETRY};
+use super::{IpcEvent, PlayerBackend};
 pub(crate) use events::event_pump_boxed;
 #[cfg(test)]
 use events::{
@@ -85,6 +85,22 @@ const OBSERVED_PROPERTIES: &[(u64, &str)] = &[
     // geometry 再適用抑止と連続再生・respawn 時の維持・復元に使う
     (13, "fullscreen"),
 ];
+
+/// 同梱 `ytb-player` 専用の監視プロパティ。
+/// 外部 `mpv` に存在しないプロパティを必須監視バッチへ混ぜると起動失敗になるため分離する。
+pub(super) const YTB_PLAYER_OBSERVED_PROPERTIES: &[(u64, &str)] = &[
+    // ライブ配信状態（Issue #453）。本体カードと再生窓の「ライブ先頭へ」表示制御に使う
+    (14, "is-live"),
+];
+
+/// バックエンド種別に応じた `observe_property` 監視一覧を返す。
+pub(super) fn observed_properties_for_backend(backend: PlayerBackend) -> Vec<(u64, &'static str)> {
+    let mut props = OBSERVED_PROPERTIES.to_vec();
+    if backend == PlayerBackend::YtbPlayer {
+        props.extend_from_slice(YTB_PLAYER_OBSERVED_PROPERTIES);
+    }
+    props
+}
 
 /// `loadfile` 処理中としてウォッチドッグ判定を猶予する上限（仕様決定 BE）。
 /// yt-dlp 解決とストリームオープンでプレイループが正常に詰まる期間を

@@ -1,6 +1,6 @@
 //! `MpvPlayer` のライフサイクル管理（起動・初期監視登録・自動再起動・終了回収）。
 use super::state::{ArmedQueue, FullscreenTrackState, LoadRetryState, SponsorState};
-use super::{EventPumpFn, LoadMeasureKind, MpvPlayer, OBSERVED_PROPERTIES, QUIT_GRACE};
+use super::{observed_properties_for_backend, EventPumpFn, LoadMeasureKind, MpvPlayer, QUIT_GRACE};
 use crate::model::{PlayStatus, PlayerState};
 use crate::mpv::error_diag::YtdlErrorBuffer;
 use crate::mpv::player_args::{
@@ -107,12 +107,13 @@ impl MpvPlayer {
             prepare_mpv_log_file(path);
         }
         let args = mpv_args(&opts, &socket_path, log_file);
+        let observed = observed_properties_for_backend(opts.backend);
         let (child, ipc, ev_rx) = launch(
             &opts.worker_program,
             opts.backend,
             &socket_path,
             &args,
-            OBSERVED_PROPERTIES,
+            &observed,
         )
         .await?;
 
@@ -172,6 +173,7 @@ impl MpvPlayer {
                 // 字幕は再生開始時は既定オフ（--sid=no）。監視経由で実値へ追従する（Issue #428）
                 sub_tracks: Vec::new(),
                 sid: "no".to_string(),
+                is_live: false,
             }),
             state_dirty: Arc::new(tokio::sync::Notify::new()),
             ended_tx,
@@ -294,12 +296,13 @@ impl MpvPlayer {
             args.push(sid_arg);
         }
 
+        let observed = observed_properties_for_backend(opts.backend);
         let (child, ipc, ev_rx) = launch(
             &opts.worker_program,
             opts.backend,
             &self.socket_path,
             &args,
-            OBSERVED_PROPERTIES,
+            &observed,
         )
         .await?;
         let _switch = self.video_switch_op.lock().await;
@@ -465,6 +468,7 @@ impl MpvPlayer {
                 audio_device: "auto".to_string(),
                 sub_tracks: Vec::new(),
                 sid: "no".to_string(),
+                is_live: false,
             }),
             state_dirty: Arc::new(tokio::sync::Notify::new()),
             ended_tx,

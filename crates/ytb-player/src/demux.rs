@@ -149,6 +149,26 @@ fn open_media_input_with_interrupts(
     )?)
 }
 
+fn open_media_input_with_interrupts_and_abort(
+    input: &MediaInput,
+    cancel: Arc<AtomicBool>,
+    interrupt: Arc<AtomicBool>,
+    aborted: Arc<AtomicBool>,
+) -> Result<Input, YtbError> {
+    ffmpeg::init()?;
+    let options = ffmpeg_input_options(input);
+    let path = PathBuf::from(&input.location);
+    Ok(ffmpeg::format::input_with_interrupt_and_dictionary(
+        &path,
+        move || {
+            cancel.load(Ordering::Acquire)
+                || interrupt.load(Ordering::Acquire)
+                || aborted.load(Ordering::Acquire)
+        },
+        options,
+    )?)
+}
+
 /// 入力を開き、最適な音声ストリームの index を返す。
 pub fn open_audio_input(input: &MediaInput) -> Result<(Input, usize), YtbError> {
     let ictx = open_media_input(input)?;
@@ -251,6 +271,7 @@ pub struct LivePtsAnchor {
 
 struct LivePtsAnchorState {
     epoch: u64,
+    last_jump_id: u64,
     base_master_seconds: f64,
     anchor_raw_pts: Option<f64>,
     last_master_seconds: f64,
@@ -266,6 +287,7 @@ impl LivePtsAnchor {
         Self {
             state: Mutex::new(LivePtsAnchorState {
                 epoch: 0,
+                last_jump_id: 0,
                 base_master_seconds: base,
                 anchor_raw_pts: None,
                 last_master_seconds: base,
@@ -317,6 +339,28 @@ impl LivePtsAnchor {
         state.epoch
     }
 
+    /// 明示的なライブエッジ復帰時に同一 `jump_id` につき 1 回だけ冪等にエポックを進め、
+    /// 次パケットの raw PTS を `target_master_seconds` 基準へ再紐付けする。
+    /// 同一 `jump_id` が既に適用済み、または `jump_id == 0` の場合は `(現在エポック, false)` を返す。
+    pub fn begin_resync_for_jump(
+        &self,
+        jump_id: u64,
+        target_master_seconds: Option<f64>,
+    ) -> (u64, bool) {
+        let mut state = self.state.lock().expect("live pts anchor poisoned");
+        if jump_id == 0 || state.last_jump_id == jump_id {
+            return (state.epoch, false);
+        }
+        state.last_jump_id = jump_id;
+        state.epoch = state.epoch.saturating_add(1);
+        state.base_master_seconds = target_master_seconds
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(state.last_master_seconds);
+        state.last_master_seconds = state.base_master_seconds;
+        state.anchor_raw_pts = None;
+        (state.epoch, true)
+    }
+
     /// 期待するエポックと一致している場合にのみ、現在の `last_master_seconds` を基準に
     /// 指定された `raw_pts_seconds` へ再アンカーし、`Some((new_epoch, normalized_seconds, resynced))` を返す。
     /// 既に別スレッドでエポックが進んでいた場合は、新エポックで正規化した結果を `resynced = false` で返す。
@@ -360,6 +404,11 @@ pub enum DemuxEvent {
     },
     Reconnect {
         discard_before_seconds: Option<f64>,
+    },
+    LiveJump {
+        generation: u64,
+        jump_id: u64,
+        target_master_seconds: f64,
     },
     Eof,
     Error(String),
@@ -656,12 +705,75 @@ impl DemuxPacketStream {
     }
 }
 
+const LIVE_JUMP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// split DASH 等で複数 demuxer のライブ復帰を原子的（2 相コミット）に揃えるための準備済みハンドル。
+/// `commit()` を呼ばずに破棄した場合は自動ロールバックされ、既存入力・世代・パケットキューは変更されない。
+pub struct PreparedLiveJump {
+    aborted: Arc<AtomicBool>,
+    interrupt: Arc<AtomicBool>,
+    commit_tx: Option<mpsc::Sender<bool>>,
+    commit_ack_rx: mpsc::Receiver<Result<u64, String>>,
+}
+
+impl PreparedLiveJump {
+    pub fn commit(mut self) -> Result<u64, YtbError> {
+        let Some(tx) = self.commit_tx.take() else {
+            return Err(YtbError::InvalidInput(
+                "ライブ復帰は既に確定済みです".into(),
+            ));
+        };
+        if tx.send(true).is_err() {
+            return Err(YtbError::InvalidInput("demuxer が停止しました".into()));
+        }
+        match self.commit_ack_rx.recv_timeout(LIVE_JUMP_TIMEOUT) {
+            Ok(Ok(generation)) => Ok(generation),
+            Ok(Err(error)) => Err(YtbError::InvalidInput(error)),
+            Err(_) => {
+                self.aborted.store(true, Ordering::Release);
+                self.interrupt.store(true, Ordering::Release);
+                Err(YtbError::InvalidInput(
+                    "demuxer ライブ復帰の確定がタイムアウトしました".into(),
+                ))
+            }
+        }
+    }
+
+    pub fn rollback(mut self) {
+        self.aborted.store(true, Ordering::Release);
+        if let Some(tx) = self.commit_tx.take() {
+            let _ = tx.send(false);
+        }
+    }
+}
+
+impl Drop for PreparedLiveJump {
+    fn drop(&mut self) {
+        if let Some(tx) = self.commit_tx.take() {
+            self.aborted.store(true, Ordering::Release);
+            let _ = tx.send(false);
+        }
+    }
+}
+
+struct LiveJumpTwoPhase {
+    commit_rx: mpsc::Receiver<bool>,
+    commit_ack: mpsc::Sender<Result<u64, String>>,
+}
+
 enum DemuxControl {
     Seek {
         target_seconds: f64,
         generation: u64,
         cache_leading_frames: bool,
         ack: mpsc::Sender<Result<(), String>>,
+    },
+    JumpToLive {
+        jump_id: u64,
+        target_master_seconds: f64,
+        aborted: Arc<AtomicBool>,
+        ack: mpsc::Sender<Result<u64, String>>,
+        two_phase: Option<LiveJumpTwoPhase>,
     },
 }
 
@@ -684,6 +796,7 @@ struct DemuxThreadState {
     input: MediaInput,
     cancel: Arc<AtomicBool>,
     interrupt: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
     video_stream: Option<(usize, Arc<DemuxPacketStream>)>,
     audio_stream: Option<(usize, Arc<DemuxPacketStream>)>,
     origin_seconds: f64,
@@ -858,6 +971,7 @@ impl SharedPacketDemuxer {
             input,
             cancel: Arc::clone(&cancel),
             interrupt: Arc::clone(&interrupt),
+            generation: Arc::clone(&generation),
             video_stream,
             audio_stream,
             origin_seconds,
@@ -953,6 +1067,128 @@ impl SharedPacketDemuxer {
         Ok(generation)
     }
 
+    /// ライブ配信の既存入力を再オープンして最新位置へ復帰し、
+    /// 各ストリームの旧パケットキューを破棄したうえで `DemuxEvent::LiveJump` を配信する。
+    pub fn jump_to_live(&self, jump_id: u64, target_master_seconds: f64) -> Result<u64, YtbError> {
+        self.jump_to_live_with_timeout(jump_id, target_master_seconds, LIVE_JUMP_TIMEOUT)
+    }
+
+    pub(crate) fn jump_to_live_with_timeout(
+        &self,
+        jump_id: u64,
+        target_master_seconds: f64,
+        timeout: Duration,
+    ) -> Result<u64, YtbError> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(YtbError::InvalidInput("demuxer は停止済みです".to_string()));
+        }
+        let aborted = Arc::new(AtomicBool::new(false));
+        let (ack_tx, ack_rx) = mpsc::channel();
+        // worker が制御を先に処理し終えてから interrupt が立つと、
+        // 解除不能なスリープループに残る。通知は必ず制御投入より先に行う。
+        self.interrupt.store(true, Ordering::Release);
+        if let Err(error) = self.control_tx.send(DemuxControl::JumpToLive {
+            jump_id,
+            target_master_seconds,
+            aborted: Arc::clone(&aborted),
+            ack: ack_tx,
+            two_phase: None,
+        }) {
+            self.interrupt.store(false, Ordering::Release);
+            let _ = error;
+            return Err(YtbError::InvalidInput(
+                "demuxer 制御チャネルが閉じています".into(),
+            ));
+        }
+        self.memory.wake();
+        for stream in &self.streams {
+            stream.wake();
+        }
+        let result = match ack_rx.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(_) => {
+                // タイムアウト時は進行中の reopen_input へ中断を通知し、遅延完了した
+                // LiveJump が後追いでコミットされるのを防ぐ。
+                aborted.store(true, Ordering::Release);
+                self.interrupt.store(true, Ordering::Release);
+                self.memory.wake();
+                for stream in &self.streams {
+                    stream.wake();
+                }
+                return Err(YtbError::InvalidInput(
+                    "demuxer ライブ復帰がタイムアウトしました".into(),
+                ));
+            }
+        };
+        result.map_err(YtbError::InvalidInput)
+    }
+
+    /// 2 相コミットでライブ復帰の準備（`reopen_input` のみ）を完了させる。
+    /// split DASH で映像・音声双方の `reopen_input` 成功を確認してから一括確定するために使う。
+    pub fn prepare_live_jump(
+        &self,
+        jump_id: u64,
+        target_master_seconds: f64,
+    ) -> Result<PreparedLiveJump, YtbError> {
+        self.prepare_live_jump_with_timeout(jump_id, target_master_seconds, LIVE_JUMP_TIMEOUT)
+    }
+
+    pub(crate) fn prepare_live_jump_with_timeout(
+        &self,
+        jump_id: u64,
+        target_master_seconds: f64,
+        timeout: Duration,
+    ) -> Result<PreparedLiveJump, YtbError> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(YtbError::InvalidInput("demuxer は停止済みです".to_string()));
+        }
+        let aborted = Arc::new(AtomicBool::new(false));
+        let (ack_tx, ack_rx) = mpsc::channel();
+        let (commit_tx, commit_rx) = mpsc::channel();
+        let (commit_ack_tx, commit_ack_rx) = mpsc::channel();
+        self.interrupt.store(true, Ordering::Release);
+        if let Err(error) = self.control_tx.send(DemuxControl::JumpToLive {
+            jump_id,
+            target_master_seconds,
+            aborted: Arc::clone(&aborted),
+            ack: ack_tx,
+            two_phase: Some(LiveJumpTwoPhase {
+                commit_rx,
+                commit_ack: commit_ack_tx,
+            }),
+        }) {
+            self.interrupt.store(false, Ordering::Release);
+            let _ = error;
+            return Err(YtbError::InvalidInput(
+                "demuxer 制御チャネルが閉じています".into(),
+            ));
+        }
+        self.memory.wake();
+        for stream in &self.streams {
+            stream.wake();
+        }
+        match ack_rx.recv_timeout(timeout) {
+            Ok(Ok(_)) => Ok(PreparedLiveJump {
+                aborted,
+                interrupt: Arc::clone(&self.interrupt),
+                commit_tx: Some(commit_tx),
+                commit_ack_rx,
+            }),
+            Ok(Err(error)) => Err(YtbError::InvalidInput(error)),
+            Err(_) => {
+                aborted.store(true, Ordering::Release);
+                self.interrupt.store(true, Ordering::Release);
+                self.memory.wake();
+                for stream in &self.streams {
+                    stream.wake();
+                }
+                Err(YtbError::InvalidInput(
+                    "demuxer ライブ復帰がタイムアウトしました".into(),
+                ))
+            }
+        }
+    }
+
     /// ブロッキング `join()` を行わずに停止フラグと起床だけを送出する。
     /// 連続切替時の `previous_teardown` オーバーラップで旧接続を即座に中断するために使う。
     pub fn request_stop(&self) {
@@ -999,6 +1235,19 @@ fn reopen_input(state: &DemuxThreadState) -> Result<Input, String> {
         &state.input,
         Arc::clone(&state.cancel),
         Arc::clone(&state.interrupt),
+    )
+    .map_err(|error| format!("入力の再オープンに失敗: {error}"))
+}
+
+fn reopen_input_with_abort(
+    state: &DemuxThreadState,
+    aborted: Arc<AtomicBool>,
+) -> Result<Input, String> {
+    open_media_input_with_interrupts_and_abort(
+        &state.input,
+        Arc::clone(&state.cancel),
+        Arc::clone(&state.interrupt),
+        aborted,
     )
     .map_err(|error| format!("入力の再オープンに失敗: {error}"))
 }
@@ -1142,6 +1391,79 @@ fn process_control(
                 }
             }
             let _ = ack.send(result);
+        }
+        DemuxControl::JumpToLive {
+            jump_id,
+            target_master_seconds,
+            aborted,
+            ack,
+            two_phase,
+        } => {
+            state.interrupt.store(false, Ordering::Release);
+            if aborted.load(Ordering::Acquire) || state.cancel.load(Ordering::Acquire) {
+                let _ = ack.send(Err("ライブ復帰が中断されました".to_string()));
+                return;
+            }
+            if !state.is_live {
+                let _ = ack.send(Err("ライブ配信ではありません".to_string()));
+                return;
+            }
+            match reopen_input_with_abort(state, Arc::clone(&aborted)) {
+                Ok(reopened) => {
+                    state.interrupt.store(false, Ordering::Release);
+                    if aborted.load(Ordering::Acquire) || state.cancel.load(Ordering::Acquire) {
+                        let _ = ack.send(Err("ライブ復帰が中断されました".to_string()));
+                        return;
+                    }
+                    let commit_result_tx = if let Some(LiveJumpTwoPhase {
+                        commit_rx,
+                        commit_ack,
+                    }) = two_phase
+                    {
+                        if ack.send(Ok(0)).is_err() {
+                            return;
+                        }
+                        match commit_rx.recv_timeout(LIVE_JUMP_TIMEOUT + Duration::from_secs(1)) {
+                            Ok(true)
+                                if !aborted.load(Ordering::Acquire)
+                                    && !state.cancel.load(Ordering::Acquire) =>
+                            {
+                                commit_ack
+                            }
+                            _ => {
+                                let _ = commit_ack
+                                    .send(Err("ライブ復帰がキャンセルされました".to_string()));
+                                return;
+                            }
+                        }
+                    } else {
+                        ack
+                    };
+                    *ictx = reopened;
+                    *eof = false;
+                    *state
+                        .stream_positions
+                        .lock()
+                        .expect("stream positions poisoned") = (None, None);
+                    let generation = state.generation.fetch_add(1, Ordering::AcqRel) + 1;
+                    for (_, queue) in [&state.video_stream, &state.audio_stream]
+                        .into_iter()
+                        .flatten()
+                    {
+                        queue.clear();
+                        queue.push_control(DemuxEvent::LiveJump {
+                            generation,
+                            jump_id,
+                            target_master_seconds,
+                        });
+                    }
+                    let _ = commit_result_tx.send(Ok(generation));
+                }
+                Err(error) => {
+                    state.interrupt.store(false, Ordering::Release);
+                    let _ = ack.send(Err(error));
+                }
+            }
         }
     }
 }
@@ -1885,5 +2207,194 @@ mod tests {
         .expect("ライブオープンに成功すること");
         assert_eq!(live.duration_seconds, 0.0);
         live.demuxer.stop();
+    }
+
+    #[test]
+    fn jtl_01_live_pts_anchor_begin_resync_for_jump_is_idempotent_per_jump_id() {
+        let anchor = LivePtsAnchor::new(0.0);
+        let (ep0, first) = anchor.normalize(1200.0).expect("finite pts");
+        assert_eq!(ep0, 0);
+        assert!((first - 0.0).abs() < 1e-6);
+
+        // jump_id == 0 は無視されエポックを進めない
+        assert_eq!(anchor.begin_resync_for_jump(0, Some(15.0)), (0, false));
+
+        // 同一 jump_id=1 は最初の呼び出しだけエポックを進め、2 回目は冪等に何もしない
+        assert_eq!(anchor.begin_resync_for_jump(1, Some(42.5)), (1, true));
+        assert_eq!(anchor.begin_resync_for_jump(1, Some(99.0)), (1, false));
+        assert!((anchor.master_seconds() - 42.5).abs() < 1e-6);
+
+        // 再同期後の初回パケットは target_master_seconds (42.5) 基準へ正規化される
+        let (ep1, resumed) = anchor.normalize(500.0).expect("finite pts");
+        assert_eq!(ep1, 1);
+        assert!((resumed - 42.5).abs() < 1e-6);
+        let (_, next) = anchor.normalize(501.25).expect("finite pts");
+        assert!((next - 43.75).abs() < 1e-6);
+
+        // 新しい jump_id=2 で再びエポックが進み別タイムラインへ追従する
+        assert_eq!(anchor.begin_resync_for_jump(2, Some(60.0)), (2, true));
+        let (ep2, jumped) = anchor.normalize(10.0).expect("finite pts");
+        assert_eq!(ep2, 2);
+        assert!((jumped - 60.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn jtl_02_shared_packet_demuxer_jump_to_live_discards_old_packets_and_emits_live_jump() {
+        let clip = TempTestFile::new("mkv");
+        generate_av_clip(clip.path());
+        let input = MediaInput::local(clip.path());
+
+        // ライブ設定の demuxer は旧パケットを破棄し DemuxEvent::LiveJump を配信する
+        let anchor = Arc::new(LivePtsAnchor::new(0.0));
+        let live = SharedPacketDemuxer::open_with_selection_and_live(
+            input.clone(),
+            None,
+            64 * 1024,
+            true,
+            true,
+            DemuxLiveConfig {
+                is_live: true,
+                live_pts_anchor: Some(anchor),
+            },
+        )
+        .expect("ライブオープンに成功すること");
+        let video_stream = live.demuxer.video_stream().expect("video stream");
+        let audio_stream = live.demuxer.audio_stream().expect("audio stream");
+        assert!(matches!(video_stream.pop(), Some(DemuxEvent::Packet(_))));
+        assert!(matches!(audio_stream.pop(), Some(DemuxEvent::Packet(_))));
+
+        let next_gen = live
+            .demuxer
+            .jump_to_live(7, 33.5)
+            .expect("ライブ復帰に成功すること");
+        assert_eq!(next_gen, 1);
+        assert_eq!(live.demuxer.generation().load(Ordering::Acquire), 1);
+
+        let video_event = video_stream.pop().expect("video live jump event");
+        assert!(matches!(
+            video_event,
+            DemuxEvent::LiveJump {
+                generation: 1,
+                jump_id: 7,
+                target_master_seconds,
+            } if (target_master_seconds - 33.5).abs() < 1e-6
+        ));
+        let audio_event = audio_stream.pop().expect("audio live jump event");
+        assert!(matches!(
+            audio_event,
+            DemuxEvent::LiveJump {
+                generation: 1,
+                jump_id: 7,
+                target_master_seconds,
+            } if (target_master_seconds - 33.5).abs() < 1e-6
+        ));
+        assert!(matches!(video_stream.pop(), Some(DemuxEvent::Packet(_))));
+        live.demuxer.stop();
+
+        // VOD 設定の demuxer ではエラーとなり世代もストリームも破壊しない
+        let vod = SharedPacketDemuxer::open_with_selection(input, None, 64 * 1024, true, true)
+            .expect("VOD オープンに成功すること");
+        let vod_video = vod.demuxer.video_stream().expect("vod video stream");
+        assert!(matches!(vod_video.pop(), Some(DemuxEvent::Packet(_))));
+        assert!(vod.demuxer.jump_to_live(1, 10.0).is_err());
+        assert_eq!(vod.demuxer.generation().load(Ordering::Acquire), 0);
+        // エラー後に DemuxEvent::Error でストリームが汚染されていないこと
+        assert!(!matches!(vod_video.pop(), Some(DemuxEvent::Error(_))));
+        vod.demuxer.stop();
+    }
+
+    #[test]
+    fn jtl_10_jump_to_live_timeout_aborts_reopen_and_does_not_commit_late_live_jump() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let clip = TempTestFile::new("mkv");
+        generate_av_clip(clip.path());
+        let payload = std::fs::read(clip.path()).expect("read clip");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let stall_reopen = Arc::new(AtomicBool::new(false));
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let (reopen_seen_tx, reopen_seen_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+
+        let stall_clone = Arc::clone(&stall_reopen);
+        let stop_clone = Arc::clone(&stop_server);
+        let server_join = thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_clone.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(mut stream) = stream else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                let mut req_buf = [0u8; 2048];
+                let _ = stream.read(&mut req_buf);
+                if stall_clone.load(Ordering::Acquire) {
+                    let _ = reopen_seen_tx.send(());
+                    // タイムアウト発生後に解放された時点で 200 OK を返しても
+                    // aborted により遅延 LiveJump がコミットされないことを検証する
+                    let _ = release_rx.recv_timeout(Duration::from_secs(3));
+                }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: video/x-matroska\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&payload);
+                let _ = stream.flush();
+            }
+        });
+
+        let input = MediaInput::remote(
+            format!("http://{addr}/live.mkv"),
+            BTreeMap::new(),
+            BTreeMap::new(),
+        );
+        let anchor = Arc::new(LivePtsAnchor::new(0.0));
+        let live = SharedPacketDemuxer::open_with_selection_and_live(
+            input,
+            None,
+            64 * 1024,
+            true,
+            true,
+            DemuxLiveConfig {
+                is_live: true,
+                live_pts_anchor: Some(anchor),
+            },
+        )
+        .expect("初期ライブオープンに成功すること");
+        let video_stream = live.demuxer.video_stream().expect("video stream");
+        assert!(matches!(video_stream.pop(), Some(DemuxEvent::Packet(_))));
+
+        // 次回の reopen_input を停滞させた状態で短いタイムアウト付き jump_to_live を実行する
+        stall_reopen.store(true, Ordering::Release);
+        let err = live
+            .demuxer
+            .jump_to_live_with_timeout(1, 30.0, Duration::from_millis(120));
+        assert!(err.is_err(), "停滞した reopen_input がタイムアウトすること");
+        let _ = reopen_seen_rx.recv_timeout(Duration::from_secs(2));
+        // サーバ応答を解放しても、中断済み要求が世代更新や LiveJump をコミットしないこと
+        let _ = release_tx.send(());
+
+        // 念のため次回の即時失敗（または停止）まで制御チャネル処理が一巡したことを確認する
+        live.demuxer.stop();
+        assert_eq!(
+            live.demuxer.generation().load(Ordering::Acquire),
+            0,
+            "タイムアウト後に遅延 LiveJump が世代を進めてはならない"
+        );
+        while let Some(ev) = video_stream.pop() {
+            assert!(
+                !matches!(ev, DemuxEvent::LiveJump { .. }),
+                "タイムアウト済み要求から DemuxEvent::LiveJump が送出されてはならない"
+            );
+        }
+
+        stop_server.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = server_join.join();
     }
 }

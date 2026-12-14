@@ -1047,6 +1047,7 @@ mod tests {
             audio_device: "auto".to_string(),
             sub_tracks: Vec::new(),
             sid: "auto".to_string(),
+            is_live: false,
         };
 
         let t0 = Instant::now();
@@ -1132,6 +1133,7 @@ mod tests {
             audio_device: "auto".to_string(),
             sub_tracks: Vec::new(),
             sid: "auto".to_string(),
+            is_live: false,
         };
 
         // 1. Ended 経路での完了保存

@@ -68,6 +68,7 @@ pub struct VideoPlaybackShared {
     decode_color_metadata: Mutex<VideoColorMetadata>,
     pub(super) pixel_format: Mutex<&'static str>,
     pub(super) decode_write: Mutex<u64>,
+    last_active_decode_generation: AtomicU64,
     transfer_epoch: AtomicU64,
     decode_transfer_epoch: AtomicU64,
     pub(super) hdr_compute_peak: AtomicBool,
@@ -119,6 +120,7 @@ impl VideoPlaybackShared {
             decode_color_metadata: Mutex::new(color_metadata),
             pixel_format: Mutex::new("yuv420p"),
             decode_write: Mutex::new(0),
+            last_active_decode_generation: AtomicU64::new(0),
             transfer_epoch: AtomicU64::new(0),
             decode_transfer_epoch: AtomicU64::new(0),
             hdr_compute_peak: AtomicBool::new(false),
@@ -138,6 +140,11 @@ impl VideoPlaybackShared {
     /// コマ送り開始時だけオンデマンドで有効化する。
     pub fn set_frame_cache_enabled(&self, enabled: bool) {
         self.frame_cache_enabled.store(enabled, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_frame_cache_enabled(&self) -> bool {
+        self.frame_cache_enabled.load(Ordering::Acquire)
     }
 
     /// 逆コマ送り用フレームキャッシュを破棄し、内部バッファ容量も解放する。
@@ -369,17 +376,55 @@ impl VideoPlaybackShared {
     }
 
     pub(super) fn block_decode_generation(&self) {
-        *self
+        let mut write = self
             .decode_write
             .lock()
-            .expect("decode write generation poisoned") = u64::MAX;
+            .expect("decode write generation poisoned");
+        if *write != u64::MAX {
+            self.last_active_decode_generation
+                .store(*write, Ordering::Release);
+        }
+        *write = u64::MAX;
+    }
+
+    pub(super) fn block_decode_permanently(&self) {
+        let mut write = self
+            .decode_write
+            .lock()
+            .expect("decode write generation poisoned");
+        self.last_active_decode_generation
+            .store(u64::MAX, Ordering::Release);
+        *write = u64::MAX;
     }
 
     pub(super) fn set_decode_generation(&self, generation: u64) {
-        *self
+        let mut write = self
             .decode_write
             .lock()
-            .expect("decode write generation poisoned") = generation;
+            .expect("decode write generation poisoned");
+        *write = generation;
+        if generation != u64::MAX {
+            self.last_active_decode_generation
+                .store(generation, Ordering::Release);
+        }
+    }
+
+    pub(super) fn advance_decode_generation_from_worker(&self, next_generation: u64) {
+        let mut write = self
+            .decode_write
+            .lock()
+            .expect("decode write generation poisoned");
+        if *write == u64::MAX {
+            if next_generation > self.last_active_decode_generation.load(Ordering::Acquire) {
+                *write = next_generation;
+                self.last_active_decode_generation
+                    .store(next_generation, Ordering::Release);
+            }
+        } else if next_generation > *write {
+            *write = next_generation;
+            self.last_active_decode_generation
+                .store(next_generation, Ordering::Release);
+        }
     }
 
     pub(super) fn decode_write_guard(
@@ -871,6 +916,39 @@ impl VideoPlaybackShared {
             .clear();
         *self.step_frame.lock().expect("step frame poisoned") = None;
         *self.last_presented.lock().expect("last presented poisoned") = None;
+        *self
+            .last_gpu_async_peak_nits
+            .lock()
+            .expect("last gpu async peak nits poisoned") = None;
+        let presented_meta = self.color_metadata();
+        *self
+            .decode_color_metadata
+            .lock()
+            .expect("decode video color metadata poisoned") = presented_meta;
+        self.decode_transfer_epoch
+            .store(self.transfer_epoch(), Ordering::Release);
+        self.eof_reached.store(false, Ordering::Release);
+        *self.error.lock().expect("video error poisoned") = None;
+    }
+
+    /// ライブ最新位置復帰向けのキュー破棄。
+    /// 待機フレームキュー・キャッシュ・`step_frame` を破棄しつつ、`last_presented` を保持して
+    /// 再接続完了までの再生窓の暗転を防ぐ。
+    pub(super) fn clear_for_live_jump(&self) {
+        {
+            let mut queue = self.queue.lock().expect("video queue poisoned");
+            queue.clear_and_shrink();
+        }
+        self.queue_bytes.store(0, Ordering::Release);
+        self.queue_space_available.notify_all();
+        // ライブ再生中にコマ送り等で有効化されたキャッシュフラグを戻し、
+        // 再開後の D3D11VA ゼロコピー経路が無効化されたまま残留するのを防ぐ。
+        self.set_frame_cache_enabled(false);
+        self.frame_cache
+            .lock()
+            .expect("frame cache poisoned")
+            .clear();
+        *self.step_frame.lock().expect("step frame poisoned") = None;
         *self
             .last_gpu_async_peak_nits
             .lock()

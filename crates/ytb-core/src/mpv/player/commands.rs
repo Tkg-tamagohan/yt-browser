@@ -117,6 +117,25 @@ impl MpvPlayer {
             PlayerAction::FocusWindow => {
                 self.focus_window().await?;
             }
+            PlayerAction::JumpToLive => {
+                let backend = lock(&self.spawn_opts).backend;
+                match backend {
+                    PlayerBackend::YtbPlayer => {
+                        self.ipc
+                            .read()
+                            .await
+                            .command(vec![json!("jump-to-live")])
+                            .await?;
+                    }
+                    PlayerBackend::Mpv => {
+                        self.ipc
+                            .read()
+                            .await
+                            .command(vec![json!("seek"), json!(100), json!("absolute-percent")])
+                            .await?;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -351,6 +370,7 @@ impl MpvPlayer {
         match name {
             "time-pos" => st.position = data.as_f64().unwrap_or(0.0),
             "duration" => st.duration = data.as_f64().unwrap_or(0.0),
+            "is-live" => st.is_live = data.as_bool().unwrap_or(false),
             "media-title" => st.media_title = data.as_str().unwrap_or_default().to_string(),
             "volume" => st.volume = data.as_f64().unwrap_or(st.volume),
             "speed" => st.speed = data.as_f64().unwrap_or(st.speed),
@@ -387,6 +407,17 @@ impl MpvPlayer {
                 let prev_eof = self.eof_reached.swap(eof, Ordering::AcqRel);
                 if eof {
                     st.state = PlayStatus::Ended;
+                } else if st.state == PlayStatus::Ended {
+                    st.state = if st.pause {
+                        PlayStatus::Paused
+                    } else if st.duration > 0.0
+                        || st.is_live
+                        || self.current_file_loaded.load(Ordering::Acquire)
+                    {
+                        PlayStatus::Playing
+                    } else {
+                        PlayStatus::Idle
+                    };
                 }
                 drop(st);
                 if eof {
@@ -409,7 +440,9 @@ impl MpvPlayer {
                 if st.state != PlayStatus::Ended && st.state != PlayStatus::Buffering {
                     st.state = if st.pause {
                         PlayStatus::Paused
-                    } else if st.duration > 0.0 || self.current_file_loaded.load(Ordering::Acquire)
+                    } else if st.duration > 0.0
+                        || st.is_live
+                        || self.current_file_loaded.load(Ordering::Acquire)
                     {
                         PlayStatus::Playing
                     } else {

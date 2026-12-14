@@ -74,7 +74,7 @@ pub(super) fn run_video_decoder(
         }
         let result = match event {
             DemuxEvent::Packet(packet) => {
-                if decoder_eof {
+                if decoder_eof || shared.decode_generation() != generation {
                     continue;
                 }
                 if prepared.hardware_copy && !hardware_output_started {
@@ -126,14 +126,8 @@ pub(super) fn run_video_decoder(
                 timeline.start_seconds = target_seconds;
                 seek_edge = SeekEdgeFrame::default();
                 generation = next_generation;
-                {
-                    let mut write = shared
-                        .decode_write
-                        .lock()
-                        .expect("video decode generation poisoned");
-                    if *write != u64::MAX && next_generation > *write {
-                        *write = next_generation;
-                    }
+                if !cancel.load(Ordering::Acquire) {
+                    shared.advance_decode_generation_from_worker(next_generation);
                 }
                 decoder_eof = false;
                 cache_leading_frames = next_cache_leading_frames;
@@ -154,6 +148,28 @@ pub(super) fn run_video_decoder(
                         tracker.begin_resync();
                     }
                 }
+                pending_hardware_packets.clear();
+                pending_hardware_bytes = 0;
+                Ok(())
+            }
+            DemuxEvent::LiveJump {
+                generation: next_generation,
+                jump_id,
+                target_master_seconds,
+            } => {
+                prepared.decoder.flush();
+                timeline.start_seconds = 0.0;
+                seek_edge = SeekEdgeFrame::default();
+                generation = next_generation;
+                if !cancel.load(Ordering::Acquire) {
+                    shared.advance_decode_generation_from_worker(next_generation);
+                }
+                if let Some(tracker) = &mut timeline.live_resync {
+                    tracker.begin_resync_for_jump(jump_id, target_master_seconds);
+                }
+                decoder_eof = false;
+                cache_leading_frames = false;
+                reconnect_discard_before_seconds = None;
                 pending_hardware_packets.clear();
                 pending_hardware_bytes = 0;
                 Ok(())
@@ -461,6 +477,16 @@ impl LivePtsResyncTracker {
     /// 次フレームの raw PTS を現在の `master_seconds` へ再紐付けする。
     pub(super) fn begin_resync(&mut self) {
         self.last_epoch = self.anchor.begin_resync(None);
+        self.discontinuity_streak = 0;
+    }
+
+    /// 明示的なライブ最新位置復帰（`DemuxEvent::LiveJump`）を受信した時点で、
+    /// 同一 `jump_id` につき 1 回だけ共有アンカーを `target_master_seconds` 基準へ再同期する。
+    pub(super) fn begin_resync_for_jump(&mut self, jump_id: u64, target_master_seconds: f64) {
+        let (epoch, _) = self
+            .anchor
+            .begin_resync_for_jump(jump_id, Some(target_master_seconds));
+        self.last_epoch = epoch;
         self.discontinuity_streak = 0;
     }
 

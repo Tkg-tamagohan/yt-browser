@@ -9,8 +9,8 @@ use ffmpeg::ChannelLayout;
 use ffmpeg_next as ffmpeg;
 
 use crate::demux::{
-    DemuxEvent, DemuxPacketStream, DemuxStreamInfo, LivePtsAnchor, SharedPacketDemuxer,
-    DEFAULT_DEMUXER_MAX_BYTES,
+    DemuxEvent, DemuxPacketStream, DemuxStreamInfo, LivePtsAnchor, PreparedLiveJump,
+    SharedPacketDemuxer, DEFAULT_DEMUXER_MAX_BYTES,
 };
 use crate::error::YtbError;
 use crate::model::{AudioSpec, MediaInput, StreamingPcmBuffer};
@@ -115,6 +115,8 @@ impl PreparedAudioDecoder {
     }
 }
 
+const LIVE_AUDIO_TRIM_MAX_SKIP_SECONDS: f64 = 5.0;
+
 struct AudioTrimState {
     target_seconds: f64,
     reached_target: bool,
@@ -149,15 +151,40 @@ impl AudioTrimState {
             return slice;
         };
         let frame_duration = decoded.samples() as f64 / f64::from(core.input_rate.max(1));
+        self.trim_slice_at(
+            frame_start,
+            frame_duration,
+            core.output_spec,
+            core.live_pts_anchor.is_some(),
+            slice,
+        )
+    }
+
+    fn trim_slice_at<'a>(
+        &mut self,
+        frame_start: f64,
+        frame_duration: f64,
+        output_spec: AudioSpec,
+        is_live: bool,
+        slice: &'a [f32],
+    ) -> &'a [f32] {
+        if self.reached_target || slice.is_empty() {
+            return slice;
+        }
+        // ライブ配信の再同期直後に異常な負方向 PTS 飛びで長時間無音化しないよう、
+        // 許容不連続閾値（5 秒）を超える乖離はパススルーへ退避する。
+        if is_live && self.target_seconds - frame_start > LIVE_AUDIO_TRIM_MAX_SKIP_SECONDS {
+            self.reached_target = true;
+            return slice;
+        }
         if frame_start + frame_duration <= self.target_seconds {
             return &[];
         }
         if frame_start < self.target_seconds {
-            let channels = usize::from(core.output_spec.channels);
+            let channels = usize::from(output_spec.channels);
             let output_frames = slice.len() / channels.max(1);
             let skip_seconds = self.target_seconds - frame_start;
-            let skip_frames =
-                (skip_seconds * f64::from(core.output_spec.sample_rate)).round() as usize;
+            let skip_frames = (skip_seconds * f64::from(output_spec.sample_rate)).round() as usize;
             if skip_frames >= output_frames {
                 return &[];
             }
@@ -615,6 +642,50 @@ impl StreamingAudioDecodeHandle {
         self.buffer.clear();
     }
 
+    /// ライブ最新位置復帰に先立ち、出力を遮断して PCM バッファを破棄する。
+    pub fn prepare_live_jump_buffers(&self) {
+        let _operation = self.operation.lock().expect("audio operation poisoned");
+        if !self.stopped.load(Ordering::Acquire) {
+            self.prepare_seek_buffers();
+        }
+    }
+
+    /// 音声専用 demuxer（split DASH 等）をライブ最新位置へ再接続する。
+    /// 失敗時は `buffer.set_error` を立てず、呼び出し側のフォールバックまたは復旧に委ねる。
+    pub fn jump_to_live(&self, jump_id: u64, target_master_seconds: f64) -> Result<u64, YtbError> {
+        let _operation = self.operation.lock().expect("audio operation poisoned");
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(YtbError::InvalidInput(
+                "audio decoder は停止済みです".to_string(),
+            ));
+        }
+        self.demuxer.jump_to_live(jump_id, target_master_seconds)
+    }
+
+    /// split DASH で映像・音声のライブ復帰を並列・2 相コミットで揃えるための準備呼び出し。
+    pub fn prepare_live_jump_demuxer(
+        &self,
+        jump_id: u64,
+        target_master_seconds: f64,
+    ) -> Result<PreparedLiveJump, YtbError> {
+        let _operation = self.operation.lock().expect("audio operation poisoned");
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(YtbError::InvalidInput(
+                "audio decoder は停止済みです".to_string(),
+            ));
+        }
+        self.demuxer
+            .prepare_live_jump(jump_id, target_master_seconds)
+    }
+
+    /// ライブ復帰失敗時にフォールバックせず既存パイプラインへ戻すため出力遮断を解除する。
+    pub fn restore_after_failed_live_jump(&self) {
+        let _operation = self.operation.lock().expect("audio operation poisoned");
+        if !self.stopped.load(Ordering::Acquire) {
+            self.output_blocked.store(false, Ordering::Release);
+        }
+    }
+
     pub(crate) fn demuxer_ptr(&self) -> *const SharedPacketDemuxer {
         Arc::as_ptr(&self.demuxer)
     }
@@ -794,6 +865,22 @@ fn run_streaming_audio_decoder(
                     None => AudioTrimState::pass_through(),
                 };
                 decoder_eof = false;
+                output_blocked.store(false, Ordering::Release);
+                Ok(())
+            }
+            DemuxEvent::LiveJump {
+                generation,
+                jump_id,
+                target_master_seconds,
+            } => {
+                prepared.core.decoder.flush();
+                if let Some(anchor) = &prepared.core.live_pts_anchor {
+                    anchor.begin_resync_for_jump(jump_id, Some(target_master_seconds));
+                }
+                trim = AudioTrimState::new(target_master_seconds);
+                local_generation = generation;
+                decoder_eof = false;
+                buffer.clear();
                 output_blocked.store(false, Ordering::Release);
                 Ok(())
             }
@@ -993,5 +1080,48 @@ mod tests {
         }
         let extracted = extract_front_channel_frame(&frame).expect("front extraction");
         assert_eq!(extracted.pts(), Some(12_345));
+    }
+
+    #[test]
+    fn jtl_12_live_audio_trim_participates_in_anchor_and_guards_large_negative_spike() {
+        let spec = AudioSpec {
+            sample_rate: 1000,
+            channels: 2,
+        };
+        let slice = vec![1.0_f32; 200]; // 100 frames = 0.1s
+
+        // 1. ライブ復帰後に映像 IDR (raw PTS=1001.5) がアンカー確定済みのとき、
+        //    先行する音声 (raw PTS=1000.0 -> norm=38.5) は target=40.0 までトリムされる
+        let anchor = LivePtsAnchor::new(0.0);
+        let (_, changed) = anchor.begin_resync_for_jump(1, Some(40.0));
+        assert!(changed);
+        let (_, video_norm) = anchor.normalize(1001.5).expect("video anchor");
+        assert!((video_norm - 40.0).abs() < 1e-6);
+
+        let mut trim = AudioTrimState::new(40.0);
+        let (_, pre_audio_norm) = anchor.normalize(1000.0).expect("pre audio");
+        assert!(trim
+            .trim_slice_at(pre_audio_norm, 0.1, spec, true, &slice)
+            .is_empty());
+        // 境界をまたぐ音声フレーム (raw PTS=1001.45 -> norm=39.95, 0.05s = 50 frames スキップ)
+        let (_, edge_audio_norm) = anchor.normalize(1001.45).expect("edge audio");
+        let trimmed = trim.trim_slice_at(edge_audio_norm, 0.1, spec, true, &slice);
+        assert_eq!(trimmed.len(), 100, "先頭 0.05s 分だけトリムされること");
+
+        // 2. ライブで 5 秒超の異常負方向 PTS 飛びは長時間無音化せずパススルーへ退避する
+        let mut live_guard_trim = AudioTrimState::new(40.0);
+        let (_, spike_norm) = anchor.normalize(990.0).expect("spike audio");
+        assert_eq!(
+            live_guard_trim
+                .trim_slice_at(spike_norm, 0.1, spec, true, &slice)
+                .len(),
+            slice.len()
+        );
+
+        // 3. VOD シークでは 5 秒超（例: 8 秒）の GOP 先頭トリムがバイパスされないこと
+        let mut vod_trim = AudioTrimState::new(120.0);
+        assert!(vod_trim
+            .trim_slice_at(112.0, 0.1, spec, false, &slice)
+            .is_empty());
     }
 }

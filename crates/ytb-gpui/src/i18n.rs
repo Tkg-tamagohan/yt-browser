@@ -261,6 +261,7 @@ const JA_MESSAGES: &[(&str, &str)] = &[
     ("chat.popup.openFailed", "ポップアップ窓の作成に失敗: {message}"),
     ("player.pause", "一時停止"),
     ("player.resume", "再開"),
+    ("player.jumpToLive", "ライブ先頭へ"),
     ("player.close", "終了"),
     ("player.volume", "音量"),
     ("player.speed", "速度"),
@@ -1160,6 +1161,7 @@ const EN_MESSAGES: &[(&str, &str)] = &[
     ("chat.popup.openFailed", "Failed to open popup window: {message}"),
     ("player.pause", "Pause"),
     ("player.resume", "Resume"),
+    ("player.jumpToLive", "Jump to Live"),
     ("player.close", "Close"),
     ("player.volume", "Vol"),
     ("player.speed", "Speed"),
@@ -2040,5 +2042,11 @@ mod tests {
         assert_eq!(sponsor_action_label(Language::Ja, "skip"), "スキップ");
         assert_eq!(sponsor_action_label(Language::En, "notify"), "Notify only");
         assert_eq!(sponsor_action_label(Language::En, "other"), "other");
+    }
+
+    #[test]
+    fn jtl_ui_02_jump_to_live_label_defined_for_ja_and_en() {
+        assert_eq!(t(Language::Ja, "player.jumpToLive"), "ライブ先頭へ");
+        assert_eq!(t(Language::En, "player.jumpToLive"), "Jump to Live");
     }
 }
