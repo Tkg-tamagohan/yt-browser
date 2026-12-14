@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from pathlib import Path, PurePosixPath
 
@@ -136,6 +137,37 @@ AGENTS_MD_FORBIDDEN_PHRASES: tuple[str, ...] = (
     "ハンクに対してのみ評価",
 )
 INVARIANT_ENTRY_WARN_CHARS = 12_000
+_INVARIANT_NOT_REMOVED_RE = re.compile(
+    r"NOT\s+(?:removed\s+)?'-'\s+lines|ignoring\s+removed\s+'-'\s+lines",
+    re.IGNORECASE,
+)
+_INVARIANT_EXCEPT_RE = re.compile(r"\bexcept\b", re.IGNORECASE)
+# 既存キーのうち `NOT removed '-' lines` を書きつつ両側 `EXCEPT` 未記載のベースライン集合（#469）。
+# 既存キー改訂時に両側 `EXCEPT` が揃った場合は WARN で整理を促す。
+LEGACY_NO_EXCEPT_INVARIANT_KEYS: frozenset[str] = frozenset(
+    {
+        "gpui_focus_propagation_and_overlay_guards",
+        "gpui_text_input_bounds_ime_guard",
+        "gpui_async_list_mutation_and_undo_guards",
+        "gpui_subwindow_keystroke_and_main_hwnd_guards",
+        "gpui_chat_panel_transition_and_reconcile_guards",
+        "gpui_ordered_setting_writer_and_lag_resync_guards",
+        "gpui_settings_init_quality_and_ytapi_guards",
+        "gpui_settings_leave_modal_and_tab_switch_guards",
+        "gpui_settings_ops_mutex_and_mgmt_concurrency_guards",
+        "gpui_import_resync_and_feed_filter_normalization_guards",
+        "gpui_multi_modal_priority_escape_and_update_apply_guards",
+        "gpui_player_ended_toast_spec_aa",
+        "mpv_wheel_stepping_guards",
+        "windows_dist_nsis_and_signing_guards",
+        "ci_windows_msvc_cargo_no_bash",
+    }
+)
+
+
+def _is_valid_threshold_number(value: object) -> bool:
+    """閾値として有効な有限数値（bool 除外）か判定する。"""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 def _invariant_entry_char_count(entry: dict[str, object]) -> int:
@@ -260,7 +292,9 @@ def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
        description 非空）、本文中のリポジトリ相対パス引用の存在、および
        廃止済み `.e2e-backup` 不在。
     2. `scripts/README.md` のスクリプト一覧表と `scripts/*.{py,ps1}` 実ファイル集合の一致。
-    3. `.agents/invariants.json` の各質問エントリの `path_globs` が少なくとも 1 件の実ファイルへ一致すること、
+    3. `.agents/invariants.json` の各質問エントリの基本構造（`instructions`・`criteria` 非空、
+       `threshold` / `warn_threshold` の妥当範囲）、`NOT removed '-' lines` と `EXCEPT` 削除例外の
+       整合（ベースライン付き）、`path_globs` が少なくとも 1 件の実ファイルへ一致すること、
        および 1 エントリが `INVARIANT_ENTRY_WARN_CHARS` を超える場合の `WARN` 出力。
     4. `AGENTS.md` の存在、サイズ上限（`AGENTS_MD_MAX_BYTES`）、単一箇条書き文字数上限
        （`AGENTS_MD_MAX_BULLET_CHARS`）、およびレビュープロンプト禁止定型文の不在。
@@ -357,7 +391,7 @@ def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
             for name in sorted(seen_listed - actual_scripts):
                 f.error(f"scripts/README.md に記載された `{name}` が scripts/ に存在しない")
 
-    # 3. .agents/invariants.json の path_globs 実在確認
+    # 3. .agents/invariants.json の構造・閾値・EXCEPT 整合・path_globs 実在確認
     inv_path = root / ".agents" / "invariants.json"
     checked_invariants = 0
     if not inv_path.is_file():
@@ -375,18 +409,107 @@ def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
             else:
                 for q_name, q_entry in sorted(questions.items()):
                     checked_invariants += 1
-                    if isinstance(q_entry, dict):
-                        entry_chars = _invariant_entry_char_count(q_entry)
-                        if entry_chars > INVARIANT_ENTRY_WARN_CHARS:
-                            f.warn(
-                                f".agents/invariants.json: `{q_name}` が {entry_chars} 文字で"
-                                f"目安上限 {INVARIANT_ENTRY_WARN_CHARS} 文字を超過"
+                    if not isinstance(q_entry, dict):
+                        f.error(f".agents/invariants.json: `{q_name}` が JSON オブジェクトではない")
+                        continue
+                    entry_chars = _invariant_entry_char_count(q_entry)
+                    if entry_chars > INVARIANT_ENTRY_WARN_CHARS:
+                        f.warn(
+                            f".agents/invariants.json: `{q_name}` が {entry_chars} 文字で"
+                            f"目安上限 {INVARIANT_ENTRY_WARN_CHARS} 文字を超過"
+                        )
+
+                    instructions = q_entry.get("instructions")
+                    if not isinstance(instructions, str) or not instructions.strip():
+                        f.error(f".agents/invariants.json: `{q_name}` の instructions が空または不正")
+                        instructions_str = ""
+                    else:
+                        instructions_str = instructions
+
+                    criteria = q_entry.get("criteria")
+                    true_desc_str = ""
+                    if not isinstance(criteria, dict):
+                        f.error(f".agents/invariants.json: `{q_name}` の criteria が欠落または不正")
+                    else:
+                        true_desc = criteria.get("true_description")
+                        false_desc = criteria.get("false_description")
+                        if not isinstance(true_desc, str) or not true_desc.strip():
+                            f.error(
+                                f".agents/invariants.json: `{q_name}` の criteria.true_description が空または不正"
                             )
-                    globs = q_entry.get("path_globs") if isinstance(q_entry, dict) else None
+                        else:
+                            true_desc_str = true_desc
+                        if not isinstance(false_desc, str) or not false_desc.strip():
+                            f.error(
+                                f".agents/invariants.json: `{q_name}` の criteria.false_description が空または不正"
+                            )
+
+                    has_threshold = "threshold" in q_entry
+                    has_warn_threshold = "warn_threshold" in q_entry
+                    threshold_val: float | None = None
+                    warn_threshold_val: float | None = None
+                    if has_threshold:
+                        raw_threshold = q_entry["threshold"]
+                        if not _is_valid_threshold_number(raw_threshold):
+                            f.error(
+                                f".agents/invariants.json: `{q_name}` の threshold が有効な数値ではない"
+                            )
+                        else:
+                            threshold_val = float(raw_threshold)
+                            if not (0.0 < threshold_val <= 1.0):
+                                f.error(
+                                    f".agents/invariants.json: `{q_name}` の threshold={threshold_val} が"
+                                    "有効範囲 (0.0, 1.0] 外"
+                                )
+                    if has_warn_threshold:
+                        raw_warn = q_entry["warn_threshold"]
+                        if not _is_valid_threshold_number(raw_warn):
+                            f.error(
+                                f".agents/invariants.json: `{q_name}` の warn_threshold が有効な数値ではない"
+                            )
+                        else:
+                            warn_threshold_val = float(raw_warn)
+                            if not (0.0 < warn_threshold_val < 1.0):
+                                f.error(
+                                    f".agents/invariants.json: `{q_name}` の warn_threshold={warn_threshold_val} が"
+                                    "有効範囲 (0.0, 1.0) 外"
+                                )
+                    if (
+                        threshold_val is not None
+                        and warn_threshold_val is not None
+                        and not (warn_threshold_val < threshold_val)
+                    ):
+                        f.error(
+                            f".agents/invariants.json: `{q_name}` は 0.0 < warn_threshold < threshold <= 1.0 "
+                            f"を満たす必要がある（warn_threshold={warn_threshold_val}, threshold={threshold_val}）"
+                        )
+
+                    if instructions_str and true_desc_str and (
+                        _INVARIANT_NOT_REMOVED_RE.search(instructions_str)
+                        or _INVARIANT_NOT_REMOVED_RE.search(true_desc_str)
+                    ):
+                        has_except_i = bool(_INVARIANT_EXCEPT_RE.search(instructions_str))
+                        has_except_t = bool(_INVARIANT_EXCEPT_RE.search(true_desc_str))
+                        if q_name not in LEGACY_NO_EXCEPT_INVARIANT_KEYS:
+                            if not has_except_i or not has_except_t:
+                                f.error(
+                                    f".agents/invariants.json: `{q_name}` は削除行除外を記述しているが "
+                                    "instructions / criteria.true_description の双方に EXCEPT 削除例外が揃っていない"
+                                )
+                        elif has_except_i and has_except_t:
+                            f.warn(
+                                f".agents/invariants.json: `{q_name}` は両側 EXCEPT を備えたため "
+                                "LEGACY_NO_EXCEPT_INVARIANT_KEYS から除外可能"
+                            )
+
+                    globs = q_entry.get("path_globs")
                     if not isinstance(globs, list) or not globs:
                         f.error(f".agents/invariants.json: `{q_name}` に path_globs が無い")
                         continue
                     for pattern in globs:
+                        if not isinstance(pattern, str) or not pattern:
+                            f.error(f".agents/invariants.json: `{q_name}` に不正な path_globs 要素がある")
+                            continue
                         if not any(p.is_file() for p in root.glob(pattern)):
                             f.error(
                                 f".agents/invariants.json: `{q_name}` の path_globs `{pattern}` に一致する実ファイルが無い"

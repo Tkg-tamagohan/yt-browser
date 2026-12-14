@@ -283,6 +283,13 @@ fn db_bad_01_without_attr() {}
                     {
                         "questions": {
                             "sample_q": {
+                                "instructions": "Check added lines in diff.",
+                                "criteria": {
+                                    "true_description": "Violation introduced in diff.",
+                                    "false_description": "No violation introduced.",
+                                },
+                                "threshold": 0.7,
+                                "warn_threshold": 0.4,
                                 "path_globs": ["scripts/*.py"],
                             }
                         }
@@ -418,6 +425,13 @@ fn db_bad_01_without_attr() {}
                         {
                             "questions": {
                                 "stale_rule": {
+                                    "instructions": "Check added lines in diff.",
+                                    "criteria": {
+                                        "true_description": "Violation introduced.",
+                                        "false_description": "No violation.",
+                                    },
+                                    "threshold": 0.7,
+                                    "warn_threshold": 0.4,
                                     "path_globs": ["src-tauri/src/**/*.rs"],
                                 }
                             }
@@ -426,6 +440,208 @@ fn db_bad_01_without_attr() {}
                     + "\n"
                 },
                 "一致する実ファイルが無い",
+            ),
+            (
+                "invariants_missing_criteria",
+                {
+                    ".agents/invariants.json": json.dumps(
+                        {
+                            "questions": {
+                                "bad_rule": {
+                                    "instructions": "Check added lines.",
+                                    "path_globs": ["scripts/*.py"],
+                                }
+                            }
+                        }
+                    )
+                    + "\n"
+                },
+                "criteria が欠落または不正",
+            ),
+            (
+                "invariants_empty_true_description",
+                {
+                    ".agents/invariants.json": json.dumps(
+                        {
+                            "questions": {
+                                "bad_rule": {
+                                    "instructions": "Check added lines.",
+                                    "criteria": {
+                                        "true_description": "   ",
+                                        "false_description": "No violation.",
+                                    },
+                                    "path_globs": ["scripts/*.py"],
+                                }
+                            }
+                        }
+                    )
+                    + "\n"
+                },
+                "criteria.true_description が空または不正",
+            ),
+            (
+                "invariants_empty_instructions",
+                {
+                    ".agents/invariants.json": json.dumps(
+                        {
+                            "questions": {
+                                "bad_rule": {
+                                    "instructions": "",
+                                    "criteria": {
+                                        "true_description": "Violation.",
+                                        "false_description": "No violation.",
+                                    },
+                                    "path_globs": ["scripts/*.py"],
+                                }
+                            }
+                        }
+                    )
+                    + "\n"
+                },
+                "instructions が空または不正",
+            ),
+            (
+                "invariants_threshold_order_invalid",
+                {
+                    ".agents/invariants.json": json.dumps(
+                        {
+                            "questions": {
+                                "bad_rule": {
+                                    "instructions": "Check added lines.",
+                                    "criteria": {
+                                        "true_description": "Violation.",
+                                        "false_description": "No violation.",
+                                    },
+                                    "threshold": 0.6,
+                                    "warn_threshold": 0.6,
+                                    "path_globs": ["scripts/*.py"],
+                                }
+                            }
+                        }
+                    )
+                    + "\n"
+                },
+                "0.0 < warn_threshold < threshold <= 1.0",
+            ),
+            (
+                "invariants_threshold_bool_rejected",
+                {
+                    ".agents/invariants.json": json.dumps(
+                        {
+                            "questions": {
+                                "bad_rule": {
+                                    "instructions": "Check added lines.",
+                                    "criteria": {
+                                        "true_description": "Violation.",
+                                        "false_description": "No violation.",
+                                    },
+                                    "threshold": True,
+                                    "warn_threshold": 0.4,
+                                    "path_globs": ["scripts/*.py"],
+                                }
+                            }
+                        }
+                    )
+                    + "\n"
+                },
+                "threshold が有効な数値ではない",
+            ),
+            (
+                "invariants_not_removed_missing_both_except",
+                {
+                    ".agents/invariants.json": json.dumps(
+                        {
+                            "questions": {
+                                "new_rule": {
+                                    "instructions": "Evaluate ONLY added '+' lines (NOT removed '-' lines).",
+                                    "criteria": {
+                                        "true_description": "Added '+' lines (NOT removed '-' lines) break guard.",
+                                        "false_description": "No violation.",
+                                    },
+                                    "threshold": 0.7,
+                                    "warn_threshold": 0.4,
+                                    "path_globs": ["scripts/*.py"],
+                                }
+                            }
+                        }
+                    )
+                    + "\n"
+                },
+                "双方に EXCEPT 削除例外が揃っていない",
+            ),
+            (
+                "invariants_not_removed_asymmetric_except",
+                {
+                    ".agents/invariants.json": json.dumps(
+                        {
+                            "questions": {
+                                "new_rule": {
+                                    "instructions": (
+                                        "Evaluate ONLY added '+' lines (NOT removed '-' lines, "
+                                        "EXCEPT '-' lines deleting guard)."
+                                    ),
+                                    "criteria": {
+                                        "true_description": "Added '+' lines (NOT removed '-' lines) break guard.",
+                                        "false_description": "No violation.",
+                                    },
+                                    "threshold": 0.7,
+                                    "warn_threshold": 0.4,
+                                    "path_globs": ["scripts/*.py"],
+                                }
+                            }
+                        }
+                    )
+                    + "\n"
+                },
+                "双方に EXCEPT 削除例外が揃っていない",
+            ),
+            (
+                "invariants_not_removed_asymmetric_except_true_only",
+                {
+                    ".agents/invariants.json": json.dumps(
+                        {
+                            "questions": {
+                                "new_rule": {
+                                    "instructions": "Evaluate ONLY added '+' lines (NOT removed '-' lines).",
+                                    "criteria": {
+                                        "true_description": (
+                                            "Added '+' lines (NOT removed '-' lines, "
+                                            "EXCEPT '-' lines deleting guard) break guard."
+                                        ),
+                                        "false_description": "No violation.",
+                                    },
+                                    "threshold": 0.7,
+                                    "warn_threshold": 0.4,
+                                    "path_globs": ["scripts/*.py"],
+                                }
+                            }
+                        }
+                    )
+                    + "\n"
+                },
+                "双方に EXCEPT 削除例外が揃っていない",
+            ),
+            (
+                "invariants_warn_threshold_out_of_range",
+                {
+                    ".agents/invariants.json": json.dumps(
+                        {
+                            "questions": {
+                                "bad_rule": {
+                                    "instructions": "Check added lines.",
+                                    "criteria": {
+                                        "true_description": "Violation.",
+                                        "false_description": "No violation.",
+                                    },
+                                    "warn_threshold": 1.0,
+                                    "path_globs": ["scripts/*.py"],
+                                }
+                            }
+                        }
+                    )
+                    + "\n"
+                },
+                "有効範囲 (0.0, 1.0) 外",
             ),
             (
                 "agents_md_exceeds_max_bytes",
@@ -570,6 +786,103 @@ fn db_bad_01_without_attr() {}
                 "\n".join(msg for _, msg in res.items),
             )
 
+        # 新規キーで NOT removed '-' lines と両側 EXCEPT が揃っていれば OK
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            write_valid_fixture(root)
+            _write_text(
+                root / ".agents/invariants.json",
+                json.dumps(
+                    {
+                        "questions": {
+                            "new_rule_with_except": {
+                                "instructions": (
+                                    "Evaluate ONLY added '+' lines (NOT removed '-' lines, "
+                                    "EXCEPT '-' lines deleting guard)."
+                                ),
+                                "criteria": {
+                                    "true_description": (
+                                        "Added '+' lines (NOT removed '-' lines, "
+                                        "EXCEPT '-' lines deleting guard) violate invariant."
+                                    ),
+                                    "false_description": "No violation.",
+                                },
+                                "threshold": 0.7,
+                                "warn_threshold": 0.4,
+                                "path_globs": ["scripts/*.py"],
+                            }
+                        }
+                    }
+                )
+                + "\n",
+            )
+            res = cdc.check_dev_assets_and_invariants(root)
+            self.assertEqual(res.worst(), cdc.OK, res.items)
+
+        # ベースライン対象キーで EXCEPT 未記載は既存互換として OK
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            write_valid_fixture(root)
+            _write_text(
+                root / ".agents/invariants.json",
+                json.dumps(
+                    {
+                        "questions": {
+                            "mpv_wheel_stepping_guards": {
+                                "instructions": "Evaluate ONLY added '+' lines (NOT removed '-' lines).",
+                                "criteria": {
+                                    "true_description": "Added '+' lines violate guard, except allowed path.",
+                                    "false_description": "No violation.",
+                                },
+                                "threshold": 0.7,
+                                "warn_threshold": 0.4,
+                                "path_globs": ["scripts/*.py"],
+                            }
+                        }
+                    }
+                )
+                + "\n",
+            )
+            res = cdc.check_dev_assets_and_invariants(root)
+            self.assertEqual(res.worst(), cdc.OK, res.items)
+
+        # ベースライン対象キーへ両側 EXCEPT を追加した場合は WARN で整理を促す
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            write_valid_fixture(root)
+            _write_text(
+                root / ".agents/invariants.json",
+                json.dumps(
+                    {
+                        "questions": {
+                            "mpv_wheel_stepping_guards": {
+                                "instructions": (
+                                    "Evaluate ONLY added '+' lines (NOT removed '-' lines, "
+                                    "EXCEPT '-' lines deleting guard)."
+                                ),
+                                "criteria": {
+                                    "true_description": (
+                                        "Added '+' lines (NOT removed '-' lines, "
+                                        "EXCEPT '-' lines deleting guard) violate guard."
+                                    ),
+                                    "false_description": "No violation.",
+                                },
+                                "threshold": 0.7,
+                                "warn_threshold": 0.4,
+                                "path_globs": ["scripts/*.py"],
+                            }
+                        }
+                    }
+                )
+                + "\n",
+            )
+            res = cdc.check_dev_assets_and_invariants(root)
+            self.assertEqual(res.worst(), cdc.WARN, res.items)
+            self.assertIn(
+                "LEGACY_NO_EXCEPT_INVARIANT_KEYS から除外可能",
+                "\n".join(msg for _, msg in res.items),
+            )
+
     def test_sc06_dev_assets_edge_positive_and_decode_error(self) -> None:
         def write_valid_fixture(root: Path) -> None:
             _write_text(
@@ -604,6 +917,13 @@ fn db_bad_01_without_attr() {}
                     {
                         "questions": {
                             "sample_q": {
+                                "instructions": "Check added lines in diff.",
+                                "criteria": {
+                                    "true_description": "Violation introduced in diff.",
+                                    "false_description": "No violation introduced.",
+                                },
+                                "threshold": 0.7,
+                                "warn_threshold": 0.4,
                                 "path_globs": ["scripts/*.py"],
                             }
                         }
