@@ -207,6 +207,7 @@ pub struct WindowPlaybackLink {
     is_live: AtomicBool,
     overlay_snapshot: Mutex<WindowOverlaySnapshot>,
     overlay_snapshot_revision: AtomicU64,
+    seek_revision: AtomicU64,
     window_id: Mutex<Option<u64>>,
     window_mode: AtomicBool,
     window_notifications: Mutex<Vec<(&'static str, WindowPropertyValue)>>,
@@ -238,6 +239,7 @@ impl WindowPlaybackLink {
             is_live: AtomicBool::new(false),
             overlay_snapshot: Mutex::new(WindowOverlaySnapshot::default()),
             overlay_snapshot_revision: AtomicU64::new(0),
+            seek_revision: AtomicU64::new(0),
             window_id: Mutex::new(None),
             window_mode: AtomicBool::new(false),
             window_notifications: Mutex::new(Vec::new()),
@@ -498,6 +500,7 @@ impl WindowPlaybackLink {
         state.audio = audio;
         state.fallback_clock = Some((Instant::now(), start_seconds, false, duration_seconds, 1.0));
         drop(state);
+        self.seek_revision.fetch_add(1, Ordering::AcqRel);
         if let Some(video) = self.playback().0 {
             let weak = Arc::downgrade(self);
             video.set_frame_arrival_notify(Some(Arc::new(move || {
@@ -518,7 +521,14 @@ impl WindowPlaybackLink {
             *instant = Instant::now();
             *base = clamp_media_seconds(seconds, *duration);
         }
+        drop(state);
+        self.seek_revision.fetch_add(1, Ordering::AcqRel);
         self.notify_wake();
+    }
+
+    /// シーク完了・再生切替ごとに進む世代番号を返す。
+    pub fn seek_revision(&self) -> u64 {
+        self.seek_revision.load(Ordering::Acquire)
     }
 
     /// 倍速をフォールバッククロックへ反映する。位置の連続性を保つため基準を畳み込む。
@@ -543,6 +553,7 @@ impl WindowPlaybackLink {
     }
 
     pub fn set_paused(&self, paused: bool) {
+        let mut fallback_changed = false;
         if let Some((instant, base, current, duration, speed)) = self
             .state
             .lock()
@@ -550,20 +561,36 @@ impl WindowPlaybackLink {
             .fallback_clock
             .as_mut()
         {
-            if paused == *current {
-                return;
+            if paused != *current {
+                if paused {
+                    *base = clamp_media_seconds(
+                        *base + instant.elapsed().as_secs_f64() * (*speed).max(0.0),
+                        *duration,
+                    );
+                } else {
+                    *instant = Instant::now();
+                }
+                *current = paused;
+                fallback_changed = true;
             }
-            if paused {
-                *base = clamp_media_seconds(
-                    *base + instant.elapsed().as_secs_f64() * (*speed).max(0.0),
-                    *duration,
-                );
-            } else {
-                *instant = Instant::now();
-            }
-            *current = paused;
         }
-        self.notify_wake();
+        let snapshot_changed = {
+            let mut snap = self
+                .overlay_snapshot
+                .lock()
+                .expect("overlay snapshot poisoned");
+            if snap.pause != paused {
+                snap.pause = paused;
+                self.overlay_snapshot_revision
+                    .fetch_add(1, Ordering::AcqRel);
+                true
+            } else {
+                false
+            }
+        };
+        if fallback_changed || snapshot_changed {
+            self.notify_wake();
+        }
     }
 
     pub fn fallback_seconds(&self) -> f64 {
@@ -608,6 +635,7 @@ impl WindowPlaybackLink {
         state.audio = None;
         state.fallback_clock = None;
         drop(state);
+        self.seek_revision.fetch_add(1, Ordering::AcqRel);
         self.notify_wake();
     }
 

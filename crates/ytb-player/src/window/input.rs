@@ -42,10 +42,20 @@ pub(super) enum ActiveControlDrag {
         preview_seconds: f64,
         last_emitted_at: Option<Instant>,
         last_emitted_seconds: Option<f64>,
+        emitted_seek_revision: u64,
     },
     Volume {
         last_emitted_percent: Option<u16>,
     },
+}
+
+/// シーク解放時に最終目標位置を再送出すべきか判定する。
+/// 押下・ドラッグ中に直前送出した位置と同値（誤差 1ms 以内）なら二重シークを抑止する。
+pub(super) fn should_emit_seek_on_release(
+    last_emitted_seconds: Option<f64>,
+    final_target: f64,
+) -> bool {
+    last_emitted_seconds.is_none_or(|prev| (prev - final_target).abs() > 1e-3)
 }
 
 pub(super) fn mouse_wheel_volume_ticks(delta: MouseScrollDelta) -> f64 {
@@ -225,6 +235,7 @@ impl PlayerWindowApp {
                     preview_seconds,
                     last_emitted_at,
                     last_emitted_seconds,
+                    emitted_seek_revision,
                 } => {
                     let dur = *duration;
                     if let Some(track) =
@@ -245,6 +256,7 @@ impl PlayerWindowApp {
                         let value_changed =
                             last_emitted_seconds.is_none_or(|prev| (prev - target).abs() > 1e-3);
                         if interval_ok && value_changed {
+                            *emitted_seek_revision = self.link.seek_revision();
                             self.link
                                 .push_input_event(WindowInputEvent::SeekAbsolute(target));
                             *last_emitted_at = Some(now);
@@ -346,16 +358,28 @@ impl PlayerWindowApp {
     }
 
     pub(super) fn handle_cursor_left(&mut self) {
-        if self.is_dragging()
-            || self.active_control_drag.is_some()
-            || self.pressed_button.is_some()
-            || self.pressed_control.is_some()
-        {
+        if self.is_dragging() {
             return;
         }
         self.last_cursor_logical = None;
         self.right_click_tracker.cancel();
+        if self.active_control_drag.is_some()
+            || self.pressed_button.is_some()
+            || self.pressed_control.is_some()
+        {
+            self.hovered_button = None;
+            self.hovered_control = None;
+            self.hover_seek_preview = None;
+            if let Some(window) = self.window.as_ref() {
+                window.set_cursor(CursorIcon::Default);
+            }
+            self.request_overlay_repaint_if_changed();
+            return;
+        }
         self.clear_overlay_state_without_repaint();
+        if let Some(window) = self.window.as_ref() {
+            window.set_cursor(CursorIcon::Default);
+        }
         self.request_overlay_repaint_if_changed();
     }
 
@@ -433,12 +457,15 @@ impl PlayerWindowApp {
                                         let ratio = seek_ratio_at_x(track, pos.0);
                                         let target = (ratio * dur).clamp(0.0, dur);
                                         let now = Instant::now();
+                                        let seek_rev = self.link.seek_revision();
                                         self.pressed_control = Some(ControlWidget::SeekTrack);
+                                        self.pending_seek_preview = None;
                                         self.active_control_drag = Some(ActiveControlDrag::Seek {
                                             duration: dur,
                                             preview_seconds: target,
                                             last_emitted_at: Some(now),
                                             last_emitted_seconds: Some(target),
+                                            emitted_seek_revision: seek_rev,
                                         });
                                         let x_px = (pos.0 * scale)
                                             .round()
@@ -592,6 +619,8 @@ impl PlayerWindowApp {
                         ActiveControlDrag::Seek {
                             duration,
                             preview_seconds,
+                            last_emitted_seconds,
+                            emitted_seek_revision,
                             ..
                         } => {
                             let final_target = in_window_pos
@@ -608,8 +637,17 @@ impl PlayerWindowApp {
                                     })
                                 })
                                 .unwrap_or(preview_seconds);
-                            self.link
-                                .push_input_event(WindowInputEvent::SeekAbsolute(final_target));
+                            if should_emit_seek_on_release(last_emitted_seconds, final_target) {
+                                let rev = self.link.seek_revision();
+                                self.pending_seek_preview = Some((final_target, rev));
+                                self.link
+                                    .push_input_event(WindowInputEvent::SeekAbsolute(final_target));
+                            } else if self.link.seek_revision() == emitted_seek_revision {
+                                self.pending_seek_preview =
+                                    Some((final_target, emitted_seek_revision));
+                            } else {
+                                self.pending_seek_preview = None;
+                            }
                         }
                         ActiveControlDrag::Volume {
                             last_emitted_percent,
@@ -635,8 +673,42 @@ impl PlayerWindowApp {
                     #[cfg(not(windows))]
                     {
                         self.overlay_visible = in_window_pos.is_some();
+                        self.hovered_button = match hit {
+                            Some(HitZone::TitleBarButton(b)) if self.overlay_visible => Some(b),
+                            _ => None,
+                        };
+                        self.hovered_control = match hit {
+                            Some(HitZone::ControlBarWidget(w)) if self.overlay_visible => Some(w),
+                            _ => None,
+                        };
+                        self.hover_seek_preview = match (in_window_pos, hit) {
+                            (
+                                Some(pos),
+                                Some(HitZone::ControlBarWidget(ControlWidget::SeekTrack)),
+                            ) if self.overlay_visible && !snap.is_live => snap
+                                .duration
+                                .filter(|d| d.is_finite() && *d > 0.0)
+                                .and_then(|dur| {
+                                    compute_control_bar_layout(win_size_logical, false, has_hour)
+                                        .and_then(|l| l.widget_rect(ControlWidget::SeekTrack))
+                                        .map(|track| {
+                                            let ratio = seek_ratio_at_x(track, pos.0);
+                                            let sec = quantize_position_sec(ratio * dur);
+                                            let x_px = (pos.0 * scale)
+                                                .round()
+                                                .clamp(0.0, f64::from(inner.width))
+                                                as u32;
+                                            (sec, x_px)
+                                        })
+                                }),
+                            _ => None,
+                        };
+                        window.set_cursor(match hit {
+                            Some(h) if self.overlay_visible => cursor_icon_for_hit(h),
+                            _ => CursorIcon::Default,
+                        });
                         self.overlay_hide_deadline = match hit {
-                            Some(h) if !h.suppresses_auto_hide() => {
+                            Some(h) if self.overlay_visible && !h.suppresses_auto_hide() => {
                                 Some(Instant::now() + OVERLAY_AUTO_HIDE_DELAY)
                             }
                             _ => None,

@@ -1094,10 +1094,9 @@ impl GpuYuvRenderer {
                                 output_kind,
                             )?);
                         }
-                        Ok((pipeline, bind_groups))
+                        Ok((!bind_groups.is_empty()).then_some((pipeline, bind_groups)))
                     }) {
-                    Ok((_, bind_groups)) if bind_groups.is_empty() => None,
-                    Ok(pair) => Some(pair),
+                    Ok(pair) => pair,
                     Err(error) => return SurfaceDrawResult::Failed(error.to_string()),
                 }
             }

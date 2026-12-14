@@ -2551,6 +2551,27 @@ async fn issue_454_mute_observed_property_apply_and_control_sync() {
     let cmds = received.lock().unwrap().clone();
     assert_eq!(cmds, vec![json!(["set_property", "mute", true])]);
 
+    // 4. respawn_restore_properties が mute を volume より前に復元すること
+    let mut snap_muted = player.snapshot();
+    snap_muted.mute = true;
+    snap_muted.volume = 80.0;
+    let restored_muted = super::respawn_restore_properties(&snap_muted, false);
+    let mute_pos = restored_muted
+        .iter()
+        .position(|(k, v)| *k == "mute" && *v == json!(true))
+        .expect("mute=true が復元対象に含まれること");
+    let vol_pos = restored_muted
+        .iter()
+        .position(|(k, _)| *k == "volume")
+        .expect("volume が復元対象に含まれること");
+    assert!(
+        mute_pos < vol_pos,
+        "再起動復元時は発音防止のため mute が volume より先に適用されること"
+    );
+    snap_muted.mute = false;
+    let restored_unmuted = super::respawn_restore_properties(&snap_muted, false);
+    assert!(restored_unmuted.contains(&("mute", json!(false))));
+
     player.abort_pump().await;
     drop(push_tx);
     server_handle.abort();

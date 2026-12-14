@@ -54,6 +54,7 @@ pub(super) fn respawn_restore_properties(
     was_fullscreen: bool,
 ) -> Vec<(&'static str, serde_json::Value)> {
     let mut props = vec![
+        ("mute", json!(snap.mute)),
         ("volume", json!(snap.volume)),
         ("speed", json!(snap.speed)),
         ("audio-device", json!(snap.audio_device)),

@@ -357,6 +357,10 @@ fn p9c_input_002_comma_and_dot_events_drive_silent_frame_steps() {
         .and_then(|value| value.as_f64());
     assert_eq!(session.property_value("pause"), Some(Value::Bool(true)));
     assert!(
+        session.window_link.overlay_snapshot().pause,
+        "再生中からの SilentFrameStep で overlay_snapshot().pause が true へ同期されること"
+    );
+    assert!(
         forward.is_some_and(|value| value > 0.0),
         ". 入力で 1 フレーム進むこと: {forward:?}"
     );
@@ -2031,6 +2035,10 @@ fn p11_input_001_toggle_pause_and_ui_window_notifications_reach_observers() {
         .push_input_event(crate::window::WindowInputEvent::TogglePause);
     session.process_window_input_events();
     assert_eq!(session.property_value("pause"), Some(Value::Bool(true)));
+    assert!(
+        session.window_link.overlay_snapshot().pause,
+        "TogglePause で overlay_snapshot().pause が true へ同期されること"
+    );
     let mut received = Vec::new();
     while let Ok(ev) = rx.try_recv() {
         if let SessionEvent::Targeted { value, .. } = ev {
@@ -2784,6 +2792,10 @@ fn jtl_05_jump_to_live_resumes_paused_live_stream_and_resyncs_anchor() {
     );
     assert_eq!(outcome.response.error, "success");
     assert_eq!(session.property_value("pause"), Some(Value::Bool(false)));
+    assert!(
+        !session.window_link.overlay_snapshot().pause,
+        "一時停止からの JumpToLive 再開で overlay_snapshot().pause が false へ同期されること"
+    );
     assert_eq!(
         session.property_value("eof-reached"),
         Some(Value::Bool(false))
@@ -2885,6 +2897,10 @@ fn jtl_06_window_input_jump_to_live_coalesces_duplicates_and_invokes_session() {
     session.process_window_input_events();
 
     assert_eq!(session.property_value("pause"), Some(Value::Bool(false)));
+    assert!(
+        !session.window_link.overlay_snapshot().pause,
+        "一時停止からの JumpToLive 再開で overlay_snapshot().pause が false へ同期されること"
+    );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while anchor.epoch() == 0 && std::time::Instant::now() < deadline {
         std::thread::yield_now();

@@ -270,13 +270,22 @@ impl PlayerWindowApp {
                 rgba: r.rgba,
                 revision: r.revision,
             });
-        let mut overlays = Vec::with_capacity(2);
-        if let Some(quad) = top_overlay {
-            overlays.push(quad);
-        }
-        if let Some(quad) = bottom_overlay {
-            overlays.push(quad);
-        }
+        let overlays_buf: [OverlayQuad<'_>; 2];
+        let overlays: &[OverlayQuad<'_>] = match (top_overlay, bottom_overlay) {
+            (Some(top), Some(bottom)) => {
+                overlays_buf = [top, bottom];
+                &overlays_buf
+            }
+            (Some(top), None) => {
+                overlays_buf = [top, top];
+                &overlays_buf[..1]
+            }
+            (None, Some(bottom)) => {
+                overlays_buf = [bottom, bottom];
+                &overlays_buf[..1]
+            }
+            (None, None) => &[],
+        };
         let result = {
             #[cfg(windows)]
             {
@@ -285,7 +294,7 @@ impl PlayerWindowApp {
                 else {
                     return;
                 };
-                renderer.clear_surface_with_overlay_and_sync(surface, &overlays, sync_interval)
+                renderer.clear_surface_with_overlay_and_sync(surface, overlays, sync_interval)
             }
             #[cfg(not(windows))]
             {
@@ -302,7 +311,7 @@ impl PlayerWindowApp {
                         .unwrap_or(RenderTargetFormat::Bgra8Unorm),
                     wgpu_color_space_to_kind(config.color_space),
                 );
-                renderer.clear_surface_with_overlay(surface, config, &overlays, output_kind)
+                renderer.clear_surface_with_overlay(surface, config, overlays, output_kind)
             }
         };
         if matches!(result, SurfaceDrawResult::Presented) {
@@ -497,13 +506,22 @@ impl PlayerWindowApp {
                 rgba: r.rgba,
                 revision: r.revision,
             });
-        let mut overlays = Vec::with_capacity(2);
-        if let Some(quad) = top_overlay {
-            overlays.push(quad);
-        }
-        if let Some(quad) = bottom_overlay {
-            overlays.push(quad);
-        }
+        let overlays_buf: [OverlayQuad<'_>; 2];
+        let overlays: &[OverlayQuad<'_>] = match (top_overlay, bottom_overlay) {
+            (Some(top), Some(bottom)) => {
+                overlays_buf = [top, bottom];
+                &overlays_buf
+            }
+            (Some(top), None) => {
+                overlays_buf = [top, top];
+                &overlays_buf[..1]
+            }
+            (None, Some(bottom)) => {
+                overlays_buf = [bottom, bottom];
+                &overlays_buf[..1]
+            }
+            (None, None) => &[],
+        };
         let result = {
             #[cfg(windows)]
             {
@@ -516,7 +534,7 @@ impl PlayerWindowApp {
                     surface,
                     frame,
                     options,
-                    &overlays,
+                    overlays,
                     sync_interval,
                 )
             }
@@ -531,7 +549,7 @@ impl PlayerWindowApp {
                     return SurfaceDrawResult::Skipped;
                 };
                 renderer.render_to_surface_with_options_and_overlay(
-                    frame, surface, config, options, &overlays,
+                    frame, surface, config, options, overlays,
                 )
             }
         };

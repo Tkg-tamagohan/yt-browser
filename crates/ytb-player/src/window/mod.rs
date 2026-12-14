@@ -63,7 +63,7 @@ use geometry::{
     RESIZE_WAITABLE_FALLBACK_MAX,
 };
 #[cfg(test)]
-use input::{mouse_wheel_volume_ticks, unmodified_frame_step_key};
+use input::{mouse_wheel_volume_ticks, should_emit_seek_on_release, unmodified_frame_step_key};
 #[cfg(test)]
 use link::WINDOW_INPUT_QUEUE_CAPACITY;
 #[cfg(test)]
@@ -121,6 +121,8 @@ struct PlayerWindowApp {
     hovered_control: Option<ControlWidget>,
     pressed_control: Option<ControlWidget>,
     active_control_drag: Option<ActiveControlDrag>,
+    /// シーク解放直後から `WindowPlaybackLink::notify_seek` 到達まで表示位置の巻き戻りを防ぐ保留値 `(target_sec, emitted_seek_rev)`。
+    pending_seek_preview: Option<(f64, u64)>,
     hover_seek_preview: Option<(u64, u32)>,
     last_cursor_logical: Option<(f64, f64)>,
     last_drawn_overlay_visible: bool,
@@ -191,6 +193,7 @@ impl PlayerWindowApp {
             hovered_control: None,
             pressed_control: None,
             active_control_drag: None,
+            pending_seek_preview: None,
             hover_seek_preview: None,
             last_cursor_logical: None,
             last_drawn_overlay_visible: false,
@@ -263,6 +266,11 @@ impl PlayerWindowApp {
         }) = self.active_control_drag
         {
             return preview_seconds;
+        }
+        if let Some((target_sec, emitted_rev)) = self.pending_seek_preview {
+            if self.link.seek_revision() == emitted_rev {
+                return target_sec;
+            }
         }
         let (_, audio, _) = self.link.playback();
         audio
@@ -372,6 +380,7 @@ impl PlayerWindowApp {
         self.hovered_control = None;
         self.pressed_control = None;
         self.active_control_drag = None;
+        self.pending_seek_preview = None;
         self.hover_seek_preview = None;
     }
 
@@ -548,6 +557,14 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
             // 非表示（最小化・幅高 0）時は再描画要求を発行せずオーバーレイ状態だけ破棄する。
             self.release_button_capture();
             self.clear_overlay_state_without_repaint();
+        }
+        if let Some((_, emitted_rev)) = self.pending_seek_preview {
+            if self.link.seek_revision() != emitted_rev {
+                self.pending_seek_preview = None;
+                if !hidden && self.overlay_visible {
+                    self.request_overlay_repaint_if_changed();
+                }
+            }
         }
         let snapshot_rev = self.link.overlay_snapshot_revision();
         if snapshot_rev != self.last_seen_overlay_snapshot_revision {

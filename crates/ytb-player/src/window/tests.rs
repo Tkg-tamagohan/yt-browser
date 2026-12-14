@@ -994,3 +994,49 @@ fn overlay_auto_hide_schedule_separates_1ms_timer_and_converges_to_wait() {
         false,
     ));
 }
+
+#[test]
+fn seek_release_dedup_pending_preview_and_cursor_left_while_pressed() {
+    // 1) 同値解放時は二重 SeekAbsolute を抑止し、1ms 超の移動があれば確定送出する
+    assert!(!should_emit_seek_on_release(Some(30.0), 30.0));
+    assert!(!should_emit_seek_on_release(Some(30.0), 30.0005));
+    assert!(should_emit_seek_on_release(Some(30.0), 30.2));
+    assert!(should_emit_seek_on_release(None, 12.0));
+
+    // 2) pending_seek_preview は notify_seek による seek_revision 更新まで目標秒を保持し、
+    //    更新後は実再生位置へ自然復帰する
+    let link = Arc::new(WindowPlaybackLink::new());
+    link.set_playback(None, None, 5.0, 120.0, 1);
+    let mut app = PlayerWindowApp::new(Arc::clone(&link), "test".to_string(), None);
+    let rev_before = link.seek_revision();
+    app.pending_seek_preview = Some((42.0, rev_before));
+    assert!((app.current_playback_position_seconds() - 42.0).abs() < 1e-6);
+
+    link.notify_seek(42.0, 1);
+    assert_ne!(link.seek_revision(), rev_before);
+    assert!((app.current_playback_position_seconds() - 42.0).abs() < 0.5);
+
+    // 3) ボタン押下中の handle_cursor_left でも last_cursor_logical とホバー状態はクリアされ、
+    //    押下状態と可視性だけが維持されること（窓外解放での誤発火防止）
+    app.overlay_visible = true;
+    app.last_cursor_logical = Some((458.0, 18.0));
+    app.pressed_button = Some(TitleBarButton::Close);
+    app.hovered_button = Some(TitleBarButton::Close);
+    app.hovered_control = Some(ControlWidget::Mute);
+    app.hover_seek_preview = Some((10, 100));
+    app.handle_cursor_left();
+    assert_eq!(app.last_cursor_logical, None);
+    assert_eq!(app.hovered_button, None);
+    assert_eq!(app.hovered_control, None);
+    assert_eq!(app.hover_seek_preview, None);
+    assert_eq!(app.pressed_button, Some(TitleBarButton::Close));
+    assert!(app.overlay_visible);
+
+    // 4) WindowPlaybackLink::set_paused は overlay_snapshot.pause と世代番号も同期する
+    let snap_rev = link.overlay_snapshot_revision();
+    link.set_paused(true);
+    assert!(link.overlay_snapshot().pause);
+    assert!(link.overlay_snapshot_revision() > snap_rev);
+    link.set_paused(false);
+    assert!(!link.overlay_snapshot().pause);
+}
