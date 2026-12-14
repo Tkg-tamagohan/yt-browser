@@ -1702,7 +1702,7 @@ impl ShellView {
                                                 .rounded_sm()
                                                 .bg(theme.accent)
                                                 .text_xs()
-                                                .text_color(theme.fg_strong)
+                                                .text_color(theme.on_accent)
                                                 .child(t(lang, "queue.playingBadge").to_string()),
                                         )
                                     })
