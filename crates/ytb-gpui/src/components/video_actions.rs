@@ -72,7 +72,6 @@ pub fn compact_action_chip(
         chip = chip.opacity(0.45);
     } else {
         chip = chip
-            .cursor_pointer()
             .hover(move |s| {
                 if danger && !active {
                     s.bg(theme.bg_hover)
@@ -80,6 +79,7 @@ pub fn compact_action_chip(
                     s.bg(theme.bg_hover).text_color(theme.warn_soft)
                 }
             })
+            .active(move |s| s.bg(theme.bg_active))
             .on_click(on_click);
     }
     chip
@@ -139,8 +139,8 @@ pub fn video_actions(
         .text_xs()
         .line_height(px(16.0))
         .text_color(menu_fg)
-        .cursor_pointer()
         .hover(move |s| s.bg(theme.bg_hover).text_color(theme.warn_soft))
+        .active(move |s| s.bg(theme.bg_active))
         .on_mouse_down(MouseButton::Left, move |ev, win, cx| {
             cx.stop_propagation();
             menu_cb(

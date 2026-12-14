@@ -173,7 +173,12 @@ pub struct Theme {
     pub bg_raise: Hsla,
     pub bg_button: Hsla,
     pub bg_hover: Hsla,
+    /// 通常ボタン、トリガー、項目押下瞬間（`.active(...)`）の背景。
+    pub bg_active: Hsla,
+    /// 選択済み行、展開中トリガー、ON 状態トグルボタン専用の青系サーフェス（トグルスイッチのトラックは `accent_strong`、情報通知面は `bg_notice`）。
+    pub bg_selected: Hsla,
     pub bg_subtle: Hsla,
+    /// 将来の情報通知バナー用予約トークン（情報通知面。Light は暫定的に `bg_selected` と同値のため導入時に視覚差を再確認する）。選択状態や展開トリガーには `bg_selected` を使う。
     pub bg_notice: Hsla,
     pub bg_superchat: Hsla,
     pub bg_highlight: Hsla,
@@ -185,6 +190,8 @@ pub struct Theme {
     pub border_row: Hsla,
     pub accent: Hsla,
     pub accent_strong: Hsla,
+    /// `ButtonVariant::Primary` 押下瞬間（`.active(...)`）の背景。
+    pub accent_active: Hsla,
     pub accent_bright: Hsla,
     pub on_accent: Hsla,
     pub warn: Hsla,
@@ -197,6 +204,10 @@ pub struct Theme {
     pub danger_soft: Hsla,
     pub danger_soft_border: Hsla,
     pub success: Hsla,
+    /// LIVE 放送バッジ背景。
+    pub live_badge_bg: Hsla,
+    /// LIVE 放送バッジ前景。
+    pub live_badge_fg: Hsla,
     pub overlay: Hsla,
     pub shadow: Hsla,
 }
@@ -223,18 +234,21 @@ impl Theme {
             bg_raise: rgb(0x303134).into(),
             bg_button: rgb(0x2d2f33).into(),
             bg_hover: rgb(0x3a3d42).into(),
+            bg_active: rgb(0x32353a).into(),
+            bg_selected: rgb(0x1e2a3a).into(),
             bg_subtle: rgb(0x3c4043).into(),
             bg_notice: rgb(0x263040).into(),
             bg_superchat: rgb(0x3d2b1f).into(),
-            bg_highlight: rgb(0x4d4419).into(),
+            bg_highlight: rgb(0x453d16).into(),
             fg: rgb(0xe8e8e8).into(),
             fg_strong: rgb(0xe8eaed).into(),
             fg_dim: rgb(0xc8c9cc).into(),
-            fg_muted: rgb(0x9aa0a6).into(),
+            fg_muted: rgb(0xa6acb2).into(),
             border: rgb(0x3c4043).into(),
             border_row: rgb(0x2d2f33).into(),
             accent: rgb(0x8ab4f8).into(),
             accent_strong: rgb(0x7aa2f7).into(),
+            accent_active: rgb(0x6b93eb).into(),
             accent_bright: rgb(0xd5e0ff).into(),
             on_accent: rgb(0x202124).into(),
             warn: rgb(0xf9ab00).into(),
@@ -242,11 +256,13 @@ impl Theme {
             nav_active_fg: rgb(0xfdd663).into(),
             warn_band: rgba(0xf9ab0073).into(),
             on_warn: rgb(0x202124).into(),
-            danger: rgb(0xff7b72).into(),
+            danger: rgb(0xff8a82).into(),
             danger_border: rgb(0x7c3a3a).into(),
             danger_soft: rgb(0xe0a0a0).into(),
             danger_soft_border: rgb(0xb06060).into(),
             success: rgb(0x7ee787).into(),
+            live_badge_bg: rgb(0xc62828).into(),
+            live_badge_fg: rgb(0xffffff).into(),
             overlay: rgba(0x00000080).into(),
             shadow: rgba(0x00000080).into(),
         }
@@ -261,7 +277,9 @@ impl Theme {
             bg_inset: rgb(0xe8eaed).into(),
             bg_raise: rgb(0xffffff).into(),
             bg_button: rgb(0xf1f3f4).into(),
-            bg_hover: rgb(0xe8eaed).into(),
+            bg_hover: rgb(0xe2e5e9).into(),
+            bg_active: rgb(0xdadce0).into(),
+            bg_selected: rgb(0xe8f0fe).into(),
             bg_subtle: rgb(0xe8eaed).into(),
             bg_notice: rgb(0xe8f0fe).into(),
             bg_superchat: rgb(0xfce8e6).into(),
@@ -269,23 +287,26 @@ impl Theme {
             fg: rgb(0x202124).into(),
             fg_strong: rgb(0x202124).into(),
             fg_dim: rgb(0x3c4043).into(),
-            fg_muted: rgb(0x5f6368).into(),
+            fg_muted: rgb(0x575b60).into(),
             border: rgb(0xdadce0).into(),
             border_row: rgb(0xe8eaed).into(),
-            accent: rgb(0x1a73e8).into(),
-            accent_strong: rgb(0x1a73e8).into(),
-            accent_bright: rgb(0x185abc).into(),
+            accent: rgb(0x1558b0).into(),
+            accent_strong: rgb(0x1863c7).into(),
+            accent_active: rgb(0x10428a).into(),
+            accent_bright: rgb(0x0f448a).into(),
             on_accent: rgb(0xffffff).into(),
-            warn: rgb(0xe37400).into(),
-            warn_soft: rgb(0xe37400).into(),
-            nav_active_fg: rgb(0xb05d00).into(),
+            warn: rgb(0x964800).into(),
+            warn_soft: rgb(0x964800).into(),
+            nav_active_fg: rgb(0x964800).into(),
             warn_band: rgba(0xf9ab0073).into(),
-            on_warn: rgb(0x202124).into(),
-            danger: rgb(0xd93025).into(),
-            danger_border: rgb(0xd93025).into(),
-            danger_soft: rgb(0xd93025).into(),
-            danger_soft_border: rgb(0xd93025).into(),
-            success: rgb(0x188038).into(),
+            on_warn: rgb(0xffffff).into(),
+            danger: rgb(0xb3261e).into(),
+            danger_border: rgb(0xb3261e).into(),
+            danger_soft: rgb(0xb3261e).into(),
+            danger_soft_border: rgb(0xb3261e).into(),
+            success: rgb(0x136b2e).into(),
+            live_badge_bg: rgb(0xc62828).into(),
+            live_badge_fg: rgb(0xffffff).into(),
             overlay: rgba(0x00000080).into(),
             shadow: rgba(0x0000004d).into(),
         }
@@ -384,5 +405,199 @@ mod tests {
             Some("BIZ UDPGothic")
         );
         assert_eq!(UiFontFamily::System.gpui_font_family(), None);
+    }
+
+    fn srgb_channel_to_linear(channel: f32) -> f64 {
+        let c = f64::from(channel.clamp(0.0, 1.0));
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn relative_luminance(color: Hsla) -> f64 {
+        let rgba = gpui::Rgba::from(color);
+        0.2126 * srgb_channel_to_linear(rgba.r)
+            + 0.7152 * srgb_channel_to_linear(rgba.g)
+            + 0.0722 * srgb_channel_to_linear(rgba.b)
+    }
+
+    fn contrast_ratio(fg: Hsla, bg: Hsla) -> f64 {
+        let l1 = relative_luminance(fg);
+        let l2 = relative_luminance(bg);
+        let (lighter, darker) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (lighter + 0.05) / (darker + 0.05)
+    }
+
+    fn wcag_aa_pairs(theme: &Theme) -> Vec<(&'static str, Hsla, &'static str, Hsla)> {
+        let mut pairs = Vec::with_capacity(92);
+
+        // テキスト系（44 ペア）
+        let text_fgs = [
+            ("fg", theme.fg),
+            ("fg_strong", theme.fg_strong),
+            ("fg_dim", theme.fg_dim),
+            ("fg_muted", theme.fg_muted),
+        ];
+        let text_bgs = [
+            ("bg", theme.bg),
+            ("bg_panel", theme.bg_panel),
+            ("bg_deep", theme.bg_deep),
+            ("bg_inset", theme.bg_inset),
+            ("bg_button", theme.bg_button),
+            ("bg_hover", theme.bg_hover),
+            ("bg_active", theme.bg_active),
+            ("bg_selected", theme.bg_selected),
+            ("bg_subtle", theme.bg_subtle),
+            ("bg_superchat", theme.bg_superchat),
+            ("bg_highlight", theme.bg_highlight),
+        ];
+        for (fg_name, fg) in text_fgs {
+            for (bg_name, bg) in text_bgs {
+                pairs.push((fg_name, fg, bg_name, bg));
+            }
+        }
+
+        // アクセント系（14 ペア）
+        let accent_fgs = [
+            ("accent", theme.accent),
+            ("accent_bright", theme.accent_bright),
+        ];
+        let accent_bgs = [
+            ("bg", theme.bg),
+            ("bg_panel", theme.bg_panel),
+            ("bg_selected", theme.bg_selected),
+            ("bg_hover", theme.bg_hover),
+            ("bg_active", theme.bg_active),
+            ("bg_highlight", theme.bg_highlight),
+            ("bg_superchat", theme.bg_superchat),
+        ];
+        for (fg_name, fg) in accent_fgs {
+            for (bg_name, bg) in accent_bgs {
+                pairs.push((fg_name, fg, bg_name, bg));
+            }
+        }
+
+        // 状態色系（25 ペア）
+        let status_fgs = [
+            ("warn", theme.warn),
+            ("warn_soft", theme.warn_soft),
+            ("danger", theme.danger),
+            ("danger_soft", theme.danger_soft),
+            ("success", theme.success),
+        ];
+        let status_bgs = [
+            ("bg", theme.bg),
+            ("bg_panel", theme.bg_panel),
+            ("bg_hover", theme.bg_hover),
+            ("bg_button", theme.bg_button),
+            ("bg_active", theme.bg_active),
+        ];
+        for (fg_name, fg) in status_fgs {
+            for (bg_name, bg) in status_bgs {
+                pairs.push((fg_name, fg, bg_name, bg));
+            }
+        }
+
+        // ナビ文字（4 ペア）
+        let nav_bgs = [
+            ("bg", theme.bg),
+            ("bg_panel", theme.bg_panel),
+            ("bg_hover", theme.bg_hover),
+            ("bg_selected", theme.bg_selected),
+        ];
+        for (bg_name, bg) in nav_bgs {
+            pairs.push(("nav_active_fg", theme.nav_active_fg, bg_name, bg));
+        }
+
+        // 反転文字とバッジ（5 ペア）
+        pairs.push((
+            "on_accent",
+            theme.on_accent,
+            "accent_strong",
+            theme.accent_strong,
+        ));
+        pairs.push(("on_accent", theme.on_accent, "accent", theme.accent));
+        pairs.push((
+            "on_accent",
+            theme.on_accent,
+            "accent_active",
+            theme.accent_active,
+        ));
+        pairs.push(("on_warn", theme.on_warn, "warn", theme.warn));
+        pairs.push((
+            "live_badge_fg",
+            theme.live_badge_fg,
+            "live_badge_bg",
+            theme.live_badge_bg,
+        ));
+
+        pairs
+    }
+
+    #[test]
+    fn theme_wcag_aa_contrast_all_pairs() {
+        // THEME-01: Dark/Light 双方で実使用 92 ペアすべてが WCAG AA (>= 4.5:1) を満たす
+        for (theme_name, theme) in [("dark", Theme::dark()), ("light", Theme::light())] {
+            let pairs = wcag_aa_pairs(&theme);
+            assert_eq!(pairs.len(), 92, "{theme_name} pair count mismatch");
+
+            let mut failures = Vec::new();
+            for (fg_name, fg, bg_name, bg) in pairs {
+                let ratio = contrast_ratio(fg, bg);
+                if ratio < 4.5 {
+                    failures.push(format!("{theme_name}: {fg_name} on {bg_name} = {ratio:.2}"));
+                }
+            }
+            assert!(
+                failures.is_empty(),
+                "WCAG AA (< 4.5:1) violations:\n{}",
+                failures.join("\n")
+            );
+        }
+    }
+
+    #[test]
+    fn theme_interactive_state_colors_are_distinct() {
+        // THEME-02: 操作状態・選択面のトークンが視覚的に識別可能（非同色）である
+        for (theme_name, theme) in [("dark", Theme::dark()), ("light", Theme::light())] {
+            assert_ne!(
+                theme.bg_button, theme.bg_hover,
+                "{theme_name}: bg_button must differ from bg_hover"
+            );
+            assert_ne!(
+                theme.bg_deep, theme.bg_hover,
+                "{theme_name}: bg_deep must differ from bg_hover"
+            );
+            assert_ne!(
+                theme.bg_inset, theme.bg_hover,
+                "{theme_name}: bg_inset must differ from bg_hover"
+            );
+            assert_ne!(
+                theme.bg_hover, theme.bg_active,
+                "{theme_name}: bg_hover must differ from bg_active"
+            );
+            assert_ne!(
+                theme.bg_button, theme.bg_active,
+                "{theme_name}: bg_button must differ from bg_active"
+            );
+            assert_ne!(
+                theme.accent_strong, theme.accent,
+                "{theme_name}: accent_strong must differ from accent"
+            );
+            assert_ne!(
+                theme.accent_strong, theme.accent_active,
+                "{theme_name}: accent_strong must differ from accent_active"
+            );
+            assert_ne!(
+                theme.accent, theme.accent_active,
+                "{theme_name}: accent must differ from accent_active"
+            );
+            assert_ne!(
+                theme.bg_selected, theme.bg_highlight,
+                "{theme_name}: bg_selected must differ from bg_highlight"
+            );
+        }
     }
 }

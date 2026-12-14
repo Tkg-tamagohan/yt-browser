@@ -49,18 +49,18 @@ pub fn select_group(
             .py_1()
             .rounded_sm()
             .text_xs()
-            .cursor_pointer()
             .bg(if active {
-                theme.bg_hover
+                theme.bg_selected
             } else {
                 theme.bg_deep
             })
             .text_color(if active {
-                theme.nav_active_fg
+                theme.accent_bright
             } else {
                 theme.fg_dim
             })
             .hover(move |s| s.bg(theme.bg_hover))
+            .active(move |s| s.bg(theme.bg_active))
             .on_click(move |ev, win, cx| cb(value.clone(), ev, win, cx))
             .child(opt.label.clone());
         row = row.child(item);

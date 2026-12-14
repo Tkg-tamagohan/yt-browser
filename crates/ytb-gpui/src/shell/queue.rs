@@ -1350,9 +1350,8 @@ impl ShellView {
                 .py_1()
                 .rounded_sm()
                 .text_xs()
-                .cursor_pointer()
                 .bg(if temp_active {
-                    theme.bg_highlight
+                    theme.bg_selected
                 } else {
                     theme.bg
                 })
@@ -1363,11 +1362,12 @@ impl ShellView {
                     theme.border
                 })
                 .text_color(if temp_active {
-                    theme.fg
+                    theme.accent_bright
                 } else {
                     theme.fg_muted
                 })
                 .hover(move |s| s.bg(theme.bg_hover).text_color(theme.fg))
+                .active(move |s| s.bg(theme.bg_active))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.select_queue_panel_tab(None, cx);
                     cx.notify();
@@ -1386,12 +1386,16 @@ impl ShellView {
                     .py_1()
                     .rounded_sm()
                     .text_xs()
-                    .cursor_pointer()
-                    .bg(if active { theme.bg_highlight } else { theme.bg })
+                    .bg(if active { theme.bg_selected } else { theme.bg })
                     .border_1()
                     .border_color(if active { theme.accent } else { theme.border })
-                    .text_color(if active { theme.fg } else { theme.fg_muted })
+                    .text_color(if active {
+                        theme.accent_bright
+                    } else {
+                        theme.fg_muted
+                    })
                     .hover(move |s| s.bg(theme.bg_hover).text_color(theme.fg))
+                    .active(move |s| s.bg(theme.bg_active))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_queue_panel_tab(Some(pid), cx);
                         cx.notify();
@@ -1413,9 +1417,8 @@ impl ShellView {
                 .py_1()
                 .rounded_sm()
                 .text_xs()
-                .cursor_pointer()
                 .bg(if waits_active {
-                    theme.bg_highlight
+                    theme.bg_selected
                 } else {
                     theme.bg
                 })
@@ -1426,11 +1429,12 @@ impl ShellView {
                     theme.border
                 })
                 .text_color(if waits_active {
-                    theme.fg
+                    theme.accent_bright
                 } else {
                     theme.fg_muted
                 })
                 .hover(move |s| s.bg(theme.bg_hover).text_color(theme.fg))
+                .active(move |s| s.bg(theme.bg_active))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.queue_store.panel_side_tab = Some(QueuePanelSideTab::Waits);
                     this.close_save_playlist_input(cx);
@@ -1453,9 +1457,8 @@ impl ShellView {
                 .py_1()
                 .rounded_sm()
                 .text_xs()
-                .cursor_pointer()
                 .bg(if bm_active {
-                    theme.bg_highlight
+                    theme.bg_selected
                 } else {
                     theme.bg
                 })
@@ -1465,8 +1468,13 @@ impl ShellView {
                 } else {
                     theme.border
                 })
-                .text_color(if bm_active { theme.fg } else { theme.fg_muted })
+                .text_color(if bm_active {
+                    theme.accent_bright
+                } else {
+                    theme.fg_muted
+                })
                 .hover(move |s| s.bg(theme.bg_hover).text_color(theme.fg))
+                .active(move |s| s.bg(theme.bg_active))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.queue_store.panel_side_tab = Some(QueuePanelSideTab::Bookmarks);
                     this.close_save_playlist_input(cx);
@@ -1655,7 +1663,7 @@ impl ShellView {
                     .p_1p5()
                     .rounded_sm()
                     .bg(if is_playing {
-                        theme.bg_highlight
+                        theme.bg_selected
                     } else {
                         theme.bg
                     })
@@ -1694,7 +1702,7 @@ impl ShellView {
                                                 .rounded_sm()
                                                 .bg(theme.accent)
                                                 .text_xs()
-                                                .text_color(theme.fg_strong)
+                                                .text_color(theme.on_accent)
                                                 .child(t(lang, "queue.playingBadge").to_string()),
                                         )
                                     })

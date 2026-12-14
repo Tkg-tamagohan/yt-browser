@@ -237,7 +237,6 @@ impl Render for SeekBar {
             .h(px(14.0))
             .flex()
             .items_center()
-            .cursor_pointer()
             .track_focus(&self.focus_handle)
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 if !*hovered && !this.dragging && this.hover_ratio.is_some() {

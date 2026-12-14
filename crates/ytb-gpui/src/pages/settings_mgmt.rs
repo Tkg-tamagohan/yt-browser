@@ -180,13 +180,13 @@ fn mgmt_chip_select(
             .border_1()
             .border_color(if active { theme.accent } else { theme.border })
             .bg(if active {
-                theme.bg_highlight
+                theme.bg_selected
             } else {
                 theme.bg_deep
             })
             .text_xs()
             .text_color(if active {
-                theme.nav_active_fg
+                theme.accent_bright
             } else if disabled {
                 theme.fg_muted
             } else {
@@ -197,8 +197,8 @@ fn mgmt_chip_select(
         let el = if disabled {
             el.opacity(0.5)
         } else {
-            el.cursor_pointer()
-                .hover(move |s| s.bg(theme.bg_hover))
+            el.hover(move |s| s.bg(theme.bg_hover))
+                .active(move |s| s.bg(theme.bg_active))
                 .on_click(move |_, win, cx| cb(v.clone(), win, cx))
         };
         row = row.child(el);
