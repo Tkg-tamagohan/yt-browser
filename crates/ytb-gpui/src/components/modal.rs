@@ -77,8 +77,8 @@ pub fn modal_overlay_closable(
                 .border_color(theme.border)
                 .text_xs()
                 .text_color(theme.fg)
-                .cursor_pointer()
                 .hover(move |s| s.bg(theme.bg_hover))
+                .active(move |s| s.bg(theme.bg_active))
                 .on_click(on_close_click)
                 .child(close_label.into()),
         );
@@ -117,6 +117,7 @@ pub fn modal_overlay_closable(
                 .bg(theme.bg_panel)
                 .border_1()
                 .border_color(theme.border)
+                .shadow_lg()
                 .p_4()
                 .flex()
                 .flex_col()

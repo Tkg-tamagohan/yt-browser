@@ -1566,7 +1566,6 @@ impl ShellView {
                     .gap(px(6.0))
                     .text_sm()
                     .whitespace_nowrap()
-                    .cursor_pointer()
                     .text_color(if active {
                         theme.nav_active_fg
                     } else {
@@ -1574,6 +1573,7 @@ impl ShellView {
                     })
                     .when(active, |el| el.font_weight(gpui::FontWeight::SEMIBOLD))
                     .when(!active, |el| el.hover(move |s| s.text_color(theme.fg)))
+                    .active(move |s| s.opacity(0.75))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.request_switch_tab(tab, window, cx);
                     }))
@@ -1610,7 +1610,6 @@ impl ShellView {
             .text_sm()
             .whitespace_nowrap()
             .flex_shrink_0()
-            .cursor_pointer()
             .text_color(if queue_open {
                 theme.nav_active_fg
             } else {
@@ -1618,6 +1617,7 @@ impl ShellView {
             })
             .when(queue_open, |el| el.font_weight(gpui::FontWeight::SEMIBOLD))
             .when(!queue_open, |el| el.hover(move |s| s.text_color(theme.fg)))
+            .active(move |s| s.opacity(0.75))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.toggle_queue_panel(cx);
                 cx.notify();
