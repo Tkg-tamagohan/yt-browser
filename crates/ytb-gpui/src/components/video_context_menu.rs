@@ -235,8 +235,8 @@ pub fn render_video_context_menu(
             } else {
                 let cb = std::rc::Rc::clone(&on_select);
                 item = item
-                    .cursor_pointer()
                     .hover(move |s| s.bg(theme.bg_subtle))
+                    .active(move |s| s.bg(theme.bg_active))
                     .on_click(move |_, win, cx| cb(pl_id, pl_name.clone(), win, cx));
             }
             list_box = list_box.child(item);
@@ -266,8 +266,8 @@ pub fn render_video_context_menu(
         create_btn = create_btn.opacity(0.5);
     } else {
         create_btn = create_btn
-            .cursor_pointer()
             .hover(move |s| s.bg(theme.bg_hover))
+            .active(move |s| s.bg(theme.bg_active))
             .on_click(move |_, win, cx| on_create(win, cx));
     }
 
@@ -285,6 +285,7 @@ pub fn render_video_context_menu(
         .bg(theme.bg_panel)
         .border_1()
         .border_color(theme.border)
+        .shadow_lg()
         .flex()
         .flex_col()
         .gap_1()

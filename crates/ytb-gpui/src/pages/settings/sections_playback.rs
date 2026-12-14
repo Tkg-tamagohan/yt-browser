@@ -427,13 +427,13 @@ pub(super) fn push_playback_sections(
                     .border_1()
                     .border_color(if active { theme.accent } else { theme.border })
                     .bg(if active {
-                        theme.bg_highlight
+                        theme.bg_selected
                     } else {
                         theme.bg_deep
                     })
                     .text_xs()
                     .text_color(if active {
-                        theme.nav_active_fg
+                        theme.accent_bright
                     } else {
                         theme.fg_dim
                     })
@@ -441,8 +441,8 @@ pub(super) fn push_playback_sections(
                 let btn = if busy {
                     btn.opacity(0.5)
                 } else {
-                    btn.cursor_pointer()
-                        .hover(move |s| s.bg(theme.bg_hover))
+                    btn.hover(move |s| s.bg(theme.bg_hover))
+                        .active(move |s| s.bg(theme.bg_active))
                         .on_click(move |_, win, cx| on_act(cat_s.clone(), act_s.clone(), win, cx))
                 };
                 action_btns = action_btns.child(btn);

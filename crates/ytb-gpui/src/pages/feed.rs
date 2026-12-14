@@ -9,12 +9,15 @@ use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    div, prelude::*, px, rgb, AnyElement, App, ClickEvent, Entity, FontWeight, IntoElement,
-    MouseButton, ScrollHandle, SharedString, UniformListScrollHandle, Window,
+    div, prelude::*, px, AnyElement, App, ClickEvent, Entity, FontWeight, IntoElement,
+    ScrollHandle, SharedString, UniformListScrollHandle, Window,
 };
 use ytb_core::model::{Category, Channel, FeedCursor, FeedFilter, FeedItem, VideoRef};
 
 use crate::components::button::{button, ButtonVariant};
+use crate::components::dropdown::{
+    dropdown_trigger_button, render_dropdown_overlay, DropdownOption,
+};
 use crate::components::text_input::TextInput;
 use crate::components::toggle::toggle;
 use crate::components::video_actions::{video_actions, VideoActionsCallbacks, VideoActionsProps};
@@ -24,7 +27,6 @@ use crate::components::video_row::{
 };
 use crate::i18n::{t, t_fmt, Language};
 use crate::image_cache::ImageCache;
-use crate::logic::context_menu::{context_menu_max_height, context_menu_pos_with_size};
 use crate::logic::feed::{
     broadcast_display_of, build_feed_display_rows, can_load_more_feed,
     channel_matches_category_filter, feed_filter_key, filter_channels_by_category,
@@ -647,11 +649,6 @@ pub struct FeedPageCallbacks {
 pub type FeedCatSelectCb = Rc<dyn Fn(Option<i64>, &mut Window, &mut App) + 'static>;
 pub type FeedChannelCatSelectCb = Rc<dyn Fn(String, Option<i64>, &mut Window, &mut App) + 'static>;
 pub type FeedKindSelectCb = Rc<dyn Fn(FeedKindFilter, &mut Window, &mut App) + 'static>;
-type DropdownOptionRow = (
-    String,
-    bool,
-    Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
-);
 
 /// ドロップダウン選択時のコールバック群。
 pub struct FeedDropdownCallbacks {
@@ -709,8 +706,8 @@ fn category_label(
     }
 }
 
-/// コンパクトなドロップダウントリガーボタンを構築する。
-fn dropdown_trigger_button(
+/// 共通ドロップダウントリガーへ `/feed` の種別をバインドする薄いアダプタ。
+fn feed_dropdown_trigger(
     id: impl Into<gpui::ElementId>,
     label: impl Into<SharedString>,
     open: bool,
@@ -718,43 +715,9 @@ fn dropdown_trigger_button(
     kind: FeedDropdownKind,
     on_toggle: FeedDropdownToggleCb,
 ) -> impl IntoElement {
-    let border = if open { theme.accent } else { theme.border };
-    let bg = if open {
-        theme.bg_highlight
-    } else {
-        theme.bg_button
-    };
-    let fg = if open { theme.accent_bright } else { theme.fg };
-    div()
-        .id(id.into())
-        .px_2()
-        .py_1()
-        .rounded_sm()
-        .border_1()
-        .border_color(border)
-        .bg(bg)
-        .text_xs()
-        .text_color(fg)
-        .cursor_pointer()
-        .hover(move |s| s.bg(theme.bg_hover))
-        .on_mouse_down(MouseButton::Left, move |ev, win, cx| {
-            cx.stop_propagation();
-            on_toggle(
-                kind.clone(),
-                f32::from(ev.position.x),
-                f32::from(ev.position.y) + 14.0,
-                win,
-                cx,
-            );
-        })
-        .on_mouse_down(MouseButton::Right, |_, _, cx| {
-            cx.stop_propagation();
-        })
-        .flex()
-        .items_center()
-        .gap_1()
-        .child(label.into())
-        .child("▾")
+    dropdown_trigger_button(id, label, open, None, theme, move |x, y, win, cx| {
+        on_toggle(kind.clone(), x, y, win, cx);
+    })
 }
 
 /// `video_actions` と同じ高さ（22px）に揃えたフィード行専用コンパクトボタン。
@@ -787,7 +750,6 @@ fn feed_action_chip(
         chip = chip.opacity(0.45);
     } else {
         chip = chip
-            .cursor_pointer()
             .hover(move |s| {
                 if danger {
                     s.bg(theme.bg_hover)
@@ -795,6 +757,7 @@ fn feed_action_chip(
                     s.bg(theme.bg_hover).text_color(theme.warn_soft)
                 }
             })
+            .active(move |s| s.bg(theme.bg_active))
             .on_click(on_click);
     }
     chip
@@ -845,8 +808,8 @@ pub fn render_feed_row(
     if let Some(badge) = disp.badge {
         let (badge_bg, badge_fg, badge_text) = match badge {
             BroadcastBadge::Live => (
-                rgb(0xc62828).into(),
-                rgb(0xffffff).into(),
+                theme.live_badge_bg,
+                theme.live_badge_fg,
                 t(lang, "feed.badge.live"),
             ),
             BroadcastBadge::Upcoming => (theme.warn, theme.on_warn, t(lang, "feed.badge.upcoming")),
@@ -1163,7 +1126,7 @@ pub fn render_feed_page(
                         .items_center()
                         .justify_between()
                         .gap_1p5()
-                        .child(dropdown_trigger_button(
+                        .child(feed_dropdown_trigger(
                             "feed-sub-cat-btn",
                             sub_cat_label,
                             open_dd == Some(&FeedDropdownKind::SubCategory),
@@ -1237,7 +1200,7 @@ pub fn render_feed_page(
                             .text_color(theme.fg_strong)
                             .child(t(lang, "feed.channels.title").to_string()),
                     )
-                    .child(dropdown_trigger_button(
+                    .child(feed_dropdown_trigger(
                         "feed-chan-cat-filter-btn",
                         chan_filter_label,
                         open_dd == Some(&FeedDropdownKind::ChanCatFilter),
@@ -1312,7 +1275,7 @@ pub fn render_feed_page(
                         .items_center()
                         .gap_1p5()
                         .child(title_btn)
-                        .child(dropdown_trigger_button(
+                        .child(feed_dropdown_trigger(
                             ("feed-ch-cat", idx),
                             ch_cat_label,
                             ch_dd_open,
@@ -1422,7 +1385,7 @@ pub fn render_feed_page(
                 .items_center()
                 .flex_wrap()
                 .gap_2()
-                .child(dropdown_trigger_button(
+                .child(feed_dropdown_trigger(
                     "feed-filter-cat-btn",
                     format!("{}: {}", t(lang, "feed.filters.category"), filter_cat_label),
                     open_dd == Some(&FeedDropdownKind::FeedFilterCat),
@@ -1430,7 +1393,7 @@ pub fn render_feed_page(
                     FeedDropdownKind::FeedFilterCat,
                     Rc::clone(&callbacks.on_toggle_dropdown),
                 ))
-                .child(dropdown_trigger_button(
+                .child(feed_dropdown_trigger(
                     "feed-filter-kind-btn",
                     filter_kind_label,
                     open_dd == Some(&FeedDropdownKind::FeedFilterKind),
@@ -1583,47 +1546,47 @@ pub fn render_feed_dropdown_overlay(
     lang: Language,
     callbacks: FeedDropdownCallbacks,
 ) -> AnyElement {
-    let mut rows: Vec<DropdownOptionRow> = Vec::new();
+    let mut options: Vec<DropdownOption> = Vec::new();
 
     match &dropdown.kind {
         FeedDropdownKind::SubCategory => {
             let cb0 = Rc::clone(&callbacks.on_select_sub_category);
-            rows.push((
-                t(lang, "feed.category.none").to_string(),
-                state.sub_category.is_none(),
-                Box::new(move |_, win, cx| cb0(None, win, cx)),
-            ));
+            options.push(DropdownOption {
+                label: SharedString::new_static(t(lang, "feed.category.none")),
+                selected: state.sub_category.is_none(),
+                on_select: Box::new(move |_, win, cx| cb0(None, win, cx)),
+            });
             for cat in &state.categories {
                 let id = cat.id;
                 let cb = Rc::clone(&callbacks.on_select_sub_category);
-                rows.push((
-                    cat.name.clone(),
-                    state.sub_category == Some(id),
-                    Box::new(move |_, win, cx| cb(Some(id), win, cx)),
-                ));
+                options.push(DropdownOption {
+                    label: SharedString::from(cat.name.clone()),
+                    selected: state.sub_category == Some(id),
+                    on_select: Box::new(move |_, win, cx| cb(Some(id), win, cx)),
+                });
             }
         }
         FeedDropdownKind::ChanCatFilter => {
             let cb_all = Rc::clone(&callbacks.on_select_chan_cat_filter);
-            rows.push((
-                t(lang, "feed.filters.all").to_string(),
-                state.chan_cat_filter.is_none(),
-                Box::new(move |_, win, cx| cb_all(None, win, cx)),
-            ));
+            options.push(DropdownOption {
+                label: SharedString::new_static(t(lang, "feed.filters.all")),
+                selected: state.chan_cat_filter.is_none(),
+                on_select: Box::new(move |_, win, cx| cb_all(None, win, cx)),
+            });
             let cb_none = Rc::clone(&callbacks.on_select_chan_cat_filter);
-            rows.push((
-                t(lang, "feed.category.none").to_string(),
-                state.chan_cat_filter == Some(0),
-                Box::new(move |_, win, cx| cb_none(Some(0), win, cx)),
-            ));
+            options.push(DropdownOption {
+                label: SharedString::new_static(t(lang, "feed.category.none")),
+                selected: state.chan_cat_filter == Some(0),
+                on_select: Box::new(move |_, win, cx| cb_none(Some(0), win, cx)),
+            });
             for cat in &state.categories {
                 let id = cat.id;
                 let cb = Rc::clone(&callbacks.on_select_chan_cat_filter);
-                rows.push((
-                    cat.name.clone(),
-                    state.chan_cat_filter == Some(id),
-                    Box::new(move |_, win, cx| cb(Some(id), win, cx)),
-                ));
+                options.push(DropdownOption {
+                    label: SharedString::from(cat.name.clone()),
+                    selected: state.chan_cat_filter == Some(id),
+                    on_select: Box::new(move |_, win, cx| cb(Some(id), win, cx)),
+                });
             }
         }
         FeedDropdownKind::ChannelCategory(channel_id) => {
@@ -1634,121 +1597,67 @@ pub fn render_feed_dropdown_overlay(
                 .and_then(|c| c.category_id);
             let ch_id0 = channel_id.clone();
             let cb0 = Rc::clone(&callbacks.on_select_channel_category);
-            rows.push((
-                t(lang, "feed.category.none").to_string(),
-                current.is_none(),
-                Box::new(move |_, win, cx| cb0(ch_id0.clone(), None, win, cx)),
-            ));
+            options.push(DropdownOption {
+                label: SharedString::new_static(t(lang, "feed.category.none")),
+                selected: current.is_none(),
+                on_select: Box::new(move |_, win, cx| cb0(ch_id0.clone(), None, win, cx)),
+            });
             for cat in &state.categories {
                 let id = cat.id;
                 let ch_id = channel_id.clone();
                 let cb = Rc::clone(&callbacks.on_select_channel_category);
-                rows.push((
-                    cat.name.clone(),
-                    current == Some(id),
-                    Box::new(move |_, win, cx| cb(ch_id.clone(), Some(id), win, cx)),
-                ));
+                options.push(DropdownOption {
+                    label: SharedString::from(cat.name.clone()),
+                    selected: current == Some(id),
+                    on_select: Box::new(move |_, win, cx| cb(ch_id.clone(), Some(id), win, cx)),
+                });
             }
         }
         FeedDropdownKind::FeedFilterCat => {
             let cb_all = Rc::clone(&callbacks.on_select_feed_filter_cat);
-            rows.push((
-                t(lang, "feed.filters.all").to_string(),
-                state.filter_cat.is_none(),
-                Box::new(move |_, win, cx| cb_all(None, win, cx)),
-            ));
+            options.push(DropdownOption {
+                label: SharedString::new_static(t(lang, "feed.filters.all")),
+                selected: state.filter_cat.is_none(),
+                on_select: Box::new(move |_, win, cx| cb_all(None, win, cx)),
+            });
             let cb_none = Rc::clone(&callbacks.on_select_feed_filter_cat);
-            rows.push((
-                t(lang, "feed.category.none").to_string(),
-                state.filter_cat == Some(0),
-                Box::new(move |_, win, cx| cb_none(Some(0), win, cx)),
-            ));
+            options.push(DropdownOption {
+                label: SharedString::new_static(t(lang, "feed.category.none")),
+                selected: state.filter_cat == Some(0),
+                on_select: Box::new(move |_, win, cx| cb_none(Some(0), win, cx)),
+            });
             for cat in &state.categories {
                 let id = cat.id;
                 let cb = Rc::clone(&callbacks.on_select_feed_filter_cat);
-                rows.push((
-                    cat.name.clone(),
-                    state.filter_cat == Some(id),
-                    Box::new(move |_, win, cx| cb(Some(id), win, cx)),
-                ));
+                options.push(DropdownOption {
+                    label: SharedString::from(cat.name.clone()),
+                    selected: state.filter_cat == Some(id),
+                    on_select: Box::new(move |_, win, cx| cb(Some(id), win, cx)),
+                });
             }
         }
         FeedDropdownKind::FeedFilterKind => {
             for &kind in FeedKindFilter::ALL {
                 let cb = Rc::clone(&callbacks.on_select_feed_filter_kind);
-                rows.push((
-                    t(lang, kind.label_key()).to_string(),
-                    state.filter_kind == kind,
-                    Box::new(move |_, win, cx| cb(kind, win, cx)),
-                ));
+                options.push(DropdownOption {
+                    label: SharedString::new_static(t(lang, kind.label_key())),
+                    selected: state.filter_kind == kind,
+                    on_select: Box::new(move |_, win, cx| cb(kind, win, cx)),
+                });
             }
         }
     }
 
-    let est_height = ((rows.len() as f32) * 28.0 + 12.0).min(240.0);
-    let pos = context_menu_pos_with_size(
+    render_dropdown_overlay(
+        "feed-dropdown",
         dropdown.anchor_x,
         dropdown.anchor_y,
+        FEED_DROPDOWN_WIDTH,
         viewport_width,
         viewport_height,
-        FEED_DROPDOWN_WIDTH,
-        est_height,
-    );
-    let max_h = context_menu_max_height(pos.y, viewport_height).min(260.0);
-
-    let mut list = div()
-        .id("feed-dropdown-scroll")
-        .flex()
-        .flex_col()
-        .gap_0p5()
-        .max_h(px(max_h))
-        .overflow_y_scroll();
-
-    for (idx, (label, selected, on_click)) in rows.into_iter().enumerate() {
-        list = list.child(
-            div()
-                .id(("feed-dd-opt", idx))
-                .px_2()
-                .py_1()
-                .rounded_sm()
-                .text_xs()
-                .cursor_pointer()
-                .bg(if selected {
-                    theme.bg_highlight
-                } else {
-                    theme.bg_panel
-                })
-                .text_color(if selected {
-                    theme.accent_bright
-                } else {
-                    theme.fg
-                })
-                .hover(move |s| s.bg(theme.bg_hover))
-                .on_click(on_click)
-                .child(label),
-        );
-    }
-
-    div()
-        .id("feed-dropdown-overlay")
-        .absolute()
-        .left(px(pos.x))
-        .top(px(pos.y))
-        .w(px(FEED_DROPDOWN_WIDTH))
-        .p_1()
-        .rounded_md()
-        .bg(theme.bg_panel)
-        .border_1()
-        .border_color(theme.border)
-        .shadow_lg()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-            cx.stop_propagation();
-        })
-        .on_mouse_down(MouseButton::Right, |_, _, cx| {
-            cx.stop_propagation();
-        })
-        .child(list)
-        .into_any_element()
+        options,
+        theme,
+    )
 }
 
 #[cfg(test)]

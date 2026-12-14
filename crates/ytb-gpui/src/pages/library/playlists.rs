@@ -345,7 +345,7 @@ pub(super) fn render_library_playlists_body(
                 .border_1()
                 .border_color(if active { theme.accent } else { theme.border })
                 .bg(if active {
-                    theme.bg_highlight
+                    theme.bg_selected
                 } else {
                     theme.bg_panel
                 })
@@ -388,10 +388,12 @@ pub(super) fn render_library_playlists_body(
                             .flex_1()
                             .min_w_0()
                             .py_0p5()
-                            .cursor_pointer()
+                            .rounded_sm()
                             .flex()
                             .items_center()
                             .gap_1p5()
+                            .hover(move |s| s.bg(theme.bg_hover))
+                            .active(move |s| s.bg(theme.bg_active))
                             .on_click(move |_, win, cx| on_select(pl_id, win, cx))
                             .child(
                                 div()
@@ -400,7 +402,11 @@ pub(super) fn render_library_playlists_body(
                                     .truncate()
                                     .whitespace_nowrap()
                                     .text_xs()
-                                    .text_color(if active { theme.accent } else { theme.fg })
+                                    .text_color(if active {
+                                        theme.accent_bright
+                                    } else {
+                                        theme.fg
+                                    })
                                     .child(pl.name.clone()),
                             )
                             .child(

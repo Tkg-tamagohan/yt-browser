@@ -141,8 +141,8 @@ pub fn toast_stack(
                     .border_color(accent_border)
                     .text_xs()
                     .text_color(theme.fg)
-                    .cursor_pointer()
                     .hover(move |s| s.bg(theme.bg_hover))
+                    .active(move |s| s.bg(theme.bg_active))
                     .on_click(move |ev, win, cx| action_cb(id, act.clone(), ev, win, cx))
                     .child(label),
             );
@@ -155,8 +155,8 @@ pub fn toast_stack(
                 .rounded_sm()
                 .text_xs()
                 .text_color(theme.fg_muted)
-                .cursor_pointer()
                 .hover(move |s| s.bg(theme.bg_hover).text_color(theme.fg))
+                .active(move |s| s.bg(theme.bg_active))
                 .on_click(move |ev, win, cx| dismiss_cb(id, ev, win, cx))
                 .child("×"),
         );
@@ -170,6 +170,7 @@ pub fn toast_stack(
                 .bg(theme.bg_panel)
                 .border_1()
                 .border_color(accent_border)
+                .shadow_lg()
                 .flex()
                 .items_center()
                 .justify_between()
