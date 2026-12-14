@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use crate::audio::PlaybackShared;
 use crate::ffmpeg::VideoPlaybackShared;
 use crate::hdr::ToneMapping;
+use crate::model::SidSelection;
 use crate::render::GpuYuvRenderer;
 
 struct WindowPlaybackState {
@@ -125,6 +126,42 @@ fn parse_signed_pair(value: &str) -> Option<(i32, i32)> {
     Some((x, y))
 }
 
+/// 窓オーバーレイ描画用の軽量字幕トラック情報。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlaySubTrack {
+    pub id: u64,
+    pub language: String,
+    pub automatic: bool,
+}
+
+/// 窓スレッドが `SessionCore` ロックを掴まずに下部バーを描画するための軽量スナップショット。
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowOverlaySnapshot {
+    pub pause: bool,
+    pub duration: Option<f64>,
+    pub volume: f64,
+    pub mute: bool,
+    pub speed: f64,
+    pub is_live: bool,
+    pub sid: SidSelection,
+    pub sub_tracks: Vec<OverlaySubTrack>,
+}
+
+impl Default for WindowOverlaySnapshot {
+    fn default() -> Self {
+        Self {
+            pause: false,
+            duration: None,
+            volume: 100.0,
+            mute: false,
+            speed: 1.0,
+            is_live: false,
+            sid: SidSelection::No,
+            sub_tracks: Vec::new(),
+        }
+    }
+}
+
 /// 窓入力から上位層へ受け渡す再生操作イベント。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum WindowInputEvent {
@@ -133,6 +170,12 @@ pub enum WindowInputEvent {
     SilentFrameBackStep,
     TogglePause,
     JumpToLive,
+    SeekAbsolute(f64),
+    SeekRelative(f64),
+    SetVolume(f64),
+    ToggleMute,
+    SetSpeed(f64),
+    SetSid(SidSelection),
 }
 
 type WindowInputNotify = Arc<dyn Fn() + Send + Sync>;
@@ -162,6 +205,9 @@ pub struct WindowPlaybackLink {
     geometry_revision: AtomicU64,
     media_title: Mutex<Option<String>>,
     is_live: AtomicBool,
+    overlay_snapshot: Mutex<WindowOverlaySnapshot>,
+    overlay_snapshot_revision: AtomicU64,
+    seek_revision: AtomicU64,
     window_id: Mutex<Option<u64>>,
     window_mode: AtomicBool,
     window_notifications: Mutex<Vec<(&'static str, WindowPropertyValue)>>,
@@ -191,6 +237,9 @@ impl WindowPlaybackLink {
             geometry_revision: AtomicU64::new(0),
             media_title: Mutex::new(None),
             is_live: AtomicBool::new(false),
+            overlay_snapshot: Mutex::new(WindowOverlaySnapshot::default()),
+            overlay_snapshot_revision: AtomicU64::new(0),
+            seek_revision: AtomicU64::new(0),
             window_id: Mutex::new(None),
             window_mode: AtomicBool::new(false),
             window_notifications: Mutex::new(Vec::new()),
@@ -399,6 +448,14 @@ impl WindowPlaybackLink {
                     // [JumpToLive, TogglePause, JumpToLive] のような因果順序を保持しつつ重複を抑止する。
                     events.retain(|queued| !matches!(queued, WindowInputEvent::JumpToLive));
                 }
+                WindowInputEvent::SeekAbsolute(_) => {
+                    // シークドラッグ中の旧位置イベントを落とし、最新の目標位置だけを残す。
+                    events.retain(|queued| !matches!(queued, WindowInputEvent::SeekAbsolute(_)));
+                }
+                WindowInputEvent::SetVolume(_) => {
+                    // 音量スライダードラッグ中の旧値イベントを落とし、最新の目標音量だけを残す。
+                    events.retain(|queued| !matches!(queued, WindowInputEvent::SetVolume(_)));
+                }
                 _ => {}
             }
             if !coalesced {
@@ -443,6 +500,7 @@ impl WindowPlaybackLink {
         state.audio = audio;
         state.fallback_clock = Some((Instant::now(), start_seconds, false, duration_seconds, 1.0));
         drop(state);
+        self.seek_revision.fetch_add(1, Ordering::AcqRel);
         if let Some(video) = self.playback().0 {
             let weak = Arc::downgrade(self);
             video.set_frame_arrival_notify(Some(Arc::new(move || {
@@ -463,7 +521,14 @@ impl WindowPlaybackLink {
             *instant = Instant::now();
             *base = clamp_media_seconds(seconds, *duration);
         }
+        drop(state);
+        self.seek_revision.fetch_add(1, Ordering::AcqRel);
         self.notify_wake();
+    }
+
+    /// シーク完了・再生切替ごとに進む世代番号を返す。
+    pub fn seek_revision(&self) -> u64 {
+        self.seek_revision.load(Ordering::Acquire)
     }
 
     /// 倍速をフォールバッククロックへ反映する。位置の連続性を保つため基準を畳み込む。
@@ -488,6 +553,7 @@ impl WindowPlaybackLink {
     }
 
     pub fn set_paused(&self, paused: bool) {
+        let mut fallback_changed = false;
         if let Some((instant, base, current, duration, speed)) = self
             .state
             .lock()
@@ -495,20 +561,36 @@ impl WindowPlaybackLink {
             .fallback_clock
             .as_mut()
         {
-            if paused == *current {
-                return;
+            if paused != *current {
+                if paused {
+                    *base = clamp_media_seconds(
+                        *base + instant.elapsed().as_secs_f64() * (*speed).max(0.0),
+                        *duration,
+                    );
+                } else {
+                    *instant = Instant::now();
+                }
+                *current = paused;
+                fallback_changed = true;
             }
-            if paused {
-                *base = clamp_media_seconds(
-                    *base + instant.elapsed().as_secs_f64() * (*speed).max(0.0),
-                    *duration,
-                );
-            } else {
-                *instant = Instant::now();
-            }
-            *current = paused;
         }
-        self.notify_wake();
+        let snapshot_changed = {
+            let mut snap = self
+                .overlay_snapshot
+                .lock()
+                .expect("overlay snapshot poisoned");
+            if snap.pause != paused {
+                snap.pause = paused;
+                self.overlay_snapshot_revision
+                    .fetch_add(1, Ordering::AcqRel);
+                true
+            } else {
+                false
+            }
+        };
+        if fallback_changed || snapshot_changed {
+            self.notify_wake();
+        }
     }
 
     pub fn fallback_seconds(&self) -> f64 {
@@ -553,6 +635,7 @@ impl WindowPlaybackLink {
         state.audio = None;
         state.fallback_clock = None;
         drop(state);
+        self.seek_revision.fetch_add(1, Ordering::AcqRel);
         self.notify_wake();
     }
 
@@ -666,13 +749,68 @@ impl WindowPlaybackLink {
     }
 
     pub fn set_is_live(&self, is_live: bool) {
-        if self.is_live.swap(is_live, Ordering::AcqRel) != is_live {
+        let changed = self.is_live.swap(is_live, Ordering::AcqRel) != is_live;
+        let snapshot_changed = {
+            let mut snap = self
+                .overlay_snapshot
+                .lock()
+                .expect("overlay snapshot poisoned");
+            if snap.is_live != is_live {
+                snap.is_live = is_live;
+                self.overlay_snapshot_revision
+                    .fetch_add(1, Ordering::AcqRel);
+                true
+            } else {
+                false
+            }
+        };
+        if changed || snapshot_changed {
             self.notify_wake();
         }
     }
 
     pub fn is_live(&self) -> bool {
         self.is_live.load(Ordering::Acquire)
+    }
+
+    /// オーバーレイ描画用スナップショットの現在値を取得する。
+    pub fn overlay_snapshot(&self) -> WindowOverlaySnapshot {
+        self.overlay_snapshot
+            .lock()
+            .expect("overlay snapshot poisoned")
+            .clone()
+    }
+
+    /// オーバーレイ描画用スナップショットの更新世代を返す。
+    pub fn overlay_snapshot_revision(&self) -> u64 {
+        self.overlay_snapshot_revision.load(Ordering::Acquire)
+    }
+
+    /// オーバーレイ描画用スナップショットを更新し、変化があった場合のみ世代を進めて窓を起床する。
+    pub fn update_overlay_snapshot<F>(&self, update: F)
+    where
+        F: FnOnce(&mut WindowOverlaySnapshot),
+    {
+        let changed = {
+            let mut snap = self
+                .overlay_snapshot
+                .lock()
+                .expect("overlay snapshot poisoned");
+            let before = snap.clone();
+            update(&mut snap);
+            let live_flag = snap.is_live;
+            if *snap != before {
+                self.is_live.store(live_flag, Ordering::Release);
+                self.overlay_snapshot_revision
+                    .fetch_add(1, Ordering::AcqRel);
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.notify_wake();
+        }
     }
 
     pub fn set_border(&self, border: bool) {

@@ -357,6 +357,10 @@ fn p9c_input_002_comma_and_dot_events_drive_silent_frame_steps() {
         .and_then(|value| value.as_f64());
     assert_eq!(session.property_value("pause"), Some(Value::Bool(true)));
     assert!(
+        session.window_link.overlay_snapshot().pause,
+        "再生中からの SilentFrameStep で overlay_snapshot().pause が true へ同期されること"
+    );
+    assert!(
         forward.is_some_and(|value| value > 0.0),
         ". 入力で 1 フレーム進むこと: {forward:?}"
     );
@@ -2031,6 +2035,10 @@ fn p11_input_001_toggle_pause_and_ui_window_notifications_reach_observers() {
         .push_input_event(crate::window::WindowInputEvent::TogglePause);
     session.process_window_input_events();
     assert_eq!(session.property_value("pause"), Some(Value::Bool(true)));
+    assert!(
+        session.window_link.overlay_snapshot().pause,
+        "TogglePause で overlay_snapshot().pause が true へ同期されること"
+    );
     let mut received = Vec::new();
     while let Ok(ev) = rx.try_recv() {
         if let SessionEvent::Targeted { value, .. } = ev {
@@ -2784,6 +2792,10 @@ fn jtl_05_jump_to_live_resumes_paused_live_stream_and_resyncs_anchor() {
     );
     assert_eq!(outcome.response.error, "success");
     assert_eq!(session.property_value("pause"), Some(Value::Bool(false)));
+    assert!(
+        !session.window_link.overlay_snapshot().pause,
+        "一時停止からの JumpToLive 再開で overlay_snapshot().pause が false へ同期されること"
+    );
     assert_eq!(
         session.property_value("eof-reached"),
         Some(Value::Bool(false))
@@ -2885,6 +2897,10 @@ fn jtl_06_window_input_jump_to_live_coalesces_duplicates_and_invokes_session() {
     session.process_window_input_events();
 
     assert_eq!(session.property_value("pause"), Some(Value::Bool(false)));
+    assert!(
+        !session.window_link.overlay_snapshot().pause,
+        "一時停止からの JumpToLive 再開で overlay_snapshot().pause が false へ同期されること"
+    );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while anchor.epoch() == 0 && std::time::Instant::now() < deadline {
         std::thread::yield_now();
@@ -3269,5 +3285,151 @@ fn jtl_13_live_frame_step_and_jump_to_live_keep_frame_cache_disabled_for_zero_co
         !video_shared.is_frame_cache_enabled(),
         "jump-to-live 後に frame_cache_enabled が false へ戻ること"
     );
+    session.stop_current_playback(true);
+}
+
+#[test]
+fn issue_454_mute_property_and_window_input_events_sync_snapshot_and_observers() {
+    let session = session();
+    let mut rx = session.subscribe();
+    for (id, prop) in [
+        (1, "mute"),
+        (2, "volume"),
+        (3, "time-pos"),
+        (4, "speed"),
+        (5, "sid"),
+    ] {
+        let obs = session.handle_command(
+            1,
+            CommandRequest {
+                command: vec![
+                    Value::from("observe_property"),
+                    serde_json::json!(id),
+                    Value::from(prop),
+                ],
+                request_id: Some(id),
+            },
+        );
+        assert_eq!(obs.response.error, "success");
+    }
+
+    // メディアロード（duration = 60.0）
+    let media = LoadedMedia {
+        audio_track: Some(test_audio_track(
+            crate::model::AudioSpec::null_default(),
+            60.0,
+        )),
+        streaming_audio: None,
+        video: None,
+        duration: 60.0,
+        is_live: false,
+        live_pts_anchor: None,
+        title: "overlay-test".to_string(),
+        subtitles: Vec::new(),
+    };
+    session.finish_media_load(0, media, 0.0, false, Vec::new());
+
+    // 1) set_property("mute", "yes") -> mute=true かつ volume 保持
+    let mute_yes = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![
+                Value::from("set_property"),
+                Value::from("mute"),
+                Value::from("yes"),
+            ],
+            request_id: Some(10),
+        },
+    );
+    assert_eq!(mute_yes.response.error, "success");
+    assert_eq!(session.property_value("mute"), Some(Value::Bool(true)));
+    assert!(session.window_link.overlay_snapshot().mute);
+    let pb = session
+        .core
+        .lock()
+        .expect("core")
+        .playback
+        .clone()
+        .expect("playback");
+    assert!(pb.control().muted);
+    assert_eq!(pb.control().volume, 100.0);
+
+    // 2) WindowInputEvent::SetVolume(45.0) はミュート中なら自動解除し volume=45.0 & mute=false を通知
+    while rx.try_recv().is_ok() {}
+    session
+        .window_link
+        .push_input_event(crate::window::WindowInputEvent::SetVolume(45.0));
+    session.process_window_input_events();
+    assert_eq!(
+        session.property_value("volume"),
+        Some(serde_json::json!(45.0))
+    );
+    assert_eq!(session.property_value("mute"), Some(Value::Bool(false)));
+    assert!(!pb.control().muted);
+    assert_eq!(pb.control().volume, 45.0);
+    let snap = session.window_link.overlay_snapshot();
+    assert_eq!(snap.volume, 45.0);
+    assert!(!snap.mute);
+
+    let mut seen_vol = false;
+    let mut seen_mute = false;
+    while let Ok(ev) = rx.try_recv() {
+        if let SessionEvent::Targeted { value, .. } = ev {
+            if value.get("name") == Some(&Value::from("volume"))
+                && value.get("data") == Some(&serde_json::json!(45.0))
+            {
+                seen_vol = true;
+            }
+            if value.get("name") == Some(&Value::from("mute"))
+                && value.get("data") == Some(&Value::Bool(false))
+            {
+                seen_mute = true;
+            }
+        }
+    }
+    assert!(seen_vol, "SetVolume が volume observer へ通知されること");
+    assert!(
+        seen_mute,
+        "ミュート中の SetVolume(>0) が mute=false を通知すること"
+    );
+
+    // 3) WindowInputEvent::ToggleMute -> mute=true かつ volume=45.0 を保持
+    session
+        .window_link
+        .push_input_event(crate::window::WindowInputEvent::ToggleMute);
+    session.process_window_input_events();
+    assert_eq!(session.property_value("mute"), Some(Value::Bool(true)));
+    assert_eq!(
+        session.property_value("volume"),
+        Some(serde_json::json!(45.0))
+    );
+    assert!(pb.control().muted);
+    assert_eq!(pb.control().volume, 45.0);
+
+    // 4) WindowInputEvent::SeekAbsolute(25.0) -> シークが適用されること
+    session
+        .window_link
+        .push_input_event(crate::window::WindowInputEvent::SeekAbsolute(25.0));
+    session.process_window_input_events();
+    let pos = session
+        .property_value("time-pos")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    assert!(
+        (pos - 25.0).abs() < 1.0,
+        "SeekAbsolute(25.0) が反映されること: {pos}"
+    );
+
+    // 5) WindowInputEvent::SetSpeed(1.5) -> speed=1.5 が反映されスナップショットも更新
+    session
+        .window_link
+        .push_input_event(crate::window::WindowInputEvent::SetSpeed(1.5));
+    session.process_window_input_events();
+    assert_eq!(
+        session.property_value("speed"),
+        Some(serde_json::json!(1.5))
+    );
+    assert_eq!(session.window_link.overlay_snapshot().speed, 1.5);
+
     session.stop_current_playback(true);
 }

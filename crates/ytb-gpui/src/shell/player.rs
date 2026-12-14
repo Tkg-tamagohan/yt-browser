@@ -1812,6 +1812,7 @@ mod tests {
             fps: 60.0,
             state,
             volume: 100.0,
+            mute: false,
             speed: 1.0,
             media_title: "Live Stream".to_string(),
             format: "best".to_string(),

@@ -902,3 +902,141 @@ fn p12_wait_001_nonblocking_waitable_decision_and_retry_schedule_merge() {
         }
     );
 }
+
+#[test]
+fn overlay_auto_hide_schedule_separates_1ms_timer_and_converges_to_wait() {
+    let t0 = Instant::now();
+    let hide_at = t0 + OVERLAY_AUTO_HIDE_DELAY;
+
+    // 1) 一時停止中（frame_or_resize == Wait）に 2.5s 後の自動非表示を設定:
+    //    最終スケジュールは WakeAt(hide_at) になるが、frame_or_resize は Wait のまま（1ms タイマー非起動）
+    let frame_schedule = WindowWakeSchedule::Wait;
+    let m1 = merge_overlay_hide_schedule(t0, false, frame_schedule, Some(hide_at));
+    assert_eq!(
+        m1,
+        OverlayHideScheduleMerge {
+            schedule: WindowWakeSchedule::WakeAt(hide_at),
+            remaining_deadline: Some(hide_at),
+            expired: false,
+        }
+    );
+
+    // 2) 2.5s 期限到達: expired = true、残期限 None、一時停止中なら即 Wait へ収束（M5 0.0 回/分維持）
+    let m2 = merge_overlay_hide_schedule(hide_at, false, frame_schedule, Some(hide_at));
+    assert_eq!(
+        m2,
+        OverlayHideScheduleMerge {
+            schedule: WindowWakeSchedule::Wait,
+            remaining_deadline: None,
+            expired: true,
+        }
+    );
+
+    // 3) バー上ホバー・ドラッグ中は hide_deadline == None のため即 Wait
+    let m3 = merge_overlay_hide_schedule(t0, false, WindowWakeSchedule::Wait, None);
+    assert_eq!(
+        m3,
+        OverlayHideScheduleMerge {
+            schedule: WindowWakeSchedule::Wait,
+            remaining_deadline: None,
+            expired: false,
+        }
+    );
+
+    // 4) 再生中（+16ms 次フレーム）と 2.5s 非表示期限の合流は早い方（+16ms）を採る
+    let next_frame = t0 + Duration::from_millis(16);
+    let m4 = merge_overlay_hide_schedule(
+        t0,
+        false,
+        WindowWakeSchedule::WakeAt(next_frame),
+        Some(hide_at),
+    );
+    assert_eq!(
+        m4,
+        OverlayHideScheduleMerge {
+            schedule: WindowWakeSchedule::WakeAt(next_frame),
+            remaining_deadline: Some(hide_at),
+            expired: false,
+        }
+    );
+
+    // 5) hidden == true（最小化・幅高 0）時は期限破棄かつ expired == false（再描画要求を発行しない）
+    let m5 = merge_overlay_hide_schedule(hide_at, true, WindowWakeSchedule::Wait, Some(hide_at));
+    assert_eq!(
+        m5,
+        OverlayHideScheduleMerge {
+            schedule: WindowWakeSchedule::Wait,
+            remaining_deadline: None,
+            expired: false,
+        }
+    );
+
+    // 6) カーソルアイコンと右クリック一時停止抑止（下部コントロールバー領域）
+    assert_eq!(
+        cursor_icon_for_hit(HitZone::ControlBarWidget(ControlWidget::PlayPause)),
+        winit::window::CursorIcon::Pointer
+    );
+    assert_eq!(
+        cursor_icon_for_hit(HitZone::ControlBarBackground),
+        winit::window::CursorIcon::Default
+    );
+    let mut rclick = RightClickPauseTracker::default();
+    rclick.on_press(HitZone::ControlBarBackground, (240.0, 240.0), false);
+    assert!(!rclick.on_release(HitZone::ControlBarBackground, (240.0, 240.0), false));
+    rclick.on_press(
+        HitZone::ControlBarWidget(ControlWidget::Mute),
+        (48.0, 240.0),
+        false,
+    );
+    assert!(!rclick.on_release(
+        HitZone::ControlBarWidget(ControlWidget::Mute),
+        (48.0, 240.0),
+        false,
+    ));
+}
+
+#[test]
+fn seek_release_dedup_pending_preview_and_cursor_left_while_pressed() {
+    // 1) 同値解放時は二重 SeekAbsolute を抑止し、1ms 超の移動があれば確定送出する
+    assert!(!should_emit_seek_on_release(Some(30.0), 30.0));
+    assert!(!should_emit_seek_on_release(Some(30.0), 30.0005));
+    assert!(should_emit_seek_on_release(Some(30.0), 30.2));
+    assert!(should_emit_seek_on_release(None, 12.0));
+
+    // 2) pending_seek_preview は notify_seek による seek_revision 更新まで目標秒を保持し、
+    //    更新後は実再生位置へ自然復帰する
+    let link = Arc::new(WindowPlaybackLink::new());
+    link.set_playback(None, None, 5.0, 120.0, 1);
+    let mut app = PlayerWindowApp::new(Arc::clone(&link), "test".to_string(), None);
+    let rev_before = link.seek_revision();
+    app.pending_seek_preview = Some((42.0, rev_before));
+    assert!((app.current_playback_position_seconds() - 42.0).abs() < 1e-6);
+
+    link.notify_seek(42.0, 1);
+    assert_ne!(link.seek_revision(), rev_before);
+    assert!((app.current_playback_position_seconds() - 42.0).abs() < 0.5);
+
+    // 3) ボタン押下中の handle_cursor_left でも last_cursor_logical とホバー状態はクリアされ、
+    //    押下状態と可視性だけが維持されること（窓外解放での誤発火防止）
+    app.overlay_visible = true;
+    app.last_cursor_logical = Some((458.0, 18.0));
+    app.pressed_button = Some(TitleBarButton::Close);
+    app.hovered_button = Some(TitleBarButton::Close);
+    app.hovered_control = Some(ControlWidget::Mute);
+    app.hover_seek_preview = Some((10, 100));
+    app.handle_cursor_left();
+    assert_eq!(app.last_cursor_logical, None);
+    assert_eq!(app.hovered_button, None);
+    assert_eq!(app.hovered_control, None);
+    assert_eq!(app.hover_seek_preview, None);
+    assert_eq!(app.pressed_button, Some(TitleBarButton::Close));
+    assert!(app.overlay_visible);
+
+    // 4) WindowPlaybackLink::set_paused は overlay_snapshot.pause と世代番号も同期する
+    let snap_rev = link.overlay_snapshot_revision();
+    link.set_paused(true);
+    assert!(link.overlay_snapshot().pause);
+    assert!(link.overlay_snapshot_revision() > snap_rev);
+    link.set_paused(false);
+    assert!(!link.overlay_snapshot().pause);
+}

@@ -110,6 +110,13 @@ impl PlaybackShared {
             .volume = volume;
     }
 
+    pub fn set_muted(&self, muted: bool) {
+        self.control
+            .lock()
+            .expect("playback control poisoned")
+            .muted = muted;
+    }
+
     pub fn set_speed(&self, speed: f64) {
         self.control
             .lock()
@@ -974,7 +981,11 @@ where
     if output_frames == 0 {
         return playback.is_eof();
     }
-    let volume = (control.volume / 100.0) as f32;
+    let volume = if control.muted {
+        0.0
+    } else {
+        (control.volume / 100.0) as f32
+    };
     let rate_ratio = f64::from(playback.track.spec.sample_rate) / f64::from(output_sample_rate);
     let speed = control.speed.max(0.0) * rate_ratio;
     // 倍速再生で stream から取り出済みのフレームが scratch に残っていると、
@@ -1616,5 +1627,44 @@ mod tests {
             }
         }
         assert!(slot.is_idle());
+    }
+
+    #[test]
+    fn mute_zeroes_output_without_losing_volume_in_fast_and_resampled_paths() {
+        let spec = AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        let track = AudioTrack {
+            spec,
+            samples: vec![0.5_f32; 480],
+            duration: 0.005,
+            title: "mute-test".to_string(),
+        };
+        let playback = PlaybackShared::new(track, PlaybackControl::new(false, 80.0), 0.0);
+        playback.mark_ready();
+
+        // 1) fast path (1.0x, 同一フォーマット): mute=true で無音かつ AudioClock が前進
+        playback.set_muted(true);
+        let mut buf = [1.0_f32; 8];
+        fill_output(&mut buf, &playback, 2, 48_000);
+        assert!(buf.iter().all(|&s| s == 0.0));
+        assert_eq!(playback.clock.consumed_frames(), 4);
+        assert_eq!(playback.control().volume, 80.0);
+        assert!(playback.control().muted);
+
+        // 2) リサンプル経路 (1.5x): mute=true で無音かつ AudioClock が前進
+        playback.set_speed(1.5);
+        let mut resampled_buf = [1.0_f32; 8];
+        fill_output(&mut resampled_buf, &playback, 2, 48_000);
+        assert!(resampled_buf.iter().all(|&s| s == 0.0));
+        assert!(playback.clock.consumed_frames() > 4);
+
+        // 3) ミュート解除で元の volume=80.0 (0.5 * 0.8 = 0.4) に復帰
+        playback.set_muted(false);
+        playback.set_speed(1.0);
+        let mut unmuted_buf = [0.0_f32; 8];
+        fill_output(&mut unmuted_buf, &playback, 2, 48_000);
+        assert!(unmuted_buf.iter().all(|&s| (s - 0.4).abs() < 1e-5));
     }
 }

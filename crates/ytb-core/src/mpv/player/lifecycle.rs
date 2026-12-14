@@ -54,6 +54,7 @@ pub(super) fn respawn_restore_properties(
     was_fullscreen: bool,
 ) -> Vec<(&'static str, serde_json::Value)> {
     let mut props = vec![
+        ("mute", json!(snap.mute)),
         ("volume", json!(snap.volume)),
         ("speed", json!(snap.speed)),
         ("audio-device", json!(snap.audio_device)),
@@ -165,6 +166,7 @@ impl MpvPlayer {
                 state: PlayStatus::Idle,
                 // 起動引数で指定した初期値（FR-39）。監視経由で実値へ追従する
                 volume: opts.initial_volume,
+                mute: false,
                 speed: opts.initial_speed,
                 media_title: String::new(),
                 format: opts.ytdl_format.clone(),
@@ -462,6 +464,7 @@ impl MpvPlayer {
                 fps: 0.0,
                 state: PlayStatus::Idle,
                 volume: 100.0,
+                mute: false,
                 speed: 1.0,
                 media_title: String::new(),
                 format: default_fmt.clone(),

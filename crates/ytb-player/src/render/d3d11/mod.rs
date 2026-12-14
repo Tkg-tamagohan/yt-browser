@@ -42,6 +42,7 @@ use windows::Win32::Graphics::Gdi::{MonitorFromWindow, HMONITOR, MONITOR_DEFAULT
 
 use super::{
     aspect_viewport, surface_output_kind, OverlayQuad, RenderColorOptions, SurfaceDrawResult,
+    MAX_OVERLAY_SLOTS,
 };
 use crate::error::YtbError;
 #[cfg(test)]
@@ -106,8 +107,8 @@ pub struct GpuYuvRenderer {
     peak_async_state: Mutex<PeakAsyncReadbackState>,
     last_uniform_bytes: Mutex<Option<[u8; 48]>>,
     last_array_cb: Mutex<Option<[u32; 4]>>,
-    last_overlay_cb: Mutex<Option<[u32; 4]>>,
-    overlay_resource: Mutex<Option<OverlayGpuResource>>,
+    last_overlay_cb: Mutex<Option<[u32; 8]>>,
+    overlay_resources: Mutex<[Option<OverlayGpuResource>; MAX_OVERLAY_SLOTS]>,
     plane_resources: Mutex<HashMap<PlaneResourceKey, PlaneResources>>,
 }
 
@@ -303,7 +304,7 @@ impl GpuYuvRenderer {
 
         let color_cb = create_dynamic_cbuffer(&device, 48)?;
         let array_cb = create_dynamic_cbuffer(&device, 16)?;
-        let overlay_cb = create_dynamic_cbuffer(&device, 16)?;
+        let overlay_cb = create_dynamic_cbuffer(&device, 32)?;
         let (peak_uav_buf, peak_uav, peak_staging_buf, peak_async_staging_bufs) =
             create_peak_compute_buffers(&device)?;
 
@@ -339,7 +340,7 @@ impl GpuYuvRenderer {
             last_uniform_bytes: Mutex::new(None),
             last_array_cb: Mutex::new(None),
             last_overlay_cb: Mutex::new(None),
-            overlay_resource: Mutex::new(None),
+            overlay_resources: Mutex::new([None, None, None]),
             plane_resources: Mutex::new(HashMap::new()),
         })
     }
@@ -477,23 +478,23 @@ impl GpuYuvRenderer {
 
     /// 窓サーフェスを黒でクリアして 1 フレーム提示する。
     pub fn clear_surface(&self, surface: &D3d11WindowSurface) -> SurfaceDrawResult {
-        self.clear_surface_with_overlay(surface, None)
+        self.clear_surface_with_overlay(surface, &[])
     }
 
-    /// 窓サーフェスを黒でクリアし、必要なら上端オーバーレイを合成して 1 フレーム提示する。
+    /// 窓サーフェスを黒でクリアし、必要なら複数オーバーレイを合成して 1 フレーム提示する。
     pub fn clear_surface_with_overlay(
         &self,
         surface: &D3d11WindowSurface,
-        overlay: Option<OverlayQuad<'_>>,
+        overlays: &[OverlayQuad<'_>],
     ) -> SurfaceDrawResult {
-        self.clear_surface_with_overlay_and_sync(surface, overlay, 1)
+        self.clear_surface_with_overlay_and_sync(surface, overlays, 1)
     }
 
     /// 窓サーフェスを黒でクリアし、指定の `sync_interval` で 1 フレーム提示する。
     pub fn clear_surface_with_overlay_and_sync(
         &self,
         surface: &D3d11WindowSurface,
-        overlay: Option<OverlayQuad<'_>>,
+        overlays: &[OverlayQuad<'_>],
         sync_interval: u32,
     ) -> SurfaceDrawResult {
         let Some(rtv) = surface.rtv.as_ref() else {
@@ -506,9 +507,9 @@ impl GpuYuvRenderer {
                 self.context
                     .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);
             }
-            if let Some(quad) = overlay {
+            if !overlays.is_empty() {
                 let output_kind = surface_output_kind(surface.format, surface.color_space);
-                self.draw_overlay_locked(quad, rtv, surface.width, surface.height, output_kind)
+                self.draw_overlays_locked(overlays, rtv, surface.width, surface.height, output_kind)
             } else {
                 Ok(())
             }
@@ -528,29 +529,29 @@ impl GpuYuvRenderer {
         frame: &Yuv420Frame,
         options: &RenderColorOptions,
     ) -> SurfaceDrawResult {
-        self.render_to_surface_with_options_and_overlay(surface, frame, options, None)
+        self.render_to_surface_with_options_and_overlay(surface, frame, options, &[])
     }
 
-    /// 窓サーフェスへ YUV420 フレームを描画し、必要なら同一ロック内で上端オーバーレイを 1 パス合成して提示する。
+    /// 窓サーフェスへ YUV420 フレームを描画し、必要なら同一ロック内で複数オーバーレイを合成して提示する。
     pub fn render_to_surface_with_options_and_overlay(
         &self,
         surface: &D3d11WindowSurface,
         frame: &Yuv420Frame,
         options: &RenderColorOptions,
-        overlay: Option<OverlayQuad<'_>>,
+        overlays: &[OverlayQuad<'_>],
     ) -> SurfaceDrawResult {
         self.render_to_surface_with_options_and_overlay_and_sync(
-            surface, frame, options, overlay, 1,
+            surface, frame, options, overlays, 1,
         )
     }
 
-    /// 窓サーフェスへ YUV420 フレームと任意の上端オーバーレイを 1 パス合成し、指定の `sync_interval` で提示する。
+    /// 窓サーフェスへ YUV420 フレームと任意の複数オーバーレイを合成し、指定の `sync_interval` で提示する。
     pub fn render_to_surface_with_options_and_overlay_and_sync(
         &self,
         surface: &D3d11WindowSurface,
         frame: &Yuv420Frame,
         options: &RenderColorOptions,
-        overlay: Option<OverlayQuad<'_>>,
+        overlays: &[OverlayQuad<'_>],
         sync_interval: u32,
     ) -> SurfaceDrawResult {
         if let Err(error) = frame.validate() {
@@ -565,9 +566,9 @@ impl GpuYuvRenderer {
             let _guard = self.device_lock.lock();
             self.draw_frame_locked(frame, options, rtv, surface.width, surface.height, viewport)
                 .and_then(|()| {
-                    if let Some(quad) = overlay {
-                        self.draw_overlay_locked(
-                            quad,
+                    if !overlays.is_empty() {
+                        self.draw_overlays_locked(
+                            overlays,
                             rtv,
                             surface.width,
                             surface.height,
@@ -594,7 +595,7 @@ impl GpuYuvRenderer {
         format: RenderTargetFormat,
         output_width: u32,
         output_height: u32,
-        overlay: Option<OverlayQuad<'_>>,
+        overlays: &[OverlayQuad<'_>],
         overlay_output_kind: u32,
     ) -> Result<(u32, u32, Vec<u8>), YtbError> {
         if let Some(f) = frame {
@@ -665,8 +666,14 @@ impl GpuYuvRenderer {
                     .ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
             }
         }
-        if let Some(quad) = overlay {
-            self.draw_overlay_locked(quad, &rtv, output_width, output_height, overlay_output_kind)?;
+        if !overlays.is_empty() {
+            self.draw_overlays_locked(
+                overlays,
+                &rtv,
+                output_width,
+                output_height,
+                overlay_output_kind,
+            )?;
         }
         unsafe {
             self.context.CopyResource(&staging_tex, &rt_tex);

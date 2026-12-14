@@ -25,10 +25,11 @@ cbuffer ArraySliceParams : register(b1) {
 };
 
 cbuffer OverlayParams : register(b2) {
-    float bar_height_ndc;
+    float4 overlay_rect_ndc; // (x_left, y_bottom, x_right, y_top)
     uint overlay_output_kind;
-    float overlay_pad0;
-    float overlay_pad1;
+    uint overlay_pad0;
+    uint overlay_pad1;
+    uint overlay_pad2;
 };
 
 Texture2D<float4> y_tex : register(t0);
@@ -525,14 +526,17 @@ float3 bt709_to_bt2020(float3 rgb) {
 }
 
 VertexOutput vs_overlay_main(uint vertex_index : SV_VertexID) {
-    float y_bottom = 1.0 - clamp(bar_height_ndc, 0.0, 2.0);
+    float x_left = overlay_rect_ndc.x;
+    float y_bottom = overlay_rect_ndc.y;
+    float x_right = overlay_rect_ndc.z;
+    float y_top = overlay_rect_ndc.w;
     float2 positions[6] = {
-        float2(-1.0, 1.0),
-        float2(1.0, 1.0),
-        float2(1.0, y_bottom),
-        float2(-1.0, 1.0),
-        float2(1.0, y_bottom),
-        float2(-1.0, y_bottom),
+        float2(x_left, y_top),
+        float2(x_right, y_top),
+        float2(x_right, y_bottom),
+        float2(x_left, y_top),
+        float2(x_right, y_bottom),
+        float2(x_left, y_bottom),
     };
     float2 uvs[6] = {
         float2(0.0, 0.0),

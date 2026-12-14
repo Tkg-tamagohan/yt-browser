@@ -209,6 +209,7 @@ impl PlayerSession {
         let streaming_audio = media.streaming_audio.clone();
         if let Some(track) = media.audio_track {
             let mut initial = PlaybackControl::new(resume_paused, self.current_volume());
+            initial.muted = self.current_mute();
             initial.speed = self.current_speed();
             let audio_playback = if let Some(streaming) = &streaming_audio {
                 PlaybackShared::new_streaming(track, initial, 0.0, streaming.buffer())
@@ -281,6 +282,7 @@ impl PlayerSession {
             effective_paused = core.pause;
             if let Some(playback) = &playback {
                 playback.set_paused(effective_paused);
+                playback.set_muted(core.mute);
             }
             core.eof_reached = false;
             if let Some(device) = effective_audio_device {
@@ -325,6 +327,7 @@ impl PlayerSession {
         self.window_link.set_media_title(Some(media.title));
         self.window_link.set_is_live(media.is_live);
         self.window_link.set_paused(effective_paused);
+        self.sync_window_overlay_snapshot();
         let initial_speed = self.current_speed();
         if (initial_speed - 1.0).abs() > f64::EPSILON {
             self.window_link.set_speed(initial_speed);
@@ -542,6 +545,7 @@ impl PlayerSession {
                 playback.set_paused(true);
             }
             self.window_link.set_paused(true);
+            self.sync_window_overlay_snapshot();
         }
         if let Some(value) = ObservableProperty::EofReached.read_value(self) {
             events.extend(self.observer_events(ObservableProperty::EofReached, value));
@@ -590,6 +594,10 @@ impl PlayerSession {
 
     pub(super) fn current_volume(&self) -> f64 {
         self.core.lock().expect("session core poisoned").volume
+    }
+
+    pub(super) fn current_mute(&self) -> bool {
+        self.core.lock().expect("session core poisoned").mute
     }
 
     pub(super) fn current_speed(&self) -> f64 {
@@ -857,6 +865,7 @@ impl PlayerSession {
         self.window_link.clear_playback(generation);
         self.window_link.set_media_title(None);
         self.window_link.set_is_live(false);
+        self.sync_window_overlay_snapshot();
         if overlap_teardown {
             if let Some(playback) = &playback {
                 playback.request_stop();

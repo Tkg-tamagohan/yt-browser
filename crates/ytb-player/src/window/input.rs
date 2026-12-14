@@ -1,6 +1,5 @@
 #[cfg(not(windows))]
 use std::time::Duration;
-#[cfg(windows)]
 use std::time::Instant;
 
 use winit::dpi::{PhysicalPosition, PhysicalSize};
@@ -10,8 +9,9 @@ use winit::keyboard::{Key, ModifiersState};
 use winit::window::CursorIcon;
 
 use crate::overlay::{
-    hit_test_window, is_pos_in_window, HitZone, TitleBarButton, RIGHT_CLICK_SLOP_LOGICAL,
-    TITLE_BAR_HEIGHT_LOGICAL,
+    compute_control_bar_layout, hit_test_window, is_pos_in_window, quantize_duration_sec,
+    quantize_position_sec, seek_ratio_at_x, volume_percent_at_x, ControlWidget, HitZone,
+    TitleBarButton, RIGHT_CLICK_SLOP_LOGICAL,
 };
 
 #[cfg(not(windows))]
@@ -28,9 +28,35 @@ use super::geometry::{
     compute_non_windows_dar_corrected_size, decide_non_windows_resize_action,
     NonWindowsResizeAction,
 };
-use super::geometry::{cursor_icon_for_hit, sanitize_scale};
+use super::geometry::{
+    cursor_icon_for_hit, sanitize_scale, OVERLAY_AUTO_HIDE_DELAY, SEEK_DRAG_THROTTLE_INTERVAL,
+};
 use super::link::WindowInputEvent;
 use super::PlayerWindowApp;
+
+/// 下部コントロールバーのスライダードラッグ状態。
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ActiveControlDrag {
+    Seek {
+        duration: f64,
+        preview_seconds: f64,
+        last_emitted_at: Option<Instant>,
+        last_emitted_seconds: Option<f64>,
+        emitted_seek_revision: u64,
+    },
+    Volume {
+        last_emitted_percent: Option<u16>,
+    },
+}
+
+/// シーク解放時に最終目標位置を再送出すべきか判定する。
+/// 押下・ドラッグ中に直前送出した位置と同値（誤差 1ms 以内）なら二重シークを抑止する。
+pub(super) fn should_emit_seek_on_release(
+    last_emitted_seconds: Option<f64>,
+    final_target: f64,
+) -> bool {
+    last_emitted_seconds.is_none_or(|prev| (prev - final_target).abs() > 1e-3)
+}
 
 pub(super) fn mouse_wheel_volume_ticks(delta: MouseScrollDelta) -> f64 {
     match delta {
@@ -199,9 +225,79 @@ impl PlayerWindowApp {
         self.right_click_tracker.on_move(pos_logical);
         let in_window = is_pos_in_window(pos_logical, win_size_logical);
         self.last_cursor_logical = in_window.then_some(pos_logical);
+
+        // シークバー・音量スライダーのドラッグ中はキャプチャを保持したまま値を連続更新する
+        if let Some(drag) = self.active_control_drag.as_mut() {
+            let now = Instant::now();
+            match drag {
+                ActiveControlDrag::Seek {
+                    duration,
+                    preview_seconds,
+                    last_emitted_at,
+                    last_emitted_seconds,
+                    emitted_seek_revision,
+                } => {
+                    let dur = *duration;
+                    if let Some(track) =
+                        compute_control_bar_layout(win_size_logical, false, dur >= 3600.0)
+                            .and_then(|l| l.widget_rect(ControlWidget::SeekTrack))
+                    {
+                        let ratio = seek_ratio_at_x(track, pos_logical.0);
+                        let target = (ratio * dur).clamp(0.0, dur);
+                        *preview_seconds = target;
+                        let x_px = (pos_logical.0 * scale)
+                            .round()
+                            .clamp(0.0, f64::from(inner.width))
+                            as u32;
+                        self.hover_seek_preview = Some((quantize_position_sec(target), x_px));
+                        let interval_ok = last_emitted_at.is_none_or(|t| {
+                            now.saturating_duration_since(t) >= SEEK_DRAG_THROTTLE_INTERVAL
+                        });
+                        let value_changed =
+                            last_emitted_seconds.is_none_or(|prev| (prev - target).abs() > 1e-3);
+                        if interval_ok && value_changed {
+                            *emitted_seek_revision = self.link.seek_revision();
+                            self.link
+                                .push_input_event(WindowInputEvent::SeekAbsolute(target));
+                            *last_emitted_at = Some(now);
+                            *last_emitted_seconds = Some(target);
+                        }
+                    }
+                }
+                ActiveControlDrag::Volume {
+                    last_emitted_percent,
+                } => {
+                    let snap = self.link.overlay_snapshot();
+                    let has_hour = snap.duration.is_some_and(|d| d >= 3600.0);
+                    if let Some(track) =
+                        compute_control_bar_layout(win_size_logical, snap.is_live, has_hour)
+                            .and_then(|l| l.widget_rect(ControlWidget::VolumeTrack))
+                    {
+                        let vol = volume_percent_at_x(track, pos_logical.0);
+                        let vol_u16 = vol as u16;
+                        if *last_emitted_percent != Some(vol_u16) {
+                            *last_emitted_percent = Some(vol_u16);
+                            self.link.push_input_event(WindowInputEvent::SetVolume(vol));
+                        }
+                    }
+                }
+            }
+            self.overlay_visible = true;
+            self.overlay_hide_deadline = None;
+            window.set_cursor(CursorIcon::Pointer);
+            self.request_overlay_repaint_if_changed();
+            return;
+        }
+
         let state = self.link.window_control_state();
-        let in_title_bar = in_window && pos_logical.1 <= TITLE_BAR_HEIGHT_LOGICAL;
-        let want_visible = in_title_bar || self.pressed_button.is_some();
+        let snap = self.link.overlay_snapshot();
+        let position_sec = quantize_position_sec(self.current_playback_position_seconds());
+        let duration_sec = quantize_duration_sec(snap.duration);
+        let has_hour = position_sec >= 3600 || duration_sec.unwrap_or(0) >= 3600;
+        let has_active_interaction = self.pressed_button.is_some()
+            || self.pressed_control.is_some()
+            || self.open_popover.is_some();
+        let want_visible = in_window || has_active_interaction;
         let hit = if in_window {
             hit_test_window(
                 pos_logical,
@@ -209,6 +305,8 @@ impl PlayerWindowApp {
                 want_visible,
                 state.fullscreen,
                 state.maximized,
+                snap.is_live,
+                has_hour,
             )
         } else {
             HitZone::VideoCanvas
@@ -223,6 +321,39 @@ impl PlayerWindowApp {
             HitZone::TitleBarButton(button) if in_window => Some(button),
             _ => None,
         };
+        self.hovered_control = match hit {
+            HitZone::ControlBarWidget(widget) if in_window => Some(widget),
+            _ => None,
+        };
+        self.hover_seek_preview = if in_window
+            && !snap.is_live
+            && hit == HitZone::ControlBarWidget(ControlWidget::SeekTrack)
+        {
+            snap.duration
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .and_then(|dur| {
+                    compute_control_bar_layout(win_size_logical, false, has_hour)
+                        .and_then(|l| l.widget_rect(ControlWidget::SeekTrack))
+                        .map(|track| {
+                            let ratio = seek_ratio_at_x(track, pos_logical.0);
+                            let sec = quantize_position_sec(ratio * dur);
+                            let x_px = (pos_logical.0 * scale)
+                                .round()
+                                .clamp(0.0, f64::from(inner.width))
+                                as u32;
+                            (sec, x_px)
+                        })
+                })
+        } else {
+            None
+        };
+        self.overlay_hide_deadline =
+            if !want_visible || has_active_interaction || (in_window && hit.suppresses_auto_hide())
+            {
+                None
+            } else {
+                Some(Instant::now() + OVERLAY_AUTO_HIDE_DELAY)
+            };
         self.request_overlay_repaint_if_changed();
     }
 
@@ -232,9 +363,22 @@ impl PlayerWindowApp {
         }
         self.last_cursor_logical = None;
         self.right_click_tracker.cancel();
-        self.hovered_button = None;
-        if self.pressed_button.is_none() {
-            self.overlay_visible = false;
+        if self.active_control_drag.is_some()
+            || self.pressed_button.is_some()
+            || self.pressed_control.is_some()
+        {
+            self.hovered_button = None;
+            self.hovered_control = None;
+            self.hover_seek_preview = None;
+            if let Some(window) = self.window.as_ref() {
+                window.set_cursor(CursorIcon::Default);
+            }
+            self.request_overlay_repaint_if_changed();
+            return;
+        }
+        self.clear_overlay_state_without_repaint();
+        if let Some(window) = self.window.as_ref() {
+            window.set_cursor(CursorIcon::Default);
         }
         self.request_overlay_repaint_if_changed();
     }
@@ -255,6 +399,10 @@ impl PlayerWindowApp {
             f64::from(inner.height) / scale,
         );
         let ctrl = self.link.window_control_state();
+        let snap = self.link.overlay_snapshot();
+        let position_sec = quantize_position_sec(self.current_playback_position_seconds());
+        let duration_sec = quantize_duration_sec(snap.duration);
+        let has_hour = position_sec >= 3600 || duration_sec.unwrap_or(0) >= 3600;
         let in_window_pos = self
             .last_cursor_logical
             .filter(|&pos| is_pos_in_window(pos, win_size_logical));
@@ -265,6 +413,8 @@ impl PlayerWindowApp {
                 self.overlay_visible,
                 ctrl.fullscreen,
                 ctrl.maximized,
+                snap.is_live,
+                has_hour,
             )
         });
 
@@ -278,6 +428,8 @@ impl PlayerWindowApp {
                     HitZone::TitleBarButton(btn) => {
                         self.pressed_button = Some(btn);
                         self.hovered_button = Some(btn);
+                        self.pressed_control = None;
+                        self.overlay_hide_deadline = None;
                         #[cfg(windows)]
                         if let Some(hwnd) = win32_hwnd(&window) {
                             win32_set_capture(hwnd);
@@ -285,8 +437,107 @@ impl PlayerWindowApp {
                         }
                         self.request_overlay_repaint_if_changed();
                     }
+                    HitZone::ControlBarWidget(widget) => {
+                        self.pressed_button = None;
+                        self.hovered_control = Some(widget);
+                        self.overlay_hide_deadline = None;
+                        match widget {
+                            ControlWidget::SeekTrack => {
+                                if !snap.is_live {
+                                    if let (Some(dur), Some(pos), Some(track)) = (
+                                        snap.duration.filter(|d| d.is_finite() && *d > 0.0),
+                                        in_window_pos,
+                                        compute_control_bar_layout(
+                                            win_size_logical,
+                                            false,
+                                            has_hour,
+                                        )
+                                        .and_then(|l| l.widget_rect(ControlWidget::SeekTrack)),
+                                    ) {
+                                        let ratio = seek_ratio_at_x(track, pos.0);
+                                        let target = (ratio * dur).clamp(0.0, dur);
+                                        let now = Instant::now();
+                                        let seek_rev = self.link.seek_revision();
+                                        self.pressed_control = Some(ControlWidget::SeekTrack);
+                                        self.pending_seek_preview = None;
+                                        self.active_control_drag = Some(ActiveControlDrag::Seek {
+                                            duration: dur,
+                                            preview_seconds: target,
+                                            last_emitted_at: Some(now),
+                                            last_emitted_seconds: Some(target),
+                                            emitted_seek_revision: seek_rev,
+                                        });
+                                        let x_px = (pos.0 * scale)
+                                            .round()
+                                            .clamp(0.0, f64::from(inner.width))
+                                            as u32;
+                                        self.hover_seek_preview =
+                                            Some((quantize_position_sec(target), x_px));
+                                        #[cfg(windows)]
+                                        if let Some(hwnd) = win32_hwnd(&window) {
+                                            win32_set_capture(hwnd);
+                                            self.button_capture_active = true;
+                                        }
+                                        self.link.push_input_event(WindowInputEvent::SeekAbsolute(
+                                            target,
+                                        ));
+                                        self.request_overlay_repaint_if_changed();
+                                    }
+                                }
+                            }
+                            ControlWidget::VolumeTrack => {
+                                if let (Some(pos), Some(track)) = (
+                                    in_window_pos,
+                                    compute_control_bar_layout(
+                                        win_size_logical,
+                                        snap.is_live,
+                                        has_hour,
+                                    )
+                                    .and_then(|l| l.widget_rect(ControlWidget::VolumeTrack)),
+                                ) {
+                                    let vol = volume_percent_at_x(track, pos.0);
+                                    self.pressed_control = Some(ControlWidget::VolumeTrack);
+                                    self.active_control_drag = Some(ActiveControlDrag::Volume {
+                                        last_emitted_percent: Some(vol as u16),
+                                    });
+                                    #[cfg(windows)]
+                                    if let Some(hwnd) = win32_hwnd(&window) {
+                                        win32_set_capture(hwnd);
+                                        self.button_capture_active = true;
+                                    }
+                                    self.link.push_input_event(WindowInputEvent::SetVolume(vol));
+                                    self.request_overlay_repaint_if_changed();
+                                }
+                            }
+                            ControlWidget::PlayPause
+                            | ControlWidget::Mute
+                            | ControlWidget::JumpToLive
+                            | ControlWidget::Fullscreen
+                            | ControlWidget::SkipBack
+                            | ControlWidget::SkipForward
+                            | ControlWidget::SpeedButton
+                            | ControlWidget::SubtitleButton => {
+                                self.pressed_control = Some(widget);
+                                #[cfg(windows)]
+                                if let Some(hwnd) = win32_hwnd(&window) {
+                                    win32_set_capture(hwnd);
+                                    self.button_capture_active = true;
+                                }
+                                self.request_overlay_repaint_if_changed();
+                            }
+                        }
+                    }
+                    HitZone::ControlBarBackground
+                    | HitZone::PopoverBackground
+                    | HitZone::PopoverItem(_) => {
+                        // 下部バー空白部やポップオーバー上の左押下はドラッグ移動へ遷移させない
+                        self.pressed_button = None;
+                        self.pressed_control = None;
+                        self.overlay_hide_deadline = None;
+                    }
                     HitZone::Resize(edge) => {
                         self.pressed_button = None;
+                        self.pressed_control = None;
                         self.release_button_capture();
                         if !ctrl.fullscreen && !ctrl.maximized {
                             #[cfg(windows)]
@@ -324,6 +575,7 @@ impl PlayerWindowApp {
                     }
                     HitZone::TitleBarDrag | HitZone::VideoCanvas => {
                         self.pressed_button = None;
+                        self.pressed_control = None;
                         self.release_button_capture();
                         if !ctrl.fullscreen && !ctrl.maximized {
                             #[cfg(windows)]
@@ -360,6 +612,110 @@ impl PlayerWindowApp {
                     #[cfg(windows)]
                     self.sync_hover_from_win32_cursor(&window);
                 }
+                if let Some(drag) = self.active_control_drag.take() {
+                    self.pressed_control = None;
+                    self.release_button_capture();
+                    match drag {
+                        ActiveControlDrag::Seek {
+                            duration,
+                            preview_seconds,
+                            last_emitted_seconds,
+                            emitted_seek_revision,
+                            ..
+                        } => {
+                            let final_target = in_window_pos
+                                .and_then(|pos| {
+                                    compute_control_bar_layout(
+                                        win_size_logical,
+                                        false,
+                                        duration >= 3600.0,
+                                    )
+                                    .and_then(|l| l.widget_rect(ControlWidget::SeekTrack))
+                                    .map(|track| {
+                                        (seek_ratio_at_x(track, pos.0) * duration)
+                                            .clamp(0.0, duration)
+                                    })
+                                })
+                                .unwrap_or(preview_seconds);
+                            if should_emit_seek_on_release(last_emitted_seconds, final_target) {
+                                let rev = self.link.seek_revision();
+                                self.pending_seek_preview = Some((final_target, rev));
+                                self.link
+                                    .push_input_event(WindowInputEvent::SeekAbsolute(final_target));
+                            } else if self.link.seek_revision() == emitted_seek_revision {
+                                self.pending_seek_preview =
+                                    Some((final_target, emitted_seek_revision));
+                            } else {
+                                self.pending_seek_preview = None;
+                            }
+                        }
+                        ActiveControlDrag::Volume {
+                            last_emitted_percent,
+                        } => {
+                            if let (Some(pos), Some(track)) = (
+                                in_window_pos,
+                                compute_control_bar_layout(
+                                    win_size_logical,
+                                    snap.is_live,
+                                    has_hour,
+                                )
+                                .and_then(|l| l.widget_rect(ControlWidget::VolumeTrack)),
+                            ) {
+                                let vol = volume_percent_at_x(track, pos.0);
+                                if last_emitted_percent != Some(vol as u16) {
+                                    self.link.push_input_event(WindowInputEvent::SetVolume(vol));
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(windows)]
+                    self.sync_hover_from_win32_cursor(&window);
+                    #[cfg(not(windows))]
+                    {
+                        self.overlay_visible = in_window_pos.is_some();
+                        self.hovered_button = match hit {
+                            Some(HitZone::TitleBarButton(b)) if self.overlay_visible => Some(b),
+                            _ => None,
+                        };
+                        self.hovered_control = match hit {
+                            Some(HitZone::ControlBarWidget(w)) if self.overlay_visible => Some(w),
+                            _ => None,
+                        };
+                        self.hover_seek_preview = match (in_window_pos, hit) {
+                            (
+                                Some(pos),
+                                Some(HitZone::ControlBarWidget(ControlWidget::SeekTrack)),
+                            ) if self.overlay_visible && !snap.is_live => snap
+                                .duration
+                                .filter(|d| d.is_finite() && *d > 0.0)
+                                .and_then(|dur| {
+                                    compute_control_bar_layout(win_size_logical, false, has_hour)
+                                        .and_then(|l| l.widget_rect(ControlWidget::SeekTrack))
+                                        .map(|track| {
+                                            let ratio = seek_ratio_at_x(track, pos.0);
+                                            let sec = quantize_position_sec(ratio * dur);
+                                            let x_px = (pos.0 * scale)
+                                                .round()
+                                                .clamp(0.0, f64::from(inner.width))
+                                                as u32;
+                                            (sec, x_px)
+                                        })
+                                }),
+                            _ => None,
+                        };
+                        window.set_cursor(match hit {
+                            Some(h) if self.overlay_visible => cursor_icon_for_hit(h),
+                            _ => CursorIcon::Default,
+                        });
+                        self.overlay_hide_deadline = match hit {
+                            Some(h) if self.overlay_visible && !h.suppresses_auto_hide() => {
+                                Some(Instant::now() + OVERLAY_AUTO_HIDE_DELAY)
+                            }
+                            _ => None,
+                        };
+                        self.request_overlay_repaint_if_changed();
+                    }
+                }
                 if let Some(pressed) = self.pressed_button.take() {
                     self.release_button_capture();
                     if hit == Some(HitZone::TitleBarButton(pressed)) {
@@ -373,20 +729,59 @@ impl PlayerWindowApp {
                             TitleBarButton::Minimize => {
                                 window.set_minimized(true);
                             }
-                            TitleBarButton::ToggleFullscreen => {
-                                let next = !self.link.window_control_state().fullscreen;
-                                self.link.set_fullscreen_from_ui(next);
-                            }
                             TitleBarButton::ToggleOntop => {
                                 let next = !self.link.window_control_state().ontop;
                                 self.link.set_ontop_from_ui(next);
                             }
                         }
                     }
-                    self.overlay_visible =
-                        in_window_pos.is_some_and(|pos| pos.1 <= TITLE_BAR_HEIGHT_LOGICAL);
+                    self.overlay_visible = in_window_pos.is_some();
                     self.hovered_button = match hit {
                         Some(HitZone::TitleBarButton(b)) if self.overlay_visible => Some(b),
+                        _ => None,
+                    };
+                    self.overlay_hide_deadline = match hit {
+                        Some(h) if self.overlay_visible && !h.suppresses_auto_hide() => {
+                            Some(Instant::now() + OVERLAY_AUTO_HIDE_DELAY)
+                        }
+                        _ => None,
+                    };
+                    self.request_overlay_repaint_if_changed();
+                }
+                if let Some(pressed) = self.pressed_control.take() {
+                    self.release_button_capture();
+                    if hit == Some(HitZone::ControlBarWidget(pressed)) {
+                        match pressed {
+                            ControlWidget::PlayPause => {
+                                self.link.push_input_event(WindowInputEvent::TogglePause);
+                            }
+                            ControlWidget::Mute => {
+                                self.link.push_input_event(WindowInputEvent::ToggleMute);
+                            }
+                            ControlWidget::JumpToLive => {
+                                self.link.push_input_event(WindowInputEvent::JumpToLive);
+                            }
+                            ControlWidget::Fullscreen => {
+                                let next = !self.link.window_control_state().fullscreen;
+                                self.link.set_fullscreen_from_ui(next);
+                            }
+                            ControlWidget::SeekTrack
+                            | ControlWidget::VolumeTrack
+                            | ControlWidget::SkipBack
+                            | ControlWidget::SkipForward
+                            | ControlWidget::SpeedButton
+                            | ControlWidget::SubtitleButton => {}
+                        }
+                    }
+                    self.overlay_visible = in_window_pos.is_some();
+                    self.hovered_control = match hit {
+                        Some(HitZone::ControlBarWidget(w)) if self.overlay_visible => Some(w),
+                        _ => None,
+                    };
+                    self.overlay_hide_deadline = match hit {
+                        Some(h) if self.overlay_visible && !h.suppresses_auto_hide() => {
+                            Some(Instant::now() + OVERLAY_AUTO_HIDE_DELAY)
+                        }
                         _ => None,
                     };
                     self.request_overlay_repaint_if_changed();

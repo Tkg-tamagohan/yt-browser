@@ -7,7 +7,8 @@ use crate::hdr::RenderTargetFormat;
 use crate::model::{RgbaFrame, Yuv420Frame};
 
 use super::{
-    aspect_viewport, plane_bytes_for_upload, OverlayQuad, RenderColorOptions, SurfaceDrawResult,
+    aspect_viewport, overlay_rect_ndc, plane_bytes_for_upload, OverlayQuad, RenderColorOptions,
+    SurfaceDrawResult, MAX_OVERLAY_SLOTS,
 };
 
 fn render_target_format_to_wgpu(format: RenderTargetFormat) -> wgpu::TextureFormat {
@@ -454,10 +455,11 @@ struct OverlayVertexOutput {
 };
 
 struct OverlayParams {
-    bar_height_ndc: f32,
+    rect_ndc: vec4<f32>,
     output_kind: u32,
     pad0: u32,
     pad1: u32,
+    pad2: u32,
 };
 
 @group(0) @binding(0) var overlay_tex: texture_2d<f32>;
@@ -466,14 +468,17 @@ struct OverlayParams {
 
 @vertex
 fn vs_overlay_main(@builtin(vertex_index) index: u32) -> OverlayVertexOutput {
-    let y_bottom = 1.0 - clamp(overlay_params.bar_height_ndc, 0.0, 2.0);
+    let x_left = overlay_params.rect_ndc.x;
+    let y_bottom = overlay_params.rect_ndc.y;
+    let x_right = overlay_params.rect_ndc.z;
+    let y_top = overlay_params.rect_ndc.w;
     var positions = array<vec2<f32>, 6>(
-        vec2<f32>(-1.0, 1.0),
-        vec2<f32>(1.0, 1.0),
-        vec2<f32>(1.0, y_bottom),
-        vec2<f32>(-1.0, 1.0),
-        vec2<f32>(1.0, y_bottom),
-        vec2<f32>(-1.0, y_bottom),
+        vec2<f32>(x_left, y_top),
+        vec2<f32>(x_right, y_top),
+        vec2<f32>(x_right, y_bottom),
+        vec2<f32>(x_left, y_top),
+        vec2<f32>(x_right, y_bottom),
+        vec2<f32>(x_left, y_bottom),
     );
     var uvs = array<vec2<f32>, 6>(
         vec2<f32>(0.0, 0.0),
@@ -572,7 +577,7 @@ struct OverlayGpuResource {
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     uploaded_revision: u64,
-    last_params: Option<[u32; 4]>,
+    last_params: Option<[u32; 8]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -606,7 +611,7 @@ pub struct GpuYuvRenderer {
     sampler: wgpu::Sampler,
     pipelines: Mutex<HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>>,
     overlay_pipelines: Mutex<HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>>,
-    overlay_resource: Mutex<Option<OverlayGpuResource>>,
+    overlay_resources: Mutex<[Option<OverlayGpuResource>; MAX_OVERLAY_SLOTS]>,
     plane_resources: Mutex<HashMap<PlaneResourceKey, PlaneResources>>,
 }
 
@@ -743,7 +748,7 @@ impl GpuYuvRenderer {
             sampler,
             pipelines: Mutex::new(HashMap::new()),
             overlay_pipelines: Mutex::new(HashMap::new()),
-            overlay_resource: Mutex::new(None),
+            overlay_resources: Mutex::new([None, None, None]),
             plane_resources: Mutex::new(HashMap::new()),
         })
     }
@@ -947,17 +952,17 @@ impl GpuYuvRenderer {
         config: &wgpu::SurfaceConfiguration,
         options: &RenderColorOptions,
     ) -> SurfaceDrawResult {
-        self.render_to_surface_with_options_and_overlay(frame, surface, config, options, None)
+        self.render_to_surface_with_options_and_overlay(frame, surface, config, options, &[])
     }
 
-    /// 色メタデータ・トーンマッピング設定と上端オーバーレイを同一 CommandEncoder で合成して surface へ描画する。
+    /// 色メタデータ・トーンマッピング設定と複数オーバーレイを同一 CommandEncoder で合成して surface へ描画する。
     pub fn render_to_surface_with_options_and_overlay(
         &self,
         frame: &Yuv420Frame,
         surface: &wgpu::Surface<'_>,
         config: &wgpu::SurfaceConfiguration,
         options: &RenderColorOptions,
-        overlay: Option<OverlayQuad<'_>>,
+        overlays: &[OverlayQuad<'_>],
     ) -> SurfaceDrawResult {
         if let Err(error) = frame.validate() {
             return SurfaceDrawResult::Failed(error.to_string());
@@ -981,11 +986,25 @@ impl GpuYuvRenderer {
             .create_view(&wgpu::TextureViewDescriptor::default());
         let result = self.frame_resources(frame, options).and_then(|bind_group| {
             let pipeline = self.pipeline_for_format(config.format)?;
-            let overlay_draw = if let Some(quad) = overlay {
+            let overlay_draw = if !overlays.is_empty() {
                 let ovl_pipeline = self.overlay_pipeline_for_format(config.format)?;
-                let ovl_bind_group =
-                    self.overlay_resources(quad, config.height, options.output_kind())?;
-                Some((ovl_pipeline, ovl_bind_group))
+                let mut bind_groups = Vec::with_capacity(overlays.len());
+                for &quad in overlays {
+                    if quad.width == 0 || quad.height == 0 {
+                        continue;
+                    }
+                    bind_groups.push(self.overlay_resources(
+                        quad,
+                        config.width,
+                        config.height,
+                        options.output_kind(),
+                    )?);
+                }
+                if bind_groups.is_empty() {
+                    None
+                } else {
+                    Some((ovl_pipeline, bind_groups))
+                }
             } else {
                 None
             };
@@ -1002,8 +1021,8 @@ impl GpuYuvRenderer {
                 "yuv420-surface-pass",
                 aspect_viewport(config.width, config.height, frame.display_aspect_ratio()),
             );
-            if let Some((ovl_pipeline, ovl_bind_group)) = overlay_draw.as_ref() {
-                encode_overlay_draw(&mut encoder, &view, ovl_pipeline, ovl_bind_group);
+            if let Some((ovl_pipeline, ovl_bind_groups)) = overlay_draw.as_ref() {
+                encode_overlays_draw(&mut encoder, &view, ovl_pipeline, ovl_bind_groups);
             }
             self.queue.submit([encoder.finish()]);
             drop(overlay_draw);
@@ -1024,21 +1043,22 @@ impl GpuYuvRenderer {
         self.clear_surface_inner(surface, None)
     }
 
-    /// 現在の surface texture を黒でクリアし、必要なら上端オーバーレイを合成して present する。
+    /// 現在の surface texture を黒でクリアし、必要なら複数オーバーレイを合成して present する。
     pub fn clear_surface_with_overlay(
         &self,
         surface: &wgpu::Surface<'_>,
         config: &wgpu::SurfaceConfiguration,
-        overlay: Option<OverlayQuad<'_>>,
+        overlays: &[OverlayQuad<'_>],
         output_kind: u32,
     ) -> SurfaceDrawResult {
-        self.clear_surface_inner(surface, overlay.map(|quad| (config, quad, output_kind)))
+        let overlay = (!overlays.is_empty()).then_some((config, overlays, output_kind));
+        self.clear_surface_inner(surface, overlay)
     }
 
     fn clear_surface_inner(
         &self,
         surface: &wgpu::Surface<'_>,
-        overlay: Option<(&wgpu::SurfaceConfiguration, OverlayQuad<'_>, u32)>,
+        overlay: Option<(&wgpu::SurfaceConfiguration, &[OverlayQuad<'_>], u32)>,
     ) -> SurfaceDrawResult {
         let surface_texture = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(texture)
@@ -1058,14 +1078,25 @@ impl GpuYuvRenderer {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         let overlay_draw = match overlay {
-            Some((config, quad, output_kind)) => {
+            Some((config, quads, output_kind)) => {
                 match self
                     .overlay_pipeline_for_format(config.format)
                     .and_then(|pipeline| {
-                        self.overlay_resources(quad, config.height, output_kind)
-                            .map(|bind_group| (pipeline, bind_group))
+                        let mut bind_groups = Vec::with_capacity(quads.len());
+                        for &quad in quads {
+                            if quad.width == 0 || quad.height == 0 {
+                                continue;
+                            }
+                            bind_groups.push(self.overlay_resources(
+                                quad,
+                                config.width,
+                                config.height,
+                                output_kind,
+                            )?);
+                        }
+                        Ok((!bind_groups.is_empty()).then_some((pipeline, bind_groups)))
                     }) {
-                    Ok(pair) => Some(pair),
+                    Ok(pair) => pair,
                     Err(error) => return SurfaceDrawResult::Failed(error.to_string()),
                 }
             }
@@ -1094,8 +1125,8 @@ impl GpuYuvRenderer {
                 multiview_mask: None,
             });
         }
-        if let Some((ovl_pipeline, ovl_bind_group)) = overlay_draw.as_ref() {
-            encode_overlay_draw(&mut encoder, &view, ovl_pipeline, ovl_bind_group);
+        if let Some((ovl_pipeline, ovl_bind_groups)) = overlay_draw.as_ref() {
+            encode_overlays_draw(&mut encoder, &view, ovl_pipeline, ovl_bind_groups);
         }
         self.queue.submit([encoder.finish()]);
         drop(overlay_draw);
@@ -1112,7 +1143,7 @@ impl GpuYuvRenderer {
         format: RenderTargetFormat,
         output_width: u32,
         output_height: u32,
-        overlay: Option<OverlayQuad<'_>>,
+        overlays: &[OverlayQuad<'_>],
         overlay_output_kind: u32,
     ) -> Result<(u32, u32, Vec<u8>), YtbError> {
         if let Some(f) = frame {
@@ -1180,11 +1211,26 @@ impl GpuYuvRenderer {
             });
             None
         };
-        let overlay_draw = if let Some(quad) = overlay {
+        let overlay_draw = if !overlays.is_empty() {
             let pipeline = self.overlay_pipeline_for_format(format)?;
-            let bind_group = self.overlay_resources(quad, output_height, overlay_output_kind)?;
-            encode_overlay_draw(&mut encoder, &output_view, &pipeline, &bind_group);
-            Some((pipeline, bind_group))
+            let mut bind_groups = Vec::with_capacity(overlays.len());
+            for &quad in overlays {
+                if quad.width == 0 || quad.height == 0 {
+                    continue;
+                }
+                bind_groups.push(self.overlay_resources(
+                    quad,
+                    output_width,
+                    output_height,
+                    overlay_output_kind,
+                )?);
+            }
+            if bind_groups.is_empty() {
+                None
+            } else {
+                encode_overlays_draw(&mut encoder, &output_view, &pipeline, &bind_groups);
+                Some((pipeline, bind_groups))
+            }
         } else {
             None
         };
@@ -1259,10 +1305,11 @@ impl GpuYuvRenderer {
     fn overlay_resources(
         &self,
         quad: OverlayQuad<'_>,
+        target_width: u32,
         target_height: u32,
         output_kind: u32,
     ) -> Result<wgpu::BindGroup, YtbError> {
-        if quad.width == 0 || quad.height == 0 || target_height == 0 {
+        if quad.width == 0 || quad.height == 0 || target_width == 0 || target_height == 0 {
             return Err(YtbError::InvalidInput("オーバーレイ寸法が 0 です".into()));
         }
         let expected_bytes = quad.width as usize * quad.height as usize * 4;
@@ -1271,10 +1318,11 @@ impl GpuYuvRenderer {
                 "オーバーレイ RGBA バッファ長が不足しています".into(),
             ));
         }
-        let mut slot = self
-            .overlay_resource
+        let mut slots = self
+            .overlay_resources
             .lock()
-            .expect("wgpu overlay resource poisoned");
+            .expect("wgpu overlay resources poisoned");
+        let slot = &mut slots[quad.slot as usize];
         let needs_recreate = match slot.as_ref() {
             Some(res) => res.width != quad.width || res.height != quad.height,
             None => true,
@@ -1282,20 +1330,20 @@ impl GpuYuvRenderer {
         if needs_recreate {
             let texture = create_plane_texture(
                 &self.device,
-                "titlebar-overlay-tex",
+                "overlay-quad-tex",
                 quad.width,
                 quad.height,
                 wgpu::TextureFormat::Rgba8Unorm,
             );
             let uniform_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("titlebar-overlay-uniform"),
-                size: 16,
+                label: Some("overlay-quad-uniform"),
+                size: 32,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
             let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("titlebar-overlay-bind-group"),
+                label: Some("overlay-quad-bind-group"),
                 layout: &self.overlay_bind_group_layout,
                 entries: &[
                     wgpu::BindGroupEntry {
@@ -1325,10 +1373,26 @@ impl GpuYuvRenderer {
         let res = slot
             .as_mut()
             .expect("wgpu overlay resource must be initialized");
-        let bar_height_ndc = (2.0 * (quad.height as f32 / target_height as f32)).clamp(0.0, 2.0);
-        let params = [bar_height_ndc.to_bits(), output_kind, 0, 0];
+        let rect_ndc = overlay_rect_ndc(
+            quad.x,
+            quad.y,
+            quad.width,
+            quad.height,
+            target_width,
+            target_height,
+        );
+        let params = [
+            rect_ndc[0].to_bits(),
+            rect_ndc[1].to_bits(),
+            rect_ndc[2].to_bits(),
+            rect_ndc[3].to_bits(),
+            output_kind,
+            0,
+            0,
+            0,
+        ];
         if res.last_params != Some(params) {
-            let mut bytes = [0_u8; 16];
+            let mut bytes = [0_u8; 32];
             for (idx, word) in params.iter().enumerate() {
                 bytes[idx * 4..idx * 4 + 4].copy_from_slice(&word.to_ne_bytes());
             }
@@ -1681,14 +1745,17 @@ fn encode_draw(
     pass.draw(0..3, 0..1);
 }
 
-fn encode_overlay_draw(
+fn encode_overlays_draw(
     encoder: &mut wgpu::CommandEncoder,
     output_view: &wgpu::TextureView,
     pipeline: &wgpu::RenderPipeline,
-    bind_group: &wgpu::BindGroup,
+    bind_groups: &[wgpu::BindGroup],
 ) {
+    if bind_groups.is_empty() {
+        return;
+    }
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("titlebar-overlay-pass"),
+        label: Some("overlay-quads-pass"),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
             view: output_view,
             depth_slice: None,
@@ -1704,8 +1771,10 @@ fn encode_overlay_draw(
         multiview_mask: None,
     });
     pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, bind_group, &[]);
-    pass.draw(0..6, 0..1);
+    for bind_group in bind_groups {
+        pass.set_bind_group(0, bind_group, &[]);
+        pass.draw(0..6, 0..1);
+    }
 }
 
 fn create_plane_texture(

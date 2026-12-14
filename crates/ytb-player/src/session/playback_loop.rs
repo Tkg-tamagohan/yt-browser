@@ -206,6 +206,7 @@ impl PlayerSession {
                 let mut events = Vec::new();
                 if resumed_from_pause {
                     self.window_link.set_paused(false);
+                    self.sync_window_overlay_snapshot();
                     events.extend(
                         self.observer_events(ObservableProperty::Pause, Value::Bool(false)),
                     );
@@ -447,6 +448,7 @@ impl PlayerSession {
             resumed_from_pause
         };
         self.window_link.set_paused(false);
+        self.sync_window_overlay_snapshot();
         self.window_link.notify_seek(current_pos, generation);
         self.window_link.wake();
         self.notify_state_change();
@@ -699,6 +701,7 @@ impl PlayerSession {
                 );
             }
             self.window_link.set_paused(true);
+            self.sync_window_overlay_snapshot();
             if let Some(playback) = &playback {
                 playback.set_paused(true);
             }

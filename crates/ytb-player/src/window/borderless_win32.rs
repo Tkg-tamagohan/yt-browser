@@ -10,14 +10,17 @@ use winit::window::{CursorIcon, Fullscreen, Window, WindowLevel};
 
 use crate::overlay::ResizeEdge;
 #[cfg(windows)]
-use crate::overlay::{hit_test_window, is_pos_in_window, HitZone, TITLE_BAR_HEIGHT_LOGICAL};
+use crate::overlay::{
+    compute_control_bar_layout, hit_test_window, is_pos_in_window, quantize_duration_sec,
+    quantize_position_sec, seek_ratio_at_x, ControlWidget, HitZone,
+};
 
 #[cfg(not(windows))]
 use super::geometry::should_clear_hover_after_geometry_change;
 #[cfg(windows)]
 use super::geometry::{
     apply_geometry_to_window, compute_dar_resize_rect, compute_proportional_move_position,
-    cursor_icon_for_hit,
+    cursor_icon_for_hit, OVERLAY_AUTO_HIDE_DELAY,
 };
 use super::geometry::{
     clamp_position_right_bottom, compute_size_for_reference_area, resolve_geometry_position,
@@ -371,11 +374,12 @@ impl PlayerWindowApp {
                 mode_changed,
                 self.last_cursor_logical,
                 win_size_logical,
-                self.pressed_button.is_some(),
+                self.pressed_button.is_some()
+                    || self.pressed_control.is_some()
+                    || self.active_control_drag.is_some(),
             ) {
                 self.last_cursor_logical = None;
-                self.hovered_button = None;
-                self.overlay_visible = false;
+                self.clear_overlay_state_without_repaint();
                 window.set_cursor(CursorIcon::Default);
                 self.request_overlay_repaint_if_changed();
             }
@@ -403,8 +407,15 @@ impl PlayerWindowApp {
         let in_window = is_pos_in_window(pos_logical, win_size_logical);
         self.last_cursor_logical = in_window.then_some(pos_logical);
         let state = self.link.window_control_state();
-        let in_title_bar = in_window && pos_logical.1 <= TITLE_BAR_HEIGHT_LOGICAL;
-        let want_visible = in_title_bar || self.pressed_button.is_some();
+        let snap = self.link.overlay_snapshot();
+        let position_sec = quantize_position_sec(self.current_playback_position_seconds());
+        let duration_sec = quantize_duration_sec(snap.duration);
+        let has_hour = position_sec >= 3600 || duration_sec.unwrap_or(0) >= 3600;
+        let has_active_interaction = self.pressed_button.is_some()
+            || self.pressed_control.is_some()
+            || self.active_control_drag.is_some()
+            || self.open_popover.is_some();
+        let want_visible = in_window || has_active_interaction;
         let hit = if in_window {
             hit_test_window(
                 pos_logical,
@@ -412,6 +423,8 @@ impl PlayerWindowApp {
                 want_visible,
                 state.fullscreen,
                 state.maximized,
+                snap.is_live,
+                has_hour,
             )
         } else {
             HitZone::VideoCanvas
@@ -426,6 +439,39 @@ impl PlayerWindowApp {
             HitZone::TitleBarButton(button) if in_window => Some(button),
             _ => None,
         };
+        self.hovered_control = match hit {
+            HitZone::ControlBarWidget(widget) if in_window => Some(widget),
+            _ => None,
+        };
+        self.hover_seek_preview = if in_window
+            && !snap.is_live
+            && hit == HitZone::ControlBarWidget(ControlWidget::SeekTrack)
+        {
+            snap.duration
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .and_then(|dur| {
+                    compute_control_bar_layout(win_size_logical, false, has_hour)
+                        .and_then(|l| l.widget_rect(ControlWidget::SeekTrack))
+                        .map(|track| {
+                            let ratio = seek_ratio_at_x(track, pos_logical.0);
+                            let sec = quantize_position_sec(ratio * dur);
+                            let x_px = (pos_logical.0 * scale)
+                                .round()
+                                .clamp(0.0, f64::from(inner.width))
+                                as u32;
+                            (sec, x_px)
+                        })
+                })
+        } else {
+            None
+        };
+        self.overlay_hide_deadline =
+            if !want_visible || has_active_interaction || (in_window && hit.suppresses_auto_hide())
+            {
+                None
+            } else {
+                Some(Instant::now() + OVERLAY_AUTO_HIDE_DELAY)
+            };
         self.request_overlay_repaint_if_changed();
     }
 

@@ -1,6 +1,4 @@
-#[cfg(any(windows, test))]
-use std::time::Duration;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::dpi::PhysicalPosition;
@@ -457,10 +455,21 @@ pub(super) fn cursor_icon_for_hit(hit: HitZone) -> CursorIcon {
         HitZone::Resize(ResizeEdge::East | ResizeEdge::West) => CursorIcon::EwResize,
         HitZone::Resize(ResizeEdge::NorthEast | ResizeEdge::SouthWest) => CursorIcon::NeswResize,
         HitZone::Resize(ResizeEdge::NorthWest | ResizeEdge::SouthEast) => CursorIcon::NwseResize,
-        HitZone::TitleBarButton(_) => CursorIcon::Pointer,
-        HitZone::TitleBarDrag | HitZone::VideoCanvas => CursorIcon::Default,
+        HitZone::TitleBarButton(_) | HitZone::ControlBarWidget(_) | HitZone::PopoverItem(_) => {
+            CursorIcon::Pointer
+        }
+        HitZone::TitleBarDrag
+        | HitZone::ControlBarBackground
+        | HitZone::PopoverBackground
+        | HitZone::VideoCanvas => CursorIcon::Default,
     }
 }
+
+/// 映像領域上でカーソルが静止してからオーバーレイを自動非表示にするまでの待機時間。
+pub(super) const OVERLAY_AUTO_HIDE_DELAY: Duration = Duration::from_millis(2500);
+
+/// シークバードラッグ中の連続 `SeekAbsolute` 送出を間引く最小間隔。
+pub(super) const SEEK_DRAG_THROTTLE_INTERVAL: Duration = Duration::from_millis(60);
 
 /// リサイズ時の非ブロッキング `FRAME_LATENCY_WAITABLE_OBJECT` 延期の上限時間。
 /// この上限に達したら GPU 待機へフォールバックして確実にリサイズを完了させる。
@@ -598,5 +607,55 @@ pub(super) fn merge_resize_retry_schedule(
         schedule: WindowWakeSchedule::WakeAt(retry_at),
         remaining_deadline: Some(retry_at),
         trigger_resize_redraw: false,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct OverlayHideScheduleMerge {
+    pub(super) schedule: WindowWakeSchedule,
+    pub(super) remaining_deadline: Option<Instant>,
+    pub(super) expired: bool,
+}
+
+/// フレーム／リサイズ起床スケジュール（1ms タイマー判定対象）の後段で、
+/// オーバーレイ 2.5 秒自動非表示期限を最終 `ControlFlow` へ合流する。
+/// - `hidden == true` では期限を破棄し、`frame_or_resize_schedule` を維持する（再描画要求を発行しない）。
+/// - `deadline <= now` なら `expired = true` と `remaining_deadline = None` を返し、元のスケジュールへ戻す。
+/// - `deadline > now` なら 1ms タイマーを起動しない最終 `WakeAt` を合流する。
+pub(super) fn merge_overlay_hide_schedule(
+    now: Instant,
+    hidden: bool,
+    frame_or_resize_schedule: WindowWakeSchedule,
+    hide_deadline: Option<Instant>,
+) -> OverlayHideScheduleMerge {
+    if hidden {
+        return OverlayHideScheduleMerge {
+            schedule: frame_or_resize_schedule,
+            remaining_deadline: None,
+            expired: false,
+        };
+    }
+    let Some(deadline) = hide_deadline else {
+        return OverlayHideScheduleMerge {
+            schedule: frame_or_resize_schedule,
+            remaining_deadline: None,
+            expired: false,
+        };
+    };
+    if deadline <= now {
+        return OverlayHideScheduleMerge {
+            schedule: frame_or_resize_schedule,
+            remaining_deadline: None,
+            expired: true,
+        };
+    }
+    let schedule = match frame_or_resize_schedule {
+        WindowWakeSchedule::Wait => WindowWakeSchedule::WakeAt(deadline),
+        WindowWakeSchedule::WakeAt(frame_at) => WindowWakeSchedule::WakeAt(frame_at.min(deadline)),
+    };
+    OverlayHideScheduleMerge {
+        schedule,
+        remaining_deadline: Some(deadline),
+        expired: false,
     }
 }
