@@ -61,6 +61,9 @@ impl MpvPlayer {
                 let v = value.clamp(0.0, 130.0);
                 self.set_property_ipc("volume", json!(v)).await?;
             }
+            PlayerAction::Mute { value } => {
+                self.set_property_ipc("mute", json!(value)).await?;
+            }
             PlayerAction::Speed { value } => {
                 let v = value.clamp(0.1, 16.0);
                 self.set_property_ipc("speed", json!(v)).await?;
@@ -373,6 +376,7 @@ impl MpvPlayer {
             "is-live" => st.is_live = data.as_bool().unwrap_or(false),
             "media-title" => st.media_title = data.as_str().unwrap_or_default().to_string(),
             "volume" => st.volume = data.as_f64().unwrap_or(st.volume),
+            "mute" => st.mute = data.as_bool().unwrap_or(false),
             "speed" => st.speed = data.as_f64().unwrap_or(st.speed),
             // 出力先の現在値（FR-32）。文字列プロパティ
             "audio-device" => st.audio_device = data.as_str().unwrap_or_default().to_string(),

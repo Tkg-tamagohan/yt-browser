@@ -851,11 +851,35 @@ impl AudioTrack {
     }
 }
 
+/// 字幕トラックの選択状態（mpv の `sid` プロパティ相当）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SidSelection {
+    Auto,
+    No,
+    Track(u64),
+}
+
+impl SidSelection {
+    /// CLI 引数 `--sid=` の値を解釈する（`"no"` / `"auto"` / 正整数トラック ID）。
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "no" => Some(Self::No),
+            "auto" => Some(Self::Auto),
+            _ => value
+                .parse::<u64>()
+                .ok()
+                .filter(|&id| id > 0)
+                .map(Self::Track),
+        }
+    }
+}
+
 /// 音声スレッドと IPC 制御が共有する再生制御状態。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlaybackControl {
     pub paused: bool,
     pub volume: f64,
+    pub muted: bool,
     pub stop: bool,
     pub speed: f64,
     /// 出力デバイス切替でストリームだけを再構築するための世代。
@@ -868,6 +892,7 @@ impl PlaybackControl {
         Self {
             paused,
             volume,
+            muted: false,
             stop: false,
             speed: 1.0,
             output_epoch: 0,

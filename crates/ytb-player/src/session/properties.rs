@@ -55,6 +55,7 @@ define_observable_properties! {
     Duration => "duration",
     Pause => "pause",
     Volume => "volume",
+    Mute => "mute",
     EofReached => "eof-reached",
     AudioDevice => "audio-device",
     Speed => "speed",
@@ -102,6 +103,7 @@ impl ObservableProperty {
             Self::IsLive => Some(Value::Bool(core.is_live)),
             Self::Pause => Some(Value::Bool(core.pause)),
             Self::Volume => Some(serde_json::json!(core.volume)),
+            Self::Mute => Some(Value::Bool(core.mute)),
             Self::EofReached => Some(Value::Bool(core.eof_reached)),
             Self::AudioDevice => Some(Value::String(core.audio_device.clone())),
             Self::Speed => Some(serde_json::json!(core.speed)),
@@ -354,6 +356,16 @@ impl PlayerSession {
                         }
                     })
             }
+            ObservableProperty::Mute => parse_mpv_bool(&value).map(|mute| {
+                let playback = {
+                    let mut core = self.core.lock().expect("session core poisoned");
+                    core.mute = mute;
+                    core.playback.clone()
+                };
+                if let Some(playback) = playback {
+                    playback.set_muted(mute);
+                }
+            }),
             ObservableProperty::AudioDevice => value
                 .as_str()
                 .filter(|device| !device.is_empty())
@@ -456,6 +468,7 @@ impl PlayerSession {
             return outcome(CommandResponse::invalid_parameter(request_id));
         }
         // 通知値はクランプ・正規化後の実状態から取る（speed 100→16 等）。
+        self.sync_window_overlay_snapshot();
         self.notify_state_change();
         self.window_link.wake();
         let notify_value = observable.read_value(self).unwrap_or(value);
@@ -642,6 +655,15 @@ pub(super) fn selected_subtitle_lines(
             .take(2)
             .find_map(|track| loaded_subtitle_lines(track, position, cancel))
             .unwrap_or_default(),
+    }
+}
+
+fn parse_mpv_bool(value: &Value) -> Option<bool> {
+    match value {
+        Value::Bool(flag) => Some(*flag),
+        Value::String(text) if text == "yes" => Some(true),
+        Value::String(text) if text == "no" => Some(false),
+        _ => None,
     }
 }
 

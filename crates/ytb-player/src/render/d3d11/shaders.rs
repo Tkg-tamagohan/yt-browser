@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
 };
 
-use super::super::{OverlayQuad, RenderColorOptions};
+use super::super::{overlay_rect_ndc, OverlayQuad, RenderColorOptions};
 use super::zero_copy::{D3d11ZeroCopyFrame, D3d11ZeroCopyInner};
 use super::GpuYuvRenderer;
 use crate::error::YtbError;
@@ -57,28 +57,17 @@ pub(super) struct PlaneResources {
 }
 
 impl GpuYuvRenderer {
-    pub(super) fn draw_overlay_locked(
+    pub(super) fn draw_overlays_locked(
         &self,
-        quad: OverlayQuad<'_>,
+        overlays: &[OverlayQuad<'_>],
         rtv: &ID3D11RenderTargetView,
         target_width: u32,
         target_height: u32,
         output_kind: u32,
     ) -> Result<(), YtbError> {
-        if quad.width == 0 || quad.height == 0 || target_width == 0 || target_height == 0 {
+        if overlays.is_empty() || target_width == 0 || target_height == 0 {
             return Ok(());
         }
-        let expected_bytes = quad.width as usize * quad.height as usize * 4;
-        if quad.rgba.len() < expected_bytes {
-            return Err(YtbError::InvalidInput(
-                "オーバーレイ RGBA バッファ長が不足しています".into(),
-            ));
-        }
-
-        let srv = self.upload_overlay_texture_locked(quad)?;
-        let bar_height_ndc = (2.0 * (quad.height as f32 / target_height as f32)).clamp(0.0, 2.0);
-        self.update_overlay_cb_if_changed_locked(bar_height_ndc, output_kind)?;
-
         let vp = D3D11_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
@@ -104,23 +93,54 @@ impl GpuYuvRenderer {
                 .PSSetConstantBuffers(2, Some(&[Some(self.overlay_cb.clone())]));
             self.context
                 .PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
-            self.context.PSSetShaderResources(0, Some(&[Some(srv)]));
-            self.context.Draw(6, 0);
+        }
+
+        let draw_result = (|| -> Result<(), YtbError> {
+            for &quad in overlays {
+                if quad.width == 0 || quad.height == 0 {
+                    continue;
+                }
+                let expected_bytes = quad.width as usize * quad.height as usize * 4;
+                if quad.rgba.len() < expected_bytes {
+                    return Err(YtbError::InvalidInput(
+                        "オーバーレイ RGBA バッファ長が不足しています".into(),
+                    ));
+                }
+                let srv = self.upload_overlay_texture_locked(quad)?;
+                let rect_ndc = overlay_rect_ndc(
+                    quad.x,
+                    quad.y,
+                    quad.width,
+                    quad.height,
+                    target_width,
+                    target_height,
+                );
+                self.update_overlay_cb_if_changed_locked(rect_ndc, output_kind)?;
+                unsafe {
+                    self.context.PSSetShaderResources(0, Some(&[Some(srv)]));
+                    self.context.Draw(6, 0);
+                }
+            }
+            Ok(())
+        })();
+
+        unsafe {
             self.context.PSSetShaderResources(0, Some(&[None]));
             self.context.OMSetBlendState(None, None, 0xffffffff);
             self.context.OMSetRenderTargets(None, None);
         }
-        Ok(())
+        draw_result
     }
 
     fn upload_overlay_texture_locked(
         &self,
         quad: OverlayQuad<'_>,
     ) -> Result<ID3D11ShaderResourceView, YtbError> {
-        let mut slot = self
-            .overlay_resource
+        let mut slots = self
+            .overlay_resources
             .lock()
-            .expect("d3d11 overlay resource poisoned");
+            .expect("d3d11 overlay resources poisoned");
+        let slot = &mut slots[quad.slot as usize];
         let needs_recreate = match slot.as_ref() {
             Some(res) => res.width != quad.width || res.height != quad.height,
             None => true,
@@ -158,10 +178,19 @@ impl GpuYuvRenderer {
 
     fn update_overlay_cb_if_changed_locked(
         &self,
-        bar_height_ndc: f32,
+        rect_ndc: [f32; 4],
         output_kind: u32,
     ) -> Result<(), YtbError> {
-        let data = [bar_height_ndc.to_bits(), output_kind, 0, 0];
+        let data = [
+            rect_ndc[0].to_bits(),
+            rect_ndc[1].to_bits(),
+            rect_ndc[2].to_bits(),
+            rect_ndc[3].to_bits(),
+            output_kind,
+            0,
+            0,
+            0,
+        ];
         let mut last = self
             .last_overlay_cb
             .lock()
@@ -180,7 +209,7 @@ impl GpuYuvRenderer {
                     Some(&mut mapped),
                 )
                 .map_err(|e| YtbError::Render(format!("OverlayParams Map 失敗: {e}")))?;
-            std::ptr::copy_nonoverlapping(data.as_ptr() as *const u8, mapped.pData as *mut u8, 16);
+            std::ptr::copy_nonoverlapping(data.as_ptr() as *const u8, mapped.pData as *mut u8, 32);
             self.context.Unmap(&self.overlay_cb, 0);
         }
         *last = Some(data);

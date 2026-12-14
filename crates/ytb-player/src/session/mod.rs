@@ -15,7 +15,7 @@ use crate::model::{AudioTrack, HwDecodeMode};
 use crate::protocol::CommandResponse;
 use crate::render::GpuYuvRenderer;
 use crate::subtitle::SubtitleTrack;
-use crate::window::WindowPlaybackLink;
+use crate::window::{OverlaySubTrack, WindowPlaybackLink};
 use crate::ytdl::YtdlOptions;
 
 mod ipc_dispatch;
@@ -48,28 +48,7 @@ use std::path::Path;
 #[cfg(test)]
 use std::time::Duration;
 
-/// 字幕トラックの選択状態（mpv の `sid` プロパティ相当）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SidSelection {
-    Auto,
-    No,
-    Track(u64),
-}
-
-impl SidSelection {
-    /// CLI 引数 `--sid=` の値を解釈する（`"no"` / `"auto"` / 正整数トラック ID）。
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "no" => Some(Self::No),
-            "auto" => Some(Self::Auto),
-            _ => value
-                .parse::<u64>()
-                .ok()
-                .filter(|&id| id > 0)
-                .map(Self::Track),
-        }
-    }
-}
+pub use crate::model::SidSelection;
 
 /// IPC クライアントへ配信する内部イベント。
 #[derive(Debug, Clone)]
@@ -109,6 +88,7 @@ struct SessionCore {
     title: Option<String>,
     pause: bool,
     volume: f64,
+    mute: bool,
     speed: f64,
     audio_device: String,
     eof_reached: bool,
@@ -196,7 +176,7 @@ impl PlayerSession {
             let state_notify = Arc::clone(&state_notify);
             Arc::new(move || state_notify.notify_one())
         }));
-        Arc::new(Self {
+        let session = Arc::new(Self {
             core: Mutex::new(SessionCore {
                 observers: HashMap::new(),
                 log_levels: HashMap::new(),
@@ -210,6 +190,7 @@ impl PlayerSession {
                 title: None,
                 pause: false,
                 volume,
+                mute: false,
                 speed,
                 audio_device,
                 eof_reached: false,
@@ -252,7 +233,45 @@ impl PlayerSession {
             state_notify,
             next_client_id: AtomicU64::new(1),
             ytdl_options,
-        })
+        });
+        session.sync_window_overlay_snapshot();
+        session
+    }
+
+    /// 窓スレッド用の軽量オーバーレイスナップショットを現行 `SessionCore` から同期する。
+    pub(super) fn sync_window_overlay_snapshot(&self) {
+        let (pause, duration, volume, mute, speed, is_live, sid, sub_tracks) = {
+            let core = self.core.lock().expect("session core poisoned");
+            let tracks = core
+                .subtitles
+                .iter()
+                .map(|track| OverlaySubTrack {
+                    id: track.id,
+                    language: track.language.clone(),
+                    automatic: track.automatic,
+                })
+                .collect();
+            (
+                core.pause,
+                core.duration,
+                core.volume,
+                core.mute,
+                core.speed,
+                core.is_live,
+                core.sid,
+                tracks,
+            )
+        };
+        self.window_link.update_overlay_snapshot(|snap| {
+            snap.pause = pause;
+            snap.duration = duration;
+            snap.volume = volume;
+            snap.mute = mute;
+            snap.speed = speed;
+            snap.is_live = is_live;
+            snap.sid = sid;
+            snap.sub_tracks = sub_tracks;
+        });
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<SessionEvent> {
@@ -371,9 +390,78 @@ impl PlayerSession {
         if let Some(playback) = playback {
             playback.set_volume(volume);
         }
+        self.sync_window_overlay_snapshot();
         self.emit_events(
             self.observer_events(ObservableProperty::Volume, serde_json::json!(volume)),
         );
+    }
+
+    fn set_volume_from_window_input(&self, raw_volume: f64) {
+        if !raw_volume.is_finite() {
+            return;
+        }
+        let volume = raw_volume.clamp(0.0, 130.0);
+        let (playback, unmuted) = {
+            let mut core = self.core.lock().expect("session core poisoned");
+            core.volume = volume;
+            let unmuted = if volume > 0.0 && core.mute {
+                core.mute = false;
+                true
+            } else {
+                false
+            };
+            (core.playback.clone(), unmuted)
+        };
+        if let Some(playback) = playback {
+            playback.set_volume(volume);
+            if unmuted {
+                playback.set_muted(false);
+            }
+        }
+        self.sync_window_overlay_snapshot();
+        let mut events =
+            self.observer_events(ObservableProperty::Volume, serde_json::json!(volume));
+        if unmuted {
+            events.extend(self.observer_events(ObservableProperty::Mute, Value::Bool(false)));
+        }
+        self.emit_events(events);
+    }
+
+    fn toggle_mute_from_window_input(&self) {
+        let (playback, mute) = {
+            let mut core = self.core.lock().expect("session core poisoned");
+            core.mute = !core.mute;
+            (core.playback.clone(), core.mute)
+        };
+        if let Some(playback) = playback {
+            playback.set_muted(mute);
+        }
+        self.sync_window_overlay_snapshot();
+        self.emit_events(self.observer_events(ObservableProperty::Mute, Value::Bool(mute)));
+    }
+
+    fn seek_relative_from_window_input(&self, delta: f64) {
+        if !delta.is_finite() {
+            return;
+        }
+        let target = {
+            let core = self.core.lock().expect("session core poisoned");
+            if core.is_live {
+                return;
+            }
+            let current = core
+                .playback
+                .as_ref()
+                .map(|playback| playback.position_seconds())
+                .unwrap_or_else(|| fallback_position(&core));
+            let max_sec = core
+                .duration
+                .filter(|d| d.is_finite() && *d >= 0.0)
+                .unwrap_or(f64::MAX);
+            (current + delta).clamp(0.0, max_sec)
+        };
+        let outcome = self.seek_to(target, None);
+        self.emit_events(outcome.events);
     }
 
     fn toggle_pause_from_window_input(&self) {
@@ -410,6 +498,7 @@ impl PlayerSession {
         if let Some(playback) = playback {
             playback.set_paused(pause);
         }
+        self.sync_window_overlay_snapshot();
         self.notify_state_change();
         self.window_link.wake();
         let mut events = self.observer_events(ObservableProperty::Pause, Value::Bool(pause));
@@ -438,6 +527,27 @@ impl PlayerSession {
                 }
                 crate::window::WindowInputEvent::JumpToLive => {
                     let outcome = self.jump_to_live(None);
+                    self.emit_events(outcome.events);
+                }
+                crate::window::WindowInputEvent::SeekAbsolute(seconds) => {
+                    let outcome = self.seek_to(seconds, None);
+                    self.emit_events(outcome.events);
+                }
+                crate::window::WindowInputEvent::SeekRelative(delta) => {
+                    self.seek_relative_from_window_input(delta);
+                }
+                crate::window::WindowInputEvent::SetVolume(volume) => {
+                    self.set_volume_from_window_input(volume);
+                }
+                crate::window::WindowInputEvent::ToggleMute => {
+                    self.toggle_mute_from_window_input();
+                }
+                crate::window::WindowInputEvent::SetSpeed(speed) => {
+                    let outcome = self.set_property("speed", serde_json::json!(speed), None);
+                    self.emit_events(outcome.events);
+                }
+                crate::window::WindowInputEvent::SetSid(sid) => {
+                    let outcome = self.set_property("sid", properties::sid_json(sid), None);
                     self.emit_events(outcome.events);
                 }
             }

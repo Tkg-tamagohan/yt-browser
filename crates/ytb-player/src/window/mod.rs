@@ -11,7 +11,10 @@ use winit::window::{Window, WindowId};
 use crate::error::YtbError;
 use crate::model::{due_frame_tolerance, TimedYuv420Frame};
 use crate::overlay::{
-    title_bar_height_px, TitleBarButton, TitleBarOverlayCache, TitleBarVisualKey,
+    compute_control_bar_layout, control_bar_height_px, quantize_duration_sec,
+    quantize_position_sec, quantize_seek_fill_px, quantize_speed_centi, quantize_volume_percent,
+    title_bar_height_px, ControlBarOverlayCache, ControlBarVisualKey, ControlWidget,
+    OverlayFrameVisualKeys, PopoverKind, TitleBarButton, TitleBarOverlayCache, TitleBarVisualKey,
 };
 #[cfg(windows)]
 use crate::render::D3d11WindowSurface;
@@ -30,8 +33,9 @@ pub use geometry::{
 };
 pub use input::RightClickPauseTracker;
 pub use link::{
-    parse_geometry, GeometryParseError, GeometrySpec, RendererReadyState, WindowControlState,
-    WindowInputEvent, WindowPlaybackLink, WindowPropertyValue,
+    parse_geometry, GeometryParseError, GeometrySpec, OverlaySubTrack, RendererReadyState,
+    WindowControlState, WindowInputEvent, WindowOverlaySnapshot, WindowPlaybackLink,
+    WindowPropertyValue,
 };
 
 #[cfg(windows)]
@@ -39,7 +43,11 @@ use borderless_win32::ActiveWindowDrag;
 use borderless_win32::PlaybackTimerResolution;
 #[cfg(windows)]
 use geometry::DragCoalescer;
-use geometry::{merge_resize_retry_schedule, sanitize_dar, sanitize_scale, WindowWakeSchedule};
+use geometry::{
+    merge_overlay_hide_schedule, merge_resize_retry_schedule, sanitize_dar, sanitize_scale,
+    WindowWakeSchedule,
+};
+use input::ActiveControlDrag;
 
 #[cfg(test)]
 use crate::overlay::{HitZone, ResizeEdge};
@@ -47,11 +55,12 @@ use crate::overlay::{HitZone, ResizeEdge};
 use geometry::DragCoalescer;
 #[cfg(test)]
 use geometry::{
-    decide_non_windows_resize_action, decide_resize_waitable_step, resolve_preferred_monitor,
-    should_apply_window_level, should_clear_hover_after_geometry_change,
+    cursor_icon_for_hit, decide_non_windows_resize_action, decide_resize_waitable_step,
+    resolve_preferred_monitor, should_apply_window_level, should_clear_hover_after_geometry_change,
     should_reapply_topmost_on_fullscreen_exit, should_skip_redundant_present,
-    NonWindowsResizeAction, ResizeRetryScheduleMerge, ResizeWaitableDecision,
-    RESIZE_RETRY_INTERVAL, RESIZE_WAITABLE_FALLBACK_MAX,
+    NonWindowsResizeAction, OverlayHideScheduleMerge, ResizeRetryScheduleMerge,
+    ResizeWaitableDecision, OVERLAY_AUTO_HIDE_DELAY, RESIZE_RETRY_INTERVAL,
+    RESIZE_WAITABLE_FALLBACK_MAX,
 };
 #[cfg(test)]
 use input::{mouse_wheel_volume_ticks, unmodified_frame_step_key};
@@ -103,12 +112,20 @@ struct PlayerWindowApp {
     scheduled_frame_redraw: bool,
     force_repaint: bool,
     overlay_cache: TitleBarOverlayCache,
+    control_bar_cache: ControlBarOverlayCache,
     overlay_visible: bool,
+    overlay_hide_deadline: Option<Instant>,
+    open_popover: Option<PopoverKind>,
     hovered_button: Option<TitleBarButton>,
     pressed_button: Option<TitleBarButton>,
+    hovered_control: Option<ControlWidget>,
+    pressed_control: Option<ControlWidget>,
+    active_control_drag: Option<ActiveControlDrag>,
+    hover_seek_preview: Option<(u64, u32)>,
     last_cursor_logical: Option<(f64, f64)>,
     last_drawn_overlay_visible: bool,
-    last_drawn_visual_key: Option<TitleBarVisualKey>,
+    last_drawn_visual_keys: OverlayFrameVisualKeys,
+    last_seen_overlay_snapshot_revision: u64,
     right_click_tracker: RightClickPauseTracker,
     reference_area_px: f64,
     last_scale_factor: f64,
@@ -165,12 +182,20 @@ impl PlayerWindowApp {
             scheduled_frame_redraw: false,
             force_repaint: false,
             overlay_cache: TitleBarOverlayCache::new(),
+            control_bar_cache: ControlBarOverlayCache::new(),
             overlay_visible: false,
+            overlay_hide_deadline: None,
+            open_popover: None,
             hovered_button: None,
             pressed_button: None,
+            hovered_control: None,
+            pressed_control: None,
+            active_control_drag: None,
+            hover_seek_preview: None,
             last_cursor_logical: None,
             last_drawn_overlay_visible: false,
-            last_drawn_visual_key: None,
+            last_drawn_visual_keys: OverlayFrameVisualKeys::default(),
+            last_seen_overlay_snapshot_revision: 0,
             right_click_tracker: RightClickPauseTracker::default(),
             reference_area_px: 480.0 * 270.0,
             last_scale_factor: 1.0,
@@ -232,45 +257,134 @@ impl PlayerWindowApp {
         }
     }
 
-    fn build_title_bar_visual_key(
+    fn current_playback_position_seconds(&self) -> f64 {
+        if let Some(ActiveControlDrag::Seek {
+            preview_seconds, ..
+        }) = self.active_control_drag
+        {
+            return preview_seconds;
+        }
+        let (_, audio, _) = self.link.playback();
+        audio
+            .as_ref()
+            .map(|playback| playback.pacing_position_seconds())
+            .unwrap_or_else(|| self.link.fallback_seconds())
+    }
+
+    fn build_overlay_visual_keys(
         &self,
         surface_width: u32,
         surface_height: u32,
-    ) -> Option<TitleBarVisualKey> {
+    ) -> OverlayFrameVisualKeys {
         if !self.overlay_visible || surface_width == 0 || surface_height == 0 {
-            return None;
+            return OverlayFrameVisualKeys::default();
         }
         let scale = self
             .window
             .as_ref()
             .map(|w| sanitize_scale(w.scale_factor()))
             .unwrap_or_else(|| sanitize_scale(self.last_scale_factor));
-        let bar_height_px = title_bar_height_px(scale, surface_height);
-        if bar_height_px == 0 {
-            return None;
-        }
+        let scale_milli = (scale * 1000.0).round().max(250.0) as u32;
         let state = self.link.window_control_state();
-        Some(TitleBarVisualKey {
-            surface_width,
-            bar_height_px,
-            scale_milli: (scale * 1000.0).round().max(250.0) as u32,
-            title: self.effective_title(),
-            ontop: state.ontop,
-            fullscreen: state.fullscreen,
-            hovered_button: self.hovered_button,
-            pressed_button: self.pressed_button,
-        })
+        let top_height_px = title_bar_height_px(scale, surface_height);
+        let title_bar = if top_height_px > 0 {
+            Some(TitleBarVisualKey {
+                surface_width,
+                bar_height_px: top_height_px,
+                scale_milli,
+                title: self.effective_title(),
+                ontop: state.ontop,
+                hovered_button: self.hovered_button,
+                pressed_button: self.pressed_button,
+            })
+        } else {
+            None
+        };
+
+        let logical_w = f64::from(surface_width) / scale;
+        let logical_h = f64::from(surface_height) / scale;
+        let snap = self.link.overlay_snapshot();
+        let position = self.current_playback_position_seconds();
+        let position_sec = quantize_position_sec(position);
+        let duration_sec = quantize_duration_sec(snap.duration);
+        let has_hour = position_sec >= 3600 || duration_sec.unwrap_or(0) >= 3600;
+        let bottom_height_px = control_bar_height_px(scale, surface_height);
+        let control_layout =
+            compute_control_bar_layout((logical_w, logical_h), snap.is_live, has_hour);
+        let control_bar = if bottom_height_px > 0 && control_layout.is_some() {
+            let track_width_px = control_layout
+                .as_ref()
+                .and_then(|l| l.seek_track_rect)
+                .map(|r| r.width * scale)
+                .unwrap_or(0.0);
+            let seek_fill_px = if snap.is_live {
+                0
+            } else {
+                quantize_seek_fill_px(position, snap.duration, track_width_px)
+            };
+            let (hover_preview_sec, hover_x_px) = if snap.is_live {
+                (None, None)
+            } else if let Some((sec, x_px)) = self.hover_seek_preview {
+                (Some(sec), Some(x_px))
+            } else {
+                (None, None)
+            };
+            Some(ControlBarVisualKey {
+                surface_width,
+                surface_height,
+                bar_height_px: bottom_height_px,
+                scale_milli,
+                paused: snap.pause,
+                is_live: snap.is_live,
+                position_sec,
+                duration_sec,
+                seek_fill_px,
+                hover_preview_sec,
+                hover_x_px,
+                volume_percent: quantize_volume_percent(snap.volume),
+                muted: snap.mute,
+                speed_centi: quantize_speed_centi(snap.speed),
+                fullscreen: state.fullscreen,
+                hovered_widget: self.hovered_control,
+                pressed_widget: self.pressed_control,
+                seeking: matches!(
+                    self.active_control_drag,
+                    Some(ActiveControlDrag::Seek { .. })
+                ),
+            })
+        } else {
+            None
+        };
+
+        OverlayFrameVisualKeys {
+            title_bar,
+            control_bar,
+        }
+    }
+
+    /// 最小化・非表示・フォーカス喪失時にオーバーレイ状態をクリアする（再描画要求は発行しない）。
+    fn clear_overlay_state_without_repaint(&mut self) {
+        self.overlay_visible = false;
+        self.overlay_hide_deadline = None;
+        self.open_popover = None;
+        self.hovered_button = None;
+        self.pressed_button = None;
+        self.hovered_control = None;
+        self.pressed_control = None;
+        self.active_control_drag = None;
+        self.hover_seek_preview = None;
     }
 
     /// 一時停止中を含む M5 アイドル起床率 0.0 回/分を保つため、
-    /// `overlay_visible` または `TitleBarVisualKey` が前回描画から実際に変化したときのみ
+    /// `overlay_visible` または `OverlayFrameVisualKeys` が前回描画から実際に変化したときのみ
     /// `!self.is_window_hidden()` ガード付きで `request_redraw()` を発行する。
     fn request_overlay_repaint_if_changed(&mut self) {
-        let desired_key = self
+        let desired_keys = self
             .surface_dimensions()
-            .and_then(|(w, h)| self.build_title_bar_visual_key(w, h));
+            .map(|(w, h)| self.build_overlay_visual_keys(w, h))
+            .unwrap_or_default();
         let changed = self.overlay_visible != self.last_drawn_overlay_visible
-            || desired_key.as_ref() != self.last_drawn_visual_key.as_ref();
+            || desired_keys != self.last_drawn_visual_keys;
         if !changed {
             return;
         }
@@ -380,10 +494,8 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
             WindowEvent::Focused(false) => {
                 self.end_active_drag(false);
                 self.release_button_capture();
-                self.pressed_button = None;
-                self.hovered_button = None;
                 self.right_click_tracker.cancel();
-                self.overlay_visible = false;
+                self.clear_overlay_state_without_repaint();
                 self.request_overlay_repaint_if_changed();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -432,6 +544,18 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
             .map(|playback| playback.pacing_position_seconds())
             .unwrap_or_else(|| self.link.fallback_seconds());
         let hidden = self.is_window_hidden();
+        if hidden && (self.overlay_visible || self.overlay_hide_deadline.is_some()) {
+            // 非表示（最小化・幅高 0）時は再描画要求を発行せずオーバーレイ状態だけ破棄する。
+            self.release_button_capture();
+            self.clear_overlay_state_without_repaint();
+        }
+        let snapshot_rev = self.link.overlay_snapshot_revision();
+        if snapshot_rev != self.last_seen_overlay_snapshot_revision {
+            self.last_seen_overlay_snapshot_revision = snapshot_rev;
+            if !hidden && self.overlay_visible {
+                self.request_overlay_repaint_if_changed();
+            }
+        }
         let mut step_pending = video.as_ref().is_some_and(|video| video.has_step_frame());
         if hidden && (playing || step_pending) {
             if let Some(video) = video.as_ref() {
@@ -476,14 +600,27 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
                 redraw_requested = true;
             }
         }
-        let schedule = merged.schedule;
+        let frame_or_resize_schedule = merged.schedule;
         // 実際に次フレーム起床またはリトライ再描画が必要な間だけ 1ms タイマーを有効化し、
-        // 一時停止・空キュー・--keep-open=no の EOF 待機では完了直後に即時解除する。
-        self.timer_resolution
-            .set_playing(matches!(schedule, WindowWakeSchedule::WakeAt(_)) || redraw_requested);
-        match schedule {
-            WindowWakeSchedule::Wait => event_loop.set_control_flow(ControlFlow::Wait),
-            WindowWakeSchedule::WakeAt(deadline) => {
+        // 2.5 秒のオーバーレイ自動非表示待機では timeBeginPeriod(1) を有効化しない。
+        self.timer_resolution.set_playing(
+            matches!(frame_or_resize_schedule, WindowWakeSchedule::WakeAt(_)) || redraw_requested,
+        );
+        let hide_merge = merge_overlay_hide_schedule(
+            now,
+            hidden,
+            frame_or_resize_schedule,
+            self.overlay_hide_deadline,
+        );
+        self.overlay_hide_deadline = hide_merge.remaining_deadline;
+        if hide_merge.expired {
+            self.clear_overlay_state_without_repaint();
+            self.request_overlay_repaint_if_changed();
+        }
+        let final_schedule = hide_merge.schedule;
+        match (frame_or_resize_schedule, final_schedule) {
+            (_, WindowWakeSchedule::Wait) => event_loop.set_control_flow(ControlFlow::Wait),
+            (WindowWakeSchedule::WakeAt(_), WindowWakeSchedule::WakeAt(deadline)) => {
                 let now = Instant::now();
                 if deadline <= now {
                     if hidden {
@@ -501,6 +638,17 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
                     }
                 } else {
                     event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+                }
+            }
+            (WindowWakeSchedule::Wait, WindowWakeSchedule::WakeAt(hide_at)) => {
+                let now = Instant::now();
+                if hide_at <= now {
+                    self.overlay_hide_deadline = None;
+                    self.clear_overlay_state_without_repaint();
+                    self.request_overlay_repaint_if_changed();
+                    event_loop.set_control_flow(ControlFlow::Wait);
+                } else {
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(hide_at));
                 }
             }
         }

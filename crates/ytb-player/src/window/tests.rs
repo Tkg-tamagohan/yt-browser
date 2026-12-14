@@ -902,3 +902,95 @@ fn p12_wait_001_nonblocking_waitable_decision_and_retry_schedule_merge() {
         }
     );
 }
+
+#[test]
+fn overlay_auto_hide_schedule_separates_1ms_timer_and_converges_to_wait() {
+    let t0 = Instant::now();
+    let hide_at = t0 + OVERLAY_AUTO_HIDE_DELAY;
+
+    // 1) 一時停止中（frame_or_resize == Wait）に 2.5s 後の自動非表示を設定:
+    //    最終スケジュールは WakeAt(hide_at) になるが、frame_or_resize は Wait のまま（1ms タイマー非起動）
+    let frame_schedule = WindowWakeSchedule::Wait;
+    let m1 = merge_overlay_hide_schedule(t0, false, frame_schedule, Some(hide_at));
+    assert_eq!(
+        m1,
+        OverlayHideScheduleMerge {
+            schedule: WindowWakeSchedule::WakeAt(hide_at),
+            remaining_deadline: Some(hide_at),
+            expired: false,
+        }
+    );
+
+    // 2) 2.5s 期限到達: expired = true、残期限 None、一時停止中なら即 Wait へ収束（M5 0.0 回/分維持）
+    let m2 = merge_overlay_hide_schedule(hide_at, false, frame_schedule, Some(hide_at));
+    assert_eq!(
+        m2,
+        OverlayHideScheduleMerge {
+            schedule: WindowWakeSchedule::Wait,
+            remaining_deadline: None,
+            expired: true,
+        }
+    );
+
+    // 3) バー上ホバー・ドラッグ中は hide_deadline == None のため即 Wait
+    let m3 = merge_overlay_hide_schedule(t0, false, WindowWakeSchedule::Wait, None);
+    assert_eq!(
+        m3,
+        OverlayHideScheduleMerge {
+            schedule: WindowWakeSchedule::Wait,
+            remaining_deadline: None,
+            expired: false,
+        }
+    );
+
+    // 4) 再生中（+16ms 次フレーム）と 2.5s 非表示期限の合流は早い方（+16ms）を採る
+    let next_frame = t0 + Duration::from_millis(16);
+    let m4 = merge_overlay_hide_schedule(
+        t0,
+        false,
+        WindowWakeSchedule::WakeAt(next_frame),
+        Some(hide_at),
+    );
+    assert_eq!(
+        m4,
+        OverlayHideScheduleMerge {
+            schedule: WindowWakeSchedule::WakeAt(next_frame),
+            remaining_deadline: Some(hide_at),
+            expired: false,
+        }
+    );
+
+    // 5) hidden == true（最小化・幅高 0）時は期限破棄かつ expired == false（再描画要求を発行しない）
+    let m5 = merge_overlay_hide_schedule(hide_at, true, WindowWakeSchedule::Wait, Some(hide_at));
+    assert_eq!(
+        m5,
+        OverlayHideScheduleMerge {
+            schedule: WindowWakeSchedule::Wait,
+            remaining_deadline: None,
+            expired: false,
+        }
+    );
+
+    // 6) カーソルアイコンと右クリック一時停止抑止（下部コントロールバー領域）
+    assert_eq!(
+        cursor_icon_for_hit(HitZone::ControlBarWidget(ControlWidget::PlayPause)),
+        winit::window::CursorIcon::Pointer
+    );
+    assert_eq!(
+        cursor_icon_for_hit(HitZone::ControlBarBackground),
+        winit::window::CursorIcon::Default
+    );
+    let mut rclick = RightClickPauseTracker::default();
+    rclick.on_press(HitZone::ControlBarBackground, (240.0, 240.0), false);
+    assert!(!rclick.on_release(HitZone::ControlBarBackground, (240.0, 240.0), false));
+    rclick.on_press(
+        HitZone::ControlBarWidget(ControlWidget::Mute),
+        (48.0, 240.0),
+        false,
+    );
+    assert!(!rclick.on_release(
+        HitZone::ControlBarWidget(ControlWidget::Mute),
+        (48.0, 240.0),
+        false,
+    ));
+}

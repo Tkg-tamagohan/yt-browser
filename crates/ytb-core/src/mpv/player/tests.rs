@@ -993,6 +993,7 @@ fn respawn_restore_properties_includes_fullscreen_only_when_active() {
         fps: 30.0,
         state: crate::model::PlayStatus::Playing,
         volume: 80.0,
+        mute: false,
         speed: 1.25,
         media_title: "title".to_string(),
         format: "best".to_string(),
@@ -2162,6 +2163,7 @@ fn issue_428_respawn_restore_properties_and_sid_arg_restore_all_valid_sids() {
         fps: 30.0,
         state: crate::model::PlayStatus::Playing,
         volume: 80.0,
+        mute: false,
         speed: 1.0,
         media_title: "title".to_string(),
         format: "best".to_string(),
@@ -2486,6 +2488,68 @@ async fn jtl_core_04_eof_reached_false_after_ended_restores_playing_state_for_li
     player.apply_property("pause", json!(false));
     player.apply_property("eof-reached", json!(false));
     assert_eq!(player.snapshot().state, PlayStatus::Playing);
+
+    player.abort_pump().await;
+    drop(push_tx);
+    server_handle.abort();
+}
+
+/// Issue #454: `mute` の双方向同期（`OBSERVED_PROPERTIES` 一意性、`PlayerState.mute` serde 既定値、
+/// `apply_property("mute", ...)`、`PlayerAction::Mute` の IPC 送信）を検証する。
+#[tokio::test]
+async fn issue_454_mute_observed_property_apply_and_control_sync() {
+    use crate::model::PlayerAction;
+
+    // 1. 両バックエンドの監視一覧に (15, "mute") が重複なく含まれること
+    for backend in [super::PlayerBackend::YtbPlayer, super::PlayerBackend::Mpv] {
+        let props = super::observed_properties_for_backend(backend);
+        let mut ids = std::collections::HashSet::new();
+        for (id, _) in &props {
+            assert!(ids.insert(*id), "監視 ID {id} が重複している");
+        }
+        assert!(props.contains(&(15, "mute")));
+    }
+
+    // 2. mute 欠落 JSON のデシリアライズ既定値が false であること
+    let legacy_json = json!({
+        "instanceId": 1,
+        "videoId": "VID_LEGACY",
+        "pause": false,
+        "position": 0.0,
+        "duration": 60.0,
+        "fps": 30.0,
+        "state": "playing",
+        "volume": 100.0,
+        "speed": 1.0,
+        "mediaTitle": "Legacy",
+        "format": "best",
+        "audioDevice": "auto",
+        "subTracks": [],
+        "sid": "no"
+    });
+    let deserialized: crate::model::PlayerState = serde_json::from_value(legacy_json).unwrap();
+    assert!(!deserialized.mute);
+
+    // 3. apply_property("mute", ...) と PlayerAction::Mute { value } の IPC 送出
+    let (ipc, ev_rx, received, push_tx, server_handle) =
+        spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+    let player =
+        super::MpvPlayer::new_for_ipc_test(super::PlayerBackend::YtbPlayer, ipc, ev_rx, None, None)
+            .await;
+
+    assert!(!player.snapshot().mute);
+    player.apply_property("mute", json!(true));
+    assert!(player.snapshot().mute);
+    player.apply_property("mute", json!(false));
+    assert!(!player.snapshot().mute);
+
+    received.lock().unwrap().clear();
+    player
+        .control(&PlayerAction::Mute { value: true })
+        .await
+        .unwrap();
+    let cmds = received.lock().unwrap().clone();
+    assert_eq!(cmds, vec![json!(["set_property", "mute", true])]);
 
     player.abort_pump().await;
     drop(push_tx);

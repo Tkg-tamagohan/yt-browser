@@ -64,6 +64,8 @@ pub struct PlayerState {
     pub fps: f64,
     pub state: PlayStatus,
     pub volume: f64,
+    #[serde(default)]
+    pub mute: bool,
     pub speed: f64,
     pub media_title: String,
     /// 現在適用中の画質式（`ytdl-format`）。起動時解決値または Quality 変更後の値。
@@ -144,6 +146,8 @@ pub enum PlayerAction {
     Seek { seconds: f64 },
     /// 音量の絶対設定（mpv 仕様に合わせ 0-130）。
     Volume { value: f64 },
+    /// ミュート状態の設定（mpv `mute` プロパティ）。
+    Mute { value: bool },
     /// 再生速度の絶対設定。
     Speed { value: f64 },
     /// 画質式（`ytdl-format`）の変更。変更後は現在位置を保持してリロードする。

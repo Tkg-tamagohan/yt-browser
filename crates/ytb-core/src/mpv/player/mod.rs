@@ -84,6 +84,8 @@ const OBSERVED_PROPERTIES: &[(u64, &str)] = &[
     // フルスクリーン状態（FR-103、仕様決定 EJ）。フルスクリーン中の
     // geometry 再適用抑止と連続再生・respawn 時の維持・復元に使う
     (13, "fullscreen"),
+    // ミュート状態（Issue #454）。同梱 ytb-player と外部 mpv 共通の標準プロパティ
+    (15, "mute"),
 ];
 
 /// 同梱 `ytb-player` 専用の監視プロパティ。

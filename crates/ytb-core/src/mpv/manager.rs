@@ -1041,6 +1041,7 @@ mod tests {
                 PlayStatus::Playing
             },
             volume: vol,
+            mute: false,
             speed: 1.0,
             media_title: "Test".to_string(),
             format: "best".to_string(),
@@ -1127,6 +1128,7 @@ mod tests {
             fps: 30.0,
             state: PlayStatus::Ended,
             volume: 100.0,
+            mute: false,
             speed: 1.0,
             media_title: "EOF Video".to_string(),
             format: "best".to_string(),

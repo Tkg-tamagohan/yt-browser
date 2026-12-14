@@ -14,7 +14,9 @@ use crate::hdr::{select_hdr_surface, HdrSurfaceOutput, RenderTargetFormat, Surfa
 use crate::hdr::{SurfaceCapabilitiesInfo, SurfaceFormatCapability};
 #[cfg(not(windows))]
 use crate::render::surface_output_kind;
-use crate::render::{GpuYuvRenderer, OverlayQuad, RenderColorOptions, SurfaceDrawResult};
+use crate::render::{
+    GpuYuvRenderer, OverlayQuad, OverlaySlot, RenderColorOptions, SurfaceDrawResult,
+};
 
 #[cfg(windows)]
 use super::geometry::{decide_resize_waitable_step, ResizeWaitableDecision};
@@ -238,18 +240,43 @@ impl PlayerWindowApp {
     }
 
     pub(super) fn clear_surface_once(&mut self, sync_interval: u32) {
-        let visual_key = self
-            .surface_dimensions()
-            .and_then(|(w, h)| self.build_title_bar_visual_key(w, h));
-        let rendered_key = visual_key.clone();
-        let overlay = visual_key
+        let dims = self.surface_dimensions();
+        let visual_keys = dims
+            .map(|(w, h)| self.build_overlay_visual_keys(w, h))
+            .unwrap_or_default();
+        let rendered_keys = visual_keys.clone();
+        let surface_height = dims.map(|(_, h)| h).unwrap_or(0);
+        let top_overlay = visual_keys
+            .title_bar
             .and_then(|key| self.overlay_cache.ensure_rendered(key))
             .map(|r| OverlayQuad {
+                slot: OverlaySlot::TopBar,
+                x: 0,
+                y: 0,
                 width: r.width,
                 height: r.height,
                 rgba: r.rgba,
                 revision: r.revision,
             });
+        let bottom_overlay = visual_keys
+            .control_bar
+            .and_then(|key| self.control_bar_cache.ensure_rendered(key))
+            .map(|r| OverlayQuad {
+                slot: OverlaySlot::BottomBar,
+                x: 0,
+                y: surface_height.saturating_sub(r.height) as i32,
+                width: r.width,
+                height: r.height,
+                rgba: r.rgba,
+                revision: r.revision,
+            });
+        let mut overlays = Vec::with_capacity(2);
+        if let Some(quad) = top_overlay {
+            overlays.push(quad);
+        }
+        if let Some(quad) = bottom_overlay {
+            overlays.push(quad);
+        }
         let result = {
             #[cfg(windows)]
             {
@@ -258,7 +285,7 @@ impl PlayerWindowApp {
                 else {
                     return;
                 };
-                renderer.clear_surface_with_overlay_and_sync(surface, overlay, sync_interval)
+                renderer.clear_surface_with_overlay_and_sync(surface, &overlays, sync_interval)
             }
             #[cfg(not(windows))]
             {
@@ -275,12 +302,13 @@ impl PlayerWindowApp {
                         .unwrap_or(RenderTargetFormat::Bgra8Unorm),
                     wgpu_color_space_to_kind(config.color_space),
                 );
-                renderer.clear_surface_with_overlay(surface, config, overlay, output_kind)
+                renderer.clear_surface_with_overlay(surface, config, &overlays, output_kind)
             }
         };
         if matches!(result, SurfaceDrawResult::Presented) {
-            self.last_drawn_overlay_visible = rendered_key.is_some();
-            self.last_drawn_visual_key = rendered_key;
+            self.last_drawn_overlay_visible =
+                rendered_keys.title_bar.is_some() || rendered_keys.control_bar.is_some();
+            self.last_drawn_visual_keys = rendered_keys;
         }
         self.handle_clear_result(result);
     }
@@ -439,18 +467,43 @@ impl PlayerWindowApp {
         options: &RenderColorOptions,
         sync_interval: u32,
     ) -> SurfaceDrawResult {
-        let visual_key = self
-            .surface_dimensions()
-            .and_then(|(w, h)| self.build_title_bar_visual_key(w, h));
-        let rendered_key = visual_key.clone();
-        let overlay = visual_key
+        let dims = self.surface_dimensions();
+        let visual_keys = dims
+            .map(|(w, h)| self.build_overlay_visual_keys(w, h))
+            .unwrap_or_default();
+        let rendered_keys = visual_keys.clone();
+        let surface_height = dims.map(|(_, h)| h).unwrap_or(0);
+        let top_overlay = visual_keys
+            .title_bar
             .and_then(|key| self.overlay_cache.ensure_rendered(key))
             .map(|r| OverlayQuad {
+                slot: OverlaySlot::TopBar,
+                x: 0,
+                y: 0,
                 width: r.width,
                 height: r.height,
                 rgba: r.rgba,
                 revision: r.revision,
             });
+        let bottom_overlay = visual_keys
+            .control_bar
+            .and_then(|key| self.control_bar_cache.ensure_rendered(key))
+            .map(|r| OverlayQuad {
+                slot: OverlaySlot::BottomBar,
+                x: 0,
+                y: surface_height.saturating_sub(r.height) as i32,
+                width: r.width,
+                height: r.height,
+                rgba: r.rgba,
+                revision: r.revision,
+            });
+        let mut overlays = Vec::with_capacity(2);
+        if let Some(quad) = top_overlay {
+            overlays.push(quad);
+        }
+        if let Some(quad) = bottom_overlay {
+            overlays.push(quad);
+        }
         let result = {
             #[cfg(windows)]
             {
@@ -463,7 +516,7 @@ impl PlayerWindowApp {
                     surface,
                     frame,
                     options,
-                    overlay,
+                    &overlays,
                     sync_interval,
                 )
             }
@@ -478,13 +531,14 @@ impl PlayerWindowApp {
                     return SurfaceDrawResult::Skipped;
                 };
                 renderer.render_to_surface_with_options_and_overlay(
-                    frame, surface, config, options, overlay,
+                    frame, surface, config, options, &overlays,
                 )
             }
         };
         if matches!(result, SurfaceDrawResult::Presented) {
-            self.last_drawn_overlay_visible = rendered_key.is_some();
-            self.last_drawn_visual_key = rendered_key;
+            self.last_drawn_overlay_visible =
+                rendered_keys.title_bar.is_some() || rendered_keys.control_bar.is_some();
+            self.last_drawn_visual_keys = rendered_keys;
         }
         result
     }
