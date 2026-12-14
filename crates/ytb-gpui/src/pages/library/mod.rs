@@ -282,7 +282,6 @@ pub fn render_library_page(
                 .py_2()
                 .text_sm()
                 .whitespace_nowrap()
-                .cursor_pointer()
                 .when(active, |el| {
                     el.rounded_t_md()
                         .bg(theme.bg_hover)
@@ -293,6 +292,7 @@ pub fn render_library_page(
                     el.text_color(theme.fg_muted)
                         .hover(move |s| s.text_color(theme.fg))
                 })
+                .active(move |s| s.bg(theme.bg_active))
                 .on_click(move |_, win, cx| on_tab(tab, win, cx))
                 .child(t(lang, tab.label_key()).to_string())
                 .when(active, |el| {

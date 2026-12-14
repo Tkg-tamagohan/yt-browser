@@ -36,7 +36,7 @@ pub fn dropdown_trigger_button(
 ) -> impl IntoElement {
     let border = if open { theme.accent } else { theme.border };
     let bg = if open {
-        theme.bg_highlight
+        theme.bg_selected
     } else {
         theme.bg_button
     };
@@ -57,8 +57,8 @@ pub fn dropdown_trigger_button(
         .bg(bg)
         .text_xs()
         .text_color(fg)
-        .cursor_pointer()
         .hover(move |s| s.bg(theme.bg_hover))
+        .active(move |s| s.bg(theme.bg_active))
         .on_mouse_down(MouseButton::Left, move |ev, win, cx| {
             cx.stop_propagation();
             on_toggle(
@@ -123,9 +123,8 @@ pub fn render_dropdown_overlay(
                 .py_1()
                 .rounded_sm()
                 .text_xs()
-                .cursor_pointer()
                 .bg(if selected {
-                    theme.bg_highlight
+                    theme.bg_selected
                 } else {
                     theme.bg_panel
                 })
@@ -135,6 +134,7 @@ pub fn render_dropdown_overlay(
                     theme.fg
                 })
                 .hover(move |s| s.bg(theme.bg_hover))
+                .active(move |s| s.bg(theme.bg_active))
                 .on_click(on_select)
                 .flex()
                 .items_center()

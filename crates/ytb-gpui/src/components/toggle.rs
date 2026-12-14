@@ -47,6 +47,9 @@ pub fn toggle(
     if disabled {
         row.opacity(0.45)
     } else {
-        row.cursor_pointer().on_click(on_toggle)
+        row.rounded_sm()
+            .hover(move |s| s.bg(theme.bg_hover))
+            .active(move |s| s.bg(theme.bg_active))
+            .on_click(on_toggle)
     }
 }
