@@ -15,7 +15,7 @@ use crate::logic::library::{
 use crate::logic::overlays::{select_escape_close_target, EscapeCloseTarget, EscapeOverlayState};
 use crate::logic::playlist::video_ref_from_playlist_entry;
 use crate::logic::queue::QueuePanelSideTab;
-use crate::logic::settings::{filter_section_ids, SettingsSectionId};
+use crate::logic::settings::{filter_section_ids_with_category, SettingsSectionId};
 use crate::logic::shortcuts::{
     can_dispatch_shortcut, has_any_focused_text_input_handle, has_visible_focused_text_input,
     is_bookmark_label_input_visible, is_library_tab_input_visible,
@@ -168,14 +168,23 @@ impl ShellView {
         }
     }
 
+    /// `/settings` 表示中のみ、現在のカテゴリと検索クエリに一致する可視セクション集合を返す。
+    fn settings_visible_sections(&self) -> Option<BTreeSet<SettingsSectionId>> {
+        if self.active_tab == NavTab::Settings {
+            Some(filter_section_ids_with_category(
+                self.settings.active_category,
+                &self.settings.filter_query,
+                self.lang,
+            ))
+        } else {
+            None
+        }
+    }
+
     /// 全 29 `TextInput`（直接管理 13 スロット + `/settings` 16 スロット）と可視条件の組を
     /// 1 箇所から列挙する単一レジストリ。
     fn visit_text_inputs(&self, mut f: impl FnMut(TextInputSlotId, &Entity<TextInput>, bool)) {
-        let settings_visible_sections = if self.active_tab == NavTab::Settings {
-            Some(filter_section_ids(&self.settings.filter_query, self.lang))
-        } else {
-            None
-        };
+        let settings_visible_sections = self.settings_visible_sections();
         for slot in TextInputSlotId::all() {
             let input = self.text_input_entity(slot);
             let visible = self.is_text_input_slot_visible(slot, settings_visible_sections.as_ref());
@@ -317,11 +326,7 @@ impl ShellView {
         };
         match prev {
             ModalPrevFocusKind::TextInput(slot) => {
-                let settings_visible_sections = if self.active_tab == NavTab::Settings {
-                    Some(filter_section_ids(&self.settings.filter_query, self.lang))
-                } else {
-                    None
-                };
+                let settings_visible_sections = self.settings_visible_sections();
                 if self.is_text_input_slot_visible(slot, settings_visible_sections.as_ref()) {
                     let text_input = self.text_input_entity(slot).read(cx);
                     if !text_input.is_disabled() {

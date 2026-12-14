@@ -1774,7 +1774,7 @@ impl Render for ShellView {
             NavTab::Feed => self.render_feed_tab(vp_w, vp_h, cx).into_any_element(),
             NavTab::Search => self.render_search_tab(vp_w, cx).into_any_element(),
             NavTab::Library => self.render_library_tab(vp_w, cx).into_any_element(),
-            NavTab::Settings => self.render_settings_tab(cx).into_any_element(),
+            NavTab::Settings => self.render_settings_tab(vp_w, cx).into_any_element(),
         };
 
         let toast_dismiss_entity = cx.entity().clone();
