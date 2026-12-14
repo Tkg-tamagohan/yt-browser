@@ -27,6 +27,31 @@ use super::geometry::{
 use super::link::{parse_geometry, GeometrySpec, WindowControlState};
 use super::PlayerWindowApp;
 
+fn pack_overlay_quads<'a>(
+    top: Option<OverlayQuad<'a>>,
+    bottom: Option<OverlayQuad<'a>>,
+    popover: Option<OverlayQuad<'a>>,
+) -> (Option<[OverlayQuad<'a>; 3]>, usize) {
+    let Some(first) = top.or(bottom).or(popover) else {
+        return (None, 0);
+    };
+    let mut buf = [first; 3];
+    let mut len = 0;
+    if let Some(quad) = top {
+        buf[len] = quad;
+        len += 1;
+    }
+    if let Some(quad) = bottom {
+        buf[len] = quad;
+        len += 1;
+    }
+    if let Some(quad) = popover {
+        buf[len] = quad;
+        len += 1;
+    }
+    (Some(buf), len)
+}
+
 impl PlayerWindowApp {
     #[cfg(windows)]
     fn initialize_graphics(&mut self, window: &Arc<Window>) -> Result<(), YtbError> {
@@ -270,22 +295,27 @@ impl PlayerWindowApp {
                 rgba: r.rgba,
                 revision: r.revision,
             });
-        let overlays_buf: [OverlayQuad<'_>; 2];
-        let overlays: &[OverlayQuad<'_>] = match (top_overlay, bottom_overlay) {
-            (Some(top), Some(bottom)) => {
-                overlays_buf = [top, bottom];
-                &overlays_buf
-            }
-            (Some(top), None) => {
-                overlays_buf = [top, top];
-                &overlays_buf[..1]
-            }
-            (None, Some(bottom)) => {
-                overlays_buf = [bottom, bottom];
-                &overlays_buf[..1]
-            }
-            (None, None) => &[],
-        };
+        let popover_overlay = visual_keys.popover.and_then(|key| {
+            let x = key.x_px;
+            let y = key.y_px;
+            self.popover_cache
+                .ensure_rendered(key)
+                .map(|r| OverlayQuad {
+                    slot: OverlaySlot::Popover,
+                    x,
+                    y,
+                    width: r.width,
+                    height: r.height,
+                    rgba: r.rgba,
+                    revision: r.revision,
+                })
+        });
+        let (overlays_buf, overlays_len) =
+            pack_overlay_quads(top_overlay, bottom_overlay, popover_overlay);
+        let overlays: &[OverlayQuad<'_>] = overlays_buf
+            .as_ref()
+            .map(|buf| &buf[..overlays_len])
+            .unwrap_or(&[]);
         let result = {
             #[cfg(windows)]
             {
@@ -315,8 +345,9 @@ impl PlayerWindowApp {
             }
         };
         if matches!(result, SurfaceDrawResult::Presented) {
-            self.last_drawn_overlay_visible =
-                rendered_keys.title_bar.is_some() || rendered_keys.control_bar.is_some();
+            self.last_drawn_overlay_visible = rendered_keys.title_bar.is_some()
+                || rendered_keys.control_bar.is_some()
+                || rendered_keys.popover.is_some();
             self.last_drawn_visual_keys = rendered_keys;
         }
         self.handle_clear_result(result);
@@ -506,22 +537,27 @@ impl PlayerWindowApp {
                 rgba: r.rgba,
                 revision: r.revision,
             });
-        let overlays_buf: [OverlayQuad<'_>; 2];
-        let overlays: &[OverlayQuad<'_>] = match (top_overlay, bottom_overlay) {
-            (Some(top), Some(bottom)) => {
-                overlays_buf = [top, bottom];
-                &overlays_buf
-            }
-            (Some(top), None) => {
-                overlays_buf = [top, top];
-                &overlays_buf[..1]
-            }
-            (None, Some(bottom)) => {
-                overlays_buf = [bottom, bottom];
-                &overlays_buf[..1]
-            }
-            (None, None) => &[],
-        };
+        let popover_overlay = visual_keys.popover.and_then(|key| {
+            let x = key.x_px;
+            let y = key.y_px;
+            self.popover_cache
+                .ensure_rendered(key)
+                .map(|r| OverlayQuad {
+                    slot: OverlaySlot::Popover,
+                    x,
+                    y,
+                    width: r.width,
+                    height: r.height,
+                    rgba: r.rgba,
+                    revision: r.revision,
+                })
+        });
+        let (overlays_buf, overlays_len) =
+            pack_overlay_quads(top_overlay, bottom_overlay, popover_overlay);
+        let overlays: &[OverlayQuad<'_>] = overlays_buf
+            .as_ref()
+            .map(|buf| &buf[..overlays_len])
+            .unwrap_or(&[]);
         let result = {
             #[cfg(windows)]
             {
@@ -554,8 +590,9 @@ impl PlayerWindowApp {
             }
         };
         if matches!(result, SurfaceDrawResult::Presented) {
-            self.last_drawn_overlay_visible =
-                rendered_keys.title_bar.is_some() || rendered_keys.control_bar.is_some();
+            self.last_drawn_overlay_visible = rendered_keys.title_bar.is_some()
+                || rendered_keys.control_bar.is_some()
+                || rendered_keys.popover.is_some();
             self.last_drawn_visual_keys = rendered_keys;
         }
         result

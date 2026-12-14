@@ -859,6 +859,14 @@ pub enum SidSelection {
     Track(u64),
 }
 
+/// 窓オーバーレイ描画用の軽量字幕トラック情報。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct OverlaySubTrack {
+    pub id: u64,
+    pub language: String,
+    pub automatic: bool,
+}
+
 impl SidSelection {
     /// CLI 引数 `--sid=` の値を解釈する（`"no"` / `"auto"` / 正整数トラック ID）。
     pub fn parse(value: &str) -> Option<Self> {

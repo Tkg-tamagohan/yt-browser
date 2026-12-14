@@ -9,12 +9,15 @@ use winit::keyboard::ModifiersState;
 use winit::window::{Window, WindowId};
 
 use crate::error::YtbError;
-use crate::model::{due_frame_tolerance, TimedYuv420Frame};
+use crate::model::{due_frame_tolerance, SidSelection, TimedYuv420Frame};
 use crate::overlay::{
-    compute_control_bar_layout, control_bar_height_px, quantize_duration_sec,
-    quantize_position_sec, quantize_seek_fill_px, quantize_speed_centi, quantize_volume_percent,
-    title_bar_height_px, ControlBarOverlayCache, ControlBarVisualKey, ControlWidget,
-    OverlayFrameVisualKeys, PopoverKind, TitleBarButton, TitleBarOverlayCache, TitleBarVisualKey,
+    build_popover_item_ids, build_popover_visual_key, compute_control_bar_layout,
+    compute_popover_layout, control_bar_height_px, effective_overlay_scale,
+    hit_test_window_with_context, is_pos_in_window, quantize_duration_sec, quantize_position_sec,
+    quantize_scale_milli, quantize_seek_fill_px, quantize_speed_centi, quantize_volume_percent,
+    seek_ratio_at_x, title_bar_height_px, ControlBarOverlayCache, ControlBarVisualKey,
+    ControlWidget, HitTestContext, HitZone, OverlayFrameVisualKeys, PopoverItemId, PopoverKind,
+    PopoverLayout, PopoverOverlayCache, TitleBarButton, TitleBarOverlayCache, TitleBarVisualKey,
 };
 #[cfg(windows)]
 use crate::render::D3d11WindowSurface;
@@ -45,12 +48,12 @@ use borderless_win32::PlaybackTimerResolution;
 use geometry::DragCoalescer;
 use geometry::{
     merge_overlay_hide_schedule, merge_resize_retry_schedule, sanitize_dar, sanitize_scale,
-    WindowWakeSchedule,
+    WindowWakeSchedule, OVERLAY_AUTO_HIDE_DELAY,
 };
 use input::ActiveControlDrag;
 
 #[cfg(test)]
-use crate::overlay::{HitZone, ResizeEdge};
+use crate::overlay::ResizeEdge;
 #[cfg(all(test, not(windows)))]
 use geometry::DragCoalescer;
 #[cfg(test)]
@@ -59,11 +62,14 @@ use geometry::{
     resolve_preferred_monitor, should_apply_window_level, should_clear_hover_after_geometry_change,
     should_reapply_topmost_on_fullscreen_exit, should_skip_redundant_present,
     NonWindowsResizeAction, OverlayHideScheduleMerge, ResizeRetryScheduleMerge,
-    ResizeWaitableDecision, OVERLAY_AUTO_HIDE_DELAY, RESIZE_RETRY_INTERVAL,
-    RESIZE_WAITABLE_FALLBACK_MAX,
+    ResizeWaitableDecision, RESIZE_RETRY_INTERVAL, RESIZE_WAITABLE_FALLBACK_MAX,
 };
 #[cfg(test)]
-use input::{mouse_wheel_volume_ticks, should_emit_seek_on_release, unmodified_frame_step_key};
+use input::{
+    accumulate_popover_wheel_scroll, classify_left_press_while_popover_open,
+    mouse_wheel_volume_ticks, should_emit_seek_on_release, unmodified_frame_step_key,
+    PopoverLeftPressDecision,
+};
 #[cfg(test)]
 use link::WINDOW_INPUT_QUEUE_CAPACITY;
 #[cfg(test)]
@@ -113,9 +119,14 @@ struct PlayerWindowApp {
     force_repaint: bool,
     overlay_cache: TitleBarOverlayCache,
     control_bar_cache: ControlBarOverlayCache,
+    popover_cache: PopoverOverlayCache,
     overlay_visible: bool,
     overlay_hide_deadline: Option<Instant>,
     open_popover: Option<PopoverKind>,
+    hovered_popover_item: Option<PopoverItemId>,
+    pressed_popover_item: Option<PopoverItemId>,
+    popover_scroll_offset: usize,
+    popover_wheel_accum: f64,
     hovered_button: Option<TitleBarButton>,
     pressed_button: Option<TitleBarButton>,
     hovered_control: Option<ControlWidget>,
@@ -185,9 +196,14 @@ impl PlayerWindowApp {
             force_repaint: false,
             overlay_cache: TitleBarOverlayCache::new(),
             control_bar_cache: ControlBarOverlayCache::new(),
+            popover_cache: PopoverOverlayCache::new(),
             overlay_visible: false,
             overlay_hide_deadline: None,
             open_popover: None,
+            hovered_popover_item: None,
+            pressed_popover_item: None,
+            popover_scroll_offset: 0,
+            popover_wheel_accum: 0.0,
             hovered_button: None,
             pressed_button: None,
             hovered_control: None,
@@ -279,6 +295,171 @@ impl PlayerWindowApp {
             .unwrap_or_else(|| self.link.fallback_seconds())
     }
 
+    fn current_popover_layout(
+        &self,
+        win_size_logical: (f64, f64),
+        snap: &WindowOverlaySnapshot,
+        has_hour: bool,
+    ) -> Option<PopoverLayout> {
+        let kind = self.open_popover?;
+        let control_layout = compute_control_bar_layout(win_size_logical, snap.is_live, has_hour)?;
+        let item_ids = build_popover_item_ids(kind, &snap.sub_tracks);
+        compute_popover_layout(
+            kind,
+            win_size_logical,
+            &control_layout,
+            &item_ids,
+            self.popover_scroll_offset,
+        )
+    }
+
+    fn close_popover(&mut self) {
+        self.open_popover = None;
+        self.hovered_popover_item = None;
+        self.pressed_popover_item = None;
+        self.popover_scroll_offset = 0;
+        self.popover_wheel_accum = 0.0;
+    }
+
+    /// オーバーレイ検証に使う実効物理ピクセル寸法（未適用リサイズ -> 実窓寸法 -> 既存サーフェス寸法の優先順）。
+    fn effective_overlay_pixel_dimensions(&self) -> Option<(u32, u32)> {
+        self.pending_resize
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .or_else(|| {
+                self.window.as_ref().and_then(|window| {
+                    let size = window.inner_size();
+                    (size.width > 0 && size.height > 0).then_some((size.width, size.height))
+                })
+            })
+            .or_else(|| self.surface_dimensions())
+    }
+
+    fn handle_scale_factor_changed(&mut self, scale_factor: f64) {
+        let next_scale = sanitize_scale(scale_factor);
+        let prev_scale = sanitize_scale(self.last_scale_factor);
+        if (next_scale - prev_scale).abs() > 1e-6 {
+            let ratio = next_scale / prev_scale;
+            self.reference_area_px *= ratio * ratio;
+            self.last_scale_factor = next_scale;
+            if let Some((w, h)) = self.effective_overlay_pixel_dimensions() {
+                let overlay_scale = effective_overlay_scale(next_scale);
+                self.validate_open_popover_for_size(
+                    (f64::from(w) / overlay_scale, f64::from(h) / overlay_scale),
+                    overlay_scale,
+                    w,
+                );
+            }
+            self.request_overlay_repaint_if_changed();
+        }
+    }
+
+    fn refresh_hover_and_hide_deadline(
+        &mut self,
+        win_size_logical: (f64, f64),
+        scale: f64,
+        surface_width: u32,
+    ) -> Option<HitZone> {
+        let state = self.link.window_control_state();
+        let snap = self.link.overlay_snapshot();
+        let position_sec = quantize_position_sec(self.current_playback_position_seconds());
+        let duration_sec = quantize_duration_sec(snap.duration);
+        let has_hour = position_sec >= 3600 || duration_sec.unwrap_or(0) >= 3600;
+        let in_window_pos = self
+            .last_cursor_logical
+            .filter(|&pos| is_pos_in_window(pos, win_size_logical));
+        let has_active_interaction = self.pressed_button.is_some()
+            || self.pressed_control.is_some()
+            || self.pressed_popover_item.is_some()
+            || self.active_control_drag.is_some()
+            || self.open_popover.is_some();
+        let want_visible = in_window_pos.is_some() || has_active_interaction;
+        self.overlay_visible = want_visible;
+        let popover_layout = self.current_popover_layout(win_size_logical, &snap, has_hour);
+        let hit = in_window_pos.map(|pos| {
+            hit_test_window_with_context(
+                pos,
+                &HitTestContext {
+                    window_size_logical: win_size_logical,
+                    overlay_visible: want_visible,
+                    fullscreen: state.fullscreen,
+                    maximized: state.maximized,
+                    is_live: snap.is_live,
+                    has_hour,
+                    popover: popover_layout.as_ref(),
+                },
+            )
+        });
+        self.hovered_button = match hit {
+            Some(HitZone::TitleBarButton(button)) if want_visible => Some(button),
+            _ => None,
+        };
+        self.hovered_control = match hit {
+            Some(HitZone::ControlBarWidget(widget)) if want_visible => Some(widget),
+            _ => None,
+        };
+        self.hovered_popover_item = match hit {
+            Some(HitZone::PopoverItem(id)) if want_visible => Some(id),
+            _ => None,
+        };
+        self.hover_seek_preview = match (in_window_pos, hit) {
+            (Some(pos), Some(HitZone::ControlBarWidget(ControlWidget::SeekTrack)))
+                if want_visible && !snap.is_live =>
+            {
+                snap.duration
+                    .filter(|d| d.is_finite() && *d > 0.0)
+                    .and_then(|dur| {
+                        compute_control_bar_layout(win_size_logical, false, has_hour)
+                            .and_then(|l| l.widget_rect(ControlWidget::SeekTrack))
+                            .map(|track| {
+                                let ratio = seek_ratio_at_x(track, pos.0);
+                                let sec = quantize_position_sec(ratio * dur);
+                                let x_px =
+                                    (pos.0 * scale).round().clamp(0.0, f64::from(surface_width))
+                                        as u32;
+                                (sec, x_px)
+                            })
+                    })
+            }
+            _ => None,
+        };
+        self.overlay_hide_deadline = if !want_visible
+            || has_active_interaction
+            || hit.is_some_and(|h| h.suppresses_auto_hide())
+        {
+            None
+        } else {
+            Some(Instant::now() + OVERLAY_AUTO_HIDE_DELAY)
+        };
+        hit
+    }
+
+    /// ウィンドウ幅高の変化やトラック更新後にポップオーバーの維持可否を検証する。
+    /// アンカーボタン非表示または最小表示高さ（3 行）未満になったときは自動閉鎖し、
+    /// 閉鎖後の自動非表示タイマーを再評価する。
+    fn validate_open_popover_for_size(
+        &mut self,
+        win_size_logical: (f64, f64),
+        scale: f64,
+        surface_width: u32,
+    ) {
+        if self.open_popover.is_none() {
+            return;
+        }
+        let snap = self.link.overlay_snapshot();
+        let position_sec = quantize_position_sec(self.current_playback_position_seconds());
+        let duration_sec = quantize_duration_sec(snap.duration);
+        let has_hour = position_sec >= 3600 || duration_sec.unwrap_or(0) >= 3600;
+        match self.current_popover_layout(win_size_logical, &snap, has_hour) {
+            Some(layout) => {
+                self.popover_scroll_offset = layout.scroll_offset;
+            }
+            None => {
+                self.close_popover();
+                self.refresh_hover_and_hide_deadline(win_size_logical, scale, surface_width);
+            }
+        }
+    }
+
     fn build_overlay_visual_keys(
         &self,
         surface_width: u32,
@@ -287,12 +468,13 @@ impl PlayerWindowApp {
         if !self.overlay_visible || surface_width == 0 || surface_height == 0 {
             return OverlayFrameVisualKeys::default();
         }
-        let scale = self
+        let raw_scale = self
             .window
             .as_ref()
             .map(|w| sanitize_scale(w.scale_factor()))
             .unwrap_or_else(|| sanitize_scale(self.last_scale_factor));
-        let scale_milli = (scale * 1000.0).round().max(250.0) as u32;
+        let scale_milli = quantize_scale_milli(raw_scale);
+        let scale = effective_overlay_scale(raw_scale);
         let state = self.link.window_control_state();
         let top_height_px = title_bar_height_px(scale, surface_height);
         let title_bar = if top_height_px > 0 {
@@ -352,6 +534,8 @@ impl PlayerWindowApp {
                 volume_percent: quantize_volume_percent(snap.volume),
                 muted: snap.mute,
                 speed_centi: quantize_speed_centi(snap.speed),
+                subtitle_active: snap.sid != SidSelection::No,
+                open_popover: self.open_popover,
                 fullscreen: state.fullscreen,
                 hovered_widget: self.hovered_control,
                 pressed_widget: self.pressed_control,
@@ -364,9 +548,33 @@ impl PlayerWindowApp {
             None
         };
 
+        let popover = self.open_popover.and_then(|kind| {
+            let ctrl = control_layout.as_ref()?;
+            let item_ids = build_popover_item_ids(kind, &snap.sub_tracks);
+            let layout = compute_popover_layout(
+                kind,
+                (logical_w, logical_h),
+                ctrl,
+                &item_ids,
+                self.popover_scroll_offset,
+            )?;
+            build_popover_visual_key(
+                &layout,
+                surface_width,
+                surface_height,
+                scale,
+                quantize_speed_centi(snap.speed),
+                snap.sid,
+                &snap.sub_tracks,
+                self.hovered_popover_item,
+                self.pressed_popover_item,
+            )
+        });
+
         OverlayFrameVisualKeys {
             title_bar,
             control_bar,
+            popover,
         }
     }
 
@@ -374,7 +582,7 @@ impl PlayerWindowApp {
     fn clear_overlay_state_without_repaint(&mut self) {
         self.overlay_visible = false;
         self.overlay_hide_deadline = None;
-        self.open_popover = None;
+        self.close_popover();
         self.hovered_button = None;
         self.pressed_button = None;
         self.hovered_control = None;
@@ -508,14 +716,7 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
                 self.request_overlay_repaint_if_changed();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                let next_scale = sanitize_scale(scale_factor);
-                let prev_scale = sanitize_scale(self.last_scale_factor);
-                if (next_scale - prev_scale).abs() > 1e-6 {
-                    let ratio = next_scale / prev_scale;
-                    self.reference_area_px *= ratio * ratio;
-                    self.last_scale_factor = next_scale;
-                    self.request_overlay_repaint_if_changed();
-                }
+                self.handle_scale_factor_changed(scale_factor);
             }
             WindowEvent::Resized(size) => self.handle_resized(size),
             WindowEvent::Moved(_) => self.handle_moved(),
@@ -569,6 +770,19 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
         let snapshot_rev = self.link.overlay_snapshot_revision();
         if snapshot_rev != self.last_seen_overlay_snapshot_revision {
             self.last_seen_overlay_snapshot_revision = snapshot_rev;
+            if let Some((w, h)) = self.effective_overlay_pixel_dimensions() {
+                let raw_scale = self
+                    .window
+                    .as_ref()
+                    .map(|win| sanitize_scale(win.scale_factor()))
+                    .unwrap_or_else(|| sanitize_scale(self.last_scale_factor));
+                let scale = effective_overlay_scale(raw_scale);
+                self.validate_open_popover_for_size(
+                    (f64::from(w) / scale, f64::from(h) / scale),
+                    scale,
+                    w,
+                );
+            }
             if !hidden && self.overlay_visible {
                 self.request_overlay_repaint_if_changed();
             }
