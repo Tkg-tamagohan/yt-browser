@@ -20,6 +20,7 @@ use crate::components::dropdown::{
 };
 use crate::components::text_input::TextInput;
 use crate::components::toggle::toggle;
+use crate::components::tooltip::text_tooltip;
 use crate::components::video_actions::{video_actions, VideoActionsCallbacks, VideoActionsProps};
 use crate::components::video_row::{
     video_row, ActionsPlacement, ThumbResolve, ThumbSize, ThumbnailTracker, VideoRowProps,
@@ -74,9 +75,9 @@ pub fn feed_is_narrow_layout(viewport_width: f32, queue_open: bool) -> bool {
 
 /// 購読チャンネル行を 2 段積み（上段: チャンネル名、下段: カテゴリ＋購読解除）へ切り替える幅閾値（px）。
 ///
-/// 最小幅 `600px` かつ `QueuePanel` 展開時（実効幅 `260px`）でもチャンネル名と購読解除ボタンが
-/// 押し出されないよう、実効幅 `340px` 未満で 2 段構成へ切り替える。
-pub const FEED_CHANNEL_ROW_STACK_BREAKPOINT_PX: f32 = 340.0;
+/// 1 カラム時の外側・パネル余白（計約 `54px`）と英語 `Unsubscribe`・長大カテゴリを差し引いても
+/// チャンネル名に十分な幅（約 `100px` 以上）を確保するため、実効幅 `420px` 未満で 2 段構成へ切り替える。
+pub const FEED_CHANNEL_ROW_STACK_BREAKPOINT_PX: f32 = 420.0;
 
 /// 購読チャンネル行を 2 段積みで描画すべきか判定する。
 pub fn feed_channel_row_is_stacked(viewport_width: f32, queue_open: bool) -> bool {
@@ -1297,7 +1298,7 @@ pub fn render_feed_page(
                     ("feed-ch-cat", idx),
                     ch_cat_label,
                     ch_dd_open,
-                    Some(if ch_row_stacked { 96.0 } else { 110.0 }),
+                    Some(96.0),
                     theme,
                     ch_dd_kind,
                     Rc::clone(&callbacks.on_toggle_dropdown),
@@ -1491,14 +1492,46 @@ pub fn render_feed_page(
         } else {
             t(lang, "feed.backfill")
         };
+        let chip_narrow = feed_channel_row_is_stacked(viewport_width, queue_open);
+        let mut backfill_btn = div()
+            .id("feed-backfill-btn")
+            .max_w_full()
+            .min_w_0()
+            .px_3()
+            .py_1p5()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.bg_button)
+            .text_color(theme.fg)
+            .text_sm()
+            .line_height(px(18.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .tooltip(text_tooltip(bf_label, theme))
+            .child(div().min_w_0().truncate().child(bf_label));
+        if state.backfilling {
+            backfill_btn = backfill_btn.opacity(0.55);
+        } else {
+            backfill_btn = backfill_btn
+                .hover(move |s| s.bg(theme.bg_hover))
+                .active(move |s| s.bg(theme.bg_active))
+                .on_click(move |_, win, cx| on_bf(win, cx));
+        }
+
         right_panel = right_panel.child(
             div()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .flex_wrap()
                 .gap_2()
                 .child(
                     div()
+                        .min_w_0()
+                        .max_w_full()
+                        .when(!chip_narrow, |el| el.max_w(px(320.0)))
                         .px_2p5()
                         .py_0p5()
                         .rounded(px(999.0))
@@ -1507,7 +1540,6 @@ pub fn render_feed_page(
                         .bg(theme.bg_inset)
                         .text_xs()
                         .text_color(theme.fg)
-                        .max_w(px(320.0))
                         .truncate()
                         .child(t_fmt(
                             lang,
@@ -1515,22 +1547,18 @@ pub fn render_feed_page(
                             &[("title", &ch.title)],
                         )),
                 )
-                .child(button(
-                    "feed-backfill-btn",
-                    bf_label,
-                    ButtonVariant::Default,
-                    state.backfilling,
-                    theme,
-                    move |_, win, cx| on_bf(win, cx),
-                ))
-                .child(button(
-                    "feed-ch-filter-clear-btn",
-                    "×",
-                    ButtonVariant::Ghost,
-                    false,
-                    theme,
-                    move |_, win, cx| on_clr(win, cx),
-                )),
+                .child(backfill_btn)
+                .child(
+                    button(
+                        "feed-ch-filter-clear-btn",
+                        "×",
+                        ButtonVariant::Ghost,
+                        false,
+                        theme,
+                        move |_, win, cx| on_clr(win, cx),
+                    )
+                    .flex_shrink_0(),
+                ),
         );
     }
 
@@ -1877,11 +1905,14 @@ mod tests {
         assert!(feed_is_narrow_layout(1099.0, true));
         assert!(!feed_is_narrow_layout(1100.0, true));
 
-        // 購読チャンネル行の 2 段積み境界（最小幅 600px + キュー開の実効 260px < 340px で 2 段化）
+        // 購読チャンネル行の 2 段積み境界（実効幅 420px 未満、キュー開時は 760px 未満で 2 段化）
+        assert_eq!(FEED_CHANNEL_ROW_STACK_BREAKPOINT_PX, 420.0);
+        assert!(feed_channel_row_is_stacked(419.9, false));
+        assert!(!feed_channel_row_is_stacked(420.0, false));
         assert!(!feed_channel_row_is_stacked(600.0, false));
         assert!(feed_channel_row_is_stacked(600.0, true));
-        assert!(feed_channel_row_is_stacked(679.9, true));
-        assert!(!feed_channel_row_is_stacked(680.0, true));
+        assert!(feed_channel_row_is_stacked(759.9, true));
+        assert!(!feed_channel_row_is_stacked(760.0, true));
         assert!(!feed_channel_row_is_stacked(1280.0, true));
 
         // リスト領域実効幅（狭幅 1 カラム時は全幅、2 カラム時は左列 340 + ギャップ 12 = 352px 減算）
