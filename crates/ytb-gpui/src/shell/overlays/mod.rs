@@ -12,6 +12,7 @@ use crate::logic::shortcuts::{shortcuts_enabled, SETTING_UI_SHORTCUTS};
 
 use super::{NavTab, ShellView};
 
+pub(super) use focus_and_thumbnails::ModalPrevFocus;
 pub(super) use menus_and_dropdowns::{
     ManagedVideoContextMenu, PlayDropdownKind, PlayDropdownState,
 };
@@ -28,9 +29,13 @@ impl ShellView {
             // 非 /settings タブへ実際に遷移した際は離脱確認・運用確認モーダルの孤立残留を防ぐ
             self.settings_leave_target = None;
             self.settings_ops_confirm = None;
+            self.settings_leave_modal_focus_index = 0;
+            self.settings_ops_confirm_focus_index = 0;
             self.settings_leave_modal_focus_state.clear();
         }
         if changed {
+            self.modal_prev_focus = None;
+            self.mouse_down_prev_focus = None;
             self.clear_protected_thumbnail_keys();
             self.close_video_context_menu(cx);
             self.close_feed_dropdown(cx);

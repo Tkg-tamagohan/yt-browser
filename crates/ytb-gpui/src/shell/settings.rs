@@ -163,12 +163,14 @@ impl ShellView {
             self.active_tab == NavTab::Settings,
             tab == NavTab::Settings,
         ) {
+            self.capture_modal_prev_focus(window, cx);
             self.blur_any_focused_text_input(window, cx);
             self.close_video_context_menu(cx);
             self.close_feed_dropdown(cx);
             self.close_play_dropdown(cx);
             self.settings_ops_confirm = None;
             self.settings_leave_target = Some(tab);
+            self.settings_leave_modal_focus_index = 0;
             self.settings_leave_modal_focus_state.clear();
             window.focus(&self.settings_leave_modal_focus, cx);
             cx.notify();
@@ -199,12 +201,14 @@ impl ShellView {
                 false,
             ) {
                 // 非 Window 経路のため即時 MS-IME 未確定解除を行い、次フレーム render で背面 blur とモーダル focus を実行する
+                self.promote_mouse_down_prev_focus();
                 self.clear_all_text_input_marked_text(cx);
                 self.close_video_context_menu(cx);
                 self.close_feed_dropdown(cx);
                 self.close_play_dropdown(cx);
                 self.settings_ops_confirm = None;
                 self.settings_leave_target = Some(tab);
+                self.settings_leave_modal_focus_index = 0;
                 self.settings_leave_modal_focus_state
                     .request_deferred_focus();
                 cx.notify();
@@ -238,9 +242,11 @@ impl ShellView {
         }
         if self.settings_leave_target.is_some() {
             self.settings_leave_target = None;
+            self.settings_leave_modal_focus_index = 0;
             self.settings_leave_modal_focus_state.clear();
             window.blur(cx);
             self.clear_all_text_input_marked_text(cx);
+            self.restore_modal_prev_focus_after_blur(window, cx);
             cx.notify();
         }
     }
@@ -257,6 +263,8 @@ impl ShellView {
         let Some(target) = self.settings_leave_target.take() else {
             return;
         };
+        self.settings_leave_modal_focus_index = 0;
+        self.modal_prev_focus = None;
         self.settings_leave_modal_focus_state.clear();
         window.blur(cx);
         self.clear_all_text_input_marked_text(cx);
@@ -269,13 +277,22 @@ impl ShellView {
 
     /// 未保存変更をすべて保存し、全件成功時のみ保留先タブへ移動する。
     pub(super) fn settings_save_and_leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.saving {
+            return;
+        }
         let Some(target) = self.settings_leave_target else {
             return;
         };
+        self.modal_prev_focus = None;
         self.settings_leave_modal_focus_state.clear();
-        window.blur(cx);
         self.clear_all_text_input_marked_text(cx);
+        window.focus(&self.settings_leave_modal_focus, cx);
         self.settings_save(Some(target), cx);
+        if !self.is_settings_modal_open() {
+            // 検証エラーや差分なし等で同期完了してモーダルが閉じた場合は即座にフォーカスを解放する
+            self.settings_leave_modal_focus_index = 0;
+            window.blur(cx);
+        }
     }
 
     /// 変更された設定項目を検証し、`workflow::system::settings_set` で逐次保存する。
@@ -337,11 +354,15 @@ impl ShellView {
                 self.push_toast(msg, ToastKind::Info, cx);
                 if let Some(target) = after_leave {
                     self.settings_leave_target = None;
+                    self.settings_leave_modal_focus_index = 0;
+                    self.modal_prev_focus = None;
                     self.settings_leave_modal_focus_state.clear();
                     self.switch_tab(target, cx);
                 }
             } else if after_leave.is_some() {
                 self.settings_leave_target = None;
+                self.settings_leave_modal_focus_index = 0;
+                self.modal_prev_focus = None;
                 self.settings_leave_modal_focus_state.clear();
             }
             cx.notify();
@@ -554,6 +575,8 @@ impl ShellView {
                     )
                 {
                     view.settings_leave_target = None;
+                    view.settings_leave_modal_focus_index = 0;
+                    view.modal_prev_focus = None;
                     view.settings_leave_modal_focus_state.clear();
                     cx.notify();
                     return;
@@ -600,6 +623,8 @@ impl ShellView {
 
                 if let Some(target) = after_leave {
                     view.settings_leave_target = None;
+                    view.settings_leave_modal_focus_index = 0;
+                    view.modal_prev_focus = None;
                     view.settings_leave_modal_focus_state.clear();
                     if !had_error && apply_failed_count == 0 && !view.settings_has_unsaved_changes()
                     {
@@ -845,6 +870,7 @@ impl ShellView {
     /// 未保存離脱確認モーダルを描画する。
     pub(super) fn render_settings_leave_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let changes = self.settings.changes(self.lang);
+        let e_focus = cx.entity().clone();
         let e_cancel = cx.entity().clone();
         let e_discard = cx.entity().clone();
         let e_save = cx.entity().clone();
@@ -852,8 +878,15 @@ impl ShellView {
             &self.settings_leave_modal_focus,
             &changes,
             self.settings.saving,
+            self.settings_leave_modal_focus_index,
             self.theme,
             self.lang,
+            Rc::new(move |idx, _win, cx| {
+                e_focus.update(cx, |this, cx| {
+                    this.settings_leave_modal_focus_index = idx;
+                    cx.notify();
+                });
+            }),
             Rc::new(move |win, cx| {
                 e_cancel.update(cx, |this, cx| this.settings_cancel_leave(win, cx));
             }),
