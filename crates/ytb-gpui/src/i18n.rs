@@ -968,6 +968,51 @@ const JA_MESSAGES: &[(&str, &str)] = &[
     ("settings.notices.empty", "通知はありません"),
     ("settings.notices.action", "アクション: {label}"),
     ("settings.notices.clear", "履歴を消去"),
+    // 行アクション・キュー・再生タブ診断・プレイヤーカード（ツールチップ・短縮表記）
+    ("videoActions.watchLater.short", "後"),
+    ("videoActions.liveWait.short", "待"),
+    ("videoActions.queueAdd.tooltip", "キューに追加 (A)"),
+    ("queue.panel.close.tooltip", "キューパネルを閉じる (Q)"),
+    ("queue.moveUp.tooltip", "1 つ上へ移動"),
+    ("queue.moveDown.tooltip", "1 つ下へ移動"),
+    ("play.diag.ready", "環境: 正常 (yt-dlp {version})"),
+    (
+        "play.diag.tooltipHint",
+        "詳細は設定の「依存ツール」「診断」で確認できます",
+    ),
+    (
+        "player.loop.tooltip",
+        "ループモードを切替（なし / 全体 / 1 項目）",
+    ),
+    (
+        "player.frameBack.tooltip",
+        "1 フレーム戻す（一時停止中に有効）",
+    ),
+    (
+        "player.frameForward.tooltip",
+        "1 フレーム進める（一時停止中に有効）",
+    ),
+    ("player.volumeDown.tooltip", "音量を 10% 下げる"),
+    ("player.volumeUp.tooltip", "音量を 10% 上げる"),
+    (
+        "player.ab.tooltip",
+        "A-B 区間リピートを切替（A 点 → B 点 → 解除）",
+    ),
+    ("player.desc.tooltip", "動画の概要欄を表示 / 非表示"),
+    ("player.chat.tooltip", "埋め込みライブチャットを表示 / 非表示"),
+    (
+        "player.chatPopout.tooltip",
+        "ライブチャットを別ウィンドウで開く（埋め込みチャット表示中は閉じます）",
+    ),
+    (
+        "player.queue.tooltip",
+        "このプレイヤーのキューパネルを開く (Q)",
+    ),
+    ("player.related.tooltip", "関連動画パネルを表示 / 非表示"),
+    (
+        "player.audioDevice.refresh.tooltip",
+        "音声出力デバイス一覧を再取得",
+    ),
 ];
 
 const EN_MESSAGES: &[(&str, &str)] = &[
@@ -1937,6 +1982,48 @@ const EN_MESSAGES: &[(&str, &str)] = &[
     ("settings.notices.empty", "No notifications"),
     ("settings.notices.action", "Action: {label}"),
     ("settings.notices.clear", "Clear history"),
+    // 行アクション・キュー・再生タブ診断・プレイヤーカード（ツールチップ・短縮表記）
+    ("videoActions.watchLater.short", "WL"),
+    ("videoActions.liveWait.short", "Wait"),
+    ("videoActions.queueAdd.tooltip", "Add to queue (A)"),
+    ("queue.panel.close.tooltip", "Close queue panel (Q)"),
+    ("queue.moveUp.tooltip", "Move up"),
+    ("queue.moveDown.tooltip", "Move down"),
+    ("play.diag.ready", "Env: Ready (yt-dlp {version})"),
+    (
+        "play.diag.tooltipHint",
+        "See Dependencies and Diagnostics in Settings for details",
+    ),
+    ("player.loop.tooltip", "Cycle loop mode (off / all / one)"),
+    (
+        "player.frameBack.tooltip",
+        "Step back 1 frame (when paused)",
+    ),
+    (
+        "player.frameForward.tooltip",
+        "Step forward 1 frame (when paused)",
+    ),
+    ("player.volumeDown.tooltip", "Decrease volume by 10%"),
+    ("player.volumeUp.tooltip", "Increase volume by 10%"),
+    (
+        "player.ab.tooltip",
+        "Cycle A-B repeat (point A -> point B -> off)",
+    ),
+    ("player.desc.tooltip", "Toggle video description"),
+    ("player.chat.tooltip", "Toggle embedded live chat"),
+    (
+        "player.chatPopout.tooltip",
+        "Open live chat in a separate window (closes embedded chat if open)",
+    ),
+    (
+        "player.queue.tooltip",
+        "Open queue panel for this player (Q)",
+    ),
+    ("player.related.tooltip", "Toggle related videos panel"),
+    (
+        "player.audioDevice.refresh.tooltip",
+        "Refresh audio output devices",
+    ),
 ];
 
 /// SponsorBlock カテゴリ内部識別子を表示用ラベルへ変換する（未知カテゴリはそのまま返す）。
