@@ -20,6 +20,7 @@ use crate::components::dropdown::{
 };
 use crate::components::text_input::TextInput;
 use crate::components::toggle::toggle;
+use crate::components::tooltip::text_tooltip;
 use crate::components::video_actions::{video_actions, VideoActionsCallbacks, VideoActionsProps};
 use crate::components::video_row::{
     video_row, ActionsPlacement, ThumbResolve, ThumbSize, ThumbnailTracker, VideoRowProps,
@@ -70,6 +71,17 @@ pub fn feed_effective_width(viewport_width: f32, queue_open: bool) -> f32 {
 /// 実効幅が `FEED_NARROW_BREAKPOINT_PX`（760px）未満のため縦積み 1 カラムへ切り替えるべきか。
 pub fn feed_is_narrow_layout(viewport_width: f32, queue_open: bool) -> bool {
     feed_effective_width(viewport_width, queue_open) < FEED_NARROW_BREAKPOINT_PX
+}
+
+/// 購読チャンネル行を 2 段積み（上段: チャンネル名、下段: カテゴリ＋購読解除）へ切り替える幅閾値（px）。
+///
+/// 1 カラム時の外側・パネル余白（計約 `54px`）と英語 `Unsubscribe`・長大カテゴリを差し引いても
+/// チャンネル名に十分な幅（約 `100px` 以上）を確保するため、実効幅 `420px` 未満で 2 段構成へ切り替える。
+pub const FEED_CHANNEL_ROW_STACK_BREAKPOINT_PX: f32 = 420.0;
+
+/// 購読チャンネル行を 2 段積みで描画すべきか判定する。
+pub fn feed_channel_row_is_stacked(viewport_width: f32, queue_open: bool) -> bool {
+    feed_effective_width(viewport_width, queue_open) < FEED_CHANNEL_ROW_STACK_BREAKPOINT_PX
 }
 
 /// `/feed` 動画リスト領域（2 カラム時は右リストペイン、狭幅 1 カラム時は全幅）の実効幅（px）を返す。
@@ -711,13 +723,21 @@ fn feed_dropdown_trigger(
     id: impl Into<gpui::ElementId>,
     label: impl Into<SharedString>,
     open: bool,
+    max_label_width: Option<f32>,
     theme: Theme,
     kind: FeedDropdownKind,
     on_toggle: FeedDropdownToggleCb,
 ) -> impl IntoElement {
-    dropdown_trigger_button(id, label, open, None, theme, move |x, y, win, cx| {
-        on_toggle(kind.clone(), x, y, win, cx);
-    })
+    dropdown_trigger_button(
+        id,
+        label,
+        open,
+        max_label_width,
+        theme,
+        move |x, y, win, cx| {
+            on_toggle(kind.clone(), x, y, win, cx);
+        },
+    )
 }
 
 /// `video_actions` と同じ高さ（22px）に揃えたフィード行専用コンパクトボタン。
@@ -1123,6 +1143,7 @@ pub fn render_feed_page(
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap_1p5()
@@ -1130,6 +1151,7 @@ pub fn render_feed_page(
                             "feed-sub-cat-btn",
                             sub_cat_label,
                             open_dd == Some(&FeedDropdownKind::SubCategory),
+                            Some(160.0),
                             theme,
                             FeedDropdownKind::SubCategory,
                             Rc::clone(&callbacks.on_toggle_dropdown),
@@ -1190,6 +1212,7 @@ pub fn render_feed_page(
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_2()
@@ -1204,6 +1227,7 @@ pub fn render_feed_page(
                         "feed-chan-cat-filter-btn",
                         chan_filter_label,
                         open_dd == Some(&FeedDropdownKind::ChanCatFilter),
+                        Some(160.0),
                         theme,
                         FeedDropdownKind::ChanCatFilter,
                         Rc::clone(&callbacks.on_toggle_dropdown),
@@ -1230,6 +1254,7 @@ pub fn render_feed_page(
                 ch_list = ch_list.flex_1().min_h_0();
             }
 
+            let ch_row_stacked = feed_channel_row_is_stacked(viewport_width, queue_open);
             for (idx, ch) in visible_channels.into_iter().enumerate() {
                 let is_active = state
                     .filter_channel
@@ -1248,7 +1273,6 @@ pub fn render_feed_page(
 
                 let mut title_btn = div()
                     .id(("feed-ch-title", idx))
-                    .flex_1()
                     .min_w_0()
                     .truncate()
                     .text_xs()
@@ -1261,13 +1285,59 @@ pub fn render_feed_page(
                     .hover(move |s| s.text_color(theme.accent_bright))
                     .on_click(move |_, win, cx| on_sel_ch((*ch_for_sel).clone(), win, cx))
                     .child(ch.title.clone());
+                if ch_row_stacked {
+                    title_btn = title_btn.w_full();
+                } else {
+                    title_btn = title_btn.flex_1();
+                }
                 if is_active {
                     title_btn = title_btn.font_weight(FontWeight::SEMIBOLD);
                 }
 
-                ch_list = ch_list.child(
+                let cat_trigger = feed_dropdown_trigger(
+                    ("feed-ch-cat", idx),
+                    ch_cat_label,
+                    ch_dd_open,
+                    Some(96.0),
+                    theme,
+                    ch_dd_kind,
+                    Rc::clone(&callbacks.on_toggle_dropdown),
+                );
+                let unsub_btn = button(
+                    ("feed-ch-unsub", idx),
+                    t(lang, "feed.unsubscribe"),
+                    ButtonVariant::Danger,
+                    unsub_disabled,
+                    theme,
+                    move |_, win, cx| on_unsub((*ch_for_unsub).clone(), win, cx),
+                )
+                .flex_shrink_0();
+
+                let row = if ch_row_stacked {
                     div()
                         .id(("feed-ch-row", idx))
+                        .min_w_0()
+                        .py_1p5()
+                        .border_t_1()
+                        .border_color(theme.border_row)
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(title_btn)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap_1()
+                                .child(cat_trigger)
+                                .child(unsub_btn),
+                        )
+                } else {
+                    div()
+                        .id(("feed-ch-row", idx))
+                        .min_w_0()
                         .py_1p5()
                         .border_t_1()
                         .border_color(theme.border_row)
@@ -1275,23 +1345,10 @@ pub fn render_feed_page(
                         .items_center()
                         .gap_1p5()
                         .child(title_btn)
-                        .child(feed_dropdown_trigger(
-                            ("feed-ch-cat", idx),
-                            ch_cat_label,
-                            ch_dd_open,
-                            theme,
-                            ch_dd_kind,
-                            Rc::clone(&callbacks.on_toggle_dropdown),
-                        ))
-                        .child(button(
-                            ("feed-ch-unsub", idx),
-                            t(lang, "feed.unsubscribe"),
-                            ButtonVariant::Danger,
-                            unsub_disabled,
-                            theme,
-                            move |_, win, cx| on_unsub((*ch_for_unsub).clone(), win, cx),
-                        )),
-                );
+                        .child(cat_trigger)
+                        .child(unsub_btn)
+                };
+                ch_list = ch_list.child(row);
             }
             ch_panel = ch_panel.child(ch_list);
         }
@@ -1389,6 +1446,7 @@ pub fn render_feed_page(
                     "feed-filter-cat-btn",
                     format!("{}: {}", t(lang, "feed.filters.category"), filter_cat_label),
                     open_dd == Some(&FeedDropdownKind::FeedFilterCat),
+                    Some(160.0),
                     theme,
                     FeedDropdownKind::FeedFilterCat,
                     Rc::clone(&callbacks.on_toggle_dropdown),
@@ -1397,6 +1455,7 @@ pub fn render_feed_page(
                     "feed-filter-kind-btn",
                     filter_kind_label,
                     open_dd == Some(&FeedDropdownKind::FeedFilterKind),
+                    Some(160.0),
                     theme,
                     FeedDropdownKind::FeedFilterKind,
                     Rc::clone(&callbacks.on_toggle_dropdown),
@@ -1433,14 +1492,46 @@ pub fn render_feed_page(
         } else {
             t(lang, "feed.backfill")
         };
+        let chip_narrow = feed_channel_row_is_stacked(viewport_width, queue_open);
+        let mut backfill_btn = div()
+            .id("feed-backfill-btn")
+            .max_w_full()
+            .min_w_0()
+            .px_3()
+            .py_1p5()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.bg_button)
+            .text_color(theme.fg)
+            .text_sm()
+            .line_height(px(18.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .tooltip(text_tooltip(bf_label, theme))
+            .child(div().min_w_0().truncate().child(bf_label));
+        if state.backfilling {
+            backfill_btn = backfill_btn.opacity(0.55);
+        } else {
+            backfill_btn = backfill_btn
+                .hover(move |s| s.bg(theme.bg_hover))
+                .active(move |s| s.bg(theme.bg_active))
+                .on_click(move |_, win, cx| on_bf(win, cx));
+        }
+
         right_panel = right_panel.child(
             div()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .flex_wrap()
                 .gap_2()
                 .child(
                     div()
+                        .min_w_0()
+                        .max_w_full()
+                        .when(!chip_narrow, |el| el.max_w(px(320.0)))
                         .px_2p5()
                         .py_0p5()
                         .rounded(px(999.0))
@@ -1449,7 +1540,6 @@ pub fn render_feed_page(
                         .bg(theme.bg_inset)
                         .text_xs()
                         .text_color(theme.fg)
-                        .max_w(px(320.0))
                         .truncate()
                         .child(t_fmt(
                             lang,
@@ -1457,22 +1547,18 @@ pub fn render_feed_page(
                             &[("title", &ch.title)],
                         )),
                 )
-                .child(button(
-                    "feed-backfill-btn",
-                    bf_label,
-                    ButtonVariant::Default,
-                    state.backfilling,
-                    theme,
-                    move |_, win, cx| on_bf(win, cx),
-                ))
-                .child(button(
-                    "feed-ch-filter-clear-btn",
-                    "×",
-                    ButtonVariant::Ghost,
-                    false,
-                    theme,
-                    move |_, win, cx| on_clr(win, cx),
-                )),
+                .child(backfill_btn)
+                .child(
+                    button(
+                        "feed-ch-filter-clear-btn",
+                        "×",
+                        ButtonVariant::Ghost,
+                        false,
+                        theme,
+                        move |_, win, cx| on_clr(win, cx),
+                    )
+                    .flex_shrink_0(),
+                ),
         );
     }
 
@@ -1806,15 +1892,28 @@ mod tests {
         // キュー開閉による実効幅減算と下限クランプ
         assert_eq!(feed_effective_width(1280.0, false), 1280.0);
         assert_eq!(feed_effective_width(1280.0, true), 940.0);
+        assert_eq!(feed_effective_width(600.0, false), 600.0);
         assert_eq!(feed_effective_width(600.0, true), 260.0);
         assert_eq!(feed_effective_width(300.0, true), 0.0);
         assert_eq!(feed_effective_width(-10.0, false), 0.0);
 
-        // 狭幅 1 カラム境界（キュー閉: 760px、キュー開: 760 + 340 = 1100px）
+        // 狭幅 1 カラム境界（最小幅 600px はキュー開閉とも狭幅、キュー閉: 760px、キュー開: 1100px）
+        assert!(feed_is_narrow_layout(600.0, false));
+        assert!(feed_is_narrow_layout(600.0, true));
         assert!(feed_is_narrow_layout(759.0, false));
         assert!(!feed_is_narrow_layout(760.0, false));
         assert!(feed_is_narrow_layout(1099.0, true));
         assert!(!feed_is_narrow_layout(1100.0, true));
+
+        // 購読チャンネル行の 2 段積み境界（実効幅 420px 未満、キュー開時は 760px 未満で 2 段化）
+        assert_eq!(FEED_CHANNEL_ROW_STACK_BREAKPOINT_PX, 420.0);
+        assert!(feed_channel_row_is_stacked(419.9, false));
+        assert!(!feed_channel_row_is_stacked(420.0, false));
+        assert!(!feed_channel_row_is_stacked(600.0, false));
+        assert!(feed_channel_row_is_stacked(600.0, true));
+        assert!(feed_channel_row_is_stacked(759.9, true));
+        assert!(!feed_channel_row_is_stacked(760.0, true));
+        assert!(!feed_channel_row_is_stacked(1280.0, true));
 
         // リスト領域実効幅（狭幅 1 カラム時は全幅、2 カラム時は左列 340 + ギャップ 12 = 352px 減算）
         assert_eq!(feed_list_effective_width(759.0, false), 759.0);
