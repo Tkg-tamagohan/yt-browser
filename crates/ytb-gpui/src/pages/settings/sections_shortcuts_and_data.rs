@@ -3,7 +3,9 @@
 use gpui::{div, prelude::*, px, AnyElement, FocusHandle};
 
 use crate::components::button::{button, ButtonVariant};
-use crate::components::modal::{modal_overlay_closable, DismissModal};
+use crate::components::modal::{
+    modal_overlay_closable, DismissModal, ModalAction, ModalFocusIndexCb,
+};
 use crate::components::toggle::toggle;
 use crate::i18n::{t, t_fmt, Language};
 use crate::logic::settings::{SettingsChangeItem, SettingsSectionId};
@@ -180,8 +182,10 @@ pub fn render_unsaved_leave_modal(
     focus_handle: &FocusHandle,
     changes: &[SettingsChangeItem],
     saving: bool,
+    focused_index: usize,
     theme: Theme,
     lang: Language,
+    on_focus_index_change: ModalFocusIndexCb,
     on_cancel: UnitCb,
     on_discard: UnitCb,
     on_save_and_leave: UnitCb,
@@ -227,43 +231,36 @@ pub fn render_unsaved_leave_modal(
                 )),
         )
         .child(summary)
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .justify_end()
-                .gap_2()
-                .pt_2()
-                .child(button(
-                    "unsaved-leave-cancel",
-                    t(lang, "settings.unsavedDialog.cancel"),
-                    ButtonVariant::Default,
-                    saving,
-                    theme,
-                    move |_, win, cx| on_cancel_btn(win, cx),
-                ))
-                .child(button(
-                    "unsaved-leave-discard",
-                    t(lang, "settings.unsavedDialog.discard"),
-                    ButtonVariant::Danger,
-                    saving,
-                    theme,
-                    move |_, win, cx| on_discard(win, cx),
-                ))
-                .child(button(
-                    "unsaved-leave-save",
-                    if saving {
-                        t(lang, "settings.saving")
-                    } else {
-                        t(lang, "settings.unsavedDialog.save")
-                    },
-                    ButtonVariant::Primary,
-                    saving,
-                    theme,
-                    move |_, win, cx| on_save_and_leave(win, cx),
-                )),
-        )
         .into_any_element();
+
+    let actions = vec![
+        ModalAction {
+            id: "unsaved-leave-cancel".into(),
+            label: t(lang, "settings.unsavedDialog.cancel").into(),
+            variant: ButtonVariant::Default,
+            disabled: saving,
+            on_activate: on_cancel_btn,
+        },
+        ModalAction {
+            id: "unsaved-leave-discard".into(),
+            label: t(lang, "settings.unsavedDialog.discard").into(),
+            variant: ButtonVariant::Danger,
+            disabled: saving,
+            on_activate: on_discard,
+        },
+        ModalAction {
+            id: "unsaved-leave-save".into(),
+            label: if saving {
+                t(lang, "settings.saving")
+            } else {
+                t(lang, "settings.unsavedDialog.save")
+            }
+            .into(),
+            variant: ButtonVariant::Primary,
+            disabled: saving,
+            on_activate: on_save_and_leave,
+        },
+    ];
 
     modal_overlay_closable(
         focus_handle,
@@ -271,9 +268,12 @@ pub fn render_unsaved_leave_modal(
         t(lang, "common.close"),
         !saving,
         body,
+        actions,
+        focused_index,
         theme,
+        on_focus_index_change,
         move |_: &DismissModal, win, cx| on_cancel_dismiss(win, cx),
-        move |_, win, cx| on_cancel_close(win, cx),
+        on_cancel_close,
     )
     .into_any_element()
 }

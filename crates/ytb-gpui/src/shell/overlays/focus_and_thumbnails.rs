@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use gpui::{App, Context, Entity, Focusable, KeystrokeEvent, ScrollStrategy, Window};
+use gpui::{App, Context, Entity, FocusHandle, Focusable, KeystrokeEvent, ScrollStrategy, Window};
 
 use crate::components::text_input::TextInput;
 use crate::components::video_row::ThumbResolve;
@@ -80,6 +80,16 @@ define_text_input_slot_ids!(
     LibraryPlaylistImportName,
     LibraryPlaylistRename,
 );
+
+/// モーダル起動直前にフォーカスされていた非モーダル要素の不透明トークン。
+#[derive(Clone)]
+pub(in crate::shell) struct ModalPrevFocus(ModalPrevFocusKind);
+
+#[derive(Clone)]
+enum ModalPrevFocusKind {
+    TextInput(TextInputSlotId),
+    Handle(FocusHandle),
+}
 
 impl ShellView {
     /// スロット識別子から対応する `Entity<TextInput>` を網羅的 `match` で引く。
@@ -226,6 +236,111 @@ impl ShellView {
             window.blur(cx);
         }
         self.clear_all_text_input_marked_text(cx);
+    }
+
+    /// 現在フォーカス中の可視かつ有効な非モーダル要素（`TextInput` または `/play` の `SeekBar`）を検出する。
+    fn detect_current_non_modal_focus(&self, window: &Window, cx: &App) -> Option<ModalPrevFocus> {
+        let mut found_input: Option<TextInputSlotId> = None;
+        self.visit_text_inputs(|slot, input, visible| {
+            if found_input.is_none() && visible {
+                let text_input = input.read(cx);
+                if !text_input.is_disabled() && text_input.focus_handle(cx).is_focused(window) {
+                    found_input = Some(slot);
+                }
+            }
+        });
+        if let Some(slot) = found_input {
+            return Some(ModalPrevFocus(ModalPrevFocusKind::TextInput(slot)));
+        }
+        if self.active_tab == NavTab::Play {
+            for entry in self.cards.values() {
+                let fh = entry.seek_bar.read(cx).focus_handle(cx);
+                if fh.is_focused(window) {
+                    return Some(ModalPrevFocus(ModalPrevFocusKind::Handle(fh)));
+                }
+            }
+        }
+        None
+    }
+
+    /// ルート要素の左 `MouseDown` による `window.blur(cx)` 直前に、現在フォーカス中の非モーダル要素を一時退避する。
+    ///
+    /// 同一クリックの `MouseUp`（`.on_click`）でモーダルが起動した際に直前フォーカスを引き継ぐためのスナップショット。
+    pub(in crate::shell) fn capture_mouse_down_prev_focus(&mut self, window: &Window, cx: &App) {
+        if self.setup_open || self.is_modal_open() {
+            self.mouse_down_prev_focus = None;
+            return;
+        }
+        self.mouse_down_prev_focus = self.detect_current_non_modal_focus(window, cx);
+    }
+
+    /// 非 `Window` 経路（トーストクリックからの `switch_tab_respecting_unsaved` 等）でモーダルを開く際、
+    /// 直前の左 `MouseDown` スナップショットがあれば `modal_prev_focus` へ昇格する。
+    pub(in crate::shell) fn promote_mouse_down_prev_focus(&mut self) {
+        if self.modal_prev_focus.is_none() {
+            self.modal_prev_focus = self.mouse_down_prev_focus.take();
+        } else {
+            self.mouse_down_prev_focus = None;
+        }
+    }
+
+    /// モーダル表示直前の非モーダルフォーカスを記録する（多重モーダル時は先着を保持する）。
+    ///
+    /// 左クリック起点では `MouseDown` 時点でルート `window.blur(cx)` が先行するため、
+    /// ライブ走査が `None` の場合は同一クリックの `mouse_down_prev_focus` スナップショットへフォールバックする。
+    pub(in crate::shell) fn capture_modal_prev_focus(&mut self, window: &Window, cx: &App) {
+        if self.modal_prev_focus.is_some() {
+            self.mouse_down_prev_focus = None;
+            return;
+        }
+        if let Some(live) = self.detect_current_non_modal_focus(window, cx) {
+            self.modal_prev_focus = Some(live);
+            self.mouse_down_prev_focus = None;
+        } else if let Some(from_mouse_down) = self.mouse_down_prev_focus.take() {
+            self.modal_prev_focus = Some(from_mouse_down);
+        }
+    }
+
+    /// 全モーダル閉鎖の `window.blur(cx)` に続いて呼び出し、同タブ上でなお有効な直前フォーカスのみ安全復帰する。
+    ///
+    /// 非表示または無効化された `TextInput` や破棄済み `SeekBar` へは復帰せず `window.blur(cx)` のままメインシェルへ戻す。
+    pub(in crate::shell) fn restore_modal_prev_focus_after_blur(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.setup_open || self.is_modal_open() {
+            return;
+        }
+        let Some(ModalPrevFocus(prev)) = self.modal_prev_focus.take() else {
+            return;
+        };
+        match prev {
+            ModalPrevFocusKind::TextInput(slot) => {
+                let settings_visible_sections = if self.active_tab == NavTab::Settings {
+                    Some(filter_section_ids(&self.settings.filter_query, self.lang))
+                } else {
+                    None
+                };
+                if self.is_text_input_slot_visible(slot, settings_visible_sections.as_ref()) {
+                    let text_input = self.text_input_entity(slot).read(cx);
+                    if !text_input.is_disabled() {
+                        let fh = text_input.focus_handle(cx);
+                        window.focus(&fh, cx);
+                    }
+                }
+            }
+            ModalPrevFocusKind::Handle(fh) => {
+                if self.active_tab == NavTab::Play
+                    && self
+                        .cards
+                        .values()
+                        .any(|entry| entry.seek_bar.read(cx).focus_handle(cx) == fh)
+                {
+                    window.focus(&fh, cx);
+                }
+            }
+        }
     }
 
     fn is_activate_target_focused(&self, _window: &Window, _cx: &App) -> bool {
@@ -530,6 +645,7 @@ impl ShellView {
         if window.window_handle() != self.main_window_handle {
             return;
         }
+        self.mouse_down_prev_focus = None;
         // モーダル自身の `DismissModal` アクションで消費済みの `Escape` キー押下では
         // グローバル `Escape` フォールバックを実行しない（重なった背面モーダルの連鎖閉鎖を防ぐ）。
         let consumed_by_dismiss_modal = ev
@@ -577,6 +693,18 @@ impl ShellView {
                 }
                 return;
             }
+        }
+
+        // モーダル自身の確定・フォーカス循環アクション（Enter / Space / Tab）で消費済みの
+        // 同一キーイベントが、モーダル閉鎖直後に背面の一覧ショートカットへ連鎖発火するのを防ぐ。
+        let consumed_by_modal_action = ev.action.as_ref().is_some_and(|a| {
+            let any = a.as_any();
+            any.is::<crate::components::modal::ActivateModalFocus>()
+                || any.is::<crate::components::modal::TrapTab>()
+                || any.is::<crate::components::modal::TrapShiftTab>()
+        });
+        if consumed_by_modal_action {
+            return;
         }
 
         let mods = &ev.keystroke.modifiers;
