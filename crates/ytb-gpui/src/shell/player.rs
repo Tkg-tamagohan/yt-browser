@@ -780,7 +780,11 @@ impl ShellView {
         cx.notify();
     }
 
-    pub(super) fn render_play_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_play_tab(
+        &self,
+        viewport_width: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = self.theme;
         let lang = self.lang;
         let metrics = self.density.metrics();
@@ -882,13 +886,30 @@ impl ShellView {
                 theme.fg_muted
             };
             div()
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap_3()
+                .gap_x_3()
+                .gap_y_1()
                 .text_xs()
-                .child(div().text_color(db_color).child(db_text))
-                .child(div().text_color(ytdlp_color).child(ytdlp_text))
+                .child(
+                    div()
+                        .min_w_0()
+                        .max_w_full()
+                        .truncate()
+                        .text_color(db_color)
+                        .child(db_text),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .max_w_full()
+                        .truncate()
+                        .text_color(ytdlp_color)
+                        .child(ytdlp_text),
+                )
                 .into_any_element()
         } else {
             let ready_label = t_fmt(lang, "play.diag.ready", &[("version", ytdlp_version)]);
@@ -910,6 +931,7 @@ impl ShellView {
         };
 
         let play_form = div()
+            .min_w_0()
             .p(px(metrics.row_pad_y + 4.0))
             .rounded_md()
             .bg(theme.bg_panel)
@@ -932,15 +954,24 @@ impl ShellView {
                 } else {
                     hint.title.as_str()
                 };
-                el.child(div().text_xs().text_color(theme.accent).child(t_fmt(
-                    lang,
-                    "play.resumeHint",
-                    &[("position", &pos), ("title", title)],
-                )))
+                el.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(theme.accent)
+                        .child(t_fmt(
+                            lang,
+                            "play.resumeHint",
+                            &[("position", &pos), ("title", title)],
+                        )),
+                )
             })
             .child(action_row)
             .child(
                 div()
+                    .min_w_0()
                     .pt_1()
                     .border_t_1()
                     .border_color(theme.border)
@@ -950,20 +981,23 @@ impl ShellView {
                     .justify_between()
                     .gap_2()
                     .child(diag_status_el)
-                    .child(button(
-                        "play-ytdlp-update",
-                        if self.ytdlp_updating {
-                            t(lang, "play.ytdlp.updating")
-                        } else {
-                            t(lang, "play.ytdlp.update")
-                        },
-                        ButtonVariant::Ghost,
-                        self.ytdlp_updating,
-                        theme,
-                        cx.listener(|this, _, _, cx| {
-                            this.run_ytdlp_update(cx);
-                        }),
-                    )),
+                    .child(
+                        button(
+                            "play-ytdlp-update",
+                            if self.ytdlp_updating {
+                                t(lang, "play.ytdlp.updating")
+                            } else {
+                                t(lang, "play.ytdlp.update")
+                            },
+                            ButtonVariant::Ghost,
+                            self.ytdlp_updating,
+                            theme,
+                            cx.listener(|this, _, _, cx| {
+                                this.run_ytdlp_update(cx);
+                            }),
+                        )
+                        .flex_shrink_0(),
+                    ),
             );
 
         // プレイヤーカードセクション
@@ -1020,8 +1054,12 @@ impl ShellView {
             );
         } else {
             for (&instance_id, entry) in &self.cards {
-                cards_section =
-                    cards_section.child(self.render_player_card(instance_id, entry, cx));
+                cards_section = cards_section.child(self.render_player_card(
+                    instance_id,
+                    entry,
+                    viewport_width,
+                    cx,
+                ));
             }
         }
 
@@ -1037,6 +1075,7 @@ impl ShellView {
         &self,
         instance_id: u32,
         entry: &PlayerCardEntry,
+        viewport_width: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme;
@@ -1107,11 +1146,16 @@ impl ShellView {
             .filter(|d| d.instance_id == instance_id)
             .map(|d| d.kind);
 
+        let (std_dd_max_w, audio_dd_max_w) =
+            player_dropdown_max_widths(viewport_width, self.queue_store.panel_open);
+
         let e_q_dd = cx.entity().clone();
         let quality_group = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_1()
+            .min_w_0()
             .child(
                 div()
                     .text_xs()
@@ -1122,7 +1166,7 @@ impl ShellView {
                 SharedString::from(format!("p-{instance_id}-q-dd")),
                 quality_label(lang, &st.format),
                 open_dd == Some(PlayDropdownKind::Quality),
-                Some(160.0),
+                Some(std_dd_max_w),
                 theme,
                 move |x, y, win, cx| {
                     e_q_dd.update(cx, |this, cx| {
@@ -1141,8 +1185,10 @@ impl ShellView {
         let e_sub_dd = cx.entity().clone();
         let sub_group = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_1()
+            .min_w_0()
             .child(
                 div()
                     .text_xs()
@@ -1153,7 +1199,7 @@ impl ShellView {
                 SharedString::from(format!("p-{instance_id}-sub-dd")),
                 selected_sub_label(lang, &st.sid, &st.sub_tracks),
                 open_dd == Some(PlayDropdownKind::Subtitle),
-                Some(160.0),
+                Some(std_dd_max_w),
                 theme,
                 move |x, y, win, cx| {
                     e_sub_dd.update(cx, |this, cx| {
@@ -1177,8 +1223,10 @@ impl ShellView {
         let e_audio_dd = cx.entity().clone();
         let audio_group = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_1()
+            .min_w_0()
             .child(
                 div()
                     .text_xs()
@@ -1189,7 +1237,7 @@ impl ShellView {
                 SharedString::from(format!("p-{instance_id}-adev-dd")),
                 selected_audio_device_label(lang, current_audio, &self.audio_devices),
                 open_dd == Some(PlayDropdownKind::AudioDevice),
-                Some(200.0),
+                Some(audio_dd_max_w),
                 theme,
                 move |x, y, win, cx| {
                     e_audio_dd.update(cx, |this, cx| {
@@ -1230,6 +1278,7 @@ impl ShellView {
             .flex_wrap()
             .items_center()
             .gap_3()
+            .min_w_0()
             .child(quality_group)
             .child(sub_group)
             .child(audio_group);
@@ -1370,6 +1419,9 @@ impl ShellView {
                             .min_w_0()
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_sm()
                                     .text_color(theme.fg)
                                     .child(format!("#{instance_id} {display_title}")),
@@ -1377,15 +1429,19 @@ impl ShellView {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap_2()
+                                    .min_w_0()
                                     .text_xs()
                                     .text_color(theme.fg_muted)
                                     .child(status_label)
                                     .when(st.fps.is_finite() && st.fps > 0.0, |el| {
                                         el.child(format!("{:.0} fps", st.fps))
                                     })
-                                    .when(!channel_title.is_empty(), |el| el.child(channel_title)),
+                                    .when(!channel_title.is_empty(), |el| {
+                                        el.child(div().min_w_0().truncate().child(channel_title))
+                                    }),
                             ),
                     )
                     .child(
@@ -1938,6 +1994,33 @@ fn selected_speed_preset(speed: f64) -> String {
         .unwrap_or_default()
 }
 
+/// 再生タブの実効幅計算で差し引くキューパネル幅（px）。
+const PLAYER_QUEUE_PANEL_WIDTH_PX: f32 = 340.0;
+
+/// 再生カード内ドロップダウントリガーを狭幅上限へ切り替える実効幅閾値（px）。
+const PLAYER_NARROW_CONTROLS_BREAKPOINT_PX: f32 = 420.0;
+
+/// ビューポート幅とキューパネル開閉状態から再生タブの実効幅（px）を算出する。
+fn player_effective_width(viewport_width: f32, queue_open: bool) -> f32 {
+    if queue_open {
+        (viewport_width - PLAYER_QUEUE_PANEL_WIDTH_PX).max(0.0)
+    } else {
+        viewport_width.max(0.0)
+    }
+}
+
+/// 再生カードの画質／字幕および音声出力先ドロップダウントリガーの最大ラベル幅（px）を返す。
+///
+/// 最小幅 `600px` かつ `QueuePanel` 展開時（実効幅 `260px`）でも横溢れしないよう、
+/// 実効幅 `420px` 未満では `(120.0, 140.0)` へ縮小する。
+fn player_dropdown_max_widths(viewport_width: f32, queue_open: bool) -> (f32, f32) {
+    if player_effective_width(viewport_width, queue_open) < PLAYER_NARROW_CONTROLS_BREAKPOINT_PX {
+        (120.0, 140.0)
+    } else {
+        (160.0, 200.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2064,5 +2147,22 @@ mod tests {
             false,
             ready
         ));
+    }
+
+    /// PL-07: 最小幅 600px × キュー開閉でプレイヤーカード内プルダウン最大幅が狭幅上限へ切り替わること。
+    #[test]
+    fn pl_07_player_dropdown_max_widths_handle_min_window_and_queue_panel() {
+        assert_eq!(player_effective_width(600.0, false), 600.0);
+        assert_eq!(player_effective_width(600.0, true), 260.0);
+        assert_eq!(player_effective_width(200.0, true), 0.0);
+
+        // 最小幅 600px + キュー閉（実効 600px >= 420px）は通常上限
+        assert_eq!(player_dropdown_max_widths(600.0, false), (160.0, 200.0));
+        // 最小幅 600px + キュー開（実効 260px < 420px）は狭幅上限
+        assert_eq!(player_dropdown_max_widths(600.0, true), (120.0, 140.0));
+        // 境界 420px（キュー開時は 760px）
+        assert_eq!(player_dropdown_max_widths(759.9, true), (120.0, 140.0));
+        assert_eq!(player_dropdown_max_widths(760.0, true), (160.0, 200.0));
+        assert_eq!(player_dropdown_max_widths(1280.0, true), (160.0, 200.0));
     }
 }

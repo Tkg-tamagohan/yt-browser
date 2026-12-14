@@ -228,12 +228,20 @@ fn lp_05_stats_generation_guard_and_error_recovery() {
 fn lp_06_narrow_breakpoints_and_row_heights() {
     assert_eq!(LIBRARY_NARROW_BREAKPOINT_PX, 520.0);
     assert!(!library_is_narrow_layout(1000.0, false));
+    assert!(!library_is_narrow_layout(600.0, false));
+    assert!(library_is_narrow_layout(600.0, true));
+    assert_eq!(
+        library_row_width_band(260.0),
+        LibraryRowWidthBand::UltraNarrow
+    );
     assert!(!library_is_narrow_layout(520.0, false));
     assert!(library_is_narrow_layout(519.0, false));
     // キュー展開（340px）境界: 859px -> 実効 519px < 520px (narrow)、860px -> 実効 520px (medium)
     assert!(library_is_narrow_layout(859.0, true));
     assert!(!library_is_narrow_layout(860.0, true));
-    // 統計タブは実効幅 700px 未満で縦積み（キュー展開時は 1039px -> 699px で縦積み、1040px -> 700px で 2 カラム）
+    // 統計タブは実効幅 700px 未満で縦積み（最小幅 600px は開閉とも縦積み、キュー展開時は 1039px -> 699px で縦積み、1040px -> 700px で 2 カラム）
+    assert!(library_stats_is_narrow(600.0, false));
+    assert!(library_stats_is_narrow(600.0, true));
     assert!(!library_stats_is_narrow(700.0, false));
     assert!(library_stats_is_narrow(699.0, false));
     assert!(library_stats_is_narrow(1039.0, true));

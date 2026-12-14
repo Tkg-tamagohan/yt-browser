@@ -219,17 +219,27 @@ pub fn render_video_context_menu(
         for pl in playlists {
             let pl_id = pl.id;
             let pl_name = pl.name.clone();
-            let label = format!("{}（{}）", pl.name, pl.item_count);
+            let count_label = format!("（{}）", pl.item_count);
             let mut item = div()
                 .id(SharedString::from(format!("ytb-vctx-pl-{pl_id}")))
+                .w_full()
+                .min_w_0()
                 .px_2()
                 .py_1p5()
                 .rounded_sm()
                 .text_xs()
                 .text_color(theme.fg)
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .child(label);
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_1()
+                .child(div().flex_1().min_w_0().truncate().child(pl.name.clone()))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(theme.fg_muted)
+                        .child(count_label),
+                );
             if submitting {
                 item = item.opacity(0.5);
             } else {

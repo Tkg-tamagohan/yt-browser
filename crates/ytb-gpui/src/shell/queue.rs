@@ -1341,7 +1341,13 @@ impl ShellView {
         let side_tab = self.queue_store.panel_side_tab;
 
         // 上部タブバー（一時キュー・プレイリストキュー群・待機・ブックマーク + 閉じる）
-        let mut tabs = div().flex().flex_wrap().items_center().gap_1();
+        let mut tabs = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1();
 
         let temp_active = side_tab.is_none() && sel_key.is_none();
         tabs = tabs.child(
@@ -1380,9 +1386,12 @@ impl ShellView {
             let Some(pid) = key else { continue };
             let active = side_tab.is_none() && sel_key == key;
             let name = q.playlist_name.clone();
+            let tooltip_name = name.clone();
             tabs = tabs.child(
                 div()
                     .id(("qp-tab-pl", pid as usize))
+                    .max_w(px(140.0))
+                    .truncate()
                     .px_2()
                     .py_1()
                     .rounded_sm()
@@ -1401,6 +1410,7 @@ impl ShellView {
                         this.select_queue_panel_tab(Some(pid), cx);
                         cx.notify();
                     }))
+                    .tooltip(text_tooltip(tooltip_name, theme))
                     .child(name),
             );
         }
@@ -1505,6 +1515,7 @@ impl ShellView {
                         cx.notify();
                     }),
                 )
+                .flex_shrink_0()
                 .tooltip(text_tooltip(t(lang, "queue.panel.close.tooltip"), theme)),
             );
 
