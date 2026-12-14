@@ -175,10 +175,10 @@ pub struct Theme {
     pub bg_hover: Hsla,
     /// 通常ボタン、トリガー、項目押下瞬間（`.active(...)`）の背景。
     pub bg_active: Hsla,
-    /// 選択済み行、展開中トリガー、ON 状態トグル専用の青系サーフェス（情報通知面は `bg_notice`）。
+    /// 選択済み行、展開中トリガー、ON 状態トグルボタン専用の青系サーフェス（トグルスイッチのトラックは `accent_strong`、情報通知面は `bg_notice`）。
     pub bg_selected: Hsla,
     pub bg_subtle: Hsla,
-    /// 将来の情報通知バナー用予約トークン（情報通知面）。選択状態や展開トリガーには `bg_selected` を使う。
+    /// 将来の情報通知バナー用予約トークン（情報通知面。Light は暫定的に `bg_selected` と同値のため導入時に視覚差を再確認する）。選択状態や展開トリガーには `bg_selected` を使う。
     pub bg_notice: Hsla,
     pub bg_superchat: Hsla,
     pub bg_highlight: Hsla,
@@ -239,7 +239,7 @@ impl Theme {
             bg_subtle: rgb(0x3c4043).into(),
             bg_notice: rgb(0x263040).into(),
             bg_superchat: rgb(0x3d2b1f).into(),
-            bg_highlight: rgb(0x4d4419).into(),
+            bg_highlight: rgb(0x453d16).into(),
             fg: rgb(0xe8e8e8).into(),
             fg_strong: rgb(0xe8eaed).into(),
             fg_dim: rgb(0xc8c9cc).into(),
@@ -277,7 +277,7 @@ impl Theme {
             bg_inset: rgb(0xe8eaed).into(),
             bg_raise: rgb(0xffffff).into(),
             bg_button: rgb(0xf1f3f4).into(),
-            bg_hover: rgb(0xe8eaed).into(),
+            bg_hover: rgb(0xe2e5e9).into(),
             bg_active: rgb(0xdadce0).into(),
             bg_selected: rgb(0xe8f0fe).into(),
             bg_subtle: rgb(0xe8eaed).into(),
@@ -431,9 +431,9 @@ mod tests {
     }
 
     fn wcag_aa_pairs(theme: &Theme) -> Vec<(&'static str, Hsla, &'static str, Hsla)> {
-        let mut pairs = Vec::with_capacity(72);
+        let mut pairs = Vec::with_capacity(92);
 
-        // テキスト系（28 ペア）
+        // テキスト系（44 ペア）
         let text_fgs = [
             ("fg", theme.fg),
             ("fg_strong", theme.fg_strong),
@@ -443,11 +443,15 @@ mod tests {
         let text_bgs = [
             ("bg", theme.bg),
             ("bg_panel", theme.bg_panel),
+            ("bg_deep", theme.bg_deep),
             ("bg_inset", theme.bg_inset),
             ("bg_button", theme.bg_button),
             ("bg_hover", theme.bg_hover),
             ("bg_active", theme.bg_active),
             ("bg_selected", theme.bg_selected),
+            ("bg_subtle", theme.bg_subtle),
+            ("bg_superchat", theme.bg_superchat),
+            ("bg_highlight", theme.bg_highlight),
         ];
         for (fg_name, fg) in text_fgs {
             for (bg_name, bg) in text_bgs {
@@ -455,7 +459,7 @@ mod tests {
             }
         }
 
-        // アクセント系（10 ペア）
+        // アクセント系（14 ペア）
         let accent_fgs = [
             ("accent", theme.accent),
             ("accent_bright", theme.accent_bright),
@@ -466,6 +470,8 @@ mod tests {
             ("bg_selected", theme.bg_selected),
             ("bg_hover", theme.bg_hover),
             ("bg_active", theme.bg_active),
+            ("bg_highlight", theme.bg_highlight),
+            ("bg_superchat", theme.bg_superchat),
         ];
         for (fg_name, fg) in accent_fgs {
             for (bg_name, bg) in accent_bgs {
@@ -531,11 +537,11 @@ mod tests {
     }
 
     #[test]
-    fn theme_wcag_aa_contrast_all_72_pairs() {
-        // THEME-01: Dark/Light 双方で実使用 72 ペアすべてが WCAG AA (>= 4.5:1) を満たす
+    fn theme_wcag_aa_contrast_all_pairs() {
+        // THEME-01: Dark/Light 双方で実使用 92 ペアすべてが WCAG AA (>= 4.5:1) を満たす
         for (theme_name, theme) in [("dark", Theme::dark()), ("light", Theme::light())] {
             let pairs = wcag_aa_pairs(&theme);
-            assert_eq!(pairs.len(), 72, "{theme_name} pair count mismatch");
+            assert_eq!(pairs.len(), 92, "{theme_name} pair count mismatch");
 
             let mut failures = Vec::new();
             for (fg_name, fg, bg_name, bg) in pairs {
@@ -559,6 +565,14 @@ mod tests {
             assert_ne!(
                 theme.bg_button, theme.bg_hover,
                 "{theme_name}: bg_button must differ from bg_hover"
+            );
+            assert_ne!(
+                theme.bg_deep, theme.bg_hover,
+                "{theme_name}: bg_deep must differ from bg_hover"
+            );
+            assert_ne!(
+                theme.bg_inset, theme.bg_hover,
+                "{theme_name}: bg_inset must differ from bg_hover"
             );
             assert_ne!(
                 theme.bg_hover, theme.bg_active,

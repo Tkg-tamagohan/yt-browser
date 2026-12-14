@@ -1747,7 +1747,7 @@ impl ShellView {
                                 .bg(theme.bg_highlight)
                                 .text_color(theme.fg)
                                 .cursor_pointer()
-                                .hover(move |s| s.bg(theme.accent))
+                                .hover(move |s| s.bg(theme.accent).text_color(theme.on_accent))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.send_player_action(
                                         instance_id,
