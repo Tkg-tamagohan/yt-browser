@@ -13,6 +13,7 @@ pub(super) const QUEUE_START_RESUME: bool = false;
 
 use crate::components::button::{button, ButtonVariant};
 use crate::components::toast::ToastKind;
+use crate::components::tooltip::text_tooltip;
 use crate::i18n::{t, t_fmt};
 use crate::logic::ab::ab_advance;
 use crate::logic::bookmark::{
@@ -1492,17 +1493,20 @@ impl ShellView {
             .border_b_1()
             .border_color(theme.border)
             .child(tabs)
-            .child(button(
-                "qp-close",
-                "×",
-                ButtonVariant::Ghost,
-                false,
-                theme,
-                cx.listener(|this, _, _, cx| {
-                    this.close_queue_panel(cx);
-                    cx.notify();
-                }),
-            ));
+            .child(
+                button(
+                    "qp-close",
+                    "×",
+                    ButtonVariant::Ghost,
+                    false,
+                    theme,
+                    cx.listener(|this, _, _, cx| {
+                        this.close_queue_panel(cx);
+                        cx.notify();
+                    }),
+                )
+                .tooltip(text_tooltip(t(lang, "queue.panel.close.tooltip"), theme)),
+            );
 
         let panel_body = match side_tab {
             Some(QueuePanelSideTab::Waits) => self.render_queue_waits_body(cx).into_any_element(),
@@ -1732,44 +1736,53 @@ impl ShellView {
                             .items_center()
                             .gap_0p5()
                             .flex_shrink_0()
-                            .child(button(
-                                SharedString::from(format!("qp-up-{}", item.uid)),
-                                "↑",
-                                ButtonVariant::Ghost,
-                                i == 0,
-                                theme,
-                                cx.listener(move |this, _, _, cx| {
-                                    if i > 0 {
-                                        let fx = this.queue_store.queue_move(sel_key, i, i - 1);
+                            .child(
+                                button(
+                                    SharedString::from(format!("qp-up-{}", item.uid)),
+                                    "↑",
+                                    ButtonVariant::Ghost,
+                                    i == 0,
+                                    theme,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if i > 0 {
+                                            let fx = this.queue_store.queue_move(sel_key, i, i - 1);
+                                            this.apply_queue_effects(fx, cx);
+                                            cx.notify();
+                                        }
+                                    }),
+                                )
+                                .tooltip(text_tooltip(t(lang, "queue.moveUp.tooltip"), theme)),
+                            )
+                            .child(
+                                button(
+                                    SharedString::from(format!("qp-down-{}", item.uid)),
+                                    "↓",
+                                    ButtonVariant::Ghost,
+                                    i + 1 >= total,
+                                    theme,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let fx = this.queue_store.queue_move(sel_key, i, i + 1);
                                         this.apply_queue_effects(fx, cx);
                                         cx.notify();
-                                    }
-                                }),
-                            ))
-                            .child(button(
-                                SharedString::from(format!("qp-down-{}", item.uid)),
-                                "↓",
-                                ButtonVariant::Ghost,
-                                i + 1 >= total,
-                                theme,
-                                cx.listener(move |this, _, _, cx| {
-                                    let fx = this.queue_store.queue_move(sel_key, i, i + 1);
-                                    this.apply_queue_effects(fx, cx);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(button(
-                                SharedString::from(format!("qp-rm-{}", item.uid)),
-                                "×",
-                                ButtonVariant::Danger,
-                                false,
-                                theme,
-                                cx.listener(move |this, _, _, cx| {
-                                    let fx = this.queue_store.queue_remove_at(sel_key, i);
-                                    this.apply_queue_effects(fx, cx);
-                                    cx.notify();
-                                }),
-                            )),
+                                    }),
+                                )
+                                .tooltip(text_tooltip(t(lang, "queue.moveDown.tooltip"), theme)),
+                            )
+                            .child(
+                                button(
+                                    SharedString::from(format!("qp-rm-{}", item.uid)),
+                                    "×",
+                                    ButtonVariant::Danger,
+                                    false,
+                                    theme,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let fx = this.queue_store.queue_remove_at(sel_key, i);
+                                        this.apply_queue_effects(fx, cx);
+                                        cx.notify();
+                                    }),
+                                )
+                                .tooltip(text_tooltip(t(lang, "queue.remove"), theme)),
+                            ),
                     );
                 list = list.child(row);
             }
@@ -1861,16 +1874,19 @@ impl ShellView {
                                     .child(start_text),
                             ),
                     )
-                    .child(button(
-                        SharedString::from(format!("qp-wait-rm-{idx}")),
-                        "×",
-                        ButtonVariant::Danger,
-                        false,
-                        theme,
-                        cx.listener(move |this, _, _, cx| {
-                            this.remove_live_wait(vid.clone(), cx);
-                        }),
-                    )),
+                    .child(
+                        button(
+                            SharedString::from(format!("qp-wait-rm-{idx}")),
+                            "×",
+                            ButtonVariant::Danger,
+                            false,
+                            theme,
+                            cx.listener(move |this, _, _, cx| {
+                                this.remove_live_wait(vid.clone(), cx);
+                            }),
+                        )
+                        .tooltip(text_tooltip(t(lang, "livewait.remove"), theme)),
+                    ),
             );
         }
         container = container.child(list);
@@ -1960,16 +1976,19 @@ impl ShellView {
                     }),
                 ));
             }
-            actions = actions.child(button(
-                SharedString::from(format!("qp-bm-rm-{id}")),
-                "×",
-                ButtonVariant::Danger,
-                false,
-                theme,
-                cx.listener(move |this, _, _, cx| {
-                    this.remove_bookmark(id, cx);
-                }),
-            ));
+            actions = actions.child(
+                button(
+                    SharedString::from(format!("qp-bm-rm-{id}")),
+                    "×",
+                    ButtonVariant::Danger,
+                    false,
+                    theme,
+                    cx.listener(move |this, _, _, cx| {
+                        this.remove_bookmark(id, cx);
+                    }),
+                )
+                .tooltip(text_tooltip(t(lang, "bookmark.remove"), theme)),
+            );
 
             list = list.child(
                 div()
@@ -1983,16 +2002,19 @@ impl ShellView {
                     .items_center()
                     .justify_between()
                     .gap_1()
-                    .child(button(
-                        SharedString::from(format!("qp-bm-play-{id}")),
-                        pos_label,
-                        ButtonVariant::Ghost,
-                        false,
-                        theme,
-                        cx.listener(move |this, _, _, cx| {
-                            this.play_bookmark(vid.clone(), pos_sec, cx);
-                        }),
-                    ))
+                    .child(
+                        button(
+                            SharedString::from(format!("qp-bm-play-{id}")),
+                            pos_label,
+                            ButtonVariant::Ghost,
+                            false,
+                            theme,
+                            cx.listener(move |this, _, _, cx| {
+                                this.play_bookmark(vid.clone(), pos_sec, cx);
+                            }),
+                        )
+                        .tooltip(text_tooltip(t(lang, "bookmark.play"), theme)),
+                    )
                     .child(text_col)
                     .child(actions),
             );
