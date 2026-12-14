@@ -407,6 +407,17 @@ impl MpvPlayer {
                 let prev_eof = self.eof_reached.swap(eof, Ordering::AcqRel);
                 if eof {
                     st.state = PlayStatus::Ended;
+                } else if st.state == PlayStatus::Ended {
+                    st.state = if st.pause {
+                        PlayStatus::Paused
+                    } else if st.duration > 0.0
+                        || st.is_live
+                        || self.current_file_loaded.load(Ordering::Acquire)
+                    {
+                        PlayStatus::Playing
+                    } else {
+                        PlayStatus::Idle
+                    };
                 }
                 drop(st);
                 if eof {
@@ -429,7 +440,9 @@ impl MpvPlayer {
                 if st.state != PlayStatus::Ended && st.state != PlayStatus::Buffering {
                     st.state = if st.pause {
                         PlayStatus::Paused
-                    } else if st.duration > 0.0 || self.current_file_loaded.load(Ordering::Acquire)
+                    } else if st.duration > 0.0
+                        || st.is_live
+                        || self.current_file_loaded.load(Ordering::Acquire)
                     {
                         PlayStatus::Playing
                     } else {

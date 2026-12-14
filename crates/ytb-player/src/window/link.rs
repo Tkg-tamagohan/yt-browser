@@ -394,12 +394,10 @@ impl WindowPlaybackLink {
                         coalesced = true;
                     }
                 }
-                WindowInputEvent::JumpToLive
-                    if events
-                        .iter()
-                        .any(|queued| matches!(queued, WindowInputEvent::JumpToLive)) =>
-                {
-                    coalesced = true;
+                WindowInputEvent::JumpToLive => {
+                    // 既存の JumpToLive を除去して末尾へ積み直し、
+                    // [JumpToLive, TogglePause, JumpToLive] のような因果順序を保持しつつ重複を抑止する。
+                    events.retain(|queued| !matches!(queued, WindowInputEvent::JumpToLive));
                 }
                 _ => {}
             }

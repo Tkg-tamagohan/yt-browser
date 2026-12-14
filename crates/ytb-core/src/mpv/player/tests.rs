@@ -2429,3 +2429,65 @@ async fn jtl_core_03_jump_to_live_action_dispatches_per_backend() {
     drop(push_tx_mpv);
     server_mpv.abort();
 }
+
+/// Issue #453 (JTL-CORE-04): `--keep-open=yes` のライブ配信が `eof-reached=true`（`PlayStatus::Ended`）
+/// へ遷移した後、「ライブ先頭へ」復帰に伴う `eof-reached=false` + `pause=false` 通知で
+/// `PlayStatus::Ended` に固着せず `PlayStatus::Playing` へ復帰すること。
+#[tokio::test]
+async fn jtl_core_04_eof_reached_false_after_ended_restores_playing_state_for_live_jump() {
+    use crate::model::PlayStatus;
+
+    let (ipc, ev_rx, _received, push_tx, server_handle) =
+        spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+    let player =
+        super::MpvPlayer::new_for_ipc_test(super::PlayerBackend::YtbPlayer, ipc, ev_rx, None, None)
+            .await;
+
+    // 1. ライブ配信としてロード済み（duration == 0.0, is_live == true）
+    let mut loaded_rx = player.subscribe_file_loaded();
+    push_tx
+        .send(json!({"event":"file-loaded"}).to_string())
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while *loaded_rx.borrow() < 1 {
+            loaded_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    player.apply_property("is-live", json!(true));
+    player.apply_property("duration", json!(0.0));
+
+    // 2. 一時切断上限到達などで EOF + pause=true -> Ended へ遷移
+    player.apply_property("eof-reached", json!(true));
+    player.apply_property("pause", json!(true));
+    assert_eq!(player.snapshot().state, PlayStatus::Ended);
+    assert!(player.snapshot().pause);
+
+    // 3. ライブ復帰通知（eof-reached=false の直後に pause=false が届く順）で Playing へ戻る
+    player.apply_property("eof-reached", json!(false));
+    assert_eq!(
+        player.snapshot().state,
+        PlayStatus::Paused,
+        "eof-reached=false 時点で pause=true なら Paused へ解除されること"
+    );
+    player.apply_property("pause", json!(false));
+    assert_eq!(
+        player.snapshot().state,
+        PlayStatus::Playing,
+        "続く pause=false で Ended に固着せず Playing へ復帰すること"
+    );
+
+    // 4. pause=false が先、eof-reached=false が後の順でも Playing へ戻る
+    player.apply_property("eof-reached", json!(true));
+    player.apply_property("pause", json!(true));
+    assert_eq!(player.snapshot().state, PlayStatus::Ended);
+    player.apply_property("pause", json!(false));
+    player.apply_property("eof-reached", json!(false));
+    assert_eq!(player.snapshot().state, PlayStatus::Playing);
+
+    player.abort_pump().await;
+    drop(push_tx);
+    server_handle.abort();
+}

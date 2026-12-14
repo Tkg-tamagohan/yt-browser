@@ -2845,6 +2845,26 @@ fn jtl_06_window_input_jump_to_live_coalesces_duplicates_and_invokes_session() {
     let drained = session.window_link.drain_input_events();
     assert_eq!(drained, vec![crate::window::WindowInputEvent::JumpToLive]);
 
+    // [JumpToLive, TogglePause, JumpToLive] では既存の JumpToLive を除去して末尾へ積み直し、
+    // 最新の JumpToLive 意図が最終イベントになること
+    session
+        .window_link
+        .push_input_event(crate::window::WindowInputEvent::JumpToLive);
+    session
+        .window_link
+        .push_input_event(crate::window::WindowInputEvent::TogglePause);
+    session
+        .window_link
+        .push_input_event(crate::window::WindowInputEvent::JumpToLive);
+    let ordered = session.window_link.drain_input_events();
+    assert_eq!(
+        ordered,
+        vec![
+            crate::window::WindowInputEvent::TogglePause,
+            crate::window::WindowInputEvent::JumpToLive,
+        ]
+    );
+
     let anchor = load_live_av_session(&session, &clip);
     let pause_res = session.handle_command(
         1,
@@ -3083,5 +3103,171 @@ fn jtl_09_jump_to_live_reopen_failure_without_fallback_restores_pipeline_and_ret
         "フォールバック不可時は映像書き込み世代が直前世代へ復旧すること"
     );
     drop(core);
+    session.stop_current_playback(true);
+}
+
+#[test]
+fn jtl_11_split_dash_live_jump_parallel_commit_and_atomic_rollback_on_partial_failure() {
+    let temp = tempfile::tempdir().unwrap();
+    let video_clip = temp.path().join("split_video.mkv");
+    let audio_clip = temp.path().join("split_audio.mkv");
+    generate_live_test_av_clip(&video_clip);
+    generate_live_test_av_clip(&audio_clip);
+    let video_server = ToggleableClipHttpServer::start(std::fs::read(&video_clip).expect("read v"));
+    let audio_server = ToggleableClipHttpServer::start(std::fs::read(&audio_clip).expect("read a"));
+
+    let session = session();
+    let anchor = Arc::new(crate::demux::LivePtsAnchor::new(0.0));
+    let v_opened = crate::demux::SharedPacketDemuxer::open_with_selection_and_live(
+        video_server.media_input(),
+        None,
+        256 * 1024,
+        true,
+        false,
+        crate::demux::DemuxLiveConfig {
+            is_live: true,
+            live_pts_anchor: Some(Arc::clone(&anchor)),
+        },
+    )
+    .expect("split video open");
+    let a_opened = crate::demux::SharedPacketDemuxer::open_with_selection_and_live(
+        audio_server.media_input(),
+        None,
+        256 * 1024,
+        false,
+        true,
+        crate::demux::DemuxLiveConfig {
+            is_live: true,
+            live_pts_anchor: Some(Arc::clone(&anchor)),
+        },
+    )
+    .expect("split audio open");
+    let v_gen_arc = v_opened.demuxer.generation();
+    let a_gen_arc = a_opened.demuxer.generation();
+
+    let video = Arc::new(
+        crate::ffmpeg::VideoPlaybackHandle::start_shared(
+            v_opened.demuxer,
+            v_opened.video.expect("v stream"),
+            0.0,
+            crate::model::HwDecodeMode::No,
+            256 * 1024,
+            256 * 1024,
+            None,
+        )
+        .expect("v handle"),
+    );
+    let streaming_audio = Arc::new(
+        crate::decode::StreamingAudioDecodeHandle::start_shared(
+            a_opened.demuxer,
+            a_opened.audio.expect("a stream"),
+            crate::model::AudioSpec::null_default(),
+            0.0,
+            0.0,
+            None,
+        )
+        .expect("a handle"),
+    );
+    let media = LoadedMedia {
+        audio_track: None,
+        streaming_audio: Some(streaming_audio),
+        video: Some(Arc::clone(&video)),
+        duration: 0.0,
+        is_live: true,
+        live_pts_anchor: Some(Arc::clone(&anchor)),
+        title: "split-dash-live".to_string(),
+        subtitles: Vec::new(),
+    };
+    session.finish_media_load(0, media, 0.0, false, Vec::new());
+
+    // 1. 双方成功時: 並列 2 相コミットで映像・音声の双方が世代 1 へ進みアンカーも 1 回だけ再同期する
+    let ok_outcome = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![Value::from("jump-to-live")],
+            request_id: Some(60),
+        },
+    );
+    assert_eq!(ok_outcome.response.error, "success");
+    assert_eq!(v_gen_arc.load(Ordering::Acquire), 1);
+    assert_eq!(a_gen_arc.load(Ordering::Acquire), 1);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while anchor.epoch() == 0 && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        anchor.epoch(),
+        1,
+        "split DASH の 2 ストリーム間で同一 jump_id は 1 回だけエポックを進めること"
+    );
+
+    // 2. 片側失敗（音声のみ 403・映像は 200）かつフォールバック不可時:
+    //    映像側の 2 相準備が自動ロールバックされ、映像だけ世代 2 へ進んだ A/V 分裂が起きないこと
+    audio_server.start_returning_403();
+    let fail_outcome = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![Value::from("jump-to-live")],
+            request_id: Some(61),
+        },
+    );
+    assert_ne!(fail_outcome.response.error, "success");
+    assert_eq!(
+        v_gen_arc.load(Ordering::Acquire),
+        1,
+        "片側失敗時は映像デマクサもロールバックされ世代が進まないこと"
+    );
+    assert_eq!(a_gen_arc.load(Ordering::Acquire), 1);
+    assert_eq!(
+        video.shared().decode_generation(),
+        1,
+        "映像書き込み世代も直前の世代 1 へ復旧すること"
+    );
+
+    session.stop_current_playback(true);
+}
+
+#[test]
+fn jtl_13_live_frame_step_and_jump_to_live_keep_frame_cache_disabled_for_zero_copy() {
+    let temp = tempfile::tempdir().unwrap();
+    let clip = temp.path().join("live_frame_cache.mkv");
+    generate_live_test_av_clip(&clip);
+
+    let session = session();
+    let _anchor = load_live_av_session(&session, &clip);
+    let video_shared = {
+        let core = session.core.lock().expect("session core poisoned");
+        core.video.as_ref().expect("video").shared()
+    };
+    assert!(!video_shared.is_frame_cache_enabled());
+
+    // ライブ中の逆コマ送りでは frame_cache_enabled を true へ上げないこと
+    let step_res = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![Value::from("frame-back-step")],
+            request_id: Some(70),
+        },
+    );
+    assert_eq!(step_res.response.error, "success");
+    assert!(
+        !video_shared.is_frame_cache_enabled(),
+        "シーク不可のライブ配信では frame_step で frame_cache_enabled を有効化しないこと"
+    );
+
+    // 何らかの経路で true になっていた場合も jump-to-live で必ず false へ戻ること
+    video_shared.set_frame_cache_enabled(true);
+    let jump_res = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![Value::from("jump-to-live")],
+            request_id: Some(71),
+        },
+    );
+    assert_eq!(jump_res.response.error, "success");
+    assert!(
+        !video_shared.is_frame_cache_enabled(),
+        "jump-to-live 後に frame_cache_enabled が false へ戻ること"
+    );
     session.stop_current_playback(true);
 }

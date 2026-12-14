@@ -142,6 +142,11 @@ impl VideoPlaybackShared {
         self.frame_cache_enabled.store(enabled, Ordering::Release);
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_frame_cache_enabled(&self) -> bool {
+        self.frame_cache_enabled.load(Ordering::Acquire)
+    }
+
     /// 逆コマ送り用フレームキャッシュを破棄し、内部バッファ容量も解放する。
     pub fn clear_frame_cache(&self) {
         self.frame_cache
@@ -936,6 +941,9 @@ impl VideoPlaybackShared {
         }
         self.queue_bytes.store(0, Ordering::Release);
         self.queue_space_available.notify_all();
+        // ライブ再生中にコマ送り等で有効化されたキャッシュフラグを戻し、
+        // 再開後の D3D11VA ゼロコピー経路が無効化されたまま残留するのを防ぐ。
+        self.set_frame_cache_enabled(false);
         self.frame_cache
             .lock()
             .expect("frame cache poisoned")

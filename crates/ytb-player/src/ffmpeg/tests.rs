@@ -1096,6 +1096,8 @@ fn jtl_03_clear_for_live_jump_discards_queue_and_step_frame_while_preserving_las
     shared.present_step_frame(test_timed_frame(2.0));
     assert!(shared.has_step_frame());
     assert_eq!(shared.presented_pts_seconds(), Some(2.0));
+    shared.set_frame_cache_enabled(true);
+    assert!(shared.is_frame_cache_enabled());
     shared.set_eof();
     shared.set_error("transient error".to_string());
 
@@ -1103,6 +1105,10 @@ fn jtl_03_clear_for_live_jump_discards_queue_and_step_frame_while_preserving_las
 
     assert_eq!(shared.queue_len(), 0, "待機キューは空になること");
     assert_eq!(shared.cache_len(), 0, "フレームキャッシュは空になること");
+    assert!(
+        !shared.is_frame_cache_enabled(),
+        "D3D11VA ゼロコピー復帰のため frame_cache_enabled が false へ戻ること"
+    );
     assert!(!shared.has_step_frame(), "step_frame がクリアされること");
     assert!(!shared.is_eof(), "eof_reached がリセットされること");
     assert!(shared.error().is_none(), "error がリセットされること");

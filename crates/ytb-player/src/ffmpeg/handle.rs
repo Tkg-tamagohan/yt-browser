@@ -7,7 +7,8 @@ use std::time::Duration;
 use ffmpeg_next as ffmpeg;
 
 use crate::demux::{
-    DemuxPacketStream, DemuxStreamInfo, SharedPacketDemuxer, DEFAULT_DEMUXER_MAX_BYTES,
+    DemuxPacketStream, DemuxStreamInfo, PreparedLiveJump, SharedPacketDemuxer,
+    DEFAULT_DEMUXER_MAX_BYTES,
 };
 use crate::error::YtbError;
 use crate::model::{HwDecodeMode, MediaInput, VideoParams};
@@ -389,6 +390,22 @@ impl VideoPlaybackHandle {
             ));
         }
         self.demuxer.jump_to_live(jump_id, target_master_seconds)
+    }
+
+    /// split DASH で映像・音声のライブ復帰を並列・2 相コミットで揃えるための準備呼び出し。
+    pub fn prepare_live_jump_demuxer(
+        &self,
+        jump_id: u64,
+        target_master_seconds: f64,
+    ) -> Result<PreparedLiveJump, YtbError> {
+        let _operation = self.operation.lock().expect("video operation poisoned");
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(YtbError::InvalidInput(
+                "video decoder は停止済みです".to_string(),
+            ));
+        }
+        self.demuxer
+            .prepare_live_jump(jump_id, target_master_seconds)
     }
 
     /// ライブ復帰完了または失敗時復旧で書き込み許可世代を設定する。

@@ -286,8 +286,59 @@ impl PlayerSession {
         };
         let mut video_gen: Option<u64> = None;
         let mut jump_error = None;
-        if let Some(video) = &video {
-            match video.jump_to_live_demuxer(jump_id, current_pos) {
+        match (&video, &streaming_audio, shared_demuxer) {
+            // split DASH（2 本の独立 demuxer）は並列に reopen_input を実行して合計待機時間を
+            // 5 秒以内に収め、双方成功時のみ 2 相コミットで同時確定して片側分裂を防ぐ。
+            (Some(video), Some(streaming), false) => {
+                let (v_res, a_res) = std::thread::scope(|scope| {
+                    let v_task =
+                        scope.spawn(|| video.prepare_live_jump_demuxer(jump_id, current_pos));
+                    let a_task =
+                        scope.spawn(|| streaming.prepare_live_jump_demuxer(jump_id, current_pos));
+                    (
+                        v_task.join().expect("video live jump thread panicked"),
+                        a_task.join().expect("audio live jump thread panicked"),
+                    )
+                });
+                match (v_res, a_res) {
+                    (Ok(v_prepared), Ok(a_prepared)) => {
+                        let (v_commit, a_commit) = std::thread::scope(|scope| {
+                            let vc = scope.spawn(|| v_prepared.commit());
+                            let ac = scope.spawn(|| a_prepared.commit());
+                            (
+                                vc.join().expect("video live jump commit panicked"),
+                                ac.join().expect("audio live jump commit panicked"),
+                            )
+                        });
+                        match (v_commit, a_commit) {
+                            (Ok(next_gen), Ok(_)) => {
+                                video.finish_live_jump(next_gen);
+                                video_gen = Some(next_gen);
+                            }
+                            (Ok(next_gen), Err(error)) => {
+                                video.finish_live_jump(next_gen);
+                                video_gen = Some(next_gen);
+                                jump_error = Some(error);
+                            }
+                            (Err(error), _) => {
+                                jump_error = Some(error);
+                            }
+                        }
+                    }
+                    (Ok(v_prepared), Err(error)) => {
+                        v_prepared.rollback();
+                        jump_error = Some(error);
+                    }
+                    (Err(error), Ok(a_prepared)) => {
+                        a_prepared.rollback();
+                        jump_error = Some(error);
+                    }
+                    (Err(error), Err(_)) => {
+                        jump_error = Some(error);
+                    }
+                }
+            }
+            (Some(video), _, _) => match video.jump_to_live_demuxer(jump_id, current_pos) {
                 Ok(next_gen) => {
                     video.finish_live_jump(next_gen);
                     video_gen = Some(next_gen);
@@ -295,14 +346,13 @@ impl PlayerSession {
                 Err(error) => {
                     jump_error = Some(error);
                 }
-            }
-        }
-        if jump_error.is_none() && !shared_demuxer {
-            if let Some(streaming) = &streaming_audio {
+            },
+            (None, Some(streaming), _) => {
                 if let Err(error) = streaming.jump_to_live(jump_id, current_pos) {
                     jump_error = Some(error);
                 }
             }
+            (None, None, _) => {}
         }
 
         if let Some(error) = jump_error {
@@ -582,12 +632,13 @@ impl PlayerSession {
             .playback_operation
             .lock()
             .expect("playback operation poisoned");
-        let (playback, video, duration, was_paused, generation, core_speed) = {
+        let (playback, video, duration, is_live, was_paused, generation, core_speed) = {
             let core = self.core.lock().expect("session core poisoned");
             (
                 core.playback.clone(),
                 core.video.clone(),
                 core.duration,
+                core.is_live,
                 core.pause,
                 core.generation,
                 core.speed,
@@ -708,7 +759,9 @@ impl PlayerSession {
                 }
             }
         }
-        video.shared().set_frame_cache_enabled(true);
+        if !is_live {
+            video.shared().set_frame_cache_enabled(true);
+        }
         let seek_outcome = self.seek_to_locked(target, request_id, true);
         events.extend(seek_outcome.events);
         if let Some(frame) = cache_hit {
