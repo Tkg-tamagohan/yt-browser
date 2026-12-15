@@ -1502,22 +1502,36 @@ fn i482_vid_02_transient_invalid_data_recovers_resets_counter_and_latches_on_cap
         .expect("連続 InvalidData 上限超過で終端エラーになること");
     assert_eq!(failure.stage, crate::model::StreamErrorStage::Decode);
 
-    // 終端ラッチ後に積んだパケットは pop されずバックプレッシャを保持すること。
-    // また Reconnect が到達しても decode_failed は解除されないこと。
+    // 終端ラッチ直後（キュー空）に Reconnect を投入し、実際に pop されても
+    // decode_failed が解除されないこと、その後に積んだパケットが消費されず
+    // バックプレッシャを保持することを確認する。
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while stream.queued_events_len_for_test() > 0 && Instant::now() < deadline {
+        thread::yield_now();
+    }
+    assert_eq!(
+        stream.queued_events_len_for_test(),
+        0,
+        "ラッチ確定時点で破損パケットキューが消費済みであること"
+    );
+    stream.push_control_for_test(crate::demux::DemuxEvent::Reconnect {
+        discard_before_seconds: None,
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while stream.queued_events_len_for_test() > 0 && Instant::now() < deadline {
+        thread::yield_now();
+    }
+    assert_eq!(
+        stream.queued_events_len_for_test(),
+        0,
+        "decode_failed 中でも制御イベント Reconnect は pop されて処理されること"
+    );
     stream.push_packet_for_test(clone_packet_with_key_and_pts(&keyframe, true, 90_000));
     stream.push_packet_for_test(clone_packet_with_key_and_pts(&keyframe, true, 90_100));
     thread::sleep(Duration::from_millis(30));
     assert!(
         stream.queued_events_len_for_test() >= 2,
-        "decode_failed 後はパケットが pop されずキューに残ること"
-    );
-    stream.push_control_for_test(crate::demux::DemuxEvent::Reconnect {
-        discard_before_seconds: None,
-    });
-    thread::sleep(Duration::from_millis(30));
-    assert!(
-        stream.queued_events_len_for_test() >= 2,
-        "decode_failed 中の Reconnect でラッチが解除されパケットが消費されてはならない"
+        "decode_failed 中の Reconnect 後もラッチが維持されパケットが消費されてはならない"
     );
 
     cancel.store(true, Ordering::Release);
@@ -1830,6 +1844,79 @@ fn i482_vid_05_eof_drain_invalid_data_latches_without_transient_recovery() {
     assert!(
         !shared.is_eof(),
         "EOF ドレイン失敗時は正常 EOF として確定してはならない"
+    );
+
+    cancel.store(true, Ordering::Release);
+    stream.close();
+    worker.join().expect("video worker join");
+}
+
+#[test]
+fn i482_vid_06_reconnect_preroll_resets_invalid_data_counter() {
+    let (parameters, time_base, packets) = generate_vp9_keyframe_packets("vid06");
+    let keyframe = packets
+        .iter()
+        .find(|p| p.is_key())
+        .expect("keyframe")
+        .clone();
+    let prepared = super::decoder::PreparedVideoDecoder {
+        decoder: open_single_thread_test_decoder(&parameters),
+        hardware_copy: false,
+        hwdec_mode: crate::model::HwDecodeMode::No,
+        #[cfg(windows)]
+        zero_copy: None,
+        parameters,
+        time_base,
+        pts_origin_seconds: 0.0,
+        live_pts_anchor: None,
+    };
+    let stream = crate::demux::DemuxPacketStream::new_for_test(4 * 1024 * 1024);
+    let shared = make_test_video_shared();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker = thread::spawn({
+        let stream = Arc::clone(&stream);
+        let shared = Arc::clone(&shared);
+        let cancel = Arc::clone(&cancel);
+        move || super::decoder::run_video_decoder(prepared, 0.0, stream, shared, cancel, 0)
+    });
+
+    // 1. まず破損パケット 7 回 (< 8) で consecutive_invalid_data = 7 にする
+    for i in 0..7 {
+        stream.push_packet_for_test(make_corrupt_packet(true, 100 + i * 10));
+    }
+    // 2. VOD 再接続相当の Reconnect (discard_before_seconds = Some(100.0)) と
+    //    プリロール区間（pts < 100.0s、表示キューへは積まれない）の正常キーフレームを送る。
+    //    drain_video_frames でプリロール復号成功時に produced_frame = true となり
+    //    consecutive_invalid_data が 0 リセットされることを検証する。
+    stream.push_control_for_test(crate::demux::DemuxEvent::Reconnect {
+        discard_before_seconds: Some(100.0),
+    });
+    stream.push_packet_for_test(clone_packet_with_key_and_pts(&keyframe, true, 10_000));
+    stream.push_packet_for_test(clone_packet_with_key_and_pts(&keyframe, true, 20_000));
+
+    // 3. さらに破損パケット 7 回（プリロールでリセットされていなければ 7+7=14 > 8 で失敗する）
+    for i in 0..7 {
+        stream.push_packet_for_test(make_corrupt_packet(true, 30_000 + i * 10));
+    }
+    // 4. discard_before_seconds を超えた正常キーフレームが出力でき、エラーなしであること
+    let target_pts = (105.0 / f64::from(time_base)) as i64;
+    stream.push_packet_for_test(clone_packet_with_key_and_pts(&keyframe, true, target_pts));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut recovered = false;
+    while !recovered && Instant::now() < deadline {
+        assert!(
+            shared.failure().is_none(),
+            "プリロール復号成功でカウンタがリセットされていれば 7+7 回でも終端失敗してはならない: {:?}",
+            shared.failure()
+        );
+        if shared.take_due_frame(200.0).is_some() {
+            recovered = true;
+        }
+        thread::yield_now();
+    }
+    assert!(
+        recovered,
+        "プリロール復号リセット後の正常キーフレームが出力されること"
     );
 
     cancel.store(true, Ordering::Release);

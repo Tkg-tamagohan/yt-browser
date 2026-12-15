@@ -1803,7 +1803,7 @@ impl ReconnectTracker {
 
     /// 再接続後のパケット進行を確認し、高水位から十分に前進したときのみエピソード数をリセットする。
     fn note_packet_progress(&mut self, is_live: bool, observed_pts: Option<f64>) -> bool {
-        if self.episodes == 0 {
+        if self.episodes == 0 || self.premature_eof_recheck_pending {
             return false;
         }
         self.packets_since_reconnect = self.packets_since_reconnect.saturating_add(1);
@@ -2015,6 +2015,9 @@ fn run_demux_thread(
         }
         if state.cancel.load(Ordering::Acquire) {
             return;
+        }
+        if eof {
+            continue;
         }
         if reconnect.needs_reopen && !eof {
             // バックオフ中断直後の送信側 `interrupt.store(true)` と `control_tx.send` の隙間を吸収する。
@@ -3739,16 +3742,97 @@ mod tests {
         );
     }
 
-    #[test]
-    fn i482_dmx_02_remote_premature_eof_reconnects_and_completes_stream() {
+    fn read_http_request_for_test(stream: &mut std::net::TcpStream) -> String {
+        use std::io::Read;
+
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while request.len() < 16_384 {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(count) => {
+                    request.extend_from_slice(&chunk[..count]);
+                    if request.windows(4).any(|part| part == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&request).into_owned()
+    }
+
+    fn finish_http_stream_for_test(stream: &mut std::net::TcpStream) {
         use std::io::{Read, Write};
+        use std::net::Shutdown;
+
+        let _ = stream.flush();
+        let _ = stream.shutdown(Shutdown::Write);
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+        let mut chunk = [0u8; 1024];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn write_mkv_range_response_for_test(
+        stream: &mut std::net::TcpStream,
+        req: &str,
+        payload: &[u8],
+    ) {
+        use std::io::Write;
+
+        let start = req
+            .lines()
+            .find_map(|line| {
+                let lower = line.to_ascii_lowercase();
+                let rest = lower.strip_prefix("range: bytes=")?;
+                rest.split('-').next()?.parse::<usize>().ok()
+            })
+            .unwrap_or(0)
+            .min(payload.len());
+        let slice = &payload[start..];
+        let header = if start > 0 {
+            format!(
+                "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {}-{}/{}\r\nContent-Type: video/x-matroska\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                start,
+                payload.len().saturating_sub(1),
+                payload.len(),
+                slice.len()
+            )
+        } else {
+            format!(
+                "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Type: video/x-matroska\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                slice.len()
+            )
+        };
+        if stream.write_all(header.as_bytes()).is_ok() {
+            let _ = stream.write_all(slice);
+        }
+        finish_http_stream_for_test(stream);
+    }
+
+    fn spawn_loopback_http_server_for_test<F>(
+        handler: F,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<AtomicBool>,
+        JoinHandle<()>,
+    )
+    where
+        F: Fn(usize, &str, &mut std::net::TcpStream) + Send + Sync + 'static,
+    {
         use std::net::TcpListener;
         use std::sync::atomic::AtomicUsize;
-
-        let clip = TempTestFile::new("mkv");
-        generate_long_av_clip(clip.path(), 8.0);
-        let payload = std::fs::read(clip.path()).expect("read clip");
-        let cut_at = (payload.len() / 3).max(8192).min(payload.len() - 1);
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().expect("local addr");
@@ -3756,8 +3840,9 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let hits_srv = Arc::clone(&hits);
         let stop_srv = Arc::clone(&stop);
-        let payload_srv = payload.clone();
+        let handler = Arc::new(handler);
         let server = thread::spawn(move || {
+            let mut workers = Vec::new();
             for stream in listener.incoming() {
                 if stop_srv.load(Ordering::Acquire) {
                     break;
@@ -3765,53 +3850,50 @@ mod tests {
                 let Ok(mut stream) = stream else {
                     break;
                 };
-                let mut buf = [0u8; 2048];
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-                let _ = stream.read(&mut buf);
-                let req = String::from_utf8_lossy(&buf);
                 let hit = hits_srv.fetch_add(1, Ordering::AcqRel);
+                let handler = Arc::clone(&handler);
+                workers.push(thread::spawn(move || {
+                    let req = read_http_request_for_test(&mut stream);
+                    handler(hit, &req, &mut stream);
+                }));
+            }
+            for worker in workers {
+                let _ = worker.join();
+            }
+        });
+        (addr, hits, stop, server)
+    }
+
+    #[test]
+    fn i482_dmx_02_remote_premature_eof_reconnects_and_completes_stream() {
+        use std::io::Write;
+
+        let clip = TempTestFile::new("mkv");
+        generate_long_av_clip(clip.path(), 8.0);
+        let payload = Arc::new(std::fs::read(clip.path()).expect("read clip"));
+        let cut_at = (payload.len() / 3).max(8192).min(payload.len() - 1);
+
+        let payload_srv = Arc::clone(&payload);
+        let (addr, hits, stop, server) = spawn_loopback_http_server_for_test(
+            move |hit, req, stream| {
                 if hit == 0 {
                     // Content-Length を省いて途中バイトで正常 TCP FIN を返し、
                     // FFmpeg に premature EOF (AVERROR_EOF) を返させる。
                     let header =
                         "HTTP/1.1 200 OK\r\nContent-Type: video/x-matroska\r\nConnection: close\r\n\r\n";
-                    let _ = stream.write_all(header.as_bytes());
-                    let _ = stream.write_all(&payload_srv[..cut_at]);
-                    let _ = stream.flush();
+                    if stream.write_all(header.as_bytes()).is_ok() {
+                        let _ = stream.write_all(&payload_srv[..cut_at]);
+                    }
+                    finish_http_stream_for_test(stream);
                 } else {
-                    let start = req
-                        .lines()
-                        .find_map(|line| {
-                            let lower = line.to_ascii_lowercase();
-                            let rest = lower.strip_prefix("range: bytes=")?;
-                            rest.split('-').next()?.parse::<usize>().ok()
-                        })
-                        .unwrap_or(0)
-                        .min(payload_srv.len());
-                    let slice = &payload_srv[start..];
-                    let header = if start > 0 {
-                        format!(
-                            "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {}-{}/{}\r\nContent-Type: video/x-matroska\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            start,
-                            payload_srv.len().saturating_sub(1),
-                            payload_srv.len(),
-                            slice.len()
-                        )
-                    } else {
-                        format!(
-                            "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Type: video/x-matroska\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            slice.len()
-                        )
-                    };
-                    let _ = stream.write_all(header.as_bytes());
-                    let _ = stream.write_all(slice);
-                    let _ = stream.flush();
+                    write_mkv_range_response_for_test(stream, req, &payload_srv);
                 }
-            }
-        });
+            },
+        );
 
         let mut lavf = BTreeMap::new();
         lavf.insert("reconnect".to_string(), "0".to_string());
+        lavf.insert("reconnect_on_network_error".to_string(), "0".to_string());
         let input = MediaInput::remote(format!("http://{addr}/stream.mkv"), BTreeMap::new(), lavf);
         let opened = SharedPacketDemuxer::open_with_selection(input, None, 512 * 1024, true, true)
             .expect("open remote stream");
@@ -3890,67 +3972,20 @@ mod tests {
 
     #[test]
     fn i482_dmx_03_short_track_recheck_confirms_true_eof_without_error() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-        use std::sync::atomic::AtomicUsize;
-
         // コンテナ尺 8.0s に対し音声トラック実データが 2.5s で終わる短尺トラックを模す
         let clip = TempTestFile::new("mkv");
         generate_short_audio_in_long_container_clip(clip.path(), 8.0, 2.5);
-        let payload = std::fs::read(clip.path()).expect("read short-audio clip");
+        let payload = Arc::new(std::fs::read(clip.path()).expect("read short-audio clip"));
 
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let addr = listener.local_addr().expect("local addr");
-        let hits = Arc::new(AtomicUsize::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-        let hits_srv = Arc::clone(&hits);
-        let stop_srv = Arc::clone(&stop);
-        let payload_srv = payload.clone();
-        let server = thread::spawn(move || {
-            for stream in listener.incoming() {
-                if stop_srv.load(Ordering::Acquire) {
-                    break;
-                }
-                let Ok(mut stream) = stream else {
-                    break;
-                };
-                let mut buf = [0u8; 2048];
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-                let _ = stream.read(&mut buf);
-                let req = String::from_utf8_lossy(&buf);
-                hits_srv.fetch_add(1, Ordering::AcqRel);
-                let start = req
-                    .lines()
-                    .find_map(|line| {
-                        let lower = line.to_ascii_lowercase();
-                        let rest = lower.strip_prefix("range: bytes=")?;
-                        rest.split('-').next()?.parse::<usize>().ok()
-                    })
-                    .unwrap_or(0)
-                    .min(payload_srv.len());
-                let slice = &payload_srv[start..];
-                let header = if start > 0 {
-                    format!(
-                        "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {}-{}/{}\r\nContent-Type: video/x-matroska\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        start,
-                        payload_srv.len().saturating_sub(1),
-                        payload_srv.len(),
-                        slice.len()
-                    )
-                } else {
-                    format!(
-                        "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Type: video/x-matroska\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        slice.len()
-                    )
-                };
-                let _ = stream.write_all(header.as_bytes());
-                let _ = stream.write_all(slice);
-                let _ = stream.flush();
-            }
-        });
+        let payload_srv = Arc::clone(&payload);
+        let (addr, hits, stop, server) =
+            spawn_loopback_http_server_for_test(move |_hit, req, stream| {
+                write_mkv_range_response_for_test(stream, req, &payload_srv);
+            });
 
         let mut lavf = BTreeMap::new();
         lavf.insert("reconnect".to_string(), "0".to_string());
+        lavf.insert("reconnect_on_network_error".to_string(), "0".to_string());
         let input = MediaInput::remote(format!("http://{addr}/short.mkv"), BTreeMap::new(), lavf);
         // 音声ストリームのみ選択して開く（コンテナ尺 8s に対し音声は 2.5s で終わる）
         let opened = SharedPacketDemuxer::open_with_selection(input, None, 512 * 1024, false, true)
@@ -3996,51 +4031,35 @@ mod tests {
 
     #[test]
     fn i482_dmx_04_premature_eof_reopen_403_promotes_immediately_to_error() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-        use std::sync::atomic::AtomicUsize;
+        use std::io::Write;
 
         let clip = TempTestFile::new("mkv");
         generate_long_av_clip(clip.path(), 8.0);
-        let payload = std::fs::read(clip.path()).expect("read clip");
+        let payload = Arc::new(std::fs::read(clip.path()).expect("read clip"));
         let cut_at = (payload.len() / 3).max(8192).min(payload.len() - 1);
 
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let addr = listener.local_addr().expect("local addr");
-        let hits = Arc::new(AtomicUsize::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-        let hits_srv = Arc::clone(&hits);
-        let stop_srv = Arc::clone(&stop);
-        let payload_srv = payload.clone();
-        let server = thread::spawn(move || {
-            for stream in listener.incoming() {
-                if stop_srv.load(Ordering::Acquire) {
-                    break;
-                }
-                let Ok(mut stream) = stream else {
-                    break;
-                };
-                let mut buf = [0u8; 2048];
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-                let _ = stream.read(&mut buf);
-                let hit = hits_srv.fetch_add(1, Ordering::AcqRel);
+        let payload_srv = Arc::clone(&payload);
+        let (addr, hits, stop, server) = spawn_loopback_http_server_for_test(
+            move |hit, _req, stream| {
                 if hit == 0 {
                     let header =
                         "HTTP/1.1 200 OK\r\nContent-Type: video/x-matroska\r\nConnection: close\r\n\r\n";
-                    let _ = stream.write_all(header.as_bytes());
-                    let _ = stream.write_all(&payload_srv[..cut_at]);
-                    let _ = stream.flush();
+                    if stream.write_all(header.as_bytes()).is_ok() {
+                        let _ = stream.write_all(&payload_srv[..cut_at]);
+                    }
+                    finish_http_stream_for_test(stream);
                 } else {
                     let _ = stream.write_all(
                         b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                     );
-                    let _ = stream.flush();
+                    finish_http_stream_for_test(stream);
                 }
-            }
-        });
+            },
+        );
 
         let mut lavf = BTreeMap::new();
         lavf.insert("reconnect".to_string(), "0".to_string());
+        lavf.insert("reconnect_on_network_error".to_string(), "0".to_string());
         let input = MediaInput::remote(format!("http://{addr}/stream.mkv"), BTreeMap::new(), lavf);
         let opened = SharedPacketDemuxer::open_with_selection(input, None, 512 * 1024, true, true)
             .expect("open remote stream");
@@ -4089,69 +4108,22 @@ mod tests {
 
     #[test]
     fn i482_dmx_05_muxed_short_audio_track_confirms_eof_without_spurious_reconnect() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-        use std::sync::atomic::AtomicUsize;
-
         // 複合コンテナ（映像 8.0s + 音声 2.5s）を映像・音声の両方で開いたとき、
         // 映像がコンテナ終端まで読めていれば音声短尺で premature EOF を誤検出し
         // 不要な HTTP 再接続を起こさないこと。
         let clip = TempTestFile::new("mkv");
         generate_short_audio_in_long_container_clip(clip.path(), 8.0, 2.5);
-        let payload = std::fs::read(clip.path()).expect("read muxed short-audio clip");
+        let payload = Arc::new(std::fs::read(clip.path()).expect("read muxed short-audio clip"));
 
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let addr = listener.local_addr().expect("local addr");
-        let hits = Arc::new(AtomicUsize::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-        let hits_srv = Arc::clone(&hits);
-        let stop_srv = Arc::clone(&stop);
-        let payload_srv = payload.clone();
-        let server = thread::spawn(move || {
-            for stream in listener.incoming() {
-                if stop_srv.load(Ordering::Acquire) {
-                    break;
-                }
-                let Ok(mut stream) = stream else {
-                    break;
-                };
-                let mut buf = [0u8; 2048];
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-                let _ = stream.read(&mut buf);
-                let req = String::from_utf8_lossy(&buf);
-                hits_srv.fetch_add(1, Ordering::AcqRel);
-                let start = req
-                    .lines()
-                    .find_map(|line| {
-                        let lower = line.to_ascii_lowercase();
-                        let rest = lower.strip_prefix("range: bytes=")?;
-                        rest.split('-').next()?.parse::<usize>().ok()
-                    })
-                    .unwrap_or(0)
-                    .min(payload_srv.len());
-                let slice = &payload_srv[start..];
-                let header = if start > 0 {
-                    format!(
-                        "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {}-{}/{}\r\nContent-Type: video/x-matroska\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        start,
-                        payload_srv.len().saturating_sub(1),
-                        payload_srv.len(),
-                        slice.len()
-                    )
-                } else {
-                    format!(
-                        "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Type: video/x-matroska\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        slice.len()
-                    )
-                };
-                let _ = stream.write_all(header.as_bytes());
-                let _ = stream.write_all(slice);
-                let _ = stream.flush();
-            }
-        });
+        let payload_srv = Arc::clone(&payload);
+        let (addr, hits, stop, server) =
+            spawn_loopback_http_server_for_test(move |_hit, req, stream| {
+                write_mkv_range_response_for_test(stream, req, &payload_srv);
+            });
 
         let mut lavf = BTreeMap::new();
         lavf.insert("reconnect".to_string(), "0".to_string());
+        lavf.insert("reconnect_on_network_error".to_string(), "0".to_string());
         let input = MediaInput::remote(
             format!("http://{addr}/muxed_short_audio.mkv"),
             BTreeMap::new(),
@@ -4223,5 +4195,43 @@ mod tests {
             1,
             "不要な HTTP 再オープンが走らず 1 リクエストで完走すること"
         );
+    }
+
+    #[test]
+    fn i482_dmx_06_premature_eof_recheck_blocks_progress_reset_for_pts_less_and_asymmetric_mux() {
+        // (a) PTS なし入力で再接続後に 64 パケット超を読んでも premature_eof_recheck_pending と
+        //     episodes が消去されず無限再接続にならないこと。
+        let mut tracker = ReconnectTracker::default();
+        assert!(tracker.begin_episode(None, 0.0).is_some());
+        tracker.begin_premature_eof_recheck(0.0);
+        for _ in 0..(RECONNECT_PROGRESS_RESET_PACKETS + 20) {
+            tracker.note_premature_eof_recheck_progress(None);
+            assert!(
+                !tracker.note_packet_progress(false, None),
+                "premature_eof_recheck_pending 中は PTS なし 64 パケット超で回復リセットしてはならない"
+            );
+        }
+        assert!(tracker.premature_eof_recheck_pending);
+        assert_eq!(tracker.episodes, 1);
+
+        // (b) 複合コンテナで音声 0.2s・映像 3.0s の非対称短尺終端後、再接続シークで
+        //     映像のみ 2.5s (>= 0.2 + 2.0 だが 3.0 + 0.05 未満) が届いても
+        //     premature_eof_recheck_pending が消去されないこと。
+        let mut mux = ReconnectTracker::default();
+        assert_eq!(mux.begin_episode(Some(0.2), 0.2), Some(0.2));
+        mux.begin_premature_eof_recheck(3.0);
+        mux.note_premature_eof_recheck_progress(Some(2.5));
+        assert!(
+            !mux.note_packet_progress(false, Some(2.5)),
+            "前回 max PTS (3.0s) を超える前に episodes や recheck フラグを消してはならない"
+        );
+        assert!(mux.premature_eof_recheck_pending);
+        assert_eq!(mux.episodes, 1);
+
+        // 真に前回 EOF 位置 (3.0 + 0.05s) を超えた後は recheck が解除され、通常どおり回復リセット可能
+        mux.note_premature_eof_recheck_progress(Some(3.2));
+        assert!(!mux.premature_eof_recheck_pending);
+        assert!(mux.note_packet_progress(false, Some(3.2)));
+        assert_eq!(mux.episodes, 0);
     }
 }

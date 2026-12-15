@@ -398,6 +398,7 @@ pub(super) fn run_video_decoder(
                             prepared.decoder = sw_decoder;
                             prepared.hardware_copy = hardware_copy;
                             scaler_state = None;
+                            hw_transfer_frame = Video::empty();
                             seek_edge.latest_skipped_raw = None;
                             pending_hardware_packets.clear();
                             pending_hardware_bytes = 0;
@@ -875,6 +876,9 @@ fn drain_video_frames(
                 } else {
                     normalized_pts_seconds(raw_pts, timeline.time_base, timeline.pts_origin_seconds)
                 };
+                if *hardware_output_started || !is_hardware_frame_format(decoded.format()) {
+                    produced_frame = true;
+                }
                 if reconnect_discard_before_seconds
                     .is_some_and(|threshold| pts_seconds <= threshold)
                 {

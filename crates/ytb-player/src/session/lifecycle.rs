@@ -23,7 +23,8 @@ use super::media_load::{
 };
 use super::{
     fallback_position, paused_for_cache, video_eof_reached, ActiveStreamFailure, LoadedMedia,
-    ObservableProperty, PlayerSession, SessionEvent, SidSelection, MAX_STREAM_RETRIES_PER_MEDIA,
+    ObservableProperty, PlayerSession, SessionEvent, SidSelection, StreamRetryRecoveryProgress,
+    MAX_STREAM_RETRIES_PER_MEDIA,
 };
 
 impl PlayerSession {
@@ -319,12 +320,12 @@ impl PlayerSession {
             core.fallback_started = Instant::now();
             let _ = core.retry_origin_failure.take();
             // `retry_failed_stream` 由来の再解決だけでなく、`stream_retry_used == true` のまま
-            // ライブ最新位置復帰フォールバック等で再ロードされた場合でも回復アンカーを張り直し、
+            // ライブ最新位置復帰フォールバック等で再ロードされた場合でも回復トラッカを張り直し、
             // 安定再生後に `stream_retry_used` が永遠に解除不能になるのを防ぐ。
-            core.stream_retry_recovery_anchor = if core.stream_retry_used
+            core.stream_retry_recovery = if core.stream_retry_used
                 && core.stream_retry_count < MAX_STREAM_RETRIES_PER_MEDIA
             {
-                Some((Instant::now(), effective_start))
+                Some(StreamRetryRecoveryProgress::default())
             } else {
                 None
             };
@@ -563,6 +564,9 @@ impl PlayerSession {
                 return;
             }
             core.eof_reached = true;
+            if let Some(progress) = core.stream_retry_recovery.as_mut() {
+                progress.pause_tracking();
+            }
             if self.keep_open {
                 core.pause = true;
                 core.fallback_base = position;
@@ -855,7 +859,7 @@ impl PlayerSession {
                 core.source_url = Some(url.to_string());
                 core.stream_retry_used = false;
                 core.stream_retry_count = 0;
-                core.stream_retry_recovery_anchor = None;
+                core.stream_retry_recovery = None;
                 core.ab_loop_a = None;
                 core.ab_loop_b = None;
                 if !same_source {
@@ -866,7 +870,7 @@ impl PlayerSession {
                 }
             }
             core.retry_origin_failure = None;
-            core.stream_retry_recovery_anchor = None;
+            core.stream_retry_recovery = None;
             if clear_subtitles {
                 core.subtitles.clear();
                 if !is_initial_load {
@@ -1037,7 +1041,7 @@ impl PlayerSession {
             }
             core.stream_retry_used = true;
             core.stream_retry_count = core.stream_retry_count.saturating_add(1);
-            core.stream_retry_recovery_anchor = None;
+            core.stream_retry_recovery = None;
             (
                 core.source_url.clone().unwrap_or(url),
                 core.stream_retry_count,

@@ -77,6 +77,52 @@ struct LoadedMedia {
 pub(super) const MAX_STREAM_RETRIES_PER_MEDIA: u32 = 3;
 pub(super) const STREAM_RETRY_RECOVERY_ELAPSED: Duration = Duration::from_secs(60);
 pub(super) const STREAM_RETRY_RECOVERY_ADVANCE_SECONDS: f64 = 5.0;
+const STREAM_RETRY_MAX_TICK_DT: Duration = Duration::from_secs(2);
+
+/// ストリーム再解決後の安定再生進行を、一時停止・キャッシュ待ち・シーク跨ぎを除いた
+/// 正常再生 tick のみで累積するトラッカ。
+#[derive(Debug, Default, Clone)]
+pub(super) struct StreamRetryRecoveryProgress {
+    active_elapsed: Duration,
+    active_advance_seconds: f64,
+    last_tick_at: Option<Instant>,
+    last_position: Option<f64>,
+}
+
+impl StreamRetryRecoveryProgress {
+    pub(super) fn pause_tracking(&mut self) {
+        self.last_tick_at = None;
+        self.last_position = None;
+    }
+
+    pub(super) fn note_active_tick(
+        &mut self,
+        now: Instant,
+        position: f64,
+        speed: f64,
+        is_live: bool,
+    ) -> bool {
+        if let Some(prev_at) = self.last_tick_at {
+            let dt = now
+                .saturating_duration_since(prev_at)
+                .min(STREAM_RETRY_MAX_TICK_DT);
+            self.active_elapsed = self.active_elapsed.saturating_add(dt);
+            if !is_live && position.is_finite() {
+                if let Some(prev_pos) = self.last_position {
+                    let delta = position - prev_pos;
+                    let max_continuous = dt.as_secs_f64() * speed.clamp(0.25, 4.0) * 2.0 + 0.5;
+                    if delta > 0.0 && delta <= max_continuous {
+                        self.active_advance_seconds += delta;
+                    }
+                }
+            }
+        }
+        self.last_tick_at = Some(now);
+        self.last_position = position.is_finite().then_some(position);
+        self.active_elapsed >= STREAM_RETRY_RECOVERY_ELAPSED
+            && (is_live || self.active_advance_seconds >= STREAM_RETRY_RECOVERY_ADVANCE_SECONDS)
+    }
+}
 
 struct SessionCore {
     observers: HashMap<u64, Vec<(u64, ObservableProperty)>>,
@@ -110,7 +156,7 @@ struct SessionCore {
     source_url: Option<String>,
     stream_retry_used: bool,
     stream_retry_count: u32,
-    stream_retry_recovery_anchor: Option<(Instant, f64)>,
+    stream_retry_recovery: Option<StreamRetryRecoveryProgress>,
     retry_origin_failure: Option<ActiveStreamFailure>,
     active_load_cancel: Option<Arc<AtomicBool>>,
     ab_loop_a: Option<f64>,
@@ -238,7 +284,7 @@ impl PlayerSession {
                 source_url: None,
                 stream_retry_used: false,
                 stream_retry_count: 0,
-                stream_retry_recovery_anchor: None,
+                stream_retry_recovery: None,
                 retry_origin_failure: None,
                 active_load_cancel: None,
                 ab_loop_a: None,
@@ -506,6 +552,9 @@ impl PlayerSession {
                 core.fallback_started = Instant::now();
             }
             core.pause = pause;
+            if let Some(progress) = core.stream_retry_recovery.as_mut() {
+                progress.pause_tracking();
+            }
             let cache_paused = paused_for_cache(&core);
             let cache_update = if cache_paused != core.paused_for_cache {
                 core.paused_for_cache = cache_paused;

@@ -1343,22 +1343,36 @@ mod tests {
             .expect("連続 InvalidData 上限超過で終端エラーになること");
         assert_eq!(failure.stage, crate::model::StreamErrorStage::Decode);
 
-        // 終端ラッチ後はパケットが pop されずキューに保持されること。
-        // また Reconnect が到達しても decode_failed は解除されないこと。
+        // 終端ラッチ直後（キュー空）に Reconnect を投入し、実際に pop されても
+        // decode_failed が解除されないこと、その後に積んだパケットが消費されず
+        // バックプレッシャを保持することを確認する。
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while packet_stream.queued_events_len_for_test() > 0 && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        assert_eq!(
+            packet_stream.queued_events_len_for_test(),
+            0,
+            "ラッチ確定時点で破損パケットキューが消費済みであること"
+        );
+        packet_stream.push_control_for_test(crate::demux::DemuxEvent::Reconnect {
+            discard_before_seconds: None,
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while packet_stream.queued_events_len_for_test() > 0 && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        assert_eq!(
+            packet_stream.queued_events_len_for_test(),
+            0,
+            "decode_failed 中でも制御イベント Reconnect は pop されて処理されること"
+        );
         packet_stream.push_packet_for_test(valid_packets[6].clone());
         packet_stream.push_packet_for_test(valid_packets[7].clone());
         thread::sleep(Duration::from_millis(30));
         assert!(
             packet_stream.queued_events_len_for_test() >= 2,
-            "decode_failed 後はパケットが pop されずキューに残ること"
-        );
-        packet_stream.push_control_for_test(crate::demux::DemuxEvent::Reconnect {
-            discard_before_seconds: None,
-        });
-        thread::sleep(Duration::from_millis(30));
-        assert!(
-            packet_stream.queued_events_len_for_test() >= 2,
-            "decode_failed 中の Reconnect でラッチが解除されパケットが消費されてはならない"
+            "decode_failed 中の Reconnect 後もラッチが維持されパケットが消費されてはならない"
         );
 
         cancel.store(true, Ordering::Release);

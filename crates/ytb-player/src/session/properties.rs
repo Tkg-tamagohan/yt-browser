@@ -366,6 +366,11 @@ impl PlayerSession {
                     if !pause && core.pause {
                         core.fallback_started = Instant::now();
                     }
+                    if pause != core.pause {
+                        if let Some(progress) = core.stream_retry_recovery.as_mut() {
+                            progress.pause_tracking();
+                        }
+                    }
                     core.pause = pause;
                     (
                         core.playback.clone(),
