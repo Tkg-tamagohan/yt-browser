@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .docs_and_syntax import SKIP_DIR_NAMES
 from .model import read_text
+from .rust_cfg import _eval_cfg_non_test
 from .rust_lex import (
     _blank_rust_comments_and_strings,
     _match_rust_angle_bracket,
@@ -298,33 +299,46 @@ _DEF_ITEM_RE = re.compile(
     r"(?<!r#)(?<!::)(?<!\.)\b(struct|enum|trait|union|mod|type)\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\b"
 )
 _IMPL_KW_RE = re.compile(r"(?<!r#)(?<!::)(?<!\.)\bimpl\b")
-_FILE_SYMBOL_RE = re.compile(
-    r"(?<![A-Za-z0-9_./-])([A-Za-z0-9_./-]+\.rs)::((?:r#)?[A-Za-z_][A-Za-z0-9_]*)"
-)
+_FILE_PREFIX_RE = re.compile(r"(?<![A-Za-z0-9_./-])([A-Za-z0-9_./-]+\.rs)::")
 
-# `#[cfg(test)]` / `#[cfg(all(test, ...))]` 直後修飾の厳密判定用。
-# 括弧を跨ぐ除外定型文 `Test-only code (#[cfg(test)], tests/*) is out of scope; ...` を誤認しない。
-_CFG_TEST_ITEM_TOKEN = (
-    r"`?(?:[A-Za-z0-9_./-]+\.rs::)?(?:r#)?[A-Za-z_][A-Za-z0-9_]*"
+# `#[cfg(...)]`（`_eval_cfg_non_test(expr) is False` を満たすテスト専用属性）直後修飾の厳密判定用。
+# 括弧を跨ぐ除外定型文 `Test-only code (#[cfg(test)], tests/*) is out of scope; ...` や
+# 一般散文 `Ignore #[cfg(test)] blocks, and Foo::bar` を誤認しない。
+_CFG_TEST_QUALIFIED_ITEM = (
+    r"(?:"
+    r"`[A-Za-z0-9_./:*{}<>, -]+(?:\(\))?`"
+    r"|(?:[A-Za-z0-9_./-]+\.rs::)?(?:r#)?[A-Za-z_][A-Za-z0-9_]*"
     r"(?:<[^()\[\]{};]*>)?"
-    r"(?:::(?:<[^()\[\]{};]*>::)?(?:(?:r#)?[A-Za-z_][A-Za-z0-9_]*|\*|\{[^{}()\[\];]*\}))*"
-    r"(?:\(\))?`?"
+    r"(?:::(?:<[^()\[\]{};]*>::)?(?:(?:r#)?[A-Za-z_][A-Za-z0-9_]*|\*|\{[^{}()\[\];]*\}))+"
+    r"(?:\(\))?"
+    r"|(?:r#)?[A-Za-z_][A-Za-z0-9_]*\(\)"
+    r"|(?:r#)?[A-Za-z0-9_]*_[A-Za-z0-9_]+"
+    r"|[A-Z][A-Za-z0-9_]*"
+    r")"
 )
 _CFG_TEST_CONNECTOR = r"(?:/|,\s*(?:and|or)\b|,|\band\b|\bor\b)"
-_CFG_TEST_DIRECT_TAIL_RE = re.compile(
-    r"^#\[cfg\((?:test|all\(\s*test\b[^()]*\))\)\]`?"
+_CFG_TEST_AFTER_ATTR_RE = re.compile(
+    r"^`?"
     r"(?:\s+(?:wrappers?|helpers?|functions?|methods?|tests?))*"
     r"(?:\s+"
-    + _CFG_TEST_ITEM_TOKEN
+    + _CFG_TEST_QUALIFIED_ITEM
     + r"(?:\s*"
     + _CFG_TEST_CONNECTOR
     + r"\s*"
-    + _CFG_TEST_ITEM_TOKEN
+    + _CFG_TEST_QUALIFIED_ITEM
     + r")*\s*"
     + _CFG_TEST_CONNECTOR
     + r")?"
     r"\s*`?$"
 )
+
+
+def _is_ascii_ident_start(ch: str) -> bool:
+    return ("A" <= ch <= "Z") or ("a" <= ch <= "z") or ch == "_"
+
+
+def _is_ascii_ident_char(ch: str) -> bool:
+    return _is_ascii_ident_start(ch) or ("0" <= ch <= "9")
 
 
 def _is_rust_test_file(rel: Path) -> bool:
@@ -378,13 +392,15 @@ def _find_item_body_brace(text: str, pos: int) -> tuple[int, int] | None:
         if c == "(":
             paren_depth += 1
         elif c == ")":
-            if paren_depth > 0:
-                paren_depth -= 1
+            if paren_depth == 0:
+                return None
+            paren_depth -= 1
         elif c == "[":
             bracket_depth += 1
         elif c == "]":
-            if bracket_depth > 0:
-                bracket_depth -= 1
+            if bracket_depth == 0:
+                return None
+            bracket_depth -= 1
         elif paren_depth == 0 and bracket_depth == 0:
             if c == "<":
                 end_angle = _match_rust_angle_bracket(text, p)
@@ -398,6 +414,25 @@ def _find_item_body_brace(text: str, pos: int) -> tuple[int, int] | None:
                 return (p, end_brace)
         p += 1
     return None
+
+
+def _is_impl_item_start(text: str, impl_start: int) -> bool:
+    """`impl` キーワードが引数・戻り値等の `impl Trait` ではなく `impl` ブロック開始位置かを判定する。"""
+    p = impl_start - 1
+    while p >= 0 and text[p].isspace():
+        p -= 1
+    if p < 0:
+        return True
+    if text[p] in (";", "{", "}", "]"):
+        return True
+    if _is_ascii_ident_char(text[p]):
+        end = p + 1
+        while p >= 0 and _is_ascii_ident_char(text[p]):
+            p -= 1
+        prev_word = text[p + 1 : end]
+        if prev_word in ("unsafe", "default"):
+            return _is_impl_item_start(text, p + 1)
+    return False
 
 
 def _extract_struct_or_union_fields(body: str) -> set[str]:
@@ -736,18 +771,57 @@ def _parse_subpath_prefix(item: str) -> tuple[list[str] | None, str]:
     return (segs if segs else None), ""
 
 
-def _scan_rust_paths_with_positions(text: str) -> list[tuple[int, str, tuple[str, ...]]]:
-    """テキストから `::` パス（ジェネリクス・ターボフィッシュ・波括弧展開・`*` 対応）を抽出する。"""
+def _scan_angle_interior_paths(
+    text: str,
+    angle_start: int,
+    angle_end: int,
+    base_offset: int,
+) -> list[tuple[int, str, tuple[str, ...]]]:
+    """`<...>` 内側スライスから `::` パスを元テキスト座標付きで再帰抽出する。"""
+    if angle_end - angle_start <= 2:
+        return []
+    return _scan_rust_paths_with_positions(
+        text[angle_start + 1 : angle_end - 1],
+        base_offset=base_offset + angle_start + 1,
+    )
+
+
+def _scan_brace_inner_angle_paths(
+    inner: str,
+    inner_base_offset: int,
+) -> list[tuple[int, str, tuple[str, ...]]]:
+    """波括弧グループ `{...}` 内側に含まれるジェネリクス `<...>` 内の `::` パスを抽出する。"""
+    nested: list[tuple[int, str, tuple[str, ...]]] = []
+    n = len(inner)
+    p = 0
+    while p < n:
+        if inner[p] == "<":
+            end_angle = _match_rust_angle_bracket(inner, p)
+            if end_angle is not None and "\n" not in inner[p:end_angle]:
+                nested.extend(
+                    _scan_angle_interior_paths(inner, p, end_angle, inner_base_offset)
+                )
+                p = end_angle
+                continue
+        p += 1
+    return nested
+
+
+def _scan_rust_paths_with_positions(
+    text: str,
+    base_offset: int = 0,
+) -> list[tuple[int, str, tuple[str, ...]]]:
+    """テキストから `::` パス（ジェネリクス・ターボフィッシュ・波括弧展開・`*`・`<...>` 内再帰対応）を抽出する。"""
     found: list[tuple[int, str, tuple[str, ...]]] = []
     n = len(text)
     pos = 0
     while pos < n:
         ch = text[pos]
-        if not (ch.isalpha() or ch == "_"):
+        if not _is_ascii_ident_start(ch):
             pos += 1
             continue
-        # 識別子の途中開始を防ぐ
-        if pos > 0 and (text[pos - 1].isalnum() or text[pos - 1] == "_"):
+        # ASCII 識別子の途中開始を防ぐ（直前が日本語等の非 ASCII 文字なら開始を許可する）
+        if pos > 0 and _is_ascii_ident_char(text[pos - 1]):
             pos += 1
             continue
         m = _IDENT_AT_RE.match(text, pos)
@@ -758,12 +832,14 @@ def _scan_rust_paths_with_positions(text: str) -> list[tuple[int, str, tuple[str
         start = pos
         segs = [m.group(1)]
         cur = m.end()
+        advance_to = cur
         has_path_sep = False
         brace_expanded = False
+        nested_found: list[tuple[int, str, tuple[str, ...]]] = []
 
         while cur < n:
             probe = cur
-            # ジェネリクス `Type<...>::`（直後に `::` がある場合のみ消費する）
+            # ジェネリクス `Type<...>::`（直後に `::` がある場合のみ消費し、内側も再帰走査する）
             if probe < n and text[probe] == "<":
                 end_angle = _match_rust_angle_bracket(text, probe)
                 if (
@@ -771,24 +847,29 @@ def _scan_rust_paths_with_positions(text: str) -> list[tuple[int, str, tuple[str
                     and "\n" not in text[probe:end_angle]
                     and text[end_angle : end_angle + 2] == "::"
                 ):
+                    nested_found.extend(
+                        _scan_angle_interior_paths(text, probe, end_angle, base_offset)
+                    )
                     probe = end_angle
 
             if text[probe : probe + 2] != "::":
                 break
             after_sep = probe + 2
 
-            # ターボフィッシュ `::<...>::`
+            # ターボフィッシュ `::<...>::` または末尾ターボフィッシュ `::<...>`
             if after_sep < n and text[after_sep] == "<":
                 end_angle = _match_rust_angle_bracket(text, after_sep)
-                if (
-                    end_angle is not None
-                    and "\n" not in text[after_sep:end_angle]
-                    and text[end_angle : end_angle + 2] == "::"
-                ):
-                    after_sep = end_angle + 2
+                if end_angle is not None and "\n" not in text[after_sep:end_angle]:
+                    nested_found.extend(
+                        _scan_angle_interior_paths(text, after_sep, end_angle, base_offset)
+                    )
+                    if text[end_angle : end_angle + 2] == "::":
+                        after_sep = end_angle + 2
+                    else:
+                        # 末尾ターボフィッシュは外側 `raw` へ混入させず `cur` を据え置き、`<...>` 先へ進める
+                        advance_to = max(advance_to, end_angle)
+                        break
                 else:
-                    # `foo::<T>()` のような末尾ターボフィッシュは 2 セグメントパスではない
-                    cur = end_angle if end_angle is not None else after_sep
                     break
 
             # 波括弧グループ `Prefix::{A, B}`
@@ -807,8 +888,14 @@ def _scan_rust_paths_with_positions(text: str) -> list[tuple[int, str, tuple[str
                                     if tail
                                     else prefix_str
                                 )
-                                found.append((start, raw_item, full))
+                                found.append((base_offset + start, raw_item, full))
+                        nested_found.extend(
+                            _scan_brace_inner_angle_paths(
+                                inner, base_offset + after_sep + 1
+                            )
+                        )
                         cur = end_brace
+                        advance_to = max(advance_to, end_brace)
                         brace_expanded = True
                         break
                 break
@@ -818,6 +905,7 @@ def _scan_rust_paths_with_positions(text: str) -> list[tuple[int, str, tuple[str
                 segs.append("*")
                 has_path_sep = True
                 cur = after_sep + 1
+                advance_to = max(advance_to, cur)
                 break
 
             # 通常セグメント
@@ -827,10 +915,13 @@ def _scan_rust_paths_with_positions(text: str) -> list[tuple[int, str, tuple[str
             segs.append(nm.group(1))
             has_path_sep = True
             cur = nm.end()
+            advance_to = max(advance_to, cur)
 
         if not brace_expanded and has_path_sep and len(segs) >= 2:
-            found.append((start, text[start:cur], tuple(segs)))
-        pos = max(cur, pos + 1)
+            found.append((base_offset + start, text[start:cur], tuple(segs)))
+        if nested_found:
+            found.extend(nested_found)
+        pos = max(cur, advance_to, pos + 1)
     return found
 
 
@@ -877,6 +968,8 @@ def _extract_file_symbols(
     # impl ブロックから関連アイテムとトレイト実装を抽出し、ブロック範囲を記録する
     assoc_type_scopes: list[tuple[int, int]] = []
     for m in _IMPL_KW_RE.finditer(text):
+        if not _is_impl_item_start(text, m.start()):
+            continue
         p = _skip_ws(text, m.end())
         if p < len(text) and text[p] == "<":
             end_angle = _match_rust_angle_bracket(text, p)
@@ -966,7 +1059,9 @@ class _IndexedRustScope:
     file_idents: dict[str, frozenset[str]]
 
     def match_files(self, ref_file_path: str) -> list[str]:
-        norm = ref_file_path.replace("\\", "/").lstrip("./")
+        norm = ref_file_path.replace("\\", "/")
+        while norm.startswith("./"):
+            norm = norm[2:]
         suffix = "/" + norm
         return [
             fp
@@ -1105,37 +1200,170 @@ class RustInvariantRef:
 
 
 def _is_cfg_test_qualified(text: str, match_start: int) -> bool:
-    """`match_start` の直前が `#[cfg(test)]` / `#[cfg(all(test, ...))]` 直接修飾かを判定する。"""
+    """`match_start` の直前がテスト専用 `#[cfg(...)]` 直接修飾かを判定する。"""
     window_start = max(0, match_start - 260)
     window = text[window_start:match_start]
     cfg_idx = window.rfind("#[cfg(")
     if cfg_idx < 0:
         return False
-    tail = window[cfg_idx:]
-    return _CFG_TEST_DIRECT_TAIL_RE.fullmatch(tail) is not None
+    open_paren = cfg_idx + 5  # `#[cfg(` の `(`
+    close_paren_after = _skip_rust_balanced(window, open_paren, "(", ")")
+    if close_paren_after <= open_paren + 1 or window[close_paren_after - 1] != ")":
+        return False
+    expr = window[open_paren + 1 : close_paren_after - 1]
+    k = _skip_ws(window, close_paren_after)
+    if k >= len(window) or window[k] != "]":
+        return False
+    # 索引側 `_strip_cfg_test_items` と同一の判定器で test 専用属性か確認する
+    if _eval_cfg_non_test(expr) is not False:
+        return False
+    tail = window[k + 1 :]
+    return _CFG_TEST_AFTER_ATTR_RE.fullmatch(tail) is not None
+
+
+def _consume_file_symbol_suffix(
+    text: str,
+    after_sep: int,
+    file_path: str,
+) -> tuple[int, list[tuple[str, tuple[str, ...]]], list[tuple[int, str, tuple[str, ...]]]]:
+    """`file.rs::` 直後のシンボル連鎖・波括弧グループ・`<...>` 内再帰パスを解析する。"""
+    n = len(text)
+    if after_sep >= n:
+        return after_sep, [], []
+
+    # `file.rs::{a, b, Type::member}`
+    if text[after_sep] == "{":
+        end_brace = _skip_rust_balanced(text, after_sep, "{", "}")
+        if end_brace > after_sep + 1 and text[end_brace - 1] == "}":
+            inner = text[after_sep + 1 : end_brace - 1]
+            expanded = _expand_brace_group_items(inner)
+            if expanded:
+                items = [
+                    (f"{file_path}::{'::'.join(tail)}", tail)
+                    for tail in expanded
+                    if tail
+                ]
+                nested = _scan_brace_inner_angle_paths(inner, after_sep + 1)
+                return end_brace, items, nested
+        return after_sep, [], []
+
+    # `file.rs::symbol`, `file.rs::Type::member`, `file.rs::Type::{a, b}`, `file.rs::func::<T>()`
+    m1 = _IDENT_AT_RE.match(text, after_sep)
+    if m1 is None:
+        return after_sep, [], []
+
+    segs = [m1.group(1)]
+    cur = m1.end()
+    mask_end = cur
+    brace_items: list[tuple[str, tuple[str, ...]]] = []
+    nested: list[tuple[int, str, tuple[str, ...]]] = []
+
+    while cur < n:
+        probe = cur
+        if probe < n and text[probe] == "<":
+            end_angle = _match_rust_angle_bracket(text, probe)
+            if (
+                end_angle is not None
+                and "\n" not in text[probe:end_angle]
+                and text[end_angle : end_angle + 2] == "::"
+            ):
+                nested.extend(_scan_angle_interior_paths(text, probe, end_angle, 0))
+                probe = end_angle
+
+        if text[probe : probe + 2] != "::":
+            break
+        next_pos = probe + 2
+
+        if next_pos < n and text[next_pos] == "<":
+            end_angle = _match_rust_angle_bracket(text, next_pos)
+            if end_angle is not None and "\n" not in text[next_pos:end_angle]:
+                nested.extend(_scan_angle_interior_paths(text, next_pos, end_angle, 0))
+                if text[end_angle : end_angle + 2] == "::":
+                    next_pos = end_angle + 2
+                else:
+                    mask_end = max(mask_end, end_angle)
+                    break
+            else:
+                break
+
+        if next_pos < n and text[next_pos] == "{":
+            end_brace = _skip_rust_balanced(text, next_pos, "{", "}")
+            if end_brace > next_pos + 1 and text[end_brace - 1] == "}":
+                inner = text[next_pos + 1 : end_brace - 1]
+                expanded = _expand_brace_group_items(inner)
+                if expanded:
+                    prefix_str = f"{file_path}::{'::'.join(segs)}"
+                    for tail in expanded:
+                        full = tuple(segs) + tail
+                        raw_item = (
+                            f"{prefix_str}::{'::'.join(tail)}" if tail else prefix_str
+                        )
+                        brace_items.append((raw_item, full))
+                    nested.extend(_scan_brace_inner_angle_paths(inner, next_pos + 1))
+                    cur = end_brace
+                    mask_end = max(mask_end, end_brace)
+                    break
+            break
+
+        if next_pos < n and text[next_pos] == "*":
+            segs.append("*")
+            cur = next_pos + 1
+            mask_end = max(mask_end, cur)
+            break
+
+        nm = _IDENT_AT_RE.match(text, next_pos)
+        if nm is None:
+            break
+        segs.append(nm.group(1))
+        cur = nm.end()
+        mask_end = max(mask_end, cur)
+
+    if brace_items:
+        return mask_end, brace_items, nested
+    return mask_end, [(f"{file_path}::{text[after_sep:cur]}", tuple(segs))], nested
 
 
 def extract_rust_invariant_refs(text: str) -> list[RustInvariantRef]:
-    """自然文テキストから Rust 参照（`file.rs::symbol` と `::` パス）を抽出する。"""
+    """自然文テキストから Rust 参照（`file.rs::...` と `::` パス）を抽出する。"""
     refs: list[RustInvariantRef] = []
 
-    # (a) `file.rs::symbol` を先に抽出し、長さ維持で空白マスクして `.rs::` 誤抽出を防ぐ
+    # (a) `file.rs::symbol` / `file.rs::Type::member` / `file.rs::{a, b}` を先に抽出して空白マスクする
     chars = list(text)
-    for m in _FILE_SYMBOL_RE.finditer(text):
+    cursor = 0
+    for m in _FILE_PREFIX_RE.finditer(text):
+        if m.start() < cursor:
+            continue
         file_path = m.group(1)
-        symbol = _strip_raw_prefix(m.group(2))
-        refs.append(
-            RustInvariantRef(
-                kind="file_symbol",
-                raw=m.group(0),
-                segments=(symbol,),
-                file_path=file_path,
-                cfg_test=_is_cfg_test_qualified(text, m.start()),
-            )
+        mask_end, file_items, nested_paths = _consume_file_symbol_suffix(
+            text, m.end(), file_path
         )
-        for idx in range(m.start(), m.end()):
+        if not file_items:
+            continue
+        cfg_test = _is_cfg_test_qualified(text, m.start())
+        for raw_item, segs in file_items:
+            refs.append(
+                RustInvariantRef(
+                    kind="file_symbol",
+                    raw=raw_item,
+                    segments=segs,
+                    file_path=file_path,
+                    cfg_test=cfg_test,
+                )
+            )
+        for nested_start, nested_raw, nested_segs in nested_paths:
+            refs.append(
+                RustInvariantRef(
+                    kind="path",
+                    raw=nested_raw,
+                    segments=nested_segs,
+                    file_path=None,
+                    cfg_test=_is_cfg_test_qualified(text, nested_start),
+                )
+            )
+        for idx in range(m.start(), mask_end):
             if chars[idx] != "\n":
                 chars[idx] = " "
+        cursor = mask_end
     masked = "".join(chars)
 
     # (b) 波括弧展開 `Prefix::{A, B}` および (c) 通常 `::` パスを抽出
@@ -1150,6 +1378,57 @@ def extract_rust_invariant_refs(text: str) -> list[RustInvariantRef]:
             )
         )
     return refs
+
+
+def _check_path_segments(
+    q_name: str,
+    raw: str,
+    segments: tuple[str, ...],
+    scope: _IndexedRustScope,
+    add_error,
+) -> None:
+    """2 段階照合（全セグメント実在 + 具象型メンバー結合）を実行する。"""
+    # 1 段階目: `crate` / `super` / `self` / `*` 以外の全セグメントが索引に実在すること
+    # （具象型末尾の標準 derive/trait メソッドはソース未出現でも 2 段階目と同様に許容する）
+    last_is_std_trait_method = (
+        len(segments) >= 2
+        and segments[-1] in STD_DERIVE_OR_TRAIT_METHODS
+        and bool(
+            (lhs_kinds := scope.defined_types.get(segments[-2]))
+            and lhs_kinds <= _CONCRETE_TYPE_KINDS
+        )
+    )
+    missing = [
+        seg
+        for seg_idx, seg in enumerate(segments)
+        if seg not in _IGNORED_PATH_SEGMENTS
+        and seg not in scope.idents
+        and not (last_is_std_trait_method and seg_idx == len(segments) - 1)
+    ]
+    if missing:
+        missing_str = ", ".join(f"`{s}`" for s in missing)
+        add_error(
+            f".agents/invariants.json: `{q_name}` の Rust 識別子 `{raw}` に"
+            f"未定義セグメント {missing_str} が含まれる"
+        )
+        return
+
+    # 2 段階目: 末尾 2 セグメント `(lhs, rhs)` で `lhs` が具象型定義のみの場合のメンバー結合検査
+    if len(segments) >= 2:
+        lhs, rhs = segments[-2], segments[-1]
+        if rhs != "*":
+            lhs_kinds = scope.defined_types.get(lhs)
+            if lhs_kinds and lhs_kinds <= _CONCRETE_TYPE_KINDS:
+                members = scope.type_members.get(lhs, frozenset())
+                if (
+                    rhs not in members
+                    and (lhs, rhs) not in scope.exact_pairs
+                    and rhs not in STD_DERIVE_OR_TRAIT_METHODS
+                ):
+                    add_error(
+                        f".agents/invariants.json: `{q_name}` の Rust 識別子 `{raw}` で"
+                        f"型 `{lhs}` にメンバー `{rhs}` が存在しない"
+                    )
 
 
 def check_invariant_rust_identifiers(
@@ -1183,12 +1462,18 @@ def check_invariant_rust_identifiers(
                         f"ファイル `{ref.file_path}` が crates/ 配下に存在しない"
                     )
                     continue
-                symbol = ref.segments[0]
-                if not any(symbol in scope.file_idents[fp] for fp in matched_files):
+                head_symbol = ref.segments[0]
+                if head_symbol != "*" and not any(
+                    head_symbol in scope.file_idents[fp] for fp in matched_files
+                ):
                     add_error(
                         f".agents/invariants.json: `{q_name}` の Rust 参照 `{ref.raw}` の"
-                        f"シンボル `{symbol}` が対象ファイルに存在しない"
+                        f"シンボル `{head_symbol}` が対象ファイルに存在しない"
                     )
+                    continue
+                # `file.rs::Type::member` のように 2 セグメント以上続く場合はパス 2 段階照合も適用する
+                if len(ref.segments) >= 2:
+                    _check_path_segments(q_name, ref.raw, ref.segments, scope, add_error)
                 continue
 
             # path 参照: 標準・外部クレート許可リスト（ただし内部定義があれば検査対象に残す）
@@ -1200,47 +1485,6 @@ def check_invariant_rust_identifiers(
                 continue
 
             checked += 1
-
-            # 1 段階目: `crate` / `super` / `self` / `*` 以外の全セグメントが索引に実在すること
-            # （具象型末尾の標準 derive/trait メソッドはソース未出現でも 2 段階目と同様に許容する）
-            last_is_std_trait_method = (
-                len(ref.segments) >= 2
-                and ref.segments[-1] in STD_DERIVE_OR_TRAIT_METHODS
-                and bool(
-                    (lhs_kinds := scope.defined_types.get(ref.segments[-2]))
-                    and lhs_kinds <= _CONCRETE_TYPE_KINDS
-                )
-            )
-            missing = [
-                seg
-                for seg_idx, seg in enumerate(ref.segments)
-                if seg not in _IGNORED_PATH_SEGMENTS
-                and seg not in scope.idents
-                and not (last_is_std_trait_method and seg_idx == len(ref.segments) - 1)
-            ]
-            if missing:
-                missing_str = ", ".join(f"`{s}`" for s in missing)
-                add_error(
-                    f".agents/invariants.json: `{q_name}` の Rust 識別子 `{ref.raw}` に"
-                    f"未定義セグメント {missing_str} が含まれる"
-                )
-                continue
-
-            # 2 段階目: 末尾 2 セグメント `(lhs, rhs)` で `lhs` が具象型定義のみの場合のメンバー結合検査
-            if len(ref.segments) >= 2:
-                lhs, rhs = ref.segments[-2], ref.segments[-1]
-                if rhs != "*":
-                    lhs_kinds = scope.defined_types.get(lhs)
-                    if lhs_kinds and lhs_kinds <= _CONCRETE_TYPE_KINDS:
-                        members = scope.type_members.get(lhs, frozenset())
-                        if (
-                            rhs not in members
-                            and (lhs, rhs) not in scope.exact_pairs
-                            and rhs not in STD_DERIVE_OR_TRAIT_METHODS
-                        ):
-                            add_error(
-                                f".agents/invariants.json: `{q_name}` の Rust 識別子 `{ref.raw}` で"
-                                f"型 `{lhs}` にメンバー `{rhs}` が存在しない"
-                            )
+            _check_path_segments(q_name, ref.raw, ref.segments, scope, add_error)
 
     return checked, errors

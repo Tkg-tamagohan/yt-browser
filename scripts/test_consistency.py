@@ -1017,7 +1017,7 @@ fn db_bad_01_without_attr() {}
             )
 
     def test_sc06_invariants_rust_identifiers(self) -> None:
-        """SC06-RS-01..09: C-08 の invariants.json 内 Rust 識別子実在・型メンバー結合検査。"""
+        """SC06-RS-01..14: C-08 の invariants.json 内 Rust 識別子実在・型メンバー結合検査。"""
 
         def write_rust_fixture(
             root: Path,
@@ -1049,10 +1049,27 @@ fn db_bad_01_without_attr() {}
                 "pub mod worker;\n"
                 "\n"
                 "macro_rules! define_macro_enum {\n"
-                "    () => { pub enum MacroEnum { Generated } };\n"
+                "    () => { pub enum MacroEnum { Generated, GenericOnly } };\n"
                 "}\n"
                 "define_macro_enum!();\n"
                 "pub fn use_macro_enum() -> MacroEnum { MacroEnum::Generated }\n"
+                "pub fn use_macro_in_generic() { let _ = std::mem::size_of::<MacroEnum::GenericOnly>(); }\n"
+                "\n"
+                "pub trait InternalView { fn view_id(&self) -> u32 { 0 } }\n"
+                "pub struct RealWidget;\n"
+                "impl InternalView for RealWidget {}\n"
+                "pub fn mount(v: impl InternalView) {\n"
+                "    const LOCAL_MAGIC: usize = 42;\n"
+                "    fn unrelated_inner_helper() {}\n"
+                "    pub type LocalAlias = RealWidget;\n"
+                "    let _ = (v.view_id(), LOCAL_MAGIC);\n"
+                "    unrelated_inner_helper();\n"
+                "}\n"
+                "pub fn make_view() -> impl InternalView {\n"
+                "    fn ret_inner_helper() {}\n"
+                "    ret_inner_helper();\n"
+                "    RealWidget\n"
+                "}\n"
                 "\n"
                 "#[derive(Default)]\n"
                 "pub struct Player { pub volume: u8 }\n"
@@ -1085,6 +1102,8 @@ fn db_bad_01_without_attr() {}
             )
             _write_text(
                 root / "crates/demo-crate/src/modal.rs",
+                "pub struct DismissModal;\n"
+                "impl DismissModal { pub fn close(&self) {} }\n"
                 "pub fn modal_overlay_closable() -> bool { true }\n"
                 "#[cfg(test)]\n"
                 "fn test_only_modal_fn() {}\n",
@@ -1146,7 +1165,7 @@ fn db_bad_01_without_attr() {}
             }
 
         # SC06-RS-01: 正常系（型メソッド・列挙・ジェネリクス・ターボフィッシュ・波括弧・ワイルドカード・
-        # マクロ生成ペア・derive メソッド・file.rs::symbol・標準/外部許可・末尾ターボフィッシュ非誤抽出）
+        # マクロ生成ペア・derive メソッド・file.rs::symbol/Type::member/{a,b}・標準/外部許可・末尾ターボフィッシュ）
         with self.subTest(case="SC06-RS-01_valid_rust_refs"):
             with tempfile.TemporaryDirectory() as td:
                 root = Path(td)
@@ -1155,10 +1174,13 @@ fn db_bad_01_without_attr() {}
                     {
                         "rust_valid_rule": make_q(
                             "Verify Player::flush_pending_drag, Player::default, PlayerAlias::other_only_method, "
-                            "PlayState::{Playing, Paused}, PlayState::*, MacroEnum::Generated, "
+                            "PlayState::{Playing, Paused}, PlayState::*, MacroEnum::Generated, MacroEnum::GenericOnly, "
                             "Wrapper<u32>::unwrap_inner, Wrapper::<u32>::unwrap_inner, "
                             "crate::worker::run_job, demo_crate::ffmpeg::probe_stream, "
-                            "modal.rs::modal_overlay_closable, items.collect::<Vec<_>>(), "
+                            "a.as_any().is::<crate::modal::DismissModal>(), "
+                            "modal.rs::modal_overlay_closable, ./modal.rs::DismissModal::close, "
+                            "modal.rs::{modal_overlay_closable, DismissModal::close}, "
+                            "items.collect::<Vec<_>>(), "
                             "std::sync::Arc::new, AtomicBool::new, Ordering::SeqCst, "
                             "Duration::from_secs, tracing::warn!, gpui::Window::new, MouseButton::Right."
                         )
@@ -1276,6 +1298,106 @@ fn db_bad_01_without_attr() {}
                 None,
                 ("未定義セグメント `GhostVariant`",),
             ),
+            (
+                "SC06-RS-10a_trailing_turbofish_inner_path_error",
+                {
+                    "q": make_q(
+                        "Check a.as_any().is::<crate::modal::GhostModal>() and "
+                        "std::mem::size_of::<GhostType::Bad>()."
+                    )
+                },
+                None,
+                (
+                    "未定義セグメント `GhostModal`",
+                    "未定義セグメント `GhostType`, `Bad`",
+                ),
+            ),
+            (
+                "SC06-RS-10b_outer_path_with_trailing_turbofish_clean_raw",
+                {"q": make_q("Check Player::flush_pending_drag::<GhostType::Bad>().")},
+                None,
+                ("`GhostType::Bad` に未定義セグメント `GhostType`, `Bad`",),
+            ),
+            (
+                "SC06-RS-10c_generic_and_turbofish_and_brace_inner_path_error",
+                {
+                    "q": make_q(
+                        "Check Wrapper<GhostA::Bad>::unwrap_inner, "
+                        "Wrapper::<GhostB::Bad>::unwrap_inner, and "
+                        "crate::{Wrapper<GhostC::Bad>::unwrap_inner}."
+                    )
+                },
+                None,
+                (
+                    "未定義セグメント `GhostA`, `Bad`",
+                    "未定義セグメント `GhostB`, `Bad`",
+                    "未定義セグメント `GhostC`, `Bad`",
+                ),
+            ),
+            (
+                "SC06-RS-11a_file_symbol_chained_nonexistent_member",
+                {"q": make_q("Check modal.rs::DismissModal::nonexistent_method.")},
+                None,
+                ("未定義セグメント `nonexistent_method`",),
+            ),
+            (
+                "SC06-RS-11b_file_symbol_chained_wrong_type_binding",
+                {"q": make_q("Check modal.rs::DismissModal::flush_pending_drag.")},
+                None,
+                ("型 `DismissModal` にメンバー `flush_pending_drag` が存在しない",),
+            ),
+            (
+                "SC06-RS-11c_file_symbol_brace_missing_member",
+                {"q": make_q("Check modal.rs::{modal_overlay_closable, missing_in_brace}.")},
+                None,
+                ("シンボル `missing_in_brace` が対象ファイルに存在しない",),
+            ),
+            (
+                "SC06-RS-11d_file_symbol_parent_relative_not_stripped",
+                {"q": make_q("Check ../modal.rs::modal_overlay_closable.")},
+                None,
+                ("ファイル `../modal.rs` が crates/ 配下に存在しない",),
+            ),
+            (
+                "SC06-RS-12_impl_trait_arg_and_return_do_not_pollute_members",
+                {
+                    "q": make_q(
+                        "Check RealWidget::unrelated_inner_helper, "
+                        "RealWidget::LOCAL_MAGIC, and RealWidget::ret_inner_helper."
+                    )
+                },
+                None,
+                (
+                    "型 `RealWidget` にメンバー `unrelated_inner_helper` が存在しない",
+                    "型 `RealWidget` にメンバー `LOCAL_MAGIC` が存在しない",
+                    "型 `RealWidget` にメンバー `ret_inner_helper` が存在しない",
+                ),
+            ),
+            (
+                "SC06-RS-13_cfg_test_prose_exclusion_not_treated_as_qualified",
+                {
+                    "q": make_q(
+                        "Ignore #[cfg(test)] blocks, and Player::test_only_helper must be checked. "
+                        "Test-only #[cfg(test)] code and WindowTestFixture::build. "
+                        "Ignore #[cfg(test)] tests and WorkerTestHarness::run."
+                    )
+                },
+                None,
+                (
+                    "未定義セグメント `test_only_helper`",
+                    "未定義セグメント `WindowTestFixture`, `build`",
+                    "未定義セグメント `WorkerTestHarness`, `run`",
+                ),
+            ),
+            (
+                "SC06-RS-14_japanese_adjacent_path_not_dropped",
+                {"q": make_q("のGhostType::nonexistentやでPlayer::other_only_methodを呼ぶ。")},
+                None,
+                (
+                    "未定義セグメント `GhostType`, `nonexistent`",
+                    "型 `Player` にメンバー `other_only_method` が存在しない",
+                ),
+            ),
         )
         for case_name, questions, extra_files, expected_msgs in negative_cases:
             with self.subTest(case=case_name):
@@ -1288,7 +1410,7 @@ fn db_bad_01_without_attr() {}
                     for expected_msg in expected_msgs:
                         self.assertIn(expected_msg, joined)
 
-        # SC06-RS-06f: `#[cfg(test)]` 直接修飾 3 パターン + `file.rs::symbol` テスト修飾は OK
+        # SC06-RS-06f + SC06-RS-13b: `#[cfg(test)]` / `#[cfg(all(windows, test))]` 直接修飾は OK
         with self.subTest(case="SC06-RS-06f_cfg_test_qualified_patterns_ok"):
             with tempfile.TemporaryDirectory() as td:
                 root = Path(td)
@@ -1298,6 +1420,7 @@ fn db_bad_01_without_attr() {}
                         "cfg_test_ok": make_q(
                             "Allow #[cfg(test)] Player::test_only_helper, "
                             "#[cfg(all(test, windows))] Player::win_test_helper, "
+                            "#[cfg(all(windows, test))] Player::win_test_helper, "
                             "#[cfg(test)] helpers Player::test_only_helper / WindowTestFixture::build "
                             "and WorkerTestHarness::run, "
                             "and #[cfg(test)] modal.rs::test_only_modal_fn."
@@ -1306,6 +1429,12 @@ fn db_bad_01_without_attr() {}
                 )
                 res = cdc.check_dev_assets_and_invariants(root)
                 self.assertEqual(res.worst(), cdc.OK, res.items)
+                # 関数内 `type LocalAlias` が `impl Trait` 誤認で `defined_types` から欠落しないことも確認
+                idx = cdc.RustSymbolIndex.from_root(root)
+                self.assertIn("type", idx.prod_scope.defined_types.get("LocalAlias", frozenset()))
+                # `Player::flush_pending_drag::<GhostType::Bad>()` で外側パスの `raw` が汚染されないこと
+                refs = cdc.extract_rust_invariant_refs("Player::flush_pending_drag::<GhostType::Bad>()")
+                self.assertEqual([r.raw for r in refs], ["Player::flush_pending_drag", "GhostType::Bad"])
 
         # SC06-RS-08: `crates/` 配下でも `.rs` に一致しないエントリ（例: Lua）は検査対象外
         with self.subTest(case="SC06-RS-08_non_rs_under_crates_skipped"):
@@ -2003,7 +2132,7 @@ fn db_bad_01_without_attr() {}
 
     def test_sc06_consistency_package_unified_reexports(self) -> None:
         import rust_cycle_check
-        from _consistency import dev_assets, model, rust_cfg, rust_lex
+        from _consistency import dev_assets, model, rust_cfg, rust_invariants, rust_lex
 
         self.assertTrue((model.ROOT / "Cargo.toml").is_file())
         self.assertEqual(cdc.ROOT, model.ROOT)
@@ -2020,6 +2149,13 @@ fn db_bad_01_without_attr() {}
         self.assertIs(rust_cycle_check._strip_cfg_test_items, rust_lex._strip_cfg_test_items)
         self.assertIs(cdc._eval_cfg_non_test, rust_cfg._eval_cfg_non_test)
         self.assertIs(rust_cycle_check._eval_cfg_non_test, rust_cfg._eval_cfg_non_test)
+        self.assertIs(cdc.RustSymbolIndex, rust_invariants.RustSymbolIndex)
+        self.assertIs(cdc.RustInvariantRef, rust_invariants.RustInvariantRef)
+        self.assertIs(cdc.extract_rust_invariant_refs, rust_invariants.extract_rust_invariant_refs)
+        self.assertIs(
+            cdc.check_invariant_rust_identifiers,
+            rust_invariants.check_invariant_rust_identifiers,
+        )
 
 
 if __name__ == "__main__":
