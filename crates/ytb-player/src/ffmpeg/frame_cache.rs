@@ -504,12 +504,12 @@ impl VideoPlaybackShared {
         self.set_eof();
     }
 
-    pub(super) fn set_error_for_generation(&self, error: String, generation: u64) {
-        self.set_failure_for_generation(StreamErrorStage::Demux, error, generation);
+    pub(super) fn set_error_for_generation(&self, error: String, generation: u64) -> bool {
+        self.set_failure_for_generation(StreamErrorStage::Demux, error, generation)
     }
 
-    pub(super) fn set_decode_error_for_generation(&self, error: String, generation: u64) {
-        self.set_failure_for_generation(StreamErrorStage::Decode, error, generation);
+    pub(super) fn set_decode_error_for_generation(&self, error: String, generation: u64) -> bool {
+        self.set_failure_for_generation(StreamErrorStage::Decode, error, generation)
     }
 
     fn set_failure_for_generation(
@@ -517,11 +517,11 @@ impl VideoPlaybackShared {
         stage: StreamErrorStage,
         message: String,
         generation: u64,
-    ) {
+    ) -> bool {
         let Some(_guard) = self.decode_write_guard(generation) else {
-            return;
+            return false;
         };
-        self.set_failure(stage, message);
+        self.set_failure(stage, message)
     }
 
     /// 逆コマ送り用キャッシュから目標時刻以前で最も近いフレームを返す。
@@ -986,20 +986,23 @@ impl VideoPlaybackShared {
         self.eof_reached.store(true, Ordering::Release);
     }
 
-    pub(super) fn set_error(&self, error: String) {
-        self.set_failure(StreamErrorStage::Demux, error);
+    pub(super) fn set_error(&self, error: String) -> bool {
+        self.set_failure(StreamErrorStage::Demux, error)
     }
 
     #[cfg(test)]
     pub(crate) fn set_decode_error_for_test(&self, error: String) {
-        self.set_failure(StreamErrorStage::Decode, error);
+        let _ = self.set_failure(StreamErrorStage::Decode, error);
     }
 
-    /// 一次原因を保護するため先勝ちでエラーを格納する。
-    fn set_failure(&self, stage: StreamErrorStage, message: String) {
+    /// 一次原因を保護するため先勝ちでエラーを格納し、初回格納時のみ `true` を返す。
+    fn set_failure(&self, stage: StreamErrorStage, message: String) -> bool {
         let mut guard = self.error.lock().expect("video error poisoned");
         if guard.is_none() {
             *guard = Some(StreamFailure { stage, message });
+            true
+        } else {
+            false
         }
     }
 }

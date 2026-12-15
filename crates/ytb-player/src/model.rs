@@ -293,22 +293,26 @@ impl StreamingPcmBuffer {
         self.eof.load(Ordering::Acquire)
     }
 
-    pub fn set_error(&self, error: String) {
-        self.set_failure(StreamErrorStage::Demux, error);
+    pub fn set_error(&self, error: String) -> bool {
+        self.set_failure(StreamErrorStage::Demux, error)
     }
 
-    pub fn set_decode_error(&self, error: String) {
-        self.set_failure(StreamErrorStage::Decode, error);
+    pub fn set_decode_error(&self, error: String) -> bool {
+        self.set_failure(StreamErrorStage::Decode, error)
     }
 
-    /// 一次原因を保護するため先勝ちでエラーを格納する。
-    fn set_failure(&self, stage: StreamErrorStage, message: String) {
+    /// 一次原因を保護するため先勝ちでエラーを格納し、初回格納時のみ `true` を返す。
+    fn set_failure(&self, stage: StreamErrorStage, message: String) -> bool {
         let mut guard = self.error.lock().expect("streaming pcm error poisoned");
-        if guard.is_none() {
+        let stored = if guard.is_none() {
             *guard = Some(StreamFailure { stage, message });
-        }
+            true
+        } else {
+            false
+        };
         drop(guard);
         self.ring.wake_waiters();
+        stored
     }
 
     pub fn failure(&self) -> Option<StreamFailure> {
@@ -1558,8 +1562,8 @@ mod tests {
         assert!(buffer.failure().is_none());
         assert!(buffer.error().is_none());
 
-        buffer.set_error("demux disconnected".to_string());
-        buffer.set_decode_error("secondary decode error".to_string());
+        assert!(buffer.set_error("demux disconnected".to_string()));
+        assert!(!buffer.set_decode_error("secondary decode error".to_string()));
         assert_eq!(
             buffer.failure(),
             Some(StreamFailure {
@@ -1572,8 +1576,8 @@ mod tests {
         buffer.clear();
         assert!(buffer.failure().is_none());
 
-        buffer.set_decode_error("primary decode error".to_string());
-        buffer.set_error("secondary demux error".to_string());
+        assert!(buffer.set_decode_error("primary decode error".to_string()));
+        assert!(!buffer.set_error("secondary demux error".to_string()));
         assert_eq!(
             buffer.failure(),
             Some(StreamFailure {

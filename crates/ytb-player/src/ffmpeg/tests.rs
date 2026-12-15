@@ -1133,12 +1133,12 @@ fn i474_p2_01_video_playback_shared_preserves_first_failure_stage_and_message() 
     shared.set_decode_generation(3);
 
     // 世代不一致のエラーは無視される
-    shared.set_decode_error_for_generation("stale decode".to_string(), 2);
+    assert!(!shared.set_decode_error_for_generation("stale decode".to_string(), 2));
     assert!(shared.failure().is_none());
 
-    // 先勝ち: Demux のあとに Decode を書き込んでも一次原因 Demux が保持される
-    shared.set_error_for_generation("demux broken pipe".to_string(), 3);
-    shared.set_decode_error_for_generation("secondary decode fail".to_string(), 3);
+    // 先勝ち: Demux のあとに Decode を書き込んでも一次原因 Demux が保持され、2 回目は false を返す
+    assert!(shared.set_error_for_generation("demux broken pipe".to_string(), 3));
+    assert!(!shared.set_decode_error_for_generation("secondary decode fail".to_string(), 3));
     assert_eq!(
         shared.failure(),
         Some(crate::model::StreamFailure {
@@ -1150,8 +1150,8 @@ fn i474_p2_01_video_playback_shared_preserves_first_failure_stage_and_message() 
     // clear 後は再び登録でき、Decode 先勝ちも維持される
     shared.clear();
     assert!(shared.failure().is_none());
-    shared.set_decode_error_for_generation("primary decode fail".to_string(), 3);
-    shared.set_error_for_generation("secondary demux fail".to_string(), 3);
+    assert!(shared.set_decode_error_for_generation("primary decode fail".to_string(), 3));
+    assert!(!shared.set_error_for_generation("secondary demux fail".to_string(), 3));
     assert_eq!(
         shared.failure(),
         Some(crate::model::StreamFailure {

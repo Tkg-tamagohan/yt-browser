@@ -360,7 +360,9 @@ impl VideoPlaybackHandle {
         }
         match self.demuxer.seek_with_cache_mode(seconds, keep_cache) {
             Ok(generation) => self.shared.set_decode_generation(generation),
-            Err(error) => self.shared.set_error(error.to_string()),
+            Err(error) => {
+                let _ = self.shared.set_error(error.to_string());
+            }
         }
     }
 

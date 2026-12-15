@@ -728,6 +728,39 @@ impl DemuxPacketStream {
         }
     }
 
+    /// デコード失敗ラッチ後に制御イベント（またはクローズ・キャンセル）だけを待機する。
+    /// 先頭が `DemuxEvent::Packet` の間は pop せずメモリ予算を保持することで、
+    /// 一時停止中などのバックプレッシャ喪失による無制限 HTTP ダウンロードと CPU 空転を防ぐ。
+    pub fn pop_control_or_wait(&self, cancel: &AtomicBool) -> Option<DemuxEvent> {
+        let mut inner = self.inner.lock().expect("packet queue poisoned");
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return None;
+            }
+            if let Some((front, _)) = inner.events.front() {
+                if !matches!(front, DemuxEvent::Packet(_)) {
+                    let (event, bytes) = inner.events.pop_front().expect("front checked");
+                    inner.used_bytes = inner.used_bytes.saturating_sub(bytes);
+                    drop(inner);
+                    self.memory.release(bytes);
+                    if bytes > 0 {
+                        self.space_available.notify_all();
+                    }
+                    return Some(event);
+                }
+            }
+            if inner.closed {
+                return None;
+            }
+            let timeout = Duration::from_millis(50);
+            let (next_guard, _) = self
+                .woke
+                .wait_timeout(inner, timeout)
+                .expect("packet queue poisoned");
+            inner = next_guard;
+        }
+    }
+
     pub(crate) fn close(&self) {
         let released = {
             let mut inner = self.inner.lock().expect("packet queue poisoned");
@@ -1468,6 +1501,9 @@ fn process_control(
                 reset_positions_for_seek(state, target_seconds);
                 clear_and_broadcast_seek(state, target_seconds, generation, cache_leading_frames);
             } else if let Err(error) = &result {
+                // Seek 失敗時は DemuxEvent::Error を確定送出するため eof=true へ遷移させ、
+                // 直前のバックオフ中断で残った needs_reopen による旧位置再接続と二重エラーを防ぐ。
+                *eof = true;
                 for (_, queue) in [&state.video_stream, &state.audio_stream]
                     .into_iter()
                     .flatten()
@@ -1865,7 +1901,7 @@ fn run_demux_thread(
         if eof {
             match control_rx.recv_timeout(Duration::from_millis(20)) {
                 Ok(control) => {
-                    if process_control(&mut ictx, &state, control, &mut eof) {
+                    if process_control(&mut ictx, &state, control, &mut eof) || eof {
                         reconnect.reset_all();
                     }
                 }
@@ -1877,7 +1913,7 @@ fn run_demux_thread(
         let mut received_any_control = false;
         while let Ok(control) = control_rx.try_recv() {
             received_any_control = true;
-            if process_control(&mut ictx, &state, control, &mut eof) {
+            if process_control(&mut ictx, &state, control, &mut eof) || eof {
                 reconnect.reset_all();
             }
         }
@@ -1889,7 +1925,7 @@ fn run_demux_thread(
             if !received_any_control {
                 match control_rx.recv_timeout(RECONNECT_BACKOFF_POLL_INTERVAL) {
                     Ok(control) => {
-                        if process_control(&mut ictx, &state, control, &mut eof) {
+                        if process_control(&mut ictx, &state, control, &mut eof) || eof {
                             reconnect.reset_all();
                         }
                     }
@@ -3230,7 +3266,7 @@ mod tests {
                 let hit = hits_srv.fetch_add(1, Ordering::AcqRel);
                 if hit == 0 {
                     let header = format!(
-                        "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Type: video/x-matroska\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        "HTTP/1.1 200 OK\r\nAccept-Ranges: none\r\nContent-Type: video/x-matroska\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         payload_srv.len()
                     );
                     let _ = stream.write_all(header.as_bytes());
@@ -3248,6 +3284,7 @@ mod tests {
 
         let mut lavf = BTreeMap::new();
         lavf.insert("reconnect".to_string(), "0".to_string());
+        lavf.insert("reconnect_on_network_error".to_string(), "0".to_string());
         let input = MediaInput::remote(format!("http://{addr}/stream.mkv"), BTreeMap::new(), lavf);
         let opened = SharedPacketDemuxer::open_with_selection(input, None, 256 * 1024, true, true)
             .expect("open remote stream");
@@ -3281,6 +3318,186 @@ mod tests {
             elapsed < Duration::from_millis(200),
             "750ms バックオフ待機中の stop() が 200ms 以内に完了すること: {:?}",
             elapsed
+        );
+    }
+
+    #[test]
+    fn i474_r1_01_pop_control_or_wait_retains_packet_budget_and_wakes_on_seek_or_close() {
+        let shared = Arc::new(SharedPacketMemory::new(16 * 1024));
+        let stream = Arc::new(DemuxPacketStream::new(Arc::clone(&shared), None));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let interrupt = AtomicBool::new(false);
+
+        assert!(stream.push_packet(Packet::new(1024), &cancel, &interrupt, None));
+        assert!(stream.push_packet(Packet::new(1024), &cancel, &interrupt, None));
+        let used_before = stream.inner.lock().unwrap().used_bytes;
+        assert!(used_before >= 2048);
+
+        // 先頭が Packet の間は消費せず、clear + Seek 投入で即座に Seek を受け取る
+        let stream_waiter = Arc::clone(&stream);
+        let cancel_waiter = Arc::clone(&cancel);
+        let (done_tx, done_rx) = mpsc::channel();
+        let waiter = thread::spawn(move || {
+            let ev = stream_waiter.pop_control_or_wait(&cancel_waiter);
+            let _ = done_tx.send(ev);
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(60)).is_err(),
+            "先頭が Packet の間は pop_control_or_wait がパケットを消費してはならない"
+        );
+        assert_eq!(
+            stream.inner.lock().unwrap().used_bytes,
+            used_before,
+            "待機中にパケットメモリ予算が解放されてはならない"
+        );
+
+        stream.clear();
+        stream.push_control(DemuxEvent::Seek {
+            target_seconds: 15.0,
+            generation: 2,
+            cache_leading_frames: false,
+        });
+        let received = done_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("Seek 制御イベントで起床すること");
+        assert!(matches!(
+            received,
+            Some(DemuxEvent::Seek {
+                target_seconds,
+                generation: 2,
+                ..
+            }) if (target_seconds - 15.0).abs() < 1e-6
+        ));
+        let _ = waiter.join();
+
+        // close() で即 None を返す
+        assert!(stream.push_packet(Packet::new(512), &cancel, &interrupt, None));
+        let stream_close = Arc::clone(&stream);
+        let cancel_close = Arc::clone(&cancel);
+        let closer = thread::spawn(move || stream_close.pop_control_or_wait(&cancel_close));
+        stream.close();
+        assert!(closer.join().unwrap().is_none());
+    }
+
+    #[test]
+    fn i474_r1_02_failed_seek_after_backoff_interrupt_clears_needs_reopen_without_duplicate_error()
+    {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let clip = TempTestFile::new("flv");
+        let status = Command::new(ffmpeg_executable())
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=64x64:r=10:d=3.0",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=44100:duration=3.0",
+                "-c:v",
+                "flv1",
+                "-c:a",
+                "aac",
+            ])
+            .arg(clip.path())
+            .status()
+            .expect("ffmpeg を実行できること");
+        assert!(status.success(), "テスト用 flv クリップ生成に失敗");
+        let payload = std::fs::read(clip.path()).expect("read clip");
+        let cut_at = (payload.len() / 3).max(4096).min(payload.len() - 1);
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (retry_hit_tx, retry_hit_rx) = mpsc::channel::<usize>();
+        let hits_srv = Arc::clone(&hits);
+        let stop_srv = Arc::clone(&stop);
+        let payload_srv = payload.clone();
+        let server = thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_srv.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(mut stream) = stream else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                let _ = stream.read(&mut buf);
+                let hit = hits_srv.fetch_add(1, Ordering::AcqRel);
+                if hit == 0 {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nAccept-Ranges: none\r\nContent-Type: video/x-flv\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload_srv.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&payload_srv[..cut_at]);
+                    let _ = stream.flush();
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    let _ = stream.flush();
+                    let _ = retry_hit_tx.send(hit);
+                }
+            }
+        });
+
+        let mut lavf = BTreeMap::new();
+        lavf.insert("reconnect".to_string(), "0".to_string());
+        lavf.insert("reconnect_on_network_error".to_string(), "0".to_string());
+        lavf.insert("seekable".to_string(), "0".to_string());
+        let input = MediaInput::remote(format!("http://{addr}/stream.flv"), BTreeMap::new(), lavf);
+        let opened = SharedPacketDemuxer::open_with_selection(input, None, 256 * 1024, true, true)
+            .expect("open remote stream");
+        let video = opened.demuxer.video_stream().expect("video stream");
+        let audio = opened.demuxer.audio_stream().expect("audio stream");
+        let audio_errors = Arc::new(AtomicUsize::new(0));
+        let audio_errors_bg = Arc::clone(&audio_errors);
+        let drain_video = thread::spawn(move || while video.pop().is_some() {});
+        let drain_audio = thread::spawn(move || {
+            while let Some(ev) = audio.pop() {
+                if matches!(ev, DemuxEvent::Error(_)) {
+                    audio_errors_bg.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+        });
+
+        // 2 回目の 503（250ms 後の試行）到達を待ち、750ms バックオフ中に seek() を発行する
+        assert_eq!(retry_hit_rx.recv_timeout(Duration::from_secs(3)), Ok(1));
+        assert_eq!(retry_hit_rx.recv_timeout(Duration::from_secs(3)), Ok(2));
+
+        // seekable=0 の FLV では perform_seek が失敗し、続く reopen_input も 503 で失敗して Seek 失敗分岐へ到達する。
+        let seek_err = opened.demuxer.seek(2.5);
+        assert!(seek_err.is_err(), "503 継続中の seek() はエラーになること");
+        let hits_after_seek = hits.load(Ordering::Acquire);
+
+        // VOD に対する jump_to_live を同期バリアとして使い、demux スレッドの次周回完了を確定させる
+        assert!(opened.demuxer.jump_to_live(1, 0.0).is_err());
+        assert_eq!(
+            hits.load(Ordering::Acquire),
+            hits_after_seek,
+            "Seek 失敗後に needs_reopen が残留して旧位置へ追加 HTTP 再接続してはならない"
+        );
+
+        opened.demuxer.stop();
+        let _ = drain_video.join();
+        let _ = drain_audio.join();
+        stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = server.join();
+
+        assert_eq!(
+            audio_errors.load(Ordering::Acquire),
+            1,
+            "Seek 失敗時の DemuxEvent::Error が二重送出されてはならない"
         );
     }
 }

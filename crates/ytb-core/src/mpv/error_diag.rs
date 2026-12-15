@@ -19,8 +19,10 @@ pub(crate) const MAX_RUNTIME_LOG_LINES: usize = 20;
 pub(crate) const MAX_RUNTIME_LOG_BYTES: usize = 8 * 1024;
 /// `end-file` 到着時に終端印が未到着だった場合の最大待機時間（仕様決定 EA）。
 pub(crate) const END_MARKER_WAIT: Duration = Duration::from_millis(200);
-/// サニタイズ済み文字列の最大文字数（Unicode スカラ値単位）。
+/// サニタイズ済み文字列の最大文字数（FR-95 UI 分類・アプリログ用、Unicode スカラ値単位）。
 const MAX_SANITIZED_CHARS: usize = 200;
+/// `RuntimeErrorLogBuffer` 用の 1 行あたり最大文字数（`audio+video` 同時失敗やバックエンド情報を保持）。
+const MAX_RUNTIME_SANITIZED_CHARS: usize = 1024;
 
 /// 再生開始失敗の原因カテゴリ（仕様決定 EA の優先順位表と 1 対 1 に対応）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,7 +176,7 @@ impl RuntimeErrorLogBuffer {
             if !accepted {
                 continue;
             }
-            let sanitized = sanitize_line(trimmed);
+            let sanitized = sanitize_line_with_max_chars(trimmed, MAX_RUNTIME_SANITIZED_CHARS);
             let formatted = if !is_ytb_player && !prefix.is_empty() {
                 format!("[{prefix}] {sanitized}")
             } else {
@@ -226,8 +228,8 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
 /// 2. 引用符で囲まれた文字列（`"[^"]*"`・`'[^']*'`）→ `***`
 /// 3. パス（最初の `file://`・`[A-Za-z]:[\\/]`・`\\\\`・`~/`・行頭または空白直後の `/` から行末まで）→ `***`
 /// 4. `=` の右辺（`=\S+`）→ `=***`
-/// 5. 先頭 200 文字へ切り詰め
-pub(crate) fn sanitize_line(line: &str) -> String {
+/// 5. 先頭 `max_chars` 文字へ切り詰め
+fn sanitize_line_with_max_chars(line: &str, max_chars: usize) -> String {
     static RE_URL: OnceLock<Regex> = OnceLock::new();
     static RE_QUOTED: OnceLock<Regex> = OnceLock::new();
     static RE_PATH: OnceLock<Regex> = OnceLock::new();
@@ -248,7 +250,11 @@ pub(crate) fn sanitize_line(line: &str) -> String {
         format!("{ws}***")
     });
     let step4 = re_kv.replace_all(&step3, "=***");
-    step4.chars().take(MAX_SANITIZED_CHARS).collect()
+    step4.chars().take(max_chars).collect()
+}
+
+pub(crate) fn sanitize_line(line: &str) -> String {
+    sanitize_line_with_max_chars(line, MAX_SANITIZED_CHARS)
 }
 
 /// スナップショット行をサニタイズした列を返す（アプリログ出力用）。
@@ -852,5 +858,34 @@ mod tests {
         // 4. clear で空になる
         buf.clear();
         assert!(buf.snapshot().is_empty());
+    }
+
+    #[test]
+    fn i474_r1_04_runtime_error_log_buffer_preserves_long_audio_video_diag_past_200_chars() {
+        let mut buf = RuntimeErrorLogBuffer::default();
+        let fake_sig = ["SIG", "LONG", "474"].concat();
+        let long_line = format!(
+            "ERROR: playback failed (source: audio+video, stage: demux, pos: 1234.5s): audio: 入力読み取りに失敗: Input/output error; 再接続失敗 (3 回試行): 入力の再オープンに失敗: Server returned 5XX Server Error reply https://rr1.googlevideo.com/v?sig={fake_sig}; video: [backend: d3d11va-zero-copy, hwdec: d3d11va, output_started: true] D3D11VA surface lost tail-marker\n"
+        );
+        assert!(long_line.chars().count() > 260);
+
+        buf.push_log_message("ytb_player", "error", &long_line);
+        let snap = buf.snapshot();
+        assert_eq!(snap.len(), 1);
+        assert!(
+            snap[0].contains("[backend: d3d11va-zero-copy, hwdec: d3d11va, output_started: true]"),
+            "200 文字以降にある映像バックエンド情報が欠落してはならない: {}",
+            snap[0]
+        );
+        assert!(
+            snap[0].contains("D3D11VA surface lost tail-marker"),
+            "映像側エラー末尾まで保持されること: {}",
+            snap[0]
+        );
+        assert!(!snap[0].contains(&fake_sig));
+
+        // 既存の FR-95 用 sanitize_line は 200 文字上限を維持すること
+        let fr95_sanitized = sanitize_line(&long_line);
+        assert_eq!(fr95_sanitized.chars().count(), 200);
     }
 }
