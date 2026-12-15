@@ -34,8 +34,9 @@ winget install mpv
 
 GitHub Releases から配布物を取得します。
 
-- Windows: `yt-browser_<version>_x64-setup.exe`（NSIS インストーラ、ユーザー領域 `$LOCALAPPDATA\yt-browser` へアプリ本体、`ytb-player.exe`、FFmpeg 9.1 LGPLv3 共有 DLL 群、`$INSTDIR\licenses\` 配下のライセンス文書群を導入）
+- Windows: `yt-browser_<version>_x64-setup.exe`（NSIS インストーラ、ユーザー領域 `$LOCALAPPDATA\yt-browser` へアプリ本体、`ytb-player.exe`、FFmpeg 9.1 LGPLv3 共有 DLL 群、`$INSTDIR\licenses\` 配下のライセンス文書 7 ファイルを導入）
   - 同梱する FFmpeg 共有 DLL 群は未改変の LGPLv3 ビルドであり、アプリ側の署名検証やハッシュ固定を行わないため、同一 ABI の共有 DLL へ差し替えて利用できます
+  - `$INSTDIR\licenses\` には本体と `ytb-player` の MIT、`LGPL-3.0.txt`、`GPL-3.0.txt`、`gpui` などの Apache-2.0 依存クレート向け `Apache-2.0.txt`、`FFMPEG-NOTICE.txt`、`THIRD-PARTY-LICENSES.txt` の 7 ファイルを同梱しています
 
 ソースから動かす場合は、`python scripts/download_ffmpeg.py` で FFmpeg 9.1 共有ビルドを取得したうえで次のように実行します（詳細は [docs/ffmpeg-lgpl.md](ffmpeg-lgpl.md) を参照してください）。
 
