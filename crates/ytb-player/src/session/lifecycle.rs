@@ -23,7 +23,7 @@ use super::media_load::{
 };
 use super::{
     fallback_position, paused_for_cache, video_eof_reached, ActiveStreamFailure, LoadedMedia,
-    ObservableProperty, PlayerSession, SessionEvent, SidSelection,
+    ObservableProperty, PlayerSession, SessionEvent, SidSelection, MAX_STREAM_RETRIES_PER_MEDIA,
 };
 
 impl PlayerSession {
@@ -317,7 +317,17 @@ impl PlayerSession {
                 .map(|video| video.shared().pixel_format());
             core.fallback_base = effective_start;
             core.fallback_started = Instant::now();
-            core.retry_origin_failure = None;
+            let _ = core.retry_origin_failure.take();
+            // `retry_failed_stream` 由来の再解決だけでなく、`stream_retry_used == true` のまま
+            // ライブ最新位置復帰フォールバック等で再ロードされた場合でも回復アンカーを張り直し、
+            // 安定再生後に `stream_retry_used` が永遠に解除不能になるのを防ぐ。
+            core.stream_retry_recovery_anchor = if core.stream_retry_used
+                && core.stream_retry_count < MAX_STREAM_RETRIES_PER_MEDIA
+            {
+                Some((Instant::now(), effective_start))
+            } else {
+                None
+            };
         }
         self.window_link.set_playback(
             video_shared.clone(),
@@ -844,6 +854,8 @@ impl PlayerSession {
                 let same_source = core.source_url.as_deref() == Some(url);
                 core.source_url = Some(url.to_string());
                 core.stream_retry_used = false;
+                core.stream_retry_count = 0;
+                core.stream_retry_recovery_anchor = None;
                 core.ab_loop_a = None;
                 core.ab_loop_b = None;
                 if !same_source {
@@ -854,6 +866,7 @@ impl PlayerSession {
                 }
             }
             core.retry_origin_failure = None;
+            core.stream_retry_recovery_anchor = None;
             if clear_subtitles {
                 core.subtitles.clear();
                 if !is_initial_load {
@@ -1007,12 +1020,13 @@ impl PlayerSession {
             .playback_operation
             .lock()
             .expect("playback operation poisoned");
-        let effective_url = {
+        let (effective_url, retry_count) = {
             let mut core = self.core.lock().expect("session core poisoned");
             if core.generation != generation {
                 return;
             }
             let can_retry = !core.stream_retry_used
+                && core.stream_retry_count < MAX_STREAM_RETRIES_PER_MEDIA
                 && core.source_url.as_ref().is_some_and(|source| {
                     should_resolve_with_ytdl(source, self.ytdl_options.enabled)
                 });
@@ -1022,7 +1036,12 @@ impl PlayerSession {
                 return;
             }
             core.stream_retry_used = true;
-            core.source_url.clone().unwrap_or(url)
+            core.stream_retry_count = core.stream_retry_count.saturating_add(1);
+            core.stream_retry_recovery_anchor = None;
+            (
+                core.source_url.clone().unwrap_or(url),
+                core.stream_retry_count,
+            )
         };
         let Some((_, next_generation)) =
             self.stop_current_playback_locked(true, Some(generation), None, true, false)
@@ -1040,8 +1059,10 @@ impl PlayerSession {
             stage = failure.stage.as_str(),
             pos = failure.position,
             resume_pos = position,
+            retry_count,
+            max_retries = MAX_STREAM_RETRIES_PER_MEDIA,
             detail = %failure.format_log_line(),
-            "再生中のストリームエラーのため 1 回だけ再解決を試行する"
+            "再生中のストリームエラーのため再解決を試行する"
         );
         // `spawn_load` も `playback_operation` を取得するため、デッドロック防止のためここで解放する。
         drop(operation);

@@ -3965,3 +3965,254 @@ fn i474_p3_04_fail_load_emits_two_runtime_log_lines_for_retry_and_explicit_stop_
         .is_none());
     session.stop_current_playback(true);
 }
+
+#[test]
+fn i482_ses_01_stream_retry_recovery_anchor_and_max_three_cap() {
+    let session = PlayerSession::new_with_ytdl(
+        Arc::new(NullAudioSink::default()),
+        true,
+        100.0,
+        1.0,
+        "auto".to_string(),
+        YtdlOptions {
+            enabled: true,
+            ..YtdlOptions::default()
+        },
+    );
+    let make_streaming_playback = |pos: f64| {
+        let track = AudioTrack {
+            spec: crate::model::AudioSpec::null_default(),
+            samples: Vec::new(),
+            duration: 600.0,
+            title: "long-vod".to_string(),
+        };
+        let buffer = Arc::new(crate::model::StreamingPcmBuffer::new(
+            crate::model::AudioSpec::null_default(),
+            2.0,
+        ));
+        let playback = PlaybackShared::new_streaming(
+            track,
+            PlaybackControl::new(false, 100.0),
+            pos,
+            Arc::clone(&buffer),
+        );
+        (playback, buffer)
+    };
+
+    // 1. retry_origin_failure を持つ再解決ロード完了時に recovery_anchor が設定されること
+    let gen1 = {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.source_url = Some("https://www.youtube.com/watch?v=i482test".to_string());
+        core.stream_retry_used = true;
+        core.stream_retry_count = 1;
+        core.retry_origin_failure = Some(ActiveStreamFailure {
+            source: "audio",
+            stage: StreamErrorStage::Demux,
+            position: 100.0,
+            message: "origin".to_string(),
+        });
+        core.generation
+    };
+    session.finish_media_load(
+        gen1,
+        LoadedMedia {
+            duration: 600.0,
+            is_live: false,
+            live_pts_anchor: None,
+            title: "long-vod".to_string(),
+            audio_track: None,
+            streaming_audio: None,
+            video: None,
+            subtitles: Vec::new(),
+        },
+        100.0,
+        false,
+        Vec::new(),
+    );
+    {
+        let core = session.core.lock().expect("session core poisoned");
+        assert!(core.retry_origin_failure.is_none());
+        let (_, anchor_pos) = core
+            .stream_retry_recovery_anchor
+            .expect("再解決成功時に recovery_anchor が設定されること");
+        assert!((anchor_pos - 100.0).abs() < 1e-6);
+    }
+
+    // 2. 60 秒未満では位置が進んでいても回復せず、連続エラーは FailActiveStream で即打ち切り
+    let (playback_a, buffer_a) = make_streaming_playback(120.0);
+    {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.playback = Some(playback_a);
+        core.pause = false;
+        core.eof_reached = false;
+        core.stream_retry_recovery_anchor = Some((Instant::now() - Duration::from_secs(30), 100.0));
+    }
+    buffer_a.set_error("premature eof".to_string());
+    assert!(matches!(
+        session.step_position_notifier(),
+        Some(PositionNotifierAction::FailActiveStream { .. })
+    ));
+    assert!(
+        session
+            .core
+            .lock()
+            .expect("session core poisoned")
+            .stream_retry_used
+    );
+
+    // 3. 60 秒経過していても位置進行が 5 秒未満（VOD）なら回復しない
+    let (playback_b, buffer_b) = make_streaming_playback(104.9);
+    {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.playback = Some(playback_b);
+        core.stream_retry_recovery_anchor = Some((Instant::now() - Duration::from_secs(65), 100.0));
+    }
+    buffer_b.set_error("premature eof".to_string());
+    assert!(matches!(
+        session.step_position_notifier(),
+        Some(PositionNotifierAction::FailActiveStream { .. })
+    ));
+
+    // 4. pause 中は 60 秒経過 + 10 秒進行済みでも回復しない
+    let (playback_c, buffer_c) = make_streaming_playback(110.0);
+    {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.playback = Some(playback_c);
+        core.pause = true;
+        core.stream_retry_recovery_anchor = Some((Instant::now() - Duration::from_secs(65), 100.0));
+    }
+    buffer_c.set_error("premature eof".to_string());
+    assert!(matches!(
+        session.step_position_notifier(),
+        Some(PositionNotifierAction::FailActiveStream { .. })
+    ));
+
+    // 5. 再生中 (!pause) で 60 秒経過かつ 5 秒以上進行していれば stream_retry_used が回復し RetryFailedStream 可能
+    {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.pause = false;
+    }
+    assert!(matches!(
+        session.step_position_notifier(),
+        Some(PositionNotifierAction::RetryFailedStream { .. })
+    ));
+    {
+        let core = session.core.lock().expect("session core poisoned");
+        assert!(!core.stream_retry_used);
+        assert!(core.stream_retry_recovery_anchor.is_none());
+    }
+
+    // 6. ライブ配信は位置進行なしでも 60 秒経過で回復する
+    let (playback_live, buffer_live) = make_streaming_playback(100.0);
+    {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.playback = Some(playback_live);
+        core.is_live = true;
+        core.stream_retry_used = true;
+        core.stream_retry_count = 2;
+        core.stream_retry_recovery_anchor = Some((Instant::now() - Duration::from_secs(65), 100.0));
+    }
+    buffer_live.set_error("live reset".to_string());
+    assert!(matches!(
+        session.step_position_notifier(),
+        Some(PositionNotifierAction::RetryFailedStream { position, .. }) if position == 0.0
+    ));
+
+    // 7. 上限 3 回到達後 (stream_retry_count == 3) は 60 秒 + 進行後でも回復せず 4 回目は FailActiveStream
+    let (playback_cap, buffer_cap) = make_streaming_playback(200.0);
+    {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.playback = Some(playback_cap);
+        core.is_live = false;
+        core.stream_retry_used = true;
+        core.stream_retry_count = MAX_STREAM_RETRIES_PER_MEDIA;
+        core.stream_retry_recovery_anchor =
+            Some((Instant::now() - Duration::from_secs(120), 100.0));
+    }
+    buffer_cap.set_error("4th failure".to_string());
+    assert!(matches!(
+        session.step_position_notifier(),
+        Some(PositionNotifierAction::FailActiveStream { .. })
+    ));
+    // stream_retry_used が false でも count == MAX_STREAM_RETRIES_PER_MEDIA なら FailActiveStream
+    let gen_cap = {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.stream_retry_used = false;
+        core.generation
+    };
+    assert!(matches!(
+        session.step_position_notifier(),
+        Some(PositionNotifierAction::FailActiveStream { .. })
+    ));
+    // retry_failed_stream を直接呼んでも count 上限で fail_active_stream_locked へ落ちること
+    let mut events = session.subscribe();
+    session.retry_failed_stream(
+        "https://www.youtube.com/watch?v=i482test".to_string(),
+        200.0,
+        gen_cap,
+        false,
+        ActiveStreamFailure {
+            source: "audio",
+            stage: StreamErrorStage::Demux,
+            position: 200.0,
+            message: "4th failure".to_string(),
+        },
+    );
+    let mut saw_end_error = false;
+    while let Ok(ev) = events.try_recv() {
+        if let SessionEvent::Broadcast(value) = ev {
+            if value.get("event").and_then(Value::as_str) == Some("end-file")
+                && value.get("reason").and_then(Value::as_str) == Some("error")
+            {
+                saw_end_error = true;
+            }
+        }
+    }
+    assert!(
+        saw_end_error,
+        "stream_retry_count 上限到達時は retry_failed_stream でも end-file(error) へ落ちること"
+    );
+
+    // 8. ライブ復帰フォールバック等（retry_origin_failure == None だが stream_retry_used == true）の
+    //    finish_media_load でも上限未満なら回復アンカーが再設定され、上限到達時は None のままとなること
+    let gen_fallback = {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.stream_retry_used = true;
+        core.stream_retry_count = 1;
+        core.retry_origin_failure = None;
+        core.stream_retry_recovery_anchor = None;
+        core.generation
+    };
+    session.finish_media_load(
+        gen_fallback,
+        LoadedMedia {
+            duration: 0.0,
+            is_live: true,
+            live_pts_anchor: None,
+            title: "live-fallback".to_string(),
+            audio_track: None,
+            streaming_audio: None,
+            video: None,
+            subtitles: Vec::new(),
+        },
+        0.0,
+        false,
+        Vec::new(),
+    );
+    {
+        let core = session.core.lock().expect("session core poisoned");
+        assert!(
+            core.stream_retry_recovery_anchor.is_some(),
+            "stream_retry_used==true かつ上限未満の再ロードでは回復アンカーが張り直されること"
+        );
+    }
+
+    // 9. 新規 URL への切替で stream_retry_count / stream_retry_used / anchor がリセットされる
+    let _ = session.stop_current_playback_for_load("https://www.youtube.com/watch?v=next_video");
+    {
+        let core = session.core.lock().expect("session core poisoned");
+        assert!(!core.stream_retry_used);
+        assert_eq!(core.stream_retry_count, 0);
+        assert!(core.stream_retry_recovery_anchor.is_none());
+    }
+}

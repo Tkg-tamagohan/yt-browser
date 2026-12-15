@@ -1330,3 +1330,69 @@ fn p2_win_003_popover_resize_passthrough_scale_factor_and_pending_resize_validat
         "ScaleFactorChanged による自動閉鎖後に VideoCanvas 上なら自動非表示タイマーが再設定されること"
     );
 }
+
+#[test]
+fn i482_win_01_video_decode_error_warning_deduplicates_by_generation_and_message() {
+    let mut last_logged: Option<(u64, String)> = None;
+
+    // 同一 (generation, error) の連続発生は 1 回目のみ true、2 回目以降は false
+    assert!(present::should_log_video_decode_error(
+        &mut last_logged,
+        1,
+        Some("Invalid data found when processing input"),
+    ));
+    assert!(!present::should_log_video_decode_error(
+        &mut last_logged,
+        1,
+        Some("Invalid data found when processing input"),
+    ));
+
+    // 同一世代でも別エラー文言に変われば再出力する
+    assert!(present::should_log_video_decode_error(
+        &mut last_logged,
+        1,
+        Some("decoder hardware failure"),
+    ));
+    assert!(!present::should_log_video_decode_error(
+        &mut last_logged,
+        1,
+        Some("decoder hardware failure"),
+    ));
+
+    // 世代が進めば同一文言でも再出力する
+    assert!(present::should_log_video_decode_error(
+        &mut last_logged,
+        2,
+        Some("decoder hardware failure"),
+    ));
+    assert!(!present::should_log_video_decode_error(
+        &mut last_logged,
+        2,
+        Some("decoder hardware failure"),
+    ));
+
+    // None でエラー解消後は再クリアされ、再発時は再び出力する
+    assert!(!present::should_log_video_decode_error(
+        &mut last_logged,
+        2,
+        None,
+    ));
+    assert!(last_logged.is_none());
+    assert!(present::should_log_video_decode_error(
+        &mut last_logged,
+        2,
+        Some("decoder hardware failure"),
+    ));
+
+    // PlayerWindowApp の世代切替でも重複抑止状態がリセットされる
+    let mut app = PlayerWindowApp::new(Arc::new(WindowPlaybackLink::new()), "test".into(), None);
+    app.sync_current_frame_generation(1);
+    assert!(present::should_log_video_decode_error(
+        &mut app.last_logged_video_error,
+        1,
+        Some("err"),
+    ));
+    assert!(app.last_logged_video_error.is_some());
+    assert!(app.sync_current_frame_generation(2));
+    assert!(app.last_logged_video_error.is_none());
+}

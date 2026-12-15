@@ -27,6 +27,32 @@ use super::geometry::{
 use super::link::{parse_geometry, GeometrySpec, WindowControlState};
 use super::PlayerWindowApp;
 
+pub(super) fn should_log_video_decode_error(
+    last_logged: &mut Option<(u64, String)>,
+    generation: u64,
+    error: Option<&str>,
+) -> bool {
+    match error {
+        Some(message) => {
+            let is_same = last_logged
+                .as_ref()
+                .is_some_and(|(logged_gen, logged_msg)| {
+                    *logged_gen == generation && logged_msg == message
+                });
+            if is_same {
+                false
+            } else {
+                *last_logged = Some((generation, message.to_string()));
+                true
+            }
+        }
+        None => {
+            *last_logged = None;
+            false
+        }
+    }
+}
+
 fn pack_overlay_quads<'a>(
     top: Option<OverlayQuad<'a>>,
     bottom: Option<OverlayQuad<'a>>,
@@ -456,6 +482,7 @@ impl PlayerWindowApp {
         if self.current_generation != Some(generation) {
             self.current_generation = Some(generation);
             self.current_frame_presented = false;
+            self.last_logged_video_error = None;
             if self.current_frame.take().is_some() {
                 self.surface_cleared = false;
             }
@@ -674,6 +701,7 @@ impl PlayerWindowApp {
             let had_frame =
                 self.current_frame.take().is_some() || self.current_generation.take().is_some();
             self.current_frame_presented = false;
+            self.last_logged_video_error = None;
             if had_frame {
                 self.surface_cleared = false;
             }
@@ -683,8 +711,15 @@ impl PlayerWindowApp {
             return;
         };
         let generation_changed = self.sync_current_frame_generation(generation);
-        if let Some(error) = video.error() {
-            tracing::warn!(%error, "映像 decode スレッドでエラー");
+        let video_error = video.error();
+        if should_log_video_decode_error(
+            &mut self.last_logged_video_error,
+            generation,
+            video_error.as_deref(),
+        ) {
+            if let Some(error) = video_error.as_deref() {
+                tracing::warn!(%error, "映像 decode スレッドでエラー");
+            }
         }
         let master_seconds = audio
             .as_ref()

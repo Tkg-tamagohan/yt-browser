@@ -19,6 +19,31 @@ use super::hwdec::open_video_decoder;
 #[cfg(windows)]
 use super::hwdec::D3d11ZeroCopyState;
 
+pub(super) const MAX_KEYFRAME_SKIP_PACKETS: u32 = 120;
+pub(super) const MAX_CONSECUTIVE_INVALID_DATA: u32 = 8;
+
+struct VideoDecodeError {
+    error: YtbError,
+    is_invalid_data: bool,
+}
+
+impl VideoDecodeError {
+    fn from_ffmpeg(error: ffmpeg::Error) -> Self {
+        let is_invalid_data = matches!(error, ffmpeg::Error::InvalidData);
+        Self {
+            error: YtbError::from(error),
+            is_invalid_data,
+        }
+    }
+
+    fn from_ytb(error: YtbError) -> Self {
+        Self {
+            error,
+            is_invalid_data: false,
+        }
+    }
+}
+
 pub(super) struct PreparedVideoDecoder {
     pub(super) decoder: ffmpeg::decoder::Video,
     pub(super) hardware_copy: bool,
@@ -91,6 +116,10 @@ pub(super) fn run_video_decoder(
     let mut generation = initial_generation;
     let mut decoder_eof = false;
     let mut decode_failed = false;
+    let mut awaiting_keyframe = false;
+    let mut keyframe_skip_count = 0u32;
+    let mut consecutive_invalid_data = 0u32;
+    let mut midstream_sw_fallback_used = false;
     let mut cache_leading_frames = false;
     let mut reconnect_discard_before_seconds = None;
     loop {
@@ -113,6 +142,15 @@ pub(super) fn run_video_decoder(
                 if decoder_eof || decode_failed || shared.decode_generation() != generation {
                     continue;
                 }
+                if awaiting_keyframe {
+                    if packet.is_key() || keyframe_skip_count >= MAX_KEYFRAME_SKIP_PACKETS {
+                        awaiting_keyframe = false;
+                        keyframe_skip_count = 0;
+                    } else {
+                        keyframe_skip_count += 1;
+                        continue;
+                    }
+                }
                 if prepared.hardware_copy && !hardware_output_started {
                     let packet_bytes = packet.size();
                     pending_hardware_packets.push_back((packet.clone(), packet_bytes));
@@ -128,7 +166,7 @@ pub(super) fn run_video_decoder(
                 let decode_result = prepared
                     .decoder
                     .send_packet(&packet)
-                    .map_err(YtbError::from)
+                    .map_err(VideoDecodeError::from_ffmpeg)
                     .and_then(|()| {
                         drain_video_frames(
                             &mut prepared.decoder,
@@ -147,11 +185,14 @@ pub(super) fn run_video_decoder(
                             &mut hardware_output_started,
                         )
                     });
+                if matches!(decode_result, Ok(true)) {
+                    consecutive_invalid_data = 0;
+                }
                 if hardware_output_started {
                     pending_hardware_packets.clear();
                     pending_hardware_bytes = 0;
                 }
-                decode_result
+                decode_result.map(|_| ())
             }
             DemuxEvent::Seek {
                 target_seconds,
@@ -167,6 +208,9 @@ pub(super) fn run_video_decoder(
                 }
                 decoder_eof = false;
                 decode_failed = false;
+                awaiting_keyframe = false;
+                keyframe_skip_count = 0;
+                consecutive_invalid_data = 0;
                 cache_leading_frames = next_cache_leading_frames;
                 reconnect_discard_before_seconds = None;
                 pending_hardware_packets.clear();
@@ -181,6 +225,8 @@ pub(super) fn run_video_decoder(
                 } else {
                     prepared.decoder.flush();
                     decoder_eof = false;
+                    awaiting_keyframe = true;
+                    keyframe_skip_count = 0;
                     reconnect_discard_before_seconds = discard_before_seconds;
                     if discard_before_seconds.is_none() {
                         timeline.start_seconds = 0.0;
@@ -210,6 +256,9 @@ pub(super) fn run_video_decoder(
                 }
                 decoder_eof = false;
                 decode_failed = false;
+                awaiting_keyframe = false;
+                keyframe_skip_count = 0;
+                consecutive_invalid_data = 0;
                 cache_leading_frames = false;
                 reconnect_discard_before_seconds = None;
                 pending_hardware_packets.clear();
@@ -224,7 +273,7 @@ pub(super) fn run_video_decoder(
                     prepared
                         .decoder
                         .send_eof()
-                        .map_err(YtbError::from)
+                        .map_err(VideoDecodeError::from_ffmpeg)
                         .and_then(|()| {
                             drain_video_frames(
                                 &mut prepared.decoder,
@@ -243,7 +292,7 @@ pub(super) fn run_video_decoder(
                                 &mut hardware_output_started,
                             )
                         })
-                        .and_then(|()| {
+                        .and_then(|_| {
                             if !cancel.load(Ordering::Acquire) {
                                 if !seek_edge.pushed_any {
                                     if let Some(raw) = seek_edge.latest_skipped_raw.take() {
@@ -261,7 +310,9 @@ pub(super) fn run_video_decoder(
                                                 #[cfg(windows)]
                                                 &mut prepared.zero_copy,
                                                 false,
-                                            )? {
+                                            )
+                                            .map_err(VideoDecodeError::from_ytb)?
+                                            {
                                                 hardware_output_started = true;
                                                 if let Some(frame_epoch) = shared
                                                     .assign_decode_frame_metadata_for_generation(
@@ -297,8 +348,95 @@ pub(super) fn run_video_decoder(
                 Ok(())
             }
         };
-        if let Err(mut error) = result {
+        if let Err(mut decode_error) = result {
             while !cancel.load(Ordering::Acquire) {
+                if !decoder_eof
+                    && decode_error.is_invalid_data
+                    && (hardware_output_started || !prepared.hardware_copy)
+                    && consecutive_invalid_data < MAX_CONSECUTIVE_INVALID_DATA
+                {
+                    consecutive_invalid_data += 1;
+                    prepared.decoder.flush();
+                    awaiting_keyframe = true;
+                    keyframe_skip_count = 0;
+                    if consecutive_invalid_data == 1 {
+                        let backend = active_video_decoder_backend(&prepared);
+                        let sanitized_error =
+                            redact_manifest_error_text(&decode_error.error.to_string());
+                        tracing::warn!(
+                            stage = "decode",
+                            backend,
+                            hwdec = prepared.hwdec_mode.as_mpv_name(),
+                            output_started = hardware_output_started,
+                            consecutive_invalid_data,
+                            error = %sanitized_error,
+                            "video decoder skipped transient invalid packet and awaits next keyframe"
+                        );
+                    }
+                    break;
+                }
+                if prepared.hardware_copy
+                    && hardware_output_started
+                    && !midstream_sw_fallback_used
+                    && !decoder_eof
+                {
+                    midstream_sw_fallback_used = true;
+                    #[cfg(windows)]
+                    let was_zero_copy = prepared.zero_copy.take().is_some();
+                    #[cfg(not(windows))]
+                    let was_zero_copy = false;
+                    if was_zero_copy {
+                        shared
+                            .queue_capacity_frames
+                            .store(cpu_video_queue_capacity(shared.params()), Ordering::Release);
+                        shared.wake_queue_waiters();
+                    }
+                    let sanitized_error =
+                        redact_manifest_error_text(&decode_error.error.to_string());
+                    match open_video_decoder(prepared.parameters.clone(), HwDecodeMode::No) {
+                        Ok((sw_decoder, hardware_copy)) => {
+                            prepared.decoder = sw_decoder;
+                            prepared.hardware_copy = hardware_copy;
+                            scaler_state = None;
+                            seek_edge.latest_skipped_raw = None;
+                            pending_hardware_packets.clear();
+                            pending_hardware_bytes = 0;
+                            awaiting_keyframe = true;
+                            keyframe_skip_count = 0;
+                            consecutive_invalid_data = 0;
+                            tracing::warn!(
+                                stage = "decode",
+                                was_zero_copy,
+                                hwdec = prepared.hwdec_mode.as_mpv_name(),
+                                error = %sanitized_error,
+                                "video hardware decoder failed midstream; switched to software decoder and awaiting next keyframe"
+                            );
+                            break;
+                        }
+                        Err(fallback_error) => {
+                            decode_failed = true;
+                            let backend = "software-fallback-init";
+                            let formatted = format_video_decode_error(
+                                backend,
+                                prepared.hwdec_mode,
+                                hardware_output_started,
+                                &fallback_error.to_string(),
+                            );
+                            if shared.set_decode_error_for_generation(formatted.clone(), generation)
+                            {
+                                tracing::warn!(
+                                    stage = "decode",
+                                    backend,
+                                    hwdec = prepared.hwdec_mode.as_mpv_name(),
+                                    output_started = hardware_output_started,
+                                    error = %formatted,
+                                    "video decoder midstream software fallback initialization failed"
+                                );
+                            }
+                            break;
+                        }
+                    }
+                }
                 if !prepared.hardware_copy || hardware_output_started {
                     decode_failed = true;
                     let backend = active_video_decoder_backend(&prepared);
@@ -306,7 +444,7 @@ pub(super) fn run_video_decoder(
                         backend,
                         prepared.hwdec_mode,
                         hardware_output_started,
-                        &error.to_string(),
+                        &decode_error.error.to_string(),
                     );
                     if shared.set_decode_error_for_generation(formatted.clone(), generation) {
                         tracing::warn!(
@@ -324,7 +462,7 @@ pub(super) fn run_video_decoder(
                 let was_zero_copy = prepared.zero_copy.take().is_some();
                 #[cfg(not(windows))]
                 let was_zero_copy = false;
-                let sanitized_error = redact_manifest_error_text(&error.to_string());
+                let sanitized_error = redact_manifest_error_text(&decode_error.error.to_string());
                 let next_mode = if was_zero_copy {
                     shared
                         .queue_capacity_frames
@@ -350,7 +488,7 @@ pub(super) fn run_video_decoder(
                         hardware_output_started = false;
                         // hwdec-copy がさらに失敗した場合に software へ再リプレイできるよう、
                         // hardware_copy=true の間は pending_hardware_packets を保持して参照再生する。
-                        let mut replay_failed: Option<YtbError> = None;
+                        let mut replay_failed: Option<VideoDecodeError> = None;
                         for (packet, _) in &pending_hardware_packets {
                             if cancel.load(Ordering::Acquire) {
                                 break;
@@ -358,7 +496,7 @@ pub(super) fn run_video_decoder(
                             let replay_result = prepared
                                 .decoder
                                 .send_packet(packet)
-                                .map_err(YtbError::from)
+                                .map_err(VideoDecodeError::from_ffmpeg)
                                 .and_then(|()| {
                                     drain_video_frames(
                                         &mut prepared.decoder,
@@ -377,24 +515,27 @@ pub(super) fn run_video_decoder(
                                         &mut hardware_output_started,
                                     )
                                 });
+                            if matches!(replay_result, Ok(true)) {
+                                consecutive_invalid_data = 0;
+                            }
                             if let Err(replay_error) = replay_result {
                                 replay_failed = Some(replay_error);
                                 break;
                             }
                         }
-                        if let Some(replay_error) = replay_failed {
-                            error = replay_error;
-                            continue;
-                        }
                         if !prepared.hardware_copy || hardware_output_started {
                             pending_hardware_packets.clear();
                             pending_hardware_bytes = 0;
+                        }
+                        if let Some(replay_error) = replay_failed {
+                            decode_error = replay_error;
+                            continue;
                         }
                         if decoder_eof {
                             let eof_result = prepared
                                 .decoder
                                 .send_eof()
-                                .map_err(YtbError::from)
+                                .map_err(VideoDecodeError::from_ffmpeg)
                                 .and_then(|()| {
                                     drain_video_frames(
                                         &mut prepared.decoder,
@@ -414,12 +555,12 @@ pub(super) fn run_video_decoder(
                                     )
                                 });
                             match eof_result {
-                                Ok(()) => {
+                                Ok(_) => {
                                     shared.set_eof_for_generation(generation);
                                     break;
                                 }
                                 Err(eof_error) => {
-                                    error = eof_error;
+                                    decode_error = eof_error;
                                     continue;
                                 }
                             }
@@ -429,7 +570,7 @@ pub(super) fn run_video_decoder(
                     Err(fallback_error) => {
                         if next_mode != HwDecodeMode::No {
                             prepared.hardware_copy = true;
-                            error = fallback_error;
+                            decode_error = VideoDecodeError::from_ytb(fallback_error);
                             continue;
                         }
                         decode_failed = true;
@@ -700,10 +841,11 @@ fn drain_video_frames(
     generation: u64,
     reconnect_discard_before_seconds: Option<f64>,
     hardware_output_started: &mut bool,
-) -> Result<(), YtbError> {
+) -> Result<bool, VideoDecodeError> {
+    let mut produced_frame = false;
     loop {
         if cancel.load(Ordering::Acquire) {
-            return Ok(());
+            return Ok(produced_frame);
         }
         let mut decoded = Video::empty();
         match decoder.receive_frame(&mut decoded) {
@@ -785,7 +927,7 @@ fn drain_video_frames(
                     && !will_skip_before_start
                     && !wait_for_queue_space(shared, cancel)
                 {
-                    return Ok(());
+                    return Ok(produced_frame);
                 }
                 let Some(yuv) = convert_decoded_video_frame(
                     decoded,
@@ -798,20 +940,22 @@ fn drain_video_frames(
                     #[cfg(windows)]
                     zero_copy,
                     will_skip_before_start && cache_leading_frames,
-                )?
+                )
+                .map_err(VideoDecodeError::from_ytb)?
                 else {
-                    return Ok(());
+                    return Ok(produced_frame);
                 };
                 *hardware_output_started = true;
+                produced_frame = true;
                 if cancel.load(Ordering::Acquire) {
-                    return Ok(());
+                    return Ok(produced_frame);
                 }
                 if will_skip_before_start {
                     if frame_metadata != prior_metadata {
                         shared.update_color_metadata_for_generation(frame_metadata, generation);
                     }
                     if cancel.load(Ordering::Acquire) {
-                        return Ok(());
+                        return Ok(produced_frame);
                     }
                     let timed_frame = TimedYuv420Frame::new(pts_seconds, yuv)
                         .with_transfer_epoch(shared.transfer_epoch());
@@ -828,7 +972,7 @@ fn drain_video_frames(
                             let window_seconds = window_frames as f64 * params.frame_interval();
                             if pts_seconds >= timeline.start_seconds - window_seconds {
                                 if cancel.load(Ordering::Acquire) {
-                                    return Ok(());
+                                    return Ok(produced_frame);
                                 }
                                 shared.cache_only_frame_for_generation(
                                     timed_frame.clone(),
@@ -841,15 +985,15 @@ fn drain_video_frames(
                     continue;
                 }
                 if !use_zero_copy_for_frame && !wait_for_queue_space(shared, cancel) {
-                    return Ok(());
+                    return Ok(produced_frame);
                 }
                 if cancel.load(Ordering::Acquire) {
-                    return Ok(());
+                    return Ok(produced_frame);
                 }
                 let Some(frame_epoch) =
                     shared.assign_decode_frame_metadata_for_generation(frame_metadata, generation)
                 else {
-                    return Ok(());
+                    return Ok(produced_frame);
                 };
                 let timed_frame =
                     TimedYuv420Frame::new(pts_seconds, yuv).with_transfer_epoch(frame_epoch);
@@ -863,11 +1007,11 @@ fn drain_video_frames(
                 seek_edge.latest_skipped = None;
                 seek_edge.latest_skipped_raw = None;
             }
-            Err(ffmpeg::Error::Eof) => return Ok(()),
+            Err(ffmpeg::Error::Eof) => return Ok(produced_frame),
             Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::util::error::EAGAIN => {
-                return Ok(())
+                return Ok(produced_frame)
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(VideoDecodeError::from_ffmpeg(error)),
         }
     }
 }

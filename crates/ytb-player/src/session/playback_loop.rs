@@ -13,7 +13,8 @@ use super::properties::{selected_subtitle_lines, track_list_json};
 use super::{
     clamp_media_position, fallback_position, fallback_position_unclamped, outcome,
     paused_for_cache, video_eof_reached, ActiveStreamFailure, CommandOutcome, ObservableProperty,
-    PlayerSession,
+    PlayerSession, MAX_STREAM_RETRIES_PER_MEDIA, STREAM_RETRY_RECOVERY_ADVANCE_SECONDS,
+    STREAM_RETRY_RECOVERY_ELAPSED,
 };
 
 enum JumpToLiveAction {
@@ -882,11 +883,28 @@ impl PlayerSession {
                 .as_ref()
                 .map(|playback| playback.position_seconds())
                 .unwrap_or_else(|| fallback_position(&core));
+            if (core.playback.is_some() || core.video.is_some())
+                && !core.pause
+                && !core.eof_reached
+                && core.stream_retry_used
+                && core.stream_retry_count < MAX_STREAM_RETRIES_PER_MEDIA
+            {
+                if let Some((anchor_at, anchor_pos)) = core.stream_retry_recovery_anchor {
+                    let elapsed_ok = anchor_at.elapsed() >= STREAM_RETRY_RECOVERY_ELAPSED;
+                    let progress_ok = core.is_live
+                        || current_position >= anchor_pos + STREAM_RETRY_RECOVERY_ADVANCE_SECONDS;
+                    if elapsed_ok && progress_ok {
+                        core.stream_retry_used = false;
+                        core.stream_retry_recovery_anchor = None;
+                    }
+                }
+            }
             if let Some(failure) =
                 combine_active_stream_failure(audio_failure, video_failure, current_position)
             {
                 let retryable = failure.stage == StreamErrorStage::Demux
                     && !core.stream_retry_used
+                    && core.stream_retry_count < MAX_STREAM_RETRIES_PER_MEDIA
                     && core.source_url.as_ref().is_some_and(|url| {
                         should_resolve_with_ytdl(url, self.ytdl_options.enabled)
                     });

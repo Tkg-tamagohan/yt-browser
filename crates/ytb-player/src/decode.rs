@@ -218,11 +218,36 @@ fn normalized_pts_seconds(pts: i64, time_base: ffmpeg::Rational, pts_origin_seco
 // audio decoder は demuxer が返す ordered packet stream だけを消費する。
 // Input の seek / reconnect は demux 層の責務であり、この層では保持しない。
 
+const MAX_CONSECUTIVE_INVALID_DATA: u32 = 8;
+
+struct AudioDecodeError {
+    error: YtbError,
+    is_invalid_data: bool,
+}
+
+impl AudioDecodeError {
+    fn from_ffmpeg(error: ffmpeg::Error) -> Self {
+        let is_invalid_data = matches!(error, ffmpeg::Error::InvalidData);
+        Self {
+            error: YtbError::from(error),
+            is_invalid_data,
+        }
+    }
+
+    fn from_ytb(error: YtbError) -> Self {
+        Self {
+            error,
+            is_invalid_data: false,
+        }
+    }
+}
+
 fn drain_decoder(
     core: &mut AudioDecoderCore,
     trim: &mut AudioTrimState,
     output: &mut dyn FnMut(&[f32]) -> Result<(), YtbError>,
-) -> Result<(), YtbError> {
+) -> Result<bool, AudioDecodeError> {
+    let mut produced_frame = false;
     loop {
         match core.decoder.receive_frame(&mut core.decoded_frame) {
             Ok(()) => {
@@ -233,30 +258,32 @@ fn drain_decoder(
                     core.decoded_frame.set_rate(core.input_rate);
                 }
                 if core.extract_front_channels {
-                    let extracted = extract_front_channel_frame(&core.decoded_frame)?;
-                    resample_frame_into(&extracted, core)?;
+                    let extracted = extract_front_channel_frame(&core.decoded_frame)
+                        .map_err(AudioDecodeError::from_ytb)?;
+                    resample_frame_into(&extracted, core).map_err(AudioDecodeError::from_ytb)?;
                     let slice = converted_frame_slice(&core.converted_frame, core.output_spec);
                     let trimmed = trim.trim_slice(&extracted, slice, core);
                     if !trimmed.is_empty() {
-                        output(trimmed)?;
+                        output(trimmed).map_err(AudioDecodeError::from_ytb)?;
                     }
                 } else {
                     if core.decoded_frame.channel_layout().is_empty() {
                         core.decoded_frame.set_channel_layout(core.input_layout);
                     }
-                    resample_decoded_in_place(core)?;
+                    resample_decoded_in_place(core).map_err(AudioDecodeError::from_ytb)?;
                     let slice = converted_frame_slice(&core.converted_frame, core.output_spec);
                     let trimmed = trim.trim_slice(&core.decoded_frame, slice, core);
                     if !trimmed.is_empty() {
-                        output(trimmed)?;
+                        output(trimmed).map_err(AudioDecodeError::from_ytb)?;
                     }
                 }
+                produced_frame = true;
             }
-            Err(ffmpeg::Error::Eof) => return Ok(()),
+            Err(ffmpeg::Error::Eof) => return Ok(produced_frame),
             Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::util::error::EAGAIN => {
-                return Ok(())
+                return Ok(produced_frame)
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(AudioDecodeError::from_ffmpeg(error)),
         }
     }
 }
@@ -791,6 +818,7 @@ fn run_streaming_audio_decoder(
     let mut local_generation = demux_generation.load(Ordering::Acquire);
     let mut decoder_eof = false;
     let mut decode_failed = false;
+    let mut consecutive_invalid_data = 0u32;
     loop {
         if cancel.load(Ordering::Acquire) {
             return;
@@ -815,11 +843,11 @@ fn run_streaming_audio_decoder(
                 {
                     continue;
                 }
-                prepared
+                let decode_result = prepared
                     .core
                     .decoder
                     .send_packet(&packet)
-                    .map_err(YtbError::from)
+                    .map_err(AudioDecodeError::from_ffmpeg)
                     .and_then(|()| {
                         drain_decoder(&mut prepared.core, &mut trim, &mut |chunk| {
                             if output_blocked.load(Ordering::Acquire)
@@ -848,7 +876,11 @@ fn run_streaming_audio_decoder(
                                 Ok(())
                             }
                         })
-                    })
+                    });
+                if matches!(decode_result, Ok(true)) {
+                    consecutive_invalid_data = 0;
+                }
+                decode_result.map(|_| ())
             }
             DemuxEvent::Seek {
                 target_seconds,
@@ -860,6 +892,7 @@ fn run_streaming_audio_decoder(
                 local_generation = generation;
                 decoder_eof = false;
                 decode_failed = false;
+                consecutive_invalid_data = 0;
                 buffer.clear();
                 output_blocked.store(false, Ordering::Release);
                 Ok(())
@@ -893,6 +926,7 @@ fn run_streaming_audio_decoder(
                 local_generation = generation;
                 decoder_eof = false;
                 decode_failed = false;
+                consecutive_invalid_data = 0;
                 buffer.clear();
                 output_blocked.store(false, Ordering::Release);
                 Ok(())
@@ -906,7 +940,7 @@ fn run_streaming_audio_decoder(
                         .core
                         .decoder
                         .send_eof()
-                        .map_err(YtbError::from)
+                        .map_err(AudioDecodeError::from_ffmpeg)
                         .and_then(|()| {
                             drain_decoder(&mut prepared.core, &mut trim, &mut |chunk| {
                                 if output_blocked.load(Ordering::Acquire)
@@ -936,7 +970,7 @@ fn run_streaming_audio_decoder(
                                 }
                             })
                         })
-                        .and_then(|()| {
+                        .and_then(|_| {
                             flush_resampler(&mut prepared.core, &mut |chunk| {
                                 if output_blocked.load(Ordering::Acquire)
                                     || local_generation != demux_generation.load(Ordering::Acquire)
@@ -965,6 +999,7 @@ fn run_streaming_audio_decoder(
                                     Ok(())
                                 }
                             })
+                            .map_err(AudioDecodeError::from_ytb)
                         })
                         .map(|()| {
                             if !output_blocked.load(Ordering::Acquire)
@@ -980,16 +1015,33 @@ fn run_streaming_audio_decoder(
                 Ok(())
             }
         };
-        if let Err(error) = result {
+        if let Err(decode_error) = result {
             if !cancel.load(Ordering::Acquire) {
-                decode_failed = true;
-                let sanitized = redact_manifest_error_text(&error.to_string());
-                if buffer.set_decode_error(sanitized.clone()) {
-                    tracing::warn!(
-                        stage = "decode",
-                        error = %sanitized,
-                        "audio streaming decoder failed"
-                    );
+                if !decoder_eof
+                    && decode_error.is_invalid_data
+                    && consecutive_invalid_data < MAX_CONSECUTIVE_INVALID_DATA
+                {
+                    consecutive_invalid_data += 1;
+                    prepared.core.decoder.flush();
+                    if consecutive_invalid_data == 1 {
+                        let sanitized = redact_manifest_error_text(&decode_error.error.to_string());
+                        tracing::warn!(
+                            stage = "decode",
+                            consecutive_invalid_data,
+                            error = %sanitized,
+                            "audio streaming decoder skipped transient invalid packet"
+                        );
+                    }
+                } else {
+                    decode_failed = true;
+                    let sanitized = redact_manifest_error_text(&decode_error.error.to_string());
+                    if buffer.set_decode_error(sanitized.clone()) {
+                        tracing::warn!(
+                            stage = "decode",
+                            error = %sanitized,
+                            "audio streaming decoder failed"
+                        );
+                    }
                 }
             }
         }
@@ -1144,5 +1196,173 @@ mod tests {
         assert!(vod_trim
             .trim_slice_at(112.0, 0.1, spec, false, &slice)
             .is_empty());
+    }
+
+    #[test]
+    fn i482_aud_01_streaming_audio_skips_transient_invalid_data_and_latches_on_cap() {
+        use std::process::Command;
+        use std::sync::atomic::AtomicU64;
+        use std::time::Instant;
+
+        ffmpeg::init().expect("ffmpeg init");
+        let path = std::env::temp_dir().join(format!("ytb-i482-aud01-{}.m4a", std::process::id()));
+        let status = Command::new(crate::demux::ffmpeg_executable_for_test())
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=1.0",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "64k",
+            ])
+            .arg(&path)
+            .status()
+            .expect("ffmpeg を実行できること");
+        assert!(status.success(), "AAC テストクリップ生成に失敗しました");
+
+        let mut ictx = ffmpeg::format::input(&path).expect("open aac");
+        let stream_info = ictx
+            .streams()
+            .best(ffmpeg::media::Type::Audio)
+            .expect("audio stream exists");
+        let audio_index = stream_info.index();
+        let time_base = stream_info.time_base();
+        let decoder = ffmpeg::codec::context::Context::from_parameters(stream_info.parameters())
+            .expect("codec ctx")
+            .decoder()
+            .audio()
+            .expect("audio decoder");
+        let mut valid_packets = Vec::new();
+        for (s, pkt) in ictx.packets() {
+            if s.index() == audio_index {
+                valid_packets.push(pkt);
+            }
+        }
+        drop(ictx);
+        let _ = std::fs::remove_file(&path);
+        assert!(valid_packets.len() >= 10);
+
+        let prepared = PreparedAudioDecoder::new(
+            decoder,
+            AudioSpec {
+                sample_rate: 48_000,
+                channels: 2,
+            },
+            time_base,
+            0.0,
+            None,
+        )
+        .expect("prepared audio decoder");
+
+        let packet_stream = crate::demux::DemuxPacketStream::new_for_test(4 * 1024 * 1024);
+        let buffer = Arc::new(StreamingPcmBuffer::new(
+            AudioSpec {
+                sample_rate: 48_000,
+                channels: 2,
+            },
+            4.0,
+        ));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let output_blocked = Arc::new(AtomicBool::new(false));
+        let demux_generation = Arc::new(AtomicU64::new(0));
+
+        let worker = thread::spawn({
+            let packet_stream = Arc::clone(&packet_stream);
+            let buffer = Arc::clone(&buffer);
+            let cancel = Arc::clone(&cancel);
+            let output_blocked = Arc::clone(&output_blocked);
+            let demux_generation = Arc::clone(&demux_generation);
+            move || {
+                run_streaming_audio_decoder(
+                    prepared,
+                    0.0,
+                    packet_stream,
+                    buffer,
+                    cancel,
+                    output_blocked,
+                    demux_generation,
+                )
+            }
+        });
+
+        let make_corrupt_audio = || ffmpeg::Packet::copy(&[0xFF, 0xFF, 0x00, 0xFE, 0xAA, 0x55]);
+
+        // 1. 正常パケットで PCM 出力開始
+        packet_stream.push_packet_for_test(valid_packets[0].clone());
+        packet_stream.push_packet_for_test(valid_packets[1].clone());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while buffer.buffered_frames() == 0 && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        assert!(buffer.buffered_frames() > 0);
+        assert!(buffer.failure().is_none());
+
+        // 2. 破損パケット 3 回 (< 8) -> 正常パケットで継続 & カウンタ 0 リセット
+        for _ in 0..3 {
+            packet_stream.push_packet_for_test(make_corrupt_audio());
+        }
+        let before_recovery = buffer.buffered_frames();
+        packet_stream.push_packet_for_test(valid_packets[2].clone());
+        packet_stream.push_packet_for_test(valid_packets[3].clone());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while buffer.buffered_frames() <= before_recovery && Instant::now() < deadline {
+            assert!(buffer.failure().is_none());
+            thread::yield_now();
+        }
+        assert!(buffer.buffered_frames() > before_recovery);
+
+        // 3. さらに破損パケット 7 回 -> リセット済みのため合計 10 回でも継続できる
+        for _ in 0..7 {
+            packet_stream.push_packet_for_test(make_corrupt_audio());
+        }
+        let before_second_recovery = buffer.buffered_frames();
+        packet_stream.push_packet_for_test(valid_packets[4].clone());
+        packet_stream.push_packet_for_test(valid_packets[5].clone());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while buffer.buffered_frames() <= before_second_recovery && Instant::now() < deadline {
+            assert!(buffer.failure().is_none());
+            thread::yield_now();
+        }
+        assert!(buffer.buffered_frames() > before_second_recovery);
+
+        // 4. 連続 MAX_CONSECUTIVE_INVALID_DATA + 1 (9 回) で終端ラッチへ遷移
+        for _ in 0..=MAX_CONSECUTIVE_INVALID_DATA {
+            packet_stream.push_packet_for_test(make_corrupt_audio());
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while buffer.failure().is_none() && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        let failure = buffer
+            .failure()
+            .expect("連続 InvalidData 上限超過で終端エラーになること");
+        assert_eq!(failure.stage, crate::model::StreamErrorStage::Decode);
+
+        // 終端ラッチ後はパケットが pop されずキューに保持されること。
+        // また Reconnect が到達しても decode_failed は解除されないこと。
+        packet_stream.push_packet_for_test(valid_packets[6].clone());
+        packet_stream.push_packet_for_test(valid_packets[7].clone());
+        thread::sleep(Duration::from_millis(30));
+        assert!(
+            packet_stream.queued_events_len_for_test() >= 2,
+            "decode_failed 後はパケットが pop されずキューに残ること"
+        );
+        packet_stream.push_control_for_test(crate::demux::DemuxEvent::Reconnect {
+            discard_before_seconds: None,
+        });
+        thread::sleep(Duration::from_millis(30));
+        assert!(
+            packet_stream.queued_events_len_for_test() >= 2,
+            "decode_failed 中の Reconnect でラッチが解除されパケットが消費されてはならない"
+        );
+
+        cancel.store(true, Ordering::Release);
+        packet_stream.close();
+        worker.join().expect("audio worker join");
     }
 }

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tokio::sync::{broadcast, watch, Notify};
@@ -46,8 +46,6 @@ use media_load::{
 use playback_loop::{compute_frame_step_target, position_notifier_active, PositionNotifierAction};
 #[cfg(test)]
 use std::path::Path;
-#[cfg(test)]
-use std::time::Duration;
 
 pub use crate::model::SidSelection;
 
@@ -75,6 +73,10 @@ struct LoadedMedia {
     title: String,
     subtitles: Vec<SubtitleTrack>,
 }
+
+pub(super) const MAX_STREAM_RETRIES_PER_MEDIA: u32 = 3;
+pub(super) const STREAM_RETRY_RECOVERY_ELAPSED: Duration = Duration::from_secs(60);
+pub(super) const STREAM_RETRY_RECOVERY_ADVANCE_SECONDS: f64 = 5.0;
 
 struct SessionCore {
     observers: HashMap<u64, Vec<(u64, ObservableProperty)>>,
@@ -107,6 +109,8 @@ struct SessionCore {
     ytdl_raw_options: Vec<String>,
     source_url: Option<String>,
     stream_retry_used: bool,
+    stream_retry_count: u32,
+    stream_retry_recovery_anchor: Option<(Instant, f64)>,
     retry_origin_failure: Option<ActiveStreamFailure>,
     active_load_cancel: Option<Arc<AtomicBool>>,
     ab_loop_a: Option<f64>,
@@ -233,6 +237,8 @@ impl PlayerSession {
                 ytdl_raw_options: ytdl_options.raw_options.clone(),
                 source_url: None,
                 stream_retry_used: false,
+                stream_retry_count: 0,
+                stream_retry_recovery_anchor: None,
                 retry_origin_failure: None,
                 active_load_cancel: None,
                 ab_loop_a: None,
