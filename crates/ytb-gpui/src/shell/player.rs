@@ -256,6 +256,7 @@ impl ShellView {
             instance_id,
             prev_video_for_chat.as_deref(),
             &video_id,
+            cx,
         );
         if prev_video_for_chat.is_some() {
             self.close_play_dropdown_for_instance(instance_id, cx);

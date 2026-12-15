@@ -59,8 +59,8 @@ use crate::components::button::{button, ButtonVariant};
 use crate::components::modal::{modal_overlay, DismissModal, ModalAction};
 use crate::components::related_panel::RelatedPanelState;
 use crate::components::scrollbar::{
-    attach_middle_autoscroll, autoscroll_capture_layer, autoscroll_overlay, wrap_scroll_flex1,
-    AutoScrollBind, AutoScrollController, ScrollTargetKey, ScrollbarSource, ScrollbarState,
+    autoscroll_capture_layer, autoscroll_overlay, wrap_scroll_flex1, AutoScrollBind,
+    AutoScrollController, ScrollTargetKey, ScrollbarSource, ScrollbarState,
 };
 use crate::components::seek_bar::SeekBar;
 use crate::components::text_input::{TextInput, TextInputEvent};
@@ -1196,7 +1196,7 @@ impl ShellView {
                         view.cards.retain(|id, _| live_ids.contains(id));
                         view.format_overrides.retain(|id| live_ids.contains(id));
                         view.sponsor_segments.retain(|id, _| live_ids.contains(id));
-                        view.prune_chat_panels_for_live_instances(&live);
+                        view.prune_chat_panels_for_live_instances(&live, cx);
                         view.ab_store.retain_instances(&live_ids);
                         let q_fx = view.queue_store.retain_live_instances(&live_ids);
                         view.apply_queue_effects(q_fx, cx);
@@ -1311,27 +1311,55 @@ impl ShellView {
         self.autoscroll.update(cx, |a, _| a.cancel())
     }
 
-    /// 指定スロット向けのオートスクロール開始バインディングを生成する。
+    /// 指定スロット向けのオートスクロール・スクロールバー事前フック付きバインディングを生成する。
     pub(super) fn autoscroll_bind(
         &self,
         target_key: ScrollTargetKey,
         cx: &Context<Self>,
     ) -> AutoScrollBind {
-        let entity = cx.entity().clone();
+        let entity_drag = cx.entity().clone();
+        let entity_block = cx.entity().clone();
+        let entity_interact = cx.entity().clone();
         AutoScrollBind {
             controller: self.autoscroll.clone(),
             target_key,
             is_any_scrollbar_dragging: Rc::new(move |cx| {
-                entity.read(cx).any_scrollbar_dragging(cx)
+                entity_drag.read(cx).any_scrollbar_dragging(cx)
             }),
+            is_blocked: Some(Rc::new(move |cx| entity_block.read(cx).is_modal_blocking())),
+            on_before_interact: Some(Rc::new(move |window, cx| {
+                entity_interact.update(cx, |this, cx| {
+                    this.dismiss_transient_overlays_for_scroll(window, cx);
+                });
+            })),
         }
+    }
+
+    /// モーダル（Setup / Update / Settings 確認）が開いているか返す。
+    pub(super) fn is_modal_blocking(&self) -> bool {
+        self.setup_open || self.is_update_modal_open() || self.is_settings_modal_open()
+    }
+
+    /// スクロールバー左押下・中ボタン開始時に外クリック相当のフォーカス解除・IME 消去・非モーダル閉鎖を行う。
+    pub(super) fn dismiss_transient_overlays_for_scroll(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_modal_blocking() {
+            return;
+        }
+        self.mouse_down_prev_focus = None;
+        window.blur(cx);
+        self.clear_all_text_input_marked_text(cx);
+        self.close_video_context_menu(cx);
+        self.close_feed_dropdown(cx);
+        self.close_play_dropdown(cx);
     }
 
     /// モーダル・ドロップダウン・動画コンテキストメニューのいずれかが開いているか返す。
     fn has_blocking_overlay_open(&self) -> bool {
-        self.setup_open
-            || self.is_update_modal_open()
-            || self.is_settings_modal_open()
+        self.is_modal_blocking()
             || self.context_menu.target().is_some()
             || self.play_dropdown.is_some()
             || self.feed.dropdown.is_some()
@@ -1419,8 +1447,10 @@ impl ShellView {
             }
             ScrollTargetKey::EmbeddedChat(inst) => {
                 self.active_tab == NavTab::Play
-                    && self.cards.contains_key(&inst)
-                    && self.chat_panels.get(&inst).is_some_and(|p| p.open)
+                    && self
+                        .cards
+                        .get(&inst)
+                        .is_some_and(|c| self.is_chat_panel_open(inst, &c.state.video_id))
             }
             ScrollTargetKey::QueueItems => {
                 self.queue_store.panel_open
@@ -2183,16 +2213,13 @@ impl Render for ShellView {
                 .track_scroll(&self.main_scroll_handle)
                 .p(px(metrics.row_pad_y + 4.0))
                 .child(body);
-            attach_middle_autoscroll(
-                wrap_scroll_flex1(
-                    scroll_div,
-                    "ytb-main-scroll-scrollbar",
-                    main_source.clone(),
-                    self.main_scrollbar.clone(),
-                    theme,
-                ),
+            wrap_scroll_flex1(
+                scroll_div,
+                "ytb-main-scroll-scrollbar",
                 main_source,
-                self.autoscroll_bind(ScrollTargetKey::MainScroll, cx),
+                self.main_scrollbar.clone(),
+                theme,
+                Some(self.autoscroll_bind(ScrollTargetKey::MainScroll, cx)),
             )
             .into_any_element()
         };

@@ -8,9 +8,7 @@ use gpui::{prelude::*, Context, IntoElement, Window};
 use ytb_core::model::{Channel, FeedItem};
 use ytb_core::workflow;
 
-use crate::components::scrollbar::{
-    attach_middle_autoscroll, wrap_scroll_size_full, ScrollTargetKey, ScrollbarSource,
-};
+use crate::components::scrollbar::{wrap_scroll_size_full, ScrollTargetKey, ScrollbarSource};
 use crate::components::toast::ToastKind;
 use crate::components::video_context_menu::{
     should_close_context_menu_on_feed_channel_removal, should_close_context_menu_on_feed_read,
@@ -1030,16 +1028,13 @@ impl ShellView {
             )
             .size_full();
             let list_source = ScrollbarSource::Uniform(scroll_handle);
-            let wrapped = attach_middle_autoscroll(
-                wrap_scroll_size_full(
-                    vlist,
-                    "ytb-feed-virtual-list-scrollbar",
-                    list_source.clone(),
-                    self.feed.list_scrollbar.clone(),
-                    self.theme,
-                ),
+            let wrapped = wrap_scroll_size_full(
+                vlist,
+                "ytb-feed-virtual-list-scrollbar",
                 list_source,
-                self.autoscroll_bind(ScrollTargetKey::FeedList, cx),
+                self.feed.list_scrollbar.clone(),
+                self.theme,
+                Some(self.autoscroll_bind(ScrollTargetKey::FeedList, cx)),
             );
             Some(wrapped.into_any_element())
         } else {

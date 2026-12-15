@@ -49,6 +49,25 @@ impl ShellView {
     // 埋め込み ChatPanel 操作
     // =========================================================================
 
+    /// 指定プレイヤーの埋め込みチャットに紐づくドラッグ・ホバー・オートスクロールを解除する。
+    fn cancel_embedded_chat_scroll_interaction(
+        &self,
+        instance_id: u32,
+        scrollbar: Option<&gpui::Entity<ScrollbarState>>,
+        cx: &mut gpui::App,
+    ) {
+        if let Some(sb) = scrollbar {
+            sb.update(cx, |s, _| {
+                s.reset_interaction();
+            });
+        }
+        self.autoscroll.update(cx, |a, _| {
+            if a.is_active_for(ScrollTargetKey::EmbeddedChat(instance_id)) {
+                a.cancel();
+            }
+        });
+    }
+
     pub(super) fn is_chat_panel_open(&self, instance_id: u32, video_id: &str) -> bool {
         self.chat_panels.get(&instance_id).is_some_and(|p| {
             p.open
@@ -79,7 +98,7 @@ impl ShellView {
             .map(|p| p.video_id)
         else {
             // プレイヤー終了済みなら残存パネルがあれば破棄・解放して終了する
-            self.cleanup_chat_panel(instance_id, None);
+            self.cleanup_chat_panel(instance_id, None, cx);
             cx.notify();
             return;
         };
@@ -98,11 +117,7 @@ impl ShellView {
             } else {
                 None
             };
-            if let Some(sb) = closed_sb {
-                sb.update(cx, |s, _| {
-                    s.cancel_drag();
-                });
-            }
+            self.cancel_embedded_chat_scroll_interaction(instance_id, closed_sb.as_ref(), cx);
             self.cancel_autoscroll(cx);
             let _ = workflow::chat::chat_stop(&target_vid, Some(instance_id), &self.chat_poller);
             cx.notify();
@@ -116,7 +131,7 @@ impl ShellView {
             .filter(|p| p.video_id != target_vid)
             .map(|p| p.video_id.clone())
         {
-            self.cleanup_chat_panel(instance_id, Some(&prev_vid));
+            self.cleanup_chat_panel(instance_id, Some(&prev_vid), cx);
         }
 
         let start_res = {
@@ -484,12 +499,20 @@ impl ShellView {
         video_id: &str,
         cx: &mut Context<Self>,
     ) {
-        if let Some(panel) = self.chat_panels.get_mut(&instance_id) {
+        let closed_sb = if let Some(panel) = self.chat_panels.get_mut(&instance_id) {
             if panel.video_id == video_id && panel.open {
                 panel.flush_task = None;
                 panel.open = false;
                 panel.status = None;
+                Some(panel.scrollbar.clone())
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        if let Some(sb) = closed_sb {
+            self.cancel_embedded_chat_scroll_interaction(instance_id, Some(&sb), cx);
         }
         let _ = workflow::chat::chat_stop(video_id, Some(instance_id), &self.chat_poller);
         cx.notify();
@@ -651,8 +674,9 @@ impl ShellView {
             .filter(|p| p.video_id != video_id)
             .map(|p| p.video_id.clone())
         {
-            self.cleanup_chat_panel(instance_id, Some(&prev_vid));
+            self.cleanup_chat_panel(instance_id, Some(&prev_vid), cx);
         }
+        self.cancel_embedded_chat_scroll_interaction(instance_id, None, cx);
 
         let panel = self
             .chat_panels
@@ -681,6 +705,7 @@ impl ShellView {
         instance_id: u32,
         prev_card_video_id: Option<&str>,
         current_state_video_id: &str,
+        cx: &mut gpui::App,
     ) {
         let existing_panel_vid = self
             .chat_panels
@@ -700,6 +725,11 @@ impl ShellView {
         if plan.remove_panel {
             if let Some(mut removed) = self.chat_panels.remove(&instance_id) {
                 removed.flush_task = None;
+                self.cancel_embedded_chat_scroll_interaction(
+                    instance_id,
+                    Some(&removed.scrollbar),
+                    cx,
+                );
             }
         }
         for vid in plan.release_video_ids {
@@ -711,7 +741,12 @@ impl ShellView {
     /// `ChatPoller::release` で利用者解除する。
     /// `video_id == Some(expected)` の場合、既に別動画のパネルへ切替済みであれば新パネルを保持し
     /// `expected` 側の利用者解放のみを行う。
-    pub(super) fn cleanup_chat_panel(&mut self, instance_id: u32, video_id: Option<&str>) {
+    pub(super) fn cleanup_chat_panel(
+        &mut self,
+        instance_id: u32,
+        video_id: Option<&str>,
+        cx: &mut gpui::App,
+    ) {
         let plan = plan_chat_panel_cleanup(
             self.chat_panels
                 .get(&instance_id)
@@ -725,6 +760,11 @@ impl ShellView {
             ChatPanelCleanupPlan::RemoveAndRelease(vid) => {
                 if let Some(mut removed) = self.chat_panels.remove(&instance_id) {
                     removed.flush_task = None;
+                    self.cancel_embedded_chat_scroll_interaction(
+                        instance_id,
+                        Some(&removed.scrollbar),
+                        cx,
+                    );
                 }
                 let _ = workflow::chat::chat_stop(&vid, Some(instance_id), &self.chat_poller);
             }
@@ -737,7 +777,11 @@ impl ShellView {
 
     /// `RecvError::Lagged` 復帰時に生存していない・または再生動画が変わったパネルを掃除し、
     /// `chat://open_panel` 欠落による未展開 `panel:<id>` 利用者リークも冪等に回収する。
-    pub(super) fn prune_chat_panels_for_live_instances(&mut self, live: &[PlayerState]) {
+    pub(super) fn prune_chat_panels_for_live_instances(
+        &mut self,
+        live: &[PlayerState],
+        cx: &mut gpui::App,
+    ) {
         let live_map: HashMap<u32, &str> = live
             .iter()
             .map(|s| (s.instance_id, s.video_id.as_str()))
@@ -749,7 +793,7 @@ impl ShellView {
             .map(|(&inst, panel)| (inst, panel.video_id.clone()))
             .collect();
         for (inst, vid) in stale {
-            self.cleanup_chat_panel(inst, Some(&vid));
+            self.cleanup_chat_panel(inst, Some(&vid), cx);
         }
         for state in live {
             let has_open_panel = self

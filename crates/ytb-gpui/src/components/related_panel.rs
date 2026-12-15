@@ -13,7 +13,7 @@ use ytb_core::model::{SearchResult, VideoRef};
 
 use crate::components::button::{button, ButtonVariant};
 use crate::components::scrollbar::{
-    attach_middle_autoscroll, wrap_scroll_fit, AutoScrollBind, ScrollbarSource, ScrollbarState,
+    wrap_scroll_fit, AutoScrollBind, ScrollbarSource, ScrollbarState,
 };
 use crate::components::video_actions::{video_actions, VideoActionsCallbacks, VideoActionsProps};
 use crate::components::video_row::{
@@ -329,15 +329,11 @@ pub fn render_related_panel(
         let wrapped = wrap_scroll_fit(
             list,
             ("ytb-related-list-scrollbar", instance_id as usize),
-            source.clone(),
+            source,
             sb,
             theme,
+            callbacks.autoscroll,
         );
-        let wrapped = if let Some(bind) = callbacks.autoscroll {
-            attach_middle_autoscroll(wrapped, source, bind)
-        } else {
-            wrapped
-        };
         panel.child(wrapped)
     } else {
         panel.child(list)

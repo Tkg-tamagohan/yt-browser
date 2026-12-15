@@ -221,6 +221,11 @@ impl ScrollbarState {
     }
 }
 
+/// モーダル等でスクロールバー／オートスクロール操作開始を抑止すべき状態か判定するフック。
+pub type ScrollbarBlockedCb = Rc<dyn Fn(&App) -> bool + 'static>;
+/// スクロールバー左押下・中ボタン開始時に外クリック相当のオーバーレイ閉鎖・フォーカス解除を行う事前フック。
+pub type ScrollbarPreInteractCb = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
+
 /// ホバー展開型の垂直スクロールバーオーバーレイ要素を構築する。
 ///
 /// 親コンテナは `.relative()` とし、必ず「先にスクロール本体、後に本オーバーレイ」の順で配置する。
@@ -229,11 +234,15 @@ pub fn vertical_scrollbar_overlay(
     source: ScrollbarSource,
     state: Entity<ScrollbarState>,
     theme: Theme,
+    is_blocked: Option<ScrollbarBlockedCb>,
+    on_before_interact: Option<ScrollbarPreInteractCb>,
 ) -> impl IntoElement {
     let state_hover = state.clone();
     let source_hover = source.clone();
+    let blocked_hover = is_blocked.clone();
     let state_down = state.clone();
     let source_down = source.clone();
+    let blocked_down = is_blocked;
     let state_up = state.clone();
     let state_up_out = state.clone();
     let state_paint = state.clone();
@@ -359,12 +368,13 @@ pub fn vertical_scrollbar_overlay(
         .right_0()
         .w(px(SCROLLBAR_TRACK_WIDTH_PX))
         .on_hover(move |hovered: &bool, window, cx| {
-            // 非スクロール領域へのホバー進入では状態変更も再描画も行わない（完全透過）
+            // モーダル表示中や非スクロール領域へのホバー進入では状態変更も再描画も行わない（完全透過）
             if *hovered
-                && source_hover
-                    .snapshot()
-                    .and_then(|(_, m)| compute_thumb_geometry(m))
-                    .is_none()
+                && (blocked_hover.as_ref().is_some_and(|f| f(cx))
+                    || source_hover
+                        .snapshot()
+                        .and_then(|(_, m)| compute_thumb_geometry(m))
+                        .is_none())
             {
                 return;
             }
@@ -374,6 +384,9 @@ pub fn vertical_scrollbar_overlay(
             }
         })
         .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
+            if blocked_down.as_ref().is_some_and(|f| f(cx)) {
+                return;
+            }
             let Some((src_bounds, metrics)) = source_down.snapshot() else {
                 // 非スクロール時はイベント完全透過
                 return;
@@ -386,6 +399,9 @@ pub fn vertical_scrollbar_overlay(
                 .local_y_from_window(f32::from(ev.position.y))
                 .unwrap_or_else(|| f32::from(ev.position.y) - f32::from(src_bounds.origin.y));
 
+            if let Some(cb) = &on_before_interact {
+                cb(window, cx);
+            }
             cx.stop_propagation();
 
             if geom.contains_y(local_y) {
@@ -413,15 +429,20 @@ pub fn vertical_scrollbar_overlay(
         .child(canvas_el)
 }
 
-/// 残り高埋め（`flex1`）スクロールコンテナへ垂直スクロールバーを重ねるラッパ。
+/// 残り高埋め（`flex1`）スクロールコンテナへ垂直スクロールバーと中ボタンオートスクロールを重ねるラッパ。
 pub fn wrap_scroll_flex1(
     content: impl IntoElement,
     id: impl Into<ElementId>,
     source: ScrollbarSource,
     state: Entity<ScrollbarState>,
     theme: Theme,
+    autoscroll: Option<AutoScrollBind>,
 ) -> Div {
-    div()
+    let is_blocked = autoscroll.as_ref().and_then(|b| b.is_blocked.clone());
+    let on_before_interact = autoscroll
+        .as_ref()
+        .and_then(|b| b.on_before_interact.clone());
+    let wrapped = div()
         .relative()
         .flex_1()
         .min_h_0()
@@ -429,37 +450,83 @@ pub fn wrap_scroll_flex1(
         .flex()
         .flex_col()
         .child(content)
-        .child(vertical_scrollbar_overlay(id, source, state, theme))
+        .child(vertical_scrollbar_overlay(
+            id,
+            source.clone(),
+            state,
+            theme,
+            is_blocked,
+            on_before_interact,
+        ));
+    if let Some(bind) = autoscroll {
+        attach_middle_autoscroll(wrapped, source, bind)
+    } else {
+        wrapped
+    }
 }
 
-/// 子高追従（`fit`、例: `max_h(320px)` / `max_h(240px)`）スクロールコンテナへ垂直スクロールバーを重ねるラッパ。
+/// 子高追従（`fit`、例: `max_h(320px)` / `max_h(240px)`）スクロールコンテナへ垂直スクロールバーと中ボタンオートスクロールを重ねるラッパ。
 pub fn wrap_scroll_fit(
     content: impl IntoElement,
     id: impl Into<ElementId>,
     source: ScrollbarSource,
     state: Entity<ScrollbarState>,
     theme: Theme,
+    autoscroll: Option<AutoScrollBind>,
 ) -> Div {
-    div()
+    let is_blocked = autoscroll.as_ref().and_then(|b| b.is_blocked.clone());
+    let on_before_interact = autoscroll
+        .as_ref()
+        .and_then(|b| b.on_before_interact.clone());
+    let wrapped = div()
         .relative()
         .w_full()
         .child(content)
-        .child(vertical_scrollbar_overlay(id, source, state, theme))
+        .child(vertical_scrollbar_overlay(
+            id,
+            source.clone(),
+            state,
+            theme,
+            is_blocked,
+            on_before_interact,
+        ));
+    if let Some(bind) = autoscroll {
+        attach_middle_autoscroll(wrapped, source, bind)
+    } else {
+        wrapped
+    }
 }
 
-/// 親の確定サイズへ全面フィット（`size_full`、仮想リスト用）しつつ垂直スクロールバーを重ねるラッパ。
+/// 親の確定サイズへ全面フィット（`size_full`、仮想リスト用）しつつ垂直スクロールバーと中ボタンオートスクロールを重ねるラッパ。
 pub fn wrap_scroll_size_full(
     content: impl IntoElement,
     id: impl Into<ElementId>,
     source: ScrollbarSource,
     state: Entity<ScrollbarState>,
     theme: Theme,
+    autoscroll: Option<AutoScrollBind>,
 ) -> Div {
-    div()
+    let is_blocked = autoscroll.as_ref().and_then(|b| b.is_blocked.clone());
+    let on_before_interact = autoscroll
+        .as_ref()
+        .and_then(|b| b.on_before_interact.clone());
+    let wrapped = div()
         .relative()
         .size_full()
         .child(content)
-        .child(vertical_scrollbar_overlay(id, source, state, theme))
+        .child(vertical_scrollbar_overlay(
+            id,
+            source.clone(),
+            state,
+            theme,
+            is_blocked,
+            on_before_interact,
+        ));
+    if let Some(bind) = autoscroll {
+        attach_middle_autoscroll(wrapped, source, bind)
+    } else {
+        wrapped
+    }
 }
 
 // =============================================================================
@@ -598,17 +665,18 @@ impl AutoScrollController {
 
     /// 中ボタン押下からオートスクロールセッションを開始する。
     ///
-    /// 排他不変条件（F-06）：既にアクティブまたはいずれかのスクロールバーがドラッグ中、
-    /// あるいは対象が非スクロール（`snapshot() == None`）の場合は開始せず `false` を返す。
+    /// 排他不変条件（F-06）：既にアクティブ、いずれかのスクロールバーがドラッグ中またはモーダル等で抑止中
+    /// （`blocked == true`）、あるいは対象が非スクロール（`snapshot() == None`）の場合は
+    /// `session_id` を進めず `false` を返す。
     pub fn start(
         &mut self,
         target_key: ScrollTargetKey,
         source: ScrollbarSource,
         anchor_pos: Point<Pixels>,
-        any_scrollbar_dragging: bool,
+        blocked: bool,
         now: Instant,
     ) -> bool {
-        if self.session.is_some() || any_scrollbar_dragging {
+        if self.session.is_some() || blocked {
             return false;
         }
         if !f32::from(anchor_pos.x).is_finite() || !f32::from(anchor_pos.y).is_finite() {
@@ -847,6 +915,10 @@ pub struct AutoScrollBind {
     pub controller: Entity<AutoScrollController>,
     pub target_key: ScrollTargetKey,
     pub is_any_scrollbar_dragging: Rc<dyn Fn(&App) -> bool + 'static>,
+    /// モーダル表示中などスクロールバー／オートスクロール開始自体を抑止すべき状態か判定するフック。
+    pub is_blocked: Option<ScrollbarBlockedCb>,
+    /// スクロールバー左押下・中ボタン開始時に外クリック相当のオーバーレイ閉鎖・フォーカス解除を行う事前フック。
+    pub on_before_interact: Option<ScrollbarPreInteractCb>,
 }
 
 /// スクロールラッパ `Div` へ `MouseButton::Middle` によるオートスクロール開始および
@@ -861,17 +933,21 @@ pub fn attach_middle_autoscroll(
         .on_mouse_down(
             MouseButton::Middle,
             move |ev: &MouseDownEvent, window, cx| {
-                let dragging = (bind.is_any_scrollbar_dragging)(cx);
+                let blocked = (bind.is_any_scrollbar_dragging)(cx)
+                    || bind.is_blocked.as_ref().is_some_and(|f| f(cx));
                 let started = bind.controller.update(cx, |ctrl, _| {
                     ctrl.start(
                         bind.target_key,
                         source.clone(),
                         ev.position,
-                        dragging,
+                        blocked,
                         Instant::now(),
                     )
                 });
                 if started {
+                    if let Some(cb) = &bind.on_before_interact {
+                        cb(window, cx);
+                    }
                     cx.stop_propagation();
                     window.refresh();
                 }
@@ -1597,5 +1673,37 @@ mod tests {
         assert!(!state.is_hovered());
         assert!(!state.is_dragging());
         assert!(!state.reset_interaction());
+    }
+
+    #[test]
+    fn as_sm_10_start_blocked_by_overlay_does_not_mutate_session_id() {
+        let mut ctrl = AutoScrollController::new();
+        let (src, _data) = mock_source(300.0, 1000.0, 100.0);
+        let t0 = Instant::now();
+        let initial_next_id = ctrl.next_session_id;
+
+        assert!(!ctrl.start(
+            ScrollTargetKey::FeedList,
+            src.clone(),
+            point(px(200.0), px(200.0)),
+            true,
+            t0,
+        ));
+        assert!(!ctrl.is_active());
+        assert!(!ctrl.frame_scheduled());
+        assert_eq!(ctrl.next_session_id, initial_next_id);
+
+        assert!(ctrl.start(
+            ScrollTargetKey::FeedList,
+            src,
+            point(px(200.0), px(200.0)),
+            false,
+            t0,
+        ));
+        assert!(ctrl.is_active());
+        assert_eq!(
+            ctrl.session.as_ref().map(|s| s.session_id),
+            Some(initial_next_id)
+        );
     }
 }

@@ -5,7 +5,7 @@ use std::rc::Rc;
 use gpui::{div, prelude::*, px, AnyElement, SharedString};
 use ytb_core::model::PlaylistEntry;
 
-use crate::components::scrollbar::{attach_middle_autoscroll, wrap_scroll_flex1, ScrollbarSource};
+use crate::components::scrollbar::{wrap_scroll_flex1, ScrollbarSource};
 use crate::components::video_actions::compact_action_chip;
 use crate::components::video_row::{
     video_row, ActionsPlacement, ThumbSize, VideoRowProps, VideoRowSlots,
@@ -464,15 +464,11 @@ pub(super) fn render_library_playlists_body(
         let wrapped = wrap_scroll_flex1(
             ul,
             "ytb-lib-playlists-list-scrollbar",
-            ul_source.clone(),
+            ul_source,
             state.playlists_list_scrollbar.clone(),
             theme,
+            callbacks.playlists_list_autoscroll,
         );
-        let wrapped = if let Some(bind) = callbacks.playlists_list_autoscroll {
-            attach_middle_autoscroll(wrapped, ul_source, bind)
-        } else {
-            wrapped
-        };
         wrapped.into_any_element()
     };
 

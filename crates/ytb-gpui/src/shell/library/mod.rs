@@ -13,9 +13,7 @@ use std::sync::Arc;
 use gpui::{prelude::*, AnyElement, Context, IntoElement, Window};
 use ytb_core::workflow;
 
-use crate::components::scrollbar::{
-    attach_middle_autoscroll, wrap_scroll_size_full, ScrollTargetKey, ScrollbarSource,
-};
+use crate::components::scrollbar::{wrap_scroll_size_full, ScrollTargetKey, ScrollbarSource};
 use crate::components::toast::ToastKind;
 use crate::components::video_context_menu::{
     should_close_context_menu_on_library_reset, ContextMenuSource, ContextMenuTrigger,
@@ -591,16 +589,13 @@ impl ShellView {
                     )
                     .size_full();
                     let list_source = ScrollbarSource::Uniform(scroll_handle);
-                    let wrapped = attach_middle_autoscroll(
-                        wrap_scroll_size_full(
-                            vlist,
-                            "ytb-lib-history-vlist-scrollbar",
-                            list_source.clone(),
-                            self.library.history_scrollbar.clone(),
-                            self.theme,
-                        ),
+                    let wrapped = wrap_scroll_size_full(
+                        vlist,
+                        "ytb-lib-history-vlist-scrollbar",
                         list_source,
-                        self.autoscroll_bind(ScrollTargetKey::LibraryHistory, cx),
+                        self.library.history_scrollbar.clone(),
+                        self.theme,
+                        Some(self.autoscroll_bind(ScrollTargetKey::LibraryHistory, cx)),
                     );
                     Some(wrapped.into_any_element())
                 } else {
@@ -668,16 +663,13 @@ impl ShellView {
                     )
                     .size_full();
                     let list_source = ScrollbarSource::Uniform(scroll_handle);
-                    let wrapped = attach_middle_autoscroll(
-                        wrap_scroll_size_full(
-                            vlist,
-                            "ytb-lib-favorites-vlist-scrollbar",
-                            list_source.clone(),
-                            self.library.favorites_scrollbar.clone(),
-                            self.theme,
-                        ),
+                    let wrapped = wrap_scroll_size_full(
+                        vlist,
+                        "ytb-lib-favorites-vlist-scrollbar",
                         list_source,
-                        self.autoscroll_bind(ScrollTargetKey::LibraryFavorites, cx),
+                        self.library.favorites_scrollbar.clone(),
+                        self.theme,
+                        Some(self.autoscroll_bind(ScrollTargetKey::LibraryFavorites, cx)),
                     );
                     Some(wrapped.into_any_element())
                 } else {
@@ -745,16 +737,13 @@ impl ShellView {
                     )
                     .size_full();
                     let list_source = ScrollbarSource::Uniform(scroll_handle);
-                    let wrapped = attach_middle_autoscroll(
-                        wrap_scroll_size_full(
-                            vlist,
-                            "ytb-lib-watch-later-vlist-scrollbar",
-                            list_source.clone(),
-                            self.library.watch_later_scrollbar.clone(),
-                            self.theme,
-                        ),
+                    let wrapped = wrap_scroll_size_full(
+                        vlist,
+                        "ytb-lib-watch-later-vlist-scrollbar",
                         list_source,
-                        self.autoscroll_bind(ScrollTargetKey::LibraryWatchLater, cx),
+                        self.library.watch_later_scrollbar.clone(),
+                        self.theme,
+                        Some(self.autoscroll_bind(ScrollTargetKey::LibraryWatchLater, cx)),
                     );
                     Some(wrapped.into_any_element())
                 } else {
@@ -822,16 +811,13 @@ impl ShellView {
                     )
                     .size_full();
                     let list_source = ScrollbarSource::Uniform(scroll_handle);
-                    let wrapped = attach_middle_autoscroll(
-                        wrap_scroll_size_full(
-                            vlist,
-                            "ytb-lib-search-vlist-scrollbar",
-                            list_source.clone(),
-                            self.library.search_scrollbar.clone(),
-                            self.theme,
-                        ),
+                    let wrapped = wrap_scroll_size_full(
+                        vlist,
+                        "ytb-lib-search-vlist-scrollbar",
                         list_source,
-                        self.autoscroll_bind(ScrollTargetKey::LibrarySearch, cx),
+                        self.library.search_scrollbar.clone(),
+                        self.theme,
+                        Some(self.autoscroll_bind(ScrollTargetKey::LibrarySearch, cx)),
                     );
                     Some(wrapped.into_any_element())
                 } else {
@@ -920,16 +906,13 @@ impl ShellView {
                         )
                         .size_full();
                         let list_source = ScrollbarSource::Uniform(scroll_handle);
-                        let wrapped = attach_middle_autoscroll(
-                            wrap_scroll_size_full(
-                                vlist,
-                                "ytb-lib-playlist-items-vlist-scrollbar",
-                                list_source.clone(),
-                                self.library.playlist_items_scrollbar.clone(),
-                                self.theme,
-                            ),
+                        let wrapped = wrap_scroll_size_full(
+                            vlist,
+                            "ytb-lib-playlist-items-vlist-scrollbar",
                             list_source,
-                            self.autoscroll_bind(ScrollTargetKey::LibraryPlaylistItems, cx),
+                            self.library.playlist_items_scrollbar.clone(),
+                            self.theme,
+                            Some(self.autoscroll_bind(ScrollTargetKey::LibraryPlaylistItems, cx)),
                         );
                         Some(wrapped.into_any_element())
                     } else {

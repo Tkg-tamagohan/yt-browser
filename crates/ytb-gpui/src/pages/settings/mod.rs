@@ -16,7 +16,7 @@ use ytb_core::model::{DepStatus, MonitorInfo, YtApiStatus, YtApiTestOutcome};
 
 use crate::components::button::{button, ButtonVariant};
 use crate::components::scrollbar::{
-    attach_middle_autoscroll, wrap_scroll_flex1, AutoScrollBind, ScrollbarSource, ScrollbarState,
+    wrap_scroll_flex1, AutoScrollBind, ScrollbarSource, ScrollbarState,
 };
 use crate::components::text_input::TextInput;
 use crate::i18n::{t, t_fmt, Language};
@@ -983,15 +983,11 @@ pub fn render_settings_page(
     let page_wrapped = wrap_scroll_flex1(
         page,
         "settings-sections-scrollbar",
-        page_source.clone(),
+        page_source,
         state.sections_scrollbar.clone(),
         theme,
+        cb.sections_autoscroll,
     );
-    let page_wrapped = if let Some(bind) = cb.sections_autoscroll {
-        attach_middle_autoscroll(page_wrapped, page_source, bind)
-    } else {
-        page_wrapped
-    };
 
     let content: AnyElement = if use_sidebar {
         let sidebar = render_category_sidebar(

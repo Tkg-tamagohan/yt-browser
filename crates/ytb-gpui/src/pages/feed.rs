@@ -19,8 +19,7 @@ use crate::components::dropdown::{
     dropdown_trigger_button, render_dropdown_overlay, DropdownOption,
 };
 use crate::components::scrollbar::{
-    attach_middle_autoscroll, wrap_scroll_fit, wrap_scroll_flex1, AutoScrollBind, ScrollbarSource,
-    ScrollbarState,
+    wrap_scroll_fit, wrap_scroll_flex1, AutoScrollBind, ScrollbarSource, ScrollbarState,
 };
 use crate::components::text_input::TextInput;
 use crate::components::toggle::toggle;
@@ -1372,23 +1371,20 @@ pub fn render_feed_page(
                 wrap_scroll_fit(
                     ch_list,
                     "feed-channels-scrollbar",
-                    ch_source.clone(),
+                    ch_source,
                     state.channels_scrollbar.clone(),
                     theme,
+                    callbacks.channels_autoscroll,
                 )
             } else {
                 wrap_scroll_flex1(
                     ch_list,
                     "feed-channels-scrollbar",
-                    ch_source.clone(),
+                    ch_source,
                     state.channels_scrollbar.clone(),
                     theme,
+                    callbacks.channels_autoscroll,
                 )
-            };
-            let ch_wrapped = if let Some(bind) = callbacks.channels_autoscroll {
-                attach_middle_autoscroll(ch_wrapped, ch_source, bind)
-            } else {
-                ch_wrapped
             };
             ch_panel = ch_panel.child(ch_wrapped);
         }

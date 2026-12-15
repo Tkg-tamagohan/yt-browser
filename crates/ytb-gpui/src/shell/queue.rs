@@ -12,9 +12,7 @@ use ytb_core::workflow;
 pub(super) const QUEUE_START_RESUME: bool = false;
 
 use crate::components::button::{button, ButtonVariant};
-use crate::components::scrollbar::{
-    attach_middle_autoscroll, wrap_scroll_flex1, ScrollTargetKey, ScrollbarSource,
-};
+use crate::components::scrollbar::{wrap_scroll_flex1, ScrollTargetKey, ScrollbarSource};
 use crate::components::toast::ToastKind;
 use crate::components::tooltip::text_tooltip;
 use crate::i18n::{t, t_fmt};
@@ -1825,16 +1823,13 @@ impl ShellView {
                 list = list.child(row);
             }
             let items_source = ScrollbarSource::Scroll(self.queue_items_scroll_handle.clone());
-            container = container.child(attach_middle_autoscroll(
-                wrap_scroll_flex1(
-                    list,
-                    "qp-items-scroll-scrollbar",
-                    items_source.clone(),
-                    self.queue_items_scrollbar.clone(),
-                    theme,
-                ),
+            container = container.child(wrap_scroll_flex1(
+                list,
+                "qp-items-scroll-scrollbar",
                 items_source,
-                self.autoscroll_bind(ScrollTargetKey::QueueItems, cx),
+                self.queue_items_scrollbar.clone(),
+                theme,
+                Some(self.autoscroll_bind(ScrollTargetKey::QueueItems, cx)),
             ));
         } else {
             container = container.child(
@@ -1941,16 +1936,13 @@ impl ShellView {
             );
         }
         let waits_source = ScrollbarSource::Scroll(self.queue_waits_scroll_handle.clone());
-        container = container.child(attach_middle_autoscroll(
-            wrap_scroll_flex1(
-                list,
-                "qp-waits-scroll-scrollbar",
-                waits_source.clone(),
-                self.queue_waits_scrollbar.clone(),
-                theme,
-            ),
+        container = container.child(wrap_scroll_flex1(
+            list,
+            "qp-waits-scroll-scrollbar",
             waits_source,
-            self.autoscroll_bind(ScrollTargetKey::QueueWaits, cx),
+            self.queue_waits_scrollbar.clone(),
+            theme,
+            Some(self.autoscroll_bind(ScrollTargetKey::QueueWaits, cx)),
         ));
         container
     }
@@ -2085,16 +2077,13 @@ impl ShellView {
         }
 
         let bm_source = ScrollbarSource::Scroll(self.queue_bookmarks_scroll_handle.clone());
-        container = container.child(attach_middle_autoscroll(
-            wrap_scroll_flex1(
-                list,
-                "qp-bookmarks-scroll-scrollbar",
-                bm_source.clone(),
-                self.queue_bookmarks_scrollbar.clone(),
-                theme,
-            ),
+        container = container.child(wrap_scroll_flex1(
+            list,
+            "qp-bookmarks-scroll-scrollbar",
             bm_source,
-            self.autoscroll_bind(ScrollTargetKey::QueueBookmarks, cx),
+            self.queue_bookmarks_scrollbar.clone(),
+            theme,
+            Some(self.autoscroll_bind(ScrollTargetKey::QueueBookmarks, cx)),
         ));
         container
     }

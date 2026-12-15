@@ -824,6 +824,8 @@ impl Render for ChatPopupView {
             controller: self.autoscroll.clone(),
             target_key: ScrollTargetKey::ChatPopup,
             is_any_scrollbar_dragging: Rc::new(move |cx| sb_for_drag.read(cx).is_dragging()),
+            is_blocked: None,
+            on_before_interact: None,
         };
         root.child(render_chat_list(
             &self.buffer.items,
