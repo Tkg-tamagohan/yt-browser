@@ -1004,6 +1004,7 @@ impl ShellView {
                 on_stats_reload: Rc::new(move |_, cx| {
                     e_stats.update(cx, |this, cx| this.library_reload_stats_manual(cx));
                 }),
+                stats_autoscroll: Some(self.autoscroll_bind(ScrollTargetKey::LibraryStats, cx)),
                 playlist: LibraryPlaylistCallbacks {
                     on_create_playlist: Rc::new(move |_, cx| {
                         e_pl_create.update(cx, |this, cx| this.library_playlist_create(cx));
@@ -1049,6 +1050,9 @@ impl ShellView {
                         });
                     }),
                     on_load_more_items: on_playlist_load_more,
+                    playlists_list_autoscroll: Some(
+                        self.autoscroll_bind(ScrollTargetKey::LibraryPlaylists, cx),
+                    ),
                 },
             },
         )

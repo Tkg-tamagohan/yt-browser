@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use gpui::{App, AppContext as _, Entity, UniformListScrollHandle};
+use gpui::{App, AppContext as _, Entity, ScrollHandle, UniformListScrollHandle};
 use ytb_core::model::{
     FavoriteEntry, HistoryCursor, HistoryPage, HistoryStats, LibrarySearchItem, WatchHistory,
     WatchLaterEntry,
@@ -399,6 +399,10 @@ pub struct LibraryPageState {
     pub search_scrollbar: Entity<ScrollbarState>,
     pub playlist_items_scroll_handle: UniformListScrollHandle,
     pub playlist_items_scrollbar: Entity<ScrollbarState>,
+    pub playlists_list_scroll_handle: ScrollHandle,
+    pub playlists_list_scrollbar: Entity<ScrollbarState>,
+    pub stats_scroll_handle: ScrollHandle,
+    pub stats_scrollbar: Entity<ScrollbarState>,
 }
 
 impl LibraryPageState {
@@ -429,6 +433,10 @@ impl LibraryPageState {
             search_scrollbar: cx.new(|_| ScrollbarState::new()),
             playlist_items_scroll_handle: UniformListScrollHandle::new(),
             playlist_items_scrollbar: cx.new(|_| ScrollbarState::new()),
+            playlists_list_scroll_handle: ScrollHandle::new(),
+            playlists_list_scrollbar: cx.new(|_| ScrollbarState::new()),
+            stats_scroll_handle: ScrollHandle::new(),
+            stats_scrollbar: cx.new(|_| ScrollbarState::new()),
         }
     }
 

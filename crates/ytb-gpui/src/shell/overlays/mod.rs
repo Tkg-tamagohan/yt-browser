@@ -34,6 +34,8 @@ impl ShellView {
             self.settings_leave_modal_focus_state.clear();
         }
         if changed {
+            self.main_scroll_handle
+                .set_offset(gpui::point(gpui::px(0.0), gpui::px(0.0)));
             self.cancel_autoscroll(cx);
             self.modal_prev_focus = None;
             self.mouse_down_prev_focus = None;

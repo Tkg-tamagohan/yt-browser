@@ -59,7 +59,8 @@ use crate::components::button::{button, ButtonVariant};
 use crate::components::modal::{modal_overlay, DismissModal, ModalAction};
 use crate::components::related_panel::RelatedPanelState;
 use crate::components::scrollbar::{
-    autoscroll_overlay, AutoScrollBind, AutoScrollController, ScrollTargetKey, ScrollbarState,
+    attach_middle_autoscroll, autoscroll_overlay, wrap_scroll_flex1, AutoScrollBind,
+    AutoScrollController, ScrollTargetKey, ScrollbarSource, ScrollbarState,
 };
 use crate::components::seek_bar::SeekBar;
 use crate::components::text_input::{TextInput, TextInputEvent};
@@ -481,6 +482,14 @@ pub struct ShellView {
     _window_activation_sub: Subscription,
     _escape_intercept_sub: Subscription,
     autoscroll: Entity<AutoScrollController>,
+    main_scroll_handle: ScrollHandle,
+    main_scrollbar: Entity<ScrollbarState>,
+    queue_items_scroll_handle: ScrollHandle,
+    queue_items_scrollbar: Entity<ScrollbarState>,
+    queue_waits_scroll_handle: ScrollHandle,
+    queue_waits_scrollbar: Entity<ScrollbarState>,
+    queue_bookmarks_scroll_handle: ScrollHandle,
+    queue_bookmarks_scrollbar: Entity<ScrollbarState>,
 
     // Phase 4-4 購読フィード画面 `/feed`・Phase 4-5 検索画面 `/search`・Phase 4-6a ライブラリ画面 `/library`・Phase 4-8a 設定画面 `/settings`・再生時自動遷移・M6 ベンチマーク
     feed: FeedPageState,
@@ -1096,6 +1105,14 @@ impl ShellView {
             _window_activation_sub,
             _escape_intercept_sub,
             autoscroll,
+            main_scroll_handle: ScrollHandle::new(),
+            main_scrollbar: cx.new(|_| ScrollbarState::new()),
+            queue_items_scroll_handle: ScrollHandle::new(),
+            queue_items_scrollbar: cx.new(|_| ScrollbarState::new()),
+            queue_waits_scroll_handle: ScrollHandle::new(),
+            queue_waits_scrollbar: cx.new(|_| ScrollbarState::new()),
+            queue_bookmarks_scroll_handle: ScrollHandle::new(),
+            queue_bookmarks_scrollbar: cx.new(|_| ScrollbarState::new()),
             feed: FeedPageState::new(feed_sub_input, feed_new_cat_input, cx),
             search: SearchPageState::new(search_query_input, cx),
             library: LibraryPageState::new(
@@ -1264,7 +1281,13 @@ impl ShellView {
             &self.library.watch_later_scrollbar,
             &self.library.search_scrollbar,
             &self.library.playlist_items_scrollbar,
+            &self.library.playlists_list_scrollbar,
+            &self.library.stats_scrollbar,
             &self.settings.sections_scrollbar,
+            &self.main_scrollbar,
+            &self.queue_items_scrollbar,
+            &self.queue_waits_scrollbar,
+            &self.queue_bookmarks_scrollbar,
         ];
         if fixed.iter().any(|sb| sb.read(cx).is_dragging()) {
             return true;
@@ -1325,7 +1348,13 @@ impl ShellView {
             &self.library.watch_later_scrollbar,
             &self.library.search_scrollbar,
             &self.library.playlist_items_scrollbar,
+            &self.library.playlists_list_scrollbar,
+            &self.library.stats_scrollbar,
             &self.settings.sections_scrollbar,
+            &self.main_scrollbar,
+            &self.queue_items_scrollbar,
+            &self.queue_waits_scrollbar,
+            &self.queue_bookmarks_scrollbar,
         ];
         for sb in fixed {
             changed |= sb.update(cx, |s, _| s.cancel_drag());
@@ -1938,15 +1967,30 @@ impl Render for ShellView {
                 .overflow_hidden()
                 .p(px(metrics.row_pad_y + 4.0))
                 .child(body)
+                .into_any_element()
         } else {
-            div()
+            let main_source = ScrollbarSource::Scroll(self.main_scroll_handle.clone());
+            let scroll_div = div()
                 .id("ytb-main-scroll")
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
                 .overflow_y_scroll()
+                .track_scroll(&self.main_scroll_handle)
                 .p(px(metrics.row_pad_y + 4.0))
-                .child(body)
+                .child(body);
+            attach_middle_autoscroll(
+                wrap_scroll_flex1(
+                    scroll_div,
+                    "ytb-main-scroll-scrollbar",
+                    main_source.clone(),
+                    self.main_scrollbar.clone(),
+                    theme,
+                ),
+                main_source,
+                self.autoscroll_bind(ScrollTargetKey::MainScroll, cx),
+            )
+            .into_any_element()
         };
 
         let mut main_area = div()

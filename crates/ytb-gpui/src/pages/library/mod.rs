@@ -15,6 +15,7 @@ use std::rc::Rc;
 use gpui::{div, prelude::*, px, AnyElement, App, SharedString, Window};
 use ytb_core::model::{PlaylistEntry, VideoRef};
 
+use crate::components::scrollbar::AutoScrollBind;
 use crate::components::video_actions::compact_action_chip;
 use crate::components::video_row::ActionsPlacement;
 use crate::i18n::{t, Language};
@@ -221,6 +222,7 @@ pub struct LibraryPlaylistCallbacks {
     pub on_sort_by_published: LibraryClickCb,
     pub on_reverse_items: LibraryClickCb,
     pub on_load_more_items: LibraryClickCb,
+    pub playlists_list_autoscroll: Option<AutoScrollBind>,
 }
 
 /// 動画行ごとのコールバック束（履歴・お気に入り・あとで見る・横断検索で共用）。
@@ -243,6 +245,7 @@ pub struct LibraryPageCallbacks {
     pub on_select_tab: LibraryTabCb,
     pub on_history_load_more: LibraryClickCb,
     pub on_stats_reload: LibraryClickCb,
+    pub stats_autoscroll: Option<AutoScrollBind>,
     pub playlist: LibraryPlaylistCallbacks,
 }
 
@@ -470,11 +473,12 @@ pub fn render_library_page(
                 .into_any_element()
         }
         LibraryTab::Stats => stats::render_library_stats_body(
-            &state.session,
+            state,
             stats_narrow,
             theme,
             lang,
             callbacks.on_stats_reload,
+            callbacks.stats_autoscroll,
         ),
     };
 
