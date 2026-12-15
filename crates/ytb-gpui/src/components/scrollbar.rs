@@ -2,8 +2,9 @@
 //!
 //! 3 層一方向依存（C-07: rust-cycles）に従い、`crate::logic::scrollbar`・`crate::theme::Theme`・
 //! `gpui` のみに依存する。`ScrollbarState` および `AutoScrollController` は `Render` 非実装の
-//! 状態専用 `Entity` とし、ホバー・ドラッグ・オートスクロールによる更新は `ShellView::render` を
-//! 誘発しない `window.refresh()` で `canvas::paint` のみを再駆動する。
+//! 状態専用 `Entity` とし、親ビューの `cx.notify()` に依存せず `window.refresh()` で再描画を
+//! 要求する（GPUI 0.3.0 では `window.refresh()` によりビューキャッシュが無効化され次フレームが
+//! 再描画されるため、描画責務を親ビュー側へ委譲したまま状態更新を疎結合に保てる）。
 
 use std::cell::Cell;
 use std::rc::Rc;
