@@ -26,6 +26,7 @@ use ytb_core::workflow;
 
 use crate::components::button::{button, ButtonVariant};
 use crate::components::chat_list::{render_chat_list, ChatListOptions};
+use crate::components::scrollbar::{ScrollbarSource, ScrollbarState};
 use crate::components::toast::ToastKind;
 use crate::components::tooltip::text_tooltip;
 use crate::i18n::{t, t_fmt};
@@ -35,6 +36,7 @@ use crate::logic::chat::{
     should_accept_open_panel, ChatBufferState, ChatPanelCleanupPlan, PopupDisplayPrefs,
     CHAT_BATCH_WINDOW_MS, CHAT_CAP,
 };
+use crate::logic::scrollbar::should_auto_scroll_chat_to_bottom;
 use crate::pages::chat_popup::{ChatPopupInit, ChatPopupView};
 
 use super::{ChatPanelState, ShellView};
@@ -131,6 +133,7 @@ impl ShellView {
                 status: None,
                 buffer: ChatBufferState::new(),
                 scroll_handle: ScrollHandle::new(),
+                scrollbar: cx.new(|_| ScrollbarState::new()),
                 flush_task: None,
             });
         panel.flush_task = None;
@@ -545,7 +548,12 @@ impl ShellView {
                             return;
                         }
                         compact_chat_buffer(&mut panel.buffer, CHAT_CAP);
-                        panel.scroll_handle.scroll_to_bottom();
+                        let metrics =
+                            ScrollbarSource::Scroll(panel.scroll_handle.clone()).metrics();
+                        let is_user_scrolling = panel.scrollbar.read(cx).is_dragging();
+                        if should_auto_scroll_chat_to_bottom(metrics, is_user_scrolling) {
+                            panel.scroll_handle.scroll_to_bottom();
+                        }
                         cx.notify();
                     }
                 });
@@ -642,6 +650,7 @@ impl ShellView {
                 status: None,
                 buffer: ChatBufferState::new(),
                 scroll_handle: ScrollHandle::new(),
+                scrollbar: cx.new(|_| ScrollbarState::new()),
                 flush_task: None,
             });
         panel.flush_task = None;
@@ -808,6 +817,7 @@ impl ShellView {
             panel_div = panel_div.child(render_chat_list(
                 &panel.buffer.items,
                 &panel.scroll_handle,
+                panel.scrollbar.clone(),
                 ChatListOptions {
                     id: SharedString::from(format!("p-{instance_id}-chat-list")),
                     show_author: true,

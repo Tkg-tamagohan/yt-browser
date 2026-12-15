@@ -13,6 +13,7 @@ use std::sync::Arc;
 use gpui::{prelude::*, AnyElement, Context, IntoElement, Window};
 use ytb_core::workflow;
 
+use crate::components::scrollbar::{wrap_scroll_size_full, ScrollbarSource};
 use crate::components::toast::ToastKind;
 use crate::components::video_context_menu::{
     should_close_context_menu_on_library_reset, ContextMenuSource, ContextMenuTrigger,
@@ -586,7 +587,14 @@ impl ShellView {
                         },
                     )
                     .size_full();
-                    Some(vlist.into_any_element())
+                    let wrapped = wrap_scroll_size_full(
+                        vlist,
+                        "ytb-lib-history-vlist-scrollbar",
+                        ScrollbarSource::Uniform(scroll_handle),
+                        self.library.history_scrollbar.clone(),
+                        self.theme,
+                    );
+                    Some(wrapped.into_any_element())
                 } else {
                     self.clear_protected_thumbnail_keys();
                     None
@@ -651,7 +659,14 @@ impl ShellView {
                         },
                     )
                     .size_full();
-                    Some(vlist.into_any_element())
+                    let wrapped = wrap_scroll_size_full(
+                        vlist,
+                        "ytb-lib-favorites-vlist-scrollbar",
+                        ScrollbarSource::Uniform(scroll_handle),
+                        self.library.favorites_scrollbar.clone(),
+                        self.theme,
+                    );
+                    Some(wrapped.into_any_element())
                 } else {
                     self.clear_protected_thumbnail_keys();
                     None
@@ -716,7 +731,14 @@ impl ShellView {
                         },
                     )
                     .size_full();
-                    Some(vlist.into_any_element())
+                    let wrapped = wrap_scroll_size_full(
+                        vlist,
+                        "ytb-lib-watch-later-vlist-scrollbar",
+                        ScrollbarSource::Uniform(scroll_handle),
+                        self.library.watch_later_scrollbar.clone(),
+                        self.theme,
+                    );
+                    Some(wrapped.into_any_element())
                 } else {
                     self.clear_protected_thumbnail_keys();
                     None
@@ -781,7 +803,14 @@ impl ShellView {
                         },
                     )
                     .size_full();
-                    Some(vlist.into_any_element())
+                    let wrapped = wrap_scroll_size_full(
+                        vlist,
+                        "ytb-lib-search-vlist-scrollbar",
+                        ScrollbarSource::Uniform(scroll_handle),
+                        self.library.search_scrollbar.clone(),
+                        self.theme,
+                    );
+                    Some(wrapped.into_any_element())
                 } else {
                     self.clear_protected_thumbnail_keys();
                     None
@@ -867,7 +896,14 @@ impl ShellView {
                             },
                         )
                         .size_full();
-                        Some(vlist.into_any_element())
+                        let wrapped = wrap_scroll_size_full(
+                            vlist,
+                            "ytb-lib-playlist-items-vlist-scrollbar",
+                            ScrollbarSource::Uniform(scroll_handle),
+                            self.library.playlist_items_scrollbar.clone(),
+                            self.theme,
+                        );
+                        Some(wrapped.into_any_element())
                     } else {
                         self.clear_protected_thumbnail_keys();
                         None

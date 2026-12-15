@@ -18,6 +18,9 @@ use crate::components::button::{button, ButtonVariant};
 use crate::components::dropdown::{
     dropdown_trigger_button, render_dropdown_overlay, DropdownOption,
 };
+use crate::components::scrollbar::{
+    wrap_scroll_fit, wrap_scroll_flex1, ScrollbarSource, ScrollbarState,
+};
 use crate::components::text_input::TextInput;
 use crate::components::toggle::toggle;
 use crate::components::tooltip::text_tooltip;
@@ -271,8 +274,12 @@ pub struct FeedPageState {
     pub display_rows: Vec<FeedDisplayRow>,
     /// 仮想リスト用スクロールハンドル（通常・グループ両モード共用）。
     pub list_scroll_handle: UniformListScrollHandle,
+    /// 仮想リスト用スクロールバー状態。
+    pub list_scrollbar: Entity<ScrollbarState>,
     /// 購読チャンネル一覧用スクロールハンドル。
     pub channels_scroll_handle: ScrollHandle,
+    /// 購読チャンネル一覧用スクロールバー状態。
+    pub channels_scrollbar: Entity<ScrollbarState>,
     /// サムネイル先読み済みの直近スクロールバケットおよび被覆範囲ガード（毎フレーム再取得防止）。
     pub prefetch_guard: PrefetchGuard,
     /// 開いているドロップダウン状態。
@@ -280,7 +287,11 @@ pub struct FeedPageState {
 }
 
 impl FeedPageState {
-    pub fn new(sub_input: Entity<TextInput>, new_cat_input: Entity<TextInput>) -> Self {
+    pub fn new(
+        sub_input: Entity<TextInput>,
+        new_cat_input: Entity<TextInput>,
+        cx: &mut App,
+    ) -> Self {
         Self {
             items: Vec::new(),
             channels: Vec::new(),
@@ -314,7 +325,9 @@ impl FeedPageState {
             video_actions: VideoActionState::new(true),
             display_rows: Vec::new(),
             list_scroll_handle: UniformListScrollHandle::new(),
+            list_scrollbar: cx.new(|_| ScrollbarState::new()),
             channels_scroll_handle: ScrollHandle::new(),
+            channels_scrollbar: cx.new(|_| ScrollbarState::new()),
             prefetch_guard: PrefetchGuard::default(),
             dropdown: None,
         }
@@ -1247,7 +1260,9 @@ pub fn render_feed_page(
                 .flex()
                 .flex_col()
                 .overflow_y_scroll()
-                .track_scroll(&state.channels_scroll_handle);
+                .track_scroll(&state.channels_scroll_handle)
+                // 右端スクロールバーの 10px ヒット帯と購読解除ボタンの物理干渉を避ける
+                .pr(px(10.0));
             if narrow {
                 ch_list = ch_list.max_h(px(240.0));
             } else {
@@ -1350,7 +1365,25 @@ pub fn render_feed_page(
                 };
                 ch_list = ch_list.child(row);
             }
-            ch_panel = ch_panel.child(ch_list);
+            let ch_source = ScrollbarSource::Scroll(state.channels_scroll_handle.clone());
+            let ch_wrapped = if narrow {
+                wrap_scroll_fit(
+                    ch_list,
+                    "feed-channels-scrollbar",
+                    ch_source,
+                    state.channels_scrollbar.clone(),
+                    theme,
+                )
+            } else {
+                wrap_scroll_flex1(
+                    ch_list,
+                    "feed-channels-scrollbar",
+                    ch_source,
+                    state.channels_scrollbar.clone(),
+                    theme,
+                )
+            };
+            ch_panel = ch_panel.child(ch_wrapped);
         }
 
         left_col = left_col.child(ch_panel);

@@ -14,6 +14,7 @@ use gpui::{
 use ytb_core::model::{SearchPage, SearchResult, VideoRef};
 
 use crate::components::button::{button, ButtonVariant};
+use crate::components::scrollbar::ScrollbarState;
 use crate::components::text_input::TextInput;
 use crate::components::video_actions::{
     compact_action_chip, video_actions, VideoActionsCallbacks, VideoActionsProps,
@@ -264,14 +265,16 @@ pub struct SearchPageState {
     pub query_input: Entity<TextInput>,
     pub session: SearchSessionState,
     pub list_scroll_handle: UniformListScrollHandle,
+    pub list_scrollbar: Entity<ScrollbarState>,
 }
 
 impl SearchPageState {
-    pub fn new(query_input: Entity<TextInput>) -> Self {
+    pub fn new(query_input: Entity<TextInput>, cx: &mut App) -> Self {
         Self {
             query_input,
             session: SearchSessionState::new(),
             list_scroll_handle: UniformListScrollHandle::new(),
+            list_scrollbar: cx.new(|_| ScrollbarState::new()),
         }
     }
 

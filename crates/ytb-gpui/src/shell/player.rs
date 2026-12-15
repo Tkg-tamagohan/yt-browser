@@ -242,7 +242,7 @@ impl ShellView {
                     desc_error: None,
                     desc_req: 0,
                     desc_video_id: String::new(),
-                    related: RelatedPanelState::new(),
+                    related: RelatedPanelState::new_with_scrollbar(cx),
                 },
             );
             need_channel_fetch = true;

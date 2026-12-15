@@ -3,8 +3,12 @@
 //! 埋め込みパネル（`show_author = true`, `show_badges = true`, `fill_height = false`［最大高 320px］）と
 //! 独立ポップアップ窓（`show_author` は設定連動, `show_badges = false`, `fill_height = true`）で共用する。
 
-use gpui::{div, prelude::*, px, FontWeight, IntoElement, ScrollHandle, SharedString};
+use gpui::{div, prelude::*, px, Entity, FontWeight, IntoElement, ScrollHandle, SharedString};
 use ytb_core::model::ChatKind;
+
+use crate::components::scrollbar::{
+    wrap_scroll_fit, wrap_scroll_flex1, ScrollbarSource, ScrollbarState,
+};
 
 use crate::i18n::{t, Language};
 use crate::logic::chat::ChatItem;
@@ -30,6 +34,7 @@ pub struct ChatListOptions {
 pub fn render_chat_list(
     items: &[ChatItem],
     scroll_handle: &ScrollHandle,
+    scrollbar: Entity<ScrollbarState>,
     opts: ChatListOptions,
     theme: Theme,
     lang: Language,
@@ -39,6 +44,8 @@ pub fn render_chat_list(
     let author_fs = base_fs * 0.91;
     let badge_fs = base_fs * 0.85;
     let subtle_fs = base_fs * 0.97;
+    let fill_height = opts.fill_height;
+    let scrollbar_id = SharedString::from(format!("{}-scrollbar", opts.id));
 
     let mut list = div()
         .id(opts.id)
@@ -49,11 +56,20 @@ pub fn render_chat_list(
         .gap(px(2.0))
         .text_size(px(base_fs));
 
-    if opts.fill_height {
-        list = list.flex_1().min_h_0().mt_2();
+    if fill_height {
+        list = list.flex_1().min_h_0();
     } else {
         list = list.max_h(px(320.0));
     }
+
+    let wrap = |list_el: gpui::Stateful<gpui::Div>| {
+        let source = ScrollbarSource::Scroll(scroll_handle.clone());
+        if fill_height {
+            wrap_scroll_flex1(list_el, scrollbar_id, source, scrollbar, theme).mt_2()
+        } else {
+            wrap_scroll_fit(list_el, scrollbar_id, source, scrollbar, theme)
+        }
+    };
 
     if items.is_empty() {
         list = list.child(
@@ -62,7 +78,7 @@ pub fn render_chat_list(
                 .text_color(theme.fg_muted)
                 .child(t(lang, "chat.empty")),
         );
-        return list;
+        return wrap(list);
     }
 
     for item in items {
@@ -161,5 +177,5 @@ pub fn render_chat_list(
         list = list.child(row);
     }
 
-    list
+    wrap(list)
 }

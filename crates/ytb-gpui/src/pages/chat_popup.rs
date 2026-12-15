@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    div, prelude::*, Bounds, Context, FontWeight, IntoElement, Pixels, Render, ScrollHandle,
-    SharedString, Subscription, Task, Window,
+    div, prelude::*, Bounds, Context, Entity, FontWeight, IntoElement, Pixels, Render,
+    ScrollHandle, SharedString, Subscription, Task, Window,
 };
 use serde::Deserialize;
 use tokio::runtime::Handle as TokioHandle;
@@ -31,11 +31,13 @@ use ytb_core::workflow;
 
 use crate::components::button::{button, ButtonVariant};
 use crate::components::chat_list::{render_chat_list, ChatListOptions};
+use crate::components::scrollbar::{ScrollbarSource, ScrollbarState};
 use crate::i18n::{t, Language, SETTING_UI_LANGUAGE};
 use crate::logic::chat::{
     compact_chat_buffer, enqueue_chat_events, reset_chat_buffer, ChatBufferState,
     OrderedSettingWriter, PopupDisplayPrefs, CHAT_BATCH_WINDOW_MS, CHAT_CAP,
 };
+use crate::logic::scrollbar::should_auto_scroll_chat_to_bottom;
 use crate::platform;
 use crate::theme::{Theme, ThemeMode, UiFontFamily, SETTING_UI_FONT_FAMILY, SETTING_UI_THEME};
 
@@ -95,6 +97,7 @@ pub struct ChatPopupView {
 
     buffer: ChatBufferState,
     scroll_handle: ScrollHandle,
+    scrollbar: Entity<ScrollbarState>,
     flush_task: Option<Task<()>>,
 
     geom_tracker: Arc<PopupGeomTracker>,
@@ -138,6 +141,11 @@ impl ChatPopupView {
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.observe_window_bounds(window, |this, window, _cx| {
             this.record_window_bounds(window, false);
+        }));
+        subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() && this.scrollbar.update(cx, |s, _| s.cancel_drag()) {
+                window.refresh();
+            }
         }));
 
         let weak_for_close = cx.weak_entity();
@@ -207,6 +215,7 @@ impl ChatPopupView {
             error: None,
             buffer: ChatBufferState::new(),
             scroll_handle: ScrollHandle::new(),
+            scrollbar: cx.new(|_| ScrollbarState::new()),
             flush_task: None,
             geom_tracker,
             geom_writer: Arc::new(OrderedSettingWriter::new()),
@@ -455,7 +464,12 @@ impl ChatPopupView {
                             let _ = this.update(cx, |view, cx| {
                                 view.flush_task = None;
                                 compact_chat_buffer(&mut view.buffer, CHAT_CAP);
-                                view.scroll_handle.scroll_to_bottom();
+                                let metrics =
+                                    ScrollbarSource::Scroll(view.scroll_handle.clone()).metrics();
+                                let is_user_scrolling = view.scrollbar.read(cx).is_dragging();
+                                if should_auto_scroll_chat_to_bottom(metrics, is_user_scrolling) {
+                                    view.scroll_handle.scroll_to_bottom();
+                                }
                                 cx.notify();
                             });
                         }));
@@ -758,6 +772,7 @@ impl Render for ChatPopupView {
         root.child(render_chat_list(
             &self.buffer.items,
             &self.scroll_handle,
+            self.scrollbar.clone(),
             ChatListOptions {
                 id: SharedString::from(format!("chat-popup-list-{}", self.video_id)),
                 show_author: self.prefs.show_author,

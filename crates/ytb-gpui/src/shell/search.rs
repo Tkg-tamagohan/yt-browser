@@ -6,6 +6,7 @@ use std::sync::Arc;
 use gpui::{prelude::*, Context, IntoElement};
 use ytb_core::workflow;
 
+use crate::components::scrollbar::{wrap_scroll_size_full, ScrollbarSource};
 use crate::components::toast::ToastKind;
 use crate::components::video_context_menu::{
     should_close_context_menu_on_search_reset, ContextMenuSource, ContextMenuTrigger,
@@ -553,7 +554,14 @@ impl ShellView {
                 },
             )
             .size_full();
-            Some(vlist.into_any_element())
+            let wrapped = wrap_scroll_size_full(
+                vlist,
+                "ytb-search-virtual-list-scrollbar",
+                ScrollbarSource::Uniform(scroll_handle),
+                self.search.list_scrollbar.clone(),
+                self.theme,
+            );
+            Some(wrapped.into_any_element())
         } else {
             self.clear_protected_thumbnail_keys();
             None

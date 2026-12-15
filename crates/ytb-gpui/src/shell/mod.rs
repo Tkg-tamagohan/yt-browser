@@ -58,6 +58,7 @@ use ytb_core::ytapi::YtApi;
 use crate::components::button::{button, ButtonVariant};
 use crate::components::modal::{modal_overlay, DismissModal, ModalAction};
 use crate::components::related_panel::RelatedPanelState;
+use crate::components::scrollbar::ScrollbarState;
 use crate::components::seek_bar::SeekBar;
 use crate::components::text_input::{TextInput, TextInputEvent};
 use crate::components::toast::{toast_stack, ToastAction, ToastKind, ToastQueue};
@@ -226,6 +227,7 @@ struct ChatPanelState {
     status: Option<String>,
     buffer: ChatBufferState,
     scroll_handle: ScrollHandle,
+    scrollbar: Entity<ScrollbarState>,
     flush_task: Option<Task<()>>,
 }
 
@@ -474,6 +476,7 @@ pub struct ShellView {
     shortcuts_req: u64,
     shortcut_selected: Option<ShortcutRowKey>,
     _keystroke_sub: Subscription,
+    _window_activation_sub: Subscription,
 
     // Phase 4-4 購読フィード画面 `/feed`・Phase 4-5 検索画面 `/search`・Phase 4-6a ライブラリ画面 `/library`・Phase 4-8a 設定画面 `/settings`・再生時自動遷移・M6 ベンチマーク
     feed: FeedPageState,
@@ -941,6 +944,11 @@ impl ShellView {
         let _keystroke_sub = cx.observe_keystrokes(|this, ev, window, cx| {
             this.on_global_keystroke(ev, window, cx);
         });
+        let _window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() && this.cancel_all_scrollbar_drags(cx) {
+                window.refresh();
+            }
+        });
 
         // 起動時設定の先読み（sponsor.show_segments / ui.confirm_unsaved / setup.deps_shown / db_status）
         let sponsor_show_segments =
@@ -1063,8 +1071,9 @@ impl ShellView {
             shortcuts_req: 0,
             shortcut_selected: None,
             _keystroke_sub,
-            feed: FeedPageState::new(feed_sub_input, feed_new_cat_input),
-            search: SearchPageState::new(search_query_input),
+            _window_activation_sub,
+            feed: FeedPageState::new(feed_sub_input, feed_new_cat_input, cx),
+            search: SearchPageState::new(search_query_input, cx),
             library: LibraryPageState::new(
                 library_history_search_input,
                 library_cross_search_input,
@@ -1072,6 +1081,7 @@ impl ShellView {
                 library_playlist_import_url_input,
                 library_playlist_import_name_input,
                 library_playlist_rename_input,
+                cx,
             ),
             settings: settings_page,
             settings_leave_target: None,
@@ -1217,6 +1227,34 @@ impl ShellView {
         }
 
         view
+    }
+
+    /// 保持している全スクロールバーのドラッグ状態を強制解除し、解除が発生した場合に `true` を返す。
+    pub(super) fn cancel_all_scrollbar_drags(&self, cx: &mut gpui::App) -> bool {
+        let mut changed = false;
+        let fixed = [
+            &self.feed.list_scrollbar,
+            &self.feed.channels_scrollbar,
+            &self.search.list_scrollbar,
+            &self.library.history_scrollbar,
+            &self.library.favorites_scrollbar,
+            &self.library.watch_later_scrollbar,
+            &self.library.search_scrollbar,
+            &self.library.playlist_items_scrollbar,
+            &self.settings.sections_scrollbar,
+        ];
+        for sb in fixed {
+            changed |= sb.update(cx, |s, _| s.cancel_drag());
+        }
+        for card in self.cards.values() {
+            if let Some(sb) = &card.related.scrollbar {
+                changed |= sb.update(cx, |s, _| s.cancel_drag());
+            }
+        }
+        for panel in self.chat_panels.values() {
+            changed |= panel.scrollbar.update(cx, |s, _| s.cancel_drag());
+        }
+        changed
     }
 
     /// 仮想リスト可視範囲のサムネイル URL 群を `ImageCache` の保護集合へ同期する。
