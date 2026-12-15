@@ -415,8 +415,16 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
             msg="EstimatedSize 書き込み後に全同梱物の .bak 削除・EstimatedSize 再算出・$HadBackup リセットが並んでいること",
         )
 
-        # 全ライセンス同梱ファイル（Apache-2.0.txt を含む 7 ファイル）が NSIS 5 箇所すべてに同期されていること
+        # 全ライセンス同梱ファイル（Apache-2.0.txt を含む 7 ファイル）が NSIS 5 箇所すべてに
+        # 非コメント実行行・有効順序境界・双方向完全一致で同期されていること
         import prepare_windows_licenses
+
+        def _active_nsi_lines(block: str) -> list[str]:
+            return [
+                ln.strip()
+                for ln in block.splitlines()
+                if ln.strip() and not ln.strip().startswith(";")
+            ]
 
         rollback_match = re.search(
             r"(?s)!macro\s+RollbackAllBundledFiles\b(.*?)!macroend", nsi_text
@@ -424,36 +432,84 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
         self.assertIsNotNone(rollback_match)
         assert rollback_match is not None
         rollback_body = rollback_match.group(1)
+        rollback_before_rmdir, rollback_after_rmdir = rollback_body.split(
+            'RMDir "$INSTDIR\\licenses"', 1
+        )
         backup_phase = install_sec.split("SetOverwrite try", 1)[0]
         write_phase = install_sec.split('SetOutPath "$INSTDIR\\licenses"', 1)[1].split(
             'SetOutPath "$INSTDIR"', 1
         )[0]
-        for lic_name in prepare_windows_licenses.EXPECTED_LICENSE_FILES:
-            self.assertIn(
-                f'!insertmacro RestoreOrCleanFile "licenses\\{lic_name}"',
-                rollback_body,
-                f"RollbackAllBundledFiles に licenses\\{lic_name} がありません",
-            )
-            self.assertIn(
-                f'!insertmacro BackupExistingFile "licenses\\{lic_name}"',
+        had_backup_before_getsize = re.search(
+            r'(?s)\$\{If\}\s+\$HadBackup\s+==\s+"1"(.*?)\$\{GetSize\}\s+"\$INSTDIR"',
+            after_reg,
+        )
+        self.assertIsNotNone(had_backup_before_getsize)
+        assert had_backup_before_getsize is not None
+        after_getsize = after_reg.split('${GetSize} "$INSTDIR"', 1)[1]
+        uninstall_sec_body = uninstall_sec.split("SectionEnd", 1)[0]
+        uninstall_before_rmdir, uninstall_after_rmdir = uninstall_sec_body.split(
+            'RMDir "$INSTDIR\\licenses"', 1
+        )
+
+        # Uninstall では RMDir "$INSTDIR\licenses" より後に uninstall.exe / レジストリ削除が並ぶこと
+        uninstall_after_lines = _active_nsi_lines(uninstall_after_rmdir)
+        self.assertIn('Delete "$INSTDIR\\uninstall.exe"', uninstall_after_lines)
+        self.assertIn('DeleteRegKey HKCU "${UNINSTALL_REG_KEY}"', uninstall_after_lines)
+
+        expected_licenses = list(prepare_windows_licenses.EXPECTED_LICENSE_FILES)
+        self.assertEqual(len(_active_nsi_lines(write_phase)), len(expected_licenses))
+        for phase_label, region, pattern in (
+            (
+                "RollbackAllBundledFiles",
+                rollback_before_rmdir,
+                r'^!insertmacro\s+RestoreOrCleanFile\s+"licenses\\([^"]+)"$',
+            ),
+            (
+                "Install backup",
                 backup_phase,
-                f"Install バックアップに licenses\\{lic_name} がありません",
-            )
-            self.assertIn(
-                f'!insertmacro WriteBundledFile "${{LICENSES_DIR}}\\{lic_name}" "{lic_name}" "licenses\\{lic_name}"',
+                r'^!insertmacro\s+BackupExistingFile\s+"licenses\\([^"]+)"$',
+            ),
+            (
+                "Install write",
                 write_phase,
-                f"Install 書込に licenses\\{lic_name} がありません",
+                r'^!insertmacro\s+WriteBundledFile\s+"\$\{LICENSES_DIR\}\\([^"]+)"\s+"\1"\s+"licenses\\\1"$',
+            ),
+            (
+                "Install .bak delete",
+                had_backup_before_getsize.group(1),
+                r'^Delete\s+"\$INSTDIR\\licenses\\([^"]+)\.bak"$',
+            ),
+            (
+                "Uninstall",
+                uninstall_before_rmdir,
+                r'^!insertmacro\s+UnDeleteAndVerify\s+"licenses\\([^"]+)"$',
+            ),
+        ):
+            active_lines = _active_nsi_lines(region)
+            extracted = [
+                m.group(1)
+                for ln in active_lines
+                if (m := re.match(pattern, ln))
+            ]
+            lic_lines = [ln for ln in active_lines if "licenses\\" in ln]
+            self.assertEqual(
+                len(lic_lines),
+                len(extracted),
+                f"{phase_label} に想定外形式の licenses\\ 操作があります: {lic_lines}",
             )
-            self.assertIn(
-                f'Delete "$INSTDIR\\licenses\\{lic_name}.bak"',
-                after_reg,
-                f"Install .bak 削除に licenses\\{lic_name}.bak がありません",
+            self.assertEqual(
+                extracted,
+                expected_licenses,
+                f"{phase_label} の licenses 同梱一覧が EXPECTED_LICENSE_FILES と一致しません",
             )
-            self.assertIn(
-                f'!insertmacro UnDeleteAndVerify "licenses\\{lic_name}"',
-                uninstall_sec,
-                f"Uninstall に licenses\\{lic_name} がありません",
-            )
+
+        for tail_label, tail_block in (
+            ("Rollback RMDir 後", rollback_after_rmdir),
+            ("Install GetSize 後", after_getsize),
+            ("Uninstall RMDir 後", uninstall_after_rmdir),
+        ):
+            stray = [ln for ln in _active_nsi_lines(tail_block) if "licenses\\" in ln]
+            self.assertEqual(stray, [], f"{tail_label} に licenses 操作が漏れています: {stray}")
 
         # PRG-002: CheckAllRuntimeFilesUnlocked の uninstall.exe 包含、BackupExistingFile 先頭の孤立 .bak 削除、
         # および BackupExistingFile / WriteBundledFile / WriteUninstaller の全 Abort 直前ロールバック契約
