@@ -59,8 +59,8 @@ use crate::components::button::{button, ButtonVariant};
 use crate::components::modal::{modal_overlay, DismissModal, ModalAction};
 use crate::components::related_panel::RelatedPanelState;
 use crate::components::scrollbar::{
-    attach_middle_autoscroll, autoscroll_overlay, wrap_scroll_flex1, AutoScrollBind,
-    AutoScrollController, ScrollTargetKey, ScrollbarSource, ScrollbarState,
+    attach_middle_autoscroll, autoscroll_capture_layer, autoscroll_overlay, wrap_scroll_flex1,
+    AutoScrollBind, AutoScrollController, ScrollTargetKey, ScrollbarSource, ScrollbarState,
 };
 use crate::components::seek_bar::SeekBar;
 use crate::components::text_input::{TextInput, TextInputEvent};
@@ -78,7 +78,8 @@ use crate::logic::deeplink::{OpenTarget, SeqDeduper};
 use crate::logic::feed::FeedKindFilter;
 use crate::logic::library::LibraryTab;
 use crate::logic::queue::{
-    ArmTarget, PendingQueueAdd, PersistJob, QueueKey, QueueStore, SavePlaylistInputState,
+    ArmTarget, PendingQueueAdd, PersistJob, QueueKey, QueuePanelSideTab, QueueStore,
+    SavePlaylistInputState,
 };
 use crate::logic::seek::SponsorSegment;
 use crate::logic::settings::{
@@ -1336,6 +1337,91 @@ impl ShellView {
             || self.feed.dropdown.is_some()
     }
 
+    /// 指定オートスクロール対象スロットが現在のフレームで実際にツリーへマウントされているか返す。
+    ///
+    /// GPUI の `ScrollHandle` は要素がアンマウントされても最後の `bounds` / `max_offset` を保持し続けるため、
+    /// 非表示・空化・タブ切替・レイアウトモード切替でアンマウントされた瞬間に孤立セッションを強制解除する。
+    fn is_autoscroll_target_mounted(&self, key: ScrollTargetKey, fixed_scroll: bool) -> bool {
+        match key {
+            ScrollTargetKey::MainScroll => !fixed_scroll,
+            ScrollTargetKey::FeedList => {
+                self.active_tab == NavTab::Feed && !self.feed.display_rows.is_empty()
+            }
+            ScrollTargetKey::FeedChannels => {
+                self.active_tab == NavTab::Feed && !self.feed.channels.is_empty()
+            }
+            ScrollTargetKey::SearchList => {
+                self.active_tab == NavTab::Search
+                    && !self.search.session.pagination.results.is_empty()
+            }
+            ScrollTargetKey::LibraryHistory => {
+                self.active_tab == NavTab::Library
+                    && self.library.session.active_tab == LibraryTab::History
+                    && !self.library.session.history.is_empty()
+            }
+            ScrollTargetKey::LibraryFavorites => {
+                self.active_tab == NavTab::Library
+                    && self.library.session.active_tab == LibraryTab::Favorites
+                    && !self.library.session.favorites.is_empty()
+            }
+            ScrollTargetKey::LibraryWatchLater => {
+                self.active_tab == NavTab::Library
+                    && self.library.session.active_tab == LibraryTab::WatchLater
+                    && !self.library.session.watch_later.is_empty()
+            }
+            ScrollTargetKey::LibrarySearch => {
+                self.active_tab == NavTab::Library
+                    && self.library.session.active_tab == LibraryTab::Search
+                    && !self.library.session.search_items.is_empty()
+            }
+            ScrollTargetKey::LibraryPlaylistItems => {
+                self.active_tab == NavTab::Library
+                    && self.library.session.active_tab == LibraryTab::Playlists
+                    && !self.library.session.playlist.items.is_empty()
+            }
+            ScrollTargetKey::LibraryPlaylists => {
+                self.active_tab == NavTab::Library
+                    && self.library.session.active_tab == LibraryTab::Playlists
+                    && !self.library.session.video_actions.playlists.is_empty()
+            }
+            ScrollTargetKey::LibraryStats => {
+                self.active_tab == NavTab::Library
+                    && self.library.session.active_tab == LibraryTab::Stats
+                    && self.library.session.stats.is_some()
+            }
+            ScrollTargetKey::SettingsBody => self.active_tab == NavTab::Settings,
+            ScrollTargetKey::RelatedPanel(inst) => {
+                self.active_tab == NavTab::Play
+                    && u32::try_from(inst)
+                        .ok()
+                        .and_then(|id| self.cards.get(&id))
+                        .is_some_and(|c| {
+                            c.related.open && !c.related.loading && !c.related.items.is_empty()
+                        })
+            }
+            ScrollTargetKey::EmbeddedChat(inst) => {
+                self.active_tab == NavTab::Play
+                    && self.chat_panels.get(&inst).is_some_and(|p| p.open)
+            }
+            ScrollTargetKey::QueueItems => {
+                self.queue_store.panel_open
+                    && self.queue_store.panel_side_tab.is_none()
+                    && self.selected_queue_has_items()
+            }
+            ScrollTargetKey::QueueWaits => {
+                self.queue_store.panel_open
+                    && self.queue_store.panel_side_tab == Some(QueuePanelSideTab::Waits)
+                    && !self.live_waits.is_empty()
+            }
+            ScrollTargetKey::QueueBookmarks => {
+                self.queue_store.panel_open
+                    && self.queue_store.panel_side_tab == Some(QueuePanelSideTab::Bookmarks)
+                    && !self.bookmarks.is_empty()
+            }
+            ScrollTargetKey::ChatPopup => false,
+        }
+    }
+
     /// 保持している全スクロールバーのドラッグ状態を強制解除し、解除が発生した場合に `true` を返す。
     pub(super) fn cancel_all_scrollbar_drags(&self, cx: &mut gpui::App) -> bool {
         let mut changed = false;
@@ -1929,11 +2015,6 @@ impl Render for ShellView {
         // LRU エビクト済みサムネイルの GPU テクスチャを UI スレッド上で解放する（アイドル起床なし）
         self.image_cache.flush_evicted_gpu(window, cx);
 
-        // モーダル・ドロップダウン・コンテキストメニュー表示時はオートスクロールを即座に解除する
-        if self.has_blocking_overlay_open() {
-            self.cancel_autoscroll(cx);
-        }
-
         let theme = self.theme;
         let lang = self.lang;
         let metrics = self.density.metrics();
@@ -1946,6 +2027,22 @@ impl Render for ShellView {
             || self.active_tab == NavTab::Search
             || self.active_tab == NavTab::Library
             || self.active_tab == NavTab::Settings;
+
+        // モーダル・ドロップダウン・コンテキストメニュー表示時、または対象ペインがアンマウントされた場合は即解除する
+        if self.has_blocking_overlay_open()
+            || self
+                .autoscroll
+                .read(cx)
+                .active_target()
+                .is_some_and(|key| !self.is_autoscroll_target_mounted(key, fixed_scroll))
+        {
+            self.cancel_autoscroll(cx);
+        }
+        if fixed_scroll {
+            self.main_scrollbar.update(cx, |s, _| {
+                s.cancel_drag();
+            });
+        }
 
         let body = match self.active_tab {
             NavTab::Play => self.render_play_tab(vp_w, cx).into_any_element(),
@@ -2050,6 +2147,7 @@ impl Render for ShellView {
                     this.close_play_dropdown(cx);
                 }),
             )
+            .child(autoscroll_capture_layer(self.autoscroll.clone()))
             .child(self.render_nav_bar(vp_w, cx))
             .child(main_area);
 

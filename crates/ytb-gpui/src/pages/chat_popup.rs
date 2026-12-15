@@ -33,8 +33,8 @@ use ytb_core::workflow;
 use crate::components::button::{button, ButtonVariant};
 use crate::components::chat_list::{render_chat_list, ChatListOptions};
 use crate::components::scrollbar::{
-    autoscroll_overlay, AutoScrollBind, AutoScrollController, ScrollTargetKey, ScrollbarSource,
-    ScrollbarState,
+    autoscroll_capture_layer, autoscroll_overlay, AutoScrollBind, AutoScrollController,
+    ScrollTargetKey, ScrollbarSource, ScrollbarState,
 };
 use crate::i18n::{t, Language, SETTING_UI_LANGUAGE};
 use crate::logic::chat::{
@@ -176,6 +176,9 @@ impl ChatPopupView {
         let weak_for_close = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             let _ = weak_for_close.update(cx, |view, cx| {
+                view.scrollbar.update(cx, |s, _| {
+                    s.cancel_drag();
+                });
                 view.autoscroll.update(cx, |a, _| {
                     a.cancel();
                 });
@@ -215,6 +218,9 @@ impl ChatPopupView {
         let close_task = cx.spawn_in(window, async move |this, cx| {
             if close_rx.await.is_ok() {
                 let _ = this.update_in(cx, |view, window, cx| {
+                    view.scrollbar.update(cx, |s, _| {
+                        s.cancel_drag();
+                    });
                     view.autoscroll.update(cx, |a, _| {
                         a.cancel();
                     });
@@ -695,6 +701,12 @@ impl ChatPopupView {
         match res {
             Ok(id) => {
                 // 先に panel:<id> を acquire 済みなので、この直後にポップアップを閉じても共有ポーラーは止まらない
+                self.scrollbar.update(cx, |s, _| {
+                    s.cancel_drag();
+                });
+                self.autoscroll.update(cx, |a, _| {
+                    a.cancel();
+                });
                 self.event_sink.emit_json(
                     "chat://open_panel",
                     serde_json::json!({ "instanceId": self.instance_id, "videoId": id }),
@@ -738,6 +750,7 @@ impl Render for ChatPopupView {
             .px_3()
             .py_2()
             .opacity(self.prefs.opacity)
+            .child(autoscroll_capture_layer(self.autoscroll.clone()))
             .child(
                 div()
                     .flex()

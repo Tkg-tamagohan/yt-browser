@@ -1169,6 +1169,7 @@ impl ShellView {
                     self.active_tab = NavTab::Play;
                     self.clear_protected_thumbnail_keys();
                     self.feed.reset_for_m6_run();
+                    self.cancel_autoscroll(cx);
                 }
                 let entity = cx.entity().clone();
                 window.refresh();
@@ -1217,6 +1218,7 @@ impl ShellView {
                                 m6.phase = M6BenchPhase::HomeFrame;
                                 view.switch_tab(NavTab::Play, cx);
                                 view.feed.reset_for_m6_run();
+                                view.cancel_autoscroll(cx);
                                 cx.notify();
                             }
                         });

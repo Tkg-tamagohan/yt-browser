@@ -19,8 +19,8 @@ use gpui::{
 use crate::logic::scrollbar::{
     advance_scroll_top, autoscroll_velocity_px_per_sec, compute_thumb_geometry,
     scroll_top_from_drag, scroll_top_from_track_click, should_end_autoscroll_on_middle_release,
-    ScrollMetrics, SCROLLBAR_RIGHT_MARGIN_PX, SCROLLBAR_TRACK_WIDTH_PX, THUMB_ACTIVE_WIDTH_PX,
-    THUMB_IDLE_WIDTH_PX,
+    ScrollMetrics, AUTOSCROLL_MAX_DT_SEC, SCROLLBAR_RIGHT_MARGIN_PX, SCROLLBAR_TRACK_WIDTH_PX,
+    THUMB_ACTIVE_WIDTH_PX, THUMB_IDLE_WIDTH_PX,
 };
 use crate::theme::Theme;
 
@@ -223,6 +223,7 @@ pub fn vertical_scrollbar_overlay(
     theme: Theme,
 ) -> impl IntoElement {
     let state_hover = state.clone();
+    let source_hover = source.clone();
     let state_down = state.clone();
     let source_down = source.clone();
     let state_up = state.clone();
@@ -252,10 +253,11 @@ pub fn vertical_scrollbar_overlay(
             let geom_opt = metrics_opt.and_then(compute_thumb_geometry);
 
             let Some(geom) = geom_opt else {
-                // リサイズ・DPI 変更・コンテンツ減少等で非スクロール／極小領域になったらドラッグを安全解除する
-                if dragging_grab.is_some() {
+                // リサイズ・DPI 変更・コンテンツ減少等で非スクロール／極小領域になったらドラッグとホバーを安全解除する
+                if dragging_grab.is_some() || hovered {
                     state_paint.update(cx, |s, _| {
                         s.cancel_drag();
+                        s.set_hovered(false);
                     });
                 }
                 return;
@@ -350,6 +352,15 @@ pub fn vertical_scrollbar_overlay(
         .right_0()
         .w(px(SCROLLBAR_TRACK_WIDTH_PX))
         .on_hover(move |hovered: &bool, window, cx| {
+            // 非スクロール領域へのホバー進入では状態変更も再描画も行わない（完全透過）
+            if *hovered
+                && source_hover
+                    .snapshot()
+                    .and_then(|(_, m)| compute_thumb_geometry(m))
+                    .is_none()
+            {
+                return;
+            }
             let changed = state_hover.update(cx, |s, _| s.set_hovered(*hovered));
             if changed {
                 window.refresh();
@@ -494,7 +505,22 @@ pub enum AutoScrollTickOutcome {
     PendingContinue,
 }
 
+/// `AutoScrollController::on_mouse_move` の処理結果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoScrollMoveOutcome {
+    /// セッション非アクティブ、またはカーソル座標が非有限。
+    Inactive,
+    /// `snapshot() == None` または中ボタン外解放検知（ホールド終了）によりセッションを解除した。
+    Cancelled,
+    /// セッションは継続中。新たに `on_next_frame` を予約すべき場合は `schedule_session_id = Some(id)`。
+    Active {
+        schedule_session_id: Option<u64>,
+        needs_refresh: bool,
+    },
+}
+
 struct AutoScrollSession {
+    session_id: u64,
     phase: AutoScrollPhase,
     target_key: ScrollTargetKey,
     source: ScrollbarSource,
@@ -508,6 +534,7 @@ struct AutoScrollSession {
 
 /// ウィンドウ単位のマウス中ボタンオートスクロール状態機械（`Render` 非実装）。
 pub struct AutoScrollController {
+    next_session_id: u64,
     session: Option<AutoScrollSession>,
 }
 
@@ -519,7 +546,10 @@ impl Default for AutoScrollController {
 
 impl AutoScrollController {
     pub fn new() -> Self {
-        Self { session: None }
+        Self {
+            next_session_id: 1,
+            session: None,
+        }
     }
 
     pub fn is_active(&self) -> bool {
@@ -532,12 +562,31 @@ impl AutoScrollController {
             .map_or(AutoScrollPhase::Idle, |s| s.phase)
     }
 
+    pub fn active_target(&self) -> Option<ScrollTargetKey> {
+        self.session.as_ref().map(|s| s.target_key)
+    }
+
     pub fn is_active_for(&self, key: ScrollTargetKey) -> bool {
         self.session.as_ref().is_some_and(|s| s.target_key == key)
     }
 
     pub fn frame_scheduled(&self) -> bool {
         self.session.as_ref().is_some_and(|s| s.frame_scheduled)
+    }
+
+    /// 現在のセッションが有効な `source.snapshot()` を持つか検証し、
+    /// `None` になっていればセッションを強制解除して `true` を返す。
+    pub fn validate_source_or_cancel(&mut self) -> bool {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.source.snapshot().is_none())
+        {
+            self.session = None;
+            true
+        } else {
+            false
+        }
     }
 
     /// 中ボタン押下からオートスクロールセッションを開始する。
@@ -561,7 +610,10 @@ impl AutoScrollController {
         if source.snapshot().is_none() {
             return false;
         }
+        let session_id = self.next_session_id;
+        self.next_session_id = self.next_session_id.wrapping_add(1).max(1);
         self.session = Some(AutoScrollSession {
+            session_id,
             phase: AutoScrollPhase::HoldingMiddle,
             target_key,
             source,
@@ -600,18 +652,49 @@ impl AutoScrollController {
         true
     }
 
-    /// カーソル移動を反映し、新たに `window.on_next_frame` を 1 回予約すべきなら `true` を返す。
+    /// カーソル移動を反映し、`on_next_frame` 予約可否・再描画要否・解除有無を返す。
     ///
-    /// 不感帯内（`velocity == 0.0`）または既に端到達時は予約しない（アイドル起床 0 回）。
-    pub fn on_mouse_move(&mut self, cursor_pos: Point<Pixels>, now: Instant) -> bool {
-        let Some(session) = self.session.as_mut() else {
-            return false;
+    /// - 対象 `source.snapshot()` が `None` なら即座にセッションを解除する。
+    /// - `HoldingMiddle` 中に `pressed_button != Some(MouseButton::Middle)` を検知した場合は
+    ///   ウィンドウ外解放・同一フレーム解放漏れガードとして `on_middle_up` を適用する。
+    /// - 不感帯内（`velocity == 0.0`）または `AUTOSCROLL_MAX_DT_SEC` でも進行不能（端到達・極小速度）時は
+    ///   次フレームを予約しない（アイドル起床 0 回）。
+    pub fn on_mouse_move(
+        &mut self,
+        cursor_pos: Point<Pixels>,
+        pressed_button: Option<MouseButton>,
+        now: Instant,
+    ) -> AutoScrollMoveOutcome {
+        let Some(session) = self.session.as_ref() else {
+            return AutoScrollMoveOutcome::Inactive;
         };
         let cx_px = f32::from(cursor_pos.x);
         let cy_px = f32::from(cursor_pos.y);
         if !cx_px.is_finite() || !cy_px.is_finite() {
-            return false;
+            return AutoScrollMoveOutcome::Inactive;
         }
+
+        let mut needs_refresh = false;
+        if session.phase == AutoScrollPhase::HoldingMiddle
+            && pressed_button != Some(MouseButton::Middle)
+        {
+            if self.on_middle_up(now) {
+                needs_refresh = true;
+            }
+            if self.session.is_none() {
+                return AutoScrollMoveOutcome::Cancelled;
+            }
+        }
+
+        let Some(session) = self.session.as_mut() else {
+            return AutoScrollMoveOutcome::Cancelled;
+        };
+        let prev_dir = autoscroll_velocity_px_per_sec(
+            f32::from(session.anchor_pos.y),
+            f32::from(session.cursor_pos.y),
+        )
+        .partial_cmp(&0.0);
+
         session.cursor_pos = cursor_pos;
         let dx = cx_px - f32::from(session.anchor_pos.x);
         let dy = cy_px - f32::from(session.anchor_pos.y);
@@ -620,39 +703,66 @@ impl AutoScrollController {
             session.max_drag_distance_px = session.max_drag_distance_px.max(dist);
         }
 
+        let Some((_, metrics)) = session.source.snapshot() else {
+            self.session = None;
+            return AutoScrollMoveOutcome::Cancelled;
+        };
+
         let velocity = autoscroll_velocity_px_per_sec(f32::from(session.anchor_pos.y), cy_px);
+        let next_dir = velocity.partial_cmp(&0.0);
+        needs_refresh |= prev_dir != next_dir;
+
         if velocity == 0.0 {
             session.last_tick_at = None;
-            return false;
+            return AutoScrollMoveOutcome::Active {
+                schedule_session_id: None,
+                needs_refresh,
+            };
         }
         if session.frame_scheduled {
-            return false;
+            return AutoScrollMoveOutcome::Active {
+                schedule_session_id: None,
+                needs_refresh,
+            };
         }
-        let Some((_, metrics)) = session.source.snapshot() else {
-            return false;
-        };
         if advance_scroll_top(
             metrics.scroll_top,
             metrics.max_scroll_y,
             velocity,
-            1.0 / 60.0,
+            AUTOSCROLL_MAX_DT_SEC,
         )
         .is_some()
         {
             session.last_tick_at = Some(now);
             session.frame_scheduled = true;
-            true
+            AutoScrollMoveOutcome::Active {
+                schedule_session_id: Some(session.session_id),
+                needs_refresh,
+            }
         } else {
             session.last_tick_at = None;
-            false
+            AutoScrollMoveOutcome::Active {
+                schedule_session_id: None,
+                needs_refresh,
+            }
         }
     }
 
-    /// `window.on_next_frame` 1 回分の進行処理を実行する。
-    pub fn step_frame(&mut self, now: Instant) -> AutoScrollTickOutcome {
+    /// 指定 `expected_session_id` の `window.on_next_frame` 1 回分の進行処理を実行する。
+    ///
+    /// 同一フレーム内の解除→再開始で旧セッションの予約コールバックが遅延到着した場合は、
+    /// 現行セッションの状態を汚さず即座に `Inactive` を返して二重ループを遮断する。
+    pub fn step_frame_for(
+        &mut self,
+        expected_session_id: u64,
+        now: Instant,
+    ) -> AutoScrollTickOutcome {
         let Some(session) = self.session.as_mut() else {
             return AutoScrollTickOutcome::Inactive;
         };
+        if session.session_id != expected_session_id {
+            return AutoScrollTickOutcome::Inactive;
+        }
         session.frame_scheduled = false;
 
         let Some((_, metrics)) = session.source.snapshot() else {
@@ -686,14 +796,34 @@ impl AutoScrollController {
             session.source.set_scroll_top(next_top);
             session.frame_scheduled = true;
             AutoScrollTickOutcome::ScrolledContinue
+        } else if dt >= AUTOSCROLL_MAX_DT_SEC
+            || advance_scroll_top(
+                metrics.scroll_top,
+                metrics.max_scroll_y,
+                velocity,
+                AUTOSCROLL_MAX_DT_SEC,
+            )
+            .is_none()
+        {
+            // 最大 dt（50 ms）を掛けても 0.01 px に満たない極小速度や端到達では無限 VSync 回転を防ぎ静止する
+            session.last_tick_at = None;
+            AutoScrollTickOutcome::StoppedIdle
         } else {
-            // 不感帯外・端未到達だが初回の極小 dt のみで未進行の場合は時刻基準を保ち次 VSync へ継続
+            // 不感帯外・端未到達かつ最大 dt で進行可能だが初回の極小 dt のみで未進行の場合は次 VSync へ継続
             if session.last_tick_at.is_none() {
                 session.last_tick_at = Some(now);
             }
             session.frame_scheduled = true;
             AutoScrollTickOutcome::PendingContinue
         }
+    }
+
+    /// 現行アクティブセッションに対する `step_frame`（主にテスト・直接駆動用）。
+    pub fn step_frame(&mut self, now: Instant) -> AutoScrollTickOutcome {
+        let Some(id) = self.session.as_ref().map(|s| s.session_id) else {
+            return AutoScrollTickOutcome::Inactive;
+        };
+        self.step_frame_for(id, now)
     }
 
     fn anchor_and_velocity(&self) -> Option<(Point<Pixels>, f32)> {
@@ -712,43 +842,57 @@ pub struct AutoScrollBind {
     pub is_any_scrollbar_dragging: Rc<dyn Fn(&App) -> bool + 'static>,
 }
 
-/// スクロールラッパ `Div` へ `MouseButton::Middle` によるオートスクロール開始ハンドラを付与する。
+/// スクロールラッパ `Div` へ `MouseButton::Middle` によるオートスクロール開始および
+/// 同一フレーム内短押し解放ハンドラを付与する。
 pub fn attach_middle_autoscroll(
     wrapper: Div,
     source: ScrollbarSource,
     bind: AutoScrollBind,
 ) -> Div {
-    wrapper.on_mouse_down(
-        MouseButton::Middle,
-        move |ev: &MouseDownEvent, window, cx| {
-            let dragging = (bind.is_any_scrollbar_dragging)(cx);
-            let started = bind.controller.update(cx, |ctrl, _| {
-                ctrl.start(
-                    bind.target_key,
-                    source.clone(),
-                    ev.position,
-                    dragging,
-                    Instant::now(),
-                )
-            });
-            if started {
+    let ctrl_up = bind.controller.clone();
+    wrapper
+        .on_mouse_down(
+            MouseButton::Middle,
+            move |ev: &MouseDownEvent, window, cx| {
+                let dragging = (bind.is_any_scrollbar_dragging)(cx);
+                let started = bind.controller.update(cx, |ctrl, _| {
+                    ctrl.start(
+                        bind.target_key,
+                        source.clone(),
+                        ev.position,
+                        dragging,
+                        Instant::now(),
+                    )
+                });
+                if started {
+                    cx.stop_propagation();
+                    window.refresh();
+                }
+            },
+        )
+        .on_mouse_up(MouseButton::Middle, move |_, window, cx| {
+            // 初回アクティブ描画より前の同一 VSync 内で短押し解放された場合も漏らさず Toggled へ遷移させる
+            if ctrl_up.update(cx, |ctrl, _| ctrl.on_middle_up(Instant::now())) {
                 cx.stop_propagation();
                 window.refresh();
             }
-        },
-    )
+        })
 }
 
-fn schedule_autoscroll_frame(controller: Entity<AutoScrollController>, window: &mut Window) {
+fn schedule_autoscroll_frame(
+    controller: Entity<AutoScrollController>,
+    session_id: u64,
+    window: &mut Window,
+) {
     window.on_next_frame(move |window, cx| {
-        let outcome = controller.update(cx, |c, _| c.step_frame(Instant::now()));
+        let outcome = controller.update(cx, |c, _| c.step_frame_for(session_id, Instant::now()));
         match outcome {
             AutoScrollTickOutcome::ScrolledContinue => {
                 window.refresh();
-                schedule_autoscroll_frame(controller, window);
+                schedule_autoscroll_frame(controller, session_id, window);
             }
             AutoScrollTickOutcome::PendingContinue => {
-                schedule_autoscroll_frame(controller, window);
+                schedule_autoscroll_frame(controller, session_id, window);
             }
             AutoScrollTickOutcome::CancelledUnavailable => {
                 window.refresh();
@@ -774,23 +918,22 @@ pub fn clamp_anchor_center(anchor: Point<Pixels>, canvas_bounds: Bounds<Pixels>)
     )
 }
 
-/// ルート末尾に配置するオートスクロール用 Capture イベント層＋アンカーマーカー描画要素。
+/// ルート先頭（子要素 0 番目）に配置するオートスクロール用 Capture イベント層。
 ///
-/// 非アクティブ時は一切のリスナー登録も描画も行わない。アクティブ中のみ `DispatchPhase::Capture` で
-/// 任意のマウス押下・ホイール・`Escape` キーを先取り解除＋`cx.stop_propagation()` し、
-/// 子要素貫通および解除→即再開始を同時に遮断する。
-pub fn autoscroll_overlay(
-    controller: Entity<AutoScrollController>,
-    theme: Theme,
-) -> impl IntoElement {
+/// GPUI 0.3.0 の `DispatchPhase::Capture` は登録順（先頭描画要素から順）に実行されるため、
+/// 本層をルート先頭へ配置することで全子要素の Capture/Bubble リスナーより確実に先発させる。
+/// 非アクティブ時および `source.snapshot() == None` のフレームでは一切リスナーを登録しない。
+pub fn autoscroll_capture_layer(controller: Entity<AutoScrollController>) -> impl IntoElement {
     canvas(
         |bounds, _window, _cx| bounds,
-        move |canvas_bounds, _prepaint, window, cx| {
-            let Some((anchor_pos, velocity)) = controller.read(cx).anchor_and_velocity() else {
+        move |_canvas_bounds, _prepaint, window, cx| {
+            if controller.update(cx, |c, _| c.validate_source_or_cancel())
+                || !controller.read(cx).is_active()
+            {
                 return;
-            };
+            }
 
-            // 1) 任意のマウス押下（Left/Middle/Right）を Capture で先取り解除・消費
+            // 1) 任意のマウス押下（Left/Middle/Right）を Capture 先頭で先取り解除・消費
             {
                 let ctrl = controller.clone();
                 window.on_mouse_event(move |_ev: &MouseDownEvent, phase, window, cx| {
@@ -804,7 +947,7 @@ pub fn autoscroll_overlay(
                 });
             }
 
-            // 2) ホイール操作を Capture で先取り解除・消費
+            // 2) ホイール操作を Capture 先頭で先取り解除・消費
             {
                 let ctrl = controller.clone();
                 window.on_mouse_event(move |_ev: &ScrollEvent, phase, window, cx| {
@@ -818,7 +961,7 @@ pub fn autoscroll_overlay(
                 });
             }
 
-            // 3) 中ボタン解放を Capture で捕捉（ウィンドウ外解放含む）
+            // 3) 中ボタン解放を Capture 先頭で捕捉（ウィンドウ外解放含む）
             {
                 let ctrl = controller.clone();
                 window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
@@ -832,29 +975,37 @@ pub fn autoscroll_overlay(
                 });
             }
 
-            // 4) マウス移動を Capture で捕捉（不感帯外・端未到達時のみ 1 回 on_next_frame を予約）
+            // 4) マウス移動を Capture 先頭で捕捉（不感帯外・進行可能時のみ 1 回 on_next_frame を予約）
             {
                 let ctrl = controller.clone();
                 window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
                     if phase != DispatchPhase::Capture {
                         return;
                     }
-                    let (should_schedule, dir_changed) = ctrl.update(cx, |c, _| {
-                        let prev_dir = c.anchor_and_velocity().map(|(_, v)| v.partial_cmp(&0.0));
-                        let schedule = c.on_mouse_move(ev.position, Instant::now());
-                        let next_dir = c.anchor_and_velocity().map(|(_, v)| v.partial_cmp(&0.0));
-                        (schedule, prev_dir != next_dir)
+                    let outcome = ctrl.update(cx, |c, _| {
+                        c.on_mouse_move(ev.position, ev.pressed_button, Instant::now())
                     });
-                    if should_schedule {
-                        schedule_autoscroll_frame(ctrl.clone(), window);
-                    }
-                    if dir_changed {
-                        window.refresh();
+                    match outcome {
+                        AutoScrollMoveOutcome::Cancelled => {
+                            window.refresh();
+                        }
+                        AutoScrollMoveOutcome::Active {
+                            schedule_session_id,
+                            needs_refresh,
+                        } => {
+                            if let Some(session_id) = schedule_session_id {
+                                schedule_autoscroll_frame(ctrl.clone(), session_id, window);
+                            }
+                            if needs_refresh {
+                                window.refresh();
+                            }
+                        }
+                        AutoScrollMoveOutcome::Inactive => {}
                     }
                 });
             }
 
-            // 5) Escape キーを Capture で最優先解除・消費
+            // 5) Escape キーをルート dispatch_node の先頭リスナーとして Capture 捕捉
             {
                 let ctrl = controller.clone();
                 window.on_key_event(move |ev: &KeyDownEvent, phase, window, cx| {
@@ -869,8 +1020,30 @@ pub fn autoscroll_overlay(
                     }
                 });
             }
+        },
+    )
+    .absolute()
+    .size_0()
+}
 
-            // 6) アンカーマーカー描画（24x24 円形、`theme.bg_panel` 背景、`theme.accent` 1px 枠、上下方向インジケータ）
+/// ルート末尾（最前面 z-order）に配置するオートスクロールのアンカーマーカー描画要素。
+///
+/// 非対話の視覚層専用とし、Capture イベント登録はルート先頭の `autoscroll_capture_layer` が担う。
+pub fn autoscroll_overlay(
+    controller: Entity<AutoScrollController>,
+    theme: Theme,
+) -> impl IntoElement {
+    canvas(
+        |bounds, _window, _cx| bounds,
+        move |canvas_bounds, _prepaint, window, cx| {
+            if controller.update(cx, |c, _| c.validate_source_or_cancel()) {
+                return;
+            }
+            let Some((anchor_pos, velocity)) = controller.read(cx).anchor_and_velocity() else {
+                return;
+            };
+
+            // アンカーマーカー描画（24x24 円形、`theme.bg_panel` 背景、`theme.accent` 1px 枠、上下方向インジケータ）
             let (cx_px, cy_px) = clamp_anchor_center(anchor_pos, canvas_bounds);
             let marker_bounds = Bounds::new(
                 point(
@@ -1004,7 +1177,11 @@ mod tests {
             false,
             t0
         ));
-        ctrl.on_mouse_move(point(px(103.0), px(202.0)), t0 + Duration::from_millis(50));
+        ctrl.on_mouse_move(
+            point(px(103.0), px(202.0)),
+            Some(MouseButton::Middle),
+            t0 + Duration::from_millis(50),
+        );
         assert!(ctrl.on_middle_up(t0 + Duration::from_millis(100)));
         assert_eq!(ctrl.phase(), AutoScrollPhase::Toggled);
 
@@ -1017,7 +1194,11 @@ mod tests {
             false,
             t0
         ));
-        ctrl2.on_mouse_move(point(px(106.0), px(206.0)), t0 + Duration::from_millis(30));
+        ctrl2.on_mouse_move(
+            point(px(106.0), px(206.0)),
+            Some(MouseButton::Middle),
+            t0 + Duration::from_millis(30),
+        );
         assert!(ctrl2.on_middle_up(t0 + Duration::from_millis(80)));
         assert_eq!(ctrl2.phase(), AutoScrollPhase::Idle);
 
@@ -1050,32 +1231,77 @@ mod tests {
         assert!(!ctrl.frame_scheduled());
 
         // 不感帯内（dy = 10 px）の移動では一切フレーム予約しない
-        assert!(!ctrl.on_mouse_move(point(px(200.0), px(210.0)), t0 + Duration::from_millis(16)));
+        assert_eq!(
+            ctrl.on_mouse_move(
+                point(px(200.0), px(210.0)),
+                Some(MouseButton::Middle),
+                t0 + Duration::from_millis(16),
+            ),
+            AutoScrollMoveOutcome::Active {
+                schedule_session_id: None,
+                needs_refresh: false,
+            }
+        );
         assert!(!ctrl.frame_scheduled());
 
         // 不感帯外（dy = 42 px -> d = 30 px -> v = 1155 px/s）へ移動すると 1 回だけ予約
         let t1 = t0 + Duration::from_millis(100);
-        assert!(ctrl.on_mouse_move(point(px(200.0), px(242.0)), t1));
+        let first_id =
+            match ctrl.on_mouse_move(point(px(200.0), px(242.0)), Some(MouseButton::Middle), t1) {
+                AutoScrollMoveOutcome::Active {
+                    schedule_session_id: Some(id),
+                    needs_refresh: true,
+                } => id,
+                other => panic!("expected frame schedule, got {other:?}"),
+            };
         assert!(ctrl.frame_scheduled());
         // 予約済み中の連続移動では二重予約しない
-        assert!(!ctrl.on_mouse_move(point(px(200.0), px(245.0)), t1 + Duration::from_millis(2)));
+        assert_eq!(
+            ctrl.on_mouse_move(
+                point(px(200.0), px(245.0)),
+                Some(MouseButton::Middle),
+                t1 + Duration::from_millis(2),
+            ),
+            AutoScrollMoveOutcome::Active {
+                schedule_session_id: None,
+                needs_refresh: false,
+            }
+        );
 
         // 1 フレーム進行 -> スクロール更新され継続
         let t2 = t1 + Duration::from_millis(16);
-        assert_eq!(ctrl.step_frame(t2), AutoScrollTickOutcome::ScrolledContinue);
+        assert_eq!(
+            ctrl.step_frame_for(first_id, t2),
+            AutoScrollTickOutcome::ScrolledContinue
+        );
         assert!(cell.borrow().scroll_top > 100.0);
         assert!(ctrl.frame_scheduled());
 
         // 不感帯内へ戻ると次ステップで完全静止（frame_scheduled == false）
         let t3 = t2 + Duration::from_millis(16);
-        assert!(!ctrl.on_mouse_move(point(px(200.0), px(204.0)), t3));
-        assert_eq!(ctrl.step_frame(t3), AutoScrollTickOutcome::StoppedIdle);
+        assert_eq!(
+            ctrl.on_mouse_move(point(px(200.0), px(204.0)), Some(MouseButton::Middle), t3,),
+            AutoScrollMoveOutcome::Active {
+                schedule_session_id: None,
+                needs_refresh: true,
+            }
+        );
+        assert_eq!(
+            ctrl.step_frame_for(first_id, t3),
+            AutoScrollTickOutcome::StoppedIdle
+        );
         assert!(!ctrl.frame_scheduled());
 
         // 長時間（10 秒）静止した後に再開しても last_tick_at が再初期化されるため dt スパイクしない
         let before = cell.borrow().scroll_top;
         let t4 = t3 + Duration::from_secs(10);
-        assert!(ctrl.on_mouse_move(point(px(200.0), px(232.0)), t4)); // d=20 -> v=700 px/s
+        assert!(matches!(
+            ctrl.on_mouse_move(point(px(200.0), px(232.0)), Some(MouseButton::Middle), t4,),
+            AutoScrollMoveOutcome::Active {
+                schedule_session_id: Some(_),
+                ..
+            }
+        )); // d=20 -> v=700 px/s
         let t5 = t4 + Duration::from_millis(16);
         assert_eq!(ctrl.step_frame(t5), AutoScrollTickOutcome::ScrolledContinue);
         let delta = cell.borrow().scroll_top - before;
@@ -1099,12 +1325,28 @@ mod tests {
         ));
 
         // 既に下端到達済みで下方向へ動かしても予約しない
-        assert!(!ctrl.on_mouse_move(point(px(150.0), px(210.0)), t0 + Duration::from_millis(16)));
+        assert!(matches!(
+            ctrl.on_mouse_move(
+                point(px(150.0), px(210.0)),
+                Some(MouseButton::Middle),
+                t0 + Duration::from_millis(16),
+            ),
+            AutoScrollMoveOutcome::Active {
+                schedule_session_id: None,
+                ..
+            }
+        ));
         assert!(!ctrl.frame_scheduled());
 
         // 上方向（dy = -42 px）へ反転すると再開する
         let t1 = t0 + Duration::from_millis(32);
-        assert!(ctrl.on_mouse_move(point(px(150.0), px(108.0)), t1));
+        assert!(matches!(
+            ctrl.on_mouse_move(point(px(150.0), px(108.0)), Some(MouseButton::Middle), t1,),
+            AutoScrollMoveOutcome::Active {
+                schedule_session_id: Some(_),
+                ..
+            }
+        ));
         assert!(ctrl.frame_scheduled());
         assert_eq!(
             ctrl.step_frame(t1 + Duration::from_millis(16)),
@@ -1136,5 +1378,201 @@ mod tests {
             clamp_anchor_center(point(px(150.0), px(120.0)), bounds),
             (150.0, 120.0)
         );
+    }
+
+    #[test]
+    fn as_sm_06_sub_threshold_tiny_velocity_stops_idle_instead_of_busy_looping() {
+        let t0 = Instant::now();
+        let (src, _cell) = mock_source(400.0, 1000.0, 500.0);
+        let mut ctrl = AutoScrollController::new();
+        assert!(ctrl.start(
+            ScrollTargetKey::FeedList,
+            src,
+            point(px(100.0), px(200.0)),
+            false,
+            t0
+        ));
+        // 通常速度でループを起動する
+        let t1 = t0 + Duration::from_millis(16);
+        assert!(matches!(
+            ctrl.on_mouse_move(point(px(100.0), px(250.0)), Some(MouseButton::Middle), t1,),
+            AutoScrollMoveOutcome::Active {
+                schedule_session_id: Some(_),
+                ..
+            }
+        ));
+        assert!(ctrl.frame_scheduled());
+
+        // 不感帯直外（d = 0.005 px -> v = 0.14 px/s -> 50ms でも 0.007 < 0.01 px）へ移動
+        let t2 = t1 + Duration::from_millis(16);
+        let _ = ctrl.on_mouse_move(point(px(100.0), px(212.005)), Some(MouseButton::Middle), t2);
+        // PendingContinue で無限 VSync 回転せず StoppedIdle で完全停止すること
+        assert_eq!(
+            ctrl.step_frame(t2 + Duration::from_millis(16)),
+            AutoScrollTickOutcome::StoppedIdle
+        );
+        assert!(!ctrl.frame_scheduled());
+    }
+
+    #[test]
+    fn as_sm_07_stale_session_frame_callback_ignored_after_same_frame_restart() {
+        let t0 = Instant::now();
+        let (src, cell) = mock_source(400.0, 1000.0, 500.0);
+        let mut ctrl = AutoScrollController::new();
+
+        // セッション 1 開始・フレーム予約
+        assert!(ctrl.start(
+            ScrollTargetKey::FeedList,
+            src.clone(),
+            point(px(100.0), px(200.0)),
+            false,
+            t0
+        ));
+        let stale_id = match ctrl.on_mouse_move(
+            point(px(100.0), px(260.0)),
+            Some(MouseButton::Middle),
+            t0 + Duration::from_millis(5),
+        ) {
+            AutoScrollMoveOutcome::Active {
+                schedule_session_id: Some(id),
+                ..
+            } => id,
+            other => panic!("expected session 1 schedule, got {other:?}"),
+        };
+
+        // 同一フレーム内で解除→セッション 2 開始・フレーム予約
+        assert!(ctrl.cancel());
+        assert!(ctrl.start(
+            ScrollTargetKey::SearchList,
+            src,
+            point(px(100.0), px(200.0)),
+            false,
+            t0 + Duration::from_millis(6)
+        ));
+        let fresh_id = match ctrl.on_mouse_move(
+            point(px(100.0), px(260.0)),
+            Some(MouseButton::Middle),
+            t0 + Duration::from_millis(7),
+        ) {
+            AutoScrollMoveOutcome::Active {
+                schedule_session_id: Some(id),
+                ..
+            } => id,
+            other => panic!("expected session 2 schedule, got {other:?}"),
+        };
+        assert_ne!(stale_id, fresh_id);
+
+        // 旧セッションの予約コールバックが到着しても無視され、現行セッションの frame_scheduled も壊さない
+        let before = cell.borrow().scroll_top;
+        assert_eq!(
+            ctrl.step_frame_for(stale_id, t0 + Duration::from_millis(16)),
+            AutoScrollTickOutcome::Inactive
+        );
+        assert_eq!(cell.borrow().scroll_top, before);
+        assert!(ctrl.frame_scheduled());
+
+        // 現行セッションのコールバックのみ正常に 1 回進行する
+        assert_eq!(
+            ctrl.step_frame_for(fresh_id, t0 + Duration::from_millis(23)),
+            AutoScrollTickOutcome::ScrolledContinue
+        );
+        assert!(cell.borrow().scroll_top > before);
+    }
+
+    #[test]
+    fn as_sm_08_idle_session_cancels_when_source_becomes_unavailable() {
+        let t0 = Instant::now();
+        let (src, cell) = mock_source(400.0, 1000.0, 0.0);
+        let mut ctrl = AutoScrollController::new();
+        assert!(ctrl.start(
+            ScrollTargetKey::MainScroll,
+            src,
+            point(px(100.0), px(200.0)),
+            false,
+            t0
+        ));
+        assert!(ctrl.on_middle_up(t0 + Duration::from_millis(50)));
+        assert_eq!(ctrl.phase(), AutoScrollPhase::Toggled);
+        assert!(!ctrl.frame_scheduled());
+
+        // 静止中にリスト縮小で snapshot() == None -> paint 検証または移動で確実に解除される
+        cell.borrow_mut().available = false;
+        assert!(ctrl.validate_source_or_cancel());
+        assert!(!ctrl.is_active());
+
+        // 再開後に on_mouse_move 側でも同様に解除されることを確認
+        cell.borrow_mut().available = true;
+        let (src2, cell2) = mock_source(400.0, 1000.0, 0.0);
+        assert!(ctrl.start(
+            ScrollTargetKey::MainScroll,
+            src2,
+            point(px(100.0), px(200.0)),
+            false,
+            t0
+        ));
+        assert!(ctrl.on_middle_up(t0 + Duration::from_millis(50)));
+        cell2.borrow_mut().available = false;
+        assert_eq!(
+            ctrl.on_mouse_move(
+                point(px(100.0), px(205.0)),
+                None,
+                t0 + Duration::from_millis(80),
+            ),
+            AutoScrollMoveOutcome::Cancelled
+        );
+        assert!(!ctrl.is_active());
+    }
+
+    #[test]
+    fn as_sm_09_outside_window_middle_release_detected_on_mouse_move() {
+        let t0 = Instant::now();
+        let (src, _) = mock_source(400.0, 1000.0, 100.0);
+
+        // ホールドでドラッグ後にウィンドウ外で中ボタンを離して戻ってきた場合 -> 終了
+        let mut ctrl = AutoScrollController::new();
+        assert!(ctrl.start(
+            ScrollTargetKey::FeedList,
+            src.clone(),
+            point(px(100.0), px(200.0)),
+            false,
+            t0
+        ));
+        let _ = ctrl.on_mouse_move(
+            point(px(100.0), px(230.0)),
+            Some(MouseButton::Middle),
+            t0 + Duration::from_millis(50),
+        );
+        assert_eq!(
+            ctrl.on_mouse_move(
+                point(px(100.0), px(235.0)),
+                None,
+                t0 + Duration::from_millis(120),
+            ),
+            AutoScrollMoveOutcome::Cancelled
+        );
+        assert!(!ctrl.is_active());
+
+        // 短時間・微小移動で同一フレーム解放が漏れた場合 -> 最初の移動で Toggled へ遷移
+        let mut ctrl2 = AutoScrollController::new();
+        assert!(ctrl2.start(
+            ScrollTargetKey::FeedList,
+            src,
+            point(px(100.0), px(200.0)),
+            false,
+            t0
+        ));
+        let outcome = ctrl2.on_mouse_move(
+            point(px(101.0), px(201.0)),
+            None,
+            t0 + Duration::from_millis(20),
+        );
+        assert!(matches!(
+            outcome,
+            AutoScrollMoveOutcome::Active {
+                needs_refresh: true,
+                ..
+            }
+        ));
+        assert_eq!(ctrl2.phase(), AutoScrollPhase::Toggled);
     }
 }

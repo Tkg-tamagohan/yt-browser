@@ -94,6 +94,7 @@ impl ShellView {
                     if ev.closed {
                         self.cleanup_chat_panel(ev.instance_id, Some(&ev.video_id));
                         self.cards.remove(&ev.instance_id);
+                        self.cancel_autoscroll(cx);
                         self.format_overrides.remove(&ev.instance_id);
                         self.sponsor_segments.remove(&ev.instance_id);
                         self.close_context_menu_if_source_card(ev.instance_id, cx);
@@ -118,6 +119,7 @@ impl ShellView {
                     self.apply_queue_effects(q_fx, cx);
                     self.cleanup_chat_panel(ev.instance_id, None);
                     self.cards.remove(&ev.instance_id);
+                    self.cancel_autoscroll(cx);
                     self.format_overrides.remove(&ev.instance_id);
                     self.sponsor_segments.remove(&ev.instance_id);
                     self.close_context_menu_if_source_card(ev.instance_id, cx);

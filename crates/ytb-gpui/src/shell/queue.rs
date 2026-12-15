@@ -214,6 +214,16 @@ impl ShellView {
 
     pub(super) fn close_queue_panel(&mut self, cx: &mut Context<Self>) {
         self.queue_store.panel_open = false;
+        self.cancel_autoscroll(cx);
+        for sb in [
+            &self.queue_items_scrollbar,
+            &self.queue_waits_scrollbar,
+            &self.queue_bookmarks_scrollbar,
+        ] {
+            sb.update(cx, |s, _| {
+                s.cancel_drag();
+            });
+        }
         self.close_save_playlist_input(cx);
         self.cancel_bookmark_label_edit(cx);
     }
@@ -248,6 +258,11 @@ impl ShellView {
 
     pub(super) fn apply_queue_effects(&mut self, fx: QueueEffects, cx: &mut Context<Self>) {
         apply_invalidated_add_targets(&fx, &mut self.queue_add_pending, &mut self.queue_clear_gens);
+        if fx.selected_queue_invalidated {
+            self.queue_items_scroll_handle
+                .set_offset(gpui::point(px(0.0), px(0.0)));
+            self.cancel_autoscroll(cx);
+        }
         if self.save_playlist.open
             && (fx.selected_queue_invalidated
                 || self.save_playlist.target_key != Some(self.queue_store.selected_queue_key())

@@ -90,11 +90,20 @@ impl ShellView {
             .get(&instance_id)
             .is_some_and(|p| p.open && p.video_id == target_vid)
         {
-            if let Some(panel) = self.chat_panels.get_mut(&instance_id) {
+            let closed_sb = if let Some(panel) = self.chat_panels.get_mut(&instance_id) {
                 panel.flush_task = None;
                 panel.open = false;
                 panel.status = None;
+                Some(panel.scrollbar.clone())
+            } else {
+                None
+            };
+            if let Some(sb) = closed_sb {
+                sb.update(cx, |s, _| {
+                    s.cancel_drag();
+                });
             }
+            self.cancel_autoscroll(cx);
             let _ = workflow::chat::chat_stop(&target_vid, Some(instance_id), &self.chat_poller);
             cx.notify();
             return;
