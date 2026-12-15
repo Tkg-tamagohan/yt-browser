@@ -26,7 +26,7 @@ use ytb_core::workflow;
 
 use crate::components::button::{button, ButtonVariant};
 use crate::components::chat_list::{render_chat_list, ChatListOptions};
-use crate::components::scrollbar::{ScrollbarSource, ScrollbarState};
+use crate::components::scrollbar::{ScrollTargetKey, ScrollbarSource, ScrollbarState};
 use crate::components::toast::ToastKind;
 use crate::components::tooltip::text_tooltip;
 use crate::i18n::{t, t_fmt};
@@ -550,7 +550,11 @@ impl ShellView {
                         compact_chat_buffer(&mut panel.buffer, CHAT_CAP);
                         let metrics =
                             ScrollbarSource::Scroll(panel.scroll_handle.clone()).metrics();
-                        let is_user_scrolling = panel.scrollbar.read(cx).is_dragging();
+                        let is_user_scrolling = panel.scrollbar.read(cx).is_dragging()
+                            || view
+                                .autoscroll
+                                .read(cx)
+                                .is_active_for(ScrollTargetKey::EmbeddedChat(inst));
                         if should_auto_scroll_chat_to_bottom(metrics, is_user_scrolling) {
                             panel.scroll_handle.scroll_to_bottom();
                         }
@@ -818,6 +822,7 @@ impl ShellView {
                 &panel.buffer.items,
                 &panel.scroll_handle,
                 panel.scrollbar.clone(),
+                Some(self.autoscroll_bind(ScrollTargetKey::EmbeddedChat(instance_id), cx)),
                 ChatListOptions {
                     id: SharedString::from(format!("p-{instance_id}-chat-list")),
                     show_author: true,

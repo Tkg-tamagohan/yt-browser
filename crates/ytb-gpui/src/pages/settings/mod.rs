@@ -15,7 +15,9 @@ use gpui::{
 use ytb_core::model::{DepStatus, MonitorInfo, YtApiStatus, YtApiTestOutcome};
 
 use crate::components::button::{button, ButtonVariant};
-use crate::components::scrollbar::{wrap_scroll_flex1, ScrollbarSource, ScrollbarState};
+use crate::components::scrollbar::{
+    attach_middle_autoscroll, wrap_scroll_flex1, AutoScrollBind, ScrollbarSource, ScrollbarState,
+};
 use crate::components::text_input::TextInput;
 use crate::i18n::{t, t_fmt, Language};
 use crate::logic::async_guard::RequestGeneration;
@@ -418,6 +420,7 @@ pub struct SettingsCallbacks {
     pub on_test_ytapi: UnitCb,
     pub on_refresh_deps: UnitCb,
     pub on_check_update: UnitCb,
+    pub sections_autoscroll: Option<AutoScrollBind>,
 }
 
 /// 折返し可能なチップ型選択肢グループ。
@@ -976,13 +979,19 @@ pub fn render_settings_page(
         page = page.children(cards);
     }
 
+    let page_source = ScrollbarSource::Scroll(state.sections_scroll_handle.clone());
     let page_wrapped = wrap_scroll_flex1(
         page,
         "settings-sections-scrollbar",
-        ScrollbarSource::Scroll(state.sections_scroll_handle.clone()),
+        page_source.clone(),
         state.sections_scrollbar.clone(),
         theme,
     );
+    let page_wrapped = if let Some(bind) = cb.sections_autoscroll {
+        attach_middle_autoscroll(page_wrapped, page_source, bind)
+    } else {
+        page_wrapped
+    };
 
     let content: AnyElement = if use_sidebar {
         let sidebar = render_category_sidebar(

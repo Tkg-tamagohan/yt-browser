@@ -252,6 +252,7 @@ impl ShellView {
                             .playlist_rename_input
                             .update(cx, |i, cx| i.set_text("", cx));
                         view.library.reset_playlist_items_scroll();
+                        view.cancel_autoscroll(cx);
                         let next = append_playlist_if_absent(
                             &view.library.session.video_actions.playlists,
                             pl,

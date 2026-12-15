@@ -58,7 +58,9 @@ use ytb_core::ytapi::YtApi;
 use crate::components::button::{button, ButtonVariant};
 use crate::components::modal::{modal_overlay, DismissModal, ModalAction};
 use crate::components::related_panel::RelatedPanelState;
-use crate::components::scrollbar::ScrollbarState;
+use crate::components::scrollbar::{
+    autoscroll_overlay, AutoScrollBind, AutoScrollController, ScrollTargetKey, ScrollbarState,
+};
 use crate::components::seek_bar::SeekBar;
 use crate::components::text_input::{TextInput, TextInputEvent};
 use crate::components::toast::{toast_stack, ToastAction, ToastKind, ToastQueue};
@@ -477,6 +479,8 @@ pub struct ShellView {
     shortcut_selected: Option<ShortcutRowKey>,
     _keystroke_sub: Subscription,
     _window_activation_sub: Subscription,
+    _escape_intercept_sub: Subscription,
+    autoscroll: Entity<AutoScrollController>,
 
     // Phase 4-4 購読フィード画面 `/feed`・Phase 4-5 検索画面 `/search`・Phase 4-6a ライブラリ画面 `/library`・Phase 4-8a 設定画面 `/settings`・再生時自動遷移・M6 ベンチマーク
     feed: FeedPageState,
@@ -941,14 +945,32 @@ impl ShellView {
         )
         .detach();
 
+        let autoscroll = cx.new(|_| AutoScrollController::new());
+        let main_window_handle = window.window_handle();
         let _keystroke_sub = cx.observe_keystrokes(|this, ev, window, cx| {
             this.on_global_keystroke(ev, window, cx);
         });
         let _window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
-            if !window.is_window_active() && this.cancel_all_scrollbar_drags(cx) {
-                window.refresh();
+            if !window.is_window_active() {
+                let mut changed = this.cancel_all_scrollbar_drags(cx);
+                changed |= this.cancel_autoscroll(cx);
+                if changed {
+                    window.refresh();
+                }
             }
         });
+        let _escape_intercept_sub = {
+            let autoscroll_esc = autoscroll.clone();
+            cx.intercept_keystrokes(move |ev, window, cx| {
+                if window.window_handle() == main_window_handle
+                    && matches!(ev.keystroke.key.as_str(), "escape" | "Escape")
+                    && autoscroll_esc.update(cx, |a, _| a.cancel())
+                {
+                    cx.stop_propagation();
+                    window.refresh();
+                }
+            })
+        };
 
         // 起動時設定の先読み（sponsor.show_segments / ui.confirm_unsaved / setup.deps_shown / db_status）
         let sponsor_show_segments =
@@ -1072,6 +1094,8 @@ impl ShellView {
             shortcut_selected: None,
             _keystroke_sub,
             _window_activation_sub,
+            _escape_intercept_sub,
+            autoscroll,
             feed: FeedPageState::new(feed_sub_input, feed_new_cat_input, cx),
             search: SearchPageState::new(search_query_input, cx),
             library: LibraryPageState::new(
@@ -1227,6 +1251,66 @@ impl ShellView {
         }
 
         view
+    }
+
+    /// いずれかのスクロールバーがドラッグ中であるか返す（排他不変条件 F-06 用）。
+    pub(super) fn any_scrollbar_dragging(&self, cx: &gpui::App) -> bool {
+        let fixed = [
+            &self.feed.list_scrollbar,
+            &self.feed.channels_scrollbar,
+            &self.search.list_scrollbar,
+            &self.library.history_scrollbar,
+            &self.library.favorites_scrollbar,
+            &self.library.watch_later_scrollbar,
+            &self.library.search_scrollbar,
+            &self.library.playlist_items_scrollbar,
+            &self.settings.sections_scrollbar,
+        ];
+        if fixed.iter().any(|sb| sb.read(cx).is_dragging()) {
+            return true;
+        }
+        if self.cards.values().any(|card| {
+            card.related
+                .scrollbar
+                .as_ref()
+                .is_some_and(|sb| sb.read(cx).is_dragging())
+        }) {
+            return true;
+        }
+        self.chat_panels
+            .values()
+            .any(|panel| panel.scrollbar.read(cx).is_dragging())
+    }
+
+    /// 中ボタンオートスクロールを強制解除し、解除が発生した場合に `true` を返す。
+    pub(super) fn cancel_autoscroll(&self, cx: &mut gpui::App) -> bool {
+        self.autoscroll.update(cx, |a, _| a.cancel())
+    }
+
+    /// 指定スロット向けのオートスクロール開始バインディングを生成する。
+    pub(super) fn autoscroll_bind(
+        &self,
+        target_key: ScrollTargetKey,
+        cx: &Context<Self>,
+    ) -> AutoScrollBind {
+        let entity = cx.entity().clone();
+        AutoScrollBind {
+            controller: self.autoscroll.clone(),
+            target_key,
+            is_any_scrollbar_dragging: Rc::new(move |cx| {
+                entity.read(cx).any_scrollbar_dragging(cx)
+            }),
+        }
+    }
+
+    /// モーダル・ドロップダウン・動画コンテキストメニューのいずれかが開いているか返す。
+    fn has_blocking_overlay_open(&self) -> bool {
+        self.setup_open
+            || self.is_update_modal_open()
+            || self.is_settings_modal_open()
+            || self.context_menu.target().is_some()
+            || self.play_dropdown.is_some()
+            || self.feed.dropdown.is_some()
     }
 
     /// 保持している全スクロールバーのドラッグ状態を強制解除し、解除が発生した場合に `true` を返す。
@@ -1419,6 +1503,7 @@ impl ShellView {
                 self.settings.filter_query.clear();
                 self.settings.active_category = None;
                 self.settings.sections_scroll_handle = gpui::ScrollHandle::new();
+                self.cancel_autoscroll(cx);
                 self.settings
                     .filter_input
                     .update(cx, |i, cx| i.set_text("", cx));
@@ -1815,6 +1900,11 @@ impl Render for ShellView {
         // LRU エビクト済みサムネイルの GPU テクスチャを UI スレッド上で解放する（アイドル起床なし）
         self.image_cache.flush_evicted_gpu(window, cx);
 
+        // モーダル・ドロップダウン・コンテキストメニュー表示時はオートスクロールを即座に解除する
+        if self.has_blocking_overlay_open() {
+            self.cancel_autoscroll(cx);
+        }
+
         let theme = self.theme;
         let lang = self.lang;
         let metrics = self.density.metrics();
@@ -2161,7 +2251,7 @@ impl Render for ShellView {
             ));
         }
 
-        root
+        root.child(autoscroll_overlay(self.autoscroll.clone(), theme))
     }
 }
 

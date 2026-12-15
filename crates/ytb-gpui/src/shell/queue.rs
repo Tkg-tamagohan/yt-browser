@@ -216,6 +216,7 @@ impl ShellView {
     }
 
     pub(super) fn toggle_queue_panel(&mut self, cx: &mut Context<Self>) {
+        self.cancel_autoscroll(cx);
         if self.queue_store.panel_open {
             self.close_queue_panel(cx);
         } else {
@@ -224,6 +225,7 @@ impl ShellView {
     }
 
     pub(super) fn select_queue_panel_tab(&mut self, target_key: QueueKey, cx: &mut Context<Self>) {
+        self.cancel_autoscroll(cx);
         self.queue_store.set_selected_panel(target_key);
         self.queue_store.panel_side_tab = None;
         self.close_save_playlist_input(cx);
@@ -1447,6 +1449,7 @@ impl ShellView {
                 .hover(move |s| s.bg(theme.bg_hover).text_color(theme.fg))
                 .active(move |s| s.bg(theme.bg_active))
                 .on_click(cx.listener(|this, _, _, cx| {
+                    this.cancel_autoscroll(cx);
                     this.queue_store.panel_side_tab = Some(QueuePanelSideTab::Waits);
                     this.close_save_playlist_input(cx);
                     this.cancel_bookmark_label_edit(cx);
@@ -1487,6 +1490,7 @@ impl ShellView {
                 .hover(move |s| s.bg(theme.bg_hover).text_color(theme.fg))
                 .active(move |s| s.bg(theme.bg_active))
                 .on_click(cx.listener(|this, _, _, cx| {
+                    this.cancel_autoscroll(cx);
                     this.queue_store.panel_side_tab = Some(QueuePanelSideTab::Bookmarks);
                     this.close_save_playlist_input(cx);
                     cx.notify();

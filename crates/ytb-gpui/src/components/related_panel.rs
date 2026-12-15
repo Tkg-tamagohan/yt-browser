@@ -12,7 +12,9 @@ use gpui::{div, prelude::*, px, App, Entity, IntoElement, ScrollHandle, SharedSt
 use ytb_core::model::{SearchResult, VideoRef};
 
 use crate::components::button::{button, ButtonVariant};
-use crate::components::scrollbar::{wrap_scroll_fit, ScrollbarSource, ScrollbarState};
+use crate::components::scrollbar::{
+    attach_middle_autoscroll, wrap_scroll_fit, AutoScrollBind, ScrollbarSource, ScrollbarState,
+};
 use crate::components::video_actions::{video_actions, VideoActionsCallbacks, VideoActionsProps};
 use crate::components::video_row::{
     video_row, ActionsPlacement, ThumbSize, ThumbnailTracker, VideoRowProps, VideoRowSlots,
@@ -123,6 +125,7 @@ pub struct RelatedPanelCallbacks {
     pub on_queue_add: VideoActionCallback,
     pub on_queue_play_next: VideoActionCallback,
     pub on_toggle_live_wait: VideoToggleCallback,
+    pub autoscroll: Option<AutoScrollBind>,
 }
 
 /// 関連動画パネルを描画する。
@@ -322,13 +325,20 @@ pub fn render_related_panel(
     }
 
     if let Some(sb) = state.scrollbar.clone() {
-        panel.child(wrap_scroll_fit(
+        let source = ScrollbarSource::Scroll(state.scroll_handle.clone());
+        let wrapped = wrap_scroll_fit(
             list,
             ("ytb-related-list-scrollbar", instance_id as usize),
-            ScrollbarSource::Scroll(state.scroll_handle.clone()),
+            source.clone(),
             sb,
             theme,
-        ))
+        );
+        let wrapped = if let Some(bind) = callbacks.autoscroll {
+            attach_middle_autoscroll(wrapped, source, bind)
+        } else {
+            wrapped
+        };
+        panel.child(wrapped)
     } else {
         panel.child(list)
     }

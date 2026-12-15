@@ -8,6 +8,7 @@
 //! - 窓破棄時は `PopupGeomTracker` を `force = true` で最終保存し、`ChatPoller::release` と
 //!   `unregister_popup` を対称解放する。
 
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,7 +32,10 @@ use ytb_core::workflow;
 
 use crate::components::button::{button, ButtonVariant};
 use crate::components::chat_list::{render_chat_list, ChatListOptions};
-use crate::components::scrollbar::{ScrollbarSource, ScrollbarState};
+use crate::components::scrollbar::{
+    autoscroll_overlay, AutoScrollBind, AutoScrollController, ScrollTargetKey, ScrollbarSource,
+    ScrollbarState,
+};
 use crate::i18n::{t, Language, SETTING_UI_LANGUAGE};
 use crate::logic::chat::{
     compact_chat_buffer, enqueue_chat_events, reset_chat_buffer, ChatBufferState,
@@ -98,6 +102,7 @@ pub struct ChatPopupView {
     buffer: ChatBufferState,
     scroll_handle: ScrollHandle,
     scrollbar: Entity<ScrollbarState>,
+    autoscroll: Entity<AutoScrollController>,
     flush_task: Option<Task<()>>,
 
     geom_tracker: Arc<PopupGeomTracker>,
@@ -138,19 +143,42 @@ impl ChatPopupView {
             .position_of_instance(init.instance_id, &init.video_id)
             .is_some();
 
+        let scrollbar = cx.new(|_| ScrollbarState::new());
+        let autoscroll = cx.new(|_| AutoScrollController::new());
+        let popup_window_handle = window.window_handle();
+
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.observe_window_bounds(window, |this, window, _cx| {
             this.record_window_bounds(window, false);
         }));
         subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
-            if !window.is_window_active() && this.scrollbar.update(cx, |s, _| s.cancel_drag()) {
-                window.refresh();
+            if !window.is_window_active() {
+                let mut changed = this.scrollbar.update(cx, |s, _| s.cancel_drag());
+                changed |= this.autoscroll.update(cx, |a, _| a.cancel());
+                if changed {
+                    window.refresh();
+                }
             }
         }));
+        {
+            let autoscroll_esc = autoscroll.clone();
+            subscriptions.push(cx.intercept_keystrokes(move |ev, window, cx| {
+                if window.window_handle() == popup_window_handle
+                    && matches!(ev.keystroke.key.as_str(), "escape" | "Escape")
+                    && autoscroll_esc.update(cx, |a, _| a.cancel())
+                {
+                    cx.stop_propagation();
+                    window.refresh();
+                }
+            }));
+        }
 
         let weak_for_close = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
-            let _ = weak_for_close.update(cx, |view, _cx| {
+            let _ = weak_for_close.update(cx, |view, cx| {
+                view.autoscroll.update(cx, |a, _| {
+                    a.cancel();
+                });
                 view.finalize_cleanup_with_bounds(window);
             });
             true
@@ -186,7 +214,10 @@ impl ChatPopupView {
         let close_rx = init.close_rx;
         let close_task = cx.spawn_in(window, async move |this, cx| {
             if close_rx.await.is_ok() {
-                let _ = this.update_in(cx, |view, window, _cx| {
+                let _ = this.update_in(cx, |view, window, cx| {
+                    view.autoscroll.update(cx, |a, _| {
+                        a.cancel();
+                    });
                     view.finalize_cleanup_with_bounds(window);
                     window.remove_window();
                 });
@@ -215,7 +246,8 @@ impl ChatPopupView {
             error: None,
             buffer: ChatBufferState::new(),
             scroll_handle: ScrollHandle::new(),
-            scrollbar: cx.new(|_| ScrollbarState::new()),
+            scrollbar,
+            autoscroll,
             flush_task: None,
             geom_tracker,
             geom_writer: Arc::new(OrderedSettingWriter::new()),
@@ -466,7 +498,11 @@ impl ChatPopupView {
                                 compact_chat_buffer(&mut view.buffer, CHAT_CAP);
                                 let metrics =
                                     ScrollbarSource::Scroll(view.scroll_handle.clone()).metrics();
-                                let is_user_scrolling = view.scrollbar.read(cx).is_dragging();
+                                let is_user_scrolling = view.scrollbar.read(cx).is_dragging()
+                                    || view
+                                        .autoscroll
+                                        .read(cx)
+                                        .is_active_for(ScrollTargetKey::ChatPopup);
                                 if should_auto_scroll_chat_to_bottom(metrics, is_user_scrolling) {
                                     view.scroll_handle.scroll_to_bottom();
                                 }
@@ -692,6 +728,7 @@ impl Render for ChatPopupView {
                 "chat-popup-root-{}",
                 self.video_id
             )))
+            .relative()
             .size_full()
             .bg(theme.bg)
             .text_color(theme.fg)
@@ -769,10 +806,17 @@ impl Render for ChatPopupView {
             );
         }
 
+        let sb_for_drag = self.scrollbar.clone();
+        let autoscroll_bind = AutoScrollBind {
+            controller: self.autoscroll.clone(),
+            target_key: ScrollTargetKey::ChatPopup,
+            is_any_scrollbar_dragging: Rc::new(move |cx| sb_for_drag.read(cx).is_dragging()),
+        };
         root.child(render_chat_list(
             &self.buffer.items,
             &self.scroll_handle,
             self.scrollbar.clone(),
+            Some(autoscroll_bind),
             ChatListOptions {
                 id: SharedString::from(format!("chat-popup-list-{}", self.video_id)),
                 show_author: self.prefs.show_author,
@@ -784,6 +828,7 @@ impl Render for ChatPopupView {
             theme,
             lang,
         ))
+        .child(autoscroll_overlay(self.autoscroll.clone(), theme))
     }
 }
 

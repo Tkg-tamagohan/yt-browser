@@ -19,7 +19,8 @@ use crate::components::dropdown::{
     dropdown_trigger_button, render_dropdown_overlay, DropdownOption,
 };
 use crate::components::scrollbar::{
-    wrap_scroll_fit, wrap_scroll_flex1, ScrollbarSource, ScrollbarState,
+    attach_middle_autoscroll, wrap_scroll_fit, wrap_scroll_flex1, AutoScrollBind, ScrollbarSource,
+    ScrollbarState,
 };
 use crate::components::text_input::TextInput;
 use crate::components::toggle::toggle;
@@ -669,6 +670,7 @@ pub struct FeedPageCallbacks {
     pub on_backfill: FeedClickCb,
     pub on_clear_channel_feed: FeedClickCb,
     pub on_load_more: FeedClickCb,
+    pub channels_autoscroll: Option<AutoScrollBind>,
 }
 
 pub type FeedCatSelectCb = Rc<dyn Fn(Option<i64>, &mut Window, &mut App) + 'static>;
@@ -1370,7 +1372,7 @@ pub fn render_feed_page(
                 wrap_scroll_fit(
                     ch_list,
                     "feed-channels-scrollbar",
-                    ch_source,
+                    ch_source.clone(),
                     state.channels_scrollbar.clone(),
                     theme,
                 )
@@ -1378,10 +1380,15 @@ pub fn render_feed_page(
                 wrap_scroll_flex1(
                     ch_list,
                     "feed-channels-scrollbar",
-                    ch_source,
+                    ch_source.clone(),
                     state.channels_scrollbar.clone(),
                     theme,
                 )
+            };
+            let ch_wrapped = if let Some(bind) = callbacks.channels_autoscroll {
+                attach_middle_autoscroll(ch_wrapped, ch_source, bind)
+            } else {
+                ch_wrapped
             };
             ch_panel = ch_panel.child(ch_wrapped);
         }

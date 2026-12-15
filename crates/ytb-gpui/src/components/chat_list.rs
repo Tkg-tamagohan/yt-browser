@@ -7,7 +7,8 @@ use gpui::{div, prelude::*, px, Entity, FontWeight, IntoElement, ScrollHandle, S
 use ytb_core::model::ChatKind;
 
 use crate::components::scrollbar::{
-    wrap_scroll_fit, wrap_scroll_flex1, ScrollbarSource, ScrollbarState,
+    attach_middle_autoscroll, wrap_scroll_fit, wrap_scroll_flex1, AutoScrollBind, ScrollbarSource,
+    ScrollbarState,
 };
 
 use crate::i18n::{t, Language};
@@ -35,6 +36,7 @@ pub fn render_chat_list(
     items: &[ChatItem],
     scroll_handle: &ScrollHandle,
     scrollbar: Entity<ScrollbarState>,
+    autoscroll: Option<AutoScrollBind>,
     opts: ChatListOptions,
     theme: Theme,
     lang: Language,
@@ -64,10 +66,15 @@ pub fn render_chat_list(
 
     let wrap = |list_el: gpui::Stateful<gpui::Div>| {
         let source = ScrollbarSource::Scroll(scroll_handle.clone());
-        if fill_height {
-            wrap_scroll_flex1(list_el, scrollbar_id, source, scrollbar, theme).mt_2()
+        let wrapped = if fill_height {
+            wrap_scroll_flex1(list_el, scrollbar_id, source.clone(), scrollbar, theme).mt_2()
         } else {
-            wrap_scroll_fit(list_el, scrollbar_id, source, scrollbar, theme)
+            wrap_scroll_fit(list_el, scrollbar_id, source.clone(), scrollbar, theme)
+        };
+        if let Some(bind) = autoscroll {
+            attach_middle_autoscroll(wrapped, source, bind)
+        } else {
+            wrapped
         }
     };
 

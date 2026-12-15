@@ -9,6 +9,7 @@ use gpui::{Context, Focusable, IntoElement, Window};
 use ytb_core::mpv::MpvError;
 use ytb_core::workflow;
 
+use crate::components::scrollbar::ScrollTargetKey;
 use crate::components::toast::ToastKind;
 use crate::i18n::{t, t_fmt};
 use crate::logic::settings::{
@@ -744,6 +745,7 @@ impl ShellView {
                     }
                     this.settings.active_category = category;
                     this.settings.sections_scroll_handle = gpui::ScrollHandle::new();
+                    this.cancel_autoscroll(cx);
                     let filter_focused = this
                         .settings
                         .filter_input
@@ -902,6 +904,7 @@ impl ShellView {
             on_test_ytapi: mk_unit(|this, _, cx| this.settings_test_ytapi(cx)),
             on_refresh_deps: mk_unit(|this, _, cx| this.refresh_deps_status(cx)),
             on_check_update: mk_unit(|this, _, cx| this.updater_check_manual(cx)),
+            sections_autoscroll: Some(self.autoscroll_bind(ScrollTargetKey::SettingsBody, cx)),
         };
 
         let mgmt_cb = self.build_settings_mgmt_callbacks(cx);

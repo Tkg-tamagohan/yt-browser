@@ -13,6 +13,7 @@ use crate::components::dropdown::dropdown_trigger_button;
 use crate::components::related_panel::{
     render_related_panel, RelatedPanelCallbacks, RelatedPanelState,
 };
+use crate::components::scrollbar::ScrollTargetKey;
 use crate::components::seek_bar::{SeekBar, SeekBarEvent};
 use crate::components::select::{select_group, SelectOption};
 use crate::components::toast::{ToastAction, ToastKind};
@@ -1828,6 +1829,10 @@ impl ShellView {
                     on_toggle_live_wait: Rc::new(move |video, waiting, _, cx| {
                         e_lw.update(cx, |this, cx| this.toggle_live_wait(video, waiting, cx));
                     }),
+                    autoscroll: Some(self.autoscroll_bind(
+                        ScrollTargetKey::RelatedPanel(u64::from(instance_id)),
+                        cx,
+                    )),
                 },
             ));
         }

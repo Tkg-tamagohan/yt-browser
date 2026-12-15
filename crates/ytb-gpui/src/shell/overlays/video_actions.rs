@@ -33,6 +33,7 @@ impl ShellView {
             };
             (entry.related.toggle_open(), entry.state.video_id.clone())
         };
+        self.cancel_autoscroll(cx);
 
         let Some(gen) = opened_gen else {
             self.close_context_menu_if_source_card(instance_id, cx);

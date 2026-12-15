@@ -8,7 +8,9 @@ use gpui::{prelude::*, Context, IntoElement, Window};
 use ytb_core::model::{Channel, FeedItem};
 use ytb_core::workflow;
 
-use crate::components::scrollbar::{wrap_scroll_size_full, ScrollbarSource};
+use crate::components::scrollbar::{
+    attach_middle_autoscroll, wrap_scroll_size_full, ScrollTargetKey, ScrollbarSource,
+};
 use crate::components::toast::ToastKind;
 use crate::components::video_context_menu::{
     should_close_context_menu_on_feed_channel_removal, should_close_context_menu_on_feed_read,
@@ -114,6 +116,9 @@ impl ShellView {
                     if let FeedReloadApplyResult::Applied { same_filter } =
                         view.feed.apply_reload(seq, filter_key, items)
                     {
+                        if !same_filter {
+                            view.cancel_autoscroll(cx);
+                        }
                         if should_close_context_menu_on_feed_reload(
                             view.context_menu.target(),
                             same_filter,
@@ -1024,12 +1029,17 @@ impl ShellView {
                 },
             )
             .size_full();
-            let wrapped = wrap_scroll_size_full(
-                vlist,
-                "ytb-feed-virtual-list-scrollbar",
-                ScrollbarSource::Uniform(scroll_handle),
-                self.feed.list_scrollbar.clone(),
-                self.theme,
+            let list_source = ScrollbarSource::Uniform(scroll_handle);
+            let wrapped = attach_middle_autoscroll(
+                wrap_scroll_size_full(
+                    vlist,
+                    "ytb-feed-virtual-list-scrollbar",
+                    list_source.clone(),
+                    self.feed.list_scrollbar.clone(),
+                    self.theme,
+                ),
+                list_source,
+                self.autoscroll_bind(ScrollTargetKey::FeedList, cx),
             );
             Some(wrapped.into_any_element())
         } else {
@@ -1108,6 +1118,7 @@ impl ShellView {
                 }),
                 on_toggle_group_by_channel: Rc::new(move |_, cx| {
                     e_group.update(cx, |this, cx| {
+                        this.cancel_autoscroll(cx);
                         this.feed.toggle_group_by_channel();
                         this.ensure_feed_thumbnails_around(0, DEFAULT_PREFETCH_VISIBLE_COUNT, cx);
                         cx.notify();
@@ -1126,6 +1137,7 @@ impl ShellView {
                     e_clr.update(cx, |this, cx| this.feed_clear_channel(cx));
                 }),
                 on_load_more,
+                channels_autoscroll: Some(self.autoscroll_bind(ScrollTargetKey::FeedChannels, cx)),
             },
         )
     }
