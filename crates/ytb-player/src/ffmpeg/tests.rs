@@ -1186,3 +1186,740 @@ fn i474_p2_02_format_video_decode_error_uses_colon_notation_and_redacts_secrets(
     assert!(formatted.contains("https://rr1.googlevideo.com/videoplayback?<redacted>"));
     assert!(!formatted.contains(&secret));
 }
+
+fn generate_vp9_keyframe_packets(
+    tag: &str,
+) -> (
+    ffmpeg::codec::Parameters,
+    ffmpeg::Rational,
+    Vec<ffmpeg::Packet>,
+) {
+    use std::process::Command;
+
+    ffmpeg::init().expect("ffmpeg init");
+    let path = std::env::temp_dir().join(format!("ytb-i482-{tag}-{}.mkv", std::process::id()));
+    let status = Command::new(crate::demux::ffmpeg_executable_for_test())
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=green:s=64x64:r=10:d=1.0",
+            "-c:v",
+            "libvpx-vp9",
+            "-g",
+            "2",
+            "-pix_fmt",
+            "yuv420p",
+            "-deadline",
+            "realtime",
+            "-cpu-used",
+            "8",
+        ])
+        .arg(&path)
+        .status()
+        .expect("ffmpeg を実行できること");
+    assert!(status.success(), "VP9 テストクリップ生成に失敗しました");
+
+    let mut ictx = ffmpeg::format::input(&path).expect("open generated vp9");
+    let stream = ictx
+        .streams()
+        .best(Type::Video)
+        .expect("video stream exists");
+    let video_index = stream.index();
+    let parameters = stream.parameters();
+    let time_base = stream.time_base();
+    let mut packets = Vec::new();
+    for (s, pkt) in ictx.packets() {
+        if s.index() == video_index {
+            packets.push(pkt);
+        }
+    }
+    drop(ictx);
+    let _ = std::fs::remove_file(&path);
+    assert!(
+        packets.iter().any(|p| p.is_key()),
+        "少なくとも 1 つのキーフレームパケットが存在すること"
+    );
+    (parameters, time_base, packets)
+}
+
+fn make_corrupt_packet(is_key: bool, pts: i64) -> ffmpeg::Packet {
+    let mut pkt = ffmpeg::Packet::copy(&[0xFF, 0x00, 0xFE, 0x01, 0xAA, 0x55, 0x13, 0x37]);
+    pkt.set_pts(Some(pts));
+    pkt.set_dts(Some(pts));
+    if is_key {
+        pkt.set_flags(ffmpeg::packet::Flags::KEY);
+    } else {
+        pkt.set_flags(ffmpeg::packet::Flags::empty());
+    }
+    pkt
+}
+
+fn clone_packet_with_key_and_pts(src: &ffmpeg::Packet, is_key: bool, pts: i64) -> ffmpeg::Packet {
+    let mut pkt = src.clone();
+    pkt.set_pts(Some(pts));
+    pkt.set_dts(Some(pts));
+    if is_key {
+        pkt.set_flags(ffmpeg::packet::Flags::KEY);
+    } else {
+        pkt.set_flags(ffmpeg::packet::Flags::empty());
+    }
+    pkt
+}
+
+fn make_test_video_shared() -> Arc<VideoPlaybackShared> {
+    Arc::new(VideoPlaybackShared::new(
+        VideoParams {
+            width: 64,
+            height: 64,
+            fps: 10.0,
+            sar_num: 1,
+            sar_den: 1,
+        },
+        VideoColorMetadata::default(),
+    ))
+}
+
+#[test]
+fn i482_vid_01_reconnect_skips_non_keyframes_and_caps_skip_count() {
+    let (parameters, time_base, packets) = generate_vp9_keyframe_packets("vid01");
+    let keyframe = packets
+        .iter()
+        .find(|p| p.is_key())
+        .expect("keyframe")
+        .clone();
+
+    // (a) Reconnect 後の非キーフレーム（破損含む）を破棄し、次のキーフレームから正常再開すること
+    {
+        let (decoder, hardware_copy) =
+            super::hwdec::open_video_decoder(parameters.clone(), crate::model::HwDecodeMode::No)
+                .expect("open sw vp9");
+        let prepared = super::decoder::PreparedVideoDecoder {
+            decoder,
+            hardware_copy,
+            hwdec_mode: crate::model::HwDecodeMode::No,
+            #[cfg(windows)]
+            zero_copy: None,
+            parameters: parameters.clone(),
+            time_base,
+            pts_origin_seconds: 0.0,
+            live_pts_anchor: None,
+        };
+        let stream = crate::demux::DemuxPacketStream::new_for_test(4 * 1024 * 1024);
+        let shared = make_test_video_shared();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker = thread::spawn({
+            let stream = Arc::clone(&stream);
+            let shared = Arc::clone(&shared);
+            let cancel = Arc::clone(&cancel);
+            move || super::decoder::run_video_decoder(prepared, 0.0, stream, shared, cancel, 0)
+        });
+
+        stream.push_packet_for_test(clone_packet_with_key_and_pts(&keyframe, true, 0));
+        stream.push_control_for_test(crate::demux::DemuxEvent::Reconnect {
+            discard_before_seconds: None,
+        });
+        // 上限超過数（20 個）の破損非キーフレームを送っても awaiting_keyframe で破棄されるため失敗しない
+        for i in 1..=20 {
+            stream.push_packet_for_test(make_corrupt_packet(false, i * 100));
+        }
+        stream.push_packet_for_test(clone_packet_with_key_and_pts(&keyframe, true, 2500));
+        stream.push_control_for_test(crate::demux::DemuxEvent::Eof);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !shared.is_eof() && shared.failure().is_none() && Instant::now() < deadline {
+            let _ = shared.take_due_frame(100.0);
+            thread::yield_now();
+        }
+        cancel.store(true, Ordering::Release);
+        stream.close();
+        worker.join().expect("video worker join");
+
+        assert!(
+            shared.failure().is_none(),
+            "Reconnect 後の非キーフレーム破棄でエラー終了してはならない: {:?}",
+            shared.failure()
+        );
+        assert!(shared.is_eof(), "EOF まで正常完走すること");
+    }
+
+    // (b) is_key() が立たないパケット列でも MAX_KEYFRAME_SKIP_PACKETS で待機解除されデコードされること
+    {
+        let (decoder, hardware_copy) =
+            super::hwdec::open_video_decoder(parameters.clone(), crate::model::HwDecodeMode::No)
+                .expect("open sw vp9");
+        let prepared = super::decoder::PreparedVideoDecoder {
+            decoder,
+            hardware_copy,
+            hwdec_mode: crate::model::HwDecodeMode::No,
+            #[cfg(windows)]
+            zero_copy: None,
+            parameters,
+            time_base,
+            pts_origin_seconds: 0.0,
+            live_pts_anchor: None,
+        };
+        let stream = crate::demux::DemuxPacketStream::new_for_test(4 * 1024 * 1024);
+        let shared = make_test_video_shared();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker = thread::spawn({
+            let stream = Arc::clone(&stream);
+            let shared = Arc::clone(&shared);
+            let cancel = Arc::clone(&cancel);
+            move || super::decoder::run_video_decoder(prepared, 0.0, stream, shared, cancel, 0)
+        });
+
+        stream.push_control_for_test(crate::demux::DemuxEvent::Reconnect {
+            discard_before_seconds: None,
+        });
+        for i in 0..super::decoder::MAX_KEYFRAME_SKIP_PACKETS {
+            stream.push_packet_for_test(make_corrupt_packet(false, i64::from(i) * 10));
+        }
+        // 121 個目は KEY フラグなしの実 VP9 IDR フレーム: スキップ上限到達で待機解除されて復号される
+        stream.push_packet_for_test(clone_packet_with_key_and_pts(&keyframe, false, 5000));
+        stream.push_control_for_test(crate::demux::DemuxEvent::Eof);
+
+        let mut decoded_pts = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            while let Some(frame) = shared.take_due_frame(100.0) {
+                decoded_pts.push(frame.pts_seconds);
+            }
+            if shared.is_eof() || shared.failure().is_some() {
+                while let Some(frame) = shared.take_due_frame(100.0) {
+                    decoded_pts.push(frame.pts_seconds);
+                }
+                break;
+            }
+            thread::yield_now();
+        }
+        cancel.store(true, Ordering::Release);
+        stream.close();
+        worker.join().expect("video worker join");
+
+        assert!(shared.failure().is_none(), "{:?}", shared.failure());
+        assert!(
+            !decoded_pts.is_empty(),
+            "MAX_KEYFRAME_SKIP_PACKETS 到達後に KEY フラグなしパケットが復号されること"
+        );
+    }
+}
+
+fn open_single_thread_test_decoder(
+    parameters: &ffmpeg::codec::Parameters,
+) -> ffmpeg::decoder::Video {
+    let mut ctx = ffmpeg::codec::context::Context::from_parameters(parameters.clone())
+        .expect("codec context from params");
+    unsafe {
+        (*ctx.as_mut_ptr()).thread_count = 1;
+    }
+    ctx.decoder().video().expect("single-thread video decoder")
+}
+
+#[test]
+fn i482_vid_02_transient_invalid_data_recovers_resets_counter_and_latches_on_cap() {
+    let (parameters, time_base, packets) = generate_vp9_keyframe_packets("vid02");
+    let keyframe = packets
+        .iter()
+        .find(|p| p.is_key())
+        .expect("keyframe")
+        .clone();
+    // 境界値（連続 8 回回復・9 回目終端・1 フレーム出力でカウンタ 0 リセット）を厳密検証するため
+    // 1 パケット単位で同期応答する単スレッドデコーダで実行する。
+    let decoder = open_single_thread_test_decoder(&parameters);
+    let prepared = super::decoder::PreparedVideoDecoder {
+        decoder,
+        hardware_copy: false,
+        hwdec_mode: crate::model::HwDecodeMode::No,
+        #[cfg(windows)]
+        zero_copy: None,
+        parameters,
+        time_base,
+        pts_origin_seconds: 0.0,
+        live_pts_anchor: None,
+    };
+    let stream = crate::demux::DemuxPacketStream::new_for_test(4 * 1024 * 1024);
+    let shared = make_test_video_shared();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker = thread::spawn({
+        let stream = Arc::clone(&stream);
+        let shared = Arc::clone(&shared);
+        let cancel = Arc::clone(&cancel);
+        move || super::decoder::run_video_decoder(prepared, 0.0, stream, shared, cancel, 0)
+    });
+
+    let wait_for_frame_at_or_after = |min_pts_sec: f64| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(frame) = shared.take_due_frame(1000.0) {
+                if frame.pts_seconds >= min_pts_sec {
+                    return frame;
+                }
+            }
+            assert!(
+                shared.failure().is_none(),
+                "上限未満の連続 InvalidData で失敗してはならない: {:?}",
+                shared.failure()
+            );
+            thread::yield_now();
+        }
+        panic!("expected decoded frame at >= {min_pts_sec}s");
+    };
+
+    // 1. 初回正常キーフレーム出力
+    stream.push_packet_for_test(clone_packet_with_key_and_pts(&keyframe, true, 0));
+    let _ = wait_for_frame_at_or_after(0.0);
+
+    // 2. 連続 3 回の破損キーフレーム (< 8) -> 正常キーフレームで回復しカウンタ 0 リセット
+    for i in 1..=3 {
+        stream.push_packet_for_test(make_corrupt_packet(true, 1000 + i * 10));
+    }
+    stream.push_packet_for_test(clone_packet_with_key_and_pts(&keyframe, true, 2000));
+    let _ = wait_for_frame_at_or_after(2.0);
+
+    // 3. 連続 MAX_CONSECUTIVE_INVALID_DATA (8 回ちょうど) -> まだ上限内なので正常キーフレームで回復できる
+    for i in 1..=super::decoder::MAX_CONSECUTIVE_INVALID_DATA {
+        stream.push_packet_for_test(make_corrupt_packet(true, 3000 + i64::from(i) * 10));
+    }
+    stream.push_packet_for_test(clone_packet_with_key_and_pts(&keyframe, true, 4000));
+    let _ = wait_for_frame_at_or_after(4.0);
+
+    // 4. 連続 MAX_CONSECUTIVE_INVALID_DATA + 1 (9 回) で終端ラッチへ遷移し、
+    //    後続パケットを pop_control_or_wait で保持すること
+    for i in 0..=super::decoder::MAX_CONSECUTIVE_INVALID_DATA {
+        stream.push_packet_for_test(make_corrupt_packet(true, 5000 + i64::from(i) * 10));
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while shared.failure().is_none() && Instant::now() < deadline {
+        let _ = shared.take_due_frame(1000.0);
+        thread::yield_now();
+    }
+    let failure = shared
+        .failure()
+        .expect("連続 InvalidData 上限超過で終端エラーになること");
+    assert_eq!(failure.stage, crate::model::StreamErrorStage::Decode);
+
+    // 終端ラッチ直後（キュー空）に Reconnect を投入し、実際に pop されても
+    // decode_failed が解除されないこと、その後に積んだパケットが消費されず
+    // バックプレッシャを保持することを確認する。
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while stream.queued_events_len_for_test() > 0 && Instant::now() < deadline {
+        thread::yield_now();
+    }
+    assert_eq!(
+        stream.queued_events_len_for_test(),
+        0,
+        "ラッチ確定時点で破損パケットキューが消費済みであること"
+    );
+    stream.push_control_for_test(crate::demux::DemuxEvent::Reconnect {
+        discard_before_seconds: None,
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while stream.queued_events_len_for_test() > 0 && Instant::now() < deadline {
+        thread::yield_now();
+    }
+    assert_eq!(
+        stream.queued_events_len_for_test(),
+        0,
+        "decode_failed 中でも制御イベント Reconnect は pop されて処理されること"
+    );
+    stream.push_packet_for_test(clone_packet_with_key_and_pts(&keyframe, true, 90_000));
+    stream.push_packet_for_test(clone_packet_with_key_and_pts(&keyframe, true, 90_100));
+    thread::sleep(Duration::from_millis(30));
+    assert!(
+        stream.queued_events_len_for_test() >= 2,
+        "decode_failed 中の Reconnect 後もラッチが維持されパケットが消費されてはならない"
+    );
+
+    cancel.store(true, Ordering::Release);
+    stream.close();
+    worker.join().expect("video worker join");
+}
+
+#[test]
+fn i482_vid_03_midstream_hw_failure_falls_back_once_to_sw_then_latches_on_second_failure() {
+    let (parameters, time_base, packets) = generate_vp9_keyframe_packets("vid03");
+    let keyframe = packets
+        .iter()
+        .find(|p| p.is_key())
+        .expect("keyframe")
+        .clone();
+    // 物理 GPU 不要で再生途中 HW→SW フォールバック経路を実検証するため、
+    // HW デコーダ相当の単スレッドデコーダに hardware_copy=true を設定して模擬する。
+    let decoder = open_single_thread_test_decoder(&parameters);
+    let prepared = super::decoder::PreparedVideoDecoder {
+        decoder,
+        hardware_copy: true,
+        hwdec_mode: crate::model::HwDecodeMode::AutoCopy,
+        #[cfg(windows)]
+        zero_copy: None,
+        parameters,
+        time_base,
+        pts_origin_seconds: 0.0,
+        live_pts_anchor: None,
+    };
+    let stream = crate::demux::DemuxPacketStream::new_for_test(4 * 1024 * 1024);
+    let shared = make_test_video_shared();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker = thread::spawn({
+        let stream = Arc::clone(&stream);
+        let shared = Arc::clone(&shared);
+        let cancel = Arc::clone(&cancel);
+        move || super::decoder::run_video_decoder(prepared, 0.0, stream, shared, cancel, 0)
+    });
+
+    let wait_for_frame_at_or_after = |min_pts_sec: f64| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(frame) = shared.take_due_frame(1000.0) {
+                if frame.pts_seconds >= min_pts_sec {
+                    return frame;
+                }
+            }
+            assert!(
+                shared.failure().is_none(),
+                "1 回目の再生途中 HW 失敗は SW へフォールバックしエラー終端しないこと: {:?}",
+                shared.failure()
+            );
+            thread::yield_now();
+        }
+        panic!("expected decoded frame at >= {min_pts_sec}s");
+    };
+
+    // 1. 初回出力で hardware_output_started = true を確定させる
+    stream.push_packet_for_test(clone_packet_with_key_and_pts(&keyframe, true, 0));
+    let _ = wait_for_frame_at_or_after(0.0);
+
+    // 2. 連続 InvalidData 上限超過（9 回ちょうど）で 1 回だけ再生途中 SW フォールバック
+    //    （open_video_decoder(..., HwDecodeMode::No)）が発動すること
+    for i in 0..=super::decoder::MAX_CONSECUTIVE_INVALID_DATA {
+        stream.push_packet_for_test(make_corrupt_packet(true, 1000 + i64::from(i) * 10));
+    }
+    // フォールバック直後は awaiting_keyframe=true のため非キーフレーム破損パケットは破棄され、
+    // 続くキーフレーム群で SW デコーダ（FF_THREAD_FRAME 並列）のパイプラインを押し出して復帰する
+    stream.push_packet_for_test(make_corrupt_packet(false, 4500));
+    let sw_fill_count = software_decoder_thread_count() + 4;
+    for i in 0..sw_fill_count {
+        stream.push_packet_for_test(clone_packet_with_key_and_pts(
+            &keyframe,
+            true,
+            5000 + (i as i64) * 100,
+        ));
+    }
+    let recovered = wait_for_frame_at_or_after(5.0);
+    assert!(
+        recovered.pts_seconds >= 5.0,
+        "SW フォールバック後のキーフレームから描画が継続すること"
+    );
+
+    // 3. SW 切替後に再び連続上限超過すると終端ラッチへ落ちること（backend: software）
+    let sw_burst_len = (super::decoder::MAX_CONSECUTIVE_INVALID_DATA as usize + 1)
+        * (software_decoder_thread_count() + 1);
+    for i in 0..sw_burst_len {
+        stream.push_packet_for_test(make_corrupt_packet(true, 20_000 + (i as i64) * 10));
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while shared.failure().is_none() && Instant::now() < deadline {
+        let _ = shared.take_due_frame(1000.0);
+        thread::yield_now();
+    }
+    let failure = shared
+        .failure()
+        .expect("SW フォールバック後の再失敗は終端エラーになること");
+    assert_eq!(failure.stage, crate::model::StreamErrorStage::Decode);
+    assert!(
+        failure.message.contains("backend: software"),
+        "SW 切替済みであることを示す backend: software が記録されること: {}",
+        failure.message
+    );
+
+    cancel.store(true, Ordering::Release);
+    stream.close();
+    worker.join().expect("video worker join");
+}
+
+#[test]
+fn i482_vid_04_seek_resets_awaiting_keyframe_and_invalid_data_counter() {
+    let (parameters, time_base, packets) = generate_vp9_keyframe_packets("vid04");
+    let keyframe = packets
+        .iter()
+        .find(|p| p.is_key())
+        .expect("keyframe")
+        .clone();
+    let decoder = open_single_thread_test_decoder(&parameters);
+    let prepared = super::decoder::PreparedVideoDecoder {
+        decoder,
+        hardware_copy: false,
+        hwdec_mode: crate::model::HwDecodeMode::No,
+        #[cfg(windows)]
+        zero_copy: None,
+        parameters,
+        time_base,
+        pts_origin_seconds: 0.0,
+        live_pts_anchor: None,
+    };
+    let stream = crate::demux::DemuxPacketStream::new_for_test(4 * 1024 * 1024);
+    let shared = make_test_video_shared();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker = thread::spawn({
+        let stream = Arc::clone(&stream);
+        let shared = Arc::clone(&shared);
+        let cancel = Arc::clone(&cancel);
+        move || super::decoder::run_video_decoder(prepared, 0.0, stream, shared, cancel, 0)
+    });
+
+    // 1. まず generation=0 で 7 回の連続 InvalidData (上限 8 の直前) を確実に処理させる。
+    //    7 回目の後ろに非キーフレームのセンチネルを積み、キューが空になるまで待つことで
+    //    7 回目の send_packet 完了（consecutive_invalid_data == 7, awaiting_keyframe == true）を
+    //    generation 切替前に決定論的に同期する。
+    for i in 1..=7 {
+        stream.push_packet_for_test(make_corrupt_packet(true, i * 10));
+    }
+    stream.push_packet_for_test(make_corrupt_packet(false, 999));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while stream.queued_events_len_for_test() > 0 && Instant::now() < deadline {
+        assert!(
+            shared.failure().is_none(),
+            "7 回の連続 InvalidData ではまだ失敗してはならない: {:?}",
+            shared.failure()
+        );
+        thread::yield_now();
+    }
+    assert_eq!(
+        stream.queued_events_len_for_test(),
+        0,
+        "Seek 前に 7 回分の破損パケットが処理済みであること"
+    );
+
+    // 2. Seek で consecutive_invalid_data=0 にリセットされることを、正常フレーム出力を挟まずに
+    //    直後 7 回の破損パケット（未リセットなら 7+7=14 > 8 で即終端）で検証する。
+    shared.set_decode_generation(1);
+    stream.push_control_for_test(crate::demux::DemuxEvent::Seek {
+        target_seconds: 0.0,
+        generation: 1,
+        cache_leading_frames: false,
+    });
+    for i in 1..=7 {
+        stream.push_packet_for_test(make_corrupt_packet(true, 1000 + i * 10));
+    }
+    stream.push_packet_for_test(clone_packet_with_key_and_pts(&keyframe, true, 2000));
+    let mut saw_post_seek_frame = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !saw_post_seek_frame && Instant::now() < deadline {
+        if let Some(frame) = shared.take_due_frame(1000.0) {
+            if frame.pts_seconds >= 2.0 {
+                saw_post_seek_frame = true;
+            }
+        }
+        assert!(
+            shared.failure().is_none(),
+            "Seek で consecutive_invalid_data が 0 リセットされるため 7+7 回で失敗してはならない: {:?}",
+            shared.failure()
+        );
+        thread::yield_now();
+    }
+    assert!(
+        saw_post_seek_frame,
+        "Seek 後の 7 回破損に耐えて正常キーフレームが出力されること"
+    );
+
+    // 3. Reconnect で awaiting_keyframe=true にしたあと、Seek で awaiting_keyframe=false へ
+    //    リセットされ KEY フラグなしの IDR パケットが即復号されることを検証する。
+    stream.push_control_for_test(crate::demux::DemuxEvent::Reconnect {
+        discard_before_seconds: None,
+    });
+    stream.push_packet_for_test(make_corrupt_packet(false, 2500));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while stream.queued_events_len_for_test() > 0 && Instant::now() < deadline {
+        thread::yield_now();
+    }
+    shared.set_decode_generation(2);
+    stream.push_control_for_test(crate::demux::DemuxEvent::Seek {
+        target_seconds: 0.0,
+        generation: 2,
+        cache_leading_frames: false,
+    });
+    stream.push_packet_for_test(clone_packet_with_key_and_pts(&keyframe, false, 3000));
+    stream.push_control_for_test(crate::demux::DemuxEvent::Eof);
+
+    let mut saw_non_key_post_seek = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Some(frame) = shared.take_due_frame(1000.0) {
+            if (frame.pts_seconds - 3.0).abs() < 0.05 {
+                saw_non_key_post_seek = true;
+            }
+        }
+        assert!(
+            shared.failure().is_none(),
+            "Seek 後の非 KEY フラグ IDR 復号で失敗してはならない: {:?}",
+            shared.failure()
+        );
+        if shared.is_eof() && saw_non_key_post_seek {
+            break;
+        }
+        thread::yield_now();
+    }
+
+    cancel.store(true, Ordering::Release);
+    stream.close();
+    worker.join().expect("video worker join");
+    assert!(
+        saw_non_key_post_seek,
+        "Seek により awaiting_keyframe=false へ戻り KEY フラグなしパケットが即復号されること"
+    );
+    assert!(shared.is_eof());
+}
+
+#[test]
+fn i482_vid_05_eof_drain_invalid_data_latches_without_transient_recovery() {
+    let (parameters, time_base, packets) = generate_vp9_keyframe_packets("vid05");
+    let keyframe = packets
+        .iter()
+        .find(|p| p.is_key())
+        .expect("keyframe")
+        .clone();
+    // 複数スレッド（FF_THREAD_FRAME）デコーダでは、破損パケットが send_packet 時に
+    // 遅延キューへ入り、直後の DemuxEvent::Eof (decoder_eof=true) の send_eof / drain で
+    // InvalidData が表面化する。このとき !decoder_eof ガードにより局所スキップへ入らず
+    // 即座に終端ラッチへ遷移することを検証する。
+    let mut ctx = ffmpeg::codec::context::Context::from_parameters(parameters.clone())
+        .expect("codec context from params");
+    unsafe {
+        (*ctx.as_mut_ptr()).thread_count = 4;
+    }
+    let decoder = ctx.decoder().video().expect("multi-thread video decoder");
+    let prepared = super::decoder::PreparedVideoDecoder {
+        decoder,
+        hardware_copy: false,
+        hwdec_mode: crate::model::HwDecodeMode::No,
+        #[cfg(windows)]
+        zero_copy: None,
+        parameters,
+        time_base,
+        pts_origin_seconds: 0.0,
+        live_pts_anchor: None,
+    };
+    let stream = crate::demux::DemuxPacketStream::new_for_test(4 * 1024 * 1024);
+    let shared = make_test_video_shared();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker = thread::spawn({
+        let stream = Arc::clone(&stream);
+        let shared = Arc::clone(&shared);
+        let cancel = Arc::clone(&cancel);
+        move || super::decoder::run_video_decoder(prepared, 0.0, stream, shared, cancel, 0)
+    });
+
+    // 正常フレーム出力を開始させたあと、単発の破損パケット直後に Eof を送る
+    for i in 0..8 {
+        stream.push_packet_for_test(clone_packet_with_key_and_pts(&keyframe, true, i * 100));
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut started = false;
+    while !started && Instant::now() < deadline {
+        if shared.take_due_frame(1000.0).is_some() {
+            started = true;
+        }
+        thread::yield_now();
+    }
+    assert!(started, "事前に正常フレームが出力されること");
+
+    // 1 パケットだけ破損させて直後に Eof を投入
+    // （単発なので !decoder_eof なら上限 8 未満でスキップされるはずだが、EOF ドレイン中なら終端確定）
+    stream.push_packet_for_test(make_corrupt_packet(true, 5000));
+    stream.push_control_for_test(crate::demux::DemuxEvent::Eof);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while shared.failure().is_none() && !shared.is_eof() && Instant::now() < deadline {
+        let _ = shared.take_due_frame(1000.0);
+        thread::yield_now();
+    }
+    let failure = shared
+        .failure()
+        .expect("decoder_eof 中の InvalidData は局所スキップせず終端エラーになること");
+    assert_eq!(failure.stage, crate::model::StreamErrorStage::Decode);
+    assert!(
+        !shared.is_eof(),
+        "EOF ドレイン失敗時は正常 EOF として確定してはならない"
+    );
+
+    cancel.store(true, Ordering::Release);
+    stream.close();
+    worker.join().expect("video worker join");
+}
+
+#[test]
+fn i482_vid_06_reconnect_preroll_resets_invalid_data_counter() {
+    let (parameters, time_base, packets) = generate_vp9_keyframe_packets("vid06");
+    let keyframe = packets
+        .iter()
+        .find(|p| p.is_key())
+        .expect("keyframe")
+        .clone();
+    let prepared = super::decoder::PreparedVideoDecoder {
+        decoder: open_single_thread_test_decoder(&parameters),
+        hardware_copy: false,
+        hwdec_mode: crate::model::HwDecodeMode::No,
+        #[cfg(windows)]
+        zero_copy: None,
+        parameters,
+        time_base,
+        pts_origin_seconds: 0.0,
+        live_pts_anchor: None,
+    };
+    let stream = crate::demux::DemuxPacketStream::new_for_test(4 * 1024 * 1024);
+    let shared = make_test_video_shared();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker = thread::spawn({
+        let stream = Arc::clone(&stream);
+        let shared = Arc::clone(&shared);
+        let cancel = Arc::clone(&cancel);
+        move || super::decoder::run_video_decoder(prepared, 0.0, stream, shared, cancel, 0)
+    });
+
+    // 1. まず破損パケット 7 回 (< 8) で consecutive_invalid_data = 7 にする
+    for i in 0..7 {
+        stream.push_packet_for_test(make_corrupt_packet(true, 100 + i * 10));
+    }
+    // 2. VOD 再接続相当の Reconnect (discard_before_seconds = Some(100.0)) と
+    //    プリロール区間（pts < 100.0s、表示キューへは積まれない）の正常キーフレームを送る。
+    //    drain_video_frames でプリロール復号成功時に produced_frame = true となり
+    //    consecutive_invalid_data が 0 リセットされることを検証する。
+    stream.push_control_for_test(crate::demux::DemuxEvent::Reconnect {
+        discard_before_seconds: Some(100.0),
+    });
+    stream.push_packet_for_test(clone_packet_with_key_and_pts(&keyframe, true, 10_000));
+    stream.push_packet_for_test(clone_packet_with_key_and_pts(&keyframe, true, 20_000));
+
+    // 3. さらに破損パケット 7 回（プリロールでリセットされていなければ 7+7=14 > 8 で失敗する）
+    for i in 0..7 {
+        stream.push_packet_for_test(make_corrupt_packet(true, 30_000 + i * 10));
+    }
+    // 4. discard_before_seconds を超えた正常キーフレームが出力でき、エラーなしであること
+    let target_pts = (105.0 / f64::from(time_base)) as i64;
+    stream.push_packet_for_test(clone_packet_with_key_and_pts(&keyframe, true, target_pts));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut recovered = false;
+    while !recovered && Instant::now() < deadline {
+        assert!(
+            shared.failure().is_none(),
+            "プリロール復号成功でカウンタがリセットされていれば 7+7 回でも終端失敗してはならない: {:?}",
+            shared.failure()
+        );
+        if shared.take_due_frame(200.0).is_some() {
+            recovered = true;
+        }
+        thread::yield_now();
+    }
+    assert!(
+        recovered,
+        "プリロール復号リセット後の正常キーフレームが出力されること"
+    );
+
+    cancel.store(true, Ordering::Release);
+    stream.close();
+    worker.join().expect("video worker join");
+}

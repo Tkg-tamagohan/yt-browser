@@ -13,7 +13,7 @@ use super::properties::{selected_subtitle_lines, track_list_json};
 use super::{
     clamp_media_position, fallback_position, fallback_position_unclamped, outcome,
     paused_for_cache, video_eof_reached, ActiveStreamFailure, CommandOutcome, ObservableProperty,
-    PlayerSession,
+    PlayerSession, MAX_STREAM_RETRIES_PER_MEDIA,
 };
 
 enum JumpToLiveAction {
@@ -121,6 +121,9 @@ impl PlayerSession {
             let mut core = self.core.lock().expect("session core poisoned");
             core.seek_seq = core.seek_seq.wrapping_add(1);
             core.seek_in_progress = true;
+            if let Some(progress) = core.stream_retry_recovery.as_mut() {
+                progress.pause_tracking();
+            }
             if let Some(playback) = &playback {
                 playback.begin_seek();
             }
@@ -166,6 +169,9 @@ impl PlayerSession {
             core.fallback_started = Instant::now();
             if let Some(playback) = &playback {
                 playback.finish_seek(target);
+            }
+            if let Some(progress) = core.stream_retry_recovery.as_mut() {
+                progress.pause_tracking();
             }
             core.seek_in_progress = false;
         }
@@ -260,6 +266,9 @@ impl PlayerSession {
             core.live_jump_seq = jump_id;
             core.seek_seq = core.seek_seq.wrapping_add(1);
             core.seek_in_progress = true;
+            if let Some(progress) = core.stream_retry_recovery.as_mut() {
+                progress.pause_tracking();
+            }
             let cache_was_paused = core.paused_for_cache;
             core.paused_for_cache = false;
             if let Some(playback) = &core.playback {
@@ -692,6 +701,9 @@ impl PlayerSession {
                 let mut core = self.core.lock().expect("session core poisoned");
                 core.fallback_base = fallback_position(&core);
                 core.pause = true;
+                if let Some(progress) = core.stream_retry_recovery.as_mut() {
+                    progress.pause_tracking();
+                }
                 let cache_was_paused = core.paused_for_cache;
                 core.paused_for_cache = false;
                 cache_was_paused
@@ -885,8 +897,12 @@ impl PlayerSession {
             if let Some(failure) =
                 combine_active_stream_failure(audio_failure, video_failure, current_position)
             {
+                if let Some(progress) = core.stream_retry_recovery.as_mut() {
+                    progress.pause_tracking();
+                }
                 let retryable = failure.stage == StreamErrorStage::Demux
                     && !core.stream_retry_used
+                    && core.stream_retry_count < MAX_STREAM_RETRIES_PER_MEDIA
                     && core.source_url.as_ref().is_some_and(|url| {
                         should_resolve_with_ytdl(url, self.ytdl_options.enabled)
                     });
@@ -905,6 +921,25 @@ impl PlayerSession {
                     generation: core.generation,
                     failure,
                 });
+            }
+            let active_healthy_playback = (core.playback.is_some() || core.video.is_some())
+                && !core.pause
+                && !core.eof_reached
+                && !paused_for_cache(&core);
+            if active_healthy_playback
+                && core.stream_retry_used
+                && core.stream_retry_count < MAX_STREAM_RETRIES_PER_MEDIA
+            {
+                let speed = core.speed;
+                let is_live = core.is_live;
+                if let Some(progress) = core.stream_retry_recovery.as_mut() {
+                    if progress.note_active_tick(Instant::now(), current_position, speed, is_live) {
+                        core.stream_retry_used = false;
+                        core.stream_retry_recovery = None;
+                    }
+                }
+            } else if let Some(progress) = core.stream_retry_recovery.as_mut() {
+                progress.pause_tracking();
             }
             let position = if let Some(playback) = &core.playback {
                 playback.position_seconds()
