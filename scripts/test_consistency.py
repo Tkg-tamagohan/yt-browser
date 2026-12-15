@@ -1017,7 +1017,7 @@ fn db_bad_01_without_attr() {}
             )
 
     def test_sc06_invariants_rust_identifiers(self) -> None:
-        """SC06-RS-01..14: C-08 の invariants.json 内 Rust 識別子実在・型メンバー結合検査。"""
+        """SC06-RS-01..16: C-08 の invariants.json 内 Rust 識別子実在・型メンバー結合検査。"""
 
         def write_rust_fixture(
             root: Path,
@@ -1179,7 +1179,7 @@ fn db_bad_01_without_attr() {}
                             "crate::worker::run_job, demo_crate::ffmpeg::probe_stream, "
                             "a.as_any().is::<crate::modal::DismissModal>(), "
                             "modal.rs::modal_overlay_closable, ./modal.rs::DismissModal::close, "
-                            "modal.rs::{modal_overlay_closable, DismissModal::close}, "
+                            "modal.rs::*, modal.rs::{modal_overlay_closable, DismissModal::close}, "
                             "items.collect::<Vec<_>>(), "
                             "std::sync::Arc::new, AtomicBool::new, Ordering::SeqCst, "
                             "Duration::from_secs, tracing::warn!, gpui::Window::new, MouseButton::Right."
@@ -1398,6 +1398,27 @@ fn db_bad_01_without_attr() {}
                     "型 `Player` にメンバー `other_only_method` が存在しない",
                 ),
             ),
+            (
+                "SC06-RS-15_file_wildcard_missing_file_reports_file_error",
+                {"q": make_q("Check missing.rs::*.")},
+                None,
+                ("ファイル `missing.rs` が crates/ 配下に存在しない",),
+            ),
+            (
+                "SC06-RS-16b_unqualified_generic_inner_test_path_still_rejected",
+                {
+                    "q": make_q(
+                        "Test-only code (#[cfg(test)], tests/*) is out of scope; "
+                        "Wrapper<WindowTestFixture::build>::unwrap_inner and "
+                        "modal.rs::modal_overlay_closable::<WorkerTestHarness::run>()."
+                    )
+                },
+                None,
+                (
+                    "未定義セグメント `WindowTestFixture`, `build`",
+                    "未定義セグメント `WorkerTestHarness`, `run`",
+                ),
+            ),
         )
         for case_name, questions, extra_files, expected_msgs in negative_cases:
             with self.subTest(case=case_name):
@@ -1410,7 +1431,8 @@ fn db_bad_01_without_attr() {}
                     for expected_msg in expected_msgs:
                         self.assertIn(expected_msg, joined)
 
-        # SC06-RS-06f + SC06-RS-13b: `#[cfg(test)]` / `#[cfg(all(windows, test))]` 直接修飾は OK
+        # SC06-RS-06f + SC06-RS-13b + SC06-RS-16a:
+        # `#[cfg(test)]` / `#[cfg(all(windows, test))]` 直接修飾および外側式から `<...>` 内への伝播は OK
         with self.subTest(case="SC06-RS-06f_cfg_test_qualified_patterns_ok"):
             with tempfile.TemporaryDirectory() as td:
                 root = Path(td)
@@ -1423,6 +1445,11 @@ fn db_bad_01_without_attr() {}
                             "#[cfg(all(windows, test))] Player::win_test_helper, "
                             "#[cfg(test)] helpers Player::test_only_helper / WindowTestFixture::build "
                             "and WorkerTestHarness::run, "
+                            "#[cfg(test)] Wrapper<WindowTestFixture::build>::unwrap_inner, "
+                            "#[cfg(test)] Wrapper<Wrapper<WindowTestFixture::build>>::unwrap_inner, "
+                            "#[cfg(test)] check_fn::<WindowTestFixture::build>(), "
+                            "#[cfg(test)] crate::{Wrapper<WindowTestFixture::build>::unwrap_inner}, "
+                            "#[cfg(test)] modal.rs::modal_overlay_closable::<WindowTestFixture::build>(), "
                             "and #[cfg(test)] modal.rs::test_only_modal_fn."
                         )
                     },
@@ -1435,6 +1462,9 @@ fn db_bad_01_without_attr() {}
                 # `Player::flush_pending_drag::<GhostType::Bad>()` で外側パスの `raw` が汚染されないこと
                 refs = cdc.extract_rust_invariant_refs("Player::flush_pending_drag::<GhostType::Bad>()")
                 self.assertEqual([r.raw for r in refs], ["Player::flush_pending_drag", "GhostType::Bad"])
+                # `modal.rs::*` が `rs::*` へ誤分解されないこと
+                star_refs = cdc.extract_rust_invariant_refs("modal.rs::*")
+                self.assertEqual([(r.kind, r.file_path, r.segments) for r in star_refs], [("file_symbol", "modal.rs", ("*",))])
 
         # SC06-RS-08: `crates/` 配下でも `.rs` に一致しないエントリ（例: Lua）は検査対象外
         with self.subTest(case="SC06-RS-08_non_rs_under_crates_skipped"):

@@ -776,22 +776,25 @@ def _scan_angle_interior_paths(
     angle_start: int,
     angle_end: int,
     base_offset: int,
-) -> list[tuple[int, str, tuple[str, ...]]]:
-    """`<...>` 内側スライスから `::` パスを元テキスト座標付きで再帰抽出する。"""
+    outer_start: int | None = None,
+) -> list[tuple[int, int, str, tuple[str, ...]]]:
+    """`<...>` 内側スライスから `::` パスを元テキスト座標と最外郭開始位置付きで再帰抽出する。"""
     if angle_end - angle_start <= 2:
         return []
     return _scan_rust_paths_with_positions(
         text[angle_start + 1 : angle_end - 1],
         base_offset=base_offset + angle_start + 1,
+        outer_start=outer_start,
     )
 
 
 def _scan_brace_inner_angle_paths(
     inner: str,
     inner_base_offset: int,
-) -> list[tuple[int, str, tuple[str, ...]]]:
+    outer_start: int | None = None,
+) -> list[tuple[int, int, str, tuple[str, ...]]]:
     """波括弧グループ `{...}` 内側に含まれるジェネリクス `<...>` 内の `::` パスを抽出する。"""
-    nested: list[tuple[int, str, tuple[str, ...]]] = []
+    nested: list[tuple[int, int, str, tuple[str, ...]]] = []
     n = len(inner)
     p = 0
     while p < n:
@@ -799,7 +802,9 @@ def _scan_brace_inner_angle_paths(
             end_angle = _match_rust_angle_bracket(inner, p)
             if end_angle is not None and "\n" not in inner[p:end_angle]:
                 nested.extend(
-                    _scan_angle_interior_paths(inner, p, end_angle, inner_base_offset)
+                    _scan_angle_interior_paths(
+                        inner, p, end_angle, inner_base_offset, outer_start=outer_start
+                    )
                 )
                 p = end_angle
                 continue
@@ -810,9 +815,13 @@ def _scan_brace_inner_angle_paths(
 def _scan_rust_paths_with_positions(
     text: str,
     base_offset: int = 0,
-) -> list[tuple[int, str, tuple[str, ...]]]:
-    """テキストから `::` パス（ジェネリクス・ターボフィッシュ・波括弧展開・`*`・`<...>` 内再帰対応）を抽出する。"""
-    found: list[tuple[int, str, tuple[str, ...]]] = []
+    outer_start: int | None = None,
+) -> list[tuple[int, int, str, tuple[str, ...]]]:
+    """テキストから `::` パス（ジェネリクス・ターボフィッシュ・波括弧展開・`*`・`<...>` 内再帰対応）を抽出する。
+
+    戻り値の各タプルは `(start, effective_outer_start, raw, segments)`。
+    """
+    found: list[tuple[int, int, str, tuple[str, ...]]] = []
     n = len(text)
     pos = 0
     while pos < n:
@@ -830,12 +839,14 @@ def _scan_rust_paths_with_positions(
             continue
 
         start = pos
+        abs_start = base_offset + start
+        eff_outer = outer_start if outer_start is not None else abs_start
         segs = [m.group(1)]
         cur = m.end()
         advance_to = cur
         has_path_sep = False
         brace_expanded = False
-        nested_found: list[tuple[int, str, tuple[str, ...]]] = []
+        nested_found: list[tuple[int, int, str, tuple[str, ...]]] = []
 
         while cur < n:
             probe = cur
@@ -848,7 +859,9 @@ def _scan_rust_paths_with_positions(
                     and text[end_angle : end_angle + 2] == "::"
                 ):
                     nested_found.extend(
-                        _scan_angle_interior_paths(text, probe, end_angle, base_offset)
+                        _scan_angle_interior_paths(
+                            text, probe, end_angle, base_offset, outer_start=eff_outer
+                        )
                     )
                     probe = end_angle
 
@@ -861,7 +874,9 @@ def _scan_rust_paths_with_positions(
                 end_angle = _match_rust_angle_bracket(text, after_sep)
                 if end_angle is not None and "\n" not in text[after_sep:end_angle]:
                     nested_found.extend(
-                        _scan_angle_interior_paths(text, after_sep, end_angle, base_offset)
+                        _scan_angle_interior_paths(
+                            text, after_sep, end_angle, base_offset, outer_start=eff_outer
+                        )
                     )
                     if text[end_angle : end_angle + 2] == "::":
                         after_sep = end_angle + 2
@@ -888,10 +903,12 @@ def _scan_rust_paths_with_positions(
                                     if tail
                                     else prefix_str
                                 )
-                                found.append((base_offset + start, raw_item, full))
+                                found.append((abs_start, eff_outer, raw_item, full))
                         nested_found.extend(
                             _scan_brace_inner_angle_paths(
-                                inner, base_offset + after_sep + 1
+                                inner,
+                                base_offset + after_sep + 1,
+                                outer_start=eff_outer,
                             )
                         )
                         cur = end_brace
@@ -918,7 +935,7 @@ def _scan_rust_paths_with_positions(
             advance_to = max(advance_to, cur)
 
         if not brace_expanded and has_path_sep and len(segs) >= 2:
-            found.append((base_offset + start, text[start:cur], tuple(segs)))
+            found.append((abs_start, eff_outer, text[start:cur], tuple(segs)))
         if nested_found:
             found.extend(nested_found)
         pos = max(cur, advance_to, pos + 1)
@@ -1032,7 +1049,7 @@ def _extract_file_symbols(
         defined_types.setdefault(name, set()).add("type")
 
     # ソース内に出現する `A::B` / `A::<...>::B` / `A::{B, C}` ペアを収集（マクロ生成メンバー対応）
-    for _, _, segs in _scan_rust_paths_with_positions(text):
+    for _, _, _, segs in _scan_rust_paths_with_positions(text):
         for i in range(len(segs) - 1):
             lhs = segs[i]
             rhs = segs[i + 1]
@@ -1225,11 +1242,19 @@ def _consume_file_symbol_suffix(
     text: str,
     after_sep: int,
     file_path: str,
-) -> tuple[int, list[tuple[str, tuple[str, ...]]], list[tuple[int, str, tuple[str, ...]]]]:
-    """`file.rs::` 直後のシンボル連鎖・波括弧グループ・`<...>` 内再帰パスを解析する。"""
+) -> tuple[
+    int,
+    list[tuple[str, tuple[str, ...]]],
+    list[tuple[int, int, str, tuple[str, ...]]],
+]:
+    """`file.rs::` 直後のシンボル連鎖・ワイルドカード・波括弧グループ・`<...>` 内再帰パスを解析する。"""
     n = len(text)
     if after_sep >= n:
         return after_sep, [], []
+
+    # `file.rs::*`
+    if text[after_sep] == "*":
+        return after_sep + 1, [(f"{file_path}::*", ("*",))], []
 
     # `file.rs::{a, b, Type::member}`
     if text[after_sep] == "{":
@@ -1256,7 +1281,7 @@ def _consume_file_symbol_suffix(
     cur = m1.end()
     mask_end = cur
     brace_items: list[tuple[str, tuple[str, ...]]] = []
-    nested: list[tuple[int, str, tuple[str, ...]]] = []
+    nested: list[tuple[int, int, str, tuple[str, ...]]] = []
 
     while cur < n:
         probe = cur
@@ -1350,14 +1375,18 @@ def extract_rust_invariant_refs(text: str) -> list[RustInvariantRef]:
                     cfg_test=cfg_test,
                 )
             )
-        for nested_start, nested_raw, nested_segs in nested_paths:
+        for nested_start, nested_outer_start, nested_raw, nested_segs in nested_paths:
             refs.append(
                 RustInvariantRef(
                     kind="path",
                     raw=nested_raw,
                     segments=nested_segs,
                     file_path=None,
-                    cfg_test=_is_cfg_test_qualified(text, nested_start),
+                    cfg_test=(
+                        cfg_test
+                        or _is_cfg_test_qualified(text, nested_start)
+                        or _is_cfg_test_qualified(text, nested_outer_start)
+                    ),
                 )
             )
         for idx in range(m.start(), mask_end):
@@ -1367,14 +1396,20 @@ def extract_rust_invariant_refs(text: str) -> list[RustInvariantRef]:
     masked = "".join(chars)
 
     # (b) 波括弧展開 `Prefix::{A, B}` および (c) 通常 `::` パスを抽出
-    for start, raw, segs in _scan_rust_paths_with_positions(masked):
+    for start, outer_start, raw, segs in _scan_rust_paths_with_positions(masked):
         refs.append(
             RustInvariantRef(
                 kind="path",
                 raw=raw,
                 segments=segs,
                 file_path=None,
-                cfg_test=_is_cfg_test_qualified(text, start),
+                cfg_test=(
+                    _is_cfg_test_qualified(text, start)
+                    or (
+                        outer_start != start
+                        and _is_cfg_test_qualified(text, outer_start)
+                    )
+                ),
             )
         )
     return refs
