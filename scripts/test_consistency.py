@@ -1016,6 +1016,313 @@ fn db_bad_01_without_attr() {}
                 "\n".join(msg for _, msg in res.items),
             )
 
+    def test_sc06_invariants_rust_identifiers(self) -> None:
+        """SC06-RS-01..09: C-08 の invariants.json 内 Rust 識別子実在・型メンバー結合検査。"""
+
+        def write_rust_fixture(
+            root: Path,
+            questions: dict[str, object],
+            extra_files: dict[str, str] | None = None,
+        ) -> None:
+            _write_text(
+                root / ".gitignore",
+                ".DS_Store\nnode_modules\n/build\n/target\n/.ffmpeg-cache\n"
+                ".env\n.env.*\n!.env.example\n__pycache__/\n*.py[cod]\n",
+            )
+            _write_text(root / "AGENTS.md", "# AGENTS.md\n\n- 簡潔な規約。\n")
+            _write_text(
+                root / ".devin/skills/sample-skill/SKILL.md",
+                "---\nname: sample-skill\ndescription: サンプル手順\n---\n"
+                "参照: scripts/tool.py\n",
+            )
+            _write_text(root / "scripts/tool.py", "print('ok')\n")
+            _write_text(
+                root / "scripts/README.md",
+                "# scripts/\n\n## スクリプト一覧\n\n"
+                "| スクリプト | 用途 |\n|---|---|\n| `tool.py` | 補助 |\n",
+            )
+            _write_text(
+                root / "crates/demo-crate/src/lib.rs",
+                "pub mod modal;\n"
+                "pub mod ffmpeg;\n"
+                "pub mod window;\n"
+                "pub mod worker;\n"
+                "\n"
+                "macro_rules! define_macro_enum {\n"
+                "    () => { pub enum MacroEnum { Generated } };\n"
+                "}\n"
+                "define_macro_enum!();\n"
+                "pub fn use_macro_enum() -> MacroEnum { MacroEnum::Generated }\n"
+                "\n"
+                "#[derive(Default)]\n"
+                "pub struct Player { pub volume: u8 }\n"
+                "pub type PlayerAlias = Player;\n"
+                "impl Player {\n"
+                "    pub fn flush_pending_drag(&mut self) {}\n"
+                "}\n"
+                "#[cfg(test)]\n"
+                "impl Player {\n"
+                "    pub fn test_only_helper() {}\n"
+                "}\n"
+                "#[cfg(all(test, windows))]\n"
+                "impl Player {\n"
+                "    pub fn win_test_helper() {}\n"
+                "}\n"
+                "\n"
+                "pub struct OtherService;\n"
+                "pub trait AssocHolder { type Player; }\n"
+                "impl AssocHolder for OtherService { type Player = (); }\n"
+                "impl OtherService {\n"
+                "    pub fn other_only_method() {}\n"
+                "}\n"
+                "\n"
+                "pub enum PlayState { Playing, Paused }\n"
+                "\n"
+                "pub struct Wrapper<T>(pub T);\n"
+                "impl<T> Wrapper<T> {\n"
+                "    pub fn unwrap_inner(self) -> T { self.0 }\n"
+                "}\n",
+            )
+            _write_text(
+                root / "crates/demo-crate/src/modal.rs",
+                "pub fn modal_overlay_closable() -> bool { true }\n"
+                "#[cfg(test)]\n"
+                "fn test_only_modal_fn() {}\n",
+            )
+            _write_text(
+                root / "crates/demo-crate/src/ffmpeg/mod.rs",
+                "pub fn probe_stream() {}\n",
+            )
+            _write_text(
+                root / "crates/demo-crate/src/worker.rs",
+                "pub fn run_job() {}\n",
+            )
+            _write_text(
+                root / "crates/demo-crate/src/worker_tests.rs",
+                "pub struct WorkerTestHarness;\n"
+                "impl WorkerTestHarness { pub fn run() {} }\n",
+            )
+            _write_text(
+                root / "crates/demo-crate/src/window/mod.rs",
+                "pub struct WindowHost;\n",
+            )
+            _write_text(
+                root / "crates/demo-crate/src/window/tests.rs",
+                "pub struct WindowTestFixture;\n"
+                "impl WindowTestFixture { pub fn build() {} }\n",
+            )
+            _write_text(
+                root / "crates/demo-crate/tests/integration.rs",
+                "pub struct IntegrationCtx;\n"
+                "impl IntegrationCtx { pub fn start() {} }\n",
+            )
+            _write_text(
+                root / "crates/demo-crate/mpv/wheel.lua",
+                "local x = 1\n",
+            )
+            if extra_files:
+                for rel, body in extra_files.items():
+                    _write_text(root / rel, body)
+            _write_text(
+                root / ".agents/invariants.json",
+                json.dumps({"questions": questions}) + "\n",
+            )
+
+        def make_q(
+            instructions: str,
+            path_globs: list[str] | None = None,
+            true_desc: str = "Violation introduced.",
+            false_desc: str = "No violation introduced.",
+        ) -> dict[str, object]:
+            return {
+                "instructions": instructions,
+                "criteria": {
+                    "true_description": true_desc,
+                    "false_description": false_desc,
+                },
+                "threshold": 0.7,
+                "warn_threshold": 0.4,
+                "path_globs": path_globs or ["crates/demo-crate/src/**/*.rs"],
+            }
+
+        # SC06-RS-01: 正常系（型メソッド・列挙・ジェネリクス・ターボフィッシュ・波括弧・ワイルドカード・
+        # マクロ生成ペア・derive メソッド・file.rs::symbol・標準/外部許可・末尾ターボフィッシュ非誤抽出）
+        with self.subTest(case="SC06-RS-01_valid_rust_refs"):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                write_rust_fixture(
+                    root,
+                    {
+                        "rust_valid_rule": make_q(
+                            "Verify Player::flush_pending_drag, Player::default, PlayerAlias::other_only_method, "
+                            "PlayState::{Playing, Paused}, PlayState::*, MacroEnum::Generated, "
+                            "Wrapper<u32>::unwrap_inner, Wrapper::<u32>::unwrap_inner, "
+                            "crate::worker::run_job, demo_crate::ffmpeg::probe_stream, "
+                            "modal.rs::modal_overlay_closable, items.collect::<Vec<_>>(), "
+                            "std::sync::Arc::new, AtomicBool::new, Ordering::SeqCst, "
+                            "Duration::from_secs, tracing::warn!, gpui::Window::new, MouseButton::Right."
+                        )
+                    },
+                )
+                res = cdc.check_dev_assets_and_invariants(root)
+                self.assertEqual(res.worst(), cdc.OK, res.items)
+                self.assertIn("Rust 1 件", "\n".join(msg for _, msg in res.items))
+
+        # SC06-RS-02..09: 異常系ケース群（expected_msgs は全件一致を検証）
+        negative_cases: tuple[
+            tuple[str, dict[str, object], dict[str, str] | None, tuple[str, ...]], ...
+        ] = (
+            (
+                "SC06-RS-02_nonexistent_type_and_mod",
+                {"q": make_q("Must call GhostType::nonexistent and crate::missing_mod::func.")},
+                None,
+                (
+                    "未定義セグメント `GhostType`, `nonexistent`",
+                    "未定義セグメント `missing_mod`, `func`",
+                ),
+            ),
+            (
+                "SC06-RS-03_rename_drift",
+                {"q": make_q("Keep Player::old_poll_drag intact.")},
+                None,
+                ("未定義セグメント `old_poll_drag`",),
+            ),
+            (
+                "SC06-RS-04_wrong_type_member_binding",
+                {"q": make_q("Must invoke Player::other_only_method.")},
+                None,
+                ("型 `Player` にメンバー `other_only_method` が存在しない",),
+            ),
+            (
+                "SC06-RS-05a_internal_type_overrides_external_allowlist",
+                {"q": make_q("Check Render::missing_internal_fn.")},
+                {"crates/demo-crate/src/render_local.rs": "pub struct Render;\nimpl Render { pub fn draw() {} }\n"},
+                ("未定義セグメント `missing_internal_fn`",),
+            ),
+            (
+                "SC06-RS-05b_ffmpeg_not_in_allowlist",
+                {"q": make_q("Check ffmpeg::nonexistent_probe.")},
+                None,
+                ("未定義セグメント `nonexistent_probe`",),
+            ),
+            (
+                "SC06-RS-06a_unqualified_cfg_test_method_rejected",
+                {"q": make_q("Check Player::test_only_helper in prod code.")},
+                None,
+                ("未定義セグメント `test_only_helper`",),
+            ),
+            (
+                "SC06-RS-06b_unqualified_tests_rs_rejected",
+                {"q": make_q("Check WindowTestFixture::build in prod code.")},
+                None,
+                ("未定義セグメント `WindowTestFixture`, `build`",),
+            ),
+            (
+                "SC06-RS-06c_unqualified_suffix_tests_rs_rejected",
+                {"q": make_q("Check WorkerTestHarness::run in prod code.")},
+                None,
+                ("未定義セグメント `WorkerTestHarness`, `run`",),
+            ),
+            (
+                "SC06-RS-06d_unqualified_tests_dir_rejected",
+                {"q": make_q("Check IntegrationCtx::start in prod code.")},
+                None,
+                ("未定義セグメント `IntegrationCtx`, `start`",),
+            ),
+            (
+                "SC06-RS-06e_exclusion_boilerplate_does_not_grant_cfg_test",
+                {
+                    "q": make_q(
+                        "Test-only code (#[cfg(test)], tests/*) is out of scope; "
+                        "Player::test_only_helper must still be verified against prod."
+                    )
+                },
+                None,
+                ("未定義セグメント `test_only_helper`",),
+            ),
+            (
+                "SC06-RS-07a_file_symbol_missing_file",
+                {"q": make_q("Check missing.rs::modal_overlay_closable.")},
+                None,
+                ("ファイル `missing.rs` が crates/ 配下に存在しない",),
+            ),
+            (
+                "SC06-RS-07b_file_symbol_missing_symbol",
+                {"q": make_q("Check modal.rs::missing_symbol.")},
+                None,
+                ("シンボル `missing_symbol` が対象ファイルに存在しない",),
+            ),
+            (
+                "SC06-RS-07c_file_symbol_unqualified_cfg_test_rejected",
+                {"q": make_q("Check modal.rs::test_only_modal_fn.")},
+                None,
+                ("シンボル `test_only_modal_fn` が対象ファイルに存在しない",),
+            ),
+            (
+                "SC06-RS-09a_generics_member_error",
+                {"q": make_q("Check Wrapper<u32>::ghost_method.")},
+                None,
+                ("未定義セグメント `ghost_method`",),
+            ),
+            (
+                "SC06-RS-09b_turbofish_member_error",
+                {"q": make_q("Check Wrapper::<u32>::ghost_method.")},
+                None,
+                ("未定義セグメント `ghost_method`",),
+            ),
+            (
+                "SC06-RS-09c_brace_expansion_member_error",
+                {"q": make_q("Check PlayState::{Playing, GhostVariant}.")},
+                None,
+                ("未定義セグメント `GhostVariant`",),
+            ),
+        )
+        for case_name, questions, extra_files, expected_msgs in negative_cases:
+            with self.subTest(case=case_name):
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    write_rust_fixture(root, questions, extra_files)
+                    res = cdc.check_dev_assets_and_invariants(root)
+                    self.assertEqual(res.worst(), cdc.ERROR, res.items)
+                    joined = "\n".join(msg for _, msg in res.items)
+                    for expected_msg in expected_msgs:
+                        self.assertIn(expected_msg, joined)
+
+        # SC06-RS-06f: `#[cfg(test)]` 直接修飾 3 パターン + `file.rs::symbol` テスト修飾は OK
+        with self.subTest(case="SC06-RS-06f_cfg_test_qualified_patterns_ok"):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                write_rust_fixture(
+                    root,
+                    {
+                        "cfg_test_ok": make_q(
+                            "Allow #[cfg(test)] Player::test_only_helper, "
+                            "#[cfg(all(test, windows))] Player::win_test_helper, "
+                            "#[cfg(test)] helpers Player::test_only_helper / WindowTestFixture::build "
+                            "and WorkerTestHarness::run, "
+                            "and #[cfg(test)] modal.rs::test_only_modal_fn."
+                        )
+                    },
+                )
+                res = cdc.check_dev_assets_and_invariants(root)
+                self.assertEqual(res.worst(), cdc.OK, res.items)
+
+        # SC06-RS-08: `crates/` 配下でも `.rs` に一致しないエントリ（例: Lua）は検査対象外
+        with self.subTest(case="SC06-RS-08_non_rs_under_crates_skipped"):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                write_rust_fixture(
+                    root,
+                    {
+                        "lua_rule": make_q(
+                            "Ignore FakeLuaNamespace::nonexistent_fn in Lua rules.",
+                            path_globs=["crates/demo-crate/mpv/wheel.lua"],
+                        )
+                    },
+                )
+                res = cdc.check_dev_assets_and_invariants(root)
+                self.assertEqual(res.worst(), cdc.OK, res.items)
+
     def test_sc06_dev_assets_edge_positive_and_decode_error(self) -> None:
         def write_valid_fixture(root: Path) -> None:
             _write_text(
