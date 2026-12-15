@@ -2576,3 +2576,122 @@ async fn issue_454_mute_observed_property_apply_and_control_sync() {
     drop(push_tx);
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn i474_p4_02_event_pump_routes_log_messages_exclusively_and_preserves_runtime_diag_on_post_load_error(
+) {
+    let (ipc, ev_rx, _received, push_tx, server_handle) =
+        spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+    let player =
+        super::MpvPlayer::new_for_ipc_test(super::PlayerBackend::YtbPlayer, ipc, ev_rx, None, None)
+            .await;
+    let mut ended_rx = player.subscribe_ended();
+
+    // 1. ロード中（loading_age().is_some()）の log-message は ytdl_errors のみへ振り分けられる
+    player.arm_load("https://www.youtube.com/watch?v=VID_A", json!({}));
+    push_tx
+        .send(
+            json!({
+                "event": "log-message",
+                "prefix": "ytdl_hook",
+                "level": "error",
+                "text": "ERROR: initial load warning\n"
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    // file-loaded 到達で loading 終了・runtime_errors クリア
+    push_tx
+        .send(json!({"event": "file-loaded"}).to_string())
+        .await
+        .unwrap();
+
+    // file-loaded の反映（loading_age().is_none()）を待機する
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while player.loading_age().is_some() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("file-loaded should clear loading_since");
+    assert_eq!(
+        crate::util::lock(&player.ytdl_errors).snapshot(),
+        vec!["ERROR: initial load warning".to_string()]
+    );
+    assert!(
+        crate::util::lock(&player.runtime_errors)
+            .snapshot()
+            .is_empty(),
+        "loading 中の log-message は runtime_errors へ混入してはならない"
+    );
+
+    // 2. file-loaded 後の log-message は runtime_errors のみへ入り、コロン表記メタデータが保持される
+    let fake_sig = ["SIG", "PUMP", "321"].concat();
+    push_tx
+        .send(
+            json!({
+                "event": "log-message",
+                "prefix": "ytb_player",
+                "level": "error",
+                "text": format!(
+                    "ERROR: playback failed (source: video, stage: decode, pos: 45.6s): [backend: d3d11va-zero-copy, hwdec: d3d11va, output_started: true] open https://rr1.googlevideo.com/videoplayback?sig={fake_sig}\n"
+                )
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    push_tx
+        .send(
+            json!({
+                "event": "log-message",
+                "prefix": "ytdl_hook",
+                "level": "error",
+                "text": "ERROR: post-load retry failed\n"
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    push_tx
+        .send(json!({"event": "end-file", "reason": "error"}).to_string())
+        .await
+        .unwrap();
+
+    // 3. FR-95 契約どおり EndedSignal::plain("error") が送出される
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(2), ended_rx.recv())
+        .await
+        .expect("end-file should arrive")
+        .expect("ended signal");
+    assert_eq!(ended.reason, "error");
+    assert!(ended.error_kind.is_none());
+    assert!(ended.error_detail.is_none());
+
+    // 4. runtime_errors にコロン表記診断行が保持され、ytdl_errors には混入していない
+    let runtime_lines = crate::util::lock(&player.runtime_errors).snapshot();
+    assert_eq!(runtime_lines.len(), 2);
+    assert!(runtime_lines[0].contains("source: video, stage: decode, pos: 45.6s"));
+    assert!(runtime_lines[0]
+        .contains("[backend: d3d11va-zero-copy, hwdec: d3d11va, output_started: true]"));
+    assert!(!runtime_lines[0].contains(&fake_sig));
+    assert_eq!(
+        runtime_lines[1],
+        "[ytdl_hook] ERROR: post-load retry failed"
+    );
+    assert_eq!(
+        crate::util::lock(&player.ytdl_errors).snapshot(),
+        vec!["ERROR: initial load warning".to_string()],
+        "file-loaded 後の ytdl_hook 行は ytdl_errors へ混入してはならない"
+    );
+
+    // 5. 次回 arm_load で runtime_errors がクリアされる
+    player.arm_load("https://www.youtube.com/watch?v=VID_B", json!({}));
+    assert!(crate::util::lock(&player.runtime_errors)
+        .snapshot()
+        .is_empty());
+
+    player.abort_pump().await;
+    drop(push_tx);
+    server_handle.abort();
+}

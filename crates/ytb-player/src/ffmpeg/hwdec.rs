@@ -519,7 +519,6 @@ pub(super) fn open_video_decoder(
         match open_hardware_decoder(parameters.clone(), backend) {
             Ok(decoder) => {
                 tracing::info!(backend = backend.name(), "hwdec-copy backend enabled");
-                eprintln!("hwdec-copy backend enabled: {}", backend.name());
                 return Ok((decoder, true));
             }
             Err(error) => {
@@ -528,17 +527,11 @@ pub(super) fn open_video_decoder(
                     error = %error,
                     "hwdec-copy backend disabled after initialization failure; falling back"
                 );
-                eprintln!(
-                    "hwdec-copy backend disabled after initialization failure: {}: {}",
-                    backend.name(),
-                    error
-                );
             }
         }
     }
     if mode == HwDecodeMode::ZeroCopyExperimental {
         tracing::warn!("zero-copy hwdec is a separate experiment; using software decode");
-        eprintln!("zero-copy hwdec is a separate experiment; using software decode");
     } else if mode == HwDecodeMode::No {
         tracing::info!("hwdec disabled by configuration; using software decode");
     } else {

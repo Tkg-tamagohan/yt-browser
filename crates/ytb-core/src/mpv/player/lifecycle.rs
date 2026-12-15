@@ -2,7 +2,7 @@
 use super::state::{ArmedQueue, FullscreenTrackState, LoadRetryState, SponsorState};
 use super::{observed_properties_for_backend, EventPumpFn, LoadMeasureKind, MpvPlayer, QUIT_GRACE};
 use crate::model::{PlayStatus, PlayerState};
-use crate::mpv::error_diag::YtdlErrorBuffer;
+use crate::mpv::error_diag::{RuntimeErrorLogBuffer, YtdlErrorBuffer};
 use crate::mpv::player_args::{
     log_file_path, mpv_args, parse_sid, prepare_mpv_log_file, SpawnOptions,
 };
@@ -152,6 +152,7 @@ impl MpvPlayer {
             file_loaded_tx,
             load_retry: Mutex::new(LoadRetryState::default()),
             ytdl_errors: Mutex::new(YtdlErrorBuffer::default()),
+            runtime_errors: Mutex::new(RuntimeErrorLogBuffer::default()),
             ytdl_signal_tx,
             ytdl_verbose_enabled: AtomicBool::new(false),
             load_gen: AtomicU64::new(0),
@@ -318,6 +319,7 @@ impl MpvPlayer {
         // file-loaded へ達する前に wedge しても「回復済み」と誤判定されて
         // 再起動カウンタが毎回リセットされるため、ここで消す
         self.terminal.reset();
+        lock(&self.runtime_errors).clear();
         self.current_file_loaded.store(false, Ordering::Release);
         self.eof_reached.store(false, Ordering::Release);
         *lock(&self.applied_ytdl_format) = opts.ytdl_format.clone();
@@ -451,6 +453,7 @@ impl MpvPlayer {
             file_loaded_tx,
             load_retry: Mutex::new(LoadRetryState::default()),
             ytdl_errors: Mutex::new(YtdlErrorBuffer::default()),
+            runtime_errors: Mutex::new(RuntimeErrorLogBuffer::default()),
             ytdl_signal_tx,
             ytdl_verbose_enabled: AtomicBool::new(false),
             load_gen: AtomicU64::new(0),

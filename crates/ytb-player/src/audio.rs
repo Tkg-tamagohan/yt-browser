@@ -10,7 +10,7 @@ use cpal::{FromSample, Sample, SampleFormat, SizedSample};
 use crate::clock::AudioClock;
 use crate::error::YtbError;
 use crate::model::{
-    AudioSpec, AudioTrack, OutputSampleFormat, PlaybackControl, StreamingPcmBuffer,
+    AudioSpec, AudioTrack, OutputSampleFormat, PlaybackControl, StreamFailure, StreamingPcmBuffer,
 };
 
 /// 音声トラック、消費クロック、制御状態をまとめた再生単位。
@@ -178,6 +178,10 @@ impl PlaybackShared {
 
     pub fn stream_error(&self) -> Option<String> {
         self.stream.as_ref().and_then(|stream| stream.error())
+    }
+
+    pub fn stream_failure(&self) -> Option<StreamFailure> {
+        self.stream.as_ref().and_then(|stream| stream.failure())
     }
 
     pub fn is_eof(&self) -> bool {

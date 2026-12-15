@@ -7,6 +7,7 @@ use serde_json::Value;
 use crate::audio::{AudioSinkHandle, PlaybackShared};
 use crate::decode::StreamingAudioDecodeHandle;
 use crate::demux::DEFAULT_DEMUXER_MAX_BYTES;
+use crate::error::redact_manifest_error_text;
 use crate::ffmpeg::VideoPlaybackHandle;
 #[cfg(test)]
 use crate::model::AudioTrack;
@@ -18,11 +19,11 @@ use crate::ytdl::{YtdlDiagnostic, YtdlOptions};
 use super::ipc_dispatch::manifest_failure_diagnostics;
 use super::media_load::{
     load_media_target_with_diagnostics, load_stream_manifest_with_options,
-    wait_shared_zero_copy_device,
+    should_resolve_with_ytdl, wait_shared_zero_copy_device,
 };
 use super::{
-    fallback_position, paused_for_cache, video_eof_reached, LoadedMedia, ObservableProperty,
-    PlayerSession, SessionEvent, SidSelection,
+    fallback_position, paused_for_cache, video_eof_reached, ActiveStreamFailure, LoadedMedia,
+    ObservableProperty, PlayerSession, SessionEvent, SidSelection,
 };
 
 impl PlayerSession {
@@ -316,6 +317,7 @@ impl PlayerSession {
                 .map(|video| video.shared().pixel_format());
             core.fallback_base = effective_start;
             core.fallback_started = Instant::now();
+            core.retry_origin_failure = None;
         }
         self.window_link.set_playback(
             video_shared.clone(),
@@ -390,8 +392,34 @@ impl PlayerSession {
         if !self.is_current_generation(generation) {
             return;
         }
-        tracing::warn!(%error, "loadfile に失敗");
-        let mut events = self.ytdl_log_events(diagnostics);
+        let retry_origin = {
+            let mut core = self.core.lock().expect("session core poisoned");
+            if core.generation != generation {
+                return;
+            }
+            core.retry_origin_failure.take()
+        };
+        let sanitized_error = redact_manifest_error_text(&error);
+        let mut events = Vec::new();
+        if let Some(origin) = retry_origin {
+            let origin_line = origin.format_log_line();
+            let retry_line = format!(
+                "ERROR: stream retry failed (source: {}, stage: load): {sanitized_error}",
+                origin.source
+            );
+            tracing::warn!(
+                source = origin.source,
+                origin_stage = origin.stage.as_str(),
+                origin_pos = origin.position,
+                origin_detail = %origin_line,
+                retry_error = %sanitized_error,
+                "再生途中ストリームの再解決ロードに失敗"
+            );
+            events.extend(self.runtime_error_log_events(&[origin_line, retry_line]));
+        } else {
+            tracing::warn!(error = %sanitized_error, "loadfile に失敗");
+        }
+        events.extend(self.ytdl_log_events(diagnostics));
         events.push(SessionEvent::Broadcast(end_file_event("error")));
         self.emit_events(events);
         let has_active_media = {
@@ -825,6 +853,7 @@ impl PlayerSession {
                     }
                 }
             }
+            core.retry_origin_failure = None;
             if clear_subtitles {
                 core.subtitles.clear();
                 if !is_initial_load {
@@ -972,24 +1001,81 @@ impl PlayerSession {
         position: f64,
         generation: u64,
         resume_paused: bool,
+        failure: ActiveStreamFailure,
     ) {
-        let Some((_, generation)) =
-            self.stop_current_playback_matching(true, Some(generation), None, true)
+        let operation = self
+            .playback_operation
+            .lock()
+            .expect("playback operation poisoned");
+        let effective_url = {
+            let mut core = self.core.lock().expect("session core poisoned");
+            if core.generation != generation {
+                return;
+            }
+            let can_retry = !core.stream_retry_used
+                && core.source_url.as_ref().is_some_and(|source| {
+                    should_resolve_with_ytdl(source, self.ytdl_options.enabled)
+                });
+            if !can_retry {
+                drop(core);
+                self.fail_active_stream_locked(generation, failure);
+                return;
+            }
+            core.stream_retry_used = true;
+            core.source_url.clone().unwrap_or(url)
+        };
+        let Some((_, next_generation)) =
+            self.stop_current_playback_locked(true, Some(generation), None, true, false)
         else {
             return;
         };
-        tracing::warn!("再生中のストリームが 403 を返したため現在位置から 1 回だけ再解決する");
-        self.spawn_load(generation, url, position, resume_paused);
+        // `stop_current_playback_locked` は他経路での残留を防ぐため常に `retry_origin_failure` を
+        // クリアする。同一 `playback_operation` ロック配下のここで再設定して再解決失敗へ引き継ぐ。
+        self.core
+            .lock()
+            .expect("session core poisoned")
+            .retry_origin_failure = Some(failure.clone());
+        tracing::warn!(
+            source = failure.source,
+            stage = failure.stage.as_str(),
+            pos = failure.position,
+            resume_pos = position,
+            detail = %failure.format_log_line(),
+            "再生中のストリームエラーのため 1 回だけ再解決を試行する"
+        );
+        // `spawn_load` も `playback_operation` を取得するため、デッドロック防止のためここで解放する。
+        drop(operation);
+        self.spawn_load(next_generation, effective_url, position, resume_paused);
     }
 
-    pub(super) fn fail_active_stream(self: &Arc<Self>, generation: u64) {
-        let _ = self.stop_current_playback_matching_with_events(
-            true,
-            Some(generation),
-            None,
-            false,
-            |_| vec![SessionEvent::Broadcast(end_file_event("error"))],
+    pub(super) fn fail_active_stream(
+        self: &Arc<Self>,
+        generation: u64,
+        failure: ActiveStreamFailure,
+    ) {
+        let _operation = self
+            .playback_operation
+            .lock()
+            .expect("playback operation poisoned");
+        self.fail_active_stream_locked(generation, failure);
+    }
+
+    fn fail_active_stream_locked(&self, generation: u64, failure: ActiveStreamFailure) {
+        let Some(_) = self.stop_current_playback_locked(true, Some(generation), None, false, false)
+        else {
+            return;
+        };
+        let log_line = failure.format_log_line();
+        tracing::warn!(
+            source = failure.source,
+            stage = failure.stage.as_str(),
+            pos = failure.position,
+            detail = %log_line,
+            "再生中のストリームが失敗したため再生を終了する"
         );
+        let mut events = self.runtime_error_log_events(&[log_line]);
+        events.push(SessionEvent::Broadcast(end_file_event("error")));
+        self.emit_events(events);
     }
 }
 

@@ -12,7 +12,7 @@ use crate::demux::{
     DemuxEvent, DemuxPacketStream, DemuxStreamInfo, LivePtsAnchor, PreparedLiveJump,
     SharedPacketDemuxer, DEFAULT_DEMUXER_MAX_BYTES,
 };
-use crate::error::YtbError;
+use crate::error::{redact_manifest_error_text, YtbError};
 use crate::model::{AudioSpec, MediaInput, StreamingPcmBuffer};
 
 const STREAMING_PCM_CAPACITY_SECONDS: f64 = 2.0;
@@ -771,9 +771,9 @@ fn join_streaming_decode_task_with_timeout(task: StreamingDecodeTask, timeout: D
     if task.finished.recv_timeout(timeout).is_ok() {
         let _ = task.join.join();
     } else {
-        eprintln!(
-            "audio decoder thread did not stop within {:?}; detaching worker thread",
-            timeout
+        tracing::warn!(
+            ?timeout,
+            "audio decoder thread did not stop within timeout; detaching worker thread"
         );
     }
 }
@@ -969,7 +969,13 @@ fn run_streaming_audio_decoder(
         };
         if let Err(error) = result {
             if !cancel.load(Ordering::Acquire) {
-                buffer.set_error(error.to_string());
+                let sanitized = redact_manifest_error_text(&error.to_string());
+                tracing::warn!(
+                    stage = "decode",
+                    error = %sanitized,
+                    "audio streaming decoder failed"
+                );
+                buffer.set_decode_error(sanitized);
             }
         }
     }

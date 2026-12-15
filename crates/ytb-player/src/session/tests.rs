@@ -3433,3 +3433,535 @@ fn issue_454_mute_property_and_window_input_events_sync_snapshot_and_observers()
 
     session.stop_current_playback(true);
 }
+
+#[test]
+fn i474_p3_01_non_403_demux_error_retries_once_without_preconsuming_in_step_position_notifier() {
+    let session = PlayerSession::new_with_ytdl(
+        Arc::new(NullAudioSink::default()),
+        true,
+        100.0,
+        1.0,
+        "auto".to_string(),
+        YtdlOptions {
+            enabled: true,
+            ..YtdlOptions::default()
+        },
+    );
+    let buffer = Arc::new(crate::model::StreamingPcmBuffer::new(
+        crate::model::AudioSpec::null_default(),
+        1.0,
+    ));
+    let track = AudioTrack {
+        spec: crate::model::AudioSpec::null_default(),
+        samples: Vec::new(),
+        duration: 120.0,
+        title: "stream".to_string(),
+    };
+    let playback = PlaybackShared::new_streaming(
+        track,
+        PlaybackControl::new(false, 100.0),
+        42.5,
+        Arc::clone(&buffer),
+    );
+    {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.source_url = Some("https://www.youtube.com/watch?v=test474".to_string());
+        core.playback = Some(playback);
+        core.duration = Some(120.0);
+        core.stream_retry_used = false;
+    }
+
+    // 非 403 の Demux エラーでも 1 回目の再解決対象となる
+    buffer.set_error("connection reset by peer".to_string());
+    match session.step_position_notifier() {
+        Some(PositionNotifierAction::RetryFailedStream {
+            url,
+            position,
+            failure,
+            ..
+        }) => {
+            assert_eq!(url, "https://www.youtube.com/watch?v=test474");
+            assert!((position - 42.5).abs() < 0.1);
+            assert_eq!(failure.source, "audio");
+            assert_eq!(failure.stage, StreamErrorStage::Demux);
+        }
+        other => panic!("expected RetryFailedStream, got {}", other.is_some()),
+    }
+    // step_position_notifier は stream_retry_used を先行消費しない
+    assert!(
+        !session
+            .core
+            .lock()
+            .expect("session core poisoned")
+            .stream_retry_used,
+        "step_position_notifier must not pre-consume stream_retry_used"
+    );
+
+    // ライブ配信中の RetryFailedStream は position = 0.0 を渡す
+    {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.is_live = true;
+    }
+    match session.step_position_notifier() {
+        Some(PositionNotifierAction::RetryFailedStream { position, .. }) => {
+            assert_eq!(position, 0.0);
+        }
+        _ => panic!("expected RetryFailedStream with position=0.0 for live"),
+    }
+
+    // stream_retry_used == true のときは FailActiveStream へ進む
+    {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.stream_retry_used = true;
+    }
+    match session.step_position_notifier() {
+        Some(PositionNotifierAction::FailActiveStream { failure, .. }) => {
+            assert_eq!(failure.source, "audio");
+            assert_eq!(failure.stage, StreamErrorStage::Demux);
+        }
+        _ => panic!("expected FailActiveStream when stream_retry_used is true"),
+    }
+}
+
+#[test]
+fn i474_p3_02_decode_stage_error_fails_immediately_without_retry_and_emits_redacted_colon_log() {
+    let dir = std::env::temp_dir().join(format!("ytb-i474-p3-02-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let clip = dir.join("clip.mkv");
+    generate_av_video(&clip);
+
+    let session = PlayerSession::new_with_ytdl(
+        Arc::new(NullAudioSink::default()),
+        true,
+        100.0,
+        1.0,
+        "auto".to_string(),
+        YtdlOptions {
+            enabled: true,
+            ..YtdlOptions::default()
+        },
+    );
+    let mut events = session.subscribe();
+    let _ = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![
+                Value::String("request_log_messages".to_string()),
+                Value::String("error".to_string()),
+            ],
+            request_id: Some(1),
+        },
+    );
+
+    let buffer = Arc::new(crate::model::StreamingPcmBuffer::new(
+        crate::model::AudioSpec::null_default(),
+        1.0,
+    ));
+    let track = AudioTrack {
+        spec: crate::model::AudioSpec::null_default(),
+        samples: Vec::new(),
+        duration: 60.0,
+        title: "decode-test".to_string(),
+    };
+    let playback = PlaybackShared::new_streaming(
+        track,
+        PlaybackControl::new(false, 100.0),
+        12.3,
+        Arc::clone(&buffer),
+    );
+    let video = Arc::new(
+        crate::ffmpeg::VideoPlaybackHandle::start(&clip, 0.0).expect("start local video handle"),
+    );
+    let video_shared = video.shared();
+    {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.source_url = Some("https://www.youtube.com/watch?v=decode474".to_string());
+        core.playback = Some(playback);
+        core.video = Some(video);
+        core.duration = Some(60.0);
+        core.stream_retry_used = false;
+    }
+
+    // 1. audio+video 両方 Decode の場合は再解決せず即 FailActiveStream（source: audio+video）
+    let fake_sig = ["SIG", "DECODE", "777"].concat();
+    buffer.set_decode_error(format!(
+        "pcm failed https://rr1.googlevideo.com/videoplayback?sig={fake_sig}"
+    ));
+    video_shared.set_decode_error_for_test(
+        "[backend: d3d11va-zero-copy, hwdec: d3d11va, output_started: true] surface lost"
+            .to_string(),
+    );
+    match session.step_position_notifier() {
+        Some(PositionNotifierAction::FailActiveStream {
+            generation,
+            failure,
+        }) => {
+            assert_eq!(failure.source, "audio+video");
+            assert_eq!(failure.stage, StreamErrorStage::Decode);
+            assert!(failure.message.starts_with("audio: "));
+            assert!(failure
+                .message
+                .contains("; video: [backend: d3d11va-zero-copy"));
+            session.fail_active_stream(generation, failure);
+        }
+        _ => panic!("expected FailActiveStream for Decode stage"),
+    }
+
+    let mut collected = Vec::new();
+    while let Ok(ev) = events.try_recv() {
+        collected.push(ev);
+    }
+    let log_pos = collected
+        .iter()
+        .position(|ev| {
+            matches!(
+                ev,
+                SessionEvent::Targeted { client_id: 1, value }
+                    if value.get("event").and_then(Value::as_str) == Some("log-message")
+                        && value.get("prefix").and_then(Value::as_str) == Some("ytb_player")
+            )
+        })
+        .expect("ytb_player log-message must be emitted");
+    let end_pos = collected
+        .iter()
+        .position(|ev| {
+            matches!(
+                ev,
+                SessionEvent::Broadcast(value)
+                    if value.get("event").and_then(Value::as_str) == Some("end-file")
+                        && value.get("reason").and_then(Value::as_str) == Some("error")
+            )
+        })
+        .expect("end-file(error) must be emitted");
+    assert!(
+        log_pos < end_pos,
+        "ytb_player log-message must precede end-file(error)"
+    );
+    let SessionEvent::Targeted { value, .. } = &collected[log_pos] else {
+        unreachable!()
+    };
+    let text = value
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(text.contains("source: audio+video"));
+    assert!(text.contains("stage: decode"));
+    assert!(text.contains("pos: 12.3s"));
+    assert!(text.contains("[backend: d3d11va-zero-copy, hwdec: d3d11va, output_started: true]"));
+    assert!(!text.contains(&fake_sig));
+    assert!(!text.contains("source=") && !text.contains("stage=") && !text.contains("backend="));
+
+    // 2. audio=Demux + video=Decode の同時失敗は Demux 扱いとなり再解決対象になる
+    let buffer2 = Arc::new(crate::model::StreamingPcmBuffer::new(
+        crate::model::AudioSpec::null_default(),
+        1.0,
+    ));
+    let track2 = AudioTrack {
+        spec: crate::model::AudioSpec::null_default(),
+        samples: Vec::new(),
+        duration: 60.0,
+        title: "mixed".to_string(),
+    };
+    let playback2 = PlaybackShared::new_streaming(
+        track2,
+        PlaybackControl::new(false, 100.0),
+        5.0,
+        Arc::clone(&buffer2),
+    );
+    let video2 = Arc::new(
+        crate::ffmpeg::VideoPlaybackHandle::start(&clip, 0.0).expect("start second video handle"),
+    );
+    let video2_shared = video2.shared();
+    {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.source_url = Some("https://www.youtube.com/watch?v=mixed474".to_string());
+        core.playback = Some(playback2);
+        core.video = Some(video2);
+        core.stream_retry_used = false;
+    }
+    buffer2.set_error("demux eof error".to_string());
+    video2_shared.set_decode_error_for_test("secondary decode error".to_string());
+    match session.step_position_notifier() {
+        Some(PositionNotifierAction::RetryFailedStream { failure, .. }) => {
+            assert_eq!(failure.source, "audio+video");
+            assert_eq!(failure.stage, StreamErrorStage::Demux);
+        }
+        _ => panic!("expected RetryFailedStream when one side is Demux"),
+    }
+
+    session.stop_current_playback(true);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn i474_p3_03_retry_failed_stream_does_not_deadlock_on_retry_used_or_missing_source_or_stale_gen() {
+    let session = PlayerSession::new_with_ytdl(
+        Arc::new(NullAudioSink::default()),
+        true,
+        100.0,
+        1.0,
+        "auto".to_string(),
+        YtdlOptions {
+            enabled: true,
+            ..YtdlOptions::default()
+        },
+    );
+    let mut events = session.subscribe();
+    let _ = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![
+                Value::String("request_log_messages".to_string()),
+                Value::String("error".to_string()),
+            ],
+            request_id: Some(1),
+        },
+    );
+
+    let failure = ActiveStreamFailure {
+        source: "video",
+        stage: StreamErrorStage::Demux,
+        position: 20.0,
+        message: "read error".to_string(),
+    };
+
+    // 1. 世代不一致なら何もせず即 return
+    let gen0 = {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.generation = 5;
+        core.source_url = Some("https://www.youtube.com/watch?v=stale".to_string());
+        core.stream_retry_used = false;
+        core.generation
+    };
+    session.retry_failed_stream(
+        "https://www.youtube.com/watch?v=stale".to_string(),
+        20.0,
+        gen0 - 1,
+        false,
+        failure.clone(),
+    );
+    assert!(events.try_recv().is_err());
+
+    // 2. stream_retry_used == true で呼んでもデッドロックせず fail_active_stream_locked へ落ちる
+    {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.stream_retry_used = true;
+    }
+    session.retry_failed_stream(
+        "https://www.youtube.com/watch?v=stale".to_string(),
+        20.0,
+        gen0,
+        false,
+        failure.clone(),
+    );
+    let mut saw_log = false;
+    let mut saw_end = false;
+    while let Ok(ev) = events.try_recv() {
+        match ev {
+            SessionEvent::Targeted { value, .. }
+                if value.get("prefix").and_then(Value::as_str) == Some("ytb_player") =>
+            {
+                saw_log = true;
+            }
+            SessionEvent::Broadcast(value)
+                if value.get("event").and_then(Value::as_str) == Some("end-file")
+                    && value.get("reason").and_then(Value::as_str) == Some("error") =>
+            {
+                saw_end = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_log && saw_end);
+
+    // 3. source_url 消失時もデッドロックせず fail_active_stream_locked へ落ちる
+    let gen1 = {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.source_url = None;
+        core.stream_retry_used = false;
+        core.generation
+    };
+    session.retry_failed_stream(
+        "https://www.youtube.com/watch?v=gone".to_string(),
+        20.0,
+        gen1,
+        false,
+        failure,
+    );
+    let mut saw_log2 = false;
+    let mut saw_end2 = false;
+    while let Ok(ev) = events.try_recv() {
+        match ev {
+            SessionEvent::Targeted { value, .. }
+                if value.get("prefix").and_then(Value::as_str) == Some("ytb_player") =>
+            {
+                saw_log2 = true;
+            }
+            SessionEvent::Broadcast(value)
+                if value.get("event").and_then(Value::as_str) == Some("end-file")
+                    && value.get("reason").and_then(Value::as_str) == Some("error") =>
+            {
+                saw_end2 = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_log2 && saw_end2);
+}
+
+#[test]
+fn i474_p3_04_fail_load_emits_two_runtime_log_lines_for_retry_and_explicit_stop_clears_origin() {
+    let session = session();
+    let mut events = session.subscribe();
+    let _ = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![
+                Value::String("request_log_messages".to_string()),
+                Value::String("error".to_string()),
+            ],
+            request_id: Some(1),
+        },
+    );
+
+    let fake_sig = ["SIG", "RETRY", "555"].concat();
+    let gen1 = {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.generation = 10;
+        core.retry_origin_failure = Some(ActiveStreamFailure {
+            source: "video",
+            stage: StreamErrorStage::Demux,
+            position: 98.7,
+            message: format!(
+                "Server returned 403 Forbidden https://rr1.googlevideo.com/videoplayback?sig={fake_sig}"
+            ),
+        });
+        core.generation
+    };
+
+    // 再解決失敗時は元原因と再解決失敗原因の 2 行が ytdl_hook / end-file より先に送出される
+    let ytdl_diag = vec![YtdlDiagnostic {
+        level: "error".to_string(),
+        text: "ERROR: yt-dlp resolve failed\n".to_string(),
+    }];
+    session.fail_load(
+        gen1,
+        format!("resolve failed https://rr2.googlevideo.com/v?sig={fake_sig}"),
+        ytdl_diag,
+    );
+
+    let mut ytb_player_lines = Vec::new();
+    let mut ytdl_idx = None;
+    let mut end_idx = None;
+    let mut idx = 0usize;
+    while let Ok(ev) = events.try_recv() {
+        match &ev {
+            SessionEvent::Targeted { value, .. } => {
+                let prefix = value.get("prefix").and_then(Value::as_str);
+                let text = value
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if prefix == Some("ytb_player") {
+                    ytb_player_lines.push((idx, text.to_string()));
+                } else if prefix == Some("ytdl_hook") {
+                    ytdl_idx = Some(idx);
+                }
+            }
+            SessionEvent::Broadcast(value)
+                if value.get("event").and_then(Value::as_str) == Some("end-file")
+                    && value.get("reason").and_then(Value::as_str) == Some("error") =>
+            {
+                end_idx = Some(idx);
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    assert_eq!(
+        ytb_player_lines.len(),
+        2,
+        "元原因と再解決失敗原因の 2 行が送出されること"
+    );
+    assert!(ytb_player_lines[0]
+        .1
+        .contains("ERROR: playback failed (source: video, stage: demux, pos: 98.7s):"));
+    assert!(ytb_player_lines[1]
+        .1
+        .contains("ERROR: stream retry failed (source: video, stage: load):"));
+    for (_, line) in &ytb_player_lines {
+        assert!(!line.contains(&fake_sig));
+    }
+    let last_runtime_idx = ytb_player_lines[1].0;
+    assert!(last_runtime_idx < ytdl_idx.expect("ytdl_hook event"));
+    assert!(ytdl_idx.unwrap() < end_idx.expect("end-file event"));
+
+    // 明示 stop で retry_origin_failure がクリアされ、次ロード失敗へ残留・誤添付されないこと
+    {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.retry_origin_failure = Some(ActiveStreamFailure {
+            source: "audio",
+            stage: StreamErrorStage::Demux,
+            position: 10.0,
+            message: "stale origin".to_string(),
+        });
+    }
+    let (_, gen2) = session.stop_current_playback(true);
+    assert!(session
+        .core
+        .lock()
+        .expect("session core poisoned")
+        .retry_origin_failure
+        .is_none());
+    session.fail_load(gen2, "fresh load error".to_string(), Vec::new());
+    while let Ok(ev) = events.try_recv() {
+        if let SessionEvent::Targeted { value, .. } = ev {
+            assert_ne!(
+                value.get("prefix").and_then(Value::as_str),
+                Some("ytb_player"),
+                "通常初回ロード失敗へ前動画の retry_origin_failure が混入してはならない"
+            );
+        }
+    }
+
+    // finish_media_load 成功時も retry_origin_failure がクリアされること
+    let gen3 = {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.retry_origin_failure = Some(ActiveStreamFailure {
+            source: "audio",
+            stage: StreamErrorStage::Demux,
+            position: 5.0,
+            message: "origin before reload success".to_string(),
+        });
+        core.generation
+    };
+    let track = AudioTrack {
+        spec: crate::model::AudioSpec::null_default(),
+        samples: vec![0.0; 96],
+        duration: 0.001,
+        title: "ok".to_string(),
+    };
+    session.finish_media_load(
+        gen3,
+        LoadedMedia {
+            duration: track.duration,
+            is_live: false,
+            live_pts_anchor: None,
+            title: track.title.clone(),
+            audio_track: Some(track),
+            streaming_audio: None,
+            video: None,
+            subtitles: Vec::new(),
+        },
+        0.0,
+        false,
+        Vec::new(),
+    );
+    assert!(session
+        .core
+        .lock()
+        .expect("session core poisoned")
+        .retry_origin_failure
+        .is_none());
+    session.stop_current_playback(true);
+}

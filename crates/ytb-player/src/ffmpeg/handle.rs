@@ -493,9 +493,9 @@ pub(super) fn join_decode_task_with_timeout(task: DecodeTask, timeout: Duration)
     if task.finished.recv_timeout(timeout).is_ok() {
         let _ = task.join.join();
     } else {
-        eprintln!(
-            "video decoder thread did not stop within {:?}; detaching worker thread",
-            timeout
+        tracing::warn!(
+            ?timeout,
+            "video decoder thread did not stop within timeout; detaching worker thread"
         );
     }
 }

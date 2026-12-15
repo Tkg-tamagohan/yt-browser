@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use crate::demux::LivePtsAnchor;
 use crate::hdr::{measure_peak_nits, VideoColorMetadata};
 use crate::model::{
-    select_due_frame, select_forward_step_frame, FrameCache, TimedYuv420Frame, VideoParams,
+    select_due_frame, select_forward_step_frame, FrameCache, StreamErrorStage, StreamFailure,
+    TimedYuv420Frame, VideoParams,
 };
 
 #[cfg(test)]
@@ -59,7 +60,7 @@ pub struct VideoPlaybackShared {
     params: VideoParams,
     eof_reached: AtomicBool,
     dropped_frames: AtomicU64,
-    error: Mutex<Option<String>>,
+    error: Mutex<Option<StreamFailure>>,
     frame_cache: Mutex<FrameCache>,
     pub(super) frame_cache_enabled: AtomicBool,
     step_frame: Mutex<Option<TimedYuv420Frame>>,
@@ -504,10 +505,23 @@ impl VideoPlaybackShared {
     }
 
     pub(super) fn set_error_for_generation(&self, error: String, generation: u64) {
+        self.set_failure_for_generation(StreamErrorStage::Demux, error, generation);
+    }
+
+    pub(super) fn set_decode_error_for_generation(&self, error: String, generation: u64) {
+        self.set_failure_for_generation(StreamErrorStage::Decode, error, generation);
+    }
+
+    fn set_failure_for_generation(
+        &self,
+        stage: StreamErrorStage,
+        message: String,
+        generation: u64,
+    ) {
         let Some(_guard) = self.decode_write_guard(generation) else {
             return;
         };
-        self.set_error(error);
+        self.set_failure(stage, message);
     }
 
     /// 逆コマ送り用キャッシュから目標時刻以前で最も近いフレームを返す。
@@ -736,8 +750,12 @@ impl VideoPlaybackShared {
         *self.pixel_format.lock().expect("pixel format poisoned") = pixel_format;
     }
 
-    pub fn error(&self) -> Option<String> {
+    pub fn failure(&self) -> Option<StreamFailure> {
         self.error.lock().expect("video error poisoned").clone()
+    }
+
+    pub fn error(&self) -> Option<String> {
+        self.failure().map(|failure| failure.message)
     }
 
     /// 非表示窓では redraw が走らないため、保留されたコマ送り枠と
@@ -969,6 +987,19 @@ impl VideoPlaybackShared {
     }
 
     pub(super) fn set_error(&self, error: String) {
-        *self.error.lock().expect("video error poisoned") = Some(error);
+        self.set_failure(StreamErrorStage::Demux, error);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_decode_error_for_test(&self, error: String) {
+        self.set_failure(StreamErrorStage::Decode, error);
+    }
+
+    /// 一次原因を保護するため先勝ちでエラーを格納する。
+    fn set_failure(&self, stage: StreamErrorStage, message: String) {
+        let mut guard = self.error.lock().expect("video error poisoned");
+        if guard.is_none() {
+            *guard = Some(StreamFailure { stage, message });
+        }
     }
 }
