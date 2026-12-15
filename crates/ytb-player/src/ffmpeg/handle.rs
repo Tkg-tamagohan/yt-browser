@@ -360,7 +360,9 @@ impl VideoPlaybackHandle {
         }
         match self.demuxer.seek_with_cache_mode(seconds, keep_cache) {
             Ok(generation) => self.shared.set_decode_generation(generation),
-            Err(error) => self.shared.set_error(error.to_string()),
+            Err(error) => {
+                let _ = self.shared.set_error(error.to_string());
+            }
         }
     }
 
@@ -493,9 +495,9 @@ pub(super) fn join_decode_task_with_timeout(task: DecodeTask, timeout: Duration)
     if task.finished.recv_timeout(timeout).is_ok() {
         let _ = task.join.join();
     } else {
-        eprintln!(
-            "video decoder thread did not stop within {:?}; detaching worker thread",
-            timeout
+        tracing::warn!(
+            ?timeout,
+            "video decoder thread did not stop within timeout; detaching worker thread"
         );
     }
 }

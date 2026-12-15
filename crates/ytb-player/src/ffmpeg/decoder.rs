@@ -8,7 +8,7 @@ use ffmpeg::util::frame::video::Video;
 use ffmpeg_next as ffmpeg;
 
 use crate::demux::{DemuxEvent, DemuxPacketStream, LivePtsAnchor};
-use crate::error::YtbError;
+use crate::error::{redact_manifest_error_text, YtbError};
 use crate::hdr::VideoColorMetadata;
 use crate::model::{HwDecodeMode, PlaneBufferPool, TimedYuv420Frame, Yuv420Frame};
 
@@ -34,6 +34,33 @@ pub(super) struct PreparedVideoDecoder {
 // decoder は生成スレッドから worker へ一度だけ移し、以後は worker だけが触れる。
 unsafe impl Send for PreparedVideoDecoder {}
 
+fn active_video_decoder_backend(prepared: &PreparedVideoDecoder) -> &'static str {
+    #[cfg(windows)]
+    if prepared.zero_copy.is_some() {
+        return "d3d11va-zero-copy";
+    }
+    if prepared.hardware_copy {
+        "hwdec-copy"
+    } else {
+        "software"
+    }
+}
+
+/// 映像デコード失敗時の診断テキストを組み立てる。
+/// `ytb-core` の `sanitize_line` は `=` 以降を `=***` へ置換するため、メタデータはコロン表記へ統一する。
+pub(super) fn format_video_decode_error(
+    backend: &str,
+    hwdec: HwDecodeMode,
+    output_started: bool,
+    raw_error: &str,
+) -> String {
+    let sanitized = redact_manifest_error_text(raw_error);
+    format!(
+        "[backend: {backend}, hwdec: {}, output_started: {output_started}] {sanitized}",
+        hwdec.as_mpv_name()
+    )
+}
+
 pub(super) fn run_video_decoder(
     mut prepared: PreparedVideoDecoder,
     start_seconds: f64,
@@ -46,7 +73,10 @@ pub(super) fn run_video_decoder(
         time_base: prepared.time_base,
         pts_origin_seconds: prepared.pts_origin_seconds,
         start_seconds,
-        live_resync: prepared.live_pts_anchor.map(LivePtsResyncTracker::new),
+        live_resync: prepared
+            .live_pts_anchor
+            .take()
+            .map(LivePtsResyncTracker::new),
     };
     let mut scaler_state: Option<(Pixel, u32, u32, ffmpeg::software::scaling::Context)> = None;
     let plane_pool = Arc::new(PlaneBufferPool::new());
@@ -60,13 +90,19 @@ pub(super) fn run_video_decoder(
     let mut pending_hardware_bytes = 0usize;
     let mut generation = initial_generation;
     let mut decoder_eof = false;
+    let mut decode_failed = false;
     let mut cache_leading_frames = false;
     let mut reconnect_discard_before_seconds = None;
     loop {
         if cancel.load(Ordering::Acquire) {
             return;
         }
-        let Some(event) = packet_stream.pop() else {
+        let event = if decode_failed {
+            packet_stream.pop_control_or_wait(&cancel)
+        } else {
+            packet_stream.pop()
+        };
+        let Some(event) = event else {
             return;
         };
         if cancel.load(Ordering::Acquire) {
@@ -74,7 +110,7 @@ pub(super) fn run_video_decoder(
         }
         let result = match event {
             DemuxEvent::Packet(packet) => {
-                if decoder_eof || shared.decode_generation() != generation {
+                if decoder_eof || decode_failed || shared.decode_generation() != generation {
                     continue;
                 }
                 if prepared.hardware_copy && !hardware_output_started {
@@ -130,6 +166,7 @@ pub(super) fn run_video_decoder(
                     shared.advance_decode_generation_from_worker(next_generation);
                 }
                 decoder_eof = false;
+                decode_failed = false;
                 cache_leading_frames = next_cache_leading_frames;
                 reconnect_discard_before_seconds = None;
                 pending_hardware_packets.clear();
@@ -139,18 +176,22 @@ pub(super) fn run_video_decoder(
             DemuxEvent::Reconnect {
                 discard_before_seconds,
             } => {
-                prepared.decoder.flush();
-                decoder_eof = false;
-                reconnect_discard_before_seconds = discard_before_seconds;
-                if discard_before_seconds.is_none() {
-                    timeline.start_seconds = 0.0;
-                    if let Some(tracker) = &mut timeline.live_resync {
-                        tracker.begin_resync();
+                if decode_failed {
+                    Ok(())
+                } else {
+                    prepared.decoder.flush();
+                    decoder_eof = false;
+                    reconnect_discard_before_seconds = discard_before_seconds;
+                    if discard_before_seconds.is_none() {
+                        timeline.start_seconds = 0.0;
+                        if let Some(tracker) = &mut timeline.live_resync {
+                            tracker.begin_resync();
+                        }
                     }
+                    pending_hardware_packets.clear();
+                    pending_hardware_bytes = 0;
+                    Ok(())
                 }
-                pending_hardware_packets.clear();
-                pending_hardware_bytes = 0;
-                Ok(())
             }
             DemuxEvent::LiveJump {
                 generation: next_generation,
@@ -168,6 +209,7 @@ pub(super) fn run_video_decoder(
                     tracker.begin_resync_for_jump(jump_id, target_master_seconds);
                 }
                 decoder_eof = false;
+                decode_failed = false;
                 cache_leading_frames = false;
                 reconnect_discard_before_seconds = None;
                 pending_hardware_packets.clear();
@@ -175,7 +217,7 @@ pub(super) fn run_video_decoder(
                 Ok(())
             }
             DemuxEvent::Eof => {
-                if decoder_eof {
+                if decoder_eof || decode_failed {
                     Ok(())
                 } else {
                     decoder_eof = true;
@@ -258,31 +300,45 @@ pub(super) fn run_video_decoder(
         if let Err(mut error) = result {
             while !cancel.load(Ordering::Acquire) {
                 if !prepared.hardware_copy || hardware_output_started {
-                    shared.set_error_for_generation(error.to_string(), generation);
+                    decode_failed = true;
+                    let backend = active_video_decoder_backend(&prepared);
+                    let formatted = format_video_decode_error(
+                        backend,
+                        prepared.hwdec_mode,
+                        hardware_output_started,
+                        &error.to_string(),
+                    );
+                    if shared.set_decode_error_for_generation(formatted.clone(), generation) {
+                        tracing::warn!(
+                            stage = "decode",
+                            backend,
+                            hwdec = prepared.hwdec_mode.as_mpv_name(),
+                            output_started = hardware_output_started,
+                            error = %formatted,
+                            "video decoder failed"
+                        );
+                    }
                     break;
                 }
                 #[cfg(windows)]
                 let was_zero_copy = prepared.zero_copy.take().is_some();
                 #[cfg(not(windows))]
                 let was_zero_copy = false;
+                let sanitized_error = redact_manifest_error_text(&error.to_string());
                 let next_mode = if was_zero_copy {
                     shared
                         .queue_capacity_frames
                         .store(cpu_video_queue_capacity(shared.params()), Ordering::Release);
                     shared.wake_queue_waiters();
                     tracing::warn!(
-                        error = %error,
+                        error = %sanitized_error,
                         "d3d11va zero-copy failed before first output; retrying with hwdec-copy/software"
                     );
                     prepared.hwdec_mode
                 } else {
                     tracing::warn!(
-                        error = %error,
+                        error = %sanitized_error,
                         "hwdec-copy decode failed before first output; retrying with software decoder"
-                    );
-                    eprintln!(
-                        "hwdec-copy decode failed before first output; retrying with software decoder: {}",
-                        error
                     );
                     HwDecodeMode::No
                 };
@@ -376,7 +432,24 @@ pub(super) fn run_video_decoder(
                             error = fallback_error;
                             continue;
                         }
-                        shared.set_error_for_generation(fallback_error.to_string(), generation);
+                        decode_failed = true;
+                        let backend = "software-fallback-init";
+                        let formatted = format_video_decode_error(
+                            backend,
+                            prepared.hwdec_mode,
+                            hardware_output_started,
+                            &fallback_error.to_string(),
+                        );
+                        if shared.set_decode_error_for_generation(formatted.clone(), generation) {
+                            tracing::warn!(
+                                stage = "decode",
+                                backend,
+                                hwdec = prepared.hwdec_mode.as_mpv_name(),
+                                output_started = hardware_output_started,
+                                error = %formatted,
+                                "video decoder software fallback initialization failed"
+                            );
+                        }
                         break;
                     }
                 }

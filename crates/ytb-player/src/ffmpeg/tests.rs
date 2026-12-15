@@ -1119,3 +1119,70 @@ fn jtl_03_clear_for_live_jump_discards_queue_and_step_frame_while_preserving_las
         .expect("暗転回避のため last_presented が保持されること");
     assert!((retained.pts_seconds - 1.0).abs() < 1e-6);
 }
+
+#[test]
+fn i474_p2_01_video_playback_shared_preserves_first_failure_stage_and_message() {
+    let params = VideoParams {
+        width: 16,
+        height: 16,
+        fps: 30.0,
+        sar_num: 1,
+        sar_den: 1,
+    };
+    let shared = VideoPlaybackShared::new(params, VideoColorMetadata::default());
+    shared.set_decode_generation(3);
+
+    // 世代不一致のエラーは無視される
+    assert!(!shared.set_decode_error_for_generation("stale decode".to_string(), 2));
+    assert!(shared.failure().is_none());
+
+    // 先勝ち: Demux のあとに Decode を書き込んでも一次原因 Demux が保持され、2 回目は false を返す
+    assert!(shared.set_error_for_generation("demux broken pipe".to_string(), 3));
+    assert!(!shared.set_decode_error_for_generation("secondary decode fail".to_string(), 3));
+    assert_eq!(
+        shared.failure(),
+        Some(crate::model::StreamFailure {
+            stage: crate::model::StreamErrorStage::Demux,
+            message: "demux broken pipe".to_string(),
+        })
+    );
+
+    // clear 後は再び登録でき、Decode 先勝ちも維持される
+    shared.clear();
+    assert!(shared.failure().is_none());
+    assert!(shared.set_decode_error_for_generation("primary decode fail".to_string(), 3));
+    assert!(!shared.set_error_for_generation("secondary demux fail".to_string(), 3));
+    assert_eq!(
+        shared.failure(),
+        Some(crate::model::StreamFailure {
+            stage: crate::model::StreamErrorStage::Decode,
+            message: "primary decode fail".to_string(),
+        })
+    );
+}
+
+#[test]
+fn i474_p2_02_format_video_decode_error_uses_colon_notation_and_redacts_secrets() {
+    let secret = ["SIG", "SECRET", "98765"].concat();
+    let formatted = super::decoder::format_video_decode_error(
+        "d3d11va-zero-copy",
+        crate::model::HwDecodeMode::D3d11va,
+        true,
+        &format!(
+            "decoder failed for https://rr1.googlevideo.com/videoplayback?expire=1&sig={secret}"
+        ),
+    );
+    assert!(
+        formatted
+            .starts_with("[backend: d3d11va-zero-copy, hwdec: d3d11va, output_started: true] "),
+        "unexpected prefix: {formatted}"
+    );
+    assert!(
+        !formatted.contains("backend=")
+            && !formatted.contains("hwdec=")
+            && !formatted.contains("output_started="),
+        "must not contain '=' metadata keys: {formatted}"
+    );
+    assert!(formatted.contains("https://rr1.googlevideo.com/videoplayback?<redacted>"));
+    assert!(!formatted.contains(&secret));
+}

@@ -176,16 +176,42 @@ impl HwDecodeMode {
     }
 }
 
+/// ストリーム再生中のエラー発生段階。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamErrorStage {
+    /// デマックス・入力読み取り・再接続段階のエラー。
+    Demux,
+    /// デコード・リサンプル・フレーム変換段階のエラー。
+    Decode,
+}
+
+impl StreamErrorStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Demux => "demux",
+            Self::Decode => "decode",
+        }
+    }
+}
+
+/// 発生段階付きのストリーム再生エラー。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamFailure {
+    pub stage: StreamErrorStage,
+    pub message: String,
+}
+
 /// PCM キューへの追加がキャンセルまたは形式不正で中断されたことを示す。
 pub type StreamingPcmPushError = crate::ringbuf::SpscPcmWriteError;
 
 /// 分離音声ストリーム decode 用の有界 PCM キュー。
 /// 音声出力側が消費した分だけ decoder が先へ進めるようにする。
+/// ロードごとに新規生成されるため世代番号は不要。
 pub struct StreamingPcmBuffer {
     spec: AudioSpec,
     ring: SpscPcmRingBuffer,
     eof: AtomicBool,
-    error: Mutex<Option<String>>,
+    error: Mutex<Option<StreamFailure>>,
 }
 
 impl StreamingPcmBuffer {
@@ -267,16 +293,37 @@ impl StreamingPcmBuffer {
         self.eof.load(Ordering::Acquire)
     }
 
-    pub fn set_error(&self, error: String) {
-        *self.error.lock().expect("streaming pcm error poisoned") = Some(error);
-        self.ring.wake_waiters();
+    pub fn set_error(&self, error: String) -> bool {
+        self.set_failure(StreamErrorStage::Demux, error)
     }
 
-    pub fn error(&self) -> Option<String> {
+    pub fn set_decode_error(&self, error: String) -> bool {
+        self.set_failure(StreamErrorStage::Decode, error)
+    }
+
+    /// 一次原因を保護するため先勝ちでエラーを格納し、初回格納時のみ `true` を返す。
+    fn set_failure(&self, stage: StreamErrorStage, message: String) -> bool {
+        let mut guard = self.error.lock().expect("streaming pcm error poisoned");
+        let stored = if guard.is_none() {
+            *guard = Some(StreamFailure { stage, message });
+            true
+        } else {
+            false
+        };
+        drop(guard);
+        self.ring.wake_waiters();
+        stored
+    }
+
+    pub fn failure(&self) -> Option<StreamFailure> {
         self.error
             .lock()
             .expect("streaming pcm error poisoned")
             .clone()
+    }
+
+    pub fn error(&self) -> Option<String> {
+        self.failure().map(|failure| failure.message)
     }
 
     pub fn close(&self) {
@@ -1501,5 +1548,44 @@ mod tests {
         let stepped =
             select_forward_step_frame(&mut incomplete, 0.6, 0.1).expect("forward step target");
         assert!((stepped.frame.pts_seconds - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn i474_p1_01_streaming_pcm_buffer_preserves_first_failure_stage_and_message() {
+        let buffer = StreamingPcmBuffer::new(
+            AudioSpec {
+                sample_rate: 48_000,
+                channels: 2,
+            },
+            1.0,
+        );
+        assert!(buffer.failure().is_none());
+        assert!(buffer.error().is_none());
+
+        assert!(buffer.set_error("demux disconnected".to_string()));
+        assert!(!buffer.set_decode_error("secondary decode error".to_string()));
+        assert_eq!(
+            buffer.failure(),
+            Some(StreamFailure {
+                stage: StreamErrorStage::Demux,
+                message: "demux disconnected".to_string(),
+            })
+        );
+        assert_eq!(buffer.error().as_deref(), Some("demux disconnected"));
+
+        buffer.clear();
+        assert!(buffer.failure().is_none());
+
+        assert!(buffer.set_decode_error("primary decode error".to_string()));
+        assert!(!buffer.set_error("secondary demux error".to_string()));
+        assert_eq!(
+            buffer.failure(),
+            Some(StreamFailure {
+                stage: StreamErrorStage::Decode,
+                message: "primary decode error".to_string(),
+            })
+        );
+        assert_eq!(StreamErrorStage::Demux.as_str(), "demux");
+        assert_eq!(StreamErrorStage::Decode.as_str(), "decode");
     }
 }

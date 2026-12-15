@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::error::is_http_forbidden_message;
+use crate::model::{StreamErrorStage, StreamFailure};
 use crate::protocol::CommandResponse;
 use crate::subtitle::SubtitleRenderer;
 
@@ -12,7 +12,8 @@ use super::media_load::should_resolve_with_ytdl;
 use super::properties::{selected_subtitle_lines, track_list_json};
 use super::{
     clamp_media_position, fallback_position, fallback_position_unclamped, outcome,
-    paused_for_cache, video_eof_reached, CommandOutcome, ObservableProperty, PlayerSession,
+    paused_for_cache, video_eof_reached, ActiveStreamFailure, CommandOutcome, ObservableProperty,
+    PlayerSession,
 };
 
 enum JumpToLiveAction {
@@ -826,16 +827,20 @@ impl PlayerSession {
         action: PositionNotifierAction,
     ) {
         match action {
-            PositionNotifierAction::FailActiveStream { generation } => {
-                self.fail_active_stream(generation);
+            PositionNotifierAction::FailActiveStream {
+                generation,
+                failure,
+            } => {
+                self.fail_active_stream(generation, failure);
             }
             PositionNotifierAction::RetryFailedStream {
                 url,
                 position,
                 generation,
                 resume_paused,
+                failure,
             } => {
-                self.retry_failed_stream(url, position, generation, resume_paused);
+                self.retry_failed_stream(url, position, generation, resume_paused, failure);
             }
             PositionNotifierAction::LoopSeek {
                 a,
@@ -856,7 +861,6 @@ impl PlayerSession {
     /// 呼び出し元へ返して `spawn_blocking` へ委譲する。
     pub(super) fn step_position_notifier(self: &Arc<Self>) -> Option<PositionNotifierAction> {
         let mut video_eof_generation = None;
-        let mut retry_source = None;
         let mut cache_event = None;
         let mut frame_drop_event = None;
         let mut pixel_format_changed = false;
@@ -865,37 +869,41 @@ impl PlayerSession {
             if core.seek_in_progress {
                 return None;
             }
-            let audio_error = core
+            let audio_failure = core
                 .playback
                 .as_ref()
-                .and_then(|playback| playback.stream_error());
-            let video_error = core.video.as_ref().and_then(|video| video.shared().error());
-            if let Some(error) = audio_error.or(video_error) {
-                let retryable = !core.stream_retry_used
-                    && is_http_forbidden_message(&error)
+                .and_then(|playback| playback.stream_failure());
+            let video_failure = core
+                .video
+                .as_ref()
+                .and_then(|video| video.shared().failure());
+            let current_position = core
+                .playback
+                .as_ref()
+                .map(|playback| playback.position_seconds())
+                .unwrap_or_else(|| fallback_position(&core));
+            if let Some(failure) =
+                combine_active_stream_failure(audio_failure, video_failure, current_position)
+            {
+                let retryable = failure.stage == StreamErrorStage::Demux
+                    && !core.stream_retry_used
                     && core.source_url.as_ref().is_some_and(|url| {
                         should_resolve_with_ytdl(url, self.ytdl_options.enabled)
                     });
                 if retryable {
-                    core.stream_retry_used = true;
                     let url = core.source_url.clone().expect("retryable URL は存在する");
-                    let position = core
-                        .playback
-                        .as_ref()
-                        .map(|playback| playback.position_seconds())
-                        .unwrap_or_else(|| fallback_position(&core));
-                    retry_source = Some((url, position, core.generation, core.pause));
-                } else {
-                    let generation = core.generation;
-                    return Some(PositionNotifierAction::FailActiveStream { generation });
+                    let resume_position = if core.is_live { 0.0 } else { current_position };
+                    return Some(PositionNotifierAction::RetryFailedStream {
+                        url,
+                        position: resume_position,
+                        generation: core.generation,
+                        resume_paused: core.pause,
+                        failure,
+                    });
                 }
-            }
-            if let Some((url, position, generation, resume_paused)) = retry_source {
-                return Some(PositionNotifierAction::RetryFailedStream {
-                    url,
-                    position,
-                    generation,
-                    resume_paused,
+                return Some(PositionNotifierAction::FailActiveStream {
+                    generation: core.generation,
+                    failure,
                 });
             }
             let position = if let Some(playback) = &core.playback {
@@ -1004,12 +1012,14 @@ impl PlayerSession {
 pub(super) enum PositionNotifierAction {
     FailActiveStream {
         generation: u64,
+        failure: ActiveStreamFailure,
     },
     RetryFailedStream {
         url: String,
         position: f64,
         generation: u64,
         resume_paused: bool,
+        failure: ActiveStreamFailure,
     },
     LoopSeek {
         a: f64,
@@ -1020,6 +1030,45 @@ pub(super) enum PositionNotifierAction {
     VideoEof {
         generation: u64,
     },
+}
+
+fn combine_active_stream_failure(
+    audio: Option<StreamFailure>,
+    video: Option<StreamFailure>,
+    position: f64,
+) -> Option<ActiveStreamFailure> {
+    match (audio, video) {
+        (Some(audio), Some(video)) => {
+            // 片側の Demux 切断に起因して他方が Decode 失敗したときに再解決機会を失わないよう、
+            // どちらかが Demux であれば Demux 扱いとし、両方 Decode のみ Decode とする。
+            let stage = if audio.stage == StreamErrorStage::Demux
+                || video.stage == StreamErrorStage::Demux
+            {
+                StreamErrorStage::Demux
+            } else {
+                StreamErrorStage::Decode
+            };
+            Some(ActiveStreamFailure {
+                source: "audio+video",
+                stage,
+                position,
+                message: format!("audio: {}; video: {}", audio.message, video.message),
+            })
+        }
+        (Some(audio), None) => Some(ActiveStreamFailure {
+            source: "audio",
+            stage: audio.stage,
+            position,
+            message: audio.message,
+        }),
+        (None, Some(video)) => Some(ActiveStreamFailure {
+            source: "video",
+            stage: video.stage,
+            position,
+            message: video.message,
+        }),
+        (None, None) => None,
+    }
 }
 
 pub(super) fn position_notifier_active(paused: bool, loaded: bool) -> bool {

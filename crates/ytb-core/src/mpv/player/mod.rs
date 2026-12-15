@@ -10,7 +10,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-use super::error_diag::YtdlErrorBuffer;
+use super::error_diag::{RuntimeErrorLogBuffer, YtdlErrorBuffer};
 #[cfg(test)]
 use super::player_args::{mpv_args, parse_sid, prepare_mpv_log_file, sid_of, sub_tracks_of};
 pub(crate) use super::player_args::{
@@ -189,6 +189,8 @@ pub(crate) struct MpvPlayer {
     load_retry: Mutex<PlayerLoadRetryState>,
     /// `ytdl_hook` のエラー・警告・終端印の保持バッファ（FR-95、仕様決定 EA）。
     pub(super) ytdl_errors: Mutex<YtdlErrorBuffer>,
+    /// `file-loaded` 後のランタイムエラー診断行の保持バッファ（Issue #474）。
+    pub(super) runtime_errors: Mutex<RuntimeErrorLogBuffer>,
     /// 終端印到着・新規ロード開始・ポンプ停止・切断を待機中タスクへ知らせる通知口。
     pub(super) ytdl_signal_tx: watch::Sender<u64>,
     /// 新規読み込みおよびポンプ停止の世代番号。200ms 終端印待機中や再送待機中に
@@ -417,6 +419,7 @@ impl MpvPlayer {
     fn arm_load(&self, url: &str, options: serde_json::Value) {
         self.load_gen.fetch_add(1, Ordering::SeqCst);
         lock(&self.ytdl_errors).clear();
+        lock(&self.runtime_errors).clear();
         self.notify_ytdl_signal();
         self.begin_loading();
         lock(&self.load_retry).arm(url, options);
@@ -425,6 +428,7 @@ impl MpvPlayer {
     fn arm_load_manifest(&self, url: &str, options: serde_json::Value) {
         self.load_gen.fetch_add(1, Ordering::SeqCst);
         lock(&self.ytdl_errors).clear();
+        lock(&self.runtime_errors).clear();
         self.notify_ytdl_signal();
         self.begin_loading();
         lock(&self.load_retry).arm_manifest(url, options);
@@ -455,6 +459,7 @@ impl MpvPlayer {
             // 以降の FR-95 診断を `loadfile` 側の fresh yt-dlp 出力で分類する。
             self.prefetch.cancel_all();
             lock(&self.ytdl_errors).clear();
+            lock(&self.runtime_errors).clear();
             self.terminal.clear_ended_reason();
             RetryAttempt::ManifestFallbackToLoadfile(gen)
         } else {

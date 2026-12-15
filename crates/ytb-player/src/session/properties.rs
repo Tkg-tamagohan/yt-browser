@@ -305,6 +305,48 @@ impl PlayerSession {
         self.emit_events(events);
     }
 
+    /// 再生途中エラー診断行を `prefix: "ytb_player"`, `level: "error"` の `log-message` イベントへ変換する。
+    pub(super) fn runtime_error_log_events(&self, lines: &[String]) -> Vec<SessionEvent> {
+        if lines.is_empty() {
+            return Vec::new();
+        }
+        let subscriptions = self
+            .core
+            .lock()
+            .expect("session core poisoned")
+            .log_levels
+            .clone();
+        let Some(error_rank) = log_level_rank("error") else {
+            return Vec::new();
+        };
+        let mut events = Vec::new();
+        for (client_id, minimum_level) in subscriptions {
+            let Some(minimum_rank) = log_level_rank(&minimum_level) else {
+                continue;
+            };
+            if error_rank > minimum_rank {
+                continue;
+            }
+            for line in lines {
+                let text = if line.ends_with('\n') {
+                    line.clone()
+                } else {
+                    format!("{line}\n")
+                };
+                events.push(SessionEvent::Targeted {
+                    client_id,
+                    value: serde_json::json!({
+                        "event": "log-message",
+                        "prefix": "ytb_player",
+                        "level": "error",
+                        "text": text,
+                    }),
+                });
+            }
+        }
+        events
+    }
+
     pub(super) fn set_property(
         self: &Arc<Self>,
         property: &str,

@@ -9,9 +9,10 @@ use tokio::sync::{broadcast, watch, Notify};
 
 use crate::audio::{AudioSink, AudioSinkHandle, PlaybackShared};
 use crate::decode::StreamingAudioDecodeHandle;
+use crate::error::redact_manifest_error_text;
 use crate::ffmpeg::VideoPlaybackHandle;
 use crate::hdr::ToneMapping;
-use crate::model::{AudioTrack, HwDecodeMode};
+use crate::model::{AudioTrack, HwDecodeMode, StreamErrorStage};
 use crate::protocol::CommandResponse;
 use crate::render::GpuYuvRenderer;
 use crate::subtitle::SubtitleTrack;
@@ -106,6 +107,7 @@ struct SessionCore {
     ytdl_raw_options: Vec<String>,
     source_url: Option<String>,
     stream_retry_used: bool,
+    retry_origin_failure: Option<ActiveStreamFailure>,
     active_load_cancel: Option<Arc<AtomicBool>>,
     ab_loop_a: Option<f64>,
     ab_loop_b: Option<f64>,
@@ -117,6 +119,29 @@ struct SessionCore {
     demuxer_max_bytes: Option<u64>,
     demuxer_max_back_bytes: Option<u64>,
     wheel_volume_delta: f64,
+}
+
+/// 再生中ストリームから検出したエラーの集約情報。
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct ActiveStreamFailure {
+    pub(super) source: &'static str,
+    pub(super) stage: StreamErrorStage,
+    pub(super) position: f64,
+    pub(super) message: String,
+}
+
+impl ActiveStreamFailure {
+    /// `ytb-core` の `sanitize_line` が `=` 以降を `=***` へ置換するため、
+    /// メタデータは `=` を使わないコロン表記へ統一する。
+    pub(super) fn format_log_line(&self) -> String {
+        let sanitized = redact_manifest_error_text(&self.message);
+        format!(
+            "ERROR: playback failed (source: {}, stage: {}, pos: {:.1}s): {sanitized}",
+            self.source,
+            self.stage.as_str(),
+            self.position.max(0.0)
+        )
+    }
 }
 
 /// 再生状態、observer 登録、非同期 loadfile を束ねる最小セッション。
@@ -208,6 +233,7 @@ impl PlayerSession {
                 ytdl_raw_options: ytdl_options.raw_options.clone(),
                 source_url: None,
                 stream_retry_used: false,
+                retry_origin_failure: None,
                 active_load_cancel: None,
                 ab_loop_a: None,
                 ab_loop_b: None,

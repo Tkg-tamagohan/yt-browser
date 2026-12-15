@@ -60,13 +60,22 @@ pub(super) async fn event_pump(player: Arc<MpvPlayer>, mut rx: mpsc::Receiver<Ip
                         .get("prefix")
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or_default();
+                    let level = data
+                        .get("level")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
                     let text = data
                         .get("text")
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or_default();
-                    let is_end_marker = lock(&player.ytdl_errors).push_log_message(prefix, text);
-                    if is_end_marker {
-                        player.notify_ytdl_signal();
+                    if player.loading_age().is_some() {
+                        let is_end_marker =
+                            lock(&player.ytdl_errors).push_log_message(prefix, text);
+                        if is_end_marker {
+                            player.notify_ytdl_signal();
+                        }
+                    } else {
+                        lock(&player.runtime_errors).push_log_message(prefix, level, text);
                     }
                 }
                 "end-file" => {
@@ -90,6 +99,18 @@ pub(super) async fn event_pump(player: Arc<MpvPlayer>, mut rx: mpsc::Receiver<Ip
                             handle_load_error(p, expected_gen).await;
                         });
                         continue;
+                    }
+                    if reason == "error" && player.loading_age().is_none() {
+                        let runtime_lines = lock(&player.runtime_errors).snapshot();
+                        let snap = player.snapshot();
+                        tracing::warn!(
+                            instance_id = player.instance_id(),
+                            video_id = %snap.video_id,
+                            position = snap.position,
+                            duration = snap.duration,
+                            runtime_lines = ?runtime_lines,
+                            "再生開始後にエラーで終了しました"
+                        );
                     }
                     player.clear_load_requested_at();
                     player.end_loading();
@@ -126,6 +147,7 @@ pub(super) async fn event_pump(player: Arc<MpvPlayer>, mut rx: mpsc::Receiver<Ip
                     }
                     player.terminal.on_file_loaded();
                     lock(&player.armed).reset_error_streak();
+                    lock(&player.runtime_errors).clear();
                     player.end_loading();
                     player.mark_healthy();
                     player.on_file_loaded_for_prefetch();

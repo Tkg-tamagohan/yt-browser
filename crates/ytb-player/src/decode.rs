@@ -12,7 +12,7 @@ use crate::demux::{
     DemuxEvent, DemuxPacketStream, DemuxStreamInfo, LivePtsAnchor, PreparedLiveJump,
     SharedPacketDemuxer, DEFAULT_DEMUXER_MAX_BYTES,
 };
-use crate::error::YtbError;
+use crate::error::{redact_manifest_error_text, YtbError};
 use crate::model::{AudioSpec, MediaInput, StreamingPcmBuffer};
 
 const STREAMING_PCM_CAPACITY_SECONDS: f64 = 2.0;
@@ -771,9 +771,9 @@ fn join_streaming_decode_task_with_timeout(task: StreamingDecodeTask, timeout: D
     if task.finished.recv_timeout(timeout).is_ok() {
         let _ = task.join.join();
     } else {
-        eprintln!(
-            "audio decoder thread did not stop within {:?}; detaching worker thread",
-            timeout
+        tracing::warn!(
+            ?timeout,
+            "audio decoder thread did not stop within timeout; detaching worker thread"
         );
     }
 }
@@ -790,11 +790,17 @@ fn run_streaming_audio_decoder(
     let mut trim = AudioTrimState::new(start_seconds);
     let mut local_generation = demux_generation.load(Ordering::Acquire);
     let mut decoder_eof = false;
+    let mut decode_failed = false;
     loop {
         if cancel.load(Ordering::Acquire) {
             return;
         }
-        let Some(event) = packet_stream.pop() else {
+        let event = if decode_failed {
+            packet_stream.pop_control_or_wait(&cancel)
+        } else {
+            packet_stream.pop()
+        };
+        let Some(event) = event else {
             return;
         };
         if cancel.load(Ordering::Acquire) {
@@ -803,6 +809,7 @@ fn run_streaming_audio_decoder(
         let result = match event {
             DemuxEvent::Packet(packet) => {
                 if decoder_eof
+                    || decode_failed
                     || output_blocked.load(Ordering::Acquire)
                     || local_generation != demux_generation.load(Ordering::Acquire)
                 {
@@ -852,6 +859,7 @@ fn run_streaming_audio_decoder(
                 trim = AudioTrimState::new(target_seconds);
                 local_generation = generation;
                 decoder_eof = false;
+                decode_failed = false;
                 buffer.clear();
                 output_blocked.store(false, Ordering::Release);
                 Ok(())
@@ -859,14 +867,18 @@ fn run_streaming_audio_decoder(
             DemuxEvent::Reconnect {
                 discard_before_seconds,
             } => {
-                prepared.core.decoder.flush();
-                trim = match discard_before_seconds {
-                    Some(target) => AudioTrimState::new(target),
-                    None => AudioTrimState::pass_through(),
-                };
-                decoder_eof = false;
-                output_blocked.store(false, Ordering::Release);
-                Ok(())
+                if decode_failed {
+                    Ok(())
+                } else {
+                    prepared.core.decoder.flush();
+                    trim = match discard_before_seconds {
+                        Some(target) => AudioTrimState::new(target),
+                        None => AudioTrimState::pass_through(),
+                    };
+                    decoder_eof = false;
+                    output_blocked.store(false, Ordering::Release);
+                    Ok(())
+                }
             }
             DemuxEvent::LiveJump {
                 generation,
@@ -880,12 +892,13 @@ fn run_streaming_audio_decoder(
                 trim = AudioTrimState::new(target_master_seconds);
                 local_generation = generation;
                 decoder_eof = false;
+                decode_failed = false;
                 buffer.clear();
                 output_blocked.store(false, Ordering::Release);
                 Ok(())
             }
             DemuxEvent::Eof => {
-                if decoder_eof {
+                if decoder_eof || decode_failed {
                     Ok(())
                 } else {
                     decoder_eof = true;
@@ -969,7 +982,15 @@ fn run_streaming_audio_decoder(
         };
         if let Err(error) = result {
             if !cancel.load(Ordering::Acquire) {
-                buffer.set_error(error.to_string());
+                decode_failed = true;
+                let sanitized = redact_manifest_error_text(&error.to_string());
+                if buffer.set_decode_error(sanitized.clone()) {
+                    tracing::warn!(
+                        stage = "decode",
+                        error = %sanitized,
+                        "audio streaming decoder failed"
+                    );
+                }
             }
         }
     }
