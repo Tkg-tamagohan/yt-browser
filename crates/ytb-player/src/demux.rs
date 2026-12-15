@@ -3668,6 +3668,12 @@ mod tests {
             "Seek 失敗後に needs_reopen が残留して旧位置へ追加 HTTP 再接続してはならない"
         );
 
+        // `stop()` はキュー内の未読イベントを drain して破棄するため、
+        // 先に drain_audio スレッドが Seek 失敗の DemuxEvent::Error を受領完了するのを待つ。
+        let error_deadline = Instant::now() + Duration::from_secs(2);
+        while audio_errors.load(Ordering::Acquire) == 0 && Instant::now() < error_deadline {
+            thread::yield_now();
+        }
         opened.demuxer.stop();
         let _ = drain_video.join();
         let _ = drain_audio.join();
