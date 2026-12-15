@@ -33,12 +33,13 @@ pub use layout::{
     JUMP_TO_LIVE_WIDTH_LOGICAL, LIVE_BADGE_WIDTH_LOGICAL, MAX_VOLUME_PERCENT,
     POPOVER_GAP_ABOVE_BAR_LOGICAL, POPOVER_GAP_BELOW_TITLE_LOGICAL, POPOVER_MAX_VISIBLE_ITEMS,
     POPOVER_MIN_VISIBLE_ITEMS, POPOVER_PADDING_Y_LOGICAL, POPOVER_ROW_HEIGHT_LOGICAL,
-    POPOVER_SCROLLBAR_MARGIN_LOGICAL, POPOVER_SCROLLBAR_WIDTH_LOGICAL, POPOVER_SPEED_WIDTH_LOGICAL,
-    POPOVER_SUBTITLE_MAX_WIDTH_LOGICAL, RESIZE_CORNER_LOGICAL, RESIZE_SIDE_BOTTOM_LOGICAL,
-    RESIZE_TOP_LOGICAL, RIGHT_CLICK_SLOP_LOGICAL, SEEK_SKIP_SECONDS, SKIP_BUTTON_WIDTH_LOGICAL,
-    SPEED_BUTTON_WIDTH_LOGICAL, SUBTITLE_BUTTON_WIDTH_LOGICAL, TITLE_BAR_HEIGHT_LOGICAL,
-    TITLE_BUTTON_GAP_LOGICAL, TITLE_LEFT_MARGIN_LOGICAL, TITLE_MIN_WINDOW_WIDTH_LOGICAL,
-    VOLUME_LABEL_WIDTH_LOGICAL, VOLUME_TRACK_WIDTH_LOGICAL,
+    POPOVER_SCROLLBAR_MARGIN_LOGICAL, POPOVER_SCROLLBAR_RESERVED_WIDTH_LOGICAL,
+    POPOVER_SCROLLBAR_TEXT_GAP_LOGICAL, POPOVER_SCROLLBAR_WIDTH_LOGICAL,
+    POPOVER_SPEED_WIDTH_LOGICAL, POPOVER_SUBTITLE_MAX_WIDTH_LOGICAL, RESIZE_CORNER_LOGICAL,
+    RESIZE_SIDE_BOTTOM_LOGICAL, RESIZE_TOP_LOGICAL, RIGHT_CLICK_SLOP_LOGICAL, SEEK_SKIP_SECONDS,
+    SKIP_BUTTON_WIDTH_LOGICAL, SPEED_BUTTON_WIDTH_LOGICAL, SUBTITLE_BUTTON_WIDTH_LOGICAL,
+    TITLE_BAR_HEIGHT_LOGICAL, TITLE_BUTTON_GAP_LOGICAL, TITLE_LEFT_MARGIN_LOGICAL,
+    TITLE_MIN_WINDOW_WIDTH_LOGICAL, VOLUME_LABEL_WIDTH_LOGICAL, VOLUME_TRACK_WIDTH_LOGICAL,
 };
 pub use popover::{
     build_popover_item_ids, build_popover_visual_key, format_subtitle_track_label,
@@ -899,6 +900,93 @@ mod tests {
         assert!(
             top_inner_gap_r < 80,
             "字幕アイコン上枠と上段線の間隙が潰れていないこと: r={top_inner_gap_r}"
+        );
+    }
+
+    #[test]
+    fn popover_scrollbar_strip_hit_test_separates_items_and_background() {
+        // POP-HIT-01: total_items > visible_items のとき右端スクロールバー帯は PopoverBackground、左側は PopoverItem
+        let win = (640.0, 400.0);
+        let ctrl = compute_control_bar_layout(win, false, false).expect("ctrl");
+        let tracks: Vec<crate::model::OverlaySubTrack> = (1..=20)
+            .map(|id| crate::model::OverlaySubTrack {
+                id,
+                language: format!("ja-{id}"),
+                automatic: false,
+            })
+            .collect();
+        let sub_ids = build_popover_item_ids(PopoverKind::Subtitle, &tracks);
+        let pop_scroll =
+            compute_popover_layout(PopoverKind::Subtitle, win, &ctrl, &sub_ids, 0).expect("pop");
+        assert!(pop_scroll.total_items > pop_scroll.visible_items);
+
+        let expected_item_w =
+            (pop_scroll.rect.width - POPOVER_SCROLLBAR_RESERVED_WIDTH_LOGICAL).max(0.0);
+        assert!(
+            (pop_scroll.items[0].rect.width - expected_item_w).abs() < 1e-9,
+            "スクロールバー表示時の項目ヒット幅は予約幅を差し引くこと"
+        );
+
+        let ctx_scroll = HitTestContext {
+            window_size_logical: win,
+            overlay_visible: true,
+            fullscreen: false,
+            maximized: false,
+            is_live: false,
+            has_hour: false,
+            popover: Some(&pop_scroll),
+        };
+        let row0_mid_y = pop_scroll.items[0].rect.y + pop_scroll.items[0].rect.height * 0.5;
+        let boundary_x = pop_scroll.items[0].rect.right();
+
+        // 項目領域内（左端寄り・境界直前）は PopoverItem
+        assert_eq!(
+            hit_test_window_with_context((pop_scroll.rect.x + 8.0, row0_mid_y), &ctx_scroll),
+            HitZone::PopoverItem(PopoverItemId::SubtitleNo)
+        );
+        assert_eq!(
+            hit_test_window_with_context((boundary_x - 0.1, row0_mid_y), &ctx_scroll),
+            HitZone::PopoverItem(PopoverItemId::SubtitleNo)
+        );
+        // 境界ちょうど・スクロールバー帯中央・右端直前は PopoverBackground
+        assert_eq!(
+            hit_test_window_with_context((boundary_x, row0_mid_y), &ctx_scroll),
+            HitZone::PopoverBackground
+        );
+        assert_eq!(
+            hit_test_window_with_context((pop_scroll.rect.right() - 5.0, row0_mid_y), &ctx_scroll),
+            HitZone::PopoverBackground
+        );
+        assert_eq!(
+            hit_test_window_with_context((pop_scroll.rect.right() - 0.5, row0_mid_y), &ctx_scroll),
+            HitZone::PopoverBackground
+        );
+
+        // POP-HIT-02: total_items <= visible_items（スクロールバー非表示）では popover_w 全幅が PopoverItem
+        let speed_ids = build_popover_item_ids(PopoverKind::Speed, &[]);
+        let pop_no_scroll =
+            compute_popover_layout(PopoverKind::Speed, win, &ctrl, &speed_ids, 0).expect("speed");
+        assert_eq!(pop_no_scroll.total_items, pop_no_scroll.visible_items);
+        assert!(
+            (pop_no_scroll.items[0].rect.width - pop_no_scroll.rect.width).abs() < 1e-9,
+            "スクロールバー非表示時は全幅が項目ヒット領域になること"
+        );
+        let ctx_no_scroll = HitTestContext {
+            window_size_logical: win,
+            overlay_visible: true,
+            fullscreen: false,
+            maximized: false,
+            is_live: false,
+            has_hour: false,
+            popover: Some(&pop_no_scroll),
+        };
+        let speed_row0_y = pop_no_scroll.items[0].rect.y + pop_no_scroll.items[0].rect.height * 0.5;
+        assert_eq!(
+            hit_test_window_with_context(
+                (pop_no_scroll.rect.right() - 0.5, speed_row0_y),
+                &ctx_no_scroll
+            ),
+            HitZone::PopoverItem(pop_no_scroll.items[0].id)
         );
     }
 }

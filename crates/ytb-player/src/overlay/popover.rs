@@ -7,7 +7,7 @@ use super::control_bar::{format_speed_label, quantize_speed_centi};
 use super::layout::{
     effective_overlay_scale, quantize_scale_milli, PopoverItemId, PopoverKind, PopoverLayout,
     POPOVER_PADDING_Y_LOGICAL, POPOVER_ROW_HEIGHT_LOGICAL, POPOVER_SCROLLBAR_MARGIN_LOGICAL,
-    POPOVER_SCROLLBAR_WIDTH_LOGICAL,
+    POPOVER_SCROLLBAR_TEXT_GAP_LOGICAL, POPOVER_SCROLLBAR_WIDTH_LOGICAL,
 };
 use super::raster::{
     draw_checkmark_icon, draw_rounded_rect_sdf, draw_text_in_box, truncate_title_with_ellipsis,
@@ -309,7 +309,7 @@ fn rasterize_popover(buf: &mut [u8], key: &PopoverVisualKey) {
     let font_size = (12.0 * s).clamp(10.0, 28.0);
     let row_x = 4.0 * s;
     let content_right = if has_scrollbar {
-        (sb_x - 3.0 * s).max(row_x)
+        (sb_x - (POPOVER_SCROLLBAR_TEXT_GAP_LOGICAL * scale) as f32).max(row_x)
     } else {
         (w as f32 - 4.0 * s).max(row_x)
     };

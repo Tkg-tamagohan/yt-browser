@@ -76,6 +76,12 @@ pub const POPOVER_MAX_VISIBLE_ITEMS: usize = 8;
 pub const POPOVER_MIN_VISIBLE_ITEMS: usize = 3;
 pub const POPOVER_SCROLLBAR_WIDTH_LOGICAL: f64 = 4.0;
 pub const POPOVER_SCROLLBAR_MARGIN_LOGICAL: f64 = 4.0;
+/// スクロールバー左端とアイテム行右端の論理余白（px）。描画とヒット領域の単一ソースとする。
+pub const POPOVER_SCROLLBAR_TEXT_GAP_LOGICAL: f64 = 3.0;
+/// スクロールバー表示時に右端へ予約する合計論理幅（px）。
+pub const POPOVER_SCROLLBAR_RESERVED_WIDTH_LOGICAL: f64 = POPOVER_SCROLLBAR_MARGIN_LOGICAL
+    + POPOVER_SCROLLBAR_WIDTH_LOGICAL
+    + POPOVER_SCROLLBAR_TEXT_GAP_LOGICAL;
 
 /// Zone 1 上辺リサイズ帯の論理高さ（px）。
 pub const RESIZE_TOP_LOGICAL: f64 = 6.0;
@@ -730,6 +736,12 @@ pub fn compute_popover_layout(
 
     let max_scroll_offset = total_items.saturating_sub(visible_items);
     let clamped_scroll = scroll_offset.min(max_scroll_offset);
+    let has_scrollbar = total_items > visible_items && visible_items > 0;
+    let item_w = if has_scrollbar {
+        (popover_w - POPOVER_SCROLLBAR_RESERVED_WIDTH_LOGICAL).max(0.0)
+    } else {
+        popover_w
+    };
     let mut items = Vec::with_capacity(visible_items);
     for (idx, &id) in item_ids
         .iter()
@@ -742,7 +754,7 @@ pub fn compute_popover_layout(
             rect: LogicalRect {
                 x,
                 y: y + POPOVER_PADDING_Y_LOGICAL + idx as f64 * POPOVER_ROW_HEIGHT_LOGICAL,
-                width: popover_w,
+                width: item_w,
                 height: POPOVER_ROW_HEIGHT_LOGICAL,
             },
         });

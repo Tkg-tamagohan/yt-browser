@@ -1396,3 +1396,46 @@ fn i482_win_01_video_decode_error_warning_deduplicates_by_generation_and_message
     assert!(app.sync_current_frame_generation(2));
     assert!(app.last_logged_video_error.is_none());
 }
+
+#[test]
+fn popover_scrollbar_right_strip_left_press_consumes_background_without_selecting_item() {
+    // POP-HIT-03: スクロールバー付き字幕ポップオーバーの右端帯クリックは ConsumeBackground、左側は PressItem
+    let win = (640.0, 400.0);
+    let ctrl = compute_control_bar_layout(win, false, false).expect("ctrl");
+    let tracks: Vec<OverlaySubTrack> = (1..=16)
+        .map(|id| OverlaySubTrack {
+            id,
+            language: format!("lang-{id}"),
+            automatic: false,
+        })
+        .collect();
+    let sub_ids = crate::overlay::build_popover_item_ids(PopoverKind::Subtitle, &tracks);
+    let pop =
+        crate::overlay::compute_popover_layout(PopoverKind::Subtitle, win, &ctrl, &sub_ids, 0)
+            .expect("popover");
+    let ctx = crate::overlay::HitTestContext {
+        window_size_logical: win,
+        overlay_visible: true,
+        fullscreen: false,
+        maximized: false,
+        is_live: false,
+        has_hour: false,
+        popover: Some(&pop),
+    };
+    let row0_y = pop.items[0].rect.y + pop.items[0].rect.height * 0.5;
+
+    let sb_hit =
+        crate::overlay::hit_test_window_with_context((pop.rect.right() - 2.0, row0_y), &ctx);
+    assert_eq!(sb_hit, HitZone::PopoverBackground);
+    assert_eq!(
+        classify_left_press_while_popover_open(sb_hit),
+        PopoverLeftPressDecision::ConsumeBackground
+    );
+
+    let item_hit = crate::overlay::hit_test_window_with_context((pop.rect.x + 12.0, row0_y), &ctx);
+    assert_eq!(item_hit, HitZone::PopoverItem(PopoverItemId::SubtitleNo));
+    assert_eq!(
+        classify_left_press_while_popover_open(item_hit),
+        PopoverLeftPressDecision::PressItem(PopoverItemId::SubtitleNo)
+    );
+}
