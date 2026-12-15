@@ -75,7 +75,7 @@ use crate::logic::ab::AbStore;
 use crate::logic::bookmark::BookmarkEditState;
 use crate::logic::chat::ChatBufferState;
 use crate::logic::deeplink::{OpenTarget, SeqDeduper};
-use crate::logic::feed::FeedKindFilter;
+use crate::logic::feed::{filter_channels_by_category, FeedKindFilter};
 use crate::logic::library::LibraryTab;
 use crate::logic::queue::{
     ArmTarget, PendingQueueAdd, PersistJob, QueueKey, QueuePanelSideTab, QueueStore,
@@ -1337,18 +1337,23 @@ impl ShellView {
             || self.feed.dropdown.is_some()
     }
 
-    /// 指定オートスクロール対象スロットが現在のフレームで実際にツリーへマウントされているか返す。
+    /// 指定スクロール対象スロットが現在のフレームで実際にツリーへマウントされているか返す。
     ///
     /// GPUI の `ScrollHandle` は要素がアンマウントされても最後の `bounds` / `max_offset` を保持し続けるため、
-    /// 非表示・空化・タブ切替・レイアウトモード切替でアンマウントされた瞬間に孤立セッションを強制解除する。
+    /// 非表示・空化・タブ切替・レイアウトモード切替でアンマウントされた瞬間に孤立セッションおよび
+    /// 残留ドラッグ／ホバー状態を強制解除するために使用する。
     fn is_autoscroll_target_mounted(&self, key: ScrollTargetKey, fixed_scroll: bool) -> bool {
         match key {
             ScrollTargetKey::MainScroll => !fixed_scroll,
             ScrollTargetKey::FeedList => {
-                self.active_tab == NavTab::Feed && !self.feed.display_rows.is_empty()
+                self.active_tab == NavTab::Feed
+                    && !self.feed.items.is_empty()
+                    && !self.feed.display_rows.is_empty()
             }
             ScrollTargetKey::FeedChannels => {
-                self.active_tab == NavTab::Feed && !self.feed.channels.is_empty()
+                self.active_tab == NavTab::Feed
+                    && !filter_channels_by_category(&self.feed.channels, self.feed.chan_cat_filter)
+                        .is_empty()
             }
             ScrollTargetKey::SearchList => {
                 self.active_tab == NavTab::Search
@@ -1377,6 +1382,14 @@ impl ShellView {
             ScrollTargetKey::LibraryPlaylistItems => {
                 self.active_tab == NavTab::Library
                     && self.library.session.active_tab == LibraryTab::Playlists
+                    && self.library.session.playlist.selected_id.is_some_and(|id| {
+                        self.library
+                            .session
+                            .video_actions
+                            .playlists
+                            .iter()
+                            .any(|p| p.id == id)
+                    })
                     && !self.library.session.playlist.items.is_empty()
             }
             ScrollTargetKey::LibraryPlaylists => {
@@ -1387,7 +1400,12 @@ impl ShellView {
             ScrollTargetKey::LibraryStats => {
                 self.active_tab == NavTab::Library
                     && self.library.session.active_tab == LibraryTab::Stats
-                    && self.library.session.stats.is_some()
+                    && self
+                        .library
+                        .session
+                        .stats
+                        .as_ref()
+                        .is_some_and(|s| s.entry_count > 0)
             }
             ScrollTargetKey::SettingsBody => self.active_tab == NavTab::Settings,
             ScrollTargetKey::RelatedPanel(inst) => {
@@ -1401,6 +1419,7 @@ impl ShellView {
             }
             ScrollTargetKey::EmbeddedChat(inst) => {
                 self.active_tab == NavTab::Play
+                    && self.cards.contains_key(&inst)
                     && self.chat_panels.get(&inst).is_some_and(|p| p.open)
             }
             ScrollTargetKey::QueueItems => {
@@ -1419,6 +1438,98 @@ impl ShellView {
                     && !self.bookmarks.is_empty()
             }
             ScrollTargetKey::ChatPopup => false,
+        }
+    }
+
+    /// 現在フレームでアンマウントされている全スクロールバーのドラッグ／ホバー残留状態を解除する。
+    ///
+    /// アンマウントされた `vertical_scrollbar_overlay` はウィンドウ `MouseMoveEvent` / `MouseUpEvent`
+    /// リスナーを登録できなくなるため、ドラッグ中にタブ切替や一覧空化が起きると `is_dragging()` が
+    /// 残留して全ペインの中ボタンオートスクロールやチャット自動追従を阻害するのを防ぐ。
+    fn reset_unmounted_scrollbars(&self, fixed_scroll: bool, cx: &mut gpui::App) {
+        let fixed = [
+            (ScrollTargetKey::MainScroll, &self.main_scrollbar),
+            (ScrollTargetKey::FeedList, &self.feed.list_scrollbar),
+            (ScrollTargetKey::FeedChannels, &self.feed.channels_scrollbar),
+            (ScrollTargetKey::SearchList, &self.search.list_scrollbar),
+            (
+                ScrollTargetKey::LibraryHistory,
+                &self.library.history_scrollbar,
+            ),
+            (
+                ScrollTargetKey::LibraryFavorites,
+                &self.library.favorites_scrollbar,
+            ),
+            (
+                ScrollTargetKey::LibraryWatchLater,
+                &self.library.watch_later_scrollbar,
+            ),
+            (
+                ScrollTargetKey::LibrarySearch,
+                &self.library.search_scrollbar,
+            ),
+            (
+                ScrollTargetKey::LibraryPlaylistItems,
+                &self.library.playlist_items_scrollbar,
+            ),
+            (
+                ScrollTargetKey::LibraryPlaylists,
+                &self.library.playlists_list_scrollbar,
+            ),
+            (ScrollTargetKey::LibraryStats, &self.library.stats_scrollbar),
+            (
+                ScrollTargetKey::SettingsBody,
+                &self.settings.sections_scrollbar,
+            ),
+            (ScrollTargetKey::QueueItems, &self.queue_items_scrollbar),
+            (ScrollTargetKey::QueueWaits, &self.queue_waits_scrollbar),
+            (
+                ScrollTargetKey::QueueBookmarks,
+                &self.queue_bookmarks_scrollbar,
+            ),
+        ];
+        for (key, sb) in fixed {
+            let active = {
+                let s = sb.read(cx);
+                s.is_dragging() || s.is_hovered()
+            };
+            if active && !self.is_autoscroll_target_mounted(key, fixed_scroll) {
+                sb.update(cx, |s, _| {
+                    s.reset_interaction();
+                });
+            }
+        }
+        for (&inst, card) in &self.cards {
+            if let Some(sb) = &card.related.scrollbar {
+                let active = {
+                    let s = sb.read(cx);
+                    s.is_dragging() || s.is_hovered()
+                };
+                if active
+                    && !self.is_autoscroll_target_mounted(
+                        ScrollTargetKey::RelatedPanel(u64::from(inst)),
+                        fixed_scroll,
+                    )
+                {
+                    sb.update(cx, |s, _| {
+                        s.reset_interaction();
+                    });
+                }
+            }
+        }
+        for (&inst, panel) in &self.chat_panels {
+            let active = {
+                let s = panel.scrollbar.read(cx);
+                s.is_dragging() || s.is_hovered()
+            };
+            if active
+                && !self
+                    .is_autoscroll_target_mounted(ScrollTargetKey::EmbeddedChat(inst), fixed_scroll)
+            {
+                panel.scrollbar.update(cx, |s, _| {
+                    s.reset_interaction();
+                });
+            }
         }
     }
 
@@ -2038,11 +2149,7 @@ impl Render for ShellView {
         {
             self.cancel_autoscroll(cx);
         }
-        if fixed_scroll {
-            self.main_scrollbar.update(cx, |s, _| {
-                s.cancel_drag();
-            });
-        }
+        self.reset_unmounted_scrollbars(fixed_scroll, cx);
 
         let body = match self.active_tab {
             NavTab::Play => self.render_play_tab(vp_w, cx).into_any_element(),

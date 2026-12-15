@@ -185,6 +185,13 @@ impl ScrollbarState {
         self.dragging_grab_offset_y.take().is_some()
     }
 
+    /// 対象ペインのアンマウント時や非スクロール化時にドラッグ状態・ホバー状態をまとめて解除する。
+    pub fn reset_interaction(&mut self) -> bool {
+        let mut changed = self.cancel_drag();
+        changed |= self.set_hovered(false);
+        changed
+    }
+
     fn set_hovered(&mut self, hovered: bool) -> bool {
         if self.hovered != hovered {
             self.hovered = hovered;
@@ -257,8 +264,7 @@ pub fn vertical_scrollbar_overlay(
                 // リサイズ・DPI 変更・コンテンツ減少等で非スクロール／極小領域になったらドラッグとホバーを安全解除する
                 if dragging_grab.is_some() || hovered {
                     state_paint.update(cx, |s, _| {
-                        s.cancel_drag();
-                        s.set_hovered(false);
+                        s.reset_interaction();
                     });
                 }
                 return;
@@ -1575,5 +1581,21 @@ mod tests {
             }
         ));
         assert_eq!(ctrl2.phase(), AutoScrollPhase::Toggled);
+    }
+
+    #[test]
+    fn sb_state_01_reset_interaction_clears_drag_and_hover() {
+        let mut state = ScrollbarState::new();
+        assert!(!state.reset_interaction());
+
+        assert!(state.set_hovered(true));
+        state.begin_drag(12.0);
+        assert!(state.is_hovered());
+        assert!(state.is_dragging());
+
+        assert!(state.reset_interaction());
+        assert!(!state.is_hovered());
+        assert!(!state.is_dragging());
+        assert!(!state.reset_interaction());
     }
 }
