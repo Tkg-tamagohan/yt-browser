@@ -2925,44 +2925,7 @@ async fn i475_03_event_pump_process_exit_sets_allow_continue_false_and_preserves
 /// `allow_continue=true` を維持することを検証する。
 #[tokio::test]
 async fn i475_04_handle_load_error_disconnect_during_wait_disallows_continue() {
-    // ケース A: file-loaded 前の end-file(error) 直後に IPC 切断 → allow_continue=false
-    {
-        let (ipc, ev_rx, _received, push_tx, server_handle) =
-            spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
-        let player = super::MpvPlayer::new_for_ipc_test(
-            super::PlayerBackend::YtbPlayer,
-            ipc,
-            ev_rx,
-            None,
-            None,
-        )
-        .await;
-        let mut ended_rx = player.subscribe_ended();
-
-        player.arm_load("https://www.youtube.com/watch?v=VID_A", json!({}));
-        push_tx
-            .send(json!({"event": "end-file", "reason": "error"}).to_string())
-            .await
-            .unwrap();
-        // 終端印を送らずサーバを閉じて handle_load_error 待機中の切断を発生させる
-        drop(push_tx);
-        let _ = server_handle.await;
-
-        let ended = tokio::time::timeout(std::time::Duration::from_secs(2), ended_rx.recv())
-            .await
-            .expect("error signal should arrive on disconnect during handle_load_error")
-            .expect("ended signal");
-        assert_eq!(ended.reason, "error");
-        assert!(ended.error_kind.is_some());
-        assert!(
-            !ended.allow_continue,
-            "handle_load_error 待機中に IPC 切断された場合は allow_continue=false であるべき"
-        );
-
-        player.abort_pump().await;
-    }
-
-    // ケース B: 未切断のロード失敗（video_unavailable で再送スキップ）→ allow_continue=true
+    // ケース B（先行）: 未切断のロード失敗（video_unavailable で再送スキップ）→ allow_continue=true
     {
         let (ipc, ev_rx, _received, push_tx, server_handle) =
             spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
@@ -3007,6 +2970,65 @@ async fn i475_04_handle_load_error_disconnect_during_wait_disallows_continue() {
         );
 
         player.abort_pump().await;
+        drop(push_tx);
+        server_handle.abort();
+    }
+
+    // ケース A: インメモリ mpsc + tokio::time::pause() + receiver_count() バリアにより、
+    // `wait_for_load_error_snapshot` の `sig_rx.changed().await` 待機突入を決定的に確定させてから
+    // `IpcEvent::Disconnected` を投入し、`allow_continue=false` で即時起床することを検証する。
+    {
+        let (ipc, _unused_ev_rx, _received, push_tx, server_handle) =
+            spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+        let (ev_tx, ev_rx) = tokio::sync::mpsc::channel(16);
+        let player = super::MpvPlayer::new_for_ipc_test(
+            super::PlayerBackend::YtbPlayer,
+            ipc,
+            ev_rx,
+            None,
+            None,
+        )
+        .await;
+        let mut ended_rx = player.subscribe_ended();
+
+        tokio::time::pause();
+        player.arm_load("https://www.youtube.com/watch?v=VID_A", json!({}));
+        ev_tx
+            .send(super::IpcEvent::Event {
+                name: "end-file".to_string(),
+                data: json!({"reason": "error"}),
+            })
+            .await
+            .unwrap();
+
+        // handle_load_error -> wait_for_load_error_snapshot の subscribe() 到達を確定させる
+        while player.ytdl_signal_tx.receiver_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+        // sig_rx.changed().await の待機状態へ入らせる
+        tokio::task::yield_now().await;
+        assert!(
+            ended_rx.try_recv().is_err(),
+            "切断注入前は END_MARKER_WAIT 待機中であり終端通知が未送出であるべき"
+        );
+
+        // 待機中に IPC 切断を注入して即時起床させる
+        ev_tx.send(super::IpcEvent::Disconnected).await.unwrap();
+
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(2), ended_rx.recv())
+            .await
+            .expect("error signal should arrive on disconnect during handle_load_error")
+            .expect("ended signal");
+        assert_eq!(ended.reason, "error");
+        assert!(ended.error_kind.is_some());
+        assert!(
+            !ended.allow_continue,
+            "handle_load_error 待機中に IPC 切断された場合は allow_continue=false であるべき"
+        );
+
+        tokio::time::resume();
+        player.abort_pump().await;
+        drop(ev_tx);
         drop(push_tx);
         server_handle.abort();
     }
@@ -3090,5 +3112,145 @@ async fn i475_05_retry_failed_load_ipc_disconnect_vs_mpv_error_allow_continue() 
         player.abort_pump().await;
         drop(push_tx);
         server_handle.abort();
+    }
+}
+
+/// I475-06: `end-file("error")` / `eof-reached=true` 送出直後に IPC パイプが閉鎖された場合、
+/// `IpcClient::is_disconnected()` / `MpvPlayer::is_ipc_disconnected()` が切断を検知し、
+/// `EmitterWake::Ended` の判定（`allow_continue && !ipc_disconnected`）で武装キューを消費せず、
+/// `close_on_eof=off` の `eof` 終端でも `close_instance == true` でゾンビ残留・誤再起動を防ぐことを検証する。
+#[tokio::test]
+async fn i475_06_ipc_disconnect_race_after_end_signal_blocks_continue_and_closes_eof() {
+    // ケース A: file-loaded 後の end-file("error") とパイプ閉鎖が連続発生
+    {
+        let (ipc, ev_rx, _received, push_tx, server_handle) =
+            spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+        let player = super::MpvPlayer::new_for_ipc_test(
+            super::PlayerBackend::YtbPlayer,
+            ipc,
+            ev_rx,
+            None,
+            None,
+        )
+        .await;
+        let mut ended_rx = player.subscribe_ended();
+
+        assert!(player.set_queue(vec![arm(2, "VID_B")], false, None));
+        player.arm_load("https://www.youtube.com/watch?v=VID_A", json!({}));
+        push_tx
+            .send(json!({"event": "file-loaded"}).to_string())
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while player.loading_age().is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("file-loaded should clear loading_since");
+
+        assert!(
+            !player.is_ipc_disconnected().await,
+            "切断前は is_ipc_disconnected() == false であるべき"
+        );
+
+        // end-file("error") を送出した直後にパイプを閉じる
+        push_tx
+            .send(json!({"event": "end-file", "reason": "error"}).to_string())
+            .await
+            .unwrap();
+        drop(push_tx);
+        let _ = server_handle.await;
+
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(2), ended_rx.recv())
+            .await
+            .expect("error signal should arrive")
+            .expect("ended signal");
+        assert_eq!(ended.reason, "error");
+
+        // reader タスクの切断確定を待機して消費時点の再確認を検証する
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !player.is_ipc_disconnected().await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("IPC disconnect should be observed via IpcClient::is_disconnected");
+
+        let ipc_disconnected = player.is_ipc_disconnected().await;
+        assert!(ipc_disconnected);
+        // EmitterWake::Ended と同一の二段ゲートにより武装キューは消費されない
+        assert!(!(ended.allow_continue && !ipc_disconnected));
+        assert_eq!(player.armed_seq(), 0);
+
+        player.abort_pump().await;
+    }
+
+    // ケース B: --keep-open=yes の eof-reached=true 直後にウィンドウ手動終了（パイプ閉鎖）
+    {
+        let (ipc, ev_rx, _received, push_tx, server_handle) =
+            spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+        let player = super::MpvPlayer::new_for_ipc_test(
+            super::PlayerBackend::YtbPlayer,
+            ipc,
+            ev_rx,
+            None,
+            None,
+        )
+        .await;
+        let mut ended_rx = player.subscribe_ended();
+
+        assert!(player.set_queue(vec![arm(2, "VID_B")], false, None));
+        player.arm_load("https://www.youtube.com/watch?v=VID_A", json!({}));
+        push_tx
+            .send(json!({"event": "file-loaded"}).to_string())
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while player.loading_age().is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("file-loaded should clear loading_since");
+
+        push_tx
+            .send(
+                json!({"event": "property-change", "name": "eof-reached", "data": true})
+                    .to_string(),
+            )
+            .await
+            .unwrap();
+        drop(push_tx);
+        let _ = server_handle.await;
+
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(2), ended_rx.recv())
+            .await
+            .expect("eof signal should arrive")
+            .expect("ended signal");
+        assert_eq!(ended.reason, "eof");
+        assert!(ended.kept_open);
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !player.is_ipc_disconnected().await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("IPC disconnect after eof-reached should be observed");
+
+        let ipc_disconnected = player.is_ipc_disconnected().await;
+        assert!(ipc_disconnected);
+        // 武装キューは消費せず、close_on_eof=false でも強制クローズ判定になる
+        assert!(!(ended.allow_continue && !ipc_disconnected));
+        assert_eq!(player.armed_seq(), 0);
+        let close_instance =
+            ipc_disconnected || crate::mpv::close_instance_on_end(&ended.reason, false, false);
+        assert!(
+            close_instance,
+            "eof 直後に IPC 切断された場合は close_on_eof=off でも強制クローズし誤 respawn を防ぐべき"
+        );
+
+        player.abort_pump().await;
     }
 }

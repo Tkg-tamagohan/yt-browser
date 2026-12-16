@@ -505,6 +505,13 @@ impl MpvPlayer {
         let _ = self.ended_tx.send(EndedSignal::terminal_only(reason));
     }
 
+    /// `ytdl_errors` の切断記録または現在の `IpcClient` 状態から、
+    /// ワーカーとの IPC が切断・破損済みかを返す。
+    pub(crate) async fn is_ipc_disconnected(&self) -> bool {
+        let ytdl_disconnected = lock(&self.ytdl_errors).is_disconnected();
+        ytdl_disconnected || self.ipc.read().await.is_disconnected()
+    }
+
     pub(crate) fn state_dirty(&self) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.state_dirty)
     }

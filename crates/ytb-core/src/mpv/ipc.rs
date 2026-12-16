@@ -130,6 +130,10 @@ pub struct IpcClient {
     /// true の間は後続コマンドを即 `IpcError::Closed` として弾き、reader タスクは維持して
     /// ウォッチドッグ `ping()` 失敗から `respawn()` 自動復旧へ乗せる。
     broken: AtomicBool,
+    /// reader タスクが EOF または I/O エラーで終了したフラグ。
+    /// `IpcEvent::Disconnected` の配送や処理より先に同期参照し、
+    /// 終端通知後の継続再生や残留判定の競合（陳腐化）を防ぐ。
+    disconnected: Arc<AtomicBool>,
     #[cfg(test)]
     test_stall_write: AtomicBool,
     reader: tokio::task::JoinHandle<()>,
@@ -148,17 +152,30 @@ impl IpcClient {
         let (read_half, write_half) = imp::connect(path).await?;
         let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(HashMap::new()));
         let last_rx = Arc::new(Mutex::new(Instant::now()));
-        let reader = spawn_reader(read_half, events, pending.clone(), last_rx.clone());
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let reader = spawn_reader(
+            read_half,
+            events,
+            pending.clone(),
+            last_rx.clone(),
+            disconnected.clone(),
+        );
         Ok(Self {
             writer: AsyncMutex::new(write_half),
             pending,
             next_request_id: AtomicU64::new(1),
             last_rx,
             broken: AtomicBool::new(false),
+            disconnected,
             #[cfg(test)]
             test_stall_write: AtomicBool::new(false),
             reader,
         })
+    }
+
+    /// reader タスクの切断終了またはフレーム破損により IPC が使用不能なら true。
+    pub fn is_disconnected(&self) -> bool {
+        self.disconnected.load(Ordering::Acquire) || self.broken.load(Ordering::Acquire)
     }
 
     /// 直近の受信からの経過時間（ウォッチドッグの判定入力）。
@@ -422,6 +439,7 @@ fn spawn_reader(
     events: mpsc::Sender<IpcEvent>,
     pending: Arc<Mutex<PendingMap>>,
     last_rx: Arc<Mutex<Instant>>,
+    disconnected: Arc<AtomicBool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut reader = BufReader::new(read);
@@ -443,6 +461,8 @@ fn spawn_reader(
                 Ok(BoundedLine::Eof) | Err(_) => break,
             }
         }
+        // pending 解決と Disconnected 通知より先に切断確定を公開する
+        disconnected.store(true, Ordering::Release);
         // 応答待ちのコマンドをすべて失敗させてから切断を通知する
         for (_, tx) in lock(&pending).drain() {
             let _ = tx.send(Err(IpcError::Closed));

@@ -795,10 +795,11 @@ impl PlayerManager {
                         // （FR-10、仕様決定 S。途中失敗の終端でも次へ進む暫定仕様）。
                         // ワーカー終了・IPC 切断済みの終端や非継続理由では次項目を消費しない。
                         // ロードに失敗した場合は通常どおり終端処理へ進む。
+                        let ipc_disconnected = player.is_ipc_disconnected().await;
                         let mut continued = false;
                         let mut continued_video_id: Option<String> = None;
                         let mut continued_uid: Option<i64> = None;
-                        if allow_continue {
+                        if allow_continue && !ipc_disconnected {
                             if let Some(next) = player.take_next_for_end(&reason, &ended_video) {
                                 let next_id = next.video_id.clone();
                                 match player
@@ -828,12 +829,19 @@ impl PlayerManager {
                         }
                         // 終端時点の設定値で自動クローズを判定する（FR-43、
                         // 仕様決定 BS）。非継続の eof 終端だけが設定に従い、
-                        // off（既定）ではインスタンスとカードを残す
+                        // off（既定）ではインスタンスとカードを残す。
+                        // ただし消費時点（または継続失敗後）に IPC が切断済みなら、
+                        // 閉じたウィンドウの残留とウォッチドッグ誤再起動を防ぐため強制クローズする。
+                        let ipc_disconnected_after = if ipc_disconnected || continued {
+                            ipc_disconnected
+                        } else {
+                            player.is_ipc_disconnected().await
+                        };
                         let close_on_eof = close_on_eof_enabled(
                             db.setting_get(SETTING_PLAYER_CLOSE_ON_EOF).ok().flatten(),
                         );
-                        let close_instance =
-                            close_instance_on_end(&reason, continued, close_on_eof);
+                        let close_instance = ipc_disconnected_after
+                            || close_instance_on_end(&reason, continued, close_on_eof);
                         let payload = PlayerEnded {
                             instance_id: player.instance_id(),
                             video_id: ended_video.clone(),
