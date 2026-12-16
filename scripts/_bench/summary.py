@@ -318,12 +318,20 @@ def summarize_process_tree_samples(
             "max_core_cpu_pct": None,
             "median_working_set_mib": None,
             "max_working_set_mib": None,
+            "window_max_working_set_mib": None,
+            "peak_working_set_mib": None,
+            "peak_root_working_set_mib": None,
+            "peak_child_working_set_mib": None,
             "median_root_working_set_mib": None,
             "median_child_working_set_mib": None,
             "median_private_mib": None,
             "max_private_mib": None,
+            "window_max_private_mib": None,
+            "peak_pagefile_mib": None,
             "median_root_private_mib": None,
             "median_child_private_mib": None,
+            "median_vram_dedicated_mib": None,
+            "max_vram_dedicated_mib": None,
             "max_process_count": 0,
         }
 
@@ -333,6 +341,11 @@ def summarize_process_tree_samples(
     priv_total_list: list[float] = []
     priv_root_list: list[float] = []
     priv_child_list: list[float] = []
+    peak_ws_total_list: list[float] = []
+    peak_ws_root_list: list[float] = []
+    peak_ws_child_list: list[float] = []
+    peak_pf_total_list: list[float] = []
+    vram_total_list: list[float] = []
     max_procs = 0
 
     for s in samples:
@@ -342,15 +355,37 @@ def summarize_process_tree_samples(
         c_ws = 0
         r_priv = 0
         c_priv = 0
+        r_peak_ws = 0
+        c_peak_ws = 0
+        t_peak_pf = 0
+        has_peak_ws = False
+        has_peak_pf = False
+        proc_vram_sum = 0
+        has_proc_vram = False
         for pinfo in procs.values():
             ws = int(pinfo.get("working_set_bytes") or 0)
             priv = int(pinfo.get("private_bytes") or 0)
+            p_ws_raw = pinfo.get("peak_working_set_bytes")
+            p_pf_raw = pinfo.get("peak_pagefile_bytes")
+            vram_raw = pinfo.get("vram_dedicated_bytes")
             if pinfo.get("is_root"):
                 r_ws += ws
                 r_priv += priv
+                if p_ws_raw is not None:
+                    r_peak_ws += int(p_ws_raw)
+                    has_peak_ws = True
             else:
                 c_ws += ws
                 c_priv += priv
+                if p_ws_raw is not None:
+                    c_peak_ws += int(p_ws_raw)
+                    has_peak_ws = True
+            if p_pf_raw is not None:
+                t_peak_pf += int(p_pf_raw)
+                has_peak_pf = True
+            if vram_raw is not None:
+                proc_vram_sum += int(vram_raw)
+                has_proc_vram = True
         mib = 1024 * 1024
         ws_root_list.append(r_ws / mib)
         ws_child_list.append(c_ws / mib)
@@ -358,6 +393,16 @@ def summarize_process_tree_samples(
         priv_root_list.append(r_priv / mib)
         priv_child_list.append(c_priv / mib)
         priv_total_list.append((r_priv + c_priv) / mib)
+        if has_peak_ws:
+            peak_ws_root_list.append(r_peak_ws / mib)
+            peak_ws_child_list.append(c_peak_ws / mib)
+            peak_ws_total_list.append((r_peak_ws + c_peak_ws) / mib)
+        if has_peak_pf:
+            peak_pf_total_list.append(t_peak_pf / mib)
+        if s.get("vram_dedicated_bytes") is not None:
+            vram_total_list.append(int(s["vram_dedicated_bytes"]) / mib)
+        elif has_proc_vram:
+            vram_total_list.append(proc_vram_sum / mib)
 
     sys_cpu_list: list[float] = []
     core_cpu_list: list[float] = []
@@ -396,6 +441,8 @@ def summarize_process_tree_samples(
     def _max_or_none(vals: list[float]) -> float | None:
         return round(float(max(vals)), 3) if vals else None
 
+    win_max_ws = _max_or_none(ws_total_list)
+    win_max_priv = _max_or_none(priv_total_list)
     return {
         "sample_count": len(samples),
         "interval_count": len(sys_cpu_list),
@@ -408,13 +455,21 @@ def summarize_process_tree_samples(
         "mean_core_cpu_pct": _mean_or_none(core_cpu_list),
         "max_core_cpu_pct": _max_or_none(core_cpu_list),
         "median_working_set_mib": median_or_none(ws_total_list),
-        "max_working_set_mib": _max_or_none(ws_total_list),
+        "max_working_set_mib": win_max_ws,
+        "window_max_working_set_mib": win_max_ws,
+        "peak_working_set_mib": _max_or_none(peak_ws_total_list),
+        "peak_root_working_set_mib": _max_or_none(peak_ws_root_list),
+        "peak_child_working_set_mib": _max_or_none(peak_ws_child_list),
         "median_root_working_set_mib": median_or_none(ws_root_list),
         "median_child_working_set_mib": median_or_none(ws_child_list),
         "median_private_mib": median_or_none(priv_total_list),
-        "max_private_mib": _max_or_none(priv_total_list),
+        "max_private_mib": win_max_priv,
+        "window_max_private_mib": win_max_priv,
+        "peak_pagefile_mib": _max_or_none(peak_pf_total_list),
         "median_root_private_mib": median_or_none(priv_root_list),
         "median_child_private_mib": median_or_none(priv_child_list),
+        "median_vram_dedicated_mib": median_or_none(vram_total_list),
+        "max_vram_dedicated_mib": _max_or_none(vram_total_list),
         "max_process_count": max_procs,
     }
 

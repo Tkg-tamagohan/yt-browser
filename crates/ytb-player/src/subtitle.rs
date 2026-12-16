@@ -614,6 +614,11 @@ impl SubtitleRenderer {
         })
     }
 
+    /// システムフォントを用いて字幕テキストを指定幅で折り返す。
+    pub fn wrap_lines(&self, lines: &[String], font_size: f32, max_width: f32) -> Vec<String> {
+        wrap_lines(&self.font, lines, font_size, max_width)
+    }
+
     pub fn render(&self, frame: &mut RgbaFrame, lines: &[String]) -> Result<(), YtbError> {
         if lines.is_empty() || frame.width == 0 || frame.height == 0 {
             return Ok(());

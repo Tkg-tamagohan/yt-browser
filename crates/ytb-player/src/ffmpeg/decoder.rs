@@ -639,11 +639,16 @@ fn convert_decoded_video_frame(
             false
         }
     };
+    let convert_started = crate::model::perf_stages::start();
     if use_zero_copy {
         #[cfg(windows)]
         {
             let zc = zero_copy.as_mut().expect("zero_copy checked above");
-            zc.build_gpu_frame(decoded, decoder_sar, cancel)
+            let res = zc.build_gpu_frame(decoded, decoder_sar, cancel);
+            if matches!(res, Ok(Some(_))) {
+                crate::model::perf_stages::record_decode_convert(convert_started, true);
+            }
+            res
         }
         #[cfg(not(windows))]
         {
@@ -659,7 +664,12 @@ fn convert_decoded_video_frame(
         if cancel.load(Ordering::Acquire) {
             return Ok(None);
         }
-        convert_frame_to_yuv420(decoded_ref, scaler_state, decoder_sar, Some(plane_pool)).map(Some)
+        let res = convert_frame_to_yuv420(decoded_ref, scaler_state, decoder_sar, Some(plane_pool))
+            .map(Some);
+        if matches!(res, Ok(Some(_))) {
+            crate::model::perf_stages::record_decode_convert(convert_started, false);
+        }
+        res
     }
 }
 
@@ -849,8 +859,11 @@ fn drain_video_frames(
             return Ok(produced_frame);
         }
         let mut decoded = Video::empty();
-        match decoder.receive_frame(&mut decoded) {
+        let receive_started = crate::model::perf_stages::start();
+        let receive_result = decoder.receive_frame(&mut decoded);
+        match receive_result {
             Ok(()) => {
+                crate::model::perf_stages::record_decode_receive(receive_started);
                 let Some(raw_pts) = decoded.timestamp().or_else(|| decoded.pts()) else {
                     continue;
                 };

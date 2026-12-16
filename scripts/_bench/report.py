@@ -28,12 +28,19 @@ def format_markdown_summary(report: dict[str, Any]) -> str:
 
     m1 = metrics.get("m1")
     if m1:
-        val = (
-            f"{m1.get('size_bytes'):,} B ({m1.get('size_mib')} MiB)"
-            if m1.get("size_bytes") is not None
-            else "-"
+        if m1.get("size_bytes") is not None:
+            verdict = m1.get("verdict")
+            verdict_suffix = f" [{verdict} <= {m1.get('limit_mib')} MiB]" if verdict else ""
+            val = f"{m1.get('size_bytes'):,} B ({m1.get('size_mib')} MiB){verdict_suffix}"
+            if m1.get("ytb_player_size_mib") is not None:
+                val += f" / ytb-player {m1.get('ytb_player_size_mib')} MiB"
+        else:
+            val = "-"
+        note = m1.get("cargo_bloat_note") or (
+            "cargo bloat 取得済"
+            if m1.get("cargo_bloat_top30")
+            else ("llvm-objdump 取得済" if m1.get("pe_sections") else "")
         )
-        note = m1.get("cargo_bloat_note") or ("cargo bloat 取得済" if m1.get("cargo_bloat_top30") else "")
         row("M1", m1, val, note)
 
     m2 = metrics.get("m2")
@@ -129,13 +136,25 @@ def format_markdown_summary(report: dict[str, Any]) -> str:
         for key, label in (("play_1w", "単窓再生"), ("play_4w", "4 窓再生")):
             pm = target_metrics.get(key)
             if pm:
-                val = (
-                    f"CPU {pm.get('median_system_cpu_pct')}% (1コア {pm.get('median_core_cpu_pct')}%) / "
-                    f"WS {pm.get('median_working_set_mib')} MiB / Priv {pm.get('median_private_mib')} MiB / "
-                    f"Drop {pm.get('overall_drop_rate_pct')}%"
-                    if pm.get("median_system_cpu_pct") is not None
-                    else "-"
-                )
+                if pm.get("median_system_cpu_pct") is not None:
+                    ws_extra = ""
+                    if pm.get("window_max_working_set_mib") is not None:
+                        ws_extra += f" (窓max {pm.get('window_max_working_set_mib')})"
+                    if pm.get("peak_working_set_mib") is not None:
+                        ws_extra += f" (Peak {pm.get('peak_working_set_mib')})"
+                    vram_part = (
+                        f" / VRAM {pm.get('median_vram_dedicated_mib')} MiB (max {pm.get('max_vram_dedicated_mib')})"
+                        if pm.get("median_vram_dedicated_mib") is not None
+                        else ""
+                    )
+                    val = (
+                        f"CPU {pm.get('median_system_cpu_pct')}% (1コア {pm.get('median_core_cpu_pct')}%) / "
+                        f"WS {pm.get('median_working_set_mib')} MiB{ws_extra} / "
+                        f"Priv {pm.get('median_private_mib')} MiB{vram_part} / "
+                        f"Drop {pm.get('overall_drop_rate_pct')}%"
+                    )
+                else:
+                    val = "-"
                 row(f"{prefix}{label}", pm, val, pm.get("reason") or pm.get("error") or f"windows={pm.get('window_count')}")
 
     _append_phase4b_rows(metrics)

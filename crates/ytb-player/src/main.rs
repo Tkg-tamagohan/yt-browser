@@ -46,6 +46,7 @@ fn main() {
             } else {
                 run_ipc_only_player(*options)
             };
+            ytb_player::model::perf_stages::flush_summary_if_enabled();
             std::process::exit(exit_code);
         }
     }

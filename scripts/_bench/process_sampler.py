@@ -38,7 +38,7 @@ def parse_windows_memory_json(text: str) -> dict[str, Any]:
         pids = []
     ws_bytes = int(data.get("working_set_bytes") or 0)
     priv_bytes = int(data.get("private_bytes") or 0)
-    return {
+    out: dict[str, Any] = {
         "process_count": int(data.get("process_count") or 0),
         "pids": pids,
         "working_set_bytes": ws_bytes,
@@ -46,6 +46,15 @@ def parse_windows_memory_json(text: str) -> dict[str, Any]:
         "working_set_mib": round(ws_bytes / (1024 * 1024), 2),
         "private_mib": round(priv_bytes / (1024 * 1024), 2),
     }
+    if data.get("peak_working_set_bytes") is not None:
+        peak_ws = int(data["peak_working_set_bytes"])
+        out["peak_working_set_bytes"] = peak_ws
+        out["peak_working_set_mib"] = round(peak_ws / (1024 * 1024), 2)
+    if data.get("peak_pagefile_bytes") is not None:
+        peak_pf = int(data["peak_pagefile_bytes"])
+        out["peak_pagefile_bytes"] = peak_pf
+        out["peak_pagefile_mib"] = round(peak_pf / (1024 * 1024), 2)
+    return out
 
 
 def minimize_process_windows(pid: int) -> bool:
@@ -108,11 +117,15 @@ $pids = @($visited)
 $procs = @(Get-Process -Id $pids -ErrorAction SilentlyContinue | Where-Object {{ $_ -ne $null }})
 $ws = if ($procs.Count -gt 0) {{ ($procs | Measure-Object -Property WorkingSet64 -Sum).Sum }} else {{ 0 }}
 $priv = if ($procs.Count -gt 0) {{ ($procs | Measure-Object -Property PrivateMemorySize64 -Sum).Sum }} else {{ 0 }}
+$peakWs = if ($procs.Count -gt 0) {{ ($procs | Measure-Object -Property PeakWorkingSet64 -Sum).Sum }} else {{ 0 }}
+$peakPf = if ($procs.Count -gt 0) {{ ($procs | Measure-Object -Property PeakPagedMemorySize64 -Sum).Sum }} else {{ 0 }}
 [PSCustomObject]@{{
     process_count = $procs.Count
     pids = @($procs | ForEach-Object {{ $_.Id }})
     working_set_bytes = [int64]($ws)
     private_bytes = [int64]($priv)
+    peak_working_set_bytes = [int64]($peakWs)
+    peak_pagefile_bytes = [int64]($peakPf)
 }} | ConvertTo-Json -Compress
 """
     res = subprocess.run(
@@ -299,15 +312,21 @@ def _sample_process_tree_windows_ctypes(root_pid: int) -> dict[str, Any]:
             pmc.cb = ctypes.sizeof(PROCESS_MEMORY_COUNTERS_EX)
             ws_bytes = 0
             priv_bytes = 0
+            peak_ws_bytes = 0
+            peak_pagefile_bytes = 0
             if kernel32.K32GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb):
                 ws_bytes = int(pmc.WorkingSetSize)
                 priv_bytes = int(pmc.PrivateUsage)
+                peak_ws_bytes = int(pmc.PeakWorkingSetSize)
+                peak_pagefile_bytes = int(pmc.PeakPagefileUsage)
             processes[pid] = {
                 "name": names.get(pid, ""),
                 "is_root": pid == root_pid,
                 "cpu_sec": cpu_sec,
                 "working_set_bytes": ws_bytes,
                 "private_bytes": priv_bytes,
+                "peak_working_set_bytes": peak_ws_bytes,
+                "peak_pagefile_bytes": peak_pagefile_bytes,
             }
         finally:
             kernel32.CloseHandle(handle)
@@ -359,16 +378,22 @@ def _sample_process_tree_linux(root_pid: int) -> dict[str, Any]:
         name, cpu_sec = stat_map[pid]
         rss_bytes = 0
         priv_bytes = 0
+        peak_ws_bytes = 0
+        peak_pagefile_bytes = 0
         try:
             status = Path(f"/proc/{pid}/status").read_text(encoding="utf-8", errors="ignore")
             m_rss = re.search(r"^VmRSS:\s+(\d+)\s+kB", status, re.MULTILINE)
             m_anon = re.search(r"^RssAnon:\s+(\d+)\s+kB", status, re.MULTILINE)
+            m_hwm = re.search(r"^VmHWM:\s+(\d+)\s+kB", status, re.MULTILINE)
+            m_peak = re.search(r"^VmPeak:\s+(\d+)\s+kB", status, re.MULTILINE)
             if m_rss:
                 rss_bytes = int(m_rss.group(1)) * 1024
             if m_anon:
                 priv_bytes = int(m_anon.group(1)) * 1024
             else:
                 priv_bytes = rss_bytes
+            peak_ws_bytes = int(m_hwm.group(1)) * 1024 if m_hwm else rss_bytes
+            peak_pagefile_bytes = int(m_peak.group(1)) * 1024 if m_peak else priv_bytes
         except OSError:
             pass
         processes[pid] = {
@@ -377,14 +402,237 @@ def _sample_process_tree_linux(root_pid: int) -> dict[str, Any]:
             "cpu_sec": cpu_sec,
             "working_set_bytes": rss_bytes,
             "private_bytes": priv_bytes,
+            "peak_working_set_bytes": peak_ws_bytes,
+            "peak_pagefile_bytes": peak_pagefile_bytes,
         }
     return {"monotonic": ts, "root_pid": root_pid, "processes": processes}
 
 
-def sample_process_tree_snapshot(root_pid: int) -> dict[str, Any]:
-    """親 PID と全子孫の CPU 時間・メモリ 1 サンプルを取得する。"""
+_PDH_VRAM_PID_RE = re.compile(r"^pid_(\d+)_", re.IGNORECASE)
+
+
+def parse_pdh_vram_instance_pid(instance_name: str) -> int | None:
+    """Windows PDH `\\GPU Process Memory(*)\\Dedicated Usage` インスタンス名から PID を抽出する。"""
+    m = _PDH_VRAM_PID_RE.match(instance_name.strip())
+    if not m:
+        return None
+    try:
+        return int(m.group(1))
+    except ValueError:
+        return None
+
+
+class PdhVramSampler:
+    """`pdh.dll` 直接呼び出しによる低頻度 GPU Dedicated VRAM サンプラー（PowerShell `Get-Counter` 不使用）。"""
+
+    _PDH_FMT_LARGE = 0x00000400
+    _PDH_MORE_DATA = 0x800007D2
+    _PDH_CSTATUS_VALID_DATA = 0x00000000
+    _PDH_CSTATUS_NEW_DATA = 0x00000001
+    _COUNTER_PATH = r"\GPU Process Memory(*)\Dedicated Usage"
+
+    def __init__(self, min_interval_sec: float = 5.0) -> None:
+        self._min_interval_sec = max(0.0, float(min_interval_sec))
+        self._last_sample_ts: float | None = None
+        self._last_pid_map: dict[int, int] | None = None
+        self._pdh: Any = None
+        self._query: Any = None
+        self._counter: Any = None
+        self._item_type: Any = None
+        self._initialized = False
+        self._failed = False
+
+    def _ensure_open(self) -> bool:
+        if os.name != "nt" or self._failed:
+            return False
+        if self._initialized:
+            return True
+        try:
+            from ctypes import wintypes
+
+            class _PDH_FMT_COUNTERVALUE_UNION(ctypes.Union):
+                _fields_ = [
+                    ("longValue", ctypes.c_long),
+                    ("doubleValue", ctypes.c_double),
+                    ("largeValue", ctypes.c_longlong),
+                    ("AnsiStringValue", ctypes.c_char_p),
+                    ("WideStringValue", ctypes.c_wchar_p),
+                ]
+
+            class _PDH_FMT_COUNTERVALUE(ctypes.Structure):
+                _fields_ = [
+                    ("CStatus", wintypes.DWORD),
+                    ("value", _PDH_FMT_COUNTERVALUE_UNION),
+                ]
+
+            class _PDH_FMT_COUNTERVALUE_ITEM_W(ctypes.Structure):
+                _fields_ = [
+                    ("szName", ctypes.c_wchar_p),
+                    ("FmtValue", _PDH_FMT_COUNTERVALUE),
+                ]
+
+            pdh = ctypes.WinDLL("pdh", use_last_error=True)
+            pdh.PdhOpenQueryW.argtypes = [
+                ctypes.c_wchar_p,
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_void_p),
+            ]
+            pdh.PdhOpenQueryW.restype = ctypes.c_uint32
+            pdh.PdhAddEnglishCounterW.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_wchar_p,
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_void_p),
+            ]
+            pdh.PdhAddEnglishCounterW.restype = ctypes.c_uint32
+            pdh.PdhCollectQueryData.argtypes = [ctypes.c_void_p]
+            pdh.PdhCollectQueryData.restype = ctypes.c_uint32
+            pdh.PdhGetFormattedCounterArrayW.argtypes = [
+                ctypes.c_void_p,
+                wintypes.DWORD,
+                ctypes.POINTER(wintypes.DWORD),
+                ctypes.POINTER(wintypes.DWORD),
+                ctypes.c_void_p,
+            ]
+            pdh.PdhGetFormattedCounterArrayW.restype = ctypes.c_uint32
+            pdh.PdhCloseQuery.argtypes = [ctypes.c_void_p]
+            pdh.PdhCloseQuery.restype = ctypes.c_uint32
+
+            query = ctypes.c_void_p()
+            counter = ctypes.c_void_p()
+            if pdh.PdhOpenQueryW(None, 0, ctypes.byref(query)) != 0:
+                self._failed = True
+                return False
+            if pdh.PdhAddEnglishCounterW(query, self._COUNTER_PATH, 0, ctypes.byref(counter)) != 0:
+                pdh.PdhCloseQuery(query)
+                self._failed = True
+                return False
+            self._pdh = pdh
+            self._query = query
+            self._counter = counter
+            self._item_type = _PDH_FMT_COUNTERVALUE_ITEM_W
+            self._initialized = True
+            return True
+        except Exception:
+            self._failed = True
+            return False
+
+    def sample_all_pids(self, *, force: bool = False) -> dict[int, int] | None:
+        """全プロセスの Dedicated VRAM バイト数（PID -> bytes）を低頻度で取得する。"""
+        now = time.monotonic()
+        if (
+            not force
+            and self._last_sample_ts is not None
+            and (now - self._last_sample_ts) < self._min_interval_sec
+        ):
+            return self._last_pid_map
+        if not self._ensure_open():
+            return None
+        try:
+            from ctypes import wintypes
+
+            if self._pdh.PdhCollectQueryData(self._query) != 0:
+                return None
+            buf_size = wintypes.DWORD(0)
+            item_count = wintypes.DWORD(0)
+            st = self._pdh.PdhGetFormattedCounterArrayW(
+                self._counter,
+                self._PDH_FMT_LARGE,
+                ctypes.byref(buf_size),
+                ctypes.byref(item_count),
+                None,
+            )
+            if st != self._PDH_MORE_DATA or buf_size.value == 0 or item_count.value == 0:
+                self._last_sample_ts = now
+                self._last_pid_map = {}
+                return self._last_pid_map
+            raw_buf = ctypes.create_string_buffer(buf_size.value)
+            st = self._pdh.PdhGetFormattedCounterArrayW(
+                self._counter,
+                self._PDH_FMT_LARGE,
+                ctypes.byref(buf_size),
+                ctypes.byref(item_count),
+                ctypes.byref(raw_buf),
+            )
+            if st != 0:
+                return None
+            arr_type = self._item_type * item_count.value
+            items = ctypes.cast(raw_buf, ctypes.POINTER(arr_type)).contents
+            by_pid: dict[int, int] = {}
+            for i in range(item_count.value):
+                item = items[i]
+                name = item.szName
+                if not name:
+                    continue
+                cstatus = int(item.FmtValue.CStatus)
+                if cstatus not in (self._PDH_CSTATUS_VALID_DATA, self._PDH_CSTATUS_NEW_DATA):
+                    continue
+                pid = parse_pdh_vram_instance_pid(name)
+                if pid is None:
+                    continue
+                val = max(0, int(item.FmtValue.value.largeValue))
+                by_pid[pid] = by_pid.get(pid, 0) + val
+            self._last_sample_ts = now
+            self._last_pid_map = by_pid
+            return by_pid
+        except Exception:
+            return None
+
+    def close(self) -> None:
+        if self._initialized and self._pdh is not None and self._query is not None:
+            try:
+                self._pdh.PdhCloseQuery(self._query)
+            except Exception:
+                pass
+        self._initialized = False
+        self._query = None
+        self._counter = None
+
+    def __enter__(self) -> PdhVramSampler:
+        return self
+
+    def __exit__(self, *_args: Any) -> None:
+        self.close()
+
+
+def sample_process_tree_vram_windows_pdh(
+    pids: list[int] | set[int],
+    sampler: PdhVramSampler | None = None,
+    *,
+    force: bool = False,
+) -> dict[int, int] | None:
+    """指定 PID 集合に対する Dedicated VRAM バイト数を `pdh.dll` 経由で返す。"""
+    if os.name != "nt":
+        return None
+    if sampler is not None:
+        all_map = sampler.sample_all_pids(force=force)
+    else:
+        with PdhVramSampler(min_interval_sec=0.0) as tmp:
+            all_map = tmp.sample_all_pids(force=True)
+    if all_map is None:
+        return None
+    return {pid: all_map.get(pid, 0) for pid in pids}
+
+
+def sample_process_tree_snapshot(
+    root_pid: int,
+    *,
+    vram_sampler: PdhVramSampler | None = None,
+) -> dict[str, Any]:
+    """親 PID と全子孫の CPU 時間・メモリ（および任意の低頻度 VRAM）1 サンプルを取得する。"""
     if os.name == "nt":
-        return _sample_process_tree_windows_ctypes(root_pid)
+        snap = _sample_process_tree_windows_ctypes(root_pid)
+        if vram_sampler is not None:
+            procs = snap.get("processes") or {}
+            vram_map = sample_process_tree_vram_windows_pdh(list(procs.keys()), sampler=vram_sampler)
+            if vram_map is not None:
+                total_vram = 0
+                for pid, pinfo in procs.items():
+                    v_bytes = int(vram_map.get(pid, 0))
+                    pinfo["vram_dedicated_bytes"] = v_bytes
+                    total_vram += v_bytes
+                snap["vram_dedicated_bytes"] = total_vram
+        return snap
     return _sample_process_tree_linux(root_pid)
 
 

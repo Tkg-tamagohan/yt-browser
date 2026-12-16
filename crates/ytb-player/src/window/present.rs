@@ -585,6 +585,7 @@ impl PlayerWindowApp {
             .as_ref()
             .map(|buf| &buf[..overlays_len])
             .unwrap_or(&[]);
+        let present_started = crate::model::perf_stages::start();
         let result = {
             #[cfg(windows)]
             {
@@ -617,6 +618,7 @@ impl PlayerWindowApp {
             }
         };
         if matches!(result, SurfaceDrawResult::Presented) {
+            crate::model::perf_stages::record_present(present_started);
             self.last_drawn_overlay_visible = rendered_keys.title_bar.is_some()
                 || rendered_keys.control_bar.is_some()
                 || rendered_keys.popover.is_some();

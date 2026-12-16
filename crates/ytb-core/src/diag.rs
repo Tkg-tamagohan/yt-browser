@@ -179,7 +179,7 @@ const SECRET_SETTING_FRAGMENTS: &[&str] = &[
 /// 5. 単独で現れる `Bearer <トークン>` および Google API キー（`AIza...`）を `***` に置き換える
 /// 6. 上記に残った汎用のユーザーディレクトリ（`C:\Users\<名>`・`/home/<名>`・
 ///    `/Users/<名>`）のユーザー名を `***` に置き換える
-pub(crate) struct Masker {
+pub struct Masker {
     /// (検索文字列, 置換後)。長い順に適用し、短い前方一致で先に潰れないようにする
     known_paths: Vec<(String, String)>,
     re_query: Regex,
@@ -198,7 +198,7 @@ pub(crate) struct Masker {
 impl Masker {
     /// `known` は `(ディレクトリ, プレースホルダ)` の並び。
     /// パスの区切りは `\` `/` 双方の表記を登録する（ログ内の表記ゆれに備える）。
-    pub(crate) fn new(known: &[(PathBuf, &str)]) -> Self {
+    pub fn new(known: &[(PathBuf, &str)]) -> Self {
         let names = SECRET_NAMES
             .iter()
             .map(|n| regex::escape(n))
@@ -298,7 +298,7 @@ impl Masker {
     }
 
     /// マスク規則をテキストへ適用する。
-    pub(crate) fn mask(&self, text: &str) -> String {
+    pub fn mask(&self, text: &str) -> String {
         let mut out = text.to_string();
         // 1. 既知ディレクトリ（先に潰すと汎用ユーザーディレクトリ規則より優先される）
         for (from, to) in &self.known_paths {
