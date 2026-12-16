@@ -409,6 +409,7 @@ struct UiFramePerfTracker {
     frame_complete: UiFrameSeries,
     render_self: UiFrameSeries,
     last_flushed_render_count: u64,
+    last_flushed_frame_count: u64,
 }
 
 impl UiFramePerfTracker {
@@ -417,32 +418,27 @@ impl UiFramePerfTracker {
             frame_complete: UiFrameSeries::new(),
             render_self: UiFrameSeries::new(),
             last_flushed_render_count: 0,
+            last_flushed_frame_count: 0,
         }
     }
 
     fn record_render(&mut self, render_us: u64) {
         self.render_self.record(render_us);
+    }
+
+    fn record_frame_complete(&mut self, total_us: u64) {
+        self.frame_complete.record(total_us);
         if self
-            .render_self
+            .frame_complete
             .count
-            .saturating_sub(self.last_flushed_render_count)
+            .saturating_sub(self.last_flushed_frame_count)
             >= UI_FRAME_PERF_INLINE_FLUSH_INTERVAL
         {
             self.flush("interval");
         }
     }
 
-    fn record_frame_complete(&mut self, total_us: u64) {
-        self.frame_complete.record(total_us);
-    }
-
-    fn flush(&mut self, reason: &'static str) {
-        if self.render_self.count == 0
-            || (reason == "shutdown" && self.render_self.count == self.last_flushed_render_count)
-        {
-            return;
-        }
-        self.last_flushed_render_count = self.render_self.count;
+    fn build_summary_line(&self, reason: &'static str) -> Option<String> {
         let payload = serde_json::json!({
             "event": "ui_frames_summary",
             "reason": reason,
@@ -451,9 +447,43 @@ impl UiFramePerfTracker {
             "frame_complete_ms": self.frame_complete.summary_json(),
             "render_self_ms": self.render_self.summary_json(),
         });
-        if let Ok(line) = serde_json::to_string(&payload) {
+        serde_json::to_string(&payload).ok()
+    }
+
+    fn flush(&mut self, reason: &'static str) {
+        if self.render_self.count == 0
+            || (reason == "shutdown"
+                && self.render_self.count == self.last_flushed_render_count
+                && self.frame_complete.count == self.last_flushed_frame_count)
+        {
+            return;
+        }
+        self.last_flushed_render_count = self.render_self.count;
+        self.last_flushed_frame_count = self.frame_complete.count;
+        if let Some(line) = self.build_summary_line(reason) {
+            tracing::info!(target: "yb_perf_ui_frames", "YB_PERF_UI_FRAMES {line}");
+            append_ui_frames_perf_file(&line);
             eprintln!("YB_PERF_UI_FRAMES {line}");
         }
+    }
+}
+
+fn append_ui_frames_perf_file(line: &str) {
+    use std::io::Write;
+    let Some(path) = std::env::var_os("YB_PERF_UI_FRAMES_FILE").filter(|v| !v.is_empty()) else {
+        return;
+    };
+    let path = std::path::PathBuf::from(path);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "{line}");
+        let _ = f.flush();
     }
 }
 
@@ -1432,6 +1462,15 @@ impl ShellView {
         }
 
         view
+    }
+
+    /// `YB_PERF_UI_FRAMES=1` 有効時、ベンチマーク区切り等で UI フレーム集計を明示フラッシュする。
+    pub(super) fn flush_ui_frame_perf(&self, reason: &'static str) {
+        if let Some(perf) = &self.ui_frame_perf {
+            if let Ok(mut tracker) = perf.tracker.try_borrow_mut() {
+                tracker.flush(reason);
+            }
+        }
     }
 
     /// いずれかのスクロールバーがドラッグ中であるか返す（排他不変条件 F-06 用）。
@@ -2829,5 +2868,36 @@ mod tests {
         assert!(nav_bar_is_compact(719.9));
         assert!(!nav_bar_is_compact(720.0));
         assert!(!nav_bar_is_compact(1280.0));
+    }
+
+    #[test]
+    fn ui_frame_perf_interval_flush_aligns_render_and_complete_counts() {
+        let mut tracker = UiFramePerfTracker::new();
+        for _ in 0..UI_FRAME_PERF_INLINE_FLUSH_INTERVAL {
+            tracker.record_render(1_200);
+            assert_eq!(tracker.last_flushed_render_count, 0);
+            tracker.record_frame_complete(6_400);
+        }
+        assert_eq!(
+            tracker.last_flushed_render_count,
+            UI_FRAME_PERF_INLINE_FLUSH_INTERVAL
+        );
+        assert_eq!(
+            tracker.last_flushed_frame_count,
+            UI_FRAME_PERF_INLINE_FLUSH_INTERVAL
+        );
+        let summary_line = tracker
+            .build_summary_line("interval")
+            .expect("JSON サマリを構築できること");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&summary_line).expect("有効な JSON であること");
+        assert_eq!(
+            parsed["render_self_ms"]["count"].as_u64(),
+            Some(UI_FRAME_PERF_INLINE_FLUSH_INTERVAL)
+        );
+        assert_eq!(
+            parsed["frame_complete_ms"]["count"].as_u64(),
+            Some(UI_FRAME_PERF_INLINE_FLUSH_INTERVAL)
+        );
     }
 }

@@ -100,11 +100,15 @@ def format_markdown_summary(report: dict[str, Any]) -> str:
     m7 = metrics.get("m7")
     if m7:
         if m7.get("os") == "windows":
-            val = (
-                f"WS {m7.get('median_working_set_mib')} MiB / Private {m7.get('median_private_mib')} MiB"
-                if m7.get("median_working_set_mib") is not None
-                else "-"
-            )
+            if m7.get("median_working_set_mib") is not None:
+                peak_part = (
+                    f" (Peak {m7.get('median_peak_working_set_mib')})"
+                    if m7.get("median_peak_working_set_mib") is not None
+                    else ""
+                )
+                val = f"WS {m7.get('median_working_set_mib')} MiB{peak_part} / Private {m7.get('median_private_mib')} MiB"
+            else:
+                val = "-"
         else:
             val = (
                 f"PSS {m7.get('median_pss_mib')} MiB"

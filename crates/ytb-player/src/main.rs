@@ -154,8 +154,14 @@ fn run_windowed_player(options: PlayerOptions) -> i32 {
 }
 
 fn initialize_logging(options: &PlayerOptions) -> io::Result<()> {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,ytb_player::ffmpeg=info"));
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        let default_spec = if ytb_player::model::perf_stages::enabled() {
+            "warn,ytb_player::ffmpeg=info,yb_perf_player_stages=info"
+        } else {
+            "warn,ytb_player::ffmpeg=info"
+        };
+        tracing_subscriber::EnvFilter::new(default_spec)
+    });
     if let Some(path) = &options.log_file {
         let file = open_log_file(path)?;
         tracing_subscriber::fmt()

@@ -723,6 +723,15 @@ class TestBenchBaseline(unittest.TestCase):
                         "ytb_player_size_mib": 2.27,
                         "pe_sections": [{"name": ".text", "size_bytes": 12 * mib}],
                     },
+                    "m7": {
+                        "status": "ok",
+                        "os": "windows",
+                        "wait_sec": 60.0,
+                        "runs": [{}, {}, {}],
+                        "median_working_set_mib": 59.7,
+                        "median_private_mib": 52.25,
+                        "median_peak_working_set_mib": 60.42,
+                    },
                     "play_1w": {
                         "status": "ok",
                         "window_count": 1,
@@ -741,9 +750,83 @@ class TestBenchBaseline(unittest.TestCase):
         )
         self.assertIn("PASS <= 20.0 MiB", md)
         self.assertIn("ytb-player 2.27 MiB", md)
+        self.assertIn("WS 59.7 MiB (Peak 60.42) / Private 52.25 MiB", md)
         self.assertIn("窓max 290.0", md)
         self.assertIn("Peak 480.0", md)
         self.assertIn("VRAM 140.0 MiB (max 160.0)", md)
+
+    def test_w0c_clean_build_re_resolves_ytb_player_after_m1(self) -> None:
+        import os
+        from unittest import mock
+
+        # W0C-06: クリーンビルド状態で measure_m1 が生成した ytb-player を後続 M4 以降へ引き継ぐこと
+        exe = "ytb-player.exe" if os.name == "nt" else "ytb-player"
+        app_exe = "yt-browser.exe" if os.name == "nt" else "yt-browser"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            app_bin = tmp_dir / app_exe
+            player_bin = tmp_dir / exe
+            out_json = tmp_dir / "out.json"
+            captured_m4_player: list[Path | None] = []
+
+            def fake_measure_m1(
+                binary: Path,
+                skip_build: bool = False,
+                target: str = "gpui",
+                ytb_player_path: Path | None = None,
+            ) -> dict[str, object]:
+                del skip_build, target, ytb_player_path
+                binary.write_bytes(b"app")
+                player_bin.write_bytes(b"player")
+                return {
+                    "status": "ok",
+                    "size_bytes": 3,
+                    "size_mib": 0.001,
+                    "limit_mib": 20.0,
+                    "passed": True,
+                    "verdict": "PASS",
+                    "ytb_player_size_bytes": 6,
+                    "ytb_player_size_mib": 0.001,
+                }
+
+            def fake_measure_m4(**kwargs: object) -> dict[str, object]:
+                captured_m4_player.append(kwargs.get("ytb_player_path"))  # type: ignore[arg-type]
+                return {"status": "ok", "median_ttff_ms": 500.0, "video_id": "aqz-KE-bpKQ"}
+
+            def fake_resolve(
+                override: str | None = None,
+                app_binary: Path | None = None,
+                repo_root: Path = tmp_dir,
+                env: dict[str, str] | None = None,
+            ) -> Path | None:
+                del override, repo_root, env
+                assert app_binary is not None
+                candidate = app_binary.parent / exe
+                return candidate if candidate.exists() else None
+
+            argv = [
+                "bench_baseline.py",
+                "--metrics",
+                "m1,m4",
+                "--binary",
+                str(app_bin),
+                "--m4-video-id",
+                "aqz-KE-bpKQ",
+                "--output",
+                str(out_json),
+            ]
+            with (
+                mock.patch.object(sys, "argv", argv),
+                mock.patch.object(bench_baseline, "resolve_ytb_player_binary", side_effect=fake_resolve),
+                mock.patch.object(bench_baseline, "measure_m1", side_effect=fake_measure_m1),
+                mock.patch.object(bench_baseline, "measure_m4", side_effect=fake_measure_m4),
+            ):
+                rc = bench_baseline.main()
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(captured_m4_player, [player_bin])
+            saved = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(saved["meta"]["ytb_player_path"], str(player_bin))
 
 
 if __name__ == "__main__":

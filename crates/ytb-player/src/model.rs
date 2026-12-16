@@ -1470,7 +1470,29 @@ pub mod perf_stages {
             "present": PRESENT.snapshot_json(),
         });
         if let Ok(line) = serde_json::to_string(&payload) {
+            tracing::info!(target: "yb_perf_player_stages", "YB_PERF_PLAYER_STAGES {line}");
+            append_player_stages_file(&line);
             eprintln!("YB_PERF_PLAYER_STAGES {line}");
+        }
+    }
+
+    fn append_player_stages_file(line: &str) {
+        use std::io::Write;
+        let Some(path) = std::env::var_os("YB_PERF_PLAYER_STAGES_FILE").filter(|v| !v.is_empty())
+        else {
+            return;
+        };
+        let path = std::path::PathBuf::from(path);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(f, "{line}");
+            let _ = f.flush();
         }
     }
 }

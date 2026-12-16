@@ -203,6 +203,12 @@ def main() -> int:
             target=args.target,
             ytb_player_path=ytb_player_path,
         )
+        # クリーンビルド直後に生成された ytb-player を後続指標（M4 / M5 / phase4b）へ引き継ぐ
+        if ytb_player_path is None:
+            ytb_player_path = resolve_ytb_player_binary(args.ytb_player_path, app_binary=binary)
+            report["meta"]["ytb_player_path"] = (
+                str(ytb_player_path) if ytb_player_path else None
+            )
     if "m2" in selected:
         report["metrics"]["m2"] = measure_m2(
             binary=binary, runs=args.m2_runs, mock=args.m2_mock
