@@ -491,12 +491,18 @@ impl MpvPlayer {
         self.restarts.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    /// 終了理由を emitter の終端分岐へ注入する。ウォッチドッグの再起動
-    /// 打ち切りが、通常の終端処理（履歴保存・ended 送出・掃除）を
-    /// 再利用するための口。
+    /// 終了理由を emitter の終端分岐へ注入する（理由に応じた通常の継続可否を維持）。
     pub(crate) fn end_with(&self, reason: &str) {
         self.clear_load_requested_at();
         let _ = self.ended_tx.send(EndedSignal::plain(reason));
+    }
+
+    /// 連続再生を抑止した終端通知を emitter へ注入する。
+    /// ウォッチドッグの再起動打ち切りや IPC 切断済みの失敗など、ワーカーが生存していない
+    /// 経路で通常の終端処理（履歴保存・ended 送出・掃除）だけを再利用するための口。
+    pub(crate) fn end_terminal_only(&self, reason: &str) {
+        self.clear_load_requested_at();
+        let _ = self.ended_tx.send(EndedSignal::terminal_only(reason));
     }
 
     pub(crate) fn state_dirty(&self) -> Arc<tokio::sync::Notify> {

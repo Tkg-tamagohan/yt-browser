@@ -201,7 +201,11 @@ impl MpvPlayer {
                 error = %e,
                 "loadfile の再送に失敗"
             );
-            self.end_with("error");
+            if matches!(e, IpcError::Mpv(_)) && !lock(&self.ytdl_errors).is_disconnected() {
+                self.end_with("error");
+            } else {
+                self.end_terminal_only("error");
+            }
         }
     }
 

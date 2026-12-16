@@ -1134,6 +1134,10 @@ enum MockManifestBehavior {
     SucceedWithStaleEofAndStop,
     Fail403Async,
     RejectInvalidParamWithEndFile,
+    /// `loadfile` に対して mpv エラー応答（`IpcError::Mpv`）を返す（ワーカー生存）。
+    FailLoadfileMpvError,
+    /// `loadfile` 受信時に応答を返さず即座に IPC 接続を閉じる。
+    DisconnectOnLoadfile,
 }
 
 /// テスト用のモック IPC サーバ（Windows Named Pipe / Unix Domain Socket 両対応）。
@@ -1192,6 +1196,20 @@ async fn spawn_mock_ipc_worker(
                             for ev in events {
                                 let _ = w.write_all((ev.to_string() + "\n").as_bytes()).await;
                             }
+                            let reply = json!({"request_id": req_id, "error": "invalid parameter"});
+                            if w.write_all((reply.to_string() + "\n").as_bytes()).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        if cmd_name == "loadfile"
+                            && matches!(manifest_behavior, MockManifestBehavior::DisconnectOnLoadfile)
+                        {
+                            break;
+                        }
+                        if cmd_name == "loadfile"
+                            && matches!(manifest_behavior, MockManifestBehavior::FailLoadfileMpvError)
+                        {
                             let reply = json!({"request_id": req_id, "error": "invalid parameter"});
                             if w.write_all((reply.to_string() + "\n").as_bytes()).await.is_err() {
                                 break;
@@ -1283,6 +1301,20 @@ async fn spawn_mock_ipc_worker(
                             for ev in events {
                                 let _ = w.write_all((ev.to_string() + "\n").as_bytes()).await;
                             }
+                            let reply = json!({"request_id": req_id, "error": "invalid parameter"});
+                            if w.write_all((reply.to_string() + "\n").as_bytes()).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        if cmd_name == "loadfile"
+                            && matches!(manifest_behavior, MockManifestBehavior::DisconnectOnLoadfile)
+                        {
+                            break;
+                        }
+                        if cmd_name == "loadfile"
+                            && matches!(manifest_behavior, MockManifestBehavior::FailLoadfileMpvError)
+                        {
                             let reply = json!({"request_id": req_id, "error": "invalid parameter"});
                             if w.write_all((reply.to_string() + "\n").as_bytes()).await.is_err() {
                                 break;
@@ -2694,4 +2726,369 @@ async fn i474_p4_02_event_pump_routes_log_messages_exclusively_and_preserves_run
     player.abort_pump().await;
     drop(push_tx);
     server_handle.abort();
+}
+
+/// I475-01: `is_continuable_end_reason` は `"eof"` / `"error"` のみ許可し、
+/// `ArmedQueue::take_next_for_end` は非継続理由（`process_exit`・`stop`・`quit`・`redirect`・`unknown` 等）で
+/// キュー状態（`items`・`seq`・`current_uid`・`failed_uids`）を一切変更せず `None` を返す。
+#[test]
+fn i475_01_armed_queue_rejects_non_continuable_end_reasons_without_mutating_state() {
+    use super::state::is_continuable_end_reason;
+
+    for reason in ["eof", "error"] {
+        assert!(
+            is_continuable_end_reason(reason),
+            "{reason} は継続再生対象であるべき"
+        );
+    }
+    let non_continuable = ["process_exit", "stop", "quit", "redirect", "unknown", ""];
+    for reason in non_continuable {
+        assert!(
+            !is_continuable_end_reason(reason),
+            "{reason:?} は継続再生対象外であるべき"
+        );
+    }
+
+    // 1. 非ループキュー: 非継続理由で消費されず、直後の eof で先頭が取れる
+    let mut finite = ArmedQueue::default();
+    assert!(finite.set(vec![arm(1, "vidB"), arm(2, "vidC")], false, None, None));
+    for reason in non_continuable {
+        assert!(
+            finite.take_next_for_end(reason, "vidA").is_none(),
+            "非ループキューで {reason:?} は None を返すべき"
+        );
+        assert_eq!(finite.seq, 0);
+        assert_eq!(finite.current_uid(), None);
+        assert_eq!(finite.items.len(), 2);
+        assert!(finite.failed_uids().is_empty());
+    }
+    let next = finite
+        .take_next_for_end("eof", "vidA")
+        .expect("非継続理由の後でも eof では次項目が取れるべき");
+    assert_eq!((next.uid, next.video_id.as_str()), (1, "vidB"));
+
+    // 2. loop_all キュー（failed_uids 記録済み状態を含む）:
+    //    非継続理由で items / seq / current_uid / failed_uids が一切変化しないこと
+    let mut looped = ArmedQueue::default();
+    assert!(looped.set(
+        vec![arm(2, "vidB"), arm(1, "vidA")],
+        true,
+        None,
+        Some("vidA")
+    ));
+    let b = looped
+        .take_next_for_end("error", "vidA")
+        .expect("初回 error では vidB へ進む");
+    assert_eq!((b.uid, b.video_id.as_str()), (2, "vidB"));
+    let items_before: Vec<(i64, String)> = looped
+        .items
+        .iter()
+        .map(|it| (it.uid, it.video_id.clone()))
+        .collect();
+    let seq_before = looped.seq;
+    let current_before = looped.current_uid();
+    let failed_before = looped.failed_uids().clone();
+    assert!(
+        failed_before.contains(&1),
+        "事前条件: vidA(uid=1) が failed_uids に記録されていること"
+    );
+
+    for reason in non_continuable {
+        assert!(
+            looped.take_next_for_end(reason, "vidB").is_none(),
+            "loop_all キューで {reason:?} は None を返すべき"
+        );
+        let items_after: Vec<(i64, String)> = looped
+            .items
+            .iter()
+            .map(|it| (it.uid, it.video_id.clone()))
+            .collect();
+        assert_eq!(items_after, items_before);
+        assert_eq!(looped.seq, seq_before);
+        assert_eq!(looped.current_uid(), current_before);
+        assert_eq!(looped.failed_uids(), &failed_before);
+    }
+
+    // 境界内の有効対象: 直後に B も error なら全項目失敗で打ち切られる（failed_uids が消えていない証拠）
+    assert!(
+        looped.take_next_for_end("error", "vidB").is_none(),
+        "非継続理由を挟んでも既存の failed_uids が保持され全項目失敗で停止すべき"
+    );
+}
+
+/// I475-02: `EndedSignal` の各コンストラクタおよび `MpvPlayer::end_terminal_only` / `end_with` の
+/// `allow_continue` 契約を検証する。
+#[tokio::test]
+async fn i475_02_ended_signal_allow_continue_contracts() {
+    use super::state::EndedSignal;
+    use crate::mpv::error_diag::{PlaybackErrorKind, PlaybackErrorSummary};
+
+    assert!(EndedSignal::plain("eof").allow_continue);
+    assert!(EndedSignal::plain("error").allow_continue);
+    assert!(EndedSignal::eof_kept_open().allow_continue);
+
+    for reason in ["process_exit", "stop", "quit", "redirect", "unknown"] {
+        assert!(
+            !EndedSignal::plain(reason).allow_continue,
+            "EndedSignal::plain({reason:?}) は allow_continue=false であるべき"
+        );
+    }
+
+    assert!(!EndedSignal::terminal_only("error").allow_continue);
+    assert!(!EndedSignal::terminal_only("eof").allow_continue);
+
+    let summary = PlaybackErrorSummary {
+        kind: PlaybackErrorKind::VideoUnavailable,
+        detail: Some("Video unavailable".to_string()),
+    };
+    assert!(EndedSignal::with_error(summary.clone(), true).allow_continue);
+    assert!(!EndedSignal::with_error(summary, false).allow_continue);
+
+    // MpvPlayer::end_terminal_only / end_with の送出値検証
+    let (ipc, ev_rx, _received, push_tx, server_handle) =
+        spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+    let player =
+        super::MpvPlayer::new_for_ipc_test(super::PlayerBackend::Mpv, ipc, ev_rx, None, None).await;
+    let mut ended_rx = player.subscribe_ended();
+
+    player.end_terminal_only("error");
+    let sig_term = ended_rx.recv().await.expect("terminal_only signal");
+    assert_eq!(sig_term.reason, "error");
+    assert!(!sig_term.allow_continue);
+
+    player.end_with("error");
+    let sig_err = ended_rx.recv().await.expect("plain error signal");
+    assert_eq!(sig_err.reason, "error");
+    assert!(sig_err.allow_continue);
+
+    player.end_with("process_exit");
+    let sig_exit = ended_rx.recv().await.expect("plain process_exit signal");
+    assert_eq!(sig_exit.reason, "process_exit");
+    assert!(!sig_exit.allow_continue);
+
+    player.abort_pump().await;
+    drop(push_tx);
+    server_handle.abort();
+}
+
+/// I475-03: イベントポンプが `IpcEvent::Disconnected` を受理した際、
+/// `reason="process_exit"` かつ `allow_continue=false` を送出し、
+/// 武装キューも消費されないことを検証する。
+#[tokio::test]
+async fn i475_03_event_pump_process_exit_sets_allow_continue_false_and_preserves_armed_queue() {
+    let (ipc, ev_rx, _received, push_tx, server_handle) =
+        spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+    let player =
+        super::MpvPlayer::new_for_ipc_test(super::PlayerBackend::YtbPlayer, ipc, ev_rx, None, None)
+            .await;
+    let mut ended_rx = player.subscribe_ended();
+
+    assert!(player.set_queue(vec![arm(2, "VID_B")], false, None));
+    player.arm_load("https://www.youtube.com/watch?v=VID_A", json!({}));
+    push_tx
+        .send(json!({"event": "file-loaded"}).to_string())
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while player.loading_age().is_some() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("file-loaded should clear loading_since");
+
+    // サーバ側を閉じて IPC 切断（process_exit）を発生させる
+    drop(push_tx);
+    let _ = server_handle.await;
+
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(2), ended_rx.recv())
+        .await
+        .expect("process_exit should arrive")
+        .expect("ended signal");
+    assert_eq!(ended.reason, "process_exit");
+    assert!(!ended.allow_continue);
+    assert!(
+        player.take_next_for_end(&ended.reason, "VID_A").is_none(),
+        "process_exit では take_next_for_end も None を返すべき"
+    );
+    // キューが破壊されずに残っていることを確認
+    let preserved = player
+        .take_next_for_end("eof", "VID_A")
+        .expect("process_exit で消費されなかった武装項目が残っているべき");
+    assert_eq!((preserved.uid, preserved.video_id.as_str()), (2, "VID_B"));
+
+    player.abort_pump().await;
+}
+
+/// I475-04: `handle_load_error` 待機中に IPC が切断された場合は `reason="error"` かつ
+/// `allow_continue=false` を送出し、未切断のロード失敗（`video_unavailable` 等）では
+/// `allow_continue=true` を維持することを検証する。
+#[tokio::test]
+async fn i475_04_handle_load_error_disconnect_during_wait_disallows_continue() {
+    // ケース A: file-loaded 前の end-file(error) 直後に IPC 切断 → allow_continue=false
+    {
+        let (ipc, ev_rx, _received, push_tx, server_handle) =
+            spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+        let player = super::MpvPlayer::new_for_ipc_test(
+            super::PlayerBackend::YtbPlayer,
+            ipc,
+            ev_rx,
+            None,
+            None,
+        )
+        .await;
+        let mut ended_rx = player.subscribe_ended();
+
+        player.arm_load("https://www.youtube.com/watch?v=VID_A", json!({}));
+        push_tx
+            .send(json!({"event": "end-file", "reason": "error"}).to_string())
+            .await
+            .unwrap();
+        // 終端印を送らずサーバを閉じて handle_load_error 待機中の切断を発生させる
+        drop(push_tx);
+        let _ = server_handle.await;
+
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(2), ended_rx.recv())
+            .await
+            .expect("error signal should arrive on disconnect during handle_load_error")
+            .expect("ended signal");
+        assert_eq!(ended.reason, "error");
+        assert!(ended.error_kind.is_some());
+        assert!(
+            !ended.allow_continue,
+            "handle_load_error 待機中に IPC 切断された場合は allow_continue=false であるべき"
+        );
+
+        player.abort_pump().await;
+    }
+
+    // ケース B: 未切断のロード失敗（video_unavailable で再送スキップ）→ allow_continue=true
+    {
+        let (ipc, ev_rx, _received, push_tx, server_handle) =
+            spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+        let player = super::MpvPlayer::new_for_ipc_test(
+            super::PlayerBackend::YtbPlayer,
+            ipc,
+            ev_rx,
+            None,
+            None,
+        )
+        .await;
+        let mut ended_rx = player.subscribe_ended();
+
+        player.arm_load("https://www.youtube.com/watch?v=VID_A", json!({}));
+        for ev in [
+            json!({
+                "event": "log-message",
+                "prefix": "ytdl_hook",
+                "level": "error",
+                "text": "ERROR: [youtube] VID_A: Video unavailable\n"
+            }),
+            json!({
+                "event": "log-message",
+                "prefix": "ytdl_hook",
+                "level": "error",
+                "text": "youtube-dl failed\n"
+            }),
+            json!({"event": "end-file", "reason": "error"}),
+        ] {
+            push_tx.send(ev.to_string()).await.unwrap();
+        }
+
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(2), ended_rx.recv())
+            .await
+            .expect("video_unavailable error signal should arrive")
+            .expect("ended signal");
+        assert_eq!(ended.reason, "error");
+        assert_eq!(ended.error_kind.as_deref(), Some("video_unavailable"));
+        assert!(
+            ended.allow_continue,
+            "ワーカー生存時の通常ロード失敗は allow_continue=true を維持すべき"
+        );
+
+        player.abort_pump().await;
+        drop(push_tx);
+        server_handle.abort();
+    }
+}
+
+/// I475-05: `retry_failed_load` の `loadfile_replace` 失敗時、IPC 切断異常では
+/// `allow_continue=false`、ワーカー生存時の `IpcError::Mpv(_)` では `allow_continue=true` を
+/// 送出することを検証する。
+#[tokio::test]
+async fn i475_05_retry_failed_load_ipc_disconnect_vs_mpv_error_allow_continue() {
+    use super::state::RetryAttempt;
+    use std::sync::atomic::Ordering;
+
+    // ケース A: loadfile 実行時に IPC 切断 → reason="error" かつ allow_continue=false
+    {
+        let (ipc, ev_rx, _received, push_tx, server_handle) =
+            spawn_mock_ipc_worker(MockManifestBehavior::DisconnectOnLoadfile).await;
+        let player =
+            super::MpvPlayer::new_for_ipc_test(super::PlayerBackend::Mpv, ipc, ev_rx, None, None)
+                .await;
+        let mut ended_rx = player.subscribe_ended();
+
+        player.arm_load_manifest("https://www.youtube.com/watch?v=VID_A", json!({}));
+        let load_gen = player.load_gen.load(Ordering::SeqCst);
+        let retry_gen = match player.try_begin_load_retry(load_gen) {
+            RetryAttempt::ManifestFallbackToLoadfile(g) => g,
+            other => panic!("ManifestFallbackToLoadfile を期待したが {other:?}"),
+        };
+
+        player.retry_failed_load(retry_gen, load_gen, true).await;
+        let _ = server_handle.await;
+
+        let mut saw_error = false;
+        while let Ok(sig) = ended_rx.try_recv() {
+            assert!(
+                !sig.allow_continue,
+                "IPC 切断時の終端シグナル {:?} は allow_continue=false であるべき",
+                sig
+            );
+            if sig.reason == "error" {
+                saw_error = true;
+            }
+        }
+        assert!(
+            saw_error,
+            "retry_failed_load の IPC 切断失敗で reason=\"error\" が送出されるべき"
+        );
+
+        player.abort_pump().await;
+        drop(push_tx);
+    }
+
+    // ケース B: ワーカー生存で loadfile が IpcError::Mpv(_) を返す → reason="error" かつ allow_continue=true
+    {
+        let (ipc, ev_rx, _received, push_tx, server_handle) =
+            spawn_mock_ipc_worker(MockManifestBehavior::FailLoadfileMpvError).await;
+        let player =
+            super::MpvPlayer::new_for_ipc_test(super::PlayerBackend::Mpv, ipc, ev_rx, None, None)
+                .await;
+        let mut ended_rx = player.subscribe_ended();
+
+        player.arm_load_manifest("https://www.youtube.com/watch?v=VID_A", json!({}));
+        let load_gen = player.load_gen.load(Ordering::SeqCst);
+        let retry_gen = match player.try_begin_load_retry(load_gen) {
+            RetryAttempt::ManifestFallbackToLoadfile(g) => g,
+            other => panic!("ManifestFallbackToLoadfile を期待したが {other:?}"),
+        };
+
+        player.retry_failed_load(retry_gen, load_gen, true).await;
+
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(2), ended_rx.recv())
+            .await
+            .expect("retry_failed_load should send error signal")
+            .expect("ended signal");
+        assert_eq!(ended.reason, "error");
+        assert!(
+            ended.allow_continue,
+            "ワーカー生存の IpcError::Mpv 失敗では allow_continue=true を維持すべき"
+        );
+
+        player.abort_pump().await;
+        drop(push_tx);
+        server_handle.abort();
+    }
 }

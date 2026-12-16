@@ -279,7 +279,10 @@ async fn handle_load_error(player: Arc<MpvPlayer>, expected_gen: u64) {
         st.state = PlayStatus::Ended;
     }
     player.notify_state_dirty();
-    let _ = player.ended_tx.send(EndedSignal::with_error(summary));
+    let allow_continue = !lock(&player.ytdl_errors).is_disconnected();
+    let _ = player
+        .ended_tx
+        .send(EndedSignal::with_error(summary, allow_continue));
 }
 
 /// スキップの seek に失敗した区間を再試行するまでの間隔。
