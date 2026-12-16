@@ -26,6 +26,7 @@ use ytb_core::workflow;
 
 use crate::components::button::{button, ButtonVariant};
 use crate::components::chat_list::{render_chat_list, ChatListOptions};
+use crate::components::scrollbar::{ScrollTargetKey, ScrollbarSource, ScrollbarState};
 use crate::components::toast::ToastKind;
 use crate::components::tooltip::text_tooltip;
 use crate::i18n::{t, t_fmt};
@@ -35,6 +36,7 @@ use crate::logic::chat::{
     should_accept_open_panel, ChatBufferState, ChatPanelCleanupPlan, PopupDisplayPrefs,
     CHAT_BATCH_WINDOW_MS, CHAT_CAP,
 };
+use crate::logic::scrollbar::should_auto_scroll_chat_to_bottom;
 use crate::pages::chat_popup::{ChatPopupInit, ChatPopupView};
 
 use super::{ChatPanelState, ShellView};
@@ -46,6 +48,25 @@ impl ShellView {
     // =========================================================================
     // 埋め込み ChatPanel 操作
     // =========================================================================
+
+    /// 指定プレイヤーの埋め込みチャットに紐づくドラッグ・ホバー・オートスクロールを解除する。
+    fn cancel_embedded_chat_scroll_interaction(
+        &self,
+        instance_id: u32,
+        scrollbar: Option<&gpui::Entity<ScrollbarState>>,
+        cx: &mut gpui::App,
+    ) {
+        if let Some(sb) = scrollbar {
+            sb.update(cx, |s, _| {
+                s.reset_interaction();
+            });
+        }
+        self.autoscroll.update(cx, |a, _| {
+            if a.is_active_for(ScrollTargetKey::EmbeddedChat(instance_id)) {
+                a.cancel();
+            }
+        });
+    }
 
     pub(super) fn is_chat_panel_open(&self, instance_id: u32, video_id: &str) -> bool {
         self.chat_panels.get(&instance_id).is_some_and(|p| {
@@ -77,7 +98,7 @@ impl ShellView {
             .map(|p| p.video_id)
         else {
             // プレイヤー終了済みなら残存パネルがあれば破棄・解放して終了する
-            self.cleanup_chat_panel(instance_id, None);
+            self.cleanup_chat_panel(instance_id, None, cx);
             cx.notify();
             return;
         };
@@ -88,11 +109,16 @@ impl ShellView {
             .get(&instance_id)
             .is_some_and(|p| p.open && p.video_id == target_vid)
         {
-            if let Some(panel) = self.chat_panels.get_mut(&instance_id) {
+            let closed_sb = if let Some(panel) = self.chat_panels.get_mut(&instance_id) {
                 panel.flush_task = None;
                 panel.open = false;
                 panel.status = None;
-            }
+                Some(panel.scrollbar.clone())
+            } else {
+                None
+            };
+            self.cancel_embedded_chat_scroll_interaction(instance_id, closed_sb.as_ref(), cx);
+            self.cancel_autoscroll(cx);
             let _ = workflow::chat::chat_stop(&target_vid, Some(instance_id), &self.chat_poller);
             cx.notify();
             return;
@@ -105,7 +131,7 @@ impl ShellView {
             .filter(|p| p.video_id != target_vid)
             .map(|p| p.video_id.clone())
         {
-            self.cleanup_chat_panel(instance_id, Some(&prev_vid));
+            self.cleanup_chat_panel(instance_id, Some(&prev_vid), cx);
         }
 
         let start_res = {
@@ -131,6 +157,7 @@ impl ShellView {
                 status: None,
                 buffer: ChatBufferState::new(),
                 scroll_handle: ScrollHandle::new(),
+                scrollbar: cx.new(|_| ScrollbarState::new()),
                 flush_task: None,
             });
         panel.flush_task = None;
@@ -472,12 +499,20 @@ impl ShellView {
         video_id: &str,
         cx: &mut Context<Self>,
     ) {
-        if let Some(panel) = self.chat_panels.get_mut(&instance_id) {
+        let closed_sb = if let Some(panel) = self.chat_panels.get_mut(&instance_id) {
             if panel.video_id == video_id && panel.open {
                 panel.flush_task = None;
                 panel.open = false;
                 panel.status = None;
+                Some(panel.scrollbar.clone())
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        if let Some(sb) = closed_sb {
+            self.cancel_embedded_chat_scroll_interaction(instance_id, Some(&sb), cx);
         }
         let _ = workflow::chat::chat_stop(video_id, Some(instance_id), &self.chat_poller);
         cx.notify();
@@ -545,7 +580,16 @@ impl ShellView {
                             return;
                         }
                         compact_chat_buffer(&mut panel.buffer, CHAT_CAP);
-                        panel.scroll_handle.scroll_to_bottom();
+                        let metrics =
+                            ScrollbarSource::Scroll(panel.scroll_handle.clone()).metrics();
+                        let is_user_scrolling = panel.scrollbar.read(cx).is_dragging()
+                            || view
+                                .autoscroll
+                                .read(cx)
+                                .is_active_for(ScrollTargetKey::EmbeddedChat(inst));
+                        if should_auto_scroll_chat_to_bottom(metrics, is_user_scrolling) {
+                            panel.scroll_handle.scroll_to_bottom();
+                        }
                         cx.notify();
                     }
                 });
@@ -630,8 +674,9 @@ impl ShellView {
             .filter(|p| p.video_id != video_id)
             .map(|p| p.video_id.clone())
         {
-            self.cleanup_chat_panel(instance_id, Some(&prev_vid));
+            self.cleanup_chat_panel(instance_id, Some(&prev_vid), cx);
         }
+        self.cancel_embedded_chat_scroll_interaction(instance_id, None, cx);
 
         let panel = self
             .chat_panels
@@ -642,6 +687,7 @@ impl ShellView {
                 status: None,
                 buffer: ChatBufferState::new(),
                 scroll_handle: ScrollHandle::new(),
+                scrollbar: cx.new(|_| ScrollbarState::new()),
                 flush_task: None,
             });
         panel.flush_task = None;
@@ -659,6 +705,7 @@ impl ShellView {
         instance_id: u32,
         prev_card_video_id: Option<&str>,
         current_state_video_id: &str,
+        cx: &mut gpui::App,
     ) {
         let existing_panel_vid = self
             .chat_panels
@@ -678,6 +725,11 @@ impl ShellView {
         if plan.remove_panel {
             if let Some(mut removed) = self.chat_panels.remove(&instance_id) {
                 removed.flush_task = None;
+                self.cancel_embedded_chat_scroll_interaction(
+                    instance_id,
+                    Some(&removed.scrollbar),
+                    cx,
+                );
             }
         }
         for vid in plan.release_video_ids {
@@ -689,7 +741,12 @@ impl ShellView {
     /// `ChatPoller::release` で利用者解除する。
     /// `video_id == Some(expected)` の場合、既に別動画のパネルへ切替済みであれば新パネルを保持し
     /// `expected` 側の利用者解放のみを行う。
-    pub(super) fn cleanup_chat_panel(&mut self, instance_id: u32, video_id: Option<&str>) {
+    pub(super) fn cleanup_chat_panel(
+        &mut self,
+        instance_id: u32,
+        video_id: Option<&str>,
+        cx: &mut gpui::App,
+    ) {
         let plan = plan_chat_panel_cleanup(
             self.chat_panels
                 .get(&instance_id)
@@ -703,6 +760,11 @@ impl ShellView {
             ChatPanelCleanupPlan::RemoveAndRelease(vid) => {
                 if let Some(mut removed) = self.chat_panels.remove(&instance_id) {
                     removed.flush_task = None;
+                    self.cancel_embedded_chat_scroll_interaction(
+                        instance_id,
+                        Some(&removed.scrollbar),
+                        cx,
+                    );
                 }
                 let _ = workflow::chat::chat_stop(&vid, Some(instance_id), &self.chat_poller);
             }
@@ -715,7 +777,11 @@ impl ShellView {
 
     /// `RecvError::Lagged` 復帰時に生存していない・または再生動画が変わったパネルを掃除し、
     /// `chat://open_panel` 欠落による未展開 `panel:<id>` 利用者リークも冪等に回収する。
-    pub(super) fn prune_chat_panels_for_live_instances(&mut self, live: &[PlayerState]) {
+    pub(super) fn prune_chat_panels_for_live_instances(
+        &mut self,
+        live: &[PlayerState],
+        cx: &mut gpui::App,
+    ) {
         let live_map: HashMap<u32, &str> = live
             .iter()
             .map(|s| (s.instance_id, s.video_id.as_str()))
@@ -727,7 +793,7 @@ impl ShellView {
             .map(|(&inst, panel)| (inst, panel.video_id.clone()))
             .collect();
         for (inst, vid) in stale {
-            self.cleanup_chat_panel(inst, Some(&vid));
+            self.cleanup_chat_panel(inst, Some(&vid), cx);
         }
         for state in live {
             let has_open_panel = self
@@ -808,6 +874,8 @@ impl ShellView {
             panel_div = panel_div.child(render_chat_list(
                 &panel.buffer.items,
                 &panel.scroll_handle,
+                panel.scrollbar.clone(),
+                Some(self.autoscroll_bind(ScrollTargetKey::EmbeddedChat(instance_id), cx)),
                 ChatListOptions {
                     id: SharedString::from(format!("p-{instance_id}-chat-list")),
                     show_author: true,

@@ -12,6 +12,7 @@ use ytb_core::workflow;
 pub(super) const QUEUE_START_RESUME: bool = false;
 
 use crate::components::button::{button, ButtonVariant};
+use crate::components::scrollbar::{wrap_scroll_flex1, ScrollTargetKey, ScrollbarSource};
 use crate::components::toast::ToastKind;
 use crate::components::tooltip::text_tooltip;
 use crate::i18n::{t, t_fmt};
@@ -211,11 +212,22 @@ impl ShellView {
 
     pub(super) fn close_queue_panel(&mut self, cx: &mut Context<Self>) {
         self.queue_store.panel_open = false;
+        self.cancel_autoscroll(cx);
+        for sb in [
+            &self.queue_items_scrollbar,
+            &self.queue_waits_scrollbar,
+            &self.queue_bookmarks_scrollbar,
+        ] {
+            sb.update(cx, |s, _| {
+                s.cancel_drag();
+            });
+        }
         self.close_save_playlist_input(cx);
         self.cancel_bookmark_label_edit(cx);
     }
 
     pub(super) fn toggle_queue_panel(&mut self, cx: &mut Context<Self>) {
+        self.cancel_autoscroll(cx);
         if self.queue_store.panel_open {
             self.close_queue_panel(cx);
         } else {
@@ -224,6 +236,9 @@ impl ShellView {
     }
 
     pub(super) fn select_queue_panel_tab(&mut self, target_key: QueueKey, cx: &mut Context<Self>) {
+        self.queue_items_scroll_handle
+            .set_offset(gpui::point(px(0.0), px(0.0)));
+        self.cancel_autoscroll(cx);
         self.queue_store.set_selected_panel(target_key);
         self.queue_store.panel_side_tab = None;
         self.close_save_playlist_input(cx);
@@ -241,6 +256,11 @@ impl ShellView {
 
     pub(super) fn apply_queue_effects(&mut self, fx: QueueEffects, cx: &mut Context<Self>) {
         apply_invalidated_add_targets(&fx, &mut self.queue_add_pending, &mut self.queue_clear_gens);
+        if fx.selected_queue_invalidated {
+            self.queue_items_scroll_handle
+                .set_offset(gpui::point(px(0.0), px(0.0)));
+            self.cancel_autoscroll(cx);
+        }
         if self.save_playlist.open
             && (fx.selected_queue_invalidated
                 || self.save_playlist.target_key != Some(self.queue_store.selected_queue_key())
@@ -1447,6 +1467,7 @@ impl ShellView {
                 .hover(move |s| s.bg(theme.bg_hover).text_color(theme.fg))
                 .active(move |s| s.bg(theme.bg_active))
                 .on_click(cx.listener(|this, _, _, cx| {
+                    this.cancel_autoscroll(cx);
                     this.queue_store.panel_side_tab = Some(QueuePanelSideTab::Waits);
                     this.close_save_playlist_input(cx);
                     this.cancel_bookmark_label_edit(cx);
@@ -1487,6 +1508,7 @@ impl ShellView {
                 .hover(move |s| s.bg(theme.bg_hover).text_color(theme.fg))
                 .active(move |s| s.bg(theme.bg_active))
                 .on_click(cx.listener(|this, _, _, cx| {
+                    this.cancel_autoscroll(cx);
                     this.queue_store.panel_side_tab = Some(QueuePanelSideTab::Bookmarks);
                     this.close_save_playlist_input(cx);
                     cx.notify();
@@ -1666,6 +1688,9 @@ impl ShellView {
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
+                .track_scroll(&self.queue_items_scroll_handle)
+                // 右端スクロールバーの 10px ヒット帯と操作ボタンの物理干渉を避ける
+                .pr(px(10.0))
                 .flex()
                 .flex_col()
                 .gap_1();
@@ -1797,7 +1822,15 @@ impl ShellView {
                     );
                 list = list.child(row);
             }
-            container = container.child(list);
+            let items_source = ScrollbarSource::Scroll(self.queue_items_scroll_handle.clone());
+            container = container.child(wrap_scroll_flex1(
+                list,
+                "qp-items-scroll-scrollbar",
+                items_source,
+                self.queue_items_scrollbar.clone(),
+                theme,
+                Some(self.autoscroll_bind(ScrollTargetKey::QueueItems, cx)),
+            ));
         } else {
             container = container.child(
                 div()
@@ -1835,6 +1868,8 @@ impl ShellView {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.queue_waits_scroll_handle)
+            .pr(px(10.0))
             .flex()
             .flex_col()
             .gap_1();
@@ -1900,7 +1935,15 @@ impl ShellView {
                     ),
             );
         }
-        container = container.child(list);
+        let waits_source = ScrollbarSource::Scroll(self.queue_waits_scroll_handle.clone());
+        container = container.child(wrap_scroll_flex1(
+            list,
+            "qp-waits-scroll-scrollbar",
+            waits_source,
+            self.queue_waits_scrollbar.clone(),
+            theme,
+            Some(self.autoscroll_bind(ScrollTargetKey::QueueWaits, cx)),
+        ));
         container
     }
 
@@ -1929,6 +1972,8 @@ impl ShellView {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.queue_bookmarks_scroll_handle)
+            .pr(px(10.0))
             .flex()
             .flex_col()
             .gap_1();
@@ -2031,7 +2076,15 @@ impl ShellView {
             );
         }
 
-        container = container.child(list);
+        let bm_source = ScrollbarSource::Scroll(self.queue_bookmarks_scroll_handle.clone());
+        container = container.child(wrap_scroll_flex1(
+            list,
+            "qp-bookmarks-scroll-scrollbar",
+            bm_source,
+            self.queue_bookmarks_scrollbar.clone(),
+            theme,
+            Some(self.autoscroll_bind(ScrollTargetKey::QueueBookmarks, cx)),
+        ));
         container
     }
 }

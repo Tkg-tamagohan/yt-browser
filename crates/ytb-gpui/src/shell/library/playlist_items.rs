@@ -99,6 +99,7 @@ impl ShellView {
         let req = self.library.session.playlist.select_playlist(playlist_id);
         if reset_scroll {
             self.library.reset_playlist_items_scroll();
+            self.cancel_autoscroll(cx);
         }
         self.prune_shortcut_selection();
         cx.notify();

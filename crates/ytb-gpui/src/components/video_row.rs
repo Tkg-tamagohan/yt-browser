@@ -341,7 +341,8 @@ pub fn video_row(props: VideoRowProps, slots: VideoRowSlots) -> impl IntoElement
         row = row.child(thumb_box).child(meta);
         if props.actions_placement == ActionsPlacement::Side {
             if let Some(actions_el) = actions.take() {
-                row = row.child(div().flex_shrink_0().child(actions_el));
+                // 右端スクロールバーの 10px ヒット帯と操作ボタンの物理干渉を防ぐため局所的に右余白を拡張する
+                row = row.child(div().flex_shrink_0().pr(px(6.0)).child(actions_el));
             }
         }
     }

@@ -92,8 +92,9 @@ impl ShellView {
                     let q_fx = self.queue_store.on_player_ended(&ev);
                     self.apply_queue_effects(q_fx, cx);
                     if ev.closed {
-                        self.cleanup_chat_panel(ev.instance_id, Some(&ev.video_id));
+                        self.cleanup_chat_panel(ev.instance_id, Some(&ev.video_id), cx);
                         self.cards.remove(&ev.instance_id);
+                        self.cancel_autoscroll(cx);
                         self.format_overrides.remove(&ev.instance_id);
                         self.sponsor_segments.remove(&ev.instance_id);
                         self.close_context_menu_if_source_card(ev.instance_id, cx);
@@ -104,7 +105,7 @@ impl ShellView {
                         .as_deref()
                         .is_some_and(|next| next != ev.video_id)
                     {
-                        self.cleanup_chat_panel(ev.instance_id, Some(&ev.video_id));
+                        self.cleanup_chat_panel(ev.instance_id, Some(&ev.video_id), cx);
                         self.close_play_dropdown_for_instance(ev.instance_id, cx);
                     }
                     self.refresh_resume_hint_now(cx);
@@ -116,8 +117,9 @@ impl ShellView {
                     self.ab_store.drop_instance(ev.instance_id);
                     let q_fx = self.queue_store.on_player_closed(ev.instance_id);
                     self.apply_queue_effects(q_fx, cx);
-                    self.cleanup_chat_panel(ev.instance_id, None);
+                    self.cleanup_chat_panel(ev.instance_id, None, cx);
                     self.cards.remove(&ev.instance_id);
+                    self.cancel_autoscroll(cx);
                     self.format_overrides.remove(&ev.instance_id);
                     self.sponsor_segments.remove(&ev.instance_id);
                     self.close_context_menu_if_source_card(ev.instance_id, cx);

@@ -13,6 +13,7 @@ use crate::components::dropdown::dropdown_trigger_button;
 use crate::components::related_panel::{
     render_related_panel, RelatedPanelCallbacks, RelatedPanelState,
 };
+use crate::components::scrollbar::ScrollTargetKey;
 use crate::components::seek_bar::{SeekBar, SeekBarEvent};
 use crate::components::select::{select_group, SelectOption};
 use crate::components::toast::{ToastAction, ToastKind};
@@ -242,7 +243,7 @@ impl ShellView {
                     desc_error: None,
                     desc_req: 0,
                     desc_video_id: String::new(),
-                    related: RelatedPanelState::new(),
+                    related: RelatedPanelState::new_with_scrollbar(cx),
                 },
             );
             need_channel_fetch = true;
@@ -255,6 +256,7 @@ impl ShellView {
             instance_id,
             prev_video_for_chat.as_deref(),
             &video_id,
+            cx,
         );
         if prev_video_for_chat.is_some() {
             self.close_play_dropdown_for_instance(instance_id, cx);
@@ -415,6 +417,7 @@ impl ShellView {
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.cards.remove(&instance_id);
+                view.cancel_autoscroll(cx);
                 view.format_overrides.remove(&instance_id);
                 view.sponsor_segments.remove(&instance_id);
                 view.close_context_menu_if_source_card(instance_id, cx);
@@ -1828,6 +1831,10 @@ impl ShellView {
                     on_toggle_live_wait: Rc::new(move |video, waiting, _, cx| {
                         e_lw.update(cx, |this, cx| this.toggle_live_wait(video, waiting, cx));
                     }),
+                    autoscroll: Some(self.autoscroll_bind(
+                        ScrollTargetKey::RelatedPanel(u64::from(instance_id)),
+                        cx,
+                    )),
                 },
             ));
         }

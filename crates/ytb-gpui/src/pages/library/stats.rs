@@ -4,21 +4,24 @@ use std::rc::Rc;
 
 use gpui::{div, prelude::*, AnyElement, SharedString};
 
+use crate::components::scrollbar::{wrap_scroll_flex1, AutoScrollBind, ScrollbarSource};
 use crate::components::video_actions::compact_action_chip;
 use crate::i18n::{t, t_fmt, Language};
 use crate::logic::library::{fmt_watch_sec, stats_channel_display_name};
 use crate::theme::Theme;
 
-use super::{LibraryClickCb, LibrarySessionState};
+use super::{LibraryClickCb, LibraryPageState};
 
 /// 視聴統計タブを描画する（`LibraryStats.svelte` 準拠）。
 pub(super) fn render_library_stats_body(
-    state: &LibrarySessionState,
+    page_state: &LibraryPageState,
     stats_narrow: bool,
     theme: Theme,
     lang: Language,
     on_reload: LibraryClickCb,
+    stats_autoscroll: Option<AutoScrollBind>,
 ) -> AnyElement {
+    let state = &page_state.session;
     if state.stats_loading && state.stats.is_none() {
         return div()
             .p_4()
@@ -251,16 +254,26 @@ pub(super) fn render_library_stats_body(
             .child(day_section)
     };
 
-    div()
+    let scroll_el = div()
         .id("ytb-lib-stats-scroll")
         .flex_1()
         .min_h_0()
         .w_full()
         .overflow_y_scroll()
+        .track_scroll(&page_state.stats_scroll_handle)
         .flex()
         .flex_col()
         .gap_3()
         .child(head)
-        .child(grid)
-        .into_any_element()
+        .child(grid);
+    let source = ScrollbarSource::Scroll(page_state.stats_scroll_handle.clone());
+    let wrapped = wrap_scroll_flex1(
+        scroll_el,
+        "ytb-lib-stats-scroll-scrollbar",
+        source,
+        page_state.stats_scrollbar.clone(),
+        theme,
+        stats_autoscroll,
+    );
+    wrapped.into_any_element()
 }

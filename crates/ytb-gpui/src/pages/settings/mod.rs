@@ -15,6 +15,9 @@ use gpui::{
 use ytb_core::model::{DepStatus, MonitorInfo, YtApiStatus, YtApiTestOutcome};
 
 use crate::components::button::{button, ButtonVariant};
+use crate::components::scrollbar::{
+    wrap_scroll_flex1, AutoScrollBind, ScrollbarSource, ScrollbarState,
+};
 use crate::components::text_input::TextInput;
 use crate::i18n::{t, t_fmt, Language};
 use crate::logic::async_guard::RequestGeneration;
@@ -92,6 +95,7 @@ pub struct SettingsPageState {
     pub active_category: Option<SettingsCategory>,
     pub diff_expanded: bool,
     pub sections_scroll_handle: ScrollHandle,
+    pub sections_scrollbar: Entity<ScrollbarState>,
     pub mgmt: SettingsMgmtState,
 
     // 全 14 入力欄
@@ -193,6 +197,7 @@ impl SettingsPageState {
             active_category: None,
             diff_expanded: false,
             sections_scroll_handle: ScrollHandle::new(),
+            sections_scrollbar: cx.new(|_| ScrollbarState::new()),
             mgmt,
             filter_input,
             custom_format_input,
@@ -415,6 +420,7 @@ pub struct SettingsCallbacks {
     pub on_test_ytapi: UnitCb,
     pub on_refresh_deps: UnitCb,
     pub on_check_update: UnitCb,
+    pub sections_autoscroll: Option<AutoScrollBind>,
 }
 
 /// 折返し可能なチップ型選択肢グループ。
@@ -903,7 +909,8 @@ pub fn render_settings_page(
         .min_h_0()
         .overflow_y_scroll()
         .track_scroll(&state.sections_scroll_handle)
-        .pr_1()
+        // 右端スクロールバーの 10px ヒット帯と設定ボタンの物理干渉を避ける
+        .pr_3()
         .flex()
         .flex_col()
         .gap(px(metrics.row_gap + 6.0))
@@ -972,6 +979,16 @@ pub fn render_settings_page(
         page = page.children(cards);
     }
 
+    let page_source = ScrollbarSource::Scroll(state.sections_scroll_handle.clone());
+    let page_wrapped = wrap_scroll_flex1(
+        page,
+        "settings-sections-scrollbar",
+        page_source,
+        state.sections_scrollbar.clone(),
+        theme,
+        cb.sections_autoscroll,
+    );
+
     let content: AnyElement = if use_sidebar {
         let sidebar = render_category_sidebar(
             state.active_category,
@@ -986,10 +1003,10 @@ pub fn render_settings_page(
             .flex_row()
             .gap(px(metrics.row_gap))
             .child(sidebar)
-            .child(page)
+            .child(page_wrapped)
             .into_any_element()
     } else {
-        page.into_any_element()
+        page_wrapped.into_any_element()
     };
 
     div()

@@ -104,6 +104,7 @@ impl ShellView {
                 match res {
                     Ok(Ok(items)) => {
                         if view.library.apply_search(req, items) {
+                            view.cancel_autoscroll(cx);
                             if should_close_context_menu_on_library_reload(
                                 view.context_menu.target(),
                                 view.library.session.active_tab == LibraryTab::Search,

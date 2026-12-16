@@ -18,6 +18,7 @@ pub mod pip_tile;
 pub mod playback_error;
 pub mod playlist;
 pub mod queue;
+pub mod scrollbar;
 pub mod search;
 pub mod seek;
 pub mod settings;

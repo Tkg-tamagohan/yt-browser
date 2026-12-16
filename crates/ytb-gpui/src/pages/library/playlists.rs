@@ -5,6 +5,7 @@ use std::rc::Rc;
 use gpui::{div, prelude::*, px, AnyElement, SharedString};
 use ytb_core::model::PlaylistEntry;
 
+use crate::components::scrollbar::{wrap_scroll_flex1, ScrollbarSource};
 use crate::components::video_actions::compact_action_chip;
 use crate::components::video_row::{
     video_row, ActionsPlacement, ThumbSize, VideoRowProps, VideoRowSlots,
@@ -328,6 +329,9 @@ pub(super) fn render_library_playlists_body(
             .min_h_0()
             .w_full()
             .overflow_y_scroll()
+            .track_scroll(&state.playlists_list_scroll_handle)
+            // 右端スクロールバーの 10px ヒット帯と編集・削除ボタンの物理干渉を避ける
+            .pr(px(10.0))
             .flex()
             .flex_col()
             .gap_1();
@@ -456,7 +460,16 @@ pub(super) fn render_library_playlists_body(
             }
             ul = ul.child(row);
         }
-        ul.into_any_element()
+        let ul_source = ScrollbarSource::Scroll(state.playlists_list_scroll_handle.clone());
+        let wrapped = wrap_scroll_flex1(
+            ul,
+            "ytb-lib-playlists-list-scrollbar",
+            ul_source,
+            state.playlists_list_scrollbar.clone(),
+            theme,
+            callbacks.playlists_list_autoscroll,
+        );
+        wrapped.into_any_element()
     };
 
     let mut left_pane = div()

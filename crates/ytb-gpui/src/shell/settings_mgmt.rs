@@ -821,6 +821,7 @@ impl ShellView {
         self.close_feed_dropdown(cx);
         self.close_play_dropdown(cx);
         self.feed.reset_for_import();
+        self.cancel_autoscroll(cx);
         if self.feed.initialized {
             self.feed_refresh_all(cx);
         }

@@ -335,6 +335,7 @@ impl ShellView {
                                 this.settings.filter_query.clear();
                                 this.settings.active_category = None;
                                 this.settings.sections_scroll_handle = gpui::ScrollHandle::new();
+                                this.cancel_autoscroll(cx);
                                 this.settings
                                     .filter_input
                                     .update(cx, |i, cx| i.set_text("", cx));

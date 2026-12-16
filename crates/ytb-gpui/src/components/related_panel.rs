@@ -8,10 +8,13 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use gpui::{div, prelude::*, px, App, IntoElement, ScrollHandle, SharedString, Window};
+use gpui::{div, prelude::*, px, App, Entity, IntoElement, ScrollHandle, SharedString, Window};
 use ytb_core::model::{SearchResult, VideoRef};
 
 use crate::components::button::{button, ButtonVariant};
+use crate::components::scrollbar::{
+    wrap_scroll_fit, AutoScrollBind, ScrollbarSource, ScrollbarState,
+};
 use crate::components::video_actions::{video_actions, VideoActionsCallbacks, VideoActionsProps};
 use crate::components::video_row::{
     video_row, ActionsPlacement, ThumbSize, ThumbnailTracker, VideoRowProps, VideoRowSlots,
@@ -30,6 +33,7 @@ pub struct RelatedPanelState {
     pub generation: u64,
     pub video_actions: VideoActionState,
     pub scroll_handle: ScrollHandle,
+    pub scrollbar: Option<Entity<ScrollbarState>>,
 }
 
 impl Default for RelatedPanelState {
@@ -48,7 +52,14 @@ impl RelatedPanelState {
             // 他ページでの編集を取り込むため resync_on_change = true（RelatedPanel.svelte 準拠）
             video_actions: VideoActionState::new(true),
             scroll_handle: ScrollHandle::new(),
+            scrollbar: None,
         }
+    }
+
+    pub fn new_with_scrollbar(cx: &mut App) -> Self {
+        let mut this = Self::new();
+        this.scrollbar = Some(cx.new(|_| ScrollbarState::new()));
+        this
     }
 
     /// パネルの開閉を切り替える。開いた場合は新世代番号を返して取得を促し、
@@ -114,6 +125,7 @@ pub struct RelatedPanelCallbacks {
     pub on_queue_add: VideoActionCallback,
     pub on_queue_play_next: VideoActionCallback,
     pub on_toggle_live_wait: VideoToggleCallback,
+    pub autoscroll: Option<AutoScrollBind>,
 }
 
 /// 関連動画パネルを描画する。
@@ -312,7 +324,20 @@ pub fn render_related_panel(
         ));
     }
 
-    panel.child(list)
+    if let Some(sb) = state.scrollbar.clone() {
+        let source = ScrollbarSource::Scroll(state.scroll_handle.clone());
+        let wrapped = wrap_scroll_fit(
+            list,
+            ("ytb-related-list-scrollbar", instance_id as usize),
+            source,
+            sb,
+            theme,
+            callbacks.autoscroll,
+        );
+        panel.child(wrapped)
+    } else {
+        panel.child(list)
+    }
 }
 
 #[cfg(test)]
