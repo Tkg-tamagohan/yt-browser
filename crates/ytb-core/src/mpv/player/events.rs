@@ -1,5 +1,5 @@
 //! mpv の IPC イベントポンプ、ロード失敗診断と自動再送、SponsorBlock スキップ処理。
-use super::state::{EndedSignal, RetryAttempt, SponsorState};
+use super::state::{is_continuable_end_reason, EndedSignal, RetryAttempt, SponsorState};
 use super::{LoadMeasureKind, MpvPlayer};
 use crate::model::{PlayStatus, PlayerAction};
 use crate::mpv::error_diag::{self, PlaybackErrorKind, YtdlErrorBuffer, END_MARKER_WAIT};
@@ -48,7 +48,11 @@ pub(super) async fn event_pump(player: Arc<MpvPlayer>, mut rx: mpsc::Receiver<Ip
                 // observe 済みの eof-reached を終端（reason=eof）として扱う。
                 // 先に apply_property で eof_reached=true / Ended 状態を確定してから終端監視タスクへ通知する。
                 if eof_reached_now && player.terminal.on_eof() {
-                    let _ = player.ended_tx.send(EndedSignal::eof_kept_open());
+                    let mut signal = EndedSignal::eof_kept_open();
+                    if player.is_ipc_disconnected().await {
+                        signal.allow_continue = false;
+                    }
+                    let _ = player.ended_tx.send(signal);
                 }
                 if let Some(pos) = pos {
                     sponsor_check(&player, pos);
@@ -120,7 +124,14 @@ pub(super) async fn event_pump(player: Arc<MpvPlayer>, mut rx: mpsc::Receiver<Ip
                         st.state = PlayStatus::Ended;
                     }
                     player.notify_state_dirty();
-                    let _ = player.ended_tx.send(EndedSignal::plain(reason));
+                    let signal = if is_continuable_end_reason(&reason)
+                        && player.is_ipc_disconnected().await
+                    {
+                        EndedSignal::terminal_only(reason)
+                    } else {
+                        EndedSignal::plain(reason)
+                    };
+                    let _ = player.ended_tx.send(signal);
                 }
                 "file-loaded" => {
                     // 新ファイルのロード完了。replace 予約の取りこぼしを掃除し、
@@ -279,7 +290,10 @@ async fn handle_load_error(player: Arc<MpvPlayer>, expected_gen: u64) {
         st.state = PlayStatus::Ended;
     }
     player.notify_state_dirty();
-    let _ = player.ended_tx.send(EndedSignal::with_error(summary));
+    let allow_continue = !player.is_ipc_disconnected().await;
+    let _ = player
+        .ended_tx
+        .send(EndedSignal::with_error(summary, allow_continue));
 }
 
 /// スキップの seek に失敗した区間を再試行するまでの間隔。

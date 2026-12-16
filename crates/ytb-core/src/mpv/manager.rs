@@ -771,16 +771,18 @@ impl PlayerManager {
                             // reason=error 経路へ切り替えて失敗を通知する。
                             // 先にポンプとプロセスを潰してから終端を注入し、
                             // 後続の Disconnected が先着して reason が
-                            // process_exit へ化けるのを防ぐ
+                            // process_exit へ化けるのを防ぐ。ワーカー終了済みのため
+                            // 連続再生は抑止する。
                             player.abort_pump().await;
                             player.kill_child().await;
-                            player.end_with("error");
+                            player.end_terminal_only("error");
                         }
                     }
                     EmitterWake::Ended(signal) => {
                         let signal = signal.unwrap_or_else(|_| EndedSignal::plain("unknown"));
                         let reason = signal.reason;
                         let kept_open = signal.kept_open;
+                        let allow_continue = signal.allow_continue;
                         let error_kind = signal.error_kind;
                         let error_detail = signal.error_detail;
                         // close_on_eof=off で残されたインスタンスの後続終端
@@ -791,39 +793,55 @@ impl PlayerManager {
                         let ended_video = player.video_id();
                         // 連続再生: 武装した次項目があれば同一 mpv で先頭から読み込む
                         // （FR-10、仕様決定 S。途中失敗の終端でも次へ進む暫定仕様）。
+                        // ワーカー終了・IPC 切断済みの終端や非継続理由では次項目を消費しない。
                         // ロードに失敗した場合は通常どおり終端処理へ進む。
+                        let ipc_disconnected = player.is_ipc_disconnected().await;
                         let mut continued = false;
                         let mut continued_video_id: Option<String> = None;
                         let mut continued_uid: Option<i64> = None;
-                        if let Some(next) = player.take_next_for_end(&reason, &ended_video) {
-                            let next_id = next.video_id.clone();
-                            match player
-                                .continue_video(&next_id, 0.0, &reason, kept_open)
-                                .await
-                            {
-                                Ok(()) => {
-                                    continued = true;
-                                    continued_video_id = Some(next_id.clone());
-                                    continued_uid = Some(next.uid);
-                                    if let Err(e) = db.history_upsert(&next_id) {
-                                        tracing::warn!(video_id = %next_id, error = %e, "履歴行の作成に失敗");
+                        if allow_continue && !ipc_disconnected {
+                            if let Some(next) = player.take_next_for_end(&reason, &ended_video) {
+                                let next_id = next.video_id.clone();
+                                match player
+                                    .continue_video(&next_id, 0.0, &reason, kept_open)
+                                    .await
+                                {
+                                    Ok(()) => {
+                                        continued = true;
+                                        continued_video_id = Some(next_id.clone());
+                                        continued_uid = Some(next.uid);
+                                        if let Err(e) = db.history_upsert(&next_id) {
+                                            tracing::warn!(video_id = %next_id, error = %e, "履歴行の作成に失敗");
+                                        }
+                                        (on_video_start)(&next_id);
+                                        Self::spawn_sponsor_fetch(
+                                            &db,
+                                            &http,
+                                            player.clone(),
+                                            next_id,
+                                        );
                                     }
-                                    (on_video_start)(&next_id);
-                                    Self::spawn_sponsor_fetch(&db, &http, player.clone(), next_id);
-                                }
-                                Err(e) => {
-                                    tracing::warn!(video_id = %next_id, error = %e, "連続再生の次項目ロードに失敗");
+                                    Err(e) => {
+                                        tracing::warn!(video_id = %next_id, error = %e, "連続再生の次項目ロードに失敗");
+                                    }
                                 }
                             }
                         }
                         // 終端時点の設定値で自動クローズを判定する（FR-43、
                         // 仕様決定 BS）。非継続の eof 終端だけが設定に従い、
-                        // off（既定）ではインスタンスとカードを残す
+                        // off（既定）ではインスタンスとカードを残す。
+                        // ただし消費時点（または継続失敗後）に IPC が切断済みなら、
+                        // 閉じたウィンドウの残留とウォッチドッグ誤再起動を防ぐため強制クローズする。
+                        let ipc_disconnected_after = if ipc_disconnected || continued {
+                            ipc_disconnected
+                        } else {
+                            player.is_ipc_disconnected().await
+                        };
                         let close_on_eof = close_on_eof_enabled(
                             db.setting_get(SETTING_PLAYER_CLOSE_ON_EOF).ok().flatten(),
                         );
-                        let close_instance =
-                            close_instance_on_end(&reason, continued, close_on_eof);
+                        let close_instance = ipc_disconnected_after
+                            || close_instance_on_end(&reason, continued, close_on_eof);
                         let payload = PlayerEnded {
                             instance_id: player.instance_id(),
                             video_id: ended_video.clone(),
