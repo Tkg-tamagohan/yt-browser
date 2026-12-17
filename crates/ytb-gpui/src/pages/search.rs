@@ -290,7 +290,7 @@ impl SearchPageState {
 
     /// テーマ・言語変更を検索語入力欄へ反映する。
     pub fn sync_theme_and_lang(&self, theme: Theme, lang: Language, cx: &mut App) {
-        let ph = t(lang, "search.placeholder");
+        let ph = SharedString::new_static(t(lang, "search.placeholder"));
         self.query_input.update(cx, |inp, cx| {
             inp.set_theme(theme, cx);
             inp.set_placeholder(ph, cx);
@@ -439,7 +439,7 @@ pub fn render_search_row(
     let vid_btn = vid.clone();
     actions_row = actions_row.child(compact_action_chip(
         SharedString::from(format!("search-play-{idx}-{vid}")),
-        t(lang, "search.play"),
+        SharedString::new_static(t(lang, "search.play")),
         false,
         false,
         false,
@@ -466,7 +466,7 @@ pub fn render_search_row(
         let on_sub = Rc::clone(&callbacks.on_subscribe);
         actions_row = actions_row.child(compact_action_chip(
             SharedString::from(format!("search-sub-{idx}-{vid}")),
-            t(lang, "search.subscribe"),
+            SharedString::new_static(t(lang, "search.subscribe")),
             false,
             false,
             sub_disabled,
@@ -493,7 +493,7 @@ pub fn render_search_row(
         let on_block = Rc::clone(&callbacks.on_block);
         actions_row = actions_row.child(compact_action_chip(
             SharedString::from(format!("search-block-{idx}-{vid}")),
-            t(lang, "search.block"),
+            SharedString::new_static(t(lang, "search.block")),
             false,
             true,
             block_disabled,
@@ -607,9 +607,9 @@ pub fn render_search_load_more_row(
     on_load_more: SearchClickCb,
 ) -> AnyElement {
     let label = if searching {
-        t(lang, "search.searching")
+        SharedString::new_static(t(lang, "search.searching"))
     } else {
-        t(lang, "search.loadMore")
+        SharedString::new_static(t(lang, "search.loadMore"))
     };
     div()
         .h(px(fixed_height))
@@ -642,9 +642,9 @@ pub fn render_search_page(
 ) -> impl IntoElement {
     let session = &state.session;
     let search_label = if session.searching {
-        t(lang, "search.searching")
+        SharedString::new_static(t(lang, "search.searching"))
     } else {
-        t(lang, "search.button")
+        SharedString::new_static(t(lang, "search.button"))
     };
     let on_search = Rc::clone(&callbacks.on_search);
 
@@ -695,14 +695,14 @@ pub fn render_search_page(
                 div()
                     .text_xs()
                     .text_color(theme.fg_muted)
-                    .child(t(lang, "search.empty").to_string()),
+                    .child(SharedString::new_static(t(lang, "search.empty"))),
             );
         }
         if session.pagination.has_more {
             let load_more_label = if session.searching {
-                t(lang, "search.searching")
+                SharedString::new_static(t(lang, "search.searching"))
             } else {
-                t(lang, "search.loadMore")
+                SharedString::new_static(t(lang, "search.loadMore"))
             };
             let on_more = Rc::clone(&callbacks.on_load_more);
             empty_box = empty_box.child(button(

@@ -836,8 +836,8 @@ impl FeedPageState {
 
     /// テーマ・言語変更を `/feed` 内の入力欄へ反映する。
     pub fn sync_theme_and_lang(&self, theme: Theme, lang: Language, cx: &mut App) {
-        let sub_ph = t(lang, "feed.subscribe.placeholder");
-        let cat_ph = t(lang, "feed.category.placeholder");
+        let sub_ph = SharedString::new_static(t(lang, "feed.subscribe.placeholder"));
+        let cat_ph = SharedString::new_static(t(lang, "feed.category.placeholder"));
         self.sub_input.update(cx, |inp, cx| {
             inp.set_theme(theme, cx);
             inp.set_placeholder(sub_ph, cx);
@@ -1104,11 +1104,13 @@ pub fn render_feed_row(
                 BroadcastBadge::Live => (
                     theme.live_badge_bg,
                     theme.live_badge_fg,
-                    t(lang, "feed.badge.live"),
+                    SharedString::new_static(t(lang, "feed.badge.live")),
                 ),
-                BroadcastBadge::Upcoming => {
-                    (theme.warn, theme.on_warn, t(lang, "feed.badge.upcoming"))
-                }
+                BroadcastBadge::Upcoming => (
+                    theme.warn,
+                    theme.on_warn,
+                    SharedString::new_static(t(lang, "feed.badge.upcoming")),
+                ),
             };
             sub_row = sub_row.child(
                 div()
@@ -1132,21 +1134,22 @@ pub fn render_feed_row(
                 .child(display.channel_name.clone()),
         );
 
-        let time_text = match disp.time_kind {
-            BroadcastTimeKind::Started => Some(t_fmt(
+        let time_text: Option<std::borrow::Cow<'static, str>> = match disp.time_kind {
+            BroadcastTimeKind::Started => Some(std::borrow::Cow::Owned(t_fmt(
                 lang,
                 "feed.broadcast.startedAt",
                 &[("time", &disp.formatted_time)],
-            )),
-            BroadcastTimeKind::Scheduled => Some(t_fmt(
+            ))),
+            BroadcastTimeKind::Scheduled => Some(std::borrow::Cow::Owned(t_fmt(
                 lang,
                 "feed.broadcast.scheduledAt",
                 &[("time", &disp.formatted_time)],
-            )),
-            BroadcastTimeKind::ScheduledUnknown => {
-                Some(t(lang, "feed.broadcast.scheduledUnknown").to_string())
-            }
-            BroadcastTimeKind::Published => Some(disp.formatted_time),
+            ))),
+            BroadcastTimeKind::ScheduledUnknown => Some(std::borrow::Cow::Borrowed(t(
+                lang,
+                "feed.broadcast.scheduledUnknown",
+            ))),
+            BroadcastTimeKind::Published => Some(std::borrow::Cow::Owned(disp.formatted_time)),
             BroadcastTimeKind::None => None,
         };
         if let Some(ts) = time_text {
@@ -1356,9 +1359,9 @@ pub fn render_feed_load_more_row(
     on_load_more: FeedClickCb,
 ) -> AnyElement {
     let label = if loading_more {
-        t(lang, "related.loading")
+        SharedString::new_static(t(lang, "related.loading"))
     } else {
-        t(lang, "feed.items.loadMore")
+        SharedString::new_static(t(lang, "feed.items.loadMore"))
     };
     div()
         .h(px(fixed_height))
@@ -1418,7 +1421,7 @@ pub fn render_feed_page(
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.fg_strong)
-                .child(t(lang, "feed.subscribe.title").to_string()),
+                .child(SharedString::new_static(t(lang, "feed.subscribe.title"))),
         )
         .child(
             div()
@@ -1444,7 +1447,7 @@ pub fn render_feed_page(
                         ))
                         .child(button(
                             "feed-subscribe-btn",
-                            t(lang, "feed.subscribe.button"),
+                            SharedString::new_static(t(lang, "feed.subscribe.button")),
                             ButtonVariant::Primary,
                             state.subscribe_busy || !sub_input_non_empty,
                             theme,
@@ -1460,7 +1463,7 @@ pub fn render_feed_page(
                 .child(div().flex_1().min_w_0().child(state.new_cat_input.clone()))
                 .child(button(
                     "feed-cat-add-btn",
-                    t(lang, "feed.category.add"),
+                    SharedString::new_static(t(lang, "feed.category.add")),
                     ButtonVariant::Ghost,
                     state.create_cat_busy || !new_cat_non_empty,
                     theme,
@@ -1507,7 +1510,7 @@ pub fn render_feed_page(
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.fg_strong)
-                            .child(t(lang, "feed.channels.title")),
+                            .child(SharedString::new_static(t(lang, "feed.channels.title"))),
                     )
                     .child(feed_dropdown_trigger(
                         "feed-chan-cat-filter-btn",
@@ -1525,7 +1528,7 @@ pub fn render_feed_page(
                 div()
                     .text_xs()
                     .text_color(theme.fg_muted)
-                    .child(t(lang, "feed.channels.empty")),
+                    .child(SharedString::new_static(t(lang, "feed.channels.empty"))),
             );
         } else {
             let mut ch_list = div()
@@ -1596,7 +1599,7 @@ pub fn render_feed_page(
                 );
                 let unsub_btn = button(
                     ("feed-ch-unsub", ch_uid),
-                    t(lang, "feed.unsubscribe"),
+                    SharedString::new_static(t(lang, "feed.unsubscribe")),
                     ButtonVariant::Danger,
                     unsub_disabled,
                     theme,
@@ -1691,7 +1694,7 @@ pub fn render_feed_page(
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.fg_strong)
-                .child(t(lang, "feed.items.title").to_string()),
+                .child(SharedString::new_static(t(lang, "feed.items.title"))),
         )
         .child(
             div()
@@ -1701,7 +1704,7 @@ pub fn render_feed_page(
                 .gap_2()
                 .child(button(
                     "feed-refresh-btn",
-                    t(lang, "feed.refresh"),
+                    SharedString::new_static(t(lang, "feed.refresh")),
                     ButtonVariant::Ghost,
                     false,
                     theme,
@@ -1709,7 +1712,7 @@ pub fn render_feed_page(
                 ))
                 .child(button(
                     "feed-mark-all-read-btn",
-                    t(lang, "feed.items.markAllRead"),
+                    SharedString::new_static(t(lang, "feed.items.markAllRead")),
                     ButtonVariant::Ghost,
                     state.mark_all_read_busy,
                     theme,
@@ -1732,7 +1735,7 @@ pub fn render_feed_page(
                 .gap_4()
                 .child(toggle(
                     "feed-filter-unread",
-                    t(lang, "feed.filters.unreadOnly"),
+                    SharedString::new_static(t(lang, "feed.filters.unreadOnly")),
                     state.unread_only,
                     false,
                     theme,
@@ -1740,7 +1743,7 @@ pub fn render_feed_page(
                 ))
                 .child(toggle(
                     "feed-filter-group",
-                    t(lang, "feed.filters.groupByChannel"),
+                    SharedString::new_static(t(lang, "feed.filters.groupByChannel")),
                     state.group_by_channel,
                     false,
                     theme,
@@ -1799,9 +1802,9 @@ pub fn render_feed_page(
         let on_bf = Rc::clone(&callbacks.on_backfill);
         let on_clr = Rc::clone(&callbacks.on_clear_channel_feed);
         let bf_label = if state.backfilling {
-            t(lang, "feed.backfilling")
+            SharedString::new_static(t(lang, "feed.backfilling"))
         } else {
-            t(lang, "feed.backfill")
+            SharedString::new_static(t(lang, "feed.backfill"))
         };
         let chip_narrow = feed_channel_row_is_stacked(viewport_width, queue_open);
         let mut backfill_btn = div()
@@ -1820,7 +1823,7 @@ pub fn render_feed_page(
             .flex()
             .items_center()
             .justify_center()
-            .tooltip(text_tooltip(bf_label, theme))
+            .tooltip(text_tooltip(bf_label.clone(), theme))
             .child(div().min_w_0().truncate().child(bf_label));
         if state.backfilling {
             backfill_btn = backfill_btn.opacity(0.55);
@@ -1879,13 +1882,13 @@ pub fn render_feed_page(
             div()
                 .text_xs()
                 .text_color(theme.fg_muted)
-                .child(t(lang, "feed.items.empty").to_string()),
+                .child(SharedString::new_static(t(lang, "feed.items.empty"))),
         );
         if should_show_empty_load_more(state.items.len(), state.feed_has_more) {
             let label = if state.loading_more {
-                t(lang, "related.loading")
+                SharedString::new_static(t(lang, "related.loading"))
             } else {
-                t(lang, "feed.items.loadMore")
+                SharedString::new_static(t(lang, "feed.items.loadMore"))
             };
             let on_more = Rc::clone(&callbacks.on_load_more);
             empty_box = empty_box.child(button(
