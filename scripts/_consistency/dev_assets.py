@@ -9,6 +9,7 @@ from pathlib import Path, PurePosixPath
 
 from .docs_and_syntax import SKIP_DIR_NAMES
 from .model import ERROR, Findings, ROOT, extract_section, names_in_cell, read_text
+from .rust_invariants import RustSymbolIndex, check_invariant_rust_identifiers
 
 _SKILL_PATH_REF_RE = re.compile(
     r"(?<![A-Za-z0-9_.-])((?:scripts|docs|src-tauri|crates|extension|installer)[/\\][A-Za-z0-9_.*\\/-]+)"
@@ -400,9 +401,12 @@ def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
             for name in sorted(seen_listed - actual_scripts):
                 f.error(f"scripts/README.md に記載された `{name}` が scripts/ に存在しない")
 
-    # 3. .agents/invariants.json の構造・閾値・EXCEPT 整合・path_globs 実在確認
+    # 3. .agents/invariants.json の構造・閾値・EXCEPT 整合・path_globs 実在・Rust 識別子確認
     inv_path = root / ".agents" / "invariants.json"
     checked_invariants = 0
+    checked_rust_invariants = 0
+    checked_rust_refs = 0
+    rust_index: RustSymbolIndex | None = None
     if not inv_path.is_file():
         f.error(".agents/invariants.json が見つからない")
     else:
@@ -544,14 +548,31 @@ def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
                     if not isinstance(globs, list) or not globs:
                         f.error(f".agents/invariants.json: `{q_name}` に path_globs が無い")
                         continue
+                    matched_rs = False
                     for pattern in globs:
                         if not isinstance(pattern, str) or not pattern:
                             f.error(f".agents/invariants.json: `{q_name}` に不正な path_globs 要素がある")
                             continue
-                        if not any(p.is_file() for p in root.glob(pattern)):
+                        matched_files = [p for p in root.glob(pattern) if p.is_file()]
+                        if not matched_files:
                             f.error(
                                 f".agents/invariants.json: `{q_name}` の path_globs `{pattern}` に一致する実ファイルが無い"
                             )
+                        elif any(p.suffix == ".rs" for p in matched_files):
+                            matched_rs = True
+
+                    if matched_rs:
+                        if rust_index is None:
+                            rust_index = RustSymbolIndex.from_root(root)
+                        checked_rust_invariants += 1
+                        ref_count, ident_errors = check_invariant_rust_identifiers(
+                            q_name,
+                            [instructions_str, true_desc_str, false_desc_str],
+                            rust_index,
+                        )
+                        checked_rust_refs += ref_count
+                        for ident_err in ident_errors:
+                            f.error(ident_err)
 
     # 4. AGENTS.md の肥大化・単一箇条書き長・禁止定型文チェック
     agents_md = root / "AGENTS.md"
@@ -603,10 +624,15 @@ def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
                     )
 
     if f.worst() != ERROR:
+        rust_summary = (
+            f"（Rust {checked_rust_invariants} 件 / 参照 {checked_rust_refs} 件）"
+            if checked_rust_invariants
+            else ""
+        )
         f.ok(
             f"スキル {len(skill_files)} 件（参照 {checked_skill_refs} 件）・"
             f"scripts 一覧 {len(actual_scripts)} 件・"
-            f"invariants {checked_invariants} 件・"
+            f"invariants {checked_invariants} 件{rust_summary}・"
             f"AGENTS.md ({agents_bytes} B)・"
             f".gitignore 除外 {checked_gitignore_dirs} 件が整合"
         )

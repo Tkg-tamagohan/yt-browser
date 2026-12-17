@@ -2,12 +2,13 @@
 
 use std::collections::HashSet;
 
-use gpui::{App, Entity, UniformListScrollHandle};
+use gpui::{App, AppContext as _, Entity, ScrollHandle, UniformListScrollHandle};
 use ytb_core::model::{
     FavoriteEntry, HistoryCursor, HistoryPage, HistoryStats, LibrarySearchItem, WatchHistory,
     WatchLaterEntry,
 };
 
+use crate::components::scrollbar::{ScrollablePane, VerticalScrollbarView};
 use crate::components::text_input::TextInput;
 use crate::i18n::{t, Language};
 use crate::logic::async_guard::{GenerationToken, InFlightTracker, RequestGeneration};
@@ -389,10 +390,26 @@ pub struct LibraryPageState {
     pub playlist_import_name_input: Entity<TextInput>,
     pub playlist_rename_input: Entity<TextInput>,
     pub history_scroll_handle: UniformListScrollHandle,
+    pub history_scrollbar: Entity<VerticalScrollbarView>,
+    pub history_pane: Entity<ScrollablePane>,
     pub favorites_scroll_handle: UniformListScrollHandle,
+    pub favorites_scrollbar: Entity<VerticalScrollbarView>,
+    pub favorites_pane: Entity<ScrollablePane>,
     pub watch_later_scroll_handle: UniformListScrollHandle,
+    pub watch_later_scrollbar: Entity<VerticalScrollbarView>,
+    pub watch_later_pane: Entity<ScrollablePane>,
     pub search_scroll_handle: UniformListScrollHandle,
+    pub search_scrollbar: Entity<VerticalScrollbarView>,
+    pub search_pane: Entity<ScrollablePane>,
     pub playlist_items_scroll_handle: UniformListScrollHandle,
+    pub playlist_items_scrollbar: Entity<VerticalScrollbarView>,
+    pub playlist_items_pane: Entity<ScrollablePane>,
+    pub playlists_list_scroll_handle: ScrollHandle,
+    pub playlists_list_scrollbar: Entity<VerticalScrollbarView>,
+    pub playlists_list_pane: Entity<ScrollablePane>,
+    pub stats_scroll_handle: ScrollHandle,
+    pub stats_scrollbar: Entity<VerticalScrollbarView>,
+    pub stats_pane: Entity<ScrollablePane>,
 }
 
 impl LibraryPageState {
@@ -403,6 +420,7 @@ impl LibraryPageState {
         playlist_import_url_input: Entity<TextInput>,
         playlist_import_name_input: Entity<TextInput>,
         playlist_rename_input: Entity<TextInput>,
+        cx: &mut App,
     ) -> Self {
         Self {
             session: LibrarySessionState::new(),
@@ -413,10 +431,26 @@ impl LibraryPageState {
             playlist_import_name_input,
             playlist_rename_input,
             history_scroll_handle: UniformListScrollHandle::new(),
+            history_scrollbar: cx.new(|_| VerticalScrollbarView::new()),
+            history_pane: cx.new(|_| ScrollablePane::new()),
             favorites_scroll_handle: UniformListScrollHandle::new(),
+            favorites_scrollbar: cx.new(|_| VerticalScrollbarView::new()),
+            favorites_pane: cx.new(|_| ScrollablePane::new()),
             watch_later_scroll_handle: UniformListScrollHandle::new(),
+            watch_later_scrollbar: cx.new(|_| VerticalScrollbarView::new()),
+            watch_later_pane: cx.new(|_| ScrollablePane::new()),
             search_scroll_handle: UniformListScrollHandle::new(),
+            search_scrollbar: cx.new(|_| VerticalScrollbarView::new()),
+            search_pane: cx.new(|_| ScrollablePane::new()),
             playlist_items_scroll_handle: UniformListScrollHandle::new(),
+            playlist_items_scrollbar: cx.new(|_| VerticalScrollbarView::new()),
+            playlist_items_pane: cx.new(|_| ScrollablePane::new()),
+            playlists_list_scroll_handle: ScrollHandle::new(),
+            playlists_list_scrollbar: cx.new(|_| VerticalScrollbarView::new()),
+            playlists_list_pane: cx.new(|_| ScrollablePane::new()),
+            stats_scroll_handle: ScrollHandle::new(),
+            stats_scrollbar: cx.new(|_| VerticalScrollbarView::new()),
+            stats_pane: cx.new(|_| ScrollablePane::new()),
         }
     }
 

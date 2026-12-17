@@ -3,6 +3,7 @@
 //!
 //! `subscribe_channel`・`playing_channel` は既存 `workflow::channel` を継続利用する。
 
+pub use crate::db::FeedEnterSnapshot;
 use crate::db::{Db, NewVideo, FEED_LIST_LIMIT};
 use crate::feed::{feed_show_shorts_enabled, FeedPoller, SETTING_FEED_SHOW_SHORTS};
 use crate::filter::NgMatcher;
@@ -77,27 +78,65 @@ pub async fn category_reorder(category_ids: &[i64], db: &Db) -> Result<(), Workf
 }
 
 /// `list_feed`。`feed.show_shorts` の解釈・`NgMatcher` の NG 除外・`FEED_LIST_LIMIT` を適用して返す。
+/// UI 向け経路（`feed_list_filtered_for_ui`）を使い、`video_desc` NG ルールがあるときのみ
+/// 説明文をゼロコピー借用で評価して `FeedItem.description = None` で返却する（CORE-OPT-01）。
 pub async fn list_feed(
     filter: FeedFilter,
     db: &Db,
     ng: &NgMatcher,
 ) -> Result<Vec<FeedItem>, WorkflowError> {
     let matcher = ng.get();
+    let need_desc = matcher.has_video_desc_rules();
     run_db(db, move |db| {
         // feed.show_shorts が off のとき「すべて」「video」選択は short を除く。
         // kind で short を明示した選択は設定に関わらず表示する。
         let show_shorts = feed_show_shorts_enabled(db.setting_get(SETTING_FEED_SHOW_SHORTS)?)
             || filter.kind.as_deref() == Some("short");
-        Ok(
-            db.feed_list_filtered(&filter, show_shorts, FEED_LIST_LIMIT, |i| {
+        Ok(db.feed_list_filtered_for_ui(
+            &filter,
+            show_shorts,
+            FEED_LIST_LIMIT,
+            need_desc,
+            |i, desc| {
                 !matcher.is_video_ng(
                     &i.title,
                     i.channel_title.as_deref(),
                     Some(&i.channel_id),
-                    i.description.as_deref(),
+                    desc,
                 )
-            })?,
-        )
+            },
+        )?)
+    })
+    .await
+}
+
+/// `/feed` 画面遷移時にフィード一覧・チャンネル/カテゴリメタ・ビデオ操作状態（お気に入り・
+/// プレイリスト・あとで見る）を単一 WAL スナップショット（`with_read_tx`）で一括取得する
+/// （CORE-OPT-02・GPUI-OPT-07）。
+pub async fn feed_enter_snapshot(
+    filter: FeedFilter,
+    db: &Db,
+    ng: &NgMatcher,
+) -> Result<FeedEnterSnapshot, WorkflowError> {
+    let matcher = ng.get();
+    let need_desc = matcher.has_video_desc_rules();
+    run_db(db, move |db| {
+        let show_shorts = feed_show_shorts_enabled(db.setting_get(SETTING_FEED_SHOW_SHORTS)?)
+            || filter.kind.as_deref() == Some("short");
+        Ok(db.feed_enter_snapshot(
+            &filter,
+            show_shorts,
+            FEED_LIST_LIMIT,
+            need_desc,
+            |i, desc| {
+                !matcher.is_video_ng(
+                    &i.title,
+                    i.channel_title.as_deref(),
+                    Some(&i.channel_id),
+                    desc,
+                )
+            },
+        )?)
     })
     .await
 }
@@ -139,12 +178,13 @@ pub async fn feed_backfill(
 ) -> Result<BackfillOutcome, WorkflowError> {
     let channel_id = channel_id.trim().to_string();
     let cid_init = channel_id.clone();
-    let (ch, (videos_pos, streams_pos, shorts_pos)) = run_db(db, move |db| {
+    let (ch, (videos_pos, streams_pos, shorts_pos), po_token) = run_db(db, move |db| {
         let ch = db
             .channel_get(&cid_init)?
             .ok_or_else(|| WorkflowError::invalid_input("購読していないチャンネルです"))?;
         let positions = db.channel_backfill_positions(&cid_init)?;
-        Ok((ch, positions))
+        let po_token = yt::po_token_setting(db);
+        Ok((ch, positions, po_token))
     })
     .await?;
 
@@ -161,51 +201,35 @@ pub async fn feed_backfill(
         format!("{} の過去動画を取得しています", ch.title),
     );
 
-    let mut inserted = 0usize;
-    let mut errors = Vec::new();
-    let mut unsubscribed = false;
-    for (i, (tab, kind)) in BACKFILL_TABS.iter().enumerate() {
+    let fetch_tab = |i: usize| {
         let pos = positions[i];
-        if pos >= max_pos {
-            continue;
+        let (tab, kind) = BACKFILL_TABS[i];
+        let path = path.clone();
+        let channel_id = channel_id.clone();
+        let po_token = po_token.clone();
+        async move {
+            if pos >= max_pos {
+                return None;
+            }
+            let start = pos.saturating_add(1).min(max_pos) as u32;
+            let end = pos.saturating_add(i64::from(BACKFILL_BATCH)).min(max_pos) as u32;
+            let res =
+                yt::channel_tab_entries(&path, &channel_id, tab, start, end, po_token.as_deref())
+                    .await;
+            Some((i, tab, kind, res))
         }
-        let start = pos.saturating_add(1).min(max_pos) as u32;
-        let end = pos.saturating_add(i64::from(BACKFILL_BATCH)).min(max_pos) as u32;
-        let po_token = run_db(db, |db| Ok(yt::po_token_setting(db))).await?;
-        match yt::channel_tab_entries(&path, &channel_id, tab, start, end, po_token.as_deref())
-            .await
-        {
+    };
+    let (r0, r1, r2) = tokio::join!(fetch_tab(0), fetch_tab(1), fetch_tab(2));
+
+    let mut next_positions = positions;
+    let mut errors = Vec::new();
+    let mut tab_batches = Vec::new();
+    for (i, tab, kind, res) in [r0, r1, r2].into_iter().flatten() {
+        match res {
             Ok(entries) => {
                 let fetched = entries.len() as i64;
-                let cid_tab = channel_id.clone();
-                let ch_title = ch.title.clone();
-                let kind_str = *kind;
-                let ingested = run_db(db, move |db| {
-                    let items: Vec<NewVideo<'_>> = entries
-                        .iter()
-                        .map(|(id, title, thumb)| NewVideo {
-                            video_id: id,
-                            channel_id: &cid_tab,
-                            channel_title: &ch_title,
-                            title,
-                            thumbnail_url: thumb.as_deref(),
-                            published_at: None,
-                            kind: kind_str,
-                        })
-                        .collect();
-                    Ok(db.feed_backfill_ingest(&cid_tab, &items)?)
-                })
-                .await?;
-                match ingested {
-                    Some(n) => {
-                        inserted += n;
-                        positions[i] = pos.saturating_add(fetched).min(max_pos);
-                    }
-                    None => {
-                        unsubscribed = true;
-                        break;
-                    }
-                }
+                next_positions[i] = positions[i].saturating_add(fetched).min(max_pos);
+                tab_batches.push((kind, entries));
             }
             Err(e) => {
                 let msg = format!("{tab} タブ: {e}");
@@ -215,14 +239,39 @@ pub async fn feed_backfill(
         }
     }
 
-    if !unsubscribed {
-        let cid_pos = channel_id.clone();
-        run_db(db, move |db| {
-            db.channel_set_backfill_positions(&cid_pos, positions[0], positions[1], positions[2])?;
-            Ok(())
-        })
-        .await?;
-    }
+    let cid_commit = channel_id.clone();
+    let ch_title = ch.title.clone();
+    let committed = run_db(db, move |db| {
+        let total_items: usize = tab_batches.iter().map(|(_, entries)| entries.len()).sum();
+        let mut items = Vec::with_capacity(total_items);
+        for (kind_str, entries) in &tab_batches {
+            for (id, title, thumb) in entries {
+                items.push(NewVideo {
+                    video_id: id,
+                    channel_id: &cid_commit,
+                    channel_title: &ch_title,
+                    title,
+                    thumbnail_url: thumb.as_deref(),
+                    published_at: None,
+                    kind: kind_str,
+                });
+            }
+        }
+        Ok(db.feed_backfill_commit(
+            &cid_commit,
+            &items,
+            (next_positions[0], next_positions[1], next_positions[2]),
+        )?)
+    })
+    .await?;
+
+    let inserted = match committed {
+        Some(n) => {
+            positions = next_positions;
+            n
+        }
+        None => 0,
+    };
 
     if inserted > 0 {
         meta_resolver.wake_now();
@@ -253,7 +302,7 @@ mod tests {
     use super::*;
 
     struct CapturingEvents {
-        events: Mutex<Vec<(String, serde_json::Value)>>,
+        events: Mutex<Vec<Arc<crate::ports::AppEvent>>>,
     }
 
     impl CapturingEvents {
@@ -263,14 +312,14 @@ mod tests {
             }
         }
 
-        fn snapshot(&self) -> Vec<(String, serde_json::Value)> {
+        fn snapshot(&self) -> Vec<Arc<crate::ports::AppEvent>> {
             crate::util::lock(&self.events).clone()
         }
     }
 
     impl EventSink for CapturingEvents {
-        fn emit_json(&self, event: &str, payload: serde_json::Value) {
-            crate::util::lock(&self.events).push((event.to_string(), payload));
+        fn emit(&self, event: Arc<crate::ports::AppEvent>) {
+            crate::util::lock(&self.events).push(event);
         }
     }
 
@@ -645,10 +694,12 @@ mod tests {
 
         // feed://status に開始 info と失敗 warn が送出されている
         let captured = events.snapshot();
-        let statuses: Vec<FeedStatus> = captured
-            .into_iter()
-            .filter(|(ev, _)| ev == "feed://status")
-            .filter_map(|(_, v)| serde_json::from_value(v).ok())
+        let statuses: Vec<&FeedStatus> = captured
+            .iter()
+            .filter_map(|ev| match ev.as_ref() {
+                crate::ports::AppEvent::FeedStatus(st) => Some(st),
+                _ => None,
+            })
             .collect();
         assert!(statuses.iter().any(|s| s.level == "info"));
         assert!(statuses
@@ -656,8 +707,8 @@ mod tests {
             .any(|s| s.level == "warn" && s.message.contains("streams")));
     }
 
-    /// A-7: 負のバックフィル位置は 0 に丸めて実行し、取得途中の購読解除（`ingested.is_none()`）時は
-    /// 即座に `break` して残タブと `channel_set_backfill_positions` をスキップすることを検証する。
+    /// A-7 / CORE-OPT-08: 負のバックフィル位置は 0 に丸めて実行し、3 タブ並列取得中に
+    /// 購読解除された場合は単一 Tx 内のチャンネル存在再確認で全タブ投入と位置更新を一括破棄することを検証する。
     #[tokio::test]
     async fn wfd_05_feed_backfill_clamps_negative_pos_and_breaks_on_unsubscribe() {
         let db = Db::connect_in_memory().unwrap();
@@ -763,19 +814,22 @@ mod tests {
             .unwrap();
         unsub_task.await.unwrap();
 
-        assert_eq!(outcome.inserted, 2);
-        assert_eq!(outcome.videos_pos, 2);
+        assert_eq!(outcome.inserted, 0);
+        assert_eq!(outcome.videos_pos, 0);
         assert_eq!(outcome.streams_pos, 0);
         assert_eq!(outcome.shorts_pos, 0);
         assert!(outcome.errors.is_empty());
         assert!(
-            !shorts_ran_flag.exists(),
-            "購読解除後は /shorts タブへ進まず打ち切るべき"
+            shorts_ran_flag.exists(),
+            "並列バックフィル時は 3 タブが同時実行される"
         );
         // 負の位置 -5 が 0 にクランプされて 1:100 で呼ばれたこと
         let passed_range = std::fs::read_to_string(&range_log).unwrap();
         assert_eq!(passed_range.trim(), "1:100");
         assert!(db.channel_get(ch_id).unwrap().is_none());
+        assert!(db.video_meta_lookup("bfVid000001").unwrap().is_none());
+        assert!(db.video_meta_lookup("bfVid000002").unwrap().is_none());
+        assert!(db.video_meta_lookup("bfStrm00001").unwrap().is_none());
     }
 
     /// A-7: `u32::MAX` 付近での飽和加算および `i64::MAX` / `u32::MAX` 時のスキップでオーバーフロー・負値折り返ししないことを検証する。
@@ -853,5 +907,89 @@ mod tests {
             "unexpected call line: {}",
             lines[0]
         );
+    }
+
+    #[tokio::test]
+    async fn wfd_07_feed_enter_snapshot_and_ui_desc_zero_copy_filter() {
+        let db = Db::connect_in_memory().unwrap();
+        let events = Arc::new(CapturingEvents::new());
+        let ng = NgMatcher::new(db.clone(), events as Arc<dyn EventSink>);
+
+        let cat = db.category_create("技術").unwrap();
+        let ch_id = "UCSnapChannel00000000001";
+        seed_channel_with_videos(
+            &db,
+            ch_id,
+            "スナップショットCH",
+            &[
+                NewVideo {
+                    video_id: "snapVid0001",
+                    channel_id: ch_id,
+                    channel_title: "スナップショットCH",
+                    title: "通常動画",
+                    thumbnail_url: None,
+                    published_at: Some("2025-05-02T00:00:00Z"),
+                    kind: "video",
+                },
+                NewVideo {
+                    video_id: "snapVid0002",
+                    channel_id: ch_id,
+                    channel_title: "スナップショットCH",
+                    title: "スポンサー動画",
+                    thumbnail_url: None,
+                    published_at: Some("2025-05-01T00:00:00Z"),
+                    kind: "video",
+                },
+            ],
+        );
+        db.channel_set_category(ch_id, Some(cat.id)).unwrap();
+        db.videos_set_description("snapVid0001", "普通の説明文")
+            .unwrap();
+        db.videos_set_description("snapVid0002", "PR 提供あり")
+            .unwrap();
+
+        let vref = crate::model::VideoRef {
+            video_id: "snapVid0001".to_string(),
+            title: "通常動画".to_string(),
+            channel_id: Some(ch_id.to_string()),
+            channel_title: Some("スナップショットCH".to_string()),
+            thumbnail_url: None,
+        };
+        db.favorite_add(&vref).unwrap();
+        db.watch_later_add(&vref).unwrap();
+        let pl = db.playlist_create("あとで再生").unwrap();
+        db.playlist_add(pl.id, &vref).unwrap();
+
+        // 1. video_desc NG ルールなし: need_desc == false 経路で全件返り description は None
+        ng.refresh().unwrap();
+        let snap1 = feed_enter_snapshot(FeedFilter::default(), &db, &ng)
+            .await
+            .unwrap();
+        assert_eq!(snap1.items.len(), 2);
+        assert!(snap1.items.iter().all(|it| it.description.is_none()));
+        assert_eq!(snap1.channels.len(), 1);
+        assert_eq!(snap1.channels[0].category_id, Some(cat.id));
+        assert_eq!(snap1.categories.len(), 1);
+        assert_eq!(snap1.categories[0].name, "技術");
+        assert!(snap1.fav_ids.contains("snapVid0001"));
+        assert!(snap1.watch_later_ids.contains("snapVid0001"));
+        assert_eq!(snap1.playlists.len(), 1);
+        assert_eq!(snap1.playlists[0].item_count, 1);
+
+        // 2. video_desc NG ルールあり: need_desc == true 借用評価で除外されつつ description は None
+        db.filter_add("video_desc", "literal", "提供あり").unwrap();
+        ng.refresh().unwrap();
+        let snap2 = feed_enter_snapshot(FeedFilter::default(), &db, &ng)
+            .await
+            .unwrap();
+        assert_eq!(snap2.items.len(), 1);
+        assert_eq!(snap2.items[0].video_id, "snapVid0001");
+        assert!(snap2.items[0].description.is_none());
+
+        // list_feed も同じ UI 向け経路で一貫動作すること
+        let items = list_feed(FeedFilter::default(), &db, &ng).await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].video_id, "snapVid0001");
+        assert!(items[0].description.is_none());
     }
 }

@@ -9,6 +9,7 @@
 //!   UI スレッドの `flush_evicted_gpu()` で `cx.drop_image()` により GPU テクスチャを解放する
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -35,6 +36,8 @@ pub const THUMB_TARGET_HEIGHT: u32 = 180;
 pub const MAX_THUMB_SOURCE_DIM: u32 = 4096;
 /// サムネイルデコード時の最大メモリ割当上限（64 MiB、ピクセル爆弾対策）。
 pub const MAX_THUMB_DECODE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
+/// 1 フレームあたりの GPU テクスチャ解放上限（コマ落ち抑止用チャンクサイズ）。
+pub const MAX_EVICTED_GPU_FLUSH_PER_FRAME: usize = 32;
 
 /// 任意アスペクト比の画像寸法から中央 16:9 クロップ矩形 `(x, y, width, height)` を計算する。
 ///
@@ -59,6 +62,19 @@ pub fn compute_16_9_center_crop(src_w: u32, src_h: u32) -> Result<(u32, u32, u32
         let x = (src_w - crop_w) / 2;
         let y = 0;
         Ok((x, y, crop_w, crop_h))
+    }
+}
+
+/// RGBA8 バイト列をインプレースで BGRA8 へ変換する（4 バイト単位で R/B チャンネルを入れ替え）。
+///
+/// 連続スライスを固定長 4 バイトチャンク（`as_chunks_mut::<4>()`）＋ 32-bit レーン演算で走査し、
+/// baseline x86_64 SSE2 を含む環境で LLVM の SIMD 自動ベクトル化を可能にする。
+pub fn swap_rgba_to_bgra_in_place(bytes: &mut [u8]) {
+    let (pixels, _) = bytes.as_chunks_mut::<4>();
+    for px in pixels {
+        let v = u32::from_le_bytes(*px);
+        let swapped = (v & 0xFF00_FF00) | ((v & 0x00FF_0000) >> 16) | ((v & 0x0000_00FF) << 16);
+        *px = swapped.to_le_bytes();
     }
 }
 
@@ -97,9 +113,7 @@ pub fn decode_thumbnail_image(img: &Image) -> Result<Arc<RenderImage>, String> {
         image::imageops::crop_imm(&decoded, x, y, cw, ch).to_image()
     };
     // GPUI の RenderImage は BGRA8 前提のため R と B を入れ替える
-    for px in rgba.pixels_mut() {
-        px.0.swap(0, 2);
-    }
+    swap_rgba_to_bgra_in_place(rgba.as_mut());
     Ok(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
 }
 
@@ -137,8 +151,8 @@ pub struct ImageCacheConfig {
 impl Default for ImageCacheConfig {
     fn default() -> Self {
         Self {
-            max_bytes: 64 * 1024 * 1024,
-            max_items: 256,
+            max_bytes: 48 * 1024 * 1024,
+            max_items: 192,
             max_concurrent_fetches: 6,
             max_single_image_bytes: 8 * 1024 * 1024,
             fetch_timeout: Duration::from_secs(10),
@@ -378,7 +392,37 @@ pub fn detect_image_format(bytes: &[u8]) -> Option<ImageFormat> {
     None
 }
 
-type InFlightMap = HashMap<String, broadcast::Sender<Result<Arc<RenderImage>, String>>>;
+/// サムネイル取得エラー。
+///
+/// キャンセル（タスク中断・Leader 離脱・セマフォ閉鎖）と実失敗（HTTP エラー・許可リスト拒否・
+/// サイズ超過・デコード失敗）を明確に分離し、キャンセル時の永久空欄化を防ぐ。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ThumbFetchError {
+    /// 取得キャンセル（`ThumbnailTracker::failed` へは登録しない）。
+    Cancelled,
+    /// 実失敗（フォールバック試行および失敗履歴登録の対象）。
+    Failed(String),
+}
+
+impl std::fmt::Display for ThumbFetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("thumbnail fetch cancelled"),
+            Self::Failed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for ThumbFetchError {}
+
+/// HTTP 応答ボディ未指定時の初期バッファ容量（32 KiB）。
+const INITIAL_IMAGE_BUF_CAP: usize = 32 * 1024;
+/// Content-Length 事前確保の安全上限（512 KiB）。
+const MAX_PREALLOC_IMAGE_BUF_CAP: usize = 512 * 1024;
+/// デコード用セマフォの最大並列数（HTTP I/O と独立に CPU デコードを制限）。
+const MAX_CONCURRENT_DECODES: usize = 4;
+
+type InFlightMap = HashMap<String, broadcast::Sender<Result<Arc<RenderImage>, ThumbFetchError>>>;
 
 /// `Leader` Future が途中キャンセル（drop / abort）されても `in_flight` から
 /// 確実にキーを除去するための RAII ガード。
@@ -402,20 +446,28 @@ pub struct ImageCache {
     http: reqwest::Client,
     store: Arc<Mutex<LruStore<Arc<RenderImage>>>>,
     evicted_gpu: Arc<Mutex<Vec<Arc<RenderImage>>>>,
+    gpu_flush_scheduled: Arc<AtomicBool>,
     in_flight: Arc<Mutex<InFlightMap>>,
-    semaphore: Arc<Semaphore>,
+    /// HTTP ダウンロード専用セマフォ（デコード前に即解放して I/O パイプラインを詰まらせない）。
+    http_semaphore: Arc<Semaphore>,
+    /// CPU ラスタデコード専用セマフォ（同時デコードによるスレッド枯渇・フレーム遅延を抑止）。
+    decode_semaphore: Arc<Semaphore>,
 }
 
 impl ImageCache {
     pub fn new(http: reqwest::Client, config: ImageCacheConfig) -> Self {
+        let http_limit = config.max_concurrent_fetches.max(1);
+        let decode_limit = http_limit.clamp(1, MAX_CONCURRENT_DECODES);
         Self {
             store: Arc::new(Mutex::new(LruStore::new(
                 config.max_bytes,
                 config.max_items,
             ))),
             evicted_gpu: Arc::new(Mutex::new(Vec::new())),
+            gpu_flush_scheduled: Arc::new(AtomicBool::new(false)),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
-            semaphore: Arc::new(Semaphore::new(config.max_concurrent_fetches.max(1))),
+            http_semaphore: Arc::new(Semaphore::new(http_limit)),
+            decode_semaphore: Arc::new(Semaphore::new(decode_limit)),
             config,
             http,
         }
@@ -474,7 +526,7 @@ impl ImageCache {
         &self,
         url: String,
         decoder: ImageDecoder,
-    ) -> Result<Arc<RenderImage>, String> {
+    ) -> Result<Arc<RenderImage>, ThumbFetchError> {
         self.fetch_or_get_validated(url, decoder, |_| true).await
     }
 
@@ -485,9 +537,11 @@ impl ImageCache {
         url: String,
         decoder: ImageDecoder,
         allow_url: fn(&str) -> bool,
-    ) -> Result<Arc<RenderImage>, String> {
+    ) -> Result<Arc<RenderImage>, ThumbFetchError> {
         if !allow_url(&url) {
-            return Err("image URL rejected by allowlist".to_string());
+            return Err(ThumbFetchError::Failed(
+                "image URL rejected by allowlist".to_string(),
+            ));
         }
         if let Some(hit) = self.get(&url) {
             return Ok(hit);
@@ -495,17 +549,17 @@ impl ImageCache {
 
         enum FlightRole {
             Leader {
-                tx: broadcast::Sender<Result<Arc<RenderImage>, String>>,
+                tx: broadcast::Sender<Result<Arc<RenderImage>, ThumbFetchError>>,
                 guard: InFlightGuard,
             },
-            Follower(broadcast::Receiver<Result<Arc<RenderImage>, String>>),
+            Follower(broadcast::Receiver<Result<Arc<RenderImage>, ThumbFetchError>>),
         }
 
         let role = {
             let mut map = self
                 .in_flight
                 .lock()
-                .map_err(|_| "in_flight lock poisoned".to_string())?;
+                .map_err(|_| ThumbFetchError::Failed("in_flight lock poisoned".to_string()))?;
             if let Some(tx) = map.get(&url) {
                 FlightRole::Follower(tx.subscribe())
             } else {
@@ -522,10 +576,13 @@ impl ImageCache {
         };
 
         match role {
-            FlightRole::Follower(mut rx) => rx
-                .recv()
-                .await
-                .map_err(|e| format!("in-flight image receive error: {e}"))?,
+            FlightRole::Follower(mut rx) => match rx.recv().await {
+                Ok(res) => res,
+                // Leader が途中キャンセル（drop / abort）された場合、Follower 側も Cancelled 扱いとし
+                // 呼び出し元の failed 集合へ誤登録されないようにする
+                Err(broadcast::error::RecvError::Closed)
+                | Err(broadcast::error::RecvError::Lagged(_)) => Err(ThumbFetchError::Cancelled),
+            },
             FlightRole::Leader { tx, guard } => {
                 let result = self.fetch_decode_and_store(&url, decoder, allow_url).await;
                 drop(guard);
@@ -540,57 +597,83 @@ impl ImageCache {
         url: &str,
         decoder: ImageDecoder,
         allow_url: fn(&str) -> bool,
-    ) -> Result<Arc<RenderImage>, String> {
-        let _permit = self
-            .semaphore
+    ) -> Result<Arc<RenderImage>, ThumbFetchError> {
+        // 1. HTTP ダウンロード区間のみ HTTP セマフォを占有し、受信完了と同時に解放する
+        let bytes =
+            {
+                let _http_permit = self
+                    .http_semaphore
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| ThumbFetchError::Cancelled)?;
+
+                let max_bytes = self.config.max_single_image_bytes;
+                let http = self.http.clone();
+                let req_url = url.to_string();
+
+                tokio::time::timeout(self.config.fetch_timeout, async move {
+                    let mut resp = http.get(&req_url).send().await.map_err(|e| {
+                        ThumbFetchError::Failed(format!("image HTTP request failed: {e}"))
+                    })?;
+                    if !resp.status().is_success() {
+                        return Err(ThumbFetchError::Failed(format!(
+                            "image HTTP status {}",
+                            resp.status()
+                        )));
+                    }
+                    if !allow_url(resp.url().as_str()) {
+                        return Err(ThumbFetchError::Failed(
+                            "image response URL rejected by allowlist".to_string(),
+                        ));
+                    }
+                    let initial_cap = if let Some(cl) = resp.content_length() {
+                        let cl_usize = usize::try_from(cl).unwrap_or(usize::MAX);
+                        if cl_usize > max_bytes {
+                            return Err(ThumbFetchError::Failed(format!(
+                                "image content-length {cl} exceeds limit {max_bytes}"
+                            )));
+                        }
+                        cl_usize.min(MAX_PREALLOC_IMAGE_BUF_CAP)
+                    } else {
+                        INITIAL_IMAGE_BUF_CAP.min(max_bytes)
+                    };
+                    let mut buf = Vec::with_capacity(initial_cap);
+                    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+                        ThumbFetchError::Failed(format!("image chunk read failed: {e}"))
+                    })? {
+                        if buf.len().saturating_add(chunk.len()) > max_bytes {
+                            return Err(ThumbFetchError::Failed(format!(
+                                "image body exceeds limit {max_bytes}"
+                            )));
+                        }
+                        buf.extend_from_slice(&chunk);
+                    }
+                    Ok::<Vec<u8>, ThumbFetchError>(buf)
+                })
+                .await
+                .map_err(|_| ThumbFetchError::Failed("image fetch timed out".to_string()))??
+            };
+
+        // 2. CPU デコード区間は独立したデコードセマフォで同時実行数を制御する
+        let _decode_permit = self
+            .decode_semaphore
             .clone()
             .acquire_owned()
             .await
-            .map_err(|_| "image fetch semaphore closed".to_string())?;
-
-        let max_bytes = self.config.max_single_image_bytes;
-        let http = self.http.clone();
-        let req_url = url.to_string();
-
-        let bytes = tokio::time::timeout(self.config.fetch_timeout, async move {
-            let mut resp = http
-                .get(&req_url)
-                .send()
-                .await
-                .map_err(|e| format!("image HTTP request failed: {e}"))?;
-            if !resp.status().is_success() {
-                return Err(format!("image HTTP status {}", resp.status()));
-            }
-            if !allow_url(resp.url().as_str()) {
-                return Err("image response URL rejected by allowlist".to_string());
-            }
-            if let Some(cl) = resp.content_length() {
-                if cl as usize > max_bytes {
-                    return Err(format!(
-                        "image content-length {cl} exceeds limit {max_bytes}"
-                    ));
-                }
-            }
-            let mut buf = Vec::new();
-            while let Some(chunk) = resp
-                .chunk()
-                .await
-                .map_err(|e| format!("image chunk read failed: {e}"))?
-            {
-                if buf.len().saturating_add(chunk.len()) > max_bytes {
-                    return Err(format!("image body exceeds limit {max_bytes}"));
-                }
-                buf.extend_from_slice(&chunk);
-            }
-            Ok::<Vec<u8>, String>(buf)
-        })
-        .await
-        .map_err(|_| "image fetch timed out".to_string())??;
+            .map_err(|_| ThumbFetchError::Cancelled)?;
 
         let (render_img, decoded_bytes) =
             tokio::task::spawn_blocking(move || decode_to_render_image(bytes, &decoder))
                 .await
-                .map_err(|e| format!("image decode task join error: {e}"))??;
+                .map_err(|e| {
+                    if e.is_cancelled() {
+                        ThumbFetchError::Cancelled
+                    } else {
+                        ThumbFetchError::Failed(format!("image decode task join error: {e}"))
+                    }
+                })?
+                .map_err(ThumbFetchError::Failed)?;
 
         self.store_decoded(url.to_string(), render_img.clone(), decoded_bytes);
         Ok(render_img)
@@ -622,16 +705,50 @@ impl ImageCache {
     }
 
     /// エビクトまたはクリアされた画像の GPU テクスチャを UI スレッド上で解放する。
+    ///
+    /// 1 フレームあたりの解放枚数は [`MAX_EVICTED_GPU_FLUSH_PER_FRAME`]（32 枚）を上限とし、
+    /// 解放後も残余がある場合のみ `window.on_next_frame` で次フレーム継続を 1 回予約する。
+    /// キューが空のときは `on_next_frame` を予約しない。
     pub fn flush_evicted_gpu(&self, window: &mut Window, cx: &mut App) -> usize {
-        let drained = match self.evicted_gpu.lock() {
-            Ok(mut queue) => std::mem::take(&mut *queue),
-            Err(_) => Vec::new(),
-        };
-        let count = drained.len();
-        for img in drained {
-            cx.drop_image(img, Some(window));
+        let (count, schedule_cache) =
+            self.flush_evicted_gpu_with(|img| cx.drop_image(img, Some(window)));
+        if let Some(cache) = schedule_cache {
+            window.on_next_frame(move |window, cx| {
+                cache.finish_scheduled_gpu_flush(window, cx);
+            });
         }
         count
+    }
+
+    fn finish_scheduled_gpu_flush(&self, window: &mut Window, cx: &mut App) -> usize {
+        self.gpu_flush_scheduled.store(false, Ordering::Release);
+        self.flush_evicted_gpu(window, cx)
+    }
+
+    fn flush_evicted_gpu_with<D>(&self, mut drop_image: D) -> (usize, Option<ImageCache>)
+    where
+        D: FnMut(Arc<RenderImage>),
+    {
+        let (chunk, has_remaining) = match self.evicted_gpu.lock() {
+            Ok(mut queue) => {
+                let take_len = queue.len().min(MAX_EVICTED_GPU_FLUSH_PER_FRAME);
+                let chunk: Vec<Arc<RenderImage>> = queue.drain(..take_len).collect();
+                let has_remaining = !queue.is_empty();
+                (chunk, has_remaining)
+            }
+            Err(_) => (Vec::new(), false),
+        };
+        let count = chunk.len();
+        for img in chunk {
+            drop_image(img);
+        }
+        let schedule_cache =
+            if has_remaining && !self.gpu_flush_scheduled.swap(true, Ordering::AcqRel) {
+                Some(self.clone())
+            } else {
+                None
+            };
+        (count, schedule_cache)
     }
 }
 
@@ -822,19 +939,22 @@ mod tests {
         leader.abort();
         let _ = leader.await;
 
-        // Follower が永久待機せず解放されること
+        // Follower が永久待機せず Cancelled として解放されること（実失敗と区別）
         let follower_res = tokio::time::timeout(Duration::from_secs(2), follower)
             .await
             .expect("follower must not deadlock")
             .unwrap();
-        assert!(follower_res.is_err());
+        assert_eq!(follower_res.unwrap_err(), ThumbFetchError::Cancelled);
 
-        // 同一 URL の再取得が新しい Leader として実行・完了すること
+        // 同一 URL の再取得が新しい Leader として実行・完了し、HTTP 404 は Failed となること
         let retry_res =
             tokio::time::timeout(Duration::from_secs(2), cache.fetch_or_get(url, decoder))
                 .await
                 .expect("retry must not deadlock");
-        assert!(retry_res.unwrap_err().contains("404"));
+        assert!(
+            matches!(retry_res, Err(ThumbFetchError::Failed(ref msg)) if msg.contains("404")),
+            "expected Failed(404), got {retry_res:?}"
+        );
 
         let _ = server.await;
     }
@@ -1134,5 +1254,190 @@ mod tests {
         assert!(byte_cache.get("b2").is_some());
         assert!(byte_cache.get("b3").is_some());
         assert_eq!(byte_cache.evicted_gpu.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn swap_rgba_to_bgra_matches_reference_pixels_mut() {
+        // 空・端数バイト境界（末尾の 4 バイト未満は不変）
+        let mut empty: Vec<u8> = Vec::new();
+        swap_rgba_to_bgra_in_place(&mut empty);
+        assert!(empty.is_empty());
+
+        let mut trailing = vec![10, 20, 30, 40, 50, 60, 70];
+        swap_rgba_to_bgra_in_place(&mut trailing);
+        assert_eq!(trailing, vec![30, 20, 10, 40, 50, 60, 70]);
+
+        // 1px・非 SIMD 倍数（17px）・実サムネイル寸法（320x180）で pixels_mut 参照実装と完全一致する
+        for (w, h) in [
+            (1u32, 1u32),
+            (17, 1),
+            (THUMB_TARGET_WIDTH, THUMB_TARGET_HEIGHT),
+        ] {
+            let len = (w * h * 4) as usize;
+            let raw: Vec<u8> = (0..len)
+                .map(|i| ((i.wrapping_mul(37).wrapping_add(13)) & 0xFF) as u8)
+                .collect();
+
+            let mut expected = image::RgbaImage::from_raw(w, h, raw.clone()).expect("rgba buf");
+            for px in expected.pixels_mut() {
+                px.0.swap(0, 2);
+            }
+
+            let mut actual = image::RgbaImage::from_raw(w, h, raw).expect("rgba buf");
+            swap_rgba_to_bgra_in_place(actual.as_mut());
+
+            assert_eq!(actual.as_raw(), expected.as_raw(), "mismatch for {w}x{h}");
+        }
+    }
+
+    /// IMG-GPU-01: `ImageCacheConfig::default()` が 192 枚 / 48 MiB かつ 320x180 RGBA 容量不変条件を満たすことを検証する。
+    #[test]
+    fn img_gpu_01_default_config_matches_48mib_192_invariants() {
+        let cfg = ImageCacheConfig::default();
+        assert_eq!(cfg.max_items, 192);
+        assert_eq!(cfg.max_bytes, 48 * 1024 * 1024);
+        let per_thumb_bytes = (THUMB_TARGET_WIDTH as usize) * (THUMB_TARGET_HEIGHT as usize) * 4;
+        assert!(cfg.max_bytes >= cfg.max_items * per_thumb_bytes);
+    }
+
+    /// IMG-GPU-02: `flush_evicted_gpu_with` は空キュー時および 32 枚ちょうど解放時に次フレーム継続を予約しないことを検証する。
+    #[test]
+    fn img_gpu_02_flush_evicted_gpu_empty_and_exact_chunk_boundary_do_not_schedule() {
+        let http = ytb_core::util::http::HttpClients::new()
+            .unwrap()
+            .no_redirect;
+        let cache = ImageCache::new(
+            http,
+            ImageCacheConfig {
+                max_items: 64,
+                max_bytes: 1024 * 1024,
+                ..ImageCacheConfig::default()
+            },
+        );
+        let decoder: ImageDecoder = Arc::new(decode_thumbnail_image);
+        let bmp = generate_solid_bmp(16, 9, 10, 20, 30);
+
+        // 空キュー時は解放 0 件かつ次フレーム予約なし
+        let mut dropped = 0usize;
+        let (count, next) = cache.flush_evicted_gpu_with(|_| dropped += 1);
+        assert_eq!(count, 0);
+        assert_eq!(dropped, 0);
+        assert!(next.is_none());
+        assert!(!cache.gpu_flush_scheduled.load(Ordering::Acquire));
+
+        // 32 枚ちょうど（上限境界）では 1 回で全解放され次フレーム予約なし
+        for idx in 0..MAX_EVICTED_GPU_FLUSH_PER_FRAME {
+            cache
+                .insert_encoded_bytes(format!("k-{idx}"), bmp.clone(), &decoder)
+                .unwrap();
+        }
+        cache.clear();
+        assert_eq!(
+            cache.evicted_gpu.lock().unwrap().len(),
+            MAX_EVICTED_GPU_FLUSH_PER_FRAME
+        );
+
+        let (count, next) = cache.flush_evicted_gpu_with(|_| dropped += 1);
+        assert_eq!(count, MAX_EVICTED_GPU_FLUSH_PER_FRAME);
+        assert_eq!(dropped, MAX_EVICTED_GPU_FLUSH_PER_FRAME);
+        assert!(next.is_none());
+        assert!(cache.evicted_gpu.lock().unwrap().is_empty());
+        assert!(!cache.gpu_flush_scheduled.load(Ordering::Acquire));
+    }
+
+    /// IMG-GPU-03: 32 枚超のエビクトキューが 32 枚チャンク単位で FIFO 解放され、
+    /// 残余がある間のみ次フレーム継続（重複予約抑止付き）が発火することを検証する。
+    #[test]
+    fn img_gpu_03_flush_evicted_gpu_chunks_at_32_and_continues_until_empty() {
+        let http = ytb_core::util::http::HttpClients::new()
+            .unwrap()
+            .no_redirect;
+        let cache = ImageCache::new(
+            http,
+            ImageCacheConfig {
+                max_items: 1,
+                max_bytes: 1024 * 1024,
+                ..ImageCacheConfig::default()
+            },
+        );
+        let decoder: ImageDecoder = Arc::new(decode_thumbnail_image);
+        let bmp = generate_solid_bmp(16, 9, 50, 60, 70);
+
+        // 71 件挿入 -> max_items=1 のため 70 件が evicted_gpu へ蓄積される
+        for idx in 0..71 {
+            cache
+                .insert_encoded_bytes(format!("evict-{idx}"), bmp.clone(), &decoder)
+                .unwrap();
+        }
+        let expected_ptrs: Vec<usize> = cache
+            .evicted_gpu
+            .lock()
+            .unwrap()
+            .iter()
+            .map(Arc::as_ptr)
+            .map(|p| p as usize)
+            .collect();
+        assert_eq!(expected_ptrs.len(), 70);
+
+        let mut dropped_ptrs = Vec::new();
+
+        // 1 フレーム目: 32 枚解放し、残余 38 枚のため継続を 1 回予約
+        let (c1, next1) =
+            cache.flush_evicted_gpu_with(|img| dropped_ptrs.push(Arc::as_ptr(&img) as usize));
+        assert_eq!(c1, 32);
+        assert_eq!(cache.evicted_gpu.lock().unwrap().len(), 38);
+        let scheduled_cache = next1.expect("remaining items should schedule next frame");
+        assert!(cache.gpu_flush_scheduled.load(Ordering::Acquire));
+
+        // 予約消化前の再呼び出しでは 32 枚解放するが重複予約は増やさない
+        let (c2, next2) =
+            cache.flush_evicted_gpu_with(|img| dropped_ptrs.push(Arc::as_ptr(&img) as usize));
+        assert_eq!(c2, 32);
+        assert_eq!(cache.evicted_gpu.lock().unwrap().len(), 6);
+        assert!(next2.is_none());
+
+        // 予約済み継続コールバック実行（フラグ解除後に残り 6 枚を解放し、再予約なし）
+        scheduled_cache
+            .gpu_flush_scheduled
+            .store(false, Ordering::Release);
+        let (c3, next3) = scheduled_cache
+            .flush_evicted_gpu_with(|img| dropped_ptrs.push(Arc::as_ptr(&img) as usize));
+        assert_eq!(c3, 6);
+        assert!(next3.is_none());
+        assert!(cache.evicted_gpu.lock().unwrap().is_empty());
+        assert!(!cache.gpu_flush_scheduled.load(Ordering::Acquire));
+        assert_eq!(dropped_ptrs, expected_ptrs);
+
+        // 純粋なフレーム継続チェーン（32 -> 32 -> 7 -> 完了）でも完了時に停止することを確認
+        for idx in 0..71 {
+            cache
+                .insert_encoded_bytes(format!("chain-{idx}"), bmp.clone(), &decoder)
+                .unwrap();
+        }
+        // 前回 1 件だけ store に残っているため 71 件追加で合計 71 件追い出し
+        assert_eq!(cache.evicted_gpu.lock().unwrap().len(), 71);
+        let mut chain_counts = Vec::new();
+        let mut chain_scheduled = 0usize;
+
+        let (first, mut pending) = cache.flush_evicted_gpu_with(|_| {});
+        chain_counts.push(first);
+        if pending.is_some() {
+            chain_scheduled += 1;
+        }
+        while let Some(next_cache) = pending.take() {
+            next_cache
+                .gpu_flush_scheduled
+                .store(false, Ordering::Release);
+            let (n, next) = next_cache.flush_evicted_gpu_with(|_| {});
+            chain_counts.push(n);
+            if next.is_some() {
+                chain_scheduled += 1;
+            }
+            pending = next;
+        }
+        assert_eq!(chain_counts, vec![32, 32, 7]);
+        assert_eq!(chain_scheduled, 2);
+        assert!(cache.evicted_gpu.lock().unwrap().is_empty());
+        assert!(!cache.gpu_flush_scheduled.load(Ordering::Acquire));
     }
 }

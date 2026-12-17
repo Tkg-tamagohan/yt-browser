@@ -592,6 +592,8 @@ const JA_MESSAGES: &[(&str, &str)] = &[
     ("settings.changes.title", "変更内容"),
     ("settings.changes.count", "変更内容（{count} 件）"),
     ("settings.changes.empty", "変更はありません"),
+    ("settings.changes.showDiff", "差分を見る"),
+    ("settings.changes.hideDiff", "差分を閉じる"),
     ("settings.value.on", "オン"),
     ("settings.value.off", "オフ"),
     ("settings.value.empty", "未設定"),
@@ -809,6 +811,13 @@ const JA_MESSAGES: &[(&str, &str)] = &[
     ("settings.filter.placeholder", "節を絞り込み（例: 画質、mpv、フィード）"),
     ("settings.filter.clear", "クリア"),
     ("settings.filter.noMatch", "一致する節がありません"),
+    ("settings.filter.searchAll", "すべてで検索"),
+    ("settings.category.all", "すべて"),
+    ("settings.category.playback", "再生と画質"),
+    ("settings.category.feedAndLive", "フィードと配信待機"),
+    ("settings.category.displayAndControls", "表示と操作"),
+    ("settings.category.filters", "フィルタと NG 管理"),
+    ("settings.category.depsAndData", "依存ツールとデータ保守"),
     ("settings.deps.title", "依存コマンド"),
     ("settings.deps.ytdlpPath", "yt-dlp のパス"),
     ("settings.deps.ytdlpPath.placeholder", "自動検出（空欄）"),
@@ -968,6 +977,51 @@ const JA_MESSAGES: &[(&str, &str)] = &[
     ("settings.notices.empty", "通知はありません"),
     ("settings.notices.action", "アクション: {label}"),
     ("settings.notices.clear", "履歴を消去"),
+    // 行アクション・キュー・再生タブ診断・プレイヤーカード（ツールチップ・短縮表記）
+    ("videoActions.watchLater.short", "後"),
+    ("videoActions.liveWait.short", "待"),
+    ("videoActions.queueAdd.tooltip", "キューに追加 (A)"),
+    ("queue.panel.close.tooltip", "キューパネルを閉じる (Q)"),
+    ("queue.moveUp.tooltip", "1 つ上へ移動"),
+    ("queue.moveDown.tooltip", "1 つ下へ移動"),
+    ("play.diag.ready", "環境: 正常 (yt-dlp {version})"),
+    (
+        "play.diag.tooltipHint",
+        "詳細は設定の「依存ツール」「診断」で確認できます",
+    ),
+    (
+        "player.loop.tooltip",
+        "ループモードを切替（なし / 全体 / 1 項目）",
+    ),
+    (
+        "player.frameBack.tooltip",
+        "1 フレーム戻す（一時停止中に有効）",
+    ),
+    (
+        "player.frameForward.tooltip",
+        "1 フレーム進める（一時停止中に有効）",
+    ),
+    ("player.volumeDown.tooltip", "音量を 10% 下げる"),
+    ("player.volumeUp.tooltip", "音量を 10% 上げる"),
+    (
+        "player.ab.tooltip",
+        "A-B 区間リピートを切替（A 点 → B 点 → 解除）",
+    ),
+    ("player.desc.tooltip", "動画の概要欄を表示 / 非表示"),
+    ("player.chat.tooltip", "埋め込みライブチャットを表示 / 非表示"),
+    (
+        "player.chatPopout.tooltip",
+        "ライブチャットを別ウィンドウで開く（埋め込みチャット表示中は閉じます）",
+    ),
+    (
+        "player.queue.tooltip",
+        "このプレイヤーのキューパネルを開く (Q)",
+    ),
+    ("player.related.tooltip", "関連動画パネルを表示 / 非表示"),
+    (
+        "player.audioDevice.refresh.tooltip",
+        "音声出力デバイス一覧を再取得",
+    ),
 ];
 
 const EN_MESSAGES: &[(&str, &str)] = &[
@@ -1498,6 +1552,8 @@ const EN_MESSAGES: &[(&str, &str)] = &[
     ("settings.changes.title", "Pending changes"),
     ("settings.changes.count", "Pending changes ({count})"),
     ("settings.changes.empty", "No pending changes"),
+    ("settings.changes.showDiff", "Show diff"),
+    ("settings.changes.hideDiff", "Hide diff"),
     ("settings.value.on", "On"),
     ("settings.value.off", "Off"),
     ("settings.value.empty", "Unset"),
@@ -1763,6 +1819,13 @@ const EN_MESSAGES: &[(&str, &str)] = &[
     ),
     ("settings.filter.clear", "Clear"),
     ("settings.filter.noMatch", "No matching sections"),
+    ("settings.filter.searchAll", "Search all categories"),
+    ("settings.category.all", "All"),
+    ("settings.category.playback", "Playback & Quality"),
+    ("settings.category.feedAndLive", "Feed & Live Wait"),
+    ("settings.category.displayAndControls", "Display & Controls"),
+    ("settings.category.filters", "Filters & NG"),
+    ("settings.category.depsAndData", "Dependencies & Data"),
     ("settings.deps.title", "Dependent commands"),
     ("settings.deps.ytdlpPath", "yt-dlp path"),
     ("settings.deps.ytdlpPath.placeholder", "Auto-detect (empty)"),
@@ -1937,6 +2000,48 @@ const EN_MESSAGES: &[(&str, &str)] = &[
     ("settings.notices.empty", "No notifications"),
     ("settings.notices.action", "Action: {label}"),
     ("settings.notices.clear", "Clear history"),
+    // 行アクション・キュー・再生タブ診断・プレイヤーカード（ツールチップ・短縮表記）
+    ("videoActions.watchLater.short", "WL"),
+    ("videoActions.liveWait.short", "Wait"),
+    ("videoActions.queueAdd.tooltip", "Add to queue (A)"),
+    ("queue.panel.close.tooltip", "Close queue panel (Q)"),
+    ("queue.moveUp.tooltip", "Move up"),
+    ("queue.moveDown.tooltip", "Move down"),
+    ("play.diag.ready", "Env: Ready (yt-dlp {version})"),
+    (
+        "play.diag.tooltipHint",
+        "See Dependencies and Diagnostics in Settings for details",
+    ),
+    ("player.loop.tooltip", "Cycle loop mode (off / all / one)"),
+    (
+        "player.frameBack.tooltip",
+        "Step back 1 frame (when paused)",
+    ),
+    (
+        "player.frameForward.tooltip",
+        "Step forward 1 frame (when paused)",
+    ),
+    ("player.volumeDown.tooltip", "Decrease volume by 10%"),
+    ("player.volumeUp.tooltip", "Increase volume by 10%"),
+    (
+        "player.ab.tooltip",
+        "Cycle A-B repeat (point A -> point B -> off)",
+    ),
+    ("player.desc.tooltip", "Toggle video description"),
+    ("player.chat.tooltip", "Toggle embedded live chat"),
+    (
+        "player.chatPopout.tooltip",
+        "Open live chat in a separate window (closes embedded chat if open)",
+    ),
+    (
+        "player.queue.tooltip",
+        "Open queue panel for this player (Q)",
+    ),
+    ("player.related.tooltip", "Toggle related videos panel"),
+    (
+        "player.audioDevice.refresh.tooltip",
+        "Refresh audio output devices",
+    ),
 ];
 
 /// SponsorBlock カテゴリ内部識別子を表示用ラベルへ変換する（未知カテゴリはそのまま返す）。

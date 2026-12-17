@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Windows NSIS インストーラの $INSTDIR\\licenses\\ 配下へ同梱するライセンス文書一式を生成する。
 
-生成物（6 ファイル）:
+生成物（7 ファイル）:
   1. LICENSE-yt-browser.txt    : yt-browser 本体の MIT License
   2. LICENSE-ytb-player.txt    : ytb-player メディアワーカーの MIT License
   3. LGPL-3.0.txt              : FFmpeg 共有ビルド同梱の GNU LGPLv3 条文（原本コピー）
   4. GPL-3.0.txt               : LGPLv3 が基礎として参照する GNU GPLv3 条文（原本コピー）
-  5. FFMPEG-NOTICE.txt         : FFmpeg 9.1 ビルド構成・ピン留めタグ・対応ソース入手先・DLL 差し替え案内
-  6. THIRD-PARTY-LICENSES.txt  : cargo metadata 由来の主要および全依存クレートライセンス一覧
+  5. Apache-2.0.txt            : Apache-2.0 依存クレート（gpui 等）向け Apache License 2.0 条文（原本コピー）
+  6. FFMPEG-NOTICE.txt         : FFmpeg 9.1 ビルド構成・ピン留めタグ・対応ソース入手先・DLL 差し替え案内
+  7. THIRD-PARTY-LICENSES.txt  : cargo metadata 由来の主要および全依存クレートライセンス一覧
 """
 
 from __future__ import annotations
@@ -36,6 +37,7 @@ EXPECTED_LICENSE_FILES = (
     "LICENSE-ytb-player.txt",
     "LGPL-3.0.txt",
     "GPL-3.0.txt",
+    "Apache-2.0.txt",
     "FFMPEG-NOTICE.txt",
     "THIRD-PARTY-LICENSES.txt",
 )
@@ -255,6 +257,13 @@ def format_third_party_licenses(metadata: dict[str, Any]) -> str:
         "Third-Party Licenses and Workspace Components",
         "=============================================",
         "",
+        "License Texts and Attribution Notes",
+        "-----------------------------------",
+        "- Full Apache License, Version 2.0 text: Apache-2.0.txt (in this directory).",
+        "- gpui / gpui_platform (and related gpui_* crates): Copyright 2022 - 2025 Zed Industries, Inc.",
+        "  Licensed under the Apache License, Version 2.0 (see Apache-2.0.txt in this directory).",
+        "  Used unmodified from crates.io; no upstream NOTICE file is bundled as of 0.3.0.",
+        "",
         "Workspace Packages",
         "------------------",
         *ws_lines,
@@ -277,7 +286,7 @@ def prepare_licenses(
     output_dir: Path,
     metadata_json: Path | None = None,
 ) -> list[Path]:
-    """$INSTDIR\\licenses\\ 同梱用の 6 ファイルを検証・生成する。"""
+    """$INSTDIR\\licenses\\ 同梱用の 7 ファイルを検証・生成する。"""
     ffmpeg_bin = ffmpeg_dir / "bin"
     missing_dlls = [name for name in REQUIRED_FFMPEG_DLLS if not (ffmpeg_bin / name).is_file()]
     if missing_dlls:
@@ -294,6 +303,13 @@ def prepare_licenses(
     gpl_text = _read_utf8(gpl_path)
     if "GNU GENERAL PUBLIC LICENSE" not in gpl_text or "Version 3" not in gpl_text:
         raise RuntimeError(f"GPL-3.0.txt が GNU GPLv3 条文ではありません: {gpl_path}")
+
+    apache_path = repo_root / "installer" / "licenses" / "Apache-2.0.txt"
+    apache_text = _read_utf8(apache_path)
+    if "Apache License" not in apache_text or "Version 2.0, January 2004" not in apache_text:
+        raise RuntimeError(
+            f"Apache-2.0.txt が Apache License 2.0 条文ではありません: {apache_path}"
+        )
 
     manifest_path = ffmpeg_dir / "ytb-ffmpeg-manifest.json"
     manifest = json.loads(_read_utf8(manifest_path))
@@ -314,6 +330,7 @@ def prepare_licenses(
         "LICENSE-ytb-player.txt": player_license_text,
         "LGPL-3.0.txt": lgpl_text,
         "GPL-3.0.txt": gpl_text,
+        "Apache-2.0.txt": apache_text,
         "FFMPEG-NOTICE.txt": ffmpeg_notice,
         "THIRD-PARTY-LICENSES.txt": third_party_text,
     }

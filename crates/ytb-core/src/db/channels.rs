@@ -15,7 +15,7 @@ pub struct PollTarget {
 impl Db {
     pub fn channel_get(&self, channel_id: &str) -> Result<Option<Channel>, DbError> {
         self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT channel_id, title, thumbnail_url, category_id,
                         subscribed_at, last_polled_at
                  FROM channels WHERE channel_id = ?1",
@@ -35,35 +35,38 @@ impl Db {
         })
     }
 
+    pub(super) fn channel_list_conn(conn: &Connection) -> Result<Vec<Channel>, DbError> {
+        let mut stmt = conn.prepare_cached(
+            "SELECT channel_id, title, thumbnail_url, category_id,
+                    subscribed_at, last_polled_at
+             FROM channels ORDER BY title COLLATE NOCASE",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(Channel {
+                channel_id: row.get(0)?,
+                title: row.get(1)?,
+                thumbnail_url: row.get(2)?,
+                category_id: row.get(3)?,
+                subscribed_at: row.get(4)?,
+                last_polled_at: row.get(5)?,
+            });
+        }
+        Ok(out)
+    }
+
     /// 購読一覧（UI 用）。
     pub fn channel_list(&self) -> Result<Vec<Channel>, DbError> {
-        self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT channel_id, title, thumbnail_url, category_id,
-                        subscribed_at, last_polled_at
-                 FROM channels ORDER BY title COLLATE NOCASE",
-            )?;
-            let mut rows = stmt.query([])?;
-            let mut out = Vec::new();
-            while let Some(row) = rows.next()? {
-                out.push(Channel {
-                    channel_id: row.get(0)?,
-                    title: row.get(1)?,
-                    thumbnail_url: row.get(2)?,
-                    category_id: row.get(3)?,
-                    subscribed_at: row.get(4)?,
-                    last_polled_at: row.get(5)?,
-                });
-            }
-            Ok(out)
-        })
+        self.with_read_conn(Self::channel_list_conn)
     }
 
     /// ポーラー用: 全購読チャンネルの条件付き取得メタ。
     pub fn channel_poll_targets(&self) -> Result<Vec<PollTarget>, DbError> {
         self.with_read_conn(|conn| {
-            let mut stmt = conn
-                .prepare("SELECT channel_id, title, rss_etag, rss_last_modified FROM channels")?;
+            let mut stmt = conn.prepare_cached(
+                "SELECT channel_id, title, rss_etag, rss_last_modified FROM channels",
+            )?;
             let mut rows = stmt.query([])?;
             let mut out = Vec::new();
             while let Some(row) = rows.next()? {
@@ -86,6 +89,32 @@ impl Db {
             [channel_id],
         )?;
         Ok(())
+    }
+
+    /// 複数の 304 応答チャンネルの `last_polled_at` を単一トランザクションで一括更新する（CORE-OPT-05）。
+    /// 各 `channel_id` について更新行数 > 0（購読継続中）なら `true`、0 行（ポーリング中に購読解除済み）なら
+    /// `false` を入力順で返す。呼び出し側は `false` のチャンネルを `sched` から除去する。
+    pub fn channels_mark_polled_batch(
+        &self,
+        channel_ids: &[String],
+    ) -> Result<Vec<(String, bool)>, DbError> {
+        if channel_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let mut results = Vec::with_capacity(channel_ids.len());
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE channels SET last_polled_at = datetime('now') WHERE channel_id = ?1",
+            )?;
+            for id in channel_ids {
+                let updated = stmt.execute([id.as_str()])? > 0;
+                results.push((id.clone(), updated));
+            }
+        }
+        tx.commit()?;
+        Ok(results)
     }
 
     /// 購読解除。チャンネル行を消し、そのチャンネルの未読フィードを既読にする
@@ -139,7 +168,7 @@ impl Db {
     /// ブロック中チャンネルの一覧（設定画面の解除 UI 用）。
     pub fn blocked_list(&self) -> Result<Vec<BlockedChannel>, DbError> {
         self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT channel_id, title, created_at FROM blocked_channels
                  ORDER BY created_at DESC",
             )?;
@@ -159,7 +188,7 @@ impl Db {
     /// ブロック中チャンネル ID の集合。検索・関連動画の結果絞り込みに使う。
     pub fn blocked_ids(&self) -> Result<std::collections::HashSet<String>, DbError> {
         self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare("SELECT channel_id FROM blocked_channels")?;
+            let mut stmt = conn.prepare_cached("SELECT channel_id FROM blocked_channels")?;
             let mut rows = stmt.query([])?;
             let mut out = std::collections::HashSet::new();
             while let Some(row) = rows.next()? {
@@ -199,7 +228,7 @@ impl Db {
         let tx = conn.transaction()?;
         let mut current: Vec<i64> = Vec::new();
         {
-            let mut stmt = tx.prepare("SELECT id FROM categories")?;
+            let mut stmt = tx.prepare_cached("SELECT id FROM categories")?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 current.push(row.get(0)?);
@@ -212,30 +241,34 @@ impl Db {
         if !same {
             return Err(DbError::MismatchedItems);
         }
-        for (pos, id) in category_ids.iter().enumerate() {
-            tx.execute(
-                "UPDATE categories SET sort_order = ?2 WHERE id = ?1",
-                rusqlite::params![id, pos as i64],
-            )?;
+        {
+            let mut stmt =
+                tx.prepare_cached("UPDATE categories SET sort_order = ?2 WHERE id = ?1")?;
+            for (pos, id) in category_ids.iter().enumerate() {
+                stmt.execute(rusqlite::params![id, pos as i64])?;
+            }
         }
         tx.commit()?;
         Ok(())
     }
 
+    pub(super) fn category_list_conn(conn: &Connection) -> Result<Vec<Category>, DbError> {
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, name, sort_order FROM categories ORDER BY sort_order, id",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(Category {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                sort_order: row.get(2)?,
+            });
+        }
+        Ok(out)
+    }
+
     pub fn category_list(&self) -> Result<Vec<Category>, DbError> {
-        self.with_read_conn(|conn| {
-            let mut stmt = conn
-                .prepare("SELECT id, name, sort_order FROM categories ORDER BY sort_order, id")?;
-            let mut rows = stmt.query([])?;
-            let mut out = Vec::new();
-            while let Some(row) = rows.next()? {
-                out.push(Category {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    sort_order: row.get(2)?,
-                });
-            }
-            Ok(out)
-        })
+        self.with_read_conn(Self::category_list_conn)
     }
 }

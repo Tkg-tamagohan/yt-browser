@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use crate::decode::StreamingAudioDecodeHandle;
 use crate::demux::{
-    apply_direct_manifest_probe_options, audio_stream_sub_capacity, DemuxLiveConfig,
-    DemuxStreamInfo, LivePtsAnchor, SharedPacketDemuxer, SharedPacketMemory, StreamCapacityLimits,
+    apply_direct_manifest_probe_options, audio_stream_sub_capacity, is_hls_stream_source,
+    DemuxLiveConfig, DemuxStreamInfo, LivePtsAnchor, SharedPacketDemuxer, SharedPacketMemory,
+    StreamCapacityLimits,
 };
 use crate::ffmpeg::VideoPlaybackHandle;
 use crate::model::{AudioTrack, HwDecodeMode, StreamManifest, StreamSource};
@@ -78,6 +79,7 @@ fn start_video_handle_shared(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(super) fn load_media_file_with_device(
     path: &Path,
     output_spec: crate::model::AudioSpec,
@@ -87,6 +89,31 @@ pub(super) fn load_media_file_with_device(
     cache_capacity_bytes: usize,
     forward_capacity_bytes: usize,
     shared_device: SharedZeroCopyDevice,
+) -> Result<LoadedMedia, crate::error::YtbError> {
+    load_media_file_lazy(
+        path,
+        &|| output_spec,
+        start,
+        cancel,
+        hwdec,
+        cache_capacity_bytes,
+        forward_capacity_bytes,
+        &|| shared_device.clone(),
+        &|| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_media_file_lazy(
+    path: &Path,
+    acquire_output_spec: &dyn Fn() -> crate::model::AudioSpec,
+    start: f64,
+    cancel: Option<Arc<AtomicBool>>,
+    hwdec: HwDecodeMode,
+    cache_capacity_bytes: usize,
+    forward_capacity_bytes: usize,
+    acquire_shared_device: &dyn Fn() -> SharedZeroCopyDevice,
+    before_decoder_init: &dyn Fn(),
 ) -> Result<LoadedMedia, crate::error::YtbError> {
     let input = crate::model::MediaInput::local(path);
     let opened = SharedPacketDemuxer::open(input, cancel, forward_capacity_bytes)?;
@@ -103,9 +130,13 @@ pub(super) fn load_media_file_with_device(
     if start > 0.0 {
         demuxer.seek(start)?;
     }
+    // 旧デコーダ・旧デマクサの回収を新規 D3D11VA/音声デコーダ初期化より前に完了させ、
+    // 単一 ID3D11Device やメモリ上限との競合を構造的に排除する。
+    before_decoder_init();
     let streaming_audio = opened
         .audio
         .map(|stream| {
+            let output_spec = acquire_output_spec();
             StreamingAudioDecodeHandle::start_shared(
                 Arc::clone(&demuxer),
                 stream,
@@ -120,6 +151,7 @@ pub(super) fn load_media_file_with_device(
     let video = opened
         .video
         .map(|stream| {
+            let shared_device = acquire_shared_device();
             start_video_handle_shared(
                 demuxer,
                 stream,
@@ -162,9 +194,9 @@ pub(super) fn load_media_file_with_device(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn load_media_target_with_diagnostics<F>(
+pub(super) fn load_media_target_with_diagnostics(
     url: &str,
-    output_spec: crate::model::AudioSpec,
+    acquire_output_spec: &dyn Fn() -> crate::model::AudioSpec,
     start: f64,
     ytdl_options: &YtdlOptions,
     format_expression: &str,
@@ -172,27 +204,24 @@ pub(super) fn load_media_target_with_diagnostics<F>(
     hwdec: HwDecodeMode,
     cache_capacity_bytes: usize,
     forward_capacity_bytes: usize,
-    shared_device: SharedZeroCopyDevice,
-    before_decoder_init: F,
+    acquire_shared_device: &dyn Fn() -> SharedZeroCopyDevice,
+    before_decoder_init: &dyn Fn(),
 ) -> (
     Result<LoadedMedia, crate::error::YtbError>,
     Vec<YtdlDiagnostic>,
-)
-where
-    F: Fn(),
-{
+) {
     if !should_resolve_with_ytdl(url, ytdl_options.enabled) {
-        before_decoder_init();
         return (
-            load_media_file_with_device(
+            load_media_file_lazy(
                 Path::new(url),
-                output_spec,
+                acquire_output_spec,
                 start,
                 cancel,
                 hwdec,
                 cache_capacity_bytes,
                 forward_capacity_bytes,
-                shared_device,
+                acquire_shared_device,
+                before_decoder_init,
             ),
             Vec::new(),
         );
@@ -201,9 +230,9 @@ where
         Some(cancel) => YtdlResolver::with_cancel(ytdl_options.clone(), cancel),
         None => YtdlResolver::new(ytdl_options.clone()),
     };
-    let result = load_media_target_with_resolver_and_device_hook(
+    let result = load_media_target_with_resolver_lazy(
         url,
-        output_spec,
+        acquire_output_spec,
         start,
         ytdl_options,
         format_expression,
@@ -212,13 +241,14 @@ where
         hwdec,
         cache_capacity_bytes,
         forward_capacity_bytes,
-        shared_device,
-        &before_decoder_init,
+        acquire_shared_device,
+        before_decoder_init,
     );
     (result, resolver.take_diagnostics())
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(super) fn load_media_target_with_resolver_and_device_hook(
     url: &str,
     output_spec: crate::model::AudioSpec,
@@ -233,9 +263,9 @@ pub(super) fn load_media_target_with_resolver_and_device_hook(
     shared_device: SharedZeroCopyDevice,
     before_decoder_init: &dyn Fn(),
 ) -> Result<LoadedMedia, crate::error::YtbError> {
-    let first = load_resolved_media_once(
+    load_media_target_with_resolver_lazy(
         url,
-        output_spec,
+        &|| output_spec,
         start,
         ytdl_options,
         format_expression,
@@ -244,35 +274,15 @@ pub(super) fn load_media_target_with_resolver_and_device_hook(
         hwdec,
         cache_capacity_bytes,
         forward_capacity_bytes,
-        shared_device.clone(),
+        &|| shared_device.clone(),
         before_decoder_init,
-    );
-    match first {
-        Err(error) if error.is_http_forbidden() => {
-            tracing::warn!("ストリーム URL が 403 を返したため 1 回だけ再解決する");
-            load_resolved_media_once(
-                url,
-                output_spec,
-                start,
-                ytdl_options,
-                format_expression,
-                resolver,
-                cancel,
-                hwdec,
-                cache_capacity_bytes,
-                forward_capacity_bytes,
-                shared_device,
-                before_decoder_init,
-            )
-        }
-        result => result,
-    }
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn load_resolved_media_once(
+fn load_media_target_with_resolver_lazy(
     url: &str,
-    output_spec: crate::model::AudioSpec,
+    acquire_output_spec: &dyn Fn() -> crate::model::AudioSpec,
     start: f64,
     ytdl_options: &YtdlOptions,
     format_expression: &str,
@@ -281,7 +291,100 @@ fn load_resolved_media_once(
     hwdec: HwDecodeMode,
     cache_capacity_bytes: usize,
     forward_capacity_bytes: usize,
-    shared_device: SharedZeroCopyDevice,
+    acquire_shared_device: &dyn Fn() -> SharedZeroCopyDevice,
+    before_decoder_init: &dyn Fn(),
+) -> Result<LoadedMedia, crate::error::YtbError> {
+    let first = load_resolved_media_once(
+        url,
+        acquire_output_spec,
+        start,
+        ytdl_options,
+        format_expression,
+        resolver,
+        cancel,
+        hwdec,
+        cache_capacity_bytes,
+        forward_capacity_bytes,
+        acquire_shared_device,
+        before_decoder_init,
+    );
+    match first {
+        Err(error) if error.is_http_forbidden() => {
+            tracing::warn!("ストリーム URL が 403 を返したため 1 回だけ再解決する");
+            load_resolved_media_once(
+                url,
+                acquire_output_spec,
+                start,
+                ytdl_options,
+                format_expression,
+                resolver,
+                cancel,
+                hwdec,
+                cache_capacity_bytes,
+                forward_capacity_bytes,
+                acquire_shared_device,
+                before_decoder_init,
+            )
+        }
+        result => result,
+    }
+}
+
+/// `yt-dlp` 解決経路で直接低遅延プローブを有効化できる分離 DASH VOD かを判定する。
+/// ライブ配信・HLS・複合ストリーム・単一トラックは対象外とする。
+fn should_enable_ytdl_direct_manifest_probe(manifest: &StreamManifest) -> bool {
+    if manifest.is_live {
+        return false;
+    }
+    match (&manifest.video, &manifest.audio) {
+        (Some(video), Some(audio)) => {
+            let same_source_urls = video.url == audio.url && video.headers == audio.headers;
+            !same_source_urls && !is_hls_stream_source(video) && !is_hls_stream_source(audio)
+        }
+        _ => false,
+    }
+}
+
+/// 分離 DASH の初期シーク（映像/音声 2 本の独立 demuxer）を `std::thread::scope` で並列実行する。
+fn seek_separate_demuxers_in_parallel<V, A, RV, RA, E>(
+    video_seek: V,
+    audio_seek: A,
+) -> Result<(RV, RA), E>
+where
+    V: FnOnce() -> Result<RV, E> + Send,
+    A: FnOnce() -> Result<RA, E> + Send,
+    RV: Send,
+    RA: Send,
+    E: Send,
+{
+    let (video_res, audio_res) = std::thread::scope(|scope| {
+        let video_task = scope.spawn(video_seek);
+        let audio_task = scope.spawn(audio_seek);
+        (
+            video_task
+                .join()
+                .expect("video initial seek thread panicked"),
+            audio_task
+                .join()
+                .expect("audio initial seek thread panicked"),
+        )
+    });
+    Ok((video_res?, audio_res?))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_resolved_media_once(
+    url: &str,
+    acquire_output_spec: &dyn Fn() -> crate::model::AudioSpec,
+    start: f64,
+    ytdl_options: &YtdlOptions,
+    format_expression: &str,
+    resolver: &dyn StreamResolver,
+    cancel: Option<&Arc<AtomicBool>>,
+    hwdec: HwDecodeMode,
+    cache_capacity_bytes: usize,
+    forward_capacity_bytes: usize,
+    acquire_shared_device: &dyn Fn() -> SharedZeroCopyDevice,
     before_decoder_init: &dyn Fn(),
 ) -> Result<LoadedMedia, crate::error::YtbError> {
     let manifest = resolver.resolve(url, format_expression)?;
@@ -290,17 +393,18 @@ fn load_resolved_media_once(
             "loadfile がキャンセルされました".to_string(),
         ));
     }
+    let direct_manifest_probe = should_enable_ytdl_direct_manifest_probe(&manifest);
     load_stream_manifest_with_options(
         &manifest,
-        output_spec,
+        acquire_output_spec,
         start,
         ytdl_options,
         cancel,
         hwdec,
         cache_capacity_bytes,
         forward_capacity_bytes,
-        shared_device,
-        false,
+        acquire_shared_device,
+        direct_manifest_probe,
         before_decoder_init,
     )
 }
@@ -350,14 +454,14 @@ fn youtube_url_kind(url: &str) -> Option<()> {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn load_stream_manifest_with_options<F>(
     manifest: &StreamManifest,
-    output_spec: crate::model::AudioSpec,
+    acquire_output_spec: &dyn Fn() -> crate::model::AudioSpec,
     start: f64,
     ytdl_options: &YtdlOptions,
     cancel: Option<&Arc<AtomicBool>>,
     hwdec: HwDecodeMode,
     cache_capacity_bytes: usize,
     forward_capacity_bytes: usize,
-    shared_device: SharedZeroCopyDevice,
+    acquire_shared_device: &dyn Fn() -> SharedZeroCopyDevice,
     direct_manifest_probe: bool,
     before_decoder_init: F,
 ) -> Result<LoadedMedia, crate::error::YtbError>
@@ -369,6 +473,7 @@ where
             "StreamManifest に映像と音声のどちらもありません".to_string(),
         ));
     }
+    let is_live = manifest.is_live;
     let same_source_urls = match (&manifest.video, &manifest.audio) {
         (Some(video), Some(audio)) => video.url == audio.url && video.headers == audio.headers,
         _ => false,
@@ -376,7 +481,7 @@ where
     let build_media_input = |source: &StreamSource, want_video: bool, want_audio: bool| {
         let mut lavf = ytdl_options.lavf_options.clone();
         if direct_manifest_probe {
-            apply_direct_manifest_probe_options(&mut lavf, source, want_video, want_audio);
+            apply_direct_manifest_probe_options(&mut lavf, source, want_video, want_audio, is_live);
         }
         source.to_media_input(&lavf)
     };
@@ -389,7 +494,6 @@ where
         .as_ref()
         .map(|source| build_media_input(source, same_source_urls, true));
     let same_media_input = same_source_urls && video_input.is_some() && audio_input.is_some();
-    let is_live = manifest.is_live;
     // ライブ配信では画質変更・403 再解決・respawn 時に現在 time-pos (> 0) が渡されても
     // 過去位置へのシークを行わずライブエッジから再開する（output_blocked 永久ブロックも防止）。
     let effective_start = if is_live { 0.0 } else { start };
@@ -511,11 +615,20 @@ where
         if let Some(demuxer) = &shared_demuxer_for_both {
             demuxer.seek(effective_start)?;
         } else {
-            if let Some((demuxer, _)) = &demux_video {
-                demuxer.seek(effective_start)?;
-            }
-            if let Some((Some(demuxer), _)) = &demux_audio {
-                demuxer.seek(effective_start)?;
+            match (&demux_video, &demux_audio) {
+                (Some((video_demuxer, _)), Some((Some(audio_demuxer), _))) => {
+                    seek_separate_demuxers_in_parallel(
+                        || video_demuxer.seek(effective_start),
+                        || audio_demuxer.seek(effective_start),
+                    )?;
+                }
+                (Some((video_demuxer, _)), _) => {
+                    video_demuxer.seek(effective_start)?;
+                }
+                (_, Some((Some(audio_demuxer), _))) => {
+                    audio_demuxer.seek(effective_start)?;
+                }
+                _ => {}
             }
         }
     }
@@ -530,6 +643,7 @@ where
         .and_then(|(demuxer, stream)| {
             stream.map(|mut stream| {
                 stream.fps_hint = video_fps_hint;
+                let shared_device = acquire_shared_device();
                 start_video_handle_shared(
                     demuxer,
                     stream,
@@ -547,6 +661,7 @@ where
     let streaming_audio = demux_audio
         .and_then(|(separate_demuxer, stream)| {
             let demuxer = shared_demuxer_for_both.or(separate_demuxer)?;
+            let output_spec = acquire_output_spec();
             Some(
                 StreamingAudioDecodeHandle::start_shared(
                     demuxer,
@@ -584,4 +699,145 @@ where
         title: manifest.title.clone(),
         subtitles,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Barrier};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    fn make_stream_source(url: &str, protocol: &str, extension: &str) -> StreamSource {
+        StreamSource {
+            url: url.to_string(),
+            format_id: "test".to_string(),
+            protocol: protocol.to_string(),
+            extension: extension.to_string(),
+            headers: BTreeMap::new(),
+            codec: String::new(),
+            width: Some(1920),
+            height: Some(1080),
+            fps: Some(60.0),
+        }
+    }
+
+    fn make_manifest(
+        video: Option<StreamSource>,
+        audio: Option<StreamSource>,
+        is_live: bool,
+    ) -> StreamManifest {
+        StreamManifest {
+            original_url: "https://www.youtube.com/watch?v=test".to_string(),
+            title: "test".to_string(),
+            duration_seconds: if is_live { 0.0 } else { 120.0 },
+            is_live,
+            format_expression: "bestvideo+bestaudio".to_string(),
+            selected_format_id: String::new(),
+            video,
+            audio,
+            subtitles: Vec::new(),
+            expires_at_unix: None,
+            resolution_args: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn ytdl_direct_manifest_probe_enabled_only_for_non_live_non_hls_split_dash() {
+        let video = make_stream_source(
+            "https://rr1---sn-test.googlevideo.com/videoplayback?itag=137",
+            "https",
+            "mp4",
+        );
+        let audio = make_stream_source(
+            "https://rr1---sn-test.googlevideo.com/videoplayback?itag=251",
+            "https",
+            "webm",
+        );
+        let hls = make_stream_source(
+            "https://manifest.googlevideo.com/api/manifest/hls_playlist/index.m3u8",
+            "m3u8_native",
+            "mp4",
+        );
+
+        // 非ライブ・非 HLS の分離 DASH では有効
+        assert!(should_enable_ytdl_direct_manifest_probe(&make_manifest(
+            Some(video.clone()),
+            Some(audio.clone()),
+            false,
+        )));
+
+        // ライブ配信は無効
+        assert!(!should_enable_ytdl_direct_manifest_probe(&make_manifest(
+            Some(video.clone()),
+            Some(audio.clone()),
+            true,
+        )));
+
+        // 映像または音声が HLS なら無効
+        assert!(!should_enable_ytdl_direct_manifest_probe(&make_manifest(
+            Some(hls.clone()),
+            Some(audio.clone()),
+            false,
+        )));
+        assert!(!should_enable_ytdl_direct_manifest_probe(&make_manifest(
+            Some(video.clone()),
+            Some(hls),
+            false,
+        )));
+
+        // 同一 URL の複合ストリームは無効
+        assert!(!should_enable_ytdl_direct_manifest_probe(&make_manifest(
+            Some(video.clone()),
+            Some(video.clone()),
+            false,
+        )));
+
+        // 単一トラック（映像のみ / 音声のみ）は無効
+        assert!(!should_enable_ytdl_direct_manifest_probe(&make_manifest(
+            Some(video),
+            None,
+            false,
+        )));
+        assert!(!should_enable_ytdl_direct_manifest_probe(&make_manifest(
+            None,
+            Some(audio),
+            false,
+        )));
+    }
+
+    #[test]
+    fn separate_demuxer_initial_seek_executes_in_parallel_and_propagates_errors() {
+        // Barrier(2) は両タスクが同時実行されない限り解放されないため、並列実行を厳密に証明できる。
+        let barrier = Arc::new(Barrier::new(2));
+        let b_video = Arc::clone(&barrier);
+        let b_audio = Arc::clone(&barrier);
+        let started = Instant::now();
+        let result: Result<(u64, u64), &'static str> = seek_separate_demuxers_in_parallel(
+            move || {
+                b_video.wait();
+                std::thread::sleep(Duration::from_millis(40));
+                Ok(1)
+            },
+            move || {
+                b_audio.wait();
+                std::thread::sleep(Duration::from_millis(40));
+                Ok(2)
+            },
+        );
+        assert_eq!(result, Ok((1, 2)));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "並列シークが直列化または異常遅延していないこと"
+        );
+
+        let err_video: Result<(u64, u64), &'static str> =
+            seek_separate_demuxers_in_parallel(|| Err("video_err"), || Ok(2));
+        assert_eq!(err_video, Err("video_err"));
+
+        let err_audio: Result<(u64, u64), &'static str> =
+            seek_separate_demuxers_in_parallel(|| Ok(1), || Err("audio_err"));
+        assert_eq!(err_audio, Err("audio_err"));
+    }
 }

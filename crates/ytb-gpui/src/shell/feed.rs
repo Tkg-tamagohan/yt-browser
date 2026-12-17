@@ -8,6 +8,7 @@ use gpui::{prelude::*, Context, IntoElement, Window};
 use ytb_core::model::{Channel, FeedItem};
 use ytb_core::workflow;
 
+use crate::components::scrollbar::{wrap_scroll_size_full, ScrollTargetKey, ScrollbarSource};
 use crate::components::toast::ToastKind;
 use crate::components::video_context_menu::{
     should_close_context_menu_on_feed_channel_removal, should_close_context_menu_on_feed_read,
@@ -27,10 +28,7 @@ use crate::pages::feed::{
     FEED_THUMB_PREFETCH_WINDOW,
 };
 
-use super::{
-    fetch_video_action_snapshot, push_protected_thumb_urls, M6BenchPhase, NavTab,
-    ProtectedThumbScope, ShellView,
-};
+use super::{push_protected_thumb_urls, M6BenchPhase, NavTab, ProtectedThumbScopeKey, ShellView};
 
 impl ShellView {
     // =========================================================================
@@ -78,23 +76,96 @@ impl ShellView {
         }
     }
 
-    pub(super) fn refresh_feed_video_actions(&mut self, cx: &mut Context<Self>) {
-        let seq = self.feed.video_actions.begin_load();
+    /// `/feed` タブ遷移時に一覧・チャンネル/カテゴリメタ・ビデオ操作状態を単一 WAL スナップショットで
+    /// 一括取得し、`feed_seq` / `meta_seq` / `va_seq` の世代ガード付きで 1 回の `cx.notify()` で描画する
+    /// （`GPUI-OPT-07`）。
+    pub(super) fn feed_enter_snapshot(&mut self, cx: &mut Context<Self>) {
+        let (feed_seq, filter, filter_key) = self.feed.begin_reload();
+        let meta_seq = self.feed.bump_meta_seq();
+        let va_seq = self.feed.video_actions.begin_load();
         let db = self.db.clone();
+        let ng = Arc::clone(&self.ng);
         let rt = self.rt_handle.clone();
         cx.spawn(async move |this, cx| {
-            let res = rt.spawn(fetch_video_action_snapshot(db)).await;
-            if let Ok(Ok((fav_ids, playlists, wl_ids))) = res {
-                let _ = this.update(cx, |view, cx| {
+            let res = rt
+                .spawn(async move { workflow::feed::feed_enter_snapshot(filter, &db, &ng).await })
+                .await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(Ok(snap)) => {
+                    let mut changed = false;
+                    if let FeedReloadApplyResult::Applied { same_filter } =
+                        view.feed.apply_reload(feed_seq, filter_key, snap.items)
+                    {
+                        if !same_filter {
+                            view.cancel_autoscroll(cx);
+                        }
+                        if should_close_context_menu_on_feed_reload(
+                            view.context_menu.target(),
+                            same_filter,
+                            |vid| view.feed.items.iter().any(|it| it.video_id == vid),
+                        ) {
+                            view.close_video_context_menu(cx);
+                        }
+                        view.prune_shortcut_selection();
+                        view.ensure_feed_thumbnails_around(0, DEFAULT_PREFETCH_VISIBLE_COUNT, cx);
+                        changed = true;
+                    }
                     if view
                         .feed
-                        .video_actions
-                        .apply_load(seq, fav_ids, playlists, wl_ids)
+                        .apply_meta(meta_seq, snap.channels, snap.categories)
                     {
+                        if should_close_feed_dropdown(
+                            view.feed.dropdown.as_ref(),
+                            &view.feed.channels,
+                            view.feed.chan_cat_filter,
+                        ) {
+                            view.close_feed_dropdown(cx);
+                        }
+                        changed = true;
+                    }
+                    if view.feed.video_actions.apply_load(
+                        va_seq,
+                        snap.fav_ids,
+                        snap.playlists,
+                        snap.watch_later_ids,
+                    ) {
+                        changed = true;
+                    }
+                    if changed {
                         cx.notify();
                     }
-                });
-            }
+                }
+                Ok(Err(e)) => {
+                    if !view.feed.finish_reload_err(feed_seq) {
+                        return;
+                    }
+                    let msg = e.to_string();
+                    if view.m6_bench.is_some() {
+                        view.fail_m6_benchmark(&msg);
+                    }
+                    view.push_toast(
+                        t_fmt(view.lang, "feed.failed", &[("message", &msg)]),
+                        ToastKind::Danger,
+                        cx,
+                    );
+                    cx.notify();
+                }
+                Err(e) => {
+                    if !view.feed.finish_reload_err(feed_seq) {
+                        return;
+                    }
+                    let msg = e.to_string();
+                    if view.m6_bench.is_some() {
+                        view.fail_m6_benchmark(&msg);
+                    }
+                    view.push_toast(
+                        t_fmt(view.lang, "feed.failed", &[("message", &msg)]),
+                        ToastKind::Danger,
+                        cx,
+                    );
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
@@ -113,6 +184,9 @@ impl ShellView {
                     if let FeedReloadApplyResult::Applied { same_filter } =
                         view.feed.apply_reload(seq, filter_key, items)
                     {
+                        if !same_filter {
+                            view.cancel_autoscroll(cx);
+                        }
                         if should_close_context_menu_on_feed_reload(
                             view.context_menu.target(),
                             same_filter,
@@ -437,14 +511,8 @@ impl ShellView {
                 .await;
             let _ = this.update(cx, |view, cx| match res {
                 Ok(Ok(())) => {
-                    if let Some(ch) = view
-                        .feed
-                        .channels
-                        .iter_mut()
-                        .find(|c| c.channel_id == channel_id)
-                    {
-                        ch.category_id = category_id;
-                    }
+                    view.feed
+                        .set_channel_category_local(&channel_id, category_id);
                     if should_close_feed_dropdown(
                         view.feed.dropdown.as_ref(),
                         &view.feed.channels,
@@ -885,6 +953,7 @@ impl ShellView {
         viewport_height: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        self.feed.sync_tz_offset_minutes(self.tz_offset_minutes);
         let sub_non_empty = !self.feed.sub_input.read(cx).text().trim().is_empty();
         let cat_non_empty = !self.feed.new_cat_input.read(cx).text().trim().is_empty();
         let now_ms = now_epoch_ms();
@@ -944,41 +1013,47 @@ impl ShellView {
                         }
                     }
 
-                    let mut protected_urls = Vec::with_capacity(range.len().saturating_mul(2));
-                    for idx in range.clone() {
-                        if let Some(FeedDisplayRow::Item { item_index }) =
-                            this.feed.display_rows.get(idx)
-                        {
-                            if let Some(item) = this.feed.items.get(*item_index) {
-                                push_protected_thumb_urls(
-                                    &mut protected_urls,
-                                    &item.video_id,
-                                    item.thumbnail_url.as_deref(),
-                                );
+                    this.sync_protected_thumbnail_keys_scoped(
+                        ProtectedThumbScopeKey {
+                            tab: NavTab::Feed,
+                            library_tab: None,
+                            playlist_id: None,
+                            generation: this.feed.display_generation,
+                            range: range.clone(),
+                        },
+                        |view| {
+                            let mut protected_urls =
+                                Vec::with_capacity(range.len().saturating_mul(2));
+                            for idx in range.clone() {
+                                if let Some(FeedDisplayRow::Item { item_index }) =
+                                    view.feed.display_rows.get(idx)
+                                {
+                                    if let Some(item) = view.feed.items.get(*item_index) {
+                                        push_protected_thumb_urls(
+                                            &mut protected_urls,
+                                            &item.video_id,
+                                            item.thumbnail_url.as_deref(),
+                                        );
+                                    }
+                                }
                             }
-                        }
-                    }
-                    this.sync_protected_thumbnail_keys(ProtectedThumbScope {
-                        tab: NavTab::Feed,
-                        library_tab: None,
-                        playlist_id: None,
-                        range: range.clone(),
-                        urls: protected_urls,
-                    });
+                            protected_urls
+                        },
+                    );
 
                     let active_trigger =
                         this.context_menu.target().and_then(|t| match &t.trigger {
                             ContextMenuTrigger::ActionButton(k) => Some(k.as_str()),
                             ContextMenuTrigger::RowRightClick => None,
                         });
-                    let selected_vid = this.selected_feed_video_id().map(str::to_string);
+                    let selected_vid = this.selected_feed_video_id();
                     let render_ctx = FeedRowRenderCtx {
                         state: &this.feed,
                         image_cache: &this.image_cache,
                         thumbs: &this.thumbs,
                         waiting_ids: &this.live_wait_ids,
                         active_menu_trigger_key: active_trigger,
-                        selected_video_id: selected_vid.as_deref(),
+                        selected_video_id: selected_vid,
                         tz_offset_minutes: this.tz_offset_minutes,
                         now_ms,
                         metrics: this.density.metrics(),
@@ -995,10 +1070,13 @@ impl ShellView {
                                 ));
                             }
                             Some(FeedDisplayRow::Item { item_index }) => {
-                                if let Some(item) = this.feed.items.get(*item_index) {
+                                if let (Some(item), Some(display)) = (
+                                    this.feed.items.get(*item_index),
+                                    this.feed.row_displays.get(*item_index),
+                                ) {
                                     out.push(render_feed_row(
-                                        idx,
                                         item,
+                                        display,
                                         &render_ctx,
                                         &row_cbs_vlist,
                                         actions_placement,
@@ -1023,7 +1101,18 @@ impl ShellView {
                 },
             )
             .size_full();
-            Some(vlist.into_any_element())
+            let list_source = ScrollbarSource::Uniform(scroll_handle);
+            let wrapped = wrap_scroll_size_full(
+                vlist,
+                "ytb-feed-virtual-list-scrollbar",
+                list_source,
+                self.feed.list_scrollbar.clone(),
+                self.feed.list_pane.clone(),
+                self.theme,
+                Some(self.autoscroll_bind(ScrollTargetKey::FeedList, cx)),
+                cx,
+            );
+            Some(wrapped.into_any_element())
         } else {
             self.clear_protected_thumbnail_keys();
             None
@@ -1033,14 +1122,14 @@ impl ShellView {
             ContextMenuTrigger::ActionButton(k) => Some(k.as_str()),
             ContextMenuTrigger::RowRightClick => None,
         });
-        let selected_vid = self.selected_feed_video_id().map(str::to_string);
+        let selected_vid = self.selected_feed_video_id();
         let render_ctx = FeedRowRenderCtx {
             state: &self.feed,
             image_cache: &self.image_cache,
             thumbs: &self.thumbs,
             waiting_ids: &self.live_wait_ids,
             active_menu_trigger_key: active_trigger,
-            selected_video_id: selected_vid.as_deref(),
+            selected_video_id: selected_vid,
             tz_offset_minutes: self.tz_offset_minutes,
             now_ms,
             metrics: self.density.metrics(),
@@ -1100,6 +1189,7 @@ impl ShellView {
                 }),
                 on_toggle_group_by_channel: Rc::new(move |_, cx| {
                     e_group.update(cx, |this, cx| {
+                        this.cancel_autoscroll(cx);
                         this.feed.toggle_group_by_channel();
                         this.ensure_feed_thumbnails_around(0, DEFAULT_PREFETCH_VISIBLE_COUNT, cx);
                         cx.notify();
@@ -1118,7 +1208,9 @@ impl ShellView {
                     e_clr.update(cx, |this, cx| this.feed_clear_channel(cx));
                 }),
                 on_load_more,
+                channels_autoscroll: Some(self.autoscroll_bind(ScrollTargetKey::FeedChannels, cx)),
             },
+            cx,
         )
     }
 
@@ -1149,9 +1241,9 @@ impl ShellView {
                     self.active_tab = NavTab::Play;
                     self.clear_protected_thumbnail_keys();
                     self.feed.reset_for_m6_run();
+                    self.cancel_autoscroll(cx);
                 }
                 let entity = cx.entity().clone();
-                window.refresh();
                 window.on_next_frame(move |_, cx| {
                     entity.update(cx, |view, cx| {
                         let Some(m6) = view.m6_bench.as_mut() else {
@@ -1172,7 +1264,6 @@ impl ShellView {
                     m6.pending_next_frame = true;
                     let entity = cx.entity().clone();
                     // 現在の 500 件描画フレーム（レイアウト・ペイント・GPU 提出）完了後の次フレーム先頭で計測終了
-                    window.refresh();
                     window.on_next_frame(move |_, cx| {
                         entity.update(cx, |view, cx| {
                             let Some(m6) = view.m6_bench.as_mut() else {
@@ -1187,6 +1278,7 @@ impl ShellView {
                             m6.completed_runs += 1;
                             m6.pending_next_frame = false;
                             if m6.completed_runs >= m6.total_runs {
+                                view.flush_ui_frame_perf("m6_done");
                                 ytb_core::util::perf::log_startup_phase(
                                     "m6_done",
                                     ytb_core::util::perf::elapsed_ms(),
@@ -1197,6 +1289,7 @@ impl ShellView {
                                 m6.phase = M6BenchPhase::HomeFrame;
                                 view.switch_tab(NavTab::Play, cx);
                                 view.feed.reset_for_m6_run();
+                                view.cancel_autoscroll(cx);
                                 cx.notify();
                             }
                         });

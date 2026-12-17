@@ -3,7 +3,7 @@
 //! 同梱 `ytb-player` 固有経路（`tile_window_id` 等）と共通 IPC 経路を分離する。
 use super::{parse_frame_drop_count, FrameDropSnapshot, MpvPlayer, PWM_TRANSITION_WAIT};
 use crate::model::{PlayStatus, PlayerAction};
-use crate::mpv::player_args::{parse_sid, sid_of, sub_tracks_of};
+use crate::mpv::player_args::{parse_sid, sid_of_prop, sub_tracks_of};
 use crate::mpv::spawn::loadfile_replace;
 use crate::mpv::{
     fit_tile_cell_geometry, foreground, is_valid_pip_geometry, mpv_version_tuple, IpcError,
@@ -181,14 +181,18 @@ impl MpvPlayer {
         }
         // 適用済みの画質式を反映し、EOF 後の Ended 状態から再読み込みする場合のみ Idle へ戻す
         // （一時停止中の画質変更で Paused が Idle に上書きされて残るのを防ぐ）
-        {
-            let mut st = lock(&self.state);
-            st.format = format.to_string();
+        self.mutate_state(|st| {
+            let mut changed = false;
+            if st.format != format {
+                st.format = format.to_string();
+                changed = true;
+            }
             if st.state == PlayStatus::Ended {
                 st.state = PlayStatus::Idle;
+                changed = true;
             }
-        }
-        self.notify_state_dirty();
+            ((), changed)
+        });
         Ok(())
     }
 
@@ -368,62 +372,160 @@ impl MpvPlayer {
         self.set_property_ipc("geometry", json!(target)).await
     }
 
-    pub(super) fn apply_property(&self, name: &str, data: serde_json::Value) {
-        let mut st = lock(&self.state);
+    pub(super) fn apply_property(&self, name: &str, data: impl Into<crate::mpv::IpcPropData>) {
+        let data = data.into();
         match name {
-            "time-pos" => st.position = data.as_f64().unwrap_or(0.0),
-            "duration" => st.duration = data.as_f64().unwrap_or(0.0),
-            "is-live" => st.is_live = data.as_bool().unwrap_or(false),
-            "media-title" => st.media_title = data.as_str().unwrap_or_default().to_string(),
-            "volume" => st.volume = data.as_f64().unwrap_or(st.volume),
-            "mute" => st.mute = data.as_bool().unwrap_or(false),
-            "speed" => st.speed = data.as_f64().unwrap_or(st.speed),
+            "time-pos" => {
+                let next = data.as_f64().unwrap_or(0.0);
+                self.mutate_state(|st| {
+                    let changed = st.position.to_bits() != next.to_bits();
+                    st.position = next;
+                    ((), changed)
+                });
+            }
+            "duration" => {
+                let next = data.as_f64().unwrap_or(0.0);
+                self.mutate_state(|st| {
+                    let changed = st.duration.to_bits() != next.to_bits();
+                    st.duration = next;
+                    ((), changed)
+                });
+            }
+            "is-live" => {
+                let next = data.as_bool().unwrap_or(false);
+                self.mutate_state(|st| {
+                    let changed = st.is_live != next;
+                    st.is_live = next;
+                    ((), changed)
+                });
+            }
+            "media-title" => {
+                let next = data.as_str().unwrap_or_default();
+                self.mutate_state(|st| {
+                    if st.media_title != next {
+                        st.media_title.clear();
+                        st.media_title.push_str(next);
+                        ((), true)
+                    } else {
+                        ((), false)
+                    }
+                });
+            }
+            "volume" => {
+                self.mutate_state(|st| {
+                    let next = data.as_f64().unwrap_or(st.volume);
+                    let changed = st.volume.to_bits() != next.to_bits();
+                    st.volume = next;
+                    ((), changed)
+                });
+            }
+            "mute" => {
+                let next = data.as_bool().unwrap_or(false);
+                self.mutate_state(|st| {
+                    let changed = st.mute != next;
+                    st.mute = next;
+                    ((), changed)
+                });
+            }
+            "speed" => {
+                self.mutate_state(|st| {
+                    let next = data.as_f64().unwrap_or(st.speed);
+                    let changed = st.speed.to_bits() != next.to_bits();
+                    st.speed = next;
+                    ((), changed)
+                });
+            }
             // 出力先の現在値（FR-32）。文字列プロパティ
-            "audio-device" => st.audio_device = data.as_str().unwrap_or_default().to_string(),
+            "audio-device" => {
+                let next = data.as_str().unwrap_or_default();
+                self.mutate_state(|st| {
+                    if st.audio_device != next {
+                        st.audio_device.clear();
+                        st.audio_device.push_str(next);
+                        ((), true)
+                    } else {
+                        ((), false)
+                    }
+                });
+            }
             // 字幕選択（FR-40）。track-list から sub トラックを抽出し、
             // sid の現在値を "no"/"auto"/ID 文字列で保持する
-            "track-list" => st.sub_tracks = sub_tracks_of(&data),
+            "track-list" => {
+                let next = data
+                    .as_json()
+                    .map(sub_tracks_of)
+                    .unwrap_or_else(|| std::sync::Arc::from([]));
+                self.mutate_state(|st| {
+                    if st.sub_tracks != next {
+                        st.sub_tracks = next;
+                        ((), true)
+                    } else {
+                        ((), false)
+                    }
+                });
+            }
             "sid" => {
-                let s = sid_of(&data);
+                let s = sid_of_prop(&data);
                 if !s.is_empty() {
-                    st.sid = s;
+                    self.mutate_state(|st| {
+                        if st.sid != s {
+                            st.sid = s;
+                            ((), true)
+                        } else {
+                            ((), false)
+                        }
+                    });
                 }
             }
             "paused-for-cache" => {
-                if data.as_bool().unwrap_or(false) {
-                    st.state = PlayStatus::Buffering;
-                } else if st.state == PlayStatus::Buffering {
-                    st.state = if st.pause {
-                        PlayStatus::Paused
-                    } else {
-                        PlayStatus::Playing
-                    };
-                }
+                let buffering = data.as_bool().unwrap_or(false);
+                self.mutate_state(|st| {
+                    let prev = st.state;
+                    if buffering {
+                        st.state = PlayStatus::Buffering;
+                    } else if st.state == PlayStatus::Buffering {
+                        st.state = if st.pause {
+                            PlayStatus::Paused
+                        } else {
+                            PlayStatus::Playing
+                        };
+                    }
+                    ((), st.state != prev)
+                });
             }
             "video-params" => {
-                st.fps = data
-                    .get("fps")
-                    .and_then(serde_json::Value::as_f64)
-                    .unwrap_or(st.fps);
+                self.mutate_state(|st| {
+                    let next = data
+                        .as_json()
+                        .and_then(|v| v.get("fps"))
+                        .and_then(serde_json::Value::as_f64)
+                        .unwrap_or(st.fps);
+                    let changed = st.fps.to_bits() != next.to_bits();
+                    st.fps = next;
+                    ((), changed)
+                });
             }
             "eof-reached" => {
                 let eof = data.as_bool().unwrap_or(false);
                 let prev_eof = self.eof_reached.swap(eof, Ordering::AcqRel);
-                if eof {
-                    st.state = PlayStatus::Ended;
-                } else if st.state == PlayStatus::Ended {
-                    st.state = if st.pause {
-                        PlayStatus::Paused
-                    } else if st.duration > 0.0
-                        || st.is_live
-                        || self.current_file_loaded.load(Ordering::Acquire)
-                    {
-                        PlayStatus::Playing
-                    } else {
-                        PlayStatus::Idle
-                    };
-                }
-                drop(st);
+                self.mutate_state(|st| {
+                    let prev = st.state;
+                    if eof {
+                        st.state = PlayStatus::Ended;
+                    } else if st.state == PlayStatus::Ended {
+                        st.state = if st.pause {
+                            PlayStatus::Paused
+                        } else if st.duration > 0.0
+                            || st.is_live
+                            || self.current_file_loaded.load(Ordering::Acquire)
+                        {
+                            PlayStatus::Playing
+                        } else {
+                            PlayStatus::Idle
+                        };
+                    }
+                    ((), st.state != prev)
+                });
                 if eof {
                     // 連続再生キューに次項目が武装済みなら直後の `continue_video` が
                     // `InFlight` 先読みへ合流できるよう温存する（非継続時は `rearm_after_eof` で解放）。
@@ -433,27 +535,28 @@ impl MpvPlayer {
                 } else if prev_eof {
                     self.reevaluate_prefetch();
                 }
-                self.notify_state_dirty();
-                return;
             }
             "pause" => {
-                let prev_pause = st.pause;
-                st.pause = data.as_bool().unwrap_or(false);
-                let now_paused = st.pause;
-                // Ended / Buffering は上書きしない
-                if st.state != PlayStatus::Ended && st.state != PlayStatus::Buffering {
-                    st.state = if st.pause {
-                        PlayStatus::Paused
-                    } else if st.duration > 0.0
-                        || st.is_live
-                        || self.current_file_loaded.load(Ordering::Acquire)
-                    {
-                        PlayStatus::Playing
-                    } else {
-                        PlayStatus::Idle
-                    };
-                }
-                drop(st);
+                let now_paused = data.as_bool().unwrap_or(false);
+                let prev_pause = self.mutate_state(|st| {
+                    let prev_pause = st.pause;
+                    let prev_state = st.state;
+                    st.pause = now_paused;
+                    // Ended / Buffering は上書きしない
+                    if st.state != PlayStatus::Ended && st.state != PlayStatus::Buffering {
+                        st.state = if st.pause {
+                            PlayStatus::Paused
+                        } else if st.duration > 0.0
+                            || st.is_live
+                            || self.current_file_loaded.load(Ordering::Acquire)
+                        {
+                            PlayStatus::Playing
+                        } else {
+                            PlayStatus::Idle
+                        };
+                    }
+                    (prev_pause, st.pause != prev_pause || st.state != prev_state)
+                });
                 if now_paused {
                     // `--keep-open=yes` の EOF 直後に付随する `pause=true` では、次項目武装中なら
                     // 直後の `continue_video` 合流のため `InFlight` を温存する。
@@ -466,12 +569,8 @@ impl MpvPlayer {
                 } else if prev_pause {
                     self.reevaluate_prefetch();
                 }
-                self.notify_state_dirty();
-                return;
             }
-            _ => return,
+            _ => {}
         }
-        drop(st);
-        self.notify_state_dirty();
     }
 }

@@ -3,6 +3,7 @@ use super::{PlayerBackend, WHEEL_LUA};
 use crate::model::SubTrack;
 use serde_json::json;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// `PlayerManager::play` に渡す起動条件。再起動で再利用するため Clone 可能にする。
 #[derive(Clone)]
@@ -263,20 +264,26 @@ pub(super) fn prepare_mpv_log_file(path: &Path) {
 pub(crate) const MPV_LOG_KEEP: usize = 10;
 
 /// `log_dir` の `mpv-*.log` および `ytb-player-*.log` を更新時刻の新しい順に `keep` 件だけ残して掃除する。
-/// アプリ起動時（PlayerManager::new）からのみ呼ぶこと。稼働中のワーカーが
-/// 書き込み中のログは消さないため、再生中・再起動中には呼ばない。
+/// 現在プロセスの PID プレフィックス（`mpv-{pid}-`・`ytb-player-{pid}-`）を持つログは
+/// バックグラウンド掃除と再生開始が並行しても誤削除しないよう常に除外する。
 /// 失敗しても起動は止めない（ベストエフォート）。署名入りストリーム URL
 /// がデバッグ出力へ残り得るため、保持数で露出範囲も抑える。
 pub(crate) fn prune_mpv_logs(dir: &Path, keep: usize) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
+    let pid = std::process::id();
+    let current_mpv_prefix = format!("mpv-{pid}-");
+    let current_ytb_prefix = format!("ytb-player-{pid}-");
     let mut logs: Vec<(PathBuf, std::time::SystemTime)> = rd
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|p| {
             p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                (n.starts_with("mpv-") || n.starts_with("ytb-player-")) && n.ends_with(".log")
+                (n.starts_with("mpv-") || n.starts_with("ytb-player-"))
+                    && n.ends_with(".log")
+                    && !n.starts_with(&current_mpv_prefix)
+                    && !n.starts_with(&current_ytb_prefix)
             })
         })
         .filter_map(|p| {
@@ -366,7 +373,7 @@ pub(crate) fn video_aspect_of(data: &serde_json::Value) -> Option<f64> {
 /// `track-list` プロパティ値から字幕（`type=sub`）トラックを抽出する
 /// （FR-40、仕様決定 BP）。id が整数として取れないエントリは落とす。
 /// mpv のエントリ形にない入力（配列以外・欠損フィールド）は空を返す。
-pub(crate) fn sub_tracks_of(data: &serde_json::Value) -> Vec<SubTrack> {
+pub(crate) fn sub_tracks_of(data: &serde_json::Value) -> Arc<[SubTrack]> {
     data.as_array()
         .map(|list| {
             list.iter()
@@ -387,9 +394,10 @@ pub(crate) fn sub_tracks_of(data: &serde_json::Value) -> Vec<SubTrack> {
                             .map(str::to_string),
                     })
                 })
-                .collect()
+                .collect::<Vec<_>>()
+                .into()
         })
-        .unwrap_or_default()
+        .unwrap_or_else(|| Arc::from([]))
 }
 
 /// `sid` プロパティ値を表示用の文字列へ正規化する（FR-40）。
@@ -402,6 +410,26 @@ pub(crate) fn sid_of(data: &serde_json::Value) -> String {
         serde_json::Value::String(s) => s.clone(),
         serde_json::Value::Number(n) => n.to_string(),
         _ => String::new(),
+    }
+}
+
+pub(crate) fn sid_of_prop(data: &crate::mpv::IpcPropData) -> String {
+    match data {
+        crate::mpv::IpcPropData::Bool(false) | crate::mpv::IpcPropData::Null => "no".to_string(),
+        crate::mpv::IpcPropData::Bool(true) => "auto".to_string(),
+        crate::mpv::IpcPropData::Str(s) => s.clone(),
+        crate::mpv::IpcPropData::F64(n) => {
+            if n.is_finite()
+                && n.fract() == 0.0
+                && *n >= (i64::MIN as f64)
+                && *n <= (i64::MAX as f64)
+            {
+                (*n as i64).to_string()
+            } else {
+                n.to_string()
+            }
+        }
+        crate::mpv::IpcPropData::Json(v) => sid_of(v),
     }
 }
 
@@ -481,6 +509,27 @@ mod tests {
             .collect();
         assert_eq!(worker_logs.len(), 1);
         assert!(dir.path().join("yt-browser.log").exists());
+    }
+
+    #[test]
+    fn prune_mpv_logs_excludes_current_pid_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = std::process::id();
+        let cur_mpv = dir.path().join(format!("mpv-{pid}-1-1.log"));
+        let cur_ytb = dir.path().join(format!("ytb-player-{pid}-1-1.log"));
+        let old_mpv = dir.path().join("mpv-1-1-1.log");
+        let old_ytb = dir.path().join("ytb-player-1-1-1.log");
+        std::fs::write(&cur_mpv, b"cur-m").unwrap();
+        std::fs::write(&cur_ytb, b"cur-y").unwrap();
+        std::fs::write(&old_mpv, b"old-m").unwrap();
+        std::fs::write(&old_ytb, b"old-y").unwrap();
+
+        prune_mpv_logs(dir.path(), 0);
+
+        assert!(cur_mpv.exists());
+        assert!(cur_ytb.exists());
+        assert!(!old_mpv.exists());
+        assert!(!old_ytb.exists());
     }
 
     #[test]

@@ -26,7 +26,7 @@
 | `test_bench_baseline.py` | `bench_baseline.py` の `unittest` 単体テスト |
 | `bench_baseline.py` | GPUI リリースバイナリの定量指標（M1〜M7）ベースライン計測ハーネス（`YB_PERF_LOG=1` 対応） |
 | `download_ffmpeg.py` | `ytb-player` 向け FFmpeg 9.1 LGPL 共有ビルドの固定 URL・SHA-256 取得・LGPL 構成検査と CI キャッシュキー出力 |
-| `prepare_windows_licenses.py` | Windows NSIS インストーラの `$INSTDIR\licenses\` 同梱文書一式（MIT・LGPLv3・GPLv3・FFmpeg 構成とソース案内・サードパーティ一覧）生成 |
+| `prepare_windows_licenses.py` | Windows NSIS インストーラの `$INSTDIR\licenses\` 同梱文書 7 ファイル（MIT、LGPLv3、GPLv3、Apache-2.0、FFmpeg 構成とソース案内、サードパーティ一覧）生成 |
 
 ## ローカル検証の標準実行
 

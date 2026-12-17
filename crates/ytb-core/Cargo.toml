@@ -11,11 +11,14 @@ license = "MIT"
 test-support = []
 
 [dependencies]
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 rusqlite = { version = "0.43", features = ["bundled"] }
 thiserror = "2"
-tracing = "0.1"
+tracing = { version = "0.1", default-features = false, features = [
+  "std",
+  "release_max_level_debug",
+] }
 tokio = { version = "1", features = [
   "fs",
   "io-util",
@@ -44,7 +47,7 @@ rustls = { version = "0.23", default-features = false, features = [
   "std",
   "tls12",
 ] }
-roxmltree = "0.20"
+roxmltree = "0.21"
 aho-corasick = "1"
 regex = "1"
 open = { version = "5", features = ["shellexecute-on-windows"] }
@@ -80,3 +83,7 @@ x11rb = { version = "0.14", default-features = false }
 [dev-dependencies]
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }
+
+[[example]]
+name = "core_microbench"
+path = "examples/microbench.rs"

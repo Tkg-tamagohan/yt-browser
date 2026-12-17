@@ -378,6 +378,7 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
             "swscale-10.dll",
             "LGPL-3.0.txt",
             "GPL-3.0.txt",
+            "Apache-2.0.txt",
             "FFMPEG-NOTICE.txt",
             "THIRD-PARTY-LICENSES.txt",
             'CheckFileUnlockedIfExists "uninstall.exe"',
@@ -413,6 +414,102 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
             r'(?s)\$\{If\}\s+\$HadBackup\s+==\s+"1".*?Delete\s+"\$INSTDIR\\\$\{APP_EXE_NAME\}\.bak".*?Delete\s+"\$INSTDIR\\\$\{PLAYER_EXE_NAME\}\.bak".*?Delete\s+"\$INSTDIR\\\$\{FFMPEG_AVCODEC_DLL\}\.bak".*?WriteRegDWORD\s+HKCU\s+"\$\{UNINSTALL_REG_KEY\}"\s+"EstimatedSize"\s+"\$0".*?StrCpy\s+\$HadBackup\s+"0"\s+\$\{EndIf\}',
             msg="EstimatedSize 書き込み後に全同梱物の .bak 削除・EstimatedSize 再算出・$HadBackup リセットが並んでいること",
         )
+
+        # 全ライセンス同梱ファイル（Apache-2.0.txt を含む 7 ファイル）が NSIS 5 箇所すべてに
+        # 非コメント実行行・有効順序境界・双方向完全一致で同期されていること
+        import prepare_windows_licenses
+
+        def _active_nsi_lines(block: str) -> list[str]:
+            return [
+                ln.strip()
+                for ln in block.splitlines()
+                if ln.strip() and not ln.strip().startswith(";")
+            ]
+
+        rollback_match = re.search(
+            r"(?s)!macro\s+RollbackAllBundledFiles\b(.*?)!macroend", nsi_text
+        )
+        self.assertIsNotNone(rollback_match)
+        assert rollback_match is not None
+        rollback_body = rollback_match.group(1)
+        rollback_before_rmdir, rollback_after_rmdir = rollback_body.split(
+            'RMDir "$INSTDIR\\licenses"', 1
+        )
+        backup_phase = install_sec.split("SetOverwrite try", 1)[0]
+        write_phase = install_sec.split('SetOutPath "$INSTDIR\\licenses"', 1)[1].split(
+            'SetOutPath "$INSTDIR"', 1
+        )[0]
+        had_backup_before_getsize = re.search(
+            r'(?s)\$\{If\}\s+\$HadBackup\s+==\s+"1"(.*?)\$\{GetSize\}\s+"\$INSTDIR"',
+            after_reg,
+        )
+        self.assertIsNotNone(had_backup_before_getsize)
+        assert had_backup_before_getsize is not None
+        after_getsize = after_reg.split('${GetSize} "$INSTDIR"', 1)[1]
+        uninstall_sec_body = uninstall_sec.split("SectionEnd", 1)[0]
+        uninstall_before_rmdir, uninstall_after_rmdir = uninstall_sec_body.split(
+            'RMDir "$INSTDIR\\licenses"', 1
+        )
+
+        # Uninstall では RMDir "$INSTDIR\licenses" より後に uninstall.exe / レジストリ削除が並ぶこと
+        uninstall_after_lines = _active_nsi_lines(uninstall_after_rmdir)
+        self.assertIn('Delete "$INSTDIR\\uninstall.exe"', uninstall_after_lines)
+        self.assertIn('DeleteRegKey HKCU "${UNINSTALL_REG_KEY}"', uninstall_after_lines)
+
+        expected_licenses = list(prepare_windows_licenses.EXPECTED_LICENSE_FILES)
+        self.assertEqual(len(_active_nsi_lines(write_phase)), len(expected_licenses))
+        for phase_label, region, pattern in (
+            (
+                "RollbackAllBundledFiles",
+                rollback_before_rmdir,
+                r'^!insertmacro\s+RestoreOrCleanFile\s+"licenses\\([^"]+)"$',
+            ),
+            (
+                "Install backup",
+                backup_phase,
+                r'^!insertmacro\s+BackupExistingFile\s+"licenses\\([^"]+)"$',
+            ),
+            (
+                "Install write",
+                write_phase,
+                r'^!insertmacro\s+WriteBundledFile\s+"\$\{LICENSES_DIR\}\\([^"]+)"\s+"\1"\s+"licenses\\\1"$',
+            ),
+            (
+                "Install .bak delete",
+                had_backup_before_getsize.group(1),
+                r'^Delete\s+"\$INSTDIR\\licenses\\([^"]+)\.bak"$',
+            ),
+            (
+                "Uninstall",
+                uninstall_before_rmdir,
+                r'^!insertmacro\s+UnDeleteAndVerify\s+"licenses\\([^"]+)"$',
+            ),
+        ):
+            active_lines = _active_nsi_lines(region)
+            extracted = [
+                m.group(1)
+                for ln in active_lines
+                if (m := re.match(pattern, ln))
+            ]
+            lic_lines = [ln for ln in active_lines if "licenses\\" in ln]
+            self.assertEqual(
+                len(lic_lines),
+                len(extracted),
+                f"{phase_label} に想定外形式の licenses\\ 操作があります: {lic_lines}",
+            )
+            self.assertEqual(
+                extracted,
+                expected_licenses,
+                f"{phase_label} の licenses 同梱一覧が EXPECTED_LICENSE_FILES と一致しません",
+            )
+
+        for tail_label, tail_block in (
+            ("Rollback RMDir 後", rollback_after_rmdir),
+            ("Install GetSize 後", after_getsize),
+            ("Uninstall RMDir 後", uninstall_after_rmdir),
+        ):
+            stray = [ln for ln in _active_nsi_lines(tail_block) if "licenses\\" in ln]
+            self.assertEqual(stray, [], f"{tail_label} に licenses 操作が漏れています: {stray}")
 
         # PRG-002: CheckAllRuntimeFilesUnlocked の uninstall.exe 包含、BackupExistingFile 先頭の孤立 .bak 削除、
         # および BackupExistingFile / WriteBundledFile / WriteUninstaller の全 Abort 直前ロールバック契約
@@ -514,8 +611,15 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
         self.assertIn("WIN-SIGN-13", test_ps1)
 
     def test_sc10_prepare_windows_licenses_bundle(self) -> None:
-        """SC-10: prepare_windows_licenses.py が LGPLv3/GPLv3/Notice/Third-Party 一式を生成し GPL ビルドや DLL 欠落を拒否すること。"""
+        """SC-10: prepare_windows_licenses.py が LGPLv3/GPLv3/Apache-2.0/Notice/Third-Party の 7 ファイル一式を生成し異常入力を拒否すること。"""
         import prepare_windows_licenses
+
+        # 実リポジトリ同梱の installer/licenses/Apache-2.0.txt が公式原本であり特定著作権行を含まないこと
+        repo_apache_text = (REPO_ROOT / "installer/licenses/Apache-2.0.txt").read_text(encoding="utf-8")
+        self.assertIn("Apache License", repo_apache_text)
+        self.assertIn("Version 2.0, January 2004", repo_apache_text)
+        self.assertIn("END OF TERMS AND CONDITIONS", repo_apache_text)
+        self.assertNotIn("Zed Industries", repo_apache_text)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -527,6 +631,8 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
                 repo / "installer/licenses/GPL-3.0.txt",
                 "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n",
             )
+            apache_stub = "Apache License\nVersion 2.0, January 2004\nhttp://www.apache.org/licenses/\n"
+            _write_text(repo / "installer/licenses/Apache-2.0.txt", apache_stub)
             _write_text(
                 ffmpeg / "LICENSE.txt",
                 "GNU LESSER GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n",
@@ -547,20 +653,49 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
             meta = {
                 "packages": [
                     {
-                        "id": "ytb-core 0.15.1",
+                        "id": "ytb-core 0.18.2",
                         "name": "ytb-core",
-                        "version": "0.15.1",
+                        "version": "0.18.2",
                         "license": None,
                         "source": None,
                         "dependencies": [{"name": "windows", "kind": None}],
                     },
                     {
-                        "id": "ytb-player 0.15.1",
+                        "id": "ytb-gpui 0.18.2",
+                        "name": "ytb-gpui",
+                        "version": "0.18.2",
+                        "license": "MIT",
+                        "source": None,
+                        "dependencies": [
+                            {"name": "gpui", "kind": None},
+                            {"name": "gpui_platform", "kind": None},
+                        ],
+                    },
+                    {
+                        "id": "ytb-player 0.18.2",
                         "name": "ytb-player",
-                        "version": "0.15.1",
+                        "version": "0.18.2",
                         "license": "MIT",
                         "source": None,
                         "dependencies": [{"name": "ffmpeg-next", "kind": None}],
+                    },
+                    {
+                        "id": "gpui 0.3.0",
+                        "name": "gpui",
+                        "version": "0.3.0",
+                        "license": "Apache-2.0",
+                        "source": "registry+https://github.com/rust-lang/crates.io-index",
+                        "repository": "https://github.com/zed-industries/zed",
+                        "dependencies": [],
+                    },
+                    {
+                        "id": "gpui_platform 0.3.0",
+                        "name": "gpui_platform",
+                        "version": "0.3.0",
+                        "license": "Apache-2.0",
+                        "source": "registry+https://github.com/rust-lang/crates.io-index",
+                        "repository": "https://github.com/zed-industries/zed",
+                        "dependencies": [],
                     },
                     {
                         "id": "ffmpeg-next 9.1.0",
@@ -603,13 +738,20 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
                 "resolve": {
                     "nodes": [
                         {
-                            "id": "ytb-core 0.15.1",
+                            "id": "ytb-core 0.18.2",
                             "deps": [
                                 {"pkg": "windows 0.61.3", "dep_kinds": [{"kind": None}]},
                             ],
                         },
                         {
-                            "id": "ytb-player 0.15.1",
+                            "id": "ytb-gpui 0.18.2",
+                            "deps": [
+                                {"pkg": "gpui 0.3.0", "dep_kinds": [{"kind": None}]},
+                                {"pkg": "gpui_platform 0.3.0", "dep_kinds": [{"kind": None}]},
+                            ],
+                        },
+                        {
+                            "id": "ytb-player 0.18.2",
                             "deps": [
                                 {"pkg": "ffmpeg-next 9.1.0", "dep_kinds": [{"kind": None}]},
                             ],
@@ -626,27 +768,57 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
                 output_dir=out_dir,
                 metadata_json=meta_path,
             )
+            self.assertEqual(len(written), 7)
             self.assertEqual(
                 [p.name for p in written],
                 list(prepare_windows_licenses.EXPECTED_LICENSE_FILES),
+            )
+            self.assertEqual(
+                (out_dir / "Apache-2.0.txt").read_text(encoding="utf-8"),
+                apache_stub,
             )
             notice = (out_dir / "FFMPEG-NOTICE.txt").read_text(encoding="utf-8")
             self.assertIn("autobuild-2026-12-02-15-56", notice)
             self.assertIn("avcodec-63.dll", notice)
             self.assertIn("GPL-3.0.txt", notice)
             tp = (out_dir / "THIRD-PARTY-LICENSES.txt").read_text(encoding="utf-8")
-            self.assertIn("- ytb-core 0.15.1 | MIT", tp)
+            notes_sec = tp.split("License Texts and Attribution Notes", 1)[1].split(
+                "Workspace Packages", 1
+            )[0]
+            self.assertIn("Apache-2.0.txt", notes_sec)
+            self.assertIn("Copyright 2022 - 2025 Zed Industries, Inc.", notes_sec)
+            self.assertIn("gpui / gpui_platform", notes_sec)
+            self.assertIn("NOTICE", notes_sec)
+            ws_sec = tp.split("Workspace Packages", 1)[1].split(
+                "Direct External Dependencies", 1
+            )[0]
+            self.assertIn("- ytb-core 0.18.2 | MIT", ws_sec)
+            self.assertIn("- ytb-gpui 0.18.2 | MIT", ws_sec)
             self.assertNotIn("| None", tp)
             self.assertIn("ring 0.17.14 | SEE LICENSE IN LICENSE", tp)
             self.assertNotIn("C:\\Users\\builder", tp)
             direct_sec = tp.split("Direct External Dependencies", 1)[1].split(
                 "All Resolved Third-Party Rust Crates", 1
             )[0]
+            self.assertIn("gpui 0.3.0 | Apache-2.0", direct_sec)
+            self.assertIn("gpui_platform 0.3.0 | Apache-2.0", direct_sec)
             self.assertIn("ffmpeg-next 9.1.0", direct_sec)
             self.assertIn("windows 0.61.3", direct_sec)
             self.assertNotIn("windows 0.62.2", direct_sec)
             all_sec = tp.split("All Resolved Third-Party Rust Crates", 1)[1]
+            self.assertIn("gpui 0.3.0 | Apache-2.0", all_sec)
             self.assertIn("windows 0.62.2", all_sec)
+
+            # Apache-2.0.txt が不正な条文の場合は拒否する
+            _write_text(repo / "installer/licenses/Apache-2.0.txt", "Not an Apache 2.0 text\n")
+            with self.assertRaises(RuntimeError):
+                prepare_windows_licenses.prepare_licenses(repo, ffmpeg, out_dir, meta_path)
+
+            # Apache-2.0.txt が欠落している場合は拒否する
+            (repo / "installer/licenses/Apache-2.0.txt").unlink()
+            with self.assertRaises(RuntimeError):
+                prepare_windows_licenses.prepare_licenses(repo, ffmpeg, out_dir, meta_path)
+            _write_text(repo / "installer/licenses/Apache-2.0.txt", apache_stub)
 
             # GPL 有効マニフェストは拒否する
             bad_manifest = dict(manifest, configuration="--enable-shared --enable-gpl")

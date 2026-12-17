@@ -93,6 +93,7 @@ impl ShellView {
                 match res {
                     Ok(Ok(page)) => {
                         if view.library.apply_history_initial(req, page) {
+                            view.cancel_autoscroll(cx);
                             if should_close_context_menu_on_library_reload(
                                 view.context_menu.target(),
                                 view.library.session.active_tab == LibraryTab::History,

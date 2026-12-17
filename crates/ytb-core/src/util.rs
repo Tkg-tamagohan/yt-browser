@@ -2,6 +2,7 @@
 
 pub mod http;
 pub mod perf;
+pub mod shorts_cache;
 
 use std::sync::{Mutex, MutexGuard};
 
@@ -114,7 +115,7 @@ pub fn iso8601_ms(s: &str) -> Option<i64> {
     }
     match b.get(i) {
         None => {}
-        Some(&b'Z') => {
+        Some(&b'Z' | &b'z') => {
             if i + 1 != b.len() {
                 return None;
             }

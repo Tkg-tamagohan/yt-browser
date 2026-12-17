@@ -15,6 +15,7 @@ use std::rc::Rc;
 use gpui::{div, prelude::*, px, AnyElement, App, SharedString, Window};
 use ytb_core::model::{PlaylistEntry, VideoRef};
 
+use crate::components::scrollbar::AutoScrollBind;
 use crate::components::video_actions::compact_action_chip;
 use crate::components::video_row::ActionsPlacement;
 use crate::i18n::{t, Language};
@@ -221,6 +222,7 @@ pub struct LibraryPlaylistCallbacks {
     pub on_sort_by_published: LibraryClickCb,
     pub on_reverse_items: LibraryClickCb,
     pub on_load_more_items: LibraryClickCb,
+    pub playlists_list_autoscroll: Option<AutoScrollBind>,
 }
 
 /// 動画行ごとのコールバック束（履歴・お気に入り・あとで見る・横断検索で共用）。
@@ -243,6 +245,7 @@ pub struct LibraryPageCallbacks {
     pub on_select_tab: LibraryTabCb,
     pub on_history_load_more: LibraryClickCb,
     pub on_stats_reload: LibraryClickCb,
+    pub stats_autoscroll: Option<AutoScrollBind>,
     pub playlist: LibraryPlaylistCallbacks,
 }
 
@@ -260,6 +263,7 @@ pub fn render_library_page(
     theme: Theme,
     lang: Language,
     callbacks: LibraryPageCallbacks,
+    cx: &mut App,
 ) -> AnyElement {
     // 6 タブバー（旧仕様準拠: 下線区切り・枠なし・アクティブ時は上角丸背景＋直線アンダーライン）
     let mut tab_bar = div()
@@ -282,7 +286,6 @@ pub fn render_library_page(
                 .py_2()
                 .text_sm()
                 .whitespace_nowrap()
-                .cursor_pointer()
                 .when(active, |el| {
                     el.rounded_t_md()
                         .bg(theme.bg_hover)
@@ -293,6 +296,7 @@ pub fn render_library_page(
                     el.text_color(theme.fg_muted)
                         .hover(move |s| s.text_color(theme.fg))
                 })
+                .active(move |s| s.bg(theme.bg_active))
                 .on_click(move |_, win, cx| on_tab(tab, win, cx))
                 .child(t(lang, tab.label_key()).to_string())
                 .when(active, |el| {
@@ -403,6 +407,7 @@ pub fn render_library_page(
             theme,
             lang,
             callbacks.playlist,
+            cx,
         ),
         LibraryTab::WatchLater => {
             if let Some(list_el) = list_element {
@@ -470,11 +475,13 @@ pub fn render_library_page(
                 .into_any_element()
         }
         LibraryTab::Stats => stats::render_library_stats_body(
-            &state.session,
+            state,
             stats_narrow,
             theme,
             lang,
             callbacks.on_stats_reload,
+            callbacks.stats_autoscroll,
+            cx,
         ),
     };
 

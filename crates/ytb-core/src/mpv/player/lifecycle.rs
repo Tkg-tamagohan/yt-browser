@@ -1,8 +1,9 @@
 //! `MpvPlayer` のライフサイクル管理（起動・初期監視登録・自動再起動・終了回収）。
+use super::guarded_state::GuardedPlayerState;
 use super::state::{ArmedQueue, FullscreenTrackState, LoadRetryState, SponsorState};
 use super::{observed_properties_for_backend, EventPumpFn, LoadMeasureKind, MpvPlayer, QUIT_GRACE};
 use crate::model::{PlayStatus, PlayerState};
-use crate::mpv::error_diag::YtdlErrorBuffer;
+use crate::mpv::error_diag::{RuntimeErrorLogBuffer, YtdlErrorBuffer};
 use crate::mpv::player_args::{
     log_file_path, mpv_args, parse_sid, prepare_mpv_log_file, SpawnOptions,
 };
@@ -100,7 +101,8 @@ impl MpvPlayer {
         prefetch_resolver_override: Option<PrefetchResolverHook>,
     ) -> Result<Arc<Self>, MpvError> {
         let socket_path = ipc_endpoint(socket_dir, instance_id);
-        // 同名ソケットが残っていれば掃除する（前回プロセスの残骸対策）
+        // 同名ソケットが残っていれば掃除する（前回プロセスの残骸対策、Unix のみ）
+        #[cfg(unix)]
         let _ = tokio::fs::remove_file(&socket_path).await;
 
         let log_file = log_file_path(&opts, instance_id, 1);
@@ -152,11 +154,12 @@ impl MpvPlayer {
             file_loaded_tx,
             load_retry: Mutex::new(LoadRetryState::default()),
             ytdl_errors: Mutex::new(YtdlErrorBuffer::default()),
+            runtime_errors: Mutex::new(RuntimeErrorLogBuffer::default()),
             ytdl_signal_tx,
             ytdl_verbose_enabled: AtomicBool::new(false),
             load_gen: AtomicU64::new(0),
             respawn_op: tokio::sync::Mutex::new(()),
-            state: Mutex::new(PlayerState {
+            state: GuardedPlayerState::new(PlayerState {
                 instance_id,
                 video_id: opts.video_id.clone(),
                 pause: false,
@@ -173,7 +176,7 @@ impl MpvPlayer {
                 // 起動直後は mpv 既定。監視経由で実値へ追従する
                 audio_device: "auto".to_string(),
                 // 字幕は再生開始時は既定オフ（--sid=no）。監視経由で実値へ追従する（Issue #428）
-                sub_tracks: Vec::new(),
+                sub_tracks: Arc::from([]),
                 sid: "no".to_string(),
                 is_live: false,
             }),
@@ -280,6 +283,7 @@ impl MpvPlayer {
             let _ = child.kill().await;
             let _ = child.wait().await;
         }
+        #[cfg(unix)]
         let _ = tokio::fs::remove_file(&self.socket_path).await;
 
         let generation = self.spawn_gen.fetch_add(1, Ordering::Relaxed) + 1;
@@ -318,6 +322,7 @@ impl MpvPlayer {
         // file-loaded へ達する前に wedge しても「回復済み」と誤判定されて
         // 再起動カウンタが毎回リセットされるため、ここで消す
         self.terminal.reset();
+        lock(&self.runtime_errors).clear();
         self.current_file_loaded.store(false, Ordering::Release);
         self.eof_reached.store(false, Ordering::Release);
         *lock(&self.applied_ytdl_format) = opts.ytdl_format.clone();
@@ -330,13 +335,13 @@ impl MpvPlayer {
         *lock(&self.last_healthy) = None;
         self.reset_sponsor_state();
         *lock(&self.video_aspect) = None;
-        {
-            let mut st = lock(&self.state);
+        self.mutate_state(|st| {
+            let changed = st.state != PlayStatus::Idle || st.pause;
             st.state = PlayStatus::Idle;
             st.pause = false;
             // position は保持する（再ロードの開始位置とカード表示の連続性のため）
-        }
-        self.notify_state_dirty();
+            ((), changed)
+        });
 
         let url = format!("https://www.youtube.com/watch?v={}", self.video_id());
         let options = json!({ "start": format!("{}", snap.position) });
@@ -375,7 +380,187 @@ impl MpvPlayer {
             }
         }
         drop(child);
+        #[cfg(unix)]
         let _ = tokio::fs::remove_file(&self.socket_path).await;
+    }
+
+    /// 指定動画を再生中なら `(再生位置秒, 一時停止フラグ)` を同一ロック下で返す。
+    pub(crate) fn position_and_paused_if_video(&self, video_id: &str) -> Option<(f64, bool)> {
+        self.state
+            .read(|st| (st.video_id == video_id).then_some((st.position, st.pause)))
+    }
+
+    /// テスト用: 再生状態（動画 ID・位置・一時停止）を更新し、`state_dirty` を通知する。
+    #[cfg(test)]
+    pub(crate) fn set_test_playback_state(&self, video_id: &str, position: f64, pause: bool) {
+        self.mutate_state(|st| {
+            let changed = st.video_id != video_id
+                || st.position.to_bits() != position.to_bits()
+                || st.pause != pause;
+            st.video_id = video_id.to_string();
+            st.position = position;
+            st.pause = pause;
+            ((), changed)
+        });
+    }
+
+    /// テスト用: チャットリプレイ同期テスト向けの軽量 `MpvPlayer` を構築する。
+    #[cfg(test)]
+    pub(crate) async fn new_for_replay_test(
+        instance_id: u32,
+        video_id: &str,
+        position: f64,
+        pause: bool,
+    ) -> Arc<Self> {
+        let (ev_tx, _ev_rx) = mpsc::channel(8);
+        #[cfg(windows)]
+        let ipc = {
+            use std::sync::atomic::AtomicU32 as TestSeq;
+            use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
+            static SEQ: TestSeq = TestSeq::new(0);
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let pipe = PathBuf::from(format!(
+                r"\\.\pipe\yt-browser-replay-test-{}-{instance_id}-{seq}",
+                std::process::id()
+            ));
+            let server = ServerOptions::new().create(&pipe).expect("test pipe");
+            let client = ClientOptions::new().open(&pipe).expect("test pipe client");
+            tokio::spawn(async move {
+                let _ = server.connect().await;
+                let (mut r, _w) = tokio::io::split(server);
+                let _ = tokio::io::copy(&mut r, &mut tokio::io::sink()).await;
+            });
+            IpcClient::from_stream(client, ev_tx)
+        };
+        #[cfg(unix)]
+        let ipc = {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let sock = dir.path().join(format!("replay-test-{instance_id}.sock"));
+            let listener = tokio::net::UnixListener::bind(&sock).expect("unix listener");
+            let stream = tokio::net::UnixStream::connect(&sock)
+                .await
+                .expect("unix client");
+            tokio::spawn(async move {
+                let _keep_dir = dir;
+                if let Ok((s, _)) = listener.accept().await {
+                    let (mut r, _w) = s.into_split();
+                    let _ = tokio::io::copy(&mut r, &mut tokio::io::sink()).await;
+                }
+            });
+            IpcClient::from_stream(stream, ev_tx)
+        };
+
+        let mut dummy = if cfg!(windows) {
+            let mut c = tokio::process::Command::new("cmd");
+            c.args(["/C", "exit", "0"]);
+            c
+        } else {
+            tokio::process::Command::new("true")
+        };
+        let child = dummy
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("dummy child spawn");
+        let (ended_tx, _) = broadcast::channel(8);
+        let (ytdl_signal_tx, _) = watch::channel(0u64);
+        let (file_loaded_tx, _) = watch::channel(0u64);
+        let default_fmt = DEFAULT_YTDL_FORMAT.to_string();
+        let prefetch = PrefetchController::new(
+            PlayerBackend::Mpv,
+            None,
+            default_fmt.clone(),
+            None,
+            30_000,
+            Some("yt-dlp".to_string()),
+            None,
+        );
+        let opts = SpawnOptions {
+            backend: PlayerBackend::Mpv,
+            worker_program: PathBuf::from("dummy"),
+            video_id: video_id.to_string(),
+            start_sec: position,
+            ytdl_format: default_fmt.clone(),
+            ytdlp_path: Some("yt-dlp".to_string()),
+            po_token: None,
+            wheel_script: None,
+            wheel_volume_delta: None,
+            window_geometry: DEFAULT_PIP_GEOMETRY.to_string(),
+            tone_mapping: None,
+            hdr_compute_peak: None,
+            extra_args: None,
+            screen: None,
+            network_timeout_ms: 30_000,
+            hwdec: "auto-safe".to_string(),
+            demuxer_max_bytes: None,
+            demuxer_max_back_bytes: None,
+            log_dir: None,
+            initial_speed: 1.0,
+            initial_volume: 100.0,
+        };
+        Arc::new(Self {
+            instance_id,
+            ipc: RwLock::new(ipc),
+            pump: tokio::sync::Mutex::new(None),
+            event_pump_fn: super::event_pump_boxed,
+            child: tokio::sync::Mutex::new(child),
+            socket_path: PathBuf::from("dummy-replay-test-sock"),
+            spawn_opts: Mutex::new(opts),
+            spawn_gen: AtomicU32::new(1),
+            restarts: AtomicU32::new(0),
+            last_healthy: Mutex::new(None),
+            loading_since: Mutex::new(None),
+            play_requested_at: Mutex::new(None),
+            file_loaded_tx,
+            load_retry: Mutex::new(LoadRetryState::default()),
+            ytdl_errors: Mutex::new(YtdlErrorBuffer::default()),
+            runtime_errors: Mutex::new(RuntimeErrorLogBuffer::default()),
+            ytdl_signal_tx,
+            ytdl_verbose_enabled: AtomicBool::new(false),
+            load_gen: AtomicU64::new(0),
+            respawn_op: tokio::sync::Mutex::new(()),
+            state: GuardedPlayerState::new(PlayerState {
+                instance_id,
+                video_id: video_id.to_string(),
+                pause,
+                position,
+                duration: 600.0,
+                fps: 30.0,
+                state: if pause {
+                    PlayStatus::Paused
+                } else {
+                    PlayStatus::Playing
+                },
+                volume: 100.0,
+                mute: false,
+                speed: 1.0,
+                media_title: String::new(),
+                format: default_fmt.clone(),
+                audio_device: "auto".to_string(),
+                sub_tracks: Arc::from([]),
+                sid: "no".to_string(),
+                is_live: false,
+            }),
+            state_dirty: Arc::new(tokio::sync::Notify::new()),
+            ended_tx,
+            terminal: TerminalTracker::default(),
+            events: Arc::new(crate::ports::NoopEventSink),
+            sponsor: Mutex::new(SponsorState::default()),
+            fs_track: Mutex::new(FullscreenTrackState::default()),
+            video_aspect: Mutex::new(None),
+            tile_op: tokio::sync::Mutex::new(()),
+            sponsor_gen: AtomicU64::new(0),
+            video_switch_op: tokio::sync::Mutex::new(()),
+            armed: Mutex::new(ArmedQueue::default()),
+            backend: PlayerBackend::Mpv,
+            explicit_format: Mutex::new(None),
+            applied_ytdl_format: Mutex::new(default_fmt),
+            applied_po_token: Mutex::new(None),
+            current_file_loaded: AtomicBool::new(false),
+            eof_reached: AtomicBool::new(false),
+            prefetch,
+            has_wheel_script: false,
+        })
     }
 
     /// 結合テスト用: 既存の `IpcClient` + `event_pump` に接続された `MpvPlayer` を構築する。
@@ -451,11 +636,12 @@ impl MpvPlayer {
             file_loaded_tx,
             load_retry: Mutex::new(LoadRetryState::default()),
             ytdl_errors: Mutex::new(YtdlErrorBuffer::default()),
+            runtime_errors: Mutex::new(RuntimeErrorLogBuffer::default()),
             ytdl_signal_tx,
             ytdl_verbose_enabled: AtomicBool::new(false),
             load_gen: AtomicU64::new(0),
             respawn_op: tokio::sync::Mutex::new(()),
-            state: Mutex::new(PlayerState {
+            state: GuardedPlayerState::new(PlayerState {
                 instance_id: 1,
                 video_id: "VID_A".to_string(),
                 pause: false,
@@ -469,7 +655,7 @@ impl MpvPlayer {
                 media_title: String::new(),
                 format: default_fmt.clone(),
                 audio_device: "auto".to_string(),
-                sub_tracks: Vec::new(),
+                sub_tracks: Arc::from([]),
                 sid: "no".to_string(),
                 is_live: false,
             }),

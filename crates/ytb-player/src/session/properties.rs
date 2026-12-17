@@ -12,8 +12,8 @@ use crate::window::{parse_geometry, WindowPropertyValue};
 use crate::ytdl::YtdlDiagnostic;
 
 use super::{
-    fallback_position, outcome, paused_for_cache, CommandOutcome, PlayerSession, SessionCore,
-    SessionEvent, SidSelection,
+    fallback_position, outcome, paused_for_cache, take_changed_time_pos_locked, CommandOutcome,
+    PlayerSession, SessionCore, SessionEvent, SidSelection,
 };
 
 macro_rules! define_observable_properties {
@@ -305,6 +305,48 @@ impl PlayerSession {
         self.emit_events(events);
     }
 
+    /// 再生途中エラー診断行を `prefix: "ytb_player"`, `level: "error"` の `log-message` イベントへ変換する。
+    pub(super) fn runtime_error_log_events(&self, lines: &[String]) -> Vec<SessionEvent> {
+        if lines.is_empty() {
+            return Vec::new();
+        }
+        let subscriptions = self
+            .core
+            .lock()
+            .expect("session core poisoned")
+            .log_levels
+            .clone();
+        let Some(error_rank) = log_level_rank("error") else {
+            return Vec::new();
+        };
+        let mut events = Vec::new();
+        for (client_id, minimum_level) in subscriptions {
+            let Some(minimum_rank) = log_level_rank(&minimum_level) else {
+                continue;
+            };
+            if error_rank > minimum_rank {
+                continue;
+            }
+            for line in lines {
+                let text = if line.ends_with('\n') {
+                    line.clone()
+                } else {
+                    format!("{line}\n")
+                };
+                events.push(SessionEvent::Targeted {
+                    client_id,
+                    value: serde_json::json!({
+                        "event": "log-message",
+                        "prefix": "ytb_player",
+                        "level": "error",
+                        "text": text,
+                    }),
+                });
+            }
+        }
+        events
+    }
+
     pub(super) fn set_property(
         self: &Arc<Self>,
         property: &str,
@@ -314,24 +356,34 @@ impl PlayerSession {
         let Some(observable) = ObservableProperty::from_name(property) else {
             return outcome(CommandResponse::property_unavailable(request_id));
         };
+        let mut transitioned_to_paused = false;
         let valid = match observable {
             ObservableProperty::Pause => value.as_bool().map(|pause| {
-                let (playback, video) = {
+                let (playback, video, became_paused) = {
                     let mut core = self.core.lock().expect("session core poisoned");
-                    if pause && !core.pause {
+                    let became_paused = pause && !core.pause;
+                    if became_paused {
                         core.fallback_base = fallback_position(&core);
                     }
                     if !pause && core.pause {
                         core.fallback_started = Instant::now();
                     }
+                    if pause != core.pause {
+                        if let Some(progress) = core.stream_retry_recovery.as_mut() {
+                            progress.pause_tracking();
+                        }
+                    }
                     core.pause = pause;
+                    core.last_time_pos_emitted_at = None;
                     (
                         core.playback.clone(),
                         (!pause)
                             .then(|| core.video.as_ref().map(|v| v.shared()))
                             .flatten(),
+                        became_paused,
                     )
                 };
+                transitioned_to_paused = became_paused;
                 if let Some(video_shared) = video {
                     video_shared.set_frame_cache_enabled(false);
                     video_shared.clear_frame_cache();
@@ -474,16 +526,28 @@ impl PlayerSession {
         let notify_value = observable.read_value(self).unwrap_or(value);
         let mut events = self.observer_events(observable, notify_value);
         if observable == ObservableProperty::Pause {
-            let cache_update = {
+            let (cache_update, time_pos_update) = {
                 let mut core = self.core.lock().expect("session core poisoned");
                 let cache_paused = paused_for_cache(&core);
-                if cache_paused != core.paused_for_cache {
+                self.window_link.set_session_paused_for_cache(cache_paused);
+                let cache_update = if cache_paused != core.paused_for_cache {
                     core.paused_for_cache = cache_paused;
                     Some(Value::Bool(cache_paused))
                 } else {
                     None
-                }
+                };
+                let time_pos_update = if transitioned_to_paused {
+                    take_changed_time_pos_locked(&mut core)
+                } else {
+                    None
+                };
+                (cache_update, time_pos_update)
             };
+            if let Some(position) = time_pos_update {
+                events.extend(
+                    self.observer_events(ObservableProperty::TimePos, serde_json::json!(position)),
+                );
+            }
             if let Some(value) = cache_update {
                 events.extend(self.observer_events(ObservableProperty::PausedForCache, value));
             }

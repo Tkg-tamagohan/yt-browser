@@ -1,5 +1,6 @@
 //! mpv 起動・IPC 接続確立の下請け。エンドポイント解決・ソケット待機・
 //! 失敗時の掃除・`loadfile ... replace` 送信をまとめる。
+use super::ipc::IpcStream;
 use super::{
     socket_timeout_error_for, spawn_error_for, IpcClient, IpcError, IpcEvent, MpvError,
     PlayerBackend,
@@ -28,26 +29,22 @@ pub(crate) async fn launch(
     mpv_cmd.creation_flags(crate::util::CREATE_NO_WINDOW);
     let mut child = mpv_cmd.spawn().map_err(|e| spawn_error_for(backend, e))?;
 
-    if let Err(e) = wait_for_socket(socket_path, &mut child, backend).await {
-        cleanup_failed_spawn(&mut child, socket_path).await;
-        return Err(e);
-    }
-
-    let (ev_tx, ev_rx) = mpsc::channel(256);
-    let ipc = match IpcClient::connect(socket_path, ev_tx).await {
-        Ok(ipc) => ipc,
+    let stream = match wait_for_socket(socket_path, &mut child, backend).await {
+        Ok(stream) => stream,
         Err(e) => {
             cleanup_failed_spawn(&mut child, socket_path).await;
-            return Err(e.into());
+            return Err(e);
         }
     };
+
+    let (ev_tx, ev_rx) = mpsc::channel(256);
+    let ipc = IpcClient::from_stream(stream, ev_tx);
     let socket_ready_ms = perf_start.map(|t| t.elapsed().as_secs_f64() * 1000.0);
 
-    if let Err(e) = observe_properties(&ipc, observed).await {
+    if let Err(e) = observe_properties_and_configure_logging(&ipc, observed).await {
         cleanup_failed_spawn(&mut child, socket_path).await;
         return Err(MpvError::Ipc(e));
     }
-    configure_ytdl_logging(&ipc).await;
     if let Some(t) = perf_start {
         let observe_done_ms = t.elapsed().as_secs_f64() * 1000.0;
         crate::util::perf::log_mpv_launch(socket_ready_ms.unwrap_or(0.0), observe_done_ms);
@@ -55,7 +52,36 @@ pub(crate) async fn launch(
     Ok((child, ipc, ev_rx))
 }
 
+/// 必須の `observe_property` 群と非必須の `request_log_messages("error")` を
+/// 1 回の `command_batch` で一括送信する（SPAWN-02・仕様決定 EA 維持）。
+/// `observe_property` に 1 件でも失敗があれば `Err` を返し、
+/// 末尾の `request_log_messages` 失敗のみ警告ログを残して続行する。
+pub(crate) async fn observe_properties_and_configure_logging(
+    ipc: &IpcClient,
+    observed: &[(u64, &str)],
+) -> Result<(), IpcError> {
+    let mut commands: Vec<Vec<serde_json::Value>> = Vec::with_capacity(observed.len() + 1);
+    for (id, name) in observed {
+        commands.push(vec![json!("observe_property"), json!(id), json!(name)]);
+    }
+    commands.push(vec![json!("request_log_messages"), json!("error")]);
+
+    let mut results = ipc.command_batch(commands).await?;
+    let log_res = results.pop();
+    for res in results {
+        res?;
+    }
+    if let Some(Err(e)) = log_res {
+        tracing::warn!(
+            error = %e,
+            "mpv request_log_messages の設定に失敗（診断ログなしで続行）"
+        );
+    }
+    Ok(())
+}
+
 /// 必須の `observe_property` 群を 1 バッチで送信し、1 件でも失敗があればエラーを返す。
+#[cfg(test)]
 pub(crate) async fn observe_properties(
     ipc: &IpcClient,
     observed: &[(u64, &str)],
@@ -77,6 +103,7 @@ pub(crate) async fn observe_properties(
 /// （古い mpv や非対応環境でも起動自体は止めない退避動作）。
 /// `ytdl-raw-options` への `verbose=` 追加は通常起動のオーバーヘッドを避けるため、
 /// 初回リトライ時に `enable_ytdl_verbose_once` で遅延付与する（#238）。
+#[cfg(test)]
 pub(crate) async fn configure_ytdl_logging(ipc: &IpcClient) {
     if let Err(e) = ipc
         .command(vec![json!("request_log_messages"), json!("error")])
@@ -115,10 +142,10 @@ pub(crate) async fn enable_ytdl_verbose_once(enabled: &AtomicBool, ipc: &IpcClie
 
 /// mpv プロセスが IPC ソケットを作るまでの待ち時間。
 const SOCKET_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
-/// ソケット出現の初期ポーリング間隔（5ms → 10ms → 20ms → 上限 50ms）。
-const SOCKET_POLL_INITIAL: Duration = Duration::from_millis(5);
+/// ソケット出現の初期ポーリング間隔（2ms → 4ms → 8ms → 上限 12ms）。
+const SOCKET_POLL_INITIAL: Duration = Duration::from_millis(2);
 /// ソケット出現ポーリング間隔の上限。
-const SOCKET_POLL_MAX: Duration = Duration::from_millis(50);
+const SOCKET_POLL_MAX: Duration = Duration::from_millis(12);
 
 fn next_socket_backoff(current: Duration) -> Duration {
     (current * 2).min(SOCKET_POLL_MAX)
@@ -174,20 +201,29 @@ pub(crate) fn ipc_endpoint(_socket_dir: &Path, instance_id: u32) -> PathBuf {
     ))
 }
 
-/// mpv の IPC ソケット出現を待つ。プロセスが早期終了した場合はタイムアウトではなく
-/// 起動失敗として扱えるよう、子プロセスの終了も併せて監視する。
-/// ポーリング間隔は 5ms → 10ms → 20ms → 上限 50ms の段階バックオフとする（全体上限 5 秒）。
+/// mpv の IPC ソケット出現を待ち、接続済み `UnixStream` をそのまま返す。
+/// プロセスが早期終了した場合はタイムアウトではなく起動失敗として扱えるよう、
+/// 子プロセスの終了も併せて監視する。
+/// ポーリング間隔は 2ms → 4ms → 8ms → 上限 12ms の段階バックオフとする（全体上限 5 秒）。
 #[cfg(unix)]
 pub(crate) async fn wait_for_socket(
     socket_path: &Path,
     child: &mut tokio::process::Child,
     backend: PlayerBackend,
-) -> Result<(), MpvError> {
+) -> Result<IpcStream, MpvError> {
+    use std::io::ErrorKind;
+
     let deadline = Instant::now() + SOCKET_WAIT_TIMEOUT;
     let mut backoff = SOCKET_POLL_INITIAL;
     loop {
-        if socket_path.exists() {
-            return Ok(());
+        match tokio::net::UnixStream::connect(socket_path).await {
+            Ok(stream) => return Ok(stream),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::NotFound | ErrorKind::ConnectionRefused | ErrorKind::WouldBlock
+                ) => {}
+            Err(e) => return Err(MpvError::Ipc(IpcError::Io(e))),
         }
         if let Some(status) = child.try_wait().ok().flatten() {
             return Err(spawn_error_for(
@@ -208,16 +244,16 @@ pub(crate) async fn wait_for_socket(
 }
 
 /// Windows 版の待機。名前付きパイプは `Path::exists` で確実に検出できないため、
-/// 実際に接続を試みて成否で判断する（成功分は即 drop。mpv は複数クライアントを
-/// 受け付けるので実接続の妨げにならない）。`ERROR_FILE_NOT_FOUND` (2) および
-/// `ERROR_PIPE_BUSY` (231) を段階バックオフ（5ms → 10ms → 20ms → 上限 50ms）で
+/// 実際に接続を試み、成功した `NamedPipeClient` を破棄せずそのまま返して
+/// `IpcClient::from_stream` へ引き渡す。`ERROR_FILE_NOT_FOUND` (2) および
+/// `ERROR_PIPE_BUSY` (231) を段階バックオフ（2ms → 4ms → 8ms → 上限 12ms）で
 /// リトライし、全体上限 5 秒で打ち切る。
 #[cfg(windows)]
 pub(crate) async fn wait_for_socket(
     socket_path: &Path,
     child: &mut tokio::process::Child,
     backend: PlayerBackend,
-) -> Result<(), MpvError> {
+) -> Result<IpcStream, MpvError> {
     use tokio::net::windows::named_pipe::ClientOptions;
     const ERROR_FILE_NOT_FOUND: i32 = 2;
     const ERROR_PIPE_BUSY: i32 = 231;
@@ -226,7 +262,7 @@ pub(crate) async fn wait_for_socket(
     let mut backoff = SOCKET_POLL_INITIAL;
     loop {
         match ClientOptions::new().open(socket_path) {
-            Ok(_) => return Ok(()),
+            Ok(pipe) => return Ok(pipe),
             Err(e)
                 if matches!(
                     e.raw_os_error(),
@@ -250,11 +286,14 @@ pub(crate) async fn wait_for_socket(
     }
 }
 
-/// 起動途中で失敗した mpv を掃除する。kill で確実に回収し、ソケット残骸を消す。
+/// 起動途中で失敗した mpv を掃除する。kill で確実に回収し、Unix ではソケット残骸を消す。
 pub(crate) async fn cleanup_failed_spawn(child: &mut tokio::process::Child, socket_path: &Path) {
     let _ = child.kill().await;
     let _ = child.wait().await;
+    #[cfg(unix)]
     let _ = tokio::fs::remove_file(socket_path).await;
+    #[cfg(not(unix))]
+    let _ = socket_path;
 }
 
 #[cfg(test)]
@@ -262,21 +301,20 @@ mod tests {
     use super::{next_socket_backoff, SOCKET_POLL_INITIAL, SOCKET_POLL_MAX};
     use std::time::Duration;
 
-    /// SPAWN-01: ソケット待機の段階バックオフが 5ms → 10ms → 20ms → 40ms → 上限 50ms で推移する。
+    /// SPAWN-01: ソケット待機の段階バックオフが 2ms → 4ms → 8ms → 上限 12ms で推移する。
     #[test]
-    fn socket_backoff_steps_and_caps_at_50ms() {
+    fn socket_backoff_steps_and_caps_at_12ms() {
         let mut d = SOCKET_POLL_INITIAL;
-        assert_eq!(d, Duration::from_millis(5));
+        assert_eq!(d, Duration::from_millis(2));
         d = next_socket_backoff(d);
-        assert_eq!(d, Duration::from_millis(10));
+        assert_eq!(d, Duration::from_millis(4));
         d = next_socket_backoff(d);
-        assert_eq!(d, Duration::from_millis(20));
-        d = next_socket_backoff(d);
-        assert_eq!(d, Duration::from_millis(40));
+        assert_eq!(d, Duration::from_millis(8));
         d = next_socket_backoff(d);
         assert_eq!(d, SOCKET_POLL_MAX);
+        assert_eq!(d, Duration::from_millis(12));
         d = next_socket_backoff(d);
-        assert_eq!(d, Duration::from_millis(50));
+        assert_eq!(d, Duration::from_millis(12));
     }
 
     /// IPC 疑似サーバが UnixListener 前提のため Unix のみ。
@@ -442,6 +480,7 @@ mod tests {
     mod win_ipc_tests {
         use crate::mpv::spawn::{
             configure_ytdl_logging, enable_ytdl_verbose_once, observe_properties,
+            observe_properties_and_configure_logging,
         };
         use crate::mpv::{IpcClient, IpcError};
         use crate::util::lock;
@@ -554,6 +593,41 @@ mod tests {
                     "verbose="
                 ])]
             );
+        }
+
+        /// CORE-OPT-09A: `observe_properties_and_configure_logging` は 1 バッチで送信し、
+        /// `request_log_messages` 失敗は警告ログのみで続行し、`observe_property` 失敗は Err を返す。
+        #[tokio::test]
+        async fn observe_and_log_messages_batch_tolerates_log_error_and_fails_on_observe_error() {
+            let pipe = test_pipe_path();
+            let (handle, received) =
+                spawn_fake_pipe_mpv(&pipe, &["success", "success", "property unavailable"]).await;
+            let (tx, _rx) = mpsc::channel(8);
+            let client = IpcClient::connect(&pipe, tx).await.unwrap();
+            observe_properties_and_configure_logging(&client, &[(1, "pause"), (2, "volume")])
+                .await
+                .unwrap();
+            handle.await.unwrap();
+            assert_eq!(
+                *lock(&received),
+                vec![
+                    json!(["observe_property", 1, "pause"]),
+                    json!(["observe_property", 2, "volume"]),
+                    json!(["request_log_messages", "error"]),
+                ]
+            );
+
+            let pipe2 = test_pipe_path();
+            let (handle2, _received2) =
+                spawn_fake_pipe_mpv(&pipe2, &["success", "invalid parameter", "success"]).await;
+            let (tx2, _rx2) = mpsc::channel(8);
+            let client2 = IpcClient::connect(&pipe2, tx2).await.unwrap();
+            let err =
+                observe_properties_and_configure_logging(&client2, &[(1, "pause"), (2, "bad")])
+                    .await
+                    .unwrap_err();
+            handle2.await.unwrap();
+            assert!(matches!(err, IpcError::Mpv(ref m) if m == "invalid parameter"));
         }
     }
 }

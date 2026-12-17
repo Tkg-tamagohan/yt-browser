@@ -203,6 +203,9 @@ pub struct WindowPlaybackLink {
     seek_revision: AtomicU64,
     window_id: Mutex<Option<u64>>,
     window_mode: AtomicBool,
+    session_paused_for_cache: AtomicBool,
+    first_frame_pending: AtomicBool,
+    video_only_playback: AtomicBool,
     window_notifications: Mutex<Vec<(&'static str, WindowPropertyValue)>>,
     shutdown: AtomicBool,
     tone_mapping: Mutex<ToneMapping>,
@@ -235,6 +238,9 @@ impl WindowPlaybackLink {
             seek_revision: AtomicU64::new(0),
             window_id: Mutex::new(None),
             window_mode: AtomicBool::new(false),
+            session_paused_for_cache: AtomicBool::new(false),
+            first_frame_pending: AtomicBool::new(true),
+            video_only_playback: AtomicBool::new(false),
             window_notifications: Mutex::new(Vec::new()),
             shutdown: AtomicBool::new(false),
             tone_mapping: Mutex::new(ToneMapping::Clip),
@@ -264,6 +270,18 @@ impl WindowPlaybackLink {
             .lock()
             .expect("renderer ready state poisoned");
         *state = RendererReadyState::Unavailable;
+        self.renderer_ready.notify_all();
+    }
+
+    /// `wait_for_renderer` の待機スレッドを Mutex バリア経由で起床させる。
+    /// `active_load_cancel` や `shutdown` 設定直後に呼ぶことで 20ms ポーリングなしで
+    /// 即座に待機解除し、Lost-Wakeup を構造的に防ぐ。
+    pub fn notify_renderer_waiters(&self) {
+        let _state = self
+            .renderer_state
+            .lock()
+            .expect("renderer ready state poisoned");
+        drop(_state);
         self.renderer_ready.notify_all();
     }
 
@@ -301,16 +319,18 @@ impl WindowPlaybackLink {
             {
                 return None;
             }
-            let now = Instant::now();
-            if now >= deadline {
-                return None;
-            }
-            let wait_for = (deadline - now).min(Duration::from_millis(20));
-            let (next_state, _) = self
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            let (next_state, wait_result) = self
                 .renderer_ready
-                .wait_timeout(state, wait_for)
+                .wait_timeout(state, remaining)
                 .expect("renderer ready state poisoned");
             state = next_state;
+            if wait_result.timed_out() {
+                if let RendererReadyState::Ready(renderer) = &*state {
+                    return Some(Arc::clone(renderer));
+                }
+                return None;
+            }
         }
     }
 
@@ -359,11 +379,18 @@ impl WindowPlaybackLink {
             .expect("window session notify poisoned") = callback;
     }
 
+    /// セッション側の `paused-for-cache` 状態を共有し、キャッシュ復帰フレーム到着時にのみ
+    /// セッションを即時起床できるようにする。
+    pub fn set_session_paused_for_cache(&self, paused_for_cache: bool) {
+        self.session_paused_for_cache
+            .store(paused_for_cache, Ordering::Release);
+    }
+
     pub fn wake(&self) {
         self.notify_wake();
     }
 
-    fn notify_session(&self) {
+    pub(super) fn notify_session(&self) {
         if let Some(callback) = self
             .session_notify
             .lock()
@@ -389,7 +416,16 @@ impl WindowPlaybackLink {
     }
 
     pub(super) fn notify_frame_arrival(&self) {
-        self.notify_session();
+        // 定常再生中のフレーム到着では窓イベントループのみ起床させ、セッション側への
+        // 60Hz 起床を分離する。ただしキャッシュ復帰待ち・ヘッドレス映像のみ EOF 待機・
+        // ロード/シーク直後の初回フレーム到着時はセッションを即時起床させる。
+        let paused_for_cache = self.session_paused_for_cache.load(Ordering::Acquire);
+        let video_only_eof_wait =
+            !self.is_window_mode() && self.video_only_playback.load(Ordering::Acquire);
+        let first_frame_pending = self.first_frame_pending.swap(false, Ordering::AcqRel);
+        if paused_for_cache || video_only_eof_wait || first_frame_pending {
+            self.notify_session();
+        }
         let frame_cb = self
             .frame_wake_notify
             .lock()
@@ -484,6 +520,8 @@ impl WindowPlaybackLink {
         duration_seconds: f64,
         generation: u64,
     ) {
+        let has_video = video.is_some();
+        let has_audio = audio.is_some();
         let mut state = self.state.lock().expect("window playback state poisoned");
         if generation < state.generation {
             return;
@@ -493,12 +531,21 @@ impl WindowPlaybackLink {
         state.audio = audio;
         state.fallback_clock = Some((Instant::now(), start_seconds, false, duration_seconds, 1.0));
         drop(state);
+        self.video_only_playback
+            .store(has_video && !has_audio, Ordering::Release);
+        self.first_frame_pending.store(has_video, Ordering::Release);
         self.seek_revision.fetch_add(1, Ordering::AcqRel);
         if let Some(video) = self.playback().0 {
             let weak = Arc::downgrade(self);
             video.set_frame_arrival_notify(Some(Arc::new(move || {
                 if let Some(link) = weak.upgrade() {
                     link.notify_frame_arrival();
+                }
+            })));
+            let weak_state = Arc::downgrade(self);
+            video.set_session_state_notify(Some(Arc::new(move || {
+                if let Some(link) = weak_state.upgrade() {
+                    link.notify_session();
                 }
             })));
         }
@@ -514,7 +561,11 @@ impl WindowPlaybackLink {
             *instant = Instant::now();
             *base = clamp_media_seconds(seconds, *duration);
         }
+        let has_video = state.video.is_some();
         drop(state);
+        if has_video {
+            self.first_frame_pending.store(true, Ordering::Release);
+        }
         self.seek_revision.fetch_add(1, Ordering::AcqRel);
         self.notify_wake();
     }
@@ -628,6 +679,10 @@ impl WindowPlaybackLink {
         state.audio = None;
         state.fallback_clock = None;
         drop(state);
+        self.video_only_playback.store(false, Ordering::Release);
+        self.first_frame_pending.store(false, Ordering::Release);
+        self.session_paused_for_cache
+            .store(false, Ordering::Release);
         self.seek_revision.fetch_add(1, Ordering::AcqRel);
         self.notify_wake();
     }
@@ -914,6 +969,7 @@ impl WindowPlaybackLink {
 
     pub fn request_shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
+        self.notify_renderer_waiters();
         self.notify_wake();
         self.input_notify
             .lock()
@@ -937,5 +993,50 @@ fn clamp_media_seconds(seconds: f64, duration: f64) -> f64 {
 impl Default for WindowPlaybackLink {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod opt03_tests {
+    use super::*;
+    use std::thread;
+
+    #[test]
+    fn player_opt_03_wait_for_renderer_wakes_immediately_on_cancel_and_shutdown() {
+        // 1) active_load_cancel + notify_renderer_waiters() で 20ms ポーリングなしに即起床する
+        let link = Arc::new(WindowPlaybackLink::new());
+        link.set_window_mode(true);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let waiter_link = Arc::clone(&link);
+        let waiter_cancel = Arc::clone(&cancel);
+        let started = Instant::now();
+        let waiter = thread::spawn(move || {
+            waiter_link.wait_for_renderer(Duration::from_secs(5), Some(&waiter_cancel))
+        });
+        thread::sleep(Duration::from_millis(15));
+        cancel.store(true, Ordering::Release);
+        link.notify_renderer_waiters();
+        assert!(waiter.join().unwrap().is_none());
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "cancel + notify_renderer_waiters で即起床すること: {:?}",
+            started.elapsed()
+        );
+
+        // 2) request_shutdown() でも notify_renderer_waiters() 経由で即起床する
+        let link2 = Arc::new(WindowPlaybackLink::new());
+        link2.set_window_mode(true);
+        let waiter_link2 = Arc::clone(&link2);
+        let started2 = Instant::now();
+        let waiter2 =
+            thread::spawn(move || waiter_link2.wait_for_renderer(Duration::from_secs(5), None));
+        thread::sleep(Duration::from_millis(15));
+        link2.request_shutdown();
+        assert!(waiter2.join().unwrap().is_none());
+        assert!(
+            started2.elapsed() < Duration::from_millis(500),
+            "request_shutdown で即起床すること: {:?}",
+            started2.elapsed()
+        );
     }
 }

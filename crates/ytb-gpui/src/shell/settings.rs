@@ -5,16 +5,17 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use gpui::{Context, IntoElement, Window};
+use gpui::{Context, Focusable, IntoElement, Window};
 use ytb_core::mpv::MpvError;
 use ytb_core::workflow;
 
+use crate::components::scrollbar::ScrollTargetKey;
 use crate::components::toast::ToastKind;
 use crate::i18n::{t, t_fmt};
 use crate::logic::settings::{
     apply_committed_field, build_save_plan, can_edit_or_save_settings, effective_quality_format,
-    parse_settings_form_state, resolve_quality_to_apply, select_quality_apply_targets,
-    should_confirm_unsaved_leave, CommittedField, SETTING_KEYS,
+    parse_settings_form_state, reconcile_settings_diff_expanded, resolve_quality_to_apply,
+    select_quality_apply_targets, should_confirm_unsaved_leave, CommittedField, SETTING_KEYS,
 };
 use crate::logic::settings_mgmt::should_continue_settings_save;
 use crate::pages::settings::{render_settings_page, render_unsaved_leave_modal, SettingsCallbacks};
@@ -81,6 +82,7 @@ impl ShellView {
                         view.settings.ytapi_status = Some(ytapi_status);
                         view.settings.form = parsed.clone();
                         view.settings.saved_snapshot = parsed;
+                        view.settings.diff_expanded = false;
                         view.settings.sync_inputs_from_form(cx);
                         if !view.settings.saving
                             && !view.settings.mgmt.ops_busy.is_active()
@@ -140,6 +142,16 @@ impl ShellView {
         self.settings.initialized && !self.settings.changes(self.lang).is_empty()
     }
 
+    /// 未保存変更が 0 件へ戻った際に差分展開フラグを閉鎖へ正規化する。
+    pub(super) fn sync_settings_diff_expanded(&mut self) {
+        if self.settings.diff_expanded {
+            self.settings.diff_expanded = reconcile_settings_diff_expanded(
+                self.settings.diff_expanded,
+                self.settings_has_unsaved_changes(),
+            );
+        }
+    }
+
     /// ナビゲーションバーからのタブ切替要求（未保存離脱確認モーダル対応）。
     pub(super) fn request_switch_tab(
         &mut self,
@@ -163,14 +175,16 @@ impl ShellView {
             self.active_tab == NavTab::Settings,
             tab == NavTab::Settings,
         ) {
+            self.capture_modal_prev_focus(window, cx);
             self.blur_any_focused_text_input(window, cx);
             self.close_video_context_menu(cx);
             self.close_feed_dropdown(cx);
             self.close_play_dropdown(cx);
             self.settings_ops_confirm = None;
             self.settings_leave_target = Some(tab);
+            self.settings_leave_modal_focus_index = 0;
             self.settings_leave_modal_focus_state.clear();
-            window.focus(&self.settings_leave_modal_focus);
+            window.focus(&self.settings_leave_modal_focus, cx);
             cx.notify();
             return;
         }
@@ -199,12 +213,14 @@ impl ShellView {
                 false,
             ) {
                 // 非 Window 経路のため即時 MS-IME 未確定解除を行い、次フレーム render で背面 blur とモーダル focus を実行する
+                self.promote_mouse_down_prev_focus();
                 self.clear_all_text_input_marked_text(cx);
                 self.close_video_context_menu(cx);
                 self.close_feed_dropdown(cx);
                 self.close_play_dropdown(cx);
                 self.settings_ops_confirm = None;
                 self.settings_leave_target = Some(tab);
+                self.settings_leave_modal_focus_index = 0;
                 self.settings_leave_modal_focus_state
                     .request_deferred_focus();
                 cx.notify();
@@ -226,6 +242,7 @@ impl ShellView {
             return;
         }
         self.settings.form = self.settings.saved_snapshot.clone();
+        self.settings.diff_expanded = false;
         self.settings.invalidate_ytapi_test();
         self.settings.sync_inputs_from_form(cx);
         cx.notify();
@@ -238,9 +255,11 @@ impl ShellView {
         }
         if self.settings_leave_target.is_some() {
             self.settings_leave_target = None;
+            self.settings_leave_modal_focus_index = 0;
             self.settings_leave_modal_focus_state.clear();
-            window.blur();
+            window.blur(cx);
             self.clear_all_text_input_marked_text(cx);
+            self.restore_modal_prev_focus_after_blur(window, cx);
             cx.notify();
         }
     }
@@ -257,10 +276,13 @@ impl ShellView {
         let Some(target) = self.settings_leave_target.take() else {
             return;
         };
+        self.settings_leave_modal_focus_index = 0;
+        self.modal_prev_focus = None;
         self.settings_leave_modal_focus_state.clear();
-        window.blur();
+        window.blur(cx);
         self.clear_all_text_input_marked_text(cx);
         self.settings.form = self.settings.saved_snapshot.clone();
+        self.settings.diff_expanded = false;
         self.settings.invalidate_ytapi_test();
         self.settings.sync_inputs_from_form(cx);
         self.switch_tab(target, cx);
@@ -269,13 +291,22 @@ impl ShellView {
 
     /// 未保存変更をすべて保存し、全件成功時のみ保留先タブへ移動する。
     pub(super) fn settings_save_and_leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.saving {
+            return;
+        }
         let Some(target) = self.settings_leave_target else {
             return;
         };
+        self.modal_prev_focus = None;
         self.settings_leave_modal_focus_state.clear();
-        window.blur();
         self.clear_all_text_input_marked_text(cx);
+        window.focus(&self.settings_leave_modal_focus, cx);
         self.settings_save(Some(target), cx);
+        if !self.is_settings_modal_open() {
+            // 検証エラーや差分なし等で同期完了してモーダルが閉じた場合は即座にフォーカスを解放する
+            self.settings_leave_modal_focus_index = 0;
+            window.blur(cx);
+        }
     }
 
     /// 変更された設定項目を検証し、`workflow::system::settings_set` で逐次保存する。
@@ -328,6 +359,7 @@ impl ShellView {
 
         // 書き込むべき有効キーも未適用画質の再試行も無い場合
         if plan.ops.is_empty() && pending_retry_q.is_none() {
+            self.sync_settings_diff_expanded();
             if !had_error {
                 let msg = if plan.quality_skipped {
                     t(self.lang, "settings.savedQualitySkipped").to_string()
@@ -337,11 +369,15 @@ impl ShellView {
                 self.push_toast(msg, ToastKind::Info, cx);
                 if let Some(target) = after_leave {
                     self.settings_leave_target = None;
+                    self.settings_leave_modal_focus_index = 0;
+                    self.modal_prev_focus = None;
                     self.settings_leave_modal_focus_state.clear();
                     self.switch_tab(target, cx);
                 }
             } else if after_leave.is_some() {
                 self.settings_leave_target = None;
+                self.settings_leave_modal_focus_index = 0;
+                self.modal_prev_focus = None;
                 self.settings_leave_modal_focus_state.clear();
             }
             cx.notify();
@@ -540,6 +576,7 @@ impl ShellView {
 
             let _ = this.update(cx, |view, cx| {
                 view.settings.saving = false;
+                view.sync_settings_diff_expanded();
                 if view.settings.initialized
                     && !view.settings.loading
                     && !view.settings.mgmt.ops_busy.is_active()
@@ -554,6 +591,8 @@ impl ShellView {
                     )
                 {
                     view.settings_leave_target = None;
+                    view.settings_leave_modal_focus_index = 0;
+                    view.modal_prev_focus = None;
                     view.settings_leave_modal_focus_state.clear();
                     cx.notify();
                     return;
@@ -600,6 +639,8 @@ impl ShellView {
 
                 if let Some(target) = after_leave {
                     view.settings_leave_target = None;
+                    view.settings_leave_modal_focus_index = 0;
+                    view.modal_prev_focus = None;
                     view.settings_leave_modal_focus_state.clear();
                     if !had_error && apply_failed_count == 0 && !view.settings_has_unsaved_changes()
                     {
@@ -662,20 +703,31 @@ impl ShellView {
     }
 
     /// `/settings` タブ本体を描画する。
-    pub(super) fn render_settings_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_settings_tab(
+        &self,
+        viewport_width: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let e = cx.entity().clone();
         let mk_unit = |f: fn(&mut ShellView, &mut Window, &mut Context<ShellView>)| {
             let e = e.clone();
             Rc::new(move |win: &mut Window, cx: &mut gpui::App| {
-                e.update(cx, |this, cx| f(this, win, cx));
+                e.update(cx, |this, cx| {
+                    f(this, win, cx);
+                    this.sync_settings_diff_expanded();
+                });
             })
         };
         let mk_str = |f: fn(&mut ShellView, String, &mut Context<ShellView>)| {
             let e = e.clone();
             Rc::new(move |val: String, _: &mut Window, cx: &mut gpui::App| {
-                e.update(cx, |this, cx| f(this, val, cx));
+                e.update(cx, |this, cx| {
+                    f(this, val, cx);
+                    this.sync_settings_diff_expanded();
+                });
             })
         };
+        let e_cat = e.clone();
         let e_sponsor = e.clone();
 
         let cb = SettingsCallbacks {
@@ -684,6 +736,34 @@ impl ShellView {
                 this.settings
                     .filter_input
                     .update(cx, |i, cx| i.set_text("", cx));
+                cx.notify();
+            }),
+            on_select_category: Rc::new(move |category, win, cx| {
+                e_cat.update(cx, |this, cx| {
+                    if this.settings.active_category == category {
+                        return;
+                    }
+                    this.settings.active_category = category;
+                    this.settings.sections_scroll_handle = gpui::ScrollHandle::new();
+                    this.cancel_autoscroll(cx);
+                    let filter_focused = this
+                        .settings
+                        .filter_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(win);
+                    if !filter_focused {
+                        this.blur_any_focused_text_input(win, cx);
+                    }
+                    cx.notify();
+                });
+            }),
+            on_toggle_diff_expanded: mk_unit(|this, _, cx| {
+                if this.settings_has_unsaved_changes() {
+                    this.settings.diff_expanded = !this.settings.diff_expanded;
+                } else {
+                    this.settings.diff_expanded = false;
+                }
                 cx.notify();
             }),
             on_reload: mk_unit(|this, _, cx| this.settings_load_all(cx)),
@@ -737,6 +817,7 @@ impl ShellView {
             on_select_sponsor_action: Rc::new(move |cat, act, _, cx| {
                 e_sponsor.update(cx, |this, cx| {
                     this.settings.form.sponsor_actions.insert(cat, act);
+                    this.sync_settings_diff_expanded();
                     cx.notify();
                 });
             }),
@@ -823,6 +904,7 @@ impl ShellView {
             on_test_ytapi: mk_unit(|this, _, cx| this.settings_test_ytapi(cx)),
             on_refresh_deps: mk_unit(|this, _, cx| this.refresh_deps_status(cx)),
             on_check_update: mk_unit(|this, _, cx| this.updater_check_manual(cx)),
+            sections_autoscroll: Some(self.autoscroll_bind(ScrollTargetKey::SettingsBody, cx)),
         };
 
         let mgmt_cb = self.build_settings_mgmt_callbacks(cx);
@@ -834,17 +916,21 @@ impl ShellView {
             self.tz_offset_minutes,
             self.app_update.checking,
             self.app_update.installing,
+            viewport_width,
+            self.queue_store.panel_open,
             self.theme,
             self.density,
             self.lang,
             cb,
             mgmt_cb,
+            cx,
         )
     }
 
     /// 未保存離脱確認モーダルを描画する。
     pub(super) fn render_settings_leave_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let changes = self.settings.changes(self.lang);
+        let e_focus = cx.entity().clone();
         let e_cancel = cx.entity().clone();
         let e_discard = cx.entity().clone();
         let e_save = cx.entity().clone();
@@ -852,8 +938,15 @@ impl ShellView {
             &self.settings_leave_modal_focus,
             &changes,
             self.settings.saving,
+            self.settings_leave_modal_focus_index,
             self.theme,
             self.lang,
+            Rc::new(move |idx, _win, cx| {
+                e_focus.update(cx, |this, cx| {
+                    this.settings_leave_modal_focus_index = idx;
+                    cx.notify();
+                });
+            }),
             Rc::new(move |win, cx| {
                 e_cancel.update(cx, |this, cx| this.settings_cancel_leave(win, cx));
             }),

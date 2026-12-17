@@ -1,16 +1,19 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ffmpeg::format::context::Input;
 use ffmpeg::media::Type;
 use ffmpeg::Packet;
 use ffmpeg_next as ffmpeg;
 
-use crate::error::{is_http_forbidden_message, YtbError};
+use crate::error::{
+    is_permanent_http_client_error_message, is_permanent_http_ffmpeg_error,
+    redact_manifest_error_text, YtbError,
+};
 use crate::model::{normalized_sample_aspect_ratio, MediaInput, StreamSource};
 
 pub const DEFAULT_DEMUXER_MAX_BYTES: usize = 48 * 1024 * 1024;
@@ -18,6 +21,32 @@ pub const AUDIO_SUB_CAPACITY_MAX_BYTES: usize = 2 * 1024 * 1024;
 const PACKET_ACCOUNTING_OVERHEAD: usize = 256;
 const OVERFLOW_EXTRA_BYTES: usize = 4 * 1024 * 1024;
 const AV_TIME_BASE_SECONDS: f64 = 1_000_000.0;
+const RECONNECT_ATTEMPT_BACKOFFS: [Duration; 3] = [
+    Duration::from_millis(0),
+    Duration::from_millis(250),
+    Duration::from_millis(750),
+];
+const RECONNECT_BACKOFF_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const MAX_RECONNECT_EPISODES: u32 = 2;
+const RECONNECT_PROGRESS_RESET_SECONDS: f64 = 2.0;
+const RECONNECT_PROGRESS_RESET_PACKETS: u64 = 64;
+const PREMATURE_EOF_MIN_DURATION_SECONDS: f64 = 5.0;
+const PREMATURE_EOF_MARGIN_SECONDS: f64 = 3.0;
+const PREMATURE_EOF_RECHECK_ADVANCE_SECONDS: f64 = 0.05;
+
+fn is_premature_remote_eof(
+    is_remote: bool,
+    is_live: bool,
+    duration_seconds: f64,
+    latest_position: f64,
+) -> bool {
+    is_remote
+        && !is_live
+        && duration_seconds.is_finite()
+        && duration_seconds > PREMATURE_EOF_MIN_DURATION_SECONDS
+        && latest_position.is_finite()
+        && latest_position < (duration_seconds - PREMATURE_EOF_MARGIN_SECONDS).max(0.0)
+}
 
 /// 分離音声ストリームの既定メモリ上限を算出する。
 pub(crate) fn audio_stream_sub_capacity(forward_capacity_bytes: usize) -> usize {
@@ -28,7 +57,7 @@ pub(crate) fn audio_stream_sub_capacity(forward_capacity_bytes: usize) -> usize 
 }
 
 /// `load-manifest` の直接ストリームが HLS かどうかを判定する。
-fn is_hls_stream_source(source: &StreamSource) -> bool {
+pub(crate) fn is_hls_stream_source(source: &StreamSource) -> bool {
     let proto = source.protocol.to_ascii_lowercase();
     if proto.contains("m3u8") || proto.contains("hls") {
         return true;
@@ -40,13 +69,14 @@ fn is_hls_stream_source(source: &StreamSource) -> bool {
     path_without_query.to_ascii_lowercase().ends_with(".m3u8")
 }
 
-/// `load-manifest` 由来の直接 HTTP/HTTPS ストリーム向けに低遅延プローブ設定を補完する。
+/// `load-manifest` および分離 DASH の直接 HTTP/HTTPS ストリーム向けに低遅延プローブ設定を補完する。
 /// 利用者や起動引数から `lavf_options` で明示指定済みのキーは上書きしない。
 pub(crate) fn apply_direct_manifest_probe_options(
     lavf_options: &mut BTreeMap<String, String>,
     source: &StreamSource,
     want_video: bool,
     want_audio: bool,
+    is_live: bool,
 ) {
     let is_remote = source.url.starts_with("https://") || source.url.starts_with("http://");
     if !is_remote || is_hls_stream_source(source) {
@@ -55,11 +85,11 @@ pub(crate) fn apply_direct_manifest_probe_options(
     lavf_options
         .entry("tcp_nodelay".to_string())
         .or_insert_with(|| "1".to_string());
-    lavf_options
-        .entry("fpsprobesize".to_string())
-        .or_insert_with(|| "0".to_string());
     match (want_video, want_audio) {
         (false, true) => {
+            lavf_options
+                .entry("fpsprobesize".to_string())
+                .or_insert_with(|| "0".to_string());
             lavf_options
                 .entry("probesize".to_string())
                 .or_insert_with(|| "131072".to_string());
@@ -68,6 +98,9 @@ pub(crate) fn apply_direct_manifest_probe_options(
                 .or_insert_with(|| "200000".to_string());
         }
         (true, false) => {
+            lavf_options
+                .entry("fpsprobesize".to_string())
+                .or_insert_with(|| "0".to_string());
             let probesize = if source.height.is_some_and(|h| h > 0 && h <= 1080) {
                 "262144"
             } else {
@@ -80,15 +113,56 @@ pub(crate) fn apply_direct_manifest_probe_options(
                 .entry("analyzeduration".to_string())
                 .or_insert_with(|| "200000".to_string());
         }
-        _ => {}
+        (true, true) => {
+            // 複合ストリームは fps ヒントが有効な場合のみ fpsprobesize=0 を適用し、
+            // 4K 複合や解像度不明・ライブ時のトラック検出漏れを防ぐ安全上限を維持する。
+            if source.fps.is_some_and(|fps| fps.is_finite() && fps > 0.0) {
+                lavf_options
+                    .entry("fpsprobesize".to_string())
+                    .or_insert_with(|| "0".to_string());
+            }
+            let has_known_height = source.height.is_some_and(|h| h > 0);
+            let probesize = if source.height.is_some_and(|h| h > 0 && h <= 1080) {
+                "524288"
+            } else {
+                "1048576"
+            };
+            let analyzeduration = if is_live || !has_known_height {
+                "1000000"
+            } else {
+                "500000"
+            };
+            lavf_options
+                .entry("probesize".to_string())
+                .or_insert_with(|| probesize.to_string());
+            lavf_options
+                .entry("analyzeduration".to_string())
+                .or_insert_with(|| analyzeduration.to_string());
+        }
+        (false, false) => {}
     }
+}
+
+fn is_remote_http_location(location: &str) -> bool {
+    location
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+        || location
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+}
+
+fn is_hls_location(location: &str) -> bool {
+    let path_without_query = location.split(['?', '#']).next().unwrap_or(location);
+    let bytes = path_without_query.as_bytes();
+    bytes.len() >= 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b".m3u8")
 }
 
 /// FFmpeg の入力オプションを構築する。
 /// HTTP ヘッダは signed URL と cookie を保護するためログへ出さず、AVOption へだけ渡す。
 pub fn ffmpeg_input_options(input: &MediaInput) -> ffmpeg::Dictionary<'_> {
     let mut options = ffmpeg::Dictionary::new();
-    let is_remote = input.location.starts_with("http://") || input.location.starts_with("https://");
+    let is_remote = is_remote_http_location(&input.location);
     if is_remote {
         // 4K AV1/VP9 の avformat_find_stream_info 内部プローブによる一時メモリ膨張を抑える。
         if !input.lavf_options.iter().any(|(k, _)| k == "probesize") {
@@ -100,6 +174,20 @@ pub fn ffmpeg_input_options(input: &MediaInput) -> ffmpeg::Dictionary<'_> {
             .any(|(k, _)| k == "analyzeduration")
         {
             options.set("analyzeduration", "1000000");
+        }
+        if !is_hls_location(&input.location) {
+            // 非 HLS のリモート HTTP/HTTPS 入力へ有界なプロトコル層自動再接続を補完する。
+            // `reconnect_streamed` と `reconnect_at_eof` は設定しない。
+            for (key, value) in [
+                ("reconnect", "1"),
+                ("reconnect_on_network_error", "1"),
+                ("reconnect_delay_max", "2"),
+                ("reconnect_max_retries", "2"),
+            ] {
+                if !input.lavf_options.iter().any(|(k, _)| k == key) {
+                    options.set(key, value);
+                }
+            }
         }
     }
     if let Some(headers) = input.ffmpeg_headers_payload() {
@@ -134,19 +222,27 @@ pub fn open_media_input_with_cancel(
     )?)
 }
 
+fn open_media_input_with_interrupts_ffmpeg(
+    input: &MediaInput,
+    cancel: Arc<AtomicBool>,
+    interrupt: Arc<AtomicBool>,
+) -> Result<Input, ffmpeg::Error> {
+    ffmpeg::init()?;
+    let options = ffmpeg_input_options(input);
+    let path = PathBuf::from(&input.location);
+    ffmpeg::format::input_with_interrupt_and_dictionary(
+        &path,
+        move || cancel.load(Ordering::Acquire) || interrupt.load(Ordering::Acquire),
+        options,
+    )
+}
+
 fn open_media_input_with_interrupts(
     input: &MediaInput,
     cancel: Arc<AtomicBool>,
     interrupt: Arc<AtomicBool>,
 ) -> Result<Input, YtbError> {
-    ffmpeg::init()?;
-    let options = ffmpeg_input_options(input);
-    let path = PathBuf::from(&input.location);
-    Ok(ffmpeg::format::input_with_interrupt_and_dictionary(
-        &path,
-        move || cancel.load(Ordering::Acquire) || interrupt.load(Ordering::Acquire),
-        options,
-    )?)
+    open_media_input_with_interrupts_ffmpeg(input, cancel, interrupt).map_err(YtbError::from)
 }
 
 fn open_media_input_with_interrupts_and_abort(
@@ -449,12 +545,7 @@ impl SharedPacketMemory {
                 *guard = (used + bytes, capacity);
                 return true;
             }
-            let timeout = Duration::from_millis(50);
-            let (next_guard, _) = self
-                .available
-                .wait_timeout(guard, timeout)
-                .expect("packet memory poisoned");
-            guard = next_guard;
+            guard = self.available.wait(guard).expect("packet memory poisoned");
         }
     }
 
@@ -470,6 +561,9 @@ impl SharedPacketMemory {
     }
 
     pub(crate) fn wake(&self) {
+        // cancel/interrupt 更新と Condvar 待機突入の間の Lost-Wakeup を防ぐ Mutex バリア。
+        let _guard = self.state.lock().expect("packet memory poisoned");
+        drop(_guard);
         self.available.notify_all();
     }
 }
@@ -541,11 +635,10 @@ impl DemuxPacketStream {
                 counted_waiter = true;
                 self.budget_wait_entered.notify_all();
             }
-            let (next_guard, _) = self
+            inner = self
                 .space_available
-                .wait_timeout(inner, Duration::from_millis(50))
+                .wait(inner)
                 .expect("packet queue poisoned");
-            inner = next_guard;
         };
         #[cfg(test)]
         if counted_waiter {
@@ -670,12 +763,35 @@ impl DemuxPacketStream {
             if inner.closed {
                 return None;
             }
-            let timeout = Duration::from_millis(100);
-            let (next_guard, _) = self
-                .woke
-                .wait_timeout(inner, timeout)
-                .expect("packet queue poisoned");
-            inner = next_guard;
+            inner = self.woke.wait(inner).expect("packet queue poisoned");
+        }
+    }
+
+    /// デコード失敗ラッチ後に制御イベント（またはクローズ・キャンセル）だけを待機する。
+    /// 先頭が `DemuxEvent::Packet` の間は pop せずメモリ予算を保持することで、
+    /// 一時停止中などのバックプレッシャ喪失による無制限 HTTP ダウンロードと CPU 空転を防ぐ。
+    pub fn pop_control_or_wait(&self, cancel: &AtomicBool) -> Option<DemuxEvent> {
+        let mut inner = self.inner.lock().expect("packet queue poisoned");
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return None;
+            }
+            if let Some((front, _)) = inner.events.front() {
+                if !matches!(front, DemuxEvent::Packet(_)) {
+                    let (event, bytes) = inner.events.pop_front().expect("front checked");
+                    inner.used_bytes = inner.used_bytes.saturating_sub(bytes);
+                    drop(inner);
+                    self.memory.release(bytes);
+                    if bytes > 0 {
+                        self.space_available.notify_all();
+                    }
+                    return Some(event);
+                }
+            }
+            if inner.closed {
+                return None;
+            }
+            inner = self.woke.wait(inner).expect("packet queue poisoned");
         }
     }
 
@@ -700,9 +816,49 @@ impl DemuxPacketStream {
     }
 
     fn wake(&self) {
+        // cancel/interrupt 更新と Condvar 待機突入の間の Lost-Wakeup を防ぐ Mutex バリア。
+        let _inner = self.inner.lock().expect("packet queue poisoned");
+        drop(_inner);
         self.woke.notify_all();
         self.space_available.notify_all();
     }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(capacity_bytes: usize) -> Arc<Self> {
+        Arc::new(Self::new(
+            Arc::new(SharedPacketMemory::new(capacity_bytes)),
+            None,
+        ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_packet_for_test(&self, packet: Packet) {
+        let cancel = AtomicBool::new(false);
+        let interrupt = AtomicBool::new(false);
+        assert!(
+            self.push_packet(packet, &cancel, &interrupt, None),
+            "test packet push must succeed"
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_control_for_test(&self, event: DemuxEvent) {
+        self.push_control(event);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued_events_len_for_test(&self) -> usize {
+        self.inner
+            .lock()
+            .expect("packet queue poisoned")
+            .events
+            .len()
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn ffmpeg_executable_for_test() -> PathBuf {
+    tests::ffmpeg_executable()
 }
 
 const LIVE_JUMP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -712,11 +868,20 @@ const LIVE_JUMP_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct PreparedLiveJump {
     aborted: Arc<AtomicBool>,
     interrupt: Arc<AtomicBool>,
+    memory: Arc<SharedPacketMemory>,
+    streams: Vec<Arc<DemuxPacketStream>>,
     commit_tx: Option<mpsc::Sender<bool>>,
     commit_ack_rx: mpsc::Receiver<Result<u64, String>>,
 }
 
 impl PreparedLiveJump {
+    fn wake_waiters(&self) {
+        self.memory.wake();
+        for stream in &self.streams {
+            stream.wake();
+        }
+    }
+
     pub fn commit(mut self) -> Result<u64, YtbError> {
         let Some(tx) = self.commit_tx.take() else {
             return Err(YtbError::InvalidInput(
@@ -732,6 +897,7 @@ impl PreparedLiveJump {
             Err(_) => {
                 self.aborted.store(true, Ordering::Release);
                 self.interrupt.store(true, Ordering::Release);
+                self.wake_waiters();
                 Err(YtbError::InvalidInput(
                     "demuxer ライブ復帰の確定がタイムアウトしました".into(),
                 ))
@@ -744,6 +910,7 @@ impl PreparedLiveJump {
         if let Some(tx) = self.commit_tx.take() {
             let _ = tx.send(false);
         }
+        self.wake_waiters();
     }
 }
 
@@ -752,6 +919,7 @@ impl Drop for PreparedLiveJump {
         if let Some(tx) = self.commit_tx.take() {
             self.aborted.store(true, Ordering::Release);
             let _ = tx.send(false);
+            self.wake_waiters();
         }
     }
 }
@@ -775,6 +943,7 @@ enum DemuxControl {
         ack: mpsc::Sender<Result<u64, String>>,
         two_phase: Option<LiveJumpTwoPhase>,
     },
+    Stop,
 }
 
 /// 映像・音声それぞれのストリーム単位パケット容量上限（`None` は個別上限なし）。
@@ -796,6 +965,7 @@ struct DemuxThreadState {
     input: MediaInput,
     cancel: Arc<AtomicBool>,
     interrupt: Arc<AtomicBool>,
+    pending_controls: Arc<AtomicUsize>,
     generation: Arc<AtomicU64>,
     video_stream: Option<(usize, Arc<DemuxPacketStream>)>,
     audio_stream: Option<(usize, Arc<DemuxPacketStream>)>,
@@ -814,6 +984,7 @@ pub struct SharedPacketDemuxer {
     control_tx: mpsc::Sender<DemuxControl>,
     cancel: Arc<AtomicBool>,
     interrupt: Arc<AtomicBool>,
+    pending_controls: Arc<AtomicUsize>,
     generation: Arc<AtomicU64>,
     origin_seconds: f64,
     live_pts_anchor: Option<Arc<LivePtsAnchor>>,
@@ -966,11 +1137,13 @@ impl SharedPacketDemuxer {
             streams.push(Arc::clone(queue));
         }
         let (control_tx, control_rx) = mpsc::channel();
+        let pending_controls = Arc::new(AtomicUsize::new(0));
         let generation = Arc::new(AtomicU64::new(0));
         let state = DemuxThreadState {
             input,
             cancel: Arc::clone(&cancel),
             interrupt: Arc::clone(&interrupt),
+            pending_controls: Arc::clone(&pending_controls),
             generation: Arc::clone(&generation),
             video_stream,
             audio_stream,
@@ -988,6 +1161,7 @@ impl SharedPacketDemuxer {
             control_tx,
             cancel,
             interrupt,
+            pending_controls,
             generation,
             origin_seconds,
             live_pts_anchor: live.live_pts_anchor,
@@ -1042,15 +1216,18 @@ impl SharedPacketDemuxer {
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let (ack_tx, ack_rx) = mpsc::channel();
         // worker が制御を先に処理し終えてから interrupt が立つと、
-        // 解除不能なスリープループに残る。通知は必ず制御投入より先に行う。
-        self.interrupt.store(true, Ordering::Release);
+        // 解除不能なスリープループに残る。pending_controls 加算と interrupt 通知は必ず制御投入より先に行う。
+        self.pending_controls.fetch_add(1, Ordering::SeqCst);
+        self.interrupt.store(true, Ordering::SeqCst);
         if let Err(error) = self.control_tx.send(DemuxControl::Seek {
             target_seconds,
             generation,
             cache_leading_frames,
             ack: ack_tx,
         }) {
-            self.interrupt.store(false, Ordering::Release);
+            if self.pending_controls.fetch_sub(1, Ordering::SeqCst) == 1 {
+                self.interrupt.store(false, Ordering::Release);
+            }
             let _ = error;
             return Err(YtbError::InvalidInput(
                 "demuxer 制御チャネルが閉じています".into(),
@@ -1085,8 +1262,9 @@ impl SharedPacketDemuxer {
         let aborted = Arc::new(AtomicBool::new(false));
         let (ack_tx, ack_rx) = mpsc::channel();
         // worker が制御を先に処理し終えてから interrupt が立つと、
-        // 解除不能なスリープループに残る。通知は必ず制御投入より先に行う。
-        self.interrupt.store(true, Ordering::Release);
+        // 解除不能なスリープループに残る。pending_controls 加算と interrupt 通知は必ず制御投入より先に行う。
+        self.pending_controls.fetch_add(1, Ordering::SeqCst);
+        self.interrupt.store(true, Ordering::SeqCst);
         if let Err(error) = self.control_tx.send(DemuxControl::JumpToLive {
             jump_id,
             target_master_seconds,
@@ -1094,7 +1272,9 @@ impl SharedPacketDemuxer {
             ack: ack_tx,
             two_phase: None,
         }) {
-            self.interrupt.store(false, Ordering::Release);
+            if self.pending_controls.fetch_sub(1, Ordering::SeqCst) == 1 {
+                self.interrupt.store(false, Ordering::Release);
+            }
             let _ = error;
             return Err(YtbError::InvalidInput(
                 "demuxer 制御チャネルが閉じています".into(),
@@ -1146,7 +1326,8 @@ impl SharedPacketDemuxer {
         let (ack_tx, ack_rx) = mpsc::channel();
         let (commit_tx, commit_rx) = mpsc::channel();
         let (commit_ack_tx, commit_ack_rx) = mpsc::channel();
-        self.interrupt.store(true, Ordering::Release);
+        self.pending_controls.fetch_add(1, Ordering::SeqCst);
+        self.interrupt.store(true, Ordering::SeqCst);
         if let Err(error) = self.control_tx.send(DemuxControl::JumpToLive {
             jump_id,
             target_master_seconds,
@@ -1157,7 +1338,9 @@ impl SharedPacketDemuxer {
                 commit_ack: commit_ack_tx,
             }),
         }) {
-            self.interrupt.store(false, Ordering::Release);
+            if self.pending_controls.fetch_sub(1, Ordering::SeqCst) == 1 {
+                self.interrupt.store(false, Ordering::Release);
+            }
             let _ = error;
             return Err(YtbError::InvalidInput(
                 "demuxer 制御チャネルが閉じています".into(),
@@ -1171,6 +1354,8 @@ impl SharedPacketDemuxer {
             Ok(Ok(_)) => Ok(PreparedLiveJump {
                 aborted,
                 interrupt: Arc::clone(&self.interrupt),
+                memory: Arc::clone(&self.memory),
+                streams: self.streams.clone(),
                 commit_tx: Some(commit_tx),
                 commit_ack_rx,
             }),
@@ -1194,6 +1379,7 @@ impl SharedPacketDemuxer {
     pub fn request_stop(&self) {
         self.cancel.store(true, Ordering::Release);
         self.interrupt.store(true, Ordering::Release);
+        let _ = self.control_tx.send(DemuxControl::Stop);
         self.memory.wake();
         for stream in &self.streams {
             stream.close();
@@ -1213,6 +1399,7 @@ impl Drop for SharedPacketDemuxer {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Release);
         self.interrupt.store(true, Ordering::Release);
+        let _ = self.control_tx.send(DemuxControl::Stop);
         self.memory.wake();
         for stream in &self.streams {
             stream.close();
@@ -1225,9 +1412,32 @@ impl Drop for SharedPacketDemuxer {
 
 fn perform_seek(input: &mut Input, origin_seconds: f64, target_seconds: f64) -> Result<(), String> {
     let timestamp = ((target_seconds + origin_seconds).max(0.0) * AV_TIME_BASE_SECONDS) as i64;
-    input
-        .seek(timestamp, ..)
-        .map_err(|error| format!("ictx.seek に失敗: {error}"))
+    input.seek(timestamp, ..).map_err(|error| {
+        let sanitized = redact_manifest_error_text(&error.to_string());
+        format!("ictx.seek に失敗: {sanitized}")
+    })
+}
+
+struct ReopenFailure {
+    permanent_http_client_error: bool,
+    message: String,
+}
+
+fn reopen_input_for_reconnect(state: &DemuxThreadState) -> Result<Input, ReopenFailure> {
+    open_media_input_with_interrupts_ffmpeg(
+        &state.input,
+        Arc::clone(&state.cancel),
+        Arc::clone(&state.interrupt),
+    )
+    .map_err(|error| {
+        let sanitized = redact_manifest_error_text(&error.to_string());
+        let permanent_http_client_error = is_permanent_http_ffmpeg_error(&error)
+            || is_permanent_http_client_error_message(&sanitized);
+        ReopenFailure {
+            permanent_http_client_error,
+            message: format!("入力の再オープンに失敗: {sanitized}"),
+        }
+    })
 }
 
 fn reopen_input(state: &DemuxThreadState) -> Result<Input, String> {
@@ -1236,7 +1446,10 @@ fn reopen_input(state: &DemuxThreadState) -> Result<Input, String> {
         Arc::clone(&state.cancel),
         Arc::clone(&state.interrupt),
     )
-    .map_err(|error| format!("入力の再オープンに失敗: {error}"))
+    .map_err(|error| {
+        let sanitized = redact_manifest_error_text(&error.to_string());
+        format!("入力の再オープンに失敗: {sanitized}")
+    })
 }
 
 fn reopen_input_with_abort(
@@ -1249,7 +1462,10 @@ fn reopen_input_with_abort(
         Arc::clone(&state.interrupt),
         aborted,
     )
-    .map_err(|error| format!("入力の再オープンに失敗: {error}"))
+    .map_err(|error| {
+        let sanitized = redact_manifest_error_text(&error.to_string());
+        format!("入力の再オープンに失敗: {sanitized}")
+    })
 }
 
 fn clear_and_broadcast_seek(
@@ -1299,20 +1515,39 @@ fn note_packet_position(state: &DemuxThreadState, stream_index: usize, packet: &
     }
 }
 
-fn resume_position_after_reopen(state: &DemuxThreadState) -> f64 {
+fn current_stream_pts(state: &DemuxThreadState) -> Option<f64> {
     let positions = state
         .stream_positions
         .lock()
         .expect("stream positions poisoned");
     match *positions {
-        (Some(video), Some(audio)) => video.min(audio),
-        (Some(video), None) => video,
-        (None, Some(audio)) => audio,
-        (None, None) => *state
+        (Some(video), Some(audio)) => Some(video.min(audio)),
+        (Some(video), None) => Some(video),
+        (None, Some(audio)) => Some(audio),
+        (None, None) => None,
+    }
+}
+
+fn max_stream_pts(state: &DemuxThreadState) -> Option<f64> {
+    let positions = state
+        .stream_positions
+        .lock()
+        .expect("stream positions poisoned");
+    match *positions {
+        (Some(video), Some(audio)) => Some(video.max(audio)),
+        (Some(video), None) => Some(video),
+        (None, Some(audio)) => Some(audio),
+        (None, None) => None,
+    }
+}
+
+fn resume_position_after_reopen(state: &DemuxThreadState) -> f64 {
+    current_stream_pts(state).unwrap_or_else(|| {
+        *state
             .last_seek_target_seconds
             .lock()
-            .expect("last seek target poisoned"),
-    }
+            .expect("last seek target poisoned")
+    })
 }
 
 fn reset_positions_for_seek(state: &DemuxThreadState, target_seconds: f64) {
@@ -1337,12 +1572,26 @@ fn broadcast_reconnect(state: &DemuxThreadState, discard_before_seconds: Option<
     }
 }
 
+/// 未処理の制御要求（`pending_controls > 0`）が無いことを確認した上で `interrupt` を解除する。
+/// 解除中に別スレッドが制御要求を投入した場合は `interrupt` を `true` へ戻し `false` を返す。
+fn clear_interrupt_if_no_pending(interrupt: &AtomicBool, pending_controls: &AtomicUsize) -> bool {
+    if pending_controls.load(Ordering::SeqCst) > 0 {
+        return false;
+    }
+    interrupt.store(false, Ordering::SeqCst);
+    if pending_controls.load(Ordering::SeqCst) > 0 {
+        interrupt.store(true, Ordering::SeqCst);
+        return false;
+    }
+    true
+}
+
 fn process_control(
     ictx: &mut Input,
     state: &DemuxThreadState,
     control: DemuxControl,
     eof: &mut bool,
-) {
+) -> bool {
     match control {
         DemuxControl::Seek {
             target_seconds,
@@ -1350,7 +1599,8 @@ fn process_control(
             cache_leading_frames,
             ack,
         } => {
-            state.interrupt.store(false, Ordering::Release);
+            state.pending_controls.fetch_sub(1, Ordering::SeqCst);
+            let _ = clear_interrupt_if_no_pending(&state.interrupt, &state.pending_controls);
             // 終端を超えた seek では EOF 直前へ clamp し、最終映像フレームを
             // decoder drain で提示できるようにする。ライブ等 duration 不明の入力は clamp しない。
             let seek_target_seconds = if state.duration_seconds.is_finite()
@@ -1362,27 +1612,37 @@ fn process_control(
                 target_seconds
             };
             let mut result = perform_seek(ictx, state.origin_seconds, seek_target_seconds);
-            if result.is_err() {
-                state.interrupt.store(false, Ordering::Release);
+            if result.is_err()
+                && clear_interrupt_if_no_pending(&state.interrupt, &state.pending_controls)
+            {
                 match reopen_input(state) {
                     Ok(mut reopened) => {
-                        state.interrupt.store(false, Ordering::Release);
-                        result =
-                            perform_seek(&mut reopened, state.origin_seconds, seek_target_seconds)
-                                .map(|()| {
-                                    *ictx = reopened;
-                                });
+                        if clear_interrupt_if_no_pending(&state.interrupt, &state.pending_controls)
+                        {
+                            result = perform_seek(
+                                &mut reopened,
+                                state.origin_seconds,
+                                seek_target_seconds,
+                            )
+                            .map(|()| {
+                                *ictx = reopened;
+                            });
+                        }
                     }
                     Err(error) => {
                         result = Err(error);
                     }
                 }
             }
-            if result.is_ok() {
+            let succeeded = result.is_ok();
+            if succeeded {
                 *eof = false;
                 reset_positions_for_seek(state, target_seconds);
                 clear_and_broadcast_seek(state, target_seconds, generation, cache_leading_frames);
             } else if let Err(error) = &result {
+                // Seek 失敗時は DemuxEvent::Error を確定送出するため eof=true へ遷移させ、
+                // 直前のバックオフ中断で残った needs_reopen による旧位置再接続と二重エラーを防ぐ。
+                *eof = true;
                 for (_, queue) in [&state.video_stream, &state.audio_stream]
                     .into_iter()
                     .flatten()
@@ -1391,6 +1651,7 @@ fn process_control(
                 }
             }
             let _ = ack.send(result);
+            succeeded
         }
         DemuxControl::JumpToLive {
             jump_id,
@@ -1399,21 +1660,23 @@ fn process_control(
             ack,
             two_phase,
         } => {
-            state.interrupt.store(false, Ordering::Release);
+            state.pending_controls.fetch_sub(1, Ordering::SeqCst);
+            let _ = clear_interrupt_if_no_pending(&state.interrupt, &state.pending_controls);
             if aborted.load(Ordering::Acquire) || state.cancel.load(Ordering::Acquire) {
                 let _ = ack.send(Err("ライブ復帰が中断されました".to_string()));
-                return;
+                return false;
             }
             if !state.is_live {
                 let _ = ack.send(Err("ライブ配信ではありません".to_string()));
-                return;
+                return false;
             }
             match reopen_input_with_abort(state, Arc::clone(&aborted)) {
                 Ok(reopened) => {
-                    state.interrupt.store(false, Ordering::Release);
+                    let _ =
+                        clear_interrupt_if_no_pending(&state.interrupt, &state.pending_controls);
                     if aborted.load(Ordering::Acquire) || state.cancel.load(Ordering::Acquire) {
                         let _ = ack.send(Err("ライブ復帰が中断されました".to_string()));
-                        return;
+                        return false;
                     }
                     let commit_result_tx = if let Some(LiveJumpTwoPhase {
                         commit_rx,
@@ -1421,7 +1684,7 @@ fn process_control(
                     }) = two_phase
                     {
                         if ack.send(Ok(0)).is_err() {
-                            return;
+                            return false;
                         }
                         match commit_rx.recv_timeout(LIVE_JUMP_TIMEOUT + Duration::from_secs(1)) {
                             Ok(true)
@@ -1433,7 +1696,7 @@ fn process_control(
                             _ => {
                                 let _ = commit_ack
                                     .send(Err("ライブ復帰がキャンセルされました".to_string()));
-                                return;
+                                return false;
                             }
                         }
                     } else {
@@ -1458,13 +1721,17 @@ fn process_control(
                         });
                     }
                     let _ = commit_result_tx.send(Ok(generation));
+                    true
                 }
                 Err(error) => {
-                    state.interrupt.store(false, Ordering::Release);
+                    let _ =
+                        clear_interrupt_if_no_pending(&state.interrupt, &state.pending_controls);
                     let _ = ack.send(Err(error));
+                    false
                 }
             }
         }
+        DemuxControl::Stop => false,
     }
 }
 
@@ -1486,41 +1753,412 @@ fn broadcast_error(state: &DemuxThreadState, error: String) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackoffWaitResult {
+    Completed,
+    Cancelled,
+    Interrupted,
+}
+
+fn wait_reconnect_backoff(
+    delay: Duration,
+    cancel: &AtomicBool,
+    interrupt: &AtomicBool,
+) -> BackoffWaitResult {
+    if cancel.load(Ordering::Acquire) {
+        return BackoffWaitResult::Cancelled;
+    }
+    if interrupt.load(Ordering::Acquire) {
+        return BackoffWaitResult::Interrupted;
+    }
+    if delay.is_zero() {
+        return BackoffWaitResult::Completed;
+    }
+    let deadline = Instant::now() + delay;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return BackoffWaitResult::Cancelled;
+        }
+        if interrupt.load(Ordering::Acquire) {
+            return BackoffWaitResult::Interrupted;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return BackoffWaitResult::Completed;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        thread::sleep(remaining.min(RECONNECT_BACKOFF_POLL_INTERVAL));
+    }
+}
+
+#[derive(Debug, Default)]
+struct ReconnectTracker {
+    episodes: u32,
+    high_water_sec: Option<f64>,
+    packets_since_reconnect: u64,
+    saw_pts_since_reconnect: bool,
+    needs_reopen: bool,
+    pending_origin_error: Option<String>,
+    premature_eof_recheck_pending: bool,
+    premature_eof_high_water_sec: Option<f64>,
+}
+
+impl ReconnectTracker {
+    fn reset_all(&mut self) {
+        self.episodes = 0;
+        self.high_water_sec = None;
+        self.packets_since_reconnect = 0;
+        self.saw_pts_since_reconnect = false;
+        self.needs_reopen = false;
+        self.pending_origin_error = None;
+        self.premature_eof_recheck_pending = false;
+        self.premature_eof_high_water_sec = None;
+    }
+
+    fn clear_recovery_progress(&mut self) {
+        self.episodes = 0;
+        self.high_water_sec = None;
+        self.packets_since_reconnect = 0;
+        self.saw_pts_since_reconnect = false;
+        self.premature_eof_recheck_pending = false;
+        self.premature_eof_high_water_sec = None;
+    }
+
+    fn begin_premature_eof_recheck(&mut self, eof_position: f64) {
+        self.premature_eof_recheck_pending = true;
+        self.premature_eof_high_water_sec = Some(eof_position.max(0.0));
+    }
+
+    fn clear_premature_eof_recheck(&mut self) {
+        self.premature_eof_recheck_pending = false;
+        self.premature_eof_high_water_sec = None;
+    }
+
+    fn note_premature_eof_recheck_progress(&mut self, max_observed_pts: Option<f64>) {
+        if !self.premature_eof_recheck_pending {
+            return;
+        }
+        if let Some(pts) = max_observed_pts {
+            let threshold = self.premature_eof_high_water_sec.or(self.high_water_sec);
+            if threshold.is_none_or(|hw| pts > hw + PREMATURE_EOF_RECHECK_ADVANCE_SECONDS) {
+                self.clear_premature_eof_recheck();
+            }
+        }
+    }
+
+    /// 新しい再接続エピソードを開始できるか判定し、可能ならエピソード数を進めて高水位を更新し
+    /// 復帰目標位置を返す。
+    fn begin_episode(&mut self, current_pts: Option<f64>, fallback_position: f64) -> Option<f64> {
+        if self.episodes >= MAX_RECONNECT_EPISODES {
+            return None;
+        }
+        let observed = current_pts.map(|pts| pts.max(0.0));
+        let candidate = observed.unwrap_or_else(|| {
+            self.high_water_sec
+                .unwrap_or_else(|| fallback_position.max(0.0))
+        });
+        let next_high_water = match self.high_water_sec {
+            Some(prev) => prev.max(candidate),
+            None => candidate,
+        };
+        self.high_water_sec = Some(next_high_water);
+        self.episodes += 1;
+        self.packets_since_reconnect = 0;
+        self.saw_pts_since_reconnect = false;
+        self.clear_premature_eof_recheck();
+        Some(observed.unwrap_or(next_high_water))
+    }
+
+    /// `needs_reopen` から再接続を再開するときの復帰目標位置を返す。
+    fn resume_target_for_pending(&self, current_pts: Option<f64>, fallback_position: f64) -> f64 {
+        current_pts
+            .map(|pts| pts.max(0.0))
+            .or(self.high_water_sec)
+            .unwrap_or_else(|| fallback_position.max(0.0))
+    }
+
+    /// 再接続後のパケット進行を確認し、高水位から十分に前進したときのみエピソード数をリセットする。
+    fn note_packet_progress(&mut self, is_live: bool, observed_pts: Option<f64>) -> bool {
+        if self.episodes == 0 || self.premature_eof_recheck_pending {
+            return false;
+        }
+        self.packets_since_reconnect = self.packets_since_reconnect.saturating_add(1);
+        if observed_pts.is_some() {
+            self.saw_pts_since_reconnect = true;
+        }
+        let progressed = if is_live {
+            match (self.high_water_sec, observed_pts) {
+                (Some(high_water), Some(pts)) => {
+                    pts >= high_water + RECONNECT_PROGRESS_RESET_SECONDS
+                        && self.packets_since_reconnect >= RECONNECT_PROGRESS_RESET_PACKETS
+                }
+                (None, Some(pts)) => {
+                    pts >= RECONNECT_PROGRESS_RESET_SECONDS
+                        && self.packets_since_reconnect >= RECONNECT_PROGRESS_RESET_PACKETS
+                }
+                (_, None) => {
+                    !self.saw_pts_since_reconnect
+                        && self.packets_since_reconnect >= RECONNECT_PROGRESS_RESET_PACKETS
+                }
+            }
+        } else {
+            match (self.high_water_sec, observed_pts) {
+                (Some(high_water), Some(pts)) => {
+                    pts >= high_water + RECONNECT_PROGRESS_RESET_SECONDS
+                }
+                (None, Some(pts)) => pts >= RECONNECT_PROGRESS_RESET_SECONDS,
+                (_, None) => {
+                    !self.saw_pts_since_reconnect
+                        && self.packets_since_reconnect >= RECONNECT_PROGRESS_RESET_PACKETS
+                }
+            }
+        };
+        if progressed {
+            self.clear_recovery_progress();
+        }
+        progressed
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReconnectEpisodeOutcome {
+    Reconnected,
+    Interrupted,
+    Cancelled,
+    Failed,
+}
+
+fn attempt_reconnect_episode(
+    ictx: &mut Input,
+    state: &DemuxThreadState,
+    origin_error: &str,
+    resume_target: f64,
+    episode: u32,
+) -> ReconnectEpisodeOutcome {
+    let mut last_attempt_error: Option<String> = None;
+    for (attempt_idx, delay) in RECONNECT_ATTEMPT_BACKOFFS.into_iter().enumerate() {
+        match wait_reconnect_backoff(delay, &state.cancel, &state.interrupt) {
+            BackoffWaitResult::Completed => {}
+            BackoffWaitResult::Cancelled => return ReconnectEpisodeOutcome::Cancelled,
+            BackoffWaitResult::Interrupted => return ReconnectEpisodeOutcome::Interrupted,
+        }
+        match reopen_input_for_reconnect(state) {
+            Ok(mut reopened) => {
+                if state.cancel.load(Ordering::Acquire) {
+                    return ReconnectEpisodeOutcome::Cancelled;
+                }
+                if state.interrupt.load(Ordering::Acquire) {
+                    return ReconnectEpisodeOutcome::Interrupted;
+                }
+                state.interrupt.store(false, Ordering::Release);
+                if state.is_live {
+                    // ライブ配信では過去位置へシークせずライブエッジから再開する。
+                    // 共有 LivePtsAnchor の再同期エポック更新は帯域外で行わず、
+                    // インバンドの DemuxEvent::Reconnect { None } を受信した映像デコーダ側で
+                    // キュー内旧パケット消費後に実行し、旧パケット誤確定と DASH 片側干渉を防ぐ。
+                    *state
+                        .stream_positions
+                        .lock()
+                        .expect("stream positions poisoned") = (None, None);
+                    broadcast_reconnect(state, None);
+                    *ictx = reopened;
+                    tracing::warn!(
+                        attempt = attempt_idx + 1,
+                        episode,
+                        "ライブ入力が切断されたためライブエッジから再接続しました"
+                    );
+                    return ReconnectEpisodeOutcome::Reconnected;
+                }
+                match perform_seek(&mut reopened, state.origin_seconds, resume_target) {
+                    Ok(()) => {
+                        // decoder 内の連続した圧縮状態は再接続後の packet と
+                        // 整合しないため、通常 seek と同じ flush event を配信する。
+                        // 既存 packet queue と decode 済み出力は保持し、
+                        // decoder の圧縮状態だけを再接続境界で flush する。
+                        *state
+                            .stream_positions
+                            .lock()
+                            .expect("stream positions poisoned") = (None, None);
+                        broadcast_reconnect(state, Some(resume_target));
+                        *ictx = reopened;
+                        tracing::warn!(
+                            attempt = attempt_idx + 1,
+                            episode,
+                            resume_target_sec = resume_target,
+                            "入力が切断されたため再接続しました"
+                        );
+                        return ReconnectEpisodeOutcome::Reconnected;
+                    }
+                    Err(seek_error) => {
+                        // 再オープン直後のシーク失敗時は `reopened` を破棄して次バックオフで再オープンからやり直す。
+                        drop(reopened);
+                        if state.cancel.load(Ordering::Acquire) {
+                            return ReconnectEpisodeOutcome::Cancelled;
+                        }
+                        if state.interrupt.load(Ordering::Acquire) {
+                            return ReconnectEpisodeOutcome::Interrupted;
+                        }
+                        tracing::warn!(
+                            attempt = attempt_idx + 1,
+                            episode,
+                            error = %seek_error,
+                            "再接続後の位置復帰に失敗したため次バックオフへ進みます"
+                        );
+                        last_attempt_error = Some(seek_error);
+                    }
+                }
+            }
+            Err(reopen_failure) => {
+                if state.cancel.load(Ordering::Acquire) {
+                    return ReconnectEpisodeOutcome::Cancelled;
+                }
+                if state.interrupt.load(Ordering::Acquire) {
+                    return ReconnectEpisodeOutcome::Interrupted;
+                }
+                if reopen_failure.permanent_http_client_error {
+                    tracing::warn!(
+                        attempt = attempt_idx + 1,
+                        episode,
+                        error = %reopen_failure.message,
+                        "再オープンで確定 HTTP 4xx を受信したためバックオフ再接続を打ち切ります"
+                    );
+                    broadcast_error(
+                        state,
+                        format!(
+                            "入力読み取りに失敗: {origin_error}; {}",
+                            reopen_failure.message
+                        ),
+                    );
+                    return ReconnectEpisodeOutcome::Failed;
+                }
+                tracing::warn!(
+                    attempt = attempt_idx + 1,
+                    episode,
+                    error = %reopen_failure.message,
+                    "再オープンに失敗したため次バックオフへ進みます"
+                );
+                last_attempt_error = Some(reopen_failure.message);
+            }
+        }
+    }
+    let final_error = last_attempt_error.unwrap_or_else(|| "再接続に失敗".to_string());
+    tracing::warn!(
+        episode,
+        attempts = RECONNECT_ATTEMPT_BACKOFFS.len(),
+        origin_error = %origin_error,
+        final_error = %final_error,
+        "バックオフ再接続の全試行に失敗しました"
+    );
+    broadcast_error(
+        state,
+        format!(
+            "入力読み取りに失敗: {origin_error}; 再接続失敗 ({} 回試行): {final_error}",
+            RECONNECT_ATTEMPT_BACKOFFS.len()
+        ),
+    );
+    ReconnectEpisodeOutcome::Failed
+}
+
 fn run_demux_thread(
     mut ictx: Input,
     state: DemuxThreadState,
     control_rx: mpsc::Receiver<DemuxControl>,
 ) {
     let mut eof = false;
-    let mut reconnect_attempts = 0_u32;
+    let mut reconnect = ReconnectTracker::default();
     loop {
         if state.cancel.load(Ordering::Acquire) {
             return;
         }
         if eof {
-            match control_rx.recv_timeout(Duration::from_millis(20)) {
-                Ok(control) => process_control(&mut ictx, &state, control, &mut eof),
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            match control_rx.recv() {
+                Ok(control) => {
+                    if process_control(&mut ictx, &state, control, &mut eof) || eof {
+                        reconnect.reset_all();
+                    }
+                }
+                Err(_) => return,
             }
             continue;
         }
+        let mut received_any_control = false;
         while let Ok(control) = control_rx.try_recv() {
-            process_control(&mut ictx, &state, control, &mut eof);
+            received_any_control = true;
+            if process_control(&mut ictx, &state, control, &mut eof) || eof {
+                reconnect.reset_all();
+            }
         }
         if state.cancel.load(Ordering::Acquire) {
             return;
         }
-        // 制御処理と競合して残った interrupt はここで必ず解除する。
-        state.interrupt.store(false, Ordering::Release);
-        if state.interrupt.load(Ordering::Acquire) {
-            thread::sleep(Duration::from_millis(1));
+        if eof {
+            continue;
+        }
+        if reconnect.needs_reopen && !eof {
+            // バックオフ中断直後の送信側 `interrupt.store(true)` と `control_tx.send` の隙間を吸収する。
+            if !received_any_control {
+                match control_rx.recv_timeout(RECONNECT_BACKOFF_POLL_INTERVAL) {
+                    Ok(control) => {
+                        if process_control(&mut ictx, &state, control, &mut eof) || eof {
+                            reconnect.reset_all();
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            }
+            if state.cancel.load(Ordering::Acquire) {
+                return;
+            }
+            if !reconnect.needs_reopen || eof {
+                continue;
+            }
+            if !clear_interrupt_if_no_pending(&state.interrupt, &state.pending_controls) {
+                thread::yield_now();
+                continue;
+            }
+            let origin_error = reconnect
+                .pending_origin_error
+                .clone()
+                .unwrap_or_else(|| "入力読み取りが中断されました".to_string());
+            let resume_target = reconnect.resume_target_for_pending(
+                current_stream_pts(&state),
+                resume_position_after_reopen(&state),
+            );
+            let episode = reconnect.episodes.max(1);
+            match attempt_reconnect_episode(
+                &mut ictx,
+                &state,
+                &origin_error,
+                resume_target,
+                episode,
+            ) {
+                ReconnectEpisodeOutcome::Reconnected => {
+                    reconnect.needs_reopen = false;
+                    reconnect.pending_origin_error = None;
+                }
+                ReconnectEpisodeOutcome::Interrupted => {
+                    reconnect.needs_reopen = true;
+                }
+                ReconnectEpisodeOutcome::Cancelled => return,
+                ReconnectEpisodeOutcome::Failed => {
+                    reconnect.needs_reopen = false;
+                    reconnect.pending_origin_error = None;
+                    reconnect.clear_premature_eof_recheck();
+                    eof = true;
+                }
+            }
+            continue;
+        }
+        // 未処理の制御要求（send 進行中を含む）と競合して interrupt を消すと
+        // 直後の push_packet 待機で Lost-Wakeup が起きるため、pending_controls を SeqCst で再確認する。
+        if !clear_interrupt_if_no_pending(&state.interrupt, &state.pending_controls) {
+            thread::yield_now();
             continue;
         }
         let mut packet = Packet::empty();
         match packet.read(&mut ictx) {
             Ok(()) => {
-                reconnect_attempts = 0;
                 let index = packet.stream();
                 let target = if state
                     .video_stream
@@ -1539,6 +2177,8 @@ fn run_demux_thread(
                 };
                 if let Some(queue) = target {
                     note_packet_position(&state, index, &packet);
+                    reconnect.note_premature_eof_recheck_progress(max_stream_pts(&state));
+                    reconnect.note_packet_progress(state.is_live, current_stream_pts(&state));
                     // 片側キューのバックプレッシャで他方ストリームを読めなくなる
                     // 循環待ちを避ける。相手キューが空の間だけ通常上限の 4 倍まで
                     // 読み進め、音声 clock が進めば映像キュー側の解放へ繋げる。
@@ -1574,8 +2214,85 @@ fn run_demux_thread(
                 }
             }
             Err(ffmpeg::Error::Eof) => {
-                eof = true;
-                broadcast_eof(&state);
+                if state.interrupt.load(Ordering::Acquire) || state.cancel.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                let is_remote = is_remote_http_location(&state.input.location);
+                let current_pts = current_stream_pts(&state);
+                let latest_position = current_pts
+                    .unwrap_or_else(|| resume_position_after_reopen(&state))
+                    .max(0.0);
+                // 複合コンテナで片側トラック（例: 音声）だけ先に終わっても、他方トラックが
+                // コンテナ終端付近まで読めていれば真の EOF のため max_stream_pts で判定する。
+                let eof_position = max_stream_pts(&state)
+                    .unwrap_or_else(|| resume_position_after_reopen(&state))
+                    .max(0.0);
+                let premature = is_premature_remote_eof(
+                    is_remote,
+                    state.is_live,
+                    state.duration_seconds,
+                    eof_position,
+                );
+                if !premature || reconnect.premature_eof_recheck_pending {
+                    // 正常な終端、または premature EOF 再接続後のシーク再読込で
+                    // 前回 EOF 位置より先へ進めず再び EOF になった場合は
+                    // 真の短尺トラック終端として正常 EOF を確定する。
+                    reconnect.clear_premature_eof_recheck();
+                    eof = true;
+                    broadcast_eof(&state);
+                    continue;
+                }
+                tracing::warn!(
+                    stage = "demux",
+                    latest_position = eof_position,
+                    duration_seconds = state.duration_seconds,
+                    "リモート入力が終端手前で EOF を返したため再接続を試行します"
+                );
+                let origin_error = format!(
+                    "リモート入力が終端手前 ({eof_position:.1}s / {:.1}s) で EOF に達しました",
+                    state.duration_seconds
+                );
+                let Some(resume_target) = reconnect.begin_episode(current_pts, latest_position)
+                else {
+                    tracing::warn!(
+                        stage = "demux",
+                        episodes = reconnect.episodes,
+                        latest_position = eof_position,
+                        duration_seconds = state.duration_seconds,
+                        "premature EOF による demux 再接続エピソード上限に達しました"
+                    );
+                    broadcast_error(
+                        &state,
+                        format!("入力読み取りに失敗: {origin_error}; 再接続上限に達しました"),
+                    );
+                    eof = true;
+                    continue;
+                };
+                reconnect.begin_premature_eof_recheck(eof_position);
+                match attempt_reconnect_episode(
+                    &mut ictx,
+                    &state,
+                    &origin_error,
+                    resume_target,
+                    reconnect.episodes,
+                ) {
+                    ReconnectEpisodeOutcome::Reconnected => {
+                        reconnect.needs_reopen = false;
+                        reconnect.pending_origin_error = None;
+                    }
+                    ReconnectEpisodeOutcome::Interrupted => {
+                        reconnect.needs_reopen = true;
+                        reconnect.pending_origin_error = Some(origin_error);
+                    }
+                    ReconnectEpisodeOutcome::Cancelled => return,
+                    ReconnectEpisodeOutcome::Failed => {
+                        reconnect.needs_reopen = false;
+                        reconnect.pending_origin_error = None;
+                        reconnect.clear_premature_eof_recheck();
+                        eof = true;
+                    }
+                }
             }
             Err(ffmpeg::Error::InvalidData) => {}
             Err(error) => {
@@ -1583,84 +2300,82 @@ fn run_demux_thread(
                     thread::sleep(Duration::from_millis(1));
                     continue;
                 }
-                let error_text = error.to_string();
-                if is_http_forbidden_message(&error_text) {
-                    // 403 は自動再解決の判定材料なので、固定文言へ上書きせず停止する。
-                    broadcast_error(&state, error_text);
-                    eof = true;
-                    continue;
-                }
-                let latest_position = resume_position_after_reopen(&state).max(0.0);
+                let error_text = redact_manifest_error_text(&error.to_string());
+                let current_pts = current_stream_pts(&state);
+                let latest_position = current_pts
+                    .unwrap_or_else(|| resume_position_after_reopen(&state))
+                    .max(0.0);
+                let eof_position = max_stream_pts(&state)
+                    .unwrap_or_else(|| resume_position_after_reopen(&state))
+                    .max(0.0);
+                // 評価順: near_eof -> 確定 HTTP 4xx -> 非リモート即エラー -> reconnect_episodes 上限
                 let near_eof = !state.is_live
                     && state.duration_seconds.is_finite()
                     && state.duration_seconds > 0.0
-                    && latest_position >= (state.duration_seconds - 0.3).max(0.0);
+                    && eof_position >= (state.duration_seconds - 0.3).max(0.0);
                 if near_eof {
                     // HTTP サーバによっては最終バイト直後の close が read error として
-                    //  surface する。既に終端まで読めているなら再接続せず EOF として扱う。
+                    // surface する。既に終端まで読めているなら再接続せず EOF として扱う。
                     eof = true;
                     broadcast_eof(&state);
                     continue;
                 }
-                if reconnect_attempts >= 2 {
+                if is_permanent_http_ffmpeg_error(&error)
+                    || is_permanent_http_client_error_message(&error_text)
+                {
+                    tracing::warn!(
+                        stage = "demux",
+                        error = %error_text,
+                        "確定 HTTP 4xx エラーを受信したため同一 URL バックオフ再接続を省略します"
+                    );
+                    broadcast_error(&state, error_text);
+                    eof = true;
+                    continue;
+                }
+                if !is_remote_http_location(&state.input.location) {
+                    tracing::warn!(
+                        stage = "demux",
+                        error = %error_text,
+                        "非リモート入力の読み取り失敗のため再接続を省略します"
+                    );
+                    broadcast_error(&state, format!("入力読み取りに失敗: {error_text}"));
+                    eof = true;
+                    continue;
+                }
+                let Some(resume_target) = reconnect.begin_episode(current_pts, latest_position)
+                else {
+                    tracing::warn!(
+                        stage = "demux",
+                        episodes = reconnect.episodes,
+                        error = %error_text,
+                        "demux 再接続エピソード上限に達しました"
+                    );
                     broadcast_error(
                         &state,
                         format!("入力読み取りに失敗: {error_text}; 再接続上限に達しました"),
                     );
                     eof = true;
                     continue;
-                }
-                reconnect_attempts += 1;
-                match reopen_input(&state) {
-                    Ok(mut reopened) => {
-                        state.interrupt.store(false, Ordering::Release);
-                        if state.is_live {
-                            // ライブ配信では過去位置へシークせずライブエッジから再開する。
-                            // 共有 LivePtsAnchor の再同期エポック更新は帯域外で行わず、
-                            // インバンドの DemuxEvent::Reconnect { None } を受信した映像デコーダ側で
-                            // キュー内旧パケット消費後に実行し、旧パケット誤確定と DASH 片側干渉を防ぐ。
-                            *state
-                                .stream_positions
-                                .lock()
-                                .expect("stream positions poisoned") = (None, None);
-                            broadcast_reconnect(&state, None);
-                            ictx = reopened;
-                            eprintln!("ライブ入力が切断されたためライブエッジから再接続しました");
-                        } else {
-                            let resume_target = latest_position;
-                            match perform_seek(&mut reopened, state.origin_seconds, resume_target) {
-                                Ok(()) => {
-                                    // decoder 内の連続した圧縮状態は再接続後の packet と
-                                    // 整合しないため、通常 seek と同じ flush event を配信する。
-                                    // 既存 packet queue と decode 済み出力は保持し、
-                                    // decoder の圧縮状態だけを再接続境界で flush する。
-                                    *state
-                                        .stream_positions
-                                        .lock()
-                                        .expect("stream positions poisoned") = (None, None);
-                                    broadcast_reconnect(&state, Some(resume_target));
-                                    ictx = reopened;
-                                    eprintln!(
-                                        "入力が切断されたため {resume_target:.3} 秒から再接続しました"
-                                    );
-                                }
-                                Err(seek_error) => {
-                                    broadcast_error(
-                                        &state,
-                                        format!(
-                                            "入力読み取りに失敗: {error_text}; 再接続後の位置復帰に失敗: {seek_error}"
-                                        ),
-                                    );
-                                    eof = true;
-                                }
-                            }
-                        }
+                };
+                match attempt_reconnect_episode(
+                    &mut ictx,
+                    &state,
+                    &error_text,
+                    resume_target,
+                    reconnect.episodes,
+                ) {
+                    ReconnectEpisodeOutcome::Reconnected => {
+                        reconnect.needs_reopen = false;
+                        reconnect.pending_origin_error = None;
                     }
-                    Err(reopen_error) => {
-                        broadcast_error(
-                            &state,
-                            format!("入力読み取りに失敗: {error_text}; {reopen_error}"),
-                        );
+                    ReconnectEpisodeOutcome::Interrupted => {
+                        reconnect.needs_reopen = true;
+                        reconnect.pending_origin_error = Some(error_text);
+                    }
+                    ReconnectEpisodeOutcome::Cancelled => return,
+                    ReconnectEpisodeOutcome::Failed => {
+                        reconnect.needs_reopen = false;
+                        reconnect.pending_origin_error = None;
                         eof = true;
                     }
                 }
@@ -1701,7 +2416,7 @@ mod tests {
         }
     }
 
-    fn ffmpeg_executable() -> PathBuf {
+    pub(super) fn ffmpeg_executable() -> PathBuf {
         let root = std::env::var("FFMPEG_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| {
@@ -2069,7 +2784,7 @@ mod tests {
             None,
         );
         let mut opts = BTreeMap::new();
-        apply_direct_manifest_probe_options(&mut opts, &audio_src, false, true);
+        apply_direct_manifest_probe_options(&mut opts, &audio_src, false, true, false);
         assert_eq!(opts.get("tcp_nodelay").map(String::as_str), Some("1"));
         assert_eq!(opts.get("fpsprobesize").map(String::as_str), Some("0"));
         assert_eq!(opts.get("probesize").map(String::as_str), Some("131072"));
@@ -2085,7 +2800,7 @@ mod tests {
             Some(1080),
         );
         let mut opts = BTreeMap::new();
-        apply_direct_manifest_probe_options(&mut opts, &video_1080, true, false);
+        apply_direct_manifest_probe_options(&mut opts, &video_1080, true, false, false);
         assert_eq!(opts.get("probesize").map(String::as_str), Some("262144"));
         assert_eq!(
             opts.get("analyzeduration").map(String::as_str),
@@ -2099,7 +2814,7 @@ mod tests {
             Some(2160),
         );
         let mut opts = BTreeMap::new();
-        apply_direct_manifest_probe_options(&mut opts, &video_4k, true, false);
+        apply_direct_manifest_probe_options(&mut opts, &video_4k, true, false, false);
         assert_eq!(opts.get("probesize").map(String::as_str), Some("1048576"));
 
         let video_unknown = make_source(
@@ -2109,7 +2824,7 @@ mod tests {
             None,
         );
         let mut opts = BTreeMap::new();
-        apply_direct_manifest_probe_options(&mut opts, &video_unknown, true, false);
+        apply_direct_manifest_probe_options(&mut opts, &video_unknown, true, false, false);
         assert_eq!(opts.get("probesize").map(String::as_str), Some("1048576"));
 
         // HLS は直接単一ストリームプローブ対象外
@@ -2120,7 +2835,7 @@ mod tests {
             Some(1080),
         );
         let mut opts = BTreeMap::new();
-        apply_direct_manifest_probe_options(&mut opts, &hls, true, false);
+        apply_direct_manifest_probe_options(&mut opts, &hls, true, false, false);
         assert!(opts.is_empty());
 
         // 明示 lavf_options は上書きされない
@@ -2128,10 +2843,128 @@ mod tests {
             ("probesize".to_string(), "524288".to_string()),
             ("tcp_nodelay".to_string(), "0".to_string()),
         ]);
-        apply_direct_manifest_probe_options(&mut opts, &video_1080, true, false);
+        apply_direct_manifest_probe_options(&mut opts, &video_1080, true, false, false);
         assert_eq!(opts.get("probesize").map(String::as_str), Some("524288"));
         assert_eq!(opts.get("tcp_nodelay").map(String::as_str), Some("0"));
         assert_eq!(opts.get("fpsprobesize").map(String::as_str), Some("0"));
+    }
+
+    #[test]
+    fn direct_manifest_probe_options_combined_stream_height_live_and_fps_guards() {
+        let make_combined = |height: Option<u32>, fps: Option<f64>| StreamSource {
+            url: "https://rr1---sn-test.googlevideo.com/videoplayback?itag=22".to_string(),
+            format_id: "22".to_string(),
+            protocol: "https".to_string(),
+            extension: "mp4".to_string(),
+            headers: BTreeMap::new(),
+            codec: "avc1".to_string(),
+            width: None,
+            height,
+            fps,
+        };
+
+        // <=1080p VOD・fps あり
+        let mut opts = BTreeMap::new();
+        apply_direct_manifest_probe_options(
+            &mut opts,
+            &make_combined(Some(1080), Some(30.0)),
+            true,
+            true,
+            false,
+        );
+        assert_eq!(opts.get("tcp_nodelay").map(String::as_str), Some("1"));
+        assert_eq!(opts.get("probesize").map(String::as_str), Some("524288"));
+        assert_eq!(
+            opts.get("analyzeduration").map(String::as_str),
+            Some("500000")
+        );
+        assert_eq!(opts.get("fpsprobesize").map(String::as_str), Some("0"));
+
+        // <=1080p VOD・fps なし（fpsprobesize=0 は付与しない）
+        let mut opts = BTreeMap::new();
+        apply_direct_manifest_probe_options(
+            &mut opts,
+            &make_combined(Some(720), None),
+            true,
+            true,
+            false,
+        );
+        assert_eq!(opts.get("tcp_nodelay").map(String::as_str), Some("1"));
+        assert_eq!(opts.get("probesize").map(String::as_str), Some("524288"));
+        assert_eq!(
+            opts.get("analyzeduration").map(String::as_str),
+            Some("500000")
+        );
+        assert_eq!(opts.get("fpsprobesize"), None);
+
+        // 4K (>1080p) VOD・fps あり（probesize は 1048576 を維持）
+        let mut opts = BTreeMap::new();
+        apply_direct_manifest_probe_options(
+            &mut opts,
+            &make_combined(Some(2160), Some(60.0)),
+            true,
+            true,
+            false,
+        );
+        assert_eq!(opts.get("tcp_nodelay").map(String::as_str), Some("1"));
+        assert_eq!(opts.get("probesize").map(String::as_str), Some("1048576"));
+        assert_eq!(
+            opts.get("analyzeduration").map(String::as_str),
+            Some("500000")
+        );
+        assert_eq!(opts.get("fpsprobesize").map(String::as_str), Some("0"));
+
+        // 解像度不明（None / 0）VOD（probesize=1048576, analyzeduration=1000000）
+        for height in [None, Some(0)] {
+            let mut opts = BTreeMap::new();
+            apply_direct_manifest_probe_options(
+                &mut opts,
+                &make_combined(height, None),
+                true,
+                true,
+                false,
+            );
+            assert_eq!(opts.get("tcp_nodelay").map(String::as_str), Some("1"));
+            assert_eq!(opts.get("probesize").map(String::as_str), Some("1048576"));
+            assert_eq!(
+                opts.get("analyzeduration").map(String::as_str),
+                Some("1000000")
+            );
+            assert_eq!(opts.get("fpsprobesize"), None);
+        }
+
+        // ライブ配信（1080p でも analyzeduration=1000000）
+        let mut opts = BTreeMap::new();
+        apply_direct_manifest_probe_options(
+            &mut opts,
+            &make_combined(Some(1080), Some(60.0)),
+            true,
+            true,
+            true,
+        );
+        assert_eq!(opts.get("tcp_nodelay").map(String::as_str), Some("1"));
+        assert_eq!(opts.get("probesize").map(String::as_str), Some("524288"));
+        assert_eq!(
+            opts.get("analyzeduration").map(String::as_str),
+            Some("1000000")
+        );
+        assert_eq!(opts.get("fpsprobesize").map(String::as_str), Some("0"));
+
+        // ライブ配信 4K（probesize=1048576, analyzeduration=1000000）
+        let mut opts = BTreeMap::new();
+        apply_direct_manifest_probe_options(
+            &mut opts,
+            &make_combined(Some(2160), None),
+            true,
+            true,
+            true,
+        );
+        assert_eq!(opts.get("probesize").map(String::as_str), Some("1048576"));
+        assert_eq!(
+            opts.get("analyzeduration").map(String::as_str),
+            Some("1000000")
+        );
+        assert_eq!(opts.get("fpsprobesize"), None);
     }
 
     #[test]
@@ -2396,5 +3229,1390 @@ mod tests {
         stop_server.store(true, Ordering::Release);
         let _ = std::net::TcpStream::connect(addr);
         let _ = server_join.join();
+    }
+
+    #[test]
+    fn i474_p2_03_ffmpeg_input_options_sets_bounded_reconnect_for_non_hls_remote_only() {
+        let non_hls = MediaInput::remote(
+            "HTTPS://rr1.googlevideo.com/videoplayback?id=1".to_string(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+        );
+        let opts = ffmpeg_input_options(&non_hls);
+        assert_eq!(opts.get("reconnect"), Some("1"));
+        assert_eq!(opts.get("reconnect_on_network_error"), Some("1"));
+        assert_eq!(opts.get("reconnect_delay_max"), Some("2"));
+        assert_eq!(opts.get("reconnect_max_retries"), Some("2"));
+        assert_eq!(opts.get("reconnect_streamed"), None);
+        assert_eq!(opts.get("reconnect_at_eof"), None);
+
+        // 明示指定された lavf_options は既定値で上書きしない
+        let mut custom_lavf = BTreeMap::new();
+        custom_lavf.insert("reconnect_max_retries".to_string(), "0".to_string());
+        let overridden = MediaInput::remote(
+            "http://127.0.0.1:8080/video.webm".to_string(),
+            BTreeMap::new(),
+            custom_lavf,
+        );
+        let overridden_opts = ffmpeg_input_options(&overridden);
+        assert_eq!(overridden_opts.get("reconnect_max_retries"), Some("0"));
+        assert_eq!(overridden_opts.get("reconnect"), Some("1"));
+
+        // HLS（大文字拡張子・クエリ付きを含む）には自動補完しない
+        let hls = MediaInput::remote(
+            "https://example.com/live/INDEX.M3U8?token=abc".to_string(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+        );
+        let hls_opts = ffmpeg_input_options(&hls);
+        assert_eq!(hls_opts.get("reconnect"), None);
+        assert_eq!(hls_opts.get("reconnect_max_retries"), None);
+
+        // ローカル入力には自動補完しない
+        let local = MediaInput::local(Path::new("clip.mkv"));
+        let local_opts = ffmpeg_input_options(&local);
+        assert_eq!(local_opts.get("reconnect"), None);
+    }
+
+    #[test]
+    fn i474_p2_04_reconnect_tracker_high_water_progress_reset_and_cap() {
+        // VOD: 高水位 + 2.0s 未満の進行ではリセットされず MAX_RECONNECT_EPISODES で止まる
+        let mut vod = ReconnectTracker::default();
+        assert_eq!(vod.begin_episode(Some(10.0), 0.0), Some(10.0));
+        assert_eq!(vod.episodes, 1);
+        // 終端付近のような小幅前進（+0.4s）ではリセットしない
+        assert!(!vod.note_packet_progress(false, Some(10.4)));
+        assert_eq!(vod.episodes, 1);
+        // 再接続直後に PTS 未取得（None）で即再切断しても古い fallback(0.0) へ巻き戻らない
+        assert_eq!(vod.begin_episode(None, 0.0), Some(10.0));
+        assert_eq!(vod.episodes, 2);
+        // 上限到達時は開始不可
+        assert_eq!(vod.begin_episode(Some(10.8), 0.0), None);
+        // 高水位 + 2.0s 以上前進するとリセットされる
+        assert!(vod.note_packet_progress(false, Some(12.0)));
+        assert_eq!(vod.episodes, 0);
+        assert_eq!(vod.high_water_sec, None);
+
+        // Live: 64 パケット読んでも高水位 + 2.0s 未満ならリセットしない（同一破損セグメント再取得対策）
+        let mut live = ReconnectTracker::default();
+        assert_eq!(live.begin_episode(Some(50.0), 0.0), Some(50.0));
+        for _ in 0..RECONNECT_PROGRESS_RESET_PACKETS {
+            assert!(!live.note_packet_progress(true, Some(51.5)));
+        }
+        assert_eq!(live.episodes, 1);
+        // 2.0s 超かつ 64 パケット以上ならリセットされる
+        assert!(live.note_packet_progress(true, Some(52.0)));
+        assert_eq!(live.episodes, 0);
+
+        // PTS 欠損ストリームのみ 64 パケットで代替リセット
+        let mut no_pts = ReconnectTracker::default();
+        assert_eq!(no_pts.begin_episode(None, 0.0), Some(0.0));
+        for _ in 0..(RECONNECT_PROGRESS_RESET_PACKETS - 1) {
+            assert!(!no_pts.note_packet_progress(false, None));
+        }
+        assert!(no_pts.note_packet_progress(false, None));
+        assert_eq!(no_pts.episodes, 0);
+    }
+
+    #[test]
+    fn i474_p2_05_wait_reconnect_backoff_interrupts_within_200ms() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let interrupt = Arc::new(AtomicBool::new(false));
+
+        let cancel_trigger = Arc::clone(&cancel);
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(25));
+            cancel_trigger.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let outcome = wait_reconnect_backoff(Duration::from_millis(750), &cancel, &interrupt);
+        let elapsed = started.elapsed();
+        let _ = trigger.join();
+        assert_eq!(outcome, BackoffWaitResult::Cancelled);
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "cancel response exceeded 200ms: {:?}",
+            elapsed
+        );
+
+        cancel.store(false, Ordering::Release);
+        let interrupt_trigger = Arc::clone(&interrupt);
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(25));
+            interrupt_trigger.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let outcome = wait_reconnect_backoff(Duration::from_millis(750), &cancel, &interrupt);
+        let elapsed = started.elapsed();
+        let _ = trigger.join();
+        assert_eq!(outcome, BackoffWaitResult::Interrupted);
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "interrupt response exceeded 200ms: {:?}",
+            elapsed
+        );
+    }
+
+    fn generate_long_av_clip(path: &Path, duration_seconds: f64) {
+        let dur = format!("{duration_seconds:.2}");
+        let status = Command::new(ffmpeg_executable())
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c=blue:s=64x64:r=10:d={dur}"),
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("sine=frequency=440:sample_rate=44100:duration={dur}"),
+                "-c:v",
+                "libvpx-vp9",
+                "-pix_fmt",
+                "yuv420p",
+                "-deadline",
+                "realtime",
+                "-cpu-used",
+                "8",
+                "-c:a",
+                "pcm_s16le",
+            ])
+            .arg(path)
+            .status()
+            .expect("ffmpeg を実行できること");
+        assert!(status.success(), "テスト用映像・音声クリップ生成に失敗");
+    }
+
+    #[test]
+    fn i474_p2_06_demux_reconnects_after_transient_503_and_aborts_immediately_on_403_and_410() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let clip = TempTestFile::new("mkv");
+        generate_long_av_clip(clip.path(), 1.5);
+        let payload = std::fs::read(clip.path()).expect("read clip");
+        let cut_at = (payload.len() / 3).max(4096).min(payload.len() - 1);
+
+        // (a) 初回途中切断 -> 503 -> 200 OK でバックオフ再接続し EOF まで完走する
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            let addr = listener.local_addr().expect("local addr");
+            let hits = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let hits_srv = Arc::clone(&hits);
+            let stop_srv = Arc::clone(&stop);
+            let payload_srv = payload.clone();
+            let server = thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop_srv.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Ok(mut stream) = stream else {
+                        break;
+                    };
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                    let _ = stream.read(&mut buf);
+                    let req = String::from_utf8_lossy(&buf);
+                    let hit = hits_srv.fetch_add(1, Ordering::AcqRel);
+                    if hit == 0 {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Type: video/x-matroska\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload_srv.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(&payload_srv[..cut_at]);
+                        let _ = stream.flush();
+                    } else if hit == 1 {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        let _ = stream.flush();
+                    } else {
+                        // Range リクエストがあれば対応し、なければ全量返す
+                        let start = req
+                            .lines()
+                            .find_map(|line| {
+                                let lower = line.to_ascii_lowercase();
+                                let rest = lower.strip_prefix("range: bytes=")?;
+                                rest.split('-').next()?.parse::<usize>().ok()
+                            })
+                            .unwrap_or(0)
+                            .min(payload_srv.len());
+                        let slice = &payload_srv[start..];
+                        let header = if start > 0 {
+                            format!(
+                                "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {}-{}/{}\r\nContent-Type: video/x-matroska\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                start,
+                                payload_srv.len().saturating_sub(1),
+                                payload_srv.len(),
+                                slice.len()
+                            )
+                        } else {
+                            format!(
+                                "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Type: video/x-matroska\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                slice.len()
+                            )
+                        };
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(slice);
+                        let _ = stream.flush();
+                    }
+                }
+            });
+
+            // demux.rs 第 2 段バックオフを直接検証するため FFmpeg 内部 reconnect は無効化する
+            let mut lavf = BTreeMap::new();
+            lavf.insert("reconnect".to_string(), "0".to_string());
+            let input =
+                MediaInput::remote(format!("http://{addr}/stream.mkv"), BTreeMap::new(), lavf);
+            let opened =
+                SharedPacketDemuxer::open_with_selection(input, None, 256 * 1024, true, true)
+                    .expect("open remote stream");
+            let video = opened.demuxer.video_stream().expect("video stream");
+            let audio = opened.demuxer.audio_stream().expect("audio stream");
+            let audio_join = thread::spawn(move || {
+                while let Some(ev) = audio.pop() {
+                    if matches!(ev, DemuxEvent::Eof | DemuxEvent::Error(_)) {
+                        break;
+                    }
+                }
+            });
+            let mut saw_reconnect = false;
+            let mut saw_eof = false;
+            loop {
+                match video.pop() {
+                    Some(DemuxEvent::Reconnect { .. }) => saw_reconnect = true,
+                    Some(DemuxEvent::Eof) => {
+                        saw_eof = true;
+                        break;
+                    }
+                    Some(DemuxEvent::Error(err)) => {
+                        panic!("503 後の再接続で回復せずエラー終了した: {err}");
+                    }
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+            opened.demuxer.stop();
+            let _ = audio_join.join();
+            stop.store(true, Ordering::Release);
+            let _ = std::net::TcpStream::connect(addr);
+            let _ = server.join();
+            assert!(
+                saw_reconnect,
+                "503 後のバックオフ再接続で Reconnect が発行されること"
+            );
+            assert!(saw_eof, "再接続後に EOF まで完走すること");
+            assert!(
+                hits.load(Ordering::Acquire) >= 3,
+                "初回切断 + 503 + 200 の 3 回以上の接続が発生すること"
+            );
+        }
+
+        // (b) 410 Gone と (c) 403 Forbidden はバックオフ再試行せず 1 回の再オープンで即打ち切る
+        for (status_line, label) in [
+            ("HTTP/1.1 410 Gone", "410"),
+            ("HTTP/1.1 403 Forbidden", "403"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            let addr = listener.local_addr().expect("local addr");
+            let hits = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let hits_srv = Arc::clone(&hits);
+            let stop_srv = Arc::clone(&stop);
+            let payload_srv = payload.clone();
+            let status_owned = status_line.to_string();
+            let server = thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop_srv.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Ok(mut stream) = stream else {
+                        break;
+                    };
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                    let _ = stream.read(&mut buf);
+                    let hit = hits_srv.fetch_add(1, Ordering::AcqRel);
+                    if hit == 0 {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Type: video/x-matroska\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload_srv.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(&payload_srv[..cut_at]);
+                        let _ = stream.flush();
+                    } else {
+                        let response = format!(
+                            "{status_owned}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.flush();
+                    }
+                }
+            });
+
+            let fake_sig = ["SECRET", "123"].concat();
+            let mut lavf = BTreeMap::new();
+            lavf.insert("reconnect".to_string(), "0".to_string());
+            let input = MediaInput::remote(
+                format!("http://{addr}/stream.mkv?sig={fake_sig}"),
+                BTreeMap::new(),
+                lavf,
+            );
+            let opened =
+                SharedPacketDemuxer::open_with_selection(input, None, 256 * 1024, true, true)
+                    .expect("open remote stream");
+            let video = opened.demuxer.video_stream().expect("video stream");
+            let audio = opened.demuxer.audio_stream().expect("audio stream");
+            let audio_join = thread::spawn(move || {
+                while let Some(ev) = audio.pop() {
+                    if matches!(ev, DemuxEvent::Eof | DemuxEvent::Error(_)) {
+                        break;
+                    }
+                }
+            });
+            let mut error_message = None;
+            loop {
+                match video.pop() {
+                    Some(DemuxEvent::Error(err)) => {
+                        error_message = Some(err);
+                        break;
+                    }
+                    Some(DemuxEvent::Eof) | None => break,
+                    Some(_) => {}
+                }
+            }
+            opened.demuxer.stop();
+            let _ = audio_join.join();
+            stop.store(true, Ordering::Release);
+            let _ = std::net::TcpStream::connect(addr);
+            let _ = server.join();
+            let error_message = error_message
+                .unwrap_or_else(|| panic!("HTTP {label} で DemuxEvent::Error が送出されること"));
+            assert!(
+                !error_message.contains(&fake_sig),
+                "エラー文言に秘密情報が漏洩していないこと: {error_message}"
+            );
+            assert!(
+                !error_message.contains("回試行"),
+                "HTTP {label} は 3 回バックオフ完走せず即打ち切りされること: {error_message}"
+            );
+            assert_eq!(
+                hits.load(Ordering::Acquire),
+                2,
+                "HTTP {label} は初回接続 + 1 回目の再オープンのみで打ち切られること"
+            );
+        }
+    }
+
+    #[test]
+    fn i474_p2_07_demux_stop_during_reconnect_backoff_completes_within_200ms() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let clip = TempTestFile::new("mkv");
+        generate_long_av_clip(clip.path(), 1.5);
+        let payload = std::fs::read(clip.path()).expect("read clip");
+        let cut_at = (payload.len() / 3).max(4096).min(payload.len() - 1);
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (retry_hit_tx, retry_hit_rx) = mpsc::channel::<usize>();
+        let hits_srv = Arc::clone(&hits);
+        let stop_srv = Arc::clone(&stop);
+        let payload_srv = payload.clone();
+        let server = thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_srv.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(mut stream) = stream else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                let _ = stream.read(&mut buf);
+                let hit = hits_srv.fetch_add(1, Ordering::AcqRel);
+                if hit == 0 {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nAccept-Ranges: none\r\nContent-Type: video/x-matroska\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload_srv.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&payload_srv[..cut_at]);
+                    let _ = stream.flush();
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    let _ = stream.flush();
+                    let _ = retry_hit_tx.send(hit);
+                }
+            }
+        });
+
+        let mut lavf = BTreeMap::new();
+        lavf.insert("reconnect".to_string(), "0".to_string());
+        lavf.insert("reconnect_on_network_error".to_string(), "0".to_string());
+        let input = MediaInput::remote(format!("http://{addr}/stream.mkv"), BTreeMap::new(), lavf);
+        let opened = SharedPacketDemuxer::open_with_selection(input, None, 256 * 1024, true, true)
+            .expect("open remote stream");
+        let video = opened.demuxer.video_stream().expect("video stream");
+        let audio = opened.demuxer.audio_stream().expect("audio stream");
+        let drain_video = thread::spawn(move || while video.pop().is_some() {});
+        let drain_audio = thread::spawn(move || while audio.pop().is_some() {});
+
+        // 2 回目の 503（250ms バックオフ後 -> 次は 750ms バックオフ待機へ入る）を確実に待つ
+        assert_eq!(
+            retry_hit_rx.recv_timeout(Duration::from_secs(3)),
+            Ok(1),
+            "1 回目の再接続試行 (0ms) が到達すること"
+        );
+        assert_eq!(
+            retry_hit_rx.recv_timeout(Duration::from_secs(3)),
+            Ok(2),
+            "2 回目の再接続試行 (250ms) が到達すること"
+        );
+        let started = Instant::now();
+        opened.demuxer.stop();
+        let elapsed = started.elapsed();
+
+        let _ = drain_video.join();
+        let _ = drain_audio.join();
+        stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = server.join();
+
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "750ms バックオフ待機中の stop() が 200ms 以内に完了すること: {:?}",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn i474_r1_01_pop_control_or_wait_retains_packet_budget_and_wakes_on_seek_or_close() {
+        let shared = Arc::new(SharedPacketMemory::new(16 * 1024));
+        let stream = Arc::new(DemuxPacketStream::new(Arc::clone(&shared), None));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let interrupt = AtomicBool::new(false);
+
+        assert!(stream.push_packet(Packet::new(1024), &cancel, &interrupt, None));
+        assert!(stream.push_packet(Packet::new(1024), &cancel, &interrupt, None));
+        let used_before = stream.inner.lock().unwrap().used_bytes;
+        assert!(used_before >= 2048);
+
+        // 先頭が Packet の間は消費せず、clear + Seek 投入で即座に Seek を受け取る
+        let stream_waiter = Arc::clone(&stream);
+        let cancel_waiter = Arc::clone(&cancel);
+        let (done_tx, done_rx) = mpsc::channel();
+        let waiter = thread::spawn(move || {
+            let ev = stream_waiter.pop_control_or_wait(&cancel_waiter);
+            let _ = done_tx.send(ev);
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(60)).is_err(),
+            "先頭が Packet の間は pop_control_or_wait がパケットを消費してはならない"
+        );
+        assert_eq!(
+            stream.inner.lock().unwrap().used_bytes,
+            used_before,
+            "待機中にパケットメモリ予算が解放されてはならない"
+        );
+
+        stream.clear();
+        stream.push_control(DemuxEvent::Seek {
+            target_seconds: 15.0,
+            generation: 2,
+            cache_leading_frames: false,
+        });
+        let received = done_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("Seek 制御イベントで起床すること");
+        assert!(matches!(
+            received,
+            Some(DemuxEvent::Seek {
+                target_seconds,
+                generation: 2,
+                ..
+            }) if (target_seconds - 15.0).abs() < 1e-6
+        ));
+        let _ = waiter.join();
+
+        // close() で即 None を返す
+        assert!(stream.push_packet(Packet::new(512), &cancel, &interrupt, None));
+        let stream_close = Arc::clone(&stream);
+        let cancel_close = Arc::clone(&cancel);
+        let closer = thread::spawn(move || stream_close.pop_control_or_wait(&cancel_close));
+        stream.close();
+        assert!(closer.join().unwrap().is_none());
+    }
+
+    #[test]
+    fn i474_r1_02_failed_seek_after_backoff_interrupt_clears_needs_reopen_without_duplicate_error()
+    {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let clip = TempTestFile::new("flv");
+        let status = Command::new(ffmpeg_executable())
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=64x64:r=10:d=3.0",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=44100:duration=3.0",
+                "-c:v",
+                "flv1",
+                "-c:a",
+                "aac",
+            ])
+            .arg(clip.path())
+            .status()
+            .expect("ffmpeg を実行できること");
+        assert!(status.success(), "テスト用 flv クリップ生成に失敗");
+        let payload = std::fs::read(clip.path()).expect("read clip");
+        let cut_at = (payload.len() / 3).max(4096).min(payload.len() - 1);
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (retry_hit_tx, retry_hit_rx) = mpsc::channel::<usize>();
+        let hits_srv = Arc::clone(&hits);
+        let stop_srv = Arc::clone(&stop);
+        let payload_srv = payload.clone();
+        let server = thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_srv.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(mut stream) = stream else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                let _ = stream.read(&mut buf);
+                let hit = hits_srv.fetch_add(1, Ordering::AcqRel);
+                if hit == 0 {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nAccept-Ranges: none\r\nContent-Type: video/x-flv\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload_srv.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&payload_srv[..cut_at]);
+                    let _ = stream.flush();
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    let _ = stream.flush();
+                    let _ = retry_hit_tx.send(hit);
+                }
+            }
+        });
+
+        let mut lavf = BTreeMap::new();
+        lavf.insert("reconnect".to_string(), "0".to_string());
+        lavf.insert("reconnect_on_network_error".to_string(), "0".to_string());
+        lavf.insert("seekable".to_string(), "0".to_string());
+        let input = MediaInput::remote(format!("http://{addr}/stream.flv"), BTreeMap::new(), lavf);
+        let opened = SharedPacketDemuxer::open_with_selection(input, None, 256 * 1024, true, true)
+            .expect("open remote stream");
+        let video = opened.demuxer.video_stream().expect("video stream");
+        let audio = opened.demuxer.audio_stream().expect("audio stream");
+        let audio_errors = Arc::new(AtomicUsize::new(0));
+        let audio_errors_bg = Arc::clone(&audio_errors);
+        let drain_video = thread::spawn(move || while video.pop().is_some() {});
+        let drain_audio = thread::spawn(move || {
+            while let Some(ev) = audio.pop() {
+                if matches!(ev, DemuxEvent::Error(_)) {
+                    audio_errors_bg.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+        });
+
+        // 2 回目の 503（250ms 後の試行）到達を待ち、750ms バックオフ中に seek() を発行する
+        assert_eq!(retry_hit_rx.recv_timeout(Duration::from_secs(3)), Ok(1));
+        assert_eq!(retry_hit_rx.recv_timeout(Duration::from_secs(3)), Ok(2));
+
+        // seekable=0 の FLV では perform_seek が失敗し、続く reopen_input も 503 で失敗して Seek 失敗分岐へ到達する。
+        let seek_err = opened.demuxer.seek(2.5);
+        assert!(seek_err.is_err(), "503 継続中の seek() はエラーになること");
+        let hits_after_seek = hits.load(Ordering::Acquire);
+
+        // VOD に対する jump_to_live を同期バリアとして使い、demux スレッドの次周回完了を確定させる
+        assert!(opened.demuxer.jump_to_live(1, 0.0).is_err());
+        assert_eq!(
+            hits.load(Ordering::Acquire),
+            hits_after_seek,
+            "Seek 失敗後に needs_reopen が残留して旧位置へ追加 HTTP 再接続してはならない"
+        );
+
+        // `stop()` はキュー内の未読イベントを drain して破棄するため、
+        // 先に drain_audio スレッドが Seek 失敗の DemuxEvent::Error を受領完了するのを待つ。
+        let error_deadline = Instant::now() + Duration::from_secs(2);
+        while audio_errors.load(Ordering::Acquire) == 0 && Instant::now() < error_deadline {
+            thread::yield_now();
+        }
+        opened.demuxer.stop();
+        let _ = drain_video.join();
+        let _ = drain_audio.join();
+        stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = server.join();
+
+        assert_eq!(
+            audio_errors.load(Ordering::Acquire),
+            1,
+            "Seek 失敗時の DemuxEvent::Error が二重送出されてはならない"
+        );
+    }
+
+    #[test]
+    fn i482_dmx_01_is_premature_remote_eof_boundaries() {
+        // ローカル入力・ライブ・短尺・非有限値は対象外
+        assert!(!is_premature_remote_eof(false, false, 60.0, 10.0));
+        assert!(!is_premature_remote_eof(true, true, 60.0, 10.0));
+        assert!(!is_premature_remote_eof(true, false, 5.0, 1.0));
+        assert!(!is_premature_remote_eof(true, false, 4.9, 0.0));
+        assert!(!is_premature_remote_eof(true, false, f64::NAN, 1.0));
+        assert!(!is_premature_remote_eof(true, false, f64::INFINITY, 1.0));
+        assert!(!is_premature_remote_eof(true, false, 60.0, f64::NAN));
+        // duration - 3.0s 境界の前後
+        assert!(is_premature_remote_eof(true, false, 10.0, 6.99));
+        assert!(!is_premature_remote_eof(true, false, 10.0, 7.0));
+        assert!(!is_premature_remote_eof(true, false, 10.0, 9.5));
+        assert!(is_premature_remote_eof(true, false, 5.1, 2.0));
+        assert!(!is_premature_remote_eof(true, false, 5.1, 2.1));
+    }
+
+    fn generate_short_audio_in_long_container_clip(
+        path: &Path,
+        video_duration: f64,
+        audio_duration: f64,
+    ) {
+        let v_dur = format!("{video_duration:.2}");
+        let a_dur = format!("{audio_duration:.2}");
+        let status = Command::new(ffmpeg_executable())
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c=blue:s=64x64:r=10:d={v_dur}"),
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("sine=frequency=440:sample_rate=44100:duration={a_dur}"),
+                "-c:v",
+                "libvpx-vp9",
+                "-pix_fmt",
+                "yuv420p",
+                "-deadline",
+                "realtime",
+                "-cpu-used",
+                "8",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "64k",
+            ])
+            .arg(path)
+            .status()
+            .expect("ffmpeg を実行できること");
+        assert!(
+            status.success(),
+            "短尺音声入りテストクリップ生成に失敗しました"
+        );
+    }
+
+    fn read_http_request_for_test(stream: &mut std::net::TcpStream) -> String {
+        use std::io::Read;
+
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while request.len() < 16_384 {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(count) => {
+                    request.extend_from_slice(&chunk[..count]);
+                    if request.windows(4).any(|part| part == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&request).into_owned()
+    }
+
+    fn finish_http_stream_for_test(stream: &mut std::net::TcpStream) {
+        use std::io::{Read, Write};
+        use std::net::Shutdown;
+
+        let _ = stream.flush();
+        let _ = stream.shutdown(Shutdown::Write);
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+        let mut chunk = [0u8; 1024];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn write_mkv_range_response_for_test(
+        stream: &mut std::net::TcpStream,
+        req: &str,
+        payload: &[u8],
+    ) {
+        use std::io::Write;
+
+        let start = req
+            .lines()
+            .find_map(|line| {
+                let lower = line.to_ascii_lowercase();
+                let rest = lower.strip_prefix("range: bytes=")?;
+                rest.split('-').next()?.parse::<usize>().ok()
+            })
+            .unwrap_or(0)
+            .min(payload.len());
+        let slice = &payload[start..];
+        let header = if start > 0 {
+            format!(
+                "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {}-{}/{}\r\nContent-Type: video/x-matroska\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                start,
+                payload.len().saturating_sub(1),
+                payload.len(),
+                slice.len()
+            )
+        } else {
+            format!(
+                "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Type: video/x-matroska\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                slice.len()
+            )
+        };
+        if stream.write_all(header.as_bytes()).is_ok() {
+            let _ = stream.write_all(slice);
+        }
+        finish_http_stream_for_test(stream);
+    }
+
+    fn spawn_loopback_http_server_for_test<F>(
+        handler: F,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<AtomicBool>,
+        JoinHandle<()>,
+    )
+    where
+        F: Fn(usize, &str, &mut std::net::TcpStream) + Send + Sync + 'static,
+    {
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let hits_srv = Arc::clone(&hits);
+        let stop_srv = Arc::clone(&stop);
+        let handler = Arc::new(handler);
+        let server = thread::spawn(move || {
+            let mut workers = Vec::new();
+            for stream in listener.incoming() {
+                if stop_srv.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(mut stream) = stream else {
+                    break;
+                };
+                let hit = hits_srv.fetch_add(1, Ordering::AcqRel);
+                let handler = Arc::clone(&handler);
+                workers.push(thread::spawn(move || {
+                    let req = read_http_request_for_test(&mut stream);
+                    handler(hit, &req, &mut stream);
+                }));
+            }
+            for worker in workers {
+                let _ = worker.join();
+            }
+        });
+        (addr, hits, stop, server)
+    }
+
+    #[test]
+    fn i482_dmx_02_remote_premature_eof_reconnects_and_completes_stream() {
+        use std::io::Write;
+
+        let clip = TempTestFile::new("mkv");
+        generate_long_av_clip(clip.path(), 8.0);
+        let payload = Arc::new(std::fs::read(clip.path()).expect("read clip"));
+        let cut_at = (payload.len() / 3).max(8192).min(payload.len() - 1);
+
+        let payload_srv = Arc::clone(&payload);
+        let (addr, hits, stop, server) = spawn_loopback_http_server_for_test(
+            move |hit, req, stream| {
+                if hit == 0 {
+                    // Content-Length を省いて途中バイトで正常 TCP FIN を返し、
+                    // FFmpeg に premature EOF (AVERROR_EOF) を返させる。
+                    let header =
+                        "HTTP/1.1 200 OK\r\nContent-Type: video/x-matroska\r\nConnection: close\r\n\r\n";
+                    if stream.write_all(header.as_bytes()).is_ok() {
+                        let _ = stream.write_all(&payload_srv[..cut_at]);
+                    }
+                    finish_http_stream_for_test(stream);
+                } else {
+                    write_mkv_range_response_for_test(stream, req, &payload_srv);
+                }
+            },
+        );
+
+        let mut lavf = BTreeMap::new();
+        lavf.insert("reconnect".to_string(), "0".to_string());
+        lavf.insert("reconnect_on_network_error".to_string(), "0".to_string());
+        let input = MediaInput::remote(format!("http://{addr}/stream.mkv"), BTreeMap::new(), lavf);
+        let opened = SharedPacketDemuxer::open_with_selection(input, None, 512 * 1024, true, true)
+            .expect("open remote stream");
+        assert!(
+            opened.duration_seconds > PREMATURE_EOF_MIN_DURATION_SECONDS,
+            "テストクリップ尺が 5 秒超であること: {}",
+            opened.duration_seconds
+        );
+        let video = opened.demuxer.video_stream().expect("video stream");
+        let audio = opened.demuxer.audio_stream().expect("audio stream");
+        let audio_join = thread::spawn(move || {
+            let mut audio_errors = Vec::new();
+            while let Some(ev) = audio.pop() {
+                match ev {
+                    DemuxEvent::Eof => break,
+                    DemuxEvent::Error(err) => {
+                        audio_errors.push(err);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            audio_errors
+        });
+
+        let mut saw_reconnect = false;
+        let mut saw_eof = false;
+        let mut packets_after_reconnect = 0usize;
+        let mut max_pts_seconds = 0.0_f64;
+        let v_tb = opened.video.expect("video info").time_base;
+        loop {
+            match video.pop() {
+                Some(DemuxEvent::Packet(pkt)) => {
+                    if let Some(pts) = pkt.pts() {
+                        max_pts_seconds = max_pts_seconds.max(pts as f64 * f64::from(v_tb));
+                    }
+                    if saw_reconnect {
+                        packets_after_reconnect += 1;
+                    }
+                }
+                Some(DemuxEvent::Reconnect { .. }) => saw_reconnect = true,
+                Some(DemuxEvent::Eof) => {
+                    saw_eof = true;
+                    break;
+                }
+                Some(DemuxEvent::Error(err)) => {
+                    panic!("premature EOF 後の再接続でエラー終了した: {err}");
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        opened.demuxer.stop();
+        let audio_errors = audio_join.join().expect("audio drain join");
+        stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = server.join();
+
+        assert!(
+            audio_errors.is_empty(),
+            "音声側エラーなし: {audio_errors:?}"
+        );
+        assert!(saw_reconnect, "premature EOF で Reconnect が発行されること");
+        assert!(saw_eof, "再接続後に真の EOF まで完走すること");
+        assert!(
+            packets_after_reconnect > 0,
+            "再接続後に後半パケットを読み切ること"
+        );
+        assert!(
+            max_pts_seconds >= opened.duration_seconds - PREMATURE_EOF_MARGIN_SECONDS,
+            "終端付近まで読み切ること: max_pts={max_pts_seconds}, duration={}",
+            opened.duration_seconds
+        );
+        assert!(hits.load(Ordering::Acquire) >= 2);
+    }
+
+    #[test]
+    fn i482_dmx_03_short_track_recheck_confirms_true_eof_without_error() {
+        // コンテナ尺 8.0s に対し音声トラック実データが 2.5s で終わる短尺トラックを模す
+        let clip = TempTestFile::new("mkv");
+        generate_short_audio_in_long_container_clip(clip.path(), 8.0, 2.5);
+        let payload = Arc::new(std::fs::read(clip.path()).expect("read short-audio clip"));
+
+        let payload_srv = Arc::clone(&payload);
+        let (addr, hits, stop, server) =
+            spawn_loopback_http_server_for_test(move |_hit, req, stream| {
+                write_mkv_range_response_for_test(stream, req, &payload_srv);
+            });
+
+        let mut lavf = BTreeMap::new();
+        lavf.insert("reconnect".to_string(), "0".to_string());
+        lavf.insert("reconnect_on_network_error".to_string(), "0".to_string());
+        let input = MediaInput::remote(format!("http://{addr}/short.mkv"), BTreeMap::new(), lavf);
+        // 音声ストリームのみ選択して開く（コンテナ尺 8s に対し音声は 2.5s で終わる）
+        let opened = SharedPacketDemuxer::open_with_selection(input, None, 512 * 1024, false, true)
+            .expect("open short audio stream");
+        assert!(opened.duration_seconds > PREMATURE_EOF_MIN_DURATION_SECONDS);
+        let audio = opened.demuxer.audio_stream().expect("audio stream");
+        let mut saw_reconnect = false;
+        let mut saw_eof = false;
+        loop {
+            match audio.pop() {
+                Some(DemuxEvent::Reconnect { .. }) => saw_reconnect = true,
+                Some(DemuxEvent::Eof) => {
+                    saw_eof = true;
+                    break;
+                }
+                Some(DemuxEvent::Error(err)) => {
+                    panic!("真の短尺トラックがエラー終了してはならない: {err}");
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        opened.demuxer.stop();
+        stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = server.join();
+
+        assert!(
+            saw_reconnect,
+            "1 回目の途中 EOF で再確認再接続が行われること"
+        );
+        assert!(
+            saw_eof,
+            "再確認後に真の短尺終端として正常 EOF が確定すること"
+        );
+        // 再確認 1 回で終了し、エピソード上限まで無駄な再接続を繰り返さないこと
+        assert!(
+            hits.load(Ordering::Acquire) <= 4,
+            "過剰な再接続ループが起きていないこと: hits={}",
+            hits.load(Ordering::Acquire)
+        );
+    }
+
+    #[test]
+    fn i482_dmx_04_premature_eof_reopen_403_promotes_immediately_to_error() {
+        use std::io::Write;
+
+        let clip = TempTestFile::new("mkv");
+        generate_long_av_clip(clip.path(), 8.0);
+        let payload = Arc::new(std::fs::read(clip.path()).expect("read clip"));
+        let cut_at = (payload.len() / 3).max(8192).min(payload.len() - 1);
+
+        let payload_srv = Arc::clone(&payload);
+        let (addr, hits, stop, server) = spawn_loopback_http_server_for_test(
+            move |hit, _req, stream| {
+                if hit == 0 {
+                    let header =
+                        "HTTP/1.1 200 OK\r\nContent-Type: video/x-matroska\r\nConnection: close\r\n\r\n";
+                    if stream.write_all(header.as_bytes()).is_ok() {
+                        let _ = stream.write_all(&payload_srv[..cut_at]);
+                    }
+                    finish_http_stream_for_test(stream);
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    finish_http_stream_for_test(stream);
+                }
+            },
+        );
+
+        let mut lavf = BTreeMap::new();
+        lavf.insert("reconnect".to_string(), "0".to_string());
+        lavf.insert("reconnect_on_network_error".to_string(), "0".to_string());
+        let input = MediaInput::remote(format!("http://{addr}/stream.mkv"), BTreeMap::new(), lavf);
+        let opened = SharedPacketDemuxer::open_with_selection(input, None, 512 * 1024, true, true)
+            .expect("open remote stream");
+        let video = opened.demuxer.video_stream().expect("video stream");
+        let audio = opened.demuxer.audio_stream().expect("audio stream");
+        let audio_join = thread::spawn(move || {
+            while let Some(ev) = audio.pop() {
+                if matches!(ev, DemuxEvent::Eof | DemuxEvent::Error(_)) {
+                    break;
+                }
+            }
+        });
+
+        let mut observed_error = None;
+        loop {
+            match video.pop() {
+                Some(DemuxEvent::Error(err)) => {
+                    observed_error = Some(err);
+                    break;
+                }
+                Some(DemuxEvent::Eof) => {
+                    panic!("403 再オープン失敗が正常 EOF として握りつぶされてはならない");
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        opened.demuxer.stop();
+        let _ = audio_join.join();
+        stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = server.join();
+
+        let err = observed_error.expect("403 が DemuxEvent::Error へ昇格すること");
+        assert!(
+            err.to_ascii_lowercase().contains("403")
+                || err.to_ascii_lowercase().contains("forbidden"),
+            "403 診断が含まれること: {err}"
+        );
+        assert_eq!(
+            hits.load(Ordering::Acquire),
+            2,
+            "初回 + 403 の 2 回で即打ち切りすること"
+        );
+    }
+
+    #[test]
+    fn i482_dmx_05_muxed_short_audio_track_confirms_eof_without_spurious_reconnect() {
+        // 複合コンテナ（映像 8.0s + 音声 2.5s）を映像・音声の両方で開いたとき、
+        // 映像がコンテナ終端まで読めていれば音声短尺で premature EOF を誤検出し
+        // 不要な HTTP 再接続を起こさないこと。
+        let clip = TempTestFile::new("mkv");
+        generate_short_audio_in_long_container_clip(clip.path(), 8.0, 2.5);
+        let payload = Arc::new(std::fs::read(clip.path()).expect("read muxed short-audio clip"));
+
+        let payload_srv = Arc::clone(&payload);
+        let (addr, hits, stop, server) =
+            spawn_loopback_http_server_for_test(move |_hit, req, stream| {
+                write_mkv_range_response_for_test(stream, req, &payload_srv);
+            });
+
+        let mut lavf = BTreeMap::new();
+        lavf.insert("reconnect".to_string(), "0".to_string());
+        lavf.insert("reconnect_on_network_error".to_string(), "0".to_string());
+        let input = MediaInput::remote(
+            format!("http://{addr}/muxed_short_audio.mkv"),
+            BTreeMap::new(),
+            lavf,
+        );
+        let opened = SharedPacketDemuxer::open_with_selection(input, None, 512 * 1024, true, true)
+            .expect("open muxed stream");
+        assert!(opened.duration_seconds > PREMATURE_EOF_MIN_DURATION_SECONDS);
+        let video = opened.demuxer.video_stream().expect("video stream");
+        let audio = opened.demuxer.audio_stream().expect("audio stream");
+        let audio_join = thread::spawn(move || {
+            let mut reconnects = 0usize;
+            let mut saw_eof = false;
+            let mut errors = Vec::new();
+            while let Some(ev) = audio.pop() {
+                match ev {
+                    DemuxEvent::Reconnect { .. } => reconnects += 1,
+                    DemuxEvent::Eof => {
+                        saw_eof = true;
+                        break;
+                    }
+                    DemuxEvent::Error(err) => {
+                        errors.push(err);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            (reconnects, saw_eof, errors)
+        });
+
+        let mut video_reconnects = 0usize;
+        let mut video_eof = false;
+        while let Some(ev) = video.pop() {
+            match ev {
+                DemuxEvent::Reconnect { .. } => video_reconnects += 1,
+                DemuxEvent::Eof => {
+                    video_eof = true;
+                    break;
+                }
+                DemuxEvent::Error(err) => {
+                    panic!("複合コンテナの正常終端でエラー終了してはならない: {err}");
+                }
+                _ => {}
+            }
+        }
+        let (audio_reconnects, audio_eof, audio_errors) = audio_join.join().expect("audio join");
+        opened.demuxer.stop();
+        stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = server.join();
+
+        assert!(video_eof, "映像側が正常 EOF に到達すること");
+        assert!(audio_eof, "音声側が正常 EOF に到達すること");
+        assert!(
+            audio_errors.is_empty(),
+            "音声側エラーなし: {audio_errors:?}"
+        );
+        assert_eq!(
+            video_reconnects, 0,
+            "映像が終端まで読めている複合コンテナで不要な Reconnect が起きないこと"
+        );
+        assert_eq!(
+            audio_reconnects, 0,
+            "音声側にも不要な Reconnect が起きないこと"
+        );
+        assert_eq!(
+            hits.load(Ordering::Acquire),
+            1,
+            "不要な HTTP 再オープンが走らず 1 リクエストで完走すること"
+        );
+    }
+
+    #[test]
+    fn i482_dmx_06_premature_eof_recheck_blocks_progress_reset_for_pts_less_and_asymmetric_mux() {
+        // (a) PTS なし入力で再接続後に 64 パケット超を読んでも premature_eof_recheck_pending と
+        //     episodes が消去されず無限再接続にならないこと。
+        let mut tracker = ReconnectTracker::default();
+        assert!(tracker.begin_episode(None, 0.0).is_some());
+        tracker.begin_premature_eof_recheck(0.0);
+        for _ in 0..(RECONNECT_PROGRESS_RESET_PACKETS + 20) {
+            tracker.note_premature_eof_recheck_progress(None);
+            assert!(
+                !tracker.note_packet_progress(false, None),
+                "premature_eof_recheck_pending 中は PTS なし 64 パケット超で回復リセットしてはならない"
+            );
+        }
+        assert!(tracker.premature_eof_recheck_pending);
+        assert_eq!(tracker.episodes, 1);
+
+        // (b) 複合コンテナで音声 0.2s・映像 3.0s の非対称短尺終端後、再接続シークで
+        //     映像のみ 2.5s (>= 0.2 + 2.0 だが 3.0 + 0.05 未満) が届いても
+        //     premature_eof_recheck_pending が消去されないこと。
+        let mut mux = ReconnectTracker::default();
+        assert_eq!(mux.begin_episode(Some(0.2), 0.2), Some(0.2));
+        mux.begin_premature_eof_recheck(3.0);
+        mux.note_premature_eof_recheck_progress(Some(2.5));
+        assert!(
+            !mux.note_packet_progress(false, Some(2.5)),
+            "前回 max PTS (3.0s) を超える前に episodes や recheck フラグを消してはならない"
+        );
+        assert!(mux.premature_eof_recheck_pending);
+        assert_eq!(mux.episodes, 1);
+
+        // 真に前回 EOF 位置 (3.0 + 0.05s) を超えた後は recheck が解除され、通常どおり回復リセット可能
+        mux.note_premature_eof_recheck_progress(Some(3.2));
+        assert!(!mux.premature_eof_recheck_pending);
+        assert!(mux.note_packet_progress(false, Some(3.2)));
+        assert_eq!(mux.episodes, 0);
+    }
+
+    #[test]
+    fn player_opt_01_seek_stop_pause_resume_close_1000_stress_no_hang() {
+        let dir = tempfile::tempdir().expect("tempdir 作成");
+        let clip_path = dir.path().join("stress_seek_stop.mp4");
+        generate_av_clip(&clip_path);
+        let input = MediaInput::local(&clip_path);
+
+        // 1) 実 SharedPacketDemuxer 上で 1,000 回の seek / pause / resume / stop 連打を検証する。
+        //    小さな共有メモリ上限 (4 KiB) を与えて acquire / wait_stream_budget / pop / EOF 待機を網羅する。
+        let (done_tx, done_rx) = mpsc::channel();
+        let stress_input = input.clone();
+        let stress_thread = thread::spawn(move || {
+            let mut total_ops = 0_usize;
+            for cycle in 0..10_usize {
+                let opened = SharedPacketDemuxer::open_with_selection(
+                    stress_input.clone(),
+                    None,
+                    4 * 1024,
+                    true,
+                    true,
+                )
+                .expect("demuxer open に成功すること");
+                let demuxer = opened.demuxer;
+                let video_stream = demuxer.video_stream().expect("video stream");
+                let audio_stream = demuxer.audio_stream().expect("audio stream");
+                let paused = Arc::new(AtomicBool::new(false));
+                let stop_consumers = Arc::new(AtomicBool::new(false));
+
+                let spawn_consumer =
+                    |stream: Arc<DemuxPacketStream>,
+                     paused_flag: Arc<AtomicBool>,
+                     stop_flag: Arc<AtomicBool>| {
+                        thread::spawn(move || {
+                            while !stop_flag.load(Ordering::Acquire) {
+                                if paused_flag.load(Ordering::Acquire) {
+                                    thread::yield_now();
+                                    continue;
+                                }
+                                if stream.pop().is_none() {
+                                    break;
+                                }
+                            }
+                        })
+                    };
+                let v_consumer = spawn_consumer(
+                    Arc::clone(&video_stream),
+                    Arc::clone(&paused),
+                    Arc::clone(&stop_consumers),
+                );
+                let a_consumer = spawn_consumer(
+                    Arc::clone(&audio_stream),
+                    Arc::clone(&paused),
+                    Arc::clone(&stop_consumers),
+                );
+
+                for step in 0..100_usize {
+                    // pause / resume を交互に切り替え、満杯ブロック状態と消費状態の両方から seek する。
+                    paused.store(step % 3 == 0, Ordering::Release);
+                    let target = ((step % 5) as f64) * 0.1;
+                    demuxer
+                        .seek(target)
+                        .unwrap_or_else(|e| panic!("cycle={cycle} step={step} seek 失敗: {e}"));
+                    total_ops += 1;
+                }
+                // 偶数サイクルは一時停止（満杯待機）のまま、奇数サイクルは消費再開後に stop() する。
+                paused.store(cycle % 2 == 0, Ordering::Release);
+                stop_consumers.store(true, Ordering::Release);
+                demuxer.stop();
+                v_consumer.join().expect("video consumer join");
+                a_consumer.join().expect("audio consumer join");
+            }
+            let _ = done_tx.send(total_ops);
+        });
+
+        let completed_seeks = done_rx
+            .recv_timeout(Duration::from_secs(45))
+            .expect("1,000 回 seek/pause/resume/stop ストレスでハングが発生してはならない");
+        stress_thread.join().expect("stress thread panicked");
+        assert_eq!(completed_seeks, 1_000);
+
+        // 2) DemuxPacketStream::pop / pop_control_or_wait / wait_stream_budget / SharedPacketMemory::acquire の
+        //    1,000 回並行 close / wake / seek 連打で Lost-Wakeup ハング 0 件を確認する。
+        for round in 0..1_000_usize {
+            let mem = Arc::new(SharedPacketMemory::new(2048));
+            let stream = Arc::new(DemuxPacketStream::new(Arc::clone(&mem), Some(2048)));
+            let cancel = Arc::new(AtomicBool::new(false));
+            let interrupt = Arc::new(AtomicBool::new(false));
+            assert!(stream.push_packet(Packet::new(1500), &cancel, &interrupt, None));
+
+            let p_stream = Arc::clone(&stream);
+            let p_cancel = Arc::clone(&cancel);
+            let p_interrupt = Arc::clone(&interrupt);
+            let (prod_tx, prod_rx) = mpsc::channel();
+            let producer = thread::spawn(move || {
+                let _ = p_stream.push_packet(Packet::new(1500), &p_cancel, &p_interrupt, None);
+                let _ = prod_tx.send(());
+            });
+
+            let c_stream = Arc::clone(&stream);
+            let c_cancel = Arc::clone(&cancel);
+            let (cons_tx, cons_rx) = mpsc::channel();
+            let consumer = thread::spawn(move || {
+                if round % 2 == 0 {
+                    let _ = c_stream.pop_control_or_wait(&c_cancel);
+                } else {
+                    // Packet を消費しつつ空待機に入り、Seek または close での起床を検証する
+                    while let Some(ev) = c_stream.pop() {
+                        if matches!(ev, DemuxEvent::Seek { .. }) {
+                            break;
+                        }
+                    }
+                }
+                let _ = cons_tx.send(());
+            });
+
+            if round % 3 == 0 {
+                // 本番 `run_demux_thread` は単一スレッドで `push_packet` 中断後に
+                // `clear()` → `push_control(Seek)` を直列実行するため、先に producer を中断・完了させる。
+                interrupt.store(true, Ordering::SeqCst);
+                mem.wake();
+                stream.wake();
+                if prod_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                    cancel.store(true, Ordering::Release);
+                    mem.wake();
+                    stream.close();
+                    let _ = producer.join();
+                    let _ = consumer.join();
+                    panic!("round={round} producer がハング");
+                }
+                stream.clear();
+                stream.push_control(DemuxEvent::Seek {
+                    target_seconds: 1.0,
+                    generation: round as u64 + 1,
+                    cache_leading_frames: false,
+                });
+            } else {
+                cancel.store(true, Ordering::Release);
+                mem.wake();
+                stream.close();
+                if prod_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                    mem.wake();
+                    stream.close();
+                    let _ = producer.join();
+                    let _ = consumer.join();
+                    panic!("round={round} producer がハング");
+                }
+            }
+
+            if cons_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                cancel.store(true, Ordering::Release);
+                mem.wake();
+                stream.close();
+                let _ = producer.join();
+                let _ = consumer.join();
+                panic!("round={round} consumer がハング");
+            }
+            producer.join().unwrap();
+            consumer.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn player_opt_01_clear_interrupt_if_no_pending_preserves_interrupt_when_control_pending() {
+        let interrupt = AtomicBool::new(true);
+        let pending_controls = AtomicUsize::new(1);
+
+        // pending_controls > 0 の間は interrupt を消さず false を返す（再接続・連続シーク割り込み保護）
+        assert!(!clear_interrupt_if_no_pending(
+            &interrupt,
+            &pending_controls
+        ));
+        assert!(interrupt.load(Ordering::Acquire));
+
+        // pending_controls == 0 になれば安全に interrupt を解除して true を返す
+        pending_controls.store(0, Ordering::SeqCst);
+        assert!(clear_interrupt_if_no_pending(&interrupt, &pending_controls));
+        assert!(!interrupt.load(Ordering::Acquire));
     }
 }

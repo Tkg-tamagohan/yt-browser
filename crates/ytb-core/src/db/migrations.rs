@@ -560,4 +560,14 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: "CREATE INDEX idx_playlist_items_pos ON playlist_items(playlist_id, position);
               CREATE INDEX idx_queue_items_video_pos ON queue_items(video_id, position);",
     },
+    // CORE-OPT-04: 既存 videos.published_at の非標準表記（スペース区切り・Z・時差付き・小数秒）を
+    // UTC ISO-8601（YYYY-MM-DDTHH:MM:SS+00:00）へ一括正規化し、days 絞り込みのインデックスレンジ走査を可能にする。
+    Migration {
+        version: 28,
+        name: "videos_published_at_utc",
+        sql: "UPDATE videos
+                 SET published_at = strftime('%Y-%m-%dT%H:%M:%S+00:00', published_at)
+               WHERE published_at IS NOT NULL
+                 AND published_at NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]+00:00';",
+    },
 ];

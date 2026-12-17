@@ -6,55 +6,87 @@
 //! ソケット、Windows は名前付きパイプ（tokio `windows::named_pipe` で
 //! 追加クレートなしに実装）。
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+#[cfg(test)]
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde_json::{json, Value};
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::Value;
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 
 use crate::util::lock;
 
-/// 転送層の OS 差異を閉じ込める。`connect` がストリームを確立して
+#[cfg(unix)]
+pub(crate) type IpcStream = tokio::net::UnixStream;
+#[cfg(windows)]
+pub(crate) type IpcStream = tokio::net::windows::named_pipe::NamedPipeClient;
+
+/// 転送層の OS 差異を閉じ込める。`connect` または `split` がストリームを
 /// 読み/書きの半端に分割して返す。以降の処理は半端の型にだけ依存する。
 #[cfg(unix)]
 mod imp {
+    #[cfg(test)]
     use std::io;
+    #[cfg(test)]
     use std::path::Path;
     use tokio::net::UnixStream;
 
     pub type ReadHalf = tokio::net::unix::OwnedReadHalf;
     pub type WriteHalf = tokio::net::unix::OwnedWriteHalf;
 
+    pub fn split(stream: UnixStream) -> (ReadHalf, WriteHalf) {
+        stream.into_split()
+    }
+
+    #[cfg(test)]
     pub async fn connect(path: &Path) -> io::Result<(ReadHalf, WriteHalf)> {
-        Ok(UnixStream::connect(path).await?.into_split())
+        Ok(split(UnixStream::connect(path).await?))
     }
 }
 
 #[cfg(windows)]
 mod imp {
+    #[cfg(test)]
     use std::io;
+    #[cfg(test)]
     use std::path::Path;
+    #[cfg(test)]
     use std::time::Duration;
-    use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
+    #[cfg(test)]
+    use tokio::net::windows::named_pipe::ClientOptions;
+    use tokio::net::windows::named_pipe::NamedPipeClient;
 
     // NamedPipeClient には Owned 型の into_split がないため
     // tokio::io::split のジェネリック半端を使う。
     pub type ReadHalf = tokio::io::ReadHalf<NamedPipeClient>;
     pub type WriteHalf = tokio::io::WriteHalf<NamedPipeClient>;
 
+    pub fn split(stream: NamedPipeClient) -> (ReadHalf, WriteHalf) {
+        tokio::io::split(stream)
+    }
+
     /// ERROR_PIPE_BUSY。全パイプインスタンスが使用中＝パイプ自体は存在する。
+    #[cfg(test)]
     const ERROR_PIPE_BUSY: i32 = 231;
     /// BUSY 解消を待つ期限。wait_for_socket が存在を確認した直後の一時的な
     /// 混雑を越えられれば十分な値。
+    #[cfg(test)]
     const CONNECT_DEADLINE: Duration = Duration::from_secs(2);
+    #[cfg(test)]
     const RETRY_INITIAL: Duration = Duration::from_millis(5);
+    #[cfg(test)]
     const RETRY_MAX: Duration = Duration::from_millis(50);
 
+    #[cfg(test)]
     pub async fn connect(path: &Path) -> io::Result<(ReadHalf, WriteHalf)> {
         // 名前付きパイプの接続自体は同期 API。
         // 直前の待機プローブや別クライアントがインスタンスを占有していると
@@ -64,7 +96,7 @@ mod imp {
         let mut backoff = RETRY_INITIAL;
         loop {
             match ClientOptions::new().open(path) {
-                Ok(pipe) => return Ok(tokio::io::split(pipe)),
+                Ok(pipe) => return Ok(split(pipe)),
                 Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
                     let now = std::time::Instant::now();
                     if now >= deadline {
@@ -85,6 +117,10 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// mpv IPC 受信 1 行の最大バイト数（4 MiB、CWE-400 対策）。
 const MAX_IPC_LINE_BYTES: usize = 4 * 1024 * 1024;
+/// 受信スクラッチバッファの初期容量。
+const IPC_SCRATCH_INIT_CAP: usize = 1024;
+/// 受信スクラッチバッファの縮小閾値（64 KiB、CWE-400 ピークメモリ滞留対策）。
+const IPC_SCRATCH_SHRINK_THRESHOLD: usize = 64 * 1024;
 
 /// request_id → 応答待ち送信箱の対応表。
 type PendingMap = HashMap<u64, oneshot::Sender<Result<Value, IpcError>>>;
@@ -101,6 +137,131 @@ pub enum IpcError {
     Mpv(String),
 }
 
+/// `property-change` の型付きデータ（CORE-OPT-11）。
+/// 高頻度な数値・真偽・文字列で `serde_json::Value`（特に数値やオブジェクト木）を避ける。
+#[derive(Debug, Clone, PartialEq)]
+pub enum IpcPropData {
+    Null,
+    Bool(bool),
+    F64(f64),
+    Str(String),
+    Json(Value),
+}
+
+impl IpcPropData {
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::F64(f) => Some(*f),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_json(&self) -> Option<&Value> {
+        match self {
+            Self::Json(v) => Some(v),
+            _ => None,
+        }
+    }
+}
+
+impl From<Value> for IpcPropData {
+    fn from(v: Value) -> Self {
+        match v {
+            Value::Null => Self::Null,
+            Value::Bool(b) => Self::Bool(b),
+            Value::Number(n) => match n.as_f64() {
+                Some(f) => Self::F64(f),
+                None => Self::Json(Value::Number(n)),
+            },
+            Value::String(s) => Self::Str(s),
+            other => Self::Json(other),
+        }
+    }
+}
+
+impl PartialEq<Value> for IpcPropData {
+    fn eq(&self, other: &Value) -> bool {
+        match (self, other) {
+            (Self::Null, Value::Null) => true,
+            (Self::Bool(a), Value::Bool(b)) => a == b,
+            (Self::F64(a), Value::Number(n)) => n.as_f64().is_some_and(|b| a == &b),
+            (Self::Str(a), Value::String(b)) => a == b,
+            (Self::Json(a), b) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for IpcPropData {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PropVisitor;
+
+        impl<'de> Visitor<'de> for PropVisitor {
+            type Value = IpcPropData;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an mpv IPC property value")
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(IpcPropData::Null)
+            }
+
+            fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(IpcPropData::Bool(v))
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(IpcPropData::F64(v as f64))
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(IpcPropData::F64(v as f64))
+            }
+
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(IpcPropData::F64(v))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(IpcPropData::Str(v.to_owned()))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(IpcPropData::Str(v))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                let arr: Vec<Value> =
+                    Deserialize::deserialize(de::value::SeqAccessDeserializer::new(seq))?;
+                Ok(IpcPropData::Json(Value::Array(arr)))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                let obj: serde_json::Map<String, Value> =
+                    Deserialize::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                Ok(IpcPropData::Json(Value::Object(obj)))
+            }
+        }
+
+        deserializer.deserialize_any(PropVisitor)
+    }
+}
+
 /// mpv から非同期に上がる行。プロパティ変化とその他イベントを区別する。
 #[derive(Debug)]
 pub enum IpcEvent {
@@ -109,7 +270,7 @@ pub enum IpcEvent {
         #[allow(dead_code)]
         id: u64,
         name: String,
-        data: Value,
+        data: IpcPropData,
     },
     /// `end-file` や `shutdown` などのイベント。
     Event { name: String, data: Value },
@@ -130,9 +291,19 @@ pub struct IpcClient {
     /// true の間は後続コマンドを即 `IpcError::Closed` として弾き、reader タスクは維持して
     /// ウォッチドッグ `ping()` 失敗から `respawn()` 自動復旧へ乗せる。
     broken: AtomicBool,
+    /// reader タスクが EOF または I/O エラーで終了したフラグ。
+    /// `IpcEvent::Disconnected` の配送や処理より先に同期参照し、
+    /// 終端通知後の継続再生や残留判定の競合（陳腐化）を防ぐ。
+    disconnected: Arc<AtomicBool>,
     #[cfg(test)]
     test_stall_write: AtomicBool,
     reader: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Serialize)]
+struct IpcCommandPayload<'a> {
+    command: &'a [Value],
+    request_id: u64,
 }
 
 impl Drop for IpcClient {
@@ -142,23 +313,52 @@ impl Drop for IpcClient {
 }
 
 impl IpcClient {
-    /// ソケットへ接続し、読み取りタスクを起動する。
-    /// `events` は読み取った非同期イベントの配送先。
+    /// ソケットへ接続し、読み取りタスクを起動する（テスト用）。
+    /// 本番起動経路は `wait_for_socket` が返した接続済みストリームを `from_stream` で再利用する。
+    #[cfg(test)]
     pub async fn connect(path: &Path, events: mpsc::Sender<IpcEvent>) -> Result<Self, IpcError> {
         let (read_half, write_half) = imp::connect(path).await?;
+        Ok(Self::from_halves(read_half, write_half, events))
+    }
+
+    /// 接続済みストリーム（`wait_for_socket` が確立した Unix ソケットまたは
+    /// Windows 名前付きパイプ）を破棄せずそのまま再利用して `IpcClient` を構築する。
+    pub(crate) fn from_stream(stream: IpcStream, events: mpsc::Sender<IpcEvent>) -> Self {
+        let (read_half, write_half) = imp::split(stream);
+        Self::from_halves(read_half, write_half, events)
+    }
+
+    fn from_halves(
+        read_half: imp::ReadHalf,
+        write_half: imp::WriteHalf,
+        events: mpsc::Sender<IpcEvent>,
+    ) -> Self {
         let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(HashMap::new()));
         let last_rx = Arc::new(Mutex::new(Instant::now()));
-        let reader = spawn_reader(read_half, events, pending.clone(), last_rx.clone());
-        Ok(Self {
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let reader = spawn_reader(
+            read_half,
+            events,
+            pending.clone(),
+            last_rx.clone(),
+            disconnected.clone(),
+        );
+        Self {
             writer: AsyncMutex::new(write_half),
             pending,
             next_request_id: AtomicU64::new(1),
             last_rx,
             broken: AtomicBool::new(false),
+            disconnected,
             #[cfg(test)]
             test_stall_write: AtomicBool::new(false),
             reader,
-        })
+        }
+    }
+
+    /// reader タスクの切断終了またはフレーム破損により IPC が使用不能なら true。
+    pub fn is_disconnected(&self) -> bool {
+        self.disconnected.load(Ordering::Acquire) || self.broken.load(Ordering::Acquire)
     }
 
     /// 直近の受信からの経過時間（ウォッチドッグの判定入力）。
@@ -195,8 +395,15 @@ impl IpcClient {
             id: request_id,
         };
 
-        let line = json!({ "command": args, "request_id": request_id }).to_string() + "\n";
-        self.write_payload_at(line.as_bytes(), deadline).await?;
+        let mut payload = Vec::with_capacity(128);
+        let cmd = IpcCommandPayload {
+            command: &args,
+            request_id,
+        };
+        serde_json::to_writer(&mut payload, &cmd)
+            .map_err(|e| IpcError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
+        payload.push(b'\n');
+        self.write_payload_at(&payload, deadline).await?;
 
         match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(res)) => res,
@@ -232,20 +439,31 @@ impl IpcClient {
 
         let deadline = tokio::time::Instant::now() + timeout;
         let count = commands.len();
+        let first_id = self
+            .next_request_id
+            .fetch_add(count as u64, Ordering::Relaxed);
         let mut ids = Vec::with_capacity(count);
-        let mut receivers = Vec::with_capacity(count);
-        let mut payload = String::new();
+        let mut payload = Vec::with_capacity(count * 96);
+        for (i, args) in commands.iter().enumerate() {
+            let request_id = first_id + i as u64;
+            ids.push(request_id);
+            let cmd = IpcCommandPayload {
+                command: args,
+                request_id,
+            };
+            serde_json::to_writer(&mut payload, &cmd).map_err(|e| {
+                IpcError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+            })?;
+            payload.push(b'\n');
+        }
 
+        let mut receivers = Vec::with_capacity(count);
         {
             let mut map = lock(&self.pending);
-            for args in commands {
-                let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
+            for &request_id in &ids {
                 let (tx, rx) = oneshot::channel();
                 map.insert(request_id, tx);
-                ids.push(request_id);
                 receivers.push(rx);
-                payload.push_str(&json!({ "command": args, "request_id": request_id }).to_string());
-                payload.push('\n');
             }
         }
 
@@ -256,7 +474,7 @@ impl IpcClient {
             ids,
         };
 
-        self.write_payload_at(payload.as_bytes(), deadline).await?;
+        self.write_payload_at(&payload, deadline).await?;
 
         let results = tokio::time::timeout_at(deadline, async {
             let mut out = Vec::with_capacity(receivers.len());
@@ -354,19 +572,26 @@ impl Drop for PendingBatchGuard {
 }
 
 enum BoundedLine {
-    Line(String),
+    Line,
     TooLong,
     InvalidUtf8,
     Eof,
 }
 
-/// 1 行上限 `max_bytes` 付きで改行区切り行を読み取る（CWE-400 対策）。
+fn shrink_scratch_if_oversized(buf: &mut Vec<u8>) {
+    if buf.capacity() > IPC_SCRATCH_SHRINK_THRESHOLD {
+        *buf = Vec::with_capacity(IPC_SCRATCH_INIT_CAP);
+    }
+}
+
+/// 1 行上限 `max_bytes` 付きで改行区切り行を呼び出し元のスクラッチ `buf` へ読み取る（CWE-400 対策・CORE-OPT-11）。
 /// 上限を超過した行はメモリを解放しつつ次の `\n` まで読み捨て、後続行と結合させない。
-async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+async fn read_bounded_line_into<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
+    buf: &mut Vec<u8>,
     max_bytes: usize,
 ) -> std::io::Result<BoundedLine> {
-    let mut buf = Vec::new();
+    buf.clear();
     let mut too_long = false;
     let mut saw_any = false;
     loop {
@@ -376,6 +601,7 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
                 return Ok(BoundedLine::Eof);
             }
             if too_long {
+                shrink_scratch_if_oversized(buf);
                 return Ok(BoundedLine::TooLong);
             }
             break;
@@ -385,6 +611,8 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
             if !too_long {
                 if buf.len().saturating_add(pos) > max_bytes {
                     too_long = true;
+                    buf.clear();
+                    shrink_scratch_if_oversized(buf);
                 } else {
                     buf.extend_from_slice(&available[..pos]);
                 }
@@ -400,7 +628,7 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
                 if buf.len().saturating_add(len) > max_bytes {
                     too_long = true;
                     buf.clear();
-                    buf.shrink_to_fit();
+                    shrink_scratch_if_oversized(buf);
                 } else {
                     buf.extend_from_slice(available);
                 }
@@ -411,10 +639,11 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
     if buf.last() == Some(&b'\r') {
         buf.pop();
     }
-    match String::from_utf8(buf) {
-        Ok(s) => Ok(BoundedLine::Line(s)),
-        Err(_) => Ok(BoundedLine::InvalidUtf8),
+    if std::str::from_utf8(buf).is_err() {
+        shrink_scratch_if_oversized(buf);
+        return Ok(BoundedLine::InvalidUtf8);
     }
+    Ok(BoundedLine::Line)
 }
 
 fn spawn_reader(
@@ -422,14 +651,19 @@ fn spawn_reader(
     events: mpsc::Sender<IpcEvent>,
     pending: Arc<Mutex<PendingMap>>,
     last_rx: Arc<Mutex<Instant>>,
+    disconnected: Arc<AtomicBool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut reader = BufReader::new(read);
+        let mut buf = Vec::with_capacity(IPC_SCRATCH_INIT_CAP);
         loop {
-            match read_bounded_line(&mut reader, MAX_IPC_LINE_BYTES).await {
-                Ok(BoundedLine::Line(line)) => {
+            match read_bounded_line_into(&mut reader, &mut buf, MAX_IPC_LINE_BYTES).await {
+                Ok(BoundedLine::Line) => {
                     *lock(&last_rx) = Instant::now();
-                    dispatch_line(&line, &events, &pending);
+                    if let Ok(line) = std::str::from_utf8(&buf) {
+                        dispatch_line(line, &events, &pending);
+                    }
+                    shrink_scratch_if_oversized(&mut buf);
                 }
                 Ok(BoundedLine::TooLong) => {
                     tracing::warn!(
@@ -443,6 +677,8 @@ fn spawn_reader(
                 Ok(BoundedLine::Eof) | Err(_) => break,
             }
         }
+        // pending 解決と Disconnected 通知より先に切断確定を公開する
+        disconnected.store(true, Ordering::Release);
         // 応答待ちのコマンドをすべて失敗させてから切断を通知する
         for (_, tx) in lock(&pending).drain() {
             let _ = tx.send(Err(IpcError::Closed));
@@ -451,7 +687,33 @@ fn spawn_reader(
     })
 }
 
+#[derive(Deserialize)]
+struct PropertyChangeLine<'a> {
+    request_id: Option<u64>,
+    #[serde(borrow)]
+    event: Option<Cow<'a, str>>,
+    id: Option<u64>,
+    #[serde(borrow)]
+    name: Option<Cow<'a, str>>,
+    data: Option<IpcPropData>,
+}
+
 fn dispatch_line(line: &str, events: &mpsc::Sender<IpcEvent>, pending: &Arc<Mutex<PendingMap>>) {
+    if line.contains("\"property-change\"") {
+        if let Ok(msg) = serde_json::from_str::<PropertyChangeLine<'_>>(line) {
+            if msg.request_id.is_none() && msg.event.as_deref() == Some("property-change") {
+                let ev = IpcEvent::PropertyChange {
+                    id: msg.id.unwrap_or(0),
+                    name: msg.name.map(Cow::into_owned).unwrap_or_default(),
+                    data: msg.data.unwrap_or(IpcPropData::Null),
+                };
+                if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = events.try_send(ev) {
+                    tracing::warn!("mpv IPC イベントチャネルが満杯のためイベントを破棄");
+                }
+                return;
+            }
+        }
+    }
     let Ok(v) = serde_json::from_str::<Value>(line) else {
         tracing::debug!(line, "mpv IPC: 解釈不能な行をスキップ");
         return;
@@ -477,7 +739,10 @@ fn dispatch_line(line: &str, events: &mpsc::Sender<IpcEvent>, pending: &Arc<Mute
                 Some(Value::String(s)) => s,
                 _ => String::new(),
             },
-            data: map.remove("data").unwrap_or(Value::Null),
+            data: map
+                .remove("data")
+                .map(IpcPropData::from)
+                .unwrap_or(IpcPropData::Null),
         },
         Some(name) => IpcEvent::Event {
             name: name.to_string(),
@@ -1245,6 +1510,24 @@ mod tests {
         assert_eq!(res, json!(99));
         server_task.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn from_stream_reuses_connected_pipe() {
+        let pipe = pipe_path();
+        let server = fake_mpv_server(&pipe, "").await;
+        let stream = tokio::net::windows::named_pipe::ClientOptions::new()
+            .open(&pipe)
+            .unwrap();
+        let (tx, _rx) = mpsc::channel(8);
+        let client = IpcClient::from_stream(stream, tx);
+        let res = client
+            .command(vec![json!("get_property"), json!("volume")])
+            .await
+            .unwrap();
+        assert_eq!(res, json!(42.0));
+        drop(client);
+        server.await.unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -1254,29 +1537,55 @@ mod bounded_read_tests {
 
     #[tokio::test]
     async fn read_bounded_line_enforces_limit_and_preserves_next_line() {
-        // ちょうど上限長 + 超過行 + 次行の混在入力
+        // ちょうど上限長 + 超過行 + 不正 UTF-8 + 次行の混在入力 + 64 KiB 超過縮小
         let mut data = Vec::new();
         data.extend_from_slice(b"exact\n");
         data.extend_from_slice(b"too_long_line\n");
+        data.extend_from_slice(b"\xff\xfe\n");
         data.extend_from_slice(b"ok\r\n");
         let mut reader = BufReader::with_capacity(4, Cursor::new(data));
+        let mut buf = Vec::with_capacity(IPC_SCRATCH_INIT_CAP);
 
-        match read_bounded_line(&mut reader, 5).await.unwrap() {
-            BoundedLine::Line(s) => assert_eq!(s, "exact"),
+        match read_bounded_line_into(&mut reader, &mut buf, 5)
+            .await
+            .unwrap()
+        {
+            BoundedLine::Line => assert_eq!(std::str::from_utf8(&buf).unwrap(), "exact"),
             _ => panic!("expected exact line"),
         }
-        match read_bounded_line(&mut reader, 5).await.unwrap() {
+        match read_bounded_line_into(&mut reader, &mut buf, 5)
+            .await
+            .unwrap()
+        {
             BoundedLine::TooLong => {}
             _ => panic!("expected TooLong"),
         }
-        match read_bounded_line(&mut reader, 5).await.unwrap() {
-            BoundedLine::Line(s) => assert_eq!(s, "ok"),
+        match read_bounded_line_into(&mut reader, &mut buf, 5)
+            .await
+            .unwrap()
+        {
+            BoundedLine::InvalidUtf8 => {}
+            _ => panic!("expected InvalidUtf8"),
+        }
+        match read_bounded_line_into(&mut reader, &mut buf, 5)
+            .await
+            .unwrap()
+        {
+            BoundedLine::Line => assert_eq!(std::str::from_utf8(&buf).unwrap(), "ok"),
             _ => panic!("expected ok line"),
         }
-        match read_bounded_line(&mut reader, 5).await.unwrap() {
+        match read_bounded_line_into(&mut reader, &mut buf, 5)
+            .await
+            .unwrap()
+        {
             BoundedLine::Eof => {}
             _ => panic!("expected Eof"),
         }
+
+        // capacity > 64 KiB のバッファが縮小されること
+        let mut big = Vec::with_capacity(128 * 1024);
+        shrink_scratch_if_oversized(&mut big);
+        assert!(big.capacity() <= IPC_SCRATCH_SHRINK_THRESHOLD);
     }
 
     #[test]
@@ -1305,7 +1614,39 @@ mod bounded_read_tests {
             IpcEvent::PropertyChange { id, name, data } => {
                 assert_eq!(id, 3);
                 assert_eq!(name, "time-pos");
+                assert_eq!(data, IpcPropData::F64(42.5));
                 assert_eq!(data, json!(42.5));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // JSON 整数は F64(f64) へ統一され、log-message / end-file は全属性を保持する
+        dispatch_line(
+            r#"{"event":"property-change","id":4,"name":"volume","data":100}"#,
+            &tx,
+            &pending,
+        );
+        match rx.try_recv().unwrap() {
+            IpcEvent::PropertyChange { id, name, data } => {
+                assert_eq!(id, 4);
+                assert_eq!(name, "volume");
+                assert_eq!(data, IpcPropData::F64(100.0));
+                assert_eq!(data.as_f64(), Some(100.0));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        dispatch_line(
+            r#"{"event":"log-message","prefix":"ytdl_hook","level":"warn","text":"property-change in text"}"#,
+            &tx,
+            &pending,
+        );
+        match rx.try_recv().unwrap() {
+            IpcEvent::Event { name, data } => {
+                assert_eq!(name, "log-message");
+                assert_eq!(data["prefix"], json!("ytdl_hook"));
+                assert_eq!(data["level"], json!("warn"));
+                assert_eq!(data["text"], json!("property-change in text"));
             }
             other => panic!("unexpected event: {other:?}"),
         }

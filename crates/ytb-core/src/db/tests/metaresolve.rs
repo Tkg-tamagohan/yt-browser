@@ -581,6 +581,7 @@ fn migrate_v22_adds_description_column() {
         path: Arc::new(None),
         history_suppressed: Arc::new(Mutex::new(HashSet::new())),
         import_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        settings_cache: Arc::new(RwLock::new(HashMap::new())),
     };
     let t = db
         .meta_resolve_targets(10)
@@ -611,4 +612,273 @@ fn migrate_v22_adds_description_column() {
         .find(|i| i.video_id == "m_v")
         .expect("一覧に m_v が出る");
     assert_eq!(it.description.as_deref(), Some("説明文"));
+}
+
+/// CORE-OPT-05: `videos_resolve_meta_batch` の単一 SELECT + 単一 UPDATE 化で
+/// ガード 1（short 保護）・ガード 4（premiere 保護 / ended->live 補完）・
+/// 単調時刻ガード（`broadcast_checked_at_ms <= now_ms`）・NULL-only 保護・`changed` 件数が
+/// すべて保たれることを検証する。
+#[test]
+fn videos_resolve_meta_batch_guards_1_to_4_and_changed_count() {
+    let db = Db::connect_in_memory().unwrap();
+    seed(
+        &db,
+        &[
+            ("b_short", "short", Some("2026-01-01T00:00:00+00:00")),
+            ("b_prem", "premiere", Some("2026-01-01T00:00:00+00:00")),
+            ("b_up", "upcoming", None),
+            ("b_mono", "video", None),
+        ],
+    );
+    set_desc(&db, "b_short", Some("既存short説明"));
+    set_desc(&db, "b_prem", Some("既存prem説明"));
+    // b_mono には未来の broadcast_checked_at_ms を設定して単調時刻ガードを発動させる
+    db.videos_apply_broadcast_refresh("b_mono", None, Some("live"), Some(5_000), 10_000, false)
+        .unwrap();
+
+    let params = [
+        // ガード 1: short は live で上書きされない（既存 pub/desc あり -> changed = false）
+        ResolveMetaParams {
+            video_id: "b_short",
+            needs_published: true,
+            published_at: Some("2026-02-02T00:00:00+00:00"),
+            needs_desc: true,
+            description: "上書きされない",
+            needs_kind: true,
+            resolved_kind: Some("live"),
+            broadcast_state: None,
+            broadcast_start_ms: None,
+            now_ms: 1_000,
+        },
+        // ガード 4: premiere は live で上書きされない（ended でも premiere 維持。broadcast_state 変化あり -> changed = true）
+        ResolveMetaParams {
+            video_id: "b_prem",
+            needs_published: false,
+            published_at: None,
+            needs_desc: false,
+            description: "",
+            needs_kind: true,
+            resolved_kind: Some("live"),
+            broadcast_state: Some("ended"),
+            broadcast_start_ms: None,
+            now_ms: 1_000,
+        },
+        // ガード 4 補完: upcoming + ended -> kind='live' へ遷移 + published_at/desc 補完 -> changed = true
+        ResolveMetaParams {
+            video_id: "b_up",
+            needs_published: true,
+            published_at: Some("2026-03-03T00:00:00+00:00"),
+            needs_desc: true,
+            description: "配信アーカイブ",
+            needs_kind: false,
+            resolved_kind: None,
+            broadcast_state: Some("ended"),
+            broadcast_start_ms: None,
+            now_ms: 1_000,
+        },
+        // 単調時刻ガード: now_ms=5_000 < checked=10_000 なので broadcast_* は維持し、NULL の published_at/desc は埋める -> changed = true
+        ResolveMetaParams {
+            video_id: "b_mono",
+            needs_published: true,
+            published_at: Some("2026-04-04T00:00:00+00:00"),
+            needs_desc: true,
+            description: "モノトニック確認",
+            needs_kind: false,
+            resolved_kind: None,
+            broadcast_state: Some("ended"),
+            broadcast_start_ms: None,
+            now_ms: 5_000,
+        },
+    ];
+
+    let changed = db.videos_resolve_meta_batch(&params).unwrap();
+    assert_eq!(changed, 3);
+
+    struct MetaRow {
+        kind: String,
+        kind_state: i64,
+        meta_checked: i64,
+        published_at: Option<String>,
+        description: Option<String>,
+        broadcast_state: Option<String>,
+        broadcast_start_ms: Option<i64>,
+        broadcast_checked_at_ms: Option<i64>,
+    }
+    let conn = db.lock().unwrap();
+    let row = |id: &str| -> MetaRow {
+        conn.query_row(
+            "SELECT kind, kind_state, meta_checked, published_at, description,
+                    broadcast_state, broadcast_start_ms, broadcast_checked_at_ms
+               FROM videos WHERE video_id = ?1",
+            [id],
+            |r| {
+                Ok(MetaRow {
+                    kind: r.get(0)?,
+                    kind_state: r.get(1)?,
+                    meta_checked: r.get(2)?,
+                    published_at: r.get(3)?,
+                    description: r.get(4)?,
+                    broadcast_state: r.get(5)?,
+                    broadcast_start_ms: r.get(6)?,
+                    broadcast_checked_at_ms: r.get(7)?,
+                })
+            },
+        )
+        .unwrap()
+    };
+
+    let r_short = row("b_short");
+    assert_eq!(r_short.kind, "short");
+    assert_eq!(r_short.kind_state, 1);
+    assert_eq!(r_short.meta_checked, 1);
+    assert_eq!(
+        r_short.published_at.as_deref(),
+        Some("2026-01-01T00:00:00+00:00")
+    );
+    assert_eq!(r_short.description.as_deref(), Some("既存short説明"));
+
+    let r_prem = row("b_prem");
+    assert_eq!(r_prem.kind, "premiere");
+    assert_eq!(r_prem.kind_state, 1);
+    assert_eq!(r_prem.broadcast_state.as_deref(), Some("ended"));
+
+    let r_up = row("b_up");
+    assert_eq!(r_up.kind, "live");
+    assert_eq!(r_up.kind_state, 1);
+    assert_eq!(
+        r_up.published_at.as_deref(),
+        Some("2026-03-03T00:00:00+00:00")
+    );
+    assert_eq!(r_up.description.as_deref(), Some("配信アーカイブ"));
+    assert_eq!(r_up.broadcast_state.as_deref(), Some("ended"));
+
+    let r_mono = row("b_mono");
+    assert_eq!(r_mono.kind, "video");
+    assert_eq!(
+        r_mono.published_at.as_deref(),
+        Some("2026-04-04T00:00:00+00:00")
+    );
+    assert_eq!(r_mono.description.as_deref(), Some("モノトニック確認"));
+    assert_eq!(r_mono.broadcast_state.as_deref(), Some("live"));
+    assert_eq!(r_mono.broadcast_start_ms, Some(5_000));
+    assert_eq!(r_mono.broadcast_checked_at_ms, Some(10_000));
+}
+
+/// CORE-OPT-05: `videos_apply_broadcast_refresh_batch` と `videos_apply_shorts_batch`、
+/// および `channels_mark_polled_batch`（購読解除済み 0 行返却）の契約を検証する。
+#[test]
+fn batch_broadcast_refresh_shorts_and_channels_mark_polled() {
+    let db = Db::connect_in_memory().unwrap();
+    seed(
+        &db,
+        &[
+            ("br_up", "upcoming", None),
+            ("br_pr", "premiere", None),
+            ("br_touch", "live", None),
+            ("sh_new", "video", None),
+            ("sh_already", "short", None),
+            ("sh_not", "video", None),
+            ("sh_fail", "video", None),
+        ],
+    );
+    set_state(&db, "sh_already", 0, 0);
+    db.videos_apply_broadcast_refresh("br_touch", None, Some("live"), Some(1_000), 1_000, false)
+        .unwrap();
+
+    // 1) videos_apply_broadcast_refresh_batch
+    let updates = [
+        ("br_up", None, Some("ended"), None),
+        ("br_pr", Some("live"), Some("ended"), None),
+    ];
+    let changed = db
+        .videos_apply_broadcast_refresh_batch(&updates, &["br_touch"], 2_000, false)
+        .unwrap();
+    assert_eq!(changed, 2);
+
+    {
+        let conn = db.lock().unwrap();
+        let (k_up, st_up): (String, Option<String>) = conn
+            .query_row(
+                "SELECT kind, broadcast_state FROM videos WHERE video_id = 'br_up'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((k_up.as_str(), st_up.as_deref()), ("live", Some("ended")));
+
+        let (k_pr, st_pr): (String, Option<String>) = conn
+            .query_row(
+                "SELECT kind, broadcast_state FROM videos WHERE video_id = 'br_pr'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (k_pr.as_str(), st_pr.as_deref()),
+            ("premiere", Some("ended"))
+        );
+
+        let (st_t, chk_t): (Option<String>, Option<i64>) = conn
+            .query_row(
+                "SELECT broadcast_state, broadcast_checked_at_ms FROM videos WHERE video_id = 'br_touch'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((st_t.as_deref(), chk_t), (Some("live"), Some(2_000)));
+    }
+
+    // 2) videos_apply_shorts_batch
+    let sh_changed = db
+        .videos_apply_shorts_batch(
+            &["sh_new".to_string(), "sh_already".to_string()],
+            &["sh_not".to_string()],
+            &["sh_fail".to_string()],
+        )
+        .unwrap();
+    // sh_new のみ video -> short へ変化（sh_already は既に short のため 0 カウント）
+    assert_eq!(sh_changed, 1);
+    assert_eq!(kind_state(&db, "sh_new"), 1);
+    assert_eq!(kind_state(&db, "sh_already"), 1);
+    assert_eq!(kind_state(&db, "sh_not"), 1);
+    assert_eq!(kind_state(&db, "sh_fail"), 2);
+
+    // 確定済み行は failed_ids に含まれても降格しない
+    assert_eq!(
+        db.videos_apply_shorts_batch(&[], &[], &["sh_not".to_string()])
+            .unwrap(),
+        0
+    );
+    assert_eq!(kind_state(&db, "sh_not"), 1);
+
+    // 3) channels_mark_polled_batch: 存在チャンネルは true、購読解除済みは false
+    let ch_alive = "UCchbatch00000000000001";
+    let ch_gone = "UCchbatch00000000000002";
+    for ch in [ch_alive, ch_gone] {
+        db.feed_subscribe(&SubscribeArgs {
+            channel_id: ch,
+            title: ch,
+            thumbnail_url: None,
+            category_id: None,
+            entries: &[],
+            etag: None,
+            last_modified: None,
+        })
+        .unwrap();
+    }
+    db.channel_delete(ch_gone).unwrap();
+
+    let res = db
+        .channels_mark_polled_batch(&[ch_alive.to_string(), ch_gone.to_string()])
+        .unwrap();
+    assert_eq!(
+        res,
+        vec![(ch_alive.to_string(), true), (ch_gone.to_string(), false)]
+    );
+    assert!(db
+        .channel_get(ch_alive)
+        .unwrap()
+        .unwrap()
+        .last_polled_at
+        .is_some());
 }

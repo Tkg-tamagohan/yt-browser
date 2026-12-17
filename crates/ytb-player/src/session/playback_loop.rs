@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::error::is_http_forbidden_message;
+use crate::model::{StreamErrorStage, StreamFailure};
 use crate::protocol::CommandResponse;
 use crate::subtitle::SubtitleRenderer;
 
@@ -12,8 +12,13 @@ use super::media_load::should_resolve_with_ytdl;
 use super::properties::{selected_subtitle_lines, track_list_json};
 use super::{
     clamp_media_position, fallback_position, fallback_position_unclamped, outcome,
-    paused_for_cache, video_eof_reached, CommandOutcome, ObservableProperty, PlayerSession,
+    paused_for_cache, video_eof_reached, ActiveStreamFailure, CommandOutcome, ObservableProperty,
+    PlayerSession, MAX_STREAM_RETRIES_PER_MEDIA,
 };
+
+/// `time-pos` の定常通知最小間隔（60Hz 連発を抑止し約 10Hz へ正規化する）。
+/// 100ms 定期タイマのジッタで 1 周期飛ばさないよう 85ms とする。
+const TIME_POS_EMIT_MIN_INTERVAL: Duration = Duration::from_millis(85);
 
 enum JumpToLiveAction {
     Done(CommandOutcome),
@@ -120,11 +125,15 @@ impl PlayerSession {
             let mut core = self.core.lock().expect("session core poisoned");
             core.seek_seq = core.seek_seq.wrapping_add(1);
             core.seek_in_progress = true;
+            if let Some(progress) = core.stream_retry_recovery.as_mut() {
+                progress.pause_tracking();
+            }
             if let Some(playback) = &playback {
                 playback.begin_seek();
             }
             let cache_was_paused = core.paused_for_cache;
             core.paused_for_cache = false;
+            self.window_link.set_session_paused_for_cache(false);
             cache_was_paused
         };
         let shared_demuxer = match (&streaming_audio, &video) {
@@ -136,19 +145,37 @@ impl PlayerSession {
                 streaming.seek_on_shared_demuxer();
             }
         }
-        if let Some(video) = &video {
-            if keep_cache {
-                video.seek_keep_cache(target);
-            } else {
-                video.seek(target);
+        match (&video, &streaming_audio, shared_demuxer) {
+            // 分離 DASH（2 本の独立 demuxer）は映像/音声シークを並列実行してシーク RTT を短縮する。
+            (Some(video), Some(streaming), false) => {
+                seek_split_streams_in_parallel(
+                    || {
+                        if keep_cache {
+                            video.seek_keep_cache(target);
+                        } else {
+                            video.seek(target);
+                        }
+                    },
+                    || {
+                        if let Err(error) = streaming.seek(target) {
+                            tracing::warn!(%error, "音声ストリームのシークに失敗");
+                        }
+                    },
+                );
             }
-        }
-        if !shared_demuxer {
-            if let Some(streaming) = &streaming_audio {
+            (Some(video), _, _) => {
+                if keep_cache {
+                    video.seek_keep_cache(target);
+                } else {
+                    video.seek(target);
+                }
+            }
+            (None, Some(streaming), false) => {
                 if let Err(error) = streaming.seek(target) {
                     tracing::warn!(%error, "音声ストリームのシークに失敗");
                 }
             }
+            (None, _, _) => {}
         }
         {
             let mut core = self.core.lock().expect("session core poisoned");
@@ -161,10 +188,14 @@ impl PlayerSession {
             }
             core.eof_reached = false;
             core.last_time_pos = Some(target);
+            core.last_time_pos_emitted_at = None;
             core.fallback_base = target;
             core.fallback_started = Instant::now();
             if let Some(playback) = &playback {
                 playback.finish_seek(target);
+            }
+            if let Some(progress) = core.stream_retry_recovery.as_mut() {
+                progress.pause_tracking();
             }
             core.seek_in_progress = false;
         }
@@ -259,8 +290,12 @@ impl PlayerSession {
             core.live_jump_seq = jump_id;
             core.seek_seq = core.seek_seq.wrapping_add(1);
             core.seek_in_progress = true;
+            if let Some(progress) = core.stream_retry_recovery.as_mut() {
+                progress.pause_tracking();
+            }
             let cache_was_paused = core.paused_for_cache;
             core.paused_for_cache = false;
+            self.window_link.set_session_paused_for_cache(false);
             if let Some(playback) = &core.playback {
                 playback.begin_seek();
             }
@@ -436,6 +471,7 @@ impl PlayerSession {
             }
             core.eof_reached = false;
             core.last_time_pos = Some(current_pos);
+            core.last_time_pos_emitted_at = None;
             core.fallback_base = current_pos;
             core.fallback_started = Instant::now();
             core.seek_in_progress = false;
@@ -691,8 +727,13 @@ impl PlayerSession {
                 let mut core = self.core.lock().expect("session core poisoned");
                 core.fallback_base = fallback_position(&core);
                 core.pause = true;
+                core.last_time_pos_emitted_at = None;
+                if let Some(progress) = core.stream_retry_recovery.as_mut() {
+                    progress.pause_tracking();
+                }
                 let cache_was_paused = core.paused_for_cache;
                 core.paused_for_cache = false;
+                self.window_link.set_session_paused_for_cache(false);
                 cache_was_paused
             };
             if cache_was_paused {
@@ -741,6 +782,7 @@ impl PlayerSession {
                         let mut core = self.core.lock().expect("session core poisoned");
                         core.eof_reached = false;
                         core.last_time_pos = Some(frame_position);
+                        core.last_time_pos_emitted_at = None;
                         core.fallback_base = frame_position;
                         core.fallback_started = Instant::now();
                     }
@@ -826,16 +868,20 @@ impl PlayerSession {
         action: PositionNotifierAction,
     ) {
         match action {
-            PositionNotifierAction::FailActiveStream { generation } => {
-                self.fail_active_stream(generation);
+            PositionNotifierAction::FailActiveStream {
+                generation,
+                failure,
+            } => {
+                self.fail_active_stream(generation, failure);
             }
             PositionNotifierAction::RetryFailedStream {
                 url,
                 position,
                 generation,
                 resume_paused,
+                failure,
             } => {
-                self.retry_failed_stream(url, position, generation, resume_paused);
+                self.retry_failed_stream(url, position, generation, resume_paused, failure);
             }
             PositionNotifierAction::LoopSeek {
                 a,
@@ -856,7 +902,6 @@ impl PlayerSession {
     /// 呼び出し元へ返して `spawn_blocking` へ委譲する。
     pub(super) fn step_position_notifier(self: &Arc<Self>) -> Option<PositionNotifierAction> {
         let mut video_eof_generation = None;
-        let mut retry_source = None;
         let mut cache_event = None;
         let mut frame_drop_event = None;
         let mut pixel_format_changed = false;
@@ -865,38 +910,65 @@ impl PlayerSession {
             if core.seek_in_progress {
                 return None;
             }
-            let audio_error = core
+            let audio_failure = core
                 .playback
                 .as_ref()
-                .and_then(|playback| playback.stream_error());
-            let video_error = core.video.as_ref().and_then(|video| video.shared().error());
-            if let Some(error) = audio_error.or(video_error) {
-                let retryable = !core.stream_retry_used
-                    && is_http_forbidden_message(&error)
+                .and_then(|playback| playback.stream_failure());
+            let video_failure = core
+                .video
+                .as_ref()
+                .and_then(|video| video.shared().failure());
+            let current_position = core
+                .playback
+                .as_ref()
+                .map(|playback| playback.position_seconds())
+                .unwrap_or_else(|| fallback_position(&core));
+            if let Some(failure) =
+                combine_active_stream_failure(audio_failure, video_failure, current_position)
+            {
+                if let Some(progress) = core.stream_retry_recovery.as_mut() {
+                    progress.pause_tracking();
+                }
+                let retryable = failure.stage == StreamErrorStage::Demux
+                    && !core.stream_retry_used
+                    && core.stream_retry_count < MAX_STREAM_RETRIES_PER_MEDIA
                     && core.source_url.as_ref().is_some_and(|url| {
                         should_resolve_with_ytdl(url, self.ytdl_options.enabled)
                     });
                 if retryable {
-                    core.stream_retry_used = true;
                     let url = core.source_url.clone().expect("retryable URL は存在する");
-                    let position = core
-                        .playback
-                        .as_ref()
-                        .map(|playback| playback.position_seconds())
-                        .unwrap_or_else(|| fallback_position(&core));
-                    retry_source = Some((url, position, core.generation, core.pause));
-                } else {
-                    let generation = core.generation;
-                    return Some(PositionNotifierAction::FailActiveStream { generation });
+                    let resume_position = if core.is_live { 0.0 } else { current_position };
+                    return Some(PositionNotifierAction::RetryFailedStream {
+                        url,
+                        position: resume_position,
+                        generation: core.generation,
+                        resume_paused: core.pause,
+                        failure,
+                    });
                 }
-            }
-            if let Some((url, position, generation, resume_paused)) = retry_source {
-                return Some(PositionNotifierAction::RetryFailedStream {
-                    url,
-                    position,
-                    generation,
-                    resume_paused,
+                return Some(PositionNotifierAction::FailActiveStream {
+                    generation: core.generation,
+                    failure,
                 });
+            }
+            let active_healthy_playback = (core.playback.is_some() || core.video.is_some())
+                && !core.pause
+                && !core.eof_reached
+                && !paused_for_cache(&core);
+            if active_healthy_playback
+                && core.stream_retry_used
+                && core.stream_retry_count < MAX_STREAM_RETRIES_PER_MEDIA
+            {
+                let speed = core.speed;
+                let is_live = core.is_live;
+                if let Some(progress) = core.stream_retry_recovery.as_mut() {
+                    if progress.note_active_tick(Instant::now(), current_position, speed, is_live) {
+                        core.stream_retry_used = false;
+                        core.stream_retry_recovery = None;
+                    }
+                }
+            } else if let Some(progress) = core.stream_retry_recovery.as_mut() {
+                progress.pause_tracking();
             }
             let position = if let Some(playback) = &core.playback {
                 playback.position_seconds()
@@ -941,6 +1013,7 @@ impl PlayerSession {
             let cache_paused = paused_for_cache(&core);
             if cache_paused != core.paused_for_cache {
                 core.paused_for_cache = cache_paused;
+                self.window_link.set_session_paused_for_cache(cache_paused);
                 cache_event = Some(Value::Bool(cache_paused));
             }
             if let Some(video) = core.video.as_ref() {
@@ -956,9 +1029,14 @@ impl PlayerSession {
                     pixel_format_changed = true;
                 }
             }
-            let time_pos_changed = !core
-                .last_time_pos
-                .is_some_and(|last| (last - position).abs() < 0.01);
+            let now = Instant::now();
+            let time_pos_throttled = core.last_time_pos_emitted_at.is_some_and(|last_at| {
+                now.saturating_duration_since(last_at) < TIME_POS_EMIT_MIN_INTERVAL
+            });
+            let time_pos_changed = !time_pos_throttled
+                && !core
+                    .last_time_pos
+                    .is_some_and(|last| (last - position).abs() < 0.01);
             if !time_pos_changed
                 && video_eof_generation.is_none()
                 && cache_event.is_none()
@@ -969,6 +1047,7 @@ impl PlayerSession {
             }
             if time_pos_changed {
                 core.last_time_pos = Some(position);
+                core.last_time_pos_emitted_at = Some(now);
             }
             (position, time_pos_changed)
         };
@@ -1004,12 +1083,14 @@ impl PlayerSession {
 pub(super) enum PositionNotifierAction {
     FailActiveStream {
         generation: u64,
+        failure: ActiveStreamFailure,
     },
     RetryFailedStream {
         url: String,
         position: f64,
         generation: u64,
         resume_paused: bool,
+        failure: ActiveStreamFailure,
     },
     LoopSeek {
         a: f64,
@@ -1020,6 +1101,63 @@ pub(super) enum PositionNotifierAction {
     VideoEof {
         generation: u64,
     },
+}
+
+fn combine_active_stream_failure(
+    audio: Option<StreamFailure>,
+    video: Option<StreamFailure>,
+    position: f64,
+) -> Option<ActiveStreamFailure> {
+    match (audio, video) {
+        (Some(audio), Some(video)) => {
+            // 片側の Demux 切断に起因して他方が Decode 失敗したときに再解決機会を失わないよう、
+            // どちらかが Demux であれば Demux 扱いとし、両方 Decode のみ Decode とする。
+            let stage = if audio.stage == StreamErrorStage::Demux
+                || video.stage == StreamErrorStage::Demux
+            {
+                StreamErrorStage::Demux
+            } else {
+                StreamErrorStage::Decode
+            };
+            Some(ActiveStreamFailure {
+                source: "audio+video",
+                stage,
+                position,
+                message: format!("audio: {}; video: {}", audio.message, video.message),
+            })
+        }
+        (Some(audio), None) => Some(ActiveStreamFailure {
+            source: "audio",
+            stage: audio.stage,
+            position,
+            message: audio.message,
+        }),
+        (None, Some(video)) => Some(ActiveStreamFailure {
+            source: "video",
+            stage: video.stage,
+            position,
+            message: video.message,
+        }),
+        (None, None) => None,
+    }
+}
+
+/// 分離 DASH の映像/音声シークを `std::thread::scope` で並列実行する。
+pub(super) fn seek_split_streams_in_parallel<V, A, RV, RA>(video_seek: V, audio_seek: A) -> (RV, RA)
+where
+    V: FnOnce() -> RV + Send,
+    A: FnOnce() -> RA + Send,
+    RV: Send,
+    RA: Send,
+{
+    std::thread::scope(|scope| {
+        let video_task = scope.spawn(video_seek);
+        let audio_task = scope.spawn(audio_seek);
+        (
+            video_task.join().expect("video seek thread panicked"),
+            audio_task.join().expect("audio seek thread panicked"),
+        )
+    })
 }
 
 pub(super) fn position_notifier_active(paused: bool, loaded: bool) -> bool {
@@ -1054,5 +1192,39 @@ pub(super) fn compute_frame_step_target(
         pts + interval
     } else {
         position + interval
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Barrier};
+    use std::time::{Duration, Instant};
+
+    use super::seek_split_streams_in_parallel;
+
+    #[test]
+    fn split_dash_seek_runs_video_and_audio_in_parallel() {
+        // Barrier(2) は映像/音声シークが同時に進行しないと解放されないため、並列実行を検証できる。
+        let barrier = Arc::new(Barrier::new(2));
+        let b_video = Arc::clone(&barrier);
+        let b_audio = Arc::clone(&barrier);
+        let started = Instant::now();
+        let (video_done, audio_done) = seek_split_streams_in_parallel(
+            move || {
+                b_video.wait();
+                std::thread::sleep(Duration::from_millis(40));
+                "video"
+            },
+            move || {
+                b_audio.wait();
+                std::thread::sleep(Duration::from_millis(40));
+                "audio"
+            },
+        );
+        assert_eq!((video_done, audio_done), ("video", "audio"));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "分離 DASH シークが直列化または異常遅延していないこと"
+        );
     }
 }

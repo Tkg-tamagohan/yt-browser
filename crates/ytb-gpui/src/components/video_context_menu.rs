@@ -219,24 +219,34 @@ pub fn render_video_context_menu(
         for pl in playlists {
             let pl_id = pl.id;
             let pl_name = pl.name.clone();
-            let label = format!("{}（{}）", pl.name, pl.item_count);
+            let count_label = format!("（{}）", pl.item_count);
             let mut item = div()
                 .id(SharedString::from(format!("ytb-vctx-pl-{pl_id}")))
+                .w_full()
+                .min_w_0()
                 .px_2()
                 .py_1p5()
                 .rounded_sm()
                 .text_xs()
                 .text_color(theme.fg)
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .child(label);
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_1()
+                .child(div().flex_1().min_w_0().truncate().child(pl.name.clone()))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(theme.fg_muted)
+                        .child(count_label),
+                );
             if submitting {
                 item = item.opacity(0.5);
             } else {
                 let cb = std::rc::Rc::clone(&on_select);
                 item = item
-                    .cursor_pointer()
                     .hover(move |s| s.bg(theme.bg_subtle))
+                    .active(move |s| s.bg(theme.bg_active))
                     .on_click(move |_, win, cx| cb(pl_id, pl_name.clone(), win, cx));
             }
             list_box = list_box.child(item);
@@ -266,8 +276,8 @@ pub fn render_video_context_menu(
         create_btn = create_btn.opacity(0.5);
     } else {
         create_btn = create_btn
-            .cursor_pointer()
             .hover(move |s| s.bg(theme.bg_hover))
+            .active(move |s| s.bg(theme.bg_active))
             .on_click(move |_, win, cx| on_create(win, cx));
     }
 
@@ -285,6 +295,7 @@ pub fn render_video_context_menu(
         .bg(theme.bg_panel)
         .border_1()
         .border_color(theme.border)
+        .shadow_lg()
         .flex()
         .flex_col()
         .gap_1()

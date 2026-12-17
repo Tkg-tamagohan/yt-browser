@@ -14,7 +14,7 @@ description: yt-browser のリリース作成とバージョン更新の手順�
 2. バージョンを一括更新する。
 
 ```bash
-PYTHONUTF8=1 python scripts/bump_version.py 0.15.0
+PYTHONUTF8=1 python scripts/bump_version.py 0.18.2
 PYTHONUTF8=1 python scripts/bump_version.py --check   # 7 箇所の整合確認
 ```
 
@@ -26,7 +26,7 @@ PYTHONUTF8=1 python scripts/bump_version.py --check   # 7 箇所の整合確認
 
 ```bash
 git checkout main && git pull
-git tag v0.15.0 && git push origin v0.15.0
+git tag v0.18.2 && git push origin v0.18.2
 ```
 
 `v*` タグ push で release ワークフローが起動し、Windows GPUI ビルド・NSIS 梱包・Authenticode 署名・minisign 署名、`latest.json` 生成、ドラフト作成、アセット添付、公開まで自動で進む。
@@ -34,7 +34,7 @@ git tag v0.15.0 && git push origin v0.15.0
 ## 公開後の確認
 
 ```bash
-gh release view v0.15.0 --json assets --jq '.assets[].name'
+gh release view v0.18.2 --json assets --jq '.assets[].name'
 ```
 
 期待する資産は Windows NSIS セットアップ exe（`yt-browser_<version>_x64-setup.exe`）、Chrome 拡張 zip（`yt-browser-extension-<tag>.zip`）、`latest.json`。
@@ -42,5 +42,5 @@ gh release view v0.15.0 --json assets --jq '.assets[].name'
 実物をダウンロードして `version` と `signature` があるか確認する。
 
 ```bash
-gh release download v0.15.0 -p latest.json -R <owner>/<repo> --clobber
+gh release download v0.18.2 -p latest.json -R <owner>/<repo> --clobber
 ```

@@ -220,13 +220,30 @@ impl Yuv420OutputFormat {
     }
 }
 
+pub(super) struct VideoScalerState {
+    src_format: Pixel,
+    width: u32,
+    height: u32,
+    scaler: ffmpeg::software::scaling::Context,
+    converted: Video,
+}
+
 pub(super) fn color_metadata_from_decoder(decoder: &ffmpeg::decoder::Video) -> VideoColorMetadata {
-    color_metadata_from_parts(
+    let mut metadata = color_metadata_from_parts(
         decoder.color_space(),
         decoder.color_range(),
         decoder.color_primaries(),
         decoder.color_transfer_characteristic(),
-    )
+    );
+    if decoder.format() == Pixel::YUVJ420P
+        && matches!(
+            decoder.color_range(),
+            ffmpeg::util::color::Range::Unspecified | ffmpeg::util::color::Range::JPEG
+        )
+    {
+        metadata.range = VideoColorRange::Full;
+    }
+    metadata
 }
 
 pub(super) fn color_metadata_from_frame(
@@ -241,10 +258,15 @@ pub(super) fn color_metadata_from_frame(
         Space::BT2020NCL | Space::BT2020CL => metadata.color_space = YuvColorSpace::Bt2020,
         _ => metadata.color_space = YuvColorSpace::Bt601,
     }
-    match frame.color_range() {
-        Range::Unspecified => {}
-        Range::JPEG => metadata.range = VideoColorRange::Full,
-        _ => metadata.range = VideoColorRange::Limited,
+    match (frame.format(), frame.color_range()) {
+        // YUVJ420P を swscale バイパスで直接転送するため、レンジ未指定または JPEG は必ず Full を強制し、
+        // Limited 誤判定による黒潰れ・白飛びを防ぐ（P9C-COLOR-001）。
+        (Pixel::YUVJ420P, Range::Unspecified | Range::JPEG) => {
+            metadata.range = VideoColorRange::Full;
+        }
+        (_, Range::Unspecified) => {}
+        (_, Range::JPEG) => metadata.range = VideoColorRange::Full,
+        (_, _) => metadata.range = VideoColorRange::Limited,
     }
     match frame.color_primaries() {
         Primaries::Unspecified => {}
@@ -325,31 +347,38 @@ pub(super) fn frame_hdr_side_data(frame: &Video) -> (Option<f64>, Option<u32>, O
 
 pub(super) fn convert_frame_to_yuv420(
     frame: &Video,
-    scaler_state: &mut Option<(Pixel, u32, u32, ffmpeg::software::scaling::Context)>,
+    scaler_state: &mut Option<VideoScalerState>,
     fallback_sar: (u32, u32),
     plane_pool: Option<&Arc<PlaneBufferPool>>,
 ) -> Result<Yuv420Frame, YtbError> {
     let output = yuv420_output_format(frame.format());
-    if frame.format() == output.pixel {
+    // YUVJ420P は YUV420P と同一の 3 平面 4:2:0 レイアウトであり、Full レンジはシェーダ側へ
+    // VideoColorRange::Full で渡すため swscale をバイパスして直接コピーする。
+    if frame.format() == output.pixel || frame.format() == Pixel::YUVJ420P {
         return copy_yuv420_frame(frame, output, fallback_sar, plane_pool);
     }
     let key = (frame.format(), frame.width(), frame.height());
     if scaler_state
         .as_ref()
-        .is_none_or(|(format, width, height, _)| (*format, *width, *height) != key)
+        .is_none_or(|state| (state.src_format, state.width, state.height) != key)
     {
         let scaler = ffmpeg::software::converter(
             (frame.width(), frame.height()),
             frame.format(),
             output.pixel,
         )?;
-        *scaler_state = Some((frame.format(), frame.width(), frame.height(), scaler));
+        *scaler_state = Some(VideoScalerState {
+            src_format: frame.format(),
+            width: frame.width(),
+            height: frame.height(),
+            scaler,
+            converted: Video::empty(),
+        });
     }
-    let (_, _, _, scaler) = scaler_state
+    let state = scaler_state
         .as_mut()
         .expect("scaler は直前に初期化されていること");
     let effective_sar = effective_frame_sample_aspect_ratio(frame, fallback_sar);
-    let mut converted = Video::empty();
-    scaler.run(frame, &mut converted)?;
-    copy_yuv420_frame(&converted, output, effective_sar, plane_pool)
+    state.scaler.run(frame, &mut state.converted)?;
+    copy_yuv420_frame(&state.converted, output, effective_sar, plane_pool)
 }

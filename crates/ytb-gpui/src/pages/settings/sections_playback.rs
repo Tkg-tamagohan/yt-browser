@@ -218,6 +218,7 @@ pub(super) fn push_playback_sections(
             Some(t(lang, "settings.window.geometry.desc").to_string().into()),
             div()
                 .w(px(260.0))
+                .max_w_full()
                 .child(state.pip_geometry_input.clone())
                 .into_any_element(),
             theme,
@@ -413,7 +414,7 @@ pub(super) fn push_playback_sections(
                 .get(cat)
                 .map(String::as_str)
                 .unwrap_or("off");
-            let mut action_btns = div().flex().items_center().gap_1();
+            let mut action_btns = div().flex().flex_wrap().items_center().gap_1();
             for (act_idx, &act) in SPONSOR_ACTIONS.iter().enumerate() {
                 let active = current_act == act;
                 let cat_s = cat.to_string();
@@ -427,13 +428,13 @@ pub(super) fn push_playback_sections(
                     .border_1()
                     .border_color(if active { theme.accent } else { theme.border })
                     .bg(if active {
-                        theme.bg_highlight
+                        theme.bg_selected
                     } else {
                         theme.bg_deep
                     })
                     .text_xs()
                     .text_color(if active {
-                        theme.nav_active_fg
+                        theme.accent_bright
                     } else {
                         theme.fg_dim
                     })
@@ -441,8 +442,8 @@ pub(super) fn push_playback_sections(
                 let btn = if busy {
                     btn.opacity(0.5)
                 } else {
-                    btn.cursor_pointer()
-                        .hover(move |s| s.bg(theme.bg_hover))
+                    btn.hover(move |s| s.bg(theme.bg_hover))
+                        .active(move |s| s.bg(theme.bg_active))
                         .on_click(move |_, win, cx| on_act(cat_s.clone(), act_s.clone(), win, cx))
                 };
                 action_btns = action_btns.child(btn);
@@ -450,6 +451,7 @@ pub(super) fn push_playback_sections(
             rows = rows.child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_2()
@@ -458,6 +460,7 @@ pub(super) fn push_playback_sections(
                     .border_color(theme.border_row)
                     .child(
                         div()
+                            .min_w_0()
                             .text_xs()
                             .text_color(theme.fg)
                             .child(t(lang, sponsor_category_label_key(cat)).to_string()),

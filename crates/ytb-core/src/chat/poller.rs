@@ -10,7 +10,7 @@ use crate::filter::NgMatcher;
 use crate::innertube::InnerTube;
 use crate::model::{ChatEvent, ChatKind, ChatReset, ChatStatus};
 use crate::mpv::PlayerManager;
-use crate::ports::{emit_event, EventSink, PopupWindowPort};
+use crate::ports::{emit_event, AppEvent, EventSink, PopupWindowPort};
 use crate::util::lock;
 
 use super::normalize::{commit_pending, normalize_all};
@@ -200,12 +200,11 @@ impl ChatPoller {
     fn status(&self, video_id: Option<&str>, level: &str, message: &str) {
         emit_event(
             self.events.as_ref(),
-            "chat://status",
-            &ChatStatus {
+            AppEvent::ChatStatus(ChatStatus {
                 video_id: video_id.map(|v| v.to_string()),
                 level: level.to_string(),
                 message: message.to_string(),
-            },
+            }),
         );
     }
 
@@ -261,28 +260,13 @@ impl ChatPoller {
         }
     }
 
-    /// リプレイ同期用の再生位置（ms）。パネル起票のインスタンスが指定
-    /// されていればその位置を優先し、その窓が無くなった場合は同じ動画を
-    /// 再生中のいずれかの位置へ移る（固定先の終了で残り窓のリプレイが
-    /// 止まらないようにする）。対象が見つからなければ None
-    /// （バッファは進めるが送出しない）。
-    fn position_ms(&self, video_id: &str, instance_id: Option<u32>) -> Option<i64> {
-        let pos = match instance_id {
-            Some(id) => self
-                .players
-                .position_of_instance(id, video_id)
-                .or_else(|| self.players.position_of(video_id)),
-            None => self.players.position_of(video_id),
-        };
-        pos.map(|p| (p * 1000.0) as i64)
-    }
-
     /// ライブ配信のポーリングループ（FR-6）。
     /// 応答のアクションを `chat://message` に流し、
     /// timeoutMs 間隔で継続トークンを辿る。
     async fn run_live(self: &Arc<Self>, video_id: &str, mut cont: String) {
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut order: VecDeque<String> = VecDeque::new();
+        let mut seen: HashSet<Arc<str>> = HashSet::new();
+        let mut order: VecDeque<Arc<str>> = VecDeque::new();
+        let mut pending: HashSet<Arc<str>> = HashSet::new();
         let mut failures: u32 = 0;
         loop {
             match self.innertube.get_live_chat(&cont).await {
@@ -298,7 +282,7 @@ impl ChatPoller {
                     // 2 段で行う。matcher は応答ごとに取り直し、
                     // フィルタ変更を走行中にも反映する。
                     let matcher = self.ng.get();
-                    let mut pending: HashSet<String> = HashSet::new();
+                    pending.clear();
                     let events = lcc
                         .and_then(|l| l.get("actions"))
                         .and_then(|a| a.as_array())
@@ -306,7 +290,9 @@ impl ChatPoller {
                         .unwrap_or_default();
                     if !events.is_empty() {
                         commit_pending(&mut seen, &mut order, &mut pending);
-                        emit_event(self.events.as_ref(), "chat://message", &events);
+                        emit_event(self.events.as_ref(), AppEvent::ChatMessage(events));
+                    } else {
+                        pending.clear();
                     }
                     let next = lcc.and_then(crate::innertube::next_continuation);
                     if is_live_continuation_ended(next.as_ref().map(|(_, _, k)| *k)) {
@@ -357,15 +343,45 @@ impl ChatPoller {
         window: crate::innertube::BroadcastWindow,
         instance_id: Option<u32>,
     ) {
-        let mut cont = Some(cont);
+        self.run_replay_with(
+            video_id,
+            Some(cont),
+            window,
+            instance_id,
+            |c| {
+                let innertube = Arc::clone(&self.innertube);
+                async move { innertube.get_live_chat_replay(&c).await }
+            },
+            None,
+        )
+        .await;
+    }
+
+    /// リプレイ本体の実装。テストからフェッチ関数と起床カウンタを差し込めるよう分離している。
+    async fn run_replay_with<F, Fut>(
+        self: &Arc<Self>,
+        video_id: &str,
+        mut cont: Option<String>,
+        window: crate::innertube::BroadcastWindow,
+        instance_id: Option<u32>,
+        mut fetch_replay: F,
+        wakeup_counter: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    ) where
+        F: FnMut(String) -> Fut,
+        Fut: std::future::Future<
+            Output = Result<serde_json::Value, crate::innertube::InnerTubeError>,
+        >,
+    {
         // プレミアずれの補正量（ms）。先頭メッセージ到着時に一度だけ決める
         let mut correction_ms = 0i64;
         let mut correction_decided = false;
-        // オフセット昇順のバッファ。`emit_idx` は未送出の先頭。
-        let mut items: Vec<(i64, ChatEvent)> = Vec::new();
+        // オフセット昇順のリングバッファ。`emit_idx` は未送出の先頭。
+        // `VecDeque` にすることで先頭剪定（`drain(..drop_n)`）を O(1) 償却で行う。
+        let mut items: VecDeque<(i64, ChatEvent)> = VecDeque::new();
         let mut emit_idx = 0usize;
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut order: VecDeque<String> = VecDeque::new();
+        let mut seen: HashSet<Arc<str>> = HashSet::new();
+        let mut order: VecDeque<Arc<str>> = VecDeque::new();
+        let mut pending: HashSet<Arc<str>> = HashSet::new();
         // 後方シークで再アンカーした世代。世代毎に item_id へ接尾辞を付け、
         // 表示側の dedup を避けて同じメッセージを再度流せるようにする。
         let mut gen = 0u32;
@@ -376,9 +392,45 @@ impl ChatPoller {
         // drain で捨てた区間の末尾オフセット。この時点以前に捨てた
         // 発言があり得るため、その範囲への後方シークでだけ限界警告を出す
         let mut dropped_upto: Option<i64> = None;
+        let players_changed = self.players.players_changed();
+
         loop {
-            let pos = self
-                .position_ms(video_id, instance_id)
+            crate::util::perf::log_wakeup("chat_replay");
+            if let Some(ref counter) = wakeup_counter {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+
+            // ロストウェイクアップ防止のため、プレイヤー集合の参照より先に
+            // `players_changed` を `pin! + enable()` で登録する。
+            let players_changed_fut = players_changed.notified();
+            tokio::pin!(players_changed_fut);
+            players_changed_fut.as_mut().enable();
+
+            // 同期対象プレイヤーを解決し、`is_paused` / `pos` 参照より先に
+            // `state_dirty` の `pin! + enable()` と `ended_rx` 購読を登録する。
+            let target_player = self.players.replay_target_player(video_id, instance_id);
+            let had_target_player = target_player.is_some();
+            let mut target_ended_rx = target_player.as_ref().map(|p| p.subscribe_ended());
+            let target_dirty = target_player.as_ref().map(|p| p.state_dirty());
+            let target_dirty_fut = target_dirty.as_ref().map(|n| n.notified());
+            tokio::pin!(target_dirty_fut);
+            if let Some(fut) = target_dirty_fut.as_mut().as_pin_mut() {
+                fut.enable();
+            }
+
+            let target_state = target_player
+                .as_ref()
+                .and_then(|p| p.position_and_paused_if_video(video_id));
+            // 待機中に強参照で `ended_tx` を生かし続けないよう、ここで `Arc<MpvPlayer>` を手放す
+            drop(target_player);
+
+            // 解決直後に別動画へ切り替わった場合は即座に再評価する
+            if had_target_player && target_state.is_none() {
+                continue;
+            }
+
+            let pos = target_state
+                .map(|(sec, _)| (sec * 1000.0) as i64)
                 .or(last_pos)
                 .unwrap_or(0);
             // 位置 + LOOKAHEAD までバッファが無ければ継続を先読みする
@@ -388,14 +440,14 @@ impl ChatPoller {
                 if items.len() - emit_idx >= REPLAY_BUF_MAX {
                     break;
                 }
-                let tail = items.last().map(|(o, _)| *o).unwrap_or(i64::MIN);
+                let tail = items.back().map(|(o, _)| *o).unwrap_or(i64::MIN);
                 if tail >= pos + REPLAY_LOOKAHEAD_MS {
                     break;
                 }
                 let Some(c) = cont.take() else {
                     break;
                 };
-                match self.innertube.get_live_chat_replay(&c).await {
+                match fetch_replay(c.clone()).await {
                     Ok(v) => {
                         if failures >= WARN_AFTER_FAILURES {
                             self.status(Some(video_id), "info", "チャット取得が復帰しました");
@@ -405,7 +457,7 @@ impl ChatPoller {
                             .get("continuationContents")
                             .and_then(|x| x.get("liveChatContinuation"));
                         let matcher = self.ng.get();
-                        let mut pending: HashSet<String> = HashSet::new();
+                        pending.clear();
                         let events = lcc
                             .and_then(|l| l.get("actions"))
                             .and_then(|a| a.as_array())
@@ -495,7 +547,7 @@ impl ChatPoller {
             // 世代を進めるので、その時点より先の既送出分は新しい接尾辞で
             // 再度流れ、表示側では新しい行として再生される
             if last_pos.is_some_and(|lp| pos < lp - REPLAY_SEEK_BACK_MS) {
-                emit_idx = items.partition_point(|(o, _)| *o <= pos);
+                emit_idx = replay_partition_point(&items, pos);
                 gen += 1;
                 // drain で捨てた区間の発言は再送できない。シーク先が
                 // 実際に捨てた範囲（dropped_upto 以前）に入るときだけ
@@ -512,10 +564,9 @@ impl ChatPoller {
                 // （シーク先より未来の発言が残り続けないよう）
                 emit_event(
                     self.events.as_ref(),
-                    "chat://reset",
-                    &ChatReset {
+                    AppEvent::ChatReset(ChatReset {
                         video_id: video_id.to_string(),
-                    },
+                    }),
                 );
             }
             // 再生位置までの未送出分を流す。前方への大きな追い越し
@@ -524,8 +575,8 @@ impl ChatPoller {
             // 残り、バッファ末尾が pos より手前の）間は、バッファ内の
             // 遠い過去の発言を送出せずスキップだけする。追いついてから
             // 近接時点の発言を流す
-            let target = items.partition_point(|(o, _)| *o <= pos);
-            let covered = cont.is_none() || items.last().is_some_and(|(o, _)| *o >= pos);
+            let target = replay_partition_point(&items, pos);
+            let covered = cont.is_none() || items.back().is_some_and(|(o, _)| *o >= pos);
             if !covered {
                 // 追い越し中は遠い過去を送出しないが、現在位置直前の
                 // 発言は未送出のまま残す。先読みが追いついた時点で
@@ -538,12 +589,12 @@ impl ChatPoller {
                 } else {
                     emit_idx
                 };
-                let batch: Vec<ChatEvent> = items[start..target]
-                    .iter()
+                let batch: Vec<ChatEvent> = items
+                    .range(start..target)
                     .map(|(_, e)| with_gen(e, gen))
                     .collect();
                 if !batch.is_empty() {
-                    emit_event(self.events.as_ref(), "chat://message", &batch);
+                    emit_event(self.events.as_ref(), AppEvent::ChatMessage(batch));
                 }
                 emit_idx = target;
             }
@@ -561,8 +612,49 @@ impl ChatPoller {
                 items.drain(..drop_n);
                 emit_idx -= drop_n;
             }
-            tokio::time::sleep(Duration::from_millis(REPLAY_TICK_MS)).await;
+
+            let tail = items.back().map(|(o, _)| *o).unwrap_or(i64::MIN);
+            let lookahead_satisfied = cont.is_none()
+                || tail >= pos + REPLAY_LOOKAHEAD_MS
+                || items.len() - emit_idx >= REPLAY_BUF_MAX;
+
+            match target_state {
+                Some((_, true)) if lookahead_satisfied => {
+                    // 対象プレイヤーが存在・一時停止中かつ先読み充足:
+                    // 250ms ポーリングを停止し、状態変化・プレイヤー終了・プレイヤー集合変更まで無期限待機する
+                    let mut dirty_fut = target_dirty_fut
+                        .as_pin_mut()
+                        .expect("target_state が Some なら target_dirty_fut も Some");
+                    let mut ended_rx = target_ended_rx
+                        .take()
+                        .expect("target_state が Some なら target_ended_rx も Some");
+                    tokio::select! {
+                        _ = &mut dirty_fut => {}
+                        _ = ended_rx.recv() => {}
+                        _ = &mut players_changed_fut => {}
+                    }
+                }
+                None if lookahead_satisfied => {
+                    // 対象プレイヤー 0 台かつ先読み充足:
+                    // 250ms 空転も永久待機も起こさず、プレイヤー新規起動・切替・終了で即再評価する
+                    players_changed_fut.await;
+                }
+                _ => {
+                    tokio::time::sleep(Duration::from_millis(REPLAY_TICK_MS)).await;
+                }
+            }
         }
+    }
+}
+
+/// `VecDeque` の 2 分割スライス（`as_slices()`）上でオフセット `<= pos` の境界を O(log N) で求める。
+fn replay_partition_point(items: &VecDeque<(i64, ChatEvent)>, pos: i64) -> usize {
+    let (front, back) = items.as_slices();
+    let idx = front.partition_point(|(o, _)| *o <= pos);
+    if idx < front.len() {
+        idx
+    } else {
+        front.len() + back.partition_point(|(o, _)| *o <= pos)
     }
 }
 
@@ -653,11 +745,11 @@ pub(crate) fn premiere_correction_decide(
 
 /// リプレイバッファへイベント列を追記し、既存末尾より前または到着順が逆転した場合のみソートする。
 fn append_replay_events(
-    items: &mut Vec<(i64, ChatEvent)>,
+    items: &mut VecDeque<(i64, ChatEvent)>,
     events: Vec<ChatEvent>,
     correction_ms: i64,
 ) {
-    let mut prev_off = items.last().map(|(o, _)| *o).unwrap_or(i64::MIN);
+    let mut prev_off = items.back().map(|(o, _)| *o).unwrap_or(i64::MIN);
     let mut needs_sort = false;
     for e in events {
         // 補正後の動画内時刻。オフセットを持たない項目は 0 扱い
@@ -666,10 +758,10 @@ fn append_replay_events(
             needs_sort = true;
         }
         prev_off = off;
-        items.push((off, e));
+        items.push_back((off, e));
     }
     if needs_sort {
-        items.sort_unstable_by_key(|(o, _)| *o);
+        items.make_contiguous().sort_unstable_by_key(|(o, _)| *o);
     }
 }
 
@@ -803,7 +895,7 @@ mod tests {
             hl: false,
         };
 
-        let mut items = Vec::new();
+        let mut items = std::collections::VecDeque::new();
         super::append_replay_events(&mut items, vec![mk("a", 1000), mk("b", 2000)], 500);
         assert_eq!(
             items
@@ -822,5 +914,390 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(500, "a"), (1000, "c"), (1500, "b"), (2500, "d")]
         );
+    }
+
+    /// CORE-OPT-12: `VecDeque` がリング折り返し（2 スライス分割）状態でも
+    /// `replay_partition_point` が全境界で `Vec::partition_point` と一致することを検証する。
+    #[test]
+    fn replay_partition_point_matches_across_wrapped_deque_slices() {
+        use crate::model::{ChatEvent, ChatKind};
+        use std::collections::VecDeque;
+
+        let mk = |id: &str, offset_ms: i64| ChatEvent {
+            video_id: "v".to_string(),
+            item_id: id.to_string(),
+            kind: ChatKind::Text,
+            author_name: None,
+            author_channel_id: None,
+            message: id.to_string(),
+            amount_display: None,
+            posted_at_usec: 0,
+            video_offset_ms: Some(offset_ms),
+            ng: false,
+            hl: false,
+        };
+
+        let mut items: VecDeque<(i64, ChatEvent)> = VecDeque::with_capacity(8);
+        for i in 0..6 {
+            items.push_back((i * 100, mk(&format!("pre{i}"), i * 100)));
+        }
+        // 先頭 4 件を落として末尾に 4 件足し、内部バッファを 2 スライスへ折り返させる
+        items.drain(..4);
+        for i in 6..10 {
+            items.push_back((i * 100, mk(&format!("post{i}"), i * 100)));
+        }
+        let (front, back) = items.as_slices();
+        assert!(!front.is_empty() && !back.is_empty());
+
+        let offsets: Vec<i64> = items.iter().map(|(o, _)| *o).collect();
+        for probe in [0, 399, 400, 450, 500, 600, 750, 900, 1200] {
+            let expected = offsets.partition_point(|o| *o <= probe);
+            assert_eq!(super::replay_partition_point(&items, probe), expected);
+        }
+    }
+
+    struct CaptureEventSink {
+        chat_ids: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl CaptureEventSink {
+        fn new() -> Self {
+            Self {
+                chat_ids: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn ids(&self) -> Vec<String> {
+            super::lock(&self.chat_ids).clone()
+        }
+    }
+
+    impl crate::ports::EventSink for CaptureEventSink {
+        fn emit(&self, event: std::sync::Arc<crate::ports::AppEvent>) {
+            if let crate::ports::AppEvent::ChatMessage(items) = event.as_ref() {
+                let mut g = super::lock(&self.chat_ids);
+                for item in items {
+                    g.push(item.item_id.clone());
+                }
+            }
+        }
+    }
+
+    fn replay_response_json(msgs: &[(&str, i64)]) -> serde_json::Value {
+        let actions: Vec<serde_json::Value> = msgs
+            .iter()
+            .map(|(id, offset_ms)| {
+                serde_json::json!({
+                    "replayChatItemAction": {
+                        "videoOffsetTimeMsec": offset_ms.to_string(),
+                        "actions": [{
+                            "addChatItemAction": {
+                                "item": {
+                                    "liveChatTextMessageRenderer": {
+                                        "id": id,
+                                        "timestampUsec": "1700000000000000",
+                                        "authorName": { "simpleText": "tester" },
+                                        "authorExternalChannelId": "UCtest",
+                                        "message": { "simpleText": id }
+                                    }
+                                }
+                            }
+                        }]
+                    }
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "continuationContents": {
+                "liveChatContinuation": {
+                    "actions": actions
+                }
+            }
+        })
+    }
+
+    fn build_replay_test_harness() -> (
+        std::sync::Arc<super::ChatPoller>,
+        std::sync::Arc<crate::mpv::PlayerManager>,
+        std::sync::Arc<CaptureEventSink>,
+    ) {
+        use crate::db::Db;
+        use crate::ports::{EventSink, NoopMonitorProvider, NoopPopupWindow};
+
+        let db = Db::connect_in_memory().unwrap();
+        let clients = crate::util::http::HttpClients::new().unwrap();
+        let tube = std::sync::Arc::new(crate::innertube::InnerTube::with_client(
+            clients.standard.clone(),
+        ));
+        let capture = std::sync::Arc::new(CaptureEventSink::new());
+        let events: std::sync::Arc<dyn EventSink> = capture.clone();
+        let players = std::sync::Arc::new(crate::mpv::PlayerManager::new(
+            events.clone(),
+            std::sync::Arc::new(NoopMonitorProvider),
+            db.clone(),
+            std::path::PathBuf::from("."),
+            crate::yt::YtDlpResolver::new(None),
+            None,
+            None,
+            clients.standard,
+            std::sync::Arc::new(|_, _, _, _| {}),
+            std::sync::Arc::new(|_| {}),
+        ));
+        let ng = std::sync::Arc::new(crate::filter::NgMatcher::new(db.clone(), events.clone()));
+        let poller = std::sync::Arc::new(super::ChatPoller::new(
+            events,
+            db,
+            players.clone(),
+            std::sync::Arc::new(NoopPopupWindow),
+            tube,
+            ng,
+        ));
+        (poller, players, capture)
+    }
+
+    async fn settle_tasks() {
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// CORE-OPT-12: 一時停止中は 60 秒経過しても起床ゼロであり、再開でハングせず即送出されること、
+    /// 再一時停止で再び起床ゼロへ戻ることを検証する。
+    #[tokio::test(start_paused = true)]
+    async fn replay_pause_has_zero_wakeups_and_resumes_immediately() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let (poller, players, capture) = build_replay_test_harness();
+        let player =
+            crate::mpv::player::MpvPlayer::new_for_replay_test(1, "vid_pause_01", 0.0, true).await;
+        players.insert_test_player(player.clone());
+
+        let wakeups = Arc::new(AtomicUsize::new(0));
+        let poller_task = Arc::clone(&poller);
+        let wakeups_task = Arc::clone(&wakeups);
+        let handle = tokio::spawn(async move {
+            poller_task
+                .run_replay_with(
+                    "vid_pause_01",
+                    Some("c0".to_string()),
+                    crate::innertube::BroadcastWindow::default(),
+                    Some(1),
+                    |_| async { Ok(replay_response_json(&[("m5", 5_000), ("m10", 10_000)])) },
+                    Some(wakeups_task),
+                )
+                .await;
+        });
+
+        settle_tasks().await;
+        let baseline = wakeups.load(Ordering::Relaxed);
+        assert_eq!(baseline, 1);
+        assert!(capture.ids().is_empty());
+
+        // 一時停止のまま仮想時刻を 60 秒進めても 1 回も起床しない（従来は 240 回起床）
+        tokio::time::advance(Duration::from_secs(60)).await;
+        settle_tasks().await;
+        assert_eq!(wakeups.load(Ordering::Relaxed), baseline);
+
+        // 再生再開（位置 6 秒）でハングせず即座に起床し、5 秒のメッセージが送出される
+        player.set_test_playback_state("vid_pause_01", 6.0, false);
+        settle_tasks().await;
+        assert_eq!(capture.ids(), vec!["m5".to_string()]);
+
+        // 再び一時停止すると、仮想時刻 60 秒経過しても起床ゼロへ戻る
+        player.set_test_playback_state("vid_pause_01", 6.0, true);
+        tokio::time::advance(Duration::from_millis(300)).await;
+        settle_tasks().await;
+        let repaused = wakeups.load(Ordering::Relaxed);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        settle_tasks().await;
+        assert_eq!(wakeups.load(Ordering::Relaxed), repaused);
+
+        handle.abort();
+        players.remove_test_player(1);
+    }
+
+    /// CORE-OPT-12: 一時停止中のプレイヤーが終了または手動閉鎖されたとき、
+    /// ハングせずに同一動画を再生中の別窓へフォールバックして送出継続できることを検証する。
+    #[tokio::test(start_paused = true)]
+    async fn replay_paused_fallback_on_player_end_and_window_close() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let (poller, players, capture) = build_replay_test_harness();
+        let p1 =
+            crate::mpv::player::MpvPlayer::new_for_replay_test(1, "vid_fb_01", 1.0, true).await;
+        let p2 =
+            crate::mpv::player::MpvPlayer::new_for_replay_test(2, "vid_fb_01", 12.0, false).await;
+        players.insert_test_player(p1.clone());
+        players.insert_test_player(p2.clone());
+
+        let wakeups = Arc::new(AtomicUsize::new(0));
+        let poller_task = Arc::clone(&poller);
+        let wakeups_task = Arc::clone(&wakeups);
+        let handle = tokio::spawn(async move {
+            poller_task
+                .run_replay_with(
+                    "vid_fb_01",
+                    Some("c0".to_string()),
+                    crate::innertube::BroadcastWindow::default(),
+                    Some(1),
+                    |_| async { Ok(replay_response_json(&[("m5", 5_000), ("m10", 10_000)])) },
+                    Some(wakeups_task),
+                )
+                .await;
+        });
+
+        settle_tasks().await;
+        let baseline = wakeups.load(Ordering::Relaxed);
+        tokio::time::advance(Duration::from_secs(30)).await;
+        settle_tasks().await;
+        assert_eq!(wakeups.load(Ordering::Relaxed), baseline);
+        assert!(capture.ids().is_empty());
+
+        // 1 台目が終了＋除去されると即座に起床し、2 台目（位置 12 秒）へフォールバックして全件送出
+        p1.end_with("process_exit");
+        players.remove_test_player(1);
+        settle_tasks().await;
+        assert_eq!(capture.ids(), vec!["m5".to_string(), "m10".to_string()]);
+
+        // 2 台目も一時停止して別窓手動閉鎖（ended_tx 未発火）の経路も確認
+        let p3 =
+            crate::mpv::player::MpvPlayer::new_for_replay_test(3, "vid_fb_01", 20.0, true).await;
+        players.insert_test_player(p3.clone());
+        p2.set_test_playback_state("vid_fb_01", 12.0, true);
+        tokio::time::advance(Duration::from_millis(300)).await;
+        settle_tasks().await;
+        let before_close = wakeups.load(Ordering::Relaxed);
+        // p2 を ended_tx なしで除去 → players_changed で即起床して p3 へ切り替わり、再び起床ゼロ
+        players.remove_test_player(2);
+        settle_tasks().await;
+        let after_close = wakeups.load(Ordering::Relaxed);
+        assert!(after_close > before_close);
+        tokio::time::advance(Duration::from_secs(30)).await;
+        settle_tasks().await;
+        assert_eq!(wakeups.load(Ordering::Relaxed), after_close);
+
+        handle.abort();
+        players.remove_test_player(3);
+    }
+
+    /// CORE-OPT-12: 対象プレイヤー 0 台（`None`）のケースで 250ms 空転（起床ゼロ）せず、
+    /// プレイヤー新規起動で即座に再評価・送出されることを検証する。
+    #[tokio::test(start_paused = true)]
+    async fn replay_no_player_waits_with_zero_wakeups_and_wakes_on_new_player() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let (poller, players, capture) = build_replay_test_harness();
+        let wakeups = Arc::new(AtomicUsize::new(0));
+        let poller_task = Arc::clone(&poller);
+        let wakeups_task = Arc::clone(&wakeups);
+        let handle = tokio::spawn(async move {
+            poller_task
+                .run_replay_with(
+                    "vid_none_01",
+                    Some("c0".to_string()),
+                    crate::innertube::BroadcastWindow::default(),
+                    None,
+                    |_| async { Ok(replay_response_json(&[("m5", 5_000), ("m10", 10_000)])) },
+                    Some(wakeups_task),
+                )
+                .await;
+        });
+
+        settle_tasks().await;
+        let baseline = wakeups.load(Ordering::Relaxed);
+        assert_eq!(baseline, 1);
+        assert!(capture.ids().is_empty());
+
+        // 対象プレイヤー 0 台のまま 60 秒進めても起床ゼロ
+        tokio::time::advance(Duration::from_secs(60)).await;
+        settle_tasks().await;
+        assert_eq!(wakeups.load(Ordering::Relaxed), baseline);
+
+        // 新規プレイヤーが起動すると即座に起床し、位置 12 秒までのメッセージを送出する
+        let p = crate::mpv::player::MpvPlayer::new_for_replay_test(10, "vid_none_01", 12.0, false)
+            .await;
+        players.insert_test_player(p);
+        settle_tasks().await;
+        assert!(wakeups.load(Ordering::Relaxed) > baseline);
+        assert_eq!(capture.ids(), vec!["m5".to_string(), "m10".to_string()]);
+
+        handle.abort();
+        players.remove_test_player(10);
+    }
+
+    /// CORE-OPT-12 回帰: 一時停止中に `spawn_emitter` 相当と `run_replay_with` の 2 待機者が
+    /// 同一 `state_dirty` に同時待機している状態で、単一の `set_test_playback_state` 通知により
+    /// 起床奪い合い（Lost-Wakeup）なく双方とも即座に起床することを検証する。
+    #[tokio::test(start_paused = true)]
+    async fn replay_pause_wakes_both_emitter_and_replay_waiters_simultaneously() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let (poller, players, capture) = build_replay_test_harness();
+        let player =
+            crate::mpv::player::MpvPlayer::new_for_replay_test(20, "vid_multi_wait", 0.0, true)
+                .await;
+        players.insert_test_player(player.clone());
+
+        // 先に emitter 相当の待機者（`pin! + enable()`）を登録する
+        let emitter_dirty = player.state_dirty();
+        let emitter_woke = Arc::new(AtomicUsize::new(0));
+        let emitter_woke_task = Arc::clone(&emitter_woke);
+        let emitter_handle = tokio::spawn(async move {
+            loop {
+                let notified = emitter_dirty.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                notified.await;
+                emitter_woke_task.fetch_add(1, Ordering::AcqRel);
+            }
+        });
+        settle_tasks().await;
+
+        let replay_wakeups = Arc::new(AtomicUsize::new(0));
+        let poller_task = Arc::clone(&poller);
+        let replay_wakeups_task = Arc::clone(&replay_wakeups);
+        let replay_handle = tokio::spawn(async move {
+            poller_task
+                .run_replay_with(
+                    "vid_multi_wait",
+                    Some("c0".to_string()),
+                    crate::innertube::BroadcastWindow::default(),
+                    Some(20),
+                    |_| async { Ok(replay_response_json(&[("m5", 5_000), ("m10", 10_000)])) },
+                    Some(replay_wakeups_task),
+                )
+                .await;
+        });
+        settle_tasks().await;
+
+        let base_replay = replay_wakeups.load(Ordering::Acquire);
+        assert_eq!(base_replay, 1);
+        assert_eq!(emitter_woke.load(Ordering::Acquire), 0);
+
+        // 1) 一時停止中のシーク（単一 notify）で emitter・replay 双方とも起床する
+        player.set_test_playback_state("vid_multi_wait", 6.0, true);
+        settle_tasks().await;
+        assert_eq!(emitter_woke.load(Ordering::Acquire), 1);
+        assert!(replay_wakeups.load(Ordering::Acquire) > base_replay);
+        assert_eq!(capture.ids(), vec!["m5".to_string()]);
+
+        // 2) 再生再開（単一 notify）でも emitter・replay 双方とも再び起床する
+        let after_seek_replay = replay_wakeups.load(Ordering::Acquire);
+        player.set_test_playback_state("vid_multi_wait", 11.0, false);
+        settle_tasks().await;
+        assert_eq!(emitter_woke.load(Ordering::Acquire), 2);
+        assert!(replay_wakeups.load(Ordering::Acquire) > after_seek_replay);
+        assert_eq!(capture.ids(), vec!["m5".to_string(), "m10".to_string()]);
+
+        emitter_handle.abort();
+        replay_handle.abort();
+        players.remove_test_player(20);
     }
 }

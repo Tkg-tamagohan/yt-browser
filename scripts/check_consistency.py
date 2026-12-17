@@ -93,6 +93,15 @@ from _consistency.model import (  # noqa: E402, F401
 from _consistency.rust_cfg import (  # noqa: E402, F401
     _eval_cfg_non_test,
 )
+from _consistency.rust_invariants import (  # noqa: E402, F401
+    EXTERNAL_CRATE_PREFIXES,
+    RustInvariantRef,
+    RustSymbolIndex,
+    STD_DERIVE_OR_TRAIT_METHODS,
+    STD_RUST_PREFIXES,
+    check_invariant_rust_identifiers,
+    extract_rust_invariant_refs,
+)
 from _consistency.rust_lex import (  # noqa: E402, F401
     _blank_rust_comments_and_strings,
     _decode_rust_string_literal,

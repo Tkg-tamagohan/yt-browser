@@ -4,33 +4,43 @@
 //! 右列（フィルタバー・チャンネル絞り込みチップ・バックフィル・仮想化動画一覧・グループ表示・さらに読み込む）を
 //! 独立モジュールとして提供する。
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    div, prelude::*, px, rgb, AnyElement, App, ClickEvent, Entity, FontWeight, IntoElement,
-    MouseButton, ScrollHandle, SharedString, UniformListScrollHandle, Window,
+    div, prelude::*, px, AnyElement, App, ClickEvent, Entity, FontWeight, IntoElement,
+    ScrollHandle, SharedString, UniformListScrollHandle, Window,
 };
 use ytb_core::model::{Category, Channel, FeedCursor, FeedFilter, FeedItem, VideoRef};
 
 use crate::components::button::{button, ButtonVariant};
+use crate::components::dropdown::{
+    dropdown_trigger_button, render_dropdown_overlay, DropdownOption,
+};
+use crate::components::scrollbar::{
+    wrap_scroll_fit, wrap_scroll_flex1, AutoScrollBind, ScrollablePane, ScrollbarSource,
+    VerticalScrollbarView,
+};
 use crate::components::text_input::TextInput;
 use crate::components::toggle::toggle;
-use crate::components::video_actions::{video_actions, VideoActionsCallbacks, VideoActionsProps};
+use crate::components::tooltip::text_tooltip;
+use crate::components::video_actions::{
+    video_actions_with_uid, VideoActionsCallbacks, VideoActionsProps,
+};
 use crate::components::video_row::{
-    video_row, ActionsPlacement, ThumbResolve, ThumbSize, ThumbnailTracker, VideoRowProps,
+    video_row_with_uid, ActionsPlacement, ThumbResolve, ThumbSize, ThumbnailTracker, VideoRowProps,
     VideoRowSlots,
 };
 use crate::i18n::{t, t_fmt, Language};
 use crate::image_cache::ImageCache;
-use crate::logic::context_menu::{context_menu_max_height, context_menu_pos_with_size};
 use crate::logic::feed::{
     broadcast_display_of, build_feed_display_rows, can_load_more_feed,
-    channel_matches_category_filter, feed_filter_key, filter_channels_by_category,
-    mark_feed_item_read, merge_feed_load_more, merge_feed_reload, should_show_empty_load_more,
-    BroadcastBadge, BroadcastTimeKind, FeedDisplayRow, FeedKindFilter, FeedLoadMoreParams,
-    FeedReloadParams, PrefetchGuard,
+    channel_matches_category_filter, feed_filter_key, fmt_published_date_time, mark_feed_item_read,
+    merge_feed_load_more, merge_feed_reload, should_show_empty_load_more, BroadcastBadge,
+    BroadcastTimeKind, FeedDisplayRow, FeedKindFilter, FeedLoadMoreParams, FeedReloadParams,
+    PrefetchGuard,
 };
 use crate::logic::video_actions::{video_ref_from_feed, VideoActionState};
 use crate::theme::{Density, DensityMetrics, Theme};
@@ -68,6 +78,17 @@ pub fn feed_effective_width(viewport_width: f32, queue_open: bool) -> f32 {
 /// 実効幅が `FEED_NARROW_BREAKPOINT_PX`（760px）未満のため縦積み 1 カラムへ切り替えるべきか。
 pub fn feed_is_narrow_layout(viewport_width: f32, queue_open: bool) -> bool {
     feed_effective_width(viewport_width, queue_open) < FEED_NARROW_BREAKPOINT_PX
+}
+
+/// 購読チャンネル行を 2 段積み（上段: チャンネル名、下段: カテゴリ＋購読解除）へ切り替える幅閾値（px）。
+///
+/// 1 カラム時の外側・パネル余白（計約 `54px`）と英語 `Unsubscribe`・長大カテゴリを差し引いても
+/// チャンネル名に十分な幅（約 `100px` 以上）を確保するため、実効幅 `420px` 未満で 2 段構成へ切り替える。
+pub const FEED_CHANNEL_ROW_STACK_BREAKPOINT_PX: f32 = 420.0;
+
+/// 購読チャンネル行を 2 段積みで描画すべきか判定する。
+pub fn feed_channel_row_is_stacked(viewport_width: f32, queue_open: bool) -> bool {
+    feed_effective_width(viewport_width, queue_open) < FEED_CHANNEL_ROW_STACK_BREAKPOINT_PX
 }
 
 /// `/feed` 動画リスト領域（2 カラム時は右リストペイン、狭幅 1 カラム時は全幅）の実効幅（px）を返す。
@@ -214,6 +235,146 @@ pub fn normalize_feed_category_filters(
     }
 }
 
+/// VOD/アーカイブ行の日時整形キャッシュエントリ（`published_at` と `tz_offset_minutes` キー付き）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VodTimeCacheEntry {
+    tz_offset_minutes: i32,
+    published_at: Option<String>,
+    /// `"· <formatted>"` を事前結合した表示文字列（空時は `None`）。
+    dot_label: Option<SharedString>,
+}
+
+fn build_vod_time_cache(published_at: Option<&str>, tz_offset_minutes: i32) -> VodTimeCacheEntry {
+    let formatted = fmt_published_date_time(published_at, tz_offset_minutes);
+    let dot_label = if formatted.is_empty() {
+        None
+    } else {
+        Some(SharedString::from(format!("· {formatted}")))
+    };
+    VodTimeCacheEntry {
+        tz_offset_minutes,
+        published_at: published_at.map(str::to_string),
+        dot_label,
+    }
+}
+
+/// `/feed` 仮想リスト動画行のプリコンピュート ViewModel。
+///
+/// データロード時に構築し、単調採番 `row_uid: u64` を `("feed-row", row_uid)` /
+/// `("va-fav", row_uid)` 等の `ElementId` に採用して毎フレーム文字列確保と
+/// リスト変動時のホバー/ツールチップずれを同時に排除する。
+#[derive(Clone, Debug)]
+pub struct FeedRowDisplay {
+    pub row_uid: u64,
+    pub video_id: SharedString,
+    pub title: SharedString,
+    pub channel_id: SharedString,
+    pub channel_name: SharedString,
+    pub trigger_key: SharedString,
+    pub video_ref: Rc<VideoRef>,
+    pub item_rc: Rc<FeedItem>,
+    /// `Live` / `Upcoming` 行は現在時刻依存のため VOD 事前キャッシュ対象外とし軽量再計算する。
+    pub is_live_or_upcoming: bool,
+    vod_time_cache: RefCell<Option<VodTimeCacheEntry>>,
+}
+
+impl FeedRowDisplay {
+    pub fn from_item(row_uid: u64, item: &FeedItem, tz_offset_minutes: Option<i32>) -> Self {
+        let is_live_or_upcoming = matches!(
+            item.broadcast_state.as_deref(),
+            Some("live") | Some("upcoming")
+        );
+        let vod_time_cache = if !is_live_or_upcoming {
+            tz_offset_minutes.map(|tz| build_vod_time_cache(item.published_at.as_deref(), tz))
+        } else {
+            None
+        };
+        let channel_name = item.channel_title.as_deref().unwrap_or(&item.channel_id);
+        Self {
+            row_uid,
+            video_id: SharedString::from(item.video_id.clone()),
+            title: SharedString::from(item.title.clone()),
+            channel_id: SharedString::from(item.channel_id.clone()),
+            channel_name: SharedString::from(channel_name.to_string()),
+            trigger_key: SharedString::from(format!("feed-{}", item.video_id)),
+            video_ref: Rc::new(video_ref_from_feed(item)),
+            item_rc: Rc::new(item.clone()),
+            is_live_or_upcoming,
+            vod_time_cache: RefCell::new(vod_time_cache),
+        }
+    }
+
+    /// VOD/アーカイブ行向けの事前整形済み `"· YYYY/MM/DD HH:MM"` を返す。
+    ///
+    /// `published_at` と `tz_offset_minutes` が一致すれば 0-alloc でキャッシュを返し、
+    /// `tz_offset_minutes` 変更や `published_at` 変化時のみ再整形して更新する。
+    pub fn vod_dot_time(&self, item: &FeedItem, tz_offset_minutes: i32) -> Option<SharedString> {
+        debug_assert!(!self.is_live_or_upcoming);
+        if let Some(ref entry) = *self.vod_time_cache.borrow() {
+            if entry.tz_offset_minutes == tz_offset_minutes
+                && entry.published_at.as_deref() == item.published_at.as_deref()
+            {
+                return entry.dot_label.clone();
+            }
+        }
+        let next = build_vod_time_cache(item.published_at.as_deref(), tz_offset_minutes);
+        let res = next.dot_label.clone();
+        *self.vod_time_cache.borrow_mut() = Some(next);
+        res
+    }
+
+    /// タイムゾーン変更時に VOD 日時キャッシュを無効化する。
+    pub fn invalidate_vod_time_cache(&self) {
+        *self.vod_time_cache.borrow_mut() = None;
+    }
+}
+
+/// `items` から `FeedRowDisplay` 一覧を構築し、既存 `video_id` の `row_uid` を維持しつつ新規項目へ単調採番する。
+fn build_feed_row_displays(
+    items: &[FeedItem],
+    prev_uids: &HashMap<String, u64>,
+    next_row_uid: &mut u64,
+    tz_offset_minutes: Option<i32>,
+) -> (Vec<FeedRowDisplay>, HashMap<String, u64>) {
+    let mut next_uid_map = HashMap::with_capacity(items.len());
+    let mut displays = Vec::with_capacity(items.len());
+    for item in items {
+        let row_uid = if let Some(&existing) = prev_uids.get(&item.video_id) {
+            existing
+        } else {
+            let uid = *next_row_uid;
+            *next_row_uid = next_row_uid.wrapping_add(1).max(1);
+            uid
+        };
+        next_uid_map.insert(item.video_id.clone(), row_uid);
+        displays.push(FeedRowDisplay::from_item(row_uid, item, tz_offset_minutes));
+    }
+    (displays, next_uid_map)
+}
+
+/// `chan_cat_filter` に一致する `channels` のインデックス列を `out` へ再構築する。
+fn fill_visible_channel_indices(
+    channels: &[Channel],
+    chan_cat_filter: Option<i64>,
+    out: &mut Vec<usize>,
+) {
+    out.clear();
+    for (idx, ch) in channels.iter().enumerate() {
+        if channel_matches_category_filter(ch.category_id, chan_cat_filter) {
+            out.push(idx);
+        }
+    }
+}
+
+/// 購読チャンネル一覧行のプリコンピュート ViewModel（毎フレームの `Rc::new(ch.clone())` を廃止）。
+#[derive(Clone, Debug)]
+pub struct FeedChannelDisplay {
+    pub row_uid: u64,
+    pub channel: Rc<Channel>,
+    pub title: SharedString,
+    pub dd_kind: FeedDropdownKind,
+}
+
 /// `/feed` 画面の状態一式。
 pub struct FeedPageState {
     pub items: Vec<FeedItem>,
@@ -255,10 +416,36 @@ pub struct FeedPageState {
     pub video_actions: VideoActionState,
     /// 通常・グループ両モード共用の仮想リスト表示行キャッシュ。
     pub display_rows: Vec<FeedDisplayRow>,
+    /// `items` と 1:1 対応するプリコンピュート行 ViewModel キャッシュ。
+    pub row_displays: Vec<FeedRowDisplay>,
+    /// `display_rows` / `items` 変化ごとに単調増加する世代（`ProtectedThumbScope` 先行ガード用）。
+    pub display_generation: u64,
+    /// 動画行 `ElementId` 用の単調増加採番カウンタ。
+    next_row_uid: u64,
+    /// `video_id -> row_uid` の安定対応表（リスト先頭増減時も既存行の `row_uid` を維持）。
+    row_uid_by_video_id: HashMap<String, u64>,
+    /// VOD 日時キャッシュ構築済みのタイムゾーンオフセット（変更時に一括無効化）。
+    cached_tz_offset_minutes: Option<i32>,
+    /// `channels` と 1:1 対応するプリコンピュートチャンネル行キャッシュ。
+    pub channel_displays: Vec<FeedChannelDisplay>,
+    /// チャンネル行用の単調増加採番カウンタ。
+    next_channel_uid: u64,
+    /// `channel_id -> row_uid` の安定対応表。
+    channel_uid_by_id: HashMap<String, u64>,
+    /// `filter_channels_by_category` 結果のインデックスキャッシュ。
+    visible_channel_indices: Vec<usize>,
     /// 仮想リスト用スクロールハンドル（通常・グループ両モード共用）。
     pub list_scroll_handle: UniformListScrollHandle,
+    /// 仮想リスト用スクロールバー状態。
+    pub list_scrollbar: Entity<VerticalScrollbarView>,
+    /// 仮想リスト用スクロールペイン。
+    pub list_pane: Entity<ScrollablePane>,
     /// 購読チャンネル一覧用スクロールハンドル。
     pub channels_scroll_handle: ScrollHandle,
+    /// 購読チャンネル一覧用スクロールバー状態。
+    pub channels_scrollbar: Entity<VerticalScrollbarView>,
+    /// 購読チャンネル一覧用スクロールペイン。
+    pub channels_pane: Entity<ScrollablePane>,
     /// サムネイル先読み済みの直近スクロールバケットおよび被覆範囲ガード（毎フレーム再取得防止）。
     pub prefetch_guard: PrefetchGuard,
     /// 開いているドロップダウン状態。
@@ -266,7 +453,11 @@ pub struct FeedPageState {
 }
 
 impl FeedPageState {
-    pub fn new(sub_input: Entity<TextInput>, new_cat_input: Entity<TextInput>) -> Self {
+    pub fn new(
+        sub_input: Entity<TextInput>,
+        new_cat_input: Entity<TextInput>,
+        cx: &mut App,
+    ) -> Self {
         Self {
             items: Vec::new(),
             channels: Vec::new(),
@@ -299,8 +490,21 @@ impl FeedPageState {
             initialized: false,
             video_actions: VideoActionState::new(true),
             display_rows: Vec::new(),
+            row_displays: Vec::new(),
+            display_generation: 0,
+            next_row_uid: 1,
+            row_uid_by_video_id: HashMap::new(),
+            cached_tz_offset_minutes: None,
+            channel_displays: Vec::new(),
+            next_channel_uid: 1,
+            channel_uid_by_id: HashMap::new(),
+            visible_channel_indices: Vec::new(),
             list_scroll_handle: UniformListScrollHandle::new(),
+            list_scrollbar: cx.new(|_| VerticalScrollbarView::new()),
+            list_pane: cx.new(|_| ScrollablePane::new()),
             channels_scroll_handle: ScrollHandle::new(),
+            channels_scrollbar: cx.new(|_| VerticalScrollbarView::new()),
+            channels_pane: cx.new(|_| ScrollablePane::new()),
             prefetch_guard: PrefetchGuard::default(),
             dropdown: None,
         }
@@ -328,10 +532,94 @@ impl FeedPageState {
         )
     }
 
-    /// 仮想リスト用の表示行配列を現在の `items` / `group_by_channel` / `feed_has_more` から再構築する。
+    /// 仮想リスト用の表示行配列とプリコンピュート ViewModel 群を現在の状態から再構築する。
     pub fn rebuild_display_rows(&mut self) {
         self.display_rows =
             build_feed_display_rows(&self.items, self.group_by_channel, self.feed_has_more);
+        let (displays, next_uid_map) = build_feed_row_displays(
+            &self.items,
+            &self.row_uid_by_video_id,
+            &mut self.next_row_uid,
+            self.cached_tz_offset_minutes,
+        );
+        self.row_uid_by_video_id = next_uid_map;
+        self.row_displays = displays;
+        self.display_generation = self.display_generation.wrapping_add(1);
+    }
+
+    /// タイムゾーンオフセットを同期し、変化時は全行の VOD 日時キャッシュを無効化する。
+    pub fn sync_tz_offset_minutes(&mut self, tz_offset_minutes: i32) {
+        if self.cached_tz_offset_minutes == Some(tz_offset_minutes) {
+            return;
+        }
+        self.cached_tz_offset_minutes = Some(tz_offset_minutes);
+        for disp in &self.row_displays {
+            disp.invalidate_vod_time_cache();
+        }
+    }
+
+    /// 購読チャンネル一覧のプリコンピュート表示キャッシュと可視インデックスキャッシュを再構築する。
+    pub fn rebuild_channel_cache(&mut self) {
+        let mut next_uid_map = HashMap::with_capacity(self.channels.len());
+        let mut displays = Vec::with_capacity(self.channels.len());
+        for ch in &self.channels {
+            let row_uid = if let Some(&existing) = self.channel_uid_by_id.get(&ch.channel_id) {
+                existing
+            } else {
+                let uid = self.next_channel_uid;
+                self.next_channel_uid = self.next_channel_uid.wrapping_add(1).max(1);
+                uid
+            };
+            next_uid_map.insert(ch.channel_id.clone(), row_uid);
+            displays.push(FeedChannelDisplay {
+                row_uid,
+                channel: Rc::new(ch.clone()),
+                title: SharedString::from(ch.title.clone()),
+                dd_kind: FeedDropdownKind::ChannelCategory(ch.channel_id.clone()),
+            });
+        }
+        self.channel_uid_by_id = next_uid_map;
+        self.channel_displays = displays;
+        self.rebuild_visible_channel_indices();
+    }
+
+    /// `chan_cat_filter` に一致する `channels` のインデックス一覧を再構築する。
+    pub fn rebuild_visible_channel_indices(&mut self) {
+        fill_visible_channel_indices(
+            &self.channels,
+            self.chan_cat_filter,
+            &mut self.visible_channel_indices,
+        );
+    }
+
+    /// キャッシュ済みの可視チャンネルインデックス一覧を返す（毎フレーム 0-alloc）。
+    pub fn visible_channel_indices(&self) -> &[usize] {
+        &self.visible_channel_indices
+    }
+
+    /// 購読チャンネル表示用カテゴリ絞込を更新し、可視インデックスキャッシュを即時同期する。
+    pub fn set_chan_cat_filter(&mut self, cat: Option<i64>) {
+        if self.chan_cat_filter == cat {
+            return;
+        }
+        self.chan_cat_filter = cat;
+        self.rebuild_visible_channel_indices();
+    }
+
+    /// 指定チャンネルのローカルカテゴリを更新し、共有キャッシュ・可視インデックスを同期する。
+    pub fn set_channel_category_local(&mut self, channel_id: &str, category_id: Option<i64>) {
+        if let Some((idx, ch)) = self
+            .channels
+            .iter_mut()
+            .enumerate()
+            .find(|(_, c)| c.channel_id == channel_id)
+        {
+            ch.category_id = category_id;
+            if let Some(disp) = self.channel_displays.get_mut(idx) {
+                disp.channel = Rc::new(ch.clone());
+            }
+            self.rebuild_visible_channel_indices();
+        }
     }
 
     /// 先頭ページ再取得を開始し、新世代 `(seq, filter, filter_key)` を返す。
@@ -398,6 +686,7 @@ impl FeedPageState {
         );
         self.channels = channels;
         self.categories = categories;
+        self.rebuild_channel_cache();
         true
     }
 
@@ -487,6 +776,7 @@ impl FeedPageState {
     /// チャンネル購読解除後にチャンネル一覧・絞り込み状態・一覧内キャッシュ項目を更新する。
     pub fn remove_unsubscribed_channel(&mut self, channel_id: &str) {
         self.channels.retain(|c| c.channel_id != channel_id);
+        self.rebuild_channel_cache();
         if self
             .filter_channel
             .as_ref()
@@ -553,8 +843,8 @@ impl FeedPageState {
 
     /// テーマ・言語変更を `/feed` 内の入力欄へ反映する。
     pub fn sync_theme_and_lang(&self, theme: Theme, lang: Language, cx: &mut App) {
-        let sub_ph = t(lang, "feed.subscribe.placeholder");
-        let cat_ph = t(lang, "feed.category.placeholder");
+        let sub_ph = SharedString::new_static(t(lang, "feed.subscribe.placeholder"));
+        let cat_ph = SharedString::new_static(t(lang, "feed.category.placeholder"));
         self.sub_input.update(cx, |inp, cx| {
             inp.set_theme(theme, cx);
             inp.set_placeholder(sub_ph, cx);
@@ -577,6 +867,9 @@ impl FeedPageState {
     pub fn reset_for_m6_run(&mut self) {
         self.items.clear();
         self.display_rows.clear();
+        self.row_displays.clear();
+        self.row_uid_by_video_id.clear();
+        self.display_generation = self.display_generation.wrapping_add(1);
         self.feed_cursor = None;
         self.feed_has_more = false;
         self.gap_boundary = None;
@@ -593,6 +886,7 @@ impl FeedPageState {
     pub fn reset_for_import(&mut self) {
         self.filter_cat = None;
         self.chan_cat_filter = None;
+        self.rebuild_visible_channel_indices();
         self.sub_category = None;
         self.filter_channel = None;
         self.dropdown = None;
@@ -642,16 +936,12 @@ pub struct FeedPageCallbacks {
     pub on_backfill: FeedClickCb,
     pub on_clear_channel_feed: FeedClickCb,
     pub on_load_more: FeedClickCb,
+    pub channels_autoscroll: Option<AutoScrollBind>,
 }
 
 pub type FeedCatSelectCb = Rc<dyn Fn(Option<i64>, &mut Window, &mut App) + 'static>;
 pub type FeedChannelCatSelectCb = Rc<dyn Fn(String, Option<i64>, &mut Window, &mut App) + 'static>;
 pub type FeedKindSelectCb = Rc<dyn Fn(FeedKindFilter, &mut Window, &mut App) + 'static>;
-type DropdownOptionRow = (
-    String,
-    bool,
-    Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
-);
 
 /// ドロップダウン選択時のコールバック群。
 pub struct FeedDropdownCallbacks {
@@ -709,52 +999,26 @@ fn category_label(
     }
 }
 
-/// コンパクトなドロップダウントリガーボタンを構築する。
-fn dropdown_trigger_button(
+/// 共通ドロップダウントリガーへ `/feed` の種別をバインドする薄いアダプタ。
+fn feed_dropdown_trigger(
     id: impl Into<gpui::ElementId>,
     label: impl Into<SharedString>,
     open: bool,
+    max_label_width: Option<f32>,
     theme: Theme,
     kind: FeedDropdownKind,
     on_toggle: FeedDropdownToggleCb,
 ) -> impl IntoElement {
-    let border = if open { theme.accent } else { theme.border };
-    let bg = if open {
-        theme.bg_highlight
-    } else {
-        theme.bg_button
-    };
-    let fg = if open { theme.accent_bright } else { theme.fg };
-    div()
-        .id(id.into())
-        .px_2()
-        .py_1()
-        .rounded_sm()
-        .border_1()
-        .border_color(border)
-        .bg(bg)
-        .text_xs()
-        .text_color(fg)
-        .cursor_pointer()
-        .hover(move |s| s.bg(theme.bg_hover))
-        .on_mouse_down(MouseButton::Left, move |ev, win, cx| {
-            cx.stop_propagation();
-            on_toggle(
-                kind.clone(),
-                f32::from(ev.position.x),
-                f32::from(ev.position.y) + 14.0,
-                win,
-                cx,
-            );
-        })
-        .on_mouse_down(MouseButton::Right, |_, _, cx| {
-            cx.stop_propagation();
-        })
-        .flex()
-        .items_center()
-        .gap_1()
-        .child(label.into())
-        .child("▾")
+    dropdown_trigger_button(
+        id,
+        label,
+        open,
+        max_label_width,
+        theme,
+        move |x, y, win, cx| {
+            on_toggle(kind.clone(), x, y, win, cx);
+        },
+    )
 }
 
 /// `video_actions` と同じ高さ（22px）に揃えたフィード行専用コンパクトボタン。
@@ -787,7 +1051,6 @@ fn feed_action_chip(
         chip = chip.opacity(0.45);
     } else {
         chip = chip
-            .cursor_pointer()
             .hover(move |s| {
                 if danger {
                     s.bg(theme.bg_hover)
@@ -795,6 +1058,7 @@ fn feed_action_chip(
                     s.bg(theme.bg_hover).text_color(theme.warn_soft)
                 }
             })
+            .active(move |s| s.bg(theme.bg_active))
             .on_click(on_click);
     }
     chip
@@ -802,8 +1066,8 @@ fn feed_action_chip(
 
 /// フィード動画行 1 件を描画する（仮想リスト・グループモード共用）。
 pub fn render_feed_row(
-    idx: usize,
     item: &FeedItem,
+    display: &FeedRowDisplay,
     ctx: &FeedRowRenderCtx<'_>,
     callbacks: &FeedRowCallbacks,
     actions_placement: ActionsPlacement,
@@ -811,25 +1075,23 @@ pub fn render_feed_row(
 ) -> AnyElement {
     let theme = ctx.theme;
     let lang = ctx.lang;
-    let vref = Rc::new(video_ref_from_feed(item));
-    let vid = item.video_id.clone();
-    let faved = ctx.state.video_actions.is_faved(&vid);
-    let watch_later = ctx.state.video_actions.is_watch_later(&vid);
-    let waiting = ctx.waiting_ids.contains(&vid);
-    let trigger_key = format!("feed-{vid}");
-    let menu_open_here = ctx.active_menu_trigger_key == Some(trigger_key.as_str());
-    let selected = ctx.selected_video_id == Some(vid.as_str());
+    let row_uid = display.row_uid;
+    let vid: &str = display.video_id.as_ref();
+    let faved = ctx.state.video_actions.is_faved(vid);
+    let watch_later = ctx.state.video_actions.is_watch_later(vid);
+    let waiting = ctx.waiting_ids.contains(vid);
+    let menu_open_here = ctx.active_menu_trigger_key == Some(display.trigger_key.as_ref());
+    let selected = ctx.selected_video_id == Some(vid);
 
     let thumb = match ctx
         .thumbs
-        .resolve(ctx.image_cache, &vid, item.thumbnail_url.as_deref())
+        .resolve(ctx.image_cache, vid, item.thumbnail_url.as_deref())
     {
         ThumbResolve::Ready(img) => Some(img),
         _ => None,
     };
 
-    // 放送バッジ・チャンネル名・時刻表示（broadcast_display_of 準拠、1 行に収めて高さ超過を防ぐ）
-    let disp = broadcast_display_of(item, ctx.now_ms, ctx.tz_offset_minutes);
+    // 放送バッジ・チャンネル名・時刻表示（VOD/アーカイブは事前キャッシュ、Live/Upcoming のみ軽量再計算）
     let mut sub_row = div()
         .w_full()
         .min_w_0()
@@ -842,56 +1104,74 @@ pub fn render_feed_row(
         .line_height(px(16.0))
         .text_color(theme.fg_muted);
 
-    if let Some(badge) = disp.badge {
-        let (badge_bg, badge_fg, badge_text) = match badge {
-            BroadcastBadge::Live => (
-                rgb(0xc62828).into(),
-                rgb(0xffffff).into(),
-                t(lang, "feed.badge.live"),
-            ),
-            BroadcastBadge::Upcoming => (theme.warn, theme.on_warn, t(lang, "feed.badge.upcoming")),
-        };
+    if display.is_live_or_upcoming {
+        let disp = broadcast_display_of(item, ctx.now_ms, ctx.tz_offset_minutes);
+        if let Some(badge) = disp.badge {
+            let (badge_bg, badge_fg, badge_text) = match badge {
+                BroadcastBadge::Live => (
+                    theme.live_badge_bg,
+                    theme.live_badge_fg,
+                    SharedString::new_static(t(lang, "feed.badge.live")),
+                ),
+                BroadcastBadge::Upcoming => (
+                    theme.warn,
+                    theme.on_warn,
+                    SharedString::new_static(t(lang, "feed.badge.upcoming")),
+                ),
+            };
+            sub_row = sub_row.child(
+                div()
+                    .flex_shrink_0()
+                    .px_1p5()
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(badge_bg)
+                    .text_color(badge_fg)
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .line_height(px(14.0))
+                    .child(badge_text),
+            );
+        }
+
         sub_row = sub_row.child(
             div()
-                .flex_shrink_0()
-                .px_1p5()
-                .py(px(1.0))
-                .rounded(px(4.0))
-                .bg(badge_bg)
-                .text_color(badge_fg)
-                .text_xs()
-                .font_weight(FontWeight::BOLD)
-                .line_height(px(14.0))
-                .child(badge_text.to_string()),
+                .min_w_0()
+                .truncate()
+                .child(display.channel_name.clone()),
         );
-    }
 
-    let ch_name = item
-        .channel_title
-        .as_deref()
-        .unwrap_or(&item.channel_id)
-        .to_string();
-    sub_row = sub_row.child(div().min_w_0().truncate().child(ch_name));
-
-    let time_text = match disp.time_kind {
-        BroadcastTimeKind::Started => Some(t_fmt(
-            lang,
-            "feed.broadcast.startedAt",
-            &[("time", &disp.formatted_time)],
-        )),
-        BroadcastTimeKind::Scheduled => Some(t_fmt(
-            lang,
-            "feed.broadcast.scheduledAt",
-            &[("time", &disp.formatted_time)],
-        )),
-        BroadcastTimeKind::ScheduledUnknown => {
-            Some(t(lang, "feed.broadcast.scheduledUnknown").to_string())
+        let time_text: Option<std::borrow::Cow<'static, str>> = match disp.time_kind {
+            BroadcastTimeKind::Started => Some(std::borrow::Cow::Owned(t_fmt(
+                lang,
+                "feed.broadcast.startedAt",
+                &[("time", &disp.formatted_time)],
+            ))),
+            BroadcastTimeKind::Scheduled => Some(std::borrow::Cow::Owned(t_fmt(
+                lang,
+                "feed.broadcast.scheduledAt",
+                &[("time", &disp.formatted_time)],
+            ))),
+            BroadcastTimeKind::ScheduledUnknown => Some(std::borrow::Cow::Borrowed(t(
+                lang,
+                "feed.broadcast.scheduledUnknown",
+            ))),
+            BroadcastTimeKind::Published => Some(std::borrow::Cow::Owned(disp.formatted_time)),
+            BroadcastTimeKind::None => None,
+        };
+        if let Some(ts) = time_text {
+            sub_row = sub_row.child(div().flex_shrink_0().child(format!("· {ts}")));
         }
-        BroadcastTimeKind::Published => Some(disp.formatted_time),
-        BroadcastTimeKind::None => None,
-    };
-    if let Some(ts) = time_text {
-        sub_row = sub_row.child(div().flex_shrink_0().child(format!("· {ts}")));
+    } else {
+        sub_row = sub_row.child(
+            div()
+                .min_w_0()
+                .truncate()
+                .child(display.channel_name.clone()),
+        );
+        if let Some(dot_ts) = display.vod_dot_time(item, ctx.tz_offset_minutes) {
+            sub_row = sub_row.child(div().flex_shrink_0().child(dot_ts));
+        }
     }
 
     // アクション行: 個別既読（未読のみ）＋ブロック＋VideoActions（livewait = true）
@@ -904,51 +1184,48 @@ pub fn render_feed_row(
         .gap_1();
 
     if !item.is_read {
-        let read_disabled = ctx.state.mark_read_in_flight.contains(&vid);
+        let read_disabled = ctx.state.mark_read_in_flight.contains(vid);
         let on_read = Rc::clone(&callbacks.on_mark_read);
-        let vid_read = vid.clone();
+        let vid_read = display.video_id.clone();
         actions_row = actions_row.child(feed_action_chip(
-            SharedString::from(format!("feed-read-{idx}-{vid}")),
+            ("feed-read", row_uid),
             t(lang, "feed.items.markRead"),
             false,
             read_disabled,
             theme,
-            move |_, win, cx| on_read(vid_read.clone(), win, cx),
+            move |_, win, cx| on_read(vid_read.to_string(), win, cx),
         ));
     }
 
     let on_block = Rc::clone(&callbacks.on_block);
-    let block_ch_id = item.channel_id.clone();
-    let block_ch_title = item
-        .channel_title
-        .clone()
-        .unwrap_or_else(|| item.channel_id.clone());
+    let block_ch_id = display.channel_id.clone();
+    let block_ch_title = display.channel_name.clone();
     actions_row = actions_row.child(feed_action_chip(
-        SharedString::from(format!("feed-block-{idx}-{vid}")),
+        ("feed-block", row_uid),
         t(lang, "search.block"),
         true,
         false,
         theme,
-        move |_, win, cx| on_block(block_ch_id.clone(), block_ch_title.clone(), win, cx),
+        move |_, win, cx| on_block(block_ch_id.to_string(), block_ch_title.to_string(), win, cx),
     ));
 
     let on_fav = Rc::clone(&callbacks.on_toggle_fav);
-    let vref_fav = Rc::clone(&vref);
+    let vref_fav = Rc::clone(&display.video_ref);
     let on_pl = Rc::clone(&callbacks.on_toggle_playlist_menu);
-    let vref_pl = Rc::clone(&vref);
-    let tk_pl = trigger_key.clone();
+    let vref_pl = Rc::clone(&display.video_ref);
+    let tk_pl = display.trigger_key.clone();
     let on_wl = Rc::clone(&callbacks.on_toggle_watch_later);
-    let vref_wl = Rc::clone(&vref);
+    let vref_wl = Rc::clone(&display.video_ref);
     let on_qadd = Rc::clone(&callbacks.on_queue_add);
-    let vref_qadd = Rc::clone(&vref);
+    let vref_qadd = Rc::clone(&display.video_ref);
     let on_qnext = Rc::clone(&callbacks.on_queue_play_next);
-    let vref_qnext = Rc::clone(&vref);
+    let vref_qnext = Rc::clone(&display.video_ref);
     let on_lw = Rc::clone(&callbacks.on_toggle_live_wait);
-    let vref_lw = Rc::clone(&vref);
+    let vref_lw = Rc::clone(&display.video_ref);
 
-    actions_row = actions_row.child(video_actions(
+    actions_row = actions_row.child(video_actions_with_uid(
         VideoActionsProps {
-            id_prefix: SharedString::from(format!("feed-va-{idx}-{vid}")),
+            id_prefix: SharedString::new_static(""),
             faved,
             watch_later,
             livewait: true,
@@ -957,10 +1234,11 @@ pub fn render_feed_row(
             theme,
             lang,
         },
+        Some(row_uid),
         VideoActionsCallbacks {
             on_toggle_fav: Box::new(move |_, win, cx| on_fav((*vref_fav).clone(), faved, win, cx)),
             on_toggle_playlist_menu: Box::new(move |x, y, win, cx| {
-                on_pl(tk_pl.clone(), (*vref_pl).clone(), x, y, win, cx);
+                on_pl(tk_pl.to_string(), (*vref_pl).clone(), x, y, win, cx);
             }),
             on_toggle_watch_later: Box::new(move |_, win, cx| {
                 on_wl((*vref_wl).clone(), watch_later, win, cx);
@@ -976,14 +1254,14 @@ pub fn render_feed_row(
     ));
 
     let on_play = Rc::clone(&callbacks.on_play);
-    let play_item = item.clone();
+    let play_item = Rc::clone(&display.item_rc);
     let on_ctx = Rc::clone(&callbacks.on_open_context_menu);
-    let vref_ctx = vref;
+    let vref_ctx = Rc::clone(&display.video_ref);
 
-    let row = video_row(
+    let row = video_row_with_uid(
         VideoRowProps {
-            id: SharedString::from(format!("feed-row-{idx}-{vid}")).into(),
-            title: SharedString::from(item.title.clone()),
+            id: ("feed-row", row_uid).into(),
+            title: display.title.clone(),
             thumb,
             thumb_size: ThumbSize::Sm,
             dimmed: item.is_read,
@@ -995,12 +1273,13 @@ pub fn render_feed_row(
             metrics: ctx.metrics,
             theme,
         },
+        Some(row_uid),
         VideoRowSlots {
             leading: None,
             sub: sub_row.into_any_element(),
             actions: actions_row.into_any_element(),
             on_play: Some(Box::new(move |_, win, cx| {
-                on_play(play_item.clone(), win, cx);
+                on_play((*play_item).clone(), win, cx);
             })),
             on_context_menu: Some(Box::new(move |ev, win, cx| {
                 on_ctx(
@@ -1087,9 +1366,9 @@ pub fn render_feed_load_more_row(
     on_load_more: FeedClickCb,
 ) -> AnyElement {
     let label = if loading_more {
-        t(lang, "related.loading")
+        SharedString::new_static(t(lang, "related.loading"))
     } else {
-        t(lang, "feed.items.loadMore")
+        SharedString::new_static(t(lang, "feed.items.loadMore"))
     };
     div()
         .h(px(fixed_height))
@@ -1122,6 +1401,7 @@ pub fn render_feed_page(
     queue_open: bool,
     flat_list_el: Option<AnyElement>,
     callbacks: FeedPageCallbacks,
+    cx: &mut App,
 ) -> impl IntoElement {
     let state = ctx.state;
     let theme = ctx.theme;
@@ -1149,7 +1429,7 @@ pub fn render_feed_page(
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.fg_strong)
-                .child(t(lang, "feed.subscribe.title").to_string()),
+                .child(SharedString::new_static(t(lang, "feed.subscribe.title"))),
         )
         .child(
             div()
@@ -1160,20 +1440,22 @@ pub fn render_feed_page(
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap_1p5()
-                        .child(dropdown_trigger_button(
+                        .child(feed_dropdown_trigger(
                             "feed-sub-cat-btn",
                             sub_cat_label,
                             open_dd == Some(&FeedDropdownKind::SubCategory),
+                            Some(160.0),
                             theme,
                             FeedDropdownKind::SubCategory,
                             Rc::clone(&callbacks.on_toggle_dropdown),
                         ))
                         .child(button(
                             "feed-subscribe-btn",
-                            t(lang, "feed.subscribe.button"),
+                            SharedString::new_static(t(lang, "feed.subscribe.button")),
                             ButtonVariant::Primary,
                             state.subscribe_busy || !sub_input_non_empty,
                             theme,
@@ -1189,7 +1471,7 @@ pub fn render_feed_page(
                 .child(div().flex_1().min_w_0().child(state.new_cat_input.clone()))
                 .child(button(
                     "feed-cat-add-btn",
-                    t(lang, "feed.category.add"),
+                    SharedString::new_static(t(lang, "feed.category.add")),
                     ButtonVariant::Ghost,
                     state.create_cat_busy || !new_cat_non_empty,
                     theme,
@@ -1210,7 +1492,7 @@ pub fn render_feed_page(
     }
 
     if !state.channels.is_empty() {
-        let visible_channels = filter_channels_by_category(&state.channels, state.chan_cat_filter);
+        let visible_channel_indices = state.visible_channel_indices();
         let chan_filter_label =
             category_label(state.chan_cat_filter, true, &state.categories, lang);
 
@@ -1227,6 +1509,7 @@ pub fn render_feed_page(
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_2()
@@ -1235,24 +1518,25 @@ pub fn render_feed_page(
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.fg_strong)
-                            .child(t(lang, "feed.channels.title").to_string()),
+                            .child(SharedString::new_static(t(lang, "feed.channels.title"))),
                     )
-                    .child(dropdown_trigger_button(
+                    .child(feed_dropdown_trigger(
                         "feed-chan-cat-filter-btn",
                         chan_filter_label,
                         open_dd == Some(&FeedDropdownKind::ChanCatFilter),
+                        Some(160.0),
                         theme,
                         FeedDropdownKind::ChanCatFilter,
                         Rc::clone(&callbacks.on_toggle_dropdown),
                     )),
             );
 
-        if visible_channels.is_empty() {
+        if visible_channel_indices.is_empty() {
             ch_panel = ch_panel.child(
                 div()
                     .text_xs()
                     .text_color(theme.fg_muted)
-                    .child(t(lang, "feed.channels.empty").to_string()),
+                    .child(SharedString::new_static(t(lang, "feed.channels.empty"))),
             );
         } else {
             let mut ch_list = div()
@@ -1260,14 +1544,22 @@ pub fn render_feed_page(
                 .flex()
                 .flex_col()
                 .overflow_y_scroll()
-                .track_scroll(&state.channels_scroll_handle);
+                .track_scroll(&state.channels_scroll_handle)
+                // 右端スクロールバーの 10px ヒット帯と購読解除ボタンの物理干渉を避ける
+                .pr(px(10.0));
             if narrow {
                 ch_list = ch_list.max_h(px(240.0));
             } else {
                 ch_list = ch_list.flex_1().min_h_0();
             }
 
-            for (idx, ch) in visible_channels.into_iter().enumerate() {
+            let ch_row_stacked = feed_channel_row_is_stacked(viewport_width, queue_open);
+            for &ch_idx in visible_channel_indices {
+                let Some(ch_disp) = state.channel_displays.get(ch_idx) else {
+                    continue;
+                };
+                let ch = ch_disp.channel.as_ref();
+                let ch_uid = ch_disp.row_uid;
                 let is_active = state
                     .filter_channel
                     .as_ref()
@@ -1275,17 +1567,14 @@ pub fn render_feed_page(
                 let ch_cat_label = category_label(ch.category_id, false, &state.categories, lang);
                 let unsub_disabled = state.unsubscribe_in_flight.contains(&ch.channel_id);
 
-                let ch_rc = Rc::new(ch.clone());
                 let on_sel_ch = Rc::clone(&callbacks.on_select_channel_feed);
-                let ch_for_sel = Rc::clone(&ch_rc);
+                let ch_for_sel = Rc::clone(&ch_disp.channel);
                 let on_unsub = Rc::clone(&callbacks.on_unsubscribe);
-                let ch_for_unsub = Rc::clone(&ch_rc);
-                let ch_dd_kind = FeedDropdownKind::ChannelCategory(ch.channel_id.clone());
-                let ch_dd_open = open_dd == Some(&ch_dd_kind);
+                let ch_for_unsub = Rc::clone(&ch_disp.channel);
+                let ch_dd_open = open_dd == Some(&ch_disp.dd_kind);
 
                 let mut title_btn = div()
-                    .id(("feed-ch-title", idx))
-                    .flex_1()
+                    .id(("feed-ch-title", ch_uid))
                     .min_w_0()
                     .truncate()
                     .text_xs()
@@ -1297,14 +1586,60 @@ pub fn render_feed_page(
                     })
                     .hover(move |s| s.text_color(theme.accent_bright))
                     .on_click(move |_, win, cx| on_sel_ch((*ch_for_sel).clone(), win, cx))
-                    .child(ch.title.clone());
+                    .child(ch_disp.title.clone());
+                if ch_row_stacked {
+                    title_btn = title_btn.w_full();
+                } else {
+                    title_btn = title_btn.flex_1();
+                }
                 if is_active {
                     title_btn = title_btn.font_weight(FontWeight::SEMIBOLD);
                 }
 
-                ch_list = ch_list.child(
+                let cat_trigger = feed_dropdown_trigger(
+                    ("feed-ch-cat", ch_uid),
+                    ch_cat_label,
+                    ch_dd_open,
+                    Some(96.0),
+                    theme,
+                    ch_disp.dd_kind.clone(),
+                    Rc::clone(&callbacks.on_toggle_dropdown),
+                );
+                let unsub_btn = button(
+                    ("feed-ch-unsub", ch_uid),
+                    SharedString::new_static(t(lang, "feed.unsubscribe")),
+                    ButtonVariant::Danger,
+                    unsub_disabled,
+                    theme,
+                    move |_, win, cx| on_unsub((*ch_for_unsub).clone(), win, cx),
+                )
+                .flex_shrink_0();
+
+                let row = if ch_row_stacked {
                     div()
-                        .id(("feed-ch-row", idx))
+                        .id(("feed-ch-row", ch_uid))
+                        .min_w_0()
+                        .py_1p5()
+                        .border_t_1()
+                        .border_color(theme.border_row)
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(title_btn)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap_1()
+                                .child(cat_trigger)
+                                .child(unsub_btn),
+                        )
+                } else {
+                    div()
+                        .id(("feed-ch-row", ch_uid))
+                        .min_w_0()
                         .py_1p5()
                         .border_t_1()
                         .border_color(theme.border_row)
@@ -1312,25 +1647,36 @@ pub fn render_feed_page(
                         .items_center()
                         .gap_1p5()
                         .child(title_btn)
-                        .child(dropdown_trigger_button(
-                            ("feed-ch-cat", idx),
-                            ch_cat_label,
-                            ch_dd_open,
-                            theme,
-                            ch_dd_kind,
-                            Rc::clone(&callbacks.on_toggle_dropdown),
-                        ))
-                        .child(button(
-                            ("feed-ch-unsub", idx),
-                            t(lang, "feed.unsubscribe"),
-                            ButtonVariant::Danger,
-                            unsub_disabled,
-                            theme,
-                            move |_, win, cx| on_unsub((*ch_for_unsub).clone(), win, cx),
-                        )),
-                );
+                        .child(cat_trigger)
+                        .child(unsub_btn)
+                };
+                ch_list = ch_list.child(row);
             }
-            ch_panel = ch_panel.child(ch_list);
+            let ch_source = ScrollbarSource::Scroll(state.channels_scroll_handle.clone());
+            let ch_wrapped = if narrow {
+                wrap_scroll_fit(
+                    ch_list,
+                    "feed-channels-scrollbar",
+                    ch_source,
+                    state.channels_scrollbar.clone(),
+                    state.channels_pane.clone(),
+                    theme,
+                    callbacks.channels_autoscroll,
+                    cx,
+                )
+            } else {
+                wrap_scroll_flex1(
+                    ch_list,
+                    "feed-channels-scrollbar",
+                    ch_source,
+                    state.channels_scrollbar.clone(),
+                    state.channels_pane.clone(),
+                    theme,
+                    callbacks.channels_autoscroll,
+                    cx,
+                )
+            };
+            ch_panel = ch_panel.child(ch_wrapped);
         }
 
         left_col = left_col.child(ch_panel);
@@ -1360,7 +1706,7 @@ pub fn render_feed_page(
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.fg_strong)
-                .child(t(lang, "feed.items.title").to_string()),
+                .child(SharedString::new_static(t(lang, "feed.items.title"))),
         )
         .child(
             div()
@@ -1370,7 +1716,7 @@ pub fn render_feed_page(
                 .gap_2()
                 .child(button(
                     "feed-refresh-btn",
-                    t(lang, "feed.refresh"),
+                    SharedString::new_static(t(lang, "feed.refresh")),
                     ButtonVariant::Ghost,
                     false,
                     theme,
@@ -1378,7 +1724,7 @@ pub fn render_feed_page(
                 ))
                 .child(button(
                     "feed-mark-all-read-btn",
-                    t(lang, "feed.items.markAllRead"),
+                    SharedString::new_static(t(lang, "feed.items.markAllRead")),
                     ButtonVariant::Ghost,
                     state.mark_all_read_busy,
                     theme,
@@ -1401,7 +1747,7 @@ pub fn render_feed_page(
                 .gap_4()
                 .child(toggle(
                     "feed-filter-unread",
-                    t(lang, "feed.filters.unreadOnly"),
+                    SharedString::new_static(t(lang, "feed.filters.unreadOnly")),
                     state.unread_only,
                     false,
                     theme,
@@ -1409,7 +1755,7 @@ pub fn render_feed_page(
                 ))
                 .child(toggle(
                     "feed-filter-group",
-                    t(lang, "feed.filters.groupByChannel"),
+                    SharedString::new_static(t(lang, "feed.filters.groupByChannel")),
                     state.group_by_channel,
                     false,
                     theme,
@@ -1422,18 +1768,20 @@ pub fn render_feed_page(
                 .items_center()
                 .flex_wrap()
                 .gap_2()
-                .child(dropdown_trigger_button(
+                .child(feed_dropdown_trigger(
                     "feed-filter-cat-btn",
                     format!("{}: {}", t(lang, "feed.filters.category"), filter_cat_label),
                     open_dd == Some(&FeedDropdownKind::FeedFilterCat),
+                    Some(160.0),
                     theme,
                     FeedDropdownKind::FeedFilterCat,
                     Rc::clone(&callbacks.on_toggle_dropdown),
                 ))
-                .child(dropdown_trigger_button(
+                .child(feed_dropdown_trigger(
                     "feed-filter-kind-btn",
                     filter_kind_label,
                     open_dd == Some(&FeedDropdownKind::FeedFilterKind),
+                    Some(160.0),
                     theme,
                     FeedDropdownKind::FeedFilterKind,
                     Rc::clone(&callbacks.on_toggle_dropdown),
@@ -1466,18 +1814,50 @@ pub fn render_feed_page(
         let on_bf = Rc::clone(&callbacks.on_backfill);
         let on_clr = Rc::clone(&callbacks.on_clear_channel_feed);
         let bf_label = if state.backfilling {
-            t(lang, "feed.backfilling")
+            SharedString::new_static(t(lang, "feed.backfilling"))
         } else {
-            t(lang, "feed.backfill")
+            SharedString::new_static(t(lang, "feed.backfill"))
         };
+        let chip_narrow = feed_channel_row_is_stacked(viewport_width, queue_open);
+        let mut backfill_btn = div()
+            .id("feed-backfill-btn")
+            .max_w_full()
+            .min_w_0()
+            .px_3()
+            .py_1p5()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.bg_button)
+            .text_color(theme.fg)
+            .text_sm()
+            .line_height(px(18.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .tooltip(text_tooltip(bf_label.clone(), theme))
+            .child(div().min_w_0().truncate().child(bf_label));
+        if state.backfilling {
+            backfill_btn = backfill_btn.opacity(0.55);
+        } else {
+            backfill_btn = backfill_btn
+                .hover(move |s| s.bg(theme.bg_hover))
+                .active(move |s| s.bg(theme.bg_active))
+                .on_click(move |_, win, cx| on_bf(win, cx));
+        }
+
         right_panel = right_panel.child(
             div()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .flex_wrap()
                 .gap_2()
                 .child(
                     div()
+                        .min_w_0()
+                        .max_w_full()
+                        .when(!chip_narrow, |el| el.max_w(px(320.0)))
                         .px_2p5()
                         .py_0p5()
                         .rounded(px(999.0))
@@ -1486,7 +1866,6 @@ pub fn render_feed_page(
                         .bg(theme.bg_inset)
                         .text_xs()
                         .text_color(theme.fg)
-                        .max_w(px(320.0))
                         .truncate()
                         .child(t_fmt(
                             lang,
@@ -1494,22 +1873,18 @@ pub fn render_feed_page(
                             &[("title", &ch.title)],
                         )),
                 )
-                .child(button(
-                    "feed-backfill-btn",
-                    bf_label,
-                    ButtonVariant::Default,
-                    state.backfilling,
-                    theme,
-                    move |_, win, cx| on_bf(win, cx),
-                ))
-                .child(button(
-                    "feed-ch-filter-clear-btn",
-                    "×",
-                    ButtonVariant::Ghost,
-                    false,
-                    theme,
-                    move |_, win, cx| on_clr(win, cx),
-                )),
+                .child(backfill_btn)
+                .child(
+                    button(
+                        "feed-ch-filter-clear-btn",
+                        "×",
+                        ButtonVariant::Ghost,
+                        false,
+                        theme,
+                        move |_, win, cx| on_clr(win, cx),
+                    )
+                    .flex_shrink_0(),
+                ),
         );
     }
 
@@ -1519,13 +1894,13 @@ pub fn render_feed_page(
             div()
                 .text_xs()
                 .text_color(theme.fg_muted)
-                .child(t(lang, "feed.items.empty").to_string()),
+                .child(SharedString::new_static(t(lang, "feed.items.empty"))),
         );
         if should_show_empty_load_more(state.items.len(), state.feed_has_more) {
             let label = if state.loading_more {
-                t(lang, "related.loading")
+                SharedString::new_static(t(lang, "related.loading"))
             } else {
-                t(lang, "feed.items.loadMore")
+                SharedString::new_static(t(lang, "feed.items.loadMore"))
             };
             let on_more = Rc::clone(&callbacks.on_load_more);
             empty_box = empty_box.child(button(
@@ -1583,47 +1958,47 @@ pub fn render_feed_dropdown_overlay(
     lang: Language,
     callbacks: FeedDropdownCallbacks,
 ) -> AnyElement {
-    let mut rows: Vec<DropdownOptionRow> = Vec::new();
+    let mut options: Vec<DropdownOption> = Vec::new();
 
     match &dropdown.kind {
         FeedDropdownKind::SubCategory => {
             let cb0 = Rc::clone(&callbacks.on_select_sub_category);
-            rows.push((
-                t(lang, "feed.category.none").to_string(),
-                state.sub_category.is_none(),
-                Box::new(move |_, win, cx| cb0(None, win, cx)),
-            ));
+            options.push(DropdownOption {
+                label: SharedString::new_static(t(lang, "feed.category.none")),
+                selected: state.sub_category.is_none(),
+                on_select: Box::new(move |_, win, cx| cb0(None, win, cx)),
+            });
             for cat in &state.categories {
                 let id = cat.id;
                 let cb = Rc::clone(&callbacks.on_select_sub_category);
-                rows.push((
-                    cat.name.clone(),
-                    state.sub_category == Some(id),
-                    Box::new(move |_, win, cx| cb(Some(id), win, cx)),
-                ));
+                options.push(DropdownOption {
+                    label: SharedString::from(cat.name.clone()),
+                    selected: state.sub_category == Some(id),
+                    on_select: Box::new(move |_, win, cx| cb(Some(id), win, cx)),
+                });
             }
         }
         FeedDropdownKind::ChanCatFilter => {
             let cb_all = Rc::clone(&callbacks.on_select_chan_cat_filter);
-            rows.push((
-                t(lang, "feed.filters.all").to_string(),
-                state.chan_cat_filter.is_none(),
-                Box::new(move |_, win, cx| cb_all(None, win, cx)),
-            ));
+            options.push(DropdownOption {
+                label: SharedString::new_static(t(lang, "feed.filters.all")),
+                selected: state.chan_cat_filter.is_none(),
+                on_select: Box::new(move |_, win, cx| cb_all(None, win, cx)),
+            });
             let cb_none = Rc::clone(&callbacks.on_select_chan_cat_filter);
-            rows.push((
-                t(lang, "feed.category.none").to_string(),
-                state.chan_cat_filter == Some(0),
-                Box::new(move |_, win, cx| cb_none(Some(0), win, cx)),
-            ));
+            options.push(DropdownOption {
+                label: SharedString::new_static(t(lang, "feed.category.none")),
+                selected: state.chan_cat_filter == Some(0),
+                on_select: Box::new(move |_, win, cx| cb_none(Some(0), win, cx)),
+            });
             for cat in &state.categories {
                 let id = cat.id;
                 let cb = Rc::clone(&callbacks.on_select_chan_cat_filter);
-                rows.push((
-                    cat.name.clone(),
-                    state.chan_cat_filter == Some(id),
-                    Box::new(move |_, win, cx| cb(Some(id), win, cx)),
-                ));
+                options.push(DropdownOption {
+                    label: SharedString::from(cat.name.clone()),
+                    selected: state.chan_cat_filter == Some(id),
+                    on_select: Box::new(move |_, win, cx| cb(Some(id), win, cx)),
+                });
             }
         }
         FeedDropdownKind::ChannelCategory(channel_id) => {
@@ -1634,121 +2009,67 @@ pub fn render_feed_dropdown_overlay(
                 .and_then(|c| c.category_id);
             let ch_id0 = channel_id.clone();
             let cb0 = Rc::clone(&callbacks.on_select_channel_category);
-            rows.push((
-                t(lang, "feed.category.none").to_string(),
-                current.is_none(),
-                Box::new(move |_, win, cx| cb0(ch_id0.clone(), None, win, cx)),
-            ));
+            options.push(DropdownOption {
+                label: SharedString::new_static(t(lang, "feed.category.none")),
+                selected: current.is_none(),
+                on_select: Box::new(move |_, win, cx| cb0(ch_id0.clone(), None, win, cx)),
+            });
             for cat in &state.categories {
                 let id = cat.id;
                 let ch_id = channel_id.clone();
                 let cb = Rc::clone(&callbacks.on_select_channel_category);
-                rows.push((
-                    cat.name.clone(),
-                    current == Some(id),
-                    Box::new(move |_, win, cx| cb(ch_id.clone(), Some(id), win, cx)),
-                ));
+                options.push(DropdownOption {
+                    label: SharedString::from(cat.name.clone()),
+                    selected: current == Some(id),
+                    on_select: Box::new(move |_, win, cx| cb(ch_id.clone(), Some(id), win, cx)),
+                });
             }
         }
         FeedDropdownKind::FeedFilterCat => {
             let cb_all = Rc::clone(&callbacks.on_select_feed_filter_cat);
-            rows.push((
-                t(lang, "feed.filters.all").to_string(),
-                state.filter_cat.is_none(),
-                Box::new(move |_, win, cx| cb_all(None, win, cx)),
-            ));
+            options.push(DropdownOption {
+                label: SharedString::new_static(t(lang, "feed.filters.all")),
+                selected: state.filter_cat.is_none(),
+                on_select: Box::new(move |_, win, cx| cb_all(None, win, cx)),
+            });
             let cb_none = Rc::clone(&callbacks.on_select_feed_filter_cat);
-            rows.push((
-                t(lang, "feed.category.none").to_string(),
-                state.filter_cat == Some(0),
-                Box::new(move |_, win, cx| cb_none(Some(0), win, cx)),
-            ));
+            options.push(DropdownOption {
+                label: SharedString::new_static(t(lang, "feed.category.none")),
+                selected: state.filter_cat == Some(0),
+                on_select: Box::new(move |_, win, cx| cb_none(Some(0), win, cx)),
+            });
             for cat in &state.categories {
                 let id = cat.id;
                 let cb = Rc::clone(&callbacks.on_select_feed_filter_cat);
-                rows.push((
-                    cat.name.clone(),
-                    state.filter_cat == Some(id),
-                    Box::new(move |_, win, cx| cb(Some(id), win, cx)),
-                ));
+                options.push(DropdownOption {
+                    label: SharedString::from(cat.name.clone()),
+                    selected: state.filter_cat == Some(id),
+                    on_select: Box::new(move |_, win, cx| cb(Some(id), win, cx)),
+                });
             }
         }
         FeedDropdownKind::FeedFilterKind => {
             for &kind in FeedKindFilter::ALL {
                 let cb = Rc::clone(&callbacks.on_select_feed_filter_kind);
-                rows.push((
-                    t(lang, kind.label_key()).to_string(),
-                    state.filter_kind == kind,
-                    Box::new(move |_, win, cx| cb(kind, win, cx)),
-                ));
+                options.push(DropdownOption {
+                    label: SharedString::new_static(t(lang, kind.label_key())),
+                    selected: state.filter_kind == kind,
+                    on_select: Box::new(move |_, win, cx| cb(kind, win, cx)),
+                });
             }
         }
     }
 
-    let est_height = ((rows.len() as f32) * 28.0 + 12.0).min(240.0);
-    let pos = context_menu_pos_with_size(
+    render_dropdown_overlay(
+        "feed-dropdown",
         dropdown.anchor_x,
         dropdown.anchor_y,
+        FEED_DROPDOWN_WIDTH,
         viewport_width,
         viewport_height,
-        FEED_DROPDOWN_WIDTH,
-        est_height,
-    );
-    let max_h = context_menu_max_height(pos.y, viewport_height).min(260.0);
-
-    let mut list = div()
-        .id("feed-dropdown-scroll")
-        .flex()
-        .flex_col()
-        .gap_0p5()
-        .max_h(px(max_h))
-        .overflow_y_scroll();
-
-    for (idx, (label, selected, on_click)) in rows.into_iter().enumerate() {
-        list = list.child(
-            div()
-                .id(("feed-dd-opt", idx))
-                .px_2()
-                .py_1()
-                .rounded_sm()
-                .text_xs()
-                .cursor_pointer()
-                .bg(if selected {
-                    theme.bg_highlight
-                } else {
-                    theme.bg_panel
-                })
-                .text_color(if selected {
-                    theme.accent_bright
-                } else {
-                    theme.fg
-                })
-                .hover(move |s| s.bg(theme.bg_hover))
-                .on_click(on_click)
-                .child(label),
-        );
-    }
-
-    div()
-        .id("feed-dropdown-overlay")
-        .absolute()
-        .left(px(pos.x))
-        .top(px(pos.y))
-        .w(px(FEED_DROPDOWN_WIDTH))
-        .p_1()
-        .rounded_md()
-        .bg(theme.bg_panel)
-        .border_1()
-        .border_color(theme.border)
-        .shadow_lg()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-            cx.stop_propagation();
-        })
-        .on_mouse_down(MouseButton::Right, |_, _, cx| {
-            cx.stop_propagation();
-        })
-        .child(list)
-        .into_any_element()
+        options,
+        theme,
+    )
 }
 
 #[cfg(test)]
@@ -1897,15 +2218,28 @@ mod tests {
         // キュー開閉による実効幅減算と下限クランプ
         assert_eq!(feed_effective_width(1280.0, false), 1280.0);
         assert_eq!(feed_effective_width(1280.0, true), 940.0);
+        assert_eq!(feed_effective_width(600.0, false), 600.0);
         assert_eq!(feed_effective_width(600.0, true), 260.0);
         assert_eq!(feed_effective_width(300.0, true), 0.0);
         assert_eq!(feed_effective_width(-10.0, false), 0.0);
 
-        // 狭幅 1 カラム境界（キュー閉: 760px、キュー開: 760 + 340 = 1100px）
+        // 狭幅 1 カラム境界（最小幅 600px はキュー開閉とも狭幅、キュー閉: 760px、キュー開: 1100px）
+        assert!(feed_is_narrow_layout(600.0, false));
+        assert!(feed_is_narrow_layout(600.0, true));
         assert!(feed_is_narrow_layout(759.0, false));
         assert!(!feed_is_narrow_layout(760.0, false));
         assert!(feed_is_narrow_layout(1099.0, true));
         assert!(!feed_is_narrow_layout(1100.0, true));
+
+        // 購読チャンネル行の 2 段積み境界（実効幅 420px 未満、キュー開時は 760px 未満で 2 段化）
+        assert_eq!(FEED_CHANNEL_ROW_STACK_BREAKPOINT_PX, 420.0);
+        assert!(feed_channel_row_is_stacked(419.9, false));
+        assert!(!feed_channel_row_is_stacked(420.0, false));
+        assert!(!feed_channel_row_is_stacked(600.0, false));
+        assert!(feed_channel_row_is_stacked(600.0, true));
+        assert!(feed_channel_row_is_stacked(759.9, true));
+        assert!(!feed_channel_row_is_stacked(760.0, true));
+        assert!(!feed_channel_row_is_stacked(1280.0, true));
 
         // リスト領域実効幅（狭幅 1 カラム時は全幅、2 カラム時は左列 340 + ギャップ 12 = 352px 減算）
         assert_eq!(feed_list_effective_width(759.0, false), 759.0);
@@ -2030,6 +2364,108 @@ mod tests {
                     "density={density:?} band={band:?}: actual_h={actual_h} < required_h={required_h}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn fp_08_feed_row_display_caches_vod_time_with_tz_invalidation_and_excludes_live() {
+        let vod = FeedItem {
+            video_id: "jNQXAC9IVRw".to_string(),
+            channel_id: "UC1".to_string(),
+            channel_title: Some("Ch1".to_string()),
+            title: "VOD Video".to_string(),
+            thumbnail_url: None,
+            published_at: Some("2025-01-15T10:30:00Z".to_string()),
+            kind: "video".to_string(),
+            is_read: false,
+            broadcast_state: None,
+            broadcast_start_ms: None,
+            description: None,
+        };
+        let disp = FeedRowDisplay::from_item(42, &vod, Some(0));
+        assert_eq!(disp.row_uid, 42);
+        assert!(!disp.is_live_or_upcoming);
+        assert_eq!(
+            disp.vod_dot_time(&vod, 0).as_deref(),
+            Some("· 2025/01/15 10:30")
+        );
+        // タイムゾーン変更時はキャッシュを自動更新する
+        assert_eq!(
+            disp.vod_dot_time(&vod, 540).as_deref(),
+            Some("· 2025/01/15 19:30")
+        );
+        // 明示無効化後も再計算できる
+        disp.invalidate_vod_time_cache();
+        assert_eq!(
+            disp.vod_dot_time(&vod, -300).as_deref(),
+            Some("· 2025/01/15 05:30")
+        );
+
+        // Live / Upcoming 行は VOD キャッシュ対象外
+        let mut live = vod.clone();
+        live.broadcast_state = Some("live".to_string());
+        let live_disp = FeedRowDisplay::from_item(43, &live, Some(0));
+        assert!(live_disp.is_live_or_upcoming);
+        assert!(live_disp.vod_time_cache.borrow().is_none());
+
+        let mut upcoming = vod;
+        upcoming.broadcast_state = Some("upcoming".to_string());
+        let upcoming_disp = FeedRowDisplay::from_item(44, &upcoming, Some(0));
+        assert!(upcoming_disp.is_live_or_upcoming);
+        assert!(upcoming_disp.vod_time_cache.borrow().is_none());
+    }
+
+    #[test]
+    fn fp_09_row_uid_monotonic_stability_and_visible_channel_indices_match_filter() {
+        let mk_item = |vid: &str| FeedItem {
+            video_id: vid.to_string(),
+            channel_id: "UC1".to_string(),
+            channel_title: Some("Ch1".to_string()),
+            title: format!("Title {vid}"),
+            thumbnail_url: None,
+            published_at: None,
+            kind: "video".to_string(),
+            is_read: false,
+            broadcast_state: None,
+            broadcast_start_ms: None,
+            description: None,
+        };
+        let mut next_uid = 1u64;
+        let items1 = vec![mk_item("v1"), mk_item("v2"), mk_item("v3")];
+        let (d1, map1) = build_feed_row_displays(&items1, &HashMap::new(), &mut next_uid, Some(0));
+        assert_eq!(
+            d1.iter().map(|d| d.row_uid).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+
+        // 先頭行 v1 削除 + 新規行 v4 追加: v2/v3 は既存 UID を維持し、v4 は単調増加 UID=4 を得る
+        let items2 = vec![mk_item("v2"), mk_item("v3"), mk_item("v4")];
+        let (d2, _map2) = build_feed_row_displays(&items2, &map1, &mut next_uid, Some(0));
+        assert_eq!(
+            d2.iter().map(|d| d.row_uid).collect::<Vec<_>>(),
+            vec![2, 3, 4]
+        );
+
+        // チャンネルカテゴリフィルタのインデックスキャッシュが filter_channels_by_category と完全一致する
+        let channels = vec![
+            sample_channel("UCa", None),
+            sample_channel("UCb", Some(10)),
+            sample_channel("UCc", Some(20)),
+            sample_channel("UCd", Some(10)),
+        ];
+        let mut cached = Vec::new();
+        for filter in [None, Some(0), Some(10), Some(20), Some(99)] {
+            fill_visible_channel_indices(&channels, filter, &mut cached);
+            let expected_ids: Vec<&str> =
+                crate::logic::feed::filter_channels_by_category(&channels, filter)
+                    .into_iter()
+                    .map(|c| c.channel_id.as_str())
+                    .collect();
+            let actual_ids: Vec<&str> = cached
+                .iter()
+                .map(|&i| channels[i].channel_id.as_str())
+                .collect();
+            assert_eq!(actual_ids, expected_ids, "filter={filter:?}");
         }
     }
 }

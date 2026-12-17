@@ -1,11 +1,11 @@
 //! mpv の IPC イベントポンプ、ロード失敗診断と自動再送、SponsorBlock スキップ処理。
-use super::state::{EndedSignal, RetryAttempt, SponsorState};
+use super::state::{is_continuable_end_reason, EndedSignal, RetryAttempt, SponsorState};
 use super::{LoadMeasureKind, MpvPlayer};
 use crate::model::{PlayStatus, PlayerAction};
 use crate::mpv::error_diag::{self, PlaybackErrorKind, YtdlErrorBuffer, END_MARKER_WAIT};
 use crate::mpv::player_args::video_aspect_of;
 use crate::mpv::IpcEvent;
-use crate::ports::emit_event;
+use crate::ports::{emit_event, AppEvent};
 use crate::util::lock;
 use std::future::Future;
 use std::pin::Pin;
@@ -35,7 +35,7 @@ pub(super) async fn event_pump(player: Arc<MpvPlayer>, mut rx: mpsc::Receiver<Ip
                 }
                 // `video-params` 由来の表示アスペクト比を保持する（一括整列のセル内接配置に使用）
                 if name == "video-params" {
-                    let aspect = video_aspect_of(&data);
+                    let aspect = data.as_json().and_then(video_aspect_of);
                     *lock(&player.video_aspect) = aspect;
                 }
                 let pos = if name == "time-pos" {
@@ -48,7 +48,11 @@ pub(super) async fn event_pump(player: Arc<MpvPlayer>, mut rx: mpsc::Receiver<Ip
                 // observe 済みの eof-reached を終端（reason=eof）として扱う。
                 // 先に apply_property で eof_reached=true / Ended 状態を確定してから終端監視タスクへ通知する。
                 if eof_reached_now && player.terminal.on_eof() {
-                    let _ = player.ended_tx.send(EndedSignal::eof_kept_open());
+                    let mut signal = EndedSignal::eof_kept_open();
+                    if player.is_ipc_disconnected().await {
+                        signal.allow_continue = false;
+                    }
+                    let _ = player.ended_tx.send(signal);
                 }
                 if let Some(pos) = pos {
                     sponsor_check(&player, pos);
@@ -60,13 +64,22 @@ pub(super) async fn event_pump(player: Arc<MpvPlayer>, mut rx: mpsc::Receiver<Ip
                         .get("prefix")
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or_default();
+                    let level = data
+                        .get("level")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
                     let text = data
                         .get("text")
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or_default();
-                    let is_end_marker = lock(&player.ytdl_errors).push_log_message(prefix, text);
-                    if is_end_marker {
-                        player.notify_ytdl_signal();
+                    if player.loading_age().is_some() {
+                        let is_end_marker =
+                            lock(&player.ytdl_errors).push_log_message(prefix, text);
+                        if is_end_marker {
+                            player.notify_ytdl_signal();
+                        }
+                    } else {
+                        lock(&player.runtime_errors).push_log_message(prefix, level, text);
                     }
                 }
                 "end-file" => {
@@ -91,15 +104,34 @@ pub(super) async fn event_pump(player: Arc<MpvPlayer>, mut rx: mpsc::Receiver<Ip
                         });
                         continue;
                     }
+                    if reason == "error" && player.loading_age().is_none() {
+                        let runtime_lines = lock(&player.runtime_errors).snapshot();
+                        let snap = player.snapshot();
+                        tracing::warn!(
+                            instance_id = player.instance_id(),
+                            video_id = %snap.video_id,
+                            position = snap.position,
+                            duration = snap.duration,
+                            runtime_lines = ?runtime_lines,
+                            "再生開始後にエラーで終了しました"
+                        );
+                    }
                     player.clear_load_requested_at();
                     player.end_loading();
                     player.on_end_file_for_prefetch();
-                    {
-                        let mut st = lock(&player.state);
+                    player.mutate_state(|st| {
+                        let changed = st.state != PlayStatus::Ended;
                         st.state = PlayStatus::Ended;
-                    }
-                    player.notify_state_dirty();
-                    let _ = player.ended_tx.send(EndedSignal::plain(reason));
+                        ((), changed)
+                    });
+                    let signal = if is_continuable_end_reason(&reason)
+                        && player.is_ipc_disconnected().await
+                    {
+                        EndedSignal::terminal_only(reason)
+                    } else {
+                        EndedSignal::plain(reason)
+                    };
+                    let _ = player.ended_tx.send(signal);
                 }
                 "file-loaded" => {
                     // 新ファイルのロード完了。replace 予約の取りこぼしを掃除し、
@@ -126,6 +158,7 @@ pub(super) async fn event_pump(player: Arc<MpvPlayer>, mut rx: mpsc::Receiver<Ip
                     }
                     player.terminal.on_file_loaded();
                     lock(&player.armed).reset_error_streak();
+                    lock(&player.runtime_errors).clear();
                     player.end_loading();
                     player.mark_healthy();
                     player.on_file_loaded_for_prefetch();
@@ -141,11 +174,11 @@ pub(super) async fn event_pump(player: Arc<MpvPlayer>, mut rx: mpsc::Receiver<Ip
                 if !player.terminal.on_disconnect() {
                     continue;
                 }
-                {
-                    let mut st = lock(&player.state);
+                player.mutate_state(|st| {
+                    let changed = st.state != PlayStatus::Ended;
                     st.state = PlayStatus::Ended;
-                }
-                player.notify_state_dirty();
+                    ((), changed)
+                });
                 let _ = player.ended_tx.send(EndedSignal::plain("process_exit"));
             }
         }
@@ -252,12 +285,15 @@ async fn handle_load_error(player: Arc<MpvPlayer>, expected_gen: u64) {
     player.clear_load_requested_at();
     player.end_loading();
     player.on_end_file_for_prefetch();
-    {
-        let mut st = lock(&player.state);
+    player.mutate_state(|st| {
+        let changed = st.state != PlayStatus::Ended;
         st.state = PlayStatus::Ended;
-    }
-    player.notify_state_dirty();
-    let _ = player.ended_tx.send(EndedSignal::with_error(summary));
+        ((), changed)
+    });
+    let allow_continue = !player.is_ipc_disconnected().await;
+    let _ = player
+        .ended_tx
+        .send(EndedSignal::with_error(summary, allow_continue));
 }
 
 /// スキップの seek に失敗した区間を再試行するまでの間隔。
@@ -274,7 +310,7 @@ fn emit_sponsor_skipped(player: &MpvPlayer, seg: &crate::sponsor::ActiveSegment)
         segment: [seg.start, seg.end],
         action: crate::sponsor::action_name(seg.action),
     };
-    emit_event(player.events.as_ref(), "sponsor://skipped", &payload);
+    emit_event(player.events.as_ref(), AppEvent::SponsorSkipped(payload));
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

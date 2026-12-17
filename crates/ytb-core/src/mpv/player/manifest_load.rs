@@ -108,7 +108,7 @@ impl MpvPlayer {
         let head_video_id = lock(&self.armed)
             .peek_next()
             .map(|item| item.video_id.clone());
-        let paused = lock(&self.state).pause;
+        let paused = self.state.read(|st| st.pause);
         let explicit_format = lock(&self.explicit_format).clone();
         let eligible = self.current_file_loaded.load(Ordering::Acquire)
             && !paused
@@ -201,7 +201,14 @@ impl MpvPlayer {
                 error = %e,
                 "loadfile の再送に失敗"
             );
-            self.end_with("error");
+            if matches!(e, IpcError::Mpv(_))
+                && !ipc.is_disconnected()
+                && !lock(&self.ytdl_errors).is_disconnected()
+            {
+                self.end_with("error");
+            } else {
+                self.end_terminal_only("error");
+            }
         }
     }
 
@@ -260,7 +267,14 @@ impl MpvPlayer {
             self.ytdl_verbose_enabled.store(false, Ordering::Release);
         }
         drop(applied_po);
-        lock(&self.state).format = effective_format.to_string();
+        self.mutate_state(|st| {
+            if st.format != effective_format {
+                st.format = effective_format.to_string();
+                ((), true)
+            } else {
+                ((), false)
+            }
+        });
     }
 
     /// 同梱 `ytb-player` 向けの先読みマニフェスト消費と `load-manifest` 拡張 IPC コマンド生成。
@@ -386,37 +400,36 @@ impl MpvPlayer {
         }
         // --keep-open=yes 下では EOF 後の mpv が pause=true で残るため、
         // loadfile だけでは次項目が一時停止のまま黒画面で止まる（実機検証で確認）。
-        // 読み替えのたびに pause を明示的に解除する
-        self.ipc
-            .read()
-            .await
-            .command(vec![json!("set_property"), json!("pause"), json!(false)])
-            .await?;
-        if reassert_fs {
-            if let Err(e) = self
-                .ipc
-                .read()
-                .await
-                .command(vec![
-                    json!("set_property"),
-                    json!("fullscreen"),
-                    json!(true),
-                ])
-                .await
-            {
-                tracing::warn!(
-                    instance_id = self.instance_id,
-                    error = %e,
-                    "動画切替後のフルスクリーン再保証に失敗"
-                );
-            }
-        }
-        // A-B リピートと字幕選択は動画の切替で引き継がない（FR-37、Issue #428）。
-        // ab-loop-a/b と sid は loadfile では mpv が自動解除しないため明示的に "no" へ戻す
-        let ipc = self.ipc.read().await;
+        // 読み替えのたびに pause 解除・必要時フルスクリーン再保証・A-B リピート/字幕解除を
+        // 1 回の command_batch でまとめて送信する（FR-37、Issue #428）。
+        let mut post_cmds = Vec::with_capacity(if reassert_fs { 5 } else { 4 });
+        post_cmds.push(vec![json!("set_property"), json!("pause"), json!(false)]);
+        let fs_idx = if reassert_fs {
+            post_cmds.push(vec![
+                json!("set_property"),
+                json!("fullscreen"),
+                json!(true),
+            ]);
+            Some(1usize)
+        } else {
+            None
+        };
         for prop in ["ab-loop-a", "ab-loop-b", "sid"] {
-            ipc.command(vec![json!("set_property"), json!(prop), json!("no")])
-                .await?;
+            post_cmds.push(vec![json!("set_property"), json!(prop), json!("no")]);
+        }
+        let results = self.ipc.read().await.command_batch(post_cmds).await?;
+        for (idx, res) in results.into_iter().enumerate() {
+            if Some(idx) == fs_idx {
+                if let Err(e) = res {
+                    tracing::warn!(
+                        instance_id = self.instance_id,
+                        error = %e,
+                        "動画切替後のフルスクリーン再保証に失敗"
+                    );
+                }
+            } else {
+                res?;
+            }
         }
         Ok(())
     }
@@ -532,8 +545,7 @@ impl MpvPlayer {
                 .await?;
             }
         }
-        {
-            let mut st = lock(&self.state);
+        self.mutate_state(|st| {
             st.video_id = video_id.to_string();
             st.format = params.ytdl_format;
             st.media_title.clear();
@@ -544,11 +556,11 @@ impl MpvPlayer {
             st.pause = false;
             // 字幕選択は動画ごとにオフ（"no"）へ戻す（Issue #428）。
             // 一覧は次の track-list 通知で再構成される
-            st.sub_tracks.clear();
+            st.sub_tracks = Arc::from([]);
             st.sid = "no".to_string();
             st.is_live = false;
-        }
-        self.notify_state_dirty();
+            ((), true)
+        });
         Ok(())
     }
 }

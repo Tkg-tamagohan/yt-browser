@@ -252,6 +252,7 @@ impl ShellView {
                             .playlist_rename_input
                             .update(cx, |i, cx| i.set_text("", cx));
                         view.library.reset_playlist_items_scroll();
+                        view.cancel_autoscroll(cx);
                         let next = append_playlist_if_absent(
                             &view.library.session.video_actions.playlists,
                             pl,
@@ -451,7 +452,7 @@ impl ShellView {
             .playlist_rename_input
             .update(cx, |i, cx| i.set_text(name, cx));
         let fh = self.library.playlist_rename_input.read(cx).focus_handle(cx);
-        fh.focus(window);
+        fh.focus(window, cx);
         cx.notify();
     }
 

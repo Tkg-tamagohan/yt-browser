@@ -10,6 +10,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use thiserror::Error;
 
+pub use crate::model::{SegmentInfo, SegmentsPayload, SkippedPayload};
 use crate::util::http::{read_bounded_bytes, BoundedReadError};
 
 /// SponsorBlock API のエンドポイント（公式公開インスタンス）。
@@ -191,40 +192,6 @@ async fn fetch_segments_from_base(
             })
         })
         .collect())
-}
-
-/// `sponsor://skipped` / 通知イベントのペイロード（設計書 §3.2）。
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SkippedPayload {
-    pub instance_id: u32,
-    pub video_id: String,
-    pub category: String,
-    /// `[start, end]`。
-    pub segment: [f64; 2],
-    /// "skip" | "notify"。
-    pub action: &'static str,
-}
-
-/// `sponsor://segments` イベントの 1 区間分（FR-36、仕様決定 BI、設計書 §3.2）。
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SegmentInfo {
-    pub category: String,
-    pub start: f64,
-    pub end: f64,
-    /// "skip" | "notify" | "off"。
-    pub action: &'static str,
-}
-
-/// `sponsor://segments` イベントのペイロード（FR-36、仕様決定 BI）。
-/// 区間取得の完了時にインスタンスごとに送出し、区間なし・取得失敗は空列を送る。
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SegmentsPayload {
-    pub instance_id: u32,
-    pub video_id: String,
-    pub segments: Vec<SegmentInfo>,
 }
 
 /// 動作のイベント表現（`sponsor://skipped` / `sponsor://segments` で共用）。

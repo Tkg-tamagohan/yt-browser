@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/ytb-core", "crates/ytb-gpui", "crates/ytb-player"]
 default-members = ["crates/ytb-core", "crates/ytb-gpui"]
 
-# リリースビルドのサイズ・速度バランス最適化設定（M1 ≤ 20 MiB 制約下で M3/M6 最速の "s" + "thin" を選定）
+# リリースビルドのサイズ・速度バランス最適化設定（A/B/C/D 実測により M1 ≤ 19.0 MiB と M3/M6/4窓非退行の両立で "s" + "thin" + ytb-player=3 を確定）
 [profile.release]
 codegen-units = 1
 lto = "thin"
@@ -26,6 +26,9 @@ panic = "abort"
 strip = true
 
 [profile.release-local.package.ytb-player]
+opt-level = 3
+
+[profile.release-local.package.ytb-core]
 opt-level = 3
 
 [profile.release-local.package.ytb-gpui]

@@ -13,10 +13,16 @@ use std::time::Duration;
 pub(crate) const MAX_BUFFER_LINES: usize = 50;
 /// 1 プレイヤーインスタンスあたり保持する診断行の合計 UTF-8 バイト上限（16 KiB）。
 pub(crate) const MAX_BUFFER_BYTES: usize = 16 * 1024;
+/// 再生開始後（`file-loaded` 後）のランタイム診断行の最大保持行数。
+pub(crate) const MAX_RUNTIME_LOG_LINES: usize = 20;
+/// 再生開始後（`file-loaded` 後）のランタイム診断行の合計 UTF-8 バイト上限（8 KiB）。
+pub(crate) const MAX_RUNTIME_LOG_BYTES: usize = 8 * 1024;
 /// `end-file` 到着時に終端印が未到着だった場合の最大待機時間（仕様決定 EA）。
 pub(crate) const END_MARKER_WAIT: Duration = Duration::from_millis(200);
-/// サニタイズ済み文字列の最大文字数（Unicode スカラ値単位）。
+/// サニタイズ済み文字列の最大文字数（FR-95 UI 分類・アプリログ用、Unicode スカラ値単位）。
 const MAX_SANITIZED_CHARS: usize = 200;
+/// `RuntimeErrorLogBuffer` 用の 1 行あたり最大文字数（`audio+video` 同時失敗やバックエンド情報を保持）。
+const MAX_RUNTIME_SANITIZED_CHARS: usize = 1024;
 
 /// 再生開始失敗の原因カテゴリ（仕様決定 EA の優先順位表と 1 対 1 に対応）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,6 +143,74 @@ impl YtdlErrorBuffer {
     }
 }
 
+/// 再生開始後（`file-loaded` 後）のランタイム診断行を 1 プレイヤーインスタンス単位で保持するリングバッファ。
+/// 格納前に `sanitize_line` と UTF-8 境界切り詰めを適用し、メモリ上の秘匿情報残留と
+/// 署名付き URL による 8 KiB 枠の圧迫を防ぐ。
+#[derive(Debug, Default)]
+pub(crate) struct RuntimeErrorLogBuffer {
+    lines: VecDeque<String>,
+    total_bytes: usize,
+}
+
+impl RuntimeErrorLogBuffer {
+    /// `log-message` を改行分割し、3 条件の論理和で受理した行をサニタイズして蓄積する。
+    /// 受理条件（OR）:
+    /// - `prefix == "ytb_player"`
+    /// - `level` が `"error"` または `"fatal"`（ASCII 大文字小文字無視）
+    /// - `prefix == "ytdl_hook"` かつ `ERROR:` または `WARNING:` で開始
+    pub(crate) fn push_log_message(&mut self, prefix: &str, level: &str, text: &str) {
+        let is_ytb_player = prefix == "ytb_player";
+        let is_error_level =
+            level.eq_ignore_ascii_case("error") || level.eq_ignore_ascii_case("fatal");
+        let is_ytdl_hook = prefix == "ytdl_hook";
+
+        for raw_line in text.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let accepted = is_ytb_player
+                || is_error_level
+                || (is_ytdl_hook
+                    && (trimmed.starts_with("ERROR:") || trimmed.starts_with("WARNING:")));
+            if !accepted {
+                continue;
+            }
+            let sanitized = sanitize_line_with_max_chars(trimmed, MAX_RUNTIME_SANITIZED_CHARS);
+            let formatted = if !is_ytb_player && !prefix.is_empty() {
+                format!("[{prefix}] {sanitized}")
+            } else {
+                sanitized
+            };
+            let entry = truncate_utf8_bytes(&formatted, MAX_RUNTIME_LOG_BYTES).to_string();
+            self.total_bytes += entry.len();
+            self.lines.push_back(entry);
+
+            while self.lines.len() > MAX_RUNTIME_LOG_LINES
+                || self.total_bytes > MAX_RUNTIME_LOG_BYTES
+            {
+                if let Some(oldest) = self.lines.pop_front() {
+                    self.total_bytes = self.total_bytes.saturating_sub(oldest.len());
+                } else {
+                    self.total_bytes = 0;
+                    break;
+                }
+            }
+        }
+    }
+
+    /// 現在の保持行の複製（サニタイズ済みスナップショット）を返す。
+    pub(crate) fn snapshot(&self) -> Vec<String> {
+        self.lines.iter().cloned().collect()
+    }
+
+    /// 新規ロード開始・再起動・`file-loaded` 到達時に保持行を空にする。
+    pub(crate) fn clear(&mut self) {
+        self.lines.clear();
+        self.total_bytes = 0;
+    }
+}
+
 /// UTF-8 文字境界を壊さず最大 `max_bytes` バイト以内の先頭スライスを返す。
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
@@ -154,8 +228,8 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
 /// 2. 引用符で囲まれた文字列（`"[^"]*"`・`'[^']*'`）→ `***`
 /// 3. パス（最初の `file://`・`[A-Za-z]:[\\/]`・`\\\\`・`~/`・行頭または空白直後の `/` から行末まで）→ `***`
 /// 4. `=` の右辺（`=\S+`）→ `=***`
-/// 5. 先頭 200 文字へ切り詰め
-pub(crate) fn sanitize_line(line: &str) -> String {
+/// 5. 先頭 `max_chars` 文字へ切り詰め
+fn sanitize_line_with_max_chars(line: &str, max_chars: usize) -> String {
     static RE_URL: OnceLock<Regex> = OnceLock::new();
     static RE_QUOTED: OnceLock<Regex> = OnceLock::new();
     static RE_PATH: OnceLock<Regex> = OnceLock::new();
@@ -176,7 +250,11 @@ pub(crate) fn sanitize_line(line: &str) -> String {
         format!("{ws}***")
     });
     let step4 = re_kv.replace_all(&step3, "=***");
-    step4.chars().take(MAX_SANITIZED_CHARS).collect()
+    step4.chars().take(max_chars).collect()
+}
+
+pub(crate) fn sanitize_line(line: &str) -> String {
+    sanitize_line_with_max_chars(line, MAX_SANITIZED_CHARS)
 }
 
 /// スナップショット行をサニタイズした列を返す（アプリログ出力用）。
@@ -308,7 +386,8 @@ pub(crate) fn classify(lines: &[String]) -> PlaybackErrorSummary {
 mod tests {
     use super::{
         classify, sanitize_line, sanitize_lines, PlaybackErrorKind, PlaybackErrorSummary,
-        YtdlErrorBuffer, MAX_BUFFER_BYTES, MAX_BUFFER_LINES,
+        RuntimeErrorLogBuffer, YtdlErrorBuffer, MAX_BUFFER_BYTES, MAX_BUFFER_LINES,
+        MAX_RUNTIME_LOG_LINES,
     };
 
     /// 生の `log-message` 列（prefix, text）をバッファ経由で選別してから分類するヘルパ。
@@ -723,5 +802,90 @@ mod tests {
                 detail: None,
             }
         );
+    }
+
+    #[test]
+    fn i474_p4_01_runtime_error_log_buffer_preserves_colon_metadata_and_redacts_secrets_before_store(
+    ) {
+        let mut buf = RuntimeErrorLogBuffer::default();
+        let fake_sig = ["SIG", "RUNTIME", "999"].concat();
+
+        // 1. ytb_player コロン表記メタデータは sanitize_line 通過後も潰れず、URL は伏せ字化される
+        buf.push_log_message(
+            "ytb_player",
+            "error",
+            &format!(
+                "ERROR: playback failed (source: video, stage: decode, pos: 123.4s): [backend: d3d11va-zero-copy, hwdec: d3d11va, output_started: true] https://rr1.googlevideo.com/v?sig={fake_sig}\n"
+            ),
+        );
+        // 2. 3 条件 OR: error/fatal レベルと ytdl_hook の ERROR/WARNING は受理し info は無視
+        buf.push_log_message("ffmpeg", "info", "harmless info line\n");
+        buf.push_log_message(
+            "ffmpeg",
+            "ERROR",
+            "read failed\nC:\\Users\\alice\\secret.mp4\n",
+        );
+        buf.push_log_message(
+            "ytdl_hook",
+            "warn",
+            "WARNING: fragment retry\nCommand-line config: ignored\n",
+        );
+        buf.push_log_message("cplayer", "FATAL", "fatal decoder crash\n");
+
+        let snap = buf.snapshot();
+        assert_eq!(snap.len(), 5);
+        assert!(snap[0].contains("source: video, stage: decode, pos: 123.4s"));
+        assert!(
+            snap[0].contains("[backend: d3d11va-zero-copy, hwdec: d3d11va, output_started: true]")
+        );
+        assert!(!snap[0].contains(&fake_sig));
+        assert!(snap[0].contains("***"));
+        assert!(!snap[0].starts_with("[ytb_player]"));
+        assert_eq!(snap[1], "[ffmpeg] read failed");
+        assert_eq!(snap[2], "[ffmpeg] ***");
+        assert_eq!(snap[3], "[ytdl_hook] WARNING: fragment retry");
+        assert_eq!(snap[4], "[cplayer] fatal decoder crash");
+
+        // 3. 行数上限（20 行）を超えると古い行から破棄される
+        for i in 0..25 {
+            buf.push_log_message("ytb_player", "error", &format!("ERROR: line {i}\n"));
+        }
+        let capped = buf.snapshot();
+        assert_eq!(capped.len(), MAX_RUNTIME_LOG_LINES);
+        assert_eq!(capped.first().map(String::as_str), Some("ERROR: line 5"));
+        assert_eq!(capped.last().map(String::as_str), Some("ERROR: line 24"));
+
+        // 4. clear で空になる
+        buf.clear();
+        assert!(buf.snapshot().is_empty());
+    }
+
+    #[test]
+    fn i474_r1_04_runtime_error_log_buffer_preserves_long_audio_video_diag_past_200_chars() {
+        let mut buf = RuntimeErrorLogBuffer::default();
+        let fake_sig = ["SIG", "LONG", "474"].concat();
+        let long_line = format!(
+            "ERROR: playback failed (source: audio+video, stage: demux, pos: 1234.5s): audio: 入力読み取りに失敗: Input/output error; 再接続失敗 (3 回試行): 入力の再オープンに失敗: Server returned 5XX Server Error reply https://rr1.googlevideo.com/v?sig={fake_sig}; video: [backend: d3d11va-zero-copy, hwdec: d3d11va, output_started: true] D3D11VA surface lost tail-marker\n"
+        );
+        assert!(long_line.chars().count() > 260);
+
+        buf.push_log_message("ytb_player", "error", &long_line);
+        let snap = buf.snapshot();
+        assert_eq!(snap.len(), 1);
+        assert!(
+            snap[0].contains("[backend: d3d11va-zero-copy, hwdec: d3d11va, output_started: true]"),
+            "200 文字以降にある映像バックエンド情報が欠落してはならない: {}",
+            snap[0]
+        );
+        assert!(
+            snap[0].contains("D3D11VA surface lost tail-marker"),
+            "映像側エラー末尾まで保持されること: {}",
+            snap[0]
+        );
+        assert!(!snap[0].contains(&fake_sig));
+
+        // 既存の FR-95 用 sanitize_line は 200 文字上限を維持すること
+        let fr95_sanitized = sanitize_line(&long_line);
+        assert_eq!(fr95_sanitized.chars().count(), 200);
     }
 }

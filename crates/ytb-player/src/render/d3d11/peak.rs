@@ -63,6 +63,7 @@ impl GpuYuvRenderer {
             .gpu_frame
             .as_ref()
             .and_then(|handle| handle.as_any().downcast_ref::<D3d11ZeroCopyFrame>())?;
+        let peak_started = crate::model::perf_stages::start();
         let _guard = self.device_lock.lock();
         self.dispatch_peak_compute_locked(frame, gpu, &self.peak_staging_buf)?;
         let max_quantized = unsafe {
@@ -80,6 +81,7 @@ impl GpuYuvRenderer {
             self.context.Unmap(&self.peak_staging_buf, 0);
             value
         };
+        crate::model::perf_stages::record_hdr_peak_sync(peak_started);
         quantized_peak_to_nits(max_quantized, metadata, frame.bit_depth)
     }
 
@@ -88,12 +90,15 @@ impl GpuYuvRenderer {
     /// `device_lock` 保持中の GPU 完了待ちストールを回避しつつ、
     /// `frame_id` と `timeline_generation`（再生世代・シーク世代・伝達特性エポック）で完了結果を紐付けることで
     /// シーク直後・一時停止中・HDR↔SDR/PQ↔HLG 切替時に別シーンのピーク値が持ち越されるのを防ぐ。
+    /// `flush_if_pending` が `true` の場合は未完了スロット存在時に非同期 `Flush()` を発行する
+    /// （直後に `Present()` が走る窓描画では `false` として不要な KMD Flush を削減し、ヘッドレス/テストは `true` を維持）。
     pub fn measure_gpu_peak_nits_async(
         &self,
         frame: &Yuv420Frame,
         metadata: &VideoColorMetadata,
         frame_id: u64,
         timeline_generation: (u64, u64, u64),
+        flush_if_pending: bool,
     ) -> AsyncPeakMeasurement {
         if !metadata.is_hdr() {
             let mut state = self
@@ -111,6 +116,7 @@ impl GpuYuvRenderer {
         else {
             return AsyncPeakMeasurement::default();
         };
+        let peak_started = crate::model::perf_stages::start();
         let _guard = self.device_lock.lock();
         let mut state = self
             .peak_async_state
@@ -161,7 +167,7 @@ impl GpuYuvRenderer {
                 }
             }
         }
-        if still_drawing {
+        if still_drawing && flush_if_pending {
             // Present を伴わないヘッドレス呼び出しでもコマンドが GPU へ確実に送信されるよう非同期 Flush する。
             unsafe { self.context.Flush() };
         }
@@ -185,6 +191,7 @@ impl GpuYuvRenderer {
             });
             state.write_slot = read_idx;
         }
+        crate::model::perf_stages::record_hdr_peak_async(peak_started);
         AsyncPeakMeasurement {
             exact_for_frame,
             display_peak_nits: exact_for_frame.or(state.last_peak_nits),
@@ -214,19 +221,10 @@ impl GpuYuvRenderer {
         .ok()?;
         let groups_x = frame.width.div_ceil(4).div_ceil(16).max(1);
         let groups_y = frame.height.div_ceil(4).div_ceil(16).max(1);
+        self.bind_cs_peak_if_changed_locked(is_array);
         unsafe {
             self.context
                 .ClearUnorderedAccessViewUint(&self.peak_uav, &[0, 0, 0, 0]);
-            self.context.CSSetShader(
-                if is_array {
-                    &self.cs_peak_array
-                } else {
-                    &self.cs_peak
-                },
-                None,
-            );
-            self.context
-                .CSSetConstantBuffers(1, Some(&[Some(self.array_cb.clone())]));
             self.context.CSSetShaderResources(0, Some(&[Some(y_srv)]));
             self.context
                 .CSSetUnorderedAccessViews(0, 1, Some(&Some(self.peak_uav.clone())), None);

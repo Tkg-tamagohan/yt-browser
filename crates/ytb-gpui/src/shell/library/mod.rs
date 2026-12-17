@@ -13,6 +13,7 @@ use std::sync::Arc;
 use gpui::{prelude::*, AnyElement, Context, IntoElement, Window};
 use ytb_core::workflow;
 
+use crate::components::scrollbar::{wrap_scroll_size_full, ScrollTargetKey, ScrollbarSource};
 use crate::components::toast::ToastKind;
 use crate::components::video_context_menu::{
     should_close_context_menu_on_library_reset, ContextMenuSource, ContextMenuTrigger,
@@ -116,6 +117,7 @@ impl ShellView {
         if !self.library.session.switch_tab(tab) {
             return;
         }
+        self.cancel_autoscroll(cx);
         self.clear_protected_thumbnail_keys();
         if self.library.session.playlist.renaming_id.is_some() {
             self.library.session.playlist.clear_rename();
@@ -586,7 +588,18 @@ impl ShellView {
                         },
                     )
                     .size_full();
-                    Some(vlist.into_any_element())
+                    let list_source = ScrollbarSource::Uniform(scroll_handle);
+                    let wrapped = wrap_scroll_size_full(
+                        vlist,
+                        "ytb-lib-history-vlist-scrollbar",
+                        list_source,
+                        self.library.history_scrollbar.clone(),
+                        self.library.history_pane.clone(),
+                        self.theme,
+                        Some(self.autoscroll_bind(ScrollTargetKey::LibraryHistory, cx)),
+                        cx,
+                    );
+                    Some(wrapped.into_any_element())
                 } else {
                     self.clear_protected_thumbnail_keys();
                     None
@@ -651,7 +664,18 @@ impl ShellView {
                         },
                     )
                     .size_full();
-                    Some(vlist.into_any_element())
+                    let list_source = ScrollbarSource::Uniform(scroll_handle);
+                    let wrapped = wrap_scroll_size_full(
+                        vlist,
+                        "ytb-lib-favorites-vlist-scrollbar",
+                        list_source,
+                        self.library.favorites_scrollbar.clone(),
+                        self.library.favorites_pane.clone(),
+                        self.theme,
+                        Some(self.autoscroll_bind(ScrollTargetKey::LibraryFavorites, cx)),
+                        cx,
+                    );
+                    Some(wrapped.into_any_element())
                 } else {
                     self.clear_protected_thumbnail_keys();
                     None
@@ -716,7 +740,18 @@ impl ShellView {
                         },
                     )
                     .size_full();
-                    Some(vlist.into_any_element())
+                    let list_source = ScrollbarSource::Uniform(scroll_handle);
+                    let wrapped = wrap_scroll_size_full(
+                        vlist,
+                        "ytb-lib-watch-later-vlist-scrollbar",
+                        list_source,
+                        self.library.watch_later_scrollbar.clone(),
+                        self.library.watch_later_pane.clone(),
+                        self.theme,
+                        Some(self.autoscroll_bind(ScrollTargetKey::LibraryWatchLater, cx)),
+                        cx,
+                    );
+                    Some(wrapped.into_any_element())
                 } else {
                     self.clear_protected_thumbnail_keys();
                     None
@@ -781,7 +816,18 @@ impl ShellView {
                         },
                     )
                     .size_full();
-                    Some(vlist.into_any_element())
+                    let list_source = ScrollbarSource::Uniform(scroll_handle);
+                    let wrapped = wrap_scroll_size_full(
+                        vlist,
+                        "ytb-lib-search-vlist-scrollbar",
+                        list_source,
+                        self.library.search_scrollbar.clone(),
+                        self.library.search_pane.clone(),
+                        self.theme,
+                        Some(self.autoscroll_bind(ScrollTargetKey::LibrarySearch, cx)),
+                        cx,
+                    );
+                    Some(wrapped.into_any_element())
                 } else {
                     self.clear_protected_thumbnail_keys();
                     None
@@ -867,7 +913,18 @@ impl ShellView {
                             },
                         )
                         .size_full();
-                        Some(vlist.into_any_element())
+                        let list_source = ScrollbarSource::Uniform(scroll_handle);
+                        let wrapped = wrap_scroll_size_full(
+                            vlist,
+                            "ytb-lib-playlist-items-vlist-scrollbar",
+                            list_source,
+                            self.library.playlist_items_scrollbar.clone(),
+                            self.library.playlist_items_pane.clone(),
+                            self.theme,
+                            Some(self.autoscroll_bind(ScrollTargetKey::LibraryPlaylistItems, cx)),
+                            cx,
+                        );
+                        Some(wrapped.into_any_element())
                     } else {
                         self.clear_protected_thumbnail_keys();
                         None
@@ -940,6 +997,7 @@ impl ShellView {
                 on_stats_reload: Rc::new(move |_, cx| {
                     e_stats.update(cx, |this, cx| this.library_reload_stats_manual(cx));
                 }),
+                stats_autoscroll: Some(self.autoscroll_bind(ScrollTargetKey::LibraryStats, cx)),
                 playlist: LibraryPlaylistCallbacks {
                     on_create_playlist: Rc::new(move |_, cx| {
                         e_pl_create.update(cx, |this, cx| this.library_playlist_create(cx));
@@ -985,8 +1043,12 @@ impl ShellView {
                         });
                     }),
                     on_load_more_items: on_playlist_load_more,
+                    playlists_list_autoscroll: Some(
+                        self.autoscroll_bind(ScrollTargetKey::LibraryPlaylists, cx),
+                    ),
                 },
             },
+            cx,
         )
     }
 }

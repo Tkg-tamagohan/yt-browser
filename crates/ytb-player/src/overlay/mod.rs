@@ -33,12 +33,13 @@ pub use layout::{
     JUMP_TO_LIVE_WIDTH_LOGICAL, LIVE_BADGE_WIDTH_LOGICAL, MAX_VOLUME_PERCENT,
     POPOVER_GAP_ABOVE_BAR_LOGICAL, POPOVER_GAP_BELOW_TITLE_LOGICAL, POPOVER_MAX_VISIBLE_ITEMS,
     POPOVER_MIN_VISIBLE_ITEMS, POPOVER_PADDING_Y_LOGICAL, POPOVER_ROW_HEIGHT_LOGICAL,
-    POPOVER_SCROLLBAR_MARGIN_LOGICAL, POPOVER_SCROLLBAR_WIDTH_LOGICAL, POPOVER_SPEED_WIDTH_LOGICAL,
-    POPOVER_SUBTITLE_MAX_WIDTH_LOGICAL, RESIZE_CORNER_LOGICAL, RESIZE_SIDE_BOTTOM_LOGICAL,
-    RESIZE_TOP_LOGICAL, RIGHT_CLICK_SLOP_LOGICAL, SEEK_SKIP_SECONDS, SKIP_BUTTON_WIDTH_LOGICAL,
-    SPEED_BUTTON_WIDTH_LOGICAL, SUBTITLE_BUTTON_WIDTH_LOGICAL, TITLE_BAR_HEIGHT_LOGICAL,
-    TITLE_BUTTON_GAP_LOGICAL, TITLE_LEFT_MARGIN_LOGICAL, TITLE_MIN_WINDOW_WIDTH_LOGICAL,
-    VOLUME_LABEL_WIDTH_LOGICAL, VOLUME_TRACK_WIDTH_LOGICAL,
+    POPOVER_SCROLLBAR_MARGIN_LOGICAL, POPOVER_SCROLLBAR_RESERVED_WIDTH_LOGICAL,
+    POPOVER_SCROLLBAR_TEXT_GAP_LOGICAL, POPOVER_SCROLLBAR_WIDTH_LOGICAL,
+    POPOVER_SPEED_WIDTH_LOGICAL, POPOVER_SUBTITLE_MAX_WIDTH_LOGICAL, RESIZE_CORNER_LOGICAL,
+    RESIZE_SIDE_BOTTOM_LOGICAL, RESIZE_TOP_LOGICAL, RIGHT_CLICK_SLOP_LOGICAL, SEEK_SKIP_SECONDS,
+    SKIP_BUTTON_WIDTH_LOGICAL, SPEED_BUTTON_WIDTH_LOGICAL, SUBTITLE_BUTTON_WIDTH_LOGICAL,
+    TITLE_BAR_HEIGHT_LOGICAL, TITLE_BUTTON_GAP_LOGICAL, TITLE_LEFT_MARGIN_LOGICAL,
+    TITLE_MIN_WINDOW_WIDTH_LOGICAL, VOLUME_LABEL_WIDTH_LOGICAL, VOLUME_TRACK_WIDTH_LOGICAL,
 };
 pub use popover::{
     build_popover_item_ids, build_popover_visual_key, format_subtitle_track_label,
@@ -900,5 +901,642 @@ mod tests {
             top_inner_gap_r < 80,
             "字幕アイコン上枠と上段線の間隙が潰れていないこと: r={top_inner_gap_r}"
         );
+    }
+
+    #[test]
+    fn popover_scrollbar_strip_hit_test_separates_items_and_background() {
+        // POP-HIT-01: total_items > visible_items のとき右端スクロールバー帯は PopoverBackground、左側は PopoverItem
+        let win = (640.0, 400.0);
+        let ctrl = compute_control_bar_layout(win, false, false).expect("ctrl");
+        let tracks: Vec<crate::model::OverlaySubTrack> = (1..=20)
+            .map(|id| crate::model::OverlaySubTrack {
+                id,
+                language: format!("ja-{id}"),
+                automatic: false,
+            })
+            .collect();
+        let sub_ids = build_popover_item_ids(PopoverKind::Subtitle, &tracks);
+        let pop_scroll =
+            compute_popover_layout(PopoverKind::Subtitle, win, &ctrl, &sub_ids, 0).expect("pop");
+        assert!(pop_scroll.total_items > pop_scroll.visible_items);
+
+        let expected_item_w =
+            (pop_scroll.rect.width - POPOVER_SCROLLBAR_RESERVED_WIDTH_LOGICAL).max(0.0);
+        assert!(
+            (pop_scroll.items[0].rect.width - expected_item_w).abs() < 1e-9,
+            "スクロールバー表示時の項目ヒット幅は予約幅を差し引くこと"
+        );
+
+        let ctx_scroll = HitTestContext {
+            window_size_logical: win,
+            overlay_visible: true,
+            fullscreen: false,
+            maximized: false,
+            is_live: false,
+            has_hour: false,
+            popover: Some(&pop_scroll),
+        };
+        let row0_mid_y = pop_scroll.items[0].rect.y + pop_scroll.items[0].rect.height * 0.5;
+        let boundary_x = pop_scroll.items[0].rect.right();
+
+        // 項目領域内（左端寄り・境界直前）は PopoverItem
+        assert_eq!(
+            hit_test_window_with_context((pop_scroll.rect.x + 8.0, row0_mid_y), &ctx_scroll),
+            HitZone::PopoverItem(PopoverItemId::SubtitleNo)
+        );
+        assert_eq!(
+            hit_test_window_with_context((boundary_x - 0.1, row0_mid_y), &ctx_scroll),
+            HitZone::PopoverItem(PopoverItemId::SubtitleNo)
+        );
+        // 境界ちょうど・スクロールバー帯中央・右端直前は PopoverBackground
+        assert_eq!(
+            hit_test_window_with_context((boundary_x, row0_mid_y), &ctx_scroll),
+            HitZone::PopoverBackground
+        );
+        assert_eq!(
+            hit_test_window_with_context((pop_scroll.rect.right() - 5.0, row0_mid_y), &ctx_scroll),
+            HitZone::PopoverBackground
+        );
+        assert_eq!(
+            hit_test_window_with_context((pop_scroll.rect.right() - 0.5, row0_mid_y), &ctx_scroll),
+            HitZone::PopoverBackground
+        );
+
+        // POP-HIT-02: total_items <= visible_items（スクロールバー非表示）では popover_w 全幅が PopoverItem
+        let speed_ids = build_popover_item_ids(PopoverKind::Speed, &[]);
+        let pop_no_scroll =
+            compute_popover_layout(PopoverKind::Speed, win, &ctrl, &speed_ids, 0).expect("speed");
+        assert_eq!(pop_no_scroll.total_items, pop_no_scroll.visible_items);
+        assert!(
+            (pop_no_scroll.items[0].rect.width - pop_no_scroll.rect.width).abs() < 1e-9,
+            "スクロールバー非表示時は全幅が項目ヒット領域になること"
+        );
+        let ctx_no_scroll = HitTestContext {
+            window_size_logical: win,
+            overlay_visible: true,
+            fullscreen: false,
+            maximized: false,
+            is_live: false,
+            has_hour: false,
+            popover: Some(&pop_no_scroll),
+        };
+        let speed_row0_y = pop_no_scroll.items[0].rect.y + pop_no_scroll.items[0].rect.height * 0.5;
+        assert_eq!(
+            hit_test_window_with_context(
+                (pop_no_scroll.rect.right() - 0.5, speed_row0_y),
+                &ctx_no_scroll
+            ),
+            HitZone::PopoverItem(pop_no_scroll.items[0].id)
+        );
+    }
+
+    fn ref_blend_pixel_straight(buf: &mut [u8], width: usize, x: usize, y: usize, src: [f32; 4]) {
+        let sa = src[3].clamp(0.0, 1.0);
+        if sa <= 0.0001 {
+            return;
+        }
+        let idx = (y * width + x) * 4;
+        let dr = buf[idx] as f32 / 255.0;
+        let dg = buf[idx + 1] as f32 / 255.0;
+        let db = buf[idx + 2] as f32 / 255.0;
+        let da = buf[idx + 3] as f32 / 255.0;
+        let inv_sa = 1.0 - sa;
+        let out_a = sa + da * inv_sa;
+        if out_a <= 0.0001 {
+            buf[idx..idx + 4].copy_from_slice(&[0, 0, 0, 0]);
+            return;
+        }
+        let out_r = (src[0] * sa + dr * da * inv_sa) / out_a;
+        let out_g = (src[1] * sa + dg * da * inv_sa) / out_a;
+        let out_b = (src[2] * sa + db * da * inv_sa) / out_a;
+        buf[idx] = (out_r.clamp(0.0, 1.0) * 255.0).round() as u8;
+        buf[idx + 1] = (out_g.clamp(0.0, 1.0) * 255.0).round() as u8;
+        buf[idx + 2] = (out_b.clamp(0.0, 1.0) * 255.0).round() as u8;
+        buf[idx + 3] = (out_a.clamp(0.0, 1.0) * 255.0).round() as u8;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ref_draw_rounded_rect_sdf(
+        buf: &mut [u8],
+        w: usize,
+        h: usize,
+        x0: f32,
+        y0: f32,
+        rw: f32,
+        rh: f32,
+        radius: f32,
+        color: [f32; 4],
+    ) {
+        if rw <= 0.0 || rh <= 0.0 {
+            return;
+        }
+        let radius = radius.min(rw * 0.5).min(rh * 0.5).max(0.0);
+        let cx = x0 + rw * 0.5;
+        let cy = y0 + rh * 0.5;
+        let hx = (rw * 0.5 - radius).max(0.0);
+        let hy = (rh * 0.5 - radius).max(0.0);
+        let min_x = (x0.floor() as isize - 1).max(0) as usize;
+        let max_x = ((x0 + rw).ceil() as usize + 1).min(w);
+        let min_y = (y0.floor() as isize - 1).max(0) as usize;
+        let max_y = ((y0 + rh).ceil() as usize + 1).min(h);
+        for py in min_y..max_y {
+            let dy = (py as f32 + 0.5 - cy).abs() - hy;
+            for px in min_x..max_x {
+                let dx = (px as f32 + 0.5 - cx).abs() - hx;
+                let dist = (dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0)) - radius;
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    ref_blend_pixel_straight(
+                        buf,
+                        w,
+                        px,
+                        py,
+                        [color[0], color[1], color[2], color[3] * cov],
+                    );
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ref_draw_circle_sdf(
+        buf: &mut [u8],
+        w: usize,
+        h: usize,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        color: [f32; 4],
+    ) {
+        if radius <= 0.0 {
+            return;
+        }
+        let min_x = ((cx - radius - 1.5).floor() as isize).max(0) as usize;
+        let max_x = ((cx + radius + 1.5).ceil() as usize).min(w);
+        let min_y = ((cy - radius - 1.5).floor() as isize).max(0) as usize;
+        let max_y = ((cy + radius + 1.5).ceil() as usize).min(h);
+        for py in min_y..max_y {
+            let dy = py as f32 + 0.5 - cy;
+            for px in min_x..max_x {
+                let dx = px as f32 + 0.5 - cx;
+                let dist = dx.hypot(dy) - radius;
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    ref_blend_pixel_straight(
+                        buf,
+                        w,
+                        px,
+                        py,
+                        [color[0], color[1], color[2], color[3] * cov],
+                    );
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ref_draw_text_in_box(
+        buf: &mut [u8],
+        w: usize,
+        h: usize,
+        font: &fontdue::Font,
+        text: &str,
+        font_size: f32,
+        box_x: f32,
+        box_y: f32,
+        box_w: f32,
+        box_h: f32,
+        align: raster::TextAlign,
+        color: [f32; 4],
+    ) {
+        if text.is_empty() || box_w <= 0.0 || box_h <= 0.0 {
+            return;
+        }
+        let line_metrics = font.horizontal_line_metrics(font_size);
+        let (ascent, descent) = line_metrics
+            .map(|m| (m.ascent, m.descent))
+            .unwrap_or((font_size * 0.8, -font_size * 0.2));
+        let text_height = (ascent - descent).max(font_size);
+        let baseline = (box_y + (box_h - text_height) * 0.5 + ascent).round();
+        let text_w = measure_text_width(font, text, font_size);
+        let start_x = match align {
+            raster::TextAlign::Left => box_x,
+            raster::TextAlign::Center => box_x + ((box_w - text_w) * 0.5).max(0.0),
+            raster::TextAlign::Right => box_x + (box_w - text_w).max(0.0),
+        };
+        let clip_right_x = box_x + box_w;
+        let mut pen_x = start_x;
+        for ch in text.chars() {
+            let (metrics, bitmap) = font.rasterize(ch, font_size);
+            let glyph_x = (pen_x + metrics.xmin as f32).round() as isize;
+            let glyph_y = (baseline - metrics.height as f32 - metrics.ymin as f32).round() as isize;
+            for gy in 0..metrics.height {
+                let py = glyph_y + gy as isize;
+                if py < 0 || py >= h as isize {
+                    continue;
+                }
+                for gx in 0..metrics.width {
+                    let px = glyph_x + gx as isize;
+                    if px < 0
+                        || px >= w as isize
+                        || (px as f32) < box_x
+                        || px as f32 >= clip_right_x
+                    {
+                        continue;
+                    }
+                    let cov = bitmap[gy * metrics.width + gx] as f32 / 255.0;
+                    if cov > 0.0 {
+                        ref_blend_pixel_straight(
+                            buf,
+                            w,
+                            px as usize,
+                            py as usize,
+                            [color[0], color[1], color[2], color[3] * cov],
+                        );
+                    }
+                }
+            }
+            pen_x += metrics.advance_width;
+            if pen_x >= clip_right_x {
+                break;
+            }
+        }
+    }
+
+    fn max_rgba_abs_diff(a: &[u8], b: &[u8]) -> u8 {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| x.abs_diff(*y))
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn make_4k_control_key() -> ControlBarVisualKey {
+        ControlBarVisualKey {
+            surface_width: 3840,
+            surface_height: 2160,
+            bar_height_px: control_bar_height_px(2.0, 2160),
+            scale_milli: 2000,
+            paused: false,
+            is_live: false,
+            position_sec: 125,
+            duration_sec: Some(600),
+            seek_fill_px: 720,
+            hover_preview_sec: None,
+            hover_x_px: None,
+            volume_percent: 80,
+            muted: false,
+            speed_centi: 125,
+            subtitle_active: true,
+            open_popover: None,
+            fullscreen: false,
+            hovered_widget: None,
+            pressed_widget: None,
+            seeking: false,
+        }
+    }
+
+    #[test]
+    fn w2a7_4k_overlay_rgba_diff_within_one_per_255() {
+        // 1) プリミティブ（角丸矩形・円・テキスト・3 背景アルファ帯）の 4K 幅参照差分 <= 1/255
+        let w = 3840usize;
+        let h = 128usize;
+        let mut opt_buf = vec![0u8; w * h * 4];
+        let mut ref_buf = vec![0u8; w * h * 4];
+
+        // 上段: 透明 (a=0)、中段: 縦グラデーション半透明、下段: 不透明 (a=255)
+        for y in 0..h {
+            let px = if y < 24 {
+                [0, 0, 0, 0]
+            } else if y < 100 {
+                let alpha = ((0.10 + 0.74 * (y as f32 / h as f32)) * 255.0).round() as u8;
+                [12, 12, 14, alpha]
+            } else {
+                [24, 26, 30, 255]
+            };
+            for dst in opt_buf[y * w * 4..(y + 1) * w * 4].as_chunks_mut::<4>().0 {
+                *dst = px;
+            }
+            for dst in ref_buf[y * w * 4..(y + 1) * w * 4].as_chunks_mut::<4>().0 {
+                *dst = px;
+            }
+        }
+
+        let rects = [
+            (
+                24.0_f32,
+                16.0_f32,
+                3550.0_f32,
+                10.0_f32,
+                5.0_f32,
+                [1.0, 1.0, 1.0, 0.28],
+            ),
+            (
+                24.0,
+                16.0,
+                1420.5,
+                10.0,
+                5.0,
+                [239.0 / 255.0, 68.0 / 255.0, 68.0 / 255.0, 0.96],
+            ),
+            (
+                1720.25,
+                2.0,
+                148.0,
+                26.0,
+                6.0,
+                [18.0 / 255.0, 18.0 / 255.0, 22.0 / 255.0, 0.92],
+            ),
+            (40.0, 62.0, 56.0, 52.0, 8.0, [1.0, 1.0, 1.0, 1.0]),
+            (180.0, 102.0, 120.3, 18.7, 0.3, [0.2, 0.6, 0.9, 0.65]),
+        ];
+        for (x0, y0, rw, rh, r, color) in rects {
+            raster::draw_rounded_rect_sdf(&mut opt_buf, w, h, x0, y0, rw, rh, r, color);
+            ref_draw_rounded_rect_sdf(&mut ref_buf, w, h, x0, y0, rw, rh, r, color);
+        }
+
+        let circles = [
+            (1444.5_f32, 21.0_f32, 11.0_f32, [1.0, 1.0, 1.0, 0.98]),
+            (
+                420.25,
+                80.5,
+                8.0,
+                [239.0 / 255.0, 68.0 / 255.0, 68.0 / 255.0, 0.85],
+            ),
+            (920.0, 110.0, 10.0, [1.0, 1.0, 1.0, 1.0]),
+            (50.0, 12.0, 5.0, [0.9, 0.9, 0.95, 0.5]),
+        ];
+        for (cx, cy, r, color) in circles {
+            raster::draw_circle_sdf(&mut opt_buf, w, h, cx, cy, r, color);
+            ref_draw_circle_sdf(&mut ref_buf, w, h, cx, cy, r, color);
+        }
+
+        if let Ok(font) = shared_system_font() {
+            let texts = [
+                (
+                    "1:00:00 / 2:34:56",
+                    23.0_f32,
+                    3580.0_f32,
+                    12.0_f32,
+                    228.0_f32,
+                    40.0_f32,
+                    raster::TextAlign::Right,
+                    [236.0 / 255.0, 236.0 / 255.0, 242.0 / 255.0, 0.94],
+                ),
+                (
+                    "02:30",
+                    21.0,
+                    1720.25,
+                    2.0,
+                    148.0,
+                    26.0,
+                    raster::TextAlign::Center,
+                    [245.0 / 255.0, 245.0 / 255.0, 250.0 / 255.0, 0.98],
+                ),
+                (
+                    "ライブ先頭へ",
+                    22.0,
+                    1200.0,
+                    60.0,
+                    192.0,
+                    40.0,
+                    raster::TextAlign::Center,
+                    [1.0, 1.0, 1.0, 0.98],
+                ),
+            ];
+            for (text, size, bx, by, bw, bh, align, color) in texts {
+                raster::draw_text_in_box(
+                    &mut opt_buf,
+                    w,
+                    h,
+                    &font,
+                    text,
+                    size,
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    align,
+                    color,
+                );
+                ref_draw_text_in_box(
+                    &mut ref_buf,
+                    w,
+                    h,
+                    &font,
+                    text,
+                    size,
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    align,
+                    color,
+                );
+            }
+        }
+
+        let diff = max_rgba_abs_diff(&opt_buf, &ref_buf);
+        assert!(
+            diff <= 1,
+            "4K オーバーレイ RGBA 最大差分は 1/255 以内であること: actual={diff}/255"
+        );
+
+        // 2) 4K コントロールバーの静的/動的レイヤ再利用がコールド全描画と完全一致（差分 0）すること
+        let mut incremental = ControlBarOverlayCache::new();
+        let base_key = make_4k_control_key();
+        let _ = incremental.ensure_rendered(base_key.clone()).expect("base");
+        let mut hover_key = base_key;
+        hover_key.position_sec = 240;
+        hover_key.seek_fill_px = 1440;
+        hover_key.seeking = true;
+        hover_key.hovered_widget = Some(ControlWidget::SeekTrack);
+        hover_key.hover_preview_sec = Some(305);
+        hover_key.hover_x_px = Some(1920);
+        let inc_rgba = incremental
+            .ensure_rendered(hover_key.clone())
+            .expect("inc hover")
+            .rgba
+            .to_vec();
+        assert_eq!(incremental.static_rasterize_count(), 1);
+
+        let mut cold = ControlBarOverlayCache::new();
+        let cold_rgba = cold
+            .ensure_rendered(hover_key)
+            .expect("cold hover")
+            .rgba
+            .to_vec();
+        assert_eq!(
+            max_rgba_abs_diff(&inc_rgba, &cold_rgba),
+            0,
+            "4K 動的再描画結果はコールド全描画と完全一致すること"
+        );
+    }
+
+    #[test]
+    fn w2a7_control_bar_59_59_to_1_00_00_transition_rebuilds_static_and_matches_cold() {
+        for (w, h, scale_milli) in [(3840_u32, 2160_u32, 2000_u32), (320, 200, 1000)] {
+            let scale = f64::from(scale_milli) / 1000.0;
+            let bar_h = control_bar_height_px(scale, h);
+            let mut key = ControlBarVisualKey {
+                surface_width: w,
+                surface_height: h,
+                bar_height_px: bar_h,
+                scale_milli,
+                paused: false,
+                is_live: false,
+                position_sec: 3599, // 59:59 (has_hour = false)
+                duration_sec: None,
+                seek_fill_px: 0,
+                hover_preview_sec: None,
+                hover_x_px: None,
+                volume_percent: 100,
+                muted: false,
+                speed_centi: 100,
+                subtitle_active: false,
+                open_popover: None,
+                fullscreen: false,
+                hovered_widget: None,
+                pressed_widget: None,
+                seeking: false,
+            };
+
+            let mut cache = ControlBarOverlayCache::new();
+            let _ = cache.ensure_rendered(key.clone()).expect("59:59 render");
+            assert_eq!(cache.static_rasterize_count(), 1);
+
+            // 59:59 -> 1:00:00 (has_hour: false -> true) で静的ベース再構築が必ず走ること
+            key.position_sec = 3600;
+            let after_hour = cache
+                .ensure_rendered(key.clone())
+                .expect("1:00:00 render")
+                .rgba
+                .to_vec();
+            assert_eq!(
+                cache.static_rasterize_count(),
+                2,
+                "59:59 -> 1:00:00 遷移で静的ベースキーの has_hour 変化が検知されること"
+            );
+
+            let mut cold_hour = ControlBarOverlayCache::new();
+            let cold_hour_rgba = cold_hour
+                .ensure_rendered(key.clone())
+                .expect("cold 1:00:00")
+                .rgba
+                .to_vec();
+            assert_eq!(
+                after_hour, cold_hour_rgba,
+                "59:59 -> 1:00:00 遷移後の描画がコールド全描画と完全一致すること ({w}x{h})"
+            );
+
+            // 逆遷移 1:00:00 -> 59:59 (has_hour: true -> false) もレイアウト崩れなく一致すること
+            key.position_sec = 3599;
+            let back_to_min = cache
+                .ensure_rendered(key.clone())
+                .expect("back to 59:59")
+                .rgba
+                .to_vec();
+            assert_eq!(cache.static_rasterize_count(), 3);
+            let mut cold_min = ControlBarOverlayCache::new();
+            let cold_min_rgba = cold_min
+                .ensure_rendered(key)
+                .expect("cold 59:59")
+                .rgba
+                .to_vec();
+            assert_eq!(back_to_min, cold_min_rgba);
+        }
+    }
+
+    #[test]
+    fn w2a7_hover_time_pill_clear_leaves_zero_afterimage() {
+        for (w, h, scale_milli) in [
+            (3840_u32, 2160_u32, 2000_u32),
+            (640, 360, 1000),
+            (480, 270, 500),
+        ] {
+            let scale = f64::from(scale_milli) / 1000.0;
+            let bar_h = control_bar_height_px(scale, h);
+            let base_key = ControlBarVisualKey {
+                surface_width: w,
+                surface_height: h,
+                bar_height_px: bar_h,
+                scale_milli,
+                paused: false,
+                is_live: false,
+                position_sec: 90,
+                duration_sec: Some(600),
+                seek_fill_px: w / 5,
+                hover_preview_sec: None,
+                hover_x_px: None,
+                volume_percent: 75,
+                muted: false,
+                speed_centi: 100,
+                subtitle_active: false,
+                open_popover: None,
+                fullscreen: false,
+                hovered_widget: None,
+                pressed_widget: None,
+                seeking: false,
+            };
+
+            let mut cache = ControlBarOverlayCache::new();
+            let baseline = cache
+                .ensure_rendered(base_key.clone())
+                .expect("baseline")
+                .rgba
+                .to_vec();
+            assert_eq!(cache.static_rasterize_count(), 1);
+
+            // 左・中央・右へホバー時刻ピルを移動しても静的ベースは再構築されず描画が変化する
+            for (sec, x_px) in [(15_u64, w / 8), (300, w / 2), (585, (w * 3) / 4)] {
+                let mut hover_key = base_key.clone();
+                hover_key.hovered_widget = Some(ControlWidget::SeekTrack);
+                hover_key.hover_preview_sec = Some(sec);
+                hover_key.hover_x_px = Some(x_px);
+                let hovered = cache
+                    .ensure_rendered(hover_key.clone())
+                    .expect("hovered")
+                    .rgba
+                    .to_vec();
+                assert_eq!(
+                    cache.static_rasterize_count(),
+                    1,
+                    "ホバー時刻ピル移動時は静的ベースを再利用すること"
+                );
+                assert_ne!(
+                    hovered, baseline,
+                    "ホバー時刻ピルが実際に描画されていること ({w}x{h}, x={x_px})"
+                );
+
+                // ピル移動時も直前位置のピル残像が残らないことをコールド描画と照合
+                let mut cold = ControlBarOverlayCache::new();
+                let cold_hover = cold
+                    .ensure_rendered(hover_key)
+                    .expect("cold hover")
+                    .rgba
+                    .to_vec();
+                assert_eq!(
+                    hovered, cold_hover,
+                    "ホバー時刻ピル移動後に旧位置の残像が 0 であること ({w}x{h}, x={x_px})"
+                );
+            }
+
+            // ホバー解除後はベースラインと 1 バイトの残像も残らず完全一致すること
+            let cleared = cache
+                .ensure_rendered(base_key)
+                .expect("cleared")
+                .rgba
+                .to_vec();
+            assert_eq!(
+                cache.static_rasterize_count(),
+                1,
+                "ホバー解除時も静的ベースを再利用すること"
+            );
+            assert_eq!(
+                cleared, baseline,
+                "ホバー時刻ピル消去後に残像が 0 バイトであること ({w}x{h})"
+            );
+        }
     }
 }

@@ -27,6 +27,32 @@ use super::geometry::{
 use super::link::{parse_geometry, GeometrySpec, WindowControlState};
 use super::PlayerWindowApp;
 
+pub(super) fn should_log_video_decode_error(
+    last_logged: &mut Option<(u64, String)>,
+    generation: u64,
+    error: Option<&str>,
+) -> bool {
+    match error {
+        Some(message) => {
+            let is_same = last_logged
+                .as_ref()
+                .is_some_and(|(logged_gen, logged_msg)| {
+                    *logged_gen == generation && logged_msg == message
+                });
+            if is_same {
+                false
+            } else {
+                *last_logged = Some((generation, message.to_string()));
+                true
+            }
+        }
+        None => {
+            *last_logged = None;
+            false
+        }
+    }
+}
+
 fn pack_overlay_quads<'a>(
     top: Option<OverlayQuad<'a>>,
     bottom: Option<OverlayQuad<'a>>,
@@ -66,9 +92,11 @@ impl PlayerWindowApp {
         let size = window.inner_size();
         let (renderer, surface) = GpuYuvRenderer::new_for_hwnd(hwnd, size.width, size.height)?;
         let renderer = Arc::new(renderer);
-        let cleared = renderer.clear_surface(&surface);
-        self.surface_cleared = matches!(cleared, SurfaceDrawResult::Presented);
+        // デコーダ初期化待機を初回クリアより先行させて起動並列度を最大化する。
         self.link.set_renderer_ready(Arc::clone(&renderer));
+        // Flip-Model 下では VSync 非待機の Present(0, 0) でも白フラッシュ・ティアリングなく初回クリアできる（P2-WIN-003）。
+        let cleared = renderer.clear_surface_with_overlay_and_sync(&surface, &[], 0);
+        self.surface_cleared = matches!(cleared, SurfaceDrawResult::Presented);
         self.surface = Some(surface);
         self.renderer = Some(renderer);
         Ok(())
@@ -115,9 +143,9 @@ impl PlayerWindowApp {
             view_formats: vec![],
         };
         surface.configure(renderer.device(), &config);
+        self.link.set_renderer_ready(Arc::clone(&renderer));
         let cleared = renderer.clear_surface(&surface);
         self.surface_cleared = matches!(cleared, SurfaceDrawResult::Presented);
-        self.link.set_renderer_ready(Arc::clone(&renderer));
         self.instance = Some(instance);
         self.surface = Some(surface);
         self.surface_config = Some(config);
@@ -456,6 +484,7 @@ impl PlayerWindowApp {
         if self.current_generation != Some(generation) {
             self.current_generation = Some(generation);
             self.current_frame_presented = false;
+            self.last_logged_video_error = None;
             if self.current_frame.take().is_some() {
                 self.surface_cleared = false;
             }
@@ -558,6 +587,7 @@ impl PlayerWindowApp {
             .as_ref()
             .map(|buf| &buf[..overlays_len])
             .unwrap_or(&[]);
+        let present_started = crate::model::perf_stages::start();
         let result = {
             #[cfg(windows)]
             {
@@ -590,6 +620,7 @@ impl PlayerWindowApp {
             }
         };
         if matches!(result, SurfaceDrawResult::Presented) {
+            crate::model::perf_stages::record_present(present_started);
             self.last_drawn_overlay_visible = rendered_keys.title_bar.is_some()
                 || rendered_keys.control_bar.is_some()
                 || rendered_keys.popover.is_some();
@@ -674,6 +705,7 @@ impl PlayerWindowApp {
             let had_frame =
                 self.current_frame.take().is_some() || self.current_generation.take().is_some();
             self.current_frame_presented = false;
+            self.last_logged_video_error = None;
             if had_frame {
                 self.surface_cleared = false;
             }
@@ -683,8 +715,15 @@ impl PlayerWindowApp {
             return;
         };
         let generation_changed = self.sync_current_frame_generation(generation);
-        if let Some(error) = video.error() {
-            tracing::warn!(%error, "映像 decode スレッドでエラー");
+        let video_error = video.error();
+        if should_log_video_decode_error(
+            &mut self.last_logged_video_error,
+            generation,
+            video_error.as_deref(),
+        ) {
+            if let Some(error) = video_error.as_deref() {
+                tracing::warn!(%error, "映像 decode スレッドでエラー");
+            }
         }
         let master_seconds = audio
             .as_ref()
@@ -758,11 +797,14 @@ impl PlayerWindowApp {
                         frame.transfer_epoch(),
                     );
                     let measured = self.renderer.as_ref().map(|r| {
+                        // 直後に Present() が実行されてコマンドバッファが送信されるため、
+                        // 窓描画経路では不要な中間 Flush() を抑止する。
                         r.measure_gpu_peak_nits_async(
                             &frame.frame,
                             &metadata,
                             frame.frame_id(),
                             timeline_generation,
+                            false,
                         )
                     });
                     // 対象フレーム自身の計測結果だけが確定したときにフレームキャッシュへ保存する。

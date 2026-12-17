@@ -332,6 +332,13 @@ impl ShellView {
                         on_select: Box::new(move |_, _, cx| {
                             e.update(cx, |this, cx| {
                                 this.close_play_dropdown(cx);
+                                this.settings.filter_query.clear();
+                                this.settings.active_category = None;
+                                this.settings.sections_scroll_handle = gpui::ScrollHandle::new();
+                                this.cancel_autoscroll(cx);
+                                this.settings
+                                    .filter_input
+                                    .update(cx, |i, cx| i.set_text("", cx));
                                 this.switch_tab_respecting_unsaved(NavTab::Settings, cx);
                                 cx.notify();
                             });
@@ -376,7 +383,7 @@ impl ShellView {
                         }),
                     });
                 }
-                for track in &st.sub_tracks {
+                for track in st.sub_tracks.iter() {
                     let sid_str = track.id.to_string();
                     let active = st.sid == sid_str;
                     let label = crate::logic::format::sub_track_label(track);

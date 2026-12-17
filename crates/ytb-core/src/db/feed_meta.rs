@@ -45,6 +45,10 @@ pub struct BroadcastRefreshTarget {
     pub broadcast_checked_at_ms: Option<i64>,
 }
 
+/// `videos_apply_broadcast_refresh_batch` の 1 行分の更新タプル型。
+/// `(video_id, new_kind, broadcast_state, broadcast_start_ms)` を表す。
+pub type BroadcastRefreshRow<'a> = (&'a str, Option<&'a str>, Option<&'a str>, Option<i64>);
+
 const MS_2_MIN: i64 = 120_000;
 const MS_3_MIN: i64 = 180_000;
 const MS_10_MIN: i64 = 600_000;
@@ -67,7 +71,7 @@ impl Db {
     /// ここに出ないが、投稿日時・説明文が欠けていればその旗だけで選ばれる。
     pub fn meta_resolve_targets(&self, limit: usize) -> Result<Vec<MetaResolveTarget>, DbError> {
         self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT video_id, kind,
                         (published_at IS NULL) AS needs_published,
                         (kind_state <> 1)      AS needs_kind,
@@ -158,92 +162,97 @@ impl Db {
     }
 
     /// 遅延解決（FR-53・FR-56・FR-85・FR-96）の結果を単一トランザクションで書き戻す。
-    /// `published_at` / `description` / `kind`（既存 `'short'` 保護）/ `broadcast_*`（単調時刻ガード）を更新し、
+    /// 単一 `SELECT` で現在行を読み取り、Rust 側でガード 1〜4（`short` 保護・`premiere` 保護・
+    /// `broadcast_checked_at_ms <= now_ms` 単調時刻ガード・`changed` 判定）を評価してから
+    /// 単一 `UPDATE` で書き戻す（CORE-OPT-05）。
     /// 一覧表示に影響する変化があった場合に `true` を返す。
     pub fn videos_resolve_meta_tx(&self, p: &ResolveMetaParams<'_>) -> Result<bool, DbError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
-        let mut changed = false;
+        let changed = resolve_meta_one_tx(&tx, p)?;
+        tx.commit()?;
+        Ok(changed)
+    }
 
-        if p.needs_published {
-            if let Some(at) = p.published_at {
-                if tx.execute(
-                    "UPDATE videos SET published_at = ?2
-                       WHERE video_id = ?1 AND published_at IS NULL",
-                    rusqlite::params![p.video_id, at],
-                )? > 0
-                {
-                    changed = true;
+    /// 複数の遅延解決結果を単一トランザクションで一括書き戻す（CORE-OPT-05）。
+    /// 各要素は `videos_resolve_meta_tx` と同一の単一 `SELECT` → ガード評価 → 単一 `UPDATE` で処理し、
+    /// 一覧表示に影響する変化があった行数を返す。
+    pub fn videos_resolve_meta_batch(
+        &self,
+        items: &[ResolveMetaParams<'_>],
+    ) -> Result<usize, DbError> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let mut changed = 0usize;
+        for p in items {
+            if resolve_meta_one_tx(&tx, p)? {
+                changed += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// shorts 判定結果（short 確定 / 非 short 確定 / 一時失敗）を単一トランザクションで一括適用する（CORE-OPT-05）。
+    /// `kind` が `'short'` へ遷移した行数を返す。
+    pub fn videos_apply_shorts_batch(
+        &self,
+        short_ids: &[String],
+        not_short_ids: &[String],
+        failed_ids: &[String],
+    ) -> Result<usize, DbError> {
+        if short_ids.is_empty() && not_short_ids.is_empty() && failed_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let mut changed = 0usize;
+
+        if !short_ids.is_empty() {
+            let mut sel =
+                tx.prepare_cached("SELECT kind, kind_state FROM videos WHERE video_id = ?1")?;
+            let mut upd = tx.prepare_cached(
+                "UPDATE videos SET kind = 'short', kind_state = 1 WHERE video_id = ?1",
+            )?;
+            for id in short_ids {
+                let cur: Option<(String, i64)> = {
+                    let mut rows = sel.query([id.as_str()])?;
+                    match rows.next()? {
+                        Some(row) => Some((row.get(0)?, row.get(1)?)),
+                        None => None,
+                    }
+                };
+                if let Some((cur_kind, cur_kind_state)) = cur {
+                    let kind_changed = cur_kind != "short";
+                    if kind_changed || cur_kind_state != 1 {
+                        upd.execute([id.as_str()])?;
+                    }
+                    if kind_changed {
+                        changed += 1;
+                    }
                 }
             }
         }
-        tx.execute(
-            "UPDATE videos SET meta_checked = 1 WHERE video_id = ?1",
-            [p.video_id],
-        )?;
-        if p.needs_desc
-            && tx.execute(
-                "UPDATE videos SET description = ?2
-                   WHERE video_id = ?1 AND description IS NULL",
-                rusqlite::params![p.video_id, p.description],
-            )? > 0
-        {
-            changed = true;
-        }
-        if p.needs_kind {
-            if let Some(kind) = p.resolved_kind {
-                debug_assert!(kind != "video");
-                // ガード 4: 既存の premiere は終了後や別経路の live 判定で上書きしない
-                if kind == "live" {
-                    if tx.execute(
-                        "UPDATE videos SET kind = ?2, kind_state = 1
-                           WHERE video_id = ?1 AND kind NOT IN ('short', 'premiere') AND kind <> ?2",
-                        rusqlite::params![p.video_id, kind],
-                    )? > 0
-                    {
-                        changed = true;
-                    }
-                    tx.execute(
-                        "UPDATE videos SET kind_state = 1
-                           WHERE video_id = ?1 AND (kind IN ('short', 'premiere') OR kind = ?2)",
-                        rusqlite::params![p.video_id, kind],
-                    )?;
-                } else {
-                    if tx.execute(
-                        "UPDATE videos SET kind = ?2, kind_state = 1
-                           WHERE video_id = ?1 AND kind <> 'short' AND kind <> ?2",
-                        rusqlite::params![p.video_id, kind],
-                    )? > 0
-                    {
-                        changed = true;
-                    }
-                    tx.execute(
-                        "UPDATE videos SET kind_state = 1
-                           WHERE video_id = ?1 AND (kind = 'short' OR kind = ?2)",
-                        rusqlite::params![p.video_id, kind],
-                    )?;
-                }
-            } else {
-                // 通常動画候補（kind='video'）はトランザクション外の shorts_probe で確定するため、
-                // それ以外の由来 kind だけをここで確定印にする。
-                tx.execute(
-                    "UPDATE videos SET kind_state = 1
-                       WHERE video_id = ?1 AND kind <> 'video' AND kind_state <> 1",
-                    [p.video_id],
-                )?;
+
+        if !not_short_ids.is_empty() {
+            let mut upd = tx.prepare_cached(
+                "UPDATE videos SET kind_state = 1 WHERE video_id = ?1 AND kind_state <> 1",
+            )?;
+            for id in not_short_ids {
+                upd.execute([id.as_str()])?;
             }
         }
 
-        if apply_broadcast_columns_tx(
-            &tx,
-            p.video_id,
-            None,
-            p.broadcast_state,
-            p.broadcast_start_ms,
-            p.now_ms,
-            false,
-        )? {
-            changed = true;
+        if !failed_ids.is_empty() {
+            let mut upd = tx.prepare_cached(
+                "UPDATE videos SET kind_state = 2 WHERE video_id = ?1 AND kind_state <> 1",
+            )?;
+            for id in failed_ids {
+                upd.execute([id.as_str()])?;
+            }
         }
 
         tx.commit()?;
@@ -285,7 +294,7 @@ impl Db {
             return Ok(Vec::new());
         }
         self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT video_id, broadcast_state, broadcast_start_ms, broadcast_checked_at_ms,
                         CAST(strftime('%s', first_seen_at) AS INTEGER) * 1000 AS first_seen_ms
                    FROM videos
@@ -356,7 +365,7 @@ impl Db {
     /// アクティブな `live` / `upcoming` 行が 0 件なら `Ok(None)`（無期限待機可能）。
     pub fn next_broadcast_refresh_delay_ms(&self, now_ms: i64) -> Result<Option<i64>, DbError> {
         self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT broadcast_state, broadcast_start_ms, broadcast_checked_at_ms,
                         CAST(strftime('%s', first_seen_at) AS INTEGER) * 1000 AS first_seen_ms
                    FROM videos
@@ -446,6 +455,49 @@ impl Db {
         Ok(changed)
     }
 
+    /// 複数の定期再確認結果および確認時刻のみの更新を単一トランザクションで一括適用する（CORE-OPT-05）。
+    /// `updates` の各要素は `(video_id, new_kind, broadcast_state, broadcast_start_ms)`。
+    /// `touch_only_ids` は通信失敗・一時制限時に直前状態を維持したまま `broadcast_checked_at_ms` のみ進める。
+    /// 表示上の変化があった行数を返す。
+    pub fn videos_apply_broadcast_refresh_batch(
+        &self,
+        updates: &[BroadcastRefreshRow<'_>],
+        touch_only_ids: &[&str],
+        now_ms: i64,
+        ingested_only: bool,
+    ) -> Result<usize, DbError> {
+        if updates.is_empty() && touch_only_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let mut changed = 0usize;
+        for &(video_id, new_kind, broadcast_state, broadcast_start_ms) in updates {
+            if apply_broadcast_columns_tx(
+                &tx,
+                video_id,
+                new_kind,
+                broadcast_state,
+                broadcast_start_ms,
+                now_ms,
+                ingested_only,
+            )? {
+                changed += 1;
+            }
+        }
+        if !touch_only_ids.is_empty() {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE videos SET broadcast_checked_at_ms = ?2
+                   WHERE video_id = ?1 AND COALESCE(broadcast_checked_at_ms, 0) <= ?2",
+            )?;
+            for &video_id in touch_only_ids {
+                stmt.execute(rusqlite::params![video_id, now_ms])?;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
     /// 通信失敗・ボット応答保護時に直前状態を維持したまま確認時刻のみ進める（FR-96）。
     pub fn videos_touch_broadcast_checked(
         &self,
@@ -475,8 +527,153 @@ impl Db {
     }
 }
 
+/// トランザクション内で 1 動画の遅延解決結果を「単一 SELECT → Rust 側ガード評価 → 単一 UPDATE」で適用する（CORE-OPT-05）。
+/// 表示上の変化があれば `true` を返す。
+fn resolve_meta_one_tx(
+    tx: &rusqlite::Transaction<'_>,
+    p: &ResolveMetaParams<'_>,
+) -> Result<bool, DbError> {
+    let cur = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT published_at, description, kind, kind_state, meta_checked,
+                    broadcast_state, broadcast_start_ms, broadcast_checked_at_ms
+               FROM videos WHERE video_id = ?1",
+        )?;
+        let mut rows = stmt.query([p.video_id])?;
+        match rows.next()? {
+            Some(row) => (
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<i64>>(6)?,
+                row.get::<_, Option<i64>>(7)?,
+            ),
+            None => return Ok(false),
+        }
+    };
+    let (
+        cur_published_at,
+        cur_description,
+        cur_kind,
+        cur_kind_state,
+        cur_meta_checked,
+        cur_b_state,
+        cur_b_start,
+        cur_b_checked,
+    ) = cur;
+
+    let mut changed = false;
+
+    // published_at: NULL の行だけを埋め、既存値は上書きしない
+    let next_published_at = if p.needs_published {
+        if let (None, Some(at)) = (cur_published_at.as_deref(), p.published_at) {
+            changed = true;
+            Some(at)
+        } else {
+            cur_published_at.as_deref()
+        }
+    } else {
+        cur_published_at.as_deref()
+    };
+
+    // meta_checked: 常に 1 を立てる（UI 更新対象の変化には数えない）
+    let next_meta_checked: i64 = 1;
+
+    // description: NULL の行だけを埋める
+    let next_description = if p.needs_desc && cur_description.is_none() {
+        changed = true;
+        Some(p.description)
+    } else {
+        cur_description.as_deref()
+    };
+
+    // kind / kind_state: ガード 1（short 保護）およびガード 4（premiere 保護）を評価
+    let mut next_kind = cur_kind.as_str();
+    let mut next_kind_state = cur_kind_state;
+    if p.needs_kind {
+        if let Some(kind) = p.resolved_kind {
+            debug_assert!(kind != "video");
+            // ガード 1: 既存の short は維持
+            // ガード 4: 既存の premiere は終了後や別経路の live 判定で上書きしない
+            let protected = cur_kind == "short" || (kind == "live" && cur_kind == "premiere");
+            if !protected && cur_kind != kind {
+                next_kind = kind;
+                next_kind_state = 1;
+                changed = true;
+            } else {
+                next_kind_state = 1;
+            }
+        } else if cur_kind != "video" && cur_kind_state != 1 {
+            // 通常動画候補（kind='video'）はトランザクション外の shorts_probe で確定するため、
+            // それ以外の由来 kind だけをここで確定印にする。
+            next_kind_state = 1;
+        }
+    }
+
+    // broadcast_*: 単調時刻ガード（COALESCE(broadcast_checked_at_ms, 0) <= now_ms）
+    let (next_b_state, next_b_start, next_b_checked) = if cur_b_checked.unwrap_or(0) <= p.now_ms {
+        let norm_start = p.broadcast_start_ms.filter(|&m| m > 0);
+        let next_start = match p.broadcast_state {
+            None => None,
+            Some(st) if cur_b_state.as_deref() == Some(st) => {
+                norm_start.or(cur_b_start.filter(|&m| m > 0))
+            }
+            _ => norm_start,
+        };
+        if cur_b_state.as_deref() != p.broadcast_state || cur_b_start != next_start {
+            changed = true;
+        }
+        // ガード 4 補完: 終了後（ended）かつ既存が upcoming/video なら live へ遷移させる
+        // （premiere と short はそのまま維持する）。
+        if p.broadcast_state == Some("ended") && matches!(next_kind, "upcoming" | "video") {
+            next_kind = "live";
+            next_kind_state = 1;
+            changed = true;
+        }
+        (p.broadcast_state, next_start, Some(p.now_ms))
+    } else {
+        (cur_b_state.as_deref(), cur_b_start, cur_b_checked)
+    };
+
+    let row_dirty = changed
+        || cur_meta_checked != next_meta_checked
+        || cur_kind_state != next_kind_state
+        || cur_b_checked != next_b_checked;
+    if row_dirty {
+        let mut upd = tx.prepare_cached(
+            "UPDATE videos
+                SET published_at = ?2,
+                    meta_checked = ?3,
+                    description = ?4,
+                    kind = ?5,
+                    kind_state = ?6,
+                    broadcast_state = ?7,
+                    broadcast_start_ms = ?8,
+                    broadcast_checked_at_ms = ?9
+              WHERE video_id = ?1",
+        )?;
+        upd.execute(rusqlite::params![
+            p.video_id,
+            next_published_at,
+            next_meta_checked,
+            next_description,
+            next_kind,
+            next_kind_state,
+            next_b_state,
+            next_b_start,
+            next_b_checked,
+        ])?;
+    }
+
+    Ok(changed)
+}
+
 /// トランザクション内で `broadcast_state` / `broadcast_start_ms` / `broadcast_checked_at_ms`
-/// （および必要時は `kind`）を更新する共通ヘルパ。表示上の変化があれば `true` を返す。
+/// （および必要時は `kind` / `kind_state`）を単一 `SELECT` + 単一 `UPDATE` で更新する共通ヘルパ。
+/// 表示上の変化があれば `true` を返す。
 fn apply_broadcast_columns_tx(
     tx: &rusqlite::Transaction<'_>,
     video_id: &str,
@@ -486,21 +683,25 @@ fn apply_broadcast_columns_tx(
     now_ms: i64,
     ingested_only: bool,
 ) -> Result<bool, DbError> {
-    let mut stmt = tx.prepare(
-        "SELECT kind, ingested, broadcast_state, broadcast_start_ms, broadcast_checked_at_ms
-           FROM videos WHERE video_id = ?1",
-    )?;
-    let mut rows = stmt.query([video_id])?;
-    let Some(row) = rows.next()? else {
-        return Ok(false);
+    let cur = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT kind, kind_state, ingested, broadcast_state, broadcast_start_ms, broadcast_checked_at_ms
+               FROM videos WHERE video_id = ?1",
+        )?;
+        let mut rows = stmt.query([video_id])?;
+        match rows.next()? {
+            Some(row) => (
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<i64>>(4)?,
+                row.get::<_, Option<i64>>(5)?,
+            ),
+            None => return Ok(false),
+        }
     };
-    let cur_kind: String = row.get(0)?;
-    let ingested: i64 = row.get(1)?;
-    let cur_state: Option<String> = row.get(2)?;
-    let cur_start: Option<i64> = row.get(3)?;
-    let cur_checked: Option<i64> = row.get(4)?;
-    drop(rows);
-    drop(stmt);
+    let (cur_kind, cur_kind_state, ingested, cur_state, cur_start, cur_checked) = cur;
 
     if ingested_only && ingested == 0 {
         return Ok(false);
@@ -518,15 +719,6 @@ fn apply_broadcast_columns_tx(
 
     let mut changed = cur_state.as_deref() != broadcast_state || cur_start != next_start;
 
-    tx.execute(
-        "UPDATE videos
-            SET broadcast_state = ?2,
-                broadcast_start_ms = ?3,
-                broadcast_checked_at_ms = ?4
-          WHERE video_id = ?1 AND COALESCE(broadcast_checked_at_ms, 0) <= ?4",
-        rusqlite::params![video_id, broadcast_state, next_start, now_ms],
-    )?;
-
     let effective_kind = match new_kind {
         Some(k) => Some(k),
         // ガード 4 補完: 終了後（ended）かつ既存が upcoming/video なら live へ遷移させる
@@ -539,16 +731,36 @@ fn apply_broadcast_columns_tx(
         None => None,
     };
 
+    let mut next_kind = cur_kind.as_str();
+    let mut next_kind_state = cur_kind_state;
     if let Some(k) = effective_kind {
-        // ガード 4: 既存の premiere は終了後の live 判定で上書きしない
+        // ガード 1（short 保護）・ガード 4（既存の premiere は終了後の live 判定で上書きしない）
         if cur_kind != "short" && !(cur_kind == "premiere" && k == "live") && cur_kind != k {
-            tx.execute(
-                "UPDATE videos SET kind = ?2, kind_state = 1
-                   WHERE video_id = ?1 AND kind <> 'short' AND NOT (kind = 'premiere' AND ?2 = 'live')",
-                rusqlite::params![video_id, k],
-            )?;
+            next_kind = k;
+            next_kind_state = 1;
             changed = true;
         }
+    }
+
+    let row_dirty = changed || cur_checked != Some(now_ms) || cur_kind_state != next_kind_state;
+    if row_dirty {
+        let mut upd = tx.prepare_cached(
+            "UPDATE videos
+                SET broadcast_state = ?2,
+                    broadcast_start_ms = ?3,
+                    broadcast_checked_at_ms = ?4,
+                    kind = ?5,
+                    kind_state = ?6
+              WHERE video_id = ?1 AND COALESCE(broadcast_checked_at_ms, 0) <= ?4",
+        )?;
+        upd.execute(rusqlite::params![
+            video_id,
+            broadcast_state,
+            next_start,
+            now_ms,
+            next_kind,
+            next_kind_state,
+        ])?;
     }
 
     Ok(changed)

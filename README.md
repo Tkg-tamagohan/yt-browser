@@ -68,5 +68,6 @@ python scripts/ci_changes.py --local-base origin/main --run  # 差分連動ロ�
 ## ライセンス
 
 `yt-browser` 本体および `ytb-player` は MIT License。
-Windows 配布インストーラに同梱する FFmpeg 9.1 共有 DLL 群は未改変の LGPLv3 ビルドであり、条文（LGPLv3 と基礎となる GPLv3）、ビルド構成、対応ソース入手先、サードパーティライセンス一覧を `$INSTDIR\licenses\` に同梱する。
+UI 基盤の `gpui` および `gpui_platform` などの Apache-2.0 依存クレートを含むサードパーティクレートは、各クレートのライセンスに従って利用している。
+Windows 配布インストーラに同梱する FFmpeg 9.1 共有 DLL 群は未改変の LGPLv3 ビルドであり、`$INSTDIR\licenses\` へ MIT、LGPLv3、基礎となる GPLv3、Apache-2.0 の各条文原本、FFmpeg のビルド構成と対応ソース入手先、サードパーティライセンス一覧の 7 ファイルを同梱する。
 共有 DLL には自社署名やアプリ側ハッシュ固定検証を付けず、同一 ABI の共有 DLL への差し替えを阻害しない。

@@ -12,7 +12,9 @@ use ytb_core::workflow;
 pub(super) const QUEUE_START_RESUME: bool = false;
 
 use crate::components::button::{button, ButtonVariant};
+use crate::components::scrollbar::{wrap_scroll_flex1, ScrollTargetKey, ScrollbarSource};
 use crate::components::toast::ToastKind;
+use crate::components::tooltip::text_tooltip;
 use crate::i18n::{t, t_fmt};
 use crate::logic::ab::ab_advance;
 use crate::logic::bookmark::{
@@ -34,9 +36,13 @@ impl ShellView {
     // Phase 4-3b キュー・ループ・A-B・ブックマーク・ライブ待機・deep link
     // =========================================================================
 
-    /// 起動時の一時キュー＋プレイリストキュー復元（`initQueue` 相当）。
-    /// 完了後に保留していた `queue` / `playlist_add` deep link を順次処理する。
-    pub(super) fn init_queue(&mut self, cx: &mut Context<Self>) {
+    /// 起動時の一時キュー・プレイリストキュー・ブックマーク・ライブ待機を単一タスクで一括復元する（`GPUI-OPT-02`）。
+    /// 完了後に保留していた `queue` / `playlist_add` deep link を順次処理し、`cx.notify()` を 1 回に集約する。
+    pub(super) fn hydrate_startup_state(&mut self, cx: &mut Context<Self>) {
+        self.bookmarks_req = self.bookmarks_req.wrapping_add(1);
+        self.live_waits_req = self.live_waits_req.wrapping_add(1);
+        let bm_req = self.bookmarks_req;
+        let lw_req = self.live_waits_req;
         let db = self.db.clone();
         let rt = self.rt_handle.clone();
         cx.spawn(async move |this, cx| {
@@ -58,14 +64,16 @@ impl ShellView {
                         }
                         Err(e) => Some(e.to_string()),
                     };
-                    (temp, restored_pls, pl_err)
+                    let bookmarks_res = workflow::bookmark::bookmark_list(&db).await;
+                    let live_waits_res = workflow::livewait::live_wait_list(&db).await;
+                    (temp, restored_pls, pl_err, bookmarks_res, live_waits_res)
                 })
                 .await;
 
             let _ = this.update(cx, |view, cx| {
                 let mut fallback_ids = Vec::new();
                 match res {
-                    Ok((temp_res, restored_pls, pl_err)) => {
+                    Ok((temp_res, restored_pls, pl_err, bookmarks_res, live_waits_res)) => {
                         match temp_res {
                             Ok(snap) => {
                                 fallback_ids = view.queue_store.apply_restored_temp_queue(snap);
@@ -91,6 +99,55 @@ impl ShellView {
                                 .queue_store
                                 .apply_restored_playlist_queue(&state, &entries);
                             view.apply_queue_effects(fx, cx);
+                        }
+
+                        if view.bookmarks_req == bm_req {
+                            match bookmarks_res {
+                                Ok(mut list) => {
+                                    list.sort_by(bookmark_compare);
+                                    if let Some(editing_id) = view.bookmark_edit.editing_id {
+                                        if !list.iter().any(|b| b.id == editing_id) {
+                                            view.cancel_bookmark_label_edit(cx);
+                                        }
+                                    }
+                                    view.bookmarks = list;
+                                }
+                                Err(e) => {
+                                    let msg = e.to_string();
+                                    view.push_toast(
+                                        t_fmt(
+                                            view.lang,
+                                            "bookmark.listFailed",
+                                            &[("message", &msg)],
+                                        ),
+                                        ToastKind::Danger,
+                                        cx,
+                                    );
+                                }
+                            }
+                        }
+
+                        if view.live_waits_req == lw_req {
+                            match live_waits_res {
+                                Ok(mut list) => {
+                                    list.sort_by(live_wait_compare);
+                                    view.live_wait_ids =
+                                        list.iter().map(|w| w.video_id.clone()).collect();
+                                    view.live_waits = list;
+                                }
+                                Err(e) => {
+                                    let msg = e.to_string();
+                                    view.push_toast(
+                                        t_fmt(
+                                            view.lang,
+                                            "livewait.listFailed",
+                                            &[("message", &msg)],
+                                        ),
+                                        ToastKind::Danger,
+                                        cx,
+                                    );
+                                }
+                            }
                         }
                     }
                     Err(e) => {
@@ -170,7 +227,7 @@ impl ShellView {
         self.save_playlist_input
             .update(cx, |inp, cx| inp.set_text("", cx));
         let fh = self.save_playlist_input.read(cx).focus_handle(cx);
-        window.focus(&fh);
+        window.focus(&fh, cx);
     }
 
     pub(super) fn toggle_save_playlist_input(
@@ -199,7 +256,7 @@ impl ShellView {
             inp.set_text(initial_label, cx);
         });
         let fh = self.bookmark_label_input.read(cx).focus_handle(cx);
-        window.focus(&fh);
+        window.focus(&fh, cx);
     }
 
     pub(super) fn cancel_bookmark_label_edit(&mut self, cx: &mut Context<Self>) {
@@ -210,11 +267,22 @@ impl ShellView {
 
     pub(super) fn close_queue_panel(&mut self, cx: &mut Context<Self>) {
         self.queue_store.panel_open = false;
+        self.cancel_autoscroll(cx);
+        for sb in [
+            &self.queue_items_scrollbar,
+            &self.queue_waits_scrollbar,
+            &self.queue_bookmarks_scrollbar,
+        ] {
+            sb.update(cx, |s, cx| {
+                s.cancel_drag(cx);
+            });
+        }
         self.close_save_playlist_input(cx);
         self.cancel_bookmark_label_edit(cx);
     }
 
     pub(super) fn toggle_queue_panel(&mut self, cx: &mut Context<Self>) {
+        self.cancel_autoscroll(cx);
         if self.queue_store.panel_open {
             self.close_queue_panel(cx);
         } else {
@@ -223,6 +291,9 @@ impl ShellView {
     }
 
     pub(super) fn select_queue_panel_tab(&mut self, target_key: QueueKey, cx: &mut Context<Self>) {
+        self.queue_items_scroll_handle
+            .set_offset(gpui::point(px(0.0), px(0.0)));
+        self.cancel_autoscroll(cx);
         self.queue_store.set_selected_panel(target_key);
         self.queue_store.panel_side_tab = None;
         self.close_save_playlist_input(cx);
@@ -240,6 +311,11 @@ impl ShellView {
 
     pub(super) fn apply_queue_effects(&mut self, fx: QueueEffects, cx: &mut Context<Self>) {
         apply_invalidated_add_targets(&fx, &mut self.queue_add_pending, &mut self.queue_clear_gens);
+        if fx.selected_queue_invalidated {
+            self.queue_items_scroll_handle
+                .set_offset(gpui::point(px(0.0), px(0.0)));
+            self.cancel_autoscroll(cx);
+        }
         if self.save_playlist.open
             && (fx.selected_queue_invalidated
                 || self.save_playlist.target_key != Some(self.queue_store.selected_queue_key())
@@ -1340,7 +1416,13 @@ impl ShellView {
         let side_tab = self.queue_store.panel_side_tab;
 
         // 上部タブバー（一時キュー・プレイリストキュー群・待機・ブックマーク + 閉じる）
-        let mut tabs = div().flex().flex_wrap().items_center().gap_1();
+        let mut tabs = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1();
 
         let temp_active = side_tab.is_none() && sel_key.is_none();
         tabs = tabs.child(
@@ -1350,9 +1432,8 @@ impl ShellView {
                 .py_1()
                 .rounded_sm()
                 .text_xs()
-                .cursor_pointer()
                 .bg(if temp_active {
-                    theme.bg_highlight
+                    theme.bg_selected
                 } else {
                     theme.bg
                 })
@@ -1363,11 +1444,12 @@ impl ShellView {
                     theme.border
                 })
                 .text_color(if temp_active {
-                    theme.fg
+                    theme.accent_bright
                 } else {
                     theme.fg_muted
                 })
                 .hover(move |s| s.bg(theme.bg_hover).text_color(theme.fg))
+                .active(move |s| s.bg(theme.bg_active))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.select_queue_panel_tab(None, cx);
                     cx.notify();
@@ -1379,23 +1461,31 @@ impl ShellView {
             let Some(pid) = key else { continue };
             let active = side_tab.is_none() && sel_key == key;
             let name = q.playlist_name.clone();
+            let tooltip_name = name.clone();
             tabs = tabs.child(
                 div()
                     .id(("qp-tab-pl", pid as usize))
+                    .max_w(px(140.0))
+                    .truncate()
                     .px_2()
                     .py_1()
                     .rounded_sm()
                     .text_xs()
-                    .cursor_pointer()
-                    .bg(if active { theme.bg_highlight } else { theme.bg })
+                    .bg(if active { theme.bg_selected } else { theme.bg })
                     .border_1()
                     .border_color(if active { theme.accent } else { theme.border })
-                    .text_color(if active { theme.fg } else { theme.fg_muted })
+                    .text_color(if active {
+                        theme.accent_bright
+                    } else {
+                        theme.fg_muted
+                    })
                     .hover(move |s| s.bg(theme.bg_hover).text_color(theme.fg))
+                    .active(move |s| s.bg(theme.bg_active))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_queue_panel_tab(Some(pid), cx);
                         cx.notify();
                     }))
+                    .tooltip(text_tooltip(tooltip_name, theme))
                     .child(name),
             );
         }
@@ -1413,9 +1503,8 @@ impl ShellView {
                 .py_1()
                 .rounded_sm()
                 .text_xs()
-                .cursor_pointer()
                 .bg(if waits_active {
-                    theme.bg_highlight
+                    theme.bg_selected
                 } else {
                     theme.bg
                 })
@@ -1426,12 +1515,14 @@ impl ShellView {
                     theme.border
                 })
                 .text_color(if waits_active {
-                    theme.fg
+                    theme.accent_bright
                 } else {
                     theme.fg_muted
                 })
                 .hover(move |s| s.bg(theme.bg_hover).text_color(theme.fg))
+                .active(move |s| s.bg(theme.bg_active))
                 .on_click(cx.listener(|this, _, _, cx| {
+                    this.cancel_autoscroll(cx);
                     this.queue_store.panel_side_tab = Some(QueuePanelSideTab::Waits);
                     this.close_save_playlist_input(cx);
                     this.cancel_bookmark_label_edit(cx);
@@ -1453,9 +1544,8 @@ impl ShellView {
                 .py_1()
                 .rounded_sm()
                 .text_xs()
-                .cursor_pointer()
                 .bg(if bm_active {
-                    theme.bg_highlight
+                    theme.bg_selected
                 } else {
                     theme.bg
                 })
@@ -1465,9 +1555,15 @@ impl ShellView {
                 } else {
                     theme.border
                 })
-                .text_color(if bm_active { theme.fg } else { theme.fg_muted })
+                .text_color(if bm_active {
+                    theme.accent_bright
+                } else {
+                    theme.fg_muted
+                })
                 .hover(move |s| s.bg(theme.bg_hover).text_color(theme.fg))
+                .active(move |s| s.bg(theme.bg_active))
                 .on_click(cx.listener(|this, _, _, cx| {
+                    this.cancel_autoscroll(cx);
                     this.queue_store.panel_side_tab = Some(QueuePanelSideTab::Bookmarks);
                     this.close_save_playlist_input(cx);
                     cx.notify();
@@ -1484,17 +1580,21 @@ impl ShellView {
             .border_b_1()
             .border_color(theme.border)
             .child(tabs)
-            .child(button(
-                "qp-close",
-                "×",
-                ButtonVariant::Ghost,
-                false,
-                theme,
-                cx.listener(|this, _, _, cx| {
-                    this.close_queue_panel(cx);
-                    cx.notify();
-                }),
-            ));
+            .child(
+                button(
+                    "qp-close",
+                    "×",
+                    ButtonVariant::Ghost,
+                    false,
+                    theme,
+                    cx.listener(|this, _, _, cx| {
+                        this.close_queue_panel(cx);
+                        cx.notify();
+                    }),
+                )
+                .flex_shrink_0()
+                .tooltip(text_tooltip(t(lang, "queue.panel.close.tooltip"), theme)),
+            );
 
         let panel_body = match side_tab {
             Some(QueuePanelSideTab::Waits) => self.render_queue_waits_body(cx).into_any_element(),
@@ -1643,6 +1743,9 @@ impl ShellView {
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
+                .track_scroll(&self.queue_items_scroll_handle)
+                // 右端スクロールバーの 10px ヒット帯と操作ボタンの物理干渉を避ける
+                .pr(px(10.0))
                 .flex()
                 .flex_col()
                 .gap_1();
@@ -1655,7 +1758,7 @@ impl ShellView {
                     .p_1p5()
                     .rounded_sm()
                     .bg(if is_playing {
-                        theme.bg_highlight
+                        theme.bg_selected
                     } else {
                         theme.bg
                     })
@@ -1694,7 +1797,7 @@ impl ShellView {
                                                 .rounded_sm()
                                                 .bg(theme.accent)
                                                 .text_xs()
-                                                .text_color(theme.fg_strong)
+                                                .text_color(theme.on_accent)
                                                 .child(t(lang, "queue.playingBadge").to_string()),
                                         )
                                     })
@@ -1724,48 +1827,67 @@ impl ShellView {
                             .items_center()
                             .gap_0p5()
                             .flex_shrink_0()
-                            .child(button(
-                                SharedString::from(format!("qp-up-{}", item.uid)),
-                                "↑",
-                                ButtonVariant::Ghost,
-                                i == 0,
-                                theme,
-                                cx.listener(move |this, _, _, cx| {
-                                    if i > 0 {
-                                        let fx = this.queue_store.queue_move(sel_key, i, i - 1);
+                            .child(
+                                button(
+                                    SharedString::from(format!("qp-up-{}", item.uid)),
+                                    "↑",
+                                    ButtonVariant::Ghost,
+                                    i == 0,
+                                    theme,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if i > 0 {
+                                            let fx = this.queue_store.queue_move(sel_key, i, i - 1);
+                                            this.apply_queue_effects(fx, cx);
+                                            cx.notify();
+                                        }
+                                    }),
+                                )
+                                .tooltip(text_tooltip(t(lang, "queue.moveUp.tooltip"), theme)),
+                            )
+                            .child(
+                                button(
+                                    SharedString::from(format!("qp-down-{}", item.uid)),
+                                    "↓",
+                                    ButtonVariant::Ghost,
+                                    i + 1 >= total,
+                                    theme,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let fx = this.queue_store.queue_move(sel_key, i, i + 1);
                                         this.apply_queue_effects(fx, cx);
                                         cx.notify();
-                                    }
-                                }),
-                            ))
-                            .child(button(
-                                SharedString::from(format!("qp-down-{}", item.uid)),
-                                "↓",
-                                ButtonVariant::Ghost,
-                                i + 1 >= total,
-                                theme,
-                                cx.listener(move |this, _, _, cx| {
-                                    let fx = this.queue_store.queue_move(sel_key, i, i + 1);
-                                    this.apply_queue_effects(fx, cx);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(button(
-                                SharedString::from(format!("qp-rm-{}", item.uid)),
-                                "×",
-                                ButtonVariant::Danger,
-                                false,
-                                theme,
-                                cx.listener(move |this, _, _, cx| {
-                                    let fx = this.queue_store.queue_remove_at(sel_key, i);
-                                    this.apply_queue_effects(fx, cx);
-                                    cx.notify();
-                                }),
-                            )),
+                                    }),
+                                )
+                                .tooltip(text_tooltip(t(lang, "queue.moveDown.tooltip"), theme)),
+                            )
+                            .child(
+                                button(
+                                    SharedString::from(format!("qp-rm-{}", item.uid)),
+                                    "×",
+                                    ButtonVariant::Danger,
+                                    false,
+                                    theme,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let fx = this.queue_store.queue_remove_at(sel_key, i);
+                                        this.apply_queue_effects(fx, cx);
+                                        cx.notify();
+                                    }),
+                                )
+                                .tooltip(text_tooltip(t(lang, "queue.remove"), theme)),
+                            ),
                     );
                 list = list.child(row);
             }
-            container = container.child(list);
+            let items_source = ScrollbarSource::Scroll(self.queue_items_scroll_handle.clone());
+            container = container.child(wrap_scroll_flex1(
+                list,
+                "qp-items-scroll-scrollbar",
+                items_source,
+                self.queue_items_scrollbar.clone(),
+                self.queue_items_pane.clone(),
+                theme,
+                Some(self.autoscroll_bind(ScrollTargetKey::QueueItems, cx)),
+                cx,
+            ));
         } else {
             container = container.child(
                 div()
@@ -1803,6 +1925,8 @@ impl ShellView {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.queue_waits_scroll_handle)
+            .pr(px(10.0))
             .flex()
             .flex_col()
             .gap_1();
@@ -1853,19 +1977,32 @@ impl ShellView {
                                     .child(start_text),
                             ),
                     )
-                    .child(button(
-                        SharedString::from(format!("qp-wait-rm-{idx}")),
-                        "×",
-                        ButtonVariant::Danger,
-                        false,
-                        theme,
-                        cx.listener(move |this, _, _, cx| {
-                            this.remove_live_wait(vid.clone(), cx);
-                        }),
-                    )),
+                    .child(
+                        button(
+                            SharedString::from(format!("qp-wait-rm-{idx}")),
+                            "×",
+                            ButtonVariant::Danger,
+                            false,
+                            theme,
+                            cx.listener(move |this, _, _, cx| {
+                                this.remove_live_wait(vid.clone(), cx);
+                            }),
+                        )
+                        .tooltip(text_tooltip(t(lang, "livewait.remove"), theme)),
+                    ),
             );
         }
-        container = container.child(list);
+        let waits_source = ScrollbarSource::Scroll(self.queue_waits_scroll_handle.clone());
+        container = container.child(wrap_scroll_flex1(
+            list,
+            "qp-waits-scroll-scrollbar",
+            waits_source,
+            self.queue_waits_scrollbar.clone(),
+            self.queue_waits_pane.clone(),
+            theme,
+            Some(self.autoscroll_bind(ScrollTargetKey::QueueWaits, cx)),
+            cx,
+        ));
         container
     }
 
@@ -1894,6 +2031,8 @@ impl ShellView {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.queue_bookmarks_scroll_handle)
+            .pr(px(10.0))
             .flex()
             .flex_col()
             .gap_1();
@@ -1952,16 +2091,19 @@ impl ShellView {
                     }),
                 ));
             }
-            actions = actions.child(button(
-                SharedString::from(format!("qp-bm-rm-{id}")),
-                "×",
-                ButtonVariant::Danger,
-                false,
-                theme,
-                cx.listener(move |this, _, _, cx| {
-                    this.remove_bookmark(id, cx);
-                }),
-            ));
+            actions = actions.child(
+                button(
+                    SharedString::from(format!("qp-bm-rm-{id}")),
+                    "×",
+                    ButtonVariant::Danger,
+                    false,
+                    theme,
+                    cx.listener(move |this, _, _, cx| {
+                        this.remove_bookmark(id, cx);
+                    }),
+                )
+                .tooltip(text_tooltip(t(lang, "bookmark.remove"), theme)),
+            );
 
             list = list.child(
                 div()
@@ -1975,22 +2117,35 @@ impl ShellView {
                     .items_center()
                     .justify_between()
                     .gap_1()
-                    .child(button(
-                        SharedString::from(format!("qp-bm-play-{id}")),
-                        pos_label,
-                        ButtonVariant::Ghost,
-                        false,
-                        theme,
-                        cx.listener(move |this, _, _, cx| {
-                            this.play_bookmark(vid.clone(), pos_sec, cx);
-                        }),
-                    ))
+                    .child(
+                        button(
+                            SharedString::from(format!("qp-bm-play-{id}")),
+                            pos_label,
+                            ButtonVariant::Ghost,
+                            false,
+                            theme,
+                            cx.listener(move |this, _, _, cx| {
+                                this.play_bookmark(vid.clone(), pos_sec, cx);
+                            }),
+                        )
+                        .tooltip(text_tooltip(t(lang, "bookmark.play"), theme)),
+                    )
                     .child(text_col)
                     .child(actions),
             );
         }
 
-        container = container.child(list);
+        let bm_source = ScrollbarSource::Scroll(self.queue_bookmarks_scroll_handle.clone());
+        container = container.child(wrap_scroll_flex1(
+            list,
+            "qp-bookmarks-scroll-scrollbar",
+            bm_source,
+            self.queue_bookmarks_scrollbar.clone(),
+            self.queue_bookmarks_pane.clone(),
+            theme,
+            Some(self.autoscroll_bind(ScrollTargetKey::QueueBookmarks, cx)),
+            cx,
+        ));
         container
     }
 }

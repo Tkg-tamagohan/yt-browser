@@ -1,5 +1,7 @@
 //! UI とやり取りする共通型。
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 mod export;
@@ -74,8 +76,8 @@ pub struct PlayerState {
     /// 既定・自動選択は "auto"。
     pub audio_device: String,
     /// mpv `track-list` のうち字幕（`type=sub`）トラックの一覧
-    /// （FR-40、仕様決定 BP）。未取得時は空。
-    pub sub_tracks: Vec<SubTrack>,
+    /// （FR-40、仕様決定 BP）。未取得時は空。`Arc<[SubTrack]>` でスナップショット複製のコストを抑える（CORE-OPT-16）。
+    pub sub_tracks: Arc<[SubTrack]>,
     /// 現在の字幕選択（mpv `sid`、FR-40、仕様決定 BP）。
     /// "no"（なし）/"auto"（自動）/トラック ID の文字列。
     pub sid: String,
@@ -844,4 +846,49 @@ pub struct YtApiStatus {
 pub struct YtApiTestOutcome {
     pub ok: bool,
     pub reason: Option<String>,
+}
+
+/// フロントへ届ける deep link の 1 配送（`app://open_url` ペイロード）。
+/// `seq` はプロセス内で単調増加する配送識別子で、初期ドレインとイベントで
+/// 同じ配送が二度届いたときの重複除去に使う。
+/// C-07（`ports -> domain` 禁止）を保つため下位共有層 `model` に配置する。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenUrlItem {
+    pub seq: u64,
+    pub url: String,
+}
+
+/// `sponsor://skipped` / 通知イベントのペイロード（設計書 §3.2）。
+/// C-07（`ports -> domain` 禁止）を保つため下位共有層 `model` に配置する。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkippedPayload {
+    pub instance_id: u32,
+    pub video_id: String,
+    pub category: String,
+    /// `[start, end]`。
+    pub segment: [f64; 2],
+    /// "skip" | "notify"。
+    pub action: &'static str,
+}
+
+/// `sponsor://segments` イベントの 1 区間分（FR-36、仕様決定 BI、設計書 §3.2）。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SegmentInfo {
+    pub category: String,
+    pub start: f64,
+    pub end: f64,
+    /// "skip" | "notify" | "off"。
+    pub action: &'static str,
+}
+
+/// `sponsor://segments` イベントのペイロード（FR-36、仕様決定 BI）。
+/// 区間取得の完了時にインスタンスごとに送出し、区間なし・取得失敗は空列を送る。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SegmentsPayload {
+    pub instance_id: u32,
+    pub video_id: String,
+    pub segments: Vec<SegmentInfo>,
 }

@@ -2,16 +2,17 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tokio::sync::{broadcast, watch, Notify};
 
 use crate::audio::{AudioSink, AudioSinkHandle, PlaybackShared};
 use crate::decode::StreamingAudioDecodeHandle;
+use crate::error::redact_manifest_error_text;
 use crate::ffmpeg::VideoPlaybackHandle;
 use crate::hdr::ToneMapping;
-use crate::model::{AudioTrack, HwDecodeMode};
+use crate::model::{AudioTrack, HwDecodeMode, StreamErrorStage};
 use crate::protocol::CommandResponse;
 use crate::render::GpuYuvRenderer;
 use crate::subtitle::SubtitleTrack;
@@ -45,8 +46,6 @@ use media_load::{
 use playback_loop::{compute_frame_step_target, position_notifier_active, PositionNotifierAction};
 #[cfg(test)]
 use std::path::Path;
-#[cfg(test)]
-use std::time::Duration;
 
 pub use crate::model::SidSelection;
 
@@ -75,6 +74,56 @@ struct LoadedMedia {
     subtitles: Vec<SubtitleTrack>,
 }
 
+pub(super) const MAX_STREAM_RETRIES_PER_MEDIA: u32 = 3;
+pub(super) const STREAM_RETRY_RECOVERY_ELAPSED: Duration = Duration::from_secs(60);
+pub(super) const STREAM_RETRY_RECOVERY_ADVANCE_SECONDS: f64 = 5.0;
+const STREAM_RETRY_MAX_TICK_DT: Duration = Duration::from_secs(2);
+
+/// ストリーム再解決後の安定再生進行を、一時停止・キャッシュ待ち・シーク跨ぎを除いた
+/// 正常再生 tick のみで累積するトラッカ。
+#[derive(Debug, Default, Clone)]
+pub(super) struct StreamRetryRecoveryProgress {
+    active_elapsed: Duration,
+    active_advance_seconds: f64,
+    last_tick_at: Option<Instant>,
+    last_position: Option<f64>,
+}
+
+impl StreamRetryRecoveryProgress {
+    pub(super) fn pause_tracking(&mut self) {
+        self.last_tick_at = None;
+        self.last_position = None;
+    }
+
+    pub(super) fn note_active_tick(
+        &mut self,
+        now: Instant,
+        position: f64,
+        speed: f64,
+        is_live: bool,
+    ) -> bool {
+        if let Some(prev_at) = self.last_tick_at {
+            let dt = now
+                .saturating_duration_since(prev_at)
+                .min(STREAM_RETRY_MAX_TICK_DT);
+            self.active_elapsed = self.active_elapsed.saturating_add(dt);
+            if !is_live && position.is_finite() {
+                if let Some(prev_pos) = self.last_position {
+                    let delta = position - prev_pos;
+                    let max_continuous = dt.as_secs_f64() * speed.clamp(0.25, 4.0) * 2.0 + 0.5;
+                    if delta > 0.0 && delta <= max_continuous {
+                        self.active_advance_seconds += delta;
+                    }
+                }
+            }
+        }
+        self.last_tick_at = Some(now);
+        self.last_position = position.is_finite().then_some(position);
+        self.active_elapsed >= STREAM_RETRY_RECOVERY_ELAPSED
+            && (is_live || self.active_advance_seconds >= STREAM_RETRY_RECOVERY_ADVANCE_SECONDS)
+    }
+}
+
 struct SessionCore {
     observers: HashMap<u64, Vec<(u64, ObservableProperty)>>,
     log_levels: HashMap<u64, String>,
@@ -95,6 +144,7 @@ struct SessionCore {
     paused_for_cache: bool,
     generation: u64,
     last_time_pos: Option<f64>,
+    last_time_pos_emitted_at: Option<Instant>,
     last_frame_drop_count: Option<u64>,
     last_pixel_format: Option<&'static str>,
     fallback_base: f64,
@@ -106,6 +156,9 @@ struct SessionCore {
     ytdl_raw_options: Vec<String>,
     source_url: Option<String>,
     stream_retry_used: bool,
+    stream_retry_count: u32,
+    stream_retry_recovery: Option<StreamRetryRecoveryProgress>,
+    retry_origin_failure: Option<ActiveStreamFailure>,
     active_load_cancel: Option<Arc<AtomicBool>>,
     ab_loop_a: Option<f64>,
     ab_loop_b: Option<f64>,
@@ -117,6 +170,29 @@ struct SessionCore {
     demuxer_max_bytes: Option<u64>,
     demuxer_max_back_bytes: Option<u64>,
     wheel_volume_delta: f64,
+}
+
+/// 再生中ストリームから検出したエラーの集約情報。
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct ActiveStreamFailure {
+    pub(super) source: &'static str,
+    pub(super) stage: StreamErrorStage,
+    pub(super) position: f64,
+    pub(super) message: String,
+}
+
+impl ActiveStreamFailure {
+    /// `ytb-core` の `sanitize_line` が `=` 以降を `=***` へ置換するため、
+    /// メタデータは `=` を使わないコロン表記へ統一する。
+    pub(super) fn format_log_line(&self) -> String {
+        let sanitized = redact_manifest_error_text(&self.message);
+        format!(
+            "ERROR: playback failed (source: {}, stage: {}, pos: {:.1}s): {sanitized}",
+            self.source,
+            self.stage.as_str(),
+            self.position.max(0.0)
+        )
+    }
 }
 
 /// 再生状態、observer 登録、非同期 loadfile を束ねる最小セッション。
@@ -197,6 +273,7 @@ impl PlayerSession {
                 paused_for_cache: false,
                 generation: 0,
                 last_time_pos: None,
+                last_time_pos_emitted_at: None,
                 last_frame_drop_count: None,
                 last_pixel_format: None,
                 fallback_base: 0.0,
@@ -208,6 +285,9 @@ impl PlayerSession {
                 ytdl_raw_options: ytdl_options.raw_options.clone(),
                 source_url: None,
                 stream_retry_used: false,
+                stream_retry_count: 0,
+                stream_retry_recovery: None,
+                retry_origin_failure: None,
                 active_load_cancel: None,
                 ab_loop_a: None,
                 ab_loop_b: None,
@@ -474,6 +554,10 @@ impl PlayerSession {
                 core.fallback_started = Instant::now();
             }
             core.pause = pause;
+            core.last_time_pos_emitted_at = None;
+            if let Some(progress) = core.stream_retry_recovery.as_mut() {
+                progress.pause_tracking();
+            }
             let cache_paused = paused_for_cache(&core);
             let cache_update = if cache_paused != core.paused_for_cache {
                 core.paused_for_cache = cache_paused;
@@ -481,6 +565,7 @@ impl PlayerSession {
             } else {
                 None
             };
+            self.window_link.set_session_paused_for_cache(cache_paused);
             (
                 pause,
                 core.playback.clone(),
@@ -498,10 +583,21 @@ impl PlayerSession {
         if let Some(playback) = playback {
             playback.set_paused(pause);
         }
+        let time_pos_update = if pause {
+            let mut core = self.core.lock().expect("session core poisoned");
+            take_changed_time_pos_locked(&mut core)
+        } else {
+            None
+        };
         self.sync_window_overlay_snapshot();
         self.notify_state_change();
         self.window_link.wake();
         let mut events = self.observer_events(ObservableProperty::Pause, Value::Bool(pause));
+        if let Some(position) = time_pos_update {
+            events.extend(
+                self.observer_events(ObservableProperty::TimePos, serde_json::json!(position)),
+            );
+        }
         if let Some(value) = cache_update {
             events.extend(self.observer_events(ObservableProperty::PausedForCache, value));
         }
@@ -621,6 +717,23 @@ fn clamp_media_position(position: f64, duration: Option<f64>) -> f64 {
 
 fn fallback_position(core: &SessionCore) -> f64 {
     clamp_media_position(fallback_position_unclamped(core), core.duration)
+}
+
+/// ロード済みメディアの現在位置が前回通知から 0.01 秒以上進んでいれば更新値を返す。
+fn take_changed_time_pos_locked(core: &mut SessionCore) -> Option<f64> {
+    let position = core
+        .playback
+        .as_ref()
+        .map(|playback| playback.position_seconds())
+        .or_else(|| core.video.as_ref().map(|_| fallback_position(core)))?;
+    if core
+        .last_time_pos
+        .is_some_and(|last| (last - position).abs() < 0.01)
+    {
+        return None;
+    }
+    core.last_time_pos = Some(position);
+    Some(position)
 }
 
 fn outcome(response: CommandResponse) -> CommandOutcome {

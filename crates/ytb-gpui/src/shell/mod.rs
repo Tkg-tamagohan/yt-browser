@@ -20,9 +20,10 @@ mod settings;
 mod settings_mgmt;
 mod updater;
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -30,7 +31,6 @@ use gpui::{
     IntoElement, MouseButton, Render, ScrollHandle, SharedString, Subscription, Task, Window,
     WindowHandle,
 };
-use serde::Deserialize;
 use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::{broadcast, oneshot};
 use ytb_core::chat::ChatPoller;
@@ -47,7 +47,7 @@ use ytb_core::model::{
     VideoBookmark, VideoRef, WatchHistory, YtDlpStatus,
 };
 use ytb_core::mpv::PlayerManager;
-use ytb_core::ports::{EventSink, MonitorProvider, NotifierPort};
+use ytb_core::ports::{AppEvent, EventSink, MonitorProvider, NotifierPort};
 use ytb_core::sponsor::SETTING_SHOW_SEGMENTS;
 use ytb_core::util::http::HttpClients;
 use ytb_core::util::setting_off_disabled;
@@ -56,25 +56,29 @@ use ytb_core::yt::{self, YtDlpResolver};
 use ytb_core::ytapi::YtApi;
 
 use crate::components::button::{button, ButtonVariant};
-use crate::components::modal::{modal_overlay, DismissModal};
+use crate::components::modal::{modal_overlay, DismissModal, ModalAction};
 use crate::components::related_panel::RelatedPanelState;
+use crate::components::scrollbar::{
+    autoscroll_capture_layer, autoscroll_overlay, wrap_scroll_flex1, AutoScrollBind,
+    AutoScrollController, ScrollTargetKey, ScrollablePane, ScrollbarSource, VerticalScrollbarView,
+};
 use crate::components::seek_bar::SeekBar;
 use crate::components::text_input::{TextInput, TextInputEvent};
-use crate::components::toast::{toast_stack, ToastAction, ToastKind, ToastQueue};
+use crate::components::toast::{ToastAction, ToastActionCb, ToastKind, ToastOverlayView};
 use crate::components::video_context_menu::{
     render_video_context_menu, ContextMenuSource, VideoContextMenuCallbacks,
 };
 use crate::components::video_row::ThumbnailTracker;
 use crate::i18n::{t, t_fmt, Language};
-use crate::image_cache::ImageCache;
+use crate::image_cache::{make_thumbnail_decoder, ImageCache, ImageDecoder};
 use crate::logic::ab::AbStore;
 use crate::logic::bookmark::BookmarkEditState;
-use crate::logic::chat::ChatBufferState;
 use crate::logic::deeplink::{OpenTarget, SeqDeduper};
 use crate::logic::feed::FeedKindFilter;
 use crate::logic::library::LibraryTab;
 use crate::logic::queue::{
-    ArmTarget, PendingQueueAdd, PersistJob, QueueKey, QueueStore, SavePlaylistInputState,
+    ArmTarget, PendingQueueAdd, PersistJob, QueueKey, QueuePanelSideTab, QueueStore,
+    SavePlaylistInputState,
 };
 use crate::logic::seek::SponsorSegment;
 use crate::logic::settings::{
@@ -96,7 +100,7 @@ use crate::pages::search::SearchPageState;
 use crate::pages::settings::SettingsPageState;
 use crate::platform;
 use crate::platform::paths::AppPaths;
-use crate::theme::{Density, Theme, ThemeMode, UiFontFamily};
+use crate::theme::{Density, Theme, ThemeMode, UiFontFamily, UiFontGlobal};
 
 const NORMAL_TOAST_DURATION: Duration = Duration::from_secs(6);
 const SETTING_WINDOW_SCREEN: &str = "window.screen";
@@ -145,42 +149,6 @@ impl NavTab {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SponsorSegmentsEvent {
-    instance_id: u32,
-    video_id: String,
-    segments: Vec<SponsorSegment>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SponsorSkippedEvent {
-    category: String,
-    action: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PlayerIdEvent {
-    instance_id: u32,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PlayerRestartedEvent {
-    instance_id: u32,
-    #[serde(default)]
-    attempt: Option<u32>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ChatOpenPanelEvent {
-    instance_id: u32,
-    video_id: String,
-}
-
 /// 独立チャットポップアップ窓のクローズハンドラ登録抽象（上位層 `adapters` への逆参照を防ぐ）。
 pub trait PopupWindowRegistry: Send + Sync {
     fn register_popup(&self, video_id: &str, close_fn: Box<dyn Fn() + Send + Sync>);
@@ -188,8 +156,7 @@ pub trait PopupWindowRegistry: Send + Sync {
 }
 
 /// 独立サブウィンドウ向けにコアイベントバスを新規購読するためのファクトリ関数。
-pub type EventSubscribeFn =
-    Arc<dyn Fn() -> broadcast::Receiver<(String, serde_json::Value)> + Send + Sync>;
+pub type EventSubscribeFn = Arc<dyn Fn() -> broadcast::Receiver<Arc<AppEvent>> + Send + Sync>;
 
 /// シェル構築時に渡す依存一式。
 pub struct ShellInit {
@@ -209,7 +176,7 @@ pub struct ShellInit {
     pub meta_resolver: Arc<MetaResolver>,
     pub live_wait: Arc<LiveWaitPoller>,
     pub event_sink: Arc<dyn EventSink>,
-    pub event_rx: broadcast::Receiver<(String, serde_json::Value)>,
+    pub event_rx: broadcast::Receiver<Arc<AppEvent>>,
     pub pending_urls: Arc<PendingOpenUrls>,
     pub notifier: Arc<dyn NotifierPort>,
     pub monitor_provider: Arc<dyn MonitorProvider>,
@@ -223,9 +190,8 @@ pub struct ShellInit {
 struct ChatPanelState {
     video_id: String,
     open: bool,
-    status: Option<String>,
-    buffer: ChatBufferState,
-    scroll_handle: ScrollHandle,
+    scrollbar: Entity<VerticalScrollbarView>,
+    view: Entity<chat::EmbeddedChatView>,
     flush_task: Option<Task<()>>,
 }
 
@@ -313,6 +279,196 @@ enum M6BenchPhase {
     FeedPainted,
 }
 
+/// `YB_PERF_UI_FRAMES=1` 専用環境変数で隔離した UI フレーム完結時間・再描画回数計測（`BENCH-OPT-02`）。
+///
+/// `YB_PERF_LOG=1`（M5 計測共用）とは完全に分離し、バックグラウンド定期タイマーを一切持たない。
+/// 主指標は `window.on_next_frame` によるフレーム完結時間（レイアウト・prepaint・paint・GPU 提出包含）、
+/// 内訳として `ShellView::render` 単体所要時間を併記する。
+const UI_FRAME_PERF_SAMPLE_CAP: usize = 4096;
+const UI_FRAME_PERF_INLINE_FLUSH_INTERVAL: u64 = 240;
+
+fn ui_frames_perf_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("YB_PERF_UI_FRAMES").is_some_and(|v| v == "1"))
+}
+
+struct UiFrameSeries {
+    count: u64,
+    over_5ms: u64,
+    over_16_6ms: u64,
+    max_us: u64,
+    samples_us: Vec<u64>,
+    cursor: usize,
+}
+
+impl UiFrameSeries {
+    fn new() -> Self {
+        Self {
+            count: 0,
+            over_5ms: 0,
+            over_16_6ms: 0,
+            max_us: 0,
+            samples_us: Vec::with_capacity(256),
+            cursor: 0,
+        }
+    }
+
+    fn record(&mut self, us: u64) {
+        self.count = self.count.saturating_add(1);
+        if us > 5_000 {
+            self.over_5ms = self.over_5ms.saturating_add(1);
+        }
+        if us > 16_600 {
+            self.over_16_6ms = self.over_16_6ms.saturating_add(1);
+        }
+        if us > self.max_us {
+            self.max_us = us;
+        }
+        if self.samples_us.len() < UI_FRAME_PERF_SAMPLE_CAP {
+            self.samples_us.push(us);
+        } else {
+            self.samples_us[self.cursor] = us;
+            self.cursor = (self.cursor + 1) % UI_FRAME_PERF_SAMPLE_CAP;
+        }
+    }
+
+    fn summary_json(&self) -> serde_json::Value {
+        if self.count == 0 {
+            return serde_json::json!({
+                "count": 0,
+                "median_ms": 0.0,
+                "p95_ms": 0.0,
+                "max_ms": 0.0,
+                "over_5ms_pct": 0.0,
+                "over_16_6ms_pct": 0.0,
+            });
+        }
+        let mut sorted = self.samples_us.clone();
+        sorted.sort_unstable();
+        let pct_ms = |p: f64| -> f64 {
+            let idx = (((sorted.len() - 1) as f64) * p).round() as usize;
+            let us = sorted[idx.min(sorted.len() - 1)];
+            ((us as f64 / 1000.0) * 1000.0).round() / 1000.0
+        };
+        let ratio_pct = |n: u64| -> f64 {
+            (((n as f64) / (self.count as f64) * 100.0) * 100.0).round() / 100.0
+        };
+        serde_json::json!({
+            "count": self.count,
+            "median_ms": pct_ms(0.50),
+            "p95_ms": pct_ms(0.95),
+            "max_ms": ((self.max_us as f64 / 1000.0) * 1000.0).round() / 1000.0,
+            "over_5ms_pct": ratio_pct(self.over_5ms),
+            "over_16_6ms_pct": ratio_pct(self.over_16_6ms),
+        })
+    }
+}
+
+struct UiFramePerfTracker {
+    frame_complete: UiFrameSeries,
+    render_self: UiFrameSeries,
+    last_flushed_render_count: u64,
+    last_flushed_frame_count: u64,
+}
+
+impl UiFramePerfTracker {
+    fn new() -> Self {
+        Self {
+            frame_complete: UiFrameSeries::new(),
+            render_self: UiFrameSeries::new(),
+            last_flushed_render_count: 0,
+            last_flushed_frame_count: 0,
+        }
+    }
+
+    fn record_render(&mut self, render_us: u64) {
+        self.render_self.record(render_us);
+    }
+
+    fn record_frame_complete(&mut self, total_us: u64) {
+        self.frame_complete.record(total_us);
+        if self
+            .frame_complete
+            .count
+            .saturating_sub(self.last_flushed_frame_count)
+            >= UI_FRAME_PERF_INLINE_FLUSH_INTERVAL
+        {
+            self.flush("interval");
+        }
+    }
+
+    fn build_summary_line(&self, reason: &'static str) -> Option<String> {
+        let payload = serde_json::json!({
+            "event": "ui_frames_summary",
+            "reason": reason,
+            "pid": std::process::id(),
+            "redraw_count": self.render_self.count,
+            "frame_complete_ms": self.frame_complete.summary_json(),
+            "render_self_ms": self.render_self.summary_json(),
+        });
+        serde_json::to_string(&payload).ok()
+    }
+
+    fn flush(&mut self, reason: &'static str) {
+        if self.render_self.count == 0
+            || (reason == "shutdown"
+                && self.render_self.count == self.last_flushed_render_count
+                && self.frame_complete.count == self.last_flushed_frame_count)
+        {
+            return;
+        }
+        self.last_flushed_render_count = self.render_self.count;
+        self.last_flushed_frame_count = self.frame_complete.count;
+        if let Some(line) = self.build_summary_line(reason) {
+            tracing::info!(target: "yb_perf_ui_frames", "YB_PERF_UI_FRAMES {line}");
+            append_ui_frames_perf_file(&line);
+            eprintln!("YB_PERF_UI_FRAMES {line}");
+        }
+    }
+}
+
+fn append_ui_frames_perf_file(line: &str) {
+    use std::io::Write;
+    let Some(path) = std::env::var_os("YB_PERF_UI_FRAMES_FILE").filter(|v| !v.is_empty()) else {
+        return;
+    };
+    let path = std::path::PathBuf::from(path);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "{line}");
+        let _ = f.flush();
+    }
+}
+
+struct UiFramePerfGuard {
+    tracker: Rc<RefCell<UiFramePerfTracker>>,
+}
+
+impl UiFramePerfGuard {
+    fn from_env() -> Option<Self> {
+        if !ui_frames_perf_enabled() {
+            return None;
+        }
+        Some(Self {
+            tracker: Rc::new(RefCell::new(UiFramePerfTracker::new())),
+        })
+    }
+}
+
+impl Drop for UiFramePerfGuard {
+    fn drop(&mut self) {
+        if let Ok(mut tracker) = self.tracker.try_borrow_mut() {
+            tracker.flush("shutdown");
+        }
+    }
+}
+
 fn init_m6_bench_state(isolated_perf: bool) -> Option<M6BenchState> {
     if !isolated_perf {
         return None;
@@ -348,6 +504,19 @@ struct ProtectedThumbScope {
     playlist_id: Option<i64>,
     range: std::ops::Range<usize>,
     urls: Vec<String>,
+}
+
+/// 世代＋可視範囲比較による `sync_protected_thumbnail_keys` 先行ガードキー。
+///
+/// 同一画面・同一データ世代・同一可視範囲のフレームでは URL 文字列配列の構築自体を
+/// 完全にスキップし、`ImageCache` の `Mutex` 取得および毎フレーム確保をゼロにする。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProtectedThumbScopeKey {
+    tab: NavTab,
+    library_tab: Option<LibraryTab>,
+    playlist_id: Option<i64>,
+    generation: u64,
+    range: std::ops::Range<usize>,
 }
 
 /// 動画行の描画と同一の解決規則（`is_video_id` + `initial_thumbnail_url` + `fallback_thumbnail_url`）で
@@ -387,8 +556,11 @@ pub struct ShellView {
     _notifier: Arc<dyn NotifierPort>,
     monitor_provider: Arc<dyn MonitorProvider>,
     image_cache: ImageCache,
+    thumb_decoder: ImageDecoder,
+    thumb_notify_task: Option<Task<()>>,
     thumbs: ThumbnailTracker,
     protected_thumb_scope: Option<ProtectedThumbScope>,
+    protected_thumb_scope_key: Option<ProtectedThumbScopeKey>,
 
     active_tab: NavTab,
     theme_mode: ThemeMode,
@@ -401,6 +573,7 @@ pub struct ShellView {
     // SetupWizard & 依存検出
     setup_open: bool,
     setup_focus: FocusHandle,
+    setup_modal_focus_index: usize,
     deps_list: Vec<DepStatus>,
     deps_loading: bool,
     deps_req: u64,
@@ -469,10 +642,24 @@ pub struct ShellView {
     watch_later_in_flight: HashSet<String>,
     live_wait_in_flight: HashSet<String>,
     shortcuts_enabled: bool,
-    shortcuts_event_seen: bool,
     shortcuts_req: u64,
     shortcut_selected: Option<ShortcutRowKey>,
     _keystroke_sub: Subscription,
+    _window_activation_sub: Subscription,
+    _escape_intercept_sub: Subscription,
+    autoscroll: Entity<AutoScrollController>,
+    main_scroll_handle: ScrollHandle,
+    main_scrollbar: Entity<VerticalScrollbarView>,
+    main_pane: Entity<ScrollablePane>,
+    queue_items_scroll_handle: ScrollHandle,
+    queue_items_scrollbar: Entity<VerticalScrollbarView>,
+    queue_items_pane: Entity<ScrollablePane>,
+    queue_waits_scroll_handle: ScrollHandle,
+    queue_waits_scrollbar: Entity<VerticalScrollbarView>,
+    queue_waits_pane: Entity<ScrollablePane>,
+    queue_bookmarks_scroll_handle: ScrollHandle,
+    queue_bookmarks_scrollbar: Entity<VerticalScrollbarView>,
+    queue_bookmarks_pane: Entity<ScrollablePane>,
 
     // Phase 4-4 購読フィード画面 `/feed`・Phase 4-5 検索画面 `/search`・Phase 4-6a ライブラリ画面 `/library`・Phase 4-8a 設定画面 `/settings`・再生時自動遷移・M6 ベンチマーク
     feed: FeedPageState,
@@ -483,10 +670,15 @@ pub struct ShellView {
     settings_ops_confirm: Option<OpsConfirmAction>,
     settings_leave_modal_focus: FocusHandle,
     settings_leave_modal_focus_state: UnsavedLeaveModalFocusState,
+    settings_leave_modal_focus_index: usize,
+    settings_ops_confirm_focus_index: usize,
     // Phase 4-8c ネイティブ自動更新状態・更新モーダル遅延フォーカス
     app_update: UpdateState,
     update_modal_focus: FocusHandle,
     update_modal_focus_state: UpdateModalFocusState,
+    update_modal_focus_index: usize,
+    modal_prev_focus: Option<overlays::ModalPrevFocus>,
+    mouse_down_prev_focus: Option<overlays::ModalPrevFocus>,
     confirm_unsaved: bool,
     ui_theme_req: u64,
     ui_density_req: u64,
@@ -495,15 +687,14 @@ pub struct ShellView {
     confirm_unsaved_req: u64,
     sponsor_show_segments_req: u64,
     navigate_on_play: bool,
-    navigate_on_play_event_seen: bool,
     navigate_on_play_req: u64,
     custom_quality_format: Option<String>,
-    custom_quality_event_seen: bool,
     custom_quality_req: u64,
     m6_bench: Option<M6BenchState>,
+    ui_frame_perf: Option<UiFramePerfGuard>,
 
     // 通知トースト・セッション内通知履歴（上限 200 件）
-    toasts: ToastQueue,
+    toast_overlay: Entity<ToastOverlayView>,
     notice_history: NoticeHistoryStore,
 }
 
@@ -561,6 +752,7 @@ impl ShellView {
                     |this, _, event: &TextInputEvent, cx| match event {
                         TextInputEvent::Change(val) => {
                             ($on_change)(this, val.clone());
+                            this.sync_settings_diff_expanded();
                             cx.notify();
                         }
                         TextInputEvent::Submit(_) | TextInputEvent::Cancel => {}
@@ -922,7 +1114,7 @@ impl ShellView {
                         .focus_handle(cx)
                         .is_focused(window)
                     {
-                        window.blur();
+                        window.blur(cx);
                     }
                     this.close_video_context_menu(cx);
                 }
@@ -931,11 +1123,45 @@ impl ShellView {
         )
         .detach();
 
+        let autoscroll = cx.new(|_| AutoScrollController::new());
+        let main_window_handle = window.window_handle();
         let _keystroke_sub = cx.observe_keystrokes(|this, ev, window, cx| {
             this.on_global_keystroke(ev, window, cx);
         });
+        let _window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.cancel_all_scrollbar_drags(cx);
+                this.cancel_autoscroll(cx);
+            }
+        });
+        let _escape_intercept_sub = {
+            let autoscroll_esc = autoscroll.clone();
+            cx.intercept_keystrokes(move |ev, window, cx| {
+                if window.window_handle() == main_window_handle
+                    && matches!(ev.keystroke.key.as_str(), "escape" | "Escape")
+                    && autoscroll_esc.update(cx, |a, cx| {
+                        if a.cancel() {
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                {
+                    cx.stop_propagation();
+                }
+            })
+        };
 
-        // 起動時設定の先読み（sponsor.show_segments / ui.confirm_unsaved / setup.deps_shown / db_status）
+        let toast_overlay = {
+            let shell_weak = cx.weak_entity();
+            let on_action: ToastActionCb = Rc::new(move |act, _, cx| {
+                let _ = shell_weak.update(cx, |this, cx| {
+                    this.handle_toast_action(act, cx);
+                });
+            });
+            cx.new(|_| ToastOverlayView::new(5, theme, Some(on_action)))
+        };
         let sponsor_show_segments =
             setting_off_disabled(init.db.setting_get(SETTING_SHOW_SEGMENTS).ok().flatten());
         let confirm_unsaved = ui_confirm_unsaved_enabled(
@@ -949,12 +1175,44 @@ impl ShellView {
             && !setup_deps_shown_enabled(
                 init.db.setting_get(SETTING_SETUP_DEPS_SHOWN).ok().flatten(),
             );
-        let (db_schema_version, db_error) = match init.db.schema_version() {
-            Ok(v) => (Some(v), None),
-            Err(e) => (None, Some(e.to_string())),
+        let shortcuts_enabled = crate::logic::shortcuts::shortcuts_enabled(
+            init.db
+                .setting_get(crate::logic::shortcuts::SETTING_UI_SHORTCUTS)
+                .ok()
+                .flatten()
+                .as_deref(),
+        );
+        let navigate_on_play = crate::logic::feed::player_navigate_on_play(
+            init.db
+                .setting_get(crate::logic::feed::SETTING_PLAYER_NAVIGATE_ON_PLAY)
+                .ok()
+                .flatten()
+                .as_deref(),
+        );
+        let custom_quality_format = crate::logic::format::resolve_saved_custom_quality(
+            init.db
+                .setting_get(yt::SETTING_QUALITY_CUSTOM_FORMAT)
+                .ok()
+                .flatten()
+                .as_deref(),
+            init.db
+                .setting_get(yt::SETTING_QUALITY_FORMAT)
+                .ok()
+                .flatten()
+                .as_deref(),
+        );
+        let (db_schema_version, db_error, tz_offset_minutes) = match init.db.startup_meta() {
+            Ok(meta) => (
+                Some(meta.schema_version),
+                None,
+                meta.local_tz_offset_minutes,
+            ),
+            Err(e) => (None, Some(e.to_string()), 0),
         };
         let isolated_perf = init.paths.isolated_perf;
-        let tz_offset_minutes = init.db.local_tz_offset_minutes().unwrap_or(0);
+
+        // 独立ルート描画のツールチップへ起動時 UI フォントを同期する
+        cx.set_global(UiFontGlobal(init.initial_ui_font));
 
         // 起動時に保留されていた deep link をドレインする
         let drained_urls = init.pending_urls.drain();
@@ -982,8 +1240,11 @@ impl ShellView {
             _notifier: init.notifier,
             monitor_provider: init.monitor_provider,
             image_cache: init.image_cache,
+            thumb_decoder: make_thumbnail_decoder(cx),
+            thumb_notify_task: None,
             thumbs: ThumbnailTracker::new(),
             protected_thumb_scope: None,
+            protected_thumb_scope_key: None,
             active_tab: NavTab::Play,
             theme_mode: init.initial_theme,
             theme,
@@ -993,6 +1254,7 @@ impl ShellView {
             first_frame_logged: false,
             setup_open,
             setup_focus: cx.focus_handle(),
+            setup_modal_focus_index: 0,
             deps_list: Vec::new(),
             deps_loading: false,
             deps_req: 0,
@@ -1047,13 +1309,31 @@ impl ShellView {
             fav_in_flight: HashSet::new(),
             watch_later_in_flight: HashSet::new(),
             live_wait_in_flight: HashSet::new(),
-            shortcuts_enabled: false,
-            shortcuts_event_seen: false,
+            shortcuts_enabled,
             shortcuts_req: 0,
             shortcut_selected: None,
             _keystroke_sub,
-            feed: FeedPageState::new(feed_sub_input, feed_new_cat_input),
-            search: SearchPageState::new(search_query_input),
+            _window_activation_sub,
+            _escape_intercept_sub,
+            autoscroll,
+            main_scroll_handle: ScrollHandle::new(),
+            main_scrollbar: cx.new(|_| VerticalScrollbarView::new()),
+            main_pane: cx.new(|_| ScrollablePane::new()),
+            queue_items_scroll_handle: ScrollHandle::new(),
+            queue_items_scrollbar: cx.new(|_| VerticalScrollbarView::new()),
+            queue_items_pane: cx.new(|_| ScrollablePane::new()),
+            queue_waits_scroll_handle: ScrollHandle::new(),
+            queue_waits_scrollbar: cx.new(|_| VerticalScrollbarView::new()),
+            queue_waits_pane: cx.new(|_| ScrollablePane::new()),
+            queue_bookmarks_scroll_handle: ScrollHandle::new(),
+            queue_bookmarks_scrollbar: cx.new(|_| VerticalScrollbarView::new()),
+            queue_bookmarks_pane: cx.new(|_| ScrollablePane::new()),
+            feed: {
+                let mut f = FeedPageState::new(feed_sub_input, feed_new_cat_input, cx);
+                f.sync_tz_offset_minutes(tz_offset_minutes);
+                f
+            },
+            search: SearchPageState::new(search_query_input, cx),
             library: LibraryPageState::new(
                 library_history_search_input,
                 library_cross_search_input,
@@ -1061,15 +1341,21 @@ impl ShellView {
                 library_playlist_import_url_input,
                 library_playlist_import_name_input,
                 library_playlist_rename_input,
+                cx,
             ),
             settings: settings_page,
             settings_leave_target: None,
             settings_ops_confirm: None,
             settings_leave_modal_focus: cx.focus_handle(),
             settings_leave_modal_focus_state: UnsavedLeaveModalFocusState::default(),
+            settings_leave_modal_focus_index: 0,
+            settings_ops_confirm_focus_index: 0,
             app_update: UpdateState::default(),
             update_modal_focus: cx.focus_handle(),
             update_modal_focus_state: UpdateModalFocusState::default(),
+            update_modal_focus_index: 0,
+            modal_prev_focus: None,
+            mouse_down_prev_focus: None,
             confirm_unsaved,
             ui_theme_req: 0,
             ui_density_req: 0,
@@ -1077,96 +1363,88 @@ impl ShellView {
             ui_lang_req: 0,
             confirm_unsaved_req: 0,
             sponsor_show_segments_req: 0,
-            navigate_on_play: true,
-            navigate_on_play_event_seen: false,
+            navigate_on_play,
             navigate_on_play_req: 0,
-            custom_quality_format: None,
-            custom_quality_event_seen: false,
+            custom_quality_format,
             custom_quality_req: 0,
             m6_bench: init_m6_bench_state(isolated_perf),
-            toasts: ToastQueue::new(5),
+            ui_frame_perf: UiFramePerfGuard::from_env(),
+            toast_overlay,
             notice_history: NoticeHistoryStore::default(),
         };
 
         for state in initial_players {
-            view.upsert_player_state(state, cx);
+            let _ = view.upsert_player_state(state, cx);
         }
 
         for item in drained_urls {
             view.handle_open_url_item(item, cx);
         }
 
-        // 起動直後にキュー・ブックマーク・ライブ待機を復元し、yt-dlp / SetupWizard を初期化する
-        view.init_queue(cx);
-        view.refresh_bookmarks(cx);
-        view.refresh_live_waits(cx);
-        view.refresh_ytdlp_status(cx);
-        view.updater_check_at_startup(cx);
+        // 起動直後にキュー・ブックマーク・ライブ待機を単一タスクで一括復元する（GPUI-OPT-02）
+        view.hydrate_startup_state(cx);
         if view.setup_open {
-            window.focus(&view.setup_focus);
+            window.focus(&view.setup_focus, cx);
             view.refresh_deps_status(cx);
         }
+        // yt-dlp 状態確認と自動更新チェックは初回描画完了後へ後送りする（GPUI-OPT-02）
+        {
+            let weak_for_post_frame = cx.weak_entity();
+            window.on_next_frame(move |_, cx| {
+                let _ = weak_for_post_frame.update(cx, |view, cx| {
+                    view.refresh_ytdlp_status(cx);
+                    view.updater_check_at_startup(cx);
+                });
+            });
+        }
 
-        // イベントバス購読（イベント到着時のみ起床するためアイドル起床 M5 == 0.0）
+        // イベントバス購読（初回 recv 後に try_recv で最大 64 件一括ドレインし、
+        // 1 回の this.update と末尾の 1 回 cx.notify() に集約する、GPUI-OPT-13 第 1 段）
+        const EVENT_BATCH_MAX: usize = 64;
         let mut rx = init.event_rx;
         cx.spawn_in(window, async move |this, cx| loop {
             match rx.recv().await {
-                Ok((event, payload)) => {
+                Ok(first) => {
+                    let mut batch = Vec::with_capacity(8);
+                    batch.push(first);
+                    let mut lagged_skipped: Option<u64> = None;
+                    let mut closed = false;
+                    while batch.len() < EVENT_BATCH_MAX {
+                        match rx.try_recv() {
+                            Ok(item) => batch.push(item),
+                            Err(broadcast::error::TryRecvError::Empty) => break,
+                            Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                                lagged_skipped =
+                                    Some(lagged_skipped.unwrap_or(0).saturating_add(skipped));
+                                break;
+                            }
+                            Err(broadcast::error::TryRecvError::Closed) => {
+                                closed = true;
+                                break;
+                            }
+                        }
+                    }
+                    let coalesced = events::coalesce_event_batch(batch);
                     let _ = this.update(cx, |view, cx| {
-                        view.handle_core_event(&event, payload, cx);
+                        let mut needs_notify = false;
+                        for ev in coalesced {
+                            needs_notify |= view.handle_core_event(&ev, cx);
+                        }
+                        if let Some(skipped) = lagged_skipped {
+                            view.resync_after_event_bus_lag(skipped, cx);
+                            needs_notify = true;
+                        }
+                        if needs_notify {
+                            cx.notify();
+                        }
                     });
+                    if closed {
+                        break;
+                    }
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    tracing::warn!(
-                        skipped,
-                        "UI イベント購読が遅延したため一部イベントをスキップしました"
-                    );
                     let _ = this.update(cx, |view, cx| {
-                        let live = view.players.list();
-                        let live_ids: HashSet<u32> =
-                            live.iter().map(|state| state.instance_id).collect();
-                        view.cards.retain(|id, _| live_ids.contains(id));
-                        view.format_overrides.retain(|id| live_ids.contains(id));
-                        view.sponsor_segments.retain(|id, _| live_ids.contains(id));
-                        view.prune_chat_panels_for_live_instances(&live);
-                        view.ab_store.retain_instances(&live_ids);
-                        let q_fx = view.queue_store.retain_live_instances(&live_ids);
-                        view.apply_queue_effects(q_fx, cx);
-                        for state in live {
-                            view.upsert_player_state(state, cx);
-                        }
-                        view.refresh_resume_hint_now(cx);
-                        view.refresh_live_waits(cx);
-                        view.refresh_bookmarks(cx);
-                        view.refresh_shortcuts(cx);
-                        view.refresh_navigate_on_play(cx);
-                        view.refresh_custom_quality_format(cx);
-                        view.refresh_display_settings_after_lag(cx);
-                        view.refresh_ytdlp_status(cx);
-                        if view.active_tab == NavTab::Settings || !view.deps_list.is_empty() {
-                            view.refresh_deps_status(cx);
-                        }
-                        view.prune_shortcut_selection();
-                        let close_stale_menu = matches!(
-                            view.context_menu.target(),
-                            Some(target)
-                                if matches!(
-                                    target.source,
-                                    ContextMenuSource::RelatedPanel { instance_id }
-                                        if !view.cards.contains_key(&instance_id)
-                                )
-                        );
-                        if close_stale_menu {
-                            view.close_video_context_menu(cx);
-                        }
-                        view.close_play_dropdown_if_instance_missing(cx);
-                        view.refresh_all_open_related_video_actions(cx);
-                        if view.active_tab == NavTab::Feed {
-                            view.feed_refresh_all(cx);
-                        }
-                        if view.active_tab == NavTab::Library {
-                            view.library_refresh_all(cx);
-                        }
+                        view.resync_after_event_bus_lag(skipped, cx);
                         cx.notify();
                     });
                 }
@@ -1174,12 +1452,6 @@ impl ShellView {
             }
         })
         .detach();
-
-        // イベント購読登録後に ui.shortcuts・player.navigate_on_play を非同期初期読込する
-        // （遅延読込による settings://changed 上書き防止付き）
-        view.init_shortcuts(cx);
-        view.init_navigate_on_play(cx);
-        view.init_custom_quality_format(cx);
 
         // M6 計測時のタイムアウト安全弁（isolated_perf かつ YB_PERF_M6_ITEMS 指定時のみ）
         if let Some(m6) = &view.m6_bench {
@@ -1203,6 +1475,400 @@ impl ShellView {
         view
     }
 
+    /// `RecvError::Lagged` / `TryRecvError::Lagged` 遭遇時の全状態再同期ハンドラ。
+    fn resync_after_event_bus_lag(&mut self, skipped: u64, cx: &mut Context<Self>) {
+        tracing::warn!(
+            skipped,
+            "UI イベント購読が遅延したため一部イベントをスキップしました"
+        );
+        let live = self.players.list();
+        let live_ids: HashSet<u32> = live.iter().map(|state| state.instance_id).collect();
+        self.cards.retain(|id, _| live_ids.contains(id));
+        self.format_overrides.retain(|id| live_ids.contains(id));
+        self.sponsor_segments.retain(|id, _| live_ids.contains(id));
+        self.prune_chat_panels_for_live_instances(&live, cx);
+        self.ab_store.retain_instances(&live_ids);
+        let q_fx = self.queue_store.retain_live_instances(&live_ids);
+        self.apply_queue_effects(q_fx, cx);
+        for state in live {
+            let _ = self.upsert_player_state(state, cx);
+        }
+        self.refresh_resume_hint_now(cx);
+        self.refresh_live_waits(cx);
+        self.refresh_bookmarks(cx);
+        self.refresh_shortcuts(cx);
+        self.refresh_navigate_on_play(cx);
+        self.refresh_custom_quality_format(cx);
+        self.refresh_display_settings_after_lag(cx);
+        self.refresh_ytdlp_status(cx);
+        if self.active_tab == NavTab::Settings || !self.deps_list.is_empty() {
+            self.refresh_deps_status(cx);
+        }
+        self.prune_shortcut_selection();
+        let close_stale_menu = matches!(
+            self.context_menu.target(),
+            Some(target)
+                if matches!(
+                    target.source,
+                    ContextMenuSource::RelatedPanel { instance_id }
+                        if !self.cards.contains_key(&instance_id)
+                )
+        );
+        if close_stale_menu {
+            self.close_video_context_menu(cx);
+        }
+        self.close_play_dropdown_if_instance_missing(cx);
+        self.refresh_all_open_related_video_actions(cx);
+        if self.active_tab == NavTab::Feed {
+            self.feed_refresh_all(cx);
+        }
+        if self.active_tab == NavTab::Library {
+            self.library_refresh_all(cx);
+        }
+    }
+
+    /// `YB_PERF_UI_FRAMES=1` 有効時、ベンチマーク区切り等で UI フレーム集計を明示フラッシュする。
+    pub(super) fn flush_ui_frame_perf(&self, reason: &'static str) {
+        if let Some(perf) = &self.ui_frame_perf {
+            if let Ok(mut tracker) = perf.tracker.try_borrow_mut() {
+                tracker.flush(reason);
+            }
+        }
+    }
+
+    /// いずれかのスクロールバーがドラッグ中であるか返す（排他不変条件 F-06 用）。
+    pub(super) fn any_scrollbar_dragging(&self, cx: &gpui::App) -> bool {
+        let fixed = [
+            &self.feed.list_scrollbar,
+            &self.feed.channels_scrollbar,
+            &self.search.list_scrollbar,
+            &self.library.history_scrollbar,
+            &self.library.favorites_scrollbar,
+            &self.library.watch_later_scrollbar,
+            &self.library.search_scrollbar,
+            &self.library.playlist_items_scrollbar,
+            &self.library.playlists_list_scrollbar,
+            &self.library.stats_scrollbar,
+            &self.settings.sections_scrollbar,
+            &self.main_scrollbar,
+            &self.queue_items_scrollbar,
+            &self.queue_waits_scrollbar,
+            &self.queue_bookmarks_scrollbar,
+        ];
+        if fixed.iter().any(|sb| sb.read(cx).is_dragging()) {
+            return true;
+        }
+        if self.cards.values().any(|card| {
+            card.related
+                .scrollbar
+                .as_ref()
+                .is_some_and(|sb| sb.read(cx).is_dragging())
+        }) {
+            return true;
+        }
+        self.chat_panels
+            .values()
+            .any(|panel| panel.scrollbar.read(cx).is_dragging())
+    }
+
+    /// 中ボタンオートスクロールを強制解除し、解除が発生した場合に `true` を返す。
+    pub(super) fn cancel_autoscroll(&self, cx: &mut gpui::App) -> bool {
+        self.autoscroll.update(cx, |a, cx| {
+            if a.cancel() {
+                cx.notify();
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    /// 指定スロット向けのオートスクロール・スクロールバー事前フック付きバインディングを生成する。
+    pub(super) fn autoscroll_bind(
+        &self,
+        target_key: ScrollTargetKey,
+        cx: &Context<Self>,
+    ) -> AutoScrollBind {
+        let entity_drag = cx.entity().clone();
+        let entity_block = cx.entity().clone();
+        let entity_interact = cx.entity().clone();
+        AutoScrollBind {
+            controller: self.autoscroll.clone(),
+            target_key,
+            is_any_scrollbar_dragging: Rc::new(move |cx| {
+                entity_drag.read(cx).any_scrollbar_dragging(cx)
+            }),
+            is_blocked: Some(Rc::new(move |cx| entity_block.read(cx).is_modal_blocking())),
+            on_before_interact: Some(Rc::new(move |window, cx| {
+                entity_interact.update(cx, |this, cx| {
+                    this.dismiss_transient_overlays_for_scroll(window, cx);
+                });
+            })),
+            pane: None,
+            scrollbar: None,
+        }
+    }
+
+    /// モーダル（Setup / Update / Settings 確認）が開いているか返す。
+    pub(super) fn is_modal_blocking(&self) -> bool {
+        self.setup_open || self.is_update_modal_open() || self.is_settings_modal_open()
+    }
+
+    /// スクロールバー左押下・中ボタン開始時に外クリック相当のフォーカス解除・IME 消去・非モーダル閉鎖を行う。
+    pub(super) fn dismiss_transient_overlays_for_scroll(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_modal_blocking() {
+            return;
+        }
+        self.mouse_down_prev_focus = None;
+        window.blur(cx);
+        self.clear_all_text_input_marked_text(cx);
+        self.close_video_context_menu(cx);
+        self.close_feed_dropdown(cx);
+        self.close_play_dropdown(cx);
+    }
+
+    /// モーダル・ドロップダウン・動画コンテキストメニューのいずれかが開いているか返す。
+    fn has_blocking_overlay_open(&self) -> bool {
+        self.is_modal_blocking()
+            || self.context_menu.target().is_some()
+            || self.play_dropdown.is_some()
+            || self.feed.dropdown.is_some()
+    }
+
+    /// 指定スクロール対象スロットが現在のフレームで実際にツリーへマウントされているか返す。
+    ///
+    /// GPUI の `ScrollHandle` は要素がアンマウントされても最後の `bounds` / `max_offset` を保持し続けるため、
+    /// 非表示・空化・タブ切替・レイアウトモード切替でアンマウントされた瞬間に孤立セッションおよび
+    /// 残留ドラッグ／ホバー状態を強制解除するために使用する。
+    fn is_autoscroll_target_mounted(&self, key: ScrollTargetKey, fixed_scroll: bool) -> bool {
+        match key {
+            ScrollTargetKey::MainScroll => !fixed_scroll,
+            ScrollTargetKey::FeedList => {
+                self.active_tab == NavTab::Feed
+                    && !self.feed.items.is_empty()
+                    && !self.feed.display_rows.is_empty()
+            }
+            ScrollTargetKey::FeedChannels => {
+                self.active_tab == NavTab::Feed && !self.feed.visible_channel_indices().is_empty()
+            }
+            ScrollTargetKey::SearchList => {
+                self.active_tab == NavTab::Search
+                    && !self.search.session.pagination.results.is_empty()
+            }
+            ScrollTargetKey::LibraryHistory => {
+                self.active_tab == NavTab::Library
+                    && self.library.session.active_tab == LibraryTab::History
+                    && !self.library.session.history.is_empty()
+            }
+            ScrollTargetKey::LibraryFavorites => {
+                self.active_tab == NavTab::Library
+                    && self.library.session.active_tab == LibraryTab::Favorites
+                    && !self.library.session.favorites.is_empty()
+            }
+            ScrollTargetKey::LibraryWatchLater => {
+                self.active_tab == NavTab::Library
+                    && self.library.session.active_tab == LibraryTab::WatchLater
+                    && !self.library.session.watch_later.is_empty()
+            }
+            ScrollTargetKey::LibrarySearch => {
+                self.active_tab == NavTab::Library
+                    && self.library.session.active_tab == LibraryTab::Search
+                    && !self.library.session.search_items.is_empty()
+            }
+            ScrollTargetKey::LibraryPlaylistItems => {
+                self.active_tab == NavTab::Library
+                    && self.library.session.active_tab == LibraryTab::Playlists
+                    && self.library.session.playlist.selected_id.is_some_and(|id| {
+                        self.library
+                            .session
+                            .video_actions
+                            .playlists
+                            .iter()
+                            .any(|p| p.id == id)
+                    })
+                    && !self.library.session.playlist.items.is_empty()
+            }
+            ScrollTargetKey::LibraryPlaylists => {
+                self.active_tab == NavTab::Library
+                    && self.library.session.active_tab == LibraryTab::Playlists
+                    && !self.library.session.video_actions.playlists.is_empty()
+            }
+            ScrollTargetKey::LibraryStats => {
+                self.active_tab == NavTab::Library
+                    && self.library.session.active_tab == LibraryTab::Stats
+                    && self
+                        .library
+                        .session
+                        .stats
+                        .as_ref()
+                        .is_some_and(|s| s.entry_count > 0)
+            }
+            ScrollTargetKey::SettingsBody => self.active_tab == NavTab::Settings,
+            ScrollTargetKey::RelatedPanel(inst) => {
+                self.active_tab == NavTab::Play
+                    && u32::try_from(inst)
+                        .ok()
+                        .and_then(|id| self.cards.get(&id))
+                        .is_some_and(|c| {
+                            c.related.open && !c.related.loading && !c.related.items.is_empty()
+                        })
+            }
+            ScrollTargetKey::EmbeddedChat(inst) => {
+                self.active_tab == NavTab::Play
+                    && self
+                        .cards
+                        .get(&inst)
+                        .is_some_and(|c| self.is_chat_panel_open(inst, &c.state.video_id))
+            }
+            ScrollTargetKey::QueueItems => {
+                self.queue_store.panel_open
+                    && self.queue_store.panel_side_tab.is_none()
+                    && self.selected_queue_has_items()
+            }
+            ScrollTargetKey::QueueWaits => {
+                self.queue_store.panel_open
+                    && self.queue_store.panel_side_tab == Some(QueuePanelSideTab::Waits)
+                    && !self.live_waits.is_empty()
+            }
+            ScrollTargetKey::QueueBookmarks => {
+                self.queue_store.panel_open
+                    && self.queue_store.panel_side_tab == Some(QueuePanelSideTab::Bookmarks)
+                    && !self.bookmarks.is_empty()
+            }
+            ScrollTargetKey::ChatPopup => false,
+        }
+    }
+
+    /// 現在フレームでアンマウントされている全スクロールバーのドラッグ／ホバー残留状態を解除する。
+    ///
+    /// アンマウントされた `vertical_scrollbar_overlay` はウィンドウ `MouseMoveEvent` / `MouseUpEvent`
+    /// リスナーを登録できなくなるため、ドラッグ中にタブ切替や一覧空化が起きると `is_dragging()` が
+    /// 残留して全ペインの中ボタンオートスクロールやチャット自動追従を阻害するのを防ぐ。
+    fn reset_unmounted_scrollbars(&self, fixed_scroll: bool, cx: &mut gpui::App) {
+        let fixed = [
+            (ScrollTargetKey::MainScroll, &self.main_scrollbar),
+            (ScrollTargetKey::FeedList, &self.feed.list_scrollbar),
+            (ScrollTargetKey::FeedChannels, &self.feed.channels_scrollbar),
+            (ScrollTargetKey::SearchList, &self.search.list_scrollbar),
+            (
+                ScrollTargetKey::LibraryHistory,
+                &self.library.history_scrollbar,
+            ),
+            (
+                ScrollTargetKey::LibraryFavorites,
+                &self.library.favorites_scrollbar,
+            ),
+            (
+                ScrollTargetKey::LibraryWatchLater,
+                &self.library.watch_later_scrollbar,
+            ),
+            (
+                ScrollTargetKey::LibrarySearch,
+                &self.library.search_scrollbar,
+            ),
+            (
+                ScrollTargetKey::LibraryPlaylistItems,
+                &self.library.playlist_items_scrollbar,
+            ),
+            (
+                ScrollTargetKey::LibraryPlaylists,
+                &self.library.playlists_list_scrollbar,
+            ),
+            (ScrollTargetKey::LibraryStats, &self.library.stats_scrollbar),
+            (
+                ScrollTargetKey::SettingsBody,
+                &self.settings.sections_scrollbar,
+            ),
+            (ScrollTargetKey::QueueItems, &self.queue_items_scrollbar),
+            (ScrollTargetKey::QueueWaits, &self.queue_waits_scrollbar),
+            (
+                ScrollTargetKey::QueueBookmarks,
+                &self.queue_bookmarks_scrollbar,
+            ),
+        ];
+        for (key, sb) in fixed {
+            let active = {
+                let s = sb.read(cx);
+                s.is_dragging() || s.is_hovered()
+            };
+            if active && !self.is_autoscroll_target_mounted(key, fixed_scroll) {
+                sb.update(cx, |s, cx| {
+                    s.reset_interaction(cx);
+                });
+            }
+        }
+        for (&inst, card) in &self.cards {
+            if let Some(sb) = &card.related.scrollbar {
+                let active = {
+                    let s = sb.read(cx);
+                    s.is_dragging() || s.is_hovered()
+                };
+                if active
+                    && !self.is_autoscroll_target_mounted(
+                        ScrollTargetKey::RelatedPanel(u64::from(inst)),
+                        fixed_scroll,
+                    )
+                {
+                    sb.update(cx, |s, cx| {
+                        s.reset_interaction(cx);
+                    });
+                }
+            }
+        }
+        for (&inst, panel) in &self.chat_panels {
+            let active = {
+                let s = panel.scrollbar.read(cx);
+                s.is_dragging() || s.is_hovered()
+            };
+            if active
+                && !self
+                    .is_autoscroll_target_mounted(ScrollTargetKey::EmbeddedChat(inst), fixed_scroll)
+            {
+                panel.scrollbar.update(cx, |s, cx| {
+                    s.reset_interaction(cx);
+                });
+            }
+        }
+    }
+
+    /// 保持している全スクロールバーのドラッグ状態を強制解除し、解除が発生した場合に `true` を返す。
+    pub(super) fn cancel_all_scrollbar_drags(&self, cx: &mut gpui::App) -> bool {
+        let mut changed = false;
+        let fixed = [
+            &self.feed.list_scrollbar,
+            &self.feed.channels_scrollbar,
+            &self.search.list_scrollbar,
+            &self.library.history_scrollbar,
+            &self.library.favorites_scrollbar,
+            &self.library.watch_later_scrollbar,
+            &self.library.search_scrollbar,
+            &self.library.playlist_items_scrollbar,
+            &self.library.playlists_list_scrollbar,
+            &self.library.stats_scrollbar,
+            &self.settings.sections_scrollbar,
+            &self.main_scrollbar,
+            &self.queue_items_scrollbar,
+            &self.queue_waits_scrollbar,
+            &self.queue_bookmarks_scrollbar,
+        ];
+        for sb in fixed {
+            changed |= sb.update(cx, |s, cx| s.cancel_drag(cx));
+        }
+        for card in self.cards.values() {
+            if let Some(sb) = &card.related.scrollbar {
+                changed |= sb.update(cx, |s, cx| s.cancel_drag(cx));
+            }
+        }
+        for panel in self.chat_panels.values() {
+            changed |= panel.scrollbar.update(cx, |s, cx| s.cancel_drag(cx));
+        }
+        changed
+    }
+
     /// 仮想リスト可視範囲のサムネイル URL 群を `ImageCache` の保護集合へ同期する。
     ///
     /// 前フレームと同一スコープであれば `ImageCache` 内部 `Mutex` を一切取得せず即座に戻る。
@@ -1219,11 +1885,32 @@ impl ShellView {
             .collect();
         self.image_cache.set_protected_keys(keys);
         self.protected_thumb_scope = Some(scope);
+        self.protected_thumb_scope_key = None;
+    }
+
+    /// 世代＋可視範囲キーで先行ガードし、変化時のみ `build_urls` を評価して保護集合を更新する。
+    ///
+    /// 定常フレームでは URL 文字列配列の構築自体を完全にスキップし、`ImageCache` ロックも取得しない。
+    fn sync_protected_thumbnail_keys_scoped(
+        &mut self,
+        key: ProtectedThumbScopeKey,
+        build_urls: impl FnOnce(&Self) -> Vec<String>,
+    ) {
+        if self.protected_thumb_scope_key.as_ref() == Some(&key) {
+            return;
+        }
+        let urls = build_urls(self);
+        let keys: HashSet<String> = urls.into_iter().filter(|url| !url.is_empty()).collect();
+        self.image_cache.set_protected_keys(keys);
+        self.protected_thumb_scope_key = Some(key);
+        self.protected_thumb_scope = None;
     }
 
     /// サムネイル保護集合を解除する（既に未保護であれば `ImageCache` ロックを行わない）。
     fn clear_protected_thumbnail_keys(&mut self) {
-        if self.protected_thumb_scope.take().is_some() {
+        let had_scope = self.protected_thumb_scope.take().is_some();
+        let had_key = self.protected_thumb_scope_key.take().is_some();
+        if had_scope || had_key {
             self.image_cache.set_protected_keys(HashSet::new());
         }
     }
@@ -1252,6 +1939,18 @@ impl ShellView {
         self.search.sync_theme(theme, cx);
         self.library.sync_theme(theme, cx);
         self.settings.sync_theme(theme, cx);
+        self.toast_overlay.update(cx, |v, cx| {
+            v.set_theme(theme, cx);
+        });
+        let lang = self.lang;
+        let tz = self.tz_offset_minutes;
+        for panel in self.chat_panels.values() {
+            panel.view.update(cx, |v, cx| {
+                if v.sync_prefs(theme, lang, tz) {
+                    cx.notify();
+                }
+            });
+        }
         let show = self.sponsor_show_segments;
         for entry in self.cards.values() {
             let pos = entry.state.position;
@@ -1270,6 +1969,7 @@ impl ShellView {
 
     pub(crate) fn apply_ui_font(&mut self, font: UiFontFamily, cx: &mut Context<Self>) {
         self.ui_font = font;
+        cx.set_global(UiFontGlobal(font));
         cx.notify();
     }
 
@@ -1294,6 +1994,15 @@ impl ShellView {
         self.search.sync_theme_and_lang(self.theme, lang, cx);
         self.library.sync_theme_and_lang(self.theme, lang, cx);
         self.settings.sync_theme_and_lang(self.theme, lang, cx);
+        let theme = self.theme;
+        let tz = self.tz_offset_minutes;
+        for panel in self.chat_panels.values() {
+            panel.view.update(cx, |v, cx| {
+                if v.sync_prefs(theme, lang, tz) {
+                    cx.notify();
+                }
+            });
+        }
         for entry in self.cards.values() {
             entry.seek_bar.update(cx, |sb, cx| {
                 sb.set_lang(lang, cx);
@@ -1335,33 +2044,28 @@ impl ShellView {
     ) {
         let msg_shared: SharedString = message.into();
         let action_label_for_history = action_label.as_ref().map(|s| s.to_string());
-        let id = self
-            .toasts
-            .push_with_action(msg_shared.clone(), kind, action_label, action);
+        let id = self.toast_overlay.update(cx, |overlay, cx| {
+            overlay.push_with_action(msg_shared.clone(), kind, action_label, action, duration, cx)
+        });
         self.notice_history.push(NoticeHistoryEntry {
             id,
             msg: msg_shared.to_string(),
             at_epoch_ms: now_epoch_ms(),
             action_label: action_label_for_history,
         });
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(duration).await;
-            let _ = this.update(cx, |view, cx| {
-                if view.toasts.dismiss(id) {
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-        cx.notify();
+        if self.active_tab == NavTab::Settings {
+            cx.notify();
+        }
     }
 
-    fn handle_toast_action(&mut self, id: u64, action: ToastAction, cx: &mut Context<Self>) {
-        self.toasts.dismiss(id);
+    fn handle_toast_action(&mut self, action: ToastAction, cx: &mut Context<Self>) {
         match action {
             ToastAction::OpenDeps => {
-                // 既存の節検索フィルタで依存・診断節が隠れないよう解除してから遷移する（FR-95）
+                // 既存の節検索フィルタ・カテゴリ絞り込みで依存・診断節が隠れないよう解除してから遷移する（FR-95）
                 self.settings.filter_query.clear();
+                self.settings.active_category = None;
+                self.settings.sections_scroll_handle = gpui::ScrollHandle::new();
+                self.cancel_autoscroll(cx);
                 self.settings
                     .filter_input
                     .update(cx, |i, cx| i.set_text("", cx));
@@ -1406,12 +2110,18 @@ impl ShellView {
     // =========================================================================
 
     fn dismiss_setup_wizard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.setup_open {
+            return;
+        }
         self.setup_open = false;
+        self.setup_modal_focus_index = 0;
         if self.is_update_modal_open() {
             self.update_modal_focus_state.clear();
-            window.focus(&self.update_modal_focus);
+            self.update_modal_focus_index = 0;
+            window.focus(&self.update_modal_focus, cx);
         } else {
-            window.blur();
+            window.blur(cx);
+            self.restore_modal_prev_focus_after_blur(window, cx);
         }
         if let Err(e) = self.db.setting_set(SETTING_SETUP_DEPS_SHOWN, "on") {
             tracing::warn!(error = %e, "setup.deps_shown の保存に失敗");
@@ -1536,11 +2246,18 @@ impl ShellView {
     // 描画ヘルパ
     // =========================================================================
 
-    fn render_nav_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_nav_bar(&self, vp_w: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         let lang = self.lang;
+        let compact = nav_bar_is_compact(vp_w);
+        let item_gap = if compact { px(4.0) } else { px(6.0) };
 
-        let mut nav_items = div().flex().items_center().gap_4().flex_shrink_0();
+        let mut nav_items = div()
+            .flex()
+            .items_center()
+            .min_w_0()
+            .when(compact, |el| el.gap_2p5())
+            .when(!compact, |el| el.gap_4().flex_shrink_0());
         for tab in NavTab::ALL {
             let active = self.active_tab == tab;
             let label = t(lang, tab.label_key()).to_string();
@@ -1563,10 +2280,9 @@ impl ShellView {
                     .group(group_name)
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(item_gap)
                     .text_sm()
                     .whitespace_nowrap()
-                    .cursor_pointer()
                     .text_color(if active {
                         theme.nav_active_fg
                     } else {
@@ -1574,6 +2290,7 @@ impl ShellView {
                     })
                     .when(active, |el| el.font_weight(gpui::FontWeight::SEMIBOLD))
                     .when(!active, |el| el.hover(move |s| s.text_color(theme.fg)))
+                    .active(move |s| s.opacity(0.75))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.request_switch_tab(tab, window, cx);
                     }))
@@ -1606,11 +2323,10 @@ impl ShellView {
             .group("nav-tab-queue")
             .flex()
             .items_center()
-            .gap(px(6.0))
+            .gap(item_gap)
             .text_sm()
             .whitespace_nowrap()
             .flex_shrink_0()
-            .cursor_pointer()
             .text_color(if queue_open {
                 theme.nav_active_fg
             } else {
@@ -1618,6 +2334,7 @@ impl ShellView {
             })
             .when(queue_open, |el| el.font_weight(gpui::FontWeight::SEMIBOLD))
             .when(!queue_open, |el| el.hover(move |s| s.text_color(theme.fg)))
+            .active(move |s| s.opacity(0.75))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.toggle_queue_panel(cx);
                 cx.notify();
@@ -1627,7 +2344,8 @@ impl ShellView {
 
         div()
             .w_full()
-            .px_6()
+            .when(compact, |el| el.px_3().gap_2())
+            .when(!compact, |el| el.px_6().gap_4())
             .py_3()
             .bg(theme.bg_panel)
             .border_b_1()
@@ -1635,7 +2353,6 @@ impl ShellView {
             .flex()
             .items_center()
             .justify_between()
-            .gap_4()
             .child(nav_items)
             .child(queue_btn)
     }
@@ -1715,8 +2432,20 @@ impl ShellView {
     }
 }
 
+/// 上部ナビバーを狭幅コンパクト配置へ切り替えるビューポート幅閾値（px）。
+///
+/// 最小幅 `600px` で英語 5 タブ＋`Queue (999)`＋3 フォントすべてを 1 行へ収めるため、
+/// `720px` 未満で外側パディングと項目間隔を詰める。
+pub(crate) const NAV_BAR_COMPACT_BREAKPOINT_PX: f32 = 720.0;
+
+/// 上部ナビバーを狭幅コンパクト配置で描画すべきか判定する。
+pub(crate) fn nav_bar_is_compact(viewport_width: f32) -> bool {
+    viewport_width < NAV_BAR_COMPACT_BREAKPOINT_PX
+}
+
 impl Render for ShellView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ui_frame_start = self.ui_frame_perf.as_ref().map(|_| Instant::now());
         if !self.first_frame_logged {
             self.first_frame_logged = true;
             ytb_core::util::perf::log_startup_phase(
@@ -1747,16 +2476,25 @@ impl Render for ShellView {
             || self.active_tab == NavTab::Library
             || self.active_tab == NavTab::Settings;
 
+        // モーダル・ドロップダウン・コンテキストメニュー表示時、または対象ペインがアンマウントされた場合は即解除する
+        if self.has_blocking_overlay_open()
+            || self
+                .autoscroll
+                .read(cx)
+                .active_target()
+                .is_some_and(|key| !self.is_autoscroll_target_mounted(key, fixed_scroll))
+        {
+            self.cancel_autoscroll(cx);
+        }
+        self.reset_unmounted_scrollbars(fixed_scroll, cx);
+
         let body = match self.active_tab {
-            NavTab::Play => self.render_play_tab(cx).into_any_element(),
+            NavTab::Play => self.render_play_tab(vp_w, cx).into_any_element(),
             NavTab::Feed => self.render_feed_tab(vp_w, vp_h, cx).into_any_element(),
             NavTab::Search => self.render_search_tab(vp_w, cx).into_any_element(),
             NavTab::Library => self.render_library_tab(vp_w, cx).into_any_element(),
-            NavTab::Settings => self.render_settings_tab(cx).into_any_element(),
+            NavTab::Settings => self.render_settings_tab(vp_w, cx).into_any_element(),
         };
-
-        let toast_dismiss_entity = cx.entity().clone();
-        let toast_action_entity = cx.entity().clone();
 
         let main_scroll = if fixed_scroll {
             div()
@@ -1767,15 +2505,29 @@ impl Render for ShellView {
                 .overflow_hidden()
                 .p(px(metrics.row_pad_y + 4.0))
                 .child(body)
+                .into_any_element()
         } else {
-            div()
+            let main_source = ScrollbarSource::Scroll(self.main_scroll_handle.clone());
+            let scroll_div = div()
                 .id("ytb-main-scroll")
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
                 .overflow_y_scroll()
+                .track_scroll(&self.main_scroll_handle)
                 .p(px(metrics.row_pad_y + 4.0))
-                .child(body)
+                .child(body);
+            wrap_scroll_flex1(
+                scroll_div,
+                "ytb-main-scroll-scrollbar",
+                main_source,
+                self.main_scrollbar.clone(),
+                self.main_pane.clone(),
+                theme,
+                Some(self.autoscroll_bind(ScrollTargetKey::MainScroll, cx)),
+                cx,
+            )
+            .into_any_element()
         };
 
         let mut main_area = div()
@@ -1799,24 +2551,44 @@ impl Render for ShellView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
-                    window.blur();
+                    this.capture_mouse_down_prev_focus(window, cx);
+                    window.blur(cx);
                     this.clear_all_text_input_marked_text(cx);
                     this.close_video_context_menu(cx);
                     this.close_feed_dropdown(cx);
                     this.close_play_dropdown(cx);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|_this, _, window, cx| {
+                    let entity = cx.entity().clone();
+                    window.defer(cx, move |_window, cx| {
+                        entity.update(cx, |this, _cx| {
+                            this.mouse_down_prev_focus = None;
+                        });
+                    });
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _window, _cx| {
+                    this.mouse_down_prev_focus = None;
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, _, window, cx| {
-                    window.blur();
+                    this.mouse_down_prev_focus = None;
+                    window.blur(cx);
                     this.clear_all_text_input_marked_text(cx);
                     this.close_video_context_menu(cx);
                     this.close_feed_dropdown(cx);
                     this.close_play_dropdown(cx);
                 }),
             )
-            .child(self.render_nav_bar(cx))
+            .child(autoscroll_capture_layer(self.autoscroll.clone()))
+            .child(self.render_nav_bar(vp_w, cx))
             .child(main_area);
 
         // `/` 再生タブのプルダウンオーバーレイ（スクロールクリップ回避のためルート直下へ配置）
@@ -1853,7 +2625,7 @@ impl Render for ShellView {
                         }),
                         on_select_chan_cat_filter: Rc::new(move |cat, _, cx| {
                             e_chan_cat.update(cx, |this, cx| {
-                                this.feed.chan_cat_filter = cat;
+                                this.feed.set_chan_cat_filter(cat);
                                 this.feed.close_dropdown();
                                 cx.notify();
                             });
@@ -1910,7 +2682,7 @@ impl Render for ShellView {
                                 .focus_handle(cx)
                                 .is_focused(win)
                             {
-                                win.blur();
+                                win.blur(cx);
                                 this.context_menu
                                     .input()
                                     .update(cx, |i, cx| i.clear_marked_text(cx));
@@ -1925,22 +2697,28 @@ impl Render for ShellView {
             ));
         }
 
-        root = root.child(toast_stack(
-            self.toasts.items(),
-            theme,
-            move |id, _, _, cx| {
-                toast_dismiss_entity.update(cx, |this, cx| {
-                    if this.toasts.dismiss(id) {
-                        cx.notify();
+        root = root.child(self.toast_overlay.clone());
+
+        if !self.is_settings_modal_open()
+            && !self.is_update_modal_open()
+            && !self.setup_open
+            && self.settings_leave_modal_focus.is_focused(window)
+        {
+            // 非同期の settings_save 完了等で /settings モーダルが閉じた後の残留フォーカスを解放する
+            let entity = cx.entity().clone();
+            window.defer(cx, move |window, cx| {
+                entity.update(cx, |this, cx| {
+                    if !this.is_settings_modal_open()
+                        && !this.is_update_modal_open()
+                        && !this.setup_open
+                        && this.settings_leave_modal_focus.is_focused(window)
+                    {
+                        window.blur(cx);
+                        this.clear_all_text_input_marked_text(cx);
                     }
                 });
-            },
-            move |id, act, _, _, cx| {
-                toast_action_entity.update(cx, |this, cx| {
-                    this.handle_toast_action(id, act, cx);
-                });
-            },
-        ));
+            });
+        }
 
         if !self.is_update_modal_open()
             && !self.setup_open
@@ -1955,8 +2733,9 @@ impl Render for ShellView {
                         && !this.is_update_modal_open()
                         && !this.setup_open
                     {
+                        this.capture_modal_prev_focus(window, cx);
                         this.blur_any_focused_text_input(window, cx);
-                        window.focus(&this.settings_leave_modal_focus);
+                        window.focus(&this.settings_leave_modal_focus, cx);
                     }
                 });
             });
@@ -1971,8 +2750,9 @@ impl Render for ShellView {
             window.defer(cx, move |window, cx| {
                 entity.update(cx, |this, cx| {
                     if this.is_update_modal_open() {
+                        this.capture_modal_prev_focus(window, cx);
                         this.blur_any_focused_text_input(window, cx);
-                        window.focus(&this.update_modal_focus);
+                        window.focus(&this.update_modal_focus, cx);
                     }
                 });
             });
@@ -2002,33 +2782,57 @@ impl Render for ShellView {
                         .child(t(lang, "setup.desc").to_string()),
                 )
                 .child(self.render_deps_list(cx))
-                .child(div().flex().justify_end().pt_2().child(button(
-                    "setup-wizard-ok",
-                    t(lang, "setup.ok"),
-                    ButtonVariant::Primary,
-                    false,
-                    theme,
-                    cx.listener(|this, _, window, cx| {
-                        this.dismiss_setup_wizard(window, cx);
-                    }),
-                )))
                 .into_any_element();
+            let e_focus = cx.entity().clone();
+            let e_ok = cx.entity().clone();
+            let e_close = cx.entity().clone();
+            let actions = vec![ModalAction {
+                id: "setup-wizard-ok".into(),
+                label: t(lang, "setup.ok").into(),
+                variant: ButtonVariant::Primary,
+                disabled: false,
+                on_activate: Rc::new(move |window, cx| {
+                    e_ok.update(cx, |this, cx| this.dismiss_setup_wizard(window, cx));
+                }),
+            }];
             root = root.child(modal_overlay(
                 &self.setup_focus,
                 t(lang, "setup.title"),
                 t(lang, "common.close"),
                 wizard_body,
+                actions,
+                self.setup_modal_focus_index,
                 theme,
+                Rc::new(move |idx, _window, cx| {
+                    e_focus.update(cx, |this, cx| {
+                        this.setup_modal_focus_index = idx;
+                        cx.notify();
+                    });
+                }),
                 cx.listener(|this, _: &DismissModal, window, cx| {
                     this.dismiss_setup_wizard(window, cx);
                 }),
-                cx.listener(|this, _, window, cx| {
-                    this.dismiss_setup_wizard(window, cx);
+                Rc::new(move |window, cx| {
+                    e_close.update(cx, |this, cx| this.dismiss_setup_wizard(window, cx));
                 }),
             ));
         }
 
-        root
+        if let (Some(perf), Some(frame_start)) = (&self.ui_frame_perf, ui_frame_start) {
+            let render_us = frame_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+            if let Ok(mut tracker) = perf.tracker.try_borrow_mut() {
+                tracker.record_render(render_us);
+            }
+            let tracker = Rc::clone(&perf.tracker);
+            window.on_next_frame(move |_window, _cx| {
+                let total_us = frame_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                if let Ok(mut guard) = tracker.try_borrow_mut() {
+                    guard.record_frame_complete(total_us);
+                }
+            });
+        }
+
+        root.child(autoscroll_overlay(self.autoscroll.clone(), theme))
     }
 }
 
@@ -2142,5 +2946,77 @@ mod tests {
             ..base.clone()
         };
         assert_ne!(base, diff_urls);
+
+        // 世代＋可視範囲の先行ガードキーは tab / generation / range の変化を漏れなく検出する
+        let key_base = ProtectedThumbScopeKey {
+            tab: NavTab::Feed,
+            library_tab: None,
+            playlist_id: None,
+            generation: 1,
+            range: 0..10,
+        };
+        assert_eq!(key_base, key_base.clone());
+        assert_ne!(
+            key_base,
+            ProtectedThumbScopeKey {
+                generation: 2,
+                ..key_base.clone()
+            }
+        );
+        assert_ne!(
+            key_base,
+            ProtectedThumbScopeKey {
+                range: 1..11,
+                ..key_base.clone()
+            }
+        );
+        assert_ne!(
+            key_base,
+            ProtectedThumbScopeKey {
+                tab: NavTab::Search,
+                ..key_base.clone()
+            }
+        );
+    }
+
+    /// NAV-01: 最小ウィンドウ幅（600px）および 720px 閾値でナビバーのコンパクト判定が切り替わる。
+    #[test]
+    fn nav_01_compact_breakpoint_handles_min_window_and_wide() {
+        assert_eq!(NAV_BAR_COMPACT_BREAKPOINT_PX, 720.0);
+        assert!(nav_bar_is_compact(600.0));
+        assert!(nav_bar_is_compact(719.9));
+        assert!(!nav_bar_is_compact(720.0));
+        assert!(!nav_bar_is_compact(1280.0));
+    }
+
+    #[test]
+    fn ui_frame_perf_interval_flush_aligns_render_and_complete_counts() {
+        let mut tracker = UiFramePerfTracker::new();
+        for _ in 0..UI_FRAME_PERF_INLINE_FLUSH_INTERVAL {
+            tracker.record_render(1_200);
+            assert_eq!(tracker.last_flushed_render_count, 0);
+            tracker.record_frame_complete(6_400);
+        }
+        assert_eq!(
+            tracker.last_flushed_render_count,
+            UI_FRAME_PERF_INLINE_FLUSH_INTERVAL
+        );
+        assert_eq!(
+            tracker.last_flushed_frame_count,
+            UI_FRAME_PERF_INLINE_FLUSH_INTERVAL
+        );
+        let summary_line = tracker
+            .build_summary_line("interval")
+            .expect("JSON サマリを構築できること");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&summary_line).expect("有効な JSON であること");
+        assert_eq!(
+            parsed["render_self_ms"]["count"].as_u64(),
+            Some(UI_FRAME_PERF_INLINE_FLUSH_INTERVAL)
+        );
+        assert_eq!(
+            parsed["frame_complete_ms"]["count"].as_u64(),
+            Some(UI_FRAME_PERF_INLINE_FLUSH_INTERVAL)
+        );
     }
 }

@@ -11,7 +11,9 @@ use gpui::{
 use ytb_core::model::{BlockedChannel, Category, Filter};
 
 use crate::components::button::{button, ButtonVariant};
-use crate::components::modal::{modal_overlay_closable, DismissModal};
+use crate::components::modal::{
+    modal_overlay_closable, DismissModal, ModalAction, ModalFocusIndexCb,
+};
 use crate::components::text_input::TextInput;
 use crate::i18n::{t, t_fmt, Language};
 use crate::logic::async_guard::{InFlightTracker, RequestGeneration};
@@ -180,13 +182,13 @@ fn mgmt_chip_select(
             .border_1()
             .border_color(if active { theme.accent } else { theme.border })
             .bg(if active {
-                theme.bg_highlight
+                theme.bg_selected
             } else {
                 theme.bg_deep
             })
             .text_xs()
             .text_color(if active {
-                theme.nav_active_fg
+                theme.accent_bright
             } else if disabled {
                 theme.fg_muted
             } else {
@@ -197,8 +199,8 @@ fn mgmt_chip_select(
         let el = if disabled {
             el.opacity(0.5)
         } else {
-            el.cursor_pointer()
-                .hover(move |s| s.bg(theme.bg_hover))
+            el.hover(move |s| s.bg(theme.bg_hover))
+                .active(move |s| s.bg(theme.bg_active))
                 .on_click(move |_, win, cx| cb(v.clone(), win, cx))
         };
         row = row.child(el);
@@ -614,7 +616,8 @@ fn ops_row(
 ) -> AnyElement {
     let mut left = div()
         .flex_1()
-        .min_w_0()
+        .min_w(px(140.0))
+        .max_w_full()
         .flex()
         .flex_col()
         .gap_0p5()
@@ -626,10 +629,18 @@ fn ops_row(
                 .child(desc.into()),
         );
     if let Some(note) = extra_note {
-        left = left.child(div().text_xs().text_color(theme.fg_muted).child(note));
+        left = left.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .text_xs()
+                .text_color(theme.fg_muted)
+                .child(note),
+        );
     }
     div()
         .flex()
+        .flex_wrap()
         .items_center()
         .justify_between()
         .gap_3()
@@ -637,7 +648,7 @@ fn ops_row(
         .border_t_1()
         .border_color(theme.border_row)
         .child(left)
-        .child(right)
+        .child(div().flex_shrink_0().child(right))
         .into_any_element()
 }
 
@@ -844,8 +855,10 @@ pub fn render_ops_confirm_modal(
     focus_handle: &FocusHandle,
     action: &OpsConfirmAction,
     busy: bool,
+    focused_index: usize,
     theme: Theme,
     lang: Language,
+    on_focus_index_change: ModalFocusIndexCb,
     on_cancel: MgmtUnitCb,
     on_confirm: MgmtUnitCb,
 ) -> AnyElement {
@@ -888,34 +901,27 @@ pub fn render_ops_confirm_modal(
                 .child(path_str),
         );
     }
-    body = body.child(
-        div()
-            .flex()
-            .flex_wrap()
-            .justify_end()
-            .gap_2()
-            .pt_2()
-            .child(button(
-                "ops-confirm-cancel",
-                t(lang, "common.cancel"),
-                ButtonVariant::Default,
-                busy,
-                theme,
-                move |_, win, cx| on_cancel_btn(win, cx),
-            ))
-            .child(button(
-                "ops-confirm-ok",
-                if busy {
-                    t(lang, "settings.ops.busy")
-                } else {
-                    confirm_label
-                },
-                ButtonVariant::Danger,
-                busy,
-                theme,
-                move |_, win, cx| on_confirm(win, cx),
-            )),
-    );
+    let actions = vec![
+        ModalAction {
+            id: "ops-confirm-cancel".into(),
+            label: t(lang, "common.cancel").into(),
+            variant: ButtonVariant::Default,
+            disabled: busy,
+            on_activate: on_cancel_btn,
+        },
+        ModalAction {
+            id: "ops-confirm-ok".into(),
+            label: if busy {
+                t(lang, "settings.ops.busy")
+            } else {
+                confirm_label
+            }
+            .into(),
+            variant: ButtonVariant::Danger,
+            disabled: busy,
+            on_activate: on_confirm,
+        },
+    ];
 
     modal_overlay_closable(
         focus_handle,
@@ -923,9 +929,12 @@ pub fn render_ops_confirm_modal(
         t(lang, "common.close"),
         !busy,
         body.into_any_element(),
+        actions,
+        focused_index,
         theme,
+        on_focus_index_change,
         move |_: &DismissModal, win, cx| on_cancel_dismiss(win, cx),
-        move |_, win, cx| on_cancel_close(win, cx),
+        on_cancel_close,
     )
     .into_any_element()
 }

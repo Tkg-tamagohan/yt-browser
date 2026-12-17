@@ -101,23 +101,46 @@ impl LoadRetryState {
     }
 }
 
+/// 連続再生の次項目へ継続してよい終端理由か（ホワイトリスト）。
+/// `process_exit`・`stop`・`quit`・`redirect`・`unknown` 等ではキューを消費せず、
+/// 閉じた IPC パイプへの再読み込みも抑止する。
+pub(crate) fn is_continuable_end_reason(reason: &str) -> bool {
+    matches!(reason, "eof" | "error")
+}
+
 /// `ended_tx` で emitter へ伝える終了通知（FR-95、仕様決定 EA）。
 /// `file-loaded` 前の `reason="error"` 失敗時のみ `error_kind` / `error_detail` を付与する。
 /// `kept_open` は `--keep-open=yes` の `eof-reached=true` 経由の EOF 終端（旧ファイルが
 /// 未アンロードで `loadfile replace` 時に `end-file(stop)` が発生する経路）のときのみ `true`。
+/// `allow_continue` は武装キューの次項目へ連続再生してよいときのみ `true`
+/// （ワーカー終了・IPC 切断済みの `error` 経路や非継続理由では `false`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EndedSignal {
     pub reason: String,
     pub kept_open: bool,
+    pub allow_continue: bool,
     pub error_kind: Option<String>,
     pub error_detail: Option<String>,
 }
 
 impl EndedSignal {
     pub(crate) fn plain(reason: impl Into<String>) -> Self {
+        let reason = reason.into();
+        let allow_continue = is_continuable_end_reason(&reason);
+        Self {
+            reason,
+            kept_open: false,
+            allow_continue,
+            error_kind: None,
+            error_detail: None,
+        }
+    }
+
+    pub(crate) fn terminal_only(reason: impl Into<String>) -> Self {
         Self {
             reason: reason.into(),
             kept_open: false,
+            allow_continue: false,
             error_kind: None,
             error_detail: None,
         }
@@ -127,15 +150,17 @@ impl EndedSignal {
         Self {
             reason: "eof".to_string(),
             kept_open: true,
+            allow_continue: true,
             error_kind: None,
             error_detail: None,
         }
     }
 
-    pub(super) fn with_error(summary: PlaybackErrorSummary) -> Self {
+    pub(super) fn with_error(summary: PlaybackErrorSummary, allow_continue: bool) -> Self {
         Self {
             reason: "error".to_string(),
             kept_open: false,
+            allow_continue,
             error_kind: Some(summary.kind.as_str().to_string()),
             error_detail: summary.detail,
         }
@@ -281,6 +306,8 @@ impl ArmedQueue {
     }
 
     /// 終端理由と終了した動画 ID を考慮して次項目を取り出す（FR-95、仕様決定 EA）。
+    /// 継続再生対象は `is_continuable_end_reason`（`"eof"` / `"error"`）のみとし、
+    /// `process_exit`・`stop`・`quit`・`redirect`・`unknown` 等では状態を変更せず `None` を返す。
     /// `loop_all` 時にエラー終端した項目が現行のループ対象に含まれている場合のみその `uid` を
     /// 失敗済みとして記録し、現行ループの全項目が失敗済みになった時点で継続を打ち切って `None` を返す。
     /// 読み込み中に削除された項目の失敗は残存項目に対して数えないため、残り 1 件の未再生項目を
@@ -290,34 +317,51 @@ impl ArmedQueue {
         reason: &str,
         ended_video_id: &str,
     ) -> Option<QueueArmItem> {
-        if reason != "error" {
-            self.failed_uids.clear();
-            return self.take_next();
+        if !is_continuable_end_reason(reason) {
+            return None;
         }
-        if self.loop_all {
-            if self.items.is_empty() {
-                return None;
+        match reason {
+            "eof" => {
+                self.failed_uids.clear();
+                self.take_next()
             }
-            let failed_uid = match self.current_uid {
-                Some(uid) => self.items.iter().any(|it| it.uid == uid).then_some(uid),
-                None => self
-                    .items
-                    .back()
-                    .filter(|it| it.video_id == ended_video_id)
-                    .map(|it| it.uid),
-            };
-            if let Some(uid) = failed_uid {
-                self.failed_uids.insert(uid);
+            "error" => {
+                if self.loop_all {
+                    if self.items.is_empty() {
+                        return None;
+                    }
+                    let failed_uid = match self.current_uid {
+                        Some(uid) => self.items.iter().any(|it| it.uid == uid).then_some(uid),
+                        None => self
+                            .items
+                            .back()
+                            .filter(|it| it.video_id == ended_video_id)
+                            .map(|it| it.uid),
+                    };
+                    if let Some(uid) = failed_uid {
+                        self.failed_uids.insert(uid);
+                    }
+                    if self
+                        .items
+                        .iter()
+                        .all(|it| self.failed_uids.contains(&it.uid))
+                    {
+                        return None;
+                    }
+                }
+                self.take_next()
             }
-            if self
-                .items
-                .iter()
-                .all(|it| self.failed_uids.contains(&it.uid))
-            {
-                return None;
-            }
+            _ => None,
         }
-        self.take_next()
+    }
+    #[cfg(test)]
+    pub(super) fn current_uid(&self) -> Option<i64> {
+        self.current_uid
+    }
+
+    #[cfg(test)]
+    pub(super) fn failed_uids(&self) -> &HashSet<i64> {
+        &self.failed_uids
     }
 }
 
@@ -349,7 +393,7 @@ pub(super) fn prepare_terminal_for_continue(
     if kept_open {
         return terminal.prepare_replace_from_kept_open_eof();
     }
-    if matches!(reason, "eof" | "error") {
+    if is_continuable_end_reason(reason) {
         terminal.clear_ended_reason();
         terminal.mark_loading_started();
     }

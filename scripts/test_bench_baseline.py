@@ -561,6 +561,272 @@ class TestBenchBaseline(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("--metrics", proc.stdout)
         self.assertIn("--backend", proc.stdout)
+        self.assertIn("既定: ytb-player", proc.stdout)
+
+    def test_w0c_m1_limit_player_size_and_objdump_fallback(self) -> None:
+        from unittest import mock
+
+        # W0C-01: M1 <= 20 MiB 自動 PASS / > 20 MiB 自動 FAIL・ytb-player 容量・llvm-objdump フォールバック
+        sample_objdump = (
+            "target/release/yt-browser.exe: file format coff-x86-64\n"
+            "Sections:\n"
+            "Idx Name          Size     VMA              Type\n"
+            "  0 .text         00c00000 0000000140001000 TEXT\n"
+            "  1 .rdata        00300000 0000000140c01000 DATA\n"
+            "  2 .rsrc         00008000 0000000140f01000 DATA\n"
+        )
+        sections = bench_baseline.parse_llvm_objdump_sections(sample_objdump)
+        self.assertEqual([s["name"] for s in sections], [".text", ".rdata", ".rsrc"])
+        self.assertEqual(sections[0]["size_bytes"], 0x00C00000)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp).resolve()
+            small_bin = tmp_dir / "yt-browser.exe"
+            player_bin = tmp_dir / "ytb-player.exe"
+            small_bin.write_bytes(b"\0" * (16 * 1024 * 1024))
+            player_bin.write_bytes(b"\0" * (2 * 1024 * 1024))
+
+            def fake_which(cmd: str) -> str | None:
+                if cmd == "cargo-bloat":
+                    return None
+                if cmd == "llvm-objdump":
+                    return "C:/LLVM/bin/llvm-objdump.exe"
+                return None
+
+            fake_proc = mock.Mock(returncode=0, stdout=sample_objdump, stderr="")
+            with (
+                mock.patch("shutil.which", side_effect=fake_which),
+                mock.patch("subprocess.run", return_value=fake_proc),
+            ):
+                res_pass = bench_baseline.measure_m1(
+                    small_bin, skip_build=True, ytb_player_path=player_bin
+                )
+            self.assertEqual(res_pass["status"], "ok")
+            self.assertTrue(res_pass["passed"])
+            self.assertEqual(res_pass["verdict"], "PASS")
+            self.assertEqual(res_pass["limit_mib"], 20.0)
+            self.assertEqual(res_pass["ytb_player_size_bytes"], 2 * 1024 * 1024)
+            self.assertAlmostEqual(res_pass["total_binaries_size_mib"], 18.0, places=3)
+            self.assertIsNotNone(res_pass["pe_sections"])
+            self.assertEqual(res_pass["pe_sections"][0]["name"], ".text")
+
+            over_bin = tmp_dir / "yt-browser-over.exe"
+            over_bin.write_bytes(b"\0" * (20 * 1024 * 1024 + 1))
+            with mock.patch("shutil.which", return_value=None):
+                res_fail = bench_baseline.measure_m1(
+                    over_bin, skip_build=True, ytb_player_path=player_bin
+                )
+            self.assertEqual(res_fail["status"], "ok")
+            self.assertFalse(res_fail["passed"])
+            self.assertEqual(res_fail["verdict"], "FAIL")
+
+    def test_w0c_peak_window_max_vram_and_markdown(self) -> None:
+        import os
+
+        # W0C-02: OS PeakWorkingSetSize / PeakPagefileUsage と計測窓内 max(WS/Private) の分離および VRAM 集計
+        mib = 1024 * 1024
+        samples = [
+            {
+                "monotonic": 100.0,
+                "root_pid": 10,
+                "vram_dedicated_bytes": 120 * mib,
+                "processes": {
+                    10: {
+                        "name": "yt-browser.exe",
+                        "is_root": True,
+                        "cpu_sec": 1.0,
+                        "working_set_bytes": 100 * mib,
+                        "private_bytes": 80 * mib,
+                        "peak_working_set_bytes": 260 * mib,
+                        "peak_pagefile_bytes": 210 * mib,
+                        "vram_dedicated_bytes": 40 * mib,
+                    },
+                    20: {
+                        "name": "ytb-player.exe",
+                        "is_root": False,
+                        "cpu_sec": 2.0,
+                        "working_set_bytes": 150 * mib,
+                        "private_bytes": 120 * mib,
+                        "peak_working_set_bytes": 200 * mib,
+                        "peak_pagefile_bytes": 170 * mib,
+                        "vram_dedicated_bytes": 80 * mib,
+                    },
+                },
+            },
+            {
+                "monotonic": 101.0,
+                "root_pid": 10,
+                "vram_dedicated_bytes": 160 * mib,
+                "processes": {
+                    10: {
+                        "name": "yt-browser.exe",
+                        "is_root": True,
+                        "cpu_sec": 1.2,
+                        "working_set_bytes": 110 * mib,
+                        "private_bytes": 90 * mib,
+                        "peak_working_set_bytes": 260 * mib,
+                        "peak_pagefile_bytes": 210 * mib,
+                        "vram_dedicated_bytes": 50 * mib,
+                    },
+                    20: {
+                        "name": "ytb-player.exe",
+                        "is_root": False,
+                        "cpu_sec": 2.2,
+                        "working_set_bytes": 180 * mib,
+                        "private_bytes": 140 * mib,
+                        "peak_working_set_bytes": 220 * mib,
+                        "peak_pagefile_bytes": 180 * mib,
+                        "vram_dedicated_bytes": 110 * mib,
+                    },
+                },
+            },
+        ]
+        summary = bench_baseline.summarize_process_tree_samples(samples, logical_cpus=4)
+        self.assertAlmostEqual(summary["window_max_working_set_mib"], 290.0, places=2)
+        self.assertAlmostEqual(summary["window_max_private_mib"], 230.0, places=2)
+        self.assertAlmostEqual(summary["peak_working_set_mib"], 480.0, places=2)
+        self.assertAlmostEqual(summary["peak_pagefile_mib"], 390.0, places=2)
+        self.assertAlmostEqual(summary["median_vram_dedicated_mib"], 140.0, places=2)
+        self.assertAlmostEqual(summary["max_vram_dedicated_mib"], 160.0, places=2)
+
+        # W0C-03: PDH VRAM インスタンス名パーサ（有効/不正混在）と実機スナップショットの Peak 取得
+        self.assertEqual(
+            bench_baseline.parse_pdh_vram_instance_pid(
+                "pid_12345_luid_0x00000000_0x00012345_phys_0"
+            ),
+            12345,
+        )
+        self.assertIsNone(bench_baseline.parse_pdh_vram_instance_pid("_Total"))
+        self.assertIsNone(bench_baseline.parse_pdh_vram_instance_pid("pid_abc_luid_0"))
+
+        live = bench_baseline.sample_process_tree_snapshot(os.getpid())
+        self.assertGreater(live["processes"][os.getpid()]["peak_working_set_bytes"], 0)
+        if os.name == "nt":
+            with bench_baseline.PdhVramSampler(min_interval_sec=5.0) as vram:
+                live_vram = bench_baseline.sample_process_tree_snapshot(
+                    os.getpid(), vram_sampler=vram
+                )
+                self.assertIn("vram_dedicated_bytes", live_vram)
+                self.assertGreaterEqual(live_vram["vram_dedicated_bytes"], 0)
+
+        # W0C-05: Markdown サマリに M1 PASS/ytb-player 容量・窓max/Peak/VRAM が併記されること
+        md = bench_baseline.format_markdown_summary(
+            {
+                "meta": {"os": "Windows", "arch": "AMD64", "timestamp": "2026-12-17T04:00:00Z"},
+                "metrics": {
+                    "m1": {
+                        "status": "ok",
+                        "size_bytes": 16 * mib,
+                        "size_mib": 16.0,
+                        "limit_mib": 20.0,
+                        "verdict": "PASS",
+                        "ytb_player_size_mib": 2.27,
+                        "pe_sections": [{"name": ".text", "size_bytes": 12 * mib}],
+                    },
+                    "m7": {
+                        "status": "ok",
+                        "os": "windows",
+                        "wait_sec": 60.0,
+                        "runs": [{}, {}, {}],
+                        "median_working_set_mib": 59.7,
+                        "median_private_mib": 52.25,
+                        "median_peak_working_set_mib": 60.42,
+                    },
+                    "play_1w": {
+                        "status": "ok",
+                        "window_count": 1,
+                        "median_system_cpu_pct": 4.2,
+                        "median_core_cpu_pct": 33.6,
+                        "median_working_set_mib": 270.0,
+                        "window_max_working_set_mib": 290.0,
+                        "peak_working_set_mib": 480.0,
+                        "median_private_mib": 215.0,
+                        "median_vram_dedicated_mib": 140.0,
+                        "max_vram_dedicated_mib": 160.0,
+                        "overall_drop_rate_pct": 0.0,
+                    },
+                },
+            }
+        )
+        self.assertIn("PASS <= 20.0 MiB", md)
+        self.assertIn("ytb-player 2.27 MiB", md)
+        self.assertIn("WS 59.7 MiB (Peak 60.42) / Private 52.25 MiB", md)
+        self.assertIn("窓max 290.0", md)
+        self.assertIn("Peak 480.0", md)
+        self.assertIn("VRAM 140.0 MiB (max 160.0)", md)
+
+    def test_w0c_clean_build_re_resolves_ytb_player_after_m1(self) -> None:
+        import os
+        from unittest import mock
+
+        # W0C-06: クリーンビルド状態で measure_m1 が生成した ytb-player を後続 M4 以降へ引き継ぐこと
+        exe = "ytb-player.exe" if os.name == "nt" else "ytb-player"
+        app_exe = "yt-browser.exe" if os.name == "nt" else "yt-browser"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp).resolve()
+            app_bin = tmp_dir / app_exe
+            player_bin = tmp_dir / exe
+            out_json = tmp_dir / "out.json"
+            captured_m4_player: list[Path | None] = []
+
+            def fake_measure_m1(
+                binary: Path,
+                skip_build: bool = False,
+                target: str = "gpui",
+                ytb_player_path: Path | None = None,
+            ) -> dict[str, object]:
+                del skip_build, target, ytb_player_path
+                binary.write_bytes(b"app")
+                player_bin.write_bytes(b"player")
+                return {
+                    "status": "ok",
+                    "size_bytes": 3,
+                    "size_mib": 0.001,
+                    "limit_mib": 20.0,
+                    "passed": True,
+                    "verdict": "PASS",
+                    "ytb_player_size_bytes": 6,
+                    "ytb_player_size_mib": 0.001,
+                }
+
+            def fake_measure_m4(**kwargs: object) -> dict[str, object]:
+                captured_m4_player.append(kwargs.get("ytb_player_path"))  # type: ignore[arg-type]
+                return {"status": "ok", "median_ttff_ms": 500.0, "video_id": "aqz-KE-bpKQ"}
+
+            def fake_resolve(
+                override: str | None = None,
+                app_binary: Path | None = None,
+                repo_root: Path = tmp_dir,
+                env: dict[str, str] | None = None,
+            ) -> Path | None:
+                del override, repo_root, env
+                assert app_binary is not None
+                candidate = app_binary.parent / exe
+                return candidate if candidate.exists() else None
+
+            argv = [
+                "bench_baseline.py",
+                "--metrics",
+                "m1,m4",
+                "--binary",
+                str(app_bin),
+                "--m4-video-id",
+                "aqz-KE-bpKQ",
+                "--output",
+                str(out_json),
+            ]
+            with (
+                mock.patch.object(sys, "argv", argv),
+                mock.patch.object(bench_baseline, "resolve_ytb_player_binary", side_effect=fake_resolve),
+                mock.patch.object(bench_baseline, "measure_m1", side_effect=fake_measure_m1),
+                mock.patch.object(bench_baseline, "measure_m4", side_effect=fake_measure_m4),
+            ):
+                rc = bench_baseline.main()
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(captured_m4_player, [player_bin])
+            saved = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(saved["meta"]["ytb_player_path"], str(player_bin))
 
 
 if __name__ == "__main__":

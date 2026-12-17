@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -58,10 +58,174 @@ pub trait StreamResolver: Send + Sync {
     }
 }
 
+/// クロスプラットフォームの軽量キャンセル通知トークン（`AtomicBool` + `Condvar`）。
+#[derive(Clone, Debug)]
+pub struct CancelToken {
+    inner: Arc<CancelTokenInner>,
+}
+
+#[derive(Debug)]
+struct CancelTokenInner {
+    cancelled: Arc<AtomicBool>,
+    external_flag: bool,
+    wait_lock: Mutex<u64>,
+    wait_cv: Condvar,
+}
+
+impl Default for CancelToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(CancelTokenInner {
+                cancelled: Arc::new(AtomicBool::new(false)),
+                external_flag: false,
+                wait_lock: Mutex::new(0),
+                wait_cv: Condvar::new(),
+            }),
+        }
+    }
+
+    /// 既存の `Arc<AtomicBool>` キャンセルフラグをラップする。
+    pub fn from_atomic(flag: Arc<AtomicBool>) -> Self {
+        Self {
+            inner: Arc::new(CancelTokenInner {
+                cancelled: flag,
+                external_flag: true,
+                wait_lock: Mutex::new(0),
+                wait_cv: Condvar::new(),
+            }),
+        }
+    }
+
+    /// キャンセル状態を設定し、待機中スレッドを即座に起床させる。
+    pub fn cancel(&self) {
+        self.inner.cancelled.store(true, Ordering::Release);
+        self.notify_state_change();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.cancelled.load(Ordering::Acquire)
+    }
+
+    pub fn as_atomic(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.inner.cancelled)
+    }
+
+    /// キャンセルされるまで `Condvar` で待機する。
+    pub fn wait_cancelled(&self) {
+        let mut epoch = self
+            .inner
+            .wait_lock
+            .lock()
+            .expect("cancel token lock poisoned");
+        while !self.is_cancelled() {
+            if self.inner.external_flag {
+                let (next_epoch, _) = self
+                    .inner
+                    .wait_cv
+                    .wait_timeout(epoch, Duration::from_millis(20))
+                    .expect("cancel token lock poisoned");
+                epoch = next_epoch;
+            } else {
+                epoch = self
+                    .inner
+                    .wait_cv
+                    .wait(epoch)
+                    .expect("cancel token lock poisoned");
+            }
+        }
+    }
+
+    /// キャンセルまたはタイムアウトまで待機し、キャンセル済みなら `true` を返す。
+    pub fn wait_timeout(&self, timeout: Duration) -> bool {
+        if self.is_cancelled() {
+            return true;
+        }
+        let deadline = Instant::now() + timeout;
+        let mut epoch = self
+            .inner
+            .wait_lock
+            .lock()
+            .expect("cancel token lock poisoned");
+        while !self.is_cancelled() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let wait_for = if self.inner.external_flag {
+                remaining.min(Duration::from_millis(20))
+            } else {
+                remaining
+            };
+            let (next_epoch, _) = self
+                .inner
+                .wait_cv
+                .wait_timeout(epoch, wait_for)
+                .expect("cancel token lock poisoned");
+            epoch = next_epoch;
+        }
+        self.is_cancelled()
+    }
+
+    fn epoch(&self) -> u64 {
+        *self
+            .inner
+            .wait_lock
+            .lock()
+            .expect("cancel token lock poisoned")
+    }
+
+    fn notify_state_change(&self) {
+        let mut epoch = self
+            .inner
+            .wait_lock
+            .lock()
+            .expect("cancel token lock poisoned");
+        *epoch = epoch.wrapping_add(1);
+        self.inner.wait_cv.notify_all();
+    }
+
+    fn wait_for_change_or_timeout(&self, observed_epoch: u64, timeout: Duration) {
+        let epoch = self
+            .inner
+            .wait_lock
+            .lock()
+            .expect("cancel token lock poisoned");
+        if *epoch != observed_epoch || self.is_cancelled() {
+            return;
+        }
+        let _ = self
+            .inner
+            .wait_cv
+            .wait_timeout(epoch, timeout)
+            .expect("cancel token lock poisoned");
+    }
+}
+
+struct PipeCloseGuard {
+    open_pipes: Arc<AtomicUsize>,
+    cancel: Option<CancelToken>,
+}
+
+impl Drop for PipeCloseGuard {
+    fn drop(&mut self) {
+        if self.open_pipes.fetch_sub(1, Ordering::AcqRel) == 1 {
+            if let Some(cancel) = &self.cancel {
+                cancel.notify_state_change();
+            }
+        }
+    }
+}
+
 /// 実際の yt-dlp プロセスを呼ぶ解決器。
 pub struct YtdlResolver {
     options: YtdlOptions,
-    cancel: Option<Arc<AtomicBool>>,
+    cancel: Option<CancelToken>,
     diagnostics: Mutex<Vec<YtdlDiagnostic>>,
 }
 
@@ -75,6 +239,10 @@ impl YtdlResolver {
     }
 
     pub fn with_cancel(options: YtdlOptions, cancel: Arc<AtomicBool>) -> Self {
+        Self::with_cancel_token(options, CancelToken::from_atomic(cancel))
+    }
+
+    pub fn with_cancel_token(options: YtdlOptions, cancel: CancelToken) -> Self {
         Self {
             options,
             cancel: Some(cancel),
@@ -112,6 +280,11 @@ impl StreamResolver for YtdlResolver {
     }
 
     fn resolve(&self, url: &str, format_expression: &str) -> Result<StreamManifest, YtbError> {
+        if self.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+            return Err(YtbError::StreamResolution(
+                "yt-dlp 解決がキャンセルされました".to_string(),
+            ));
+        }
         let args = self.resolution_args(url, format_expression);
         let mut command = Command::new(&self.options.executable);
         command
@@ -128,38 +301,26 @@ impl StreamResolver for YtdlResolver {
         })?;
         let mut stdout = child.stdout.take().expect("stdout pipe を確保済み");
         let mut stderr = child.stderr.take().expect("stderr pipe を確保済み");
+        let open_pipes = Arc::new(AtomicUsize::new(2));
+        let stdout_guard = PipeCloseGuard {
+            open_pipes: Arc::clone(&open_pipes),
+            cancel: self.cancel.clone(),
+        };
+        let stderr_guard = PipeCloseGuard {
+            open_pipes: Arc::clone(&open_pipes),
+            cancel: self.cancel.clone(),
+        };
         let stdout_reader = std::thread::spawn(move || {
+            let _guard = stdout_guard;
             let mut output = Vec::new();
             stdout.read_to_end(&mut output).map(|_| output)
         });
         let stderr_reader = std::thread::spawn(move || {
+            let _guard = stderr_guard;
             let mut output = Vec::new();
             stderr.read_to_end(&mut output).map(|_| output)
         });
-        let status = loop {
-            if self
-                .cancel
-                .as_ref()
-                .is_some_and(|cancel| cancel.load(Ordering::Acquire))
-            {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(YtbError::StreamResolution(
-                    "yt-dlp 解決がキャンセルされました".to_string(),
-                ));
-            }
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-                Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(YtbError::StreamResolution(format!(
-                        "yt-dlp の終了状態を取得できません: {error}"
-                    )));
-                }
-            }
-        };
+        let status = wait_for_child_exit(&mut child, &open_pipes, self.cancel.as_ref())?;
         let stdout = stdout_reader
             .join()
             .map_err(|_| {
@@ -204,6 +365,50 @@ impl StreamResolver for YtdlResolver {
     }
 }
 
+fn wait_for_child_exit(
+    child: &mut Child,
+    open_pipes: &AtomicUsize,
+    cancel: Option<&CancelToken>,
+) -> Result<ExitStatus, YtbError> {
+    let Some(token) = cancel else {
+        return child.wait().map_err(|error| {
+            let _ = child.kill();
+            let _ = child.wait();
+            YtbError::StreamResolution(format!("yt-dlp の終了状態を取得できません: {error}"))
+        });
+    };
+    loop {
+        let observed_epoch = token.epoch();
+        if token.is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(YtbError::StreamResolution(
+                "yt-dlp 解決がキャンセルされました".to_string(),
+            ));
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                // パイプ EOF 到達後はカーネル側の終了反映まで極短待機し、通常時はパイプ EOF または
+                // CancelToken::cancel() で即起床する。外部 AtomicBool 互換のため上限 20ms で再点検する。
+                let wait_slice = if open_pipes.load(Ordering::Acquire) == 0 {
+                    Duration::from_millis(2)
+                } else {
+                    Duration::from_millis(20)
+                };
+                token.wait_for_change_or_timeout(observed_epoch, wait_slice);
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(YtbError::StreamResolution(format!(
+                    "yt-dlp の終了状態を取得できません: {error}"
+                )));
+            }
+        }
+    }
+}
+
 fn extract_ytdl_diagnostics(stderr: &[u8]) -> Vec<YtdlDiagnostic> {
     String::from_utf8_lossy(stderr)
         .lines()
@@ -225,245 +430,7 @@ fn extract_ytdl_diagnostics(stderr: &[u8]) -> Vec<YtdlDiagnostic> {
         .collect()
 }
 
-pub(crate) fn redact_ytdl_sensitive_text(text: &str) -> String {
-    redact_key_values(&redact_bearer_tokens(&redact_url_userinfo(text)))
-}
-
-/// `load-manifest` 失敗時の診断テキストから署名付き URL クエリと機微情報をマスクする。
-pub(crate) fn redact_manifest_error_text(text: &str) -> String {
-    let mut masked_urls = String::with_capacity(text.len());
-    let mut cursor = 0;
-    while cursor < text.len() {
-        let Some(rel_scheme) = text[cursor..].find("://") else {
-            masked_urls.push_str(&text[cursor..]);
-            break;
-        };
-        let scheme_end = cursor + rel_scheme + 3;
-        masked_urls.push_str(&text[cursor..scheme_end]);
-        let url_end = text[scheme_end..]
-            .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ')' | ']' | '}' | '>'))
-            .map_or(text.len(), |off| scheme_end + off);
-        let rest = &text[scheme_end..url_end];
-        if let Some(q) = rest.find('?') {
-            masked_urls.push_str(&rest[..q]);
-            masked_urls.push_str("?<redacted>");
-        } else {
-            masked_urls.push_str(rest);
-        }
-        cursor = url_end;
-    }
-    redact_ytdl_sensitive_text(&masked_urls)
-}
-
-fn redact_url_userinfo(text: &str) -> String {
-    let mut output = String::with_capacity(text.len());
-    let mut cursor = 0;
-    while cursor < text.len() {
-        let Some(relative_scheme_end) = text[cursor..].find("://") else {
-            output.push_str(&text[cursor..]);
-            break;
-        };
-        let scheme_end = cursor + relative_scheme_end;
-        let authority_start = scheme_end + 3;
-        output.push_str(&text[cursor..authority_start]);
-        let authority_end = text[authority_start..]
-            .find(|character: char| {
-                character == '/'
-                    || character.is_whitespace()
-                    || matches!(character, '\'' | '"' | ')' | ']' | '}')
-            })
-            .map_or(text.len(), |offset| authority_start + offset);
-        let authority = &text[authority_start..authority_end];
-        if let Some(at_offset) = authority.find('@') {
-            if let Some(colon_offset) = authority[..at_offset].find(':') {
-                output.push_str(&authority[..=colon_offset]);
-                output.push_str("<redacted>");
-                output.push_str(&authority[at_offset..]);
-            } else {
-                output.push_str(authority);
-            }
-        } else {
-            output.push_str(authority);
-        }
-        cursor = authority_end;
-    }
-    output
-}
-
-fn redact_bearer_tokens(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut output = String::with_capacity(text.len());
-    let mut index = 0;
-    while index < text.len() {
-        let is_start = index == 0
-            || !(bytes[index - 1].is_ascii_alphanumeric()
-                || bytes[index - 1] == b'_'
-                || bytes[index - 1] == b'-');
-        if is_start
-            && text[index..]
-                .get(..6)
-                .is_some_and(|word| word.eq_ignore_ascii_case("bearer"))
-            && bytes
-                .get(index + 6)
-                .is_some_and(|byte| matches!(byte, b' ' | b'\t'))
-        {
-            output.push_str(&text[index..index + 7]);
-            index += 7;
-            while index < text.len() && matches!(bytes[index], b' ' | b'\t') {
-                output.push(' ');
-                index += 1;
-            }
-            while index < text.len()
-                && !matches!(
-                    bytes[index],
-                    b' ' | b'\t' | b'\r' | b'\n' | b',' | b';' | b'\'' | b'"' | b'}' | b']'
-                )
-            {
-                index += 1;
-            }
-            output.push_str("<redacted>");
-            continue;
-        }
-        let character = text[index..].chars().next().expect("index は文字境界");
-        output.push(character);
-        index += character.len_utf8();
-    }
-    output
-}
-
-fn redact_key_values(text: &str) -> String {
-    const SENSITIVE_EQUALS_PARTS: &[&str] = &[
-        "token",
-        "cookie",
-        "authorization",
-        "auth",
-        "secret",
-        "password",
-        "signature",
-        "session",
-    ];
-    const SENSITIVE_EQUALS_KEYS: &[&str] = &[
-        "auth",
-        "sid",
-        "hsid",
-        "ssid",
-        "apisid",
-        "sapisid",
-        "login_info",
-        "__secure-1psid",
-        "__secure-3psid",
-    ];
-    const SENSITIVE_HEADER_KEYS: &[&str] = &[
-        "cookie",
-        "set-cookie",
-        "authorization",
-        "proxy-authorization",
-        "x-api-key",
-        "api-key",
-    ];
-    let bytes = text.as_bytes();
-    let mut output = String::with_capacity(text.len());
-    let mut index = 0;
-    while index < text.len() {
-        let key_start = index;
-        let quoted_key = matches!(bytes[index], b'\'' | b'"');
-        if quoted_key {
-            index += 1;
-        }
-        let word_start = index;
-        while index < text.len()
-            && (bytes[index].is_ascii_alphanumeric()
-                || bytes[index] == b'_'
-                || bytes[index] == b'-')
-        {
-            index += 1;
-        }
-        let word_end = index;
-        if quoted_key && index < text.len() && bytes[index] == bytes[key_start] {
-            index += 1;
-        }
-        let mut separator_end = index;
-        while separator_end < text.len() && matches!(bytes[separator_end], b' ' | b'\t') {
-            separator_end += 1;
-        }
-        let bounded_before = key_start == 0
-            || !(bytes[key_start - 1].is_ascii_alphanumeric()
-                || bytes[key_start - 1] == b'_'
-                || bytes[key_start - 1] == b'-');
-        if word_start < word_end
-            && bounded_before
-            && separator_end < text.len()
-            && matches!(bytes[separator_end], b'=' | b':')
-        {
-            let key = text[word_start..word_end].to_ascii_lowercase();
-            let separator = bytes[separator_end];
-            let sensitive = if separator == b'=' {
-                SENSITIVE_EQUALS_KEYS.contains(&key.as_str())
-                    || SENSITIVE_EQUALS_PARTS.iter().any(|part| key.contains(part))
-            } else {
-                SENSITIVE_HEADER_KEYS.contains(&key.as_str())
-            };
-            if sensitive {
-                output.push_str(&text[key_start..=separator_end]);
-                index = separator_end + 1;
-                while index < text.len() && matches!(bytes[index], b' ' | b'\t') {
-                    output.push(' ');
-                    index += 1;
-                }
-                if index < text.len() && matches!(bytes[index], b'\'' | b'"') {
-                    let quote = bytes[index];
-                    output.push(quote as char);
-                    index += 1;
-                    while index < text.len() {
-                        if bytes[index] == b'\\' && index + 1 < text.len() {
-                            index += 2;
-                            continue;
-                        }
-                        if bytes[index] == quote {
-                            break;
-                        }
-                        index += 1;
-                    }
-                    output.push_str("<redacted>");
-                    if index < text.len() && bytes[index] == quote {
-                        output.push(quote as char);
-                        index += 1;
-                    }
-                } else {
-                    while index < text.len()
-                        && if separator == b':' {
-                            !matches!(bytes[index], b'\r' | b'\n')
-                        } else {
-                            !matches!(
-                                bytes[index],
-                                b' ' | b'\t'
-                                    | b'\r'
-                                    | b'\n'
-                                    | b'&'
-                                    | b','
-                                    | b';'
-                                    | b'\''
-                                    | b'"'
-                                    | b'}'
-                                    | b']'
-                                    | b')'
-                            )
-                        }
-                    {
-                        index += 1;
-                    }
-                    output.push_str("<redacted>");
-                }
-                continue;
-            }
-        }
-        index = key_start;
-        let character = text[index..].chars().next().expect("index は文字境界");
-        output.push(character);
-        index += character.len_utf8();
-    }
-    output
-}
+pub(crate) use crate::error::{redact_manifest_error_text, redact_ytdl_sensitive_text};
 
 /// mpv の `--ytdl-raw-options=key=value,...` を yt-dlp 引数へ展開する。
 /// PO Token は `extractor-args=youtube:po_token=<値>` として `--extractor-args <値>` へ写像する。
@@ -1323,5 +1290,117 @@ mod tests {
         )
         .unwrap();
         assert!(manifest.is_live);
+    }
+
+    #[test]
+    fn cancel_token_wakes_waiters_immediately_and_supports_external_atomic() {
+        let token = CancelToken::new();
+        assert!(!token.is_cancelled());
+        assert!(!token.wait_timeout(Duration::from_millis(15)));
+
+        let trigger = token.clone();
+        let started = Instant::now();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            trigger.cancel();
+        });
+        assert!(token.wait_timeout(Duration::from_secs(2)));
+        assert!(token.is_cancelled());
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "CancelToken::cancel() で Condvar 待機が即起床すること"
+        );
+        handle.join().unwrap();
+
+        // 既にキャンセル済みなら wait_cancelled は即座に戻る
+        token.wait_cancelled();
+
+        // 外部 Arc<AtomicBool> ラップ時も cancel 反映を検知して起床できる
+        let external = Arc::new(AtomicBool::new(false));
+        let wrapped = CancelToken::from_atomic(Arc::clone(&external));
+        let ext_trigger = Arc::clone(&external);
+        let ext_handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            ext_trigger.store(true, Ordering::Release);
+        });
+        assert!(wrapped.wait_timeout(Duration::from_secs(2)));
+        assert!(wrapped.is_cancelled());
+        assert!(Arc::ptr_eq(&wrapped.as_atomic(), &external));
+        ext_handle.join().unwrap();
+    }
+
+    #[test]
+    fn ytdl_resolver_pre_cancelled_token_returns_before_spawning() {
+        let token = CancelToken::new();
+        token.cancel();
+        let resolver = YtdlResolver::with_cancel_token(
+            YtdlOptions {
+                enabled: true,
+                executable: "nonexistent-yt-dlp-binary-for-cancel-test".to_string(),
+                ..YtdlOptions::default()
+            },
+            token,
+        );
+        let err = resolver
+            .resolve("https://www.youtube.com/watch?v=test", "best")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("キャンセル"),
+            "事前キャンセル時はプロセス起動せずキャンセルエラーになること: {err}"
+        );
+    }
+
+    #[test]
+    fn wait_for_child_exit_completes_with_wait_and_cancels_promptly() {
+        // 1. キャンセルなし経路（child.wait() 直接待機）
+        #[cfg(windows)]
+        let mut quick_child = Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("quick child spawn");
+        #[cfg(not(windows))]
+        let mut quick_child = Command::new("true")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("quick child spawn");
+        let open_pipes = AtomicUsize::new(0);
+        let status = wait_for_child_exit(&mut quick_child, &open_pipes, None).expect("child wait");
+        assert!(status.success());
+
+        // 2. CancelToken 経路での即座のキャンセル・プロセス終了
+        #[cfg(windows)]
+        let mut slow_child = Command::new("ping")
+            .args(["-n", "10", "127.0.0.1"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("slow child spawn");
+        #[cfg(not(windows))]
+        let mut slow_child = Command::new("sleep")
+            .arg("10")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("slow child spawn");
+        let token = CancelToken::new();
+        let cancel_trigger = token.clone();
+        let cancel_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            cancel_trigger.cancel();
+        });
+        let started = Instant::now();
+        let slow_open_pipes = AtomicUsize::new(2);
+        let err = wait_for_child_exit(&mut slow_child, &slow_open_pipes, Some(&token)).unwrap_err();
+        cancel_thread.join().unwrap();
+        assert!(err.to_string().contains("キャンセル"));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "CancelToken で長時間プロセスが即座に打ち切られること"
+        );
     }
 }

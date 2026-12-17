@@ -1330,3 +1330,170 @@ fn p2_win_003_popover_resize_passthrough_scale_factor_and_pending_resize_validat
         "ScaleFactorChanged による自動閉鎖後に VideoCanvas 上なら自動非表示タイマーが再設定されること"
     );
 }
+
+#[test]
+fn i482_win_01_video_decode_error_warning_deduplicates_by_generation_and_message() {
+    let mut last_logged: Option<(u64, String)> = None;
+
+    // 同一 (generation, error) の連続発生は 1 回目のみ true、2 回目以降は false
+    assert!(present::should_log_video_decode_error(
+        &mut last_logged,
+        1,
+        Some("Invalid data found when processing input"),
+    ));
+    assert!(!present::should_log_video_decode_error(
+        &mut last_logged,
+        1,
+        Some("Invalid data found when processing input"),
+    ));
+
+    // 同一世代でも別エラー文言に変われば再出力する
+    assert!(present::should_log_video_decode_error(
+        &mut last_logged,
+        1,
+        Some("decoder hardware failure"),
+    ));
+    assert!(!present::should_log_video_decode_error(
+        &mut last_logged,
+        1,
+        Some("decoder hardware failure"),
+    ));
+
+    // 世代が進めば同一文言でも再出力する
+    assert!(present::should_log_video_decode_error(
+        &mut last_logged,
+        2,
+        Some("decoder hardware failure"),
+    ));
+    assert!(!present::should_log_video_decode_error(
+        &mut last_logged,
+        2,
+        Some("decoder hardware failure"),
+    ));
+
+    // None でエラー解消後は再クリアされ、再発時は再び出力する
+    assert!(!present::should_log_video_decode_error(
+        &mut last_logged,
+        2,
+        None,
+    ));
+    assert!(last_logged.is_none());
+    assert!(present::should_log_video_decode_error(
+        &mut last_logged,
+        2,
+        Some("decoder hardware failure"),
+    ));
+
+    // PlayerWindowApp の世代切替でも重複抑止状態がリセットされる
+    let mut app = PlayerWindowApp::new(Arc::new(WindowPlaybackLink::new()), "test".into(), None);
+    app.sync_current_frame_generation(1);
+    assert!(present::should_log_video_decode_error(
+        &mut app.last_logged_video_error,
+        1,
+        Some("err"),
+    ));
+    assert!(app.last_logged_video_error.is_some());
+    assert!(app.sync_current_frame_generation(2));
+    assert!(app.last_logged_video_error.is_none());
+}
+
+#[test]
+fn popover_scrollbar_right_strip_left_press_consumes_background_without_selecting_item() {
+    // POP-HIT-03: スクロールバー付き字幕ポップオーバーの右端帯クリックは ConsumeBackground、左側は PressItem
+    let win = (640.0, 400.0);
+    let ctrl = compute_control_bar_layout(win, false, false).expect("ctrl");
+    let tracks: Vec<OverlaySubTrack> = (1..=16)
+        .map(|id| OverlaySubTrack {
+            id,
+            language: format!("lang-{id}"),
+            automatic: false,
+        })
+        .collect();
+    let sub_ids = crate::overlay::build_popover_item_ids(PopoverKind::Subtitle, &tracks);
+    let pop =
+        crate::overlay::compute_popover_layout(PopoverKind::Subtitle, win, &ctrl, &sub_ids, 0)
+            .expect("popover");
+    let ctx = crate::overlay::HitTestContext {
+        window_size_logical: win,
+        overlay_visible: true,
+        fullscreen: false,
+        maximized: false,
+        is_live: false,
+        has_hour: false,
+        popover: Some(&pop),
+    };
+    let row0_y = pop.items[0].rect.y + pop.items[0].rect.height * 0.5;
+
+    let sb_hit =
+        crate::overlay::hit_test_window_with_context((pop.rect.right() - 2.0, row0_y), &ctx);
+    assert_eq!(sb_hit, HitZone::PopoverBackground);
+    assert_eq!(
+        classify_left_press_while_popover_open(sb_hit),
+        PopoverLeftPressDecision::ConsumeBackground
+    );
+
+    let item_hit = crate::overlay::hit_test_window_with_context((pop.rect.x + 12.0, row0_y), &ctx);
+    assert_eq!(item_hit, HitZone::PopoverItem(PopoverItemId::SubtitleNo));
+    assert_eq!(
+        classify_left_press_while_popover_open(item_hit),
+        PopoverLeftPressDecision::PressItem(PopoverItemId::SubtitleNo)
+    );
+}
+
+#[test]
+fn w2b_2_notify_frame_arrival_separates_session_wake_except_protected_conditions() {
+    let link = Arc::new(WindowPlaybackLink::new());
+    link.set_window_mode(true);
+    let frame_calls = Arc::new(AtomicU64::new(0));
+    let session_calls = Arc::new(AtomicU64::new(0));
+    link.set_frame_wake_notify(Some(Arc::new({
+        let c = Arc::clone(&frame_calls);
+        move || {
+            c.fetch_add(1, Ordering::SeqCst);
+        }
+    })));
+    link.set_session_notify(Some(Arc::new({
+        let c = Arc::clone(&session_calls);
+        move || {
+            c.fetch_add(1, Ordering::SeqCst);
+        }
+    })));
+
+    // 1. 初回フレーム到着（first_frame_pending=true）はセッションも起床させること。
+    link.notify_frame_arrival();
+    assert_eq!(frame_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(session_calls.load(Ordering::SeqCst), 1);
+
+    // 2. 定常の窓モード再生中はフレーム到着してもセッションを起床させないこと（60Hz 起床分離）。
+    link.notify_frame_arrival();
+    link.notify_frame_arrival();
+    assert_eq!(frame_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(session_calls.load(Ordering::SeqCst), 1);
+
+    // 3. paused_for_cache=true のときはキャッシュ復帰のためセッションを即時起床させること。
+    link.set_session_paused_for_cache(true);
+    link.notify_frame_arrival();
+    assert_eq!(frame_calls.load(Ordering::SeqCst), 4);
+    assert_eq!(session_calls.load(Ordering::SeqCst), 2);
+    link.set_session_paused_for_cache(false);
+
+    // 4. ヘッドレス時の映像のみ再生（video_only_eof_wait）ではフレーム到着でセッションを起床させること。
+    let video_shared = Arc::new(crate::ffmpeg::VideoPlaybackShared::with_cache_capacity(
+        crate::model::VideoParams {
+            width: 2,
+            height: 2,
+            fps: 60.0,
+            sar_num: 1,
+            sar_den: 1,
+        },
+        crate::hdr::VideoColorMetadata::default(),
+        1024,
+    ));
+    link.set_window_mode(false);
+    link.set_playback(Some(Arc::clone(&video_shared)), None, 0.0, 1.0, 1);
+    let baseline = session_calls.load(Ordering::SeqCst);
+    // 1 回目（first_frame_pending=true）と 2 回目（video_only_eof_wait=true）の双方で起床する。
+    link.notify_frame_arrival();
+    link.notify_frame_arrival();
+    assert_eq!(session_calls.load(Ordering::SeqCst), baseline + 2);
+}

@@ -13,7 +13,7 @@ use gpui::{
 };
 
 use crate::image_cache::ImageCache;
-use crate::logic::video_actions::{fallback_thumbnail_url, initial_thumbnail_url};
+use crate::logic::video_actions::{fallback_thumbnail_url, is_allowed_thumbnail_url};
 use crate::theme::{DensityMetrics, Theme};
 
 /// 失敗サムネイル URL キャッシュの最大件数（無制限増大を防ぐ有界上限）。
@@ -70,6 +70,73 @@ pub enum ThumbResolve {
     Failed,
 }
 
+/// 検証済みのサムネイル URL が `mqdefault.jpg` への優先正規化対象となる静的 URL かを判定する。
+///
+/// 対象は `ytimg.com` / `*.ytimg.com` のパスが厳密に
+/// `/vi/<video_id>/(hqdefault|sddefault|maxresdefault|0).jpg` に一致し、
+/// クエリ文字列（`?sqp=` 等）・フラグメント・`_live.jpg` を含まない URL のみに限定する。
+fn is_static_normalizable_thumbnail_url(video_id: &str, url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if !(host == "ytimg.com" || host.ends_with(".ytimg.com")) {
+        return false;
+    }
+    let Some(rest) = parsed.path().strip_prefix("/vi/") else {
+        return false;
+    };
+    let Some((path_video_id, file_name)) = rest.split_once('/') else {
+        return false;
+    };
+    if path_video_id != video_id {
+        return false;
+    }
+    matches!(
+        file_name,
+        "hqdefault.jpg" | "sddefault.jpg" | "maxresdefault.jpg" | "0.jpg"
+    )
+}
+
+/// 動画 ID とメタデータ由来サムネイル URL から `(primary, fallback)` URL ペアを解決する。
+///
+/// - `video_id` が不正な場合は `(None, None)` を返す。
+/// - `thumbnail_url` が `is_allowed_thumbnail_url` を通過し、厳密な静的パス
+///   `/vi/<video_id>/(hqdefault|sddefault|maxresdefault|0).jpg`（クエリ・`_live.jpg` なし）に
+///   一致する場合は、ネイティブ 16:9（320x180）の `mqdefault.jpg` をプライマリ、
+///   元の検証済み `thumbnail_url` をフォールバックへペア反転して返す。
+/// - 上記以外の許可済み URL はそのままプライマリとし、`mqdefault.jpg` と異なる場合のみ
+///   `mqdefault.jpg` をフォールバックとして返す。
+/// - `thumbnail_url` が未指定・空白・非許可 URL の場合は `(Some(mqdefault.jpg), None)` を返す。
+pub fn resolve_thumbnail_pair(
+    video_id: &str,
+    thumbnail_url: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    if !ytb_core::model::is_video_id(video_id) {
+        return (None, None);
+    }
+    let mq = fallback_thumbnail_url(video_id);
+    let Some(valid_url) = thumbnail_url
+        .map(str::trim)
+        .filter(|s| is_allowed_thumbnail_url(s))
+    else {
+        return (Some(mq), None);
+    };
+    if is_static_normalizable_thumbnail_url(video_id, valid_url) {
+        return (Some(mq), Some(valid_url.to_string()));
+    }
+    if valid_url == mq {
+        (Some(mq), None)
+    } else {
+        (Some(valid_url.to_string()), Some(mq))
+    }
+}
+
 /// 動画サムネイルの非同期取得状態（取得中重複抑止・失敗 URL 記録）を管理するトラッカー。
 ///
 /// ポーリングを持たず、描画・一覧読込時のキャッシュミスでのみ取得タスクを起動するため
@@ -92,11 +159,9 @@ impl ThumbnailTracker {
         video_id: &str,
         thumbnail_url: Option<&str>,
     ) -> ThumbResolve {
-        if !ytb_core::model::is_video_id(video_id) {
+        let (Some(primary), fallback) = resolve_thumbnail_pair(video_id, thumbnail_url) else {
             return ThumbResolve::Failed;
-        }
-        let primary = initial_thumbnail_url(video_id, thumbnail_url);
-        let fallback = fallback_thumbnail_url(video_id);
+        };
 
         if !self.failed.contains(&primary) {
             if let Some(img) = cache.get(&primary) {
@@ -104,20 +169,22 @@ impl ThumbnailTracker {
             }
             return ThumbResolve::NeedsFetch {
                 video_id: video_id.to_string(),
-                is_fallback: primary == fallback,
+                is_fallback: fallback.is_none(),
                 url: primary,
             };
         }
 
-        if primary != fallback && !self.failed.contains(&fallback) {
-            if let Some(img) = cache.get(&fallback) {
-                return ThumbResolve::Ready(img);
+        if let Some(fallback) = fallback {
+            if !self.failed.contains(&fallback) {
+                if let Some(img) = cache.get(&fallback) {
+                    return ThumbResolve::Ready(img);
+                }
+                return ThumbResolve::NeedsFetch {
+                    video_id: video_id.to_string(),
+                    url: fallback,
+                    is_fallback: true,
+                };
             }
-            return ThumbResolve::NeedsFetch {
-                video_id: video_id.to_string(),
-                url: fallback,
-                is_fallback: true,
-            };
         }
 
         ThumbResolve::Failed
@@ -134,6 +201,11 @@ impl ThumbnailTracker {
 
     /// 取得成功時に in-flight 状態を解除する。
     pub fn finish_ok(&mut self, url: &str) {
+        self.in_flight.remove(url);
+    }
+
+    /// 取得キャンセル時に in-flight 状態のみを解除する（`failed` 集合へは登録しない）。
+    pub fn cancel_in_flight(&mut self, url: &str) {
         self.in_flight.remove(url);
     }
 
@@ -179,8 +251,17 @@ pub struct VideoRowSlots {
     pub on_context_menu: Option<RowContextMenuCallback>,
 }
 
-/// 共有動画行要素を構築する。
+/// 共有動画行要素を構築する（既存画面向け後方互換ラッパ）。
 pub fn video_row(props: VideoRowProps, slots: VideoRowSlots) -> impl IntoElement {
+    video_row_with_uid(props, None, slots)
+}
+
+/// 共有動画行要素を構築する（`row_uid` 指定時はタイトル `ElementId` の文字列確保を省略）。
+pub fn video_row_with_uid(
+    props: VideoRowProps,
+    row_uid: Option<u64>,
+    slots: VideoRowSlots,
+) -> impl IntoElement {
     let theme = props.theme;
     let thumb_w = props.thumb_size.width_px(props.metrics);
     let thumb_h = props.thumb_size.height_px(props.metrics);
@@ -217,7 +298,10 @@ pub fn video_row(props: VideoRowProps, slots: VideoRowSlots) -> impl IntoElement
     }
 
     // タイトル（on_play 指定時はクリック再生可能なボタン）
-    let title_id = SharedString::from(format!("{}-title", props.id));
+    let title_id: ElementId = match row_uid {
+        Some(uid) => ("video-row-title", uid).into(),
+        None => SharedString::from(format!("{}-title", props.id)).into(),
+    };
     let title_line_h = if props.dense { 16.0 } else { 19.0 };
     let title_el = if let Some(on_play) = slots.on_play {
         let mut btn = div()
@@ -341,7 +425,8 @@ pub fn video_row(props: VideoRowProps, slots: VideoRowSlots) -> impl IntoElement
         row = row.child(thumb_box).child(meta);
         if props.actions_placement == ActionsPlacement::Side {
             if let Some(actions_el) = actions.take() {
-                row = row.child(div().flex_shrink_0().child(actions_el));
+                // 右端スクロールバーの 10px ヒット帯と操作ボタンの物理干渉を防ぐため局所的に右余白を拡張する
+                row = row.child(div().flex_shrink_0().pr(px(6.0)).child(actions_el));
             }
         }
     }
@@ -390,46 +475,49 @@ mod tests {
         assert_eq!(ThumbSize::Lg.width_px(comp), 120.0);
     }
 
-    /// VR-02: プライマリ失敗後に `mqdefault.jpg` へフォールバックし、再失敗時は `Failed` へ遷移する。
+    /// VR-02: 静的 `hqdefault.jpg` は `mqdefault.jpg` へ優先正規化＋ペア反転され、
+    /// プライマリ失敗後に元の `hqdefault.jpg` へフォールバックし、再失敗時は `Failed` へ遷移する。
     #[test]
     fn vr_02_thumbnail_tracker_fallback_and_dedup() {
-        let http = ytb_core::util::http::HttpClients::new().unwrap().standard;
+        let http = ytb_core::util::http::HttpClients::new()
+            .unwrap()
+            .no_redirect;
         let cache = ImageCache::new(http, ImageCacheConfig::default());
         let mut tracker = ThumbnailTracker::new();
-        let primary = "https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg";
-        let fallback = "https://i.ytimg.com/vi/jNQXAC9IVRw/mqdefault.jpg";
+        let original = "https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg";
+        let mq = "https://i.ytimg.com/vi/jNQXAC9IVRw/mqdefault.jpg";
 
-        match tracker.resolve(&cache, "jNQXAC9IVRw", Some(primary)) {
+        match tracker.resolve(&cache, "jNQXAC9IVRw", Some(original)) {
             ThumbResolve::NeedsFetch {
                 url, is_fallback, ..
             } => {
-                assert_eq!(url, primary);
+                assert_eq!(url, mq);
                 assert!(!is_fallback);
             }
-            other => panic!("expected primary NeedsFetch, got {other:?}"),
+            other => panic!("expected normalized mqdefault NeedsFetch, got {other:?}"),
         }
 
         // 同一 URL の二重起動を抑止する
-        assert!(tracker.mark_in_flight(primary));
-        assert!(!tracker.mark_in_flight(primary));
+        assert!(tracker.mark_in_flight(mq));
+        assert!(!tracker.mark_in_flight(mq));
 
-        // プライマリ失敗時は mqdefault.jpg へフォールバック
-        tracker.finish_err(primary);
-        match tracker.resolve(&cache, "jNQXAC9IVRw", Some(primary)) {
+        // プライマリ（mqdefault.jpg）失敗時は元の検証済み hqdefault.jpg へフォールバック
+        tracker.finish_err(mq);
+        match tracker.resolve(&cache, "jNQXAC9IVRw", Some(original)) {
             ThumbResolve::NeedsFetch {
                 url, is_fallback, ..
             } => {
-                assert_eq!(url, fallback);
+                assert_eq!(url, original);
                 assert!(is_fallback);
             }
-            other => panic!("expected fallback NeedsFetch, got {other:?}"),
+            other => panic!("expected fallback to original hqdefault NeedsFetch, got {other:?}"),
         }
 
         // フォールバックも失敗したら Failed（下地色のみ）
-        assert!(tracker.mark_in_flight(fallback));
-        tracker.finish_err(fallback);
+        assert!(tracker.mark_in_flight(original));
+        tracker.finish_err(original);
         assert!(matches!(
-            tracker.resolve(&cache, "jNQXAC9IVRw", Some(primary)),
+            tracker.resolve(&cache, "jNQXAC9IVRw", Some(original)),
             ThumbResolve::Failed
         ));
     }
@@ -460,6 +548,162 @@ mod tests {
                 assert!(is_fallback);
             }
             other => panic!("expected mqdefault fallback, got {other:?}"),
+        }
+    }
+
+    /// VR-04: 静的対象 URL（`hqdefault`/`sddefault`/`maxresdefault`/`0`.jpg）のみペア反転正規化する。
+    #[test]
+    fn vr_04_resolve_thumbnail_pair_normalizes_static_variants_and_inverts_fallback() {
+        let vid = "jNQXAC9IVRw";
+        let mq = "https://i.ytimg.com/vi/jNQXAC9IVRw/mqdefault.jpg";
+
+        for raw in [
+            "https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg",
+            "https://i.ytimg.com/vi/jNQXAC9IVRw/sddefault.jpg",
+            "https://i.ytimg.com/vi/jNQXAC9IVRw/maxresdefault.jpg",
+            "https://i.ytimg.com/vi/jNQXAC9IVRw/0.jpg",
+            "https://i9.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg",
+            "  https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg  ",
+        ] {
+            let trimmed = raw.trim();
+            assert_eq!(
+                resolve_thumbnail_pair(vid, Some(raw)),
+                (Some(mq.to_string()), Some(trimmed.to_string())),
+                "expected pair inversion for {raw}"
+            );
+        }
+
+        // 既に canonical な mqdefault.jpg の場合は重複フォールバックを持たない
+        assert_eq!(
+            resolve_thumbnail_pair(vid, Some(mq)),
+            (Some(mq.to_string()), None)
+        );
+    }
+
+    /// VR-05: `_live.jpg`・クエリ文字列（`?sqp=` 等）・フラグメント・別動画 ID・対象外パスは正規化しない。
+    #[test]
+    fn vr_05_resolve_thumbnail_pair_excludes_live_query_and_non_matching_urls() {
+        let vid = "jNQXAC9IVRw";
+        let mq = "https://i.ytimg.com/vi/jNQXAC9IVRw/mqdefault.jpg";
+
+        let non_normalized = [
+            "https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault_live.jpg",
+            "https://i.ytimg.com/vi/jNQXAC9IVRw/sddefault_live.jpg",
+            "https://i.ytimg.com/vi/jNQXAC9IVRw/maxresdefault_live.jpg",
+            "https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg?sqp=-oaymwEcCNACELwBSFXyq4qpAw4IARUAAIhCGAFwAcABBg==",
+            "https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg?v=12345",
+            "https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg?",
+            "https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg#frag",
+            "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+            "https://i.ytimg.com/vi/jNQXAC9IVRw/default.jpg",
+            "https://i.ytimg.com/vi_webp/jNQXAC9IVRw/hqdefault.webp",
+            "https://yt3.ggpht.com/vi/jNQXAC9IVRw/hqdefault.jpg",
+        ];
+
+        for url in non_normalized {
+            assert_eq!(
+                resolve_thumbnail_pair(vid, Some(url)),
+                (Some(url.to_string()), Some(mq.to_string())),
+                "expected no normalization for {url}"
+            );
+        }
+
+        // ThumbnailTracker でも ?sqp= / _live.jpg は元 URL をプライマリとし、失敗時のみ mqdefault へ退避
+        let http = ytb_core::util::http::HttpClients::new()
+            .unwrap()
+            .no_redirect;
+        let cache = ImageCache::new(http, ImageCacheConfig::default());
+        let mut tracker = ThumbnailTracker::new();
+        let sqp_url = "https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg?sqp=abc";
+        match tracker.resolve(&cache, vid, Some(sqp_url)) {
+            ThumbResolve::NeedsFetch {
+                url, is_fallback, ..
+            } => {
+                assert_eq!(url, sqp_url);
+                assert!(!is_fallback);
+            }
+            other => panic!("expected original sqp url first, got {other:?}"),
+        }
+        tracker.finish_err(sqp_url);
+        match tracker.resolve(&cache, vid, Some(sqp_url)) {
+            ThumbResolve::NeedsFetch {
+                url, is_fallback, ..
+            } => {
+                assert_eq!(url, mq);
+                assert!(is_fallback);
+            }
+            other => panic!("expected mqdefault fallback after sqp error, got {other:?}"),
+        }
+    }
+
+    /// VR-06: 不正 `video_id` は `(None, None)`、allowlist 拒否 URL と未指定時は `(Some(mqdefault.jpg), None)` を返す。
+    #[test]
+    fn vr_06_resolve_thumbnail_pair_enforces_video_id_and_allowlist() {
+        let vid = "jNQXAC9IVRw";
+        let mq = "https://i.ytimg.com/vi/jNQXAC9IVRw/mqdefault.jpg";
+
+        assert_eq!(
+            resolve_thumbnail_pair(
+                "../bad",
+                Some("https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg")
+            ),
+            (None, None)
+        );
+        assert_eq!(
+            resolve_thumbnail_pair(vid, None),
+            (Some(mq.to_string()), None)
+        );
+        assert_eq!(
+            resolve_thumbnail_pair(vid, Some("   ")),
+            (Some(mq.to_string()), None)
+        );
+
+        for disallowed in [
+            "http://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg",
+            "https://evil.example/vi/jNQXAC9IVRw/hqdefault.jpg",
+            "https://i.ytimg.com:8443/vi/jNQXAC9IVRw/hqdefault.jpg",
+            "https://user@i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg",
+            "file:///C:/Windows/win.ini",
+        ] {
+            assert_eq!(
+                resolve_thumbnail_pair(vid, Some(disallowed)),
+                (Some(mq.to_string()), None),
+                "expected allowlist rejection for {disallowed}"
+            );
+        }
+    }
+
+    /// VR-07: `cancel_in_flight` は `in_flight` のみ解除し `failed` へ登録せず再取得可能を維持する。
+    #[test]
+    fn vr_07_thumbnail_tracker_cancel_in_flight_prevents_permanent_blank() {
+        let http = ytb_core::util::http::HttpClients::new()
+            .unwrap()
+            .no_redirect;
+        let cache = ImageCache::new(http, ImageCacheConfig::default());
+        let mut tracker = ThumbnailTracker::new();
+        let vid = "jNQXAC9IVRw";
+        let mq = "https://i.ytimg.com/vi/jNQXAC9IVRw/mqdefault.jpg";
+
+        assert!(tracker.mark_in_flight(mq));
+        assert!(!tracker.mark_in_flight(mq));
+
+        // キャンセル時は in_flight のみ解除され、failed には入らない
+        tracker.cancel_in_flight(mq);
+        assert!(tracker.mark_in_flight(mq));
+        tracker.cancel_in_flight(mq);
+
+        // resolve も依然としてプライマリ URL の NeedsFetch を返す（永久 Failed / フォールバック化しない）
+        match tracker.resolve(&cache, vid, None) {
+            ThumbResolve::NeedsFetch {
+                video_id,
+                url,
+                is_fallback,
+            } => {
+                assert_eq!(video_id, vid);
+                assert_eq!(url, mq);
+                assert!(is_fallback);
+            }
+            other => panic!("expected retryable NeedsFetch after cancel, got {other:?}"),
         }
     }
 }

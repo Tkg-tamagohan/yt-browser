@@ -22,15 +22,17 @@ impl SelectOption {
 
 /// セグメント式のインライン選択肢コンポーネント（クリックで即時切替）。
 pub fn select_group(
-    id_prefix: &'static str,
+    id_prefix: impl Into<SharedString>,
     label: impl Into<SharedString>,
     options: &[SelectOption],
     selected_value: &str,
     theme: Theme,
     on_select: impl Fn(SharedString, &ClickEvent, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
+    let id_prefix: SharedString = id_prefix.into();
     let mut row = div()
         .flex()
+        .flex_wrap()
         .items_center()
         .gap_1()
         .p(px(2.0))
@@ -44,23 +46,23 @@ pub fn select_group(
         let value = opt.value.clone();
         let cb = on_select.clone();
         let item = div()
-            .id((id_prefix, idx))
+            .id((id_prefix.clone(), idx))
             .px_2p5()
             .py_1()
             .rounded_sm()
             .text_xs()
-            .cursor_pointer()
             .bg(if active {
-                theme.bg_hover
+                theme.bg_selected
             } else {
                 theme.bg_deep
             })
             .text_color(if active {
-                theme.nav_active_fg
+                theme.accent_bright
             } else {
                 theme.fg_dim
             })
             .hover(move |s| s.bg(theme.bg_hover))
+            .active(move |s| s.bg(theme.bg_active))
             .on_click(move |ev, win, cx| cb(value.clone(), ev, win, cx))
             .child(opt.label.clone());
         row = row.child(item);
@@ -68,6 +70,7 @@ pub fn select_group(
 
     div()
         .flex()
+        .flex_wrap()
         .items_center()
         .gap_2()
         .child(

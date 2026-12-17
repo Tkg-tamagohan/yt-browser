@@ -727,7 +727,7 @@ fn feed_list_filtered_query_plans_avoid_table_scan_and_temp_btree() {
         },
         PlanProbe {
             category_id: Some(cat.id),
-            days: Some(30),
+            days: Some("2026-10-20T00:00:00+00:00"),
             kind: Some("video"),
             show_shorts: 0,
             cur_pub: Some("2026-11-20T10:00:00+00:00"),
@@ -738,13 +738,18 @@ fn feed_list_filtered_query_plans_avoid_table_scan_and_temp_btree() {
         for (unread_only, ch, expected_index) in cases {
             for probe in &filter_variants {
                 let label = format!(
-                    "[{stage}] unread_only={unread_only}, ch={ch:?}, cat={:?}",
-                    probe.category_id
+                    "[{stage}] unread_only={unread_only}, ch={ch:?}, cat={:?}, days={:?}",
+                    probe.category_id, probe.days
                 );
                 assert_query_plan_uses_index(
                     conn,
                     &label,
-                    crate::db::feed::feed_list_filtered_sql(unread_only, ch.is_some()),
+                    crate::db::feed::feed_list_filtered_sql_with_desc(
+                        unread_only,
+                        ch.is_some(),
+                        probe.days.is_some(),
+                        true,
+                    ),
                     ch,
                     probe,
                     &[expected_index],
@@ -853,4 +858,83 @@ fn feed_list_filtered_query_plans_avoid_table_scan_and_temp_btree() {
         conn.execute_batch("ANALYZE;").unwrap();
         assert_plans(&conn, "after_analyze");
     }
+}
+
+/// CORE-OPT-04: `days` フィルタの境界値（UTC+09:00 / -07:00 / Z / スペース区切りが
+/// v28 相当の UTC `+00:00` 正規化後にレンジ走査で正しく包含・除外されること）を検証する。
+#[test]
+fn feed_days_filter_range_scan_and_utc_normalization_boundaries() {
+    let db = Db::connect_in_memory().unwrap();
+    let ch = "UCdays00000000000000001";
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let recent_utc = crate::util::iso_utc(now_ms - 12 * 3_600_000);
+    let old_utc = crate::util::iso_utc(now_ms - 3 * 86_400_000);
+    // Z 終端・+09:00・-07:00・スペース区切りの生表記
+    let z_recent = recent_utc.replace("+00:00", "Z");
+    let jst_recent = {
+        let jst_str = crate::util::iso_utc(now_ms - 10 * 3_600_000 + 9 * 3_600_000);
+        jst_str.replace("+00:00", "+09:00")
+    };
+    let pdt_old = {
+        let pdt_str = crate::util::iso_utc(now_ms - 4 * 86_400_000 - 7 * 3_600_000);
+        pdt_str.replace("+00:00", "-07:00")
+    };
+    let space_recent = recent_utc.replace('T', " ").replace("+00:00", "");
+
+    // 旧形式の混在データを直接挿入したあと、v28 SQL を再適用して正規化後クエリを検証する
+    subscribe_ch(&db, ch, &[]);
+    {
+        let conn = db.lock().unwrap();
+        for (vid, pub_at) in [
+            ("days_z_rec1", z_recent.as_str()),
+            ("days_jst_r1", jst_recent.as_str()),
+            ("days_spc_r1", space_recent.as_str()),
+            ("days_pdt_o1", pdt_old.as_str()),
+            ("days_old_u1", old_utc.as_str()),
+        ] {
+            conn.execute(
+                "INSERT INTO videos
+                   (video_id, channel_id, channel_title, title, published_at, kind, is_read, ingested)
+                 VALUES (?1, ?2, 'CH', ?1, ?3, 'video', 0, 1)",
+                rusqlite::params![vid, ch, pub_at],
+            )
+            .unwrap();
+        }
+        // NULL published_at は days フィルタで除外されること
+        conn.execute(
+            "INSERT INTO videos
+               (video_id, channel_id, channel_title, title, published_at, kind, is_read, ingested)
+             VALUES ('days_null01', ?1, 'CH', 'NULL', NULL, 'video', 0, 1)",
+            [ch],
+        )
+        .unwrap();
+        let v28 = crate::db::migrations::MIGRATIONS
+            .iter()
+            .find(|m| m.version == 28)
+            .unwrap();
+        conn.execute_batch(v28.sql).unwrap();
+    }
+
+    let items = db
+        .feed_list_filtered(
+            &FeedFilter {
+                days: Some(2),
+                channel_id: Some(ch.to_string()),
+                ..FeedFilter::default()
+            },
+            true,
+            FEED_LIST_LIMIT,
+            |_| true,
+        )
+        .unwrap();
+    let got_ids: Vec<&str> = items.iter().map(|i| i.video_id.as_str()).collect();
+    assert!(got_ids.contains(&"days_z_rec1"), "{got_ids:?}");
+    assert!(got_ids.contains(&"days_jst_r1"), "{got_ids:?}");
+    assert!(got_ids.contains(&"days_spc_r1"), "{got_ids:?}");
+    assert!(!got_ids.contains(&"days_pdt_o1"), "{got_ids:?}");
+    assert!(!got_ids.contains(&"days_old_u1"), "{got_ids:?}");
+    assert!(!got_ids.contains(&"days_null01"), "{got_ids:?}");
 }

@@ -3,18 +3,14 @@
 // build.rs の D3DCompile でビルド時に DXBC (*.cso) へ事前コンパイルして埋め込む。
 
 cbuffer ColorParams : register(b0) {
-    uint matrix_kind;
-    uint transfer_kind;
-    uint tone_mapping;
-    uint output_kind;
-    float source_peak_nits;
-    float target_peak_nits;
-    uint range_full;
-    uint bit_depth;
-    float sample_scale;
-    uint plane_layout;
-    float uv_max_x;
-    float uv_max_y;
+    uint4 flags;              // (transfer_kind, tone_mapping, output_kind, plane_layout)
+    float4 yuv_quant;         // (y_mul, y_add, uv_mul, uv_add)
+    float4 yuv_matrix;        // (r_v, g_u, g_v, b_u)
+    float4 uv_bounds;         // (uv_max_x, uv_max_y, y_uv_limit_x, y_uv_limit_y)
+    float4 uv_chroma_and_hdr; // (c_uv_limit_x, c_uv_limit_y, hdr_norm_scale, scrgb_scale)
+    float4 tm0;
+    float4 tm1;
+    float4 tm2;
 };
 
 cbuffer ArraySliceParams : register(b1) {
@@ -129,103 +125,51 @@ float hable_curve(float x) {
     return (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14);
 }
 
-float mobius_tone_channel(float sig, float sig_peak) {
-    if (sig_peak <= 1.000001) {
+float mobius_tone_channel(float sig) {
+    // tm0 = (a, b, scale, j_or_bypass_threshold)
+    if (sig <= tm0.w) {
         return sig;
     }
-    const float j = 0.3;
-    float a = -j * j * (sig_peak - 1.0) / (j * j - 2.0 * j + sig_peak);
-    float b = (j * j - 2.0 * j * sig_peak + sig_peak) / max(0.000001, sig_peak - 1.0);
-    float scale = (b * b + 2.0 * b * j + j * j) / (b - a);
-    if (sig <= j) {
-        return sig;
-    }
-    return scale * (sig + a) / (sig + b);
+    return tm0.z * (sig + tm0.x) / (sig + tm0.y);
 }
 
-float reinhard_tone_channel(float sig, float sig_peak) {
-    const float contrast = 0.5;
-    const float offset = (1.0 - contrast) / contrast;
-    float scale = (sig_peak + offset) / max(sig_peak, 0.000001);
-    return sig / max(sig + offset, 0.000001) * scale;
+float reinhard_tone_channel(float sig) {
+    // tm0 = (offset, scale, 0, 0)
+    return sig / max(sig + tm0.x, 0.000001) * tm0.y;
 }
 
-float gamma_tone_channel(float sig, float sig_peak) {
-    const float cutoff = 0.05;
-    const float gamma = 1.0 / 1.8;
-    float scale = pow(cutoff / max(sig_peak, 0.000001), gamma) / cutoff;
-    if (sig <= cutoff) {
-        return scale * sig;
+float gamma_tone_channel(float sig) {
+    // tm0 = (scale, inv_peak, cutoff, gamma)
+    if (sig <= tm0.z) {
+        return tm0.x * sig;
     }
-    return pow(max(sig, 0.0) / max(sig_peak, 0.000001), gamma);
+    return pow(max(sig, 0.0) * tm0.y, tm0.w);
 }
 
-float smoothstep_unit(float edge0, float edge1, float value) {
-    if (edge0 == edge1) {
-        return (value >= edge0) ? 1.0 : 0.0;
-    }
-    float x = saturate((value - edge0) / (edge1 - edge0));
-    return x * x * (3.0 - 2.0 * x);
-}
-
-float spline_tone_channel(float sig, float sig_peak) {
-    const float output_peak_nits = 100.0;
-    float input_peak_nits = max(sig_peak * output_peak_nits, output_peak_nits);
-    float input_nits = clamp(sig, 0.0, sig_peak) * output_peak_nits;
-    float input_max = pq_encode_channel(input_peak_nits / 10000.0);
-    float output_max = pq_encode_channel(output_peak_nits / 10000.0);
-    float x = pq_encode_channel(clamp(input_nits, 0.0, input_peak_nits) / 10000.0);
-
-    const float knee_min = 0.1;
-    const float knee_max = 0.8;
-    float src_pivot = clamp(input_max * 0.4, input_max * knee_min, input_max * knee_max);
-    float target_ratio = src_pivot / max(input_max, 0.0000001);
-    float adapted = output_max * target_ratio;
-    float dst_knee_min = output_max * knee_min;
-    float dst_knee_max = output_max * knee_max;
-    float adaptation = lerp(1.0, 0.3, smoothstep_unit(0.0, dst_knee_min, src_pivot));
-    float dst_pivot = max(lerp(min(src_pivot, dst_knee_max), adapted, adaptation), dst_knee_min);
-
-    float slope = dst_pivot / max(src_pivot, 0.0000001);
-    float ratio = clamp(1.5 * (input_max / max(output_max, 0.0000001) - 1.0), 0.2, 1.2);
-    slope = pow(slope, 0.5 * ratio);
-
-    float in_min = -src_pivot;
-    float in_max = input_max - src_pivot;
-    float out_min = -dst_pivot;
-    float out_max = output_max - dst_pivot;
-    const float linear_seg = 0.9 * 0.15;
-    float xu = 0.0;
-    if (slope * in_max > out_max) {
-        xu = linear_seg * out_max / max(slope, 0.0000001);
-    }
-    float yu = slope * xu;
-    float pk = (slope * in_min - out_min) / max(out_min * in_min, 0.0000001);
-    float qk = (slope * (in_max - xu) - (out_max - yu))
-        / max((out_max - yu) * (in_max - xu), 0.0000001);
-
-    x = x - src_pivot;
-    if (x > xu) {
-        x = yu + slope * (x - xu) / (1.0 + qk * (x - xu));
+float spline_tone_channel(float sig) {
+    // tm0 = (src_pivot, dst_pivot, output_max, slope)
+    // tm1 = (xu, yu, pk, qk)
+    // tm2 = (normalized_peak, output_peak_nits / 10000, 10000 / output_peak_nits, input_peak_nits / 10000)
+    float input_norm = clamp(clamp(sig, 0.0, tm2.x) * tm2.y, 0.0, tm2.w);
+    float x = pq_encode_channel(input_norm) - tm0.x;
+    if (x > tm1.x) {
+        float dx = x - tm1.x;
+        x = tm1.y + tm0.w * dx / (1.0 + tm1.w * dx);
     } else if (x > 0.0) {
-        x = x * slope;
+        x = x * tm0.w;
     } else {
-        x = slope * x / (1.0 + pk * x);
+        x = tm0.w * x / (1.0 + tm1.z * x);
     }
-    x = clamp(x + dst_pivot, 0.0, output_max);
-    float output_nits = pq_eotf_channel(x) * 10000.0;
-    return saturate(output_nits / output_peak_nits);
+    x = clamp(x + tm0.y, 0.0, tm0.z);
+    return saturate(pq_eotf_channel(x) * tm2.z);
 }
 
-float bt2446a_tone_channel(float sig, float sig_peak, float dst_peak) {
-    float output_peak_nits = max(dst_peak * 203.0, 1.0);
-    float input_peak_nits = max(sig_peak * output_peak_nits, output_peak_nits);
-    float input_nits = max(sig, 0.0) * output_peak_nits;
-    float phdr = 1.0 + 32.0 * pow(input_peak_nits / 10000.0, 1.0 / 2.4);
-    float psdr = 1.0 + 32.0 * pow(output_peak_nits / 10000.0, 1.0 / 2.4);
-    float input_normalized = saturate(input_nits / input_peak_nits);
+float bt2446a_tone_channel(float sig) {
+    // tm0 = (in_norm_scale, phdr - 1, 1 / ln(phdr), psdr)
+    // tm1 = (1 / (psdr - 1), 0, 0, 0)
+    float input_normalized = saturate(max(sig, 0.0) * tm0.x);
     float x = pow(input_normalized, 1.0 / 2.4);
-    x = log(1.0 + (phdr - 1.0) * x) / log(phdr);
+    x = log(1.0 + tm0.y * x) * tm0.z;
     if (x <= 0.7399) {
         x = 1.0770 * x;
     } else if (x < 0.9909) {
@@ -233,86 +177,92 @@ float bt2446a_tone_channel(float sig, float sig_peak, float dst_peak) {
     } else {
         x = 0.5 * x + 0.5;
     }
-    x = (pow(psdr, x) - 1.0) / (psdr - 1.0);
-    float white = pow(output_peak_nits, 1.0 / 2.4);
-    float output_nits = pow(max(white * x, 0.0), 2.4);
-    return saturate(output_nits / output_peak_nits);
+    x = (pow(tm0.w, x) - 1.0) * tm1.x;
+    return saturate(pow(max(x, 0.0), 2.4));
 }
 
-float bt2390_tone_channel(float sig, float sig_peak, float dst_peak) {
-    float encoded_sig = pq_encode_channel(sig * 203.0 / 10000.0);
-    float encoded_peak = max(pq_encode_channel(sig_peak * 203.0 / 10000.0), 0.0000001);
-    float scale = 1.0 / encoded_peak;
-    float normalized_sig = encoded_sig * scale;
-    float max_lum = pq_encode_channel(dst_peak * 203.0 / 10000.0) * scale;
-    float ks = 1.5 * max_lum - 0.5;
+float bt2390_tone_channel(float linear_val) {
+    // tm0 = (encoded_peak, scale, max_lum, ks)
+    // tm1 = (1 - ks, 1 / max(1 - ks, 1e-7), out_scale, reference_peak / 10000)
+    float encoded_sig = pq_encode_channel(linear_val * tm1.w);
+    float normalized_sig = encoded_sig * tm0.y;
     float mapped = normalized_sig;
-    if (normalized_sig >= ks) {
-        float tb = saturate((normalized_sig - ks) / max(1.0 - ks, 0.0000001));
+    if (normalized_sig >= tm0.w) {
+        float tb = saturate((normalized_sig - tm0.w) * tm1.y);
         float tb2 = tb * tb;
         float tb3 = tb2 * tb;
-        mapped = (2.0 * tb3 - 3.0 * tb2 + 1.0) * ks
-            + (tb3 - 2.0 * tb2 + tb) * (1.0 - ks)
-            + (-2.0 * tb3 + 3.0 * tb2) * max_lum;
+        mapped = (2.0 * tb3 - 3.0 * tb2 + 1.0) * tm0.w
+            + (tb3 - 2.0 * tb2 + tb) * tm1.x
+            + (-2.0 * tb3 + 3.0 * tb2) * tm0.z;
     }
-    float encoded_out = mapped * encoded_peak;
-    float linear_ref = pq_eotf_channel(encoded_out) * (10000.0 / 203.0);
-    return saturate(linear_ref / max(dst_peak, 0.0000001));
+    float encoded_out = mapped * tm0.x;
+    return saturate(pq_eotf_channel(encoded_out) * tm1.z);
 }
 
 float3 decode_yuv(float y, float u, float v) {
-    float quantum = exp2((float)(bit_depth - 8u));
-    float max_code = exp2((float)bit_depth) - 1.0;
-    float center = 128.0 * quantum / max_code;
-    float yy = y;
-    float uu = u - center;
-    float vv = v - center;
-    if (range_full == 0u) {
-        float black = 16.0 * quantum / max_code;
-        float y_scale = max_code / (219.0 * quantum);
-        float uv_scale = max_code / (224.0 * quantum);
-        yy = y_scale * (y - black);
-        uu = uv_scale * (u - center);
-        vv = uv_scale * (v - center);
-    }
-    if (matrix_kind == 2u) {
-        return float3(
-            yy + 1.474600 * vv,
-            yy - 0.164553 * uu - 0.571353 * vv,
-            yy + 1.881400 * uu
-        );
-    }
-    if (matrix_kind == 1u) {
-        return float3(
-            yy + 1.574800 * vv,
-            yy - 0.187324 * uu - 0.468124 * vv,
-            yy + 1.855600 * uu
-        );
-    }
+    float yy = y * yuv_quant.x + yuv_quant.y;
+    float uu = u * yuv_quant.z + yuv_quant.w;
+    float vv = v * yuv_quant.z + yuv_quant.w;
     return float3(
-        yy + 1.402000 * vv,
-        yy - 0.344136 * uu - 0.714136 * vv,
-        yy + 1.772000 * uu
+        yy + yuv_matrix.x * vv,
+        yy + yuv_matrix.y * uu + yuv_matrix.z * vv,
+        yy + yuv_matrix.w * uu
     );
 }
 
-float4 shade_yuv(float y, float u, float v) {
-    float3 encoded_rgb = decode_yuv(y, u, v);
+float3 sample_yuv_2d(float2 uv) {
+    float2 scaled_uv = uv * uv_bounds.xy;
+    float2 y_uv = min(scaled_uv, uv_bounds.zw);
+    float2 c_uv = min(scaled_uv, uv_chroma_and_hdr.xy);
+    float y = y_tex.Sample(plane_sampler, y_uv).r;
+    float u = 0.0;
+    float v = 0.0;
+    [branch]
+    if (flags.w == 1u) {
+        float2 chroma = u_tex.Sample(plane_sampler, c_uv).rg;
+        u = chroma.x;
+        v = chroma.y;
+    } else {
+        u = u_tex.Sample(plane_sampler, c_uv).r;
+        v = v_tex.Sample(plane_sampler, c_uv).r;
+    }
+    return float3(y, u, v);
+}
 
-    if (transfer_kind == 0u) {
-        float3 sdr_rgb = saturate(encoded_rgb);
-        if (output_kind == 1u) {
-            sdr_rgb = float3(
-                srgb_decode_channel(sdr_rgb.x),
-                srgb_decode_channel(sdr_rgb.y),
-                srgb_decode_channel(sdr_rgb.z)
-            );
-        }
-        return float4(sdr_rgb, 1.0);
+float3 sample_yuv_array(float2 uv) {
+    float2 scaled_uv = uv * uv_bounds.xy;
+    float2 y_uv = min(scaled_uv, uv_bounds.zw);
+    float2 c_uv = min(scaled_uv, uv_chroma_and_hdr.xy);
+    float slice = (float)array_slice;
+    float y = y_tex_array.Sample(plane_sampler, float3(y_uv, slice)).r;
+    float2 chroma = uv_tex_array.Sample(plane_sampler, float3(c_uv, slice)).rg;
+    return float3(y, chroma.x, chroma.y);
+}
+
+float4 shade_sdr(float3 yuv) {
+    float3 sdr_rgb = saturate(decode_yuv(yuv.x, yuv.y, yuv.z));
+    [branch]
+    if (flags.z == 1u) {
+        sdr_rgb = float3(
+            srgb_decode_channel(sdr_rgb.x),
+            srgb_decode_channel(sdr_rgb.y),
+            srgb_decode_channel(sdr_rgb.z)
+        );
+    }
+    return float4(sdr_rgb, 1.0);
+}
+
+float4 shade_hdr_passthrough(float3 yuv) {
+    float3 encoded_rgb = decode_yuv(yuv.x, yuv.y, yuv.z);
+    // PQ→PQ および HLG→HLG の恒等往復を短絡する。
+    [branch]
+    if ((flags.x == 1u && flags.z == 2u) || (flags.x == 2u && flags.z == 3u)) {
+        return float4(saturate(encoded_rgb), 1.0);
     }
 
-    float3 linear_bt2020 = encoded_rgb;
-    if (transfer_kind == 1u) {
+    float3 linear_bt2020;
+    [branch]
+    if (flags.x == 1u) {
         linear_bt2020 = float3(
             pq_eotf_channel(encoded_rgb.x),
             pq_eotf_channel(encoded_rgb.y),
@@ -326,12 +276,9 @@ float4 shade_yuv(float y, float u, float v) {
         );
     }
 
-    float source_peak = max(source_peak_nits, 1.0);
-    float reference_peak = (transfer_kind == 2u) ? 1000.0 : 10000.0;
-    float3 normalized = linear_bt2020 * (reference_peak / source_peak);
-
-    if (output_kind == 2u) {
-        float3 hdr_linear = saturate(normalized * (source_peak / reference_peak));
+    [branch]
+    if (flags.z == 2u) {
+        float3 hdr_linear = saturate(linear_bt2020);
         return float4(
             pq_encode_channel(hdr_linear.x),
             pq_encode_channel(hdr_linear.y),
@@ -339,8 +286,9 @@ float4 shade_yuv(float y, float u, float v) {
             1.0
         );
     }
-    if (output_kind == 3u) {
-        float3 hdr_linear = saturate(normalized * (source_peak / reference_peak));
+    [branch]
+    if (flags.z == 3u) {
+        float3 hdr_linear = saturate(linear_bt2020);
         return float4(
             hlg_oetf_channel(hdr_linear.x),
             hlg_oetf_channel(hdr_linear.y),
@@ -348,172 +296,174 @@ float4 shade_yuv(float y, float u, float v) {
             1.0
         );
     }
-    if (output_kind == 4u) {
-        float3 scrgb = bt2020_to_bt709(linear_bt2020 * (reference_peak / 100.0));
-        return float4(clamp(scrgb, float3(0.0, 0.0, 0.0), float3(64.0, 64.0, 64.0)), 1.0);
+    float3 scrgb = bt2020_to_bt709(linear_bt2020 * uv_chroma_and_hdr.w);
+    return float4(clamp(scrgb, float3(0.0, 0.0, 0.0), float3(64.0, 64.0, 64.0)), 1.0);
+}
+
+float4 shade_hdr_tonemap(float3 yuv) {
+    float3 encoded_rgb = decode_yuv(yuv.x, yuv.y, yuv.z);
+    float3 linear_bt2020;
+    [branch]
+    if (flags.x == 1u) {
+        linear_bt2020 = float3(
+            pq_eotf_channel(encoded_rgb.x),
+            pq_eotf_channel(encoded_rgb.y),
+            pq_eotf_channel(encoded_rgb.z)
+        );
+    } else {
+        linear_bt2020 = float3(
+            hlg_inverse_channel(encoded_rgb.x),
+            hlg_inverse_channel(encoded_rgb.y),
+            hlg_inverse_channel(encoded_rgb.z)
+        );
     }
 
-    float3 ref_units = linear_bt2020 * (reference_peak / 203.0);
-    float sig_peak = max(source_peak / 203.0, 0.0000001);
-    float dst_peak = max(target_peak_nits / 203.0, 0.0000001);
+    float3 normalized_rgb = linear_bt2020 * uv_chroma_and_hdr.z;
     float3 tone_mapped = float3(0.0, 0.0, 0.0);
-    float3 normalized_rgb = ref_units / dst_peak;
-    float normalized_peak = max(sig_peak / dst_peak, 1.0);
 
-    if (tone_mapping == 0u) {
+    [branch]
+    if (flags.y == 0u) {
         tone_mapped = saturate(normalized_rgb);
-    } else if (tone_mapping == 1u) {
+    } else if (flags.y == 1u) {
         tone_mapped = float3(
-            mobius_tone_channel(normalized_rgb.x, normalized_peak),
-            mobius_tone_channel(normalized_rgb.y, normalized_peak),
-            mobius_tone_channel(normalized_rgb.z, normalized_peak)
+            mobius_tone_channel(normalized_rgb.x),
+            mobius_tone_channel(normalized_rgb.y),
+            mobius_tone_channel(normalized_rgb.z)
         );
-    } else if (tone_mapping == 2u) {
+    } else if (flags.y == 2u) {
         tone_mapped = float3(
-            reinhard_tone_channel(normalized_rgb.x, normalized_peak),
-            reinhard_tone_channel(normalized_rgb.y, normalized_peak),
-            reinhard_tone_channel(normalized_rgb.z, normalized_peak)
+            reinhard_tone_channel(normalized_rgb.x),
+            reinhard_tone_channel(normalized_rgb.y),
+            reinhard_tone_channel(normalized_rgb.z)
         );
-    } else if (tone_mapping == 3u) {
-        float exposure = max(sig_peak / dst_peak, 1.0);
+    } else if (flags.y == 3u) {
         tone_mapped = float3(
-            hable_curve(normalized_rgb.x) / hable_curve(exposure),
-            hable_curve(normalized_rgb.y) / hable_curve(exposure),
-            hable_curve(normalized_rgb.z) / hable_curve(exposure)
+            hable_curve(normalized_rgb.x) * tm0.x,
+            hable_curve(normalized_rgb.y) * tm0.x,
+            hable_curve(normalized_rgb.z) * tm0.x
         );
-    } else if (tone_mapping == 4u) {
+    } else if (flags.y == 4u) {
         tone_mapped = float3(
-            gamma_tone_channel(normalized_rgb.x, normalized_peak),
-            gamma_tone_channel(normalized_rgb.y, normalized_peak),
-            gamma_tone_channel(normalized_rgb.z, normalized_peak)
+            gamma_tone_channel(normalized_rgb.x),
+            gamma_tone_channel(normalized_rgb.y),
+            gamma_tone_channel(normalized_rgb.z)
         );
-    } else if (tone_mapping == 5u) {
-        tone_mapped = min(1.0 / normalized_peak, 1.0) * normalized_rgb;
-    } else if (tone_mapping == 6u) {
+    } else if (flags.y == 5u) {
+        tone_mapped = tm0.x * normalized_rgb;
+    } else if (flags.y == 6u) {
         tone_mapped = float3(
-            spline_tone_channel(normalized_rgb.x, normalized_peak),
-            spline_tone_channel(normalized_rgb.y, normalized_peak),
-            spline_tone_channel(normalized_rgb.z, normalized_peak)
+            spline_tone_channel(normalized_rgb.x),
+            spline_tone_channel(normalized_rgb.y),
+            spline_tone_channel(normalized_rgb.z)
         );
-    } else if (tone_mapping == 7u) {
+    } else if (flags.y == 7u) {
         tone_mapped = float3(
-            bt2390_tone_channel(ref_units.x, sig_peak, dst_peak),
-            bt2390_tone_channel(ref_units.y, sig_peak, dst_peak),
-            bt2390_tone_channel(ref_units.z, sig_peak, dst_peak)
+            bt2390_tone_channel(linear_bt2020.x),
+            bt2390_tone_channel(linear_bt2020.y),
+            bt2390_tone_channel(linear_bt2020.z)
         );
     } else {
         tone_mapped = float3(
-            bt2446a_tone_channel(normalized_rgb.x, normalized_peak, dst_peak),
-            bt2446a_tone_channel(normalized_rgb.y, normalized_peak, dst_peak),
-            bt2446a_tone_channel(normalized_rgb.z, normalized_peak, dst_peak)
+            bt2446a_tone_channel(normalized_rgb.x),
+            bt2446a_tone_channel(normalized_rgb.y),
+            bt2446a_tone_channel(normalized_rgb.z)
         );
     }
 
     tone_mapped = saturate(tone_mapped);
     float3 linear_bt709 = saturate(bt2020_to_bt709(tone_mapped));
+    // sRGB レンダーターゲット（output_kind == 1）は線形値をそのまま返す（encode→decode 恒等往復を短絡）。
+    [branch]
+    if (flags.z == 1u) {
+        return float4(linear_bt709, 1.0);
+    }
     float3 output_rgb = float3(
         saturate(srgb_encode_channel(linear_bt709.x)),
         saturate(srgb_encode_channel(linear_bt709.y)),
         saturate(srgb_encode_channel(linear_bt709.z))
     );
-    if (output_kind == 1u) {
-        output_rgb = float3(
-            srgb_decode_channel(output_rgb.x),
-            srgb_decode_channel(output_rgb.y),
-            srgb_decode_channel(output_rgb.z)
-        );
-    }
     return float4(output_rgb, 1.0);
 }
 
-float2 clamped_uv_for_dims(float2 uv, float2 tex_dims, float half_texel_mult) {
-    float2 max_uv = float2(
-        (uv_max_x > 0.0) ? uv_max_x : 1.0,
-        (uv_max_y > 0.0) ? uv_max_y : 1.0
-    );
-    float2 scaled = uv * max_uv;
-    float2 margin = (0.5 * half_texel_mult) / max(tex_dims, float2(1.0, 1.0));
-    float2 limit = float2(
-        (max_uv.x < 0.99999) ? max(max_uv.x - margin.x, 0.0) : 1.0,
-        (max_uv.y < 0.99999) ? max(max_uv.y - margin.y, 0.0) : 1.0
-    );
-    return min(scaled, limit);
+float4 ps_sdr(VertexOutput input) : SV_Target {
+    return shade_sdr(sample_yuv_2d(input.uv));
 }
 
-float4 ps_main(VertexOutput input) : SV_Target {
-    uint tw = 1u, th = 1u;
-    y_tex.GetDimensions(tw, th);
-    float2 y_uv = clamped_uv_for_dims(input.uv, float2((float)tw, (float)th), 1.0);
-    float2 c_uv = clamped_uv_for_dims(input.uv, float2((float)tw, (float)th), 2.0);
-    float y = y_tex.Sample(plane_sampler, y_uv).r * sample_scale;
-    float u = 0.0;
-    float v = 0.0;
-    if (plane_layout == 1u) {
-        float2 chroma = u_tex.Sample(plane_sampler, c_uv).rg * sample_scale;
-        u = chroma.x;
-        v = chroma.y;
-    } else {
-        u = u_tex.Sample(plane_sampler, c_uv).r * sample_scale;
-        v = v_tex.Sample(plane_sampler, c_uv).r * sample_scale;
-    }
-    return shade_yuv(y, u, v);
+float4 ps_sdr_array(VertexOutput input) : SV_Target {
+    return shade_sdr(sample_yuv_array(input.uv));
 }
 
-float4 ps_main_array(VertexOutput input) : SV_Target {
-    uint tw = 1u, th = 1u, elems = 1u;
-    y_tex_array.GetDimensions(tw, th, elems);
-    float2 y_uv = clamped_uv_for_dims(input.uv, float2((float)tw, (float)th), 1.0);
-    float2 c_uv = clamped_uv_for_dims(input.uv, float2((float)tw, (float)th), 2.0);
-    float y = y_tex_array.Sample(plane_sampler, float3(y_uv, (float)array_slice)).r * sample_scale;
-    float2 chroma = uv_tex_array.Sample(plane_sampler, float3(c_uv, (float)array_slice)).rg * sample_scale;
-    return shade_yuv(y, chroma.x, chroma.y);
+float4 ps_hdr_passthrough(VertexOutput input) : SV_Target {
+    return shade_hdr_passthrough(sample_yuv_2d(input.uv));
+}
+
+float4 ps_hdr_passthrough_array(VertexOutput input) : SV_Target {
+    return shade_hdr_passthrough(sample_yuv_array(input.uv));
+}
+
+float4 ps_hdr_tonemap(VertexOutput input) : SV_Target {
+    return shade_hdr_tonemap(sample_yuv_2d(input.uv));
+}
+
+float4 ps_hdr_tonemap_array(VertexOutput input) : SV_Target {
+    return shade_hdr_tonemap(sample_yuv_array(input.uv));
 }
 
 // HDR 実測ピーク輝度 (hdr-compute-peak=yes) 用 Compute Shader。
-// 4x4 ストライドで可視 Y 平面を走査し、groupshared でスレッドグループ内 256 スレッドを
-// 集約してからグローバル InterlockedMax を 1 回だけ発行する。
+// 4x4 ストライドで可視 Y 平面を走査し、groupshared 配列の並列木リダクション（全 8 段バリア維持）で
+// スレッドグループ内 256 スレッドを集約してからグローバル InterlockedMax を 1 回だけ発行する。
 RWByteAddressBuffer peak_output : register(u0);
-groupshared uint s_peak_max;
+groupshared uint s_max[256];
 
 [numthreads(16, 16, 1)]
 void cs_peak_main(uint3 tid : SV_DispatchThreadID, uint gidx : SV_GroupIndex) {
-    if (gidx == 0u) {
-        s_peak_max = 0u;
-    }
-    GroupMemoryBarrierWithGroupSync();
     uint x = tid.x * 4u;
     uint y = tid.y * 4u;
+    // 範囲外スレッドも 0u で明示初期化し、リダクション時の未初期化参照を防ぐ。
+    uint quantized = 0u;
     if (x < src_width && y < src_height) {
         float luma = y_tex.Load(int3((int)x, (int)y, 0)).r * peak_sample_scale;
-        uint quantized = (uint)(saturate(luma) * 65535.0 + 0.5);
-        uint ignored;
-        InterlockedMax(s_peak_max, quantized, ignored);
+        quantized = (uint)(saturate(luma) * 65535.0 + 0.5);
     }
+    s_max[gidx] = quantized;
     GroupMemoryBarrierWithGroupSync();
-    if (gidx == 0u && s_peak_max > 0u) {
+    // Intel/AMD Wave64 および WARP でのデータ競合を防ぐため、全 8 段 (128..1) すべてで同期を維持する。
+    [unroll]
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (gidx < s) {
+            s_max[gidx] = max(s_max[gidx], s_max[gidx + s]);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (gidx == 0u && s_max[0] > 0u) {
         uint ignored;
-        peak_output.InterlockedMax(0, s_peak_max, ignored);
+        peak_output.InterlockedMax(0, s_max[0], ignored);
     }
 }
 
 [numthreads(16, 16, 1)]
 void cs_peak_array_main(uint3 tid : SV_DispatchThreadID, uint gidx : SV_GroupIndex) {
-    if (gidx == 0u) {
-        s_peak_max = 0u;
-    }
-    GroupMemoryBarrierWithGroupSync();
     uint x = tid.x * 4u;
     uint y = tid.y * 4u;
+    // 範囲外スレッドも 0u で明示初期化し、リダクション時の未初期化参照を防ぐ。
+    uint quantized = 0u;
     if (x < src_width && y < src_height) {
         float luma = y_tex_array.Load(int4((int)x, (int)y, (int)array_slice, 0)).r * peak_sample_scale;
-        uint quantized = (uint)(saturate(luma) * 65535.0 + 0.5);
-        uint ignored;
-        InterlockedMax(s_peak_max, quantized, ignored);
+        quantized = (uint)(saturate(luma) * 65535.0 + 0.5);
     }
+    s_max[gidx] = quantized;
     GroupMemoryBarrierWithGroupSync();
-    if (gidx == 0u && s_peak_max > 0u) {
+    // Intel/AMD Wave64 および WARP でのデータ競合を防ぐため、全 8 段 (128..1) すべてで同期を維持する。
+    [unroll]
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (gidx < s) {
+            s_max[gidx] = max(s_max[gidx], s_max[gidx + s]);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (gidx == 0u && s_max[0] > 0u) {
         uint ignored;
-        peak_output.InterlockedMax(0, s_peak_max, ignored);
+        peak_output.InterlockedMax(0, s_max[0], ignored);
     }
 }
 
