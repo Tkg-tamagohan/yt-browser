@@ -823,6 +823,7 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn w2b_2_cs_peak_tree_reduction_matches_cpu_reference_bit_exact() {
     use windows::Win32::Graphics::Direct3D11::{

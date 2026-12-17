@@ -134,6 +134,7 @@ impl D3d11ColorParams {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn pq_encode_channel_f64(linear_val: f64) -> f64 {
     const M1: f64 = 0.1593017578125;
     const M2: f64 = 78.84375;
@@ -144,6 +145,7 @@ fn pq_encode_channel_f64(linear_val: f64) -> f64 {
     ((C1 + C2 * powered) / (1.0 + C3 * powered)).powf(M2)
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn smoothstep_unit_f64(edge0: f64, edge1: f64, value: f64) -> f64 {
     if edge0 == edge1 {
         return if value >= edge0 { 1.0 } else { 0.0 };
@@ -152,6 +154,7 @@ fn smoothstep_unit_f64(edge0: f64, edge1: f64, value: f64) -> f64 {
     x * x * (3.0 - 2.0 * x)
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn lerp_f64(a: f64, b: f64, t: f64) -> f64 {
     a + (b - a) * t
 }

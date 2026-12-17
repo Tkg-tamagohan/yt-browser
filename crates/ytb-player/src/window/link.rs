@@ -759,6 +759,7 @@ impl WindowPlaybackLink {
             notifications.retain(|(queued, _)| *queued != "fullscreen");
             notifications.push(("fullscreen", WindowPropertyValue::Bool(fullscreen)));
         }
+        self.notify_session();
         self.notify_wake();
     }
 
@@ -775,6 +776,7 @@ impl WindowPlaybackLink {
             notifications.retain(|(queued, _)| *queued != "ontop");
             notifications.push(("ontop", WindowPropertyValue::Bool(ontop)));
         }
+        self.notify_session();
         self.notify_wake();
     }
 

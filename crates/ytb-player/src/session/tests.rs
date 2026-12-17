@@ -4370,7 +4370,8 @@ fn w2b_2_time_pos_throttle_keeps_non_time_pos_immediate_and_resets_on_control_op
         "85ms 以内の連続 tick で time-pos がスロットルされること"
     );
 
-    // スロットル中でも pause 切替時は last_time_pos_emitted_at が None へリセットされること
+    // スロットル中でも pause 切替時は最新 time-pos が即時送出され、
+    // かつ last_time_pos_emitted_at が None へリセットされること
     let pause_outcome = session.handle_command(
         1,
         CommandRequest {
@@ -4379,6 +4380,17 @@ fn w2b_2_time_pos_throttle_keeps_non_time_pos_immediate_and_resets_on_control_op
         },
     );
     assert_eq!(pause_outcome.response.error, "success");
+    let pause_time_pos = pause_outcome.events.iter().find_map(|ev| {
+        let (SessionEvent::Targeted { value, .. } | SessionEvent::Broadcast(value)) = ev;
+        (value.get("name").and_then(Value::as_str) == Some("time-pos"))
+            .then(|| value.get("data").and_then(Value::as_f64))
+            .flatten()
+    });
+    assert!(
+        pause_time_pos.is_some_and(|pos| (pos - 0.2).abs() < 0.02),
+        "pause 遷移時にスロットル中だった最新 time-pos (約 0.2s) が即時送出されること: {:?}",
+        pause_outcome.events
+    );
     assert!(
         session
             .core
@@ -4431,4 +4443,118 @@ fn w2b_2_time_pos_throttle_keeps_non_time_pos_immediate_and_resets_on_control_op
         .expect("session core poisoned")
         .last_time_pos_emitted_at
         .is_none());
+}
+
+#[test]
+fn w2b_2_toggle_pause_from_window_input_flushes_throttled_time_pos() {
+    let session = PlayerSession::new(
+        Arc::new(NullAudioSink::new()),
+        true,
+        100.0,
+        1.0,
+        "auto".to_string(),
+    );
+    let mut events = session.subscribe();
+    let track = test_audio_track(
+        crate::model::AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+        },
+        10.0,
+    );
+    let generation = {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.generation += 1;
+        core.generation
+    };
+    session.finish_load(generation, track, 0.0);
+    let _ = session.observe_property(1, 1, "pause", Some(1));
+    let _ = session.observe_property(1, 2, "time-pos", Some(2));
+    while events.try_recv().is_ok() {}
+
+    // 1 回目の通知後、85ms スロットル窓内でさらに再生を進める
+    {
+        let core = session.core.lock().expect("session core poisoned");
+        core.playback.as_ref().unwrap().clock.advance(4_800); // 0.1s
+    }
+    assert!(session.step_position_notifier().is_none());
+    while events.try_recv().is_ok() {}
+    {
+        let core = session.core.lock().expect("session core poisoned");
+        core.playback.as_ref().unwrap().clock.advance(9_600); // +0.2s => 0.3s
+    }
+    assert!(session.step_position_notifier().is_none());
+    assert!(events.try_recv().is_err(), "スロットル中は time-pos 未送出");
+
+    // 窓 UI から一時停止すると pause=true と同時に最新 time-pos (0.3s) が送出されること
+    session.toggle_pause_from_window_input();
+    let mut saw_pause = false;
+    let mut flushed_pos = None;
+    while let Ok(ev) = events.try_recv() {
+        let (SessionEvent::Targeted { value, .. } | SessionEvent::Broadcast(value)) = ev;
+        match value.get("name").and_then(Value::as_str) {
+            Some("pause") if value.get("data") == Some(&Value::Bool(true)) => saw_pause = true,
+            Some("time-pos") => flushed_pos = value.get("data").and_then(Value::as_f64),
+            _ => {}
+        }
+    }
+    assert!(saw_pause, "窓 UI 一時停止で pause=true が送出されること");
+    assert!(
+        flushed_pos.is_some_and(|pos| (pos - 0.3).abs() < 0.02),
+        "窓 UI 一時停止時にスロットル中だった最新 time-pos (約 0.3s) が即時送出されること: {flushed_pos:?}"
+    );
+}
+
+#[tokio::test]
+async fn w2b_2_ui_ontop_and_fullscreen_wake_paused_session_observers() {
+    let session = PlayerSession::new(
+        Arc::new(NullAudioSink::new()),
+        true,
+        100.0,
+        1.0,
+        "auto".to_string(),
+    );
+    {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.pause = true;
+    }
+    assert!(
+        !session.position_notifier_active(),
+        "一時停止・未ロード時は 100ms 周期アームが無効であること"
+    );
+    let _ = session.observe_property(1, 1, "ontop", Some(1));
+    let _ = session.observe_property(1, 2, "fullscreen", Some(2));
+    let mut events = session.subscribe();
+    session.start_position_notifier();
+    tokio::task::yield_now().await;
+
+    session.window_link().set_ontop_from_ui(true);
+    let ontop_ev = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let ev = events.recv().await.expect("session event channel open");
+            let (SessionEvent::Targeted { value, .. } | SessionEvent::Broadcast(value)) = ev;
+            if value.get("name").and_then(Value::as_str) == Some("ontop") {
+                return value;
+            }
+        }
+    })
+    .await
+    .expect("一時停止中でも set_ontop_from_ui が state_notify を起床させること");
+    assert_eq!(ontop_ev.get("data"), Some(&Value::Bool(true)));
+
+    session.window_link().set_fullscreen_from_ui(true);
+    let fs_ev = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let ev = events.recv().await.expect("session event channel open");
+            let (SessionEvent::Targeted { value, .. } | SessionEvent::Broadcast(value)) = ev;
+            if value.get("name").and_then(Value::as_str) == Some("fullscreen") {
+                return value;
+            }
+        }
+    })
+    .await
+    .expect("一時停止中でも set_fullscreen_from_ui が state_notify を起床させること");
+    assert_eq!(fs_ev.get("data"), Some(&Value::Bool(true)));
+
+    session.request_shutdown();
 }
