@@ -3,7 +3,7 @@
 //! 同梱 `ytb-player` 固有経路（`tile_window_id` 等）と共通 IPC 経路を分離する。
 use super::{parse_frame_drop_count, FrameDropSnapshot, MpvPlayer, PWM_TRANSITION_WAIT};
 use crate::model::{PlayStatus, PlayerAction};
-use crate::mpv::player_args::{parse_sid, sid_of, sub_tracks_of};
+use crate::mpv::player_args::{parse_sid, sid_of_prop, sub_tracks_of};
 use crate::mpv::spawn::loadfile_replace;
 use crate::mpv::{
     fit_tile_cell_geometry, foreground, is_valid_pip_geometry, mpv_version_tuple, IpcError,
@@ -372,7 +372,8 @@ impl MpvPlayer {
         self.set_property_ipc("geometry", json!(target)).await
     }
 
-    pub(super) fn apply_property(&self, name: &str, data: serde_json::Value) {
+    pub(super) fn apply_property(&self, name: &str, data: impl Into<crate::mpv::IpcPropData>) {
+        let data = data.into();
         match name {
             "time-pos" => {
                 let next = data.as_f64().unwrap_or(0.0);
@@ -450,7 +451,10 @@ impl MpvPlayer {
             // 字幕選択（FR-40）。track-list から sub トラックを抽出し、
             // sid の現在値を "no"/"auto"/ID 文字列で保持する
             "track-list" => {
-                let next = sub_tracks_of(&data);
+                let next = data
+                    .as_json()
+                    .map(sub_tracks_of)
+                    .unwrap_or_else(|| std::sync::Arc::from([]));
                 self.mutate_state(|st| {
                     if st.sub_tracks != next {
                         st.sub_tracks = next;
@@ -461,7 +465,7 @@ impl MpvPlayer {
                 });
             }
             "sid" => {
-                let s = sid_of(&data);
+                let s = sid_of_prop(&data);
                 if !s.is_empty() {
                     self.mutate_state(|st| {
                         if st.sid != s {
@@ -492,7 +496,8 @@ impl MpvPlayer {
             "video-params" => {
                 self.mutate_state(|st| {
                     let next = data
-                        .get("fps")
+                        .as_json()
+                        .and_then(|v| v.get("fps"))
                         .and_then(serde_json::Value::as_f64)
                         .unwrap_or(st.fps);
                     let changed = st.fps.to_bits() != next.to_bits();

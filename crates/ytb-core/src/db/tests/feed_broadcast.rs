@@ -7,7 +7,7 @@ use crate::model::FeedFilter;
 /// 素の `SCAN v` および `USE TEMP B-TREE` が 0 件であることを検証する。
 #[test]
 fn feed_list_broadcast_query_plans_avoid_table_scan_and_temp_btree() {
-    use crate::db::feed::{feed_list_broadcast_sql, BroadcastQueryState};
+    use crate::db::feed::{feed_list_broadcast_sql_with_desc, BroadcastQueryState};
     let db = Db::connect_in_memory().unwrap();
     let cat = db.category_create("ゲーム").unwrap();
     let ch1 = "UCbplan0000000000000001";
@@ -73,7 +73,7 @@ fn feed_list_broadcast_query_plans_avoid_table_scan_and_temp_btree() {
                 },
                 PlanProbe {
                     category_id: Some(cat.id),
-                    days: Some(7),
+                    days: Some("2026-11-20T00:00:00+00:00"),
                     kind: if state == BroadcastQueryState::Live {
                         None
                     } else {
@@ -96,11 +96,20 @@ fn feed_list_broadcast_query_plans_avoid_table_scan_and_temp_btree() {
                     &["idx_videos_feed_broadcast"]
                 };
                 for probe in &variants {
-                    let label = format!("[{stage}] {state:?} unread={unread_only} ch={ch:?}");
+                    let label = format!(
+                        "[{stage}] {state:?} unread={unread_only} ch={ch:?} days={:?}",
+                        probe.days
+                    );
                     assert_query_plan_uses_index(
                         conn,
                         &label,
-                        feed_list_broadcast_sql(state, unread_only, ch.is_some()),
+                        feed_list_broadcast_sql_with_desc(
+                            state,
+                            unread_only,
+                            ch.is_some(),
+                            probe.days.is_some(),
+                            true,
+                        ),
                         ch,
                         probe,
                         expected,

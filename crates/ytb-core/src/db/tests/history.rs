@@ -518,3 +518,219 @@ fn history_channel_fill_and_downstream_queries() {
     assert_eq!(meta.channel_id.as_deref(), Some(ch_c));
     assert_eq!(meta.channel_title.as_deref(), Some("未購読Gamma"));
 }
+
+/// CORE-OPT-04 参照オラクルテスト: Rust 1 パス版 `history_stats` が旧 3 クエリ SQL の出力
+/// （NULL/空文字 `channel_id` 正規化・`MAX(NULLIF(channel_title, ''))`・`SUM DESC, cid ASC` で NULL 先頭・
+/// 50 件上限・UTC 基準 `date(last_watched_at)`）と完全一致することを検証する。
+#[test]
+fn history_stats_matches_three_query_sql_oracle() {
+    use crate::model::{HistoryChannelStat, HistoryDayStat, HistoryStats};
+
+    let oracle_stats = |conn: &Connection| -> HistoryStats {
+        let sec = "CASE WHEN completed <> 0 THEN COALESCE(duration_sec, position_sec) ELSE position_sec END";
+        let (total_sec, entry_count): (i64, i64) = conn
+            .query_row(
+                &format!("SELECT COALESCE(SUM({sec}), 0), COUNT(*) FROM watch_history"),
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let mut by_channel = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT NULLIF(channel_id, '') AS cid,
+                            CASE WHEN NULLIF(channel_id, '') IS NULL THEN NULL
+                                 ELSE MAX(NULLIF(channel_title, '')) END,
+                            SUM({sec}), COUNT(*)
+                     FROM watch_history
+                     GROUP BY cid
+                     ORDER BY SUM({sec}) DESC, cid
+                     LIMIT 50"
+                ))
+                .unwrap();
+            let mut rows = stmt.query([]).unwrap();
+            while let Some(r) = rows.next().unwrap() {
+                by_channel.push(HistoryChannelStat {
+                    channel_id: r.get(0).unwrap(),
+                    channel_title: r.get(1).unwrap(),
+                    total_sec: r.get(2).unwrap(),
+                    entry_count: r.get(3).unwrap(),
+                });
+            }
+        }
+        let mut by_day = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT date(last_watched_at), SUM({sec}), COUNT(*)
+                     FROM watch_history
+                     GROUP BY date(last_watched_at)
+                     ORDER BY date(last_watched_at) DESC"
+                ))
+                .unwrap();
+            let mut rows = stmt.query([]).unwrap();
+            while let Some(r) = rows.next().unwrap() {
+                by_day.push(HistoryDayStat {
+                    day: r.get(0).unwrap(),
+                    total_sec: r.get(1).unwrap(),
+                    entry_count: r.get(2).unwrap(),
+                });
+            }
+        }
+        HistoryStats {
+            total_sec,
+            entry_count,
+            by_channel,
+            by_day,
+        }
+    };
+
+    let assert_stats_eq = |actual: &HistoryStats, expected: &HistoryStats| {
+        assert_eq!(actual.total_sec, expected.total_sec);
+        assert_eq!(actual.entry_count, expected.entry_count);
+        assert_eq!(actual.by_channel.len(), expected.by_channel.len());
+        for (a, b) in actual.by_channel.iter().zip(&expected.by_channel) {
+            assert_eq!(a.channel_id, b.channel_id);
+            assert_eq!(a.channel_title, b.channel_title);
+            assert_eq!(a.total_sec, b.total_sec);
+            assert_eq!(a.entry_count, b.entry_count);
+        }
+        assert_eq!(actual.by_day.len(), expected.by_day.len());
+        for (a, b) in actual.by_day.iter().zip(&expected.by_day) {
+            assert_eq!(a.day, b.day);
+            assert_eq!(a.total_sec, b.total_sec);
+            assert_eq!(a.entry_count, b.entry_count);
+        }
+    };
+
+    let db = Db::connect_in_memory().unwrap();
+    // 空テーブル時の一致
+    {
+        let got = db.history_stats().unwrap();
+        let conn = db.lock().unwrap();
+        assert_stats_eq(&got, &oracle_stats(&conn));
+    }
+
+    // 境界ケース投入: 空文字/NULL channel_id、NULL/空文字/複数 channel_title、
+    // 同点 total_sec（NULL 先頭確認）、55 チャンネル（LIMIT 50 境界）、UTC 日跨ぎ（+09:00 / -07:00 / Z / スペース）
+    {
+        let conn = db.lock().unwrap();
+        let rows = [
+            (
+                "or_null1",
+                None,
+                Some("無視タイトル"),
+                100,
+                Some(200),
+                0,
+                "2026-11-20 23:30:00",
+            ),
+            (
+                "or_empty1",
+                Some(""),
+                Some("空文字CH"),
+                50,
+                Some(200),
+                1,
+                "2026-11-21T01:00:00+09:00",
+            ),
+            (
+                "or_tie_a",
+                Some("UCtieA00000000000000001"),
+                Some("Alpha1"),
+                300,
+                None,
+                0,
+                "2026-11-20T18:00:00-07:00",
+            ),
+            (
+                "or_tie_b",
+                Some("UCtieB00000000000000002"),
+                Some(""),
+                300,
+                None,
+                0,
+                "2026-11-21T00:10:00Z",
+            ),
+            (
+                "or_tie_b2",
+                Some("UCtieB00000000000000002"),
+                None,
+                0,
+                Some(50),
+                0,
+                "2026-11-21 00:20:00",
+            ),
+            (
+                "or_multi1",
+                Some("UCmulti0000000000000001"),
+                Some("NameA"),
+                40,
+                Some(120),
+                1,
+                "2026-11-19 10:00:00",
+            ),
+            (
+                "or_multi2",
+                Some("UCmulti0000000000000001"),
+                Some("NameZ"),
+                80,
+                None,
+                0,
+                "2026-11-19 11:00:00",
+            ),
+            (
+                "or_multi3",
+                Some("UCmulti0000000000000001"),
+                Some(""),
+                20,
+                Some(90),
+                0,
+                "2026-11-19 12:00:00",
+            ),
+        ];
+        for (vid, cid, ctitle, pos, dur, comp, ts) in rows {
+            conn.execute(
+                "INSERT INTO watch_history
+                   (video_id, title, channel_id, channel_title, position_sec, duration_sec, last_watched_at, completed)
+                 VALUES (?1, 'T', ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![vid, cid, ctitle, pos, dur, ts, comp],
+            )
+            .unwrap();
+        }
+        for i in 0..55 {
+            let vid = format!("or_ch_{i:02}");
+            let cid = format!("UCbulk{i:018}");
+            let title = format!("BulkCH{i:02}");
+            conn.execute(
+                "INSERT INTO watch_history
+                   (video_id, title, channel_id, channel_title, position_sec, duration_sec, last_watched_at, completed)
+                 VALUES (?1, 'T', ?2, ?3, ?4, NULL, '2026-11-18 05:00:00', 0)",
+                rusqlite::params![vid, cid, title, 10 + i],
+            )
+            .unwrap();
+        }
+    }
+
+    let got = db.history_stats().unwrap();
+    let expected = {
+        let conn = db.lock().unwrap();
+        oracle_stats(&conn)
+    };
+    assert_stats_eq(&got, &expected);
+    assert_eq!(got.by_channel.len(), 50);
+    // NULL グループ（100 + 200 = 300）は UCtieA00000000000000001（300）と総計同点だが NULL が先頭
+    let null_pos = got
+        .by_channel
+        .iter()
+        .position(|c| c.channel_id.is_none())
+        .unwrap();
+    let tie_a_pos = got
+        .by_channel
+        .iter()
+        .position(|c| c.channel_id.as_deref() == Some("UCtieA00000000000000001"))
+        .unwrap();
+    assert!(null_pos < tie_a_pos);
+    assert_eq!(got.by_channel[null_pos].channel_title, None);
+}

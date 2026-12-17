@@ -1,7 +1,5 @@
 //! videos テーブルのフィード投入・一覧・既読管理と、公開 API 型。
 
-#[cfg(test)]
-pub(crate) use super::feed_sql::{feed_list_broadcast_sql, feed_list_filtered_sql};
 pub(crate) use super::feed_sql::{
     feed_list_broadcast_sql_with_desc, feed_list_filtered_sql_with_desc, BroadcastQueryState,
 };
@@ -72,10 +70,25 @@ pub struct FeedEnterSnapshot {
 struct FeedQuery<'a> {
     sql: &'a str,
     filter: &'a FeedFilter,
+    days_cutoff: Option<&'a str>,
     cursor: Option<&'a crate::model::FeedCursor>,
     show_shorts: bool,
     limit: usize,
     need_desc: bool,
+}
+
+fn days_cutoff_iso(days: Option<u32>) -> Option<String> {
+    let d = days?;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    // 西暦 0000 年以降へ丸めて YYYY-MM-DD 辞書順比較を保証する
+    const MIN_YEAR_ZERO_MS: i64 = -62_135_596_800_000;
+    let cutoff_ms = now_ms
+        .saturating_sub(i64::from(d).saturating_mul(86_400_000))
+        .max(MIN_YEAR_ZERO_MS);
+    Some(crate::util::iso_utc(cutoff_ms))
 }
 
 fn query_feed_rows<'stmt>(
@@ -85,7 +98,7 @@ fn query_feed_rows<'stmt>(
     let rows = match q.filter.channel_id.as_deref() {
         Some(channel_id) => stmt.query(rusqlite::params![
             q.filter.category_id,
-            q.filter.days.map(|d| d as i64),
+            q.days_cutoff,
             q.filter.kind,
             q.show_shorts as i64,
             q.cursor.and_then(|c| c.published_at.as_deref()),
@@ -94,7 +107,7 @@ fn query_feed_rows<'stmt>(
         ])?,
         None => stmt.query(rusqlite::params![
             q.filter.category_id,
-            q.filter.days.map(|d| d as i64),
+            q.days_cutoff,
             q.filter.kind,
             q.show_shorts as i64,
             q.cursor.and_then(|c| c.published_at.as_deref()),
@@ -264,6 +277,7 @@ impl Db {
             let mut out = Vec::with_capacity(limit.min(FEED_LIST_LIMIT));
             let kind = filter.kind.as_deref();
             let cursor = filter.cursor.as_ref();
+            let days_cutoff = days_cutoff_iso(filter.days);
 
             // フェーズ 1（ライブ中走査）：全表示 / ライブ傘 / ライブ中 / Shorts 選択時、
             // かつ先頭ページまたは前ページ末尾がライブ中だった場合のみ実行する。
@@ -274,6 +288,7 @@ impl Db {
                     BroadcastQueryState::Live,
                     filter.unread_only,
                     filter.channel_id.is_some(),
+                    days_cutoff.is_some(),
                     true,
                 );
                 collect_feed_rows(
@@ -281,6 +296,7 @@ impl Db {
                     &FeedQuery {
                         sql,
                         filter,
+                        days_cutoff: days_cutoff.as_deref(),
                         cursor,
                         show_shorts,
                         limit,
@@ -300,12 +316,14 @@ impl Db {
                         BroadcastQueryState::Upcoming,
                         filter.unread_only,
                         filter.channel_id.is_some(),
+                        days_cutoff.is_some(),
                         true,
                     )
                 } else {
                     feed_list_filtered_sql_with_desc(
                         filter.unread_only,
                         filter.channel_id.is_some(),
+                        days_cutoff.is_some(),
                         true,
                     )
                 };
@@ -314,6 +332,7 @@ impl Db {
                     &FeedQuery {
                         sql,
                         filter,
+                        days_cutoff: days_cutoff.as_deref(),
                         cursor: phase2_cursor,
                         show_shorts,
                         limit,
@@ -339,6 +358,7 @@ impl Db {
         let mut out = Vec::with_capacity(limit.min(FEED_LIST_LIMIT));
         let kind = filter.kind.as_deref();
         let cursor = filter.cursor.as_ref();
+        let days_cutoff = days_cutoff_iso(filter.days);
 
         let run_phase1 = matches!(kind, None | Some("live") | Some("live_now") | Some("short"))
             && cursor.is_none_or(|c| c.is_live);
@@ -347,6 +367,7 @@ impl Db {
                 BroadcastQueryState::Live,
                 filter.unread_only,
                 filter.channel_id.is_some(),
+                days_cutoff.is_some(),
                 need_desc,
             );
             collect_feed_rows_for_ui(
@@ -354,6 +375,7 @@ impl Db {
                 &FeedQuery {
                     sql,
                     filter,
+                    days_cutoff: days_cutoff.as_deref(),
                     cursor,
                     show_shorts,
                     limit,
@@ -371,12 +393,14 @@ impl Db {
                     BroadcastQueryState::Upcoming,
                     filter.unread_only,
                     filter.channel_id.is_some(),
+                    days_cutoff.is_some(),
                     need_desc,
                 )
             } else {
                 feed_list_filtered_sql_with_desc(
                     filter.unread_only,
                     filter.channel_id.is_some(),
+                    days_cutoff.is_some(),
                     need_desc,
                 )
             };
@@ -385,6 +409,7 @@ impl Db {
                 &FeedQuery {
                     sql,
                     filter,
+                    days_cutoff: days_cutoff.as_deref(),
                     cursor: phase2_cursor,
                     show_shorts,
                     limit,
@@ -470,37 +495,36 @@ impl Db {
         if !exists {
             return Ok(None);
         }
-        let mut inserted = 0usize;
-        {
-            let mut stmt = tx.prepare_cached(
-                "INSERT INTO videos
-                   (video_id, channel_id, channel_title, title, thumbnail_url,
-                    published_at, kind, is_read, ingested)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 1)
-                 ON CONFLICT (video_id) DO UPDATE SET
-                   channel_id = excluded.channel_id,
-                   channel_title = COALESCE(excluded.channel_title, videos.channel_title),
-                   title = CASE WHEN excluded.title <> '' THEN excluded.title
-                                ELSE videos.title END,
-                   thumbnail_url = COALESCE(excluded.thumbnail_url, videos.thumbnail_url),
-                   published_at = COALESCE(excluded.published_at, videos.published_at),
-                   kind = CASE WHEN videos.kind_state = 1 THEN videos.kind
-                               ELSE excluded.kind END,
-                   ingested = 1
-                 WHERE videos.ingested = 0",
-            )?;
-            for v in entries {
-                inserted += stmt.execute(rusqlite::params![
-                    v.video_id,
-                    v.channel_id,
-                    v.channel_title,
-                    v.title,
-                    v.thumbnail_url,
-                    v.published_at,
-                    v.kind
-                ])?;
-            }
+        let inserted = backfill_ingest_tx(&tx, entries)?;
+        tx.commit()?;
+        Ok(Some(inserted))
+    }
+
+    /// 並列バックフィルで取得した全タブ分エントリと更新後位置を単一トランザクションで反映する
+    /// （CORE-OPT-08）。チャンネルが存在しなければ `Ok(None)` を返し、投入・位置更新とも行わない。
+    pub fn feed_backfill_commit(
+        &self,
+        channel_id: &str,
+        entries: &[NewVideo<'_>],
+        positions: (i64, i64, i64),
+    ) -> Result<Option<usize>, DbError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM channels WHERE channel_id = ?1)",
+            [channel_id],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Ok(None);
         }
+        let inserted = backfill_ingest_tx(&tx, entries)?;
+        tx.execute(
+            "UPDATE channels SET backfill_videos_pos = ?2,
+               backfill_streams_pos = ?3, backfill_shorts_pos = ?4
+             WHERE channel_id = ?1",
+            rusqlite::params![channel_id, positions.0, positions.1, positions.2],
+        )?;
         tx.commit()?;
         Ok(Some(inserted))
     }
@@ -713,4 +737,40 @@ fn ingest_rows(
         rusqlite::params![channel_id, etag, last_modified],
     )?;
     Ok(out)
+}
+
+fn backfill_ingest_tx(
+    tx: &rusqlite::Transaction,
+    entries: &[NewVideo<'_>],
+) -> Result<usize, DbError> {
+    let mut inserted = 0usize;
+    let mut stmt = tx.prepare_cached(
+        "INSERT INTO videos
+           (video_id, channel_id, channel_title, title, thumbnail_url,
+            published_at, kind, is_read, ingested)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 1)
+         ON CONFLICT (video_id) DO UPDATE SET
+           channel_id = excluded.channel_id,
+           channel_title = COALESCE(excluded.channel_title, videos.channel_title),
+           title = CASE WHEN excluded.title <> '' THEN excluded.title
+                        ELSE videos.title END,
+           thumbnail_url = COALESCE(excluded.thumbnail_url, videos.thumbnail_url),
+           published_at = COALESCE(excluded.published_at, videos.published_at),
+           kind = CASE WHEN videos.kind_state = 1 THEN videos.kind
+                       ELSE excluded.kind END,
+           ingested = 1
+         WHERE videos.ingested = 0",
+    )?;
+    for v in entries {
+        inserted += stmt.execute(rusqlite::params![
+            v.video_id,
+            v.channel_id,
+            v.channel_title,
+            v.title,
+            v.thumbnail_url,
+            v.published_at,
+            v.kind
+        ])?;
+    }
+    Ok(inserted)
 }

@@ -9,8 +9,10 @@
 //! 記録され得て内容を制御できないため、設計書 §4.9 の「外部へ共有しない」
 //! 前提どおり zip の対象外とする（暫定解釈）。
 
+use std::borrow::Cow;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use regex::Regex;
 use thiserror::Error;
@@ -179,9 +181,7 @@ const SECRET_SETTING_FRAGMENTS: &[&str] = &[
 /// 5. 単独で現れる `Bearer <トークン>` および Google API キー（`AIza...`）を `***` に置き換える
 /// 6. 上記に残った汎用のユーザーディレクトリ（`C:\Users\<名>`・`/home/<名>`・
 ///    `/Users/<名>`）のユーザー名を `***` に置き換える
-pub struct Masker {
-    /// (検索文字列, 置換後)。長い順に適用し、短い前方一致で先に潰れないようにする
-    known_paths: Vec<(String, String)>,
+struct MaskRegexes {
     re_query: Regex,
     re_json: Regex,
     re_auth_params_header: Regex,
@@ -195,38 +195,16 @@ pub struct Masker {
     re_home_mac: Regex,
 }
 
-impl Masker {
-    /// `known` は `(ディレクトリ, プレースホルダ)` の並び。
-    /// パスの区切りは `\` `/` 双方の表記を登録する（ログ内の表記ゆれに備える）。
-    pub fn new(known: &[(PathBuf, &str)]) -> Self {
+static MASK_REGEXES: OnceLock<MaskRegexes> = OnceLock::new();
+
+fn mask_regexes() -> &'static MaskRegexes {
+    MASK_REGEXES.get_or_init(|| {
         let names = SECRET_NAMES
             .iter()
             .map(|n| regex::escape(n))
             .collect::<Vec<_>>()
             .join("|");
-        let mut known_paths: Vec<(String, String)> = Vec::new();
-        for (dir, placeholder) in known {
-            let disp = dir.display().to_string();
-            if disp.is_empty() {
-                continue;
-            }
-            known_paths.push((disp.clone(), (*placeholder).to_string()));
-            // ログや設定値では区切りが正反対に書かれうるため両方登録する
-            let swapped: String = disp
-                .chars()
-                .map(|c| match c {
-                    '\\' => '/',
-                    '/' => '\\',
-                    c => c,
-                })
-                .collect();
-            if swapped != disp {
-                known_paths.push((swapped, (*placeholder).to_string()));
-            }
-        }
-        known_paths.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
-        Self {
-            known_paths,
+        MaskRegexes {
             // `?name=value` / `&name=value` の value 部（区切り・引用・空白まで）
             re_query: Regex::new(&format!(
                 r#"(?i)([?&](?:{names})=)[^&\s"')>\]]+"#
@@ -272,6 +250,40 @@ impl Masker {
             // macOS の /Users/<user>
             re_home_mac: Regex::new(r#"(/Users/)[^/\s"':]+"#).expect("re_home_mac"),
         }
+    })
+}
+
+pub struct Masker {
+    /// (検索文字列, 置換後)。長い順に適用し、短い前方一致で先に潰れないようにする
+    known_paths: Vec<(String, String)>,
+}
+
+impl Masker {
+    /// `known` は `(ディレクトリ, プレースホルダ)` の並び。
+    /// パスの区切りは `\` `/` 双方の表記を登録する（ログ内の表記ゆれに備える）。
+    pub fn new(known: &[(PathBuf, &str)]) -> Self {
+        let mut known_paths: Vec<(String, String)> = Vec::new();
+        for (dir, placeholder) in known {
+            let disp = dir.display().to_string();
+            if disp.is_empty() {
+                continue;
+            }
+            known_paths.push((disp.clone(), (*placeholder).to_string()));
+            // ログや設定値では区切りが正反対に書かれうるため両方登録する
+            let swapped: String = disp
+                .chars()
+                .map(|c| match c {
+                    '\\' => '/',
+                    '/' => '\\',
+                    c => c,
+                })
+                .collect();
+            if swapped != disp {
+                known_paths.push((swapped, (*placeholder).to_string()));
+            }
+        }
+        known_paths.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+        Self { known_paths }
     }
 
     /// `DiagContext` の既知ディレクトリから Masker を組み立てる。
@@ -299,37 +311,53 @@ impl Masker {
 
     /// マスク規則をテキストへ適用する。
     pub fn mask(&self, text: &str) -> String {
-        let mut out = text.to_string();
+        let mut out: Cow<'_, str> = Cow::Borrowed(text);
         // 1. 既知ディレクトリ（先に潰すと汎用ユーザーディレクトリ規則より優先される）
         for (from, to) in &self.known_paths {
-            out = out.replace(from.as_str(), to);
+            if out.contains(from.as_str()) {
+                out = Cow::Owned(out.replace(from.as_str(), to));
+            }
         }
+        let re = mask_regexes();
         // 2. URL クエリの秘匿名
-        out = self.re_query.replace_all(&out, "${1}***").into_owned();
+        if let Cow::Owned(next) = re.re_query.replace_all(&out, "${1}***") {
+            out = Cow::Owned(next);
+        }
         // 3. JSON 値の秘匿名
-        out = self.re_json.replace_all(&out, "${1}\"***\"").into_owned();
+        if let Cow::Owned(next) = re.re_json.replace_all(&out, "${1}\"***\"") {
+            out = Cow::Owned(next);
+        }
         // 4. Authorization / Cookie / API キーヘッダ
-        out = self
-            .re_auth_params_header
-            .replace_all(&out, "${1}${2}***")
-            .into_owned();
-        out = self
-            .re_auth_sapisid_header
-            .replace_all(&out, "${1}${2}***")
-            .into_owned();
-        out = self.re_header.replace_all(&out, "${1}${2}***").into_owned();
-        out = self
-            .re_cookie_header
-            .replace_all(&out, "${1}${2}***")
-            .into_owned();
+        if let Cow::Owned(next) = re.re_auth_params_header.replace_all(&out, "${1}${2}***") {
+            out = Cow::Owned(next);
+        }
+        if let Cow::Owned(next) = re.re_auth_sapisid_header.replace_all(&out, "${1}${2}***") {
+            out = Cow::Owned(next);
+        }
+        if let Cow::Owned(next) = re.re_header.replace_all(&out, "${1}${2}***") {
+            out = Cow::Owned(next);
+        }
+        if let Cow::Owned(next) = re.re_cookie_header.replace_all(&out, "${1}${2}***") {
+            out = Cow::Owned(next);
+        }
         // 5. 単独 Bearer トークン・Google API キー
-        out = self.re_bearer.replace_all(&out, "${1}***").into_owned();
-        out = self.re_api_key.replace_all(&out, "***").into_owned();
+        if let Cow::Owned(next) = re.re_bearer.replace_all(&out, "${1}***") {
+            out = Cow::Owned(next);
+        }
+        if let Cow::Owned(next) = re.re_api_key.replace_all(&out, "***") {
+            out = Cow::Owned(next);
+        }
         // 6. 汎用ユーザーディレクトリ
-        out = self.re_home_win.replace_all(&out, "${1}***").into_owned();
-        out = self.re_home_unix.replace_all(&out, "${1}***").into_owned();
-        out = self.re_home_mac.replace_all(&out, "${1}***").into_owned();
-        out
+        if let Cow::Owned(next) = re.re_home_win.replace_all(&out, "${1}***") {
+            out = Cow::Owned(next);
+        }
+        if let Cow::Owned(next) = re.re_home_unix.replace_all(&out, "${1}***") {
+            out = Cow::Owned(next);
+        }
+        if let Cow::Owned(next) = re.re_home_mac.replace_all(&out, "${1}***") {
+            out = Cow::Owned(next);
+        }
+        out.into_owned()
     }
 }
 
@@ -898,5 +926,21 @@ mod tests {
             out.contains(r#"{"set-cookie": "***", "keep": "visible"}"#),
             "{out}"
         );
+    }
+
+    #[test]
+    fn masker_zero_match_passthrough_and_runtime_assembled_key_mask() {
+        let m = masker_with(&[(r"C:\Users\alice\AppData\Local\ytb", "<DATA_DIR>")]);
+        let clean = "2026-12-17T00:00:00Z INFO playback started video_id=dQw4w9WgXcQ";
+        assert_eq!(m.mask(clean), clean);
+
+        let fake_key = format!("AIza{}", "0123456789abcdefghijklmnop_qrstuvwx");
+        let dirty = format!(
+            "dir=C:/Users/alice/AppData/Local/ytb/db key={fake_key} https://ex.test/v?sig=abc123"
+        );
+        let masked = m.mask(&dirty);
+        assert!(masked.contains("<DATA_DIR>/db"), "{masked}");
+        assert!(!masked.contains(&fake_key), "{masked}");
+        assert!(!masked.contains("abc123"), "{masked}");
     }
 }

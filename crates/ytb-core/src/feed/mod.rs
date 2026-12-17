@@ -216,7 +216,11 @@ pub fn parse_atom(xml: &str) -> Result<ParsedFeed, FeedError> {
         entries.push(FeedEntry {
             video_id,
             title,
-            published_at: child_text(&e, "published"),
+            published_at: child_text(&e, "published").map(|raw| {
+                crate::util::iso8601_ms(&raw)
+                    .map(crate::util::iso_utc)
+                    .unwrap_or(raw)
+            }),
             thumbnail_url,
         });
     }

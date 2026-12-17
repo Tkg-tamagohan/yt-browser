@@ -86,6 +86,39 @@ fn parse_atom_golden_fixture() {
 }
 
 #[test]
+fn parse_atom_normalizes_published_at_to_utc() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns="http://www.w3.org/2005/Atom">
+  <yt:channelId>UCXuqSBlHAE6Xw-yeJA0Tunw</yt:channelId>
+  <entry>
+    <yt:videoId>vid_zulu001</yt:videoId>
+    <title>Zulu</title>
+    <published>2026-10-01T00:00:00.456Z</published>
+  </entry>
+  <entry>
+    <yt:videoId>vid_jst0001</yt:videoId>
+    <title>JST</title>
+    <published>2026-10-01T09:00:00+09:00</published>
+  </entry>
+  <entry>
+    <yt:videoId>vid_pdt0001</yt:videoId>
+    <title>PDT</title>
+    <published>2026-09-30T17:00:00-07:00</published>
+  </entry>
+</feed>"#;
+    let feed = parse_atom(xml).unwrap();
+    assert_eq!(feed.entries.len(), 3);
+    for entry in &feed.entries {
+        assert_eq!(
+            entry.published_at.as_deref(),
+            Some("2026-10-01T00:00:00+00:00"),
+            "{}",
+            entry.video_id
+        );
+    }
+}
+
+#[test]
 fn normalize_channel_id_restores_uc_prefix() {
     assert_eq!(
         normalize_channel_id("XuqSBlHAE6Xw-yeJA0Tunw"),

@@ -413,6 +413,26 @@ pub(crate) fn sid_of(data: &serde_json::Value) -> String {
     }
 }
 
+pub(crate) fn sid_of_prop(data: &crate::mpv::IpcPropData) -> String {
+    match data {
+        crate::mpv::IpcPropData::Bool(false) | crate::mpv::IpcPropData::Null => "no".to_string(),
+        crate::mpv::IpcPropData::Bool(true) => "auto".to_string(),
+        crate::mpv::IpcPropData::Str(s) => s.clone(),
+        crate::mpv::IpcPropData::F64(n) => {
+            if n.is_finite()
+                && n.fract() == 0.0
+                && *n >= (i64::MIN as f64)
+                && *n <= (i64::MAX as f64)
+            {
+                (*n as i64).to_string()
+            } else {
+                n.to_string()
+            }
+        }
+        crate::mpv::IpcPropData::Json(v) => sid_of(v),
+    }
+}
+
 /// `sub_track` アクションの `sid` 文字列を mpv へ渡す値へ変換する（FR-40）。
 /// "no"/"auto" は文字列、数字はトラック ID の数値として送る。
 /// 受理できない文字列は None（呼び出し側で送信を見送る）。
