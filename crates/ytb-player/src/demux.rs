@@ -57,7 +57,7 @@ pub(crate) fn audio_stream_sub_capacity(forward_capacity_bytes: usize) -> usize 
 }
 
 /// `load-manifest` の直接ストリームが HLS かどうかを判定する。
-fn is_hls_stream_source(source: &StreamSource) -> bool {
+pub(crate) fn is_hls_stream_source(source: &StreamSource) -> bool {
     let proto = source.protocol.to_ascii_lowercase();
     if proto.contains("m3u8") || proto.contains("hls") {
         return true;
@@ -69,13 +69,14 @@ fn is_hls_stream_source(source: &StreamSource) -> bool {
     path_without_query.to_ascii_lowercase().ends_with(".m3u8")
 }
 
-/// `load-manifest` 由来の直接 HTTP/HTTPS ストリーム向けに低遅延プローブ設定を補完する。
+/// `load-manifest` および分離 DASH の直接 HTTP/HTTPS ストリーム向けに低遅延プローブ設定を補完する。
 /// 利用者や起動引数から `lavf_options` で明示指定済みのキーは上書きしない。
 pub(crate) fn apply_direct_manifest_probe_options(
     lavf_options: &mut BTreeMap<String, String>,
     source: &StreamSource,
     want_video: bool,
     want_audio: bool,
+    is_live: bool,
 ) {
     let is_remote = source.url.starts_with("https://") || source.url.starts_with("http://");
     if !is_remote || is_hls_stream_source(source) {
@@ -84,11 +85,11 @@ pub(crate) fn apply_direct_manifest_probe_options(
     lavf_options
         .entry("tcp_nodelay".to_string())
         .or_insert_with(|| "1".to_string());
-    lavf_options
-        .entry("fpsprobesize".to_string())
-        .or_insert_with(|| "0".to_string());
     match (want_video, want_audio) {
         (false, true) => {
+            lavf_options
+                .entry("fpsprobesize".to_string())
+                .or_insert_with(|| "0".to_string());
             lavf_options
                 .entry("probesize".to_string())
                 .or_insert_with(|| "131072".to_string());
@@ -97,6 +98,9 @@ pub(crate) fn apply_direct_manifest_probe_options(
                 .or_insert_with(|| "200000".to_string());
         }
         (true, false) => {
+            lavf_options
+                .entry("fpsprobesize".to_string())
+                .or_insert_with(|| "0".to_string());
             let probesize = if source.height.is_some_and(|h| h > 0 && h <= 1080) {
                 "262144"
             } else {
@@ -109,7 +113,33 @@ pub(crate) fn apply_direct_manifest_probe_options(
                 .entry("analyzeduration".to_string())
                 .or_insert_with(|| "200000".to_string());
         }
-        _ => {}
+        (true, true) => {
+            // 複合ストリームは fps ヒントが有効な場合のみ fpsprobesize=0 を適用し、
+            // 4K 複合や解像度不明・ライブ時のトラック検出漏れを防ぐ安全上限を維持する。
+            if source.fps.is_some_and(|fps| fps.is_finite() && fps > 0.0) {
+                lavf_options
+                    .entry("fpsprobesize".to_string())
+                    .or_insert_with(|| "0".to_string());
+            }
+            let has_known_height = source.height.is_some_and(|h| h > 0);
+            let probesize = if source.height.is_some_and(|h| h > 0 && h <= 1080) {
+                "524288"
+            } else {
+                "1048576"
+            };
+            let analyzeduration = if is_live || !has_known_height {
+                "1000000"
+            } else {
+                "500000"
+            };
+            lavf_options
+                .entry("probesize".to_string())
+                .or_insert_with(|| probesize.to_string());
+            lavf_options
+                .entry("analyzeduration".to_string())
+                .or_insert_with(|| analyzeduration.to_string());
+        }
+        (false, false) => {}
     }
 }
 
@@ -2754,7 +2784,7 @@ mod tests {
             None,
         );
         let mut opts = BTreeMap::new();
-        apply_direct_manifest_probe_options(&mut opts, &audio_src, false, true);
+        apply_direct_manifest_probe_options(&mut opts, &audio_src, false, true, false);
         assert_eq!(opts.get("tcp_nodelay").map(String::as_str), Some("1"));
         assert_eq!(opts.get("fpsprobesize").map(String::as_str), Some("0"));
         assert_eq!(opts.get("probesize").map(String::as_str), Some("131072"));
@@ -2770,7 +2800,7 @@ mod tests {
             Some(1080),
         );
         let mut opts = BTreeMap::new();
-        apply_direct_manifest_probe_options(&mut opts, &video_1080, true, false);
+        apply_direct_manifest_probe_options(&mut opts, &video_1080, true, false, false);
         assert_eq!(opts.get("probesize").map(String::as_str), Some("262144"));
         assert_eq!(
             opts.get("analyzeduration").map(String::as_str),
@@ -2784,7 +2814,7 @@ mod tests {
             Some(2160),
         );
         let mut opts = BTreeMap::new();
-        apply_direct_manifest_probe_options(&mut opts, &video_4k, true, false);
+        apply_direct_manifest_probe_options(&mut opts, &video_4k, true, false, false);
         assert_eq!(opts.get("probesize").map(String::as_str), Some("1048576"));
 
         let video_unknown = make_source(
@@ -2794,7 +2824,7 @@ mod tests {
             None,
         );
         let mut opts = BTreeMap::new();
-        apply_direct_manifest_probe_options(&mut opts, &video_unknown, true, false);
+        apply_direct_manifest_probe_options(&mut opts, &video_unknown, true, false, false);
         assert_eq!(opts.get("probesize").map(String::as_str), Some("1048576"));
 
         // HLS は直接単一ストリームプローブ対象外
@@ -2805,7 +2835,7 @@ mod tests {
             Some(1080),
         );
         let mut opts = BTreeMap::new();
-        apply_direct_manifest_probe_options(&mut opts, &hls, true, false);
+        apply_direct_manifest_probe_options(&mut opts, &hls, true, false, false);
         assert!(opts.is_empty());
 
         // 明示 lavf_options は上書きされない
@@ -2813,10 +2843,128 @@ mod tests {
             ("probesize".to_string(), "524288".to_string()),
             ("tcp_nodelay".to_string(), "0".to_string()),
         ]);
-        apply_direct_manifest_probe_options(&mut opts, &video_1080, true, false);
+        apply_direct_manifest_probe_options(&mut opts, &video_1080, true, false, false);
         assert_eq!(opts.get("probesize").map(String::as_str), Some("524288"));
         assert_eq!(opts.get("tcp_nodelay").map(String::as_str), Some("0"));
         assert_eq!(opts.get("fpsprobesize").map(String::as_str), Some("0"));
+    }
+
+    #[test]
+    fn direct_manifest_probe_options_combined_stream_height_live_and_fps_guards() {
+        let make_combined = |height: Option<u32>, fps: Option<f64>| StreamSource {
+            url: "https://rr1---sn-test.googlevideo.com/videoplayback?itag=22".to_string(),
+            format_id: "22".to_string(),
+            protocol: "https".to_string(),
+            extension: "mp4".to_string(),
+            headers: BTreeMap::new(),
+            codec: "avc1".to_string(),
+            width: None,
+            height,
+            fps,
+        };
+
+        // <=1080p VOD・fps あり
+        let mut opts = BTreeMap::new();
+        apply_direct_manifest_probe_options(
+            &mut opts,
+            &make_combined(Some(1080), Some(30.0)),
+            true,
+            true,
+            false,
+        );
+        assert_eq!(opts.get("tcp_nodelay").map(String::as_str), Some("1"));
+        assert_eq!(opts.get("probesize").map(String::as_str), Some("524288"));
+        assert_eq!(
+            opts.get("analyzeduration").map(String::as_str),
+            Some("500000")
+        );
+        assert_eq!(opts.get("fpsprobesize").map(String::as_str), Some("0"));
+
+        // <=1080p VOD・fps なし（fpsprobesize=0 は付与しない）
+        let mut opts = BTreeMap::new();
+        apply_direct_manifest_probe_options(
+            &mut opts,
+            &make_combined(Some(720), None),
+            true,
+            true,
+            false,
+        );
+        assert_eq!(opts.get("tcp_nodelay").map(String::as_str), Some("1"));
+        assert_eq!(opts.get("probesize").map(String::as_str), Some("524288"));
+        assert_eq!(
+            opts.get("analyzeduration").map(String::as_str),
+            Some("500000")
+        );
+        assert_eq!(opts.get("fpsprobesize"), None);
+
+        // 4K (>1080p) VOD・fps あり（probesize は 1048576 を維持）
+        let mut opts = BTreeMap::new();
+        apply_direct_manifest_probe_options(
+            &mut opts,
+            &make_combined(Some(2160), Some(60.0)),
+            true,
+            true,
+            false,
+        );
+        assert_eq!(opts.get("tcp_nodelay").map(String::as_str), Some("1"));
+        assert_eq!(opts.get("probesize").map(String::as_str), Some("1048576"));
+        assert_eq!(
+            opts.get("analyzeduration").map(String::as_str),
+            Some("500000")
+        );
+        assert_eq!(opts.get("fpsprobesize").map(String::as_str), Some("0"));
+
+        // 解像度不明（None / 0）VOD（probesize=1048576, analyzeduration=1000000）
+        for height in [None, Some(0)] {
+            let mut opts = BTreeMap::new();
+            apply_direct_manifest_probe_options(
+                &mut opts,
+                &make_combined(height, None),
+                true,
+                true,
+                false,
+            );
+            assert_eq!(opts.get("tcp_nodelay").map(String::as_str), Some("1"));
+            assert_eq!(opts.get("probesize").map(String::as_str), Some("1048576"));
+            assert_eq!(
+                opts.get("analyzeduration").map(String::as_str),
+                Some("1000000")
+            );
+            assert_eq!(opts.get("fpsprobesize"), None);
+        }
+
+        // ライブ配信（1080p でも analyzeduration=1000000）
+        let mut opts = BTreeMap::new();
+        apply_direct_manifest_probe_options(
+            &mut opts,
+            &make_combined(Some(1080), Some(60.0)),
+            true,
+            true,
+            true,
+        );
+        assert_eq!(opts.get("tcp_nodelay").map(String::as_str), Some("1"));
+        assert_eq!(opts.get("probesize").map(String::as_str), Some("524288"));
+        assert_eq!(
+            opts.get("analyzeduration").map(String::as_str),
+            Some("1000000")
+        );
+        assert_eq!(opts.get("fpsprobesize").map(String::as_str), Some("0"));
+
+        // ライブ配信 4K（probesize=1048576, analyzeduration=1000000）
+        let mut opts = BTreeMap::new();
+        apply_direct_manifest_probe_options(
+            &mut opts,
+            &make_combined(Some(2160), None),
+            true,
+            true,
+            true,
+        );
+        assert_eq!(opts.get("probesize").map(String::as_str), Some("1048576"));
+        assert_eq!(
+            opts.get("analyzeduration").map(String::as_str),
+            Some("1000000")
+        );
+        assert_eq!(opts.get("fpsprobesize"), None);
     }
 
     #[test]
