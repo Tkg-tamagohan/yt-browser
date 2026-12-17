@@ -296,6 +296,10 @@ async fn run_windows_pipe_server(
     Ok(())
 }
 
+const MAX_IPC_BATCH_MESSAGES: usize = 32;
+const MAX_IPC_BATCH_BYTES: usize = 64 * 1024;
+const IPC_BUFFER_SHRINK_CAPACITY: usize = 4096;
+
 enum IpcOutbound {
     Message(Value),
     Shutdown,
@@ -305,29 +309,10 @@ async fn handle_client<S>(stream: S, session: Arc<PlayerSession>, client_id: u64
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (reader, mut writer) = tokio::io::split(stream);
-    let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::channel::<IpcOutbound>(256);
+    let (reader, writer) = tokio::io::split(stream);
+    let (outbound_tx, outbound_rx) = tokio::sync::mpsc::channel::<IpcOutbound>(256);
     let writer_session = Arc::clone(&session);
-    tokio::spawn(async move {
-        while let Some(value) = outbound_rx.recv().await {
-            match value {
-                IpcOutbound::Message(value) => {
-                    if write_event(&mut writer, value).await.is_err() {
-                        outbound_rx.close();
-                        let mut shutdown_requested = false;
-                        while let Some(value) = outbound_rx.recv().await {
-                            shutdown_requested |= matches!(value, IpcOutbound::Shutdown);
-                        }
-                        if shutdown_requested {
-                            writer_session.request_shutdown();
-                        }
-                        break;
-                    }
-                }
-                IpcOutbound::Shutdown => writer_session.request_shutdown(),
-            }
-        }
-    });
+    tokio::spawn(run_ipc_writer(writer, outbound_rx, writer_session));
     let (command_tx, mut command_rx) =
         tokio::sync::mpsc::channel::<Result<CommandRequest, ()>>(256);
     {
@@ -444,38 +429,61 @@ where
     R: AsyncBufRead + Unpin,
 {
     loop {
-        let (chunk, has_newline) = {
+        let mut fast_line: Option<String> = None;
+        let (consumed, has_newline, too_long) = {
             let available = reader.fill_buf().await?;
             if available.is_empty() {
                 if pending.is_empty() {
                     return Ok(None);
                 }
-                let bytes = std::mem::take(pending);
-                return Ok(Some(BoundedLine::Line(
-                    String::from_utf8_lossy(&bytes).into_owned(),
-                )));
+                let line = String::from_utf8_lossy(pending).into_owned();
+                pending.clear();
+                if pending.capacity() > IPC_BUFFER_SHRINK_CAPACITY {
+                    pending.shrink_to(IPC_BUFFER_SHRINK_CAPACITY);
+                }
+                return Ok(Some(BoundedLine::Line(line)));
             }
             let newline = available.iter().position(|byte| *byte == b'\n');
             let end = newline.map_or(available.len(), |position| position + 1);
-            (available[..end].to_vec(), newline.is_some())
+            // コピー前に MAX_IPC_LINE_BYTES 上限を検証する（P9B-IPC-001）。
+            if pending.len() + end > MAX_IPC_LINE_BYTES {
+                (0, false, true)
+            } else if pending.is_empty() && newline.is_some() {
+                let mut slice = &available[..end - 1];
+                if slice.last() == Some(&b'\r') {
+                    slice = &slice[..slice.len() - 1];
+                }
+                fast_line = Some(String::from_utf8_lossy(slice).into_owned());
+                (end, true, false)
+            } else {
+                pending.extend_from_slice(&available[..end]);
+                (end, newline.is_some(), false)
+            }
         };
-        if pending.len() + chunk.len() > MAX_IPC_LINE_BYTES {
+        if too_long {
+            pending.clear();
+            if pending.capacity() > IPC_BUFFER_SHRINK_CAPACITY {
+                pending.shrink_to(IPC_BUFFER_SHRINK_CAPACITY);
+            }
             return Ok(Some(BoundedLine::TooLong));
         }
-        let consumed = chunk.len();
-        pending.extend_from_slice(&chunk);
         reader.consume(consumed);
+        if let Some(line) = fast_line {
+            return Ok(Some(BoundedLine::Line(line)));
+        }
         if has_newline {
-            let mut bytes = std::mem::take(pending);
-            if bytes.last() == Some(&b'\n') {
-                bytes.pop();
+            if pending.last() == Some(&b'\n') {
+                pending.pop();
             }
-            if bytes.last() == Some(&b'\r') {
-                bytes.pop();
+            if pending.last() == Some(&b'\r') {
+                pending.pop();
             }
-            return Ok(Some(BoundedLine::Line(
-                String::from_utf8_lossy(&bytes).into_owned(),
-            )));
+            let line = String::from_utf8_lossy(pending).into_owned();
+            pending.clear();
+            if pending.capacity() > IPC_BUFFER_SHRINK_CAPACITY {
+                pending.shrink_to(IPC_BUFFER_SHRINK_CAPACITY);
+            }
+            return Ok(Some(BoundedLine::Line(line)));
         }
     }
 }
@@ -549,13 +557,76 @@ fn event_value(event: SessionEvent) -> Value {
     }
 }
 
-async fn write_event<W>(writer: &mut W, event: Value) -> std::io::Result<()>
+async fn run_ipc_writer<W>(
+    mut writer: W,
+    mut outbound_rx: tokio::sync::mpsc::Receiver<IpcOutbound>,
+    writer_session: Arc<PlayerSession>,
+) where
+    W: AsyncWrite + Unpin,
+{
+    let mut write_buf = Vec::with_capacity(IPC_BUFFER_SHRINK_CAPACITY);
+    while let Some(first) = outbound_rx.recv().await {
+        write_buf.clear();
+        let mut shutdown_after_flush = false;
+        let mut batch_count = match first {
+            IpcOutbound::Message(value) => {
+                if append_event_json(&mut write_buf, &value).is_err() {
+                    continue;
+                }
+                1usize
+            }
+            IpcOutbound::Shutdown => {
+                writer_session.request_shutdown();
+                continue;
+            }
+        };
+        while batch_count < MAX_IPC_BATCH_MESSAGES && write_buf.len() < MAX_IPC_BATCH_BYTES {
+            match outbound_rx.try_recv() {
+                Ok(IpcOutbound::Message(value)) => {
+                    if append_event_json(&mut write_buf, &value).is_ok() {
+                        batch_count += 1;
+                    }
+                }
+                Ok(IpcOutbound::Shutdown) => {
+                    // 先行メッセージ（quit 応答等）を書き出してから Shutdown を発火する。
+                    shutdown_after_flush = true;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        if write_batch(&mut writer, &write_buf).await.is_err() {
+            outbound_rx.close();
+            let mut shutdown_requested = shutdown_after_flush;
+            while let Some(value) = outbound_rx.recv().await {
+                shutdown_requested |= matches!(value, IpcOutbound::Shutdown);
+            }
+            if shutdown_requested {
+                writer_session.request_shutdown();
+            }
+            break;
+        }
+        if write_buf.capacity() > IPC_BUFFER_SHRINK_CAPACITY {
+            write_buf.clear();
+            write_buf.shrink_to(IPC_BUFFER_SHRINK_CAPACITY);
+        }
+        if shutdown_after_flush {
+            writer_session.request_shutdown();
+        }
+    }
+}
+
+fn append_event_json(buf: &mut Vec<u8>, event: &Value) -> serde_json::Result<()> {
+    serde_json::to_writer(&mut *buf, event)?;
+    buf.push(b'\n');
+    Ok(())
+}
+
+async fn write_batch<W>(writer: &mut W, encoded: &[u8]) -> std::io::Result<()>
 where
     W: AsyncWrite + Unpin,
 {
-    let mut encoded = serde_json::to_vec(&event)?;
-    encoded.push(b'\n');
-    writer.write_all(&encoded).await?;
+    writer.write_all(encoded).await?;
     writer.flush().await
 }
 
@@ -799,5 +870,136 @@ mod tests {
             .await
             .expect("復帰後の次パイプインスタンスで本クライアントを受理すること");
         client.await.unwrap().expect("本クライアントが開けること");
+    }
+
+    #[tokio::test]
+    async fn w2b_2_read_bounded_line_reuses_buffer_and_enforces_limit_before_copy() {
+        use tokio::io::BufReader;
+
+        let input = b"first-line\r\nsecond-line\nthird-tail";
+        let mut reader = BufReader::with_capacity(4, &input[..]);
+        let mut pending = Vec::new();
+
+        match super::read_bounded_line(&mut reader, &mut pending)
+            .await
+            .unwrap()
+        {
+            Some(super::BoundedLine::Line(line)) => assert_eq!(line, "first-line"),
+            _ => panic!("1 行目が読み取れること"),
+        }
+        let reused_cap = pending.capacity();
+        assert!(
+            reused_cap > 0,
+            "複数チャンク読込後に pending バッファ容量が再利用保持されること"
+        );
+
+        match super::read_bounded_line(&mut reader, &mut pending)
+            .await
+            .unwrap()
+        {
+            Some(super::BoundedLine::Line(line)) => assert_eq!(line, "second-line"),
+            _ => panic!("2 行目が読み取れること"),
+        }
+        assert!(pending.capacity() >= reused_cap);
+
+        match super::read_bounded_line(&mut reader, &mut pending)
+            .await
+            .unwrap()
+        {
+            Some(super::BoundedLine::Line(line)) => assert_eq!(line, "third-tail"),
+            _ => panic!("改行なし末尾行が読み取れること"),
+        }
+        assert!(super::read_bounded_line(&mut reader, &mut pending)
+            .await
+            .unwrap()
+            .is_none());
+
+        // MAX_IPC_LINE_BYTES 超過時はコピー前に TooLong を返すこと（P9B-IPC-001）
+        let oversized = vec![b'x'; super::MAX_IPC_LINE_BYTES + 1];
+        let mut oversized_reader = BufReader::new(&oversized[..]);
+        let mut fresh_pending = Vec::new();
+        assert!(matches!(
+            super::read_bounded_line(&mut oversized_reader, &mut fresh_pending)
+                .await
+                .unwrap(),
+            Some(super::BoundedLine::TooLong)
+        ));
+        assert!(fresh_pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn w2b_2_ipc_batch_writer_flushes_before_shutdown_and_handles_write_error() {
+        use tokio::io::AsyncReadExt;
+
+        // (1) 40 件（32 件上限超）+ 大ペイロード + Shutdown が先行フラッシュ付きで全件届くこと。
+        let (mut client_read, server_write) = tokio::io::duplex(256 * 1024);
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let session = crate::session::PlayerSession::new(
+            std::sync::Arc::new(crate::audio::NullAudioSink::new()),
+            true,
+            100.0,
+            1.0,
+            "auto".to_string(),
+        );
+        let shutdown_rx = session.shutdown_receiver();
+        for i in 0..40_u64 {
+            tx.send(super::IpcOutbound::Message(serde_json::json!({ "seq": i })))
+                .await
+                .unwrap();
+        }
+        tx.send(super::IpcOutbound::Message(
+            serde_json::json!({ "big": "x".repeat(8192) }),
+        ))
+        .await
+        .unwrap();
+        tx.send(super::IpcOutbound::Shutdown).await.unwrap();
+        drop(tx);
+
+        super::run_ipc_writer(server_write, rx, std::sync::Arc::clone(&session)).await;
+        assert!(
+            *shutdown_rx.borrow(),
+            "IpcOutbound::Shutdown 処理後に request_shutdown が呼ばれること"
+        );
+        let mut received = String::new();
+        client_read.read_to_string(&mut received).await.unwrap();
+        let lines: Vec<&str> = received.lines().collect();
+        assert_eq!(
+            lines.len(),
+            41,
+            "先行 41 メッセージが欠損なくフラッシュされること"
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(lines[0]).unwrap()["seq"],
+            0
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(lines[39]).unwrap()["seq"],
+            39
+        );
+
+        // (2) 書き出しエラー時でも後続キュー内の Shutdown を拾って request_shutdown() を呼ぶこと（P5-IPC-002）。
+        let (client_drop, server_broken) = tokio::io::duplex(64);
+        drop(client_drop);
+        let (tx2, rx2) = tokio::sync::mpsc::channel(16);
+        let session2 = crate::session::PlayerSession::new(
+            std::sync::Arc::new(crate::audio::NullAudioSink::new()),
+            true,
+            100.0,
+            1.0,
+            "auto".to_string(),
+        );
+        let shutdown_rx2 = session2.shutdown_receiver();
+        tx2.send(super::IpcOutbound::Message(
+            serde_json::json!({ "error": "success" }),
+        ))
+        .await
+        .unwrap();
+        tx2.send(super::IpcOutbound::Shutdown).await.unwrap();
+        drop(tx2);
+        super::run_ipc_writer(server_broken, rx2, std::sync::Arc::clone(&session2)).await;
+        assert!(
+            *shutdown_rx2.borrow(),
+            "書き出し失敗時でもキュー内の Shutdown で request_shutdown() が実行されること"
+        );
     }
 }

@@ -16,6 +16,10 @@ use super::{
     PlayerSession, MAX_STREAM_RETRIES_PER_MEDIA,
 };
 
+/// `time-pos` の定常通知最小間隔（60Hz 連発を抑止し約 10Hz へ正規化する）。
+/// 100ms 定期タイマのジッタで 1 周期飛ばさないよう 85ms とする。
+const TIME_POS_EMIT_MIN_INTERVAL: Duration = Duration::from_millis(85);
+
 enum JumpToLiveAction {
     Done(CommandOutcome),
     FallbackReload {
@@ -129,6 +133,7 @@ impl PlayerSession {
             }
             let cache_was_paused = core.paused_for_cache;
             core.paused_for_cache = false;
+            self.window_link.set_session_paused_for_cache(false);
             cache_was_paused
         };
         let shared_demuxer = match (&streaming_audio, &video) {
@@ -183,6 +188,7 @@ impl PlayerSession {
             }
             core.eof_reached = false;
             core.last_time_pos = Some(target);
+            core.last_time_pos_emitted_at = None;
             core.fallback_base = target;
             core.fallback_started = Instant::now();
             if let Some(playback) = &playback {
@@ -289,6 +295,7 @@ impl PlayerSession {
             }
             let cache_was_paused = core.paused_for_cache;
             core.paused_for_cache = false;
+            self.window_link.set_session_paused_for_cache(false);
             if let Some(playback) = &core.playback {
                 playback.begin_seek();
             }
@@ -464,6 +471,7 @@ impl PlayerSession {
             }
             core.eof_reached = false;
             core.last_time_pos = Some(current_pos);
+            core.last_time_pos_emitted_at = None;
             core.fallback_base = current_pos;
             core.fallback_started = Instant::now();
             core.seek_in_progress = false;
@@ -719,11 +727,13 @@ impl PlayerSession {
                 let mut core = self.core.lock().expect("session core poisoned");
                 core.fallback_base = fallback_position(&core);
                 core.pause = true;
+                core.last_time_pos_emitted_at = None;
                 if let Some(progress) = core.stream_retry_recovery.as_mut() {
                     progress.pause_tracking();
                 }
                 let cache_was_paused = core.paused_for_cache;
                 core.paused_for_cache = false;
+                self.window_link.set_session_paused_for_cache(false);
                 cache_was_paused
             };
             if cache_was_paused {
@@ -772,6 +782,7 @@ impl PlayerSession {
                         let mut core = self.core.lock().expect("session core poisoned");
                         core.eof_reached = false;
                         core.last_time_pos = Some(frame_position);
+                        core.last_time_pos_emitted_at = None;
                         core.fallback_base = frame_position;
                         core.fallback_started = Instant::now();
                     }
@@ -1002,6 +1013,7 @@ impl PlayerSession {
             let cache_paused = paused_for_cache(&core);
             if cache_paused != core.paused_for_cache {
                 core.paused_for_cache = cache_paused;
+                self.window_link.set_session_paused_for_cache(cache_paused);
                 cache_event = Some(Value::Bool(cache_paused));
             }
             if let Some(video) = core.video.as_ref() {
@@ -1017,9 +1029,14 @@ impl PlayerSession {
                     pixel_format_changed = true;
                 }
             }
-            let time_pos_changed = !core
-                .last_time_pos
-                .is_some_and(|last| (last - position).abs() < 0.01);
+            let now = Instant::now();
+            let time_pos_throttled = core.last_time_pos_emitted_at.is_some_and(|last_at| {
+                now.saturating_duration_since(last_at) < TIME_POS_EMIT_MIN_INTERVAL
+            });
+            let time_pos_changed = !time_pos_throttled
+                && !core
+                    .last_time_pos
+                    .is_some_and(|last| (last - position).abs() < 0.01);
             if !time_pos_changed
                 && video_eof_generation.is_none()
                 && cache_event.is_none()
@@ -1030,6 +1047,7 @@ impl PlayerSession {
             }
             if time_pos_changed {
                 core.last_time_pos = Some(position);
+                core.last_time_pos_emitted_at = Some(now);
             }
             (position, time_pos_changed)
         };

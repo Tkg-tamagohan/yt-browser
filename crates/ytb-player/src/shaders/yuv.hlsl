@@ -410,50 +410,60 @@ float4 ps_hdr_tonemap_array(VertexOutput input) : SV_Target {
 }
 
 // HDR 実測ピーク輝度 (hdr-compute-peak=yes) 用 Compute Shader。
-// 4x4 ストライドで可視 Y 平面を走査し、groupshared でスレッドグループ内 256 スレッドを
-// 集約してからグローバル InterlockedMax を 1 回だけ発行する。
+// 4x4 ストライドで可視 Y 平面を走査し、groupshared 配列の並列木リダクション（全 8 段バリア維持）で
+// スレッドグループ内 256 スレッドを集約してからグローバル InterlockedMax を 1 回だけ発行する。
 RWByteAddressBuffer peak_output : register(u0);
-groupshared uint s_peak_max;
+groupshared uint s_max[256];
 
 [numthreads(16, 16, 1)]
 void cs_peak_main(uint3 tid : SV_DispatchThreadID, uint gidx : SV_GroupIndex) {
-    if (gidx == 0u) {
-        s_peak_max = 0u;
-    }
-    GroupMemoryBarrierWithGroupSync();
     uint x = tid.x * 4u;
     uint y = tid.y * 4u;
+    // 範囲外スレッドも 0u で明示初期化し、リダクション時の未初期化参照を防ぐ。
+    uint quantized = 0u;
     if (x < src_width && y < src_height) {
         float luma = y_tex.Load(int3((int)x, (int)y, 0)).r * peak_sample_scale;
-        uint quantized = (uint)(saturate(luma) * 65535.0 + 0.5);
-        uint ignored;
-        InterlockedMax(s_peak_max, quantized, ignored);
+        quantized = (uint)(saturate(luma) * 65535.0 + 0.5);
     }
+    s_max[gidx] = quantized;
     GroupMemoryBarrierWithGroupSync();
-    if (gidx == 0u && s_peak_max > 0u) {
+    // Intel/AMD Wave64 および WARP でのデータ競合を防ぐため、全 8 段 (128..1) すべてで同期を維持する。
+    [unroll]
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (gidx < s) {
+            s_max[gidx] = max(s_max[gidx], s_max[gidx + s]);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (gidx == 0u && s_max[0] > 0u) {
         uint ignored;
-        peak_output.InterlockedMax(0, s_peak_max, ignored);
+        peak_output.InterlockedMax(0, s_max[0], ignored);
     }
 }
 
 [numthreads(16, 16, 1)]
 void cs_peak_array_main(uint3 tid : SV_DispatchThreadID, uint gidx : SV_GroupIndex) {
-    if (gidx == 0u) {
-        s_peak_max = 0u;
-    }
-    GroupMemoryBarrierWithGroupSync();
     uint x = tid.x * 4u;
     uint y = tid.y * 4u;
+    // 範囲外スレッドも 0u で明示初期化し、リダクション時の未初期化参照を防ぐ。
+    uint quantized = 0u;
     if (x < src_width && y < src_height) {
         float luma = y_tex_array.Load(int4((int)x, (int)y, (int)array_slice, 0)).r * peak_sample_scale;
-        uint quantized = (uint)(saturate(luma) * 65535.0 + 0.5);
-        uint ignored;
-        InterlockedMax(s_peak_max, quantized, ignored);
+        quantized = (uint)(saturate(luma) * 65535.0 + 0.5);
     }
+    s_max[gidx] = quantized;
     GroupMemoryBarrierWithGroupSync();
-    if (gidx == 0u && s_peak_max > 0u) {
+    // Intel/AMD Wave64 および WARP でのデータ競合を防ぐため、全 8 段 (128..1) すべてで同期を維持する。
+    [unroll]
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (gidx < s) {
+            s_max[gidx] = max(s_max[gidx], s_max[gidx + s]);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (gidx == 0u && s_max[0] > 0u) {
         uint ignored;
-        peak_output.InterlockedMax(0, s_peak_max, ignored);
+        peak_output.InterlockedMax(0, s_max[0], ignored);
     }
 }
 
