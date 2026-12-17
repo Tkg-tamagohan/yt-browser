@@ -1,6 +1,8 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+#[cfg(windows)]
+use std::sync::Mutex;
 
 use ffmpeg::format::Pixel;
 use ffmpeg::util::frame::video::Video;
@@ -18,7 +20,9 @@ use super::hdr::{
 };
 use super::hwdec::open_video_decoder;
 #[cfg(windows)]
-use super::hwdec::D3d11ZeroCopyState;
+use super::hwdec::{open_d3d11_zero_copy_decoder, D3d11ZeroCopyState};
+#[cfg(windows)]
+use crate::render::{D3d11DeviceProvider, ReentrantDeviceLock};
 
 pub(super) const MAX_KEYFRAME_SKIP_PACKETS: u32 = 120;
 pub(super) const MAX_CONSECUTIVE_INVALID_DATA: u32 = 8;
@@ -46,15 +50,115 @@ impl VideoDecodeError {
 }
 
 pub(super) struct PreparedVideoDecoder {
-    pub(super) decoder: ffmpeg::decoder::Video,
+    pub(super) decoder: Option<ffmpeg::decoder::Video>,
     pub(super) hardware_copy: bool,
     pub(super) hwdec_mode: HwDecodeMode,
     #[cfg(windows)]
     pub(super) zero_copy: Option<D3d11ZeroCopyState>,
+    #[cfg(windows)]
+    pub(super) device_provider: Option<D3d11DeviceProvider>,
+    #[cfg(windows)]
+    pub(super) zero_copy_device_lock: Arc<Mutex<Option<Arc<ReentrantDeviceLock>>>>,
     pub(super) parameters: ffmpeg::codec::Parameters,
     pub(super) time_base: ffmpeg::Rational,
     pub(super) pts_origin_seconds: f64,
     pub(super) live_pts_anchor: Option<Arc<LivePtsAnchor>>,
+}
+
+#[cfg(windows)]
+enum D3d11ReinitOutcome {
+    ReinitializedD3d11 { new_generation: u64 },
+    SwitchedToSoftware,
+    Cancelled,
+    Fatal(YtbError),
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn reinitialize_d3d11_zero_copy_or_fallback(
+    prepared: &mut PreparedVideoDecoder,
+    shared: &VideoPlaybackShared,
+    cancel: &AtomicBool,
+    scaler_state: &mut Option<VideoScalerState>,
+    decoded_scratch: &mut Video,
+    hw_transfer_frame: &mut Video,
+    seek_edge: &mut SeekEdgeFrame,
+    pending_hardware_packets: &mut VecDeque<(ffmpeg::Packet, usize)>,
+    pending_hardware_bytes: &mut usize,
+) -> D3d11ReinitOutcome {
+    let old_generation = prepared
+        .zero_copy
+        .as_ref()
+        .map(|zc| zc.device_generation())
+        .unwrap_or(0);
+
+    // 新デバイス待機前に旧デコーダ・旧ゼロコピー状態・作業フレーム・キュー内旧 GPU フレームを
+    // すべて先行 Drop し、旧 ID3D11Device の COM 参照を確実に解放する。
+    *prepared
+        .zero_copy_device_lock
+        .lock()
+        .expect("zero copy device lock poisoned") = None;
+    prepared.zero_copy = None;
+    prepared.decoder = None;
+    *scaler_state = None;
+    *decoded_scratch = Video::empty();
+    *hw_transfer_frame = Video::empty();
+    seek_edge.latest_skipped_raw = None;
+    pending_hardware_packets.clear();
+    *pending_hardware_bytes = 0;
+    shared.clear_queue_keep_cache();
+
+    if cancel.load(Ordering::Acquire) {
+        return D3d11ReinitOutcome::Cancelled;
+    }
+
+    let next_ctx = prepared
+        .device_provider
+        .as_ref()
+        .and_then(|provider| provider(old_generation, cancel));
+    if cancel.load(Ordering::Acquire) {
+        return D3d11ReinitOutcome::Cancelled;
+    }
+
+    if let Some(new_ctx) = next_ctx.filter(|ctx| ctx.supports_zero_copy()) {
+        match open_d3d11_zero_copy_decoder(prepared.parameters.clone(), &new_ctx) {
+            Ok(new_decoder) => {
+                let new_generation = new_ctx.device_generation();
+                *prepared
+                    .zero_copy_device_lock
+                    .lock()
+                    .expect("zero copy device lock poisoned") =
+                    Some(Arc::clone(new_ctx.device_lock()));
+                prepared.decoder = Some(new_decoder);
+                prepared.zero_copy = Some(D3d11ZeroCopyState::new(new_ctx));
+                prepared.hardware_copy = true;
+                return D3d11ReinitOutcome::ReinitializedD3d11 { new_generation };
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "D3D11VA 再初期化に失敗したためソフトウェアデコーダへフォールバックします"
+                );
+            }
+        }
+    }
+
+    shared
+        .queue_capacity_frames
+        .store(cpu_video_queue_capacity(shared.params()), Ordering::Release);
+    {
+        let _queue_barrier = shared.queue.lock().expect("video queue poisoned");
+    }
+    shared.wake_queue_waiters();
+
+    match open_video_decoder(prepared.parameters.clone(), HwDecodeMode::No) {
+        Ok((sw_decoder, hardware_copy)) => {
+            prepared.decoder = Some(sw_decoder);
+            prepared.hardware_copy = hardware_copy;
+            D3d11ReinitOutcome::SwitchedToSoftware
+        }
+        Err(fallback_error) => D3d11ReinitOutcome::Fatal(fallback_error),
+    }
 }
 
 // decoder は生成スレッドから worker へ一度だけ移し、以後は worker だけが触れる。
@@ -144,6 +248,65 @@ pub(super) fn run_video_decoder(
                 if decoder_eof || decode_failed || shared.decode_generation() != generation {
                     continue;
                 }
+                #[cfg(windows)]
+                if prepared
+                    .zero_copy
+                    .as_ref()
+                    .is_some_and(|zc| zc.is_device_invalidated())
+                {
+                    match reinitialize_d3d11_zero_copy_or_fallback(
+                        &mut prepared,
+                        &shared,
+                        &cancel,
+                        &mut scaler_state,
+                        &mut decoded_scratch,
+                        &mut hw_transfer_frame,
+                        &mut seek_edge,
+                        &mut pending_hardware_packets,
+                        &mut pending_hardware_bytes,
+                    ) {
+                        D3d11ReinitOutcome::ReinitializedD3d11 { new_generation } => {
+                            tracing::info!(
+                                new_generation,
+                                "D3D11 デバイスロスト復旧に伴い D3D11VA ゼロコピーデコーダを再初期化しました"
+                            );
+                            awaiting_keyframe = true;
+                            keyframe_skip_count = 0;
+                            consecutive_invalid_data = 0;
+                        }
+                        D3d11ReinitOutcome::SwitchedToSoftware => {
+                            tracing::warn!(
+                                "D3D11 デバイスロスト後に D3D11VA 再初期化できないためソフトウェアデコーダへフォールバックしました"
+                            );
+                            awaiting_keyframe = true;
+                            keyframe_skip_count = 0;
+                            consecutive_invalid_data = 0;
+                        }
+                        D3d11ReinitOutcome::Cancelled => return,
+                        D3d11ReinitOutcome::Fatal(fallback_error) => {
+                            decode_failed = true;
+                            let backend = "d3d11-device-lost-fallback-init";
+                            let formatted = format_video_decode_error(
+                                backend,
+                                prepared.hwdec_mode,
+                                hardware_output_started,
+                                &fallback_error.to_string(),
+                            );
+                            if shared.set_decode_error_for_generation(formatted.clone(), generation)
+                            {
+                                tracing::warn!(
+                                    stage = "decode",
+                                    backend,
+                                    hwdec = prepared.hwdec_mode.as_mpv_name(),
+                                    output_started = hardware_output_started,
+                                    error = %formatted,
+                                    "D3D11 デバイスロスト後のソフトウェアフォールバック初期化に失敗"
+                                );
+                            }
+                            continue;
+                        }
+                    }
+                }
                 if awaiting_keyframe {
                     if packet.is_key() || keyframe_skip_count >= MAX_KEYFRAME_SKIP_PACKETS {
                         awaiting_keyframe = false;
@@ -153,6 +316,10 @@ pub(super) fn run_video_decoder(
                         continue;
                     }
                 }
+                let Some(decoder) = prepared.decoder.as_mut() else {
+                    decode_failed = true;
+                    continue;
+                };
                 if prepared.hardware_copy && !hardware_output_started {
                     let packet_bytes = packet.size();
                     pending_hardware_packets.push_back((packet.clone(), packet_bytes));
@@ -165,13 +332,12 @@ pub(super) fn run_video_decoder(
                         }
                     }
                 }
-                let decode_result = prepared
-                    .decoder
+                let decode_result = decoder
                     .send_packet(&packet)
                     .map_err(VideoDecodeError::from_ffmpeg)
                     .and_then(|()| {
                         drain_video_frames(
-                            &mut prepared.decoder,
+                            decoder,
                             &mut timeline,
                             &shared,
                             &cancel,
@@ -202,7 +368,9 @@ pub(super) fn run_video_decoder(
                 generation: next_generation,
                 cache_leading_frames: next_cache_leading_frames,
             } => {
-                prepared.decoder.flush();
+                if let Some(decoder) = prepared.decoder.as_mut() {
+                    decoder.flush();
+                }
                 timeline.start_seconds = target_seconds;
                 seek_edge = SeekEdgeFrame::default();
                 generation = next_generation;
@@ -210,7 +378,7 @@ pub(super) fn run_video_decoder(
                     shared.advance_decode_generation_from_worker(next_generation);
                 }
                 decoder_eof = false;
-                decode_failed = false;
+                decode_failed = prepared.decoder.is_none();
                 awaiting_keyframe = false;
                 keyframe_skip_count = 0;
                 consecutive_invalid_data = 0;
@@ -226,7 +394,9 @@ pub(super) fn run_video_decoder(
                 if decode_failed {
                     Ok(())
                 } else {
-                    prepared.decoder.flush();
+                    if let Some(decoder) = prepared.decoder.as_mut() {
+                        decoder.flush();
+                    }
                     decoder_eof = false;
                     awaiting_keyframe = true;
                     keyframe_skip_count = 0;
@@ -247,7 +417,9 @@ pub(super) fn run_video_decoder(
                 jump_id,
                 target_master_seconds,
             } => {
-                prepared.decoder.flush();
+                if let Some(decoder) = prepared.decoder.as_mut() {
+                    decoder.flush();
+                }
                 timeline.start_seconds = 0.0;
                 seek_edge = SeekEdgeFrame::default();
                 generation = next_generation;
@@ -258,7 +430,7 @@ pub(super) fn run_video_decoder(
                     tracker.begin_resync_for_jump(jump_id, target_master_seconds);
                 }
                 decoder_eof = false;
-                decode_failed = false;
+                decode_failed = prepared.decoder.is_none();
                 awaiting_keyframe = false;
                 keyframe_skip_count = 0;
                 consecutive_invalid_data = 0;
@@ -273,13 +445,16 @@ pub(super) fn run_video_decoder(
                     Ok(())
                 } else {
                     decoder_eof = true;
-                    prepared
-                        .decoder
+                    let Some(decoder) = prepared.decoder.as_mut() else {
+                        decode_failed = true;
+                        continue;
+                    };
+                    decoder
                         .send_eof()
                         .map_err(VideoDecodeError::from_ffmpeg)
                         .and_then(|()| {
                             drain_video_frames(
-                                &mut prepared.decoder,
+                                decoder,
                                 &mut timeline,
                                 &shared,
                                 &cancel,
@@ -354,13 +529,83 @@ pub(super) fn run_video_decoder(
         };
         if let Err(mut decode_error) = result {
             while !cancel.load(Ordering::Acquire) {
+                #[cfg(windows)]
+                if !decoder_eof
+                    && prepared.zero_copy.as_ref().is_some_and(|zc| {
+                        if zc.is_device_invalidated() {
+                            true
+                        } else if zc.shared().device_removed_reason().is_err() {
+                            zc.shared().mark_invalidated();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                {
+                    match reinitialize_d3d11_zero_copy_or_fallback(
+                        &mut prepared,
+                        &shared,
+                        &cancel,
+                        &mut scaler_state,
+                        &mut decoded_scratch,
+                        &mut hw_transfer_frame,
+                        &mut seek_edge,
+                        &mut pending_hardware_packets,
+                        &mut pending_hardware_bytes,
+                    ) {
+                        D3d11ReinitOutcome::ReinitializedD3d11 { new_generation } => {
+                            tracing::info!(
+                                new_generation,
+                                "デコードエラー時の D3D11 デバイスロスト検知により D3D11VA デコーダを再初期化しました"
+                            );
+                            awaiting_keyframe = true;
+                            keyframe_skip_count = 0;
+                            consecutive_invalid_data = 0;
+                            break;
+                        }
+                        D3d11ReinitOutcome::SwitchedToSoftware => {
+                            tracing::warn!(
+                                "デコードエラー時の D3D11 デバイスロスト検知後にソフトウェアデコーダへフォールバックしました"
+                            );
+                            awaiting_keyframe = true;
+                            keyframe_skip_count = 0;
+                            consecutive_invalid_data = 0;
+                            break;
+                        }
+                        D3d11ReinitOutcome::Cancelled => return,
+                        D3d11ReinitOutcome::Fatal(fallback_error) => {
+                            decode_failed = true;
+                            let backend = "d3d11-device-lost-fallback-init";
+                            let formatted = format_video_decode_error(
+                                backend,
+                                prepared.hwdec_mode,
+                                hardware_output_started,
+                                &fallback_error.to_string(),
+                            );
+                            if shared.set_decode_error_for_generation(formatted.clone(), generation)
+                            {
+                                tracing::warn!(
+                                    stage = "decode",
+                                    backend,
+                                    hwdec = prepared.hwdec_mode.as_mpv_name(),
+                                    output_started = hardware_output_started,
+                                    error = %formatted,
+                                    "D3D11 デバイスロスト後のソフトウェアフォールバック初期化に失敗"
+                                );
+                            }
+                            break;
+                        }
+                    }
+                }
                 if !decoder_eof
                     && decode_error.is_invalid_data
                     && (hardware_output_started || !prepared.hardware_copy)
                     && consecutive_invalid_data < MAX_CONSECUTIVE_INVALID_DATA
                 {
                     consecutive_invalid_data += 1;
-                    prepared.decoder.flush();
+                    if let Some(decoder) = prepared.decoder.as_mut() {
+                        decoder.flush();
+                    }
                     awaiting_keyframe = true;
                     keyframe_skip_count = 0;
                     if consecutive_invalid_data == 1 {
@@ -386,7 +631,16 @@ pub(super) fn run_video_decoder(
                 {
                     midstream_sw_fallback_used = true;
                     #[cfg(windows)]
-                    let was_zero_copy = prepared.zero_copy.take().is_some();
+                    let was_zero_copy = {
+                        let had = prepared.zero_copy.take().is_some();
+                        if had {
+                            *prepared
+                                .zero_copy_device_lock
+                                .lock()
+                                .expect("zero copy device lock poisoned") = None;
+                        }
+                        had
+                    };
                     #[cfg(not(windows))]
                     let was_zero_copy = false;
                     if was_zero_copy {
@@ -402,7 +656,7 @@ pub(super) fn run_video_decoder(
                         redact_manifest_error_text(&decode_error.error.to_string());
                     match open_video_decoder(prepared.parameters.clone(), HwDecodeMode::No) {
                         Ok((sw_decoder, hardware_copy)) => {
-                            prepared.decoder = sw_decoder;
+                            prepared.decoder = Some(sw_decoder);
                             prepared.hardware_copy = hardware_copy;
                             scaler_state = None;
                             decoded_scratch = Video::empty();
@@ -468,7 +722,16 @@ pub(super) fn run_video_decoder(
                     break;
                 }
                 #[cfg(windows)]
-                let was_zero_copy = prepared.zero_copy.take().is_some();
+                let was_zero_copy = {
+                    let had = prepared.zero_copy.take().is_some();
+                    if had {
+                        *prepared
+                            .zero_copy_device_lock
+                            .lock()
+                            .expect("zero copy device lock poisoned") = None;
+                    }
+                    had
+                };
                 #[cfg(not(windows))]
                 let was_zero_copy = false;
                 let sanitized_error = redact_manifest_error_text(&decode_error.error.to_string());
@@ -494,7 +757,7 @@ pub(super) fn run_video_decoder(
                 };
                 match open_video_decoder(prepared.parameters.clone(), next_mode) {
                     Ok((decoder, hardware_copy)) => {
-                        prepared.decoder = decoder;
+                        prepared.decoder = Some(decoder);
                         prepared.hardware_copy = hardware_copy;
                         scaler_state = None;
                         decoded_scratch = Video::empty();
@@ -506,13 +769,15 @@ pub(super) fn run_video_decoder(
                             if cancel.load(Ordering::Acquire) {
                                 break;
                             }
-                            let replay_result = prepared
-                                .decoder
+                            let Some(active_decoder) = prepared.decoder.as_mut() else {
+                                break;
+                            };
+                            let replay_result = active_decoder
                                 .send_packet(packet)
                                 .map_err(VideoDecodeError::from_ffmpeg)
                                 .and_then(|()| {
                                     drain_video_frames(
-                                        &mut prepared.decoder,
+                                        active_decoder,
                                         &mut timeline,
                                         &shared,
                                         &cancel,
@@ -546,13 +811,15 @@ pub(super) fn run_video_decoder(
                             continue;
                         }
                         if decoder_eof {
-                            let eof_result = prepared
-                                .decoder
+                            let Some(active_decoder) = prepared.decoder.as_mut() else {
+                                break;
+                            };
+                            let eof_result = active_decoder
                                 .send_eof()
                                 .map_err(VideoDecodeError::from_ffmpeg)
                                 .and_then(|()| {
                                     drain_video_frames(
-                                        &mut prepared.decoder,
+                                        active_decoder,
                                         &mut timeline,
                                         &shared,
                                         &cancel,

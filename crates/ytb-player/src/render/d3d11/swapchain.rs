@@ -363,7 +363,7 @@ pub(super) fn present_swap_chain(
     } else if hr == DXGI_STATUS_OCCLUDED {
         SurfaceDrawResult::Skipped
     } else if hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET {
-        SurfaceDrawResult::Lost
+        SurfaceDrawResult::DeviceLost
     } else {
         SurfaceDrawResult::Failed(format!("DXGI Present 失敗: HRESULT=0x{:08X}", hr.0 as u32))
     }

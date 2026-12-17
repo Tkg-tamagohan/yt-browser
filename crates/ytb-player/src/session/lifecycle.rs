@@ -315,6 +315,7 @@ impl PlayerSession {
             core.paused_for_cache = paused_for_cache(&core);
             self.window_link
                 .set_session_paused_for_cache(core.paused_for_cache);
+            self.window_link.set_session_eof_reached(false);
             let previous_sid = core.sid;
             let previous_subtitles =
                 std::mem::replace(&mut core.subtitles, media.subtitles.clone());
@@ -593,6 +594,7 @@ impl PlayerSession {
                 cache_event = Some(Value::Bool(cache_paused));
             }
             self.window_link.set_session_paused_for_cache(cache_paused);
+            self.window_link.set_session_eof_reached(true);
         }
         if let Some(value) = cache_event {
             events.extend(self.observer_events(ObservableProperty::PausedForCache, value));
@@ -933,6 +935,7 @@ impl PlayerSession {
         let cache_was_paused = stopped_cache_state;
         let had_media = playback.is_some() || video.is_some();
         self.window_link.clear_playback(generation);
+        self.window_link.set_session_eof_reached(false);
         self.window_link.set_media_title(None);
         self.window_link.set_is_live(false);
         self.sync_window_overlay_snapshot();

@@ -1,3 +1,6 @@
+#[cfg(windows)]
+use std::sync::Mutex;
+
 use super::*;
 use crate::model::select_due_frame;
 
@@ -1298,11 +1301,15 @@ fn i482_vid_01_reconnect_skips_non_keyframes_and_caps_skip_count() {
             super::hwdec::open_video_decoder(parameters.clone(), crate::model::HwDecodeMode::No)
                 .expect("open sw vp9");
         let prepared = super::decoder::PreparedVideoDecoder {
-            decoder,
+            decoder: Some(decoder),
             hardware_copy,
             hwdec_mode: crate::model::HwDecodeMode::No,
             #[cfg(windows)]
             zero_copy: None,
+            #[cfg(windows)]
+            device_provider: None,
+            #[cfg(windows)]
+            zero_copy_device_lock: Arc::new(Mutex::new(None)),
             parameters: parameters.clone(),
             time_base,
             pts_origin_seconds: 0.0,
@@ -1352,11 +1359,15 @@ fn i482_vid_01_reconnect_skips_non_keyframes_and_caps_skip_count() {
             super::hwdec::open_video_decoder(parameters.clone(), crate::model::HwDecodeMode::No)
                 .expect("open sw vp9");
         let prepared = super::decoder::PreparedVideoDecoder {
-            decoder,
+            decoder: Some(decoder),
             hardware_copy,
             hwdec_mode: crate::model::HwDecodeMode::No,
             #[cfg(windows)]
             zero_copy: None,
+            #[cfg(windows)]
+            device_provider: None,
+            #[cfg(windows)]
+            zero_copy_device_lock: Arc::new(Mutex::new(None)),
             parameters,
             time_base,
             pts_origin_seconds: 0.0,
@@ -1431,11 +1442,15 @@ fn i482_vid_02_transient_invalid_data_recovers_resets_counter_and_latches_on_cap
     // 1 パケット単位で同期応答する単スレッドデコーダで実行する。
     let decoder = open_single_thread_test_decoder(&parameters);
     let prepared = super::decoder::PreparedVideoDecoder {
-        decoder,
+        decoder: Some(decoder),
         hardware_copy: false,
         hwdec_mode: crate::model::HwDecodeMode::No,
         #[cfg(windows)]
         zero_copy: None,
+        #[cfg(windows)]
+        device_provider: None,
+        #[cfg(windows)]
+        zero_copy_device_lock: Arc::new(Mutex::new(None)),
         parameters,
         time_base,
         pts_origin_seconds: 0.0,
@@ -1551,11 +1566,15 @@ fn i482_vid_03_midstream_hw_failure_falls_back_once_to_sw_then_latches_on_second
     // HW デコーダ相当の単スレッドデコーダに hardware_copy=true を設定して模擬する。
     let decoder = open_single_thread_test_decoder(&parameters);
     let prepared = super::decoder::PreparedVideoDecoder {
-        decoder,
+        decoder: Some(decoder),
         hardware_copy: true,
         hwdec_mode: crate::model::HwDecodeMode::AutoCopy,
         #[cfg(windows)]
         zero_copy: None,
+        #[cfg(windows)]
+        device_provider: None,
+        #[cfg(windows)]
+        zero_copy_device_lock: Arc::new(Mutex::new(None)),
         parameters,
         time_base,
         pts_origin_seconds: 0.0,
@@ -1651,11 +1670,15 @@ fn i482_vid_04_seek_resets_awaiting_keyframe_and_invalid_data_counter() {
         .clone();
     let decoder = open_single_thread_test_decoder(&parameters);
     let prepared = super::decoder::PreparedVideoDecoder {
-        decoder,
+        decoder: Some(decoder),
         hardware_copy: false,
         hwdec_mode: crate::model::HwDecodeMode::No,
         #[cfg(windows)]
         zero_copy: None,
+        #[cfg(windows)]
+        device_provider: None,
+        #[cfg(windows)]
+        zero_copy_device_lock: Arc::new(Mutex::new(None)),
         parameters,
         time_base,
         pts_origin_seconds: 0.0,
@@ -1793,11 +1816,15 @@ fn i482_vid_05_eof_drain_invalid_data_latches_without_transient_recovery() {
     }
     let decoder = ctx.decoder().video().expect("multi-thread video decoder");
     let prepared = super::decoder::PreparedVideoDecoder {
-        decoder,
+        decoder: Some(decoder),
         hardware_copy: false,
         hwdec_mode: crate::model::HwDecodeMode::No,
         #[cfg(windows)]
         zero_copy: None,
+        #[cfg(windows)]
+        device_provider: None,
+        #[cfg(windows)]
+        zero_copy_device_lock: Arc::new(Mutex::new(None)),
         parameters,
         time_base,
         pts_origin_seconds: 0.0,
@@ -1860,11 +1887,15 @@ fn i482_vid_06_reconnect_preroll_resets_invalid_data_counter() {
         .expect("keyframe")
         .clone();
     let prepared = super::decoder::PreparedVideoDecoder {
-        decoder: open_single_thread_test_decoder(&parameters),
+        decoder: Some(open_single_thread_test_decoder(&parameters)),
         hardware_copy: false,
         hwdec_mode: crate::model::HwDecodeMode::No,
         #[cfg(windows)]
         zero_copy: None,
+        #[cfg(windows)]
+        device_provider: None,
+        #[cfg(windows)]
+        zero_copy_device_lock: Arc::new(Mutex::new(None)),
         parameters,
         time_base,
         pts_origin_seconds: 0.0,
@@ -1994,4 +2025,202 @@ fn p9c_color_001_yuvj420p_bypass_forces_full_range_and_reuses_scaler_converted_b
         .expect("2 回目の YUV422P 変換（converted 再利用）に成功すること");
     assert_eq!((out_b.sar_num, out_b.sar_den), (2, 1));
     assert_eq!(out_b.y[0], 200);
+}
+
+#[cfg(windows)]
+#[test]
+fn devlost_06_decoder_invalidated_device_falls_back_to_software_and_decodes_next_keyframe() {
+    let (parameters, time_base, packets) = generate_vp9_keyframe_packets("devlost06");
+    let keyframe = packets
+        .iter()
+        .find(|p| p.is_key())
+        .expect("keyframe")
+        .clone();
+
+    let old_renderer =
+        crate::render::GpuYuvRenderer::new_headless_warp().expect("old warp renderer");
+    let old_ctx = old_renderer.shared_device_context();
+    let old_gen = old_ctx.device_generation();
+    let old_lock = Arc::clone(old_ctx.device_lock());
+
+    let seen_old_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let provider: crate::render::D3d11DeviceProvider = Arc::new({
+        let seen = Arc::clone(&seen_old_gen);
+        move |requested_old_gen, _cancel| {
+            seen.store(requested_old_gen, Ordering::SeqCst);
+            // 新デバイス取得不可（上限到達または復旧失敗）を模擬し SW フォールバックを検証する。
+            None
+        }
+    });
+    let device_lock_slot = Arc::new(Mutex::new(Some(old_lock)));
+    let prepared = super::decoder::PreparedVideoDecoder {
+        decoder: Some(open_single_thread_test_decoder(&parameters)),
+        hardware_copy: true,
+        hwdec_mode: crate::model::HwDecodeMode::D3d11va,
+        zero_copy: Some(super::hwdec::D3d11ZeroCopyState::new(old_ctx)),
+        device_provider: Some(provider),
+        zero_copy_device_lock: Arc::clone(&device_lock_slot),
+        parameters,
+        time_base,
+        pts_origin_seconds: 0.0,
+        live_pts_anchor: None,
+    };
+
+    let stream = crate::demux::DemuxPacketStream::new_for_test(4 * 1024 * 1024);
+    let shared = make_test_video_shared();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker = thread::spawn({
+        let stream = Arc::clone(&stream);
+        let shared = Arc::clone(&shared);
+        let cancel = Arc::clone(&cancel);
+        move || super::decoder::run_video_decoder(prepared, 0.0, stream, shared, cancel, 0)
+    });
+
+    // デバイスロストを模擬して失効マークを立てた後、非キーフレーム→キーフレーム→EOF を投入する。
+    old_renderer.invalidate_device();
+    stream.push_packet_for_test(clone_packet_with_key_and_pts(&keyframe, false, 100));
+    stream.push_packet_for_test(clone_packet_with_key_and_pts(&keyframe, true, 200));
+    stream.push_control_for_test(crate::demux::DemuxEvent::Eof);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut decoded_frame = None;
+    while Instant::now() < deadline {
+        assert!(
+            shared.failure().is_none(),
+            "SW フォールバック成功時はエラーにならないこと: {:?}",
+            shared.failure()
+        );
+        if decoded_frame.is_none() {
+            decoded_frame = shared.take_due_frame(10.0);
+        }
+        if decoded_frame.is_some() && shared.is_eof() {
+            break;
+        }
+        thread::yield_now();
+    }
+    let frame = decoded_frame.expect("SW フォールバック後のキーフレームを復号できること");
+    assert!(
+        !frame.frame.is_gpu_zero_copy(),
+        "SW フォールバック後は CPU フレームとして出力されること"
+    );
+    assert!(shared.is_eof(), "EOF まで正常完走すること");
+    assert_eq!(
+        seen_old_gen.load(Ordering::SeqCst),
+        old_gen,
+        "provider へ旧世代番号が渡されること"
+    );
+    assert!(
+        device_lock_slot.lock().expect("device lock slot").is_none(),
+        "SW フォールバック後は共有 zero_copy_device_lock が None へ更新されること"
+    );
+
+    cancel.store(true, Ordering::Release);
+    stream.close();
+    worker.join().expect("video worker join");
+}
+
+#[cfg(windows)]
+#[test]
+fn devlost_07_decoder_invalidated_device_reinitializes_with_newer_device_provider() {
+    let (parameters, time_base, packets) = generate_vp9_keyframe_packets("devlost07");
+    let keyframe = packets
+        .iter()
+        .find(|p| p.is_key())
+        .expect("keyframe")
+        .clone();
+
+    let old_renderer =
+        crate::render::GpuYuvRenderer::new_headless_warp().expect("old warp renderer");
+    let old_ctx = old_renderer.shared_device_context();
+    let old_gen = old_ctx.device_generation();
+
+    let new_renderer =
+        crate::render::GpuYuvRenderer::new_headless().expect("new headless renderer");
+    let new_ctx = new_renderer.shared_device_context();
+    let new_gen = new_ctx.device_generation();
+    let new_supports_zc = new_ctx.supports_zero_copy();
+    let new_lock_ptr = Arc::as_ptr(new_ctx.device_lock()) as usize;
+    assert!(new_gen > old_gen);
+
+    let provider_called = Arc::new(AtomicBool::new(false));
+    let provider: crate::render::D3d11DeviceProvider = Arc::new({
+        let called = Arc::clone(&provider_called);
+        let ctx = new_ctx.clone();
+        move |requested_old_gen, _cancel| {
+            assert_eq!(requested_old_gen, old_gen);
+            called.store(true, Ordering::SeqCst);
+            Some(ctx.clone())
+        }
+    });
+    let device_lock_slot = Arc::new(Mutex::new(Some(Arc::clone(old_ctx.device_lock()))));
+    let prepared = super::decoder::PreparedVideoDecoder {
+        decoder: Some(open_single_thread_test_decoder(&parameters)),
+        hardware_copy: true,
+        hwdec_mode: crate::model::HwDecodeMode::D3d11va,
+        zero_copy: Some(super::hwdec::D3d11ZeroCopyState::new(old_ctx)),
+        device_provider: Some(provider),
+        zero_copy_device_lock: Arc::clone(&device_lock_slot),
+        parameters,
+        time_base,
+        pts_origin_seconds: 0.0,
+        live_pts_anchor: None,
+    };
+
+    let stream = crate::demux::DemuxPacketStream::new_for_test(4 * 1024 * 1024);
+    let shared = make_test_video_shared();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker = thread::spawn({
+        let stream = Arc::clone(&stream);
+        let shared = Arc::clone(&shared);
+        let cancel = Arc::clone(&cancel);
+        move || super::decoder::run_video_decoder(prepared, 0.0, stream, shared, cancel, 0)
+    });
+
+    old_renderer.invalidate_device();
+    stream.push_packet_for_test(clone_packet_with_key_and_pts(&keyframe, true, 100));
+    stream.push_control_for_test(crate::demux::DemuxEvent::Eof);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut decoded_frame = None;
+    while Instant::now() < deadline {
+        assert!(
+            shared.failure().is_none(),
+            "新世代デバイス復旧後にエラーにならないこと: {:?}",
+            shared.failure()
+        );
+        if decoded_frame.is_none() {
+            decoded_frame = shared.take_due_frame(10.0);
+        }
+        if decoded_frame.is_some() && shared.is_eof() {
+            break;
+        }
+        thread::yield_now();
+    }
+    let frame = decoded_frame.expect("再初期化後のキーフレームを復号できること");
+    assert!(provider_called.load(Ordering::SeqCst));
+    assert!(shared.is_eof());
+    if new_supports_zc && frame.frame.is_gpu_zero_copy() {
+        assert!(
+            new_renderer.is_frame_compatible(&frame.frame),
+            "D3D11VA 再初期化で生成されたフレームは新世代レンダラと互換であること"
+        );
+        assert!(
+            !old_renderer.is_frame_compatible(&frame.frame),
+            "新世代フレームは旧世代レンダラと非互換であること"
+        );
+        let current_lock_ptr = device_lock_slot
+            .lock()
+            .expect("device lock slot")
+            .as_ref()
+            .map(|lock| Arc::as_ptr(lock) as usize);
+        assert_eq!(
+            current_lock_ptr,
+            Some(new_lock_ptr),
+            "共有 zero_copy_device_lock が新デバイスのロックへ追従すること"
+        );
+    }
+
+    cancel.store(true, Ordering::Release);
+    stream.close();
+    worker.join().expect("video worker join");
 }

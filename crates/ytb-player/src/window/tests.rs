@@ -1497,3 +1497,308 @@ fn w2b_2_notify_frame_arrival_separates_session_wake_except_protected_conditions
     link.notify_frame_arrival();
     assert_eq!(session_calls.load(Ordering::SeqCst), baseline + 2);
 }
+
+#[test]
+fn sleep_01_playback_execution_state_transitions_and_raii_drop() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let calls = Rc::new(RefCell::new(Vec::<bool>::new()));
+    let fail_next = Rc::new(RefCell::new(false));
+    {
+        let calls_ref = Rc::clone(&calls);
+        let fail_ref = Rc::clone(&fail_next);
+        let mut guard = PlaybackExecutionState::with_applier(move |keep_awake| {
+            calls_ref.borrow_mut().push(keep_awake);
+            if *fail_ref.borrow() {
+                *fail_ref.borrow_mut() = false;
+                false
+            } else {
+                true
+            }
+        });
+
+        // 初期状態（アイドル）での false 指定は API を呼ばない。
+        assert!(!guard.is_active());
+        guard.set_active(false);
+        assert!(calls.borrow().is_empty());
+
+        // 再生開始 → 継続（重複抑止）→ 一時停止 → 再開 → キャッシュ待機 → 復帰 → EOF → 次動画。
+        guard.set_active(true);
+        guard.set_active(true);
+        assert!(guard.is_active());
+        guard.set_active(false);
+        guard.set_active(false);
+        assert!(!guard.is_active());
+        guard.set_active(true);
+        guard.set_active(false);
+        guard.set_active(true);
+        guard.set_active(false);
+        guard.set_active(true);
+
+        // 有効化失敗時は active=false を維持し次エッジで再試行できる。
+        guard.set_active(false);
+        *fail_next.borrow_mut() = true;
+        guard.set_active(true);
+        assert!(!guard.is_active());
+        guard.set_active(true);
+        assert!(guard.is_active());
+        // スコープ終了（異常終了を含む Drop）で自動的に解除される。
+    }
+    assert_eq!(
+        *calls.borrow(),
+        vec![true, false, true, false, true, false, true, false, true, true, false]
+    );
+}
+
+#[test]
+fn sleep_02_should_keep_display_awake_truth_table() {
+    for has_media in [false, true] {
+        for paused in [false, true] {
+            for paused_for_cache in [false, true] {
+                for eof_reached in [false, true] {
+                    let expected = has_media && !paused && !paused_for_cache && !eof_reached;
+                    assert_eq!(
+                        should_keep_display_awake(
+                            has_media,
+                            paused,
+                            paused_for_cache,
+                            eof_reached,
+                        ),
+                        expected,
+                        "has_media={has_media}, paused={paused}, paused_for_cache={paused_for_cache}, eof_reached={eof_reached}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn sleep_03_link_state_wake_notify_fires_only_on_value_edge() {
+    let link = Arc::new(WindowPlaybackLink::new());
+    let state_calls = Arc::new(AtomicU64::new(0));
+    let wake_calls = Arc::new(AtomicU64::new(0));
+    let session_calls = Arc::new(AtomicU64::new(0));
+    link.set_state_wake_notify(Some(Arc::new({
+        let c = Arc::clone(&state_calls);
+        move || {
+            c.fetch_add(1, Ordering::SeqCst);
+        }
+    })));
+    link.set_wake_notify(Some(Arc::new({
+        let c = Arc::clone(&wake_calls);
+        move || {
+            c.fetch_add(1, Ordering::SeqCst);
+        }
+    })));
+    link.set_session_notify(Some(Arc::new({
+        let c = Arc::clone(&session_calls);
+        move || {
+            c.fetch_add(1, Ordering::SeqCst);
+        }
+    })));
+
+    // 同値（初期 false -> false）では起床しない。
+    link.set_session_paused_for_cache(false);
+    link.set_session_eof_reached(false);
+    assert_eq!(state_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(wake_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(session_calls.load(Ordering::SeqCst), 0);
+
+    // 変化エッジのみ state_wake_notify を呼び、wake_notify/session_notify は呼ばない。
+    link.set_session_paused_for_cache(true);
+    link.set_session_paused_for_cache(true);
+    assert_eq!(state_calls.load(Ordering::SeqCst), 1);
+    link.set_session_paused_for_cache(false);
+    assert_eq!(state_calls.load(Ordering::SeqCst), 2);
+
+    link.set_session_eof_reached(true);
+    link.set_session_eof_reached(true);
+    assert_eq!(state_calls.load(Ordering::SeqCst), 3);
+    assert!(link.session_eof_reached());
+    link.set_session_eof_reached(false);
+    assert_eq!(state_calls.load(Ordering::SeqCst), 4);
+    assert!(!link.session_eof_reached());
+
+    assert_eq!(wake_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(session_calls.load(Ordering::SeqCst), 0);
+
+    // set_playback / clear_playback は eof_reached を false にリセットする。
+    link.set_session_eof_reached(true);
+    assert!(link.session_eof_reached());
+    link.clear_playback(1);
+    assert!(!link.session_eof_reached());
+}
+
+#[test]
+fn devlost_01_device_recovery_exponential_backoff_exhaustion_and_reset() {
+    let mut state = DeviceRecoveryState::default();
+    assert!(state.is_healthy());
+    assert_eq!(device_recovery_wake_override(&state), None);
+
+    let t0 = Instant::now();
+    let expected_delays = [
+        DEVICE_RECOVERY_BASE_BACKOFF,
+        Duration::from_millis(200),
+        Duration::from_millis(400),
+        Duration::from_millis(800),
+        DEVICE_RECOVERY_MAX_BACKOFF,
+    ];
+    assert_eq!(expected_delays.len() as u32, DEVICE_RECOVERY_MAX_RETRIES);
+
+    for (idx, expected_delay) in expected_delays.iter().enumerate() {
+        let now = t0 + Duration::from_secs(idx as u64);
+        let decision = state.record_failure(now, format!("attempt {} failed", idx + 1));
+        assert_eq!(
+            decision,
+            DeviceRecoveryDecision::RetryAt(now + *expected_delay),
+            "失敗 {} 回目は {:?} バックオフとなること",
+            idx + 1,
+            expected_delay
+        );
+        assert_eq!(
+            device_recovery_wake_override(&state),
+            Some(WindowWakeSchedule::WakeAt(now + *expected_delay))
+        );
+    }
+
+    // 途中成功時は連続失敗回数が 0 へリセットされ、次の失敗は再び 100ms から始まる。
+    state.record_success();
+    assert!(state.is_healthy());
+    assert_eq!(device_recovery_wake_override(&state), None);
+
+    for (idx, expected_delay) in expected_delays.iter().enumerate() {
+        let now = t0 + Duration::from_secs(10 + idx as u64);
+        assert_eq!(
+            state.record_failure(now, format!("second wave {}", idx + 1)),
+            DeviceRecoveryDecision::RetryAt(now + *expected_delay)
+        );
+    }
+
+    // 上限（初回 + 5 回リトライ = 6 回失敗）を超過すると Exhausted へ遷移し Wait へ収束する。
+    let exhausted_at = t0 + Duration::from_secs(20);
+    assert_eq!(
+        state.record_failure(exhausted_at, "final failure"),
+        DeviceRecoveryDecision::Exhausted("final failure".to_string())
+    );
+    assert_eq!(
+        device_recovery_wake_override(&state),
+        Some(WindowWakeSchedule::Wait)
+    );
+    // Exhausted 後の追加失敗も既存の Exhausted 理由を保持する。
+    assert_eq!(
+        state.record_failure(exhausted_at + Duration::from_secs(1), "ignored"),
+        DeviceRecoveryDecision::Exhausted("final failure".to_string())
+    );
+}
+
+#[test]
+fn devlost_02_device_recovery_exhaustion_sets_unavailable_and_render_failure_without_repaint() {
+    let link = Arc::new(WindowPlaybackLink::new());
+    let session_calls = Arc::new(AtomicU64::new(0));
+    link.set_session_notify(Some(Arc::new({
+        let c = Arc::clone(&session_calls);
+        move || {
+            c.fetch_add(1, Ordering::SeqCst);
+        }
+    })));
+    let mut app = PlayerWindowApp::new(Arc::clone(&link), "test".to_string(), None);
+    let base = Instant::now();
+
+    // 1..=5 回目の失敗では PendingRetry（force_repaint=false、render_failure 未設定）。
+    for idx in 0..DEVICE_RECOVERY_MAX_RETRIES {
+        app.force_repaint = true;
+        app.scheduled_frame_redraw = true;
+        app.apply_device_recovery_failure(
+            base + Duration::from_secs(u64::from(idx)),
+            format!("DXGI_ERROR_DEVICE_REMOVED code=0x887A0005 try {idx}"),
+        );
+        assert!(!app.force_repaint);
+        assert!(!app.scheduled_frame_redraw);
+        assert!(link.render_failure().is_none());
+        assert_eq!(session_calls.load(Ordering::SeqCst), 0);
+    }
+
+    // 6 回目（上限超過）で Exhausted へ遷移し、render_failure 通知・Wait 収束・`=` 非含有を確認。
+    app.force_repaint = true;
+    app.apply_device_recovery_failure(
+        base + Duration::from_secs(10),
+        "DXGI_ERROR_DEVICE_REMOVED code=0x887A0005".to_string(),
+    );
+    assert!(!app.force_repaint);
+    assert!(!app.scheduled_frame_redraw);
+    assert!(link.renderer().is_none());
+    assert_eq!(
+        device_recovery_wake_override(&app.device_recovery),
+        Some(WindowWakeSchedule::Wait)
+    );
+    let failure = link
+        .render_failure()
+        .expect("上限超過時に render_failure が記録されること");
+    assert_eq!(failure.stage, crate::model::StreamErrorStage::Render);
+    assert!(
+        failure.message.contains("stage: render"),
+        "診断メッセージに stage: render が含まれること: {}",
+        failure.message
+    );
+    assert!(
+        !failure.message.contains('='),
+        "診断メッセージに `=` を含めないこと: {}",
+        failure.message
+    );
+    assert_eq!(session_calls.load(Ordering::SeqCst), 1);
+
+    // first-write-wins: 追加呼び出しで上書きも再通知もしない。
+    app.apply_device_recovery_failure(base + Duration::from_secs(11), "later error".to_string());
+    assert_eq!(link.render_failure(), Some(failure));
+    assert_eq!(session_calls.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn devlost_03_wait_for_newer_renderer_wakes_on_new_generation_and_unavailable() {
+    let link = Arc::new(WindowPlaybackLink::new());
+    let old_renderer = Arc::new(GpuYuvRenderer::new_headless_warp().expect("old warp renderer"));
+    let old_gen = old_renderer.device_generation();
+    link.set_renderer_ready(Arc::clone(&old_renderer));
+
+    // 旧世代のままだと待たされ、recovering 経由で新世代が公開されると即起床して新世代を返す。
+    link.set_renderer_recovering();
+    assert!(link.renderer().is_none());
+
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let waiter = std::thread::spawn({
+        let link = Arc::clone(&link);
+        let cancel = Arc::clone(&cancel);
+        move || link.wait_for_newer_renderer(old_gen, Duration::from_secs(5), Some(&cancel))
+    });
+
+    // 待機スレッドが Condvar::wait_timeout に到達したことを決定論的に確定する。
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while link.renderer_waiter_count() == 0 && Instant::now() < wait_deadline {
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        link.renderer_waiter_count(),
+        1,
+        "待機スレッドが Condvar 待機へ入った状態で新世代レンダラを公開すること"
+    );
+
+    let new_renderer = Arc::new(GpuYuvRenderer::new_headless_warp().expect("new warp renderer"));
+    let new_gen = new_renderer.device_generation();
+    assert!(new_gen > old_gen);
+    link.set_renderer_ready(Arc::clone(&new_renderer));
+
+    let acquired = waiter
+        .join()
+        .expect("waiter thread")
+        .expect("新世代レンダラを取得できること");
+    assert_eq!(acquired.device_generation(), new_gen);
+
+    // Unavailable 遷移時は待機せず即時 None を返す。
+    link.set_renderer_unavailable();
+    assert!(link
+        .wait_for_newer_renderer(new_gen, Duration::from_secs(5), Some(&cancel))
+        .is_none());
+}

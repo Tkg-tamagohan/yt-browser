@@ -4,6 +4,7 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows::core::Interface;
@@ -58,9 +59,20 @@ mod zero_copy;
 pub use peak::AsyncPeakMeasurement;
 pub use swapchain::D3d11WindowSurface;
 pub use zero_copy::{
-    D3d11SharedDeviceContext, D3d11ZeroCopyFrame, D3d11ZeroCopyRing, DirectArraySrvs,
-    ReentrantDeviceLock,
+    D3d11DeviceProvider, D3d11SharedDeviceContext, D3d11ZeroCopyFrame, D3d11ZeroCopyRing,
+    DirectArraySrvs, ReentrantDeviceLock,
 };
+
+static NEXT_D3D11_DEVICE_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+pub(super) const STALE_GPU_FRAME_ERROR_PREFIX: &str = "stale d3d11 zero-copy frame:";
+
+fn is_stale_gpu_frame_error(error: &YtbError) -> bool {
+    matches!(
+        error,
+        YtbError::Render(message) if message.starts_with(STALE_GPU_FRAME_ERROR_PREFIX)
+    )
+}
 
 use peak::{
     create_peak_compute_buffers, PeakAsyncReadbackState, HDR_PEAK_ARRAY_CS_DXBC, HDR_PEAK_CS_DXBC,
@@ -87,6 +99,8 @@ pub struct GpuYuvRenderer {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     device_lock: Arc<ReentrantDeviceLock>,
+    device_generation: u64,
+    device_invalidated: Arc<AtomicBool>,
     adapter_luid: LUID,
     is_warp: bool,
     supports_zero_copy: bool,
@@ -204,7 +218,7 @@ impl GpuYuvRenderer {
     }
 
     #[cfg(test)]
-    fn new_headless_warp() -> Result<Self, YtbError> {
+    pub(crate) fn new_headless_warp() -> Result<Self, YtbError> {
         let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
         let (device, context) = try_create_device(
             None,
@@ -336,10 +350,13 @@ impl GpuYuvRenderer {
             context.CSSetConstantBuffers(1, Some(&[Some(array_cb.clone())]));
         }
 
+        let device_generation = NEXT_D3D11_DEVICE_GENERATION.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
             device,
             context,
             device_lock: Arc::new(ReentrantDeviceLock::new()),
+            device_generation,
+            device_invalidated: Arc::new(AtomicBool::new(false)),
             adapter_luid,
             is_warp,
             supports_zero_copy,
@@ -383,6 +400,41 @@ impl GpuYuvRenderer {
         self.is_warp
     }
 
+    /// プロセス内で単調増加する D3D11 デバイス世代番号を返す。
+    pub fn device_generation(&self) -> u64 {
+        self.device_generation
+    }
+
+    /// `ID3D11Device::GetDeviceRemovedReason()` の結果を返す。
+    /// 正常なら `Ok(())`、デバイス喪失時は `Err(HRESULT)` を返す。
+    pub fn device_removed_reason(&self) -> Result<(), u32> {
+        unsafe { self.device.GetDeviceRemovedReason() }.map_err(|e| e.code().0 as u32)
+    }
+
+    /// この描画器に紐付く D3D11 デバイスが失効または喪失状態かを返す。
+    pub fn is_device_lost(&self) -> bool {
+        self.device_invalidated.load(Ordering::Acquire) || self.device_removed_reason().is_err()
+    }
+
+    /// デバイスロスト検知時に旧デバイスを失効マークし、リング待機中スレッドを即時起床させる。
+    pub fn invalidate_device(&self) {
+        self.device_invalidated.store(true, Ordering::Release);
+        self.device_lock.wake_ring_waiters();
+    }
+
+    /// 指定フレームがこの描画器の現行デバイス世代と互換かを返す。
+    /// CPU フレームは常に互換、GPU ゼロコピーフレームは同一世代のみ互換とする。
+    pub fn is_frame_compatible(&self, frame: &Yuv420Frame) -> bool {
+        match frame
+            .gpu_frame
+            .as_ref()
+            .and_then(|handle| handle.as_any().downcast_ref::<D3d11ZeroCopyFrame>())
+        {
+            Some(gpu) => gpu.device_generation() == self.device_generation,
+            None => true,
+        }
+    }
+
     /// FFmpeg D3D11VA デコーダと単一 `ID3D11Device` および再入可能排他ロックを共有するためのコンテキストを返す。
     pub fn shared_device_context(&self) -> D3d11SharedDeviceContext {
         D3d11SharedDeviceContext {
@@ -392,6 +444,8 @@ impl GpuYuvRenderer {
             adapter_luid: self.adapter_luid,
             is_warp: self.is_warp,
             supports_zero_copy: self.supports_zero_copy,
+            device_generation: self.device_generation,
+            device_invalidated: Arc::clone(&self.device_invalidated),
         }
     }
 
@@ -573,6 +627,9 @@ impl GpuYuvRenderer {
             }
         };
         if let Err(error) = draw_result {
+            if self.is_device_lost() {
+                return SurfaceDrawResult::DeviceLost;
+            }
             return SurfaceDrawResult::Failed(error.to_string());
         }
         surface.frame_latency_acquired.set(false);
@@ -648,6 +705,12 @@ impl GpuYuvRenderer {
             })
         };
         if let Err(error) = draw_result {
+            if is_stale_gpu_frame_error(&error) {
+                return SurfaceDrawResult::Skipped;
+            }
+            if self.is_device_lost() {
+                return SurfaceDrawResult::DeviceLost;
+            }
             return SurfaceDrawResult::Failed(error.to_string());
         }
         surface.frame_latency_acquired.set(false);

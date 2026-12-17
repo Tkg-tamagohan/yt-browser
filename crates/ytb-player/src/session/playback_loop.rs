@@ -199,6 +199,7 @@ impl PlayerSession {
             }
             core.seek_in_progress = false;
         }
+        self.window_link.set_session_eof_reached(false);
         self.window_link.notify_seek(target, generation);
         let mut events = Vec::new();
         if cache_was_paused {
@@ -484,6 +485,7 @@ impl PlayerSession {
             resumed_from_pause
         };
         self.window_link.set_paused(false);
+        self.window_link.set_session_eof_reached(false);
         self.sync_window_overlay_snapshot();
         self.window_link.notify_seek(current_pos, generation);
         self.window_link.wake();
@@ -789,6 +791,7 @@ impl PlayerSession {
                     if let Some(playback) = &playback {
                         playback.finish_seek(frame_position);
                     }
+                    self.window_link.set_session_eof_reached(false);
                     self.window_link.notify_seek(frame_position, generation);
                     events.extend(self.observer_events(
                         ObservableProperty::TimePos,
@@ -923,8 +926,19 @@ impl PlayerSession {
                 .as_ref()
                 .map(|playback| playback.position_seconds())
                 .unwrap_or_else(|| fallback_position(&core));
+            let has_active_stream = core.playback.is_some() || core.video.is_some();
+            let render_failure = has_active_stream
+                .then(|| self.window_link.render_failure())
+                .flatten()
+                .map(|failure| ActiveStreamFailure {
+                    source: "render",
+                    stage: failure.stage,
+                    position: current_position,
+                    message: failure.message,
+                });
             if let Some(failure) =
                 combine_active_stream_failure(audio_failure, video_failure, current_position)
+                    .or(render_failure)
             {
                 if let Some(progress) = core.stream_retry_recovery.as_mut() {
                     progress.pause_tracking();

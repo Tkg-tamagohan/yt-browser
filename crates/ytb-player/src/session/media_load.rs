@@ -17,20 +17,36 @@ use crate::ytdl::{StreamResolver, YtdlDiagnostic, YtdlOptions, YtdlResolver};
 use super::LoadedMedia;
 
 #[cfg(windows)]
-pub(super) type SharedZeroCopyDevice = Option<crate::render::D3d11SharedDeviceContext>;
+#[derive(Clone, Default)]
+pub(super) struct SharedZeroCopyDevice {
+    pub(super) context: Option<crate::render::D3d11SharedDeviceContext>,
+    pub(super) provider: Option<crate::render::D3d11DeviceProvider>,
+}
 #[cfg(not(windows))]
 #[derive(Clone, Default)]
 pub(super) struct SharedZeroCopyDevice;
 
 pub(super) fn wait_shared_zero_copy_device(
-    window_link: &WindowPlaybackLink,
+    window_link: &Arc<WindowPlaybackLink>,
     cancel: &AtomicBool,
 ) -> SharedZeroCopyDevice {
     #[cfg(windows)]
     {
-        window_link
+        let context = window_link
             .wait_for_renderer(std::time::Duration::from_secs(2), Some(cancel))
-            .map(|renderer| renderer.shared_device_context())
+            .map(|renderer| renderer.shared_device_context());
+        let weak_link = Arc::downgrade(window_link);
+        let provider: Option<crate::render::D3d11DeviceProvider> =
+            Some(Arc::new(move |old_generation, cancel_flag| {
+                let link = weak_link.upgrade()?;
+                link.wait_for_newer_renderer(
+                    old_generation,
+                    std::time::Duration::from_secs(2),
+                    Some(cancel_flag),
+                )
+                .map(|renderer| renderer.shared_device_context())
+            }));
+        SharedZeroCopyDevice { context, provider }
     }
     #[cfg(not(windows))]
     {
@@ -52,7 +68,7 @@ fn start_video_handle_shared(
 ) -> Result<VideoPlaybackHandle, crate::error::YtbError> {
     #[cfg(windows)]
     {
-        VideoPlaybackHandle::start_shared_with_d3d11(
+        VideoPlaybackHandle::start_shared_with_d3d11_and_provider(
             demuxer,
             stream,
             start,
@@ -60,7 +76,8 @@ fn start_video_handle_shared(
             cache_capacity_bytes,
             forward_capacity_bytes,
             pts_origin_seconds,
-            shared_device,
+            shared_device.context,
+            shared_device.provider,
         )
     }
     #[cfg(not(windows))]

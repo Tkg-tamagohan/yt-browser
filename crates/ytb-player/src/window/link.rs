@@ -1,4 +1,6 @@
 use std::collections::VecDeque;
+#[cfg(all(test, windows))]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -7,7 +9,7 @@ use crate::audio::PlaybackShared;
 use crate::ffmpeg::VideoPlaybackShared;
 use crate::hdr::ToneMapping;
 pub use crate::model::OverlaySubTrack;
-use crate::model::SidSelection;
+use crate::model::{SidSelection, StreamErrorStage, StreamFailure};
 use crate::render::GpuYuvRenderer;
 
 struct WindowPlaybackState {
@@ -204,6 +206,7 @@ pub struct WindowPlaybackLink {
     window_id: Mutex<Option<u64>>,
     window_mode: AtomicBool,
     session_paused_for_cache: AtomicBool,
+    session_eof_reached: AtomicBool,
     first_frame_pending: AtomicBool,
     video_only_playback: AtomicBool,
     window_notifications: Mutex<Vec<(&'static str, WindowPropertyValue)>>,
@@ -214,9 +217,13 @@ pub struct WindowPlaybackLink {
     input_notify: Mutex<Option<WindowInputNotify>>,
     wake_notify: Mutex<Option<WindowWakeNotify>>,
     frame_wake_notify: Mutex<Option<WindowWakeNotify>>,
+    state_wake_notify: Mutex<Option<WindowWakeNotify>>,
     session_notify: Mutex<Option<WindowWakeNotify>>,
     renderer_state: Mutex<RendererReadyState>,
     renderer_ready: Condvar,
+    #[cfg(all(test, windows))]
+    renderer_waiters: AtomicUsize,
+    render_failure: Mutex<Option<StreamFailure>>,
 }
 
 impl WindowPlaybackLink {
@@ -239,6 +246,7 @@ impl WindowPlaybackLink {
             window_id: Mutex::new(None),
             window_mode: AtomicBool::new(false),
             session_paused_for_cache: AtomicBool::new(false),
+            session_eof_reached: AtomicBool::new(false),
             first_frame_pending: AtomicBool::new(true),
             video_only_playback: AtomicBool::new(false),
             window_notifications: Mutex::new(Vec::new()),
@@ -249,18 +257,33 @@ impl WindowPlaybackLink {
             input_notify: Mutex::new(None),
             wake_notify: Mutex::new(None),
             frame_wake_notify: Mutex::new(None),
+            state_wake_notify: Mutex::new(None),
             session_notify: Mutex::new(None),
             renderer_state: Mutex::new(RendererReadyState::Unavailable),
             renderer_ready: Condvar::new(),
+            #[cfg(all(test, windows))]
+            renderer_waiters: AtomicUsize::new(0),
+            render_failure: Mutex::new(None),
         }
     }
 
     pub fn set_renderer_ready(&self, renderer: Arc<GpuYuvRenderer>) {
+        self.clear_render_failure();
         let mut state = self
             .renderer_state
             .lock()
             .expect("renderer ready state poisoned");
         *state = RendererReadyState::Ready(renderer);
+        self.renderer_ready.notify_all();
+    }
+
+    /// デバイスロスト復旧中であることを示し、旧 `Arc<GpuYuvRenderer>` の参照を手放す。
+    pub fn set_renderer_recovering(&self) {
+        let mut state = self
+            .renderer_state
+            .lock()
+            .expect("renderer ready state poisoned");
+        *state = RendererReadyState::Pending;
         self.renderer_ready.notify_all();
     }
 
@@ -271,6 +294,42 @@ impl WindowPlaybackLink {
             .expect("renderer ready state poisoned");
         *state = RendererReadyState::Unavailable;
         self.renderer_ready.notify_all();
+    }
+
+    /// 復旧不能な描画エラーを first-write-wins で記録し、セッションを起床させる。
+    pub fn report_render_failure(&self, message: String) {
+        let updated = {
+            let mut slot = self
+                .render_failure
+                .lock()
+                .expect("window render failure poisoned");
+            if slot.is_none() {
+                *slot = Some(StreamFailure {
+                    stage: StreamErrorStage::Render,
+                    message,
+                });
+                true
+            } else {
+                false
+            }
+        };
+        if updated {
+            self.notify_session();
+        }
+    }
+
+    pub fn render_failure(&self) -> Option<StreamFailure> {
+        self.render_failure
+            .lock()
+            .expect("window render failure poisoned")
+            .clone()
+    }
+
+    pub fn clear_render_failure(&self) {
+        *self
+            .render_failure
+            .lock()
+            .expect("window render failure poisoned") = None;
     }
 
     /// `wait_for_renderer` の待機スレッドを Mutex バリア経由で起床させる。
@@ -334,6 +393,62 @@ impl WindowPlaybackLink {
         }
     }
 
+    /// デバイスロスト復旧時に `min_exclusive_generation` より新しい世代の
+    /// `GpuYuvRenderer` が公開されるまで `Condvar` で待機する（ポーリング 0）。
+    /// `Unavailable`・`shutdown`・`cancel`・タイムアウト時は即時 `None` を返す。
+    #[cfg(windows)]
+    pub fn wait_for_newer_renderer(
+        &self,
+        min_exclusive_generation: u64,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Option<Arc<GpuYuvRenderer>> {
+        let deadline = Instant::now() + timeout;
+        let mut state = self
+            .renderer_state
+            .lock()
+            .expect("renderer ready state poisoned");
+        loop {
+            match &*state {
+                RendererReadyState::Ready(renderer)
+                    if renderer.device_generation() > min_exclusive_generation =>
+                {
+                    return Some(Arc::clone(renderer));
+                }
+                RendererReadyState::Unavailable => return None,
+                RendererReadyState::Pending | RendererReadyState::Ready(_) => {}
+            }
+            if self.shutdown.load(Ordering::Acquire)
+                || cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+            {
+                return None;
+            }
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            #[cfg(test)]
+            self.renderer_waiters.fetch_add(1, Ordering::Release);
+            let (next_state, wait_result) = self
+                .renderer_ready
+                .wait_timeout(state, remaining)
+                .expect("renderer ready state poisoned");
+            #[cfg(test)]
+            self.renderer_waiters.fetch_sub(1, Ordering::Release);
+            state = next_state;
+            if wait_result.timed_out() {
+                if let RendererReadyState::Ready(renderer) = &*state {
+                    if renderer.device_generation() > min_exclusive_generation {
+                        return Some(Arc::clone(renderer));
+                    }
+                }
+                return None;
+            }
+        }
+    }
+
+    #[cfg(all(test, windows))]
+    pub(super) fn renderer_waiter_count(&self) -> usize {
+        self.renderer_waiters.load(Ordering::Acquire)
+    }
+
     pub fn set_hdr_options(&self, tone_mapping: ToneMapping, hdr_compute_peak: bool) {
         *self.tone_mapping.lock().expect("tone mapping poisoned") = tone_mapping;
         self.hdr_compute_peak
@@ -372,6 +487,14 @@ impl WindowPlaybackLink {
             .expect("window frame wake notify poisoned") = callback;
     }
 
+    /// 再生状態変化（キャッシュ待機・EOF 等）時に再描画を伴わずイベントループを再評価させるコールバックを登録する。
+    pub(super) fn set_state_wake_notify(&self, callback: Option<WindowWakeNotify>) {
+        *self
+            .state_wake_notify
+            .lock()
+            .expect("window state wake notify poisoned") = callback;
+    }
+
     pub fn set_session_notify(&self, callback: Option<WindowWakeNotify>) {
         *self
             .session_notify
@@ -379,11 +502,42 @@ impl WindowPlaybackLink {
             .expect("window session notify poisoned") = callback;
     }
 
+    fn notify_window_state_change(&self) {
+        if let Some(callback) = self
+            .state_wake_notify
+            .lock()
+            .expect("window state wake notify poisoned")
+            .clone()
+        {
+            callback();
+        }
+    }
+
     /// セッション側の `paused-for-cache` 状態を共有し、キャッシュ復帰フレーム到着時にのみ
-    /// セッションを即時起床できるようにする。
+    /// セッションを即時起床できるようにする。値変化時は窓イベントループへ再描画なし起床を送る。
     pub fn set_session_paused_for_cache(&self, paused_for_cache: bool) {
-        self.session_paused_for_cache
-            .store(paused_for_cache, Ordering::Release);
+        if self
+            .session_paused_for_cache
+            .swap(paused_for_cache, Ordering::AcqRel)
+            != paused_for_cache
+        {
+            self.notify_window_state_change();
+        }
+    }
+
+    pub fn session_paused_for_cache(&self) -> bool {
+        self.session_paused_for_cache.load(Ordering::Acquire)
+    }
+
+    /// セッション側の `eof-reached` 状態を共有し、値変化時は窓イベントループへ再描画なし起床を送る。
+    pub fn set_session_eof_reached(&self, eof_reached: bool) {
+        if self.session_eof_reached.swap(eof_reached, Ordering::AcqRel) != eof_reached {
+            self.notify_window_state_change();
+        }
+    }
+
+    pub fn session_eof_reached(&self) -> bool {
+        self.session_eof_reached.load(Ordering::Acquire)
     }
 
     pub fn wake(&self) {
@@ -534,6 +688,7 @@ impl WindowPlaybackLink {
         self.video_only_playback
             .store(has_video && !has_audio, Ordering::Release);
         self.first_frame_pending.store(has_video, Ordering::Release);
+        self.session_eof_reached.store(false, Ordering::Release);
         self.seek_revision.fetch_add(1, Ordering::AcqRel);
         if let Some(video) = self.playback().0 {
             let weak = Arc::downgrade(self);
@@ -683,6 +838,7 @@ impl WindowPlaybackLink {
         self.first_frame_pending.store(false, Ordering::Release);
         self.session_paused_for_cache
             .store(false, Ordering::Release);
+        self.session_eof_reached.store(false, Ordering::Release);
         self.seek_revision.fetch_add(1, Ordering::AcqRel);
         self.notify_wake();
     }

@@ -434,6 +434,14 @@ impl GpuYuvRenderer {
         viewport: Option<(f32, f32, f32, f32)>,
         keep_rtv_bound: bool,
     ) -> Result<(), YtbError> {
+        if gpu.device_generation != self.device_generation {
+            return Err(YtbError::Render(format!(
+                "{} frame_gen: {}, renderer_gen: {}",
+                super::STALE_GPU_FRAME_ERROR_PREFIX,
+                gpu.device_generation,
+                self.device_generation
+            )));
+        }
         let uv_max_x = (frame.width as f32 / gpu.tex_width.max(1) as f32).clamp(0.0, 1.0);
         let uv_max_y = (frame.height as f32 / gpu.tex_height.max(1) as f32).clamp(0.0, 1.0);
         let uniform = options.d3d11_color_params_bytes(

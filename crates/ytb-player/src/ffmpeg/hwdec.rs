@@ -306,6 +306,18 @@ impl D3d11ZeroCopyState {
         }
     }
 
+    pub(super) fn device_generation(&self) -> u64 {
+        self.shared.device_generation()
+    }
+
+    pub(super) fn is_device_invalidated(&self) -> bool {
+        self.shared.is_invalidated()
+    }
+
+    pub(super) fn shared(&self) -> &D3d11SharedDeviceContext {
+        &self.shared
+    }
+
     pub(super) fn build_gpu_frame(
         &mut self,
         decoded: Video,
@@ -314,6 +326,12 @@ impl D3d11ZeroCopyState {
     ) -> Result<Option<Yuv420Frame>, YtbError> {
         use windows::core::Interface;
         use windows::Win32::Graphics::Direct3D11::{ID3D11Texture2D, D3D11_TEXTURE2D_DESC};
+
+        if self.shared.is_invalidated() {
+            return Err(YtbError::Render(
+                "D3D11 デバイスが失効済みのためゼロコピーフレーム生成を中断しました".into(),
+            ));
+        }
 
         let width = decoded.width();
         let height = decoded.height();
@@ -386,6 +404,12 @@ impl D3d11ZeroCopyState {
                             Some(created)
                         }
                         Err(error) => {
+                            if self.shared.is_invalidated()
+                                || self.shared.device_removed_reason().is_err()
+                            {
+                                self.shared.mark_invalidated();
+                                return Err(error);
+                            }
                             tracing::warn!(
                                 error = %error,
                                 "D3D11VA 直接 SRV 作成不可のため同一デバイス内 K=4 リング経路 (B-1) へ自動退避します"
@@ -405,7 +429,11 @@ impl D3d11ZeroCopyState {
                 let owner: Arc<dyn std::any::Any + Send + Sync> =
                     Arc::new(OwnedVideoFrame(decoded));
                 let gpu_frame = Arc::new(D3d11ZeroCopyFrame::from_direct_array_slice(
-                    &texture, srvs, is_10bit, owner,
+                    &texture,
+                    srvs,
+                    is_10bit,
+                    owner,
+                    self.shared.device_generation(),
                 ));
                 let frame = Yuv420Frame::new_gpu(
                     width,
