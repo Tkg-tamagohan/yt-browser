@@ -91,7 +91,7 @@ try {
         $genDir = if ($PgoDataDir) { $PgoDataDir } else { Join-Path $RepoRoot "target\pgo-data" }
         New-Item -ItemType Directory -Force $genDir | Out-Null
         $genDir = (Resolve-Path $genDir).Path
-        Get-ChildItem -Path $genDir -Include "*.profraw", "merged.profdata" -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+        Get-ChildItem -Path $genDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -eq ".profraw" -or $_.Name -eq "merged.profdata" } | Remove-Item -Force -ErrorAction SilentlyContinue
         $flags += @("-C", "profile-generate=$genDir")
         Write-Host "[build_local_native] PGO generate mode: $genDir"
     } elseif ($PgoDataDir) {
