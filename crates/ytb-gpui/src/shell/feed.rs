@@ -28,7 +28,7 @@ use crate::pages::feed::{
     FEED_THUMB_PREFETCH_WINDOW,
 };
 
-use super::{push_protected_thumb_urls, M6BenchPhase, NavTab, ProtectedThumbScope, ShellView};
+use super::{push_protected_thumb_urls, M6BenchPhase, NavTab, ProtectedThumbScopeKey, ShellView};
 
 impl ShellView {
     // =========================================================================
@@ -511,14 +511,8 @@ impl ShellView {
                 .await;
             let _ = this.update(cx, |view, cx| match res {
                 Ok(Ok(())) => {
-                    if let Some(ch) = view
-                        .feed
-                        .channels
-                        .iter_mut()
-                        .find(|c| c.channel_id == channel_id)
-                    {
-                        ch.category_id = category_id;
-                    }
+                    view.feed
+                        .set_channel_category_local(&channel_id, category_id);
                     if should_close_feed_dropdown(
                         view.feed.dropdown.as_ref(),
                         &view.feed.channels,
@@ -959,6 +953,7 @@ impl ShellView {
         viewport_height: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        self.feed.sync_tz_offset_minutes(self.tz_offset_minutes);
         let sub_non_empty = !self.feed.sub_input.read(cx).text().trim().is_empty();
         let cat_non_empty = !self.feed.new_cat_input.read(cx).text().trim().is_empty();
         let now_ms = now_epoch_ms();
@@ -1018,41 +1013,47 @@ impl ShellView {
                         }
                     }
 
-                    let mut protected_urls = Vec::with_capacity(range.len().saturating_mul(2));
-                    for idx in range.clone() {
-                        if let Some(FeedDisplayRow::Item { item_index }) =
-                            this.feed.display_rows.get(idx)
-                        {
-                            if let Some(item) = this.feed.items.get(*item_index) {
-                                push_protected_thumb_urls(
-                                    &mut protected_urls,
-                                    &item.video_id,
-                                    item.thumbnail_url.as_deref(),
-                                );
+                    this.sync_protected_thumbnail_keys_scoped(
+                        ProtectedThumbScopeKey {
+                            tab: NavTab::Feed,
+                            library_tab: None,
+                            playlist_id: None,
+                            generation: this.feed.display_generation,
+                            range: range.clone(),
+                        },
+                        |view| {
+                            let mut protected_urls =
+                                Vec::with_capacity(range.len().saturating_mul(2));
+                            for idx in range.clone() {
+                                if let Some(FeedDisplayRow::Item { item_index }) =
+                                    view.feed.display_rows.get(idx)
+                                {
+                                    if let Some(item) = view.feed.items.get(*item_index) {
+                                        push_protected_thumb_urls(
+                                            &mut protected_urls,
+                                            &item.video_id,
+                                            item.thumbnail_url.as_deref(),
+                                        );
+                                    }
+                                }
                             }
-                        }
-                    }
-                    this.sync_protected_thumbnail_keys(ProtectedThumbScope {
-                        tab: NavTab::Feed,
-                        library_tab: None,
-                        playlist_id: None,
-                        range: range.clone(),
-                        urls: protected_urls,
-                    });
+                            protected_urls
+                        },
+                    );
 
                     let active_trigger =
                         this.context_menu.target().and_then(|t| match &t.trigger {
                             ContextMenuTrigger::ActionButton(k) => Some(k.as_str()),
                             ContextMenuTrigger::RowRightClick => None,
                         });
-                    let selected_vid = this.selected_feed_video_id().map(str::to_string);
+                    let selected_vid = this.selected_feed_video_id();
                     let render_ctx = FeedRowRenderCtx {
                         state: &this.feed,
                         image_cache: &this.image_cache,
                         thumbs: &this.thumbs,
                         waiting_ids: &this.live_wait_ids,
                         active_menu_trigger_key: active_trigger,
-                        selected_video_id: selected_vid.as_deref(),
+                        selected_video_id: selected_vid,
                         tz_offset_minutes: this.tz_offset_minutes,
                         now_ms,
                         metrics: this.density.metrics(),
@@ -1069,10 +1070,13 @@ impl ShellView {
                                 ));
                             }
                             Some(FeedDisplayRow::Item { item_index }) => {
-                                if let Some(item) = this.feed.items.get(*item_index) {
+                                if let (Some(item), Some(display)) = (
+                                    this.feed.items.get(*item_index),
+                                    this.feed.row_displays.get(*item_index),
+                                ) {
                                     out.push(render_feed_row(
-                                        idx,
                                         item,
+                                        display,
                                         &render_ctx,
                                         &row_cbs_vlist,
                                         actions_placement,
@@ -1116,14 +1120,14 @@ impl ShellView {
             ContextMenuTrigger::ActionButton(k) => Some(k.as_str()),
             ContextMenuTrigger::RowRightClick => None,
         });
-        let selected_vid = self.selected_feed_video_id().map(str::to_string);
+        let selected_vid = self.selected_feed_video_id();
         let render_ctx = FeedRowRenderCtx {
             state: &self.feed,
             image_cache: &self.image_cache,
             thumbs: &self.thumbs,
             waiting_ids: &self.live_wait_ids,
             active_menu_trigger_key: active_trigger,
-            selected_video_id: selected_vid.as_deref(),
+            selected_video_id: selected_vid,
             tz_offset_minutes: self.tz_offset_minutes,
             now_ms,
             metrics: self.density.metrics(),

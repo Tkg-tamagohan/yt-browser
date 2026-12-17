@@ -1,6 +1,8 @@
 //! グローバルキー監視・`TextInput` フォーカス/IME レジストリ・一覧ショートカット・サムネイル非同期フェッチ配線。
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{App, Context, Entity, FocusHandle, Focusable, KeystrokeEvent, ScrollStrategy, Window};
 use ytb_core::model::{
@@ -9,8 +11,8 @@ use ytb_core::model::{
 };
 
 use crate::components::text_input::TextInput;
-use crate::components::video_row::{resolve_thumbnail_pair, ThumbResolve};
-use crate::image_cache::make_thumbnail_decoder;
+use crate::components::video_row::{resolve_thumbnail_pair, ThumbResolve, ThumbnailTracker};
+use crate::image_cache::ThumbFetchError;
 use crate::logic::feed::{FeedDisplayRow, DEFAULT_PREFETCH_VISIBLE_COUNT};
 use crate::logic::library::{
     normalize_library_search_query, video_ref_from_favorite, video_ref_from_history,
@@ -814,6 +816,25 @@ impl ShellView {
         }
     }
 
+    /// サムネイル取得完了に伴う UI 再描画を 16ms 単発タイマーで集約する。
+    ///
+    /// 未武装のときだけ 1 本の `Task` を起動し、完了時に `thumb_notify_task = None` へ戻して
+    /// 1 回だけ `cx.notify()` する（アイドル時タイマー 0 本で M5 == 0.0 を維持）。
+    pub(in crate::shell) fn schedule_thumb_notify(&mut self, cx: &mut Context<Self>) {
+        if self.thumb_notify_task.is_some() {
+            return;
+        }
+        self.thumb_notify_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(16))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.thumb_notify_task = None;
+                cx.notify();
+            });
+        }));
+    }
+
     pub(in crate::shell) fn ensure_thumbnail_fetch(
         &mut self,
         video_id: &str,
@@ -835,33 +856,90 @@ impl ShellView {
             return;
         }
         let cache = self.image_cache.clone();
-        let decoder = make_thumbnail_decoder(cx);
+        let decoder = Arc::clone(&self.thumb_decoder);
         let rt = self.rt_handle.clone();
         let url_req = url.clone();
         cx.spawn(async move |this, cx| {
-            let res = rt
+            let outcome: Result<(), ThumbFetchError> = match rt
                 .spawn(async move {
                     cache
                         .fetch_or_get_validated(url_req, decoder, is_allowed_thumbnail_url)
                         .await
                 })
-                .await;
-            let ok = matches!(res, Ok(Ok(_)));
+                .await
+            {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(err)) => Err(err),
+                Err(join_err) if join_err.is_cancelled() => Err(ThumbFetchError::Cancelled),
+                Err(join_err) => Err(ThumbFetchError::Failed(format!(
+                    "thumbnail fetch task join error: {join_err}"
+                ))),
+            };
             let _ = this.update(cx, |view, cx| {
-                if ok {
-                    view.thumbs.finish_ok(&url);
-                } else {
-                    view.thumbs.finish_err(&url);
-                    if !is_fallback {
-                        if let Some(fb) = fallback_url.as_deref() {
-                            view.ensure_thumbnail_fetch(&video_id, Some(fb), cx);
-                        }
-                    }
+                let action = apply_thumb_fetch_outcome(
+                    &mut view.thumbs,
+                    &url,
+                    is_fallback,
+                    fallback_url.as_deref(),
+                    outcome,
+                );
+                if let Some(fb) = action.fallback_to_fetch {
+                    view.ensure_thumbnail_fetch(&video_id, Some(&fb), cx);
                 }
-                cx.notify();
+                if action.should_notify {
+                    view.schedule_thumb_notify(cx);
+                }
             });
         })
         .detach();
+    }
+}
+
+/// サムネイル取得完了後の後続アクション（単体テスト容易化のため純粋関数化）。
+#[derive(Debug, PartialEq, Eq)]
+struct ThumbFetchPostAction {
+    should_notify: bool,
+    fallback_to_fetch: Option<String>,
+}
+
+/// サムネイル取得結果を `ThumbnailTracker` へ反映し、再描画通知とフォールバック要否を返す。
+///
+/// `ThumbFetchError::Cancelled` では `cancel_in_flight` のみ実行し、`failed` 登録・
+/// フォールバック起動・`cx.notify()` のいずれも抑止して永久空欄化と不要起床を防ぐ。
+fn apply_thumb_fetch_outcome(
+    thumbs: &mut ThumbnailTracker,
+    url: &str,
+    is_fallback: bool,
+    fallback_url: Option<&str>,
+    outcome: Result<(), ThumbFetchError>,
+) -> ThumbFetchPostAction {
+    match outcome {
+        Ok(()) => {
+            thumbs.finish_ok(url);
+            ThumbFetchPostAction {
+                should_notify: true,
+                fallback_to_fetch: None,
+            }
+        }
+        Err(ThumbFetchError::Cancelled) => {
+            thumbs.cancel_in_flight(url);
+            ThumbFetchPostAction {
+                should_notify: false,
+                fallback_to_fetch: None,
+            }
+        }
+        Err(ThumbFetchError::Failed(_)) => {
+            thumbs.finish_err(url);
+            let fallback_to_fetch = if !is_fallback {
+                fallback_url.map(str::to_string)
+            } else {
+                None
+            };
+            ThumbFetchPostAction {
+                should_notify: true,
+                fallback_to_fetch,
+            }
+        }
     }
 }
 
@@ -1155,5 +1233,72 @@ mod tests {
         assert!(!found.matches_key(&ShortcutRowKey::Search("jNQXAC9IVRw".into())));
         let owned = found.to_owned_row();
         assert_eq!(owned.video.video_id, "jNQXAC9IVRw");
+    }
+
+    #[test]
+    fn thumb_fetch_cancelled_clears_in_flight_without_failed_fallback_or_notify() {
+        use crate::image_cache::{ImageCache, ImageCacheConfig};
+
+        let http = ytb_core::util::http::HttpClients::new()
+            .unwrap()
+            .no_redirect;
+        let cache = ImageCache::new(http, ImageCacheConfig::default());
+        let mut thumbs = ThumbnailTracker::new();
+        let vid = "jNQXAC9IVRw";
+        let primary = "https://i.ytimg.com/vi/jNQXAC9IVRw/mqdefault.jpg";
+        let fallback = "https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg";
+
+        assert!(thumbs.mark_in_flight(primary));
+        let cancel_action = apply_thumb_fetch_outcome(
+            &mut thumbs,
+            primary,
+            false,
+            Some(fallback),
+            Err(ThumbFetchError::Cancelled),
+        );
+        assert_eq!(
+            cancel_action,
+            ThumbFetchPostAction {
+                should_notify: false,
+                fallback_to_fetch: None,
+            }
+        );
+
+        // キャンセル後は永久空欄化せず、同じプライマリ URL が再び NeedsFetch かつ再投入可能であること
+        match thumbs.resolve(&cache, vid, Some(fallback)) {
+            ThumbResolve::NeedsFetch {
+                url, is_fallback, ..
+            } => {
+                assert_eq!(url, primary);
+                assert!(!is_fallback);
+            }
+            other => panic!("expected retryable primary NeedsFetch after cancel, got {other:?}"),
+        }
+        assert!(thumbs.mark_in_flight(primary));
+
+        // 実失敗時は failed 登録＋フォールバック起動＋通知あり
+        let fail_action = apply_thumb_fetch_outcome(
+            &mut thumbs,
+            primary,
+            false,
+            Some(fallback),
+            Err(ThumbFetchError::Failed("HTTP 404".to_string())),
+        );
+        assert_eq!(
+            fail_action,
+            ThumbFetchPostAction {
+                should_notify: true,
+                fallback_to_fetch: Some(fallback.to_string()),
+            }
+        );
+        match thumbs.resolve(&cache, vid, Some(fallback)) {
+            ThumbResolve::NeedsFetch {
+                url, is_fallback, ..
+            } => {
+                assert_eq!(url, fallback);
+                assert!(is_fallback);
+            }
+            other => panic!("expected fallback NeedsFetch after Failed, got {other:?}"),
+        }
     }
 }

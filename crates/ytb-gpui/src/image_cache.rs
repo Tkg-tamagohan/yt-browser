@@ -389,7 +389,37 @@ pub fn detect_image_format(bytes: &[u8]) -> Option<ImageFormat> {
     None
 }
 
-type InFlightMap = HashMap<String, broadcast::Sender<Result<Arc<RenderImage>, String>>>;
+/// サムネイル取得エラー。
+///
+/// キャンセル（タスク中断・Leader 離脱・セマフォ閉鎖）と実失敗（HTTP エラー・許可リスト拒否・
+/// サイズ超過・デコード失敗）を明確に分離し、キャンセル時の永久空欄化を防ぐ。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ThumbFetchError {
+    /// 取得キャンセル（`ThumbnailTracker::failed` へは登録しない）。
+    Cancelled,
+    /// 実失敗（フォールバック試行および失敗履歴登録の対象）。
+    Failed(String),
+}
+
+impl std::fmt::Display for ThumbFetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("thumbnail fetch cancelled"),
+            Self::Failed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for ThumbFetchError {}
+
+/// HTTP 応答ボディ未指定時の初期バッファ容量（32 KiB）。
+const INITIAL_IMAGE_BUF_CAP: usize = 32 * 1024;
+/// Content-Length 事前確保の安全上限（512 KiB）。
+const MAX_PREALLOC_IMAGE_BUF_CAP: usize = 512 * 1024;
+/// デコード用セマフォの最大並列数（HTTP I/O と独立に CPU デコードを制限）。
+const MAX_CONCURRENT_DECODES: usize = 4;
+
+type InFlightMap = HashMap<String, broadcast::Sender<Result<Arc<RenderImage>, ThumbFetchError>>>;
 
 /// `Leader` Future が途中キャンセル（drop / abort）されても `in_flight` から
 /// 確実にキーを除去するための RAII ガード。
@@ -414,11 +444,16 @@ pub struct ImageCache {
     store: Arc<Mutex<LruStore<Arc<RenderImage>>>>,
     evicted_gpu: Arc<Mutex<Vec<Arc<RenderImage>>>>,
     in_flight: Arc<Mutex<InFlightMap>>,
-    semaphore: Arc<Semaphore>,
+    /// HTTP ダウンロード専用セマフォ（デコード前に即解放して I/O パイプラインを詰まらせない）。
+    http_semaphore: Arc<Semaphore>,
+    /// CPU ラスタデコード専用セマフォ（同時デコードによるスレッド枯渇・フレーム遅延を抑止）。
+    decode_semaphore: Arc<Semaphore>,
 }
 
 impl ImageCache {
     pub fn new(http: reqwest::Client, config: ImageCacheConfig) -> Self {
+        let http_limit = config.max_concurrent_fetches.max(1);
+        let decode_limit = http_limit.clamp(1, MAX_CONCURRENT_DECODES);
         Self {
             store: Arc::new(Mutex::new(LruStore::new(
                 config.max_bytes,
@@ -426,7 +461,8 @@ impl ImageCache {
             ))),
             evicted_gpu: Arc::new(Mutex::new(Vec::new())),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
-            semaphore: Arc::new(Semaphore::new(config.max_concurrent_fetches.max(1))),
+            http_semaphore: Arc::new(Semaphore::new(http_limit)),
+            decode_semaphore: Arc::new(Semaphore::new(decode_limit)),
             config,
             http,
         }
@@ -485,7 +521,7 @@ impl ImageCache {
         &self,
         url: String,
         decoder: ImageDecoder,
-    ) -> Result<Arc<RenderImage>, String> {
+    ) -> Result<Arc<RenderImage>, ThumbFetchError> {
         self.fetch_or_get_validated(url, decoder, |_| true).await
     }
 
@@ -496,9 +532,11 @@ impl ImageCache {
         url: String,
         decoder: ImageDecoder,
         allow_url: fn(&str) -> bool,
-    ) -> Result<Arc<RenderImage>, String> {
+    ) -> Result<Arc<RenderImage>, ThumbFetchError> {
         if !allow_url(&url) {
-            return Err("image URL rejected by allowlist".to_string());
+            return Err(ThumbFetchError::Failed(
+                "image URL rejected by allowlist".to_string(),
+            ));
         }
         if let Some(hit) = self.get(&url) {
             return Ok(hit);
@@ -506,17 +544,17 @@ impl ImageCache {
 
         enum FlightRole {
             Leader {
-                tx: broadcast::Sender<Result<Arc<RenderImage>, String>>,
+                tx: broadcast::Sender<Result<Arc<RenderImage>, ThumbFetchError>>,
                 guard: InFlightGuard,
             },
-            Follower(broadcast::Receiver<Result<Arc<RenderImage>, String>>),
+            Follower(broadcast::Receiver<Result<Arc<RenderImage>, ThumbFetchError>>),
         }
 
         let role = {
             let mut map = self
                 .in_flight
                 .lock()
-                .map_err(|_| "in_flight lock poisoned".to_string())?;
+                .map_err(|_| ThumbFetchError::Failed("in_flight lock poisoned".to_string()))?;
             if let Some(tx) = map.get(&url) {
                 FlightRole::Follower(tx.subscribe())
             } else {
@@ -533,10 +571,13 @@ impl ImageCache {
         };
 
         match role {
-            FlightRole::Follower(mut rx) => rx
-                .recv()
-                .await
-                .map_err(|e| format!("in-flight image receive error: {e}"))?,
+            FlightRole::Follower(mut rx) => match rx.recv().await {
+                Ok(res) => res,
+                // Leader が途中キャンセル（drop / abort）された場合、Follower 側も Cancelled 扱いとし
+                // 呼び出し元の failed 集合へ誤登録されないようにする
+                Err(broadcast::error::RecvError::Closed)
+                | Err(broadcast::error::RecvError::Lagged(_)) => Err(ThumbFetchError::Cancelled),
+            },
             FlightRole::Leader { tx, guard } => {
                 let result = self.fetch_decode_and_store(&url, decoder, allow_url).await;
                 drop(guard);
@@ -551,57 +592,83 @@ impl ImageCache {
         url: &str,
         decoder: ImageDecoder,
         allow_url: fn(&str) -> bool,
-    ) -> Result<Arc<RenderImage>, String> {
-        let _permit = self
-            .semaphore
+    ) -> Result<Arc<RenderImage>, ThumbFetchError> {
+        // 1. HTTP ダウンロード区間のみ HTTP セマフォを占有し、受信完了と同時に解放する
+        let bytes =
+            {
+                let _http_permit = self
+                    .http_semaphore
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| ThumbFetchError::Cancelled)?;
+
+                let max_bytes = self.config.max_single_image_bytes;
+                let http = self.http.clone();
+                let req_url = url.to_string();
+
+                tokio::time::timeout(self.config.fetch_timeout, async move {
+                    let mut resp = http.get(&req_url).send().await.map_err(|e| {
+                        ThumbFetchError::Failed(format!("image HTTP request failed: {e}"))
+                    })?;
+                    if !resp.status().is_success() {
+                        return Err(ThumbFetchError::Failed(format!(
+                            "image HTTP status {}",
+                            resp.status()
+                        )));
+                    }
+                    if !allow_url(resp.url().as_str()) {
+                        return Err(ThumbFetchError::Failed(
+                            "image response URL rejected by allowlist".to_string(),
+                        ));
+                    }
+                    let initial_cap = if let Some(cl) = resp.content_length() {
+                        let cl_usize = usize::try_from(cl).unwrap_or(usize::MAX);
+                        if cl_usize > max_bytes {
+                            return Err(ThumbFetchError::Failed(format!(
+                                "image content-length {cl} exceeds limit {max_bytes}"
+                            )));
+                        }
+                        cl_usize.min(MAX_PREALLOC_IMAGE_BUF_CAP)
+                    } else {
+                        INITIAL_IMAGE_BUF_CAP.min(max_bytes)
+                    };
+                    let mut buf = Vec::with_capacity(initial_cap);
+                    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+                        ThumbFetchError::Failed(format!("image chunk read failed: {e}"))
+                    })? {
+                        if buf.len().saturating_add(chunk.len()) > max_bytes {
+                            return Err(ThumbFetchError::Failed(format!(
+                                "image body exceeds limit {max_bytes}"
+                            )));
+                        }
+                        buf.extend_from_slice(&chunk);
+                    }
+                    Ok::<Vec<u8>, ThumbFetchError>(buf)
+                })
+                .await
+                .map_err(|_| ThumbFetchError::Failed("image fetch timed out".to_string()))??
+            };
+
+        // 2. CPU デコード区間は独立したデコードセマフォで同時実行数を制御する
+        let _decode_permit = self
+            .decode_semaphore
             .clone()
             .acquire_owned()
             .await
-            .map_err(|_| "image fetch semaphore closed".to_string())?;
-
-        let max_bytes = self.config.max_single_image_bytes;
-        let http = self.http.clone();
-        let req_url = url.to_string();
-
-        let bytes = tokio::time::timeout(self.config.fetch_timeout, async move {
-            let mut resp = http
-                .get(&req_url)
-                .send()
-                .await
-                .map_err(|e| format!("image HTTP request failed: {e}"))?;
-            if !resp.status().is_success() {
-                return Err(format!("image HTTP status {}", resp.status()));
-            }
-            if !allow_url(resp.url().as_str()) {
-                return Err("image response URL rejected by allowlist".to_string());
-            }
-            if let Some(cl) = resp.content_length() {
-                if cl as usize > max_bytes {
-                    return Err(format!(
-                        "image content-length {cl} exceeds limit {max_bytes}"
-                    ));
-                }
-            }
-            let mut buf = Vec::new();
-            while let Some(chunk) = resp
-                .chunk()
-                .await
-                .map_err(|e| format!("image chunk read failed: {e}"))?
-            {
-                if buf.len().saturating_add(chunk.len()) > max_bytes {
-                    return Err(format!("image body exceeds limit {max_bytes}"));
-                }
-                buf.extend_from_slice(&chunk);
-            }
-            Ok::<Vec<u8>, String>(buf)
-        })
-        .await
-        .map_err(|_| "image fetch timed out".to_string())??;
+            .map_err(|_| ThumbFetchError::Cancelled)?;
 
         let (render_img, decoded_bytes) =
             tokio::task::spawn_blocking(move || decode_to_render_image(bytes, &decoder))
                 .await
-                .map_err(|e| format!("image decode task join error: {e}"))??;
+                .map_err(|e| {
+                    if e.is_cancelled() {
+                        ThumbFetchError::Cancelled
+                    } else {
+                        ThumbFetchError::Failed(format!("image decode task join error: {e}"))
+                    }
+                })?
+                .map_err(ThumbFetchError::Failed)?;
 
         self.store_decoded(url.to_string(), render_img.clone(), decoded_bytes);
         Ok(render_img)
@@ -833,19 +900,22 @@ mod tests {
         leader.abort();
         let _ = leader.await;
 
-        // Follower が永久待機せず解放されること
+        // Follower が永久待機せず Cancelled として解放されること（実失敗と区別）
         let follower_res = tokio::time::timeout(Duration::from_secs(2), follower)
             .await
             .expect("follower must not deadlock")
             .unwrap();
-        assert!(follower_res.is_err());
+        assert_eq!(follower_res.unwrap_err(), ThumbFetchError::Cancelled);
 
-        // 同一 URL の再取得が新しい Leader として実行・完了すること
+        // 同一 URL の再取得が新しい Leader として実行・完了し、HTTP 404 は Failed となること
         let retry_res =
             tokio::time::timeout(Duration::from_secs(2), cache.fetch_or_get(url, decoder))
                 .await
                 .expect("retry must not deadlock");
-        assert!(retry_res.unwrap_err().contains("404"));
+        assert!(
+            matches!(retry_res, Err(ThumbFetchError::Failed(ref msg)) if msg.contains("404")),
+            "expected Failed(404), got {retry_res:?}"
+        );
 
         let _ = server.await;
     }
