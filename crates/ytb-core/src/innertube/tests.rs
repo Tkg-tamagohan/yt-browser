@@ -850,3 +850,125 @@ fn parse_length_text_rejects_negative_and_overflow() {
     assert_eq!(super::parse_length_text("9223372036854775807:00"), None);
     assert_eq!(super::parse_length_text("153722867280912930:10"), None);
 }
+
+/// CORE-OPT-07: InnerTube `/player` の寛容型付き `Deserialize` が、不正型フィールドを
+/// `None` / 既定値へ倒して正常フィールドを保持し、かつ構文不正 JSON ではエラーを返すことを検証する。
+#[tokio::test]
+async fn player_lossy_deserialize_tolerates_mismatched_types_and_rejects_broken_json() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1) バイト列からの直接デシリアライズで全フィールドの型揺れを検証
+    let malformed = br#"{
+        "playabilityStatus": { "status": 123 },
+        "videoDetails": {
+            "videoId": "abc12345678",
+            "title": "Valid Title",
+            "channelId": ["not_str"],
+            "author": 999,
+            "shortDescription": ["bad"],
+            "isLiveContent": "true",
+            "isUpcoming": 1,
+            "thumbnail": { "thumbnails": ["stray", { "url": 42 }, { "url": "https://img/ok.jpg" }] }
+        },
+        "microformat": {
+            "playerMicroformatRenderer": {
+                "publishDate": 20261127,
+                "uploadDate": "2026-11-27T10:00:00Z",
+                "liveBroadcastDetails": {
+                    "isLiveNow": "yes",
+                    "startTimestamp": 123456,
+                    "endTimestamp": false,
+                    "scheduledStartTimestamp": ["bad"]
+                }
+            }
+        }
+    }"#;
+    let LossyRoot(raw) = serde_json::from_slice::<LossyRoot<RawPlayerResponse>>(malformed).unwrap();
+    let snap = parse_meta_snapshot_typed(&raw);
+    assert_eq!(snap.playability, None);
+    assert_eq!(snap.is_live_content, None);
+    assert_eq!(snap.description, "");
+    assert_eq!(snap.published_at.as_deref(), Some("2026-11-27T10:00:00+00:00"));
+    assert!(snap.broadcast.has_details);
+    assert_eq!(snap.broadcast.is_live_now, None);
+    assert_eq!(snap.broadcast.start_ms, None);
+    assert_eq!(snap.broadcast.end_ms, None);
+    assert_eq!(snap.broadcast.scheduled_start_ms, None);
+    assert!(!snap.broadcast.is_upcoming);
+
+    let meta = parse_video_meta_typed(&raw).unwrap();
+    assert_eq!(meta.video_id, "abc12345678");
+    assert_eq!(meta.title, "Valid Title");
+    assert_eq!(meta.channel_id, None);
+    assert_eq!(meta.channel_title, None);
+    assert_eq!(meta.thumbnail_url.as_deref(), Some("https://img/ok.jpg"));
+
+    // 非オブジェクト liveBroadcastDetails は has_details == false
+    let non_obj_details = br#"{
+        "microformat": { "playerMicroformatRenderer": { "liveBroadcastDetails": "not_obj" } }
+    }"#;
+    let LossyRoot(raw_non_obj) =
+        serde_json::from_slice::<LossyRoot<RawPlayerResponse>>(non_obj_details).unwrap();
+    assert!(!parse_meta_snapshot_typed(&raw_non_obj).broadcast.has_details);
+
+    // 2) HTTP 経由の meta_snapshot で型揺れ許容・構文不正拒否を確認
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        for idx in 0..3 {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let body = match idx {
+                    0 => r#"<html>"INNERTUBE_API_KEY":"k1","INNERTUBE_CONTEXT_CLIENT_VERSION":"1.0","VISITOR_DATA":"v1"</html>"#,
+                    1 => r#"{"playabilityStatus":{"status":"OK"},"videoDetails":{"isLiveContent":"bad","shortDescription":123},"microformat":{"playerMicroformatRenderer":{"publishDate":"2026-11-27T10:00:00Z","liveBroadcastDetails":{"isLiveNow":true,"startTimestamp":999}}}}"#,
+                    _ => "{broken",
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let tube = InnerTube::with_test_urls(
+        format!("http://{addr}/watch"),
+        format!("http://{addr}/api"),
+        Duration::from_secs(5),
+    );
+    let snap = tube.meta_snapshot("abc12345678").await.unwrap();
+    assert_eq!(snap.playability.as_deref(), Some("OK"));
+    assert_eq!(snap.is_live_content, None);
+    assert_eq!(snap.description, "");
+    assert_eq!(snap.published_at.as_deref(), Some("2026-11-27T10:00:00+00:00"));
+    assert!(snap.broadcast.has_details);
+    assert_eq!(snap.broadcast.is_live_now, Some(true));
+    assert_eq!(snap.broadcast.start_ms, None);
+
+    let err = tube.meta_snapshot("abc12345678").await.unwrap_err();
+    assert!(matches!(err, InnerTubeError::Json(_)));
+
+    srv.abort();
+}
+
+/// CORE-OPT-07: watch HTML パースの `tokio::task::spawn_blocking` ヘルパが
+/// 放送窓とチャット初期継続トークンを正しく抽出することを検証する。
+#[tokio::test]
+async fn extract_watch_chat_bootstrap_parses_html_on_blocking_pool() {
+    let html = concat!(
+        r#"window["ytInitialPlayerResponse"] = {"videoDetails":{"lengthSeconds":"600"},"#,
+        r#""microformat":{"playerMicroformatRenderer":{"liveBroadcastDetails":{"#,
+        r#""startTimestamp":"2026-05-01T12:00:00Z","endTimestamp":"2026-05-01T12:15:00Z","isLiveNow":false}}}}; "#,
+        r#"var ytInitialData = {"contents":{"liveChatRenderer":{"continuations":[{"#,
+        r#""liveChatReplayContinuationData":{"continuation":"tok_replay_1"}}]}}};"#
+    )
+    .to_string();
+    let (window, cont) = extract_watch_chat_bootstrap(html).await.unwrap();
+    assert!(window.is_ended());
+    assert_eq!(window.length_secs, Some(600));
+    assert_eq!(cont, Some(("tok_replay_1".to_string(), ContinuationKind::Replay)));
+}
