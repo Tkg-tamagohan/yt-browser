@@ -9,6 +9,7 @@
 //!   UI スレッドの `flush_evicted_gpu()` で `cx.drop_image()` により GPU テクスチャを解放する
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -35,6 +36,8 @@ pub const THUMB_TARGET_HEIGHT: u32 = 180;
 pub const MAX_THUMB_SOURCE_DIM: u32 = 4096;
 /// サムネイルデコード時の最大メモリ割当上限（64 MiB、ピクセル爆弾対策）。
 pub const MAX_THUMB_DECODE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
+/// 1 フレームあたりの GPU テクスチャ解放上限（コマ落ち抑止用チャンクサイズ）。
+pub const MAX_EVICTED_GPU_FLUSH_PER_FRAME: usize = 32;
 
 /// 任意アスペクト比の画像寸法から中央 16:9 クロップ矩形 `(x, y, width, height)` を計算する。
 ///
@@ -148,8 +151,8 @@ pub struct ImageCacheConfig {
 impl Default for ImageCacheConfig {
     fn default() -> Self {
         Self {
-            max_bytes: 64 * 1024 * 1024,
-            max_items: 256,
+            max_bytes: 48 * 1024 * 1024,
+            max_items: 192,
             max_concurrent_fetches: 6,
             max_single_image_bytes: 8 * 1024 * 1024,
             fetch_timeout: Duration::from_secs(10),
@@ -443,6 +446,7 @@ pub struct ImageCache {
     http: reqwest::Client,
     store: Arc<Mutex<LruStore<Arc<RenderImage>>>>,
     evicted_gpu: Arc<Mutex<Vec<Arc<RenderImage>>>>,
+    gpu_flush_scheduled: Arc<AtomicBool>,
     in_flight: Arc<Mutex<InFlightMap>>,
     /// HTTP ダウンロード専用セマフォ（デコード前に即解放して I/O パイプラインを詰まらせない）。
     http_semaphore: Arc<Semaphore>,
@@ -460,6 +464,7 @@ impl ImageCache {
                 config.max_items,
             ))),
             evicted_gpu: Arc::new(Mutex::new(Vec::new())),
+            gpu_flush_scheduled: Arc::new(AtomicBool::new(false)),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             http_semaphore: Arc::new(Semaphore::new(http_limit)),
             decode_semaphore: Arc::new(Semaphore::new(decode_limit)),
@@ -700,16 +705,50 @@ impl ImageCache {
     }
 
     /// エビクトまたはクリアされた画像の GPU テクスチャを UI スレッド上で解放する。
+    ///
+    /// 1 フレームあたりの解放枚数は [`MAX_EVICTED_GPU_FLUSH_PER_FRAME`]（32 枚）を上限とし、
+    /// 解放後も残余がある場合のみ `window.on_next_frame` で次フレーム継続を 1 回予約する。
+    /// キューが空のときは `on_next_frame` を予約しない。
     pub fn flush_evicted_gpu(&self, window: &mut Window, cx: &mut App) -> usize {
-        let drained = match self.evicted_gpu.lock() {
-            Ok(mut queue) => std::mem::take(&mut *queue),
-            Err(_) => Vec::new(),
-        };
-        let count = drained.len();
-        for img in drained {
-            cx.drop_image(img, Some(window));
+        let (count, schedule_cache) =
+            self.flush_evicted_gpu_with(|img| cx.drop_image(img, Some(window)));
+        if let Some(cache) = schedule_cache {
+            window.on_next_frame(move |window, cx| {
+                cache.finish_scheduled_gpu_flush(window, cx);
+            });
         }
         count
+    }
+
+    fn finish_scheduled_gpu_flush(&self, window: &mut Window, cx: &mut App) -> usize {
+        self.gpu_flush_scheduled.store(false, Ordering::Release);
+        self.flush_evicted_gpu(window, cx)
+    }
+
+    fn flush_evicted_gpu_with<D>(&self, mut drop_image: D) -> (usize, Option<ImageCache>)
+    where
+        D: FnMut(Arc<RenderImage>),
+    {
+        let (chunk, has_remaining) = match self.evicted_gpu.lock() {
+            Ok(mut queue) => {
+                let take_len = queue.len().min(MAX_EVICTED_GPU_FLUSH_PER_FRAME);
+                let chunk: Vec<Arc<RenderImage>> = queue.drain(..take_len).collect();
+                let has_remaining = !queue.is_empty();
+                (chunk, has_remaining)
+            }
+            Err(_) => (Vec::new(), false),
+        };
+        let count = chunk.len();
+        for img in chunk {
+            drop_image(img);
+        }
+        let schedule_cache =
+            if has_remaining && !self.gpu_flush_scheduled.swap(true, Ordering::AcqRel) {
+                Some(self.clone())
+            } else {
+                None
+            };
+        (count, schedule_cache)
     }
 }
 
@@ -1249,5 +1288,156 @@ mod tests {
 
             assert_eq!(actual.as_raw(), expected.as_raw(), "mismatch for {w}x{h}");
         }
+    }
+
+    /// IMG-GPU-01: `ImageCacheConfig::default()` が 192 枚 / 48 MiB かつ 320x180 RGBA 容量不変条件を満たすことを検証する。
+    #[test]
+    fn img_gpu_01_default_config_matches_48mib_192_invariants() {
+        let cfg = ImageCacheConfig::default();
+        assert_eq!(cfg.max_items, 192);
+        assert_eq!(cfg.max_bytes, 48 * 1024 * 1024);
+        let per_thumb_bytes = (THUMB_TARGET_WIDTH as usize) * (THUMB_TARGET_HEIGHT as usize) * 4;
+        assert!(cfg.max_bytes >= cfg.max_items * per_thumb_bytes);
+    }
+
+    /// IMG-GPU-02: `flush_evicted_gpu_with` は空キュー時および 32 枚ちょうど解放時に次フレーム継続を予約しないことを検証する。
+    #[test]
+    fn img_gpu_02_flush_evicted_gpu_empty_and_exact_chunk_boundary_do_not_schedule() {
+        let http = ytb_core::util::http::HttpClients::new()
+            .unwrap()
+            .no_redirect;
+        let cache = ImageCache::new(
+            http,
+            ImageCacheConfig {
+                max_items: 64,
+                max_bytes: 1024 * 1024,
+                ..ImageCacheConfig::default()
+            },
+        );
+        let decoder: ImageDecoder = Arc::new(decode_thumbnail_image);
+        let bmp = generate_solid_bmp(16, 9, 10, 20, 30);
+
+        // 空キュー時は解放 0 件かつ次フレーム予約なし
+        let mut dropped = 0usize;
+        let (count, next) = cache.flush_evicted_gpu_with(|_| dropped += 1);
+        assert_eq!(count, 0);
+        assert_eq!(dropped, 0);
+        assert!(next.is_none());
+        assert!(!cache.gpu_flush_scheduled.load(Ordering::Acquire));
+
+        // 32 枚ちょうど（上限境界）では 1 回で全解放され次フレーム予約なし
+        for idx in 0..MAX_EVICTED_GPU_FLUSH_PER_FRAME {
+            cache
+                .insert_encoded_bytes(format!("k-{idx}"), bmp.clone(), &decoder)
+                .unwrap();
+        }
+        cache.clear();
+        assert_eq!(
+            cache.evicted_gpu.lock().unwrap().len(),
+            MAX_EVICTED_GPU_FLUSH_PER_FRAME
+        );
+
+        let (count, next) = cache.flush_evicted_gpu_with(|_| dropped += 1);
+        assert_eq!(count, MAX_EVICTED_GPU_FLUSH_PER_FRAME);
+        assert_eq!(dropped, MAX_EVICTED_GPU_FLUSH_PER_FRAME);
+        assert!(next.is_none());
+        assert!(cache.evicted_gpu.lock().unwrap().is_empty());
+        assert!(!cache.gpu_flush_scheduled.load(Ordering::Acquire));
+    }
+
+    /// IMG-GPU-03: 32 枚超のエビクトキューが 32 枚チャンク単位で FIFO 解放され、
+    /// 残余がある間のみ次フレーム継続（重複予約抑止付き）が発火することを検証する。
+    #[test]
+    fn img_gpu_03_flush_evicted_gpu_chunks_at_32_and_continues_until_empty() {
+        let http = ytb_core::util::http::HttpClients::new()
+            .unwrap()
+            .no_redirect;
+        let cache = ImageCache::new(
+            http,
+            ImageCacheConfig {
+                max_items: 1,
+                max_bytes: 1024 * 1024,
+                ..ImageCacheConfig::default()
+            },
+        );
+        let decoder: ImageDecoder = Arc::new(decode_thumbnail_image);
+        let bmp = generate_solid_bmp(16, 9, 50, 60, 70);
+
+        // 71 件挿入 -> max_items=1 のため 70 件が evicted_gpu へ蓄積される
+        for idx in 0..71 {
+            cache
+                .insert_encoded_bytes(format!("evict-{idx}"), bmp.clone(), &decoder)
+                .unwrap();
+        }
+        let expected_ptrs: Vec<usize> = cache
+            .evicted_gpu
+            .lock()
+            .unwrap()
+            .iter()
+            .map(Arc::as_ptr)
+            .map(|p| p as usize)
+            .collect();
+        assert_eq!(expected_ptrs.len(), 70);
+
+        let mut dropped_ptrs = Vec::new();
+
+        // 1 フレーム目: 32 枚解放し、残余 38 枚のため継続を 1 回予約
+        let (c1, next1) =
+            cache.flush_evicted_gpu_with(|img| dropped_ptrs.push(Arc::as_ptr(&img) as usize));
+        assert_eq!(c1, 32);
+        assert_eq!(cache.evicted_gpu.lock().unwrap().len(), 38);
+        let scheduled_cache = next1.expect("remaining items should schedule next frame");
+        assert!(cache.gpu_flush_scheduled.load(Ordering::Acquire));
+
+        // 予約消化前の再呼び出しでは 32 枚解放するが重複予約は増やさない
+        let (c2, next2) =
+            cache.flush_evicted_gpu_with(|img| dropped_ptrs.push(Arc::as_ptr(&img) as usize));
+        assert_eq!(c2, 32);
+        assert_eq!(cache.evicted_gpu.lock().unwrap().len(), 6);
+        assert!(next2.is_none());
+
+        // 予約済み継続コールバック実行（フラグ解除後に残り 6 枚を解放し、再予約なし）
+        scheduled_cache
+            .gpu_flush_scheduled
+            .store(false, Ordering::Release);
+        let (c3, next3) = scheduled_cache
+            .flush_evicted_gpu_with(|img| dropped_ptrs.push(Arc::as_ptr(&img) as usize));
+        assert_eq!(c3, 6);
+        assert!(next3.is_none());
+        assert!(cache.evicted_gpu.lock().unwrap().is_empty());
+        assert!(!cache.gpu_flush_scheduled.load(Ordering::Acquire));
+        assert_eq!(dropped_ptrs, expected_ptrs);
+
+        // 純粋なフレーム継続チェーン（32 -> 32 -> 7 -> 完了）でも完了時に停止することを確認
+        for idx in 0..71 {
+            cache
+                .insert_encoded_bytes(format!("chain-{idx}"), bmp.clone(), &decoder)
+                .unwrap();
+        }
+        // 前回 1 件だけ store に残っているため 71 件追加で合計 71 件追い出し
+        assert_eq!(cache.evicted_gpu.lock().unwrap().len(), 71);
+        let mut chain_counts = Vec::new();
+        let mut chain_scheduled = 0usize;
+
+        let (first, mut pending) = cache.flush_evicted_gpu_with(|_| {});
+        chain_counts.push(first);
+        if pending.is_some() {
+            chain_scheduled += 1;
+        }
+        while let Some(next_cache) = pending.take() {
+            next_cache
+                .gpu_flush_scheduled
+                .store(false, Ordering::Release);
+            let (n, next) = next_cache.flush_evicted_gpu_with(|_| {});
+            chain_counts.push(n);
+            if next.is_some() {
+                chain_scheduled += 1;
+            }
+            pending = next;
+        }
+        assert_eq!(chain_counts, vec![32, 32, 7]);
+        assert_eq!(chain_scheduled, 2);
+        assert!(cache.evicted_gpu.lock().unwrap().is_empty());
+        assert!(!cache.gpu_flush_scheduled.load(Ordering::Acquire));
     }
 }
