@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -58,10 +58,174 @@ pub trait StreamResolver: Send + Sync {
     }
 }
 
+/// クロスプラットフォームの軽量キャンセル通知トークン（`AtomicBool` + `Condvar`）。
+#[derive(Clone, Debug)]
+pub struct CancelToken {
+    inner: Arc<CancelTokenInner>,
+}
+
+#[derive(Debug)]
+struct CancelTokenInner {
+    cancelled: Arc<AtomicBool>,
+    external_flag: bool,
+    wait_lock: Mutex<u64>,
+    wait_cv: Condvar,
+}
+
+impl Default for CancelToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(CancelTokenInner {
+                cancelled: Arc::new(AtomicBool::new(false)),
+                external_flag: false,
+                wait_lock: Mutex::new(0),
+                wait_cv: Condvar::new(),
+            }),
+        }
+    }
+
+    /// 既存の `Arc<AtomicBool>` キャンセルフラグをラップする。
+    pub fn from_atomic(flag: Arc<AtomicBool>) -> Self {
+        Self {
+            inner: Arc::new(CancelTokenInner {
+                cancelled: flag,
+                external_flag: true,
+                wait_lock: Mutex::new(0),
+                wait_cv: Condvar::new(),
+            }),
+        }
+    }
+
+    /// キャンセル状態を設定し、待機中スレッドを即座に起床させる。
+    pub fn cancel(&self) {
+        self.inner.cancelled.store(true, Ordering::Release);
+        self.notify_state_change();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.cancelled.load(Ordering::Acquire)
+    }
+
+    pub fn as_atomic(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.inner.cancelled)
+    }
+
+    /// キャンセルされるまで `Condvar` で待機する。
+    pub fn wait_cancelled(&self) {
+        let mut epoch = self
+            .inner
+            .wait_lock
+            .lock()
+            .expect("cancel token lock poisoned");
+        while !self.is_cancelled() {
+            if self.inner.external_flag {
+                let (next_epoch, _) = self
+                    .inner
+                    .wait_cv
+                    .wait_timeout(epoch, Duration::from_millis(20))
+                    .expect("cancel token lock poisoned");
+                epoch = next_epoch;
+            } else {
+                epoch = self
+                    .inner
+                    .wait_cv
+                    .wait(epoch)
+                    .expect("cancel token lock poisoned");
+            }
+        }
+    }
+
+    /// キャンセルまたはタイムアウトまで待機し、キャンセル済みなら `true` を返す。
+    pub fn wait_timeout(&self, timeout: Duration) -> bool {
+        if self.is_cancelled() {
+            return true;
+        }
+        let deadline = Instant::now() + timeout;
+        let mut epoch = self
+            .inner
+            .wait_lock
+            .lock()
+            .expect("cancel token lock poisoned");
+        while !self.is_cancelled() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let wait_for = if self.inner.external_flag {
+                remaining.min(Duration::from_millis(20))
+            } else {
+                remaining
+            };
+            let (next_epoch, _) = self
+                .inner
+                .wait_cv
+                .wait_timeout(epoch, wait_for)
+                .expect("cancel token lock poisoned");
+            epoch = next_epoch;
+        }
+        self.is_cancelled()
+    }
+
+    fn epoch(&self) -> u64 {
+        *self
+            .inner
+            .wait_lock
+            .lock()
+            .expect("cancel token lock poisoned")
+    }
+
+    fn notify_state_change(&self) {
+        let mut epoch = self
+            .inner
+            .wait_lock
+            .lock()
+            .expect("cancel token lock poisoned");
+        *epoch = epoch.wrapping_add(1);
+        self.inner.wait_cv.notify_all();
+    }
+
+    fn wait_for_change_or_timeout(&self, observed_epoch: u64, timeout: Duration) {
+        let epoch = self
+            .inner
+            .wait_lock
+            .lock()
+            .expect("cancel token lock poisoned");
+        if *epoch != observed_epoch || self.is_cancelled() {
+            return;
+        }
+        let _ = self
+            .inner
+            .wait_cv
+            .wait_timeout(epoch, timeout)
+            .expect("cancel token lock poisoned");
+    }
+}
+
+struct PipeCloseGuard {
+    open_pipes: Arc<AtomicUsize>,
+    cancel: Option<CancelToken>,
+}
+
+impl Drop for PipeCloseGuard {
+    fn drop(&mut self) {
+        if self.open_pipes.fetch_sub(1, Ordering::AcqRel) == 1 {
+            if let Some(cancel) = &self.cancel {
+                cancel.notify_state_change();
+            }
+        }
+    }
+}
+
 /// 実際の yt-dlp プロセスを呼ぶ解決器。
 pub struct YtdlResolver {
     options: YtdlOptions,
-    cancel: Option<Arc<AtomicBool>>,
+    cancel: Option<CancelToken>,
     diagnostics: Mutex<Vec<YtdlDiagnostic>>,
 }
 
@@ -75,6 +239,10 @@ impl YtdlResolver {
     }
 
     pub fn with_cancel(options: YtdlOptions, cancel: Arc<AtomicBool>) -> Self {
+        Self::with_cancel_token(options, CancelToken::from_atomic(cancel))
+    }
+
+    pub fn with_cancel_token(options: YtdlOptions, cancel: CancelToken) -> Self {
         Self {
             options,
             cancel: Some(cancel),
@@ -112,6 +280,11 @@ impl StreamResolver for YtdlResolver {
     }
 
     fn resolve(&self, url: &str, format_expression: &str) -> Result<StreamManifest, YtbError> {
+        if self.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+            return Err(YtbError::StreamResolution(
+                "yt-dlp 解決がキャンセルされました".to_string(),
+            ));
+        }
         let args = self.resolution_args(url, format_expression);
         let mut command = Command::new(&self.options.executable);
         command
@@ -128,38 +301,26 @@ impl StreamResolver for YtdlResolver {
         })?;
         let mut stdout = child.stdout.take().expect("stdout pipe を確保済み");
         let mut stderr = child.stderr.take().expect("stderr pipe を確保済み");
+        let open_pipes = Arc::new(AtomicUsize::new(2));
+        let stdout_guard = PipeCloseGuard {
+            open_pipes: Arc::clone(&open_pipes),
+            cancel: self.cancel.clone(),
+        };
+        let stderr_guard = PipeCloseGuard {
+            open_pipes: Arc::clone(&open_pipes),
+            cancel: self.cancel.clone(),
+        };
         let stdout_reader = std::thread::spawn(move || {
+            let _guard = stdout_guard;
             let mut output = Vec::new();
             stdout.read_to_end(&mut output).map(|_| output)
         });
         let stderr_reader = std::thread::spawn(move || {
+            let _guard = stderr_guard;
             let mut output = Vec::new();
             stderr.read_to_end(&mut output).map(|_| output)
         });
-        let status = loop {
-            if self
-                .cancel
-                .as_ref()
-                .is_some_and(|cancel| cancel.load(Ordering::Acquire))
-            {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(YtbError::StreamResolution(
-                    "yt-dlp 解決がキャンセルされました".to_string(),
-                ));
-            }
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-                Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(YtbError::StreamResolution(format!(
-                        "yt-dlp の終了状態を取得できません: {error}"
-                    )));
-                }
-            }
-        };
+        let status = wait_for_child_exit(&mut child, &open_pipes, self.cancel.as_ref())?;
         let stdout = stdout_reader
             .join()
             .map_err(|_| {
@@ -201,6 +362,50 @@ impl StreamResolver for YtdlResolver {
         let manifest = parse_stream_manifest(&output.stdout, url, format_expression, args)?;
         validate_resolved_manifest_urls(&manifest)?;
         Ok(manifest)
+    }
+}
+
+fn wait_for_child_exit(
+    child: &mut Child,
+    open_pipes: &AtomicUsize,
+    cancel: Option<&CancelToken>,
+) -> Result<ExitStatus, YtbError> {
+    let Some(token) = cancel else {
+        return child.wait().map_err(|error| {
+            let _ = child.kill();
+            let _ = child.wait();
+            YtbError::StreamResolution(format!("yt-dlp の終了状態を取得できません: {error}"))
+        });
+    };
+    loop {
+        let observed_epoch = token.epoch();
+        if token.is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(YtbError::StreamResolution(
+                "yt-dlp 解決がキャンセルされました".to_string(),
+            ));
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                // パイプ EOF 到達後はカーネル側の終了反映まで極短待機し、通常時はパイプ EOF または
+                // CancelToken::cancel() で即起床する。外部 AtomicBool 互換のため上限 20ms で再点検する。
+                let wait_slice = if open_pipes.load(Ordering::Acquire) == 0 {
+                    Duration::from_millis(2)
+                } else {
+                    Duration::from_millis(20)
+                };
+                token.wait_for_change_or_timeout(observed_epoch, wait_slice);
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(YtbError::StreamResolution(format!(
+                    "yt-dlp の終了状態を取得できません: {error}"
+                )));
+            }
+        }
     }
 }
 
@@ -1085,5 +1290,117 @@ mod tests {
         )
         .unwrap();
         assert!(manifest.is_live);
+    }
+
+    #[test]
+    fn cancel_token_wakes_waiters_immediately_and_supports_external_atomic() {
+        let token = CancelToken::new();
+        assert!(!token.is_cancelled());
+        assert!(!token.wait_timeout(Duration::from_millis(15)));
+
+        let trigger = token.clone();
+        let started = Instant::now();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            trigger.cancel();
+        });
+        assert!(token.wait_timeout(Duration::from_secs(2)));
+        assert!(token.is_cancelled());
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "CancelToken::cancel() で Condvar 待機が即起床すること"
+        );
+        handle.join().unwrap();
+
+        // 既にキャンセル済みなら wait_cancelled は即座に戻る
+        token.wait_cancelled();
+
+        // 外部 Arc<AtomicBool> ラップ時も cancel 反映を検知して起床できる
+        let external = Arc::new(AtomicBool::new(false));
+        let wrapped = CancelToken::from_atomic(Arc::clone(&external));
+        let ext_trigger = Arc::clone(&external);
+        let ext_handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            ext_trigger.store(true, Ordering::Release);
+        });
+        assert!(wrapped.wait_timeout(Duration::from_secs(2)));
+        assert!(wrapped.is_cancelled());
+        assert!(Arc::ptr_eq(&wrapped.as_atomic(), &external));
+        ext_handle.join().unwrap();
+    }
+
+    #[test]
+    fn ytdl_resolver_pre_cancelled_token_returns_before_spawning() {
+        let token = CancelToken::new();
+        token.cancel();
+        let resolver = YtdlResolver::with_cancel_token(
+            YtdlOptions {
+                enabled: true,
+                executable: "nonexistent-yt-dlp-binary-for-cancel-test".to_string(),
+                ..YtdlOptions::default()
+            },
+            token,
+        );
+        let err = resolver
+            .resolve("https://www.youtube.com/watch?v=test", "best")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("キャンセル"),
+            "事前キャンセル時はプロセス起動せずキャンセルエラーになること: {err}"
+        );
+    }
+
+    #[test]
+    fn wait_for_child_exit_completes_with_wait_and_cancels_promptly() {
+        // 1. キャンセルなし経路（child.wait() 直接待機）
+        #[cfg(windows)]
+        let mut quick_child = Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("quick child spawn");
+        #[cfg(not(windows))]
+        let mut quick_child = Command::new("true")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("quick child spawn");
+        let open_pipes = AtomicUsize::new(0);
+        let status = wait_for_child_exit(&mut quick_child, &open_pipes, None).expect("child wait");
+        assert!(status.success());
+
+        // 2. CancelToken 経路での即座のキャンセル・プロセス終了
+        #[cfg(windows)]
+        let mut slow_child = Command::new("ping")
+            .args(["-n", "10", "127.0.0.1"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("slow child spawn");
+        #[cfg(not(windows))]
+        let mut slow_child = Command::new("sleep")
+            .arg("10")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("slow child spawn");
+        let token = CancelToken::new();
+        let cancel_trigger = token.clone();
+        let cancel_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            cancel_trigger.cancel();
+        });
+        let started = Instant::now();
+        let slow_open_pipes = AtomicUsize::new(2);
+        let err = wait_for_child_exit(&mut slow_child, &slow_open_pipes, Some(&token)).unwrap_err();
+        cancel_thread.join().unwrap();
+        assert!(err.to_string().contains("キャンセル"));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "CancelToken で長時間プロセスが即座に打ち切られること"
+        );
     }
 }

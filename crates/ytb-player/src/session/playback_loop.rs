@@ -140,19 +140,37 @@ impl PlayerSession {
                 streaming.seek_on_shared_demuxer();
             }
         }
-        if let Some(video) = &video {
-            if keep_cache {
-                video.seek_keep_cache(target);
-            } else {
-                video.seek(target);
+        match (&video, &streaming_audio, shared_demuxer) {
+            // 分離 DASH（2 本の独立 demuxer）は映像/音声シークを並列実行してシーク RTT を短縮する。
+            (Some(video), Some(streaming), false) => {
+                seek_split_streams_in_parallel(
+                    || {
+                        if keep_cache {
+                            video.seek_keep_cache(target);
+                        } else {
+                            video.seek(target);
+                        }
+                    },
+                    || {
+                        if let Err(error) = streaming.seek(target) {
+                            tracing::warn!(%error, "音声ストリームのシークに失敗");
+                        }
+                    },
+                );
             }
-        }
-        if !shared_demuxer {
-            if let Some(streaming) = &streaming_audio {
+            (Some(video), _, _) => {
+                if keep_cache {
+                    video.seek_keep_cache(target);
+                } else {
+                    video.seek(target);
+                }
+            }
+            (None, Some(streaming), false) => {
                 if let Err(error) = streaming.seek(target) {
                     tracing::warn!(%error, "音声ストリームのシークに失敗");
                 }
             }
+            (None, _, _) => {}
         }
         {
             let mut core = self.core.lock().expect("session core poisoned");
@@ -1106,6 +1124,24 @@ fn combine_active_stream_failure(
     }
 }
 
+/// 分離 DASH の映像/音声シークを `std::thread::scope` で並列実行する。
+pub(super) fn seek_split_streams_in_parallel<V, A, RV, RA>(video_seek: V, audio_seek: A) -> (RV, RA)
+where
+    V: FnOnce() -> RV + Send,
+    A: FnOnce() -> RA + Send,
+    RV: Send,
+    RA: Send,
+{
+    std::thread::scope(|scope| {
+        let video_task = scope.spawn(video_seek);
+        let audio_task = scope.spawn(audio_seek);
+        (
+            video_task.join().expect("video seek thread panicked"),
+            audio_task.join().expect("audio seek thread panicked"),
+        )
+    })
+}
+
 pub(super) fn position_notifier_active(paused: bool, loaded: bool) -> bool {
     !paused && loaded
 }
@@ -1138,5 +1174,39 @@ pub(super) fn compute_frame_step_target(
         pts + interval
     } else {
         position + interval
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Barrier};
+    use std::time::{Duration, Instant};
+
+    use super::seek_split_streams_in_parallel;
+
+    #[test]
+    fn split_dash_seek_runs_video_and_audio_in_parallel() {
+        // Barrier(2) は映像/音声シークが同時に進行しないと解放されないため、並列実行を検証できる。
+        let barrier = Arc::new(Barrier::new(2));
+        let b_video = Arc::clone(&barrier);
+        let b_audio = Arc::clone(&barrier);
+        let started = Instant::now();
+        let (video_done, audio_done) = seek_split_streams_in_parallel(
+            move || {
+                b_video.wait();
+                std::thread::sleep(Duration::from_millis(40));
+                "video"
+            },
+            move || {
+                b_audio.wait();
+                std::thread::sleep(Duration::from_millis(40));
+                "audio"
+            },
+        );
+        assert_eq!((video_done, audio_done), ("video", "audio"));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "分離 DASH シークが直列化または異常遅延していないこと"
+        );
     }
 }

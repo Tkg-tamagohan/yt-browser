@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use crate::decode::StreamingAudioDecodeHandle;
 use crate::demux::{
-    apply_direct_manifest_probe_options, audio_stream_sub_capacity, DemuxLiveConfig,
-    DemuxStreamInfo, LivePtsAnchor, SharedPacketDemuxer, SharedPacketMemory, StreamCapacityLimits,
+    apply_direct_manifest_probe_options, audio_stream_sub_capacity, is_hls_stream_source,
+    DemuxLiveConfig, DemuxStreamInfo, LivePtsAnchor, SharedPacketDemuxer, SharedPacketMemory,
+    StreamCapacityLimits,
 };
 use crate::ffmpeg::VideoPlaybackHandle;
 use crate::model::{AudioTrack, HwDecodeMode, StreamManifest, StreamSource};
@@ -329,6 +330,48 @@ fn load_media_target_with_resolver_lazy(
     }
 }
 
+/// `yt-dlp` 解決経路で直接低遅延プローブを有効化できる分離 DASH VOD かを判定する。
+/// ライブ配信・HLS・複合ストリーム・単一トラックは対象外とする。
+fn should_enable_ytdl_direct_manifest_probe(manifest: &StreamManifest) -> bool {
+    if manifest.is_live {
+        return false;
+    }
+    match (&manifest.video, &manifest.audio) {
+        (Some(video), Some(audio)) => {
+            let same_source_urls = video.url == audio.url && video.headers == audio.headers;
+            !same_source_urls && !is_hls_stream_source(video) && !is_hls_stream_source(audio)
+        }
+        _ => false,
+    }
+}
+
+/// 分離 DASH の初期シーク（映像/音声 2 本の独立 demuxer）を `std::thread::scope` で並列実行する。
+fn seek_separate_demuxers_in_parallel<V, A, RV, RA, E>(
+    video_seek: V,
+    audio_seek: A,
+) -> Result<(RV, RA), E>
+where
+    V: FnOnce() -> Result<RV, E> + Send,
+    A: FnOnce() -> Result<RA, E> + Send,
+    RV: Send,
+    RA: Send,
+    E: Send,
+{
+    let (video_res, audio_res) = std::thread::scope(|scope| {
+        let video_task = scope.spawn(video_seek);
+        let audio_task = scope.spawn(audio_seek);
+        (
+            video_task
+                .join()
+                .expect("video initial seek thread panicked"),
+            audio_task
+                .join()
+                .expect("audio initial seek thread panicked"),
+        )
+    });
+    Ok((video_res?, audio_res?))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn load_resolved_media_once(
     url: &str,
@@ -350,6 +393,7 @@ fn load_resolved_media_once(
             "loadfile がキャンセルされました".to_string(),
         ));
     }
+    let direct_manifest_probe = should_enable_ytdl_direct_manifest_probe(&manifest);
     load_stream_manifest_with_options(
         &manifest,
         acquire_output_spec,
@@ -360,7 +404,7 @@ fn load_resolved_media_once(
         cache_capacity_bytes,
         forward_capacity_bytes,
         acquire_shared_device,
-        false,
+        direct_manifest_probe,
         before_decoder_init,
     )
 }
@@ -429,6 +473,7 @@ where
             "StreamManifest に映像と音声のどちらもありません".to_string(),
         ));
     }
+    let is_live = manifest.is_live;
     let same_source_urls = match (&manifest.video, &manifest.audio) {
         (Some(video), Some(audio)) => video.url == audio.url && video.headers == audio.headers,
         _ => false,
@@ -436,7 +481,7 @@ where
     let build_media_input = |source: &StreamSource, want_video: bool, want_audio: bool| {
         let mut lavf = ytdl_options.lavf_options.clone();
         if direct_manifest_probe {
-            apply_direct_manifest_probe_options(&mut lavf, source, want_video, want_audio);
+            apply_direct_manifest_probe_options(&mut lavf, source, want_video, want_audio, is_live);
         }
         source.to_media_input(&lavf)
     };
@@ -449,7 +494,6 @@ where
         .as_ref()
         .map(|source| build_media_input(source, same_source_urls, true));
     let same_media_input = same_source_urls && video_input.is_some() && audio_input.is_some();
-    let is_live = manifest.is_live;
     // ライブ配信では画質変更・403 再解決・respawn 時に現在 time-pos (> 0) が渡されても
     // 過去位置へのシークを行わずライブエッジから再開する（output_blocked 永久ブロックも防止）。
     let effective_start = if is_live { 0.0 } else { start };
@@ -571,11 +615,20 @@ where
         if let Some(demuxer) = &shared_demuxer_for_both {
             demuxer.seek(effective_start)?;
         } else {
-            if let Some((demuxer, _)) = &demux_video {
-                demuxer.seek(effective_start)?;
-            }
-            if let Some((Some(demuxer), _)) = &demux_audio {
-                demuxer.seek(effective_start)?;
+            match (&demux_video, &demux_audio) {
+                (Some((video_demuxer, _)), Some((Some(audio_demuxer), _))) => {
+                    seek_separate_demuxers_in_parallel(
+                        || video_demuxer.seek(effective_start),
+                        || audio_demuxer.seek(effective_start),
+                    )?;
+                }
+                (Some((video_demuxer, _)), _) => {
+                    video_demuxer.seek(effective_start)?;
+                }
+                (_, Some((Some(audio_demuxer), _))) => {
+                    audio_demuxer.seek(effective_start)?;
+                }
+                _ => {}
             }
         }
     }
@@ -646,4 +699,145 @@ where
         title: manifest.title.clone(),
         subtitles,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Barrier};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    fn make_stream_source(url: &str, protocol: &str, extension: &str) -> StreamSource {
+        StreamSource {
+            url: url.to_string(),
+            format_id: "test".to_string(),
+            protocol: protocol.to_string(),
+            extension: extension.to_string(),
+            headers: BTreeMap::new(),
+            codec: String::new(),
+            width: Some(1920),
+            height: Some(1080),
+            fps: Some(60.0),
+        }
+    }
+
+    fn make_manifest(
+        video: Option<StreamSource>,
+        audio: Option<StreamSource>,
+        is_live: bool,
+    ) -> StreamManifest {
+        StreamManifest {
+            original_url: "https://www.youtube.com/watch?v=test".to_string(),
+            title: "test".to_string(),
+            duration_seconds: if is_live { 0.0 } else { 120.0 },
+            is_live,
+            format_expression: "bestvideo+bestaudio".to_string(),
+            selected_format_id: String::new(),
+            video,
+            audio,
+            subtitles: Vec::new(),
+            expires_at_unix: None,
+            resolution_args: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn ytdl_direct_manifest_probe_enabled_only_for_non_live_non_hls_split_dash() {
+        let video = make_stream_source(
+            "https://rr1---sn-test.googlevideo.com/videoplayback?itag=137",
+            "https",
+            "mp4",
+        );
+        let audio = make_stream_source(
+            "https://rr1---sn-test.googlevideo.com/videoplayback?itag=251",
+            "https",
+            "webm",
+        );
+        let hls = make_stream_source(
+            "https://manifest.googlevideo.com/api/manifest/hls_playlist/index.m3u8",
+            "m3u8_native",
+            "mp4",
+        );
+
+        // 非ライブ・非 HLS の分離 DASH では有効
+        assert!(should_enable_ytdl_direct_manifest_probe(&make_manifest(
+            Some(video.clone()),
+            Some(audio.clone()),
+            false,
+        )));
+
+        // ライブ配信は無効
+        assert!(!should_enable_ytdl_direct_manifest_probe(&make_manifest(
+            Some(video.clone()),
+            Some(audio.clone()),
+            true,
+        )));
+
+        // 映像または音声が HLS なら無効
+        assert!(!should_enable_ytdl_direct_manifest_probe(&make_manifest(
+            Some(hls.clone()),
+            Some(audio.clone()),
+            false,
+        )));
+        assert!(!should_enable_ytdl_direct_manifest_probe(&make_manifest(
+            Some(video.clone()),
+            Some(hls),
+            false,
+        )));
+
+        // 同一 URL の複合ストリームは無効
+        assert!(!should_enable_ytdl_direct_manifest_probe(&make_manifest(
+            Some(video.clone()),
+            Some(video.clone()),
+            false,
+        )));
+
+        // 単一トラック（映像のみ / 音声のみ）は無効
+        assert!(!should_enable_ytdl_direct_manifest_probe(&make_manifest(
+            Some(video),
+            None,
+            false,
+        )));
+        assert!(!should_enable_ytdl_direct_manifest_probe(&make_manifest(
+            None,
+            Some(audio),
+            false,
+        )));
+    }
+
+    #[test]
+    fn separate_demuxer_initial_seek_executes_in_parallel_and_propagates_errors() {
+        // Barrier(2) は両タスクが同時実行されない限り解放されないため、並列実行を厳密に証明できる。
+        let barrier = Arc::new(Barrier::new(2));
+        let b_video = Arc::clone(&barrier);
+        let b_audio = Arc::clone(&barrier);
+        let started = Instant::now();
+        let result: Result<(u64, u64), &'static str> = seek_separate_demuxers_in_parallel(
+            move || {
+                b_video.wait();
+                std::thread::sleep(Duration::from_millis(40));
+                Ok(1)
+            },
+            move || {
+                b_audio.wait();
+                std::thread::sleep(Duration::from_millis(40));
+                Ok(2)
+            },
+        );
+        assert_eq!(result, Ok((1, 2)));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "並列シークが直列化または異常遅延していないこと"
+        );
+
+        let err_video: Result<(u64, u64), &'static str> =
+            seek_separate_demuxers_in_parallel(|| Err("video_err"), || Ok(2));
+        assert_eq!(err_video, Err("video_err"));
+
+        let err_audio: Result<(u64, u64), &'static str> =
+            seek_separate_demuxers_in_parallel(|| Ok(1), || Err("audio_err"));
+        assert_eq!(err_audio, Err("audio_err"));
+    }
 }
