@@ -26,6 +26,9 @@ const CPAL_SILENCE_DRAIN_CALLBACKS: u32 = 4;
 /// ポーズ／デタッチ遷移先頭 1 コールバックに適用する線形フェードアウト時間（2〜5ms）。
 const CPAL_PAUSE_FADEOUT_MS: usize = 3;
 
+/// 倍速リサンプル用 scratch の事前確保フレーム数。
+const SPEED_SCRATCH_PREALLOC_FRAMES: usize = 4096;
+
 /// 音声トラック、消費クロック、制御状態をまとめた再生単位。
 pub struct PlaybackShared {
     pub track: AudioTrack,
@@ -37,6 +40,8 @@ pub struct PlaybackShared {
     seek_epoch: AtomicU64,
     seek_in_progress: AtomicBool,
     speed_state: Mutex<SpeedResampleState>,
+    /// `speed_state.scratch` に未消費フレームが残っているかをロックレス参照する同期フラグ。
+    scratch_non_empty: AtomicBool,
     state_notify: Mutex<Option<StreamWakeNotify>>,
 }
 
@@ -50,10 +55,12 @@ pub struct SpeedResampleState {
 }
 
 impl SpeedResampleState {
-    fn new() -> Self {
+    fn new(channels: usize) -> Self {
         Self {
             fraction: 0.0,
-            scratch: std::collections::VecDeque::new(),
+            scratch: std::collections::VecDeque::with_capacity(
+                SPEED_SCRATCH_PREALLOC_FRAMES * channels.max(1),
+            ),
         }
     }
 
@@ -93,7 +100,8 @@ impl PlaybackShared {
             eof_notified: AtomicBool::new(false),
             seek_epoch: AtomicU64::new(0),
             seek_in_progress: AtomicBool::new(false),
-            speed_state: Mutex::new(SpeedResampleState::new()),
+            speed_state: Mutex::new(SpeedResampleState::new(usize::from(spec.channels))),
+            scratch_non_empty: AtomicBool::new(false),
             state_notify: Mutex::new(None),
         })
     }
@@ -226,13 +234,9 @@ impl PlaybackShared {
 
     pub fn is_eof(&self) -> bool {
         if let Some(stream) = &self.stream {
-            let scratch_pending = self
-                .speed_state
-                .lock()
-                .expect("speed state poisoned")
-                .scratch
-                .len();
-            return stream.is_eof() && stream.buffered_frames() == 0 && scratch_pending == 0;
+            return stream.is_eof()
+                && stream.buffered_frames() == 0
+                && !self.scratch_non_empty.load(Ordering::Acquire);
         }
         self.clock.consumed_frames() >= self.track.frame_count()
     }
@@ -248,10 +252,11 @@ impl PlaybackShared {
         self.clock.seek_to(seconds, self.total_frames());
         self.eof_notified.store(false, Ordering::Release);
         self.seek_in_progress.store(false, Ordering::Release);
-        self.speed_state
-            .lock()
-            .expect("speed state poisoned")
-            .reset();
+        {
+            let mut state = self.speed_state.lock().expect("speed state poisoned");
+            state.reset();
+            self.scratch_non_empty.store(false, Ordering::Release);
+        }
         self.notify_state_changed();
     }
 
@@ -472,6 +477,49 @@ fn make_wake_notifier(wake: &Arc<(Mutex<bool>, Condvar)>) -> StreamWakeNotify {
     Arc::new(move || notify_cpal_wake(&wake))
 }
 
+/// RT コールバックから `run_cpal_sink` 制御スレッドへ EOF 通知を受け渡すスロット。
+/// RT 側ではヒープ確保・追加ロック取得を行わず、`binding.try_lock()` 保持下で Atomic 更新と
+/// wake 通知のみで完結させる。`post` / `clear` / `take` はすべて `binding` ロック保持下で
+/// 排他し、`(eof_binding_id, eof_epoch)` の torn read を構造的に防止する。
+struct PendingEofSlot {
+    eof_pending: AtomicBool,
+    eof_epoch: AtomicU64,
+    eof_binding_id: AtomicU64,
+}
+
+impl PendingEofSlot {
+    fn new() -> Self {
+        Self {
+            eof_pending: AtomicBool::new(false),
+            eof_epoch: AtomicU64::new(0),
+            eof_binding_id: AtomicU64::new(0),
+        }
+    }
+
+    fn post(&self, binding_id: u64, epoch: u64) {
+        self.eof_binding_id.store(binding_id, Ordering::Relaxed);
+        self.eof_epoch.store(epoch, Ordering::Release);
+        self.eof_pending.store(true, Ordering::Release);
+    }
+
+    fn clear(&self) {
+        self.eof_pending.store(false, Ordering::Release);
+    }
+
+    fn is_pending(&self) -> bool {
+        self.eof_pending.load(Ordering::Acquire)
+    }
+
+    fn take(&self) -> Option<(u64, u64)> {
+        if !self.eof_pending.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        let epoch = self.eof_epoch.load(Ordering::Acquire);
+        let binding_id = self.eof_binding_id.load(Ordering::Acquire);
+        Some((binding_id, epoch))
+    }
+}
+
 /// 同一デバイス・同一 `AudioSpec` の連続遷移で再利用する CPAL 出力スロット。
 struct PersistentCpalSlot {
     device_name: String,
@@ -480,6 +528,7 @@ struct PersistentCpalSlot {
     stop_stream: Arc<AtomicBool>,
     stream_failed: Arc<AtomicBool>,
     silent_callbacks: Arc<AtomicU32>,
+    pending_eof: Arc<PendingEofSlot>,
     wake: Arc<(Mutex<bool>, Condvar)>,
     join: Option<JoinHandle<()>>,
 }
@@ -503,6 +552,7 @@ impl PersistentCpalSlot {
         self.silent_callbacks.store(0, Ordering::Release);
         {
             let mut guard = self.binding.lock().expect("cpal binding poisoned");
+            self.pending_eof.clear();
             if let Some(previous) = guard.replace(ActiveAudioBinding {
                 binding_id,
                 playback,
@@ -514,6 +564,7 @@ impl PersistentCpalSlot {
         }
         notify_cpal_wake(&self.wake);
         let binding = Arc::clone(&self.binding);
+        let detach_pending_eof = Arc::clone(&self.pending_eof);
         let detach_wake = Arc::clone(&self.wake);
         AudioSinkHandle {
             join: None,
@@ -521,6 +572,7 @@ impl PersistentCpalSlot {
                 let detached = {
                     let mut guard = binding.lock().expect("cpal binding poisoned");
                     if guard.as_ref().is_some_and(|b| b.binding_id == binding_id) {
+                        detach_pending_eof.clear();
                         if let Some(prev) = guard.take() {
                             prev.playback.set_state_notify(None);
                         }
@@ -544,8 +596,12 @@ impl PersistentCpalSlot {
     }
 
     fn shutdown(&mut self) {
-        if let Some(prev) = self.binding.lock().expect("cpal binding poisoned").take() {
-            prev.playback.set_state_notify(None);
+        {
+            let mut guard = self.binding.lock().expect("cpal binding poisoned");
+            self.pending_eof.clear();
+            if let Some(prev) = guard.take() {
+                prev.playback.set_state_notify(None);
+            }
         }
         self.stop_stream.store(true, Ordering::Release);
         notify_cpal_wake(&self.wake);
@@ -828,6 +884,7 @@ fn start_persistent_cpal_output(
     let stop_stream = Arc::new(AtomicBool::new(false));
     let stream_failed = Arc::new(AtomicBool::new(false));
     let silent_callbacks = Arc::new(AtomicU32::new(0));
+    let pending_eof = Arc::new(PendingEofSlot::new());
     let wake = Arc::new((Mutex::new(false), Condvar::new()));
     playback.set_state_notify(Some(make_wake_notifier(&wake)));
     let binding = Arc::new(Mutex::new(Some(ActiveAudioBinding {
@@ -843,6 +900,7 @@ fn start_persistent_cpal_output(
         let stop_stream = Arc::clone(&stop_stream);
         let stream_failed = Arc::clone(&stream_failed);
         let silent_callbacks = Arc::clone(&silent_callbacks);
+        let pending_eof = Arc::clone(&pending_eof);
         let wake = Arc::clone(&wake);
         move || {
             run_cpal_sink(
@@ -854,6 +912,7 @@ fn start_persistent_cpal_output(
                 stop_stream,
                 stream_failed,
                 silent_callbacks,
+                pending_eof,
                 wake,
                 startup_tx,
             );
@@ -862,6 +921,7 @@ fn start_persistent_cpal_output(
     match startup_rx.recv() {
         Ok(Ok(())) => {
             let detach_binding = Arc::clone(&binding);
+            let detach_pending_eof = Arc::clone(&pending_eof);
             let detach_wake = Arc::clone(&wake);
             let handle = AudioSinkHandle {
                 join: None,
@@ -869,6 +929,7 @@ fn start_persistent_cpal_output(
                     let detached = {
                         let mut guard = detach_binding.lock().expect("cpal binding poisoned");
                         if guard.as_ref().is_some_and(|b| b.binding_id == binding_id) {
+                            detach_pending_eof.clear();
                             if let Some(prev) = guard.take() {
                                 prev.playback.set_state_notify(None);
                             }
@@ -889,6 +950,7 @@ fn start_persistent_cpal_output(
                 stop_stream,
                 stream_failed,
                 silent_callbacks,
+                pending_eof,
                 wake,
                 join: Some(join),
             };
@@ -934,6 +996,7 @@ fn build_cpal_stream_for_format(
     stream_failed: Arc<AtomicBool>,
     callback_failed: Arc<AtomicBool>,
     silent_callbacks: Arc<AtomicU32>,
+    pending_eof: Arc<PendingEofSlot>,
     wake: Arc<(Mutex<bool>, Condvar)>,
 ) -> Result<cpal::Stream, YtbError> {
     let config = cpal::StreamConfig {
@@ -949,6 +1012,7 @@ fn build_cpal_stream_for_format(
             stream_failed,
             callback_failed,
             silent_callbacks,
+            pending_eof,
             wake,
         ),
         OutputSampleFormat::I16 => build_cpal_stream::<i16>(
@@ -958,6 +1022,7 @@ fn build_cpal_stream_for_format(
             stream_failed,
             callback_failed,
             silent_callbacks,
+            pending_eof,
             wake,
         ),
         OutputSampleFormat::U16 => build_cpal_stream::<u16>(
@@ -967,6 +1032,7 @@ fn build_cpal_stream_for_format(
             stream_failed,
             callback_failed,
             silent_callbacks,
+            pending_eof,
             wake,
         ),
         OutputSampleFormat::I32 => build_cpal_stream::<i32>(
@@ -976,17 +1042,20 @@ fn build_cpal_stream_for_format(
             stream_failed,
             callback_failed,
             silent_callbacks,
+            pending_eof,
             wake,
         ),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rebuild_cpal_stream_with_auto_fallback(
     device_name: &str,
     binding: &Arc<Mutex<Option<ActiveAudioBinding>>>,
     stream_failed: &Arc<AtomicBool>,
     callback_failed: &Arc<AtomicBool>,
     silent_callbacks: &Arc<AtomicU32>,
+    pending_eof: &Arc<PendingEofSlot>,
     wake: &Arc<(Mutex<bool>, Condvar)>,
 ) -> Result<cpal::Stream, YtbError> {
     let mut candidates: Vec<(&str, cpal::Device)> = Vec::new();
@@ -1009,6 +1078,7 @@ fn rebuild_cpal_stream_with_auto_fallback(
                 Arc::clone(stream_failed),
                 Arc::clone(callback_failed),
                 Arc::clone(silent_callbacks),
+                Arc::clone(pending_eof),
                 Arc::clone(wake),
             )?;
             stream.play().map_err(|error| {
@@ -1047,6 +1117,7 @@ struct LiveCpalStreamControl {
     stream_failed: Arc<AtomicBool>,
     callback_failed: Arc<AtomicBool>,
     silent_callbacks: Arc<AtomicU32>,
+    pending_eof: Arc<PendingEofSlot>,
     wake: Arc<(Mutex<bool>, Condvar)>,
 }
 
@@ -1075,6 +1146,7 @@ impl CpalStreamControl for LiveCpalStreamControl {
             &self.stream_failed,
             &self.callback_failed,
             &self.silent_callbacks,
+            &self.pending_eof,
             &self.wake,
         )
         .map_err(|error| error.to_string())?;
@@ -1091,6 +1163,7 @@ fn run_cpal_control_loop(
     stream_failed: &AtomicBool,
     callback_failed: &AtomicBool,
     silent_callbacks: &AtomicU32,
+    pending_eof: &PendingEofSlot,
     wake: &(Mutex<bool>, Condvar),
     drain_grace: Duration,
     drain_max_grace: Duration,
@@ -1098,9 +1171,31 @@ fn run_cpal_control_loop(
 ) {
     let mut stream_paused = false;
     let mut inactive_since: Option<Instant> = None;
+    let mut last_dispatched_eof: Option<(u64, u64)> = None;
     let (lock, cvar) = wake;
 
     loop {
+        // RT コールバックからオフロードされた EOF 通知を制御スレッド側で実行する。
+        // post / clear / take をすべて binding ロック保持下で排他して torn read を防ぎ、
+        // binding / wake ロックを解放した状態でコールバックを呼び出す。
+        if pending_eof.is_pending() {
+            let pending_callback = {
+                let guard = binding.lock().expect("cpal binding poisoned");
+                pending_eof.take().and_then(|(pending_binding_id, epoch)| {
+                    if last_dispatched_eof == Some((pending_binding_id, epoch)) {
+                        return None;
+                    }
+                    guard
+                        .as_ref()
+                        .filter(|active| active.binding_id == pending_binding_id)
+                        .map(|active| (pending_binding_id, epoch, Arc::clone(&active.on_eof)))
+                })
+            };
+            if let Some((pending_binding_id, epoch, on_eof)) = pending_callback {
+                last_dispatched_eof = Some((pending_binding_id, epoch));
+                (on_eof.lock().expect("cpal on_eof poisoned"))(epoch);
+            }
+        }
         if stop_stream.load(Ordering::Acquire) || callback_failed.load(Ordering::Acquire) {
             break;
         }
@@ -1144,7 +1239,7 @@ fn run_cpal_control_loop(
         if stop_stream.load(Ordering::Acquire) || callback_failed.load(Ordering::Acquire) {
             break;
         }
-        if *signaled {
+        if *signaled || pending_eof.is_pending() {
             *signaled = false;
             continue;
         }
@@ -1178,6 +1273,7 @@ fn run_cpal_sink(
     stop_stream: Arc<AtomicBool>,
     stream_failed: Arc<AtomicBool>,
     silent_callbacks: Arc<AtomicU32>,
+    pending_eof: Arc<PendingEofSlot>,
     wake: Arc<(Mutex<bool>, Condvar)>,
     startup_tx: std::sync::mpsc::SyncSender<Result<(), YtbError>>,
 ) {
@@ -1190,6 +1286,7 @@ fn run_cpal_sink(
         Arc::clone(&stream_failed),
         Arc::clone(&callback_failed),
         Arc::clone(&silent_callbacks),
+        Arc::clone(&pending_eof),
         Arc::clone(&wake),
     ) {
         Ok(stream) => stream,
@@ -1212,6 +1309,7 @@ fn run_cpal_sink(
         stream_failed: Arc::clone(&stream_failed),
         callback_failed: Arc::clone(&callback_failed),
         silent_callbacks: Arc::clone(&silent_callbacks),
+        pending_eof: Arc::clone(&pending_eof),
         wake: Arc::clone(&wake),
     };
     run_cpal_control_loop(
@@ -1221,6 +1319,7 @@ fn run_cpal_sink(
         &stream_failed,
         &callback_failed,
         &silent_callbacks,
+        &pending_eof,
         &wake,
         CPAL_SILENCE_DRAIN_GRACE,
         CPAL_SILENCE_DRAIN_MAX_GRACE,
@@ -1295,6 +1394,14 @@ where
     }
 }
 
+#[inline]
+fn fill_silence<T>(data: &mut [T])
+where
+    T: Sample + FromSample<f32>,
+{
+    data.fill(T::from_sample(0.0_f32));
+}
+
 #[cfg(test)]
 fn fill_from_active_binding<T>(
     data: &mut [T],
@@ -1307,6 +1414,7 @@ fn fill_from_active_binding<T>(
 {
     let mut fade_state = CallbackFadeState::new(channels);
     let silent_callbacks = AtomicU32::new(0);
+    let pending_eof = PendingEofSlot::new();
     let wake = (Mutex::new(false), Condvar::new());
     fill_from_active_binding_with_state(
         data,
@@ -1315,10 +1423,12 @@ fn fill_from_active_binding<T>(
         sample_rate,
         &mut fade_state,
         &silent_callbacks,
+        &pending_eof,
         &wake,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fill_from_active_binding_with_state<T>(
     data: &mut [T],
     binding: &Mutex<Option<ActiveAudioBinding>>,
@@ -1326,6 +1436,7 @@ fn fill_from_active_binding_with_state<T>(
     sample_rate: u32,
     fade_state: &mut CallbackFadeState,
     silent_callbacks: &AtomicU32,
+    pending_eof: &PendingEofSlot,
     wake: &(Mutex<bool>, Condvar),
 ) where
     T: Sample + FromSample<f32>,
@@ -1333,14 +1444,17 @@ fn fill_from_active_binding_with_state<T>(
 {
     let channels_usize = usize::from(channels);
     let mut should_notify_wake = false;
-    let eof_trigger = {
-        let guard = binding.lock().expect("cpal binding poisoned");
+    {
+        let Ok(guard) = binding.try_lock() else {
+            // 切替競合（WouldBlock）や異常時はブロックせず無音出力し、RT スレッドの優先度逆転待ちを排除する。
+            fill_silence(data);
+            fade_state.clear();
+            return;
+        };
         if let Some(active) = guard.as_ref() {
             let control = active.playback.control();
             if control.stop || control.output_epoch != active.output_epoch {
-                for sample in data.iter_mut() {
-                    *sample = T::from_sample(0.0_f32);
-                }
+                fill_silence(data);
                 if fade_state.had_audible_output {
                     apply_pause_fade_out(data, &fade_state.last_frame, channels_usize, sample_rate);
                     fade_state.clear();
@@ -1350,12 +1464,9 @@ fn fill_from_active_binding_with_state<T>(
                 {
                     should_notify_wake = true;
                 }
-                None
             } else if !active.playback.is_ready() || control.paused || active.playback.is_seeking()
             {
-                for sample in data.iter_mut() {
-                    *sample = T::from_sample(0.0_f32);
-                }
+                fill_silence(data);
                 if fade_state.had_audible_output {
                     apply_pause_fade_out(data, &fade_state.last_frame, channels_usize, sample_rate);
                     fade_state.clear();
@@ -1369,17 +1480,19 @@ fn fill_from_active_binding_with_state<T>(
                 } else if silent_callbacks.load(Ordering::Relaxed) != 0 {
                     silent_callbacks.store(0, Ordering::Release);
                 }
-                None
             } else {
                 let consumed_before = active.playback.clock.consumed_frames();
-                let reached_eof = fill_output(data, &active.playback, channels, sample_rate);
+                let reached_eof = fill_output_with_control(
+                    data,
+                    &active.playback,
+                    control,
+                    channels,
+                    sample_rate,
+                );
                 let consumed_after = active.playback.clock.consumed_frames();
                 if reached_eof {
-                    let trigger = active
-                        .playback
-                        .claim_eof_notification()
-                        .map(|epoch| (Arc::clone(&active.on_eof), epoch));
-                    if trigger.is_some() {
+                    if let Some(epoch) = active.playback.claim_eof_notification() {
+                        pending_eof.post(active.binding_id, epoch);
                         should_notify_wake = true;
                     }
                     if consumed_after > consumed_before {
@@ -1401,19 +1514,15 @@ fn fill_from_active_binding_with_state<T>(
                     {
                         should_notify_wake = true;
                     }
-                    trigger
                 } else {
                     if silent_callbacks.load(Ordering::Relaxed) != 0 {
                         silent_callbacks.store(0, Ordering::Release);
                     }
                     fade_state.record_last_frame(data, channels_usize);
-                    None
                 }
             }
         } else {
-            for sample in data.iter_mut() {
-                *sample = T::from_sample(0.0_f32);
-            }
+            fill_silence(data);
             if fade_state.had_audible_output {
                 apply_pause_fade_out(data, &fade_state.last_frame, channels_usize, sample_rate);
                 fade_state.clear();
@@ -1423,17 +1532,14 @@ fn fill_from_active_binding_with_state<T>(
             {
                 should_notify_wake = true;
             }
-            None
         }
-    };
+    }
     if should_notify_wake {
         notify_cpal_wake(wake);
     }
-    if let Some((on_eof, epoch)) = eof_trigger {
-        (on_eof.lock().expect("cpal on_eof poisoned"))(epoch);
-    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_cpal_stream<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
@@ -1441,6 +1547,7 @@ fn build_cpal_stream<T>(
     stream_failed: Arc<AtomicBool>,
     callback_failed: Arc<AtomicBool>,
     silent_callbacks: Arc<AtomicU32>,
+    pending_eof: Arc<PendingEofSlot>,
     wake: Arc<(Mutex<bool>, Condvar)>,
 ) -> Result<cpal::Stream, YtbError>
 where
@@ -1460,6 +1567,7 @@ where
                     config.sample_rate,
                     &mut fade_state,
                     &silent_callbacks,
+                    &pending_eof,
                     &data_wake,
                 );
             },
@@ -1474,6 +1582,7 @@ where
         .map_err(|error| YtbError::InvalidInput(format!("音声出力ストリームを作れません: {error}")))
 }
 
+#[cfg(test)]
 fn fill_output<T>(
     data: &mut [T],
     playback: &Arc<PlaybackShared>,
@@ -1484,22 +1593,32 @@ where
     T: Sample + FromSample<f32>,
 {
     let control = playback.control();
-    for sample in data.iter_mut() {
-        *sample = T::from_sample(0.0_f32);
-    }
-    if !playback.is_ready() {
-        return false;
-    }
-    if control.paused || playback.is_seeking() {
+    fill_output_with_control(data, playback, control, output_channels, output_sample_rate)
+}
+
+fn fill_output_with_control<T>(
+    data: &mut [T],
+    playback: &Arc<PlaybackShared>,
+    control: PlaybackControl,
+    output_channels: u16,
+    output_sample_rate: u32,
+) -> bool
+where
+    T: Sample + FromSample<f32>,
+{
+    if !playback.is_ready() || control.paused || playback.is_seeking() {
+        fill_silence(data);
         return false;
     }
     let input_channels = usize::from(playback.track.spec.channels);
     let output_channels = usize::from(output_channels);
     if input_channels == 0 || output_channels == 0 {
+        fill_silence(data);
         return true;
     }
     let output_frames = data.len() / output_channels;
     if output_frames == 0 {
+        fill_silence(data);
         return playback.is_eof();
     }
     let volume = if control.muted {
@@ -1512,20 +1631,19 @@ where
     // 倍速再生で stream から取り出済みのフレームが scratch に残っていると、
     // 等速の fast path ではそれらを読み飛ばして音声が欠ける。
     // 未消費分がある間はリサンプル経路で drain し、EOF 判定の対象からも外れないようにする。
-    let scratch_pending = playback.streaming_buffer().is_some() && {
-        let state = playback.speed_state.lock().expect("speed state poisoned");
-        !state.scratch.is_empty() || state.fraction != 0.0
-    };
+    let scratch_pending =
+        playback.stream.is_some() && playback.scratch_non_empty.load(Ordering::Acquire);
     let unchanged_format = playback.track.spec.sample_rate == output_sample_rate
         && playback.track.spec.channels == output_channels as u16;
     if (control.speed - 1.0).abs() < f64::EPSILON && unchanged_format && !scratch_pending {
-        if let Some(stream) = playback.streaming_buffer() {
+        let written_frames = if let Some(stream) = playback.stream.as_ref() {
             let copied = stream.pop_frames(output_frames, |index, source| {
                 data[index] = T::from_sample(source * volume);
             });
             if copied > 0 {
                 playback.clock.advance(copied as u64);
             }
+            copied
         } else {
             let start_frame = playback.clock.consumed_frames();
             let total_frames = playback.track.frame_count();
@@ -1542,20 +1660,25 @@ where
             if copy_frames > 0 {
                 playback.clock.advance(copy_frames as u64);
             }
+            copy_frames
+        };
+        let written_samples = written_frames * output_channels;
+        if written_samples < data.len() {
+            fill_silence(&mut data[written_samples..]);
         }
         return playback.is_eof();
     }
-    if let Some(stream) = playback.streaming_buffer() {
+    let written_frames = if let Some(stream) = playback.stream.as_ref() {
         fill_output_streaming_speed::<T>(
             data,
             playback,
-            &stream,
+            stream,
             output_frames,
             input_channels,
             output_channels,
             volume,
             speed,
-        );
+        )
     } else {
         fill_output_memory_speed::<T>(
             data,
@@ -1565,7 +1688,11 @@ where
             output_channels,
             volume,
             speed,
-        );
+        )
+    };
+    let written_samples = written_frames * output_channels;
+    if written_samples < data.len() {
+        fill_silence(&mut data[written_samples..]);
     }
     playback.is_eof()
 }
@@ -1620,13 +1747,15 @@ fn fill_output_memory_speed<T>(
     output_channels: usize,
     volume: f32,
     speed: f64,
-) where
+) -> usize
+where
     T: Sample + FromSample<f32>,
 {
     let total_frames = playback.track.frame_count();
     let start_frame = playback.clock.consumed_frames();
     let mut state = playback.speed_state.lock().expect("speed state poisoned");
     let mut position = start_frame as f64 + state.fraction;
+    let mut written_frames = 0_usize;
     for frame in 0..output_frames {
         if position >= total_frames as f64 {
             break;
@@ -1647,6 +1776,7 @@ fn fill_output_memory_speed<T>(
             ) * volume;
             data[frame * output_channels + output_channel] = T::from_sample(sample);
         }
+        written_frames += 1;
         position += speed;
     }
     let (consumed, fraction) = split_input_position(position);
@@ -1656,6 +1786,7 @@ fn fill_output_memory_speed<T>(
             .clock
             .advance_up_to(consumed - start_frame, total_frames);
     }
+    written_frames
 }
 
 /// streaming PCM を線形補間で出力デバイス形式へ変換しながら消費する。
@@ -1670,12 +1801,14 @@ fn fill_output_streaming_speed<T>(
     output_channels: usize,
     volume: f32,
     speed: f64,
-) where
+) -> usize
+where
     T: Sample + FromSample<f32>,
 {
     let mut state = playback.speed_state.lock().expect("speed state poisoned");
     // position は scratch 先頭からの小数入力フレーム位置。
     let mut position = state.fraction;
+    let mut written_frames = 0_usize;
     for frame in 0..output_frames {
         let index = position.floor().max(0.0) as usize;
         // index + 1 フレーム目まで scratch に必要。
@@ -1709,6 +1842,7 @@ fn fill_output_streaming_speed<T>(
             ) * volume;
             data[frame * output_channels + output_channel] = T::from_sample(sample);
         }
+        written_frames += 1;
         position += speed;
     }
     let (consumed, fraction) = split_input_position(position);
@@ -1721,6 +1855,11 @@ fn fill_output_streaming_speed<T>(
             playback.clock.advance(drop_frames as u64);
         }
     }
+    // speed_state ロック保持下で同期更新し、RT 側 fast path と is_eof() からロックレス参照させる。
+    playback
+        .scratch_non_empty
+        .store(!state.scratch.is_empty(), Ordering::Release);
+    written_frames
 }
 
 /// 自動選択または環境変数指定に応じた音声シンクを作る。
@@ -2163,6 +2302,7 @@ mod tests {
             stop_stream: Arc::new(AtomicBool::new(false)),
             stream_failed: Arc::new(AtomicBool::new(false)),
             silent_callbacks: Arc::new(AtomicU32::new(0)),
+            pending_eof: Arc::new(PendingEofSlot::new()),
             wake: Arc::new((Mutex::new(false), Condvar::new())),
             join: None,
         };
@@ -2216,6 +2356,7 @@ mod tests {
             stop_stream: Arc::new(AtomicBool::new(false)),
             stream_failed: Arc::new(AtomicBool::new(false)),
             silent_callbacks: Arc::new(AtomicU32::new(0)),
+            pending_eof: Arc::new(PendingEofSlot::new()),
             wake: Arc::new((Mutex::new(false), Condvar::new())),
             join: None,
         };
@@ -2311,6 +2452,7 @@ mod tests {
         }));
         let mut fade_state = CallbackFadeState::new(2);
         let silent_callbacks = AtomicU32::new(0);
+        let pending_eof = PendingEofSlot::new();
         let wake = (Mutex::new(false), Condvar::new());
 
         // 1) 通常再生コールバックで末尾サンプルを記録する
@@ -2322,6 +2464,7 @@ mod tests {
             48_000,
             &mut fade_state,
             &silent_callbacks,
+            &pending_eof,
             &wake,
         );
         assert!(fade_state.had_audible_output);
@@ -2337,6 +2480,7 @@ mod tests {
             48_000,
             &mut fade_state,
             &silent_callbacks,
+            &pending_eof,
             &wake,
         );
         let fade_frames = (48_000 * CPAL_PAUSE_FADEOUT_MS) / 1000;
@@ -2369,6 +2513,7 @@ mod tests {
             48_000,
             &mut fade_state,
             &silent_callbacks,
+            &pending_eof,
             &wake,
         );
         assert!(buf.iter().all(|&s| s == 0.0));
@@ -2435,6 +2580,7 @@ mod tests {
         let stream_failed = Arc::new(AtomicBool::new(false));
         let callback_failed = Arc::new(AtomicBool::new(false));
         let silent_callbacks = Arc::new(AtomicU32::new(0));
+        let pending_eof = Arc::new(PendingEofSlot::new());
         let pause_count = Arc::new(AtomicU32::new(0));
         let play_count = Arc::new(AtomicU32::new(0));
         let rebuild_count = Arc::new(AtomicU32::new(0));
@@ -2453,6 +2599,7 @@ mod tests {
         let loop_failed = Arc::clone(&stream_failed);
         let loop_cb_failed = Arc::clone(&callback_failed);
         let loop_silent = Arc::clone(&silent_callbacks);
+        let loop_pending_eof = Arc::clone(&pending_eof);
         let loop_wake = Arc::clone(&wake);
         let worker = thread::spawn(move || {
             run_cpal_control_loop(
@@ -2462,6 +2609,7 @@ mod tests {
                 &loop_failed,
                 &loop_cb_failed,
                 &loop_silent,
+                &loop_pending_eof,
                 &loop_wake,
                 Duration::from_millis(60),
                 Duration::from_millis(90),
@@ -2527,5 +2675,197 @@ mod tests {
         waiter.1.notify_all();
         assert_eq!(sink.spec().sample_rate, 48_000);
         assert_eq!(sink.spec().channels, 2);
+    }
+
+    #[test]
+    fn player_opt_07_rt_callback_try_lock_outputs_silence_on_contention() {
+        let playback =
+            PlaybackShared::new(test_track(480), PlaybackControl::new(false, 100.0), 0.0);
+        playback.mark_ready();
+        let binding = Mutex::new(Some(ActiveAudioBinding {
+            binding_id: 1,
+            playback: Arc::clone(&playback),
+            output_epoch: 0,
+            on_eof: Arc::new(Mutex::new(Box::new(|_| {}))),
+        }));
+        let mut fade_state = CallbackFadeState::new(2);
+        let silent_callbacks = AtomicU32::new(0);
+        let pending_eof = PendingEofSlot::new();
+        let wake = (Mutex::new(false), Condvar::new());
+
+        // 同一スレッドで binding ロックを保持した状態で呼んでもデッドロックせず無音出力になること。
+        let _held = binding.lock().unwrap();
+        let mut buf = [0.75_f32; 16];
+        fill_from_active_binding_with_state(
+            &mut buf,
+            &binding,
+            2,
+            48_000,
+            &mut fade_state,
+            &silent_callbacks,
+            &pending_eof,
+            &wake,
+        );
+        assert!(buf.iter().all(|&s| s == 0.0));
+        assert_eq!(playback.clock.consumed_frames(), 0);
+        assert_eq!(silent_callbacks.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn player_opt_07_eof_offloaded_from_rt_callback_to_control_loop() {
+        struct NoopControl;
+        impl CpalStreamControl for NoopControl {
+            fn pause_stream(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn play_stream(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn rebuild_after_play_failure(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let spec = AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        let track = AudioTrack {
+            spec,
+            samples: vec![0.5_f32; 8], // 4 フレームで EOF
+            duration: 4.0 / 48_000.0,
+            title: "eof-offload".to_string(),
+        };
+        let playback = PlaybackShared::new(track, PlaybackControl::new(false, 100.0), 0.0);
+        playback.mark_ready();
+
+        let eof_events: Arc<Mutex<Vec<(u64, thread::ThreadId)>>> = Arc::new(Mutex::new(Vec::new()));
+        let eof_events_cb = Arc::clone(&eof_events);
+        let binding = Arc::new(Mutex::new(Some(ActiveAudioBinding {
+            binding_id: 7,
+            playback: Arc::clone(&playback),
+            output_epoch: 0,
+            on_eof: Arc::new(Mutex::new(Box::new(move |epoch| {
+                eof_events_cb
+                    .lock()
+                    .unwrap()
+                    .push((epoch, thread::current().id()));
+            }))),
+        })));
+        let stop_stream = Arc::new(AtomicBool::new(false));
+        let stream_failed = Arc::new(AtomicBool::new(false));
+        let callback_failed = Arc::new(AtomicBool::new(false));
+        let silent_callbacks = Arc::new(AtomicU32::new(0));
+        let pending_eof = Arc::new(PendingEofSlot::new());
+        let wake = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let rt_thread_id = thread::current().id();
+        let mut fade_state = CallbackFadeState::new(2);
+        let mut buf = [1.0_f32; 16]; // 8 フレーム > 4 フレームなので 1 回で EOF 到達
+        fill_from_active_binding_with_state(
+            &mut buf,
+            &binding,
+            2,
+            48_000,
+            &mut fade_state,
+            &silent_callbacks,
+            &pending_eof,
+            &wake,
+        );
+        // 4 フレーム再生分は 0.5、後半 4 フレームは無音テールで埋まること。
+        assert!(buf[..8].iter().all(|&s| (s - 0.5).abs() < 1e-6));
+        assert!(buf[8..].iter().all(|&s| s == 0.0));
+        // RT スレッド上では on_eof が直接呼ばれていないこと。
+        assert!(
+            eof_events.lock().unwrap().is_empty(),
+            "RT コールバック内で on_eof を同期実行してはならない"
+        );
+        assert!(pending_eof.is_pending());
+
+        // run_cpal_control_loop を別スレッドで起動し、オフロードされた EOF が 1 回だけ発火することを確認する。
+        let loop_binding = Arc::clone(&binding);
+        let loop_stop = Arc::clone(&stop_stream);
+        let loop_failed = Arc::clone(&stream_failed);
+        let loop_cb_failed = Arc::clone(&callback_failed);
+        let loop_silent = Arc::clone(&silent_callbacks);
+        let loop_pending = Arc::clone(&pending_eof);
+        let loop_wake = Arc::clone(&wake);
+        let worker = thread::spawn(move || {
+            let mut ctrl = NoopControl;
+            run_cpal_control_loop(
+                &mut ctrl,
+                &loop_binding,
+                &loop_stop,
+                &loop_failed,
+                &loop_cb_failed,
+                &loop_silent,
+                &loop_pending,
+                &loop_wake,
+                Duration::from_millis(80),
+                Duration::from_millis(100),
+                4,
+            );
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while eof_events.lock().unwrap().is_empty() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        stop_stream.store(true, Ordering::Release);
+        notify_cpal_wake(&wake);
+        worker.join().unwrap();
+
+        let events = eof_events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, 0);
+        assert_ne!(
+            events[0].1, rt_thread_id,
+            "on_eof は RT コールバックではなく制御スレッドで実行されること"
+        );
+    }
+
+    #[test]
+    fn player_opt_07_speed_resample_prealloc_and_scratch_non_empty_sync() {
+        let state = SpeedResampleState::new(2);
+        assert!(state.scratch.capacity() >= SPEED_SCRATCH_PREALLOC_FRAMES * 2);
+        let zero_ch = SpeedResampleState::new(0);
+        assert!(zero_ch.scratch.capacity() >= SPEED_SCRATCH_PREALLOC_FRAMES);
+
+        let spec = AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        let buffer = Arc::new(StreamingPcmBuffer::new(spec, 1.0));
+        let samples = vec![0.25_f32; 64 * 2];
+        buffer.push_samples(&samples, || false).unwrap();
+        let track = AudioTrack {
+            spec,
+            samples: Vec::new(),
+            duration: 64.0 / 48_000.0,
+            title: "scratch-sync".to_string(),
+        };
+        let playback = PlaybackShared::new_streaming(
+            track,
+            PlaybackControl::new(false, 100.0),
+            0.0,
+            Arc::clone(&buffer),
+        );
+        playback.set_speed(1.5);
+        playback.mark_ready();
+        assert!(!playback.scratch_non_empty.load(Ordering::Acquire));
+
+        let mut chunk = [0.0_f32; 8];
+        fill_output(&mut chunk, &playback, 2, 48_000);
+        assert!(
+            playback.scratch_non_empty.load(Ordering::Acquire),
+            "scratch に未消費フレームが残る間は scratch_non_empty=true であること"
+        );
+
+        playback.begin_seek();
+        playback.finish_seek(0.0);
+        assert!(
+            !playback.scratch_non_empty.load(Ordering::Acquire),
+            "finish_seek 後は scratch_non_empty=false へ同期リセットされること"
+        );
     }
 }

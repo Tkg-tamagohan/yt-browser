@@ -95,6 +95,16 @@ impl StickyWakeEvent {
 pub struct SpscPcmWriteError;
 
 const MAX_FRAME_CHANNELS: usize = 64;
+/// `pop_frames` 1 チャンクあたりの最大フレーム数。
+const POP_CHUNK_MAX_FRAMES: usize = 128;
+/// スタック一時バッファのサンプル数上限（4 KiB）。
+/// 1〜8 チャンネルでは常に最大 128 フレームを 1 チャンクで処理し、
+/// 9〜64 チャンネルでもスタック消費を抑えつつ安全にチャンク読取する。
+const POP_CHUNK_SCRATCH_SAMPLES: usize = POP_CHUNK_MAX_FRAMES * 8;
+
+/// 64 バイトキャッシュライン境界へ分離し、生産者・消費者間の False Sharing を防ぐラッパ。
+#[repr(align(64))]
+struct CacheLinePadded<T>(T);
 
 /// 固定容量・単一生産者/単一消費者のロックフリー PCM リングバッファ。
 ///
@@ -106,14 +116,14 @@ pub struct SpscPcmRingBuffer {
     channels: usize,
     capacity_values: usize,
     slots: Box<[AtomicU32]>,
-    head: AtomicUsize,
-    tail: AtomicUsize,
+    head: CacheLinePadded<AtomicUsize>,
+    tail: CacheLinePadded<AtomicUsize>,
     /// 偶数は安定状態、奇数は `clear()` 実行中を表す世代カウンタ。
-    epoch: AtomicU64,
+    epoch: CacheLinePadded<AtomicU64>,
+    producer_waiting: CacheLinePadded<AtomicBool>,
     closed: AtomicBool,
     producer_gate: Mutex<()>,
     space_event: StickyWakeEvent,
-    producer_waiting: AtomicBool,
     produced_frames: AtomicU64,
     consumed_frames: AtomicU64,
 }
@@ -131,13 +141,13 @@ impl SpscPcmRingBuffer {
                 .map(|_| AtomicU32::new(0))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
-            head: AtomicUsize::new(0),
-            tail: AtomicUsize::new(0),
-            epoch: AtomicU64::new(0),
+            head: CacheLinePadded(AtomicUsize::new(0)),
+            tail: CacheLinePadded(AtomicUsize::new(0)),
+            epoch: CacheLinePadded(AtomicU64::new(0)),
+            producer_waiting: CacheLinePadded(AtomicBool::new(false)),
             closed: AtomicBool::new(false),
             producer_gate: Mutex::new(()),
             space_event: StickyWakeEvent::new(),
-            producer_waiting: AtomicBool::new(false),
             produced_frames: AtomicU64::new(0),
             consumed_frames: AtomicU64::new(0),
         }
@@ -164,8 +174,8 @@ impl SpscPcmRingBuffer {
             if should_cancel() || self.closed.load(Ordering::Acquire) {
                 return Err(SpscPcmWriteError);
             }
-            let tail = self.tail.load(Ordering::Relaxed);
-            let head = self.head.load(Ordering::Acquire);
+            let tail = self.tail.0.load(Ordering::Relaxed);
+            let head = self.head.0.load(Ordering::Acquire);
             let used = tail.wrapping_sub(head);
             let free = self.capacity_values.saturating_sub(used);
             let writable = (free / self.channels) * self.channels;
@@ -175,10 +185,10 @@ impl SpscPcmRingBuffer {
                 // 解放後に `head` / `closed` / `should_cancel` を SeqCst で再確認することで、
                 // ロックフリー消費者 (`pop_frames` / `discard_frames`) および `clear()` / `close()` /
                 // `wake_waiters()` との Lost-Wakeup を構造的に排除する。
-                self.producer_waiting.store(true, Ordering::SeqCst);
+                self.producer_waiting.0.store(true, Ordering::SeqCst);
                 drop(producer_gate);
-                let recheck_tail = self.tail.load(Ordering::Acquire);
-                let recheck_head = self.head.load(Ordering::SeqCst);
+                let recheck_tail = self.tail.0.load(Ordering::Acquire);
+                let recheck_head = self.head.0.load(Ordering::SeqCst);
                 let recheck_free = self
                     .capacity_values
                     .saturating_sub(recheck_tail.wrapping_sub(recheck_head));
@@ -188,16 +198,30 @@ impl SpscPcmRingBuffer {
                 {
                     self.space_event.wait();
                 }
-                self.producer_waiting.store(false, Ordering::SeqCst);
+                self.producer_waiting.0.store(false, Ordering::SeqCst);
                 producer_gate = self.producer_gate.lock().expect("pcm ring gate poisoned");
                 continue;
             }
-            for index in 0..count {
-                let position = tail.wrapping_add(index);
-                let slot = position % self.capacity_values;
-                self.slots[slot].store(samples[offset + index].to_bits(), Ordering::Relaxed);
+            let start = tail % self.capacity_values;
+            let first_len = count.min(self.capacity_values - start);
+            for (slot, &sample) in self.slots[start..start + first_len]
+                .iter()
+                .zip(&samples[offset..offset + first_len])
+            {
+                slot.store(sample.to_bits(), Ordering::Relaxed);
             }
-            self.tail.store(tail.wrapping_add(count), Ordering::Release);
+            let second_len = count - first_len;
+            if second_len > 0 {
+                for (slot, &sample) in self.slots[..second_len]
+                    .iter()
+                    .zip(&samples[offset + first_len..offset + count])
+                {
+                    slot.store(sample.to_bits(), Ordering::Relaxed);
+                }
+            }
+            self.tail
+                .0
+                .store(tail.wrapping_add(count), Ordering::Release);
             self.produced_frames
                 .fetch_add((count / self.channels) as u64, Ordering::AcqRel);
             offset += count;
@@ -211,54 +235,80 @@ impl SpscPcmRingBuffer {
         if self.channels == 0 || self.channels > MAX_FRAME_CHANNELS || max_frames == 0 {
             return 0;
         }
-        let mut frame_bits = [0_u32; MAX_FRAME_CHANNELS];
+        let chunk_max_frames =
+            (POP_CHUNK_SCRATCH_SAMPLES / self.channels).clamp(1, POP_CHUNK_MAX_FRAMES);
+        let mut scratch = [0.0_f32; POP_CHUNK_SCRATCH_SAMPLES];
         let mut popped_frames = 0_usize;
-        let mut written_frames = 0_usize;
         let mut written_values = 0_usize;
         while popped_frames < max_frames {
-            let epoch_before = self.epoch.load(Ordering::Acquire);
+            // (1) epoch_before を Acquire で読み取り、奇数（clear 進行中）なら即中断する。
+            let epoch_before = self.epoch.0.load(Ordering::Acquire);
             if (epoch_before & 1) != 0 {
-                // clear() 実行中は旧世代フレームを出力せず即座に切り上げる。
                 break;
             }
-            let head = self.head.load(Ordering::Acquire);
-            let tail = self.tail.load(Ordering::Acquire);
-            if tail.wrapping_sub(head) < self.channels {
+            let head = self.head.0.load(Ordering::Acquire);
+            let tail = self.tail.0.load(Ordering::Acquire);
+            let available_values = tail.wrapping_sub(head);
+            if available_values < self.channels {
                 break;
             }
-            for (channel, frame_bits) in frame_bits.iter_mut().enumerate().take(self.channels) {
-                let position = head.wrapping_add(channel);
-                let slot = position % self.capacity_values;
-                *frame_bits = self.slots[slot].load(Ordering::Acquire);
-            }
-            // スロット読み取り完了後に世代を再確認し、clear() 後の上書きデータ混入を遮断する。
-            fence(Ordering::Acquire);
-            if self.epoch.load(Ordering::Acquire) != epoch_before {
+            if available_values > self.capacity_values {
+                // 並行 clear() + push_samples() によりスナップショットが不整合になったため再試行する。
                 continue;
             }
-            let next_head = head.wrapping_add(self.channels);
+            // (2) チャンク先頭で 1 回だけ剰余計算し、最大 2 区間をスタック一時バッファへコピーする。
+            let available_frames = available_values / self.channels;
+            let chunk_frames = available_frames
+                .min(max_frames - popped_frames)
+                .min(chunk_max_frames);
+            let chunk_values = chunk_frames * self.channels;
+            let start = head % self.capacity_values;
+            let first_len = chunk_values.min(self.capacity_values - start);
+            for (dst, slot) in scratch[..first_len]
+                .iter_mut()
+                .zip(&self.slots[start..start + first_len])
+            {
+                *dst = f32::from_bits(slot.load(Ordering::Relaxed));
+            }
+            let second_len = chunk_values - first_len;
+            if second_len > 0 {
+                for (dst, slot) in scratch[first_len..chunk_values]
+                    .iter_mut()
+                    .zip(&self.slots[..second_len])
+                {
+                    *dst = f32::from_bits(slot.load(Ordering::Relaxed));
+                }
+            }
+            // (3)(4) スロット読み取り完了後に Acquire フェンスを挟んで世代を再確認する。
+            fence(Ordering::Acquire);
+            if self.epoch.0.load(Ordering::Relaxed) != epoch_before {
+                continue;
+            }
+            // (5) head の CAS 成功後にのみ出力コールバックへ書き出す。
+            let next_head = head.wrapping_add(chunk_values);
             if self
                 .head
+                .0
                 .compare_exchange(head, next_head, Ordering::SeqCst, Ordering::Acquire)
                 .is_err()
             {
                 continue;
             }
-            popped_frames += 1;
-            for bits in frame_bits.iter().take(self.channels) {
-                write(written_values, f32::from_bits(*bits));
+            popped_frames += chunk_frames;
+            for &sample in &scratch[..chunk_values] {
+                write(written_values, sample);
                 written_values += 1;
             }
-            written_frames += 1;
         }
         if popped_frames > 0 {
             self.consumed_frames
                 .fetch_add(popped_frames as u64, Ordering::AcqRel);
-            if self.producer_waiting.load(Ordering::SeqCst) {
+            // (6) 生産者が満杯待機しているときのみ sticky wakeup を発火する。
+            if self.producer_waiting.0.load(Ordering::SeqCst) {
                 self.space_event.signal();
             }
         }
-        written_frames
+        popped_frames
     }
 
     /// 最大 `max_frames` フレームを出力せずに破棄する。
@@ -268,8 +318,8 @@ impl SpscPcmRingBuffer {
         }
         let mut discarded = 0_u64;
         while discarded < max_frames {
-            let head = self.head.load(Ordering::Acquire);
-            let tail = self.tail.load(Ordering::Acquire);
+            let head = self.head.0.load(Ordering::Acquire);
+            let tail = self.tail.0.load(Ordering::Acquire);
             let available_frames = (tail.wrapping_sub(head) / self.channels) as u64;
             if available_frames == 0 {
                 break;
@@ -278,6 +328,7 @@ impl SpscPcmRingBuffer {
             let advance = usize::try_from(frames).unwrap_or(usize::MAX) * self.channels;
             if self
                 .head
+                .0
                 .compare_exchange(
                     head,
                     head.wrapping_add(advance),
@@ -291,7 +342,7 @@ impl SpscPcmRingBuffer {
         }
         if discarded > 0 {
             self.consumed_frames.fetch_add(discarded, Ordering::AcqRel);
-            if self.producer_waiting.load(Ordering::SeqCst) {
+            if self.producer_waiting.0.load(Ordering::SeqCst) {
                 self.space_event.signal();
             }
         }
@@ -303,13 +354,14 @@ impl SpscPcmRingBuffer {
     pub fn clear(&self) {
         let _producer_gate = self.producer_gate.lock().expect("pcm ring gate poisoned");
         // 奇数世代へ遷移させて消費者の旧データ読み取りを無効化する。
-        self.epoch.fetch_add(1, Ordering::AcqRel);
-        let tail = self.tail.load(Ordering::Acquire);
+        self.epoch.0.fetch_add(1, Ordering::AcqRel);
+        let tail = self.tail.0.load(Ordering::Acquire);
         loop {
-            let head = self.head.load(Ordering::Acquire);
+            let head = self.head.0.load(Ordering::Acquire);
             if head == tail
                 || self
                     .head
+                    .0
                     .compare_exchange(head, tail, Ordering::SeqCst, Ordering::Acquire)
                     .is_ok()
             {
@@ -319,7 +371,7 @@ impl SpscPcmRingBuffer {
         self.produced_frames.store(0, Ordering::Release);
         self.consumed_frames.store(0, Ordering::Release);
         // 偶数世代へ戻し、以降の書き込みを有効化する。
-        self.epoch.fetch_add(1, Ordering::Release);
+        self.epoch.0.fetch_add(1, Ordering::Release);
         self.space_event.signal();
     }
 
@@ -327,8 +379,8 @@ impl SpscPcmRingBuffer {
         if self.channels == 0 {
             return 0;
         }
-        let head = self.head.load(Ordering::Acquire);
-        let tail = self.tail.load(Ordering::Acquire);
+        let head = self.head.0.load(Ordering::Acquire);
+        let tail = self.tail.0.load(Ordering::Acquire);
         tail.wrapping_sub(head) / self.channels
     }
 
@@ -356,7 +408,7 @@ impl SpscPcmRingBuffer {
 
     #[cfg(test)]
     fn is_producer_waiting(&self) -> bool {
-        self.producer_waiting.load(Ordering::Acquire)
+        self.producer_waiting.0.load(Ordering::Acquire)
     }
 }
 
@@ -625,5 +677,55 @@ mod tests {
             completed += 1;
         }
         assert_eq!(completed, 5_000);
+    }
+
+    #[test]
+    fn player_opt_07_ringbuf_cache_line_separation_and_multi_chunk_wraparound() {
+        assert_eq!(std::mem::align_of::<CacheLinePadded<AtomicUsize>>(), 64);
+        assert_eq!(std::mem::align_of::<CacheLinePadded<AtomicU64>>(), 64);
+        assert_eq!(std::mem::align_of::<CacheLinePadded<AtomicBool>>(), 64);
+
+        let ring = SpscPcmRingBuffer::new(1024, 2);
+        let addrs = [
+            std::ptr::addr_of!(ring.head) as usize,
+            std::ptr::addr_of!(ring.tail) as usize,
+            std::ptr::addr_of!(ring.epoch) as usize,
+            std::ptr::addr_of!(ring.producer_waiting) as usize,
+        ];
+        for (i, &a) in addrs.iter().enumerate() {
+            assert_eq!(a % 64, 0, "field[{i}] が 64 バイト境界に揃っていること");
+            for (j, &b) in addrs.iter().enumerate().skip(i + 1) {
+                assert!(
+                    a.abs_diff(b) >= 64,
+                    "field[{i}] と field[{j}] が同一キャッシュラインを共有してはならない"
+                );
+            }
+        }
+
+        // 先頭オフセットを進めてから 128 フレーム超（300 フレーム）を折り返し跨ぎで一括 pop する。
+        let warmup = vec![-1.0_f32; 400 * 2];
+        ring.push_samples(&warmup, || false).unwrap();
+        assert_eq!(ring.pop_frames(400, |_, _| {}), 400);
+
+        let total_frames = 300_usize;
+        let samples: Vec<f32> = (0..total_frames * 2).map(|i| i as f32 * 0.25).collect();
+        ring.push_samples(&samples, || false).unwrap();
+        let mut out = vec![0.0_f32; total_frames * 2];
+        let popped = ring.pop_frames(total_frames, |index, sample| {
+            out[index] = sample;
+        });
+        assert_eq!(popped, total_frames);
+        assert_eq!(out, samples);
+
+        // 64 チャンネル（MAX_FRAME_CHANNELS）でもチャンク上限計算が安全に機能すること。
+        let wide = SpscPcmRingBuffer::new(64 * 40, 64);
+        let wide_samples: Vec<f32> = (0..64 * 25).map(|i| i as f32).collect();
+        wide.push_samples(&wide_samples, || false).unwrap();
+        let mut wide_out = vec![0.0_f32; wide_samples.len()];
+        assert_eq!(
+            wide.pop_frames(25, |index, sample| wide_out[index] = sample),
+            25
+        );
+        assert_eq!(wide_out, wide_samples);
     }
 }
