@@ -42,7 +42,7 @@ use windows::Win32::Graphics::Gdi::{MonitorFromWindow, HMONITOR, MONITOR_DEFAULT
 
 use super::{
     aspect_viewport, surface_output_kind, OverlayQuad, RenderColorOptions, SurfaceDrawResult,
-    MAX_OVERLAY_SLOTS,
+    D3D11_COLOR_PARAMS_SIZE, MAX_OVERLAY_SLOTS,
 };
 use crate::error::YtbError;
 #[cfg(test)]
@@ -69,7 +69,9 @@ use peak::{
 use shaders::viewport_covers_target;
 use shaders::{
     create_dynamic_cbuffer, OverlayGpuResource, PlaneResourceKey, PlaneResources, OVERLAY_PS_DXBC,
-    OVERLAY_VS_DXBC, YUV_PS_ARRAY_DXBC, YUV_PS_DXBC, YUV_VS_DXBC,
+    OVERLAY_VS_DXBC, YUV_PS_HDR_PASSTHROUGH_ARRAY_DXBC, YUV_PS_HDR_PASSTHROUGH_DXBC,
+    YUV_PS_HDR_TONEMAP_ARRAY_DXBC, YUV_PS_HDR_TONEMAP_DXBC, YUV_PS_SDR_ARRAY_DXBC, YUV_PS_SDR_DXBC,
+    YUV_VS_DXBC,
 };
 use swapchain::{create_back_buffer_rtv, present_swap_chain, probe_surface_capabilities};
 #[cfg(test)]
@@ -89,8 +91,12 @@ pub struct GpuYuvRenderer {
     is_warp: bool,
     supports_zero_copy: bool,
     vs: ID3D11VertexShader,
-    ps: ID3D11PixelShader,
-    ps_array: ID3D11PixelShader,
+    ps_sdr: ID3D11PixelShader,
+    ps_sdr_array: ID3D11PixelShader,
+    ps_hdr_passthrough: ID3D11PixelShader,
+    ps_hdr_passthrough_array: ID3D11PixelShader,
+    ps_hdr_tonemap: ID3D11PixelShader,
+    ps_hdr_tonemap_array: ID3D11PixelShader,
     cs_peak: ID3D11ComputeShader,
     cs_peak_array: ID3D11ComputeShader,
     overlay_vs: ID3D11VertexShader,
@@ -105,7 +111,7 @@ pub struct GpuYuvRenderer {
     peak_staging_buf: ID3D11Buffer,
     peak_async_staging_bufs: [ID3D11Buffer; 2],
     peak_async_state: Mutex<PeakAsyncReadbackState>,
-    last_uniform_bytes: Mutex<Option<[u8; 48]>>,
+    last_uniform_bytes: Mutex<Option<[u8; D3D11_COLOR_PARAMS_SIZE]>>,
     last_array_cb: Mutex<Option<[u32; 4]>>,
     last_overlay_cb: Mutex<Option<[u32; 8]>>,
     overlay_resources: Mutex<[Option<OverlayGpuResource>; MAX_OVERLAY_SLOTS]>,
@@ -230,16 +236,19 @@ impl GpuYuvRenderer {
             .map_err(|e| YtbError::Render(format!("CreateVertexShader 失敗: {e}")))?;
         let vs = vs.ok_or_else(|| YtbError::Render("VertexShader が null です".into()))?;
 
-        let mut ps = None;
-        unsafe { device.CreatePixelShader(YUV_PS_DXBC, None, Some(&mut ps)) }
-            .map_err(|e| YtbError::Render(format!("CreatePixelShader 失敗: {e}")))?;
-        let ps = ps.ok_or_else(|| YtbError::Render("PixelShader が null です".into()))?;
-
-        let mut ps_array = None;
-        unsafe { device.CreatePixelShader(YUV_PS_ARRAY_DXBC, None, Some(&mut ps_array)) }
-            .map_err(|e| YtbError::Render(format!("CreatePixelShader(array) 失敗: {e}")))?;
-        let ps_array =
-            ps_array.ok_or_else(|| YtbError::Render("PixelShader(array) が null です".into()))?;
+        let create_ps = |dxbc: &[u8], label: &str| -> Result<ID3D11PixelShader, YtbError> {
+            let mut shader = None;
+            unsafe { device.CreatePixelShader(dxbc, None, Some(&mut shader)) }
+                .map_err(|e| YtbError::Render(format!("CreatePixelShader({label}) 失敗: {e}")))?;
+            shader.ok_or_else(|| YtbError::Render(format!("PixelShader({label}) が null です")))
+        };
+        let ps_sdr = create_ps(YUV_PS_SDR_DXBC, "sdr")?;
+        let ps_sdr_array = create_ps(YUV_PS_SDR_ARRAY_DXBC, "sdr_array")?;
+        let ps_hdr_passthrough = create_ps(YUV_PS_HDR_PASSTHROUGH_DXBC, "hdr_passthrough")?;
+        let ps_hdr_passthrough_array =
+            create_ps(YUV_PS_HDR_PASSTHROUGH_ARRAY_DXBC, "hdr_passthrough_array")?;
+        let ps_hdr_tonemap = create_ps(YUV_PS_HDR_TONEMAP_DXBC, "hdr_tonemap")?;
+        let ps_hdr_tonemap_array = create_ps(YUV_PS_HDR_TONEMAP_ARRAY_DXBC, "hdr_tonemap_array")?;
 
         let mut cs_peak = None;
         unsafe { device.CreateComputeShader(HDR_PEAK_CS_DXBC, None, Some(&mut cs_peak)) }
@@ -302,7 +311,7 @@ impl GpuYuvRenderer {
         let sampler =
             sampler.ok_or_else(|| YtbError::Render("SamplerState が null です".into()))?;
 
-        let color_cb = create_dynamic_cbuffer(&device, 48)?;
+        let color_cb = create_dynamic_cbuffer(&device, D3D11_COLOR_PARAMS_SIZE as u32)?;
         let array_cb = create_dynamic_cbuffer(&device, 16)?;
         let overlay_cb = create_dynamic_cbuffer(&device, 32)?;
         let (peak_uav_buf, peak_uav, peak_staging_buf, peak_async_staging_bufs) =
@@ -316,8 +325,12 @@ impl GpuYuvRenderer {
             is_warp,
             supports_zero_copy,
             vs,
-            ps,
-            ps_array,
+            ps_sdr,
+            ps_sdr_array,
+            ps_hdr_passthrough,
+            ps_hdr_passthrough_array,
+            ps_hdr_tonemap,
+            ps_hdr_tonemap_array,
             cs_peak,
             cs_peak_array,
             overlay_vs,
@@ -380,6 +393,16 @@ impl GpuYuvRenderer {
             height,
             pixels,
         })
+    }
+
+    /// 指定フォーマット（`Rgba8Unorm` / `Rgba16Float`）でオフスクリーン描画し生バイト列を返す。
+    pub fn render_offscreen_with_format(
+        &self,
+        frame: &Yuv420Frame,
+        options: &RenderColorOptions,
+        format: RenderTargetFormat,
+    ) -> Result<(u32, u32, Vec<u8>), YtbError> {
+        self.render_offscreen_raw(frame, options, format)
     }
 
     pub(super) fn render_offscreen_raw(

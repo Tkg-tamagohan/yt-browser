@@ -2,7 +2,7 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SRV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView,
+    ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView,
     ID3D11ShaderResourceView, ID3D11Texture2D, D3D11_BIND_CONSTANT_BUFFER,
     D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_WRITE,
     D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD, D3D11_SHADER_RESOURCE_VIEW_DESC,
@@ -14,20 +14,49 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
 };
 
-use super::super::{overlay_rect_ndc, OverlayQuad, RenderColorOptions};
+use super::super::{overlay_rect_ndc, OverlayQuad, RenderColorOptions, D3D11_COLOR_PARAMS_SIZE};
 use super::zero_copy::{D3d11ZeroCopyFrame, D3d11ZeroCopyInner};
 use super::GpuYuvRenderer;
 use crate::error::YtbError;
 use crate::model::{Yuv420Frame, Yuv420PlaneLayout};
 
 pub(super) const YUV_VS_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/yuv_vs.cso"));
-pub(super) const YUV_PS_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/yuv_ps.cso"));
-pub(super) const YUV_PS_ARRAY_DXBC: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/yuv_ps_array.cso"));
+pub(super) const YUV_PS_SDR_DXBC: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/yuv_ps_sdr.cso"));
+pub(super) const YUV_PS_SDR_ARRAY_DXBC: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/yuv_ps_sdr_array.cso"));
+pub(super) const YUV_PS_HDR_PASSTHROUGH_DXBC: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/yuv_ps_hdr_passthrough.cso"));
+pub(super) const YUV_PS_HDR_PASSTHROUGH_ARRAY_DXBC: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/yuv_ps_hdr_passthrough_array.cso"));
+pub(super) const YUV_PS_HDR_TONEMAP_DXBC: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/yuv_ps_hdr_tonemap.cso"));
+pub(super) const YUV_PS_HDR_TONEMAP_ARRAY_DXBC: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/yuv_ps_hdr_tonemap_array.cso"));
 pub(super) const OVERLAY_VS_DXBC: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/overlay_vs.cso"));
 pub(super) const OVERLAY_PS_DXBC: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/overlay_ps.cso"));
+
+/// フレームの色メタデータと出力モードに応じた特化ピクセルシェーダ種別。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum YuvPixelShaderKind {
+    Sdr,
+    HdrPassthrough,
+    HdrTonemap,
+}
+
+impl YuvPixelShaderKind {
+    fn from_options(options: &RenderColorOptions) -> Self {
+        if !options.metadata.is_hdr() {
+            Self::Sdr
+        } else if options.output_kind() >= 2 {
+            Self::HdrPassthrough
+        } else {
+            Self::HdrTonemap
+        }
+    }
+}
 
 pub(super) struct OverlayGpuResource {
     width: u32,
@@ -216,6 +245,17 @@ impl GpuYuvRenderer {
         Ok(())
     }
 
+    fn select_yuv_ps(&self, options: &RenderColorOptions, is_array: bool) -> &ID3D11PixelShader {
+        match (YuvPixelShaderKind::from_options(options), is_array) {
+            (YuvPixelShaderKind::Sdr, false) => &self.ps_sdr,
+            (YuvPixelShaderKind::Sdr, true) => &self.ps_sdr_array,
+            (YuvPixelShaderKind::HdrPassthrough, false) => &self.ps_hdr_passthrough,
+            (YuvPixelShaderKind::HdrPassthrough, true) => &self.ps_hdr_passthrough_array,
+            (YuvPixelShaderKind::HdrTonemap, false) => &self.ps_hdr_tonemap,
+            (YuvPixelShaderKind::HdrTonemap, true) => &self.ps_hdr_tonemap_array,
+        }
+    }
+
     pub(super) fn draw_frame_locked(
         &self,
         frame: &Yuv420Frame,
@@ -240,9 +280,17 @@ impl GpuYuvRenderer {
                 viewport,
             );
         }
-        let uniform =
-            options.uniform_bytes(frame.bit_depth, frame.sample_scale(), frame.plane_layout);
+        let uniform = options.d3d11_color_params_bytes(
+            frame.bit_depth,
+            frame.sample_scale(),
+            frame.plane_layout,
+            1.0,
+            1.0,
+            frame.width,
+            frame.height,
+        );
         self.update_color_cb_if_changed_locked(uniform)?;
+        let ps = self.select_yuv_ps(options, false);
 
         let (y_srv, u_srv, v_srv) = self.upload_cpu_planes_locked(frame)?;
         let vp = make_viewport(target_width, target_height, viewport);
@@ -259,7 +307,7 @@ impl GpuYuvRenderer {
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             self.context.IASetInputLayout(None);
             self.context.VSSetShader(&self.vs, None);
-            self.context.PSSetShader(&self.ps, None);
+            self.context.PSSetShader(ps, None);
             self.context
                 .PSSetConstantBuffers(0, Some(&[Some(self.color_cb.clone())]));
             self.context
@@ -287,12 +335,14 @@ impl GpuYuvRenderer {
     ) -> Result<(), YtbError> {
         let uv_max_x = (frame.width as f32 / gpu.tex_width.max(1) as f32).clamp(0.0, 1.0);
         let uv_max_y = (frame.height as f32 / gpu.tex_height.max(1) as f32).clamp(0.0, 1.0);
-        let uniform = options.uniform_bytes_with_uv_max(
+        let uniform = options.d3d11_color_params_bytes(
             frame.bit_depth,
             frame.sample_scale(),
             Yuv420PlaneLayout::SemiPlanar2,
             uv_max_x,
             uv_max_y,
+            gpu.tex_width,
+            gpu.tex_height,
         );
         self.update_color_cb_if_changed_locked(uniform)?;
         let vp = make_viewport(target_width, target_height, viewport);
@@ -301,6 +351,7 @@ impl GpuYuvRenderer {
         match &gpu.inner {
             D3d11ZeroCopyInner::DirectArraySlice { srvs, .. } => {
                 let (y_srv, uv_srv) = (srvs.0.clone(), srvs.1.clone());
+                let ps_array = self.select_yuv_ps(options, true);
                 self.update_array_cb_if_changed_locked(
                     0,
                     frame.width,
@@ -319,7 +370,7 @@ impl GpuYuvRenderer {
                         .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                     self.context.IASetInputLayout(None);
                     self.context.VSSetShader(&self.vs, None);
-                    self.context.PSSetShader(&self.ps_array, None);
+                    self.context.PSSetShader(ps_array, None);
                     self.context.PSSetConstantBuffers(
                         0,
                         Some(&[Some(self.color_cb.clone()), Some(self.array_cb.clone())]),
@@ -335,6 +386,7 @@ impl GpuYuvRenderer {
             }
             D3d11ZeroCopyInner::RingSlot { lease } => {
                 let slot = &lease.pool.slots[lease.slot_index];
+                let ps = self.select_yuv_ps(options, false);
                 unsafe {
                     if needs_clear {
                         self.context
@@ -347,7 +399,7 @@ impl GpuYuvRenderer {
                         .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                     self.context.IASetInputLayout(None);
                     self.context.VSSetShader(&self.vs, None);
-                    self.context.PSSetShader(&self.ps, None);
+                    self.context.PSSetShader(ps, None);
                     self.context
                         .PSSetConstantBuffers(0, Some(&[Some(self.color_cb.clone())]));
                     self.context
@@ -404,7 +456,10 @@ impl GpuYuvRenderer {
         Ok(())
     }
 
-    fn update_color_cb_if_changed_locked(&self, uniform: [u8; 48]) -> Result<(), YtbError> {
+    fn update_color_cb_if_changed_locked(
+        &self,
+        uniform: [u8; D3D11_COLOR_PARAMS_SIZE],
+    ) -> Result<(), YtbError> {
         let mut last = self
             .last_uniform_bytes
             .lock()
@@ -423,7 +478,11 @@ impl GpuYuvRenderer {
                     Some(&mut mapped),
                 )
                 .map_err(|e| YtbError::Render(format!("ColorParams Map 失敗: {e}")))?;
-            std::ptr::copy_nonoverlapping(uniform.as_ptr(), mapped.pData as *mut u8, 48);
+            std::ptr::copy_nonoverlapping(
+                uniform.as_ptr(),
+                mapped.pData as *mut u8,
+                D3D11_COLOR_PARAMS_SIZE,
+            );
             self.context.Unmap(&self.color_cb, 0);
         }
         *last = Some(uniform);
