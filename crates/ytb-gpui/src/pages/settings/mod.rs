@@ -127,57 +127,55 @@ impl SettingsPageState {
                 theme,
             )
         });
-        let custom_format_input = cx.new(|cx| TextInput::new(cx, "bv*[height<=1080]+ba/b", theme));
+        let custom_format_input =
+            cx.new(|cx| TextInput::new_disabled(cx, "bv*[height<=1080]+ba/b", theme));
         let wheel_delta_input = cx.new(|cx| {
-            let mut input = TextInput::new(cx, "2", theme);
-            input.set_text(form.wheel_delta.clone(), cx);
-            input
+            TextInput::new_disabled(cx, "2", theme).with_initial_text(form.wheel_delta.clone())
         });
-        let initial_speed_input = cx.new(|cx| TextInput::new(cx, "1.0", theme));
-        let initial_volume_input = cx.new(|cx| TextInput::new(cx, "100", theme));
+        let initial_speed_input = cx.new(|cx| TextInput::new_disabled(cx, "1.0", theme));
+        let initial_volume_input = cx.new(|cx| TextInput::new_disabled(cx, "100", theme));
         let pip_geometry_input = cx.new(|cx| {
-            let mut input = TextInput::new(cx, DEFAULT_PIP_GEOMETRY, theme);
-            input.set_text(form.pip_geometry.clone(), cx);
-            input
+            TextInput::new_disabled(cx, DEFAULT_PIP_GEOMETRY, theme)
+                .with_initial_text(form.pip_geometry.clone())
         });
-        let mpv_extra_args_input = cx.new(|cx| TextInput::new(cx, "--demuxer-lavf-o=...", theme));
-        let mpv_network_timeout_input = cx.new(|cx| TextInput::new(cx, "30000", theme));
+        let mpv_extra_args_input =
+            cx.new(|cx| TextInput::new_disabled(cx, "--demuxer-lavf-o=...", theme));
+        let mpv_network_timeout_input = cx.new(|cx| TextInput::new_disabled(cx, "30000", theme));
         let feed_auto_read_days_input = cx.new(|cx| {
-            let mut input = TextInput::new(cx, "0", theme);
-            input.set_text(form.feed_auto_read_days.clone(), cx);
-            input
+            TextInput::new_disabled(cx, "0", theme)
+                .with_initial_text(form.feed_auto_read_days.clone())
         });
-        let chat_font_size_input = cx.new(|cx| TextInput::new(cx, "14", theme));
-        let chat_opacity_input = cx.new(|cx| TextInput::new(cx, "1.0", theme));
+        let chat_font_size_input = cx.new(|cx| TextInput::new_disabled(cx, "14", theme));
+        let chat_opacity_input = cx.new(|cx| TextInput::new_disabled(cx, "1.0", theme));
         let ytdlp_path_input = cx.new(|cx| {
-            TextInput::new(
+            TextInput::new_disabled(
                 cx,
                 t(lang, "settings.deps.ytdlpPath.placeholder").to_string(),
                 theme,
             )
         });
         let po_token_input = cx.new(|cx| {
-            let mut input = TextInput::new(
+            TextInput::new_disabled(
                 cx,
                 t(lang, "settings.deps.poToken.placeholder").to_string(),
                 theme,
-            );
-            input.set_masked(true, cx);
-            input
+            )
+            .with_masked(true)
         });
         let youtube_api_key_input = cx.new(|cx| {
-            let mut input = TextInput::new(
+            TextInput::new_disabled(
                 cx,
                 t(lang, "settings.deps.youtubeApiKeyPlaceholder").to_string(),
                 theme,
-            );
-            input.set_masked(true, cx);
-            input
+            )
+            .with_masked(true)
         });
 
         let mgmt = SettingsMgmtState::new(theme, lang, cx);
 
-        let state = Self {
+        // 全 13 フォーム入力欄は TextInput::new_disabled で初期無効生成済みのため、
+        // ここでは cx.notify() を発生させない（GPUI-OPT-02）
+        Self {
             initialized: false,
             loading: false,
             load_req: RequestGeneration::new(),
@@ -213,10 +211,7 @@ impl SettingsPageState {
             ytdlp_path_input,
             po_token_input,
             youtube_api_key_input,
-        };
-        // 初回 DB 読込が完了するまで既定値フォームからの誤編集・誤保存を防止する
-        state.set_form_inputs_disabled(true, cx);
-        state
+        }
     }
 
     /// 進行中の YouTube Data API 接続テストを失効させ、旧キーの結果を破棄する。

@@ -101,6 +101,33 @@ impl TextInput {
         }
     }
 
+    /// 初期無効状態（`disabled = true`）で `TextInput` を生成する（構築時の不要 `cx.notify()` を回避）。
+    pub fn new_disabled(
+        cx: &mut Context<Self>,
+        placeholder: impl Into<SharedString>,
+        theme: Theme,
+    ) -> Self {
+        let mut input = Self::new(cx, placeholder, theme);
+        input.disabled = true;
+        input
+    }
+
+    /// 構築時に初期テキストを無通知で設定するビルダー。
+    pub fn with_initial_text(mut self, text: impl Into<SharedString>) -> Self {
+        let text = text.into();
+        let len = text.len();
+        self.content = text.clone();
+        self.committed_content = text;
+        self.selected_range = len..len;
+        self
+    }
+
+    /// 構築時に伏せ表示（`*` マスク）を無通知で設定するビルダー。
+    pub fn with_masked(mut self, masked: bool) -> Self {
+        self.masked = masked;
+        self
+    }
+
     pub fn text(&self) -> &str {
         self.content.as_ref()
     }

@@ -667,7 +667,6 @@ pub struct ShellView {
     watch_later_in_flight: HashSet<String>,
     live_wait_in_flight: HashSet<String>,
     shortcuts_enabled: bool,
-    shortcuts_event_seen: bool,
     shortcuts_req: u64,
     shortcut_selected: Option<ShortcutRowKey>,
     _keystroke_sub: Subscription,
@@ -709,10 +708,8 @@ pub struct ShellView {
     confirm_unsaved_req: u64,
     sponsor_show_segments_req: u64,
     navigate_on_play: bool,
-    navigate_on_play_event_seen: bool,
     navigate_on_play_req: u64,
     custom_quality_format: Option<String>,
-    custom_quality_event_seen: bool,
     custom_quality_req: u64,
     m6_bench: Option<M6BenchState>,
     ui_frame_perf: Option<UiFramePerfGuard>,
@@ -1174,7 +1171,7 @@ impl ShellView {
             })
         };
 
-        // 起動時設定の先読み（sponsor.show_segments / ui.confirm_unsaved / setup.deps_shown / db_status）
+        // 起動時設定スナップショットの先読み（SettingsCache O(1) + Db::startup_meta() 単一クエリ、GPUI-OPT-01/02）
         let sponsor_show_segments =
             setting_off_disabled(init.db.setting_get(SETTING_SHOW_SEGMENTS).ok().flatten());
         let confirm_unsaved = ui_confirm_unsaved_enabled(
@@ -1188,12 +1185,41 @@ impl ShellView {
             && !setup_deps_shown_enabled(
                 init.db.setting_get(SETTING_SETUP_DEPS_SHOWN).ok().flatten(),
             );
-        let (db_schema_version, db_error) = match init.db.schema_version() {
-            Ok(v) => (Some(v), None),
-            Err(e) => (None, Some(e.to_string())),
+        let shortcuts_enabled = crate::logic::shortcuts::shortcuts_enabled(
+            init.db
+                .setting_get(crate::logic::shortcuts::SETTING_UI_SHORTCUTS)
+                .ok()
+                .flatten()
+                .as_deref(),
+        );
+        let navigate_on_play = crate::logic::feed::player_navigate_on_play(
+            init.db
+                .setting_get(crate::logic::feed::SETTING_PLAYER_NAVIGATE_ON_PLAY)
+                .ok()
+                .flatten()
+                .as_deref(),
+        );
+        let custom_quality_format = crate::logic::format::resolve_saved_custom_quality(
+            init.db
+                .setting_get(yt::SETTING_QUALITY_CUSTOM_FORMAT)
+                .ok()
+                .flatten()
+                .as_deref(),
+            init.db
+                .setting_get(yt::SETTING_QUALITY_FORMAT)
+                .ok()
+                .flatten()
+                .as_deref(),
+        );
+        let (db_schema_version, db_error, tz_offset_minutes) = match init.db.startup_meta() {
+            Ok(meta) => (
+                Some(meta.schema_version),
+                None,
+                meta.local_tz_offset_minutes,
+            ),
+            Err(e) => (None, Some(e.to_string()), 0),
         };
         let isolated_perf = init.paths.isolated_perf;
-        let tz_offset_minutes = init.db.local_tz_offset_minutes().unwrap_or(0);
 
         // 独立ルート描画のツールチップへ起動時 UI フォントを同期する
         cx.set_global(UiFontGlobal(init.initial_ui_font));
@@ -1290,8 +1316,7 @@ impl ShellView {
             fav_in_flight: HashSet::new(),
             watch_later_in_flight: HashSet::new(),
             live_wait_in_flight: HashSet::new(),
-            shortcuts_enabled: false,
-            shortcuts_event_seen: false,
+            shortcuts_enabled,
             shortcuts_req: 0,
             shortcut_selected: None,
             _keystroke_sub,
@@ -1337,11 +1362,9 @@ impl ShellView {
             ui_lang_req: 0,
             confirm_unsaved_req: 0,
             sponsor_show_segments_req: 0,
-            navigate_on_play: true,
-            navigate_on_play_event_seen: false,
+            navigate_on_play,
             navigate_on_play_req: 0,
-            custom_quality_format: None,
-            custom_quality_event_seen: false,
+            custom_quality_format,
             custom_quality_req: 0,
             m6_bench: init_m6_bench_state(isolated_perf),
             ui_frame_perf: UiFramePerfGuard::from_env(),
@@ -1350,84 +1373,77 @@ impl ShellView {
         };
 
         for state in initial_players {
-            view.upsert_player_state(state, cx);
+            let _ = view.upsert_player_state(state, cx);
         }
 
         for item in drained_urls {
             view.handle_open_url_item(item, cx);
         }
 
-        // 起動直後にキュー・ブックマーク・ライブ待機を復元し、yt-dlp / SetupWizard を初期化する
-        view.init_queue(cx);
-        view.refresh_bookmarks(cx);
-        view.refresh_live_waits(cx);
-        view.refresh_ytdlp_status(cx);
-        view.updater_check_at_startup(cx);
+        // 起動直後にキュー・ブックマーク・ライブ待機を単一タスクで一括復元する（GPUI-OPT-02）
+        view.hydrate_startup_state(cx);
         if view.setup_open {
             window.focus(&view.setup_focus, cx);
             view.refresh_deps_status(cx);
         }
+        // yt-dlp 状態確認と自動更新チェックは初回描画完了後へ後送りする（GPUI-OPT-02）
+        {
+            let weak_for_post_frame = cx.weak_entity();
+            window.on_next_frame(move |_, cx| {
+                let _ = weak_for_post_frame.update(cx, |view, cx| {
+                    view.refresh_ytdlp_status(cx);
+                    view.updater_check_at_startup(cx);
+                });
+            });
+        }
 
-        // イベントバス購読（イベント到着時のみ起床するためアイドル起床 M5 == 0.0）
+        // イベントバス購読（初回 recv 後に try_recv で最大 64 件一括ドレインし、
+        // 1 回の this.update と末尾の 1 回 cx.notify() に集約する、GPUI-OPT-13 第 1 段）
+        const EVENT_BATCH_MAX: usize = 64;
         let mut rx = init.event_rx;
         cx.spawn_in(window, async move |this, cx| loop {
             match rx.recv().await {
-                Ok((event, payload)) => {
+                Ok(first) => {
+                    let mut batch = Vec::with_capacity(8);
+                    batch.push(first);
+                    let mut lagged_skipped: Option<u64> = None;
+                    let mut closed = false;
+                    while batch.len() < EVENT_BATCH_MAX {
+                        match rx.try_recv() {
+                            Ok(item) => batch.push(item),
+                            Err(broadcast::error::TryRecvError::Empty) => break,
+                            Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                                lagged_skipped =
+                                    Some(lagged_skipped.unwrap_or(0).saturating_add(skipped));
+                                break;
+                            }
+                            Err(broadcast::error::TryRecvError::Closed) => {
+                                closed = true;
+                                break;
+                            }
+                        }
+                    }
+                    let coalesced = events::coalesce_event_batch(batch);
                     let _ = this.update(cx, |view, cx| {
-                        view.handle_core_event(&event, payload, cx);
+                        let mut needs_notify = false;
+                        for (event, payload) in coalesced {
+                            needs_notify |= view.handle_core_event(&event, payload, cx);
+                        }
+                        if let Some(skipped) = lagged_skipped {
+                            view.resync_after_event_bus_lag(skipped, cx);
+                            needs_notify = true;
+                        }
+                        if needs_notify {
+                            cx.notify();
+                        }
                     });
+                    if closed {
+                        break;
+                    }
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    tracing::warn!(
-                        skipped,
-                        "UI イベント購読が遅延したため一部イベントをスキップしました"
-                    );
                     let _ = this.update(cx, |view, cx| {
-                        let live = view.players.list();
-                        let live_ids: HashSet<u32> =
-                            live.iter().map(|state| state.instance_id).collect();
-                        view.cards.retain(|id, _| live_ids.contains(id));
-                        view.format_overrides.retain(|id| live_ids.contains(id));
-                        view.sponsor_segments.retain(|id, _| live_ids.contains(id));
-                        view.prune_chat_panels_for_live_instances(&live, cx);
-                        view.ab_store.retain_instances(&live_ids);
-                        let q_fx = view.queue_store.retain_live_instances(&live_ids);
-                        view.apply_queue_effects(q_fx, cx);
-                        for state in live {
-                            view.upsert_player_state(state, cx);
-                        }
-                        view.refresh_resume_hint_now(cx);
-                        view.refresh_live_waits(cx);
-                        view.refresh_bookmarks(cx);
-                        view.refresh_shortcuts(cx);
-                        view.refresh_navigate_on_play(cx);
-                        view.refresh_custom_quality_format(cx);
-                        view.refresh_display_settings_after_lag(cx);
-                        view.refresh_ytdlp_status(cx);
-                        if view.active_tab == NavTab::Settings || !view.deps_list.is_empty() {
-                            view.refresh_deps_status(cx);
-                        }
-                        view.prune_shortcut_selection();
-                        let close_stale_menu = matches!(
-                            view.context_menu.target(),
-                            Some(target)
-                                if matches!(
-                                    target.source,
-                                    ContextMenuSource::RelatedPanel { instance_id }
-                                        if !view.cards.contains_key(&instance_id)
-                                )
-                        );
-                        if close_stale_menu {
-                            view.close_video_context_menu(cx);
-                        }
-                        view.close_play_dropdown_if_instance_missing(cx);
-                        view.refresh_all_open_related_video_actions(cx);
-                        if view.active_tab == NavTab::Feed {
-                            view.feed_refresh_all(cx);
-                        }
-                        if view.active_tab == NavTab::Library {
-                            view.library_refresh_all(cx);
-                        }
+                        view.resync_after_event_bus_lag(skipped, cx);
                         cx.notify();
                     });
                 }
@@ -1435,12 +1451,6 @@ impl ShellView {
             }
         })
         .detach();
-
-        // イベント購読登録後に ui.shortcuts・player.navigate_on_play を非同期初期読込する
-        // （遅延読込による settings://changed 上書き防止付き）
-        view.init_shortcuts(cx);
-        view.init_navigate_on_play(cx);
-        view.init_custom_quality_format(cx);
 
         // M6 計測時のタイムアウト安全弁（isolated_perf かつ YB_PERF_M6_ITEMS 指定時のみ）
         if let Some(m6) = &view.m6_bench {
@@ -1462,6 +1472,58 @@ impl ShellView {
         }
 
         view
+    }
+
+    /// `RecvError::Lagged` / `TryRecvError::Lagged` 遭遇時の全状態再同期ハンドラ。
+    fn resync_after_event_bus_lag(&mut self, skipped: u64, cx: &mut Context<Self>) {
+        tracing::warn!(
+            skipped,
+            "UI イベント購読が遅延したため一部イベントをスキップしました"
+        );
+        let live = self.players.list();
+        let live_ids: HashSet<u32> = live.iter().map(|state| state.instance_id).collect();
+        self.cards.retain(|id, _| live_ids.contains(id));
+        self.format_overrides.retain(|id| live_ids.contains(id));
+        self.sponsor_segments.retain(|id, _| live_ids.contains(id));
+        self.prune_chat_panels_for_live_instances(&live, cx);
+        self.ab_store.retain_instances(&live_ids);
+        let q_fx = self.queue_store.retain_live_instances(&live_ids);
+        self.apply_queue_effects(q_fx, cx);
+        for state in live {
+            let _ = self.upsert_player_state(state, cx);
+        }
+        self.refresh_resume_hint_now(cx);
+        self.refresh_live_waits(cx);
+        self.refresh_bookmarks(cx);
+        self.refresh_shortcuts(cx);
+        self.refresh_navigate_on_play(cx);
+        self.refresh_custom_quality_format(cx);
+        self.refresh_display_settings_after_lag(cx);
+        self.refresh_ytdlp_status(cx);
+        if self.active_tab == NavTab::Settings || !self.deps_list.is_empty() {
+            self.refresh_deps_status(cx);
+        }
+        self.prune_shortcut_selection();
+        let close_stale_menu = matches!(
+            self.context_menu.target(),
+            Some(target)
+                if matches!(
+                    target.source,
+                    ContextMenuSource::RelatedPanel { instance_id }
+                        if !self.cards.contains_key(&instance_id)
+                )
+        );
+        if close_stale_menu {
+            self.close_video_context_menu(cx);
+        }
+        self.close_play_dropdown_if_instance_missing(cx);
+        self.refresh_all_open_related_video_actions(cx);
+        if self.active_tab == NavTab::Feed {
+            self.feed_refresh_all(cx);
+        }
+        if self.active_tab == NavTab::Library {
+            self.library_refresh_all(cx);
+        }
     }
 
     /// `YB_PERF_UI_FRAMES=1` 有効時、ベンチマーク区切り等で UI フレーム集計を明示フラッシュする。

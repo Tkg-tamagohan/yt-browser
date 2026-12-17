@@ -51,8 +51,7 @@ impl ShellView {
                 self.ensure_visible_related_thumbnails(cx);
             } else if tab == NavTab::Feed {
                 self.feed.initialized = true;
-                self.feed_refresh_all(cx);
-                self.refresh_feed_video_actions(cx);
+                self.feed_enter_snapshot(cx);
             } else if tab == NavTab::Search {
                 self.search.session.initialized = true;
                 self.search.session.prefetch_guard.clear();
@@ -163,31 +162,6 @@ impl ShellView {
         .detach();
     }
 
-    /// 起動時に `player.navigate_on_play` を非同期読込する（既定 `true`、イベント上書き防止付き）。
-    pub(super) fn init_navigate_on_play(&mut self, cx: &mut Context<Self>) {
-        self.navigate_on_play_req = self.navigate_on_play_req.wrapping_add(1);
-        let req = self.navigate_on_play_req;
-        let db = self.db.clone();
-        let rt = self.rt_handle.clone();
-        cx.spawn(async move |this, cx| {
-            let raw = rt
-                .spawn_blocking(move || {
-                    db.setting_get(SETTING_PLAYER_NAVIGATE_ON_PLAY)
-                        .ok()
-                        .flatten()
-                })
-                .await
-                .ok()
-                .flatten();
-            let _ = this.update(cx, |view, _| {
-                if !view.navigate_on_play_event_seen && view.navigate_on_play_req == req {
-                    view.navigate_on_play = player_navigate_on_play(raw.as_deref());
-                }
-            });
-        })
-        .detach();
-    }
-
     /// DB から `player.navigate_on_play` を再読込して反映する（Lagged 再同期用）。
     pub(super) fn refresh_navigate_on_play(&mut self, cx: &mut Context<Self>) {
         self.navigate_on_play_req = self.navigate_on_play_req.wrapping_add(1);
@@ -206,32 +180,6 @@ impl ShellView {
             let _ = this.update(cx, |view, _| {
                 if view.navigate_on_play_req == req {
                     view.navigate_on_play = player_navigate_on_play(val.as_deref());
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// 起動時に `ui.shortcuts` を非同期読込する。
-    /// 読込完了前に `settings://changed` または後続の `refresh_shortcuts` が走った場合は上書きしない。
-    pub(super) fn init_shortcuts(&mut self, cx: &mut Context<Self>) {
-        self.shortcuts_req = self.shortcuts_req.wrapping_add(1);
-        let req = self.shortcuts_req;
-        let db = self.db.clone();
-        let rt = self.rt_handle.clone();
-        cx.spawn(async move |this, cx| {
-            let raw = rt
-                .spawn_blocking(move || db.setting_get(SETTING_UI_SHORTCUTS).ok().flatten())
-                .await
-                .ok()
-                .flatten();
-            let _ = this.update(cx, |view, cx| {
-                if !view.shortcuts_event_seen && view.shortcuts_req == req {
-                    view.shortcuts_enabled = shortcuts_enabled(raw.as_deref());
-                    if !view.shortcuts_enabled {
-                        view.shortcut_selected = None;
-                    }
-                    cx.notify();
                 }
             });
         })
@@ -262,44 +210,6 @@ impl ShellView {
                     view.shortcut_selected = None;
                 }
                 cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// 起動時に `quality.custom_format`（未設定時は `quality.format` のプリセット外値）を非同期読込する
-    /// （イベント上書き防止付き）。
-    pub(super) fn init_custom_quality_format(&mut self, cx: &mut Context<Self>) {
-        self.custom_quality_req = self.custom_quality_req.wrapping_add(1);
-        let req = self.custom_quality_req;
-        let db = self.db.clone();
-        let rt = self.rt_handle.clone();
-        cx.spawn(async move |this, cx| {
-            let res = rt
-                .spawn_blocking(move || {
-                    let custom_raw = db
-                        .setting_get(ytb_core::yt::SETTING_QUALITY_CUSTOM_FORMAT)
-                        .ok()
-                        .flatten();
-                    let fmt_raw = db
-                        .setting_get(ytb_core::yt::SETTING_QUALITY_FORMAT)
-                        .ok()
-                        .flatten();
-                    (custom_raw, fmt_raw)
-                })
-                .await
-                .ok();
-            let Some((custom_raw, fmt_raw)) = res else {
-                return;
-            };
-            let _ = this.update(cx, |view, cx| {
-                if !view.custom_quality_event_seen && view.custom_quality_req == req {
-                    view.custom_quality_format = crate::logic::format::resolve_saved_custom_quality(
-                        custom_raw.as_deref(),
-                        fmt_raw.as_deref(),
-                    );
-                    cx.notify();
-                }
             });
         })
         .detach();

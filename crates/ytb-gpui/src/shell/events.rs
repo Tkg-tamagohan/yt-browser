@@ -1,5 +1,6 @@
 //! コアイベント処理（`handle_core_event`）および deep link 処理（`handle_open_url_item`）。
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui::{Context, SharedString};
@@ -32,28 +33,82 @@ use super::{
     SponsorSegmentsEvent, SponsorSkippedEvent,
 };
 
+/// イベントバッチの `player://state` 連続更新を順序厳守で畳み込む（`GPUI-OPT-13 第 1 段`）。
+///
+/// 同一 `instanceId` かつ同一 `videoId` であり、間に当該 `instanceId` の境界イベント
+/// （`player://ended`・`player://closed`・`player://restarted`・`sponsor://segments`・
+/// `sponsor://skipped`・`chat://open_panel` 等）やグローバル/未知イベントを一切跨がない
+/// 連続更新のみ最新ペイロードへ畳み込む。
+pub(super) fn coalesce_event_batch(
+    batch: Vec<(String, serde_json::Value)>,
+) -> Vec<(String, serde_json::Value)> {
+    if batch.len() <= 1 {
+        return batch;
+    }
+    let mut out: Vec<(String, serde_json::Value)> = Vec::with_capacity(batch.len());
+    // instance_id -> (out 内インデックス, video_id)
+    let mut active_state_slots: HashMap<u64, (usize, String)> = HashMap::new();
+
+    for (event, payload) in batch {
+        if event == "player://state" {
+            let inst = payload.get("instanceId").and_then(|v| v.as_u64());
+            let vid = payload.get("videoId").and_then(|v| v.as_str());
+            if let (Some(inst_id), Some(video_id)) = (inst, vid) {
+                if let Some((slot_idx, prev_vid)) = active_state_slots.get(&inst_id) {
+                    if prev_vid == video_id {
+                        out[*slot_idx] = (event, payload);
+                        continue;
+                    }
+                }
+                let idx = out.len();
+                let video_id_owned = video_id.to_string();
+                out.push((event, payload));
+                active_state_slots.insert(inst_id, (idx, video_id_owned));
+                continue;
+            }
+            // 不正ペイロードは畳み込まず境界扱いとする
+            active_state_slots.clear();
+            out.push((event, payload));
+            continue;
+        }
+
+        // インスタンス固有の境界イベントは対象インスタンスの畳み込みスロットを無効化する。
+        // インスタンスを特定できないイベント・グローバルイベントは全スロットを無効化する。
+        if let Some(inst_id) = payload.get("instanceId").and_then(|v| v.as_u64()) {
+            active_state_slots.remove(&inst_id);
+        } else {
+            active_state_slots.clear();
+        }
+        out.push((event, payload));
+    }
+
+    out
+}
+
 impl ShellView {
     // =========================================================================
     // コアイベント処理
     // =========================================================================
 
+    /// 単一コアイベントを反映し、`ShellView::cx.notify()` が必要なら `true` を返す。
     pub(super) fn handle_core_event(
         &mut self,
         event: &str,
         payload: serde_json::Value,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         match event {
             "app://open_url" => {
                 if let Ok(item) = serde_json::from_value::<OpenUrlItem>(payload) {
                     self.handle_open_url_item(item, cx);
                 }
+                false
             }
             "player://state" => {
                 if let Ok(state) = serde_json::from_value::<PlayerState>(payload) {
-                    self.upsert_player_state(state, cx);
-                    cx.notify();
+                    return self.upsert_player_state(state, cx);
                 }
+                false
             }
             "player://ended" => {
                 if let Ok(ev) = serde_json::from_value::<PlayerEnded>(payload) {
@@ -109,8 +164,9 @@ impl ShellView {
                         self.close_play_dropdown_for_instance(ev.instance_id, cx);
                     }
                     self.refresh_resume_hint_now(cx);
-                    cx.notify();
+                    return true;
                 }
+                false
             }
             "player://closed" => {
                 if let Ok(ev) = serde_json::from_value::<PlayerIdEvent>(payload) {
@@ -126,8 +182,9 @@ impl ShellView {
                     self.close_play_dropdown_on_card_removed(ev.instance_id, cx);
                     self.prune_shortcut_selection();
                     self.refresh_resume_hint_now(cx);
-                    cx.notify();
+                    return true;
                 }
+                false
             }
             "player://restarted" => {
                 if let Ok(ev) = serde_json::from_value::<PlayerRestartedEvent>(payload) {
@@ -145,13 +202,16 @@ impl ShellView {
                     };
                     self.push_toast(msg, ToastKind::Warn, cx);
                 }
+                false
             }
             "livewait://changed" => {
                 self.refresh_live_waits(cx);
+                false
             }
             "library://playlists_changed" => {
                 let changed = serde_json::from_value::<ytb_core::model::Playlist>(payload).ok();
                 self.on_library_playlists_changed_event(changed, cx);
+                false
             }
             "feed://new_items" => {
                 if self.active_tab == NavTab::Feed {
@@ -165,6 +225,7 @@ impl ShellView {
                         self.feed_load_items(cx);
                     }
                 }
+                false
             }
             "feed://status" => {
                 if self.active_tab == NavTab::Feed {
@@ -181,17 +242,20 @@ impl ShellView {
                         );
                     }
                 }
+                false
             }
             "feed://kind_updated" => {
                 if self.active_tab == NavTab::Feed {
                     self.feed_load_items(cx);
                 }
+                false
             }
             "feed://read_updated" => {
                 if self.active_tab == NavTab::Feed {
                     let _ = serde_json::from_value::<FeedReadUpdated>(payload);
                     self.feed_load_items(cx);
                 }
+                false
             }
             "livewait://status" => {
                 if let Ok(ev) = serde_json::from_value::<LiveWaitStatus>(payload) {
@@ -203,6 +267,7 @@ impl ShellView {
                     let msg = format_wait_status_toast(self.lang, &ev.message);
                     self.push_toast(msg, kind, cx);
                 }
+                false
             }
             "sponsor://segments" => {
                 if let Ok(ev) = serde_json::from_value::<SponsorSegmentsEvent>(payload) {
@@ -217,6 +282,7 @@ impl ShellView {
                         }
                     }
                 }
+                false
             }
             "sponsor://skipped" => {
                 if let Ok(ev) = serde_json::from_value::<SponsorSkippedEvent>(payload) {
@@ -232,26 +298,31 @@ impl ShellView {
                         cx,
                     );
                 }
+                false
             }
             "chat://message" => {
                 if let Ok(evs) = serde_json::from_value::<Vec<ChatEvent>>(payload) {
                     self.handle_chat_messages(evs, cx);
                 }
+                false
             }
             "chat://status" => {
                 if let Ok(st) = serde_json::from_value::<ChatStatus>(payload) {
                     self.handle_chat_status(st, cx);
                 }
+                false
             }
             "chat://reset" => {
                 if let Ok(rst) = serde_json::from_value::<ChatReset>(payload) {
                     self.handle_chat_reset(rst, cx);
                 }
+                false
             }
             "chat://open_panel" => {
                 if let Ok(ev) = serde_json::from_value::<ChatOpenPanelEvent>(payload) {
                     self.handle_chat_open_panel(ev.instance_id, ev.video_id, cx);
                 }
+                false
             }
             "settings://changed" => {
                 if let Ok(ev) = serde_json::from_value::<SettingChanged>(payload) {
@@ -260,15 +331,13 @@ impl ShellView {
                             self.sponsor_show_segments_req.wrapping_add(1);
                         self.apply_sponsor_show_segments(setting_off_disabled(Some(ev.value)), cx);
                     } else if ev.key == SETTING_UI_SHORTCUTS {
-                        self.shortcuts_event_seen = true;
                         self.shortcuts_req = self.shortcuts_req.wrapping_add(1);
                         self.shortcuts_enabled = shortcuts_enabled(Some(&ev.value));
                         if !self.shortcuts_enabled {
                             self.shortcut_selected = None;
                         }
-                        cx.notify();
+                        return true;
                     } else if ev.key == SETTING_PLAYER_NAVIGATE_ON_PLAY {
-                        self.navigate_on_play_event_seen = true;
                         self.navigate_on_play_req = self.navigate_on_play_req.wrapping_add(1);
                         self.navigate_on_play = player_navigate_on_play(Some(&ev.value));
                     } else if ev.key == SETTING_UI_THEME {
@@ -286,31 +355,30 @@ impl ShellView {
                     } else if ev.key == SETTING_UI_CONFIRM_UNSAVED {
                         self.confirm_unsaved_req = self.confirm_unsaved_req.wrapping_add(1);
                         self.confirm_unsaved = ui_confirm_unsaved_enabled(Some(&ev.value));
-                        cx.notify();
+                        return true;
                     } else if ev.key == ytb_core::yt::SETTING_QUALITY_CUSTOM_FORMAT {
-                        self.custom_quality_event_seen = true;
                         self.custom_quality_req = self.custom_quality_req.wrapping_add(1);
                         let trimmed = ev.value.trim();
                         self.custom_quality_format =
                             (!trimmed.is_empty()).then(|| trimmed.to_string());
-                        cx.notify();
+                        return true;
                     } else if ev.key == ytb_core::yt::SETTING_QUALITY_FORMAT {
                         if let Some(cf) = crate::logic::format::resolve_saved_custom_quality(
                             None,
                             Some(&ev.value),
                         ) {
-                            self.custom_quality_event_seen = true;
                             self.custom_quality_req = self.custom_quality_req.wrapping_add(1);
                             self.custom_quality_format = Some(cf);
-                            cx.notify();
+                            return true;
                         }
                     } else if ev.key == ytb_core::yt::SETTING_YTDLP_PATH {
                         self.refresh_deps_status(cx);
                         self.refresh_ytdlp_status(cx);
                     }
                 }
+                false
             }
-            _ => {}
+            _ => false,
         }
     }
 
@@ -438,5 +506,116 @@ impl ShellView {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::coalesce_event_batch;
+
+    fn state_ev(instance_id: u32, video_id: &str, position: f64) -> (String, serde_json::Value) {
+        (
+            "player://state".to_string(),
+            json!({
+                "instanceId": instance_id,
+                "videoId": video_id,
+                "position": position,
+            }),
+        )
+    }
+
+    /// GPUI-OPT-13: 同一インスタンス・同一動画の連続 `player://state` は畳み込まれ、
+    /// 別インスタンスの `player://state` が挟まっても独立して畳み込まれること。
+    #[test]
+    fn gpui_opt_13_coalesces_same_instance_same_video_across_other_instances() {
+        let batch = vec![
+            state_ev(1, "vidA", 1.0),
+            state_ev(2, "vidB", 5.0),
+            state_ev(1, "vidA", 1.25),
+            state_ev(2, "vidB", 5.5),
+            state_ev(1, "vidA", 1.5),
+        ];
+        let out = coalesce_event_batch(batch);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].1["instanceId"], 1);
+        assert_eq!(out[0].1["position"], 1.5);
+        assert_eq!(out[1].1["instanceId"], 2);
+        assert_eq!(out[1].1["position"], 5.5);
+    }
+
+    /// GPUI-OPT-13: `videoId` 遷移および境界イベント（`player://ended` / `player://closed` /
+    /// `sponsor://segments` / `settings://changed`）を跨ぐ `player://state` は絶対に畳み込まないこと。
+    #[test]
+    fn gpui_opt_13_does_not_coalesce_across_video_change_or_boundary_events() {
+        // 1) videoId 切替は別エントリとして保持
+        let switch_batch = vec![
+            state_ev(1, "vidA", 10.0),
+            state_ev(1, "vidA", 10.25),
+            state_ev(1, "vidB", 0.0),
+            state_ev(1, "vidB", 0.25),
+        ];
+        let out = coalesce_event_batch(switch_batch);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].1["videoId"], "vidA");
+        assert_eq!(out[0].1["position"], 10.25);
+        assert_eq!(out[1].1["videoId"], "vidB");
+        assert_eq!(out[1].1["position"], 0.25);
+
+        // 2) player://ended を跨ぐ同一動画の state は畳み込まない
+        let ended_batch = vec![
+            state_ev(1, "vidA", 99.0),
+            (
+                "player://ended".to_string(),
+                json!({ "instanceId": 1, "videoId": "vidA", "closed": false }),
+            ),
+            state_ev(1, "vidA", 0.0),
+        ];
+        let out = coalesce_event_batch(ended_batch);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].0, "player://state");
+        assert_eq!(out[1].0, "player://ended");
+        assert_eq!(out[2].0, "player://state");
+
+        // 3) player://closed を跨ぐ場合も畳み込まない
+        let closed_batch = vec![
+            state_ev(1, "vidA", 12.0),
+            ("player://closed".to_string(), json!({ "instanceId": 1 })),
+            state_ev(1, "vidA", 0.0),
+        ];
+        assert_eq!(coalesce_event_batch(closed_batch).len(), 3);
+
+        // 4) sponsor://segments を跨ぐ場合も畳み込まない（他インスタンスには影響しない）
+        let sponsor_batch = vec![
+            state_ev(1, "vidA", 1.0),
+            state_ev(2, "vidB", 2.0),
+            (
+                "sponsor://segments".to_string(),
+                json!({ "instanceId": 1, "videoId": "vidA", "segments": [] }),
+            ),
+            state_ev(1, "vidA", 1.5),
+            state_ev(2, "vidB", 2.5),
+        ];
+        let out = coalesce_event_batch(sponsor_batch);
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0].1["instanceId"], 1);
+        assert_eq!(out[0].1["position"], 1.0);
+        assert_eq!(out[1].1["instanceId"], 2);
+        assert_eq!(out[1].1["position"], 2.5);
+        assert_eq!(out[2].0, "sponsor://segments");
+        assert_eq!(out[3].1["instanceId"], 1);
+        assert_eq!(out[3].1["position"], 1.5);
+
+        // 5) グローバルイベント（settings://changed 等）を跨ぐ場合は全インスタンスで畳み込まない
+        let global_batch = vec![
+            state_ev(1, "vidA", 1.0),
+            (
+                "settings://changed".to_string(),
+                json!({ "key": "sponsor.show_segments", "value": "false" }),
+            ),
+            state_ev(1, "vidA", 1.5),
+        ];
+        assert_eq!(coalesce_event_batch(global_batch).len(), 3);
     }
 }

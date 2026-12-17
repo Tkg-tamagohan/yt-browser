@@ -3,7 +3,8 @@
 //! regex は RegexSet に束ねて評価する。フィルタ変更のたびに `rebuild` で
 //! 全件作り直す（件数は少数前提。増分更新はしない）。
 
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 use aho_corasick::AhoCorasick;
 use regex::RegexSet;
@@ -366,6 +367,22 @@ pub struct NgMatcher {
     /// `refresh` の直列化用。一覧取得から差し替えまでを 1 つの
     /// 排他区間にし、並行する更新で古いマッチャが後勝ちするのを防ぐ。
     refresh_lock: Mutex<()>,
+    /// 初回非同期 `refresh()` 完了済みを高速判定するフラグ（Acquire/Release）。
+    ready_flag: AtomicBool,
+    /// 初回非同期 `refresh()` 完了まで `get()` を待機させるバリア。
+    init_ready: (Mutex<bool>, Condvar),
+}
+
+/// 初回非同期 `ng.refresh()` の完了バリアを確実に解放する RAII ガード。
+/// 初期化タスクがエラー・パニック・キャンセルで終了しても `get()` が永久待機しないことを保証する。
+pub struct NgInitGuard {
+    ng: Arc<NgMatcher>,
+}
+
+impl Drop for NgInitGuard {
+    fn drop(&mut self) {
+        self.ng.mark_ready();
+    }
 }
 
 impl NgMatcher {
@@ -375,6 +392,47 @@ impl NgMatcher {
             events,
             current: Mutex::new(Arc::new(Matcher::empty())),
             refresh_lock: Mutex::new(()),
+            ready_flag: AtomicBool::new(true),
+            init_ready: (Mutex::new(true), Condvar::new()),
+        }
+    }
+
+    /// 初回 `refresh()` をバックグラウンドで実行するための `NgMatcher` と RAII 完了ガードを生成する。
+    /// `refresh()` 完了（またはガード解放）前に `get()` が呼ばれた場合は完了まで待機し、
+    /// 起動直後の `deep_link` や `/feed` で NG ルール未適用表示が起きることを防ぐ。
+    pub fn new_for_async_refresh(db: Db, events: Arc<dyn EventSink>) -> (Arc<Self>, NgInitGuard) {
+        let ng = Arc::new(Self {
+            db,
+            events,
+            current: Mutex::new(Arc::new(Matcher::empty())),
+            refresh_lock: Mutex::new(()),
+            ready_flag: AtomicBool::new(false),
+            init_ready: (Mutex::new(false), Condvar::new()),
+        });
+        let guard = NgInitGuard {
+            ng: Arc::clone(&ng),
+        };
+        (ng, guard)
+    }
+
+    fn mark_ready(&self) {
+        let (ready_lock, cvar) = &self.init_ready;
+        let mut ready = lock(ready_lock);
+        if !*ready {
+            *ready = true;
+            self.ready_flag.store(true, Ordering::Release);
+            cvar.notify_all();
+        }
+    }
+
+    fn wait_until_ready(&self) {
+        let (ready_lock, cvar) = &self.init_ready;
+        let mut ready = lock(ready_lock);
+        while !*ready {
+            ready = match cvar.wait(ready) {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
         }
     }
 
@@ -401,6 +459,7 @@ impl NgMatcher {
             );
         }
         *lock(&self.current) = Arc::new(m);
+        self.mark_ready();
         Ok(())
     }
 
@@ -408,6 +467,9 @@ impl NgMatcher {
     /// フィード・検索・関連動画の表示側フィルタ（動画系 target）と
     /// チャット表示フィルタ（chat_text / chat_author）の双方に使う。
     pub fn get(&self) -> Arc<Matcher> {
+        if !self.ready_flag.load(Ordering::Acquire) {
+            self.wait_until_ready();
+        }
         lock(&self.current).clone()
     }
 }
@@ -627,5 +689,70 @@ mod tests {
         assert!(m2.is_blocked("chat_text", "ng word"));
         assert!(!m2.is_blocked("unknown_target", "ng word"));
         assert!(!m2.is_highlighted("unknown_target", "ng word"));
+    }
+
+    /// GPUI-OPT-01: `new_for_async_refresh` で生成した `NgMatcher` は初回 `refresh()` 完了まで
+    /// `get()` をブロックし、起動直後の評価で NG ルール未適用表示が起きないことを検証する。
+    #[test]
+    fn async_refresh_barrier_blocks_get_until_refresh_applies_rules() {
+        use crate::ports::NoopEventSink;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let db = Db::connect_in_memory().expect("in-memory db");
+        db.filter_add("video_title", "literal", "NG_STARTUP_WORD")
+            .expect("add filter");
+        let (ng, guard) = NgMatcher::new_for_async_refresh(db, Arc::new(NoopEventSink));
+
+        let (tx, rx) = mpsc::channel();
+        let ng_reader = Arc::clone(&ng);
+        let reader_thread = std::thread::spawn(move || {
+            let matcher = ng_reader.get();
+            let blocked = matcher.is_blocked("video_title", "hello NG_STARTUP_WORD world");
+            let _ = tx.send(blocked);
+        });
+
+        // refresh 完了前は get() がまだ戻らないこと
+        assert!(
+            rx.recv_timeout(Duration::from_millis(40)).is_err(),
+            "get() must block until initial refresh completes"
+        );
+
+        // バックグラウンド refresh 完了後に NG ルールが適用された状態で返ること
+        {
+            let _guard = guard;
+            ng.refresh().expect("refresh");
+        }
+        let blocked = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reader must unblock after refresh");
+        assert!(blocked, "initial NG rule must be applied on first get()");
+        reader_thread.join().expect("reader thread join");
+    }
+
+    /// GPUI-OPT-01: 初期化タスクが `refresh()` 完了前に `NgInitGuard` を解放しても
+    /// デッドロックせず待機スレッドが起床することを検証する。
+    #[test]
+    fn async_refresh_guard_drop_unblocks_waiters_without_deadlock() {
+        use crate::ports::NoopEventSink;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let db = Db::connect_in_memory().expect("in-memory db");
+        let (ng, guard) = NgMatcher::new_for_async_refresh(db, Arc::new(NoopEventSink));
+
+        let (tx, rx) = mpsc::channel();
+        let ng_reader = Arc::clone(&ng);
+        let reader_thread = std::thread::spawn(move || {
+            let matcher = ng_reader.get();
+            let _ = tx.send(matcher.is_empty());
+        });
+
+        drop(guard);
+        let is_empty = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reader must unblock when guard drops");
+        assert!(is_empty);
+        reader_thread.join().expect("reader thread join");
     }
 }
