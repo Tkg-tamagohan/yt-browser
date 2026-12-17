@@ -561,8 +561,10 @@ impl ShellView {
                 "ytb-search-virtual-list-scrollbar",
                 list_source,
                 self.search.list_scrollbar.clone(),
+                self.search.list_pane.clone(),
                 self.theme,
                 Some(self.autoscroll_bind(ScrollTargetKey::SearchList, cx)),
+                cx,
             );
             Some(wrapped.into_any_element())
         } else {

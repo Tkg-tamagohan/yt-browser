@@ -4,6 +4,7 @@ use super::*;
 use crate::model::{
     HistoryChannelStat, HistoryCursor, HistoryDayStat, HistoryPage, HistoryStats, WatchHistory,
 };
+use std::collections::{BTreeMap, HashMap};
 
 /// `watch_history` の保持上限（仕様決定 AV）。
 /// 超過分は起動時剪定で最古から消す。一覧表示の limit とは別枠。
@@ -264,70 +265,116 @@ impl Db {
     /// - 日別は `last_watched_at` の `date()`。履歴の日時は
     ///   `datetime('now')`（UTC）で保存されるため UTC 基準の暦日とする。
     pub fn history_stats(&self) -> Result<HistoryStats, DbError> {
-        // 行ごとの視聴量見積もりを共通表現にして 3 つの集計で共有する
-        macro_rules! sec_expr {
-            () => {
-                "CASE WHEN completed <> 0 THEN COALESCE(duration_sec, position_sec) \
-                      ELSE position_sec END"
-            };
-        }
-        const TOTAL_SQL: &str = concat!(
-            "SELECT COALESCE(SUM(",
-            sec_expr!(),
-            "), 0), COUNT(*) FROM watch_history"
-        );
-        const BY_CHANNEL_SQL: &str = concat!(
-            "SELECT NULLIF(channel_id, '') AS cid,
-                    CASE WHEN NULLIF(channel_id, '') IS NULL THEN NULL
-                         ELSE MAX(NULLIF(channel_title, '')) END,
-                    SUM(",
-            sec_expr!(),
-            "), COUNT(*)
-             FROM watch_history
-             GROUP BY cid
-             ORDER BY SUM(",
-            sec_expr!(),
-            ") DESC, cid
-             LIMIT ?1"
-        );
-        const BY_DAY_SQL: &str = concat!(
-            "SELECT date(last_watched_at), SUM(",
-            sec_expr!(),
-            "), COUNT(*)
-             FROM watch_history
-             GROUP BY date(last_watched_at)
-             ORDER BY date(last_watched_at) DESC"
-        );
+        const STATS_SQL: &str = "SELECT NULLIF(channel_id, ''),
+                    NULLIF(channel_title, ''),
+                    date(last_watched_at),
+                    CASE WHEN completed <> 0 THEN COALESCE(duration_sec, position_sec)
+                         ELSE position_sec END
+             FROM watch_history";
         self.with_read_tx(|conn| {
-            let (total_sec, entry_count) = {
-                let mut stmt = conn.prepare_cached(TOTAL_SQL)?;
-                stmt.query_row([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?
-            };
-            let mut by_channel = Vec::new();
-            {
-                let mut stmt = conn.prepare_cached(BY_CHANNEL_SQL)?;
-                let mut rows = stmt.query([HISTORY_STATS_MAX_CHANNELS])?;
-                while let Some(row) = rows.next()? {
-                    by_channel.push(HistoryChannelStat {
-                        channel_id: row.get(0)?,
-                        channel_title: row.get(1)?,
-                        total_sec: row.get(2)?,
-                        entry_count: row.get(3)?,
-                    });
+            let mut stmt = conn.prepare_cached(STATS_SQL)?;
+            let mut rows = stmt.query([])?;
+            let mut total_sec: i64 = 0;
+            let mut entry_count: i64 = 0;
+            let mut null_channel: Option<(i64, i64)> = None;
+            let mut by_channel_map: HashMap<String, (Option<String>, i64, i64)> = HashMap::new();
+            let mut by_day_map: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+
+            while let Some(row) = rows.next()? {
+                let cid = row.get_ref(0)?.as_str_or_null().map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?;
+                let ctitle = row.get_ref(1)?.as_str_or_null().map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        1,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?;
+                let day = row.get_ref(2)?.as_str().map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        2,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?;
+                let sec: i64 = row.get(3)?;
+
+                total_sec += sec;
+                entry_count += 1;
+
+                if let Some(cid_str) = cid {
+                    if let Some((title_opt, c_sec, c_cnt)) = by_channel_map.get_mut(cid_str) {
+                        *c_sec += sec;
+                        *c_cnt += 1;
+                        if let Some(t) = ctitle {
+                            match title_opt {
+                                Some(cur) if t > cur.as_str() => {
+                                    cur.clear();
+                                    cur.push_str(t);
+                                }
+                                None => *title_opt = Some(t.to_string()),
+                                _ => {}
+                            }
+                        }
+                    } else {
+                        by_channel_map
+                            .insert(cid_str.to_string(), (ctitle.map(str::to_string), sec, 1));
+                    }
+                } else {
+                    // channel_id が空/NULL の行は 1 グループへ合算し channel_title は常に None
+                    let (n_sec, n_cnt) = null_channel.get_or_insert((0, 0));
+                    *n_sec += sec;
+                    *n_cnt += 1;
+                }
+
+                if let Some((d_sec, d_cnt)) = by_day_map.get_mut(day) {
+                    *d_sec += sec;
+                    *d_cnt += 1;
+                } else {
+                    by_day_map.insert(day.to_string(), (sec, 1));
                 }
             }
-            let mut by_day = Vec::new();
-            {
-                let mut stmt = conn.prepare_cached(BY_DAY_SQL)?;
-                let mut rows = stmt.query([])?;
-                while let Some(row) = rows.next()? {
-                    by_day.push(HistoryDayStat {
-                        day: row.get(0)?,
-                        total_sec: row.get(1)?,
-                        entry_count: row.get(2)?,
-                    });
-                }
+
+            let mut by_channel: Vec<HistoryChannelStat> = by_channel_map
+                .into_iter()
+                .map(|(cid, (title, c_sec, c_cnt))| HistoryChannelStat {
+                    channel_id: Some(cid),
+                    channel_title: title,
+                    total_sec: c_sec,
+                    entry_count: c_cnt,
+                })
+                .collect();
+            if let Some((n_sec, n_cnt)) = null_channel {
+                by_channel.push(HistoryChannelStat {
+                    channel_id: None,
+                    channel_title: None,
+                    total_sec: n_sec,
+                    entry_count: n_cnt,
+                });
             }
+            // SQLite ORDER BY SUM DESC, cid ASC（NULL 先頭）と完全一致させる
+            by_channel.sort_by(|a, b| {
+                b.total_sec
+                    .cmp(&a.total_sec)
+                    .then_with(|| a.channel_id.cmp(&b.channel_id))
+            });
+            by_channel.truncate(HISTORY_STATS_MAX_CHANNELS as usize);
+
+            let by_day = by_day_map
+                .into_iter()
+                .rev()
+                .map(|(day, (d_sec, d_cnt))| HistoryDayStat {
+                    day,
+                    total_sec: d_sec,
+                    entry_count: d_cnt,
+                })
+                .collect();
+
             Ok(HistoryStats {
                 total_sec,
                 entry_count,

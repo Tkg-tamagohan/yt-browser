@@ -1,19 +1,25 @@
 ﻿<#
 .SYNOPSIS
-ローカル端末特化（-C target-cpu=native + release-local + 任意 PGO）で
-ytb-gpui（yt-browser）と ytb-player をビルドする補助スクリプト。
+ローカル端末特化（-C target-cpu=native + release-local + 任意 PGO）または汎用 x86-64
+（-GenericCpu + -Profile release）で ytb-gpui（yt-browser）と ytb-player をビルドする補助スクリプト。
 
 .DESCRIPTION
-公開リリース・CI 用の [profile.release]（汎用 x86-64・M1 20 MiB 制約）を変更せず、
-ローカル実機向けに opt-level=3 / lto="fat" / -C target-cpu=native で最適化する。
+既定では公開リリース・CI 用の [profile.release]（汎用 x86-64・M1 20 MiB 制約）を変更せず、
+ローカル実機向けに opt-level=3 / lto="fat" / -C target-cpu=native（[profile.release-local]）で最適化する。
+-GenericCpu を指定すると -C target-cpu=native を付与せず汎用 x86-64 向けとし、
+-Profile release と組み合わせてローカル汎用 PGO（yt-browser / ytb-player 両方の .profraw を収集）
+の実験・効果計測にも利用できる。
 -PgoDataDir を指定すると PGO（-C profile-use）を有効化し、
--PgoGenerate を指定すると計測用バイナリ（-C profile-generate）を出力する。
+-PgoGenerate を指定すると計測用バイナリ（-C profile-generate）を出力する（既存 .profraw は掃討）。
 #>
 
 [CmdletBinding()]
 param(
     [switch]$PgoGenerate,
     [string]$PgoDataDir = "",
+    [switch]$GenericCpu,
+    [ValidateSet("release-local", "release")]
+    [string]$Profile = "release-local",
     [string]$FfmpegDir = "",
     [string]$LibclangPath = ""
 )
@@ -77,10 +83,15 @@ try {
         }
     }
 
-    $flags = @("-C", "target-cpu=native")
+    $flags = @()
+    if (-not $GenericCpu) {
+        $flags += @("-C", "target-cpu=native")
+    }
     if ($PgoGenerate) {
         $genDir = if ($PgoDataDir) { $PgoDataDir } else { Join-Path $RepoRoot "target\pgo-data" }
         New-Item -ItemType Directory -Force $genDir | Out-Null
+        $genDir = (Resolve-Path $genDir).Path
+        Get-ChildItem -Path $genDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -eq ".profraw" -or $_.Name -eq "merged.profdata" } | Remove-Item -Force -ErrorAction SilentlyContinue
         $flags += @("-C", "profile-generate=$genDir")
         Write-Host "[build_local_native] PGO generate mode: $genDir"
     } elseif ($PgoDataDir) {
@@ -108,17 +119,22 @@ try {
 
     # パスに空白が含まれても破損しないよう CARGO_ENCODED_RUSTFLAGS（0x1f 区切り）を使用する。
     Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
-    $env:CARGO_ENCODED_RUSTFLAGS = ($flags -join [char]0x1f)
-    Write-Host "[build_local_native] CARGO_ENCODED_RUSTFLAGS=$($flags -join ' ')"
+    if ($flags.Count -gt 0) {
+        $env:CARGO_ENCODED_RUSTFLAGS = ($flags -join [char]0x1f)
+        Write-Host "[build_local_native] CARGO_ENCODED_RUSTFLAGS=$($flags -join ' ')"
+    } else {
+        Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
+        Write-Host "[build_local_native] CARGO_ENCODED_RUSTFLAGS=(unset; generic CPU)"
+    }
 
-    & cargo build --profile release-local --locked -p ytb-player -p ytb-gpui
+    & cargo build --profile $Profile --locked -p ytb-player -p ytb-gpui
     if ($LASTEXITCODE -ne 0) {
-        throw "cargo build --profile release-local が終了コード $LASTEXITCODE で失敗しました。"
+        throw "cargo build --profile $Profile が終了コード $LASTEXITCODE で失敗しました。"
     }
 
     Write-Host "[build_local_native] ビルド完了:"
-    Write-Host "  target\release-local\yt-browser.exe"
-    Write-Host "  target\release-local\ytb-player.exe"
+    Write-Host "  target\$Profile\yt-browser.exe"
+    Write-Host "  target\$Profile\ytb-player.exe"
 } finally {
     foreach ($key in $savedEnv.Keys) {
         if ($null -eq $savedEnv[$key]) {

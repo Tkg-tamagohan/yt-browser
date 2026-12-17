@@ -69,7 +69,7 @@ fn subscribe_ch(db: &Db, channel_id: &str, entries: &[NewVideo<'_>]) -> IngestOu
 
 struct PlanProbe<'a> {
     category_id: Option<i64>,
-    days: Option<i64>,
+    days: Option<&'a str>,
     kind: Option<&'a str>,
     show_shorts: i64,
     cur_pub: Option<&'a str>,
@@ -136,6 +136,14 @@ fn assert_query_plan_uses_index(
             .any(|d| expected_indexes.iter().any(|idx| d.contains(idx))),
         "{label} で期待索引 {expected_indexes:?} が未使用: {joined}"
     );
+    if probe.days.is_some() {
+        assert!(
+            details
+                .iter()
+                .any(|d| d.contains("SEARCH v USING INDEX") && d.contains("published_at>?")),
+            "{label} で days レンジ走査 (published_at>?) が未使用: {joined}"
+        );
+    }
 }
 
 /// P2A-02: `Db::wait_lock_release_briefly` がロック未保持時は即時 true、

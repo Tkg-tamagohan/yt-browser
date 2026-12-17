@@ -178,12 +178,13 @@ pub async fn feed_backfill(
 ) -> Result<BackfillOutcome, WorkflowError> {
     let channel_id = channel_id.trim().to_string();
     let cid_init = channel_id.clone();
-    let (ch, (videos_pos, streams_pos, shorts_pos)) = run_db(db, move |db| {
+    let (ch, (videos_pos, streams_pos, shorts_pos), po_token) = run_db(db, move |db| {
         let ch = db
             .channel_get(&cid_init)?
             .ok_or_else(|| WorkflowError::invalid_input("購読していないチャンネルです"))?;
         let positions = db.channel_backfill_positions(&cid_init)?;
-        Ok((ch, positions))
+        let po_token = yt::po_token_setting(db);
+        Ok((ch, positions, po_token))
     })
     .await?;
 
@@ -200,51 +201,35 @@ pub async fn feed_backfill(
         format!("{} の過去動画を取得しています", ch.title),
     );
 
-    let mut inserted = 0usize;
-    let mut errors = Vec::new();
-    let mut unsubscribed = false;
-    for (i, (tab, kind)) in BACKFILL_TABS.iter().enumerate() {
+    let fetch_tab = |i: usize| {
         let pos = positions[i];
-        if pos >= max_pos {
-            continue;
+        let (tab, kind) = BACKFILL_TABS[i];
+        let path = path.clone();
+        let channel_id = channel_id.clone();
+        let po_token = po_token.clone();
+        async move {
+            if pos >= max_pos {
+                return None;
+            }
+            let start = pos.saturating_add(1).min(max_pos) as u32;
+            let end = pos.saturating_add(i64::from(BACKFILL_BATCH)).min(max_pos) as u32;
+            let res =
+                yt::channel_tab_entries(&path, &channel_id, tab, start, end, po_token.as_deref())
+                    .await;
+            Some((i, tab, kind, res))
         }
-        let start = pos.saturating_add(1).min(max_pos) as u32;
-        let end = pos.saturating_add(i64::from(BACKFILL_BATCH)).min(max_pos) as u32;
-        let po_token = run_db(db, |db| Ok(yt::po_token_setting(db))).await?;
-        match yt::channel_tab_entries(&path, &channel_id, tab, start, end, po_token.as_deref())
-            .await
-        {
+    };
+    let (r0, r1, r2) = tokio::join!(fetch_tab(0), fetch_tab(1), fetch_tab(2));
+
+    let mut next_positions = positions;
+    let mut errors = Vec::new();
+    let mut tab_batches = Vec::new();
+    for (i, tab, kind, res) in [r0, r1, r2].into_iter().flatten() {
+        match res {
             Ok(entries) => {
                 let fetched = entries.len() as i64;
-                let cid_tab = channel_id.clone();
-                let ch_title = ch.title.clone();
-                let kind_str = *kind;
-                let ingested = run_db(db, move |db| {
-                    let items: Vec<NewVideo<'_>> = entries
-                        .iter()
-                        .map(|(id, title, thumb)| NewVideo {
-                            video_id: id,
-                            channel_id: &cid_tab,
-                            channel_title: &ch_title,
-                            title,
-                            thumbnail_url: thumb.as_deref(),
-                            published_at: None,
-                            kind: kind_str,
-                        })
-                        .collect();
-                    Ok(db.feed_backfill_ingest(&cid_tab, &items)?)
-                })
-                .await?;
-                match ingested {
-                    Some(n) => {
-                        inserted += n;
-                        positions[i] = pos.saturating_add(fetched).min(max_pos);
-                    }
-                    None => {
-                        unsubscribed = true;
-                        break;
-                    }
-                }
+                next_positions[i] = positions[i].saturating_add(fetched).min(max_pos);
+                tab_batches.push((kind, entries));
             }
             Err(e) => {
                 let msg = format!("{tab} タブ: {e}");
@@ -254,14 +239,39 @@ pub async fn feed_backfill(
         }
     }
 
-    if !unsubscribed {
-        let cid_pos = channel_id.clone();
-        run_db(db, move |db| {
-            db.channel_set_backfill_positions(&cid_pos, positions[0], positions[1], positions[2])?;
-            Ok(())
-        })
-        .await?;
-    }
+    let cid_commit = channel_id.clone();
+    let ch_title = ch.title.clone();
+    let committed = run_db(db, move |db| {
+        let total_items: usize = tab_batches.iter().map(|(_, entries)| entries.len()).sum();
+        let mut items = Vec::with_capacity(total_items);
+        for (kind_str, entries) in &tab_batches {
+            for (id, title, thumb) in entries {
+                items.push(NewVideo {
+                    video_id: id,
+                    channel_id: &cid_commit,
+                    channel_title: &ch_title,
+                    title,
+                    thumbnail_url: thumb.as_deref(),
+                    published_at: None,
+                    kind: kind_str,
+                });
+            }
+        }
+        Ok(db.feed_backfill_commit(
+            &cid_commit,
+            &items,
+            (next_positions[0], next_positions[1], next_positions[2]),
+        )?)
+    })
+    .await?;
+
+    let inserted = match committed {
+        Some(n) => {
+            positions = next_positions;
+            n
+        }
+        None => 0,
+    };
 
     if inserted > 0 {
         meta_resolver.wake_now();
@@ -697,8 +707,8 @@ mod tests {
             .any(|s| s.level == "warn" && s.message.contains("streams")));
     }
 
-    /// A-7: 負のバックフィル位置は 0 に丸めて実行し、取得途中の購読解除（`ingested.is_none()`）時は
-    /// 即座に `break` して残タブと `channel_set_backfill_positions` をスキップすることを検証する。
+    /// A-7 / CORE-OPT-08: 負のバックフィル位置は 0 に丸めて実行し、3 タブ並列取得中に
+    /// 購読解除された場合は単一 Tx 内のチャンネル存在再確認で全タブ投入と位置更新を一括破棄することを検証する。
     #[tokio::test]
     async fn wfd_05_feed_backfill_clamps_negative_pos_and_breaks_on_unsubscribe() {
         let db = Db::connect_in_memory().unwrap();
@@ -804,19 +814,22 @@ mod tests {
             .unwrap();
         unsub_task.await.unwrap();
 
-        assert_eq!(outcome.inserted, 2);
-        assert_eq!(outcome.videos_pos, 2);
+        assert_eq!(outcome.inserted, 0);
+        assert_eq!(outcome.videos_pos, 0);
         assert_eq!(outcome.streams_pos, 0);
         assert_eq!(outcome.shorts_pos, 0);
         assert!(outcome.errors.is_empty());
         assert!(
-            !shorts_ran_flag.exists(),
-            "購読解除後は /shorts タブへ進まず打ち切るべき"
+            shorts_ran_flag.exists(),
+            "並列バックフィル時は 3 タブが同時実行される"
         );
         // 負の位置 -5 が 0 にクランプされて 1:100 で呼ばれたこと
         let passed_range = std::fs::read_to_string(&range_log).unwrap();
         assert_eq!(passed_range.trim(), "1:100");
         assert!(db.channel_get(ch_id).unwrap().is_none());
+        assert!(db.video_meta_lookup("bfVid000001").unwrap().is_none());
+        assert!(db.video_meta_lookup("bfVid000002").unwrap().is_none());
+        assert!(db.video_meta_lookup("bfStrm00001").unwrap().is_none());
     }
 
     /// A-7: `u32::MAX` 付近での飽和加算および `i64::MAX` / `u32::MAX` 時のスキップでオーバーフロー・負値折り返ししないことを検証する。

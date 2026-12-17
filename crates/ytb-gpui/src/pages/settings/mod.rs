@@ -6,6 +6,7 @@ mod sections_feed_and_deps;
 mod sections_playback;
 mod sections_shortcuts_and_data;
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
@@ -16,7 +17,7 @@ use ytb_core::model::{DepStatus, MonitorInfo, YtApiStatus, YtApiTestOutcome};
 
 use crate::components::button::{button, ButtonVariant};
 use crate::components::scrollbar::{
-    wrap_scroll_flex1, AutoScrollBind, ScrollbarSource, ScrollbarState,
+    wrap_scroll_flex1, AutoScrollBind, ScrollablePane, ScrollbarSource, VerticalScrollbarView,
 };
 use crate::components::text_input::TextInput;
 use crate::i18n::{t, t_fmt, Language};
@@ -74,6 +75,113 @@ define_settings_text_input_slots!(
     MgmtNgUserPattern,
 );
 
+fn monitor_info_eq(a: &MonitorInfo, b: &MonitorInfo) -> bool {
+    a.name == b.name
+        && a.index == b.index
+        && a.x == b.x
+        && a.y == b.y
+        && a.width == b.width
+        && a.height == b.height
+        && a.primary == b.primary
+}
+
+fn monitors_eq(a: &[MonitorInfo], b: &[MonitorInfo]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(lhs, rhs)| monitor_info_eq(lhs, rhs))
+}
+
+struct CachedSettingsChanges {
+    saved_snapshot: SettingsFormState,
+    form: SettingsFormState,
+    lang: Language,
+    monitors: Vec<MonitorInfo>,
+    items: Vec<SettingsChangeItem>,
+}
+
+#[derive(Default)]
+struct SettingsChangesMemo {
+    cached: RefCell<Option<CachedSettingsChanges>>,
+    #[cfg(test)]
+    compute_count: std::cell::Cell<usize>,
+}
+
+impl SettingsChangesMemo {
+    fn get_or_compute(
+        &self,
+        saved_snapshot: &SettingsFormState,
+        form: &SettingsFormState,
+        lang: Language,
+        monitors: &[MonitorInfo],
+    ) -> Vec<SettingsChangeItem> {
+        if let Some(cached) = self.cached.borrow().as_ref() {
+            if cached.lang == lang
+                && cached.form == *form
+                && cached.saved_snapshot == *saved_snapshot
+                && monitors_eq(&cached.monitors, monitors)
+            {
+                return cached.items.clone();
+            }
+        }
+
+        let items = diff_settings_form_state(saved_snapshot, form, lang, monitors);
+        #[cfg(test)]
+        self.compute_count.set(self.compute_count.get() + 1);
+        *self.cached.borrow_mut() = Some(CachedSettingsChanges {
+            saved_snapshot: saved_snapshot.clone(),
+            form: form.clone(),
+            lang,
+            monitors: monitors.to_vec(),
+            items: items.clone(),
+        });
+        items
+    }
+}
+
+struct CachedVisibleSections {
+    active_category: Option<SettingsCategory>,
+    filter_query: String,
+    lang: Language,
+    visible: BTreeSet<SettingsSectionId>,
+}
+
+#[derive(Default)]
+struct SettingsVisibleMemo {
+    cached: RefCell<Option<CachedVisibleSections>>,
+    #[cfg(test)]
+    compute_count: std::cell::Cell<usize>,
+}
+
+impl SettingsVisibleMemo {
+    fn get_or_compute(
+        &self,
+        active_category: Option<SettingsCategory>,
+        filter_query: &str,
+        lang: Language,
+    ) -> BTreeSet<SettingsSectionId> {
+        if let Some(cached) = self.cached.borrow().as_ref() {
+            if cached.active_category == active_category
+                && cached.lang == lang
+                && cached.filter_query == filter_query
+            {
+                return cached.visible.clone();
+            }
+        }
+
+        let visible = filter_section_ids_with_category(active_category, filter_query, lang);
+        #[cfg(test)]
+        self.compute_count.set(self.compute_count.get() + 1);
+        *self.cached.borrow_mut() = Some(CachedVisibleSections {
+            active_category,
+            filter_query: filter_query.to_string(),
+            lang,
+            visible: visible.clone(),
+        });
+        visible
+    }
+}
+
 /// `/settings` ページが所有するフォーム状態・管理状態と 16 個の `TextInput` エンティティ。
 pub struct SettingsPageState {
     pub initialized: bool,
@@ -95,8 +203,11 @@ pub struct SettingsPageState {
     pub active_category: Option<SettingsCategory>,
     pub diff_expanded: bool,
     pub sections_scroll_handle: ScrollHandle,
-    pub sections_scrollbar: Entity<ScrollbarState>,
+    pub sections_scrollbar: Entity<VerticalScrollbarView>,
+    pub sections_pane: Entity<ScrollablePane>,
     pub mgmt: SettingsMgmtState,
+    changes_memo: SettingsChangesMemo,
+    visible_memo: SettingsVisibleMemo,
 
     // 全 14 入力欄
     pub filter_input: Entity<TextInput>,
@@ -195,8 +306,11 @@ impl SettingsPageState {
             active_category: None,
             diff_expanded: false,
             sections_scroll_handle: ScrollHandle::new(),
-            sections_scrollbar: cx.new(|_| ScrollbarState::new()),
+            sections_scrollbar: cx.new(|_| VerticalScrollbarView::new()),
+            sections_pane: cx.new(|_| ScrollablePane::new()),
             mgmt,
+            changes_memo: SettingsChangesMemo::default(),
+            visible_memo: SettingsVisibleMemo::default(),
             filter_input,
             custom_format_input,
             wheel_delta_input,
@@ -365,9 +479,16 @@ impl SettingsPageState {
         }
     }
 
-    /// 現在の未保存差分一覧を算出する。
+    /// 現在の未保存差分一覧を算出する（フォーム・スナップショット・モニター一覧・言語をキーにメモ化）。
     pub fn changes(&self, lang: Language) -> Vec<SettingsChangeItem> {
-        diff_settings_form_state(&self.saved_snapshot, &self.form, lang, &self.monitors)
+        self.changes_memo
+            .get_or_compute(&self.saved_snapshot, &self.form, lang, &self.monitors)
+    }
+
+    /// 現在のカテゴリ・検索語・言語に一致する可視セクション集合を返す（メモ化済み）。
+    pub fn visible_sections(&self, lang: Language) -> BTreeSet<SettingsSectionId> {
+        self.visible_memo
+            .get_or_compute(self.active_category, &self.filter_query, lang)
     }
 }
 
@@ -672,6 +793,7 @@ pub fn render_settings_page(
     lang: Language,
     cb: SettingsCallbacks,
     mgmt_cb: SettingsMgmtCallbacks,
+    cx: &mut gpui::App,
 ) -> AnyElement {
     let metrics = density.metrics();
     let pad = metrics.row_pad_y + 6.0;
@@ -685,8 +807,7 @@ pub fn render_settings_page(
     };
     let has_changes = !changes.is_empty();
     let has_pending_apply = state.pending_quality_apply.is_some();
-    let visible =
-        filter_section_ids_with_category(state.active_category, &state.filter_query, lang);
+    let visible = state.visible_sections(lang);
     let use_sidebar = settings_use_sidebar_layout(viewport_width, queue_open);
 
     let mut header = div()
@@ -980,8 +1101,10 @@ pub fn render_settings_page(
         "settings-sections-scrollbar",
         page_source,
         state.sections_scrollbar.clone(),
+        state.sections_pane.clone(),
         theme,
         cb.sections_autoscroll,
+        cx,
     );
 
     let content: AnyElement = if use_sidebar {
@@ -1028,5 +1151,152 @@ mod tests {
             SettingsTextInputSlot::ALL.into_iter().collect();
         assert_eq!(unique.len(), SettingsTextInputSlot::ALL.len());
         assert_eq!(SettingsTextInputSlot::ALL.len(), 16);
+    }
+
+    /// SET-MEMO-01: `SettingsChangesMemo` が既存 `diff_settings_form_state` と完全一致し、
+    /// 同一キーでキャッシュヒットし、フォーム・スナップショット・モニター一覧・言語の各変化で無効化されることを検証する。
+    #[test]
+    fn set_memo_01_changes_memo_matches_reference_and_invalidates_on_all_keys() {
+        let memo = SettingsChangesMemo::default();
+        let saved = default_settings_form_state();
+        let mut form = saved.clone();
+        let mut monitors = vec![MonitorInfo {
+            name: Some("DISPLAY1".to_string()),
+            index: 0,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            primary: true,
+        }];
+
+        // 1. 初期一致状態（差分 0 件）とキャッシュヒット
+        let first = memo.get_or_compute(&saved, &form, Language::Ja, &monitors);
+        assert_eq!(
+            first,
+            diff_settings_form_state(&saved, &form, Language::Ja, &monitors)
+        );
+        assert!(first.is_empty());
+        assert_eq!(memo.compute_count.get(), 1);
+
+        let hit = memo.get_or_compute(&saved, &form, Language::Ja, &monitors);
+        assert_eq!(hit, first);
+        assert_eq!(memo.compute_count.get(), 1);
+
+        // 2. form 変更で再計算され、再呼出でヒットする
+        form.wheel_delta = "5".to_string();
+        form.window_screen = "DISPLAY1".to_string();
+        let after_form = memo.get_or_compute(&saved, &form, Language::Ja, &monitors);
+        assert_eq!(
+            after_form,
+            diff_settings_form_state(&saved, &form, Language::Ja, &monitors)
+        );
+        assert_eq!(after_form.len(), 2);
+        assert_eq!(memo.compute_count.get(), 2);
+
+        let after_form_hit = memo.get_or_compute(&saved, &form, Language::Ja, &monitors);
+        assert_eq!(after_form_hit, after_form);
+        assert_eq!(memo.compute_count.get(), 2);
+
+        // 3. 言語変更で再計算される
+        let en = memo.get_or_compute(&saved, &form, Language::En, &monitors);
+        assert_eq!(
+            en,
+            diff_settings_form_state(&saved, &form, Language::En, &monitors)
+        );
+        assert_ne!(en, after_form);
+        assert_eq!(memo.compute_count.get(), 3);
+
+        // 4. monitors 変更（解像度やプライマリ変更）で再計算される
+        monitors[0].width = 2560;
+        monitors[0].height = 1440;
+        let after_monitors = memo.get_or_compute(&saved, &form, Language::En, &monitors);
+        assert_eq!(
+            after_monitors,
+            diff_settings_form_state(&saved, &form, Language::En, &monitors)
+        );
+        assert_ne!(after_monitors, en);
+        assert_eq!(memo.compute_count.get(), 4);
+
+        // 5. saved_snapshot 変更で再計算され、保存後一致で 0 件へ戻る
+        let saved_updated = form.clone();
+        let after_save = memo.get_or_compute(&saved_updated, &form, Language::En, &monitors);
+        assert_eq!(
+            after_save,
+            diff_settings_form_state(&saved_updated, &form, Language::En, &monitors)
+        );
+        assert!(after_save.is_empty());
+        assert_eq!(memo.compute_count.get(), 5);
+    }
+
+    /// SET-MEMO-02: `SettingsVisibleMemo` が既存 `filter_section_ids_with_category` と完全一致し、
+    /// 同一キーでヒットし、カテゴリ・検索語・言語の各変化で無効化されることを検証する。
+    #[test]
+    fn set_memo_02_visible_sections_memo_matches_reference_and_invalidates_on_all_keys() {
+        let memo = SettingsVisibleMemo::default();
+
+        // 1. 全カテゴリ・空クエリ（Ja）とキャッシュヒット
+        let all_ja = memo.get_or_compute(None, "", Language::Ja);
+        assert_eq!(
+            all_ja,
+            filter_section_ids_with_category(None, "", Language::Ja)
+        );
+        assert_eq!(memo.compute_count.get(), 1);
+
+        let all_ja_hit = memo.get_or_compute(None, "", Language::Ja);
+        assert_eq!(all_ja_hit, all_ja);
+        assert_eq!(memo.compute_count.get(), 1);
+
+        // 2. カテゴリ変更で再計算
+        let playback_ja = memo.get_or_compute(Some(SettingsCategory::Playback), "", Language::Ja);
+        assert_eq!(
+            playback_ja,
+            filter_section_ids_with_category(Some(SettingsCategory::Playback), "", Language::Ja)
+        );
+        assert_eq!(memo.compute_count.get(), 2);
+
+        // 3. 検索語変更で再計算（ヒット確認付き）
+        let query_match =
+            memo.get_or_compute(Some(SettingsCategory::Playback), "画質", Language::Ja);
+        assert_eq!(
+            query_match,
+            filter_section_ids_with_category(
+                Some(SettingsCategory::Playback),
+                "画質",
+                Language::Ja
+            )
+        );
+        assert_eq!(memo.compute_count.get(), 3);
+        let query_match_hit =
+            memo.get_or_compute(Some(SettingsCategory::Playback), "画質", Language::Ja);
+        assert_eq!(query_match_hit, query_match);
+        assert_eq!(memo.compute_count.get(), 3);
+
+        // 4. 言語変更で再計算（"画質" は En では 0 件、英語語句では一致）
+        let query_en_empty =
+            memo.get_or_compute(Some(SettingsCategory::Playback), "画質", Language::En);
+        assert_eq!(
+            query_en_empty,
+            filter_section_ids_with_category(
+                Some(SettingsCategory::Playback),
+                "画質",
+                Language::En
+            )
+        );
+        assert!(query_en_empty.is_empty());
+        assert_eq!(memo.compute_count.get(), 4);
+
+        let query_en_quality =
+            memo.get_or_compute(Some(SettingsCategory::Playback), "quality", Language::En);
+        assert_eq!(
+            query_en_quality,
+            filter_section_ids_with_category(
+                Some(SettingsCategory::Playback),
+                "quality",
+                Language::En
+            )
+        );
+        assert!(!query_en_quality.is_empty());
+        assert_eq!(memo.compute_count.get(), 5);
     }
 }

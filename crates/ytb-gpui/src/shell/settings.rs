@@ -923,6 +923,7 @@ impl ShellView {
             self.lang,
             cb,
             mgmt_cb,
+            cx,
         )
     }
 

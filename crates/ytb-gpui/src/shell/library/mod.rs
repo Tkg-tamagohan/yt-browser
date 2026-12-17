@@ -594,8 +594,10 @@ impl ShellView {
                         "ytb-lib-history-vlist-scrollbar",
                         list_source,
                         self.library.history_scrollbar.clone(),
+                        self.library.history_pane.clone(),
                         self.theme,
                         Some(self.autoscroll_bind(ScrollTargetKey::LibraryHistory, cx)),
+                        cx,
                     );
                     Some(wrapped.into_any_element())
                 } else {
@@ -668,8 +670,10 @@ impl ShellView {
                         "ytb-lib-favorites-vlist-scrollbar",
                         list_source,
                         self.library.favorites_scrollbar.clone(),
+                        self.library.favorites_pane.clone(),
                         self.theme,
                         Some(self.autoscroll_bind(ScrollTargetKey::LibraryFavorites, cx)),
+                        cx,
                     );
                     Some(wrapped.into_any_element())
                 } else {
@@ -742,8 +746,10 @@ impl ShellView {
                         "ytb-lib-watch-later-vlist-scrollbar",
                         list_source,
                         self.library.watch_later_scrollbar.clone(),
+                        self.library.watch_later_pane.clone(),
                         self.theme,
                         Some(self.autoscroll_bind(ScrollTargetKey::LibraryWatchLater, cx)),
+                        cx,
                     );
                     Some(wrapped.into_any_element())
                 } else {
@@ -816,8 +822,10 @@ impl ShellView {
                         "ytb-lib-search-vlist-scrollbar",
                         list_source,
                         self.library.search_scrollbar.clone(),
+                        self.library.search_pane.clone(),
                         self.theme,
                         Some(self.autoscroll_bind(ScrollTargetKey::LibrarySearch, cx)),
+                        cx,
                     );
                     Some(wrapped.into_any_element())
                 } else {
@@ -911,8 +919,10 @@ impl ShellView {
                             "ytb-lib-playlist-items-vlist-scrollbar",
                             list_source,
                             self.library.playlist_items_scrollbar.clone(),
+                            self.library.playlist_items_pane.clone(),
                             self.theme,
                             Some(self.autoscroll_bind(ScrollTargetKey::LibraryPlaylistItems, cx)),
+                            cx,
                         );
                         Some(wrapped.into_any_element())
                     } else {
@@ -1038,6 +1048,7 @@ impl ShellView {
                     ),
                 },
             },
+            cx,
         )
     }
 }

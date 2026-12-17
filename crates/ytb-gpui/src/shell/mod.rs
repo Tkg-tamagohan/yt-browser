@@ -60,11 +60,11 @@ use crate::components::modal::{modal_overlay, DismissModal, ModalAction};
 use crate::components::related_panel::RelatedPanelState;
 use crate::components::scrollbar::{
     autoscroll_capture_layer, autoscroll_overlay, wrap_scroll_flex1, AutoScrollBind,
-    AutoScrollController, ScrollTargetKey, ScrollbarSource, ScrollbarState,
+    AutoScrollController, ScrollTargetKey, ScrollablePane, ScrollbarSource, VerticalScrollbarView,
 };
 use crate::components::seek_bar::SeekBar;
 use crate::components::text_input::{TextInput, TextInputEvent};
-use crate::components::toast::{toast_stack, ToastAction, ToastKind, ToastQueue};
+use crate::components::toast::{ToastAction, ToastActionCb, ToastKind, ToastOverlayView};
 use crate::components::video_context_menu::{
     render_video_context_menu, ContextMenuSource, VideoContextMenuCallbacks,
 };
@@ -73,7 +73,6 @@ use crate::i18n::{t, t_fmt, Language};
 use crate::image_cache::{make_thumbnail_decoder, ImageCache, ImageDecoder};
 use crate::logic::ab::AbStore;
 use crate::logic::bookmark::BookmarkEditState;
-use crate::logic::chat::ChatBufferState;
 use crate::logic::deeplink::{OpenTarget, SeqDeduper};
 use crate::logic::feed::FeedKindFilter;
 use crate::logic::library::LibraryTab;
@@ -191,10 +190,8 @@ pub struct ShellInit {
 struct ChatPanelState {
     video_id: String,
     open: bool,
-    status: Option<String>,
-    buffer: ChatBufferState,
-    scroll_handle: ScrollHandle,
-    scrollbar: Entity<ScrollbarState>,
+    scrollbar: Entity<VerticalScrollbarView>,
+    view: Entity<chat::EmbeddedChatView>,
     flush_task: Option<Task<()>>,
 }
 
@@ -652,13 +649,17 @@ pub struct ShellView {
     _escape_intercept_sub: Subscription,
     autoscroll: Entity<AutoScrollController>,
     main_scroll_handle: ScrollHandle,
-    main_scrollbar: Entity<ScrollbarState>,
+    main_scrollbar: Entity<VerticalScrollbarView>,
+    main_pane: Entity<ScrollablePane>,
     queue_items_scroll_handle: ScrollHandle,
-    queue_items_scrollbar: Entity<ScrollbarState>,
+    queue_items_scrollbar: Entity<VerticalScrollbarView>,
+    queue_items_pane: Entity<ScrollablePane>,
     queue_waits_scroll_handle: ScrollHandle,
-    queue_waits_scrollbar: Entity<ScrollbarState>,
+    queue_waits_scrollbar: Entity<VerticalScrollbarView>,
+    queue_waits_pane: Entity<ScrollablePane>,
     queue_bookmarks_scroll_handle: ScrollHandle,
-    queue_bookmarks_scrollbar: Entity<ScrollbarState>,
+    queue_bookmarks_scrollbar: Entity<VerticalScrollbarView>,
+    queue_bookmarks_pane: Entity<ScrollablePane>,
 
     // Phase 4-4 購読フィード画面 `/feed`・Phase 4-5 検索画面 `/search`・Phase 4-6a ライブラリ画面 `/library`・Phase 4-8a 設定画面 `/settings`・再生時自動遷移・M6 ベンチマーク
     feed: FeedPageState,
@@ -693,7 +694,7 @@ pub struct ShellView {
     ui_frame_perf: Option<UiFramePerfGuard>,
 
     // 通知トースト・セッション内通知履歴（上限 200 件）
-    toasts: ToastQueue,
+    toast_overlay: Entity<ToastOverlayView>,
     notice_history: NoticeHistoryStore,
 }
 
@@ -1129,11 +1130,8 @@ impl ShellView {
         });
         let _window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
-                let mut changed = this.cancel_all_scrollbar_drags(cx);
-                changed |= this.cancel_autoscroll(cx);
-                if changed {
-                    window.refresh();
-                }
+                this.cancel_all_scrollbar_drags(cx);
+                this.cancel_autoscroll(cx);
             }
         });
         let _escape_intercept_sub = {
@@ -1141,15 +1139,29 @@ impl ShellView {
             cx.intercept_keystrokes(move |ev, window, cx| {
                 if window.window_handle() == main_window_handle
                     && matches!(ev.keystroke.key.as_str(), "escape" | "Escape")
-                    && autoscroll_esc.update(cx, |a, _| a.cancel())
+                    && autoscroll_esc.update(cx, |a, cx| {
+                        if a.cancel() {
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    })
                 {
                     cx.stop_propagation();
-                    window.refresh();
                 }
             })
         };
 
-        // 起動時設定スナップショットの先読み（SettingsCache O(1) + Db::startup_meta() 単一クエリ、GPUI-OPT-01/02）
+        let toast_overlay = {
+            let shell_weak = cx.weak_entity();
+            let on_action: ToastActionCb = Rc::new(move |act, _, cx| {
+                let _ = shell_weak.update(cx, |this, cx| {
+                    this.handle_toast_action(act, cx);
+                });
+            });
+            cx.new(|_| ToastOverlayView::new(5, theme, Some(on_action)))
+        };
         let sponsor_show_segments =
             setting_off_disabled(init.db.setting_get(SETTING_SHOW_SEGMENTS).ok().flatten());
         let confirm_unsaved = ui_confirm_unsaved_enabled(
@@ -1305,13 +1317,17 @@ impl ShellView {
             _escape_intercept_sub,
             autoscroll,
             main_scroll_handle: ScrollHandle::new(),
-            main_scrollbar: cx.new(|_| ScrollbarState::new()),
+            main_scrollbar: cx.new(|_| VerticalScrollbarView::new()),
+            main_pane: cx.new(|_| ScrollablePane::new()),
             queue_items_scroll_handle: ScrollHandle::new(),
-            queue_items_scrollbar: cx.new(|_| ScrollbarState::new()),
+            queue_items_scrollbar: cx.new(|_| VerticalScrollbarView::new()),
+            queue_items_pane: cx.new(|_| ScrollablePane::new()),
             queue_waits_scroll_handle: ScrollHandle::new(),
-            queue_waits_scrollbar: cx.new(|_| ScrollbarState::new()),
+            queue_waits_scrollbar: cx.new(|_| VerticalScrollbarView::new()),
+            queue_waits_pane: cx.new(|_| ScrollablePane::new()),
             queue_bookmarks_scroll_handle: ScrollHandle::new(),
-            queue_bookmarks_scrollbar: cx.new(|_| ScrollbarState::new()),
+            queue_bookmarks_scrollbar: cx.new(|_| VerticalScrollbarView::new()),
+            queue_bookmarks_pane: cx.new(|_| ScrollablePane::new()),
             feed: {
                 let mut f = FeedPageState::new(feed_sub_input, feed_new_cat_input, cx);
                 f.sync_tz_offset_minutes(tz_offset_minutes);
@@ -1353,7 +1369,7 @@ impl ShellView {
             custom_quality_req: 0,
             m6_bench: init_m6_bench_state(isolated_perf),
             ui_frame_perf: UiFramePerfGuard::from_env(),
-            toasts: ToastQueue::new(5),
+            toast_overlay,
             notice_history: NoticeHistoryStore::default(),
         };
 
@@ -1557,7 +1573,14 @@ impl ShellView {
 
     /// 中ボタンオートスクロールを強制解除し、解除が発生した場合に `true` を返す。
     pub(super) fn cancel_autoscroll(&self, cx: &mut gpui::App) -> bool {
-        self.autoscroll.update(cx, |a, _| a.cancel())
+        self.autoscroll.update(cx, |a, cx| {
+            if a.cancel() {
+                cx.notify();
+                true
+            } else {
+                false
+            }
+        })
     }
 
     /// 指定スロット向けのオートスクロール・スクロールバー事前フック付きバインディングを生成する。
@@ -1581,6 +1604,8 @@ impl ShellView {
                     this.dismiss_transient_overlays_for_scroll(window, cx);
                 });
             })),
+            pane: None,
+            scrollbar: None,
         }
     }
 
@@ -1771,8 +1796,8 @@ impl ShellView {
                 s.is_dragging() || s.is_hovered()
             };
             if active && !self.is_autoscroll_target_mounted(key, fixed_scroll) {
-                sb.update(cx, |s, _| {
-                    s.reset_interaction();
+                sb.update(cx, |s, cx| {
+                    s.reset_interaction(cx);
                 });
             }
         }
@@ -1788,8 +1813,8 @@ impl ShellView {
                         fixed_scroll,
                     )
                 {
-                    sb.update(cx, |s, _| {
-                        s.reset_interaction();
+                    sb.update(cx, |s, cx| {
+                        s.reset_interaction(cx);
                     });
                 }
             }
@@ -1803,8 +1828,8 @@ impl ShellView {
                 && !self
                     .is_autoscroll_target_mounted(ScrollTargetKey::EmbeddedChat(inst), fixed_scroll)
             {
-                panel.scrollbar.update(cx, |s, _| {
-                    s.reset_interaction();
+                panel.scrollbar.update(cx, |s, cx| {
+                    s.reset_interaction(cx);
                 });
             }
         }
@@ -1831,15 +1856,15 @@ impl ShellView {
             &self.queue_bookmarks_scrollbar,
         ];
         for sb in fixed {
-            changed |= sb.update(cx, |s, _| s.cancel_drag());
+            changed |= sb.update(cx, |s, cx| s.cancel_drag(cx));
         }
         for card in self.cards.values() {
             if let Some(sb) = &card.related.scrollbar {
-                changed |= sb.update(cx, |s, _| s.cancel_drag());
+                changed |= sb.update(cx, |s, cx| s.cancel_drag(cx));
             }
         }
         for panel in self.chat_panels.values() {
-            changed |= panel.scrollbar.update(cx, |s, _| s.cancel_drag());
+            changed |= panel.scrollbar.update(cx, |s, cx| s.cancel_drag(cx));
         }
         changed
     }
@@ -1914,6 +1939,18 @@ impl ShellView {
         self.search.sync_theme(theme, cx);
         self.library.sync_theme(theme, cx);
         self.settings.sync_theme(theme, cx);
+        self.toast_overlay.update(cx, |v, cx| {
+            v.set_theme(theme, cx);
+        });
+        let lang = self.lang;
+        let tz = self.tz_offset_minutes;
+        for panel in self.chat_panels.values() {
+            panel.view.update(cx, |v, cx| {
+                if v.sync_prefs(theme, lang, tz) {
+                    cx.notify();
+                }
+            });
+        }
         let show = self.sponsor_show_segments;
         for entry in self.cards.values() {
             let pos = entry.state.position;
@@ -1957,6 +1994,15 @@ impl ShellView {
         self.search.sync_theme_and_lang(self.theme, lang, cx);
         self.library.sync_theme_and_lang(self.theme, lang, cx);
         self.settings.sync_theme_and_lang(self.theme, lang, cx);
+        let theme = self.theme;
+        let tz = self.tz_offset_minutes;
+        for panel in self.chat_panels.values() {
+            panel.view.update(cx, |v, cx| {
+                if v.sync_prefs(theme, lang, tz) {
+                    cx.notify();
+                }
+            });
+        }
         for entry in self.cards.values() {
             entry.seek_bar.update(cx, |sb, cx| {
                 sb.set_lang(lang, cx);
@@ -1998,29 +2044,21 @@ impl ShellView {
     ) {
         let msg_shared: SharedString = message.into();
         let action_label_for_history = action_label.as_ref().map(|s| s.to_string());
-        let id = self
-            .toasts
-            .push_with_action(msg_shared.clone(), kind, action_label, action);
+        let id = self.toast_overlay.update(cx, |overlay, cx| {
+            overlay.push_with_action(msg_shared.clone(), kind, action_label, action, duration, cx)
+        });
         self.notice_history.push(NoticeHistoryEntry {
             id,
             msg: msg_shared.to_string(),
             at_epoch_ms: now_epoch_ms(),
             action_label: action_label_for_history,
         });
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(duration).await;
-            let _ = this.update(cx, |view, cx| {
-                if view.toasts.dismiss(id) {
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-        cx.notify();
+        if self.active_tab == NavTab::Settings {
+            cx.notify();
+        }
     }
 
-    fn handle_toast_action(&mut self, id: u64, action: ToastAction, cx: &mut Context<Self>) {
-        self.toasts.dismiss(id);
+    fn handle_toast_action(&mut self, action: ToastAction, cx: &mut Context<Self>) {
         match action {
             ToastAction::OpenDeps => {
                 // 既存の節検索フィルタ・カテゴリ絞り込みで依存・診断節が隠れないよう解除してから遷移する（FR-95）
@@ -2458,9 +2496,6 @@ impl Render for ShellView {
             NavTab::Settings => self.render_settings_tab(vp_w, cx).into_any_element(),
         };
 
-        let toast_dismiss_entity = cx.entity().clone();
-        let toast_action_entity = cx.entity().clone();
-
         let main_scroll = if fixed_scroll {
             div()
                 .id("ytb-main-scroll")
@@ -2487,8 +2522,10 @@ impl Render for ShellView {
                 "ytb-main-scroll-scrollbar",
                 main_source,
                 self.main_scrollbar.clone(),
+                self.main_pane.clone(),
                 theme,
                 Some(self.autoscroll_bind(ScrollTargetKey::MainScroll, cx)),
+                cx,
             )
             .into_any_element()
         };
@@ -2660,22 +2697,7 @@ impl Render for ShellView {
             ));
         }
 
-        root = root.child(toast_stack(
-            self.toasts.items(),
-            theme,
-            move |id, _, _, cx| {
-                toast_dismiss_entity.update(cx, |this, cx| {
-                    if this.toasts.dismiss(id) {
-                        cx.notify();
-                    }
-                });
-            },
-            move |id, act, _, _, cx| {
-                toast_action_entity.update(cx, |this, cx| {
-                    this.handle_toast_action(id, act, cx);
-                });
-            },
-        ));
+        root = root.child(self.toast_overlay.clone());
 
         if !self.is_settings_modal_open()
             && !self.is_update_modal_open()

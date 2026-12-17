@@ -1897,6 +1897,7 @@ impl ShellView {
                         cx,
                     )),
                 },
+                cx,
             ));
         }
 

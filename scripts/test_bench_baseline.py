@@ -580,7 +580,7 @@ class TestBenchBaseline(unittest.TestCase):
         self.assertEqual(sections[0]["size_bytes"], 0x00C00000)
 
         with tempfile.TemporaryDirectory() as tmp:
-            tmp_dir = Path(tmp)
+            tmp_dir = Path(tmp).resolve()
             small_bin = tmp_dir / "yt-browser.exe"
             player_bin = tmp_dir / "ytb-player.exe"
             small_bin.write_bytes(b"\0" * (16 * 1024 * 1024))
@@ -763,7 +763,7 @@ class TestBenchBaseline(unittest.TestCase):
         exe = "ytb-player.exe" if os.name == "nt" else "ytb-player"
         app_exe = "yt-browser.exe" if os.name == "nt" else "yt-browser"
         with tempfile.TemporaryDirectory() as tmp:
-            tmp_dir = Path(tmp)
+            tmp_dir = Path(tmp).resolve()
             app_bin = tmp_dir / app_exe
             player_bin = tmp_dir / exe
             out_json = tmp_dir / "out.json"

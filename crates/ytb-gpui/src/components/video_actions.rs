@@ -166,7 +166,10 @@ pub fn video_actions_with_uid(
         .text_color(menu_fg)
         .hover(move |s| s.bg(theme.bg_hover))
         .active(move |s| s.bg(theme.bg_active))
-        .tooltip(text_tooltip(t(lang, "library.playlist.addTo"), theme))
+        .tooltip(text_tooltip(
+            SharedString::new_static(t(lang, "library.playlist.addTo")),
+            theme,
+        ))
         .on_mouse_down(MouseButton::Left, move |ev, win, cx| {
             cx.stop_propagation();
             menu_cb(
@@ -179,14 +182,14 @@ pub fn video_actions_with_uid(
         .child("+");
 
     let fav_tooltip = if props.faved {
-        t(lang, "library.favorite.remove")
+        SharedString::new_static(t(lang, "library.favorite.remove"))
     } else {
-        t(lang, "library.favorite.add")
+        SharedString::new_static(t(lang, "library.favorite.add"))
     };
     let wl_tooltip = if props.watch_later {
-        t(lang, "library.watchLater.remove")
+        SharedString::new_static(t(lang, "library.watchLater.remove"))
     } else {
-        t(lang, "library.watchLater.add")
+        SharedString::new_static(t(lang, "library.watchLater.add"))
     };
 
     let mut row = div()
@@ -199,7 +202,7 @@ pub fn video_actions_with_uid(
         .child(
             action_chip(
                 make_id("va-fav", "fav"),
-                if props.faved { "★" } else { "☆" },
+                SharedString::new_static(if props.faved { "★" } else { "☆" }),
                 props.faved,
                 theme,
                 move |ev, win, cx| fav_cb(ev, win, cx),
@@ -210,7 +213,7 @@ pub fn video_actions_with_uid(
         .child(
             action_chip(
                 make_id("va-wl", "wl"),
-                watch_later_chip_label(lang),
+                SharedString::new_static(watch_later_chip_label(lang)),
                 props.watch_later,
                 theme,
                 move |ev, win, cx| wl_cb(ev, win, cx),
@@ -220,34 +223,37 @@ pub fn video_actions_with_uid(
         .child(
             action_chip(
                 make_id("va-qadd", "qadd"),
-                "Q+",
+                SharedString::new_static("Q+"),
                 false,
                 theme,
                 move |ev, win, cx| q_add_cb(ev, win, cx),
             )
             .tooltip(text_tooltip(
-                t(lang, "videoActions.queueAdd.tooltip"),
+                SharedString::new_static(t(lang, "videoActions.queueAdd.tooltip")),
                 theme,
             )),
         )
         .child(
             action_chip(
                 make_id("va-qnext", "qnext"),
-                "Q▶",
+                SharedString::new_static("Q▶"),
                 false,
                 theme,
                 move |ev, win, cx| q_next_cb(ev, win, cx),
             )
-            .tooltip(text_tooltip(t(lang, "queue.playNext"), theme)),
+            .tooltip(text_tooltip(
+                SharedString::new_static(t(lang, "queue.playNext")),
+                theme,
+            )),
         );
 
     if props.livewait {
         if let Some(lw_cb) = callbacks.on_toggle_live_wait {
-            let label = live_wait_chip_label(lang, props.waiting);
+            let label = SharedString::new_static(live_wait_chip_label(lang, props.waiting));
             let lw_tooltip = if props.waiting {
-                t(lang, "livewait.remove")
+                SharedString::new_static(t(lang, "livewait.remove"))
             } else {
-                t(lang, "livewait.add")
+                SharedString::new_static(t(lang, "livewait.add"))
             };
             row = row.child(
                 action_chip(

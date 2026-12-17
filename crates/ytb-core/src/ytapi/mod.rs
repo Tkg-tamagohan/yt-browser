@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -466,9 +467,12 @@ impl YtApi {
             return Ok(HashMap::new());
         }
 
+        let chunks: Vec<String> = unique
+            .chunks(VIDEOS_BATCH_MAX)
+            .map(|c| c.join(","))
+            .collect();
         let mut out = HashMap::with_capacity(unique.len());
-        for chunk in unique.chunks(VIDEOS_BATCH_MAX) {
-            let joined = chunk.join(",");
+        if chunks.len() == 1 {
             let LossyRoot(resp) = self
                 .get_typed::<LossyRoot<RawVideosResponse>>(
                     QuotaBucket::Shared,
@@ -481,7 +485,7 @@ impl YtApi {
                         ("fields", VIDEOS_FIELDS),
                         ("prettyPrint", "false"),
                         // `id=` をクエリ末尾に維持し、既存テストの `split("id=")` 抽出契約を保つ。
-                        ("id", &joined),
+                        ("id", &chunks[0]),
                     ],
                 )
                 .await?;
@@ -490,6 +494,129 @@ impl YtApi {
                     out.insert(parsed.video_id.clone(), parsed);
                 }
             }
+            return Ok(out);
+        }
+
+        let batch_key = self.check_usable_key(QuotaBucket::Shared)?;
+
+        // チャンク数 > 1 のときのみ最大 3 並列で取得し、エラー（特に QuotaExhausted / KeyInvalid）時は
+        // 残チャンクと実行中リクエストを即時キャンセルする。状態更新はバッチ集約時に 1 回だけ行う。
+        let next_idx = AtomicUsize::new(0);
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let run_worker = || async {
+            let mut rx = cancel_rx.clone();
+            let mut local_items = Vec::new();
+            loop {
+                if *rx.borrow() {
+                    return Ok(local_items);
+                }
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                let Some(joined) = chunks.get(idx) else {
+                    return Ok(local_items);
+                };
+                let params = [
+                    (
+                        "part",
+                        "snippet,contentDetails,liveStreamingDetails,statistics",
+                    ),
+                    ("fields", VIDEOS_FIELDS),
+                    ("prettyPrint", "false"),
+                    ("id", joined.as_str()),
+                ];
+                let req = self.send_get_with_key::<LossyRoot<RawVideosResponse>>(
+                    QuotaBucket::Shared,
+                    "/videos",
+                    &params,
+                    &batch_key,
+                    false,
+                );
+                let res = tokio::select! {
+                    biased;
+                    _ = rx.changed() => return Ok(local_items),
+                    res = req => res,
+                };
+                match res {
+                    Ok(LossyRoot(resp)) => {
+                        for item in &resp.items {
+                            if let Some(parsed) = parse_video_item(item) {
+                                local_items.push(parsed);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = cancel_tx.send(true);
+                        return Err(e);
+                    }
+                }
+            }
+        };
+
+        let results: Vec<Result<Vec<YtVideoItem>, YtApiError>> = if chunks.len() == 2 {
+            let (a, b) = tokio::join!(run_worker(), run_worker());
+            vec![a, b]
+        } else {
+            let (a, b, c) = tokio::join!(run_worker(), run_worker(), run_worker());
+            vec![a, b, c]
+        };
+
+        let mut saw_key_invalid = false;
+        let mut saw_quota_exhausted = false;
+        let mut saw_transient = false;
+        let mut saw_any_err = false;
+        let mut fatal_err: Option<YtApiError> = None;
+        let mut first_err: Option<YtApiError> = None;
+        for res in results {
+            match res {
+                Ok(items) => {
+                    for parsed in items {
+                        out.insert(parsed.video_id.clone(), parsed);
+                    }
+                }
+                Err(e) => {
+                    saw_any_err = true;
+                    match &e {
+                        YtApiError::KeyInvalid | YtApiError::MalformedKey => {
+                            saw_key_invalid = true;
+                        }
+                        YtApiError::QuotaExhausted(_) => {
+                            saw_quota_exhausted = true;
+                        }
+                        YtApiError::Http(_) | YtApiError::ResponseTooLarge { .. } => {
+                            saw_transient = true;
+                        }
+                        YtApiError::Status(code) if *code == 429 || *code >= 500 => {
+                            saw_transient = true;
+                        }
+                        _ => {}
+                    }
+                    if matches!(e, YtApiError::QuotaExhausted(_) | YtApiError::KeyInvalid)
+                        && fatal_err.is_none()
+                    {
+                        fatal_err = Some(e);
+                    } else if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if !saw_any_err {
+            self.record_success(&batch_key, QuotaBucket::Shared);
+        } else if saw_key_invalid || saw_quota_exhausted {
+            let now_sec = now_utc_sec();
+            let mut st = lock(&self.state);
+            if st.api_key.as_deref() == Some(batch_key.as_str()) {
+                if saw_key_invalid {
+                    st.key_invalid = true;
+                }
+                if saw_quota_exhausted {
+                    st.shared_quota_until_sec = Some(next_la_midnight_plus_60s(now_sec));
+                }
+            }
+        } else if saw_transient {
+            self.record_transient_failure(&batch_key, now_utc_sec());
+        }
+        if let Some(e) = fatal_err.or(first_err) {
+            return Err(e);
         }
         Ok(out)
     }
@@ -795,6 +922,29 @@ impl YtApi {
         })
     }
 
+    fn check_usable_key(&self, bucket: QuotaBucket) -> Result<String, YtApiError> {
+        let now_sec = now_utc_sec();
+        let mut st = lock(&self.state);
+        clear_expired_breakers(&mut st, now_sec);
+        let Some(k) = st.api_key.clone() else {
+            return Err(YtApiError::Unset);
+        };
+        if st.key_invalid {
+            return Err(YtApiError::KeyInvalid);
+        }
+        if st.transient_cooldown_until_sec.is_some() {
+            return Err(YtApiError::Cooldown);
+        }
+        let quota_blocked = match bucket {
+            QuotaBucket::Shared => st.shared_quota_until_sec.is_some(),
+            QuotaBucket::Search => st.search_quota_until_sec.is_some(),
+        };
+        if quota_blocked {
+            return Err(YtApiError::QuotaExhausted(bucket));
+        }
+        Ok(k)
+    }
+
     /// 保存済みキーと指定バケットを使って GET リクエストを送り、型付き JSON 応答を得る（遮断器チェック込み）。
     async fn get_typed<T: DeserializeOwned>(
         &self,
@@ -802,28 +952,7 @@ impl YtApi {
         path: &str,
         query: &[(&str, &str)],
     ) -> Result<T, YtApiError> {
-        let now_sec = now_utc_sec();
-        let key = {
-            let mut st = lock(&self.state);
-            clear_expired_breakers(&mut st, now_sec);
-            let Some(k) = st.api_key.clone() else {
-                return Err(YtApiError::Unset);
-            };
-            if st.key_invalid {
-                return Err(YtApiError::KeyInvalid);
-            }
-            if st.transient_cooldown_until_sec.is_some() {
-                return Err(YtApiError::Cooldown);
-            }
-            let quota_blocked = match bucket {
-                QuotaBucket::Shared => st.shared_quota_until_sec.is_some(),
-                QuotaBucket::Search => st.search_quota_until_sec.is_some(),
-            };
-            if quota_blocked {
-                return Err(YtApiError::QuotaExhausted(bucket));
-            }
-            k
-        };
+        let key = self.check_usable_key(bucket)?;
         self.send_get_with_key::<T>(bucket, path, query, &key, true)
             .await
     }
