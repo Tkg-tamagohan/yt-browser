@@ -3,11 +3,15 @@
 use std::collections::BTreeSet;
 
 use gpui::{App, Context, Entity, FocusHandle, Focusable, KeystrokeEvent, ScrollStrategy, Window};
+use ytb_core::model::{
+    FavoriteEntry, FeedItem, LibrarySearchItem, PlaylistEntry, SearchResult, WatchHistory,
+    WatchLaterEntry,
+};
 
 use crate::components::text_input::TextInput;
-use crate::components::video_row::ThumbResolve;
+use crate::components::video_row::{resolve_thumbnail_pair, ThumbResolve};
 use crate::image_cache::make_thumbnail_decoder;
-use crate::logic::feed::DEFAULT_PREFETCH_VISIBLE_COUNT;
+use crate::logic::feed::{FeedDisplayRow, DEFAULT_PREFETCH_VISIBLE_COUNT};
 use crate::logic::library::{
     normalize_library_search_query, video_ref_from_favorite, video_ref_from_history,
     video_ref_from_library_search, video_ref_from_watch_later, LibraryTab,
@@ -19,16 +23,17 @@ use crate::logic::settings::{filter_section_ids_with_category, SettingsSectionId
 use crate::logic::shortcuts::{
     can_dispatch_shortcut, has_any_focused_text_input_handle, has_visible_focused_text_input,
     is_bookmark_label_input_visible, is_library_tab_input_visible,
-    is_playlist_rename_input_visible, is_save_playlist_input_visible, move_index,
-    resolve_selected_index, resolve_shortcut, LibraryShortcutTab, ShortcutAction, ShortcutGuard,
-    ShortcutRowKey, TextInputFocusState,
+    is_playlist_rename_input_visible, is_save_playlist_input_visible, move_index, resolve_shortcut,
+    LibraryShortcutTab, ShortcutAction, ShortcutGuard, ShortcutRowKey, TextInputFocusState,
 };
 use crate::logic::video_actions::{
-    fallback_thumbnail_url, is_allowed_thumbnail_url, video_ref_from_feed, video_ref_from_search,
+    is_allowed_thumbnail_url, video_ref_from_feed, video_ref_from_search,
 };
 use crate::pages::settings::SettingsTextInputSlot;
 
-use super::super::{NavTab, ShellView, ShortcutPlayTarget, ShortcutScrollTarget, VisibleVideoRow};
+use super::super::{
+    NavTab, PlayerCardEntry, ShellView, ShortcutPlayTarget, ShortcutScrollTarget, VisibleVideoRow,
+};
 
 /// `ShellView` 直接管理の `TextInput` スロット群と固定長テーブル `DIRECT_SLOTS` を単一リストから同時生成する。
 ///
@@ -355,138 +360,47 @@ impl ShellView {
         false
     }
 
-    fn visible_video_rows(&self) -> Vec<VisibleVideoRow> {
-        let mut out = Vec::new();
+    fn visible_video_rows(&self) -> VisibleVideoRowsIter<'_> {
         match self.active_tab {
-            NavTab::Play => {
-                for (&instance_id, entry) in &self.cards {
-                    if entry.related.open && !entry.related.loading {
-                        for (row_idx, item) in entry.related.items.iter().enumerate() {
-                            out.push(VisibleVideoRow {
-                                key: ShortcutRowKey::Related(instance_id, item.video_id.clone()),
-                                scroll_target: ShortcutScrollTarget::Related {
-                                    instance_id,
-                                    row_idx,
-                                },
-                                video: video_ref_from_search(item),
-                                play_target: ShortcutPlayTarget::Related(item.video_id.clone()),
-                            });
-                        }
-                    }
-                }
-            }
-            NavTab::Feed => {
-                for (display_idx, item) in self.feed.display_order_items() {
-                    let vref = video_ref_from_feed(&item);
-                    out.push(VisibleVideoRow {
-                        key: ShortcutRowKey::Feed(item.video_id.clone()),
-                        scroll_target: ShortcutScrollTarget::Feed { display_idx },
-                        video: vref,
-                        play_target: ShortcutPlayTarget::Feed(Box::new(item)),
-                    });
-                }
-            }
-            NavTab::Search => {
-                for (row_idx, item) in self.search.session.pagination.results.iter().enumerate() {
-                    out.push(VisibleVideoRow {
-                        key: ShortcutRowKey::Search(item.video_id.clone()),
-                        scroll_target: ShortcutScrollTarget::Search { row_idx },
-                        video: video_ref_from_search(item),
-                        play_target: ShortcutPlayTarget::Search(item.video_id.clone()),
-                    });
-                }
-            }
+            NavTab::Play => VisibleVideoRowsIter::Related {
+                cards: self.cards.iter(),
+                current: None,
+            },
+            NavTab::Feed => VisibleVideoRowsIter::Feed {
+                display_rows: self.feed.display_rows.iter().enumerate(),
+                items: &self.feed.items,
+            },
+            NavTab::Search => VisibleVideoRowsIter::Search(
+                self.search.session.pagination.results.iter().enumerate(),
+            ),
             NavTab::Library => match self.library.session.active_tab {
-                LibraryTab::History => {
-                    for (row_idx, item) in self.library.session.history.iter().enumerate() {
-                        out.push(VisibleVideoRow {
-                            key: ShortcutRowKey::Library(
-                                LibraryShortcutTab::History,
-                                item.video_id.clone(),
-                            ),
-                            scroll_target: ShortcutScrollTarget::Library {
-                                tab: LibraryShortcutTab::History,
-                                row_idx,
-                            },
-                            video: video_ref_from_history(item),
-                            play_target: ShortcutPlayTarget::Library(item.video_id.clone()),
-                        });
-                    }
-                }
-                LibraryTab::Favorites => {
-                    for (row_idx, item) in self.library.session.favorites.iter().enumerate() {
-                        out.push(VisibleVideoRow {
-                            key: ShortcutRowKey::Library(
-                                LibraryShortcutTab::Favorites,
-                                item.video_id.clone(),
-                            ),
-                            scroll_target: ShortcutScrollTarget::Library {
-                                tab: LibraryShortcutTab::Favorites,
-                                row_idx,
-                            },
-                            video: video_ref_from_favorite(item),
-                            play_target: ShortcutPlayTarget::Library(item.video_id.clone()),
-                        });
-                    }
-                }
-                LibraryTab::WatchLater => {
-                    for (row_idx, item) in self.library.session.watch_later.iter().enumerate() {
-                        out.push(VisibleVideoRow {
-                            key: ShortcutRowKey::Library(
-                                LibraryShortcutTab::WatchLater,
-                                item.video_id.clone(),
-                            ),
-                            scroll_target: ShortcutScrollTarget::Library {
-                                tab: LibraryShortcutTab::WatchLater,
-                                row_idx,
-                            },
-                            video: video_ref_from_watch_later(item),
-                            play_target: ShortcutPlayTarget::Library(item.video_id.clone()),
-                        });
-                    }
-                }
+                LibraryTab::History => VisibleVideoRowsIter::LibraryHistory(
+                    self.library.session.history.iter().enumerate(),
+                ),
+                LibraryTab::Favorites => VisibleVideoRowsIter::LibraryFavorite(
+                    self.library.session.favorites.iter().enumerate(),
+                ),
+                LibraryTab::WatchLater => VisibleVideoRowsIter::LibraryWatchLater(
+                    self.library.session.watch_later.iter().enumerate(),
+                ),
                 LibraryTab::Search => {
                     if !normalize_library_search_query(&self.library.session.search_query)
                         .is_empty()
                     {
-                        for (row_idx, item) in self.library.session.search_items.iter().enumerate()
-                        {
-                            out.push(VisibleVideoRow {
-                                key: ShortcutRowKey::Library(
-                                    LibraryShortcutTab::Search,
-                                    item.video_id.clone(),
-                                ),
-                                scroll_target: ShortcutScrollTarget::Library {
-                                    tab: LibraryShortcutTab::Search,
-                                    row_idx,
-                                },
-                                video: video_ref_from_library_search(item),
-                                play_target: ShortcutPlayTarget::Library(item.video_id.clone()),
-                            });
-                        }
+                        VisibleVideoRowsIter::LibrarySearch(
+                            self.library.session.search_items.iter().enumerate(),
+                        )
+                    } else {
+                        VisibleVideoRowsIter::Empty
                     }
                 }
-                LibraryTab::Playlists => {
-                    for (row_idx, item) in self.library.session.playlist.items.iter().enumerate() {
-                        out.push(VisibleVideoRow {
-                            key: ShortcutRowKey::Library(
-                                LibraryShortcutTab::Playlists,
-                                item.video_id.clone(),
-                            ),
-                            scroll_target: ShortcutScrollTarget::Library {
-                                tab: LibraryShortcutTab::Playlists,
-                                row_idx,
-                            },
-                            video: video_ref_from_playlist_entry(item),
-                            play_target: ShortcutPlayTarget::Library(item.video_id.clone()),
-                        });
-                    }
-                }
-                LibraryTab::Stats => {}
+                LibraryTab::Playlists => VisibleVideoRowsIter::LibraryPlaylist(
+                    self.library.session.playlist.items.iter().enumerate(),
+                ),
+                LibraryTab::Stats => VisibleVideoRowsIter::Empty,
             },
-            NavTab::Settings => {}
+            NavTab::Settings => VisibleVideoRowsIter::Empty,
         }
-        out
     }
 
     pub(in crate::shell) fn selected_related_row_for_instance(
@@ -738,19 +652,34 @@ impl ShellView {
 
         match action {
             ShortcutAction::ListNext | ShortcutAction::ListPrev => {
-                let rows = self.visible_video_rows();
-                let keys: Vec<ShortcutRowKey> = rows.iter().map(|r| r.key.clone()).collect();
-                let cur = resolve_selected_index(self.shortcut_selected.as_ref(), &keys);
+                let mut len = 0usize;
+                let mut cur = -1isize;
+                for row in self.visible_video_rows() {
+                    if cur < 0
+                        && self
+                            .shortcut_selected
+                            .as_ref()
+                            .is_some_and(|sel| row.matches_key(sel))
+                    {
+                        cur = len as isize;
+                    }
+                    len += 1;
+                }
                 let delta = if action == ShortcutAction::ListNext {
                     1
                 } else {
                     -1
                 };
-                let next = move_index(cur, delta, rows.len());
-                self.shortcut_selected = (next >= 0)
-                    .then(|| rows.get(next as usize).map(|r| r.key.clone()))
+                let next = move_index(cur, delta, len);
+                let target = (next >= 0)
+                    .then(|| {
+                        self.visible_video_rows()
+                            .nth(next as usize)
+                            .map(|r| r.to_owned_row())
+                    })
                     .flatten();
-                if let Some(sel) = (next >= 0).then(|| rows.get(next as usize)).flatten() {
+                self.shortcut_selected = target.as_ref().map(|r| r.key.clone());
+                if let Some(sel) = target {
                     match sel.scroll_target {
                         ShortcutScrollTarget::Related {
                             instance_id,
@@ -825,41 +754,39 @@ impl ShellView {
                 cx.notify();
             }
             ShortcutAction::ListPlay => {
-                let rows = self.visible_video_rows();
-                let keys: Vec<ShortcutRowKey> = rows.iter().map(|r| r.key.clone()).collect();
-                let cur = resolve_selected_index(self.shortcut_selected.as_ref(), &keys);
-                if cur < 0 {
+                let Some(sel) = self.shortcut_selected.as_ref().and_then(|sel_key| {
+                    self.visible_video_rows()
+                        .find(|row| row.matches_key(sel_key))
+                        .map(|row| row.to_owned_row())
+                }) else {
                     self.shortcut_selected = None;
                     return;
-                }
-                if let Some(sel) = rows.get(cur as usize) {
-                    match sel.play_target.clone() {
-                        ShortcutPlayTarget::Feed(feed_item) => {
-                            self.feed_play_item(*feed_item, cx);
-                        }
-                        ShortcutPlayTarget::Related(video_id) => {
-                            self.play_related_video(video_id, cx);
-                        }
-                        ShortcutPlayTarget::Search(video_id) => {
-                            self.search_play_item(video_id, cx);
-                        }
-                        ShortcutPlayTarget::Library(video_id) => {
-                            self.library_play_item(video_id, true, cx);
-                        }
+                };
+                match sel.play_target {
+                    ShortcutPlayTarget::Feed(feed_item) => {
+                        self.feed_play_item(*feed_item, cx);
+                    }
+                    ShortcutPlayTarget::Related(video_id) => {
+                        self.play_related_video(video_id, cx);
+                    }
+                    ShortcutPlayTarget::Search(video_id) => {
+                        self.search_play_item(video_id, cx);
+                    }
+                    ShortcutPlayTarget::Library(video_id) => {
+                        self.library_play_item(video_id, true, cx);
                     }
                 }
             }
             ShortcutAction::ListQueueAdd => {
-                let rows = self.visible_video_rows();
-                let keys: Vec<ShortcutRowKey> = rows.iter().map(|r| r.key.clone()).collect();
-                let cur = resolve_selected_index(self.shortcut_selected.as_ref(), &keys);
-                if cur < 0 {
+                let Some(sel) = self.shortcut_selected.as_ref().and_then(|sel_key| {
+                    self.visible_video_rows()
+                        .find(|row| row.matches_key(sel_key))
+                        .map(|row| row.to_owned_row())
+                }) else {
                     self.shortcut_selected = None;
                     return;
-                }
-                if let Some(sel) = rows.get(cur as usize) {
-                    self.queue_add_video_ref(sel.video.clone(), cx);
-                }
+                };
+                self.queue_add_video_ref(sel.video, cx);
             }
             ShortcutAction::QueueToggle => {
                 self.toggle_queue_panel(cx);
@@ -893,6 +820,7 @@ impl ShellView {
         thumbnail_url: Option<&str>,
         cx: &mut Context<Self>,
     ) {
+        let (_, fallback_url) = resolve_thumbnail_pair(video_id, thumbnail_url);
         let ThumbResolve::NeedsFetch {
             video_id,
             url,
@@ -925,13 +853,307 @@ impl ShellView {
                 } else {
                     view.thumbs.finish_err(&url);
                     if !is_fallback {
-                        let fb = fallback_thumbnail_url(&video_id);
-                        view.ensure_thumbnail_fetch(&video_id, Some(&fb), cx);
+                        if let Some(fb) = fallback_url.as_deref() {
+                            view.ensure_thumbnail_fetch(&video_id, Some(fb), cx);
+                        }
                     }
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+}
+
+/// 可視動画行の借用参照（ショートカット走査中の全行クローンと `Vec` 確保を回避する）。
+#[derive(Clone, Copy)]
+enum VisibleVideoRowRef<'a> {
+    Related {
+        instance_id: u32,
+        row_idx: usize,
+        item: &'a SearchResult,
+    },
+    Feed {
+        display_idx: usize,
+        item: &'a FeedItem,
+    },
+    Search {
+        row_idx: usize,
+        item: &'a SearchResult,
+    },
+    LibraryHistory {
+        row_idx: usize,
+        item: &'a WatchHistory,
+    },
+    LibraryFavorite {
+        row_idx: usize,
+        item: &'a FavoriteEntry,
+    },
+    LibraryWatchLater {
+        row_idx: usize,
+        item: &'a WatchLaterEntry,
+    },
+    LibrarySearch {
+        row_idx: usize,
+        item: &'a LibrarySearchItem,
+    },
+    LibraryPlaylist {
+        row_idx: usize,
+        item: &'a PlaylistEntry,
+    },
+}
+
+impl VisibleVideoRowRef<'_> {
+    /// 現在の選択キーとアロケーションなしで一致判定する。
+    fn matches_key(&self, key: &ShortcutRowKey) -> bool {
+        match (self, key) {
+            (
+                Self::Related {
+                    instance_id, item, ..
+                },
+                ShortcutRowKey::Related(k_inst, k_vid),
+            ) => *instance_id == *k_inst && item.video_id == *k_vid,
+            (Self::Feed { item, .. }, ShortcutRowKey::Feed(k_vid)) => item.video_id == *k_vid,
+            (Self::Search { item, .. }, ShortcutRowKey::Search(k_vid)) => item.video_id == *k_vid,
+            (
+                Self::LibraryHistory { item, .. },
+                ShortcutRowKey::Library(LibraryShortcutTab::History, k_vid),
+            ) => item.video_id == *k_vid,
+            (
+                Self::LibraryFavorite { item, .. },
+                ShortcutRowKey::Library(LibraryShortcutTab::Favorites, k_vid),
+            ) => item.video_id == *k_vid,
+            (
+                Self::LibraryWatchLater { item, .. },
+                ShortcutRowKey::Library(LibraryShortcutTab::WatchLater, k_vid),
+            ) => item.video_id == *k_vid,
+            (
+                Self::LibrarySearch { item, .. },
+                ShortcutRowKey::Library(LibraryShortcutTab::Search, k_vid),
+            ) => item.video_id == *k_vid,
+            (
+                Self::LibraryPlaylist { item, .. },
+                ShortcutRowKey::Library(LibraryShortcutTab::Playlists, k_vid),
+            ) => item.video_id == *k_vid,
+            _ => false,
+        }
+    }
+
+    /// 選択操作確定時の対象 1 件のみ所有型 `VisibleVideoRow` へ実体化する。
+    fn to_owned_row(self) -> VisibleVideoRow {
+        match self {
+            Self::Related {
+                instance_id,
+                row_idx,
+                item,
+            } => VisibleVideoRow {
+                key: ShortcutRowKey::Related(instance_id, item.video_id.clone()),
+                scroll_target: ShortcutScrollTarget::Related {
+                    instance_id,
+                    row_idx,
+                },
+                video: video_ref_from_search(item),
+                play_target: ShortcutPlayTarget::Related(item.video_id.clone()),
+            },
+            Self::Feed { display_idx, item } => VisibleVideoRow {
+                key: ShortcutRowKey::Feed(item.video_id.clone()),
+                scroll_target: ShortcutScrollTarget::Feed { display_idx },
+                video: video_ref_from_feed(item),
+                play_target: ShortcutPlayTarget::Feed(Box::new(item.clone())),
+            },
+            Self::Search { row_idx, item } => VisibleVideoRow {
+                key: ShortcutRowKey::Search(item.video_id.clone()),
+                scroll_target: ShortcutScrollTarget::Search { row_idx },
+                video: video_ref_from_search(item),
+                play_target: ShortcutPlayTarget::Search(item.video_id.clone()),
+            },
+            Self::LibraryHistory { row_idx, item } => VisibleVideoRow {
+                key: ShortcutRowKey::Library(LibraryShortcutTab::History, item.video_id.clone()),
+                scroll_target: ShortcutScrollTarget::Library {
+                    tab: LibraryShortcutTab::History,
+                    row_idx,
+                },
+                video: video_ref_from_history(item),
+                play_target: ShortcutPlayTarget::Library(item.video_id.clone()),
+            },
+            Self::LibraryFavorite { row_idx, item } => VisibleVideoRow {
+                key: ShortcutRowKey::Library(LibraryShortcutTab::Favorites, item.video_id.clone()),
+                scroll_target: ShortcutScrollTarget::Library {
+                    tab: LibraryShortcutTab::Favorites,
+                    row_idx,
+                },
+                video: video_ref_from_favorite(item),
+                play_target: ShortcutPlayTarget::Library(item.video_id.clone()),
+            },
+            Self::LibraryWatchLater { row_idx, item } => VisibleVideoRow {
+                key: ShortcutRowKey::Library(LibraryShortcutTab::WatchLater, item.video_id.clone()),
+                scroll_target: ShortcutScrollTarget::Library {
+                    tab: LibraryShortcutTab::WatchLater,
+                    row_idx,
+                },
+                video: video_ref_from_watch_later(item),
+                play_target: ShortcutPlayTarget::Library(item.video_id.clone()),
+            },
+            Self::LibrarySearch { row_idx, item } => VisibleVideoRow {
+                key: ShortcutRowKey::Library(LibraryShortcutTab::Search, item.video_id.clone()),
+                scroll_target: ShortcutScrollTarget::Library {
+                    tab: LibraryShortcutTab::Search,
+                    row_idx,
+                },
+                video: video_ref_from_library_search(item),
+                play_target: ShortcutPlayTarget::Library(item.video_id.clone()),
+            },
+            Self::LibraryPlaylist { row_idx, item } => VisibleVideoRow {
+                key: ShortcutRowKey::Library(LibraryShortcutTab::Playlists, item.video_id.clone()),
+                scroll_target: ShortcutScrollTarget::Library {
+                    tab: LibraryShortcutTab::Playlists,
+                    row_idx,
+                },
+                video: video_ref_from_playlist_entry(item),
+                play_target: ShortcutPlayTarget::Library(item.video_id.clone()),
+            },
+        }
+    }
+}
+
+/// アクティブ画面の可視動画行をゼロ確保で順次走査する借用イテレータ。
+enum VisibleVideoRowsIter<'a> {
+    Related {
+        cards: std::collections::btree_map::Iter<'a, u32, PlayerCardEntry>,
+        current: Option<(
+            u32,
+            std::iter::Enumerate<std::slice::Iter<'a, SearchResult>>,
+        )>,
+    },
+    Feed {
+        display_rows: std::iter::Enumerate<std::slice::Iter<'a, FeedDisplayRow>>,
+        items: &'a [FeedItem],
+    },
+    Search(std::iter::Enumerate<std::slice::Iter<'a, SearchResult>>),
+    LibraryHistory(std::iter::Enumerate<std::slice::Iter<'a, WatchHistory>>),
+    LibraryFavorite(std::iter::Enumerate<std::slice::Iter<'a, FavoriteEntry>>),
+    LibraryWatchLater(std::iter::Enumerate<std::slice::Iter<'a, WatchLaterEntry>>),
+    LibrarySearch(std::iter::Enumerate<std::slice::Iter<'a, LibrarySearchItem>>),
+    LibraryPlaylist(std::iter::Enumerate<std::slice::Iter<'a, PlaylistEntry>>),
+    Empty,
+}
+
+impl<'a> Iterator for VisibleVideoRowsIter<'a> {
+    type Item = VisibleVideoRowRef<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Related { cards, current } => loop {
+                if let Some((instance_id, items)) = current.as_mut() {
+                    if let Some((row_idx, item)) = items.next() {
+                        return Some(VisibleVideoRowRef::Related {
+                            instance_id: *instance_id,
+                            row_idx,
+                            item,
+                        });
+                    }
+                    *current = None;
+                }
+                let (&instance_id, entry) = cards.next()?;
+                if entry.related.open && !entry.related.loading {
+                    *current = Some((instance_id, entry.related.items.iter().enumerate()));
+                }
+            },
+            Self::Feed {
+                display_rows,
+                items,
+            } => loop {
+                let (display_idx, row) = display_rows.next()?;
+                if let FeedDisplayRow::Item { item_index } = row {
+                    if let Some(item) = items.get(*item_index) {
+                        return Some(VisibleVideoRowRef::Feed { display_idx, item });
+                    }
+                }
+            },
+            Self::Search(iter) => iter
+                .next()
+                .map(|(row_idx, item)| VisibleVideoRowRef::Search { row_idx, item }),
+            Self::LibraryHistory(iter) => iter
+                .next()
+                .map(|(row_idx, item)| VisibleVideoRowRef::LibraryHistory { row_idx, item }),
+            Self::LibraryFavorite(iter) => iter
+                .next()
+                .map(|(row_idx, item)| VisibleVideoRowRef::LibraryFavorite { row_idx, item }),
+            Self::LibraryWatchLater(iter) => iter
+                .next()
+                .map(|(row_idx, item)| VisibleVideoRowRef::LibraryWatchLater { row_idx, item }),
+            Self::LibrarySearch(iter) => iter
+                .next()
+                .map(|(row_idx, item)| VisibleVideoRowRef::LibrarySearch { row_idx, item }),
+            Self::LibraryPlaylist(iter) => iter
+                .next()
+                .map(|(row_idx, item)| VisibleVideoRowRef::LibraryPlaylist { row_idx, item }),
+            Self::Empty => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_feed_item(video_id: &str) -> FeedItem {
+        FeedItem {
+            video_id: video_id.to_string(),
+            channel_id: "UCtest".to_string(),
+            channel_title: Some("TestCh".to_string()),
+            title: format!("Title {video_id}"),
+            thumbnail_url: None,
+            published_at: None,
+            kind: "video".to_string(),
+            is_read: false,
+            broadcast_state: None,
+            broadcast_start_ms: None,
+            description: None,
+        }
+    }
+
+    #[test]
+    fn visible_video_rows_iter_feed_skips_headers_and_matches_keys() {
+        let items = vec![make_feed_item("jNQXAC9IVRw"), make_feed_item("dQw4w9WgXcQ")];
+        let display_rows = [
+            FeedDisplayRow::ChannelHeader {
+                channel_id: "UCtest".to_string(),
+                title: "TestCh".to_string(),
+                count: 2,
+            },
+            FeedDisplayRow::Item { item_index: 1 },
+            FeedDisplayRow::Item { item_index: 99 },
+            FeedDisplayRow::Item { item_index: 0 },
+            FeedDisplayRow::LoadMore,
+        ];
+
+        let iter = VisibleVideoRowsIter::Feed {
+            display_rows: display_rows.iter().enumerate(),
+            items: &items,
+        };
+        let collected: Vec<VisibleVideoRow> = iter.map(|r| r.to_owned_row()).collect();
+        assert_eq!(collected.len(), 2);
+        assert_eq!(collected[0].key, ShortcutRowKey::Feed("dQw4w9WgXcQ".into()));
+        assert!(matches!(
+            collected[0].scroll_target,
+            ShortcutScrollTarget::Feed { display_idx: 1 }
+        ));
+        assert_eq!(collected[1].key, ShortcutRowKey::Feed("jNQXAC9IVRw".into()));
+        assert!(matches!(
+            collected[1].scroll_target,
+            ShortcutScrollTarget::Feed { display_idx: 3 }
+        ));
+
+        let key = ShortcutRowKey::Feed("jNQXAC9IVRw".into());
+        let mut iter2 = VisibleVideoRowsIter::Feed {
+            display_rows: display_rows.iter().enumerate(),
+            items: &items,
+        };
+        let found = iter2.find(|r| r.matches_key(&key)).expect("found");
+        assert!(found.matches_key(&key));
+        assert!(!found.matches_key(&ShortcutRowKey::Search("jNQXAC9IVRw".into())));
+        let owned = found.to_owned_row();
+        assert_eq!(owned.video.video_id, "jNQXAC9IVRw");
     }
 }
