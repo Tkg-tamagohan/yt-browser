@@ -910,6 +910,14 @@ pub fn run_player_window(
     link.set_wake_notify(Some(Arc::new(move || {
         let _ = wake_proxy.send_event(WindowUserEvent::Wake);
     })));
+    #[cfg(not(test))]
+    {
+        // 窓モード限定でシステムフォントを非同期プリウォームし、完了時に 1 回だけ再描画を起床する。
+        let prewarm_link = Arc::clone(&link);
+        crate::subtitle::prewarm_system_font_async(move || {
+            prewarm_link.notify_wake();
+        });
+    }
     let frame_proxy = event_loop.create_proxy();
     link.set_frame_wake_notify(Some(Arc::new(move || {
         let _ = frame_proxy.send_event(WindowUserEvent::FrameArrived);
