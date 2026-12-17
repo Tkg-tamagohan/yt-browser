@@ -1,4 +1,5 @@
 //! `MpvPlayer` のライフサイクル管理（起動・初期監視登録・自動再起動・終了回収）。
+use super::guarded_state::GuardedPlayerState;
 use super::state::{ArmedQueue, FullscreenTrackState, LoadRetryState, SponsorState};
 use super::{observed_properties_for_backend, EventPumpFn, LoadMeasureKind, MpvPlayer, QUIT_GRACE};
 use crate::model::{PlayStatus, PlayerState};
@@ -158,7 +159,7 @@ impl MpvPlayer {
             ytdl_verbose_enabled: AtomicBool::new(false),
             load_gen: AtomicU64::new(0),
             respawn_op: tokio::sync::Mutex::new(()),
-            state: Mutex::new(PlayerState {
+            state: GuardedPlayerState::new(PlayerState {
                 instance_id,
                 video_id: opts.video_id.clone(),
                 pause: false,
@@ -175,7 +176,7 @@ impl MpvPlayer {
                 // 起動直後は mpv 既定。監視経由で実値へ追従する
                 audio_device: "auto".to_string(),
                 // 字幕は再生開始時は既定オフ（--sid=no）。監視経由で実値へ追従する（Issue #428）
-                sub_tracks: Vec::new(),
+                sub_tracks: Arc::from([]),
                 sid: "no".to_string(),
                 is_live: false,
             }),
@@ -334,13 +335,13 @@ impl MpvPlayer {
         *lock(&self.last_healthy) = None;
         self.reset_sponsor_state();
         *lock(&self.video_aspect) = None;
-        {
-            let mut st = lock(&self.state);
+        self.mutate_state(|st| {
+            let changed = st.state != PlayStatus::Idle || st.pause;
             st.state = PlayStatus::Idle;
             st.pause = false;
             // position は保持する（再ロードの開始位置とカード表示の連続性のため）
-        }
-        self.notify_state_dirty();
+            ((), changed)
+        });
 
         let url = format!("https://www.youtube.com/watch?v={}", self.video_id());
         let options = json!({ "start": format!("{}", snap.position) });
@@ -385,20 +386,22 @@ impl MpvPlayer {
 
     /// 指定動画を再生中なら `(再生位置秒, 一時停止フラグ)` を同一ロック下で返す。
     pub(crate) fn position_and_paused_if_video(&self, video_id: &str) -> Option<(f64, bool)> {
-        let st = lock(&self.state);
-        (st.video_id == video_id).then_some((st.position, st.pause))
+        self.state
+            .read(|st| (st.video_id == video_id).then_some((st.position, st.pause)))
     }
 
     /// テスト用: 再生状態（動画 ID・位置・一時停止）を更新し、`state_dirty` を通知する。
     #[cfg(test)]
     pub(crate) fn set_test_playback_state(&self, video_id: &str, position: f64, pause: bool) {
-        {
-            let mut st = lock(&self.state);
+        self.mutate_state(|st| {
+            let changed = st.video_id != video_id
+                || st.position.to_bits() != position.to_bits()
+                || st.pause != pause;
             st.video_id = video_id.to_string();
             st.position = position;
             st.pause = pause;
-        }
-        self.notify_state_dirty();
+            ((), changed)
+        });
     }
 
     /// テスト用: チャットリプレイ同期テスト向けの軽量 `MpvPlayer` を構築する。
@@ -516,7 +519,7 @@ impl MpvPlayer {
             ytdl_verbose_enabled: AtomicBool::new(false),
             load_gen: AtomicU64::new(0),
             respawn_op: tokio::sync::Mutex::new(()),
-            state: Mutex::new(PlayerState {
+            state: GuardedPlayerState::new(PlayerState {
                 instance_id,
                 video_id: video_id.to_string(),
                 pause,
@@ -534,7 +537,7 @@ impl MpvPlayer {
                 media_title: String::new(),
                 format: default_fmt.clone(),
                 audio_device: "auto".to_string(),
-                sub_tracks: Vec::new(),
+                sub_tracks: Arc::from([]),
                 sid: "no".to_string(),
                 is_live: false,
             }),
@@ -638,7 +641,7 @@ impl MpvPlayer {
             ytdl_verbose_enabled: AtomicBool::new(false),
             load_gen: AtomicU64::new(0),
             respawn_op: tokio::sync::Mutex::new(()),
-            state: Mutex::new(PlayerState {
+            state: GuardedPlayerState::new(PlayerState {
                 instance_id: 1,
                 video_id: "VID_A".to_string(),
                 pause: false,
@@ -652,7 +655,7 @@ impl MpvPlayer {
                 media_title: String::new(),
                 format: default_fmt.clone(),
                 audio_device: "auto".to_string(),
-                sub_tracks: Vec::new(),
+                sub_tracks: Arc::from([]),
                 sid: "no".to_string(),
                 is_live: false,
             }),

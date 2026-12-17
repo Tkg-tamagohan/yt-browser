@@ -383,7 +383,7 @@ impl ShellView {
                         }),
                     });
                 }
-                for track in &st.sub_tracks {
+                for track in st.sub_tracks.iter() {
                     let sid_str = track.id.to_string();
                     let active = st.sid == sid_str;
                     let label = crate::logic::format::sub_track_label(track);

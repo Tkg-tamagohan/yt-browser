@@ -108,7 +108,7 @@ impl MpvPlayer {
         let head_video_id = lock(&self.armed)
             .peek_next()
             .map(|item| item.video_id.clone());
-        let paused = lock(&self.state).pause;
+        let paused = self.state.read(|st| st.pause);
         let explicit_format = lock(&self.explicit_format).clone();
         let eligible = self.current_file_loaded.load(Ordering::Acquire)
             && !paused
@@ -267,7 +267,14 @@ impl MpvPlayer {
             self.ytdl_verbose_enabled.store(false, Ordering::Release);
         }
         drop(applied_po);
-        lock(&self.state).format = effective_format.to_string();
+        self.mutate_state(|st| {
+            if st.format != effective_format {
+                st.format = effective_format.to_string();
+                ((), true)
+            } else {
+                ((), false)
+            }
+        });
     }
 
     /// 同梱 `ytb-player` 向けの先読みマニフェスト消費と `load-manifest` 拡張 IPC コマンド生成。
@@ -538,8 +545,7 @@ impl MpvPlayer {
                 .await?;
             }
         }
-        {
-            let mut st = lock(&self.state);
+        self.mutate_state(|st| {
             st.video_id = video_id.to_string();
             st.format = params.ytdl_format;
             st.media_title.clear();
@@ -550,11 +556,11 @@ impl MpvPlayer {
             st.pause = false;
             // 字幕選択は動画ごとにオフ（"no"）へ戻す（Issue #428）。
             // 一覧は次の track-list 通知で再構成される
-            st.sub_tracks.clear();
+            st.sub_tracks = Arc::from([]);
             st.sid = "no".to_string();
             st.is_live = false;
-        }
-        self.notify_state_dirty();
+            ((), true)
+        });
         Ok(())
     }
 }

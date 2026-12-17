@@ -809,15 +809,15 @@ fn parse_meta_snapshot_typed(resp: &RawPlayerResponse) -> MetaSnapshot {
 
 #[cfg(test)]
 fn parse_broadcast_status(v: &Value) -> BroadcastStatus {
-    let LossyRoot(resp) =
-        LossyRoot::<RawPlayerResponse>::deserialize(v).unwrap_or(LossyRoot(RawPlayerResponse::default()));
+    let LossyRoot(resp) = LossyRoot::<RawPlayerResponse>::deserialize(v)
+        .unwrap_or(LossyRoot(RawPlayerResponse::default()));
     parse_broadcast_status_typed(&resp)
 }
 
 #[cfg(test)]
 fn parse_meta_snapshot(v: &Value) -> MetaSnapshot {
-    let LossyRoot(resp) =
-        LossyRoot::<RawPlayerResponse>::deserialize(v).unwrap_or(LossyRoot(RawPlayerResponse::default()));
+    let LossyRoot(resp) = LossyRoot::<RawPlayerResponse>::deserialize(v)
+        .unwrap_or(LossyRoot(RawPlayerResponse::default()));
     parse_meta_snapshot_typed(&resp)
 }
 
@@ -936,15 +936,15 @@ fn parse_video_meta_typed(resp: &RawPlayerResponse) -> Option<VideoRef> {
 
 #[cfg(test)]
 fn parse_description(v: &Value) -> String {
-    let LossyRoot(resp) =
-        LossyRoot::<RawPlayerResponse>::deserialize(v).unwrap_or(LossyRoot(RawPlayerResponse::default()));
+    let LossyRoot(resp) = LossyRoot::<RawPlayerResponse>::deserialize(v)
+        .unwrap_or(LossyRoot(RawPlayerResponse::default()));
     parse_description_typed(&resp)
 }
 
 #[cfg(test)]
 fn parse_video_meta(v: &Value) -> Option<VideoRef> {
-    let LossyRoot(resp) =
-        LossyRoot::<RawPlayerResponse>::deserialize(v).unwrap_or(LossyRoot(RawPlayerResponse::default()));
+    let LossyRoot(resp) = LossyRoot::<RawPlayerResponse>::deserialize(v)
+        .unwrap_or(LossyRoot(RawPlayerResponse::default()));
     parse_video_meta_typed(&resp)
 }
 

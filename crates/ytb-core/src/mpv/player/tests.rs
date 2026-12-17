@@ -2,6 +2,7 @@ use super::{mpv_args, ArmedQueue, LoadRetryState, SpawnOptions};
 use crate::model::QueueArmItem;
 use serde_json::json;
 use std::path::Path;
+use std::sync::Arc;
 
 /// mpv_args 検証用の既定 SpawnOptions。各テストで必要なフィールドだけ
 /// 上書きして使う。
@@ -998,7 +999,7 @@ fn respawn_restore_properties_includes_fullscreen_only_when_active() {
         media_title: "title".to_string(),
         format: "best".to_string(),
         audio_device: "auto".to_string(),
-        sub_tracks: Vec::new(),
+        sub_tracks: Arc::from([]),
         sid: "auto".to_string(),
         is_live: false,
     };
@@ -2200,7 +2201,7 @@ fn issue_428_respawn_restore_properties_and_sid_arg_restore_all_valid_sids() {
         media_title: "title".to_string(),
         format: "best".to_string(),
         audio_device: "auto".to_string(),
-        sub_tracks: Vec::new(),
+        sub_tracks: Arc::from([]),
         sid: sid.to_string(),
         is_live: false,
     };
@@ -3253,4 +3254,49 @@ async fn i475_06_ipc_disconnect_race_after_end_signal_blocks_continue_and_closes
 
         player.abort_pump().await;
     }
+}
+
+/// CORE-OPT-16: `mutate_state` / `apply_property` が変化時のみ `state_gen` を単調増加させ、
+/// `Arc<[SubTrack]>` のポインタ共有と serde 往復が維持されることを検証する。
+#[tokio::test]
+async fn core_opt_16_mutate_state_tracks_generation_and_arc_sub_tracks() {
+    let player = super::MpvPlayer::new_for_replay_test(1, "VID_OPT16", 10.0, false).await;
+    let gen0 = player.state_gen();
+    assert!(gen0 >= 1);
+
+    // 変化なしのプロパティ通知では state_gen が進まない
+    player.apply_property("time-pos", json!(10.0));
+    assert_eq!(player.state_gen(), gen0);
+
+    // 変化ありの通知で state_gen が +1 される
+    player.apply_property("time-pos", json!(12.5));
+    let gen1 = player.state_gen();
+    assert_eq!(gen1, gen0 + 1);
+
+    // track-list 更新で Arc<[SubTrack]> が構築され、スナップショット複製でポインタ共有される
+    let tracks = json!([
+        {"id": 1, "type": "video"},
+        {"id": 2, "type": "sub", "title": "Japanese", "lang": "ja"},
+        {"id": 3, "type": "sub", "title": "English", "lang": "en"}
+    ]);
+    player.apply_property("track-list", tracks.clone());
+    let gen2 = player.state_gen();
+    assert_eq!(gen2, gen1 + 1);
+
+    let (snap_a, snap_gen_a) = player.snapshot_with_gen();
+    let (snap_b, snap_gen_b) = player.snapshot_with_gen();
+    assert_eq!(snap_gen_a, gen2);
+    assert_eq!(snap_gen_b, gen2);
+    assert_eq!(snap_a.sub_tracks.len(), 2);
+    assert!(Arc::ptr_eq(&snap_a.sub_tracks, &snap_b.sub_tracks));
+
+    // 同一 track-list 再送時は state_gen が進まずポインタも不変
+    player.apply_property("track-list", tracks);
+    assert_eq!(player.state_gen(), gen2);
+
+    // serde/rc による JSON 往復で PlayerState（Arc<[SubTrack]> 含む）が完全一致する
+    let json_val = serde_json::to_value(&snap_a).expect("serialize PlayerState");
+    let roundtrip: crate::model::PlayerState =
+        serde_json::from_value(json_val).expect("deserialize PlayerState");
+    assert_eq!(roundtrip, snap_a);
 }

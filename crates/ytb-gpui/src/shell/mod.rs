@@ -31,7 +31,6 @@ use gpui::{
     IntoElement, MouseButton, Render, ScrollHandle, SharedString, Subscription, Task, Window,
     WindowHandle,
 };
-use serde::Deserialize;
 use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::{broadcast, oneshot};
 use ytb_core::chat::ChatPoller;
@@ -48,7 +47,7 @@ use ytb_core::model::{
     VideoBookmark, VideoRef, WatchHistory, YtDlpStatus,
 };
 use ytb_core::mpv::PlayerManager;
-use ytb_core::ports::{EventSink, MonitorProvider, NotifierPort};
+use ytb_core::ports::{AppEvent, EventSink, MonitorProvider, NotifierPort};
 use ytb_core::sponsor::SETTING_SHOW_SEGMENTS;
 use ytb_core::util::http::HttpClients;
 use ytb_core::util::setting_off_disabled;
@@ -151,42 +150,6 @@ impl NavTab {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SponsorSegmentsEvent {
-    instance_id: u32,
-    video_id: String,
-    segments: Vec<SponsorSegment>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SponsorSkippedEvent {
-    category: String,
-    action: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PlayerIdEvent {
-    instance_id: u32,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PlayerRestartedEvent {
-    instance_id: u32,
-    #[serde(default)]
-    attempt: Option<u32>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ChatOpenPanelEvent {
-    instance_id: u32,
-    video_id: String,
-}
-
 /// 独立チャットポップアップ窓のクローズハンドラ登録抽象（上位層 `adapters` への逆参照を防ぐ）。
 pub trait PopupWindowRegistry: Send + Sync {
     fn register_popup(&self, video_id: &str, close_fn: Box<dyn Fn() + Send + Sync>);
@@ -194,8 +157,7 @@ pub trait PopupWindowRegistry: Send + Sync {
 }
 
 /// 独立サブウィンドウ向けにコアイベントバスを新規購読するためのファクトリ関数。
-pub type EventSubscribeFn =
-    Arc<dyn Fn() -> broadcast::Receiver<(String, serde_json::Value)> + Send + Sync>;
+pub type EventSubscribeFn = Arc<dyn Fn() -> broadcast::Receiver<Arc<AppEvent>> + Send + Sync>;
 
 /// シェル構築時に渡す依存一式。
 pub struct ShellInit {
@@ -215,7 +177,7 @@ pub struct ShellInit {
     pub meta_resolver: Arc<MetaResolver>,
     pub live_wait: Arc<LiveWaitPoller>,
     pub event_sink: Arc<dyn EventSink>,
-    pub event_rx: broadcast::Receiver<(String, serde_json::Value)>,
+    pub event_rx: broadcast::Receiver<Arc<AppEvent>>,
     pub pending_urls: Arc<PendingOpenUrls>,
     pub notifier: Arc<dyn NotifierPort>,
     pub monitor_provider: Arc<dyn MonitorProvider>,
@@ -1449,8 +1411,8 @@ impl ShellView {
                     let coalesced = events::coalesce_event_batch(batch);
                     let _ = this.update(cx, |view, cx| {
                         let mut needs_notify = false;
-                        for (event, payload) in coalesced {
-                            needs_notify |= view.handle_core_event(&event, payload, cx);
+                        for ev in coalesced {
+                            needs_notify |= view.handle_core_event(&ev, cx);
                         }
                         if let Some(skipped) = lagged_skipped {
                             view.resync_after_event_bus_lag(skipped, cx);

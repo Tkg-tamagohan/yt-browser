@@ -11,7 +11,7 @@ use regex::RegexSet;
 
 use crate::db::{Db, DbError};
 use crate::model::{ChatStatus, Filter};
-use crate::ports::{emit_event, EventSink};
+use crate::ports::{emit_event, AppEvent, EventSink};
 use crate::util::lock;
 
 /// コンパイル済み正規表現群。通常は `RegexSet` へ束ねるが、合算サイズ上限等で
@@ -447,15 +447,14 @@ impl NgMatcher {
             // で届ける既存の IPC 契約をそのまま維持する
             emit_event(
                 self.events.as_ref(),
-                "chat://status",
-                &ChatStatus {
+                AppEvent::ChatStatus(ChatStatus {
                     video_id: None,
                     level: "warn".to_string(),
                     message: format!(
                         "コンパイルに失敗したフィルタを除外しました（{} 件）",
                         m.invalid_patterns().len()
                     ),
-                },
+                }),
             );
         }
         *lock(&self.current) = Arc::new(m);

@@ -16,7 +16,7 @@ use tokio::time::Instant;
 
 use crate::db::{Db, PollTarget};
 use crate::model::{FeedNewItems, FeedReadUpdated, FeedStatus};
-use crate::ports::{emit_event, EventSink, NotifierPort};
+use crate::ports::{emit_event, AppEvent, EventSink, NotifierPort};
 use crate::util::http::{read_bounded_text, BoundedReadError};
 use crate::util::shorts_cache::{ShortsProbeCache, ShortsProbeStatus, SHORTS_PROBE_CONCURRENCY};
 use crate::util::{lock, ShutdownToken};
@@ -861,7 +861,7 @@ impl FeedPoller {
         if new_total > 0 {
             if let Some(events) = &self.events {
                 let payload = FeedNewItems { count: new_total };
-                emit_event(events.as_ref(), "feed://new_items", &payload);
+                emit_event(events.as_ref(), AppEvent::FeedNewItems(payload));
             }
             self.notify_new_items(new_total);
         }
@@ -925,7 +925,7 @@ impl FeedPoller {
             level: level.to_string(),
             message,
         };
-        emit_event(events.as_ref(), "feed://status", &payload);
+        emit_event(events.as_ref(), AppEvent::FeedStatus(payload));
     }
 
     /// 新着検出時のデスクトップ通知（FR-58、仕様決定 CI）。
@@ -979,7 +979,7 @@ impl FeedPoller {
                 tracing::debug!(count = n, "自動既読を適用");
                 if let Some(events) = &self.events {
                     let payload = FeedReadUpdated { count: n as usize };
-                    emit_event(events.as_ref(), "feed://read_updated", &payload);
+                    emit_event(events.as_ref(), AppEvent::FeedReadUpdated(payload));
                 }
             }
             Err(e) => {
@@ -1068,7 +1068,7 @@ async fn detect_shorts(
                 let payload = FeedNewItems {
                     count: shorts.len(),
                 };
-                emit_event(events, "feed://kind_updated", &payload);
+                emit_event(events, AppEvent::FeedKindUpdated(payload));
             }
             Err(e) => {
                 tracing::warn!(error = %e, "kind=short の保存に失敗");
@@ -1089,7 +1089,7 @@ mod w2a_feed_tests {
 
     struct NoopEvents;
     impl EventSink for NoopEvents {
-        fn emit_json(&self, _event: &str, _payload: serde_json::Value) {}
+        fn emit(&self, _event: Arc<AppEvent>) {}
     }
 
     fn test_poller_with_urls(

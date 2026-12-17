@@ -5,7 +5,7 @@ use crate::model::{PlayStatus, PlayerAction};
 use crate::mpv::error_diag::{self, PlaybackErrorKind, YtdlErrorBuffer, END_MARKER_WAIT};
 use crate::mpv::player_args::video_aspect_of;
 use crate::mpv::IpcEvent;
-use crate::ports::emit_event;
+use crate::ports::{emit_event, AppEvent};
 use crate::util::lock;
 use std::future::Future;
 use std::pin::Pin;
@@ -119,11 +119,11 @@ pub(super) async fn event_pump(player: Arc<MpvPlayer>, mut rx: mpsc::Receiver<Ip
                     player.clear_load_requested_at();
                     player.end_loading();
                     player.on_end_file_for_prefetch();
-                    {
-                        let mut st = lock(&player.state);
+                    player.mutate_state(|st| {
+                        let changed = st.state != PlayStatus::Ended;
                         st.state = PlayStatus::Ended;
-                    }
-                    player.notify_state_dirty();
+                        ((), changed)
+                    });
                     let signal = if is_continuable_end_reason(&reason)
                         && player.is_ipc_disconnected().await
                     {
@@ -174,11 +174,11 @@ pub(super) async fn event_pump(player: Arc<MpvPlayer>, mut rx: mpsc::Receiver<Ip
                 if !player.terminal.on_disconnect() {
                     continue;
                 }
-                {
-                    let mut st = lock(&player.state);
+                player.mutate_state(|st| {
+                    let changed = st.state != PlayStatus::Ended;
                     st.state = PlayStatus::Ended;
-                }
-                player.notify_state_dirty();
+                    ((), changed)
+                });
                 let _ = player.ended_tx.send(EndedSignal::plain("process_exit"));
             }
         }
@@ -285,11 +285,11 @@ async fn handle_load_error(player: Arc<MpvPlayer>, expected_gen: u64) {
     player.clear_load_requested_at();
     player.end_loading();
     player.on_end_file_for_prefetch();
-    {
-        let mut st = lock(&player.state);
+    player.mutate_state(|st| {
+        let changed = st.state != PlayStatus::Ended;
         st.state = PlayStatus::Ended;
-    }
-    player.notify_state_dirty();
+        ((), changed)
+    });
     let allow_continue = !player.is_ipc_disconnected().await;
     let _ = player
         .ended_tx
@@ -310,7 +310,7 @@ fn emit_sponsor_skipped(player: &MpvPlayer, seg: &crate::sponsor::ActiveSegment)
         segment: [seg.start, seg.end],
         action: crate::sponsor::action_name(seg.action),
     };
-    emit_event(player.events.as_ref(), "sponsor://skipped", &payload);
+    emit_event(player.events.as_ref(), AppEvent::SponsorSkipped(payload));
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -889,7 +889,10 @@ async fn player_lossy_deserialize_tolerates_mismatched_types_and_rejects_broken_
     assert_eq!(snap.playability, None);
     assert_eq!(snap.is_live_content, None);
     assert_eq!(snap.description, "");
-    assert_eq!(snap.published_at.as_deref(), Some("2026-11-27T10:00:00+00:00"));
+    assert_eq!(
+        snap.published_at.as_deref(),
+        Some("2026-11-27T10:00:00+00:00")
+    );
     assert!(snap.broadcast.has_details);
     assert_eq!(snap.broadcast.is_live_now, None);
     assert_eq!(snap.broadcast.start_ms, None);
@@ -910,7 +913,11 @@ async fn player_lossy_deserialize_tolerates_mismatched_types_and_rejects_broken_
     }"#;
     let LossyRoot(raw_non_obj) =
         serde_json::from_slice::<LossyRoot<RawPlayerResponse>>(non_obj_details).unwrap();
-    assert!(!parse_meta_snapshot_typed(&raw_non_obj).broadcast.has_details);
+    assert!(
+        !parse_meta_snapshot_typed(&raw_non_obj)
+            .broadcast
+            .has_details
+    );
 
     // 2) HTTP 経由の meta_snapshot で型揺れ許容・構文不正拒否を確認
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -921,8 +928,12 @@ async fn player_lossy_deserialize_tolerates_mismatched_types_and_rejects_broken_
                 let mut buf = [0u8; 4096];
                 let _ = stream.read(&mut buf).await;
                 let body = match idx {
-                    0 => r#"<html>"INNERTUBE_API_KEY":"k1","INNERTUBE_CONTEXT_CLIENT_VERSION":"1.0","VISITOR_DATA":"v1"</html>"#,
-                    1 => r#"{"playabilityStatus":{"status":"OK"},"videoDetails":{"isLiveContent":"bad","shortDescription":123},"microformat":{"playerMicroformatRenderer":{"publishDate":"2026-11-27T10:00:00Z","liveBroadcastDetails":{"isLiveNow":true,"startTimestamp":999}}}}"#,
+                    0 => {
+                        r#"<html>"INNERTUBE_API_KEY":"k1","INNERTUBE_CONTEXT_CLIENT_VERSION":"1.0","VISITOR_DATA":"v1"</html>"#
+                    }
+                    1 => {
+                        r#"{"playabilityStatus":{"status":"OK"},"videoDetails":{"isLiveContent":"bad","shortDescription":123},"microformat":{"playerMicroformatRenderer":{"publishDate":"2026-11-27T10:00:00Z","liveBroadcastDetails":{"isLiveNow":true,"startTimestamp":999}}}}"#
+                    }
                     _ => "{broken",
                 };
                 let resp = format!(
@@ -944,7 +955,10 @@ async fn player_lossy_deserialize_tolerates_mismatched_types_and_rejects_broken_
     assert_eq!(snap.playability.as_deref(), Some("OK"));
     assert_eq!(snap.is_live_content, None);
     assert_eq!(snap.description, "");
-    assert_eq!(snap.published_at.as_deref(), Some("2026-11-27T10:00:00+00:00"));
+    assert_eq!(
+        snap.published_at.as_deref(),
+        Some("2026-11-27T10:00:00+00:00")
+    );
     assert!(snap.broadcast.has_details);
     assert_eq!(snap.broadcast.is_live_now, Some(true));
     assert_eq!(snap.broadcast.start_ms, None);
@@ -970,5 +984,8 @@ async fn extract_watch_chat_bootstrap_parses_html_on_blocking_pool() {
     let (window, cont) = extract_watch_chat_bootstrap(html).await.unwrap();
     assert!(window.is_ended());
     assert_eq!(window.length_secs, Some(600));
-    assert_eq!(cont, Some(("tok_replay_1".to_string(), ContinuationKind::Replay)));
+    assert_eq!(
+        cont,
+        Some(("tok_replay_1".to_string(), ContinuationKind::Replay))
+    );
 }

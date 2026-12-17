@@ -20,7 +20,7 @@ use tracing::{debug, warn};
 use crate::db::{Db, DbError, MetaResolveTarget, ResolveMetaParams};
 use crate::innertube::{is_transient_or_blocked_playability, InnerTube, InnerTubeError};
 use crate::model::{classify_broadcast_meta, classify_kind, FeedNewItems};
-use crate::ports::{emit_event, EventSink};
+use crate::ports::{emit_event, AppEvent, EventSink};
 use crate::util::shorts_cache::{ShortsProbeCache, ShortsProbeStatus, SHORTS_PROBE_CONCURRENCY};
 use crate::util::{lock, ShutdownToken};
 use crate::ytapi::{QuotaBucket, YtApi, VIDEOS_BATCH_MAX};
@@ -226,7 +226,7 @@ impl MetaResolver {
             if changed > 0 {
                 if let Some(events) = &self.events {
                     let payload = FeedNewItems { count: changed };
-                    emit_event(events.as_ref(), "feed://kind_updated", &payload);
+                    emit_event(events.as_ref(), AppEvent::FeedKindUpdated(payload));
                 }
             }
 

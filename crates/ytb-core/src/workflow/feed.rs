@@ -292,7 +292,7 @@ mod tests {
     use super::*;
 
     struct CapturingEvents {
-        events: Mutex<Vec<(String, serde_json::Value)>>,
+        events: Mutex<Vec<Arc<crate::ports::AppEvent>>>,
     }
 
     impl CapturingEvents {
@@ -302,14 +302,14 @@ mod tests {
             }
         }
 
-        fn snapshot(&self) -> Vec<(String, serde_json::Value)> {
+        fn snapshot(&self) -> Vec<Arc<crate::ports::AppEvent>> {
             crate::util::lock(&self.events).clone()
         }
     }
 
     impl EventSink for CapturingEvents {
-        fn emit_json(&self, event: &str, payload: serde_json::Value) {
-            crate::util::lock(&self.events).push((event.to_string(), payload));
+        fn emit(&self, event: Arc<crate::ports::AppEvent>) {
+            crate::util::lock(&self.events).push(event);
         }
     }
 
@@ -684,10 +684,12 @@ mod tests {
 
         // feed://status に開始 info と失敗 warn が送出されている
         let captured = events.snapshot();
-        let statuses: Vec<FeedStatus> = captured
-            .into_iter()
-            .filter(|(ev, _)| ev == "feed://status")
-            .filter_map(|(_, v)| serde_json::from_value(v).ok())
+        let statuses: Vec<&FeedStatus> = captured
+            .iter()
+            .filter_map(|ev| match ev.as_ref() {
+                crate::ports::AppEvent::FeedStatus(st) => Some(st),
+                _ => None,
+            })
             .collect();
         assert!(statuses.iter().any(|s| s.level == "info"));
         assert!(statuses
