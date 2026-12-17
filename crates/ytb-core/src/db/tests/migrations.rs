@@ -103,6 +103,7 @@ fn migrate_v4_normalizes_uc_less_channel_ids() {
         path: Arc::new(None),
         history_suppressed: Arc::new(Mutex::new(HashSet::new())),
         import_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        settings_cache: Arc::new(RwLock::new(HashMap::new())),
     };
     db.migrate().unwrap();
 

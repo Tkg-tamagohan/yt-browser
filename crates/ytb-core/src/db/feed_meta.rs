@@ -67,7 +67,7 @@ impl Db {
     /// ここに出ないが、投稿日時・説明文が欠けていればその旗だけで選ばれる。
     pub fn meta_resolve_targets(&self, limit: usize) -> Result<Vec<MetaResolveTarget>, DbError> {
         self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT video_id, kind,
                         (published_at IS NULL) AS needs_published,
                         (kind_state <> 1)      AS needs_kind,
@@ -285,7 +285,7 @@ impl Db {
             return Ok(Vec::new());
         }
         self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT video_id, broadcast_state, broadcast_start_ms, broadcast_checked_at_ms,
                         CAST(strftime('%s', first_seen_at) AS INTEGER) * 1000 AS first_seen_ms
                    FROM videos
@@ -356,7 +356,7 @@ impl Db {
     /// アクティブな `live` / `upcoming` 行が 0 件なら `Ok(None)`（無期限待機可能）。
     pub fn next_broadcast_refresh_delay_ms(&self, now_ms: i64) -> Result<Option<i64>, DbError> {
         self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT broadcast_state, broadcast_start_ms, broadcast_checked_at_ms,
                         CAST(strftime('%s', first_seen_at) AS INTEGER) * 1000 AS first_seen_ms
                    FROM videos
@@ -486,7 +486,7 @@ fn apply_broadcast_columns_tx(
     now_ms: i64,
     ingested_only: bool,
 ) -> Result<bool, DbError> {
-    let mut stmt = tx.prepare(
+    let mut stmt = tx.prepare_cached(
         "SELECT kind, ingested, broadcast_state, broadcast_start_ms, broadcast_checked_at_ms
            FROM videos WHERE video_id = ?1",
     )?;

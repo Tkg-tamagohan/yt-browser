@@ -161,7 +161,7 @@ impl Db {
         conn: &Connection,
         video_id: &str,
     ) -> Result<Option<WatchHistory>, DbError> {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT video_id, title, channel_id, channel_title,
                     position_sec, duration_sec, last_watched_at, completed
              FROM watch_history WHERE video_id = ?1",
@@ -199,7 +199,7 @@ impl Db {
             .filter(|q| !q.is_empty())
             .map(like_pattern);
         self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT video_id, title, channel_id, channel_title,
                         position_sec, duration_sec, last_watched_at, completed, rowid
                  FROM watch_history
@@ -265,27 +265,47 @@ impl Db {
     ///   `datetime('now')`（UTC）で保存されるため UTC 基準の暦日とする。
     pub fn history_stats(&self) -> Result<HistoryStats, DbError> {
         // 行ごとの視聴量見積もりを共通表現にして 3 つの集計で共有する
-        const SEC_EXPR: &str =
-            "CASE WHEN completed <> 0 THEN COALESCE(duration_sec, position_sec) \
-                  ELSE position_sec END";
+        macro_rules! sec_expr {
+            () => {
+                "CASE WHEN completed <> 0 THEN COALESCE(duration_sec, position_sec) \
+                      ELSE position_sec END"
+            };
+        }
+        const TOTAL_SQL: &str = concat!(
+            "SELECT COALESCE(SUM(",
+            sec_expr!(),
+            "), 0), COUNT(*) FROM watch_history"
+        );
+        const BY_CHANNEL_SQL: &str = concat!(
+            "SELECT NULLIF(channel_id, '') AS cid,
+                    CASE WHEN NULLIF(channel_id, '') IS NULL THEN NULL
+                         ELSE MAX(NULLIF(channel_title, '')) END,
+                    SUM(",
+            sec_expr!(),
+            "), COUNT(*)
+             FROM watch_history
+             GROUP BY cid
+             ORDER BY SUM(",
+            sec_expr!(),
+            ") DESC, cid
+             LIMIT ?1"
+        );
+        const BY_DAY_SQL: &str = concat!(
+            "SELECT date(last_watched_at), SUM(",
+            sec_expr!(),
+            "), COUNT(*)
+             FROM watch_history
+             GROUP BY date(last_watched_at)
+             ORDER BY date(last_watched_at) DESC"
+        );
         self.with_read_tx(|conn| {
-            let (total_sec, entry_count) = conn.query_row(
-                &format!("SELECT COALESCE(SUM({SEC_EXPR}), 0), COUNT(*) FROM watch_history"),
-                [],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-            )?;
+            let (total_sec, entry_count) = {
+                let mut stmt = conn.prepare_cached(TOTAL_SQL)?;
+                stmt.query_row([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?
+            };
             let mut by_channel = Vec::new();
             {
-                let mut stmt = conn.prepare(&format!(
-                    "SELECT NULLIF(channel_id, '') AS cid,
-                            CASE WHEN NULLIF(channel_id, '') IS NULL THEN NULL
-                                 ELSE MAX(NULLIF(channel_title, '')) END,
-                            SUM({SEC_EXPR}), COUNT(*)
-                     FROM watch_history
-                     GROUP BY cid
-                     ORDER BY SUM({SEC_EXPR}) DESC, cid
-                     LIMIT ?1"
-                ))?;
+                let mut stmt = conn.prepare_cached(BY_CHANNEL_SQL)?;
                 let mut rows = stmt.query([HISTORY_STATS_MAX_CHANNELS])?;
                 while let Some(row) = rows.next()? {
                     by_channel.push(HistoryChannelStat {
@@ -298,12 +318,7 @@ impl Db {
             }
             let mut by_day = Vec::new();
             {
-                let mut stmt = conn.prepare(&format!(
-                    "SELECT date(last_watched_at), SUM({SEC_EXPR}), COUNT(*)
-                     FROM watch_history
-                     GROUP BY date(last_watched_at)
-                     ORDER BY date(last_watched_at) DESC"
-                ))?;
+                let mut stmt = conn.prepare_cached(BY_DAY_SQL)?;
                 let mut rows = stmt.query([])?;
                 while let Some(row) = rows.next()? {
                     by_day.push(HistoryDayStat {

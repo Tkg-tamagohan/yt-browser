@@ -24,20 +24,31 @@ mod settings;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use rusqlite::{Connection, OpenFlags};
 use thiserror::Error;
+
+/// SQLite 接続ごとの Prepared Statement キャッシュ容量（CORE-OPT-03）。
+/// フィード 24 分岐と主要クエリを追い出しなく収容するため 64 に拡張する。
+const DB_STMT_CACHE_CAPACITY: usize = 64;
+
+/// 起動時に単一クエリ・単一 `read_conn` 獲得で取得する DB メタ情報（CORE-OPT-02）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartupMeta {
+    pub schema_version: u32,
+    pub local_tz_offset_minutes: i32,
+}
 
 pub use channels::PollTarget;
 pub use library::PlaylistImportItem;
 // IngestOutcome と BroadcastRefreshTarget は戻り値型としてのみ使われ外部から名前参照されないが、
 // 公開面（crate::db::IngestOutcome 等）を維持するため re-export する。
 #[allow(unused_imports)]
-pub use feed::{IngestOutcome, NewVideo, SubscribeArgs, FEED_LIST_LIMIT};
+pub use feed::{FeedEnterSnapshot, IngestOutcome, NewVideo, SubscribeArgs, FEED_LIST_LIMIT};
 #[allow(unused_imports)]
 pub use feed_meta::{BroadcastRefreshTarget, MetaResolveTarget, ResolveMetaParams};
 
@@ -86,21 +97,34 @@ pub struct Db {
     /// 非同期同期（`playlist_sync`）の通信中に別バックアップへ復元された場合、
     /// 同一 ID・同一 `source_list_id` であっても古い同期結果を適用しないために照合する。
     import_epoch: Arc<AtomicU64>,
+    /// `settings` テーブルの Write-Through インメモリキャッシュ（CORE-OPT-02）。
+    /// `Db::connect` / `Db::connect_in_memory` の `migrate()` 直後に即時ロードし、
+    /// `Option` 不使用とロック順序 `conn` → `read_conn` → `settings_cache` 固定により
+    /// ABA レースとデッドロックを構造的に排除する。
+    settings_cache: Arc<RwLock<HashMap<String, String>>>,
 }
 
 impl Db {
     /// `path` のデータベースを開き、未適用マイグレーションをすべて適用する。
     pub fn connect(path: &Path) -> Result<Self, DbError> {
-        let conn = Connection::open(path)?;
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.set_prepared_statement_cache_capacity(DB_STMT_CACHE_CAPACITY);
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
             read_conn: Arc::new(Mutex::new(None)),
             path: Arc::new(Some(path.to_path_buf())),
             history_suppressed: Arc::new(Mutex::new(HashSet::new())),
             import_epoch: Arc::new(AtomicU64::new(0)),
+            settings_cache: Arc::new(RwLock::new(HashMap::new())),
         };
         db.init_pragmas()?;
         db.migrate()?;
+        db.load_settings_cache()?;
         // WAL モードとスキーマ初期化の完了後に読み取り専用接続を開く（Phase 3B / Issue #242）。
         let rconn = open_read_conn(path)?;
         *db.read_conn.lock().map_err(|_| DbError::Poisoned)? = Some(rconn);
@@ -112,17 +136,37 @@ impl Db {
     /// `:memory:` は別接続を開くと空 DB になるため、`read_conn = None` で `conn` へフォールバックする。
     #[cfg(any(test, feature = "test-support"))]
     pub fn connect_in_memory() -> Result<Self, DbError> {
-        let conn = Connection::open_in_memory()?;
+        let conn = Connection::open_in_memory_with_flags(
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.set_prepared_statement_cache_capacity(DB_STMT_CACHE_CAPACITY);
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
             read_conn: Arc::new(Mutex::new(None)),
             path: Arc::new(None),
             history_suppressed: Arc::new(Mutex::new(HashSet::new())),
             import_epoch: Arc::new(AtomicU64::new(0)),
+            settings_cache: Arc::new(RwLock::new(HashMap::new())),
         };
         db.init_pragmas()?;
         db.migrate()?;
+        db.load_settings_cache()?;
         Ok(db)
+    }
+
+    /// `migrate()` 完了直後に `conn` から全設定を即時ロードして `settings_cache` を初期化する。
+    fn load_settings_cache(&self) -> Result<(), DbError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare_cached("SELECT key, value FROM settings")?;
+        let mut rows = stmt.query([])?;
+        let mut map = HashMap::new();
+        while let Some(row) = rows.next()? {
+            map.insert(row.get::<_, String>(0)?, row.get::<_, String>(1)?);
+        }
+        *self.settings_cache.write().map_err(|_| DbError::Poisoned)? = map;
+        Ok(())
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Connection>, DbError> {
@@ -215,17 +259,20 @@ impl Db {
     fn init_pragmas(&self) -> Result<(), DbError> {
         let conn = self.lock()?;
         // 並行接続（Native Messaging 読み取りやバックグラウンドワーカー）との競合時に
-        // 即座に SQLITE_BUSY で失敗しないよう待機時間を設ける
+        // 即座に SQLITE_BUSY で失敗しないよう待機時間を設ける（rusqlite API 維持）。
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        // WAL モード下で同期負荷を低減する（決定 A: アプリクラッシュ時の ACID は維持し、
-        // OS 電源断時の直近数秒コミット巻き戻り可能性を許容する）。
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
-        // ソートや集計の一時領域をメモリ上に置く。
-        conn.pragma_update(None, "temp_store", "MEMORY")?;
-        // ページキャッシュ上限を約 8 MiB に固定する（負数は KiB 指定）。
-        conn.pragma_update(None, "cache_size", -8000)?;
-        conn.pragma_update(None, "foreign_keys", "ON")?;
+        // 残りの PRAGMA は 1 回の execute_batch に統合して接続初期化コストを削減する（CORE-OPT-03）。
+        // - journal_mode = WAL / synchronous = NORMAL（決定 A: アプリクラッシュ時の ACID 維持）
+        // - temp_store = MEMORY（ソート・集計一時領域をメモリ配置）
+        // - cache_size = -8000（ページキャッシュ上限約 8 MiB）
+        // - foreign_keys = ON
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -8000;
+             PRAGMA foreign_keys = ON;",
+        )?;
         Ok(())
     }
 
@@ -306,11 +353,9 @@ impl Db {
     /// 日時整形ライブラリを持たないため SQLite の `localtime` 修飾子で生成する。
     pub fn local_timestamp(&self) -> Result<String, DbError> {
         self.with_read_conn(|conn| {
-            let ts: String = conn.query_row(
-                "SELECT strftime('%Y%m%d%H%M%S', 'now', 'localtime')",
-                [],
-                |row| row.get(0),
-            )?;
+            let mut stmt =
+                conn.prepare_cached("SELECT strftime('%Y%m%d%H%M%S', 'now', 'localtime')")?;
+            let ts: String = stmt.query_row([], |row| row.get(0))?;
             Ok(ts)
         })
     }
@@ -318,11 +363,10 @@ impl Db {
     /// UTC からローカル時刻へのオフセット（分）。例: JST は `+540`。
     pub fn local_tz_offset_minutes(&self) -> Result<i32, DbError> {
         self.with_read_conn(|conn| {
-            let mins: i64 = conn.query_row(
+            let mut stmt = conn.prepare_cached(
                 "SELECT CAST((strftime('%s', datetime('now', 'localtime')) - strftime('%s', datetime('now'))) / 60 AS INTEGER)",
-                [],
-                |row| row.get(0),
             )?;
+            let mins: i64 = stmt.query_row([], |row| row.get(0))?;
             Ok(mins as i32)
         })
     }
@@ -330,12 +374,30 @@ impl Db {
     /// 現在のスキーマバージョン（適用済みの最大 version）。
     pub fn schema_version(&self) -> Result<u32, DbError> {
         self.with_read_conn(|conn| {
-            let v = conn.query_row(
-                "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
-                [],
-                |row| row.get(0),
-            )?;
+            let mut stmt =
+                conn.prepare_cached("SELECT COALESCE(MAX(version), 0) FROM schema_migrations")?;
+            let v = stmt.query_row([], |row| row.get(0))?;
             Ok(v)
+        })
+    }
+
+    /// 起動時メタ情報（`schema_version` と `local_tz_offset_minutes`）を単一 `read_conn` 獲得・
+    /// 単一クエリで返す（CORE-OPT-02）。
+    pub fn startup_meta(&self) -> Result<StartupMeta, DbError> {
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT (SELECT COALESCE(MAX(version), 0) FROM schema_migrations),
+                        CAST((strftime('%s', datetime('now', 'localtime')) - strftime('%s', datetime('now'))) / 60 AS INTEGER)",
+            )?;
+            let meta = stmt.query_row([], |row| {
+                let schema_version: u32 = row.get(0)?;
+                let tz_offset: i64 = row.get(1)?;
+                Ok(StartupMeta {
+                    schema_version,
+                    local_tz_offset_minutes: tz_offset as i32,
+                })
+            })?;
+            Ok(meta)
         })
     }
 }
@@ -346,11 +408,14 @@ fn open_read_conn(path: &Path) -> Result<Connection, DbError> {
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
+    conn.set_prepared_statement_cache_capacity(DB_STMT_CACHE_CAPACITY);
     conn.busy_timeout(std::time::Duration::from_millis(5000))?;
-    conn.pragma_update(None, "query_only", "ON")?;
-    conn.pragma_update(None, "temp_store", "MEMORY")?;
     // 読み取り接続のページキャッシュ上限を約 4 MiB に設定する（負数は KiB 指定）。
-    conn.pragma_update(None, "cache_size", -4000)?;
+    conn.execute_batch(
+        "PRAGMA query_only = ON;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -4000;",
+    )?;
     Ok(conn)
 }
 
@@ -368,4 +433,117 @@ pub(crate) fn like_pattern(raw: &str) -> String {
     }
     p.push('%');
     p
+}
+
+#[cfg(test)]
+mod opt_unit_tests {
+    use super::*;
+    use crate::model::FeedFilter;
+
+    #[test]
+    fn startup_meta_matches_individual_queries_for_memory_and_file_db() {
+        let mem = Db::connect_in_memory().unwrap();
+        let meta = mem.startup_meta().unwrap();
+        assert_eq!(meta.schema_version, mem.schema_version().unwrap());
+        assert_eq!(
+            meta.local_tz_offset_minutes,
+            mem.local_tz_offset_minutes().unwrap()
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("startup_meta.db");
+        let file_db = Db::connect(&db_path).unwrap();
+        let file_meta = file_db.startup_meta().unwrap();
+        assert_eq!(file_meta.schema_version, file_db.schema_version().unwrap());
+        assert_eq!(
+            file_meta.local_tz_offset_minutes,
+            file_db.local_tz_offset_minutes().unwrap()
+        );
+    }
+
+    #[test]
+    fn settings_cache_eager_load_write_through_and_direct_settings_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("settings_cache.db");
+        {
+            let db = Db::connect(&db_path).unwrap();
+            db.setting_set("ui.theme", "dark").unwrap();
+            db.setting_set("ytdlp.path", "C:\\custom\\yt-dlp.exe")
+                .unwrap();
+        }
+        // 再接続直後に migrate() 後即時ロードでキャッシュから O(1) 取得できること
+        let db = Db::connect(&db_path).unwrap();
+        assert_eq!(db.setting_get("ui.theme").unwrap().as_deref(), Some("dark"));
+        assert_eq!(
+            db.setting_get("ytdlp.path").unwrap().as_deref(),
+            Some("C:\\custom\\yt-dlp.exe")
+        );
+
+        // 直接 SQL 書き換え時は settings_list が SQLite 直接読込を維持すること（RC-10 保護）
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('direct.sql', 'visible')",
+                [],
+            )
+            .unwrap();
+        }
+        let all = db.settings_list().unwrap();
+        assert!(all.iter().any(|(k, v)| k == "direct.sql" && v == "visible"));
+    }
+
+    #[test]
+    fn feed_list_filtered_for_ui_respects_need_desc_and_clamps_capacity() {
+        let db = Db::connect_in_memory().unwrap();
+        let ch = "UCUiFeedTest000000000001";
+        db.feed_subscribe(&SubscribeArgs {
+            channel_id: ch,
+            title: "UIテストCH",
+            thumbnail_url: None,
+            category_id: None,
+            entries: &[NewVideo {
+                video_id: "uiVid000001",
+                channel_id: ch,
+                channel_title: "UIテストCH",
+                title: "動画A",
+                thumbnail_url: None,
+                published_at: Some("2025-05-01T00:00:00Z"),
+                kind: "video",
+            }],
+            etag: None,
+            last_modified: None,
+        })
+        .unwrap();
+        db.videos_set_description("uiVid000001", "秘密の説明")
+            .unwrap();
+
+        // need_desc == false: keep には None が渡り、limit=usize::MAX でもクランプされてパニックしない
+        let seen_desc = std::cell::RefCell::new(None);
+        let items_no_desc = db
+            .feed_list_filtered_for_ui(&FeedFilter::default(), true, usize::MAX, false, |_, d| {
+                *seen_desc.borrow_mut() = d.map(str::to_string);
+                true
+            })
+            .unwrap();
+        assert_eq!(*seen_desc.borrow(), None);
+        assert_eq!(items_no_desc.len(), 1);
+        assert_eq!(items_no_desc[0].description, None);
+
+        // need_desc == true: keep に借用 &str が渡るが返却 FeedItem.description は None のまま
+        let items_with_desc = db
+            .feed_list_filtered_for_ui(&FeedFilter::default(), true, 10, true, |_, d| {
+                *seen_desc.borrow_mut() = d.map(str::to_string);
+                d != Some("秘密の説明")
+            })
+            .unwrap();
+        assert_eq!(seen_desc.borrow().as_deref(), Some("秘密の説明"));
+        assert!(items_with_desc.is_empty());
+
+        // 既存互換 feed_list_filtered は description を保持して返す
+        let compat = db
+            .feed_list_filtered(&FeedFilter::default(), true, FEED_LIST_LIMIT, |_| true)
+            .unwrap();
+        assert_eq!(compat.len(), 1);
+        assert_eq!(compat[0].description.as_deref(), Some("秘密の説明"));
+    }
 }
