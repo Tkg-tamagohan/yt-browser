@@ -71,12 +71,12 @@ use crate::components::video_context_menu::{
 };
 use crate::components::video_row::ThumbnailTracker;
 use crate::i18n::{t, t_fmt, Language};
-use crate::image_cache::ImageCache;
+use crate::image_cache::{make_thumbnail_decoder, ImageCache, ImageDecoder};
 use crate::logic::ab::AbStore;
 use crate::logic::bookmark::BookmarkEditState;
 use crate::logic::chat::ChatBufferState;
 use crate::logic::deeplink::{OpenTarget, SeqDeduper};
-use crate::logic::feed::{filter_channels_by_category, FeedKindFilter};
+use crate::logic::feed::FeedKindFilter;
 use crate::logic::library::LibraryTab;
 use crate::logic::queue::{
     ArmTarget, PendingQueueAdd, PersistJob, QueueKey, QueuePanelSideTab, QueueStore,
@@ -547,6 +547,19 @@ struct ProtectedThumbScope {
     urls: Vec<String>,
 }
 
+/// 世代＋可視範囲比較による `sync_protected_thumbnail_keys` 先行ガードキー。
+///
+/// 同一画面・同一データ世代・同一可視範囲のフレームでは URL 文字列配列の構築自体を
+/// 完全にスキップし、`ImageCache` の `Mutex` 取得および毎フレーム確保をゼロにする。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProtectedThumbScopeKey {
+    tab: NavTab,
+    library_tab: Option<LibraryTab>,
+    playlist_id: Option<i64>,
+    generation: u64,
+    range: std::ops::Range<usize>,
+}
+
 /// 動画行の描画と同一の解決規則（`is_video_id` + `initial_thumbnail_url` + `fallback_thumbnail_url`）で
 /// 保護対象サムネイル URL を `out` へ追加する（`ImageCache` ロックなし・非同期取得なし）。
 fn push_protected_thumb_urls(out: &mut Vec<String>, video_id: &str, thumbnail_url: Option<&str>) {
@@ -584,8 +597,11 @@ pub struct ShellView {
     _notifier: Arc<dyn NotifierPort>,
     monitor_provider: Arc<dyn MonitorProvider>,
     image_cache: ImageCache,
+    thumb_decoder: ImageDecoder,
+    thumb_notify_task: Option<Task<()>>,
     thumbs: ThumbnailTracker,
     protected_thumb_scope: Option<ProtectedThumbScope>,
+    protected_thumb_scope_key: Option<ProtectedThumbScopeKey>,
 
     active_tab: NavTab,
     theme_mode: ThemeMode,
@@ -1250,8 +1266,11 @@ impl ShellView {
             _notifier: init.notifier,
             monitor_provider: init.monitor_provider,
             image_cache: init.image_cache,
+            thumb_decoder: make_thumbnail_decoder(cx),
+            thumb_notify_task: None,
             thumbs: ThumbnailTracker::new(),
             protected_thumb_scope: None,
+            protected_thumb_scope_key: None,
             active_tab: NavTab::Play,
             theme_mode: init.initial_theme,
             theme,
@@ -1331,7 +1350,11 @@ impl ShellView {
             queue_waits_scrollbar: cx.new(|_| ScrollbarState::new()),
             queue_bookmarks_scroll_handle: ScrollHandle::new(),
             queue_bookmarks_scrollbar: cx.new(|_| ScrollbarState::new()),
-            feed: FeedPageState::new(feed_sub_input, feed_new_cat_input, cx),
+            feed: {
+                let mut f = FeedPageState::new(feed_sub_input, feed_new_cat_input, cx);
+                f.sync_tz_offset_minutes(tz_offset_minutes);
+                f
+            },
             search: SearchPageState::new(search_query_input, cx),
             library: LibraryPageState::new(
                 library_history_search_input,
@@ -1643,9 +1666,7 @@ impl ShellView {
                     && !self.feed.display_rows.is_empty()
             }
             ScrollTargetKey::FeedChannels => {
-                self.active_tab == NavTab::Feed
-                    && !filter_channels_by_category(&self.feed.channels, self.feed.chan_cat_filter)
-                        .is_empty()
+                self.active_tab == NavTab::Feed && !self.feed.visible_channel_indices().is_empty()
             }
             ScrollTargetKey::SearchList => {
                 self.active_tab == NavTab::Search
@@ -1877,11 +1898,32 @@ impl ShellView {
             .collect();
         self.image_cache.set_protected_keys(keys);
         self.protected_thumb_scope = Some(scope);
+        self.protected_thumb_scope_key = None;
+    }
+
+    /// 世代＋可視範囲キーで先行ガードし、変化時のみ `build_urls` を評価して保護集合を更新する。
+    ///
+    /// 定常フレームでは URL 文字列配列の構築自体を完全にスキップし、`ImageCache` ロックも取得しない。
+    fn sync_protected_thumbnail_keys_scoped(
+        &mut self,
+        key: ProtectedThumbScopeKey,
+        build_urls: impl FnOnce(&Self) -> Vec<String>,
+    ) {
+        if self.protected_thumb_scope_key.as_ref() == Some(&key) {
+            return;
+        }
+        let urls = build_urls(self);
+        let keys: HashSet<String> = urls.into_iter().filter(|url| !url.is_empty()).collect();
+        self.image_cache.set_protected_keys(keys);
+        self.protected_thumb_scope_key = Some(key);
+        self.protected_thumb_scope = None;
     }
 
     /// サムネイル保護集合を解除する（既に未保護であれば `ImageCache` ロックを行わない）。
     fn clear_protected_thumbnail_keys(&mut self) {
-        if self.protected_thumb_scope.take().is_some() {
+        let had_scope = self.protected_thumb_scope.take().is_some();
+        let had_key = self.protected_thumb_scope_key.take().is_some();
+        if had_scope || had_key {
             self.image_cache.set_protected_keys(HashSet::new());
         }
     }
@@ -2584,7 +2626,7 @@ impl Render for ShellView {
                         }),
                         on_select_chan_cat_filter: Rc::new(move |cat, _, cx| {
                             e_chan_cat.update(cx, |this, cx| {
-                                this.feed.chan_cat_filter = cat;
+                                this.feed.set_chan_cat_filter(cat);
                                 this.feed.close_dropdown();
                                 cx.notify();
                             });
@@ -2920,6 +2962,37 @@ mod tests {
             ..base.clone()
         };
         assert_ne!(base, diff_urls);
+
+        // 世代＋可視範囲の先行ガードキーは tab / generation / range の変化を漏れなく検出する
+        let key_base = ProtectedThumbScopeKey {
+            tab: NavTab::Feed,
+            library_tab: None,
+            playlist_id: None,
+            generation: 1,
+            range: 0..10,
+        };
+        assert_eq!(key_base, key_base.clone());
+        assert_ne!(
+            key_base,
+            ProtectedThumbScopeKey {
+                generation: 2,
+                ..key_base.clone()
+            }
+        );
+        assert_ne!(
+            key_base,
+            ProtectedThumbScopeKey {
+                range: 1..11,
+                ..key_base.clone()
+            }
+        );
+        assert_ne!(
+            key_base,
+            ProtectedThumbScopeKey {
+                tab: NavTab::Search,
+                ..key_base.clone()
+            }
+        );
     }
 
     /// NAV-01: 最小ウィンドウ幅（600px）および 720px 閾値でナビバーのコンパクト判定が切り替わる。
