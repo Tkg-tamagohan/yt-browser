@@ -1236,4 +1236,74 @@ mod tests {
         handle.abort();
         players.remove_test_player(10);
     }
+
+    /// CORE-OPT-12 回帰: 一時停止中に `spawn_emitter` 相当と `run_replay_with` の 2 待機者が
+    /// 同一 `state_dirty` に同時待機している状態で、単一の `set_test_playback_state` 通知により
+    /// 起床奪い合い（Lost-Wakeup）なく双方とも即座に起床することを検証する。
+    #[tokio::test(start_paused = true)]
+    async fn replay_pause_wakes_both_emitter_and_replay_waiters_simultaneously() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let (poller, players, capture) = build_replay_test_harness();
+        let player =
+            crate::mpv::player::MpvPlayer::new_for_replay_test(20, "vid_multi_wait", 0.0, true)
+                .await;
+        players.insert_test_player(player.clone());
+
+        // 先に emitter 相当の待機者（`pin! + enable()`）を登録する
+        let emitter_dirty = player.state_dirty();
+        let emitter_woke = Arc::new(AtomicUsize::new(0));
+        let emitter_woke_task = Arc::clone(&emitter_woke);
+        let emitter_handle = tokio::spawn(async move {
+            loop {
+                let notified = emitter_dirty.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                notified.await;
+                emitter_woke_task.fetch_add(1, Ordering::AcqRel);
+            }
+        });
+        settle_tasks().await;
+
+        let replay_wakeups = Arc::new(AtomicUsize::new(0));
+        let poller_task = Arc::clone(&poller);
+        let replay_wakeups_task = Arc::clone(&replay_wakeups);
+        let replay_handle = tokio::spawn(async move {
+            poller_task
+                .run_replay_with(
+                    "vid_multi_wait",
+                    Some("c0".to_string()),
+                    crate::innertube::BroadcastWindow::default(),
+                    Some(20),
+                    |_| async { Ok(replay_response_json(&[("m5", 5_000), ("m10", 10_000)])) },
+                    Some(replay_wakeups_task),
+                )
+                .await;
+        });
+        settle_tasks().await;
+
+        let base_replay = replay_wakeups.load(Ordering::Acquire);
+        assert_eq!(base_replay, 1);
+        assert_eq!(emitter_woke.load(Ordering::Acquire), 0);
+
+        // 1) 一時停止中のシーク（単一 notify）で emitter・replay 双方とも起床する
+        player.set_test_playback_state("vid_multi_wait", 6.0, true);
+        settle_tasks().await;
+        assert_eq!(emitter_woke.load(Ordering::Acquire), 1);
+        assert!(replay_wakeups.load(Ordering::Acquire) > base_replay);
+        assert_eq!(capture.ids(), vec!["m5".to_string()]);
+
+        // 2) 再生再開（単一 notify）でも emitter・replay 双方とも再び起床する
+        let after_seek_replay = replay_wakeups.load(Ordering::Acquire);
+        player.set_test_playback_state("vid_multi_wait", 11.0, false);
+        settle_tasks().await;
+        assert_eq!(emitter_woke.load(Ordering::Acquire), 2);
+        assert!(replay_wakeups.load(Ordering::Acquire) > after_seek_replay);
+        assert_eq!(capture.ids(), vec!["m5".to_string(), "m10".to_string()]);
+
+        emitter_handle.abort();
+        replay_handle.abort();
+        players.remove_test_player(20);
+    }
 }
