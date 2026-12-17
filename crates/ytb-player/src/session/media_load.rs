@@ -78,6 +78,7 @@ fn start_video_handle_shared(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(super) fn load_media_file_with_device(
     path: &Path,
     output_spec: crate::model::AudioSpec,
@@ -87,6 +88,31 @@ pub(super) fn load_media_file_with_device(
     cache_capacity_bytes: usize,
     forward_capacity_bytes: usize,
     shared_device: SharedZeroCopyDevice,
+) -> Result<LoadedMedia, crate::error::YtbError> {
+    load_media_file_lazy(
+        path,
+        &|| output_spec,
+        start,
+        cancel,
+        hwdec,
+        cache_capacity_bytes,
+        forward_capacity_bytes,
+        &|| shared_device.clone(),
+        &|| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_media_file_lazy(
+    path: &Path,
+    acquire_output_spec: &dyn Fn() -> crate::model::AudioSpec,
+    start: f64,
+    cancel: Option<Arc<AtomicBool>>,
+    hwdec: HwDecodeMode,
+    cache_capacity_bytes: usize,
+    forward_capacity_bytes: usize,
+    acquire_shared_device: &dyn Fn() -> SharedZeroCopyDevice,
+    before_decoder_init: &dyn Fn(),
 ) -> Result<LoadedMedia, crate::error::YtbError> {
     let input = crate::model::MediaInput::local(path);
     let opened = SharedPacketDemuxer::open(input, cancel, forward_capacity_bytes)?;
@@ -103,9 +129,13 @@ pub(super) fn load_media_file_with_device(
     if start > 0.0 {
         demuxer.seek(start)?;
     }
+    // 旧デコーダ・旧デマクサの回収を新規 D3D11VA/音声デコーダ初期化より前に完了させ、
+    // 単一 ID3D11Device やメモリ上限との競合を構造的に排除する。
+    before_decoder_init();
     let streaming_audio = opened
         .audio
         .map(|stream| {
+            let output_spec = acquire_output_spec();
             StreamingAudioDecodeHandle::start_shared(
                 Arc::clone(&demuxer),
                 stream,
@@ -120,6 +150,7 @@ pub(super) fn load_media_file_with_device(
     let video = opened
         .video
         .map(|stream| {
+            let shared_device = acquire_shared_device();
             start_video_handle_shared(
                 demuxer,
                 stream,
@@ -162,9 +193,9 @@ pub(super) fn load_media_file_with_device(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn load_media_target_with_diagnostics<F>(
+pub(super) fn load_media_target_with_diagnostics(
     url: &str,
-    output_spec: crate::model::AudioSpec,
+    acquire_output_spec: &dyn Fn() -> crate::model::AudioSpec,
     start: f64,
     ytdl_options: &YtdlOptions,
     format_expression: &str,
@@ -172,27 +203,24 @@ pub(super) fn load_media_target_with_diagnostics<F>(
     hwdec: HwDecodeMode,
     cache_capacity_bytes: usize,
     forward_capacity_bytes: usize,
-    shared_device: SharedZeroCopyDevice,
-    before_decoder_init: F,
+    acquire_shared_device: &dyn Fn() -> SharedZeroCopyDevice,
+    before_decoder_init: &dyn Fn(),
 ) -> (
     Result<LoadedMedia, crate::error::YtbError>,
     Vec<YtdlDiagnostic>,
-)
-where
-    F: Fn(),
-{
+) {
     if !should_resolve_with_ytdl(url, ytdl_options.enabled) {
-        before_decoder_init();
         return (
-            load_media_file_with_device(
+            load_media_file_lazy(
                 Path::new(url),
-                output_spec,
+                acquire_output_spec,
                 start,
                 cancel,
                 hwdec,
                 cache_capacity_bytes,
                 forward_capacity_bytes,
-                shared_device,
+                acquire_shared_device,
+                before_decoder_init,
             ),
             Vec::new(),
         );
@@ -201,9 +229,9 @@ where
         Some(cancel) => YtdlResolver::with_cancel(ytdl_options.clone(), cancel),
         None => YtdlResolver::new(ytdl_options.clone()),
     };
-    let result = load_media_target_with_resolver_and_device_hook(
+    let result = load_media_target_with_resolver_lazy(
         url,
-        output_spec,
+        acquire_output_spec,
         start,
         ytdl_options,
         format_expression,
@@ -212,13 +240,14 @@ where
         hwdec,
         cache_capacity_bytes,
         forward_capacity_bytes,
-        shared_device,
-        &before_decoder_init,
+        acquire_shared_device,
+        before_decoder_init,
     );
     (result, resolver.take_diagnostics())
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(super) fn load_media_target_with_resolver_and_device_hook(
     url: &str,
     output_spec: crate::model::AudioSpec,
@@ -233,9 +262,9 @@ pub(super) fn load_media_target_with_resolver_and_device_hook(
     shared_device: SharedZeroCopyDevice,
     before_decoder_init: &dyn Fn(),
 ) -> Result<LoadedMedia, crate::error::YtbError> {
-    let first = load_resolved_media_once(
+    load_media_target_with_resolver_lazy(
         url,
-        output_spec,
+        &|| output_spec,
         start,
         ytdl_options,
         format_expression,
@@ -244,7 +273,38 @@ pub(super) fn load_media_target_with_resolver_and_device_hook(
         hwdec,
         cache_capacity_bytes,
         forward_capacity_bytes,
-        shared_device.clone(),
+        &|| shared_device.clone(),
+        before_decoder_init,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_media_target_with_resolver_lazy(
+    url: &str,
+    acquire_output_spec: &dyn Fn() -> crate::model::AudioSpec,
+    start: f64,
+    ytdl_options: &YtdlOptions,
+    format_expression: &str,
+    resolver: &dyn StreamResolver,
+    cancel: Option<&Arc<AtomicBool>>,
+    hwdec: HwDecodeMode,
+    cache_capacity_bytes: usize,
+    forward_capacity_bytes: usize,
+    acquire_shared_device: &dyn Fn() -> SharedZeroCopyDevice,
+    before_decoder_init: &dyn Fn(),
+) -> Result<LoadedMedia, crate::error::YtbError> {
+    let first = load_resolved_media_once(
+        url,
+        acquire_output_spec,
+        start,
+        ytdl_options,
+        format_expression,
+        resolver,
+        cancel,
+        hwdec,
+        cache_capacity_bytes,
+        forward_capacity_bytes,
+        acquire_shared_device,
         before_decoder_init,
     );
     match first {
@@ -252,7 +312,7 @@ pub(super) fn load_media_target_with_resolver_and_device_hook(
             tracing::warn!("ストリーム URL が 403 を返したため 1 回だけ再解決する");
             load_resolved_media_once(
                 url,
-                output_spec,
+                acquire_output_spec,
                 start,
                 ytdl_options,
                 format_expression,
@@ -261,7 +321,7 @@ pub(super) fn load_media_target_with_resolver_and_device_hook(
                 hwdec,
                 cache_capacity_bytes,
                 forward_capacity_bytes,
-                shared_device,
+                acquire_shared_device,
                 before_decoder_init,
             )
         }
@@ -272,7 +332,7 @@ pub(super) fn load_media_target_with_resolver_and_device_hook(
 #[allow(clippy::too_many_arguments)]
 fn load_resolved_media_once(
     url: &str,
-    output_spec: crate::model::AudioSpec,
+    acquire_output_spec: &dyn Fn() -> crate::model::AudioSpec,
     start: f64,
     ytdl_options: &YtdlOptions,
     format_expression: &str,
@@ -281,7 +341,7 @@ fn load_resolved_media_once(
     hwdec: HwDecodeMode,
     cache_capacity_bytes: usize,
     forward_capacity_bytes: usize,
-    shared_device: SharedZeroCopyDevice,
+    acquire_shared_device: &dyn Fn() -> SharedZeroCopyDevice,
     before_decoder_init: &dyn Fn(),
 ) -> Result<LoadedMedia, crate::error::YtbError> {
     let manifest = resolver.resolve(url, format_expression)?;
@@ -292,14 +352,14 @@ fn load_resolved_media_once(
     }
     load_stream_manifest_with_options(
         &manifest,
-        output_spec,
+        acquire_output_spec,
         start,
         ytdl_options,
         cancel,
         hwdec,
         cache_capacity_bytes,
         forward_capacity_bytes,
-        shared_device,
+        acquire_shared_device,
         false,
         before_decoder_init,
     )
@@ -350,14 +410,14 @@ fn youtube_url_kind(url: &str) -> Option<()> {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn load_stream_manifest_with_options<F>(
     manifest: &StreamManifest,
-    output_spec: crate::model::AudioSpec,
+    acquire_output_spec: &dyn Fn() -> crate::model::AudioSpec,
     start: f64,
     ytdl_options: &YtdlOptions,
     cancel: Option<&Arc<AtomicBool>>,
     hwdec: HwDecodeMode,
     cache_capacity_bytes: usize,
     forward_capacity_bytes: usize,
-    shared_device: SharedZeroCopyDevice,
+    acquire_shared_device: &dyn Fn() -> SharedZeroCopyDevice,
     direct_manifest_probe: bool,
     before_decoder_init: F,
 ) -> Result<LoadedMedia, crate::error::YtbError>
@@ -530,6 +590,7 @@ where
         .and_then(|(demuxer, stream)| {
             stream.map(|mut stream| {
                 stream.fps_hint = video_fps_hint;
+                let shared_device = acquire_shared_device();
                 start_video_handle_shared(
                     demuxer,
                     stream,
@@ -547,6 +608,7 @@ where
     let streaming_audio = demux_audio
         .and_then(|(separate_demuxer, stream)| {
             let demuxer = shared_demuxer_for_both.or(separate_demuxer)?;
+            let output_spec = acquire_output_spec();
             Some(
                 StreamingAudioDecodeHandle::start_shared(
                     demuxer,

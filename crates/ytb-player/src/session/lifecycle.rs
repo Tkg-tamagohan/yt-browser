@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Instant;
 
 use serde_json::Value;
@@ -19,7 +19,7 @@ use crate::ytdl::{YtdlDiagnostic, YtdlOptions};
 use super::ipc_dispatch::manifest_failure_diagnostics;
 use super::media_load::{
     load_media_target_with_diagnostics, load_stream_manifest_with_options,
-    should_resolve_with_ytdl, wait_shared_zero_copy_device,
+    should_resolve_with_ytdl, wait_shared_zero_copy_device, SharedZeroCopyDevice,
 };
 use super::{
     fallback_position, paused_for_cache, video_eof_reached, ActiveStreamFailure, LoadedMedia,
@@ -54,7 +54,6 @@ impl PlayerSession {
             .lock()
             .expect("playback operation poisoned");
         let session = Arc::clone(self);
-        let spec = self.sink.spec();
         let (ytdl_options, format_expression) = self.current_ytdl_options();
         let (hwdec, cache_capacity_bytes, forward_capacity_bytes) = {
             let core = self.core.lock().expect("session core poisoned");
@@ -77,20 +76,26 @@ impl PlayerSession {
             core.active_load_cancel = Some(Arc::clone(&cancel));
         }
         let load_task = move || {
-            let shared_device = wait_shared_zero_copy_device(&session.window_link, &cancel);
+            let cached_device: OnceLock<SharedZeroCopyDevice> = OnceLock::new();
+            let acquire_shared_device = || {
+                cached_device
+                    .get_or_init(|| wait_shared_zero_copy_device(&session.window_link, &cancel))
+                    .clone()
+            };
+            let acquire_output_spec = || session.sink.spec();
             let before_decoder = || session.join_previous_teardown();
             let (result, diagnostics) = load_media_target_with_diagnostics(
                 &url,
-                spec,
+                &acquire_output_spec,
                 start,
                 &ytdl_options,
                 &format_expression,
-                Some(cancel),
+                Some(Arc::clone(&cancel)),
                 hwdec,
                 cache_capacity_bytes,
                 forward_capacity_bytes,
-                shared_device,
-                before_decoder,
+                &acquire_shared_device,
+                &before_decoder,
             );
             match result {
                 Ok(media) => {
@@ -121,7 +126,6 @@ impl PlayerSession {
             .lock()
             .expect("playback operation poisoned");
         let session = Arc::clone(self);
-        let spec = self.sink.spec();
         let ytdl_options = self.ytdl_options.clone();
         let (hwdec, cache_capacity_bytes, forward_capacity_bytes) = {
             let core = self.core.lock().expect("session core poisoned");
@@ -144,17 +148,23 @@ impl PlayerSession {
             core.active_load_cancel = Some(Arc::clone(&cancel));
         }
         tokio::task::spawn_blocking(move || {
-            let shared_device = wait_shared_zero_copy_device(&session.window_link, &cancel);
+            let cached_device: OnceLock<SharedZeroCopyDevice> = OnceLock::new();
+            let acquire_shared_device = || {
+                cached_device
+                    .get_or_init(|| wait_shared_zero_copy_device(&session.window_link, &cancel))
+                    .clone()
+            };
+            let acquire_output_spec = || session.sink.spec();
             let result = load_stream_manifest_with_options(
                 &manifest,
-                spec,
+                &acquire_output_spec,
                 start,
                 &ytdl_options,
-                Some(cancel).as_ref(),
+                Some(&cancel),
                 hwdec,
                 cache_capacity_bytes,
                 forward_capacity_bytes,
-                shared_device,
+                &acquire_shared_device,
                 true,
                 || session.join_previous_teardown(),
             );
@@ -845,14 +855,18 @@ impl PlayerSession {
             generation,
             stopped_cache_state,
             was_live,
+            cancelled_active_load,
         ) = {
             let mut core = self.core.lock().expect("session core poisoned");
             if expected_generation.is_some_and(|expected| core.generation != expected) {
                 return None;
             }
-            if let Some(cancel) = core.active_load_cancel.take() {
+            let cancelled_active_load = if let Some(cancel) = core.active_load_cancel.take() {
                 cancel.store(true, Ordering::Release);
-            }
+                true
+            } else {
+                false
+            };
             let is_initial_load = core.source_url.is_none();
             if let Some(url) = new_source_url {
                 let same_source = core.source_url.as_deref() == Some(url);
@@ -904,8 +918,12 @@ impl PlayerSession {
                 core.generation,
                 cache_was_paused,
                 was_live,
+                cancelled_active_load,
             )
         };
+        if cancelled_active_load {
+            self.window_link.notify_renderer_waiters();
+        }
         let cache_was_paused = stopped_cache_state;
         let had_media = playback.is_some() || video.is_some();
         self.window_link.clear_playback(generation);

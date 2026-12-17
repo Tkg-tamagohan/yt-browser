@@ -58,7 +58,7 @@ fn run_ipc_only_player(options: PlayerOptions) -> i32 {
         .build()
         .expect("tokio runtime を構築できること");
     runtime.block_on(async move {
-        let sink = ytb_player::audio::select_audio_sink();
+        let sink = ytb_player::audio::select_audio_sink_deferred();
         let session = ytb_player::session::PlayerSession::new_with_ytdl(
             sink,
             options.keep_open,
@@ -96,7 +96,7 @@ fn run_ipc_only_player(options: PlayerOptions) -> i32 {
 }
 
 fn run_windowed_player(options: PlayerOptions) -> i32 {
-    let sink = ytb_player::audio::select_audio_sink();
+    let sink = ytb_player::audio::select_audio_sink_deferred();
     let session = ytb_player::session::PlayerSession::new_with_ytdl(
         sink,
         options.keep_open,

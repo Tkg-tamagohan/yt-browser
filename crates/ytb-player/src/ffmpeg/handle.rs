@@ -13,7 +13,7 @@ use crate::demux::{
 use crate::error::YtbError;
 use crate::model::{HwDecodeMode, MediaInput, VideoParams};
 #[cfg(windows)]
-use crate::render::D3d11SharedDeviceContext;
+use crate::render::{D3d11SharedDeviceContext, ReentrantDeviceLock};
 
 use super::decoder::{run_video_decoder, PreparedVideoDecoder};
 use super::frame_cache::VideoPlaybackShared;
@@ -49,6 +49,8 @@ pub struct VideoPlaybackHandle {
     task: Mutex<Option<DecodeTask>>,
     operation: Mutex<()>,
     stopped: AtomicBool,
+    #[cfg(windows)]
+    zero_copy_device_lock: Option<Arc<ReentrantDeviceLock>>,
     pub(super) hardware_copy: bool,
 }
 
@@ -181,11 +183,13 @@ impl VideoPlaybackHandle {
             .video_stream()
             .ok_or(ffmpeg::Error::StreamNotFound)?;
         let mut zero_copy_state = None;
+        let mut zero_copy_device_lock = None;
         let (decoder, hardware_copy) = if hwdec.prefers_d3d11_zero_copy() {
             if let Some(d3d11) = shared_d3d11.filter(|ctx| ctx.supports_zero_copy()) {
                 match open_d3d11_zero_copy_decoder(stream.parameters.clone(), &d3d11) {
                     Ok(decoder) => {
                         tracing::info!("d3d11va single-device zero-copy backend enabled");
+                        zero_copy_device_lock = Some(Arc::clone(d3d11.device_lock()));
                         zero_copy_state = Some(D3d11ZeroCopyState::new(d3d11));
                         (decoder, true)
                     }
@@ -258,6 +262,7 @@ impl VideoPlaybackHandle {
             task: Mutex::new(None),
             operation: Mutex::new(()),
             stopped: AtomicBool::new(false),
+            zero_copy_device_lock,
             hardware_copy,
         };
         handle.spawn_decoder(prepared, start_seconds);
@@ -425,7 +430,14 @@ impl VideoPlaybackHandle {
         if let Some(task) = self.task.lock().expect("video task poisoned").as_ref() {
             task.cancel.store(true, Ordering::Release);
         }
+        {
+            let _queue_barrier = self.shared.queue.lock().expect("video queue poisoned");
+        }
         self.shared.wake_queue_waiters();
+        #[cfg(windows)]
+        if let Some(lock) = &self.zero_copy_device_lock {
+            lock.wake_ring_waiters();
+        }
         self.packet_stream.close();
         self.demuxer.request_stop();
     }
@@ -469,7 +481,14 @@ impl VideoPlaybackHandle {
         if let Some(task) = task {
             self.shared.block_decode_permanently();
             task.cancel.store(true, Ordering::Release);
+            {
+                let _queue_barrier = self.shared.queue.lock().expect("video queue poisoned");
+            }
             self.shared.wake_queue_waiters();
+            #[cfg(windows)]
+            if let Some(lock) = &self.zero_copy_device_lock {
+                lock.wake_ring_waiters();
+            }
             self.packet_stream.close();
             join_decode_task(task);
         }

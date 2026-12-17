@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -515,12 +515,7 @@ impl SharedPacketMemory {
                 *guard = (used + bytes, capacity);
                 return true;
             }
-            let timeout = Duration::from_millis(50);
-            let (next_guard, _) = self
-                .available
-                .wait_timeout(guard, timeout)
-                .expect("packet memory poisoned");
-            guard = next_guard;
+            guard = self.available.wait(guard).expect("packet memory poisoned");
         }
     }
 
@@ -536,6 +531,9 @@ impl SharedPacketMemory {
     }
 
     pub(crate) fn wake(&self) {
+        // cancel/interrupt 更新と Condvar 待機突入の間の Lost-Wakeup を防ぐ Mutex バリア。
+        let _guard = self.state.lock().expect("packet memory poisoned");
+        drop(_guard);
         self.available.notify_all();
     }
 }
@@ -607,11 +605,10 @@ impl DemuxPacketStream {
                 counted_waiter = true;
                 self.budget_wait_entered.notify_all();
             }
-            let (next_guard, _) = self
+            inner = self
                 .space_available
-                .wait_timeout(inner, Duration::from_millis(50))
+                .wait(inner)
                 .expect("packet queue poisoned");
-            inner = next_guard;
         };
         #[cfg(test)]
         if counted_waiter {
@@ -736,12 +733,7 @@ impl DemuxPacketStream {
             if inner.closed {
                 return None;
             }
-            let timeout = Duration::from_millis(100);
-            let (next_guard, _) = self
-                .woke
-                .wait_timeout(inner, timeout)
-                .expect("packet queue poisoned");
-            inner = next_guard;
+            inner = self.woke.wait(inner).expect("packet queue poisoned");
         }
     }
 
@@ -769,12 +761,7 @@ impl DemuxPacketStream {
             if inner.closed {
                 return None;
             }
-            let timeout = Duration::from_millis(50);
-            let (next_guard, _) = self
-                .woke
-                .wait_timeout(inner, timeout)
-                .expect("packet queue poisoned");
-            inner = next_guard;
+            inner = self.woke.wait(inner).expect("packet queue poisoned");
         }
     }
 
@@ -799,6 +786,9 @@ impl DemuxPacketStream {
     }
 
     fn wake(&self) {
+        // cancel/interrupt 更新と Condvar 待機突入の間の Lost-Wakeup を防ぐ Mutex バリア。
+        let _inner = self.inner.lock().expect("packet queue poisoned");
+        drop(_inner);
         self.woke.notify_all();
         self.space_available.notify_all();
     }
@@ -848,11 +838,20 @@ const LIVE_JUMP_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct PreparedLiveJump {
     aborted: Arc<AtomicBool>,
     interrupt: Arc<AtomicBool>,
+    memory: Arc<SharedPacketMemory>,
+    streams: Vec<Arc<DemuxPacketStream>>,
     commit_tx: Option<mpsc::Sender<bool>>,
     commit_ack_rx: mpsc::Receiver<Result<u64, String>>,
 }
 
 impl PreparedLiveJump {
+    fn wake_waiters(&self) {
+        self.memory.wake();
+        for stream in &self.streams {
+            stream.wake();
+        }
+    }
+
     pub fn commit(mut self) -> Result<u64, YtbError> {
         let Some(tx) = self.commit_tx.take() else {
             return Err(YtbError::InvalidInput(
@@ -868,6 +867,7 @@ impl PreparedLiveJump {
             Err(_) => {
                 self.aborted.store(true, Ordering::Release);
                 self.interrupt.store(true, Ordering::Release);
+                self.wake_waiters();
                 Err(YtbError::InvalidInput(
                     "demuxer ライブ復帰の確定がタイムアウトしました".into(),
                 ))
@@ -880,6 +880,7 @@ impl PreparedLiveJump {
         if let Some(tx) = self.commit_tx.take() {
             let _ = tx.send(false);
         }
+        self.wake_waiters();
     }
 }
 
@@ -888,6 +889,7 @@ impl Drop for PreparedLiveJump {
         if let Some(tx) = self.commit_tx.take() {
             self.aborted.store(true, Ordering::Release);
             let _ = tx.send(false);
+            self.wake_waiters();
         }
     }
 }
@@ -911,6 +913,7 @@ enum DemuxControl {
         ack: mpsc::Sender<Result<u64, String>>,
         two_phase: Option<LiveJumpTwoPhase>,
     },
+    Stop,
 }
 
 /// 映像・音声それぞれのストリーム単位パケット容量上限（`None` は個別上限なし）。
@@ -932,6 +935,7 @@ struct DemuxThreadState {
     input: MediaInput,
     cancel: Arc<AtomicBool>,
     interrupt: Arc<AtomicBool>,
+    pending_controls: Arc<AtomicUsize>,
     generation: Arc<AtomicU64>,
     video_stream: Option<(usize, Arc<DemuxPacketStream>)>,
     audio_stream: Option<(usize, Arc<DemuxPacketStream>)>,
@@ -950,6 +954,7 @@ pub struct SharedPacketDemuxer {
     control_tx: mpsc::Sender<DemuxControl>,
     cancel: Arc<AtomicBool>,
     interrupt: Arc<AtomicBool>,
+    pending_controls: Arc<AtomicUsize>,
     generation: Arc<AtomicU64>,
     origin_seconds: f64,
     live_pts_anchor: Option<Arc<LivePtsAnchor>>,
@@ -1102,11 +1107,13 @@ impl SharedPacketDemuxer {
             streams.push(Arc::clone(queue));
         }
         let (control_tx, control_rx) = mpsc::channel();
+        let pending_controls = Arc::new(AtomicUsize::new(0));
         let generation = Arc::new(AtomicU64::new(0));
         let state = DemuxThreadState {
             input,
             cancel: Arc::clone(&cancel),
             interrupt: Arc::clone(&interrupt),
+            pending_controls: Arc::clone(&pending_controls),
             generation: Arc::clone(&generation),
             video_stream,
             audio_stream,
@@ -1124,6 +1131,7 @@ impl SharedPacketDemuxer {
             control_tx,
             cancel,
             interrupt,
+            pending_controls,
             generation,
             origin_seconds,
             live_pts_anchor: live.live_pts_anchor,
@@ -1178,15 +1186,18 @@ impl SharedPacketDemuxer {
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let (ack_tx, ack_rx) = mpsc::channel();
         // worker が制御を先に処理し終えてから interrupt が立つと、
-        // 解除不能なスリープループに残る。通知は必ず制御投入より先に行う。
-        self.interrupt.store(true, Ordering::Release);
+        // 解除不能なスリープループに残る。pending_controls 加算と interrupt 通知は必ず制御投入より先に行う。
+        self.pending_controls.fetch_add(1, Ordering::SeqCst);
+        self.interrupt.store(true, Ordering::SeqCst);
         if let Err(error) = self.control_tx.send(DemuxControl::Seek {
             target_seconds,
             generation,
             cache_leading_frames,
             ack: ack_tx,
         }) {
-            self.interrupt.store(false, Ordering::Release);
+            if self.pending_controls.fetch_sub(1, Ordering::SeqCst) == 1 {
+                self.interrupt.store(false, Ordering::Release);
+            }
             let _ = error;
             return Err(YtbError::InvalidInput(
                 "demuxer 制御チャネルが閉じています".into(),
@@ -1221,8 +1232,9 @@ impl SharedPacketDemuxer {
         let aborted = Arc::new(AtomicBool::new(false));
         let (ack_tx, ack_rx) = mpsc::channel();
         // worker が制御を先に処理し終えてから interrupt が立つと、
-        // 解除不能なスリープループに残る。通知は必ず制御投入より先に行う。
-        self.interrupt.store(true, Ordering::Release);
+        // 解除不能なスリープループに残る。pending_controls 加算と interrupt 通知は必ず制御投入より先に行う。
+        self.pending_controls.fetch_add(1, Ordering::SeqCst);
+        self.interrupt.store(true, Ordering::SeqCst);
         if let Err(error) = self.control_tx.send(DemuxControl::JumpToLive {
             jump_id,
             target_master_seconds,
@@ -1230,7 +1242,9 @@ impl SharedPacketDemuxer {
             ack: ack_tx,
             two_phase: None,
         }) {
-            self.interrupt.store(false, Ordering::Release);
+            if self.pending_controls.fetch_sub(1, Ordering::SeqCst) == 1 {
+                self.interrupt.store(false, Ordering::Release);
+            }
             let _ = error;
             return Err(YtbError::InvalidInput(
                 "demuxer 制御チャネルが閉じています".into(),
@@ -1282,7 +1296,8 @@ impl SharedPacketDemuxer {
         let (ack_tx, ack_rx) = mpsc::channel();
         let (commit_tx, commit_rx) = mpsc::channel();
         let (commit_ack_tx, commit_ack_rx) = mpsc::channel();
-        self.interrupt.store(true, Ordering::Release);
+        self.pending_controls.fetch_add(1, Ordering::SeqCst);
+        self.interrupt.store(true, Ordering::SeqCst);
         if let Err(error) = self.control_tx.send(DemuxControl::JumpToLive {
             jump_id,
             target_master_seconds,
@@ -1293,7 +1308,9 @@ impl SharedPacketDemuxer {
                 commit_ack: commit_ack_tx,
             }),
         }) {
-            self.interrupt.store(false, Ordering::Release);
+            if self.pending_controls.fetch_sub(1, Ordering::SeqCst) == 1 {
+                self.interrupt.store(false, Ordering::Release);
+            }
             let _ = error;
             return Err(YtbError::InvalidInput(
                 "demuxer 制御チャネルが閉じています".into(),
@@ -1307,6 +1324,8 @@ impl SharedPacketDemuxer {
             Ok(Ok(_)) => Ok(PreparedLiveJump {
                 aborted,
                 interrupt: Arc::clone(&self.interrupt),
+                memory: Arc::clone(&self.memory),
+                streams: self.streams.clone(),
                 commit_tx: Some(commit_tx),
                 commit_ack_rx,
             }),
@@ -1330,6 +1349,7 @@ impl SharedPacketDemuxer {
     pub fn request_stop(&self) {
         self.cancel.store(true, Ordering::Release);
         self.interrupt.store(true, Ordering::Release);
+        let _ = self.control_tx.send(DemuxControl::Stop);
         self.memory.wake();
         for stream in &self.streams {
             stream.close();
@@ -1349,6 +1369,7 @@ impl Drop for SharedPacketDemuxer {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Release);
         self.interrupt.store(true, Ordering::Release);
+        let _ = self.control_tx.send(DemuxControl::Stop);
         self.memory.wake();
         for stream in &self.streams {
             stream.close();
@@ -1534,6 +1555,7 @@ fn process_control(
             cache_leading_frames,
             ack,
         } => {
+            state.pending_controls.fetch_sub(1, Ordering::SeqCst);
             state.interrupt.store(false, Ordering::Release);
             // 終端を超えた seek では EOF 直前へ clamp し、最終映像フレームを
             // decoder drain で提示できるようにする。ライブ等 duration 不明の入力は clamp しない。
@@ -1588,6 +1610,7 @@ fn process_control(
             ack,
             two_phase,
         } => {
+            state.pending_controls.fetch_sub(1, Ordering::SeqCst);
             state.interrupt.store(false, Ordering::Release);
             if aborted.load(Ordering::Acquire) || state.cancel.load(Ordering::Acquire) {
                 let _ = ack.send(Err("ライブ復帰が中断されました".to_string()));
@@ -1656,6 +1679,7 @@ fn process_control(
                 }
             }
         }
+        DemuxControl::Stop => false,
     }
 }
 
@@ -1995,14 +2019,13 @@ fn run_demux_thread(
             return;
         }
         if eof {
-            match control_rx.recv_timeout(Duration::from_millis(20)) {
+            match control_rx.recv() {
                 Ok(control) => {
                     if process_control(&mut ictx, &state, control, &mut eof) || eof {
                         reconnect.reset_all();
                     }
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(_) => return,
             }
             continue;
         }
@@ -2072,10 +2095,16 @@ fn run_demux_thread(
             }
             continue;
         }
-        // 制御処理と競合して残った interrupt はここで必ず解除する。
-        state.interrupt.store(false, Ordering::Release);
-        if state.interrupt.load(Ordering::Acquire) {
-            thread::sleep(Duration::from_millis(1));
+        // 未処理の制御要求（send 進行中を含む）と競合して interrupt を消すと
+        // 直後の push_packet 待機で Lost-Wakeup が起きるため、pending_controls を SeqCst で再確認する。
+        if state.pending_controls.load(Ordering::SeqCst) > 0 {
+            thread::yield_now();
+            continue;
+        }
+        state.interrupt.store(false, Ordering::SeqCst);
+        if state.pending_controls.load(Ordering::SeqCst) > 0 {
+            state.interrupt.store(true, Ordering::Release);
+            thread::yield_now();
             continue;
         }
         let mut packet = Packet::empty();
@@ -4239,5 +4268,147 @@ mod tests {
         assert!(!mux.premature_eof_recheck_pending);
         assert!(mux.note_packet_progress(false, Some(3.2)));
         assert_eq!(mux.episodes, 0);
+    }
+
+    #[test]
+    fn player_opt_01_seek_stop_pause_resume_close_1000_stress_no_hang() {
+        let dir = tempfile::tempdir().expect("tempdir 作成");
+        let clip_path = dir.path().join("stress_seek_stop.mp4");
+        generate_av_clip(&clip_path);
+        let input = MediaInput::local(&clip_path);
+
+        // 1) 実 SharedPacketDemuxer 上で 1,000 回の seek / pause / resume / stop 連打を検証する。
+        //    小さな共有メモリ上限 (4 KiB) を与えて acquire / wait_stream_budget / pop / EOF 待機を網羅する。
+        let (done_tx, done_rx) = mpsc::channel();
+        let stress_input = input.clone();
+        let stress_thread = thread::spawn(move || {
+            let mut total_ops = 0_usize;
+            for cycle in 0..10_usize {
+                let opened = SharedPacketDemuxer::open_with_selection(
+                    stress_input.clone(),
+                    None,
+                    4 * 1024,
+                    true,
+                    true,
+                )
+                .expect("demuxer open に成功すること");
+                let demuxer = opened.demuxer;
+                let video_stream = demuxer.video_stream().expect("video stream");
+                let audio_stream = demuxer.audio_stream().expect("audio stream");
+                let paused = Arc::new(AtomicBool::new(false));
+                let stop_consumers = Arc::new(AtomicBool::new(false));
+
+                let spawn_consumer =
+                    |stream: Arc<DemuxPacketStream>,
+                     paused_flag: Arc<AtomicBool>,
+                     stop_flag: Arc<AtomicBool>| {
+                        thread::spawn(move || {
+                            while !stop_flag.load(Ordering::Acquire) {
+                                if paused_flag.load(Ordering::Acquire) {
+                                    thread::yield_now();
+                                    continue;
+                                }
+                                if stream.pop().is_none() {
+                                    break;
+                                }
+                            }
+                        })
+                    };
+                let v_consumer = spawn_consumer(
+                    Arc::clone(&video_stream),
+                    Arc::clone(&paused),
+                    Arc::clone(&stop_consumers),
+                );
+                let a_consumer = spawn_consumer(
+                    Arc::clone(&audio_stream),
+                    Arc::clone(&paused),
+                    Arc::clone(&stop_consumers),
+                );
+
+                for step in 0..100_usize {
+                    // pause / resume を交互に切り替え、満杯ブロック状態と消費状態の両方から seek する。
+                    paused.store(step % 3 == 0, Ordering::Release);
+                    let target = ((step % 5) as f64) * 0.1;
+                    demuxer
+                        .seek(target)
+                        .unwrap_or_else(|e| panic!("cycle={cycle} step={step} seek 失敗: {e}"));
+                    total_ops += 1;
+                }
+                // 偶数サイクルは一時停止（満杯待機）のまま、奇数サイクルは消費再開後に stop() する。
+                paused.store(cycle % 2 == 0, Ordering::Release);
+                stop_consumers.store(true, Ordering::Release);
+                demuxer.stop();
+                v_consumer.join().expect("video consumer join");
+                a_consumer.join().expect("audio consumer join");
+            }
+            let _ = done_tx.send(total_ops);
+        });
+
+        let completed_seeks = done_rx
+            .recv_timeout(Duration::from_secs(45))
+            .expect("1,000 回 seek/pause/resume/stop ストレスでハングが発生してはならない");
+        stress_thread.join().expect("stress thread panicked");
+        assert_eq!(completed_seeks, 1_000);
+
+        // 2) DemuxPacketStream::pop / pop_control_or_wait / wait_stream_budget / SharedPacketMemory::acquire の
+        //    1,000 回並行 close / wake / seek 連打で Lost-Wakeup ハング 0 件を確認する。
+        for round in 0..1_000_usize {
+            let mem = Arc::new(SharedPacketMemory::new(2048));
+            let stream = Arc::new(DemuxPacketStream::new(Arc::clone(&mem), Some(2048)));
+            let cancel = Arc::new(AtomicBool::new(false));
+            let interrupt = Arc::new(AtomicBool::new(false));
+            assert!(stream.push_packet(Packet::new(1500), &cancel, &interrupt, None));
+
+            let p_stream = Arc::clone(&stream);
+            let p_cancel = Arc::clone(&cancel);
+            let p_interrupt = Arc::clone(&interrupt);
+            let (prod_tx, prod_rx) = mpsc::channel();
+            let producer = thread::spawn(move || {
+                let _ = p_stream.push_packet(Packet::new(1500), &p_cancel, &p_interrupt, None);
+                let _ = prod_tx.send(());
+            });
+
+            let c_stream = Arc::clone(&stream);
+            let c_cancel = Arc::clone(&cancel);
+            let (cons_tx, cons_rx) = mpsc::channel();
+            let consumer = thread::spawn(move || {
+                if round % 2 == 0 {
+                    let _ = c_stream.pop_control_or_wait(&c_cancel);
+                } else {
+                    // Packet を消費しつつ空待機に入り、Seek または close での起床を検証する
+                    while let Some(ev) = c_stream.pop() {
+                        if matches!(ev, DemuxEvent::Seek { .. }) {
+                            break;
+                        }
+                    }
+                }
+                let _ = cons_tx.send(());
+            });
+
+            if round % 3 == 0 {
+                stream.clear();
+                stream.push_control(DemuxEvent::Seek {
+                    target_seconds: 1.0,
+                    generation: round as u64 + 1,
+                    cache_leading_frames: false,
+                });
+                interrupt.store(true, Ordering::Release);
+                mem.wake();
+                stream.wake();
+            } else {
+                cancel.store(true, Ordering::Release);
+                mem.wake();
+                stream.close();
+            }
+
+            prod_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("round={round} producer がハング"));
+            cons_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("round={round} consumer がハング"));
+            producer.join().unwrap();
+            consumer.join().unwrap();
+        }
     }
 }

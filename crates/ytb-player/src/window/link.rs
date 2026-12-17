@@ -267,6 +267,18 @@ impl WindowPlaybackLink {
         self.renderer_ready.notify_all();
     }
 
+    /// `wait_for_renderer` の待機スレッドを Mutex バリア経由で起床させる。
+    /// `active_load_cancel` や `shutdown` 設定直後に呼ぶことで 20ms ポーリングなしで
+    /// 即座に待機解除し、Lost-Wakeup を構造的に防ぐ。
+    pub fn notify_renderer_waiters(&self) {
+        let _state = self
+            .renderer_state
+            .lock()
+            .expect("renderer ready state poisoned");
+        drop(_state);
+        self.renderer_ready.notify_all();
+    }
+
     pub fn renderer(&self) -> Option<Arc<GpuYuvRenderer>> {
         let state = self
             .renderer_state
@@ -301,16 +313,18 @@ impl WindowPlaybackLink {
             {
                 return None;
             }
-            let now = Instant::now();
-            if now >= deadline {
-                return None;
-            }
-            let wait_for = (deadline - now).min(Duration::from_millis(20));
-            let (next_state, _) = self
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            let (next_state, wait_result) = self
                 .renderer_ready
-                .wait_timeout(state, wait_for)
+                .wait_timeout(state, remaining)
                 .expect("renderer ready state poisoned");
             state = next_state;
+            if wait_result.timed_out() {
+                if let RendererReadyState::Ready(renderer) = &*state {
+                    return Some(Arc::clone(renderer));
+                }
+                return None;
+            }
         }
     }
 
@@ -914,6 +928,7 @@ impl WindowPlaybackLink {
 
     pub fn request_shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
+        self.notify_renderer_waiters();
         self.notify_wake();
         self.input_notify
             .lock()
@@ -937,5 +952,50 @@ fn clamp_media_seconds(seconds: f64, duration: f64) -> f64 {
 impl Default for WindowPlaybackLink {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod opt03_tests {
+    use super::*;
+    use std::thread;
+
+    #[test]
+    fn player_opt_03_wait_for_renderer_wakes_immediately_on_cancel_and_shutdown() {
+        // 1) active_load_cancel + notify_renderer_waiters() で 20ms ポーリングなしに即起床する
+        let link = Arc::new(WindowPlaybackLink::new());
+        link.set_window_mode(true);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let waiter_link = Arc::clone(&link);
+        let waiter_cancel = Arc::clone(&cancel);
+        let started = Instant::now();
+        let waiter = thread::spawn(move || {
+            waiter_link.wait_for_renderer(Duration::from_secs(5), Some(&waiter_cancel))
+        });
+        thread::sleep(Duration::from_millis(15));
+        cancel.store(true, Ordering::Release);
+        link.notify_renderer_waiters();
+        assert!(waiter.join().unwrap().is_none());
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "cancel + notify_renderer_waiters で即起床すること: {:?}",
+            started.elapsed()
+        );
+
+        // 2) request_shutdown() でも notify_renderer_waiters() 経由で即起床する
+        let link2 = Arc::new(WindowPlaybackLink::new());
+        link2.set_window_mode(true);
+        let waiter_link2 = Arc::clone(&link2);
+        let started2 = Instant::now();
+        let waiter2 =
+            thread::spawn(move || waiter_link2.wait_for_renderer(Duration::from_secs(5), None));
+        thread::sleep(Duration::from_millis(15));
+        link2.request_shutdown();
+        assert!(waiter2.join().unwrap().is_none());
+        assert!(
+            started2.elapsed() < Duration::from_millis(500),
+            "request_shutdown で即起床すること: {:?}",
+            started2.elapsed()
+        );
     }
 }
