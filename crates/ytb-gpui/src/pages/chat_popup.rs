@@ -188,9 +188,17 @@ impl ChatPopupView {
         });
 
         let mut rx = init.event_rx;
+        let mut pre_filter = ChatPopupEventFilter::new(
+            init.video_id.clone(),
+            init.instance_id,
+            can_return.then(|| init.video_id.clone()),
+        );
         let event_task = cx.spawn_in(window, async move |this, cx| loop {
             match rx.recv().await {
                 Ok((event, payload)) => {
+                    if !pre_filter.should_forward(&event, &payload) {
+                        continue;
+                    }
                     let res = this.update_in(cx, |view, window, cx| {
                         view.handle_event(&event, payload, window, cx);
                     });
@@ -199,6 +207,7 @@ impl ChatPopupView {
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    pre_filter.on_lagged();
                     tracing::warn!(
                         skipped,
                         "チャットポップアップのイベント購読が遅延したため再同期します"
@@ -859,5 +868,185 @@ fn save_popup_geometry_sync(
     if let Err(e) = writer.write_final_sync(|| db.setting_set(SETTING_CHAT_POPUP_GEOMETRY, &value))
     {
         tracing::warn!(error = %e, "chat.popup_geometry の保存に失敗");
+    }
+}
+
+/// `ChatPopupView` 受信ループ（`this.update_in` 手前）の事前フィルタ（`GPUI-OPT-14`）。
+///
+/// 他窓・他動画の 4 Hz `player://state` や無関係イベントによる不要起床を完全遮断しつつ、
+/// 親インスタンスの `videoId` 遷移時のみ `"player://state"` を通過させて `can_return` ボタンを同期維持する。
+struct ChatPopupEventFilter {
+    my_video_id: String,
+    my_instance_id: u32,
+    last_owner_video_id: Option<String>,
+}
+
+impl ChatPopupEventFilter {
+    fn new(my_video_id: String, my_instance_id: u32, last_owner_video_id: Option<String>) -> Self {
+        Self {
+            my_video_id,
+            my_instance_id,
+            last_owner_video_id,
+        }
+    }
+
+    fn on_lagged(&mut self) {
+        self.last_owner_video_id = None;
+    }
+
+    fn should_forward(&mut self, event: &str, payload: &serde_json::Value) -> bool {
+        match event {
+            "player://state" => {
+                let inst = payload.get("instanceId").and_then(|v| v.as_u64());
+                if inst != Some(u64::from(self.my_instance_id)) {
+                    return false;
+                }
+                let Some(vid) = payload.get("videoId").and_then(|v| v.as_str()) else {
+                    return false;
+                };
+                if self.last_owner_video_id.as_deref() == Some(vid) {
+                    return false;
+                }
+                self.last_owner_video_id = Some(vid.to_string());
+                true
+            }
+            "player://ended" | "player://closed" => {
+                let inst = payload.get("instanceId").and_then(|v| v.as_u64());
+                if inst == Some(u64::from(self.my_instance_id)) {
+                    self.last_owner_video_id = None;
+                    true
+                } else {
+                    false
+                }
+            }
+            "chat://status" | "chat://reset" => {
+                payload.get("videoId").and_then(|v| v.as_str()) == Some(self.my_video_id.as_str())
+            }
+            "chat://message" => payload.as_array().is_some_and(|arr| {
+                arr.iter().any(|item| {
+                    item.get("videoId").and_then(|v| v.as_str()) == Some(self.my_video_id.as_str())
+                })
+            }),
+            "settings://changed" => matches!(
+                payload.get("key").and_then(|v| v.as_str()),
+                Some(
+                    SETTING_CHAT_POPUP_SHOW_AUTHOR
+                        | SETTING_CHAT_POPUP_FONT_SIZE
+                        | SETTING_CHAT_POPUP_OPACITY
+                        | SETTING_CHAT_POPUP_ONTOP
+                        | SETTING_UI_THEME
+                        | SETTING_UI_LANGUAGE
+                        | SETTING_UI_FONT_FAMILY
+                        | SETTING_CHAT_POPUP_GEOMETRY
+                )
+            ),
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// GPUI-OPT-14: `player://state` が親インスタンスの `videoId` 遷移時のみ通過し、
+    /// 同一動画ティックや他インスタンスの更新を遮断し、`Lagged` でリセットされることを検証する。
+    #[test]
+    fn gpui_opt_14_player_state_transition_and_lagged_reset() {
+        let mut filter = ChatPopupEventFilter::new("vid1".into(), 7, Some("vid1".into()));
+
+        // 親インスタンスの同一動画ティックは遮断
+        assert!(!filter.should_forward(
+            "player://state",
+            &json!({ "instanceId": 7, "videoId": "vid1", "position": 10.25 })
+        ));
+        // 他インスタンスの更新は動画が変わっても遮断
+        assert!(!filter.should_forward(
+            "player://state",
+            &json!({ "instanceId": 99, "videoId": "vid2", "position": 1.0 })
+        ));
+        // 親インスタンスが別動画へ遷移した瞬間は通過（can_return -> false 用）
+        assert!(filter.should_forward(
+            "player://state",
+            &json!({ "instanceId": 7, "videoId": "vid2", "position": 0.0 })
+        ));
+        // 遷移先動画の連続ティックは遮断
+        assert!(!filter.should_forward(
+            "player://state",
+            &json!({ "instanceId": 7, "videoId": "vid2", "position": 0.5 })
+        ));
+        // 元の動画へ戻った瞬間は再び通過（can_return -> true 復帰用）
+        assert!(filter.should_forward(
+            "player://state",
+            &json!({ "instanceId": 7, "videoId": "vid1", "position": 12.0 })
+        ));
+        // Lagged 発生時は last_owner_video_id がリセットされ、直後の同一動画状態も 1 回通過する
+        filter.on_lagged();
+        assert!(filter.should_forward(
+            "player://state",
+            &json!({ "instanceId": 7, "videoId": "vid1", "position": 15.0 })
+        ));
+        assert!(!filter.should_forward(
+            "player://state",
+            &json!({ "instanceId": 7, "videoId": "vid1", "position": 15.25 })
+        ));
+    }
+
+    /// GPUI-OPT-14: chat / player 終了・閉鎖 / settings 対象キーのみ通過し、他窓・無関係イベントを遮断する。
+    #[test]
+    fn gpui_opt_14_filters_chat_ended_closed_settings_and_unrelated_events() {
+        let mut filter = ChatPopupEventFilter::new("vid1".into(), 7, Some("vid1".into()));
+
+        // chat://message は自動画を含む配列のみ通過
+        assert!(filter.should_forward(
+            "chat://message",
+            &json!([{ "videoId": "other" }, { "videoId": "vid1" }])
+        ));
+        assert!(!filter.should_forward("chat://message", &json!([{ "videoId": "other" }])));
+
+        // chat://status / chat://reset は自動画のみ通過
+        assert!(filter.should_forward("chat://status", &json!({ "videoId": "vid1" })));
+        assert!(!filter.should_forward("chat://status", &json!({ "videoId": "other" })));
+        assert!(!filter.should_forward("chat://status", &json!({ "videoId": null })));
+        assert!(filter.should_forward("chat://reset", &json!({ "videoId": "vid1" })));
+        assert!(!filter.should_forward("chat://reset", &json!({ "videoId": "other" })));
+
+        // player://ended / player://closed は親インスタンスのみ通過し last_owner_video_id をリセット
+        assert!(!filter.should_forward("player://ended", &json!({ "instanceId": 8 })));
+        assert!(filter.should_forward("player://ended", &json!({ "instanceId": 7 })));
+        assert!(filter.should_forward(
+            "player://state",
+            &json!({ "instanceId": 7, "videoId": "vid1" })
+        ));
+        assert!(!filter.should_forward("player://closed", &json!({ "instanceId": 8 })));
+        assert!(filter.should_forward("player://closed", &json!({ "instanceId": 7 })));
+
+        // settings://changed は対象キーのみ通過
+        for key in [
+            SETTING_CHAT_POPUP_SHOW_AUTHOR,
+            SETTING_CHAT_POPUP_FONT_SIZE,
+            SETTING_CHAT_POPUP_OPACITY,
+            SETTING_CHAT_POPUP_ONTOP,
+            SETTING_UI_THEME,
+            SETTING_UI_LANGUAGE,
+            SETTING_UI_FONT_FAMILY,
+            SETTING_CHAT_POPUP_GEOMETRY,
+        ] {
+            assert!(
+                filter.should_forward("settings://changed", &json!({ "key": key, "value": "x" })),
+                "expected setting key {key} to pass"
+            );
+        }
+        assert!(!filter.should_forward(
+            "settings://changed",
+            &json!({ "key": "youtube.api_key", "value": "secret" })
+        ));
+
+        // その他イベントはすべて遮断
+        assert!(!filter.should_forward("feed://new_items", &json!({ "count": 5 })));
+        assert!(!filter.should_forward("sponsor://segments", &json!({ "instanceId": 7 })));
+        assert!(!filter.should_forward("livewait://changed", &json!({})));
     }
 }

@@ -522,47 +522,48 @@ impl ShellView {
     // `chat://` イベント処理・ライフサイクルクリーンアップ
     // =========================================================================
 
-    pub(super) fn handle_chat_messages(&mut self, events: Vec<ChatEvent>, cx: &mut Context<Self>) {
-        if events.is_empty() {
-            return;
+    fn dispatch_chat_events_for_video(
+        &mut self,
+        vid: &str,
+        evs: &[ChatEvent],
+        schedule_instances: &mut Vec<(u32, String)>,
+    ) {
+        let cards = &self.cards;
+        let players = &self.players;
+        for (&inst, panel) in &mut self.chat_panels {
+            if panel.video_id != vid {
+                continue;
+            }
+            let matches_card = cards.get(&inst).is_some_and(|c| {
+                c.state.video_id == vid || players.position_of_instance(inst, vid).is_some()
+            });
+            if !matches_card {
+                continue;
+            }
+            if panel.open {
+                let dirty = enqueue_chat_events(&mut panel.buffer, evs);
+                if dirty && panel.flush_task.is_none() {
+                    schedule_instances.push((inst, vid.to_string()));
+                }
+            } else {
+                // 一時閉鎖中（ポップアップ表示中等）も共有ポーラー稼働中は
+                // タイマーを起動せずメモリ内へ蓄積し、再開時に一括反映する
+                push_buffered_chat_events(&mut panel.buffer, evs, CHAT_CAP);
+            }
         }
-        let mut by_video: HashMap<String, Vec<ChatEvent>> = HashMap::new();
-        for ev in events {
-            by_video.entry(ev.video_id.clone()).or_default().push(ev);
+    }
+
+    pub(super) fn handle_chat_messages(&mut self, events: Vec<ChatEvent>, cx: &mut Context<Self>) {
+        if events.is_empty() || self.chat_panels.is_empty() {
+            return;
         }
 
         // 同一動画を複数プレイヤーで再生している場合は該当する全パネルへ配送する
         // （連続再生遷移窓でカード更新前のパネルにも確実に届けるため PlayerManager 側も照合）
         let mut schedule_instances: Vec<(u32, String)> = Vec::new();
-        for (vid, evs) in &by_video {
-            let matching_instances: Vec<u32> = self
-                .chat_panels
-                .iter()
-                .filter(|(&inst, panel)| {
-                    panel.video_id == *vid
-                        && self.cards.get(&inst).is_some_and(|c| {
-                            c.state.video_id == *vid
-                                || self.players.position_of_instance(inst, vid).is_some()
-                        })
-                })
-                .map(|(&inst, _)| inst)
-                .collect();
-            for inst in matching_instances {
-                let Some(panel) = self.chat_panels.get_mut(&inst) else {
-                    continue;
-                };
-                if panel.open {
-                    let dirty = enqueue_chat_events(&mut panel.buffer, evs);
-                    if dirty && panel.flush_task.is_none() {
-                        schedule_instances.push((inst, vid.clone()));
-                    }
-                } else {
-                    // 一時閉鎖中（ポップアップ表示中等）も共有ポーラー稼働中は
-                    // タイマーを起動せずメモリ内へ蓄積し、再開時に一括反映する
-                    push_buffered_chat_events(&mut panel.buffer, evs, CHAT_CAP);
-                }
-            }
-        }
+        for_each_chat_event_group(events, |vid, evs| {
+            self.dispatch_chat_events_for_video(vid, evs, &mut schedule_instances);
+        });
 
         for (inst, vid) in schedule_instances {
             let task = cx.spawn(async move |this, cx| {
@@ -923,12 +924,51 @@ fn commit_chat_popup_open<H>(
     PopupOpenCommitOutcome::Registered
 }
 
+/// 受信した `ChatEvent` 群を `video_id` 単位のスライスとして配送先クロージャへ渡す。
+///
+/// 全メッセージが同一 `video_id` の場合は `HashMap` 構築を回避し、単一スライスで高速配送する。
+fn for_each_chat_event_group(events: Vec<ChatEvent>, mut f: impl FnMut(&str, &[ChatEvent])) {
+    let Some(first) = events.first() else {
+        return;
+    };
+    let first_vid = first.video_id.as_str();
+    if events[1..].iter().all(|ev| ev.video_id == first_vid) {
+        f(first_vid, &events);
+        return;
+    }
+    let mut by_video: HashMap<String, Vec<ChatEvent>> = HashMap::new();
+    for ev in events {
+        by_video.entry(ev.video_id.clone()).or_default().push(ev);
+    }
+    for (vid, evs) in &by_video {
+        f(vid, evs);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet};
     use std::sync::Mutex;
 
-    use super::{commit_chat_popup_open, PopupOpenCommitOutcome};
+    use ytb_core::model::{ChatEvent, ChatKind};
+
+    use super::{commit_chat_popup_open, for_each_chat_event_group, PopupOpenCommitOutcome};
+
+    fn make_chat_event(video_id: &str, item_id: &str) -> ChatEvent {
+        ChatEvent {
+            item_id: item_id.to_string(),
+            video_id: video_id.to_string(),
+            posted_at_usec: 1_000,
+            author_channel_id: None,
+            author_name: Some("user".to_string()),
+            kind: ChatKind::Text,
+            message: format!("msg-{item_id}"),
+            amount_display: None,
+            ng: false,
+            hl: false,
+            video_offset_ms: None,
+        }
+    }
 
     /// CH-10: 非同期 `cx.open_window` 待機窓で先行クローズ（`on_cleanup` 空振り）が起きた場合、
     /// 破棄済みハンドルを `chat_popups` へ残留させず埋め込みパネル閉鎖も抑止する。
@@ -954,5 +994,60 @@ mod tests {
         assert!(!opening.contains("vidKeep"));
         assert_eq!(popups.lock().unwrap().get("vidKeep"), Some(&2));
         assert_eq!(popups.lock().unwrap().remove("vidKeep"), Some(2));
+    }
+
+    /// CH-11: 全メッセージ同一 `video_id` 時の単一スライス高速経路と複数 `video_id` 混在時のグルーピング。
+    #[test]
+    fn ch_11_for_each_chat_event_group_fast_path_and_multi_video() {
+        // 空入力はコールバックを呼ばない
+        let mut empty_calls = 0usize;
+        for_each_chat_event_group(Vec::new(), |_, _| empty_calls += 1);
+        assert_eq!(empty_calls, 0);
+
+        // 単一 video_id（複数件）は HashMap を経由せず 1 回で全件順序維持配送される
+        let single_events = vec![
+            make_chat_event("vidA", "1"),
+            make_chat_event("vidA", "2"),
+            make_chat_event("vidA", "3"),
+        ];
+        let mut single_groups: Vec<(String, Vec<String>)> = Vec::new();
+        for_each_chat_event_group(single_events, |vid, evs| {
+            single_groups.push((
+                vid.to_string(),
+                evs.iter().map(|e| e.item_id.clone()).collect(),
+            ));
+        });
+        assert_eq!(
+            single_groups,
+            vec![(
+                "vidA".to_string(),
+                vec!["1".to_string(), "2".to_string(), "3".to_string()]
+            )]
+        );
+
+        // 複数 video_id 混在時は video_id ごとにグループ化され、各動画内の順序が保持される
+        let multi_events = vec![
+            make_chat_event("vidA", "a1"),
+            make_chat_event("vidB", "b1"),
+            make_chat_event("vidA", "a2"),
+            make_chat_event("vidB", "b2"),
+        ];
+        let mut multi_groups: HashMap<String, Vec<String>> = HashMap::new();
+        for_each_chat_event_group(multi_events, |vid, evs| {
+            let prev = multi_groups.insert(
+                vid.to_string(),
+                evs.iter().map(|e| e.item_id.clone()).collect(),
+            );
+            assert!(prev.is_none(), "duplicate group for {vid}");
+        });
+        assert_eq!(multi_groups.len(), 2);
+        assert_eq!(
+            multi_groups.get("vidA"),
+            Some(&vec!["a1".to_string(), "a2".to_string()])
+        );
+        assert_eq!(
+            multi_groups.get("vidB"),
+            Some(&vec!["b1".to_string(), "b2".to_string()])
+        );
     }
 }

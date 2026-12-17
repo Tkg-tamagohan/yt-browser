@@ -263,20 +263,26 @@ pub(super) fn prepare_mpv_log_file(path: &Path) {
 pub(crate) const MPV_LOG_KEEP: usize = 10;
 
 /// `log_dir` の `mpv-*.log` および `ytb-player-*.log` を更新時刻の新しい順に `keep` 件だけ残して掃除する。
-/// アプリ起動時（PlayerManager::new）からのみ呼ぶこと。稼働中のワーカーが
-/// 書き込み中のログは消さないため、再生中・再起動中には呼ばない。
+/// 現在プロセスの PID プレフィックス（`mpv-{pid}-`・`ytb-player-{pid}-`）を持つログは
+/// バックグラウンド掃除と再生開始が並行しても誤削除しないよう常に除外する。
 /// 失敗しても起動は止めない（ベストエフォート）。署名入りストリーム URL
 /// がデバッグ出力へ残り得るため、保持数で露出範囲も抑える。
 pub(crate) fn prune_mpv_logs(dir: &Path, keep: usize) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
+    let pid = std::process::id();
+    let current_mpv_prefix = format!("mpv-{pid}-");
+    let current_ytb_prefix = format!("ytb-player-{pid}-");
     let mut logs: Vec<(PathBuf, std::time::SystemTime)> = rd
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|p| {
             p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                (n.starts_with("mpv-") || n.starts_with("ytb-player-")) && n.ends_with(".log")
+                (n.starts_with("mpv-") || n.starts_with("ytb-player-"))
+                    && n.ends_with(".log")
+                    && !n.starts_with(&current_mpv_prefix)
+                    && !n.starts_with(&current_ytb_prefix)
             })
         })
         .filter_map(|p| {
@@ -481,6 +487,27 @@ mod tests {
             .collect();
         assert_eq!(worker_logs.len(), 1);
         assert!(dir.path().join("yt-browser.log").exists());
+    }
+
+    #[test]
+    fn prune_mpv_logs_excludes_current_pid_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = std::process::id();
+        let cur_mpv = dir.path().join(format!("mpv-{pid}-1-1.log"));
+        let cur_ytb = dir.path().join(format!("ytb-player-{pid}-1-1.log"));
+        let old_mpv = dir.path().join("mpv-1-1-1.log");
+        let old_ytb = dir.path().join("ytb-player-1-1-1.log");
+        std::fs::write(&cur_mpv, b"cur-m").unwrap();
+        std::fs::write(&cur_ytb, b"cur-y").unwrap();
+        std::fs::write(&old_mpv, b"old-m").unwrap();
+        std::fs::write(&old_ytb, b"old-y").unwrap();
+
+        prune_mpv_logs(dir.path(), 0);
+
+        assert!(cur_mpv.exists());
+        assert!(cur_ytb.exists());
+        assert!(!old_mpv.exists());
+        assert!(!old_ytb.exists());
     }
 
     #[test]

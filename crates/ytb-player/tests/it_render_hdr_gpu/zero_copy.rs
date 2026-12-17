@@ -145,6 +145,7 @@ fn v42_zc_002_ring_slot_never_overwrites_in_use_slot_and_unblocks_within_100ms_o
     .unwrap();
     let src_tex = src_tex.unwrap();
 
+    let device_lock = Arc::clone(shared_ctx.device_lock());
     let mut ring = D3d11ZeroCopyRing::new(shared_ctx);
     let cancel = Arc::new(AtomicBool::new(false));
     let mut held = Vec::new();
@@ -156,11 +157,12 @@ fn v42_zc_002_ring_slot_never_overwrites_in_use_slot_and_unblocks_within_100ms_o
         held.push(frame);
     }
 
-    // 6 枚目は全スロット使用中のためブロックし、cancel=true で 100ms 以内に解除されること。
+    // 6 枚目は全スロット使用中のためブロックし、cancel=true + wake_ring_waiters() で 100ms 以内に解除されること。
     let cancel_trigger = Arc::clone(&cancel);
     let trigger = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(15));
         cancel_trigger.store(true, Ordering::Release);
+        device_lock.wake_ring_waiters();
     });
     let started = Instant::now();
     let fifth = ring

@@ -90,9 +90,11 @@ pub async fn player_screenshot(
     players: &PlayerManager,
     db: &Db,
 ) -> Result<PathBuf, WorkflowError> {
-    std::fs::create_dir_all(screenshots_dir).map_err(|e| {
-        WorkflowError::internal(format!("スクリーンショット保存先を作成できません: {e}"))
-    })?;
+    tokio::fs::create_dir_all(screenshots_dir)
+        .await
+        .map_err(|e| {
+            WorkflowError::internal(format!("スクリーンショット保存先を作成できません: {e}"))
+        })?;
     let timestamp = run_db(db, |db| Ok(db.local_timestamp()?)).await?;
     Ok(players
         .screenshot(instance_id, screenshots_dir, &timestamp)

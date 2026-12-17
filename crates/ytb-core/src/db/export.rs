@@ -257,7 +257,7 @@ impl Db {
                     set_stmt.execute(rusqlite::params![s.key, s.value])?;
                     after_settings.insert(s.key.clone(), s.value.clone());
                 }
-                for (k, v) in preserved_protected {
+                for &(k, v) in &preserved_protected {
                     set_stmt.execute(rusqlite::params![k, v])?;
                 }
             }
@@ -298,6 +298,19 @@ impl Db {
                 }
             }
             tx.commit()?;
+            // 復元コミットと同じ排他区間（ロック順序: conn → read_conn → settings_cache）内で
+            // settings_cache を直接置換し、ABA レースを構造的に防止する（CORE-OPT-02）。
+            {
+                let mut next_cache =
+                    HashMap::with_capacity(after_settings.len() + preserved_protected.len());
+                for (k, v) in &after_settings {
+                    next_cache.insert(k.clone(), v.clone());
+                }
+                for &(k, v) in &preserved_protected {
+                    next_cache.insert(k.clone(), v.clone());
+                }
+                *self.settings_cache.write().map_err(|_| DbError::Poisoned)? = next_cache;
+            }
             // 復元コミットと同じ conn ロック区間内で世代を更新し、進行中の非同期同期を抑止する
             self.import_epoch.fetch_add(1, Ordering::Release);
             let mut all_keys = BTreeSet::new();

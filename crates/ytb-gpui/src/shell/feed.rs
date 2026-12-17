@@ -28,10 +28,7 @@ use crate::pages::feed::{
     FEED_THUMB_PREFETCH_WINDOW,
 };
 
-use super::{
-    fetch_video_action_snapshot, push_protected_thumb_urls, M6BenchPhase, NavTab,
-    ProtectedThumbScope, ShellView,
-};
+use super::{push_protected_thumb_urls, M6BenchPhase, NavTab, ProtectedThumbScope, ShellView};
 
 impl ShellView {
     // =========================================================================
@@ -79,23 +76,96 @@ impl ShellView {
         }
     }
 
-    pub(super) fn refresh_feed_video_actions(&mut self, cx: &mut Context<Self>) {
-        let seq = self.feed.video_actions.begin_load();
+    /// `/feed` タブ遷移時に一覧・チャンネル/カテゴリメタ・ビデオ操作状態を単一 WAL スナップショットで
+    /// 一括取得し、`feed_seq` / `meta_seq` / `va_seq` の世代ガード付きで 1 回の `cx.notify()` で描画する
+    /// （`GPUI-OPT-07`）。
+    pub(super) fn feed_enter_snapshot(&mut self, cx: &mut Context<Self>) {
+        let (feed_seq, filter, filter_key) = self.feed.begin_reload();
+        let meta_seq = self.feed.bump_meta_seq();
+        let va_seq = self.feed.video_actions.begin_load();
         let db = self.db.clone();
+        let ng = Arc::clone(&self.ng);
         let rt = self.rt_handle.clone();
         cx.spawn(async move |this, cx| {
-            let res = rt.spawn(fetch_video_action_snapshot(db)).await;
-            if let Ok(Ok((fav_ids, playlists, wl_ids))) = res {
-                let _ = this.update(cx, |view, cx| {
+            let res = rt
+                .spawn(async move { workflow::feed::feed_enter_snapshot(filter, &db, &ng).await })
+                .await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(Ok(snap)) => {
+                    let mut changed = false;
+                    if let FeedReloadApplyResult::Applied { same_filter } =
+                        view.feed.apply_reload(feed_seq, filter_key, snap.items)
+                    {
+                        if !same_filter {
+                            view.cancel_autoscroll(cx);
+                        }
+                        if should_close_context_menu_on_feed_reload(
+                            view.context_menu.target(),
+                            same_filter,
+                            |vid| view.feed.items.iter().any(|it| it.video_id == vid),
+                        ) {
+                            view.close_video_context_menu(cx);
+                        }
+                        view.prune_shortcut_selection();
+                        view.ensure_feed_thumbnails_around(0, DEFAULT_PREFETCH_VISIBLE_COUNT, cx);
+                        changed = true;
+                    }
                     if view
                         .feed
-                        .video_actions
-                        .apply_load(seq, fav_ids, playlists, wl_ids)
+                        .apply_meta(meta_seq, snap.channels, snap.categories)
                     {
+                        if should_close_feed_dropdown(
+                            view.feed.dropdown.as_ref(),
+                            &view.feed.channels,
+                            view.feed.chan_cat_filter,
+                        ) {
+                            view.close_feed_dropdown(cx);
+                        }
+                        changed = true;
+                    }
+                    if view.feed.video_actions.apply_load(
+                        va_seq,
+                        snap.fav_ids,
+                        snap.playlists,
+                        snap.watch_later_ids,
+                    ) {
+                        changed = true;
+                    }
+                    if changed {
                         cx.notify();
                     }
-                });
-            }
+                }
+                Ok(Err(e)) => {
+                    if !view.feed.finish_reload_err(feed_seq) {
+                        return;
+                    }
+                    let msg = e.to_string();
+                    if view.m6_bench.is_some() {
+                        view.fail_m6_benchmark(&msg);
+                    }
+                    view.push_toast(
+                        t_fmt(view.lang, "feed.failed", &[("message", &msg)]),
+                        ToastKind::Danger,
+                        cx,
+                    );
+                    cx.notify();
+                }
+                Err(e) => {
+                    if !view.feed.finish_reload_err(feed_seq) {
+                        return;
+                    }
+                    let msg = e.to_string();
+                    if view.m6_bench.is_some() {
+                        view.fail_m6_benchmark(&msg);
+                    }
+                    view.push_toast(
+                        t_fmt(view.lang, "feed.failed", &[("message", &msg)]),
+                        ToastKind::Danger,
+                        cx,
+                    );
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }

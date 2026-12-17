@@ -1,8 +1,7 @@
 use std::any::Any;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, ThreadId};
-use std::time::Duration;
 
 use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Direct3D::{
@@ -36,6 +35,7 @@ pub type DirectArraySrvs = (ID3D11ShaderResourceView, ID3D11ShaderResourceView);
 pub struct ReentrantDeviceLock {
     state: Mutex<(Option<ThreadId>, usize)>,
     released: Condvar,
+    ring_pools: Mutex<Vec<Weak<RingPoolInner>>>,
 }
 
 pub struct ReentrantLockGuard<'a> {
@@ -91,6 +91,36 @@ impl ReentrantDeviceLock {
                 state.0 = None;
                 self.released.notify_one();
             }
+        }
+    }
+
+    fn register_ring_pool(&self, pool: &Arc<RingPoolInner>) {
+        let mut pools = self
+            .ring_pools
+            .lock()
+            .expect("d3d11 ring pool registry poisoned");
+        pools.retain(|entry| entry.strong_count() > 0);
+        pools.push(Arc::downgrade(pool));
+    }
+
+    /// 停止・キャンセル時に、このデバイスに紐づく全 B-1 ゼロコピーリングの待機スレッドを
+    /// Mutex バリア経由で起床させる。
+    pub fn wake_ring_waiters(&self) {
+        let live_pools: Vec<Arc<RingPoolInner>> = {
+            let mut pools = self
+                .ring_pools
+                .lock()
+                .expect("d3d11 ring pool registry poisoned");
+            pools.retain(|entry| entry.strong_count() > 0);
+            pools.iter().filter_map(Weak::upgrade).collect()
+        };
+        for pool in live_pools {
+            let _free = pool
+                .free_indices
+                .lock()
+                .expect("d3d11 ring free list poisoned");
+            drop(_free);
+            pool.slot_available.notify_all();
         }
     }
 }
@@ -216,12 +246,14 @@ impl D3d11ZeroCopyRing {
             p.width != aligned_w || p.height != aligned_h || p.is_10bit != is_10bit
         });
         if needs_rebuild {
-            self.pool = Some(Arc::new(create_ring_pool(
+            let new_pool = Arc::new(create_ring_pool(
                 self.shared.device(),
                 aligned_w,
                 aligned_h,
                 is_10bit,
-            )?));
+            )?);
+            self.shared.device_lock().register_ring_pool(&new_pool);
+            self.pool = Some(new_pool);
         }
         let pool = Arc::clone(self.pool.as_ref().expect("ring pool initialized"));
         let Some(slot_index) = acquire_ring_slot(&pool, cancel) else {
@@ -261,12 +293,6 @@ impl D3d11ZeroCopyRing {
             tex_height: aligned_h,
             is_10bit,
         })))
-    }
-
-    pub fn wake_waiters(&self) {
-        if let Some(pool) = &self.pool {
-            pool.slot_available.notify_all();
-        }
     }
 }
 
@@ -484,10 +510,9 @@ fn acquire_ring_slot(pool: &RingPoolInner, cancel: &AtomicBool) -> Option<usize>
         if let Some(index) = free.pop() {
             return Some(index);
         }
-        let (next, _) = pool
+        free = pool
             .slot_available
-            .wait_timeout(free, Duration::from_millis(5))
+            .wait(free)
             .expect("d3d11 ring free list poisoned");
-        free = next;
     }
 }

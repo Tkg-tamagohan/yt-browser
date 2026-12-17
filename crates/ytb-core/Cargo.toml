@@ -15,7 +15,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.43", features = ["bundled"] }
 thiserror = "2"
-tracing = "0.1"
+tracing = { version = "0.1", default-features = false, features = [
+  "std",
+  "release_max_level_debug",
+] }
 tokio = { version = "1", features = [
   "fs",
   "io-util",
@@ -44,7 +47,7 @@ rustls = { version = "0.23", default-features = false, features = [
   "std",
   "tls12",
 ] }
-roxmltree = "0.20"
+roxmltree = "0.21"
 aho-corasick = "1"
 regex = "1"
 open = { version = "5", features = ["shellexecute-on-windows"] }

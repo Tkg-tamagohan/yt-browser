@@ -92,9 +92,11 @@ impl PlayerWindowApp {
         let size = window.inner_size();
         let (renderer, surface) = GpuYuvRenderer::new_for_hwnd(hwnd, size.width, size.height)?;
         let renderer = Arc::new(renderer);
-        let cleared = renderer.clear_surface(&surface);
-        self.surface_cleared = matches!(cleared, SurfaceDrawResult::Presented);
+        // デコーダ初期化待機を初回クリアより先行させて起動並列度を最大化する。
         self.link.set_renderer_ready(Arc::clone(&renderer));
+        // Flip-Model 下では VSync 非待機の Present(0, 0) でも白フラッシュ・ティアリングなく初回クリアできる（P2-WIN-003）。
+        let cleared = renderer.clear_surface_with_overlay_and_sync(&surface, &[], 0);
+        self.surface_cleared = matches!(cleared, SurfaceDrawResult::Presented);
         self.surface = Some(surface);
         self.renderer = Some(renderer);
         Ok(())
@@ -141,9 +143,9 @@ impl PlayerWindowApp {
             view_formats: vec![],
         };
         surface.configure(renderer.device(), &config);
+        self.link.set_renderer_ready(Arc::clone(&renderer));
         let cleared = renderer.clear_surface(&surface);
         self.surface_cleared = matches!(cleared, SurfaceDrawResult::Presented);
-        self.link.set_renderer_ready(Arc::clone(&renderer));
         self.instance = Some(instance);
         self.surface = Some(surface);
         self.surface_config = Some(config);

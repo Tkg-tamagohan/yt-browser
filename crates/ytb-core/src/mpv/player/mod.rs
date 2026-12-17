@@ -517,7 +517,9 @@ impl MpvPlayer {
     }
 
     pub(crate) fn notify_state_dirty(&self) {
-        self.state_dirty.notify_one();
+        // `spawn_emitter` と `ChatPoller::run_replay_with` の双方が状態読取前に
+        // `pin! + enable()` で同時待機するため、全員を起床させる。
+        self.state_dirty.notify_waiters();
     }
 }
 

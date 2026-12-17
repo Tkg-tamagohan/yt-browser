@@ -5,16 +5,47 @@
 //! （トレイト抽象化は導入を遅延。decision-records「Phase 5 で確定した事項」参照）。
 
 use std::ffi::OsStr;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 use tokio::process::Command;
 
 use crate::db::Db;
+use crate::util::lock;
 
 /// yt-dlp 呼び出しのタイムアウト。`-U` や `-J` はネットワーク依存なので長めに取る。
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// `PATH` 探索キャッシュの有効期間（TTL）。
+const YTDLP_PATH_CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// 実行時 `NotFound` 発生時に全 `YtDlpResolver` の `PATH` キャッシュを即無効化するための世代。
+static YTDLP_PATH_CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// `PATH` 探索キャッシュを即時無効化する（実行時 `NotFound` 等から呼ぶ）。
+pub(crate) fn invalidate_ytdlp_path_cache() {
+    YTDLP_PATH_CACHE_EPOCH.fetch_add(1, Ordering::Release);
+}
+
+#[derive(Clone)]
+struct PathCacheEntry {
+    epoch: u64,
+    env_hash: u64,
+    cached_at: Instant,
+    resolved: Option<String>,
+}
+
+fn hash_path_env(path_env: Option<&OsStr>, pathext_env: Option<&OsStr>, cwd: Option<&Path>) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    path_env.hash(&mut hasher);
+    pathext_env.hash(&mut hasher);
+    cwd.hash(&mut hasher);
+    hasher.finish()
+}
 
 /// 設定キー: yt-dlp のパスをユーザーが明示する場合の上書き設定。
 pub const SETTING_YTDLP_PATH: &str = "ytdlp.path";
@@ -106,15 +137,22 @@ pub enum YtError {
 pub struct YtDlpResolver {
     /// 同梱リソース探索用のディレクトリ。Tauri の resource_dir を起動時に確定して保持する。
     resource_dir: Option<std::path::PathBuf>,
+    /// `PATH` 探索結果のみを対象とした TTL キャッシュ（設定・同梱リソースは毎回参照）。
+    path_cache: Arc<Mutex<Option<PathCacheEntry>>>,
 }
 
 impl YtDlpResolver {
     pub fn new(resource_dir: Option<std::path::PathBuf>) -> Self {
-        Self { resource_dir }
+        Self {
+            resource_dir,
+            path_cache: Arc::new(Mutex::new(None)),
+        }
     }
 
     /// 利用する yt-dlp を同期的に解決する（設定 → 同梱リソース → ファイルシステム PATH 走査）。
     /// 子プロセスは一切起動しない。
+    /// `ytdlp.path` 設定は毎回先頭で参照して設定変更を即時反映し、`PATH` 探索結果のみ
+    /// TTL 60 秒＋`PATH`/`PATHEXT` ハッシュ一致＋実行時 `NotFound` 即無効化でキャッシュする。
     pub fn resolve_sync(&self, db: &Db) -> Option<String> {
         if let Ok(Some(path)) = db.setting_get(SETTING_YTDLP_PATH) {
             let trimmed = path.trim();
@@ -136,8 +174,45 @@ impl YtDlpResolver {
         let path_env = std::env::var_os("PATH");
         let pathext_env = std::env::var_os("PATHEXT");
         let cwd = std::env::current_dir().ok();
-        resolve_ytdlp_in_path(path_env.as_deref(), pathext_env.as_deref(), cwd.as_deref())
-            .map(|p| p.to_string_lossy().into_owned())
+        self.resolve_path_cached(
+            path_env.as_deref(),
+            pathext_env.as_deref(),
+            cwd.as_deref(),
+            Instant::now(),
+        )
+    }
+
+    fn resolve_path_cached(
+        &self,
+        path_env: Option<&OsStr>,
+        pathext_env: Option<&OsStr>,
+        cwd: Option<&Path>,
+        now: Instant,
+    ) -> Option<String> {
+        let env_hash = hash_path_env(path_env, pathext_env, cwd);
+        let epoch = YTDLP_PATH_CACHE_EPOCH.load(Ordering::Acquire);
+        {
+            let guard = lock(&self.path_cache);
+            if let Some(entry) = guard.as_ref() {
+                if entry.epoch == epoch
+                    && entry.env_hash == env_hash
+                    && now.saturating_duration_since(entry.cached_at) < YTDLP_PATH_CACHE_TTL
+                {
+                    return entry.resolved.clone();
+                }
+            }
+        }
+        let resolved = resolve_ytdlp_in_path(path_env, pathext_env, cwd)
+            .map(|p| p.to_string_lossy().into_owned());
+        if YTDLP_PATH_CACHE_EPOCH.load(Ordering::Acquire) == epoch {
+            *lock(&self.path_cache) = Some(PathCacheEntry {
+                epoch,
+                env_hash,
+                cached_at: now,
+                resolved: resolved.clone(),
+            });
+        }
+        resolved
     }
 
     /// 利用する yt-dlp を解決する。見つからなければ None。
@@ -530,7 +605,12 @@ async fn run_with_timeout(cmd: &mut Command) -> Result<std::process::Output, YtE
     #[cfg(windows)]
     cmd.creation_flags(crate::util::CREATE_NO_WINDOW);
     match tokio::time::timeout(PROCESS_TIMEOUT, cmd.output()).await {
-        Ok(res) => res.map_err(YtError::Spawn),
+        Ok(res) => res.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                invalidate_ytdlp_path_cache();
+            }
+            YtError::Spawn(e)
+        }),
         Err(_) => Err(YtError::Timeout),
     }
 }
@@ -655,3 +735,105 @@ fn parse_search_jsonl(bytes: &[u8]) -> Vec<crate::model::SearchResult> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod path_cache_tests {
+    use super::*;
+
+    fn create_dummy_ytdlp(dir: &Path) -> PathBuf {
+        let name = if cfg!(windows) {
+            "yt-dlp.exe"
+        } else {
+            "yt-dlp"
+        };
+        let path = dir.join(name);
+        std::fs::write(&path, b"dummy").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perm = std::fs::metadata(&path).unwrap().permissions();
+            perm.set_mode(0o755);
+            std::fs::set_permissions(&path, perm).unwrap();
+        }
+        path
+    }
+
+    /// CORE-OPT-09A: PATH キャッシュの TTL・環境変数ハッシュ変更・実行時 NotFound 無効化を検証する。
+    #[tokio::test]
+    async fn ytdlp_path_cache_respects_ttl_env_hash_and_not_found_invalidation() {
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        let bin1 = create_dummy_ytdlp(dir1.path());
+        let bin2 = create_dummy_ytdlp(dir2.path());
+
+        let resolver = YtDlpResolver::new(None);
+        let t0 = Instant::now();
+        let path1 = std::ffi::OsString::from(dir1.path());
+        let pathext = std::ffi::OsString::from(".EXE;.CMD;.BAT");
+
+        let first = resolver.resolve_path_cached(Some(&path1), Some(&pathext), None, t0);
+        assert_eq!(first, Some(bin1.to_string_lossy().into_owned()));
+
+        // 実体を消しても TTL 内・同一 PATH/PATHEXT ならキャッシュがヒットする
+        std::fs::remove_file(&bin1).unwrap();
+        let cached = resolver.resolve_path_cached(
+            Some(&path1),
+            Some(&pathext),
+            None,
+            t0 + Duration::from_secs(30),
+        );
+        assert_eq!(cached, Some(bin1.to_string_lossy().into_owned()));
+
+        // TTL (60s) 超過で再探索され、削除済みの None が返る
+        let expired = resolver.resolve_path_cached(
+            Some(&path1),
+            Some(&pathext),
+            None,
+            t0 + YTDLP_PATH_CACHE_TTL,
+        );
+        assert_eq!(expired, None);
+
+        // PATH が変われば即座に再探索される
+        let path2 = std::ffi::OsString::from(dir2.path());
+        let switched = resolver.resolve_path_cached(
+            Some(&path2),
+            Some(&pathext),
+            None,
+            t0 + YTDLP_PATH_CACHE_TTL + Duration::from_secs(1),
+        );
+        assert_eq!(switched, Some(bin2.to_string_lossy().into_owned()));
+
+        // 存在しないバイナリ実行で NotFound が発生すると即座にキャッシュが無効化される
+        std::fs::remove_file(&bin2).unwrap();
+        let err = version("__definitely_missing_ytdlp_binary_for_cache_test__")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, YtError::Spawn(e) if e.kind() == std::io::ErrorKind::NotFound));
+        let invalidated = resolver.resolve_path_cached(
+            Some(&path2),
+            Some(&pathext),
+            None,
+            t0 + YTDLP_PATH_CACHE_TTL + Duration::from_secs(2),
+        );
+        assert_eq!(invalidated, None);
+    }
+
+    /// CORE-OPT-09A: `ytdlp.path` 設定変更はキャッシュを介さず即座に反映される。
+    #[test]
+    fn ytdlp_setting_change_bypasses_path_cache_immediately() {
+        let db = Db::connect_in_memory().unwrap();
+        let resolver = YtDlpResolver::new(None);
+        db.setting_set(SETTING_YTDLP_PATH, "/custom/yt-dlp-a")
+            .unwrap();
+        assert_eq!(
+            resolver.resolve_sync(&db).as_deref(),
+            Some("/custom/yt-dlp-a")
+        );
+        db.setting_set(SETTING_YTDLP_PATH, "/custom/yt-dlp-b")
+            .unwrap();
+        assert_eq!(
+            resolver.resolve_sync(&db).as_deref(),
+            Some("/custom/yt-dlp-b")
+        );
+    }
+}

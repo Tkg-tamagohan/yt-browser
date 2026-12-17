@@ -1,9 +1,10 @@
-//! フィード一覧取得用 SQL 文字列の共通組み立て（F-08・FR-96）。
+//! フィード一覧取得用 SQL 文字列の共通組み立て（F-08・FR-96・CORE-OPT-01）。
 //!
-//! 放送状態別（`feed_list_broadcast_sql`、8 分岐）および通常フィード
-//! （`feed_list_filtered_sql`、4 分岐）で共通する `SELECT` / `FROM` / 絞り込み /
+//! 放送状態別（`feed_list_broadcast_sql_with_desc`、16 分岐）および通常フィード
+//! （`feed_list_filtered_sql_with_desc`、8 分岐）で共通する `SELECT` / `FROM` / 絞り込み /
 //! `ORDER BY` 句を `concat!` ベースのマクロで部品化し、インデックスヒント
-//! （`+v.is_read = 0` や `CROSS JOIN`）とバインド順を保持したまま重複を排除する。
+//! （`+v.is_read = 0` や `CROSS JOIN`）、`v.description` 条件付き SELECT、
+//! およびバインド順を保持したまま重複を排除する。
 
 /// 放送状態別シーク SQL の対象状態。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,17 +67,29 @@ macro_rules! sql_kind_filter {
     };
 }
 
+macro_rules! sql_desc_col {
+    (true) => {
+        ", v.description"
+    };
+    (false) => {
+        ""
+    };
+}
+
 macro_rules! feed_select_sql {
     (
         channel: $channel:tt,
         state: $state:tt,
         unread: $unread:tt,
-        kind: $kind:tt
+        kind: $kind:tt,
+        desc: $desc:tt
     ) => {
         concat!(
             "SELECT v.video_id, v.channel_id, v.channel_title, v.title,
                     v.thumbnail_url, v.published_at, v.kind, v.is_read,
-                    v.broadcast_state, v.broadcast_start_ms, v.description
+                    v.broadcast_state, v.broadcast_start_ms",
+            sql_desc_col!($desc),
+            "
              FROM videos v
              CROSS JOIN channels c ON c.channel_id = v.channel_id
              WHERE ",
@@ -104,70 +117,146 @@ macro_rules! feed_select_sql {
     };
 }
 
-/// 放送状態専用の部分索引 `idx_videos_feed_broadcast` を使う 4 分岐 SQL（FR-96）。
+/// 放送状態専用の部分索引 `idx_videos_feed_broadcast` を使う 16 分岐 SQL（FR-96・CORE-OPT-01）。
 /// SQLite の部分索引一致をコンパイル時に確定させるため `v.broadcast_state` は
 /// `'live'` または `'upcoming'` をリテラルで埋め込む。
+/// `need_desc == false` のときは `v.description` を SELECT 列から省く。
 ///
-/// バインド順は `feed_list_filtered_sql` と同一（?1..=?6、チャンネル指定時 ?7）。
+/// バインド順は `feed_list_filtered_sql_with_desc` と同一（?1..=?6、チャンネル指定時 ?7）。
+pub(crate) fn feed_list_broadcast_sql_with_desc(
+    state: BroadcastQueryState,
+    unread_only: bool,
+    has_channel_id: bool,
+    need_desc: bool,
+) -> &'static str {
+    match (state, unread_only, has_channel_id, need_desc) {
+        (BroadcastQueryState::Live, false, false, true) => feed_select_sql!(
+            channel: false,
+            state: live,
+            unread: none,
+            kind: broadcast,
+            desc: true
+        ),
+        (BroadcastQueryState::Live, true, false, true) => feed_select_sql!(
+            channel: false,
+            state: live,
+            unread: hinted,
+            kind: broadcast,
+            desc: true
+        ),
+        (BroadcastQueryState::Live, false, true, true) => feed_select_sql!(
+            channel: true,
+            state: live,
+            unread: none,
+            kind: broadcast,
+            desc: true
+        ),
+        (BroadcastQueryState::Live, true, true, true) => feed_select_sql!(
+            channel: true,
+            state: live,
+            unread: hinted,
+            kind: broadcast,
+            desc: true
+        ),
+        (BroadcastQueryState::Upcoming, false, false, true) => feed_select_sql!(
+            channel: false,
+            state: upcoming,
+            unread: none,
+            kind: broadcast,
+            desc: true
+        ),
+        (BroadcastQueryState::Upcoming, true, false, true) => feed_select_sql!(
+            channel: false,
+            state: upcoming,
+            unread: hinted,
+            kind: broadcast,
+            desc: true
+        ),
+        (BroadcastQueryState::Upcoming, false, true, true) => feed_select_sql!(
+            channel: true,
+            state: upcoming,
+            unread: none,
+            kind: broadcast,
+            desc: true
+        ),
+        (BroadcastQueryState::Upcoming, true, true, true) => feed_select_sql!(
+            channel: true,
+            state: upcoming,
+            unread: hinted,
+            kind: broadcast,
+            desc: true
+        ),
+        (BroadcastQueryState::Live, false, false, false) => feed_select_sql!(
+            channel: false,
+            state: live,
+            unread: none,
+            kind: broadcast,
+            desc: false
+        ),
+        (BroadcastQueryState::Live, true, false, false) => feed_select_sql!(
+            channel: false,
+            state: live,
+            unread: hinted,
+            kind: broadcast,
+            desc: false
+        ),
+        (BroadcastQueryState::Live, false, true, false) => feed_select_sql!(
+            channel: true,
+            state: live,
+            unread: none,
+            kind: broadcast,
+            desc: false
+        ),
+        (BroadcastQueryState::Live, true, true, false) => feed_select_sql!(
+            channel: true,
+            state: live,
+            unread: hinted,
+            kind: broadcast,
+            desc: false
+        ),
+        (BroadcastQueryState::Upcoming, false, false, false) => feed_select_sql!(
+            channel: false,
+            state: upcoming,
+            unread: none,
+            kind: broadcast,
+            desc: false
+        ),
+        (BroadcastQueryState::Upcoming, true, false, false) => feed_select_sql!(
+            channel: false,
+            state: upcoming,
+            unread: hinted,
+            kind: broadcast,
+            desc: false
+        ),
+        (BroadcastQueryState::Upcoming, false, true, false) => feed_select_sql!(
+            channel: true,
+            state: upcoming,
+            unread: none,
+            kind: broadcast,
+            desc: false
+        ),
+        (BroadcastQueryState::Upcoming, true, true, false) => feed_select_sql!(
+            channel: true,
+            state: upcoming,
+            unread: hinted,
+            kind: broadcast,
+            desc: false
+        ),
+    }
+}
+
+/// 既存テスト互換の `v.description` 込み放送状態 SQL ラッパ。
+#[cfg(test)]
 pub(crate) fn feed_list_broadcast_sql(
     state: BroadcastQueryState,
     unread_only: bool,
     has_channel_id: bool,
 ) -> &'static str {
-    match (state, unread_only, has_channel_id) {
-        (BroadcastQueryState::Live, false, false) => feed_select_sql!(
-            channel: false,
-            state: live,
-            unread: none,
-            kind: broadcast
-        ),
-        (BroadcastQueryState::Live, true, false) => feed_select_sql!(
-            channel: false,
-            state: live,
-            unread: hinted,
-            kind: broadcast
-        ),
-        (BroadcastQueryState::Live, false, true) => feed_select_sql!(
-            channel: true,
-            state: live,
-            unread: none,
-            kind: broadcast
-        ),
-        (BroadcastQueryState::Live, true, true) => feed_select_sql!(
-            channel: true,
-            state: live,
-            unread: hinted,
-            kind: broadcast
-        ),
-        (BroadcastQueryState::Upcoming, false, false) => feed_select_sql!(
-            channel: false,
-            state: upcoming,
-            unread: none,
-            kind: broadcast
-        ),
-        (BroadcastQueryState::Upcoming, true, false) => feed_select_sql!(
-            channel: false,
-            state: upcoming,
-            unread: hinted,
-            kind: broadcast
-        ),
-        (BroadcastQueryState::Upcoming, false, true) => feed_select_sql!(
-            channel: true,
-            state: upcoming,
-            unread: none,
-            kind: broadcast
-        ),
-        (BroadcastQueryState::Upcoming, true, true) => feed_select_sql!(
-            channel: true,
-            state: upcoming,
-            unread: hinted,
-            kind: broadcast
-        ),
-    }
+    feed_list_broadcast_sql_with_desc(state, unread_only, has_channel_id, true)
 }
 
-/// `feed_list_filtered` の `(unread_only, has_channel_id)` 4 分岐 SQL を返す（F-08）。
-/// 全 4 分岐で `ORDER BY v.published_at DESC, v.video_id` を維持しつつ、
+/// `feed_list_filtered` の `(unread_only, has_channel_id, need_desc)` 8 分岐 SQL を返す（F-08・CORE-OPT-01）。
+/// 全分岐で `ORDER BY v.published_at DESC, v.video_id` を維持しつつ、
 /// v24 索引（`idx_videos_feed_pub` / `idx_videos_unread` / `idx_videos_channel_pub`）を
 /// 直接走査させて `SCAN v` 素走査と `USE TEMP B-TREE` を排除する。
 /// フェーズ 2（非ライブ中走査）として `broadcast_state <> 'live'`（NULL 含む）のみ返す。
@@ -180,33 +269,75 @@ pub(crate) fn feed_list_broadcast_sql(
 /// - `?5`: `cursor.published_at`
 /// - `?6`: `cursor.video_id`
 /// - `?7`: `channel_id`（`has_channel_id == true` のときのみ）
-pub(crate) fn feed_list_filtered_sql(unread_only: bool, has_channel_id: bool) -> &'static str {
-    match (unread_only, has_channel_id) {
-        (false, false) => feed_select_sql!(
+pub(crate) fn feed_list_filtered_sql_with_desc(
+    unread_only: bool,
+    has_channel_id: bool,
+    need_desc: bool,
+) -> &'static str {
+    match (unread_only, has_channel_id, need_desc) {
+        (false, false, true) => feed_select_sql!(
             channel: false,
             state: non_live,
             unread: none,
-            kind: filtered
+            kind: filtered,
+            desc: true
         ),
-        (true, false) => feed_select_sql!(
+        (true, false, true) => feed_select_sql!(
             channel: false,
             state: non_live,
             unread: plain,
-            kind: filtered
+            kind: filtered,
+            desc: true
         ),
-        (false, true) => feed_select_sql!(
+        (false, true, true) => feed_select_sql!(
             channel: true,
             state: non_live,
             unread: none,
-            kind: filtered
+            kind: filtered,
+            desc: true
         ),
-        (true, true) => feed_select_sql!(
+        (true, true, true) => feed_select_sql!(
             channel: true,
             state: non_live,
             unread: hinted,
-            kind: filtered
+            kind: filtered,
+            desc: true
+        ),
+        (false, false, false) => feed_select_sql!(
+            channel: false,
+            state: non_live,
+            unread: none,
+            kind: filtered,
+            desc: false
+        ),
+        (true, false, false) => feed_select_sql!(
+            channel: false,
+            state: non_live,
+            unread: plain,
+            kind: filtered,
+            desc: false
+        ),
+        (false, true, false) => feed_select_sql!(
+            channel: true,
+            state: non_live,
+            unread: none,
+            kind: filtered,
+            desc: false
+        ),
+        (true, true, false) => feed_select_sql!(
+            channel: true,
+            state: non_live,
+            unread: hinted,
+            kind: filtered,
+            desc: false
         ),
     }
+}
+
+/// 既存テスト互換の `v.description` 込み通常フィード SQL ラッパ。
+#[cfg(test)]
+pub(crate) fn feed_list_filtered_sql(unread_only: bool, has_channel_id: bool) -> &'static str {
+    feed_list_filtered_sql_with_desc(unread_only, has_channel_id, true)
 }
 
 #[cfg(test)]
@@ -296,12 +427,19 @@ mod tests {
                 expected_hash,
                 "FNV-1a mismatch for ({state:?}, {unread}, {ch})"
             );
+            assert!(sql.contains(", v.description"));
             assert!(sql.contains("CROSS JOIN channels c ON c.channel_id = v.channel_id"));
             if unread {
                 assert!(sql.contains("AND +v.is_read = 0"));
             } else {
                 assert!(!sql.contains("is_read = 0"));
             }
+
+            // need_desc == false は ", v.description" の 15 バイトだけ厳密に除いた文字列と一致すること
+            let sql_no_desc = feed_list_broadcast_sql_with_desc(state, unread, ch, false);
+            assert_eq!(sql_no_desc, sql.replacen(", v.description", "", 1));
+            assert!(!sql_no_desc.contains("v.description"));
+            assert_eq!(sql_no_desc.len(), expected_len - ", v.description".len());
         }
 
         let filtered_cases = [
@@ -323,6 +461,7 @@ mod tests {
                 expected_hash,
                 "FNV-1a mismatch for filtered ({unread}, {ch})"
             );
+            assert!(sql.contains(", v.description"));
             assert!(sql.contains("CROSS JOIN channels c ON c.channel_id = v.channel_id"));
             match (unread, ch) {
                 (true, false) => {
@@ -332,26 +471,33 @@ mod tests {
                 (true, true) => assert!(sql.contains("AND +v.is_read = 0")),
                 (false, _) => assert!(!sql.contains("is_read = 0")),
             }
+
+            let sql_no_desc = feed_list_filtered_sql_with_desc(unread, ch, false);
+            assert_eq!(sql_no_desc, sql.replacen(", v.description", "", 1));
+            assert!(!sql_no_desc.contains("v.description"));
+            assert_eq!(sql_no_desc.len(), expected_len - ", v.description".len());
         }
     }
 
     #[test]
-    fn all_12_feed_sql_branches_prepare_in_sqlite() {
+    fn all_24_feed_sql_branches_prepare_in_sqlite() {
         let db = Db::connect_in_memory().expect("in-memory db");
         let conn = db.lock().expect("db lock");
 
-        for state in [BroadcastQueryState::Live, BroadcastQueryState::Upcoming] {
-            for unread in [false, true] {
-                for ch in [false, true] {
-                    let sql = feed_list_broadcast_sql(state, unread, ch);
-                    conn.prepare(sql).expect("broadcast SQL should prepare");
+        for need_desc in [true, false] {
+            for state in [BroadcastQueryState::Live, BroadcastQueryState::Upcoming] {
+                for unread in [false, true] {
+                    for ch in [false, true] {
+                        let sql = feed_list_broadcast_sql_with_desc(state, unread, ch, need_desc);
+                        conn.prepare(sql).expect("broadcast SQL should prepare");
+                    }
                 }
             }
-        }
-        for unread in [false, true] {
-            for ch in [false, true] {
-                let sql = feed_list_filtered_sql(unread, ch);
-                conn.prepare(sql).expect("filtered SQL should prepare");
+            for unread in [false, true] {
+                for ch in [false, true] {
+                    let sql = feed_list_filtered_sql_with_desc(unread, ch, need_desc);
+                    conn.prepare(sql).expect("filtered SQL should prepare");
+                }
             }
         }
     }

@@ -1,6 +1,6 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::sync_channel;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -13,6 +13,19 @@ use crate::model::{
     AudioSpec, AudioTrack, OutputSampleFormat, PlaybackControl, StreamFailure, StreamingPcmBuffer,
 };
 
+type StreamWakeNotify = Arc<dyn Fn() + Send + Sync>;
+
+/// 一時停止・EOF・デタッチ通知後に `stream.pause()` を遅延させる無音ドレイン猶予。
+/// 67ms 程度の連続動画切替ではストリームを止めずに温存しつつ、EOF 末尾 10〜20ms の
+/// 音切れと WASAPI バッファ内旧音声残留を同時に防ぐ。
+const CPAL_SILENCE_DRAIN_GRACE: Duration = Duration::from_millis(80);
+/// コールバック周期が長い環境でも確実に `stream.pause()` へ移行するための猶予上限。
+const CPAL_SILENCE_DRAIN_MAX_GRACE: Duration = Duration::from_millis(100);
+/// 無音出力完了確認に必要な連続完全無音コールバック回数（3〜5 回）。
+const CPAL_SILENCE_DRAIN_CALLBACKS: u32 = 4;
+/// ポーズ／デタッチ遷移先頭 1 コールバックに適用する線形フェードアウト時間（2〜5ms）。
+const CPAL_PAUSE_FADEOUT_MS: usize = 3;
+
 /// 音声トラック、消費クロック、制御状態をまとめた再生単位。
 pub struct PlaybackShared {
     pub track: AudioTrack,
@@ -24,6 +37,7 @@ pub struct PlaybackShared {
     seek_epoch: AtomicU64,
     seek_in_progress: AtomicBool,
     speed_state: Mutex<SpeedResampleState>,
+    state_notify: Mutex<Option<StreamWakeNotify>>,
 }
 
 /// 倍速再生のための線形補間リサンプル状態。
@@ -80,11 +94,31 @@ impl PlaybackShared {
             seek_epoch: AtomicU64::new(0),
             seek_in_progress: AtomicBool::new(false),
             speed_state: Mutex::new(SpeedResampleState::new()),
+            state_notify: Mutex::new(None),
         })
+    }
+
+    fn set_state_notify(&self, notify: Option<StreamWakeNotify>) {
+        *self
+            .state_notify
+            .lock()
+            .expect("playback state notify poisoned") = notify;
+    }
+
+    fn notify_state_changed(&self) {
+        let notify = self
+            .state_notify
+            .lock()
+            .expect("playback state notify poisoned")
+            .clone();
+        if let Some(callback) = notify {
+            callback();
+        }
     }
 
     pub fn mark_ready(&self) {
         self.ready.store(true, Ordering::Release);
+        self.notify_state_changed();
     }
 
     pub fn is_ready(&self) -> bool {
@@ -101,6 +135,7 @@ impl PlaybackShared {
             .expect("playback control poisoned")
             .paused = paused;
         self.clock.reset_interpolation();
+        self.notify_state_changed();
     }
 
     pub fn set_volume(&self, volume: f64) {
@@ -127,13 +162,18 @@ impl PlaybackShared {
 
     pub fn request_stop(&self) {
         self.control.lock().expect("playback control poisoned").stop = true;
+        self.notify_state_changed();
     }
 
     /// 出力ストリームだけを再構築させる。再生位置は AudioClock をそのまま引き継ぐ。
     pub fn request_output_rebuild(&self) -> u64 {
-        let mut control = self.control.lock().expect("playback control poisoned");
-        control.output_epoch = control.output_epoch.wrapping_add(1);
-        control.output_epoch
+        let epoch = {
+            let mut control = self.control.lock().expect("playback control poisoned");
+            control.output_epoch = control.output_epoch.wrapping_add(1);
+            control.output_epoch
+        };
+        self.notify_state_changed();
+        epoch
     }
 
     pub fn output_epoch(&self) -> u64 {
@@ -201,6 +241,7 @@ impl PlaybackShared {
         self.seek_in_progress.store(true, Ordering::Release);
         self.seek_epoch.fetch_add(1, Ordering::AcqRel);
         self.clock.reset_interpolation();
+        self.notify_state_changed();
     }
 
     pub fn finish_seek(&self, seconds: f64) {
@@ -211,6 +252,7 @@ impl PlaybackShared {
             .lock()
             .expect("speed state poisoned")
             .reset();
+        self.notify_state_changed();
     }
 
     pub fn seek_epoch(&self) -> u64 {
@@ -417,6 +459,19 @@ struct ActiveAudioBinding {
     on_eof: SharedEofCallback,
 }
 
+fn notify_cpal_wake(wake: &(Mutex<bool>, Condvar)) {
+    if let Ok(mut signaled) = wake.0.lock() {
+        *signaled = true;
+        drop(signaled);
+        wake.1.notify_all();
+    }
+}
+
+fn make_wake_notifier(wake: &Arc<(Mutex<bool>, Condvar)>) -> StreamWakeNotify {
+    let wake = Arc::clone(wake);
+    Arc::new(move || notify_cpal_wake(&wake))
+}
+
 /// 同一デバイス・同一 `AudioSpec` の連続遷移で再利用する CPAL 出力スロット。
 struct PersistentCpalSlot {
     device_name: String,
@@ -424,6 +479,7 @@ struct PersistentCpalSlot {
     binding: Arc<Mutex<Option<ActiveAudioBinding>>>,
     stop_stream: Arc<AtomicBool>,
     stream_failed: Arc<AtomicBool>,
+    silent_callbacks: Arc<AtomicU32>,
     wake: Arc<(Mutex<bool>, Condvar)>,
     join: Option<JoinHandle<()>>,
 }
@@ -443,19 +499,38 @@ impl PersistentCpalSlot {
         on_eof: Box<dyn Fn(u64) + Send>,
     ) -> AudioSinkHandle {
         let output_epoch = playback.output_epoch();
-        *self.binding.lock().expect("cpal binding poisoned") = Some(ActiveAudioBinding {
-            binding_id,
-            playback,
-            output_epoch,
-            on_eof: Arc::new(Mutex::new(on_eof)),
-        });
+        playback.set_state_notify(Some(make_wake_notifier(&self.wake)));
+        self.silent_callbacks.store(0, Ordering::Release);
+        {
+            let mut guard = self.binding.lock().expect("cpal binding poisoned");
+            if let Some(previous) = guard.replace(ActiveAudioBinding {
+                binding_id,
+                playback,
+                output_epoch,
+                on_eof: Arc::new(Mutex::new(on_eof)),
+            }) {
+                previous.playback.set_state_notify(None);
+            }
+        }
+        notify_cpal_wake(&self.wake);
         let binding = Arc::clone(&self.binding);
+        let detach_wake = Arc::clone(&self.wake);
         AudioSinkHandle {
             join: None,
             detach: Some(Box::new(move || {
-                let mut guard = binding.lock().expect("cpal binding poisoned");
-                if guard.as_ref().is_some_and(|b| b.binding_id == binding_id) {
-                    *guard = None;
+                let detached = {
+                    let mut guard = binding.lock().expect("cpal binding poisoned");
+                    if guard.as_ref().is_some_and(|b| b.binding_id == binding_id) {
+                        if let Some(prev) = guard.take() {
+                            prev.playback.set_state_notify(None);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if detached {
+                    notify_cpal_wake(&detach_wake);
                 }
             })),
         }
@@ -469,14 +544,11 @@ impl PersistentCpalSlot {
     }
 
     fn shutdown(&mut self) {
-        *self.binding.lock().expect("cpal binding poisoned") = None;
-        self.stop_stream.store(true, Ordering::Release);
-        {
-            let (lock, cvar) = &*self.wake;
-            let mut signaled = lock.lock().expect("cpal wake poisoned");
-            *signaled = true;
-            cvar.notify_all();
+        if let Some(prev) = self.binding.lock().expect("cpal binding poisoned").take() {
+            prev.playback.set_state_notify(None);
         }
+        self.stop_stream.store(true, Ordering::Release);
+        notify_cpal_wake(&self.wake);
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
@@ -753,29 +825,35 @@ fn start_persistent_cpal_output(
     on_eof: Box<dyn Fn(u64) + Send>,
 ) -> Result<(PersistentCpalSlot, AudioSinkHandle), YtbError> {
     let output_epoch = playback.output_epoch();
+    let stop_stream = Arc::new(AtomicBool::new(false));
+    let stream_failed = Arc::new(AtomicBool::new(false));
+    let silent_callbacks = Arc::new(AtomicU32::new(0));
+    let wake = Arc::new((Mutex::new(false), Condvar::new()));
+    playback.set_state_notify(Some(make_wake_notifier(&wake)));
     let binding = Arc::new(Mutex::new(Some(ActiveAudioBinding {
         binding_id,
         playback,
         output_epoch,
         on_eof: Arc::new(Mutex::new(on_eof)),
     })));
-    let stop_stream = Arc::new(AtomicBool::new(false));
-    let stream_failed = Arc::new(AtomicBool::new(false));
-    let wake = Arc::new((Mutex::new(false), Condvar::new()));
     let (startup_tx, startup_rx) = sync_channel(1);
     let join = thread::spawn({
+        let device_name = device_name.clone();
         let binding = Arc::clone(&binding);
         let stop_stream = Arc::clone(&stop_stream);
         let stream_failed = Arc::clone(&stream_failed);
+        let silent_callbacks = Arc::clone(&silent_callbacks);
         let wake = Arc::clone(&wake);
         move || {
             run_cpal_sink(
+                device_name,
                 device,
                 spec,
                 sample_format,
                 binding,
                 stop_stream,
                 stream_failed,
+                silent_callbacks,
                 wake,
                 startup_tx,
             );
@@ -784,12 +862,23 @@ fn start_persistent_cpal_output(
     match startup_rx.recv() {
         Ok(Ok(())) => {
             let detach_binding = Arc::clone(&binding);
+            let detach_wake = Arc::clone(&wake);
             let handle = AudioSinkHandle {
                 join: None,
                 detach: Some(Box::new(move || {
-                    let mut guard = detach_binding.lock().expect("cpal binding poisoned");
-                    if guard.as_ref().is_some_and(|b| b.binding_id == binding_id) {
-                        *guard = None;
+                    let detached = {
+                        let mut guard = detach_binding.lock().expect("cpal binding poisoned");
+                        if guard.as_ref().is_some_and(|b| b.binding_id == binding_id) {
+                            if let Some(prev) = guard.take() {
+                                prev.playback.set_state_notify(None);
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if detached {
+                        notify_cpal_wake(&detach_wake);
                     }
                 })),
             };
@@ -799,16 +888,23 @@ fn start_persistent_cpal_output(
                 binding,
                 stop_stream,
                 stream_failed,
+                silent_callbacks,
                 wake,
                 join: Some(join),
             };
             Ok((slot, handle))
         }
         Ok(Err(error)) => {
+            if let Some(prev) = binding.lock().expect("cpal binding poisoned").take() {
+                prev.playback.set_state_notify(None);
+            }
             let _ = join.join();
             Err(error)
         }
         Err(_) => {
+            if let Some(prev) = binding.lock().expect("cpal binding poisoned").take() {
+                prev.playback.set_state_notify(None);
+            }
             let _ = join.join();
             Err(YtbError::InvalidInput(
                 "音声出力スレッドが開始前に終了しました".to_string(),
@@ -817,53 +913,285 @@ fn start_persistent_cpal_output(
     }
 }
 
+fn should_stream_be_inactive(binding: &Mutex<Option<ActiveAudioBinding>>) -> bool {
+    let guard = binding.lock().expect("cpal binding poisoned");
+    let Some(active) = guard.as_ref() else {
+        return true;
+    };
+    let control = active.playback.control();
+    control.stop
+        || control.output_epoch != active.output_epoch
+        || control.paused
+        || active.playback.is_eof()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_cpal_stream_for_format(
+    device: &cpal::Device,
+    spec: AudioSpec,
+    sample_format: OutputSampleFormat,
+    binding: Arc<Mutex<Option<ActiveAudioBinding>>>,
+    stream_failed: Arc<AtomicBool>,
+    callback_failed: Arc<AtomicBool>,
+    silent_callbacks: Arc<AtomicU32>,
+    wake: Arc<(Mutex<bool>, Condvar)>,
+) -> Result<cpal::Stream, YtbError> {
+    let config = cpal::StreamConfig {
+        channels: spec.channels,
+        sample_rate: spec.sample_rate,
+        buffer_size: cpal::BufferSize::Default,
+    };
+    match sample_format {
+        OutputSampleFormat::F32 => build_cpal_stream::<f32>(
+            device,
+            config,
+            binding,
+            stream_failed,
+            callback_failed,
+            silent_callbacks,
+            wake,
+        ),
+        OutputSampleFormat::I16 => build_cpal_stream::<i16>(
+            device,
+            config,
+            binding,
+            stream_failed,
+            callback_failed,
+            silent_callbacks,
+            wake,
+        ),
+        OutputSampleFormat::U16 => build_cpal_stream::<u16>(
+            device,
+            config,
+            binding,
+            stream_failed,
+            callback_failed,
+            silent_callbacks,
+            wake,
+        ),
+        OutputSampleFormat::I32 => build_cpal_stream::<i32>(
+            device,
+            config,
+            binding,
+            stream_failed,
+            callback_failed,
+            silent_callbacks,
+            wake,
+        ),
+    }
+}
+
+fn rebuild_cpal_stream_with_auto_fallback(
+    device_name: &str,
+    binding: &Arc<Mutex<Option<ActiveAudioBinding>>>,
+    stream_failed: &Arc<AtomicBool>,
+    callback_failed: &Arc<AtomicBool>,
+    silent_callbacks: &Arc<AtomicU32>,
+    wake: &Arc<(Mutex<bool>, Condvar)>,
+) -> Result<cpal::Stream, YtbError> {
+    let mut candidates: Vec<(&str, cpal::Device)> = Vec::new();
+    if device_name != "auto" {
+        if let Ok(device) = find_output_device(device_name) {
+            candidates.push((device_name, device));
+        }
+    }
+    if let Some(default_device) = cpal::default_host().default_output_device() {
+        candidates.push(("auto", default_device));
+    }
+    let mut last_error = None;
+    for (candidate_name, device) in candidates {
+        match output_config_for_device(&device).and_then(|(spec, sample_format)| {
+            let stream = build_cpal_stream_for_format(
+                &device,
+                spec,
+                sample_format,
+                Arc::clone(binding),
+                Arc::clone(stream_failed),
+                Arc::clone(callback_failed),
+                Arc::clone(silent_callbacks),
+                Arc::clone(wake),
+            )?;
+            stream.play().map_err(|error| {
+                YtbError::InvalidInput(format!("音声出力を再開できません: {error}"))
+            })?;
+            Ok(stream)
+        }) {
+            Ok(stream) => {
+                if candidate_name != device_name {
+                    tracing::warn!(
+                        %device_name,
+                        "再開時の stream.play() 失敗後に auto 既定音声出力へ退避して再構築しました"
+                    );
+                }
+                return Ok(stream);
+            }
+            Err(error) => {
+                last_error = Some(error);
+            }
+        }
+    }
+    Err(last_error
+        .unwrap_or_else(|| YtbError::InvalidInput("既定音声出力デバイスがありません".to_string())))
+}
+
+trait CpalStreamControl {
+    fn pause_stream(&mut self) -> Result<(), String>;
+    fn play_stream(&mut self) -> Result<(), String>;
+    fn rebuild_after_play_failure(&mut self) -> Result<(), String>;
+}
+
+struct LiveCpalStreamControl {
+    device_name: String,
+    stream: Option<cpal::Stream>,
+    binding: Arc<Mutex<Option<ActiveAudioBinding>>>,
+    stream_failed: Arc<AtomicBool>,
+    callback_failed: Arc<AtomicBool>,
+    silent_callbacks: Arc<AtomicU32>,
+    wake: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl CpalStreamControl for LiveCpalStreamControl {
+    fn pause_stream(&mut self) -> Result<(), String> {
+        let Some(stream) = self.stream.as_ref() else {
+            return Err("stream already dropped".to_string());
+        };
+        stream.pause().map_err(|error| error.to_string())
+    }
+
+    fn play_stream(&mut self) -> Result<(), String> {
+        let Some(stream) = self.stream.as_ref() else {
+            return Err("stream already dropped".to_string());
+        };
+        stream.play().map_err(|error| error.to_string())
+    }
+
+    fn rebuild_after_play_failure(&mut self) -> Result<(), String> {
+        // 旧ストリームを必ず解放してから再構築（必要なら auto 退避）を試みる。
+        self.stream.take();
+        self.callback_failed.store(false, Ordering::Release);
+        let rebuilt = rebuild_cpal_stream_with_auto_fallback(
+            &self.device_name,
+            &self.binding,
+            &self.stream_failed,
+            &self.callback_failed,
+            &self.silent_callbacks,
+            &self.wake,
+        )
+        .map_err(|error| error.to_string())?;
+        self.stream = Some(rebuilt);
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_cpal_control_loop(
+    controller: &mut impl CpalStreamControl,
+    binding: &Mutex<Option<ActiveAudioBinding>>,
+    stop_stream: &AtomicBool,
+    stream_failed: &AtomicBool,
+    callback_failed: &AtomicBool,
+    silent_callbacks: &AtomicU32,
+    wake: &(Mutex<bool>, Condvar),
+    drain_grace: Duration,
+    drain_max_grace: Duration,
+    drain_callbacks: u32,
+) {
+    let mut stream_paused = false;
+    let mut inactive_since: Option<Instant> = None;
+    let (lock, cvar) = wake;
+
+    loop {
+        if stop_stream.load(Ordering::Acquire) || callback_failed.load(Ordering::Acquire) {
+            break;
+        }
+        let inactive = should_stream_be_inactive(binding);
+        if inactive {
+            if !stream_paused {
+                let start = *inactive_since.get_or_insert_with(Instant::now);
+                let elapsed = start.elapsed();
+                let silent = silent_callbacks.load(Ordering::Acquire);
+                let drained = (elapsed >= drain_grace && silent >= drain_callbacks)
+                    || elapsed >= drain_max_grace;
+                if drained {
+                    // wake ロック解放状態で stream.pause() を実行し、エラーコールバックとの相互デッドロックを防ぐ。
+                    if let Err(error) = controller.pause_stream() {
+                        tracing::warn!(%error, "cpal stream.pause() に失敗したため再構築へ移行");
+                        stream_failed.store(true, Ordering::Release);
+                        break;
+                    }
+                    stream_paused = true;
+                    inactive_since = None;
+                }
+            }
+        } else {
+            inactive_since = None;
+            if stream_paused {
+                // wake ロック解放状態で stream.play() を実行する。
+                if let Err(error) = controller.play_stream() {
+                    tracing::warn!(%error, "cpal stream.play() に失敗したため stream_failed を立てて再構築へ移行");
+                    stream_failed.store(true, Ordering::Release);
+                    if let Err(rebuild_error) = controller.rebuild_after_play_failure() {
+                        tracing::warn!(error = %rebuild_error, "cpal ストリーム再構築に失敗");
+                        break;
+                    }
+                }
+                stream_paused = false;
+                silent_callbacks.store(0, Ordering::Release);
+            }
+        }
+
+        let mut signaled = lock.lock().expect("cpal wake poisoned");
+        if stop_stream.load(Ordering::Acquire) || callback_failed.load(Ordering::Acquire) {
+            break;
+        }
+        if *signaled {
+            *signaled = false;
+            continue;
+        }
+        if let Some(start) = inactive_since {
+            let target_grace = if silent_callbacks.load(Ordering::Acquire) >= drain_callbacks {
+                drain_grace
+            } else {
+                drain_max_grace
+            };
+            if let Some(remaining) = target_grace.checked_sub(start.elapsed()) {
+                let (next, _) = cvar
+                    .wait_timeout(signaled, remaining)
+                    .expect("cpal wake poisoned");
+                signaled = next;
+                *signaled = false;
+            }
+        } else {
+            signaled = cvar.wait(signaled).expect("cpal wake poisoned");
+            *signaled = false;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_cpal_sink(
+    device_name: String,
     device: cpal::Device,
     spec: AudioSpec,
     sample_format: OutputSampleFormat,
     binding: Arc<Mutex<Option<ActiveAudioBinding>>>,
     stop_stream: Arc<AtomicBool>,
     stream_failed: Arc<AtomicBool>,
+    silent_callbacks: Arc<AtomicU32>,
     wake: Arc<(Mutex<bool>, Condvar)>,
     startup_tx: std::sync::mpsc::SyncSender<Result<(), YtbError>>,
 ) {
-    let config = cpal::StreamConfig {
-        channels: spec.channels,
-        sample_rate: spec.sample_rate,
-        buffer_size: cpal::BufferSize::Default,
-    };
-    let stream = match sample_format {
-        OutputSampleFormat::F32 => build_cpal_stream::<f32>(
-            &device,
-            config,
-            Arc::clone(&binding),
-            Arc::clone(&stream_failed),
-            Arc::clone(&wake),
-        ),
-        OutputSampleFormat::I16 => build_cpal_stream::<i16>(
-            &device,
-            config,
-            Arc::clone(&binding),
-            Arc::clone(&stream_failed),
-            Arc::clone(&wake),
-        ),
-        OutputSampleFormat::U16 => build_cpal_stream::<u16>(
-            &device,
-            config,
-            Arc::clone(&binding),
-            Arc::clone(&stream_failed),
-            Arc::clone(&wake),
-        ),
-        OutputSampleFormat::I32 => build_cpal_stream::<i32>(
-            &device,
-            config,
-            Arc::clone(&binding),
-            Arc::clone(&stream_failed),
-            Arc::clone(&wake),
-        ),
-    };
-    let stream = match stream {
+    let callback_failed = Arc::new(AtomicBool::new(false));
+    let stream = match build_cpal_stream_for_format(
+        &device,
+        spec,
+        sample_format,
+        Arc::clone(&binding),
+        Arc::clone(&stream_failed),
+        Arc::clone(&callback_failed),
+        Arc::clone(&silent_callbacks),
+        Arc::clone(&wake),
+    ) {
         Ok(stream) => stream,
         Err(error) => {
             let _ = startup_tx.send(Err(error));
@@ -877,16 +1205,97 @@ fn run_cpal_sink(
         return;
     }
     let _ = startup_tx.send(Ok(()));
-    let (lock, cvar) = &*wake;
-    let mut signaled = lock.lock().expect("cpal wake poisoned");
-    while !stop_stream.load(Ordering::Acquire) && !stream_failed.load(Ordering::Acquire) {
-        *signaled = false;
-        signaled = cvar.wait(signaled).expect("cpal wake poisoned");
-    }
-    drop(signaled);
-    drop(stream);
+    let mut controller = LiveCpalStreamControl {
+        device_name,
+        stream: Some(stream),
+        binding: Arc::clone(&binding),
+        stream_failed: Arc::clone(&stream_failed),
+        callback_failed: Arc::clone(&callback_failed),
+        silent_callbacks: Arc::clone(&silent_callbacks),
+        wake: Arc::clone(&wake),
+    };
+    run_cpal_control_loop(
+        &mut controller,
+        &binding,
+        &stop_stream,
+        &stream_failed,
+        &callback_failed,
+        &silent_callbacks,
+        &wake,
+        CPAL_SILENCE_DRAIN_GRACE,
+        CPAL_SILENCE_DRAIN_MAX_GRACE,
+        CPAL_SILENCE_DRAIN_CALLBACKS,
+    );
+    drop(controller);
 }
 
+struct CallbackFadeState {
+    last_frame: Vec<f32>,
+    had_audible_output: bool,
+}
+
+impl CallbackFadeState {
+    fn new(channels: u16) -> Self {
+        Self {
+            last_frame: vec![0.0; usize::from(channels)],
+            had_audible_output: false,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.last_frame.fill(0.0);
+        self.had_audible_output = false;
+    }
+
+    fn record_last_frame<T>(&mut self, data: &[T], channels: usize)
+    where
+        T: Sample,
+        f32: FromSample<T>,
+    {
+        if channels == 0 || data.len() < channels {
+            self.clear();
+            return;
+        }
+        if self.last_frame.len() != channels {
+            self.last_frame.resize(channels, 0.0);
+        }
+        let start = data.len() - channels;
+        let mut audible = false;
+        for (dst, &sample) in self.last_frame.iter_mut().zip(&data[start..]) {
+            let value = f32::from_sample(sample);
+            *dst = value;
+            if value.abs() > 1e-6 {
+                audible = true;
+            }
+        }
+        self.had_audible_output = audible;
+    }
+}
+
+fn apply_pause_fade_out<T>(data: &mut [T], last_frame: &[f32], channels: usize, sample_rate: u32)
+where
+    T: Sample + FromSample<f32>,
+{
+    if channels == 0 || last_frame.len() < channels {
+        return;
+    }
+    let output_frames = data.len() / channels;
+    if output_frames == 0 {
+        return;
+    }
+    let fade_frames = ((sample_rate as usize * CPAL_PAUSE_FADEOUT_MS) / 1000)
+        .max(1)
+        .min(output_frames);
+    for frame in 0..fade_frames {
+        let gain = 1.0 - ((frame + 1) as f32 / (fade_frames + 1) as f32);
+        let base = frame * channels;
+        for (ch, &prev) in last_frame.iter().take(channels).enumerate() {
+            data[base + ch] = T::from_sample(prev * gain);
+        }
+    }
+}
+
+#[cfg(test)]
 fn fill_from_active_binding<T>(
     data: &mut [T],
     binding: &Mutex<Option<ActiveAudioBinding>>,
@@ -894,7 +1303,36 @@ fn fill_from_active_binding<T>(
     sample_rate: u32,
 ) where
     T: Sample + FromSample<f32>,
+    f32: FromSample<T>,
 {
+    let mut fade_state = CallbackFadeState::new(channels);
+    let silent_callbacks = AtomicU32::new(0);
+    let wake = (Mutex::new(false), Condvar::new());
+    fill_from_active_binding_with_state(
+        data,
+        binding,
+        channels,
+        sample_rate,
+        &mut fade_state,
+        &silent_callbacks,
+        &wake,
+    );
+}
+
+fn fill_from_active_binding_with_state<T>(
+    data: &mut [T],
+    binding: &Mutex<Option<ActiveAudioBinding>>,
+    channels: u16,
+    sample_rate: u32,
+    fade_state: &mut CallbackFadeState,
+    silent_callbacks: &AtomicU32,
+    wake: &(Mutex<bool>, Condvar),
+) where
+    T: Sample + FromSample<f32>,
+    f32: FromSample<T>,
+{
+    let channels_usize = usize::from(channels);
+    let mut should_notify_wake = false;
     let eof_trigger = {
         let guard = binding.lock().expect("cpal binding poisoned");
         if let Some(active) = guard.as_ref() {
@@ -903,15 +1341,72 @@ fn fill_from_active_binding<T>(
                 for sample in data.iter_mut() {
                     *sample = T::from_sample(0.0_f32);
                 }
+                if fade_state.had_audible_output {
+                    apply_pause_fade_out(data, &fade_state.last_frame, channels_usize, sample_rate);
+                    fade_state.clear();
+                    silent_callbacks.store(0, Ordering::Release);
+                } else if silent_callbacks.fetch_add(1, Ordering::AcqRel) + 1
+                    == CPAL_SILENCE_DRAIN_CALLBACKS
+                {
+                    should_notify_wake = true;
+                }
+                None
+            } else if !active.playback.is_ready() || control.paused || active.playback.is_seeking()
+            {
+                for sample in data.iter_mut() {
+                    *sample = T::from_sample(0.0_f32);
+                }
+                if fade_state.had_audible_output {
+                    apply_pause_fade_out(data, &fade_state.last_frame, channels_usize, sample_rate);
+                    fade_state.clear();
+                    silent_callbacks.store(0, Ordering::Release);
+                } else if control.paused {
+                    if silent_callbacks.fetch_add(1, Ordering::AcqRel) + 1
+                        == CPAL_SILENCE_DRAIN_CALLBACKS
+                    {
+                        should_notify_wake = true;
+                    }
+                } else if silent_callbacks.load(Ordering::Relaxed) != 0 {
+                    silent_callbacks.store(0, Ordering::Release);
+                }
                 None
             } else {
+                let consumed_before = active.playback.clock.consumed_frames();
                 let reached_eof = fill_output(data, &active.playback, channels, sample_rate);
+                let consumed_after = active.playback.clock.consumed_frames();
                 if reached_eof {
-                    active
+                    let trigger = active
                         .playback
                         .claim_eof_notification()
-                        .map(|epoch| (Arc::clone(&active.on_eof), epoch))
+                        .map(|epoch| (Arc::clone(&active.on_eof), epoch));
+                    if trigger.is_some() {
+                        should_notify_wake = true;
+                    }
+                    if consumed_after > consumed_before {
+                        fade_state.record_last_frame(data, channels_usize);
+                        if silent_callbacks.load(Ordering::Relaxed) != 0 {
+                            silent_callbacks.store(0, Ordering::Release);
+                        }
+                    } else if fade_state.had_audible_output {
+                        apply_pause_fade_out(
+                            data,
+                            &fade_state.last_frame,
+                            channels_usize,
+                            sample_rate,
+                        );
+                        fade_state.clear();
+                        silent_callbacks.store(0, Ordering::Release);
+                    } else if silent_callbacks.fetch_add(1, Ordering::AcqRel) + 1
+                        == CPAL_SILENCE_DRAIN_CALLBACKS
+                    {
+                        should_notify_wake = true;
+                    }
+                    trigger
                 } else {
+                    if silent_callbacks.load(Ordering::Relaxed) != 0 {
+                        silent_callbacks.store(0, Ordering::Release);
+                    }
+                    fade_state.record_last_frame(data, channels_usize);
                     None
                 }
             }
@@ -919,9 +1414,21 @@ fn fill_from_active_binding<T>(
             for sample in data.iter_mut() {
                 *sample = T::from_sample(0.0_f32);
             }
+            if fade_state.had_audible_output {
+                apply_pause_fade_out(data, &fade_state.last_frame, channels_usize, sample_rate);
+                fade_state.clear();
+                silent_callbacks.store(0, Ordering::Release);
+            } else if silent_callbacks.fetch_add(1, Ordering::AcqRel) + 1
+                == CPAL_SILENCE_DRAIN_CALLBACKS
+            {
+                should_notify_wake = true;
+            }
             None
         }
     };
+    if should_notify_wake {
+        notify_cpal_wake(wake);
+    }
     if let Some((on_eof, epoch)) = eof_trigger {
         (on_eof.lock().expect("cpal on_eof poisoned"))(epoch);
     }
@@ -932,25 +1439,35 @@ fn build_cpal_stream<T>(
     config: cpal::StreamConfig,
     binding: Arc<Mutex<Option<ActiveAudioBinding>>>,
     stream_failed: Arc<AtomicBool>,
+    callback_failed: Arc<AtomicBool>,
+    silent_callbacks: Arc<AtomicU32>,
     wake: Arc<(Mutex<bool>, Condvar)>,
 ) -> Result<cpal::Stream, YtbError>
 where
     T: SizedSample + Sample + FromSample<f32>,
+    f32: FromSample<T>,
 {
+    let mut fade_state = CallbackFadeState::new(config.channels);
+    let data_wake = Arc::clone(&wake);
     device
         .build_output_stream(
             config,
             move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
-                fill_from_active_binding(data, &binding, config.channels, config.sample_rate);
+                fill_from_active_binding_with_state(
+                    data,
+                    &binding,
+                    config.channels,
+                    config.sample_rate,
+                    &mut fade_state,
+                    &silent_callbacks,
+                    &data_wake,
+                );
             },
             move |error| {
                 tracing::warn!(%error, "cpal 出力コールバックエラー");
                 stream_failed.store(true, Ordering::Release);
-                let (lock, cvar) = &*wake;
-                if let Ok(mut signaled) = lock.lock() {
-                    *signaled = true;
-                    cvar.notify_all();
-                }
+                callback_failed.store(true, Ordering::Release);
+                notify_cpal_wake(&wake);
             },
             None,
         )
@@ -1218,6 +1735,104 @@ pub fn select_audio_sink() -> Arc<dyn AudioSink> {
             Arc::new(NullAudioSink::new())
         }
     }
+}
+
+/// バックグラウンドスレッド（Windows では MTA COM）で `select_audio_sink()` を
+/// `OnceLock` 初期化する遅延音声シンク。起動時のウィンドウ作成・IPC 待受と
+/// WASAPI 初期化を完全並列化する。
+struct DeferredAudioSink {
+    ready: Arc<OnceLock<Arc<dyn AudioSink>>>,
+    waiter: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl DeferredAudioSink {
+    fn spawn() -> Arc<dyn AudioSink> {
+        if std::env::var("YTB_PLAYER_AUDIO").ok().as_deref() == Some("null") {
+            return Arc::new(NullAudioSink::new());
+        }
+        let ready: Arc<OnceLock<Arc<dyn AudioSink>>> = Arc::new(OnceLock::new());
+        let waiter = Arc::new((Mutex::new(false), Condvar::new()));
+        let bg_ready = Arc::clone(&ready);
+        let bg_waiter = Arc::clone(&waiter);
+        if let Err(error) = thread::Builder::new()
+            .name("ytb-audio-init".to_string())
+            .spawn(move || {
+                let sink = select_audio_sink();
+                let _ = bg_ready.set(sink);
+                let (lock, cvar) = &*bg_waiter;
+                if let Ok(mut done) = lock.lock() {
+                    *done = true;
+                    drop(done);
+                    cvar.notify_all();
+                }
+            })
+        {
+            tracing::warn!(%error, "音声シンク初期化スレッド起動失敗のため同期初期化へ退避");
+            let _ = ready.set(select_audio_sink());
+            let (lock, cvar) = &*waiter;
+            if let Ok(mut done) = lock.lock() {
+                *done = true;
+                drop(done);
+                cvar.notify_all();
+            }
+        }
+        Arc::new(Self { ready, waiter })
+    }
+
+    fn inner(&self) -> &Arc<dyn AudioSink> {
+        if let Some(sink) = self.ready.get() {
+            return sink;
+        }
+        let (lock, cvar) = &*self.waiter;
+        let mut done = lock.lock().expect("deferred audio sink poisoned");
+        while !*done {
+            done = cvar.wait(done).expect("deferred audio sink poisoned");
+        }
+        self.ready
+            .get()
+            .expect("deferred audio sink must be initialized")
+    }
+}
+
+impl AudioSink for DeferredAudioSink {
+    fn spec(&self) -> AudioSpec {
+        self.inner().spec()
+    }
+
+    fn start(
+        &self,
+        playback: Arc<PlaybackShared>,
+        on_eof: Box<dyn Fn(u64) + Send>,
+    ) -> Result<AudioSinkHandle, YtbError> {
+        self.inner().start(playback, on_eof)
+    }
+
+    fn supports_output_device(&self, device_name: &str) -> bool {
+        if device_name == "auto" {
+            return true;
+        }
+        self.inner().supports_output_device(device_name)
+    }
+
+    fn start_on_device(
+        &self,
+        playback: Arc<PlaybackShared>,
+        device_name: &str,
+        on_eof: Box<dyn Fn(u64) + Send>,
+    ) -> Result<AudioSinkHandle, YtbError> {
+        self.inner().start_on_device(playback, device_name, on_eof)
+    }
+
+    fn release_idle_stream(&self) {
+        if let Some(sink) = self.ready.get() {
+            sink.release_idle_stream();
+        }
+    }
+}
+
+/// 起動クリティカルパスをブロックせずに音声シンクをバックグラウンド初期化する。
+pub fn select_audio_sink_deferred() -> Arc<dyn AudioSink> {
+    DeferredAudioSink::spawn()
 }
 
 /// mpv `--audio-device=help` 互換の列挙文字列を返す。
@@ -1547,6 +2162,7 @@ mod tests {
             binding: Arc::new(Mutex::new(None)),
             stop_stream: Arc::new(AtomicBool::new(false)),
             stream_failed: Arc::new(AtomicBool::new(false)),
+            silent_callbacks: Arc::new(AtomicU32::new(0)),
             wake: Arc::new((Mutex::new(false), Condvar::new())),
             join: None,
         };
@@ -1599,6 +2215,7 @@ mod tests {
             binding: Arc::new(Mutex::new(None)),
             stop_stream: Arc::new(AtomicBool::new(false)),
             stream_failed: Arc::new(AtomicBool::new(false)),
+            silent_callbacks: Arc::new(AtomicU32::new(0)),
             wake: Arc::new((Mutex::new(false), Condvar::new())),
             join: None,
         };
@@ -1670,5 +2287,245 @@ mod tests {
         let mut unmuted_buf = [0.0_f32; 8];
         fill_output(&mut unmuted_buf, &playback, 2, 48_000);
         assert!(unmuted_buf.iter().all(|&s| (s - 0.4).abs() < 1e-5));
+    }
+
+    #[test]
+    fn player_opt_02_pause_fade_out_applies_linear_ramp_on_first_callback_then_silence() {
+        let spec = AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        let track = AudioTrack {
+            spec,
+            samples: vec![0.8_f32; 4800],
+            duration: 0.05,
+            title: "fade-test".to_string(),
+        };
+        let playback = PlaybackShared::new(track, PlaybackControl::new(false, 100.0), 0.0);
+        playback.mark_ready();
+        let binding = Mutex::new(Some(ActiveAudioBinding {
+            binding_id: 1,
+            playback: Arc::clone(&playback),
+            output_epoch: 0,
+            on_eof: Arc::new(Mutex::new(Box::new(|_| {}))),
+        }));
+        let mut fade_state = CallbackFadeState::new(2);
+        let silent_callbacks = AtomicU32::new(0);
+        let wake = (Mutex::new(false), Condvar::new());
+
+        // 1) 通常再生コールバックで末尾サンプルを記録する
+        let mut buf = vec![0.0_f32; 480 * 2]; // 10ms @ 48kHz stereo
+        fill_from_active_binding_with_state(
+            &mut buf,
+            &binding,
+            2,
+            48_000,
+            &mut fade_state,
+            &silent_callbacks,
+            &wake,
+        );
+        assert!(fade_state.had_audible_output);
+        assert_eq!(silent_callbacks.load(Ordering::Acquire), 0);
+
+        // 2) ポーズ遷移先頭 1 コールバックは 3ms (144 フレーム) の線形フェードアウト、以降は 0.0
+        playback.set_paused(true);
+        buf.fill(1.0_f32);
+        fill_from_active_binding_with_state(
+            &mut buf,
+            &binding,
+            2,
+            48_000,
+            &mut fade_state,
+            &silent_callbacks,
+            &wake,
+        );
+        let fade_frames = (48_000 * CPAL_PAUSE_FADEOUT_MS) / 1000;
+        assert_eq!(fade_frames, 144);
+        assert!(buf[0] < 0.8 && buf[0] > 0.7);
+        assert!(buf[(fade_frames - 1) * 2] > 0.0 && buf[(fade_frames - 1) * 2] < 0.02);
+        for frame in 1..fade_frames {
+            assert!(
+                buf[frame * 2] < buf[(frame - 1) * 2],
+                "フェードアウトが単調減少であること (frame={frame})"
+            );
+        }
+        assert!(
+            buf[fade_frames * 2..].iter().all(|&s| s == 0.0),
+            "フェードアウト完了後の末尾は完全無音であること"
+        );
+        assert!(!fade_state.had_audible_output);
+        assert_eq!(
+            silent_callbacks.load(Ordering::Acquire),
+            0,
+            "フェードアウト出力コールバックは完全無音回数に数えない"
+        );
+
+        // 3) 2 回目以降のポーズ中コールバックは完全無音で silent_callbacks を加算する
+        buf.fill(1.0_f32);
+        fill_from_active_binding_with_state(
+            &mut buf,
+            &binding,
+            2,
+            48_000,
+            &mut fade_state,
+            &silent_callbacks,
+            &wake,
+        );
+        assert!(buf.iter().all(|&s| s == 0.0));
+        assert_eq!(silent_callbacks.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn player_opt_02_control_loop_drain_grace_lockfree_pause_play_and_failure_recovery() {
+        struct MockControl {
+            wake: Arc<(Mutex<bool>, Condvar)>,
+            pause_count: Arc<AtomicU32>,
+            play_count: Arc<AtomicU32>,
+            rebuild_count: Arc<AtomicU32>,
+            fail_next_play: Arc<AtomicBool>,
+        }
+        impl CpalStreamControl for MockControl {
+            fn pause_stream(&mut self) -> Result<(), String> {
+                // wake ロックが解放済みであることを try_lock で機械検証する（相互デッドロック防止）
+                let _guard = self
+                    .wake
+                    .0
+                    .try_lock()
+                    .expect("stream.pause() は wake ロック解放後に呼ばれなければならない");
+                self.pause_count.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }
+            fn play_stream(&mut self) -> Result<(), String> {
+                let _guard = self
+                    .wake
+                    .0
+                    .try_lock()
+                    .expect("stream.play() は wake ロック解放後に呼ばれなければならない");
+                self.play_count.fetch_add(1, Ordering::AcqRel);
+                if self.fail_next_play.swap(false, Ordering::AcqRel) {
+                    Err("AUDCLNT_E_DEVICE_INVALIDATED".to_string())
+                } else {
+                    Ok(())
+                }
+            }
+            fn rebuild_after_play_failure(&mut self) -> Result<(), String> {
+                let _guard = self
+                    .wake
+                    .0
+                    .try_lock()
+                    .expect("再構築も wake ロック外で呼ばれなければならない");
+                self.rebuild_count.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }
+        }
+
+        let playback =
+            PlaybackShared::new(test_track(4800), PlaybackControl::new(false, 100.0), 0.0);
+        playback.mark_ready();
+        let wake = Arc::new((Mutex::new(false), Condvar::new()));
+        playback.set_state_notify(Some(make_wake_notifier(&wake)));
+
+        let binding = Arc::new(Mutex::new(Some(ActiveAudioBinding {
+            binding_id: 1,
+            playback: Arc::clone(&playback),
+            output_epoch: 0,
+            on_eof: Arc::new(Mutex::new(Box::new(|_| {}))),
+        })));
+        let stop_stream = Arc::new(AtomicBool::new(false));
+        let stream_failed = Arc::new(AtomicBool::new(false));
+        let callback_failed = Arc::new(AtomicBool::new(false));
+        let silent_callbacks = Arc::new(AtomicU32::new(0));
+        let pause_count = Arc::new(AtomicU32::new(0));
+        let play_count = Arc::new(AtomicU32::new(0));
+        let rebuild_count = Arc::new(AtomicU32::new(0));
+        let fail_next_play = Arc::new(AtomicBool::new(true));
+
+        let mut mock = MockControl {
+            wake: Arc::clone(&wake),
+            pause_count: Arc::clone(&pause_count),
+            play_count: Arc::clone(&play_count),
+            rebuild_count: Arc::clone(&rebuild_count),
+            fail_next_play: Arc::clone(&fail_next_play),
+        };
+
+        let loop_binding = Arc::clone(&binding);
+        let loop_stop = Arc::clone(&stop_stream);
+        let loop_failed = Arc::clone(&stream_failed);
+        let loop_cb_failed = Arc::clone(&callback_failed);
+        let loop_silent = Arc::clone(&silent_callbacks);
+        let loop_wake = Arc::clone(&wake);
+        let worker = thread::spawn(move || {
+            run_cpal_control_loop(
+                &mut mock,
+                &loop_binding,
+                &loop_stop,
+                &loop_failed,
+                &loop_cb_failed,
+                &loop_silent,
+                &loop_wake,
+                Duration::from_millis(60),
+                Duration::from_millis(90),
+                4,
+            );
+        });
+
+        // 1) 猶予未満（25ms）の短時間デタッチ→再バインドでは stream.pause() が呼ばれない（連続切替保護）
+        let saved = binding.lock().unwrap().take();
+        notify_cpal_wake(&wake);
+        thread::sleep(Duration::from_millis(25));
+        *binding.lock().unwrap() = saved;
+        notify_cpal_wake(&wake);
+        thread::sleep(Duration::from_millis(20));
+        assert_eq!(
+            pause_count.load(Ordering::Acquire),
+            0,
+            "ドレイン猶予未満の連続切替では stream.pause() を呼んではならない"
+        );
+
+        // 2) pause=true 後に 4 コールバック無音 + 猶予超過で stream.pause() が 1 回呼ばれる
+        playback.set_paused(true);
+        silent_callbacks.store(4, Ordering::Release);
+        notify_cpal_wake(&wake);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pause_count.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(pause_count.load(Ordering::Acquire), 1);
+
+        // 3) 再開時に stream.play() が Err を返すと stream_failed=true と再構築が発火する
+        playback.set_paused(false);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while rebuild_count.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(play_count.load(Ordering::Acquire), 1);
+        assert!(stream_failed.load(Ordering::Acquire));
+        assert_eq!(rebuild_count.load(Ordering::Acquire), 1);
+
+        stop_stream.store(true, Ordering::Release);
+        notify_cpal_wake(&wake);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn player_opt_03_deferred_audio_sink_supports_auto_and_nonblocking_release_idle() {
+        let ready: Arc<OnceLock<Arc<dyn AudioSink>>> = Arc::new(OnceLock::new());
+        let waiter = Arc::new((Mutex::new(false), Condvar::new()));
+        let sink = DeferredAudioSink {
+            ready: Arc::clone(&ready),
+            waiter: Arc::clone(&waiter),
+        };
+        // 初期化完了前でも auto 判定と release_idle_stream はブロックせずに戻る
+        assert!(sink.supports_output_device("auto"));
+        sink.release_idle_stream();
+
+        let _ = ready.set(Arc::new(NullAudioSink::new()));
+        {
+            let mut done = waiter.0.lock().unwrap();
+            *done = true;
+        }
+        waiter.1.notify_all();
+        assert_eq!(sink.spec().sample_rate, 48_000);
+        assert_eq!(sink.spec().channels, 2);
     }
 }

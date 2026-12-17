@@ -1,8 +1,94 @@
 //! 音声ストリーミング用の共有リングバッファモジュール。
 
 use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
+#[cfg(not(windows))]
+use std::sync::Condvar;
+use std::sync::Mutex;
+#[cfg(test)]
 use std::time::Duration;
+
+/// 生産者待機用のレベルトリガ（sticky）起床イベント。
+///
+/// Windows では `windows-sys` の auto-reset Event を用い、消費者 (`pop_frames`) から
+/// Mutex を取らずに `SetEvent` できる構成にする。非 Windows では `Mutex<bool>` + `Condvar`
+/// の sticky フラグで同等の Lost-Wakeup 耐性を保つ。
+#[cfg(windows)]
+struct StickyWakeEvent {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+// SAFETY: Win32 Event HANDLE は複数スレッドからの SetEvent / WaitForSingleObject で安全に共有できる。
+#[cfg(windows)]
+unsafe impl Send for StickyWakeEvent {}
+#[cfg(windows)]
+unsafe impl Sync for StickyWakeEvent {}
+
+#[cfg(windows)]
+impl StickyWakeEvent {
+    fn new() -> Self {
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        // bManualReset = 0 (auto-reset), bInitialState = 0 (non-signaled)
+        let handle = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        assert!(!handle.is_null(), "CreateEventW に失敗しました");
+        Self { handle }
+    }
+
+    #[inline]
+    fn signal(&self) {
+        use windows_sys::Win32::System::Threading::SetEvent;
+        let _ = unsafe { SetEvent(self.handle) };
+    }
+
+    #[inline]
+    fn wait(&self) {
+        use windows_sys::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+        let _ = unsafe { WaitForSingleObject(self.handle, INFINITE) };
+    }
+}
+
+#[cfg(windows)]
+impl Drop for StickyWakeEvent {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        let _ = unsafe { CloseHandle(self.handle) };
+    }
+}
+
+#[cfg(not(windows))]
+struct StickyWakeEvent {
+    signaled: Mutex<bool>,
+    cvar: Condvar,
+}
+
+#[cfg(not(windows))]
+impl StickyWakeEvent {
+    fn new() -> Self {
+        Self {
+            signaled: Mutex::new(false),
+            cvar: Condvar::new(),
+        }
+    }
+
+    #[inline]
+    fn signal(&self) {
+        let mut signaled = self.signaled.lock().expect("pcm ring wake event poisoned");
+        *signaled = true;
+        drop(signaled);
+        self.cvar.notify_all();
+    }
+
+    #[inline]
+    fn wait(&self) {
+        let mut signaled = self.signaled.lock().expect("pcm ring wake event poisoned");
+        while !*signaled {
+            signaled = self
+                .cvar
+                .wait(signaled)
+                .expect("pcm ring wake event poisoned");
+        }
+        *signaled = false;
+    }
+}
 
 /// 書き込みがキャンセル、クローズ、または形式不正で中断されたことを示す。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,8 +100,8 @@ const MAX_FRAME_CHANNELS: usize = 64;
 ///
 /// サンプルは `f32::to_bits` で `AtomicU32` へ格納し、消費者側は head/tail の
 /// Acquire/Release と単一 `epoch`（seqlock 方式: 偶数=安定、奇数=clear 進行中）だけで
-/// 読み進める。生産者側の空き待ちと flush だけを `Condvar` と生産者ゲートで直列化し、
-/// リアルタイム消費者は Mutex を取らない。
+/// 読み進める。生産者側の空き待ちはレベルトリガ（sticky）イベントと `SeqCst` メモリ順序で
+/// Lost-Wakeup を構造的に防ぎ、リアルタイム消費者は Mutex を取らない。
 pub struct SpscPcmRingBuffer {
     channels: usize,
     capacity_values: usize,
@@ -26,7 +112,7 @@ pub struct SpscPcmRingBuffer {
     epoch: AtomicU64,
     closed: AtomicBool,
     producer_gate: Mutex<()>,
-    space_available: Condvar,
+    space_event: StickyWakeEvent,
     producer_waiting: AtomicBool,
     produced_frames: AtomicU64,
     consumed_frames: AtomicU64,
@@ -50,7 +136,7 @@ impl SpscPcmRingBuffer {
             epoch: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             producer_gate: Mutex::new(()),
-            space_available: Condvar::new(),
+            space_event: StickyWakeEvent::new(),
             producer_waiting: AtomicBool::new(false),
             produced_frames: AtomicU64::new(0),
             consumed_frames: AtomicU64::new(0),
@@ -85,13 +171,25 @@ impl SpscPcmRingBuffer {
             let writable = (free / self.channels) * self.channels;
             let count = writable.min(samples.len() - offset);
             if count == 0 {
-                self.producer_waiting.store(true, Ordering::Release);
-                let (guard, _) = self
-                    .space_available
-                    .wait_timeout(producer_gate, Duration::from_millis(50))
-                    .expect("pcm ring gate poisoned");
-                producer_gate = guard;
-                self.producer_waiting.store(false, Ordering::Release);
+                // `producer_waiting = true` を SeqCst で公開してから `producer_gate` を解放し、
+                // 解放後に `head` / `closed` / `should_cancel` を SeqCst で再確認することで、
+                // ロックフリー消費者 (`pop_frames` / `discard_frames`) および `clear()` / `close()` /
+                // `wake_waiters()` との Lost-Wakeup を構造的に排除する。
+                self.producer_waiting.store(true, Ordering::SeqCst);
+                drop(producer_gate);
+                let recheck_tail = self.tail.load(Ordering::Acquire);
+                let recheck_head = self.head.load(Ordering::SeqCst);
+                let recheck_free = self
+                    .capacity_values
+                    .saturating_sub(recheck_tail.wrapping_sub(recheck_head));
+                if recheck_free < self.channels
+                    && !should_cancel()
+                    && !self.closed.load(Ordering::SeqCst)
+                {
+                    self.space_event.wait();
+                }
+                self.producer_waiting.store(false, Ordering::SeqCst);
+                producer_gate = self.producer_gate.lock().expect("pcm ring gate poisoned");
                 continue;
             }
             for index in 0..count {
@@ -141,7 +239,7 @@ impl SpscPcmRingBuffer {
             let next_head = head.wrapping_add(self.channels);
             if self
                 .head
-                .compare_exchange(head, next_head, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(head, next_head, Ordering::SeqCst, Ordering::Acquire)
                 .is_err()
             {
                 continue;
@@ -156,7 +254,9 @@ impl SpscPcmRingBuffer {
         if popped_frames > 0 {
             self.consumed_frames
                 .fetch_add(popped_frames as u64, Ordering::AcqRel);
-            self.space_available.notify_all();
+            if self.producer_waiting.load(Ordering::SeqCst) {
+                self.space_event.signal();
+            }
         }
         written_frames
     }
@@ -181,7 +281,7 @@ impl SpscPcmRingBuffer {
                 .compare_exchange(
                     head,
                     head.wrapping_add(advance),
-                    Ordering::AcqRel,
+                    Ordering::SeqCst,
                     Ordering::Acquire,
                 )
                 .is_ok()
@@ -191,7 +291,9 @@ impl SpscPcmRingBuffer {
         }
         if discarded > 0 {
             self.consumed_frames.fetch_add(discarded, Ordering::AcqRel);
-            self.space_available.notify_all();
+            if self.producer_waiting.load(Ordering::SeqCst) {
+                self.space_event.signal();
+            }
         }
         discarded
     }
@@ -208,7 +310,7 @@ impl SpscPcmRingBuffer {
             if head == tail
                 || self
                     .head
-                    .compare_exchange(head, tail, Ordering::AcqRel, Ordering::Acquire)
+                    .compare_exchange(head, tail, Ordering::SeqCst, Ordering::Acquire)
                     .is_ok()
             {
                 break;
@@ -218,7 +320,7 @@ impl SpscPcmRingBuffer {
         self.consumed_frames.store(0, Ordering::Release);
         // 偶数世代へ戻し、以降の書き込みを有効化する。
         self.epoch.fetch_add(1, Ordering::Release);
-        self.space_available.notify_all();
+        self.space_event.signal();
     }
 
     pub fn buffered_frames(&self) -> usize {
@@ -239,8 +341,8 @@ impl SpscPcmRingBuffer {
     }
 
     pub fn close(&self) {
-        self.closed.store(true, Ordering::Release);
-        self.space_available.notify_all();
+        self.closed.store(true, Ordering::SeqCst);
+        self.space_event.signal();
     }
 
     pub fn is_closed(&self) -> bool {
@@ -248,7 +350,8 @@ impl SpscPcmRingBuffer {
     }
 
     pub fn wake_waiters(&self) {
-        self.space_available.notify_all();
+        fence(Ordering::SeqCst);
+        self.space_event.signal();
     }
 
     #[cfg(test)]
@@ -416,5 +519,111 @@ mod tests {
             popped_frames > 0,
             "並行読み出しで 1 フレーム以上取得できること"
         );
+    }
+
+    #[test]
+    fn player_opt_01_ringbuf_10000_concurrent_stress_no_hang() {
+        // Phase 1: 5,000 ラウンドの満杯 push_samples / pop_frames / clear / wake_waiters 並行ストレス。
+        let ring = Arc::new(SpscPcmRingBuffer::new(4, 2));
+        let phase1_done = Arc::new(AtomicBool::new(false));
+        let producer_ring = Arc::clone(&ring);
+        let producer = thread::spawn(move || {
+            let batch = [0.25_f32; 8]; // 4 フレーム > 容量 2 フレームのため毎ラウンド満杯待機が発生する
+            for round in 0..5_000_usize {
+                producer_ring
+                    .push_samples(&batch, || false)
+                    .unwrap_or_else(|_| panic!("phase1 round={round} の push_samples が失敗"));
+            }
+        });
+        let consumer_ring = Arc::clone(&ring);
+        let consumer_done = Arc::clone(&phase1_done);
+        let consumer = thread::spawn(move || {
+            let mut total_popped = 0_usize;
+            while !consumer_done.load(Ordering::Acquire) {
+                let n = consumer_ring.pop_frames(1, |_, _| {});
+                if n > 0 {
+                    total_popped += n;
+                } else {
+                    thread::yield_now();
+                }
+            }
+            total_popped
+        });
+        let waker_ring = Arc::clone(&ring);
+        let waker_done = Arc::clone(&phase1_done);
+        let waker = thread::spawn(move || {
+            let mut tick = 0_usize;
+            while !waker_done.load(Ordering::Acquire) {
+                tick += 1;
+                if tick.is_multiple_of(19) {
+                    waker_ring.clear();
+                } else if tick.is_multiple_of(5) {
+                    waker_ring.wake_waiters();
+                }
+                thread::yield_now();
+            }
+        });
+
+        let (p1_tx, p1_rx) = mpsc::channel();
+        let join_watcher = thread::spawn(move || {
+            producer.join().expect("phase1 producer panicked");
+            let _ = p1_tx.send(());
+        });
+        p1_rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("Phase 1 (5,000 ラウンド) で Lost-Wakeup ハングが発生してはならない");
+        phase1_done.store(true, Ordering::Release);
+        join_watcher.join().unwrap();
+        let _ = consumer.join().unwrap();
+        waker.join().unwrap();
+
+        // Phase 2: 5,000 ラウンドの満杯待機 -> (pop_frames / discard_frames / clear / cancel+wake_waiters / close)
+        // 全 5 経路の起床レースを直接検証し、合計 10,000 回並行ストレスでハング 0 件を確認する。
+        let mut completed = 0_usize;
+        for round in 0..5_000_usize {
+            let ring = Arc::new(SpscPcmRingBuffer::new(2, 1));
+            ring.push_samples(&[1.0, 2.0], || false).unwrap();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (done_tx, done_rx) = mpsc::channel();
+            let p_ring = Arc::clone(&ring);
+            let p_cancel = Arc::clone(&cancel);
+            let handle = thread::spawn(move || {
+                let res = p_ring.push_samples(&[3.0], || p_cancel.load(Ordering::SeqCst));
+                let _ = done_tx.send(res);
+            });
+            // 意図的に待機突入前後（producer_waiting 遷移の極近傍）で起床操作を叩き込む。
+            if round % 2 == 0 {
+                let _ = wait_until(|| ring.is_producer_waiting());
+            }
+            match round % 5 {
+                0 => {
+                    let _ = ring.pop_frames(1, |_, _| {});
+                }
+                1 => {
+                    let _ = ring.discard_frames(1);
+                }
+                2 => {
+                    ring.clear();
+                }
+                3 => {
+                    cancel.store(true, Ordering::SeqCst);
+                    ring.wake_waiters();
+                }
+                _ => {
+                    ring.close();
+                }
+            }
+            let _ = done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "Phase 2 round={round} (mode={}) で Lost-Wakeup ハングを検出",
+                        round % 5
+                    )
+                });
+            handle.join().unwrap();
+            completed += 1;
+        }
+        assert_eq!(completed, 5_000);
     }
 }

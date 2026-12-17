@@ -7,6 +7,7 @@
 //! 追加クレートなしに実装）。
 
 use std::collections::HashMap;
+#[cfg(test)]
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,42 +20,68 @@ use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 
 use crate::util::lock;
 
-/// 転送層の OS 差異を閉じ込める。`connect` がストリームを確立して
+#[cfg(unix)]
+pub(crate) type IpcStream = tokio::net::UnixStream;
+#[cfg(windows)]
+pub(crate) type IpcStream = tokio::net::windows::named_pipe::NamedPipeClient;
+
+/// 転送層の OS 差異を閉じ込める。`connect` または `split` がストリームを
 /// 読み/書きの半端に分割して返す。以降の処理は半端の型にだけ依存する。
 #[cfg(unix)]
 mod imp {
+    #[cfg(test)]
     use std::io;
+    #[cfg(test)]
     use std::path::Path;
     use tokio::net::UnixStream;
 
     pub type ReadHalf = tokio::net::unix::OwnedReadHalf;
     pub type WriteHalf = tokio::net::unix::OwnedWriteHalf;
 
+    pub fn split(stream: UnixStream) -> (ReadHalf, WriteHalf) {
+        stream.into_split()
+    }
+
+    #[cfg(test)]
     pub async fn connect(path: &Path) -> io::Result<(ReadHalf, WriteHalf)> {
-        Ok(UnixStream::connect(path).await?.into_split())
+        Ok(split(UnixStream::connect(path).await?))
     }
 }
 
 #[cfg(windows)]
 mod imp {
+    #[cfg(test)]
     use std::io;
+    #[cfg(test)]
     use std::path::Path;
+    #[cfg(test)]
     use std::time::Duration;
-    use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
+    #[cfg(test)]
+    use tokio::net::windows::named_pipe::ClientOptions;
+    use tokio::net::windows::named_pipe::NamedPipeClient;
 
     // NamedPipeClient には Owned 型の into_split がないため
     // tokio::io::split のジェネリック半端を使う。
     pub type ReadHalf = tokio::io::ReadHalf<NamedPipeClient>;
     pub type WriteHalf = tokio::io::WriteHalf<NamedPipeClient>;
 
+    pub fn split(stream: NamedPipeClient) -> (ReadHalf, WriteHalf) {
+        tokio::io::split(stream)
+    }
+
     /// ERROR_PIPE_BUSY。全パイプインスタンスが使用中＝パイプ自体は存在する。
+    #[cfg(test)]
     const ERROR_PIPE_BUSY: i32 = 231;
     /// BUSY 解消を待つ期限。wait_for_socket が存在を確認した直後の一時的な
     /// 混雑を越えられれば十分な値。
+    #[cfg(test)]
     const CONNECT_DEADLINE: Duration = Duration::from_secs(2);
+    #[cfg(test)]
     const RETRY_INITIAL: Duration = Duration::from_millis(5);
+    #[cfg(test)]
     const RETRY_MAX: Duration = Duration::from_millis(50);
 
+    #[cfg(test)]
     pub async fn connect(path: &Path) -> io::Result<(ReadHalf, WriteHalf)> {
         // 名前付きパイプの接続自体は同期 API。
         // 直前の待機プローブや別クライアントがインスタンスを占有していると
@@ -64,7 +91,7 @@ mod imp {
         let mut backoff = RETRY_INITIAL;
         loop {
             match ClientOptions::new().open(path) {
-                Ok(pipe) => return Ok(tokio::io::split(pipe)),
+                Ok(pipe) => return Ok(split(pipe)),
                 Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
                     let now = std::time::Instant::now();
                     if now >= deadline {
@@ -146,10 +173,26 @@ impl Drop for IpcClient {
 }
 
 impl IpcClient {
-    /// ソケットへ接続し、読み取りタスクを起動する。
-    /// `events` は読み取った非同期イベントの配送先。
+    /// ソケットへ接続し、読み取りタスクを起動する（テスト用）。
+    /// 本番起動経路は `wait_for_socket` が返した接続済みストリームを `from_stream` で再利用する。
+    #[cfg(test)]
     pub async fn connect(path: &Path, events: mpsc::Sender<IpcEvent>) -> Result<Self, IpcError> {
         let (read_half, write_half) = imp::connect(path).await?;
+        Ok(Self::from_halves(read_half, write_half, events))
+    }
+
+    /// 接続済みストリーム（`wait_for_socket` が確立した Unix ソケットまたは
+    /// Windows 名前付きパイプ）を破棄せずそのまま再利用して `IpcClient` を構築する。
+    pub(crate) fn from_stream(stream: IpcStream, events: mpsc::Sender<IpcEvent>) -> Self {
+        let (read_half, write_half) = imp::split(stream);
+        Self::from_halves(read_half, write_half, events)
+    }
+
+    fn from_halves(
+        read_half: imp::ReadHalf,
+        write_half: imp::WriteHalf,
+        events: mpsc::Sender<IpcEvent>,
+    ) -> Self {
         let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(HashMap::new()));
         let last_rx = Arc::new(Mutex::new(Instant::now()));
         let disconnected = Arc::new(AtomicBool::new(false));
@@ -160,7 +203,7 @@ impl IpcClient {
             last_rx.clone(),
             disconnected.clone(),
         );
-        Ok(Self {
+        Self {
             writer: AsyncMutex::new(write_half),
             pending,
             next_request_id: AtomicU64::new(1),
@@ -170,7 +213,7 @@ impl IpcClient {
             #[cfg(test)]
             test_stall_write: AtomicBool::new(false),
             reader,
-        })
+        }
     }
 
     /// reader タスクの切断終了またはフレーム破損により IPC が使用不能なら true。
@@ -1264,6 +1307,24 @@ mod tests {
             .unwrap();
         assert_eq!(res, json!(99));
         server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn from_stream_reuses_connected_pipe() {
+        let pipe = pipe_path();
+        let server = fake_mpv_server(&pipe, "").await;
+        let stream = tokio::net::windows::named_pipe::ClientOptions::new()
+            .open(&pipe)
+            .unwrap();
+        let (tx, _rx) = mpsc::channel(8);
+        let client = IpcClient::from_stream(stream, tx);
+        let res = client
+            .command(vec![json!("get_property"), json!("volume")])
+            .await
+            .unwrap();
+        assert_eq!(res, json!(42.0));
+        drop(client);
+        server.await.unwrap();
     }
 }
 

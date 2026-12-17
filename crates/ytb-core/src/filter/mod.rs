@@ -3,8 +3,8 @@
 //! regex は RegexSet に束ねて評価する。フィルタ変更のたびに `rebuild` で
 //! 全件作り直す（件数は少数前提。増分更新はしない）。
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 use aho_corasick::AhoCorasick;
 use regex::RegexSet;
@@ -84,22 +84,86 @@ fn compile_regex_target(
     }
 }
 
+/// フィルタ対象の固定 6 ターゲット索引（CORE-OPT-13）。
+/// 文字列ハッシュ検索（`HashMap<String, ...>`）を廃し、固定長配列の直接索引で評価する。
+#[repr(usize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetIdx {
+    VideoTitle = 0,
+    VideoDesc = 1,
+    ChannelTitle = 2,
+    ChannelId = 3,
+    ChatText = 4,
+    ChatAuthor = 5,
+}
+
+impl TargetIdx {
+    const COUNT: usize = 6;
+    const ALL: [Self; Self::COUNT] = [
+        Self::VideoTitle,
+        Self::VideoDesc,
+        Self::ChannelTitle,
+        Self::ChannelId,
+        Self::ChatText,
+        Self::ChatAuthor,
+    ];
+
+    #[inline]
+    fn from_str(target: &str) -> Option<Self> {
+        match target {
+            "video_title" => Some(Self::VideoTitle),
+            "video_desc" => Some(Self::VideoDesc),
+            "channel_title" => Some(Self::ChannelTitle),
+            "channel_id" => Some(Self::ChannelId),
+            "chat_text" => Some(Self::ChatText),
+            "chat_author" => Some(Self::ChatAuthor),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::VideoTitle => "video_title",
+            Self::VideoDesc => "video_desc",
+            Self::ChannelTitle => "channel_title",
+            Self::ChannelId => "channel_id",
+            Self::ChatText => "chat_text",
+            Self::ChatAuthor => "chat_author",
+        }
+    }
+}
+
 /// target 単位の NG 判定器。`NgMatcher` が Arc で共有し、
 /// フィルタ登録・削除のたびに丸ごと差し替える。
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Matcher {
     /// target -> literal パターン集合（部分一致・大小文字区別あり）。
-    literal: HashMap<String, AhoCorasick>,
+    literal: [Option<AhoCorasick>; TargetIdx::COUNT],
     /// target -> regex パターン集合。
-    regex: HashMap<String, CompiledRegex>,
+    regex: [Option<CompiledRegex>; TargetIdx::COUNT],
     /// target -> highlight パターン集合（FR-69、仕様決定 CT）。
     /// `highlight` 種別は NG と別の目的（除去ではなく強調表示）で使うため、
     /// 専用の照合集合を持つ。照合方式は literal（部分一致）と同じ。
-    highlight: HashMap<String, AhoCorasick>,
+    highlight: [Option<AhoCorasick>; TargetIdx::COUNT],
+    /// 全 6 ターゲットの literal / regex / highlight がすべて空なら `true`（O(1) 高速早期リターン用）。
+    is_empty: bool,
     /// コンパイルに失敗して除外したパターン（診断用）。
     /// `filter_add` は登録時に regex を検証するため、ここに入るのは
     /// ライブラリ差異などで既存行が再コンパイルに失敗した場合のみ。
     invalid: Vec<String>,
+}
+
+impl Default for Matcher {
+    fn default() -> Self {
+        Self {
+            literal: std::array::from_fn(|_| None),
+            regex: std::array::from_fn(|_| None),
+            highlight: std::array::from_fn(|_| None),
+            is_empty: true,
+            invalid: Vec::new(),
+        }
+    }
 }
 
 impl Matcher {
@@ -107,76 +171,84 @@ impl Matcher {
         Self::default()
     }
 
+    /// いずれのターゲットにも有効なルールが 1 件も存在しないか。
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.is_empty
+    }
+
     /// `filters` 全行から評価器を作り直す。`enabled` の行だけが対象。
     pub fn rebuild(filters: &[Filter]) -> Self {
-        let mut literal_pats: HashMap<&str, Vec<&str>> = HashMap::new();
-        let mut regex_pats: HashMap<&str, Vec<&str>> = HashMap::new();
-        let mut highlight_pats: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut literal_pats: [Vec<&str>; TargetIdx::COUNT] = std::array::from_fn(|_| Vec::new());
+        let mut regex_pats: [Vec<&str>; TargetIdx::COUNT] = std::array::from_fn(|_| Vec::new());
+        let mut highlight_pats: [Vec<&str>; TargetIdx::COUNT] = std::array::from_fn(|_| Vec::new());
         for f in filters.iter().filter(|f| f.enabled) {
+            let Some(idx) = TargetIdx::from_str(f.target.as_str()) else {
+                continue;
+            };
+            let slot = idx as usize;
             match f.kind.as_str() {
-                "literal" => literal_pats
-                    .entry(f.target.as_str())
-                    .or_default()
-                    .push(f.pattern.as_str()),
-                "regex" => regex_pats
-                    .entry(f.target.as_str())
-                    .or_default()
-                    .push(f.pattern.as_str()),
-                "highlight" => highlight_pats
-                    .entry(f.target.as_str())
-                    .or_default()
-                    .push(f.pattern.as_str()),
+                "literal" => literal_pats[slot].push(f.pattern.as_str()),
+                "regex" => regex_pats[slot].push(f.pattern.as_str()),
+                "highlight" => highlight_pats[slot].push(f.pattern.as_str()),
                 _ => {}
             }
         }
         let mut invalid = Vec::new();
         // literal と highlight は同じ照合方式（Aho-Corasick の部分一致）
         // を使うため、コンパイル手順を共有する
-        let build_ac = |pats: HashMap<&str, Vec<&str>>,
+        let build_ac = |pats: [Vec<&str>; TargetIdx::COUNT],
                         invalid: &mut Vec<String>|
-         -> HashMap<String, AhoCorasick> {
-            pats.into_iter()
-                .filter_map(|(target, p)| match AhoCorasick::new(&p) {
-                    Ok(ac) => Some((target.to_string(), ac)),
-                    Err(_) => {
-                        invalid.extend(p.into_iter().map(str::to_string));
-                        None
-                    }
-                })
-                .collect()
+         -> [Option<AhoCorasick>; TargetIdx::COUNT] {
+            let mut out: [Option<AhoCorasick>; TargetIdx::COUNT] = std::array::from_fn(|_| None);
+            for (slot, p) in pats.into_iter().enumerate() {
+                if p.is_empty() {
+                    continue;
+                }
+                match AhoCorasick::new(&p) {
+                    Ok(ac) if ac.patterns_len() > 0 => out[slot] = Some(ac),
+                    Ok(_) => {}
+                    Err(_) => invalid.extend(p.into_iter().map(str::to_string)),
+                }
+            }
+            out
         };
         let literal = build_ac(literal_pats, &mut invalid);
         let highlight = build_ac(highlight_pats, &mut invalid);
         // 通常は RegexSet::new を 1 回だけ試行して二重コンパイルを省き、
         // 失敗時のみ個別 Regex::new で不正行を切り分ける。合算 RegexSet が
         // サイズ上限等で失敗した場合も個別 Regex 評価へフォールバックする。
-        let regex = regex_pats
-            .into_iter()
-            .filter_map(|(target, pats)| {
-                compile_regex_target(target, &pats, None, &mut invalid)
-                    .map(|compiled| (target.to_string(), compiled))
-            })
-            .collect();
+        let mut regex: [Option<CompiledRegex>; TargetIdx::COUNT] = std::array::from_fn(|_| None);
+        for (idx, pats) in TargetIdx::ALL.into_iter().zip(regex_pats) {
+            if pats.is_empty() {
+                continue;
+            }
+            regex[idx as usize] = compile_regex_target(idx.as_str(), &pats, None, &mut invalid);
+        }
+        let is_empty = literal.iter().all(Option::is_none)
+            && regex.iter().all(Option::is_none)
+            && highlight.iter().all(Option::is_none);
         Self {
             literal,
             regex,
             highlight,
+            is_empty,
             invalid,
         }
     }
 
-    /// `target` に対する `text` が NG か。空テキストは常に NG ではない。
-    /// literal は部分一致、regex は `is_match`（部分一致）で判定する。
-    pub fn is_blocked(&self, target: &str, text: &str) -> bool {
-        if text.is_empty() {
+    #[inline]
+    fn is_blocked_idx(&self, idx: TargetIdx, text: &str) -> bool {
+        if self.is_empty || text.is_empty() {
             return false;
         }
-        if let Some(ac) = self.literal.get(target) {
+        let slot = idx as usize;
+        if let Some(ac) = &self.literal[slot] {
             if ac.is_match(text) {
                 return true;
             }
         }
-        if let Some(set) = self.regex.get(target) {
+        if let Some(set) = &self.regex[slot] {
             if set.is_match(text) {
                 return true;
             }
@@ -184,20 +256,32 @@ impl Matcher {
         false
     }
 
+    /// `target` に対する `text` が NG か。空テキストと未知ターゲットは常に NG ではない。
+    /// literal は部分一致、regex は `is_match`（部分一致）で判定する。
+    pub fn is_blocked(&self, target: &str, text: &str) -> bool {
+        if self.is_empty || text.is_empty() {
+            return false;
+        }
+        let Some(idx) = TargetIdx::from_str(target) else {
+            return false;
+        };
+        self.is_blocked_idx(idx, text)
+    }
+
     /// `target` に対する `text` がハイライト対象か（FR-69、仕様決定 CT）。
     /// `is_blocked` と同じ部分一致で判定するが、結果は NG とは独立で、
     /// 同一テキストが両方にマッチし得る（表示上は NG の非表示が優先）。
-    /// 空テキストは常にヒットしない。
+    /// 空テキストと未知ターゲットは常にヒットしない。
     pub fn is_highlighted(&self, target: &str, text: &str) -> bool {
-        if text.is_empty() {
+        if self.is_empty || text.is_empty() {
             return false;
         }
-        if let Some(ac) = self.highlight.get(target) {
-            if ac.is_match(text) {
-                return true;
-            }
-        }
-        false
+        let Some(idx) = TargetIdx::from_str(target) else {
+            return false;
+        };
+        self.highlight[idx as usize]
+            .as_ref()
+            .is_some_and(|ac| ac.is_match(text))
     }
 
     /// 作り直し時にコンパイル失敗で除外したパターン一覧。
@@ -205,27 +289,32 @@ impl Matcher {
         &self.invalid
     }
 
-    fn has_target_ng_rules(&self, target: &str) -> bool {
-        self.literal
-            .get(target)
+    #[inline]
+    fn has_target_ng_rules(&self, idx: TargetIdx) -> bool {
+        if self.is_empty {
+            return false;
+        }
+        let slot = idx as usize;
+        self.literal[slot]
+            .as_ref()
             .is_some_and(|ac| ac.patterns_len() > 0)
-            || self.regex.get(target).is_some_and(|set| !set.is_empty())
+            || self.regex[slot].as_ref().is_some_and(|set| !set.is_empty())
     }
 
     /// `video_desc` 対象の有効な NG ルール（literal / 非空 regex）が存在するか（FR-100、仕様決定 EF）。
     /// 不正正規表現のみが除外されて空集合となった `RegexSet` と `highlight` 種別は含めない。
     pub fn has_video_desc_rules(&self) -> bool {
-        self.has_target_ng_rules("video_desc")
+        self.has_target_ng_rules(TargetIdx::VideoDesc)
     }
 
     /// `channel_id` 対象の有効な NG ルールが存在するか。
     pub fn has_channel_id_rules(&self) -> bool {
-        self.has_target_ng_rules("channel_id")
+        self.has_target_ng_rules(TargetIdx::ChannelId)
     }
 
     /// `channel_title` 対象の有効な NG ルールが存在するか。
     pub fn has_channel_title_rules(&self) -> bool {
-        self.has_target_ng_rules("channel_title")
+        self.has_target_ng_rules(TargetIdx::ChannelTitle)
     }
 
     /// 動画系 target の NG 判定（FR-9・FR-85、仕様決定 DJ）。一覧の表示経路
@@ -241,18 +330,25 @@ impl Matcher {
         channel_id: Option<&str>,
         desc: Option<&str>,
     ) -> bool {
-        if self.is_blocked("video_title", title) {
+        if self.is_empty {
+            return false;
+        }
+        if self.is_blocked_idx(TargetIdx::VideoTitle, title) {
             return true;
         }
-        for (target, text) in [
-            ("channel_title", channel_title),
-            ("channel_id", channel_id),
-            ("video_desc", desc),
-        ] {
-            if let Some(t) = text {
-                if self.is_blocked(target, t) {
-                    return true;
-                }
+        if let Some(t) = channel_title {
+            if self.is_blocked_idx(TargetIdx::ChannelTitle, t) {
+                return true;
+            }
+        }
+        if let Some(t) = channel_id {
+            if self.is_blocked_idx(TargetIdx::ChannelId, t) {
+                return true;
+            }
+        }
+        if let Some(t) = desc {
+            if self.is_blocked_idx(TargetIdx::VideoDesc, t) {
+                return true;
             }
         }
         false
@@ -271,6 +367,22 @@ pub struct NgMatcher {
     /// `refresh` の直列化用。一覧取得から差し替えまでを 1 つの
     /// 排他区間にし、並行する更新で古いマッチャが後勝ちするのを防ぐ。
     refresh_lock: Mutex<()>,
+    /// 初回非同期 `refresh()` 完了済みを高速判定するフラグ（Acquire/Release）。
+    ready_flag: AtomicBool,
+    /// 初回非同期 `refresh()` 完了まで `get()` を待機させるバリア。
+    init_ready: (Mutex<bool>, Condvar),
+}
+
+/// 初回非同期 `ng.refresh()` の完了バリアを確実に解放する RAII ガード。
+/// 初期化タスクがエラー・パニック・キャンセルで終了しても `get()` が永久待機しないことを保証する。
+pub struct NgInitGuard {
+    ng: Arc<NgMatcher>,
+}
+
+impl Drop for NgInitGuard {
+    fn drop(&mut self) {
+        self.ng.mark_ready();
+    }
 }
 
 impl NgMatcher {
@@ -280,6 +392,47 @@ impl NgMatcher {
             events,
             current: Mutex::new(Arc::new(Matcher::empty())),
             refresh_lock: Mutex::new(()),
+            ready_flag: AtomicBool::new(true),
+            init_ready: (Mutex::new(true), Condvar::new()),
+        }
+    }
+
+    /// 初回 `refresh()` をバックグラウンドで実行するための `NgMatcher` と RAII 完了ガードを生成する。
+    /// `refresh()` 完了（またはガード解放）前に `get()` が呼ばれた場合は完了まで待機し、
+    /// 起動直後の `deep_link` や `/feed` で NG ルール未適用表示が起きることを防ぐ。
+    pub fn new_for_async_refresh(db: Db, events: Arc<dyn EventSink>) -> (Arc<Self>, NgInitGuard) {
+        let ng = Arc::new(Self {
+            db,
+            events,
+            current: Mutex::new(Arc::new(Matcher::empty())),
+            refresh_lock: Mutex::new(()),
+            ready_flag: AtomicBool::new(false),
+            init_ready: (Mutex::new(false), Condvar::new()),
+        });
+        let guard = NgInitGuard {
+            ng: Arc::clone(&ng),
+        };
+        (ng, guard)
+    }
+
+    fn mark_ready(&self) {
+        let (ready_lock, cvar) = &self.init_ready;
+        let mut ready = lock(ready_lock);
+        if !*ready {
+            *ready = true;
+            self.ready_flag.store(true, Ordering::Release);
+            cvar.notify_all();
+        }
+    }
+
+    fn wait_until_ready(&self) {
+        let (ready_lock, cvar) = &self.init_ready;
+        let mut ready = lock(ready_lock);
+        while !*ready {
+            ready = match cvar.wait(ready) {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
         }
     }
 
@@ -306,6 +459,7 @@ impl NgMatcher {
             );
         }
         *lock(&self.current) = Arc::new(m);
+        self.mark_ready();
         Ok(())
     }
 
@@ -313,6 +467,9 @@ impl NgMatcher {
     /// フィード・検索・関連動画の表示側フィルタ（動画系 target）と
     /// チャット表示フィルタ（chat_text / chat_author）の双方に使う。
     pub fn get(&self) -> Arc<Matcher> {
+        if !self.ready_flag.load(Ordering::Acquire) {
+            self.wait_until_ready();
+        }
         lock(&self.current).clone()
     }
 }
@@ -502,5 +659,100 @@ mod tests {
         assert!(compiled.is_match("beta99"));
         assert!(!compiled.is_match("gamma1"));
         assert_eq!(invalid, vec!["(unclosed".to_string()]);
+    }
+
+    #[test]
+    fn unknown_target_is_ignored_and_empty_fast_path_works() {
+        let empty = Matcher::empty();
+        assert!(empty.is_empty());
+        assert!(!empty.is_blocked("video_title", "anything"));
+        assert!(!empty.is_highlighted("chat_text", "anything"));
+        assert!(!empty.is_video_ng("t", Some("c"), Some("UC1"), Some("d")));
+
+        // 未知ターゲット・無効化ルール・不正正規表現のみの構成は is_empty == true
+        let mut disabled = f("video_title", "literal", "spam");
+        disabled.enabled = false;
+        let m = Matcher::rebuild(&[
+            f("unknown_target", "literal", "spam"),
+            f("unknown_target", "highlight", "vip"),
+            f("video_title", "regex", "(broken"),
+            disabled,
+        ]);
+        assert!(m.is_empty());
+        assert!(!m.is_blocked("unknown_target", "spam"));
+        assert!(!m.is_highlighted("unknown_target", "vip"));
+        assert_eq!(m.invalid_patterns(), &["(broken".to_string()]);
+
+        // 有効ルールが 1 件でもあれば is_empty == false かつ未知ターゲットは非マッチ
+        let m2 = Matcher::rebuild(&[f("chat_text", "literal", "ng")]);
+        assert!(!m2.is_empty());
+        assert!(m2.is_blocked("chat_text", "ng word"));
+        assert!(!m2.is_blocked("unknown_target", "ng word"));
+        assert!(!m2.is_highlighted("unknown_target", "ng word"));
+    }
+
+    /// GPUI-OPT-01: `new_for_async_refresh` で生成した `NgMatcher` は初回 `refresh()` 完了まで
+    /// `get()` をブロックし、起動直後の評価で NG ルール未適用表示が起きないことを検証する。
+    #[test]
+    fn async_refresh_barrier_blocks_get_until_refresh_applies_rules() {
+        use crate::ports::NoopEventSink;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let db = Db::connect_in_memory().expect("in-memory db");
+        db.filter_add("video_title", "literal", "NG_STARTUP_WORD")
+            .expect("add filter");
+        let (ng, guard) = NgMatcher::new_for_async_refresh(db, Arc::new(NoopEventSink));
+
+        let (tx, rx) = mpsc::channel();
+        let ng_reader = Arc::clone(&ng);
+        let reader_thread = std::thread::spawn(move || {
+            let matcher = ng_reader.get();
+            let blocked = matcher.is_blocked("video_title", "hello NG_STARTUP_WORD world");
+            let _ = tx.send(blocked);
+        });
+
+        // refresh 完了前は get() がまだ戻らないこと
+        assert!(
+            rx.recv_timeout(Duration::from_millis(40)).is_err(),
+            "get() must block until initial refresh completes"
+        );
+
+        // バックグラウンド refresh 完了後に NG ルールが適用された状態で返ること
+        {
+            let _guard = guard;
+            ng.refresh().expect("refresh");
+        }
+        let blocked = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reader must unblock after refresh");
+        assert!(blocked, "initial NG rule must be applied on first get()");
+        reader_thread.join().expect("reader thread join");
+    }
+
+    /// GPUI-OPT-01: 初期化タスクが `refresh()` 完了前に `NgInitGuard` を解放しても
+    /// デッドロックせず待機スレッドが起床することを検証する。
+    #[test]
+    fn async_refresh_guard_drop_unblocks_waiters_without_deadlock() {
+        use crate::ports::NoopEventSink;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let db = Db::connect_in_memory().expect("in-memory db");
+        let (ng, guard) = NgMatcher::new_for_async_refresh(db, Arc::new(NoopEventSink));
+
+        let (tx, rx) = mpsc::channel();
+        let ng_reader = Arc::clone(&ng);
+        let reader_thread = std::thread::spawn(move || {
+            let matcher = ng_reader.get();
+            let _ = tx.send(matcher.is_empty());
+        });
+
+        drop(guard);
+        let is_empty = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reader must unblock when guard drops");
+        assert!(is_empty);
+        reader_thread.join().expect("reader thread join");
     }
 }

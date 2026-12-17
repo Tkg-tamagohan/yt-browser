@@ -36,9 +36,13 @@ impl ShellView {
     // Phase 4-3b キュー・ループ・A-B・ブックマーク・ライブ待機・deep link
     // =========================================================================
 
-    /// 起動時の一時キュー＋プレイリストキュー復元（`initQueue` 相当）。
-    /// 完了後に保留していた `queue` / `playlist_add` deep link を順次処理する。
-    pub(super) fn init_queue(&mut self, cx: &mut Context<Self>) {
+    /// 起動時の一時キュー・プレイリストキュー・ブックマーク・ライブ待機を単一タスクで一括復元する（`GPUI-OPT-02`）。
+    /// 完了後に保留していた `queue` / `playlist_add` deep link を順次処理し、`cx.notify()` を 1 回に集約する。
+    pub(super) fn hydrate_startup_state(&mut self, cx: &mut Context<Self>) {
+        self.bookmarks_req = self.bookmarks_req.wrapping_add(1);
+        self.live_waits_req = self.live_waits_req.wrapping_add(1);
+        let bm_req = self.bookmarks_req;
+        let lw_req = self.live_waits_req;
         let db = self.db.clone();
         let rt = self.rt_handle.clone();
         cx.spawn(async move |this, cx| {
@@ -60,14 +64,16 @@ impl ShellView {
                         }
                         Err(e) => Some(e.to_string()),
                     };
-                    (temp, restored_pls, pl_err)
+                    let bookmarks_res = workflow::bookmark::bookmark_list(&db).await;
+                    let live_waits_res = workflow::livewait::live_wait_list(&db).await;
+                    (temp, restored_pls, pl_err, bookmarks_res, live_waits_res)
                 })
                 .await;
 
             let _ = this.update(cx, |view, cx| {
                 let mut fallback_ids = Vec::new();
                 match res {
-                    Ok((temp_res, restored_pls, pl_err)) => {
+                    Ok((temp_res, restored_pls, pl_err, bookmarks_res, live_waits_res)) => {
                         match temp_res {
                             Ok(snap) => {
                                 fallback_ids = view.queue_store.apply_restored_temp_queue(snap);
@@ -93,6 +99,55 @@ impl ShellView {
                                 .queue_store
                                 .apply_restored_playlist_queue(&state, &entries);
                             view.apply_queue_effects(fx, cx);
+                        }
+
+                        if view.bookmarks_req == bm_req {
+                            match bookmarks_res {
+                                Ok(mut list) => {
+                                    list.sort_by(bookmark_compare);
+                                    if let Some(editing_id) = view.bookmark_edit.editing_id {
+                                        if !list.iter().any(|b| b.id == editing_id) {
+                                            view.cancel_bookmark_label_edit(cx);
+                                        }
+                                    }
+                                    view.bookmarks = list;
+                                }
+                                Err(e) => {
+                                    let msg = e.to_string();
+                                    view.push_toast(
+                                        t_fmt(
+                                            view.lang,
+                                            "bookmark.listFailed",
+                                            &[("message", &msg)],
+                                        ),
+                                        ToastKind::Danger,
+                                        cx,
+                                    );
+                                }
+                            }
+                        }
+
+                        if view.live_waits_req == lw_req {
+                            match live_waits_res {
+                                Ok(mut list) => {
+                                    list.sort_by(live_wait_compare);
+                                    view.live_wait_ids =
+                                        list.iter().map(|w| w.video_id.clone()).collect();
+                                    view.live_waits = list;
+                                }
+                                Err(e) => {
+                                    let msg = e.to_string();
+                                    view.push_toast(
+                                        t_fmt(
+                                            view.lang,
+                                            "livewait.listFailed",
+                                            &[("message", &msg)],
+                                        ),
+                                        ToastKind::Danger,
+                                        cx,
+                                    );
+                                }
+                            }
                         }
                     }
                     Err(e) => {

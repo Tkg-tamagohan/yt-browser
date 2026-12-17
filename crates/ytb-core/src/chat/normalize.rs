@@ -2,6 +2,7 @@
 //! 重複除去と NG・ハイライト判定を行う（設計書 §6.3、FR-9・FR-69）。
 
 use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -20,14 +21,14 @@ pub(crate) fn normalize_all(
     matcher: &Matcher,
     video_id: &str,
     actions: &[Value],
-    seen: &HashSet<String>,
-    pending: &mut HashSet<String>,
+    seen: &HashSet<Arc<str>>,
+    pending: &mut HashSet<Arc<str>>,
 ) -> Vec<ChatEvent> {
-    let mut items = Vec::new();
+    let mut items = Vec::with_capacity(actions.len());
     for a in actions {
         iter_action_items(a, None, &mut items);
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(items.len());
     for item in items {
         let Some(mut e) = (match item {
             ActionItem::Item { v, offset_ms } => renderer_to_event(video_id, v, offset_ms),
@@ -37,11 +38,14 @@ pub(crate) fn normalize_all(
         }) else {
             continue;
         };
-        // item_id の無いイベント（一部 renderer）は dedup 対象外にする
-        if !e.item_id.is_empty()
-            && (seen.contains(&e.item_id) || !pending.insert(e.item_id.clone()))
-        {
-            continue;
+        // item_id の無いイベント（一部 renderer）は dedup 対象外にする。
+        // 既処理判定は &str 借用で先に確認し、重複時の不要な複製を避ける。
+        if !e.item_id.is_empty() {
+            let id = e.item_id.as_str();
+            if seen.contains(id) || pending.contains(id) {
+                continue;
+            }
+            pending.insert(Arc::from(id));
         }
         e.ng = is_ng(matcher, &e);
         e.hl = is_hl(matcher, &e);
@@ -51,14 +55,16 @@ pub(crate) fn normalize_all(
 }
 
 /// 処理したバッチの item ID を既処理集合へ確定し、上限を超えたら古い順に捨てる。
+/// `Arc<str>` を `seen` と `order` で共有することで、ID 文字列の二重クローンを避ける。
 pub(crate) fn commit_pending(
-    seen: &mut HashSet<String>,
-    order: &mut VecDeque<String>,
-    pending: &mut HashSet<String>,
+    seen: &mut HashSet<Arc<str>>,
+    order: &mut VecDeque<Arc<str>>,
+    pending: &mut HashSet<Arc<str>>,
 ) {
     for id in pending.drain() {
-        seen.insert(id.clone());
-        order.push_back(id);
+        if seen.insert(Arc::clone(&id)) {
+            order.push_back(id);
+        }
     }
     while order.len() > SEEN_CAP {
         if let Some(old) = order.pop_front() {
@@ -225,22 +231,18 @@ fn message_text(v: Option<&Value>) -> String {
     if let Some(t) = v.get("simpleText").and_then(|s| s.as_str()) {
         return t.to_string();
     }
-    v.get("runs")
-        .and_then(|r| r.as_array())
-        .map(|runs| {
-            runs.iter()
-                .map(|r| {
-                    if let Some(t) = r.get("text").and_then(|t| t.as_str()) {
-                        t.to_string()
-                    } else if let Some(e) = r.get("emoji") {
-                        emoji_text(e)
-                    } else {
-                        String::new()
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    let Some(runs) = v.get("runs").and_then(|r| r.as_array()) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for r in runs {
+        if let Some(t) = r.get("text").and_then(|t| t.as_str()) {
+            out.push_str(t);
+        } else if let Some(e) = r.get("emoji") {
+            out.push_str(emoji_text_str(e));
+        }
+    }
+    out
 }
 
 /// `message_text` の Option 版。
@@ -254,13 +256,13 @@ fn simple_text(v: Option<&Value>) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-/// 絵文字 run の表示文字列。標準絵文字の `emojiId` は絵文字自体なのでそのまま使い、
+/// 絵文字 run の表示文字列（ゼロ確保借用版）。標準絵文字の `emojiId` は絵文字自体なのでそのまま使い、
 /// カスタム絵文字（内部 ID）はアクセシビリティラベルかプレースホルダに落とす。
-fn emoji_text(e: &Value) -> String {
+fn emoji_text_str(e: &Value) -> &str {
     if let Some(id) = e.get("emojiId").and_then(|i| i.as_str()) {
         let looks_like_emoji = id.chars().all(|c| !c.is_ascii_alphanumeric() && c != '/');
         if looks_like_emoji {
-            return id.to_string();
+            return id;
         }
     }
     e.get("image")
@@ -268,8 +270,12 @@ fn emoji_text(e: &Value) -> String {
         .and_then(|a| a.get("accessibilityData"))
         .and_then(|d| d.get("label"))
         .and_then(|l| l.as_str())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| "[絵文字]".to_string())
+        .unwrap_or("[絵文字]")
+}
+
+#[cfg(test)]
+fn emoji_text(e: &Value) -> String {
+    emoji_text_str(e).to_string()
 }
 
 fn now_usec() -> i64 {

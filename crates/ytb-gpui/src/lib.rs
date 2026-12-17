@@ -45,7 +45,23 @@ use crate::theme::{
     SETTING_UI_DENSITY, SETTING_UI_FONT_FAMILY, SETTING_UI_THEME,
 };
 
-/// stderr と日次ローリングファイルへ tracing を初期化する。
+/// `init_tracing` で stderr レイヤーを有効化するかを判定する（GPUI-OPT-03）。
+/// リリース通常起動時は日次ファイルログのみ出力し、デバッグ・計測・明示診断時は stderr も有効化する。
+fn should_enable_stderr_layer_with(
+    is_debug: bool,
+    perf_enabled: bool,
+    yb_log_stderr: Option<&std::ffi::OsStr>,
+    rust_log_present: bool,
+) -> bool {
+    is_debug || perf_enabled || yb_log_stderr == Some(std::ffi::OsStr::new("1")) || rust_log_present
+}
+
+/// Tokio マルチスレッドランタイムのワーカースレッド数を 2〜4 の範囲に収める（GPUI-OPT-01）。
+fn resolve_tokio_worker_threads(available_parallelism: Option<usize>) -> usize {
+    available_parallelism.unwrap_or(2).clamp(2, 4)
+}
+
+/// 条件付き stderr と日次ローリングファイルへ tracing を初期化する。
 fn init_tracing(log_dir: Option<PathBuf>) -> Option<WorkerGuard> {
     let file = log_dir.and_then(|dir| {
         if let Err(e) = std::fs::create_dir_all(&dir) {
@@ -80,9 +96,20 @@ fn init_tracing(log_dir: Option<PathBuf>) -> Option<WorkerGuard> {
             "info"
         })
     });
+    let yb_log_stderr = std::env::var_os("YB_LOG_STDERR");
+    let stderr_layer = if should_enable_stderr_layer_with(
+        cfg!(debug_assertions),
+        util::perf::enabled(),
+        yb_log_stderr.as_deref(),
+        std::env::var_os("RUST_LOG").is_some(),
+    ) {
+        Some(fmt::layer().with_writer(std::io::stderr))
+    } else {
+        None
+    };
     let _ = tracing_subscriber::registry()
         .with(filter)
-        .with(fmt::layer().with_writer(std::io::stderr))
+        .with(stderr_layer)
         .with(file_layer)
         .try_init();
     guard
@@ -167,6 +194,9 @@ pub fn run() {
     let _log_guard = init_tracing(Some(paths.log_dir.clone()));
     util::perf::log_startup_phase("setup_start", setup_start_ms, None);
 
+    // DB 接続と TLS/HTTP クライアント初期化を並列重畳する（GPUI-OPT-01）
+    let http_clients_handle = std::thread::spawn(util::http::HttpClients::new);
+
     let db = match db::Db::connect(&paths.data_dir.join("yt-browser.db")) {
         Ok(db) => db,
         Err(e) => {
@@ -196,7 +226,10 @@ pub fn run() {
     );
 
     // マルチスレッド Tokio ランタイムを構築し、ytb-core のバックグラウンド処理を集約する
+    let worker_threads =
+        resolve_tokio_worker_threads(std::thread::available_parallelism().ok().map(|n| n.get()));
     let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
         .enable_all()
         .thread_name("ytb-gpui-tokio")
         .build()
@@ -209,10 +242,14 @@ pub fn run() {
     };
     let rt_handle = rt.handle().clone();
 
-    let http_clients = match util::http::HttpClients::new() {
-        Ok(c) => c,
-        Err(e) => {
+    let http_clients = match http_clients_handle.join() {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => {
             tracing::error!(error = %e, "HTTP クライアントの初期化に失敗");
+            return;
+        }
+        Err(_) => {
+            tracing::error!("HTTP クライアント初期化スレッドが異常終了しました");
             return;
         }
     };
@@ -301,22 +338,36 @@ pub fn run() {
         })
     };
 
-    let players = Arc::new(mpv::PlayerManager::new(
-        Arc::clone(&event_sink),
-        Arc::clone(&monitor_provider),
-        db.clone(),
-        paths.socket_dir.clone(),
-        ytdlp_resolver.clone(),
-        wheel_lua_path,
-        Some(paths.log_dir.clone()),
-        http_clients.standard.clone(),
-        popup_close_hook,
-        video_start_hook,
-    ));
+    let players = {
+        // `PlayerManager::new` 内の `Handle::try_current()` が `spawn_blocking` で
+        // `prune_mpv_logs` を非同期退避できるよう、生成スコープのみ Tokio コンテキストへ enter する
+        // （終了時の `rt.block_on(players.close_all())` と衝突させないためスコープ限定）。
+        let _rt_enter = rt_handle.enter();
+        Arc::new(mpv::PlayerManager::new(
+            Arc::clone(&event_sink),
+            Arc::clone(&monitor_provider),
+            db.clone(),
+            paths.socket_dir.clone(),
+            ytdlp_resolver.clone(),
+            wheel_lua_path,
+            Some(paths.log_dir.clone()),
+            http_clients.standard.clone(),
+            popup_close_hook,
+            video_start_hook,
+        ))
+    };
 
-    let ng = Arc::new(filter::NgMatcher::new(db.clone(), Arc::clone(&event_sink)));
-    if let Err(e) = ng.refresh() {
-        tracing::warn!(error = %e, "NG フィルタの初期読み込みに失敗");
+    // NG フィルタ構築は完了待機バリア付きで spawn_blocking へ退避する（GPUI-OPT-01）
+    let (ng, ng_init_guard) =
+        filter::NgMatcher::new_for_async_refresh(db.clone(), Arc::clone(&event_sink));
+    {
+        let ng_bg = Arc::clone(&ng);
+        rt_handle.spawn_blocking(move || {
+            let _guard = ng_init_guard;
+            if let Err(e) = ng_bg.refresh() {
+                tracing::warn!(error = %e, "NG フィルタの初期読み込みに失敗");
+            }
+        });
     }
 
     let chat_poller = Arc::new(chat::ChatPoller::new(
@@ -1147,5 +1198,39 @@ mod tests {
                 duration_sec: 45,
             })
         );
+    }
+
+    /// GPUI-OPT-01: Tokio ワーカースレッド数が常に 2〜4 へクランプされること。
+    #[test]
+    fn gpui_opt_01_resolve_tokio_worker_threads_clamps_to_2_4() {
+        assert_eq!(resolve_tokio_worker_threads(None), 2);
+        assert_eq!(resolve_tokio_worker_threads(Some(1)), 2);
+        assert_eq!(resolve_tokio_worker_threads(Some(2)), 2);
+        assert_eq!(resolve_tokio_worker_threads(Some(3)), 3);
+        assert_eq!(resolve_tokio_worker_threads(Some(4)), 4);
+        assert_eq!(resolve_tokio_worker_threads(Some(16)), 4);
+    }
+
+    /// GPUI-OPT-03: `init_tracing` の stderr レイヤー有効化条件が設計仕様どおりであること。
+    #[test]
+    fn gpui_opt_03_stderr_layer_enable_conditions() {
+        use std::ffi::OsStr;
+
+        assert!(!should_enable_stderr_layer_with(false, false, None, false));
+        assert!(!should_enable_stderr_layer_with(
+            false,
+            false,
+            Some(OsStr::new("0")),
+            false
+        ));
+        assert!(should_enable_stderr_layer_with(true, false, None, false));
+        assert!(should_enable_stderr_layer_with(false, true, None, false));
+        assert!(should_enable_stderr_layer_with(
+            false,
+            false,
+            Some(OsStr::new("1")),
+            false
+        ));
+        assert!(should_enable_stderr_layer_with(false, false, None, true));
     }
 }

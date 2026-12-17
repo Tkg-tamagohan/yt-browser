@@ -62,6 +62,19 @@ pub fn compute_16_9_center_crop(src_w: u32, src_h: u32) -> Result<(u32, u32, u32
     }
 }
 
+/// RGBA8 バイト列をインプレースで BGRA8 へ変換する（4 バイト単位で R/B チャンネルを入れ替え）。
+///
+/// 連続スライスを固定長 4 バイトチャンク（`as_chunks_mut::<4>()`）＋ 32-bit レーン演算で走査し、
+/// baseline x86_64 SSE2 を含む環境で LLVM の SIMD 自動ベクトル化を可能にする。
+pub fn swap_rgba_to_bgra_in_place(bytes: &mut [u8]) {
+    let (pixels, _) = bytes.as_chunks_mut::<4>();
+    for px in pixels {
+        let v = u32::from_le_bytes(*px);
+        let swapped = (v & 0xFF00_FF00) | ((v & 0x00FF_0000) >> 16) | ((v & 0x0000_00FF) << 16);
+        *px = swapped.to_le_bytes();
+    }
+}
+
 /// ラスタ形式のサムネイル画像をデコードし、中央 16:9 クロップ・必要時縮小・BGRA 変換を行う。
 pub fn decode_thumbnail_image(img: &Image) -> Result<Arc<RenderImage>, String> {
     let fmt = match img.format() {
@@ -97,9 +110,7 @@ pub fn decode_thumbnail_image(img: &Image) -> Result<Arc<RenderImage>, String> {
         image::imageops::crop_imm(&decoded, x, y, cw, ch).to_image()
     };
     // GPUI の RenderImage は BGRA8 前提のため R と B を入れ替える
-    for px in rgba.pixels_mut() {
-        px.0.swap(0, 2);
-    }
+    swap_rgba_to_bgra_in_place(rgba.as_mut());
     Ok(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
 }
 
@@ -1134,5 +1145,39 @@ mod tests {
         assert!(byte_cache.get("b2").is_some());
         assert!(byte_cache.get("b3").is_some());
         assert_eq!(byte_cache.evicted_gpu.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn swap_rgba_to_bgra_matches_reference_pixels_mut() {
+        // 空・端数バイト境界（末尾の 4 バイト未満は不変）
+        let mut empty: Vec<u8> = Vec::new();
+        swap_rgba_to_bgra_in_place(&mut empty);
+        assert!(empty.is_empty());
+
+        let mut trailing = vec![10, 20, 30, 40, 50, 60, 70];
+        swap_rgba_to_bgra_in_place(&mut trailing);
+        assert_eq!(trailing, vec![30, 20, 10, 40, 50, 60, 70]);
+
+        // 1px・非 SIMD 倍数（17px）・実サムネイル寸法（320x180）で pixels_mut 参照実装と完全一致する
+        for (w, h) in [
+            (1u32, 1u32),
+            (17, 1),
+            (THUMB_TARGET_WIDTH, THUMB_TARGET_HEIGHT),
+        ] {
+            let len = (w * h * 4) as usize;
+            let raw: Vec<u8> = (0..len)
+                .map(|i| ((i.wrapping_mul(37).wrapping_add(13)) & 0xFF) as u8)
+                .collect();
+
+            let mut expected = image::RgbaImage::from_raw(w, h, raw.clone()).expect("rgba buf");
+            for px in expected.pixels_mut() {
+                px.0.swap(0, 2);
+            }
+
+            let mut actual = image::RgbaImage::from_raw(w, h, raw).expect("rgba buf");
+            swap_rgba_to_bgra_in_place(actual.as_mut());
+
+            assert_eq!(actual.as_raw(), expected.as_raw(), "mismatch for {w}x{h}");
+        }
     }
 }

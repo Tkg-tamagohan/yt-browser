@@ -1,7 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 use ffmpeg::format::Pixel;
 use ffmpeg::util::frame::video::Video;
@@ -389,6 +388,9 @@ pub(super) fn run_video_decoder(
                         shared
                             .queue_capacity_frames
                             .store(cpu_video_queue_capacity(shared.params()), Ordering::Release);
+                        {
+                            let _queue_barrier = shared.queue.lock().expect("video queue poisoned");
+                        }
                         shared.wake_queue_waiters();
                     }
                     let sanitized_error =
@@ -468,6 +470,9 @@ pub(super) fn run_video_decoder(
                     shared
                         .queue_capacity_frames
                         .store(cpu_video_queue_capacity(shared.params()), Ordering::Release);
+                    {
+                        let _queue_barrier = shared.queue.lock().expect("video queue poisoned");
+                    }
                     shared.wake_queue_waiters();
                     tracing::warn!(
                         error = %sanitized_error,
@@ -1050,10 +1055,9 @@ fn wait_for_queue_space(shared: &Arc<VideoPlaybackShared>, cancel: &Arc<AtomicBo
         if queue.frames.len() < shared.queue_capacity_frames() {
             return true;
         }
-        let (next_guard, _) = shared
+        queue = shared
             .queue_space_available
-            .wait_timeout(queue, Duration::from_millis(50))
+            .wait(queue)
             .expect("video queue poisoned");
-        queue = next_guard;
     }
 }

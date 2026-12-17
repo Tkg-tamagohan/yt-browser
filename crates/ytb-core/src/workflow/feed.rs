@@ -3,6 +3,7 @@
 //!
 //! `subscribe_channel`・`playing_channel` は既存 `workflow::channel` を継続利用する。
 
+pub use crate::db::FeedEnterSnapshot;
 use crate::db::{Db, NewVideo, FEED_LIST_LIMIT};
 use crate::feed::{feed_show_shorts_enabled, FeedPoller, SETTING_FEED_SHOW_SHORTS};
 use crate::filter::NgMatcher;
@@ -77,27 +78,65 @@ pub async fn category_reorder(category_ids: &[i64], db: &Db) -> Result<(), Workf
 }
 
 /// `list_feed`。`feed.show_shorts` の解釈・`NgMatcher` の NG 除外・`FEED_LIST_LIMIT` を適用して返す。
+/// UI 向け経路（`feed_list_filtered_for_ui`）を使い、`video_desc` NG ルールがあるときのみ
+/// 説明文をゼロコピー借用で評価して `FeedItem.description = None` で返却する（CORE-OPT-01）。
 pub async fn list_feed(
     filter: FeedFilter,
     db: &Db,
     ng: &NgMatcher,
 ) -> Result<Vec<FeedItem>, WorkflowError> {
     let matcher = ng.get();
+    let need_desc = matcher.has_video_desc_rules();
     run_db(db, move |db| {
         // feed.show_shorts が off のとき「すべて」「video」選択は short を除く。
         // kind で short を明示した選択は設定に関わらず表示する。
         let show_shorts = feed_show_shorts_enabled(db.setting_get(SETTING_FEED_SHOW_SHORTS)?)
             || filter.kind.as_deref() == Some("short");
-        Ok(
-            db.feed_list_filtered(&filter, show_shorts, FEED_LIST_LIMIT, |i| {
+        Ok(db.feed_list_filtered_for_ui(
+            &filter,
+            show_shorts,
+            FEED_LIST_LIMIT,
+            need_desc,
+            |i, desc| {
                 !matcher.is_video_ng(
                     &i.title,
                     i.channel_title.as_deref(),
                     Some(&i.channel_id),
-                    i.description.as_deref(),
+                    desc,
                 )
-            })?,
-        )
+            },
+        )?)
+    })
+    .await
+}
+
+/// `/feed` 画面遷移時にフィード一覧・チャンネル/カテゴリメタ・ビデオ操作状態（お気に入り・
+/// プレイリスト・あとで見る）を単一 WAL スナップショット（`with_read_tx`）で一括取得する
+/// （CORE-OPT-02・GPUI-OPT-07）。
+pub async fn feed_enter_snapshot(
+    filter: FeedFilter,
+    db: &Db,
+    ng: &NgMatcher,
+) -> Result<FeedEnterSnapshot, WorkflowError> {
+    let matcher = ng.get();
+    let need_desc = matcher.has_video_desc_rules();
+    run_db(db, move |db| {
+        let show_shorts = feed_show_shorts_enabled(db.setting_get(SETTING_FEED_SHOW_SHORTS)?)
+            || filter.kind.as_deref() == Some("short");
+        Ok(db.feed_enter_snapshot(
+            &filter,
+            show_shorts,
+            FEED_LIST_LIMIT,
+            need_desc,
+            |i, desc| {
+                !matcher.is_video_ng(
+                    &i.title,
+                    i.channel_title.as_deref(),
+                    Some(&i.channel_id),
+                    desc,
+                )
+            },
+        )?)
     })
     .await
 }
@@ -853,5 +892,89 @@ mod tests {
             "unexpected call line: {}",
             lines[0]
         );
+    }
+
+    #[tokio::test]
+    async fn wfd_07_feed_enter_snapshot_and_ui_desc_zero_copy_filter() {
+        let db = Db::connect_in_memory().unwrap();
+        let events = Arc::new(CapturingEvents::new());
+        let ng = NgMatcher::new(db.clone(), events as Arc<dyn EventSink>);
+
+        let cat = db.category_create("技術").unwrap();
+        let ch_id = "UCSnapChannel00000000001";
+        seed_channel_with_videos(
+            &db,
+            ch_id,
+            "スナップショットCH",
+            &[
+                NewVideo {
+                    video_id: "snapVid0001",
+                    channel_id: ch_id,
+                    channel_title: "スナップショットCH",
+                    title: "通常動画",
+                    thumbnail_url: None,
+                    published_at: Some("2025-05-02T00:00:00Z"),
+                    kind: "video",
+                },
+                NewVideo {
+                    video_id: "snapVid0002",
+                    channel_id: ch_id,
+                    channel_title: "スナップショットCH",
+                    title: "スポンサー動画",
+                    thumbnail_url: None,
+                    published_at: Some("2025-05-01T00:00:00Z"),
+                    kind: "video",
+                },
+            ],
+        );
+        db.channel_set_category(ch_id, Some(cat.id)).unwrap();
+        db.videos_set_description("snapVid0001", "普通の説明文")
+            .unwrap();
+        db.videos_set_description("snapVid0002", "PR 提供あり")
+            .unwrap();
+
+        let vref = crate::model::VideoRef {
+            video_id: "snapVid0001".to_string(),
+            title: "通常動画".to_string(),
+            channel_id: Some(ch_id.to_string()),
+            channel_title: Some("スナップショットCH".to_string()),
+            thumbnail_url: None,
+        };
+        db.favorite_add(&vref).unwrap();
+        db.watch_later_add(&vref).unwrap();
+        let pl = db.playlist_create("あとで再生").unwrap();
+        db.playlist_add(pl.id, &vref).unwrap();
+
+        // 1. video_desc NG ルールなし: need_desc == false 経路で全件返り description は None
+        ng.refresh().unwrap();
+        let snap1 = feed_enter_snapshot(FeedFilter::default(), &db, &ng)
+            .await
+            .unwrap();
+        assert_eq!(snap1.items.len(), 2);
+        assert!(snap1.items.iter().all(|it| it.description.is_none()));
+        assert_eq!(snap1.channels.len(), 1);
+        assert_eq!(snap1.channels[0].category_id, Some(cat.id));
+        assert_eq!(snap1.categories.len(), 1);
+        assert_eq!(snap1.categories[0].name, "技術");
+        assert!(snap1.fav_ids.contains("snapVid0001"));
+        assert!(snap1.watch_later_ids.contains("snapVid0001"));
+        assert_eq!(snap1.playlists.len(), 1);
+        assert_eq!(snap1.playlists[0].item_count, 1);
+
+        // 2. video_desc NG ルールあり: need_desc == true 借用評価で除外されつつ description は None
+        db.filter_add("video_desc", "literal", "提供あり").unwrap();
+        ng.refresh().unwrap();
+        let snap2 = feed_enter_snapshot(FeedFilter::default(), &db, &ng)
+            .await
+            .unwrap();
+        assert_eq!(snap2.items.len(), 1);
+        assert_eq!(snap2.items[0].video_id, "snapVid0001");
+        assert!(snap2.items[0].description.is_none());
+
+        // list_feed も同じ UI 向け経路で一貫動作すること
+        let items = list_feed(FeedFilter::default(), &db, &ng).await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].video_id, "snapVid0001");
+        assert!(items[0].description.is_none());
     }
 }

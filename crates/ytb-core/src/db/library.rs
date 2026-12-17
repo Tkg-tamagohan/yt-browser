@@ -135,7 +135,7 @@ impl Db {
         conn: &Connection,
         video_id: &str,
     ) -> Result<Option<FavoriteEntry>, DbError> {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT f.video_id, v.title, NULLIF(v.channel_id, ''), v.channel_title,
                     v.thumbnail_url, f.added_at
              FROM favorites f JOIN videos v ON v.video_id = f.video_id
@@ -158,7 +158,7 @@ impl Db {
     /// お気に入り一覧。追加が新しい順。
     pub fn favorite_list(&self) -> Result<Vec<FavoriteEntry>, DbError> {
         self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT f.video_id, v.title, NULLIF(v.channel_id, ''), v.channel_title,
                         v.thumbnail_url, f.added_at
                  FROM favorites f JOIN videos v ON v.video_id = f.video_id
@@ -180,30 +180,44 @@ impl Db {
         })
     }
 
+    pub(super) fn favorite_video_ids_conn(conn: &Connection) -> Result<HashSet<String>, DbError> {
+        let mut stmt = conn.prepare_cached(
+            "SELECT f.video_id FROM favorites f JOIN videos v ON v.video_id = f.video_id",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = HashSet::new();
+        while let Some(row) = rows.next()? {
+            out.insert(row.get::<_, String>(0)?);
+        }
+        Ok(out)
+    }
+
+    pub(super) fn playlist_list_conn(conn: &Connection) -> Result<Vec<Playlist>, DbError> {
+        let mut stmt = conn.prepare_cached(
+            "SELECT p.id, p.name, p.sort_order, COUNT(i.video_id) AS item_count,
+                    p.source_list_id, p.synced_at
+             FROM playlists p LEFT JOIN playlist_items i ON i.playlist_id = p.id
+             GROUP BY p.id
+             ORDER BY p.sort_order, p.id",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(Playlist {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                sort_order: row.get(2)?,
+                item_count: row.get(3)?,
+                source_list_id: row.get(4)?,
+                synced_at: row.get(5)?,
+            });
+        }
+        Ok(out)
+    }
+
     /// プレイリスト一覧。`item_count` は LEFT JOIN の件数集計。
     pub fn playlist_list(&self) -> Result<Vec<Playlist>, DbError> {
-        self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT p.id, p.name, p.sort_order, COUNT(i.video_id) AS item_count,
-                        p.source_list_id, p.synced_at
-                 FROM playlists p LEFT JOIN playlist_items i ON i.playlist_id = p.id
-                 GROUP BY p.id
-                 ORDER BY p.sort_order, p.id",
-            )?;
-            let mut rows = stmt.query([])?;
-            let mut out = Vec::new();
-            while let Some(row) = rows.next()? {
-                out.push(Playlist {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    sort_order: row.get(2)?,
-                    item_count: row.get(3)?,
-                    source_list_id: row.get(4)?,
-                    synced_at: row.get(5)?,
-                });
-            }
-            Ok(out)
-        })
+        self.with_read_conn(Self::playlist_list_conn)
     }
 
     /// プレイリスト 1 件取得（FR-101、テスト検証用）。存在しない場合は `None`。
@@ -224,7 +238,7 @@ impl Db {
     }
 
     fn playlist_get_conn(conn: &Connection, playlist_id: i64) -> Result<Option<Playlist>, DbError> {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT p.id, p.name, p.sort_order, COUNT(i.video_id) AS item_count,
                     p.source_list_id, p.synced_at
              FROM playlists p LEFT JOIN playlist_items i ON i.playlist_id = p.id
@@ -344,7 +358,7 @@ impl Db {
         let tx = conn.transaction()?;
         let mut current: Vec<i64> = Vec::new();
         {
-            let mut stmt = tx.prepare("SELECT id FROM playlists")?;
+            let mut stmt = tx.prepare_cached("SELECT id FROM playlists")?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 current.push(row.get(0)?);
@@ -417,7 +431,7 @@ impl Db {
         limit: Option<u32>,
     ) -> Result<Vec<PlaylistEntry>, DbError> {
         self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT i.position, i.video_id, v.title, NULLIF(v.channel_id, ''),
                         v.channel_title, v.thumbnail_url, v.published_at
                  FROM playlist_items i JOIN videos v ON v.video_id = i.video_id
@@ -610,7 +624,7 @@ impl Db {
         }
         let mut current: Vec<String> = Vec::new();
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT video_id FROM playlist_items WHERE playlist_id = ?1 ORDER BY position",
             )?;
             let mut rows = stmt.query([playlist_id])?;
@@ -655,7 +669,7 @@ impl Db {
         }
         let mut current: Vec<String> = Vec::new();
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT video_id FROM playlist_items WHERE playlist_id = ?1 ORDER BY position",
             )?;
             let mut rows = stmt.query([playlist_id])?;
@@ -771,7 +785,7 @@ impl Db {
         playlist_id: i64,
         video_id: &str,
     ) -> Result<Option<PlaylistEntry>, DbError> {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT i.position, i.video_id, v.title, NULLIF(v.channel_id, ''),
                     v.channel_title, v.thumbnail_url, v.published_at
              FROM playlist_items i JOIN videos v ON v.video_id = i.video_id
@@ -819,7 +833,7 @@ impl Db {
     /// 動画メタは `videos` 台帳から JOIN で取る（favorites と同じ規則）。
     pub fn watch_later_list(&self) -> Result<Vec<WatchLaterEntry>, DbError> {
         self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT w.video_id, v.title, NULLIF(v.channel_id, ''), v.channel_title,
                         v.thumbnail_url, w.added_at
                  FROM watch_later w JOIN videos v ON v.video_id = w.video_id
@@ -839,6 +853,20 @@ impl Db {
             }
             Ok(out)
         })
+    }
+
+    pub(super) fn watch_later_video_ids_conn(
+        conn: &Connection,
+    ) -> Result<HashSet<String>, DbError> {
+        let mut stmt = conn.prepare_cached(
+            "SELECT w.video_id FROM watch_later w JOIN videos v ON v.video_id = w.video_id",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = HashSet::new();
+        while let Some(row) = rows.next()? {
+            out.insert(row.get::<_, String>(0)?);
+        }
+        Ok(out)
     }
 
     /// ライブラリ横断検索（FR-60、仕様決定 CK）。
@@ -868,7 +896,7 @@ impl Db {
                 // 履歴は自身の列に加えて videos 台帳のメタでも照合する
                 // （履歴行の channel 列が未入力でも台帳にあれば拾う。
                 // 照合は title・channel_title の部分一致で FR-61 と同じ規則）
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT w.video_id,
                             COALESCE(NULLIF(w.title, ''), v.title, ''),
                             COALESCE(NULLIF(w.channel_id, ''), NULLIF(v.channel_id, '')),
@@ -887,24 +915,37 @@ impl Db {
                     merge_search_hit(&mut items, &mut index, LibrarySource::History, row)?;
                 }
             }
-            for (source, table, order) in [
-                (LibrarySource::Favorites, "favorites", "added_at DESC"),
+            for (source, sql) in [
                 (
-                    LibrarySource::Playlists,
-                    "playlist_items",
-                    "playlist_id, position",
-                ),
-                (LibrarySource::WatchLater, "watch_later", "added_at DESC"),
-            ] {
-                // 動画メタは videos 台帳から JOIN で取る（一覧取得と同じ規則）
-                let mut stmt = conn.prepare(&format!(
+                    LibrarySource::Favorites,
                     "SELECT i.video_id, v.title, NULLIF(v.channel_id, ''),
                             v.channel_title, v.thumbnail_url
-                     FROM {table} i JOIN videos v ON v.video_id = i.video_id
+                     FROM favorites i JOIN videos v ON v.video_id = i.video_id
                      WHERE v.title LIKE ?1 ESCAPE '\\'
                         OR v.channel_title LIKE ?1 ESCAPE '\\'
-                     ORDER BY i.{order}"
-                ))?;
+                     ORDER BY i.added_at DESC",
+                ),
+                (
+                    LibrarySource::Playlists,
+                    "SELECT i.video_id, v.title, NULLIF(v.channel_id, ''),
+                            v.channel_title, v.thumbnail_url
+                     FROM playlist_items i JOIN videos v ON v.video_id = i.video_id
+                     WHERE v.title LIKE ?1 ESCAPE '\\'
+                        OR v.channel_title LIKE ?1 ESCAPE '\\'
+                     ORDER BY i.playlist_id, i.position",
+                ),
+                (
+                    LibrarySource::WatchLater,
+                    "SELECT i.video_id, v.title, NULLIF(v.channel_id, ''),
+                            v.channel_title, v.thumbnail_url
+                     FROM watch_later i JOIN videos v ON v.video_id = i.video_id
+                     WHERE v.title LIKE ?1 ESCAPE '\\'
+                        OR v.channel_title LIKE ?1 ESCAPE '\\'
+                     ORDER BY i.added_at DESC",
+                ),
+            ] {
+                // 動画メタは videos 台帳から JOIN で取る（一覧取得と同じ規則）
+                let mut stmt = conn.prepare_cached(sql)?;
                 let mut rows = stmt.query([&pattern])?;
                 while let Some(row) = rows.next()? {
                     merge_search_hit(&mut items, &mut index, source, row)?;

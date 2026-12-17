@@ -665,7 +665,8 @@ impl StreamingAudioDecodeHandle {
     }
 
     fn prepare_seek_buffers(&self) {
-        self.output_blocked.store(true, Ordering::Release);
+        self.output_blocked.store(true, Ordering::SeqCst);
+        self.buffer.wake_waiters();
         self.buffer.clear();
     }
 
@@ -720,7 +721,7 @@ impl StreamingAudioDecodeHandle {
     /// ブロッキング `join()` を行わずにデコード・デマクサへ停止シグナルだけを送出する。
     pub fn request_stop(&self) {
         self.stopped.store(true, Ordering::Release);
-        self.output_blocked.store(true, Ordering::Release);
+        self.output_blocked.store(true, Ordering::SeqCst);
         self.buffer.close();
         if let Some(task) = self
             .task
@@ -728,7 +729,7 @@ impl StreamingAudioDecodeHandle {
             .expect("audio decode task poisoned")
             .as_ref()
         {
-            task.cancel.store(true, Ordering::Release);
+            task.cancel.store(true, Ordering::SeqCst);
         }
         self.packet_stream.close();
         self.buffer.wake_waiters();
@@ -738,7 +739,7 @@ impl StreamingAudioDecodeHandle {
     pub fn stop(&self) {
         let _operation = self.operation.lock().expect("audio operation poisoned");
         self.stopped.store(true, Ordering::Release);
-        self.output_blocked.store(true, Ordering::Release);
+        self.output_blocked.store(true, Ordering::SeqCst);
         self.buffer.close();
         self.stop_task();
         self.buffer.wake_waiters();
@@ -776,7 +777,7 @@ impl StreamingAudioDecodeHandle {
     fn stop_task(&self) {
         let task = self.task.lock().expect("audio decode task poisoned").take();
         if let Some(task) = task {
-            task.cancel.store(true, Ordering::Release);
+            task.cancel.store(true, Ordering::SeqCst);
             self.packet_stream.close();
             self.buffer.wake_waiters();
             join_streaming_decode_task(task);
