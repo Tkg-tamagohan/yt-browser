@@ -148,6 +148,7 @@ impl ControlBarOverlayCache {
             return None;
         }
         if self.last_key.as_ref() == Some(&key) && !self.rgba.is_empty() {
+            crate::model::perf_stages::record_overlay_cache_hit();
             return Some(RenderedOverlay {
                 width: self.width,
                 height: self.height,
@@ -155,11 +156,13 @@ impl ControlBarOverlayCache {
                 revision: self.revision,
             });
         }
+        let raster_started = crate::model::perf_stages::start();
         let width = key.surface_width;
         let height = key.bar_height_px;
         let byte_len = width as usize * height as usize * 4;
         self.rgba.resize(byte_len, 0);
         rasterize_control_bar(&mut self.rgba, &key);
+        crate::model::perf_stages::record_overlay_raster(raster_started);
         self.width = width;
         self.height = height;
         self.revision = self.revision.wrapping_add(1).max(1);

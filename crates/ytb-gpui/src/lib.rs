@@ -1026,6 +1026,8 @@ fn spawn_isolated_perf_scenario(
                         }
                     }
                 }
+                // `_kill_perf_tree` 前に全ワーカーへ正常終了（quit IPC）を送り、`YB_PERF_PLAYER_STAGES=1` 等の終了時フラッシュを通過させる
+                players.close_all().await;
                 util::perf::log_startup_phase(
                     "multi_play_done",
                     util::perf::elapsed_ms(),

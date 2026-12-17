@@ -27,6 +27,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
 from _bench.process_sampler import (  # noqa: E402, F401
+    PdhVramSampler,
     _bootstrap_db,
     _kill_perf_tree,
     _launch_perf_app,
@@ -35,8 +36,10 @@ from _bench.process_sampler import (  # noqa: E402, F401
     _wait_for_perf_event,
     minimize_process_windows,
     parse_linux_smaps_rollup_pss_bytes,
+    parse_pdh_vram_instance_pid,
     parse_windows_memory_json,
     sample_process_tree_snapshot,
+    sample_process_tree_vram_windows_pdh,
     sample_tree_memory,
     sample_tree_memory_linux,
     sample_tree_memory_windows,
@@ -54,6 +57,8 @@ from _bench.report import (  # noqa: E402, F401
 )
 from _bench.runners import (  # noqa: E402, F401
     DEFAULT_M2_CHANNELS,
+    M1_LIMIT_BYTES,
+    M1_LIMIT_MIB,
     _aggregate_m4_runs,
     _aggregate_multi_play_runs,
     _aggregate_queue_switch_runs,
@@ -74,6 +79,7 @@ from _bench.runners import (  # noqa: E402, F401
     measure_m7,
     measure_multi_play,
     measure_queue_switch,
+    parse_llvm_objdump_sections,
 )
 from _bench.seed_and_proxy import (  # noqa: E402, F401
     QUALITY_PRESET_FORMATS,
@@ -130,8 +136,8 @@ def main() -> int:
     parser.add_argument(
         "--backend",
         choices=VALID_BACKENDS,
-        default="mpv",
-        help="再生バックエンド指定（mpv | ytb-player | both。既定: mpv）",
+        default="ytb-player",
+        help="再生バックエンド指定（mpv | ytb-player | both。既定: ytb-player）",
     )
     parser.add_argument("--ytb-player-path", default=None, help="ytb-player 実行ファイルの明示パス")
     parser.add_argument("--ffmpeg-bin", default=None, help="FFmpeg 共有 DLL の bin ディレクトリ")
@@ -192,8 +198,17 @@ def main() -> int:
 
     if "m1" in selected:
         report["metrics"]["m1"] = measure_m1(
-            binary, skip_build=args.skip_build, target=args.target
+            binary,
+            skip_build=args.skip_build,
+            target=args.target,
+            ytb_player_path=ytb_player_path,
         )
+        # クリーンビルド直後に生成された ytb-player を後続指標（M4 / M5 / phase4b）へ引き継ぐ
+        if ytb_player_path is None:
+            ytb_player_path = resolve_ytb_player_binary(args.ytb_player_path, app_binary=binary)
+            report["meta"]["ytb_player_path"] = (
+                str(ytb_player_path) if ytb_player_path else None
+            )
     if "m2" in selected:
         report["metrics"]["m2"] = measure_m2(
             binary=binary, runs=args.m2_runs, mock=args.m2_mock

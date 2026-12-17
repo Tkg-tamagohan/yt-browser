@@ -1203,6 +1203,7 @@ impl ShellView {
                             m6.completed_runs += 1;
                             m6.pending_next_frame = false;
                             if m6.completed_runs >= m6.total_runs {
+                                view.flush_ui_frame_perf("m6_done");
                                 ytb_core::util::perf::log_startup_phase(
                                     "m6_done",
                                     ytb_core::util::perf::elapsed_ms(),

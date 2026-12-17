@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import socketserver
 import subprocess
@@ -16,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from .process_sampler import (
+    PdhVramSampler,
     _bootstrap_db,
     _kill_perf_tree,
     _launch_perf_app,
@@ -71,21 +73,83 @@ DEFAULT_M2_CHANNELS: list[str] = [
 ]
 
 
-def measure_m1(binary: Path, skip_build: bool = False, target: str = "gpui") -> dict[str, Any]:
-    """M1: release ビルド後の strip 済みバイナリ容量と `cargo bloat --release -n 30`。"""
+M1_LIMIT_MIB = 20.0
+M1_LIMIT_BYTES = int(M1_LIMIT_MIB * 1024 * 1024)
+_OBJDUMP_SECTION_RE = re.compile(
+    r"^\s*\d+\s+(\S+)\s+([0-9a-fA-F]+)\s+[0-9a-fA-F]+\s+(.+?)\s*$"
+)
+
+
+def parse_llvm_objdump_sections(text: str) -> list[dict[str, Any]]:
+    """`llvm-objdump -h` のセクション一覧出力からサイズ降順の内訳を抽出する。"""
+    sections: list[dict[str, Any]] = []
+    for line in text.splitlines():
+        m = _OBJDUMP_SECTION_RE.match(line)
+        if not m:
+            continue
+        name = m.group(1)
+        size_bytes = int(m.group(2), 16)
+        sec_type = m.group(3).strip()
+        sections.append(
+            {
+                "name": name,
+                "size_bytes": size_bytes,
+                "size_kib": round(size_bytes / 1024.0, 2),
+                "type": sec_type,
+            }
+        )
+    sections.sort(key=lambda s: s["size_bytes"], reverse=True)
+    return sections
+
+
+def measure_m1(
+    binary: Path,
+    skip_build: bool = False,
+    target: str = "gpui",
+    ytb_player_path: Path | None = None,
+) -> dict[str, Any]:
+    """M1: release ビルド後の strip 済みバイナリ容量（<= 20 MiB 自動判定）、`ytb-player` 容量、およびセクション内訳。"""
     del target
     if not skip_build:
+        build_env = os.environ.copy()
+        if os.name == "nt" and not build_env.get("FFMPEG_DIR"):
+            cached_ff = ROOT / ".ffmpeg-cache" / "windows" / "ffmpeg"
+            if cached_ff.is_dir():
+                build_env["FFMPEG_DIR"] = str(cached_ff)
         subprocess.run(
             ["cargo", "build", "--release", "--locked", "-p", "ytb-gpui", "--bin", "yt-browser"],
             cwd=str(ROOT),
+            env=build_env,
+            check=True,
+        )
+        subprocess.run(
+            ["cargo", "build", "--release", "--locked", "-p", "ytb-player", "--bin", "ytb-player"],
+            cwd=str(ROOT),
+            env=build_env,
             check=True,
         )
     if not binary.exists():
         return {"status": "error", "error": f"リリースバイナリが見つからない: {binary}"}
 
     size_bytes = binary.stat().st_size
+    size_mib = round(size_bytes / (1024 * 1024), 3)
+    passed = size_bytes <= M1_LIMIT_BYTES
+    verdict = "PASS" if passed else "FAIL"
+
+    player_exe = "ytb-player.exe" if os.name == "nt" else "ytb-player"
+    resolved_player = ytb_player_path or (binary.parent / player_exe)
+    player_size_bytes: int | None = None
+    player_size_mib: float | None = None
+    player_bin_str: str | None = None
+    if resolved_player.exists():
+        player_size_bytes = resolved_player.stat().st_size
+        player_size_mib = round(player_size_bytes / (1024 * 1024), 3)
+        player_bin_str = str(resolved_player)
+
     bloat_output: str | None = None
     bloat_note: str | None = None
+    pe_sections: list[dict[str, Any]] | None = None
+    objdump_output: str | None = None
     if shutil.which("cargo-bloat") is not None:
         bloat_cmd = ["cargo", "bloat", "--release", "-p", "ytb-gpui", "--bin", "yt-browser", "-n", "30"]
         res = subprocess.run(
@@ -98,15 +162,42 @@ def measure_m1(binary: Path, skip_build: bool = False, target: str = "gpui") -> 
             bloat_output = res.stdout.strip()
         else:
             bloat_note = f"cargo bloat 実行失敗 (code={res.returncode}): {res.stderr.strip()[:200]}"
+    elif shutil.which("llvm-objdump") is not None:
+        res = subprocess.run(
+            ["llvm-objdump", "-h", str(binary)],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode == 0:
+            objdump_output = res.stdout.strip()
+            pe_sections = parse_llvm_objdump_sections(objdump_output)
+            bloat_note = "cargo-bloat 未導入（llvm-objdump -h セクション内訳へフォールバック）"
+        else:
+            bloat_note = f"llvm-objdump 実行失敗 (code={res.returncode}): {res.stderr.strip()[:200]}"
     else:
-        bloat_note = "cargo-bloat 未導入（`cargo install cargo-bloat` で有効化可能）"
+        bloat_note = "cargo-bloat / llvm-objdump 未導入（セクション内訳取得スキップ）"
 
+    total_bytes = size_bytes + (player_size_bytes or 0)
     return {
         "status": "ok",
         "binary_path": str(binary),
         "size_bytes": size_bytes,
-        "size_mib": round(size_bytes / (1024 * 1024), 3),
+        "size_mib": size_mib,
+        "limit_bytes": M1_LIMIT_BYTES,
+        "limit_mib": M1_LIMIT_MIB,
+        "passed": passed,
+        "verdict": verdict,
+        "ytb_player_binary_path": player_bin_str,
+        "ytb_player_size_bytes": player_size_bytes,
+        "ytb_player_size_mib": player_size_mib,
+        "total_binaries_size_bytes": total_bytes if player_size_bytes is not None else None,
+        "total_binaries_size_mib": (
+            round(total_bytes / (1024 * 1024), 3) if player_size_bytes is not None else None
+        ),
         "cargo_bloat_top30": bloat_output,
+        "pe_sections": pe_sections,
+        "objdump_sections_output": objdump_output,
         "cargo_bloat_note": bloat_note,
     }
 
@@ -526,7 +617,7 @@ def measure_m4(
     video_id: str | None,
     runs: int = 5,
     timeout_sec: float = 45.0,
-    backend: str = "mpv",
+    backend: str = "ytb-player",
     hwdec: str | None = None,
     quality_preset: str | None = None,
     ytb_player_path: Path | None = None,
@@ -576,7 +667,7 @@ def measure_m5(
     binary: Path,
     warmup_sec: float = 120.0,
     window_sec: float = 300.0,
-    backend: str = "mpv",
+    backend: str = "ytb-player",
     hwdec: str | None = None,
     quality_preset: str | None = None,
     ytb_player_path: Path | None = None,
@@ -640,7 +731,7 @@ def measure_m5_paused(
     warmup_sec: float = 60.0,
     window_sec: float = 180.0,
     timeout_sec: float = 90.0,
-    backend: str = "mpv",
+    backend: str = "ytb-player",
     hwdec: str | None = None,
     quality_preset: str | None = None,
     ytb_player_path: Path | None = None,
@@ -828,7 +919,7 @@ def measure_queue_switch(
     video_pair: tuple[str, str] | None,
     runs: int = 5,
     timeout_sec: float = 90.0,
-    backend: str = "mpv",
+    backend: str = "ytb-player",
     hwdec: str | None = None,
     quality_preset: str | None = None,
     ytb_player_path: Path | None = None,
@@ -913,24 +1004,25 @@ def _run_multi_play_trial(
         samples: list[dict[str, Any]] = []
         done_deadline = time.monotonic() + duration_sec + 30.0
         done_reached = False
-        while time.monotonic() < done_deadline:
-            if proc.poll() is not None:
-                break
-            samples.append(sample_process_tree_snapshot(proc.pid))
-            if log_file.exists():
-                cur_records = parse_perf_jsonl(log_file.read_text(encoding="utf-8", errors="ignore"))
-                if any(
-                    r.get("event") == "startup"
-                    and (r.get("data") or {}).get("phase") in ("multi_play_done", "multi_play_error")
-                    for r in cur_records
-                ):
-                    done_reached = any(
-                        r.get("event") == "startup"
-                        and (r.get("data") or {}).get("phase") == "multi_play_done"
-                        for r in cur_records
-                    )
+        with PdhVramSampler(min_interval_sec=5.0) as vram_sampler:
+            while time.monotonic() < done_deadline:
+                if proc.poll() is not None:
                     break
-            time.sleep(1.0)
+                samples.append(sample_process_tree_snapshot(proc.pid, vram_sampler=vram_sampler))
+                if log_file.exists():
+                    cur_records = parse_perf_jsonl(log_file.read_text(encoding="utf-8", errors="ignore"))
+                    if any(
+                        r.get("event") == "startup"
+                        and (r.get("data") or {}).get("phase") in ("multi_play_done", "multi_play_error")
+                        for r in cur_records
+                    ):
+                        done_reached = any(
+                            r.get("event") == "startup"
+                            and (r.get("data") or {}).get("phase") == "multi_play_done"
+                            for r in cur_records
+                        )
+                        break
+                time.sleep(1.0)
 
         all_records = (
             parse_perf_jsonl(log_file.read_text(encoding="utf-8", errors="ignore"))
@@ -1010,11 +1102,17 @@ def _aggregate_multi_play_runs(
         "median_system_cpu_pct": median_or_none(_vals("tree", "median_system_cpu_pct")),
         "median_core_cpu_pct": median_or_none(_vals("tree", "median_core_cpu_pct")),
         "median_working_set_mib": median_or_none(_vals("tree", "median_working_set_mib")),
+        "window_max_working_set_mib": median_or_none(_vals("tree", "window_max_working_set_mib")),
+        "peak_working_set_mib": median_or_none(_vals("tree", "peak_working_set_mib")),
         "median_root_working_set_mib": median_or_none(_vals("tree", "median_root_working_set_mib")),
         "median_child_working_set_mib": median_or_none(_vals("tree", "median_child_working_set_mib")),
         "median_private_mib": median_or_none(_vals("tree", "median_private_mib")),
+        "window_max_private_mib": median_or_none(_vals("tree", "window_max_private_mib")),
+        "peak_pagefile_mib": median_or_none(_vals("tree", "peak_pagefile_mib")),
         "median_root_private_mib": median_or_none(_vals("tree", "median_root_private_mib")),
         "median_child_private_mib": median_or_none(_vals("tree", "median_child_private_mib")),
+        "median_vram_dedicated_mib": median_or_none(_vals("tree", "median_vram_dedicated_mib")),
+        "max_vram_dedicated_mib": median_or_none(_vals("tree", "max_vram_dedicated_mib")),
         "overall_drop_rate_pct": median_or_none(_vals("drops", "overall_drop_rate_pct")),
         "max_window_drop_rate_pct": median_or_none(_vals("drops", "max_window_drop_rate_pct")),
     }
@@ -1026,7 +1124,7 @@ def measure_multi_play(
     duration_sec: float = 30.0,
     runs: int = 1,
     ready_timeout_sec: float = 120.0,
-    backend: str = "mpv",
+    backend: str = "ytb-player",
     hwdec: str | None = None,
     quality_preset: str | None = None,
     ytb_player_path: Path | None = None,
@@ -1308,8 +1406,20 @@ def measure_m7(
     if os.name == "nt":
         ws_vals = [float(r["working_set_bytes"]) for r in per_run]
         priv_vals = [float(r["private_bytes"]) for r in per_run]
+        peak_ws_vals = [
+            float(r["peak_working_set_bytes"])
+            for r in per_run
+            if r.get("peak_working_set_bytes") is not None
+        ]
+        peak_pf_vals = [
+            float(r["peak_pagefile_bytes"])
+            for r in per_run
+            if r.get("peak_pagefile_bytes") is not None
+        ]
         med_ws = median_or_none(ws_vals)
         med_priv = median_or_none(priv_vals)
+        med_peak_ws = median_or_none(peak_ws_vals)
+        med_peak_pf = median_or_none(peak_pf_vals)
         return {
             "status": "ok",
             "os": "windows",
@@ -1319,6 +1429,12 @@ def measure_m7(
             "median_working_set_mib": round((med_ws or 0.0) / (1024 * 1024), 2),
             "median_private_bytes": med_priv,
             "median_private_mib": round((med_priv or 0.0) / (1024 * 1024), 2),
+            "median_peak_working_set_mib": (
+                round(med_peak_ws / (1024 * 1024), 2) if med_peak_ws is not None else None
+            ),
+            "median_peak_pagefile_mib": (
+                round(med_peak_pf / (1024 * 1024), 2) if med_peak_pf is not None else None
+            ),
         }
     pss_vals = [float(r["pss_bytes"]) for r in per_run]
     med_pss = median_or_none(pss_vals)
