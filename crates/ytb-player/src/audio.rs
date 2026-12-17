@@ -478,7 +478,9 @@ fn make_wake_notifier(wake: &Arc<(Mutex<bool>, Condvar)>) -> StreamWakeNotify {
 }
 
 /// RT コールバックから `run_cpal_sink` 制御スレッドへ EOF 通知を受け渡すスロット。
-/// RT 側ではヒープ確保・ロック取得を一切行わず、Atomic 更新と wake 通知のみで完結させる。
+/// RT 側ではヒープ確保・追加ロック取得を行わず、`binding.try_lock()` 保持下で Atomic 更新と
+/// wake 通知のみで完結させる。`post` / `clear` / `take` はすべて `binding` ロック保持下で
+/// 排他し、`(eof_binding_id, eof_epoch)` の torn read を構造的に防止する。
 struct PendingEofSlot {
     eof_pending: AtomicBool,
     eof_epoch: AtomicU64,
@@ -1174,20 +1176,24 @@ fn run_cpal_control_loop(
 
     loop {
         // RT コールバックからオフロードされた EOF 通知を制御スレッド側で実行する。
-        // binding / wake ロックを保持しない状態でコールバックを呼び出し、デッドロックを防ぐ。
-        if let Some((pending_binding_id, epoch)) = pending_eof.take() {
-            if last_dispatched_eof != Some((pending_binding_id, epoch)) {
-                let callback = {
-                    let guard = binding.lock().expect("cpal binding poisoned");
+        // post / clear / take をすべて binding ロック保持下で排他して torn read を防ぎ、
+        // binding / wake ロックを解放した状態でコールバックを呼び出す。
+        if pending_eof.is_pending() {
+            let pending_callback = {
+                let guard = binding.lock().expect("cpal binding poisoned");
+                pending_eof.take().and_then(|(pending_binding_id, epoch)| {
+                    if last_dispatched_eof == Some((pending_binding_id, epoch)) {
+                        return None;
+                    }
                     guard
                         .as_ref()
                         .filter(|active| active.binding_id == pending_binding_id)
-                        .map(|active| Arc::clone(&active.on_eof))
-                };
-                if let Some(on_eof) = callback {
-                    last_dispatched_eof = Some((pending_binding_id, epoch));
-                    (on_eof.lock().expect("cpal on_eof poisoned"))(epoch);
-                }
+                        .map(|active| (pending_binding_id, epoch, Arc::clone(&active.on_eof)))
+                })
+            };
+            if let Some((pending_binding_id, epoch, on_eof)) = pending_callback {
+                last_dispatched_eof = Some((pending_binding_id, epoch));
+                (on_eof.lock().expect("cpal on_eof poisoned"))(epoch);
             }
         }
         if stop_stream.load(Ordering::Acquire) || callback_failed.load(Ordering::Acquire) {
