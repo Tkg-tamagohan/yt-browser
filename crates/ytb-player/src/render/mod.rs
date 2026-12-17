@@ -297,9 +297,9 @@ impl RenderColorOptions {
 
         // YUV→RGB 行列係数 [r_v, g_u, g_v, b_u]
         let yuv_matrix = match self.metadata.color_space {
-            crate::hdr::YuvColorSpace::Bt2020 => [1.474600_f32, -0.164553, -0.571353, 1.881400],
-            crate::hdr::YuvColorSpace::Bt709 => [1.574800_f32, -0.187324, -0.468124, 1.855600],
-            crate::hdr::YuvColorSpace::Bt601 => [1.402000_f32, -0.344136, -0.714136, 1.772000],
+            crate::hdr::YuvColorSpace::Bt2020 => [1.4746_f32, -0.164553, -0.571353, 1.8814],
+            crate::hdr::YuvColorSpace::Bt709 => [1.5748_f32, -0.187324, -0.468124, 1.8556],
+            crate::hdr::YuvColorSpace::Bt601 => [1.402_f32, -0.344136, -0.714136, 1.772],
         };
 
         // 実テクスチャ寸法基準の UV 上限（D3D11VA パディング滲み防止）
