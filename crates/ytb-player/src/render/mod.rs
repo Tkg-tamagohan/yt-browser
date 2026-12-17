@@ -402,8 +402,7 @@ impl RenderColorOptions {
 
                 let knee_min = 0.1_f64;
                 let knee_max = 0.8_f64;
-                let src_pivot =
-                    (input_max * 0.4).clamp(input_max * knee_min, input_max * knee_max);
+                let src_pivot = (input_max * 0.4).clamp(input_max * knee_min, input_max * knee_max);
                 let target_ratio = src_pivot / input_max.max(1e-7);
                 let adapted = output_max * target_ratio;
                 let dst_knee_min = output_max * knee_min;
@@ -458,12 +457,7 @@ impl RenderColorOptions {
                 let out_scale = (10000.0 / 203.0) / dst_peak.max(1e-7);
                 let in_pq_scale = reference_peak / 10000.0;
                 (
-                    [
-                        encoded_peak as f32,
-                        scale as f32,
-                        max_lum as f32,
-                        ks as f32,
-                    ],
+                    [encoded_peak as f32, scale as f32, max_lum as f32, ks as f32],
                     [
                         one_minus_ks as f32,
                         inv_one_minus_ks as f32,

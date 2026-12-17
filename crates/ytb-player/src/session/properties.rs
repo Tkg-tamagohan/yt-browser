@@ -372,6 +372,7 @@ impl PlayerSession {
                         }
                     }
                     core.pause = pause;
+                    core.last_time_pos_emitted_at = None;
                     (
                         core.playback.clone(),
                         (!pause)
@@ -524,6 +525,7 @@ impl PlayerSession {
             let cache_update = {
                 let mut core = self.core.lock().expect("session core poisoned");
                 let cache_paused = paused_for_cache(&core);
+                self.window_link.set_session_paused_for_cache(cache_paused);
                 if cache_paused != core.paused_for_cache {
                     core.paused_for_cache = cache_paused;
                     Some(Value::Bool(cache_paused))

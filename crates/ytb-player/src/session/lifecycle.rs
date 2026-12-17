@@ -313,11 +313,14 @@ impl PlayerSession {
             }
             core.video = video;
             core.paused_for_cache = paused_for_cache(&core);
+            self.window_link
+                .set_session_paused_for_cache(core.paused_for_cache);
             let previous_sid = core.sid;
             let previous_subtitles =
                 std::mem::replace(&mut core.subtitles, media.subtitles.clone());
             core.sid = resolve_reloaded_sid(previous_sid, &previous_subtitles, &core.subtitles);
             core.last_time_pos = None;
+            core.last_time_pos_emitted_at = None;
             core.last_frame_drop_count = core
                 .video
                 .as_ref()
@@ -583,11 +586,13 @@ impl PlayerSession {
                 core.fallback_started = Instant::now();
             }
             core.last_time_pos = Some(position);
+            core.last_time_pos_emitted_at = None;
             let cache_paused = paused_for_cache(&core);
             if cache_paused != core.paused_for_cache {
                 core.paused_for_cache = cache_paused;
                 cache_event = Some(Value::Bool(cache_paused));
             }
+            self.window_link.set_session_paused_for_cache(cache_paused);
         }
         if let Some(value) = cache_event {
             events.extend(self.observer_events(ObservableProperty::PausedForCache, value));
@@ -907,6 +912,7 @@ impl PlayerSession {
             let cache_was_paused = core.paused_for_cache;
             core.paused_for_cache = false;
             core.last_time_pos = None;
+            core.last_time_pos_emitted_at = None;
             core.last_frame_drop_count = None;
             core.last_pixel_format = None;
             core.seek_in_progress = false;

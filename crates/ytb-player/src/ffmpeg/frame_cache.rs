@@ -75,6 +75,7 @@ pub struct VideoPlaybackShared {
     pub(super) hdr_compute_peak: AtomicBool,
     last_gpu_async_peak_nits: Mutex<Option<(u64, u64, f64)>>,
     pub(super) frame_arrival_notify: Mutex<Option<FrameArrivalNotify>>,
+    pub(super) session_state_notify: Mutex<Option<FrameArrivalNotify>>,
     live_pts_anchor: Option<Arc<LivePtsAnchor>>,
 }
 
@@ -127,6 +128,7 @@ impl VideoPlaybackShared {
             hdr_compute_peak: AtomicBool::new(false),
             last_gpu_async_peak_nits: Mutex::new(None),
             frame_arrival_notify: Mutex::new(None),
+            session_state_notify: Mutex::new(None),
             live_pts_anchor: None,
         }
     }
@@ -274,11 +276,29 @@ impl VideoPlaybackShared {
             .expect("frame arrival notify poisoned") = callback;
     }
 
+    pub fn set_session_state_notify(&self, callback: Option<FrameArrivalNotify>) {
+        *self
+            .session_state_notify
+            .lock()
+            .expect("session state notify poisoned") = callback;
+    }
+
     pub(super) fn notify_frame_arrival(&self) {
         let callback = self
             .frame_arrival_notify
             .lock()
             .expect("frame arrival notify poisoned")
+            .clone();
+        if let Some(callback) = callback {
+            callback();
+        }
+    }
+
+    pub(super) fn notify_session_state(&self) {
+        let callback = self
+            .session_state_notify
+            .lock()
+            .expect("session state notify poisoned")
             .clone();
         if let Some(callback) = callback {
             callback();
@@ -746,8 +766,13 @@ impl VideoPlaybackShared {
         *self.pixel_format.lock().expect("pixel format poisoned")
     }
 
-    pub(super) fn set_pixel_format(&self, pixel_format: &'static str) {
-        *self.pixel_format.lock().expect("pixel format poisoned") = pixel_format;
+    pub(super) fn set_pixel_format(&self, pixel_format: &'static str) -> bool {
+        let mut current = self.pixel_format.lock().expect("pixel format poisoned");
+        if *current == pixel_format {
+            return false;
+        }
+        *current = pixel_format;
+        true
     }
 
     pub fn failure(&self) -> Option<StreamFailure> {
@@ -886,7 +911,7 @@ impl VideoPlaybackShared {
         frame: TimedYuv420Frame,
         metadata: Option<VideoColorMetadata>,
     ) {
-        self.set_pixel_format(frame.frame.pixel_format_name());
+        let pixel_format_changed = self.set_pixel_format(frame.frame.pixel_format_name());
         self.queue_bytes
             .fetch_add(frame.frame.plane_bytes() as u64, Ordering::AcqRel);
         if self.frame_cache_enabled.load(Ordering::Acquire) {
@@ -918,6 +943,9 @@ impl VideoPlaybackShared {
                 }
             }
             self.notify_frame_arrival();
+        }
+        if pixel_format_changed {
+            self.notify_session_state();
         }
     }
 
@@ -983,7 +1011,9 @@ impl VideoPlaybackShared {
     }
 
     pub(super) fn set_eof(&self) {
-        self.eof_reached.store(true, Ordering::Release);
+        if !self.eof_reached.swap(true, Ordering::AcqRel) {
+            self.notify_session_state();
+        }
     }
 
     pub(super) fn set_error(&self, error: String) -> bool {
@@ -997,12 +1027,18 @@ impl VideoPlaybackShared {
 
     /// 一次原因を保護するため先勝ちでエラーを格納し、初回格納時のみ `true` を返す。
     fn set_failure(&self, stage: StreamErrorStage, message: String) -> bool {
-        let mut guard = self.error.lock().expect("video error poisoned");
-        if guard.is_none() {
-            *guard = Some(StreamFailure { stage, message });
-            true
-        } else {
-            false
+        let stored = {
+            let mut guard = self.error.lock().expect("video error poisoned");
+            if guard.is_none() {
+                *guard = Some(StreamFailure { stage, message });
+                true
+            } else {
+                false
+            }
+        };
+        if stored {
+            self.notify_session_state();
         }
+        stored
     }
 }

@@ -1439,3 +1439,61 @@ fn popover_scrollbar_right_strip_left_press_consumes_background_without_selectin
         PopoverLeftPressDecision::PressItem(PopoverItemId::SubtitleNo)
     );
 }
+
+#[test]
+fn w2b_2_notify_frame_arrival_separates_session_wake_except_protected_conditions() {
+    let link = Arc::new(WindowPlaybackLink::new());
+    link.set_window_mode(true);
+    let frame_calls = Arc::new(AtomicU64::new(0));
+    let session_calls = Arc::new(AtomicU64::new(0));
+    link.set_frame_wake_notify(Some(Arc::new({
+        let c = Arc::clone(&frame_calls);
+        move || {
+            c.fetch_add(1, Ordering::SeqCst);
+        }
+    })));
+    link.set_session_notify(Some(Arc::new({
+        let c = Arc::clone(&session_calls);
+        move || {
+            c.fetch_add(1, Ordering::SeqCst);
+        }
+    })));
+
+    // 1. 初回フレーム到着（first_frame_pending=true）はセッションも起床させること。
+    link.notify_frame_arrival();
+    assert_eq!(frame_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(session_calls.load(Ordering::SeqCst), 1);
+
+    // 2. 定常の窓モード再生中はフレーム到着してもセッションを起床させないこと（60Hz 起床分離）。
+    link.notify_frame_arrival();
+    link.notify_frame_arrival();
+    assert_eq!(frame_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(session_calls.load(Ordering::SeqCst), 1);
+
+    // 3. paused_for_cache=true のときはキャッシュ復帰のためセッションを即時起床させること。
+    link.set_session_paused_for_cache(true);
+    link.notify_frame_arrival();
+    assert_eq!(frame_calls.load(Ordering::SeqCst), 4);
+    assert_eq!(session_calls.load(Ordering::SeqCst), 2);
+    link.set_session_paused_for_cache(false);
+
+    // 4. ヘッドレス時の映像のみ再生（video_only_eof_wait）ではフレーム到着でセッションを起床させること。
+    let video_shared = Arc::new(crate::ffmpeg::VideoPlaybackShared::with_cache_capacity(
+        crate::model::VideoParams {
+            width: 2,
+            height: 2,
+            fps: 60.0,
+            sar_num: 1,
+            sar_den: 1,
+        },
+        crate::hdr::VideoColorMetadata::default(),
+        1024,
+    ));
+    link.set_window_mode(false);
+    link.set_playback(Some(Arc::clone(&video_shared)), None, 0.0, 1.0, 1);
+    let baseline = session_calls.load(Ordering::SeqCst);
+    // 1 回目（first_frame_pending=true）と 2 回目（video_only_eof_wait=true）の双方で起床する。
+    link.notify_frame_arrival();
+    link.notify_frame_arrival();
+    assert_eq!(session_calls.load(Ordering::SeqCst), baseline + 2);
+}

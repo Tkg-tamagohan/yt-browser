@@ -10,7 +10,7 @@ use windows::core::Interface;
 use windows::Win32::Foundation::{HWND, LUID};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL,
-    D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+    D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
 };
 #[cfg(test)]
 use windows::Win32::Graphics::Direct3D11::D3D11_VIEWPORT;
@@ -68,10 +68,10 @@ use peak::{
 #[cfg(test)]
 use shaders::viewport_covers_target;
 use shaders::{
-    create_dynamic_cbuffer, OverlayGpuResource, PlaneResourceKey, PlaneResources, OVERLAY_PS_DXBC,
-    OVERLAY_VS_DXBC, YUV_PS_HDR_PASSTHROUGH_ARRAY_DXBC, YUV_PS_HDR_PASSTHROUGH_DXBC,
-    YUV_PS_HDR_TONEMAP_ARRAY_DXBC, YUV_PS_HDR_TONEMAP_DXBC, YUV_PS_SDR_ARRAY_DXBC, YUV_PS_SDR_DXBC,
-    YUV_VS_DXBC,
+    create_dynamic_cbuffer, OverlayGpuResource, PipelineStateCache, PlaneResourceKey,
+    PlaneResources, OVERLAY_PS_DXBC, OVERLAY_VS_DXBC, YUV_PS_HDR_PASSTHROUGH_ARRAY_DXBC,
+    YUV_PS_HDR_PASSTHROUGH_DXBC, YUV_PS_HDR_TONEMAP_ARRAY_DXBC, YUV_PS_HDR_TONEMAP_DXBC,
+    YUV_PS_SDR_ARRAY_DXBC, YUV_PS_SDR_DXBC, YUV_VS_DXBC,
 };
 use swapchain::{create_back_buffer_rtv, present_swap_chain, probe_surface_capabilities};
 #[cfg(test)]
@@ -103,7 +103,7 @@ pub struct GpuYuvRenderer {
     overlay_ps: ID3D11PixelShader,
     overlay_cb: ID3D11Buffer,
     overlay_blend_state: ID3D11BlendState,
-    sampler: ID3D11SamplerState,
+    _sampler: ID3D11SamplerState,
     color_cb: ID3D11Buffer,
     array_cb: ID3D11Buffer,
     peak_uav_buf: ID3D11Buffer,
@@ -114,6 +114,7 @@ pub struct GpuYuvRenderer {
     last_uniform_bytes: Mutex<Option<[u8; D3D11_COLOR_PARAMS_SIZE]>>,
     last_array_cb: Mutex<Option<[u32; 4]>>,
     last_overlay_cb: Mutex<Option<[u32; 8]>>,
+    pipeline_state: Mutex<PipelineStateCache>,
     overlay_resources: Mutex<[Option<OverlayGpuResource>; MAX_OVERLAY_SLOTS]>,
     plane_resources: Mutex<HashMap<PlaneResourceKey, PlaneResources>>,
 }
@@ -317,6 +318,24 @@ impl GpuYuvRenderer {
         let (peak_uav_buf, peak_uav, peak_staging_buf, peak_async_staging_bufs) =
             create_peak_compute_buffers(&device)?;
 
+        // 全描画パスで不変な IA / Sampler / 定数バッファバインドを初期化時に 1 回だけ設定し、
+        // 毎フレームの重複 D3D11 ステート設定と COM 参照カウント更新を削減する。
+        unsafe {
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.IASetInputLayout(None);
+            context.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
+            context.VSSetConstantBuffers(2, Some(&[Some(overlay_cb.clone())]));
+            context.PSSetConstantBuffers(
+                0,
+                Some(&[
+                    Some(color_cb.clone()),
+                    Some(array_cb.clone()),
+                    Some(overlay_cb.clone()),
+                ]),
+            );
+            context.CSSetConstantBuffers(1, Some(&[Some(array_cb.clone())]));
+        }
+
         Ok(Self {
             device,
             context,
@@ -337,7 +356,7 @@ impl GpuYuvRenderer {
             overlay_ps,
             overlay_cb,
             overlay_blend_state,
-            sampler,
+            _sampler: sampler,
             color_cb,
             array_cb,
             peak_uav_buf,
@@ -353,6 +372,7 @@ impl GpuYuvRenderer {
             last_uniform_bytes: Mutex::new(None),
             last_array_cb: Mutex::new(None),
             last_overlay_cb: Mutex::new(None),
+            pipeline_state: Mutex::new(PipelineStateCache::default()),
             overlay_resources: Mutex::new([None, None, None]),
             plane_resources: Mutex::new(HashMap::new()),
         })
@@ -479,7 +499,15 @@ impl GpuYuvRenderer {
             staging_tex.ok_or_else(|| YtbError::Render("staging テクスチャが null です".into()))?;
 
         let _guard = self.device_lock.lock();
-        self.draw_frame_locked(frame, options, &rtv, output_width, output_height, viewport)?;
+        self.draw_frame_locked(
+            frame,
+            options,
+            &rtv,
+            output_width,
+            output_height,
+            viewport,
+            false,
+        )?;
         unsafe {
             self.context.CopyResource(&staging_tex, &rt_tex);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -532,7 +560,14 @@ impl GpuYuvRenderer {
             }
             if !overlays.is_empty() {
                 let output_kind = surface_output_kind(surface.format, surface.color_space);
-                self.draw_overlays_locked(overlays, rtv, surface.width, surface.height, output_kind)
+                self.draw_overlays_locked(
+                    overlays,
+                    rtv,
+                    surface.width,
+                    surface.height,
+                    output_kind,
+                    false,
+                )
             } else {
                 Ok(())
             }
@@ -587,20 +622,30 @@ impl GpuYuvRenderer {
         let viewport = aspect_viewport(surface.width, surface.height, frame.display_aspect_ratio());
         let draw_result = {
             let _guard = self.device_lock.lock();
-            self.draw_frame_locked(frame, options, rtv, surface.width, surface.height, viewport)
-                .and_then(|()| {
-                    if !overlays.is_empty() {
-                        self.draw_overlays_locked(
-                            overlays,
-                            rtv,
-                            surface.width,
-                            surface.height,
-                            options.output_kind(),
-                        )
-                    } else {
-                        Ok(())
-                    }
-                })
+            let has_overlays = !overlays.is_empty();
+            self.draw_frame_locked(
+                frame,
+                options,
+                rtv,
+                surface.width,
+                surface.height,
+                viewport,
+                has_overlays,
+            )
+            .and_then(|()| {
+                if has_overlays {
+                    self.draw_overlays_locked(
+                        overlays,
+                        rtv,
+                        surface.width,
+                        surface.height,
+                        options.output_kind(),
+                        true,
+                    )
+                } else {
+                    Ok(())
+                }
+            })
         };
         if let Err(error) = draw_result {
             return SurfaceDrawResult::Failed(error.to_string());
@@ -681,21 +726,33 @@ impl GpuYuvRenderer {
             .ok_or_else(|| YtbError::Render("overlay test staging が null です".into()))?;
 
         let _guard = self.device_lock.lock();
-        if let Some(f) = frame {
-            self.draw_frame_locked(f, options, &rtv, output_width, output_height, None)?;
+        let has_overlays = !overlays.is_empty();
+        let rtv_already_bound = if let Some(f) = frame {
+            self.draw_frame_locked(
+                f,
+                options,
+                &rtv,
+                output_width,
+                output_height,
+                None,
+                has_overlays,
+            )?;
+            has_overlays
         } else {
             unsafe {
                 self.context
                     .ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
             }
-        }
-        if !overlays.is_empty() {
+            false
+        };
+        if has_overlays {
             self.draw_overlays_locked(
                 overlays,
                 &rtv,
                 output_width,
                 output_height,
                 overlay_output_kind,
+                rtv_already_bound,
             )?;
         }
         unsafe {

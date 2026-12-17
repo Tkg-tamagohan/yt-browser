@@ -144,6 +144,7 @@ struct SessionCore {
     paused_for_cache: bool,
     generation: u64,
     last_time_pos: Option<f64>,
+    last_time_pos_emitted_at: Option<Instant>,
     last_frame_drop_count: Option<u64>,
     last_pixel_format: Option<&'static str>,
     fallback_base: f64,
@@ -272,6 +273,7 @@ impl PlayerSession {
                 paused_for_cache: false,
                 generation: 0,
                 last_time_pos: None,
+                last_time_pos_emitted_at: None,
                 last_frame_drop_count: None,
                 last_pixel_format: None,
                 fallback_base: 0.0,
@@ -552,6 +554,7 @@ impl PlayerSession {
                 core.fallback_started = Instant::now();
             }
             core.pause = pause;
+            core.last_time_pos_emitted_at = None;
             if let Some(progress) = core.stream_retry_recovery.as_mut() {
                 progress.pause_tracking();
             }
@@ -562,6 +565,7 @@ impl PlayerSession {
             } else {
                 None
             };
+            self.window_link.set_session_paused_for_cache(cache_paused);
             (
                 pause,
                 core.playback.clone(),

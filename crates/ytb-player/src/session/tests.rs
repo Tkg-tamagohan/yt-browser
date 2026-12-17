@@ -4298,3 +4298,137 @@ fn i482_ses_02_recovery_progress_excludes_pause_and_forward_seek_and_recovers_af
         "後方シーク後でも実再生 60 秒 + 連続 5 秒以上進行すれば回復すること"
     );
 }
+
+#[test]
+fn w2b_2_time_pos_throttle_keeps_non_time_pos_immediate_and_resets_on_control_ops() {
+    use serde_json::json;
+
+    let session = PlayerSession::new(
+        Arc::new(NullAudioSink::new()),
+        true,
+        100.0,
+        1.0,
+        "auto".to_string(),
+    );
+    let mut events = session.subscribe();
+    let track = test_audio_track(
+        crate::model::AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+        },
+        10.0,
+    );
+    let generation = {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.generation += 1;
+        core.generation
+    };
+    session.finish_load(generation, track, 0.0);
+
+    // time-pos / paused-for-cache / frame-drop-count を監視登録
+    for (id, prop) in [(1_u64, "time-pos"), (2, "paused-for-cache")] {
+        let _ = session.handle_command(
+            1,
+            CommandRequest {
+                command: vec![json!("observe_property"), json!(id), json!(prop)],
+                request_id: Some(id),
+            },
+        );
+    }
+    while events.try_recv().is_ok() {}
+
+    // 1 回目の位置進行はスロットル未設定なので即通知されること
+    {
+        let core = session.core.lock().expect("session core poisoned");
+        core.playback.as_ref().unwrap().clock.advance(4_800); // +0.1s
+    }
+    assert!(session.step_position_notifier().is_none());
+    let mut saw_time_pos = 0usize;
+    while let Ok(ev) = events.try_recv() {
+        let (SessionEvent::Targeted { value, .. } | SessionEvent::Broadcast(value)) = ev;
+        if value.get("name").and_then(Value::as_str) == Some("time-pos") {
+            saw_time_pos += 1;
+        }
+    }
+    assert_eq!(saw_time_pos, 1, "初回 time-pos は即座に通知されること");
+
+    // 85ms 未満の連続進行では time-pos がスロットル抑止されること
+    {
+        let core = session.core.lock().expect("session core poisoned");
+        core.playback.as_ref().unwrap().clock.advance(4_800); // +0.1s
+    }
+    assert!(session.step_position_notifier().is_none());
+    let mut throttled_time_pos = 0usize;
+    while let Ok(ev) = events.try_recv() {
+        let (SessionEvent::Targeted { value, .. } | SessionEvent::Broadcast(value)) = ev;
+        if value.get("name").and_then(Value::as_str) == Some("time-pos") {
+            throttled_time_pos += 1;
+        }
+    }
+    assert_eq!(
+        throttled_time_pos, 0,
+        "85ms 以内の連続 tick で time-pos がスロットルされること"
+    );
+
+    // スロットル中でも pause 切替時は last_time_pos_emitted_at が None へリセットされること
+    let pause_outcome = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![json!("set_property"), json!("pause"), json!(true)],
+            request_id: Some(10),
+        },
+    );
+    assert_eq!(pause_outcome.response.error, "success");
+    assert!(
+        session
+            .core
+            .lock()
+            .expect("session core poisoned")
+            .last_time_pos_emitted_at
+            .is_none(),
+        "pause 切替で time-pos スロットルが None リセットされること"
+    );
+
+    // リセット直後は 85ms 待たずに次回の time-pos 変化が即時通知されること
+    let resume_outcome = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![json!("set_property"), json!("pause"), json!(false)],
+            request_id: Some(11),
+        },
+    );
+    assert_eq!(resume_outcome.response.error, "success");
+    while events.try_recv().is_ok() {}
+    {
+        let core = session.core.lock().expect("session core poisoned");
+        core.playback.as_ref().unwrap().clock.advance(4_800);
+    }
+    assert!(session.step_position_notifier().is_none());
+    let mut resumed_time_pos = 0usize;
+    while let Ok(ev) = events.try_recv() {
+        let (SessionEvent::Targeted { value, .. } | SessionEvent::Broadcast(value)) = ev;
+        if value.get("name").and_then(Value::as_str) == Some("time-pos") {
+            resumed_time_pos += 1;
+        }
+    }
+    assert_eq!(
+        resumed_time_pos, 1,
+        "pause 切替でスロットルリセット後は time-pos が即時通知されること"
+    );
+
+    // seek_to_locked および stop_current_playback_matching でも None リセットされること
+    let _ = session.seek_to(2.0, Some(12));
+    assert!(session
+        .core
+        .lock()
+        .expect("session core poisoned")
+        .last_time_pos_emitted_at
+        .is_none());
+    session.stop_current_playback_matching(true, None, None, false);
+    assert!(session
+        .core
+        .lock()
+        .expect("session core poisoned")
+        .last_time_pos_emitted_at
+        .is_none());
+}

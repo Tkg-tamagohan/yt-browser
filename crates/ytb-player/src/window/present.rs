@@ -797,11 +797,14 @@ impl PlayerWindowApp {
                         frame.transfer_epoch(),
                     );
                     let measured = self.renderer.as_ref().map(|r| {
+                        // 直後に Present() が実行されてコマンドバッファが送信されるため、
+                        // 窓描画経路では不要な中間 Flush() を抑止する。
                         r.measure_gpu_peak_nits_async(
                             &frame.frame,
                             &metadata,
                             frame.frame_id(),
                             timeline_generation,
+                            false,
                         )
                     });
                     // 対象フレーム自身の計測結果だけが確定したときにフレームキャッシュへ保存する。
