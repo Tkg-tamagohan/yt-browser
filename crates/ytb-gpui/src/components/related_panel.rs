@@ -159,7 +159,7 @@ pub fn render_related_panel(
                 .text_sm()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme.fg_strong)
-                .child(t(lang, "related.title").to_string()),
+                .child(SharedString::new_static(t(lang, "related.title"))),
         );
 
     if state.loading {
@@ -167,7 +167,7 @@ pub fn render_related_panel(
             div()
                 .text_xs()
                 .text_color(theme.fg_muted)
-                .child(t(lang, "related.loading").to_string()),
+                .child(SharedString::new_static(t(lang, "related.loading"))),
         );
     }
 
@@ -176,7 +176,7 @@ pub fn render_related_panel(
             div()
                 .text_xs()
                 .text_color(theme.fg_muted)
-                .child(t(lang, "related.empty").to_string()),
+                .child(SharedString::new_static(t(lang, "related.empty"))),
         );
     }
 
@@ -233,7 +233,7 @@ pub fn render_related_panel(
             .gap_1p5()
             .child(button(
                 SharedString::from(format!("rel-{instance_id}-{idx}-play")),
-                t(lang, "search.play"),
+                SharedString::new_static(t(lang, "search.play")),
                 ButtonVariant::Default,
                 false,
                 theme,
@@ -245,7 +245,7 @@ pub fn render_related_panel(
             let on_block = Rc::clone(&callbacks.on_block);
             actions_el = actions_el.child(button(
                 SharedString::from(format!("rel-{instance_id}-{idx}-block")),
-                t(lang, "search.block"),
+                SharedString::new_static(t(lang, "search.block")),
                 ButtonVariant::Danger,
                 false,
                 theme,
