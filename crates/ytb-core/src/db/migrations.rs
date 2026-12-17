@@ -566,7 +566,7 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 28,
         name: "videos_published_at_utc",
         sql: "UPDATE videos
-                 SET published_at = COALESCE(strftime('%Y-%m-%dT%H:%M:%S+00:00', published_at), published_at)
+                 SET published_at = strftime('%Y-%m-%dT%H:%M:%S+00:00', published_at)
                WHERE published_at IS NOT NULL
                  AND published_at NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]+00:00';",
     },

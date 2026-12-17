@@ -1014,6 +1014,10 @@ async fn videos_list_parallel_bounded_to_3_and_cancels_on_quota_or_key_invalid()
         YtApiError::QuotaExhausted(QuotaBucket::Shared)
     ));
     assert!(
+        !api.can_use(QuotaBucket::Shared),
+        "QuotaExhausted 後は Shared 遮断器が有効のまま維持されること"
+    );
+    assert!(
         elapsed < Duration::from_secs(2),
         "QuotaExhausted 後に残チャンクの完了を待たず即時復帰すること: {elapsed:?}"
     );
@@ -1028,6 +1032,143 @@ async fn videos_list_parallel_bounded_to_3_and_cancels_on_quota_or_key_invalid()
         total_reqs.load(Ordering::SeqCst)
     );
     srv.abort();
+}
+
+/// PR #502 回帰: 並列 `videos_list` で 200 OK と 403(quota/keyInvalid) が同時完了しても遮断器が
+/// 誤解除されないこと、および 3 チャンク同時一時障害（503）で `transient_streak` が 1 のみ進むことを検証する。
+#[tokio::test]
+async fn videos_list_parallel_preserves_breaker_on_mixed_200_and_limits_transient_streak() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn spawn_barrier_server(
+        expected: usize,
+        replies: Vec<(u16, String)>,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let barrier = Arc::new(tokio::sync::Barrier::new(expected));
+        let seq = Arc::new(AtomicUsize::new(0));
+        let replies = Arc::new(replies);
+        let h = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let barrier = Arc::clone(&barrier);
+                let seq = Arc::clone(&seq);
+                let replies = Arc::clone(&replies);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let mut raw = Vec::new();
+                    loop {
+                        let Ok(n) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let idx = seq.fetch_add(1, Ordering::SeqCst);
+                    // 全ワーカーが HTTP 応答前に同時待機し、並列完了レースを再現する
+                    barrier.wait().await;
+                    let (status, body) = replies
+                        .get(idx)
+                        .cloned()
+                        .unwrap_or_else(|| (200, r#"{"items":[]}"#.to_string()));
+                    let reason = if status == 200 { "OK" } else { "Error" };
+                    let resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (addr, h)
+    }
+
+    // Case 1: 2 チャンク同時完了で 200 OK と 403 quotaExceeded が混在 -> QuotaExhausted かつ遮断維持
+    let (addr1, srv1) = spawn_barrier_server(
+        2,
+        vec![
+            (
+                200,
+                r#"{"items":[{"id":"dQw4w9WgXcQ","snippet":{"title":"ok"}}]}"#.to_string(),
+            ),
+            (
+                403,
+                r#"{"error":{"errors":[{"reason":"quotaExceeded"}]}}"#.to_string(),
+            ),
+        ],
+    )
+    .await;
+    let api1 = YtApi::with_test_base_url(
+        Some(format!("AIzaSy{}", "RACE_Q_KEY")),
+        format!("http://{addr1}"),
+    );
+    let ids2: Vec<String> = (0..60).map(|i| format!("r_vid_{i:04}")).collect();
+    let err1 = api1.videos_list(&ids2).await.unwrap_err();
+    assert!(matches!(
+        err1,
+        YtApiError::QuotaExhausted(QuotaBucket::Shared)
+    ));
+    assert!(!api1.can_use(QuotaBucket::Shared));
+    srv1.abort();
+
+    // Case 2: 2 チャンク同時完了で 200 OK と 400 keyInvalid が混在 -> KeyInvalid かつ遮断維持
+    let (addr2, srv2) = spawn_barrier_server(
+        2,
+        vec![
+            (
+                200,
+                r#"{"items":[{"id":"dQw4w9WgXcQ","snippet":{"title":"ok"}}]}"#.to_string(),
+            ),
+            (
+                400,
+                r#"{"error":{"errors":[{"reason":"keyInvalid"}]}}"#.to_string(),
+            ),
+        ],
+    )
+    .await;
+    let api2 = YtApi::with_test_base_url(
+        Some(format!("AIzaSy{}", "RACE_K_KEY")),
+        format!("http://{addr2}"),
+    );
+    let err2 = api2.videos_list(&ids2).await.unwrap_err();
+    assert!(matches!(err2, YtApiError::KeyInvalid));
+    assert!(!api2.can_use(QuotaBucket::Shared));
+    srv2.abort();
+
+    // Case 3: 3 チャンク同時 503 一時障害 -> transient_streak が 1 のみ進み（30 秒ステップ）、3 にはならない
+    let (addr3, srv3) = spawn_barrier_server(
+        3,
+        vec![
+            (503, r#"{"error":{"message":"unavailable"}}"#.to_string()),
+            (503, r#"{"error":{"message":"unavailable"}}"#.to_string()),
+            (503, r#"{"error":{"message":"unavailable"}}"#.to_string()),
+        ],
+    )
+    .await;
+    let api3 = YtApi::with_test_base_url(
+        Some(format!("AIzaSy{}", "RACE_T_KEY")),
+        format!("http://{addr3}"),
+    );
+    let ids3: Vec<String> = (0..120).map(|i| format!("t_vid_{i:04}")).collect();
+    let err3 = api3.videos_list(&ids3).await.unwrap_err();
+    assert!(matches!(err3, YtApiError::Status(503)));
+    assert!(!api3.can_use(QuotaBucket::Shared));
+    {
+        let st = lock(&api3.state);
+        assert_eq!(
+            st.transient_streak, 1,
+            "並列バッチ内の同時一時障害でも streak は 1 のみ増加すること"
+        );
+    }
+    srv3.abort();
 }
 
 /// DB-YA-13: `channels.list(part=id, forHandle)` による `@handle` 解決（`@` あり/なしの `%40` 送信、

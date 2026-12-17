@@ -786,6 +786,7 @@ fn v28_normalizes_videos_published_at_to_utc() {
     let cases = [
         ("v28_spc0001", Some("2026-10-01 00:00:00")),
         ("v28_zulu001", Some("2026-10-01T00:00:00Z")),
+        ("v28_lowz001", Some("2026-10-01T00:00:00z")),
         ("v28_jst0001", Some("2026-10-01T09:00:00+09:00")),
         ("v28_pdt0001", Some("2026-09-30T17:00:00-07:00")),
         ("v28_ms00001", Some("2026-10-01T00:00:00.987Z")),
@@ -820,6 +821,7 @@ fn v28_normalizes_videos_published_at_to_utc() {
     for vid in [
         "v28_spc0001",
         "v28_zulu001",
+        "v28_lowz001",
         "v28_jst0001",
         "v28_pdt0001",
         "v28_ms00001",
@@ -832,7 +834,11 @@ fn v28_normalizes_videos_published_at_to_utc() {
         );
     }
     assert_eq!(get_pub("v28_null001"), None);
-    assert_eq!(get_pub("v28_bad0001").as_deref(), Some("not-a-timestamp"));
+    assert_eq!(
+        get_pub("v28_bad0001"),
+        None,
+        "解釈不能な published_at は NULL 化され days / DESC 比較を汚染しないこと"
+    );
 
     let fresh = Db::connect_in_memory().unwrap();
     assert!(fresh.schema_version().unwrap() >= 28);

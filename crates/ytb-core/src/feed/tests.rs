@@ -105,10 +105,20 @@ fn parse_atom_normalizes_published_at_to_utc() {
     <title>PDT</title>
     <published>2026-09-30T17:00:00-07:00</published>
   </entry>
+  <entry>
+    <yt:videoId>vid_lowz001</yt:videoId>
+    <title>LowerZ</title>
+    <published>2026-10-01T00:00:00z</published>
+  </entry>
+  <entry>
+    <yt:videoId>vid_bad0001</yt:videoId>
+    <title>InvalidPublished</title>
+    <published>not-a-timestamp</published>
+  </entry>
 </feed>"#;
     let feed = parse_atom(xml).unwrap();
-    assert_eq!(feed.entries.len(), 3);
-    for entry in &feed.entries {
+    assert_eq!(feed.entries.len(), 5);
+    for entry in &feed.entries[..4] {
         assert_eq!(
             entry.published_at.as_deref(),
             Some("2026-10-01T00:00:00+00:00"),
@@ -116,6 +126,7 @@ fn parse_atom_normalizes_published_at_to_utc() {
             entry.video_id
         );
     }
+    assert_eq!(feed.entries[4].published_at, None);
 }
 
 #[test]

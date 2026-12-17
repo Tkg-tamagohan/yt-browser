@@ -35,7 +35,10 @@ impl Db {
         v: &crate::model::VideoRef,
         published_at: Option<&str>,
     ) -> Result<(), DbError> {
-        let published_at = published_at.map(str::trim).filter(|s| !s.is_empty());
+        let published_at = published_at
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| crate::util::iso8601_ms(s).map(crate::util::iso_utc));
         let mut stmt = conn.prepare_cached(
             "INSERT INTO videos (video_id, channel_id, channel_title, title, thumbnail_url, published_at, kind)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'video')
