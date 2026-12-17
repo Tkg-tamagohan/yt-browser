@@ -65,6 +65,8 @@ pub struct HistoryChannelHint<'a> {
 pub struct PlayerManager {
     /// emitter タスクが終端イベント時に自分のエントリを外すため Arc で共有する。
     players: Arc<Mutex<HashMap<u32, PlayerEntry>>>,
+    /// プレイヤーの追加・削除・再生動画切替を待機タスク（チャットリプレイ等）へ通知する。
+    players_changed: Arc<tokio::sync::Notify>,
     next_id: AtomicU32,
     events: Arc<dyn EventSink>,
     monitors: Arc<dyn MonitorProvider>,
@@ -111,12 +113,21 @@ impl PlayerManager {
         on_video_start: VideoStartHook,
     ) -> Self {
         // mpv ログの掃除は「自アプリの mpv がまだ存在しない」起動時のみ行う。
-        // 稼働中インスタンスが書き込み中のログを消すと wedge 記録が失われる
+        // Tokio ランタイム上ではワーカースレッドの同期 I/O ブロックを避けるため
+        // spawn_blocking へ退避し、非 Tokio 単体テストでは直接実行する。
+        // 現在 PID プレフィックスのログは prune_mpv_logs 側で除外されるため、
+        // 起動直後の再生開始と並行しても自プロセスのログは誤削除しない。
         if let Some(dir) = &log_dir {
-            prune_mpv_logs(dir, MPV_LOG_KEEP);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let dir = dir.clone();
+                handle.spawn_blocking(move || prune_mpv_logs(&dir, MPV_LOG_KEEP));
+            } else {
+                prune_mpv_logs(dir, MPV_LOG_KEEP);
+            }
         }
         Self {
             players: Arc::new(Mutex::new(HashMap::new())),
+            players_changed: Arc::new(tokio::sync::Notify::new()),
             next_id: AtomicU32::new(1),
             events,
             monitors,
@@ -178,7 +189,13 @@ impl PlayerManager {
         let ytdlp_path = self.ytdlp_resolver.resolve(&self.db).await;
         // wheel.lua の書き出しと --script 付与は mpv 時のみ行い、ytb-player 時は省略する
         let wheel_script = match backend {
-            PlayerBackend::Mpv => self.wheel_lua_path.as_deref().and_then(sync_wheel_lua),
+            PlayerBackend::Mpv => match self.wheel_lua_path.clone() {
+                Some(path) => tokio::task::spawn_blocking(move || sync_wheel_lua(&path))
+                    .await
+                    .ok()
+                    .flatten(),
+                None => None,
+            },
             PlayerBackend::YtbPlayer => None,
         };
         // 音量変化量は数値として解釈できる値だけを script-opts に渡す
@@ -293,20 +310,35 @@ impl PlayerManager {
         )
         .await?;
         // 再生開始時点で履歴行を確保（タイトルは media-title 変化で追従）。
-        // emitter 起動前に行うことで、`player://state` 受信直後の `playing_channel` や
-        // 進捗保存より先に履歴行が存在し、手動削除による保存抑止も解除された状態を保証する。
-        if let Err(e) = self.db.history_upsert(video_id) {
-            tracing::warn!(video_id, error = %e, "履歴行の作成に失敗");
-        }
-        if let Some(hint) = channel_hint {
-            if let Err(e) = self.db.history_set_channel(
-                video_id,
-                hint.channel_id,
-                hint.channel_title,
-                hint.fallback_title,
-            ) {
-                tracing::warn!(video_id, error = %e, "履歴チャンネルヒントの保存に失敗");
-            }
+        // emitter 起動前に spawn_blocking(...).await で直列実行することで、
+        // Tokio ワーカーをブロックせず `player://state` や進捗保存より先に履歴行と
+        // チャンネルヒントが確定した状態を保証する。
+        {
+            let db = self.db.clone();
+            let vid = video_id.to_string();
+            let hint_owned = channel_hint.map(|h| {
+                (
+                    h.channel_id.map(str::to_string),
+                    h.channel_title.map(str::to_string),
+                    h.fallback_title.map(str::to_string),
+                )
+            });
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(e) = db.history_upsert(&vid) {
+                    tracing::warn!(video_id = %vid, error = %e, "履歴行の作成に失敗");
+                }
+                if let Some((channel_id, channel_title, fallback_title)) = hint_owned {
+                    if let Err(e) = db.history_set_channel(
+                        &vid,
+                        channel_id.as_deref(),
+                        channel_title.as_deref(),
+                        fallback_title.as_deref(),
+                    ) {
+                        tracing::warn!(video_id = %vid, error = %e, "履歴チャンネルヒントの保存に失敗");
+                    }
+                }
+            })
+            .await;
         }
         // ライブ待機の自動再生等でサスペンド中にプレイヤーが起動した場合は、
         // アクティブプレイヤー存在中はサスペンド除外の不変条件と SponsorBlock 区間配信のため
@@ -323,6 +355,7 @@ impl PlayerManager {
                 emitter,
             },
         );
+        self.players_changed.notify_waiters();
         (self.on_video_start)(video_id);
         Ok(id)
     }
@@ -412,6 +445,52 @@ impl PlayerManager {
             .find_map(|e| e.player.position_if_video(video_id))
     }
 
+    /// プレイヤー集合の変更通知（追加・終了・動画切替）を取得する。
+    /// チャットリプレイ同期の待機経路でロストウェイクアップ防止に `pin! + enable()` と併用する。
+    pub(crate) fn players_changed(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.players_changed)
+    }
+
+    /// チャットリプレイ同期対象のプレイヤーを解決する（FR-24）。
+    /// `instance_id` 指定時はそのインスタンスが `video_id` を再生中なら優先し、
+    /// 無ければ同じ `video_id` を再生中の別インスタンスへフォールバックする。
+    pub(crate) fn replay_target_player(
+        &self,
+        video_id: &str,
+        instance_id: Option<u32>,
+    ) -> Option<Arc<MpvPlayer>> {
+        let g = lock(&self.players);
+        if let Some(id) = instance_id {
+            if let Some(entry) = g.get(&id) {
+                if entry.player.is_playing_video(video_id) {
+                    return Some(Arc::clone(&entry.player));
+                }
+            }
+        }
+        g.values()
+            .find(|e| e.player.is_playing_video(video_id))
+            .map(|e| Arc::clone(&e.player))
+    }
+
+    /// テスト用: 指定 `MpvPlayer` を管理表へ登録し、`players_changed` を通知する。
+    #[cfg(test)]
+    pub(crate) fn insert_test_player(&self, player: Arc<MpvPlayer>) {
+        let id = player.instance_id();
+        let emitter = tokio::spawn(std::future::pending::<()>());
+        lock(&self.players).insert(id, PlayerEntry { player, emitter });
+        self.players_changed.notify_waiters();
+    }
+
+    /// テスト用: 指定インスタンスを管理表から外し、`players_changed` を通知する。
+    #[cfg(test)]
+    pub(crate) fn remove_test_player(&self, instance_id: u32) {
+        let removed = lock(&self.players).remove(&instance_id);
+        if let Some(entry) = removed {
+            entry.emitter.abort();
+            self.players_changed.notify_waiters();
+        }
+    }
+
     /// 指定インスタンスが指定動画を再生中ならその位置（秒）。
     /// キュー遷移等で別動画へ移ったインスタンスは対象外にする。
     /// リプレイの同期先を、パネルを開いたインスタンスへ固定するのに使う
@@ -443,12 +522,20 @@ impl PlayerManager {
         }
         .ok_or(MpvError::NoSuchInstance(instance_id))?;
         let prev_video = player.video_id();
-        persist_now(&self.db, &player, player.terminal_completed());
+        persist_now(&self.db, &player, player.terminal_completed()).await;
         player.switch_video(video_id, start_sec).await?;
         player.set_queue(Vec::new(), false, None);
+        self.players_changed.notify_waiters();
         // 再生開始時点で履歴行を確保（タイトルは media-title 変化で追従）
-        if let Err(e) = self.db.history_upsert(video_id) {
-            tracing::warn!(video_id, error = %e, "履歴行の作成に失敗");
+        {
+            let db = self.db.clone();
+            let vid = video_id.to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(e) = db.history_upsert(&vid) {
+                    tracing::warn!(video_id = %vid, error = %e, "履歴行の作成に失敗");
+                }
+            })
+            .await;
         }
         (self.on_video_start)(video_id);
         Self::spawn_sponsor_fetch(&self.db, &self.http, player.clone(), video_id.to_string());
@@ -588,11 +675,13 @@ impl PlayerManager {
             tracing::debug!(instance_id, "close 対象のインスタンスは既に存在しない");
             return Ok(());
         };
+        self.players_changed.notify_waiters();
         let video_id = player.video_id();
         emitter.abort();
         player.abort_pump().await;
         // 終端理由が eof なら completed を維持して保存する（途中保存で上書きしない）
-        self.persist_history(&player, player.terminal_completed());
+        self.persist_history(&player, player.terminal_completed())
+            .await;
         player.shutdown().await;
         // 手動 close は emitter を先に止めるため player://ended が出ない。
         // 別ウィンドウ（チャットポップアップ等）がインスタンス消滅を検知できる
@@ -610,13 +699,16 @@ impl PlayerManager {
     /// アプリ終了時のクリーンアップ。全インスタンスを止める。
     pub async fn close_all(&self) {
         let entries: Vec<PlayerEntry> = lock(&self.players).drain().map(|(_, e)| e).collect();
+        if !entries.is_empty() {
+            self.players_changed.notify_waiters();
+        }
         let mut closing = tokio::task::JoinSet::new();
         for PlayerEntry { player, emitter } in entries {
             let db = self.db.clone();
             closing.spawn(async move {
                 emitter.abort();
                 player.abort_pump().await;
-                persist_now(&db, &player, player.terminal_completed());
+                persist_now(&db, &player, player.terminal_completed()).await;
                 player.shutdown().await;
             });
         }
@@ -637,6 +729,7 @@ impl PlayerManager {
         let db = self.db.clone();
         let http = self.http.clone();
         let players = Arc::clone(&self.players);
+        let players_changed = Arc::clone(&self.players_changed);
         let on_video_end = Arc::clone(&self.on_video_end);
         let on_video_start = Arc::clone(&self.on_video_start);
         let mut ended_rx = player.subscribe_ended();
@@ -665,7 +758,7 @@ impl PlayerManager {
                         emit_event(events.as_ref(), "player://state", &snap);
                     }
                     if persist {
-                        persist_now(&db, &player, player.terminal_completed());
+                        persist_snapshot_async(&db, &snap, player.terminal_completed()).await;
                     }
                     if resumed {
                         ticker.reset();
@@ -693,7 +786,7 @@ impl PlayerManager {
                             emit_event(events.as_ref(), "player://state", &snap);
                         }
                         if persist {
-                            persist_now(&db, &player, player.terminal_completed());
+                            persist_snapshot_async(&db, &snap, player.terminal_completed()).await;
                         }
                     }
                     EmitterWake::Dirty => {
@@ -789,7 +882,7 @@ impl PlayerManager {
                         // （窓の手動終了等）でも履歴の completed を維持する
                         // （FR-43、仕様決定 BS）
                         let completed = reason == "eof" || player.terminal_completed();
-                        persist_now(&db, &player, completed);
+                        persist_now(&db, &player, completed).await;
                         let ended_video = player.video_id();
                         // 連続再生: 武装した次項目があれば同一 mpv で先頭から読み込む
                         // （FR-10、仕様決定 S。途中失敗の終端でも次へ進む暫定仕様）。
@@ -810,8 +903,16 @@ impl PlayerManager {
                                         continued = true;
                                         continued_video_id = Some(next_id.clone());
                                         continued_uid = Some(next.uid);
-                                        if let Err(e) = db.history_upsert(&next_id) {
-                                            tracing::warn!(video_id = %next_id, error = %e, "履歴行の作成に失敗");
+                                        players_changed.notify_waiters();
+                                        {
+                                            let db = db.clone();
+                                            let vid = next_id.clone();
+                                            let _ = tokio::task::spawn_blocking(move || {
+                                                if let Err(e) = db.history_upsert(&vid) {
+                                                    tracing::warn!(video_id = %vid, error = %e, "履歴行の作成に失敗");
+                                                }
+                                            })
+                                            .await;
                                         }
                                         (on_video_start)(&next_id);
                                         Self::spawn_sponsor_fetch(
@@ -874,13 +975,17 @@ impl PlayerManager {
                         }
                         // 管理表から外し、ポンプを止めて mpv を終了させる。
                         // close() との競合は先に外した側が掃除を担い、後着側は冪等に成功する。
-                        let has_other = {
+                        let (removed, has_other) = {
                             let mut g = lock(&players);
-                            if let Some(entry) = g.remove(&player.instance_id()) {
+                            let removed = g.remove(&player.instance_id()).map(|entry| {
                                 drop(entry.emitter);
-                            }
-                            has_other_player_for_video(&g, &ended_video, None)
+                            });
+                            let has_other = has_other_player_for_video(&g, &ended_video, None);
+                            (removed.is_some(), has_other)
                         };
+                        if removed {
+                            players_changed.notify_waiters();
+                        }
                         (on_video_end)(&ended_video, true, false, has_other);
                         player.abort_pump().await;
                         player.shutdown().await;
@@ -892,8 +997,8 @@ impl PlayerManager {
     }
 
     /// 終了時 / close 時の履歴保存。`completed` は終了理由 eof のときのみ立てる。
-    fn persist_history(&self, player: &MpvPlayer, completed: bool) {
-        persist_now(&self.db, player, completed);
+    async fn persist_history(&self, player: &MpvPlayer, completed: bool) {
+        persist_now(&self.db, player, completed).await;
     }
 }
 
@@ -955,25 +1060,61 @@ impl EmitterState {
     }
 }
 
-fn persist_now(db: &Db, player: &MpvPlayer, completed: bool) {
+async fn persist_now(db: &Db, player: &MpvPlayer, completed: bool) {
     let snap = player.snapshot();
-    persist_snapshot(db, &snap, completed);
+    persist_snapshot_async(db, &snap, completed).await;
 }
 
-fn persist_snapshot(db: &Db, snap: &PlayerState, completed: bool) {
+/// 既存スナップショットから履歴保存に必要なスカラーのみを抽出し、
+/// `spawn_blocking(...).await` で直列保存する（完了フラグ・最終位置の巻き戻り防止）。
+async fn persist_snapshot_async(db: &Db, snap: &PlayerState, completed: bool) {
+    let db = db.clone();
+    let video_id = snap.video_id.clone();
     // mpv はタイトル未取得時に URL 片（`watch?v=...` や `https://...`）を
     // media-title に置く。その値を履歴へ書くとライブラリ表示が壊れるため、
     // URL 形式のタイトルは空として保存しない（行は既存タイトルを維持する）。
+    let sanitized_title = sanitize_media_title(&snap.media_title).to_string();
+    let position = snap.position;
+    let duration = (snap.duration > 0.0).then_some(snap.duration as i64);
+    let _ = tokio::task::spawn_blocking(move || {
+        persist_history_scalars(
+            &db,
+            &video_id,
+            &sanitized_title,
+            position,
+            duration,
+            completed,
+        );
+    })
+    .await;
+}
+
+fn persist_history_scalars(
+    db: &Db,
+    video_id: &str,
+    sanitized_title: &str,
+    position: f64,
+    duration: Option<i64>,
+    completed: bool,
+) {
+    if let Err(e) =
+        db.history_update_progress(video_id, sanitized_title, position, duration, completed)
+    {
+        tracing::warn!(video_id = %video_id, error = %e, "履歴の保存に失敗");
+    }
+}
+
+#[cfg(test)]
+fn persist_snapshot(db: &Db, snap: &PlayerState, completed: bool) {
     let title = sanitize_media_title(&snap.media_title);
-    if let Err(e) = db.history_update_progress(
+    persist_history_scalars(
+        db,
         &snap.video_id,
         title,
         snap.position,
         (snap.duration > 0.0).then_some(snap.duration as i64),
         completed,
-    ) {
-        tracing::warn!(video_id = %snap.video_id, error = %e, "履歴の保存に失敗");
-    }
+    );
 }
 
 /// 履歴保存用に media-title を検証する。URL 形式の値はタイトル未取得の
@@ -1176,5 +1317,93 @@ mod tests {
             "EOF 保持中の一時停止フラッシュで completed が維持されるべき"
         );
         assert_eq!(h2.position_sec, 0);
+    }
+
+    /// CORE-OPT-14: 非 Tokio コンテキストから `PlayerManager::new` を呼んでも
+    /// `Handle::try_current()` 分岐によりパニックせず、現在 PID のログを保護しつつ古いログを掃除する。
+    #[test]
+    fn player_manager_new_prunes_logs_outside_tokio_without_panic() {
+        use super::PlayerManager;
+        use crate::db::Db;
+        use crate::ports::{NoopEventSink, NoopMonitorProvider};
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pid = std::process::id();
+        let cur_log = dir.path().join(format!("mpv-{pid}-1-1.log"));
+        std::fs::write(&cur_log, b"cur").unwrap();
+        for i in 0..12 {
+            let p = dir.path().join(format!("mpv-1-{i}-1.log"));
+            std::fs::write(&p, b"old").unwrap();
+        }
+
+        let db = Db::connect_in_memory().unwrap();
+        let http = crate::util::http::HttpClients::new().unwrap().standard;
+        let _mgr = PlayerManager::new(
+            Arc::new(NoopEventSink),
+            Arc::new(NoopMonitorProvider),
+            db,
+            PathBuf::from("."),
+            crate::yt::YtDlpResolver::new(None),
+            None,
+            Some(dir.path().to_path_buf()),
+            http,
+            Arc::new(|_, _, _, _| {}),
+            Arc::new(|_| {}),
+        );
+
+        assert!(cur_log.exists());
+        let old_count = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.starts_with("mpv-1-"))
+            .count();
+        assert_eq!(old_count, super::MPV_LOG_KEEP);
+    }
+
+    /// CORE-OPT-14: `persist_snapshot_async` は必要スカラーのみ抽出して `spawn_blocking(...).await` で
+    /// 直列保存し、完了フラグと最終位置の順序逆転・巻き戻りを起こさない。
+    #[tokio::test]
+    async fn persist_snapshot_async_serializes_progress_and_completed_flag() {
+        use super::persist_snapshot_async;
+        use crate::db::Db;
+        use crate::model::{PlayStatus, PlayerState};
+
+        let db = Db::connect_in_memory().unwrap();
+        db.history_upsert("vid_async_01").unwrap();
+
+        let mut snap = PlayerState {
+            instance_id: 1,
+            video_id: "vid_async_01".to_string(),
+            pause: false,
+            position: 120.0,
+            duration: 300.0,
+            fps: 30.0,
+            state: PlayStatus::Playing,
+            volume: 100.0,
+            mute: false,
+            speed: 1.0,
+            media_title: "https://www.youtube.com/watch?v=vid_async_01".to_string(),
+            format: "best".to_string(),
+            audio_device: "auto".to_string(),
+            sub_tracks: Vec::new(),
+            sid: "no".to_string(),
+            is_live: false,
+        };
+        persist_snapshot_async(&db, &snap, false).await;
+        let h1 = db.history_get("vid_async_01").unwrap().unwrap();
+        assert_eq!(h1.position_sec, 120);
+        assert!(!h1.completed);
+        assert!(h1.title.is_empty());
+
+        snap.media_title = "Valid Title".to_string();
+        snap.position = 299.0;
+        persist_snapshot_async(&db, &snap, true).await;
+        let h2 = db.history_get("vid_async_01").unwrap().unwrap();
+        assert!(h2.completed);
+        assert_eq!(h2.position_sec, 0);
+        assert_eq!(h2.title, "Valid Title");
     }
 }

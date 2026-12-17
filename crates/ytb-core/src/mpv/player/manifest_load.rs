@@ -393,37 +393,36 @@ impl MpvPlayer {
         }
         // --keep-open=yes 下では EOF 後の mpv が pause=true で残るため、
         // loadfile だけでは次項目が一時停止のまま黒画面で止まる（実機検証で確認）。
-        // 読み替えのたびに pause を明示的に解除する
-        self.ipc
-            .read()
-            .await
-            .command(vec![json!("set_property"), json!("pause"), json!(false)])
-            .await?;
-        if reassert_fs {
-            if let Err(e) = self
-                .ipc
-                .read()
-                .await
-                .command(vec![
-                    json!("set_property"),
-                    json!("fullscreen"),
-                    json!(true),
-                ])
-                .await
-            {
-                tracing::warn!(
-                    instance_id = self.instance_id,
-                    error = %e,
-                    "動画切替後のフルスクリーン再保証に失敗"
-                );
-            }
-        }
-        // A-B リピートと字幕選択は動画の切替で引き継がない（FR-37、Issue #428）。
-        // ab-loop-a/b と sid は loadfile では mpv が自動解除しないため明示的に "no" へ戻す
-        let ipc = self.ipc.read().await;
+        // 読み替えのたびに pause 解除・必要時フルスクリーン再保証・A-B リピート/字幕解除を
+        // 1 回の command_batch でまとめて送信する（FR-37、Issue #428）。
+        let mut post_cmds = Vec::with_capacity(if reassert_fs { 5 } else { 4 });
+        post_cmds.push(vec![json!("set_property"), json!("pause"), json!(false)]);
+        let fs_idx = if reassert_fs {
+            post_cmds.push(vec![
+                json!("set_property"),
+                json!("fullscreen"),
+                json!(true),
+            ]);
+            Some(1usize)
+        } else {
+            None
+        };
         for prop in ["ab-loop-a", "ab-loop-b", "sid"] {
-            ipc.command(vec![json!("set_property"), json!(prop), json!("no")])
-                .await?;
+            post_cmds.push(vec![json!("set_property"), json!(prop), json!("no")]);
+        }
+        let results = self.ipc.read().await.command_batch(post_cmds).await?;
+        for (idx, res) in results.into_iter().enumerate() {
+            if Some(idx) == fs_idx {
+                if let Err(e) = res {
+                    tracing::warn!(
+                        instance_id = self.instance_id,
+                        error = %e,
+                        "動画切替後のフルスクリーン再保証に失敗"
+                    );
+                }
+            } else {
+                res?;
+            }
         }
         Ok(())
     }
