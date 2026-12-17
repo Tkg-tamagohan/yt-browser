@@ -838,6 +838,7 @@ fn w2b_2_cs_peak_tree_reduction_matches_cpu_reference_bit_exact() {
     use ytb_player::model::Yuv420Frame;
     use ytb_player::render::{D3d11ZeroCopyFrame, D3d11ZeroCopyRing, GpuYuvRenderer};
 
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let renderer = match GpuYuvRenderer::new_headless() {
         Ok(r) => r,
         Err(err) => {

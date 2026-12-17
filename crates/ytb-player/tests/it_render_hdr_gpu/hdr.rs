@@ -365,6 +365,7 @@ fn p9c_color_001_yuvj420p_probe_and_render_preserve_full_range() {
         right_y >= 247,
         "yuvj420p バイパスで白が Limited 上限(235)へ潰れないこと: right_y={right_y}"
     );
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let renderer = match GpuYuvRenderer::new_headless() {
         Ok(r) => r,
         Err(err) => {
