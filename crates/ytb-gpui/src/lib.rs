@@ -338,18 +338,24 @@ pub fn run() {
         })
     };
 
-    let players = Arc::new(mpv::PlayerManager::new(
-        Arc::clone(&event_sink),
-        Arc::clone(&monitor_provider),
-        db.clone(),
-        paths.socket_dir.clone(),
-        ytdlp_resolver.clone(),
-        wheel_lua_path,
-        Some(paths.log_dir.clone()),
-        http_clients.standard.clone(),
-        popup_close_hook,
-        video_start_hook,
-    ));
+    let players = {
+        // `PlayerManager::new` 内の `Handle::try_current()` が `spawn_blocking` で
+        // `prune_mpv_logs` を非同期退避できるよう、生成スコープのみ Tokio コンテキストへ enter する
+        // （終了時の `rt.block_on(players.close_all())` と衝突させないためスコープ限定）。
+        let _rt_enter = rt_handle.enter();
+        Arc::new(mpv::PlayerManager::new(
+            Arc::clone(&event_sink),
+            Arc::clone(&monitor_provider),
+            db.clone(),
+            paths.socket_dir.clone(),
+            ytdlp_resolver.clone(),
+            wheel_lua_path,
+            Some(paths.log_dir.clone()),
+            http_clients.standard.clone(),
+            popup_close_hook,
+            video_start_hook,
+        ))
+    };
 
     // NG フィルタ構築は完了待機バリア付きで spawn_blocking へ退避する（GPUI-OPT-01）
     let (ng, ng_init_guard) =

@@ -294,17 +294,6 @@ impl D3d11ZeroCopyRing {
             is_10bit,
         })))
     }
-
-    pub fn wake_waiters(&self) {
-        if let Some(pool) = &self.pool {
-            let _free = pool
-                .free_indices
-                .lock()
-                .expect("d3d11 ring free list poisoned");
-            drop(_free);
-            pool.slot_available.notify_all();
-        }
-    }
 }
 
 pub(super) struct D3d11RingSlotLease {

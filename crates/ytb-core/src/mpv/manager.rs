@@ -1363,6 +1363,61 @@ mod tests {
         assert_eq!(old_count, super::MPV_LOG_KEEP);
     }
 
+    /// CORE-OPT-14: Tokio ランタイムへ enter 済みのコンテキストから `PlayerManager::new` を呼ぶと、
+    /// `Handle::try_current()` が `Ok` となり `spawn_blocking` 経由で古いログが掃除され現在 PID ログが保護される。
+    #[tokio::test]
+    async fn player_manager_new_prunes_logs_async_when_tokio_entered() {
+        use super::PlayerManager;
+        use crate::db::Db;
+        use crate::ports::{NoopEventSink, NoopMonitorProvider};
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let pid = std::process::id();
+        let cur_log = dir.path().join(format!("mpv-{pid}-2-1.log"));
+        std::fs::write(&cur_log, b"cur").unwrap();
+        for i in 0..12 {
+            let p = dir.path().join(format!("mpv-2-{i}-1.log"));
+            std::fs::write(&p, b"old").unwrap();
+        }
+
+        let db = Db::connect_in_memory().unwrap();
+        let http = crate::util::http::HttpClients::new().unwrap().standard;
+        let _mgr = PlayerManager::new(
+            Arc::new(NoopEventSink),
+            Arc::new(NoopMonitorProvider),
+            db,
+            PathBuf::from("."),
+            crate::yt::YtDlpResolver::new(None),
+            None,
+            Some(dir.path().to_path_buf()),
+            http,
+            Arc::new(|_, _, _, _| {}),
+            Arc::new(|_| {}),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let old_count = std::fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| n.starts_with("mpv-2-"))
+                .count();
+            if old_count == super::MPV_LOG_KEEP {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "spawn_blocking によるログ掃除が完了しませんでした (old_count={old_count})"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(cur_log.exists());
+    }
+
     /// CORE-OPT-14: `persist_snapshot_async` は必要スカラーのみ抽出して `spawn_blocking(...).await` で
     /// 直列保存し、完了フラグと最終位置の順序逆転・巻き戻りを起こさない。
     #[tokio::test]

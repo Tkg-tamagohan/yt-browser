@@ -1542,6 +1542,20 @@ fn broadcast_reconnect(state: &DemuxThreadState, discard_before_seconds: Option<
     }
 }
 
+/// 未処理の制御要求（`pending_controls > 0`）が無いことを確認した上で `interrupt` を解除する。
+/// 解除中に別スレッドが制御要求を投入した場合は `interrupt` を `true` へ戻し `false` を返す。
+fn clear_interrupt_if_no_pending(interrupt: &AtomicBool, pending_controls: &AtomicUsize) -> bool {
+    if pending_controls.load(Ordering::SeqCst) > 0 {
+        return false;
+    }
+    interrupt.store(false, Ordering::SeqCst);
+    if pending_controls.load(Ordering::SeqCst) > 0 {
+        interrupt.store(true, Ordering::SeqCst);
+        return false;
+    }
+    true
+}
+
 fn process_control(
     ictx: &mut Input,
     state: &DemuxThreadState,
@@ -1556,7 +1570,7 @@ fn process_control(
             ack,
         } => {
             state.pending_controls.fetch_sub(1, Ordering::SeqCst);
-            state.interrupt.store(false, Ordering::Release);
+            let _ = clear_interrupt_if_no_pending(&state.interrupt, &state.pending_controls);
             // 終端を超えた seek では EOF 直前へ clamp し、最終映像フレームを
             // decoder drain で提示できるようにする。ライブ等 duration 不明の入力は clamp しない。
             let seek_target_seconds = if state.duration_seconds.is_finite()
@@ -1568,16 +1582,22 @@ fn process_control(
                 target_seconds
             };
             let mut result = perform_seek(ictx, state.origin_seconds, seek_target_seconds);
-            if result.is_err() {
-                state.interrupt.store(false, Ordering::Release);
+            if result.is_err()
+                && clear_interrupt_if_no_pending(&state.interrupt, &state.pending_controls)
+            {
                 match reopen_input(state) {
                     Ok(mut reopened) => {
-                        state.interrupt.store(false, Ordering::Release);
-                        result =
-                            perform_seek(&mut reopened, state.origin_seconds, seek_target_seconds)
-                                .map(|()| {
-                                    *ictx = reopened;
-                                });
+                        if clear_interrupt_if_no_pending(&state.interrupt, &state.pending_controls)
+                        {
+                            result = perform_seek(
+                                &mut reopened,
+                                state.origin_seconds,
+                                seek_target_seconds,
+                            )
+                            .map(|()| {
+                                *ictx = reopened;
+                            });
+                        }
                     }
                     Err(error) => {
                         result = Err(error);
@@ -1611,7 +1631,7 @@ fn process_control(
             two_phase,
         } => {
             state.pending_controls.fetch_sub(1, Ordering::SeqCst);
-            state.interrupt.store(false, Ordering::Release);
+            let _ = clear_interrupt_if_no_pending(&state.interrupt, &state.pending_controls);
             if aborted.load(Ordering::Acquire) || state.cancel.load(Ordering::Acquire) {
                 let _ = ack.send(Err("ライブ復帰が中断されました".to_string()));
                 return false;
@@ -1622,7 +1642,8 @@ fn process_control(
             }
             match reopen_input_with_abort(state, Arc::clone(&aborted)) {
                 Ok(reopened) => {
-                    state.interrupt.store(false, Ordering::Release);
+                    let _ =
+                        clear_interrupt_if_no_pending(&state.interrupt, &state.pending_controls);
                     if aborted.load(Ordering::Acquire) || state.cancel.load(Ordering::Acquire) {
                         let _ = ack.send(Err("ライブ復帰が中断されました".to_string()));
                         return false;
@@ -1673,7 +1694,8 @@ fn process_control(
                     true
                 }
                 Err(error) => {
-                    state.interrupt.store(false, Ordering::Release);
+                    let _ =
+                        clear_interrupt_if_no_pending(&state.interrupt, &state.pending_controls);
                     let _ = ack.send(Err(error));
                     false
                 }
@@ -2061,7 +2083,10 @@ fn run_demux_thread(
             if !reconnect.needs_reopen || eof {
                 continue;
             }
-            state.interrupt.store(false, Ordering::Release);
+            if !clear_interrupt_if_no_pending(&state.interrupt, &state.pending_controls) {
+                thread::yield_now();
+                continue;
+            }
             let origin_error = reconnect
                 .pending_origin_error
                 .clone()
@@ -2097,13 +2122,7 @@ fn run_demux_thread(
         }
         // 未処理の制御要求（send 進行中を含む）と競合して interrupt を消すと
         // 直後の push_packet 待機で Lost-Wakeup が起きるため、pending_controls を SeqCst で再確認する。
-        if state.pending_controls.load(Ordering::SeqCst) > 0 {
-            thread::yield_now();
-            continue;
-        }
-        state.interrupt.store(false, Ordering::SeqCst);
-        if state.pending_controls.load(Ordering::SeqCst) > 0 {
-            state.interrupt.store(true, Ordering::Release);
+        if !clear_interrupt_if_no_pending(&state.interrupt, &state.pending_controls) {
             thread::yield_now();
             continue;
         }
@@ -4386,29 +4405,66 @@ mod tests {
             });
 
             if round % 3 == 0 {
+                // 本番 `run_demux_thread` は単一スレッドで `push_packet` 中断後に
+                // `clear()` → `push_control(Seek)` を直列実行するため、先に producer を中断・完了させる。
+                interrupt.store(true, Ordering::SeqCst);
+                mem.wake();
+                stream.wake();
+                if prod_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                    cancel.store(true, Ordering::Release);
+                    mem.wake();
+                    stream.close();
+                    let _ = producer.join();
+                    let _ = consumer.join();
+                    panic!("round={round} producer がハング");
+                }
                 stream.clear();
                 stream.push_control(DemuxEvent::Seek {
                     target_seconds: 1.0,
                     generation: round as u64 + 1,
                     cache_leading_frames: false,
                 });
-                interrupt.store(true, Ordering::Release);
-                mem.wake();
-                stream.wake();
             } else {
                 cancel.store(true, Ordering::Release);
                 mem.wake();
                 stream.close();
+                if prod_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                    mem.wake();
+                    stream.close();
+                    let _ = producer.join();
+                    let _ = consumer.join();
+                    panic!("round={round} producer がハング");
+                }
             }
 
-            prod_rx
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap_or_else(|_| panic!("round={round} producer がハング"));
-            cons_rx
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap_or_else(|_| panic!("round={round} consumer がハング"));
+            if cons_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                cancel.store(true, Ordering::Release);
+                mem.wake();
+                stream.close();
+                let _ = producer.join();
+                let _ = consumer.join();
+                panic!("round={round} consumer がハング");
+            }
             producer.join().unwrap();
             consumer.join().unwrap();
         }
+    }
+
+    #[test]
+    fn player_opt_01_clear_interrupt_if_no_pending_preserves_interrupt_when_control_pending() {
+        let interrupt = AtomicBool::new(true);
+        let pending_controls = AtomicUsize::new(1);
+
+        // pending_controls > 0 の間は interrupt を消さず false を返す（再接続・連続シーク割り込み保護）
+        assert!(!clear_interrupt_if_no_pending(
+            &interrupt,
+            &pending_controls
+        ));
+        assert!(interrupt.load(Ordering::Acquire));
+
+        // pending_controls == 0 になれば安全に interrupt を解除して true を返す
+        pending_controls.store(0, Ordering::SeqCst);
+        assert!(clear_interrupt_if_no_pending(&interrupt, &pending_controls));
+        assert!(!interrupt.load(Ordering::Acquire));
     }
 }
