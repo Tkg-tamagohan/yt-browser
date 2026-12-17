@@ -33,7 +33,7 @@ use crate::components::button::{button, ButtonVariant};
 use crate::components::chat_list::{render_chat_list, ChatListOptions};
 use crate::components::scrollbar::{
     autoscroll_capture_layer, autoscroll_overlay, AutoScrollBind, AutoScrollController,
-    ScrollTargetKey, ScrollbarSource, ScrollbarState,
+    ScrollTargetKey, ScrollablePane, ScrollbarSource, VerticalScrollbarView,
 };
 use crate::i18n::{t, Language, SETTING_UI_LANGUAGE};
 use crate::logic::chat::{
@@ -94,7 +94,8 @@ pub struct ChatPopupView {
 
     buffer: ChatBufferState,
     scroll_handle: ScrollHandle,
-    scrollbar: Entity<ScrollbarState>,
+    scrollbar: Entity<VerticalScrollbarView>,
+    pane: Entity<ScrollablePane>,
     autoscroll: Entity<AutoScrollController>,
     flush_task: Option<Task<()>>,
 
@@ -136,7 +137,8 @@ impl ChatPopupView {
             .position_of_instance(init.instance_id, &init.video_id)
             .is_some();
 
-        let scrollbar = cx.new(|_| ScrollbarState::new());
+        let scrollbar = cx.new(|_| VerticalScrollbarView::new());
+        let pane = cx.new(|_| ScrollablePane::new());
         let autoscroll = cx.new(|_| AutoScrollController::new());
         let popup_window_handle = window.window_handle();
 
@@ -146,11 +148,14 @@ impl ChatPopupView {
         }));
         subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
-                let mut changed = this.scrollbar.update(cx, |s, _| s.cancel_drag());
-                changed |= this.autoscroll.update(cx, |a, _| a.cancel());
-                if changed {
-                    window.refresh();
-                }
+                this.scrollbar.update(cx, |s, cx| {
+                    s.cancel_drag(cx);
+                });
+                this.autoscroll.update(cx, |a, cx| {
+                    if a.cancel() {
+                        cx.notify();
+                    }
+                });
             }
         }));
         {
@@ -158,10 +163,16 @@ impl ChatPopupView {
             subscriptions.push(cx.intercept_keystrokes(move |ev, window, cx| {
                 if window.window_handle() == popup_window_handle
                     && matches!(ev.keystroke.key.as_str(), "escape" | "Escape")
-                    && autoscroll_esc.update(cx, |a, _| a.cancel())
+                    && autoscroll_esc.update(cx, |a, cx| {
+                        if a.cancel() {
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    })
                 {
                     cx.stop_propagation();
-                    window.refresh();
                 }
             }));
         }
@@ -169,8 +180,8 @@ impl ChatPopupView {
         let weak_for_close = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             let _ = weak_for_close.update(cx, |view, cx| {
-                view.scrollbar.update(cx, |s, _| {
-                    s.cancel_drag();
+                view.scrollbar.update(cx, |s, cx| {
+                    s.cancel_drag(cx);
                 });
                 view.autoscroll.update(cx, |a, _| {
                     a.cancel();
@@ -220,8 +231,8 @@ impl ChatPopupView {
         let close_task = cx.spawn_in(window, async move |this, cx| {
             if close_rx.await.is_ok() {
                 let _ = this.update_in(cx, |view, window, cx| {
-                    view.scrollbar.update(cx, |s, _| {
-                        s.cancel_drag();
+                    view.scrollbar.update(cx, |s, cx| {
+                        s.cancel_drag(cx);
                     });
                     view.autoscroll.update(cx, |a, _| {
                         a.cancel();
@@ -255,6 +266,7 @@ impl ChatPopupView {
             buffer: ChatBufferState::new(),
             scroll_handle: ScrollHandle::new(),
             scrollbar,
+            pane,
             autoscroll,
             flush_task: None,
             geom_tracker,
@@ -683,8 +695,8 @@ impl ChatPopupView {
         match res {
             Ok(id) => {
                 // 先に panel:<id> を acquire 済みなので、この直後にポップアップを閉じても共有ポーラーは止まらない
-                self.scrollbar.update(cx, |s, _| {
-                    s.cancel_drag();
+                self.scrollbar.update(cx, |s, cx| {
+                    s.cancel_drag(cx);
                 });
                 self.autoscroll.update(cx, |a, _| {
                     a.cancel();
@@ -811,11 +823,14 @@ impl Render for ChatPopupView {
             is_any_scrollbar_dragging: Rc::new(move |cx| sb_for_drag.read(cx).is_dragging()),
             is_blocked: None,
             on_before_interact: None,
+            pane: None,
+            scrollbar: None,
         };
         root.child(render_chat_list(
             &self.buffer.items,
             &self.scroll_handle,
             self.scrollbar.clone(),
+            self.pane.clone(),
             Some(autoscroll_bind),
             ChatListOptions {
                 id: SharedString::from(format!("chat-popup-list-{}", self.video_id)),
@@ -827,6 +842,7 @@ impl Render for ChatPopupView {
             },
             theme,
             lang,
+            cx,
         ))
         .child(autoscroll_overlay(self.autoscroll.clone(), theme))
     }

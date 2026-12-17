@@ -7,12 +7,13 @@
 //! - ポップアップ切替時は先に `POPUP_CONSUMER` を登録してからパネルを閉じ `panel:<id>` を解放
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
-    div, point, prelude::*, px, size, Bounds, Context, FontWeight, IntoElement, ScrollHandle,
-    SharedString, TitlebarOptions, WindowBounds, WindowOptions,
+    div, point, prelude::*, px, size, App, Bounds, Context, Entity, FontWeight, IntoElement,
+    Render, ScrollHandle, SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use tokio::sync::oneshot;
 use ytb_core::chat::popup::parse_popup_geometry;
@@ -26,10 +27,12 @@ use ytb_core::workflow;
 
 use crate::components::button::{button, ButtonVariant};
 use crate::components::chat_list::{render_chat_list, ChatListOptions};
-use crate::components::scrollbar::{ScrollTargetKey, ScrollbarSource, ScrollbarState};
+use crate::components::scrollbar::{
+    AutoScrollBind, ScrollTargetKey, ScrollablePane, ScrollbarSource, VerticalScrollbarView,
+};
 use crate::components::toast::ToastKind;
 use crate::components::tooltip::text_tooltip;
-use crate::i18n::{t, t_fmt};
+use crate::i18n::{t, t_fmt, Language};
 use crate::logic::chat::{
     compact_chat_buffer, enqueue_chat_events, plan_chat_panel_cleanup, plan_chat_panel_reconcile,
     push_buffered_chat_events, reset_chat_buffer, resolve_popup_window_placement,
@@ -38,11 +41,150 @@ use crate::logic::chat::{
 };
 use crate::logic::scrollbar::should_auto_scroll_chat_to_bottom;
 use crate::pages::chat_popup::{ChatPopupInit, ChatPopupView};
+use crate::theme::Theme;
 
 use super::{ChatPanelState, ShellView};
 
 const POPUP_MIN_WIDTH_PX: f32 = 260.0;
 const POPUP_MIN_HEIGHT_PX: f32 = 240.0;
+
+pub(super) type EmbeddedChatPopupCb = Rc<dyn Fn(u32, String, &mut Window, &mut App) + 'static>;
+
+/// 埋め込みライブチャットパネルを `ShellView` から切り離す独立 `Render` Entity。
+pub(super) struct EmbeddedChatView {
+    instance_id: u32,
+    video_id: String,
+    status: Option<String>,
+    buffer: ChatBufferState,
+    scroll_handle: ScrollHandle,
+    scrollbar: Entity<VerticalScrollbarView>,
+    pane: Entity<ScrollablePane>,
+    theme: Theme,
+    lang: Language,
+    tz_offset_minutes: i32,
+    autoscroll: Option<AutoScrollBind>,
+    on_open_popup: EmbeddedChatPopupCb,
+}
+
+impl EmbeddedChatView {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        instance_id: u32,
+        video_id: String,
+        scrollbar: Entity<VerticalScrollbarView>,
+        theme: Theme,
+        lang: Language,
+        tz_offset_minutes: i32,
+        autoscroll: Option<AutoScrollBind>,
+        on_open_popup: EmbeddedChatPopupCb,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            instance_id,
+            video_id,
+            status: None,
+            buffer: ChatBufferState::new(),
+            scroll_handle: ScrollHandle::new(),
+            scrollbar,
+            pane: cx.new(|_| ScrollablePane::new()),
+            theme,
+            lang,
+            tz_offset_minutes,
+            autoscroll,
+            on_open_popup,
+        }
+    }
+
+    pub(super) fn sync_prefs(
+        &mut self,
+        theme: Theme,
+        lang: Language,
+        tz_offset_minutes: i32,
+    ) -> bool {
+        let changed = self.theme.kind != theme.kind
+            || self.lang != lang
+            || self.tz_offset_minutes != tz_offset_minutes;
+        if changed {
+            self.theme = theme;
+            self.lang = lang;
+            self.tz_offset_minutes = tz_offset_minutes;
+        }
+        changed
+    }
+}
+
+impl Render for EmbeddedChatView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let lang = self.lang;
+        let instance_id = self.instance_id;
+        let vid_for_popup = self.video_id.clone();
+        let on_open_popup = Rc::clone(&self.on_open_popup);
+
+        let mut panel_div = div()
+            .id(SharedString::from(format!("p-{instance_id}-chat-panel")))
+            .p_3()
+            .rounded_md()
+            .bg(theme.bg_inset)
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.fg_strong)
+                            .child(t(lang, "chat.title")),
+                    )
+                    .child(
+                        button(
+                            SharedString::from(format!("p-{instance_id}-chat-popup")),
+                            t(lang, "chat.popup"),
+                            ButtonVariant::Ghost,
+                            false,
+                            theme,
+                            move |_, win, cx| {
+                                on_open_popup(instance_id, vid_for_popup.clone(), win, cx);
+                            },
+                        )
+                        .tooltip(text_tooltip(t(lang, "chat.popup.hint"), theme)),
+                    ),
+            );
+
+        if let Some(status) = &self.status {
+            panel_div =
+                panel_div.child(div().text_xs().text_color(theme.warn).child(status.clone()));
+        }
+        panel_div = panel_div.child(render_chat_list(
+            &self.buffer.items,
+            &self.scroll_handle,
+            self.scrollbar.clone(),
+            self.pane.clone(),
+            self.autoscroll.clone(),
+            ChatListOptions {
+                id: SharedString::from(format!("p-{instance_id}-chat-list")),
+                show_author: true,
+                show_badges: true,
+                fill_height: false,
+                font_size_px: 14.0,
+                tz_offset_minutes: self.tz_offset_minutes,
+            },
+            theme,
+            lang,
+            cx,
+        ));
+
+        panel_div
+    }
+}
 
 impl ShellView {
     // =========================================================================
@@ -53,19 +195,69 @@ impl ShellView {
     fn cancel_embedded_chat_scroll_interaction(
         &self,
         instance_id: u32,
-        scrollbar: Option<&gpui::Entity<ScrollbarState>>,
+        scrollbar: Option<&gpui::Entity<VerticalScrollbarView>>,
         cx: &mut gpui::App,
     ) {
         if let Some(sb) = scrollbar {
-            sb.update(cx, |s, _| {
-                s.reset_interaction();
+            sb.update(cx, |s, cx| {
+                s.reset_interaction(cx);
             });
         }
-        self.autoscroll.update(cx, |a, _| {
-            if a.is_active_for(ScrollTargetKey::EmbeddedChat(instance_id)) {
-                a.cancel();
+        self.autoscroll.update(cx, |a, cx| {
+            if a.is_active_for(ScrollTargetKey::EmbeddedChat(instance_id)) && a.cancel() {
+                cx.notify();
             }
         });
+    }
+
+    fn ensure_chat_panel(
+        &mut self,
+        instance_id: u32,
+        video_id: &str,
+        cx: &mut Context<Self>,
+    ) -> &mut ChatPanelState {
+        if !self.chat_panels.contains_key(&instance_id) {
+            let scrollbar = cx.new(|_| VerticalScrollbarView::new());
+            let autoscroll =
+                Some(self.autoscroll_bind(ScrollTargetKey::EmbeddedChat(instance_id), cx));
+            let e_popup = cx.entity().clone();
+            let on_open_popup: EmbeddedChatPopupCb = Rc::new(move |inst, vid, _, cx| {
+                e_popup.update(cx, |this, cx| {
+                    this.open_chat_popup(inst, vid, cx);
+                });
+            });
+            let theme = self.theme;
+            let lang = self.lang;
+            let tz = self.tz_offset_minutes;
+            let vid_owned = video_id.to_string();
+            let sb_for_view = scrollbar.clone();
+            let view = cx.new(|cx| {
+                EmbeddedChatView::new(
+                    instance_id,
+                    vid_owned,
+                    sb_for_view,
+                    theme,
+                    lang,
+                    tz,
+                    autoscroll,
+                    on_open_popup,
+                    cx,
+                )
+            });
+            self.chat_panels.insert(
+                instance_id,
+                ChatPanelState {
+                    video_id: video_id.to_string(),
+                    open: false,
+                    scrollbar,
+                    view,
+                    flush_task: None,
+                },
+            );
+        }
+        self.chat_panels
+            .get_mut(&instance_id)
+            .expect("chat panel inserted above")
     }
 
     pub(super) fn is_chat_panel_open(&self, instance_id: u32, video_id: &str) -> bool {
@@ -109,15 +301,21 @@ impl ShellView {
             .get(&instance_id)
             .is_some_and(|p| p.open && p.video_id == target_vid)
         {
-            let closed_sb = if let Some(panel) = self.chat_panels.get_mut(&instance_id) {
+            let closed = if let Some(panel) = self.chat_panels.get_mut(&instance_id) {
                 panel.flush_task = None;
                 panel.open = false;
-                panel.status = None;
-                Some(panel.scrollbar.clone())
+                Some((panel.scrollbar.clone(), panel.view.clone()))
             } else {
                 None
             };
-            self.cancel_embedded_chat_scroll_interaction(instance_id, closed_sb.as_ref(), cx);
+            if let Some((closed_sb, closed_view)) = closed {
+                closed_view.update(cx, |v, _| {
+                    v.status = None;
+                });
+                self.cancel_embedded_chat_scroll_interaction(instance_id, Some(&closed_sb), cx);
+            } else {
+                self.cancel_embedded_chat_scroll_interaction(instance_id, None, cx);
+            }
             self.cancel_autoscroll(cx);
             let _ = workflow::chat::chat_stop(&target_vid, Some(instance_id), &self.chat_poller);
             cx.notify();
@@ -148,23 +346,22 @@ impl ShellView {
             return;
         }
 
-        let panel = self
-            .chat_panels
-            .entry(instance_id)
-            .or_insert_with(|| ChatPanelState {
-                video_id: target_vid.clone(),
-                open: false,
-                status: None,
-                buffer: ChatBufferState::new(),
-                scroll_handle: ScrollHandle::new(),
-                scrollbar: cx.new(|_| ScrollbarState::new()),
-                flush_task: None,
-            });
-        panel.flush_task = None;
-        compact_chat_buffer(&mut panel.buffer, CHAT_CAP);
-        panel.open = true;
-        panel.status = None;
-        panel.scroll_handle.scroll_to_bottom();
+        let view = {
+            let panel = self.ensure_chat_panel(instance_id, &target_vid, cx);
+            panel.flush_task = None;
+            panel.open = true;
+            panel.view.clone()
+        };
+        let theme = self.theme;
+        let lang = self.lang;
+        let tz = self.tz_offset_minutes;
+        view.update(cx, |v, cx| {
+            v.sync_prefs(theme, lang, tz);
+            compact_chat_buffer(&mut v.buffer, CHAT_CAP);
+            v.status = None;
+            v.scroll_handle.scroll_to_bottom();
+            cx.notify();
+        });
         cx.notify();
     }
 
@@ -499,19 +696,21 @@ impl ShellView {
         video_id: &str,
         cx: &mut Context<Self>,
     ) {
-        let closed_sb = if let Some(panel) = self.chat_panels.get_mut(&instance_id) {
+        let closed = if let Some(panel) = self.chat_panels.get_mut(&instance_id) {
             if panel.video_id == video_id && panel.open {
                 panel.flush_task = None;
                 panel.open = false;
-                panel.status = None;
-                Some(panel.scrollbar.clone())
+                Some((panel.scrollbar.clone(), panel.view.clone()))
             } else {
                 None
             }
         } else {
             None
         };
-        if let Some(sb) = closed_sb {
+        if let Some((sb, view)) = closed {
+            view.update(cx, |v, _| {
+                v.status = None;
+            });
             self.cancel_embedded_chat_scroll_interaction(instance_id, Some(&sb), cx);
         }
         let _ = workflow::chat::chat_stop(video_id, Some(instance_id), &self.chat_poller);
@@ -527,28 +726,42 @@ impl ShellView {
         vid: &str,
         evs: &[ChatEvent],
         schedule_instances: &mut Vec<(u32, String)>,
+        cx: &mut Context<Self>,
     ) {
-        let cards = &self.cards;
-        let players = &self.players;
-        for (&inst, panel) in &mut self.chat_panels {
-            if panel.video_id != vid {
-                continue;
-            }
-            let matches_card = cards.get(&inst).is_some_and(|c| {
-                c.state.video_id == vid || players.position_of_instance(inst, vid).is_some()
-            });
-            if !matches_card {
-                continue;
-            }
-            if panel.open {
-                let dirty = enqueue_chat_events(&mut panel.buffer, evs);
-                if dirty && panel.flush_task.is_none() {
+        let targets: Vec<(u32, bool, bool, Entity<EmbeddedChatView>)> = self
+            .chat_panels
+            .iter()
+            .filter_map(|(&inst, panel)| {
+                if panel.video_id != vid {
+                    return None;
+                }
+                let matches_card = self.cards.get(&inst).is_some_and(|c| {
+                    c.state.video_id == vid
+                        || self.players.position_of_instance(inst, vid).is_some()
+                });
+                if !matches_card {
+                    return None;
+                }
+                Some((
+                    inst,
+                    panel.open,
+                    panel.flush_task.is_none(),
+                    panel.view.clone(),
+                ))
+            })
+            .collect();
+        for (inst, is_open, no_task, view) in targets {
+            if is_open {
+                let dirty = view.update(cx, |v, _| enqueue_chat_events(&mut v.buffer, evs));
+                if dirty && no_task {
                     schedule_instances.push((inst, vid.to_string()));
                 }
             } else {
                 // 一時閉鎖中（ポップアップ表示中等）も共有ポーラー稼働中は
                 // タイマーを起動せずメモリ内へ蓄積し、再開時に一括反映する
-                push_buffered_chat_events(&mut panel.buffer, evs, CHAT_CAP);
+                view.update(cx, |v, _| {
+                    push_buffered_chat_events(&mut v.buffer, evs, CHAT_CAP);
+                });
             }
         }
     }
@@ -562,7 +775,7 @@ impl ShellView {
         // （連続再生遷移窓でカード更新前のパネルにも確実に届けるため PlayerManager 側も照合）
         let mut schedule_instances: Vec<(u32, String)> = Vec::new();
         for_each_chat_event_group(events, |vid, evs| {
-            self.dispatch_chat_events_for_video(vid, evs, &mut schedule_instances);
+            self.dispatch_chat_events_for_video(vid, evs, &mut schedule_instances, cx);
         });
 
         for (inst, vid) in schedule_instances {
@@ -575,24 +788,35 @@ impl ShellView {
                         c.state.video_id == vid
                             || view.players.position_of_instance(inst, &vid).is_some()
                     });
-                    if let Some(panel) = view.chat_panels.get_mut(&inst) {
-                        panel.flush_task = None;
-                        if !matches_card || panel.video_id != vid || !panel.open {
-                            return;
-                        }
-                        compact_chat_buffer(&mut panel.buffer, CHAT_CAP);
-                        let metrics =
-                            ScrollbarSource::Scroll(panel.scroll_handle.clone()).metrics();
-                        let is_user_scrolling = panel.scrollbar.read(cx).is_dragging()
-                            || view
-                                .autoscroll
-                                .read(cx)
-                                .is_active_for(ScrollTargetKey::EmbeddedChat(inst));
+                    let Some((panel_open, panel_vid, sb_entity, chat_view)) =
+                        view.chat_panels.get_mut(&inst).map(|panel| {
+                            panel.flush_task = None;
+                            (
+                                panel.open,
+                                panel.video_id.clone(),
+                                panel.scrollbar.clone(),
+                                panel.view.clone(),
+                            )
+                        })
+                    else {
+                        return;
+                    };
+                    if !matches_card || panel_vid != vid || !panel_open {
+                        return;
+                    }
+                    let is_user_scrolling = sb_entity.read(cx).is_dragging()
+                        || view
+                            .autoscroll
+                            .read(cx)
+                            .is_active_for(ScrollTargetKey::EmbeddedChat(inst));
+                    chat_view.update(cx, |v, cx| {
+                        compact_chat_buffer(&mut v.buffer, CHAT_CAP);
+                        let metrics = ScrollbarSource::Scroll(v.scroll_handle.clone()).metrics();
                         if should_auto_scroll_chat_to_bottom(metrics, is_user_scrolling) {
-                            panel.scroll_handle.scroll_to_bottom();
+                            v.scroll_handle.scroll_to_bottom();
                         }
                         cx.notify();
-                    }
+                    });
                 });
             });
             if let Some(panel) = self.chat_panels.get_mut(&inst) {
@@ -603,21 +827,28 @@ impl ShellView {
 
     pub(super) fn handle_chat_status(&mut self, status: ChatStatus, cx: &mut Context<Self>) {
         if let Some(vid) = status.video_id.as_deref() {
-            let mut changed = false;
-            for (&inst, panel) in &mut self.chat_panels {
-                if panel.open
-                    && panel.video_id == vid
-                    && self.cards.get(&inst).is_some_and(|c| {
-                        c.state.video_id == vid
-                            || self.players.position_of_instance(inst, vid).is_some()
-                    })
-                {
-                    panel.status = Some(status.message.clone());
-                    changed = true;
-                }
-            }
-            if changed {
-                cx.notify();
+            let targets: Vec<Entity<EmbeddedChatView>> = self
+                .chat_panels
+                .iter()
+                .filter_map(|(&inst, panel)| {
+                    if panel.open
+                        && panel.video_id == vid
+                        && self.cards.get(&inst).is_some_and(|c| {
+                            c.state.video_id == vid
+                                || self.players.position_of_instance(inst, vid).is_some()
+                        })
+                    {
+                        Some(panel.view.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for view in targets {
+                view.update(cx, |v, cx| {
+                    v.status = Some(status.message.clone());
+                    cx.notify();
+                });
             }
         }
         if status.level != "info" {
@@ -634,17 +865,24 @@ impl ShellView {
     }
 
     pub(super) fn handle_chat_reset(&mut self, reset: ChatReset, cx: &mut Context<Self>) {
-        let mut changed = false;
-        for panel in self.chat_panels.values_mut() {
-            // 遷移窓中の旧カード video_id 宛てリセットで新動画パネルを消去しないよう panel.video_id 一致のみ対象にする
-            if panel.video_id == reset.video_id {
-                panel.flush_task = None;
-                reset_chat_buffer(&mut panel.buffer);
-                changed = true;
-            }
-        }
-        if changed {
-            cx.notify();
+        let targets: Vec<Entity<EmbeddedChatView>> = self
+            .chat_panels
+            .values_mut()
+            .filter_map(|panel| {
+                // 遷移窓中の旧カード video_id 宛てリセットで新動画パネルを消去しないよう panel.video_id 一致のみ対象にする
+                if panel.video_id == reset.video_id {
+                    panel.flush_task = None;
+                    Some(panel.view.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for view in targets {
+            view.update(cx, |v, cx| {
+                reset_chat_buffer(&mut v.buffer);
+                cx.notify();
+            });
         }
     }
 
@@ -679,23 +917,22 @@ impl ShellView {
         }
         self.cancel_embedded_chat_scroll_interaction(instance_id, None, cx);
 
-        let panel = self
-            .chat_panels
-            .entry(instance_id)
-            .or_insert_with(|| ChatPanelState {
-                video_id: video_id.clone(),
-                open: false,
-                status: None,
-                buffer: ChatBufferState::new(),
-                scroll_handle: ScrollHandle::new(),
-                scrollbar: cx.new(|_| ScrollbarState::new()),
-                flush_task: None,
-            });
-        panel.flush_task = None;
-        compact_chat_buffer(&mut panel.buffer, CHAT_CAP);
-        panel.open = true;
-        panel.status = None;
-        panel.scroll_handle.scroll_to_bottom();
+        let view = {
+            let panel = self.ensure_chat_panel(instance_id, &video_id, cx);
+            panel.flush_task = None;
+            panel.open = true;
+            panel.view.clone()
+        };
+        let theme = self.theme;
+        let lang = self.lang;
+        let tz = self.tz_offset_minutes;
+        view.update(cx, |v, cx| {
+            v.sync_prefs(theme, lang, tz);
+            compact_chat_buffer(&mut v.buffer, CHAT_CAP);
+            v.status = None;
+            v.scroll_handle.scroll_to_bottom();
+            cx.notify();
+        });
         cx.notify();
     }
 
@@ -818,79 +1055,19 @@ impl ShellView {
     pub(super) fn render_chat_panel(
         &self,
         instance_id: u32,
-        video_id: &str,
+        _video_id: &str,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let Some(panel) = self.chat_panels.get(&instance_id) else {
+            return div().into_any_element();
+        };
         let theme = self.theme;
         let lang = self.lang;
-        let vid_for_popup = self
-            .chat_panels
-            .get(&instance_id)
-            .map(|p| p.video_id.clone())
-            .unwrap_or_else(|| video_id.to_string());
-
-        let mut panel_div = div()
-            .id(SharedString::from(format!("p-{instance_id}-chat-panel")))
-            .p_3()
-            .rounded_md()
-            .bg(theme.bg_inset)
-            .border_1()
-            .border_color(theme.border)
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.fg_strong)
-                            .child(t(lang, "chat.title")),
-                    )
-                    .child(
-                        button(
-                            SharedString::from(format!("p-{instance_id}-chat-popup")),
-                            t(lang, "chat.popup"),
-                            ButtonVariant::Ghost,
-                            false,
-                            theme,
-                            cx.listener(move |this, _, _, cx| {
-                                this.open_chat_popup(instance_id, vid_for_popup.clone(), cx);
-                            }),
-                        )
-                        .tooltip(text_tooltip(t(lang, "chat.popup.hint"), theme)),
-                    ),
-            );
-
-        if let Some(panel) = self.chat_panels.get(&instance_id) {
-            if let Some(status) = &panel.status {
-                panel_div =
-                    panel_div.child(div().text_xs().text_color(theme.warn).child(status.clone()));
-            }
-            panel_div = panel_div.child(render_chat_list(
-                &panel.buffer.items,
-                &panel.scroll_handle,
-                panel.scrollbar.clone(),
-                Some(self.autoscroll_bind(ScrollTargetKey::EmbeddedChat(instance_id), cx)),
-                ChatListOptions {
-                    id: SharedString::from(format!("p-{instance_id}-chat-list")),
-                    show_author: true,
-                    show_badges: true,
-                    fill_height: false,
-                    font_size_px: 14.0,
-                    tz_offset_minutes: self.tz_offset_minutes,
-                },
-                theme,
-                lang,
-            ));
-        }
-
-        panel_div
+        let tz = self.tz_offset_minutes;
+        panel.view.update(cx, |v, _| {
+            v.sync_prefs(theme, lang, tz);
+        });
+        panel.view.clone().into_any_element()
     }
 }
 

@@ -1,20 +1,20 @@
 //! 共通スクロールアダプタ・ホバー展開型垂直スクロールバー・中ボタンオートスクロール。
 //!
 //! 3 層一方向依存（C-07: rust-cycles）に従い、`crate::logic::scrollbar`・`crate::theme::Theme`・
-//! `gpui` のみに依存する。`ScrollbarState` および `AutoScrollController` は `Render` 非実装の
-//! 状態専用 `Entity` とし、親ビューの `cx.notify()` に依存せず `window.refresh()` で再描画を
-//! 要求する（GPUI 0.3.0 では `window.refresh()` によりビューキャッシュが無効化され次フレームが
-//! 再描画されるため、描画責務を親ビュー側へ委譲したまま状態更新を疎結合に保てる）。
+//! `gpui` のみに依存する。`VerticalScrollbarView`・`ScrollablePane`・`AutoScrollOverlayView` を
+//! 独立 `Render` Entity として構成し、ホバー・ドラッグ・オートスクロールによる再描画を
+//! 対象ペインとスクロールバー／オーバーレイ Entity の `cx.notify()` へ局所化して
+//! 全画面キャッシュを破棄する `window.refresh()` を排除する。
 
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Instant;
 
 use gpui::{
-    canvas, div, fill, point, prelude::*, px, quad, size, App, BorderStyle, Bounds, DispatchPhase,
-    Div, Edges, ElementId, Entity, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, ScrollHandle,
-    UniformListScrollHandle, Window,
+    canvas, div, fill, point, prelude::*, px, quad, size, AnyElement, App, BorderStyle, Bounds,
+    Context, DispatchPhase, Div, Edges, ElementId, Entity, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollEvent, ScrollHandle,
+    UniformListScrollHandle, WeakEntity, Window,
 };
 
 use crate::logic::scrollbar::{
@@ -226,16 +226,157 @@ pub type ScrollbarBlockedCb = Rc<dyn Fn(&App) -> bool + 'static>;
 /// スクロールバー左押下・中ボタン開始時に外クリック相当のオーバーレイ閉鎖・フォーカス解除を行う事前フック。
 pub type ScrollbarPreInteractCb = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
 
+/// スクロール対象コンテンツの描画境界を独立 `Render` Entity 化するラッパビュー。
+///
+/// ドラッグやオートスクロールでのオフセット更新時に `window.refresh()` を使わず、
+/// 対象ペインとスクロールバーのみを `cx.notify()` で再描画する。
+#[derive(Default)]
+pub struct ScrollablePane {
+    frame_element: Option<AnyElement>,
+}
+
+impl ScrollablePane {
+    pub fn new() -> Self {
+        Self {
+            frame_element: None,
+        }
+    }
+
+    pub fn set_content(&mut self, element: impl IntoElement) {
+        self.frame_element = Some(element.into_any_element());
+    }
+}
+
+impl Render for ScrollablePane {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        self.frame_element
+            .take()
+            .unwrap_or_else(|| div().into_any_element())
+    }
+}
+
+#[derive(Clone)]
+struct ScrollbarBinding {
+    id: ElementId,
+    source: ScrollbarSource,
+    theme: Theme,
+    is_blocked: Option<ScrollbarBlockedCb>,
+    on_before_interact: Option<ScrollbarPreInteractCb>,
+    pane: Option<WeakEntity<ScrollablePane>>,
+}
+
+/// ホバー展開・ドラッグ状態の視覚再描画を自己完結させる独立 `Render` スクロールバー Entity。
+pub struct VerticalScrollbarView {
+    state: ScrollbarState,
+    binding: Option<ScrollbarBinding>,
+}
+
+impl Default for VerticalScrollbarView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VerticalScrollbarView {
+    pub fn new() -> Self {
+        Self {
+            state: ScrollbarState::new(),
+            binding: None,
+        }
+    }
+
+    pub fn state(&self) -> &ScrollbarState {
+        &self.state
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.state.is_dragging()
+    }
+
+    pub fn is_hovered(&self) -> bool {
+        self.state.is_hovered()
+    }
+
+    /// ドラッグ中であれば解除して自身を `cx.notify()` し、`true` を返す。
+    pub fn cancel_drag(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.state.cancel_drag() {
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// アンマウント時等にドラッグ・ホバー状態を解除して自身を `cx.notify()` する。
+    pub fn reset_interaction(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.state.reset_interaction() {
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn sync_binding(
+        &mut self,
+        id: impl Into<ElementId>,
+        source: ScrollbarSource,
+        theme: Theme,
+        is_blocked: Option<ScrollbarBlockedCb>,
+        on_before_interact: Option<ScrollbarPreInteractCb>,
+        pane: Option<WeakEntity<ScrollablePane>>,
+    ) {
+        self.binding = Some(ScrollbarBinding {
+            id: id.into(),
+            source,
+            theme,
+            is_blocked,
+            on_before_interact,
+            pane,
+        });
+    }
+}
+
+impl Render for VerticalScrollbarView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(b) = self.binding.as_ref() else {
+            return div().into_any_element();
+        };
+        vertical_scrollbar_overlay(
+            b.id.clone(),
+            b.source.clone(),
+            cx.entity(),
+            b.theme,
+            b.is_blocked.clone(),
+            b.on_before_interact.clone(),
+            b.pane.clone(),
+        )
+        .into_any_element()
+    }
+}
+
+fn notify_scroll_targets(
+    scrollbar: &Entity<VerticalScrollbarView>,
+    pane: Option<&WeakEntity<ScrollablePane>>,
+    cx: &mut App,
+) {
+    if let Some(p) = pane.and_then(WeakEntity::upgrade) {
+        p.update(cx, |_, cx| cx.notify());
+    }
+    scrollbar.update(cx, |_, cx| cx.notify());
+}
+
 /// ホバー展開型の垂直スクロールバーオーバーレイ要素を構築する。
 ///
 /// 親コンテナは `.relative()` とし、必ず「先にスクロール本体、後に本オーバーレイ」の順で配置する。
 pub fn vertical_scrollbar_overlay(
     id: impl Into<ElementId>,
     source: ScrollbarSource,
-    state: Entity<ScrollbarState>,
+    state: Entity<VerticalScrollbarView>,
     theme: Theme,
     is_blocked: Option<ScrollbarBlockedCb>,
     on_before_interact: Option<ScrollbarPreInteractCb>,
+    pane: Option<WeakEntity<ScrollablePane>>,
 ) -> impl IntoElement {
     let state_hover = state.clone();
     let source_hover = source.clone();
@@ -243,16 +384,18 @@ pub fn vertical_scrollbar_overlay(
     let state_down = state.clone();
     let source_down = source.clone();
     let blocked_down = is_blocked;
+    let pane_down = pane.clone();
     let state_up = state.clone();
     let state_up_out = state.clone();
     let state_paint = state.clone();
     let source_paint = source;
+    let pane_paint = pane;
 
     let canvas_el = canvas(
         {
             let state_prepaint = state.clone();
             move |bounds, _window, cx| {
-                let cell = state_prepaint.read(cx).track_bounds_cell();
+                let cell = state_prepaint.read(cx).state.track_bounds_cell();
                 cell.set(Some((
                     f32::from(bounds.origin.y),
                     f32::from(bounds.size.height),
@@ -262,7 +405,7 @@ pub fn vertical_scrollbar_overlay(
         },
         move |canvas_bounds, _prepaint, window, cx| {
             let (hovered, dragging_grab) = {
-                let s = state_paint.read(cx);
+                let s = &state_paint.read(cx).state;
                 (s.hovered, s.dragging_grab_offset_y)
             };
 
@@ -273,7 +416,7 @@ pub fn vertical_scrollbar_overlay(
                 // リサイズ・DPI 変更・コンテンツ減少等で非スクロール／極小領域になったらドラッグとホバーを安全解除する
                 if dragging_grab.is_some() || hovered {
                     state_paint.update(cx, |s, _| {
-                        s.reset_interaction();
+                        s.state.reset_interaction();
                     });
                 }
                 return;
@@ -301,39 +444,39 @@ pub fn vertical_scrollbar_overlay(
             if dragging_grab.is_some() {
                 let state_move = state_paint.clone();
                 let source_move = source_paint.clone();
-                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                let pane_move = pane_paint.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _window, cx| {
                     if phase != DispatchPhase::Bubble {
                         return;
                     }
                     if ev.pressed_button != Some(MouseButton::Left) {
-                        if state_move.update(cx, |s, _| s.cancel_drag()) {
-                            window.refresh();
-                        }
+                        state_move.update(cx, |s, cx| {
+                            s.cancel_drag(cx);
+                        });
                         return;
                     }
                     let grab_offset_y = {
-                        let s = state_move.read(cx);
+                        let s = &state_move.read(cx).state;
                         s.dragging_grab_offset_y
                     };
                     let Some(grab_offset_y) = grab_offset_y else {
                         return;
                     };
                     let Some((src_bounds, metrics)) = source_move.snapshot() else {
-                        state_move.update(cx, |s, _| {
-                            s.cancel_drag();
+                        state_move.update(cx, |s, cx| {
+                            s.cancel_drag(cx);
                         });
-                        window.refresh();
                         return;
                     };
                     let Some(cur_geom) = compute_thumb_geometry(metrics) else {
-                        state_move.update(cx, |s, _| {
-                            s.cancel_drag();
+                        state_move.update(cx, |s, cx| {
+                            s.cancel_drag(cx);
                         });
-                        window.refresh();
                         return;
                     };
                     let local_y = state_move
                         .read(cx)
+                        .state
                         .local_y_from_window(f32::from(ev.position.y))
                         .unwrap_or_else(|| {
                             f32::from(ev.position.y) - f32::from(src_bounds.origin.y)
@@ -342,18 +485,18 @@ pub fn vertical_scrollbar_overlay(
                         scroll_top_from_drag(local_y, grab_offset_y, cur_geom, metrics.max_scroll_y)
                     {
                         source_move.set_scroll_top(next_top);
-                        window.refresh();
+                        notify_scroll_targets(&state_move, pane_move.as_ref(), cx);
                     }
                 });
 
                 let state_win_up = state_paint.clone();
-                window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _window, cx| {
                     if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left {
                         return;
                     }
-                    if state_win_up.update(cx, |s, _| s.cancel_drag()) {
-                        window.refresh();
-                    }
+                    state_win_up.update(cx, |s, cx| {
+                        s.cancel_drag(cx);
+                    });
                 });
             }
         },
@@ -367,7 +510,7 @@ pub fn vertical_scrollbar_overlay(
         .bottom_0()
         .right_0()
         .w(px(SCROLLBAR_TRACK_WIDTH_PX))
-        .on_hover(move |hovered: &bool, window, cx| {
+        .on_hover(move |hovered: &bool, _window, cx| {
             // モーダル表示中や非スクロール領域へのホバー進入では状態変更も再描画も行わない（完全透過）
             if *hovered
                 && (blocked_hover.as_ref().is_some_and(|f| f(cx))
@@ -378,10 +521,11 @@ pub fn vertical_scrollbar_overlay(
             {
                 return;
             }
-            let changed = state_hover.update(cx, |s, _| s.set_hovered(*hovered));
-            if changed {
-                window.refresh();
-            }
+            state_hover.update(cx, |s, cx| {
+                if s.state.set_hovered(*hovered) {
+                    cx.notify();
+                }
+            });
         })
         .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
             if blocked_down.as_ref().is_some_and(|f| f(cx)) {
@@ -396,6 +540,7 @@ pub fn vertical_scrollbar_overlay(
             };
             let local_y = state_down
                 .read(cx)
+                .state
                 .local_y_from_window(f32::from(ev.position.y))
                 .unwrap_or_else(|| f32::from(ev.position.y) - f32::from(src_bounds.origin.y));
 
@@ -406,127 +551,157 @@ pub fn vertical_scrollbar_overlay(
 
             if geom.contains_y(local_y) {
                 let grab_offset_y = local_y - geom.thumb_top;
-                state_down.update(cx, |s, _| s.begin_drag(grab_offset_y));
-                window.refresh();
+                state_down.update(cx, |s, cx| {
+                    s.state.begin_drag(grab_offset_y);
+                    cx.notify();
+                });
             } else if let Some((new_scroll_top, grab_offset_y)) =
                 scroll_top_from_track_click(local_y, geom, metrics.max_scroll_y)
             {
                 source_down.set_scroll_top(new_scroll_top);
-                state_down.update(cx, |s, _| s.begin_drag(grab_offset_y));
-                window.refresh();
+                state_down.update(cx, |s, cx| {
+                    s.state.begin_drag(grab_offset_y);
+                    cx.notify();
+                });
+                if let Some(p) = pane_down.as_ref().and_then(WeakEntity::upgrade) {
+                    p.update(cx, |_, cx| cx.notify());
+                }
             }
         })
-        .on_mouse_up(MouseButton::Left, move |_, window, cx| {
-            if state_up.update(cx, |s, _| s.cancel_drag()) {
-                window.refresh();
-            }
+        .on_mouse_up(MouseButton::Left, move |_, _window, cx| {
+            state_up.update(cx, |s, cx| {
+                s.cancel_drag(cx);
+            });
         })
-        .on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
-            if state_up_out.update(cx, |s, _| s.cancel_drag()) {
-                window.refresh();
-            }
+        .on_mouse_up_out(MouseButton::Left, move |_, _window, cx| {
+            state_up_out.update(cx, |s, cx| {
+                s.cancel_drag(cx);
+            });
         })
         .child(canvas_el)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn wrap_scroll_with_container(
+    container: Div,
+    content: impl IntoElement,
+    id: impl Into<ElementId>,
+    source: ScrollbarSource,
+    scrollbar: Entity<VerticalScrollbarView>,
+    pane: Entity<ScrollablePane>,
+    theme: Theme,
+    autoscroll: Option<AutoScrollBind>,
+    cx: &mut App,
+) -> Entity<ScrollablePane> {
+    let is_blocked = autoscroll.as_ref().and_then(|b| b.is_blocked.clone());
+    let on_before_interact = autoscroll
+        .as_ref()
+        .and_then(|b| b.on_before_interact.clone());
+    let pane_weak = pane.downgrade();
+    let sb_weak = scrollbar.downgrade();
+    scrollbar.update(cx, |v, _| {
+        v.sync_binding(
+            id,
+            source.clone(),
+            theme,
+            is_blocked,
+            on_before_interact,
+            Some(pane_weak.clone()),
+        );
+    });
+    let wrapped = container.child(content).child(scrollbar);
+    let wrapped = if let Some(mut bind) = autoscroll {
+        bind.pane = Some(pane_weak);
+        bind.scrollbar = Some(sb_weak);
+        attach_middle_autoscroll(wrapped, source, bind)
+    } else {
+        wrapped
+    };
+    pane.update(cx, |p, _| {
+        p.set_content(wrapped);
+    });
+    pane
+}
+
 /// 残り高埋め（`flex1`）スクロールコンテナへ垂直スクロールバーと中ボタンオートスクロールを重ねるラッパ。
+#[allow(clippy::too_many_arguments)]
 pub fn wrap_scroll_flex1(
     content: impl IntoElement,
     id: impl Into<ElementId>,
     source: ScrollbarSource,
-    state: Entity<ScrollbarState>,
+    scrollbar: Entity<VerticalScrollbarView>,
+    pane: Entity<ScrollablePane>,
     theme: Theme,
     autoscroll: Option<AutoScrollBind>,
-) -> Div {
-    let is_blocked = autoscroll.as_ref().and_then(|b| b.is_blocked.clone());
-    let on_before_interact = autoscroll
-        .as_ref()
-        .and_then(|b| b.on_before_interact.clone());
-    let wrapped = div()
-        .relative()
-        .flex_1()
-        .min_h_0()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .child(content)
-        .child(vertical_scrollbar_overlay(
-            id,
-            source.clone(),
-            state,
-            theme,
-            is_blocked,
-            on_before_interact,
-        ));
-    if let Some(bind) = autoscroll {
-        attach_middle_autoscroll(wrapped, source, bind)
-    } else {
-        wrapped
-    }
+    cx: &mut App,
+) -> Entity<ScrollablePane> {
+    wrap_scroll_with_container(
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .flex_col(),
+        content,
+        id,
+        source,
+        scrollbar,
+        pane,
+        theme,
+        autoscroll,
+        cx,
+    )
 }
 
 /// 子高追従（`fit`、例: `max_h(320px)` / `max_h(240px)`）スクロールコンテナへ垂直スクロールバーと中ボタンオートスクロールを重ねるラッパ。
+#[allow(clippy::too_many_arguments)]
 pub fn wrap_scroll_fit(
     content: impl IntoElement,
     id: impl Into<ElementId>,
     source: ScrollbarSource,
-    state: Entity<ScrollbarState>,
+    scrollbar: Entity<VerticalScrollbarView>,
+    pane: Entity<ScrollablePane>,
     theme: Theme,
     autoscroll: Option<AutoScrollBind>,
-) -> Div {
-    let is_blocked = autoscroll.as_ref().and_then(|b| b.is_blocked.clone());
-    let on_before_interact = autoscroll
-        .as_ref()
-        .and_then(|b| b.on_before_interact.clone());
-    let wrapped = div()
-        .relative()
-        .w_full()
-        .child(content)
-        .child(vertical_scrollbar_overlay(
-            id,
-            source.clone(),
-            state,
-            theme,
-            is_blocked,
-            on_before_interact,
-        ));
-    if let Some(bind) = autoscroll {
-        attach_middle_autoscroll(wrapped, source, bind)
-    } else {
-        wrapped
-    }
+    cx: &mut App,
+) -> Entity<ScrollablePane> {
+    wrap_scroll_with_container(
+        div().relative().w_full(),
+        content,
+        id,
+        source,
+        scrollbar,
+        pane,
+        theme,
+        autoscroll,
+        cx,
+    )
 }
 
 /// 親の確定サイズへ全面フィット（`size_full`、仮想リスト用）しつつ垂直スクロールバーと中ボタンオートスクロールを重ねるラッパ。
+#[allow(clippy::too_many_arguments)]
 pub fn wrap_scroll_size_full(
     content: impl IntoElement,
     id: impl Into<ElementId>,
     source: ScrollbarSource,
-    state: Entity<ScrollbarState>,
+    scrollbar: Entity<VerticalScrollbarView>,
+    pane: Entity<ScrollablePane>,
     theme: Theme,
     autoscroll: Option<AutoScrollBind>,
-) -> Div {
-    let is_blocked = autoscroll.as_ref().and_then(|b| b.is_blocked.clone());
-    let on_before_interact = autoscroll
-        .as_ref()
-        .and_then(|b| b.on_before_interact.clone());
-    let wrapped = div()
-        .relative()
-        .size_full()
-        .child(content)
-        .child(vertical_scrollbar_overlay(
-            id,
-            source.clone(),
-            state,
-            theme,
-            is_blocked,
-            on_before_interact,
-        ));
-    if let Some(bind) = autoscroll {
-        attach_middle_autoscroll(wrapped, source, bind)
-    } else {
-        wrapped
-    }
+    cx: &mut App,
+) -> Entity<ScrollablePane> {
+    wrap_scroll_with_container(
+        div().relative().size_full(),
+        content,
+        id,
+        source,
+        scrollbar,
+        pane,
+        theme,
+        autoscroll,
+        cx,
+    )
 }
 
 // =============================================================================
@@ -598,6 +773,8 @@ struct AutoScrollSession {
     phase: AutoScrollPhase,
     target_key: ScrollTargetKey,
     source: ScrollbarSource,
+    pane: Option<WeakEntity<ScrollablePane>>,
+    scrollbar: Option<WeakEntity<VerticalScrollbarView>>,
     anchor_pos: Point<Pixels>,
     cursor_pos: Point<Pixels>,
     max_drag_distance_px: f32,
@@ -692,6 +869,8 @@ impl AutoScrollController {
             phase: AutoScrollPhase::HoldingMiddle,
             target_key,
             source,
+            pane: None,
+            scrollbar: None,
             anchor_pos,
             cursor_pos: anchor_pos,
             max_drag_distance_px: 0.0,
@@ -700,6 +879,29 @@ impl AutoScrollController {
             frame_scheduled: false,
         });
         true
+    }
+
+    pub fn set_active_targets(
+        &mut self,
+        pane: Option<WeakEntity<ScrollablePane>>,
+        scrollbar: Option<WeakEntity<VerticalScrollbarView>>,
+    ) {
+        if let Some(session) = self.session.as_mut() {
+            session.pane = pane;
+            session.scrollbar = scrollbar;
+        }
+    }
+
+    fn active_targets(
+        &self,
+    ) -> (
+        Option<WeakEntity<ScrollablePane>>,
+        Option<WeakEntity<VerticalScrollbarView>>,
+    ) {
+        self.session
+            .as_ref()
+            .map(|s| (s.pane.clone(), s.scrollbar.clone()))
+            .unwrap_or((None, None))
     }
 
     /// アクティブセッションを即座に強制解除する。解除が発生したら `true` を返す。
@@ -919,6 +1121,8 @@ pub struct AutoScrollBind {
     pub is_blocked: Option<ScrollbarBlockedCb>,
     /// スクロールバー左押下・中ボタン開始時に外クリック相当のオーバーレイ閉鎖・フォーカス解除を行う事前フック。
     pub on_before_interact: Option<ScrollbarPreInteractCb>,
+    pub pane: Option<WeakEntity<ScrollablePane>>,
+    pub scrollbar: Option<WeakEntity<VerticalScrollbarView>>,
 }
 
 /// スクロールラッパ `Div` へ `MouseButton::Middle` によるオートスクロール開始および
@@ -935,29 +1139,41 @@ pub fn attach_middle_autoscroll(
             move |ev: &MouseDownEvent, window, cx| {
                 let blocked = (bind.is_any_scrollbar_dragging)(cx)
                     || bind.is_blocked.as_ref().is_some_and(|f| f(cx));
-                let started = bind.controller.update(cx, |ctrl, _| {
-                    ctrl.start(
+                let pane = bind.pane.clone();
+                let scrollbar = bind.scrollbar.clone();
+                let started = bind.controller.update(cx, |ctrl, cx| {
+                    let ok = ctrl.start(
                         bind.target_key,
                         source.clone(),
                         ev.position,
                         blocked,
                         Instant::now(),
-                    )
+                    );
+                    if ok {
+                        ctrl.set_active_targets(pane, scrollbar);
+                        cx.notify();
+                    }
+                    ok
                 });
                 if started {
                     if let Some(cb) = &bind.on_before_interact {
                         cb(window, cx);
                     }
                     cx.stop_propagation();
-                    window.refresh();
                 }
             },
         )
-        .on_mouse_up(MouseButton::Middle, move |_, window, cx| {
+        .on_mouse_up(MouseButton::Middle, move |_, _window, cx| {
             // 初回アクティブ描画より前の同一 VSync 内で短押し解放された場合も漏らさず Toggled へ遷移させる
-            if ctrl_up.update(cx, |ctrl, _| ctrl.on_middle_up(Instant::now())) {
+            if ctrl_up.update(cx, |ctrl, cx| {
+                if ctrl.on_middle_up(Instant::now()) {
+                    cx.notify();
+                    true
+                } else {
+                    false
+                }
+            }) {
                 cx.stop_propagation();
-                window.refresh();
             }
         })
 }
@@ -968,19 +1184,36 @@ fn schedule_autoscroll_frame(
     window: &mut Window,
 ) {
     window.on_next_frame(move |window, cx| {
-        let outcome = controller.update(cx, |c, _| c.step_frame_for(session_id, Instant::now()));
+        let (outcome, pane, scrollbar) = controller.update(cx, |c, cx| {
+            let outcome = c.step_frame_for(session_id, Instant::now());
+            let (pane, scrollbar) = c.active_targets();
+            match outcome {
+                AutoScrollTickOutcome::ScrolledContinue
+                | AutoScrollTickOutcome::CancelledUnavailable => {
+                    cx.notify();
+                }
+                AutoScrollTickOutcome::PendingContinue
+                | AutoScrollTickOutcome::StoppedIdle
+                | AutoScrollTickOutcome::Inactive => {}
+            }
+            (outcome, pane, scrollbar)
+        });
         match outcome {
             AutoScrollTickOutcome::ScrolledContinue => {
-                window.refresh();
+                if let Some(p) = pane.and_then(|w| w.upgrade()) {
+                    p.update(cx, |_, cx| cx.notify());
+                }
+                if let Some(sb) = scrollbar.and_then(|w| w.upgrade()) {
+                    sb.update(cx, |_, cx| cx.notify());
+                }
                 schedule_autoscroll_frame(controller, session_id, window);
             }
             AutoScrollTickOutcome::PendingContinue => {
                 schedule_autoscroll_frame(controller, session_id, window);
             }
-            AutoScrollTickOutcome::CancelledUnavailable => {
-                window.refresh();
-            }
-            AutoScrollTickOutcome::StoppedIdle | AutoScrollTickOutcome::Inactive => {}
+            AutoScrollTickOutcome::CancelledUnavailable
+            | AutoScrollTickOutcome::StoppedIdle
+            | AutoScrollTickOutcome::Inactive => {}
         }
     });
 }
@@ -1019,13 +1252,19 @@ pub fn autoscroll_capture_layer(controller: Entity<AutoScrollController>) -> imp
             // 1) 任意のマウス押下（Left/Middle/Right）を Capture 先頭で先取り解除・消費
             {
                 let ctrl = controller.clone();
-                window.on_mouse_event(move |_ev: &MouseDownEvent, phase, window, cx| {
+                window.on_mouse_event(move |_ev: &MouseDownEvent, phase, _window, cx| {
                     if phase != DispatchPhase::Capture {
                         return;
                     }
-                    if ctrl.update(cx, |c, _| c.cancel()) {
+                    if ctrl.update(cx, |c, cx| {
+                        if c.cancel() {
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    }) {
                         cx.stop_propagation();
-                        window.refresh();
                     }
                 });
             }
@@ -1033,13 +1272,19 @@ pub fn autoscroll_capture_layer(controller: Entity<AutoScrollController>) -> imp
             // 2) ホイール操作を Capture 先頭で先取り解除・消費
             {
                 let ctrl = controller.clone();
-                window.on_mouse_event(move |_ev: &ScrollEvent, phase, window, cx| {
+                window.on_mouse_event(move |_ev: &ScrollEvent, phase, _window, cx| {
                     if phase != DispatchPhase::Capture {
                         return;
                     }
-                    if ctrl.update(cx, |c, _| c.cancel()) {
+                    if ctrl.update(cx, |c, cx| {
+                        if c.cancel() {
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    }) {
                         cx.stop_propagation();
-                        window.refresh();
                     }
                 });
             }
@@ -1047,13 +1292,19 @@ pub fn autoscroll_capture_layer(controller: Entity<AutoScrollController>) -> imp
             // 3) 中ボタン解放を Capture 先頭で捕捉（ウィンドウ外解放含む）
             {
                 let ctrl = controller.clone();
-                window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _window, cx| {
                     if phase != DispatchPhase::Capture || ev.button != MouseButton::Middle {
                         return;
                     }
-                    if ctrl.update(cx, |c, _| c.on_middle_up(Instant::now())) {
+                    if ctrl.update(cx, |c, cx| {
+                        if c.on_middle_up(Instant::now()) {
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    }) {
                         cx.stop_propagation();
-                        window.refresh();
                     }
                 });
             }
@@ -1065,22 +1316,29 @@ pub fn autoscroll_capture_layer(controller: Entity<AutoScrollController>) -> imp
                     if phase != DispatchPhase::Capture {
                         return;
                     }
-                    let outcome = ctrl.update(cx, |c, _| {
-                        c.on_mouse_move(ev.position, ev.pressed_button, Instant::now())
+                    let outcome = ctrl.update(cx, |c, cx| {
+                        let outcome =
+                            c.on_mouse_move(ev.position, ev.pressed_button, Instant::now());
+                        match outcome {
+                            AutoScrollMoveOutcome::Cancelled
+                            | AutoScrollMoveOutcome::Active {
+                                needs_refresh: true,
+                                ..
+                            } => {
+                                cx.notify();
+                            }
+                            _ => {}
+                        }
+                        outcome
                     });
                     match outcome {
-                        AutoScrollMoveOutcome::Cancelled => {
-                            window.refresh();
-                        }
+                        AutoScrollMoveOutcome::Cancelled => {}
                         AutoScrollMoveOutcome::Active {
                             schedule_session_id,
-                            needs_refresh,
+                            ..
                         } => {
                             if let Some(session_id) = schedule_session_id {
                                 schedule_autoscroll_frame(ctrl.clone(), session_id, window);
-                            }
-                            if needs_refresh {
-                                window.refresh();
                             }
                         }
                         AutoScrollMoveOutcome::Inactive => {}
@@ -1091,15 +1349,21 @@ pub fn autoscroll_capture_layer(controller: Entity<AutoScrollController>) -> imp
             // 5) Escape キーをルート dispatch_node の先頭リスナーとして Capture 捕捉
             {
                 let ctrl = controller.clone();
-                window.on_key_event(move |ev: &KeyDownEvent, phase, window, cx| {
+                window.on_key_event(move |ev: &KeyDownEvent, phase, _window, cx| {
                     if phase != DispatchPhase::Capture {
                         return;
                     }
                     if matches!(ev.keystroke.key.as_str(), "escape" | "Escape")
-                        && ctrl.update(cx, |c, _| c.cancel())
+                        && ctrl.update(cx, |c, cx| {
+                            if c.cancel() {
+                                cx.notify();
+                                true
+                            } else {
+                                false
+                            }
+                        })
                     {
                         cx.stop_propagation();
-                        window.refresh();
                     }
                 });
             }

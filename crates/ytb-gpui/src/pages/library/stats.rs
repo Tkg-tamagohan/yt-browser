@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use gpui::{div, prelude::*, AnyElement, SharedString};
+use gpui::{div, prelude::*, AnyElement, App, SharedString};
 
 use crate::components::scrollbar::{wrap_scroll_flex1, AutoScrollBind, ScrollbarSource};
 use crate::components::video_actions::compact_action_chip;
@@ -20,6 +20,7 @@ pub(super) fn render_library_stats_body(
     lang: Language,
     on_reload: LibraryClickCb,
     stats_autoscroll: Option<AutoScrollBind>,
+    cx: &mut App,
 ) -> AnyElement {
     let state = &page_state.session;
     if state.stats_loading && state.stats.is_none() {
@@ -272,8 +273,10 @@ pub(super) fn render_library_stats_body(
         "ytb-lib-stats-scroll-scrollbar",
         source,
         page_state.stats_scrollbar.clone(),
+        page_state.stats_pane.clone(),
         theme,
         stats_autoscroll,
+        cx,
     );
     wrapped.into_any_element()
 }

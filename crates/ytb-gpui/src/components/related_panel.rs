@@ -13,7 +13,7 @@ use ytb_core::model::{SearchResult, VideoRef};
 
 use crate::components::button::{button, ButtonVariant};
 use crate::components::scrollbar::{
-    wrap_scroll_fit, AutoScrollBind, ScrollbarSource, ScrollbarState,
+    wrap_scroll_fit, AutoScrollBind, ScrollablePane, ScrollbarSource, VerticalScrollbarView,
 };
 use crate::components::video_actions::{video_actions, VideoActionsCallbacks, VideoActionsProps};
 use crate::components::video_row::{
@@ -25,7 +25,6 @@ use crate::logic::video_actions::{video_ref_from_search, VideoActionState};
 use crate::theme::{DensityMetrics, Theme};
 
 /// プレイヤーインスタンス 1 台分の関連動画パネル状態。
-#[derive(Debug)]
 pub struct RelatedPanelState {
     pub open: bool,
     pub loading: bool,
@@ -33,7 +32,8 @@ pub struct RelatedPanelState {
     pub generation: u64,
     pub video_actions: VideoActionState,
     pub scroll_handle: ScrollHandle,
-    pub scrollbar: Option<Entity<ScrollbarState>>,
+    pub scrollbar: Option<Entity<VerticalScrollbarView>>,
+    pub pane: Option<Entity<ScrollablePane>>,
 }
 
 impl Default for RelatedPanelState {
@@ -53,12 +53,14 @@ impl RelatedPanelState {
             video_actions: VideoActionState::new(true),
             scroll_handle: ScrollHandle::new(),
             scrollbar: None,
+            pane: None,
         }
     }
 
     pub fn new_with_scrollbar(cx: &mut App) -> Self {
         let mut this = Self::new();
-        this.scrollbar = Some(cx.new(|_| ScrollbarState::new()));
+        this.scrollbar = Some(cx.new(|_| VerticalScrollbarView::new()));
+        this.pane = Some(cx.new(|_| ScrollablePane::new()));
         this
     }
 
@@ -143,6 +145,7 @@ pub fn render_related_panel(
     theme: Theme,
     lang: Language,
     callbacks: RelatedPanelCallbacks,
+    cx: &mut App,
 ) -> impl IntoElement {
     let panel = div()
         .id(("ytb-related-panel", instance_id as usize))
@@ -324,15 +327,17 @@ pub fn render_related_panel(
         ));
     }
 
-    if let Some(sb) = state.scrollbar.clone() {
+    if let (Some(sb), Some(pane)) = (state.scrollbar.clone(), state.pane.clone()) {
         let source = ScrollbarSource::Scroll(state.scroll_handle.clone());
         let wrapped = wrap_scroll_fit(
             list,
             ("ytb-related-list-scrollbar", instance_id as usize),
             source,
             sb,
+            pane,
             theme,
             callbacks.autoscroll,
+            cx,
         );
         panel.child(wrapped)
     } else {

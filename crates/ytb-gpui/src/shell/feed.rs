@@ -1107,8 +1107,10 @@ impl ShellView {
                 "ytb-feed-virtual-list-scrollbar",
                 list_source,
                 self.feed.list_scrollbar.clone(),
+                self.feed.list_pane.clone(),
                 self.theme,
                 Some(self.autoscroll_bind(ScrollTargetKey::FeedList, cx)),
+                cx,
             );
             Some(wrapped.into_any_element())
         } else {
@@ -1208,6 +1210,7 @@ impl ShellView {
                 on_load_more,
                 channels_autoscroll: Some(self.autoscroll_bind(ScrollTargetKey::FeedChannels, cx)),
             },
+            cx,
         )
     }
 
@@ -1241,7 +1244,6 @@ impl ShellView {
                     self.cancel_autoscroll(cx);
                 }
                 let entity = cx.entity().clone();
-                window.refresh();
                 window.on_next_frame(move |_, cx| {
                     entity.update(cx, |view, cx| {
                         let Some(m6) = view.m6_bench.as_mut() else {
@@ -1262,7 +1264,6 @@ impl ShellView {
                     m6.pending_next_frame = true;
                     let entity = cx.entity().clone();
                     // 現在の 500 件描画フレーム（レイアウト・ペイント・GPU 提出）完了後の次フレーム先頭で計測終了
-                    window.refresh();
                     window.on_next_frame(move |_, cx| {
                         entity.update(cx, |view, cx| {
                             let Some(m6) = view.m6_bench.as_mut() else {

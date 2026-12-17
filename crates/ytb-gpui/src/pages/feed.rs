@@ -20,7 +20,8 @@ use crate::components::dropdown::{
     dropdown_trigger_button, render_dropdown_overlay, DropdownOption,
 };
 use crate::components::scrollbar::{
-    wrap_scroll_fit, wrap_scroll_flex1, AutoScrollBind, ScrollbarSource, ScrollbarState,
+    wrap_scroll_fit, wrap_scroll_flex1, AutoScrollBind, ScrollablePane, ScrollbarSource,
+    VerticalScrollbarView,
 };
 use crate::components::text_input::TextInput;
 use crate::components::toggle::toggle;
@@ -436,11 +437,15 @@ pub struct FeedPageState {
     /// 仮想リスト用スクロールハンドル（通常・グループ両モード共用）。
     pub list_scroll_handle: UniformListScrollHandle,
     /// 仮想リスト用スクロールバー状態。
-    pub list_scrollbar: Entity<ScrollbarState>,
+    pub list_scrollbar: Entity<VerticalScrollbarView>,
+    /// 仮想リスト用スクロールペイン。
+    pub list_pane: Entity<ScrollablePane>,
     /// 購読チャンネル一覧用スクロールハンドル。
     pub channels_scroll_handle: ScrollHandle,
     /// 購読チャンネル一覧用スクロールバー状態。
-    pub channels_scrollbar: Entity<ScrollbarState>,
+    pub channels_scrollbar: Entity<VerticalScrollbarView>,
+    /// 購読チャンネル一覧用スクロールペイン。
+    pub channels_pane: Entity<ScrollablePane>,
     /// サムネイル先読み済みの直近スクロールバケットおよび被覆範囲ガード（毎フレーム再取得防止）。
     pub prefetch_guard: PrefetchGuard,
     /// 開いているドロップダウン状態。
@@ -495,9 +500,11 @@ impl FeedPageState {
             channel_uid_by_id: HashMap::new(),
             visible_channel_indices: Vec::new(),
             list_scroll_handle: UniformListScrollHandle::new(),
-            list_scrollbar: cx.new(|_| ScrollbarState::new()),
+            list_scrollbar: cx.new(|_| VerticalScrollbarView::new()),
+            list_pane: cx.new(|_| ScrollablePane::new()),
             channels_scroll_handle: ScrollHandle::new(),
-            channels_scrollbar: cx.new(|_| ScrollbarState::new()),
+            channels_scrollbar: cx.new(|_| VerticalScrollbarView::new()),
+            channels_pane: cx.new(|_| ScrollablePane::new()),
             prefetch_guard: PrefetchGuard::default(),
             dropdown: None,
         }
@@ -1394,6 +1401,7 @@ pub fn render_feed_page(
     queue_open: bool,
     flat_list_el: Option<AnyElement>,
     callbacks: FeedPageCallbacks,
+    cx: &mut App,
 ) -> impl IntoElement {
     let state = ctx.state;
     let theme = ctx.theme;
@@ -1651,8 +1659,10 @@ pub fn render_feed_page(
                     "feed-channels-scrollbar",
                     ch_source,
                     state.channels_scrollbar.clone(),
+                    state.channels_pane.clone(),
                     theme,
                     callbacks.channels_autoscroll,
+                    cx,
                 )
             } else {
                 wrap_scroll_flex1(
@@ -1660,8 +1670,10 @@ pub fn render_feed_page(
                     "feed-channels-scrollbar",
                     ch_source,
                     state.channels_scrollbar.clone(),
+                    state.channels_pane.clone(),
                     theme,
                     callbacks.channels_autoscroll,
+                    cx,
                 )
             };
             ch_panel = ch_panel.child(ch_wrapped);

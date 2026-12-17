@@ -246,6 +246,7 @@ pub(super) fn render_library_playlists_body(
     theme: Theme,
     lang: Language,
     callbacks: LibraryPlaylistCallbacks,
+    cx: &mut gpui::App,
 ) -> AnyElement {
     let pl_state = &state.session.playlist;
     let playlists = &state.session.video_actions.playlists;
@@ -466,8 +467,10 @@ pub(super) fn render_library_playlists_body(
             "ytb-lib-playlists-list-scrollbar",
             ul_source,
             state.playlists_list_scrollbar.clone(),
+            state.playlists_list_pane.clone(),
             theme,
             callbacks.playlists_list_autoscroll,
+            cx,
         );
         wrapped.into_any_element()
     };

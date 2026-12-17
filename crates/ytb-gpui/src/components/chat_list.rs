@@ -3,11 +3,12 @@
 //! 埋め込みパネル（`show_author = true`, `show_badges = true`, `fill_height = false`［最大高 320px］）と
 //! 独立ポップアップ窓（`show_author` は設定連動, `show_badges = false`, `fill_height = true`）で共用する。
 
-use gpui::{div, prelude::*, px, Entity, FontWeight, IntoElement, ScrollHandle, SharedString};
+use gpui::{div, prelude::*, px, App, Entity, FontWeight, IntoElement, ScrollHandle, SharedString};
 use ytb_core::model::ChatKind;
 
 use crate::components::scrollbar::{
-    wrap_scroll_fit, wrap_scroll_flex1, AutoScrollBind, ScrollbarSource, ScrollbarState,
+    wrap_scroll_fit, wrap_scroll_flex1, AutoScrollBind, ScrollablePane, ScrollbarSource,
+    VerticalScrollbarView,
 };
 
 use crate::i18n::{t, Language};
@@ -31,14 +32,17 @@ pub struct ChatListOptions {
 }
 
 /// 共有チャット一覧要素を構築する。
+#[allow(clippy::too_many_arguments)]
 pub fn render_chat_list(
     items: &[ChatItem],
     scroll_handle: &ScrollHandle,
-    scrollbar: Entity<ScrollbarState>,
+    scrollbar: Entity<VerticalScrollbarView>,
+    pane: Entity<ScrollablePane>,
     autoscroll: Option<AutoScrollBind>,
     opts: ChatListOptions,
     theme: Theme,
     lang: Language,
+    cx: &mut App,
 ) -> impl IntoElement {
     let base_fs = opts.font_size_px.clamp(10.0, 32.0);
     let time_fs = base_fs * 0.89;
@@ -63,12 +67,38 @@ pub fn render_chat_list(
         list = list.max_h(px(320.0));
     }
 
-    let wrap = |list_el: gpui::Stateful<gpui::Div>| {
+    let wrap = |list_el: gpui::Stateful<gpui::Div>, cx: &mut App| {
         let source = ScrollbarSource::Scroll(scroll_handle.clone());
         if fill_height {
-            wrap_scroll_flex1(list_el, scrollbar_id, source, scrollbar, theme, autoscroll).mt_2()
+            div()
+                .flex_1()
+                .min_h_0()
+                .mt_2()
+                .flex()
+                .flex_col()
+                .child(wrap_scroll_flex1(
+                    list_el,
+                    scrollbar_id,
+                    source,
+                    scrollbar,
+                    pane,
+                    theme,
+                    autoscroll,
+                    cx,
+                ))
+                .into_any_element()
         } else {
-            wrap_scroll_fit(list_el, scrollbar_id, source, scrollbar, theme, autoscroll)
+            wrap_scroll_fit(
+                list_el,
+                scrollbar_id,
+                source,
+                scrollbar,
+                pane,
+                theme,
+                autoscroll,
+                cx,
+            )
+            .into_any_element()
         }
     };
 
@@ -79,7 +109,7 @@ pub fn render_chat_list(
                 .text_color(theme.fg_muted)
                 .child(t(lang, "chat.empty")),
         );
-        return wrap(list);
+        return wrap(list, cx);
     }
 
     for item in items {
@@ -178,5 +208,5 @@ pub fn render_chat_list(
         list = list.child(row);
     }
 
-    wrap(list)
+    wrap(list, cx)
 }

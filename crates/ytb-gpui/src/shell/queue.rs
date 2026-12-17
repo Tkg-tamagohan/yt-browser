@@ -273,8 +273,8 @@ impl ShellView {
             &self.queue_waits_scrollbar,
             &self.queue_bookmarks_scrollbar,
         ] {
-            sb.update(cx, |s, _| {
-                s.cancel_drag();
+            sb.update(cx, |s, cx| {
+                s.cancel_drag(cx);
             });
         }
         self.close_save_playlist_input(cx);
@@ -1883,8 +1883,10 @@ impl ShellView {
                 "qp-items-scroll-scrollbar",
                 items_source,
                 self.queue_items_scrollbar.clone(),
+                self.queue_items_pane.clone(),
                 theme,
                 Some(self.autoscroll_bind(ScrollTargetKey::QueueItems, cx)),
+                cx,
             ));
         } else {
             container = container.child(
@@ -1996,8 +1998,10 @@ impl ShellView {
             "qp-waits-scroll-scrollbar",
             waits_source,
             self.queue_waits_scrollbar.clone(),
+            self.queue_waits_pane.clone(),
             theme,
             Some(self.autoscroll_bind(ScrollTargetKey::QueueWaits, cx)),
+            cx,
         ));
         container
     }
@@ -2137,8 +2141,10 @@ impl ShellView {
             "qp-bookmarks-scroll-scrollbar",
             bm_source,
             self.queue_bookmarks_scrollbar.clone(),
+            self.queue_bookmarks_pane.clone(),
             theme,
             Some(self.autoscroll_bind(ScrollTargetKey::QueueBookmarks, cx)),
+            cx,
         ));
         container
     }

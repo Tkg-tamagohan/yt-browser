@@ -17,7 +17,7 @@ use ytb_core::model::{DepStatus, MonitorInfo, YtApiStatus, YtApiTestOutcome};
 
 use crate::components::button::{button, ButtonVariant};
 use crate::components::scrollbar::{
-    wrap_scroll_flex1, AutoScrollBind, ScrollbarSource, ScrollbarState,
+    wrap_scroll_flex1, AutoScrollBind, ScrollablePane, ScrollbarSource, VerticalScrollbarView,
 };
 use crate::components::text_input::TextInput;
 use crate::i18n::{t, t_fmt, Language};
@@ -203,7 +203,8 @@ pub struct SettingsPageState {
     pub active_category: Option<SettingsCategory>,
     pub diff_expanded: bool,
     pub sections_scroll_handle: ScrollHandle,
-    pub sections_scrollbar: Entity<ScrollbarState>,
+    pub sections_scrollbar: Entity<VerticalScrollbarView>,
+    pub sections_pane: Entity<ScrollablePane>,
     pub mgmt: SettingsMgmtState,
     changes_memo: SettingsChangesMemo,
     visible_memo: SettingsVisibleMemo,
@@ -305,7 +306,8 @@ impl SettingsPageState {
             active_category: None,
             diff_expanded: false,
             sections_scroll_handle: ScrollHandle::new(),
-            sections_scrollbar: cx.new(|_| ScrollbarState::new()),
+            sections_scrollbar: cx.new(|_| VerticalScrollbarView::new()),
+            sections_pane: cx.new(|_| ScrollablePane::new()),
             mgmt,
             changes_memo: SettingsChangesMemo::default(),
             visible_memo: SettingsVisibleMemo::default(),
@@ -791,6 +793,7 @@ pub fn render_settings_page(
     lang: Language,
     cb: SettingsCallbacks,
     mgmt_cb: SettingsMgmtCallbacks,
+    cx: &mut gpui::App,
 ) -> AnyElement {
     let metrics = density.metrics();
     let pad = metrics.row_pad_y + 6.0;
@@ -1098,8 +1101,10 @@ pub fn render_settings_page(
         "settings-sections-scrollbar",
         page_source,
         state.sections_scrollbar.clone(),
+        state.sections_pane.clone(),
         theme,
         cb.sections_autoscroll,
+        cx,
     );
 
     let content: AnyElement = if use_sidebar {

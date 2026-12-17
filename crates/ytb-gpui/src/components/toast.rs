@@ -4,10 +4,17 @@
 //! 待機時アイドル起床（`M5 == 0.0`）を阻害しない。
 
 use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Duration;
 
-use gpui::{div, prelude::*, px, App, ClickEvent, IntoElement, SharedString, Window};
+use gpui::{
+    div, prelude::*, px, App, ClickEvent, Context, IntoElement, Render, SharedString, Window,
+};
 
 use crate::theme::Theme;
+
+/// トースト内アクション実行時のコールバック。
+pub type ToastActionCb = Rc<dyn Fn(ToastAction, &mut Window, &mut App) + 'static>;
 
 /// トーストの重要度種別。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -99,6 +106,93 @@ impl ToastQueue {
 
     pub fn items(&self) -> &[ToastItem] {
         &self.items
+    }
+}
+
+/// トースト表示と自動消去タイマーを `ShellView` から分離する独立 `Render` Entity。
+pub struct ToastOverlayView {
+    queue: ToastQueue,
+    theme: Theme,
+    on_action: Option<ToastActionCb>,
+}
+
+impl ToastOverlayView {
+    pub fn new(max_items: usize, theme: Theme, on_action: Option<ToastActionCb>) -> Self {
+        Self {
+            queue: ToastQueue::new(max_items),
+            theme,
+            on_action,
+        }
+    }
+
+    pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        if self.theme.kind != theme.kind {
+            self.theme = theme;
+            if !self.queue.items().is_empty() {
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn push_with_action(
+        &mut self,
+        message: impl Into<SharedString>,
+        kind: ToastKind,
+        action_label: Option<SharedString>,
+        action: Option<ToastAction>,
+        duration: Duration,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        let id = self
+            .queue
+            .push_with_action(message, kind, action_label, action);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(duration).await;
+            let _ = this.update(cx, |view, cx| {
+                view.dismiss(id, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+        id
+    }
+
+    pub fn dismiss(&mut self, id: u64, cx: &mut Context<Self>) -> bool {
+        if self.queue.dismiss(id) {
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Render for ToastOverlayView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.queue.items().is_empty() {
+            return div().into_any_element();
+        }
+        let dismiss_entity = cx.entity().clone();
+        let action_entity = cx.entity().clone();
+        toast_stack(
+            self.queue.items(),
+            self.theme,
+            move |id, _, _, cx| {
+                dismiss_entity.update(cx, |this, cx| {
+                    this.dismiss(id, cx);
+                });
+            },
+            move |id, act, _, win, cx| {
+                let cb = action_entity.update(cx, |this, cx| {
+                    this.dismiss(id, cx);
+                    this.on_action.clone()
+                });
+                if let Some(cb) = cb {
+                    cb(act, win, cx);
+                }
+            },
+        )
+        .into_any_element()
     }
 }
 

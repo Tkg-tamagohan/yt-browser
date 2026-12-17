@@ -263,6 +263,7 @@ pub fn render_library_page(
     theme: Theme,
     lang: Language,
     callbacks: LibraryPageCallbacks,
+    cx: &mut App,
 ) -> AnyElement {
     // 6 タブバー（旧仕様準拠: 下線区切り・枠なし・アクティブ時は上角丸背景＋直線アンダーライン）
     let mut tab_bar = div()
@@ -406,6 +407,7 @@ pub fn render_library_page(
             theme,
             lang,
             callbacks.playlist,
+            cx,
         ),
         LibraryTab::WatchLater => {
             if let Some(list_el) = list_element {
@@ -479,6 +481,7 @@ pub fn render_library_page(
             lang,
             callbacks.on_stats_reload,
             callbacks.stats_autoscroll,
+            cx,
         ),
     };
 
