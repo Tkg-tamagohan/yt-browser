@@ -7586,7 +7586,7 @@ dependencies = [
  "percent-encoding",
  "regex",
  "reqwest",
- "roxmltree 0.20.0",
+ "roxmltree 0.21.2",
  "rusqlite",
  "rustls",
  "semver",
