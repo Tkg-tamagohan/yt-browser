@@ -757,3 +757,83 @@ fn migrate_v27_adds_playlist_and_queue_indexes_and_uses_them_in_query_plans() {
     let fresh = Db::connect_in_memory().unwrap();
     assert!(fresh.schema_version().unwrap() >= 27);
 }
+
+/// CORE-OPT-04: v27 -> v28 マイグレーションで既存の非 UTC・スペース区切り・Z・小数秒付き
+/// `videos.published_at` がすべて `YYYY-MM-DDTHH:MM:SS+00:00` へ正規化されることを検証する。
+#[test]
+fn v28_normalizes_videos_published_at_to_utc() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE schema_migrations (
+           version INTEGER PRIMARY KEY,
+           applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+         );",
+    )
+    .unwrap();
+    for m in migrations::MIGRATIONS.iter().filter(|m| m.version < 28) {
+        conn.execute_batch(m.sql).unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations (version) VALUES (?1)",
+            [m.version],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO channels (channel_id, title) VALUES ('UCv28test00000000000001', 'CH')",
+        [],
+    )
+    .unwrap();
+    let cases = [
+        ("v28_spc0001", Some("2026-10-01 00:00:00")),
+        ("v28_zulu001", Some("2026-10-01T00:00:00Z")),
+        ("v28_jst0001", Some("2026-10-01T09:00:00+09:00")),
+        ("v28_pdt0001", Some("2026-09-30T17:00:00-07:00")),
+        ("v28_ms00001", Some("2026-10-01T00:00:00.987Z")),
+        ("v28_utc0001", Some("2026-10-01T00:00:00+00:00")),
+        ("v28_null001", None),
+        ("v28_bad0001", Some("not-a-timestamp")),
+    ];
+    for (vid, pub_at) in cases {
+        conn.execute(
+            "INSERT INTO videos
+               (video_id, channel_id, channel_title, title, published_at, kind, is_read, ingested)
+             VALUES (?1, 'UCv28test00000000000001', 'CH', ?1, ?2, 'video', 0, 1)",
+            rusqlite::params![vid, pub_at],
+        )
+        .unwrap();
+    }
+
+    let v28 = migrations::MIGRATIONS
+        .iter()
+        .find(|m| m.version == 28)
+        .unwrap();
+    conn.execute_batch(v28.sql).unwrap();
+
+    let get_pub = |vid: &str| -> Option<String> {
+        conn.query_row(
+            "SELECT published_at FROM videos WHERE video_id = ?1",
+            [vid],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    for vid in [
+        "v28_spc0001",
+        "v28_zulu001",
+        "v28_jst0001",
+        "v28_pdt0001",
+        "v28_ms00001",
+        "v28_utc0001",
+    ] {
+        assert_eq!(
+            get_pub(vid).as_deref(),
+            Some("2026-10-01T00:00:00+00:00"),
+            "{vid} が UTC 正規化されること"
+        );
+    }
+    assert_eq!(get_pub("v28_null001"), None);
+    assert_eq!(get_pub("v28_bad0001").as_deref(), Some("not-a-timestamp"));
+
+    let fresh = Db::connect_in_memory().unwrap();
+    assert!(fresh.schema_version().unwrap() >= 28);
+}

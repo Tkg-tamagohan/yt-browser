@@ -33,9 +33,20 @@ use tokio::time::Instant;
 const EMIT_INTERVAL: Duration = Duration::from_millis(300);
 /// 再生位置を `watch_history` へ永続化する間隔。
 const PERSIST_INTERVAL: Duration = Duration::from_secs(5);
-/// IPC 無応答ウォッチドッグの生存確認間隔（仕様決定 BE）。
+/// IPC 無応答ウォッチドッグの再生中生存確認間隔（仕様決定 BE）。
 /// この間隔より新しい IPC 受信がある間は ping を省略する。
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(15);
+/// IPC 無応答ウォッチドッグの一時停止中生存確認間隔（CORE-OPT-15 Option A・仕様決定 BE 追補）。
+/// 一時停止中は 60 秒へ伸長し、再開時は即座に 15 秒へ復帰する。
+const WATCHDOG_PAUSED_INTERVAL: Duration = Duration::from_secs(60);
+
+fn watchdog_interval_for(paused_mode: bool) -> Duration {
+    if paused_mode {
+        WATCHDOG_PAUSED_INTERVAL
+    } else {
+        WATCHDOG_INTERVAL
+    }
+}
 /// ping 応答タイムアウトの連続回数で無応答と判定する閾値（仕様決定 BE）。
 const WATCHDOG_PING_LIMIT: u32 = 3;
 
@@ -732,6 +743,7 @@ impl PlayerManager {
         let state_dirty = player.state_dirty();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(EMIT_INTERVAL);
+            let mut watchdog_paused = false;
             let mut watchdog = tokio::time::interval(WATCHDOG_INTERVAL);
             let mut ping_fails: u32 = 0;
             let mut emitter_state = EmitterState::new(Instant::now());
@@ -742,6 +754,11 @@ impl PlayerManager {
                 Ended(Result<EndedSignal, broadcast::error::RecvError>),
             }
             loop {
+                if watchdog_paused != emitter_state.paused_mode {
+                    watchdog_paused = emitter_state.paused_mode;
+                    let interval = watchdog_interval_for(watchdog_paused);
+                    watchdog = tokio::time::interval_at(Instant::now() + interval, interval);
+                }
                 let wake = if emitter_state.paused_mode {
                     let dirty = state_dirty.notified();
                     tokio::pin!(dirty);
@@ -813,10 +830,12 @@ impl PlayerManager {
                         // IPC 無応答の検知（仕様決定 BE）。loadfile 処理中は
                         // オープン完了まで猶予し、猶予超過は wedge として扱う。
                         // 直近に IPC 受信がある間は ping を省略する
+                        let current_watchdog_interval =
+                            watchdog_interval_for(emitter_state.paused_mode);
                         let wedged = match player.loading_age() {
                             Some(age) => age > LOADING_GRACE,
                             None => {
-                                if player.ipc_idle().await < WATCHDOG_INTERVAL {
+                                if player.ipc_idle().await < current_watchdog_interval {
                                     ping_fails = 0;
                                     false
                                 } else {
@@ -1517,5 +1536,18 @@ mod tests {
         assert!(h2.completed);
         assert_eq!(h2.position_sec, 0);
         assert_eq!(h2.title, "Valid Title");
+    }
+
+    /// CORE-OPT-15 Option A: 一時停止中はウォッチドッグ間隔を 60 秒へ伸長し、
+    /// 再開時に即 15 秒へ復帰することを検証する（停止 Option B は禁止）。
+    #[test]
+    fn watchdog_interval_adapts_for_pause_and_resume() {
+        use super::{watchdog_interval_for, WATCHDOG_INTERVAL, WATCHDOG_PAUSED_INTERVAL};
+        use std::time::Duration;
+
+        assert_eq!(WATCHDOG_INTERVAL, Duration::from_secs(15));
+        assert_eq!(WATCHDOG_PAUSED_INTERVAL, Duration::from_secs(60));
+        assert_eq!(watchdog_interval_for(false), Duration::from_secs(15));
+        assert_eq!(watchdog_interval_for(true), Duration::from_secs(60));
     }
 }

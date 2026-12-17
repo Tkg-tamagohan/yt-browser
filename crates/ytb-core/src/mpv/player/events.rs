@@ -35,7 +35,7 @@ pub(super) async fn event_pump(player: Arc<MpvPlayer>, mut rx: mpsc::Receiver<Ip
                 }
                 // `video-params` 由来の表示アスペクト比を保持する（一括整列のセル内接配置に使用）
                 if name == "video-params" {
-                    let aspect = video_aspect_of(&data);
+                    let aspect = data.as_json().and_then(video_aspect_of);
                     *lock(&player.video_aspect) = aspect;
                 }
                 let pos = if name == "time-pos" {

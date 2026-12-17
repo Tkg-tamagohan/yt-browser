@@ -674,25 +674,23 @@ async fn videos_list_dedup_and_50_item_chunking() {
         .headers_lower
         .contains(&format!("x-goog-api-key: {key}").to_ascii_lowercase()));
     assert!(!reqs[0].request_line.contains("key="));
-    // 1 回目に 50 ID、2 回目に 5 ID（カンマ %2C が 49 個と 4 個）
-    let id_part_0 = reqs[0]
-        .request_line
-        .split("id=")
-        .nth(1)
-        .unwrap()
-        .split(' ')
-        .next()
-        .unwrap();
-    let id_part_1 = reqs[1]
-        .request_line
-        .split("id=")
-        .nth(1)
-        .unwrap()
-        .split(' ')
-        .next()
-        .unwrap();
-    assert_eq!(id_part_0.matches("%2C").count(), 49);
-    assert_eq!(id_part_1.matches("%2C").count(), 4);
+    // 50 ID（%2C 49 個）と 5 ID（%2C 4 個）の 2 リクエストに分かれる（並列実行のため順序は不問）
+    let mut comma_counts: Vec<usize> = reqs
+        .iter()
+        .map(|req| {
+            req.request_line
+                .split("id=")
+                .nth(1)
+                .unwrap()
+                .split(' ')
+                .next()
+                .unwrap()
+                .matches("%2C")
+                .count()
+        })
+        .collect();
+    comma_counts.sort_unstable();
+    assert_eq!(comma_counts, vec![4, 49]);
 }
 
 /// DB-YA-10: `videos_list` が `publishedAt` を `+00:00` へ正規化し、`duration_sec`・サムネイル優先順・説明文を正しく変換することを検証する。
@@ -937,6 +935,99 @@ async fn videos_list_error_and_fallback_signalling() {
     assert!(matches!(err_k, YtApiError::KeyInvalid));
     assert!(err_k.should_fallback());
     assert!(!api_k.can_use(QuotaBucket::Shared));
+}
+
+/// CORE-OPT-08: 複数チャンクの `videos_list` が上限 3 並列で実行され、
+/// `QuotaExhausted` / `KeyInvalid` 発生時に残チャンクを即時キャンセルすることを検証する。
+#[tokio::test]
+async fn videos_list_parallel_bounded_to_3_and_cancels_on_quota_or_key_invalid() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let total_reqs = Arc::new(AtomicUsize::new(0));
+
+    let active_srv = Arc::clone(&active);
+    let max_srv = Arc::clone(&max_active);
+    let total_srv = Arc::clone(&total_reqs);
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let active = Arc::clone(&active_srv);
+            let max_active = Arc::clone(&max_srv);
+            let total = Arc::clone(&total_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let mut raw = Vec::new();
+                loop {
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let seq = total.fetch_add(1, Ordering::SeqCst);
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active.fetch_max(cur, Ordering::SeqCst);
+
+                // 1 件目だけ即座に quotaExceeded を返し、他ワーカーは長く待たせてキャンセルを確認する
+                let (status, body) = if seq == 0 {
+                    (
+                        403,
+                        r#"{"error":{"errors":[{"reason":"quotaExceeded"}]}}"#.to_string(),
+                    )
+                } else {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    (200, r#"{"items":[]}"#.to_string())
+                };
+                active.fetch_sub(1, Ordering::SeqCst);
+
+                let reason = if status == 200 { "OK" } else { "Forbidden" };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let test_key = format!("AIzaSy{}", "CANCEL_TEST_KEY");
+    let api = YtApi::with_test_base_url(Some(test_key), format!("http://{addr}"));
+    // 250 件 = 5 チャンク（上限 3 並列なら初期同時接続 <= 3）
+    let ids: Vec<String> = (0..250).map(|i| format!("c_vid_{i:04}")).collect();
+    let started = std::time::Instant::now();
+    let err = api.videos_list(&ids).await.unwrap_err();
+    let elapsed = started.elapsed();
+
+    assert!(matches!(
+        err,
+        YtApiError::QuotaExhausted(QuotaBucket::Shared)
+    ));
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "QuotaExhausted 後に残チャンクの完了を待たず即時復帰すること: {elapsed:?}"
+    );
+    assert!(
+        max_active.load(Ordering::SeqCst) <= 3,
+        "同時実行数は上限 3 以下であること: {}",
+        max_active.load(Ordering::SeqCst)
+    );
+    assert!(
+        total_reqs.load(Ordering::SeqCst) <= 3,
+        "5 チャンク中 4・5 チャンク目は開始されないこと: {}",
+        total_reqs.load(Ordering::SeqCst)
+    );
+    srv.abort();
 }
 
 /// DB-YA-13: `channels.list(part=id, forHandle)` による `@handle` 解決（`@` あり/なしの `%40` 送信、

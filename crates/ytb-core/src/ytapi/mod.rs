@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -466,9 +467,12 @@ impl YtApi {
             return Ok(HashMap::new());
         }
 
+        let chunks: Vec<String> = unique
+            .chunks(VIDEOS_BATCH_MAX)
+            .map(|c| c.join(","))
+            .collect();
         let mut out = HashMap::with_capacity(unique.len());
-        for chunk in unique.chunks(VIDEOS_BATCH_MAX) {
-            let joined = chunk.join(",");
+        if chunks.len() == 1 {
             let LossyRoot(resp) = self
                 .get_typed::<LossyRoot<RawVideosResponse>>(
                     QuotaBucket::Shared,
@@ -481,7 +485,7 @@ impl YtApi {
                         ("fields", VIDEOS_FIELDS),
                         ("prettyPrint", "false"),
                         // `id=` をクエリ末尾に維持し、既存テストの `split("id=")` 抽出契約を保つ。
-                        ("id", &joined),
+                        ("id", &chunks[0]),
                     ],
                 )
                 .await?;
@@ -490,6 +494,89 @@ impl YtApi {
                     out.insert(parsed.video_id.clone(), parsed);
                 }
             }
+            return Ok(out);
+        }
+
+        // チャンク数 > 1 のときのみ最大 3 並列で取得し、エラー（特に QuotaExhausted / KeyInvalid）時は
+        // 残チャンクと実行中リクエストを即時キャンセルする。
+        let next_idx = AtomicUsize::new(0);
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let run_worker = || async {
+            let mut rx = cancel_rx.clone();
+            let mut local_items = Vec::new();
+            loop {
+                if *rx.borrow() {
+                    return Ok(local_items);
+                }
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                let Some(joined) = chunks.get(idx) else {
+                    return Ok(local_items);
+                };
+                let params = [
+                    (
+                        "part",
+                        "snippet,contentDetails,liveStreamingDetails,statistics",
+                    ),
+                    ("fields", VIDEOS_FIELDS),
+                    ("prettyPrint", "false"),
+                    ("id", joined.as_str()),
+                ];
+                let req = self.get_typed::<LossyRoot<RawVideosResponse>>(
+                    QuotaBucket::Shared,
+                    "/videos",
+                    &params,
+                );
+                let res = tokio::select! {
+                    biased;
+                    _ = rx.changed() => return Ok(local_items),
+                    res = req => res,
+                };
+                match res {
+                    Ok(LossyRoot(resp)) => {
+                        for item in &resp.items {
+                            if let Some(parsed) = parse_video_item(item) {
+                                local_items.push(parsed);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = cancel_tx.send(true);
+                        return Err(e);
+                    }
+                }
+            }
+        };
+
+        let results: Vec<Result<Vec<YtVideoItem>, YtApiError>> = if chunks.len() == 2 {
+            let (a, b) = tokio::join!(run_worker(), run_worker());
+            vec![a, b]
+        } else {
+            let (a, b, c) = tokio::join!(run_worker(), run_worker(), run_worker());
+            vec![a, b, c]
+        };
+
+        let mut fatal_err: Option<YtApiError> = None;
+        let mut first_err: Option<YtApiError> = None;
+        for res in results {
+            match res {
+                Ok(items) => {
+                    for parsed in items {
+                        out.insert(parsed.video_id.clone(), parsed);
+                    }
+                }
+                Err(e) => {
+                    if matches!(e, YtApiError::QuotaExhausted(_) | YtApiError::KeyInvalid)
+                        && fatal_err.is_none()
+                    {
+                        fatal_err = Some(e);
+                    } else if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if let Some(e) = fatal_err.or(first_err) {
+            return Err(e);
         }
         Ok(out)
     }

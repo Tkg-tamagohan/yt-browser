@@ -67,6 +67,15 @@ macro_rules! sql_kind_filter {
     };
 }
 
+macro_rules! sql_days_filter {
+    (false) => {
+        ""
+    };
+    (true) => {
+        "               AND v.published_at >= ?2\n"
+    };
+}
+
 macro_rules! sql_desc_col {
     (true) => {
         ", v.description"
@@ -81,6 +90,7 @@ macro_rules! feed_select_sql {
         channel: $channel:tt,
         state: $state:tt,
         unread: $unread:tt,
+        days: $days:tt,
         kind: $kind:tt,
         desc: $desc:tt
     ) => {
@@ -100,9 +110,8 @@ macro_rules! feed_select_sql {
             "               AND v.channel_id NOT IN (SELECT channel_id FROM blocked_channels)
                AND (?1 IS NULL
                     OR (?1 = 0 AND c.category_id IS NULL)
-                    OR c.category_id = ?1)
-               AND (?2 IS NULL
-                    OR datetime(v.published_at) >= datetime('now', '-' || ?2 || ' days'))\n",
+                    OR c.category_id = ?1)\n",
+            sql_days_filter!($days),
             sql_kind_filter!($kind),
             "               AND (?4 = 1 OR ?3 = 'short' OR v.kind <> 'short')
                AND (
@@ -117,9 +126,41 @@ macro_rules! feed_select_sql {
     };
 }
 
-/// 放送状態専用の部分索引 `idx_videos_feed_broadcast` を使う 16 分岐 SQL（FR-96・CORE-OPT-01）。
+macro_rules! feed_select_days_match {
+    (
+        $has_days:expr,
+        channel: $channel:tt,
+        state: $state:tt,
+        unread: $unread:tt,
+        kind: $kind:tt,
+        desc: $desc:tt
+    ) => {
+        if $has_days {
+            feed_select_sql!(
+                channel: $channel,
+                state: $state,
+                unread: $unread,
+                days: true,
+                kind: $kind,
+                desc: $desc
+            )
+        } else {
+            feed_select_sql!(
+                channel: $channel,
+                state: $state,
+                unread: $unread,
+                days: false,
+                kind: $kind,
+                desc: $desc
+            )
+        }
+    };
+}
+
+/// 放送状態専用の部分索引 `idx_videos_feed_broadcast` を使う 32 分岐 SQL（FR-96・CORE-OPT-01・CORE-OPT-04）。
 /// SQLite の部分索引一致をコンパイル時に確定させるため `v.broadcast_state` は
 /// `'live'` または `'upcoming'` をリテラルで埋め込む。
+/// `has_days == true` のときは `v.published_at >= ?2` を直接埋め込み、インデックスレンジ走査させる。
 /// `need_desc == false` のときは `v.description` を SELECT 列から省く。
 ///
 /// バインド順は `feed_list_filtered_sql_with_desc` と同一（?1..=?6、チャンネル指定時 ?7）。
@@ -127,115 +168,132 @@ pub(crate) fn feed_list_broadcast_sql_with_desc(
     state: BroadcastQueryState,
     unread_only: bool,
     has_channel_id: bool,
+    has_days: bool,
     need_desc: bool,
 ) -> &'static str {
     match (state, unread_only, has_channel_id, need_desc) {
-        (BroadcastQueryState::Live, false, false, true) => feed_select_sql!(
+        (BroadcastQueryState::Live, false, false, true) => feed_select_days_match!(
+            has_days,
             channel: false,
             state: live,
             unread: none,
             kind: broadcast,
             desc: true
         ),
-        (BroadcastQueryState::Live, true, false, true) => feed_select_sql!(
+        (BroadcastQueryState::Live, true, false, true) => feed_select_days_match!(
+            has_days,
             channel: false,
             state: live,
             unread: hinted,
             kind: broadcast,
             desc: true
         ),
-        (BroadcastQueryState::Live, false, true, true) => feed_select_sql!(
+        (BroadcastQueryState::Live, false, true, true) => feed_select_days_match!(
+            has_days,
             channel: true,
             state: live,
             unread: none,
             kind: broadcast,
             desc: true
         ),
-        (BroadcastQueryState::Live, true, true, true) => feed_select_sql!(
+        (BroadcastQueryState::Live, true, true, true) => feed_select_days_match!(
+            has_days,
             channel: true,
             state: live,
             unread: hinted,
             kind: broadcast,
             desc: true
         ),
-        (BroadcastQueryState::Upcoming, false, false, true) => feed_select_sql!(
+        (BroadcastQueryState::Upcoming, false, false, true) => feed_select_days_match!(
+            has_days,
             channel: false,
             state: upcoming,
             unread: none,
             kind: broadcast,
             desc: true
         ),
-        (BroadcastQueryState::Upcoming, true, false, true) => feed_select_sql!(
+        (BroadcastQueryState::Upcoming, true, false, true) => feed_select_days_match!(
+            has_days,
             channel: false,
             state: upcoming,
             unread: hinted,
             kind: broadcast,
             desc: true
         ),
-        (BroadcastQueryState::Upcoming, false, true, true) => feed_select_sql!(
+        (BroadcastQueryState::Upcoming, false, true, true) => feed_select_days_match!(
+            has_days,
             channel: true,
             state: upcoming,
             unread: none,
             kind: broadcast,
             desc: true
         ),
-        (BroadcastQueryState::Upcoming, true, true, true) => feed_select_sql!(
+        (BroadcastQueryState::Upcoming, true, true, true) => feed_select_days_match!(
+            has_days,
             channel: true,
             state: upcoming,
             unread: hinted,
             kind: broadcast,
             desc: true
         ),
-        (BroadcastQueryState::Live, false, false, false) => feed_select_sql!(
+        (BroadcastQueryState::Live, false, false, false) => feed_select_days_match!(
+            has_days,
             channel: false,
             state: live,
             unread: none,
             kind: broadcast,
             desc: false
         ),
-        (BroadcastQueryState::Live, true, false, false) => feed_select_sql!(
+        (BroadcastQueryState::Live, true, false, false) => feed_select_days_match!(
+            has_days,
             channel: false,
             state: live,
             unread: hinted,
             kind: broadcast,
             desc: false
         ),
-        (BroadcastQueryState::Live, false, true, false) => feed_select_sql!(
+        (BroadcastQueryState::Live, false, true, false) => feed_select_days_match!(
+            has_days,
             channel: true,
             state: live,
             unread: none,
             kind: broadcast,
             desc: false
         ),
-        (BroadcastQueryState::Live, true, true, false) => feed_select_sql!(
+        (BroadcastQueryState::Live, true, true, false) => feed_select_days_match!(
+            has_days,
             channel: true,
             state: live,
             unread: hinted,
             kind: broadcast,
             desc: false
         ),
-        (BroadcastQueryState::Upcoming, false, false, false) => feed_select_sql!(
+        (BroadcastQueryState::Upcoming, false, false, false) => feed_select_days_match!(
+            has_days,
             channel: false,
             state: upcoming,
             unread: none,
             kind: broadcast,
             desc: false
         ),
-        (BroadcastQueryState::Upcoming, true, false, false) => feed_select_sql!(
+        (BroadcastQueryState::Upcoming, true, false, false) => feed_select_days_match!(
+            has_days,
             channel: false,
             state: upcoming,
             unread: hinted,
             kind: broadcast,
             desc: false
         ),
-        (BroadcastQueryState::Upcoming, false, true, false) => feed_select_sql!(
+        (BroadcastQueryState::Upcoming, false, true, false) => feed_select_days_match!(
+            has_days,
             channel: true,
             state: upcoming,
             unread: none,
             kind: broadcast,
             desc: false
         ),
-        (BroadcastQueryState::Upcoming, true, true, false) => feed_select_sql!(
+        (BroadcastQueryState::Upcoming, true, true, false) => feed_select_days_match!(
+            has_days,
             channel: true,
             state: upcoming,
             unread: hinted,
@@ -245,17 +303,9 @@ pub(crate) fn feed_list_broadcast_sql_with_desc(
     }
 }
 
-/// 既存テスト互換の `v.description` 込み放送状態 SQL ラッパ。
-#[cfg(test)]
-pub(crate) fn feed_list_broadcast_sql(
-    state: BroadcastQueryState,
-    unread_only: bool,
-    has_channel_id: bool,
-) -> &'static str {
-    feed_list_broadcast_sql_with_desc(state, unread_only, has_channel_id, true)
-}
+// テストは `feed_list_broadcast_sql_with_desc` を直接参照する
 
-/// `feed_list_filtered` の `(unread_only, has_channel_id, need_desc)` 8 分岐 SQL を返す（F-08・CORE-OPT-01）。
+/// `feed_list_filtered` の `(unread_only, has_channel_id, has_days, need_desc)` 16 分岐 SQL を返す（F-08・CORE-OPT-01・CORE-OPT-04）。
 /// 全分岐で `ORDER BY v.published_at DESC, v.video_id` を維持しつつ、
 /// v24 索引（`idx_videos_feed_pub` / `idx_videos_unread` / `idx_videos_channel_pub`）を
 /// 直接走査させて `SCAN v` 素走査と `USE TEMP B-TREE` を排除する。
@@ -263,7 +313,7 @@ pub(crate) fn feed_list_broadcast_sql(
 ///
 /// バインド順:
 /// - `?1`: `category_id`
-/// - `?2`: `days`
+/// - `?2`: `days_cutoff`（UTC ISO-8601 `+00:00` 文字列、`has_days == true` のとき使用）
 /// - `?3`: `kind`
 /// - `?4`: `show_shorts` (`0` / `1`)
 /// - `?5`: `cursor.published_at`
@@ -272,59 +322,68 @@ pub(crate) fn feed_list_broadcast_sql(
 pub(crate) fn feed_list_filtered_sql_with_desc(
     unread_only: bool,
     has_channel_id: bool,
+    has_days: bool,
     need_desc: bool,
 ) -> &'static str {
     match (unread_only, has_channel_id, need_desc) {
-        (false, false, true) => feed_select_sql!(
+        (false, false, true) => feed_select_days_match!(
+            has_days,
             channel: false,
             state: non_live,
             unread: none,
             kind: filtered,
             desc: true
         ),
-        (true, false, true) => feed_select_sql!(
+        (true, false, true) => feed_select_days_match!(
+            has_days,
             channel: false,
             state: non_live,
             unread: plain,
             kind: filtered,
             desc: true
         ),
-        (false, true, true) => feed_select_sql!(
+        (false, true, true) => feed_select_days_match!(
+            has_days,
             channel: true,
             state: non_live,
             unread: none,
             kind: filtered,
             desc: true
         ),
-        (true, true, true) => feed_select_sql!(
+        (true, true, true) => feed_select_days_match!(
+            has_days,
             channel: true,
             state: non_live,
             unread: hinted,
             kind: filtered,
             desc: true
         ),
-        (false, false, false) => feed_select_sql!(
+        (false, false, false) => feed_select_days_match!(
+            has_days,
             channel: false,
             state: non_live,
             unread: none,
             kind: filtered,
             desc: false
         ),
-        (true, false, false) => feed_select_sql!(
+        (true, false, false) => feed_select_days_match!(
+            has_days,
             channel: false,
             state: non_live,
             unread: plain,
             kind: filtered,
             desc: false
         ),
-        (false, true, false) => feed_select_sql!(
+        (false, true, false) => feed_select_days_match!(
+            has_days,
             channel: true,
             state: non_live,
             unread: none,
             kind: filtered,
             desc: false
         ),
-        (true, true, false) => feed_select_sql!(
+        (true, true, false) => feed_select_days_match!(
+            has_days,
             channel: true,
             state: non_live,
             unread: hinted,
@@ -332,12 +391,6 @@ pub(crate) fn feed_list_filtered_sql_with_desc(
             desc: false
         ),
     }
-}
-
-/// 既存テスト互換の `v.description` 込み通常フィード SQL ラッパ。
-#[cfg(test)]
-pub(crate) fn feed_list_filtered_sql(unread_only: bool, has_channel_id: bool) -> &'static str {
-    feed_list_filtered_sql_with_desc(unread_only, has_channel_id, true)
 }
 
 #[cfg(test)]
@@ -345,158 +398,84 @@ mod tests {
     use super::*;
     use crate::db::Db;
 
-    fn fnv1a_64(s: &str) -> u64 {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for &b in s.as_bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x0100_0000_01b3);
-        }
-        h
-    }
-
     #[test]
-    fn broadcast_and_filtered_sql_match_original_12_branches_byte_for_byte() {
-        let broadcast_cases = [
-            (
-                BroadcastQueryState::Live,
-                false,
-                false,
-                1491usize,
-                0xbcb9_f2b3_97f8_5d98u64,
-            ),
-            (
-                BroadcastQueryState::Live,
-                true,
-                false,
-                1525usize,
-                0xf216_3a88_59df_565cu64,
-            ),
-            (
-                BroadcastQueryState::Live,
-                false,
-                true,
-                1565usize,
-                0x62db_92e7_fa82_8c2bu64,
-            ),
-            (
-                BroadcastQueryState::Live,
-                true,
-                true,
-                1599usize,
-                0x923b_046f_e499_bdabu64,
-            ),
-            (
-                BroadcastQueryState::Upcoming,
-                false,
-                false,
-                1495usize,
-                0x686b_8273_142a_3970u64,
-            ),
-            (
-                BroadcastQueryState::Upcoming,
-                true,
-                false,
-                1529usize,
-                0x68eb_499d_0b5d_c144u64,
-            ),
-            (
-                BroadcastQueryState::Upcoming,
-                false,
-                true,
-                1569usize,
-                0x9c4f_dd51_eebb_13d7u64,
-            ),
-            (
-                BroadcastQueryState::Upcoming,
-                true,
-                true,
-                1603usize,
-                0xab34_97d2_7825_49f7u64,
-            ),
-        ];
+    fn broadcast_and_filtered_sql_range_seek_and_desc_variants() {
+        for state in [BroadcastQueryState::Live, BroadcastQueryState::Upcoming] {
+            for unread in [false, true] {
+                for ch in [false, true] {
+                    let sql = feed_list_broadcast_sql_with_desc(state, unread, ch, false, true);
+                    assert!(sql.contains(", v.description"));
+                    assert!(sql.contains("CROSS JOIN channels c ON c.channel_id = v.channel_id"));
+                    assert!(!sql.contains("v.published_at >= ?2"));
+                    assert!(!sql.contains("datetime(v.published_at)"));
+                    if unread {
+                        assert!(sql.contains("AND +v.is_read = 0"));
+                    } else {
+                        assert!(!sql.contains("is_read = 0"));
+                    }
 
-        for (state, unread, ch, expected_len, expected_hash) in broadcast_cases {
-            let sql = feed_list_broadcast_sql(state, unread, ch);
-            assert_eq!(
-                sql.len(),
-                expected_len,
-                "length mismatch for ({state:?}, {unread}, {ch})"
-            );
-            assert_eq!(
-                fnv1a_64(sql),
-                expected_hash,
-                "FNV-1a mismatch for ({state:?}, {unread}, {ch})"
-            );
-            assert!(sql.contains(", v.description"));
-            assert!(sql.contains("CROSS JOIN channels c ON c.channel_id = v.channel_id"));
-            if unread {
-                assert!(sql.contains("AND +v.is_read = 0"));
-            } else {
-                assert!(!sql.contains("is_read = 0"));
-            }
+                    let sql_days = feed_list_broadcast_sql_with_desc(state, unread, ch, true, true);
+                    assert!(sql_days.contains("AND v.published_at >= ?2"));
+                    assert!(!sql_days.contains("?2 IS NULL"));
 
-            // need_desc == false は ", v.description" の 15 バイトだけ厳密に除いた文字列と一致すること
-            let sql_no_desc = feed_list_broadcast_sql_with_desc(state, unread, ch, false);
-            assert_eq!(sql_no_desc, sql.replacen(", v.description", "", 1));
-            assert!(!sql_no_desc.contains("v.description"));
-            assert_eq!(sql_no_desc.len(), expected_len - ", v.description".len());
-        }
-
-        let filtered_cases = [
-            (false, false, 1361usize, 0xd8f6_2a53_3907_1375u64),
-            (true, false, 1394usize, 0xecbe_04dd_5686_85c2u64),
-            (false, true, 1435usize, 0xc309_f000_2969_322eu64),
-            (true, true, 1469usize, 0x33eb_82bb_47fb_5beau64),
-        ];
-
-        for (unread, ch, expected_len, expected_hash) in filtered_cases {
-            let sql = feed_list_filtered_sql(unread, ch);
-            assert_eq!(
-                sql.len(),
-                expected_len,
-                "length mismatch for filtered ({unread}, {ch})"
-            );
-            assert_eq!(
-                fnv1a_64(sql),
-                expected_hash,
-                "FNV-1a mismatch for filtered ({unread}, {ch})"
-            );
-            assert!(sql.contains(", v.description"));
-            assert!(sql.contains("CROSS JOIN channels c ON c.channel_id = v.channel_id"));
-            match (unread, ch) {
-                (true, false) => {
-                    assert!(sql.contains("AND v.is_read = 0"));
-                    assert!(!sql.contains("+v.is_read = 0"));
+                    // need_desc == false は ", v.description" の 15 バイトだけ厳密に除いた文字列と一致すること
+                    let sql_no_desc =
+                        feed_list_broadcast_sql_with_desc(state, unread, ch, false, false);
+                    assert_eq!(sql_no_desc, sql.replacen(", v.description", "", 1));
+                    assert!(!sql_no_desc.contains("v.description"));
                 }
-                (true, true) => assert!(sql.contains("AND +v.is_read = 0")),
-                (false, _) => assert!(!sql.contains("is_read = 0")),
             }
+        }
 
-            let sql_no_desc = feed_list_filtered_sql_with_desc(unread, ch, false);
-            assert_eq!(sql_no_desc, sql.replacen(", v.description", "", 1));
-            assert!(!sql_no_desc.contains("v.description"));
-            assert_eq!(sql_no_desc.len(), expected_len - ", v.description".len());
+        for unread in [false, true] {
+            for ch in [false, true] {
+                let sql = feed_list_filtered_sql_with_desc(unread, ch, false, true);
+                assert!(sql.contains(", v.description"));
+                assert!(sql.contains("CROSS JOIN channels c ON c.channel_id = v.channel_id"));
+                assert!(!sql.contains("v.published_at >= ?2"));
+                assert!(!sql.contains("datetime(v.published_at)"));
+                match (unread, ch) {
+                    (true, false) => {
+                        assert!(sql.contains("AND v.is_read = 0"));
+                        assert!(!sql.contains("+v.is_read = 0"));
+                    }
+                    (true, true) => assert!(sql.contains("AND +v.is_read = 0")),
+                    (false, _) => assert!(!sql.contains("is_read = 0")),
+                }
+
+                let sql_days = feed_list_filtered_sql_with_desc(unread, ch, true, true);
+                assert!(sql_days.contains("AND v.published_at >= ?2"));
+                assert!(!sql_days.contains("?2 IS NULL"));
+
+                let sql_no_desc = feed_list_filtered_sql_with_desc(unread, ch, false, false);
+                assert_eq!(sql_no_desc, sql.replacen(", v.description", "", 1));
+                assert!(!sql_no_desc.contains("v.description"));
+            }
         }
     }
 
     #[test]
-    fn all_24_feed_sql_branches_prepare_in_sqlite() {
+    fn all_48_feed_sql_branches_prepare_in_sqlite() {
         let db = Db::connect_in_memory().expect("in-memory db");
         let conn = db.lock().expect("db lock");
 
-        for need_desc in [true, false] {
-            for state in [BroadcastQueryState::Live, BroadcastQueryState::Upcoming] {
-                for unread in [false, true] {
-                    for ch in [false, true] {
-                        let sql = feed_list_broadcast_sql_with_desc(state, unread, ch, need_desc);
-                        conn.prepare(sql).expect("broadcast SQL should prepare");
+        for has_days in [false, true] {
+            for need_desc in [true, false] {
+                for state in [BroadcastQueryState::Live, BroadcastQueryState::Upcoming] {
+                    for unread in [false, true] {
+                        for ch in [false, true] {
+                            let sql = feed_list_broadcast_sql_with_desc(
+                                state, unread, ch, has_days, need_desc,
+                            );
+                            conn.prepare(sql).expect("broadcast SQL should prepare");
+                        }
                     }
                 }
-            }
-            for unread in [false, true] {
-                for ch in [false, true] {
-                    let sql = feed_list_filtered_sql_with_desc(unread, ch, need_desc);
-                    conn.prepare(sql).expect("filtered SQL should prepare");
+                for unread in [false, true] {
+                    for ch in [false, true] {
+                        let sql = feed_list_filtered_sql_with_desc(unread, ch, has_days, need_desc);
+                        conn.prepare(sql).expect("filtered SQL should prepare");
+                    }
                 }
             }
         }
