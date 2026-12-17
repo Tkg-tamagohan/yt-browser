@@ -2,6 +2,7 @@
 
 pub mod http;
 pub mod perf;
+pub mod shorts_cache;
 
 use std::sync::{Mutex, MutexGuard};
 

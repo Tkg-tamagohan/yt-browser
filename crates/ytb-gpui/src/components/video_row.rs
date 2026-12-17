@@ -204,6 +204,11 @@ impl ThumbnailTracker {
         self.in_flight.remove(url);
     }
 
+    /// 取得キャンセル時に in-flight 状態のみを解除する（`failed` 集合へは登録しない）。
+    pub fn cancel_in_flight(&mut self, url: &str) {
+        self.in_flight.remove(url);
+    }
+
     /// 取得失敗時に in-flight を解除し、有界の失敗集合へ記録する。
     pub fn finish_err(&mut self, url: &str) {
         self.in_flight.remove(url);
@@ -246,8 +251,17 @@ pub struct VideoRowSlots {
     pub on_context_menu: Option<RowContextMenuCallback>,
 }
 
-/// 共有動画行要素を構築する。
+/// 共有動画行要素を構築する（既存画面向け後方互換ラッパ）。
 pub fn video_row(props: VideoRowProps, slots: VideoRowSlots) -> impl IntoElement {
+    video_row_with_uid(props, None, slots)
+}
+
+/// 共有動画行要素を構築する（`row_uid` 指定時はタイトル `ElementId` の文字列確保を省略）。
+pub fn video_row_with_uid(
+    props: VideoRowProps,
+    row_uid: Option<u64>,
+    slots: VideoRowSlots,
+) -> impl IntoElement {
     let theme = props.theme;
     let thumb_w = props.thumb_size.width_px(props.metrics);
     let thumb_h = props.thumb_size.height_px(props.metrics);
@@ -284,7 +298,10 @@ pub fn video_row(props: VideoRowProps, slots: VideoRowSlots) -> impl IntoElement
     }
 
     // タイトル（on_play 指定時はクリック再生可能なボタン）
-    let title_id = SharedString::from(format!("{}-title", props.id));
+    let title_id: ElementId = match row_uid {
+        Some(uid) => ("video-row-title", uid).into(),
+        None => SharedString::from(format!("{}-title", props.id)).into(),
+    };
     let title_line_h = if props.dense { 16.0 } else { 19.0 };
     let title_el = if let Some(on_play) = slots.on_play {
         let mut btn = div()
@@ -653,6 +670,40 @@ mod tests {
                 (Some(mq.to_string()), None),
                 "expected allowlist rejection for {disallowed}"
             );
+        }
+    }
+
+    /// VR-07: `cancel_in_flight` は `in_flight` のみ解除し `failed` へ登録せず再取得可能を維持する。
+    #[test]
+    fn vr_07_thumbnail_tracker_cancel_in_flight_prevents_permanent_blank() {
+        let http = ytb_core::util::http::HttpClients::new()
+            .unwrap()
+            .no_redirect;
+        let cache = ImageCache::new(http, ImageCacheConfig::default());
+        let mut tracker = ThumbnailTracker::new();
+        let vid = "jNQXAC9IVRw";
+        let mq = "https://i.ytimg.com/vi/jNQXAC9IVRw/mqdefault.jpg";
+
+        assert!(tracker.mark_in_flight(mq));
+        assert!(!tracker.mark_in_flight(mq));
+
+        // キャンセル時は in_flight のみ解除され、failed には入らない
+        tracker.cancel_in_flight(mq);
+        assert!(tracker.mark_in_flight(mq));
+        tracker.cancel_in_flight(mq);
+
+        // resolve も依然としてプライマリ URL の NeedsFetch を返す（永久 Failed / フォールバック化しない）
+        match tracker.resolve(&cache, vid, None) {
+            ThumbResolve::NeedsFetch {
+                video_id,
+                url,
+                is_fallback,
+            } => {
+                assert_eq!(video_id, vid);
+                assert_eq!(url, mq);
+                assert!(is_fallback);
+            }
+            other => panic!("expected retryable NeedsFetch after cancel, got {other:?}"),
         }
     }
 }

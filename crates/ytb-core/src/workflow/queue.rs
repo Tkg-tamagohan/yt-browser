@@ -5,7 +5,7 @@ use crate::db::Db;
 use crate::innertube::InnerTube;
 use crate::metaresolve::MetaResolver;
 use crate::model::{Playlist, PlaylistQueueState, QueueItem, QueueSnapshot, VideoRef};
-use crate::ports::EventSink;
+use crate::ports::{emit_event, AppEvent, EventSink};
 use crate::ytapi::{QuotaBucket, YtApi};
 
 use super::{parse_video_id, run_db, validate_playlist_name, validate_video_ref, WorkflowError};
@@ -80,9 +80,10 @@ pub async fn queue_save_as_playlist(
     if playlist.item_count > 0 {
         meta_resolver.wake_now();
     }
-    if let Ok(val) = serde_json::to_value(&playlist) {
-        event_sink.emit_json("library://playlists_changed", val);
-    }
+    emit_event(
+        event_sink,
+        AppEvent::LibraryPlaylistsChanged(Some(playlist.clone())),
+    );
     Ok(playlist)
 }
 

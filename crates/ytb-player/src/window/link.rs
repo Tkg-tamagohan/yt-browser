@@ -203,6 +203,9 @@ pub struct WindowPlaybackLink {
     seek_revision: AtomicU64,
     window_id: Mutex<Option<u64>>,
     window_mode: AtomicBool,
+    session_paused_for_cache: AtomicBool,
+    first_frame_pending: AtomicBool,
+    video_only_playback: AtomicBool,
     window_notifications: Mutex<Vec<(&'static str, WindowPropertyValue)>>,
     shutdown: AtomicBool,
     tone_mapping: Mutex<ToneMapping>,
@@ -235,6 +238,9 @@ impl WindowPlaybackLink {
             seek_revision: AtomicU64::new(0),
             window_id: Mutex::new(None),
             window_mode: AtomicBool::new(false),
+            session_paused_for_cache: AtomicBool::new(false),
+            first_frame_pending: AtomicBool::new(true),
+            video_only_playback: AtomicBool::new(false),
             window_notifications: Mutex::new(Vec::new()),
             shutdown: AtomicBool::new(false),
             tone_mapping: Mutex::new(ToneMapping::Clip),
@@ -373,11 +379,18 @@ impl WindowPlaybackLink {
             .expect("window session notify poisoned") = callback;
     }
 
+    /// セッション側の `paused-for-cache` 状態を共有し、キャッシュ復帰フレーム到着時にのみ
+    /// セッションを即時起床できるようにする。
+    pub fn set_session_paused_for_cache(&self, paused_for_cache: bool) {
+        self.session_paused_for_cache
+            .store(paused_for_cache, Ordering::Release);
+    }
+
     pub fn wake(&self) {
         self.notify_wake();
     }
 
-    fn notify_session(&self) {
+    pub(super) fn notify_session(&self) {
         if let Some(callback) = self
             .session_notify
             .lock()
@@ -403,7 +416,16 @@ impl WindowPlaybackLink {
     }
 
     pub(super) fn notify_frame_arrival(&self) {
-        self.notify_session();
+        // 定常再生中のフレーム到着では窓イベントループのみ起床させ、セッション側への
+        // 60Hz 起床を分離する。ただしキャッシュ復帰待ち・ヘッドレス映像のみ EOF 待機・
+        // ロード/シーク直後の初回フレーム到着時はセッションを即時起床させる。
+        let paused_for_cache = self.session_paused_for_cache.load(Ordering::Acquire);
+        let video_only_eof_wait =
+            !self.is_window_mode() && self.video_only_playback.load(Ordering::Acquire);
+        let first_frame_pending = self.first_frame_pending.swap(false, Ordering::AcqRel);
+        if paused_for_cache || video_only_eof_wait || first_frame_pending {
+            self.notify_session();
+        }
         let frame_cb = self
             .frame_wake_notify
             .lock()
@@ -498,6 +520,8 @@ impl WindowPlaybackLink {
         duration_seconds: f64,
         generation: u64,
     ) {
+        let has_video = video.is_some();
+        let has_audio = audio.is_some();
         let mut state = self.state.lock().expect("window playback state poisoned");
         if generation < state.generation {
             return;
@@ -507,12 +531,21 @@ impl WindowPlaybackLink {
         state.audio = audio;
         state.fallback_clock = Some((Instant::now(), start_seconds, false, duration_seconds, 1.0));
         drop(state);
+        self.video_only_playback
+            .store(has_video && !has_audio, Ordering::Release);
+        self.first_frame_pending.store(has_video, Ordering::Release);
         self.seek_revision.fetch_add(1, Ordering::AcqRel);
         if let Some(video) = self.playback().0 {
             let weak = Arc::downgrade(self);
             video.set_frame_arrival_notify(Some(Arc::new(move || {
                 if let Some(link) = weak.upgrade() {
                     link.notify_frame_arrival();
+                }
+            })));
+            let weak_state = Arc::downgrade(self);
+            video.set_session_state_notify(Some(Arc::new(move || {
+                if let Some(link) = weak_state.upgrade() {
+                    link.notify_session();
                 }
             })));
         }
@@ -528,7 +561,11 @@ impl WindowPlaybackLink {
             *instant = Instant::now();
             *base = clamp_media_seconds(seconds, *duration);
         }
+        let has_video = state.video.is_some();
         drop(state);
+        if has_video {
+            self.first_frame_pending.store(true, Ordering::Release);
+        }
         self.seek_revision.fetch_add(1, Ordering::AcqRel);
         self.notify_wake();
     }
@@ -642,6 +679,10 @@ impl WindowPlaybackLink {
         state.audio = None;
         state.fallback_clock = None;
         drop(state);
+        self.video_only_playback.store(false, Ordering::Release);
+        self.first_frame_pending.store(false, Ordering::Release);
+        self.session_paused_for_cache
+            .store(false, Ordering::Release);
         self.seek_revision.fetch_add(1, Ordering::AcqRel);
         self.notify_wake();
     }

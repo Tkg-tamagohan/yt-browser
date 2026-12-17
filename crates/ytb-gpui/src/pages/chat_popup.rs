@@ -16,7 +16,6 @@ use gpui::{
     div, prelude::*, Bounds, Context, Entity, FontWeight, IntoElement, Pixels, Render,
     ScrollHandle, SharedString, Subscription, Task, Window,
 };
-use serde::Deserialize;
 use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::{broadcast, oneshot};
 use ytb_core::chat::popup::PopupGeomTracker;
@@ -25,9 +24,9 @@ use ytb_core::chat::{
     SETTING_CHAT_POPUP_ONTOP, SETTING_CHAT_POPUP_OPACITY, SETTING_CHAT_POPUP_SHOW_AUTHOR,
 };
 use ytb_core::db::Db;
-use ytb_core::model::{ChatEvent, ChatReset, ChatStatus, PlayerEnded, PlayerState, SettingChanged};
+use ytb_core::model::{ChatEvent, SettingChanged};
 use ytb_core::mpv::{parse_default_on_bool, PlayerManager};
-use ytb_core::ports::{emit_event, EventSink};
+use ytb_core::ports::{emit_event, AppEvent, EventSink};
 use ytb_core::workflow;
 
 use crate::components::button::{button, ButtonVariant};
@@ -45,12 +44,6 @@ use crate::logic::scrollbar::should_auto_scroll_chat_to_bottom;
 use crate::platform;
 use crate::theme::{Theme, ThemeMode, UiFontFamily, SETTING_UI_FONT_FAMILY, SETTING_UI_THEME};
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PopupPlayerIdEvent {
-    instance_id: u32,
-}
-
 /// ポップアップ窓破棄時に `unregister_popup` 等を行うクリーンアップコールバック。
 pub type PopupCleanupFn = Box<dyn FnOnce(&str) + Send>;
 
@@ -63,7 +56,7 @@ pub struct ChatPopupInit {
     pub poller: Arc<ChatPoller>,
     pub players: Arc<PlayerManager>,
     pub event_sink: Arc<dyn EventSink>,
-    pub event_rx: broadcast::Receiver<(String, serde_json::Value)>,
+    pub event_rx: broadcast::Receiver<Arc<AppEvent>>,
     pub close_rx: oneshot::Receiver<()>,
     pub initial_ontop: bool,
     pub initial_prefs: PopupDisplayPrefs,
@@ -195,12 +188,12 @@ impl ChatPopupView {
         );
         let event_task = cx.spawn_in(window, async move |this, cx| loop {
             match rx.recv().await {
-                Ok((event, payload)) => {
-                    if !pre_filter.should_forward(&event, &payload) {
+                Ok(ev) => {
+                    if !pre_filter.should_forward(&ev) {
                         continue;
                     }
                     let res = this.update_in(cx, |view, window, cx| {
-                        view.handle_event(&event, payload, window, cx);
+                        view.handle_event(&ev, window, cx);
                     });
                     if res.is_err() {
                         break;
@@ -485,129 +478,110 @@ impl ChatPopupView {
         }
     }
 
-    fn handle_event(
-        &mut self,
-        event: &str,
-        payload: serde_json::Value,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn handle_event(&mut self, event: &AppEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            "chat://message" => {
-                if let Ok(evs) = serde_json::from_value::<Vec<ChatEvent>>(payload) {
-                    let mine: Vec<ChatEvent> = evs
-                        .into_iter()
-                        .filter(|e| e.video_id == self.video_id)
-                        .collect();
-                    if mine.is_empty() {
-                        return;
-                    }
-                    let dirty = enqueue_chat_events(&mut self.buffer, &mine);
-                    if dirty && self.flush_task.is_none() {
-                        self.flush_task = Some(cx.spawn(async move |this, cx| {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(CHAT_BATCH_WINDOW_MS))
-                                .await;
-                            let _ = this.update(cx, |view, cx| {
-                                view.flush_task = None;
-                                compact_chat_buffer(&mut view.buffer, CHAT_CAP);
-                                let metrics =
-                                    ScrollbarSource::Scroll(view.scroll_handle.clone()).metrics();
-                                let is_user_scrolling = view.scrollbar.read(cx).is_dragging()
-                                    || view
-                                        .autoscroll
-                                        .read(cx)
-                                        .is_active_for(ScrollTargetKey::ChatPopup);
-                                if should_auto_scroll_chat_to_bottom(metrics, is_user_scrolling) {
-                                    view.scroll_handle.scroll_to_bottom();
-                                }
-                                cx.notify();
-                            });
-                        }));
-                    }
+            AppEvent::ChatMessage(evs) => {
+                let mine: Vec<ChatEvent> = evs
+                    .iter()
+                    .filter(|e| e.video_id == self.video_id)
+                    .cloned()
+                    .collect();
+                if mine.is_empty() {
+                    return;
                 }
-            }
-            "chat://status" => {
-                if let Ok(st) = serde_json::from_value::<ChatStatus>(payload) {
-                    if st.video_id.as_deref() == Some(self.video_id.as_str()) {
-                        self.status = Some(st.message);
-                        cx.notify();
-                    }
-                }
-            }
-            "chat://reset" => {
-                if let Ok(rst) = serde_json::from_value::<ChatReset>(payload) {
-                    if rst.video_id == self.video_id {
-                        self.flush_task = None;
-                        reset_chat_buffer(&mut self.buffer);
-                        cx.notify();
-                    }
-                }
-            }
-            "player://state" => {
-                if let Ok(st) = serde_json::from_value::<PlayerState>(payload) {
-                    if st.instance_id == self.instance_id {
-                        let next_can_return = st.video_id == self.video_id;
-                        if self.can_return != next_can_return {
-                            self.can_return = next_can_return;
-                            cx.notify();
-                        }
-                    }
-                }
-            }
-            "player://ended" => {
-                if let Ok(ev) = serde_json::from_value::<PlayerEnded>(payload) {
-                    if ev.instance_id == self.instance_id {
-                        let next_can_return = !ev.closed
-                            && ev.continued_video_id.as_deref().unwrap_or(&ev.video_id)
-                                == self.video_id;
-                        if self.can_return != next_can_return {
-                            self.can_return = next_can_return;
-                            cx.notify();
-                        }
-                    }
-                }
-            }
-            "player://closed" => {
-                if let Ok(ev) = serde_json::from_value::<PopupPlayerIdEvent>(payload) {
-                    if ev.instance_id == self.instance_id && self.can_return {
-                        self.can_return = false;
-                        cx.notify();
-                    }
-                }
-            }
-            "settings://changed" => {
-                if let Ok(ev) = serde_json::from_value::<SettingChanged>(payload) {
-                    if self.prefs.apply_setting_changed(&ev.key, &ev.value) {
-                        self.prefs_gen = self.prefs_gen.wrapping_add(1);
-                        cx.notify();
-                    } else if ev.key == SETTING_CHAT_POPUP_ONTOP {
-                        self.prefs_gen = self.prefs_gen.wrapping_add(1);
-                        self.ontop_event_seen = true;
-                        let next = parse_default_on_bool(Some(ev.value));
-                        if self.ontop != next {
-                            self.ontop = next;
-                            if let Some(h) = self.hwnd {
-                                let _ = platform::set_window_always_on_top(h, next);
+                let dirty = enqueue_chat_events(&mut self.buffer, &mine);
+                if dirty && self.flush_task.is_none() {
+                    self.flush_task = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(CHAT_BATCH_WINDOW_MS))
+                            .await;
+                        let _ = this.update(cx, |view, cx| {
+                            view.flush_task = None;
+                            compact_chat_buffer(&mut view.buffer, CHAT_CAP);
+                            let metrics =
+                                ScrollbarSource::Scroll(view.scroll_handle.clone()).metrics();
+                            let is_user_scrolling = view.scrollbar.read(cx).is_dragging()
+                                || view
+                                    .autoscroll
+                                    .read(cx)
+                                    .is_active_for(ScrollTargetKey::ChatPopup);
+                            if should_auto_scroll_chat_to_bottom(metrics, is_user_scrolling) {
+                                view.scroll_handle.scroll_to_bottom();
                             }
                             cx.notify();
-                        }
-                    } else if ev.key == SETTING_UI_THEME {
-                        self.prefs_gen = self.prefs_gen.wrapping_add(1);
-                        let mode = ThemeMode::from_setting(Some(&ev.value));
-                        self.theme = Theme::from_mode(mode);
-                        cx.notify();
-                    } else if ev.key == SETTING_UI_LANGUAGE {
-                        self.prefs_gen = self.prefs_gen.wrapping_add(1);
-                        self.lang = Language::from_setting(Some(&ev.value));
-                        let title = format!("{} - {}", t(self.lang, "chat.title"), self.video_id);
-                        window.set_window_title(&title);
-                        cx.notify();
-                    } else if ev.key == SETTING_UI_FONT_FAMILY {
-                        self.prefs_gen = self.prefs_gen.wrapping_add(1);
-                        self.ui_font = UiFontFamily::from_setting(Some(&ev.value));
+                        });
+                    }));
+                }
+            }
+            AppEvent::ChatStatus(st) => {
+                if st.video_id.as_deref() == Some(self.video_id.as_str()) {
+                    self.status = Some(st.message.clone());
+                    cx.notify();
+                }
+            }
+            AppEvent::ChatReset(rst) => {
+                if rst.video_id == self.video_id {
+                    self.flush_task = None;
+                    reset_chat_buffer(&mut self.buffer);
+                    cx.notify();
+                }
+            }
+            AppEvent::PlayerState(st) => {
+                if st.instance_id == self.instance_id {
+                    let next_can_return = st.video_id == self.video_id;
+                    if self.can_return != next_can_return {
+                        self.can_return = next_can_return;
                         cx.notify();
                     }
+                }
+            }
+            AppEvent::PlayerEnded(ev) => {
+                if ev.instance_id == self.instance_id {
+                    let next_can_return = !ev.closed
+                        && ev.continued_video_id.as_deref().unwrap_or(&ev.video_id)
+                            == self.video_id;
+                    if self.can_return != next_can_return {
+                        self.can_return = next_can_return;
+                        cx.notify();
+                    }
+                }
+            }
+            AppEvent::PlayerClosed { instance_id } => {
+                if *instance_id == self.instance_id && self.can_return {
+                    self.can_return = false;
+                    cx.notify();
+                }
+            }
+            AppEvent::SettingsChanged(ev) => {
+                if self.prefs.apply_setting_changed(&ev.key, &ev.value) {
+                    self.prefs_gen = self.prefs_gen.wrapping_add(1);
+                    cx.notify();
+                } else if ev.key == SETTING_CHAT_POPUP_ONTOP {
+                    self.prefs_gen = self.prefs_gen.wrapping_add(1);
+                    self.ontop_event_seen = true;
+                    let next = parse_default_on_bool(Some(ev.value.clone()));
+                    if self.ontop != next {
+                        self.ontop = next;
+                        if let Some(h) = self.hwnd {
+                            let _ = platform::set_window_always_on_top(h, next);
+                        }
+                        cx.notify();
+                    }
+                } else if ev.key == SETTING_UI_THEME {
+                    self.prefs_gen = self.prefs_gen.wrapping_add(1);
+                    let mode = ThemeMode::from_setting(Some(&ev.value));
+                    self.theme = Theme::from_mode(mode);
+                    cx.notify();
+                } else if ev.key == SETTING_UI_LANGUAGE {
+                    self.prefs_gen = self.prefs_gen.wrapping_add(1);
+                    self.lang = Language::from_setting(Some(&ev.value));
+                    let title = format!("{} - {}", t(self.lang, "chat.title"), self.video_id);
+                    window.set_window_title(&title);
+                    cx.notify();
+                } else if ev.key == SETTING_UI_FONT_FAMILY {
+                    self.prefs_gen = self.prefs_gen.wrapping_add(1);
+                    self.ui_font = UiFontFamily::from_setting(Some(&ev.value));
+                    cx.notify();
                 }
             }
             _ => {}
@@ -662,11 +636,10 @@ impl ChatPopupView {
                         if view.prefs_gen == target_prefs_gen {
                             emit_event(
                                 sink.as_ref(),
-                                "settings://changed",
-                                &SettingChanged {
+                                AppEvent::SettingsChanged(SettingChanged {
                                     key: SETTING_CHAT_POPUP_ONTOP.to_string(),
                                     value: val,
-                                },
+                                }),
                             );
                         }
                     });
@@ -716,9 +689,12 @@ impl ChatPopupView {
                 self.autoscroll.update(cx, |a, _| {
                     a.cancel();
                 });
-                self.event_sink.emit_json(
-                    "chat://open_panel",
-                    serde_json::json!({ "instanceId": self.instance_id, "videoId": id }),
+                emit_event(
+                    self.event_sink.as_ref(),
+                    AppEvent::ChatOpenPanel {
+                        instance_id: self.instance_id,
+                        video_id: id,
+                    },
                 );
                 self.finalize_cleanup_with_bounds(window);
                 // 登録済みメイン窓 HWND を復元・前面化してから自窓を閉じる
@@ -894,51 +870,47 @@ impl ChatPopupEventFilter {
         self.last_owner_video_id = None;
     }
 
-    fn should_forward(&mut self, event: &str, payload: &serde_json::Value) -> bool {
-        match event {
-            "player://state" => {
-                let inst = payload.get("instanceId").and_then(|v| v.as_u64());
-                if inst != Some(u64::from(self.my_instance_id)) {
+    fn should_forward(&mut self, ev: &AppEvent) -> bool {
+        match ev {
+            AppEvent::PlayerState(st) => {
+                if st.instance_id != self.my_instance_id {
                     return false;
                 }
-                let Some(vid) = payload.get("videoId").and_then(|v| v.as_str()) else {
-                    return false;
-                };
-                if self.last_owner_video_id.as_deref() == Some(vid) {
+                if self.last_owner_video_id.as_deref() == Some(st.video_id.as_str()) {
                     return false;
                 }
-                self.last_owner_video_id = Some(vid.to_string());
+                self.last_owner_video_id = Some(st.video_id.clone());
                 true
             }
-            "player://ended" | "player://closed" => {
-                let inst = payload.get("instanceId").and_then(|v| v.as_u64());
-                if inst == Some(u64::from(self.my_instance_id)) {
+            AppEvent::PlayerEnded(e) => {
+                if e.instance_id == self.my_instance_id {
                     self.last_owner_video_id = None;
                     true
                 } else {
                     false
                 }
             }
-            "chat://status" | "chat://reset" => {
-                payload.get("videoId").and_then(|v| v.as_str()) == Some(self.my_video_id.as_str())
+            AppEvent::PlayerClosed { instance_id } => {
+                if *instance_id == self.my_instance_id {
+                    self.last_owner_video_id = None;
+                    true
+                } else {
+                    false
+                }
             }
-            "chat://message" => payload.as_array().is_some_and(|arr| {
-                arr.iter().any(|item| {
-                    item.get("videoId").and_then(|v| v.as_str()) == Some(self.my_video_id.as_str())
-                })
-            }),
-            "settings://changed" => matches!(
-                payload.get("key").and_then(|v| v.as_str()),
-                Some(
-                    SETTING_CHAT_POPUP_SHOW_AUTHOR
-                        | SETTING_CHAT_POPUP_FONT_SIZE
-                        | SETTING_CHAT_POPUP_OPACITY
-                        | SETTING_CHAT_POPUP_ONTOP
-                        | SETTING_UI_THEME
-                        | SETTING_UI_LANGUAGE
-                        | SETTING_UI_FONT_FAMILY
-                        | SETTING_CHAT_POPUP_GEOMETRY
-                )
+            AppEvent::ChatStatus(st) => st.video_id.as_deref() == Some(self.my_video_id.as_str()),
+            AppEvent::ChatReset(rst) => rst.video_id == self.my_video_id,
+            AppEvent::ChatMessage(evs) => evs.iter().any(|e| e.video_id == self.my_video_id),
+            AppEvent::SettingsChanged(ev) => matches!(
+                ev.key.as_str(),
+                SETTING_CHAT_POPUP_SHOW_AUTHOR
+                    | SETTING_CHAT_POPUP_FONT_SIZE
+                    | SETTING_CHAT_POPUP_OPACITY
+                    | SETTING_CHAT_POPUP_ONTOP
+                    | SETTING_UI_THEME
+                    | SETTING_UI_LANGUAGE
+                    | SETTING_UI_FONT_FAMILY
+                    | SETTING_CHAT_POPUP_GEOMETRY
             ),
             _ => false,
         }
@@ -947,9 +919,64 @@ impl ChatPopupEventFilter {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use ytb_core::model::{
+        ChatKind, ChatReset, ChatStatus, FeedNewItems, LiveWaitChanged, PlayStatus, PlayerEnded,
+        PlayerState, SegmentsPayload,
+    };
 
     use super::*;
+
+    fn player_state_ev(instance_id: u32, video_id: &str, position: f64) -> AppEvent {
+        AppEvent::PlayerState(PlayerState {
+            instance_id,
+            video_id: video_id.to_string(),
+            pause: false,
+            position,
+            duration: 300.0,
+            fps: 30.0,
+            state: PlayStatus::Playing,
+            volume: 100.0,
+            mute: false,
+            speed: 1.0,
+            media_title: String::new(),
+            format: "best".to_string(),
+            audio_device: "auto".to_string(),
+            sub_tracks: Arc::from([]),
+            sid: "no".to_string(),
+            is_live: false,
+        })
+    }
+
+    fn chat_ev(video_id: &str) -> ChatEvent {
+        ChatEvent {
+            item_id: "item-1".to_string(),
+            video_id: video_id.to_string(),
+            posted_at_usec: 0,
+            author_channel_id: None,
+            author_name: Some("Alice".to_string()),
+            kind: ChatKind::Text,
+            message: "hi".to_string(),
+            amount_display: None,
+            ng: false,
+            hl: false,
+            video_offset_ms: None,
+        }
+    }
+
+    fn player_ended_ev(instance_id: u32) -> AppEvent {
+        AppEvent::PlayerEnded(PlayerEnded {
+            instance_id,
+            video_id: "vid1".to_string(),
+            reason: "eof".to_string(),
+            continued: false,
+            continued_video_id: None,
+            continued_uid: None,
+            armed_seq: 0,
+            closed: false,
+            error_kind: None,
+            error_detail: None,
+        })
+    }
 
     /// GPUI-OPT-14: `player://state` が親インスタンスの `videoId` 遷移時のみ通過し、
     /// 同一動画ティックや他インスタンスの更新を遮断し、`Lagged` でリセットされることを検証する。
@@ -958,40 +985,19 @@ mod tests {
         let mut filter = ChatPopupEventFilter::new("vid1".into(), 7, Some("vid1".into()));
 
         // 親インスタンスの同一動画ティックは遮断
-        assert!(!filter.should_forward(
-            "player://state",
-            &json!({ "instanceId": 7, "videoId": "vid1", "position": 10.25 })
-        ));
+        assert!(!filter.should_forward(&player_state_ev(7, "vid1", 10.25)));
         // 他インスタンスの更新は動画が変わっても遮断
-        assert!(!filter.should_forward(
-            "player://state",
-            &json!({ "instanceId": 99, "videoId": "vid2", "position": 1.0 })
-        ));
+        assert!(!filter.should_forward(&player_state_ev(99, "vid2", 1.0)));
         // 親インスタンスが別動画へ遷移した瞬間は通過（can_return -> false 用）
-        assert!(filter.should_forward(
-            "player://state",
-            &json!({ "instanceId": 7, "videoId": "vid2", "position": 0.0 })
-        ));
+        assert!(filter.should_forward(&player_state_ev(7, "vid2", 0.0)));
         // 遷移先動画の連続ティックは遮断
-        assert!(!filter.should_forward(
-            "player://state",
-            &json!({ "instanceId": 7, "videoId": "vid2", "position": 0.5 })
-        ));
+        assert!(!filter.should_forward(&player_state_ev(7, "vid2", 0.5)));
         // 元の動画へ戻った瞬間は再び通過（can_return -> true 復帰用）
-        assert!(filter.should_forward(
-            "player://state",
-            &json!({ "instanceId": 7, "videoId": "vid1", "position": 12.0 })
-        ));
+        assert!(filter.should_forward(&player_state_ev(7, "vid1", 12.0)));
         // Lagged 発生時は last_owner_video_id がリセットされ、直後の同一動画状態も 1 回通過する
         filter.on_lagged();
-        assert!(filter.should_forward(
-            "player://state",
-            &json!({ "instanceId": 7, "videoId": "vid1", "position": 15.0 })
-        ));
-        assert!(!filter.should_forward(
-            "player://state",
-            &json!({ "instanceId": 7, "videoId": "vid1", "position": 15.25 })
-        ));
+        assert!(filter.should_forward(&player_state_ev(7, "vid1", 15.0)));
+        assert!(!filter.should_forward(&player_state_ev(7, "vid1", 15.25)));
     }
 
     /// GPUI-OPT-14: chat / player 終了・閉鎖 / settings 対象キーのみ通過し、他窓・無関係イベントを遮断する。
@@ -1000,28 +1006,41 @@ mod tests {
         let mut filter = ChatPopupEventFilter::new("vid1".into(), 7, Some("vid1".into()));
 
         // chat://message は自動画を含む配列のみ通過
-        assert!(filter.should_forward(
-            "chat://message",
-            &json!([{ "videoId": "other" }, { "videoId": "vid1" }])
-        ));
-        assert!(!filter.should_forward("chat://message", &json!([{ "videoId": "other" }])));
+        assert!(filter.should_forward(&AppEvent::ChatMessage(vec![
+            chat_ev("other"),
+            chat_ev("vid1")
+        ])));
+        assert!(!filter.should_forward(&AppEvent::ChatMessage(vec![chat_ev("other")])));
 
         // chat://status / chat://reset は自動画のみ通過
-        assert!(filter.should_forward("chat://status", &json!({ "videoId": "vid1" })));
-        assert!(!filter.should_forward("chat://status", &json!({ "videoId": "other" })));
-        assert!(!filter.should_forward("chat://status", &json!({ "videoId": null })));
-        assert!(filter.should_forward("chat://reset", &json!({ "videoId": "vid1" })));
-        assert!(!filter.should_forward("chat://reset", &json!({ "videoId": "other" })));
+        assert!(filter.should_forward(&AppEvent::ChatStatus(ChatStatus {
+            video_id: Some("vid1".to_string()),
+            level: "info".to_string(),
+            message: "ok".to_string(),
+        })));
+        assert!(!filter.should_forward(&AppEvent::ChatStatus(ChatStatus {
+            video_id: Some("other".to_string()),
+            level: "info".to_string(),
+            message: "ok".to_string(),
+        })));
+        assert!(!filter.should_forward(&AppEvent::ChatStatus(ChatStatus {
+            video_id: None,
+            level: "warn".to_string(),
+            message: "global".to_string(),
+        })));
+        assert!(filter.should_forward(&AppEvent::ChatReset(ChatReset {
+            video_id: "vid1".to_string(),
+        })));
+        assert!(!filter.should_forward(&AppEvent::ChatReset(ChatReset {
+            video_id: "other".to_string(),
+        })));
 
         // player://ended / player://closed は親インスタンスのみ通過し last_owner_video_id をリセット
-        assert!(!filter.should_forward("player://ended", &json!({ "instanceId": 8 })));
-        assert!(filter.should_forward("player://ended", &json!({ "instanceId": 7 })));
-        assert!(filter.should_forward(
-            "player://state",
-            &json!({ "instanceId": 7, "videoId": "vid1" })
-        ));
-        assert!(!filter.should_forward("player://closed", &json!({ "instanceId": 8 })));
-        assert!(filter.should_forward("player://closed", &json!({ "instanceId": 7 })));
+        assert!(!filter.should_forward(&player_ended_ev(8)));
+        assert!(filter.should_forward(&player_ended_ev(7)));
+        assert!(filter.should_forward(&player_state_ev(7, "vid1", 0.0)));
+        assert!(!filter.should_forward(&AppEvent::PlayerClosed { instance_id: 8 }));
+        assert!(filter.should_forward(&AppEvent::PlayerClosed { instance_id: 7 }));
 
         // settings://changed は対象キーのみ通過
         for key in [
@@ -1035,18 +1054,33 @@ mod tests {
             SETTING_CHAT_POPUP_GEOMETRY,
         ] {
             assert!(
-                filter.should_forward("settings://changed", &json!({ "key": key, "value": "x" })),
+                filter.should_forward(&AppEvent::SettingsChanged(SettingChanged {
+                    key: key.to_string(),
+                    value: "x".to_string(),
+                })),
                 "expected setting key {key} to pass"
             );
         }
-        assert!(!filter.should_forward(
-            "settings://changed",
-            &json!({ "key": "youtube.api_key", "value": "secret" })
-        ));
+        assert!(
+            !filter.should_forward(&AppEvent::SettingsChanged(SettingChanged {
+                key: "youtube.api_key".to_string(),
+                value: "secret".to_string(),
+            }))
+        );
 
         // その他イベントはすべて遮断
-        assert!(!filter.should_forward("feed://new_items", &json!({ "count": 5 })));
-        assert!(!filter.should_forward("sponsor://segments", &json!({ "instanceId": 7 })));
-        assert!(!filter.should_forward("livewait://changed", &json!({})));
+        assert!(!filter.should_forward(&AppEvent::FeedNewItems(FeedNewItems { count: 5 })));
+        assert!(
+            !filter.should_forward(&AppEvent::SponsorSegments(SegmentsPayload {
+                instance_id: 7,
+                video_id: "vid1".to_string(),
+                segments: Vec::new(),
+            }))
+        );
+        assert!(
+            !filter.should_forward(&AppEvent::LiveWaitChanged(LiveWaitChanged {
+                video_id: None,
+            }))
+        );
     }
 }

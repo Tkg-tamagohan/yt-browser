@@ -144,6 +144,7 @@ struct SessionCore {
     paused_for_cache: bool,
     generation: u64,
     last_time_pos: Option<f64>,
+    last_time_pos_emitted_at: Option<Instant>,
     last_frame_drop_count: Option<u64>,
     last_pixel_format: Option<&'static str>,
     fallback_base: f64,
@@ -272,6 +273,7 @@ impl PlayerSession {
                 paused_for_cache: false,
                 generation: 0,
                 last_time_pos: None,
+                last_time_pos_emitted_at: None,
                 last_frame_drop_count: None,
                 last_pixel_format: None,
                 fallback_base: 0.0,
@@ -552,6 +554,7 @@ impl PlayerSession {
                 core.fallback_started = Instant::now();
             }
             core.pause = pause;
+            core.last_time_pos_emitted_at = None;
             if let Some(progress) = core.stream_retry_recovery.as_mut() {
                 progress.pause_tracking();
             }
@@ -562,6 +565,7 @@ impl PlayerSession {
             } else {
                 None
             };
+            self.window_link.set_session_paused_for_cache(cache_paused);
             (
                 pause,
                 core.playback.clone(),
@@ -579,10 +583,21 @@ impl PlayerSession {
         if let Some(playback) = playback {
             playback.set_paused(pause);
         }
+        let time_pos_update = if pause {
+            let mut core = self.core.lock().expect("session core poisoned");
+            take_changed_time_pos_locked(&mut core)
+        } else {
+            None
+        };
         self.sync_window_overlay_snapshot();
         self.notify_state_change();
         self.window_link.wake();
         let mut events = self.observer_events(ObservableProperty::Pause, Value::Bool(pause));
+        if let Some(position) = time_pos_update {
+            events.extend(
+                self.observer_events(ObservableProperty::TimePos, serde_json::json!(position)),
+            );
+        }
         if let Some(value) = cache_update {
             events.extend(self.observer_events(ObservableProperty::PausedForCache, value));
         }
@@ -702,6 +717,23 @@ fn clamp_media_position(position: f64, duration: Option<f64>) -> f64 {
 
 fn fallback_position(core: &SessionCore) -> f64 {
     clamp_media_position(fallback_position_unclamped(core), core.duration)
+}
+
+/// ロード済みメディアの現在位置が前回通知から 0.01 秒以上進んでいれば更新値を返す。
+fn take_changed_time_pos_locked(core: &mut SessionCore) -> Option<f64> {
+    let position = core
+        .playback
+        .as_ref()
+        .map(|playback| playback.position_seconds())
+        .or_else(|| core.video.as_ref().map(|_| fallback_position(core)))?;
+    if core
+        .last_time_pos
+        .is_some_and(|last| (last - position).abs() < 0.01)
+    {
+        return None;
+    }
+    core.last_time_pos = Some(position);
+    Some(position)
 }
 
 fn outcome(response: CommandResponse) -> CommandOutcome {

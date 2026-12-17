@@ -70,8 +70,32 @@ mod windows_shader_compile {
         let source =
             std::fs::read("src/shaders/yuv.hlsl").expect("src/shaders/yuv.hlsl を読み込めません");
         compile_entry(&source, "vs_main", "vs_5_0", "yuv_vs.cso");
-        compile_entry(&source, "ps_main", "ps_5_0", "yuv_ps.cso");
-        compile_entry(&source, "ps_main_array", "ps_5_0", "yuv_ps_array.cso");
+        compile_entry(&source, "ps_sdr", "ps_5_0", "yuv_ps_sdr.cso");
+        compile_entry(&source, "ps_sdr_array", "ps_5_0", "yuv_ps_sdr_array.cso");
+        compile_entry(
+            &source,
+            "ps_hdr_passthrough",
+            "ps_5_0",
+            "yuv_ps_hdr_passthrough.cso",
+        );
+        compile_entry(
+            &source,
+            "ps_hdr_passthrough_array",
+            "ps_5_0",
+            "yuv_ps_hdr_passthrough_array.cso",
+        );
+        compile_entry(
+            &source,
+            "ps_hdr_tonemap",
+            "ps_5_0",
+            "yuv_ps_hdr_tonemap.cso",
+        );
+        compile_entry(
+            &source,
+            "ps_hdr_tonemap_array",
+            "ps_5_0",
+            "yuv_ps_hdr_tonemap_array.cso",
+        );
         compile_entry(&source, "cs_peak_main", "cs_5_0", "hdr_peak_cs.cso");
         compile_entry(
             &source,

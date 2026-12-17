@@ -21,7 +21,7 @@ use crate::model::{
     LiveWaitChanged, LiveWaitStatus, MetaSnapshot,
 };
 use crate::mpv::PlayerManager;
-use crate::ports::{emit_event, EventSink};
+use crate::ports::{emit_event, AppEvent, EventSink};
 use crate::util::{lock, ShutdownToken};
 use crate::ytapi::{QuotaBucket, YtApi, VIDEOS_BATCH_MAX};
 
@@ -158,7 +158,7 @@ pub fn emit_changed(events: &dyn EventSink, video_id: Option<&str>) {
     let payload = LiveWaitChanged {
         video_id: video_id.map(|s| s.to_string()),
     };
-    emit_event(events, "livewait://changed", &payload);
+    emit_event(events, AppEvent::LiveWaitChanged(payload));
 }
 
 /// `livewait://status` の送出。開始・終了・自動解除・劣化をトーストへ流す。
@@ -168,7 +168,7 @@ pub fn emit_status(events: &dyn EventSink, video_id: Option<&str>, level: &str, 
         level: level.to_string(),
         message,
     };
-    emit_event(events, "livewait://status", &payload);
+    emit_event(events, AppEvent::LiveWaitStatus(payload));
 }
 
 /// 項目ごとの次回予定と連続失敗数（プロセス内状態。DB には持たない）。
@@ -284,8 +284,7 @@ impl LiveWaitPoller {
         if let Some(events) = &self.events {
             emit_event(
                 events.as_ref(),
-                "feed://kind_updated",
-                &FeedNewItems { count },
+                AppEvent::FeedKindUpdated(FeedNewItems { count }),
             );
         }
     }

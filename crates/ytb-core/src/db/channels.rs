@@ -91,6 +91,32 @@ impl Db {
         Ok(())
     }
 
+    /// 複数の 304 応答チャンネルの `last_polled_at` を単一トランザクションで一括更新する（CORE-OPT-05）。
+    /// 各 `channel_id` について更新行数 > 0（購読継続中）なら `true`、0 行（ポーリング中に購読解除済み）なら
+    /// `false` を入力順で返す。呼び出し側は `false` のチャンネルを `sched` から除去する。
+    pub fn channels_mark_polled_batch(
+        &self,
+        channel_ids: &[String],
+    ) -> Result<Vec<(String, bool)>, DbError> {
+        if channel_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let mut results = Vec::with_capacity(channel_ids.len());
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE channels SET last_polled_at = datetime('now') WHERE channel_id = ?1",
+            )?;
+            for id in channel_ids {
+                let updated = stmt.execute([id.as_str()])? > 0;
+                results.push((id.clone(), updated));
+            }
+        }
+        tx.commit()?;
+        Ok(results)
+    }
+
     /// 購読解除。チャンネル行を消し、そのチャンネルの未読フィードを既読にする
     /// （購読管理の対象外になった動画が未読一覧に残らないようにする暫定仕様）。
     pub fn channel_delete(&self, channel_id: &str) -> Result<(), DbError> {

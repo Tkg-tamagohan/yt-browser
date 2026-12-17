@@ -6,18 +6,19 @@
 //! 間隔を伸ばし、失敗が続くチャンネルはバックオフする（間隔の適応化）。
 //! ポーリングやパースの失敗は再生を阻害しない（warn ログ＋`feed://status` に留める）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use thiserror::Error;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use tokio::time::Instant;
 
 use crate::db::{Db, PollTarget};
 use crate::model::{FeedNewItems, FeedReadUpdated, FeedStatus};
-use crate::ports::{emit_event, EventSink, NotifierPort};
+use crate::ports::{emit_event, AppEvent, EventSink, NotifierPort};
 use crate::util::http::{read_bounded_text, BoundedReadError};
+use crate::util::shorts_cache::{ShortsProbeCache, ShortsProbeStatus, SHORTS_PROBE_CONCURRENCY};
 use crate::util::{lock, ShutdownToken};
 
 /// 新規動画投入時にメタ遅延解決ワーカーを起こすためのコールバック型。
@@ -46,6 +47,14 @@ const FAIL_BASE: Duration = Duration::from_secs(5 * 60);
 const FAIL_MAX: Duration = Duration::from_secs(60 * 60);
 /// この回数以上の連続失敗で `feed://status` へ劣化を通知する。
 const FAIL_NOTIFY_THRESHOLD: u32 = 2;
+/// `FeedPoller::poll_due` の有界並列上限（CORE-OPT-06: 4、最大 6）。
+const POLL_CONCURRENCY: usize = 4;
+/// 同一巡回内で HTTP 429/503 を初回検知した後の直列減速間隔。
+const THROTTLE_SERIAL_DELAY: Duration = Duration::from_secs(1);
+/// 直列減速中も HTTP 429/503 が継続してバックオフ中断した残タスクの先送り時間。
+const THROTTLE_ABORT_BACKOFF: Duration = FAIL_BASE;
+/// shorts 判定の URL 先頭（video_id を後置）。
+const SHORTS_URL: &str = "https://www.youtube.com/shorts/";
 
 /// 設定キー: フィード一覧に shorts 項目を含めるか（FR-23、仕様決定 AP）。
 pub const SETTING_FEED_SHOW_SHORTS: &str = "feed.show_shorts";
@@ -345,11 +354,19 @@ pub struct FeedPoller {
     /// shorts 判定用クライアント（仕様決定 V）。非 short は /watch へ 303 で
     /// 転送されるため、リダイレクトを追跡しないクライアントで先頭応答を見る。
     detect_client: reqwest::Client,
+    /// `MetaResolver` と共用する有界 TTL Shorts プローブキャッシュ（CORE-OPT-06）。
+    shorts_cache: Arc<ShortsProbeCache>,
     sched: Mutex<HashMap<String, ChannelSchedule>>,
     /// subscribe 時に即座に巡回を起こすための通知。
     wake: Notify,
     #[cfg(test)]
     test_skip_http: bool,
+    #[cfg(test)]
+    test_feed_base_url: Option<String>,
+    #[cfg(test)]
+    test_shorts_base_url: Option<String>,
+    #[cfg(test)]
+    test_throttle_delay: Duration,
     #[cfg(test)]
     test_fail_channel_get: std::sync::atomic::AtomicBool,
     #[cfg(test)]
@@ -360,6 +377,17 @@ pub struct FeedPoller {
 
 /// shorts 判定 1 件あたりの上限時間。
 const SHORTS_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// `poll_due` 巡回レベルの HTTP 429/503 スロットル状態（CORE-OPT-06）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CycleThrottle {
+    /// 通常（有界並列 `POLL_CONCURRENCY`）。
+    Normal,
+    /// HTTP 429/503 初回検知後の直列減速モード（同時実行 1 + 間隔待機）。
+    SerialSlowdown,
+    /// 直列減速中も HTTP 429/503 が継続したため残タスクをバックオフ中断。
+    Aborted,
+}
 
 impl FeedPoller {
     pub fn new(
@@ -376,10 +404,17 @@ impl FeedPoller {
             on_new_videos: Some(on_new_videos),
             client: http.standard,
             detect_client: http.no_redirect,
+            shorts_cache: ShortsProbeCache::shared(),
             sched: Mutex::new(HashMap::new()),
             wake: Notify::new(),
             #[cfg(test)]
             test_skip_http: false,
+            #[cfg(test)]
+            test_feed_base_url: None,
+            #[cfg(test)]
+            test_shorts_base_url: None,
+            #[cfg(test)]
+            test_throttle_delay: THROTTLE_SERIAL_DELAY,
             #[cfg(test)]
             test_fail_channel_get: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -399,9 +434,13 @@ impl FeedPoller {
             on_new_videos: None,
             client: http.standard,
             detect_client: http.no_redirect,
+            shorts_cache: Arc::new(ShortsProbeCache::new()),
             sched: Mutex::new(HashMap::new()),
             wake: Notify::new(),
             test_skip_http: true,
+            test_feed_base_url: None,
+            test_shorts_base_url: None,
+            test_throttle_delay: Duration::from_millis(20),
             test_fail_channel_get: std::sync::atomic::AtomicBool::new(false),
             test_wake_count: std::sync::atomic::AtomicUsize::new(0),
             test_poll_count: std::sync::atomic::AtomicUsize::new(0),
@@ -432,8 +471,24 @@ impl FeedPoller {
         let db = self.db.clone();
         let client = self.detect_client.clone();
         let events = Arc::clone(events);
+        let shorts_cache = Arc::clone(&self.shorts_cache);
+        #[cfg(test)]
+        let shorts_base = self
+            .test_shorts_base_url
+            .clone()
+            .unwrap_or_else(|| SHORTS_URL.to_string());
+        #[cfg(not(test))]
+        let shorts_base = SHORTS_URL.to_string();
         tokio::spawn(async move {
-            detect_shorts(&client, &db, events.as_ref(), video_ids).await;
+            detect_shorts(
+                &client,
+                &db,
+                events.as_ref(),
+                &shorts_cache,
+                &shorts_base,
+                video_ids,
+            )
+            .await;
         });
     }
 
@@ -557,7 +612,10 @@ impl FeedPoller {
         self.db.channel_get(channel_id)
     }
 
-    /// 期限の来たチャンネルをすべて処理する。戻り値は新着件数の合計。
+    /// 期限の来たチャンネルを有界並列（上限 4）で処理する（CORE-OPT-05 / CORE-OPT-06）。
+    /// HTTP 429/503 検知時は同一巡回内の残タスクを直列減速し、継続時はバックオフ中断する。
+    /// HTTP 304 応答は `channels_mark_polled_batch` で一括コミットし、0 行だった購読解除済み
+    /// チャンネルを `self.sched` から確実に除去する。
     pub async fn poll_due(&self) {
         let targets = match self.db.channel_poll_targets() {
             Ok(t) => t,
@@ -574,120 +632,242 @@ impl FeedPoller {
                 .filter(|t| sched.get(&t.channel_id).is_none_or(|s| s.next_at <= now))
                 .collect()
         };
-        let mut new_total = 0usize;
-        for t in due {
-            // ポーリング中に購読解除される場合に備えて、処理直前に存在を確認する
-            match self.get_channel_for_poll(&t.channel_id) {
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    lock(&self.sched).remove(&t.channel_id);
-                    continue;
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        channel_id = %t.channel_id,
-                        error = %e,
-                        "購読チャンネルの存在確認に失敗したため再試行へ先送りします"
-                    );
-                    lock(&self.sched)
-                        .entry(t.channel_id.clone())
-                        .or_default()
-                        .next_at = Instant::now() + DB_RETRY_WAIT;
-                    continue;
+
+        #[cfg(test)]
+        if self.test_skip_http {
+            for t in due {
+                match self.get_channel_for_poll(&t.channel_id) {
+                    Ok(Some(_)) => {
+                        self.test_poll_count
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        self.after_success(&t.channel_id, false);
+                    }
+                    Ok(None) => {
+                        lock(&self.sched).remove(&t.channel_id);
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            channel_id = %t.channel_id,
+                            error = %e,
+                            "購読チャンネルの存在確認に失敗したため再試行へ先送りします"
+                        );
+                        lock(&self.sched)
+                            .entry(t.channel_id.clone())
+                            .or_default()
+                            .next_at = Instant::now() + DB_RETRY_WAIT;
+                    }
                 }
             }
-            new_total += self.poll_one(&t).await;
+            self.apply_auto_read();
+            return;
         }
+
+        #[cfg(test)]
+        let base_url = self
+            .test_feed_base_url
+            .clone()
+            .unwrap_or_else(|| FEED_URL.to_string());
+        #[cfg(not(test))]
+        let base_url = FEED_URL.to_string();
+
+        #[cfg(test)]
+        let throttle_delay = self.test_throttle_delay;
+        #[cfg(not(test))]
+        let throttle_delay = THROTTLE_SERIAL_DELAY;
+
+        let mut pending: VecDeque<PollTarget> = due.into();
+        let mut in_flight: tokio::task::JoinSet<(
+            PollTarget,
+            bool,
+            Result<FetchOutcome, FeedError>,
+        )> = tokio::task::JoinSet::new();
+        let mut throttle = CycleThrottle::Normal;
+        let mut not_modified_ids: Vec<String> = Vec::new();
+        let mut new_video_ids: Vec<String> = Vec::new();
+        let mut new_total = 0usize;
+
+        while (!pending.is_empty() && throttle != CycleThrottle::Aborted) || !in_flight.is_empty() {
+            let target_cap = match throttle {
+                CycleThrottle::Normal => POLL_CONCURRENCY,
+                CycleThrottle::SerialSlowdown => 1,
+                CycleThrottle::Aborted => 0,
+            };
+
+            // 直列減速モードでは進行中の並列バーストが掃けきってから待機して 1 件ずつ投入する
+            if throttle == CycleThrottle::SerialSlowdown
+                && in_flight.is_empty()
+                && !pending.is_empty()
+            {
+                tokio::time::sleep(throttle_delay).await;
+            }
+
+            while in_flight.len() < target_cap {
+                let Some(t) = pending.pop_front() else {
+                    break;
+                };
+                // ポーリング中に購読解除される場合に備えて、取得直前に存在を確認する
+                match self.get_channel_for_poll(&t.channel_id) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        lock(&self.sched).remove(&t.channel_id);
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            channel_id = %t.channel_id,
+                            error = %e,
+                            "購読チャンネルの存在確認に失敗したため再試行へ先送りします"
+                        );
+                        lock(&self.sched)
+                            .entry(t.channel_id.clone())
+                            .or_default()
+                            .next_at = Instant::now() + DB_RETRY_WAIT;
+                        continue;
+                    }
+                }
+                let client = self.client.clone();
+                let url = base_url.clone();
+                let dispatched_serial = throttle == CycleThrottle::SerialSlowdown;
+                in_flight.spawn(async move {
+                    let outcome = fetch_feed_from_url(
+                        &client,
+                        &url,
+                        &t.channel_id,
+                        t.rss_etag.as_deref(),
+                        t.rss_last_modified.as_deref(),
+                    )
+                    .await;
+                    (t, dispatched_serial, outcome)
+                });
+            }
+
+            let Some(joined) = in_flight.join_next().await else {
+                break;
+            };
+            match joined {
+                Ok((target, dispatched_serial, outcome)) => match outcome {
+                    Ok(FetchOutcome::NotModified) => {
+                        not_modified_ids.push(target.channel_id);
+                    }
+                    Ok(FetchOutcome::Parsed {
+                        feed,
+                        etag,
+                        last_modified,
+                    }) => {
+                        let items: Vec<crate::db::NewVideo> = feed
+                            .entries
+                            .iter()
+                            .map(|entry| crate::db::NewVideo {
+                                video_id: &entry.video_id,
+                                channel_id: &feed.channel_id,
+                                channel_title: &feed.channel_title,
+                                title: &entry.title,
+                                thumbnail_url: entry.thumbnail_url.as_deref(),
+                                published_at: entry.published_at.as_deref(),
+                                kind: "video",
+                            })
+                            .collect();
+                        // 存在確認〜挿入〜取得メタ更新を一トランザクションで行い、
+                        // ポーリング中の購読解除との競合を防ぐ
+                        match self.db.feed_ingest(
+                            &target.channel_id,
+                            &items,
+                            etag.as_deref(),
+                            last_modified.as_deref(),
+                        ) {
+                            Ok(Some(out)) => {
+                                self.after_success(&target.channel_id, out.inserted > 0);
+                                new_total += out.inserted;
+                                new_video_ids.extend(out.new_video_ids);
+                            }
+                            // 応答到着までに購読解除された: 挿入せずスケジュールも除去
+                            Ok(None) => {
+                                lock(&self.sched).remove(&target.channel_id);
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = %e, "フィード投入に失敗");
+                                self.after_failure(&target.channel_id, e.to_string());
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let is_throttle_status = matches!(e, FeedError::Status(429 | 503));
+                        tracing::warn!(
+                            channel_id = %target.channel_id,
+                            channel = %target.title,
+                            error = %e,
+                            "チャンネル RSS の取得に失敗"
+                        );
+                        self.after_failure(&target.channel_id, e.to_string());
+                        if is_throttle_status {
+                            if dispatched_serial {
+                                throttle = CycleThrottle::Aborted;
+                                tracing::warn!(
+                                    channel_id = %target.channel_id,
+                                    remaining = pending.len(),
+                                    "直列減速中も HTTP 429/503 が継続したため残タスクをバックオフ中断します"
+                                );
+                            } else if throttle == CycleThrottle::Normal {
+                                throttle = CycleThrottle::SerialSlowdown;
+                                tracing::warn!(
+                                    channel_id = %target.channel_id,
+                                    remaining = pending.len(),
+                                    "HTTP 429/503 を検知したため同一巡回内の残タスクを直列減速します"
+                                );
+                            }
+                        }
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!(error = %e, "チャンネル RSS ポーリングタスクの join に失敗");
+                }
+            }
+        }
+
+        // バックオフ中断された未投入タスクは失敗カウンタを増やさずに次回時刻だけ先送りする
+        if throttle == CycleThrottle::Aborted && !pending.is_empty() {
+            let defer_at = Instant::now() + THROTTLE_ABORT_BACKOFF;
+            let mut sched = lock(&self.sched);
+            for t in pending {
+                sched.entry(t.channel_id).or_default().next_at = defer_at;
+            }
+        }
+
+        // 304 応答群を単一トランザクションで一括更新し、更新行数 0（購読解除済み）を sched から除去する
+        if !not_modified_ids.is_empty() {
+            match self.db.channels_mark_polled_batch(&not_modified_ids) {
+                Ok(results) => {
+                    for (channel_id, updated) in results {
+                        if updated {
+                            self.after_success(&channel_id, false);
+                        } else {
+                            lock(&self.sched).remove(&channel_id);
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "last_polled_at の一括更新に失敗");
+                    for channel_id in not_modified_ids {
+                        self.after_success(&channel_id, false);
+                    }
+                }
+            }
+        }
+
+        if !new_video_ids.is_empty() {
+            self.spawn_kind_detection(new_video_ids);
+        }
+
         if new_total > 0 {
             if let Some(events) = &self.events {
                 let payload = FeedNewItems { count: new_total };
-                emit_event(events.as_ref(), "feed://new_items", &payload);
+                emit_event(events.as_ref(), AppEvent::FeedNewItems(payload));
             }
             self.notify_new_items(new_total);
         }
         // 自動既読（FR-64、仕様決定 CO）はフィード更新後に適用する。
         // 新着なしの巡回でも適用する（投稿日の経過判定は新着の有無に依らない）
         self.apply_auto_read();
-    }
-
-    /// 1 チャンネルのポーリング。戻り値は新規挿入件数。
-    async fn poll_one(&self, target: &PollTarget) -> usize {
-        #[cfg(test)]
-        if self.test_skip_http {
-            self.test_poll_count
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.after_success(&target.channel_id, false);
-            return 0;
-        }
-        let outcome = fetch_feed(
-            &self.client,
-            &target.channel_id,
-            target.rss_etag.as_deref(),
-            target.rss_last_modified.as_deref(),
-        )
-        .await;
-        match outcome {
-            Ok(FetchOutcome::NotModified) => {
-                if let Err(e) = self.db.channel_mark_polled(&target.channel_id) {
-                    tracing::warn!(error = %e, "last_polled_at の更新に失敗");
-                }
-                self.after_success(&target.channel_id, false);
-                0
-            }
-            Ok(FetchOutcome::Parsed {
-                feed,
-                etag,
-                last_modified,
-            }) => {
-                let items: Vec<crate::db::NewVideo> = feed
-                    .entries
-                    .iter()
-                    .map(|entry| crate::db::NewVideo {
-                        video_id: &entry.video_id,
-                        channel_id: &feed.channel_id,
-                        channel_title: &feed.channel_title,
-                        title: &entry.title,
-                        thumbnail_url: entry.thumbnail_url.as_deref(),
-                        published_at: entry.published_at.as_deref(),
-                        kind: "video",
-                    })
-                    .collect();
-                // 存在確認〜挿入〜取得メタ更新を一トランザクションで行い、
-                // ポーリング中の購読解除との競合を防ぐ
-                match self.db.feed_ingest(
-                    &target.channel_id,
-                    &items,
-                    etag.as_deref(),
-                    last_modified.as_deref(),
-                ) {
-                    Ok(Some(out)) => {
-                        self.after_success(&target.channel_id, out.inserted > 0);
-                        self.spawn_kind_detection(out.new_video_ids);
-                        out.inserted
-                    }
-                    // 応答到着までに購読解除された: 挿入せずスケジュールも除去
-                    Ok(None) => {
-                        lock(&self.sched).remove(&target.channel_id);
-                        0
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "フィード投入に失敗");
-                        self.after_failure(&target.channel_id, e.to_string());
-                        0
-                    }
-                }
-            }
-            Err(e) => {
-                tracing::warn!(
-                    channel_id = %target.channel_id,
-                    channel = %target.title,
-                    error = %e,
-                    "チャンネル RSS の取得に失敗"
-                );
-                self.after_failure(&target.channel_id, e.to_string());
-                0
-            }
-        }
     }
 
     /// 成功後のスケジュール更新と復帰通知。
@@ -745,7 +925,7 @@ impl FeedPoller {
             level: level.to_string(),
             message,
         };
-        emit_event(events.as_ref(), "feed://status", &payload);
+        emit_event(events.as_ref(), AppEvent::FeedStatus(payload));
     }
 
     /// 新着検出時のデスクトップ通知（FR-58、仕様決定 CI）。
@@ -799,7 +979,7 @@ impl FeedPoller {
                 tracing::debug!(count = n, "自動既読を適用");
                 if let Some(events) = &self.events {
                     let payload = FeedReadUpdated { count: n as usize };
-                    emit_event(events.as_ref(), "feed://read_updated", &payload);
+                    emit_event(events.as_ref(), AppEvent::FeedReadUpdated(payload));
                 }
             }
             Err(e) => {
@@ -810,43 +990,76 @@ impl FeedPoller {
 }
 
 /// `youtube.com/shorts/<id>` への先頭応答が 200 の項目を `kind='short'` に更新する
-/// （仕様決定 V）。`client` はリダイレクト非追跡（`redirect::Policy::none()`）で
+/// （仕様決定 V、CORE-OPT-06）。`client` はリダイレクト非追跡（`redirect::Policy::none()`）で
 /// 作ること — 非 short は 303 で `/watch?v=` へ転送され、転送先の 200 は
-/// 判定に使わない（実測、2026-10）。判定失敗・タイムアウトは 'video' のまま
-/// 残し、初版ではリトライしない。
+/// 判定に使わない（実測、2026-10）。
+/// 確定応答（`200` / `3xx` / `404`）のみ `shorts_cache` に記録し、`429`/`5xx`/タイムアウトは
+/// キャッシュしない（ADR EY B-6）。同時実行は `SHORTS_PROBE_CONCURRENCY` で上限化する。
 async fn detect_shorts(
     client: &reqwest::Client,
     db: &Db,
     events: &dyn EventSink,
+    shorts_cache: &Arc<ShortsProbeCache>,
+    base_url: &str,
     video_ids: Vec<String>,
 ) {
-    // RSS のエントリは十数件なので全件を並行して投げ、全体時間を最長1件分に抑える
-    // （逐次ならタイムアウト重なりで合計が N 倍に伸びうる）
-    let mut set = tokio::task::JoinSet::new();
-    for id in video_ids {
-        let client = client.clone();
-        set.spawn(async move {
-            let url = format!("https://www.youtube.com/shorts/{id}");
-            match client.head(&url).timeout(SHORTS_TIMEOUT).send().await {
-                Ok(resp) if resp.status() == reqwest::StatusCode::OK => Some(id),
-                Ok(_) => None,
-                Err(e) => {
-                    tracing::debug!(video_id = %id, error = %e, "shorts 判定リクエストに失敗");
-                    None
-                }
-            }
-        });
-    }
+    let mut seen = HashSet::with_capacity(video_ids.len());
     let mut shorts = Vec::new();
-    while let Some(res) = set.join_next().await {
-        match res {
-            Ok(Some(id)) => shorts.push(id),
-            Ok(None) => {}
-            Err(e) => {
-                tracing::debug!(error = %e, "shorts 判定タスクの join に失敗");
+    let mut to_probe = Vec::new();
+    for id in video_ids {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        match shorts_cache.get(&id) {
+            Some(true) => shorts.push(id),
+            Some(false) => {}
+            None => to_probe.push(id),
+        }
+    }
+
+    if !to_probe.is_empty() {
+        let sem = Arc::new(Semaphore::new(SHORTS_PROBE_CONCURRENCY));
+        let mut set = tokio::task::JoinSet::new();
+        for id in to_probe {
+            let client = client.clone();
+            let cache = Arc::clone(shorts_cache);
+            let sem = Arc::clone(&sem);
+            let url = format!("{base_url}{id}");
+            set.spawn(async move {
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return None;
+                };
+                match client.head(&url).timeout(SHORTS_TIMEOUT).send().await {
+                    Ok(resp) => match cache.record_status(&id, resp.status()) {
+                        ShortsProbeStatus::Short => Some(id),
+                        ShortsProbeStatus::NotShort => None,
+                        ShortsProbeStatus::Transient { .. } => {
+                            tracing::debug!(
+                                video_id = %id,
+                                status = %resp.status(),
+                                "shorts 判定が一時失敗応答を返した"
+                            );
+                            None
+                        }
+                    },
+                    Err(e) => {
+                        tracing::debug!(video_id = %id, error = %e, "shorts 判定リクエストに失敗");
+                        None
+                    }
+                }
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            match res {
+                Ok(Some(id)) => shorts.push(id),
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::debug!(error = %e, "shorts 判定タスクの join に失敗");
+                }
             }
         }
     }
+
     if !shorts.is_empty() {
         tracing::debug!(count = shorts.len(), "shorts と判定");
         match db.videos_set_kind(&shorts, "short") {
@@ -855,7 +1068,7 @@ async fn detect_shorts(
                 let payload = FeedNewItems {
                     count: shorts.len(),
                 };
-                emit_event(events, "feed://kind_updated", &payload);
+                emit_event(events, AppEvent::FeedKindUpdated(payload));
             }
             Err(e) => {
                 tracing::warn!(error = %e, "kind=short の保存に失敗");
@@ -866,3 +1079,338 @@ async fn detect_shorts(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod w2a_feed_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    struct NoopEvents;
+    impl EventSink for NoopEvents {
+        fn emit(&self, _event: Arc<AppEvent>) {}
+    }
+
+    fn test_poller_with_urls(
+        db: Db,
+        feed_base_url: String,
+        shorts_base_url: Option<String>,
+        shorts_cache: Arc<ShortsProbeCache>,
+    ) -> Arc<FeedPoller> {
+        let http = crate::util::http::HttpClients::new().expect("test HttpClients");
+        Arc::new(FeedPoller {
+            db,
+            events: Some(Arc::new(NoopEvents)),
+            notifier: None,
+            on_new_videos: None,
+            client: http.standard,
+            detect_client: http.no_redirect,
+            shorts_cache,
+            sched: Mutex::new(HashMap::new()),
+            wake: Notify::new(),
+            test_skip_http: false,
+            test_feed_base_url: Some(feed_base_url),
+            test_shorts_base_url: shorts_base_url,
+            test_throttle_delay: Duration::from_millis(15),
+            test_fail_channel_get: std::sync::atomic::AtomicBool::new(false),
+            test_wake_count: std::sync::atomic::AtomicUsize::new(0),
+            test_poll_count: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    /// CORE-OPT-05 / CORE-OPT-06: `poll_due` が有界並列（上限 4）で実行され、
+    /// HTTP 304 応答到着までに購読解除されたチャンネル（更新行数 0）が `sched` から
+    /// 確実に除去されることを検証する。
+    #[tokio::test]
+    async fn poll_due_bounded_parallel_and_304_unsubscribed_removed_from_sched() {
+        let db = Db::connect_in_memory().unwrap();
+        let channels: Vec<String> = (0..6)
+            .map(|i| format!("UCw2aparallel000000000{i}"))
+            .collect();
+        for ch in &channels {
+            db.feed_subscribe(&crate::db::SubscribeArgs {
+                channel_id: ch,
+                title: ch,
+                thumbnail_url: None,
+                category_id: None,
+                entries: &[],
+                etag: None,
+                last_modified: None,
+            })
+            .unwrap();
+        }
+        let unsub_ch = channels[2].clone();
+        let db_for_srv = db.clone();
+        let unsub_for_srv = unsub_ch.clone();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak_in_flight = Arc::new(AtomicUsize::new(0));
+        let in_flight_srv = Arc::clone(&in_flight);
+        let peak_srv = Arc::clone(&peak_in_flight);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let db_c = db_for_srv.clone();
+                let unsub_c = unsub_for_srv.clone();
+                let cur = Arc::clone(&in_flight_srv);
+                let peak = Arc::clone(&peak_srv);
+                tokio::spawn(async move {
+                    let now_active = cur.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now_active, Ordering::SeqCst);
+
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    // 304 応答の直前に 1 チャンネルを購読解除し、競合窓を再現する
+                    if req.contains(&unsub_c) {
+                        let _ = db_c.channel_delete(&unsub_c);
+                    }
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    cur.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+
+        let poller = test_poller_with_urls(
+            db.clone(),
+            format!("http://{addr}/feeds/videos.xml"),
+            None,
+            Arc::new(ShortsProbeCache::new()),
+        );
+        // 事前に unsub_ch を sched へ登録しておき、304 更新 0 行で除去されることを検証する
+        lock(&poller.sched).insert(
+            unsub_ch.clone(),
+            ChannelSchedule {
+                next_at: Instant::now() - Duration::from_secs(1),
+                ..ChannelSchedule::default()
+            },
+        );
+
+        poller.poll_due().await;
+        srv.abort();
+
+        let peak = peak_in_flight.load(Ordering::SeqCst);
+        assert!(
+            (2..=POLL_CONCURRENCY).contains(&peak),
+            "expected bounded concurrency in 2..={POLL_CONCURRENCY}, got {peak}"
+        );
+        let sched = lock(&poller.sched);
+        assert!(
+            !sched.contains_key(&unsub_ch),
+            "unsubscribed 304 channel must be removed from sched"
+        );
+        for ch in &channels {
+            if ch != &unsub_ch {
+                assert!(
+                    sched.contains_key(ch),
+                    "subscribed channel {ch} should stay in sched"
+                );
+                assert!(db
+                    .channel_get(ch)
+                    .unwrap()
+                    .unwrap()
+                    .last_polled_at
+                    .is_some());
+            }
+        }
+    }
+
+    /// CORE-OPT-06: HTTP 429/503 検知時の直列減速と継続時のバックオフ中断を検証する。
+    #[tokio::test]
+    async fn poll_due_429_and_503_triggers_serial_slowdown_and_backoff_abort() {
+        let db = Db::connect_in_memory().unwrap();
+        let channels: Vec<String> = (0..8)
+            .map(|i| format!("UCw2athrottle00000000{i}"))
+            .collect();
+        for ch in &channels {
+            db.feed_subscribe(&crate::db::SubscribeArgs {
+                channel_id: ch,
+                title: ch,
+                thumbnail_url: None,
+                category_id: None,
+                entries: &[],
+                etag: None,
+                last_modified: None,
+            })
+            .unwrap();
+        }
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let h = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let idx = h.fetch_add(1, Ordering::SeqCst);
+                    let resp = if idx.is_multiple_of(2) {
+                        b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice()
+                    } else {
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice()
+                    };
+                    let _ = stream.write_all(resp).await;
+                });
+            }
+        });
+
+        let poller = test_poller_with_urls(
+            db,
+            format!("http://{addr}/feeds/videos.xml"),
+            None,
+            Arc::new(ShortsProbeCache::new()),
+        );
+        let before = Instant::now();
+        poller.poll_due().await;
+        srv.abort();
+
+        // 初期バースト（最大 4 件）+ 直列減速プローブ 1 件 = 最大 5 件でバックオフ中断し、残り 3 件以上は未送信
+        let total_hits = hits.load(Ordering::SeqCst);
+        assert!(
+            total_hits <= POLL_CONCURRENCY + 1,
+            "expected backoff abort after serial 429/503, got {total_hits} hits out of {}",
+            channels.len()
+        );
+        // バックオフ中断された未送信チャンネルも next_at が先送りされ、連続失敗カウントは 0 のまま
+        let sched = lock(&poller.sched);
+        let deferred_zero_fail = sched
+            .values()
+            .filter(|s| s.consecutive_failures == 0 && s.next_at > before)
+            .count();
+        assert!(
+            deferred_zero_fail >= channels.len() - total_hits,
+            "expected deferred undispatched channels with 0 failures, got {deferred_zero_fail}"
+        );
+    }
+
+    /// CORE-OPT-06 / ADR EY B-6: `detect_shorts` が `Semaphore` 上限を守りつつ
+    /// `200`/`3xx`/`404` のみ `ShortsProbeCache` へ記録し、`429`/`5xx` はキャッシュせず、
+    /// キャッシュ済み動画への 2 回目呼出では HTTP 送信が 0 件になることを検証する。
+    #[tokio::test]
+    async fn detect_shorts_uses_semaphore_and_caches_only_confirmed_ey_b6() {
+        let db = Db::connect_in_memory().unwrap();
+        let ch = "UCw2ashorts00000000001";
+        let vids = [
+            "ds_200_a", "ds_200_b", "ds_303_a", "ds_404_a", "ds_429_a", "ds_500_a",
+        ];
+        let entries: Vec<crate::db::NewVideo<'_>> = vids
+            .iter()
+            .map(|id| crate::db::NewVideo {
+                video_id: id,
+                channel_id: ch,
+                channel_title: "CH",
+                title: id,
+                thumbnail_url: None,
+                published_at: None,
+                kind: "video",
+            })
+            .collect();
+        db.feed_subscribe(&crate::db::SubscribeArgs {
+            channel_id: ch,
+            title: "CH",
+            thumbnail_url: None,
+            category_id: None,
+            entries: &entries,
+            etag: None,
+            last_modified: None,
+        })
+        .unwrap();
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak_in_flight = Arc::new(AtomicUsize::new(0));
+        let total_reqs = Arc::new(AtomicUsize::new(0));
+        let in_flight_srv = Arc::clone(&in_flight);
+        let peak_srv = Arc::clone(&peak_in_flight);
+        let total_srv = Arc::clone(&total_reqs);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let cur = Arc::clone(&in_flight_srv);
+                let peak = Arc::clone(&peak_srv);
+                let tot = Arc::clone(&total_srv);
+                tokio::spawn(async move {
+                    let active = cur.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(active, Ordering::SeqCst);
+                    tot.fetch_add(1, Ordering::SeqCst);
+
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    let status = if req.contains("ds_200") {
+                        "200 OK"
+                    } else if req.contains("ds_303") {
+                        "303 See Other"
+                    } else if req.contains("ds_404") {
+                        "404 Not Found"
+                    } else if req.contains("ds_429") {
+                        "429 Too Many Requests"
+                    } else {
+                        "500 Internal Server Error"
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    cur.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+
+        let http = crate::util::http::HttpClients::new().unwrap();
+        let cache = Arc::new(ShortsProbeCache::new());
+        let base = format!("http://{addr}/shorts/");
+        detect_shorts(
+            &http.no_redirect,
+            &db,
+            &NoopEvents,
+            &cache,
+            &base,
+            vids.iter().map(|s| s.to_string()).collect(),
+        )
+        .await;
+
+        assert_eq!(total_reqs.load(Ordering::SeqCst), 6);
+        let peak = peak_in_flight.load(Ordering::SeqCst);
+        assert!(
+            (2..=SHORTS_PROBE_CONCURRENCY).contains(&peak),
+            "expected detect_shorts concurrency in 2..={SHORTS_PROBE_CONCURRENCY}, got {peak}"
+        );
+        // ADR EY B-6: 200 / 303 / 404 のみキャッシュ、429 / 500 は未キャッシュ
+        assert_eq!(cache.get("ds_200_a"), Some(true));
+        assert_eq!(cache.get("ds_200_b"), Some(true));
+        assert_eq!(cache.get("ds_303_a"), Some(false));
+        assert_eq!(cache.get("ds_404_a"), Some(false));
+        assert_eq!(cache.get("ds_429_a"), None);
+        assert_eq!(cache.get("ds_500_a"), None);
+
+        // 確定済み動画のみの再呼出は HTTP 0 件で完了する
+        detect_shorts(
+            &http.no_redirect,
+            &db,
+            &NoopEvents,
+            &cache,
+            &base,
+            vec![
+                "ds_200_a".to_string(),
+                "ds_303_a".to_string(),
+                "ds_404_a".to_string(),
+            ],
+        )
+        .await;
+        assert_eq!(total_reqs.load(Ordering::SeqCst), 6);
+
+        srv.abort();
+    }
+}

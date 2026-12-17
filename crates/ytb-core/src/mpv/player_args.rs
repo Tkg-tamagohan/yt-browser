@@ -3,6 +3,7 @@ use super::{PlayerBackend, WHEEL_LUA};
 use crate::model::SubTrack;
 use serde_json::json;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// `PlayerManager::play` に渡す起動条件。再起動で再利用するため Clone 可能にする。
 #[derive(Clone)]
@@ -372,7 +373,7 @@ pub(crate) fn video_aspect_of(data: &serde_json::Value) -> Option<f64> {
 /// `track-list` プロパティ値から字幕（`type=sub`）トラックを抽出する
 /// （FR-40、仕様決定 BP）。id が整数として取れないエントリは落とす。
 /// mpv のエントリ形にない入力（配列以外・欠損フィールド）は空を返す。
-pub(crate) fn sub_tracks_of(data: &serde_json::Value) -> Vec<SubTrack> {
+pub(crate) fn sub_tracks_of(data: &serde_json::Value) -> Arc<[SubTrack]> {
     data.as_array()
         .map(|list| {
             list.iter()
@@ -393,9 +394,10 @@ pub(crate) fn sub_tracks_of(data: &serde_json::Value) -> Vec<SubTrack> {
                             .map(str::to_string),
                     })
                 })
-                .collect()
+                .collect::<Vec<_>>()
+                .into()
         })
-        .unwrap_or_default()
+        .unwrap_or_else(|| Arc::from([]))
 }
 
 /// `sid` プロパティ値を表示用の文字列へ正規化する（FR-40）。

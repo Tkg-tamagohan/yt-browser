@@ -60,6 +60,10 @@ pub enum BoundedReadError {
     TooLarge { limit: usize, actual: Option<u64> },
 }
 
+/// `read_bounded_bytes` で `Content-Length` に応じて事前確保する初期容量の上限（512 KiB）。
+/// `len > max_bytes` 先行拒否（CWE-400）の後段で適用し、応答一括受信時の再確保を抑える。
+const MAX_INITIAL_READ_CAPACITY: usize = 512 * 1024;
+
 /// `reqwest::Response` のボディを `max_bytes` 上限付きで読み取る（CWE-400 対策）。
 ///
 /// 1. `Content-Length` ヘッダが存在し `max_bytes` を超過していれば即座に `TooLarge` を返す。
@@ -80,7 +84,7 @@ pub async fn read_bounded_bytes(
     let initial_cap = resp
         .content_length()
         .and_then(|n| usize::try_from(n).ok())
-        .map_or(0, |n| n.min(max_bytes).min(64 * 1024));
+        .map_or(0, |n| n.min(max_bytes).min(MAX_INITIAL_READ_CAPACITY));
     let mut buf = Vec::with_capacity(initial_cap);
     while let Some(chunk) = resp
         .chunk()
@@ -295,6 +299,62 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(read_bounded_text(r1, 64).await.unwrap(), "ab\u{FFFD}cd");
+
+        let _ = server.join();
+    }
+
+    #[tokio::test]
+    async fn read_bounded_bytes_handles_mid_size_body_and_still_rejects_oversized_content_length() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local listener");
+        let addr = listener.local_addr().expect("local addr");
+        let payload = vec![b'x'; 128 * 1024];
+        let payload_srv = payload.clone();
+        let server = thread::spawn(move || {
+            for idx in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    if idx == 0 {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload_srv.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(&payload_srv);
+                    } else {
+                        // 512 KiB 初期容量上限より大きく、かつ max_bytes 超過の Content-Length を先行拒否
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2097152\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                }
+            }
+        });
+
+        let clients = HttpClients::new().expect("HttpClients::new");
+        let r0 = clients
+            .standard
+            .get(format!("http://{addr}/mid"))
+            .send()
+            .await
+            .unwrap();
+        let got = read_bounded_bytes(r0, 1024 * 1024).await.unwrap();
+        assert_eq!(got.len(), payload.len());
+        assert_eq!(got, payload);
+
+        let r1 = clients
+            .standard
+            .get(format!("http://{addr}/huge"))
+            .send()
+            .await
+            .unwrap();
+        assert!(matches!(
+            read_bounded_bytes(r1, 1024 * 1024).await,
+            Err(BoundedReadError::TooLarge {
+                limit: 1_048_576,
+                actual: Some(2_097_152)
+            })
+        ));
 
         let _ = server.join();
     }

@@ -199,7 +199,8 @@ pub(crate) struct MpvPlayer {
     /// 自動再起動の直列化。
     respawn_op: tokio::sync::Mutex<()>,
     /// reader タスクが更新し、emitter タスクがサンプリングして UI へ流す。
-    pub(super) state: Mutex<PlayerState>,
+    /// 直接可変ロックを禁止し、`mutate_state` 経由でのみ更新＋世代加算を行う（CORE-OPT-16）。
+    state: guarded_state::GuardedPlayerState,
     /// プロパティ変化（シーク・音量・一時停止切替等）を emitter タスクへ知らせる通知口（Phase 2A / Issue #239）。
     state_dirty: Arc<tokio::sync::Notify>,
     /// 終了通知（end-file / ソケット切断）。
@@ -285,24 +286,44 @@ impl MpvPlayer {
     }
 
     pub(crate) fn video_id(&self) -> String {
-        lock(&self.state).video_id.clone()
+        self.state.read(|st| st.video_id.clone())
     }
 
     /// 指定動画を再生中であれば現在の再生位置（秒）を返す。
     /// スナップショット全体の複製を避けるための軽量参照用（FR-24）。
     pub(crate) fn position_if_video(&self, video_id: &str) -> Option<f64> {
-        let st = lock(&self.state);
-        (st.video_id == video_id).then_some(st.position)
+        self.state
+            .read(|st| (st.video_id == video_id).then_some(st.position))
     }
 
     /// 指定動画を再生中かどうかを返す（`String` 複製なしの判定用）。
     pub(crate) fn is_playing_video(&self, video_id: &str) -> bool {
-        lock(&self.state).video_id == video_id
+        self.state.read(|st| st.video_id == video_id)
     }
 
     /// 現在状態のスナップショット。
     pub(crate) fn snapshot(&self) -> PlayerState {
-        lock(&self.state).clone()
+        self.state.snapshot_with_gen().0
+    }
+
+    /// 現在状態の世代番号（ロック不要の軽量比較用、CORE-OPT-16）。
+    pub(crate) fn state_gen(&self) -> u64 {
+        self.state.gen()
+    }
+
+    /// 同一ロック下で現在状態のスナップショットと世代番号を取得する（CORE-OPT-16）。
+    pub(crate) fn snapshot_with_gen(&self) -> (PlayerState, u64) {
+        self.state.snapshot_with_gen()
+    }
+
+    /// 再生状態を排他更新し、変化あり（`changed == true`）のときのみ
+    /// `state_gen` を加算して `state_dirty` を通知する（CORE-OPT-16）。
+    pub(super) fn mutate_state<R>(&self, f: impl FnOnce(&mut PlayerState) -> (R, bool)) -> R {
+        let (res, changed) = self.state.mutate(f);
+        if changed {
+            self.notify_state_dirty();
+        }
+        res
     }
 
     /// 終了通知を購読する。
@@ -526,5 +547,54 @@ impl MpvPlayer {
 impl Drop for MpvPlayer {
     fn drop(&mut self) {
         self.prefetch.cancel_all();
+    }
+}
+
+mod guarded_state {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
+
+    use crate::model::PlayerState;
+    use crate::util::lock;
+
+    /// `PlayerState` と単調増加する状態世代 `state_gen` を構造的に一体化するラッパ（CORE-OPT-16）。
+    ///
+    /// 内部の `Mutex<PlayerState>` は本モジュール外（`player` の子モジュールを含む）から
+    /// 直接可変ロックできないため、`mutate` 経由の書き換えで必ず世代加算が行われる。
+    pub(super) struct GuardedPlayerState {
+        state: Mutex<PlayerState>,
+        gen: AtomicU64,
+    }
+
+    impl GuardedPlayerState {
+        pub(super) fn new(initial: PlayerState) -> Self {
+            Self {
+                state: Mutex::new(initial),
+                gen: AtomicU64::new(1),
+            }
+        }
+
+        pub(super) fn gen(&self) -> u64 {
+            self.gen.load(Ordering::Acquire)
+        }
+
+        pub(super) fn read<R>(&self, f: impl FnOnce(&PlayerState) -> R) -> R {
+            let st = lock(&self.state);
+            f(&st)
+        }
+
+        pub(super) fn snapshot_with_gen(&self) -> (PlayerState, u64) {
+            let st = lock(&self.state);
+            (st.clone(), self.gen.load(Ordering::Acquire))
+        }
+
+        pub(super) fn mutate<R>(&self, f: impl FnOnce(&mut PlayerState) -> (R, bool)) -> (R, bool) {
+            let mut st = lock(&self.state);
+            let (res, changed) = f(&mut st);
+            if changed {
+                self.gen.fetch_add(1, Ordering::Release);
+            }
+            (res, changed)
+        }
     }
 }

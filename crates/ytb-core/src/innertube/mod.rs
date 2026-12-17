@@ -3,10 +3,17 @@
 //! `VISITOR_DATA`）を一度だけ取得してキャッシュし、`post_json` を提供する。
 //! Phase 5 では関連動画取得（`next`）が、Phase 6 のチャットポーラーがこれを共用する。
 
+use std::fmt;
+use std::marker::PhantomData;
 use std::sync::Mutex;
 use std::time::Duration;
 
 use reqwest::Client;
+use serde::de::{
+    self, DeserializeOwned, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess,
+    Visitor,
+};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use thiserror::Error;
 
@@ -36,6 +43,8 @@ pub enum InnerTubeError {
     Status(reqwest::StatusCode),
     #[error("watch ページから {0} を抽出できなかった")]
     CfgMissing(&'static str),
+    #[error("watch HTML 解析タスクの実行に失敗: {0}")]
+    TaskJoin(String),
 }
 
 impl From<BoundedReadError> for InnerTubeError {
@@ -171,13 +180,19 @@ impl InnerTube {
         let content_len = resp.content_length();
         let html = read_bounded_text(resp, MAX_HTML_BODY_BYTES).await?;
         crate::util::perf::log_http_rx("innertube_cfg", status.as_u16(), content_len, html.len());
-        let cfg = Self::extract_cfg(&html)?;
+        let cfg = tokio::task::spawn_blocking(move || Self::extract_cfg(&html))
+            .await
+            .map_err(|e| InnerTubeError::TaskJoin(e.to_string()))??;
         *lock(&self.cfg) = Some(cfg.clone());
         Ok(cfg)
     }
 
-    /// InnerTube エンドポイントへの POST。403/401 時は ytcfg を破棄して 1 回だけ再取得する。
-    async fn post_json(&self, endpoint: &str, mut body: Value) -> Result<Value, InnerTubeError> {
+    /// InnerTube エンドポイントへの型付き POST。403/401 時は ytcfg を破棄して 1 回だけ再取得する。
+    async fn post_typed<T: DeserializeOwned>(
+        &self,
+        endpoint: &str,
+        mut body: Value,
+    ) -> Result<T, InnerTubeError> {
         let mut retried = false;
         loop {
             let cfg = self.cfg().await?;
@@ -204,7 +219,7 @@ impl InnerTube {
                         bytes.len(),
                     );
                 }
-                return Ok(serde_json::from_slice::<Value>(&bytes)?);
+                return Ok(serde_json::from_slice::<T>(&bytes)?);
             }
             let status = res.status();
             // 認証系の失敗はキャッシュが腐った可能性があるので一度だけ再取得
@@ -220,6 +235,11 @@ impl InnerTube {
         }
     }
 
+    /// InnerTube エンドポイントへの `Value` POST（`next` や `live_chat` の柔軟探索用）。
+    async fn post_json(&self, endpoint: &str, body: Value) -> Result<Value, InnerTubeError> {
+        self.post_typed::<Value>(endpoint, body).await
+    }
+
     /// `next` エンドポイントで関連動画を取得する（設計書 §6.1）。
     /// 応答は 2026 年時点では `lockupViewModel` 形式だが、旧来の
     /// `compactVideoRenderer` / `videoWithContextRenderer` も併せて走査する。
@@ -233,20 +253,20 @@ impl InnerTube {
     /// `player` エンドポイントで `videoDetails.shortDescription` を取る
     /// （設計書 §6.1、FR-33、仕様決定 BB）。概要欄の無い動画では空文字列を返す。
     pub async fn description(&self, video_id: &str) -> Result<String, InnerTubeError> {
-        let v = self
-            .post_json("player", json!({ "videoId": video_id }))
+        let LossyRoot(resp) = self
+            .post_typed::<LossyRoot<RawPlayerResponse>>("player", json!({ "videoId": video_id }))
             .await?;
-        Ok(parse_description(&v))
+        Ok(parse_description_typed(&resp))
     }
 
     /// `player` エンドポイントで `videoDetails` から表示メタを取る
     /// （FR-29、仕様決定 BD）。キュー追加時の遅延解決用。
     /// タイトルが取れなければ None を返す。
     pub async fn video_meta(&self, video_id: &str) -> Result<Option<VideoRef>, InnerTubeError> {
-        let v = self
-            .post_json("player", json!({ "videoId": video_id }))
+        let LossyRoot(resp) = self
+            .post_typed::<LossyRoot<RawPlayerResponse>>("player", json!({ "videoId": video_id }))
             .await?;
-        Ok(parse_video_meta(&v))
+        Ok(parse_video_meta_typed(&resp))
     }
 
     /// `player` エンドポイントで放送状態（`liveBroadcastDetails` と
@@ -256,10 +276,10 @@ impl InnerTube {
         &self,
         video_id: &str,
     ) -> Result<BroadcastStatus, InnerTubeError> {
-        let v = self
-            .post_json("player", json!({ "videoId": video_id }))
+        let LossyRoot(resp) = self
+            .post_typed::<LossyRoot<RawPlayerResponse>>("player", json!({ "videoId": video_id }))
             .await?;
-        Ok(parse_broadcast_status(&v))
+        Ok(parse_broadcast_status_typed(&resp))
     }
 
     /// `player` エンドポイントで遅延解決用のメタ一式を取る
@@ -267,10 +287,10 @@ impl InnerTube {
     /// 再生状態・説明文を 1 応答からまとめて切り出す
     /// （`video_meta` と同じ `player` 経路）。
     pub async fn meta_snapshot(&self, video_id: &str) -> Result<MetaSnapshot, InnerTubeError> {
-        let v = self
-            .post_json("player", json!({ "videoId": video_id }))
+        let LossyRoot(resp) = self
+            .post_typed::<LossyRoot<RawPlayerResponse>>("player", json!({ "videoId": video_id }))
             .await?;
-        Ok(parse_meta_snapshot(&v))
+        Ok(parse_meta_snapshot_typed(&resp))
     }
 
     /// 指定動画の watch ページ HTML を取得する（チャットの初期継続トークン用）。
@@ -426,66 +446,379 @@ pub fn extract_broadcast_window(html: &str) -> BroadcastWindow {
     }
 }
 
-/// `player` 応答 JSON から放送状態を取る。`liveBroadcastDetails` は
-/// `microformat.playerMicroformatRenderer` 配下にあるため、固定パスではなく
-/// キー名で探索する（extract_broadcast_window と同じ方針）。
-fn parse_broadcast_status(v: &Value) -> BroadcastStatus {
-    let details = find_key(v, "liveBroadcastDetails");
-    let video = find_key(v, "videoDetails");
-    let detail_ms = |key: &str| {
-        details
-            .and_then(|d| d.get(key))
-            .and_then(|t| t.as_str())
-            .and_then(iso8601_ms)
-    };
-    BroadcastStatus {
-        is_live_now: details
-            .and_then(|d| d.get("isLiveNow"))
-            .and_then(|b| b.as_bool()),
-        start_ms: detail_ms("startTimestamp"),
-        end_ms: detail_ms("endTimestamp"),
-        scheduled_start_ms: detail_ms("scheduledStartTimestamp"),
-        has_details: details.is_some(),
-        is_upcoming: video
-            .and_then(|d| d.get("isUpcoming"))
-            .and_then(|b| b.as_bool())
-            .unwrap_or(false),
+/// watch ページ HTML から放送窓とチャット初期継続トークンを
+/// `tokio::task::spawn_blocking` で非同期に抽出する。
+pub async fn extract_watch_chat_bootstrap(
+    html: String,
+) -> Result<(BroadcastWindow, Option<(String, ContinuationKind)>), InnerTubeError> {
+    tokio::task::spawn_blocking(move || {
+        let window = extract_broadcast_window(&html);
+        let cont = extract_initial_continuation(&html);
+        (window, cont)
+    })
+    .await
+    .map_err(|e| InnerTubeError::TaskJoin(e.to_string()))
+}
+
+/// ルート JSON がオブジェクト以外でも構文が正しければ `T::default()` へ倒す寛容ラッパ。
+struct LossyRoot<T>(T);
+
+impl<'de, T> Deserialize<'de> for LossyRoot<T>
+where
+    T: Deserialize<'de> + Default,
+{
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let opt = de_opt_object::<D, T>(deserializer)?;
+        Ok(Self(opt.unwrap_or_default()))
     }
 }
 
-/// `player` 応答から遅延解決用のメタ一式を取る。
+/// 文字列以外の JSON 型を `None` へ倒す寛容デシリアライザ。
+fn de_opt_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct OptStringVisitor;
+    impl<'de> Visitor<'de> for OptStringVisitor {
+        type Value = Option<String>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an optional string (other JSON types ignored)")
+        }
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(v.to_string()))
+        }
+        fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+    deserializer.deserialize_any(OptStringVisitor)
+}
+
+/// 真偽値以外の JSON 型を `None` へ倒す寛容デシリアライザ。
+fn de_opt_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct OptBoolVisitor;
+    impl<'de> Visitor<'de> for OptBoolVisitor {
+        type Value = Option<bool>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an optional bool (other JSON types ignored)")
+        }
+        fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+    deserializer.deserialize_any(OptBoolVisitor)
+}
+
+struct LossyObjectVisitor<T>(PhantomData<T>);
+
+impl<'de, T: Deserialize<'de>> Visitor<'de> for LossyObjectVisitor<T> {
+    type Value = Option<T>;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an optional object (other JSON types ignored)")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        T::deserialize(de::value::MapAccessDeserializer::new(map)).map(Some)
+    }
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+}
+
+/// JSON オブジェクト以外を `None` へ倒す寛容デシリアライザ。
+fn de_opt_object<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    deserializer.deserialize_any(LossyObjectVisitor(PhantomData))
+}
+
+struct LossyObjectSeed<T>(PhantomData<T>);
+
+impl<'de, T: Deserialize<'de>> DeserializeSeed<'de> for LossyObjectSeed<T> {
+    type Value = Option<T>;
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        de_opt_object(deserializer)
+    }
+}
+
+/// オブジェクト配列以外を空 `Vec` へ倒し、配列内の非オブジェクト要素もスキップする寛容デシリアライザ。
+fn de_lossy_object_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct LossyVecVisitor<T>(PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for LossyVecVisitor<T> {
+        type Value = Vec<T>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a sequence of objects (non-sequences and non-objects ignored)")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(item) = seq.next_element_seed(LossyObjectSeed::<T>(PhantomData))? {
+                if let Some(v) = item {
+                    out.push(v);
+                }
+            }
+            Ok(out)
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(Vec::new())
+        }
+    }
+    deserializer.deserialize_any(LossyVecVisitor(PhantomData))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawPlayerResponse {
+    #[serde(deserialize_with = "de_opt_object")]
+    playability_status: Option<RawPlayabilityStatus>,
+    #[serde(deserialize_with = "de_opt_object")]
+    video_details: Option<RawVideoDetails>,
+    #[serde(deserialize_with = "de_opt_object")]
+    microformat: Option<RawMicroformat>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawPlayabilityStatus {
+    #[serde(deserialize_with = "de_opt_string")]
+    status: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawVideoDetails {
+    #[serde(deserialize_with = "de_opt_string")]
+    video_id: Option<String>,
+    #[serde(deserialize_with = "de_opt_string")]
+    title: Option<String>,
+    #[serde(deserialize_with = "de_opt_string")]
+    channel_id: Option<String>,
+    #[serde(deserialize_with = "de_opt_string")]
+    author: Option<String>,
+    #[serde(deserialize_with = "de_opt_string")]
+    short_description: Option<String>,
+    #[serde(deserialize_with = "de_opt_bool")]
+    is_live_content: Option<bool>,
+    #[serde(deserialize_with = "de_opt_bool")]
+    is_upcoming: Option<bool>,
+    #[serde(deserialize_with = "de_opt_object")]
+    thumbnail: Option<RawPlayerThumbnailList>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawPlayerThumbnailList {
+    #[serde(deserialize_with = "de_lossy_object_vec")]
+    thumbnails: Vec<RawPlayerThumbnail>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawPlayerThumbnail {
+    #[serde(deserialize_with = "de_opt_string")]
+    url: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawMicroformat {
+    #[serde(deserialize_with = "de_opt_object")]
+    player_microformat_renderer: Option<RawPlayerMicroformatRenderer>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawPlayerMicroformatRenderer {
+    #[serde(deserialize_with = "de_opt_string")]
+    publish_date: Option<String>,
+    #[serde(deserialize_with = "de_opt_string")]
+    upload_date: Option<String>,
+    #[serde(deserialize_with = "de_opt_object")]
+    live_broadcast_details: Option<RawLiveBroadcastDetails>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawLiveBroadcastDetails {
+    #[serde(deserialize_with = "de_opt_bool")]
+    is_live_now: Option<bool>,
+    #[serde(deserialize_with = "de_opt_string")]
+    start_timestamp: Option<String>,
+    #[serde(deserialize_with = "de_opt_string")]
+    end_timestamp: Option<String>,
+    #[serde(deserialize_with = "de_opt_string")]
+    scheduled_start_timestamp: Option<String>,
+}
+
+/// 型付き `/player` 応答から放送状態を取る。
+fn parse_broadcast_status_typed(resp: &RawPlayerResponse) -> BroadcastStatus {
+    let details = resp
+        .microformat
+        .as_ref()
+        .and_then(|m| m.player_microformat_renderer.as_ref())
+        .and_then(|r| r.live_broadcast_details.as_ref());
+    let video = resp.video_details.as_ref();
+    BroadcastStatus {
+        is_live_now: details.and_then(|d| d.is_live_now),
+        start_ms: details
+            .and_then(|d| d.start_timestamp.as_deref())
+            .and_then(iso8601_ms),
+        end_ms: details
+            .and_then(|d| d.end_timestamp.as_deref())
+            .and_then(iso8601_ms),
+        scheduled_start_ms: details
+            .and_then(|d| d.scheduled_start_timestamp.as_deref())
+            .and_then(iso8601_ms),
+        has_details: details.is_some(),
+        is_upcoming: video.and_then(|d| d.is_upcoming).unwrap_or(false),
+    }
+}
+
+/// 型付き `/player` 応答から遅延解決用のメタ一式を取る。
 /// 投稿日時は RSS の `<published>`（"+00:00" 付き ISO）と形式を揃えるため
 /// UTC の ISO 表記へ正規化する（文字列 ORDER BY のずれ防止）。
-fn parse_meta_snapshot(v: &Value) -> MetaSnapshot {
-    let micro = find_key(v, "playerMicroformatRenderer");
+fn parse_meta_snapshot_typed(resp: &RawPlayerResponse) -> MetaSnapshot {
+    let micro = resp
+        .microformat
+        .as_ref()
+        .and_then(|m| m.player_microformat_renderer.as_ref());
     let published_at = micro
-        .and_then(|m| m.get("publishDate"))
-        .and_then(|t| t.as_str())
-        .or_else(|| {
-            micro
-                .and_then(|m| m.get("uploadDate"))
-                .and_then(|t| t.as_str())
-        })
+        .and_then(|m| m.publish_date.as_deref().or(m.upload_date.as_deref()))
         .and_then(iso8601_ms)
         .map(iso_utc);
-    let video = find_key(v, "videoDetails");
+    let video = resp.video_details.as_ref();
     MetaSnapshot {
         published_at,
-        broadcast: parse_broadcast_status(v),
-        is_live_content: video
-            .and_then(|d| d.get("isLiveContent"))
-            .and_then(|b| b.as_bool()),
-        playability: v
-            .get("playabilityStatus")
-            .and_then(|p| p.get("status"))
-            .and_then(|s| s.as_str())
-            .map(|s| s.to_string()),
+        broadcast: parse_broadcast_status_typed(resp),
+        is_live_content: video.and_then(|d| d.is_live_content),
+        playability: resp
+            .playability_status
+            .as_ref()
+            .and_then(|p| p.status.clone()),
         description: video
-            .and_then(|d| d.get("shortDescription"))
-            .and_then(|s| s.as_str())
-            .unwrap_or_default()
-            .to_string(),
+            .and_then(|d| d.short_description.clone())
+            .unwrap_or_default(),
     }
+}
+
+#[cfg(test)]
+fn parse_broadcast_status(v: &Value) -> BroadcastStatus {
+    let LossyRoot(resp) = LossyRoot::<RawPlayerResponse>::deserialize(v)
+        .unwrap_or(LossyRoot(RawPlayerResponse::default()));
+    parse_broadcast_status_typed(&resp)
+}
+
+#[cfg(test)]
+fn parse_meta_snapshot(v: &Value) -> MetaSnapshot {
+    let LossyRoot(resp) = LossyRoot::<RawPlayerResponse>::deserialize(v)
+        .unwrap_or(LossyRoot(RawPlayerResponse::default()));
+    parse_meta_snapshot_typed(&resp)
 }
 
 /// HTML 中の `marker` 代入に続く JSON オブジェクトを取り出す。
@@ -563,52 +896,56 @@ fn find_json_str(html: &str, key: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
-/// `player` 応答から `videoDetails.shortDescription` を取る（FR-33、仕様決定 BB）。
+/// 型付き `player` 応答から `videoDetails.shortDescription` を取る（FR-33、仕様決定 BB）。
 /// `playabilityStatus` が UNPLAYABLE でも `videoDetails` は返るため、
 /// 再生可否とは独立に概要欄を取得できる（2026-10 の実応答で確認）。
 /// 欠落・非文字列は空文字列に潰し、空概要欄の表示は UI 側の責務とする。
-fn parse_description(v: &Value) -> String {
-    v.get("videoDetails")
-        .and_then(|d| d.get("shortDescription"))
-        .and_then(|s| s.as_str())
+fn parse_description_typed(resp: &RawPlayerResponse) -> String {
+    resp.video_details
+        .as_ref()
+        .and_then(|d| d.short_description.clone())
         .unwrap_or_default()
-        .to_string()
 }
 
-/// `player` 応答の `videoDetails` からキュー表示用のメタを取る
+/// 型付き `player` 応答の `videoDetails` からキュー表示用のメタを取る
 /// （FR-29、仕様決定 BD）。`title` の欠落・空文字は解決失敗として None。
 /// `playabilityStatus` は見ない（UNPLAYABLE でも `videoDetails` は返る。
 /// parse_description と同じ判断）。サムネイルは応答の列挙末尾（最大解像度）を
 /// 優先し、無ければ `hqdefault.jpg` を組み立てる
-fn parse_video_meta(v: &Value) -> Option<VideoRef> {
-    let d = v.get("videoDetails")?;
-    let title = d.get("title").and_then(|s| s.as_str())?.trim();
+fn parse_video_meta_typed(resp: &RawPlayerResponse) -> Option<VideoRef> {
+    let d = resp.video_details.as_ref()?;
+    let title = d.title.as_deref()?.trim();
     if title.is_empty() {
         return None;
     }
-    let video_id = d.get("videoId").and_then(|s| s.as_str())?;
+    let video_id = d.video_id.as_deref()?;
     let thumbnail_url = d
-        .get("thumbnail")
-        .and_then(|t| t.get("thumbnails"))
-        .and_then(|t| t.as_array())
-        .and_then(|t| t.last())
-        .and_then(|t| t.get("url"))
-        .and_then(|u| u.as_str())
-        .map(|u| u.to_string())
+        .thumbnail
+        .as_ref()
+        .and_then(|t| t.thumbnails.last())
+        .and_then(|t| t.url.clone())
         .or_else(|| Some(format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg")));
     Some(VideoRef {
         video_id: video_id.to_string(),
         title: title.to_string(),
-        channel_id: d
-            .get("channelId")
-            .and_then(|s| s.as_str())
-            .map(|s| s.to_string()),
-        channel_title: d
-            .get("author")
-            .and_then(|s| s.as_str())
-            .map(|s| s.to_string()),
+        channel_id: d.channel_id.clone(),
+        channel_title: d.author.clone(),
         thumbnail_url,
     })
+}
+
+#[cfg(test)]
+fn parse_description(v: &Value) -> String {
+    let LossyRoot(resp) = LossyRoot::<RawPlayerResponse>::deserialize(v)
+        .unwrap_or(LossyRoot(RawPlayerResponse::default()));
+    parse_description_typed(&resp)
+}
+
+#[cfg(test)]
+fn parse_video_meta(v: &Value) -> Option<VideoRef> {
+    let LossyRoot(resp) = LossyRoot::<RawPlayerResponse>::deserialize(v)
+        .unwrap_or(LossyRoot(RawPlayerResponse::default()));
+    parse_video_meta_typed(&resp)
 }
 
 /// `next` 応答から `compactVideoRenderer` / `videoWithContextRenderer` /

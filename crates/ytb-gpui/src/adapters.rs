@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::broadcast;
-use ytb_core::ports::{EventSink, MonitorProvider, NotifierPort, PopupWindowPort};
+use ytb_core::ports::{AppEvent, EventSink, MonitorProvider, NotifierPort, PopupWindowPort};
 
 use crate::platform;
 
@@ -16,7 +16,7 @@ type PopupCloser = Box<dyn Fn() + Send + Sync>;
 /// アイドル時はポーリングを行わず、イベント受信時のみ購読者へ通知する（`M5 == 0.0` 維持）。
 #[derive(Clone)]
 pub struct GpuiEventSink {
-    tx: broadcast::Sender<(String, serde_json::Value)>,
+    tx: broadcast::Sender<Arc<AppEvent>>,
     on_wake: Arc<Mutex<Option<WakeCallback>>>,
 }
 
@@ -36,7 +36,7 @@ impl GpuiEventSink {
     }
 
     /// UI 側でイベントを購読するための受信端を返す。
-    pub fn subscribe(&self) -> broadcast::Receiver<(String, serde_json::Value)> {
+    pub fn subscribe(&self) -> broadcast::Receiver<Arc<AppEvent>> {
         self.tx.subscribe()
     }
 
@@ -49,8 +49,8 @@ impl GpuiEventSink {
 }
 
 impl EventSink for GpuiEventSink {
-    fn emit_json(&self, event: &str, payload: serde_json::Value) {
-        let _ = self.tx.send((event.to_string(), payload));
+    fn emit(&self, event: Arc<AppEvent>) {
+        let _ = self.tx.send(event);
     }
 
     fn wake_host(&self) {
@@ -192,13 +192,19 @@ mod tests {
         sink.wake_host();
         assert!(woke.load(Ordering::SeqCst));
 
-        sink.emit_json(
-            "app://open_url",
-            serde_json::json!({"url": "yt-browser://open"}),
-        );
-        let (event, payload) = rx.try_recv().expect("event received");
-        assert_eq!(event, "app://open_url");
-        assert_eq!(payload["url"], "yt-browser://open");
+        sink.emit(Arc::new(AppEvent::OpenUrl(ytb_core::model::OpenUrlItem {
+            seq: 1,
+            url: "yt-browser://open".to_string(),
+        })));
+        let ev = rx.try_recv().expect("event received");
+        assert_eq!(ev.event_name(), "app://open_url");
+        match ev.as_ref() {
+            AppEvent::OpenUrl(item) => {
+                assert_eq!(item.seq, 1);
+                assert_eq!(item.url, "yt-browser://open");
+            }
+            other => panic!("expected OpenUrl, got {other:?}"),
+        }
     }
 
     #[test]
@@ -243,18 +249,17 @@ mod tests {
         let mut early_rx = sink.subscribe();
 
         let emitted = [
-            ("feed://updated", serde_json::json!({"new_count": 3})),
-            (
-                "player://state",
-                serde_json::json!({"instance_id": 1, "playing": true}),
-            ),
-            (
-                "app://open_url",
-                serde_json::json!({"seq": 1, "url": "https://youtu.be/dQw4w9WgXcQ"}),
-            ),
+            Arc::new(AppEvent::FeedNewItems(ytb_core::model::FeedNewItems {
+                count: 3,
+            })),
+            Arc::new(AppEvent::PlayerClosed { instance_id: 1 }),
+            Arc::new(AppEvent::OpenUrl(ytb_core::model::OpenUrlItem {
+                seq: 1,
+                url: "https://youtu.be/dQw4w9WgXcQ".to_string(),
+            })),
         ];
-        for (name, payload) in &emitted {
-            sink.emit_json(name, payload.clone());
+        for ev in &emitted {
+            sink.emit(Arc::clone(ev));
         }
 
         // 発火後に購読開始した受信端は起動前イベントを受け取れない（遅延 subscribe 時の欠落再現）
@@ -264,13 +269,12 @@ mod tests {
             Err(broadcast::error::TryRecvError::Empty)
         ));
 
-        // 先行 subscribe 済み受信端は全件を FIFO 順で欠落なく受信できる
-        for (expected_name, expected_payload) in emitted {
-            let (actual_name, actual_payload) = early_rx
+        // 先行 subscribe 済み受信端は全件を FIFO 順で欠落なく受信でき、同一 Arc を共有する
+        for expected in &emitted {
+            let actual = early_rx
                 .try_recv()
                 .expect("early subscriber must receive startup event");
-            assert_eq!(actual_name, expected_name);
-            assert_eq!(actual_payload, expected_payload);
+            assert!(Arc::ptr_eq(&actual, expected));
         }
         assert!(matches!(
             early_rx.try_recv(),

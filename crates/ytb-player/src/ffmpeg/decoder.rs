@@ -13,7 +13,9 @@ use crate::model::{HwDecodeMode, PlaneBufferPool, TimedYuv420Frame, Yuv420Frame}
 
 use super::cpu_video_queue_capacity;
 use super::frame_cache::VideoPlaybackShared;
-use super::hdr::{color_metadata_from_frame, convert_frame_to_yuv420, frame_hdr_side_data};
+use super::hdr::{
+    color_metadata_from_frame, convert_frame_to_yuv420, frame_hdr_side_data, VideoScalerState,
+};
 use super::hwdec::open_video_decoder;
 #[cfg(windows)]
 use super::hwdec::D3d11ZeroCopyState;
@@ -102,8 +104,9 @@ pub(super) fn run_video_decoder(
             .take()
             .map(LivePtsResyncTracker::new),
     };
-    let mut scaler_state: Option<(Pixel, u32, u32, ffmpeg::software::scaling::Context)> = None;
+    let mut scaler_state: Option<VideoScalerState> = None;
     let plane_pool = Arc::new(PlaneBufferPool::new());
+    let mut decoded_scratch = Video::empty();
     let mut hw_transfer_frame = Video::empty();
     let mut seek_edge = SeekEdgeFrame::default();
     let mut hardware_output_started = false;
@@ -174,6 +177,7 @@ pub(super) fn run_video_decoder(
                             &cancel,
                             &mut scaler_state,
                             &plane_pool,
+                            &mut decoded_scratch,
                             &mut hw_transfer_frame,
                             #[cfg(windows)]
                             &mut prepared.zero_copy,
@@ -281,6 +285,7 @@ pub(super) fn run_video_decoder(
                                 &cancel,
                                 &mut scaler_state,
                                 &plane_pool,
+                                &mut decoded_scratch,
                                 &mut hw_transfer_frame,
                                 #[cfg(windows)]
                                 &mut prepared.zero_copy,
@@ -294,12 +299,12 @@ pub(super) fn run_video_decoder(
                         .and_then(|_| {
                             if !cancel.load(Ordering::Acquire) {
                                 if !seek_edge.pushed_any {
-                                    if let Some(raw) = seek_edge.latest_skipped_raw.take() {
+                                    if let Some(mut raw) = seek_edge.latest_skipped_raw.take() {
                                         if wait_for_queue_space(&shared, &cancel) {
                                             let decoder_sar =
                                                 (shared.params().sar_num, shared.params().sar_den);
                                             if let Some(yuv) = convert_decoded_video_frame(
-                                                raw.decoded,
+                                                &mut raw.decoded,
                                                 decoder_sar,
                                                 &shared,
                                                 &cancel,
@@ -400,6 +405,7 @@ pub(super) fn run_video_decoder(
                             prepared.decoder = sw_decoder;
                             prepared.hardware_copy = hardware_copy;
                             scaler_state = None;
+                            decoded_scratch = Video::empty();
                             hw_transfer_frame = Video::empty();
                             seek_edge.latest_skipped_raw = None;
                             pending_hardware_packets.clear();
@@ -491,6 +497,7 @@ pub(super) fn run_video_decoder(
                         prepared.decoder = decoder;
                         prepared.hardware_copy = hardware_copy;
                         scaler_state = None;
+                        decoded_scratch = Video::empty();
                         hardware_output_started = false;
                         // hwdec-copy がさらに失敗した場合に software へ再リプレイできるよう、
                         // hardware_copy=true の間は pending_hardware_packets を保持して参照再生する。
@@ -511,6 +518,7 @@ pub(super) fn run_video_decoder(
                                         &cancel,
                                         &mut scaler_state,
                                         &plane_pool,
+                                        &mut decoded_scratch,
                                         &mut hw_transfer_frame,
                                         #[cfg(windows)]
                                         &mut prepared.zero_copy,
@@ -550,6 +558,7 @@ pub(super) fn run_video_decoder(
                                         &cancel,
                                         &mut scaler_state,
                                         &plane_pool,
+                                        &mut decoded_scratch,
                                         &mut hw_transfer_frame,
                                         #[cfg(windows)]
                                         &mut prepared.zero_copy,
@@ -620,11 +629,11 @@ pub(super) struct SeekEdgeFrame {
 
 #[allow(clippy::too_many_arguments)]
 fn convert_decoded_video_frame(
-    decoded: Video,
+    decoded: &mut Video,
     decoder_sar: (u32, u32),
     shared: &VideoPlaybackShared,
     cancel: &AtomicBool,
-    scaler_state: &mut Option<(Pixel, u32, u32, ffmpeg::software::scaling::Context)>,
+    scaler_state: &mut Option<VideoScalerState>,
     plane_pool: &Arc<PlaneBufferPool>,
     hw_transfer_frame: &mut Video,
     #[cfg(windows)] zero_copy: &mut Option<D3d11ZeroCopyState>,
@@ -649,7 +658,10 @@ fn convert_decoded_video_frame(
         #[cfg(windows)]
         {
             let zc = zero_copy.as_mut().expect("zero_copy checked above");
-            let res = zc.build_gpu_frame(decoded, decoder_sar, cancel);
+            // B-2 ゼロコピーは AVFrame 所有権を DirectArraySlice 等へ引き渡すため、
+            // 再利用スクラッチから std::mem::replace で安全に切り出す。
+            let owned_decoded = std::mem::replace(decoded, Video::empty());
+            let res = zc.build_gpu_frame(owned_decoded, decoder_sar, cancel);
             if matches!(res, Ok(Some(_))) {
                 crate::model::perf_stages::record_decode_convert(convert_started, true);
             }
@@ -661,10 +673,10 @@ fn convert_decoded_video_frame(
         }
     } else {
         let decoded_ref: &Video = if is_hardware_frame_format(decoded.format()) {
-            transfer_hardware_frame_reused(&decoded, hw_transfer_frame)?;
+            transfer_hardware_frame_reused(decoded, hw_transfer_frame)?;
             hw_transfer_frame
         } else {
-            &decoded
+            &*decoded
         };
         if cancel.load(Ordering::Acquire) {
             return Ok(None);
@@ -842,14 +854,27 @@ pub(super) fn record_skipped_seek_frame(
     });
 }
 
+/// 再利用する `decoded_scratch` の参照カウント済み内部バッファだけをスコープ終了時に確実に解放し、
+/// `AVFrame` 本体アロケーションを再利用しつつ D3D11VA サーフェス等の残留保持を防ぐガード。
+struct ScratchFrameUnrefGuard<'a>(&'a mut Video);
+
+impl Drop for ScratchFrameUnrefGuard<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            ffmpeg::ffi::av_frame_unref(self.0.as_mut_ptr());
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn drain_video_frames(
     decoder: &mut ffmpeg::decoder::Video,
     timeline: &mut VideoDecodeTimeline,
     shared: &Arc<VideoPlaybackShared>,
     cancel: &Arc<AtomicBool>,
-    scaler_state: &mut Option<(Pixel, u32, u32, ffmpeg::software::scaling::Context)>,
+    scaler_state: &mut Option<VideoScalerState>,
     plane_pool: &Arc<PlaneBufferPool>,
+    decoded_scratch: &mut Video,
     hw_transfer_frame: &mut Video,
     #[cfg(windows)] zero_copy: &mut Option<D3d11ZeroCopyState>,
     seek_edge: &mut SeekEdgeFrame,
@@ -863,9 +888,10 @@ fn drain_video_frames(
         if cancel.load(Ordering::Acquire) {
             return Ok(produced_frame);
         }
-        let mut decoded = Video::empty();
+        let decoded_guard = ScratchFrameUnrefGuard(decoded_scratch);
+        let decoded = &mut *decoded_guard.0;
         let receive_started = crate::model::perf_stages::start();
-        let receive_result = decoder.receive_frame(&mut decoded);
+        let receive_result = decoder.receive_frame(decoded);
         match receive_result {
             Ok(()) => {
                 crate::model::perf_stages::record_decode_receive(receive_started);
@@ -903,8 +929,8 @@ fn drain_video_frames(
                     continue;
                 }
                 let prior_metadata = shared.decode_color_metadata();
-                let mut frame_metadata = color_metadata_from_frame(&decoded, prior_metadata);
-                let (mastering, max_cll, max_fall) = frame_hdr_side_data(&decoded);
+                let mut frame_metadata = color_metadata_from_frame(decoded, prior_metadata);
+                let (mastering, max_cll, max_fall) = frame_hdr_side_data(decoded);
                 frame_metadata.merge_side_data(mastering, max_cll, max_fall);
                 let frame_duration = if decoded.duration() > 0 {
                     decoded.duration() as f64 * f64::from(timeline.time_base)
@@ -920,13 +946,14 @@ fn drain_video_frames(
                 // 引き継がれるよう、色メタデータの更新だけは現行世代の共有状態へ反映する。
                 if will_skip_before_start && !cache_leading_frames {
                     if !cancel.load(Ordering::Acquire) {
+                        let owned_decoded = std::mem::replace(decoded, Video::empty());
                         record_skipped_seek_frame(
                             shared,
                             seek_edge,
                             prior_metadata,
                             frame_metadata,
                             pts_seconds,
-                            decoded,
+                            owned_decoded,
                             generation,
                         );
                     }
@@ -967,6 +994,8 @@ fn drain_video_frames(
                 else {
                     return Ok(produced_frame);
                 };
+                // 変換完了時点で参照カウント済みバッファを解放してからキュー待機等へ進む。
+                drop(decoded_guard);
                 *hardware_output_started = true;
                 produced_frame = true;
                 if cancel.load(Ordering::Acquire) {

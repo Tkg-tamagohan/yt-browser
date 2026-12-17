@@ -13,7 +13,7 @@ use crate::model::{
     MAX_SETTING_KEY_LEN, MAX_SETTING_VALUE_LEN,
 };
 use crate::mpv::PlayerManager;
-use crate::ports::{emit_event, EventSink};
+use crate::ports::{emit_event, AppEvent, EventSink};
 use crate::yt::YtDlpResolver;
 use crate::ytapi::YtApi;
 
@@ -109,11 +109,10 @@ pub async fn settings_set(
     let emit_value = mask_setting_event_value(key, value.to_string());
     emit_event(
         sink,
-        "settings://changed",
-        &SettingChanged {
+        AppEvent::SettingsChanged(SettingChanged {
             key: key.to_string(),
             value: emit_value,
-        },
+        }),
     );
     Ok(())
 }
@@ -205,7 +204,10 @@ pub async fn data_import(
     players.refresh_prefetch_all();
     for (key, after) in outcome.changed {
         let value = mask_setting_event_value(&key, after.unwrap_or_default());
-        emit_event(sink, "settings://changed", &SettingChanged { key, value });
+        emit_event(
+            sink,
+            AppEvent::SettingsChanged(SettingChanged { key, value }),
+        );
     }
     let poller = Arc::clone(feed_poller);
     let _ = tokio::task::spawn_blocking(move || {
@@ -251,21 +253,18 @@ mod tests {
 
     #[derive(Default)]
     struct CaptureSink {
-        events: Mutex<Vec<(String, serde_json::Value)>>,
+        events: Mutex<Vec<Arc<AppEvent>>>,
     }
 
     impl CaptureSink {
-        fn take(&self) -> Vec<(String, serde_json::Value)> {
+        fn take(&self) -> Vec<Arc<AppEvent>> {
             std::mem::take(&mut *self.events.lock().unwrap())
         }
     }
 
     impl EventSink for CaptureSink {
-        fn emit_json(&self, event: &str, payload: serde_json::Value) {
-            self.events
-                .lock()
-                .unwrap()
-                .push((event.to_string(), payload));
+        fn emit(&self, event: Arc<AppEvent>) {
+            self.events.lock().unwrap().push(event);
         }
     }
 
@@ -312,8 +311,10 @@ mod tests {
 
         let events = sink.take();
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].0, "settings://changed");
-        let payload: SettingChanged = serde_json::from_value(events[0].1.clone()).unwrap();
+        assert_eq!(events[0].event_name(), "settings://changed");
+        let AppEvent::SettingsChanged(payload) = events[0].as_ref() else {
+            panic!("expected SettingsChanged, got {:?}", events[0]);
+        };
         assert_eq!(payload.key, "ui.theme");
         assert_eq!(payload.value, "light");
     }
@@ -371,7 +372,9 @@ mod tests {
 
         let events = sink.take();
         assert_eq!(events.len(), 1);
-        let payload: SettingChanged = serde_json::from_value(events[0].1.clone()).unwrap();
+        let AppEvent::SettingsChanged(payload) = events[0].as_ref() else {
+            panic!("expected SettingsChanged, got {:?}", events[0]);
+        };
         assert_eq!(payload.key, crate::ytapi::SETTING_YOUTUBE_API_KEY);
         assert_eq!(payload.value, "");
 
@@ -415,7 +418,9 @@ mod tests {
 
         let events = sink.take();
         assert_eq!(events.len(), 1);
-        let payload: SettingChanged = serde_json::from_value(events[0].1.clone()).unwrap();
+        let AppEvent::SettingsChanged(payload) = events[0].as_ref() else {
+            panic!("expected SettingsChanged, got {:?}", events[0]);
+        };
         assert_eq!(payload.key, crate::yt::SETTING_PO_TOKEN);
         assert_eq!(payload.value, "");
     }
@@ -444,7 +449,9 @@ mod tests {
         );
         let events = sink.take();
         assert_eq!(events.len(), 1);
-        let payload: SettingChanged = serde_json::from_value(events[0].1.clone()).unwrap();
+        let AppEvent::SettingsChanged(payload) = events[0].as_ref() else {
+            panic!("expected SettingsChanged, got {:?}", events[0]);
+        };
         assert_eq!(payload.key, crate::yt::SETTING_QUALITY_FORMAT);
         assert_eq!(payload.value, "bv*[height<=720]+ba/b");
     }
@@ -555,10 +562,12 @@ mod tests {
         assert_eq!(cats[0].name, "Music");
 
         let events = sink.take();
-        assert!(events.iter().any(|(ev, val)| {
-            ev == "settings://changed"
-                && val.get("key").and_then(|v| v.as_str()) == Some("ui.theme")
-                && val.get("value").and_then(|v| v.as_str()) == Some("light")
+        assert!(events.iter().any(|ev| {
+            matches!(
+                ev.as_ref(),
+                AppEvent::SettingsChanged(SettingChanged { key, value })
+                    if key == "ui.theme" && value == "light"
+            )
         }));
     }
 

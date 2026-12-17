@@ -83,7 +83,7 @@ pub fn compact_action_chip(
 
 /// 小型行アクションボタンの共通スタイルを構築する。
 fn action_chip(
-    id: SharedString,
+    id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     active: bool,
     theme: Theme,
@@ -106,14 +106,29 @@ fn live_wait_chip_label(lang: Language, waiting: bool) -> &'static str {
     }
 }
 
-/// 共有行アクション群を構築する。
+/// 共有行アクション群を構築する（既存画面向け後方互換ラッパ）。
 pub fn video_actions(
     props: VideoActionsProps,
+    callbacks: VideoActionsCallbacks,
+) -> impl IntoElement {
+    video_actions_with_uid(props, None, callbacks)
+}
+
+/// 共有行アクション群を構築する（`row_uid` 指定時は `("va-fav", row_uid)` 等の 0-alloc `ElementId` を採用）。
+pub fn video_actions_with_uid(
+    props: VideoActionsProps,
+    row_uid: Option<u64>,
     callbacks: VideoActionsCallbacks,
 ) -> impl IntoElement {
     let theme = props.theme;
     let lang = props.lang;
     let prefix = props.id_prefix;
+    let make_id = |static_name: &'static str, suffix: &str| -> ElementId {
+        match row_uid {
+            Some(uid) => (static_name, uid).into(),
+            None => SharedString::from(format!("{prefix}-{suffix}")).into(),
+        }
+    };
 
     let fav_cb = callbacks.on_toggle_fav;
     let menu_cb = callbacks.on_toggle_playlist_menu;
@@ -139,7 +154,7 @@ pub fn video_actions(
     };
 
     let plus_btn = div()
-        .id(SharedString::from(format!("{prefix}-pl")))
+        .id(make_id("va-pl", "pl"))
         .px_1p5()
         .py_0p5()
         .rounded_sm()
@@ -183,7 +198,7 @@ pub fn video_actions(
         .gap_1()
         .child(
             action_chip(
-                SharedString::from(format!("{prefix}-fav")),
+                make_id("va-fav", "fav"),
                 if props.faved { "★" } else { "☆" },
                 props.faved,
                 theme,
@@ -194,7 +209,7 @@ pub fn video_actions(
         .child(plus_btn)
         .child(
             action_chip(
-                SharedString::from(format!("{prefix}-wl")),
+                make_id("va-wl", "wl"),
                 watch_later_chip_label(lang),
                 props.watch_later,
                 theme,
@@ -204,7 +219,7 @@ pub fn video_actions(
         )
         .child(
             action_chip(
-                SharedString::from(format!("{prefix}-qadd")),
+                make_id("va-qadd", "qadd"),
                 "Q+",
                 false,
                 theme,
@@ -217,7 +232,7 @@ pub fn video_actions(
         )
         .child(
             action_chip(
-                SharedString::from(format!("{prefix}-qnext")),
+                make_id("va-qnext", "qnext"),
                 "Q▶",
                 false,
                 theme,
@@ -236,7 +251,7 @@ pub fn video_actions(
             };
             row = row.child(
                 action_chip(
-                    SharedString::from(format!("{prefix}-lw")),
+                    make_id("va-lw", "lw"),
                     label,
                     props.waiting,
                     theme,

@@ -1,8 +1,6 @@
-use windows::Win32::Graphics::Direct3D::{
-    D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SRV_DIMENSION_TEXTURE2D,
-};
+use windows::Win32::Graphics::Direct3D::D3D_SRV_DIMENSION_TEXTURE2D;
 use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView,
+    ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView,
     ID3D11ShaderResourceView, ID3D11Texture2D, D3D11_BIND_CONSTANT_BUFFER,
     D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_WRITE,
     D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD, D3D11_SHADER_RESOURCE_VIEW_DESC,
@@ -14,20 +12,73 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
 };
 
-use super::super::{overlay_rect_ndc, OverlayQuad, RenderColorOptions};
+use super::super::{overlay_rect_ndc, OverlayQuad, RenderColorOptions, D3D11_COLOR_PARAMS_SIZE};
 use super::zero_copy::{D3d11ZeroCopyFrame, D3d11ZeroCopyInner};
 use super::GpuYuvRenderer;
 use crate::error::YtbError;
 use crate::model::{Yuv420Frame, Yuv420PlaneLayout};
 
 pub(super) const YUV_VS_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/yuv_vs.cso"));
-pub(super) const YUV_PS_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/yuv_ps.cso"));
-pub(super) const YUV_PS_ARRAY_DXBC: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/yuv_ps_array.cso"));
+pub(super) const YUV_PS_SDR_DXBC: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/yuv_ps_sdr.cso"));
+pub(super) const YUV_PS_SDR_ARRAY_DXBC: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/yuv_ps_sdr_array.cso"));
+pub(super) const YUV_PS_HDR_PASSTHROUGH_DXBC: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/yuv_ps_hdr_passthrough.cso"));
+pub(super) const YUV_PS_HDR_PASSTHROUGH_ARRAY_DXBC: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/yuv_ps_hdr_passthrough_array.cso"
+));
+pub(super) const YUV_PS_HDR_TONEMAP_DXBC: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/yuv_ps_hdr_tonemap.cso"));
+pub(super) const YUV_PS_HDR_TONEMAP_ARRAY_DXBC: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/yuv_ps_hdr_tonemap_array.cso"));
 pub(super) const OVERLAY_VS_DXBC: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/overlay_vs.cso"));
 pub(super) const OVERLAY_PS_DXBC: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/overlay_ps.cso"));
+
+/// フレームの色メタデータと出力モードに応じた特化ピクセルシェーダ種別。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum YuvPixelShaderKind {
+    Sdr,
+    HdrPassthrough,
+    HdrTonemap,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundVertexShader {
+    Yuv,
+    Overlay,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundPixelShader {
+    Yuv(YuvPixelShaderKind, bool),
+    Overlay,
+}
+
+/// 同一 `ID3D11DeviceContext` 上で重複するシェーダ・ビューポート設定を省くための状態キャッシュ。
+/// すべての更新は `device_lock` 保持下で行う。
+#[derive(Debug, Default)]
+pub(super) struct PipelineStateCache {
+    vs: Option<BoundVertexShader>,
+    ps: Option<BoundPixelShader>,
+    cs_is_array: Option<bool>,
+    viewport: Option<[u32; 4]>,
+}
+
+impl YuvPixelShaderKind {
+    fn from_options(options: &RenderColorOptions) -> Self {
+        if !options.metadata.is_hdr() {
+            Self::Sdr
+        } else if options.output_kind() >= 2 {
+            Self::HdrPassthrough
+        } else {
+            Self::HdrTonemap
+        }
+    }
+}
 
 pub(super) struct OverlayGpuResource {
     width: u32,
@@ -57,6 +108,81 @@ pub(super) struct PlaneResources {
 }
 
 impl GpuYuvRenderer {
+    fn bind_vs_if_changed_locked(&self, target: BoundVertexShader) {
+        let mut cache = self
+            .pipeline_state
+            .lock()
+            .expect("d3d11 pipeline state cache poisoned");
+        if cache.vs == Some(target) {
+            return;
+        }
+        let vs = match target {
+            BoundVertexShader::Yuv => &self.vs,
+            BoundVertexShader::Overlay => &self.overlay_vs,
+        };
+        unsafe {
+            self.context.VSSetShader(vs, None);
+        }
+        cache.vs = Some(target);
+    }
+
+    fn bind_ps_if_changed_locked(&self, target: BoundPixelShader) {
+        let mut cache = self
+            .pipeline_state
+            .lock()
+            .expect("d3d11 pipeline state cache poisoned");
+        if cache.ps == Some(target) {
+            return;
+        }
+        let ps = match target {
+            BoundPixelShader::Yuv(kind, is_array) => self.select_yuv_ps_by_kind(kind, is_array),
+            BoundPixelShader::Overlay => &self.overlay_ps,
+        };
+        unsafe {
+            self.context.PSSetShader(ps, None);
+        }
+        cache.ps = Some(target);
+    }
+
+    fn bind_viewport_if_changed_locked(&self, vp: D3D11_VIEWPORT) {
+        let key = [
+            vp.TopLeftX.to_bits(),
+            vp.TopLeftY.to_bits(),
+            vp.Width.to_bits(),
+            vp.Height.to_bits(),
+        ];
+        let mut cache = self
+            .pipeline_state
+            .lock()
+            .expect("d3d11 pipeline state cache poisoned");
+        if cache.viewport == Some(key) {
+            return;
+        }
+        unsafe {
+            self.context.RSSetViewports(Some(&[vp]));
+        }
+        cache.viewport = Some(key);
+    }
+
+    pub(super) fn bind_cs_peak_if_changed_locked(&self, is_array: bool) {
+        let mut cache = self
+            .pipeline_state
+            .lock()
+            .expect("d3d11 pipeline state cache poisoned");
+        if cache.cs_is_array == Some(is_array) {
+            return;
+        }
+        let cs = if is_array {
+            &self.cs_peak_array
+        } else {
+            &self.cs_peak
+        };
+        unsafe {
+            self.context.CSSetShader(cs, None);
+        }
+        cache.cs_is_array = Some(is_array);
+    }
+
     pub(super) fn draw_overlays_locked(
         &self,
         overlays: &[OverlayQuad<'_>],
@@ -64,8 +190,14 @@ impl GpuYuvRenderer {
         target_width: u32,
         target_height: u32,
         output_kind: u32,
+        rtv_already_bound: bool,
     ) -> Result<(), YtbError> {
         if overlays.is_empty() || target_width == 0 || target_height == 0 {
+            if rtv_already_bound {
+                unsafe {
+                    self.context.OMSetRenderTargets(None, None);
+                }
+            }
             return Ok(());
         }
         let vp = D3D11_VIEWPORT {
@@ -76,24 +208,19 @@ impl GpuYuvRenderer {
             MinDepth: 0.0,
             MaxDepth: 1.0,
         };
+        if !rtv_already_bound {
+            unsafe {
+                self.context
+                    .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            }
+        }
         unsafe {
             self.context
-                .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
-            self.context
                 .OMSetBlendState(&self.overlay_blend_state, None, 0xffffffff);
-            self.context.RSSetViewports(Some(&[vp]));
-            self.context
-                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            self.context.IASetInputLayout(None);
-            self.context.VSSetShader(&self.overlay_vs, None);
-            self.context
-                .VSSetConstantBuffers(2, Some(&[Some(self.overlay_cb.clone())]));
-            self.context.PSSetShader(&self.overlay_ps, None);
-            self.context
-                .PSSetConstantBuffers(2, Some(&[Some(self.overlay_cb.clone())]));
-            self.context
-                .PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
         }
+        self.bind_viewport_if_changed_locked(vp);
+        self.bind_vs_if_changed_locked(BoundVertexShader::Overlay);
+        self.bind_ps_if_changed_locked(BoundPixelShader::Overlay);
 
         let draw_result = (|| -> Result<(), YtbError> {
             for &quad in overlays {
@@ -216,6 +343,22 @@ impl GpuYuvRenderer {
         Ok(())
     }
 
+    fn select_yuv_ps_by_kind(
+        &self,
+        kind: YuvPixelShaderKind,
+        is_array: bool,
+    ) -> &ID3D11PixelShader {
+        match (kind, is_array) {
+            (YuvPixelShaderKind::Sdr, false) => &self.ps_sdr,
+            (YuvPixelShaderKind::Sdr, true) => &self.ps_sdr_array,
+            (YuvPixelShaderKind::HdrPassthrough, false) => &self.ps_hdr_passthrough,
+            (YuvPixelShaderKind::HdrPassthrough, true) => &self.ps_hdr_passthrough_array,
+            (YuvPixelShaderKind::HdrTonemap, false) => &self.ps_hdr_tonemap,
+            (YuvPixelShaderKind::HdrTonemap, true) => &self.ps_hdr_tonemap_array,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_frame_locked(
         &self,
         frame: &Yuv420Frame,
@@ -224,6 +367,7 @@ impl GpuYuvRenderer {
         target_width: u32,
         target_height: u32,
         viewport: Option<(f32, f32, f32, f32)>,
+        keep_rtv_bound: bool,
     ) -> Result<(), YtbError> {
         if let Some(gpu_handle) = frame.gpu_frame.as_ref() {
             let gpu = gpu_handle
@@ -238,15 +382,27 @@ impl GpuYuvRenderer {
                 target_width,
                 target_height,
                 viewport,
+                keep_rtv_bound,
             );
         }
-        let uniform =
-            options.uniform_bytes(frame.bit_depth, frame.sample_scale(), frame.plane_layout);
+        let uniform = options.d3d11_color_params_bytes(
+            frame.bit_depth,
+            frame.sample_scale(),
+            frame.plane_layout,
+            1.0,
+            1.0,
+            frame.width,
+            frame.height,
+        );
         self.update_color_cb_if_changed_locked(uniform)?;
+        let ps_kind = YuvPixelShaderKind::from_options(options);
 
         let (y_srv, u_srv, v_srv) = self.upload_cpu_planes_locked(frame)?;
         let vp = make_viewport(target_width, target_height, viewport);
         let needs_clear = !viewport_covers_target(&vp, target_width, target_height);
+        self.bind_viewport_if_changed_locked(vp);
+        self.bind_vs_if_changed_locked(BoundVertexShader::Yuv);
+        self.bind_ps_if_changed_locked(BoundPixelShader::Yuv(ps_kind, false));
         unsafe {
             if needs_clear {
                 self.context
@@ -254,22 +410,14 @@ impl GpuYuvRenderer {
             }
             self.context
                 .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
-            self.context.RSSetViewports(Some(&[vp]));
-            self.context
-                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            self.context.IASetInputLayout(None);
-            self.context.VSSetShader(&self.vs, None);
-            self.context.PSSetShader(&self.ps, None);
-            self.context
-                .PSSetConstantBuffers(0, Some(&[Some(self.color_cb.clone())]));
-            self.context
-                .PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
             self.context
                 .PSSetShaderResources(0, Some(&[Some(y_srv), Some(u_srv), v_srv]));
             self.context.Draw(3, 0);
             self.context
                 .PSSetShaderResources(0, Some(&[None, None, None]));
-            self.context.OMSetRenderTargets(None, None);
+            if !keep_rtv_bound {
+                self.context.OMSetRenderTargets(None, None);
+            }
         }
         Ok(())
     }
@@ -284,19 +432,23 @@ impl GpuYuvRenderer {
         target_width: u32,
         target_height: u32,
         viewport: Option<(f32, f32, f32, f32)>,
+        keep_rtv_bound: bool,
     ) -> Result<(), YtbError> {
         let uv_max_x = (frame.width as f32 / gpu.tex_width.max(1) as f32).clamp(0.0, 1.0);
         let uv_max_y = (frame.height as f32 / gpu.tex_height.max(1) as f32).clamp(0.0, 1.0);
-        let uniform = options.uniform_bytes_with_uv_max(
+        let uniform = options.d3d11_color_params_bytes(
             frame.bit_depth,
             frame.sample_scale(),
             Yuv420PlaneLayout::SemiPlanar2,
             uv_max_x,
             uv_max_y,
+            gpu.tex_width,
+            gpu.tex_height,
         );
         self.update_color_cb_if_changed_locked(uniform)?;
         let vp = make_viewport(target_width, target_height, viewport);
         let needs_clear = !viewport_covers_target(&vp, target_width, target_height);
+        let ps_kind = YuvPixelShaderKind::from_options(options);
 
         match &gpu.inner {
             D3d11ZeroCopyInner::DirectArraySlice { srvs, .. } => {
@@ -307,6 +459,9 @@ impl GpuYuvRenderer {
                     frame.height,
                     frame.sample_scale(),
                 )?;
+                self.bind_viewport_if_changed_locked(vp);
+                self.bind_vs_if_changed_locked(BoundVertexShader::Yuv);
+                self.bind_ps_if_changed_locked(BoundPixelShader::Yuv(ps_kind, true));
                 unsafe {
                     if needs_clear {
                         self.context
@@ -314,27 +469,20 @@ impl GpuYuvRenderer {
                     }
                     self.context
                         .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
-                    self.context.RSSetViewports(Some(&[vp]));
-                    self.context
-                        .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                    self.context.IASetInputLayout(None);
-                    self.context.VSSetShader(&self.vs, None);
-                    self.context.PSSetShader(&self.ps_array, None);
-                    self.context.PSSetConstantBuffers(
-                        0,
-                        Some(&[Some(self.color_cb.clone()), Some(self.array_cb.clone())]),
-                    );
-                    self.context
-                        .PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
                     self.context
                         .PSSetShaderResources(0, Some(&[Some(y_srv), Some(uv_srv)]));
                     self.context.Draw(3, 0);
                     self.context.PSSetShaderResources(0, Some(&[None, None]));
-                    self.context.OMSetRenderTargets(None, None);
+                    if !keep_rtv_bound {
+                        self.context.OMSetRenderTargets(None, None);
+                    }
                 }
             }
             D3d11ZeroCopyInner::RingSlot { lease } => {
                 let slot = &lease.pool.slots[lease.slot_index];
+                self.bind_viewport_if_changed_locked(vp);
+                self.bind_vs_if_changed_locked(BoundVertexShader::Yuv);
+                self.bind_ps_if_changed_locked(BoundPixelShader::Yuv(ps_kind, false));
                 unsafe {
                     if needs_clear {
                         self.context
@@ -342,16 +490,6 @@ impl GpuYuvRenderer {
                     }
                     self.context
                         .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
-                    self.context.RSSetViewports(Some(&[vp]));
-                    self.context
-                        .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                    self.context.IASetInputLayout(None);
-                    self.context.VSSetShader(&self.vs, None);
-                    self.context.PSSetShader(&self.ps, None);
-                    self.context
-                        .PSSetConstantBuffers(0, Some(&[Some(self.color_cb.clone())]));
-                    self.context
-                        .PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
                     self.context.PSSetShaderResources(
                         0,
                         Some(&[Some(slot.y_srv.clone()), Some(slot.uv_srv.clone()), None]),
@@ -359,7 +497,9 @@ impl GpuYuvRenderer {
                     self.context.Draw(3, 0);
                     self.context
                         .PSSetShaderResources(0, Some(&[None, None, None]));
-                    self.context.OMSetRenderTargets(None, None);
+                    if !keep_rtv_bound {
+                        self.context.OMSetRenderTargets(None, None);
+                    }
                 }
             }
         }
@@ -404,7 +544,10 @@ impl GpuYuvRenderer {
         Ok(())
     }
 
-    fn update_color_cb_if_changed_locked(&self, uniform: [u8; 48]) -> Result<(), YtbError> {
+    fn update_color_cb_if_changed_locked(
+        &self,
+        uniform: [u8; D3D11_COLOR_PARAMS_SIZE],
+    ) -> Result<(), YtbError> {
         let mut last = self
             .last_uniform_bytes
             .lock()
@@ -423,7 +566,11 @@ impl GpuYuvRenderer {
                     Some(&mut mapped),
                 )
                 .map_err(|e| YtbError::Render(format!("ColorParams Map 失敗: {e}")))?;
-            std::ptr::copy_nonoverlapping(uniform.as_ptr(), mapped.pData as *mut u8, 48);
+            std::ptr::copy_nonoverlapping(
+                uniform.as_ptr(),
+                mapped.pData as *mut u8,
+                D3D11_COLOR_PARAMS_SIZE,
+            );
             self.context.Unmap(&self.color_cb, 0);
         }
         *last = Some(uniform);

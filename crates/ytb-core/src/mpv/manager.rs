@@ -18,7 +18,7 @@ use super::{
 };
 use crate::db::Db;
 use crate::model::{PlayerAction, PlayerEnded, PlayerState, QueueArmItem};
-use crate::ports::{emit_event, EventSink, MonitorProvider};
+use crate::ports::{emit_event, AppEvent, EventSink, MonitorProvider};
 use crate::util::lock;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -395,7 +395,7 @@ impl PlayerManager {
             }
             let payload =
                 crate::sponsor::segments_payload(player.instance_id(), &video_id, &segments);
-            emit_event(player.events().as_ref(), "sponsor://segments", &payload);
+            emit_event(player.events().as_ref(), AppEvent::SponsorSegments(payload));
         });
     }
 
@@ -686,11 +686,7 @@ impl PlayerManager {
         // 手動 close は emitter を先に止めるため player://ended が出ない。
         // 別ウィンドウ（チャットポップアップ等）がインスタンス消滅を検知できる
         // よう、クローズ専用のイベントをここで出す（FR-27、仕様決定 AT）
-        emit_event(
-            self.events.as_ref(),
-            "player://closed",
-            &serde_json::json!({ "instanceId": instance_id }),
-        );
+        emit_event(self.events.as_ref(), AppEvent::PlayerClosed { instance_id });
         let has_other = has_other_player_for_video(&lock(&self.players), &video_id, None);
         (self.on_video_end)(&video_id, true, false, has_other);
         Ok(())
@@ -751,18 +747,26 @@ impl PlayerManager {
                     tokio::pin!(dirty);
                     dirty.as_mut().enable();
 
-                    let snap = player.snapshot();
-                    let (emit, persist, resumed) =
-                        emitter_state.on_paused_check(&snap, Instant::now());
-                    if emit {
-                        emit_event(events.as_ref(), "player://state", &snap);
-                    }
-                    if persist {
-                        persist_snapshot_async(&db, &snap, player.terminal_completed()).await;
-                    }
-                    if resumed {
-                        ticker.reset();
-                        continue;
+                    if emitter_state.needs_snapshot_on_paused_check(player.state_gen()) {
+                        let (snap, snap_gen) = player.snapshot_with_gen();
+                        let (emit, persist, resumed) =
+                            emitter_state.on_paused_check(&snap, snap_gen, Instant::now());
+                        if emit {
+                            let ev = Arc::new(AppEvent::PlayerState(snap));
+                            events.emit(Arc::clone(&ev));
+                            if persist {
+                                if let AppEvent::PlayerState(ref s) = *ev {
+                                    persist_snapshot_async(&db, s, player.terminal_completed())
+                                        .await;
+                                }
+                            }
+                        } else if persist {
+                            persist_snapshot_async(&db, &snap, player.terminal_completed()).await;
+                        }
+                        if resumed {
+                            ticker.reset();
+                            continue;
+                        }
                     }
 
                     tokio::select! {
@@ -780,13 +784,24 @@ impl PlayerManager {
                 match wake {
                     EmitterWake::Tick => {
                         crate::util::perf::log_wakeup("spawn_emitter");
-                        let snap = player.snapshot();
-                        let (emit, persist) = emitter_state.on_active_tick(&snap, Instant::now());
-                        if emit {
-                            emit_event(events.as_ref(), "player://state", &snap);
-                        }
-                        if persist {
-                            persist_snapshot_async(&db, &snap, player.terminal_completed()).await;
+                        let now = Instant::now();
+                        if emitter_state.needs_snapshot_on_active_tick(player.state_gen(), now) {
+                            let (snap, snap_gen) = player.snapshot_with_gen();
+                            let (emit, persist) =
+                                emitter_state.on_active_tick(&snap, snap_gen, now);
+                            if emit {
+                                let ev = Arc::new(AppEvent::PlayerState(snap));
+                                events.emit(Arc::clone(&ev));
+                                if persist {
+                                    if let AppEvent::PlayerState(ref s) = *ev {
+                                        persist_snapshot_async(&db, s, player.terminal_completed())
+                                            .await;
+                                    }
+                                }
+                            } else if persist {
+                                persist_snapshot_async(&db, &snap, player.terminal_completed())
+                                    .await;
+                            }
                         }
                     }
                     EmitterWake::Dirty => {
@@ -837,12 +852,11 @@ impl PlayerManager {
                             let video_id = player.video_id();
                             emit_event(
                                 events.as_ref(),
-                                "player://restarted",
-                                &serde_json::json!({
-                                    "instanceId": player.instance_id(),
-                                    "videoId": video_id,
-                                    "attempt": attempt,
-                                }),
+                                AppEvent::PlayerRestarted {
+                                    instance_id: player.instance_id(),
+                                    video_id: video_id.clone(),
+                                    attempt: Some(attempt),
+                                },
                             );
                             match player.respawn().await {
                                 Ok(()) => {
@@ -955,7 +969,7 @@ impl PlayerManager {
                             error_kind,
                             error_detail,
                         };
-                        emit_event(events.as_ref(), "player://ended", &payload);
+                        emit_event(events.as_ref(), AppEvent::PlayerEnded(payload));
                         if !close_instance {
                             // 継続再生、または close_on_eof=off の eof 終端で
                             // インスタンスを残す。残す eof 経路では終端理由を
@@ -1002,9 +1016,13 @@ impl PlayerManager {
     }
 }
 
-/// `spawn_emitter` の再生中 / 一時停止中モード遷移と送出・保存判定（Phase 2A / Issue #239）。
+/// `spawn_emitter` の再生中 / 一時停止中モード遷移と送出・保存判定（Phase 2A / CORE-OPT-16）。
+///
+/// `MpvPlayer.state` の単調増加世代 `state_gen` を比較することで、未変更ティックの
+/// `PlayerState` 複製と全フィールド比較を省きつつ 5 秒定期保存と一時停止時即フラッシュを維持する。
 struct EmitterState {
-    last_sent: Option<PlayerState>,
+    last_sent_gen: Option<u64>,
+    last_sent_position: Option<(String, f64)>,
     last_persist: Instant,
     paused_mode: bool,
 }
@@ -1012,17 +1030,29 @@ struct EmitterState {
 impl EmitterState {
     fn new(now: Instant) -> Self {
         Self {
-            last_sent: None,
+            last_sent_gen: None,
+            last_sent_position: None,
             last_persist: now,
             paused_mode: false,
         }
     }
 
+    /// 再生中 300ms ティック時に `PlayerState` スナップショット取得が必要か判定する。
+    fn needs_snapshot_on_active_tick(&self, state_gen: u64, now: Instant) -> bool {
+        self.last_sent_gen != Some(state_gen)
+            || now.duration_since(self.last_persist) >= PERSIST_INTERVAL
+    }
+
+    /// 一時停止中の起床確認時に `PlayerState` スナップショット取得が必要か判定する。
+    fn needs_snapshot_on_paused_check(&self, state_gen: u64) -> bool {
+        self.last_sent_gen != Some(state_gen)
+    }
+
     /// 再生中 300ms ティック時の判定。`(emit, persist)` を返す。
     /// `pause == false` から `pause == true` へ遷移した直後は未保存位置を 1 回フラッシュし、
     /// 次周回から一時停止モード（300ms タイマー停止）へ入る。
-    fn on_active_tick(&mut self, snap: &PlayerState, now: Instant) -> (bool, bool) {
-        let emit = self.last_sent.as_ref() != Some(snap);
+    fn on_active_tick(&mut self, snap: &PlayerState, state_gen: u64, now: Instant) -> (bool, bool) {
+        let emit = self.last_sent_gen != Some(state_gen);
         let mut persist = false;
         if snap.pause {
             persist = true;
@@ -1033,24 +1063,34 @@ impl EmitterState {
             self.last_persist = now;
         }
         if emit {
-            self.last_sent = Some(snap.clone());
+            self.last_sent_gen = Some(state_gen);
+            self.last_sent_position = Some((snap.video_id.clone(), snap.position));
         }
         (emit, persist)
     }
 
     /// 一時停止中の `state_dirty` 起床時（または入室直後）の判定。
     /// `(emit, persist, resumed)` を返す。位置変化があるときのみ永続化する。
-    fn on_paused_check(&mut self, snap: &PlayerState, now: Instant) -> (bool, bool, bool) {
-        let position_changed = self.last_sent.as_ref().is_none_or(|prev| {
-            (prev.position - snap.position).abs() > f64::EPSILON || prev.video_id != snap.video_id
-        });
-        let emit = self.last_sent.as_ref() != Some(snap);
+    fn on_paused_check(
+        &mut self,
+        snap: &PlayerState,
+        state_gen: u64,
+        now: Instant,
+    ) -> (bool, bool, bool) {
+        let position_changed =
+            self.last_sent_position
+                .as_ref()
+                .is_none_or(|(prev_vid, prev_pos)| {
+                    (*prev_pos - snap.position).abs() > f64::EPSILON || prev_vid != &snap.video_id
+                });
+        let emit = self.last_sent_gen != Some(state_gen);
         let persist = emit && position_changed;
         if persist {
             self.last_persist = now;
         }
         if emit {
-            self.last_sent = Some(snap.clone());
+            self.last_sent_gen = Some(state_gen);
+            self.last_sent_position = Some((snap.video_id.clone(), snap.position));
         }
         let resumed = !snap.pause;
         if resumed {
@@ -1156,6 +1196,8 @@ fn has_other_player_for_video(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::has_other_video_by;
 
     fn has_other_video_id<'a>(
@@ -1205,7 +1247,7 @@ mod tests {
             media_title: "Test".to_string(),
             format: "best".to_string(),
             audio_device: "auto".to_string(),
-            sub_tracks: Vec::new(),
+            sub_tracks: Arc::from([]),
             sid: "auto".to_string(),
             is_live: false,
         };
@@ -1214,20 +1256,34 @@ mod tests {
         let mut st = EmitterState::new(t0);
 
         // 再生中ティック（PERSIST_INTERVAL 未満）: emit=true, persist=false, paused_mode=false
-        let (emit, persist) = st.on_active_tick(&make_snap(false, 10.0, 100.0), t0);
+        assert!(st.needs_snapshot_on_active_tick(1, t0));
+        let (emit, persist) = st.on_active_tick(&make_snap(false, 10.0, 100.0), 1, t0);
         assert!(emit);
         assert!(!persist);
         assert!(!st.paused_mode);
 
+        // 同一世代かつ PERSIST_INTERVAL 未満: スナップショット取得自体をスキップできる
+        let t0_5 = t0 + Duration::from_millis(300);
+        assert!(!st.needs_snapshot_on_active_tick(1, t0_5));
+
+        // 同一世代でも PERSIST_INTERVAL 経過時は 5 秒定期保存のためスナップショット取得・永続化
+        let t_persist = t0 + PERSIST_INTERVAL;
+        assert!(st.needs_snapshot_on_active_tick(1, t_persist));
+        let (emit, persist) = st.on_active_tick(&make_snap(false, 10.0, 100.0), 1, t_persist);
+        assert!(!emit);
+        assert!(persist);
+        assert!(!st.paused_mode);
+
         // pause == false -> true 遷移直後: PERSIST_INTERVAL 未満でも未保存位置を 1 回フラッシュし一時停止モードへ
-        let t1 = t0 + Duration::from_secs(1);
-        let (emit, persist) = st.on_active_tick(&make_snap(true, 11.0, 100.0), t1);
+        let t1 = t_persist + Duration::from_secs(1);
+        let (emit, persist) = st.on_active_tick(&make_snap(true, 11.0, 100.0), 2, t1);
         assert!(emit);
         assert!(persist);
         assert!(st.paused_mode);
 
         // 一時停止モード入室直後（状態変化なし）: 送出も保存もせず待機継続
-        let (emit, persist, resumed) = st.on_paused_check(&make_snap(true, 11.0, 100.0), t1);
+        assert!(!st.needs_snapshot_on_paused_check(2));
+        let (emit, persist, resumed) = st.on_paused_check(&make_snap(true, 11.0, 100.0), 2, t1);
         assert!(!emit);
         assert!(!persist);
         assert!(!resumed);
@@ -1235,7 +1291,8 @@ mod tests {
 
         // 一時停止中の音量変更（位置変化なし）: 1 回だけ送出し、位置保存は行わない
         let t2 = t1 + PERSIST_INTERVAL + Duration::from_secs(10);
-        let (emit, persist, resumed) = st.on_paused_check(&make_snap(true, 11.0, 50.0), t2);
+        assert!(st.needs_snapshot_on_paused_check(3));
+        let (emit, persist, resumed) = st.on_paused_check(&make_snap(true, 11.0, 50.0), 3, t2);
         assert!(emit);
         assert!(!persist);
         assert!(!resumed);
@@ -1243,7 +1300,7 @@ mod tests {
 
         // 一時停止中のシーク（位置変化あり）: 1 回だけ送出し、位置を保存して待機へ戻る
         let t3 = t2 + Duration::from_secs(1);
-        let (emit, persist, resumed) = st.on_paused_check(&make_snap(true, 42.0, 50.0), t3);
+        let (emit, persist, resumed) = st.on_paused_check(&make_snap(true, 42.0, 50.0), 4, t3);
         assert!(emit);
         assert!(persist);
         assert!(!resumed);
@@ -1251,7 +1308,7 @@ mod tests {
 
         // 再生再開（pause == false）: 1 回送出し、一時停止モードを解除して 300ms タイマーへ戻る
         let t4 = t3 + Duration::from_secs(1);
-        let (emit, persist, resumed) = st.on_paused_check(&make_snap(false, 42.0, 50.0), t4);
+        let (emit, persist, resumed) = st.on_paused_check(&make_snap(false, 42.0, 50.0), 5, t4);
         assert!(emit);
         assert!(!persist);
         assert!(resumed);
@@ -1292,7 +1349,7 @@ mod tests {
             media_title: "EOF Video".to_string(),
             format: "best".to_string(),
             audio_device: "auto".to_string(),
-            sub_tracks: Vec::new(),
+            sub_tracks: Arc::from([]),
             sid: "auto".to_string(),
             is_live: false,
         };
@@ -1306,7 +1363,7 @@ mod tests {
         // 2. 直後の 300ms ティックで pause=true による一時停止フラッシュが発火
         let t0 = Instant::now();
         let mut st = EmitterState::new(t0);
-        let (_emit, persist) = st.on_active_tick(&snap_eof, t0 + Duration::from_millis(300));
+        let (_emit, persist) = st.on_active_tick(&snap_eof, 1, t0 + Duration::from_millis(300));
         assert!(persist);
         assert!(st.paused_mode);
         persist_snapshot(&db, &snap_eof, terminal.completed());
@@ -1443,7 +1500,7 @@ mod tests {
             media_title: "https://www.youtube.com/watch?v=vid_async_01".to_string(),
             format: "best".to_string(),
             audio_device: "auto".to_string(),
-            sub_tracks: Vec::new(),
+            sub_tracks: Arc::from([]),
             sid: "no".to_string(),
             is_live: false,
         };

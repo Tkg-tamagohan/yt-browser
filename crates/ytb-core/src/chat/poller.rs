@@ -10,7 +10,7 @@ use crate::filter::NgMatcher;
 use crate::innertube::InnerTube;
 use crate::model::{ChatEvent, ChatKind, ChatReset, ChatStatus};
 use crate::mpv::PlayerManager;
-use crate::ports::{emit_event, EventSink, PopupWindowPort};
+use crate::ports::{emit_event, AppEvent, EventSink, PopupWindowPort};
 use crate::util::lock;
 
 use super::normalize::{commit_pending, normalize_all};
@@ -200,12 +200,11 @@ impl ChatPoller {
     fn status(&self, video_id: Option<&str>, level: &str, message: &str) {
         emit_event(
             self.events.as_ref(),
-            "chat://status",
-            &ChatStatus {
+            AppEvent::ChatStatus(ChatStatus {
                 video_id: video_id.map(|v| v.to_string()),
                 level: level.to_string(),
                 message: message.to_string(),
-            },
+            }),
         );
     }
 
@@ -291,7 +290,7 @@ impl ChatPoller {
                         .unwrap_or_default();
                     if !events.is_empty() {
                         commit_pending(&mut seen, &mut order, &mut pending);
-                        emit_event(self.events.as_ref(), "chat://message", &events);
+                        emit_event(self.events.as_ref(), AppEvent::ChatMessage(events));
                     } else {
                         pending.clear();
                     }
@@ -565,10 +564,9 @@ impl ChatPoller {
                 // （シーク先より未来の発言が残り続けないよう）
                 emit_event(
                     self.events.as_ref(),
-                    "chat://reset",
-                    &ChatReset {
+                    AppEvent::ChatReset(ChatReset {
                         video_id: video_id.to_string(),
-                    },
+                    }),
                 );
             }
             // 再生位置までの未送出分を流す。前方への大きな追い越し
@@ -596,7 +594,7 @@ impl ChatPoller {
                     .map(|(_, e)| with_gen(e, gen))
                     .collect();
                 if !batch.is_empty() {
-                    emit_event(self.events.as_ref(), "chat://message", &batch);
+                    emit_event(self.events.as_ref(), AppEvent::ChatMessage(batch));
                 }
                 emit_idx = target;
             }
@@ -975,15 +973,11 @@ mod tests {
     }
 
     impl crate::ports::EventSink for CaptureEventSink {
-        fn emit_json(&self, event: &str, payload: serde_json::Value) {
-            if event == "chat://message" {
-                if let Some(arr) = payload.as_array() {
-                    let mut g = super::lock(&self.chat_ids);
-                    for item in arr {
-                        if let Some(id) = item.get("itemId").and_then(|v| v.as_str()) {
-                            g.push(id.to_string());
-                        }
-                    }
+        fn emit(&self, event: std::sync::Arc<crate::ports::AppEvent>) {
+            if let crate::ports::AppEvent::ChatMessage(items) = event.as_ref() {
+                let mut g = super::lock(&self.chat_ids);
+                for item in items {
+                    g.push(item.item_id.clone());
                 }
             }
         }

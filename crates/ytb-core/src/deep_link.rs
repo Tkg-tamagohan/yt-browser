@@ -24,20 +24,12 @@ use std::sync::{
     Mutex,
 };
 
-use serde::{Deserialize, Serialize};
 use url::Url;
 
+pub use crate::model::OpenUrlItem;
 use crate::model::{is_video_id, parse_time_value};
-use crate::ports::{emit_event, EventSink};
+use crate::ports::{emit_event, AppEvent, EventSink};
 use crate::util::lock;
-
-/// フロントへ届ける 1 配送。`seq` はプロセス内で単調増加する配送識別子で、
-/// 初期ドレインとイベントで同じ配送が二度届いたときの重複除去に使う。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OpenUrlItem {
-    pub seq: u64,
-    pub url: String,
-}
 
 /// `yt-browser:` スキーム URL から解決した実行対象。
 #[derive(Clone, Debug, PartialEq)]
@@ -317,10 +309,9 @@ pub fn handle_open_url(pending: &PendingOpenUrls, events: &dyn EventSink, url: &
             inner.items.push(item.clone());
         }
     }
-    // WebView2 がサスペンド中だと app://open_url の JS ハンドラが実行されないため
-    // 先にホストの復帰を行ってからイベントを送出する（Phase 3C / Issue #243）
+    // ホストの復帰を行ってから型付きイベントを送出する（Phase 3C / Issue #243、CORE-OPT-10）
     events.wake_host();
-    emit_event(events, "app://open_url", &item);
+    emit_event(events, AppEvent::OpenUrl(item));
 }
 
 /// argv 内のスキーム URL をすべて処理する（single-instance コールバック用）。

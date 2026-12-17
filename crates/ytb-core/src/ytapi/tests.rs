@@ -2161,3 +2161,341 @@ async fn empty_or_non_json_403_does_not_trip_quota_and_oversized_body_is_rejecte
         "unexpected describe_test_error: {msg}"
     );
 }
+
+/// CORE-OPT-07: Data API v3 の全 5 エンドポイント（`/videos`, `/channels`, `/playlists`,
+/// `/playlistItems`, `/search`）が `fields=` と `prettyPrint=false` を送信し、
+/// 1) `/videos` は `liveStreamingDetails` をサブ展開せずオブジェクト丸ごと要求すること、
+/// 2) `/playlists` は `fields=items(snippet/title)` を送信すること、
+/// 3) `test_connection` は `prettyPrint=false` も `fields=` も付与せず既存契約を維持すること、
+/// 4) 秘密情報保護（`X-Goog-Api-Key` ヘッダのみ・`?key=` なし）を維持することを検証する。
+#[tokio::test]
+async fn data_api_endpoints_send_fields_and_pretty_print_false_while_test_connection_unchanged() {
+    let (base, recorded) = spawn_mock_server(vec![
+        // 0: videos_list
+        MockReply {
+            status: 200,
+            body: r#"{"items":[{"id":"dQw4w9WgXcQ","snippet":{"title":"ok"},"liveStreamingDetails":{}}]}"#.to_string(),
+            delay: Duration::ZERO,
+        },
+        // 1: resolve_channel_handle
+        MockReply {
+            status: 200,
+            body: r#"{"items":[{"id":"UC0123456789abcdef012345"}]}"#.to_string(),
+            delay: Duration::ZERO,
+        },
+        // 2: playlist_items -> /playlists
+        MockReply {
+            status: 200,
+            body: r#"{"items":[{"snippet":{"title":"My List"}}]}"#.to_string(),
+            delay: Duration::ZERO,
+        },
+        // 3: playlist_items -> /playlistItems
+        MockReply {
+            status: 200,
+            body: r#"{"items":[]}"#.to_string(),
+            delay: Duration::ZERO,
+        },
+        // 4: search_videos -> /search
+        MockReply {
+            status: 200,
+            body: r#"{"items":[]}"#.to_string(),
+            delay: Duration::ZERO,
+        },
+        // 5: test_connection (DB-YA-07)
+        MockReply {
+            status: 200,
+            body: r#"{"items":[{"id":"dQw4w9WgXcQ"}]}"#.to_string(),
+            delay: Duration::ZERO,
+        },
+    ])
+    .await;
+
+    let key = "AIzaSyCORE_OPT_07_FIELDS";
+    let api = YtApi::with_test_base_url(Some(key.to_string()), base);
+
+    let vids = api.videos_list(&["dQw4w9WgXcQ"]).await.unwrap();
+    // 空オブジェクト liveStreamingDetails: {} で has_details が true になること
+    assert!(vids["dQw4w9WgXcQ"].meta.broadcast.has_details);
+    assert_eq!(vids["dQw4w9WgXcQ"].meta.broadcast.is_live_now, Some(false));
+
+    let ch = api.resolve_channel_handle("@demo").await.unwrap();
+    assert_eq!(ch.as_deref(), Some("UC0123456789abcdef012345"));
+
+    let pl = api.playlist_items("PLopt07", true).await.unwrap();
+    assert_eq!(pl.title.as_deref(), Some("My List"));
+
+    let search = api.search_videos("rust", 1, |_| false).await.unwrap();
+    assert!(search.items.is_empty());
+
+    let conn = api.test_connection(None).await;
+    assert!(conn.ok);
+
+    let reqs = recorded.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 6);
+
+    // 共通: 全 6 リクエストで ?key= 非使用 & X-Goog-Api-Key ヘッダ送信
+    for req in &reqs {
+        assert!(!req.request_line.contains("key="), "{}", req.request_line);
+        assert!(
+            req.headers_lower
+                .contains(&format!("x-goog-api-key: {key}").to_ascii_lowercase()),
+            "missing header in {:?}",
+            req.request_line
+        );
+    }
+
+    // 0: /videos
+    assert!(reqs[0].request_line.starts_with("GET /videos?"));
+    assert!(reqs[0].request_line.contains("fields="));
+    assert!(reqs[0].request_line.contains("prettyPrint=false"));
+    assert!(
+        reqs[0].request_line.contains("liveStreamingDetails%2C")
+            || reqs[0].request_line.contains("liveStreamingDetails,"),
+        "liveStreamingDetails must be requested as a whole object: {}",
+        reqs[0].request_line
+    );
+    assert!(
+        !reqs[0].request_line.contains("liveStreamingDetails%28")
+            && !reqs[0].request_line.contains("liveStreamingDetails(")
+            && !reqs[0].request_line.contains("liveStreamingDetails%2F")
+            && !reqs[0].request_line.contains("liveStreamingDetails/"),
+        "liveStreamingDetails must not be sub-expanded: {}",
+        reqs[0].request_line
+    );
+
+    // 1: /channels
+    assert!(reqs[1].request_line.starts_with("GET /channels?"));
+    assert!(reqs[1].request_line.contains("fields=items%28id%29"));
+    assert!(reqs[1].request_line.contains("prettyPrint=false"));
+
+    // 2: /playlists
+    assert!(reqs[2].request_line.starts_with("GET /playlists?"));
+    assert!(
+        reqs[2]
+            .request_line
+            .contains("fields=items%28snippet%2Ftitle%29"),
+        "expected fields=items(snippet/title): {}",
+        reqs[2].request_line
+    );
+    assert!(reqs[2].request_line.contains("prettyPrint=false"));
+
+    // 3: /playlistItems
+    assert!(reqs[3].request_line.starts_with("GET /playlistItems?"));
+    assert!(reqs[3].request_line.contains("fields="));
+    assert!(reqs[3].request_line.contains("prettyPrint=false"));
+
+    // 4: /search
+    assert!(reqs[4].request_line.starts_with("GET /search?"));
+    assert!(reqs[4].request_line.contains("fields="));
+    assert!(reqs[4].request_line.contains("prettyPrint=false"));
+
+    // 5: test_connection (DB-YA-07 契約無変更)
+    assert!(
+        reqs[5]
+            .request_line
+            .starts_with("GET /videos?part=id&id=dQw4w9WgXcQ "),
+        "DB-YA-07 contract must stay unchanged: {}",
+        reqs[5].request_line
+    );
+    assert!(!reqs[5].request_line.contains("prettyPrint"));
+    assert!(!reqs[5].request_line.contains("fields="));
+}
+
+/// CORE-OPT-07: Data API v3 の寛容型付き `Deserialize` が、単一フィールドの不正型混入や
+/// 非オブジェクト配列要素があってもバッチ全体を失敗させず、不正フィールドを `None`/既定値へ倒して
+/// 正常項目をそのまま返すこと（および JSON 構文不正は `YtApiError::Json` のままであること）を検証する。
+#[tokio::test]
+async fn data_api_lossy_deserialize_tolerates_mismatched_field_types_across_batch() {
+    let (base, _) = spawn_mock_server(vec![
+        // 0: videos_list（型揺れ混入＋空 liveStreamingDetails＋非オブジェクト liveStreamingDetails＋配列内異物＋正常項目）
+        MockReply {
+            status: 200,
+            body: r#"{
+                "items": [
+                    "stray_string",
+                    123,
+                    null,
+                    ["nested"],
+                    {
+                        "id": "vidBad00001",
+                        "snippet": {
+                            "title": 999,
+                            "channelId": ["UCnotstr"],
+                            "channelTitle": {"bad": true},
+                            "description": 42,
+                            "publishedAt": true,
+                            "liveBroadcastContent": 1,
+                            "thumbnails": "not_an_object"
+                        },
+                        "contentDetails": { "duration": 600 },
+                        "statistics": { "viewCount": {"bad": 1} },
+                        "liveStreamingDetails": {
+                            "actualStartTime": 12345,
+                            "actualEndTime": ["bad"],
+                            "scheduledStartTime": true
+                        }
+                    },
+                    {
+                        "id": "vidLiveEmpty",
+                        "snippet": { "title": "Empty Details", "liveBroadcastContent": "none" },
+                        "liveStreamingDetails": {}
+                    },
+                    {
+                        "id": "vidBadDetail",
+                        "snippet": { "title": "Non-Object Details" },
+                        "liveStreamingDetails": ["not_an_object"]
+                    },
+                    {
+                        "id": 98765,
+                        "snippet": { "title": "Non-String Id" }
+                    },
+                    {
+                        "id": "vidGood0001",
+                        "snippet": {
+                            "title": "Healthy Video",
+                            "channelId": "UC0123456789abcdef012345",
+                            "channelTitle": "Good CH",
+                            "description": "hello",
+                            "publishedAt": "2026-11-27T10:00:00Z",
+                            "thumbnails": {
+                                "maxres": { "url": 123 },
+                                "high": { "url": "https://i.ytimg.com/vi/vidGood0001/hqdefault.jpg" }
+                            }
+                        },
+                        "contentDetails": { "duration": "PT5M" },
+                        "statistics": { "viewCount": "1234" }
+                    }
+                ]
+            }"#
+            .to_string(),
+            delay: Duration::ZERO,
+        },
+        // 1: resolve_channel_handle（items 内に非文字列 id）
+        MockReply {
+            status: 200,
+            body: r#"{"items":[{"id":12345}]}"#.to_string(),
+            delay: Duration::ZERO,
+        },
+        // 2: playlist_items -> /playlists（title が数値でも NotFound にせず None へ倒す）
+        MockReply {
+            status: 200,
+            body: r#"{"items":[{"snippet":{"title":12345}}]}"#.to_string(),
+            delay: Duration::ZERO,
+        },
+        // 3: playlist_items -> /playlistItems（不正型混入＋正常項目＋不正型 nextPageToken）
+        MockReply {
+            status: 200,
+            body: r#"{
+                "nextPageToken": 999,
+                "items": [
+                    "stray",
+                    {
+                        "status": { "privacyStatus": "public" },
+                        "snippet": {
+                            "title": 404,
+                            "videoOwnerChannelId": 123,
+                            "videoOwnerChannelTitle": ["bad"],
+                            "resourceId": { "videoId": "dQw4w9WgXcQ" },
+                            "thumbnails": 123
+                        },
+                        "contentDetails": { "videoPublishedAt": false }
+                    },
+                    {
+                        "status": { "privacyStatus": 1 },
+                        "snippet": { "resourceId": { "videoId": "jNQXAC9IVRw" } }
+                    }
+                ]
+            }"#
+            .to_string(),
+            delay: Duration::ZERO,
+        },
+        // 4: search_videos -> /search（不正型 id 混入＋正常 id）
+        MockReply {
+            status: 200,
+            body: r#"{
+                "nextPageToken": false,
+                "items": [
+                    "bad",
+                    { "id": "not_an_object" },
+                    { "id": { "videoId": 12345 } },
+                    { "id": { "videoId": "dQw4w9WgXcQ" } }
+                ]
+            }"#
+            .to_string(),
+            delay: Duration::ZERO,
+        },
+        // 5: search_videos -> /videos 補完
+        MockReply {
+            status: 200,
+            body: r#"{"items":[{"id":"dQw4w9WgXcQ","snippet":{"title":"Found"}}]}"#.to_string(),
+            delay: Duration::ZERO,
+        },
+        // 6: JSON 構文エラーは依然として YtApiError::Json を返す
+        MockReply {
+            status: 200,
+            body: "{broken json".to_string(),
+            delay: Duration::ZERO,
+        },
+    ])
+    .await;
+
+    let api = YtApi::with_test_base_url(Some("AIzaSyLOSSY_TEST".to_string()), base);
+
+    // 0: videos_list
+    let map = api
+        .videos_list(&["vidBad00001", "vidLiveEmpty", "vidBadDetail", "vidGood0001"])
+        .await
+        .unwrap();
+    assert_eq!(map.len(), 4);
+
+    let bad = &map["vidBad00001"];
+    assert_eq!(bad.video_ref.title, "");
+    assert_eq!(bad.video_ref.channel_id, None);
+    assert_eq!(bad.video_ref.channel_title, None);
+    assert_eq!(bad.meta.description, "");
+    assert_eq!(bad.meta.published_at, None);
+    assert_eq!(bad.duration_sec, None);
+    assert_eq!(bad.view_count, None);
+    assert!(bad.meta.broadcast.has_details);
+    assert_eq!(bad.meta.broadcast.start_ms, None);
+    assert_eq!(bad.meta.broadcast.end_ms, None);
+    assert_eq!(bad.meta.broadcast.scheduled_start_ms, None);
+    assert_eq!(
+        bad.video_ref.thumbnail_url.as_deref(),
+        Some("https://i.ytimg.com/vi/vidBad00001/hqdefault.jpg")
+    );
+
+    assert!(map["vidLiveEmpty"].meta.broadcast.has_details);
+    assert!(!map["vidBadDetail"].meta.broadcast.has_details);
+
+    let good = &map["vidGood0001"];
+    assert_eq!(good.video_ref.title, "Healthy Video");
+    assert_eq!(good.duration_sec, Some(300));
+    assert_eq!(good.view_count, Some(1234));
+    assert_eq!(
+        good.video_ref.thumbnail_url.as_deref(),
+        Some("https://i.ytimg.com/vi/vidGood0001/hqdefault.jpg")
+    );
+
+    // 1: resolve_channel_handle
+    assert_eq!(api.resolve_channel_handle("@bad").await.unwrap(), None);
+
+    // 2 & 3: playlist_items
+    let pl = api.playlist_items("PLlossy01", true).await.unwrap();
+    assert_eq!(pl.title, None);
+    assert_eq!(pl.items.len(), 1);
+    assert_eq!(pl.items[0].video_ref.video_id, "dQw4w9WgXcQ");
+    assert_eq!(pl.items[0].video_ref.title, "");
+    assert_eq!(pl.items[0].video_ref.channel_id, None);
+    assert_eq!(pl.items[0].published_at, None);
+
+    // 4 & 5: search_videos
+    let search = api.search_videos("lossy", 1, |_| false).await.unwrap();
+    assert_eq!(search.items.len(), 1);
+    assert_eq!(search.items[0].video_id, "dQw4w9WgXcQ");
+    assert!(!search.has_more);
+
+    // 6: JSON 構文不正は YtApiError::Json のまま
+    let err = api.videos_list(&["dQw4w9WgXcQ"]).await.unwrap_err();
+    assert!(matches!(err, YtApiError::Json(_)));
+}

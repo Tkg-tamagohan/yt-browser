@@ -622,8 +622,13 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
     let bright_frame_id = 101_u64;
     let mut async_exact = None;
     for _ in 0..20 {
-        let m =
-            renderer.measure_gpu_peak_nits_async(&gpu_p010_ring, &hdr_meta, bright_frame_id, gen0);
+        let m = renderer.measure_gpu_peak_nits_async(
+            &gpu_p010_ring,
+            &hdr_meta,
+            bright_frame_id,
+            gen0,
+            true,
+        );
         if m.exact_for_frame.is_some() {
             async_exact = m.exact_for_frame;
             break;
@@ -682,7 +687,7 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
     // display_peak_nits（連続再生用 1 フレーム遅延近似）に返っても exact_for_frame には入らないこと。
     let dim_frame_id = 102_u64;
     let first_dim =
-        renderer.measure_gpu_peak_nits_async(&gpu_p010_dim, &hdr_meta, dim_frame_id, gen0);
+        renderer.measure_gpu_peak_nits_async(&gpu_p010_dim, &hdr_meta, dim_frame_id, gen0, true);
     assert_eq!(
         first_dim.exact_for_frame, None,
         "別フレームの完了済みピーク値が新フレームの exact_for_frame に混入しないこと"
@@ -696,7 +701,13 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
     // 同じ dim フレームを再描画し続けると、自身の計測完了時に exact_for_frame が dim (< 1.0 nits) で確定すること。
     let mut dim_exact = None;
     for _ in 0..20 {
-        let m = renderer.measure_gpu_peak_nits_async(&gpu_p010_dim, &hdr_meta, dim_frame_id, gen0);
+        let m = renderer.measure_gpu_peak_nits_async(
+            &gpu_p010_dim,
+            &hdr_meta,
+            dim_frame_id,
+            gen0,
+            true,
+        );
         if m.exact_for_frame.is_some() {
             dim_exact = m.exact_for_frame;
             break;
@@ -714,7 +725,7 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
     // の双方に旧世代値が持ち越されず、後続再描画で新世代の dim 値が exact_for_frame として回収されること。
     let mut bright_again = None;
     for _ in 0..20 {
-        let m = renderer.measure_gpu_peak_nits_async(&gpu_p010_ring, &hdr_meta, 103, gen0);
+        let m = renderer.measure_gpu_peak_nits_async(&gpu_p010_ring, &hdr_meta, 103, gen0, true);
         if m.exact_for_frame.is_some() {
             bright_again = m.exact_for_frame;
             break;
@@ -724,7 +735,8 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
     assert!(bright_again.is_some_and(|n| n > 100.0));
 
     let gen1 = (1_u64, 2_u64, 0_u64);
-    let after_seek = renderer.measure_gpu_peak_nits_async(&gpu_p010_dim, &hdr_meta, 201, gen1);
+    let after_seek =
+        renderer.measure_gpu_peak_nits_async(&gpu_p010_dim, &hdr_meta, 201, gen1, true);
     assert_eq!(
         after_seek.exact_for_frame, None,
         "シーク直後の初回描画で旧世代値が exact_for_frame に入らないこと"
@@ -735,7 +747,7 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
     );
     let mut after_seek_exact = None;
     for _ in 0..20 {
-        let m = renderer.measure_gpu_peak_nits_async(&gpu_p010_dim, &hdr_meta, 201, gen1);
+        let m = renderer.measure_gpu_peak_nits_async(&gpu_p010_dim, &hdr_meta, 201, gen1, true);
         if m.exact_for_frame.is_some() {
             after_seek_exact = m.exact_for_frame;
             break;
@@ -754,7 +766,7 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
     // 再遷移初回描画の display_peak_nits に旧 HDR 区間の高輝度値が復活しないこと。
     let mut pq_again = None;
     for _ in 0..20 {
-        let m = renderer.measure_gpu_peak_nits_async(&gpu_p010_ring, &hdr_meta, 301, gen1);
+        let m = renderer.measure_gpu_peak_nits_async(&gpu_p010_ring, &hdr_meta, 301, gen1, true);
         if m.exact_for_frame.is_some() {
             pq_again = m.exact_for_frame;
             break;
@@ -769,14 +781,15 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
         ..VideoColorMetadata::default()
     };
     let gen1_sdr = (1_u64, 2_u64, 1_u64);
-    let sdr_res = renderer.measure_gpu_peak_nits_async(&gpu_p010_dim, &sdr_meta, 302, gen1_sdr);
+    let sdr_res =
+        renderer.measure_gpu_peak_nits_async(&gpu_p010_dim, &sdr_meta, 302, gen1_sdr, true);
     assert_eq!(sdr_res.exact_for_frame, None);
     assert_eq!(sdr_res.display_peak_nits, None);
 
     // 最小化中に SDR を通過した場合も含め、transfer_epoch が進んだ再 HDR 区間の初回は None となること
     let gen1_pq2 = (1_u64, 2_u64, 2_u64);
     let after_sdr_to_pq =
-        renderer.measure_gpu_peak_nits_async(&gpu_p010_dim, &hdr_meta, 303, gen1_pq2);
+        renderer.measure_gpu_peak_nits_async(&gpu_p010_dim, &hdr_meta, 303, gen1_pq2, true);
     assert_eq!(after_sdr_to_pq.exact_for_frame, None);
     assert_eq!(
         after_sdr_to_pq.display_peak_nits, None,
@@ -786,7 +799,8 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
     // PQ -> HLG 直接切替でも旧 PQ 区間の高輝度値が復活しないこと
     let mut pq2_bright = None;
     for _ in 0..20 {
-        let m = renderer.measure_gpu_peak_nits_async(&gpu_p010_ring, &hdr_meta, 304, gen1_pq2);
+        let m =
+            renderer.measure_gpu_peak_nits_async(&gpu_p010_ring, &hdr_meta, 304, gen1_pq2, true);
         if m.exact_for_frame.is_some() {
             pq2_bright = m.exact_for_frame;
             break;
@@ -801,12 +815,217 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
     };
     let gen1_hlg = (1_u64, 2_u64, 3_u64);
     let after_pq_to_hlg =
-        renderer.measure_gpu_peak_nits_async(&gpu_p010_dim, &hlg_meta, 305, gen1_hlg);
+        renderer.measure_gpu_peak_nits_async(&gpu_p010_dim, &hlg_meta, 305, gen1_hlg, true);
     assert_eq!(after_pq_to_hlg.exact_for_frame, None);
     assert_eq!(
         after_pq_to_hlg.display_peak_nits, None,
         "PQ->HLG 切替直後に旧 PQ 区間の display_peak_nits が復活しないこと"
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn w2b_2_cs_peak_tree_reduction_matches_cpu_reference_bit_exact() {
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE, D3D11_MAPPED_SUBRESOURCE,
+        D3D11_MAP_WRITE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_P010, DXGI_SAMPLE_DESC};
+    use ytb_player::hdr::{
+        hlg_inverse_oetf, normalized_luma, pq_eotf_nits, HdrTransfer, VideoColorMetadata,
+        VideoColorRange, YuvColorSpace,
+    };
+    use ytb_player::model::Yuv420Frame;
+    use ytb_player::render::{D3d11ZeroCopyFrame, D3d11ZeroCopyRing, GpuYuvRenderer};
+
+    let renderer = match GpuYuvRenderer::new_headless() {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("D3D11 デバイス作成不可のためスキップ: {err}");
+            return;
+        }
+    };
+    let shared_ctx = renderer.shared_device_context();
+    if !supports_planar_format(shared_ctx.device(), DXGI_FORMAT_P010) {
+        eprintln!("P010 SRV 未対応環境のためスキップ");
+        return;
+    }
+
+    // 16x16 スレッドグループ × 4x4 ストライド = 64x64 単位に対し、端数グループ（範囲外スレッド）が
+    // 必ず発生する非 64 倍数寸法（可視 140x100、テクスチャ 192x128）で検証する。
+    let tex_w = 192_u32;
+    let tex_h = 128_u32;
+    let vis_w = 140_u32;
+    let vis_h = 100_u32;
+    let p010_desc = D3D11_TEXTURE2D_DESC {
+        Width: tex_w,
+        Height: tex_h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_P010,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let staging_desc = D3D11_TEXTURE2D_DESC {
+        Usage: D3D11_USAGE_STAGING,
+        BindFlags: 0,
+        CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+        ..p010_desc
+    };
+    let mut p010_tex = None;
+    let mut staging_tex = None;
+    unsafe {
+        shared_ctx
+            .device()
+            .CreateTexture2D(&p010_desc, None, Some(&mut p010_tex))
+            .unwrap();
+        shared_ctx
+            .device()
+            .CreateTexture2D(&staging_desc, None, Some(&mut staging_tex))
+            .unwrap();
+    }
+    let p010_tex = p010_tex.unwrap();
+    let staging_tex = staging_tex.unwrap();
+
+    // 各リダクション段 (s=128..1) と端数グループ境界を網羅するピーク座標ケース。
+    // (peak_x, peak_y, peak_10bit_code, transfer)
+    let cases = [
+        (0_u32, 0_u32, 620_u16, HdrTransfer::Pq), // gidx = 0 (先頭レーン)
+        (60, 28, 710, HdrTransfer::Pq),           // gidx = 127 (s=128 左半末尾)
+        (0, 32, 745, HdrTransfer::Pq),            // gidx = 128 (s=128 右半先頭)
+        (60, 60, 815, HdrTransfer::Pq),           // gidx = 255 (グループ最終スレッド)
+        (136, 96, 890, HdrTransfer::Pq),          // 端数グループの最終有効サンプル
+        (136, 96, 840, HdrTransfer::Hlg),         // HLG + 端数グループ最終有効サンプル
+        (4, 4, 64, HdrTransfer::Pq), // 最小黒レベル (可視内均一、範囲外パディングに高輝度配置)
+    ];
+
+    let mut ring = D3d11ZeroCopyRing::new(shared_ctx.clone());
+    let cancel = AtomicBool::new(false);
+
+    for &(peak_x, peak_y, peak_10bit, transfer) in &cases {
+        let mut y_plane = vec![64_u16 << 6; (tex_w * tex_h) as usize];
+        // 可視領域内へ決定的なグラデーション背景を敷き、指定座標のみ最大値を置く。
+        for y in 0..vis_h {
+            for x in 0..vis_w {
+                let bg_10bit = 64_u16 + (((x * 7 + y * 13) % 120) as u16);
+                let code = bg_10bit.min(peak_10bit);
+                y_plane[(y * tex_w + x) as usize] = code << 6;
+            }
+        }
+        // 範囲外パディング領域には極大輝度を置き、範囲外スレッドの 0u 初期化が機能することを検証する。
+        for y in 0..tex_h {
+            for x in 0..tex_w {
+                if x >= vis_w || y >= vis_h {
+                    y_plane[(y * tex_w + x) as usize] = 1020_u16 << 6;
+                }
+            }
+        }
+        y_plane[(peak_y * tex_w + peak_x) as usize] = peak_10bit << 6;
+
+        unsafe {
+            let _lock = shared_ctx.device_lock().lock();
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            shared_ctx
+                .context()
+                .Map(&staging_tex, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))
+                .unwrap();
+            let pitch = mapped.RowPitch as usize;
+            let base = mapped.pData as *mut u8;
+            for y in 0..tex_h as usize {
+                let row =
+                    std::slice::from_raw_parts_mut(base.add(y * pitch) as *mut u16, tex_w as usize);
+                row.copy_from_slice(&y_plane[y * tex_w as usize..(y + 1) * tex_w as usize]);
+            }
+            let uv_base = base.add(tex_h as usize * pitch);
+            for cy in 0..(tex_h as usize / 2) {
+                let row = std::slice::from_raw_parts_mut(
+                    uv_base.add(cy * pitch) as *mut u16,
+                    tex_w as usize,
+                );
+                row.fill(512_u16 << 6);
+            }
+            shared_ctx.context().Unmap(&staging_tex, 0);
+            shared_ctx.context().CopySubresourceRegion(
+                &p010_tex,
+                0,
+                0,
+                0,
+                0,
+                &staging_tex,
+                0,
+                None,
+            );
+        }
+
+        let meta = VideoColorMetadata {
+            color_space: YuvColorSpace::Bt2020,
+            range: VideoColorRange::Limited,
+            transfer,
+            bt2020_primaries: true,
+            ..VideoColorMetadata::default()
+        };
+
+        // DirectArraySlice (cs_peak_array_main)
+        let srvs = shared_ctx
+            .create_direct_array_srvs(&p010_tex, 0, true)
+            .unwrap();
+        let direct = Arc::new(D3d11ZeroCopyFrame::from_direct_array_slice(
+            &p010_tex,
+            srvs,
+            true,
+            Arc::new(()),
+        ));
+        let gpu_direct = Yuv420Frame::new_gpu(vis_w, vis_h, 10, 1, 1, true, direct);
+
+        // CPU 参照実装（cs_peak と同一の 4x4 ストライド・R16_UNORM・量子化・EOTF）
+        let sample_scale = gpu_direct.sample_scale();
+        let mut cpu_max_quantized = 0_u32;
+        for y in (0..vis_h).step_by(4) {
+            for x in (0..vis_w).step_by(4) {
+                let raw = y_plane[(y * tex_w + x) as usize];
+                let luma = (f32::from(raw) / 65535.0_f32) * sample_scale;
+                let q = (luma.clamp(0.0, 1.0) * 65535.0_f32 + 0.5_f32) as u32;
+                cpu_max_quantized = cpu_max_quantized.max(q);
+            }
+        }
+        let cpu_norm = (f64::from(cpu_max_quantized) / 65535.0).clamp(0.0, 1.0);
+        let cpu_encoded = normalized_luma(cpu_norm, meta.range, 10);
+        let cpu_expected = match transfer {
+            HdrTransfer::Pq => pq_eotf_nits(cpu_encoded),
+            HdrTransfer::Hlg => hlg_inverse_oetf(cpu_encoded) * 1000.0,
+            HdrTransfer::Sdr => unreachable!(),
+        };
+
+        let gpu_direct_peak = renderer
+            .measure_gpu_peak_nits(&gpu_direct, &meta)
+            .expect("cs_peak_array_main の計測結果が得られること");
+        assert_eq!(
+            gpu_direct_peak.to_bits(),
+            cpu_expected.to_bits(),
+            "cs_peak_array_main が CPU 参照とビット完全一致すること (peak=({peak_x},{peak_y}) code={peak_10bit} transfer={transfer:?}): gpu={gpu_direct_peak}, cpu={cpu_expected}"
+        );
+
+        // RingSlot (cs_peak_main)
+        let ring_frame = ring
+            .copy_from_array_slice(&p010_tex, 0, vis_w, vis_h, true, &cancel)
+            .unwrap()
+            .expect("RingSlot を取得できること");
+        let gpu_ring = Yuv420Frame::new_gpu(vis_w, vis_h, 10, 1, 1, true, ring_frame);
+        let gpu_ring_peak = renderer
+            .measure_gpu_peak_nits(&gpu_ring, &meta)
+            .expect("cs_peak_main の計測結果が得られること");
+        assert_eq!(
+            gpu_ring_peak.to_bits(),
+            cpu_expected.to_bits(),
+            "cs_peak_main が CPU 参照とビット完全一致すること (peak=({peak_x},{peak_y}) code={peak_10bit} transfer={transfer:?}): gpu={gpu_ring_peak}, cpu={cpu_expected}"
+        );
+    }
 }
 
 fn mean_rgb_diff(a: &[u8], b: &[u8]) -> f64 {

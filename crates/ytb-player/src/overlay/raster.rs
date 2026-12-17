@@ -2,6 +2,8 @@
 
 use fontdue::Font;
 
+use crate::subtitle::rasterize_shared_glyph;
+
 /// テキストの水平配置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TextAlign {
@@ -64,6 +66,8 @@ pub fn truncate_title_with_ellipsis(
     out
 }
 
+const INV_255: f32 = 1.0 / 255.0;
+
 /// ストレートアルファ RGBA バッファへ Porter-Duff `src over dst` で合成する。
 #[inline]
 pub(super) fn blend_pixel_straight(
@@ -78,25 +82,182 @@ pub(super) fn blend_pixel_straight(
         return;
     }
     let idx = (y * width + x) * 4;
-    let dr = buf[idx] as f32 / 255.0;
-    let dg = buf[idx + 1] as f32 / 255.0;
-    let db = buf[idx + 2] as f32 / 255.0;
-    let da = buf[idx + 3] as f32 / 255.0;
+
+    // 高速分岐 1: 不透明ソース（src_a ≈ 1.0）は背景読出し・除算なしで直接上書き
+    if sa >= 1.0 - 1e-6 {
+        buf[idx] = (src[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+        buf[idx + 1] = (src[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+        buf[idx + 2] = (src[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+        buf[idx + 3] = 255;
+        return;
+    }
+
+    let da_u8 = buf[idx + 3];
+    // 高速分岐 2: 透明背景（dst_a == 0）は src をそのまま書き込み
+    if da_u8 == 0 {
+        buf[idx] = (src[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+        buf[idx + 1] = (src[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+        buf[idx + 2] = (src[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+        buf[idx + 3] = (sa * 255.0).round() as u8;
+        return;
+    }
 
     let inv_sa = 1.0 - sa;
-    let out_a = sa + da * inv_sa;
+    // 高速分岐 3: 不透明背景（dst_a == 255）は out_a == 1.0 のため除算不要
+    if da_u8 == 255 {
+        let sa_255 = sa * 255.0;
+        buf[idx] = (src[0] * sa_255 + buf[idx] as f32 * inv_sa)
+            .clamp(0.0, 255.0)
+            .round() as u8;
+        buf[idx + 1] = (src[1] * sa_255 + buf[idx + 1] as f32 * inv_sa)
+            .clamp(0.0, 255.0)
+            .round() as u8;
+        buf[idx + 2] = (src[2] * sa_255 + buf[idx + 2] as f32 * inv_sa)
+            .clamp(0.0, 255.0)
+            .round() as u8;
+        buf[idx + 3] = 255;
+        return;
+    }
+
+    // 一般経路: 逆数 1 回のみ計算し 3 チャネルで共有
+    let da = da_u8 as f32 * INV_255;
+    let da_inv_sa = da * inv_sa;
+    let out_a = sa + da_inv_sa;
     if out_a <= 0.0001 {
         buf[idx..idx + 4].copy_from_slice(&[0, 0, 0, 0]);
         return;
     }
-    let out_r = (src[0] * sa + dr * da * inv_sa) / out_a;
-    let out_g = (src[1] * sa + dg * da * inv_sa) / out_a;
-    let out_b = (src[2] * sa + db * da * inv_sa) / out_a;
+    let inv_out_a = 1.0 / out_a;
+    let w_src_255 = sa * inv_out_a * 255.0;
+    let w_dst = da_inv_sa * inv_out_a;
 
-    buf[idx] = (out_r.clamp(0.0, 1.0) * 255.0).round() as u8;
-    buf[idx + 1] = (out_g.clamp(0.0, 1.0) * 255.0).round() as u8;
-    buf[idx + 2] = (out_b.clamp(0.0, 1.0) * 255.0).round() as u8;
+    buf[idx] = (src[0] * w_src_255 + buf[idx] as f32 * w_dst)
+        .clamp(0.0, 255.0)
+        .round() as u8;
+    buf[idx + 1] = (src[1] * w_src_255 + buf[idx + 1] as f32 * w_dst)
+        .clamp(0.0, 255.0)
+        .round() as u8;
+    buf[idx + 2] = (src[2] * w_src_255 + buf[idx + 2] as f32 * w_dst)
+        .clamp(0.0, 255.0)
+        .round() as u8;
     buf[idx + 3] = (out_a.clamp(0.0, 1.0) * 255.0).round() as u8;
+}
+
+/// 同一色の水平スパン `x0..x1` を Porter-Duff `src over dst` で一括合成する。
+#[inline]
+fn blend_span_solid(buf: &mut [u8], width: usize, y: usize, x0: usize, x1: usize, src: [f32; 4]) {
+    if x0 >= x1 {
+        return;
+    }
+    let sa = src[3].clamp(0.0, 1.0);
+    if sa <= 0.0001 {
+        return;
+    }
+    let row_start = (y * width + x0) * 4;
+    let row_end = (y * width + x1) * 4;
+    let span = &mut buf[row_start..row_end];
+
+    let sr_u8 = (src[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+    let sg_u8 = (src[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+    let sb_u8 = (src[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+
+    // 不透明ソースは背景を読まずにそのまま塗り潰す
+    if sa >= 1.0 - 1e-6 {
+        let solid = [sr_u8, sg_u8, sb_u8, 255];
+        for px in span.as_chunks_mut::<4>().0 {
+            *px = solid;
+        }
+        return;
+    }
+
+    let sa_u8 = (sa * 255.0).round() as u8;
+    let inv_sa = 1.0 - sa;
+    let sr_sa_255 = src[0] * sa * 255.0;
+    let sg_sa_255 = src[1] * sa * 255.0;
+    let sb_sa_255 = src[2] * sa * 255.0;
+
+    // 同一行では背景アルファが連続一致することが多いため除算係数を直前値でキャッシュする
+    let mut cached_da_u8: u8 = 0;
+    let mut cached_sr = 0.0_f32;
+    let mut cached_sg = 0.0_f32;
+    let mut cached_sb = 0.0_f32;
+    let mut cached_w_dst = 0.0_f32;
+    let mut cached_out_a_u8: u8 = sa_u8;
+
+    for px in span.as_chunks_mut::<4>().0 {
+        let da_u8 = px[3];
+        if da_u8 == 0 {
+            px[0] = sr_u8;
+            px[1] = sg_u8;
+            px[2] = sb_u8;
+            px[3] = sa_u8;
+        } else if da_u8 == 255 {
+            px[0] = (sr_sa_255 + px[0] as f32 * inv_sa)
+                .clamp(0.0, 255.0)
+                .round() as u8;
+            px[1] = (sg_sa_255 + px[1] as f32 * inv_sa)
+                .clamp(0.0, 255.0)
+                .round() as u8;
+            px[2] = (sb_sa_255 + px[2] as f32 * inv_sa)
+                .clamp(0.0, 255.0)
+                .round() as u8;
+            px[3] = 255;
+        } else {
+            if da_u8 != cached_da_u8 {
+                let da = da_u8 as f32 * INV_255;
+                let da_inv_sa = da * inv_sa;
+                let out_a = sa + da_inv_sa;
+                let inv_out_a = 1.0 / out_a;
+                let w_src_255 = sa * inv_out_a * 255.0;
+                cached_da_u8 = da_u8;
+                cached_sr = src[0] * w_src_255;
+                cached_sg = src[1] * w_src_255;
+                cached_sb = src[2] * w_src_255;
+                cached_w_dst = da_inv_sa * inv_out_a;
+                cached_out_a_u8 = (out_a.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+            px[0] = (cached_sr + px[0] as f32 * cached_w_dst)
+                .clamp(0.0, 255.0)
+                .round() as u8;
+            px[1] = (cached_sg + px[1] as f32 * cached_w_dst)
+                .clamp(0.0, 255.0)
+                .round() as u8;
+            px[2] = (cached_sb + px[2] as f32 * cached_w_dst)
+                .clamp(0.0, 255.0)
+                .round() as u8;
+            px[3] = cached_out_a_u8;
+        }
+    }
+}
+
+/// 画素中心 `px + 0.5` が `[cx - half_width, cx + half_width]` に収まる整数範囲 `[start, end)` を返す。
+#[inline]
+fn span_bounds_around_center(
+    cx: f32,
+    half_width: f32,
+    min_x: usize,
+    max_x: usize,
+) -> (usize, usize) {
+    if half_width < 0.0 || min_x >= max_x {
+        return (min_x, min_x);
+    }
+    let start_f = (cx - half_width - 0.5).ceil();
+    let start = if start_f <= min_x as f32 {
+        min_x
+    } else if start_f >= max_x as f32 {
+        return (max_x, max_x);
+    } else {
+        start_f as usize
+    };
+    let end_incl_f = (cx + half_width - 0.5).floor();
+    let end = if end_incl_f < min_x as f32 {
+        min_x
+    } else if end_incl_f + 1.0 >= max_x as f32 {
+        max_x
+    } else {
+        (end_incl_f as usize + 1).min(max_x)
+    };
+    (start, end.max(start))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -111,7 +272,7 @@ pub(super) fn draw_rounded_rect_sdf(
     radius: f32,
     color: [f32; 4],
 ) {
-    if rw <= 0.0 || rh <= 0.0 {
+    if rw <= 0.0 || rh <= 0.0 || color[3] <= 0.0001 {
         return;
     }
     let radius = radius.min(rw * 0.5).min(rh * 0.5).max(0.0);
@@ -123,20 +284,143 @@ pub(super) fn draw_rounded_rect_sdf(
     let max_x = ((x0 + rw).ceil() as usize + 1).min(w);
     let min_y = (y0.floor() as isize - 1).max(0) as usize;
     let max_y = ((y0 + rh).ceil() as usize + 1).min(h);
+    if min_x >= max_x || min_y >= max_y {
+        return;
+    }
+
+    let r_out = radius + 0.5;
+    let r_in = radius - 0.5;
+    let r_out_sq = r_out * r_out;
+    let r_in_sq = if r_in > 0.0 { r_in * r_in } else { -1.0 };
+
     for py in min_y..max_y {
         let dy = (py as f32 + 0.5 - cy).abs() - hy;
-        for px in min_x..max_x {
-            let dx = (px as f32 + 0.5 - cx).abs() - hx;
-            let dist = (dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0)) - radius;
-            let cov = (0.5 - dist).clamp(0.0, 1.0);
-            if cov > 0.0 {
-                blend_pixel_straight(
-                    buf,
-                    w,
-                    px,
-                    py,
-                    [color[0], color[1], color[2], color[3] * cov],
-                );
+        if dy >= r_out {
+            continue;
+        }
+
+        if dy <= 0.0 {
+            // 直線胴体行: hypot/sqrt 不要。完全内接スパンを一括塗りし左右端のみ AA 計算
+            let (row_min_x, row_max_x) =
+                span_bounds_around_center(cx, hx + r_out + 1e-4, min_x, max_x);
+            if row_min_x >= row_max_x {
+                continue;
+            }
+            if dy <= r_in {
+                let half_in = hx + r_in - 1e-4;
+                if half_in >= 0.0 {
+                    let (inner_x0, inner_x1) =
+                        span_bounds_around_center(cx, half_in, row_min_x, row_max_x);
+                    if inner_x0 < inner_x1 {
+                        blend_span_solid(buf, w, py, inner_x0, inner_x1, color);
+                    }
+                    for px in (row_min_x..inner_x0).chain(inner_x1..row_max_x) {
+                        let dx = (px as f32 + 0.5 - cx).abs() - hx;
+                        let dist = if dx > 0.0 {
+                            dx - radius
+                        } else {
+                            dx.max(dy) - radius
+                        };
+                        let cov = (0.5 - dist).clamp(0.0, 1.0);
+                        if cov > 0.0 {
+                            blend_pixel_straight(
+                                buf,
+                                w,
+                                px,
+                                py,
+                                [color[0], color[1], color[2], color[3] * cov],
+                            );
+                        }
+                    }
+                    continue;
+                }
+            }
+            for px in row_min_x..row_max_x {
+                let dx = (px as f32 + 0.5 - cx).abs() - hx;
+                let dist = if dx > 0.0 {
+                    dx - radius
+                } else {
+                    dx.max(dy) - radius
+                };
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    blend_pixel_straight(
+                        buf,
+                        w,
+                        px,
+                        py,
+                        [color[0], color[1], color[2], color[3] * cov],
+                    );
+                }
+            }
+        } else {
+            // 上下角丸帯: 外接幅で横を絞り、内接スパンまたは水平平坦辺スパンを一括合成
+            let dy_sq = dy * dy;
+            let outer_dx = (r_out_sq - dy_sq).max(0.0).sqrt();
+            let (row_min_x, row_max_x) =
+                span_bounds_around_center(cx, hx + outer_dx + 1e-4, min_x, max_x);
+            if row_min_x >= row_max_x {
+                continue;
+            }
+            if r_in > 0.0 && dy < r_in {
+                let inner_dx = (r_in_sq - dy_sq).max(0.0).sqrt();
+                let half_in = hx + inner_dx - 1e-4;
+                let (inner_x0, inner_x1) =
+                    span_bounds_around_center(cx, half_in, row_min_x, row_max_x);
+                if inner_x0 < inner_x1 {
+                    blend_span_solid(buf, w, py, inner_x0, inner_x1, color);
+                }
+                for px in (row_min_x..inner_x0).chain(inner_x1..row_max_x) {
+                    let dx = (px as f32 + 0.5 - cx).abs() - hx;
+                    let dist = if dx > 0.0 {
+                        (dx * dx + dy_sq).sqrt() - radius
+                    } else {
+                        dy - radius
+                    };
+                    let cov = (0.5 - dist).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        blend_pixel_straight(
+                            buf,
+                            w,
+                            px,
+                            py,
+                            [color[0], color[1], color[2], color[3] * cov],
+                        );
+                    }
+                }
+            } else {
+                // 上下 AA 境界行: 中央の平坦スパン（dx <= 0）は同一カバレッジで一括合成
+                let flat_cov = (0.5 - (dy - radius)).clamp(0.0, 1.0);
+                let (flat_x0, flat_x1) =
+                    span_bounds_around_center(cx, hx - 1e-4, row_min_x, row_max_x);
+                if flat_cov > 0.0 && flat_x0 < flat_x1 {
+                    blend_span_solid(
+                        buf,
+                        w,
+                        py,
+                        flat_x0,
+                        flat_x1,
+                        [color[0], color[1], color[2], color[3] * flat_cov],
+                    );
+                }
+                for px in (row_min_x..flat_x0).chain(flat_x1..row_max_x) {
+                    let dx = (px as f32 + 0.5 - cx).abs() - hx;
+                    let dist = if dx > 0.0 {
+                        (dx * dx + dy_sq).sqrt() - radius
+                    } else {
+                        dy - radius
+                    };
+                    let cov = (0.5 - dist).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        blend_pixel_straight(
+                            buf,
+                            w,
+                            px,
+                            py,
+                            [color[0], color[1], color[2], color[3] * cov],
+                        );
+                    }
+                }
             }
         }
     }
@@ -152,18 +436,63 @@ pub(super) fn draw_circle_sdf(
     radius: f32,
     color: [f32; 4],
 ) {
-    if radius <= 0.0 {
+    if radius <= 0.0 || color[3] <= 0.0001 {
         return;
     }
     let min_x = ((cx - radius - 1.5).floor() as isize).max(0) as usize;
     let max_x = ((cx + radius + 1.5).ceil() as usize).min(w);
     let min_y = ((cy - radius - 1.5).floor() as isize).max(0) as usize;
     let max_y = ((cy + radius + 1.5).ceil() as usize).min(h);
+    if min_x >= max_x || min_y >= max_y {
+        return;
+    }
+
+    let r_out = radius + 0.5;
+    let r_out_sq = r_out * r_out;
+    let r_in = radius - 0.5;
+    let r_in_sq = if r_in > 0.0 { r_in * r_in } else { -1.0 };
+
     for py in min_y..max_y {
         let dy = py as f32 + 0.5 - cy;
-        for px in min_x..max_x {
+        let dy_sq = dy * dy;
+        if dy_sq >= r_out_sq {
+            continue;
+        }
+        let half_out = (r_out_sq - dy_sq).sqrt() + 1e-4;
+        let (row_min_x, row_max_x) = span_bounds_around_center(cx, half_out, min_x, max_x);
+        if row_min_x >= row_max_x {
+            continue;
+        }
+
+        if r_in > 0.0 && dy_sq < r_in_sq {
+            let half_in = (r_in_sq - dy_sq).sqrt() - 1e-4;
+            if half_in > 0.0 {
+                let (inner_x0, inner_x1) =
+                    span_bounds_around_center(cx, half_in, row_min_x, row_max_x);
+                if inner_x0 < inner_x1 {
+                    blend_span_solid(buf, w, py, inner_x0, inner_x1, color);
+                }
+                for px in (row_min_x..inner_x0).chain(inner_x1..row_max_x) {
+                    let dx = px as f32 + 0.5 - cx;
+                    let dist = (dx * dx + dy_sq).sqrt() - radius;
+                    let cov = (0.5 - dist).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        blend_pixel_straight(
+                            buf,
+                            w,
+                            px,
+                            py,
+                            [color[0], color[1], color[2], color[3] * cov],
+                        );
+                    }
+                }
+                continue;
+            }
+        }
+
+        for px in row_min_x..row_max_x {
             let dx = px as f32 + 0.5 - cx;
-            let dist = dx.hypot(dy) - radius;
+            let dist = (dx * dx + dy_sq).sqrt() - radius;
             let cov = (0.5 - dist).clamp(0.0, 1.0);
             if cov > 0.0 {
                 blend_pixel_straight(
@@ -911,28 +1240,36 @@ pub(super) fn draw_text_in_box(
     };
     let clip_right_x = box_x + box_w;
 
+    let clip_left_px = box_x.ceil().max(0.0) as isize;
+    let clip_right_px = (clip_right_x.ceil() as isize).min(w as isize);
+
     let mut pen_x = start_x;
     for ch in text.chars() {
-        let (metrics, bitmap) = font.rasterize(ch, font_size);
+        let glyph = rasterize_shared_glyph(font, ch, font_size);
+        let metrics = glyph.metrics;
+        let bitmap = &glyph.bitmap;
         let glyph_x = (pen_x + metrics.xmin as f32).round() as isize;
         let glyph_y = (baseline - metrics.height as f32 - metrics.ymin as f32).round() as isize;
-        for gy in 0..metrics.height {
-            let py = glyph_y + gy as isize;
-            if py < 0 || py >= h as isize {
-                continue;
-            }
-            for gx in 0..metrics.width {
-                let px = glyph_x + gx as isize;
-                if px < 0 || px >= w as isize || (px as f32) < box_x || px as f32 >= clip_right_x {
-                    continue;
-                }
-                let cov = bitmap[gy * metrics.width + gx] as f32 / 255.0;
-                if cov > 0.0 {
+        if metrics.width > 0 && metrics.height > 0 {
+            let gy_start = (-glyph_y).max(0) as usize;
+            let gy_end = (h as isize - glyph_y).clamp(0, metrics.height as isize) as usize;
+            let gx_start = (clip_left_px - glyph_x).max(0) as usize;
+            let gx_end = (clip_right_px - glyph_x).clamp(0, metrics.width as isize) as usize;
+            for gy in gy_start..gy_end {
+                let py = (glyph_y + gy as isize) as usize;
+                let row_offset = gy * metrics.width;
+                for gx in gx_start..gx_end {
+                    let cov_u8 = bitmap[row_offset + gx];
+                    if cov_u8 == 0 {
+                        continue;
+                    }
+                    let px = (glyph_x + gx as isize) as usize;
+                    let cov = cov_u8 as f32 * INV_255;
                     blend_pixel_straight(
                         buf,
                         w,
-                        px as usize,
-                        py as usize,
+                        px,
+                        py,
                         [color[0], color[1], color[2], color[3] * cov],
                     );
                 }

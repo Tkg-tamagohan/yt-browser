@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use ffmpeg_next as ffmpeg;
-use fontdue::{Font, FontSettings};
+use fontdue::{Font, FontSettings, Metrics};
 
 use crate::error::YtbError;
 use crate::model::{RgbaFrame, SubtitleStream};
@@ -639,16 +639,19 @@ impl SubtitleRenderer {
             - line_height * (wrapped.len().saturating_sub(1) as f32);
         for line in wrapped {
             let sprites = rasterize_line(&self.font, &line, font_size);
-            let width = sprites.iter().map(|sprite| sprite.advance).sum::<f32>();
+            let width = sprites
+                .iter()
+                .map(|sprite| sprite.glyph.metrics.advance_width)
+                .sum::<f32>();
             let mut pen_x = ((frame.width as f32 - width) / 2.0).max(0.0);
             for sprite in &sprites {
                 draw_glyph(frame, sprite, pen_x, baseline, true);
-                pen_x += sprite.advance;
+                pen_x += sprite.glyph.metrics.advance_width;
             }
             let mut pen_x = ((frame.width as f32 - width) / 2.0).max(0.0);
             for sprite in &sprites {
                 draw_glyph(frame, sprite, pen_x, baseline, false);
-                pen_x += sprite.advance;
+                pen_x += sprite.glyph.metrics.advance_width;
             }
             baseline += line_height;
         }
@@ -656,22 +659,319 @@ impl SubtitleRenderer {
     }
 }
 
-pub(crate) fn shared_system_font() -> Result<Arc<Font>, YtbError> {
-    static FONT: OnceLock<Result<Arc<Font>, String>> = OnceLock::new();
-    FONT.get_or_init(|| {
-        let Some(path) = default_font_path() else {
-            return Err("字幕描画に使えるシステムフォントが見つかりません".to_string());
-        };
-        let bytes = std::fs::read(&path)
-            .map_err(|error| format!("字幕フォント {} を読めません: {error}", path.display()))?;
-        Font::from_bytes(bytes, FontSettings::default())
-            .map(Arc::new)
-            .map_err(|error| format!("字幕フォントを解析できません: {error}"))
-    })
-    .as_ref()
-    .map(Arc::clone)
-    .map_err(|error| YtbError::Render(error.clone()))
+/// `shared_system_font()` 専用のグリフキャッシュ上限エントリ数（512〜1,024 帯）。
+const SHARED_GLYPH_CACHE_CAPACITY: usize = 1024;
+
+type FontWakeCallback = Box<dyn FnOnce() + Send>;
+
+/// ラスタライズ済みグリフのメトリクスとカバレッジビットマップ。
+#[derive(Debug)]
+pub(crate) struct CachedGlyph {
+    pub(crate) metrics: Metrics,
+    pub(crate) bitmap: Arc<[u8]>,
 }
+
+type GlyphCacheKey = (char, u32);
+
+#[inline]
+fn canonical_font_size_bits(font_size: f32) -> u32 {
+    if font_size == 0.0 {
+        0.0_f32.to_bits()
+    } else {
+        font_size.to_bits()
+    }
+}
+
+struct GlyphLruSlot {
+    key: GlyphCacheKey,
+    value: Arc<CachedGlyph>,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// 共有システムフォント専用の有界 LRU グリフキャッシュ。
+struct GlyphLruCache {
+    capacity: usize,
+    map: HashMap<GlyphCacheKey, usize>,
+    slots: Vec<GlyphLruSlot>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+impl GlyphLruCache {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            capacity,
+            map: HashMap::with_capacity(capacity),
+            slots: Vec::with_capacity(capacity),
+            head: None,
+            tail: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn detach(&mut self, idx: usize) {
+        let prev = self.slots[idx].prev.take();
+        let next = self.slots[idx].next.take();
+        match prev {
+            Some(p) => self.slots[p].next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => self.slots[n].prev = prev,
+            None => self.tail = prev,
+        }
+    }
+
+    fn attach_front(&mut self, idx: usize) {
+        self.slots[idx].prev = None;
+        self.slots[idx].next = self.head;
+        if let Some(old_head) = self.head {
+            self.slots[old_head].prev = Some(idx);
+        } else {
+            self.tail = Some(idx);
+        }
+        self.head = Some(idx);
+    }
+
+    fn get(&mut self, key: GlyphCacheKey) -> Option<Arc<CachedGlyph>> {
+        let &idx = self.map.get(&key)?;
+        if self.head != Some(idx) {
+            self.detach(idx);
+            self.attach_front(idx);
+        }
+        Some(Arc::clone(&self.slots[idx].value))
+    }
+
+    fn insert(&mut self, key: GlyphCacheKey, value: Arc<CachedGlyph>) {
+        if self.capacity == 0 {
+            return;
+        }
+        if let Some(&idx) = self.map.get(&key) {
+            self.slots[idx].value = value;
+            if self.head != Some(idx) {
+                self.detach(idx);
+                self.attach_front(idx);
+            }
+            return;
+        }
+        if self.slots.len() < self.capacity {
+            let idx = self.slots.len();
+            self.slots.push(GlyphLruSlot {
+                key,
+                value,
+                prev: None,
+                next: None,
+            });
+            self.map.insert(key, idx);
+            self.attach_front(idx);
+        } else if let Some(evict_idx) = self.tail {
+            self.detach(evict_idx);
+            let old_key = self.slots[evict_idx].key;
+            self.map.remove(&old_key);
+            self.slots[evict_idx].key = key;
+            self.slots[evict_idx].value = value;
+            self.map.insert(key, evict_idx);
+            self.attach_front(evict_idx);
+        }
+    }
+}
+
+/// 共有システムフォントの同期/非同期ロード状態と完了通知コールバックを管理する。
+struct FontPrewarmState {
+    cell: OnceLock<Result<Arc<Font>, String>>,
+    prewarm_active: AtomicBool,
+    prewarm_started: AtomicBool,
+    wakers: Mutex<Vec<FontWakeCallback>>,
+}
+
+impl FontPrewarmState {
+    const fn new() -> Self {
+        Self {
+            cell: OnceLock::new(),
+            prewarm_active: AtomicBool::new(false),
+            prewarm_started: AtomicBool::new(false),
+            wakers: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn get_loaded(&self) -> Option<&Result<Arc<Font>, String>> {
+        self.cell.get()
+    }
+
+    fn finish_load(&self) {
+        self.prewarm_active.store(false, Ordering::Release);
+        let callbacks = {
+            let mut guard = self.wakers.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for cb in callbacks {
+            cb();
+        }
+    }
+
+    fn get_blocking<F>(&self, loader: F) -> Result<Arc<Font>, YtbError>
+    where
+        F: FnOnce() -> Result<Arc<Font>, String>,
+    {
+        let res = self.cell.get_or_init(loader);
+        if self.prewarm_active.load(Ordering::Acquire) {
+            self.finish_load();
+        }
+        res.as_ref()
+            .map(Arc::clone)
+            .map_err(|error| YtbError::Render(error.clone()))
+    }
+
+    fn get_for_overlay<F>(&self, loader: F) -> Option<Arc<Font>>
+    where
+        F: FnOnce() -> Result<Arc<Font>, String>,
+    {
+        if let Some(res) = self.cell.get() {
+            return res.as_ref().ok().map(Arc::clone);
+        }
+        if self.prewarm_active.load(Ordering::Acquire) {
+            return None;
+        }
+        self.get_blocking(loader).ok()
+    }
+
+    /// プリウォーム用コールバックを登録し、背景ロードスレッド起動権を得た場合のみ `true` を返す。
+    fn begin_prewarm(&self, on_ready: FontWakeCallback) -> bool {
+        if self.cell.get().is_some() {
+            return false;
+        }
+        self.prewarm_active.store(true, Ordering::Release);
+        let already_loaded = {
+            let mut guard = self.wakers.lock().unwrap_or_else(|e| e.into_inner());
+            if self.cell.get().is_some() {
+                self.prewarm_active.store(false, Ordering::Release);
+                true
+            } else {
+                guard.push(on_ready);
+                false
+            }
+        };
+        if already_loaded {
+            return false;
+        }
+        self.prewarm_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    #[cfg(not(test))]
+    fn abort_prewarm_spawn(&self) {
+        self.prewarm_started.store(false, Ordering::Release);
+        self.prewarm_active.store(false, Ordering::Release);
+        let mut guard = self.wakers.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+    }
+
+    #[cfg(not(test))]
+    fn prewarm_async(&'static self, on_ready: FontWakeCallback) {
+        if !self.begin_prewarm(on_ready) {
+            return;
+        }
+        let spawned = std::thread::Builder::new()
+            .name("ytb-font-prewarm".to_string())
+            .spawn(move || {
+                let _ = self.cell.get_or_init(load_system_font_uncached);
+                self.finish_load();
+            });
+        if spawned.is_err() {
+            self.abort_prewarm_spawn();
+        }
+    }
+}
+
+static SHARED_SYSTEM_FONT: FontPrewarmState = FontPrewarmState::new();
+
+fn load_system_font_uncached() -> Result<Arc<Font>, String> {
+    let Some(path) = default_font_path() else {
+        return Err("字幕描画に使えるシステムフォントが見つかりません".to_string());
+    };
+    let bytes = std::fs::read(&path)
+        .map_err(|error| format!("字幕フォント {} を読めません: {error}", path.display()))?;
+    Font::from_bytes(bytes, FontSettings::default())
+        .map(Arc::new)
+        .map_err(|error| format!("字幕フォントを解析できません: {error}"))
+}
+
+fn shared_glyph_cache() -> &'static Mutex<GlyphLruCache> {
+    static CACHE: OnceLock<Mutex<GlyphLruCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(GlyphLruCache::with_capacity(SHARED_GLYPH_CACHE_CAPACITY)))
+}
+
+pub(crate) fn is_shared_system_font(font: &Font) -> bool {
+    SHARED_SYSTEM_FONT
+        .get_loaded()
+        .and_then(|res| res.as_ref().ok())
+        .is_some_and(|shared| ptr::eq(font, Arc::as_ptr(shared)))
+}
+
+/// `shared_system_font()` に限り有界 LRU キャッシュ経由でグリフをラスタライズする。
+pub(crate) fn rasterize_shared_glyph(font: &Font, ch: char, font_size: f32) -> Arc<CachedGlyph> {
+    if !is_shared_system_font(font) {
+        let (metrics, bitmap) = font.rasterize(ch, font_size);
+        return Arc::new(CachedGlyph {
+            metrics,
+            bitmap: Arc::from(bitmap),
+        });
+    }
+    let key = (ch, canonical_font_size_bits(font_size));
+    {
+        let mut cache = shared_glyph_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = cache.get(key) {
+            return hit;
+        }
+    }
+    let (metrics, bitmap) = font.rasterize(ch, font_size);
+    let glyph = Arc::new(CachedGlyph {
+        metrics,
+        bitmap: Arc::from(bitmap),
+    });
+    let mut cache = shared_glyph_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.insert(key, Arc::clone(&glyph));
+    glyph
+}
+
+pub(crate) fn shared_system_font() -> Result<Arc<Font>, YtbError> {
+    SHARED_SYSTEM_FONT.get_blocking(load_system_font_uncached)
+}
+
+/// オーバーレイ用のフォント取得。窓モードの非同期プリウォーム中はブロックせず `None` を返す。
+pub(crate) fn shared_system_font_for_overlay() -> Option<Arc<Font>> {
+    #[cfg(not(test))]
+    {
+        SHARED_SYSTEM_FONT.get_for_overlay(load_system_font_uncached)
+    }
+    #[cfg(test)]
+    {
+        SHARED_SYSTEM_FONT
+            .get_blocking(load_system_font_uncached)
+            .ok()
+    }
+}
+
+/// 窓モード限定でシステムフォントをバックグラウンド読み込みし、完了時に 1 回だけ `on_ready` を呼ぶ。
+/// テストビルドでは決定性維持のため起動しない。
+#[cfg(not(test))]
+pub(crate) fn prewarm_system_font_async(on_ready: impl FnOnce() + Send + 'static) {
+    SHARED_SYSTEM_FONT.prewarm_async(Box::new(on_ready));
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn prewarm_system_font_async(_on_ready: impl FnOnce() + Send + 'static) {}
 
 fn default_font_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("YTB_PLAYER_FONT") {
@@ -701,27 +1001,14 @@ fn default_font_path() -> Option<PathBuf> {
 }
 
 struct GlyphSprite {
-    bitmap: Vec<u8>,
-    width: usize,
-    height: usize,
-    xmin: i32,
-    ymin: i32,
-    advance: f32,
+    glyph: Arc<CachedGlyph>,
 }
 
 fn rasterize_line(font: &Font, line: &str, font_size: f32) -> Vec<GlyphSprite> {
     line.chars()
         .filter(|character| !character.is_control())
-        .map(|character| {
-            let (metrics, bitmap) = font.rasterize(character, font_size);
-            GlyphSprite {
-                bitmap,
-                width: metrics.width,
-                height: metrics.height,
-                xmin: metrics.xmin,
-                ymin: metrics.ymin,
-                advance: metrics.advance_width,
-            }
+        .map(|character| GlyphSprite {
+            glyph: rasterize_shared_glyph(font, character, font_size),
         })
         .collect()
 }
@@ -733,17 +1020,19 @@ fn draw_glyph(
     baseline: f32,
     outline: bool,
 ) {
-    let base_x = pen_x.round() as i32 + sprite.xmin;
-    let base_y = baseline.round() as i32 - sprite.ymin - sprite.height as i32;
+    let metrics = sprite.glyph.metrics;
+    let bitmap = &sprite.glyph.bitmap;
+    let base_x = pen_x.round() as i32 + metrics.xmin;
+    let base_y = baseline.round() as i32 - metrics.ymin - metrics.height as i32;
     let offsets: &[(i32, i32)] = if outline {
         &[(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1)]
     } else {
         &[(0, 0)]
     };
     for (offset_x, offset_y) in offsets {
-        for row in 0..sprite.height {
-            for column in 0..sprite.width {
-                let coverage = sprite.bitmap[row * sprite.width + column];
+        for row in 0..metrics.height {
+            for column in 0..metrics.width {
+                let coverage = bitmap[row * metrics.width + column];
                 if coverage == 0 {
                     continue;
                 }
@@ -775,25 +1064,21 @@ fn wrap_lines(font: &Font, lines: &[String], font_size: f32, max_width: f32) -> 
     let mut output = Vec::new();
     for line in lines {
         let mut current = String::new();
+        let mut current_width = 0.0_f32;
         for character in line.chars() {
-            let mut candidate = current.clone();
-            candidate.push(character);
-            if !current.is_empty() && text_width(font, &candidate, font_size) > max_width {
+            let advance = font.metrics(character, font_size).advance_width;
+            if !current.is_empty() && current_width + advance > max_width {
                 output.push(std::mem::take(&mut current));
+                current_width = 0.0;
             }
             current.push(character);
+            current_width += advance;
         }
         if !current.is_empty() {
             output.push(current);
         }
     }
     output
-}
-
-fn text_width(font: &Font, text: &str, font_size: f32) -> f32 {
-    text.chars()
-        .map(|character| font.metrics(character, font_size).advance_width)
-        .sum()
 }
 
 #[cfg(test)]
@@ -1323,5 +1608,166 @@ mod tests {
             capped.last().unwrap().language,
             format!("lang-{:03}", MAX_SUBTITLE_TRACKS - 1)
         );
+    }
+
+    fn wrap_lines_naive_ref(
+        font: &Font,
+        lines: &[String],
+        font_size: f32,
+        max_width: f32,
+    ) -> Vec<String> {
+        let mut output = Vec::new();
+        for line in lines {
+            let mut current = String::new();
+            for character in line.chars() {
+                let mut candidate = current.clone();
+                candidate.push(character);
+                let candidate_width: f32 = candidate
+                    .chars()
+                    .map(|ch| font.metrics(ch, font_size).advance_width)
+                    .sum();
+                if !current.is_empty() && candidate_width > max_width {
+                    output.push(std::mem::take(&mut current));
+                }
+                current.push(character);
+            }
+            if !current.is_empty() {
+                output.push(current);
+            }
+        }
+        output
+    }
+
+    #[test]
+    fn w2a7_wrap_lines_matches_naive_reference_on_ascii_cjk_and_long_lines() {
+        let font = shared_system_font().expect("システムフォントが必要です");
+        let long_mixed: String = "日本語とEnglish1234567890!@# ".repeat(40);
+        let cases: Vec<Vec<String>> = vec![
+            vec![],
+            vec!["".to_string()],
+            vec!["Hello, world! This is a subtitle wrapping test.".to_string()],
+            vec![
+                "日本語の長い字幕テキストを正確に折り返して従来の参照実装と完全一致することを確認します。"
+                    .to_string(),
+                "".to_string(),
+                "Mixed 01:23:45 / 02:34:56 ASCII & 日本語 line!".to_string(),
+            ],
+            vec!["WWWWWWWWWWWW".to_string()],
+            vec![long_mixed],
+        ];
+        for font_size in [14.0_f32, 21.5, 42.0] {
+            for max_width in [1.0_f32, 24.0, 96.0, 240.0, 800.0] {
+                for lines in &cases {
+                    let expected = wrap_lines_naive_ref(&font, lines, font_size, max_width);
+                    let actual = wrap_lines(&font, lines, font_size, max_width);
+                    assert_eq!(
+                        actual, expected,
+                        "wrap_lines 不一致: font_size={font_size}, max_width={max_width}, lines_len={}",
+                        lines.len()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w2a7_glyph_lru_cache_enforces_bound_eviction_and_shared_font_hit() {
+        let font = shared_system_font().expect("システムフォントが必要です");
+
+        // 1) LRU 単体: 容量上限と最近利用エントリ保護
+        let mut lru = GlyphLruCache::with_capacity(3);
+        let make_glyph = |ch: char| {
+            let (metrics, bitmap) = font.rasterize(ch, 16.0);
+            Arc::new(CachedGlyph {
+                metrics,
+                bitmap: Arc::from(bitmap),
+            })
+        };
+        let k_a = ('A', canonical_font_size_bits(16.0));
+        let k_b = ('B', canonical_font_size_bits(16.0));
+        let k_c = ('C', canonical_font_size_bits(16.0));
+        let k_d = ('D', canonical_font_size_bits(16.0));
+        lru.insert(k_a, make_glyph('A'));
+        lru.insert(k_b, make_glyph('B'));
+        lru.insert(k_c, make_glyph('C'));
+        assert_eq!(lru.len(), 3);
+        // 'A' を参照して先頭へ昇格 -> 次の挿入では最古の 'B' が追い出される
+        assert!(lru.get(k_a).is_some());
+        lru.insert(k_d, make_glyph('D'));
+        assert_eq!(lru.len(), 3);
+        assert!(lru.get(k_a).is_some(), "直近参照された 'A' は残ること");
+        assert!(lru.get(k_b).is_none(), "最古の 'B' が追い出されること");
+        assert!(lru.get(k_c).is_some());
+        assert!(lru.get(k_d).is_some());
+
+        // 2) 共有キャッシュ: 一致性とヒット再利用、上限 1024 以下維持
+        assert!(is_shared_system_font(&font));
+        let (ref_metrics, ref_bitmap) = font.rasterize('8', 23.0);
+        let first = rasterize_shared_glyph(&font, '8', 23.0);
+        let second = rasterize_shared_glyph(&font, '8', 23.0);
+        assert_eq!(first.metrics, ref_metrics);
+        assert_eq!(&*first.bitmap, ref_bitmap.as_slice());
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "共有システムフォントの同一 (char, size) はキャッシュヒットすること"
+        );
+
+        // 上限超過投入しても SHARED_GLYPH_CACHE_CAPACITY を超えないこと
+        for i in 0..(SHARED_GLYPH_CACHE_CAPACITY + 128) {
+            let ch = char::from_u32(('!' as u32) + (i % 90) as u32).unwrap();
+            let size = 10.0 + (i / 90) as f32;
+            let _ = rasterize_shared_glyph(&font, ch, size);
+        }
+        let cache_len = shared_glyph_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        assert!(
+            cache_len <= SHARED_GLYPH_CACHE_CAPACITY,
+            "有界 LRU キャッシュは上限 {SHARED_GLYPH_CACHE_CAPACITY} を超えないこと: actual={cache_len}"
+        );
+    }
+
+    #[test]
+    fn w2a7_font_prewarm_state_non_blocking_fallback_and_single_wake() {
+        let shared_font = shared_system_font().expect("システムフォントが必要です");
+        let state = FontPrewarmState::new();
+        let wake_count = Arc::new(AtomicUsize::new(0));
+        let loader_called = Arc::new(AtomicUsize::new(0));
+
+        let wake_clone = Arc::clone(&wake_count);
+        assert!(
+            state.begin_prewarm(Box::new(move || {
+                wake_clone.fetch_add(1, Ordering::SeqCst);
+            })),
+            "初回 begin_prewarm は背景ロード起動権を得ること"
+        );
+        // 二重起動時は背景スレッドを増やさない
+        assert!(!state.begin_prewarm(Box::new(|| {})));
+
+        // 未完了時はブロックせず loader も呼ばず None を返す
+        let lc = Arc::clone(&loader_called);
+        let font_for_loader = Arc::clone(&shared_font);
+        let during_prewarm = state.get_for_overlay(move || {
+            lc.fetch_add(1, Ordering::SeqCst);
+            Ok(font_for_loader)
+        });
+        assert!(during_prewarm.is_none());
+        assert_eq!(loader_called.load(Ordering::SeqCst), 0);
+        assert_eq!(wake_count.load(Ordering::SeqCst), 0);
+
+        // ロード完了で wake がちょうど 1 回だけ発火する
+        let _ = state.cell.get_or_init(|| Ok(Arc::clone(&shared_font)));
+        state.finish_load();
+        assert_eq!(wake_count.load(Ordering::SeqCst), 1);
+
+        // 完了後は即座にフォントを返し、再プリウォームでも wake は増えない
+        let after_prewarm = state.get_for_overlay(|| Err("unused".to_string()));
+        assert!(after_prewarm.is_some());
+        let wake_clone2 = Arc::clone(&wake_count);
+        assert!(!state.begin_prewarm(Box::new(move || {
+            wake_clone2.fetch_add(1, Ordering::SeqCst);
+        })));
+        assert_eq!(wake_count.load(Ordering::SeqCst), 1);
     }
 }

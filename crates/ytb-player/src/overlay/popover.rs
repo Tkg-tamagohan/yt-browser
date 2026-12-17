@@ -1,7 +1,9 @@
 //! 再生速度・字幕トラック選択ポップオーバーの視覚キー構築、RGBA8 ラスタライズ、および差分キャッシュ。
 
+use fontdue::Font;
+
 use crate::model::{OverlaySubTrack, SidSelection};
-use crate::subtitle::shared_system_font;
+use crate::subtitle::shared_system_font_for_overlay;
 
 use super::control_bar::{format_speed_label, quantize_speed_centi};
 use super::layout::{
@@ -172,6 +174,7 @@ pub fn build_popover_visual_key(
 #[derive(Debug, Default)]
 pub struct PopoverOverlayCache {
     last_key: Option<PopoverVisualKey>,
+    last_font_ready: bool,
     rgba: Vec<u8>,
     width: u32,
     height: u32,
@@ -199,7 +202,12 @@ impl PopoverOverlayCache {
         if key.width_px == 0 || key.height_px == 0 || key.items.is_empty() {
             return None;
         }
-        if self.last_key.as_ref() == Some(&key) && !self.rgba.is_empty() {
+        let font = shared_system_font_for_overlay();
+        let font_ready = font.is_some();
+        if self.last_key.as_ref() == Some(&key)
+            && self.last_font_ready == font_ready
+            && !self.rgba.is_empty()
+        {
             return Some(RenderedOverlay {
                 width: self.width,
                 height: self.height,
@@ -211,11 +219,12 @@ impl PopoverOverlayCache {
         let height = key.height_px;
         let byte_len = width as usize * height as usize * 4;
         self.rgba.resize(byte_len, 0);
-        rasterize_popover(&mut self.rgba, &key);
+        rasterize_popover(&mut self.rgba, &key, font.as_deref());
         self.width = width;
         self.height = height;
         self.revision = self.revision.wrapping_add(1).max(1);
         self.rasterize_count += 1;
+        self.last_font_ready = font_ready;
         self.last_key = Some(key);
         Some(RenderedOverlay {
             width: self.width,
@@ -226,7 +235,7 @@ impl PopoverOverlayCache {
     }
 }
 
-fn rasterize_popover(buf: &mut [u8], key: &PopoverVisualKey) {
+fn rasterize_popover(buf: &mut [u8], key: &PopoverVisualKey, font: Option<&Font>) {
     buf.fill(0);
     let w = key.width_px as usize;
     let h = key.height_px as usize;
@@ -305,7 +314,6 @@ fn rasterize_popover(buf: &mut [u8], key: &PopoverVisualKey) {
     }
 
     // 3) 可視アイテム行の描画（ホバー / 押下 / 選択チェックマーク / 末尾 … 省略）
-    let font = shared_system_font().ok();
     let font_size = (12.0 * s).clamp(10.0, 28.0);
     let row_x = 4.0 * s;
     let content_right = if has_scrollbar {
@@ -370,7 +378,7 @@ fn rasterize_popover(buf: &mut [u8], key: &PopoverVisualKey) {
             );
         }
 
-        if let Some(font) = font.as_ref() {
+        if let Some(font) = font {
             let text_x = row_x + 22.0 * s;
             let text_w = (content_right - text_x - 6.0 * s).max(0.0);
             if text_w > 0.0 {

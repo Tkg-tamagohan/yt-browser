@@ -2046,7 +2046,7 @@ fn player_state_unchanged(prev: &PlayerState, next: &PlayerState) -> bool {
         && prev.media_title == next.media_title
         && prev.format == next.format
         && prev.audio_device == next.audio_device
-        && prev.sub_tracks == next.sub_tracks
+        && (Arc::ptr_eq(&prev.sub_tracks, &next.sub_tracks) || prev.sub_tracks == next.sub_tracks)
         && prev.sid == next.sid
         && prev.is_live == next.is_live
 }
@@ -2074,7 +2074,7 @@ fn player_card_display_changed(prev: &PlayerState, next: &PlayerState) -> bool {
         || prev.media_title != next.media_title
         || prev.format != next.format
         || prev.audio_device != next.audio_device
-        || prev.sub_tracks != next.sub_tracks
+        || (!Arc::ptr_eq(&prev.sub_tracks, &next.sub_tracks) && prev.sub_tracks != next.sub_tracks)
         || prev.sid != next.sid
         || prev.is_live != next.is_live
 }
@@ -2213,7 +2213,7 @@ mod tests {
             media_title: "Live Stream".to_string(),
             format: "best".to_string(),
             audio_device: "auto".to_string(),
-            sub_tracks: Vec::new(),
+            sub_tracks: Arc::from([]),
             sid: "no".to_string(),
             is_live,
         }

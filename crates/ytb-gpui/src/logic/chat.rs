@@ -6,7 +6,8 @@
 //! - ポップアップ窓の位置/サイズ復元判定と表示設定（イベント優先）管理
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
+use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
@@ -33,10 +34,19 @@ pub const CHAT_BATCH_WINDOW_MS: u64 = 100;
 pub const CHAT_POPUP_DEFAULT_WIDTH: f32 = 360.0;
 pub const CHAT_POPUP_DEFAULT_HEIGHT: f32 = 560.0;
 
-/// 表示済みチャットメッセージの 1 行（毎フレーム描画時の再確保を防ぐため `SharedString` と時刻キャッシュを保持）。
+/// 表示済みチャット行の最小メタ情報（`ChatEvent` との文字列二重保持を排除）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatItemEventMeta {
+    pub item_id: String,
+    pub kind: ChatKind,
+    pub posted_at_usec: i64,
+    pub hl: bool,
+}
+
+/// 表示済みチャットメッセージの 1 行（毎フレーム描画時の再確保と `ChatEvent` との文字列二重保持を排除）。
 #[derive(Clone, Debug)]
 pub struct ChatItem {
-    pub event: ChatEvent,
+    pub event: ChatItemEventMeta,
     pub deleted: bool,
     pub author: Option<SharedString>,
     pub amount: Option<SharedString>,
@@ -46,7 +56,11 @@ pub struct ChatItem {
 
 impl PartialEq for ChatItem {
     fn eq(&self, other: &Self) -> bool {
-        self.event == other.event && self.deleted == other.deleted
+        self.event == other.event
+            && self.deleted == other.deleted
+            && self.author == other.author
+            && self.amount == other.amount
+            && self.message == other.message
     }
 }
 
@@ -56,17 +70,21 @@ impl ChatItem {
     pub fn from_event(event: ChatEvent, deleted: bool) -> Self {
         let author = event
             .author_name
-            .as_deref()
             .filter(|s| !s.is_empty())
-            .map(|s| SharedString::from(s.to_owned()));
+            .map(SharedString::from);
         let amount = event
             .amount_display
-            .as_deref()
             .filter(|s| !s.is_empty())
-            .map(|s| SharedString::from(s.to_owned()));
-        let message = SharedString::from(event.message.clone());
+            .map(SharedString::from);
+        let message = SharedString::from(event.message);
+        let meta = ChatItemEventMeta {
+            item_id: event.item_id,
+            kind: event.kind,
+            posted_at_usec: event.posted_at_usec,
+            hl: event.hl,
+        };
         Self {
-            event,
+            event: meta,
             deleted,
             author,
             amount,
@@ -89,10 +107,80 @@ impl ChatItem {
     }
 }
 
+/// 既表示チャット項目のリングバッファ（`VecDeque<ChatItem>` による O(1) 先頭剪定と `&[ChatItem]` 互換を両立）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChatItemDeque {
+    inner: VecDeque<ChatItem>,
+}
+
+impl ChatItemDeque {
+    pub fn new() -> Self {
+        Self {
+            inner: VecDeque::new(),
+        }
+    }
+
+    pub fn from_vec(items: Vec<ChatItem>) -> Self {
+        let mut inner = VecDeque::from(items);
+        inner.make_contiguous();
+        Self { inner }
+    }
+
+    pub fn as_deque(&self) -> &VecDeque<ChatItem> {
+        &self.inner
+    }
+
+    pub fn as_slice(&self) -> &[ChatItem] {
+        let (front, back) = self.inner.as_slices();
+        debug_assert!(back.is_empty());
+        front
+    }
+
+    pub fn clear(&mut self) {
+        self.inner.clear();
+    }
+
+    pub fn iter_mut(&mut self) -> std::collections::vec_deque::IterMut<'_, ChatItem> {
+        self.inner.iter_mut()
+    }
+}
+
+impl Deref for ChatItemDeque {
+    type Target = [ChatItem];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[ChatItem]> for ChatItemDeque {
+    fn as_ref(&self) -> &[ChatItem] {
+        self.as_slice()
+    }
+}
+
+impl<'a> IntoIterator for &'a ChatItemDeque {
+    type Item = &'a ChatItem;
+    type IntoIter = std::slice::Iter<'a, ChatItem>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut ChatItemDeque {
+    type Item = &'a mut ChatItem;
+    type IntoIter = std::collections::vec_deque::IterMut<'a, ChatItem>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.inner.iter_mut()
+    }
+}
+
 /// パネル／ポップアップごとのチャット結合バッファ。
 #[derive(Clone, Debug, Default)]
 pub struct ChatBufferState {
-    pub items: Vec<ChatItem>,
+    pub items: ChatItemDeque,
     pub known_ids: HashSet<String>,
     pub deleted_ids: HashSet<String>,
     pub pending_events: Vec<ChatEvent>,
@@ -116,7 +204,7 @@ impl ChatBufferState {
             }
         }
         Self {
-            items: initial_items,
+            items: ChatItemDeque::from_vec(initial_items),
             known_ids,
             deleted_ids,
             pending_events: Vec::new(),
@@ -182,15 +270,28 @@ pub fn compact_chat_buffer(buf: &mut ChatBufferState, cap: usize) -> &[ChatItem]
         }
     }
 
+    // 2 倍容量の余白を確保しておき、先頭剪定（O(1) pop_front）後の連続スライス維持を償却 O(1) とする
+    let target_cap = cap.saturating_mul(2);
+    if buf.items.inner.capacity() < target_cap
+        && buf
+            .items
+            .inner
+            .len()
+            .saturating_add(buf.pending_events.len())
+            > cap
+    {
+        let additional = target_cap.saturating_sub(buf.items.inner.len());
+        buf.items.inner.reserve(additional);
+    }
+
     for e in buf.pending_events.drain(..) {
         let deleted = !e.item_id.is_empty() && buf.deleted_ids.contains(&e.item_id);
-        buf.items.push(ChatItem::from_event(e, deleted));
+        buf.items.inner.push_back(ChatItem::from_event(e, deleted));
     }
     buf.has_pending_deletes = false;
 
-    if buf.items.len() > cap {
-        let overflow = buf.items.len() - cap;
-        for evicted in buf.items.drain(..overflow) {
+    while buf.items.inner.len() > cap {
+        if let Some(evicted) = buf.items.inner.pop_front() {
             if !evicted.event.item_id.is_empty() {
                 buf.known_ids.remove(&evicted.event.item_id);
                 buf.deleted_ids.remove(&evicted.event.item_id);
@@ -202,7 +303,8 @@ pub fn compact_chat_buffer(buf: &mut ChatBufferState, cap: usize) -> &[ChatItem]
         buf.deleted_ids.retain(|id| buf.known_ids.contains(id));
     }
 
-    &buf.items
+    buf.items.inner.make_contiguous();
+    buf.items.as_slice()
 }
 
 /// タイマーを起動せず受信イベント・削除をメモリ内へ蓄積する（一時閉鎖中のパネル向け）。
@@ -971,5 +1073,42 @@ mod tests {
         assert_eq!(item_a, item_b);
         // オフセット変更時は再整形してキャッシュ更新する
         assert_eq!(item_a.formatted_time(540).as_ref(), "09:00:00");
+    }
+
+    /// CH-12: `VecDeque` ベースの先頭剪定と連続スライス互換・文字列二重保持解消を検証する。
+    #[test]
+    fn ch_12_vecdeque_head_pruning_across_wraps_and_compact_chat_item() {
+        // ChatItem は ChatEvent を丸ごと保持しないため、元イベント＋表示文字列の二重保持より小さい
+        assert!(
+            std::mem::size_of::<ChatItemEventMeta>() < std::mem::size_of::<ChatEvent>(),
+            "ChatItemEventMeta must drop duplicated string fields from ChatEvent"
+        );
+
+        let mut buf = ChatBufferState::new();
+        let cap = 16;
+        // 複数回のリングバッファ折り返しを跨ぐ連続投入と先頭剪定
+        for batch in 0..20 {
+            let mut evs = Vec::with_capacity(5);
+            for offset in 0..5 {
+                let seq = batch * 5 + offset;
+                evs.push(text_ev(&format!("m-{seq}"), &format!("msg {seq}")));
+            }
+            assert!(enqueue_chat_events(&mut buf, &evs));
+            let slice = compact_chat_buffer(&mut buf, cap);
+            assert!(slice.len() <= cap);
+            // Deref<[ChatItem]> と as_deque() が常に整合していること
+            assert_eq!(buf.items.len(), buf.items.as_deque().len());
+            assert!(buf.items.as_deque().as_slices().1.is_empty());
+        }
+
+        // 直近 16 件（m-84 ..= m-99）のみが順序通りに残り、古い ID は known_ids から回収済み
+        assert_eq!(buf.items.len(), cap);
+        let ids: Vec<&str> = buf.items.iter().map(|i| i.event.item_id.as_str()).collect();
+        let expected: Vec<String> = (84..100).map(|n| format!("m-{n}")).collect();
+        assert_eq!(ids, expected.iter().map(String::as_str).collect::<Vec<_>>());
+        assert!(!buf.known_ids.contains("m-0"));
+        assert!(!buf.known_ids.contains("m-83"));
+        assert!(buf.known_ids.contains("m-84"));
+        assert!(buf.known_ids.contains("m-99"));
     }
 }

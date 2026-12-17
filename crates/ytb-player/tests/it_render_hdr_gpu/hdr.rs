@@ -321,3 +321,76 @@ fn p9c_sar_003_swscale_converted_frame_preserves_sample_aspect_ratio() {
     assert_eq!((frame.sar_num, frame.sar_den), (2, 1));
     assert!((frame.display_aspect_ratio() - (8.0 / 3.0)).abs() < 0.0001);
 }
+
+#[test]
+fn p9c_color_001_yuvj420p_probe_and_render_preserve_full_range() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("yuvj420p_full.mkv");
+    // MJPEG は yuvj420p (フルレンジ 0..255) でエンコードされる。
+    // 左半分を黒 (RGB 0)、右半分を白 (RGB 255) のテスト映像を生成する。
+    let output = Command::new(ffmpeg_executable())
+        .args(["-hide_banner", "-v", "error", "-y"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=64x64:r=10:d=0.2,geq=r='if(lt(X,32),0,255)':g='if(lt(X,32),0,255)':b='if(lt(X,32),0,255)',format=yuvj420p",
+            "-c:v",
+            "mjpeg",
+            "-q:v",
+            "2",
+        ])
+        .arg(&input)
+        .output()
+        .expect("ffmpeg を起動できること");
+    assert!(
+        output.status.success(),
+        "ffmpeg failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let probe = probe_video_file(&input).unwrap();
+    assert_eq!(
+        probe.color_metadata.range,
+        ytb_player::hdr::VideoColorRange::Full,
+        "yuvj420p ストリームの probe 結果が Full レンジとなること"
+    );
+    let frame = decode_first_yuv420_frame(&input).unwrap();
+    let left_y = frame.y[32 * frame.width as usize + 8];
+    let right_y = frame.y[32 * frame.width as usize + 48];
+    assert!(
+        left_y <= 8,
+        "yuvj420p バイパスで黒が Limited 下限(16)へ持ち上がらないこと: left_y={left_y}"
+    );
+    assert!(
+        right_y >= 247,
+        "yuvj420p バイパスで白が Limited 上限(235)へ潰れないこと: right_y={right_y}"
+    );
+    let renderer = match GpuYuvRenderer::new_headless() {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("D3D11 デバイス作成不可のため描画確認をスキップ: {err}");
+            return;
+        }
+    };
+    let rendered = renderer
+        .render_offscreen_with_options(
+            &frame,
+            &RenderColorOptions {
+                metadata: probe.color_metadata,
+                ..RenderColorOptions::default()
+            },
+        )
+        .expect("yuvj420p フレームを描画できること");
+    let left_px = (32 * rendered.width as usize + 8) * 4;
+    let right_px = (32 * rendered.width as usize + 48) * 4;
+    assert!(
+        rendered.pixels[left_px] <= 8,
+        "Full レンジ描画で黒側が潰れず 0 近傍であること: got={}",
+        rendered.pixels[left_px]
+    );
+    assert!(
+        rendered.pixels[right_px] >= 247,
+        "Full レンジ描画で白側が飛ばず 255 近傍であること: got={}",
+        rendered.pixels[right_px]
+    );
+}

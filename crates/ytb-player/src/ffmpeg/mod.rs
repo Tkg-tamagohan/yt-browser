@@ -23,7 +23,7 @@ pub use handle::VideoPlaybackHandle;
 use hdr::{color_metadata_from_decoder, frame_from_video, probed_sample_aspect_ratio};
 
 #[cfg(test)]
-use crate::hdr::{HdrTransfer, YuvColorSpace};
+use crate::hdr::{HdrTransfer, VideoColorRange, YuvColorSpace};
 #[cfg(test)]
 use crate::model::TimedYuv420Frame;
 #[cfg(test)]
@@ -36,7 +36,7 @@ use ffmpeg::format::Pixel;
 #[cfg(test)]
 use handle::{join_decode_task_with_timeout, DecodeTask, FinishNotifier};
 #[cfg(test)]
-use hdr::{color_metadata_from_frame, copy_plane, frame_hdr_side_data};
+use hdr::{color_metadata_from_frame, convert_frame_to_yuv420, copy_plane, frame_hdr_side_data};
 #[cfg(test)]
 use hwdec::{
     configure_software_decoder_threading, find_hardware_decoder, hardware_get_format,

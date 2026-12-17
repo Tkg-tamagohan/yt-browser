@@ -1923,3 +1923,75 @@ fn i482_vid_06_reconnect_preroll_resets_invalid_data_counter() {
     stream.close();
     worker.join().expect("video worker join");
 }
+
+#[test]
+fn p9c_color_001_yuvj420p_bypass_forces_full_range_and_reuses_scaler_converted_buffer() {
+    use ffmpeg::util::color::Range;
+
+    // (1) Pixel::YUVJ420P かつ Range::Unspecified の場合でも、base が Limited であっても
+    // color_metadata_from_frame が VideoColorRange::Full へ強制すること（黒潰れ・白飛び防止）。
+    let base_limited = VideoColorMetadata {
+        color_space: YuvColorSpace::Bt709,
+        range: VideoColorRange::Limited,
+        transfer: HdrTransfer::Sdr,
+        ..VideoColorMetadata::default()
+    };
+    let mut yuvj_unspec = Video::new(Pixel::YUVJ420P, 16, 16);
+    yuvj_unspec.set_color_range(Range::Unspecified);
+    let meta_unspec = color_metadata_from_frame(&yuvj_unspec, base_limited);
+    assert_eq!(
+        meta_unspec.range,
+        VideoColorRange::Full,
+        "YUVJ420P + Unspecified は Full レンジへ強制されること"
+    );
+
+    // (2) Pixel::YUVJ420P かつ Range::JPEG でも Full レンジとなること。
+    let mut yuvj_jpeg = Video::new(Pixel::YUVJ420P, 16, 16);
+    yuvj_jpeg.set_color_range(Range::JPEG);
+    let meta_jpeg = color_metadata_from_frame(&yuvj_jpeg, base_limited);
+    assert_eq!(meta_jpeg.range, VideoColorRange::Full);
+
+    // (3) Pixel::YUVJ420P は swscale をバイパスし、scaler_state を生成せずに
+    // 0 / 255 のフルレンジ輝度値を丸めずそのままコピーすること。
+    let y_stride = yuvj_unspec.stride(0);
+    for row in 0..16 {
+        let line = &mut yuvj_unspec.data_mut(0)[row * y_stride..row * y_stride + 16];
+        line.fill(if row < 8 { 0 } else { 255 });
+    }
+    yuvj_unspec.data_mut(1).fill(128);
+    yuvj_unspec.data_mut(2).fill(128);
+
+    let mut scaler_state = None;
+    let yuv = convert_frame_to_yuv420(&yuvj_unspec, &mut scaler_state, (1, 1), None)
+        .expect("YUVJ420P を変換できること");
+    assert!(
+        scaler_state.is_none(),
+        "YUVJ420P は swscale を起動せずバイパスすること"
+    );
+    assert_eq!(yuv.y[0], 0, "黒レベル 0 が Limited クランプされないこと");
+    assert_eq!(
+        yuv.y[8 * 16],
+        255,
+        "白レベル 255 が Limited クランプされないこと"
+    );
+
+    // (4) 非 4:2:0 (YUV422P) では scaler_state 内の converted バッファが複数フレームで再利用されること。
+    let mut yuv422_a = Video::new(Pixel::YUV422P, 16, 16);
+    yuv422_a.data_mut(0).fill(64);
+    yuv422_a.data_mut(1).fill(128);
+    yuv422_a.data_mut(2).fill(128);
+    let out_a = convert_frame_to_yuv420(&yuv422_a, &mut scaler_state, (2, 1), None)
+        .expect("1 回目の YUV422P 変換に成功すること");
+    assert!(scaler_state.is_some());
+    assert_eq!((out_a.sar_num, out_a.sar_den), (2, 1));
+    assert_eq!(out_a.y[0], 64);
+
+    let mut yuv422_b = Video::new(Pixel::YUV422P, 16, 16);
+    yuv422_b.data_mut(0).fill(200);
+    yuv422_b.data_mut(1).fill(128);
+    yuv422_b.data_mut(2).fill(128);
+    let out_b = convert_frame_to_yuv420(&yuv422_b, &mut scaler_state, (2, 1), None)
+        .expect("2 回目の YUV422P 変換（converted 再利用）に成功すること");
+    assert_eq!((out_b.sar_num, out_b.sar_den), (2, 1));
+    assert_eq!(out_b.y[0], 200);
+}

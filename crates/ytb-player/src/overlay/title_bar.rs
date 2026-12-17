@@ -1,6 +1,8 @@
 //! 上端タイトルバーの視覚キー、RGBA8 ラスタライズ、および差分キャッシュ。
 
-use crate::subtitle::shared_system_font;
+use fontdue::Font;
+
+use crate::subtitle::shared_system_font_for_overlay;
 
 use super::layout::{compute_title_bar_layout, TitleBarButton};
 use super::raster::{
@@ -25,6 +27,7 @@ pub struct TitleBarVisualKey {
 #[derive(Debug, Default)]
 pub struct TitleBarOverlayCache {
     last_key: Option<TitleBarVisualKey>,
+    last_font_ready: bool,
     rgba: Vec<u8>,
     width: u32,
     height: u32,
@@ -52,7 +55,12 @@ impl TitleBarOverlayCache {
         if key.surface_width == 0 || key.bar_height_px == 0 {
             return None;
         }
-        if self.last_key.as_ref() == Some(&key) && !self.rgba.is_empty() {
+        let font = shared_system_font_for_overlay();
+        let font_ready = font.is_some();
+        if self.last_key.as_ref() == Some(&key)
+            && self.last_font_ready == font_ready
+            && !self.rgba.is_empty()
+        {
             return Some(RenderedOverlay {
                 width: self.width,
                 height: self.height,
@@ -64,11 +72,12 @@ impl TitleBarOverlayCache {
         let height = key.bar_height_px;
         let byte_len = width as usize * height as usize * 4;
         self.rgba.resize(byte_len, 0);
-        rasterize_title_bar(&mut self.rgba, &key);
+        rasterize_title_bar(&mut self.rgba, &key, font.as_deref());
         self.width = width;
         self.height = height;
         self.revision = self.revision.wrapping_add(1).max(1);
         self.rasterize_count += 1;
+        self.last_font_ready = font_ready;
         self.last_key = Some(key);
         Some(RenderedOverlay {
             width: self.width,
@@ -79,7 +88,7 @@ impl TitleBarOverlayCache {
     }
 }
 
-fn rasterize_title_bar(buf: &mut [u8], key: &TitleBarVisualKey) {
+fn rasterize_title_bar(buf: &mut [u8], key: &TitleBarVisualKey, font: Option<&Font>) {
     let w = key.surface_width as usize;
     let h = key.bar_height_px as usize;
     let scale = (key.scale_milli as f64 / 1000.0).max(0.25);
@@ -178,16 +187,16 @@ fn rasterize_title_bar(buf: &mut [u8], key: &TitleBarVisualKey) {
 
     // 3) タイトル文字列（幅 >= 200 px かつシステムフォント利用可能時）
     if layout.show_title && !key.title.is_empty() {
-        if let (Some(title_rect), Ok(font)) = (layout.title_rect, shared_system_font()) {
+        if let (Some(title_rect), Some(font)) = (layout.title_rect, font) {
             let font_size = (13.0 * scale as f32).clamp(10.0, 36.0);
             let max_w_px = (title_rect.width * scale) as f32;
-            let text = truncate_title_with_ellipsis(&font, &key.title, font_size, max_w_px);
+            let text = truncate_title_with_ellipsis(font, &key.title, font_size, max_w_px);
             if !text.is_empty() {
                 draw_text_in_box(
                     buf,
                     w,
                     h,
-                    &font,
+                    font,
                     &text,
                     font_size,
                     (title_rect.x * scale) as f32,
