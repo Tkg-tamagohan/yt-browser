@@ -689,6 +689,7 @@ impl WindowPlaybackLink {
             .store(has_video && !has_audio, Ordering::Release);
         self.first_frame_pending.store(has_video, Ordering::Release);
         self.session_eof_reached.store(false, Ordering::Release);
+        self.clear_render_failure();
         self.seek_revision.fetch_add(1, Ordering::AcqRel);
         if let Some(video) = self.playback().0 {
             let weak = Arc::downgrade(self);
@@ -839,6 +840,7 @@ impl WindowPlaybackLink {
         self.session_paused_for_cache
             .store(false, Ordering::Release);
         self.session_eof_reached.store(false, Ordering::Release);
+        self.clear_render_failure();
         self.seek_revision.fetch_add(1, Ordering::AcqRel);
         self.notify_wake();
     }

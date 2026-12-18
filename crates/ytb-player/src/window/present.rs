@@ -1,4 +1,5 @@
 use std::sync::Arc;
+#[cfg(any(windows, test))]
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
@@ -17,19 +18,25 @@ use crate::render::{
     GpuYuvRenderer, OverlayQuad, OverlaySlot, RenderColorOptions, SurfaceDrawResult,
 };
 
+#[cfg(any(windows, test))]
+use super::geometry::WindowWakeSchedule;
 #[cfg(windows)]
 use super::geometry::{decide_resize_waitable_step, ResizeWaitableDecision};
 use super::geometry::{
     numeric_window_id, resolve_geometry_position, sanitize_dar, sanitize_scale,
-    select_geometry_monitor, should_skip_redundant_present, WindowWakeSchedule,
+    select_geometry_monitor, should_skip_redundant_present,
 };
 use super::link::{parse_geometry, GeometrySpec, WindowControlState};
 use super::PlayerWindowApp;
 
+#[cfg(any(windows, test))]
 pub(super) const DEVICE_RECOVERY_BASE_BACKOFF: Duration = Duration::from_millis(100);
+#[cfg(any(windows, test))]
 pub(super) const DEVICE_RECOVERY_MAX_BACKOFF: Duration = Duration::from_millis(1600);
+#[cfg(any(windows, test))]
 pub(super) const DEVICE_RECOVERY_MAX_RETRIES: u32 = 5;
 
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum DeviceRecoveryDecision {
     RetryAt(Instant),
@@ -37,6 +44,7 @@ pub(super) enum DeviceRecoveryDecision {
 }
 
 /// D3D11 デバイスロスト復旧の指数バックオフと上限打ち切りを管理する純粋状態機械。
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) enum DeviceRecoveryState {
     #[default]
@@ -44,13 +52,14 @@ pub(super) enum DeviceRecoveryState {
     PendingRetry {
         consecutive_failures: u32,
         next_retry_at: Instant,
-        last_reason: String,
     },
     Exhausted {
         reason: String,
+        exhausted_generation: u64,
     },
 }
 
+#[cfg(any(windows, test))]
 impl DeviceRecoveryState {
     pub(super) fn is_healthy(&self) -> bool {
         matches!(self, Self::Healthy)
@@ -75,9 +84,25 @@ impl DeviceRecoveryState {
         *self = Self::Healthy;
     }
 
+    /// `Exhausted` 到達後に別世代の新規再生が開始された場合のみ再試行可能と判定する。
+    pub(super) fn should_retry_after_exhausted(&self, has_media: bool, generation: u64) -> bool {
+        matches!(
+            self,
+            Self::Exhausted {
+                exhausted_generation,
+                ..
+            } if has_media && generation != *exhausted_generation
+        )
+    }
+
+    pub(super) fn reset_for_new_session(&mut self) {
+        *self = Self::Healthy;
+    }
+
     pub(super) fn record_failure(
         &mut self,
         now: Instant,
+        generation: u64,
         reason: impl Into<String>,
     ) -> DeviceRecoveryDecision {
         let reason = reason.into();
@@ -89,11 +114,13 @@ impl DeviceRecoveryState {
             } => consecutive_failures.saturating_add(1),
             Self::Exhausted {
                 reason: existing_reason,
+                ..
             } => return DeviceRecoveryDecision::Exhausted(existing_reason.clone()),
         };
         if next_failures > DEVICE_RECOVERY_MAX_RETRIES {
             *self = Self::Exhausted {
                 reason: reason.clone(),
+                exhausted_generation: generation,
             };
             return DeviceRecoveryDecision::Exhausted(reason);
         }
@@ -102,7 +129,6 @@ impl DeviceRecoveryState {
         *self = Self::PendingRetry {
             consecutive_failures: next_failures,
             next_retry_at,
-            last_reason: reason,
         };
         DeviceRecoveryDecision::RetryAt(next_retry_at)
     }
@@ -110,6 +136,7 @@ impl DeviceRecoveryState {
 
 /// デバイスロスト復旧中・上限超過時の `about_to_wait` 起床スケジュール上書きを返す。
 /// `Healthy` 時は `None` を返し通常のフレーム・リサイズ・オーバーレイ起床へ委ねる。
+#[cfg(any(windows, test))]
 pub(super) fn device_recovery_wake_override(
     recovery: &DeviceRecoveryState,
 ) -> Option<WindowWakeSchedule> {
@@ -366,10 +393,12 @@ impl PlayerWindowApp {
         }
     }
 
+    #[cfg(any(windows, test))]
     pub(super) fn apply_device_recovery_failure(&mut self, now: Instant, reason: String) {
         self.force_repaint = false;
         self.scheduled_frame_redraw = false;
-        match self.device_recovery.record_failure(now, reason) {
+        let (_, _, generation) = self.link.playback();
+        match self.device_recovery.record_failure(now, generation, reason) {
             DeviceRecoveryDecision::RetryAt(next_retry_at) => {
                 let wait_ms = next_retry_at.saturating_duration_since(now).as_millis();
                 tracing::warn!(
@@ -464,7 +493,7 @@ impl PlayerWindowApp {
         self.scheduled_frame_redraw = false;
         self.last_drawn_visual_keys = crate::overlay::OverlayFrameVisualKeys::default();
         if let (Some(video), _, _) = self.link.playback() {
-            video.clear_queue_keep_cache();
+            video.evict_gpu_frames_on_device_lost();
         }
         // 同一 HWND へ新しいスワップチェーンを生成する前に旧 swapchain を必ず先に Drop し、
         // 続けて旧 renderer（ID3D11Device / Context / シェーダ・オーバーレイ GPU リソース）を破棄する。
@@ -898,6 +927,32 @@ impl PlayerWindowApp {
         }
     }
 
+    pub(super) fn accept_due_frame(&mut self, frame: crate::model::TimedYuv420Frame) -> bool {
+        #[cfg(windows)]
+        if self
+            .renderer
+            .as_ref()
+            .is_some_and(|renderer| !renderer.is_frame_compatible(&frame.frame))
+        {
+            return false;
+        }
+        self.current_frame = Some(frame);
+        self.current_frame_presented = false;
+        true
+    }
+
+    pub(super) fn prune_incompatible_current_frame(&mut self) {
+        #[cfg(windows)]
+        if self.current_frame.as_ref().is_some_and(|frame| {
+            self.renderer
+                .as_ref()
+                .is_some_and(|renderer| !renderer.is_frame_compatible(&frame.frame))
+        }) {
+            self.current_frame = None;
+            self.current_frame_presented = false;
+        }
+    }
+
     pub(super) fn redraw(&mut self) {
         if self.link.is_shutdown() || !self.is_surface_ready() {
             return;
@@ -973,10 +1028,9 @@ impl PlayerWindowApp {
             .unwrap_or_else(|| self.link.fallback_seconds());
         let mut has_new_frame = false;
         if let Some(frame) = video.take_due_frame(master_seconds) {
-            self.current_frame = Some(frame);
-            self.current_frame_presented = false;
-            has_new_frame = true;
+            has_new_frame = self.accept_due_frame(frame);
         }
+        self.prune_incompatible_current_frame();
         if should_skip_redundant_present(
             scheduled_only && !resized && !generation_changed,
             has_new_frame,
@@ -991,16 +1045,6 @@ impl PlayerWindowApp {
             }
             return;
         };
-        #[cfg(windows)]
-        if self
-            .renderer
-            .as_ref()
-            .is_some_and(|renderer| !renderer.is_frame_compatible(&frame.frame))
-        {
-            self.current_frame = None;
-            self.current_frame_presented = false;
-            return;
-        }
         // 動画切替による DAR 変化時は reference_area_px を不変のまま新寸法へ追従させる。
         let frame_dar = sanitize_dar(frame.frame.display_aspect_ratio());
         let dar_changed = self
@@ -1106,7 +1150,7 @@ impl PlayerWindowApp {
             SurfaceDrawResult::Outdated | SurfaceDrawResult::Lost => {
                 self.current_frame_presented = false;
                 self.reconfigure_surface();
-                if self.device_recovery.is_healthy() {
+                if self.is_device_recovery_healthy() {
                     self.force_repaint = true;
                 }
             }

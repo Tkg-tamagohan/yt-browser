@@ -1635,6 +1635,7 @@ fn sleep_03_link_state_wake_notify_fires_only_on_value_edge() {
 fn devlost_01_device_recovery_exponential_backoff_exhaustion_and_reset() {
     let mut state = DeviceRecoveryState::default();
     assert!(state.is_healthy());
+    assert_eq!(state.next_retry_at(), None);
     assert_eq!(device_recovery_wake_override(&state), None);
 
     let t0 = Instant::now();
@@ -1649,7 +1650,7 @@ fn devlost_01_device_recovery_exponential_backoff_exhaustion_and_reset() {
 
     for (idx, expected_delay) in expected_delays.iter().enumerate() {
         let now = t0 + Duration::from_secs(idx as u64);
-        let decision = state.record_failure(now, format!("attempt {} failed", idx + 1));
+        let decision = state.record_failure(now, 1, format!("attempt {} failed", idx + 1));
         assert_eq!(
             decision,
             DeviceRecoveryDecision::RetryAt(now + *expected_delay),
@@ -1657,6 +1658,7 @@ fn devlost_01_device_recovery_exponential_backoff_exhaustion_and_reset() {
             idx + 1,
             expected_delay
         );
+        assert_eq!(state.next_retry_at(), Some(now + *expected_delay));
         assert_eq!(
             device_recovery_wake_override(&state),
             Some(WindowWakeSchedule::WakeAt(now + *expected_delay))
@@ -1666,12 +1668,13 @@ fn devlost_01_device_recovery_exponential_backoff_exhaustion_and_reset() {
     // 途中成功時は連続失敗回数が 0 へリセットされ、次の失敗は再び 100ms から始まる。
     state.record_success();
     assert!(state.is_healthy());
+    assert_eq!(state.next_retry_at(), None);
     assert_eq!(device_recovery_wake_override(&state), None);
 
     for (idx, expected_delay) in expected_delays.iter().enumerate() {
         let now = t0 + Duration::from_secs(10 + idx as u64);
         assert_eq!(
-            state.record_failure(now, format!("second wave {}", idx + 1)),
+            state.record_failure(now, 1, format!("second wave {}", idx + 1)),
             DeviceRecoveryDecision::RetryAt(now + *expected_delay)
         );
     }
@@ -1679,18 +1682,25 @@ fn devlost_01_device_recovery_exponential_backoff_exhaustion_and_reset() {
     // 上限（初回 + 5 回リトライ = 6 回失敗）を超過すると Exhausted へ遷移し Wait へ収束する。
     let exhausted_at = t0 + Duration::from_secs(20);
     assert_eq!(
-        state.record_failure(exhausted_at, "final failure"),
+        state.record_failure(exhausted_at, 1, "final failure"),
         DeviceRecoveryDecision::Exhausted("final failure".to_string())
     );
+    assert_eq!(state.next_retry_at(), None);
     assert_eq!(
         device_recovery_wake_override(&state),
         Some(WindowWakeSchedule::Wait)
     );
     // Exhausted 後の追加失敗も既存の Exhausted 理由を保持する。
     assert_eq!(
-        state.record_failure(exhausted_at + Duration::from_secs(1), "ignored"),
+        state.record_failure(exhausted_at + Duration::from_secs(1), 1, "ignored"),
         DeviceRecoveryDecision::Exhausted("final failure".to_string())
     );
+    // 同一世代またはメディアなし状態では再試行しないが、別世代の新規メディア開始時は再試行可能になる。
+    assert!(!state.should_retry_after_exhausted(false, 2));
+    assert!(!state.should_retry_after_exhausted(true, 1));
+    assert!(state.should_retry_after_exhausted(true, 2));
+    state.reset_for_new_session();
+    assert!(state.is_healthy());
 }
 
 #[test]
@@ -1801,4 +1811,133 @@ fn devlost_03_wait_for_newer_renderer_wakes_on_new_generation_and_unavailable() 
     assert!(link
         .wait_for_newer_renderer(new_gen, Duration::from_secs(5), Some(&cancel))
         .is_none());
+}
+
+#[test]
+fn devlost_09_exhausted_clears_render_failure_on_playback_change_and_retries_next_generation() {
+    let link = Arc::new(WindowPlaybackLink::new());
+    let video_gen1 = Arc::new(crate::ffmpeg::VideoPlaybackShared::with_cache_capacity(
+        crate::model::VideoParams {
+            width: 16,
+            height: 16,
+            fps: 60.0,
+            sar_num: 1,
+            sar_den: 1,
+        },
+        crate::hdr::VideoColorMetadata::default(),
+        1024,
+    ));
+    link.set_playback(Some(Arc::clone(&video_gen1)), None, 0.0, 10.0, 1);
+
+    let mut app = PlayerWindowApp::new(Arc::clone(&link), "test".to_string(), None);
+    let base = Instant::now();
+    for idx in 0..=DEVICE_RECOVERY_MAX_RETRIES {
+        app.apply_device_recovery_failure(
+            base + Duration::from_secs(u64::from(idx)),
+            format!("attempt {idx}"),
+        );
+    }
+    assert!(link.render_failure().is_some());
+    assert!(!app.device_recovery.should_retry_after_exhausted(true, 1));
+
+    // 現行ストリーム終了（clear_playback）で古い render_failure が消費・消去され、
+    // 次動画へ連鎖エラーを持ち越さないこと。
+    link.clear_playback(1);
+    assert!(link.render_failure().is_none());
+    assert!(!app.device_recovery.should_retry_after_exhausted(false, 1));
+
+    // 別世代（generation=2）の新規再生開始時は Exhausted から再試行可能となること。
+    link.report_render_failure("[stage: render, reason: stale] stale".to_string());
+    link.set_playback(Some(video_gen1), None, 0.0, 10.0, 2);
+    assert!(
+        link.render_failure().is_none(),
+        "set_playback でも旧 render_failure がクリアされること"
+    );
+    assert!(app.device_recovery.should_retry_after_exhausted(true, 2));
+    app.device_recovery.reset_for_new_session();
+    assert!(app.is_device_recovery_healthy());
+}
+
+#[cfg(windows)]
+#[test]
+fn devlost_11_incompatible_gpu_frame_is_pruned_before_clear_surface_branch() {
+    let renderer_old = GpuYuvRenderer::new_headless_warp().expect("old warp renderer");
+    let renderer_new = Arc::new(GpuYuvRenderer::new_headless_warp().expect("new warp renderer"));
+    let old_ctx = renderer_old.shared_device_context();
+    let mut ring = crate::render::D3d11ZeroCopyRing::new(old_ctx.clone());
+    let desc = windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC {
+        Width: 16,
+        Height: 16,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: windows::Win32::Graphics::Direct3D11::D3D11_USAGE_DEFAULT,
+        BindFlags: windows::Win32::Graphics::Direct3D11::D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut tex = None;
+    unsafe {
+        old_ctx
+            .device()
+            .CreateTexture2D(&desc, None, Some(&mut tex))
+    }
+    .expect("create nv12 tex");
+    let tex = tex.expect("nv12 tex");
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let stale_gpu = ring
+        .copy_from_array_slice(&tex, 0, 16, 16, false, &cancel)
+        .expect("ring copy")
+        .expect("gpu frame");
+    let stale_frame = TimedYuv420Frame::new(
+        1.0,
+        crate::model::Yuv420Frame::new_gpu(16, 16, 8, 1, 1, false, stale_gpu),
+    );
+    let cpu_frame = TimedYuv420Frame::new(
+        2.0,
+        crate::model::Yuv420Frame::new_planar(
+            16,
+            16,
+            8,
+            1,
+            1,
+            false,
+            vec![16; 256],
+            vec![128; 64],
+            vec![128; 64],
+        ),
+    );
+
+    let link = Arc::new(WindowPlaybackLink::new());
+    let mut app = PlayerWindowApp::new(link, "test".to_string(), None);
+    app.renderer = Some(renderer_new);
+    app.surface_cleared = false;
+    app.current_frame_presented = true;
+
+    // 新規取得した旧世代 GPU フレームは拒否され、current_frame へ格納されない。
+    assert!(!app.accept_due_frame(stale_frame.clone()));
+    assert!(app.current_frame.is_none());
+
+    // 既存 current_frame に旧世代 GPU フレームが残っていた場合は破棄され、
+    // should_skip_redundant_present=false かつ current_frame=None で初回 clear_surface_once 経路へ合流する。
+    app.current_frame = Some(stale_frame);
+    app.current_frame_presented = true;
+    app.prune_incompatible_current_frame();
+    assert!(app.current_frame.is_none());
+    assert!(!app.current_frame_presented);
+    assert!(!should_skip_redundant_present(
+        true,
+        false,
+        app.current_frame_presented,
+        app.surface_cleared,
+    ));
+
+    // CPU フレームは新世代レンダラでも互換として受理される。
+    assert!(app.accept_due_frame(cpu_frame));
+    assert!(app.current_frame.is_some());
+    assert!(!app.current_frame_presented);
 }

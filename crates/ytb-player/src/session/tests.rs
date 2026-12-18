@@ -6,7 +6,14 @@ use crate::audio::{AudioSinkHandle, NullAudioSink};
 use crate::error::YtbError;
 
 fn default_shared_zero_copy_device() -> SharedZeroCopyDevice {
-    SharedZeroCopyDevice::default()
+    #[cfg(windows)]
+    {
+        SharedZeroCopyDevice::default()
+    }
+    #[cfg(not(windows))]
+    {
+        SharedZeroCopyDevice
+    }
 }
 #[allow(clippy::too_many_arguments)]
 fn load_media_file(

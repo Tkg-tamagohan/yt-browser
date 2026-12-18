@@ -897,6 +897,40 @@ impl VideoPlaybackShared {
         *self.error.lock().expect("video error poisoned") = None;
     }
 
+    /// D3D11 デバイスロスト時に待機キュー・`step_frame`・`last_presented` に残る
+    /// GPU ゼロコピーフレーム参照を破棄し、旧 `ID3D11Device` の COM 参照を解放する。
+    /// `clear_queue_keep_cache()` と異なり、セッション制御用の `eof_reached` と `error` は保持する。
+    pub fn evict_gpu_frames_on_device_lost(&self) {
+        {
+            let mut queue = self.queue.lock().expect("video queue poisoned");
+            queue.clear_and_shrink();
+        }
+        self.queue_bytes.store(0, Ordering::Release);
+        self.queue_space_available.notify_all();
+        {
+            let mut step = self.step_frame.lock().expect("step frame poisoned");
+            if step
+                .as_ref()
+                .is_some_and(|frame| frame.frame.is_gpu_zero_copy())
+            {
+                *step = None;
+            }
+        }
+        {
+            let mut last = self.last_presented.lock().expect("last presented poisoned");
+            if last
+                .as_ref()
+                .is_some_and(|frame| frame.frame.is_gpu_zero_copy())
+            {
+                *last = None;
+            }
+        }
+        *self
+            .last_gpu_async_peak_nits
+            .lock()
+            .expect("last gpu async peak nits poisoned") = None;
+    }
+
     #[cfg(test)]
     pub(crate) fn push_test_frame_for_pacing(&self, frame: TimedYuv420Frame) {
         self.push_frame(frame);

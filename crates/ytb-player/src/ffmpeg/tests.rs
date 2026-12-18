@@ -2224,3 +2224,81 @@ fn devlost_07_decoder_invalidated_device_reinitializes_with_newer_device_provide
     stream.close();
     worker.join().expect("video worker join");
 }
+
+#[test]
+fn devlost_10_evict_gpu_frames_on_device_lost_preserves_eof_and_error() {
+    let shared = make_test_video_shared();
+    shared.push_frame_for_generation(test_timed_frame(0.5), 0);
+    shared.push_frame_for_generation(test_timed_frame(1.0), 0);
+    // CPU フレームの step_frame は保持され、キュー内フレームは解放される。
+    shared.present_step_frame(test_timed_frame(0.25));
+    shared.set_eof_for_generation(0);
+    shared.set_decode_error_for_generation("primary decode error".to_string(), 0);
+
+    assert!(shared.is_eof());
+    assert!(shared.failure().is_some());
+    assert!(shared.front_pts_seconds().is_some());
+
+    shared.evict_gpu_frames_on_device_lost();
+
+    assert!(
+        shared.front_pts_seconds().is_none(),
+        "待機キュー内のフレームが破棄されること"
+    );
+    assert!(
+        shared.is_eof(),
+        "デバイスロスト破棄で eof_reached が巻き戻されないこと"
+    );
+    assert_eq!(
+        shared.failure().map(|f| f.message),
+        Some("primary decode error".to_string()),
+        "デバイスロスト破棄で一次デコードエラーが消去されないこと"
+    );
+    assert!(
+        shared.has_step_frame(),
+        "CPU step_frame は誤破棄されず保持されること"
+    );
+
+    // GPU ゼロコピーフレームが step_frame に乗っている場合は確実に解放されること。
+    #[cfg(windows)]
+    {
+        let renderer = crate::render::GpuYuvRenderer::new_headless_warp().expect("warp renderer");
+        let ctx = renderer.shared_device_context();
+        let mut ring = crate::render::D3d11ZeroCopyRing::new(ctx.clone());
+        let desc = windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC {
+            Width: 16,
+            Height: 16,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: windows::Win32::Graphics::Direct3D11::D3D11_USAGE_DEFAULT,
+            BindFlags: windows::Win32::Graphics::Direct3D11::D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut tex = None;
+        unsafe { ctx.device().CreateTexture2D(&desc, None, Some(&mut tex)) }
+            .expect("create nv12 tex");
+        let tex = tex.expect("nv12 tex");
+        let cancel = AtomicBool::new(false);
+        let gpu = ring
+            .copy_from_array_slice(&tex, 0, 16, 16, false, &cancel)
+            .expect("ring copy")
+            .expect("gpu frame");
+        let gpu_timed =
+            TimedYuv420Frame::new(1.5, Yuv420Frame::new_gpu(16, 16, 8, 1, 1, false, gpu));
+        shared.present_step_frame(gpu_timed);
+        assert!(shared.has_step_frame());
+        shared.evict_gpu_frames_on_device_lost();
+        assert!(
+            !shared.has_step_frame(),
+            "GPU step_frame はデバイスロスト時に確実に破棄されること"
+        );
+        assert!(shared.is_eof());
+        assert!(shared.failure().is_some());
+    }
+}

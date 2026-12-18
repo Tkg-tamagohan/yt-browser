@@ -51,6 +51,7 @@ use geometry::{
     WindowWakeSchedule, OVERLAY_AUTO_HIDE_DELAY,
 };
 use input::ActiveControlDrag;
+#[cfg(any(windows, test))]
 use present::{device_recovery_wake_override, DeviceRecoveryState};
 #[cfg(test)]
 use present::{
@@ -119,6 +120,7 @@ struct PlayerWindowApp {
     modifiers: ModifiersState,
     timer_resolution: PlaybackTimerResolution,
     execution_state: PlaybackExecutionState,
+    #[cfg(any(windows, test))]
     device_recovery: DeviceRecoveryState,
     pending_resize: Option<(u32, u32)>,
     #[cfg(windows)]
@@ -199,6 +201,7 @@ impl PlayerWindowApp {
             modifiers: ModifiersState::empty(),
             timer_resolution: PlaybackTimerResolution::default(),
             execution_state: PlaybackExecutionState::default(),
+            #[cfg(any(windows, test))]
             device_recovery: DeviceRecoveryState::default(),
             pending_resize: None,
             #[cfg(windows)]
@@ -242,6 +245,17 @@ impl PlayerWindowApp {
             last_inner_size: None,
             #[cfg(not(windows))]
             pending_dar_correction: None,
+        }
+    }
+
+    fn is_device_recovery_healthy(&self) -> bool {
+        #[cfg(any(windows, test))]
+        {
+            self.device_recovery.is_healthy()
+        }
+        #[cfg(not(any(windows, test)))]
+        {
+            true
         }
     }
 
@@ -684,7 +698,7 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: WindowUserEvent) {
         match event {
             WindowUserEvent::Wake => {
-                if self.device_recovery.is_healthy() {
+                if self.is_device_recovery_healthy() {
                     self.force_repaint = true;
                     if let Some(window) = &self.window {
                         window.request_redraw();
@@ -696,7 +710,7 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
                 // 期限未到達フレームに対する旧フレームの重複 Present を防ぐ。
                 // 一時停止中または新世代の第 1 フレーム未提示状態（current_frame.is_none）かつ
                 // 可視状態のときのみシーク後・初期フレーム到着を即時反映させる。
-                if self.device_recovery.is_healthy()
+                if self.is_device_recovery_healthy()
                     && (self.link.playback_paused() || self.current_frame.is_none())
                     && !self.is_window_hidden()
                 {
@@ -775,6 +789,16 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
         self.flush_pending_drag(false);
         let (video, audio, generation) = self.link.playback();
         let has_media = video.is_some() || audio.is_some();
+        #[cfg(windows)]
+        if self.renderer.is_none()
+            && self
+                .device_recovery
+                .should_retry_after_exhausted(has_media, generation)
+        {
+            self.device_recovery.reset_for_new_session();
+            self.link.set_renderer_recovering();
+            self.attempt_device_recovery(Instant::now());
+        }
         let paused = self.link.playback_paused();
         self.execution_state.set_active(should_keep_display_awake(
             has_media,
@@ -855,6 +879,7 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
                 self.attempt_device_recovery(now);
             }
         }
+        #[cfg(any(windows, test))]
         if let Some(recovery_schedule) = device_recovery_wake_override(&self.device_recovery) {
             self.timer_resolution.set_playing(false);
             match recovery_schedule {

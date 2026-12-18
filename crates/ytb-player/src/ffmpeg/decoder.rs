@@ -106,7 +106,7 @@ fn reinitialize_d3d11_zero_copy_or_fallback(
     seek_edge.latest_skipped_raw = None;
     pending_hardware_packets.clear();
     *pending_hardware_bytes = 0;
-    shared.clear_queue_keep_cache();
+    shared.evict_gpu_frames_on_device_lost();
 
     if cancel.load(Ordering::Acquire) {
         return D3d11ReinitOutcome::Cancelled;
