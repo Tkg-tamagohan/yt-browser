@@ -50,9 +50,16 @@ fn focus_win32(window_id: Option<i64>, pid: Option<u32>, instance_id: u32) -> Re
 
     /// `window-id` が取れたときは HWND として優先。無ければ mpv プロセスの
     /// 可視トップレベル窓を列挙して特定する（FR-42、仕様決定 BR）。
+    ///
+    /// # Safety
+    ///
+    /// `window_id` が指定される場合、対象 mpv プロセス由来の有効なウィンドウハンドル候補であること。
+    /// 返却される `HWND` は OS 側が所有するため、呼び出し側は解放してはならない。
     unsafe fn hwnd_of(window_id: Option<i64>, pid: Option<u32>) -> Option<HWND> {
         if let Some(id) = window_id.and_then(native_window_id) {
             let hwnd = id as HWND;
+            // SAFETY: `hwnd` は正値検証済みの候補ハンドルであり、`IsWindow` は無効ハンドルにも
+            // 安全に 0 を返す読み取り専用 Win32 API のためメモリ破壊や所有権移動は起きない。
             if unsafe { IsWindow(hwnd) } != 0 {
                 return Some(hwnd);
             }
@@ -63,10 +70,20 @@ fn focus_win32(window_id: Option<i64>, pid: Option<u32>, instance_id: u32) -> Re
             pid: u32,
             out: Vec<HWND>,
         }
+        /// `EnumWindows` コールバック。対象 PID の可視ウィンドウを収集する。
+        ///
+        /// # Safety
+        ///
+        /// `EnumWindows` から同一スレッド上で同期呼び出しされ、`lparam` は呼び出し元 `hwnd_of` の
+        /// スタック上にある有効かつ独占アクセス可能な `*mut Ctx`（列挙完了まで生存）であること。
         unsafe extern "system" fn collect(hwnd: HWND, lparam: isize) -> i32 {
+            // SAFETY: `lparam` は `EnumWindows` に渡した `&mut ctx`（非 null・適切アライン・
+            // 列挙完了まで生存）であり、`EnumWindows` は逐次実行のため可変参照の競合は起きない。
             let ctx = unsafe { &mut *(lparam as *mut Ctx) };
             let mut wpid = 0u32;
+            // SAFETY: `hwnd` は `EnumWindows` が列挙したハンドル、`&mut wpid` は有効な出力先である。
             let tid = unsafe { GetWindowThreadProcessId(hwnd, &mut wpid) };
+            // SAFETY: `hwnd` は `EnumWindows` が列挙したハンドルであり、可視判定のみで副作用はない。
             if tid != 0 && wpid == ctx.pid && unsafe { IsWindowVisible(hwnd) } != 0 {
                 ctx.out.push(hwnd);
             }
@@ -76,6 +93,8 @@ fn focus_win32(window_id: Option<i64>, pid: Option<u32>, instance_id: u32) -> Re
             pid,
             out: Vec::new(),
         };
+        // SAFETY: `collect` は `WNDENUMPROC` 規約を満たし、`&mut ctx` は `EnumWindows` が
+        // 同期的に返るまでスタック上で有効かつ他から参照されない。
         let _ = unsafe { EnumWindows(Some(collect), &mut ctx as *mut Ctx as isize) };
         ctx.out.into_iter().next()
     }
@@ -84,7 +103,15 @@ fn focus_win32(window_id: Option<i64>, pid: Option<u32>, instance_id: u32) -> Re
     /// で拒否された場合は現在のフォアグラウンド窓スレッドへ入力を
     /// アタッチしてから再試行する（AttachThreadInput 共有で権限を引き継ぐ
     /// 定石）。最小化中は `SW_RESTORE` で先に戻す。
+    ///
+    /// # Safety
+    ///
+    /// `hwnd` は事前に `IsWindow` または `EnumWindows` で確認済みのトップレベル `HWND` であること。
+    /// 本関数はハンドルを所有・解放せず、スレッド入力キューの共有は関数内で必ず解除する。
     unsafe fn bring_to_foreground(hwnd: HWND) -> bool {
+        // SAFETY: `hwnd` は呼び出し元で確認済みのトップレベル `HWND`。
+        // 各 Win32 ウィンドウ管理 API はハンドル所有権を変更せず、`GetWindowThreadProcessId` は
+        // 第 2 引数 NULL を許容する。`AttachThreadInput` はアタッチ後に対で必ずデタッチ（0）する。
         unsafe {
             if IsIconic(hwnd) != 0 {
                 ShowWindow(hwnd, SW_RESTORE);
@@ -110,8 +137,11 @@ fn focus_win32(window_id: Option<i64>, pid: Option<u32>, instance_id: u32) -> Re
         }
     }
 
+    // SAFETY: `window_id` と `pid` は対象 mpv プロセスから取得した識別子であり、`hwnd_of` の前提を満たす。
     match unsafe { hwnd_of(window_id, pid) } {
         Some(hwnd) => {
+            // SAFETY: `hwnd` は直前の `hwnd_of` で `IsWindow` または `EnumWindows` により
+            // 存在確認された `HWND` であり、`bring_to_foreground` の前提を満たす。
             if unsafe { bring_to_foreground(hwnd) } {
                 Ok(())
             } else {

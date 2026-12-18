@@ -28,6 +28,8 @@ pub(super) fn sample_aspect_ratio(value: ffmpeg::Rational) -> (u32, u32) {
 pub(super) fn stream_sample_aspect_ratio(
     stream: &ffmpeg::format::stream::Stream<'_>,
 ) -> (u32, u32) {
+    // SAFETY: `stream` は `ffmpeg-next` が借用保証する有効な `AVStream` 参照であり、
+    // `as_ptr()` は非 null かつ初期化済み構造体を指す（読み取り専用フィールド参照のみ）。
     let value = unsafe { (*stream.as_ptr()).sample_aspect_ratio };
     let numerator = u32::try_from(value.num).unwrap_or(0);
     let denominator = u32::try_from(value.den).unwrap_or(0);
@@ -39,6 +41,8 @@ pub(super) fn codec_parameters_sample_aspect_ratio(
 ) -> (u32, u32) {
     // ffmpeg-next は codecpar の sample_aspect_ratio を公開しないため、
     // demuxer が保持する AVCodecParameters から直接読む。
+    // SAFETY: `parameters` は有効な借用参照であり、`as_ptr()` は非 null かつ初期化済みの
+    // `AVCodecParameters` 構造体を指す（読み取り専用フィールド参照のみ）。
     let value = unsafe { (*parameters.as_ptr()).sample_aspect_ratio };
     let numerator = u32::try_from(value.num).unwrap_or(0);
     let denominator = u32::try_from(value.den).unwrap_or(0);

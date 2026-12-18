@@ -161,7 +161,8 @@ fn reinitialize_d3d11_zero_copy_or_fallback(
     }
 }
 
-// decoder は生成スレッドから worker へ一度だけ移し、以後は worker だけが触れる。
+// SAFETY: decoder は生成スレッドから worker スレッドへ一度だけ所有権を移し、
+// 以後は worker 単一スレッドだけが FFmpeg コンテキストへアクセスするため Send は安全。
 unsafe impl Send for PreparedVideoDecoder {}
 
 fn active_video_decoder_backend(prepared: &PreparedVideoDecoder) -> &'static str {
@@ -1057,6 +1058,10 @@ fn is_hardware_frame_format(format: Pixel) -> bool {
 /// 寸法やフォーマットが一致する定常フレームでは `av_frame_get_buffer`（大規模 `VirtualAlloc`）
 /// を回避し、不一致時または初回のみ `av_frame_unref` 後に再確保する。
 fn transfer_hardware_frame_reused(frame: &Video, dst: &mut Video) -> Result<(), YtbError> {
+    // SAFETY: `frame.as_ptr()` は共有借用中の有効な HW `AVFrame*`、`dst.as_mut_ptr()` は
+    // 独占可変借用中の有効な `AVFrame*`（互いに非エイリアス）。寸法不一致または非書込可能時に
+    // `av_frame_unref` で安全に解放したうえで `av_hwframe_transfer_data` を実行し、
+    // 成功後にスカラー属性のみを `copy_reused_transfer_scalar_props` で転写する。
     unsafe {
         let dst_ptr = dst.as_mut_ptr();
         let src_ptr = frame.as_ptr();
@@ -1082,23 +1087,34 @@ fn transfer_hardware_frame_reused(frame: &Video, dst: &mut Video) -> Result<(), 
     Ok(())
 }
 
+/// HW 転送先の再利用 `AVFrame` から既存 side_data を除去し、色空間・SAR 等のスカラー属性のみを転写する。
+///
+/// # Safety
+///
+/// `dst_ptr` は有効かつ独占的に書き込み可能な `AVFrame*`、`src_ptr` は有効かつ読み取り可能な
+/// `AVFrame*` であること（`dst_ptr` の既存 `side_data` は FFmpeg API 経由で解放される）。
 pub(super) unsafe fn copy_reused_transfer_scalar_props(
     dst_ptr: *mut ffmpeg::ffi::AVFrame,
     src_ptr: *const ffmpeg::ffi::AVFrame,
 ) {
-    loop {
-        if (*dst_ptr).nb_side_data <= 0 {
-            break;
+    // SAFETY: 本関数の `# Safety` 契約により、`dst_ptr` は有効かつ独占的に書き込み可能な `AVFrame*`、
+    // `src_ptr` は有効かつ読み取り可能な `AVFrame*` である。既存 side_data を順次除去したうえで
+    // スカラー色空間・SAR 属性のみをコピーする。
+    unsafe {
+        loop {
+            if (*dst_ptr).nb_side_data <= 0 {
+                break;
+            }
+            let sd_type = (*(*(*dst_ptr).side_data)).type_;
+            ffmpeg::ffi::av_frame_remove_side_data(dst_ptr, sd_type);
         }
-        let sd_type = (*(*(*dst_ptr).side_data)).type_;
-        ffmpeg::ffi::av_frame_remove_side_data(dst_ptr, sd_type);
+        (*dst_ptr).sample_aspect_ratio = (*src_ptr).sample_aspect_ratio;
+        (*dst_ptr).color_range = (*src_ptr).color_range;
+        (*dst_ptr).colorspace = (*src_ptr).colorspace;
+        (*dst_ptr).color_primaries = (*src_ptr).color_primaries;
+        (*dst_ptr).color_trc = (*src_ptr).color_trc;
+        (*dst_ptr).chroma_location = (*src_ptr).chroma_location;
     }
-    (*dst_ptr).sample_aspect_ratio = (*src_ptr).sample_aspect_ratio;
-    (*dst_ptr).color_range = (*src_ptr).color_range;
-    (*dst_ptr).colorspace = (*src_ptr).colorspace;
-    (*dst_ptr).color_primaries = (*src_ptr).color_primaries;
-    (*dst_ptr).color_trc = (*src_ptr).color_trc;
-    (*dst_ptr).chroma_location = (*src_ptr).chroma_location;
 }
 
 pub(super) fn record_skipped_seek_frame(
@@ -1127,6 +1143,8 @@ struct ScratchFrameUnrefGuard<'a>(&'a mut Video);
 
 impl Drop for ScratchFrameUnrefGuard<'_> {
     fn drop(&mut self) {
+        // SAFETY: `self.0.as_mut_ptr()` は独占借用中の有効な `AVFrame*` であり、
+        // `av_frame_unref` は内部の参照カウント済みバッファだけを解放して `AVFrame` 本体は有効に保つ。
         unsafe {
             ffmpeg::ffi::av_frame_unref(self.0.as_mut_ptr());
         }

@@ -69,6 +69,9 @@ impl GpuYuvRenderer {
         let peak_started = crate::model::perf_stages::start();
         let _guard = self.device_lock.lock();
         self.dispatch_peak_compute_locked(frame, gpu, &self.peak_staging_buf)?;
+        // SAFETY: 直前で `device_lock` を獲得済み。`peak_staging_buf` は 4 バイトの
+        // `D3D11_USAGE_STAGING`（`CPU_ACCESS_READ`）バッファであり、`Map` 成功時の `mapped.pData` は
+        // 4 バイトアライン済みの読み取り可能領域を指す。読み取り直後に必ず `Unmap` する。
         let max_quantized = unsafe {
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
@@ -141,6 +144,8 @@ impl GpuYuvRenderer {
         // 非ブロッキング回収し、両方完了していても常に最新フレームのピーク値が last_peak_nits に残るようにする。
         for idx in [write_idx, read_idx] {
             if let Some(pending) = state.pending[idx] {
+                // SAFETY: 直前で `device_lock` を獲得済み。`peak_async_staging_bufs[idx]` は 4 バイトの
+                // 読み取り用ステージングバッファであり、`Map(..., DO_NOT_WAIT)` 成功時のみ `u32` を読み取って即 `Unmap` する。
                 unsafe {
                     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                     if self
@@ -175,6 +180,7 @@ impl GpuYuvRenderer {
         }
         if still_drawing && flush_if_pending {
             // Present を伴わないヘッドレス呼び出しでもコマンドが GPU へ確実に送信されるよう非同期 Flush する。
+            // SAFETY: 直前で `device_lock` を獲得済みであり、有効な `ID3D11DeviceContext` への非同期 Flush 発行。
             unsafe { self.context.Flush() };
         }
         let already_in_flight = state.pending.iter().any(|slot| {
@@ -228,6 +234,8 @@ impl GpuYuvRenderer {
         let groups_x = frame.width.div_ceil(4).div_ceil(16).max(1);
         let groups_y = frame.height.div_ceil(4).div_ceil(16).max(1);
         self.bind_cs_peak_if_changed_locked(is_array);
+        // SAFETY: 呼び出し元で `device_lock` 獲得済み（`_locked` 契約）。全 COM リソースは
+        // 同一 `ID3D11Device` 上の有効参照であり、`Dispatch` 後に SRV/UAV 束縛を `None` 解除して `CopyResource` する。
         unsafe {
             self.context
                 .ClearUnorderedAccessViewUint(&self.peak_uav, &[0, 0, 0, 0]);
@@ -296,6 +304,8 @@ pub(super) fn create_peak_compute_buffers(
         StructureByteStride: 0,
     };
     let mut uav_buf = None;
+    // SAFETY: `device` は有効な `ID3D11Device`、`uav_desc` は有効な 4 バイト raw UAV バッファ記述子。
+    // 生成された COM バッファ所有権は `Option<ID3D11Buffer>` が管理する。
     unsafe { device.CreateBuffer(&uav_desc, None, Some(&mut uav_buf)) }
         .map_err(|e| YtbError::Render(format!("HDR peak UAV buffer 作成失敗: {e}")))?;
     let uav_buf = uav_buf.ok_or_else(|| YtbError::Render("HDR peak UAV buffer が null".into()))?;
@@ -312,6 +322,8 @@ pub(super) fn create_peak_compute_buffers(
         },
     };
     let mut uav = None;
+    // SAFETY: `device` と `uav_buf` は同一デバイス上の有効な COM 参照、`view_desc` は有効な記述子。
+    // 生成された UAV の COM 所有権は `Option` が管理する。
     unsafe { device.CreateUnorderedAccessView(&uav_buf, Some(&view_desc), Some(&mut uav)) }
         .map_err(|e| YtbError::Render(format!("HDR peak UAV 作成失敗: {e}")))?;
     let uav = uav.ok_or_else(|| YtbError::Render("HDR peak UAV が null".into()))?;
@@ -326,6 +338,8 @@ pub(super) fn create_peak_compute_buffers(
             StructureByteStride: 0,
         };
         let mut staging_buf = None;
+        // SAFETY: `device` は有効な `ID3D11Device`、`staging_desc` は有効な 4 バイト読み取り用記述子。
+        // 生成された COM バッファ所有権は `Option` が管理する。
         unsafe { device.CreateBuffer(&staging_desc, None, Some(&mut staging_buf)) }
             .map_err(|e| YtbError::Render(format!("HDR peak staging buffer 作成失敗: {e}")))?;
         staging_buf.ok_or_else(|| YtbError::Render("HDR peak staging buffer が null".into()))

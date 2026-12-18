@@ -3,6 +3,14 @@ resolver = "2"
 members = ["crates/ytb-core", "crates/ytb-gpui", "crates/ytb-player"]
 default-members = ["crates/ytb-core", "crates/ytb-gpui"]
 
+# すべての unsafe ブロック・unsafe fn・unsafe fn 内操作に具体的な安全前提コメントを必須化する
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+missing_safety_doc = "deny"
+
 # リリースビルドのサイズ・速度バランス最適化設定（A/B/C/D 実測により M1 ≤ 19.0 MiB と M3/M6/4窓非退行の両立で "s" + "thin" + ytb-player=3 を確定）
 [profile.release]
 codegen-units = 1

@@ -129,18 +129,22 @@ fn current_user_sddl() -> Result<String, std::io::Error> {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: `GetCurrentProcess()` は解放不要の擬似ハンドル、`&mut token` は有効な出力先。
+    // 成功時に得た `token` ハンドルは関数内の全経路で必ず 1 回 `CloseHandle` する。
     let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
     if ok == 0 {
         return Err(std::io::Error::last_os_error());
     }
 
     let mut needed: u32 = 0;
+    // SAFETY: `token` は `TOKEN_QUERY` 権限付きの有効ハンドル。バッファ NULL・長さ 0 で必要サイズのみ取得する。
     unsafe {
         GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
     }
     let (word_len, buf_byte_len) = match token_user_buffer_layout(needed) {
         Ok(layout) => layout,
         Err(err) => {
+            // SAFETY: `token` は `OpenProcessToken` で取得した有効ハンドルであり早期エラー経路で 1 回だけ閉じる。
             unsafe { CloseHandle(token) };
             return Err(err);
         }
@@ -148,6 +152,8 @@ fn current_user_sddl() -> Result<String, std::io::Error> {
 
     let mut buf = vec![0usize; word_len];
     let mut returned_len: u32 = 0;
+    // SAFETY: `token` は有効ハンドル、`buf` は `usize` アラインかつ `buf_byte_len` バイト確保済みの
+    // 書き込み可能バッファ、`&mut returned_len` は有効な出力先。
     let ok = unsafe {
         GetTokenInformation(
             token,
@@ -157,6 +163,7 @@ fn current_user_sddl() -> Result<String, std::io::Error> {
             &mut returned_len,
         )
     };
+    // SAFETY: `token` は `OpenProcessToken` で取得した有効ハンドルでありここで 1 回だけ閉じて解放する。
     unsafe { CloseHandle(token) };
     if ok == 0 {
         return Err(std::io::Error::last_os_error());
@@ -167,13 +174,19 @@ fn current_user_sddl() -> Result<String, std::io::Error> {
         )));
     }
 
+    // SAFETY: `buf` は `usize` アライン（`TOKEN_USER` のアライン要件以上）かつ
+    // `returned_len >= size_of::<TOKEN_USER>()` を確認済みであり、初期化済み `TOKEN_USER` への共有参照となる。
     let token_user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
     let mut sid_wstr: *mut u16 = std::ptr::null_mut();
+    // SAFETY: `token_user.User.Sid` は `buf` 内の有効な SID、`&mut sid_wstr` は出力先。
+    // 成功時に OS がローカルヒープ確保した文字列は直後のブロックで `LocalFree` する。
     let ok = unsafe { ConvertSidToStringSidW(token_user.User.Sid, &mut sid_wstr) };
     if ok == 0 || sid_wstr.is_null() {
         return Err(std::io::Error::last_os_error());
     }
 
+    // SAFETY: `sid_wstr` は `ConvertSidToStringSidW` 成功かつ非 null 確認済みの NUL 終端 UTF-16 文字列。
+    // NUL まで読み取って `String` へ複製した後に `LocalFree` で 1 回だけ解放する。
     let sid = unsafe {
         let mut len = 0usize;
         while *sid_wstr.add(len) != 0 {
@@ -205,6 +218,8 @@ fn create_restricted_pipe_server(
 
     let wide_sddl = to_wide_null(sddl);
     let mut sd: *mut std::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: `wide_sddl` は NUL 終端済み UTF-16 文字列、`&mut sd` は有効な出力先。
+    // 成功時に OS がローカルヒープ確保したセキュリティ記述子 `sd` は関数末尾で必ず `LocalFree` する。
     let ok = unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
             wide_sddl.as_ptr(),
@@ -229,8 +244,12 @@ fn create_restricted_pipe_server(
         opts.first_pipe_instance(true);
     }
 
+    // SAFETY: `sa` は `nLength` 設定済みかつ有効な `sd` を参照する `SECURITY_ATTRIBUTES` であり、
+    // `create_with_security_attributes_raw` 呼び出し完了までスタック上で生存する。
     let result =
         unsafe { opts.create_with_security_attributes_raw(pipe_name, &mut sa as *mut _ as *mut _) };
+    // SAFETY: `sd` は直前の `ConvertStringSecurityDescriptorToSecurityDescriptorW` が確保した
+    // 非 null バッファであり、Named Pipe 作成完了後に 1 回だけ `LocalFree` で解放する。
     unsafe {
         LocalFree(sd);
     }

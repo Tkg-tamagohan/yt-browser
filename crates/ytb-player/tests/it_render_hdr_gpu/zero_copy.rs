@@ -100,6 +100,7 @@ fn supports_planar_format(
         D3D11_FORMAT_SUPPORT_SHADER_SAMPLE, D3D11_FORMAT_SUPPORT_TEXTURE2D,
     };
     let required = (D3D11_FORMAT_SUPPORT_TEXTURE2D.0 | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE.0) as u32;
+    // SAFETY: `device` は有効なテスト用 `ID3D11Device` COM 参照（読み取り照会のみ）。
     unsafe { device.CheckFormatSupport(format) }
         .map(|flags| (flags & required) == required)
         .unwrap_or(false)
@@ -137,6 +138,7 @@ fn v42_zc_002_ring_slot_never_overwrites_in_use_slot_and_unblocks_within_100ms_o
         MiscFlags: 0,
     };
     let mut src_tex = None;
+    // SAFETY: `shared_ctx.device()` は有効な `ID3D11Device`、`desc` は有効な NV12 配列記述子。
     unsafe {
         shared_ctx
             .device()
@@ -391,6 +393,7 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
         MiscFlags: 0,
     };
     let mut nv12_tex = None;
+    // SAFETY: `shared_ctx.device()` は有効な `ID3D11Device`、`nv12_desc` は有効な NV12 記述子。
     unsafe {
         shared_ctx
             .device()
@@ -406,6 +409,7 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
         ..nv12_desc
     };
     let mut staging_nv12 = None;
+    // SAFETY: `shared_ctx.device()` は有効な `ID3D11Device`、`staging_nv12_desc` は有効な書き込み用ステージング記述子。
     unsafe {
         shared_ctx
             .device()
@@ -415,6 +419,8 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
     let staging_nv12 = staging_nv12.unwrap();
     // Fill staging NV12: visible rows 0..60 = black (Y=16, U=128, V=128),
     // padding rows 60..64 = bright magenta (Y=235, U=240, V=240).
+    // SAFETY: `device_lock` 獲得下で `tex_w × tex_h` の NV12 ステージングテクスチャを `Map(WRITE)` し、
+    // Y プレーン（`tex_h` 行）および UV プレーン（`tex_h / 2` 行）の境界内へ書き込んで `Unmap`・転送する。
     unsafe {
         let _lock = shared_ctx.device_lock().lock();
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -508,6 +514,7 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
         ..nv12_desc
     };
     let mut p010_tex = None;
+    // SAFETY: `shared_ctx.device()` は有効な `ID3D11Device`、`p010_desc` は有効な P010 記述子。
     unsafe {
         shared_ctx
             .device()
@@ -520,6 +527,7 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
         ..staging_nv12_desc
     };
     let mut staging_p010 = None;
+    // SAFETY: `shared_ctx.device()` は有効な `ID3D11Device`、`staging_p010_desc` は有効なステージング記述子。
     unsafe {
         shared_ctx
             .device()
@@ -527,6 +535,8 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
     }
     .unwrap();
     let staging_p010 = staging_p010.unwrap();
+    // SAFETY: `device_lock` 獲得下で `tex_w × tex_h` の P010（16bit/サンプル）ステージングテクスチャを
+    // `Map(WRITE)` し、Y・UV プレーン境界内へ書き込んで `Unmap`・`CopySubresourceRegion` する。
     unsafe {
         let _lock = shared_ctx.device_lock().lock();
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -646,6 +656,8 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
 
     // 暗色（base_code のみ）の別テクスチャを test_slice へ用意し、WARP でも非 0 スライスを参照しないようにする。
     let mut p010_dim_tex = None;
+    // SAFETY: `shared_for_dim` の有効なデバイス・コンテキストに対し `device_lock` 獲得下で
+    // `CreateTexture2D`・`Map(WRITE)`（`tex_w × tex_h` の P010 Y プレーン境界内書込）・`Unmap`・転送を行う。
     unsafe {
         let shared_for_dim = renderer.shared_device_context();
         shared_for_dim
@@ -883,6 +895,7 @@ fn w2b_2_cs_peak_tree_reduction_matches_cpu_reference_bit_exact() {
     };
     let mut p010_tex = None;
     let mut staging_tex = None;
+    // SAFETY: `shared_ctx.device()` は有効な `ID3D11Device`、`p010_desc` / `staging_desc` は有効な P010 記述子。
     unsafe {
         shared_ctx
             .device()
@@ -931,6 +944,8 @@ fn w2b_2_cs_peak_tree_reduction_matches_cpu_reference_bit_exact() {
         }
         y_plane[(peak_y * tex_w + peak_x) as usize] = peak_10bit << 6;
 
+        // SAFETY: `device_lock` 獲得下で `tex_w × tex_h` の P010 ステージングテクスチャを `Map(WRITE)` し、
+        // Y・UV プレーン境界内へ書き込んで `Unmap`・`CopySubresourceRegion` する。
         unsafe {
             let _lock = shared_ctx.device_lock().lock();
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();

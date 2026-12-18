@@ -1881,6 +1881,8 @@ fn devlost_11_incompatible_gpu_frame_is_pruned_before_clear_surface_branch() {
         MiscFlags: 0,
     };
     let mut tex = None;
+    // SAFETY: `old_ctx.device()` は有効な D3D11 デバイス COM 参照、`desc` は有効な NV12 記述子であり、
+    // 生成されたテクスチャの COM 所有権は `Option<ID3D11Texture2D>` へ受け取り Drop で解放される。
     unsafe {
         old_ctx
             .device()

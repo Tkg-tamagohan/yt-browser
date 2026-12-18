@@ -303,6 +303,9 @@ impl WinNotificationBackend {
             return Ok(self.hwnd);
         }
         let class_name: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        // SAFETY: `class_name` は NUL 終端済み UTF-16 文字列で呼び出し中生存する。
+        // `HWND_MESSAGE` を親とする不可視メッセージウィンドウを作成し、成功時の `HWND` 所有権は
+        // `self.hwnd` へ保持して `cleanup()` / `Drop` で 1 回だけ `DestroyWindow` する。
         let hwnd = unsafe {
             CreateWindowExW(
                 0,
@@ -336,10 +339,14 @@ impl WinNotificationBackend {
         if !self.icon_added || self.hwnd == 0 {
             return;
         }
+        // SAFETY: `NOTIFYICONDATAW` は Win32 の POD C 構造体であり全ビット 0 初期化が有効。
+        // 直後に `cbSize` と対象フィールドを設定する。
         let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = self.hwnd as HWND;
         nid.uID = 1;
+        // SAFETY: `nid` は `cbSize` 設定済みの有効な参照であり、`self.hwnd` は自構造体が
+        // 所有する有効なメッセージウィンドウのため `NIM_DELETE` 呼び出しは安全。
         unsafe {
             Shell_NotifyIconW(NIM_DELETE, &nid);
         }
@@ -361,12 +368,17 @@ impl NotificationBackend for WinNotificationBackend {
         };
 
         let hwnd = self.ensure_hwnd()?;
+        // SAFETY: `NOTIFYICONDATAW` は Win32 の POD C 構造体であり全ビット 0 初期化が有効。
+        // 直後に `cbSize` および各フィールドを設定する。
         let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = hwnd as HWND;
         nid.uID = 1;
         nid.uFlags = NIF_ICON | NIF_TIP | NIF_INFO;
         // 実行ファイル埋め込みアイコン（IDI_ICON = 1）を優先使用し、未埋め込み時は既定アイコンへフォールバックする
+        // SAFETY: `GetModuleHandleW(NULL)` は現実行モジュールの不変ハンドル（解放不要）を返す。
+        // `LoadImageW` はリソース ID 1（`MAKEINTRESOURCEW(1)` 相当）を `LR_SHARED` で読み込むため
+        // OS 共有ハンドルとなり `DestroyIcon` 不要。
         let app_icon = unsafe {
             let hinst = GetModuleHandleW(std::ptr::null());
             if !hinst.is_null() {
@@ -385,6 +397,7 @@ impl NotificationBackend for WinNotificationBackend {
         nid.hIcon = if !app_icon.is_null() {
             app_icon
         } else {
+            // SAFETY: システム定義アイコン `IDI_APPLICATION` を共有ハンドルとして取得するため解放不要。
             unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) }
         };
         nid.dwInfoFlags = NIIF_INFO;
@@ -393,6 +406,8 @@ impl NotificationBackend for WinNotificationBackend {
         copy_wide_truncated(&mut nid.szInfo, body);
 
         if self.icon_added {
+            // SAFETY: `nid` は `cbSize` と全 NUL 終端 UTF-16 フィールドを初期化済みの有効な参照、
+            // `nid.hWnd` は自所有ウィンドウであり `NIM_MODIFY` の前提を満たす。
             let modified = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
             if modified != 0 {
                 return Ok(());
@@ -401,6 +416,8 @@ impl NotificationBackend for WinNotificationBackend {
             self.delete_icon();
         }
 
+        // SAFETY: `nid` は `cbSize` と全 NUL 終端 UTF-16 フィールドを初期化済みの有効な参照、
+        // `nid.hWnd` は自所有ウィンドウ。登録成功時は `icon_added = true` とし後続で必ず削除する。
         let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
         if added == 0 {
             return Err("Shell_NotifyIconW(NIM_ADD) に失敗".to_string());
@@ -421,6 +438,8 @@ impl NotificationBackend for WinNotificationBackend {
         if self.hwnd != 0 {
             let hwnd = self.hwnd as HWND;
             self.hwnd = 0;
+            // SAFETY: `hwnd` は `CreateWindowExW` で本構造体が所有権を得たメッセージウィンドウであり、
+            // 直前で `self.hwnd = 0` にしたため 1 回だけ `DestroyWindow` される。
             unsafe {
                 DestroyWindow(hwnd);
             }

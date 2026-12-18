@@ -51,6 +51,8 @@ impl Drop for D3d11WindowSurface {
     fn drop(&mut self) {
         self.rtv = None;
         if !self.waitable_object.is_invalid() {
+            // SAFETY: `waitable_object` は `GetFrameLatencyWaitableObject` で所有権取得した有効な
+            // Win32 ハンドルであり、`Drop` 時に 1 回だけ閉じて直後に無効値へクリアする。
             unsafe {
                 let _ = CloseHandle(self.waitable_object);
             }
@@ -71,6 +73,7 @@ impl D3d11WindowSurface {
 
     /// ウィンドウの表示先 `HMONITOR` が変化した場合のみ DXGI 出力の HDR 対応状況を再取得する。
     pub fn refresh_capabilities_if_monitor_changed(&mut self, renderer: &GpuYuvRenderer) -> bool {
+        // SAFETY: `self.hwnd` は本サーフェス対象のウィンドウハンドル。戻り値 `HMONITOR` は OS 共有ハンドルで解放不要。
         let next_monitor = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
         if !should_refresh_for_monitor_change(
             self.current_monitor.0 as isize,
@@ -140,6 +143,9 @@ impl D3d11WindowSurface {
         let fallback_to_reconfigure = {
             let _guard = renderer.device_lock.lock();
             self.rtv = None;
+            // SAFETY: 直前で `device_lock` 獲得済みかつ `self.rtv = None` でバックバッファ参照を解放済み。
+            // `OMSetRenderTargets(None, None)` でパイプライン束縛を解除してから `ResizeBuffers` と
+            // `create_back_buffer_rtv` を実行するため D3D11/DXGI 契約を満たす。
             unsafe {
                 renderer.context.OMSetRenderTargets(None, None);
                 match self.swap_chain.ResizeBuffers(
@@ -190,6 +196,9 @@ impl D3d11WindowSurface {
             format != RenderTargetFormat::Bgra8Unorm || color_space != SurfaceColorSpaceKind::Srgb;
         let _guard = renderer.device_lock.lock();
         self.rtv = None;
+        // SAFETY: 直前で `device_lock` 獲得済みかつ `self.rtv = None` でバックバッファ参照を解放済み。
+        // `OMSetRenderTargets(None, None)` / `Flush` で未処理参照を排除したうえで
+        // `ResizeBuffers` / `CheckColorSpaceSupport` / `SetColorSpace1` / `create_back_buffer_rtv` を呼ぶ。
         unsafe {
             renderer.context.OMSetRenderTargets(None, None);
             renderer.context.Flush();
@@ -267,16 +276,23 @@ impl D3d11WindowSurface {
     }
 }
 
+/// スワップチェーンのバックバッファ 0 から `ID3D11RenderTargetView` を生成する。
+///
+/// # Safety
+///
+/// `device` と `swap_chain` は同一 D3D11 デバイスに属する有効な COM 参照であり、
+/// `swap_chain` に有効なバックバッファ 0 が存在すること。
 pub(super) unsafe fn create_back_buffer_rtv(
     device: &ID3D11Device,
     swap_chain: &IDXGISwapChain3,
 ) -> Result<ID3D11RenderTargetView, YtbError> {
-    let back_buffer: ID3D11Texture2D = swap_chain
-        .GetBuffer(0)
+    // SAFETY: 本関数の `# Safety` 契約により、`swap_chain` は有効な COM 参照でバックバッファ 0 が存在する。
+    let back_buffer: ID3D11Texture2D = unsafe { swap_chain.GetBuffer(0) }
         .map_err(|e| YtbError::Render(format!("SwapChain GetBuffer(0) 失敗: {e}")))?;
     let mut rtv = None;
-    device
-        .CreateRenderTargetView(&back_buffer, None, Some(&mut rtv))
+    // SAFETY: `device` と直前で取得した `back_buffer` は同一 D3D11 デバイス上の有効な COM 参照であり、
+    // 生成された RTV の COM 所有権は `Option` が管理する。
+    unsafe { device.CreateRenderTargetView(&back_buffer, None, Some(&mut rtv)) }
         .map_err(|e| YtbError::Render(format!("BackBuffer RTV 作成失敗: {e}")))?;
     rtv.ok_or_else(|| YtbError::Render("BackBuffer RTV が null です".into()))
 }
@@ -290,10 +306,15 @@ pub(super) fn probe_surface_capabilities(
         color_spaces: vec![SurfaceColorSpaceKind::Srgb],
     }];
 
+    // SAFETY: `swap_chain` は有効な COM 参照、`output6` は `cast::<IDXGIOutput6>()` 成功済みの有効な COM 参照。
+    // それぞれ所有権は COM スマートポインタが管理し、出力情報照会のみで副作用はない。
     let output_is_hdr = unsafe { swap_chain.GetContainingOutput() }
         .ok()
         .and_then(|output| output.cast::<IDXGIOutput6>().ok())
-        .and_then(|output6| unsafe { output6.GetDesc1() }.ok())
+        .and_then(|output6| {
+            // SAFETY: `output6` は直前の `cast::<IDXGIOutput6>()` で取得した有効な COM 参照。
+            unsafe { output6.GetDesc1() }.ok()
+        })
         .is_some_and(|desc| desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
 
     if output_is_hdr {
@@ -303,6 +324,7 @@ pub(super) fn probe_surface_capabilities(
         let required =
             (D3D11_FORMAT_SUPPORT_DISPLAY.0 | D3D11_FORMAT_SUPPORT_RENDER_TARGET.0) as u32;
         let format_supported = |fmt: DXGI_FORMAT| -> bool {
+            // SAFETY: `device` は `SetMultithreadProtected(TRUE)` 下の有効な `ID3D11Device` COM 参照（読み取り照会のみ）。
             unsafe { device.CheckFormatSupport(fmt) }
                 .map(|flags| (flags & required) == required)
                 .unwrap_or(false)
@@ -330,6 +352,7 @@ pub(super) fn try_acquire_waitable_handle(handle: HANDLE, acquired: &Cell<bool>)
     if acquired.get() || handle.is_invalid() {
         return true;
     }
+    // SAFETY: `handle` は直前で `!is_invalid()` 確認済みの有効な待機可能ハンドル（0 ms 非ブロッキング照会）。
     let status = unsafe { WaitForSingleObjectEx(handle, 0, false) };
     if status == WAIT_OBJECT_0 {
         acquired.set(true);
@@ -343,6 +366,7 @@ pub(super) fn ensure_waitable_handle(handle: HANDLE, acquired: &Cell<bool>, time
     if acquired.get() || handle.is_invalid() {
         return;
     }
+    // SAFETY: `handle` は直前で `!is_invalid()` 確認済みの有効な待機可能ハンドルに対する有限時間待機。
     let status = unsafe { WaitForSingleObjectEx(handle, timeout_ms, false) };
     if status == WAIT_OBJECT_0 {
         acquired.set(true);
@@ -357,6 +381,7 @@ pub(super) fn present_swap_chain(
     swap_chain: &IDXGISwapChain3,
     sync_interval: u32,
 ) -> SurfaceDrawResult {
+    // SAFETY: `swap_chain` は有効な `IDXGISwapChain3` COM 参照であり、窓スレッド上で Present を発行する。
     let hr = unsafe { swap_chain.Present(sync_interval, DXGI_PRESENT(0)) };
     if hr == S_OK {
         SurfaceDrawResult::Presented

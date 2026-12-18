@@ -120,6 +120,7 @@ impl GpuYuvRenderer {
             BoundVertexShader::Yuv => &self.vs,
             BoundVertexShader::Overlay => &self.overlay_vs,
         };
+        // SAFETY: 呼び出し元で `device_lock` 獲得済み（`_locked` 契約）。`vs` は同一デバイス上の有効な COM 参照。
         unsafe {
             self.context.VSSetShader(vs, None);
         }
@@ -138,6 +139,7 @@ impl GpuYuvRenderer {
             BoundPixelShader::Yuv(kind, is_array) => self.select_yuv_ps_by_kind(kind, is_array),
             BoundPixelShader::Overlay => &self.overlay_ps,
         };
+        // SAFETY: 呼び出し元で `device_lock` 獲得済み（`_locked` 契約）。`ps` は同一デバイス上の有効な COM 参照。
         unsafe {
             self.context.PSSetShader(ps, None);
         }
@@ -158,6 +160,7 @@ impl GpuYuvRenderer {
         if cache.viewport == Some(key) {
             return;
         }
+        // SAFETY: 呼び出し元で `device_lock` 獲得済み（`_locked` 契約）。`&[vp]` は有効なビューポート配列参照。
         unsafe {
             self.context.RSSetViewports(Some(&[vp]));
         }
@@ -177,6 +180,7 @@ impl GpuYuvRenderer {
         } else {
             &self.cs_peak
         };
+        // SAFETY: 呼び出し元で `device_lock` 獲得済み（`_locked` 契約）。`cs` は同一デバイス上の有効な COM 参照。
         unsafe {
             self.context.CSSetShader(cs, None);
         }
@@ -194,6 +198,7 @@ impl GpuYuvRenderer {
     ) -> Result<(), YtbError> {
         if overlays.is_empty() || target_width == 0 || target_height == 0 {
             if rtv_already_bound {
+                // SAFETY: 呼び出し元で `device_lock` 獲得済み。RTV 束縛解除のみ行う。
                 unsafe {
                     self.context.OMSetRenderTargets(None, None);
                 }
@@ -209,11 +214,13 @@ impl GpuYuvRenderer {
             MaxDepth: 1.0,
         };
         if !rtv_already_bound {
+            // SAFETY: 呼び出し元で `device_lock` 獲得済み。`rtv` は同一デバイス上の有効な RTV COM 参照。
             unsafe {
                 self.context
                     .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
             }
         }
+        // SAFETY: 呼び出し元で `device_lock` 獲得済み。`overlay_blend_state` は同一デバイス上の有効な COM 参照。
         unsafe {
             self.context
                 .OMSetBlendState(&self.overlay_blend_state, None, 0xffffffff);
@@ -243,6 +250,7 @@ impl GpuYuvRenderer {
                     target_height,
                 );
                 self.update_overlay_cb_if_changed_locked(rect_ndc, output_kind)?;
+                // SAFETY: 呼び出し元で `device_lock` 獲得済み。`srv` は直前で取得した同一デバイス上の有効な COM 参照。
                 unsafe {
                     self.context.PSSetShaderResources(0, Some(&[Some(srv)]));
                     self.context.Draw(6, 0);
@@ -251,6 +259,7 @@ impl GpuYuvRenderer {
             Ok(())
         })();
 
+        // SAFETY: 呼び出し元で `device_lock` 獲得済み。SRV・BlendState・RTV 束縛を `None` 解除する。
         unsafe {
             self.context.PSSetShaderResources(0, Some(&[None]));
             self.context.OMSetBlendState(None, None, 0xffffffff);
@@ -325,6 +334,8 @@ impl GpuYuvRenderer {
         if *last == Some(data) {
             return Ok(());
         }
+        // SAFETY: 呼び出し元で `device_lock` 獲得済み。`overlay_cb` は 32 バイトの `D3D11_USAGE_DYNAMIC` バッファであり、
+        // `Map(WRITE_DISCARD)` 成功時の `mapped.pData` へ `[u32; 8]`（32 バイト）を非重複コピーして直後に `Unmap` する。
         unsafe {
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
@@ -403,6 +414,8 @@ impl GpuYuvRenderer {
         self.bind_viewport_if_changed_locked(vp);
         self.bind_vs_if_changed_locked(BoundVertexShader::Yuv);
         self.bind_ps_if_changed_locked(BoundPixelShader::Yuv(ps_kind, false));
+        // SAFETY: 呼び出し元で `device_lock` 獲得済み。`rtv`・`y_srv`・`u_srv`・`v_srv` はすべて同一デバイス上の
+        // 有効な COM 参照であり、フルスクリーン三角形描画後に SRV 束縛を `None` 解除する。
         unsafe {
             if needs_clear {
                 self.context
@@ -470,6 +483,8 @@ impl GpuYuvRenderer {
                 self.bind_viewport_if_changed_locked(vp);
                 self.bind_vs_if_changed_locked(BoundVertexShader::Yuv);
                 self.bind_ps_if_changed_locked(BoundPixelShader::Yuv(ps_kind, true));
+                // SAFETY: 呼び出し元で `device_lock` 獲得済みかつ世代一致検証済み。
+                // `rtv`・`y_srv`・`uv_srv` は同一デバイス上の有効な COM 参照であり、描画後に SRV 束縛を解除する。
                 unsafe {
                     if needs_clear {
                         self.context
@@ -491,6 +506,8 @@ impl GpuYuvRenderer {
                 self.bind_viewport_if_changed_locked(vp);
                 self.bind_vs_if_changed_locked(BoundVertexShader::Yuv);
                 self.bind_ps_if_changed_locked(BoundPixelShader::Yuv(ps_kind, false));
+                // SAFETY: 呼び出し元で `device_lock` 獲得済みかつ世代一致検証済み。
+                // `rtv` とリングスロット SRV は同一デバイス上の有効な COM 参照であり、描画後に SRV 束縛を解除する。
                 unsafe {
                     if needs_clear {
                         self.context
@@ -534,6 +551,8 @@ impl GpuYuvRenderer {
         if *last == Some(data) {
             return Ok(());
         }
+        // SAFETY: 呼び出し元で `device_lock` 獲得済み。`array_cb` は 16 バイトの `D3D11_USAGE_DYNAMIC` バッファであり、
+        // `Map(WRITE_DISCARD)` 成功時の `mapped.pData` へ `[u32; 4]`（16 バイト）を非重複コピーして直後に `Unmap` する。
         unsafe {
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
@@ -563,6 +582,9 @@ impl GpuYuvRenderer {
         if *last == Some(uniform) {
             return Ok(());
         }
+        // SAFETY: 呼び出し元で `device_lock` 獲得済み。`color_cb` は `D3D11_COLOR_PARAMS_SIZE` バイトの
+        // `D3D11_USAGE_DYNAMIC` バッファであり、`Map(WRITE_DISCARD)` 成功時の `mapped.pData` へ同サイズを
+        // 非重複コピーして直後に `Unmap` する。
         unsafe {
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
@@ -724,6 +746,8 @@ pub(super) fn create_dynamic_cbuffer(
         StructureByteStride: 0,
     };
     let mut buffer = None;
+    // SAFETY: `device` は有効な `ID3D11Device`、`desc` は有効な動的定数バッファ記述子。
+    // 生成された COM バッファ所有権は `Option` が管理する。
     unsafe { device.CreateBuffer(&desc, None, Some(&mut buffer)) }
         .map_err(|e| YtbError::Render(format!("ConstantBuffer 作成失敗: {e}")))?;
     buffer.ok_or_else(|| YtbError::Render("ConstantBuffer が null です".into()))
@@ -751,6 +775,7 @@ fn create_dynamic_plane_texture(
         MiscFlags: 0,
     };
     let mut texture = None;
+    // SAFETY: `device` は有効な `ID3D11Device`、`desc` は有効な動的 2D テクスチャ記述子。
     unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }
         .map_err(|e| YtbError::Render(format!("Plane Texture2D 作成失敗: {e}")))?;
     let texture = texture.ok_or_else(|| YtbError::Render("Plane Texture2D が null です".into()))?;
@@ -765,6 +790,7 @@ fn create_dynamic_plane_texture(
         },
     };
     let mut srv = None;
+    // SAFETY: `device` と直前生成の `texture` は同一デバイス上の有効な COM 参照、`srv_desc` は有効な記述子。
     unsafe { device.CreateShaderResourceView(&texture, Some(&srv_desc), Some(&mut srv)) }
         .map_err(|e| YtbError::Render(format!("Plane SRV 作成失敗: {e}")))?;
     let srv = srv.ok_or_else(|| YtbError::Render("Plane SRV が null です".into()))?;
@@ -778,6 +804,9 @@ fn upload_dynamic_texture(
     row_bytes: usize,
     height: usize,
 ) -> Result<(), YtbError> {
+    // SAFETY: 呼び出し元で `device_lock` 獲得済みかつ `src.len() >= row_bytes * height` が検証済み。
+    // `texture` は `height` 行・1 行あたり `row_bytes` バイト以上の `D3D11_USAGE_DYNAMIC` テクスチャであり、
+    // `Map(WRITE_DISCARD)` 成功時の `mapped.pData`（行ピッチ `dst_pitch >= row_bytes`）へ各行コピー後 `Unmap` する。
     unsafe {
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         context
