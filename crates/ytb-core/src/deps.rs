@@ -80,7 +80,12 @@ async fn run_version_path(program: &Path) -> Option<std::process::Output> {
         .kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(crate::util::CREATE_NO_WINDOW);
-    match tokio::time::timeout(PROBE_TIMEOUT, cmd.output()).await {
+    match tokio::time::timeout(
+        PROBE_TIMEOUT,
+        crate::util::job_object::output_stdout_in_job(&mut cmd),
+    )
+    .await
+    {
         Ok(res) => res.ok(),
         Err(_) => None,
     }

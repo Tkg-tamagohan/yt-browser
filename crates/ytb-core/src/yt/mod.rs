@@ -597,14 +597,14 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-/// `cmd.output()` をタイムアウト付きで実行する。
-/// `kill_on_drop(true)` によりタイムアウト時に子プロセスも確実に終了する
+/// コマンド出力を Win32 Job Object 登録およびタイムアウト付きで実行する。
+/// `kill_on_drop(true)` と Job Object によりタイムアウト時・異常終了時とも確実に終了する
 /// （ドロップだけではプロセスが残る）。
 async fn run_with_timeout(cmd: &mut Command) -> Result<std::process::Output, YtError> {
     cmd.kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(crate::util::CREATE_NO_WINDOW);
-    match tokio::time::timeout(PROCESS_TIMEOUT, cmd.output()).await {
+    match tokio::time::timeout(PROCESS_TIMEOUT, crate::util::job_object::output_in_job(cmd)).await {
         Ok(res) => res.map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 invalidate_ytdlp_path_cache();

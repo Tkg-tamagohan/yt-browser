@@ -23,11 +23,13 @@ pub(crate) async fn launch(
     observed: &[(u64, &str)],
 ) -> Result<(tokio::process::Child, IpcClient, mpsc::Receiver<IpcEvent>), MpvError> {
     let perf_start = crate::util::perf::enabled().then(Instant::now);
+    crate::util::job_object::ensure_initialized();
     let mut mpv_cmd = tokio::process::Command::new(program);
     mpv_cmd.args(args).kill_on_drop(true);
     #[cfg(windows)]
     mpv_cmd.creation_flags(crate::util::CREATE_NO_WINDOW);
     let mut child = mpv_cmd.spawn().map_err(|e| spawn_error_for(backend, e))?;
+    crate::util::job_object::assign_child(&mut child);
 
     let stream = match wait_for_socket(socket_path, &mut child, backend).await {
         Ok(stream) => stream,

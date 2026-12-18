@@ -65,10 +65,12 @@ minisign-verify = "0.2.5"
 
 [target."cfg(windows)".dependencies]
 windows-registry = "0.6"
-# mpv 窓の前面化（FR-42、仕様決定 BR）。HWND の特定と前面化 API。
+# mpv 窓の前面化（FR-42、仕様決定 BR）および子プロセス回収用 Win32 Job Object（Issue #509）。
 # ライセンス: MIT OR Apache-2.0
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_JobObjects",
   "Win32_System_Threading",
   "Win32_UI_WindowsAndMessaging",
 ] }
