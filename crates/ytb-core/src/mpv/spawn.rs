@@ -23,6 +23,7 @@ pub(crate) async fn launch(
     observed: &[(u64, &str)],
 ) -> Result<(tokio::process::Child, IpcClient, mpsc::Receiver<IpcEvent>), MpvError> {
     let perf_start = crate::util::perf::enabled().then(Instant::now);
+    crate::util::job_object::ensure_initialized();
     let mut mpv_cmd = tokio::process::Command::new(program);
     mpv_cmd.args(args).kill_on_drop(true);
     #[cfg(windows)]

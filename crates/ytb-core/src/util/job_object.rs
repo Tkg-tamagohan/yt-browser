@@ -16,6 +16,21 @@
 use std::process::Stdio;
 use tokio::process::{Child, Command};
 
+/// プロセス共有の Win32 Job Object を事前初期化する。
+///
+/// 並列 `spawn()` の初回実行前に呼ぶことで、子プロセス生成から Job 登録までの
+/// 初期化待ち窓を最小化する。非 Windows 環境では何もしない。
+#[cfg(windows)]
+pub fn ensure_initialized() {
+    let _ = win_impl::child_job();
+}
+
+/// プロセス共有の Win32 Job Object を事前初期化する。
+///
+/// 非 Windows 環境では何もしない。
+#[cfg(not(windows))]
+pub fn ensure_initialized() {}
+
 /// 管理対象の子プロセスをプロセス共有の Win32 Job Object へ登録する。
 ///
 /// Job Object の初期化または登録に失敗しても子プロセス起動自体は失敗させず、
@@ -36,15 +51,17 @@ pub fn assign_child(child: &mut Child) {
 
 /// `Command::output()` 相当の処理を Win32 Job Object 登録付きで実行する。
 ///
-/// `stdin(Stdio::null())`・`stdout(Stdio::piped())`・`stderr(Stdio::piped())` を
-/// 明示設定したうえで `spawn()` 直後に [`assign_child`] を呼び、
-/// `wait_with_output().await` で完了を待つ。
-/// `tokio::time::timeout` 等でキャンセルされた場合は内部の `Child` がドロップされ、
-/// `kill_on_drop(true)` と Job Object の双方で確実に回収される。
+/// `stdin(Stdio::null())`・`stdout(Stdio::piped())`・`stderr(Stdio::piped())`・
+/// `kill_on_drop(true)` を明示設定し、Job Object 事前初期化後に `spawn()` して
+/// 直後に [`assign_child`] を呼び、`wait_with_output().await` で完了を待つ。
+/// `tokio::time::timeout` 等でキャンセルされた場合は内部の `Child` がドロップされ
+/// `kill_on_drop(true)` により即時終了し、親プロセス異常終了時は Win32 Job Object で回収される。
 pub async fn output_in_job(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+    ensure_initialized();
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     let mut child = cmd.spawn()?;
     assign_child(&mut child);
     child.wait_with_output().await
@@ -52,13 +69,17 @@ pub async fn output_in_job(cmd: &mut Command) -> std::io::Result<std::process::O
 
 /// `stdout` のみ取得し `stderr` を破棄するコマンド実行を Win32 Job Object 登録付きで行う。
 ///
-/// `stdin(Stdio::null())`・`stdout(Stdio::piped())`・`stderr(Stdio::null())` を
-/// 明示設定したうえで `spawn()` 直後に [`assign_child`] を呼び、
-/// `wait_with_output().await` で完了を待つ。
+/// `stdin(Stdio::null())`・`stdout(Stdio::piped())`・`stderr(Stdio::null())`・
+/// `kill_on_drop(true)` を明示設定し、Job Object 事前初期化後に `spawn()` して
+/// 直後に [`assign_child`] を呼び、`wait_with_output().await` で完了を待つ。
+/// `tokio::time::timeout` 等でキャンセルされた場合は内部の `Child` がドロップされ
+/// `kill_on_drop(true)` により即時終了し、親プロセス異常終了時は Win32 Job Object で回収される。
 pub async fn output_stdout_in_job(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+    ensure_initialized();
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
     let mut child = cmd.spawn()?;
     assign_child(&mut child);
     child.wait_with_output().await
@@ -146,6 +167,31 @@ mod win_impl {
         Some(JobHandle(handle))
     }
 
+    /// `AssignProcessToJobObject` 失敗時の既終了判定とログ抑制分岐。
+    /// 既終了短命子プロセスであれば `false`（実失敗でない）、生存中実失敗であれば `true` を返す。
+    pub(super) fn handle_assign_failure(child: &mut Child, win32_error: u32) -> bool {
+        if child.try_wait().ok().flatten().is_some() {
+            tracing::debug!(
+                win32_error,
+                "短命子プロセスは Win32 Job Object 登録前に終了済みでした"
+            );
+            return false;
+        }
+
+        if !ASSIGN_WARN_EMITTED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                win32_error,
+                "子プロセスの Win32 Job Object 登録に失敗しました（以降の同種エラーは debug で記録し kill_on_drop で継続）"
+            );
+        } else {
+            tracing::debug!(
+                win32_error,
+                "子プロセスの Win32 Job Object 登録に失敗しました"
+            );
+        }
+        true
+    }
+
     pub(super) fn assign_child(child: &mut Child) {
         let Some(job) = child_job() else {
             return;
@@ -165,26 +211,7 @@ mod win_impl {
         // SAFETY: 直前の `AssignProcessToJobObject` 失敗のエラーコードを取得する。
         // 後続の `child.try_wait()` がスレッドの LastError を上書きする前に読む。
         let err = unsafe { GetLastError() };
-
-        if child.try_wait().ok().flatten().is_some() {
-            tracing::debug!(
-                win32_error = err,
-                "短命子プロセスは Win32 Job Object 登録前に終了済みでした"
-            );
-            return;
-        }
-
-        if !ASSIGN_WARN_EMITTED.swap(true, Ordering::Relaxed) {
-            tracing::warn!(
-                win32_error = err,
-                "子プロセスの Win32 Job Object 登録に失敗しました（以降の同種エラーは debug で記録し kill_on_drop で継続）"
-            );
-        } else {
-            tracing::debug!(
-                win32_error = err,
-                "子プロセスの Win32 Job Object 登録に失敗しました"
-            );
-        }
+        let _ = handle_assign_failure(child, err);
     }
 
     #[cfg(test)]
@@ -268,23 +295,62 @@ mod tests {
         );
     }
 
-    /// JOB-04: 終了済み子プロセスに対する `assign_child` がパニックせず、
-    /// 生存中実失敗用の警告抑制フラグを誤って立てないこと。
+    /// JOB-04: OS 上で終了済みかつ Tokio 未回収（`raw_handle().is_some()`）の子プロセスに対し、
+    /// `assign_child` と既終了失敗ハンドラが安全に動作し警告抑制フラグを誤点灯させないこと、
+    /// および回収済み（`raw_handle().is_none()`）の 2 回目呼び出しも安全に早期リターンすること。
     #[cfg(windows)]
     #[tokio::test]
     async fn job_04_assign_child_after_exit_is_safe_and_does_not_trip_warn_flag() {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+        // 1. OS 上で終了済みだが Tokio 未回収（raw_handle == Some）の Child に対して assign_child を呼ぶ。
         let mut cmd = echo_stdout_and_stderr_command("quick", "exit");
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         let mut child = cmd.spawn().expect("短命子プロセスの起動に成功すること");
-        let status = child.wait().await.expect("終了待機に成功すること");
-        assert!(status.success());
+        let raw_handle = child
+            .raw_handle()
+            .expect("wait 前のため raw_handle が存在すること");
+        // SAFETY: `raw_handle` は未 wait の `child` が所有する有効なプロセスハンドル。
+        let waited = unsafe { WaitForSingleObject(raw_handle, 5_000) };
+        assert_eq!(
+            waited, WAIT_OBJECT_0,
+            "短命子プロセスが 5 秒以内に OS 上で終了すること"
+        );
+        assert!(
+            child.raw_handle().is_some(),
+            "Tokio 未回収のまま assign_child へ渡せる状態であること"
+        );
 
         assign_child(&mut child);
+
+        // Windows バージョンによっては終了直後のハンドルに対して AssignProcessToJobObject が
+        // 成功する場合と失敗（try_wait で回収）する場合がある。いずれでも警告フラグは立たず、
+        // 失敗経路自体も handle_assign_failure で既終了判定・回収されることを確定検証する。
+        if child.raw_handle().is_some() {
+            // AssignProcessToJobObject が成功した場合でも、失敗ハンドラの既終了分岐を直接検証する。
+            let is_live_failure = win_impl::handle_assign_failure(&mut child, 5);
+            assert!(
+                !is_live_failure,
+                "終了済み子プロセスは生存中実失敗と判定されてはならない"
+            );
+        }
+        assert!(
+            child.raw_handle().is_none(),
+            "try_wait() により Child が回収済み（Done）になっていること"
+        );
         assert!(
             !win_impl::warn_emitted_flag(),
             "終了済み子プロセスで生存中実失敗フラグが立ってはならない"
+        );
+
+        // 2. 回収済み（raw_handle == None）での 2 回目呼び出しも安全に早期リターンすること。
+        assign_child(&mut child);
+        assert!(
+            !win_impl::warn_emitted_flag(),
+            "回収済み Child の再呼び出しでも警告フラグが立ってはならない"
         );
     }
 

@@ -7,11 +7,15 @@
 //!   - 管理対象子プロセスから Job 継承で起動された孫プロセスも 5 秒以内に自動消滅すること
 //!   - `assign_child` を呼ばずに起動した非管理対象子プロセス（再起動・NSIS インストーラ相当）は
 //!     親強制終了後も生存し続けること（親プロセス自身が Job に入っていないことの実証）
+//! - `JOB-06`: 呼び出し側が `kill_on_drop` を設定していない `Command` を
+//!   `output_in_job` / `output_stdout_in_job` 経由で実行し、Future をキャンセル（ドロップ）した際、
+//!   親プロセス生存中（Job 未クローズ）であっても子プロセスが即座に終了回収されること
 
 #![cfg(windows)]
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
 use std::process::{Command as StdCommand, Stdio};
 use std::time::{Duration, Instant};
 
@@ -25,7 +29,10 @@ use windows_sys::Win32::System::Threading::{
 use ytb_core::util::CREATE_NO_WINDOW;
 
 const HELPER_ROLE_ENV: &str = "YTB_TEST_JOB_OBJECT_ROLE";
+const HELPER_PID_FILE_ENV: &str = "YTB_TEST_JOB_OBJECT_PID_FILE";
 const TEST_FN_NAME: &str = "job_05_terminate_parent_kills_managed_tree_and_preserves_unmanaged";
+const TEST_FN_NAME_JOB_06: &str =
+    "job_06_output_helpers_kill_child_on_cancel_without_caller_kill_on_drop";
 const PARENT_FORCED_EXIT_CODE: u32 = 99;
 const WAIT_KILL_TIMEOUT_MS: u32 = 5_000;
 const UNMANAGED_SURVIVE_CHECK_MS: u32 = 200;
@@ -80,13 +87,17 @@ fn spawn_self_helper_std(role: &str) -> StdCommand {
     cmd
 }
 
-fn spawn_self_helper_tokio(role: &str) -> tokio::process::Command {
+fn spawn_self_helper_tokio_for(test_fn_name: &str, role: &str) -> tokio::process::Command {
     let exe = std::env::current_exe().expect("テスト実行ファイルパスの取得に成功すること");
     let mut cmd = tokio::process::Command::new(exe);
-    cmd.args(["--exact", TEST_FN_NAME, "--nocapture"])
+    cmd.args(["--exact", test_fn_name, "--nocapture"])
         .env(HELPER_ROLE_ENV, role)
         .creation_flags(CREATE_NO_WINDOW);
     cmd
+}
+
+fn spawn_self_helper_tokio(role: &str) -> tokio::process::Command {
+    spawn_self_helper_tokio_for(TEST_FN_NAME, role)
 }
 
 fn read_prefixed_line<R: BufRead>(reader: &mut R, prefix: &str) -> String {
@@ -370,4 +381,88 @@ fn job_05_terminate_parent_kills_managed_tree_and_preserves_unmanaged() {
     );
 
     // `unmanaged_guard` 等の Drop で残存プロセスを確実に TerminateProcess + CloseHandle する。
+}
+
+fn run_helper_pid_file_sleeper() -> ! {
+    let pid_file = PathBuf::from(
+        std::env::var_os(HELPER_PID_FILE_ENV)
+            .expect("PID ファイルパス環境変数が設定されていること"),
+    );
+    let tmp_file = pid_file.with_extension("pid.tmp");
+    std::fs::write(&tmp_file, std::process::id().to_string())
+        .expect("一時 PID ファイル書き込みに成功すること");
+    std::fs::rename(&tmp_file, &pid_file).expect("PID ファイルの原子的配置に成功すること");
+    sleep_until_killed();
+}
+
+async fn assert_output_helper_kills_on_cancel(use_stdout_only: bool) {
+    let dir = tempfile::tempdir().expect("一時ディレクトリ作成に成功すること");
+    let pid_file = dir.path().join("child.pid");
+
+    // 呼び出し側で `kill_on_drop(true)` を一切設定しない Command を渡す。
+    let mut cmd = spawn_self_helper_tokio_for(TEST_FN_NAME_JOB_06, "pid_file_sleeper");
+    cmd.env(HELPER_PID_FILE_ENV, &pid_file);
+
+    let guard = {
+        let fut = async {
+            if use_stdout_only {
+                ytb_core::util::job_object::output_stdout_in_job(&mut cmd).await
+            } else {
+                ytb_core::util::job_object::output_in_job(&mut cmd).await
+            }
+        };
+        tokio::pin!(fut);
+
+        let deadline = Instant::now() + Duration::from_millis(WAIT_KILL_TIMEOUT_MS as u64);
+        let pid = loop {
+            tokio::select! {
+                res = &mut fut => {
+                    panic!("待機中ヘルパがキャンセル前に予期せず終了しました: {res:?}");
+                }
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {
+                    if let Ok(content) = std::fs::read_to_string(&pid_file) {
+                        if let Ok(pid) = content.trim().parse::<u32>() {
+                            break pid;
+                        }
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "子プロセスが PID ファイルを {WAIT_KILL_TIMEOUT_MS}ms 以内に書き出すこと"
+                    );
+                }
+            }
+        };
+
+        let guard = ProcessHandleGuard::open(pid);
+        assert_eq!(
+            guard.wait(0),
+            WAIT_TIMEOUT,
+            "キャンセル前は子プロセス (PID={}) が生存していること",
+            guard.pid
+        );
+        // ブロック終了で `fut` がドロップ（キャンセル）される。
+        guard
+    };
+
+    // 親プロセスは生存中（Job 未クローズ）だが、ヘルパ内部の `kill_on_drop(true)` により
+    // 子プロセスが即座に終了回収されること。
+    assert_eq!(
+        guard.wait(WAIT_KILL_TIMEOUT_MS),
+        WAIT_OBJECT_0,
+        "output ヘルパ（stdout_only={use_stdout_only}）のキャンセル時に子プロセス (PID={}) が {WAIT_KILL_TIMEOUT_MS}ms 以内に終了すること",
+        guard.pid
+    );
+}
+
+#[tokio::test]
+async fn job_06_output_helpers_kill_child_on_cancel_without_caller_kill_on_drop() {
+    if let Ok(role) = std::env::var(HELPER_ROLE_ENV) {
+        if role == "pid_file_sleeper" {
+            run_helper_pid_file_sleeper();
+        }
+        panic!("JOB-06 で未知のヘルパ役割: {role}");
+    }
+
+    assert_output_helper_kills_on_cancel(false).await;
+    assert_output_helper_kills_on_cancel(true).await;
 }
