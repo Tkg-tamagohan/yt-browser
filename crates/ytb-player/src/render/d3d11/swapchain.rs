@@ -286,12 +286,13 @@ pub(super) unsafe fn create_back_buffer_rtv(
     device: &ID3D11Device,
     swap_chain: &IDXGISwapChain3,
 ) -> Result<ID3D11RenderTargetView, YtbError> {
-    let back_buffer: ID3D11Texture2D = swap_chain
-        .GetBuffer(0)
+    // SAFETY: 本関数の `# Safety` 契約により、`swap_chain` は有効な COM 参照でバックバッファ 0 が存在する。
+    let back_buffer: ID3D11Texture2D = unsafe { swap_chain.GetBuffer(0) }
         .map_err(|e| YtbError::Render(format!("SwapChain GetBuffer(0) 失敗: {e}")))?;
     let mut rtv = None;
-    device
-        .CreateRenderTargetView(&back_buffer, None, Some(&mut rtv))
+    // SAFETY: `device` と直前で取得した `back_buffer` は同一 D3D11 デバイス上の有効な COM 参照であり、
+    // 生成された RTV の COM 所有権は `Option` が管理する。
+    unsafe { device.CreateRenderTargetView(&back_buffer, None, Some(&mut rtv)) }
         .map_err(|e| YtbError::Render(format!("BackBuffer RTV 作成失敗: {e}")))?;
     rtv.ok_or_else(|| YtbError::Render("BackBuffer RTV が null です".into()))
 }

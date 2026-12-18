@@ -492,14 +492,23 @@ fn enumerate_first_visible_process_window() -> Option<isize> {
         hwnd: HWND,
     }
 
-    // SAFETY: `EnumWindows` から同一スレッド上で同期呼び出しされる `WNDENUMPROC`。
-    // `lparam` は呼び出し元の `&mut target`（非 null・適切アライン・列挙完了まで生存）を指し、
-    // 逐次実行のため可変参照の競合は起きない。
+    /// `EnumWindows` コールバック。自プロセスに属する最初の可視トップレベルウィンドウを特定する。
+    ///
+    /// # Safety
+    ///
+    /// `EnumWindows` から同一スレッド上で同期呼び出しされ、`lparam` は呼び出し元の
+    /// `&mut target`（非 null・適切アライン・列挙完了まで生存）を指すこと。
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let target = &mut *(lparam as *mut Target);
+        // SAFETY: `lparam` は呼び出し元の `&mut target`（非 null・適切アライン・列挙完了まで生存）であり、
+        // `EnumWindows` の同期逐次呼び出しのため可変参照の競合は起きない。
+        let target = unsafe { &mut *(lparam as *mut Target) };
         let mut pid: u32 = 0;
-        GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid == target.pid && IsWindowVisible(hwnd) != 0 {
+        // SAFETY: `hwnd` は `EnumWindows` が列挙したハンドル、`&mut pid` は有効な出力先。
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+        // SAFETY: `hwnd` は `EnumWindows` が列挙したハンドルであり、可視判定のみで副作用はない。
+        if pid == target.pid && unsafe { IsWindowVisible(hwnd) } != 0 {
             target.hwnd = hwnd;
             return 0;
         }

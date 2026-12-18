@@ -1,0 +1,3 @@
+# 非公開・pub(super)・pub(crate) の unsafe fn / unsafe extern にも
+# clippy::missing_safety_doc を適用する（Issue #511 Track 1）。
+check-private-items = true

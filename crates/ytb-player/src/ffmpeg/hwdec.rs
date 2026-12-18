@@ -259,34 +259,53 @@ fn open_hardware_decoder(
         .map_err(Into::into)
 }
 
-// SAFETY: FFmpeg `AVD3D11VADeviceContext::lock` コールバック。`lock_ctx` は
-// `open_d3d11_zero_copy_decoder` が `Arc::into_raw` で登録した `ReentrantDeviceLock` であり、
-// `d3d11_ffmpeg_free_lock` 実行まで生存し共有参照からの再入可能ロック操作はスレッド安全。
+/// FFmpeg `AVD3D11VADeviceContext::lock` コールバック。
+///
+/// # Safety
+///
+/// `lock_ctx` が非 null の場合、`open_d3d11_zero_copy_decoder` が `Arc::into_raw` で登録した
+/// `ReentrantDeviceLock` を指し、`d3d11_ffmpeg_free_lock` 実行まで生存していること。
 #[cfg(windows)]
 unsafe extern "C" fn d3d11_ffmpeg_lock(lock_ctx: *mut std::ffi::c_void) {
     if !lock_ctx.is_null() {
-        let lock = &*(lock_ctx as *const ReentrantDeviceLock);
+        // SAFETY: `# Safety` 契約により `lock_ctx` は生存中の `ReentrantDeviceLock` 共有参照であり、
+        // `lock_raw` は内部で再入可能ミューテックスによるスレッド安全な同期を行う。
+        let lock = unsafe { &*(lock_ctx as *const ReentrantDeviceLock) };
         lock.lock_raw();
     }
 }
 
-// SAFETY: FFmpeg `AVD3D11VADeviceContext::unlock` コールバック。`d3d11_ffmpeg_lock` と対で呼ばれ、
-// `lock_ctx` は `d3d11_ffmpeg_free_lock` 実行まで生存する有効な `ReentrantDeviceLock` である。
+/// FFmpeg `AVD3D11VADeviceContext::unlock` コールバック。
+///
+/// # Safety
+///
+/// `d3d11_ffmpeg_lock` と対で呼ばれ、`lock_ctx` が非 null の場合は `d3d11_ffmpeg_free_lock`
+/// 実行まで生存する有効な `ReentrantDeviceLock` を指すこと。
 #[cfg(windows)]
 unsafe extern "C" fn d3d11_ffmpeg_unlock(lock_ctx: *mut std::ffi::c_void) {
     if !lock_ctx.is_null() {
-        let lock = &*(lock_ctx as *const ReentrantDeviceLock);
+        // SAFETY: `# Safety` 契約により `lock_ctx` は生存中の `ReentrantDeviceLock` 共有参照である。
+        let lock = unsafe { &*(lock_ctx as *const ReentrantDeviceLock) };
         lock.unlock_raw();
     }
 }
 
-// SAFETY: FFmpeg `AVHWDeviceContext::free` コールバック。デバイスコンテキスト破棄時に 1 回だけ
-// 呼ばれ、`user_opaque` の `Arc::into_raw` 由来ポインタを `Arc::from_raw` で回収後 NULL クリアする。
+/// FFmpeg `AVHWDeviceContext::free` コールバック。登録済みの `ReentrantDeviceLock` を回収する。
+///
+/// # Safety
+///
+/// デバイスコンテキスト破棄時に 1 回だけ呼ばれ、`ctx` が非 null の場合は有効な `AVHWDeviceContext*`
+/// であり、`(*ctx).user_opaque` が非 null なら `open_d3d11_zero_copy_decoder` の `Arc::into_raw`
+/// 由来ポインタであること。
 #[cfg(windows)]
 unsafe extern "C" fn d3d11_ffmpeg_free_lock(ctx: *mut ffmpeg::ffi::AVHWDeviceContext) {
-    if !ctx.is_null() && !(*ctx).user_opaque.is_null() {
-        let _ = Arc::from_raw((*ctx).user_opaque as *const ReentrantDeviceLock);
-        (*ctx).user_opaque = std::ptr::null_mut();
+    // SAFETY: `# Safety` 契約により `ctx` は破棄処理中の有効な `AVHWDeviceContext*` であり、
+    // `user_opaque` の `Arc::into_raw` 由来ポインタを 1 回だけ `Arc::from_raw` で回収後 NULL クリアする。
+    unsafe {
+        if !ctx.is_null() && !(*ctx).user_opaque.is_null() {
+            let _ = Arc::from_raw((*ctx).user_opaque as *const ReentrantDeviceLock);
+            (*ctx).user_opaque = std::ptr::null_mut();
+        }
     }
 }
 

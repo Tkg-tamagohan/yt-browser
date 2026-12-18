@@ -3,7 +3,10 @@ resolver = "2"
 members = ["crates/ytb-core", "crates/ytb-gpui", "crates/ytb-player"]
 default-members = ["crates/ytb-core", "crates/ytb-gpui"]
 
-# すべての unsafe ブロック・unsafe fn に具体的な安全前提コメントを必須化する
+# すべての unsafe ブロック・unsafe fn・unsafe fn 内操作に具体的な安全前提コメントを必須化する
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "deny"
 missing_safety_doc = "deny"

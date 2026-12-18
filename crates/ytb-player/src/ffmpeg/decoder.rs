@@ -1097,19 +1097,24 @@ pub(super) unsafe fn copy_reused_transfer_scalar_props(
     dst_ptr: *mut ffmpeg::ffi::AVFrame,
     src_ptr: *const ffmpeg::ffi::AVFrame,
 ) {
-    loop {
-        if (*dst_ptr).nb_side_data <= 0 {
-            break;
+    // SAFETY: 本関数の `# Safety` 契約により、`dst_ptr` は有効かつ独占的に書き込み可能な `AVFrame*`、
+    // `src_ptr` は有効かつ読み取り可能な `AVFrame*` である。既存 side_data を順次除去したうえで
+    // スカラー色空間・SAR 属性のみをコピーする。
+    unsafe {
+        loop {
+            if (*dst_ptr).nb_side_data <= 0 {
+                break;
+            }
+            let sd_type = (*(*(*dst_ptr).side_data)).type_;
+            ffmpeg::ffi::av_frame_remove_side_data(dst_ptr, sd_type);
         }
-        let sd_type = (*(*(*dst_ptr).side_data)).type_;
-        ffmpeg::ffi::av_frame_remove_side_data(dst_ptr, sd_type);
+        (*dst_ptr).sample_aspect_ratio = (*src_ptr).sample_aspect_ratio;
+        (*dst_ptr).color_range = (*src_ptr).color_range;
+        (*dst_ptr).colorspace = (*src_ptr).colorspace;
+        (*dst_ptr).color_primaries = (*src_ptr).color_primaries;
+        (*dst_ptr).color_trc = (*src_ptr).color_trc;
+        (*dst_ptr).chroma_location = (*src_ptr).chroma_location;
     }
-    (*dst_ptr).sample_aspect_ratio = (*src_ptr).sample_aspect_ratio;
-    (*dst_ptr).color_range = (*src_ptr).color_range;
-    (*dst_ptr).colorspace = (*src_ptr).colorspace;
-    (*dst_ptr).color_primaries = (*src_ptr).color_primaries;
-    (*dst_ptr).color_trc = (*src_ptr).color_trc;
-    (*dst_ptr).chroma_location = (*src_ptr).chroma_location;
 }
 
 pub(super) fn record_skipped_seek_frame(

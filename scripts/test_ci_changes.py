@@ -105,6 +105,7 @@ class TestCiChanges(unittest.TestCase):
         for path in (
             "Cargo.toml",
             "Cargo.lock",
+            "clippy.toml",
             ".cargo/config.toml",
             "rust-toolchain",
             "rust-toolchain.toml",

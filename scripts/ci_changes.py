@@ -92,6 +92,7 @@ NON_CODE_PREFIXES = (
 RUST_COMMON_FILES = {
     "Cargo.toml",
     "Cargo.lock",
+    "clippy.toml",
     "rust-toolchain",
     "rust-toolchain.toml",
 }

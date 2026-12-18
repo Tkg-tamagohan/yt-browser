@@ -70,8 +70,12 @@ fn focus_win32(window_id: Option<i64>, pid: Option<u32>, instance_id: u32) -> Re
             pid: u32,
             out: Vec<HWND>,
         }
-        // SAFETY: `EnumWindows` から同一スレッド上で同期呼び出しされる `WNDENUMPROC` コールバック。
-        // `lparam` には呼び出し元 `hwnd_of` のスタック上にある `Ctx` への有効な可変ポインタが渡される。
+        /// `EnumWindows` コールバック。対象 PID の可視ウィンドウを収集する。
+        ///
+        /// # Safety
+        ///
+        /// `EnumWindows` から同一スレッド上で同期呼び出しされ、`lparam` は呼び出し元 `hwnd_of` の
+        /// スタック上にある有効かつ独占アクセス可能な `*mut Ctx`（列挙完了まで生存）であること。
         unsafe extern "system" fn collect(hwnd: HWND, lparam: isize) -> i32 {
             // SAFETY: `lparam` は `EnumWindows` に渡した `&mut ctx`（非 null・適切アライン・
             // 列挙完了まで生存）であり、`EnumWindows` は逐次実行のため可変参照の競合は起きない。
