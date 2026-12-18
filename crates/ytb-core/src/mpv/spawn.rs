@@ -28,6 +28,7 @@ pub(crate) async fn launch(
     #[cfg(windows)]
     mpv_cmd.creation_flags(crate::util::CREATE_NO_WINDOW);
     let mut child = mpv_cmd.spawn().map_err(|e| spawn_error_for(backend, e))?;
+    crate::util::job_object::assign_child(&mut child);
 
     let stream = match wait_for_socket(socket_path, &mut child, backend).await {
         Ok(stream) => stream,

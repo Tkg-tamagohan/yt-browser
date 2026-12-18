@@ -55,7 +55,7 @@ async fn collect_command_stdout(
     backend: PlayerBackend,
 ) -> Result<Option<Vec<u8>>, MpvError> {
     cmd.kill_on_drop(true);
-    match tokio::time::timeout(limit, cmd.output()).await {
+    match tokio::time::timeout(limit, crate::util::job_object::output_in_job(&mut cmd)).await {
         Ok(res) => {
             let output = res.map_err(|e| spawn_error_for(backend, e))?;
             if !output.status.success() {

@@ -1217,10 +1217,13 @@ pub(crate) async fn resolve_manifest_for_prefetch(
         Duration::from_secs(60)
     };
 
-    let output = tokio::time::timeout(process_timeout, cmd.output())
-        .await
-        .map_err(|_| PrefetchError::Timeout)?
-        .map_err(|e| PrefetchError::Spawn(e.to_string()))?;
+    let output = tokio::time::timeout(
+        process_timeout,
+        crate::util::job_object::output_in_job(&mut cmd),
+    )
+    .await
+    .map_err(|_| PrefetchError::Timeout)?
+    .map_err(|e| PrefetchError::Spawn(e.to_string()))?;
 
     if !output.status.success() {
         return Err(PrefetchError::Exit(output.status.code().unwrap_or(-1)));
